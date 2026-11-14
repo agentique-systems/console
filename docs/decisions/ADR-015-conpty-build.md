@@ -1,6 +1,6 @@
 # ADR-015: Pinned side-by-side ConPTY build for native Windows sessions
 
-Status: Proposed (2026-11-14, WP M0-04) · Spec: §5.3 "ConPTY caveat", §6.6, §11.2, §13.2
+Status: Accepted (2026-11-14; proposed by WP M0-04, reviewed APPROVE_WITH_FOLLOWUPS, accepted by the lead) · Spec: §5.3 "ConPTY caveat", §6.6, §11.2, §13.2
 "Windows DLL loading" and "Supply chain", §14.3 Spike E part (1), §20 question 9, F-040
 Evidence: `docs/progress/spikes/M0-04-conpty.md`; tests in `crates/console-pty/tests/conpty/`.
 
