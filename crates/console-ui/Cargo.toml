@@ -33,3 +33,22 @@ gpui = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true
+
+# --- WP M1-05: terminal grid element (`src/terminal`) -------------------------------------------
+# Grapheme clusters and their display width decide which cell a glyph is in (spec §8.1 item 1).
+# Both come from the workspace table: the GUI and the daemon side must count grid
+# columns with the same width table (STATUS F-17).
+[dependencies.unicode-segmentation]
+workspace = true
+
+[dependencies.unicode-width]
+workspace = true
+
+[dependencies.tracing]
+workspace = true
+
+# The demo's own tests (it opens unfocused, off the primary display, and never activates itself)
+# run with the crate's tests. They open no window.
+[[example]]
+name = "grid_demo"
+test = true
