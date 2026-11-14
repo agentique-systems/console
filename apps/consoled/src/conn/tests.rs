@@ -467,6 +467,48 @@ async fn a_client_that_does_not_read_its_replies_only_stalls_itself() {
     assert_eq!(rig.clients(), 2);
 }
 
+/// Flood, never read, then leave: a client pipelines far more requests than the queue holds,
+/// reads nothing, and closes. The daemon forgets it at once, with nothing left behind: no
+/// connection slot, no queue, no task, no timer.
+#[tokio::test(start_paused = true)]
+async fn a_flooding_client_that_closes_without_reading_is_forgotten_at_once() {
+    const REQUESTS: u64 = 30_000;
+    let rig = Rig::new(Limits::default());
+    let (mut other, _other_task) = rig.client().await;
+    settle().await;
+    let tasks = || tokio::runtime::Handle::current().metrics().num_alive_tasks();
+    let connections = || lock(&rig.hub).connection_count();
+    let baseline = (tasks(), connections(), rig.clients(), lock(&rig.hub).ticker_count());
+    assert_eq!((baseline.1, baseline.2, baseline.3), (1, 1, 0));
+
+    let (wire, task) = rig.client().await;
+    let Wire { reader, mut writer, .. } = wire;
+    let bytes = pipelined_pings(2, REQUESTS);
+    let sending = tokio::spawn(async move { writer.write_all(&bytes).await });
+    // The flood backs up: the daemon holds the requests back and the client's write blocks.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!sending.is_finished() && !task.is_finished());
+    assert_eq!((connections(), rig.clients()), (2, 2));
+    assert!(tasks() > baseline.0);
+
+    // The client goes away without having read a single reply.
+    let start = Instant::now();
+    sending.abort();
+    assert!(sending.await.unwrap_err().is_cancelled());
+    drop(reader);
+    timeout(Duration::from_secs(60), task)
+        .await
+        .expect("the daemon kept the connection of a client that is gone")
+        .unwrap();
+    assert_eq!(elapsed(start), Duration::ZERO, "forgotten at once, not after a timeout");
+    settle().await;
+
+    assert_eq!(lock(&rig.hub).backlog(2), None, "its queue is gone");
+    let after = (tasks(), connections(), rig.clients(), lock(&rig.hub).ticker_count());
+    assert_eq!(after, baseline, "(tasks, connections, clients, timers) are back to the baseline");
+    assert_eq!(other.call(ping(4)).await, pong(4));
+}
+
 /// The limit for an unfinished frame measures the peer, not the daemon: when the daemon
 /// resumes reading after holding requests back, the frame's time starts afresh. From then on
 /// the limit holds as before.
