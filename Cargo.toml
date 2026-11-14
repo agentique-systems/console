@@ -47,6 +47,9 @@ console-ui = { path = "crates/console-ui" }
 console-wsl = { path = "crates/console-wsl" }
 
 # --- external (versions only; members pick features with `dep = { workspace = true, features = [..] }`)
+# Pinned exactly: the console-terminal adapter forwards every `vte::ansi::Handler` method by
+# hand (ADR-011).
+alacritty_terminal = { version = "=0.26.0", default-features = false }
 anyhow = "1.0"
 base64 = "0.23"
 # GPUI is pinned to the upstream Zed release v1.28.1 (ADR-016). Never change the rev in a work
@@ -59,6 +62,9 @@ clap = { version = "4.6", features = ["derive"] }
 # the Linux and macOS cross checks for every crate that has a bench target (WP M1-03, M0-08).
 criterion = { version = "0.7", default-features = false, features = ["cargo_bench_support"] }
 getrandom = "0.4"
+# libghostty-vt bindings: optional backend of console-terminal only (needs Zig; ADR-011).
+ghostty-vt = { version = "0.9.0", default-features = false }
+memchr = "2.7"
 prost = "0.14"
 prost-build = "0.14"
 proptest = "1.12"
@@ -76,6 +82,10 @@ tokio-util = "0.7"
 toml = "1.2"
 tracing = "0.1"
 tracing-subscriber = "0.3"
+# One width table for the daemon (console-terminal) and the GUI (console-ui): both must count
+# grid columns identically (STATUS F-17). Must stay the version alacritty_terminal resolves to.
+unicode-segmentation = "1.13"
+unicode-width = "0.2"
 uuid = { version = "1.29", features = ["v7"] }
 windows = "0.62"
 
