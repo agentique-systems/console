@@ -48,15 +48,15 @@ Status: `todo` → `running` → `review` → `merged` (or `blocked`). One row p
 | M0-09 | crate-implementer | `cargo xtask` hygiene/ci/bootstrap + CI workflow | **merged** | removed | CHANGES_REQUIRED → fixed in round 1; combined gate + hygiene passed on main |
 | M0-10 | ui-implementer | GUI ↔ daemon: toy resource view, reconnect | todo (needs 06, 07) | | |
 | M0-11 | test-hardener | Daemon integration harness: GUI-kill survival, job breakaway, reconnect | todo (needs 06) | | |
-| M1-01 | crate-implementer | `console-blocks`: segmentation state machine + block document (started early; needs only C-0.3) | re-review | worktree-agent-aa9102a52737da723 | round 1 CHANGES_REQUIRED → fixed (ADR-021 §1–§7, 90 tests); second review pending |
+| M1-01 | crate-implementer | `console-blocks`: segmentation state machine + block document (started early; needs only C-0.3) | **merged** (108b340) | pending removal | round 1 CHANGES_REQUIRED → fixed; round 2 APPROVE_WITH_FOLLOWUPS; gate on main running |
 | M1-02 | crate-implementer | `console-input`: key/paste/mouse/focus encoder (started early; no dependencies) | **merged** (5b998ea) | removed | APPROVE_WITH_FOLLOWUPS; gate (101 tests) + both cross checks passed on main |
 | M1-03 | crate-implementer | `console-render`: height index, viewport virtualization, follow mode (started early) | **merged** | removed | CHANGES_REQUIRED → fixed in round 1; gate (50 tests) + both cross checks passed on main |
 | M1-04 | crate-implementer | `console-platform::procenv`: session environment capture (started early) | **merged** | removed | CHANGES_REQUIRED → fixed in round 1; gate (126 tests) + both cross checks passed on main |
 | M1-05 | ui-implementer | `console-ui::terminal`: terminal grid element (cell-grid text, colours, cursor), frame-time measurement (started early; needs M0-07) | **merged** | removed | APPROVE_WITH_FOLLOWUPS → fixed in round 1; combined gate passed on main |
 | M1-06 | crate-implementer | `console-shell`: integration scripts, injection, OSC 7711 parser, live shell tests through pinned ConPTY | running | worktree | |
-| M1-07 | crate-implementer | `console-pty`: cross-platform `Pty` adapter (POSIX impl, contract tests, M0-04 follow-ups) | review | worktree-agent-a7205a4abb96c5ab9 | pending |
+| M1-07 | crate-implementer | `console-pty`: cross-platform `Pty` adapter (POSIX impl, contract tests, M0-04 follow-ups) | fix round 1 | worktree-agent-a7205a4abb96c5ab9 | APPROVE_WITH_FOLLOWUPS; cmd.exe /c argument injection, drop contract, kill exit code sent back |
 | M0-12 | test-hardener | Benchmarks: named-pipe round trip, frame-size sweep, gate-safe baselines | running | worktree | |
-| M1-08 | crate-implementer | `console-platform::profiles`: shell and profile detection | running | worktree | |
+| M1-08 | crate-implementer | `console-platform::profiles`: shell and profile detection | review | worktree-agent-a60a8045a8e247435 | pending |
 | M1-09 | crate-implementer | `console-wsl` part 1: path translation, host channel protocol, install plan | running | worktree | |
 | M1-10 | crate-implementer | `console-render::document`: client-side document model (deltas, row cache, fetch and window requests) | running | worktree | |
 | M1-11 | ui-implementer | `console-ui::blocks`: command header, status, trust badge, collapse, error block | running | worktree | |
@@ -171,3 +171,6 @@ do not start fresh agents for these packages.
 
 Resumed 2026-11-14: the human reset the Fable limit; all nine interrupted agents were resumed with SendMessage (context kept).
 - F-27 (ADR-011 / M0-03): `VtScreen::feed` returns the bytes consumed and must be looped with `take_scrolled_rows`/`take_replies`; every `Chunk::Marker` is preceded by `Chunk::Vt([0x18])` for the screen active before the marker; never require `VtScreen: Send`. Workspace now shares `unicode-width` 0.2 and `unicode-segmentation` between `console-terminal` and `console-ui` (F-17 partly closed: clustering rules still need one shared function). Upstream defects to report: six in `alacritty_terminal`/`vte`. Zig 0.17.1 (about 500 MB) remains in `%LOCALAPPDATA%\console-tools\`.
+- F-28 (M1-01 round 2, for the session-controller WP): fix "clear, then a nested shell that draws, still scrolls at the outer command's end"; property-test `Document::evict` and make it better than O(n) per call; Scenario M through a real ConPTY; the shadow property compares Command blocks only.
+- F-29 (M1-07 review): Windows sessions start in the OEM code page; switching to 65001 is owned by the shell bootstrap (WP M1-06). The daemon must keep a `Pty` until its reader has returned `Ok(0)`.
+- F-30 (M1-08 report): detection reads the process `PATH`, not the rebuilt login environment; MSYS2 outside `msys64`, Scoop installs are not found. This machine: PowerShell (default), Windows PowerShell, Command Prompt, Git Bash, Ubuntu (WSL), docker-desktop (hidden).
