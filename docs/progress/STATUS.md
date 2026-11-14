@@ -39,15 +39,15 @@ Status: `todo` → `running` → `review` → `merged` (or `blocked`). One row p
 | M0-02 | crate-implementer | `console-platform` dirs, single instance, detached spawn | review | worktree-agent-aa7bbdf97b5ad7d59 | pending |
 | M0-03 | crate-implementer | VT-library comparison spike → ADR-011 | running | worktree | |
 | M0-04 | crate-implementer | ConPTY evaluation spike → ADR-015 | **merged** (1aae1e7) | removed | APPROVE_WITH_FOLLOWUPS; gate + both cross checks passed on main; ADR-015 accepted |
-| M0-05 | crate-implementer | `console-store` skeleton + `console-platform::fs` | running | worktree | |
+| M0-05 | crate-implementer | `console-store` skeleton + `console-platform::fs` | review | worktree-agent-aef2e69f3a1eefa73 | pending |
 | M0-06 | crate-implementer | `consoled` skeleton + `console-client` + toy resource | todo (needs 01, 02) | | |
 | M0-07 | ui-implementer | GPUI window skeleton, headless tests, AccessKit check | **merged** (adb3ff7) | removed | APPROVE_WITH_FOLLOWUPS; gate passed on main |
 | M0-08 | test-hardener | Benchmark harness + protobuf delta benchmark | running | worktree | |
-| M0-09 | crate-implementer | `cargo xtask` hygiene/ci/bootstrap + CI workflow | running | worktree | |
+| M0-09 | crate-implementer | `cargo xtask` hygiene/ci/bootstrap + CI workflow | review | worktree-agent-ae91f60ae0b71d2d2 | pending |
 | M0-10 | ui-implementer | GUI ↔ daemon: toy resource view, reconnect | todo (needs 06, 07) | | |
 | M0-11 | test-hardener | Daemon integration harness: GUI-kill survival, job breakaway, reconnect | todo (needs 06) | | |
 | M1-01 | crate-implementer | `console-blocks`: segmentation state machine + block document (started early; needs only C-0.3) | running | worktree | |
-| M1-02 | crate-implementer | `console-input`: key/paste/mouse/focus encoder (started early; no dependencies) | review | worktree-agent-a0d9dcb3aa54d9e29 | pending |
+| M1-02 | crate-implementer | `console-input`: key/paste/mouse/focus encoder (started early; no dependencies) | **merged** (5b998ea) | removed | APPROVE_WITH_FOLLOWUPS; gate (101 tests) + both cross checks passed on main |
 | M1-03 | crate-implementer | `console-render`: height index, viewport virtualization, follow mode (started early) | running | worktree | |
 | M1-04 | crate-implementer | `console-platform::procenv`: session environment capture (started early) | review | worktree-agent-aac514235afbf1ebb | pending |
 | M1-05 | ui-implementer | `console-ui::terminal`: terminal grid element (cell-grid text, colours, cursor), frame-time measurement (started early; needs M0-07) | running | worktree | |
@@ -125,3 +125,6 @@ gated again on `main` (authoritative); results of M0-07 and M0-01 were re-gated 
 - F-11 (M0-02 report): `Local\console-<channel>` mutex has no user SID (two users in one logon session collide; channel `dev-slot-N` collides with the build wrapper's mutex) → add the SID hash; `Dirs.runtime` and the ipc socket directory differ → align both on ADR-019.
 - F-12 (M0-02 report): every executable that calls `spawn_detached` must begin `main` with `console_platform::spawn::broker_helper_main()`; cargo/rustup put child processes in a kill-on-close job without breakaway, so dev runs take the WMI broker path.
 - F-13 (M1-02 report): the scratchpad directory is shared between workers; workers must use unique file names there.
+- F-14 (M1-02 review): under kitty flag 8 without flag 16, AltGr+Q emits `CSI 113 u` and the produced `@` is lost; decide (ADR) whether to send associated text or plain text there. Add a proptest strategy that nests paste end-markers deterministically.
+- F-15 (M0-05 report, **for the human**): the agent session's processes run **elevated** (High integrity). Files created without an explicit owner belong to Administrators, and permission/peer-check tests run as an elevated user. Spec §11.2: Console never runs elevated. Re-run the permission-sensitive suites from a non-elevated shell before M0 exit.
+- F-16 (M0-09 report): `integration-tests/` and `apps/consoled` are not in the OS-`cfg` allow-list; `xtask/tests/` must not exist (Windows cannot relink a running xtask.exe); content rules read the working tree.
