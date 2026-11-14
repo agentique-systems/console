@@ -1023,11 +1023,12 @@ fn play(messages: Vec<Hostile>) -> Result<Reached, TestCaseError> {
     let mut reached = Reached::default();
     // What the view must hold about trust, worked out from the messages alone. `sticky`:
     // a delta carrying `verification_lost` was applied and no snapshot has ended it.
-    // `armed`: `connection_reset` was called since, so the next snapshot ends it.
+    // `armed`: `connection_reset` was called and neither a replay response nor the op has
+    // arrived since, so a snapshot that comes now ends it.
     let (mut sticky, mut armed) = (false, false);
     for message in messages {
         let labels_before: HashMap<BlockId, Trust> = labels(&view).into_iter().collect();
-        let epoch_before = view.trust_epoch();
+        let (epoch_before, lost_before) = (view.trust_epoch(), sticky);
         // A snapshot this message installed and, when it came in one page, its blocks.
         let mut snapshot_installed = false;
         let mut installed: Option<Vec<pb::BlockInfo>> = None;
@@ -1090,6 +1091,10 @@ fn play(messages: Vec<Hostile>) -> Result<Reached, TestCaseError> {
                 };
                 let before = (view.last_seq(), order(&view));
                 let was_failed = matches!(view.sync_state(), SyncState::Failed { .. });
+                // A replay, taken or not, continues the conversation the view was in.
+                if !response.snapshot && !was_failed {
+                    armed = false;
+                }
                 match view.apply_subscribe(&response) {
                     Err(_) => {
                         prop_assert_eq!((view.last_seq(), order(&view)), before);
@@ -1216,6 +1221,8 @@ fn play(messages: Vec<Hostile>) -> Result<Reached, TestCaseError> {
                     if response.snapshot {
                         snapshot_installed = true;
                         installed = Some(response.blocks);
+                    } else {
+                        armed = false;
                     }
                 }
                 if measure {
@@ -1256,8 +1263,8 @@ fn play(messages: Vec<Hostile>) -> Result<Reached, TestCaseError> {
         assert_heights_fresh(&view);
         check_bounds(&view, budget)?;
 
-        // Trust (contract C-1.3). Only the first snapshot after a reset ends the sticky
-        // state; until then no block is verified, whatever was sent.
+        // Trust (contract C-1.3). Only a snapshot that is the first answer after a reset
+        // ends the sticky state; until then no block is verified, whatever was sent.
         if snapshot_installed && sticky && armed {
             (sticky, armed) = (false, false);
             reached.restored += 1;
@@ -1274,12 +1281,13 @@ fn play(messages: Vec<Hostile>) -> Result<Reached, TestCaseError> {
             let held = view.block(id).expect("an installed block").trust;
             prop_assert_eq!(held == Trust::Verified, sent && !sticky, "label of {}", id);
         }
-        // The epoch moves by one exactly when a block held before and after the message
-        // has another label.
-        let relabelled = labels_after
-            .iter()
-            .any(|(id, trust)| labels_before.get(id).is_some_and(|before| before != trust));
-        prop_assert_eq!(view.trust_epoch(), epoch_before + u64::from(relabelled));
+        // The epoch moves by one exactly when a block held before the message has another
+        // label or is gone, or when the sticky state began or ended. So a block that leaves
+        // and returns relabelled, in however many messages, is never of the same epoch.
+        let labels_now: HashMap<BlockId, Trust> = labels_after.into_iter().collect();
+        let moved = sticky != lost_before
+            || labels_before.iter().any(|(id, before)| labels_now.get(id) != Some(before));
+        prop_assert_eq!(view.trust_epoch(), epoch_before + u64::from(moved));
     }
     let stats = view.stats();
     reached.gaps = stats.gaps;
@@ -1302,8 +1310,9 @@ proptest! {
     ///
     /// Nor can they put a "verified" label back (contract C-1.3): `verification_lost` comes
     /// at any place in any delta, and once a delta carrying it was applied no block is
-    /// verified, whatever deltas and snapshots claim, until `connection_reset` and a
-    /// snapshot. And the trust epoch moves exactly when a label on record changes.
+    /// verified, whatever deltas and snapshots claim, until `connection_reset` is answered
+    /// with a snapshot. And the trust epoch moves exactly when a label on record changes,
+    /// a block leaves, or verification is lost or regained.
     #[test]
     fn hostile_messages_never_panic_and_never_exceed_the_bounds(
         messages in proptest::collection::vec(hostile(), 1..80),
