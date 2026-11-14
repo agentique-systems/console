@@ -30,14 +30,24 @@ harness = false
 name = "codec_p95"
 harness = false
 
+# LatencyRecorder: the local endpoint itself (round trips, connect + handshake, streams)
+# against the M-03 and M-05 budgets; writes result files.
+[[bench]]
+name = "ipc_roundtrip"
+harness = false
+
 [dependencies]
 bytes.workspace = true
+# The transport under measurement in `ipc` (WP M0-12).
+console-platform.workspace = true
 console-protocol.workspace = true
 prost.workspace = true
 serde.workspace = true
 # `float_roundtrip`: a baseline read back from disk must equal the value that was written.
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 thiserror.workspace = true
+# The stand-in daemon of the IPC benchmark runs on a Tokio runtime, as the daemon will.
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
 criterion.workspace = true

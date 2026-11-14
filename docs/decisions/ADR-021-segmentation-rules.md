@@ -52,3 +52,26 @@ Origin: WP M1-01 (`console-blocks`) report and review.
 - cmd.exe blocks contain the echoed command line inside the output region (accepted; the
   integration level is "Partial").
 - A hostile program can still create and close *unverified* blocks at will; they are labelled.
+
+## Amendments after the second review of WP M1-01 (2026-11-14)
+
+- **§1, extended.** A verified boundary also closes open-channel contexts that are *siblings*
+  of it, and a new verified shell closes every open-channel context, including an outer one
+  whose command launched it (that command becomes `Interrupted`; its blocks stay in the
+  document). This is accepted: only the session's top-level shell is injected, so a verified
+  shell under an unverified one does not occur in practice, and the rule keeps one consistent
+  owner of the timeline. Blocks from an SSH session inside a verified local command survive
+  until the local command ends (tested).
+- **§3, the `draws` hint.** `SegInput::Output { draws }` says whether the bytes changed what is
+  visible (anything other than cursor movement and mode changes). The controller computes it
+  from the VT screen; when it cannot, it passes `true`, which disables the clear-as-command
+  rule for that command. The default is therefore safe but can make Scenario M fail silently:
+  the session-controller work package owns a Scenario M test through a real ConPTY, and must
+  reset the "cleared" state when a nested shell draws (open defect from the review: a clear,
+  then a nested shell that draws, still scrolls at the outer command's end).
+- **§5, wording.** A Command block may have no preceding Prompt block (a prompt with no text,
+  nested shells, eviction). The UI must not assume one.
+- **Both channels at once.** If a shell emits its own OSC 133 next to Console's OSC 7711
+  (fish ≥ 4), the open-channel copies form a second, unverified context with order-dependent
+  results. The fish integration must suppress or neutralise the native markers; decided in the
+  `console-shell` work package and recorded in ADR-008.

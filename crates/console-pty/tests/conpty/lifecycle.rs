@@ -12,7 +12,8 @@ use windows::Win32::System::Console::SetConsoleCtrlHandler;
 
 use crate::common::{
     Capture, Process, TIMEOUT, Which, assert_no_hosts, both_builds, find, fixture_config,
-    host_children, measure, ms, printable, spawn_fixture, wait_for_host_count,
+    host_children, inbox_findings_apply, measure, ms, printable, spawn_fixture,
+    wait_for_host_count,
 };
 
 /// `STATUS_CONTROL_C_EXIT`: the exit code of a process Windows ends after a console event.
@@ -125,6 +126,7 @@ fn resize_is_observed_by_the_child(which: Which, api: &ConptyApi) {
             assert!(unanswered.iter().all(|t| *t > Duration::from_millis(350)), "{timings:?}");
             assert!(answered.iter().all(|t| *t < Duration::from_millis(350)), "{timings:?}");
         }
+        Which::Inbox if !inbox_findings_apply("in-box resize behaviour") => {}
         Which::Inbox => {
             assert_eq!(requests, 0, "{timings:?}");
             assert!(unanswered.iter().chain(&answered).all(|t| *t < Duration::from_millis(350)));
@@ -207,6 +209,7 @@ fn ctrl_c_in_win32_input_mode(which: Which, api: &ConptyApi) {
     );
     match which {
         Which::Pinned => assert!(delivered, "{seen}"),
+        Which::Inbox if !inbox_findings_apply("in-box handling of win32-input-mode") => {}
         // Finding: the in-box host of build 19045 predates win32-input-mode. It never asks
         // for it, and it drops these sequences without a trace.
         Which::Inbox => {
@@ -262,6 +265,7 @@ fn raw_mode_program_reads_ctrl_c_as_a_key(which: Which, api: &ConptyApi) {
     assert!(byte_key.is_some(), "the 0x03 byte must arrive as a key: {}", printable(&out));
     match which {
         Which::Pinned => assert!(win32_key_at.is_some(), "{}", printable(&out)),
+        Which::Inbox if !inbox_findings_apply("in-box handling of win32-input-mode") => {}
         // Finding: dropped by the in-box host (see `ctrl_c_in_win32_input_mode`).
         Which::Inbox => assert!(win32_key_at.is_none(), "{}", printable(&out)),
     }
@@ -413,6 +417,8 @@ fn close_without_a_draining_reader(which: Which, api: &ConptyApi) {
     );
     match which {
         Which::Pinned => assert!(returned_undrained, "the pinned ClosePseudoConsole does not wait"),
+        // In-box ClosePseudoConsole stopped waiting for the console host in build 26100.
+        Which::Inbox if !inbox_findings_apply("a blocking in-box ClosePseudoConsole") => {}
         Which::Inbox => assert!(
             !returned_undrained,
             "in-box ClosePseudoConsole on this Windows build is expected to block until the \
