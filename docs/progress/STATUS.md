@@ -48,7 +48,7 @@ Status: `todo` → `running` → `review` → `merged` (or `blocked`). One row p
 | M0-09 | crate-implementer | `cargo xtask` hygiene/ci/bootstrap + CI workflow | **merged** | removed | CHANGES_REQUIRED → fixed in round 1; combined gate + hygiene passed on main |
 | M0-10 | ui-implementer | GUI ↔ daemon: toy resource view, reconnect | todo (needs 06, 07) | | |
 | M0-11 | test-hardener | Daemon integration harness: GUI-kill survival, job breakaway, reconnect | todo (needs 06) | | |
-| M1-01 | crate-implementer | `console-blocks`: segmentation state machine + block document (started early; needs only C-0.3) | fix round 1 | worktree-agent-aa9102a52737da723 | CHANGES_REQUIRED: unverified markers could close verified blocks; ADR-021 decisions (cmd command blocks, clear-as-command, LF kept) |
+| M1-01 | crate-implementer | `console-blocks`: segmentation state machine + block document (started early; needs only C-0.3) | re-review | worktree-agent-aa9102a52737da723 | round 1 CHANGES_REQUIRED → fixed (ADR-021 §1–§7, 90 tests); second review pending |
 | M1-02 | crate-implementer | `console-input`: key/paste/mouse/focus encoder (started early; no dependencies) | **merged** (5b998ea) | removed | APPROVE_WITH_FOLLOWUPS; gate (101 tests) + both cross checks passed on main |
 | M1-03 | crate-implementer | `console-render`: height index, viewport virtualization, follow mode (started early) | **merged** | removed | CHANGES_REQUIRED → fixed in round 1; gate (50 tests) + both cross checks passed on main |
 | M1-04 | crate-implementer | `console-platform::procenv`: session environment capture (started early) | **merged** | removed | CHANGES_REQUIRED → fixed in round 1; gate (126 tests) + both cross checks passed on main |
