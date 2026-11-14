@@ -1,0 +1,83 @@
+{
+  "schema_version": 2,
+  "metric": "M-05.ipc.connect.blocking",
+  "unit": "ns/connect",
+  "direction": "lower_is_better",
+  "gate": "p95",
+  "batch": 1,
+  "summary": {
+    "count": 1000,
+    "min": 64900.0,
+    "p50": 120600.0,
+    "p95": 304300.0,
+    "p99": 637700.0,
+    "max": 1758100.0,
+    "mean": 150922.6
+  },
+  "repeats": [
+    {
+      "count": 1000,
+      "min": 81700.0,
+      "p50": 127400.0,
+      "p95": 321900.0,
+      "p99": 778200.0,
+      "max": 5119300.0,
+      "mean": 171295.2
+    },
+    {
+      "count": 1000,
+      "min": 64900.0,
+      "p50": 120600.0,
+      "p95": 304300.0,
+      "p99": 637700.0,
+      "max": 1758100.0,
+      "mean": 150922.6
+    },
+    {
+      "count": 1000,
+      "min": 59300.0,
+      "p50": 93200.0,
+      "p95": 134400.0,
+      "p99": 230500.0,
+      "max": 366800.0,
+      "mean": 98042.8
+    }
+  ],
+  "conditions": {
+    "batch": "1 connection per sample",
+    "budget": "M-05: reconnect p95 < 300 ms (spec 2.4); this is connect + handshake only",
+    "client": "blocking (overlapped I/O on Windows)",
+    "excludes": "PTY, VT parsing, rendering; starting a daemon, subscribing, the first snapshot or delta (M-05 ends at the first usable frame), rebuilding client state, closing the connection, a second process",
+    "includes": "client: open the endpoint, verify the server's identity, clone the handle for the writer, encode + write Hello, read + decode HelloAck, check the negotiated version; server: accept, verify the client's identity, create the next pipe instance, spawn the connection task, negotiate, reply",
+    "load": "machine shared with a person and other build workers",
+    "operation": "connect + Hello -> HelloAck on a new connection",
+    "repeats": "3",
+    "samples": "1000",
+    "selection": "summary = the repeat with the median P95 (upper median if even)",
+    "timer": "std::time::Instant",
+    "topology": "one process: client on the calling thread, stand-in daemon on a Tokio multi-thread runtime with 2 workers",
+    "transport": "console_platform::ipc (named pipe on Windows, Unix domain socket elsewhere), FrameCodec (prost), 4-byte length prefix",
+    "warmup_connections": "100"
+  },
+  "machine_conditions": "shared",
+  "machine": {
+    "os": "Microsoft Windows 10 Home",
+    "os_build": "10.0.19045.6466",
+    "arch": "x86_64",
+    "cpu_model": "AMD Ryzen 5 5600X 6-Core Processor",
+    "logical_cores": 12,
+    "ram_bytes": 17093017600,
+    "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
+    "target": "x86_64-pc-windows-msvc",
+    "profile": "release",
+    "opt_level": "3",
+    "debug_assertions": false,
+    "git_commit": "3dcf8af59edc9f06894a76f86d5d045f5a721185",
+    "git_dirty": false,
+    "realtime_av": true,
+    "display_hz": 165,
+    "process_priority": "Normal",
+    "cpu_load_percent": 21,
+    "codegen_units": "32"
+  }
+}

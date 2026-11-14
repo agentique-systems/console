@@ -1,55 +1,56 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "metric": "M-03.codec.decode.1mib.throughput",
   "unit": "MB/s",
   "direction": "higher_is_better",
   "gate": "p50",
+  "batch": 1,
   "summary": {
     "count": 2000,
-    "min": 116.7627137463913,
-    "p50": 233.8474025974026,
-    "p95": 263.6360217614762,
-    "p99": 272.56032762240477,
-    "max": 290.8410775528266,
-    "mean": 229.93499633627795
+    "min": 128.87599709934736,
+    "p50": 243.23745012526678,
+    "p95": 281.5045103092784,
+    "p99": 295.2990875295708,
+    "max": 300.66754602282504,
+    "mean": 241.50425191500204
   },
   "repeats": [
     {
       "count": 2000,
-      "min": 116.7627137463913,
-      "p50": 233.8474025974026,
-      "p95": 263.6360217614762,
-      "p99": 272.56032762240477,
-      "max": 290.8410775528266,
-      "mean": 229.93499633627795
+      "min": 99.03921716790086,
+      "p50": 233.32695431585037,
+      "p95": 268.6724575294027,
+      "p99": 276.8662864385298,
+      "max": 287.4388004057129,
+      "mean": 227.6755608198035
     },
     {
       "count": 2000,
-      "min": 112.95369345950998,
-      "p50": 233.09061488673137,
-      "p95": 263.15440440440443,
-      "p99": 272.242789830684,
-      "max": 282.6179853794883,
-      "mean": 230.78537483997818
+      "min": 136.40713421535338,
+      "p50": 251.6132747822331,
+      "p95": 280.8410113563317,
+      "p99": 289.51018830415813,
+      "max": 298.544502021525,
+      "mean": 248.5721642413497
     },
     {
       "count": 2000,
-      "min": 56.82937110555073,
-      "p50": 239.92447922608318,
-      "p95": 269.99897296325776,
-      "p99": 277.43582302192436,
-      "max": 289.12182782986446,
-      "mean": 234.63349822582126
+      "min": 128.87599709934736,
+      "p50": 243.23745012526678,
+      "p95": 281.5045103092784,
+      "p99": 295.2990875295708,
+      "max": 300.66754602282504,
+      "mean": 241.50425191500204
     }
   ],
   "conditions": {
-    "batch": "1 messages per sample; values are batch means",
+    "batch": "1 message(s) per sample, fixed in code; values are batch means",
     "codec": "console_protocol::FrameCodec (prost), 4-byte length prefix",
-    "dataset": "rows-delta-c1.0-v1 seed 0xc0ffee20261114: console.v1.ServerFrame { document_delta } holding the smallest number of distinct 24-row RowsDelta ops with a payload of at least 1 MiB",
+    "dataset": "rows-delta-c1.0-v1 seed 0xc0ffee20261114: console.v1.ServerFrame { document_delta } holding distinct 24-row RowsDelta ops plus one shorter op, the largest payload of whole rows that does not exceed 1048576 B",
     "excludes": "pipe I/O, system calls, wake-ups, producing or applying the delta",
-    "frame_bytes": "1051565",
+    "frame_bytes": "1048548",
     "includes": "codec work only, one thread, hot caches, reused buffers",
-    "machine_shared": "yes - shared with 7 other agent workers and an IDE, the one build slot was held by this run, background CPU load was not controlled",
+    "load": "machine shared with a person and other build workers",
     "operation": "FrameCodec::decode + drop",
     "repeats": "3",
     "samples": "2000",
@@ -58,6 +59,7 @@
     "timer_step_ns": "100",
     "warmup_samples": "200"
   },
+  "machine_conditions": "shared",
   "machine": {
     "os": "Microsoft Windows 10 Home",
     "os_build": "10.0.19045.6466",
@@ -70,12 +72,12 @@
     "profile": "release",
     "opt_level": "3",
     "debug_assertions": false,
-    "git_commit": "6486662fcc2f6980a0129dd700575bc205fca9f5",
+    "git_commit": "3dcf8af59edc9f06894a76f86d5d045f5a721185",
     "git_dirty": false,
     "realtime_av": true,
     "display_hz": 165,
-    "process_priority": "BelowNormal",
-    "cpu_load_percent": 43,
-    "codegen_units": "23"
+    "process_priority": "Normal",
+    "cpu_load_percent": 62,
+    "codegen_units": "32"
   }
 }

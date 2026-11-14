@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use console_pty::conpty::ConptyApi;
 
 use crate::common::{
-    TIMEOUT, Which, both_builds, find, fixture, measure, ms, printable, spawn_fixture,
+    TIMEOUT, Which, both_builds, find, fixture, inbox_findings_apply, measure, ms, printable,
+    spawn_fixture,
 };
 
 const BEFORE: &[u8] = b"<<B>>";
@@ -259,6 +260,9 @@ fn run_matrix(
         }
     }
     measure(which, key, &table);
+    if which == Which::Inbox && !inbox_findings_apply("the in-box passthrough table") {
+        return;
+    }
     assert!(
         surprises.is_empty(),
         "{} build: behaviour differs from the recorded findings (if this is a new ConPTY or \
@@ -418,6 +422,7 @@ fn order_under_load(which: Which, api: &ConptyApi) {
     let report = run_load(which, api, 0, "order-under-load");
     match which {
         Which::Pinned => assert_eq!(report, perfect_load_report()),
+        Which::Inbox if !inbox_findings_apply("in-box marker order under load") => {}
         Which::Inbox => {
             // Finding: every marker arrives and the markers keep their order, but not one
             // sits at its line boundary — text is rendered in frames and the markers
@@ -447,6 +452,7 @@ fn order_under_load_chunked(which: Which, api: &ConptyApi) {
             }
             assert_eq!(report, ideal);
         }
+        Which::Inbox if !inbox_findings_apply("in-box marker loss under load") => {}
         Which::Inbox => {
             // Finding: markers cut by a write boundary are dropped, so markers are missing.
             assert!(report.markers < 2 * LOAD_LINES, "{report:?}");
@@ -486,6 +492,7 @@ fn startup_noise(which: Which, api: &ConptyApi) {
             assert_eq!(printable(&idle_noise), noise);
             assert_eq!(printable(&before_first), noise);
         }
+        Which::Inbox if !inbox_findings_apply("the in-box start-up output") => {}
         Which::Inbox => {
             // Nothing until the first frame is painted; then: clear screen, reset attributes,
             // home, the program's path as window title, show cursor.

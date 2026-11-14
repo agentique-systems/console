@@ -69,9 +69,16 @@ foreach ($e in $entries) {
 }
 
 # 2. Stray target/ dirs created by builds that bypassed cargo-slot (main checkout only).
-Get-ChildItem $Root -Directory -Recurse -Depth 3 -Filter target -ErrorAction SilentlyContinue |
-  Where-Object { $_.FullName -notlike "$($cfg.cache)*" -and $_.FullName -notlike '*\.claude\worktrees\*' } |
-  Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+#    An editor's rust-analyzer builds into the repo-local target/ too. Deleting that under a
+#    running rust-analyzer only makes it rebuild the whole workspace (more CPU and disk churn,
+#    and it disturbs the person using the editor), so it is left alone while one is running.
+$stray = Get-ChildItem $Root -Directory -Recurse -Depth 3 -Filter target -ErrorAction SilentlyContinue |
+  Where-Object { $_.FullName -notlike "$($cfg.cache)*" -and $_.FullName -notlike '*\.claude\worktrees\*' }
+if ($stray -and (Get-Process rust-analyzer -ErrorAction SilentlyContinue)) {
+  Write-Output "rust-analyzer is running - left alone: $(($stray | ForEach-Object FullName) -join ', ')"
+} else {
+  $stray | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+}
 
 # 3. Only while no build is running: incremental caches, and extracted registry sources (they are
 #    re-extracted from the .crate cache on the next build; deleting them under a running rustc

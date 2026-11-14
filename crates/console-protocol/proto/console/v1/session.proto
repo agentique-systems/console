@@ -209,6 +209,10 @@ message BlockInfo {
   uint64 row_count = 11;
   // Only for command blocks.
   CommandMeta command = 12;
+  // Present only on the block that currently holds the cursor (the active region). `row` is
+  // in this block's row space at the subscriber's width. A snapshot and every `block_changed`
+  // carry it, so a client never has to keep a cursor across a state replacement. (C-1.2)
+  Cursor cursor = 13;
 }
 
 // A cell colour. An absent Color means the theme default.
@@ -272,17 +276,33 @@ message DocumentSubscribeRequest {
   ViewportWindow window = 3;
   // The client's width in columns: finished blocks reflow to it (spec §5.5 item 6).
   uint32 cols = 4;
+  // Answer with a snapshot even if the delta log reaches back to `last_seq`. A client sets
+  // this after it refused a delta, so the same delta is not replayed to it again. (C-1.2)
+  bool force_snapshot = 5;
 }
 
 // Followed by DocumentDelta stream frames with seq > resume_seq.
+//
+// A snapshot may be split into pages: frames with the same request id, `page` counting
+// 0, 1, 2, … and `more` set on all but the last. A client installs a snapshot only when it
+// has every page in order; a missing, repeated, or out-of-order page, or more blocks than
+// `total_blocks`, is a protocol error (resubscribe). Pages of any other request id are not
+// part of this response.
 message DocumentSubscribeResponse {
-  // True when the delta log no longer reaches back to `last_seq`: `blocks` is then the
-  // complete block list and the client replaces its state.
+  // True when the delta log no longer reaches back to `last_seq` (or the client asked for
+  // it): `blocks` is then the complete block list and the client replaces its state.
   bool snapshot = 1;
   uint64 resume_seq = 2;
   repeated BlockInfo blocks = 3;
   // More blocks follow in further DocumentSubscribeResponse frames with the same request id.
   bool more = 4;
+  // The session's alt-screen context in full (`first_row` 0, every row) when it is active;
+  // absent when it is not. Sent on the last page of a snapshot. (C-1.2)
+  AltScreenDelta alt_screen = 5;
+  // 0-based index of this page within the response. (C-1.2)
+  uint32 page = 6;
+  // Number of blocks in the whole snapshot, on every page; 0 when `snapshot` is false. (C-1.2)
+  uint64 total_blocks = 7;
 }
 
 message DocumentSetWindowRequest {
@@ -308,6 +328,11 @@ message BlockRowsRequest {
   uint32 cols = 5;
 }
 
+// Ordering (C-1.2): on one connection the daemon sends this response after every
+// DocumentDelta that brought the block to `revision` and before any DocumentDelta that
+// changes the block further. A client can therefore apply it exactly when its copy of the
+// block is at `revision`, and may discard it otherwise. `first_row` equals the request's
+// `first_row`; `rows` holds at most `max_rows` rows and none past `row_count`.
 message BlockRowsResponse {
   uint64 revision = 1;
   uint64 row_count = 2;
@@ -316,14 +341,19 @@ message BlockRowsResponse {
 }
 
 // Replaces rows [first_row, first_row + rows.len) of a block and sets its total row count.
+// Rows of the block that are not listed are unchanged relative to `base_revision`.
 message RowsDelta {
   bytes block_id = 1;
+  // The block's revision after this patch.
   uint64 revision = 2;
   uint64 first_row = 3;
   repeated Row rows = 4;
   uint64 row_count = 5;
   // Present for the active block while it holds the cursor.
   Cursor cursor = 6;
+  // The block revision this patch applies to. A client whose rows of the block are from
+  // another revision drops them (and fetches again) instead of patching them. (C-1.2)
+  uint64 base_revision = 7;
 }
 
 message BlockOpened {
@@ -358,6 +388,8 @@ message DocumentOp {
 }
 
 // Stream frame. `seq` is strictly increasing per document, with no gaps per subscriber.
+// Every revision change of a block reaches every subscriber: as `rows` for blocks inside the
+// subscriber's window, as `block_changed` otherwise (C-1.2).
 message DocumentDelta {
   bytes document_id = 1;
   uint64 seq = 2;

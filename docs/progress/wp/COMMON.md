@@ -30,6 +30,10 @@ pwsh scripts/cargo-slot.ps1 check -p <crate> --all-targets --target aarch64-appl
 - A hook blocks raw `cargo check|build|test|clippy|run|nextest|install|bench|doc`. Always use
   the wrapper. `cargo fmt`, `cargo metadata`, `cargo tree`, `cargo add`, `cargo deny` are fine.
 - Never pass `--release`.
+- Worktrees start from an old commit: `git merge main` first. If `xtask hygiene` then reports
+  `scripts/cargo-slot:1: line-endings`, your working copy of that file is a stale CRLF copy
+  (the index is LF): delete the file and `git checkout -- scripts/cargo-slot`. Nothing tracked
+  changes.
 
 ## Workspace conventions
 
@@ -87,3 +91,10 @@ The human works and plays on this PC while agents run. Therefore:
 - **Performance numbers taken while the machine is busy are indicative only.** Say so; do not
   present them as passing or failing a spec metric.
 - Use unique file names in the shared scratchpad directory (other agents write there too).
+- **Never act on a process you did not start.** Terminate, signal, or suspend only a process
+  your test created and still holds a handle to, or the members of a Job Object your test
+  owns. Never kill by name, by a PID read from output or a file, or by walking parent links in
+  the process table: process IDs are reused, and a walk has already matched a program of the
+  person using this machine (WP M1-06). Read-only walks must check that a child is not older
+  than its parent and hold the parent's handle open while looking. Never generate console
+  control events or signals on a console or process group you share with anything else.
