@@ -35,7 +35,7 @@ Status: `todo` → `running` → `review` → `merged` (or `blocked`). One row p
 | M0-L2 | lead | `console-domain` v0.1 (IDs, ExecEnv/EnvPath, LaunchSpec, session FSM) | merged | main | gate below |
 | M0-L3 | lead | `console-protocol` v0.1 (schema, framing, negotiation, handshake) | merged | main | gate below |
 | M0-L4 | lead | GPUI pin (ADR-016) | merged | main | resolve only; build in M0-07 |
-| M0-01 | crate-implementer | `console-platform::ipc` — named pipe / Unix socket endpoint | review | worktree-agent-adaad2f5a75300dfa | pending |
+| M0-01 | crate-implementer | `console-platform::ipc` — named pipe / Unix socket endpoint | fix round 1 | worktree-agent-adaad2f5a75300dfa | APPROVE_WITH_FOLLOWUPS; follow-ups 1-6 sent back (unix server-UID check, refuse-not-repair, ADR-019 directories) |
 | M0-02 | crate-implementer | `console-platform` dirs, single instance, detached spawn | running | worktree | |
 | M0-03 | crate-implementer | VT-library comparison spike → ADR-011 | running | worktree | |
 | M0-04 | crate-implementer | ConPTY evaluation spike → ADR-015 | running | worktree | |
@@ -71,7 +71,7 @@ Status: `todo` → `running` → `review` → `merged` (or `blocked`). One row p
 
 ## Decisions (ADRs)
 
-010 IPC protocol · 012 platform tiers + verification policy (**Q1**) · 016 GPUI pin · 017 toolchain/tooling · 018 direct PTY bindings.
+010 IPC protocol · 019 unix runtime directory · 012 platform tiers + verification policy (**Q1**) · 016 GPUI pin · 017 toolchain/tooling · 018 direct PTY bindings.
 Pending from spikes: 011 VT library (M0-03) · 015 ConPTY build (M0-04) · 009 daemon replacement (M2, Spike D) · 013 WSL host (M1, Spike E) · 014 installer (M5).
 
 ## Deviations from the kickoff prompt (spec wins)
@@ -99,3 +99,4 @@ Pending from spikes: 011 VT library (M0-03) · 015 ConPTY build (M0-04) · 009 d
 - F-5 (from M0-07 review, for WP M0-10): assert visible text in `console-ui` tests (today only a constant is checked); put `uia_probe.ps1` into a gate so an accidental accessibility opt-out in `run()` is caught; replace the substring manifest check with the `cargo xtask hygiene` graph rule; assert the title on the opened window.
 - F-6: Rust 1.97.1 builds the pinned GPUI (M0-07): no toolchain change. AccessKit: Windows verified at runtime; macOS and Linux present in source, unverified (pending CI). GPUI build cost: first `check -p console-ui` 1 m 30 s (+0.5 GB), test build 2 m 07 s (+0.76 GB, ~3 GB build RAM), `console.exe` 13.9 MB, idle app 51 MB. Always gate UI crates with exactly `-p console-ui -p console`.
 - F-7: `apps/console` is a console-subsystem binary for now (a conhost child appears); the GUI-subsystem switch and CLI attach behaviour (spec §6.1) are scheduled with the CLI work.
+- F-8 (M0-01 review, for the M5 security review / F-046): unverified whether an unelevated daemon can read an elevated client's token for the peer check; macOS full-backlog `ECONNREFUSED` behaviour; the PID-based peer check is weaker than a token-based one (the DACL is the real barrier).
