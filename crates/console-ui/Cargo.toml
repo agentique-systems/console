@@ -74,6 +74,12 @@ workspace = true
 [dependencies.async-channel]
 version = "2.5"
 
-# The reducer of the toy resource is tested against a model of the daemon's event log.
+# --- WP M1-14: terminal input (`src/input`) -----------------------------------------------------
+# The key, paste, mouse, and focus encoders (spec §7.4). Pure: no I/O and no GPUI.
+[dependencies.console-input]
+workspace = true
+
+# Property tests of the input state machine (`tests/input_state.rs`) and of the toy resource's
+# reducer against a model of the daemon's event log (WP M0-10, `src/daemon/toy.rs`).
 [dev-dependencies.proptest]
 workspace = true

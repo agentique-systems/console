@@ -30,6 +30,7 @@
 
 pub mod blocks;
 pub mod daemon;
+pub mod input;
 mod root;
 pub mod terminal;
 

@@ -1,60 +1,60 @@
 //! Requests to stop that reach the daemon from outside the IPC protocol: console control
-//! events and termination signals (brief item 9; WP M0-04 review).
+//! events and termination signals (brief item 9; WP M0-04 review; spec §6.7, §11.4).
 //!
-//! A detached daemon has no console and gets no control events. In `--foreground` mode it
-//! shares the console of the terminal or IDE that started it, so Ctrl-C reaches it. The PTY
-//! layer clears the process-wide "ignore Ctrl-C" attribute when it spawns sessions, so the
-//! daemon must not rely on being immune: it handles the event.
+//! The PTY layer clears the process-wide "ignore Ctrl-C" attribute when it spawns sessions, so
+//! the daemon must not rely on being immune: it handles these events.
+//!
+//! # What is graceful
+//!
+//! The daemon installs `console_platform::control::ControlHandler` at start, **always**, with
+//! or without `--foreground`: a detached daemon has no console, so on Windows the handler
+//! simply never fires there, while on Linux and macOS a detached daemon is exactly what
+//! `SIGTERM` (service managers, `kill`) and `SIGHUP` are sent to.
+//!
+//! | Platform | Graceful stop on |
+//! |---|---|
+//! | Windows | Ctrl-C, Ctrl-Break, closing the console window, and logoff or system shutdown where Windows delivers them to a console process. For the last three Windows ends the process when the handler returns and after 5 s at the latest (`CLOSE_GRACE`), so the shutdown has that long. |
+//! | Linux, macOS | `SIGINT`, `SIGTERM`, `SIGHUP` (compile-checked only until CI runs there). |
 //!
 //! **Shutdown path:** such a request stops the daemon the way a forced `DaemonStop` does. The
-//! endpoint closes, every connection gets up to [`Limits::flush_timeout`] to receive what is
-//! queued for it, live resources end with the process, and the exit code is 0.
+//! endpoint closes, every connection gets up to [`Limits::flush_timeout`] (2 s) to receive
+//! what is queued for it, live resources end with the process, and the exit code is 0.
+//!
+//! **A second interrupt forces the exit.** When a stop has already been requested through
+//! the handler and another Ctrl-C (`SIGINT`) arrives, the daemon does not wait for its
+//! shutdown any longer: the process exits at once with
+//! [`exit_code::FORCED`](crate::exit_code::FORCED). That is the way out of a shutdown that
+//! hangs.
+//!
+//! An event this build does not know (`ControlEvent` is non-exhaustive) is a request to stop.
 //!
 //! # The seam
 //!
-//! The daemon is platform-neutral (spec §11.1 rule 4), so the operating-system side lives
-//! behind [`ControlEvents`], which has two halves:
+//! The daemon is platform-neutral (spec §11.1 rule 4). Between the platform's handler, whose
+//! callback runs on a thread of the operating system's choosing and may block, and the
+//! daemon's async serving loop sits [`bridge`], with two halves:
 //!
-//! * [`ControlEvents::stop_requested`] — the daemon learns that it should stop;
-//! * [`ControlEvents::shutdown_finished`] — the source learns that the daemon *has* stopped.
+//! * [`StopSink`] goes into the callback: [`on_event`] is the whole policy;
+//! * [`BridgedEvents`] goes to the daemon as its [`ControlEvents`]:
+//!   [`ControlEvents::stop_requested`] is how the daemon learns that it should stop, and
+//!   [`ControlEvents::shutdown_finished`] is how the callback learns that the daemon *has*
+//!   stopped. The second half exists because of console close and logoff on Windows: the
+//!   process is ended as soon as the callback returns, so the callback has to block until the
+//!   daemon is done.
 //!
-//! The second half exists because of how Windows delivers "the console is closing" and
-//! "the user is logging off": the process is ended as soon as the handler returns. A handler
-//! therefore has to block until the daemon has finished stopping (or the OS's grace period is
-//! over), and something must tell it when that is.
-//!
-//! # What is wired today
-//!
-//! [`CtrlC`] wraps `tokio::signal::ctrl_c`, which is all that exists on every platform
-//! without OS-specific code: Ctrl-C on Windows, `SIGINT` on Linux and macOS. Ctrl-Break,
-//! console close, logoff, `SIGTERM`, and `SIGHUP` still end the process through the operating
-//! system's default action, without the flush.
-//!
-//! # Wiring the platform adapter (WP M0-13)
-//!
-//! `console_platform::control::ControlHandler::install` takes a callback that runs on an OS
-//! thread and may block. [`bridge`] is the other end of that callback:
-//!
-//! ```text
-//! let (sink, events) = consoled::control::bridge();
-//! let _handler = ControlHandler::install(move |event| match event {
-//!     // The OS ends the process when this returns: wait for the daemon.
-//!     ControlEvent::Close | ControlEvent::Terminate => {
-//!         sink.request_stop_and_wait(CLOSE_GRACE);
-//!     }
-//!     _ => sink.request_stop(),
-//! })?;
-//! // ... and pass `events` to the daemon instead of `CtrlC`.
-//! ```
+//! The tests never produce a real control event or signal (the console is shared with the
+//! test runner and with a person); they call [`on_event`] and the bridge directly.
 //!
 //! [`Limits::flush_timeout`]: crate::hub::Limits::flush_timeout
 
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use console_platform::control::ControlEvent;
 use tokio::sync::Notify;
 
 /// Completes when the daemon is asked to stop; an error means the source could not be
@@ -74,7 +74,7 @@ pub trait ControlEvents: Send {
     fn shutdown_finished(&mut self) {}
 }
 
-/// No source: a detached daemon has no console.
+/// No source at all, for tests of the serving loop.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoControlEvents;
 
@@ -84,21 +84,13 @@ impl ControlEvents for NoControlEvents {
     }
 }
 
-/// Ctrl-C on Windows, `SIGINT` on Linux and macOS. The process survives the handler, so
-/// nothing waits for [`ControlEvents::shutdown_finished`].
-#[derive(Debug, Clone, Copy, Default)]
-pub struct CtrlC;
-
-impl ControlEvents for CtrlC {
-    fn stop_requested(&mut self) -> StopRequested {
-        Box::pin(tokio::signal::ctrl_c())
-    }
-}
-
 /// What the two ends of a [`bridge`] share.
 #[derive(Debug, Default)]
 struct Bridge {
-    requested: Notify,
+    /// Wakes the daemon's serving loop.
+    wake: Notify,
+    /// Whether a stop has been requested through the sink.
+    requested: AtomicBool,
     finished: Mutex<bool>,
     changed: Condvar,
 }
@@ -117,9 +109,13 @@ pub struct StopSink {
 }
 
 impl StopSink {
-    /// Asks the daemon to stop and returns at once. Further calls change nothing.
-    pub fn request_stop(&self) {
-        self.bridge.requested.notify_one();
+    /// Asks the daemon to stop and returns at once. Returns `true` for the request that
+    /// started the stop and `false` when one had already been made through this bridge, which
+    /// then changes nothing.
+    pub fn request_stop(&self) -> bool {
+        let first = !self.bridge.requested.swap(true, Ordering::SeqCst);
+        self.bridge.wake.notify_one();
+        first
     }
 
     /// Asks the daemon to stop, then blocks the calling thread until the daemon has finished
@@ -149,6 +145,12 @@ impl StopSink {
         }
         *finished
     }
+
+    /// Whether the daemon has said that its shutdown is finished.
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        *self.bridge.finished.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// The end of a [`bridge`] that the daemon holds.
@@ -161,7 +163,7 @@ impl ControlEvents for BridgedEvents {
     fn stop_requested(&mut self) -> StopRequested {
         let bridge = Arc::clone(&self.bridge);
         Box::pin(async move {
-            bridge.requested.notified().await;
+            bridge.wake.notified().await;
             Ok(())
         })
     }
@@ -186,9 +188,40 @@ pub fn bridge() -> (StopSink, BridgedEvents) {
     (StopSink { bridge: Arc::clone(&bridge) }, BridgedEvents { bridge })
 }
 
+/// The daemon's whole reaction to one control event; the body of the callback it gives to
+/// `console_platform::control::ControlHandler::install`. Runs on the platform's delivery
+/// thread, which delivers one event at a time, in order.
+///
+/// * `Close`, `Terminate`: ask for a stop and **block** until the daemon has finished
+///   stopping, for `grace` at most. On Windows the process is ended when this returns.
+/// * `Interrupt`: ask for a stop and return. If a stop had already been requested through
+///   this sink, call `force_exit` instead: the user is not willing to wait.
+/// * `Break`, and any event a later platform version adds: ask for a stop and return.
+///
+/// `force_exit` ends the process in production
+/// ([`exit_code::FORCED`](crate::exit_code::FORCED)); the tests pass a recorder.
+pub fn on_event(sink: &StopSink, event: ControlEvent, grace: Duration, force_exit: &dyn Fn()) {
+    match event {
+        ControlEvent::Close | ControlEvent::Terminate => {
+            let finished = sink.request_stop_and_wait(grace);
+            tracing::info!(?event, finished, "stop request from the operating system handled");
+        }
+        ControlEvent::Interrupt => {
+            if !sink.request_stop() {
+                tracing::warn!("second interrupt during the shutdown: exiting at once");
+                force_exit();
+            }
+        }
+        // `Break`, and whatever the enum grows: never ignore a request to stop.
+        _ => {
+            sink.request_stop();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     use super::*;
 
@@ -199,6 +232,16 @@ mod tests {
         tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap()
     }
 
+    /// Whether the daemon side of the bridge is asked to stop (waits for it, generously).
+    fn daemon_was_asked(events: &mut BridgedEvents) -> bool {
+        let requested = events.stop_requested();
+        runtime().block_on(async { tokio::time::timeout(STEP, requested).await }).is_ok()
+    }
+
+    fn must_not_force() {
+        panic!("a first request must not force the exit");
+    }
+
     #[test]
     fn a_request_from_another_thread_reaches_the_daemon_side() {
         let (sink, mut events) = bridge();
@@ -206,65 +249,111 @@ mod tests {
         let thread = std::thread::spawn(move || sink.request_stop());
         let result = runtime().block_on(async { tokio::time::timeout(STEP, requested).await });
         assert!(matches!(result, Ok(Ok(()))), "{result:?}");
-        thread.join().unwrap();
+        assert!(thread.join().unwrap(), "the first request reports that it started the stop");
     }
 
     #[test]
-    fn a_request_made_before_anybody_listens_is_not_lost() {
+    fn a_request_made_before_anybody_listens_is_not_lost_and_only_the_first_counts() {
         let (sink, mut events) = bridge();
-        sink.request_stop();
-        sink.request_stop();
-        let requested = events.stop_requested();
-        let result = runtime().block_on(async { tokio::time::timeout(STEP, requested).await });
-        assert!(matches!(result, Ok(Ok(()))), "{result:?}");
+        assert!(sink.request_stop());
+        assert!(!sink.request_stop());
+        assert!(!sink.request_stop());
+        assert!(daemon_was_asked(&mut events));
     }
 
-    /// The reason the seam has two halves: the callback returns only when the daemon has
-    /// finished stopping, not when it has merely been asked to.
+    /// Every kind of event stops the daemon; none is ignored.
     #[test]
-    fn a_waiting_callback_is_released_by_shutdown_finished_and_not_before() {
-        let (sink, mut events) = bridge();
-        let returned = Arc::new(AtomicBool::new(false));
-        let callback = {
-            let returned = Arc::clone(&returned);
-            std::thread::spawn(move || {
-                let finished = sink.request_stop_and_wait(STEP);
-                returned.store(true, Ordering::SeqCst);
-                finished
-            })
-        };
+    fn interrupt_and_break_ask_for_a_stop_and_return_at_once() {
+        for event in [ControlEvent::Interrupt, ControlEvent::Break] {
+            let (sink, mut events) = bridge();
+            let begun = Instant::now();
+            on_event(&sink, event, STEP, &must_not_force);
+            assert!(begun.elapsed() < Duration::from_secs(5), "{event:?} must not wait");
+            assert!(daemon_was_asked(&mut events), "{event:?}");
+            assert!(!sink.is_finished());
+        }
+    }
 
-        // The daemon hears the request and takes its time to stop.
-        let requested = events.stop_requested();
-        runtime().block_on(async { tokio::time::timeout(STEP, requested).await }).unwrap().unwrap();
-        std::thread::sleep(Duration::from_millis(200));
-        assert!(!returned.load(Ordering::SeqCst), "the callback returned before the shutdown");
+    /// The reason the seam has two halves: for the events after which Windows ends the
+    /// process, the callback returns only when the daemon has finished stopping.
+    #[test]
+    fn close_and_terminate_wait_until_shutdown_finished_and_not_longer() {
+        for event in [ControlEvent::Close, ControlEvent::Terminate] {
+            let (sink, mut events) = bridge();
+            let returned = Arc::new(AtomicBool::new(false));
+            let callback = {
+                let (sink, returned) = (sink.clone(), Arc::clone(&returned));
+                std::thread::spawn(move || {
+                    on_event(&sink, event, STEP, &must_not_force);
+                    returned.store(true, Ordering::SeqCst);
+                })
+            };
 
-        events.shutdown_finished();
-        assert!(callback.join().unwrap(), "the callback must learn that the shutdown finished");
-        assert!(returned.load(Ordering::SeqCst));
+            // The daemon hears the request and takes its time to stop.
+            assert!(daemon_was_asked(&mut events), "{event:?}");
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!returned.load(Ordering::SeqCst), "{event:?} returned before the shutdown");
+
+            events.shutdown_finished();
+            callback.join().unwrap();
+            assert!(returned.load(Ordering::SeqCst) && sink.is_finished());
+        }
     }
 
     #[test]
     fn a_waiting_callback_gives_up_after_the_grace_period() {
         let (sink, _events) = bridge();
         let begun = Instant::now();
-        assert!(!sink.request_stop_and_wait(Duration::from_millis(150)));
+        on_event(&sink, ControlEvent::Close, Duration::from_millis(150), &must_not_force);
         assert!(begun.elapsed() >= Duration::from_millis(150));
         assert!(begun.elapsed() < STEP);
+        assert!(!sink.is_finished());
+        assert!(!sink.request_stop_and_wait(Duration::ZERO));
     }
 
     #[test]
     fn a_daemon_that_is_dropped_releases_the_callback() {
         let (sink, events) = bridge();
-        let callback = std::thread::spawn(move || sink.request_stop_and_wait(STEP));
+        let callback = {
+            let sink = sink.clone();
+            std::thread::spawn(move || sink.request_stop_and_wait(STEP))
+        };
         std::thread::sleep(Duration::from_millis(50));
         drop(events);
         assert!(callback.join().unwrap());
         // Later callers return at once.
-        let (sink, events) = bridge();
-        drop(events);
         assert!(sink.request_stop_and_wait(STEP));
+    }
+
+    /// The way out of a shutdown that hangs: a second Ctrl-C does not wait for it.
+    #[test]
+    fn a_second_interrupt_forces_the_exit_and_a_first_one_never_does() {
+        let forced = AtomicUsize::new(0);
+        let force = || {
+            forced.fetch_add(1, Ordering::SeqCst);
+        };
+        let (sink, mut events) = bridge();
+
+        on_event(&sink, ControlEvent::Interrupt, STEP, &force);
+        assert_eq!(forced.load(Ordering::SeqCst), 0, "the first interrupt stops gracefully");
+        assert!(daemon_was_asked(&mut events));
+
+        // The shutdown is in progress (nobody has called `shutdown_finished`).
+        on_event(&sink, ControlEvent::Interrupt, STEP, &force);
+        assert_eq!(forced.load(Ordering::SeqCst), 1);
+        on_event(&sink, ControlEvent::Interrupt, STEP, &force);
+        assert_eq!(forced.load(Ordering::SeqCst), 2, "every further interrupt forces as well");
+
+        // An interrupt after a stop that another event started forces too ...
+        let (sink, _events) = bridge();
+        on_event(&sink, ControlEvent::Break, STEP, &force);
+        assert_eq!(forced.load(Ordering::SeqCst), 2);
+        on_event(&sink, ControlEvent::Interrupt, STEP, &force);
+        assert_eq!(forced.load(Ordering::SeqCst), 3);
+
+        // ... but only an interrupt does: repeated Ctrl-Break stays a plain stop request.
+        on_event(&sink, ControlEvent::Break, STEP, &force);
+        assert_eq!(forced.load(Ordering::SeqCst), 3);
     }
 
     #[test]
@@ -272,6 +361,6 @@ mod tests {
         let requested = NoControlEvents.stop_requested();
         let result = runtime()
             .block_on(async { tokio::time::timeout(Duration::from_millis(100), requested).await });
-        assert!(result.is_err(), "a daemon without a console must not be stopped by one");
+        assert!(result.is_err(), "a serving loop without a source must not be stopped by one");
     }
 }

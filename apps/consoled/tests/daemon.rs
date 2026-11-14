@@ -320,6 +320,66 @@ fn a_client_that_reads_its_replies_late_is_held_back_and_not_disconnected() {
     assert_eq!(client_count(&other), 2);
 }
 
+/// Flood, never read, then leave. One connection sends far more requests than the daemon's
+/// queue holds and closes without having read a byte. The daemon forgets it promptly: the
+/// client count returns, nothing else changed, and the next client is served as usual.
+#[test]
+fn a_flooding_client_that_closes_without_reading_is_forgotten() {
+    use std::io::Write;
+
+    const REQUESTS: u64 = 60_000;
+    let daemon = TestDaemon::start("flood");
+    let other = daemon.client();
+    let toy = other.toy_create(0).unwrap();
+    let before = other.daemon_status().unwrap();
+    assert_eq!((before.client_count, before.live_resource_count), (1, 1));
+
+    let raw = Raw::connect_unread(&daemon.channel);
+    let hello = console_protocol::handshake::hello(
+        pb::ClientKind::Cli,
+        "0.0.1-test",
+        CLIENT_SUPPORTED,
+        &[],
+    );
+    let frames = std::iter::once(pb::ClientFrame {
+        request_id: 1,
+        operation_id: Vec::new(),
+        body: Some(Request::Hello(hello)),
+    })
+    .chain((0..REQUESTS).map(|i| pb::ClientFrame {
+        request_id: 2 + i,
+        operation_id: Vec::new(),
+        body: Some(Request::Ping(pb::PingRequest { nonce: i })),
+    }));
+    let bytes = common::encode_frames(frames);
+    let mut stream = raw.clone_stream();
+    let writing = std::thread::spawn(move || stream.write_all(&bytes));
+    assert!(wait_until(STEP, || client_count(&other) == 2), "the flooding client did not connect");
+    // Let the flood back up against the daemon, which holds the requests back: however long
+    // this waits, the write cannot finish while nobody reads the replies.
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!writing.is_finished(), "the daemon swallowed the whole flood");
+
+    // The client leaves without having read anything. Closing its end also ends its own
+    // blocked write.
+    drop(raw);
+    let written = writing.join().expect("the writing thread");
+    assert!(written.is_err(), "the flood cannot have been written completely");
+
+    let begun = Instant::now();
+    assert!(
+        wait_until(STEP, || client_count(&other) == 1),
+        "the daemon still counts a client that is gone:\n{}",
+        daemon.log()
+    );
+    println!("flood then close: forgotten {:?} after the client closed", begun.elapsed());
+    // Nothing but that client's own bookkeeping changed (spec §4.5 invariant).
+    let after = other.daemon_status().unwrap();
+    assert_eq!((after.pid, after.client_count, after.live_resource_count), (before.pid, 1, 1));
+    assert_eq!(other.toy_bump(toy).unwrap(), 1);
+    assert_eq!(daemon.client().ping(9).unwrap(), 9);
+}
+
 // --- The log belongs to the lock holder (spec §6.7) ------------------------------------------
 
 /// A daemon that finds the channel taken leaves quietly: it must not rotate, truncate, or
@@ -364,9 +424,17 @@ fn a_second_daemon_does_not_rotate_the_serving_daemons_log() {
     assert_eq!(size_after, size_before + last.len() as u64 + 1, "exactly one line was appended");
 
     // The serving daemon logs again: it holds the lock, so it rotates, and its new lines are
-    // in the file at the log's path, not in the one that was moved away.
+    // in the file at the log's path, not in the one that was moved away. It did not write the
+    // filler itself, so it learns of the size at its next look at the file, which it takes at
+    // the latest after 64 lines or one second of logging: keep it logging until then.
+    assert!(
+        wait_until(STEP, || {
+            drop(daemon.client());
+            rotated.exists()
+        }),
+        "the lock holder did not rotate its full log"
+    );
     let client = daemon.client();
-    assert!(wait_until(STEP, || rotated.exists()), "the lock holder did not rotate its full log");
     assert!(
         wait_until(STEP, || daemon.log().contains("client connected")),
         "the serving daemon lost its log after the rotation:\n{}",
