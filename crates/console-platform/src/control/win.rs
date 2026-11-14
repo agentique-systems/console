@@ -22,6 +22,14 @@
 //! * **Every routine thread hands its event to one delivery thread** and waits until the
 //!   callback has returned. That makes delivery serial and ordered by arrival, and it keeps
 //!   the blocking contract of `Close`: the routine returns only after the callback did.
+//! * **There is one delivery thread for the process, and it never ends.** A callback that
+//!   never returns therefore stalls delivery for good, also for every handler that is
+//!   installed later: the thread stays inside the old callback (a dropped handler's call
+//!   that has begun runs to its end; a thread cannot be taken out of foreign code). What
+//!   still works then: events of a handler are declined when the queue is full and when the
+//!   handler is dropped, both without the delivery thread. So the only routine thread that
+//!   waits for good is the one whose event the callback is busy with, and Windows' own
+//!   limit for `Close` applies as ever.
 //! * **The queue is bounded** ([`QUEUE_CAPACITY`]). Every waiting event is a blocked thread
 //!   that Windows created; behind a callback that does not return they would pile up without
 //!   limit. An event that finds the queue full is declined (`FALSE`), like an event without a
@@ -132,6 +140,10 @@ pub(super) fn install(generation: u64, _callback: Arc<Callback>) -> io::Result<I
 }
 
 /// The delivery thread: runs the callback for one event at a time, in order of arrival.
+///
+/// It is the only one in the process and it never ends. While it is inside a callback,
+/// nothing else is delivered: a callback that never returns stalls every later event, also
+/// those of handlers that are installed afterwards (see the module documentation).
 fn deliver() {
     loop {
         let delivery = {

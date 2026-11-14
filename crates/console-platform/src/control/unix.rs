@@ -10,16 +10,38 @@
 //!
 //! Installing writes a [`BEGIN`] mark, dropping writes an [`END`] mark, and the delivery
 //! thread takes the callback of the next handler from [`EPOCHS`] at every `BEGIN`. So a
-//! signal byte between two marks belongs to exactly one handler:
+//! signal byte between two marks belongs to exactly one handler, and the delivery thread
+//! never has to guess:
 //!
-//! * a signal that the handler function consumed before the drop is still delivered to the
+//! * a signal that the handler function recorded before the drop is still delivered to the
 //!   callback of the dropped handler, after `drop` has returned. It cannot be given back to
 //!   the OS (its default action did not run and will not), and it is never delivered to a
 //!   handler that is installed later;
-//! * a byte outside every pair of marks comes from a signal that was caught while the handler
-//!   was being dropped (the handler function had started, its write landed after `END`). The
-//!   previous action is back in place by then, so the delivery thread raises the signal
-//!   again and that action decides.
+//! * no byte is written outside a pair of marks. Dropping first puts the previous actions
+//!   back, then disarms the handler function ([`ARMED`]), then **waits until no handler
+//!   function is running** ([`IN_FLIGHT`]), and only then writes `END`. A function that saw
+//!   "armed" has finished its write before the mark; one that sees "disarmed" does not
+//!   write.
+//!
+//! # A signal in the instant of the drop
+//!
+//! The kernel can have chosen the handler function for a signal just before the previous
+//! action was put back, so that the function runs when the handler is already disarmed.
+//! That signal is not swallowed: the function **raises it again**. The signal is blocked
+//! while its handler function runs, so the raised one is taken when the function returns, by
+//! the action that is in place then.
+//!
+//! * As a rule that is the restored action: `drop` is still waiting for this very function.
+//! * The one exception cannot be closed from user space: a function that the kernel has
+//!   dispatched but that has not executed its first instruction is invisible, so `drop` can
+//!   finish, and another handler can be installed, before it runs. Such a signal is handled
+//!   as what it then is, a signal that arrives at that moment: recorded for the handler that
+//!   is installed then, or raised again for the action that is in place then.
+//! * Raising again must not loop. If other code has installed its own action over ours and
+//!   calls the function it found there (ours), it would call it again for the raised signal.
+//!   So when a restore finds such an action, that signal is marked for good ([`CHAINED`]):
+//!   from then on a disarmed call for it does nothing at all, and the signal in the instant
+//!   of a drop is lost for that one signal, in that one situation.
 //!
 //! # Details that matter
 //!
@@ -37,7 +59,7 @@
 //!   is caught in between is discarded by the delivery thread ([`Epoch::ignored`]).
 //! * Dropping the handler puts back the actions that were in place before, unless other code
 //!   has replaced ours in the meantime; then that code's action is left alone, and the
-//!   handler function does nothing if that code calls it ([`ARMED`]).
+//!   handler function does nothing if that code calls it ([`CHAINED`]).
 //! * **`fork`.** Both ends of the pipe are close-on-exec, and `exec` resets handled signals
 //!   to their default action, so child programs are not affected. Between `fork` and `exec`
 //!   the child still has the handler function and the pipe; the function compares the
@@ -45,7 +67,11 @@
 //!   the parent's pipe.
 //!   A forked child that does not call `exec` cannot install a handler of its own.
 //! * If the delivery thread cannot read the pipe any more, it puts the previous actions back
-//!   before it ends, so that signals are not swallowed, and later installs fail.
+//!   before it ends, so that signals are not swallowed, and later installs fail. An install
+//!   that runs at the same moment sees this under the lock that guards the actions
+//!   ([`SAVED`]): either it fails, or its actions are the ones that are put back.
+//! * Delivery is serial for the whole process. A callback that never returns stalls every
+//!   later signal, also those of handlers that are installed afterwards.
 //!
 //! # What only a run on Linux and macOS can show (pending CI)
 //!
@@ -53,7 +79,9 @@
 //! `tests/control.rs`, have to run in CI, which must also exercise: a run under `nohup`
 //! (`SIGHUP` stays ignored, the tests skip visibly); a child program started while a handler
 //! is installed (default actions after `exec`, no descriptor of the pipe inherited); a signal
-//! sent to a child between `fork` and `exec`.
+//! sent to a child between `fork` and `exec`; a pipe that is full (64 KiB of signals behind
+//! a blocked callback: further signals are dropped, a mark waits and then fails); and
+//! signals sent from another thread while the handler is being dropped, many times over.
 
 use std::collections::VecDeque;
 use std::io::{self, Read};
@@ -62,7 +90,7 @@ use std::os::fd::AsRawFd;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use libc::c_int;
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
@@ -90,10 +118,23 @@ static WAKE_FD: AtomicI32 = AtomicI32::new(-1);
 /// different ID and must not write into the pipe.
 static OWNER_PID: AtomicI32 = AtomicI32::new(0);
 
-/// Whether the handler function writes at all: from just before the actions are installed
-/// until just after they are put back. Outside that time the function can only be running
-/// because other code kept its address and calls it; it then does nothing.
+/// Whether the handler function records signals: from just before the actions are installed
+/// until just after they are put back. Read and written with `SeqCst`, together with
+/// [`IN_FLIGHT`]: see [`disarm`].
 static ARMED: AtomicBool = AtomicBool::new(false);
+
+/// How many calls of the handler function are between their first and their last
+/// instruction, in the process that owns the pipe.
+static IN_FLIGHT: AtomicU32 = AtomicU32::new(0);
+
+/// One bit per entry of [`SIGNALS`] for which other code was once found to have installed
+/// its own action over ours, and so may call the handler function at any time. Never
+/// cleared: that code keeps our address for as long as it likes. A disarmed call for such a
+/// signal does nothing.
+static CHAINED: AtomicU32 = AtomicU32::new(0);
+
+/// How long [`disarm`] waits for running handler functions, which take microseconds.
+const HANDLER_WAIT: Duration = Duration::from_secs(1);
 
 /// Set when the delivery thread has ended. Nothing would be delivered any more.
 static DEAD: AtomicBool = AtomicBool::new(false);
@@ -105,7 +146,8 @@ static PIPE: Mutex<Option<io::PipeWriter>> = Mutex::new(None);
 /// The handlers whose [`BEGIN`] mark is in the pipe and has not been read yet, oldest first.
 static EPOCHS: Mutex<VecDeque<Arc<Epoch>>> = Mutex::new(VecDeque::new());
 
-/// The signal actions that the live handler replaced, to be put back.
+/// The signal actions that the live handler replaced, to be put back. The lock also orders
+/// an install against the end of the delivery thread ([`DEAD`] is set and read under it).
 static SAVED: Mutex<Vec<(c_int, libc::sigaction)>> = Mutex::new(Vec::new());
 
 /// Held while an install exchanges the signal actions. The delivery thread passes through it
@@ -169,8 +211,8 @@ compile_error!(
 );
 
 /// The handler function. Runs on whatever thread the kernel picks, at any point of its
-/// execution, so it uses only async-signal-safe operations: atomic loads, `getpid`, `write`,
-/// `signal`, `raise`, and reading and writing `errno`.
+/// execution, so it uses only async-signal-safe operations: atomic operations, `getpid`,
+/// `write`, `signal`, `raise`, and reading and writing `errno`.
 extern "C" fn on_signal(signal: c_int) {
     let errno = errno_location();
     // SAFETY: `errno` is the valid address of this thread's `errno`.
@@ -187,15 +229,30 @@ extern "C" fn on_signal(signal: c_int) {
             libc::signal(signal, libc::SIG_DFL);
             libc::raise(signal);
         }
-    } else if ARMED.load(Ordering::Relaxed) {
-        let fd = WAKE_FD.load(Ordering::Relaxed);
-        // Signal numbers handled here are below 65; zero is no signal and the reader skips it.
-        let byte = u8::try_from(signal).unwrap_or(0);
-        // SAFETY: `write` is async-signal-safe. `fd` is the write end of a pipe that is
-        // never closed (`ARMED` is only set after the pipe exists), and the buffer is one
-        // readable byte. The descriptor is non-blocking; a full pipe fails with EAGAIN and
-        // the event is dropped (see the module documentation).
-        let _ = unsafe { libc::write(fd, (&raw const byte).cast(), 1) };
+    } else {
+        // Counted before `ARMED` is read: `disarm` clears `ARMED` and then waits for this
+        // count to reach zero, so a call that reads "armed" has written before the wait ends.
+        IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+        if ARMED.load(Ordering::SeqCst) {
+            let fd = WAKE_FD.load(Ordering::Relaxed);
+            // Signal numbers handled here are below 65; zero is no signal and the reader
+            // skips it.
+            let byte = u8::try_from(signal).unwrap_or(0);
+            // SAFETY: `write` is async-signal-safe. `fd` is the write end of a pipe that is
+            // never closed (`ARMED` is only set after the pipe exists), and the buffer is one
+            // readable byte. The descriptor is non-blocking; a full pipe fails with EAGAIN
+            // and the event is dropped (see the module documentation).
+            let _ = unsafe { libc::write(fd, (&raw const byte).cast(), 1) };
+        } else if CHAINED.load(Ordering::Relaxed) & bit(signal) == 0 {
+            // Disarmed, and nobody else calls this function for this signal: the kernel
+            // chose it just before the previous action was put back. That action is in
+            // place now (it is restored before `ARMED` is cleared); hand the signal to it.
+            // It is taken when this function returns, and cannot come back here.
+            // SAFETY: `raise` is async-signal-safe; `signal` is one of the three catchable
+            // signals of this module.
+            unsafe { libc::raise(signal) };
+        }
+        IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
     }
     // The interrupted code must not see an `errno` that this handler changed.
     // SAFETY: as above.
@@ -235,19 +292,53 @@ fn exchange_action(signal: c_int, action: &libc::sigaction) -> io::Result<libc::
 }
 
 /// Puts back the actions in `saved`, each with one exchange. An action that is no longer
-/// ours was installed by other code after us: it is put back in turn and stays.
+/// ours was installed by other code after us: it is put back in turn and stays, and the
+/// signal is marked in [`CHAINED`], because that code may call the handler function.
 fn restore_actions(saved: &mut Vec<(c_int, libc::sigaction)>) {
     for (signal, previous) in saved.drain(..) {
         match exchange_action(signal, &previous) {
             Ok(replaced) if replaced.sa_sigaction == handler_address() => {}
             Ok(replaced) => {
+                CHAINED.fetch_or(bit(signal), Ordering::Relaxed);
                 tracing::debug!(signal, "the signal action was replaced by other code; kept");
                 if let Err(error) = exchange_action(signal, &replaced) {
                     tracing::warn!(signal, %error, "cannot put back the other code's action");
                 }
             }
-            Err(error) => tracing::warn!(signal, %error, "cannot restore the signal action"),
+            Err(error) => {
+                // Our action stays in place for this signal. A disarmed call must then not
+                // raise the signal (it would come straight back): mark it like a chained one.
+                CHAINED.fetch_or(bit(signal), Ordering::Relaxed);
+                tracing::warn!(signal, %error, "cannot restore the signal action");
+            }
         }
+    }
+}
+
+/// Ends the recording of signals: puts the previous actions back, disarms the handler
+/// function, and waits until no call of it is running. Afterwards the pipe gets no more
+/// signal bytes until the next install, so the caller's [`END`] mark really is the end.
+///
+/// The order matters. Actions first: a call that then reads "disarmed" finds the previous
+/// action in place and can raise its signal for it. `ARMED` before the wait, both `SeqCst`
+/// (as in the handler function, which counts itself before it reads `ARMED`): a call either
+/// is counted when the wait looks, or reads "disarmed".
+///
+/// The wait is for calls that take microseconds, never for the callback. It cannot deadlock
+/// on a signal taken by the calling thread: that handler function runs to its end before
+/// this code continues.
+fn disarm(saved: &mut Vec<(c_int, libc::sigaction)>) {
+    restore_actions(saved);
+    ARMED.store(false, Ordering::SeqCst);
+    let start = Instant::now();
+    while IN_FLIGHT.load(Ordering::SeqCst) != 0 {
+        if start.elapsed() >= HANDLER_WAIT {
+            // A thread stopped inside the handler function (a debugger, a stopped thread).
+            // Its byte may now land after the `END` mark; the delivery thread drops it.
+            tracing::warn!("a signal handler call did not finish; not waiting any longer");
+            return;
+        }
+        std::thread::yield_now();
     }
 }
 
@@ -273,9 +364,6 @@ fn write_mark(mark: u8) -> io::Result<()> {
 
 /// Creates the self-pipe and starts the delivery thread, once per process.
 fn ensure_delivery_thread() -> io::Result<()> {
-    if DEAD.load(Ordering::Relaxed) {
-        return Err(io::Error::other("the control event delivery thread has ended"));
-    }
     let mut pipe = lock(&PIPE);
     if pipe.is_some() {
         return Ok(());
@@ -324,10 +412,14 @@ fn deliver(mut pipe: io::PipeReader) {
         }
     };
     // Nobody reads the pipe from here on. Signals must not disappear into it: the previous
-    // actions come back, the handler function stops writing, and installs fail.
-    DEAD.store(true, Ordering::Relaxed);
-    restore_actions(&mut lock(&SAVED));
-    ARMED.store(false, Ordering::Relaxed);
+    // actions come back, the handler function stops recording, and installs fail. All of it
+    // under `SAVED`, which an install holds while it exchanges the actions: an install that
+    // was first has its actions put back here; one that comes later finds `DEAD` set.
+    {
+        let mut saved = lock(&SAVED);
+        DEAD.store(true, Ordering::Relaxed);
+        disarm(&mut saved);
+    }
     tracing::error!(%error, "cannot read control events; the previous signal actions are back");
 }
 
@@ -343,17 +435,12 @@ fn deliver_signal(signal: c_int, epoch: Option<&Epoch>) {
                 super::run(Arc::clone(&epoch.callback), event);
             }
         }
-        None => {
-            // Caught while the handler was being dropped; its byte landed after the `END`
-            // mark. The actions were put back before that mark was written, so raising the
-            // signal again hands it to whatever is in place now. It cannot come straight
-            // back here: the handler function only writes while `ARMED` is set, and then a
-            // `BEGIN` mark of a new handler is already in the pipe before this byte's copy.
-            tracing::debug!(signal, "signal caught during the drop of the handler; raised again");
-            // SAFETY: `raise` has no preconditions; `signal` is one of the three catchable
-            // signals of this module.
-            unsafe { libc::raise(signal) };
-        }
+        // Cannot happen while `disarm` works as described: every signal byte lies between
+        // the marks of its handler. (It would take a handler function that was stopped for
+        // longer than `HANDLER_WAIT`, or an `END` mark without its `BEGIN`.) The signal is
+        // not raised again here: by now a later handler may be installed, and an event of
+        // one handler must not reach another.
+        None => tracing::warn!(signal, "a signal outside every handler's marks was dropped"),
     }
 }
 
@@ -374,13 +461,20 @@ pub(super) fn install(_generation: u64, callback: Arc<Callback>) -> io::Result<I
     let exchanged = {
         let _settle = lock(&SETTLE);
         let mut saved = lock(&SAVED);
+        if DEAD.load(Ordering::Relaxed) {
+            // The delivery thread ended, perhaps a moment ago: nobody would read the mark
+            // or take the entry. Nothing has been armed or exchanged yet.
+            drop(saved);
+            let unused = lock(&EPOCHS).pop_back();
+            drop(unused); // not the last reference to the callback: `epoch` is another
+            return Err(io::Error::other("the control event delivery thread has ended"));
+        }
         // Armed before the first action is in place: a signal that arrives in the middle of
         // this block is not lost.
-        ARMED.store(true, Ordering::Relaxed);
+        ARMED.store(true, Ordering::SeqCst);
         let result = exchange_actions(&epoch, &mut saved);
         if result.is_err() {
-            restore_actions(&mut saved);
-            ARMED.store(false, Ordering::Relaxed);
+            disarm(&mut saved);
         }
         result
     };
@@ -420,13 +514,13 @@ impl Installed {
     /// Restores the previous behaviour; see "Dropping" in the documentation of
     /// [`ControlHandler`](super::ControlHandler).
     pub(super) fn restore(&mut self) {
-        // 1. The previous actions: a signal that arrives from now on is theirs.
-        restore_actions(&mut lock(&SAVED));
-        // 2. The handler function stops writing, should other code still call it.
-        ARMED.store(false, Ordering::Relaxed);
-        // 3. The mark: every signal byte before it belongs to this handler.
+        // 1. The previous actions come back, the handler function stops recording, and no
+        //    call of it is left running: no signal byte is written from here on.
+        disarm(&mut lock(&SAVED));
+        // 2. The mark: every signal byte in the pipe before it belongs to this handler, and
+        //    there is none after it.
         end_epoch();
-        // 4. The slot, last: the next handler's `BEGIN` mark can only follow this `END`.
+        // 3. The slot, last: the next handler's `BEGIN` mark can only follow this `END`.
         super::uninstall_callback();
     }
 }
@@ -628,24 +722,75 @@ mod tests {
         drop(handler);
     }
 
-    /// Other code that kept the address of the handler function and calls it after the drop
-    /// gets nothing done: no byte is written, so nothing is raised again.
+    static FOREIGN_CALLS: AtomicU32 = AtomicU32::new(0);
+
+    /// The handler function of "other code": counts its calls.
+    extern "C" fn foreign(_signal: c_int) {
+        FOREIGN_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn foreign_action() -> libc::sigaction {
+        let mut action = our_action();
+        action.sa_sigaction = foreign as extern "C" fn(c_int) as libc::sighandler_t;
+        action
+    }
+
+    /// A signal whose handler function runs when the handler is already disarmed is raised
+    /// again, for the action that is in place then. The function is called directly, as the
+    /// kernel would have called it for a signal that it dispatched just before the drop.
     #[test]
-    fn the_handler_function_does_nothing_while_no_handler_is_installed() {
+    fn a_signal_in_the_instant_of_the_drop_is_raised_for_the_restored_action() {
         let _exclusive = exclusive();
+        if CHAINED.load(Ordering::Relaxed) & bit(libc::SIGHUP) != 0 {
+            eprintln!("SKIP: SIGHUP is marked as chained in this process");
+            return;
+        }
+        // What was in place before the handler, and is again after it: a counting function.
+        let before = exchange_action(libc::SIGHUP, &foreign_action()).expect("install");
         drop(ControlHandler::install(|_| {}).expect("install"));
-        assert!(!ARMED.load(Ordering::Relaxed));
-        // With the default action in place, a byte for this call would be raised again by the
-        // delivery thread and end the test process.
-        on_signal(libc::SIGTERM);
-        std::thread::sleep(SHORT);
+        assert!(!ARMED.load(Ordering::SeqCst));
+        assert!(!is_ours(libc::SIGHUP), "the previous action is back");
+
+        let calls = FOREIGN_CALLS.load(Ordering::SeqCst);
+        on_signal(libc::SIGHUP);
+        // `raise` returns after the action has run, when the signal is not blocked.
+        assert_eq!(FOREIGN_CALLS.load(Ordering::SeqCst), calls + 1, "raised exactly once");
+        assert_eq!(IN_FLIGHT.load(Ordering::SeqCst), 0);
+
+        exchange_action(libc::SIGHUP, &before).expect("restore SIGHUP");
+    }
+
+    /// Other code that installed its action over ours, and calls the function it found
+    /// there, must not be called in a loop: a disarmed call for that signal does nothing.
+    #[test]
+    fn a_disarmed_call_from_other_code_neither_records_nor_raises() {
+        let _exclusive = exclusive();
+        let before = current_action(libc::SIGTERM);
         let (sender, received) = mpsc::channel();
         let handler = ControlHandler::install(move |event| {
             let _ = sender.send(event);
         })
         .expect("install");
-        assert!(received.recv_timeout(SHORT).is_err(), "nothing was carried over");
+        if !is_ours(libc::SIGTERM) {
+            eprintln!("SKIP: SIGTERM is ignored in this process");
+            return;
+        }
+        // The other code installs its action and keeps ours to call it.
+        let kept = exchange_action(libc::SIGTERM, &foreign_action()).expect("install");
+        assert_eq!(kept.sa_sigaction, handler_address());
         drop(handler);
+        assert!(!is_ours(libc::SIGTERM) && current_action(libc::SIGTERM).sa_sigaction != 0);
+        assert_ne!(CHAINED.load(Ordering::Relaxed) & bit(libc::SIGTERM), 0, "marked for good");
+
+        // Its call of our function, while no handler is installed. A raise would run
+        // `foreign`, which in real life would call our function again, and so on.
+        let calls = FOREIGN_CALLS.load(Ordering::SeqCst);
+        on_signal(libc::SIGTERM);
+        assert_eq!(FOREIGN_CALLS.load(Ordering::SeqCst), calls, "not raised");
+        // The callback is released (nothing was recorded for it after the `END` mark).
+        assert_eq!(received.recv_timeout(LONG).err(), Some(RecvTimeoutError::Disconnected));
+
+        exchange_action(libc::SIGTERM, &before).expect("restore SIGTERM");
     }
 
     #[test]
@@ -656,5 +801,7 @@ mod tests {
             drop(ControlHandler::install(|_| {}).expect("install"));
         }
         assert!(lock(&SAVED).is_empty());
+        assert!(!ARMED.load(Ordering::SeqCst));
+        assert_eq!(IN_FLIGHT.load(Ordering::SeqCst), 0);
     }
 }

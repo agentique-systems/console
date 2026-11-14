@@ -23,13 +23,18 @@
 //! callback is caught and logged.
 //!
 //! Because delivery is serial, an event waits while the callback is busy with an earlier one.
+//! There is one delivery thread per process, for good: **a callback that never returns stalls
+//! delivery for every later handler of the process as well.** A handler installed after it
+//! gets no event (on Windows its events are declined once the queue is full, or when it is
+//! dropped). A callback may block for as long as the process is meant to live, not longer.
 //! The number of events that may wait is bounded: on Windows 16 (`QUEUE_CAPACITY`; a further
 //! event is declined and takes the course it would take without a handler), elsewhere the
 //! capacity of a pipe (at least 16 KiB, one byte per signal; a further signal is dropped).
 //!
 //! An event belongs to the handler that was installed when it arrived. It is never delivered
-//! to a handler that was installed later. See [`ControlHandler`] for what dropping does to
-//! events that are still waiting.
+//! to a handler that was installed later. (A signal "arrives" when its handler function
+//! runs, which is the earliest moment a process can know of it.) See [`ControlHandler`] for
+//! what dropping does to events that are still waiting.
 //!
 //! # What happens after the callback returns
 //!
@@ -168,11 +173,20 @@ fn run(callback: Arc<Callback>, event: ControlEvent) {
 ///   and then takes its default action (the process exits). One event at most can escape
 ///   this: the one that the delivery thread took from the queue just before the drop, whose
 ///   call then still begins.
-/// * **Linux and macOS:** a signal that this module had already consumed cannot be given
+/// * **Linux and macOS:** a signal that this module had already recorded cannot be given
 ///   back to the OS. It is delivered to the callback of the dropped handler, in order, after
-///   `drop` has returned; the callback is released when those signals are through. A signal
-///   that is caught in the very moment of the drop is raised again and meets the restored
-///   action.
+///   `drop` has returned; the callback is released when those signals are through. It is
+///   never delivered to a handler that is installed later.
+/// * **Linux and macOS, a signal in the instant of the drop:** `drop` waits (for
+///   microseconds, never for the callback) until no handler function is running, so every
+///   signal is either recorded for this handler or not recorded at all. One whose handler
+///   function runs when the handler is already disarmed is not recorded: the function raises
+///   it again, for the action that is in place at that moment. While `drop` is waiting for
+///   that function, this is the restored action. A function that the kernel had dispatched
+///   but that had not started to run when `drop` finished cannot be waited for; its signal is
+///   handled as one that arrives when the function does run, by whatever is installed then.
+///   If other code has installed its own signal action over this module's, the signal of
+///   that instant is dropped instead of raised (raising it would loop).
 #[derive(Debug)]
 pub struct ControlHandler {
     platform: imp::Installed,

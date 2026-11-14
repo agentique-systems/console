@@ -97,9 +97,22 @@ impl Drop for ChildGuard {
 /// not older than the test. Only then may it kill, and only through that handle.
 pub struct PidGuard(Option<ProcessHandle>);
 
-/// Tolerance for comparing a process's start time with the test's: the two come from clocks
-/// of different resolution (whole seconds for the boot time on Linux).
-const CLOCK_SLACK: Duration = Duration::from_secs(2);
+/// The granularity of the clock that stamps a process's start time, and nothing more: a
+/// process that the test started cannot carry a stamp that is earlier than the test's own
+/// reading of the clock by more than this.
+///
+/// * Windows: the creation time is taken from the system time as of the last timer tick
+///   (15.6 ms), while the test reads the precise system time.
+/// * Linux: the start time is the boot time, which `/proc/stat` gives in whole seconds, plus
+///   clock ticks of 10 ms.
+/// * macOS: microseconds.
+const CLOCK_GRANULARITY: Duration = Duration::from_millis(if cfg!(windows) {
+    16
+} else if cfg!(target_os = "linux") {
+    1010
+} else {
+    1
+});
 
 /// How long the pinned process may still show the image of a launcher that is about to
 /// replace itself with the expected program (`systemd-run --scope` on Linux).
@@ -108,7 +121,8 @@ const IMAGE_WAIT: Duration =
 
 impl PidGuard {
     /// Pins the process `pid` after verifying that it runs `expected` and was started at or
-    /// after `not_before` (take that time before the test starts anything).
+    /// after `not_before`: the time the test recorded just before it started the process (or
+    /// the launcher that starts it).
     ///
     /// `Ok` with nothing to guard when no such process is running any more. `Err` with a
     /// message when the process is not verifiably the expected one: it is then left alone,
@@ -124,14 +138,15 @@ impl PidGuard {
         }
         let deadline = Instant::now() + IMAGE_WAIT;
         loop {
-            let identity = identity(pid);
-            // The identity was read by ID. It describes the pinned process only if that
-            // process was alive during the read, which the handle can tell.
+            let identity = identity(&handle);
+            // Where the identity cannot be read through the handle itself (Linux, macOS), it
+            // was read by ID. It then describes the pinned process only if that process was
+            // alive during the read, which the handle can tell.
             if !handle.is_alive() {
                 return Ok(Self(None));
             }
             let problem = match identity {
-                Some((_, started)) if started + CLOCK_SLACK < not_before => {
+                Some((_, started)) if started + CLOCK_GRANULARITY < not_before => {
                     return Err(format!(
                         "process {pid} was started before this test ({started:?} is earlier \
                          than {not_before:?}); it is not ours and is left alone"
@@ -183,15 +198,21 @@ fn same_file(left: &Path, right: &Path) -> bool {
     }
 }
 
-/// The executable and the start time of the process that has this ID right now. Read-only.
+/// The executable and the start time of the pinned process, read through its handle: the
+/// answer is about that process by construction.
 #[cfg(windows)]
-fn identity(pid: u32) -> Option<(PathBuf, SystemTime)> {
-    win::identity(pid)
+fn identity(process: &ProcessHandle) -> Option<(PathBuf, SystemTime)> {
+    use std::os::windows::io::{AsHandle, AsRawHandle};
+
+    win::identity(windows::Win32::Foundation::HANDLE(process.as_handle().as_raw_handle()))
 }
 
-/// The executable and the start time of the process that has this ID right now. Read-only.
+/// The executable and the start time of the process that has the handle's ID right now.
+/// Read-only. There is no handle to read these through on Linux (a `pidfd` does not give
+/// them), so the caller checks afterwards that the pinned process was alive all the while.
 #[cfg(target_os = "linux")]
-fn identity(pid: u32) -> Option<(PathBuf, SystemTime)> {
+fn identity(process: &ProcessHandle) -> Option<(PathBuf, SystemTime)> {
+    let pid = process.pid();
     let image = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
     // `pid (comm) state …`: fields are counted from the last `)`; the start time, in clock
     // ticks since boot, is field 22 (proc(5)).
@@ -210,12 +231,14 @@ fn identity(pid: u32) -> Option<(PathBuf, SystemTime)> {
     Some((image, SystemTime::UNIX_EPOCH + Duration::from_secs(boot) + since_boot))
 }
 
-/// The executable and the start time of the process that has this ID right now. Read-only.
+/// The executable and the start time of the process that has the handle's ID right now.
+/// Read-only. macOS has no handle to read these through, so the caller checks afterwards
+/// that the pinned process was alive all the while.
 #[cfg(target_os = "macos")]
-fn identity(pid: u32) -> Option<(PathBuf, SystemTime)> {
+fn identity(process: &ProcessHandle) -> Option<(PathBuf, SystemTime)> {
     use std::os::unix::ffi::OsStrExt;
 
-    let pid = libc::c_int::try_from(pid).ok()?;
+    let pid = libc::c_int::try_from(process.pid()).ok()?;
     let mut path = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
     // SAFETY: `path` is writable for the length passed.
     let length = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
@@ -244,7 +267,7 @@ fn identity(pid: u32) -> Option<(PathBuf, SystemTime)> {
 
 /// Other POSIX systems: no process table that these helpers know how to read.
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-fn identity(_pid: u32) -> Option<(PathBuf, SystemTime)> {
+fn identity(_process: &ProcessHandle) -> Option<(PathBuf, SystemTime)> {
     None
 }
 
@@ -360,9 +383,8 @@ pub mod win {
     };
     use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
     use windows::Win32::System::Threading::{
-        GetCurrentProcess, GetProcessId, GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32,
-        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-        QueryFullProcessImageNameW,
+        GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
     use windows::core::{BOOL, PCWSTR, PWSTR};
 
@@ -386,19 +408,9 @@ pub mod win {
         system_time(times[0])
     }
 
-    /// The executable and the creation time of the process with this ID. Read-only: the
-    /// handle it opens has query access and nothing else.
-    pub fn identity(pid: u32) -> Option<(PathBuf, SystemTime)> {
-        // SAFETY: no pointers are passed; failure is handled.
-        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
-        // SAFETY: on success the handle is open and owned by this function.
-        let process = unsafe { OwnedHandle::from_raw_handle(handle.0) };
-        let process = HANDLE(process.as_raw_handle());
-        // `OpenProcess` ignores the two low bits of the ID.
-        // SAFETY: `process` is an open process handle with query access.
-        if unsafe { GetProcessId(process) } != pid {
-            return None;
-        }
+    /// The executable and the creation time of the process behind `process`, an open
+    /// process handle with query access. Nothing is looked up by process ID.
+    pub fn identity(process: HANDLE) -> Option<(PathBuf, SystemTime)> {
         let mut path = vec![0u16; 32_768];
         let mut length = path.len() as u32;
         // SAFETY: `path` is writable for `length` characters; `length` is a valid in-out
@@ -416,10 +428,11 @@ pub mod win {
         Some((image, creation_time(process)?))
     }
 
+    /// Opens the process with this ID for queries only: the handle cannot terminate or
+    /// change anything.
     fn open(pid: u32) -> Option<OwnedHandle> {
-        let access = PROCESS_SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION;
         // SAFETY: no pointers are passed; failure is handled.
-        let handle = unsafe { OpenProcess(access, false, pid) }.ok()?;
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
         // SAFETY: on success the handle is open and owned by this function.
         Some(unsafe { OwnedHandle::from_raw_handle(handle.0) })
     }

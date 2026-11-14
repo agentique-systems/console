@@ -93,6 +93,11 @@ impl Handle {
         true
     }
 
+    /// The process handle itself, borrowed.
+    pub(super) fn as_handle(&self) -> std::os::windows::io::BorrowedHandle<'_> {
+        std::os::windows::io::AsHandle::as_handle(&self.process)
+    }
+
     /// See [`super::ProcessHandle::is_alive`].
     pub(super) fn is_alive(&self) -> bool {
         matches!(has_exited(&self.process), Ok(false))

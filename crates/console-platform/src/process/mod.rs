@@ -16,16 +16,20 @@
 //! * [`ProcessHandle`] pins one process. On Windows it is a process handle: the ID cannot be
 //!   reused while the handle is open. On Linux it is a `pidfd` (kernel 5.3 or later), which
 //!   keeps referring to the same process forever. On macOS, and on Linux without `pidfd`, it
-//!   is the PID together with the process's start time: every call first checks that the
-//!   process with that ID still has that start time, which leaves a window of microseconds
-//!   between the check and the action.
+//!   is the PID together with the process's start time. `kill` signals only after it has read
+//!   the process table and found **that start time** for the ID, which leaves a window of
+//!   microseconds between the check and the signal. If the table cannot be read at that
+//!   moment, identity is not proven and nothing is signalled
+//!   ([`io::ErrorKind::Unsupported`]); `is_alive` and `wait` then go by what is proven, namely
+//!   that some process has the ID.
 //! * **An unpinned handle.** Where neither a `pidfd` nor a start time can be had, the handle
 //!   holds nothing but the PID ([`ProcessHandle::is_pinned`] is `false`). That is the case on
 //!   Linux when `pidfd_open` is unavailable (a kernel before 5.3, or a sandbox that filters
 //!   the call) **and** `/proc` is not mounted or hides the process; on macOS when the process
 //!   belongs to another user; and always on other POSIX systems. Its `is_alive` and `wait`
-//!   are then as subject to reuse as [`is_alive`], and its `kill` refuses to act
-//!   ([`io::ErrorKind::Unsupported`]). Never the case on Windows.
+//!   are then as subject to reuse as [`is_alive`], and its `kill` never signals: it is `Ok`
+//!   when no process has the ID any more, and [`io::ErrorKind::Unsupported`] otherwise. Never
+//!   the case on Windows.
 //!
 //! # What "alive" means
 //!
@@ -64,6 +68,46 @@ pub const EXIT_CODE_UNKNOWN: i32 = i32::MIN;
 /// On Linux and macOS a killed process ends by `SIGKILL`, and [`ProcessHandle::wait`] reports
 /// `-9` for a child of the caller.
 pub const KILLED_EXIT_CODE: i32 = 0xE04B_494C_u32.cast_signed();
+
+// The value of `console_pty::conpty::KILL_EXIT_CODE` (crates/console-pty/src/conpty/session.rs).
+// This crate cannot depend on `console-pty`, so the number is written out here as well; whoever
+// changes one of the two constants must change the other. The build fails if this one drifts.
+const _: () = assert!(KILLED_EXIT_CODE.cast_unsigned() == 0xE04B_494C);
+
+/// When a process started, in the units of the platform's process table. Only compared for
+/// equality: together with the PID it identifies one process.
+#[cfg(any(unix, test))]
+type StartTime = (u64, u64);
+
+/// What one look at the process table proves about the process a handle was opened for, when
+/// the handle pins by start time (Linux without `pidfd`, macOS).
+#[cfg(any(unix, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Identity {
+    /// A process with the ID is running and has the pinned start time: it is the one.
+    Same,
+    /// No process with the ID is running, or one with another start time: the pinned
+    /// process has ended.
+    Gone,
+    /// A process with the ID is running, and whether it is the pinned one cannot be told:
+    /// the handle has no start time, or the table gave none this time.
+    Unproven,
+}
+
+/// Decides [`Identity`]. `pinned` is the start time the handle recorded, if it could; `seen`
+/// is the look at the table: `None` when no running process has the ID, `Some(None)` when
+/// one has but its start time cannot be read, `Some(Some(_))` with the start time otherwise.
+///
+/// Only [`Identity::Same`] permits a signal. Everything else fails closed.
+#[cfg(any(unix, test))]
+fn identify(pinned: Option<StartTime>, seen: Option<Option<StartTime>>) -> Identity {
+    match (pinned, seen) {
+        (_, None) => Identity::Gone,
+        (Some(pinned), Some(Some(now))) if pinned == now => Identity::Same,
+        (Some(_), Some(Some(_))) => Identity::Gone,
+        (Some(_), Some(None)) | (None, Some(_)) => Identity::Unproven,
+    }
+}
 
 /// Checks that `pid` can name a single process on every platform.
 ///
@@ -130,8 +174,13 @@ impl ProcessHandle {
         self.pid
     }
 
-    /// Whether the pinned process is still running. Never `true` for another process that got
-    /// the same ID later.
+    /// Whether the pinned process is still running.
+    ///
+    /// On Windows and with a `pidfd` this is never `true` for another process that got the
+    /// same ID later. A handle that pins by start time says `false` as soon as the ID is free
+    /// or has another start time, and `true` while some process has the ID and its start
+    /// time matches **or cannot be read** at the moment: existence is all that is proven
+    /// then. An unpinned handle answers like the bare [`is_alive`].
     #[must_use]
     pub fn is_alive(&self) -> bool {
         self.inner.is_alive()
@@ -166,11 +215,23 @@ impl ProcessHandle {
     /// # Errors
     ///
     /// * [`io::ErrorKind::PermissionDenied`] when the process belongs to somebody else.
-    /// * [`io::ErrorKind::Unsupported`] when the handle is not pinned
-    ///   ([`is_pinned`](Self::is_pinned)): nothing is signalled, because the ID may belong
-    ///   to another process by now.
+    /// * [`io::ErrorKind::Unsupported`] when a process has the ID but it cannot be proven to
+    ///   be the pinned one: the handle is not pinned ([`is_pinned`](Self::is_pinned)), or it
+    ///   pins by start time and the process table cannot be read right now. Nothing is
+    ///   signalled, because the ID may belong to another process.
     pub fn kill(&self) -> io::Result<()> {
         self.inner.kill()
+    }
+}
+
+/// The process handle behind a [`ProcessHandle`], for queries that this module does not
+/// offer (image path, creation time). It has the rights `SYNCHRONIZE`, `PROCESS_TERMINATE`,
+/// and `PROCESS_QUERY_LIMITED_INFORMATION`. A query through it is about the pinned process by
+/// construction, which a second lookup by process ID is not.
+#[cfg(windows)]
+impl std::os::windows::io::AsHandle for ProcessHandle {
+    fn as_handle(&self) -> std::os::windows::io::BorrowedHandle<'_> {
+        self.inner.as_handle()
     }
 }
 
@@ -213,6 +274,37 @@ mod tests {
         assert_eq!(KILLED_EXIT_CODE.cast_unsigned(), 0xE04B_494C);
         assert!(!(0..=255).contains(&KILLED_EXIT_CODE));
         assert_ne!(KILLED_EXIT_CODE, EXIT_CODE_UNKNOWN);
+    }
+
+    /// The decision behind `kill`, `is_alive`, and `wait` of a handle that pins by start
+    /// time, with fabricated looks at the process table. Only a positive match of the start
+    /// time may lead to a signal.
+    #[test]
+    fn only_a_matching_start_time_proves_identity() {
+        let (pinned, other) = ((987_654, 0), (987_655, 0));
+        // The ID is free: the process has ended, whatever the handle knows.
+        assert_eq!(identify(Some(pinned), None), Identity::Gone);
+        assert_eq!(identify(None, None), Identity::Gone);
+        // The same start time: the one and only case that permits a signal.
+        assert_eq!(identify(Some(pinned), Some(Some(pinned))), Identity::Same);
+        // Another start time: the ID was given to another process.
+        assert_eq!(identify(Some(pinned), Some(Some(other))), Identity::Gone);
+        // A process has the ID, but the table gives no start time now (the probe's
+        // `Unknown`): not proven, although the handle was pinned.
+        assert_eq!(identify(Some(pinned), Some(None)), Identity::Unproven);
+        // The handle never had a start time: nothing can ever be proven.
+        assert_eq!(identify(None, Some(None)), Identity::Unproven);
+        assert_eq!(identify(None, Some(Some(pinned))), Identity::Unproven);
+
+        // Exhaustively: `Same` needs a pinned start time and an equal one in the table.
+        let times = [None, Some(pinned), Some(other)];
+        let looks = [None, Some(None), Some(Some(pinned)), Some(Some(other))];
+        for handle in times {
+            for look in looks {
+                let proven = handle.is_some() && look == Some(handle);
+                assert_eq!(identify(handle, look) == Identity::Same, proven, "{handle:?} {look:?}");
+            }
+        }
     }
 
     #[test]

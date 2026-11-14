@@ -30,14 +30,10 @@ use rustix::process::{
     Pid, Signal, WaitId, WaitIdOptions, kill_process, test_kill_process, waitid,
 };
 
-use super::EXIT_CODE_UNKNOWN;
+use super::{EXIT_CODE_UNKNOWN, Identity, StartTime, identify};
 
 /// How often a process without a `pidfd` is looked at while waiting for it.
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
-
-/// When a process started, in the units of the platform's process table. Only compared for
-/// equality: together with the PID it identifies one process.
-type StartTime = (u64, u64);
 
 /// What the process table says about a PID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +61,9 @@ enum Pin {
     /// handle: the process table could not be read for this process (see [`probe`] and the
     /// documentation of the parent module), so nothing but the PID is known. Such a handle
     /// answers like the bare PID and never signals.
+    ///
+    /// Every use goes through [`identify`]: a signal needs the same start time in the table
+    /// again, at that moment. A table that cannot be read then proves nothing.
     StartTime(Option<StartTime>),
 }
 
@@ -251,12 +250,10 @@ impl Handle {
         match &self.pin {
             #[cfg(target_os = "linux")]
             Pin::PidFd(fd) => matches!(poll_exited(fd, Duration::ZERO), Ok(false)),
-            Pin::StartTime(pinned) => match (running(self.pid), pinned) {
-                (None, _) => false,
-                // Same ID, different start time: another process.
-                (Some(Some(now)), Some(pinned)) => now == *pinned,
-                (Some(_), _) => true,
-            },
+            // `Unproven` counts as alive: a process has the ID, and it cannot be shown to
+            // be another one. (Reporting it dead would end `wait` with an exit that may not
+            // have happened.) It never leads to a signal: see `kill`.
+            Pin::StartTime(pinned) => identify(*pinned, running(self.pid)) != Identity::Gone,
         }
     }
 
@@ -293,17 +290,18 @@ impl Handle {
         match &self.pin {
             #[cfg(target_os = "linux")]
             Pin::PidFd(fd) => gone_is_ok(rustix::process::pidfd_send_signal(fd, Signal::KILL)),
-            // Without a start time there is no telling whose ID this is by now.
-            Pin::StartTime(None) => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "the process could not be pinned; refusing to signal a bare process ID",
-            )),
             // Checked first, so that a process that got the ID later is not signalled. A
             // window of microseconds remains between the check and the signal.
-            Pin::StartTime(Some(_)) if self.is_alive() => {
-                gone_is_ok(kill_process(self.pid, Signal::KILL))
-            }
-            Pin::StartTime(Some(_)) => Ok(()),
+            Pin::StartTime(pinned) => match identify(*pinned, running(self.pid)) {
+                Identity::Same => gone_is_ok(kill_process(self.pid, Signal::KILL)),
+                Identity::Gone => Ok(()),
+                // Fail closed: a process has the ID, and nothing says it is ours.
+                Identity::Unproven => Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "the process with this ID cannot be proven to be the pinned one; \
+                     refusing to signal a bare process ID",
+                )),
+            },
         }
     }
 }
