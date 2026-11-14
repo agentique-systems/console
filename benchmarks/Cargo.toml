@@ -6,8 +6,43 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+build = "build.rs"
+
+[lib]
+# The library has no libtest benchmarks; without this `cargo bench -- <criterion args>` would
+# hand criterion's arguments to libtest.
+bench = false
+
+# Regression gate for CI (spec §2.4): exits non-zero when a metric regresses beyond the threshold.
+[[bin]]
+name = "bench-compare"
+path = "src/bin/bench_compare.rs"
+bench = false
+test = false
+
+# Criterion: encode/decode cost per message and MB/s (spec §6.5, §20 question 5).
+[[bench]]
+name = "codec"
+harness = false
+
+# LatencyRecorder: p50/p95/p99 against the M-03 budget; writes result and baseline files.
+[[bench]]
+name = "codec_p95"
+harness = false
 
 [dependencies]
+bytes.workspace = true
+console-protocol.workspace = true
+prost.workspace = true
+serde.workspace = true
+# `float_roundtrip`: a baseline read back from disk must equal the value that was written.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+thiserror.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+proptest.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

@@ -17,6 +17,8 @@ Spec: `docs/spec/Console_Specification_v1.2.md` · Contract version: **C-1.0**
 | Q1 | Spec v1.2 makes Linux and macOS tier-1 with gates on all three; only a Windows 10 PC exists and pushing is not authorised. How should parity be evidenced? (ADR-012) | Windows fully verified; Linux/macOS compile-checked (`check --target`), tests written, CI workflow prepared; rows marked `pending CI`. No parity claim. |
 | Q2 | `wsl.exe --list` hangs (> 20 s) on this machine although Ubuntu (WSL2) and docker-desktop are registered. WSL2 work (M1: session host, Spike E part 2, Scenario N) needs it. Fix may need `wsl --shutdown`, which would interrupt Docker Desktop. | Not touched. WSL-dependent tests will skip with a visible reason until this is resolved. |
 | Q3 | Disk: 33 GB free, 15 GB reserve → ~18 GB working budget. Admin-only improvements: Defender exclusions for the repo, `%USERPROFILE%\.cargo`, and `%LOCALAPPDATA%\console-dev`. Dev Drive is not available on Windows 10. | 1 build slot, 7 jobs, 4 workers. |
+| Q4 | A rust-analyzer instance runs a workspace-wide, all-targets check on the main checkout outside the build slot (into the repo-local target directory, 2.1 GB so far, GPUI included). It competes for CPU, RAM and disk. If it is your editor: may I add a workspace rust-analyzer setting that scopes or disables check-on-save? | Left alone. |
+| Q5 | The agent session runs **elevated** (High integrity). Spec §11.2: Console never runs elevated; permission and peer-check tests should be re-run from a normal shell before M0 exit. Can the session be restarted non-elevated at a convenient point? | Continue; flag affected evidence. |
 
 ## Machine (probe 2026-11-14)
 
@@ -36,23 +38,27 @@ Status: `todo` → `running` → `review` → `merged` (or `blocked`). One row p
 | M0-L3 | lead | `console-protocol` v0.1 (schema, framing, negotiation, handshake) | merged | main | gate below |
 | M0-L4 | lead | GPUI pin (ADR-016) | merged | main | resolve only; build in M0-07 |
 | M0-01 | crate-implementer | `console-platform::ipc` — named pipe / Unix socket endpoint | **merged** (166f73d) | removed | APPROVE_WITH_FOLLOWUPS, 6 fixed in round 1; gate + both cross checks passed on main |
-| M0-02 | crate-implementer | `console-platform` dirs, single instance, detached spawn | review | worktree-agent-aa7bbdf97b5ad7d59 | pending |
-| M0-03 | crate-implementer | VT-library comparison spike → ADR-011 | running | worktree | |
+| M0-02 | crate-implementer | `console-platform` dirs, single instance, detached spawn | **merged** | removed | APPROVE_WITH_FOLLOWUPS → 7 fixed in round 1; combined gate passed on main |
+| M0-03 | crate-implementer | VT-library comparison spike → ADR-011 | fix round 1 | worktree-agent-a8a0574be30aaa3b7 | CHANGES_REQUIRED: OSC length guard bypass; ghostty licence gate fails; marker removal splices neighbours |
 | M0-04 | crate-implementer | ConPTY evaluation spike → ADR-015 | **merged** (1aae1e7) | removed | APPROVE_WITH_FOLLOWUPS; gate + both cross checks passed on main; ADR-015 accepted |
-| M0-05 | crate-implementer | `console-store` skeleton + `console-platform::fs` | running | worktree | |
-| M0-06 | crate-implementer | `consoled` skeleton + `console-client` + toy resource | todo (needs 01, 02) | | |
+| M0-05 | crate-implementer | `console-store` skeleton + `console-platform::fs` | **merged** | removed | CHANGES_REQUIRED → fixed in round 1; combined gate passed on main |
+| M0-06 | crate-implementer | `consoled` skeleton + `console-client` + toy resource | running | worktree | |
 | M0-07 | ui-implementer | GPUI window skeleton, headless tests, AccessKit check | **merged** (adb3ff7) | removed | APPROVE_WITH_FOLLOWUPS; gate passed on main |
-| M0-08 | test-hardener | Benchmark harness + protobuf delta benchmark | running | worktree | |
-| M0-09 | crate-implementer | `cargo xtask` hygiene/ci/bootstrap + CI workflow | running | worktree | |
+| M0-08 | test-hardener | Benchmark harness + protobuf delta benchmark | **merged** (a84e29b) | removed | APPROVE_WITH_FOLLOWUPS; gate (90 tests) + both cross checks passed on main |
+| M0-09 | crate-implementer | `cargo xtask` hygiene/ci/bootstrap + CI workflow | **merged** | removed | CHANGES_REQUIRED → fixed in round 1; combined gate + hygiene passed on main |
 | M0-10 | ui-implementer | GUI ↔ daemon: toy resource view, reconnect | todo (needs 06, 07) | | |
 | M0-11 | test-hardener | Daemon integration harness: GUI-kill survival, job breakaway, reconnect | todo (needs 06) | | |
-| M1-01 | crate-implementer | `console-blocks`: segmentation state machine + block document (started early; needs only C-0.3) | running | worktree | |
-| M1-02 | crate-implementer | `console-input`: key/paste/mouse/focus encoder (started early; no dependencies) | review | worktree-agent-a0d9dcb3aa54d9e29 | pending |
-| M1-03 | crate-implementer | `console-render`: height index, viewport virtualization, follow mode (started early) | running | worktree | |
-| M1-04 | crate-implementer | `console-platform::procenv`: session environment capture (started early) | running | worktree | |
-| M1-05 | ui-implementer | `console-ui::terminal`: terminal grid element (cell-grid text, colours, cursor), frame-time measurement (started early; needs M0-07) | running | worktree | |
+| M1-01 | crate-implementer | `console-blocks`: segmentation state machine + block document (started early; needs only C-0.3) | fix round 1 | worktree-agent-aa9102a52737da723 | CHANGES_REQUIRED: unverified markers could close verified blocks; ADR-021 decisions (cmd command blocks, clear-as-command, LF kept) |
+| M1-02 | crate-implementer | `console-input`: key/paste/mouse/focus encoder (started early; no dependencies) | **merged** (5b998ea) | removed | APPROVE_WITH_FOLLOWUPS; gate (101 tests) + both cross checks passed on main |
+| M1-03 | crate-implementer | `console-render`: height index, viewport virtualization, follow mode (started early) | **merged** | removed | CHANGES_REQUIRED → fixed in round 1; gate (50 tests) + both cross checks passed on main |
+| M1-04 | crate-implementer | `console-platform::procenv`: session environment capture (started early) | **merged** | removed | CHANGES_REQUIRED → fixed in round 1; gate (126 tests) + both cross checks passed on main |
+| M1-05 | ui-implementer | `console-ui::terminal`: terminal grid element (cell-grid text, colours, cursor), frame-time measurement (started early; needs M0-07) | **merged** | removed | APPROVE_WITH_FOLLOWUPS → fixed in round 1; combined gate passed on main |
 | M1-06 | crate-implementer | `console-shell`: integration scripts, injection, OSC 7711 parser, live shell tests through pinned ConPTY | running | worktree | |
 | M1-07 | crate-implementer | `console-pty`: cross-platform `Pty` adapter (POSIX impl, contract tests, M0-04 follow-ups) | running | worktree | |
+| M0-12 | test-hardener | Benchmarks: named-pipe round trip, frame-size sweep, gate-safe baselines | running | worktree | |
+| M1-08 | crate-implementer | `console-platform::profiles`: shell and profile detection | running | worktree | |
+| M1-09 | crate-implementer | `console-wsl` part 1: path translation, host channel protocol, install plan | running | worktree | |
+| M1-10 | crate-implementer | `console-render::document`: client-side document model (deltas, row cache, fetch and window requests) | running | worktree | |
 
 ## Contract log
 
@@ -72,11 +78,14 @@ Status: `todo` → `running` → `review` → `merged` (or `blocked`). One row p
 | 2026-11-14 | console-domain (C-0.2) | pass | pass | 51 passed, 0 failed | n/a | pass | pass |
 | 2026-11-14 | console-ui, console, domain, protocol after merging M0-07 | pass | pass | pass (console-ui + console: 20; domain; protocol) | pass (licenses, advisories, bans, sources) | n/a (GPUI) | n/a (GPUI) |
 | 2026-11-14 | console-platform, protocol (C-1.0), domain after merging M0-01, **with per-checkout artifact isolation** | pass | pass | 141 passed, 0 failed | pass | pass | pass |
+| 2026-11-14 | console-pty, xtask after M0-04; console-input after M1-02; console-benchmarks after M0-08; console-platform after M1-04 | pass | pass | 78 / 101 / 90 / 126 passed | pass | pass | pass |
+| 2026-11-14 | combined: console-platform, console-store, xtask, console-ui, console after M0-05, M0-09, M1-05, M0-02 | pass | pass | 535 passed, 0 failed | pass | pass (platform, xtask) | pass (platform, xtask) |
+| 2026-11-14 | `cargo xtask hygiene` on main | — | — | 253 tracked files, 0 violations, 9 warnings (GPUI-glue cfg in console-ui) | — | — | — |
 
 ## Decisions (ADRs)
 
 010 IPC protocol · 019 unix runtime directory · 012 platform tiers + verification policy (**Q1**) · 016 GPUI pin · 017 toolchain/tooling · 018 direct PTY bindings.
-015 pinned ConPTY 1.25.261109001 (accepted) · 008 shell integration (OSC 7711).
+015 pinned ConPTY 1.25.261109001 (accepted) · 008 shell integration (OSC 7711) · 020 instance-lock name · 021 segmentation rules.
 Pending from spikes: 011 VT library (M0-03) · 009 daemon replacement (M2, Spike D) · 013 WSL host (M1, Spike E) · 014 installer (M5).
 
 ## Deviations from the kickoff prompt (spec wins)
@@ -125,3 +134,35 @@ gated again on `main` (authoritative); results of M0-07 and M0-01 were re-gated 
 - F-11 (M0-02 report): `Local\console-<channel>` mutex has no user SID (two users in one logon session collide; channel `dev-slot-N` collides with the build wrapper's mutex) → add the SID hash; `Dirs.runtime` and the ipc socket directory differ → align both on ADR-019.
 - F-12 (M0-02 report): every executable that calls `spawn_detached` must begin `main` with `console_platform::spawn::broker_helper_main()`; cargo/rustup put child processes in a kill-on-close job without breakaway, so dev runs take the WMI broker path.
 - F-13 (M1-02 report): the scratchpad directory is shared between workers; workers must use unique file names there.
+- F-14 (M1-02 review): under kitty flag 8 without flag 16, AltGr+Q emits `CSI 113 u` and the produced `@` is lost; decide (ADR) whether to send associated text or plain text there. Add a proptest strategy that nests paste end-markers deterministically.
+- F-15 (M0-05 report, **for the human**): the agent session's processes run **elevated** (High integrity). Files created without an explicit owner belong to Administrators, and permission/peer-check tests run as an elevated user. Spec §11.2: Console never runs elevated. Re-run the permission-sensitive suites from a non-elevated shell before M0 exit.
+- F-16 (M0-09 report): `integration-tests/` and `apps/consoled` are not in the OS-`cfg` allow-list; `xtask/tests/` must not exist (Windows cannot relink a running xtask.exe); content rules read the working tree.
+- F-17 (M1-05 report): the UI derives cluster widths with `unicode-width`; the daemon's VT library may disagree (emoji with variation selectors, ambiguous width). Decide with ADR-011: either one shared width rule or per-cluster widths on the wire `Row`.
+- F-18 (M1-05 report): the pinned GPUI wakes every vsync, idle CPU measured 0.6–1.9 % of a core against M-07's < 1 %; investigate in the M1 rendering work. Frame-time numbers so far are dev-profile on a busy machine: indicative only.
+- F-19 (M0-08 report): protobuf meets M-03 (24-row delta encode+decode p95 28–41 µs, 3–4 % of 1 ms, pipe I/O excluded; shared machine). `STREAM_FRAME_TARGET_LEN` = 64 KiB added to the protocol; baselines must be re-taken on quiet hardware; a p95 gate needs the median of three runs. Hook false positive: the guard splits on `;` inside quoted arguments and matches command names inside quoted text.
+- F-20 (M1-01 report): decide the Scenario M rule for `clear` typed as a command (ED 2/3 between `C` and `D`); accept `CommandLine { text, truncated }` and per-field trust (`Labeled<T>`).
+- F-21: the machine is used interactively by the human (a full-screen game ran during UI measurements; the M1-05 demo took focus). Binding do-not-disturb rule added to `wp/COMMON.md`.
+- F-22 (M0-03 report, pending review): both VT backends run behind `VtScreen` (conformance: alacritty 44/47, ghostty 45/47). ADR-011 (Proposed) recommends `alacritty_terminal` for M1–M3 and a re-decision before M4: libghostty-vt is the better emulator (grapheme clustering, far lower resident memory) but needs Zig and network downloads at build time, a binding published the same day, a `!Send` handle, and has no API for scrolled-off rows. Six `alacritty_terminal`/`vte` defects are worked around in the adapter. Zig 0.17.1 (399 MB + 96 MB zip) remains in `%LOCALAPPDATA%\console-tools\`.
+- F-23 (M1-03 report, pending review): `HeightIndex` is an arena B+-tree sum tree (fan-out 32). Bench profile, shared machine: 10,000 blocks / 1M lines — `block_at` 76 ns, `visible` 384 ns, whole frame about 1 µs (0.007 % of the 16.7 ms M-04 budget); 1,000,000 blocks — whole frame 5–9 µs, about 130 bytes per block. Answer to spec §20 question 3: "sum tree vs B-tree" is not a real choice; fan-out 16–64 is equivalent, a flat prefix-sum vector is 90–420× slower at 1M blocks. Workspace `criterion` pinned to 0.7 (0.8 needs a C compiler through `alloca`).
+- F-24 (M0-08 review): the stored Windows baselines are too noisy to gate on (an unchanged build failed `bench-compare`: decode.toy p50 +58 %, bimodal; calibrated batch differs between runs). Do not wire `bench-compare` into CI until: batch pinned per metric, baselines re-taken on a quiet machine, `--save-baseline` requires a clean tree, a metric without a baseline is not a silent pass, `MachineInfo` child processes use CREATE_NO_WINDOW. Measure 64 KiB and 256 KiB frames to confirm `STREAM_FRAME_TARGET_LEN`. The §20 Q5 answer is recorded as **indicative**: codec cost for a 24-row delta is 3–4 % of the M-03 budget (reviewer's independent run: p95 34 µs); M-03 itself (the daemon hop with pipe I/O) is not measured yet.
+- F-25: `console_ui::run` activates its window on start, so `console.exe` and `uia_probe.ps1` take focus. Make activation an `AppOptions` field (default on for the product, off for probes and tests) in WP M0-10.
+- F-26 (M0-02 round 1): `create_all` refuses only a non-private runtime directory; config, data and log directories with wider permissions are tightened, not refused (accepted). Residual broker case: a daemon can run unreported only if the launcher dies while waiting; the instance lock bounds it. WMI timeout paths are untested. All Windows evidence comes from a High-integrity session (Q5).
+
+## Interruption 2026-11-14: Fable usage limit (resets 2026-11-21 16:00 Europe/Stockholm)
+
+All nine running subagents stopped at once with HTTP 429 "You've hit your Fable limit". No
+process was left running; every worktree keeps its work (some uncommitted). To continue, resume
+each agent with SendMessage (same agent id keeps its context) once requests are accepted again;
+do not start fresh agents for these packages.
+
+| WP | State when interrupted | Worktree branch | Uncommitted files |
+|---|---|---|---|
+| M0-06 daemon + client | early (reading sources) | worktree-agent-a75c86ab2f6fbbed2 | 2 |
+| M0-03 VT spike | fix round 1, code done, writing docs | worktree-agent-a8a0574be30aaa3b7 | 3 |
+| M1-01 segmentation | fix round 1, fix committed (76cf24e), gates/report pending | worktree-agent-aa9102a52737da723 | 0 |
+| M1-06 shell integration | mid-implementation (PowerShell exit-code rule) | worktree-agent-a44e1349fd1770283 | 11 |
+| M1-07 PTY adapter | adapter committed (f8fc07b), gates/report pending | worktree-agent-a7205a4abb96c5ab9 | 0 |
+| M0-12 IPC benchmarks | early (IPC harness module) | worktree-agent-acd5f89b5c0b44cb0 | 9 |
+| M1-08 profile detection | mid-implementation | worktree-agent-a60a8045a8e247435 | 5 |
+| M1-09 WSL paths + channel | mid-implementation | worktree-agent-a1506c5d707eec96d | 5 |
+| M1-10 document model | just started | worktree-agent-ae47218bb23443dc7 | 0 |

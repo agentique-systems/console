@@ -26,7 +26,17 @@ windows = { workspace = true, features = [
   "Win32_System_IO",
   "Win32_System_JobObjects",
   "Win32_System_Pipes",
+  "Win32_System_Registry",
+  "Win32_System_RemoteDesktop",
+  "Win32_System_SystemInformation",
   "Win32_System_Threading",
+  # WP M0-02 (dirs, instance, spawn): WMI broker, shared section, console, system directory.
+  "Win32_System_Com",
+  "Win32_System_Console",
+  "Win32_System_Memory",
+  "Win32_System_Ole",
+  "Win32_System_Variant",
+  "Win32_System_Wmi",
 ] }
 
 [target.'cfg(unix)'.dependencies]
@@ -35,6 +45,7 @@ rustix = { workspace = true, features = ["fs", "net", "process"] }
 [dev-dependencies]
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+proptest.workspace = true
 
 [lints]
 workspace = true
@@ -44,7 +55,16 @@ workspace = true
 [target.'cfg(windows)'.dependencies.sha2]
 workspace = true
 
-# Tests read the pipe's type flags back with NtQueryInformationFile.
+# Tests read the pipe's type flags back with NtQueryInformationFile (M0-01), the logon session of
+# helper processes (M0-02), and compare against CreateEnvironmentBlock and
+# ExpandEnvironmentStringsW (M1-04).
 [target.'cfg(windows)'.dev-dependencies.windows]
 workspace = true
-features = ["Wdk_Storage_FileSystem"]
+features = ["Wdk_Storage_FileSystem", "Win32_System_Environment", "Win32_System_RemoteDesktop"]
+
+# --- WP M0-02 (dirs, instance, spawn) -----------------------------------------
+# The plain `spawn_detached` needs a launcher whose `main` calls `broker_helper_main`, which a
+# libtest `main` cannot do.
+[[test]]
+name = "spawn_plain"
+harness = false
