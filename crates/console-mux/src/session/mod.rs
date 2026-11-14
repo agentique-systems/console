@@ -80,12 +80,18 @@
 //! inherits no `CONSOLE_…` variable from anywhere.
 //!
 //! An integrated session has a verified channel, and [`SessionInfo::verification`] says
-//! where it stands: `Pending` until the shell announces itself, then `Verified`, or `Lost`
-//! with the reason (a second announcement under the start-up token, an announcement that
-//! cannot be accepted, or no announcement within [`SessionLimits::hello_timeout`]). Losing
-//! verification never ends a session. The channel ends when the shell's output ends, or
-//! [`SessionLimits::exit_settle`] after its exit if something keeps the terminal open; that
-//! is not a loss: what the shell reported stays as it was labelled.
+//! where it stands: `Pending` until the shell announces itself, then `Verified`.
+//!
+//! * **Verification lost** (`Lost(reason)`): a second announcement under the start-up token
+//!   or one that cannot be accepted (the engine then withdraws the label from the whole
+//!   document), or no announcement within [`SessionLimits::hello_timeout`] (`Revoked`:
+//!   nothing was ever verified). Losing verification never ends a session.
+//! * **Verification ended** (`Ended`): the shell was verified and has exited. The channel
+//!   ends when the shell's output ends, or [`SessionLimits::exit_settle`] after its exit if
+//!   something keeps the terminal open. What the shell reported stays as it was labelled.
+//!   The engine is not told, because nothing more can be verified; if a payload does arrive
+//!   afterwards, the verifier answers `Poisoned(Revoked)`, the engine ends the shell's
+//!   contexts and keeps every label, and the session still says `Ended`.
 //!
 //! # Bounds (spec §6.4)
 //!
@@ -121,7 +127,8 @@ mod types;
 mod verify;
 mod worker;
 
-pub use console_shell::{IntegrationLevel, PoisonReason, ShellKind};
+pub use console_blocks::engine::VerificationLoss;
+pub use console_shell::{IntegrationLevel, ShellKind};
 
 pub use engine::EngineAccess;
 pub use handle::SessionHandle;

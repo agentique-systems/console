@@ -23,12 +23,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use console_blocks::engine::EventKind;
 use console_domain::{BlockKind, EnvPath, ExitInfo, ExitStatus, SessionState, Trust};
 use console_mux::session::{
-    ClientId, IntegrationLevel, LaunchPath, NativePty, PlainReason, PoisonReason, PtyHost,
-    READ_CHUNK, RuntimeOptions, SessionConfig, SessionHandle, SessionRuntime, SessionVerification,
-    ShellAuth, SpawnedPty, spawn_session,
+    ClientId, IntegrationLevel, LaunchPath, NativePty, PlainReason, PtyHost, READ_CHUNK,
+    RuntimeOptions, SessionConfig, SessionHandle, SessionRuntime, SessionVerification, ShellAuth,
+    SpawnedPty, VerificationLoss, spawn_session,
 };
 use console_platform::procenv::EnvBlock;
 use console_pty::{PtyError, SpawnSpec};
@@ -474,7 +473,8 @@ fn an_integrated_bash_reports_prompt_command_and_exit_code_blocks() {
     type_line(&session, "exit");
     let exited = seen.wait_state(SessionState::Exited(ExitStatus::Code(0)));
     // The end of the shell is the end of the channel, not a loss of trust.
-    assert_eq!(exited.verification, SessionVerification::Verified);
+    assert_eq!(exited.verification, SessionVerification::Ended);
+    assert!(seen.losses().is_empty());
     assert_eq!(wait_command(&session, "exit").trust, Trust::Verified, "the last command too");
     fx.finish();
 }
@@ -529,12 +529,13 @@ fn an_integrated_powershell_gets_its_cursor_requests_answered() {
              n=00112233445566778899aabbccddeeff$([char]7)\""
         ),
     );
-    let lost = SessionVerification::Lost(PoisonReason::ConflictingHello);
+    let lost = SessionVerification::Lost(VerificationLoss::ConflictingHello);
     let after = seen.wait_info("the conflicting hello", |info| info.verification == lost);
     assert_eq!(after.state, SessionState::Running);
-    let conflicts =
-        seen.events().iter().filter(|kind| **kind == EventKind::VerificationLost).count();
-    assert_eq!(conflicts, 1);
+    assert_eq!(seen.losses(), [VerificationLoss::ConflictingHello]);
+    // The label is withdrawn from what the session reported before, content untouched.
+    let earlier = wait_command(&session, "echo hi");
+    assert_eq!((earlier.trust, earlier.exit), (Trust::Unverified, Some(ExitInfo::Code(0))));
     // Still a working shell; what it reports now is no longer verified.
     type_line(&session, "echo after");
     wait_for_row(&session, "the output", |row| row == "after");

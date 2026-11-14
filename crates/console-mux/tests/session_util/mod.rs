@@ -24,9 +24,9 @@ use console_domain::{
     DocumentId, ExecEnv, ExitStatus, LaunchSpec, SessionState, TerminalSessionId, Timestamp,
 };
 use console_mux::session::{
-    EngineAccess, IntegratedLaunch, LoginEnvSource, PoisonReason, PtyControl, PtyHost,
-    RuntimeOptions, SessionConfig, SessionHandle, SessionInfo, SessionLimits, SessionRuntime,
-    SessionSink, SessionVerification, SessionVerifier, SpawnedPty, VerifierFactory,
+    EngineAccess, IntegratedLaunch, LoginEnvSource, PtyControl, PtyHost, RuntimeOptions,
+    SessionConfig, SessionHandle, SessionInfo, SessionLimits, SessionRuntime, SessionSink,
+    SessionVerification, SessionVerifier, SpawnedPty, VerificationLoss, VerifierFactory,
 };
 use console_platform::procenv::{EnvBlock, EnvError, NameCase};
 use console_pty::{PtyError, PtySize, SpawnSpec};
@@ -527,17 +527,17 @@ pub struct ScriptedVerifier(Arc<VerifierRecord>);
 impl MarkerVerifier for ScriptedVerifier {
     fn verify(&mut self, payload: &str) -> Verification {
         self.0.payloads.lock().unwrap().push(payload.to_owned());
+        let mut state = self.0.state.lock().unwrap();
+        if let SessionVerification::Lost(reason) = *state {
+            return Verification::Poisoned(reason);
+        }
         if self.0.shell_exited.load(Ordering::SeqCst) {
             self.0.after_exit.fetch_add(1, Ordering::SeqCst);
-            return Verification::Rejected;
-        }
-        let mut state = self.0.state.lock().unwrap();
-        if matches!(*state, SessionVerification::Lost(_)) {
-            return Verification::Poisoned;
+            return Verification::Poisoned(VerificationLoss::Revoked);
         }
         if payload == "poison" {
-            *state = SessionVerification::Lost(PoisonReason::ConflictingHello);
-            return Verification::Poisoned;
+            *state = SessionVerification::Lost(VerificationLoss::ConflictingHello);
+            return Verification::Poisoned(VerificationLoss::ConflictingHello);
         }
         let mut fields = payload.split(';');
         if fields.next() != Some("ok") {
@@ -568,15 +568,17 @@ impl SessionVerifier for ScriptedVerifier {
     fn shell_exited(&mut self) {
         self.0.shell_exited.store(true, Ordering::SeqCst);
         let mut state = self.0.state.lock().unwrap();
-        if *state == SessionVerification::Pending {
-            *state = SessionVerification::Lost(PoisonReason::Revoked);
-        }
+        *state = match *state {
+            SessionVerification::Verified => SessionVerification::Ended,
+            SessionVerification::Pending => SessionVerification::Lost(VerificationLoss::Revoked),
+            ended_or_lost => ended_or_lost,
+        };
     }
 
     fn startup_deadline_passed(&mut self) {
         let mut state = self.0.state.lock().unwrap();
         if *state == SessionVerification::Pending {
-            *state = SessionVerification::Lost(PoisonReason::Revoked);
+            *state = SessionVerification::Lost(VerificationLoss::Revoked);
         }
     }
 }
@@ -628,6 +630,17 @@ impl Recorder {
     /// Every engine event so far.
     pub fn events(&self) -> Vec<EventKind> {
         self.state.0.lock().unwrap().events.clone()
+    }
+
+    /// The reasons of the `VerificationLost` events so far, in order.
+    pub fn losses(&self) -> Vec<VerificationLoss> {
+        self.events()
+            .into_iter()
+            .filter_map(|kind| match kind {
+                EventKind::VerificationLost { reason } => Some(reason),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Number of `on_engine` calls so far.

@@ -31,9 +31,13 @@ pub struct SessionLimits {
     /// (spec §6.4 "bounded input queue"). An input that does not fit is refused, never
     /// truncated. Default 1 MiB.
     pub input_queue_bytes: usize,
-    /// Most output bytes a session parses in one turn before it lets other sessions parse
-    /// (spec §6.4 "round-robin per parse quantum"). It is also the engine's work budget for
-    /// one `feed` call. Default 64 KiB.
+    /// The parse quantum (spec §6.4 "round-robin per parse quantum"): what a session parses
+    /// in one turn before it lets other sessions parse. It is counted in the engine's **units
+    /// of work**, not in bytes: one per plain byte, and more for a sequence that scrolls,
+    /// erases, or hands the grid over (`console_blocks::engine` "Bounds"), so that a turn
+    /// costs about the same whatever the output is made of. A turn takes at most this many
+    /// bytes and spends at most this much work plus the one sequence the engine may overshoot
+    /// by. Default 64 KiB.
     pub parse_quantum_bytes: usize,
     /// Unparsed output above which the PTY reader stops reading, so that the program blocks
     /// on its next write (spec §6.4). Reading resumes at half of it. Default 1 MiB.
@@ -263,9 +267,11 @@ pub struct SessionInfo {
     pub cwd: Option<SessionCwd>,
     /// The terminal modes input encoding needs (spec §5.7).
     pub modes: Modes,
-    /// Where the session's verified channel stands (ADR-008 Amendment B). On
-    /// [`SessionVerification::Lost`] the `Verified` label is withdrawn from the whole
-    /// session, with the reason to show; the session itself carries on.
+    /// Where the session's verified channel stands (ADR-008 Amendment B), so that a client
+    /// that connects later can show it: "verification ended"
+    /// ([`SessionVerification::Ended`]: the shell exited, every label stays) is not
+    /// "verification lost" ([`SessionVerification::Lost`], with the reason; for the two
+    /// hello reasons the label is withdrawn from the whole session).
     pub verification: SessionVerification,
     /// The session ended without the end of its output: the pseudoterminal failed, or a
     /// foreign process kept the terminal open after a forced end.
@@ -312,6 +318,11 @@ pub struct SessionStats {
     pub reader_paused: bool,
     /// Parse turns taken (one `feed` call each).
     pub parse_turns: u64,
+    /// The engine's units of work over all turns (`SessionEngine::last_feed_work`).
+    pub work_units: u64,
+    /// The most units of work one turn has cost: at most
+    /// [`SessionLimits::parse_quantum_bytes`] plus the engine's documented overshoot.
+    pub max_turn_work: u64,
     /// Accepted inputs.
     pub inputs_accepted: u64,
     /// Inputs written to the PTY completely.

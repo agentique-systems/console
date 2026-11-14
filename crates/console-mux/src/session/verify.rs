@@ -16,7 +16,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use console_blocks::engine::{
-    CommandText, MarkerVerifier, RejectAll, Verification, VerifiedEvent, VerifiedMarker,
+    CommandText, MarkerVerifier, RejectAll, Verification, VerificationLoss, VerifiedEvent,
+    VerifiedMarker,
 };
 use console_domain::TerminalSessionId;
 use console_shell::{
@@ -34,11 +35,18 @@ pub enum SessionVerification {
     Pending,
     /// The shell announced itself: its markers are verified.
     Verified,
-    /// Nothing of this session is verified any more, for this reason. The label is withdrawn
-    /// from the whole session, closed blocks included (ADR-021, amendment on losing
-    /// verification); the session itself carries on. [`PoisonReason`] says what each reason
-    /// should tell the person.
-    Lost(PoisonReason),
+    /// **Verification ended**: the shell announced itself, was verified, and has exited.
+    /// Nothing was wrong: what it reported keeps its label.
+    Ended,
+    /// **Verification lost**, for this reason; the session itself carries on.
+    ///
+    /// * `ConflictingHello`, `InvalidHello`: the `Verified` label is withdrawn from the
+    ///   whole session, closed blocks included (ADR-021, amendment on losing verification).
+    /// * `Revoked`: the shell never announced itself, within the start-up deadline or before
+    ///   it exited. Nothing was ever verified, so no label changes.
+    ///
+    /// `console_shell::PoisonReason` says what each reason should tell the person.
+    Lost(VerificationLoss),
 }
 
 /// The verifier of one session's verified channel: the engine's [`MarkerVerifier`], plus
@@ -48,10 +56,15 @@ pub trait SessionVerifier: MarkerVerifier {
     /// Where the channel stands now.
     fn state(&self) -> SessionVerification;
 
-    /// The shell has exited, and every byte that had been read by then has been checked:
-    /// what arrives from now on is not the shell's. Later payloads are ignored. This is the
-    /// end of the channel, not a loss of trust: what was verified while the shell lived
-    /// stays so, and [`state`](Self::state) changes only if it was still `Pending`.
+    /// The shell has exited, and its output has ended or settled: what arrives from now on
+    /// is not the shell's. This is the end of the channel, not a loss of trust:
+    /// [`state`](Self::state) goes from `Verified` to `Ended` (from `Pending` to
+    /// `Lost(Revoked)`), and stays there.
+    ///
+    /// The engine is not told, and need not be: nothing more can be verified. Only if a
+    /// payload still arrives (something else writes to a terminal that stayed open) does
+    /// the verifier answer it with `Poisoned(Revoked)`; the engine then ends the shell's
+    /// contexts and keeps every label (`VerificationLoss::withdraws_labels`).
     fn shell_exited(&mut self);
 
     /// The shell has not announced itself within the session's start-up deadline
@@ -137,23 +150,27 @@ impl VerifierFactory for ShellAuth {
 pub struct ShellVerifier {
     auth: SessionAuth,
     state: SessionVerification,
-    /// The shell has exited: nothing is asked of `auth` any more.
-    shell_gone: bool,
 }
 
 impl std::fmt::Debug for ShellVerifier {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ShellVerifier")
-            .field("state", &self.state)
-            .field("shell_gone", &self.shell_gone)
-            .finish_non_exhaustive()
+        f.debug_struct("ShellVerifier").field("state", &self.state).finish_non_exhaustive()
     }
 }
 
 impl ShellVerifier {
     /// A verifier for a session whose shell was started with the token `auth` was made from.
     pub fn new(auth: SessionAuth) -> ShellVerifier {
-        ShellVerifier { auth, state: SessionVerification::Pending, shell_gone: false }
+        ShellVerifier { auth, state: SessionVerification::Pending }
+    }
+}
+
+/// `console_shell`'s reason for giving up on a session as the engine names it, one to one.
+fn engine_loss(reason: PoisonReason) -> VerificationLoss {
+    match reason {
+        PoisonReason::ConflictingHello => VerificationLoss::ConflictingHello,
+        PoisonReason::InvalidHello => VerificationLoss::InvalidHello,
+        PoisonReason::Revoked => VerificationLoss::Revoked,
     }
 }
 
@@ -184,9 +201,6 @@ fn engine_event(
 /// **The one place** where an outcome of `console_shell::SessionAuth::accept` becomes the
 /// engine's verdict (`docs/progress/spikes/M1-15-rekey.md` §2.2). `auth` is the state after
 /// the call.
-///
-/// The engine's `Poisoned` carries no reason yet; when it does, it is passed on here. Until
-/// then the reason reaches the outside through [`SessionVerifier::state`].
 fn engine_verdict(outcome: AuthOutcome, auth: &SessionAuth) -> Verification {
     // The shell's process id as it stated it: the `aid` of this session's verified markers.
     let aid = || auth.shell_pid().map(|pid| pid.to_string());
@@ -201,21 +215,25 @@ fn engine_verdict(outcome: AuthOutcome, auth: &SessionAuth) -> Verification {
             Verification::Verified(VerifiedMarker { aid: aid(), event: VerifiedEvent::Other })
         }
         AuthOutcome::Rejected(_) => Verification::Rejected,
-        AuthOutcome::Poisoned(_reason) => Verification::Poisoned,
+        AuthOutcome::Poisoned(reason) => Verification::Poisoned(engine_loss(reason)),
     }
 }
 
 impl MarkerVerifier for ShellVerifier {
     fn verify(&mut self, payload: &str) -> Verification {
-        if self.shell_gone {
-            // Not the shell's, whatever it carries; and no reason to withdraw what the
-            // shell reported while it lived.
-            return Verification::Rejected;
-        }
         let outcome = self.auth.accept(payload.as_bytes());
         match &outcome {
             AuthOutcome::Verified(_) => self.state = SessionVerification::Verified,
-            AuthOutcome::Poisoned(reason) => self.state = SessionVerification::Lost(*reason),
+            // A channel that the session ended itself stays as it ended: a payload that
+            // comes after the shell's exit is answered `Revoked`, and that is not a loss.
+            AuthOutcome::Poisoned(reason) => {
+                if matches!(
+                    self.state,
+                    SessionVerification::Pending | SessionVerification::Verified
+                ) {
+                    self.state = SessionVerification::Lost(engine_loss(*reason));
+                }
+            }
             AuthOutcome::Rejected(_) => {}
         }
         engine_verdict(outcome, &self.auth)
@@ -228,19 +246,20 @@ impl SessionVerifier for ShellVerifier {
     }
 
     fn shell_exited(&mut self) {
-        self.shell_gone = true;
         // Forgets the fingerprints of both secrets (`console_shell` "What the caller must
-        // do", item 3).
+        // do", item 3); every later payload is answered `Poisoned(Revoked)`.
         self.auth.revoke();
-        if self.state == SessionVerification::Pending {
-            self.state = SessionVerification::Lost(PoisonReason::Revoked);
-        }
+        self.state = match self.state {
+            SessionVerification::Verified => SessionVerification::Ended,
+            SessionVerification::Pending => SessionVerification::Lost(VerificationLoss::Revoked),
+            ended_or_lost => ended_or_lost,
+        };
     }
 
     fn startup_deadline_passed(&mut self) {
         if self.state == SessionVerification::Pending {
             self.auth.revoke();
-            self.state = SessionVerification::Lost(PoisonReason::Revoked);
+            self.state = SessionVerification::Lost(VerificationLoss::Revoked);
         }
     }
 }
@@ -412,11 +431,14 @@ mod tests {
         let mut verifier = verifier(ShellKind::Pwsh, 1);
         let verifier = verifier.as_mut();
         event(verifier, &hello(TOKEN, 9, "full", NONCE), "9");
-        assert_eq!(verifier.verify(&hello(TOKEN, 9, "full", OTHER)), Verification::Poisoned);
-        let lost = SessionVerification::Lost(PoisonReason::ConflictingHello);
+        let conflict = Verification::Poisoned(VerificationLoss::ConflictingHello);
+        assert_eq!(verifier.verify(&hello(TOKEN, 9, "full", OTHER)), conflict);
+        let lost = SessionVerification::Lost(VerificationLoss::ConflictingHello);
         assert_eq!(verifier.state(), lost);
-        // For good, and the first cause stays.
-        assert_eq!(verifier.verify(&format!("{NONCE};P")), Verification::Poisoned);
+        // For good, and the first cause stays, also when the shell exits afterwards.
+        assert_eq!(verifier.verify(&format!("{NONCE};P")), conflict);
+        verifier.shell_exited();
+        assert_eq!(verifier.verify(&format!("{NONCE};P")), conflict);
         verifier.startup_deadline_passed();
         assert_eq!(verifier.state(), lost);
     }
@@ -431,12 +453,9 @@ mod tests {
             hello(TOKEN, 9, "full", TOKEN),
         ] {
             let mut verifier = verifier(ShellKind::Pwsh, 1);
-            assert_eq!(verifier.verify(&bad), Verification::Poisoned, "{bad}");
-            assert_eq!(
-                verifier.state(),
-                SessionVerification::Lost(PoisonReason::InvalidHello),
-                "{bad}"
-            );
+            let invalid = VerificationLoss::InvalidHello;
+            assert_eq!(verifier.verify(&bad), Verification::Poisoned(invalid), "{bad}");
+            assert_eq!(verifier.state(), SessionVerification::Lost(invalid), "{bad}");
         }
     }
 
@@ -444,8 +463,9 @@ mod tests {
     fn the_hello_is_bound_to_the_started_process_where_that_is_the_shell() {
         // Windows PowerShell is the process that was started: another id is not accepted.
         let mut bound = verifier(ShellKind::WindowsPowerShell, 4242);
-        assert_eq!(bound.verify(&hello(TOKEN, 1, "full", NONCE)), Verification::Poisoned);
-        assert_eq!(bound.state(), SessionVerification::Lost(PoisonReason::InvalidHello));
+        let invalid = VerificationLoss::InvalidHello;
+        assert_eq!(bound.verify(&hello(TOKEN, 1, "full", NONCE)), Verification::Poisoned(invalid));
+        assert_eq!(bound.state(), SessionVerification::Lost(invalid));
         let mut bound = verifier(ShellKind::WindowsPowerShell, 4242);
         event(bound.as_mut(), &hello(TOKEN, 4242, "full", NONCE), "4242");
 
@@ -468,13 +488,19 @@ mod tests {
         let verifier = verifier.as_mut();
         event(verifier, &hello(TOKEN, 9, "full", NONCE), "9");
         verifier.shell_exited();
-        assert_eq!(verifier.state(), SessionVerification::Verified);
-        // Whatever arrives now is ignored: no verified marker, and no loss of trust either,
-        // not even for a second hello under the token.
+        assert_eq!(verifier.state(), SessionVerification::Ended);
+        // Whatever arrives now is not verified, and is answered with the one reason that
+        // withdraws no label, not even for a second hello under the token.
+        let revoked = VerificationLoss::Revoked;
+        assert!(!revoked.withdraws_labels());
         for late in [format!("{NONCE};P"), hello(TOKEN, 9, "full", OTHER), format!("{TOKEN};P")] {
-            assert_eq!(verifier.verify(&late), Verification::Rejected, "{late}");
+            assert_eq!(verifier.verify(&late), Verification::Poisoned(revoked), "{late}");
         }
-        assert_eq!(verifier.state(), SessionVerification::Verified);
+        // "Verification ended" stays what it is: it never turns into "lost".
+        assert_eq!(verifier.state(), SessionVerification::Ended);
+        verifier.shell_exited();
+        verifier.startup_deadline_passed();
+        assert_eq!(verifier.state(), SessionVerification::Ended);
     }
 
     #[test]
@@ -482,16 +508,18 @@ mod tests {
         // At the start-up deadline: the token is dead, and a late hello says so to the engine.
         let mut late = verifier(ShellKind::Pwsh, 1);
         late.startup_deadline_passed();
-        let revoked = SessionVerification::Lost(PoisonReason::Revoked);
+        let revoked = SessionVerification::Lost(VerificationLoss::Revoked);
+        let answer = Verification::Poisoned(VerificationLoss::Revoked);
         assert_eq!(late.state(), revoked);
-        assert_eq!(late.verify(&hello(TOKEN, 9, "full", NONCE)), Verification::Poisoned);
+        assert_eq!(late.verify(&hello(TOKEN, 9, "full", NONCE)), answer);
         assert_eq!(late.state(), revoked);
 
         // At the exit of a shell that never said hello.
         let mut gone = verifier(ShellKind::Pwsh, 1);
         gone.shell_exited();
         assert_eq!(gone.state(), revoked);
-        assert_eq!(gone.verify(&hello(TOKEN, 9, "full", NONCE)), Verification::Rejected);
+        assert_eq!(gone.verify(&hello(TOKEN, 9, "full", NONCE)), answer);
+        assert_eq!(gone.state(), revoked);
 
         // The deadline means nothing once the shell has announced itself.
         let mut announced = verifier(ShellKind::Pwsh, 1);
@@ -502,6 +530,17 @@ mod tests {
             event(announced.as_mut(), &format!("{NONCE};P"), "9"),
             VerifiedEvent::PromptStart
         );
+    }
+
+    #[test]
+    fn every_reason_of_the_authenticator_has_its_engine_reason() {
+        for (reason, loss) in [
+            (PoisonReason::ConflictingHello, VerificationLoss::ConflictingHello),
+            (PoisonReason::InvalidHello, VerificationLoss::InvalidHello),
+            (PoisonReason::Revoked, VerificationLoss::Revoked),
+        ] {
+            assert_eq!(engine_loss(reason), loss);
+        }
     }
 
     #[test]

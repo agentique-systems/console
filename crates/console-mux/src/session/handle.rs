@@ -151,6 +151,8 @@ impl SessionHandle {
             reader_pauses: inbox.reader_pauses,
             reader_paused: inbox.reader_paused,
             parse_turns: inbox.parse_turns,
+            work_units: inbox.work_units,
+            max_turn_work: inbox.max_turn_work,
             inputs_accepted: input.accepted,
             inputs_written: input.written,
             input_queued_bytes: input.queued_bytes,

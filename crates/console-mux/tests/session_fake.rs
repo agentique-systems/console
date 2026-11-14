@@ -17,8 +17,9 @@ use console_domain::{
 };
 use console_mux::session::{
     ClientId, EngineAccess, EngineCall, FailureReason, InputSeq, IntegrationLevel, LaunchPath,
-    PlainReason, PoisonReason, READ_CHUNK, SessionConfig, SessionError, SessionHandle, SessionInfo,
-    SessionRuntime, SessionSink, SessionVerification, ShellAuth, VerifierFactory, spawn_session,
+    PlainReason, READ_CHUNK, SessionConfig, SessionError, SessionHandle, SessionInfo,
+    SessionRuntime, SessionSink, SessionVerification, ShellAuth, VerificationLoss, VerifierFactory,
+    spawn_session,
 };
 use console_shell::TOKEN_ENV;
 use proptest::prelude::*;
@@ -951,6 +952,12 @@ fn a_flooding_session_delays_another_by_at_most_one_parse_turn() {
     let noisy_turns = turns.iter().filter(|turn| **turn == 'N').count();
     assert!(noisy_turns >= FLOOD_TURNS, "the flood took {noisy_turns} turns");
     assert!(noisy.stats().parse_turns >= FLOOD_TURNS as u64);
+    // The quantum is a budget of work, as the engine counts it: no turn of the flood cost
+    // more than the quantum plus the engine's overshoot (at most six grid units of
+    // `cols x rows / 16 + 64` for the one sequence that ends a call).
+    let stats = noisy.stats();
+    assert!(stats.max_turn_work <= (QUANTUM + 6 * (80 * 24 / 16 + 64)) as u64, "{stats:?}");
+    assert!(stats.work_units >= stats.bytes_parsed, "a byte costs at least one unit");
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1275,7 +1282,13 @@ fn an_integrated_session_gets_verified_blocks_and_its_channel_ends_with_the_shel
     let exited = seen.wait_state(SessionState::Exited(ExitStatus::Code(0)));
     assert!(fx.verifiers.0.shell_exited.load(Ordering::SeqCst));
     assert_eq!(fx.verifiers.0.after_exit.load(Ordering::SeqCst), 0);
-    assert_eq!(exited.verification, SessionVerification::Verified);
+    // "Verification ended", which is not "verification lost": every label stays.
+    assert_eq!(exited.verification, SessionVerification::Ended);
+    assert!(seen.losses().is_empty());
+    let trusts = query(&session, |engine| {
+        engine.document().blocks().map(|block| block.envelope.trust).collect::<Vec<_>>()
+    });
+    assert_eq!(trusts, [Trust::Verified; 4]);
 }
 
 /// The shell's last bytes can arrive after its exit was seen (two threads, one
@@ -1299,8 +1312,9 @@ fn markers_that_arrive_between_the_exit_and_the_end_of_the_output_are_the_shells
     assert!(pty.emit([osc("ok;X;exit"), "bye\r\n".to_owned(), osc("ok;E;0")].concat().as_bytes()));
     pty.release();
     let exited = seen.wait_state(SessionState::Exited(ExitStatus::Code(0)));
-    assert_eq!(exited.verification, SessionVerification::Verified);
+    assert_eq!(exited.verification, SessionVerification::Ended);
     assert_eq!(fx.verifiers.0.after_exit.load(Ordering::SeqCst), 0, "nothing was turned away");
+    assert!(seen.losses().is_empty());
     let last_command = query(&session, |engine| {
         let record =
             engine.document().blocks().filter_map(|block| block.command.clone()).next_back();
@@ -1329,16 +1343,25 @@ fn a_terminal_that_stays_open_after_the_shell_has_a_channel_that_ends_anyway() {
     pty.exit(ExitStatus::Code(0));
     wait_until("the channel to end", || fx.verifiers.0.shell_exited.load(Ordering::SeqCst));
     assert_eq!(session.info().state, SessionState::Running, "the output has not ended");
-    // A survivor imitates the shell: nothing comes of it.
+    wait_until("the session to say so", || {
+        session.info().verification == SessionVerification::Ended
+    });
+    assert!(seen.losses().is_empty(), "the engine is not told, and need not be");
+    // A survivor imitates the shell: nothing comes of it. The verifier answers the first
+    // payload with the reason that withdraws no label, and the engine asks no more.
     assert!(pty.emit(b"\x1b]7711;ok;X;forged\x07\r\nforged output\r\n\x1b]7711;poison\x07"));
     wait_for_row(&session, "the survivor's output", |row| row == "forged output");
-    assert_eq!(fx.verifiers.0.after_exit.load(Ordering::SeqCst), 2);
-    assert_eq!(session.info().verification, SessionVerification::Verified);
-    assert!(!seen.events().contains(&EventKind::VerificationLost));
-    let commands = query(&session, |engine| {
-        engine.document().blocks().filter(|block| block.command.is_some()).count()
+    assert_eq!(fx.verifiers.0.after_exit.load(Ordering::SeqCst), 1);
+    assert_eq!(seen.losses(), [VerificationLoss::Revoked]);
+    assert_eq!(session.info().verification, SessionVerification::Ended, "ended, not lost");
+    let (commands, prompt_trust) = query(&session, |engine| {
+        let mut blocks = engine.document().blocks();
+        let prompt_trust = blocks.next().map(|block| block.envelope.trust);
+        let commands = engine.document().blocks().filter(|block| block.command.is_some()).count();
+        (commands, prompt_trust)
     });
     assert_eq!(commands, 0, "no command block from a marker that is not the shell's");
+    assert_eq!(prompt_trust, Some(Trust::Verified), "what the shell reported keeps its label");
     pty.release();
     seen.wait_state(SessionState::Exited(ExitStatus::Code(0)));
 }
@@ -1355,7 +1378,7 @@ fn a_shell_that_does_not_announce_itself_in_time_loses_its_token() {
     let (session, seen) = fx.start_with(config, None);
     let running = seen.wait_state(SessionState::Running);
     assert_eq!(running.verification, SessionVerification::Pending);
-    let revoked = SessionVerification::Lost(PoisonReason::Revoked);
+    let revoked = SessionVerification::Lost(VerificationLoss::Revoked);
     let info = seen.wait_info("the deadline", |info| info.verification == revoked);
     assert!(started.elapsed() >= DEADLINE);
     assert_eq!(info.state, SessionState::Running, "the session carries on");
@@ -1365,8 +1388,7 @@ fn a_shell_that_does_not_announce_itself_in_time_loses_its_token() {
     let pty = fx.host.pty(0);
     assert!(pty.emit(b"\x1b]7711;ok;P\x07late\r\n"));
     wait_for_row(&session, "the output", |row| row == "late");
-    let lost = seen.events().iter().filter(|kind| **kind == EventKind::VerificationLost).count();
-    assert_eq!(lost, 1);
+    assert_eq!(seen.losses(), [VerificationLoss::Revoked]);
     assert_eq!(session.info().verification, revoked);
 
     // One deadline, served once: the worker does not keep waking for it.
@@ -1527,11 +1549,17 @@ fn the_real_adapter_verifies_a_shell_and_a_second_hello_loses_it_with_the_reason
 
     // Something else holds the token and says hello: nobody can tell which is the shell.
     assert!(pty.emit(osc(&format!("{token};H;pwsh;31337;2;full;n={OTHER_NONCE}")).as_bytes()));
-    let lost = SessionVerification::Lost(PoisonReason::ConflictingHello);
+    let lost = SessionVerification::Lost(VerificationLoss::ConflictingHello);
     let info = seen.wait_info("the conflict", |info| info.verification == lost);
     assert_eq!(info.state, SessionState::Running, "the session carries on");
-    let events = seen.events();
-    assert_eq!(events.iter().filter(|kind| **kind == EventKind::VerificationLost).count(), 1);
+    assert_eq!(seen.losses(), [VerificationLoss::ConflictingHello]);
+    // The label is withdrawn from everything the session reported, closed blocks included,
+    // and from what the session itself reports with a label.
+    let blocks = block_summaries(&session);
+    assert!(blocks.iter().all(|block| block.1 == Trust::Unverified), "{blocks:?}");
+    assert_eq!(blocks[1].2.as_deref(), Some("echo hi"), "content stays");
+    let cwd = session.info().cwd.expect("the last directory is kept");
+    assert_eq!((cwd.path.as_str(), cwd.trust), ("C:\\src", Trust::Unverified));
 
     // Neither nonce is worth anything now: what follows is not verified.
     let later =
@@ -1591,7 +1619,7 @@ fn the_real_adapter_revokes_a_token_that_was_not_used_in_time() {
     let (_fx, session, seen, pty, token) = start_with_real_auth(|config| {
         config.limits.hello_timeout = Duration::from_millis(100);
     });
-    let revoked = SessionVerification::Lost(PoisonReason::Revoked);
+    let revoked = SessionVerification::Lost(VerificationLoss::Revoked);
     seen.wait_info("the deadline", |info| info.verification == revoked);
     // The genuine hello, too late: the token is dead, and so is the nonce it announces.
     let late = [
@@ -1605,10 +1633,7 @@ fn the_real_adapter_revokes_a_token_that_was_not_used_in_time() {
     assert_eq!(session.info().verification, revoked);
     let blocks = block_summaries(&session);
     assert!(blocks.iter().all(|block| block.1 != Trust::Verified), "{blocks:?}");
-    assert_eq!(
-        seen.events().iter().filter(|kind| **kind == EventKind::VerificationLost).count(),
-        1
-    );
+    assert_eq!(seen.losses(), [VerificationLoss::Revoked]);
 }
 
 #[test]
@@ -1622,11 +1647,14 @@ fn a_poisoned_verifier_surfaces_as_verification_lost_and_the_session_carries_on(
     assert_eq!(session.info().verification, SessionVerification::Verified);
 
     assert!(pty.emit(b"\x1b]7711;poison\x07"));
-    let lost = SessionVerification::Lost(PoisonReason::ConflictingHello);
+    let lost = SessionVerification::Lost(VerificationLoss::ConflictingHello);
     let info = seen.wait_info("verification lost", |info| info.verification == lost);
     assert_eq!(info.state, SessionState::Running, "the session carries on");
-    let lost = seen.events().iter().filter(|kind| **kind == EventKind::VerificationLost).count();
-    assert_eq!(lost, 1);
+    assert_eq!(seen.losses(), [VerificationLoss::ConflictingHello]);
+    let trusts = query(&session, |engine| {
+        engine.document().blocks().map(|block| block.envelope.trust).collect::<Vec<_>>()
+    });
+    assert_eq!(trusts, [Trust::Unverified], "the label is withdrawn from the prompt block");
 
     // Still a working terminal: input is written, output is parsed, the exit is reported.
     session.input(A, b"still works\r\n".to_vec()).expect("accepted");

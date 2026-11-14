@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use console_blocks::EngineConfig;
 use console_blocks::engine::{EngineEvent, EventKind};
 use console_domain::{
-    BlockId, ExitStatus, SessionEvent, SessionState, TerminalSessionId, Timestamp,
+    BlockId, ExitStatus, SessionEvent, SessionState, TerminalSessionId, Timestamp, Trust,
 };
 use console_pty::PtySize;
 
@@ -83,6 +83,8 @@ pub(crate) struct Inbox {
     pub unparsed_peak: usize,
     pub reader_pauses: u64,
     pub parse_turns: u64,
+    pub work_units: u64,
+    pub max_turn_work: u64,
     pub worker_wakeups: u64,
     pub reader_wakeups: u64,
 }
@@ -664,12 +666,15 @@ impl Worker {
         if self.events.is_empty() {
             return;
         }
-        let (mut title, mut cwd, mut modes) = (false, false, false);
+        let (mut title, mut cwd, mut modes, mut withdrawn) = (false, false, false, false);
         for event in &self.events {
             match &event.kind {
                 EventKind::TitleChanged => title = true,
                 EventKind::CwdChanged => cwd = true,
                 EventKind::ModesChanged | EventKind::AltScreen { .. } => modes = true,
+                // The engine has relabelled its document; what this session reports with a
+                // label of its own follows.
+                EventKind::VerificationLost { reason } => withdrawn |= reason.withdraws_labels(),
                 // Diagnostics carry no terminal text (their type has nowhere to put it).
                 EventKind::Diagnostic(diagnostic) => {
                     tracing::debug!(session = %self.id(), ?diagnostic, "engine diagnostic");
@@ -680,7 +685,7 @@ impl Worker {
         // The verifier's state changes only inside a `feed`, and then with an event (the
         // shell's hello, or the loss of verification).
         self.sync_verification();
-        if title || cwd || modes {
+        if title || cwd || modes || withdrawn {
             let mut info = self.shared.info();
             let before = info.clone();
             if title {
@@ -691,12 +696,15 @@ impl Worker {
                     path: reported.value.to_owned(),
                     trust: reported.trust,
                 });
-                // The end of the session ends every shell context, and with it the engine's
-                // answer; the session keeps the last directory it was told (a restart starts
-                // there).
-                if reported.is_some() || !self.stream_ended {
+                // When a shell context ends (with the session, or with its verification) the
+                // engine has no answer any more; the session keeps the last directory it was
+                // told (a restart starts there).
+                if reported.is_some() {
                     info.cwd = reported;
                 }
+            }
+            if withdrawn && let Some(cwd) = &mut info.cwd {
+                cwd.trust = Trust::Unverified;
             }
             if modes {
                 info.modes = self.engine.modes();
@@ -718,7 +726,7 @@ impl Worker {
         drop(info);
         self.info_changed = true;
         match state {
-            SessionVerification::Lost(reason) => {
+            SessionVerification::Lost(reason) if reason.withdraws_labels() => {
                 tracing::warn!(session = %self.id(), ?reason, "verification lost");
             }
             state => tracing::info!(session = %self.id(), ?state, "verified channel"),
@@ -764,11 +772,15 @@ impl Worker {
         );
         self.pending_at += used;
         self.parsed += used as u64;
+        // What the turn cost, in the engine's units of work: the measure of the quantum.
+        let work = self.engine.last_feed_work() as u64;
         {
             let mut inbox = self.shared.inbox();
             inbox.unparsed = inbox.unparsed.saturating_sub(used);
             inbox.bytes_parsed = self.parsed;
             inbox.parse_turns += 1;
+            inbox.work_units += work;
+            inbox.max_turn_work = inbox.max_turn_work.max(work);
             if inbox.reader_paused && inbox.unparsed <= self.shared.low_water() {
                 self.shared.resume.notify_all();
             }
