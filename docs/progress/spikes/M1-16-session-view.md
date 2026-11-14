@@ -185,13 +185,14 @@ tests, so `a_block_first_seen_at_the_top_edge_gets_its_header_above_the_pane` an
    `set_collapsed(block, Option<bool>)`. Today `ToggleCollapse` changes nothing for a block
    that would not collapse by itself, so the view takes it out of the header's actions
    there (lead's decision).
-3a. **`console_ui::blocks`: draw the collapse toggle only when `HeaderContent::actions` has
-   it.** `header_element` (`blocks/header.rs:157-170`) draws the toggle button
-   unconditionally and filters `actions` only for the other buttons. **Until that line
-   changes, the toggle is still painted on a block the model does not collapse**; pressing
-   it does nothing. The view's part is done and tested
-   (`rules::collapsing_is_offered_only_where_the_model_collapses` asserts the content); the
-   assertion on the painted button belongs in that test once the chrome honours the list.
+3a. **Done, by the lead's grant: `console_ui::blocks` draws the collapse toggle only when
+   `HeaderContent::actions` has it** (`blocks/header.rs`, `header_element`; the rule the
+   other action buttons already followed). It was drawn unconditionally before. The one
+   change in `blocks/**`, with one test in `tests/blocks.rs`
+   (`a_header_without_the_collapse_action_has_no_toggle`); the chrome's existing tests pass
+   untouched, and none of its docs promised a toggle on every header. At view level
+   `rules::collapsing_is_offered_only_where_the_model_collapses` holds what is painted to
+   what is offered and walks the focus order past the missing toggle.
 4. **`console_ui::input` (M1-14): `TerminalInput::set_tab_stop(bool)`.** GPUI reads
    `tab_stop` from the tracked copy of the focus handle, which is private. Without it the
    terminal is not a tab stop: Shift+Tab from the first header wraps to the last control.
@@ -211,7 +212,8 @@ tests, so `a_block_first_seen_at_the_top_edge_gets_its_header_above_the_pane` an
   passthrough gives it back to them).
 - Plain End is the shell's; Shift+End jumps to the bottom (differs from §7.2's wording).
 - No mouse reports outside the alt screen (§3 "Mouse").
-- The collapse toggle is still painted where it does nothing (request 3a).
+- A block below the collapse limit cannot be collapsed at all until the model supports it
+  (request 3); its header has no toggle.
 - The status line covers the first row of the pane.
 - `Text`, `Image`, `Table` and `Error` blocks are shown as error blocks until they have
   renderers.
@@ -338,6 +340,7 @@ Expectations of existing tests that changed, each because a decision changed the
 | `flow::a_scripted_session_shows_what_the_model_says` | header content equals the chrome's content | equals it without `ToggleCollapse` | no toggle on a block the model does not collapse (decision 5) |
 | `io::the_mouse_and_the_wheel_go_where_the_modes_say` | a mouse mode on the primary screen reports presses and the wheel | it reports nothing and the wheel scrolls the list; reports only on the alt screen | pane-relative cells are wrong in the block list (decision 4) |
 | `io::focus_goes_from_the_list_…` | `x` on a focused header types nothing; `x` in the terminal at the start | Enter on a header does nothing (the `x` cases moved to `rules::typing_on_a_block_header_goes_to_the_terminal` with the opposite result) | typing returns to the terminal, and typing while scrolled up returns to the bottom, which would have removed the "jump to bottom" stop this test walks to (decision 7) |
+| `io::focus_goes_from_the_list_…` | six stops after the header: the collapse toggle (emits nothing), then five actions | five stops: the actions; the toggle is not painted | the block has one row, the model does not collapse it, and the chrome now draws the toggle only when it is offered (decision 5, with the granted change in `blocks/header.rs`) |
 | every test of `idle.rs` | no animation frame | also: `self_requested_frames` does not move | a bounded burst must not pass for rest (blocker 2) |
 | `hostile::…` `check` | bounds only | also: offered actions, notes and trust follow the model's flags | blocker 3 |
 

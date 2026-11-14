@@ -230,33 +230,62 @@ fn collapsing_is_offered_only_where_the_model_collapses(cx: &mut TestAppContext)
     ]);
     let mut t = Fixture::open(cx, daemon);
     t.view(|view, _, cx| view.scroll_to_top(cx));
-    let offers = |t: &Fixture, block| {
+    // Whether the header of `block` offers the toggle; what it offers is what is painted (an
+    // element that is not painted has no node in the accessibility tree and is no tab stop).
+    let offers = |t: &mut Fixture, block| {
         let frame = t.frame();
         let header = shown(&frame, block).header.clone().expect("on screen");
-        header.actions.contains(&BlockAction::ToggleCollapse)
+        let offered = header.actions.contains(&BlockAction::ToggleCollapse);
+        let painted = t.bounds(action_id(block, BlockAction::ToggleCollapse)).is_some();
+        assert_eq!(painted, offered, "block {block}: the toggle button");
+        offered
     };
 
-    assert!(!offers(&t, bid(1)), "a block the model does not collapse has nothing to toggle");
-    assert!(offers(&t, bid(2)), "a collapsed block can be expanded");
+    assert!(!offers(&mut t, bid(1)), "a block the model does not collapse has nothing to toggle");
+    assert!(offers(&mut t, bid(2)), "a collapsed block can be expanded");
     assert_eq!(shown(&t.frame(), bid(2)).hidden_rows, Some(24));
 
+    // The focus order has no stop for a toggle that is not there: from the first header the
+    // next stop is "Copy command"; on the second header it is the toggle.
+    t.focus();
+    let focused = |t: &mut Fixture| t.cx.update(|window, cx| window.focused(cx));
+    let activate = |t: &mut Fixture| {
+        let sent = t.sent().len();
+        t.keys("tab");
+        t.press("enter");
+        t.outbox.since(sent)
+    };
+    t.keys("f6");
+    let forwarded = |block, action| vec![SessionRequest::Action { block, action }];
+    assert_eq!(activate(&mut t), forwarded(bid(1), BlockAction::CopyCommand));
+    let rest =
+        [BlockAction::CopyOutput, BlockAction::Rerun, BlockAction::Bookmark, BlockAction::Export];
+    for action in rest {
+        assert_eq!(activate(&mut t), forwarded(bid(1), action));
+    }
+    t.keys("tab");
+    let second_header = focused(&mut t).expect("the header of the second block");
+    // Its first stop is the toggle: Enter expands the block, here, and forwards nothing.
+    // (What goes out is the request for the rows that were hidden.)
+    let sent = activate(&mut t);
+    assert!(sent.iter().all(|request| matches!(request, SessionRequest::Document(_))), "{sent:?}");
+    assert_eq!(shown(&t.frame(), bid(2)).hidden_rows, None, "expanded");
+    assert_ne!(focused(&mut t), Some(second_header));
+
     // Expanded, it can be collapsed again: the toggle stays.
-    let toggle = t.bounds(action_id(bid(2), BlockAction::ToggleCollapse)).unwrap();
-    t.cx.simulate_click(toggle.center(), Modifiers::none());
-    t.settle();
-    assert_eq!(shown(&t.frame(), bid(2)).hidden_rows, None);
-    assert!(offers(&t, bid(2)));
+    assert!(offers(&mut t, bid(2)));
 
     // A block that still runs is never collapsed by the model, whatever its size.
     let thirty_rows = 30. * f32::from(t.metrics().line_height);
     t.wheel(-thirty_rows);
-    assert!(!offers(&t, bid(3)));
+    assert!(!offers(&mut t, bid(3)));
     assert_eq!(shown(&t.frame(), bid(3)).hidden_rows, None);
     // A command answers for the output block under it.
     t.view(|view, _, cx| view.scroll_to_bottom(cx));
+    assert!(offers(&mut t, bid(4)));
     let frame = t.frame();
     let command = shown(&frame, bid(4)).header.clone().unwrap();
-    assert!(command.collapsed && command.actions.contains(&BlockAction::ToggleCollapse));
+    assert!(command.collapsed);
     assert_eq!(command.rows.as_deref(), Some("30 rows"));
 }
 

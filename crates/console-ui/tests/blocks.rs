@@ -668,6 +668,49 @@ fn without_command_text_the_focus_skips_what_is_not_offered(cx: &mut TestAppCont
     );
 }
 
+/// The collapse toggle follows the rule of every other action: it is drawn, and is a tab
+/// stop, only when the content offers it. A caller that cannot collapse a block takes
+/// `ToggleCollapse` out of the content's actions (WP M1-16: an action that does nothing is not
+/// shown).
+#[gpui::test]
+fn a_header_without_the_collapse_action_has_no_toggle(cx: &mut TestAppContext) {
+    let model = finished();
+    let block = model.block;
+    let mut content = header_content(&model);
+    content.actions.retain(|action| *action != BlockAction::ToggleCollapse);
+    let mut view = ChromeView::new(model);
+    view.cached = Some(Arc::new(content));
+    let (window, mut cx) = open(cx, view);
+
+    // No toggle is painted; the command text and the other actions are.
+    assert_eq!(bounds_of(&mut cx, action_id(block, BlockAction::ToggleCollapse)), None);
+    let header = painted(&mut cx, header_id(block));
+    let command = painted(&mut cx, part_id(block, HeaderPart::Command));
+    assert!(inside(command, header));
+    let offered = [
+        BlockAction::CopyCommand,
+        BlockAction::CopyOutput,
+        BlockAction::Rerun,
+        BlockAction::Bookmark,
+        BlockAction::Export,
+    ];
+    for action in offered {
+        painted(&mut cx, action_id(block, action));
+    }
+
+    // The focus goes from the header straight to the first action that is offered, through
+    // the others, and back to the header: there is no stop for a toggle.
+    focus_next(&mut cx);
+    let header_focus = cx.update(|window, cx| window.focused(cx)).expect("the header");
+    for _ in offered {
+        focus_next(&mut cx);
+        press(&mut cx, "enter");
+    }
+    assert_eq!(actions(window, &cx), offered);
+    focus_next(&mut cx);
+    assert_eq!(cx.update(|window, cx| window.focused(cx)), Some(header_focus));
+}
+
 // --- required test 5: collapse ------------------------------------------------------------------
 
 #[gpui::test]

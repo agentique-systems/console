@@ -3,7 +3,7 @@
 use console_input::{MouseMode, TerminalModes};
 use console_protocol::pb;
 use console_render::document::{Request, SyncState};
-use console_ui::blocks::{BlockAction, header_id};
+use console_ui::blocks::{BlockAction, action_id, header_id};
 use console_ui::input::PasteRisk;
 use console_ui::session::{
     PendingPaste, SessionMessage, SessionRequest, jump_id, preedit_id, rows_id, status_id,
@@ -441,21 +441,27 @@ fn focus_goes_from_the_list_through_header_and_actions_to_jump_to_bottom(cx: &mu
     assert_eq!(t.outbox.since(sent), [], "the header emits nothing and types nothing");
     assert_eq!(focused(&mut t), Some(header));
 
-    // Tab: every action of the header, in the chrome's order. Enter activates.
-    let mut emitted = Vec::new();
-    for _ in BlockAction::ALL {
+    // Tab: every action the header offers, in the chrome's order. Enter activates. The
+    // block has one row: the model does not collapse it, so there is no collapse toggle and
+    // no stop for one (a block that has it: `rules::collapsing_is_offered_only_where_…`).
+    assert!(t.bounds(action_id(bid(100), BlockAction::ToggleCollapse)).is_none());
+    let offered = [
+        BlockAction::CopyCommand,
+        BlockAction::CopyOutput,
+        BlockAction::Rerun,
+        BlockAction::Bookmark,
+        BlockAction::Export,
+    ];
+    for action in offered {
         t.keys("tab");
         let sent = t.sent().len();
         t.press("enter");
-        emitted.push(t.outbox.since(sent));
+        assert_eq!(
+            t.outbox.since(sent),
+            [SessionRequest::Action { block: bid(100), action }],
+            "the stop after the previous one is {action:?}"
+        );
     }
-    let forwarded = |action| vec![SessionRequest::Action { block: bid(100), action }];
-    assert_eq!(emitted[0], [], "collapsing is applied here, not forwarded");
-    assert_eq!(emitted[1], forwarded(BlockAction::CopyCommand));
-    assert_eq!(emitted[2], forwarded(BlockAction::CopyOutput));
-    assert_eq!(emitted[3], forwarded(BlockAction::Rerun));
-    assert_eq!(emitted[4], forwarded(BlockAction::Bookmark));
-    assert_eq!(emitted[5], forwarded(BlockAction::Export));
 
     // Then "jump to bottom"; Enter follows output again. The control is gone with that, and
     // the keyboard is back in the terminal, not nowhere.
