@@ -333,6 +333,40 @@ impl Document {
         Ok(evicted)
     }
 
+    /// Withdraws verification from the whole document: every block labelled
+    /// [`Trust::Verified`] becomes `Unverified`, closed blocks included, and so does every
+    /// verified field of every command record (ADR-021, amendment "losing verification
+    /// withdraws it from the whole session"). This is the one change a closed block can
+    /// undergo. Nothing else changes: content, command text, exit codes, lifecycles, and
+    /// also the blocks' revisions, because the change is reported once for the whole
+    /// document (protocol `DocumentOp.verification_lost`) and not once per block; whoever
+    /// caches by `(id, revision)` drops the labels on that report.
+    ///
+    /// Returns the number of blocks that changed; a second call changes nothing and returns
+    /// 0. Costs O(blocks).
+    pub fn revoke_verification(&mut self) -> usize {
+        let mut changed = 0;
+        for entry in &mut self.blocks {
+            let (text, cwd, exit) = match &mut entry.command {
+                Some(command) => (
+                    command.command.as_mut().map(|text| &mut text.trust),
+                    command.cwd.as_mut().map(|cwd| &mut cwd.trust),
+                    command.exit.as_mut().map(|exit| &mut exit.trust),
+                ),
+                None => (None, None, None),
+            };
+            let mut relabelled = false;
+            for label in [Some(&mut entry.envelope.trust), text, cwd, exit].into_iter().flatten() {
+                if *label == Trust::Verified {
+                    *label = Trust::Unverified;
+                    relabelled = true;
+                }
+            }
+            changed += usize::from(relabelled);
+        }
+        changed
+    }
+
     /// Checks every structural invariant from scratch (spec §5.2, §5.3):
     /// ids are unique; parents exist, precede their children, and are commands; no open
     /// block sits under a closed parent; the open regions are tracked in opening order;
@@ -949,5 +983,112 @@ mod tests {
         assert_eq!(doc.alt_screen(), Some(AltScreen { command: None }));
         assert!(doc.is_empty());
         doc.validate().unwrap();
+    }
+
+    /// A trust label, with `Verified` three times as likely.
+    fn any_trust() -> impl proptest::strategy::Strategy<Value = Trust> {
+        proptest::sample::select(vec![
+            Trust::Verified,
+            Trust::Verified,
+            Trust::Verified,
+            Trust::Unverified,
+        ])
+    }
+
+    /// The entry as it must be after verification was revoked: labels, and nothing else.
+    fn revoked(entry: &BlockEntry) -> BlockEntry {
+        let mut expected = entry.clone();
+        expected.envelope.trust = Trust::Unverified;
+        if let Some(command) = &mut expected.command {
+            if let Some(text) = &mut command.command {
+                text.trust = Trust::Unverified;
+            }
+            if let Some(cwd) = &mut command.cwd {
+                cwd.trust = Trust::Unverified;
+            }
+            if let Some(exit) = &mut command.exit {
+                exit.trust = Trust::Unverified;
+            }
+        }
+        expected
+    }
+
+    proptest::proptest! {
+        /// After `revoke_verification` no block and no field is `Verified`, nothing else
+        /// differs, and a second call changes nothing.
+        #[test]
+        fn revoking_verification_changes_labels_and_nothing_else(
+            commands in proptest::collection::vec(
+                (
+                    any_trust(),
+                    proptest::option::of(any_trust()),
+                    proptest::option::of(any_trust()),
+                    proptest::option::of(any_trust()),
+                    proptest::prelude::any::<bool>(),
+                    any_trust(),
+                ),
+                0..8,
+            ),
+        ) {
+            // Commands with an output region each, closed and followed by a loose block,
+            // or left open as the last one; every label drawn at random.
+            let mut doc = document();
+            for (trust, text, cwd, exit, closed, loose) in commands {
+                let command = BlockId::new();
+                let opening =
+                    SegAction::OpenBlock { id: command, kind: BlockKind::Command, parent: None, trust };
+                doc.apply(&opening, T0).unwrap();
+                let (output, action) = open(BlockKind::TerminalOutput, Some(command));
+                doc.apply(&action, T0).unwrap();
+                doc.apply(&SegAction::RouteOutput { block: output, len: 3 }, T0).unwrap();
+                let metas = [
+                    text.map(|trust| {
+                        (CommandMetaUpdate::Command { text: "ls".to_owned(), lossy: false }, trust)
+                    }),
+                    cwd.map(|trust| (CommandMetaUpdate::Cwd("/tmp".to_owned()), trust)),
+                    exit.map(|trust| (CommandMetaUpdate::Exit(ExitInfo::Code(1)), trust)),
+                ];
+                for (meta, trust) in metas.into_iter().flatten() {
+                    doc.apply(&SegAction::SetCommandMeta { block: command, meta, trust }, T0).unwrap();
+                }
+                if !closed {
+                    break;
+                }
+                doc.apply(&close(output), T0).unwrap();
+                doc.apply(&close(command), T0).unwrap();
+                let generic = BlockId::new();
+                let opening = SegAction::OpenBlock {
+                    id: generic,
+                    kind: BlockKind::GenericOutput,
+                    parent: None,
+                    trust: loose,
+                };
+                doc.apply(&opening, T0).unwrap();
+                doc.apply(&close(generic), T0).unwrap();
+            }
+            let before: Vec<BlockEntry> = doc.blocks().cloned().collect();
+            let expected: Vec<BlockEntry> = before.iter().map(revoked).collect();
+            let labelled = before.iter().zip(&expected).filter(|(was, is)| was != is).count();
+
+            proptest::prop_assert_eq!(doc.revoke_verification(), labelled);
+            let after: Vec<BlockEntry> = doc.blocks().cloned().collect();
+            proptest::prop_assert_eq!(&after, &expected);
+            for entry in &after {
+                proptest::prop_assert_eq!(entry.envelope.trust, Trust::Unverified);
+                if let Some(command) = &entry.command {
+                    let labels = [
+                        command.command.as_ref().map(|text| text.trust),
+                        command.cwd.as_ref().map(|cwd| cwd.trust),
+                        command.exit.map(|exit| exit.trust),
+                    ];
+                    proptest::prop_assert!(!labels.contains(&Some(Trust::Verified)));
+                }
+            }
+            doc.validate().unwrap();
+
+            proptest::prop_assert_eq!(doc.revoke_verification(), 0);
+            let again: Vec<BlockEntry> = doc.blocks().cloned().collect();
+            proptest::prop_assert_eq!(again, after);
+        }
     }
 }

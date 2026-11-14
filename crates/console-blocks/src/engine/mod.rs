@@ -19,12 +19,22 @@
 //!   them all, giving other sessions a turn between calls (spec §6.4). Write `replies` to
 //!   the PTY at once: ConPTY waits for the answer to `CSI 6n` after a resize.
 //! * The client changed size: resize the PTY, then call [`resize`](SessionEngine::resize).
+//!   When the PTY *width* changed, tell every subscriber to lay closed blocks out again:
+//!   closed blocks get no `RowsChanged`, because their content did not change, only the
+//!   width they are read at.
+//! * `resize`, `tick`, and `session_ended` have no reply buffer. If one of them makes the
+//!   screen answer, the bytes come out of the next `feed` call; `feed(&[], ..)` does nothing
+//!   but hand them over, so call it after `resize` when no output is at hand.
 //! * Sleep until [`next_deadline`](SessionEngine::next_deadline) or until bytes arrive,
 //!   never poll; when the deadline passes call [`tick`](SessionEngine::tick).
 //! * The child exited or the PTY was lost: after the last byte call
 //!   [`session_ended`](SessionEngine::session_ended).
 //! * To hold a memory budget (spec §5.6): [`memory`](SessionEngine::memory) and
 //!   [`evict`](SessionEngine::evict).
+//! * On [`EventKind::VerificationLost`] with a reason that
+//!   [withdraws labels](VerificationLoss::withdraws_labels), publish one document-wide
+//!   change (protocol `DocumentOp.verification_lost`): no block gets an event or a new
+//!   revision for it. With the reason `Revoked` no label changed, so publish no relabel.
 //!
 //! ```
 //! use console_blocks::engine::{EngineConfig, RejectAll, SessionEngine};
@@ -113,15 +123,20 @@
 //! the cursor, origin and column mode, unknown sequences); the rest is *silent* (other
 //! modes, SGR, queries, titles and other strings, `BEL`).
 //!
-//! A `Prompt` or `GenericOutput` region **opens with its first drawing byte**. Bytes before
-//! it are applied to the screen at once and are counted with that byte, so a cursor
-//! movement before the first character is in effect for the region; rows that scroll off
-//! before it hold nothing and are dropped. If a marker or an
-//! alt-screen switch comes first, they belong to no block: nothing is opened that would
-//! hold nothing, and if they touched the grid it is cleaned before a region gets it. Shells
-//! set bracketed paste and move the cursor before every prompt, and a pseudoconsole sets
-//! modes at start-up; none of that creates a block (spec §5.3 "ConPTY caveat" item 3).
-//! A command's output region opens with the command and counts every byte.
+//! A `Prompt` or `GenericOutput` region **opens with the first byte that leaves a cell
+//! non-blank**. That is a drawing byte, unless what it draws is blank (a space in the
+//! default colours), or a touching byte that paints the pen's background colour: an erase,
+//! an insert, or a scroll while the pen has one (a coloured bar without a single character
+//! is output). The watcher names the candidates and the screen decides: while no region is
+//! open, the engine looks at the screen after every drawing byte and, while the pen may
+//! have a background colour, after every touching byte. Bytes before the opening byte are applied to the screen at
+//! once and are counted with it, so a cursor movement before the first character is in
+//! effect for the region; rows that scroll off before it are blank and are dropped. If a
+//! marker or an alt-screen switch comes first, those bytes belong to no block: nothing is
+//! opened that would hold nothing, and if they touched the grid it is cleaned before a
+//! region gets it. Shells set bracketed paste and move the cursor before every prompt, and
+//! a pseudoconsole sets modes at start-up; none of that creates a block (spec §5.3 "ConPTY
+//! caveat" item 3). A command's output region opens with the command and counts every byte.
 //!
 //! **Nested shells.** When segmentation starts or ends a shell context (spec §5.4 rule 3),
 //! the owner hands the grid over although its block stays open: its rows are stored, and if
@@ -131,26 +146,40 @@
 //! If the stream stopped inside an escape sequence or a UTF-8 character, the split waits
 //! for its last byte, so that no character is torn between two blocks.
 //!
-//! # Verification lost (ADR-008 Amendment B)
+//! # Verification lost (ADR-008 Amendment B, ADR-021 amendment)
 //!
 //! Every OSC 7711 payload goes to the [`MarkerVerifier`], which answers
 //! [`Verification::Verified`], `Rejected` (ignored with one diagnostic that carries nothing
-//! of the payload), or `Poisoned`. On `Poisoned` the engine
+//! of the payload), or `Poisoned` with a [`VerificationLoss`]. On `Poisoned` the engine
 //!
-//! * emits [`EventKind::VerificationLost`], once;
+//! * for the reasons `ConflictingHello` and `InvalidHello`
+//!   ([`VerificationLoss::withdraws_labels`]) **withdraws the label from the whole document
+//!   at once** ([`Document::revoke_verification`], O(blocks), once per session): every
+//!   block that was `Verified` is `Unverified` from this revision on, closed blocks and
+//!   the open ones included, and so is every command line, working directory, and exit
+//!   code. Content, text, exit codes, lifecycles, and the blocks' own revisions stay as
+//!   they are. Nothing the engine reports or holds afterwards is labelled `Verified`.
+//!   For the reason `Revoked` the labels given so far stay: the session was trusted until
+//!   verification ended;
+//! * emits [`EventKind::VerificationLost`] with the reason, once: the first reason is the
+//!   only one;
 //! * never asks the verifier again: every later OSC 7711 is rejected;
 //! * ends every shell context the way it ends when its shell is gone: a running command
 //!   and its output close `Interrupted` with exit unknown, a prompt closes `Finished`.
-//!   Blocks that were closed before keep their trust label and content (ADR-021 §1: a
-//!   verified block is never relabelled). Open-channel contexts end too, since they sit
-//!   above the verified shell; while the alt screen is shown this waits until it is left;
+//!   Open-channel contexts end too, since they sit above the verified shell. This step,
+//!   and only this one, waits while the alt screen is shown, until it is left;
 //! * goes on as a session without integration: output goes to `GenericOutput` blocks until
-//!   OSC 133 markers start an unverified context.
+//!   OSC 133 markers start an unverified context (a shell that could not make a nonce
+//!   announces itself with an invalid hello and reports this way from then on).
 //!
 //! # Clear (spec §5.5 item 4, ADR-021 §3)
 //!
 //! ED 2, ED 3, and RIS are found at their final byte and reported to segmentation *before*
-//! that byte reaches the screen. RIS counts as ED 2.
+//! that byte reaches the screen. RIS counts as ED 2. One case needs care: a RIS that also
+//! ends the alt screen after the PTY shrank. Rows of the primary grid that no longer fit the
+//! screen had left it for the VT library's scrollback, and the reset wipes that. They were
+//! never erased as far as the user could see, so the engine keeps them from its own copy of
+//! the primary grid: every row above the last screenful stays in the block.
 //!
 //! * The block closes (no integration, or between commands): its rows are stored first, so
 //!   earlier content stays reachable.
@@ -192,28 +221,44 @@
 //! open block gets a hint from row 0; closed blocks get none, because their content is
 //! final and a client lays it out at whatever width it shows.
 //!
+//! Read `RowsChanged { block, first_row, .. }` as: *discard what you hold of `block` from
+//! `first_row` on, and read again from there to the end*. `row_count` is the length of that
+//! tail when the event was made; a later event of the same call may supersede it.
+//!
+//! A subscriber that shows a block at **another width** than the PTY's cannot use
+//! `first_row` as it is: rows are numbered at the PTY width. It needs the logical line the
+//! row belongs to, which the engine does not report yet. It could do so cheaply, since it
+//! already knows where the history's open line starts: the index of that logical line
+//! (`RowStore::line_count` of the closed lines) next to `first_row`. Until then such a
+//! subscriber re-reads the active block on every hint.
+//!
 //! During a synchronized update (DEC 2026) the two row hints wait until the update ends or
 //! [`EngineConfig::sync_timeout`] passes, which `tick` and the start of every `feed` check
-//! (spec §5.5 item 7); a block that closes meanwhile reports its rows first.
+//! (spec §5.5 item 7); a block that closes meanwhile reports its rows first. Only the hints
+//! wait: [`SessionEngine::rows`] always shows the screen as it is, in the middle of the
+//! update too, so a subscriber that must not show half-drawn frames reads on hints only.
 //!
 //! # Bounds (spec §5.6, §6.4)
 //!
 //! **Work per `feed` call** is counted in units, charged when the work happens:
 //!
 //! * 1 per input byte;
-//! * `cols / 16 + 1` per row that scrolls off, and per sequence that edits one row;
+//! * `cols / 16 + 1` per row that scrolls off, per sequence that edits one row, and per tab
+//!   (a tab walks to the next stop, across the row once the stops are cleared);
 //! * `cols × rows / 16 + 64` per hand-over step (reading the grid, cleaning it), per clear
-//!   or reset, per alt-screen switch, and per sequence that erases or moves the whole grid
-//!   (ED, IL, DL, SU, SD, DECALN, column mode);
+//!   or reset, per alt-screen switch, per sequence that erases or moves the whole grid
+//!   (ED, IL, DL, SU, SD, DECALN, column mode), and per look at the grid for cells that
+//!   show (see "When a region opens");
 //! * 1 per character a REP repeats.
 //!
-//! Input is taken one escape sequence at a time: a piece ends before the next `ESC`, after
+//! Input is taken one escape sequence at a time: a piece ends before the next `ESC` that
+//! does not start an SGR sequence (those cost no more than their bytes), after
 //! [`FEED_SLICE`] bytes, and early enough that its bytes cannot scroll the call over its
 //! budget. A call returns when [`EngineConfig::max_bytes_per_step`] units are used and gives
 //! the unconsumed rest back to the caller. It can exceed the budget only by what the one
-//! sequence of its last piece costs: at most six grid units (a marker that closes one
-//! region and opens another, on top of a pending clean), 65,535 repeated characters, and
-//! the rows one sequence can scroll off. [`SessionEngine::last_feed_work`] reports the
+//! sequence of its last piece costs: at most seven grid units (a marker that closes one
+//! region and opens another, on top of a pending clean and a look at the grid), 65,535
+//! repeated characters, and the rows one sequence can scroll off. [`SessionEngine::last_feed_work`] reports the
 //! units of the last call.
 //!
 //! **Memory.** [`SessionEngine::memory`] reports three parts:
@@ -296,7 +341,8 @@ use crate::segmenter::Segmenter;
 use inner::{Cx, Inner};
 
 pub use marker::{
-    CommandText, MarkerVerifier, RejectAll, Verification, VerifiedEvent, VerifiedMarker,
+    CommandText, MarkerVerifier, RejectAll, Verification, VerificationLoss, VerifiedEvent,
+    VerifiedMarker,
 };
 pub use watch::MAX_TITLE_BYTES;
 
@@ -309,6 +355,25 @@ const EXTRA_OSC: [u32; 2] = [9, 777];
 
 const CAN: u8 = 0x18;
 const ESC: u8 = 0x1b;
+
+/// Length of the SGR sequence (`ESC [ parameters m`) that `bytes` starts with, if it starts
+/// with a complete one. Only used to cut the input into pieces: what a sequence does is
+/// decided by the parsers, not here.
+fn sgr_len(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() < 3 || bytes[0] != ESC || bytes[1] != b'[' {
+        return None;
+    }
+    // A plain loop: this runs for every sequence of coloured output.
+    let mut at = 2;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'0'..=b'9' | b';' | b':' => at += 1,
+            b'm' => return Some(at + 1),
+            _ => return None,
+        }
+    }
+    None
+}
 
 /// Settings of a [`SessionEngine`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -445,9 +510,17 @@ pub enum EventKind {
         /// Percentage, at most 100.
         percent: Option<u8>,
     },
-    /// The verifier reported that the session can no longer be trusted (ADR-008 Amendment B).
-    /// Emitted once; see "Verification lost" in the module documentation.
-    VerificationLost,
+    /// The verifier gave up on the session (ADR-008 Amendment B): nothing more is verified.
+    /// If the reason [withdraws labels](VerificationLoss::withdraws_labels), every block of
+    /// the document, closed ones included, every command field, and the working directory
+    /// have lost their `Verified` label with this event (ADR-021, amendment); block
+    /// revisions do not change with it, so drop cached labels on this event. With the
+    /// reason `Revoked` every label stays as it is. Emitted once; see "Verification lost"
+    /// in the module documentation.
+    VerificationLost {
+        /// Why, as the verifier said.
+        reason: VerificationLoss,
+    },
     /// Console's shell integration announced itself on the verified channel (ADR-008 `H`).
     ShellHello {
         /// Shell name.
@@ -577,8 +650,9 @@ impl<V: VtScreen, S: RowStore + Default> SessionEngine<V, S> {
         let mut cx = Cx { now, events, replies };
         inner.begin_feed(&mut cx);
         let budget = inner.step_budget();
-        // What one byte can cost at most besides itself: a line feed that scrolls a row off.
-        let per_byte = 1 + inner.row_cost();
+        // What one byte can cost at most besides itself: a line feed that scrolls a row off
+        // and whose new row is looked at, or a tab.
+        let per_byte = 1 + 2 * inner.row_cost();
         let mut used: usize = 0;
         loop {
             let work = used.saturating_add(inner.work);
@@ -586,10 +660,23 @@ impl<V: VtScreen, S: RowStore + Default> SessionEngine<V, S> {
                 break;
             }
             let rest = &bytes[used..];
-            // A piece holds at most one escape sequence, and its other bytes cannot use more
-            // than what is left of the budget.
+            // A piece holds at most one escape sequence that can cost more than its bytes,
+            // and its other bytes cannot use more than what is left of the budget. SGR
+            // sequences cost nothing more, and coloured output is full of them, so a piece
+            // runs on over those.
             let most = ((budget - work) / per_byte).clamp(1, FEED_SLICE).min(rest.len());
-            let len = memchr::memchr(ESC, &rest[1..most]).map_or(most, |next| next + 1);
+            let mut len = most;
+            let mut from = 1;
+            while let Some(next) = memchr::memchr(ESC, &rest[from..most]) {
+                let at = from + next;
+                match sgr_len(&rest[at..most]) {
+                    Some(sgr) => from = at + sgr,
+                    None => {
+                        len = at;
+                        break;
+                    }
+                }
+            }
             let mut chunks = scanner.feed(&rest[..len]).peekable();
             while let Some(chunk) = chunks.next() {
                 match chunk {
@@ -709,9 +796,10 @@ impl<V: VtScreen, S: RowStore + Default> SessionEngine<V, S> {
     }
 
     /// The innermost shell's working directory as it reported it (OSC 7, OSC 9;9, or the
-    /// verified channel), with its trust label.
+    /// verified channel), with its trust label, which is `Unverified` once verification is
+    /// lost.
     pub fn cwd(&self) -> Option<Labeled<&str>> {
-        self.inner.segmenter().cwd()
+        self.inner.cwd()
     }
 
     /// The segmentation state (spec §5.4).

@@ -123,9 +123,10 @@ enum Op {
 struct Lost {
     /// Why, as the daemon first gave it.
     reason: VerificationLostReason,
-    /// `connection_reset` was called since the daemon last said so: the next snapshot opens
-    /// a new conversation, and its labels are taken as sent.
-    reset: bool,
+    /// `connection_reset` was called and the daemon has said nothing about the document
+    /// since (no replay, no `verification_lost`): a snapshot that comes now is the first
+    /// word of a new conversation, and its labels are taken as sent.
+    armed: bool,
 }
 
 /// What applying one delta carries from op to op.
@@ -136,8 +137,8 @@ struct Pass {
     /// The label, before this delta, of each block an op of it opened, replaced, or removed;
     /// `None` when the view did not hold the block then.
     labels: HashMap<BlockId, Option<Trust>>,
-    /// A `verification_lost` op took effect: every label left is withdrawn at the end.
-    withdraw: bool,
+    /// A `verification_lost` op made the document sticky-unverified in this delta.
+    lost: bool,
 }
 
 /// Lowers a `Verified` label to `Unverified` while the document is sticky-unverified, and
@@ -483,34 +484,52 @@ impl DocumentView {
     /// `Unverified` and counted in [`ViewStats::trust_clamped`]. (A row response carries no
     /// label.)
     ///
-    /// It ends only when a snapshot is installed after
-    /// [`connection_reset`](Self::connection_reset), unless the op arrived again in between;
-    /// that snapshot's labels are taken as sent. A replay after a reset and a snapshot on the
-    /// same connection keep it. The [module documentation](super#trust-labels) says why.
+    /// It ends only when a snapshot is the daemon's first answer after
+    /// [`connection_reset`](Self::connection_reset): installed before any replay response
+    /// and before the op arrived again. That snapshot's labels are taken as sent. A replay
+    /// keeps it, and so does every snapshot later in a conversation that began with a
+    /// replay or that carried the op. The [module documentation](super#trust-labels) says
+    /// why.
     ///
-    /// The UI shows the reason once for the session (spec §5.2 "Provenance is visible"); the
-    /// per-block labels are in [`BlockView::trust`].
+    /// **`None` does not mean that the session is trusted.** After a reset and a snapshot
+    /// the reason is gone although the session may be as unverified as before: the daemon
+    /// does not send the op again, it sends the labels already withdrawn. Whether a session
+    /// has lost its verified channel, and why, is part of the session's info; this method
+    /// only says what this view was told on its conversation. The per-block labels are in
+    /// [`BlockView::trust`], and they are current only while
+    /// [`sync_state`](Self::sync_state) is `Live`.
     #[must_use]
     pub fn verification_lost(&self) -> Option<VerificationLostReason> {
         self.lost.map(|lost| lost.reason)
     }
 
-    /// A counter that moves exactly when the trust label of a block on record changes: it
-    /// goes up by one with every applied delta and every installed snapshot after which some
-    /// block that the view held before and holds still has another [`BlockView::trust`].
-    /// O(1).
+    /// A counter for everything a UI may have kept about trust. It goes up by one with every
+    /// applied delta and every installed snapshot after which any of this holds:
+    ///
+    /// 1. a block the view held before and holds still has another [`BlockView::trust`];
+    /// 2. a block the view held before is gone;
+    /// 3. [`verification_lost`](Self::verification_lost) changed between `None` and `Some`.
+    ///
+    /// So while this value stands, every block the view held when it was read is still held
+    /// and still has the label it had then. O(1).
     ///
     /// A block's label can change while its revision stands: `verification_lost` relabels
     /// every block and changes no revision, and so may a snapshot. A UI that keeps anything
-    /// derived from a block's metadata **per block revision** (`console_ui::blocks`: header
+    /// derived from a block's label **per block revision** (`console_ui::blocks`: header
     /// content, error content, accessible labels) must therefore key it by
     /// `(block, revision, trust_epoch)`, or drop all of it when this value differs from the
     /// one it saw at its last frame; otherwise a withdrawn "verified" stays on screen.
     ///
-    /// It does not move for a block that is opened or removed, for a claim that was clamped
-    /// (the label on record stays `Unverified`), or for `verification_lost` when no block was
-    /// `Verified`. Heights are not touched: a UI whose header changes height with the label
-    /// reports the new height with [`set_measured`](Self::set_measured).
+    /// Rule 2 is what makes that key sound without the view remembering blocks it no longer
+    /// has: a block that leaves and comes back under the same id and revision (only a faulty
+    /// or hostile daemon sends that) may come back with another label, and whatever was kept
+    /// for it is from an older epoch. Blocks leave rarely: by a clear-history action and by
+    /// a snapshot.
+    ///
+    /// It does not move for a block that is opened, or for a claim that was clamped (the
+    /// label on record stays `Unverified`). Heights are not touched: a UI whose header
+    /// changes height with the label reports the new height with
+    /// [`set_measured`](Self::set_measured).
     #[must_use]
     pub fn trust_epoch(&self) -> u64 {
         self.trust_epoch
@@ -592,8 +611,9 @@ impl DocumentView {
     /// next [`frame`](Self::frame).
     ///
     /// No label changes here. A document that is sticky-unverified
-    /// ([`verification_lost`](Self::verification_lost)) stays so through the reset and
-    /// through a replay; the first snapshot installed afterwards ends it.
+    /// ([`verification_lost`](Self::verification_lost)) stays so through the reset. What the
+    /// daemon answers first decides: a snapshot ends it, a replay keeps it for the whole
+    /// conversation.
     pub fn connection_reset(&mut self) {
         self.inflight.clear();
         self.damped.clear();
@@ -602,7 +622,7 @@ impl DocumentView {
         self.ignored_replays = 0;
         self.link = Link::NeedSubscribe;
         if let Some(lost) = &mut self.lost {
-            lost.reset = true;
+            lost.armed = true;
         }
     }
 
@@ -623,8 +643,10 @@ impl DocumentView {
     ///   response, can install a wrong block list. Rows and measured heights of blocks whose
     ///   revision and row count did not change are kept. While the document is
     ///   sticky-unverified ([`verification_lost`](Self::verification_lost)) the snapshot's
-    ///   `Verified` labels are stored as `Unverified`, unless it is the first snapshot after
-    ///   a [`connection_reset`](Self::connection_reset): that one is taken as sent.
+    ///   `Verified` labels are stored as `Unverified`, unless it is the daemon's first answer
+    ///   after a [`connection_reset`](Self::connection_reset): that one is taken as sent. A
+    ///   replay response, also one that is ignored or refused, ends that exception for the
+    ///   conversation.
     ///
     /// On an error nothing is applied and collected pages are dropped. The first refusal
     /// makes the view ask for a snapshot on the next frame; a second one before 64 further
@@ -647,6 +669,12 @@ impl DocumentView {
             return Ok(());
         }
         if !response.snapshot {
+            // A replay continues the conversation the view was in: its labels stand, and so
+            // does their loss. Only a snapshot that answers first after a reset may lift it;
+            // a snapshot later in this conversation is clamped like any other.
+            if let Some(lost) = &mut self.lost {
+                lost.armed = false;
+            }
             if self.force_snapshot {
                 self.stats.ignored_replays += 1;
                 self.ignored_replays += 1;
@@ -752,18 +780,24 @@ impl DocumentView {
         let old_blocks = self.blocks.take();
         self.blocks.reserve(snapshot.blocks.len());
         self.cursor_block = None;
-        // The first snapshot after a reset is the daemon's whole word on what may be another
-        // state of the session: its labels are taken as sent. Any other snapshot comes from
-        // the conversation that said verification is lost, and is clamped.
-        if self.lost.is_some_and(|lost| lost.reset) {
+        // A snapshot that is the first answer after a reset is the daemon's whole word on
+        // what may be another state of the session: its labels are taken as sent. Any other
+        // snapshot belongs to a conversation that said, or continued from, "verification is
+        // lost", and is clamped.
+        let lifted = self.lost.is_some_and(|lost| lost.armed);
+        if lifted {
             self.lost = None;
         }
-        let mut relabelled = false;
+        // The trust epoch moves when `verification_lost` changed, when a block the view
+        // keeps has another label, and when a block left.
+        let mut relabelled = lifted;
+        let mut kept = 0;
 
         for mut view in snapshot.blocks {
             clamp_trust(self.lost, &mut self.stats, &mut view);
             let id = view.id;
             let old = old_blocks.get(&id);
+            kept += usize::from(old.is_some());
             relabelled |= old.is_some_and(|old| old.view.trust != view.trust);
             // Same revision and size: the rows and the height the view has are still right.
             let unchanged = old.is_some_and(|old| {
@@ -809,7 +843,8 @@ impl DocumentView {
         self.force_snapshot = false;
         self.ignored_replays = 0;
         self.list_complete = true;
-        if relabelled {
+        // The snapshot's ids are distinct, so `kept` counts each old block at most once.
+        if relabelled || kept < old_blocks.len() {
             self.trust_epoch = self.trust_epoch.wrapping_add(1);
         }
     }
@@ -873,12 +908,12 @@ impl DocumentView {
             self.apply_op(op, &mut pass);
         }
         // Rows that this delta did not bring to the block's new revision are stale.
-        for (id, rows_revision) in pass.held {
+        for (&id, &rows_revision) in &pass.held {
             if self.blocks.get(id).is_some_and(|state| state.view.revision != rows_revision) {
                 self.cache.drop_block(id);
             }
         }
-        self.settle_labels(pass.withdraw, &pass.labels);
+        self.settle_labels(&pass);
         self.last_seq = delta.seq;
         self.applied_since_refusal = self.applied_since_refusal.saturating_add(1);
         self.cache.enforce();
@@ -976,10 +1011,11 @@ impl DocumentView {
             Op::VerificationLost(reason) => match &mut self.lost {
                 // Said again: no block is stored as verified, so nothing is left to withdraw.
                 // This conversation has now said it itself: its snapshots are clamped too.
-                Some(lost) => lost.reset = false,
+                Some(lost) => lost.armed = false,
                 None => {
-                    self.lost = Some(Lost { reason, reset: false });
-                    pass.withdraw = true;
+                    self.lost = Some(Lost { reason, armed: false });
+                    self.blocks.withdraw_verified();
+                    pass.lost = true;
                 }
             },
             Op::Open { mut view, after } => {
@@ -1082,27 +1118,18 @@ impl DocumentView {
         }
     }
 
-    /// Ends a delta's work on trust labels. With `withdraw` (a `verification_lost` op took
-    /// effect in the delta) every `Verified` label left is withdrawn. Then the trust epoch
-    /// moves if some block the view held before the delta and holds still has another label
-    /// now. `labels` has the labels before the delta of the blocks its ops opened, replaced,
-    /// or removed.
-    ///
-    /// The labels are withdrawn here and not at the op's place so that this one comparison is
-    /// exact: a block the delta opened before the op, or removed after it, was never on
-    /// record with another label. No op reads a label in between, and what later ops of the
-    /// delta bring is clamped from the op's place on.
-    fn settle_labels(&mut self, withdraw: bool, labels: &HashMap<BlockId, Option<Trust>>) {
-        let mut changed = false;
-        if withdraw {
-            // The blocks in `labels` are compared below.
-            self.blocks.withdraw_verified(|id| changed |= !labels.contains_key(&id));
-        }
-        changed |= labels.iter().any(|(id, before)| {
-            before.is_some_and(|before| {
-                self.blocks.get(*id).is_some_and(|state| state.view.trust != before)
-            })
-        });
+    /// Ends a delta's work on trust labels: moves the trust epoch, by one, when the delta
+    /// made the document sticky-unverified, or when a block the view held before the delta
+    /// has another label now or is gone. `pass.labels` has the labels before the delta of
+    /// the blocks its ops opened, replaced, or removed; a block no op named kept its label
+    /// unless the document lost verification, which moves the epoch by itself.
+    fn settle_labels(&mut self, pass: &Pass) {
+        let changed = pass.lost
+            || pass.labels.iter().any(|(id, before)| {
+                before.is_some_and(|before| {
+                    self.blocks.get(*id).is_none_or(|state| state.view.trust != before)
+                })
+            });
         if changed {
             self.trust_epoch = self.trust_epoch.wrapping_add(1);
         }

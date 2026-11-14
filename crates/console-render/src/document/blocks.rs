@@ -141,17 +141,15 @@ impl BlockTable {
         Some(state)
     }
 
-    /// Labels every `Verified` block `Unverified` (contract C-1.3) and tells `withdrawn` each
-    /// block whose label that changed. The one pass over the whole table outside tests: it
-    /// counts every block as a visit, so it can never hide in a frame. Trust takes no heap,
-    /// so the byte count stands.
-    pub(super) fn withdraw_verified(&mut self, mut withdrawn: impl FnMut(BlockId)) {
+    /// Labels every `Verified` block `Unverified` (contract C-1.3). The one pass over the
+    /// whole table outside tests: it counts every block as a visit, so it can never hide in
+    /// a frame. Trust takes no heap, so the byte count stands.
+    pub(super) fn withdraw_verified(&mut self) {
         let visited = self.map.len() as u64;
         self.visits.store(self.visits.load(Ordering::Relaxed) + visited, Ordering::Relaxed);
         for state in self.map.values_mut() {
             if state.view.trust == Trust::Verified {
                 state.view.trust = Trust::Unverified;
-                withdrawn(state.view.id);
             }
         }
     }

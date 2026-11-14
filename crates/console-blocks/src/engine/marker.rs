@@ -41,11 +41,39 @@ pub enum Verification {
     /// Not authenticated, or malformed: the sequence is ignored with a diagnostic and never
     /// downgraded to an unverified marker (ADR-008 §4).
     Rejected,
-    /// The verifier can no longer tell the shell from an impostor (a second hello with the
-    /// bootstrap token): nothing on the verified channel is trusted for the rest of the
-    /// session. The engine stops asking; see "Verification lost" in the `engine`
-    /// documentation.
-    Poisoned,
+    /// The verifier gave up on the session: nothing more is verified. The engine stops
+    /// asking; what else happens depends on the reason, see [`VerificationLoss`] and
+    /// "Verification lost" in the `engine` documentation.
+    Poisoned(VerificationLoss),
+}
+
+/// Why a verifier gave up on the session (ADR-008 Amendment B), so that the user can be
+/// told. The values are those of `console-shell`'s authenticator, one to one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VerificationLoss {
+    /// A second hello was authenticated by the bootstrap token: two senders hold it, and
+    /// the verifier cannot tell the shell from the other one.
+    ConflictingHello,
+    /// A hello authenticated by the bootstrap token was malformed (a shell that could not
+    /// make a nonce sends one and goes on with the open channel).
+    InvalidHello,
+    /// The session host withdrew the authenticator: the shell exited, or it never
+    /// announced itself. Nothing was wrong with what was verified until then.
+    Revoked,
+}
+
+impl VerificationLoss {
+    /// Whether what was labelled verified before loses the label (ADR-021, amendment
+    /// "losing verification withdraws it from the whole session"): yes for the two hello
+    /// reasons, which put in doubt who sent the earlier markers; no for
+    /// [`Revoked`](Self::Revoked), where the session was trusted until verification ended.
+    #[must_use]
+    pub fn withdraws_labels(self) -> bool {
+        match self {
+            Self::ConflictingHello | Self::InvalidHello => true,
+            Self::Revoked => false,
+        }
+    }
 }
 
 impl<F> MarkerVerifier for F

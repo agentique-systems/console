@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use console_blocks::engine::{
     CommandText, Desync, EngineConfig, EngineDiagnostic, EngineEvent, EventKind, FEED_SLICE,
-    MarkerVerifier, SessionEngine, Verification, VerifiedEvent, VerifiedMarker,
+    MarkerVerifier, SessionEngine, Verification, VerificationLoss, VerifiedEvent, VerifiedMarker,
 };
 use console_blocks::{
     BlockEntry, BlockHistory, CommandRecord, IgnoreReason, MarkerKind, MarkerTag, RowStore,
@@ -46,10 +46,11 @@ fn sequential_ids() -> impl FnMut() -> BlockId + Send + 'static {
 
 /// A scripted stand-in for the verifier of `console-shell`: `<nonce>[@aid];<verb>[;arg…]`
 /// with plain-text arguments. The verb `!` stands for whatever makes the real verifier give
-/// up on the session (a second hello with the bootstrap token).
+/// up on the session: an invalid hello without an aid, a conflicting one with the aid 1,
+/// a revoked authenticator with any other aid.
 fn fake_verifier(payload: &str) -> Verification {
     match parse_fake(payload) {
-        Some(FakePayload::Poison) => Verification::Poisoned,
+        Some(FakePayload::Poison(reason)) => Verification::Poisoned(reason),
         Some(FakePayload::Marker(marker)) => Verification::Verified(marker),
         None => Verification::Rejected,
     }
@@ -57,7 +58,7 @@ fn fake_verifier(payload: &str) -> Verification {
 
 enum FakePayload {
     Marker(VerifiedMarker),
-    Poison,
+    Poison(VerificationLoss),
 }
 
 fn parse_fake(payload: &str) -> Option<FakePayload> {
@@ -73,7 +74,13 @@ fn parse_fake(payload: &str) -> Option<FakePayload> {
     let verb = fields.next()?;
     let arg = fields.next();
     let event = match verb {
-        "!" => return Some(FakePayload::Poison),
+        "!" => {
+            return Some(FakePayload::Poison(match aid.as_deref() {
+                None => VerificationLoss::InvalidHello,
+                Some("1") => VerificationLoss::ConflictingHello,
+                Some(_) => VerificationLoss::Revoked,
+            }));
+        }
         "H" => VerifiedEvent::Hello { shell: arg?.to_owned(), version: fields.next()?.to_owned() },
         "P" => VerifiedEvent::PromptStart,
         "I" => VerifiedEvent::InputStart { prompt_level: false },
@@ -1410,62 +1417,294 @@ fn only_the_nonce_channel_yields_verified_blocks() {
     assert_eq!((exit.value, exit.trust), (ExitInfo::Code(5), Trust::Verified));
 }
 
+/// `entry` with every trust label withdrawn, and nothing else changed.
+fn unverified(entry: &BlockEntry) -> BlockEntry {
+    let mut entry = entry.clone();
+    entry.envelope.trust = Trust::Unverified;
+    if let Some(command) = &mut entry.command {
+        if let Some(text) = &mut command.command {
+            text.trust = Trust::Unverified;
+        }
+        if let Some(cwd) = &mut command.cwd {
+            cwd.trust = Trust::Unverified;
+        }
+        if let Some(exit) = &mut command.exit {
+            exit.trust = Trust::Unverified;
+        }
+    }
+    entry
+}
+
+/// Whether any label of `entry` says `Verified`.
+fn any_verified(entry: &BlockEntry) -> bool {
+    unverified(entry) != *entry
+}
+
+fn opened_verified(events: &[EngineEvent]) -> bool {
+    events
+        .iter()
+        .any(|event| matches!(event.kind, EventKind::BlockOpened { trust: Trust::Verified, .. }))
+}
+
 #[test]
-fn a_poisoned_verifier_ends_verification_for_the_rest_of_the_session() {
-    // ADR-008 Amendment B: the verifier gives up on its sixth payload (a second hello).
+fn a_poisoned_verifier_withdraws_verification_from_the_whole_session() {
+    // ADR-008 Amendment B and the ADR-021 amendment: the verifier gives up on its tenth
+    // payload (a second hello), with two closed verified commands and one running.
     let mut calls = 0;
     let verifier = move |payload: &str| {
         calls += 1;
-        if calls == 6 { Verification::Poisoned } else { fake_verifier(payload) }
+        if calls == 10 {
+            Verification::Poisoned(VerificationLoss::ConflictingHello)
+        } else {
+            fake_verifier(payload)
+        }
     };
     let mut rig = Rig::with_verifier(config(40, 6), Box::new(verifier));
+    rig.feed(v("W;/home/me"));
     rig.feed([v("P"), "$ ".into(), v("X;ls"), "a\r\n".into(), v("E;0")].concat());
+    rig.feed(
+        [
+            v("P"),
+            "$ ".into(),
+            v("X;false"),
+            "b
+"
+            .into(),
+            v("E;1"),
+        ]
+        .concat(),
+    );
     rig.feed([v("P"), "$ ".into(), v("X;sleep 9"), "partial".into()].concat());
-    assert_eq!(rig.kinds(), [Prompt, Command, TerminalOutput, Prompt, Command, TerminalOutput]);
-    let before: Vec<BlockEntry> = rig.engine.document().blocks().take(4).cloned().collect();
-    let rows_before: Vec<Vec<Row>> = (1..=4).map(|n| rig.all_rows(id(n))).collect();
+    let command = [Prompt, Command, TerminalOutput];
+    assert_eq!(rig.kinds(), [command, command, command].concat());
+    let before: Vec<BlockEntry> = rig.engine.document().blocks().cloned().collect();
+    assert!(before.iter().all(|entry| entry.envelope.trust == Trust::Verified));
+    let ids: Vec<BlockId> = before.iter().map(|entry| entry.envelope.id).collect();
+    let rows_before: Vec<Vec<Row>> = ids.iter().map(|block| rig.all_rows(*block)).collect();
+    let first = before[1].command.clone().expect("command metadata");
+    assert_eq!(
+        first.command.map(|text| (text.value, text.trust)),
+        Some(("ls".into(), Trust::Verified))
+    );
+    assert_eq!(
+        first.cwd.map(|cwd| (cwd.value, cwd.trust)),
+        Some(("/home/me".into(), Trust::Verified))
+    );
+    assert_eq!(
+        first.exit.map(|exit| (exit.value, exit.trust)),
+        Some((ExitInfo::Code(0), Trust::Verified))
+    );
+    assert_eq!(rig.engine.cwd().map(|cwd| cwd.trust), Some(Trust::Verified));
+    let revision = rig.engine.revision();
     rig.take();
 
     rig.feed(v("H;sh;1"));
     assert_eq!(
         rig.take_structural(),
         [
-            EventKind::VerificationLost,
-            EventKind::BlockClosed { id: id(6), lifecycle: BlockLifecycle::Interrupted },
-            EventKind::BlockMetaChanged { id: id(5) },
-            EventKind::BlockClosed { id: id(5), lifecycle: BlockLifecycle::Interrupted },
+            EventKind::VerificationLost { reason: VerificationLoss::ConflictingHello },
+            EventKind::BlockClosed { id: id(9), lifecycle: BlockLifecycle::Interrupted },
+            EventKind::BlockMetaChanged { id: id(8) },
+            EventKind::BlockClosed { id: id(8), lifecycle: BlockLifecycle::Interrupted },
+            EventKind::CwdChanged,
         ],
-        "the open command ends as it does when its shell is gone"
+        "one event with the reason; the running command ends as when its shell is gone"
     );
-    assert_eq!(rig.texts(id(6)), ["partial"]);
-    let exit = rig.entry(id(5)).command.clone().and_then(|c| c.exit).expect("an end");
-    assert_eq!((exit.value, exit.trust), (ExitInfo::Unknown, Trust::Unverified));
-    assert_eq!(rig.entry(id(5)).envelope.trust, Trust::Verified, "what was verified stays so");
+    assert!(rig.engine.revision() > revision);
+    assert_eq!(rig.engine.cwd(), None, "the shell that reported it is no longer followed");
     assert_eq!(rig.engine.segmentation().phase, SegPhase::NotIntegrated);
+
+    // Every label is gone: on blocks closed long ago, on the ones that were open, on every
+    // field. Nothing else changed in what was closed: content, command text, exit codes.
+    let after: Vec<BlockEntry> = rig.engine.document().blocks().cloned().collect();
+    assert!(!after.iter().any(any_verified));
+    let closed_before: Vec<BlockEntry> = before[..7].iter().map(unverified).collect();
+    assert_eq!(after[..7], closed_before);
+    let rows_after: Vec<Vec<Row>> = ids.iter().map(|block| rig.all_rows(*block)).collect();
+    assert_eq!(rows_after, rows_before);
+    let second = after[4].command.clone().expect("command metadata");
+    assert_eq!(second.command.map(|text| text.value), Some("false".to_owned()));
+    assert_eq!(second.exit.map(|exit| exit.value), Some(ExitInfo::Code(1)));
+    let running = after[7].command.clone().expect("command metadata");
+    assert_eq!(running.command.map(|text| text.value), Some("sleep 9".to_owned()));
+    assert_eq!(running.exit.map(|exit| exit.value), Some(ExitInfo::Unknown));
+    assert_eq!(rig.texts(id(9)), ["partial"]);
 
     // Later payloads are rejected, even ones that would verify: nothing is opened by them,
     // and the session goes on without integration.
     rig.feed([v("P"), "$ ".into(), v("X;rm -rf"), "out\r\n".into(), v("E;0"), v("!")].concat());
     let rejected = EventKind::Diagnostic(EngineDiagnostic::PrivateMarkerRejected);
+    assert!(!opened_verified(&rig.events));
     let events = rig.take_structural();
     assert_eq!(events.iter().filter(|kind| **kind == rejected).count(), 4);
-    assert!(!events.contains(&EventKind::VerificationLost), "reported once");
-    assert_eq!(rig.kinds()[6..], [GenericOutput]);
-    assert_eq!(rig.entry(id(7)).envelope.trust, Trust::Unverified);
-    assert_eq!(rig.texts(id(7)), ["$ out", ""]);
+    assert!(
+        !events.iter().any(|kind| matches!(kind, EventKind::VerificationLost { .. })),
+        "reported once"
+    );
+    assert_eq!(rig.kinds()[9..], [GenericOutput]);
+    assert_eq!(rig.texts(id(10)), ["$ out", ""]);
 
     // Open-channel markers still form contexts, unverified as always.
     rig.feed([o("A"), "% ".into(), o("C"), "x\r\n".into(), o("D;0")].concat());
-    assert_eq!(rig.kinds()[7..], [Prompt, Command, TerminalOutput]);
-    assert!(
-        rig.engine.document().blocks().skip(6).all(|e| e.envelope.trust == Trust::Unverified),
-        "no verified block after the verifier gave up"
+    assert_eq!(rig.kinds()[10..], [Prompt, Command, TerminalOutput]);
+    // And so does the full sequence of a shell that reports on the open channel only.
+    let report =
+        [o("A"), "% ".into(), o("B"), "ls".into(), o("C"), "y\r\n".into(), o("D;2")].concat();
+    rig.feed(report);
+    assert_eq!(rig.kinds()[13..], [Prompt, Command, TerminalOutput]);
+    assert!(!rig.engine.document().blocks().any(any_verified), "nothing is verified any more");
+    assert!(!opened_verified(&rig.events), "and nothing is reported as verified");
+}
+
+#[test]
+fn after_an_invalid_hello_the_open_channel_still_forms_unverified_contexts() {
+    // A shell whose script could not make a nonce spends the token on a hello without one
+    // and reports on the open channel from then on (ADR-008 Amendment B).
+    let verifier = |_: &str| Verification::Poisoned(VerificationLoss::InvalidHello);
+    let mut rig = Rig::with_verifier(config(40, 6), Box::new(verifier));
+    rig.feed(v("H;sh;1"));
+    assert_eq!(
+        rig.take(),
+        [EventKind::VerificationLost { reason: VerificationLoss::InvalidHello }]
     );
-    // Blocks closed before are unchanged.
-    let after: Vec<BlockEntry> = rig.engine.document().blocks().take(4).cloned().collect();
-    assert_eq!(after, before);
-    let rows_after: Vec<Vec<Row>> = (1..=4).map(|n| rig.all_rows(id(n))).collect();
-    assert_eq!(rows_after, rows_before);
+    rig.feed("\x1b]7;file://host/home/me\x1b\\");
+    let stream = [
+        o("A"),
+        "% ".into(),
+        o("B"),
+        "make".into(),
+        o("C"),
+        "\r\nbuilt\r\n".into(),
+        o("D;2"),
+        o("A"),
+        "% ".into(),
+    ]
+    .concat();
+    rig.feed(stream);
+    assert_eq!(rig.kinds(), [Prompt, Command, TerminalOutput, Prompt]);
+    assert_eq!(rig.texts(id(1)), ["% make"]);
+    assert_eq!(rig.texts(id(3)), ["", "built"]);
+    assert_eq!(rig.entry(id(2)).envelope.lifecycle, BlockLifecycle::Finished);
+    let command = rig.entry(id(2)).command.clone().expect("command metadata");
+    let exit = command.exit.expect("an end");
+    assert_eq!((exit.value, exit.trust), (ExitInfo::Code(2), Trust::Unverified));
+    let cwd = rig.engine.cwd().expect("a cwd");
+    assert_eq!((cwd.value, cwd.trust), ("/home/me", Trust::Unverified));
+    assert_eq!(rig.engine.segmentation().phase, SegPhase::PromptStart);
+    assert!(!rig.engine.document().blocks().any(any_verified));
+    assert!(!opened_verified(&rig.events));
+    assert_eq!(desyncs(&rig.events), []);
+    let events = rig.take_structural();
+    assert!(!events.iter().any(|kind| matches!(kind, EventKind::VerificationLost { .. })));
+}
+
+#[test]
+fn a_revoked_verifier_ends_verification_and_keeps_the_labels_given_so_far() {
+    // The session host withdrew the authenticator (the shell exited): what was verified
+    // until then stays labelled; nothing is verified from then on.
+    let mut calls = 0;
+    let verifier = move |payload: &str| {
+        calls += 1;
+        if calls == 7 {
+            Verification::Poisoned(VerificationLoss::Revoked)
+        } else {
+            fake_verifier(payload)
+        }
+    };
+    let mut rig = Rig::with_verifier(config(40, 6), Box::new(verifier));
+    rig.feed(v("W;/home/me"));
+    rig.feed([v("P"), "$ ".into(), v("X;ls"), "a\r\n".into(), v("E;0")].concat());
+    rig.feed([v("P"), "$ ".into(), v("X;sleep 9"), "partial".into()].concat());
+    let command = [Prompt, Command, TerminalOutput];
+    assert_eq!(rig.kinds(), [command, command].concat());
+    let before: Vec<BlockEntry> = rig.engine.document().blocks().cloned().collect();
+    assert!(before.iter().all(|entry| entry.envelope.trust == Trust::Verified));
+    rig.take();
+
+    rig.feed(v("E;0"));
+    assert_eq!(
+        rig.take_structural(),
+        [
+            EventKind::VerificationLost { reason: VerificationLoss::Revoked },
+            EventKind::BlockClosed { id: id(6), lifecycle: BlockLifecycle::Interrupted },
+            EventKind::BlockMetaChanged { id: id(5) },
+            EventKind::BlockClosed { id: id(5), lifecycle: BlockLifecycle::Interrupted },
+            EventKind::CwdChanged,
+        ],
+        "the payload that met the revoked verifier ends nothing by itself"
+    );
+    let after: Vec<BlockEntry> = rig.engine.document().blocks().cloned().collect();
+    assert_eq!(after[..4], before[..4], "closed blocks are untouched, labels included");
+    assert!(after.iter().all(|entry| entry.envelope.trust == Trust::Verified));
+    let first = after[1].command.clone().expect("command metadata");
+    assert_eq!(
+        first.exit.map(|exit| (exit.value, exit.trust)),
+        Some((ExitInfo::Code(0), Trust::Verified))
+    );
+    let running = after[4].command.clone().expect("command metadata");
+    assert_eq!(running.command.map(|text| text.trust), Some(Trust::Verified));
+    assert_eq!(
+        running.exit.map(|exit| (exit.value, exit.trust)),
+        Some((ExitInfo::Unknown, Trust::Unverified)),
+        "nobody verified how it ended"
+    );
+
+    // No further verification: payloads that would verify are rejected.
+    rig.feed([v("P"), "$ ".into(), v("X;id"), "out\r\n".into(), v("E;0")].concat());
+    let rejected = EventKind::Diagnostic(EngineDiagnostic::PrivateMarkerRejected);
+    let events = rig.take_structural();
+    assert_eq!(events.iter().filter(|kind| **kind == rejected).count(), 3);
+    assert!(!events.iter().any(|kind| matches!(kind, EventKind::VerificationLost { .. })));
+    assert_eq!(rig.kinds()[6..], [GenericOutput]);
+    assert_eq!(rig.entry(id(7)).envelope.trust, Trust::Unverified);
+}
+
+#[test]
+fn a_revoked_verifier_during_the_alt_screen_keeps_the_working_directory_label() {
+    let mut calls = 0;
+    let verifier = move |payload: &str| {
+        calls += 1;
+        if calls == 4 {
+            Verification::Poisoned(VerificationLoss::Revoked)
+        } else {
+            fake_verifier(payload)
+        }
+    };
+    let mut rig = Rig::with_verifier(config(40, 6), Box::new(verifier));
+    rig.feed([v("P"), v("W;/w"), "$ ".into(), v("X;vi"), "\x1b[?1049hTUI".into()].concat());
+    rig.take();
+    rig.feed(v("E;0"));
+    assert_eq!(
+        rig.take_structural(),
+        [EventKind::VerificationLost { reason: VerificationLoss::Revoked }]
+    );
+    assert_eq!(rig.engine.cwd().map(|cwd| (cwd.value, cwd.trust)), Some(("/w", Trust::Verified)));
+    assert!(rig.engine.document().blocks().all(|entry| entry.envelope.trust == Trust::Verified));
+    rig.feed("\x1b[?1049l");
+    assert_eq!(rig.engine.cwd(), None);
+    assert_eq!(rig.entry(id(2)).envelope.lifecycle, BlockLifecycle::Interrupted);
+    assert_eq!(rig.entry(id(2)).envelope.trust, Trust::Verified);
+}
+
+#[test]
+fn a_character_cut_off_by_the_marker_that_loses_verification_opens_nothing_verified() {
+    // The verifier gives up while the stream is inside a character. A marker cuts a
+    // character off (the scanner puts a CAN in its place), so the shell contexts end right
+    // there, and what follows goes to an unverified block of a session without integration.
+    let mut rig = Rig::new(40, 6);
+    rig.feed([v("P"), "$ ".into(), v("X;ls"), "a\r\n".into(), v("E;0")].concat());
+    rig.feed(b"\xe2\x82");
+    rig.feed(v("!"));
+    assert_eq!(rig.engine.segmentation().phase, SegPhase::NotIntegrated);
+    rig.take();
+    rig.feed(b"\xacs");
+    assert!(!opened_verified(&rig.events));
+    assert!(!rig.engine.document().blocks().any(any_verified));
+    let last = rig.engine.document().blocks().last().expect("a block");
+    assert_eq!(last.envelope.kind, GenericOutput);
+    let last = last.envelope.id;
+    assert_eq!(rig.texts(last), ["\u{fffd}s"], "the rest of the character is no character");
+    assert_eq!(desyncs(&rig.events), []);
 }
 
 #[test]
@@ -1474,8 +1713,15 @@ fn verification_lost_during_the_alt_screen_ends_the_contexts_when_it_is_left() {
     rig.feed([v("P"), "$ ".into(), v("X;vi"), "\x1b[?1049hTUI".into()].concat());
     rig.take();
     rig.feed(v("!"));
-    assert_eq!(rig.take_structural(), [EventKind::VerificationLost]);
+    assert_eq!(
+        rig.take_structural(),
+        [EventKind::VerificationLost { reason: VerificationLoss::InvalidHello }]
+    );
     assert!(rig.engine.alt_screen_rows().is_some(), "the program keeps its screen");
+    assert!(
+        !rig.engine.document().blocks().any(any_verified),
+        "the labels are gone at once, also those of the command that is still running"
+    );
     rig.feed(v("E;0"));
     assert_eq!(rig.entry(id(2)).envelope.lifecycle, BlockLifecycle::Active, "rejected");
     rig.take();
@@ -1492,6 +1738,31 @@ fn verification_lost_during_the_alt_screen_ends_the_contexts_when_it_is_left() {
     rig.feed("after");
     assert_eq!(rig.kinds(), [Prompt, Command, TerminalOutput, GenericOutput]);
     assert_eq!(desyncs(&rig.events), []);
+}
+
+#[test]
+fn verification_lost_during_the_alt_screen_withdraws_the_working_directory_label_at_once() {
+    let mut rig = Rig::new(40, 6);
+    rig.feed([v("P"), v("W;/w"), "$ ".into(), v("X;vi"), "\x1b[?1049hTUI".into()].concat());
+    assert_eq!(rig.engine.cwd().map(|cwd| (cwd.value, cwd.trust)), Some(("/w", Trust::Verified)));
+    rig.take();
+    rig.feed(v("!"));
+    assert_eq!(
+        rig.take_structural(),
+        [EventKind::VerificationLost { reason: VerificationLoss::InvalidHello }],
+        "the event says that every label is gone; the directory itself did not change"
+    );
+    assert_eq!(rig.engine.cwd().map(|cwd| (cwd.value, cwd.trust)), Some(("/w", Trust::Unverified)));
+    rig.feed("more");
+    assert_eq!(rig.take_structural(), []);
+    // Markers that arrive now find the same directory: its label went with the event above
+    // and is not reported a second time.
+    rig.feed([v("E;0"), o("D;0"), "\x1b]7;file://host/w\x1b\\".into()].concat());
+    assert!(!rig.take_structural().contains(&EventKind::CwdChanged));
+    rig.feed("\x1b[?1049l");
+    assert_eq!(rig.take_structural().last(), Some(&EventKind::CwdChanged));
+    assert_eq!(rig.engine.cwd(), None);
+    assert!(!rig.engine.document().blocks().any(any_verified));
 }
 
 // ---- 14. query replies -------------------------------------------------------------------
@@ -1518,15 +1789,20 @@ fn query_replies_come_in_order_and_never_echo_program_text() {
     // Replies are returned by the call that consumed the query, also for a small step.
     let mut small = Rig::with_config(EngineConfig { max_bytes_per_step: 3, ..config(40, 6) });
     let mut replies = Vec::new();
-    let mut rest: &[u8] = b"ab\x1b[6ncd\x1b[6n";
-    let mut after_each = Vec::new();
-    while !rest.is_empty() {
-        let used = small.engine.feed(rest, T0, &mut small.events, &mut replies);
-        rest = &rest[used..];
-        after_each.push(replies.len());
+    let stream: &[u8] = b"ab\x1b[6ncd\x1b[6n";
+    let (mut consumed, mut calls) = (0, 0);
+    while consumed < stream.len() {
+        let used = small.engine.feed(&stream[consumed..], T0, &mut small.events, &mut replies);
+        assert!((1..=3).contains(&used));
+        consumed += used;
+        calls += 1;
+        // The queries end at bytes 6 and 12; how many bytes a call takes is the budget's
+        // business (looking at the screen for the first character costs units too).
+        let answered = usize::from(consumed >= 6) + usize::from(consumed >= 12);
+        assert_eq!(replies.len(), 6 * answered, "after {consumed} bytes");
     }
     assert_eq!(replies, b"\x1b[1;3R\x1b[1;5R");
-    assert_eq!(after_each, [0, 6, 6, 12]);
+    assert!(calls >= 4, "a budget of three units cannot take the twelve bytes in fewer calls");
 }
 
 // ---- more behaviour ----------------------------------------------------------------------
@@ -1719,23 +1995,128 @@ fn without_integration_blank_lines_alone_open_no_block() {
     let mut rig = Rig::new(40, 6);
     rig.feed("\r\n\r\n");
     assert_eq!(rig.kinds(), [BlockKind::Prompt; 0]);
+    // Blanks in the default colours leave no cell that shows either.
+    rig.feed("   \t  ");
+    assert_eq!(rig.kinds(), [BlockKind::Prompt; 0]);
     rig.feed("x");
     assert_eq!(rig.kinds(), [GenericOutput]);
-    assert_eq!(rig.texts(id(1)), ["", "", "x"], "the lines above it are part of the block");
+    assert_eq!(rig.texts(id(1)), ["", "", "          x"], "what came before is in effect");
+    assert_eq!(rig.entry(id(1)).output_bytes, 4 + 6 + 1);
+
+    // A blank that shows opens a region: underlined, or on a background colour.
+    for shown in ["\x1b[4m ", "\x1b[44m ", "\x1b[7m "] {
+        let mut rig = Rig::new(40, 6);
+        rig.feed(shown);
+        assert_eq!(rig.kinds(), [GenericOutput], "{shown:?}");
+    }
 }
 
 #[test]
 fn the_saved_cursor_of_a_new_region_is_its_top_left_corner() {
-    // The clean ends with DECSC, so `ESC 8` cannot jump to a position of the old region.
+    // The clean ends with DECSC, so `ESC 8` cannot jump to a position of the old region. The
+    // slot holds the pen in force at the boundary (here red), as ADR-022 says.
     let mut rig = Rig::new(40, 6);
     rig.feed(
-        [v("P"), "$ ".into(), v("X;one"), "\r\n\r\n   \x1b7saved here".into(), v("E;0")].concat(),
+        [v("P"), "$ ".into(), v("X;one"), "\r\n\r\n   \x1b7saved here\x1b[31m".into(), v("E;0")]
+            .concat(),
     );
-    rig.feed([v("P"), "$ ".into(), v("X;two"), "ab\x1b8Z".into()].concat());
-    assert_eq!(rig.texts(id(6)), ["Zb"]);
-    // A region that saves for itself gets its own position back.
-    rig.feed("\r\n12\x1b7345\x1b8X");
-    assert_eq!(rig.texts(id(6)), ["Zb", "12X45"]);
+    rig.feed([v("P"), "$ ".into(), v("X;two"), "\x1b[32mab\x1b8Z".into()].concat());
+    let output = id(6);
+    assert_eq!(rig.texts(output), ["Zb"]);
+    let rows = rig.all_rows(output);
+    let styles: Vec<(&str, Color)> =
+        rows[0].styled().map(|(text, style)| (text, style.fg)).collect();
+    assert_eq!(
+        styles,
+        [("Z", Color::Indexed(1)), ("b", Color::Indexed(2))],
+        "the restore brought back the boundary pen, not the pen of the old region's save"
+    );
+    // A region that saves for itself gets its own position and pen back.
+    rig.feed("\r\n\x1b[34m12\x1b7\x1b[35m345\x1b8X");
+    assert_eq!(rig.texts(output), ["Zb", "12X45"]);
+    let rows = rig.all_rows(output);
+    let styles: Vec<(&str, Color)> =
+        rows[1].styled().map(|(text, style)| (text, style.fg)).collect();
+    assert_eq!(styles, [("12X", Color::Indexed(4)), ("45", Color::Indexed(5))]);
+}
+
+#[test]
+fn a_bar_of_background_colour_is_output_and_opens_a_region() {
+    // Integrated: between two prompts a program paints a full-width bar with an erase.
+    let mut rig = Rig::new(20, 4);
+    rig.feed([v("P"), "$ ".into(), v("X;true"), v("E;0")].concat());
+    rig.feed("\x1b[44m\x1b[K\x1b[m\r\n");
+    assert_eq!(rig.kinds(), [Prompt, Command, TerminalOutput, GenericOutput]);
+    let bar = id(4);
+    rig.feed([v("P"), "$ ".into()].concat());
+    let rows = rig.all_rows(bar);
+    assert_eq!(rows.len(), 1, "the bar and nothing else");
+    assert_eq!(rows[0].cells(), 20, "full width");
+    assert_eq!(rows[0].text.trim(), "", "no character");
+    assert!(rows[0].styled().all(|(_, style)| style.bg == Color::Indexed(4)));
+    assert_eq!(rig.entry(bar).output_bytes, 5 + 3 + 3 + 2, "with the bytes around it");
+    assert_eq!(rig.texts(id(5)), ["$"], "and the prompt after it starts clean");
+
+    // The same erases with the default background show nothing and open nothing, also
+    // right after the pen had a colour.
+    rig.feed(
+        [v("X;true"), v("E;0"), "\x1b[44m\x1b[m\x1b[K\x1b[2K\x1b[J\x1b[5X\r\n".into()].concat(),
+    );
+    assert_eq!(rig.kinds().len(), 7, "{:?}", rig.kinds());
+
+    // A scroll paints too: the rows that come in at the bottom have the pen's background.
+    rig.feed("\x1b[41m\n\n\n\n\n");
+    assert_eq!(rig.kinds()[7], GenericOutput);
+    rig.feed(["\x1b[m".to_owned(), v("P"), "$ ".into()].concat());
+    let painted = rig.all_rows(id(8));
+    assert!(painted.iter().any(|row| row.styled().any(|(_, style)| style.bg == Color::Indexed(1))));
+
+    // Not integrated: a bar is the first thing the session shows.
+    let mut rig = Rig::new(20, 4);
+    rig.feed("\x1b[?25l\x1b[42m\x1b[2K");
+    assert_eq!(rig.kinds(), [GenericOutput]);
+    assert_eq!(rig.all_rows(id(1))[0].cells(), 20);
+    // Erasing the whole display with a background colour paints every row.
+    let mut rig = Rig::new(6, 3);
+    rig.feed("\x1b[45m\x1b[2J\x1b[m");
+    assert_eq!(rig.kinds(), [GenericOutput]);
+    let rows = rig.all_rows(id(1));
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|row| row.cells() == 6));
+    // With the default pen the same sequences leave the session without a block.
+    let mut rig = Rig::new(6, 3);
+    rig.feed("\x1b[2J\x1b[K\n\n\n\n\x1b[3S");
+    assert_eq!(rig.kinds(), [BlockKind::Prompt; 0]);
+    assert_eq!(desyncs(&rig.events), []);
+}
+
+#[test]
+fn a_reset_on_the_alt_screen_keeps_the_rows_that_had_left_the_shrunken_primary_grid() {
+    // Review round 2, item 9. The primary grid holds l1..l5 and the cursor row when the alt
+    // screen starts; the PTY shrinks to three rows, so l1..l3 leave the grid.
+    let lines: String = (0..6).map(|n| format!("l{n}\r\n")).collect();
+    let mut rig = Rig::new(20, 6);
+    rig.feed([v("P"), "$ ".into(), v("X;cat"), lines.clone()].concat());
+    let output = id(3);
+    rig.feed("\x1b[?1049hTUI");
+    rig.engine.resize(20, 3, rig.now, &mut rig.events);
+    rig.feed("\x1bc");
+    assert_eq!(rig.engine.alt_screen_rows(), None, "the reset ended the alt screen");
+    // The command goes on: the reset erased what was visible (l4, l5), as ED 2 would have;
+    // what had scrolled off stays.
+    assert_eq!(rig.texts(output), ["l0", "l1", "l2", "l3", ""]);
+    rig.feed(["end\r\n".to_owned(), v("E;0")].concat());
+    assert_eq!(rig.texts(output), ["l0", "l1", "l2", "l3", "end"]);
+
+    // Without integration the reset closes the block, which keeps all it had.
+    let mut rig = Rig::new(20, 6);
+    rig.feed(&lines);
+    rig.feed("\x1b[?1049hTUI");
+    rig.engine.resize(20, 3, rig.now, &mut rig.events);
+    rig.feed("\x1bcnext");
+    assert_eq!(rig.texts(id(1)), ["l0", "l1", "l2", "l3", "l4", "l5"]);
+    assert_eq!(rig.texts(id(2)), ["next"]);
+    assert_eq!(desyncs(&rig.events), []);
 }
 
 #[test]
@@ -1957,13 +2338,13 @@ fn the_end_of_the_session_closes_everything_and_drops_no_byte() {
 }
 
 /// What one `feed` call may use beyond its budget, in work units: the one sequence of its
-/// last piece. Six grid units, the characters one REP repeats, and the rows one sequence
+/// last piece. Seven grid units, the characters one REP repeats, and the rows one sequence
 /// can scroll off (module documentation, "Bounds").
 fn overshoot(cols: u16, rows: u16) -> usize {
     let (cols, rows) = (usize::from(cols), usize::from(rows));
     let grid = cols * rows / 16 + 64;
     let row = cols / 16 + 1;
-    6 * grid + 65_535 + (131_070 / cols + 1 + rows) * row + 1
+    7 * grid + 65_535 + (131_070 / cols + 1 + rows) * row + 1
 }
 
 #[test]
@@ -1975,7 +2356,10 @@ fn one_feed_call_does_bounded_work() {
     rig.feed(&text);
     assert!(rig.step_range.0 <= budget, "never more bytes than units");
     assert!(rig.step_range.0 >= budget / 2, "most of the budget goes to the bytes");
-    assert!(rig.most_work >= budget && rig.most_work <= budget + overshoot(40, 6));
+    // Plain text has no sequence to overshoot with: a piece is cut so that its bytes and the
+    // rows they scroll off fit what is left, so a call ends within one byte and its row.
+    let per_byte = 1 + 2 * (40 / 16 + 1);
+    assert!(rig.most_work >= budget && rig.most_work < budget + per_byte, "{}", rig.most_work);
     assert_eq!(rig.texts(id(1)).len(), 1_001);
 
     // Hand-overs of the screen cost extra, so a flood of markers yields much earlier.
@@ -2033,8 +2417,8 @@ fn hostile_loops_on_the_largest_screen_stay_within_the_work_bound() {
             total >= stream.len() + grid_operations * grid,
             "{name}: {total} units charged for {grid_operations} grid-wide operations"
         );
-        // A grid unit is more than three budgets here, so no two of them share a call.
-        assert!(calls >= grid_operations / 6, "{name}: {calls} calls");
+        // A grid unit is more than three budgets here, so no two sequences share a call.
+        assert!(calls >= grid_operations / 7, "{name}: {calls} calls");
     }
 }
 
@@ -2065,19 +2449,13 @@ fn closed_blocks_can_be_evicted_with_their_history() {
     assert!(rig.engine.evict(id(10)).is_err());
 }
 
-/// Indicative only: dev profile, shared machine. Run with `--no-capture` to see the figures.
-#[test]
-fn throughput_of_plain_text_is_measured() {
-    let line = "The quick brown fox jumps over the lazy dog 0123456789 abcdefghij\r\n";
-    let text = line.repeat(2 * 1024 * 1024 / line.len());
-    let megabytes = text.len() as f64 / (1024.0 * 1024.0);
-    let rate = |elapsed: Duration| megabytes / elapsed.max(Duration::from_micros(1)).as_secs_f64();
-
-    // The VT screen alone, driven the way its contract asks, with its rows put into a store.
+/// Feeds `text` to a bare VT screen, driven the way its contract asks, with its rows put
+/// into a store; returns the time taken.
+fn bare_screen_time(text: &[u8]) -> Duration {
     let mut screen = AlacrittyScreen::new(120, 40, ScreenOptions::default()).expect("a screen");
     let mut store = SimpleRowStore::new();
     let start = Instant::now();
-    for piece in text.as_bytes().chunks(64 * 1024) {
+    for piece in text.chunks(64 * 1024) {
         let mut rest = piece;
         while !rest.is_empty() {
             let used = screen.feed(rest);
@@ -2086,27 +2464,62 @@ fn throughput_of_plain_text_is_measured() {
             let _ = screen.take_replies();
         }
     }
-    let screen_alone = start.elapsed();
+    let elapsed = start.elapsed();
+    assert!(store.as_slice().len() > 100, "the text scrolled");
+    elapsed
+}
 
-    // The whole engine: scanner, watcher, segmentation, document, the same screen and store.
+/// Feeds `text` through the whole engine as the output of one command; returns the time.
+fn engine_time(text: &[u8]) -> Duration {
     let mut rig = Rig::new(120, 40);
     rig.feed([v("P"), "$ ".into(), v("X;cat big.txt")].concat());
     let start = Instant::now();
-    for piece in text.as_bytes().chunks(64 * 1024) {
+    for piece in text.chunks(64 * 1024) {
         rig.feed(piece);
         rig.events.clear();
     }
-    let engine = start.elapsed();
-    println!(
-        "throughput, {megabytes:.1} MiB of plain text: VT screen alone {:.1} MiB/s, whole engine \
-         {:.1} MiB/s (engine time / screen time = {:.2})",
-        rate(screen_alone),
-        rate(engine),
-        engine.as_secs_f64() / screen_alone.as_secs_f64().max(1e-9),
-    );
+    let elapsed = start.elapsed();
     rig.feed(v("E;0"));
-    assert_eq!(rig.stored(id(3)).len(), text.len() / line.len());
-    assert!(store.as_slice().len() > 30_000, "the bare screen scrolled the same text");
+    assert!(rig.stored(id(3)).len() > 100, "the text scrolled");
+    elapsed
+}
+
+/// Indicative only: dev profile, shared machine. Run with `--no-capture` to see the figures.
+/// Each workload is measured three times, alternating, and the best time of each side counts.
+#[test]
+fn throughput_is_measured_on_plain_and_on_sgr_dense_text() {
+    let megabyte = 1024 * 1024;
+    let plain = "The quick brown fox jumps over the lazy dog 0123456789 abcdefghij\r\n";
+    // Like `ls --color`: an SGR pair around every eight characters.
+    let listing: String =
+        (0..12).map(|n| format!("\x1b[01;34mdir{n:05}\x1b[0m ")).collect::<String>() + "\r\n";
+    // A truecolor gradient: every cell sets its own background.
+    let gradient: String = (0..100)
+        .map(|n| format!("\x1b[48;2;{};{};{}m ", n * 2, 255 - n * 2, n))
+        .collect::<String>()
+        + "\x1b[0m\r\n";
+    let workloads = [
+        ("plain text", plain),
+        ("SGR pair every 8 bytes", listing.as_str()),
+        ("truecolor gradient", gradient.as_str()),
+    ];
+    for (name, line) in workloads {
+        let text = line.repeat(megabyte / 2 / line.len());
+        let bytes = text.as_bytes();
+        let (mut screen, mut engine) = (Duration::MAX, Duration::MAX);
+        for _ in 0..3 {
+            screen = screen.min(bare_screen_time(bytes));
+            engine = engine.min(engine_time(bytes));
+        }
+        let rate = |time: Duration| 1.0 / time.as_secs_f64().max(1e-9);
+        println!(
+            "throughput, 0.5 MiB of {name}: VT screen alone {:.1} MiB/s, whole engine {:.1} MiB/s, \
+             engine time / screen time = {:.2}",
+            rate(screen) / 2.0,
+            rate(engine) / 2.0,
+            engine.as_secs_f64() / screen.as_secs_f64().max(1e-9),
+        );
+    }
 }
 
 // ---- 15. properties ----------------------------------------------------------------------
@@ -2574,7 +2987,10 @@ proptest! {
     #![proptest_config(ProptestConfig { cases: 3000, ..ProptestConfig::default() })]
 
     /// (d) Every event names a block that is in the document, revisions only grow, row
-    /// hints match what can be read, and a closed block never changes again (spec §5.3).
+    /// hints match what can be read, and a closed block never changes again (spec §5.3):
+    /// not its content, not its lifecycle, not its metadata. Its trust labels can be
+    /// withdrawn, once, by `VerificationLost` and by nothing else (ADR-021, amendment);
+    /// from then on nothing is labelled verified.
     #[test]
     fn events_match_the_document_and_closed_blocks_never_change(
         stream in any_stream(40),
@@ -2584,6 +3000,8 @@ proptest! {
         let mut rig = Rig::new(20, 6);
         let mut closed_blocks: Vec<(BlockId, BlockEntry, Vec<Row>)> = Vec::new();
         let mut revision = 0;
+        // Verification ended; and it ended for a reason that withdrew the labels.
+        let (mut ended, mut lost) = (false, false);
         let mut cuts: Vec<usize> = cuts.iter().map(|cut| cut % (stream.len() + 1)).collect();
         cuts.push(stream.len());
         cuts.sort_unstable();
@@ -2616,11 +3034,30 @@ proptest! {
                     prop_assert!(rig.engine.document().get(block).is_some(), "{:?}", event);
                 }
                 match &event.kind {
+                    EventKind::VerificationLost { reason } => {
+                        prop_assert!(!ended, "verification is lost once");
+                        ended = true;
+                        // Only the hello reasons withdraw what was labelled before.
+                        if reason.withdraws_labels() {
+                            lost = true;
+                            for (_, entry, _) in &mut closed_blocks {
+                                *entry = unverified(entry);
+                            }
+                        }
+                    }
                     EventKind::BlockOpened { id, kind, parent, trust } => {
+                        prop_assert!(!ended || *trust == Trust::Unverified, "{:?}", event);
+                        // The document is read after the call: a label reported here may
+                        // have been withdrawn later in the same call.
+                        let lost_since = events[index..].iter().any(|later| {
+                            matches!(later.kind, EventKind::VerificationLost { reason }
+                                if reason.withdraws_labels())
+                        });
+                        let label = if lost_since { Trust::Unverified } else { *trust };
                         let envelope = &rig.entry(*id).envelope;
                         prop_assert_eq!(
                             (envelope.kind, envelope.parent, envelope.trust),
-                            (*kind, *parent, *trust)
+                            (*kind, *parent, label)
                         );
                         prop_assert!(!closed_blocks.iter().any(|(closed, ..)| closed == id));
                     }
@@ -2646,6 +3083,10 @@ proptest! {
                 }
             }
             prop_assert_eq!(rig.engine.revision(), revision);
+            if lost {
+                prop_assert!(!rig.engine.document().blocks().any(any_verified));
+                prop_assert_ne!(rig.engine.cwd().map(|cwd| cwd.trust), Some(Trust::Verified));
+            }
             for (block, entry, rows) in &closed_blocks {
                 prop_assert_eq!(rig.entry(*block), entry, "a closed block's entry changed");
                 prop_assert_eq!(&rig.all_rows(*block), rows, "a closed block's rows changed");
