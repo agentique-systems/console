@@ -75,3 +75,31 @@ Origin: WP M1-01 (`console-blocks`) report and review.
   (fish ≥ 4), the open-channel copies form a second, unverified context with order-dependent
   results. The fish integration must suppress or neutralise the native markers; decided in the
   `console-shell` work package and recorded in ADR-008.
+
+## Amendment (2026-11-14): losing verification withdraws it from the whole session
+
+Origin: WP M1-15 (rekey at hello, ADR-008 Amendment B) and its security review.
+
+- **Rule.** When the session's authenticator declares the verified channel untrustworthy
+  (`Poisoned`: a second or invalid shell announcement under the bootstrap token), **every
+  block of that session's document that was labelled `Verified` becomes `Unverified`, closed
+  blocks included**, and no later block of the session is labelled `Verified`. Content,
+  command text, and exit codes stay as recorded; only the trust label changes, and per-field
+  trust (`Labeled<T>`) is downgraded with it.
+- **Why.** With a bootstrap token that programs started before the integration script can
+  inherit (a PowerShell profile's children), such a program can announce itself first and be
+  treated as the shell until the genuine script announces itself. Blocks created in that
+  window must not stay labelled as verified once the conflict is known. This supersedes the
+  earlier reading of §1 that a closed block's label is final.
+- **Scope and limits (accepted, recorded):** this makes a conflict visible after the fact; it
+  does not prevent the window before the genuine announcement, and it does nothing when the
+  genuine script never announces itself. It also lets anything that holds the token strip the
+  label from genuine history. A label is therefore an attestation that can be withdrawn, never
+  a permanent property; anything that acts on `Verified` (automation, agent permissions, in
+  M6) must re-check it at the time it acts.
+- **Mechanics.** The engine relabels its document and emits one `VerificationLost` event with
+  a reason; the protocol carries one document-wide operation (`DocumentOp.verification_lost`,
+  contract C-1.3) instead of one change per block; snapshots carry the downgraded labels; the
+  session's info shows the state and the reason. The session host revokes the authenticator
+  when the shell exits and when no announcement arrived within a start-up deadline, so a
+  token cannot be used later.

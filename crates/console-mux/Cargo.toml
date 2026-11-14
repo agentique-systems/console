@@ -1,0 +1,23 @@
+[package]
+name = "console-mux"
+description = "Daemon-side multiplexer: terminal sessions (PTY, session engine, lifecycle, input ordering) and document publishing to subscribers (spec §6.2–§6.5)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+console-blocks.workspace = true
+console-domain.workspace = true
+console-protocol.workspace = true
+console-terminal.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+# --- WP M1-17 (session runtime) appends below this line ---------------------------------------
+
+# --- WP M1-18 (document publisher) appends below this line ------------------------------------
+
+[lints]
+workspace = true

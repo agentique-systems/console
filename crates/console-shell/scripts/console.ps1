@@ -1,62 +1,89 @@
 # Console shell integration for PowerShell 7+ and Windows PowerShell 5.1 (spec 5.4, ADR-008).
 # Written for Console. Licence: MIT OR Apache-2.0.
 #
-# Local sessions: Console passes this text inline (-NoExit -Command) and the session nonce in
-# CONSOLE_NONCE; markers then go out on the verified channel (OSC 7711). Without a nonce (the
-# file is dot-sourced from a profile on a remote host) they go out on the open channel
-# (OSC 133 with aid, plus OSC 9;9 on Windows or OSC 7 elsewhere).
+# Local sessions: Console passes this text inline (-NoExit -Command) and a one-time bootstrap
+# token in CONSOLE_BOOTSTRAP_TOKEN. The text makes the session nonce here, inside the shell,
+# announces it once in a hello that the token authenticates, and from then on reports on the
+# verified channel (OSC 7711) with that nonce (ADR-008 Amendment B). As a file that a profile
+# dot-sources (a remote host, a manual install) it never looks at the token and reports on
+# the open channel (OSC 133 with aid, plus OSC 9;9 on Windows or OSC 7 elsewhere).
 #
 # Rules for this file (checked by tests): no double-quote character, no here-string, and
 # comments only on lines of their own, because the text travels as one command-line argument
-# with the comment lines removed. It must parse on Windows PowerShell 5.1.
+# with the comment lines removed. It must parse on Windows PowerShell 5.1. The lines between
+# the two marks "injected only" exist in the inline text and not in the file for profiles.
 #
 # It defines one global variable (__ConsoleShell) and wraps two functions: prompt, and
 # PSConsoleHostReadLine when PSReadLine is loaded. It never changes the execution policy, never
 # reads or writes a file, and never loads the profile (PowerShell has already done that).
 & {
-    # The nonce must not reach child processes, whatever happens next.
-    $nonce = $env:CONSOLE_NONCE
-    $env:CONSOLE_NONCE = $null
-    if ($nonce -notmatch '^[0-9a-f]{32}$') { $nonce = '' }
+    # >>> injected only
+    # The bootstrap token must not reach child processes, whatever happens next. What the
+    # profiles started before this text has it already: that is why it is good for one hello
+    # and nothing else.
+    $token = $env:CONSOLE_BOOTSTRAP_TOKEN
+    $env:CONSOLE_BOOTSTRAP_TOKEN = $null
+    # A switch for tests: none stands for a system without a cryptographic random source.
+    $source = $env:CONSOLE_REKEY_SOURCE
+    $env:CONSOLE_REKEY_SOURCE = $null
+    # <<< injected only
+    $nonce = ''
+    $level = ''
+    $injected = $false
 
     # Constrained or restricted language mode: stay out of the way (no hello, no markers).
     if ([string]$ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') { return }
 
     try {
-        if (Test-Path -LiteralPath variable:global:__ConsoleShell) {
-            # Loaded before, for example from a profile that carries the manual install.
-            # A nonce upgrades the session to the verified channel.
-            $s = $global:__ConsoleShell
-            if ($nonce) {
-                $s.Text = & $s.NewText $nonce
-                $s.Verified = $true
-                & $s.Utf8
-                & $s.Hello
-            }
-            return
+        $esc = [string][char]27
+        $shell = 'powershell'
+        $windows = $true
+        if ($PSVersionTable.PSVersion.Major -ge 6) {
+            $shell = 'pwsh'
+            $windows = [bool]$IsWindows
         }
 
-        $s = @{
-            Version    = '__CONSOLE_INTEGRATION_VERSION__'
-            Verified   = [bool]$nonce
-            Shell      = 'powershell'
-            Windows    = $true
-            Prompt     = $function:prompt
-            ReadLine   = $null
-            Running    = $false
-            HistoryId  = $null
-            ExitBefore = $null
+        # >>> injected only
+        # Rekey at hello. The session nonce is made here from the system's cryptographic
+        # generator and from nothing else. The hello goes out before any hook is installed.
+        $injected = $true
+        if ($token -cmatch '^[0-9a-f]{32}$') {
+            $fresh = ''
+            try {
+                if ($source -ne 'none') {
+                    $bytes = [byte[]]::new(16)
+                    $generator = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+                    try { $generator.GetBytes($bytes) } finally { $generator.Dispose() }
+                    $fresh = [System.BitConverter]::ToString($bytes).Replace('-', '').ToLowerInvariant()
+                    if ($fresh -cnotmatch '^[0-9a-f]{32}$' -or $fresh -ceq $token -or $fresh -ceq ('0' * 32)) { $fresh = '' }
+                }
+            } catch { $fresh = '' }
+            try {
+                if ($fresh) {
+                    # The last argument but one says whether command lines will be reported
+                    # (full) or only prompts, exit codes and the directory (partial).
+                    $level = 'partial'
+                    if (Get-Item -LiteralPath function:PSConsoleHostReadLine -ErrorAction Ignore) { $level = 'full' }
+                    [Console]::Write($esc + ']7711;' + $token + ';H;' + $shell + ';' + $PID + ';__CONSOLE_INTEGRATION_VERSION__;' + $level + ';n=' + $fresh + $esc + '\')
+                    $nonce = $fresh
+                } else {
+                    # No cryptographic source, so no nonce. The token is spent all the same,
+                    # on a hello without a nonce: Console then trusts nothing on this channel,
+                    # and nobody who inherited the token can use it. The session goes on
+                    # reporting on the open channel.
+                    [Console]::Write($esc + ']7711;' + $token + ';H;' + $shell + ';' + $PID + ';__CONSOLE_INTEGRATION_VERSION__;none' + $esc + '\')
+                }
+            } catch { $nonce = '' }
         }
-        if ($PSVersionTable.PSVersion.Major -ge 6) {
-            $s.Shell = 'pwsh'
-            $s.Windows = [bool]$IsWindows
-        }
+        $token = $null
+        $fresh = $null
+        # <<< injected only
 
         # Builds the scriptblock that gives the text of one marker: the verified form when the
         # session has a nonce, else the open form (which may be empty: some verbs have no
         # open-channel counterpart). The nonce lives only inside that closure. It is in no
         # variable and in no table, so that listing variables can never print it.
-        $s.NewText = {
+        $newText = {
             param([string]$Nonce)
             $esc = [string][char]27
             {
@@ -70,7 +97,37 @@
                 }
             }.GetNewClosure()
         }
-        $s.Text = & $s.NewText $nonce
+
+        if (Test-Path -LiteralPath variable:global:__ConsoleShell) {
+            # Loaded before in this shell: a profile carries the manual install. Its hooks stay.
+            # >>> injected only
+            # They report with the nonce of the hello above from now on.
+            $s = $global:__ConsoleShell
+            $s.Local = $true
+            if ($nonce) {
+                $s.Text = & $newText $nonce
+                $s.Verified = $true
+                $s.Level = $level
+            }
+            & $s.Utf8
+            # <<< injected only
+            return
+        }
+
+        $s = @{
+            Version    = '__CONSOLE_INTEGRATION_VERSION__'
+            Verified   = [bool]$nonce
+            Level      = $level
+            Local      = $injected
+            Shell      = $shell
+            Windows    = $windows
+            Prompt     = $function:prompt
+            ReadLine   = $null
+            Running    = $false
+            HistoryId  = $null
+            ExitBefore = $null
+        }
+        $s.Text = & $newText $nonce
 
         # Writes one marker.
         $s.Mark = {
@@ -95,10 +152,10 @@
         }
 
         # Spec 6.6: Windows sessions run with the console code page set to UTF-8 for input and
-        # output. Only for sessions Console started (a nonce is present).
+        # output. Only for sessions Console started (the inline text ran).
         $s.Utf8 = {
             $st = $global:__ConsoleShell
-            if ($st.Verified -and $st.Windows) {
+            if ($st.Local -and $st.Windows) {
                 try {
                     $utf8 = New-Object System.Text.UTF8Encoding $false
                     [Console]::InputEncoding = $utf8
@@ -125,15 +182,12 @@
                 try { & $global:__ConsoleShell.Accepted $line } catch { }
                 $line
             }
-        }
-
-        # Hello: integration is active. The last argument says whether command lines are
-        # reported (full) or only prompts, exit codes and the directory (partial).
-        $s.Hello = {
-            $st = $global:__ConsoleShell
-            $level = 'partial'
-            if ($st.ReadLine) { $level = 'full' }
-            & $st.Mark ('H;' + $st.Shell + ';' + $PID + ';' + $st.Version + ';' + $level) ''
+            # The hello said partial because PSReadLine was not there yet. Command lines are
+            # reported from now on: the hello is restated, under the session nonce.
+            if ($st.Verified -and $st.Level -eq 'partial') {
+                $st.Level = 'full'
+                & $st.Mark ('H;' + $st.Shell + ';' + $PID + ';' + $st.Version + ';full') ''
+            }
         }
 
         # Output start: a non-blank line was accepted and is about to run.
@@ -155,6 +209,9 @@
             param([bool]$Ok)
             Set-StrictMode -Off
             $st = $global:__ConsoleShell
+            # Whether the command that has just ended was read through the hook: one that
+            # loaded PSReadLine itself was not, and still gets its command end below.
+            $hooked = [bool]$st.ReadLine
             & $st.Hook
             $entry = & $st.LastHistory
             $id = [long]0
@@ -169,7 +226,7 @@
             # Nothing has run before the first prompt: the text that loaded this script becomes
             # a history entry of its own, and that is not a command of the user's.
             $ran = ($null -ne $st.HistoryId) -and ($id -ne $st.HistoryId)
-            if ($st.Running -or (-not $st.ReadLine -and $ran)) {
+            if ($st.Running -or (-not $hooked -and $ran)) {
                 # No history entry means nothing was executed (a syntax error): the command
                 # ends without an exit code, because none was produced.
                 $code = ''
@@ -231,7 +288,5 @@
             try { $mark = [string](& $st.Text 'I' ('133;B;aid=' + $PID)) } catch { }
             [string]$text + $mark
         }
-
-        & $s.Hello
     } catch { }
 }

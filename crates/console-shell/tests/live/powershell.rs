@@ -3,9 +3,9 @@
 //! requests, and the open-channel variant.
 //!
 //! PowerShell runs the user's profiles itself, before the `-Command` text. These tests check
-//! that Console's text leaves the result alone, and they pin down the gap that this order
-//! has: a program that a profile starts inherits the nonce (review finding 1; the decided fix
-//! is blocked, see `known_gap_a_program_started_by_a_profile_inherits_the_nonce`).
+//! that Console's text leaves the result alone. That order means that a program which a
+//! profile starts inherits the bootstrap token; the tests in `rekey.rs` prove that it can
+//! forge nothing with it (ADR-008 Amendment B).
 //!
 //! How profiles are tested without touching a user file: PowerShell derives `$PROFILE` from
 //! the Documents folder, and Windows derives that from `%USERPROFILE%`. The session runs with
@@ -18,7 +18,7 @@ use console_shell::{IntegrationLevel, ShellKind, VerifiedMarker, remote_install_
 use crate::flow::{osc_texts, squeeze};
 use crate::harness::{
     Home, Options, START_TIMEOUT, STEP_TIMEOUT, Shell, Target, briefs, find, find_all, git_bash,
-    scan_7711, serial, verified,
+    oscs_7711, scan_osc, serial, verified,
 };
 
 /// The directory of the current user's profiles below the home directory.
@@ -30,23 +30,23 @@ fn profile_dir(target: Target) -> &'static str {
 }
 
 /// The current-user, all-hosts profile (`$PROFILE.CurrentUserAllHosts`).
-fn profile_path(target: Target) -> String {
+pub fn profile_path(target: Target) -> String {
     format!("{}\\profile.ps1", profile_dir(target))
 }
 
 /// The current-user, current-host profile (`$PROFILE` itself). PowerShell loads it after the
 /// all-hosts one.
-fn host_profile_path(target: Target) -> String {
+pub fn host_profile_path(target: Target) -> String {
     format!("{}\\Microsoft.PowerShell_profile.ps1", profile_dir(target))
 }
 
 /// A profile as users write them. It records each load, starts a child process and writes
-/// down whether that child saw the nonce, and defines a prompt, a function, an alias, and two
-/// variables (one without a scope prefix: it is global only if the file is dot-sourced into
-/// the global scope, as PowerShell does).
+/// down whether that child saw the bootstrap token, and defines a prompt, a function, an
+/// alias, and two variables (one without a scope prefix: it is global only if the file is
+/// dot-sourced into the global scope, as PowerShell does).
 const PROFILE: &str = r#"Add-Content -LiteralPath (Join-Path $env:USERPROFILE 'profile-loads.txt') -Value 'all-hosts'
-$child = & cmd.exe /d /c "if defined CONSOLE_NONCE (echo child-sees-the-nonce) else (echo child-is-clean)"
-$inside = if (Test-Path Env:CONSOLE_NONCE) { 'profile-sees-the-nonce' } else { 'profile-is-clean' }
+$child = & cmd.exe /d /c "if defined CONSOLE_BOOTSTRAP_TOKEN (echo child-sees-the-token) else (echo child-is-clean)"
+$inside = if (Test-Path Env:CONSOLE_BOOTSTRAP_TOKEN) { 'profile-sees-the-token' } else { 'profile-is-clean' }
 Set-Content -LiteralPath (Join-Path $env:USERPROFILE 'profile-child.txt') -Value "$child $inside"
 function prompt { 'TESTPROMPT' + '> ' }
 function Get-ProfileThing { 'thing-' + 'from-profile' }
@@ -157,6 +157,14 @@ fn profiles_load_once_and_leave_what_powershell_leaves(target: Target) {
     assert_eq!(briefs(&boot), ["H", "W", "P", "I"]);
     assert_eq!(loads(&home_path), ["all-hosts", "current-host"], "each profile once, in order");
 
+    // A fact of this order, pinned: while a profile runs, the bootstrap token is in the
+    // environment, so the profile and every program it starts can read it. That is what the
+    // rekey is for; `rekey.rs` shows what such a program can do with it. From the first
+    // prompt on it is gone.
+    let seen =
+        std::fs::read_to_string(home_path.join("profile-child.txt")).expect("the profile ran");
+    assert_eq!(seen.trim(), "child-sees-the-token profile-sees-the-token");
+
     // The user's prompt function still draws the prompt, between P and I.
     let bytes = shell.cap.snapshot();
     let (p, i) = (&boot[2], &boot[3]);
@@ -172,47 +180,15 @@ fn profiles_load_once_and_leave_what_powershell_leaves(target: Target) {
     let ran = shell.run(PROFILE_STATE);
     assert_eq!(between_marks(&ran.output).as_deref(), Some(reference.as_str()));
     assert_eq!(loads(&home_path).len(), 2, "running commands loads no profile again");
+    let ran = shell.run(
+        "cmd /d /c \"if defined CONSOLE_BOOTSTRAP_TOKEN (echo later-child-sees-it) else (echo later-child-is-clean)\"",
+    );
+    assert!(ran.output_text().contains("later-child-is-clean"), "{}", ran.output_text());
     shell.finish();
 }
 for_powershells!(
     test10_profiles_load_once_and_leave_what_powershell_leaves,
     crate::powershell::profiles_load_once_and_leave_what_powershell_leaves
-);
-
-/// **Known gap, pinned so that it cannot be forgotten** (review finding 1, open; spec §5.4
-/// rule 2, §6.6 "Console-internal secrets are never exported", ADR-008 decision 4).
-///
-/// PowerShell runs the profiles before the `-Command` text and has no hook before them, so
-/// while a profile runs `CONSOLE_NONCE` is still in the environment: the profile's code and
-/// every program it starts can read it. After the first prompt it is gone (test 9).
-///
-/// The decided fix, to start PowerShell with `-NoProfile` and to load the profiles from the
-/// text once the nonce is out of the environment, is written (commit 552e733) and not in
-/// use: Microsoft Defender classifies that command line as `Trojan:Win32/ClickFix.ZZI!MTB`
-/// and refuses to start PowerShell. This test asserts what happens today. When the gap is
-/// closed it fails, and its expectation becomes `child-is-clean profile-is-clean`.
-fn known_gap_a_program_started_by_a_profile_inherits_the_nonce(target: Target) {
-    let _serial = serial();
-    let home = Home::new();
-    let home_path = home.path().to_path_buf();
-    home.write(&profile_path(target), PROFILE);
-    let options =
-        Options { args: &["-NoLogo", "-ExecutionPolicy", "RemoteSigned"], ..Options::default() };
-    let Some(mut shell) = Shell::start(target, home, &options) else { return };
-    shell.boot();
-    let seen =
-        std::fs::read_to_string(home_path.join("profile-child.txt")).expect("the profile ran");
-    eprintln!("MEASURE [{target:?}] during a profile: {}", seen.trim());
-    assert_eq!(seen.trim(), "child-sees-the-nonce profile-sees-the-nonce");
-
-    // From the first prompt on, neither the shell nor a child has it.
-    let ran = shell.run("cmd /d /c \"if defined CONSOLE_NONCE (echo later-child-sees-it) else (echo later-child-is-clean)\"");
-    assert!(ran.output_text().contains("later-child-is-clean"), "{}", ran.output_text());
-    shell.finish();
-}
-for_powershells!(
-    test10_known_gap_a_program_started_by_a_profile_inherits_the_nonce,
-    crate::powershell::known_gap_a_program_started_by_a_profile_inherits_the_nonce
 );
 
 /// A profile with an error in it. PowerShell shows the error and goes on: after an error in
@@ -271,13 +247,13 @@ fn integrates_under_restricted_policy(target: Target) {
 
     // PowerShell may ask its publisher question before anything of Console's runs. The test
     // answers like a user who presses Enter: the default, "Do not run".
-    let nonce = shell.nonce.clone();
+    let auth = shell.auth.clone();
     let mut answered = 0;
     loop {
         let question = shell
             .cap
             .wait_until(shell.left(START_TIMEOUT), |bytes| {
-                if !verified(bytes, &nonce).is_empty() {
+                if !verified(bytes, &auth).is_empty() {
                     return Some(None);
                 }
                 let asked = find_all(bytes, b"(default is \"D\"):").len();
@@ -364,7 +340,7 @@ fn no_profile_is_respected(target: Target) {
 for_powershells!(test10_no_profile_is_respected, crate::powershell::no_profile_is_respected);
 
 /// Required test 12: a nested shell started without injection (pwsh → Git Bash) produces no
-/// verified markers of its own, and cannot see the nonce.
+/// verified markers of its own, and cannot see the bootstrap token.
 fn nested_git_bash_is_silent(target: Target) {
     let _serial = serial();
     let bash = git_bash();
@@ -381,16 +357,16 @@ fn nested_git_bash_is_silent(target: Target) {
         shell.peek("the output start (X)", |m| matches!(m, VerifiedMarker::OutputStart { .. })).end;
     // Git Bash's prompt ends with "$ ".
     let prompt = shell.wait_text("$ ", inside, START_TIMEOUT);
-    shell.type_line("echo nested-$((40+2)) nonce=${CONSOLE_NONCE:-none}");
-    let answered = shell.wait_text("nested-42 nonce=none", prompt, STEP_TIMEOUT);
+    shell.type_line("echo nested-$((40+2)) token=${CONSOLE_BOOTSTRAP_TOKEN:-none}");
+    let answered = shell.wait_text("nested-42 token=none", prompt, STEP_TIMEOUT);
     shell.wait_text("$ ", answered, STEP_TIMEOUT);
     shell.type_line("exit");
     let ran = shell.finish_run(typed_at);
     assert_eq!(ran.exit(), Some(0));
 
     // Between the outer X and E lies everything the nested shell wrote.
-    assert!(find(&ran.output, b"nested-42 nonce=none").is_some());
-    assert_eq!(scan_7711(&ran.output, &shell.nonce), Vec::new(), "no OSC 7711 from inside");
+    assert!(find(&ran.output, b"nested-42 token=none").is_some());
+    assert_eq!(oscs_7711(&ran.output), Vec::new(), "no OSC 7711 from inside");
     let inner = osc_texts(&ran.output, 0, ran.output.len());
     assert!(
         inner.iter().all(|osc| !osc.starts_with("133;") && !osc.starts_with("7711;")),
@@ -402,33 +378,58 @@ for_powershells!(test12_nested_git_bash_is_silent, crate::powershell::nested_git
 
 /// ADR-008 decision 6: without a nonce the same script reports on the open channel
 /// (OSC 133 with `aid`, OSC 9;9 for the directory on Windows) and never on OSC 7711.
+///
+/// The manual install as a user has it: the script where the install snippet puts it
+/// (`$HOME\.config\console\console.ps1`) and the one line the snippet adds to `$PROFILE`.
+/// PowerShell is started without any argument of Console's and without a policy argument:
+/// it loads the profile itself, under the execution policy of this machine. Where that
+/// policy does not load profile scripts the test says so and stops; it never overrides the
+/// policy.
 fn open_channel_without_a_nonce(target: Target) {
     let _serial = serial();
     let snippet = remote_install_snippet(ShellKind::Pwsh).expect("snippet");
     let start = snippet.find("@'\n").expect("here-string start") + 3;
     let end = snippet.find("\n'@\n").expect("here-string end") + 1;
     let home = Home::new();
-    let script = home.write("remote\\console.ps1", &snippet[start..end]);
+    let script = home.write(".config\\console\\console.ps1", &snippet[start..end]);
+    // The line the snippet adds: `. '<file>'`, with a quote in the path doubled.
+    let line = format!(". '{}'\n", script.display().to_string().replace('\'', "''"));
+    assert!(snippet.contains("Add-Content -LiteralPath $PROFILE -Value ('. '''"), "{snippet}");
+    home.write(&host_profile_path(target), &line);
     let work = home.work();
-    let command = format!(". '{}'", script.display());
-    let options = Options {
-        // What a remote profile does, spelled out; no plan is involved.
-        args: &[
-            "-NoLogo",
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-NoExit",
-            "-Command",
-            command.as_str(),
-        ],
-        no_injection: true,
-        ..Options::default()
-    };
+    let options = Options { args: &["-NoLogo"], no_injection: true, ..Options::default() };
     let Some(mut shell) = Shell::start(target, home, &options) else { return };
 
-    let first =
-        shell.until_osc(0, "the first input start (133;B)", |osc| osc.text().starts_with("133;B"));
+    // Either the profile loaded and the first prompt carries the markers, or PowerShell
+    // reached its prompt without them: the machine's policy refused the profile.
+    let started = shell.cap.wait_until(shell.left(START_TIMEOUT), |bytes| {
+        let ready = scan_osc(bytes).into_iter().find(|osc| osc.text().starts_with("133;B"));
+        if ready.is_some() {
+            return Some(ready);
+        }
+        let text = squeeze(bytes);
+        let at_a_bare_prompt = find(bytes, b"\x1b]133;A").is_none() && text.ends_with('>');
+        (text.contains("runningscriptsisdisabled") || (at_a_bare_prompt && text.contains("PS")))
+            .then_some(None)
+    });
+    let first = match started {
+        Some(Some(first)) => first,
+        Some(None) => {
+            eprintln!(
+                "SKIP: {target:?}: the execution policy of this machine does not load profile \
+                 scripts, so the manual install in a profile did not run. The policy was not \
+                 overridden. PowerShell said: {}",
+                String::from_utf8_lossy(&shell.cap.snapshot())
+                    .lines()
+                    .find(|line| line.contains("disabled") || line.contains("cannot be loaded"))
+                    .unwrap_or("(nothing about the profile)")
+                    .trim()
+            );
+            shell.finish();
+            return;
+        }
+        None => panic!("{target:?}: no prompt:\n{}", shell.dump()),
+    };
     shell.type_line("echo ('con'+'sole-hi')");
     let done = shell
         .until_osc(first.end, "the command end (133;D)", |osc| osc.text().starts_with("133;D"));
@@ -589,7 +590,7 @@ fn unanswered_cursor_requests_delay_every_command() {
         times.sort();
         let bytes = shell.cap.snapshot();
         let requests = find_all(&bytes, b"\x1b[6n").len();
-        let prompts = verified(&bytes, &shell.nonce)
+        let prompts = verified(&bytes, &shell.auth)
             .iter()
             .filter(|seen| seen.marker == VerifiedMarker::PromptStart)
             .count();

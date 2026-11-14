@@ -1041,8 +1041,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "console-client",
+ "console-platform",
  "console-protocol",
  "console-ui",
+ "tempfile",
 ]
 
 [[package]]
@@ -1069,6 +1072,7 @@ dependencies = [
  "console-domain",
  "console-terminal",
  "criterion 0.7.0",
+ "memchr",
  "proptest",
  "thiserror 2.0.21",
 ]
@@ -1105,6 +1109,30 @@ dependencies = [
 [[package]]
 name = "console-integration-tests"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "console-client",
+ "console-domain",
+ "console-platform",
+ "console-protocol",
+ "consoled",
+ "rustix",
+ "tempfile",
+ "thiserror 2.0.21",
+ "windows 0.62.2",
+]
+
+[[package]]
+name = "console-mux"
+version = "0.1.0"
+dependencies = [
+ "console-blocks",
+ "console-domain",
+ "console-protocol",
+ "console-terminal",
+ "thiserror 2.0.21",
+ "tracing",
+]
 
 [[package]]
 name = "console-platform"
@@ -1208,6 +1236,8 @@ dependencies = [
 name = "console-ui"
 version = "0.1.0"
 dependencies = [
+ "async-channel",
+ "console-client",
  "console-domain",
  "console-input",
  "console-protocol",

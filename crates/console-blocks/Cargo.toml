@@ -11,6 +11,7 @@ publish.workspace = true
 console-domain.workspace = true
 console-terminal.workspace = true
 thiserror.workspace = true
+memchr.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

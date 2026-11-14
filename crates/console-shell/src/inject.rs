@@ -5,13 +5,44 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use crate::detect::ShellKind;
-use crate::nonce::Nonce;
 use crate::scripts;
+use crate::token::BootstrapToken;
 
-/// The environment variable that carries the nonce to the injected script (ADR-008
-/// decision 4). The script copies it into a shell variable and removes it from the
-/// environment before the first prompt.
-pub const NONCE_ENV: &str = "CONSOLE_NONCE";
+/// The environment variable that carries the bootstrap token to the injected script
+/// (ADR-008 Amendment B). The script takes it out of the environment in its first
+/// statements, before anything else of Console's runs.
+pub const TOKEN_ENV: &str = "CONSOLE_BOOTSTRAP_TOKEN";
+
+/// A switch for tests, read and removed by the injected scripts next to [`TOKEN_ENV`]. It can
+/// only take the cryptographic random source away or pick another one, never a weaker one:
+/// `none` makes a script behave as on a system without such a source (it spends the token
+/// on a hello without a nonce and stays on the open channel), and `urandom` makes bash 5.1
+/// and later read `/dev/urandom` as older versions do. No plan sets it.
+pub const REKEY_SOURCE_ENV: &str = "CONSOLE_REKEY_SOURCE";
+
+/// Whether `name` is one of the environment variables Console reserves: every name that
+/// starts with `CONSOLE_` (compared without regard to ASCII case, as Windows compares names).
+///
+/// **The rule for the session host (spec §6.6: "Console-internal secrets are never
+/// exported").** A session inherits no reserved variable, neither from the environment it is
+/// built from (the daemon's own, a login shell's, the registry's) nor from the overrides of a
+/// launch spec. The host builds a session's environment in three steps:
+///
+/// 1. it removes every reserved variable from the base environment and from the overrides;
+/// 2. it sets the variables that spec §6.6 and §8.2 name, with this session's own values:
+///    `CONSOLE_SESSION_ID`, `CONSOLE_CROP_SOCKET`, `CONSOLE_CROP_TOKEN`;
+/// 3. it applies [`InjectionPlan::env`] on top.
+///
+/// Why none at all: a daemon may itself have been started from inside a Console session (a
+/// developer does that every day), or from a shell that a test or build tool configured
+/// through `CONSOLE_…` variables. What it would pass on is another session's identity and
+/// CROP capability, or a switch that changes how the scripts behave. And a session that is
+/// started without integration ([`IntegrationLevel::None`], `cmd.exe`) has no script that
+/// would take a stray [`TOKEN_ENV`] out of the environment again.
+pub fn is_reserved_env(name: &str) -> bool {
+    const PREFIX: &str = "CONSOLE_";
+    name.get(..PREFIX.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(PREFIX))
+}
 
 /// What a session can report (spec §5.4 injection table, "Integration level").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -38,8 +69,10 @@ pub struct InjectionRequest<'a> {
     /// `XDG_DATA_DIRS` and cmd's `PROMPT` are chained to, not replaced. An empty slice is
     /// fine when none of them is set.
     pub env: &'a [(String, String)],
-    /// The session's nonce.
-    pub nonce: &'a Nonce,
+    /// The session's bootstrap token. Give the same token to
+    /// [`SessionAuth::new`](crate::SessionAuth::new) when the plan carries it (it does
+    /// whenever [`InjectionPlan::env`] names [`TOKEN_ENV`]).
+    pub token: &'a BootstrapToken,
     /// Absolute directory, in the path syntax of the environment the shell runs in, below
     /// which the caller writes [`InjectionPlan::files`]: a per-user directory that carries
     /// [`INTEGRATION_VERSION`](crate::INTEGRATION_VERSION) in its path (ADR-008 decision 5).
@@ -53,9 +86,21 @@ pub struct InjectionPlan {
     pub program: String,
     /// The arguments to start it with.
     pub args: Vec<String>,
-    /// Variables to set on top of the session environment. Contains [`NONCE_ENV`] whenever a
-    /// script will be there to take it out again, and never otherwise. On Windows the names
-    /// must replace existing ones regardless of case (`Prompt` and `PROMPT` are one variable).
+    /// Variables to set on top of the session environment, after the session host has taken
+    /// every reserved variable out of it ([`is_reserved_env`]). Contains [`TOKEN_ENV`]
+    /// whenever a script will be there to take it out again, and never otherwise. On Windows
+    /// the names must replace existing ones regardless of case (`Prompt` and `PROMPT` are one
+    /// variable).
+    ///
+    /// The reserved names a plan can set, all of them removed by the script before the first
+    /// prompt: [`TOKEN_ENV`] (every shell but cmd), `CONSOLE_BASH_LOGIN` (bash),
+    /// `CONSOLE_USER_ZDOTDIR` (zsh), `CONSOLE_FISH_INJECT` and `CONSOLE_FISH_XDG_DATA_DIRS`
+    /// (fish). The other names are the shell's own: `ZDOTDIR`, `XDG_DATA_DIRS`, `PROMPT`.
+    ///
+    /// **This field holds the bootstrap token as a plain string**, because an environment
+    /// block has to. `Debug` of the plan redacts it; the field itself does not. Never log
+    /// it, and drop the plan (and the environment block built from it) as soon as the shell
+    /// is spawned: nothing overwrites these strings for the caller.
     pub env: Vec<(String, String)>,
     /// Files to write before the spawn, with their exact bytes (LF line endings). Every path
     /// is below the request's `integration_dir`; parent directories must be created. The
@@ -80,13 +125,13 @@ impl InjectionPlan {
 }
 
 impl fmt::Debug for InjectionPlan {
-    /// Shows the plan without the nonce and without file contents.
+    /// Shows the plan without the bootstrap token and without file contents.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let env: Vec<(&str, &str)> = self
             .env
             .iter()
             .map(|(name, value)| {
-                (name.as_str(), if name == NONCE_ENV { "<redacted>" } else { value.as_str() })
+                (name.as_str(), if name == TOKEN_ENV { "<redacted>" } else { value.as_str() })
             })
             .collect();
         let files: Vec<(&Path, usize)> =
@@ -107,16 +152,20 @@ impl fmt::Debug for InjectionPlan {
 ///
 /// | Shell | Mechanism | Level |
 /// |---|---|---|
-/// | bash | `--init-file <dir>/console-init.bash`; `--login`/`-l` is replaced by `CONSOLE_BASH_LOGIN=1`, because bash ignores `--init-file` for login shells; the file loads the user's startup files itself | Full |
-/// | zsh | `ZDOTDIR=<dir>/zsh` with four shims that source the user's files; the user's own `ZDOTDIR` travels in `CONSOLE_USER_ZDOTDIR` | Full |
+/// | bash | `--init-file <dir>/console-init.bash`; `--login`/`-l` is replaced by `CONSOLE_BASH_LOGIN=1`, because bash ignores `--init-file` for login shells; the file says hello first and then loads the user's startup files itself | Full |
+/// | zsh | `ZDOTDIR=<dir>/zsh` with four shims that source the user's files, the first of which says hello; the user's own `ZDOTDIR` travels in `CONSOLE_USER_ZDOTDIR` | Full |
 /// | fish | `<dir>` prepended to `XDG_DATA_DIRS`; the script is `<dir>/fish/vendor_conf.d/000-console.fish` and puts `XDG_DATA_DIRS` back; `--features no-mark-prompt` turns off the OSC 133 fish 4 prints by itself | Full |
-/// | pwsh, Windows PowerShell | the user's arguments, then `-NoExit -Command <bootstrap text>`; no file; the profiles are loaded by PowerShell itself, before the text (known gap: programs a profile starts inherit the nonce) | Full |
-/// | cmd | `PROMPT` with OSC 133 `D`/`A`/`B` (`aid=cmd`, `B` with `level=prompt`) and OSC 9;9 around the user's prompt; `/K <dir>\console-init.cmd` (a batch file that runs `chcp 65001`) when there are no arguments | Partial |
+/// | pwsh, Windows PowerShell | the user's arguments, then `-NoExit -Command <bootstrap text>`; no file; the profiles are loaded by PowerShell itself, before the text, so what they start inherits the bootstrap token (which the text then spends on its hello) | Full |
+/// | cmd | `PROMPT` with OSC 133 `D`/`A`/`B` (`aid=cmd`, `B` with `level=prompt`) and OSC 9;9 around the user's prompt; `/K <dir>\console-init.cmd` (a batch file that runs `chcp 65001`) when there are no arguments; no token | Partial |
 ///
 /// The plan is [`IntegrationLevel::None`] — program and arguments exactly as requested, no
 /// environment, no files — for an unknown shell, for arguments that are not known to leave
 /// the shell interactive (`-c`, a script file, `-Command`, `-File`, …), and for an
 /// `integration_dir` that is not an absolute UTF-8 path.
+///
+/// The request's environment must already be free of reserved variables: see
+/// [`is_reserved_env`] for what the session host strips and sets, and
+/// [`InjectionPlan::env`] for what a plan adds.
 pub fn plan_injection(req: &InjectionRequest<'_>) -> InjectionPlan {
     let planned = match req.shell {
         ShellKind::Bash => bash(req),
@@ -165,8 +214,8 @@ fn lookup<'a>(req: &InjectionRequest<'a>, name: &str, ignore_case: bool) -> Opti
         .map(|(_, value)| value.as_str())
 }
 
-fn nonce_env(req: &InjectionRequest<'_>) -> (String, String) {
-    (NONCE_ENV.to_owned(), req.nonce.as_hex().to_owned())
+fn token_env(req: &InjectionRequest<'_>) -> (String, String) {
+    (TOKEN_ENV.to_owned(), req.token.as_hex().to_owned())
 }
 
 /// Splits arguments that only ask for an interactive and/or login shell (`-i`, `-l`, `-il`,
@@ -210,7 +259,7 @@ fn bash(req: &InjectionRequest<'_>) -> Option<InjectionPlan> {
     // bash wants its long options before the single-letter ones.
     let mut args = vec!["--init-file".to_owned(), init_file.clone()];
     args.extend(rest);
-    let mut env = vec![nonce_env(req)];
+    let mut env = vec![token_env(req)];
     if login {
         env.push(("CONSOLE_BASH_LOGIN".to_owned(), "1".to_owned()));
     }
@@ -229,7 +278,7 @@ fn zsh(req: &InjectionRequest<'_>) -> Option<InjectionPlan> {
     // arguments stay as they are.
     interactive_login_args(req.args, true)?;
     let zdotdir = join(dir, &["zsh"]);
-    let mut env = vec![nonce_env(req), ("ZDOTDIR".to_owned(), zdotdir.clone())];
+    let mut env = vec![token_env(req), ("ZDOTDIR".to_owned(), zdotdir.clone())];
     if let Some(user) = lookup(req, "ZDOTDIR", false) {
         env.push(("CONSOLE_USER_ZDOTDIR".to_owned(), user.to_owned()));
     }
@@ -259,7 +308,7 @@ fn fish(req: &InjectionRequest<'_>) -> Option<InjectionPlan> {
     let user = lookup(req, "XDG_DATA_DIRS", false);
     let rest = user.filter(|dirs| !dirs.is_empty()).unwrap_or(XDG_DATA_DIRS_DEFAULT);
     let mut env = vec![
-        nonce_env(req),
+        token_env(req),
         ("XDG_DATA_DIRS".to_owned(), format!("{dir}:{rest}")),
         ("CONSOLE_FISH_INJECT".to_owned(), "1".to_owned()),
     ];
@@ -270,7 +319,7 @@ fn fish(req: &InjectionRequest<'_>) -> Option<InjectionPlan> {
     // The name sorts early among vendor snippets. That does not put it before the user's own
     // snippets if fish reads its directories one after the other (user, system, vendor), which
     // is what is expected and not verified: a user snippet that runs first can start programs
-    // that inherit the nonce.
+    // that inherit the bootstrap token. The script spends it on its hello (Amendment B).
     let script = join(dir, &["fish", "vendor_conf.d", "000-console.fish"]);
     // fish 4 prints OSC 133 itself (feature `mark-prompt`). Both channels at once would give
     // segmentation a second, unverified shell context (ADR-021), so the native marks are
@@ -339,17 +388,18 @@ fn powershell(req: &InjectionRequest<'_>) -> Option<InjectionPlan> {
     // `-Command` takes everything after it, so the bootstrap goes last. It is inline text,
     // which runs under every execution policy including `Restricted` (spec §5.4).
     //
-    // Known gap (WP M1-06 review finding 1, open): PowerShell runs the user's profiles
-    // before this text, so a program that a profile starts inherits the nonce. The fix that
-    // was decided (start with `-NoProfile`, load the profiles from the text after the nonce
-    // is gone) is in commit 552e733 and is not used: Microsoft Defender refuses to start
-    // PowerShell with that command line.
+    // PowerShell runs the user's profiles before this text, so a program that a profile
+    // starts inherits the bootstrap token. That is what the rekey is for (ADR-008
+    // Amendment B): the text spends the token on one hello, and the nonce it announces never
+    // existed outside this shell. The launch arguments stay as they are: a variant that
+    // started PowerShell with `-NoProfile` and loaded the profiles itself was refused by
+    // Microsoft Defender and is withdrawn (`docs/progress/spikes/M1-06-shells.md` §0).
     let mut args = req.args.to_vec();
     args.extend(["-NoExit".to_owned(), "-Command".to_owned(), scripts::powershell_bootstrap()]);
     Some(InjectionPlan {
         program: req.program.to_owned(),
         args,
-        env: vec![nonce_env(req)],
+        env: vec![token_env(req)],
         files: Vec::new(),
         level: IntegrationLevel::Full,
     })
@@ -358,7 +408,8 @@ fn powershell(req: &InjectionRequest<'_>) -> Option<InjectionPlan> {
 fn cmd(req: &InjectionRequest<'_>) -> InjectionPlan {
     let mut plan = InjectionPlan::unchanged(req);
     plan.level = IntegrationLevel::Partial;
-    // cmd has no script to remove a nonce from the environment, so it never gets one.
+    // cmd has no script that could take a token out of the environment and say hello, so it
+    // never gets one.
     // A user prompt keeps its text. Markers it already carries (a Windows Terminal setup with
     // OSC 133 and OSC 9;9) are taken out first: Console's own follow, with the `aid` and the
     // prompt-level declaration the session controller relies on, and each boundary is
@@ -421,8 +472,8 @@ mod tests {
 
     const HEX: &str = "0123456789abcdef0123456789abcdef";
 
-    fn nonce() -> Nonce {
-        Nonce::from_hex(HEX).expect("valid")
+    fn token() -> BootstrapToken {
+        BootstrapToken::from_hex(HEX).expect("valid")
     }
 
     fn strings(items: &[&str]) -> Vec<String> {
@@ -440,7 +491,7 @@ mod tests {
         env: &[(&str, &str)],
         dir: &str,
     ) -> InjectionPlan {
-        let nonce = nonce();
+        let token = token();
         let args = strings(args);
         let env = pairs(env);
         plan_injection(&InjectionRequest {
@@ -448,7 +499,7 @@ mod tests {
             program,
             args: &args,
             env: &env,
-            nonce: &nonce,
+            token: &token,
             integration_dir: Path::new(dir),
         })
     }
@@ -462,18 +513,79 @@ mod tests {
         String::from_utf8(bytes.clone()).expect("scripts are UTF-8")
     }
 
-    /// The nonce is in `env` under its one name, and nowhere else (ADR-008 decision 4).
+    /// The reserved names a plan may set (documented on [`InjectionPlan::env`]).
+    const PLAN_RESERVED: [&str; 5] = [
+        TOKEN_ENV,
+        "CONSOLE_BASH_LOGIN",
+        "CONSOLE_USER_ZDOTDIR",
+        "CONSOLE_FISH_INJECT",
+        "CONSOLE_FISH_XDG_DATA_DIRS",
+    ];
+
+    /// The token is in `env` under its one name, and nowhere else (ADR-008 decision 4 and
+    /// Amendment B). A plan never sets a reserved variable beyond the documented ones, and
+    /// never the test switch.
     fn assert_nonce_only_in_env(plan: &InjectionPlan) {
         assert!(!plan.program.contains(HEX));
-        assert!(plan.args.iter().all(|arg| !arg.contains(HEX)), "nonce in args");
+        assert!(plan.args.iter().all(|arg| !arg.contains(HEX)), "token in args");
         for (path, bytes) in &plan.files {
-            assert!(!path.to_string_lossy().contains(HEX), "nonce in a file name");
-            assert!(!String::from_utf8_lossy(bytes).contains(HEX), "nonce in {}", path.display());
+            assert!(!path.to_string_lossy().contains(HEX), "token in a file name");
+            assert!(!String::from_utf8_lossy(bytes).contains(HEX), "token in {}", path.display());
         }
         for (name, value) in &plan.env {
-            assert_eq!(name == NONCE_ENV, value.contains(HEX), "{name}");
+            assert_eq!(name == TOKEN_ENV, value.contains(HEX), "{name}");
+            assert_eq!(is_reserved_env(name), PLAN_RESERVED.contains(&name.as_str()), "{name}");
+            assert_ne!(name, "CONSOLE_NONCE", "the variable of the design before the rekey");
         }
-        assert!(!format!("{plan:?}").contains(HEX), "Debug shows the nonce");
+        assert!(!format!("{plan:?}").contains(HEX), "Debug shows the token");
+    }
+
+    /// Spec §6.6: which variables a session may inherit. None that Console reserves.
+    #[test]
+    fn every_console_variable_is_reserved() {
+        for name in [
+            TOKEN_ENV,
+            REKEY_SOURCE_ENV,
+            "CONSOLE_NONCE",
+            "CONSOLE_SESSION_ID",
+            "CONSOLE_CROP_SOCKET",
+            "CONSOLE_CROP_TOKEN",
+            "CONSOLE_REQUIRE_PINNED_CONPTY",
+            "CONSOLE_ALLOW_RELEASE",
+            "CONSOLE_BASH_HOOK",
+            "CONSOLE_",
+            "console_bootstrap_token",
+            "Console_Nonce",
+        ] {
+            assert!(is_reserved_env(name), "{name}");
+        }
+        for name in [
+            "",
+            "CONSOLE",
+            "CONSOLEX",
+            "XCONSOLE_NONCE",
+            "PATH",
+            "PROMPT",
+            "ZDOTDIR",
+            "TERM_PROGRAM",
+            "__console_nonce",
+            "CONSOL\u{c9}_X",
+            "\u{e9}CONSOLE_",
+        ] {
+            assert!(!is_reserved_env(name), "{name}");
+        }
+        assert!(is_reserved_env(TOKEN_ENV) && TOKEN_ENV != "CONSOLE_NONCE");
+    }
+
+    /// A plan for a session that gets no script gets no token.
+    #[test]
+    fn plans_without_a_script_carry_no_token() {
+        let cmd = plan(ShellKind::Cmd, r"C:\Windows\System32\cmd.exe", &[], &[], WIN_DIR);
+        let none = plan(ShellKind::Unknown, "/bin/sh", &[], &[], POSIX_DIR);
+        let not_interactive = plan(ShellKind::Bash, "/bin/bash", &["-c", "true"], &[], POSIX_DIR);
+        for plan in [cmd, none, not_interactive] {
+            assert!(plan.env.iter().all(|(name, _)| !is_reserved_env(name)), "{plan:?}");
+        }
     }
 
     fn assert_unchanged(plan: &InjectionPlan, program: &str, args: &[&str]) {
@@ -493,7 +605,7 @@ mod tests {
         let init = "/home/x/.local/share/console/shell/1/console-init.bash";
         assert_eq!(plan.program, "/bin/bash");
         assert_eq!(plan.args, strings(&["--init-file", init]));
-        assert_eq!(plan.env, pairs(&[(NONCE_ENV, HEX)]));
+        assert_eq!(plan.env, pairs(&[(TOKEN_ENV, HEX)]));
         assert_eq!(plan.files.len(), 1);
         let file = text(&plan, init);
         assert_eq!(file, scripts::bash_init_file());
@@ -510,7 +622,7 @@ mod tests {
         let init = r"C:\Users\x\AppData\Local\Console\shell\1\console-init.bash";
         assert_eq!(plan.program, program);
         assert_eq!(plan.args, strings(&["--init-file", init, "-i"]));
-        assert_eq!(plan.env, pairs(&[(NONCE_ENV, HEX), ("CONSOLE_BASH_LOGIN", "1")]));
+        assert_eq!(plan.env, pairs(&[(TOKEN_ENV, HEX), ("CONSOLE_BASH_LOGIN", "1")]));
         assert_eq!(plan.files.len(), 1);
         assert_eq!(plan.files[0].0, PathBuf::from(init));
         assert_nonce_only_in_env(&plan);
@@ -536,7 +648,7 @@ mod tests {
         }
         let plan = plan(ShellKind::Bash, "bash", &["-i"], &[], POSIX_DIR);
         assert_eq!(plan.args[2..], strings(&["-i"]));
-        assert_eq!(plan.env, pairs(&[(NONCE_ENV, HEX)]));
+        assert_eq!(plan.env, pairs(&[(TOKEN_ENV, HEX)]));
     }
 
     #[test]
@@ -609,7 +721,7 @@ mod tests {
         let zdotdir = "/home/x/.local/share/console/shell/1/zsh";
         assert_eq!(plan.program, "/usr/bin/zsh");
         assert_eq!(plan.args, strings(&["-l"]));
-        assert_eq!(plan.env, pairs(&[(NONCE_ENV, HEX), ("ZDOTDIR", zdotdir)]));
+        assert_eq!(plan.env, pairs(&[(TOKEN_ENV, HEX), ("ZDOTDIR", zdotdir)]));
         let names: Vec<String> =
             plan.files.iter().map(|(path, _)| path.to_string_lossy().into_owned()).collect();
         assert_eq!(
@@ -636,7 +748,7 @@ mod tests {
         assert_eq!(
             plan.env,
             pairs(&[
-                (NONCE_ENV, HEX),
+                (TOKEN_ENV, HEX),
                 ("ZDOTDIR", "/home/x/.local/share/console/shell/1/zsh"),
                 ("CONSOLE_USER_ZDOTDIR", "/home/x/.config/zsh"),
             ])
@@ -652,7 +764,7 @@ mod tests {
         assert_eq!(
             plan.env,
             pairs(&[
-                (NONCE_ENV, HEX),
+                (TOKEN_ENV, HEX),
                 (
                     "XDG_DATA_DIRS",
                     "/home/x/.local/share/console/shell/1:/usr/local/share:/usr/share"
@@ -674,7 +786,7 @@ mod tests {
         assert_eq!(
             plan1.env,
             pairs(&[
-                (NONCE_ENV, HEX),
+                (TOKEN_ENV, HEX),
                 ("XDG_DATA_DIRS", "/home/x/.local/share/console/shell/1:/opt/share:/usr/share"),
                 ("CONSOLE_FISH_INJECT", "1"),
                 ("CONSOLE_FISH_XDG_DATA_DIRS", "/opt/share:/usr/share"),
@@ -711,7 +823,7 @@ mod tests {
                 plan.args,
                 vec!["-NoExit".to_owned(), "-Command".to_owned(), scripts::powershell_bootstrap()]
             );
-            assert_eq!(plan.env, pairs(&[(NONCE_ENV, HEX)]));
+            assert_eq!(plan.env, pairs(&[(TOKEN_ENV, HEX)]));
             assert_eq!(plan.files, Vec::new(), "PowerShell gets inline text, never a file");
             assert_eq!(plan.level, IntegrationLevel::Full);
             assert_nonce_only_in_env(&plan);

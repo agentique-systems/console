@@ -8,6 +8,45 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+anyhow.workspace = true
+console-client.workspace = true
+console-domain.workspace = true
+console-platform.workspace = true
+console-protocol.workspace = true
+# The daemon's library: exit codes, the fixed log messages, and the log file name. The daemon
+# *binary* is not built by this dependency; see `harness::consoled_program`.
+consoled.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+
+# Process handles, job objects, and process statistics for the harness (`src/os/win.rs`).
+# To be replaced by `console_platform::process` (WP M0-13) where that offers the call.
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_System_JobObjects",
+  "Win32_System_ProcessStatus",
+  "Win32_System_SystemInformation",
+  "Win32_System_Threading",
+  "Win32_System_WindowsProgramming",
+] }
+
+# Process groups and signals for the harness (`src/os/unix.rs`).
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["process"] }
+
+# A client in a process of its own, driven by a `ClientScript`. It may start the daemon, so
+# its `main` begins with `broker_helper_main` (spec §6.7).
+[[bin]]
+name = "it-client"
+path = "src/bin/it_client.rs"
+
+# The scenarios start the daemon the way a launcher does, which needs a `main` that calls
+# `broker_helper_main` first; a libtest `main` cannot do that.
+[[test]]
+name = "scenarios"
+harness = false
 
 [lints]
 workspace = true

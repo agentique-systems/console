@@ -1,18 +1,20 @@
 # Console shell integration for zsh (spec 5.4, ADR-008).
 # Written for Console. Licence: MIT OR Apache-2.0.
 #
-# Local sessions: Console starts zsh with a wrapper ZDOTDIR whose .zshrc shim sources the user's
-# .zshrc and then this file, with the session nonce handed over by the .zshenv shim; markers
-# then go out on the verified channel (OSC 7711). Without a nonce (the file is sourced from
-# ~/.zshrc on a remote host) they go out on the open channel (OSC 133 with aid, OSC 7).
+# Local sessions: Console starts zsh with a wrapper ZDOTDIR whose .zshenv shim says hello and
+# leaves the session nonce in the shell variable __console_nonce, and whose .zshrc shim sources
+# the user's .zshrc and then this file; markers then go out on the verified channel
+# (OSC 7711). Without that variable (the file is sourced from ~/.zshrc on a remote host, or in
+# a shell Console did not start) they go out on the open channel (OSC 133 with aid, OSC 7).
+# This file never reads Console's bootstrap token and never says hello: a shell that merely
+# inherited a token gets nothing from it (ADR-008 Amendment B).
 #
 # Hooks: precmd_functions (first entry), preexec_functions, and the line-init hook of the line
 # editor. PS1 is not touched.
 # Everything it defines starts with __console_.
 
 if [[ ! -o interactive ]]; then
-  # Nothing to report, and the nonce must not reach child processes.
-  unset CONSOLE_NONCE __console_nonce_in
+  # Nothing to report.
   return 0
 fi
 
@@ -125,24 +127,22 @@ __console_line_init() {
   __console_mark I "133;B;aid=$$"
 }
 
-# Takes the nonce (from the environment, or from the variable the .zshenv shim moved it to)
-# and keeps it in a shell variable that is not exported and whose value listings do not show
-# (typeset -H).
-__console_take_nonce() {
+# Looks at the session nonce: the shell variable the .zshenv shim set after its hello, not
+# exported, and with a value that listings do not show (typeset -H). It is never taken from
+# the environment: a variable of that name that is exported came from a parent process and is
+# dropped, so a nested shell cannot speak with an inherited nonce.
+__console_adopt_nonce() {
   emulate -L zsh
-  local n=${CONSOLE_NONCE-}
-  if [[ -z $n ]]; then n=${__console_nonce_in-}; fi
-  unset CONSOLE_NONCE __console_nonce_in
-  typeset -g __console_new_nonce=
-  if [[ -n $n && $n != *[^0-9a-f]* ]]; then
-    typeset -g __console_nonce=$n
-    __console_new_nonce=1
+  if (( ${+__console_nonce} )) && [[ ${(t)__console_nonce} == *export* ]]; then
+    unset __console_nonce
+  fi
+  if [[ -z ${__console_nonce-} || $__console_nonce == *[^0-9a-f]* ]]; then
+    typeset -g __console_nonce=
   fi
   typeset -g +x -H __console_nonce
 }
 
-typeset -g __console_nonce=${__console_nonce-}
-__console_take_nonce
+__console_adopt_nonce
 if [[ -z ${__console_loaded-} ]]; then
   typeset -g __console_loaded=1 __console_running=
   typeset -ga precmd_functions preexec_functions
@@ -153,6 +153,3 @@ if [[ -z ${__console_loaded-} ]]; then
   autoload -Uz add-zle-hook-widget 2>/dev/null
   add-zle-hook-widget line-init __console_line_init 2>/dev/null
 fi
-# Hello: integration is active (verified channel only, once per nonce).
-if [[ -n $__console_new_nonce ]]; then __console_mark "H;zsh;$$;__CONSOLE_INTEGRATION_VERSION__;full"; fi
-unset __console_new_nonce
