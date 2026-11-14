@@ -50,7 +50,7 @@ Status: `todo` → `running` → `review` → `merged` (or `blocked`). One row p
 | M0-09 | crate-implementer | `cargo xtask` hygiene/ci/bootstrap + CI workflow | **merged** | removed | CHANGES_REQUIRED → fixed in round 1; combined gate + hygiene passed on main |
 | M0-10 | ui-implementer | GUI ↔ daemon: toy resource view, reconnect | running | worktree | |
 | M0-11 | test-hardener | Daemon integration harness: GUI-kill survival, job breakaway, reconnect | running | worktree | |
-| M0-13 | crate-implementer | `console-platform::{control, process}`: OS stop requests (console control events, signals), process queries by PID | fix round 2 (small) | worktree-agent-a81072136ff14efd4 | round 1 CHANGES_REQUIRED -> fixed; round 2 APPROVE_WITH_FOLLOWUPS (full suite ran: 330 passed); unix fail-open kill and two signal windows sent back |
+| M0-13 | crate-implementer | `console-platform::{control, process}`: OS stop requests (console control events, signals), process queries by PID | **merged** (4b11a95) | pending removal | round 1 CHANGES_REQUIRED → fixed; round 2 APPROVE_WITH_FOLLOWUPS (full suite ran: 330 passed) → 7 follow-ups fixed (331 tests; unix kill fails closed); gate pending on main; unix code has never run |
 | M1-01 | crate-implementer | `console-blocks`: segmentation state machine + block document (started early; needs only C-0.3) | **merged** (108b340) | removed | round 1 CHANGES_REQUIRED → fixed; round 2 APPROVE_WITH_FOLLOWUPS; gate (90 tests) + both cross checks passed on main |
 | M1-02 | crate-implementer | `console-input`: key/paste/mouse/focus encoder (started early; no dependencies) | **merged** (5b998ea) | removed | APPROVE_WITH_FOLLOWUPS; gate (101 tests) + both cross checks passed on main |
 | M1-03 | crate-implementer | `console-render`: height index, viewport virtualization, follow mode (started early) | **merged** | removed | CHANGES_REQUIRED → fixed in round 1; gate (50 tests) + both cross checks passed on main |
@@ -65,7 +65,7 @@ Status: `todo` → `running` → `review` → `merged` (or `blocked`). One row p
 | M1-11 | ui-implementer | `console-ui::blocks`: command header, status, trust badge, collapse, error block | **merged** (2cbdba6) | removed | round 1 CHANGES_REQUIRED → 9 fixed; round 2 APPROVE_WITH_FOLLOWUPS; gate (243 tests) + hygiene passed on main |
 | M1-12 | crate-implementer | `console-blocks::history`: compact block history with per-client reflow | **merged** (b036875) | removed | APPROVE_WITH_FOLLOWUPS → `seal` implemented in round 1; gate (146 tests) + both cross checks + hygiene passed on main |
 | M1-13 | crate-implementer | `console-blocks::engine`: session engine (scanner + segmentation + VT screens + history → document changes) | review | worktree-agent-a1e7cadbd960469ca | pending (198 tests; one long-lived screen cleaned per region instead of a fresh screen per region: possible spec deviation, under review) |
-| M1-14 | ui-implementer | `console-ui::input`: GPUI keys, text, IME, paste, mouse, focus → `console-input` encoding | fix round 1 | worktree-agent-a16e6efde238aa41b | CHANGES_REQUIRED (narrow): mouse press/release pairing one-sided; backend model for one-source-of-text verified against GPUI source; GPUI gap list confirmed |
+| M1-14 | ui-implementer | `console-ui::input`: GPUI keys, text, IME, paste, mouse, focus → `console-input` encoding | review (round 2) | worktree-agent-a16e6efde238aa41b | round 1 CHANGES_REQUIRED → fixed (mouse claims per button; stale-composition exit; 344 tests with main merged); round 2 pending |
 
 ## Contract log
 
