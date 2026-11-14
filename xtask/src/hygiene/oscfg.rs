@@ -41,6 +41,11 @@ pub(crate) const OS_CFG_ALLOW: &[(&str, Scope)] = &[
     ("benchmarks/", Scope::Full),
     ("crates/console-ui/", Scope::GuiGlue),
     ("apps/console/", Scope::GuiGlue),
+    // Test code only (the product code of these packages stays under the rule): live shell
+    // tests choose shells and process helpers per OS (WP M1-06), and the daemon integration
+    // harness needs job objects on Windows and signals on unix (WP M0-11).
+    ("crates/console-shell/tests/", Scope::Full),
+    ("integration-tests/", Scope::Full),
 ];
 
 /// Configuration predicates that select an operating system or platform family.

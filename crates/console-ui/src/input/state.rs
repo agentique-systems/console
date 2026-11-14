@@ -90,6 +90,12 @@ pub struct InputState {
     focused: bool,
     /// The buttons whose press was given to the application: their drag and release are too.
     claimed: ClaimedButtons,
+    /// Another button went down or up while a button was claimed. Until no claim is left, a
+    /// move that names no button proves nothing on Windows and Linux.
+    buttons_overlapped: bool,
+    /// The buttons pressed while a button was claimed: their release completes a click
+    /// during the claim.
+    pressed_during_claim: ClaimedButtons,
     /// The cell of the last mouse report, for one motion report per cell.
     last_cell: Option<(u16, u16)>,
     wheel: WheelRemainder,
@@ -111,6 +117,8 @@ impl InputState {
             text_buffer: String::new(),
             focused: false,
             claimed: ClaimedButtons::default(),
+            buttons_overlapped: false,
+            pressed_during_claim: ClaimedButtons::default(),
             last_cell: None,
             wheel: WheelRemainder::default(),
         };
@@ -393,7 +401,9 @@ impl InputState {
     /// the last call: one report per change. Losing the focus discards the composition and the
     /// pending dead key, and releases every claimed mouse button: the application is sent the
     /// release (at the cell of its last mouse report, if the mouse mode reports releases)
-    /// before the focus report. Returns true when the state changed.
+    /// before the focus report. xterm sends no such release; here the release would otherwise
+    /// never be sent, because the button goes up where this terminal no longer listens, and
+    /// the application would keep a button pressed. Returns true when the state changed.
     pub fn focus_changed(&mut self, focused: bool, out: &mut Vec<u8>) -> bool {
         if self.focused == focused {
             return false;
@@ -408,6 +418,7 @@ impl InputState {
             for button in self.claimed.iter() {
                 self.release_claimed(button, cell, &modifiers, out);
             }
+            self.forget_overlap_without_claims();
             self.last_cell = None;
             self.wheel.reset();
         }
@@ -425,9 +436,21 @@ impl InputState {
     // A button that is not claimed is the owner's from press to release: nothing of it is
     // reported, also when a mouse mode is set or Shift is released in the middle of the drag.
     //
-    // A claim ends with the button's release; with a pointer move that shows no button held
-    // (a release this window never received); or with the loss of focus, which reports the
-    // release to the application first. A claimed button is never left pressed.
+    // A claim ends with the button's release, or with the loss of focus, which reports the
+    // release to the application first. Two rules end a claim whose release never reached
+    // this window, so that a claimed button is not left pressed:
+    //
+    // 1. A pointer move that names no button releases the claimed buttons the host names in
+    //    moves (`HostOs::names_in_moves`). It applies while the claimed button was the only
+    //    button in play since its press, and on hosts whose moves stay truthful after several
+    //    buttons were held together (`HostOs::tracks_buttons_held_together`: macOS). After
+    //    another button went down or up during the claim, Windows and Linux moves can name no
+    //    button although one is still held; believing them would release it early and give
+    //    its real release to the owner.
+    // 2. A claimed button the host never names in moves (Linux: the side buttons) is released
+    //    when another button is pressed and released during its claim. Nothing else could end
+    //    such a claim, and every move would stay the application's drag. The price: clicking
+    //    another button while really holding a side button ends the side button's claim early.
 
     /// True when a mouse press over the grid is given to the application instead of the owner
     /// (selection, scrollback): a mouse mode is set and Shift is not held (spec §5.7).
@@ -444,6 +467,11 @@ impl InputState {
         at: &PointerAt,
         out: &mut Vec<u8>,
     ) -> Disposition {
+        if !self.claimed.is_empty() {
+            // A second button during a claim, whoever gets it.
+            self.buttons_overlapped = true;
+            self.pressed_during_claim.insert(button_from_gpui(button));
+        }
         if !at.hovered || !self.reports_mouse(&at.modifiers) {
             return Disposition::Unhandled;
         }
@@ -462,22 +490,38 @@ impl InputState {
     /// A mouse button went up. The release of a claimed button is the application's, with the
     /// cell nearest to the pointer; the release of any other button is the owner's and is
     /// never reported.
+    ///
+    /// When this release completes a click that began during a claim, the claimed buttons this
+    /// host never names in move events are released to the application as well (rule 2 above).
+    /// Those bytes can accompany an event that is otherwise the owner's.
     pub fn mouse_up(
         &mut self,
         button: gpui::MouseButton,
         at: &PointerAt,
         out: &mut Vec<u8>,
     ) -> Disposition {
-        if !self.claimed.remove(button_from_gpui(button)) {
-            return Disposition::Unhandled;
-        }
-        if let Some(cell) = at.grid.nearest_cell(at.position) {
+        let button_id = button_from_gpui(button);
+        let cell = at.grid.nearest_cell(at.position);
+        let was_claimed = self.claimed.remove(button_id);
+        let clicked_during_claim = self.pressed_during_claim.remove(button_id);
+        if was_claimed && let Some(cell) = cell {
             let event =
                 mouse_event_from_gpui(MouseEventKind::Release, Some(button), cell, &at.modifiers);
             encode_mouse(&event, &self.modes, out);
             self.last_cell = Some(cell);
         }
-        Disposition::Handled
+        if !self.claimed.is_empty() {
+            // A button went up while a claimed one is held.
+            self.buttons_overlapped = true;
+            if clicked_during_claim {
+                let host = self.host;
+                for unseen in self.claimed.iter().filter(|b| !host.names_in_moves(*b)) {
+                    self.release_claimed(unseen, cell.or(self.last_cell), &at.modifiers, out);
+                }
+            }
+        }
+        self.forget_overlap_without_claims();
+        if was_claimed { Disposition::Handled } else { Disposition::Unhandled }
     }
 
     /// The pointer moved; `pressed_button` is `MouseMoveEvent::pressed_button`.
@@ -486,9 +530,10 @@ impl InputState {
     ///   the first claimed button, followed outside the grid at its nearest cell.
     /// * Another button is held: the owner's drag. Nothing is reported, in any mouse mode.
     /// * No button is held: motion over the grid is the application's when a mouse mode is
-    ///   set and Shift is not held, once per cell. A claimed left, middle, or right button is
-    ///   released first: its release never reached this window. (The side buttons are not
-    ///   named in move events on every backend, so their claim waits for the release.)
+    ///   set and Shift is not held, once per cell.
+    ///
+    /// A move that names no button first releases the claimed buttons whose release was lost,
+    /// where the host's moves can be believed (rule 1 above).
     pub fn mouse_move(
         &mut self,
         pressed_button: Option<gpui::MouseButton>,
@@ -496,12 +541,15 @@ impl InputState {
         out: &mut Vec<u8>,
     ) -> Disposition {
         let mut concluded_a_claim = false;
-        if pressed_button.is_none() {
+        let host = self.host;
+        let believable = host.tracks_buttons_held_together() || !self.buttons_overlapped;
+        if pressed_button.is_none() && believable {
             let cell = at.grid.nearest_cell(at.position).or(self.last_cell);
-            for button in self.claimed.seen_in_moves() {
+            for button in self.claimed.iter().filter(|b| host.names_in_moves(*b)) {
                 self.release_claimed(button, cell, &at.modifiers, out);
                 concluded_a_claim = true;
             }
+            self.forget_overlap_without_claims();
         }
 
         let dragging = !self.claimed.is_empty();
@@ -525,6 +573,14 @@ impl InputState {
             encode_mouse(&event, &self.modes, out);
         }
         Disposition::Handled
+    }
+
+    /// With no claim left, what happened during the last one no longer matters.
+    fn forget_overlap_without_claims(&mut self) {
+        if self.claimed.is_empty() {
+            self.buttons_overlapped = false;
+            self.pressed_during_claim = ClaimedButtons::default();
+        }
     }
 
     /// The wheel turned or a touchpad scrolled. One wheel report per whole line.

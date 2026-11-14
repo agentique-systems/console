@@ -34,6 +34,8 @@ publish = false
 # --- workspace crates -------------------------------------------------------
 console-blocks = { path = "crates/console-blocks" }
 console-client = { path = "crates/console-client" }
+# The daemon as a library: for tests only (the integration harness reads its constants and limits).
+consoled = { path = "apps/consoled" }
 console-domain = { path = "crates/console-domain" }
 console-input = { path = "crates/console-input" }
 console-protocol = { path = "crates/console-protocol" }
@@ -51,6 +53,8 @@ console-wsl = { path = "crates/console-wsl" }
 # hand (ADR-011).
 alacritty_terminal = { version = "=0.26.0", default-features = false }
 anyhow = "1.0"
+# Already in the tree through GPUI; used by console-ui for the connection worker (WP M0-10).
+async-channel = "2.5"
 base64 = "0.23"
 # GPUI is pinned to the upstream Zed release v1.28.1 (ADR-016). Never change the rev in a work
 # package; file a contract change request. Only console-ui and apps/console may depend on it.

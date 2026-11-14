@@ -106,6 +106,11 @@ impl RowCache {
             .sum()
     }
 
+    /// True when the current frame wants rows of `chunk` of `block`.
+    pub(super) fn is_pinned(&self, block: BlockId, chunk: u64) -> bool {
+        self.pinned.contains(&(block, chunk))
+    }
+
     /// Chunks evicted so far.
     pub(super) fn evicted(&self) -> u64 {
         self.evicted

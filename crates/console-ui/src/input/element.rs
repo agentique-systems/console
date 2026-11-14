@@ -72,6 +72,8 @@ struct Shared {
     on_request: Box<RequestFn>,
     /// Focus-in and focus-out listeners of the window the element is painted in.
     focus_subscriptions: RefCell<Option<[Subscription; 2]>>,
+    /// The warning about a focused descendant was logged for this element.
+    warned_about_focused_descendant: Cell<bool>,
 }
 
 impl Shared {
@@ -133,6 +135,23 @@ impl Shared {
         if disposition == Disposition::Handled {
             cx.stop_propagation();
         }
+    }
+
+    /// A key reached the listeners while a descendant has the focus: the owner broke the
+    /// contract of [`TerminalInput::element`]. Logged once per element in every build (no key
+    /// content), and a failed assertion in debug builds.
+    fn report_focused_descendant(&self) {
+        if !self.warned_about_focused_descendant.replace(true) {
+            tracing::warn!(
+                "a descendant of TerminalInput::element has the keyboard focus: typed text and \
+                 input methods do not reach the terminal"
+            );
+        }
+        debug_assert!(
+            false,
+            "a descendant of `TerminalInput::element` has the focus: its child must not be \
+             focusable, or typed text is lost"
+        );
     }
 
     fn key_up(&self, event: &KeyUpEvent, window: &mut Window, cx: &mut App) {
@@ -385,6 +404,7 @@ impl TerminalInput {
                 cursor_cell: Cell::new(None),
                 on_request: Box::new(on_request),
                 focus_subscriptions: RefCell::new(None),
+                warned_about_focused_descendant: Cell::new(false),
             }),
             focus: cx.focus_handle(),
             id: DEFAULT_ID.into(),
@@ -507,7 +527,7 @@ impl TerminalInput {
     /// while this element's own focus handle is focused (`gpui/src/window.rs:5649`). With the
     /// focus on a descendant, key events would still reach the listeners here, but typed text
     /// and input methods would not: every character left to the text path would be lost. Debug
-    /// builds assert it.
+    /// builds assert it; every build logs one warning per element.
     ///
     /// **Every key that no key binding takes is the terminal's.** That includes keys the
     /// platform would otherwise act on, such as Alt+F4, Alt+Space, and F10 on Windows: they
@@ -542,11 +562,9 @@ impl TerminalInput {
             .on_key_down({
                 let (shared, focus) = (Rc::clone(&self.shared), self.focus.clone());
                 move |event, window, cx| {
-                    debug_assert!(
-                        focus.is_focused(window),
-                        "a descendant of `TerminalInput::element` has the focus: its child must \
-                         not be focusable, or typed text is lost"
-                    );
+                    if !focus.is_focused(window) {
+                        shared.report_focused_descendant();
+                    }
                     shared.key_down(event, window, cx);
                 }
             })
