@@ -845,6 +845,12 @@ impl DocumentView {
                     Some(patch) => Op::AltScreen(patch),
                     None => Op::AltScreenOff,
                 },
+                // Contract C-1.3, interim (WP M1-19 applies it in place): refusing the delta
+                // makes the view take a snapshot, whose blocks carry the downgraded trust, so
+                // a block is never left shown as verified.
+                Some(Wire::VerificationLost(_)) => {
+                    return Err(ViewError::Unsupported("verification_lost"));
+                }
                 Some(Wire::ScrollBlockToTop(id)) => {
                     Op::ScrollToTop(wire::block_id("scroll_block_to_top", id)?)
                 }

@@ -17,7 +17,7 @@ fn next_input(shell: &Shell, from: usize) -> Osc {
 
 /// Open-channel `D`, `A`, OSC 9;9 and `B` arrive around each command, all with `aid=cmd`;
 /// no exit code and no command line is claimed; nothing is sent on OSC 7711; the session has
-/// no nonce at all; the console code page is UTF-8 (spec §6.6).
+/// no bootstrap token at all; the console code page is UTF-8 (spec §6.6).
 #[test]
 fn test13_cmd_prompt_markers() {
     let _serial = serial();
@@ -43,7 +43,11 @@ fn test13_cmd_prompt_markers() {
     // A command that fails: cmd still reports a bare `D`.
     shell.type_line("cmd /c exit 7");
     let fifth = next_input(&shell, fourth.end);
-    shell.type_line("set CONSOLE_");
+    // The carets keep the answers out of the echo of the typing.
+    shell.type_line(
+        "(if defined CONSOLE_BOOTSTRAP_TOKEN (echo token-s^et) else (echo token-cl^ean)) & \
+         (if defined CONSOLE_NONCE (echo nonce-s^et) else (echo nonce-cl^ean))",
+    );
     let sixth = next_input(&shell, fifth.end);
     shell.type_line("cd ..");
     let seventh = next_input(&shell, sixth.end);
@@ -78,9 +82,13 @@ fn test13_cmd_prompt_markers() {
         crate::harness::printable(&typed)
     );
     assert!(String::from_utf8_lossy(&between(&third, &fourth)).contains("65001"));
-    // cmd got no nonce: there is no script that could take it out of the environment again.
-    let listing = String::from_utf8_lossy(&between(&fifth, &sixth)).into_owned();
-    assert!(listing.contains("not defined"), "{listing}");
+    // cmd got no bootstrap token (there is no script that could take it out of the
+    // environment again and say hello), and the variable of the design before the rekey is
+    // not there either. The two names are asked for by name: what other `CONSOLE_…`
+    // variables the test runner has is not this test's business.
+    let answer = String::from_utf8_lossy(&between(&fifth, &sixth)).into_owned();
+    assert!(answer.contains("token-clean") && answer.contains("nonce-clean"), "{answer}");
+    assert!(!answer.contains("token-set") && !answer.contains("nonce-set"), "{answer}");
     // No exit code is claimed anywhere (spec §5.4 rule 6), and nothing is "verified".
     assert!(find(&bytes, b"]133;D;0").is_none() && find(&bytes, b"]133;D;7").is_none());
     assert!(find(&bytes, b"]133;C").is_none(), "cmd has no output-start marker");

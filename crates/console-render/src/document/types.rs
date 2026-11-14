@@ -399,6 +399,10 @@ pub enum ViewError {
     /// A required field is absent.
     #[error("field `{0}` is missing")]
     Missing(&'static str),
+    /// The message uses a part of the protocol this view does not implement yet. Refusing it
+    /// makes the view ask for a snapshot, which carries the resulting state.
+    #[error("`{0}` is not supported by this view yet")]
+    Unsupported(&'static str),
     /// A block was opened, or listed in a snapshot, twice.
     #[error("block {0} already exists")]
     DuplicateBlock(BlockId),

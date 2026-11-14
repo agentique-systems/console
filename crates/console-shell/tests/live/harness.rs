@@ -19,8 +19,8 @@ use console_pty::conpty::{
 };
 use console_pty::pin;
 use console_shell::{
-    InjectionPlan, InjectionRequest, IntegrationLevel, MarkerError, Nonce, ShellKind,
-    VerifiedMarker, parse_verified, plan_injection,
+    AuthOutcome, AuthState, BootstrapToken, InjectionPlan, InjectionRequest, IntegrationLevel,
+    SessionAuth, ShellKind, TOKEN_ENV, VerifiedMarker, is_reserved_env, plan_injection,
 };
 use sha2::{Digest, Sha256};
 
@@ -366,24 +366,73 @@ pub struct Seen {
 
 const VERIFIED_PREFIX: &[u8] = b"7711;";
 
-/// Every OSC 7711 in `bytes` with what [`parse_verified`] makes of it.
-pub fn scan_7711(bytes: &[u8], nonce: &Nonce) -> Vec<(Osc, Result<VerifiedMarker, MarkerError>)> {
-    scan_osc(bytes)
+/// What the controller side knows about a session it started: the bootstrap token it put
+/// into the shell's environment and, where the process it started is the shell itself, that
+/// process's id (ADR-008 Amendment B).
+#[derive(Clone)]
+pub struct Auth {
+    pub token: BootstrapToken,
+    /// Set only where the hello can be bound: Windows PowerShell. Git's `bin\bash.exe` and a
+    /// pwsh installed as a .NET tool are launchers, and MSYS2 numbers its processes itself.
+    pub pid: Option<u32>,
+}
+
+impl Auth {
+    /// The controller-side state as it is before the first byte of output.
+    pub fn fresh(&self) -> SessionAuth {
+        let auth = SessionAuth::new(self.token.clone());
+        match self.pid {
+            Some(pid) => auth.expect_pid(pid),
+            None => auth,
+        }
+    }
+}
+
+/// Every OSC 7711 in `bytes`, verified or not.
+pub fn oscs_7711(bytes: &[u8]) -> Vec<Osc> {
+    scan_osc(bytes).into_iter().filter(|osc| osc.payload.starts_with(VERIFIED_PREFIX)).collect()
+}
+
+/// What a controller makes of a session's whole output so far: every OSC 7711 with the
+/// outcome [`SessionAuth::accept`] gave it, in order, and the state afterwards. `bytes` must
+/// be the output from the start of the session: the state machine is run from the beginning.
+pub fn replay(bytes: &[u8], auth: &Auth) -> (Vec<(Osc, AuthOutcome)>, AuthState) {
+    let mut state = auth.fresh();
+    let outcomes = oscs_7711(bytes)
         .into_iter()
-        .filter(|osc| osc.payload.starts_with(VERIFIED_PREFIX))
         .map(|osc| {
-            let parsed = parse_verified(&osc.payload[VERIFIED_PREFIX.len()..], nonce);
-            (osc, parsed)
+            let outcome = state.accept(&osc.payload[VERIFIED_PREFIX.len()..]);
+            (osc, outcome)
+        })
+        .collect();
+    (outcomes, state.state())
+}
+
+/// The markers a controller verifies in a session's whole output so far, in order.
+pub fn verified(bytes: &[u8], auth: &Auth) -> Vec<Seen> {
+    replay(bytes, auth)
+        .0
+        .into_iter()
+        .filter_map(|(osc, outcome)| match outcome {
+            AuthOutcome::Verified(marker) => Some(Seen { start: osc.start, end: osc.end, marker }),
+            AuthOutcome::Rejected(_) | AuthOutcome::Poisoned(_) => None,
         })
         .collect()
 }
 
-/// The markers that verify against `nonce`, in order.
-pub fn verified(bytes: &[u8], nonce: &Nonce) -> Vec<Seen> {
-    scan_7711(bytes, nonce)
-        .into_iter()
-        .filter_map(|(osc, parsed)| {
-            parsed.ok().map(|marker| Seen { start: osc.start, end: osc.end, marker })
+/// The nonces that hellos under `token` announce in `bytes`, in order, with the offset of
+/// each. The harness reads them from the raw stream, as any recorder of the stream could;
+/// `console_shell` itself never hands a nonce out.
+pub fn announced_nonces(bytes: &[u8], token: &BootstrapToken) -> Vec<(usize, String)> {
+    let head = format!("7711;{};H;", token.as_hex());
+    oscs_7711(bytes)
+        .iter()
+        .filter(|osc| osc.payload.starts_with(head.as_bytes()))
+        .filter_map(|osc| {
+            let at = find(&osc.payload, b";n=")? + 3;
+            let value: Vec<u8> =
+                osc.payload[at..].iter().copied().take_while(|&byte| byte != b';').collect();
+            Some((osc.start + 2 + at, String::from_utf8_lossy(&value).into_owned()))
         })
         .collect()
 }
@@ -514,14 +563,19 @@ impl Home {
     /// The environment of a session: this process's, with the user directories redirected
     /// here and everything that would make a shell behave differently from a fresh login
     /// removed.
+    ///
+    /// Like the session host, it passes on no variable that Console reserves (spec §6.6,
+    /// [`is_reserved_env`]): whatever `CONSOLE_…` variables the test runner has (a gate sets
+    /// `CONSOLE_REQUIRE_PINNED_CONPTY`) stay out of the session.
     pub fn env(&self) -> Vec<(OsString, OsString)> {
-        let mut env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+        let mut env: Vec<(OsString, OsString)> = std::env::vars_os()
+            .filter(|(name, _)| !is_reserved_env(&name.to_string_lossy()))
+            .collect();
         for name in [
             // Set by the tool that runs the tests; a user's session does not have it.
             "PSExecutionPolicyPreference",
             // Inherited from the PowerShell that runs cargo: each PowerShell computes its own.
             "PSModulePath",
-            "CONSOLE_NONCE",
             "PROMPT",
             "PROMPT_COMMAND",
             "PS1",
@@ -598,6 +652,16 @@ pub struct Options<'a> {
     pub no_injection: bool,
     /// Do not answer the console host's cursor-position requests.
     pub mute_terminal: bool,
+    /// Also put the bootstrap token into this session variable. It stands for a program that
+    /// was started before the injected script, inherited the token and kept it (a launcher,
+    /// something a system start-up file started): the test can then have a child process
+    /// use the token without ever typing it.
+    pub leak_token_as: Option<&'a str>,
+    /// Start the planned program with this script file as its first argument, followed by
+    /// the plan's arguments, in the planned environment. It stands for something that runs
+    /// before the planned shell with the same environment (a system start-up file's child):
+    /// the script is expected to end by becoming the planned shell (`exec "$BASH" "$@"`).
+    pub run_through: Option<&'a str>,
 }
 
 /// A shell running in a pinned ConPTY session, started from an injection plan.
@@ -606,7 +670,7 @@ pub struct Shell {
     pub session: ConptySession,
     pub input: Arc<Mutex<InputWriter>>,
     pub cap: Capture,
-    pub nonce: Nonce,
+    pub auth: Auth,
     pub home: Home,
     pub plan: InjectionPlan,
     /// Number of verified markers already handed out by [`Shell::until`].
@@ -623,11 +687,14 @@ impl Shell {
         let api = pinned_api()?;
         let program = target.program()?;
         let program_text = program.to_str().expect("UTF-8 program path").to_owned();
-        let nonce = Nonce::generate().expect("random source");
+        let token = BootstrapToken::generate().expect("random source");
 
         let mut env = home.env();
         for (name, value) in options.env {
             set_env(&mut env, name, (*value).as_ref());
+        }
+        if let Some(name) = options.leak_token_as {
+            set_env(&mut env, name, token.as_hex().as_ref());
         }
         let session_env: Vec<(String, String)> = env
             .iter()
@@ -641,12 +708,15 @@ impl Shell {
             program: &program_text,
             args: &args,
             env: &session_env,
-            nonce: &nonce,
+            token: &token,
             integration_dir: &integration_dir,
         });
         if !options.no_injection {
             assert_ne!(plan.level, IntegrationLevel::None, "no plan for {target:?}: {plan:?}");
         }
+        // A plan carries the token exactly when a script will be there to spend it.
+        let carries_token = plan.env.iter().any(|(name, _)| name == TOKEN_ENV);
+        assert_eq!(carries_token, !options.no_injection && target != Target::Cmd, "{plan:?}");
         for (path, bytes) in &plan.files {
             assert!(path.starts_with(&integration_dir), "{} is outside", path.display());
             std::fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
@@ -657,22 +727,28 @@ impl Shell {
         }
 
         let mut cfg = SpawnConfig::new(PathBuf::from(&plan.program));
-        cfg.args = plan.args.iter().map(OsString::from).collect();
+        cfg.args = options
+            .run_through
+            .iter()
+            .map(OsString::from)
+            .chain(plan.args.iter().map(OsString::from))
+            .collect();
         cfg.cwd = Some(home.work());
         cfg.env = Some(env);
         cfg.cols = 120;
         cfg.rows = 30;
         let io =
             ConptySession::spawn(&api, &cfg).unwrap_or_else(|e| panic!("spawn {target:?}: {e}"));
-        Some(Shell::from_parts(target, io, nonce, home, plan, !options.mute_terminal))
+        Some(Shell::from_parts(target, io, token, home, plan, !options.mute_terminal))
     }
 
     /// Wraps a freshly spawned session (what [`ConptySession::spawn`] returns) and starts
-    /// capturing its output.
+    /// capturing its output. The hello is bound to the spawned process where that process is
+    /// the shell itself (see [`Auth::pid`]).
     pub fn from_parts(
         target: Target,
         io: (ConptySession, OutputReader, InputWriter),
-        nonce: Nonce,
+        token: BootstrapToken,
         home: Home,
         plan: InjectionPlan,
         answer_cursor_requests: bool,
@@ -681,7 +757,9 @@ impl Shell {
         let input = Arc::new(Mutex::new(input));
         let terminal = answer_cursor_requests.then(|| Arc::clone(&input));
         let cap = Capture::start(reader, terminal);
-        Shell { target, session, input, cap, nonce, home, plan, cursor: 0, step_limit: None }
+        let pid = (target == Target::WindowsPowerShell).then(|| session.pid());
+        let auth = Auth { token, pid };
+        Shell { target, session, input, cap, auth, home, plan, cursor: 0, step_limit: None }
     }
 
     /// How long a wait may take: `limit`, but no longer than what is left of the test's
@@ -710,7 +788,35 @@ impl Shell {
 
     /// All verified markers so far.
     pub fn markers(&self) -> Vec<Seen> {
-        verified(&self.cap.snapshot(), &self.nonce)
+        verified(&self.cap.snapshot(), &self.auth)
+    }
+
+    /// Where the controller side stands after everything captured so far.
+    pub fn auth_state(&self) -> AuthState {
+        replay(&self.cap.snapshot(), &self.auth).1
+    }
+
+    /// The session nonce, read from the genuine hello in the raw stream (the harness is a
+    /// recorder of the stream; nothing else knows the nonce). Fails unless exactly one hello
+    /// under the token has been seen.
+    pub fn session_nonce(&self) -> String {
+        let nonces = announced_nonces(&self.cap.snapshot(), &self.auth.token);
+        assert_eq!(nonces.len(), 1, "{:?}: expected one hello under the token", self.target);
+        nonces[0].1.clone()
+    }
+
+    /// Waits until the controller side reaches `wanted`.
+    pub fn wait_auth_state(&self, wanted: AuthState) {
+        let auth = self.auth.clone();
+        let timeout = self.left(STEP_TIMEOUT);
+        let reached =
+            self.cap.wait_until(timeout, |bytes| (replay(bytes, &auth).1 == wanted).then_some(()));
+        assert!(
+            reached.is_some(),
+            "{:?}: the session did not become {wanted:?} within {timeout:?}.\nOutput:\n{}",
+            self.target,
+            self.dump()
+        );
     }
 
     /// Waits for the next verified marker (after those already handed out) that satisfies
@@ -722,10 +828,10 @@ impl Shell {
         wanted: impl Fn(&VerifiedMarker) -> bool,
     ) -> Vec<Seen> {
         let cursor = self.cursor;
-        let nonce = self.nonce.clone();
+        let auth = self.auth.clone();
         let timeout = self.left(timeout);
         let run = self.cap.wait_until(timeout, |bytes| {
-            let seen = verified(bytes, &nonce);
+            let seen = verified(bytes, &auth);
             let offset = seen.iter().skip(cursor).position(|seen| wanted(&seen.marker))?;
             Some(seen[cursor..=cursor + offset].to_vec())
         });
@@ -772,10 +878,11 @@ impl Shell {
         })
     }
 
-    /// Ends the session and checks what every live test must guarantee: the nonce appeared
-    /// nowhere outside OSC 7711, and no shell, `OpenConsole.exe` or `conhost.exe` is left.
+    /// Ends the session and checks what every live test must guarantee: neither secret
+    /// appeared anywhere outside OSC 7711, and no shell, `OpenConsole.exe` or `conhost.exe`
+    /// is left.
     pub fn finish(self) {
-        let Shell { target, session, input, cap, nonce, home, .. } = self;
+        let Shell { target, session, input, cap, auth, home, .. } = self;
         let processes = descendants(session.pid());
         drop(input);
         drop(session);
@@ -784,7 +891,7 @@ impl Shell {
             "{target:?}: the output never ended"
         );
         let bytes = cap.snapshot();
-        assert_nonce_confined(&bytes, &nonce);
+        assert_secrets_confined(&bytes, &auth.token);
 
         let deadline = Instant::now() + teardown_left(Duration::from_secs(10));
         loop {
@@ -805,23 +912,58 @@ impl Shell {
     }
 }
 
-/// Fails if the nonce shows up anywhere but right after `ESC ] 7711 ;` (ADR-008 decision 4:
-/// it is never printed outside the verified channel).
-pub fn assert_nonce_confined(bytes: &[u8], nonce: &Nonce) {
-    let hex = nonce.as_hex().as_bytes();
-    let allowed: Vec<usize> = scan_osc(bytes)
-        .iter()
-        .filter(|osc| osc.payload.starts_with(VERIFIED_PREFIX))
-        .map(|osc| osc.start + 2 + VERIFIED_PREFIX.len())
-        .collect();
-    for at in find_all(bytes, hex) {
-        assert!(
-            allowed.contains(&at),
-            "the nonce appears outside OSC 7711 at byte {at}: …{}…",
-            printable(&bytes[at.saturating_sub(80)..(at + hex.len() + 40).min(bytes.len())])
-                .replace(nonce.as_hex(), "<NONCE>")
-        );
+/// Fails if a secret of the session shows up anywhere but in its place inside an OSC 7711
+/// (ADR-008 decision 4: never printed outside the verified channel). The secrets are the
+/// bootstrap token and every nonce that a hello under the token announced. Their places are
+/// the first field of an OSC 7711 and the `n=` argument of a hello under the token.
+pub fn assert_secrets_confined(bytes: &[u8], token: &BootstrapToken) {
+    let announced = announced_nonces(bytes, token);
+    let mut allowed: Vec<usize> =
+        oscs_7711(bytes).iter().map(|osc| osc.start + 2 + VERIFIED_PREFIX.len()).collect();
+    allowed.extend(announced.iter().map(|(at, _)| *at));
+    let mut secrets = vec![("the bootstrap token", token.as_hex().to_owned())];
+    secrets.extend(announced.into_iter().map(|(_, nonce)| ("a session nonce", nonce)));
+    for (what, secret) in secrets {
+        if secret.is_empty() {
+            continue;
+        }
+        for at in find_all(bytes, secret.as_bytes()) {
+            assert!(
+                allowed.contains(&at),
+                "{what} appears outside OSC 7711 at byte {at}: …{}…",
+                printable(&bytes[at.saturating_sub(80)..(at + secret.len() + 40).min(bytes.len())])
+                    .replace(&secret, "<SECRET>")
+            );
+        }
     }
+}
+
+/// The command lines of the processes with these ids, as the system reports them now (a
+/// process that has exited, or whose command line is not readable, gives none).
+pub fn command_lines(pids: &[u32]) -> Vec<String> {
+    if pids.is_empty() {
+        return Vec::new();
+    }
+    let filter: Vec<String> = pids.iter().map(|pid| format!("ProcessId={pid}")).collect();
+    let list = format!(
+        "Get-CimInstance Win32_Process -Filter '{}' | ForEach-Object {{ $_.CommandLine }}",
+        filter.join(" OR ")
+    );
+    let powershell = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or("C:\\Windows".into()))
+        .join("System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+    let output = Command::new(powershell)
+        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &list])
+        .env_remove("PSModulePath")
+        .stdin(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .expect("list the command lines");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| line.trim().to_owned())
+        .filter(|line| !line.is_empty())
+        .collect()
 }
 
 // ---------------------------------------------------------------------------------------
