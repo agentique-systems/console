@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use console_blocks::engine::{
     CommandText, Desync, EngineConfig, EngineDiagnostic, EngineEvent, EventKind, FEED_SLICE,
-    MarkerVerifier, SessionEngine, Verification, VerifiedEvent, VerifiedMarker,
+    MarkerVerifier, SessionEngine, Verification, VerificationLoss, VerifiedEvent, VerifiedMarker,
 };
 use console_blocks::{
     BlockEntry, BlockHistory, CommandRecord, IgnoreReason, MarkerKind, MarkerTag, RowStore,
@@ -46,10 +46,11 @@ fn sequential_ids() -> impl FnMut() -> BlockId + Send + 'static {
 
 /// A scripted stand-in for the verifier of `console-shell`: `<nonce>[@aid];<verb>[;arg…]`
 /// with plain-text arguments. The verb `!` stands for whatever makes the real verifier give
-/// up on the session (a second hello with the bootstrap token).
+/// up on the session: an invalid hello without an aid, a conflicting one with the aid 1,
+/// a revoked authenticator with any other aid.
 fn fake_verifier(payload: &str) -> Verification {
     match parse_fake(payload) {
-        Some(FakePayload::Poison) => Verification::Poisoned,
+        Some(FakePayload::Poison(reason)) => Verification::Poisoned(reason),
         Some(FakePayload::Marker(marker)) => Verification::Verified(marker),
         None => Verification::Rejected,
     }
@@ -57,7 +58,7 @@ fn fake_verifier(payload: &str) -> Verification {
 
 enum FakePayload {
     Marker(VerifiedMarker),
-    Poison,
+    Poison(VerificationLoss),
 }
 
 fn parse_fake(payload: &str) -> Option<FakePayload> {
@@ -73,7 +74,13 @@ fn parse_fake(payload: &str) -> Option<FakePayload> {
     let verb = fields.next()?;
     let arg = fields.next();
     let event = match verb {
-        "!" => return Some(FakePayload::Poison),
+        "!" => {
+            return Some(FakePayload::Poison(match aid.as_deref() {
+                None => VerificationLoss::InvalidHello,
+                Some("1") => VerificationLoss::ConflictingHello,
+                Some(_) => VerificationLoss::Revoked,
+            }));
+        }
         "H" => VerifiedEvent::Hello { shell: arg?.to_owned(), version: fields.next()?.to_owned() },
         "P" => VerifiedEvent::PromptStart,
         "I" => VerifiedEvent::InputStart { prompt_level: false },
@@ -1410,62 +1417,294 @@ fn only_the_nonce_channel_yields_verified_blocks() {
     assert_eq!((exit.value, exit.trust), (ExitInfo::Code(5), Trust::Verified));
 }
 
+/// `entry` with every trust label withdrawn, and nothing else changed.
+fn unverified(entry: &BlockEntry) -> BlockEntry {
+    let mut entry = entry.clone();
+    entry.envelope.trust = Trust::Unverified;
+    if let Some(command) = &mut entry.command {
+        if let Some(text) = &mut command.command {
+            text.trust = Trust::Unverified;
+        }
+        if let Some(cwd) = &mut command.cwd {
+            cwd.trust = Trust::Unverified;
+        }
+        if let Some(exit) = &mut command.exit {
+            exit.trust = Trust::Unverified;
+        }
+    }
+    entry
+}
+
+/// Whether any label of `entry` says `Verified`.
+fn any_verified(entry: &BlockEntry) -> bool {
+    unverified(entry) != *entry
+}
+
+fn opened_verified(events: &[EngineEvent]) -> bool {
+    events
+        .iter()
+        .any(|event| matches!(event.kind, EventKind::BlockOpened { trust: Trust::Verified, .. }))
+}
+
 #[test]
-fn a_poisoned_verifier_ends_verification_for_the_rest_of_the_session() {
-    // ADR-008 Amendment B: the verifier gives up on its sixth payload (a second hello).
+fn a_poisoned_verifier_withdraws_verification_from_the_whole_session() {
+    // ADR-008 Amendment B and the ADR-021 amendment: the verifier gives up on its tenth
+    // payload (a second hello), with two closed verified commands and one running.
     let mut calls = 0;
     let verifier = move |payload: &str| {
         calls += 1;
-        if calls == 6 { Verification::Poisoned } else { fake_verifier(payload) }
+        if calls == 10 {
+            Verification::Poisoned(VerificationLoss::ConflictingHello)
+        } else {
+            fake_verifier(payload)
+        }
     };
     let mut rig = Rig::with_verifier(config(40, 6), Box::new(verifier));
+    rig.feed(v("W;/home/me"));
     rig.feed([v("P"), "$ ".into(), v("X;ls"), "a\r\n".into(), v("E;0")].concat());
+    rig.feed(
+        [
+            v("P"),
+            "$ ".into(),
+            v("X;false"),
+            "b
+"
+            .into(),
+            v("E;1"),
+        ]
+        .concat(),
+    );
     rig.feed([v("P"), "$ ".into(), v("X;sleep 9"), "partial".into()].concat());
-    assert_eq!(rig.kinds(), [Prompt, Command, TerminalOutput, Prompt, Command, TerminalOutput]);
-    let before: Vec<BlockEntry> = rig.engine.document().blocks().take(4).cloned().collect();
-    let rows_before: Vec<Vec<Row>> = (1..=4).map(|n| rig.all_rows(id(n))).collect();
+    let command = [Prompt, Command, TerminalOutput];
+    assert_eq!(rig.kinds(), [command, command, command].concat());
+    let before: Vec<BlockEntry> = rig.engine.document().blocks().cloned().collect();
+    assert!(before.iter().all(|entry| entry.envelope.trust == Trust::Verified));
+    let ids: Vec<BlockId> = before.iter().map(|entry| entry.envelope.id).collect();
+    let rows_before: Vec<Vec<Row>> = ids.iter().map(|block| rig.all_rows(*block)).collect();
+    let first = before[1].command.clone().expect("command metadata");
+    assert_eq!(
+        first.command.map(|text| (text.value, text.trust)),
+        Some(("ls".into(), Trust::Verified))
+    );
+    assert_eq!(
+        first.cwd.map(|cwd| (cwd.value, cwd.trust)),
+        Some(("/home/me".into(), Trust::Verified))
+    );
+    assert_eq!(
+        first.exit.map(|exit| (exit.value, exit.trust)),
+        Some((ExitInfo::Code(0), Trust::Verified))
+    );
+    assert_eq!(rig.engine.cwd().map(|cwd| cwd.trust), Some(Trust::Verified));
+    let revision = rig.engine.revision();
     rig.take();
 
     rig.feed(v("H;sh;1"));
     assert_eq!(
         rig.take_structural(),
         [
-            EventKind::VerificationLost,
-            EventKind::BlockClosed { id: id(6), lifecycle: BlockLifecycle::Interrupted },
-            EventKind::BlockMetaChanged { id: id(5) },
-            EventKind::BlockClosed { id: id(5), lifecycle: BlockLifecycle::Interrupted },
+            EventKind::VerificationLost { reason: VerificationLoss::ConflictingHello },
+            EventKind::BlockClosed { id: id(9), lifecycle: BlockLifecycle::Interrupted },
+            EventKind::BlockMetaChanged { id: id(8) },
+            EventKind::BlockClosed { id: id(8), lifecycle: BlockLifecycle::Interrupted },
+            EventKind::CwdChanged,
         ],
-        "the open command ends as it does when its shell is gone"
+        "one event with the reason; the running command ends as when its shell is gone"
     );
-    assert_eq!(rig.texts(id(6)), ["partial"]);
-    let exit = rig.entry(id(5)).command.clone().and_then(|c| c.exit).expect("an end");
-    assert_eq!((exit.value, exit.trust), (ExitInfo::Unknown, Trust::Unverified));
-    assert_eq!(rig.entry(id(5)).envelope.trust, Trust::Verified, "what was verified stays so");
+    assert!(rig.engine.revision() > revision);
+    assert_eq!(rig.engine.cwd(), None, "the shell that reported it is no longer followed");
     assert_eq!(rig.engine.segmentation().phase, SegPhase::NotIntegrated);
+
+    // Every label is gone: on blocks closed long ago, on the ones that were open, on every
+    // field. Nothing else changed in what was closed: content, command text, exit codes.
+    let after: Vec<BlockEntry> = rig.engine.document().blocks().cloned().collect();
+    assert!(!after.iter().any(any_verified));
+    let closed_before: Vec<BlockEntry> = before[..7].iter().map(unverified).collect();
+    assert_eq!(after[..7], closed_before);
+    let rows_after: Vec<Vec<Row>> = ids.iter().map(|block| rig.all_rows(*block)).collect();
+    assert_eq!(rows_after, rows_before);
+    let second = after[4].command.clone().expect("command metadata");
+    assert_eq!(second.command.map(|text| text.value), Some("false".to_owned()));
+    assert_eq!(second.exit.map(|exit| exit.value), Some(ExitInfo::Code(1)));
+    let running = after[7].command.clone().expect("command metadata");
+    assert_eq!(running.command.map(|text| text.value), Some("sleep 9".to_owned()));
+    assert_eq!(running.exit.map(|exit| exit.value), Some(ExitInfo::Unknown));
+    assert_eq!(rig.texts(id(9)), ["partial"]);
 
     // Later payloads are rejected, even ones that would verify: nothing is opened by them,
     // and the session goes on without integration.
     rig.feed([v("P"), "$ ".into(), v("X;rm -rf"), "out\r\n".into(), v("E;0"), v("!")].concat());
     let rejected = EventKind::Diagnostic(EngineDiagnostic::PrivateMarkerRejected);
+    assert!(!opened_verified(&rig.events));
     let events = rig.take_structural();
     assert_eq!(events.iter().filter(|kind| **kind == rejected).count(), 4);
-    assert!(!events.contains(&EventKind::VerificationLost), "reported once");
-    assert_eq!(rig.kinds()[6..], [GenericOutput]);
-    assert_eq!(rig.entry(id(7)).envelope.trust, Trust::Unverified);
-    assert_eq!(rig.texts(id(7)), ["$ out", ""]);
+    assert!(
+        !events.iter().any(|kind| matches!(kind, EventKind::VerificationLost { .. })),
+        "reported once"
+    );
+    assert_eq!(rig.kinds()[9..], [GenericOutput]);
+    assert_eq!(rig.texts(id(10)), ["$ out", ""]);
 
     // Open-channel markers still form contexts, unverified as always.
     rig.feed([o("A"), "% ".into(), o("C"), "x\r\n".into(), o("D;0")].concat());
-    assert_eq!(rig.kinds()[7..], [Prompt, Command, TerminalOutput]);
-    assert!(
-        rig.engine.document().blocks().skip(6).all(|e| e.envelope.trust == Trust::Unverified),
-        "no verified block after the verifier gave up"
+    assert_eq!(rig.kinds()[10..], [Prompt, Command, TerminalOutput]);
+    // And so does the full sequence of a shell that reports on the open channel only.
+    let report =
+        [o("A"), "% ".into(), o("B"), "ls".into(), o("C"), "y\r\n".into(), o("D;2")].concat();
+    rig.feed(report);
+    assert_eq!(rig.kinds()[13..], [Prompt, Command, TerminalOutput]);
+    assert!(!rig.engine.document().blocks().any(any_verified), "nothing is verified any more");
+    assert!(!opened_verified(&rig.events), "and nothing is reported as verified");
+}
+
+#[test]
+fn after_an_invalid_hello_the_open_channel_still_forms_unverified_contexts() {
+    // A shell whose script could not make a nonce spends the token on a hello without one
+    // and reports on the open channel from then on (ADR-008 Amendment B).
+    let verifier = |_: &str| Verification::Poisoned(VerificationLoss::InvalidHello);
+    let mut rig = Rig::with_verifier(config(40, 6), Box::new(verifier));
+    rig.feed(v("H;sh;1"));
+    assert_eq!(
+        rig.take(),
+        [EventKind::VerificationLost { reason: VerificationLoss::InvalidHello }]
     );
-    // Blocks closed before are unchanged.
-    let after: Vec<BlockEntry> = rig.engine.document().blocks().take(4).cloned().collect();
-    assert_eq!(after, before);
-    let rows_after: Vec<Vec<Row>> = (1..=4).map(|n| rig.all_rows(id(n))).collect();
-    assert_eq!(rows_after, rows_before);
+    rig.feed("\x1b]7;file://host/home/me\x1b\\");
+    let stream = [
+        o("A"),
+        "% ".into(),
+        o("B"),
+        "make".into(),
+        o("C"),
+        "\r\nbuilt\r\n".into(),
+        o("D;2"),
+        o("A"),
+        "% ".into(),
+    ]
+    .concat();
+    rig.feed(stream);
+    assert_eq!(rig.kinds(), [Prompt, Command, TerminalOutput, Prompt]);
+    assert_eq!(rig.texts(id(1)), ["% make"]);
+    assert_eq!(rig.texts(id(3)), ["", "built"]);
+    assert_eq!(rig.entry(id(2)).envelope.lifecycle, BlockLifecycle::Finished);
+    let command = rig.entry(id(2)).command.clone().expect("command metadata");
+    let exit = command.exit.expect("an end");
+    assert_eq!((exit.value, exit.trust), (ExitInfo::Code(2), Trust::Unverified));
+    let cwd = rig.engine.cwd().expect("a cwd");
+    assert_eq!((cwd.value, cwd.trust), ("/home/me", Trust::Unverified));
+    assert_eq!(rig.engine.segmentation().phase, SegPhase::PromptStart);
+    assert!(!rig.engine.document().blocks().any(any_verified));
+    assert!(!opened_verified(&rig.events));
+    assert_eq!(desyncs(&rig.events), []);
+    let events = rig.take_structural();
+    assert!(!events.iter().any(|kind| matches!(kind, EventKind::VerificationLost { .. })));
+}
+
+#[test]
+fn a_revoked_verifier_ends_verification_and_keeps_the_labels_given_so_far() {
+    // The session host withdrew the authenticator (the shell exited): what was verified
+    // until then stays labelled; nothing is verified from then on.
+    let mut calls = 0;
+    let verifier = move |payload: &str| {
+        calls += 1;
+        if calls == 7 {
+            Verification::Poisoned(VerificationLoss::Revoked)
+        } else {
+            fake_verifier(payload)
+        }
+    };
+    let mut rig = Rig::with_verifier(config(40, 6), Box::new(verifier));
+    rig.feed(v("W;/home/me"));
+    rig.feed([v("P"), "$ ".into(), v("X;ls"), "a\r\n".into(), v("E;0")].concat());
+    rig.feed([v("P"), "$ ".into(), v("X;sleep 9"), "partial".into()].concat());
+    let command = [Prompt, Command, TerminalOutput];
+    assert_eq!(rig.kinds(), [command, command].concat());
+    let before: Vec<BlockEntry> = rig.engine.document().blocks().cloned().collect();
+    assert!(before.iter().all(|entry| entry.envelope.trust == Trust::Verified));
+    rig.take();
+
+    rig.feed(v("E;0"));
+    assert_eq!(
+        rig.take_structural(),
+        [
+            EventKind::VerificationLost { reason: VerificationLoss::Revoked },
+            EventKind::BlockClosed { id: id(6), lifecycle: BlockLifecycle::Interrupted },
+            EventKind::BlockMetaChanged { id: id(5) },
+            EventKind::BlockClosed { id: id(5), lifecycle: BlockLifecycle::Interrupted },
+            EventKind::CwdChanged,
+        ],
+        "the payload that met the revoked verifier ends nothing by itself"
+    );
+    let after: Vec<BlockEntry> = rig.engine.document().blocks().cloned().collect();
+    assert_eq!(after[..4], before[..4], "closed blocks are untouched, labels included");
+    assert!(after.iter().all(|entry| entry.envelope.trust == Trust::Verified));
+    let first = after[1].command.clone().expect("command metadata");
+    assert_eq!(
+        first.exit.map(|exit| (exit.value, exit.trust)),
+        Some((ExitInfo::Code(0), Trust::Verified))
+    );
+    let running = after[4].command.clone().expect("command metadata");
+    assert_eq!(running.command.map(|text| text.trust), Some(Trust::Verified));
+    assert_eq!(
+        running.exit.map(|exit| (exit.value, exit.trust)),
+        Some((ExitInfo::Unknown, Trust::Unverified)),
+        "nobody verified how it ended"
+    );
+
+    // No further verification: payloads that would verify are rejected.
+    rig.feed([v("P"), "$ ".into(), v("X;id"), "out\r\n".into(), v("E;0")].concat());
+    let rejected = EventKind::Diagnostic(EngineDiagnostic::PrivateMarkerRejected);
+    let events = rig.take_structural();
+    assert_eq!(events.iter().filter(|kind| **kind == rejected).count(), 3);
+    assert!(!events.iter().any(|kind| matches!(kind, EventKind::VerificationLost { .. })));
+    assert_eq!(rig.kinds()[6..], [GenericOutput]);
+    assert_eq!(rig.entry(id(7)).envelope.trust, Trust::Unverified);
+}
+
+#[test]
+fn a_revoked_verifier_during_the_alt_screen_keeps_the_working_directory_label() {
+    let mut calls = 0;
+    let verifier = move |payload: &str| {
+        calls += 1;
+        if calls == 4 {
+            Verification::Poisoned(VerificationLoss::Revoked)
+        } else {
+            fake_verifier(payload)
+        }
+    };
+    let mut rig = Rig::with_verifier(config(40, 6), Box::new(verifier));
+    rig.feed([v("P"), v("W;/w"), "$ ".into(), v("X;vi"), "\x1b[?1049hTUI".into()].concat());
+    rig.take();
+    rig.feed(v("E;0"));
+    assert_eq!(
+        rig.take_structural(),
+        [EventKind::VerificationLost { reason: VerificationLoss::Revoked }]
+    );
+    assert_eq!(rig.engine.cwd().map(|cwd| (cwd.value, cwd.trust)), Some(("/w", Trust::Verified)));
+    assert!(rig.engine.document().blocks().all(|entry| entry.envelope.trust == Trust::Verified));
+    rig.feed("\x1b[?1049l");
+    assert_eq!(rig.engine.cwd(), None);
+    assert_eq!(rig.entry(id(2)).envelope.lifecycle, BlockLifecycle::Interrupted);
+    assert_eq!(rig.entry(id(2)).envelope.trust, Trust::Verified);
+}
+
+#[test]
+fn a_character_cut_off_by_the_marker_that_loses_verification_opens_nothing_verified() {
+    // The verifier gives up while the stream is inside a character. A marker cuts a
+    // character off (the scanner puts a CAN in its place), so the shell contexts end right
+    // there, and what follows goes to an unverified block of a session without integration.
+    let mut rig = Rig::new(40, 6);
+    rig.feed([v("P"), "$ ".into(), v("X;ls"), "a\r\n".into(), v("E;0")].concat());
+    rig.feed(b"\xe2\x82");
+    rig.feed(v("!"));
+    assert_eq!(rig.engine.segmentation().phase, SegPhase::NotIntegrated);
+    rig.take();
+    rig.feed(b"\xacs");
+    assert!(!opened_verified(&rig.events));
+    assert!(!rig.engine.document().blocks().any(any_verified));
+    let last = rig.engine.document().blocks().last().expect("a block");
+    assert_eq!(last.envelope.kind, GenericOutput);
+    let last = last.envelope.id;
+    assert_eq!(rig.texts(last), ["\u{fffd}s"], "the rest of the character is no character");
+    assert_eq!(desyncs(&rig.events), []);
 }
 
 #[test]
@@ -1474,8 +1713,15 @@ fn verification_lost_during_the_alt_screen_ends_the_contexts_when_it_is_left() {
     rig.feed([v("P"), "$ ".into(), v("X;vi"), "\x1b[?1049hTUI".into()].concat());
     rig.take();
     rig.feed(v("!"));
-    assert_eq!(rig.take_structural(), [EventKind::VerificationLost]);
+    assert_eq!(
+        rig.take_structural(),
+        [EventKind::VerificationLost { reason: VerificationLoss::InvalidHello }]
+    );
     assert!(rig.engine.alt_screen_rows().is_some(), "the program keeps its screen");
+    assert!(
+        !rig.engine.document().blocks().any(any_verified),
+        "the labels are gone at once, also those of the command that is still running"
+    );
     rig.feed(v("E;0"));
     assert_eq!(rig.entry(id(2)).envelope.lifecycle, BlockLifecycle::Active, "rejected");
     rig.take();
@@ -1492,6 +1738,27 @@ fn verification_lost_during_the_alt_screen_ends_the_contexts_when_it_is_left() {
     rig.feed("after");
     assert_eq!(rig.kinds(), [Prompt, Command, TerminalOutput, GenericOutput]);
     assert_eq!(desyncs(&rig.events), []);
+}
+
+#[test]
+fn verification_lost_during_the_alt_screen_withdraws_the_working_directory_label_at_once() {
+    let mut rig = Rig::new(40, 6);
+    rig.feed([v("P"), v("W;/w"), "$ ".into(), v("X;vi"), "\x1b[?1049hTUI".into()].concat());
+    assert_eq!(rig.engine.cwd().map(|cwd| (cwd.value, cwd.trust)), Some(("/w", Trust::Verified)));
+    rig.take();
+    rig.feed(v("!"));
+    assert_eq!(
+        rig.take_structural(),
+        [EventKind::VerificationLost { reason: VerificationLoss::InvalidHello }],
+        "the event says that every label is gone; the directory itself did not change"
+    );
+    assert_eq!(rig.engine.cwd().map(|cwd| (cwd.value, cwd.trust)), Some(("/w", Trust::Unverified)));
+    rig.feed("more");
+    assert_eq!(rig.take_structural(), []);
+    rig.feed("\x1b[?1049l");
+    assert_eq!(rig.take_structural().last(), Some(&EventKind::CwdChanged));
+    assert_eq!(rig.engine.cwd(), None);
+    assert!(!rig.engine.document().blocks().any(any_verified));
 }
 
 // ---- 14. query replies -------------------------------------------------------------------
@@ -2716,7 +2983,10 @@ proptest! {
     #![proptest_config(ProptestConfig { cases: 3000, ..ProptestConfig::default() })]
 
     /// (d) Every event names a block that is in the document, revisions only grow, row
-    /// hints match what can be read, and a closed block never changes again (spec §5.3).
+    /// hints match what can be read, and a closed block never changes again (spec §5.3):
+    /// not its content, not its lifecycle, not its metadata. Its trust labels can be
+    /// withdrawn, once, by `VerificationLost` and by nothing else (ADR-021, amendment);
+    /// from then on nothing is labelled verified.
     #[test]
     fn events_match_the_document_and_closed_blocks_never_change(
         stream in any_stream(40),
@@ -2726,6 +2996,8 @@ proptest! {
         let mut rig = Rig::new(20, 6);
         let mut closed_blocks: Vec<(BlockId, BlockEntry, Vec<Row>)> = Vec::new();
         let mut revision = 0;
+        // Verification ended; and it ended for a reason that withdrew the labels.
+        let (mut ended, mut lost) = (false, false);
         let mut cuts: Vec<usize> = cuts.iter().map(|cut| cut % (stream.len() + 1)).collect();
         cuts.push(stream.len());
         cuts.sort_unstable();
@@ -2758,11 +3030,30 @@ proptest! {
                     prop_assert!(rig.engine.document().get(block).is_some(), "{:?}", event);
                 }
                 match &event.kind {
+                    EventKind::VerificationLost { reason } => {
+                        prop_assert!(!ended, "verification is lost once");
+                        ended = true;
+                        // Only the hello reasons withdraw what was labelled before.
+                        if reason.withdraws_labels() {
+                            lost = true;
+                            for (_, entry, _) in &mut closed_blocks {
+                                *entry = unverified(entry);
+                            }
+                        }
+                    }
                     EventKind::BlockOpened { id, kind, parent, trust } => {
+                        prop_assert!(!ended || *trust == Trust::Unverified, "{:?}", event);
+                        // The document is read after the call: a label reported here may
+                        // have been withdrawn later in the same call.
+                        let lost_since = events[index..].iter().any(|later| {
+                            matches!(later.kind, EventKind::VerificationLost { reason }
+                                if reason.withdraws_labels())
+                        });
+                        let label = if lost_since { Trust::Unverified } else { *trust };
                         let envelope = &rig.entry(*id).envelope;
                         prop_assert_eq!(
                             (envelope.kind, envelope.parent, envelope.trust),
-                            (*kind, *parent, *trust)
+                            (*kind, *parent, label)
                         );
                         prop_assert!(!closed_blocks.iter().any(|(closed, ..)| closed == id));
                     }
@@ -2788,6 +3079,10 @@ proptest! {
                 }
             }
             prop_assert_eq!(rig.engine.revision(), revision);
+            if lost {
+                prop_assert!(!rig.engine.document().blocks().any(any_verified));
+                prop_assert_ne!(rig.engine.cwd().map(|cwd| cwd.trust), Some(Trust::Verified));
+            }
             for (block, entry, rows) in &closed_blocks {
                 prop_assert_eq!(rig.entry(*block), entry, "a closed block's entry changed");
                 prop_assert_eq!(&rig.all_rows(*block), rows, "a closed block's rows changed");

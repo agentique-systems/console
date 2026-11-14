@@ -142,21 +142,31 @@
 //! If the stream stopped inside an escape sequence or a UTF-8 character, the split waits
 //! for its last byte, so that no character is torn between two blocks.
 //!
-//! # Verification lost (ADR-008 Amendment B)
+//! # Verification lost (ADR-008 Amendment B, ADR-021 amendment)
 //!
 //! Every OSC 7711 payload goes to the [`MarkerVerifier`], which answers
 //! [`Verification::Verified`], `Rejected` (ignored with one diagnostic that carries nothing
-//! of the payload), or `Poisoned`. On `Poisoned` the engine
+//! of the payload), or `Poisoned` with a [`VerificationLoss`]. On `Poisoned` the engine
 //!
-//! * emits [`EventKind::VerificationLost`], once;
+//! * for the reasons `ConflictingHello` and `InvalidHello`
+//!   ([`VerificationLoss::withdraws_labels`]) **withdraws the label from the whole document
+//!   at once** ([`Document::revoke_verification`], O(blocks), once per session): every
+//!   block that was `Verified` is `Unverified` from this revision on, closed blocks and
+//!   the open ones included, and so is every command line, working directory, and exit
+//!   code. Content, text, exit codes, lifecycles, and the blocks' own revisions stay as
+//!   they are. Nothing the engine reports or holds afterwards is labelled `Verified`.
+//!   For the reason `Revoked` the labels given so far stay: the session was trusted until
+//!   verification ended;
+//! * emits [`EventKind::VerificationLost`] with the reason, once: the first reason is the
+//!   only one;
 //! * never asks the verifier again: every later OSC 7711 is rejected;
 //! * ends every shell context the way it ends when its shell is gone: a running command
 //!   and its output close `Interrupted` with exit unknown, a prompt closes `Finished`.
-//!   Blocks that were closed before keep their trust label and content (ADR-021 §1: a
-//!   verified block is never relabelled). Open-channel contexts end too, since they sit
-//!   above the verified shell; while the alt screen is shown this waits until it is left;
+//!   Open-channel contexts end too, since they sit above the verified shell. This step,
+//!   and only this one, waits while the alt screen is shown, until it is left;
 //! * goes on as a session without integration: output goes to `GenericOutput` blocks until
-//!   OSC 133 markers start an unverified context.
+//!   OSC 133 markers start an unverified context (a shell that could not make a nonce
+//!   announces itself with an invalid hello and reports this way from then on).
 //!
 //! # Clear (spec §5.5 item 4, ADR-021 §3)
 //!
@@ -327,7 +337,8 @@ use crate::segmenter::Segmenter;
 use inner::{Cx, Inner};
 
 pub use marker::{
-    CommandText, MarkerVerifier, RejectAll, Verification, VerifiedEvent, VerifiedMarker,
+    CommandText, MarkerVerifier, RejectAll, Verification, VerificationLoss, VerifiedEvent,
+    VerifiedMarker,
 };
 pub use watch::MAX_TITLE_BYTES;
 
@@ -495,9 +506,17 @@ pub enum EventKind {
         /// Percentage, at most 100.
         percent: Option<u8>,
     },
-    /// The verifier reported that the session can no longer be trusted (ADR-008 Amendment B).
-    /// Emitted once; see "Verification lost" in the module documentation.
-    VerificationLost,
+    /// The verifier gave up on the session (ADR-008 Amendment B): nothing more is verified.
+    /// If the reason [withdraws labels](VerificationLoss::withdraws_labels), every block of
+    /// the document, closed ones included, every command field, and the working directory
+    /// have lost their `Verified` label with this event (ADR-021, amendment); block
+    /// revisions do not change with it, so drop cached labels on this event. With the
+    /// reason `Revoked` every label stays as it is. Emitted once; see "Verification lost"
+    /// in the module documentation.
+    VerificationLost {
+        /// Why, as the verifier said.
+        reason: VerificationLoss,
+    },
     /// Console's shell integration announced itself on the verified channel (ADR-008 `H`).
     ShellHello {
         /// Shell name.
@@ -773,9 +792,10 @@ impl<V: VtScreen, S: RowStore + Default> SessionEngine<V, S> {
     }
 
     /// The innermost shell's working directory as it reported it (OSC 7, OSC 9;9, or the
-    /// verified channel), with its trust label.
+    /// verified channel), with its trust label, which is `Unverified` once verification is
+    /// lost.
     pub fn cwd(&self) -> Option<Labeled<&str>> {
-        self.inner.segmenter().cwd()
+        self.inner.cwd()
     }
 
     /// The segmentation state (spec §5.4).

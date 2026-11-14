@@ -13,13 +13,32 @@ use console_terminal::{CursorState, Marker, MarkerSource, Modes, Row, VtScreen};
 use super::marker::{self, MarkerVerifier, Osc9, Verification};
 use super::watch::{Scan, Special, Stop, StopAt, Watcher};
 use super::{Desync, EngineConfig, EngineDiagnostic, EngineError, EngineEvent, EventKind};
-use crate::action::SegAction;
+use crate::action::{Labeled, SegAction};
 use crate::document::{BlockEntry, Document};
 use crate::input::{SegInput, ShellMarker};
 use crate::rows::RowStore;
 use crate::segmenter::Segmenter;
 
 const CAN: u8 = 0x18;
+
+/// `action` without a `Verified` label.
+fn unverified(action: &SegAction) -> SegAction {
+    let mut action = action.clone();
+    if let SegAction::OpenBlock { trust, .. } | SegAction::SetCommandMeta { trust, .. } =
+        &mut action
+    {
+        *trust = Trust::Unverified;
+    }
+    action
+}
+
+/// `cwd` without a `Verified` label if the labels are withdrawn.
+fn withdrawn(cwd: Option<Labeled<&str>>, lost: bool) -> Option<Labeled<&str>> {
+    cwd.map(|cwd| Labeled {
+        value: cwd.value,
+        trust: if lost { Trust::Unverified } else { cwd.trust },
+    })
+}
 
 /// Makes the primary grid blank with the cursor at the top left and leaves every mode, the
 /// pen, and the character sets as they are. See "What a region boundary resets" in the
@@ -85,6 +104,8 @@ pub(crate) struct Inner<V, S> {
     /// The verifier gave up on the session: nothing is verified any more (ADR-008
     /// Amendment B).
     poisoned: bool,
+    /// It gave up for a reason that withdrew the labels given before (ADR-021, amendment).
+    labels_withdrawn: bool,
     /// The shell contexts still have to end for that, once the alt screen is left.
     poison_close_pending: bool,
     stores: HashMap<BlockId, S>,
@@ -172,6 +193,7 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
             doc,
             verifier,
             poisoned: false,
+            labels_withdrawn: false,
             poison_close_pending: false,
             stores: HashMap::new(),
             watch: Watcher::default(),
@@ -714,7 +736,7 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
         if self.owner.is_some() && self.owner != self.seg.active_region_id() {
             self.release_owner(cx);
         }
-        let cwd = self.seg.cwd();
+        let cwd = withdrawn(self.seg.cwd(), self.labels_withdrawn);
         let same = match (&cwd, &self.reported_cwd) {
             (None, None) => true,
             (Some(new), Some((path, trust))) => new.value == path && new.trust == *trust,
@@ -726,7 +748,24 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
         }
     }
 
+    /// The innermost shell's working directory with its label, which is `Unverified` once
+    /// the labels are withdrawn.
+    pub(super) fn cwd(&self) -> Option<Labeled<&str>> {
+        withdrawn(self.seg.cwd(), self.labels_withdrawn)
+    }
+
     fn apply(&mut self, action: &SegAction, cx: &mut Cx<'_>) {
+        // Once the labels are withdrawn nothing is labelled verified any more, also not by a
+        // shell context that has yet to end (ADR-021, amendment). A guard: the segmenter
+        // opens nothing between the loss and the end of the contexts (they end at once, or
+        // the alt screen is shown and takes all output).
+        let withdrawn;
+        let action = if self.labels_withdrawn {
+            withdrawn = unverified(action);
+            &withdrawn
+        } else {
+            action
+        };
         if self.doc.apply(action, cx.now).is_err() {
             // Segmentation and the document are fed the same stream, so this does not happen.
             self.desync(Desync::Document, cx);
@@ -1168,10 +1207,19 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
                     Verification::Rejected => {
                         self.diagnostic(EngineDiagnostic::PrivateMarkerRejected, cx);
                     }
-                    Verification::Poisoned => {
+                    Verification::Poisoned(reason) => {
                         self.poisoned = true;
                         self.poison_close_pending = true;
-                        self.emit(EventKind::VerificationLost, cx);
+                        if reason.withdraws_labels() {
+                            // The labels go at once, whatever is on the screen (ADR-021,
+                            // amendment); only ending the shell contexts may have to wait.
+                            self.labels_withdrawn = true;
+                            self.doc.revoke_verification();
+                            if let Some((_, trust)) = &mut self.reported_cwd {
+                                *trust = Trust::Unverified;
+                            }
+                        }
+                        self.emit(EventKind::VerificationLost { reason }, cx);
                     }
                 }
             }
@@ -1314,5 +1362,30 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
     pub(crate) fn keep_late_replies(&mut self, mut replies: Vec<u8>) {
         replies.truncate(MAX_LATE_REPLIES.saturating_sub(self.late_replies.len()));
         self.late_replies.append(&mut replies);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use console_domain::{BlockKind, ExitInfo};
+
+    use super::*;
+    use crate::action::CommandMetaUpdate;
+
+    #[test]
+    fn an_action_loses_a_verified_label_and_nothing_else() {
+        let id = BlockId::new();
+        let open =
+            |trust| SegAction::OpenBlock { id, kind: BlockKind::Prompt, parent: None, trust };
+        assert_eq!(unverified(&open(Trust::Verified)), open(Trust::Unverified));
+        assert_eq!(unverified(&open(Trust::Unverified)), open(Trust::Unverified));
+        let exit = |trust| SegAction::SetCommandMeta {
+            block: id,
+            meta: CommandMetaUpdate::Exit(ExitInfo::Code(3)),
+            trust,
+        };
+        assert_eq!(unverified(&exit(Trust::Verified)), exit(Trust::Unverified));
+        let route = SegAction::RouteOutput { block: id, len: 7 };
+        assert_eq!(unverified(&route), route);
     }
 }
