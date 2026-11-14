@@ -9,11 +9,46 @@ use super::ConptyError;
 const QUOTE: u16 = b'"' as u16;
 const BACKSLASH: u16 = b'\\' as u16;
 
+/// Whether `CreateProcessW` would run `program` through `cmd.exe`: its name ends in `.bat` or
+/// `.cmd`, in any letter case.
+///
+/// `cmd.exe` does not split its command line the way [`command_line`] quotes it, so an
+/// argument such as `"&calc.exe` would run a second program. `ConptySession::spawn` therefore
+/// refuses batch scripts with [`ConptyError::BatchScript`] (spec §13.2).
+///
+/// Win32 path normalization drops trailing dots and spaces from the last component, so
+/// `x.bat. ` names `x.bat` and is recognized too. Verbatim paths (`\\?\…`) are not normalized
+/// by Windows and are compared as they are.
+pub(crate) fn is_batch_script(program: &Path) -> bool {
+    const DOT: u16 = b'.' as u16;
+    const SPACE: u16 = b' ' as u16;
+    let wide: Vec<u16> = program.as_os_str().encode_wide().collect();
+    let verbatim = wide.starts_with(&[BACKSLASH, BACKSLASH, b'?' as u16, BACKSLASH]);
+    let mut name = wide.as_slice();
+    if !verbatim {
+        while let [rest @ .., DOT | SPACE] = name {
+            name = rest;
+        }
+    }
+    let Some(extension) = name.len().checked_sub(4).map(|at| &name[at..]) else {
+        return false;
+    };
+    let lower = |unit: u16| match u8::try_from(unit) {
+        Ok(byte) => u16::from(byte.to_ascii_lowercase()),
+        Err(_) => unit,
+    };
+    [".bat", ".cmd"]
+        .iter()
+        .any(|known| extension.iter().map(|&unit| lower(unit)).eq(known.encode_utf16()))
+}
+
 /// Builds a NUL-terminated command line that `CommandLineToArgvW` and the MSVC runtime split
 /// back into exactly `program` followed by `args`.
 ///
 /// Programs that parse their command line differently (notably `cmd.exe /c`) need quoting of
-/// their own; that belongs to the launch-spec layer above this crate.
+/// their own; that belongs to the launch-spec layer above this crate. Batch scripts, which
+/// Windows hands to `cmd.exe` implicitly, are refused before this is called
+/// ([`is_batch_script`]).
 pub(crate) fn command_line(program: &Path, args: &[OsString]) -> Result<Vec<u16>, ConptyError> {
     let program: Vec<u16> = program.as_os_str().encode_wide().collect();
     if program.contains(&0) {
@@ -174,6 +209,41 @@ mod tests {
         let mut expected = vec![program.as_os_str().to_os_string()];
         expected.extend(args.iter().cloned());
         assert_eq!(split(&line), expected);
+    }
+
+    /// Review follow-up 4 (WP M1-07): everything Windows would hand to `cmd.exe` is detected.
+    #[test]
+    fn batch_scripts_are_recognized_by_extension() {
+        for script in [
+            r"C:\a\run.bat",
+            r"C:\a\run.cmd",
+            r"C:\a\RUN.BAT",
+            r"C:\a\Run.CmD",
+            r"C:\a b\run it.bat",
+            // Win32 drops trailing dots and spaces, so these name `run.bat` as well.
+            r"C:\a\run.bat.",
+            r"C:\a\run.bat ",
+            r"C:\a\run.cmd. . ",
+            r"\\?\C:\a\run.bat",
+            ".bat",
+        ] {
+            assert!(is_batch_script(Path::new(script)), "{script:?}");
+        }
+        for program in [
+            r"C:\a\run.exe",
+            r"C:\a\run.bat.exe",
+            r"C:\a\run.batch",
+            r"C:\a\run.cmdx",
+            r"C:\a\runbat",
+            r"C:\a\bat",
+            r"C:\a.bat\run.exe",
+            r"C:\a\run.com",
+            // Verbatim paths are taken literally: this names a file called `run.bat.`.
+            r"\\?\C:\a\run.bat.",
+            "",
+        ] {
+            assert!(!is_batch_script(Path::new(program)), "{program:?}");
+        }
     }
 
     #[test]

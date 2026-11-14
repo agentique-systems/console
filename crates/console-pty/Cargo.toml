@@ -16,7 +16,16 @@ path = "src/bin/conpty_fixture.rs"
 test = false
 doc = false
 
+# Test fixture of the adapter contract suite (WP M1-07, spec §14.1 "Platform adapters"): the
+# same program on Windows, Linux, and macOS. It is never shipped either.
+[[bin]]
+name = "pty-fixture"
+path = "src/bin/pty_fixture.rs"
+test = false
+doc = false
+
 [dependencies]
+console-domain.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
@@ -30,6 +39,14 @@ windows = { workspace = true, features = [
   "Win32_System_Pipes",
   "Win32_System_Threading",
 ] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs", "process", "pty", "termios"] }
+# Only for `signal(2)`: restoring default signal dispositions between fork and exec, and the
+# fixture's signal handlers. rustix has no stable signal-disposition API. Not in the workspace
+# table yet (contract change request in the M1-07 report); the version is the one already in
+# Cargo.lock through rustix.
+libc = "0.2"
 
 [dev-dependencies]
 proptest.workspace = true

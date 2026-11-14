@@ -28,6 +28,15 @@ pub const DLL_NAME: &str = "conpty.dll";
 /// (spec §5.3) and are always installed in the same directory.
 pub const HOST_NAME: &str = "OpenConsole.exe";
 
+/// What the pinned console host writes to a session's output when the session starts, before
+/// any byte of the child: XTWINOPS 1 (de-iconify), a DA1 query, focus reporting on, and
+/// win32-input-mode on (measured in WP M0-04, ADR-015).
+///
+/// This is transport noise (spec §5.3 "ConPTY caveat" MUST 3). `console_pty::PtyReader` removes
+/// exactly one leading copy of it from the stream and hands it out separately. It belongs to
+/// the pinned version: a new pin must re-measure it (`passthrough::startup::pinned`).
+pub const STARTUP_NOISE: &[u8] = b"\x1b[1t\x1b[c\x1b[?1004h\x1b[?9001h";
+
 /// The pinned pair for one CPU architecture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ArchFiles {

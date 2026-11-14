@@ -12,8 +12,6 @@ use std::time::{Duration, Instant};
 use console_pty::conpty::{
     ConptyApi, ConptyBuild, ConptySession, InputWriter, OutputReader, SpawnConfig,
 };
-use console_pty::pin;
-use sha2::{Digest, Sha256};
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -47,7 +45,8 @@ impl Which {
 }
 
 /// Declares `<name>::pinned` and `<name>::inbox` tests that run `$body(which, &api)`.
-/// The pinned variant prints a visible skip reason when the pinned build is not installed.
+/// Without the pinned build installed, the pinned variant prints a visible skip reason, or
+/// fails when `CONSOLE_REQUIRE_PINNED_CONPTY=1` (see [`pinned_dir`]).
 macro_rules! both_builds {
     ($name:ident, $body:path) => {
         mod $name {
@@ -76,44 +75,61 @@ pub fn fixture() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_conpty-fixture"))
 }
 
-fn sha256_file(path: &Path) -> String {
-    let bytes =
-        std::fs::read(path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
-    Sha256::digest(&bytes).iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
 /// The directory of the pinned pair, if `cargo xtask conpty` has installed it. The files are
 /// checked against the pin, so a test can never mistake some other build for the pinned one.
+///
+/// Without the pair this prints a visible skip reason and returns `None`; with
+/// `CONSOLE_REQUIRE_PINNED_CONPTY=1` it fails the test instead (`tests/shared/pinned.rs`).
 pub fn pinned_dir() -> Option<PathBuf> {
-    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
-    DIR.get_or_init(|| {
-        let files = pin::for_host().expect("this architecture has a pinned ConPTY build");
-        let dir = pin::dev_dir().expect("LOCALAPPDATA is set on Windows");
-        let (dll, host) = (dir.join(pin::DLL_NAME), dir.join(pin::HOST_NAME));
-        if !dll.is_file() || !host.is_file() {
-            eprintln!(
-                "SKIP: pinned ConPTY {} is not installed in {}. Run `cargo xtask conpty` \
-                 (needs network once), then re-run the tests.",
-                pin::VERSION,
-                dir.display()
-            );
-            return None;
-        }
-        assert_eq!(
-            sha256_file(&dll),
-            files.dll_sha256,
-            "{} is not the pinned build",
-            dll.display()
-        );
-        assert_eq!(
-            sha256_file(&host),
-            files.host_sha256,
-            "{} is not the pinned build",
-            host.display()
-        );
-        Some(dir)
+    crate::pinned::pinned_dir()
+}
+
+/// The Windows builds whose in-box console host the recorded in-box findings were measured
+/// on: Windows 10 2004 to 22H2 share one `conhost.exe` (file version 10.0.19041.x; measured
+/// on build 19045, ADR-015).
+pub const INBOX_MEASURED_BUILDS: std::ops::RangeInclusive<u32> = 19_041..=19_045;
+
+/// Extracts the build number from the output of `cmd /c ver`, for example
+/// `Microsoft Windows [Version 10.0.19045.6466]` gives 19045.
+pub fn parse_ver(text: &str) -> Option<u32> {
+    let inside = text.split('[').nth(1)?.split(']').next()?;
+    let version = inside.split_whitespace().last()?;
+    version.split('.').nth(2)?.parse().ok()
+}
+
+/// The build number of the running Windows (19045 for Windows 10 22H2), or `None` if it
+/// cannot be determined.
+pub fn os_build() -> Option<u32> {
+    static BUILD: OnceLock<Option<u32>> = OnceLock::new();
+    *BUILD.get_or_init(|| {
+        let cmd = Path::new(&std::env::var_os("SystemRoot")?).join("System32").join("cmd.exe");
+        let output = std::process::Command::new(cmd).args(["/d", "/c", "ver"]).output().ok()?;
+        parse_ver(&String::from_utf8_lossy(&output.stdout))
     })
-    .clone()
+}
+
+/// Whether the in-box findings recorded in ADR-015 are expected to hold on Windows `build`.
+pub fn inbox_findings_hold_on(build: Option<u32>) -> bool {
+    build.is_some_and(|build| INBOX_MEASURED_BUILDS.contains(&build))
+}
+
+/// Review follow-up 3 of WP M1-07: assertions about what the **in-box** ConPTY does are a
+/// record of one console host. On any other Windows build they do not apply: the measurement
+/// still runs and is recorded, but `what` is not asserted, and the reason is printed.
+pub fn inbox_findings_apply(what: &str) -> bool {
+    let build = os_build();
+    if inbox_findings_hold_on(build) {
+        return true;
+    }
+    let thread = std::thread::current();
+    eprintln!(
+        "SKIP {}: {what} was measured for the in-box ConPTY of Windows builds {}..={}; this is          build {}. The measurement is recorded but not asserted. Re-measure and extend ADR-015.",
+        thread.name().unwrap_or("<unnamed test>"),
+        INBOX_MEASURED_BUILDS.start(),
+        INBOX_MEASURED_BUILDS.end(),
+        build.map_or_else(|| "unknown".to_owned(), |build| build.to_string()),
+    );
+    false
 }
 
 /// Loads the function table of a build, or returns `None` (after printing why) if the pinned

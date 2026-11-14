@@ -66,6 +66,16 @@ pub enum ConptyError {
     #[error("invalid spawn argument: {0}")]
     InvalidArgument(&'static str),
 
+    /// The program is a batch script (`.bat` or `.cmd`). Windows runs those through `cmd.exe`,
+    /// which parses its command line with rules of its own: arguments quoted for the standard
+    /// argument parser can be re-interpreted there as further commands. The caller must start
+    /// `cmd.exe /d /c …` itself, with quoting made for `cmd.exe` (spec §6.6 "Launch Spec").
+    #[error(
+        "{0} is a batch script: start cmd.exe with `/d /c` explicitly and quote the script's \
+         arguments for cmd.exe"
+    )]
+    BatchScript(PathBuf),
+
     /// An OS call failed.
     #[error("{op} failed: {source}")]
     Os {

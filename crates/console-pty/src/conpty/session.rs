@@ -5,9 +5,9 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::System::Console::{COORD, HPCON, SetConsoleCtrlHandler};
@@ -15,7 +15,7 @@ use windows::Win32::System::JobObjects::{
     CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
 };
-use windows::Win32::System::Pipes::CreatePipe;
+use windows::Win32::System::Pipes::{CreatePipe, PeekNamedPipe};
 use windows::Win32::System::Threading::{
     CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
     EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
@@ -26,16 +26,18 @@ use windows::Win32::System::Threading::{
 use windows::core::{PCWSTR, PWSTR};
 
 use super::api::{CloseFn, ConptyApi, wide_nul};
-use super::cmdline::{command_line, environment_block};
+use super::cmdline::{command_line, environment_block, is_batch_script};
 use super::error::ConptyError;
 
 /// Exit code given to every process of a session ended with [`ConptySession::kill`].
 pub const KILL_EXIT_CODE: u32 = 1;
 
-/// How long `Drop` lets a live [`OutputReader`] drain the output before discarding it.
+/// How long the reaper thread lets a live [`OutputReader`] drain the output of a dropped
+/// session before it discards that output itself.
 const DROP_READER_GRACE: Duration = Duration::from_secs(2);
 
-/// How long `Drop` waits for `ClosePseudoConsole` to return once output is being discarded.
+/// How long the reaper thread waits for `ClosePseudoConsole` to return once the output is
+/// being discarded, before it logs a warning and gives up.
 const DROP_DEADLINE: Duration = Duration::from_secs(5);
 
 /// What to start in a new session. This is the OS-level half of a launch spec (spec §6.6);
@@ -138,26 +140,32 @@ enum Pcon {
 /// | terminate (graceful) | [`close`](Self::close) | `ClosePseudoConsole` → `CTRL_CLOSE_EVENT` |
 /// | kill (forced) | [`kill`](Self::kill) | `TerminateJobObject` |
 ///
-/// Dropping the session is a forced end: the job is terminated, the pseudoconsole is closed,
-/// and the console host exits. Drop never deadlocks, even when nobody reads the output.
+/// Dropping the session is a forced end, and it **never blocks**: the job is terminated at
+/// once (`TerminateJobObject`), and closing the pseudoconsole is handed to helper threads
+/// (`conpty-close`, `conpty-reaper`). The console host exits as soon as its output has been
+/// read; if a live [`OutputReader`] has not drained it within two seconds, or there is no
+/// reader, the reaper discards the remaining output so that no console host is left behind
+/// (with either build: a console host blocked on a full output pipe cannot exit).
 pub struct ConptySession {
-    pcon: Pcon,
+    /// The pseudoconsole's state. The lock is held across `ResizePseudoConsole` so that a
+    /// resize can never use a handle that a concurrent close is releasing.
+    pcon: Mutex<Pcon>,
     close_fn: CloseFn,
     resize_fn: super::api::ResizeFn,
     job: OwnedHandle,
     process: OwnedHandle,
     pid: u32,
-    /// The read end of the output pipe, shared with the [`OutputReader`], so that `Drop` can
-    /// discard pending output if nobody else does.
+    /// The read end of the output pipe, shared with the [`OutputReader`], so that the reaper
+    /// can discard pending output if nobody else does.
     output: Arc<File>,
     /// The write end of the input pipe, shared with the [`InputWriter`], so that the pipe
     /// stays open for as long as the session does.
-    _input: Arc<File>,
+    input: Arc<File>,
 }
 
 impl std::fmt::Debug for ConptySession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let state = match self.pcon {
+        let state = match *self.pcon() {
             Pcon::Open(_) => "open",
             Pcon::Closing(_) => "closing",
             Pcon::Closed => "closed",
@@ -173,10 +181,25 @@ impl ConptySession {
     /// The child joins the job atomically at creation (`PROC_THREAD_ATTRIBUTE_JOB_LIST`), so it
     /// can never start a process outside it. It inherits no handles from the caller.
     ///
-    /// **Process-wide side effect:** this clears the calling process's "ignore Ctrl-C"
-    /// attribute (`SetConsoleCtrlHandler(NULL, FALSE)`). Children inherit that attribute, and a
-    /// caller started in a new process group has it set, which would make Ctrl-C do nothing in
-    /// every session (spec §6.6 "Interrupt").
+    /// Batch scripts (`.bat`, `.cmd`) are refused with [`ConptyError::BatchScript`]: Windows
+    /// would run them through `cmd.exe`, whose command-line rules make the quoting used here
+    /// unsafe. Start `cmd.exe /d /c …` explicitly instead.
+    ///
+    /// # Console control events: the caller's contract
+    ///
+    /// **This clears the calling process's "ignore Ctrl-C" attribute**
+    /// (`SetConsoleCtrlHandler(NULL, FALSE)`), process-wide and for good. Children inherit that
+    /// attribute, a process started with `CREATE_NEW_PROCESS_GROUP` (as a detached daemon is)
+    /// has it set, and a child that inherited it never receives `CTRL_C_EVENT`: the interrupt
+    /// of spec §6.6 would silently do nothing in every session. Windows offers no way to read
+    /// the attribute or to set it for the child only, so it cannot be restored afterwards.
+    ///
+    /// A caller that relied on the attribute for its own protection loses it. A process that
+    /// spawns sessions must therefore **either have no console of its own** (no console, no
+    /// console control events: the daemon is started with `DETACHED_PROCESS` or calls
+    /// `FreeConsole`), **or install its own control handler**
+    /// (`SetConsoleCtrlHandler(handler, TRUE)` returning `TRUE` for the events it wants to
+    /// survive). Registered handlers are not inherited by children and are not touched here.
     pub fn spawn(
         api: &ConptyApi,
         cfg: &SpawnConfig,
@@ -187,6 +210,9 @@ impl ConptySession {
                 what: "the program",
                 path: cfg.program.clone(),
             });
+        }
+        if is_batch_script(&cfg.program) {
+            return Err(ConptyError::BatchScript(cfg.program.clone()));
         }
         let program = wide_nul(cfg.program.as_os_str())?;
         let mut command = command_line(&cfg.program, &cfg.args)?;
@@ -224,8 +250,9 @@ impl ConptySession {
                 // Nobody will read the output, so break the pipe first: with it gone the console
                 // host cannot block on a write and the in-box ClosePseudoConsole returns.
                 drop(output_read);
-                // SAFETY: `hpc` came from the matching create call and is closed exactly once.
-                unsafe { (api.close)(hpc) };
+                // The in-box ClosePseudoConsole waits for the console host to exit, so it runs
+                // on a helper thread: a failed spawn must not hold the caller up either.
+                close_detached(api.close, hpc);
                 return Err(e);
             }
         };
@@ -241,14 +268,14 @@ impl ConptySession {
         );
         Ok((
             ConptySession {
-                pcon: Pcon::Open(hpc),
+                pcon: Mutex::new(Pcon::Open(hpc)),
                 close_fn: api.close,
                 resize_fn: api.resize,
                 job,
                 process,
                 pid,
                 output: Arc::clone(&output),
-                _input: Arc::clone(&input),
+                input: Arc::clone(&input),
             },
             OutputReader { pipe: output },
             InputWriter { pipe: input },
@@ -264,12 +291,19 @@ impl ConptySession {
     /// window-size change. Fails with [`ConptyError::Closed`] after [`close`](Self::close).
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), ConptyError> {
         let size = coord(cols, rows)?;
-        let Pcon::Open(hpc) = self.pcon else {
+        let pcon = self.pcon();
+        let Pcon::Open(hpc) = *pcon else {
             return Err(ConptyError::Closed);
         };
-        // SAFETY: `hpc` is open: it is closed only by `close`, which needs `&mut self` and
-        // replaces the `Open` state first.
+        // SAFETY: `hpc` is open: it is closed only after the state has left `Open`, which
+        // needs the lock held here until the call has returned.
         unsafe { (self.resize_fn)(hpc, size) }.ok().map_err(ConptyError::os("ResizePseudoConsole"))
+    }
+
+    /// The pseudoconsole state. A poisoned lock is taken over: no code panics while holding
+    /// it, and the state stays meaningful either way.
+    fn pcon(&self) -> MutexGuard<'_, Pcon> {
+        self.pcon.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Starts the graceful end (spec §6.6): `ClosePseudoConsole`, which makes the console host
@@ -283,36 +317,45 @@ impl ConptySession {
     /// about five seconds to handle `CTRL_CLOSE_EVENT` before terminating it; whatever is still
     /// alive after that can be ended with [`kill`](Self::kill).
     pub fn close(&mut self) -> Result<(), ConptyError> {
-        let Pcon::Open(hpc) = self.pcon else {
+        self.close_shared()
+    }
+
+    /// [`close`](Self::close) for callers that share the session between threads: the
+    /// cross-platform `Pty` ends a session through `&self`.
+    pub(crate) fn close_shared(&self) -> Result<(), ConptyError> {
+        let mut pcon = self.pcon();
+        let Pcon::Open(hpc) = *pcon else {
             return Ok(());
         };
-        let close_fn = self.close_fn;
-        let (done_tx, done_rx) = mpsc::channel();
-        std::thread::Builder::new()
-            .name("conpty-close".into())
-            .spawn(move || {
-                // SAFETY: `hpc` is open and this is the only call that closes it: the session
-                // moves to `Closing` as soon as this thread exists.
-                unsafe { close_fn(hpc) };
-                // The receiver is gone if the session was dropped past its deadline.
-                let _ = done_tx.send(());
-            })
-            .map_err(ConptyError::Thread)?;
-        self.pcon = Pcon::Closing(done_rx);
+        // The state leaves `Open` only if the helper thread exists, and while the lock is
+        // held: nobody else can see the handle as open once the thread may be closing it.
+        *pcon = Pcon::Closing(close_on_thread(self.close_fn, hpc)?);
         Ok(())
+    }
+
+    /// Whether [`close`](Self::close) has been called (or the session never had an open
+    /// pseudoconsole to close).
+    pub(crate) fn is_closed(&self) -> bool {
+        !matches!(*self.pcon(), Pcon::Open(_))
+    }
+
+    /// Writes `bytes` to the session's input, as an [`InputWriter`] does.
+    pub(crate) fn write_input(&self, bytes: &[u8]) -> io::Result<()> {
+        (&*self.input).write_all(bytes)
     }
 
     /// Waits up to `timeout` for the `ClosePseudoConsole` call started by
     /// [`close`](Self::close) to return. Returns `false` if it has not (or if `close` was
     /// never called).
     pub fn wait_closed(&mut self, timeout: Duration) -> bool {
-        match &self.pcon {
+        let pcon = self.pcon.get_mut().unwrap_or_else(PoisonError::into_inner);
+        match pcon {
             Pcon::Open(_) => false,
             Pcon::Closed => true,
             Pcon::Closing(done) => match done.recv_timeout(timeout) {
                 // Disconnected means the helper thread is gone, so the call has returned.
                 Ok(()) | Err(RecvTimeoutError::Disconnected) => {
-                    self.pcon = Pcon::Closed;
+                    *pcon = Pcon::Closed;
                     true
                 }
                 Err(RecvTimeoutError::Timeout) => false,
@@ -364,39 +407,117 @@ impl ConptySession {
 }
 
 impl Drop for ConptySession {
-    /// Forced end. Terminates the job, closes the pseudoconsole, and waits (bounded) for the
-    /// close to finish so that no console host outlives the session.
+    /// Forced end, without blocking the caller. Terminates the job (a non-blocking call),
+    /// then hands the pseudoconsole to [`teardown`], which closes it on helper threads so that
+    /// no console host outlives the session. The job and process handles close with the
+    /// struct; `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` is the second line of defence.
     fn drop(&mut self) {
         if let Err(error) = self.kill() {
             tracing::warn!(pid = self.pid, %error, "conpty drop: cannot terminate the job");
         }
-        if let Err(error) = self.close() {
-            // Without the helper thread the close cannot be made safe against a full output
-            // pipe. The console host exits when this process does.
-            tracing::error!(pid = self.pid, %error, "conpty drop: pseudoconsole left open");
-            return;
-        }
-        // A live reader gets a moment to drain what the console host still has to say. If
-        // there is no reader, or it is not reading, the output is discarded: the in-box
-        // ClosePseudoConsole cannot return while the pipe is full.
-        let reader_alive = Arc::strong_count(&self.output) > 1;
-        if self.wait_closed(if reader_alive { DROP_READER_GRACE } else { Duration::ZERO }) {
-            return;
-        }
-        let output = Arc::clone(&self.output);
-        let drain = std::thread::Builder::new().name("conpty-drain".into()).spawn(move || {
+        let pcon = self.pcon.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let pcon = std::mem::replace(pcon, Pcon::Closed);
+        teardown(pcon, self.close_fn, &self.output, self.pid);
+    }
+}
+
+/// Runs `ClosePseudoConsole` on a helper thread and returns a channel that fires when the call
+/// has returned. The in-box implementation before Windows build 26100 does not return until
+/// the console host has exited, and the host cannot exit while its output pipe is full.
+fn close_on_thread(close_fn: CloseFn, hpc: HPCON) -> Result<Receiver<()>, ConptyError> {
+    let (done_tx, done_rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("conpty-close".into())
+        .spawn(move || {
+            // SAFETY: `hpc` is open and this is the only call that closes it: its owner gave
+            // the handle up when it asked for this thread.
+            unsafe { close_fn(hpc) };
+            // The receiver is gone if nobody waits for the close any more.
+            let _ = done_tx.send(());
+        })
+        .map_err(ConptyError::Thread)?;
+    Ok(done_rx)
+}
+
+/// Closes a pseudoconsole nobody will use or read from (a failed spawn), without making the
+/// caller wait for it.
+fn close_detached(close_fn: CloseFn, hpc: HPCON) {
+    if let Err(error) = close_on_thread(close_fn, hpc) {
+        // No thread to be had. The output pipe is already broken, so the console host cannot
+        // block on it and the call returns as soon as the host has exited.
+        tracing::warn!(%error, "conpty: closing the pseudoconsole of a failed spawn inline");
+        // SAFETY: `hpc` is open, the helper thread does not exist, and nobody else has it.
+        unsafe { close_fn(hpc) };
+    }
+}
+
+/// Ends the pseudoconsole of a dropped session without blocking the caller (review follow-up
+/// 5 of WP M1-07; spec §4.5 "termination is explicit", so drop is the safety net only).
+///
+/// `ClosePseudoConsole` runs on the `conpty-close` thread (it may already be running there, or
+/// have finished). A `conpty-reaper` thread then sees to it that the console host really goes
+/// away ([`reap`]). Nothing here touches the output pipe on the caller's thread: even looking
+/// at it would wait behind a reader that is blocked in a read.
+fn teardown(pcon: Pcon, close_fn: CloseFn, output: &Arc<File>, pid: u32) {
+    let closing = match pcon {
+        Pcon::Closed => None,
+        Pcon::Closing(done) => Some(done),
+        Pcon::Open(hpc) => match close_on_thread(close_fn, hpc) {
+            Ok(done) => Some(done),
+            Err(error) => {
+                // Without the helper thread the close cannot be made safe against a full
+                // output pipe. The console host exits when this process does.
+                tracing::error!(pid, %error, "conpty drop: pseudoconsole left open");
+                return;
+            }
+        },
+    };
+    // Counted before the reaper takes its own reference to the pipe.
+    let reader_alive = Arc::strong_count(output) > 1;
+    let output = Arc::clone(output);
+    let reaper = std::thread::Builder::new()
+        .name("conpty-reaper".into())
+        .spawn(move || reap(closing, &output, reader_alive, pid));
+    if let Err(error) = reaper {
+        tracing::error!(pid, %error, "conpty drop: cannot start the reaper thread");
+    }
+}
+
+/// The body of the `conpty-reaper` thread: waits until the console host of a closed
+/// pseudoconsole has exited, and makes that possible if nobody else does.
+///
+/// A console host cannot exit while it is blocked writing to a full output pipe: the in-box
+/// `ClosePseudoConsole` does not even return until then, and the pinned host, whose close
+/// returns at once, stays behind as a process. So a live reader gets [`DROP_READER_GRACE`] to
+/// drain what the host still has to say; if there is no reader, or it is not reading, the
+/// output is discarded here.
+fn reap(closing: Option<Receiver<()>>, output: &File, reader_alive: bool, pid: u32) {
+    let deadline = Instant::now() + if reader_alive { DROP_READER_GRACE } else { Duration::ZERO };
+    while !host_has_exited(output) {
+        if Instant::now() >= deadline {
             let mut sink = vec![0u8; 64 * 1024];
             // Ends with an error (broken pipe) when the console host exits.
             while matches!((&*output).read(&mut sink), Ok(n) if n > 0) {}
-        });
-        if let Err(error) = drain {
-            tracing::error!(pid = self.pid, %error, "conpty drop: cannot start the drain thread");
-            return;
+            break;
         }
-        if !self.wait_closed(DROP_DEADLINE) {
-            tracing::warn!(pid = self.pid, "conpty drop: ClosePseudoConsole has not returned");
-        }
+        std::thread::sleep(Duration::from_millis(10));
     }
+    if let Some(done) = closing
+        && matches!(done.recv_timeout(DROP_DEADLINE), Err(RecvTimeoutError::Timeout))
+    {
+        tracing::warn!(pid, "conpty drop: ClosePseudoConsole has not returned");
+    }
+}
+
+/// Whether the console host has closed its end of the output pipe (it does so by exiting) and
+/// everything it wrote has been read: the pipe is then broken, and looking into it fails.
+///
+/// On a synchronous handle this waits behind a read that is in progress, which is fine on the
+/// reaper thread: that read is somebody draining the pipe.
+fn host_has_exited(output: &File) -> bool {
+    // SAFETY: the handle is open for the duration of the call; every out-pointer is optional
+    // and omitted, so nothing is written.
+    unsafe { PeekNamedPipe(HANDLE(output.as_raw_handle()), None, 0, None, None, None) }.is_err()
 }
 
 fn coord(cols: u16, rows: u16) -> Result<COORD, ConptyError> {
@@ -583,6 +704,8 @@ fn start_child(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use windows::Win32::System::JobObjects::QueryInformationJobObject;
 
     use super::*;
@@ -618,12 +741,65 @@ mod tests {
         }
     }
 
-    /// The daemon moves sessions and their pipe ends between threads.
+    /// Set by the fake console host once it has written everything and gone away.
+    static FAKE_HOST_GONE: AtomicBool = AtomicBool::new(false);
+    /// Set when the fake `ClosePseudoConsole` has returned.
+    static FAKE_CLOSE_RETURNED: AtomicBool = AtomicBool::new(false);
+
+    /// Behaves like the in-box `ClosePseudoConsole` before Windows build 26100: it does not
+    /// return until the console host has exited.
+    unsafe extern "system" fn blocking_close(_hpc: HPCON) {
+        while !FAKE_HOST_GONE.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        FAKE_CLOSE_RETURNED.store(true, Ordering::SeqCst);
+    }
+
+    /// Review follow-up 5 (WP M1-07): the teardown of a dropped session never blocks the
+    /// caller, even when `ClosePseudoConsole` blocks and nobody reads the output, and it still
+    /// completes: the reaper thread discards the output so that the console host can exit.
+    #[test]
+    fn teardown_never_blocks_and_drains_unread_output() {
+        let (output_read, output_write) = pipe().expect("pipe");
+        // The fake console host: it has 256 KiB to say (far more than the pipe holds), so it
+        // can only finish if somebody reads, and "exits" when it has said it all.
+        let host = std::thread::spawn(move || {
+            let mut pipe = File::from(output_write);
+            let wrote = pipe.write_all(&vec![b'x'; 256 * 1024]);
+            drop(pipe);
+            FAKE_HOST_GONE.store(true, Ordering::SeqCst);
+            wrote
+        });
+        // Let the host fill the pipe and block on it.
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!FAKE_HOST_GONE.load(Ordering::SeqCst), "the pipe must be full by now");
+
+        // No `OutputReader` exists: the session holds the only reference to the pipe.
+        let output = Arc::new(File::from(output_read));
+        let started = Instant::now();
+        teardown(Pcon::Open(HPCON(0x1234)), blocking_close, &output, 0);
+        let took = started.elapsed();
+        assert!(took < Duration::from_millis(100), "teardown blocked its caller for {took:?}");
+        assert!(
+            !FAKE_CLOSE_RETURNED.load(Ordering::SeqCst),
+            "the close cannot have finished yet: this test would prove nothing"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !FAKE_CLOSE_RETURNED.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "the reaper never drained the output");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        host.join().expect("host thread").expect("the host wrote everything");
+    }
+
+    /// The daemon moves sessions and their pipe ends between threads, and shares a session
+    /// between the thread that waits for the child and the one that ends it.
     #[test]
     fn session_types_can_cross_threads() {
         fn assert_send<T: Send>() {}
         fn assert_send_sync<T: Send + Sync>() {}
-        assert_send::<ConptySession>();
+        assert_send_sync::<ConptySession>();
         assert_send::<OutputReader>();
         assert_send::<InputWriter>();
         assert_send_sync::<ConptyApi>();
