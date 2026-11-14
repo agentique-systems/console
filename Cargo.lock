@@ -896,6 +896,15 @@ name = "console-pty"
 version = "0.1.0"
 
 [[package]]
+name = "console-render"
+version = "0.1.0"
+dependencies = [
+ "console-domain",
+ "proptest",
+ "thiserror",
+]
+
+[[package]]
 name = "console-store"
 version = "0.1.0"
 

@@ -35,19 +35,21 @@ Status: `todo` → `running` → `review` → `merged` (or `blocked`). One row p
 | M0-L2 | lead | `console-domain` v0.1 (IDs, ExecEnv/EnvPath, LaunchSpec, session FSM) | merged | main | gate below |
 | M0-L3 | lead | `console-protocol` v0.1 (schema, framing, negotiation, handshake) | merged | main | gate below |
 | M0-L4 | lead | GPUI pin (ADR-016) | merged | main | resolve only; build in M0-07 |
-| M0-01 | crate-implementer | `console-platform::ipc` — named pipe / Unix socket endpoint | running | worktree | |
+| M0-01 | crate-implementer | `console-platform::ipc` — named pipe / Unix socket endpoint | review | worktree-agent-adaad2f5a75300dfa | pending |
 | M0-02 | crate-implementer | `console-platform` dirs, single instance, detached spawn | running | worktree | |
 | M0-03 | crate-implementer | VT-library comparison spike → ADR-011 | running | worktree | |
 | M0-04 | crate-implementer | ConPTY evaluation spike → ADR-015 | running | worktree | |
 | M0-05 | crate-implementer | `console-store` skeleton + `console-platform::fs` | running | worktree | |
 | M0-06 | crate-implementer | `consoled` skeleton + `console-client` + toy resource | todo (needs 01, 02) | | |
-| M0-07 | ui-implementer | GPUI window skeleton, headless tests, AccessKit check | running | worktree | |
+| M0-07 | ui-implementer | GPUI window skeleton, headless tests, AccessKit check | review | worktree-agent-af3ab0966d8cd2d9e | pending |
 | M0-08 | test-hardener | Benchmark harness + protobuf delta benchmark | running | worktree | |
 | M0-09 | crate-implementer | `cargo xtask` hygiene/ci/bootstrap + CI workflow | running | worktree | |
 | M0-10 | ui-implementer | GUI ↔ daemon: toy resource view, reconnect | todo (needs 06, 07) | | |
 | M0-11 | test-hardener | Daemon integration harness: GUI-kill survival, job breakaway, reconnect | todo (needs 06) | | |
 | M1-01 | crate-implementer | `console-blocks`: segmentation state machine + block document (started early; needs only C-0.3) | running | worktree | |
 | M1-02 | crate-implementer | `console-input`: key/paste/mouse/focus encoder (started early; no dependencies) | running | worktree | |
+| M1-03 | crate-implementer | `console-render`: height index, viewport virtualization, follow mode (started early) | running | worktree | |
+| M1-04 | crate-implementer | `console-platform::procenv`: session environment capture (started early) | running | worktree | |
 
 ## Contract log
 
