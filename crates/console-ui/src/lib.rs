@@ -268,13 +268,16 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(!code.contains(&["new_", "inaccessible"].concat()));
-        assert!(code.contains("gpui_platform::application()"));
+        assert!(code.contains(&["gpui_platform::appli", "cation()"].concat()));
 
         let activation = ["cx.acti", "vate("].concat();
         assert_eq!(code.matches(&activation).count(), 1, "one activation, in `run`");
         let guarded = format!("if options.activate {{\n                {activation}true);");
         assert!(code.contains(&guarded), "the activation is behind `AppOptions::activate`");
         assert!(!code.contains(&[".activate_", "window("].concat()));
-        assert!(code.contains("focus: options.activate"));
+        assert!(
+            code.contains(&["focus: options", ".activate,"].concat()),
+            "the focus follows the option"
+        );
     }
 }
