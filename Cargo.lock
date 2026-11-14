@@ -1076,6 +1076,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "console-protocol",
+ "proptest",
  "prost",
  "rustix",
  "sha2 0.11.1",
