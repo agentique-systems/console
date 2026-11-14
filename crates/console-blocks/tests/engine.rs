@@ -1518,15 +1518,20 @@ fn query_replies_come_in_order_and_never_echo_program_text() {
     // Replies are returned by the call that consumed the query, also for a small step.
     let mut small = Rig::with_config(EngineConfig { max_bytes_per_step: 3, ..config(40, 6) });
     let mut replies = Vec::new();
-    let mut rest: &[u8] = b"ab\x1b[6ncd\x1b[6n";
-    let mut after_each = Vec::new();
-    while !rest.is_empty() {
-        let used = small.engine.feed(rest, T0, &mut small.events, &mut replies);
-        rest = &rest[used..];
-        after_each.push(replies.len());
+    let stream: &[u8] = b"ab\x1b[6ncd\x1b[6n";
+    let (mut consumed, mut calls) = (0, 0);
+    while consumed < stream.len() {
+        let used = small.engine.feed(&stream[consumed..], T0, &mut small.events, &mut replies);
+        assert!((1..=3).contains(&used));
+        consumed += used;
+        calls += 1;
+        // The queries end at bytes 6 and 12; how many bytes a call takes is the budget's
+        // business (looking at the screen for the first character costs units too).
+        let answered = usize::from(consumed >= 6) + usize::from(consumed >= 12);
+        assert_eq!(replies.len(), 6 * answered, "after {consumed} bytes");
     }
     assert_eq!(replies, b"\x1b[1;3R\x1b[1;5R");
-    assert_eq!(after_each, [0, 6, 6, 12]);
+    assert!(calls >= 4, "a budget of three units cannot take the twelve bytes in fewer calls");
 }
 
 // ---- more behaviour ----------------------------------------------------------------------
@@ -1719,9 +1724,20 @@ fn without_integration_blank_lines_alone_open_no_block() {
     let mut rig = Rig::new(40, 6);
     rig.feed("\r\n\r\n");
     assert_eq!(rig.kinds(), [BlockKind::Prompt; 0]);
+    // Blanks in the default colours leave no cell that shows either.
+    rig.feed("   \t  ");
+    assert_eq!(rig.kinds(), [BlockKind::Prompt; 0]);
     rig.feed("x");
     assert_eq!(rig.kinds(), [GenericOutput]);
-    assert_eq!(rig.texts(id(1)), ["", "", "x"], "the lines above it are part of the block");
+    assert_eq!(rig.texts(id(1)), ["", "", "          x"], "what came before is in effect");
+    assert_eq!(rig.entry(id(1)).output_bytes, 4 + 6 + 1);
+
+    // A blank that shows opens a region: underlined, or on a background colour.
+    for shown in ["\x1b[4m ", "\x1b[44m ", "\x1b[7m "] {
+        let mut rig = Rig::new(40, 6);
+        rig.feed(shown);
+        assert_eq!(rig.kinds(), [GenericOutput], "{shown:?}");
+    }
 }
 
 #[test]

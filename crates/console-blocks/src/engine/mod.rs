@@ -120,11 +120,12 @@
 //! modes, SGR, queries, titles and other strings, `BEL`).
 //!
 //! A `Prompt` or `GenericOutput` region **opens with the first byte that leaves a cell
-//! non-blank**. That is a drawing byte, or a touching byte that paints the pen's background
-//! colour: an erase, an insert, or a scroll while the pen has one (a coloured bar without a
-//! single character is output). The watcher cannot know the pen, so while it may have a
-//! background colour and no region is open, the engine asks the screen after every touching
-//! byte whether a cell shows. Bytes before the opening byte are applied to the screen at
+//! non-blank**. That is a drawing byte, unless what it draws is blank (a space in the
+//! default colours), or a touching byte that paints the pen's background colour: an erase,
+//! an insert, or a scroll while the pen has one (a coloured bar without a single character
+//! is output). The watcher names the candidates and the screen decides: while no region is
+//! open, the engine looks at the screen after every drawing byte and, while the pen may
+//! have a background colour, after every touching byte. Bytes before the opening byte are applied to the screen at
 //! once and are counted with it, so a cursor movement before the first character is in
 //! effect for the region; rows that scroll off before it are blank and are dropped. If a
 //! marker or an alt-screen switch comes first, those bytes belong to no block: nothing is

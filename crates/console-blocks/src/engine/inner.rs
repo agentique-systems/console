@@ -911,7 +911,8 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
         {
             self.mark_rows(owner, cx);
         }
-        if self.owner.is_none() && !self.alt() {
+        let unowned = self.owner.is_none() && !self.alt();
+        if unowned {
             // No region owns the grid, so the grid is blank. Rows that scroll off before the
             // byte that may open a region are blank too and belong to no block, however the
             // stream is cut into calls; rows that this byte itself pushes out (a REP can
@@ -931,18 +932,20 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
             self.switched(alt, cx);
         }
         let mut draw = scan.draw;
-        if probe && !self.alt() {
-            // An erase or a scroll with a background colour leaves cells that show. A control
-            // character can paint only the row it leaves the cursor on (a line feed at the
-            // bottom of the scroll region brings in a new row there); a sequence can paint
+        if unowned && !self.alt() && !self.clean_pending && (scan.draw || probe) {
+            // Whether the byte left a cell that shows is for the screen to say: a printed
+            // blank does not, an erase or a scroll with a background colour does. A character
+            // or a control character can only have changed the row the cursor is left on
+            // (the last character of a REP is there; a line feed at the bottom of the scroll
+            // region brings in a new row there). A sequence that erases or scrolls can paint
             // anywhere.
-            let control = bytes.last().is_some_and(|&last| last < 0x20);
+            let anywhere = !scan.draw && bytes.last().is_some_and(|&last| last >= 0x20);
             draw = self.run_rows.iter().any(|row| !blank(row))
-                || if control {
+                || if anywhere {
+                    self.grid_shows()
+                } else {
                     self.work = self.work.saturating_add(self.row_cost());
                     !self.row_blank(usize::from(self.screen.cursor().row))
-                } else {
-                    self.grid_shows()
                 };
         }
         if counted {
