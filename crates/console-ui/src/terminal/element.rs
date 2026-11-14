@@ -15,7 +15,7 @@ use gpui::{
     UnderlineStyle, Window, fill, outline, point, px, relative, size,
 };
 
-use super::batch::{PaintRun, Placement, TextPaint, batch_row, clusters};
+use super::batch::{GridCluster, PaintRun, Placement, TextPaint, batch_row, clusters};
 use super::metrics::CellMetrics;
 use super::snapshot::{CursorShape, GridRow, GridSnapshot, region_text};
 use super::theme::{TerminalTheme, resolve_color, resolve_colors};
@@ -67,6 +67,9 @@ pub struct GridStats {
     /// cluster by cluster, since the cache was created. Not zero means a fallback font is
     /// in play for characters the grid expects the terminal font to cover.
     pub regridded_runs: u64,
+    /// Times the accessibility text of the region was built. It is built once per snapshot
+    /// revision and first row, not once per frame.
+    pub region_text_builds: u64,
 }
 
 /// The per-row cache of shaped text of one terminal region (spec §7.2: "glyph shaping … and
@@ -95,6 +98,36 @@ impl GridCache {
     pub fn stats(&self) -> GridStats {
         self.0.borrow().stats.clone()
     }
+
+    /// The accessibility text of `snapshot` from `first_row` on ([`region_text`], which is
+    /// bounded), built once per snapshot revision and first row.
+    fn region_text(&self, snapshot: &GridSnapshot, first_row: usize) -> Arc<str> {
+        let mut cache = self.0.borrow_mut();
+        match &cache.region_text {
+            Some(cached)
+                if cached.revision == snapshot.revision && cached.first_row == first_row =>
+            {
+                Arc::clone(&cached.text)
+            }
+            _ => {
+                let text: Arc<str> = region_text(snapshot, first_row).into();
+                cache.stats.region_text_builds += 1;
+                cache.region_text = Some(CachedRegionText {
+                    revision: snapshot.revision,
+                    first_row,
+                    text: Arc::clone(&text),
+                });
+                text
+            }
+        }
+    }
+}
+
+/// The accessibility text of the last snapshot a cache was asked about.
+struct CachedRegionText {
+    revision: u64,
+    first_row: usize,
+    text: Arc<str>,
 }
 
 /// What the shaped rows of a cache depend on, besides the rows themselves.
@@ -114,6 +147,7 @@ struct CacheInner {
     current: HashMap<GridRow, Rc<ShapedRow>>,
     /// Rows painted in the frame before it.
     previous: HashMap<GridRow, Rc<ShapedRow>>,
+    region_text: Option<CachedRegionText>,
     stats: GridStats,
 }
 
@@ -375,7 +409,9 @@ impl Element for TerminalGrid {
         // A node that is not a `Label` is named by its label; its text is its value.
         node.set_author_id(self.opts.id.to_string());
         node.set_label(self.opts.label.to_string());
-        node.set_value(region_text(&self.snapshot, self.opts.first_row));
+        // GPUI asks for this on every frame while assistive technology is connected. The text
+        // is bounded and cached by snapshot revision; what remains per frame is one copy of it.
+        node.set_value(&*self.opts.cache.region_text(&self.snapshot, self.opts.first_row));
     }
 }
 
@@ -397,9 +433,7 @@ impl TerminalGrid {
         let col = cursor.col.min(self.snapshot.cols.checked_sub(1)?);
 
         // The cursor covers the whole cluster it is on: both cells of a wide one.
-        let cluster = clusters(&row.text)
-            .take_while(|cluster| cluster.col <= col)
-            .find(|cluster| col < cluster.col + cluster.cells);
+        let cluster = cluster_at(&row.text, col);
         let (start, cells) = cluster.as_ref().map_or((col, 1), |c| (c.col, c.cells));
         let cells = cells.min(self.snapshot.cols - start);
 
@@ -438,6 +472,14 @@ impl TerminalGrid {
         };
         Some(CursorPaint { quad, glyph })
     }
+}
+
+/// The cluster of `text` that covers column `col`, if the text reaches that far.
+fn cluster_at(text: &str, col: u16) -> Option<GridCluster<'_>> {
+    clusters(text)
+        .take_while(|cluster| cluster.col <= col)
+        // In `u32`: a wide cluster at column 65534 ends at column 65536.
+        .find(|cluster| u32::from(col) < u32::from(cluster.col) + u32::from(cluster.cells))
 }
 
 /// A theme colour in the colour type GPUI paints with.
@@ -773,6 +815,29 @@ mod tests {
     }
 
     // --- cursor (spec §5.7) -----------------------------------------------------------------------
+
+    #[test]
+    fn the_cluster_under_a_column_covers_both_cells_of_a_wide_cluster() {
+        let found =
+            |text: &'static str, col| cluster_at(text, col).map(|c| (c.col, c.cells, c.text));
+        assert_eq!(found("a日b", 0), Some((0, 1, "a")));
+        assert_eq!(found("a日b", 1), Some((1, 2, "日")));
+        assert_eq!(found("a日b", 2), Some((1, 2, "日")), "the second cell of a wide cluster");
+        assert_eq!(found("a日b", 3), Some((3, 1, "b")));
+        assert_eq!(found("a日b", 4), None, "past the end of the text");
+        assert_eq!(found("", 0), None);
+    }
+
+    #[test]
+    fn a_wide_cluster_at_the_last_representable_column_does_not_overflow() {
+        // 65534 blanks, then a wide cluster in columns 65534 and 65535: its end, 65536, does
+        // not fit in `u16`. This used to overflow (a panic in debug builds).
+        let text = format!("{}日", " ".repeat(65_534));
+        let cluster = cluster_at(&text, 65_534).expect("the wide cluster");
+        assert_eq!((cluster.col, cluster.cells, cluster.text), (65_534, 2, "日"));
+        assert_eq!(cluster_at(&text, u16::MAX).map(|c| c.col), Some(65_534));
+        assert_eq!(cluster_at(&text, 65_533).map(|c| c.text), Some(" "));
+    }
 
     #[test]
     fn cursor_shapes_have_distinct_geometry() {

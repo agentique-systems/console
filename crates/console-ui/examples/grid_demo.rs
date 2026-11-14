@@ -17,10 +17,17 @@
 //! Both modes print `RESULT …` lines and quit by themselves. `grid_demo_measure.ps1` runs
 //! them, samples CPU and memory from outside, and takes the screenshot.
 //!
-//! `--display N` opens the window on the N-th display instead of the primary one, and
-//! `--focus no` opens it without taking the keyboard focus, so a measurement does not interrupt
-//! whoever is using the machine. An unfocused window is not throttled here: the demo switches
-//! GPUI's frame-rate limit for inactive windows off.
+//! # The machine is in use by a person
+//!
+//! The demo must not interrupt whoever is at the machine (`docs/progress/wp/COMMON.md`):
+//!
+//! * The window opens **without the keyboard focus**, and the demo never activates itself.
+//!   `--focus yes` is the only way to get a focused window, for a person who runs it by hand.
+//! * The window opens **off the primary display** when a second display exists.
+//!   `--display N` picks the N-th display instead.
+//!
+//! An unfocused window is not throttled here: the demo switches GPUI's frame-rate limit for
+//! inactive windows off, or it would measure that limit.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -33,8 +40,9 @@ use console_ui::terminal::{
     clusters, grid_size_for, pick_family, terminal_font, terminal_grid,
 };
 use gpui::{
-    App, AppContext as _, Bounds, Context, Font, IntoElement, Render, Subscription,
-    TitlebarOptions, Window, WindowBounds, WindowOptions, canvas, div, prelude::*, px, size,
+    App, AppContext as _, Bounds, Context, DisplayId, Font, IntoElement, Pixels, Render, Size,
+    Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions, canvas, div, prelude::*,
+    px, size,
 };
 
 /// Frames drawn before recording starts: glyph atlas and caches are warm by then.
@@ -57,24 +65,31 @@ struct Args {
     font_size: f32,
     frames: usize,
     seconds: u64,
-    /// Index of the display to open the window on; the primary display if `None`.
+    /// Index of the display to open the window on. `None`: a display that is not the primary
+    /// one if there is one (see [`choose_display`]).
     display: Option<usize>,
-    /// Whether the window takes the keyboard focus when it opens.
+    /// Whether the window takes the keyboard focus when it opens. Off unless asked for.
     focus: bool,
 }
 
-fn parse_args() -> Result<Args, String> {
-    let mut args = Args {
-        mode: Mode::Idle,
-        cols: 80,
-        rows: 24,
-        font_size: 13.,
-        frames: 600,
-        seconds: 8,
-        display: None,
-        focus: true,
-    };
-    let mut input = std::env::args().skip(1);
+impl Default for Args {
+    fn default() -> Self {
+        Self {
+            mode: Mode::Idle,
+            cols: 80,
+            rows: 24,
+            font_size: 13.,
+            frames: 600,
+            seconds: 8,
+            display: None,
+            focus: false,
+        }
+    }
+}
+
+fn parse_args(input: impl IntoIterator<Item = String>) -> Result<Args, String> {
+    let mut args = Args::default();
+    let mut input = input.into_iter();
     while let Some(flag) = input.next() {
         let value = input.next().ok_or_else(|| format!("{flag} needs a value"))?;
         let invalid = || format!("invalid value for {flag}: {value}");
@@ -113,8 +128,46 @@ fn parse_args() -> Result<Args, String> {
     Ok(args)
 }
 
+/// The display to open the window on: the requested one, else the first display that is not
+/// the primary one. `None` leaves the choice to GPUI, which uses the primary display; that
+/// happens only when no other display exists or the requested index does not.
+fn choose_display<Id: Copy + PartialEq>(
+    requested: Option<usize>,
+    displays: &[Id],
+    primary: Option<Id>,
+) -> Option<Id> {
+    match requested {
+        Some(index) => displays.get(index).copied(),
+        None => displays.iter().copied().find(|display| Some(*display) != primary),
+    }
+}
+
+/// The options the demo window is opened with. It never asks for the focus unless
+/// `args.focus` is set.
+fn window_options(
+    args: &Args,
+    display: Option<DisplayId>,
+    content: Size<Pixels>,
+    cx: &App,
+) -> WindowOptions {
+    let defaults = WindowOptions::default();
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(display, content, cx))),
+        display_id: display,
+        titlebar: Some(TitlebarOptions {
+            title: Some(format!("grid_demo {}x{}", args.cols, args.rows).into()),
+            ..Default::default()
+        }),
+        focus: args.focus,
+        // GPUI limits an inactive window to about 30 frames per second. A measurement that
+        // does not take the focus must not measure that limit.
+        inactive_frame_interval: if args.focus { defaults.inactive_frame_interval } else { None },
+        ..defaults
+    }
+}
+
 fn main() {
-    let args = match parse_args() {
+    let args = match parse_args(std::env::args().skip(1)) {
         Ok(args) => args,
         Err(error) => {
             eprintln!("grid_demo: {error}");
@@ -142,35 +195,18 @@ fn main() {
             metrics.line_height * usize::from(args.rows),
         );
 
-        let display = args.display.and_then(|index| cx.displays().get(index).map(|d| d.id()));
-        let defaults = WindowOptions::default();
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(display, content, cx))),
-            display_id: display,
-            titlebar: Some(TitlebarOptions {
-                title: Some(format!("grid_demo {}x{}", args.cols, args.rows).into()),
-                ..Default::default()
-            }),
-            focus: args.focus,
-            // GPUI limits an inactive window to about 30 frames per second. A measurement
-            // that does not take the focus must not measure that limit.
-            inactive_frame_interval: if args.focus {
-                defaults.inactive_frame_interval
-            } else {
-                None
-            },
-            ..defaults
-        };
+        let displays: Vec<DisplayId> = cx.displays().iter().map(|display| display.id()).collect();
+        let primary = cx.primary_display().map(|display| display.id());
+        let display = choose_display(args.display, &displays, primary);
+        let options = window_options(&args, display, content, cx);
         let opened = cx.open_window(options, |window, cx| {
             cx.new(|cx| DemoView::new(args, font, family.to_owned(), window, cx))
         });
-        match opened {
-            Ok(_) if args.focus => cx.activate(true),
-            Ok(_) => {}
-            Err(error) => {
-                eprintln!("grid_demo: cannot open a window: {error}");
-                cx.quit();
-            }
+        // The application is never activated here: that would take the focus from whoever is
+        // using the machine. `--focus yes` only lets the new window have it.
+        if let Err(error) = opened {
+            eprintln!("grid_demo: cannot open a window: {error}");
+            cx.quit();
         }
     });
 }
@@ -455,7 +491,8 @@ impl RowBuilder {
     fn push(&mut self, text: &str, fg: CellColor, bg: CellColor, attrs: CellAttrs) -> &mut Self {
         let mut cells = 0;
         for cluster in clusters(text) {
-            if self.used + cells + cluster.cells > self.cols {
+            let end = u32::from(self.used) + u32::from(cells) + u32::from(cluster.cells);
+            if end > u32::from(self.cols) {
                 break;
             }
             self.row.text.push_str(cluster.text);
@@ -483,7 +520,7 @@ impl RowBuilder {
     /// Repeats `text` until the row is full.
     fn fill(&mut self, text: &str) -> &mut Self {
         let width: u16 = clusters(text).map(|cluster| cluster.cells).sum();
-        while width > 0 && self.used + width <= self.cols {
+        while width > 0 && u32::from(self.used) + u32::from(width) <= u32::from(self.cols) {
             self.plain(text);
         }
         self
@@ -615,4 +652,90 @@ fn live_row(frame: u64, cols: u16) -> (GridRow, u16) {
     let end = cols - row.remaining();
     debug_assert_eq!(cluster_cells("█"), 1);
     (row.finish(), end.min(cols - 1))
+}
+
+#[cfg(test)]
+mod tests {
+    //! The demo must not disturb the person at the machine (`docs/progress/wp/COMMON.md`).
+    //! These tests pin that without opening a window: `Cargo.toml` sets `test = true` for this
+    //! example, so they run with the crate's other tests.
+
+    use gpui::TestAppContext;
+
+    use super::*;
+
+    fn args(list: &[&str]) -> Result<Args, String> {
+        parse_args(list.iter().map(|argument| (*argument).to_owned()))
+    }
+
+    #[test]
+    fn the_window_takes_the_focus_only_when_asked() {
+        assert!(!Args::default().focus);
+        assert!(!args(&[]).unwrap().focus);
+        assert!(!args(&["--mode", "bench", "--cols", "200", "--rows", "60"]).unwrap().focus);
+        assert!(!args(&["--focus", "no"]).unwrap().focus);
+        assert!(args(&["--focus", "yes"]).unwrap().focus);
+        assert!(args(&["--focus", "maybe"]).is_err());
+        assert!(args(&["--focus"]).is_err());
+    }
+
+    #[test]
+    fn the_window_avoids_the_primary_display_when_there_is_another() {
+        // Displays are numbers here; `7` is the primary one.
+        assert_eq!(choose_display(None, &[7, 9], Some(7)), Some(9));
+        assert_eq!(choose_display(None, &[9, 7], Some(7)), Some(9));
+        assert_eq!(choose_display(None, &[7, 9, 11], Some(9)), Some(7));
+        // One display: there is nothing to avoid, and GPUI uses the primary display.
+        assert_eq!(choose_display(None, &[7], Some(7)), None);
+        assert_eq!(choose_display::<u32>(None, &[], None), None);
+        // An explicit `--display N` wins, the primary display included.
+        assert_eq!(choose_display(Some(0), &[7, 9], Some(7)), Some(7));
+        assert_eq!(choose_display(Some(1), &[7, 9], Some(7)), Some(9));
+        assert_eq!(choose_display(Some(5), &[7, 9], Some(7)), None);
+        assert_eq!(args(&["--display", "1"]).unwrap().display, Some(1));
+        assert_eq!(args(&[]).unwrap().display, None);
+    }
+
+    #[gpui::test]
+    fn window_options_ask_for_the_focus_only_when_asked(cx: &mut TestAppContext) {
+        let content = size(px(610.), px(384.));
+
+        let quiet = cx.update(|cx| window_options(&Args::default(), None, content, cx));
+        assert!(!quiet.focus, "the default window must not take the focus");
+        assert_eq!(quiet.inactive_frame_interval, None, "or the bench measures GPUI's limit");
+
+        let asked = Args { focus: true, ..Args::default() };
+        let focused = cx.update(|cx| window_options(&asked, None, content, cx));
+        assert!(focused.focus);
+        assert_eq!(
+            focused.inactive_frame_interval,
+            WindowOptions::default().inactive_frame_interval
+        );
+    }
+
+    /// The demo never activates the application, whatever its arguments: activating would
+    /// pull the window to the foreground. A call cannot be observed without a real window,
+    /// so this reads the source.
+    #[test]
+    fn the_demo_never_activates_the_application() {
+        let source = include_str!("grid_demo.rs");
+        // Built at run time, so that this test does not contain what it looks for.
+        for call in [["cx.acti", "vate("].concat(), [".activate_", "window("].concat()] {
+            assert!(!source.contains(&call), "grid_demo must not call `{call}..)`");
+        }
+    }
+
+    #[test]
+    fn the_demo_content_fits_its_grid() {
+        for cols in [1u16, 2, 3, 7, 80, 200] {
+            for index in 0..20 {
+                assert_eq!(mixed_row(index, cols).mismatch(cols), None, "row {index}, {cols} cols");
+            }
+            for frame in [0u64, 1, 7, 599, 100_000] {
+                let (row, cursor) = live_row(frame, cols);
+                assert_eq!(row.mismatch(cols), None, "live row, frame {frame}, {cols} cols");
+                assert!(cursor < cols);
+            }
+        }
+    }
 }

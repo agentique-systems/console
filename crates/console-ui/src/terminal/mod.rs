@@ -50,6 +50,7 @@ pub use metrics::{
     pick_family, terminal_font,
 };
 pub use snapshot::{
-    CellAttrs, CellColor, CursorShape, GridCursor, GridRow, GridSnapshot, StyleRun, region_text,
+    CellAttrs, CellColor, CursorShape, GridCursor, GridRow, GridSnapshot, REGION_TEXT_MAX_BYTES,
+    REGION_TEXT_MAX_ROWS, REGION_TEXT_TRUNCATED, StyleRun, region_text,
 };
 pub use theme::{ResolvedColors, TerminalTheme, resolve_color, resolve_colors};

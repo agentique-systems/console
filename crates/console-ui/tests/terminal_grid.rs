@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use console_ui::terminal::{
     CellAttrs, CellColor, CellMetrics, CursorShape, GridCache, GridCursor, GridOptions, GridRow,
-    GridSnapshot, GridStats, StyleRun, TerminalTheme, default_terminal_font, grid_size_for,
-    region_text, terminal_grid,
+    GridSnapshot, GridStats, REGION_TEXT_MAX_BYTES, REGION_TEXT_MAX_ROWS, REGION_TEXT_TRUNCATED,
+    StyleRun, TerminalTheme, default_terminal_font, grid_size_for, region_text, terminal_grid,
 };
 use gpui::accesskit::Node;
 use gpui::{
@@ -36,6 +36,9 @@ struct GridView {
     /// The grid that fits the window, computed in the last render.
     fitted: (u16, u16),
     renders: u64,
+    /// Test control: the view asks for an animation frame on every render, as an animating
+    /// view would. The grid itself never does.
+    animate: bool,
 }
 
 impl GridView {
@@ -49,6 +52,7 @@ impl GridView {
             metrics: None,
             fitted: (0, 0),
             renders: 0,
+            animate: false,
         }
     }
 }
@@ -59,6 +63,9 @@ impl Render for GridView {
         self.metrics = Some(metrics);
         self.fitted = grid_size_for(window.viewport_size(), &metrics);
         self.renders += 1;
+        if self.animate {
+            window.request_animation_frame();
+        }
 
         let grid = terminal_grid(
             Arc::clone(&self.snapshot),
@@ -360,30 +367,102 @@ fn only_rows_inside_the_visible_bounds_are_shaped_and_painted(cx: &mut TestAppCo
 
 // --- idle behaviour (spec §2.4 M-07) ------------------------------------------------------------
 
+/// Delivers the window's pending next-frame callbacks, as the platform does on its next frame,
+/// and returns how many there were.
+///
+/// The test platform has no frame loop: a frame asked for with `Window::on_next_frame` or
+/// `Window::request_animation_frame` is never delivered by itself, so `run_until_parked` and
+/// the render and paint counters cannot see it. The pending callbacks are the request.
+fn deliver_next_frame(cx: &mut VisualTestContext) -> usize {
+    cx.update(|window, cx| window.simulate_next_frame(cx))
+}
+
+/// Spec §2.4 M-07: with no change the grid asks for no frame and is not painted again.
+///
+/// What this test observes on the test platform:
+///
+/// * a frame request (`on_next_frame`, `request_animation_frame`): a pending next-frame
+///   callback, counted by [`deliver_next_frame`];
+/// * a view notification or a window refresh: another render and paint;
+/// * a timer: it fires when the clock is advanced, and would do one of the two above.
+///
+/// What it cannot observe: the real platform's frame source. The pinned GPUI wakes the UI
+/// thread on every compositor frame on Windows whether or not anything changed; that was
+/// measured in the real run (`docs/progress/spikes/M1-05-grid.md`, "Idle").
 #[gpui::test]
-fn an_unchanged_grid_is_not_painted_again(cx: &mut TestAppContext) {
+fn an_unchanged_grid_requests_no_frame_and_is_not_painted_again(cx: &mut TestAppContext) {
     let mut snapshot = numbered_snapshot(80, 24);
     snapshot.cursor = Some(GridCursor { col: 2, row: 3, shape: CursorShape::Block, visible: true });
     let (window, mut cx) = open(cx, snapshot);
     let renders = |cx: &VisualTestContext| window.read_with(cx, |view, _| view.renders).unwrap();
     assert_eq!((stats(window, &cx).paints, renders(&cx)), (1, 1));
+    assert_eq!(deliver_next_frame(&mut cx), 0, "painting the grid asked for a frame");
 
-    // Five seconds pass with no change: the element has no timer and asks for no frame.
+    // Five seconds pass with no change: no timer fires, no frame is asked for, nothing is
+    // rendered or painted.
     for _ in 0..50 {
         cx.executor().advance_clock(Duration::from_millis(100));
         cx.run_until_parked();
+        assert_eq!(deliver_next_frame(&mut cx), 0, "the idle grid asked for a frame");
     }
     assert_eq!((stats(window, &cx).paints, renders(&cx)), (1, 1));
 
-    // The harness does repaint when something changes, so the zero above is meaningful.
+    // Control: the harness does repaint when something changes, still without a frame request.
     set_snapshot(window, &mut cx, |snapshot| snapshot.rows[0].text.push('!'));
     assert_eq!((stats(window, &cx).paints, renders(&cx)), (2, 2));
+    assert_eq!(deliver_next_frame(&mut cx), 0);
+
+    // Control: a frame request is visible to this test. The view (not the grid) asks for an
+    // animation frame; the request is counted, and delivering it renders the view again.
+    window
+        .update(&mut cx, |view, _, cx| {
+            view.animate = true;
+            cx.notify();
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!((stats(window, &cx).paints, renders(&cx)), (3, 3));
+    assert_eq!(deliver_next_frame(&mut cx), 1, "the view's frame request must be observable");
+    cx.run_until_parked();
+    assert_eq!((stats(window, &cx).paints, renders(&cx)), (4, 4));
+}
+
+// --- cursor at the edge of the grid (spec §5.7) -------------------------------------------------
+
+/// A wide cluster in the last two representable columns ends at column 65536, which does not
+/// fit in `u16`. Painting a cursor on it must not overflow (a panic in debug builds).
+#[gpui::test]
+fn a_cursor_on_a_wide_cluster_at_the_last_column_is_painted(cx: &mut TestAppContext) {
+    let mut snapshot = numbered_snapshot(u16::MAX, 3);
+    // 65534 blanks, then a wide cluster: one cell more than the grid has.
+    snapshot.rows[0] = GridRow::plain(format!("{}日", " ".repeat(65_534)));
+    let cursor = |col, shape| Some(GridCursor { col, row: 0, shape, visible: true });
+    snapshot.cursor = cursor(65_534, CursorShape::Block);
+    let (window, mut cx) = open(cx, snapshot);
+    assert_eq!(stats(window, &cx).paints, 1);
+
+    let moves = [
+        (u16::MAX, CursorShape::Block),
+        (65_534, CursorShape::HollowBlock),
+        (65_533, CursorShape::Bar),
+        (u16::MAX, CursorShape::Underline),
+    ];
+    for (col, shape) in moves {
+        set_snapshot(window, &mut cx, |snapshot| snapshot.cursor = cursor(col, shape));
+    }
+    assert_eq!(stats(window, &cx).paints, 5);
 }
 
 // --- accessibility (spec §7.5) ------------------------------------------------------------------
 
-/// The grid element for `snapshot`, outside any window.
+/// The grid element for `snapshot`, outside any window, with a cache of its own.
 fn grid_element(snapshot: GridSnapshot, first_row: usize) -> impl Element {
+    grid_element_with(snapshot, first_row, GridCache::new())
+}
+
+/// The grid element for `snapshot`, outside any window. A view builds a new element on every
+/// render and hands each the same cache.
+fn grid_element_with(snapshot: GridSnapshot, first_row: usize, cache: GridCache) -> impl Element {
     let metrics = CellMetrics { cell_width: px(6.), line_height: px(13.), baseline: px(10.) };
     terminal_grid(
         Arc::new(snapshot),
@@ -395,7 +474,7 @@ fn grid_element(snapshot: GridSnapshot, first_row: usize) -> impl Element {
             font_size: FONT_SIZE,
             metrics,
             first_row,
-            cache: GridCache::new(),
+            cache,
         },
     )
 }
@@ -433,4 +512,54 @@ fn the_region_is_one_named_node_that_carries_its_text() {
     // Rows before `first_row` are not on screen and not in the value.
     let (_, node) = node_of(&grid_element(snapshot, 2));
     assert_eq!(node.value(), Some("row 0002 of plain text"));
+}
+
+/// GPUI asks an element for its accessibility node on every frame while assistive technology
+/// is connected. The text must not be assembled again each time.
+#[test]
+fn the_accessibility_text_is_built_once_per_revision() {
+    let cache = GridCache::new();
+    let snapshot = numbered_snapshot(80, 3);
+    let value_of = |snapshot: &GridSnapshot, first_row: usize| {
+        let element = grid_element_with(snapshot.clone(), first_row, cache.clone());
+        node_of(&element).1.value().map(str::to_owned)
+    };
+
+    // Many frames of one revision: one build.
+    for _ in 0..10 {
+        assert_eq!(value_of(&snapshot, 0), Some(region_text(&snapshot, 0)));
+    }
+    assert_eq!(cache.stats().region_text_builds, 1);
+
+    // Another first row is another text.
+    let from_row_1 = "row 0001 of plain text\nrow 0002 of plain text";
+    assert_eq!(value_of(&snapshot, 1).as_deref(), Some(from_row_1));
+    assert_eq!(cache.stats().region_text_builds, 2);
+
+    // A new revision is read again.
+    let mut next = snapshot.clone();
+    next.rows[2].text.push_str(" changed");
+    next.revision += 1;
+    for _ in 0..10 {
+        let value = value_of(&next, 0).expect("a value");
+        assert!(value.ends_with("row 0002 of plain text changed"), "{value}");
+    }
+    assert_eq!(cache.stats().region_text_builds, 3);
+}
+
+#[test]
+fn the_accessibility_text_is_bounded() {
+    // Far more rows than a screen has, each as wide as the grid.
+    let mut snapshot = numbered_snapshot(200, 20_000);
+    for row in &mut snapshot.rows {
+        row.text = format!("{:<200}|", row.text);
+    }
+    let (_, node) = node_of(&grid_element(snapshot, 0));
+    let value = node.value().expect("a value");
+    let mark = format!("\n{REGION_TEXT_TRUNCATED}");
+    let body = value.strip_suffix(&mark).expect("a cut text says so");
+    assert!(body.len() <= REGION_TEXT_MAX_BYTES, "{} bytes", body.len());
+    assert!(body.lines().count() <= REGION_TEXT_MAX_ROWS);
+    assert!(body.lines().all(|line| line.len() == 201), "rows are taken whole");
+    assert!(body.starts_with("row 0000 of plain text"));
 }

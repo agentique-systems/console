@@ -176,29 +176,63 @@ pub struct GridSnapshot {
     pub rows: Vec<GridRow>,
     /// The cursor, if the region has one.
     pub cursor: Option<GridCursor>,
-    /// Revision of the region this snapshot was taken at (spec §7.2: revision keys).
+    /// Revision of the region this snapshot was taken at (spec §7.2: revision keys). Two
+    /// snapshots of one region with the same revision must have the same rows: the
+    /// accessibility text of a region is cached by it.
     pub revision: u64,
 }
+
+/// The most rows [`region_text`] reads.
+pub const REGION_TEXT_MAX_ROWS: usize = 500;
+/// The most bytes of row text [`region_text`] returns: 64 KiB.
+pub const REGION_TEXT_MAX_BYTES: usize = 64 * 1024;
+/// The last line of a [`region_text`] that left rows out.
+pub const REGION_TEXT_TRUNCATED: &str = "…";
 
 /// The text of a region from `first_row` on, as assistive technology reads it (spec §7.5:
 /// "each block … and its output text"; "the alt screen exposes the current screen text").
 ///
 /// Trailing blanks of a row are dropped, rows are separated by a line feed, and a soft-wrapped
 /// row is joined to the next one without a break, so a wrapped line is read as one line.
+///
+/// # Bound
+///
+/// The text is one string handed to the platform's accessibility API, so it is bounded: at
+/// most [`REGION_TEXT_MAX_ROWS`] rows and [`REGION_TEXT_MAX_BYTES`] bytes of row text. Rows are
+/// taken whole from `first_row` until one of the bounds is reached (a first row that is longer
+/// than the byte bound by itself is cut at a character boundary). If anything was left out,
+/// the text ends with a line that holds only [`REGION_TEXT_TRUNCATED`]. A screen of any
+/// realistic size fits: 500 rows of 128 ASCII columns are 64 KiB.
 #[must_use]
 pub fn region_text(snapshot: &GridSnapshot, first_row: usize) -> String {
     let rows = snapshot.rows.get(first_row..).unwrap_or_default();
-    let mut text = String::with_capacity(rows.iter().map(|row| row.text.len() + 1).sum());
-    for (index, row) in rows.iter().enumerate() {
-        let is_last = index + 1 == rows.len();
-        if row.soft_wrapped && !is_last {
-            text.push_str(&row.text);
-        } else {
-            text.push_str(row.text.trim_end_matches(' '));
-            if !is_last {
-                text.push('\n');
+    let mut truncated = rows.len() > REGION_TEXT_MAX_ROWS;
+    let mut text = String::new();
+    // The break owed before the next row: none after a soft-wrapped row.
+    let mut separator = "";
+    for row in rows.iter().take(REGION_TEXT_MAX_ROWS) {
+        let line =
+            if row.soft_wrapped { row.text.as_str() } else { row.text.trim_end_matches(' ') };
+        if text.len() + separator.len() + line.len() > REGION_TEXT_MAX_BYTES {
+            truncated = true;
+            if text.is_empty() {
+                let mut end = REGION_TEXT_MAX_BYTES;
+                while !line.is_char_boundary(end) {
+                    end -= 1;
+                }
+                text.push_str(&line[..end]);
             }
+            break;
         }
+        text.push_str(separator);
+        text.push_str(line);
+        separator = if row.soft_wrapped { "" } else { "\n" };
+    }
+    // The last row read is the end of the text, soft-wrapped or not.
+    text.truncate(text.trim_end_matches(' ').len());
+    if truncated {
+        text.push('\n');
+        text.push_str(REGION_TEXT_TRUNCATED);
     }
     text
 }
@@ -279,6 +313,55 @@ mod tests {
         assert_eq!(region_text(&snapshot, 1), "two");
         assert_eq!(region_text(&snapshot, 2), "");
         assert_eq!(region_text(&snapshot, 99), "");
+    }
+
+    #[test]
+    fn region_text_reads_at_most_the_row_bound() {
+        let numbered = |count: usize| {
+            snapshot((0..count).map(|index| GridRow::plain(format!("row {index}"))).collect())
+        };
+        // Exactly at the bound: everything, and no mark.
+        let text = region_text(&numbered(REGION_TEXT_MAX_ROWS), 0);
+        assert_eq!(text.lines().count(), REGION_TEXT_MAX_ROWS);
+        assert!(text.ends_with("row 499"));
+
+        // One row more: the first 500 rows, then the mark.
+        let text = region_text(&numbered(REGION_TEXT_MAX_ROWS + 1), 0);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), REGION_TEXT_MAX_ROWS + 1);
+        assert_eq!(lines[REGION_TEXT_MAX_ROWS - 1], "row 499");
+        assert_eq!(lines[REGION_TEXT_MAX_ROWS], REGION_TEXT_TRUNCATED);
+
+        // The bound counts from `first_row`.
+        let text = region_text(&numbered(100_000), 99_000);
+        assert!(text.starts_with("row 99000\n"));
+        assert!(text.ends_with(&format!("row 99499\n{REGION_TEXT_TRUNCATED}")));
+    }
+
+    #[test]
+    fn region_text_returns_at_most_the_byte_bound() {
+        // 100 rows of 1000 bytes: 65 rows and their 64 breaks fit in 64 KiB, 66 do not.
+        let wide = snapshot((0..100).map(|_| GridRow::plain("x".repeat(1000))).collect());
+        let text = region_text(&wide, 0);
+        let mark = format!("\n{REGION_TEXT_TRUNCATED}");
+        let body = text.strip_suffix(&mark).expect("a truncated text ends with the mark");
+        assert_eq!(body.lines().count(), 65);
+        assert!(body.len() <= REGION_TEXT_MAX_BYTES);
+        assert!(body.lines().all(|line| line.len() == 1000), "rows are taken whole");
+
+        // Exactly the bound in one row: not truncated.
+        let exact = snapshot(vec![GridRow::plain("y".repeat(REGION_TEXT_MAX_BYTES))]);
+        assert_eq!(region_text(&exact, 0).len(), REGION_TEXT_MAX_BYTES);
+    }
+
+    #[test]
+    fn region_text_cuts_an_oversized_first_row_at_a_character_boundary() {
+        // 30,000 three-byte characters: 90,000 bytes. 65,536 is not a multiple of three.
+        let huge = snapshot(vec![GridRow::plain("日".repeat(30_000)), GridRow::plain("next")]);
+        let text = region_text(&huge, 0);
+        let body = text.strip_suffix(&format!("\n{REGION_TEXT_TRUNCATED}")).expect("the mark");
+        assert_eq!(body.len(), 65_535);
+        assert!(body.chars().all(|c| c == '日'));
     }
 
     #[test]

@@ -46,3 +46,9 @@ version = "0.1.14"
 
 [dependencies.tracing]
 workspace = true
+
+# The demo's own tests (it opens unfocused, off the primary display, and never activates itself)
+# run with the crate's tests. They open no window.
+[[example]]
+name = "grid_demo"
+test = true

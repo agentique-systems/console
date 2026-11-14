@@ -8,10 +8,16 @@
 # taken with PrintWindow, which asks the window itself for its content: nothing else that is on
 # the screen can end up in it, whatever covers the window.
 #
-# -Display N opens the windows on the N-th display, and -Focus no keeps them from taking the
-# keyboard focus, so that a run does not interrupt whoever is using the machine.
+# The machine is in use by a person (docs/progress/wp/COMMON.md). This script therefore
+#   * never gives a window the focus: the demo opens unfocused and never activates itself, and
+#     it is started without a console window of its own (-NoNewWindow). `-Focus yes` exists for
+#     a person who runs the script by hand;
+#   * leaves the display to the demo, which avoids the primary display when there is another
+#     one (`-Display N` picks one);
+#   * reads only the demo's own window, and never the screen;
+#   * starts no other program.
 #
-#   pwsh -NoProfile -File crates/console-ui/examples/grid_demo_measure.ps1 -Exe <grid_demo.exe> [-Screenshot <png>] [-Baseline <console.exe>] [-Display 1 -Focus no]
+#   pwsh -NoProfile -File crates/console-ui/examples/grid_demo_measure.ps1 -Exe <grid_demo.exe> [-Screenshot <png>] [-Display N]
 #
 # The window is found with EnumWindows, not UI Automation: a UI Automation client would switch
 # accessibility on in the app and make it draw a frame, which would spoil the idle measurement.
@@ -23,9 +29,7 @@ param(
   [double] $FontSize = 13,
   [int] $IdleSeconds = 8,
   [int] $Display = -1,
-  [ValidateSet('yes', 'no')] [string] $Focus = 'yes',
-  # Optional: another GPUI executable (console.exe) whose idle CPU is measured for comparison.
-  [string] $Baseline = ''
+  [ValidateSet('yes', 'no')] [string] $Focus = 'no'
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
@@ -74,7 +78,9 @@ namespace GridDemo {
 function Start-Demo([string[]] $Arguments, [string] $OutFile) {
   $Arguments += @('--focus', $Focus)
   if ($Display -ge 0) { $Arguments += @('--display', $Display) }
-  $process = Start-Process -FilePath $Exe -ArgumentList $Arguments -PassThru -RedirectStandardOutput $OutFile
+  # -NoNewWindow: the demo is a console-subsystem program, and a console window of its own would
+  # appear on the screen and could take the focus.
+  $process = Start-Process -FilePath $Exe -ArgumentList $Arguments -PassThru -NoNewWindow -RedirectStandardOutput $OutFile
   # Reading the handle now keeps the exit code readable after the process has gone.
   $null = $process.Handle
   $process
@@ -152,25 +158,6 @@ function Invoke-Idle([int] $Cols, [int] $Rows, [string] $ScreenshotPath) {
   Remove-Item -Path $out -ErrorAction SilentlyContinue
 }
 
-# Idle CPU of another GPUI program (the Console placeholder shell, which has no terminal grid),
-# measured the same way: what an idle GPUI window costs on this machine by itself.
-function Invoke-Baseline {
-  $process = Start-Process -FilePath $Baseline -PassThru
-  try {
-    Start-Sleep -Milliseconds 2500
-    $process.Refresh()
-    $cpuBefore = $process.TotalProcessorTime
-    $clock = [System.Diagnostics.Stopwatch]::StartNew()
-    Start-Sleep -Seconds 5
-    $process.Refresh()
-    $cpuAfter = $process.TotalProcessorTime
-    $cpuPercent = 100 * ($cpuAfter - $cpuBefore).TotalSeconds / $clock.Elapsed.TotalSeconds
-    Write-Output ("MEASURED baseline {0} idle cpu_percent_of_one_core={1:N3} cpu_ms={2:N1} working_set_mb={3:N1}" -f `
-        [System.IO.Path]::GetFileName($Baseline), $cpuPercent, ($cpuAfter - $cpuBefore).TotalMilliseconds, ($process.WorkingSet64 / 1MB))
-  }
-  finally { Stop-Demo $process }
-}
-
 # The machine is shared with other builds; the load of the whole machine is a condition of
 # every number below.
 function Write-Load([string] $When) {
@@ -190,7 +177,6 @@ Invoke-Bench 200 60
 Write-Load 'before idle'
 Invoke-Idle 80 24 $Screenshot
 Invoke-Idle 200 60 ''
-if ($Baseline) { Invoke-Baseline }
 
 $left = @(Get-Process -Name ([System.IO.Path]::GetFileNameWithoutExtension($Exe)) -ErrorAction SilentlyContinue)
 Write-Output "MEASURED processes_left_running=$($left.Count)"
