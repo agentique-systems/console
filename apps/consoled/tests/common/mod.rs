@@ -308,6 +308,11 @@ impl Raw {
         self.frames = Some(receiver);
     }
 
+    /// A second handle to the connection, for writing from another thread.
+    pub fn clone_stream(&self) -> Stream {
+        self.stream.try_clone().expect("clone")
+    }
+
     /// Writes arbitrary bytes.
     pub fn write_bytes(&mut self, bytes: &[u8]) {
         self.stream.write_all(bytes).expect("raw write");

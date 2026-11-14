@@ -251,6 +251,75 @@ fn twenty_thousand_pipelined_requests_are_all_answered_in_order() {
     assert_eq!(daemon.client().daemon_status().unwrap().client_count, 2);
 }
 
+/// The other half: a client that sends a flood of requests and reads its replies late. The
+/// daemon must hold the requests back, not drop replies and not disconnect the client, and
+/// must serve everybody else meanwhile. When the client reads, every reply is there, in order.
+#[test]
+fn a_client_that_reads_its_replies_late_is_held_back_and_not_disconnected() {
+    use std::io::Write;
+
+    const REQUESTS: u64 = 60_000;
+    let daemon = TestDaemon::start("late");
+    let other = daemon.client();
+    let mut raw = Raw::connect_unread(&daemon.channel);
+
+    // The handshake and the flood in one stream of bytes, far more than the pipe and the
+    // daemon's queue hold together.
+    let hello = console_protocol::handshake::hello(
+        pb::ClientKind::Cli,
+        "0.0.1-test",
+        CLIENT_SUPPORTED,
+        &[],
+    );
+    let frames = std::iter::once(pb::ClientFrame {
+        request_id: 1,
+        operation_id: Vec::new(),
+        body: Some(Request::Hello(hello)),
+    })
+    .chain((0..REQUESTS).map(|i| pb::ClientFrame {
+        request_id: 2 + i,
+        operation_id: Vec::new(),
+        body: Some(Request::Ping(pb::PingRequest { nonce: i })),
+    }));
+    let bytes = common::encode_frames(frames);
+    let mut stream = raw.clone_stream();
+    let writing = std::thread::spawn(move || stream.write_all(&bytes));
+
+    // Nobody reads the replies. The daemon answers what it has room for and then stops
+    // taking requests from this client, so the client's write does not finish.
+    assert!(wait_until(STEP, || client_count(&other) == 2), "the flooding client did not connect");
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(!writing.is_finished(), "the daemon took requests it had no room to answer");
+    assert_eq!(client_count(&other), 2, "the client was disconnected for reading late");
+    assert!(!daemon.log().contains("why="), "{}", daemon.log());
+    // Everybody else is served promptly.
+    let begun = Instant::now();
+    assert_eq!(other.ping(5).unwrap(), 5);
+    assert!(
+        begun.elapsed() < Duration::from_secs(2),
+        "another client waited {:?}",
+        begun.elapsed()
+    );
+
+    // Now the client reads: the acknowledgement, then every reply in order.
+    raw.start_reading();
+    assert!(matches!(
+        raw.recv(STEP),
+        Received::Frame(pb::ServerFrame { request_id: 1, body: Some(Reply::HelloAck(_)) })
+    ));
+    for i in 0..REQUESTS {
+        match raw.recv(STEP) {
+            Received::Frame(frame) => {
+                assert_eq!(frame.request_id, 2 + i, "replies out of order");
+                assert_eq!(frame.body, Some(Reply::Ping(pb::PingResponse { nonce: i })));
+            }
+            other => panic!("after {i} of {REQUESTS} replies: {other:?}"),
+        }
+    }
+    writing.join().unwrap().expect("the client's write");
+    assert_eq!(client_count(&other), 2);
+}
+
 // --- The log belongs to the lock holder (spec §6.7) ------------------------------------------
 
 /// A daemon that finds the channel taken leaves quietly: it must not rotate, truncate, or
