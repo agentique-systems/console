@@ -57,10 +57,10 @@ Status: `todo` → `running` → `review` → `merged` (or `blocked`). One row p
 | M1-06 | crate-implementer | `console-shell`: integration scripts, injection, OSC 7711 parser, live shell tests through pinned ConPTY | running | worktree | |
 | M1-07 | crate-implementer | `console-pty`: cross-platform `Pty` adapter (POSIX impl, contract tests, M0-04 follow-ups) | fix round 1 | worktree-agent-a7205a4abb96c5ab9 | APPROVE_WITH_FOLLOWUPS; cmd.exe /c argument injection, drop contract, kill exit code sent back |
 | M0-12 | test-hardener | Benchmarks: named-pipe round trip, frame-size sweep, gate-safe baselines | review | worktree-agent-acd5f89b5c0b44cb0 | pending |
-| M1-08 | crate-implementer | `console-platform::profiles`: shell and profile detection | **merged** (a6b29db) | pending removal | APPROVE_WITH_FOLLOWUPS → 4 fixed in round 1; gate pending on main |
+| M1-08 | crate-implementer | `console-platform::profiles`: shell and profile detection | **merged** (a6b29db) | removed | APPROVE_WITH_FOLLOWUPS → 4 fixed in round 1; gate (292 tests) + both cross checks + hygiene passed on main |
 | M1-09 | crate-implementer | `console-wsl` part 1: path translation, host channel protocol, install plan | fix round 1 | worktree-agent-a1506c5d707eec96d | CHANGES_REQUIRED: host could run as root on a root-default distro; bind verify to exec; redact Spawn Debug |
 | M1-10 | crate-implementer | `console-render::document`: client-side document model (deltas, row cache, fetch and window requests) | running | worktree | |
-| M1-11 | ui-implementer | `console-ui::blocks`: command header, status, trust badge, collapse, error block | running | worktree | |
+| M1-11 | ui-implementer | `console-ui::blocks`: command header, status, trust badge, collapse, error block | fix round 1 | worktree-agent-af70b7b4a98bdf0dd | CHANGES_REQUIRED: untrusted text bounded in columns but not bytes (combining-mark floods); status glyph and text not pinned by tests |
 | M1-12 | crate-implementer | `console-blocks::history`: compact block history with per-client reflow | running | worktree | |
 | M1-13 | crate-implementer | `console-blocks::engine`: session engine (scanner + segmentation + VT screens + history → document changes) | running | worktree | |
 
