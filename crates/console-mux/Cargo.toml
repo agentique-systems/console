@@ -16,6 +16,20 @@ thiserror.workspace = true
 tracing.workspace = true
 
 # --- WP M1-17 (session runtime) appends below this line ---------------------------------------
+# The PTY adapter a session owns, the injection plan it starts its shell with, and the session
+# environment (spec §6.6). The engine and the VT screen come from the tables above.
+console-platform.workspace = true
+console-pty.workspace = true
+console-shell.workspace = true
+
+[dev-dependencies]
+# Test payloads of the verified channel carry base64url text.
+base64.workspace = true
+proptest.workspace = true
+tempfile.workspace = true
+# Process CPU time for the idle test (spec M-07): std has no portable clock for it, and this
+# crate may not contain OS-specific code. Test-only; contract change request in the report.
+cpu-time = "1.0"
 
 # --- WP M1-18 (document publisher) appends below this line ------------------------------------
 
