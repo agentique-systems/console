@@ -3,8 +3,17 @@
 //!
 //! Pure string and lookup logic over a [`SystemView`]; it compiles and is tested on every host.
 //!
-//! Only local paths are probed (`X:\…`, `\\?\X:\…`). Relative entries would depend on the
-//! working directory, and a network share can block for as long as its server does.
+//! Only paths on local drives are probed. Two checks apply before the filesystem is touched:
+//!
+//! * the path must be a drive path (`X:\…`, `\\?\X:\…`): a relative entry would depend on the
+//!   working directory, and a UNC path names a server;
+//! * the drive must be a fixed local volume ([`SystemView::is_local_drive`]): a mapped network
+//!   drive looks like any other drive path, and a query on it can block for as long as its
+//!   server does. Removable and optical drives and letters without a volume are skipped too.
+//!
+//! Every filesystem query of these rules goes through [`Ctx`], which applies the second check.
+
+use std::cell::RefCell;
 
 use console_domain::{ExecEnv, LaunchSpec};
 
@@ -29,8 +38,9 @@ const WINDOWS_POWERSHELL_ENGINE_KEY: &str = r"SOFTWARE\Microsoft\PowerShell\3\Po
 /// Bounds on what one detection looks at, so a damaged environment cannot make it slow.
 const MAX_PATH_DIRS: usize = 512;
 const MAX_DISTRIBUTIONS: usize = 256;
-/// The WSL service's own limit (`WCHAR DistroName[257]` in `wslservice.idl`).
-const MAX_DISTRIBUTION_NAME: usize = 256;
+/// The longest distribution name accepted from the registry. The name ends up in ids, in the
+/// profile list, and on a command line, so only short plain names are taken.
+const MAX_DISTRIBUTION_NAME: usize = 64;
 
 /// `LxssDistributionStateInstalled` in `wslservice.idl`; other states are transient
 /// (installing, uninstalling, converting, …) or invalid.
@@ -132,9 +142,9 @@ pub(super) fn path_key(path: &str) -> String {
     path.strip_prefix(r"\\?\").unwrap_or(&path).to_lowercase()
 }
 
-/// A directory or file path that detection is willing to probe, normalized to backslashes
-/// without a trailing separator. `None`: empty, relative, on a network share, or not a plain
-/// path (control characters, `.` or `..` components).
+/// A drive path (`X:\…` or `\\?\X:\…`), normalized to backslashes without a trailing separator.
+/// `None`: empty, relative, a UNC path, or not a plain path (control characters, `.` or `..`
+/// components). This check is syntactic: whether the drive is local is [`Ctx::on_local_drive`].
 fn local_path(raw: &str) -> Option<String> {
     let path = raw.trim().trim_matches('"').trim().replace('/', "\\");
     let rest = path.strip_prefix(r"\\?\").unwrap_or(&path);
@@ -170,17 +180,26 @@ fn strip_dir_suffix<'a>(dir: &'a str, suffix: &str) -> Option<&'a str> {
     (matches && !root.is_empty()).then_some(root)
 }
 
-/// The system facts every Windows rule needs, read once.
+/// The system facts every Windows rule needs, read once, and the only way these rules reach
+/// the filesystem: every query is refused for a path that is not on a local drive.
 struct Ctx<'a> {
     sys: &'a dyn SystemView,
-    /// The local directories on `PATH`, in order, without duplicates.
+    /// The directories on `PATH` that are on local drives, in order, without duplicates.
     path_dirs: Vec<String>,
     /// `%SystemRoot%`, for example `C:\Windows`.
     system_root: String,
+    /// Whether each drive letter (`A` first) is local; asked at most once per letter.
+    drives: RefCell<[Option<bool>; 26]>,
 }
 
 impl<'a> Ctx<'a> {
     fn new(sys: &'a dyn SystemView) -> Self {
+        let mut ctx = Self {
+            sys,
+            path_dirs: Vec::new(),
+            system_root: r"C:\Windows".to_owned(),
+            drives: RefCell::new([None; 26]),
+        };
         let mut path_dirs: Vec<String> = Vec::new();
         let mut seen: Vec<String> = Vec::new();
         for dir in sys.env("PATH").unwrap_or_default().split(';').filter_map(local_path) {
@@ -188,21 +207,43 @@ impl<'a> Ctx<'a> {
                 break;
             }
             let key = path_key(&dir);
-            if !seen.contains(&key) {
+            if !seen.contains(&key) && ctx.on_local_drive(&dir) {
                 seen.push(key);
                 path_dirs.push(dir);
             }
         }
-        let system_root = ["SystemRoot", "windir"]
-            .iter()
-            .find_map(|name| sys.env(name).as_deref().and_then(local_path))
-            .unwrap_or_else(|| r"C:\Windows".to_owned());
-        Self { sys, path_dirs, system_root }
+        ctx.path_dirs = path_dirs;
+        if let Some(root) = ["SystemRoot", "windir"].iter().find_map(|name| ctx.env_dir(name)) {
+            ctx.system_root = root;
+        }
+        ctx
     }
 
-    /// A directory named by an environment variable, when it is a local path.
+    /// True when `path` (a drive path, see [`local_path`]) is on a fixed local volume. This is
+    /// asked before any filesystem query, because a query on a network drive can block.
+    fn on_local_drive(&self, path: &str) -> bool {
+        let rest = path.strip_prefix(r"\\?\").unwrap_or(path);
+        let Some(letter) = rest.chars().next().filter(char::is_ascii_alphabetic) else {
+            return false;
+        };
+        let letter = letter.to_ascii_uppercase();
+        // The filter above makes `letter` one of `'A'..='Z'`, so the index is within 0..26.
+        let index = usize::from(letter as u8 - b'A');
+        let mut drives = self.drives.borrow_mut();
+        *drives[index].get_or_insert_with(|| self.sys.is_local_drive(letter))
+    }
+
+    fn file_exists(&self, path: &str) -> bool {
+        self.on_local_drive(path) && self.sys.file_exists(path)
+    }
+
+    fn dir_entries(&self, path: &str) -> Vec<String> {
+        if self.on_local_drive(path) { self.sys.dir_entries(path) } else { Vec::new() }
+    }
+
+    /// A directory named by an environment variable, when it is a path on a local drive.
     fn env_dir(&self, name: &str) -> Option<String> {
-        self.sys.env(name).as_deref().and_then(local_path)
+        self.sys.env(name).as_deref().and_then(local_path).filter(|dir| self.on_local_drive(dir))
     }
 
     /// `%name%\rest` when that file exists.
@@ -211,7 +252,7 @@ impl<'a> Ctx<'a> {
     }
 
     fn existing(&self, path: String) -> Option<String> {
-        self.sys.file_exists(&path).then_some(path)
+        self.file_exists(&path).then_some(path)
     }
 
     /// The first `PATH` directory that holds `file`.
@@ -220,6 +261,9 @@ impl<'a> Ctx<'a> {
     }
 
     fn file_version(&self, path: &str) -> Option<String> {
+        if !self.on_local_drive(path) {
+            return None;
+        }
         self.sys.file_version(path).and_then(|version| clean_version(&version))
     }
 
@@ -265,7 +309,6 @@ impl<'a> Ctx<'a> {
     fn msi_pwsh(&self, program_files: &str) -> Option<String> {
         let base = join(program_files, "PowerShell");
         let mut versions: Vec<(bool, u32, String)> = self
-            .sys
             .dir_entries(&base)
             .into_iter()
             .filter_map(|name| {
@@ -314,7 +357,7 @@ impl<'a> Ctx<'a> {
         for dir in &self.path_dirs {
             if let Some(root) =
                 strip_dir_suffix(dir, r"usr\bin").or_else(|| strip_dir_suffix(dir, "bin"))
-                && self.sys.file_exists(&join(dir, "bash.exe"))
+                && self.file_exists(&join(dir, "bash.exe"))
             {
                 roots.push(root.to_owned());
             }
@@ -332,7 +375,10 @@ impl<'a> Ctx<'a> {
         for (hive, key) in GIT_KEYS {
             match self.sys.registry_value(hive, key, "InstallPath") {
                 Some(RegValue::String(value)) => match local_path(&value) {
-                    Some(root) => roots.push(root),
+                    Some(root) if self.on_local_drive(&root) => roots.push(root),
+                    Some(_) => out.warn(format!(
+                        "{key}: InstallPath {value:?} is not on a local drive; ignored"
+                    )),
                     None => out
                         .warn(format!("{key}: InstallPath {value:?} is not a local path; ignored")),
                 },
@@ -345,14 +391,14 @@ impl<'a> Ctx<'a> {
         roots.extend(self.scoop_app("git"));
         for dir in &self.path_dirs {
             if let Some(root) = strip_dir_suffix(dir, "cmd")
-                && self.sys.file_exists(&join(dir, "git.exe"))
+                && self.file_exists(&join(dir, "git.exe"))
             {
                 roots.push(root.to_owned());
             }
         }
         roots.extend(self.path_bash_roots().into_iter().filter(|root| {
-            self.sys.file_exists(&join(root, r"cmd\git.exe"))
-                || self.sys.file_exists(&join(root, "git-bash.exe"))
+            self.file_exists(&join(root, r"cmd\git.exe"))
+                || self.file_exists(&join(root, "git-bash.exe"))
         }));
         roots.iter().find_map(|root| self.bash_in(root, &[r"bin\bash.exe", r"usr\bin\bash.exe"]))
     }
@@ -370,7 +416,7 @@ impl<'a> Ctx<'a> {
         roots.extend(
             self.path_bash_roots()
                 .into_iter()
-                .filter(|root| self.sys.file_exists(&join(root, "msys2_shell.cmd"))),
+                .filter(|root| self.file_exists(&join(root, "msys2_shell.cmd"))),
         );
         roots.iter().find_map(|root| self.bash_in(root, &[r"usr\bin\bash.exe"]))
     }
@@ -434,26 +480,29 @@ fn wsl_distributions(sys: &dyn SystemView, out: &mut Collector) {
     for guid in &guids {
         let key = format!("{LXSS_KEY}\\{guid}");
         let value = |name: &str| sys.registry_value(RegHive::CurrentUser, &key, name);
+        // Registry text is never repeated raw in a warning: the subkey name is reduced to
+        // plain characters, and a rejected distribution name is not repeated at all.
+        let shown = plain(guid);
 
         let name = match value("DistributionName") {
             Some(RegValue::String(name)) if is_distribution_name(&name) => name,
-            Some(RegValue::String(name)) => {
-                out.warn(format!("Lxss\\{guid:?}: unusable DistributionName {name:?}; skipped"));
+            Some(RegValue::String(_)) => {
+                out.warn(format!("Lxss\\{shown}: unusable DistributionName; skipped"));
                 continue;
             }
             Some(_) => {
-                out.warn(format!("Lxss\\{guid:?}: DistributionName is not a string; skipped"));
+                out.warn(format!("Lxss\\{shown}: DistributionName is not a string; skipped"));
                 continue;
             }
             None => {
-                out.warn(format!("Lxss\\{guid:?}: no DistributionName; skipped"));
+                out.warn(format!("Lxss\\{shown}: no DistributionName; skipped"));
                 continue;
             }
         };
         // WSL matches distribution names without case, so two registrations of one name
         // cannot both be started by name.
-        if distributions.iter().any(|known| known.name.to_lowercase() == name.to_lowercase()) {
-            out.warn(format!("Lxss\\{guid:?}: distribution {name:?} is registered twice; skipped"));
+        if distributions.iter().any(|known| known.name.eq_ignore_ascii_case(&name)) {
+            out.warn(format!("Lxss\\{shown}: distribution {name} is registered twice; skipped"));
             continue;
         }
 
@@ -462,11 +511,11 @@ fn wsl_distributions(sys: &dyn SystemView, out: &mut Collector) {
             None | Some(RegValue::Dword(2)) => WslVersion::Two,
             Some(RegValue::Dword(0 | 1)) => WslVersion::One,
             Some(RegValue::Dword(other)) => {
-                out.warn(format!("Lxss\\{guid:?}: unknown WSL version {other} for {name:?}"));
+                out.warn(format!("Lxss\\{shown}: unknown WSL version {other} for {name}"));
                 WslVersion::Unknown
             }
             Some(_) => {
-                out.warn(format!("Lxss\\{guid:?}: Version of {name:?} is not a number"));
+                out.warn(format!("Lxss\\{shown}: Version of {name} is not a number"));
                 WslVersion::Unknown
             }
         };
@@ -476,7 +525,7 @@ fn wsl_distributions(sys: &dyn SystemView, out: &mut Collector) {
             // The WSL service reads a missing value as "invalid".
             None => Some("no state".to_owned()),
             Some(_) => {
-                out.warn(format!("Lxss\\{guid:?}: State of {name:?} is not a number"));
+                out.warn(format!("Lxss\\{shown}: State of {name} is not a number"));
                 Some("unreadable state".to_owned())
             }
         };
@@ -487,7 +536,10 @@ fn wsl_distributions(sys: &dyn SystemView, out: &mut Collector) {
     if let Some(guid) = default_guid
         && !default_seen
     {
-        out.warn(format!("Lxss: DefaultDistribution {guid:?} is not a usable registration"));
+        out.warn(format!(
+            "Lxss: DefaultDistribution {} is not a usable registration",
+            plain(&guid)
+        ));
     }
 
     distributions.sort_by_key(|d| (!d.is_default, d.name.to_lowercase(), d.name.clone()));
@@ -496,12 +548,26 @@ fn wsl_distributions(sys: &dyn SystemView, out: &mut Collector) {
     }
 }
 
-/// A name that can be passed to WSL: not empty, within WSL's length limit, and printable.
+/// A distribution name taken from the registry: 1 to 64 of `A-Z a-z 0-9 . _ -`, not starting
+/// with `-` or `.`.
+///
+/// The registry is not trusted to hold a sane name, and the name is shown in the profile list,
+/// used in ids, and later passed on a command line. So no spaces, no control, formatting, or
+/// bidirectional characters (which can make a list entry read as something else), and no
+/// leading `-` (which a command line would read as an option).
 fn is_distribution_name(name: &str) -> bool {
+    let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
     !name.is_empty()
-        && name.chars().count() <= MAX_DISTRIBUTION_NAME
-        && name.trim() == name
-        && !name.chars().any(char::is_control)
+        && name.len() <= MAX_DISTRIBUTION_NAME
+        && name.chars().all(allowed)
+        && !name.starts_with(['-', '.'])
+}
+
+/// Registry text reduced to something safe to put in a warning: plain ASCII letters, digits,
+/// and `{ } - . _`; anything else becomes `?`, and long text is cut.
+fn plain(text: &str) -> String {
+    let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '{' | '}' | '-' | '.' | '_');
+    text.chars().take(40).map(|c| if allowed(c) { c } else { '?' }).collect()
 }
 
 fn wsl_profile(distribution: Distribution) -> DetectedProfile {
@@ -582,12 +648,44 @@ mod tests {
     }
 
     #[test]
-    fn distribution_names_must_be_printable_and_bounded() {
-        assert!(is_distribution_name("Ubuntu-24.04"));
-        assert!(is_distribution_name("docker-desktop"));
-        assert!(!is_distribution_name(""));
-        assert!(!is_distribution_name(" Ubuntu"));
-        assert!(!is_distribution_name("Ubu\nntu"));
+    fn distribution_names_are_short_plain_ascii() {
+        for good in ["Ubuntu", "Ubuntu-24.04", "docker-desktop", "my_distro", "a", "9front"] {
+            assert!(is_distribution_name(good), "{good:?}");
+        }
+        assert!(is_distribution_name(&"x".repeat(MAX_DISTRIBUTION_NAME)));
+        for bad in [
+            "",
+            " Ubuntu",
+            "Ubuntu ",
+            "Ubuntu LTS",
+            "Ubu\nntu",
+            "Ubu\u{0}ntu",
+            // An option, a hidden name, and a relative path, if read by something else.
+            "-d",
+            "--exec",
+            ".hidden",
+            "..",
+            // Bidirectional and zero-width formatting, and look-alike letters.
+            "Ubu\u{202e}utn",
+            "Ubuntu\u{200b}",
+            "Ubuntu\u{feff}",
+            "Ubunt\u{0443}",
+            // Shell and path punctuation.
+            "a/b",
+            "a\\b",
+            "a;b",
+            "a\"b",
+            "$(x)",
+        ] {
+            assert!(!is_distribution_name(bad), "{bad:?}");
+        }
         assert!(!is_distribution_name(&"x".repeat(MAX_DISTRIBUTION_NAME + 1)));
+    }
+
+    #[test]
+    fn registry_text_in_warnings_is_reduced_to_plain_characters() {
+        assert_eq!(plain("{1165c548-f820-4a1d}"), "{1165c548-f820-4a1d}");
+        assert_eq!(plain("a\u{202e}b\nc d\\e"), "a?b?c?d?e");
+        assert_eq!(plain(&"x".repeat(100)).len(), 40);
     }
 }

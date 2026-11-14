@@ -44,8 +44,13 @@ struct Fake {
     subkeys: BTreeMap<(RegHive, String), Vec<String>>,
     passwd: Option<String>,
     etc_shells: Option<String>,
-    /// Every path asked about, in order.
+    /// Drive letters (upper case) that are not fixed local volumes: mapped network drives,
+    /// removable drives, letters without a volume. Every other letter is local.
+    remote_drives: BTreeSet<char>,
+    /// Every path asked about (existence, directory listing, version), in order.
     probed: RefCell<Vec<String>>,
+    /// Every drive letter asked about, in order.
+    drives_asked: RefCell<Vec<char>>,
 }
 
 impl Fake {
@@ -147,6 +152,24 @@ impl Fake {
         self.etc_shells = Some(text.to_owned());
         self
     }
+
+    fn remote_drive(mut self, letter: char) -> Self {
+        self.remote_drives.insert(letter.to_ascii_uppercase());
+        self
+    }
+
+    /// The drive letter of a Windows drive path, upper case.
+    fn drive_of(path: &str) -> Option<char> {
+        let rest = path.strip_prefix(r"\\?\").unwrap_or(path);
+        let mut chars = rest.chars();
+        let letter = chars.next().filter(char::is_ascii_alphabetic)?;
+        (chars.next() == Some(':')).then(|| letter.to_ascii_uppercase())
+    }
+
+    /// True when `path` is on a drive this fake calls remote.
+    fn on_remote_drive(&self, path: &str) -> bool {
+        Fake::drive_of(path).is_some_and(|letter| self.remote_drives.contains(&letter))
+    }
 }
 
 impl SystemView for Fake {
@@ -165,7 +188,13 @@ impl SystemView for Fake {
     }
 
     fn file_version(&self, path: &str) -> Option<String> {
+        self.probed.borrow_mut().push(path.to_owned());
         self.versions.get(&self.key(path)).cloned()
+    }
+
+    fn is_local_drive(&self, letter: char) -> bool {
+        self.drives_asked.borrow_mut().push(letter);
+        self.windows && letter.is_ascii_uppercase() && !self.remote_drives.contains(&letter)
     }
 
     fn registry_value(&self, hive: RegHive, key: &str, name: &str) -> Option<RegValue> {
@@ -674,6 +703,68 @@ fn only_local_absolute_paths_are_probed() {
     assert_eq!(program(&detection, "host:pwsh"), r"C:\Quoted Dir\pwsh.exe");
 }
 
+#[test]
+fn nothing_on_a_drive_that_is_not_local_is_ever_touched() {
+    // A mapped network drive (`Z:`) looks like any drive path, but a query on it blocks for as
+    // long as its server does. `Y:` stands for a removable or optical drive, `X:` for a letter
+    // without a volume. Everything points at them, and every file "exists" there.
+    let fake = Fake {
+        all_files: true,
+        ..Fake::windows()
+            .remote_drive('Z')
+            .remote_drive('Y')
+            .remote_drive('X')
+            .env("PATH", r"Z:\bin;z:\Git\cmd;Y:\tools;\\?\Z:\usr\bin;X:\msys64\usr\bin")
+            .env("SystemRoot", r"Z:\Windows")
+            .env("windir", r"Y:\Windows")
+            .env("SystemDrive", "Z:")
+            .env("ComSpec", r"Z:\Windows\System32\cmd.exe")
+            .env("ProgramFiles", r"Z:\Program Files")
+            .env("ProgramW6432", r"Y:\Program Files")
+            .env("ProgramFiles(x86)", r"X:\Program Files (x86)")
+            .env("LOCALAPPDATA", r"Z:\Users\u\AppData\Local")
+            .env("USERPROFILE", r"Z:\Users\u")
+            .env("SCOOP", r"Y:\scoop")
+            .dir(r"Z:\Program Files\PowerShell", &["7"])
+            .string(RegHive::LocalMachine, GIT_KEY, "InstallPath", r"Z:\Git")
+            .string(RegHive::CurrentUser, GIT_KEY, "InstallPath", r"\\?\Y:\Git")
+    };
+    let detection = windows(&fake);
+
+    let probed = fake.probed.borrow();
+    for path in probed.iter() {
+        assert!(!fake.on_remote_drive(path), "touched a path on a drive that is not local: {path}");
+    }
+    // Only the built-in fallbacks on `C:` were looked at, and they are what is found.
+    assert!(!probed.is_empty());
+    assert_eq!(ids(&detection), ["host:powershell", "host:cmd", "host:msys2"]);
+    assert_eq!(program(&detection, "host:powershell"), WINPS);
+    assert_eq!(program(&detection, "host:cmd"), CMD);
+    assert_eq!(program(&detection, "host:msys2"), MSYS2_BASH);
+    // The registered Git installations are reported, since the user may wonder where Git went.
+    let about_git: Vec<&String> =
+        detection.warnings.iter().filter(|w| w.contains("not on a local drive")).collect();
+    assert_eq!(about_git.len(), 2, "{:?}", detection.warnings);
+
+    // Each drive is asked about once, however many paths name it.
+    let mut asked = fake.drives_asked.borrow().clone();
+    let total = asked.len();
+    asked.sort_unstable();
+    asked.dedup();
+    assert_eq!(asked.len(), total, "a drive was asked about twice: {:?}", fake.drives_asked);
+    assert!(asked.contains(&'Z') && asked.contains(&'C'));
+
+    // The same machine with those drives local finds everything there instead.
+    let local = Fake { remote_drives: BTreeSet::new(), ..fake.clone() };
+    let detection = windows(&local);
+    assert_eq!(program(&detection, "host:pwsh"), r"Z:\bin\pwsh.exe");
+    assert_eq!(
+        program(&detection, "host:powershell"),
+        r"Z:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+    );
+    assert_eq!(program(&detection, "host:git-bash"), r"Z:\Git\bin\bash.exe");
+}
+
 // --- Windows: WSL distributions from the registry (spec §6.8 "Discovery") ----------------
 
 #[test]
@@ -835,14 +926,52 @@ fn malformed_wsl_registrations_warn_and_never_panic() {
     assert_eq!(ids(&detection), ["host:powershell", "wsl:Ubuntu"]);
     one_warning_about(&detection, "DistributionName is not a string");
 
-    let long = "x".repeat(300);
-    for bad in ["", " ", "Ubu\nntu", " padded ", long.as_str()] {
+    // Only short names of `A-Z a-z 0-9 . _ -` that do not start with `-` or `.` are taken:
+    // the name is shown in a list, used in ids, and later passed on a command line.
+    let long = "x".repeat(65);
+    let bad_names = [
+        "",
+        " ",
+        "Ubu\nntu",
+        " padded ",
+        "Ubuntu LTS",
+        "-d",
+        "--exec",
+        ".hidden",
+        "Evil\u{202e}utnubU",
+        "Ubuntu\u{200b}",
+        "Ubunt\u{0443}",
+        "a/b",
+        "$(reboot)",
+        long.as_str(),
+    ];
+    for bad in bad_names {
         let fake =
             with_extra_key().string(RegHive::CurrentUser, &key(GUID_B), "DistributionName", bad);
         let detection = windows(&fake);
         assert_eq!(ids(&detection), ["host:powershell", "wsl:Ubuntu"], "{bad:?}");
         one_warning_about(&detection, "unusable DistributionName");
+        // The rejected name is not repeated in the warning.
+        if !bad.trim().is_empty() {
+            assert!(!detection.warnings[0].contains(bad), "{:?}", detection.warnings);
+        }
     }
+    // The longest name that is taken.
+    let longest = "x".repeat(64);
+    let fake =
+        with_extra_key().string(RegHive::CurrentUser, &key(GUID_B), "DistributionName", &longest);
+    let detection = windows(&fake);
+    assert_eq!(
+        profile(&detection, &format!("wsl:{longest}")).launch.env,
+        ExecEnv::Wsl { distro: longest.clone() }
+    );
+    no_warnings(&detection);
+
+    // A subkey name is registry text as well: it reaches a warning only as plain characters.
+    let odd_key = "{bad\u{202e}\nkey}";
+    let fake = base().subkeys(RegHive::CurrentUser, LXSS, &[GUID_A, odd_key]);
+    let detection = windows(&fake);
+    one_warning_about(&detection, "Lxss\\{bad??key}: no DistributionName");
 
     // The same name registered twice (WSL compares names without case): one profile.
     let fake =
@@ -914,8 +1043,9 @@ fn malformed_wsl_registrations_warn_and_never_panic() {
 #[test]
 fn a_huge_lxss_key_is_read_up_to_a_bound() {
     let guids: Vec<String> = (0..400).map(|n| format!("{{{n:08}}}")).collect();
+    let names: Vec<String> = (0..400).map(|n| format!("distro-{n:03}")).collect();
     let registrations: Vec<(&str, &str, u32)> =
-        guids.iter().map(|guid| (guid.as_str(), guid.as_str(), 2)).collect();
+        guids.iter().zip(&names).map(|(guid, name)| (guid.as_str(), name.as_str(), 2)).collect();
     let detection = windows(&Fake::windows().distros(&registrations));
     assert_eq!(detection.profiles.len(), 256);
     assert!(detection.warnings.iter().any(|w| w.contains("only the first 256")));
@@ -1364,7 +1494,18 @@ fn any_env_value() -> impl Strategy<Value = String> {
     ]
 }
 
-const REG_STRINGS: &[&str] = &["Ubuntu", "ubuntu", "docker-desktop", "Debian", GUID_A, GUID_B];
+const REG_STRINGS: &[&str] = &[
+    "Ubuntu",
+    "ubuntu",
+    "docker-desktop",
+    "Debian",
+    "-d",
+    ".hidden",
+    "Ubuntu LTS",
+    "Ubu\u{202e}ntu",
+    GUID_A,
+    GUID_B,
+];
 const GUIDS: &[&str] = &[GUID_A, GUID_B, GUID_C];
 const VERSION_DIRS: &[&str] = &["7", "6", "8", "7-preview", "07", "4294967296", "-preview"];
 const GIT_KEYS: &[&str] = &[GIT_KEY, GIT_KEY_32];
@@ -1377,6 +1518,18 @@ fn any_reg_value() -> impl Strategy<Value = RegValue> {
         2 => any_path().prop_map(RegValue::String),
         2 => interesting(REG_STRINGS).prop_map(RegValue::String),
         1 => Just(RegValue::Other),
+    ]
+}
+
+const DISTRO_NAMES: &[&str] = &["Ubuntu", "Debian", "docker-desktop", "Ubuntu-24.04"];
+
+/// One value of a WSL registration: often what the WSL service writes, sometimes anything.
+fn any_distro_value() -> impl Strategy<Value = (&'static str, RegValue)> {
+    prop_oneof![
+        3 => interesting(DISTRO_NAMES).prop_map(|name| ("DistributionName", RegValue::String(name))),
+        2 => Just(("State", RegValue::Dword(1))),
+        1 => Just(("Version", RegValue::Dword(2))),
+        3 => (prop::sample::select(DISTRO_VALUES), any_reg_value()),
     ]
 }
 
@@ -1403,17 +1556,20 @@ fn any_fake() -> impl Strategy<Value = (Fake, HostOs)> {
         prop::collection::vec((hive, prop::sample::select(GIT_KEYS), any_reg_value()), 0..3);
     let lxss_default = prop::option::of(any_reg_value());
     let distros = prop::option::of(prop::collection::vec(
-        (
-            any_guid(),
-            prop::collection::vec((prop::sample::select(DISTRO_VALUES), any_reg_value()), 0..4),
-        ),
+        (any_guid(), prop::collection::vec(any_distro_value(), 0..5)),
         0..6,
     ));
     let passwd = prop::option::of(any_path());
     let etc_shells =
         prop::option::of(prop::collection::vec(any_path(), 0..8).prop_map(|l| l.join("\n")));
     // `(every file exists, start from a machine's standard environment)`.
-    let flags = (prop::bool::weighted(0.15), any::<bool>());
+    // Then `(drive C: is not local, drive D: is not local)`.
+    let flags = (
+        prop::bool::weighted(0.15),
+        any::<bool>(),
+        prop::bool::weighted(0.1),
+        prop::bool::weighted(0.2),
+    );
 
     (os, env, files, dirs, git_values, lxss_default, distros, passwd, etc_shells, flags).prop_map(
         |(
@@ -1426,7 +1582,7 @@ fn any_fake() -> impl Strategy<Value = (Fake, HostOs)> {
             distros,
             passwd,
             etc_shells,
-            (all_files, standard_env),
+            (all_files, standard_env, c_remote, d_remote),
         )| {
             let base = match (standard_env, os) {
                 (false, _) => Fake::default(),
@@ -1435,6 +1591,12 @@ fn any_fake() -> impl Strategy<Value = (Fake, HostOs)> {
             };
             let mut fake =
                 Fake { windows: os == HostOs::Windows, all_files, passwd, etc_shells, ..base };
+            if c_remote {
+                fake = fake.remote_drive('C');
+            }
+            if d_remote {
+                fake = fake.remote_drive('D');
+            }
             for (name, value) in env {
                 fake = fake.env(name, &value);
             }
@@ -1527,6 +1689,14 @@ proptest! {
         // Deterministic.
         prop_assert_eq!(&detect_with(&fake, os), &detection);
 
+        // On Windows, only drive paths on local drives are ever touched.
+        if os == HostOs::Windows {
+            for path in fake.probed.borrow().iter() {
+                prop_assert!(Fake::drive_of(path).is_some(), "not a drive path: {path:?}");
+                prop_assert!(!fake.on_remote_drive(path), "on a drive that is not local: {path:?}");
+            }
+        }
+
         // Unique ids.
         let unique: BTreeSet<&str> = ids(&detection).into_iter().collect();
         prop_assert_eq!(unique.len(), detection.profiles.len());
@@ -1581,7 +1751,14 @@ proptest! {
                     prop_assert_eq!(&found.id, &format!("wsl:{distro}"));
                     prop_assert!(found.launch.program.is_empty());
                     prop_assert!(found.launch.args.is_empty());
-                    prop_assert!(!distro.is_empty() && !distro.chars().any(char::is_control));
+                    // A plain short name: nothing that could pass for an option or
+                    // disguise a list entry.
+                    prop_assert!((1..=64).contains(&distro.len()), "{distro:?}");
+                    prop_assert!(
+                        distro.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)),
+                        "{distro:?}"
+                    );
+                    prop_assert!(!distro.starts_with(['-', '.']), "{distro:?}");
                 }
             }
         }

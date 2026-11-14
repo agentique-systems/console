@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use console_domain::ExecEnv;
-use console_platform::profiles::{Detection, ProfileSource, ShellFamily, detect};
+use console_platform::profiles::{
+    Detection, HostOs, HostSystem, ProfileSource, ShellFamily, SystemView, detect, detect_with,
+};
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
 use windows::core::PCWSTR;
@@ -195,6 +197,69 @@ fn detect_finds_this_machines_shells_and_defaults_to_powershell_7() {
 
     // The real system gives the same answer twice.
     assert_eq!(detect(), detection);
+}
+
+/// Spec §6.6: sessions are spawned with a rebuilt environment, which can differ from the
+/// environment of a long-running daemon. A caller passes that environment in, and then the
+/// process environment is not consulted at all.
+#[test]
+fn an_explicit_environment_replaces_the_process_environment() {
+    let system_root = std::env::var("SystemRoot").expect("SystemRoot is set on Windows");
+
+    // Names compare without case, as on Windows; a name given twice keeps its last value.
+    let explicit = HostSystem::with_env([
+        ("Path", r"C:\first"),
+        ("PATH", r"C:\last"),
+        ("SystemRoot", system_root.as_str()),
+    ]);
+    assert_eq!(explicit.env("path").as_deref(), Some(r"C:\last"));
+    assert_eq!(explicit.env("SYSTEMROOT").as_deref(), Some(system_root.as_str()));
+    // Set in this process (it is how the tests find their profile directory), absent from
+    // the explicit environment: not visible.
+    assert!(std::env::var_os("USERPROFILE").is_some());
+    assert_eq!(explicit.env("USERPROFILE"), None);
+    assert_eq!(HostSystem::with_env::<_, &str, &str>([]).env("SystemRoot"), None);
+    // The process view still reads the process.
+    assert_eq!(HostSystem::new().env("SystemRoot").as_deref(), Some(system_root.as_str()));
+    assert_eq!(HostSystem::new().env("a=b"), None);
+    assert_eq!(HostSystem::new().env(""), None);
+
+    // Detection through it: with only `SystemRoot`, no PATH, and no profile directories, the
+    // shells at fixed system locations are found and PowerShell 7 as a dotnet tool is not.
+    let bare = detect_with(
+        &HostSystem::with_env([("SystemRoot", system_root.as_str())]),
+        HostOs::current(),
+    );
+    describe(&bare);
+    assert!(bare.profiles.iter().any(|profile| profile.id == "host:powershell"));
+    assert!(bare.profiles.iter().any(|profile| profile.id == "host:cmd"));
+    let dotnet_pwsh = env_path("USERPROFILE").map(|home| home.join(r".dotnet\tools\pwsh.exe"));
+    let Some(dotnet_pwsh) = dotnet_pwsh.filter(|path| path.is_file()) else {
+        println!("SKIP: no pwsh dotnet global tool on this machine");
+        return;
+    };
+    assert!(
+        !bare.profiles.iter().any(|p| same_path(&p.launch.program, &dotnet_pwsh)),
+        "the process environment leaked into a detection with an explicit environment"
+    );
+
+    // Adding the profile directory to the explicit environment brings it back, through the
+    // dotnet-tools probe rather than PATH.
+    let user_profile = std::env::var("USERPROFILE").expect("checked above");
+    let with_profile = detect_with(
+        &HostSystem::with_env([
+            ("SystemRoot", system_root.as_str()),
+            ("USERPROFILE", user_profile.as_str()),
+        ]),
+        HostOs::current(),
+    );
+    let pwsh = with_profile
+        .profiles
+        .iter()
+        .find(|profile| profile.id == "host:pwsh")
+        .expect("pwsh is found through the explicit USERPROFILE");
+    assert!(same_path(&pwsh.launch.program, &dotnet_pwsh), "{:?}", pwsh.launch.program);
+    assert_eq!(with_profile.default_id.as_deref(), Some("host:pwsh"));
 }
 
 #[test]

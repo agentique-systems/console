@@ -20,7 +20,18 @@
 //! * A WSL profile names the distribution only. Its shell is read inside the distribution by
 //!   the session host (spec §6.8), so its program is empty and its family is
 //!   [`ShellFamily::Other`].
+//!
+//! # Which environment detection reads
+//!
+//! [`detect`] reads the environment of the calling process. In a long-running daemon that
+//! environment is as old as the daemon: a `PATH` changed since then (a shell installed, a
+//! directory added) is not seen, and it can differ from the environment sessions are spawned
+//! with, which is rebuilt at each spawn (spec §6.6). A caller that has the rebuilt environment
+//! should pass it in: `detect_with(&HostSystem::with_env(vars), HostOs::current())`. Only
+//! [`SystemView::env`] changes; files and the registry are always read live.
 
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::time::Instant;
 
 use console_domain::{ExecEnv, LaunchSpec};
@@ -31,6 +42,11 @@ mod host_unix;
 mod host_win;
 mod unix_rules;
 mod win_rules;
+
+#[cfg(unix)]
+use host_unix as host;
+#[cfg(windows)]
+use host_win as host;
 
 /// The kind of shell a profile starts; selects the integration script (spec §11.1 rule 5:
 /// integration is per shell, not per OS).
@@ -174,20 +190,107 @@ pub trait SystemView {
     fn passwd_shell(&self) -> Option<String>;
     /// The text of `/etc/shells` (Unix). `None`: the file does not exist.
     fn etc_shells(&self) -> Option<String>;
+    /// True when the drive letter (`'A'..='Z'`) names a fixed local volume (Windows). False
+    /// for network, removable, and optical drives, and for letters without a volume: a file
+    /// query on those can block for as long as a server or a device does. The Windows rules
+    /// ask this before any other query about a path on that drive. Always false on Unix.
+    fn is_local_drive(&self, letter: char) -> bool;
+}
+
+/// The machine this process runs on, as a [`SystemView`]: the real filesystem, registry, and
+/// passwd database, with either the process environment or an explicit one (spec §6.6: the
+/// environment sessions are spawned with is rebuilt, and can differ from the daemon's own).
+#[derive(Debug, Clone, Default)]
+pub struct HostSystem {
+    /// `None`: the environment of this process. Keys are in the form [`Self::env_key`] gives.
+    env: Option<BTreeMap<String, String>>,
+}
+
+impl HostSystem {
+    /// The real system with the environment of this process.
+    #[must_use]
+    pub fn new() -> Self {
+        Self { env: None }
+    }
+
+    /// The real system with an explicit environment, for example the rebuilt login
+    /// environment (spec §6.6). The process environment is then not consulted at all. Names
+    /// compare without case on Windows; a name given twice keeps its last value.
+    #[must_use]
+    pub fn with_env<I, K, V>(vars: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<OsStr>,
+        V: AsRef<OsStr>,
+    {
+        let env = vars
+            .into_iter()
+            .map(|(name, value)| {
+                let name = Self::env_key(&name.as_ref().to_string_lossy());
+                (name, value.as_ref().to_string_lossy().into_owned())
+            })
+            .collect();
+        Self { env: Some(env) }
+    }
+
+    /// The form in which variable names are compared: Windows ignores their case.
+    fn env_key(name: &str) -> String {
+        if cfg!(windows) { name.to_uppercase() } else { name.to_owned() }
+    }
+}
+
+impl SystemView for HostSystem {
+    fn env(&self, name: &str) -> Option<String> {
+        match &self.env {
+            Some(env) => env.get(&Self::env_key(name)).cloned(),
+            // A name that is empty or has `=` or NUL cannot be a variable.
+            None if name.is_empty() || name.contains(['=', '\0']) => None,
+            None => std::env::var_os(name).map(|value| value.to_string_lossy().into_owned()),
+        }
+    }
+
+    fn file_exists(&self, path: &str) -> bool {
+        host::file_exists(path)
+    }
+
+    fn dir_entries(&self, path: &str) -> Vec<String> {
+        host::dir_entries(path)
+    }
+
+    fn file_version(&self, path: &str) -> Option<String> {
+        host::file_version(path)
+    }
+
+    fn registry_value(&self, hive: RegHive, key: &str, name: &str) -> Option<RegValue> {
+        host::registry_value(hive, key, name)
+    }
+
+    fn registry_subkeys(&self, hive: RegHive, key: &str) -> Option<Vec<String>> {
+        host::registry_subkeys(hive, key)
+    }
+
+    fn passwd_shell(&self) -> Option<String> {
+        host::passwd_shell()
+    }
+
+    fn etc_shells(&self) -> Option<String> {
+        host::etc_shells()
+    }
+
+    fn is_local_drive(&self, letter: char) -> bool {
+        host::is_local_drive(letter)
+    }
 }
 
 /// Detects profiles on this machine (spec §10.5, F-043).
 ///
-/// Never spawns a process and never blocks on a service: it reads files, the environment, and
-/// on Windows the registry. It is cheap enough to call on first run and on demand.
+/// Never spawns a process and never blocks on a service: it reads files, the environment of
+/// this process, and on Windows the registry. It is cheap enough to call on first run and on
+/// demand. See the module documentation for when to pass an explicit environment instead.
 #[must_use]
 pub fn detect() -> Detection {
     let started = Instant::now();
-    #[cfg(windows)]
-    let system = host_win::HostSystem;
-    #[cfg(unix)]
-    let system = host_unix::HostSystem;
-    let detection = detect_with(&system, HostOs::current());
+    let detection = detect_with(&HostSystem::new(), HostOs::current());
     for warning in &detection.warnings {
         tracing::warn!(warning = warning.as_str(), "profile detection");
     }
