@@ -1,0 +1,64 @@
+//! The GUI as a client of the daemon (spec §6.1, §6.5, §6.7, §7.1).
+//!
+//! A window is a *projection* of daemon state. This module keeps that projection current: it
+//! connects (starting the daemon if it is absent), follows one daemon-owned toy resource, and
+//! after losing the connection reconnects by itself and resumes without a gap.
+//!
+//! | Part | What it is |
+//! |---|---|
+//! | [`apply_toy_event`], [`ToyState`] | the pure reducer: replay, snapshot, duplicates, gaps |
+//! | [`reconnect_delay`] | when to try again: at once, then doubling up to a cap |
+//! | [`Connector`], [`Link`] | the seam to the IPC client; a scripted fake in tests |
+//! | [`ClientConnector`] | the real connector, over `console-client` |
+//! | [`DaemonConnection`] | the GPUI entity views observe; it runs the connection worker |
+//! | [`DaemonStatus`], [`display_line`] | the status and its text; daemon strings are sanitised |
+//!
+//! # Rules this module keeps
+//!
+//! * **The GUI owns nothing** (spec §4.5, §6.1). Closing a window drops the worker and with it
+//!   the connection. No request that stops the daemon or destroys a resource exists in
+//!   [`Link`], so no code path here can send one.
+//! * **Nothing blocks the main thread.** The worker is a background task; the blocking client
+//!   library runs on helper threads; results reach a view as an entity update.
+//! * **Nothing polls** (spec §2.4 M-07). The worker is woken by an event of the connection or
+//!   by the backoff timer, the view by a change of what it shows. A connected window with a
+//!   quiet resource requests no frame.
+//! * **No gap, no duplicate** (spec §6.5 "Reliability"). Every event is applied through
+//!   [`apply_toy_event`]; a gap, a closed event stream, a failed request and a lost connection
+//!   all lead to the same thing: connect again and subscribe after the last applied event.
+//! * **Daemon strings are data** (spec §13.2): see [`display_line`].
+//!
+//! # Attaching another view to the same connection
+//!
+//! The worker owns the [`Link`]; nothing else talks to the daemon. A view that needs more of
+//! the daemon (a terminal session, a document) extends three places, in this order: a request
+//! and an event in [`Link`] and [`LinkEvent`], the worker's loop, and the projection the
+//! worker publishes, which [`DaemonConnection`] hands to its observers. Requests that a view
+//! sends while the connection is up (input, resize) need a queue from the entity to the
+//! worker; the worker then waits for "the next event or the next command", still without
+//! polling.
+//!
+//! Nothing in this module is platform-specific.
+
+mod backoff;
+mod client;
+mod connection;
+mod link;
+mod status;
+mod toy;
+mod watch;
+mod worker;
+
+pub use backoff::{
+    INCOMPATIBLE_RETRY_DELAY, RECONNECT_DELAY_CAP, RECONNECT_DELAY_STEP, STABLE_CONNECTION,
+    reconnect_delay,
+};
+pub use client::{ClientConnector, DaemonStart};
+pub use connection::DaemonConnection;
+pub use link::{ConnectError, Connector, DaemonIdentity, Link, LinkError, LinkEvent, LinkFuture};
+pub use status::{
+    DETAIL_MAX_COLS, DaemonStatus, ERROR_MAX_COLS, INSIDE_JOB_WARNING, VERSION_MAX_COLS,
+    display_line, toy_label,
+};
+pub use toy::{Applied, ToyEvent, ToyState, apply_toy_event};
+pub use worker::TOY_TICK_INTERVAL_MS;

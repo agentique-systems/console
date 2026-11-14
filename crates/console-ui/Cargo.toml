@@ -61,3 +61,19 @@ workspace = true
 
 [dependencies.console-render]
 workspace = true
+
+# --- WP M0-10: daemon connection (`src/daemon`) --------------------------------------------------
+# The client side of the IPC: connect or start the daemon, handshake, requests, event stream
+# (spec §6.5, §6.7). It is the only way this crate reaches the daemon.
+[dependencies.console-client]
+workspace = true
+
+# Wakes the connection worker from the client's reader thread, and the view from the worker,
+# without polling (spec §2.4 M-07). Not a new package in the build: GPUI depends on the same
+# version. Not in the workspace table yet (contract change request in the M0-10 report).
+[dependencies.async-channel]
+version = "2.5"
+
+# The reducer of the toy resource is tested against a model of the daemon's event log.
+[dev-dependencies.proptest]
+workspace = true

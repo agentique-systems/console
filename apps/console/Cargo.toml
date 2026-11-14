@@ -11,6 +11,9 @@ publish.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 console-protocol.workspace = true
+# Only for `spawn::broker_helper_main`, the hook every executable that may start the daemon
+# runs first in `main` (spec §6.7). The daemon itself is reached through console-ui.
+console-platform.workspace = true
 # All GPUI code lives in console-ui (spec §7.1); this binary does not depend on GPUI itself.
 console-ui.workspace = true
 
