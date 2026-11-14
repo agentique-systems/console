@@ -12,7 +12,10 @@ console-domain.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-criterion.workspace = true
+# Local pin, not `workspace = true` (0.8): criterion 0.8 depends on `alloca`, whose build script
+# compiles C and so breaks the unix cross checks of every test target on a host without a C
+# cross compiler. 0.7 is pure Rust. See the contract change request in the M1-03 report.
+criterion = "0.7"
 proptest.workspace = true
 
 [[bench]]

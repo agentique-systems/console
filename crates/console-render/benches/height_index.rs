@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use console_domain::BlockId;
 use console_render::{BlockEstimate, HeightIndex, LayoutKey, Viewport, subscription_window};
-use criterion::{BenchmarkId, Criterion, criterion_group};
+use criterion::{BenchmarkId, Criterion};
 
 const KEY: LayoutKey = LayoutKey { width_cols: 120, metrics: 1 };
 const OTHER_KEY: LayoutKey = LayoutKey { width_cols: 100, metrics: 1 };
@@ -194,21 +194,30 @@ fn bench_operations(c: &mut Criterion) {
         index.set_layout_key(KEY);
 
         // One whole frame, for a pane that follows output and for one scrolled into history.
+        // The frame is stationary: the active block's size cycles and measured heights
+        // alternate around the estimate, so every frame does the same amount of work.
         for (pane, start) in [("following", Viewport::new(VIEWPORT)), ("scrolled", viewports[3])] {
             let mut viewport = start;
             let mut index = build(shape, console_render::DEFAULT_FANOUT);
+            let active = shape.blocks - 1;
             let mut revision = 1u64;
+            let mut active_lines = 1u64;
             let mut tick = 0u64;
             let mut direction = -1i64;
+            let mut frames = 0u64;
+            let mut laid_out = 0u64;
             c.bench_function(&format!("frame/{}/{pane}", shape.name), |b| {
                 b.iter(|| {
-                    // 1. A metadata delta: the active block grew by a line.
+                    tick += 1;
+                    frames += 1;
+                    // 1. A metadata delta: the active block has a new revision and size.
                     revision += 1;
+                    active_lines = 1 + revision % 40;
                     index.update(
-                        bid(shape.blocks - 1),
+                        bid(active),
                         revision,
                         BlockEstimate {
-                            line_count: revision,
+                            line_count: active_lines,
                             wrapped_rows_hint: None,
                             chrome: CHROME,
                         },
@@ -216,7 +225,6 @@ fn bench_operations(c: &mut Criterion) {
                     viewport.on_content_changed(&index);
                     // 2. A wheel tick (the scrolled pane only: the following pane stays put).
                     if pane == "scrolled" {
-                        tick += 1;
                         if tick.is_multiple_of(3) {
                             direction = -direction;
                         }
@@ -225,18 +233,23 @@ fn bench_operations(c: &mut Criterion) {
                     // 3. What to lay out and what to subscribe to.
                     let visible = viewport.visible(&index, OVERDRAW);
                     let window = subscription_window(&index, &visible, 32);
-                    // 4. Every visible block was laid out: record its height.
+                    // 4. Every visible block was laid out: record a height that differs from
+                    //    the one recorded in the previous frame.
                     for block in &visible.blocks {
-                        index.set_measured(
-                            block.id,
-                            block.revision,
-                            KEY,
-                            block.height + 1 + tick % 2,
-                        );
+                        let n = block.index as u64;
+                        let lines = if n == active { active_lines } else { (shape.lines)(n) };
+                        let height = lines * ROW + CHROME + 1 + tick % 2;
+                        index.set_measured(block.id, block.revision, KEY, height);
                     }
+                    laid_out += visible.blocks.len() as u64;
                     black_box(window)
                 });
             });
+            println!(
+                "frame/{}/{pane}: {:.1} blocks measured per frame on average",
+                shape.name,
+                laid_out as f64 / frames.max(1) as f64
+            );
         }
     }
 }
@@ -325,14 +338,12 @@ fn report_memory() {
     }
 }
 
-criterion_group! {
-    name = benches;
-    config = config();
-    targets = bench_build, bench_operations, bench_fanout, bench_flat_vec
-}
-
 fn main() {
     report_memory();
-    benches();
-    Criterion::default().configure_from_args().final_summary();
+    let mut criterion = config().configure_from_args();
+    bench_build(&mut criterion);
+    bench_operations(&mut criterion);
+    bench_fanout(&mut criterion);
+    bench_flat_vec(&mut criterion);
+    criterion.final_summary();
 }

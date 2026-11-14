@@ -80,6 +80,11 @@ pub struct LayoutKey {
 
 /// What the daemon reports about a block before its content is fetched (spec §5.6, §6.5
 /// "metadata deltas (heights, line counts, lifecycle)").
+///
+/// In the wire protocol (`session.proto`, contract C-1.0) these come from `BlockInfo`:
+/// `line_count` is `BlockInfo.line_count`, and `wrapped_rows_hint` is `BlockInfo.row_count`
+/// (rows at the subscriber's width). This crate does not depend on the protocol crate; the
+/// subscription coordinator does the mapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct BlockEstimate {
     /// Number of logical lines in the block.
