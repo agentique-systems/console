@@ -9,38 +9,56 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use crate::compare::GateOptions;
-use crate::result::{MachineConditions, baseline_dir, default_results_dir};
+use crate::result::{
+    MachineConditions, baseline_dir, default_results_dir, default_run_id, is_valid_run_id,
+};
+
+/// The largest `--threshold` the gate accepts: 50 %. Spec §2.4 sets 10 %; a larger tolerance
+/// can be a deliberate, signed-off choice for a noisy metric, but a threshold that lets a
+/// metric get half as bad again is no gate at all, so it is refused as a usage error.
+pub const MAX_THRESHOLD: f64 = 0.5;
 
 /// Usage text of `bench-compare`.
 pub const GATE_USAGE: &str = "\
 usage: bench-compare [--baseline <dir>] [--current <dir>] [--threshold <fraction>]
-                     [--allow-missing] [--allow-new] [--allow-different-machine]
-                     [--allow-shared-baseline]
+                     [--allow-missing] [--allow-new] [--allow-different-cpu]
+                     [--allow-different-os-build] [--allow-shared-baseline]
+                     [--allow-dirty-current]
        bench-compare --save-baseline --conditions quiet|shared [--baseline <dir>] [--current <dir>]
 
 Compare (default): judges every <metric>.json in --current against the baseline of the same
 name and exits
   0  when at least one metric was compared and nothing failed,
-  1  when a metric regressed, could not be compared, has no baseline, or is missing,
-  2  on a usage or I/O error.
+  1  when a metric regressed, could not be compared, has no baseline, or is missing, or
+     when the current results are not one clean run on one machine,
+  2  on a usage or I/O error, and when both directories are the same.
 
   --baseline <dir>        default: benchmarks/baselines/<platform>/ of this source tree
   --current <dir>         default: $CONSOLE_BENCH_OUT, else <temp>/console-bench/<platform>/
-  --threshold <fraction>  default: 0.10 (spec 2.4: regressions beyond 10 % fail)
+  --threshold <fraction>  default: 0.10 (spec 2.4: regressions beyond 10 % fail);
+                          from 0 to 0.5
   --allow-missing         a baseline without a current result is skipped, not a failure
   --allow-new             a current result without a baseline is reported, not a failure
-  --allow-different-machine
-                          compare although the CPU model or the OS build differs
+  --allow-different-cpu   compare although the CPU model or the logical core count differs
+  --allow-different-os-build
+                          compare although the OS product or the OS build differs (another
+                          update revision of the same build, Windows 10.0.19045.<revision>,
+                          is always compared and printed as a note)
   --allow-shared-baseline compare against baselines taken on a shared machine; the verdict
                           is then indicative only
+  --allow-dirty-current   compare although the current results were measured on a working
+                          tree with uncommitted changes, or at more than one commit
 
-Results with different batch sizes, units, gate statistics, or build profiles are never
-comparable.
+Never comparable, whatever is allowed: results with different batch sizes, units, gate
+statistics, or build profiles; results from an unknown machine; a gate value of zero.
+The current results must carry one run ID: files left over from an earlier run fail the
+gate (use a fresh --out directory, or one --run-id for every suite of a run).
 
 Save: stores every result in --current as the baseline in --baseline and exits
   0  when every result was stored,
   1  when a result was refused (then nothing is stored): measured on a dirty working tree,
-     unknown commit, results of several commits, no samples, or an unreadable file,
+     unknown commit or machine, results of several runs, commits, or machines, no samples,
+     or an unreadable file,
   2  on a usage or I/O error.
 
   --conditions quiet|shared
@@ -49,10 +67,14 @@ Save: stores every result in --current as the baseline in --baseline and exits
 
 /// Usage text of the result-writing bench targets (after `--`).
 pub const SUITE_USAGE: &str = "\
-usage: ... --bench <codec_p95|ipc_roundtrip> -- [--out <dir>] [--condition <key>=<value>]...
+usage: ... --bench <codec_p95|ipc_roundtrip> -- [--out <dir>] [--run-id <id>]
+                                               [--condition <key>=<value>]...
 
   --out <dir>             where result files go; default: $CONSOLE_BENCH_OUT, else
                           <temp>/console-bench/<platform>/ (outside the repository)
+  --run-id <id>           stamped into every result; default: unique per invocation. Give
+                          every suite of one run the same ID: bench-compare accepts a
+                          directory only when all its results carry one run ID
   --condition <k>=<v>     recorded in every result, e.g. load=\"two builds, one game\"
 
 A run never writes into the repository. To store a run as the baseline:
@@ -107,10 +129,11 @@ impl GateArgs {
                     options.compare.threshold = text
                         .parse::<f64>()
                         .ok()
-                        .filter(|t| t.is_finite() && *t >= 0.0)
+                        .filter(|t| (0.0..=MAX_THRESHOLD).contains(t))
                         .ok_or_else(|| {
                             format!(
-                                "--threshold {text:?} is not a non-negative fraction such as 0.10"
+                                "--threshold {text:?} is not a fraction from 0 to \
+                                 {MAX_THRESHOLD} such as 0.10"
                             )
                         })?;
                     compare_only.push(arg);
@@ -123,8 +146,16 @@ impl GateArgs {
                     options.allow_new = true;
                     compare_only.push(arg);
                 }
-                "--allow-different-machine" => {
-                    options.compare.allow_different_machine = true;
+                "--allow-different-cpu" => {
+                    options.compare.allow_different_cpu = true;
+                    compare_only.push(arg);
+                }
+                "--allow-different-os-build" => {
+                    options.compare.allow_different_os_build = true;
+                    compare_only.push(arg);
+                }
+                "--allow-dirty-current" => {
+                    options.allow_dirty_current = true;
                     compare_only.push(arg);
                 }
                 "--allow-shared-baseline" => {
@@ -173,6 +204,9 @@ pub struct SuiteArgs {
     pub bench_mode: bool,
     /// Directory the results are written to.
     pub out: PathBuf,
+    /// The run ID stamped into every result: `--run-id`, or one that is unique to this
+    /// invocation.
+    pub run_id: String,
     /// Extra conditions recorded in every result.
     pub conditions: BTreeMap<String, String>,
 }
@@ -182,6 +216,7 @@ impl SuiteArgs {
     pub fn parse(args: impl IntoIterator<Item = String>) -> Result<SuiteArgs, String> {
         let mut bench_mode = false;
         let mut out = None;
+        let mut run_id = None;
         let mut conditions = BTreeMap::new();
         let mut args = args.into_iter();
         while let Some(arg) = args.next() {
@@ -189,6 +224,15 @@ impl SuiteArgs {
                 // Passed by `cargo bench` to every bench target.
                 "--bench" => bench_mode = true,
                 "--out" => out = Some(PathBuf::from(value_of(&arg, &mut args)?)),
+                "--run-id" => {
+                    let id = value_of(&arg, &mut args)?;
+                    if !is_valid_run_id(&id) {
+                        return Err(format!(
+                            "--run-id {id:?} is not 1-64 ASCII letters, digits, '.', '_' or '-'"
+                        ));
+                    }
+                    run_id = Some(id);
+                }
                 "--condition" => {
                     let text = value_of(&arg, &mut args)?;
                     let (key, value) = text
@@ -209,7 +253,12 @@ impl SuiteArgs {
                 other => return Err(format!("unknown argument {other:?}")),
             }
         }
-        Ok(SuiteArgs { bench_mode, out: out.unwrap_or_else(default_results_dir), conditions })
+        Ok(SuiteArgs {
+            bench_mode,
+            out: out.unwrap_or_else(default_results_dir),
+            run_id: run_id.unwrap_or_else(default_run_id),
+            conditions,
+        })
     }
 }
 
@@ -238,8 +287,10 @@ mod tests {
         assert_eq!(options.compare.threshold, 0.10);
         assert!(!options.allow_missing);
         assert!(!options.allow_new);
-        assert!(!options.compare.allow_different_machine);
+        assert!(!options.compare.allow_different_cpu);
+        assert!(!options.compare.allow_different_os_build);
         assert!(!options.compare.allow_shared_baseline);
+        assert!(!options.allow_dirty_current);
         assert_eq!(options, GateOptions::default());
         assert_eq!(options.compare, CompareOptions::strict(DEFAULT_THRESHOLD));
     }
@@ -269,8 +320,10 @@ mod tests {
         for (flag, check) in [
             ("--allow-missing", (|o: &GateOptions| o.allow_missing) as fn(&GateOptions) -> bool),
             ("--allow-new", |o| o.allow_new),
-            ("--allow-different-machine", |o| o.compare.allow_different_machine),
+            ("--allow-different-cpu", |o| o.compare.allow_different_cpu),
+            ("--allow-different-os-build", |o| o.compare.allow_different_os_build),
             ("--allow-shared-baseline", |o| o.compare.allow_shared_baseline),
+            ("--allow-dirty-current", |o| o.allow_dirty_current),
         ] {
             let options = compare_options(&GateArgs::parse(args(&[flag])).unwrap());
             assert!(check(&options), "{flag}");
@@ -278,8 +331,10 @@ mod tests {
             let on = [
                 options.allow_missing,
                 options.allow_new,
-                options.compare.allow_different_machine,
+                options.compare.allow_different_cpu,
+                options.compare.allow_different_os_build,
                 options.compare.allow_shared_baseline,
+                options.allow_dirty_current,
             ];
             assert_eq!(on.iter().filter(|b| **b).count(), 1, "{flag}: {options:?}");
         }
@@ -293,6 +348,12 @@ mod tests {
             &["--threshold", "-0.1"],
             &["--threshold", "NaN"],
             &["--threshold", "inf"],
+            // A threshold nobody can exceed is not a gate.
+            &["--threshold", "0.51"],
+            &["--threshold", "100"],
+            &["--threshold", "1e9"],
+            // The flag that was split in two.
+            &["--allow-different-machine"],
             &["--baseline"],
             &["--current"],
             &["--alow-missing"],
@@ -301,6 +362,17 @@ mod tests {
         ] {
             assert!(GateArgs::parse(args(bad)).is_err(), "{bad:?} was accepted");
         }
+    }
+
+    #[test]
+    fn the_threshold_is_bounded() {
+        for (text, value) in [("0", 0.0), ("0.10", 0.10), ("0.5", MAX_THRESHOLD)] {
+            let parsed = GateArgs::parse(args(&["--threshold", text])).unwrap();
+            assert_eq!(compare_options(&parsed).compare.threshold, value);
+        }
+        let err = GateArgs::parse(args(&["--threshold", "0.6"])).unwrap_err();
+        assert!(err.contains("from 0 to 0.5"), "{err}");
+        assert_eq!(MAX_THRESHOLD, 0.5);
     }
 
     #[test]
@@ -334,6 +406,7 @@ mod tests {
             &["--save-baseline", "--conditions", "quiet", "--allow-new"],
             &["--save-baseline", "--conditions", "quiet", "--threshold", "0.5"],
             &["--save-baseline", "--conditions", "quiet", "--allow-shared-baseline"],
+            &["--save-baseline", "--conditions", "quiet", "--allow-dirty-current"],
         ] {
             assert!(GateArgs::parse(args(bad)).is_err(), "{bad:?} was accepted");
         }
@@ -345,6 +418,18 @@ mod tests {
         assert!(!parsed.bench_mode);
         assert_eq!(parsed.out, default_results_dir());
         assert!(parsed.conditions.is_empty());
+        // Every invocation is its own run unless it is told otherwise.
+        assert!(is_valid_run_id(&parsed.run_id), "{}", parsed.run_id);
+        assert!(parsed.run_id.ends_with(&format!("-{}", std::process::id())));
+    }
+
+    #[test]
+    fn suites_of_one_run_can_share_a_run_id() {
+        let parsed = SuiteArgs::parse(args(&["--bench", "--run-id", "ci-4711"])).unwrap();
+        assert_eq!(parsed.run_id, "ci-4711");
+        for bad in [&["--run-id"][..], &["--run-id", ""], &["--run-id", "two words"]] {
+            assert!(SuiteArgs::parse(args(bad)).is_err(), "{bad:?} was accepted");
+        }
     }
 
     #[test]

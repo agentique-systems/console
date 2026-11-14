@@ -8,7 +8,7 @@
 //!
 //! ```text
 //! pwsh scripts/cargo-slot.ps1 bench -p console-benchmarks --bench codec_p95 -- \
-//!     [--out <dir>] [--condition load="..."]
+//!     [--out <dir>] [--run-id <id>] [--condition load="..."]
 //! ```
 //!
 //! Pipe I/O is **not** measured here; see `--bench ipc_roundtrip`. A run never writes into
@@ -91,7 +91,7 @@ fn main() -> ExitCode {
     };
 
     if args.bench_mode {
-        ok &= write_results("codec_p95", &args.out, &results);
+        ok &= write_results("codec_p95", &args.out, &args.run_id, &results);
     }
     if ok { ExitCode::SUCCESS } else { ExitCode::from(1) }
 }

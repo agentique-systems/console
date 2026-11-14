@@ -182,6 +182,59 @@ impl ChildSpec {
     }
 }
 
+/// Whether a text fact is missing: empty, or the [`UNKNOWN`] placeholder.
+fn is_unknown(fact: &str) -> bool {
+    let fact = fact.trim();
+    fact.is_empty() || fact == UNKNOWN
+}
+
+impl MachineInfo {
+    /// The first of the facts that identify a machine — `cpu_model`, `logical_cores`, `os`,
+    /// `os_build` — that could not be determined, or `None` when all four are known.
+    ///
+    /// A result with an unknown identity can be neither compared nor stored as a baseline:
+    /// two placeholders are equal as strings, but say nothing about the machines behind
+    /// them (spec §2.4: baselines are per platform, on fixed reference hardware).
+    #[must_use]
+    pub fn unknown_identity_fact(&self) -> Option<&'static str> {
+        if is_unknown(&self.cpu_model) {
+            Some("cpu_model")
+        } else if self.logical_cores == 0 {
+            Some("logical_cores")
+        } else if is_unknown(&self.os) {
+            Some("os")
+        } else if is_unknown(&self.os_build) {
+            Some("os_build")
+        } else {
+            None
+        }
+    }
+
+    /// `os_build` split into the build that identifies the OS release and the update
+    /// revision, when the string has one.
+    ///
+    /// Windows reports `10.0.<build>.<revision>`: the revision changes with every monthly
+    /// update, the build only with a feature release, so `10.0.19045.6466` is
+    /// `("10.0.19045", Some("6466"))`. Every other form (a Linux kernel release, a macOS
+    /// version with its build) is one build without a revision. The gate compares the build
+    /// strictly and reports a different revision as a note.
+    #[must_use]
+    pub fn os_build_parts(&self) -> (&str, Option<&str>) {
+        let build = self.os_build.trim();
+        let numeric = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+        match build.rsplit_once('.') {
+            Some((release, revision))
+                if release.split('.').count() == 3
+                    && release.split('.').all(numeric)
+                    && numeric(revision) =>
+            {
+                (release, Some(revision))
+            }
+            _ => (build, None),
+        }
+    }
+}
+
 /// Runs `program` with `args` and returns its stdout when it exits successfully within
 /// [`COMMAND_TIMEOUT`]. The child is killed on timeout, so a hanging tool cannot hang a
 /// benchmark run. On Windows the child has no console window (see `ChildSpec`).
@@ -589,6 +642,58 @@ mod tests {
         assert_eq!(git_state(&package).1, Some(false));
         std::fs::write(root.path().join("elsewhere.rs"), "// change").unwrap();
         assert_eq!(git_state(&package).1, Some(true));
+    }
+
+    /// A change applied to a machine record in a table-driven test.
+    type Change = fn(&mut MachineInfo);
+
+    fn known() -> MachineInfo {
+        crate::result::testing::machine()
+    }
+
+    #[test]
+    fn an_identity_is_unknown_when_any_identifying_fact_is_missing() {
+        assert_eq!(known().unknown_identity_fact(), None);
+        let cases: [(&str, Change); 7] = [
+            ("cpu_model", |m| m.cpu_model = UNKNOWN.into()),
+            ("cpu_model", |m| m.cpu_model = "  ".into()),
+            ("logical_cores", |m| m.logical_cores = 0),
+            ("os", |m| m.os = String::new()),
+            ("os", |m| m.os = UNKNOWN.into()),
+            ("os_build", |m| m.os_build = UNKNOWN.into()),
+            ("os_build", |m| m.os_build = String::new()),
+        ];
+        for (fact, change) in cases {
+            let mut m = known();
+            change(&mut m);
+            assert_eq!(m.unknown_identity_fact(), Some(fact));
+        }
+        // Facts that do not identify the machine may be unknown.
+        let mut m = known();
+        m.ram_bytes = 0;
+        m.realtime_av = None;
+        m.display_hz = None;
+        assert_eq!(m.unknown_identity_fact(), None);
+    }
+
+    #[test]
+    fn only_the_windows_form_of_an_os_build_has_an_update_revision() {
+        let parts = |os_build: &str| {
+            let mut m = known();
+            m.os_build = os_build.into();
+            let (build, revision) = m.os_build_parts();
+            (build.to_owned(), revision.map(str::to_owned))
+        };
+        assert_eq!(parts("10.0.19045.6466"), ("10.0.19045".into(), Some("6466".into())));
+        assert_eq!(parts(" 10.0.26100.1 "), ("10.0.26100".into(), Some("1".into())));
+        // Without a revision (the registry value was missing): the build alone.
+        assert_eq!(parts("10.0.19045"), ("10.0.19045".into(), None));
+        // Linux kernel releases and macOS versions are compared whole.
+        for whole in ["6.8.0-45-generic", "6.8.0.45-generic", "15.1 (24B83)", "1.2.3", "a.b.c.d"] {
+            assert_eq!(parts(whole), (whole.into(), None), "{whole}");
+        }
+        assert_eq!(parts("10.0.19045."), ("10.0.19045.".into(), None));
+        assert_eq!(parts("1.2.3.4.5"), ("1.2.3.4.5".into(), None));
     }
 
     #[test]

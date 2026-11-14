@@ -45,7 +45,7 @@ use tokio::io::{ReadHalf, WriteHalf};
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
-use crate::codec::{M03_BUDGET_NS, MIB, UNIT_MB_PER_S};
+use crate::codec::{M03_BUDGET_NS, MIB, TimerFacts, UNIT_MB_PER_S};
 use crate::delta::{self, DATASET, DATASET_SEED, STREAM_SEQ_BASE};
 use crate::latency::{LatencyRecorder, Summary};
 use crate::machine::MachineInfo;
@@ -904,6 +904,7 @@ impl IpcSuiteConfig {
 struct Run<'a> {
     config: &'a IpcSuiteConfig,
     machine: &'a MachineInfo,
+    timer: TimerFacts,
     deadline: Instant,
 }
 
@@ -997,6 +998,11 @@ impl Run<'_> {
         put("excludes", excludes.to_owned());
         put("repeats", self.config.repeats.to_string());
         put("timer", "std::time::Instant".to_owned());
+        // Every latency sample here is one operation, so the step bounds what a sample can
+        // resolve: a 12 us round trip is 120 steps of 100 ns. The timer's call overhead is
+        // not stored: it varies from run to run and would show up as a changed condition
+        // in every comparison.
+        put("timer_step_ns", self.timer.step_ns.to_string());
         c
     }
 
@@ -1370,8 +1376,9 @@ impl Run<'_> {
         );
         frame_conditions.insert(
             "budget".to_owned(),
-            "M-03: daemon hop p95 <= 1 ms (spec 2.4); a frame delays everything queued \
-             behind it by about this interval"
+            "M-03: daemon hop p95 <= 1 ms (spec 2.4), defined on daemon-side timestamps; \
+             the interval between two decoded frames at the client in a saturated stream is \
+             a yardstick for it, not a measurement of it"
                 .to_owned(),
         );
         out.push(self.latency(&metric, UNIT_NS_PER_FRAME, repeats, frame_conditions));
@@ -1430,7 +1437,12 @@ pub fn run_suite(
     config: &IpcSuiteConfig,
     machine: &MachineInfo,
 ) -> Result<Vec<BenchResult>, IpcBenchError> {
-    let run = Run { config, machine, deadline: Instant::now() + config.time_box };
+    let run = Run {
+        config,
+        machine,
+        timer: TimerFacts::measure(),
+        deadline: Instant::now() + config.time_box,
+    };
     let mut results = Vec::new();
     run.check_time_box()?;
     run.round_trips(&mut results)?;
@@ -1718,6 +1730,7 @@ mod tests {
                 "samples",
                 "client",
                 "selection",
+                "timer_step_ns",
                 "load",
             ] {
                 assert!(r.conditions.contains_key(key), "{} lacks condition {key}", r.metric);

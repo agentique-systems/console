@@ -16,6 +16,7 @@
 //!   throughput (the transport's share of M-03 and M-05).
 //! * [`cli`] — argument parsing for `bench-compare` and the result-writing bench targets.
 //! * [`report`] — the console output those targets share.
+//! * [`runset`] — checks on a set of results: one run, one machine, one clean commit.
 //!
 //! This package is test tooling, not product code: it may use `cfg(windows)` /
 //! `cfg(target_os)` directly (only [`machine`] does) and is never linked into a shipped
@@ -32,6 +33,7 @@
 //! pwsh scripts/cargo-slot.ps1 bench -p console-benchmarks --bench ipc_roundtrip -- --out <dir>
 //! # the gate: exit code 1 when a metric is more than 10 % worse than its baseline
 //! pwsh scripts/cargo-slot.ps1 run -p console-benchmarks --bin bench-compare -- --current <dir>
+//! # (give both suites the same `--run-id <id>` when they write into one directory)
 //! # store a run as the baselines of this platform (measured on a committed tree only)
 //! pwsh scripts/cargo-slot.ps1 run -p console-benchmarks --bin bench-compare -- \
 //!     --save-baseline --conditions quiet|shared --current <dir>
@@ -44,10 +46,15 @@
 //!
 //! The gate never passes silently (WP M0-12, STATUS.md F-24). Without an explicit flag it
 //! fails on: a metric without a baseline (`--allow-new`), a baseline without a result
-//! (`--allow-missing`), another CPU model or OS build (`--allow-different-machine`), and a
-//! baseline taken on a shared machine (`--allow-shared-baseline`). It always fails on a
-//! different batch size, unit, gate statistic, or build profile, and when nothing was
-//! compared at all.
+//! (`--allow-missing`), another CPU model or core count (`--allow-different-cpu`), another
+//! OS product or OS build (`--allow-different-os-build`; an update revision of the same
+//! build is a note), a baseline taken on a shared machine (`--allow-shared-baseline`), and
+//! current results from a dirty tree or from two commits (`--allow-dirty-current`).
+//!
+//! It always fails on a different batch size, unit, gate statistic, or build profile; on an
+//! unknown machine; on a gate value of zero; on current results that carry no run ID, more
+//! than one run ID (stale files), or more than one machine; and when nothing was compared
+//! at all. Comparing a directory with itself is an error.
 
 pub mod baseline;
 pub mod cli;
@@ -59,6 +66,7 @@ pub mod latency;
 pub mod machine;
 pub mod report;
 pub mod result;
+pub mod runset;
 
 pub use baseline::{Refusal, SaveReport, save_baselines};
 pub use compare::{
@@ -71,3 +79,4 @@ pub use result::{
     BenchResult, Direction, MachineConditions, SCHEMA_VERSION, Statistic, baseline_dir,
     default_results_dir, median_by, platform_dir_name, read_result, write_result,
 };
+pub use runset::{SetProblem, check_run_set};

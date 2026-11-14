@@ -20,7 +20,9 @@ use crate::machine::MachineInfo;
 /// Version of the result file format. Bumped on an incompatible change; a file with another
 /// version is rejected instead of being misread.
 ///
-/// Version 2 (WP M0-12) added the required `batch` and `machine_conditions` keys.
+/// Version 2 (WP M0-12) added the required `batch` and `machine_conditions` keys. The
+/// optional `run_id` key was added later without a new version: a file without it reads as
+/// a result that belongs to no run, which the gate refuses as a current result.
 pub const SCHEMA_VERSION: u32 = 2;
 
 /// Environment variable that overrides [`default_results_dir`].
@@ -138,8 +140,31 @@ pub struct BenchResult {
     /// How busy the machine was. `null` in the result of an ordinary run; always set in a
     /// stored baseline (see [`MachineConditions`]).
     pub machine_conditions: Option<MachineConditions>,
+    /// The run that wrote this result: one invocation of a bench target, or several that
+    /// were given the same `--run-id`. Empty in files written before run IDs existed (the
+    /// key is then absent). The gate accepts a set of current results only when all of them
+    /// carry the same, non-empty run ID, so a file left over from an earlier run cannot
+    /// stand in for a benchmark that stopped running.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub run_id: String,
     /// The machine and build that produced the numbers.
     pub machine: MachineInfo,
+}
+
+/// A run ID that no other invocation has: seconds since the Unix epoch and the process ID.
+#[must_use]
+pub fn default_run_id() -> String {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    format!("{seconds}-{}", std::process::id())
+}
+
+/// Whether `run_id` can be given with `--run-id`: 1–64 ASCII letters, digits, `.`, `_`, `-`.
+#[must_use]
+pub fn is_valid_run_id(run_id: &str) -> bool {
+    (1..=64).contains(&run_id.len())
+        && run_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 impl BenchResult {
@@ -173,6 +198,8 @@ impl BenchResult {
             repeats,
             conditions,
             machine_conditions: None,
+            // Stamped when the results are written (`report::write_results`).
+            run_id: String::new(),
             machine: machine.clone(),
         }
     }
@@ -275,6 +302,9 @@ pub fn read_result(path: &Path) -> io::Result<BenchResult> {
 pub(crate) mod testing {
     use super::*;
 
+    /// A change applied to a fixture result in a table-driven test.
+    pub(crate) type Change = fn(&mut BenchResult);
+
     /// A machine record with fixed values, so tests do not depend on the host.
     pub(crate) fn machine() -> MachineInfo {
         MachineInfo {
@@ -321,6 +351,7 @@ pub(crate) mod testing {
             conditions: BTreeMap::from([("iterations".to_owned(), "1000".to_owned())]),
             // A stored baseline always states its conditions; only `quiet` ones can gate.
             machine_conditions: Some(MachineConditions::Quiet),
+            run_id: "run-1".to_owned(),
             machine: machine(),
         }
     }
@@ -400,6 +431,7 @@ mod tests {
             "\n    \"iterations\":",
             "\n    \"rows\":",
             "\n  \"machine_conditions\":",
+            "\n  \"run_id\":",
             "\n  \"machine\":",
             "\n    \"os\":",
             "\n    \"os_build\":",
@@ -525,6 +557,36 @@ mod tests {
     }
 
     #[test]
+    fn a_file_without_a_run_id_reads_as_belonging_to_no_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let stamped = latency_result("M-03.x", 1.0);
+        let path = write_result(dir.path(), &stamped).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\n  \"run_id\": \"run-1\",\n"), "{text}");
+
+        // Baselines stored before run IDs existed have no such key and stay readable; an
+        // empty ID is not written, so reading and rewriting them changes nothing.
+        let without = text.replace("  \"run_id\": \"run-1\",\n", "");
+        std::fs::write(&path, &without).unwrap();
+        let old = read_result(&path).unwrap();
+        assert_eq!(old.run_id, "");
+        assert_eq!(to_json(&old).unwrap(), without);
+    }
+
+    #[test]
+    fn run_ids_are_unique_per_process_and_restricted_to_safe_characters() {
+        let id = default_run_id();
+        assert!(is_valid_run_id(&id), "{id}");
+        assert!(id.ends_with(&format!("-{}", std::process::id())), "{id}");
+        for good in ["ci-1234", "2026-11-14_a.b", "x", &"a".repeat(64)] {
+            assert!(is_valid_run_id(good), "{good}");
+        }
+        for bad in ["", "two words", "a/b", "é", &"a".repeat(65)] {
+            assert!(!is_valid_run_id(bad), "{bad}");
+        }
+    }
+
+    #[test]
     fn median_selection_picks_the_middle_repeat_by_the_gate() {
         let s = |p50: f64, p95: f64| Summary {
             count: 1,
@@ -555,8 +617,10 @@ mod tests {
         assert_eq!(result.summary, runs[2]);
         assert_eq!(result.repeats, runs);
         assert_eq!((result.batch, result.schema_version), (8, SCHEMA_VERSION));
-        // A run never states machine conditions; only a stored baseline does.
+        // A run never states machine conditions; only a stored baseline does. The run ID
+        // is stamped when the results are written.
         assert_eq!(result.machine_conditions, None);
+        assert_eq!(result.run_id, "");
         assert!(result.conditions["selection"].contains("median P95"), "{:?}", result.conditions);
     }
 

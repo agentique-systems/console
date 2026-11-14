@@ -7,6 +7,9 @@
 //!
 //! * a result measured on a tree with uncommitted changes, or whose commit or tree state is
 //!   unknown — the number could not be reproduced from the commit it names;
+//! * a result whose machine is unknown — it could never be compared with anything;
+//! * results that are not one run on one machine at one commit ([`crate::runset`]): files
+//!   left over from an earlier run must not become baselines;
 //! * a result without samples, with a batch of zero, or with an unusable gate value;
 //! * a missing statement of the machine conditions: the caller must say `quiet` or `shared`,
 //!   and the word is written into every file, where the gate reads it back.
@@ -20,6 +23,7 @@ use std::path::{Path, PathBuf};
 
 use crate::machine::UNKNOWN;
 use crate::result::{BenchResult, MachineConditions, read_result, write_result};
+use crate::runset::check_run_set;
 
 /// Why one result cannot become a baseline.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -43,10 +47,13 @@ pub enum Refusal {
     /// The result already states other machine conditions than the caller.
     #[error("the result already states the conditions {0:?}")]
     ConditionsConflict(&'static str),
-    /// The run directory holds results of more than one commit, for example files left over
-    /// from an earlier run. A baseline set must describe one source tree.
-    #[error("measured at commit {0}, but the run directory also holds results of other commits")]
-    MixedCommits(String),
+    /// The result does not know which machine produced it.
+    #[error("the machine is unknown ({0} could not be determined)")]
+    UnknownMachine(&'static str),
+    /// The run directory is not one run on one machine at one commit, for example because it
+    /// holds files left over from an earlier run. The text names the problem.
+    #[error("not one run: {0}")]
+    NotOneRun(String),
 }
 
 /// What [`save_baselines`] did.
@@ -111,6 +118,9 @@ fn checked(path: &Path, name: &str, conditions: MachineConditions) -> Result<Ben
         Some(true) => return Err(Refusal::DirtyTree(commit.clone())),
         Some(false) | None => return Err(Refusal::UnknownTree),
     }
+    if let Some(fact) = result.machine.unknown_identity_fact() {
+        return Err(Refusal::UnknownMachine(fact));
+    }
     if result.summary.count == 0 {
         return Err(Refusal::Unusable("no samples".to_owned()));
     }
@@ -134,7 +144,8 @@ fn checked(path: &Path, name: &str, conditions: MachineConditions) -> Result<Ben
 /// stamped with `conditions` (spec §2.4).
 ///
 /// Nothing is written unless every result is acceptable (see the module documentation).
-/// Fails with an I/O error when `run_dir` cannot be listed or a baseline cannot be written.
+/// Fails with an I/O error when `run_dir` cannot be listed, when it is the baseline
+/// directory itself, or when a baseline cannot be written.
 pub fn save_baselines(
     run_dir: &Path,
     baseline_dir: &Path,
@@ -151,6 +162,19 @@ pub fn save_baselines(
         }
     }
     names.sort();
+    // A run directory that is the baseline directory would be "stored" over itself.
+    if let (Ok(run), Ok(baselines)) =
+        (std::fs::canonicalize(run_dir), std::fs::canonicalize(baseline_dir))
+        && run == baselines
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "the run directory and the baseline directory are the same ({})",
+                run_dir.display()
+            ),
+        ));
+    }
 
     let mut checked: Vec<(String, Result<BenchResult, Refusal>)> = names
         .into_iter()
@@ -159,15 +183,16 @@ pub fn save_baselines(
             (name, outcome)
         })
         .collect();
-    let commits: std::collections::BTreeSet<String> = checked
-        .iter()
-        .filter_map(|(_, outcome)| outcome.as_ref().ok())
-        .map(|result| result.machine.git_commit.clone())
-        .collect();
-    if commits.len() > 1 {
+    // The results that are acceptable one by one must also be one run.
+    let problems = {
+        let acceptable: Vec<&BenchResult> =
+            checked.iter().filter_map(|(_, outcome)| outcome.as_ref().ok()).collect();
+        check_run_set(&acceptable)
+    };
+    if let Some(problem) = problems.first() {
         for (_, outcome) in &mut checked {
-            if let Ok(result) = outcome {
-                *outcome = Err(Refusal::MixedCommits(result.machine.git_commit.clone()));
+            if outcome.is_ok() {
+                *outcome = Err(Refusal::NotOneRun(problem.to_string()));
             }
         }
     }
@@ -189,7 +214,7 @@ pub fn save_baselines(
 mod tests {
     use super::*;
     use crate::latency::Summary;
-    use crate::result::testing::latency_result;
+    use crate::result::testing::{Change, latency_result};
 
     /// A result as a benchmark run writes it: clean tree, no stated conditions.
     fn run_result(metric: &str) -> BenchResult {
@@ -322,8 +347,64 @@ mod tests {
         let d = dirs(&[run_result("M-03.a"), stale]);
         let report = save_baselines(&d.run, &d.baseline, MachineConditions::Quiet).unwrap();
         assert_eq!(report.refusals(), 2, "{report}");
-        assert!(report.to_string().contains("also holds results of other commits"), "{report}");
+        assert!(
+            report.to_string().contains("not one run: the results were measured at 2 commits"),
+            "{report}"
+        );
         assert!(stored(&d.baseline).is_empty());
+    }
+
+    #[test]
+    fn stale_files_of_another_run_or_machine_keep_the_whole_run_out() {
+        let mut stale = run_result("M-03.stale");
+        stale.run_id = "run-0".into();
+        let d = dirs(&[run_result("M-03.a"), stale]);
+        let report = save_baselines(&d.run, &d.baseline, MachineConditions::Quiet).unwrap();
+        assert_eq!(report.refusals(), 2, "{report}");
+        assert!(
+            report.to_string().contains("not one run: the results come from 2 runs"),
+            "{report}"
+        );
+        assert!(stored(&d.baseline).is_empty());
+
+        let mut unstamped = run_result("M-03.old");
+        unstamped.run_id = String::new();
+        let d = dirs(&[run_result("M-03.a"), unstamped]);
+        let report = save_baselines(&d.run, &d.baseline, MachineConditions::Quiet).unwrap();
+        assert_eq!(report.refusals(), 2, "{report}");
+        assert!(report.to_string().contains("carry no run ID"), "{report}");
+
+        let mut elsewhere = run_result("M-03.b");
+        elsewhere.machine.logical_cores = 4;
+        let d = dirs(&[run_result("M-03.a"), elsewhere]);
+        let report = save_baselines(&d.run, &d.baseline, MachineConditions::Quiet).unwrap();
+        assert_eq!(report.refusals(), 2, "{report}");
+        assert!(report.to_string().contains("different machines: logical_cores"), "{report}");
+        assert!(stored(&d.baseline).is_empty());
+    }
+
+    #[test]
+    fn a_result_from_an_unknown_machine_is_refused() {
+        let changes: [(&str, Change); 3] = [
+            ("cpu_model", |r| r.machine.cpu_model = UNKNOWN.into()),
+            ("os_build", |r| r.machine.os_build = UNKNOWN.into()),
+            ("logical_cores", |r| r.machine.logical_cores = 0),
+        ];
+        for (fact, change) in changes {
+            // Every result of the run has the same unknown fact: as strings they agree.
+            let mut a = run_result("M-03.a");
+            let mut b = run_result("M-03.b");
+            change(&mut a);
+            change(&mut b);
+            let d = dirs(&[a, b]);
+            let report = save_baselines(&d.run, &d.baseline, MachineConditions::Quiet).unwrap();
+            assert_eq!(report.refusals(), 2, "{report}");
+            assert!(
+                report.entries.iter().all(|(_, o)| o == &Err(Refusal::UnknownMachine(fact))),
+                "{report}"
+            );
+            assert!(stored(&d.baseline).is_empty());
+        }
     }
 
     #[test]
@@ -335,5 +416,14 @@ mod tests {
         assert!(
             save_baselines(&d.run.join("nope"), &d.baseline, MachineConditions::Quiet).is_err()
         );
+    }
+
+    #[test]
+    fn a_run_cannot_be_stored_over_itself() {
+        let d = dirs(&[run_result("M-03.a")]);
+        let err = save_baselines(&d.run, &d.run, MachineConditions::Quiet).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        // The run file is untouched: still without stated conditions.
+        assert_eq!(read_result(&d.run.join("M-03.a.json")).unwrap().machine_conditions, None);
     }
 }

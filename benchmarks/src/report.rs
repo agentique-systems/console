@@ -5,7 +5,7 @@ use std::path::Path;
 
 use crate::latency::Summary;
 use crate::machine::MachineInfo;
-use crate::result::{BenchResult, write_result};
+use crate::result::{BenchResult, read_result, write_result};
 
 /// The machine and build facts of a run, as the lines every bench target prints first.
 #[must_use]
@@ -65,18 +65,53 @@ pub fn result_text(r: &BenchResult) -> String {
     text
 }
 
-/// Writes every result to `dir`, printing each path. Returns false when a file could not be
-/// written; the caller must then fail the run.
-pub fn write_results(tool: &str, dir: &Path, results: &[BenchResult]) -> bool {
+/// The result files in `dir` that do not belong to the run `run_id`: left over from an
+/// earlier run, written by another suite under another run ID, or unreadable. Sorted file
+/// stems.
+#[must_use]
+pub fn results_of_other_runs(dir: &Path, run_id: &str) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut others: Vec<String> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json") && path.is_file())
+        .filter(|path| !read_result(path).is_ok_and(|result| result.run_id == run_id))
+        .filter_map(|path| path.file_stem().and_then(|stem| stem.to_str()).map(str::to_owned))
+        .collect();
+    others.sort();
+    others
+}
+
+/// Writes every result to `dir`, stamped with `run_id`, printing each path. Returns false
+/// when a file could not be written; the caller must then fail the run.
+///
+/// Result files of other runs that remain in `dir` are named in a warning: `bench-compare`
+/// refuses a directory that holds more than one run, so that a stale file cannot stand in
+/// for a benchmark that stopped running. Nothing is deleted.
+pub fn write_results(tool: &str, dir: &Path, run_id: &str, results: &[BenchResult]) -> bool {
     let mut ok = true;
     for result in results {
-        match write_result(dir, result) {
+        let mut stamped = result.clone();
+        stamped.run_id = run_id.to_owned();
+        match write_result(dir, &stamped) {
             Ok(path) => println!("wrote {}", path.display()),
             Err(e) => {
                 eprintln!("{tool}: cannot write {}: {e}", result.metric);
                 ok = false;
             }
         }
+    }
+    println!("run ID: {run_id}");
+    let others = results_of_other_runs(dir, run_id);
+    if !others.is_empty() {
+        eprintln!(
+            "{tool}: warning: {} holds {} result file(s) that are not part of run {run_id} \
+             (first: {}). bench-compare will refuse the directory: use a fresh --out \
+             directory, or give every suite of one run the same --run-id.",
+            dir.display(),
+            others.len(),
+            others[0]
+        );
     }
     ok
 }
@@ -116,10 +151,35 @@ mod tests {
     fn writing_results_reports_failure() {
         let dir = tempfile::tempdir().unwrap();
         let good = latency_result("M-03.ok", 1.0);
-        assert!(write_results("test", dir.path(), std::slice::from_ref(&good)));
+        assert!(write_results("test", dir.path(), "run-7", std::slice::from_ref(&good)));
         assert!(dir.path().join("M-03.ok.json").is_file());
         let mut bad = good.clone();
         bad.metric = "../escape".into();
-        assert!(!write_results("test", dir.path(), &[good, bad]));
+        assert!(!write_results("test", dir.path(), "run-7", &[good, bad]));
+    }
+
+    #[test]
+    fn results_are_stamped_with_the_run_and_other_runs_are_noticed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut unstamped = latency_result("M-03.a", 1.0);
+        unstamped.run_id = String::new();
+        let b = latency_result("M-03.b", 1.0);
+        assert!(write_results("test", dir.path(), "run-7", &[unstamped.clone(), b.clone()]));
+        for name in ["M-03.a", "M-03.b"] {
+            let written = read_result(&dir.path().join(format!("{name}.json"))).unwrap();
+            assert_eq!(written.run_id, "run-7");
+        }
+        // The caller's results are not modified.
+        assert_eq!(unstamped.run_id, "");
+        assert!(results_of_other_runs(dir.path(), "run-7").is_empty());
+
+        // A later run of one suite only: the other suite's file is now stale.
+        assert!(write_results("test", dir.path(), "run-8", std::slice::from_ref(&b)));
+        assert_eq!(results_of_other_runs(dir.path(), "run-8"), ["M-03.a"]);
+        // Unreadable files are not part of any run; other files are not results.
+        std::fs::write(dir.path().join("broken.json"), "{").unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "hello").unwrap();
+        assert_eq!(results_of_other_runs(dir.path(), "run-8"), ["M-03.a", "broken"]);
+        assert!(results_of_other_runs(&dir.path().join("absent"), "run-8").is_empty());
     }
 }

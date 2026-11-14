@@ -10,6 +10,7 @@ pass or a fail of M-03 or M-05.
 ## Conditions
 
 - Commands: `pwsh scripts/cargo-slot.ps1 bench -p console-benchmarks --bench ipc_roundtrip -- --out <dir>`
+  (measured before run IDs existed; give both suites one `--run-id` now)
   and the same with `--bench codec_p95`; no `--release` flag (`cargo bench` builds the optimised
   bench profile). Suite time: 31-34 s (`ipc_roundtrip`), 73-80 s (`codec_p95`); time box 300 s.
 - Each run repeats every measurement three times; a table cell is the repeat of that run with
@@ -29,7 +30,8 @@ the handle clone for the writer, version negotiation, and the creation of the ne
 
 **Not included:** a PTY, VT parsing, the block model, rendering, a second process, the hand-off
 from a reader thread to the UI thread, and any daemon work between request and reply. The
-budget columns therefore show the transport's share of a budget, not the metric.
+budget columns therefore compare a transport time with a budget; they do not measure the
+metric.
 
 - `ping`: `PingRequest` -> `PingResponse`. Frames are 10-14 bytes on the wire (the recorded
   `request_bytes`/`reply_bytes` of 10 are for the smallest IDs).
@@ -37,7 +39,8 @@ budget columns therefore show the transport's share of a budget, not the metric.
   answered with a 224-byte one-row `DocumentDelta` stream frame; client send -> client receive.
 - `connect`: `blocking::connect` + `Hello` -> `HelloAck` on a new connection, 1,000 per repeat.
 - `stream`: one `DocumentSubscribeRequest`, then 256 MiB of `DocumentDelta` frames per repeat,
-  server -> client; the interval is the time between two decoded frames at the client.
+  server -> client; the interval is the time between two decoded frames at the client while
+  the server sends as fast as the client reads.
 
 ## Results
 
@@ -110,7 +113,7 @@ Measured commit: 3dcf8af59e, clean working tree. Total CPU load sampled before e
 
 ### Sweep summary (median of the three runs)
 
-| Frame size | frame B | codec encode + decode p50 / p95 (us) | stream interval p50 / p95 (us) | stream p95 as % of M-03 | throughput p50 (MB/s) | codec ns per KiB (p50) |
+| Frame size | frame B | codec encode + decode p50 / p95 (us) | interval between decoded frames p50 / p95 (us) | interval p95 against 1 ms | throughput p50 (MB/s) | codec ns per KiB (p50) |
 |---|---:|---|---|---:|---:|---:|
 | 16kib | 16356 | 62.80 / 119.5 | 51.90 / 107.8 | 10.8 % | 284 | 3932 |
 | 64kib | 65425 | 312.6 / 528.7 | 255.3 / 412.2 | 41.2 % | 237 | 4893 |
@@ -120,35 +123,48 @@ Measured commit: 3dcf8af59e, clean working tree. Total CPU load sampled before e
 
 ## Reading the numbers
 
+M-03 is defined on daemon-side timestamps (input received -> delta sent, spec 2.4). Nothing
+below is such a timestamp, so every "% of the M-03 budget" is a yardstick: it says how a
+measured time compares with 1 ms, not how much of the daemon hop it is.
+
 1. **Round trip.** A small request/reply costs 12.3-14.1 us at p50 and 18.3-26.6 us at p95:
-   1.8-2.7 % of the 1 ms M-03 budget. The blocking and the Tokio client do not differ beyond
-   run-to-run spread.
-2. **Keypress echo shape.** p50 14.4-18.0 us, p95 28.2-32.1 us: 2.8-3.2 % of the M-03 budget.
+   1.8-2.7 % of 1 ms. The blocking and the Tokio client do not differ beyond run-to-run spread.
+2. **Keypress echo shape.** p50 14.4-18.0 us, p95 28.2-32.1 us: 2.8-3.2 % of 1 ms.
 3. **Connect + handshake.** p50 77-121 us, p95 108-304 us: 0.04-0.10 % of the 300 ms M-05
    budget. Run 2 is an outlier at p95 (304 us against 108 and 148 us); the slowest of the
    9,000 timed connections took 5.1 ms.
 4. **Stream throughput.** 237-272 MB/s at 64 KiB frames (blocking client), 248-280 MB/s with
-   the Tokio client. The interval between frames (p50 229-261 us at 64 KiB) equals the client's
-   decode time for one frame (p50 223-249 us in the codec sweep): the stream is bound by
-   protobuf decoding on the client thread, not by the pipe.
-5. **Frame size.** Throughput does not improve with larger frames (16 KiB 243-287, 64 KiB
-   237-272, 256 KiB 222-279, 1 MiB 199-236 MB/s). The time one frame occupies the connection
-   grows in proportion to its size, and codec cost per KiB rises from 3.9 us (16 KiB) to 7.4 us
-   (1 MiB).
+   the Tokio client.
+5. **What the stream interval is.** The `ipc.stream.*.frame` metric is the interval between two
+   decoded frames at the client while the server sends as fast as the client reads (a saturated
+   stream). It is not the time a frame occupies the connection, and it is not the delay of an
+   input echo queued behind a frame: neither was measured.
+6. **Inference, not a measurement:** the interval (p50 229-261 us at 64 KiB) is close to the
+   client's decode time for one frame in the separate codec suite (p50 223-249 us). That
+   suggests the stream is bound by protobuf decoding on the client thread, not by the pipe.
+   The two numbers come from two suites and different runs; no experiment here varies decode
+   cost alone.
+7. **Frame size.** Throughput does not improve with larger frames (16 KiB 243-287, 64 KiB
+   237-272, 256 KiB 222-279, 1 MiB 199-236 MB/s). Both per-frame figures grow in proportion to
+   the frame size, and codec cost per KiB rises from 3.9 us (16 KiB) to 7.4 us (1 MiB).
 
 ## Recommended stream-frame target: keep 64 KiB
 
-`console_protocol::STREAM_FRAME_TARGET_LEN` = 64 KiB is confirmed by measurement, as an upper
-bound:
+The measurements support `console_protocol::STREAM_FRAME_TARGET_LEN` = 64 KiB as an upper
+bound. Two per-frame figures, both yardsticks against the 1 ms of M-03, p95 of runs 1 / 2 / 3:
 
-- At 64 KiB one frame occupies the connection for 229-261 us (p50) and 371-422 us (p95):
-  37-42 % of the M-03 budget, on a shared machine.
-- At 256 KiB it is 0.93-1.16 ms (p50) and 1.30-1.71 ms (p95): 130-171 % of the budget. One
-  256 KiB frame ahead of an input echo uses the whole M-03 budget by itself.
+| Frame size | interval between decoded frames (saturated stream) | codec encode + decode of one frame |
+|---|---|---|
+| 16 KiB | 92 / 108 / 116 us = 9-12 % | 120 / 112 / 123 us = 11-12 % |
+| 64 KiB | 412 / 371 / 422 us = 37-42 % | 560 / 529 / 517 us = 52-56 % (about 53 %) |
+| 256 KiB | 1703 / 1297 / 1709 us = 130-171 % | 2535 / 2131 / 2094 us = 209-254 % |
+
+- At 64 KiB both figures stay below 1 ms with room to spare, on a shared machine.
+- At 256 KiB both exceed 1 ms, also at p50 (interval 0.93-1.16 ms; encode + decode 1.5-1.6 ms).
 - A 200-row delta is 40,917 bytes, so one full-screen update fits in one 64 KiB frame.
-- 16 KiB costs no throughput and cuts the interval to 48-62 us (p50) and 92-116 us (p95), 9-12 %
-  of the budget, but splits a 200-row update into three frames. It is the fallback if the
-  daemon-side M-03 measurement shows too little margin at 64 KiB.
+- 16 KiB costs no throughput and is about four times cheaper per frame, but splits a 200-row
+  update into three frames. It is the fallback if the daemon-side M-03 measurement shows too
+  little margin at 64 KiB.
 
 ## Baselines and the gate
 
@@ -159,13 +175,19 @@ bound:
 - `bench-compare --current <run 1>`: exit 1, 34 of 34 `INCOMPARABLE` (shared baseline).
 - With `--allow-shared-baseline`, unchanged code does **not** pass against them: run 1 has 12 of
   34 metrics more than 10 % worse (largest: `ipc.stream.256kib.frame` p95 +31.2 %), run 3 has
-  12 of 34 (largest: `M-03.codec.encode.200rows` p50 +47.0 %). Fixed batches removed the
-  calibration difference between runs; the remaining spread is the machine's load. The gate
-  must not be wired into CI before baselines exist that were taken on a quiet machine.
+  12 of 34 (largest: `M-03.codec.encode.200rows` p50 +47.0 %). The batches were identical in
+  all three runs, so calibration is not the cause; the load on the machine is the most likely
+  one. The gate must not be wired into CI before baselines exist that were taken on a quiet
+  machine.
+- After the review fix round the baselines were **not** re-taken (the file format did not
+  force it). They carry no run ID, which a baseline does not need. Results written by the
+  current code record `timer_step_ns` for the IPC metrics and a reworded `budget` condition for
+  the five `ipc.stream.*.frame` metrics, so a comparison against these baselines prints a
+  `note:` for those conditions until the baselines are stored again.
 
 ## Not measured
 
 M-03 itself (daemon-side timestamps, input received -> delta sent, with a PTY and the VT
-parser); M-05 itself (connect -> first usable frame, including subscribe and snapshot); M-01,
-M-02, M-04, M-06, M-07, M-08; two separate processes; Linux and macOS (the Unix code paths are
-compile-checked only).
+parser); the delay of an input echo queued behind a stream frame; M-05 itself (connect -> first
+usable frame, including subscribe and snapshot); M-01, M-02, M-04, M-06, M-07, M-08; two
+separate processes; Linux and macOS (the Unix code paths are compile-checked only).

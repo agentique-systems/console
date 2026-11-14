@@ -17,7 +17,7 @@
 //!
 //! ```text
 //! pwsh scripts/cargo-slot.ps1 bench -p console-benchmarks --bench ipc_roundtrip -- \
-//!     [--out <dir>] [--condition load="..."]
+//!     [--out <dir>] [--run-id <id>] [--condition load="..."]
 //! ```
 
 use std::process::ExitCode;
@@ -78,7 +78,7 @@ fn main() -> ExitCode {
 
     let mut ok = true;
     if args.bench_mode {
-        ok &= write_results("ipc_roundtrip", &args.out, &results);
+        ok &= write_results("ipc_roundtrip", &args.out, &args.run_id, &results);
     }
     if ok { ExitCode::SUCCESS } else { ExitCode::from(1) }
 }
