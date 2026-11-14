@@ -100,14 +100,36 @@ impl Render for RootView {
     }
 }
 
-/// An element that carries meaning: it has an id, an accessible role and a label (spec §7.5).
+/// An element with one stable name for GPUI, for assistive technology and for tests; see
+/// [`a11y_id`].
+fn identified(id: &'static str) -> Stateful<Div> {
+    div().id(id).accessibility_id(id).debug_selector(|| id.to_owned())
+}
+
+/// A region or heading: an element with an id, an accessible role and a label (spec §7.5).
 ///
 /// GPUI leaves an element out of the accessibility tree unless it has both an id and a role.
 /// Text inside a labelled element is added as a plain string child, which has no id and so no
 /// node of its own: the parent already carries the same string as its label, and a second
 /// node would make a screen reader announce the text twice.
+///
+/// Not for [`Role::Label`]: AccessKit takes the name of a label node from its *value* and
+/// ignores its label, so such an element would be nameless. Use [`text_node`] for text.
 fn labelled(id: &'static str, role: Role, label: impl Into<SharedString>) -> Stateful<Div> {
-    div().id(id).accessibility_id(id).debug_selector(|| id.to_owned()).role(role).aria_label(label)
+    debug_assert!(
+        role != Role::Label,
+        "a `Role::Label` node is named by its value: use `text_node`"
+    );
+    identified(id).role(role).aria_label(label)
+}
+
+/// A piece of text that is its own accessibility node (spec §7.5).
+///
+/// The node has [`Role::Label`] and carries the text as its *value*, which is where AccessKit
+/// reads the name of a label from (UI Automation `Name` on Windows). GPUI's own `text!`
+/// element does the same but cannot carry an external accessibility id, so it is not used.
+fn text_node(id: &'static str, text: &'static str) -> Stateful<Div> {
+    identified(id).role(Role::Label).aria_value(text).child(text)
 }
 
 /// The sidebar region: workspaces and named views (spec §4.1). Placeholder content.
@@ -155,7 +177,7 @@ fn status_bar(status: DaemonStatus) -> Stateful<Div> {
 
 /// The daemon connection status, as text (spec §7.5: no colour-only status).
 fn daemon_status(status: DaemonStatus) -> Stateful<Div> {
-    labelled(a11y_id::DAEMON_STATUS, Role::Label, status.label()).child(status.label())
+    text_node(a11y_id::DAEMON_STATUS, status.label())
 }
 
 #[cfg(test)]
@@ -181,12 +203,23 @@ mod tests {
         (id, node)
     }
 
+    /// The name that assistive technology is given for `node`.
+    ///
+    /// AccessKit takes the name of a `Role::Label` node from its *value* and the name of every
+    /// other node from its *label* (`accesskit_consumer::Node::label_comes_from_value`, which
+    /// the platform adapters use). A `Label` node that only has a label has no name: the first
+    /// real run of this window showed the daemon status with an empty UI Automation name for
+    /// exactly that reason, while a test on `Node::label` alone passed.
+    fn accessible_name(node: &Node) -> Option<&str> {
+        if node.role() == Role::Label { node.value() } else { node.label() }
+    }
+
     #[track_caller]
-    fn assert_node(element: &Stateful<Div>, id: &'static str, role: Role, label: &str) {
+    fn assert_node(element: &Stateful<Div>, id: &'static str, role: Role, name: &str) {
         let (element_id, node) = node_of(element);
         assert_eq!(element_id, ElementId::from(id));
         assert_eq!(node.role(), role);
-        assert_eq!(node.label(), Some(label));
+        assert_eq!(accessible_name(&node), Some(name));
         assert_eq!(node.author_id(), Some(id), "the id is exposed outside the process");
     }
 
@@ -214,9 +247,18 @@ mod tests {
     }
 
     #[test]
-    fn daemon_status_is_labelled_with_its_text() {
+    fn daemon_status_is_named_by_its_text() {
         let status = daemon_status(DaemonStatus::Disconnected);
         assert_node(&status, a11y_id::DAEMON_STATUS, Role::Label, "Daemon: disconnected");
+    }
+
+    /// `labelled` names an element through its label, which AccessKit ignores for
+    /// `Role::Label`; text nodes must be built with `text_node`.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "use `text_node`")]
+    fn labelled_rejects_the_label_role() {
+        let _ = labelled("console.test", Role::Label, "never named");
     }
 
     #[test]

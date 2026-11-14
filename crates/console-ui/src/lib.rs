@@ -13,7 +13,9 @@
 //! (UI Automation on Windows, NSAccessibility on macOS, AT-SPI on Linux). Console never opts
 //! out (`Application::new_inaccessible`). An element appears in the tree only when it has
 //! both an id and a role, so every element that carries meaning is built with both, plus a
-//! label; see [`a11y_id`].
+//! name; see [`a11y_id`]. AccessKit reads the name of a `Role::Label` node from its *value*
+//! and the name of every other node from its *label*: a label node that only has a label is
+//! announced as nothing.
 //!
 //! # Tests
 //!
