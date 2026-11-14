@@ -502,7 +502,7 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
             self.seal(block);
             return;
         }
-        let (mut rows, cols) = match self.parked.take() {
+        let (rows, cols) = match self.parked.take() {
             Some(mut parked) => {
                 parked.rows.truncate(parked.keep);
                 (parked.rows, parked.cols)
@@ -516,15 +516,11 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
             }
         };
         self.extra_work += self.boundary_cost();
-        // The rows below were trimmed and the grid is cleaned next, so nothing continues the
-        // last row: its logical line ends here, whatever the screen's wrap flag says. A store
-        // keeps a line open after a wrapped row.
-        if let Some(last) = rows.last_mut() {
-            last.wrapped = false;
-        }
         if !rows.is_empty() {
             self.stores.entry(block).or_default().append(cols, rows);
         }
+        // The rows below were trimmed and the grid is cleaned next, so nothing continues the
+        // last row, whatever its wrap flag says: its logical line ends here.
         self.seal(block);
         self.clean_pending = true;
     }

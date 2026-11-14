@@ -83,12 +83,12 @@
 //! **Which rows a block keeps.** While a block owns the grid its rows are its history plus
 //! the grid down to the cursor's row. When it gives the grid up, blank rows from the cursor's
 //! row down are trimmed; blank rows above the cursor stay, since the program wrote those
-//! lines. Rows reach the store with the soft-wrap flag the screen reported, except the last
-//! row of a hand-over, whose flag is cleared: nothing continues it. For the same reason
-//! [`RowStore::seal`] is called at every hand-over, when a block closes, and when a clear
-//! erases the screen under a block that stays open. Row numbers in events
-//! and of the cursor are always the store's `row_count` at the PTY width plus the grid,
-//! never a count of appended rows.
+//! lines. Rows reach the store with the soft-wrap flags the screen reported. A soft-wrapped
+//! last row leaves its logical line open in the store, which is right while the rest of the
+//! line is still on the screen; when it is not, the engine calls [`RowStore::seal`]: at
+//! every hand-over, when a block closes, and when a clear erases the screen under a block
+//! that stays open. Row numbers in events and of the cursor are always the store's
+//! `row_count` at the PTY width plus the grid, never a count of appended rows.
 //!
 //! **A region opens with its first loud byte.** Bytes that can neither change a cell nor
 //! move the cursor (mode switches, SGR, queries, titles and other string sequences, `BEL`)

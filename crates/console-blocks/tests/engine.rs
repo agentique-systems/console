@@ -8,8 +8,9 @@ use console_blocks::engine::{
     SessionEngine, VerifiedEvent, VerifiedMarker,
 };
 use console_blocks::{
-    BlockEntry, CommandRecord, IgnoreReason, MarkerKind, MarkerTag, RowStore, SegAction,
-    SegDiagnostic, SegInput, SegLimits, SegPhase, Segmenter, ShellMarker, SimpleRowStore,
+    BlockEntry, BlockHistory, CommandRecord, IgnoreReason, MarkerKind, MarkerTag, RowStore,
+    SegAction, SegDiagnostic, SegInput, SegLimits, SegPhase, Segmenter, ShellMarker,
+    SimpleRowStore,
 };
 use console_domain::{
     BlockId, BlockKind, BlockLifecycle, DocumentId, ExitInfo, ResourceId, Timestamp, Trust,
@@ -771,6 +772,149 @@ fn ten_thousand_lines_are_all_kept_in_order() {
     assert_eq!(rig.stored(output).len(), LINES);
     assert_eq!(rig.entry(output).output_bytes, bytes.len() as u64);
     assert_eq!(desyncs(&rig.events), []);
+}
+
+// ---- 1 and 8 again, with the reflowing history ------------------------------------------
+
+/// The text of each logical line of a block laid out `cols` wide: rows joined by their
+/// soft-wrap flags. Also checks that `row_count` and `rows` agree.
+fn logical_lines<S: RowStore + Default>(
+    engine: &mut SessionEngine<AlacrittyScreen, S>,
+    block: BlockId,
+    cols: u16,
+) -> Vec<String> {
+    let count = engine.row_count(block, cols).expect("the block exists");
+    let rows = engine.rows(block, cols, 0, u32::MAX).expect("the block exists");
+    assert_eq!(rows.len() as u64, count, "row_count and rows agree at {cols} columns");
+    let mut lines: Vec<String> = Vec::new();
+    let mut open = false;
+    for row in rows {
+        match lines.last_mut() {
+            Some(line) if open => line.push_str(&row.text),
+            _ => lines.push(row.text.clone()),
+        }
+        open = row.wrapped;
+    }
+    lines
+}
+
+/// Runs the scripted session of test 1 (with lines that wrap, styles, and wide characters)
+/// and the 10,000 lines of test 8 on a store of type `S`, and reads every block back at the
+/// PTY width and, for a store that reflows, at `narrow`. Returns the structural events.
+fn session_on_store<S: RowStore + Default>(narrow: Option<u16>) -> Vec<EventKind> {
+    const COLS: u16 = 80;
+    let mut engine: SessionEngine<AlacrittyScreen, S> = SessionEngine::new(
+        ResourceId::new(),
+        DocumentId::new(),
+        config(COLS, 24),
+        Box::new(fake_verifier),
+        sequential_ids(),
+    )
+    .expect("a screen");
+    let mut events = Vec::new();
+    let mut replies = Vec::new();
+    let mut feed = |engine: &mut SessionEngine<AlacrittyScreen, S>, bytes: &[u8]| {
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let used = engine.feed(rest, T0, &mut events, &mut replies);
+            assert!(used > 0);
+            rest = &rest[used..];
+        }
+    };
+    let widths: Vec<u16> = std::iter::once(COLS).chain(narrow).collect();
+
+    // The scripted session. 170 cells wrap into three rows at 80 columns.
+    let long = "0123456789".repeat(17);
+    let stream = [
+        v("H;bash;1"),
+        v("W;/home/me"),
+        v("P"),
+        "$ ".to_owned(),
+        v("I"),
+        "echo hi\r\n".to_owned(),
+        v("X;echo hi"),
+        format!("hi\r\n{long}\r\n\x1b[1;31mred\x1b[m and \u{4e2d}\u{6587}\r\n\r\nlast"),
+        v("E;0"),
+        v("P"),
+        "$ ".to_owned(),
+    ]
+    .concat();
+    feed(&mut engine, stream.as_bytes());
+    let (prompt, command, output, next_prompt) = (id(1), id(2), id(3), id(4));
+    let kinds: Vec<BlockKind> =
+        engine.document().blocks().map(|entry| entry.envelope.kind).collect();
+    assert_eq!(kinds, [Prompt, Command, TerminalOutput, Prompt]);
+    let expected = ["hi", long.as_str(), "red and \u{4e2d}\u{6587}", "", "last"];
+    for &cols in &widths {
+        assert_eq!(logical_lines(&mut engine, prompt, cols), ["$ echo hi"], "{cols} columns");
+        assert_eq!(logical_lines(&mut engine, command, cols), [""; 0]);
+        assert_eq!(logical_lines(&mut engine, output, cols), expected, "{cols} columns");
+        assert_eq!(logical_lines(&mut engine, next_prompt, cols), ["$"], "the live screen");
+        // Styles survive the store, at any width.
+        let rows = engine.rows(output, cols, 0, u32::MAX).expect("the block");
+        let red = rows.iter().find(|row| row.text.starts_with("red")).expect("the red row");
+        let (text, style) = red.styled().next().expect("a run");
+        assert_eq!((text, style.fg), ("red", Color::Indexed(1)), "{cols} columns");
+        assert!(style.attrs.contains(Attrs::BOLD));
+    }
+    assert_eq!(engine.row_count(output, COLS), Some(7), "1 + 3 + 1 + 1 + 1 rows as produced");
+    if let Some(narrow) = narrow {
+        let rows = |cells: u64| cells.div_ceil(u64::from(narrow)).max(1);
+        // "red and " is 8 cells, the two wide characters are 4.
+        let wanted = rows(2) + rows(170) + rows(12) + rows(0) + rows(4);
+        assert_eq!(engine.row_count(output, narrow), Some(wanted), "{narrow} columns");
+    }
+    assert!(engine.document().get(output).expect("the block").ends_without_newline);
+
+    // 10,000 lines through the same engine.
+    const LINES: usize = 10_000;
+    let text: String = (0..LINES).map(|n| format!("line {n:05}\r\n")).collect();
+    let bytes = text.as_bytes();
+    feed(&mut engine, [v("X;seq 10000")].concat().as_bytes());
+    let scrolled = id(6);
+    let half = bytes.len() / 2 + 7;
+    for piece in bytes[..half].chunks(4093) {
+        feed(&mut engine, piece);
+    }
+    // Half-way, while the block is active: history plus the live screen, in order.
+    let so_far = std::str::from_utf8(&bytes[..half]).expect("ASCII");
+    let lines_so_far: Vec<&str> = so_far.split("\r\n").collect();
+    assert_eq!(logical_lines(&mut engine, scrolled, COLS), lines_so_far);
+    let count = engine.row_count(scrolled, COLS).expect("the block");
+    assert_eq!(count, lines_so_far.len() as u64);
+    let (block, row, _) = engine.cursor().expect("a cursor");
+    assert_eq!((block, row), (scrolled, count - 1));
+    let around_the_join = engine.rows(scrolled, COLS, count - 26, 4).expect("the block");
+    let texts: Vec<&str> = around_the_join.iter().map(|row| row.text.as_str()).collect();
+    assert_eq!(texts, lines_so_far[lines_so_far.len() - 26..lines_so_far.len() - 22]);
+
+    for piece in bytes[half..].chunks(777) {
+        feed(&mut engine, piece);
+    }
+    feed(&mut engine, v("E;0").as_bytes());
+    let all: Vec<String> = (0..LINES).map(|n| format!("line {n:05}")).collect();
+    for &cols in &widths {
+        assert_eq!(logical_lines(&mut engine, scrolled, cols), all, "{cols} columns");
+    }
+    assert_eq!(engine.row_count(scrolled, COLS), Some(LINES as u64));
+    if let Some(narrow) = narrow {
+        let per_line = 10u64.div_ceil(u64::from(narrow));
+        assert_eq!(engine.row_count(scrolled, narrow), Some(LINES as u64 * per_line));
+        let rows = engine.rows(scrolled, narrow, 2 * per_line, 2).expect("the block");
+        let texts: Vec<&str> = rows.iter().map(|row| row.text.as_str()).collect();
+        assert_eq!(texts, ["line 00", "002"], "line 2, wrapped at {narrow} columns");
+    }
+    assert_eq!(desyncs(&events), []);
+    events.into_iter().map(|event| event.kind).filter(|kind| !is_hint(kind)).collect()
+}
+
+#[test]
+fn the_engine_and_the_reflowing_history_agree() {
+    // Where WP M1-12 and M1-13 meet: the same session on both stores.
+    let simple = session_on_store::<SimpleRowStore>(None);
+    let history = session_on_store::<BlockHistory>(Some(7));
+    assert_eq!(history, simple, "the store does not change what happens");
+    assert!(simple.contains(&closed(id(6))));
 }
 
 // ---- 9. resize ---------------------------------------------------------------------------
