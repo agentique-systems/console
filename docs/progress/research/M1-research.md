@@ -199,3 +199,29 @@ GPUI API facts (Apache-2.0 crates):
   presentation-complete callback was NOT FOUND (`present` at :3839 is private): M-02
   keypress-to-photon needs another measurement route (e.g. DXGI frame statistics or an external
   capture), to be designed in M1.
+
+## R6 — ConPTY facts measured on this machine (WP M0-04, Windows 10 build 19045; pending review)
+
+Full tables: `docs/progress/spikes/M0-04-conpty.md` and `docs/decisions/ADR-015-conpty-build.md`
+(on `main` once WP M0-04 merges).
+
+- **Pin:** `Microsoft.Windows.Console.ConPTY` 1.25.261109001, nupkg SHA-256
+  `3d77f535df848e44225c2a8912ac844fecb23f3057732b639f3034b587496f09`. Runs on build 19045.
+  Installed by `cargo xtask conpty` into `%LOCALAPPDATA%\console-dev\conpty\<version>\<arch>`.
+- **Pinned build:** every tested sequence arrives byte-exact and in order (OSC 133/7/8/9;9/52,
+  private OSC, APC, DCS, DEC 2026, 2004, 1049, kitty keyboard, truecolor). Two line-ending
+  effects: a bare LF arrives as CR LF, and a console write that starts with LF gets one extra CR.
+- **In-box build 19045:** everything except truecolor fails — unknown sequences overtake the
+  text before them, vanish when split across writes, and APC/DCS payloads are printed as text.
+  This confirms the spec's MUST for a pinned build; in-box is a degraded fallback only.
+- **Input:** byte 0x03 raises Ctrl-C on both builds. win32-input-mode records
+  (`CSI 67;46;3;1;8;1_` between Ctrl down/up) work only on the pinned build; in-box drops them.
+- **Daemon interaction:** a daemon started with `CREATE_NEW_PROCESS_GROUP` passes "ignore
+  Ctrl-C" to its children; the spawn path must clear it (`SetConsoleCtrlHandler(NULL, FALSE)`).
+- **Session behaviour for M1:** answer `CSI 6n` after a resize (otherwise a 510 ms delay);
+  sessions start in the OEM code page; output has no EOF until `close()`; closing the input
+  pipe ends a pinned session.
+- **Close:** pinned 0.1 ms; in-box 5–7 ms when drained and blocks when not drained.
+  `CTRL_CLOSE_EVENT` grace is 5.0 s.
+- **Throughput (100 MiB plain text, shared machine):** pinned ~200 MiB/s, in-box ~3 MiB/s.
+  M-06 (≥ 50 MB/s) is feasible only on the pinned build.
