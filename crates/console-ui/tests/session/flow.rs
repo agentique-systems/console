@@ -307,6 +307,87 @@ fn scrolling_moves_the_content_by_exactly_the_scroll_distance(cx: &mut TestAppCo
     }
 }
 
+#[gpui::test]
+fn a_block_first_seen_at_the_top_edge_gets_its_header_above_the_pane(cx: &mut TestAppContext) {
+    // A command that was never laid out has, in the model, the height of its rows alone.
+    // A scroll that lands the top edge inside those rows shows them where the model has
+    // them. The block is then given its header's height: above the pane, where the header
+    // belongs, with the rows on screen staying exactly where they are.
+    let line = f32::from(Fixture::open(cx, Daemon::new()).metrics().line_height);
+    let pane = f32::from(PANE.height);
+    // Enough plain output under the command to keep it out of the first plan: more than
+    // the pane and its overdraw (half a pane).
+    let filler_blocks = ((1.5 * pane / line).ceil() as u64 + 4).div_ceil(5) + 1;
+    let filler = filler_blocks as f32 * 5. * line;
+
+    // The top edge lands deep inside a long block, and one row under the top of a short
+    // one (nearer to the top than a header is tall).
+    for (rows, depth, runs) in [(10_000_u64, 3.5_f32, true), (3, 2., false)] {
+        let command = if runs {
+            Block::running(1, "make world", &[])
+        } else {
+            Block::command(1, "make world", &[])
+        };
+        let mut blocks = vec![command.with(|info| {
+            info.row_count = rows;
+            info.line_count = rows;
+        })];
+        blocks.extend((2..2 + filler_blocks).map(|n| Block::generated(n, 5)));
+        let mut t = Fixture::open(cx, Daemon::with(blocks));
+        let before = t.frame();
+        assert!(before.blocks.iter().all(|block| block.id != bid(1)), "not on screen yet");
+
+        // Scroll up until `depth` rows of the command show above the plain output.
+        let distance = filler - pane + depth * line;
+        assert!(distance > 0. && distance < pane, "{distance} in a pane of {pane}");
+        t.wheel(distance);
+        let after = t.frame();
+        assert_eq!(after.blocks[0].id, bid(1), "{rows} rows: the command is at the top edge");
+        assert!(t.bounds(header_id(bid(1))).is_none(), "{rows} rows: its header is above");
+        // The output under the command starts `depth` rows below the top edge, as scrolled.
+        assert_px(shown(&after, bid(2)).top, px(depth * line), &format!("{rows} rows"));
+        let shown_rows = shown(&after, bid(1)).rows.clone().expect("its last rows show");
+        let last_row_bottom = shown_rows.top + px(line) * (rows - shown_rows.first_row) as f32;
+        assert_px(last_row_bottom, px(depth * line), "the command's rows end where they did");
+        // Everything that was on screen moved by the wheel's distance and by nothing else.
+        let mut compared = 0;
+        for was in &before.blocks {
+            if let Some(is) = after.blocks.iter().find(|block| block.id == was.id) {
+                assert_px(is.top - was.top, px(distance), &format!("{rows} rows, {}", was.id));
+                compared += 1;
+            }
+        }
+        assert!(compared >= 1, "{rows} rows: something stayed on screen");
+
+        // One more row up: the header is still above, and the model has its height now.
+        t.wheel(line);
+        assert_px(shown(&t.frame(), bid(2)).top, px((depth + 1.) * line), "one row further");
+        if !runs {
+            // The short block's header comes into view with the next rows, above its rows.
+            t.wheel(4. * line);
+            let header = t.bounds(header_id(bid(1))).expect("the header is on screen now");
+            let first_rows = t.bounds(rows_id(bid(1))).unwrap();
+            assert!(header.bottom() <= first_rows.top() + px(0.5), "{header:?} {first_rows:?}");
+        }
+    }
+}
+
+#[gpui::test]
+fn a_new_command_appears_with_its_header_in_one_frame(cx: &mut TestAppContext) {
+    // The block is given an ordinary header's height when it arrives, so the frame that
+    // first shows it already has the newest output at the bottom edge: no second frame
+    // moves it there.
+    let mut t = Fixture::open(cx, long_history());
+    for n in 61..64 {
+        let frames = t.stats().frames;
+        let message = t.daemon.open(Block::running(n, "cargo run", &["Running target"]));
+        t.deliver(message);
+        assert_eq!(t.stats().frames, frames + 1, "block {n}: one delta, one frame");
+        assert!(t.bounds(header_id(bid(n))).is_some(), "block {n}: the header is on screen");
+        assert_px(bottom(&t), PANE.height, "the pane follows the new block");
+    }
+}
+
 // --- required test 3: follow mode ------------------------------------------------------------------
 
 /// The bottom edge of the last block of the frame.
