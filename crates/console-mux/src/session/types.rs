@@ -11,6 +11,7 @@ use console_shell::IntegrationLevel;
 use console_terminal::{MAX_COLS, MAX_ROWS, MIN_COLS, MIN_ROWS, Modes};
 
 use super::engine::EngineAccess;
+use super::verify::SessionVerification;
 
 /// One attachment that may send input to a session (spec §6.3 "All authorized attachments MAY
 /// send input"). The daemon chooses the numbers; a session only compares them.
@@ -55,6 +56,21 @@ pub struct SessionLimits {
     pub drain_grace: Duration,
     /// Most `with_engine` calls that may wait for the worker. Default 1024.
     pub max_engine_calls: usize,
+    /// How long a shell that was started with integration may take to announce itself.
+    /// After that its start-up token is revoked and the session runs without verified
+    /// integration (`console_shell` "What the caller must do", item 3). Default 60 s: shells
+    /// take one to three seconds, and a busy machine can stall every process for a minute.
+    pub hello_timeout: Duration,
+    /// How long after the child's exit its output still counts as the shell's.
+    ///
+    /// The exit is seen on one thread while the shell's last bytes (its final markers among
+    /// them) may still be on their way through the pseudoterminal to another; ending the
+    /// verified channel at the instant of the exit would turn that race into a last command
+    /// without a block. So the channel ends when the output ends, or this long after the
+    /// exit when something keeps the terminal open, whichever comes first. Nothing can use
+    /// the time: the channel's secret never left the shell, and the start-up token was
+    /// spent by the shell's hello. Default 250 ms.
+    pub exit_settle: Duration,
 }
 
 impl Default for SessionLimits {
@@ -69,6 +85,8 @@ impl Default for SessionLimits {
             terminate_grace: Duration::from_secs(5),
             drain_grace: Duration::from_secs(5),
             max_engine_calls: 1024,
+            hello_timeout: Duration::from_secs(60),
+            exit_settle: Duration::from_millis(250),
         }
     }
 }
@@ -245,10 +263,10 @@ pub struct SessionInfo {
     pub cwd: Option<SessionCwd>,
     /// The terminal modes input encoding needs (spec §5.7).
     pub modes: Modes,
-    /// The verified channel can no longer be trusted (ADR-008 Amendment B). The session
-    /// carries on without verified integration; earlier trust labels may be reconsidered by
-    /// the layers above.
-    pub verification_lost: bool,
+    /// Where the session's verified channel stands (ADR-008 Amendment B). On
+    /// [`SessionVerification::Lost`] the `Verified` label is withdrawn from the whole
+    /// session, with the reason to show; the session itself carries on.
+    pub verification: SessionVerification,
     /// The session ended without the end of its output: the pseudoterminal failed, or a
     /// foreign process kept the terminal open after a forced end.
     pub output_incomplete: bool,
@@ -268,7 +286,7 @@ impl fmt::Debug for SessionInfo {
             .field("title_len", &self.title.as_ref().map(String::len))
             .field("cwd", &self.cwd)
             .field("modes", &self.modes)
-            .field("verification_lost", &self.verification_lost)
+            .field("verification", &self.verification)
             .field("output_incomplete", &self.output_incomplete)
             .finish()
     }

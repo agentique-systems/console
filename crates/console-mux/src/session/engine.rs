@@ -1,9 +1,6 @@
 //! What code outside the session worker may do with a session's engine (spec §5.3, §5.6).
 
-use std::cell::RefCell;
-use std::rc::Rc;
-
-use console_blocks::engine::{EngineMemory, MarkerVerifier, RejectAll, Verification};
+use console_blocks::engine::EngineMemory;
 use console_blocks::{
     BlockEntry, BlockHistory, Document, DocumentError, Labeled, RowStore, SegState, SessionEngine,
 };
@@ -106,79 +103,5 @@ impl<V: VtScreen, S: RowStore + Default> EngineAccess for SessionEngine<V, S> {
 
     fn evict(&mut self, block: BlockId) -> Result<Vec<BlockEntry>, DocumentError> {
         SessionEngine::evict(self, block)
-    }
-}
-
-/// The verifier of one session's verified channel (ADR-008 Amendment B): the engine's
-/// [`MarkerVerifier`], plus the one thing only the session runtime knows — that the shell is
-/// gone.
-pub trait SessionVerifier: MarkerVerifier {
-    /// The shell has exited and every byte read up to that moment has been checked: nothing
-    /// that arrives from now on comes from it. An implementation over `console-shell`'s
-    /// session state forgets its secrets here and rejects every later payload.
-    fn revoke(&mut self);
-}
-
-impl SessionVerifier for RejectAll {
-    fn revoke(&mut self) {}
-}
-
-/// What a [`VerifierFactory`] is told about the shell that was started with integration.
-#[derive(Debug, Clone, Copy)]
-pub struct IntegratedLaunch<'a> {
-    /// The session.
-    pub session: console_domain::TerminalSessionId,
-    /// The secret this session handed to `console_shell::plan_injection`, and so to the
-    /// shell's initial environment and nowhere else. Its `Debug` output is redacted.
-    pub token: &'a console_shell::Nonce,
-    /// Process id of the program that was started (on Windows a launcher such as Git's
-    /// `bin\bash.exe` is that program; the shell is then its child).
-    pub pid: u32,
-    /// What the injection plan said the shell can report.
-    pub level: console_shell::IntegrationLevel,
-}
-
-/// Makes the verifier of a session that was started with shell integration (spec §5.4 rule 2,
-/// ADR-008). One factory serves every session of a daemon.
-///
-/// It is called on the session's worker thread, once, right after the integrated spawn
-/// succeeded and before the first output byte is parsed. Sessions that start without
-/// integration (an unknown shell, or the plain fallback) never reach it: they reject every
-/// payload of the verified channel.
-pub trait VerifierFactory: Send + Sync + 'static {
-    /// The verifier for the shell described by `launch`.
-    fn verifier(&self, launch: &IntegratedLaunch<'_>) -> Box<dyn SessionVerifier>;
-}
-
-/// The verifier slot of an engine that is created before its shell is started.
-///
-/// The engine exists first, so that a session that fails to start still has a (empty)
-/// document; which verifier it gets is known only after the launch (the integrated one, or
-/// none after the plain fallback of ADR-008 Amendment B). Until [`set`](Self::set) is called
-/// every payload is rejected. Both halves live on the worker thread.
-#[derive(Clone)]
-pub(crate) struct VerifierSlot(Rc<RefCell<Box<dyn SessionVerifier>>>);
-
-impl VerifierSlot {
-    pub(crate) fn new() -> VerifierSlot {
-        VerifierSlot(Rc::new(RefCell::new(Box::new(RejectAll))))
-    }
-
-    /// Installs the session's verifier.
-    pub(crate) fn set(&self, verifier: Box<dyn SessionVerifier>) {
-        *self.0.borrow_mut() = verifier;
-    }
-
-    /// Tells the verifier that the shell is gone.
-    pub(crate) fn revoke(&self) {
-        self.0.borrow_mut().revoke();
-    }
-}
-
-impl MarkerVerifier for VerifierSlot {
-    fn verify(&mut self, payload: &str) -> Verification {
-        // The engine calls this from `feed`; `set` and `revoke` run between feeds on the same
-        // thread, so the slot is never borrowed twice.
-        self.0.borrow_mut().verify(payload)
     }
 }

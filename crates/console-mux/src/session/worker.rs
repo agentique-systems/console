@@ -15,7 +15,7 @@ use console_domain::{
 };
 use console_pty::PtySize;
 
-use super::engine::{Engine, EngineAccess, VerifierSlot};
+use super::engine::{Engine, EngineAccess};
 use super::input::InputQueue;
 use super::launch::{LaunchDeps, launch};
 use super::pty::{PtyControl, SpawnedPty};
@@ -23,6 +23,7 @@ use super::runtime::{RuntimeInner, ThreadGuard};
 use super::types::{
     FailureReason, SessionConfig, SessionCwd, SessionInfo, SessionLimits, SessionSink,
 };
+use super::verify::{SessionVerification, VerifierSlot};
 
 /// Size of the buffer the PTY reader reads into. Unparsed output can exceed
 /// [`SessionLimits::output_budget_bytes`] by at most this much.
@@ -207,6 +208,8 @@ struct Work {
     exit: Option<ExitStatus>,
     kill_due: bool,
     abandon_due: bool,
+    hello_due: bool,
+    settle_due: bool,
     resize: Option<(u16, u16)>,
     calls: VecDeque<EngineCall>,
     tick_due: bool,
@@ -223,6 +226,8 @@ impl Work {
             || self.exit.is_some()
             || self.kill_due
             || self.abandon_due
+            || self.hello_due
+            || self.settle_due
             || self.resize.is_some()
             || !self.calls.is_empty()
             || self.tick_due
@@ -254,8 +259,13 @@ struct Worker {
     parsed: u64,
     /// How the child ended, once the waiter has said so.
     child_exit: Option<ExitStatus>,
-    /// The verifier is revoked when this many bytes have been parsed: what had been read
-    /// when the child's exit was seen.
+    /// When a shell that was started with integration must have announced itself.
+    hello_due: Option<Instant>,
+    /// When the output of a child that has exited counts as settled
+    /// ([`SessionLimits::exit_settle`]).
+    settle_at: Option<Instant>,
+    /// The verifier is told that the shell is gone when this many bytes have been parsed:
+    /// what had been read when the output had settled after the child's exit.
     revoke_at: Option<u64>,
     /// The graceful end was requested from the pseudoterminal.
     hangup_sent: bool,
@@ -336,6 +346,8 @@ pub(crate) fn run(
         replies: Vec::new(),
         parsed: 0,
         child_exit: None,
+        hello_due: None,
+        settle_at: None,
         revoke_at: None,
         hangup_sent: false,
         killed: false,
@@ -391,13 +403,20 @@ impl Worker {
         };
         let failure = match launch(config, self.size, &deps) {
             Ok(launched) => {
-                if let Some(verifier) = launched.verifier {
-                    self.verifier.set(verifier);
-                }
                 self.shared.info().launch = Some(launched.path);
                 match self.start_threads(launched.pty) {
                     Ok(pid) => {
-                        self.shared.info().pid = Some(pid);
+                        if let Some(verifier) = launched.verifier {
+                            // The shell has until the deadline to announce itself; then its
+                            // start-up token is revoked.
+                            self.verifier.set(verifier);
+                            self.hello_due =
+                                Some(Instant::now() + self.shared.limits.hello_timeout);
+                        }
+                        let mut info = self.shared.info();
+                        info.verification = self.verifier.state();
+                        info.pid = Some(pid);
+                        drop(info);
                         tracing::info!(
                             session = %self.id(), pid, launch = ?launched.path, "session started"
                         );
@@ -507,6 +526,8 @@ impl Worker {
                 exit: inbox.exit.take(),
                 kill_due: self.kill_at.is_some_and(|at| at <= now),
                 abandon_due: !has_output && self.abandon_at.is_some_and(|at| at <= now),
+                hello_due: self.hello_due.is_some_and(|at| at <= now),
+                settle_due: self.settle_at.is_some_and(|at| at <= now),
                 resize: match inbox.resize {
                     Some(pending) if pending.due <= now => {
                         inbox.resize = None;
@@ -534,6 +555,8 @@ impl Worker {
                 inbox.resize.map(|pending| until(pending.due)),
                 self.kill_at.map(until),
                 self.abandon_at.map(until),
+                self.hello_due.map(until),
+                self.settle_at.map(until),
                 self.engine_deadline().map(until_wall),
                 self.sink_deadline().map(until_wall),
             ]
@@ -580,6 +603,15 @@ impl Worker {
                     tracing::info!(session = %self.id(), "graceful end timed out; forcing");
                     self.force_end();
                 }
+            }
+            if work.hello_due {
+                self.hello_deadline_passed();
+            }
+            if work.settle_due {
+                // Whatever has been read by now is still taken as the shell's; nothing after.
+                self.settle_at = None;
+                self.revoke_at = Some(self.shared.inbox().bytes_read);
+                self.revoke_if_reached();
             }
             if let Some(size) = work.resize {
                 self.resize(size);
@@ -632,13 +664,12 @@ impl Worker {
         if self.events.is_empty() {
             return;
         }
-        let (mut title, mut cwd, mut modes, mut lost) = (false, false, false, false);
+        let (mut title, mut cwd, mut modes) = (false, false, false);
         for event in &self.events {
             match &event.kind {
                 EventKind::TitleChanged => title = true,
                 EventKind::CwdChanged => cwd = true,
                 EventKind::ModesChanged | EventKind::AltScreen { .. } => modes = true,
-                EventKind::VerificationLost => lost = true,
                 // Diagnostics carry no terminal text (their type has nowhere to put it).
                 EventKind::Diagnostic(diagnostic) => {
                     tracing::debug!(session = %self.id(), ?diagnostic, "engine diagnostic");
@@ -646,7 +677,10 @@ impl Worker {
                 _ => {}
             }
         }
-        if title || cwd || modes || lost {
+        // The verifier's state changes only inside a `feed`, and then with an event (the
+        // shell's hello, or the loss of verification).
+        self.sync_verification();
+        if title || cwd || modes {
             let mut info = self.shared.info();
             let before = info.clone();
             if title {
@@ -667,17 +701,42 @@ impl Worker {
             if modes {
                 info.modes = self.engine.modes();
             }
-            if lost {
-                info.verification_lost = true;
-            }
             self.info_changed |= *info != before;
-            drop(info);
-            if lost {
-                tracing::warn!(session = %self.id(), "verification lost: session is unverified");
-            }
         }
         self.sink.on_engine(&mut self.engine, &self.events, now);
         self.events.clear();
+    }
+
+    /// Copies the verifier's state into the session's snapshot when it has changed.
+    fn sync_verification(&mut self) {
+        let state = self.verifier.state();
+        let mut info = self.shared.info();
+        if info.verification == state {
+            return;
+        }
+        info.verification = state;
+        drop(info);
+        self.info_changed = true;
+        match state {
+            SessionVerification::Lost(reason) => {
+                tracing::warn!(session = %self.id(), ?reason, "verification lost");
+            }
+            state => tracing::info!(session = %self.id(), ?state, "verified channel"),
+        }
+        if state != SessionVerification::Pending {
+            self.hello_due = None;
+        }
+    }
+
+    /// The shell did not announce itself in time: its start-up token is revoked, so that it
+    /// cannot be used for as long as the session lives (`console_shell` "What the caller
+    /// must do", item 3). The session carries on without verified integration.
+    fn hello_deadline_passed(&mut self) {
+        self.hello_due = None;
+        if self.verifier.state() == SessionVerification::Pending {
+            self.verifier.startup_deadline_passed();
+            self.sync_verification();
+        }
     }
 
     /// One parse turn (spec §6.4): waits for this session's turn in the runtime's round
@@ -778,17 +837,19 @@ impl Worker {
         {
             tracing::warn!(session = %self.id(), %error, "closing the terminal failed");
         }
-        // What has been read by now may still hold the shell's last markers; what is read
-        // later is not the shell's.
-        self.revoke_at = Some(self.shared.inbox().bytes_read);
-        self.revoke_if_reached();
+        // The shell's last bytes may still be on their way: the verified channel ends when
+        // the output ends, or after the settle time if something keeps the terminal open.
+        self.settle_at = Some(Instant::now() + self.shared.limits.exit_settle);
         self.arm_abandon();
     }
 
+    /// Tells the verifier that the shell is gone, once everything that was read while its
+    /// output settled has been parsed.
     fn revoke_if_reached(&mut self) {
         if self.revoke_at.is_some_and(|at| self.parsed >= at) {
             self.revoke_at = None;
-            self.verifier.revoke();
+            self.verifier.shell_exited();
+            self.sync_verification();
         }
     }
 
@@ -866,8 +927,11 @@ impl Worker {
             self.shared.info().output_incomplete = true;
             self.info_changed = true;
         }
+        // Nothing more will arrive: the verified channel ends here at the latest.
+        self.settle_at = None;
         self.revoke_at = None;
-        self.verifier.revoke();
+        self.verifier.shell_exited();
+        self.sync_verification();
         let now = now_ts();
         self.engine.session_ended(now, &mut self.events);
         // Replies now have nobody to go to.

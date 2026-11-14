@@ -19,21 +19,20 @@
 mod session_util;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use console_blocks::engine::{
-    CommandText, MarkerVerifier, Verification, VerifiedEvent, VerifiedMarker,
-};
+use console_blocks::engine::EventKind;
 use console_domain::{BlockKind, EnvPath, ExitInfo, ExitStatus, SessionState, Trust};
 use console_mux::session::{
-    ClientId, IntegratedLaunch, IntegrationLevel, LaunchPath, NativePty, PlainReason, READ_CHUNK,
-    RuntimeOptions, SessionConfig, SessionHandle, SessionRuntime, SessionVerifier, VerifierFactory,
-    spawn_session,
+    ClientId, IntegrationLevel, LaunchPath, NativePty, PlainReason, PoisonReason, PtyHost,
+    READ_CHUNK, RuntimeOptions, SessionConfig, SessionHandle, SessionRuntime, SessionVerification,
+    ShellAuth, SpawnedPty, spawn_session,
 };
 use console_platform::procenv::EnvBlock;
-use console_shell::Nonce;
+use console_pty::{PtyError, SpawnSpec};
+use console_shell::TOKEN_ENV;
 
 use session_util::*;
 
@@ -94,60 +93,27 @@ fn windows_powershell() -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------------------
-// The verifier of an integrated session, over `console-shell` as it is on `main`
+// The pseudoterminal host, with a look at the start-up tokens
 // ---------------------------------------------------------------------------------------
 
-/// Checks OSC 7711 payloads against the session's secret and translates them for the engine.
-struct NonceVerifier {
-    nonce: Option<Nonce>,
-    /// The shell's process id from its hello: the `aid` of every later marker.
-    aid: Option<String>,
-    record: Arc<VerifierRecord>,
+/// The platform's pseudoterminal host. It also notes the start-up token each child was
+/// given: the test that plays "another holder of the token" needs it, and the environment
+/// of the spawn is the only place where the token exists.
+#[derive(Clone)]
+struct Tap {
+    pty: NativePty,
+    tokens: Arc<Mutex<Vec<(u32, String)>>>,
 }
 
-impl MarkerVerifier for NonceVerifier {
-    fn verify(&mut self, payload: &str) -> Verification {
-        use console_shell::VerifiedMarker as Shell;
-        let Some(nonce) = &self.nonce else {
-            self.record.after_revoke.fetch_add(1, Ordering::SeqCst);
-            return Verification::Rejected;
-        };
-        let event = match console_shell::parse_verified(payload.as_bytes(), nonce) {
-            Ok(Shell::Hello { shell, pid, version, .. }) => {
-                self.aid = Some(pid.to_string());
-                VerifiedEvent::Hello { shell, version }
-            }
-            Ok(Shell::PromptStart) => VerifiedEvent::PromptStart,
-            Ok(Shell::InputStart) => VerifiedEvent::InputStart { prompt_level: false },
-            Ok(Shell::OutputStart { command, truncated }) => VerifiedEvent::OutputStart {
-                command: command.map(|text| CommandText { text, truncated }),
-            },
-            Ok(Shell::CommandEnd { exit }) => VerifiedEvent::CommandEnd { exit },
-            Ok(Shell::Cwd(path)) => VerifiedEvent::Cwd(path),
-            Err(_) => return Verification::Rejected,
-        };
-        Verification::Verified(VerifiedMarker { aid: self.aid.clone(), event })
-    }
-}
-
-impl SessionVerifier for NonceVerifier {
-    fn revoke(&mut self) {
-        self.nonce = None;
-        self.record.revoked.store(true, Ordering::SeqCst);
-    }
-}
-
-#[derive(Clone, Default)]
-struct NonceFactory(Arc<VerifierRecord>);
-
-impl VerifierFactory for NonceFactory {
-    fn verifier(&self, launch: &IntegratedLaunch<'_>) -> Box<dyn SessionVerifier> {
-        self.0.launches.lock().unwrap().push(launch.pid);
-        Box::new(NonceVerifier {
-            nonce: Some(launch.token.clone()),
-            aid: None,
-            record: Arc::clone(&self.0),
-        })
+impl PtyHost for Tap {
+    fn spawn(&self, spec: &SpawnSpec) -> Result<SpawnedPty, PtyError> {
+        let spawned = self.pty.spawn(spec)?;
+        let token = spec.env.iter().find(|(name, _)| name == TOKEN_ENV);
+        if let Some((_, token)) = token {
+            let token = token.to_string_lossy().into_owned();
+            self.tokens.lock().unwrap().push((spawned.control.pid(), token));
+        }
+        Ok(spawned)
     }
 }
 
@@ -159,7 +125,7 @@ impl VerifierFactory for NonceFactory {
 /// runtime is declared first: it ends every session before the home directory goes away.
 struct Live {
     runtime: SessionRuntime,
-    verifiers: NonceFactory,
+    tap: Tap,
     log: Log,
     home: tempfile::TempDir,
 }
@@ -218,14 +184,15 @@ fn live() -> Option<Live> {
     ] {
         std::fs::create_dir_all(dir).expect("home layout");
     }
-    let verifiers = NonceFactory::default();
+    // The product's own verifier: `console_shell::SessionAuth` behind `ShellAuth`.
+    let tap = Tap { pty, tokens: Arc::default() };
     let mut options = RuntimeOptions::new(
-        Arc::new(pty),
+        Arc::new(tap.clone()),
         Arc::new(FixedEnv(hermetic_env(home.path()))),
-        Arc::new(verifiers.clone()),
+        Arc::new(ShellAuth),
     );
     options.parse_permits = 1;
-    Some(Live { runtime: SessionRuntime::new(options), verifiers, log: Log::default(), home })
+    Some(Live { runtime: SessionRuntime::new(options), tap, log: Log::default(), home })
 }
 
 impl Live {
@@ -254,6 +221,13 @@ impl Live {
 
     fn start(&self, program: &str, args: &[&str]) -> (SessionHandle, Recorder) {
         self.start_with(self.config(program, args), None)
+    }
+
+    /// The start-up token the child with process id `pid` was started with.
+    fn token_of(&self, pid: u32) -> String {
+        let tokens = self.tap.tokens.lock().unwrap();
+        let token = tokens.iter().find(|(started, _)| *started == pid);
+        token.map(|(_, token)| token.clone()).expect("the child was started with a token")
     }
 
     /// Whether process `pid` exists and is the program `image`, asked from a short-lived
@@ -467,8 +441,9 @@ fn an_integrated_bash_reports_prompt_command_and_exit_code_blocks() {
         Some(LaunchPath::Integrated(IntegrationLevel::Full)),
         "STOP: the integrated launch was not taken; if it was refused, report it and try nothing"
     );
-    assert_eq!(*fx.verifiers.0.launches.lock().unwrap(), [info.pid.expect("running")]);
     wait_ready(&session, true);
+    // The shell announced itself under its start-up token; from then on it is verified.
+    assert_eq!(session.info().verification, SessionVerification::Verified);
 
     let typed = Instant::now();
     let prompts_before = prompts(&session);
@@ -490,14 +465,15 @@ fn an_integrated_bash_reports_prompt_command_and_exit_code_blocks() {
     assert!(cwd.path.ends_with("work"), "the session started where it was told to");
     // The secret is gone from the environment of what the shell starts.
     wait_ready(&session, true);
-    type_line(&session, "echo \"[${CONSOLE_NONCE-unset}][${CONSOLE_FOO-unset}]\"");
+    type_line(&session, "echo \"[${CONSOLE_BOOTSTRAP_TOKEN-unset}][${CONSOLE_FOO-unset}]\"");
     wait_for_row(&session, "the environment", |row| row == "[unset][unset]");
 
     wait_ready(&session, true);
     type_line(&session, "exit");
-    seen.wait_state(SessionState::Exited(ExitStatus::Code(0)));
-    assert!(fx.verifiers.0.revoked.load(Ordering::SeqCst), "revoked when the shell was gone");
-    assert!(!session.info().verification_lost);
+    let exited = seen.wait_state(SessionState::Exited(ExitStatus::Code(0)));
+    // The end of the shell is the end of the channel, not a loss of trust.
+    assert_eq!(exited.verification, SessionVerification::Verified);
+    assert_eq!(wait_command(&session, "exit").trust, Trust::Verified, "the last command too");
     fx.finish();
 }
 
@@ -537,10 +513,39 @@ fn an_integrated_powershell_gets_its_cursor_requests_answered() {
         times.push(typed.elapsed());
     }
     eprintln!("powershell prompt to prompt (indicative; the machine is shared): {times:?}");
+    assert_eq!(session.info().verification, SessionVerification::Verified);
 
+    // Another holder of the start-up token announces itself (here: a line of program output
+    // that the test makes the shell print). Nobody can tell which sender is the shell, so
+    // the session loses verification, with the reason, and carries on.
+    let token = fx.token_of(info.pid.expect("running"));
     wait_ready(&session, true);
+    type_line(
+        &session,
+        &format!(
+            "Write-Host -NoNewline \"$([char]27)]7711;{token};H;powershell;$PID;2;full;\
+             n=00112233445566778899aabbccddeeff$([char]7)\""
+        ),
+    );
+    let lost = SessionVerification::Lost(PoisonReason::ConflictingHello);
+    let after = seen.wait_info("the conflicting hello", |info| info.verification == lost);
+    assert_eq!(after.state, SessionState::Running);
+    let conflicts =
+        seen.events().iter().filter(|kind| **kind == EventKind::VerificationLost).count();
+    assert_eq!(conflicts, 1);
+    // Still a working shell; what it reports now is no longer verified.
+    type_line(&session, "echo after");
+    wait_for_row(&session, "the output", |row| row == "after");
+    let verified_after = commands(&session).into_iter().any(|command| {
+        command.text.as_deref() == Some("echo after") && command.trust == Trust::Verified
+    });
+    assert!(!verified_after, "no verified block after the loss");
+    // Neither secret is in anything the session reports.
+    assert!(!format!("{:?}", seen.infos()).contains(&token));
+
     type_line(&session, "exit");
     seen.wait_state(SessionState::Exited(ExitStatus::Code(0)));
+    assert_eq!(session.info().verification, lost);
     fx.finish();
 }
 

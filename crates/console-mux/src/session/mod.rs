@@ -18,8 +18,8 @@
 //!   order, from the worker thread.
 //! * The runtime's seams are [`PtyHost`] (the pseudoterminal), [`LoginEnvSource`] (the login
 //!   environment), and [`VerifierFactory`] (the verified channel of ADR-008). The daemon
-//!   passes [`NativePty`], a `console_platform::procenv::LoginEnv`, and an adapter over
-//!   `console-shell`'s session authentication.
+//!   passes [`NativePty`], a `console_platform::procenv::LoginEnv`, and [`ShellAuth`], the
+//!   adapter from `console_shell::SessionAuth` to the engine's marker verifier.
 //!
 //! # Threads
 //!
@@ -70,6 +70,23 @@
 //! are debounced with the last value winning, clamped, and applied to the PTY before the
 //! engine.
 //!
+//! # Starting, and the verified channel (spec §5.4, §6.6, ADR-008 Amendment B)
+//!
+//! The program is started with the launch line and variables of
+//! `console_shell::plan_injection`, unchanged; this module never builds or alters a shell
+//! command line. If the operating system refuses that launch ("access is denied", which is
+//! how security software refuses), the program is started exactly once more as the launch
+//! specification says, with nothing added, and [`SessionInfo::launch`] says so. A session
+//! inherits no `CONSOLE_…` variable from anywhere.
+//!
+//! An integrated session has a verified channel, and [`SessionInfo::verification`] says
+//! where it stands: `Pending` until the shell announces itself, then `Verified`, or `Lost`
+//! with the reason (a second announcement under the start-up token, an announcement that
+//! cannot be accepted, or no announcement within [`SessionLimits::hello_timeout`]). Losing
+//! verification never ends a session. The channel ends when the shell's output ends, or
+//! [`SessionLimits::exit_settle`] after its exit if something keeps the terminal open; that
+//! is not a loss: what the shell reported stays as it was labelled.
+//!
 //! # Bounds (spec §6.4)
 //!
 //! | What | Bound |
@@ -101,17 +118,22 @@ mod pty;
 mod runtime;
 mod sched;
 mod types;
+mod verify;
 mod worker;
 
-pub use console_shell::IntegrationLevel;
+pub use console_shell::{IntegrationLevel, PoisonReason, ShellKind};
 
-pub use engine::{EngineAccess, IntegratedLaunch, SessionVerifier, VerifierFactory};
+pub use engine::EngineAccess;
 pub use handle::SessionHandle;
-pub use launch::{LoginEnvSource, RESERVED_ENV_PREFIX};
+pub use launch::LoginEnvSource;
 pub use pty::{NativePty, PtyControl, PtyHost, SpawnedPty, refused_by_os};
 pub use runtime::{RuntimeOptions, RuntimeStats, SessionRuntime, spawn_session};
 pub use types::{
     ClientId, FailureReason, InputSeq, LaunchPath, PlainReason, SessionConfig, SessionCwd,
     SessionError, SessionInfo, SessionLimits, SessionSink, SessionStats,
+};
+pub use verify::{
+    IntegratedLaunch, SessionVerification, SessionVerifier, ShellAuth, ShellVerifier,
+    VerifierFactory,
 };
 pub use worker::{EngineCall, READ_CHUNK};

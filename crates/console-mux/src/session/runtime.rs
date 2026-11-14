@@ -9,12 +9,12 @@ use std::thread::JoinHandle;
 use console_domain::{SessionState, TerminalSessionId};
 use console_terminal::Modes;
 
-use super::engine::VerifierFactory;
 use super::handle::SessionHandle;
 use super::launch::LoginEnvSource;
 use super::pty::PtyHost;
 use super::sched::Scheduler;
 use super::types::{SessionConfig, SessionError, SessionInfo, SessionSink};
+use super::verify::{SessionVerification, VerifierFactory};
 use super::worker::{self, Shared};
 
 /// What a [`SessionRuntime`] is made of.
@@ -283,7 +283,7 @@ pub fn spawn_session(
         title: None,
         cwd: None,
         modes: Modes::default(),
-        verification_lost: false,
+        verification: SessionVerification::Unavailable,
         output_incomplete: false,
     };
     let shared = Arc::new(Shared::new(info, limits));

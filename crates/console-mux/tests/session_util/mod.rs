@@ -24,9 +24,9 @@ use console_domain::{
     DocumentId, ExecEnv, ExitStatus, LaunchSpec, SessionState, TerminalSessionId, Timestamp,
 };
 use console_mux::session::{
-    EngineAccess, IntegratedLaunch, LoginEnvSource, PtyControl, PtyHost, RuntimeOptions,
-    SessionConfig, SessionHandle, SessionInfo, SessionLimits, SessionRuntime, SessionSink,
-    SessionVerifier, SpawnedPty, VerifierFactory,
+    EngineAccess, IntegratedLaunch, LoginEnvSource, PoisonReason, PtyControl, PtyHost,
+    RuntimeOptions, SessionConfig, SessionHandle, SessionInfo, SessionLimits, SessionRuntime,
+    SessionSink, SessionVerification, SessionVerifier, SpawnedPty, VerifierFactory,
 };
 use console_platform::procenv::{EnvBlock, EnvError, NameCase};
 use console_pty::{PtyError, PtySize, SpawnSpec};
@@ -174,7 +174,13 @@ impl FakePty {
         self.0.changed.notify_all();
     }
 
-    /// Whatever kept the terminal open after a forced end lets go.
+    /// Something else keeps the terminal open from now on: closing it does not end the
+    /// output until [`release`](Self::release).
+    pub fn hold(&self) {
+        self.0.state.lock().unwrap().held = true;
+    }
+
+    /// Whatever kept the terminal open lets go.
     pub fn release(&self) {
         let mut state = self.0.state.lock().unwrap();
         state.held = false;
@@ -487,30 +493,50 @@ pub fn small_env(vars: &[(&str, &str)]) -> EnvBlock {
 }
 
 /// What a [`ScriptedFactory`] saw and what its verifiers did.
-#[derive(Default)]
 pub struct VerifierRecord {
     /// Process ids of the integrated launches the factory was asked about.
     pub launches: Mutex<Vec<u32>>,
     /// Payloads the verifiers were asked to check (the tests' own, never a secret).
     pub payloads: Mutex<Vec<String>>,
-    pub revoked: AtomicBool,
-    /// Payloads seen after the revocation.
-    pub after_revoke: AtomicUsize,
+    /// Where the scripted channel stands.
+    pub state: Mutex<SessionVerification>,
+    /// The session said that the shell is gone.
+    pub shell_exited: AtomicBool,
+    /// Payloads seen after that.
+    pub after_exit: AtomicUsize,
+}
+
+impl Default for VerifierRecord {
+    fn default() -> Self {
+        VerifierRecord {
+            launches: Mutex::default(),
+            payloads: Mutex::default(),
+            state: Mutex::new(SessionVerification::Pending),
+            shell_exited: AtomicBool::new(false),
+            after_exit: AtomicUsize::new(0),
+        }
+    }
 }
 
 /// A verifier that reads its verdict from the payload itself: `ok;P`, `ok;I`, `ok;X;<text>`,
-/// `ok;E;<code>`, `ok;W;<path>` are verified markers, `poison` poisons the session, and
-/// anything else is rejected.
+/// `ok;E;<code>`, `ok;W;<path>` are verified markers (the first one stands in for the
+/// shell's hello), `poison` is a second hello, and anything else is rejected. It follows the
+/// rules of the real one for the exit of the shell and for the start-up deadline.
 pub struct ScriptedVerifier(Arc<VerifierRecord>);
 
 impl MarkerVerifier for ScriptedVerifier {
     fn verify(&mut self, payload: &str) -> Verification {
         self.0.payloads.lock().unwrap().push(payload.to_owned());
-        if self.0.revoked.load(Ordering::SeqCst) {
-            self.0.after_revoke.fetch_add(1, Ordering::SeqCst);
+        if self.0.shell_exited.load(Ordering::SeqCst) {
+            self.0.after_exit.fetch_add(1, Ordering::SeqCst);
             return Verification::Rejected;
         }
+        let mut state = self.0.state.lock().unwrap();
+        if matches!(*state, SessionVerification::Lost(_)) {
+            return Verification::Poisoned;
+        }
         if payload == "poison" {
+            *state = SessionVerification::Lost(PoisonReason::ConflictingHello);
             return Verification::Poisoned;
         }
         let mut fields = payload.split(';');
@@ -529,13 +555,29 @@ impl MarkerVerifier for ScriptedVerifier {
             (Some("W"), Some(path)) => VerifiedEvent::Cwd(path.to_owned()),
             _ => return Verification::Rejected,
         };
+        *state = SessionVerification::Verified;
         Verification::Verified(VerifiedMarker { aid: Some("1".to_owned()), event })
     }
 }
 
 impl SessionVerifier for ScriptedVerifier {
-    fn revoke(&mut self) {
-        self.0.revoked.store(true, Ordering::SeqCst);
+    fn state(&self) -> SessionVerification {
+        *self.0.state.lock().unwrap()
+    }
+
+    fn shell_exited(&mut self) {
+        self.0.shell_exited.store(true, Ordering::SeqCst);
+        let mut state = self.0.state.lock().unwrap();
+        if *state == SessionVerification::Pending {
+            *state = SessionVerification::Lost(PoisonReason::Revoked);
+        }
+    }
+
+    fn startup_deadline_passed(&mut self) {
+        let mut state = self.0.state.lock().unwrap();
+        if *state == SessionVerification::Pending {
+            *state = SessionVerification::Lost(PoisonReason::Revoked);
+        }
     }
 }
 
@@ -544,7 +586,7 @@ impl SessionVerifier for ScriptedVerifier {
 pub struct ScriptedFactory(pub Arc<VerifierRecord>);
 
 impl VerifierFactory for ScriptedFactory {
-    fn verifier(&self, launch: &IntegratedLaunch<'_>) -> Box<dyn SessionVerifier> {
+    fn verifier(&self, launch: IntegratedLaunch) -> Box<dyn SessionVerifier> {
         self.0.launches.lock().unwrap().push(launch.pid);
         Box::new(ScriptedVerifier(Arc::clone(&self.0)))
     }
@@ -696,12 +738,13 @@ pub fn config(program: &str, args: &[&str], integration_dir: PathBuf) -> Session
 }
 
 /// A runtime over a scripted pseudoterminal host.
-pub fn fake_runtime(host: &FakeHost, env: EnvBlock, verifier: &ScriptedFactory) -> SessionRuntime {
-    let mut options = RuntimeOptions::new(
-        Arc::new(host.clone()),
-        Arc::new(FixedEnv(env)),
-        Arc::new(verifier.clone()),
-    );
+pub fn fake_runtime(
+    host: &FakeHost,
+    env: EnvBlock,
+    verifier: Arc<dyn VerifierFactory>,
+) -> SessionRuntime {
+    let mut options =
+        RuntimeOptions::new(Arc::new(host.clone()), Arc::new(FixedEnv(env)), verifier);
     options.parse_permits = 1;
     SessionRuntime::new(options)
 }

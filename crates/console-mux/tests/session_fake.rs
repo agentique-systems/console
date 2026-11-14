@@ -17,9 +17,10 @@ use console_domain::{
 };
 use console_mux::session::{
     ClientId, EngineAccess, EngineCall, FailureReason, InputSeq, IntegrationLevel, LaunchPath,
-    PlainReason, READ_CHUNK, SessionConfig, SessionError, SessionHandle, SessionInfo,
-    SessionRuntime, SessionSink, spawn_session,
+    PlainReason, PoisonReason, READ_CHUNK, SessionConfig, SessionError, SessionHandle, SessionInfo,
+    SessionRuntime, SessionSink, SessionVerification, ShellAuth, VerifierFactory, spawn_session,
 };
+use console_shell::TOKEN_ENV;
 use proptest::prelude::*;
 
 use session_util::*;
@@ -34,9 +35,19 @@ struct Fixture {
 }
 
 fn fixture_with_env(options: FakeOptions, env: &[(&str, &str)]) -> Fixture {
+    fixture_with(options, env, None)
+}
+
+/// A fixture whose sessions get their verifier from `factory`, or from the scripted one.
+fn fixture_with(
+    options: FakeOptions,
+    env: &[(&str, &str)],
+    factory: Option<Arc<dyn VerifierFactory>>,
+) -> Fixture {
     let host = FakeHost::new(options);
     let verifiers = ScriptedFactory::default();
-    let runtime = fake_runtime(&host, small_env(env), &verifiers);
+    let factory = factory.unwrap_or_else(|| Arc::new(verifiers.clone()));
+    let runtime = fake_runtime(&host, small_env(env), factory);
     let dir = tempfile::Builder::new().prefix("mux-fake-").tempdir().expect("temp dir");
     Fixture { runtime, host, verifiers, dir }
 }
@@ -78,6 +89,9 @@ impl Fixture {
 
 const A: ClientId = ClientId(1);
 const B: ClientId = ClientId(2);
+
+/// The exit code of a command block of a shell at the partial level, as the engine keeps it.
+const PARTIAL_LEVEL_EXIT: Option<ExitInfo> = Some(ExitInfo::Code(0));
 
 // ---------------------------------------------------------------------------------------
 // Lifecycle (required tests 1, 4, 11)
@@ -1016,7 +1030,7 @@ fn a_refused_integrated_launch_is_followed_by_exactly_one_plain_spawn() {
     assert_eq!(specs.len(), 2, "the integrated launch and one plain one, no third");
     // The first was the plan's launch line, unchanged: bash's init file and the secret.
     assert_eq!(args(&specs[0])[0], "--init-file");
-    assert!(env_names(&specs[0]).contains(&"CONSOLE_NONCE".to_owned()));
+    assert!(env_names(&specs[0]).contains(&TOKEN_ENV.to_owned()));
     // The second is what the user asked for, with nothing added: not an argument, not a
     // variable of the plan.
     assert_eq!(specs[1].program, specs[0].program);
@@ -1099,7 +1113,7 @@ fn an_integration_directory_that_cannot_be_used_means_a_plain_start() {
     let running = seen.wait_state(SessionState::Running);
     assert_eq!(running.launch, Some(LaunchPath::Plain(PlainReason::NotPrepared)));
     assert_eq!(args(&fx.host.specs()[0]), ["-i"]);
-    assert!(!env_names(&fx.host.specs()[0]).contains(&"CONSOLE_NONCE".to_owned()));
+    assert!(!env_names(&fx.host.specs()[0]).contains(&TOKEN_ENV.to_owned()));
 }
 
 #[test]
@@ -1112,8 +1126,9 @@ fn a_session_inherits_no_console_variable_and_gets_its_own() {
             ("PATH", "somewhere"),
             ("CONSOLE_FOO", "1"),
             ("CONSOLE_SESSION_ID", "the session the daemon was started from"),
-            ("CONSOLE_NONCE", "00000000000000000000000000000000"),
             ("CONSOLE_BOOTSTRAP_TOKEN", "00000000000000000000000000000000"),
+            ("CONSOLE_REKEY_SOURCE", "none"),
+            ("console_lower_case", "reserved all the same"),
             ("CONSOLE_CROP_TOKEN", "secret"),
             ("CONSOLE_INTERNAL_KEY", "secret"),
             ("CONSOLE_LOG", "trace"),
@@ -1123,7 +1138,12 @@ fn a_session_inherits_no_console_variable_and_gets_its_own() {
     );
     // Plain: the only Console variable is the session's own id.
     let mut plain = fx.config("prog", &[]);
-    plain.launch.env_overrides = vec![("EDITOR".to_owned(), "hx".to_owned())];
+    // Reserved names are no more accepted from a launch spec than from the environment.
+    plain.launch.env_overrides = vec![
+        ("EDITOR".to_owned(), "hx".to_owned()),
+        ("CONSOLE_BOOTSTRAP_TOKEN".to_owned(), "11111111111111111111111111111111".to_owned()),
+        ("Console_Session_Id".to_owned(), "another session".to_owned()),
+    ];
     let plain_id = plain.id;
     let (_session, seen) = fx.start_with(plain, None);
     seen.wait_state(SessionState::Running);
@@ -1149,8 +1169,11 @@ fn a_session_inherits_no_console_variable_and_gets_its_own() {
     let (_session, seen) = fx.start_with(fx.config("bash", &["--login"]), None);
     seen.wait_state(SessionState::Running);
     let spec = &fx.host.specs()[1];
-    assert_eq!(console(spec), ["CONSOLE_BASH_LOGIN", "CONSOLE_NONCE", "CONSOLE_SESSION_ID"]);
-    let secret = env_value(spec, "CONSOLE_NONCE").expect("set by the plan");
+    assert_eq!(
+        console(spec),
+        ["CONSOLE_BASH_LOGIN", "CONSOLE_BOOTSTRAP_TOKEN", "CONSOLE_SESSION_ID"]
+    );
+    let secret = env_value(spec, TOKEN_ENV).expect("set by the plan");
     assert_eq!(secret.len(), 32);
     assert_ne!(secret, "00000000000000000000000000000000", "never the inherited one");
     // The secret is in the child's environment and nowhere in what the session reports.
@@ -1183,7 +1206,7 @@ fn a_session_without_a_working_directory_starts_in_the_users_home() {
 // ---------------------------------------------------------------------------------------
 
 #[test]
-fn an_integrated_session_gets_verified_blocks_and_its_verifier_is_revoked_at_the_exit() {
+fn an_integrated_session_gets_verified_blocks_and_its_channel_ends_with_the_shell() {
     let fx = fixture(FakeOptions::default());
     let (session, seen) = fx.start_with(fx.config("bash", &[]), None);
     seen.wait_state(SessionState::Running);
@@ -1242,13 +1265,329 @@ fn an_integrated_session_gets_verified_blocks_and_its_verifier_is_revoked_at_the
             (BlockKind::Prompt, Trust::Verified, None, None),
         ]
     );
-    assert!(!fx.verifiers.0.revoked.load(Ordering::SeqCst), "the shell is still there");
+    assert!(!fx.verifiers.0.shell_exited.load(Ordering::SeqCst), "the shell is still there");
+    assert_eq!(session.info().verification, SessionVerification::Verified);
+    let pending = seen.infos().first().map(|info| info.verification);
+    assert_eq!(pending, Some(SessionVerification::Pending), "before the shell announced itself");
 
-    // The shell exits. What was read before is the shell's; afterwards nothing is.
+    // The shell exits: the channel ends, and what was verified stays verified.
     pty.exit(ExitStatus::Code(0));
+    let exited = seen.wait_state(SessionState::Exited(ExitStatus::Code(0)));
+    assert!(fx.verifiers.0.shell_exited.load(Ordering::SeqCst));
+    assert_eq!(fx.verifiers.0.after_exit.load(Ordering::SeqCst), 0);
+    assert_eq!(exited.verification, SessionVerification::Verified);
+}
+
+/// The shell's last bytes can arrive after its exit was seen (two threads, one
+/// pseudoterminal). They are still the shell's: the channel ends with the output.
+#[test]
+fn markers_that_arrive_between_the_exit_and_the_end_of_the_output_are_the_shells() {
+    let fx = fixture(FakeOptions::default());
+    let mut config = fx.config("bash", &[]);
+    config.limits.exit_settle = Duration::from_secs(3600);
+    let (session, seen) = fx.start_with(config, None);
+    seen.wait_state(SessionState::Running);
+    let pty = fx.host.pty(0);
+    let osc = |payload: &str| format!("\x1b]7711;{payload}\x07");
+    assert!(pty.emit([osc("ok;P"), "$ ".to_owned(), osc("ok;I")].concat().as_bytes()));
+    wait_for_row(&session, "the prompt", |row| row == "$");
+
+    // The exit is seen first; the last command's markers are still in the terminal.
+    pty.hold();
+    pty.exit(ExitStatus::Code(0));
+    wait_until("the session to see the exit", || fx.host.log.count(&Entry::Terminate) == 1);
+    assert!(pty.emit([osc("ok;X;exit"), "bye\r\n".to_owned(), osc("ok;E;0")].concat().as_bytes()));
+    pty.release();
+    let exited = seen.wait_state(SessionState::Exited(ExitStatus::Code(0)));
+    assert_eq!(exited.verification, SessionVerification::Verified);
+    assert_eq!(fx.verifiers.0.after_exit.load(Ordering::SeqCst), 0, "nothing was turned away");
+    let last_command = query(&session, |engine| {
+        let record =
+            engine.document().blocks().filter_map(|block| block.command.clone()).next_back();
+        record.map(|record| {
+            (record.command.map(|text| text.value), record.exit.map(|exit| exit.value))
+        })
+    });
+    assert_eq!(last_command, Some((Some("exit".to_owned()), Some(ExitInfo::Code(0)))));
+}
+
+/// When something keeps the terminal open after the shell is gone, the channel ends after
+/// the settle time: what arrives later is not the shell's, and is ignored without any loss
+/// of trust in what the shell reported.
+#[test]
+fn a_terminal_that_stays_open_after_the_shell_has_a_channel_that_ends_anyway() {
+    let fx = fixture(FakeOptions::default());
+    let mut config = fx.config("bash", &[]);
+    config.limits.exit_settle = Duration::from_millis(50);
+    let (session, seen) = fx.start_with(config, None);
+    seen.wait_state(SessionState::Running);
+    let pty = fx.host.pty(0);
+    assert!(pty.emit(b"\x1b]7711;ok;P\x07$ \x1b]7711;ok;I\x07"));
+    wait_for_row(&session, "the prompt", |row| row == "$");
+
+    pty.hold();
+    pty.exit(ExitStatus::Code(0));
+    wait_until("the channel to end", || fx.verifiers.0.shell_exited.load(Ordering::SeqCst));
+    assert_eq!(session.info().state, SessionState::Running, "the output has not ended");
+    // A survivor imitates the shell: nothing comes of it.
+    assert!(pty.emit(b"\x1b]7711;ok;X;forged\x07\r\nforged output\r\n\x1b]7711;poison\x07"));
+    wait_for_row(&session, "the survivor's output", |row| row == "forged output");
+    assert_eq!(fx.verifiers.0.after_exit.load(Ordering::SeqCst), 2);
+    assert_eq!(session.info().verification, SessionVerification::Verified);
+    assert!(!seen.events().contains(&EventKind::VerificationLost));
+    let commands = query(&session, |engine| {
+        engine.document().blocks().filter(|block| block.command.is_some()).count()
+    });
+    assert_eq!(commands, 0, "no command block from a marker that is not the shell's");
+    pty.release();
     seen.wait_state(SessionState::Exited(ExitStatus::Code(0)));
-    assert!(fx.verifiers.0.revoked.load(Ordering::SeqCst));
-    assert_eq!(fx.verifiers.0.after_revoke.load(Ordering::SeqCst), 0);
+}
+
+/// `console_shell` "What the caller must do", item 3: a shell that does not announce itself
+/// within the start-up deadline loses its token.
+#[test]
+fn a_shell_that_does_not_announce_itself_in_time_loses_its_token() {
+    const DEADLINE: Duration = Duration::from_millis(150);
+    let fx = fixture(FakeOptions::default());
+    let mut config = fx.config("bash", &[]);
+    config.limits.hello_timeout = DEADLINE;
+    let started = Instant::now();
+    let (session, seen) = fx.start_with(config, None);
+    let running = seen.wait_state(SessionState::Running);
+    assert_eq!(running.verification, SessionVerification::Pending);
+    let revoked = SessionVerification::Lost(PoisonReason::Revoked);
+    let info = seen.wait_info("the deadline", |info| info.verification == revoked);
+    assert!(started.elapsed() >= DEADLINE);
+    assert_eq!(info.state, SessionState::Running, "the session carries on");
+    assert!(seen.events().is_empty(), "nothing happened in the document");
+
+    // The late announcement is told to the engine as what it is.
+    let pty = fx.host.pty(0);
+    assert!(pty.emit(b"\x1b]7711;ok;P\x07late\r\n"));
+    wait_for_row(&session, "the output", |row| row == "late");
+    let lost = seen.events().iter().filter(|kind| **kind == EventKind::VerificationLost).count();
+    assert_eq!(lost, 1);
+    assert_eq!(session.info().verification, revoked);
+
+    // One deadline, served once: the worker does not keep waking for it.
+    let before = session.stats().worker_wakeups;
+    std::thread::sleep(DEADLINE * 2);
+    assert_eq!(session.stats().worker_wakeups, before);
+}
+
+#[test]
+fn a_shell_that_announced_itself_keeps_its_channel_past_the_deadline() {
+    const DEADLINE: Duration = Duration::from_millis(150);
+    let fx = fixture(FakeOptions::default());
+    let mut config = fx.config("bash", &[]);
+    config.limits.hello_timeout = DEADLINE;
+    let (session, seen) = fx.start_with(config, None);
+    seen.wait_state(SessionState::Running);
+    assert!(fx.host.pty(0).emit(b"\x1b]7711;ok;P\x07$ "));
+    seen.wait_info("the announcement", |info| info.verification == SessionVerification::Verified);
+    std::thread::sleep(DEADLINE * 3);
+    assert_eq!(session.info().verification, SessionVerification::Verified);
+    // A session without integration has no channel and no deadline.
+    let (plain, plain_seen, _pty) = {
+        let (session, seen) = fx.start_with(fx.config("prog", &[]), None);
+        seen.wait_state(SessionState::Running);
+        (session, seen, ())
+    };
+    assert_eq!(plain.info().verification, SessionVerification::Unavailable);
+    assert_eq!(plain_seen.infos().len(), 1);
+}
+
+// ---------------------------------------------------------------------------------------
+// The verified channel through the real adapter (`ShellAuth` over `console_shell`)
+// ---------------------------------------------------------------------------------------
+
+const NONCE: &str = "fedcba9876543210fedcba9876543210";
+const OTHER_NONCE: &str = "00112233445566778899aabbccddeeff";
+
+/// An OSC 7711 with `payload`.
+fn osc(payload: &str) -> String {
+    format!("\x1b]7711;{payload}\x07")
+}
+
+fn base64url(text: &str) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(text)
+}
+
+/// Starts `pwsh` (by name only: the scripted terminal starts nothing) with the real
+/// adapter, and returns the start-up token the session put into the child's environment.
+fn start_with_real_auth(
+    tweak: impl FnOnce(&mut SessionConfig),
+) -> (Fixture, SessionHandle, Recorder, FakePty, String) {
+    let fx =
+        fixture_with(FakeOptions::default(), &[("PATH", "nowhere")], Some(Arc::new(ShellAuth)));
+    let mut config = fx.config("pwsh", &[]);
+    tweak(&mut config);
+    let (session, seen) = fx.start_with(config, None);
+    let running = seen.wait_state(SessionState::Running);
+    assert_eq!(running.launch, Some(LaunchPath::Integrated(IntegrationLevel::Full)));
+    assert_eq!(running.verification, SessionVerification::Pending);
+    let token = env_value(&fx.host.specs()[0], TOKEN_ENV).expect("the plan sets the token");
+    let pty = fx.host.pty(0);
+    (fx, session, seen, pty, token)
+}
+
+type BlockSummary = (BlockKind, Trust, Option<String>, Option<ExitInfo>);
+
+fn block_summaries(session: &SessionHandle) -> Vec<BlockSummary> {
+    query(session, |engine| {
+        engine
+            .document()
+            .blocks()
+            .map(|block| {
+                let command = block.command.as_ref();
+                (
+                    block.envelope.kind,
+                    block.envelope.trust,
+                    command.and_then(|record| record.command.clone()).map(|text| text.value),
+                    command.and_then(|record| record.exit).map(|exit| exit.value),
+                )
+            })
+            .collect()
+    })
+}
+
+#[test]
+fn the_real_adapter_verifies_a_shell_and_a_second_hello_loses_it_with_the_reason() {
+    let (_fx, session, seen, pty, token) = start_with_real_auth(|_| {});
+    // Nothing is verified before the hello, whatever is presented.
+    assert!(pty.emit(osc(&format!("{token};P")).as_bytes()));
+    assert!(pty.emit(osc(&format!("{NONCE};P")).as_bytes()));
+
+    let hello = osc(&format!("{token};H;pwsh;31337;2;full;n={NONCE}"));
+    let marker = |verb: &str| osc(&format!("{NONCE};{verb}"));
+    let stream = [
+        hello,
+        marker(&format!("W;{}", base64url("C:\\src"))),
+        marker("P"),
+        "PS> ".to_owned(),
+        marker("I"),
+        "echo hi\r\n".to_owned(),
+        marker(&format!("X;{}", base64url("echo hi"))),
+        "hi\r\n".to_owned(),
+        marker("E;0"),
+        marker("P"),
+        "PS> ".to_owned(),
+        marker("I"),
+    ]
+    .concat();
+    assert!(pty.emit(stream.as_bytes()));
+    let verified = seen
+        .wait_info("the announcement", |info| info.verification == SessionVerification::Verified);
+    assert_eq!(verified.state, SessionState::Running);
+    wait_until("the second prompt", || block_summaries(&session).len() == 4);
+    assert_eq!(
+        block_summaries(&session),
+        [
+            (BlockKind::Prompt, Trust::Verified, None, None),
+            (
+                BlockKind::Command,
+                Trust::Verified,
+                Some("echo hi".to_owned()),
+                Some(ExitInfo::Code(0))
+            ),
+            (BlockKind::TerminalOutput, Trust::Verified, None, None),
+            (BlockKind::Prompt, Trust::Verified, None, None),
+        ]
+    );
+    let cwd = session.info().cwd.expect("reported");
+    assert_eq!((cwd.path.as_str(), cwd.trust), ("C:\\src", Trust::Verified));
+    let hellos = seen
+        .events()
+        .iter()
+        .filter(|kind| matches!(kind, EventKind::ShellHello { shell, .. } if shell == "pwsh"))
+        .count();
+    assert_eq!(hellos, 1);
+
+    // Something else holds the token and says hello: nobody can tell which is the shell.
+    assert!(pty.emit(osc(&format!("{token};H;pwsh;31337;2;full;n={OTHER_NONCE}")).as_bytes()));
+    let lost = SessionVerification::Lost(PoisonReason::ConflictingHello);
+    let info = seen.wait_info("the conflict", |info| info.verification == lost);
+    assert_eq!(info.state, SessionState::Running, "the session carries on");
+    let events = seen.events();
+    assert_eq!(events.iter().filter(|kind| **kind == EventKind::VerificationLost).count(), 1);
+
+    // Neither nonce is worth anything now: what follows is not verified.
+    let later =
+        [osc(&format!("{NONCE};P")), osc(&format!("{OTHER_NONCE};P")), "after\r\n".to_owned()]
+            .concat();
+    assert!(pty.emit(later.as_bytes()));
+    wait_for_row(&session, "the later output", |row| row == "after");
+    let blocks = block_summaries(&session);
+    let after = blocks.last().expect("a block for the later output");
+    assert_ne!(after.1, Trust::Verified, "{blocks:?}");
+    assert_eq!(session.info().verification, lost);
+    // The secrets are in the child's environment and in the stream, nowhere in a report.
+    let reported = format!("{:?} {:?}", seen.infos(), session.stats());
+    assert!(!reported.contains(&token) && !reported.contains(NONCE));
+}
+
+/// The mapping the author of `SessionAuth` flagged as untested, seen through the engine: a
+/// shell at the partial level sends no output start, so its input start is prompt-level and
+/// the command block opens there. Its exit code arrives with `E`.
+#[test]
+fn a_shell_at_the_partial_level_gets_command_blocks_from_its_input_starts() {
+    let (_fx, session, seen, pty, token) = start_with_real_auth(|_| {});
+    let marker = |verb: &str| osc(&format!("{NONCE};{verb}"));
+    let stream = [
+        osc(&format!("{token};H;powershell;31337;2;partial;n={NONCE}")),
+        marker("P"),
+        "PS> ".to_owned(),
+        marker("I"),
+        "echo hi\r\nhi\r\n".to_owned(),
+        marker("E;0"),
+        marker("P"),
+        "PS> ".to_owned(),
+    ]
+    .concat();
+    assert!(pty.emit(stream.as_bytes()));
+    seen.wait_info("the announcement", |info| info.verification == SessionVerification::Verified);
+    wait_until("the second prompt", || {
+        block_summaries(&session).iter().filter(|block| block.0 == BlockKind::Prompt).count() == 2
+    });
+    let blocks = block_summaries(&session);
+    let kinds: Vec<BlockKind> = blocks.iter().map(|block| block.0).collect();
+    assert_eq!(
+        kinds,
+        [BlockKind::Prompt, BlockKind::Command, BlockKind::TerminalOutput, BlockKind::Prompt]
+    );
+    assert!(blocks.iter().all(|block| block.1 == Trust::Verified), "{blocks:?}");
+    // No command text was sent, and none is invented (spec §5.4 rule 6).
+    assert_eq!(blocks[1].2, None);
+    // What the engine's prompt-level context does with the code that `E` carries: recorded
+    // here, decided there (ADR-021 §2).
+    assert_eq!(blocks[1].3, PARTIAL_LEVEL_EXIT, "{blocks:?}");
+    assert_eq!(all_rows(&session), ["PS>", "echo hi", "hi", "PS>"]);
+}
+
+#[test]
+fn the_real_adapter_revokes_a_token_that_was_not_used_in_time() {
+    let (_fx, session, seen, pty, token) = start_with_real_auth(|config| {
+        config.limits.hello_timeout = Duration::from_millis(100);
+    });
+    let revoked = SessionVerification::Lost(PoisonReason::Revoked);
+    seen.wait_info("the deadline", |info| info.verification == revoked);
+    // The genuine hello, too late: the token is dead, and so is the nonce it announces.
+    let late = [
+        osc(&format!("{token};H;pwsh;31337;2;full;n={NONCE}")),
+        osc(&format!("{NONCE};P")),
+        "PS> ".to_owned(),
+    ]
+    .concat();
+    assert!(pty.emit(late.as_bytes()));
+    wait_for_row(&session, "the prompt text", |row| row == "PS>");
+    assert_eq!(session.info().verification, revoked);
+    let blocks = block_summaries(&session);
+    assert!(blocks.iter().all(|block| block.1 != Trust::Verified), "{blocks:?}");
+    assert_eq!(
+        seen.events().iter().filter(|kind| **kind == EventKind::VerificationLost).count(),
+        1
+    );
 }
 
 #[test]
@@ -1259,10 +1598,11 @@ fn a_poisoned_verifier_surfaces_as_verification_lost_and_the_session_carries_on(
     let pty = fx.host.pty(0);
     assert!(pty.emit(b"\x1b]7711;ok;P\x07$ \x1b]7711;ok;I\x07"));
     wait_for_row(&session, "the prompt", |row| row == "$");
-    assert!(!session.info().verification_lost);
+    assert_eq!(session.info().verification, SessionVerification::Verified);
 
     assert!(pty.emit(b"\x1b]7711;poison\x07"));
-    let info = seen.wait_info("verification lost", |info| info.verification_lost);
+    let lost = SessionVerification::Lost(PoisonReason::ConflictingHello);
+    let info = seen.wait_info("verification lost", |info| info.verification == lost);
     assert_eq!(info.state, SessionState::Running, "the session carries on");
     let lost = seen.events().iter().filter(|kind| **kind == EventKind::VerificationLost).count();
     assert_eq!(lost, 1);

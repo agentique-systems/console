@@ -23,7 +23,8 @@ console-pty.workspace = true
 console-shell.workspace = true
 
 [dev-dependencies]
-anyhow.workspace = true
+# Test payloads of the verified channel carry base64url text.
+base64.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
 # Process CPU time for the idle test (spec M-07): std has no portable clock for it, and this

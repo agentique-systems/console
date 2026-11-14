@@ -9,19 +9,26 @@
 //!
 //! # The environment of a session (spec §6.6)
 //!
+//! The rule is `console_shell`'s ("What the caller must do", item 1): **a session inherits no
+//! `CONSOLE_…` variable** (`console_shell::is_reserved_env`: the prefix, compared without
+//! regard to ASCII case on every platform), from nowhere.
+//!
 //! 1. The user's login environment as of now ([`LoginEnvSource`]; on Windows rebuilt from
-//!    the registry, never the daemon's own block).
-//! 2. **Without every `CONSOLE_*` variable** (compared without regard to case where the
-//!    platform does). A session inherits none of them, whatever they are: the daemon's own
-//!    settings, another session's identity or CROP endpoint, a secret of the session the
-//!    daemon itself was started from. What a session gets under that prefix is set for it:
-//! 3. `TERM`, `COLORTERM`, `TERM_PROGRAM`, `TERM_PROGRAM_VERSION`, and `CONSOLE_SESSION_ID`
-//!    (`console_platform::procenv::session_environment`);
-//! 4. the launch specification's overrides, in order (the user's explicit choice);
-//! 5. for an integrated launch only, the injection plan's variables, which win over
-//!    everything: the session's secret and the shell-specific hooks. They exist in the child's
+//!    the registry, never the daemon's own block), **without every reserved variable**:
+//!    the daemon's own settings, another session's identity or CROP endpoint, a start-up
+//!    token of the session the daemon itself was started from.
+//! 2. `TERM`, `COLORTERM`, `TERM_PROGRAM`, `TERM_PROGRAM_VERSION`, and this session's
+//!    `CONSOLE_SESSION_ID` (`console_platform::procenv::session_environment`). The CROP
+//!    endpoint variables of spec §8.2 will be set here too, by the daemon, once CROP exists.
+//! 3. The launch specification's overrides, in order, **without the reserved ones**: an
+//!    override cannot name a `CONSOLE_…` variable (it is left out, with a warning that
+//!    names it).
+//! 4. For an integrated launch only, the injection plan's variables, which win over
+//!    everything: the start-up token and the shell-specific hooks. They exist in the child's
 //!    initial environment and nowhere else: not in a log, not in [`SessionInfo`], and not in
-//!    the environment of the plain fallback.
+//!    the environment of the plain fallback. The plan and the environment block built from
+//!    it are dropped as soon as the child is spawned, and the token is handed to the
+//!    session's verifier, which keeps a fingerprint of it.
 //!
 //! [`SessionInfo`]: super::SessionInfo
 
@@ -31,17 +38,17 @@ use std::path::{Component, Path, PathBuf};
 use console_domain::{EnvPath, ExecEnv, TerminalSessionId};
 use console_platform::fs::{create_private_dir_all, write_atomic};
 use console_platform::procenv::{
-    EnvBlock, EnvError, LoginEnv, NameCase, SessionIdentity, session_environment,
+    EnvBlock, EnvError, LoginEnv, SessionIdentity, session_environment,
 };
 use console_pty::{PtyError, PtySize, SpawnSpec};
-use console_shell::{InjectionRequest, IntegrationLevel, Nonce, detect_shell, plan_injection};
+use console_shell::{
+    BootstrapToken, InjectionRequest, IntegrationLevel, detect_shell, is_reserved_env,
+    plan_injection,
+};
 
-use super::engine::{IntegratedLaunch, SessionVerifier, VerifierFactory};
 use super::pty::{PtyHost, SpawnedPty, refused_by_os};
 use super::types::{FailureReason, LaunchPath, PlainReason, SessionConfig};
-
-/// Prefix of the variables no session inherits (see the module documentation).
-pub const RESERVED_ENV_PREFIX: &str = "CONSOLE_";
+use super::verify::{IntegratedLaunch, SessionVerifier, VerifierFactory};
 
 /// Where a session's login environment comes from (spec §6.6 "Environment"). The daemon
 /// passes one `console_platform::procenv::LoginEnv`; it is asked at every spawn.
@@ -86,17 +93,13 @@ impl LaunchFailure {
     }
 }
 
-/// Whether `name` is a variable no session inherits, under the block's comparison rule.
-fn is_reserved(name: &OsStr, case: NameCase) -> bool {
-    let name = name.as_encoded_bytes();
-    let prefix = RESERVED_ENV_PREFIX.as_bytes();
-    name.get(..prefix.len()).is_some_and(|start| match case {
-        NameCase::Sensitive => start == prefix,
-        NameCase::Insensitive => start.eq_ignore_ascii_case(prefix),
-    })
+/// Whether `name` is a variable no session inherits (`console_shell::is_reserved_env`). A
+/// name that is not Unicode is judged by its lossy form, which keeps an ASCII prefix as it is.
+fn is_reserved(name: &OsStr) -> bool {
+    is_reserved_env(&name.to_string_lossy())
 }
 
-/// The environment of a session before the injection plan's variables (steps 1 to 4 of the
+/// The environment of a session before the injection plan's variables (steps 1 to 3 of the
 /// module documentation).
 pub(crate) fn session_env(
     login: &EnvBlock,
@@ -106,13 +109,29 @@ pub(crate) fn session_env(
 ) -> Result<EnvBlock, FailureReason> {
     let mut inherited = EnvBlock::new(login.case());
     for (name, value) in login.iter() {
-        if !is_reserved(name, login.case()) {
+        if !is_reserved(name) {
             inherited.set(name, value);
         }
     }
+    let overrides: Vec<(String, String)> = overrides
+        .iter()
+        .filter(|(name, _)| {
+            let reserved = is_reserved_env(name);
+            if reserved {
+                // The name is one of Console's own, so it says nothing about the user.
+                tracing::warn!(
+                    session = %session,
+                    name = %name.chars().take(64).collect::<String>(),
+                    "a launch spec override names a reserved variable; left out"
+                );
+            }
+            !reserved
+        })
+        .cloned()
+        .collect();
     let session_id = session.to_string();
     let identity = SessionIdentity { session_id: &session_id, console_version };
-    session_environment(inherited, &identity, overrides).map_err(|error| {
+    session_environment(inherited, &identity, &overrides).map_err(|error| {
         // The error names the variable (cut at 64 characters, never its value).
         tracing::warn!(session = %session, error = %error, "invalid environment override");
         FailureReason::InvalidEnvironment
@@ -235,7 +254,7 @@ pub(crate) fn launch(
     };
 
     // The plan: what to start instead, and what to put into the environment and on disk.
-    let Ok(token) = Nonce::generate() else {
+    let Ok(token) = BootstrapToken::generate() else {
         tracing::warn!(session = %config.id, "no random source; starting without integration");
         return spawn_plain(PlainReason::NotPrepared);
     };
@@ -243,15 +262,17 @@ pub(crate) fn launch(
         .iter()
         .filter_map(|(name, value)| Some((name.to_str()?.to_owned(), value.to_str()?.to_owned())))
         .collect();
+    let shell = detect_shell(&spec.program);
     let plan = plan_injection(&InjectionRequest {
-        shell: detect_shell(&spec.program),
+        shell,
         program: &spec.program,
         args: &spec.args,
         env: &visible_env,
-        nonce: &token,
+        token: &token,
         integration_dir: &config.integration_dir,
     });
-    if plan.level == IntegrationLevel::None {
+    let level = plan.level;
+    if level == IntegrationLevel::None {
         return spawn_plain(PlainReason::NotAvailable);
     }
     if write_plan_files(&config.integration_dir, &plan.files).is_err() {
@@ -259,26 +280,33 @@ pub(crate) fn launch(
         return spawn_plain(PlainReason::NotPrepared);
     }
 
-    let mut env = base.clone();
-    for (name, value) in &plan.env {
-        env.set(name, value);
-    }
-    let integrated = SpawnSpec {
-        program: OsString::from(&plan.program),
-        args: os_strings(&plan.args),
-        cwd,
-        env: env.to_vec(),
-        size,
+    // From here to the spawn the plan's variables are a secret (they hold the start-up token
+    // as plain text): never logged, and dropped right after, whatever the spawn's outcome.
+    let spawned = {
+        let mut env = base.clone();
+        for (name, value) in &plan.env {
+            env.set(name, value);
+        }
+        let integrated = SpawnSpec {
+            program: OsString::from(&plan.program),
+            args: os_strings(&plan.args),
+            cwd,
+            env: env.to_vec(),
+            size,
+        };
+        drop(plan);
+        deps.pty.spawn(&integrated)
     };
-    match deps.pty.spawn(&integrated) {
+    match spawned {
         Ok(pty) => {
-            let verifier = deps.verifier.verifier(&IntegratedLaunch {
+            let verifier = deps.verifier.verifier(IntegratedLaunch {
                 session: config.id,
-                token: &token,
+                token,
                 pid: pty.control.pid(),
-                level: plan.level,
+                shell,
+                level,
             });
-            Ok(Launched { pty, path: LaunchPath::Integrated(plan.level), verifier: Some(verifier) })
+            Ok(Launched { pty, path: LaunchPath::Integrated(level), verifier: Some(verifier) })
         }
         Err(error) if refused_by_os(&error) => {
             // ADR-008 Amendment B: stop at the first refusal, try no variant of the
@@ -292,13 +320,15 @@ pub(crate) fn launch(
         }
         Err(error) => Err(LaunchFailure {
             reason: failure_reason(&error),
-            path: Some(LaunchPath::Integrated(plan.level)),
+            path: Some(LaunchPath::Integrated(level)),
         }),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use console_platform::procenv::NameCase;
+
     use super::*;
 
     fn block(case: NameCase, vars: &[(&str, &str)]) -> EnvBlock {
@@ -323,7 +353,9 @@ mod tests {
                 ("CONSOLE_INTERNAL_KEY", "x"),
                 ("CONSOLE_", "x"),
                 ("CONSOLEX", "kept: not the prefix"),
-                ("console_lower", "kept: another name where case matters"),
+                // Reserved on every platform, also where names differ by case.
+                ("console_lower", "x"),
+                ("Console_Mixed", "x"),
                 ("MY_CONSOLE_FOO", "kept"),
             ],
         );
@@ -335,7 +367,7 @@ mod tests {
             .filter(|name| name.to_ascii_uppercase().starts_with("CONSOLE"))
             .map(str::to_owned)
             .collect();
-        assert_eq!(console, ["CONSOLEX", "CONSOLE_SESSION_ID", "console_lower"]);
+        assert_eq!(console, ["CONSOLEX", "CONSOLE_SESSION_ID"]);
         assert_eq!(env.get("CONSOLE_SESSION_ID"), Some(OsStr::new(&id.to_string())));
         assert_eq!(env.get("MY_CONSOLE_FOO"), Some(OsStr::new("kept")));
         assert_eq!(env.get("PATH"), Some(OsStr::new("/bin")));
@@ -364,6 +396,21 @@ mod tests {
         let env = session_env(&login, TerminalSessionId::new(), "1", &overrides).expect("valid");
         assert_eq!(env.get("EDITOR"), Some(OsStr::new("hx")));
         assert_eq!(env.get("TERM"), Some(OsStr::new("dumb")));
+
+        // An override cannot name a reserved variable: it is left out, the rest applies.
+        let id = TerminalSessionId::new();
+        let reserved = [
+            ("CONSOLE_BOOTSTRAP_TOKEN".to_owned(), "00000000000000000000000000000000".to_owned()),
+            ("console_session_id".to_owned(), "another session".to_owned()),
+            ("CONSOLE_REKEY_SOURCE".to_owned(), "none".to_owned()),
+            ("EDITOR".to_owned(), "hx".to_owned()),
+        ];
+        let env = session_env(&login, id, "1", &reserved).expect("valid");
+        assert_eq!(env.get("CONSOLE_BOOTSTRAP_TOKEN"), None);
+        assert_eq!(env.get("CONSOLE_REKEY_SOURCE"), None);
+        assert_eq!(env.get("console_session_id"), None, "no second spelling of the id");
+        assert_eq!(env.get("CONSOLE_SESSION_ID"), Some(OsStr::new(&id.to_string())));
+        assert_eq!(env.get("EDITOR"), Some(OsStr::new("hx")));
         let invalid = [("A=B".to_owned(), "secret".to_owned())];
         assert_eq!(
             session_env(&login, TerminalSessionId::new(), "1", &invalid),
