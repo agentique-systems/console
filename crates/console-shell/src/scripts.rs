@@ -437,6 +437,23 @@ mod tests {
         assert!(fish().contains(&format!("]7711;%s;H;fish;%s;{INTEGRATION_VERSION};%s;n=%s")));
     }
 
+    /// A script that cannot make a nonce spends the token on a hello without one: the same
+    /// fields, the level `none`, and no `n=`. `SessionAuth` answers it with
+    /// `Poisoned(InvalidHello)` (tested there), so the token is dead for whoever inherited it.
+    #[test]
+    fn every_injected_rendering_spends_the_token_when_it_cannot_rekey() {
+        let v = INTEGRATION_VERSION;
+        assert!(powershell_bootstrap().contains(&format!("+ $PID + ';{v};none' + $esc + '\\')")));
+        assert!(bash_init_file().contains(&format!("]7711;%s;H;bash;%s;{v};none\\033")));
+        assert!(zsh_dir()[0].1.contains(&format!("$__console_token;H;zsh;$$;{v};none\"")));
+        assert!(fish().contains(&format!("]7711;%s;H;fish;%s;{v};none\\e")));
+        // fish looks for `od` in its usual places before it trusts PATH.
+        let fish = fish();
+        let absolute = fish.find("/usr/bin/od /bin/od").expect("absolute candidates");
+        let path = fish.find("command -s od").expect("PATH as the fallback");
+        assert!(absolute < path);
+    }
+
     /// The marker lines select whole blocks: the manual rendering is the source without
     /// them, and the injected one is the source as it is.
     #[test]

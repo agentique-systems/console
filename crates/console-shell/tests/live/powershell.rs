@@ -36,7 +36,7 @@ pub fn profile_path(target: Target) -> String {
 
 /// The current-user, current-host profile (`$PROFILE` itself). PowerShell loads it after the
 /// all-hosts one.
-fn host_profile_path(target: Target) -> String {
+pub fn host_profile_path(target: Target) -> String {
     format!("{}\\Microsoft.PowerShell_profile.ps1", profile_dir(target))
 }
 

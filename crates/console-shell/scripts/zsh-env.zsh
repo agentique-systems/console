@@ -20,8 +20,8 @@ __console_dir=$ZDOTDIR
 
 # Sets REPLY to 128 bits from /dev/urandom as 32 hex digits, or to nothing when it cannot be
 # read. zsh has no cryptographic generator of its own, and RANDOM, the clock and process ids
-# are never used: without a source there is no nonce, no hello, and the session stays
-# unverified. One bounded read of sixteen bytes, by the shell itself.
+# are never used: without a source there is no nonce, and the session stays unverified. One
+# bounded read of sixteen bytes, by the shell itself.
 __console_random() {
   emulate -L zsh
   setopt no_multibyte
@@ -53,6 +53,11 @@ if [[ -o interactive && -o rcs && $#__console_token -eq 32 && $__console_token !
   if [[ -n $REPLY ]]; then
     builtin print -rn -- $'\e]7711;'"$__console_token;H;zsh;$$;__CONSOLE_INTEGRATION_VERSION__;full;n=$REPLY"$'\e\\'
     __console_nonce=$REPLY
+  else
+    # No cryptographic source, so no nonce. The token is spent all the same, on a hello
+    # without a nonce: Console then trusts nothing on this channel, and nobody who inherited
+    # the token can use it. The session goes on reporting on the open channel.
+    builtin print -rn -- $'\e]7711;'"$__console_token;H;zsh;$$;__CONSOLE_INTEGRATION_VERSION__;none"$'\e\\'
   fi
   REPLY=
 fi

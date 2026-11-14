@@ -415,7 +415,7 @@ pub fn verified(bytes: &[u8], auth: &Auth) -> Vec<Seen> {
         .into_iter()
         .filter_map(|(osc, outcome)| match outcome {
             AuthOutcome::Verified(marker) => Some(Seen { start: osc.start, end: osc.end, marker }),
-            AuthOutcome::Rejected(_) | AuthOutcome::Poisoned => None,
+            AuthOutcome::Rejected(_) | AuthOutcome::Poisoned(_) => None,
         })
         .collect()
 }
