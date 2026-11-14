@@ -1,0 +1,80 @@
+{
+  "schema_version": 1,
+  "metric": "M-03.codec.decode.200rows",
+  "unit": "ns/msg",
+  "direction": "lower_is_better",
+  "gate": "p50",
+  "summary": {
+    "count": 2000,
+    "min": 84900.0,
+    "p50": 91600.0,
+    "p95": 174100.0,
+    "p99": 209100.0,
+    "max": 432900.0,
+    "mean": 102684.9
+  },
+  "repeats": [
+    {
+      "count": 2000,
+      "min": 84600.0,
+      "p50": 103800.0,
+      "p95": 123100.0,
+      "p99": 188800.0,
+      "max": 441700.0,
+      "mean": 104544.8
+    },
+    {
+      "count": 2000,
+      "min": 84900.0,
+      "p50": 91600.0,
+      "p95": 174100.0,
+      "p99": 209100.0,
+      "max": 432900.0,
+      "mean": 102684.9
+    },
+    {
+      "count": 2000,
+      "min": 84100.0,
+      "p50": 89400.0,
+      "p95": 109800.0,
+      "p99": 134400.0,
+      "max": 251200.0,
+      "mean": 92220.2
+    }
+  ],
+  "conditions": {
+    "batch": "1 messages per sample; values are batch means",
+    "codec": "console_protocol::FrameCodec (prost), 4-byte length prefix",
+    "dataset": "delta-v1 seed 0xc0ffee20261114: block id 16 B, revision, 200 row(s) of 80-200 B UTF-8 text with 0-8 style runs",
+    "excludes": "pipe I/O, system calls, wake-ups, producing or applying the delta",
+    "frame_bytes": "43466",
+    "includes": "codec work only, one thread, hot caches, reused buffers",
+    "machine_shared": "yes - shared with 7 other agent workers and an IDE, the one build slot was held by this run, background CPU load was not controlled",
+    "operation": "FrameCodec::decode + drop",
+    "repeats": "3",
+    "samples": "2000",
+    "selection": "summary = the repeat with the median P50 (upper median if even)",
+    "timer": "std::time::Instant",
+    "timer_step_ns": "100",
+    "warmup_samples": "200"
+  },
+  "machine": {
+    "os": "Microsoft Windows 10 Home",
+    "os_build": "10.0.19045.6466",
+    "arch": "x86_64",
+    "cpu_model": "AMD Ryzen 5 5600X 6-Core Processor",
+    "logical_cores": 12,
+    "ram_bytes": 17093017600,
+    "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
+    "target": "x86_64-pc-windows-msvc",
+    "profile": "release",
+    "opt_level": "3",
+    "debug_assertions": false,
+    "git_commit": "f54ce7372ae9c86bb98f28d4470d3fdceb7835fa",
+    "git_dirty": false,
+    "realtime_av": true,
+    "display_hz": 165,
+    "process_priority": "BelowNormal",
+    "cpu_load_percent": 7
+  }
+}
