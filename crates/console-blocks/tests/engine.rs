@@ -16,7 +16,7 @@ use console_domain::{
 };
 use console_terminal::{
     AlacrittyScreen, Attrs, Color, CursorState, MarkerSource, Modes, MouseEncoding, MouseTracking,
-    Row,
+    Row, ScreenOptions, VtScreen,
 };
 use proptest::prelude::*;
 
@@ -1471,11 +1471,30 @@ fn closed_blocks_can_be_evicted_with_their_history() {
     assert!(rig.engine.evict(id(10)).is_err());
 }
 
-/// Indicative only: dev profile, shared machine. Run with `--no-capture` to see the figure.
+/// Indicative only: dev profile, shared machine. Run with `--no-capture` to see the figures.
 #[test]
 fn throughput_of_plain_text_is_measured() {
     let line = "The quick brown fox jumps over the lazy dog 0123456789 abcdefghij\r\n";
     let text = line.repeat(2 * 1024 * 1024 / line.len());
+    let megabytes = text.len() as f64 / (1024.0 * 1024.0);
+    let rate = |elapsed: Duration| megabytes / elapsed.max(Duration::from_micros(1)).as_secs_f64();
+
+    // The VT screen alone, driven the way its contract asks, with its rows put into a store.
+    let mut screen = AlacrittyScreen::new(120, 40, ScreenOptions::default()).expect("a screen");
+    let mut store = SimpleRowStore::new();
+    let start = Instant::now();
+    for piece in text.as_bytes().chunks(64 * 1024) {
+        let mut rest = piece;
+        while !rest.is_empty() {
+            let used = screen.feed(rest);
+            rest = &rest[used..];
+            store.append(120, screen.take_scrolled_rows().rows);
+            let _ = screen.take_replies();
+        }
+    }
+    let screen_alone = start.elapsed();
+
+    // The whole engine: scanner, watcher, segmentation, document, the same screen and store.
     let mut rig = Rig::new(120, 40);
     rig.feed([v("P"), "$ ".into(), v("X;cat big.txt")].concat());
     let start = Instant::now();
@@ -1483,14 +1502,17 @@ fn throughput_of_plain_text_is_measured() {
         rig.feed(piece);
         rig.events.clear();
     }
-    let elapsed = start.elapsed().max(Duration::from_micros(1));
-    let megabytes = text.len() as f64 / (1024.0 * 1024.0);
+    let engine = start.elapsed();
     println!(
-        "engine throughput: {megabytes:.1} MiB of plain text in {elapsed:?} = {:.1} MiB/s",
-        megabytes / elapsed.as_secs_f64()
+        "throughput, {megabytes:.1} MiB of plain text: VT screen alone {:.1} MiB/s, whole engine \
+         {:.1} MiB/s (engine time / screen time = {:.2})",
+        rate(screen_alone),
+        rate(engine),
+        engine.as_secs_f64() / screen_alone.as_secs_f64().max(1e-9),
     );
     rig.feed(v("E;0"));
     assert_eq!(rig.stored(id(3)).len(), text.len() / line.len());
+    assert!(store.as_slice().len() > 30_000, "the bare screen scrolled the same text");
 }
 
 // ---- 15. properties ----------------------------------------------------------------------
@@ -1714,7 +1736,7 @@ fn visible(text: &str) -> String {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 160, ..ProptestConfig::default() })]
+    #![proptest_config(ProptestConfig { cases: 1000, ..ProptestConfig::default() })]
 
     /// (a) The result does not depend on how the stream is cut into `feed` calls
     /// (spec §5.3): same document, same rows, same events (but for the coalesced hints).
@@ -1782,6 +1804,12 @@ proptest! {
         prop_assert_eq!(desyncs(&rig.events), []);
     }
 
+}
+
+proptest! {
+    // Heavier cases: each stream can scroll hundreds of thousands of rows.
+    #![proptest_config(ProptestConfig { cases: 128, ..ProptestConfig::default() })]
+
     /// (c) Hostile streams neither panic nor grow the engine's own memory, and every call
     /// stays within its budget (spec §5.6, §6.4).
     #[test]
@@ -1816,6 +1844,11 @@ proptest! {
         prop_assert!(rig.engine.memory().transient_bytes <= bound);
         prop_assert!(rig.engine.document().blocks().all(|e| e.envelope.lifecycle.is_closed()));
     }
+
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 1000, ..ProptestConfig::default() })]
 
     /// (d) Every event names a block that is in the document, revisions only grow, row
     /// hints match what can be read, and a closed block never changes again (spec §5.3).

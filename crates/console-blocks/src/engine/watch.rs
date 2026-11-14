@@ -812,6 +812,31 @@ mod tests {
         assert!(watcher.at_safe_point());
     }
 
+    /// Indicative only: dev profile, shared machine. Run with `--no-capture` to see the figure.
+    #[test]
+    fn scan_speed_is_measured() {
+        let line = b"The quick brown fox jumps over the lazy dog 0123456789 abcdefghij\r\n";
+        let text = line.repeat(2 * 1024 * 1024 / line.len());
+        let mut watcher = Watcher::default();
+        let start = std::time::Instant::now();
+        let mut scanned = 0;
+        for piece in text.chunks(1024) {
+            let mut rest = piece;
+            while !rest.is_empty() {
+                let scan = watcher.scan(rest, StopAt::default());
+                assert_eq!(scan.stop, None);
+                scanned += scan.len;
+                rest = &rest[scan.len..];
+            }
+        }
+        let seconds = start.elapsed().as_secs_f64().max(1e-9);
+        assert_eq!(scanned, text.len());
+        println!(
+            "watcher alone: {:.0} MiB/s of plain text in 1,024-byte slices",
+            text.len() as f64 / (1024.0 * 1024.0) / seconds
+        );
+    }
+
     proptest::proptest! {
         /// Stops and titles do not depend on how the stream is split (spec §5.3).
         #[test]
