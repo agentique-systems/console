@@ -579,6 +579,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
+name = "base64"
+version = "0.23.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
+
+[[package]]
 name = "bench_metrics"
 version = "0.1.0"
 source = "git+https://github.com/zed-industries/zed?rev=e8bc16acee5ae1937600d571d441c4b5d7b0d288#e8bc16acee5ae1937600d571d441c4b5d7b0d288"
@@ -1047,7 +1053,6 @@ name = "console-input"
 version = "0.1.0"
 dependencies = [
  "proptest",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1086,6 +1091,14 @@ dependencies = [
 [[package]]
 name = "console-pty"
 version = "0.1.0"
+dependencies = [
+ "proptest",
+ "sha2 0.11.1",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+ "windows 0.62.2",
+]
 
 [[package]]
 name = "console-render"
@@ -1093,6 +1106,19 @@ version = "0.1.0"
 dependencies = [
  "console-domain",
  "proptest",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "console-shell"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "console-pty",
+ "getrandom 0.4.3",
+ "proptest",
+ "subtle",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 
@@ -5991,7 +6017,7 @@ version = "0.46.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e419dff010bb12512b0ae9e3d2f318dfbdf0167fde7eb05465134d4e8756076f"
 dependencies = [
- "base64",
+ "base64 0.22.1",
  "data-url",
  "flate2",
  "fontdb",
@@ -7043,6 +7069,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "console-pty",
+ "sha2 0.11.1",
+ "tempfile",
 ]
 
 [[package]]

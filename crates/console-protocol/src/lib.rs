@@ -38,6 +38,6 @@ pub mod capability {
 pub use convert::ConvertError;
 pub use endpoint::{Channel, ChannelError};
 pub use error::RemoteError;
-pub use frame::{DEFAULT_MAX_FRAME_LEN, FrameCodec, FrameError};
+pub use frame::{DEFAULT_MAX_FRAME_LEN, FrameCodec, FrameError, STREAM_FRAME_TARGET_LEN};
 pub use handshake::{AcceptedHello, HandshakeError};
 pub use version::{NegotiationError, ProtocolVersion};
