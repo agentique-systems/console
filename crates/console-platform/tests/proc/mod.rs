@@ -184,24 +184,19 @@ pub fn wait_for_marked_line(file: &Path, kind: &str, timeout: Duration) -> Optio
     found
 }
 
-/// Whether a process with this ID is running.
-#[cfg(unix)]
+/// Whether a process with this ID is running (`console_platform::process`; subject to PID
+/// reuse, so only for processes that the test started moments ago).
 pub fn is_alive(pid: u32) -> bool {
-    let pid = rustix::process::Pid::from_raw(pid.cast_signed()).expect("non-zero pid");
-    rustix::process::test_kill_process(pid).is_ok()
+    console_platform::process::is_alive(pid)
 }
 
-/// Kills the process with this ID, if it exists.
-#[cfg(unix)]
+/// Kills the process with this ID, if it exists, and waits until it is gone.
 pub fn kill_pid(pid: u32) {
-    if let Some(pid) = rustix::process::Pid::from_raw(pid.cast_signed()) {
-        let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+    if let Ok(Some(process)) = console_platform::process::ProcessHandle::open(pid) {
+        let _ = process.kill();
+        let _ = process.wait(Duration::from_secs(5));
     }
 }
-
-#[cfg(windows)]
-#[allow(unused_imports)] // each test binary uses a different subset
-pub use win::{is_alive, kill_pid};
 
 /// Windows process, job, console, and session helpers for the tests.
 #[cfg(windows)]
@@ -209,7 +204,7 @@ pub mod win {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::process::Child;
 
-    use windows::Win32::Foundation::{HANDLE, WAIT_TIMEOUT};
+    use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::Console::GetConsoleCP;
     use windows::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
@@ -219,7 +214,7 @@ pub mod win {
     use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
     use windows::Win32::System::Threading::{
         GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-        PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+        PROCESS_TERMINATE,
     };
     use windows::core::{BOOL, PCWSTR};
 
@@ -229,24 +224,6 @@ pub mod win {
         let handle = unsafe { OpenProcess(access, false, pid) }.ok()?;
         // SAFETY: on success the handle is open and owned by this function.
         Some(unsafe { OwnedHandle::from_raw_handle(handle.0) })
-    }
-
-    /// Whether a process with this ID is running.
-    pub fn is_alive(pid: u32) -> bool {
-        open(pid).is_some_and(|process| {
-            // SAFETY: `process` is an open handle with SYNCHRONIZE access.
-            unsafe { WaitForSingleObject(HANDLE(process.as_raw_handle()), 0) == WAIT_TIMEOUT }
-        })
-    }
-
-    /// Kills the process with this ID, if it exists.
-    pub fn kill_pid(pid: u32) {
-        if let Some(process) = open(pid) {
-            // SAFETY: `process` is an open handle with PROCESS_TERMINATE access.
-            let _ = unsafe { TerminateProcess(HANDLE(process.as_raw_handle()), 1) };
-            // SAFETY: `process` is an open handle with SYNCHRONIZE access.
-            unsafe { WaitForSingleObject(HANDLE(process.as_raw_handle()), 5_000) };
-        }
     }
 
     /// Whether the process is a member of any job. `None` when it cannot be opened.

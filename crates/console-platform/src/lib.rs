@@ -12,10 +12,12 @@
 //! * [`spawn`] — starting the daemon detached from its launcher (spec §6.7).
 //! * [`fs`] — atomic publish, user-only permissions, transient-error retries (spec §10.1).
 
+pub mod control;
 pub mod dirs;
 pub mod fs;
 pub mod instance;
 pub mod ipc;
 pub mod procenv;
+pub mod process;
 pub mod profiles;
 pub mod spawn;
