@@ -61,7 +61,7 @@ fn rows_far_from_the_viewport_of_one_long_block_are_evicted() {
         let ops = vec![rows_op(1, seq + 1, start, rows_of(1, start..start + 40), start + 40)];
         assert_eq!(view.apply_delta(&delta(seq, ops)), Ok(DeltaOutcome::Applied));
         assert!(view.row_cache_bytes() <= budget);
-        let plan = view.frame(0);
+        let plan = view.frame(T0, 0);
         assert!(plan.requests.is_empty(), "the visible rows came with the delta");
         assert_eq!(plan.visible[0].loaded.len(), 10);
     }
@@ -83,7 +83,7 @@ fn a_revision_change_without_rows_drops_the_blocks_rows() {
     assert_eq!(view.row(bid(1), 3), None, "rows of revision 1 are stale");
     assert!(view.row(bid(2), 0).is_some(), "other blocks keep theirs");
     // The next frame asks for them again.
-    assert_eq!(fetch_list(&view.frame(0).requests), vec![(bid(1), 0, 8)]);
+    assert_eq!(fetch_list(&view.frame(T0, 0).requests), vec![(bid(1), 0, 8)]);
 }
 
 #[test]
@@ -128,22 +128,22 @@ fn a_revision_change_keeps_rows_when_the_delta_carries_the_new_ones() {
 #[test]
 fn a_late_response_for_an_old_revision_is_discarded() {
     let mut view = subscribed(0, vec![active(1, 8)]);
-    let request = fetches(&view.frame(0).requests).remove(0);
+    let request = fetches(&view.frame(T0, 0).requests).remove(0);
     assert_eq!(view.inflight_fetches(), 1);
 
     // The block moves on before the response arrives.
     view.apply_delta(&delta(1, vec![rows_op(1, 2, 7, vec![row("new")], 8)])).unwrap();
-    view.apply_rows(&request, &answer(1, 1, 8, &request)).unwrap();
+    view.apply_rows(T0, &request, &answer(1, 1, 8, &request)).unwrap();
     assert_eq!(view.row(bid(1), 0), None, "rows of revision 1 are not stored");
     assert_eq!(view.row(bid(1), 7).map(|r| r.text.as_str()), Some("new"));
     assert_eq!(view.stats().discarded_fetches, 1);
     assert_eq!(view.inflight_fetches(), 0, "its slot is free");
 
     // Asked again, for the rows still missing; the answer at revision 2 is stored.
-    let again = fetches(&view.frame(0).requests);
-    assert_eq!(fetch_list(&view.frame(0).requests), vec![]);
+    let again = fetches(&view.frame(T0, 0).requests);
+    assert_eq!(fetch_list(&view.frame(T0, 0).requests), vec![]);
     assert_eq!((again[0].first_row, again[0].max_rows), (0, 7));
-    view.apply_rows(&again[0], &answer(1, 2, 8, &again[0])).unwrap();
+    view.apply_rows(T0, &again[0], &answer(1, 2, 8, &again[0])).unwrap();
     assert_eq!(view.row(bid(1), 0).map(|r| r.text.as_str()), Some("b1r0"));
     assert_eq!(view.row(bid(1), 7).map(|r| r.text.as_str()), Some("new"));
 
@@ -151,8 +151,8 @@ fn a_late_response_for_an_old_revision_is_discarded() {
     // of its rows it replaces.
     let grown = pb::BlockInfo { revision: 3, ..active(1, 40) };
     view.apply_delta(&delta(2, vec![changed(grown)])).unwrap();
-    let request = fetches(&view.frame(0).requests).remove(0);
-    view.apply_rows(&request, &answer(1, 9, 40, &request)).unwrap();
+    let request = fetches(&view.frame(T0, 0).requests).remove(0);
+    view.apply_rows(T0, &request, &answer(1, 9, 40, &request)).unwrap();
     assert_eq!(view.stats().discarded_fetches, 2);
 }
 
@@ -166,25 +166,28 @@ fn a_response_nobody_asked_for_is_discarded() {
         max_rows: 8,
         cols: COLS,
     };
-    view.apply_rows(&unasked, &answer(1, 1, 8, &unasked)).unwrap();
+    view.apply_rows(T0, &unasked, &answer(1, 1, 8, &unasked)).unwrap();
     assert_eq!(view.row(bid(1), 0), None);
 
     // Asked for, but for a block that is gone by the time the response arrives.
-    let request = fetches(&view.frame(0).requests).remove(0);
+    let request = fetches(&view.frame(T0, 0).requests).remove(0);
     view.apply_delta(&delta(1, vec![removed(1)])).unwrap();
-    view.apply_rows(&request, &answer(1, 1, 8, &request)).unwrap();
+    view.apply_rows(T0, &request, &answer(1, 1, 8, &request)).unwrap();
     // A response applied twice counts once as an answer.
-    view.apply_rows(&request, &answer(1, 1, 8, &request)).unwrap();
+    view.apply_rows(T0, &request, &answer(1, 1, 8, &request)).unwrap();
     assert_eq!(view.stats().discarded_fetches, 3);
     assert_eq!(view.row_cache_bytes(), 0);
 
     // A request that is not even well-formed.
     let mut bad = unasked.clone();
     bad.block_id = vec![1, 2];
-    assert!(matches!(view.apply_rows(&bad, &answer(1, 1, 8, &bad)), Err(ViewError::BadId { .. })));
+    assert!(matches!(
+        view.apply_rows(T0, &bad, &answer(1, 1, 8, &bad)),
+        Err(ViewError::BadId { .. })
+    ));
     bad = unasked;
     bad.document_id = bid(5).to_bytes().to_vec();
-    assert_eq!(view.apply_rows(&bad, &answer(1, 1, 8, &bad)), Err(ViewError::WrongDocument));
+    assert_eq!(view.apply_rows(T0, &bad, &answer(1, 1, 8, &bad)), Err(ViewError::WrongDocument));
 }
 
 #[test]
@@ -192,11 +195,11 @@ fn a_malformed_row_response_is_refused_and_frees_its_slot() {
     // Each case: a response to the request for rows 0..8 of a block of 8 rows.
     let refused = |change: &dyn Fn(&mut pb::BlockRowsResponse)| {
         let mut view = subscribed(0, vec![info(1, 8)]);
-        let request = fetches(&view.frame(0).requests).remove(0);
+        let request = fetches(&view.frame(T0, 0).requests).remove(0);
         assert_eq!((request.first_row, request.max_rows), (0, 8));
         let mut response = answer(1, 1, 8, &request);
         change(&mut response);
-        let error = view.apply_rows(&request, &response).unwrap_err();
+        let error = view.apply_rows(T0, &request, &response).unwrap_err();
         assert_eq!((view.row(bid(1), 0), view.inflight_fetches()), (None, 0));
         assert_eq!(view.row_cache_bytes(), 0);
         assert_eq!(view.stats().rejected_messages, 1);
@@ -226,7 +229,7 @@ fn fetches_in_flight_are_not_repeated_and_are_capped() {
     view.set_viewport_height(80 * ROW);
     view.apply_subscribe(&snapshot(0, vec![info(1, 80)])).unwrap();
 
-    let first = fetches(&view.frame(0).requests);
+    let first = fetches(&view.frame(T0, 0).requests);
     let starts = |requests: &[pb::BlockRowsRequest]| {
         requests.iter().map(|r| r.first_row).collect::<Vec<_>>()
     };
@@ -236,20 +239,20 @@ fn fetches_in_flight_are_not_repeated_and_are_capped() {
     assert!(idle(&mut view, 100).is_empty());
 
     // One answer frees one slot, which goes to the next missing chunk.
-    view.apply_rows(&first[1], &answer(1, 1, 80, &first[1])).unwrap();
-    let second = fetches(&view.frame(0).requests);
+    view.apply_rows(T0, &first[1], &answer(1, 1, 80, &first[1])).unwrap();
+    let second = fetches(&view.frame(T0, 0).requests);
     assert_eq!(starts(&second), vec![32]);
     // An answer applied twice, or a failure reported for a request that is settled, changes
     // nothing.
-    view.apply_rows(&first[1], &answer(1, 1, 80, &first[1])).unwrap();
-    view.fetch_failed(&first[1]);
+    view.apply_rows(T0, &first[1], &answer(1, 1, 80, &first[1])).unwrap();
+    view.fetch_failed(T0, &first[1]);
     assert_eq!(view.inflight_fetches(), 4);
 
     // Answering everything loads the block, never above the cap.
     let pending = vec![first[0].clone(), first[2].clone(), first[3].clone(), second[0].clone()];
     let answered = load_all_with_pending(&mut view, pending);
     assert_eq!(answered, 9);
-    assert_eq!(view.frame(0).visible[0].loaded.len(), 80);
+    assert_eq!(view.frame(T0, 0).visible[0].loaded.len(), 80);
     assert!(idle(&mut view, 100).is_empty(), "a loaded view asks for nothing");
 }
 
@@ -257,14 +260,14 @@ fn fetches_in_flight_are_not_repeated_and_are_capped() {
 fn load_all_with_pending(view: &mut DocumentView, mut pending: Vec<pb::BlockRowsRequest>) -> usize {
     let mut answered = 0;
     loop {
-        let requests = fetches(&view.frame(0).requests);
+        let requests = fetches(&view.frame(T0, 0).requests);
         assert!(view.inflight_fetches() <= 4);
         pending.extend(requests);
         if pending.is_empty() {
             return answered;
         }
         for request in pending.drain(..) {
-            view.apply_rows(&request, &answer(1, 1, 80, &request)).unwrap();
+            view.apply_rows(T0, &request, &answer(1, 1, 80, &request)).unwrap();
             answered += 1;
         }
     }
@@ -276,25 +279,25 @@ fn a_response_sets_the_row_count_the_daemon_laid_out() {
     // this width: the response's count wins, at the same revision.
     let mut view = subscribed(0, vec![info(1, 8)]);
     view.scroll_to_offset(0);
-    let request = fetches(&view.frame(0).requests).remove(0);
+    let request = fetches(&view.frame(T0, 0).requests).remove(0);
     let response =
         pb::BlockRowsResponse { revision: 1, row_count: 12, first_row: 0, rows: rows_of(1, 0..8) };
-    view.apply_rows(&request, &response).unwrap();
+    view.apply_rows(T0, &request, &response).unwrap();
     assert_eq!(view.block(bid(1)).unwrap().row_count, 12);
     assert_eq!(view.index().total_height(), 12 * ROW);
     assert_eq!(view.row(bid(1), 7).map(|r| r.text.as_str()), Some("b1r7"));
-    assert_eq!(fetch_list(&view.frame(0).requests), vec![(bid(1), 8, 4)]);
+    assert_eq!(fetch_list(&view.frame(T0, 0).requests), vec![(bid(1), 8, 4)]);
     view.validate().unwrap();
 }
 
 #[test]
 fn a_short_response_is_followed_by_a_request_for_the_rest() {
     let mut view = subscribed(0, vec![info(1, 8)]);
-    let request = fetches(&view.frame(0).requests).remove(0);
+    let request = fetches(&view.frame(T0, 0).requests).remove(0);
     let response =
         pb::BlockRowsResponse { revision: 1, row_count: 8, first_row: 0, rows: rows_of(1, 0..3) };
-    view.apply_rows(&request, &response).unwrap();
-    assert_eq!(fetch_list(&view.frame(0).requests), vec![(bid(1), 3, 5)]);
+    view.apply_rows(T0, &request, &response).unwrap();
+    assert_eq!(fetch_list(&view.frame(T0, 0).requests), vec![(bid(1), 3, 5)]);
 }
 
 #[test]
@@ -311,9 +314,9 @@ fn rows_of_another_revision_are_dropped_not_patched() {
     assert_eq!(view.row(bid(1), 7).map(|r| r.text.as_str()), Some("seven"));
     assert_eq!(view.block(bid(1)).unwrap().revision, 6);
     // The rest is fetched again, at revision 6.
-    let request = fetches(&view.frame(0).requests).remove(0);
+    let request = fetches(&view.frame(T0, 0).requests).remove(0);
     assert_eq!((request.first_row, request.max_rows), (0, 7));
-    view.apply_rows(&request, &answer(1, 6, 8, &request)).unwrap();
+    view.apply_rows(T0, &request, &answer(1, 6, 8, &request)).unwrap();
 
     // A patch for the revision the view holds is applied on top: 6 → 9 in one step.
     let patch = rows_from(1, 6, 9, 0, vec![row("zero")], 8);
