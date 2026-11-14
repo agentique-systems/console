@@ -139,6 +139,7 @@ mod input;
 mod sanitize;
 mod segmenter;
 
+pub mod history;
 pub mod rows;
 
 pub use action::{
@@ -146,6 +147,7 @@ pub use action::{
     SegState,
 };
 pub use document::{AltScreen, BlockEntry, CommandRecord, Document, DocumentError};
+pub use history::{BlockHistory, HistoryLimits, HistoryMemory, HistoryOps};
 pub use input::{MarkerKind, SegInput, SegLimits, ShellMarker};
 pub use rows::{RowStore, SimpleRowStore};
 pub use segmenter::Segmenter;
