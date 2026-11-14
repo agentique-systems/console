@@ -1001,7 +1001,7 @@ checksum = "af491d569909a7e4dee0ad7db7f5341fef5c614d5b8ec8cf765732aba3cff681"
 dependencies = [
  "serde",
  "termcolor",
- "unicode-width 0.1.14",
+ "unicode-width 0.2.3",
 ]
 
 [[package]]
@@ -1126,10 +1126,17 @@ dependencies = [
 name = "console-mux"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "console-blocks",
  "console-domain",
+ "console-platform",
  "console-protocol",
+ "console-pty",
+ "console-shell",
  "console-terminal",
+ "cpu-time",
+ "proptest",
+ "tempfile",
  "thiserror 2.0.21",
  "tracing",
 ]
@@ -1434,6 +1441,16 @@ dependencies = [
  "unicode-linebreak",
  "unicode-script",
  "unicode-segmentation",
+]
+
+[[package]]
+name = "cpu-time"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e9e393a7668fe1fad3075085b86c781883000b4ede868f43627b34a87c8b7ded"
+dependencies = [
+ "libc",
+ "winapi",
 ]
 
 [[package]]
@@ -3895,7 +3912,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
