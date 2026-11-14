@@ -8,12 +8,14 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use console_domain::BlockId;
-use console_render::document::{CursorData, RowData};
+use console_domain::{BlockId, CommandMeta, ExecEnv, Timestamp};
+use console_render::document::{BlockView, CursorData, RowData};
 use gpui::SharedString;
 
 use super::convert::{CursorLook, grid_cursor, grid_row, placeholder_row};
-use crate::blocks::{ErrorContent, HeaderContent};
+use crate::blocks::{
+    BlockAction, CommandHeaderModel, ErrorContent, HeaderContent, error_content, header_content,
+};
 use crate::terminal::{GridCache, GridRow, GridSnapshot};
 
 /// The most rows one grid snapshot holds. A pane shows far fewer; the bound keeps a
@@ -180,20 +182,178 @@ impl GridSlot {
     }
 }
 
+/// What a command header shows besides the block's own metadata.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct HeaderContext<'a> {
+    /// Where the session runs.
+    pub exec_env: &'a ExecEnv,
+    /// The wall-clock time, in milliseconds since the epoch; a running command shows its
+    /// running time against it.
+    pub wall_clock: u64,
+    /// Whether the output is shown collapsed.
+    pub collapsed: bool,
+    /// The rows of the output.
+    pub total_rows: u64,
+    /// Whether collapsing does anything for this block: the model collapses only closed
+    /// blocks above its limit. An action that does nothing is not offered.
+    pub collapsible: bool,
+}
+
+/// The content of a command header, with everything it was derived from.
+#[derive(Debug, Clone)]
+pub(super) struct CommandChrome {
+    /// What the header draws and announces.
+    pub content: Arc<HeaderContent>,
+    /// The model the content was derived from.
+    model: CommandHeaderModel,
+    /// The model's command text was cut: Copy command and Rerun are not offered.
+    cut: bool,
+    /// The collapse toggle is offered.
+    collapsible: bool,
+}
+
+impl CommandChrome {
+    /// Derives the content of the header of `block` (spec §4.6). The actions are what the
+    /// view can stand behind: a command that was cut is not the command that ran, so it is
+    /// neither copied nor rerun; a toggle that would change nothing is not there.
+    fn derive(block: &BlockView, context: &HeaderContext<'_>) -> Self {
+        let model = CommandHeaderModel {
+            block: block.id,
+            // Absent metadata stays absent: the header shows "exit unknown" and no command.
+            meta: block.command.as_deref().cloned().unwrap_or_default(),
+            lifecycle: block.lifecycle,
+            trust: block.trust,
+            exec_env: context.exec_env.clone(),
+            now: Timestamp(context.wall_clock),
+            collapsed: context.collapsed,
+            total_rows: context.total_rows,
+        };
+        let (cut, collapsible) = (block.truncated.command, context.collapsible);
+        let mut content = header_content(&model);
+        content.actions.retain(|action| match action {
+            BlockAction::CopyCommand | BlockAction::Rerun => !cut,
+            BlockAction::ToggleCollapse => collapsible,
+            BlockAction::CopyOutput | BlockAction::Bookmark | BlockAction::Export => true,
+        });
+        Self { content: Arc::new(content), model, cut, collapsible }
+    }
+
+    /// True when deriving the content again would give the same content: every input but
+    /// the clock is equal. The clock matters only while the command runs, and a running
+    /// command's content is never kept.
+    ///
+    /// The model is taken apart without `..`: a field added to it does not compile here
+    /// until it is compared, so no input of a header can be forgotten (a block's trust can
+    /// change without its revision changing, contract C-1.3).
+    fn derived_from(&self, block: &BlockView, context: &HeaderContext<'_>) -> bool {
+        let CommandHeaderModel {
+            block: id,
+            meta,
+            lifecycle,
+            trust,
+            exec_env,
+            now: _,
+            collapsed,
+            total_rows,
+        } = &self.model;
+        let same_meta = match block.command.as_deref() {
+            Some(current) => meta == current,
+            None => *meta == CommandMeta::default(),
+        };
+        *id == block.id
+            && same_meta
+            && *lifecycle == block.lifecycle
+            && *trust == block.trust
+            && exec_env == context.exec_env
+            && *collapsed == context.collapsed
+            && *total_rows == context.total_rows
+            && self.cut == block.truncated.command
+            && self.collapsible == context.collapsible
+    }
+
+    /// Bytes of text the content holds.
+    fn bytes(&self) -> usize {
+        let content = &self.content;
+        let optional = [&content.duration, &content.cwd, &content.env_tag, &content.rows];
+        content.command.lines.iter().map(String::len).sum::<usize>()
+            + content.status.text.len()
+            + content.status.spoken.len()
+            + content.label.len()
+            + optional.into_iter().flatten().map(String::len).sum::<usize>()
+    }
+}
+
 /// The content of a block's chrome, derived from its metadata.
 #[derive(Debug, Clone)]
 pub(super) enum ChromeContent {
     /// A command header.
-    Command {
-        /// What the header draws and announces.
-        content: Arc<HeaderContent>,
-        /// Whether the content was derived for collapsed output.
-        collapsed: bool,
-        /// The row count it was derived for.
-        total_rows: u64,
+    Command(CommandChrome),
+    /// An error block, and the kind id it was derived from.
+    Error {
+        /// What the error block draws and announces.
+        content: Arc<ErrorContent>,
+        /// The kind id of the block when the content was derived.
+        kind_id: String,
     },
-    /// An error block.
-    Error(Arc<ErrorContent>),
+}
+
+impl ChromeContent {
+    /// Bytes of text the content holds.
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Command(chrome) => chrome.bytes(),
+            Self::Error { content, kind_id } => {
+                kind_id.len()
+                    + content.title.len()
+                    + content.label.len()
+                    + content.text.lines.iter().map(String::len).sum::<usize>()
+                    + content.spoken_text.as_ref().map_or(0, String::len)
+            }
+        }
+    }
+}
+
+/// The content of the command header of `block`, and whether it was kept from an earlier
+/// frame.
+///
+/// Content is kept for a **closed** block while everything it was derived from is equal
+/// ([`CommandChrome::derived_from`]). A running command's content holds its running time,
+/// so it is derived on every frame (STATUS F-43).
+pub(super) fn command_chrome(
+    kept: &mut Option<ChromeContent>,
+    block: &BlockView,
+    context: &HeaderContext<'_>,
+) -> (Arc<HeaderContent>, bool) {
+    if let Some(ChromeContent::Command(chrome)) = kept
+        && block.lifecycle.is_closed()
+        && chrome.derived_from(block, context)
+    {
+        return (Arc::clone(&chrome.content), true);
+    }
+    let chrome = CommandChrome::derive(block, context);
+    let content = Arc::clone(&chrome.content);
+    *kept = Some(ChromeContent::Command(chrome));
+    (content, false)
+}
+
+/// The content of the error block shown for `block`, and whether it was kept from an earlier
+/// frame. Its one input is the kind id: the protocol carries no fallback text for a block
+/// (contract C-1.2).
+pub(super) fn error_chrome(
+    kept: &mut Option<ChromeContent>,
+    block: &BlockView,
+) -> (Arc<ErrorContent>, bool) {
+    if let Some(ChromeContent::Error { content, kind_id }) = kept
+        && *kind_id == block.kind_id
+    {
+        return (Arc::clone(content), true);
+    }
+    let content = Arc::new(error_content(&block.kind_id, ""));
+    *kept = Some(ChromeContent::Error {
+        content: Arc::clone(&content),
+        kind_id: block.kind_id.to_string(),
+    });
+    (content, false)
 }
 
 /// Everything kept for one block on screen.
@@ -240,15 +400,18 @@ impl BlockCache {
         }
     }
 
-    /// Bytes the entry's snapshots hold.
+    /// Bytes the entry holds: its row snapshots and the text of its header or error content.
     pub(super) fn bytes(&self) -> usize {
-        self.head.bytes + self.tail.bytes
+        self.head.bytes + self.tail.bytes + self.content.as_ref().map_or(0, ChromeContent::bytes)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use console_render::document::CursorShapeData;
+    use std::borrow::Cow;
+
+    use console_domain::{BlockKind, BlockLifecycle, EnvPath, ExitInfo, Trust};
+    use console_render::document::{CursorShapeData, Truncated};
 
     use super::*;
     use crate::terminal::CursorShape;
@@ -371,7 +534,10 @@ mod tests {
         let mut cache = BlockCache::new(BlockId::new());
         cache.bring_to(3, 1);
         cache.header = Some(40);
-        cache.content = Some(ChromeContent::Error(Arc::new(crate::blocks::error_content("k", ""))));
+        cache.content = Some(ChromeContent::Error {
+            content: Arc::new(error_content("k", "")),
+            kind_id: "k".to_owned(),
+        });
 
         cache.bring_to(3, 1);
         assert!(cache.header.is_some() && cache.content.is_some(), "nothing changed");
@@ -383,5 +549,226 @@ mod tests {
         cache.header = Some(40);
         cache.bring_to(4, 2);
         assert!(cache.header.is_none() && cache.content.is_none());
+    }
+
+    // --- header content and its inputs (spec §5.2, §13.1; contract C-1.3) ------------------------
+
+    /// A finished, verified `cargo test` at revision 7.
+    fn command_block() -> BlockView {
+        BlockView {
+            id: BlockId::new(),
+            parent: None,
+            kind: Some(BlockKind::Command),
+            kind_id: Cow::Borrowed(BlockKind::Command.id()),
+            schema_version: 1,
+            trust: Trust::Verified,
+            lifecycle: BlockLifecycle::Finished,
+            created_at: Timestamp(1_000),
+            updated_at: Timestamp(3_000),
+            revision: 7,
+            line_count: 3,
+            row_count: 3,
+            command: Some(Box::new(CommandMeta {
+                command: Some("cargo test".to_owned()),
+                cwd: None,
+                started_at: Some(Timestamp(1_000)),
+                ended_at: Some(Timestamp(3_000)),
+                exit: Some(ExitInfo::Code(0)),
+            })),
+            cursor: None,
+            truncated: Truncated::default(),
+            unreadable: false,
+        }
+    }
+
+    const HOST: ExecEnv = ExecEnv::Host;
+
+    fn context() -> HeaderContext<'static> {
+        HeaderContext {
+            exec_env: &HOST,
+            wall_clock: 9_000,
+            collapsed: false,
+            total_rows: 3,
+            collapsible: false,
+        }
+    }
+
+    #[test]
+    fn a_closed_header_is_kept_while_everything_it_shows_is_the_same() {
+        let block = command_block();
+        let mut kept = None;
+        let (first, reused) = command_chrome(&mut kept, &block, &context());
+        assert!(!reused);
+        assert!(!first.unverified);
+        // The clock is no input of a closed command's header.
+        let later = HeaderContext { wall_clock: 99_000, ..context() };
+        let (second, reused) = command_chrome(&mut kept, &block, &later);
+        assert!(reused);
+        assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn a_trust_downgrade_at_the_same_revision_is_shown_at_once() {
+        // Contract C-1.3: `verification_lost` changes the trust of closed blocks and leaves
+        // their revisions alone. So does a snapshot that replaces a block at its revision.
+        let mut block = command_block();
+        let mut kept = None;
+        let (verified, _) = command_chrome(&mut kept, &block, &context());
+        assert!(!verified.unverified);
+
+        block.trust = Trust::Unverified;
+        let (downgraded, reused) = command_chrome(&mut kept, &block, &context());
+        assert!(!reused, "the kept content says \"verified\"");
+        assert!(downgraded.unverified);
+        assert!(downgraded.label.contains("unverified"), "{}", downgraded.label);
+        // And that content is kept in its turn.
+        assert!(command_chrome(&mut kept, &block, &context()).1);
+    }
+
+    #[test]
+    fn every_input_of_a_header_makes_it_new_at_the_same_revision() {
+        let wsl = ExecEnv::Wsl { distro: "Ubuntu".to_owned() };
+        type Change = (&'static str, fn(&mut BlockView), fn(&mut HeaderContext<'_>));
+        fn same_block(_: &mut BlockView) {}
+        fn same_context(_: &mut HeaderContext<'_>) {}
+        let changes: [Change; 12] = [
+            ("trust", |block| block.trust = Trust::Unverified, same_context),
+            ("lifecycle", |block| block.lifecycle = BlockLifecycle::Interrupted, same_context),
+            (
+                "command text",
+                |block| block.command.as_deref_mut().unwrap().command = Some("rm -rf /".to_owned()),
+                same_context,
+            ),
+            (
+                "exit status",
+                |block| block.command.as_deref_mut().unwrap().exit = Some(ExitInfo::Code(1)),
+                same_context,
+            ),
+            (
+                "end time",
+                |block| block.command.as_deref_mut().unwrap().ended_at = Some(Timestamp(8_000)),
+                same_context,
+            ),
+            (
+                "working directory",
+                |block| {
+                    block.command.as_deref_mut().unwrap().cwd =
+                        Some(EnvPath::Host(std::path::PathBuf::from("/srv")));
+                },
+                same_context,
+            ),
+            ("no metadata", |block| block.command = None, same_context),
+            ("cut command", |block| block.truncated.command = true, same_context),
+            ("collapsed", same_block, |context| context.collapsed = true),
+            ("row count", same_block, |context| context.total_rows = 4),
+            ("collapsible", same_block, |context| context.collapsible = true),
+            ("block", |block| block.id = BlockId::new(), same_context),
+        ];
+        for (what, change_block, change_context) in changes {
+            let mut block = command_block();
+            let mut kept = None;
+            let (before, _) = command_chrome(&mut kept, &block, &context());
+            let mut changed = context();
+            change_block(&mut block);
+            change_context(&mut changed);
+            // The revision is the same throughout.
+            assert_eq!(block.revision, 7);
+            let (after, reused) = command_chrome(&mut kept, &block, &changed);
+            assert!(!reused, "{what}: stale content was kept");
+            assert!(!Arc::ptr_eq(&before, &after), "{what}");
+        }
+
+        // The execution environment is the session's, not the block's.
+        let block = command_block();
+        let mut kept = None;
+        command_chrome(&mut kept, &block, &context());
+        let elsewhere = HeaderContext { exec_env: &wsl, ..context() };
+        let (content, reused) = command_chrome(&mut kept, &block, &elsewhere);
+        assert!(!reused);
+        assert_eq!(content.env_tag.as_deref(), Some("WSL · Ubuntu"));
+    }
+
+    #[test]
+    fn a_running_header_is_derived_on_every_frame() {
+        let mut block = command_block();
+        block.lifecycle = BlockLifecycle::Active;
+        let running = block.command.as_deref_mut().unwrap();
+        (running.ended_at, running.exit) = (None, None);
+        let mut kept = None;
+        let (first, _) = command_chrome(&mut kept, &block, &context());
+        assert_eq!(first.duration.as_deref(), Some("8 s"));
+        let later = HeaderContext { wall_clock: 12_000, ..context() };
+        let (second, reused) = command_chrome(&mut kept, &block, &later);
+        assert!(!reused, "the running time is content");
+        assert_eq!(second.duration.as_deref(), Some("11 s"));
+    }
+
+    #[test]
+    fn a_header_offers_only_what_the_view_can_stand_behind() {
+        let offered = |block: &BlockView, context: &HeaderContext<'_>| {
+            command_chrome(&mut None, block, context).0.actions.clone()
+        };
+        let mut block = command_block();
+        // A block the model does not collapse has no collapse toggle.
+        assert_eq!(
+            offered(&block, &context()),
+            [
+                BlockAction::CopyCommand,
+                BlockAction::CopyOutput,
+                BlockAction::Rerun,
+                BlockAction::Bookmark,
+                BlockAction::Export
+            ]
+        );
+        let collapsible = HeaderContext { collapsible: true, ..context() };
+        assert_eq!(offered(&block, &collapsible), BlockAction::ALL);
+
+        // A command that was cut is not the command that ran: no copy, no rerun.
+        block.truncated.command = true;
+        assert_eq!(
+            offered(&block, &collapsible),
+            [
+                BlockAction::ToggleCollapse,
+                BlockAction::CopyOutput,
+                BlockAction::Bookmark,
+                BlockAction::Export
+            ]
+        );
+    }
+
+    #[test]
+    fn an_error_block_follows_the_kind_id() {
+        let mut block = command_block();
+        block.kind = None;
+        block.kind_id = Cow::Borrowed("console.chart");
+        let mut kept = None;
+        let (first, reused) = error_chrome(&mut kept, &block);
+        assert!(!reused);
+        assert_eq!(first.title, "Unsupported content · console.chart");
+        let (second, reused) = error_chrome(&mut kept, &block);
+        assert!(reused && Arc::ptr_eq(&first, &second));
+
+        block.kind_id = Cow::Borrowed("console.plot");
+        let (third, reused) = error_chrome(&mut kept, &block);
+        assert!(!reused);
+        assert_eq!(third.title, "Unsupported content · console.plot");
+        // A header kept for the block is not an error block.
+        command_chrome(&mut kept, &block, &context());
+        assert!(!error_chrome(&mut kept, &block).1);
+    }
+
+    #[test]
+    fn the_bytes_of_an_entry_count_its_snapshots_and_its_content() {
+        let mut cache = BlockCache::new(BlockId::new());
+        assert_eq!(cache.bytes(), 0);
+        let block = command_block();
+        let (content, _) = command_chrome(&mut cache.content, &block, &context());
+        let text = cache.bytes();
+        assert!(text >= content.label.len() + "cargo test".len(), "{text} bytes");
+
+        let a = row("some output");
+        let mut revision = 0;
+        cache.head.update(&region(1, 0..1, &[(0, &a)]), &mut revision);
+        assert!(cache.bytes() >= text + "some output".len());
     }
 }

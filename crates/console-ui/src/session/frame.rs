@@ -27,14 +27,16 @@ use std::time::Duration;
 use console_domain::{
     BlockId, BlockKind, BlockLifecycle, CommandMeta, ExecEnv, ExitInfo, Timestamp, Trust,
 };
-use console_render::LayoutKey;
-use console_render::document::{BlockView, RowData, SyncState, VisibleRows};
+use console_render::document::{BlockView, RowData, SyncState, ViewLimits, VisibleRows};
+use console_render::{LayoutKey, collapsed_rows};
 use gpui::{
     AnyElement, App, AvailableSpace, Bounds, Context, Pixels, SharedString, Size, Window, div,
     point, prelude::*, px, size,
 };
 
-use super::cache::{BlockCache, ChromeContent, GridSlot, Refresh, Region};
+use super::cache::{
+    BlockCache, GridSlot, HeaderContext, Refresh, Region, command_chrome, error_chrome,
+};
 use super::chrome::{
     ALT_SCREEN_LABEL, GENERIC_LINE_HEIGHT, ROWS_LABEL, block_notes, chrome_box, generic_line,
     jump_button, jump_id, preedit_element, preedit_id, status_id, status_line, sync_text,
@@ -47,16 +49,30 @@ use super::transport::SessionRequest;
 use super::view::{BLINK_INTERVAL, MIN_WAKEUP_DELAY, PREMEASURE_PER_FRAME, SessionView, Wakeup};
 use crate::blocks::{
     BlockAction, CommandHeaderModel, ErrorContent, HeaderContent, collapsed_notice, command_header,
-    command_header_from, error_block, error_block_from, error_content, header_content,
+    command_header_from, error_block, error_block_from,
 };
 use crate::terminal::{
     CellMetrics, GridCache, GridOptions, GridSnapshot, TerminalTheme, grid_size_for, terminal_grid,
 };
 
-/// The most frames in a row that may each ask for another one. Corrections converge in one
-/// or two frames; the bound keeps a disagreement between this code and the model from
-/// drawing forever (spec §2.4 M-07).
+/// The most frames in a row that may each ask for another one **to correct a height**.
+/// Corrections converge in one or two frames; the bound keeps a disagreement between this
+/// code and the model from drawing forever (spec §2.4 M-07).
+///
+/// A frame that asks for one more to confirm a size, or to go on with first height
+/// estimates, is not counted: a size needs exactly one confirming frame, and the list of
+/// estimates gets shorter with every frame.
 const MAX_FRAME_STREAK: u32 = 8;
+
+/// Why a frame wants another one.
+#[derive(Debug, Clone, Copy, Default)]
+struct Wants {
+    /// A size was seen for the first time and has to be confirmed, or blocks still wait for
+    /// their first height estimate. Finite by construction; never capped.
+    progress: bool,
+    /// A height the frame laid out differs from the plan's. Capped by [`MAX_FRAME_STREAK`].
+    correction: bool,
+}
 
 /// The size of the pane in cells, with what the model's layout depends on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -298,61 +314,18 @@ impl GridContext<'_> {
     }
 }
 
-/// The content of a block's header or error block: kept for a closed block while its
-/// revision stands, derived anew on every frame for a running one, whose running time is
-/// part of the content (STATUS F-43).
-fn chrome_content(
-    cache: &mut BlockCache,
-    block: &BlockView,
-    kind: ChromeKind,
-    (collapsed, total_rows): (bool, u64),
-    exec_env: &ExecEnv,
-    wall_clock: u64,
-    stats: &mut SessionViewStats,
-) -> ChromeContent {
-    let reusable = match &cache.content {
-        Some(ChromeContent::Command { collapsed: was, total_rows: rows, .. }) => {
-            kind == ChromeKind::Command
-                && block.lifecycle.is_closed()
-                && *was == collapsed
-                && *rows == total_rows
-        }
-        Some(ChromeContent::Error(_)) => kind == ChromeKind::Error,
-        None => false,
-    };
-    if let (true, Some(content)) = (reusable, &cache.content) {
-        stats.contents_reused += 1;
-        return content.clone();
-    }
-    stats.contents_built += 1;
-    let content = if kind == ChromeKind::Command {
-        let model = CommandHeaderModel {
-            block: block.id,
-            // Absent metadata stays absent: the header shows "exit unknown" and no command.
-            meta: block.command.as_deref().cloned().unwrap_or_default(),
-            lifecycle: block.lifecycle,
-            trust: block.trust,
-            exec_env: exec_env.clone(),
-            now: Timestamp(wall_clock),
-            collapsed,
-            total_rows,
-        };
-        let mut content = header_content(&model);
-        if block.truncated.command {
-            // A command that was cut is not the command that ran: it is shown, marked, and
-            // not offered for copying or rerunning.
-            content
-                .actions
-                .retain(|action| !matches!(action, BlockAction::CopyCommand | BlockAction::Rerun));
-        }
-        ChromeContent::Command { content: Arc::new(content), collapsed, total_rows }
-    } else {
-        // The protocol carries no fallback text for a block (contract C-1.2): the kind id is
-        // all there is to show.
-        ChromeContent::Error(Arc::new(error_content(&block.kind_id, "")))
-    };
-    cache.content = Some(content.clone());
-    content
+/// True when the model shows `block` collapsed unless the user expanded it (spec §4.6): a
+/// closed block above the limit, with rows left to hide. Only for such a block does the
+/// collapse toggle do anything.
+fn model_collapses(block: &BlockView, limits: &ViewLimits) -> bool {
+    block.lifecycle.is_closed()
+        && collapsed_rows(
+            block.row_count,
+            limits.collapse_limit_rows,
+            limits.collapse_head_rows,
+            limits.collapse_tail_rows,
+        )
+        .is_some_and(|(head, tail)| head.end < tail.start)
 }
 
 /// Rows of a block that are in memory, with their row numbers, ascending.
@@ -411,7 +384,7 @@ impl SessionView {
 
     /// Applies a settled size: the model gets the width and row height, the input element
     /// the grid, and the daemon one `Resize` (spec §5.5 item 6).
-    fn apply_size(&mut self, pane: PaneSize, metrics: CellMetrics, units: Units) {
+    fn apply_size(&mut self, pane: PaneSize, metrics: CellMetrics, units: Units, cx: &App) {
         let relayout = self.layout.is_none_or(|old| {
             (old.size.cols, old.size.row, old.size.metrics_key)
                 != (pane.cols, pane.row, pane.metrics_key)
@@ -426,7 +399,7 @@ impl SessionView {
         self.input.set_grid(size(metrics.cell_width, metrics.line_height), pane.cols, pane.rows);
         if self.sent_size != Some((pane.cols, pane.rows)) {
             self.sent_size = Some((pane.cols, pane.rows));
-            self.shared.send(SessionRequest::Resize { cols: pane.cols, rows: pane.rows });
+            self.shared.send(SessionRequest::Resize { cols: pane.cols, rows: pane.rows }, cx);
         }
     }
 
@@ -526,6 +499,7 @@ impl SessionView {
         self.painted.clear();
         self.focus_within = self.root_focus.contains_focused(window, cx);
         let mut built = BuiltFrame::default();
+        let mut wants = Wants::default();
 
         // 1. The size.
         let metrics = self.cell_metrics(window);
@@ -533,17 +507,19 @@ impl SessionView {
         let seen = self.pane_size(bounds.size, &metrics, units);
         match (self.size.observe(seen), seen) {
             (SizeStep::Settled { changed: true }, Some(pane)) => {
-                self.apply_size(pane, metrics, units)
+                self.apply_size(pane, metrics, units, cx);
             }
-            (SizeStep::Settling, _) => built.wants_frame = true,
+            (SizeStep::Settling, _) => wants.progress = true,
             (SizeStep::Hidden, _) => {
+                // Nothing is on screen: nothing blinks, and nothing is asked for.
                 self.blink = None;
+                self.blink_on = true;
                 return built;
             }
             (SizeStep::Settled { .. }, _) => {}
         }
         // Until a size has settled the model has no width: nothing is asked of the daemon.
-        let Some(layout) = self.layout else { return self.finish(built) };
+        let Some(layout) = self.layout else { return self.finish(built, wants) };
         self.record.size = Some((layout.size.cols, layout.size.rows));
         let units = layout.units;
         let row = layout.size.row;
@@ -554,9 +530,15 @@ impl SessionView {
         self.doc.reset_block_visits();
         self.doc.index().reset_node_visits();
         self.doc.set_viewport_height(viewport);
+        if self.shared.typed.replace(false) && self.doc.alt_screen().is_none() {
+            // Input went to the session while the pane showed older output: back to the
+            // newest, where the echo will be (spec §7.2).
+            self.doc.scroll_to_end();
+        }
+        let limits = *self.doc.limits();
         let probes = self.probes(layout, bounds.size, window, cx);
         let parts = Parts { row, notice: probes.notice };
-        built.wants_frame |= self.premeasure(probes, parts);
+        wants.progress |= self.premeasure(probes, parts);
 
         let now = self.now(cx);
         let wall_clock = self.wall_clock(now);
@@ -689,6 +671,7 @@ impl SessionView {
                 };
                 if header_shows {
                     let origin = bounds.origin + point(px(0.), units.to_px(y));
+                    let mut chrome_body: Option<AnyElement> = None;
                     match kind {
                         ChromeKind::None => {}
                         ChromeKind::Line => chrome.push(Piece {
@@ -701,53 +684,58 @@ impl SessionView {
                             origin,
                             space: Some(full_width(width)),
                         }),
-                        ChromeKind::Command | ChromeKind::Error => {
-                            // A command shows whether its output is collapsed, also when
-                            // the output is the block that follows it.
-                            let child = plan.visible.get(index + 1).filter(|next| {
-                                next.block.parent == Some(block.id) && next.hidden.is_some()
-                            });
-                            let collapse = match child {
-                                Some(child) if visible.hidden.is_none() => {
-                                    (true, child.block.row_count)
-                                }
-                                _ => (visible.hidden.is_some(), block.row_count),
-                            };
-                            let content = chrome_content(
-                                cache,
-                                block,
-                                kind,
-                                collapse,
-                                &self.exec_env,
+                        ChromeKind::Command => {
+                            // A command's output may be the block that follows it: the
+                            // header then shows that block's collapsed state and rows.
+                            let output = plan
+                                .visible
+                                .get(index + 1)
+                                .filter(|next| next.block.parent == Some(block.id))
+                                .filter(|_| visible.hidden.is_none());
+                            let shown = output.unwrap_or(visible);
+                            let context = HeaderContext {
+                                exec_env: &self.exec_env,
                                 wall_clock,
-                                &mut self.stats,
-                            );
-                            let notes = block_notes(block);
-                            let body = match &content {
-                                ChromeContent::Command { content, .. } => {
-                                    record.header = Some(Arc::clone(content));
-                                    command_header_from(
-                                        block.id,
-                                        Arc::clone(content),
-                                        &self.block_theme,
-                                        on_action.clone(),
-                                    )
-                                    .into_any_element()
-                                }
-                                ChromeContent::Error(content) => {
-                                    record.error = Some(Arc::clone(content));
-                                    error_block_from(block.id, content, &self.block_theme)
-                                        .into_any_element()
-                                }
+                                collapsed: shown.hidden.is_some(),
+                                total_rows: shown.block.row_count,
+                                collapsible: shown.hidden.is_some()
+                                    || model_collapses(shown.block, &limits),
                             };
+                            let (content, kept) =
+                                command_chrome(&mut cache.content, block, &context);
+                            self.stats.count_content(kept);
+                            record.header = Some(Arc::clone(&content));
+                            record.notes = block_notes(block);
+                            chrome_body = Some(
+                                command_header_from(
+                                    block.id,
+                                    content,
+                                    &self.block_theme,
+                                    on_action.clone(),
+                                )
+                                .into_any_element(),
+                            );
+                        }
+                        ChromeKind::Error => {
+                            let (content, kept) = error_chrome(&mut cache.content, block);
+                            self.stats.count_content(kept);
+                            chrome_body = Some(
+                                error_block_from(block.id, &content, &self.block_theme)
+                                    .into_any_element(),
+                            );
+                            record.error = Some(content);
+                            record.notes = block_notes(block);
+                        }
+                    }
+                    if let Some(body) = chrome_body {
+                        {
+                            let notes = &record.notes;
                             let theme = &self.block_theme;
-                            let mut element =
-                                chrome_box(block.id, body, &notes, theme, bounds.size)
-                                    .into_any_element();
+                            let mut element = chrome_box(block.id, body, notes, theme, bounds.size)
+                                .into_any_element();
                             let laid_out = element.layout_as_root(full_width(width), window, cx);
                             header = units.ceil(laid_out.height).max(1);
                             cache.header = Some(header);
-                            record.notes = notes;
                             self.stats.last_chrome_built += 1;
                             chrome.push(Piece { element, origin, space: None });
                         }
@@ -764,7 +752,7 @@ impl SessionView {
                         height: shape.height(default, parts),
                         compensate: default,
                     });
-                    built.wants_frame = true;
+                    wants.correction = true;
                 } else if !visible.measured || visible.height != total {
                     reports.push(Report {
                         block: block.id,
@@ -772,7 +760,7 @@ impl SessionView {
                         height: total,
                         compensate: 0,
                     });
-                    built.wants_frame |= visible.height != total;
+                    wants.correction |= visible.height != total;
                 }
                 max_chrome =
                     max_chrome.max(total.saturating_sub(shape.model_rows().saturating_mul(row)));
@@ -882,7 +870,7 @@ impl SessionView {
 
         // The plan's requests, in its order (spec §6.5).
         for request in requests {
-            self.shared.send(SessionRequest::Document(request));
+            self.shared.send(SessionRequest::Document(request), cx);
         }
 
         // 4. Heights back to the model.
@@ -904,7 +892,7 @@ impl SessionView {
         }
         if max_chrome.saturating_add(row) > overdraw {
             // A chrome taller than the overdraw: the plan may have left out rows under it.
-            built.wants_frame = true;
+            wants.correction = true;
         }
         self.max_chrome = max_chrome;
         self.stats.last_model_block_visits = self.doc.block_visits();
@@ -1004,23 +992,34 @@ impl SessionView {
         // header's own, and runs only while a running header was built above.
         let wakeup = self.doc.next_wakeup();
         self.arm_wakeup(wakeup, now, cx);
-        let cursor_shows = cursor_at.is_some_and(|spot| spot.shown);
+        // The cursor's row may be in a region of which only other rows reach into the pane.
+        let cursor_shows =
+            cursor_at.is_some_and(|spot| spot.shown && shows(spot.top, row, viewport));
         let blinks = self.cursor_blink && focused && cursor_shows && !cx.reduce_motion();
         self.set_blinking(blinks, cx);
 
-        self.finish(built)
+        // Input sent from here on changes where the pane is only when it is scrolled up.
+        self.shared.at_rest.set(alt_screen || self.doc.viewport().follow_output);
+
+        self.finish(built, wants)
     }
 
-    /// Bounds the frames that ask for another frame.
-    fn finish(&mut self, mut built: BuiltFrame) -> BuiltFrame {
-        if built.wants_frame {
+    /// Decides whether the frame asks for another one, and bounds the frames that do so to
+    /// correct a height ([`MAX_FRAME_STREAK`]).
+    fn finish(&mut self, mut built: BuiltFrame, wants: Wants) -> BuiltFrame {
+        let mut correction = wants.correction;
+        if correction {
             self.frame_streak = self.frame_streak.saturating_add(1);
             if self.frame_streak > MAX_FRAME_STREAK {
                 tracing::debug!(frames = self.frame_streak, "the layout does not settle");
-                built.wants_frame = false;
+                correction = false;
             }
         } else {
             self.frame_streak = 0;
+        }
+        built.wants_frame = wants.progress || correction;
+        if built.wants_frame {
+            self.stats.self_requested_frames += 1;
         }
         built
     }

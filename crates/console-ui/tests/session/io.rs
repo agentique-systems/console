@@ -248,7 +248,9 @@ fn the_mouse_and_the_wheel_go_where_the_modes_say(cx: &mut TestAppContext) {
     assert!(!t.following(), "the wheel scrolled the list");
     assert_eq!(t.input_since(sent), b"");
 
-    // A mouse mode: presses and the wheel are the application's, in cells of the pane.
+    // A mouse mode on the primary screen is withheld from the input element (the cells
+    // would be the pane's, not the program's; see `rules.rs`): still no report, and the
+    // wheel still scrolls the list.
     t.deliver(SessionMessage::Modes(TerminalModes {
         mouse: MouseMode::Normal,
         mouse_sgr: true,
@@ -258,19 +260,23 @@ fn the_mouse_and_the_wheel_go_where_the_modes_say(cx: &mut TestAppContext) {
     t.cx.simulate_mouse_down(cell(2., 3.), MouseButton::Left, none);
     t.cx.simulate_mouse_up(cell(2., 3.), MouseButton::Left, none);
     t.settle();
-    assert_eq!(t.input_since(sent), b"\x1b[<0;3;4M\x1b[<0;3;4m");
-    let sent = t.sent().len();
     t.wheel_at(cell(5., 5.), 3. * f32::from(metrics.line_height));
-    let report = t.input_since(sent);
-    assert!(report.starts_with(b"\x1b[<64;6;6M"), "{:?}", String::from_utf8_lossy(&report));
+    assert_eq!(t.input_since(sent), b"");
     let after = t.frame();
-    assert_eq!(after.blocks[0].id, before.blocks[0].id);
-    assert_eq!(after.blocks[0].top, before.blocks[0].top, "the list did not scroll");
+    let moved = shown(&after, before.blocks[1].id).top - before.blocks[1].top;
+    assert_px(moved, metrics.line_height * 3., "the list scrolled by the wheel's three rows");
+    let before = after;
 
-    // On the alt screen: the same with a mouse mode; without one the wheel does nothing
+    // On the alt screen the mode applies: presses and the wheel are the program's, in
+    // cells of the pane, which is its screen there. Without a mode the wheel does nothing
     // (alternate scroll is the encoder's decision, and it sends nothing today).
     let message = t.daemon.alt_screen(80, 24, &["less"], Some(cursor(0, 0)));
     t.deliver(message);
+    let sent = t.sent().len();
+    t.cx.simulate_mouse_down(cell(2., 3.), MouseButton::Left, none);
+    t.cx.simulate_mouse_up(cell(2., 3.), MouseButton::Left, none);
+    t.settle();
+    assert_eq!(t.input_since(sent), b"\x1b[<0;3;4M\x1b[<0;3;4m");
     let sent = t.sent().len();
     t.wheel_at(cell(5., 5.), -2. * f32::from(metrics.line_height));
     let report = t.input_since(sent);
@@ -417,23 +423,23 @@ fn focus_goes_from_the_list_through_header_and_actions_to_jump_to_bottom(cx: &mu
     assert!(t.frame().jump_to_bottom && t.bounds(header_id(bid(100))).is_some());
     let focused = |t: &mut Fixture| t.cx.update(|window, cx| window.focused(cx));
 
-    // The list: focusing the view focuses the terminal, which takes the keys.
+    // The list: focusing the view focuses the terminal, which takes the keys (typing is
+    // tested in `typed_keys_reach_the_transport_as_bytes`; here it would also return the
+    // pane to the newest output).
     t.focus();
     let terminal = t.session.read_with(&t.cx, |view, cx| view.focus_handle(cx));
     assert_eq!(focused(&mut t), Some(terminal.clone()));
-    let sent = t.sent().len();
-    t.keys("x");
-    assert_eq!(t.input_since(sent), b"x");
 
-    // F6 leaves the terminal for the first header. A header performs nothing, and keys no
-    // longer go to the session.
+    // F6 leaves the terminal for the first header. A header performs nothing: Enter on it
+    // activates nothing and types nothing. (A key that types returns to the terminal; see
+    // `rules::typing_on_a_block_header_goes_to_the_terminal`.)
     let sent = t.sent().len();
     t.keys("f6");
     let header = focused(&mut t).expect("the header takes the focus");
     assert_ne!(header, terminal);
     t.press("enter");
-    t.keys("x");
     assert_eq!(t.outbox.since(sent), [], "the header emits nothing and types nothing");
+    assert_eq!(focused(&mut t), Some(header));
 
     // Tab: every action of the header, in the chrome's order. Enter activates.
     let mut emitted = Vec::new();

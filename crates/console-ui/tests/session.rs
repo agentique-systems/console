@@ -21,9 +21,12 @@ mod hostile;
 mod idle;
 #[path = "session/io.rs"]
 mod io;
+#[path = "session/rules.rs"]
+mod rules;
 #[path = "session/scale.rs"]
 mod scale;
 
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use console_domain::{BlockId, Timestamp};
@@ -72,14 +75,21 @@ fn options() -> SessionViewOptions {
 /// The window's root: it gives the session view a pane of a size the test chooses, at the
 /// window's top-left corner.
 struct Host {
-    session: Entity<SessionView>,
+    /// The view; `None` once a test has closed the pane.
+    session: Option<Entity<SessionView>>,
     pane: Size<Pixels>,
+    /// Sizes the pane takes in the next draws, one per draw, as while a window border is
+    /// dragged: every frame sees another size.
+    drag: VecDeque<Size<Pixels>>,
 }
 
 impl Render for Host {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(next) = self.drag.pop_front() {
+            self.pane = next;
+        }
         div().size_full().child(
-            div().w(self.pane.width).h(self.pane.height).flex_none().child(self.session.clone()),
+            div().w(self.pane.width).h(self.pane.height).flex_none().children(self.session.clone()),
         )
     }
 }
@@ -126,7 +136,7 @@ impl Fixture {
         let host = cx.add_window(move |window, cx| {
             let session =
                 cx.new(|cx| SessionView::new(document, Box::new(transport), options, window, cx));
-            Host { session, pane }
+            Host { session: Some(session), pane, drag: VecDeque::new() }
         });
         let mut cx = VisualTestContext::from_window(host.into(), cx);
         cx.update(|window, cx| {
@@ -135,7 +145,8 @@ impl Fixture {
             // asynchronously.)
             window.activate_window();
         });
-        let session = host.read_with(&cx, |host, _| host.session.clone()).unwrap();
+        let session =
+            host.read_with(&cx, |host, _| host.session.clone()).unwrap().expect("a new pane");
         let mut fixture =
             Self { cx, host, session, outbox, daemon, answers, seen: 0, held: Vec::new() };
         fixture.settle();
@@ -283,6 +294,21 @@ impl Fixture {
             })
             .unwrap();
         self.settle();
+    }
+
+    /// Drags the pane through `sizes`: every draw sees the next one, and the pane rests at
+    /// the last.
+    fn drag(&mut self, sizes: &[Size<Pixels>]) {
+        let sizes: VecDeque<Size<Pixels>> = sizes.iter().copied().collect();
+        self.host
+            .update(&mut self.cx, |host, _, cx| {
+                host.drag = sizes;
+                cx.notify();
+            })
+            .unwrap();
+        self.settle();
+        let left = self.host.read_with(&self.cx, |host, _| host.drag.len()).unwrap();
+        assert_eq!(left, 0, "the drag was not drawn to its end");
     }
 
     /// Turns the wheel over the middle of the pane: a positive `dy` moves the content down,

@@ -4,8 +4,8 @@
 use console_domain::{BlockKind, BlockLifecycle, CommandMeta, ExecEnv, ExitInfo, Timestamp, Trust};
 use console_render::document::Request;
 use console_ui::blocks::{
-    BlockAction, CommandHeaderModel, HeaderPart, action_id, collapsed_notice_id, header_content,
-    header_id, part_id,
+    BlockAction, CommandHeaderModel, HeaderContent, HeaderPart, action_id, collapsed_notice_id,
+    header_content, header_id, part_id,
 };
 use console_ui::session::{
     PLACEHOLDER_MARK, SessionRequest, alt_screen_id, jump_id, rows_id, tail_rows_id,
@@ -33,6 +33,13 @@ fn long_history() -> Daemon {
             })
             .collect(),
     )
+}
+
+/// The chrome's content for a block the model does not collapse: the view offers no collapse
+/// toggle where it would do nothing (see `rules::collapsing_is_offered_only_where_…`).
+fn without_toggle(mut content: HeaderContent) -> HeaderContent {
+    content.actions.retain(|action| *action != BlockAction::ToggleCollapse);
+    content
 }
 
 // --- required test 1: a scripted session ----------------------------------------------------------
@@ -92,7 +99,7 @@ fn a_scripted_session_shows_what_the_model_says(cx: &mut TestAppContext) {
         total_rows: 3,
     };
     let header = shown(&frame, bid(2)).header.clone().expect("a command has a header");
-    assert_eq!(*header, header_content(&finished));
+    assert_eq!(*header, without_toggle(header_content(&finished)));
     assert_eq!(header.status.text, "succeeded");
     assert!(!header.unverified);
 
@@ -111,7 +118,7 @@ fn a_scripted_session_shows_what_the_model_says(cx: &mut TestAppContext) {
         ..finished.clone()
     };
     let header = shown(&frame, bid(4)).header.clone().expect("a command has a header");
-    assert_eq!(*header, header_content(&running));
+    assert_eq!(*header, without_toggle(header_content(&running)));
     assert_eq!(header.status.text, "running");
     assert!(header.unverified, "trust comes from the model, and is shown");
 

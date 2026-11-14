@@ -4,6 +4,7 @@
 //! standing, with everything it hands to its painters bounded and clipped.
 
 use console_domain::BlockId;
+use console_domain::Trust;
 use console_input::{MouseMode, TerminalModes};
 use console_protocol::pb;
 use console_render::document::{MAX_ROW_BYTES, SyncState};
@@ -11,7 +12,7 @@ use console_ui::blocks::{
     BlockAction, HEADER_COMMAND_MAX_COLS, HEADER_COMMAND_MAX_LINES, MAX_LABEL_BYTES,
     MAX_LINE_BYTES, action_id, error_block_id, header_id,
 };
-use console_ui::session::{FrameRows, SessionMessage, chrome_id};
+use console_ui::session::{FrameRows, SessionMessage, block_notes, chrome_id};
 use console_ui::terminal::{GridSnapshot, clusters, grid_size_for};
 use gpui::{Modifiers, TestAppContext, px, size};
 use proptest::prelude::*;
@@ -20,6 +21,9 @@ use proptest::test_runner::TestRunner;
 
 use super::fake::{Block, Daemon, STARTED_MS, bid, cursor, row};
 use super::{Answers, Fixture, PANE, options};
+
+/// The collapse limit of the tests ([`super::limits`]).
+const COLLAPSE_LIMIT: u64 = 20;
 
 /// Text a program, a remote host, or a faulty peer may send.
 fn hostile(index: usize) -> String {
@@ -572,6 +576,43 @@ fn check(t: &mut Fixture) {
             assert!(error.label.len() <= MAX_LABEL_BYTES);
         }
         assert!(block.header.is_none() || block.error.is_none());
+
+        // What the chrome offers and says follows the model's flags for the block.
+        let model = t
+            .session
+            .read_with(&t.cx, |view, _| view.document().block(block.id).cloned())
+            .expect("a block on screen is a block of the model");
+        if let Some(header) = &block.header {
+            let offers = |action| header.actions.contains(&action);
+            if model.truncated.command {
+                // A command that was cut is not the command that ran.
+                assert!(!offers(BlockAction::CopyCommand) && !offers(BlockAction::Rerun));
+            } else {
+                let has_text = !header.command.is_empty();
+                assert_eq!(offers(BlockAction::CopyCommand), has_text);
+                assert_eq!(offers(BlockAction::Rerun), has_text);
+            }
+            // The collapse toggle is there exactly where it does something.
+            let collapses = model.lifecycle.is_closed() && model.row_count > COLLAPSE_LIMIT;
+            assert_eq!(
+                offers(BlockAction::ToggleCollapse),
+                block.hidden_rows.is_some() || collapses,
+                "block {}: {} rows, {:?}",
+                block.id,
+                model.row_count,
+                model.lifecycle
+            );
+            assert_eq!(header.unverified, model.trust == Trust::Unverified, "trust is the model's");
+        }
+        if block.header.is_some() || block.error.is_some() {
+            // Every defect of the block's metadata is said in words under its chrome.
+            assert_eq!(block.notes, block_notes(&model), "block {}", block.id);
+            assert_eq!(
+                block.notes.iter().any(|note| note.contains("cut short; copying")),
+                model.truncated.command
+            );
+            assert!(!model.unreadable || (block.error.is_some() && !block.notes.is_empty()));
+        }
     }
     if let Some(screen) = &frame.alt_screen {
         check_snapshot(screen, "the alt screen");

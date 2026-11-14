@@ -317,6 +317,24 @@ impl Daemon {
         })
     }
 
+    /// Removes a block, as a clear-history action does.
+    pub fn remove(&mut self, id: BlockId) -> SessionMessage {
+        self.blocks.retain(|block| block.id() != id);
+        self.delta(vec![op(Op::BlockRemoved(id.to_bytes().to_vec()))])
+    }
+
+    /// The session's verified channel is lost (contract C-1.3): every block is unverified
+    /// from this delta on, closed ones included, **at its revision**. A snapshot taken
+    /// later carries the downgraded trust.
+    pub fn lose_verification(&mut self) -> SessionMessage {
+        for block in &mut self.blocks {
+            block.info.trust = pb::Trust::Unverified as i32;
+        }
+        self.delta(vec![op(Op::VerificationLost(pb::VerificationLost {
+            reason: pb::VerificationLostReason::ConflictingHello as i32,
+        }))])
+    }
+
     /// `clear` at the prompt: the view scrolls so that the block is at the top.
     pub fn scroll_to_top(&mut self, id: BlockId) -> SessionMessage {
         self.delta(vec![op(Op::ScrollBlockToTop(id.to_bytes().to_vec()))])

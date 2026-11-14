@@ -1,0 +1,672 @@
+//! Rules from the review of the work package: trust that changes without a revision, a size
+//! that settles after a long drag, what a header may offer, where the mouse goes, passthrough,
+//! typing outside the terminal, a transport that answers at once, and what a dropped view
+//! leaves behind.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Duration;
+
+use console_domain::BlockKind;
+use console_input::{MouseMode, TerminalModes};
+use console_protocol::pb;
+use console_render::document::{Request, SyncState, ViewLimits};
+use console_ui::blocks::{BlockAction, HeaderPart, action_id, header_id, part_id};
+use console_ui::session::{
+    SessionMessage, SessionRequest, SessionTransport, SessionView, SessionViewOptions,
+    default_key_bindings, notes_id,
+};
+use console_ui::terminal::grid_size_for;
+use gpui::{
+    AsyncApp, Focusable, Modifiers, MouseButton, TestAppContext, VisualTestContext, WeakEntity,
+    point, prelude::*, px, size,
+};
+
+use super::fake::{Block, Daemon, bid, cursor};
+use super::{Answers, Fixture, Host, PANE, limits, options, rows_text, shown};
+
+fn history(blocks: u64) -> Daemon {
+    Daemon::with((1..=blocks).map(|n| Block::generated(n, 5)).collect())
+}
+
+// --- trust (spec §5.2, §13.1; contract C-1.3) ----------------------------------------------------
+
+/// A prompt, a finished command and a running one, all verified.
+fn verified_session() -> Daemon {
+    Daemon::with(vec![
+        Block::prompt(1, "$ cargo test"),
+        Block::command(2, "cargo test", &["ok"]),
+        Block::running(3, "cargo build", &["Compiling"]),
+    ])
+}
+
+#[track_caller]
+fn assert_trust(t: &mut Fixture, unverified: bool) {
+    let frame = t.frame();
+    for block in [bid(2), bid(3)] {
+        let header = shown(&frame, block).header.clone().expect("a command has a header");
+        assert_eq!(header.unverified, unverified, "block {block}: {}", header.label);
+        assert_eq!(header.label.contains("unverified"), unverified, "{}", header.label);
+        assert_eq!(
+            t.bounds(part_id(block, HeaderPart::TrustBadge)).is_some(),
+            unverified,
+            "the badge of block {block}"
+        );
+    }
+}
+
+#[gpui::test]
+fn a_snapshot_that_downgrades_trust_at_the_same_revision_shows_in_the_next_frame(
+    cx: &mut TestAppContext,
+) {
+    let mut t = Fixture::open(cx, verified_session());
+    assert_trust(&mut t, false);
+    let revisions = |t: &Fixture| {
+        t.session.read_with(&t.cx, |view, _| {
+            [bid(2), bid(3)].map(|block| view.document().block(block).map(|view| view.revision))
+        })
+    };
+    let before = revisions(&t);
+
+    // The daemon's blocks lose their trust and keep their revisions; a snapshot says so.
+    for block in &mut t.daemon.blocks {
+        block.info.trust = pb::Trust::Unverified as i32;
+    }
+    let frames = t.stats().frames;
+    let snapshot = t.daemon.snapshot();
+    // Before anything else arrives or is answered, the header says "unverified": the frame
+    // that follows the snapshot derives it anew (the badge makes the header a little taller,
+    // which that frame corrects with one more).
+    let derived = t.stats().contents_built;
+    t.receive(snapshot);
+    let drawn = t.stats().frames - frames;
+    assert!((1..=2).contains(&drawn), "{drawn} frames");
+    assert!(t.stats().contents_built > derived, "the kept content was not shown again");
+    assert_eq!(revisions(&t), before, "no revision changed");
+    assert_trust(&mut t, true);
+    // And so does every frame after it.
+    t.settle();
+    assert_trust(&mut t, true);
+    assert_eq!(revisions(&t), before);
+}
+
+#[gpui::test]
+fn verification_lost_downgrades_every_header_on_screen(cx: &mut TestAppContext) {
+    let mut t = Fixture::open(cx, verified_session());
+    assert_trust(&mut t, false);
+
+    // Contract C-1.3. Today the model refuses the op and takes a snapshot, which the daemon
+    // answers with the downgraded labels; when the model applies the op in place, the same
+    // holds without the snapshot. Either way no header may go on saying "verified".
+    let lost = t.daemon.lose_verification();
+    t.deliver(lost);
+    let state = t.session.read_with(&t.cx, |view, _| view.document().sync_state());
+    assert_eq!(state, SyncState::Live);
+    assert_eq!(t.frame().status, None);
+    assert_trust(&mut t, true);
+
+    // It stays that way: later frames and later output change nothing about it.
+    let message = t.daemon.append(bid(3), &["Compiling more"], None);
+    t.deliver(message);
+    t.wheel(20.);
+    t.wheel(-20.);
+    assert_trust(&mut t, true);
+}
+
+// --- size (spec §5.5 item 6) -----------------------------------------------------------------------
+
+#[gpui::test]
+fn a_drag_through_twelve_sizes_sends_one_resize_for_the_last(cx: &mut TestAppContext) {
+    let mut t = Fixture::open(cx, history(40));
+    let metrics = t.metrics();
+    let first = grid_size_for(PANE, &metrics);
+    assert_eq!(t.resizes(), [first]);
+
+    // Twelve draws in a row, each with another size; then the pane rests at the last one.
+    let sizes: Vec<_> = (1..=12)
+        .map(|step| size(px(800. - 24. * step as f32), px(600. - 9. * step as f32)))
+        .collect();
+    let grids: Vec<_> = sizes.iter().map(|pane| grid_size_for(*pane, &metrics)).collect();
+    assert!(grids.windows(2).all(|pair| pair[0] != pair[1]), "every size is another grid");
+    let sent = t.sent().len();
+    t.drag(&sizes);
+
+    let last = grids[11];
+    assert_eq!(t.resizes(), [first, last], "one resize, for the size the pane rests at");
+    assert_eq!(t.frame().size, Some(last));
+    assert_eq!(t.session.read_with(&t.cx, |view, _| view.grid_size()), Some(last));
+    // The model has the last width too, and no width in between was asked for.
+    let widths: Vec<u32> = t
+        .outbox
+        .since(sent)
+        .iter()
+        .filter_map(|request| match request {
+            SessionRequest::Document(Request::SetWindow(window)) => Some(window.cols),
+            SessionRequest::Document(Request::FetchRows(fetch)) => Some(fetch.cols),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !widths.is_empty() && widths.iter().all(|cols| *cols == u32::from(last.0)),
+        "{widths:?}"
+    );
+
+    // And the view is at rest again.
+    let before = t.stats();
+    assert_eq!(t.pass_time(2_000), 0);
+    assert_eq!(t.stats().draws, before.draws);
+}
+
+// --- what a header offers (spec §4.6) ---------------------------------------------------------------
+
+#[gpui::test]
+fn a_cut_command_is_marked_and_neither_copied_nor_rerun(cx: &mut TestAppContext) {
+    // The second command is longer than the model keeps (64 KiB): what the view has is not
+    // the command that ran.
+    let long = format!("echo {}", "x".repeat(70_000));
+    let daemon = Daemon::with(vec![
+        Block::command(1, "echo whole", &["whole"]),
+        Block::command(2, &long, &["cut"]),
+    ]);
+    let mut t = Fixture::open(cx, daemon);
+    let cut = t.session.read_with(&t.cx, |view, _| {
+        [bid(1), bid(2)].map(|block| view.document().block(block).unwrap().truncated.command)
+    });
+    assert_eq!(cut, [false, true], "the model says which command was cut");
+
+    let frame = t.frame();
+    let whole = shown(&frame, bid(1));
+    assert!(whole.notes.is_empty());
+    let offered = &whole.header.as_ref().unwrap().actions;
+    assert!(offered.contains(&BlockAction::CopyCommand) && offered.contains(&BlockAction::Rerun));
+
+    let block = shown(&frame, bid(2));
+    let header = block.header.as_ref().unwrap();
+    assert!(!header.actions.contains(&BlockAction::CopyCommand), "{:?}", header.actions);
+    assert!(!header.actions.contains(&BlockAction::Rerun), "{:?}", header.actions);
+    for kept in [BlockAction::CopyOutput, BlockAction::Bookmark, BlockAction::Export] {
+        assert!(header.actions.contains(&kept), "{kept:?}");
+    }
+    // It says so, in words, under the header.
+    assert_eq!(
+        block.notes,
+        ["The command text is cut short; copying and rerunning it are not offered."]
+    );
+    assert!(t.bounds(notes_id(bid(2))).is_some(), "the note is painted");
+    assert!(t.bounds(notes_id(bid(1))).is_none());
+
+    // The buttons are not there to be pressed; the others are, and work.
+    for missing in [BlockAction::CopyCommand, BlockAction::Rerun] {
+        assert!(t.bounds(action_id(bid(2), missing)).is_none(), "{missing:?} is painted");
+        assert!(t.bounds(action_id(bid(1), missing)).is_some());
+    }
+    let sent = t.sent().len();
+    let button = t.bounds(action_id(bid(2), BlockAction::CopyOutput)).unwrap();
+    t.cx.simulate_click(button.center(), Modifiers::none());
+    t.settle();
+    assert_eq!(
+        t.outbox.since(sent),
+        [SessionRequest::Action { block: bid(2), action: BlockAction::CopyOutput }]
+    );
+}
+
+#[gpui::test]
+fn collapsing_is_offered_only_where_the_model_collapses(cx: &mut TestAppContext) {
+    let rows = |rows: u64| {
+        move |info: &mut pb::BlockInfo| {
+            info.row_count = rows;
+            info.line_count = rows;
+        }
+    };
+    // The limit of the tests is 20 rows. A short command; a long one; a long one that still
+    // runs; and a command whose long output is a block of its own.
+    let output = Block::generated(5, 30).with(|info| info.parent_id = bid(4).to_bytes().to_vec());
+    let daemon = Daemon::with(vec![
+        Block::command(1, "short", &[]).with(rows(3)),
+        Block::command(2, "long", &[]).with(rows(30)),
+        Block::running(3, "long and running", &[]).with(rows(30)),
+        Block::command(4, "long output", &[]),
+        output,
+    ]);
+    let mut t = Fixture::open(cx, daemon);
+    t.view(|view, _, cx| view.scroll_to_top(cx));
+    let offers = |t: &Fixture, block| {
+        let frame = t.frame();
+        let header = shown(&frame, block).header.clone().expect("on screen");
+        header.actions.contains(&BlockAction::ToggleCollapse)
+    };
+
+    assert!(!offers(&t, bid(1)), "a block the model does not collapse has nothing to toggle");
+    assert!(offers(&t, bid(2)), "a collapsed block can be expanded");
+    assert_eq!(shown(&t.frame(), bid(2)).hidden_rows, Some(24));
+
+    // Expanded, it can be collapsed again: the toggle stays.
+    let toggle = t.bounds(action_id(bid(2), BlockAction::ToggleCollapse)).unwrap();
+    t.cx.simulate_click(toggle.center(), Modifiers::none());
+    t.settle();
+    assert_eq!(shown(&t.frame(), bid(2)).hidden_rows, None);
+    assert!(offers(&t, bid(2)));
+
+    // A block that still runs is never collapsed by the model, whatever its size.
+    let thirty_rows = 30. * f32::from(t.metrics().line_height);
+    t.wheel(-thirty_rows);
+    assert!(!offers(&t, bid(3)));
+    assert_eq!(shown(&t.frame(), bid(3)).hidden_rows, None);
+    // A command answers for the output block under it.
+    t.view(|view, _, cx| view.scroll_to_bottom(cx));
+    let frame = t.frame();
+    let command = shown(&frame, bid(4)).header.clone().unwrap();
+    assert!(command.collapsed && command.actions.contains(&BlockAction::ToggleCollapse));
+    assert_eq!(command.rows.as_deref(), Some("30 rows"));
+}
+
+// --- the mouse (spec §5.7) -------------------------------------------------------------------------
+
+#[gpui::test]
+fn mouse_modes_reach_the_program_only_on_the_alt_screen(cx: &mut TestAppContext) {
+    let mut t = Fixture::open(cx, history(40));
+    let metrics = t.metrics();
+    let cell = |col: f32, row: f32| {
+        point(metrics.cell_width * (col + 0.5), metrics.line_height * (row + 0.5))
+    };
+    let none = Modifiers::none();
+    let mouse =
+        TerminalModes { mouse: MouseMode::AnyEvent, mouse_sgr: true, ..TerminalModes::default() };
+
+    // A program sets a mouse mode on the primary screen. The view cannot tell it which cell
+    // of its screen was clicked (the screen starts somewhere down a scrolled list), so it
+    // reports nothing: a click is the view's, and the wheel scrolls the list.
+    t.deliver(SessionMessage::Modes(mouse));
+    let sent = t.sent().len();
+    t.cx.simulate_mouse_down(cell(2., 3.), MouseButton::Left, none);
+    t.cx.simulate_mouse_up(cell(2., 3.), MouseButton::Left, none);
+    t.cx.simulate_mouse_move(cell(4., 4.), None::<MouseButton>, none);
+    t.settle();
+    let terminal = t.session.read_with(&t.cx, |view, cx| view.focus_handle(cx));
+    assert!(t.cx.update(|window, _| terminal.is_focused(window)), "the click focused the terminal");
+    t.wheel_at(cell(5., 5.), 100.);
+    assert!(!t.following(), "the wheel scrolled the list");
+    assert_eq!(t.input_since(sent), b"", "no mouse report with pane-relative cells");
+
+    // On the alt screen the program's screen is the pane: reports, in its cells.
+    let message = t.daemon.alt_screen(80, 24, &["less"], Some(cursor(0, 0)));
+    t.deliver(message);
+    let sent = t.sent().len();
+    t.cx.simulate_mouse_down(cell(2., 3.), MouseButton::Left, none);
+    t.cx.simulate_mouse_up(cell(2., 3.), MouseButton::Left, none);
+    t.settle();
+    assert_eq!(t.input_since(sent), b"\x1b[<0;3;4M\x1b[<0;3;4m");
+    let sent = t.sent().len();
+    t.wheel_at(cell(5., 5.), 3. * f32::from(metrics.line_height));
+    let report = t.input_since(sent);
+    assert!(report.starts_with(b"\x1b[<64;6;6M"), "{:?}", String::from_utf8_lossy(&report));
+
+    // Back on the primary screen, with the mode still set: nothing again.
+    let message = t.daemon.alt_screen_off();
+    t.deliver(message);
+    let sent = t.sent().len();
+    t.cx.simulate_mouse_down(cell(2., 3.), MouseButton::Left, none);
+    t.cx.simulate_mouse_up(cell(2., 3.), MouseButton::Left, none);
+    t.wheel_at(cell(5., 5.), 40.);
+    assert_eq!(t.input_since(sent), b"");
+    // The other modes are not withheld: a paste is still bracketed there.
+    t.deliver(SessionMessage::Modes(TerminalModes { bracketed_paste: true, ..mouse }));
+    let sent = t.sent().len();
+    t.view(|view, window, cx| view.paste("a\nb", window, cx));
+    assert_eq!(t.input_since(sent), b"\x1b[200~a\rb\x1b[201~");
+}
+
+// --- passthrough (spec §7.4 priority 2) -------------------------------------------------------------
+
+#[gpui::test]
+fn passthrough_hands_the_views_own_keys_to_the_terminal(cx: &mut TestAppContext) {
+    let mut t = Fixture::open(cx, history(40));
+    t.focus();
+    let terminal = t.session.read_with(&t.cx, |view, cx| view.focus_handle(cx));
+    assert!(!t.session.read_with(&t.cx, |view, _| view.passthrough()));
+
+    // Off: Shift+PageUp scrolls the view and F6 leaves the terminal; nothing is typed.
+    let sent = t.sent().len();
+    t.keys("shift-pageup");
+    assert!(!t.following());
+    t.keys("f6");
+    assert_ne!(t.cx.update(|window, cx| window.focused(cx)), Some(terminal.clone()));
+    assert_eq!(t.input_since(sent), b"");
+    t.keys("escape");
+    t.view(|view, _, cx| view.scroll_to_bottom(cx));
+    assert!(t.following());
+
+    // On: the same keys are the program's.
+    t.view(|view, _, cx| view.set_passthrough(true, cx));
+    assert!(t.session.read_with(&t.cx, |view, _| view.passthrough()));
+    let sent = t.sent().len();
+    t.keys("shift-pageup");
+    assert_eq!(t.input_since(sent), b"\x1b[5;2~");
+    assert!(t.following(), "the view did not scroll");
+    let sent = t.sent().len();
+    t.keys("f6");
+    assert_eq!(t.input_since(sent), b"\x1b[17~");
+    assert_eq!(t.cx.update(|window, cx| window.focused(cx)), Some(terminal), "the focus stayed");
+    let sent = t.sent().len();
+    t.keys("shift-home shift-end shift-pagedown");
+    assert_eq!(t.input_since(sent), b"\x1b[1;2H\x1b[1;2F\x1b[6;2~");
+
+    // Off again: the view's keys are back.
+    t.view(|view, _, cx| view.set_passthrough(false, cx));
+    let sent = t.sent().len();
+    t.keys("shift-pageup");
+    assert!(!t.following());
+    assert_eq!(t.input_since(sent), b"");
+}
+
+// --- typing outside the terminal, and while scrolled up (spec §7.2, §7.4) ----------------------------
+
+#[gpui::test]
+fn typing_on_a_block_header_goes_to_the_terminal(cx: &mut TestAppContext) {
+    let mut blocks: Vec<Block> = (1..=30).map(|n| Block::generated(n, 5)).collect();
+    blocks.insert(28, Block::command(100, "cargo test", &["ok"]));
+    let mut t = Fixture::open(cx, Daemon::with(blocks));
+    t.focus();
+    let terminal = t.session.read_with(&t.cx, |view, cx| view.focus_handle(cx));
+    let focused = |t: &mut Fixture| t.cx.update(|window, cx| window.focused(cx));
+
+    // On the header, Enter and Space are the chrome's keys: they activate, and a header
+    // activates nothing. Nothing is typed, and the focus stays.
+    t.keys("f6");
+    let header = focused(&mut t).expect("the header has the focus");
+    assert_ne!(header, terminal);
+    let sent = t.sent().len();
+    t.press("enter");
+    t.press("space");
+    assert_eq!(t.outbox.since(sent), []);
+    assert_eq!(focused(&mut t), Some(header));
+
+    // A letter is typing: the terminal gets the focus and the letter.
+    t.keys("l");
+    assert_eq!(t.input_since(sent), b"l");
+    assert_eq!(focused(&mut t), Some(terminal.clone()));
+    t.keys("s");
+    assert_eq!(t.input_since(sent), b"ls", "and the terminal goes on taking keys");
+
+    // So is a key without text, from an action button this time.
+    t.keys("f6 tab");
+    assert_ne!(focused(&mut t), Some(terminal.clone()));
+    let sent = t.sent().len();
+    t.keys("up");
+    assert_eq!(t.input_since(sent), b"\x1b[A");
+    assert_eq!(focused(&mut t), Some(terminal.clone()));
+    t.keys("f6");
+    let sent = t.sent().len();
+    t.keys("ctrl-c");
+    assert_eq!(t.input_since(sent), b"\x03");
+    assert_eq!(focused(&mut t), Some(terminal));
+}
+
+#[gpui::test]
+fn typing_while_scrolled_up_returns_to_the_newest_output(cx: &mut TestAppContext) {
+    let mut t = Fixture::open(cx, history(40));
+    t.focus();
+    t.wheel(250.);
+    assert!(!t.following() && t.frame().jump_to_bottom);
+
+    let sent = t.sent().len();
+    t.keys("a");
+    assert_eq!(t.input_since(sent), b"a");
+    assert!(t.following(), "the pane is where the echo will be");
+    assert!(!t.frame().jump_to_bottom);
+    assert_eq!(t.frame().blocks.last().map(|block| block.id), Some(bid(40)));
+
+    // Plain End is the shell's key (end of line): it is sent, and like all typing it
+    // returns to the bottom. Shift+End is the view's key for that, and sends nothing.
+    t.wheel(250.);
+    let sent = t.sent().len();
+    t.keys("end");
+    assert_eq!(t.input_since(sent), b"\x1b[F");
+    assert!(t.following());
+    t.wheel(250.);
+    let sent = t.sent().len();
+    t.keys("shift-end");
+    assert_eq!(t.input_since(sent), b"");
+    assert!(t.following());
+
+    // A paste is typing too. Reading while following needs no frame for a key.
+    t.wheel(250.);
+    t.view(|view, window, cx| view.paste("echo hi", window, cx));
+    assert!(t.following());
+    let draws = t.stats().draws;
+    t.keys("b");
+    assert_eq!(t.stats().draws, draws, "a key at the bottom draws nothing by itself");
+}
+
+// --- a transport that answers at once ---------------------------------------------------------------
+
+/// A transport that answers inside `send`: it plays the daemon in the same call and hands the
+/// answer straight to the view.
+struct Immediate {
+    daemon: Rc<RefCell<Daemon>>,
+    view: Rc<RefCell<Option<WeakEntity<SessionView>>>>,
+    cx: AsyncApp,
+    sent: Rc<RefCell<Vec<SessionRequest>>>,
+}
+
+impl SessionTransport for Immediate {
+    fn send(&mut self, request: SessionRequest) {
+        self.sent.borrow_mut().push(request.clone());
+        let answer = match &request {
+            // Input is echoed: the daemon appends a row to the last block.
+            SessionRequest::Input(bytes) => {
+                let mut daemon = self.daemon.borrow_mut();
+                let last = daemon.blocks.last().expect("a block").id();
+                let text = format!("typed {}", String::from_utf8_lossy(bytes));
+                Some(daemon.append(last, &[&text], None))
+            }
+            other => self.daemon.borrow().answer(other),
+        };
+        let view = self.view.borrow().clone();
+        if let (Some(message), Some(view)) = (answer, view) {
+            self.cx.update(|cx| view.update(cx, |view, cx| view.receive(message, cx)).ok());
+        }
+    }
+}
+
+#[gpui::test]
+fn a_transport_may_answer_from_inside_send(cx: &mut TestAppContext) {
+    let daemon = Rc::new(RefCell::new(Daemon::with(vec![
+        Block::command(1, "cargo test", &[]).with(|info| {
+            info.row_count = 6;
+            info.line_count = 6;
+        }),
+        Block::new(2, BlockKind::Prompt, &["$ "])
+            .with(|info| info.lifecycle = pb::BlockLifecycle::Active as i32),
+    ])));
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    let slot = Rc::new(RefCell::new(None));
+    let transport = Immediate {
+        daemon: Rc::clone(&daemon),
+        view: Rc::clone(&slot),
+        cx: cx.to_async(),
+        sent: Rc::clone(&sent),
+    };
+    let document = daemon.borrow().document;
+    let host = cx.add_window(move |window, cx| {
+        let session = cx.new(|cx| {
+            *slot.borrow_mut() = Some(cx.weak_entity());
+            SessionView::new(document, Box::new(transport), options(), window, cx)
+        });
+        Host { session: Some(session), pane: PANE, drag: Default::default() }
+    });
+    let mut cx = VisualTestContext::from_window(host.into(), cx);
+    cx.update(|window, cx| {
+        cx.bind_keys(default_key_bindings());
+        window.activate_window();
+    });
+    cx.run_until_parked();
+    let session = host.read_with(&cx, |host, _| host.session.clone()).unwrap().unwrap();
+
+    // Size, subscription, snapshot, rows: every answer came back inside the `send` that
+    // asked, and the view took each one.
+    let kinds: Vec<&str> = sent
+        .borrow()
+        .iter()
+        .map(|request| match request {
+            SessionRequest::Resize { .. } => "resize",
+            SessionRequest::Document(Request::Subscribe(_)) => "subscribe",
+            SessionRequest::Document(Request::SetWindow(_)) => "window",
+            SessionRequest::Document(Request::FetchRows(_)) => "rows",
+            SessionRequest::Input(_) => "input",
+            SessionRequest::Action { .. } => "action",
+        })
+        .collect();
+    assert_eq!(kinds[..2], ["resize", "subscribe"], "{kinds:?}");
+    assert!(kinds.contains(&"rows"), "{kinds:?}");
+    let frame = session.read_with(&cx, |view, _| view.last_frame().clone());
+    assert_eq!(frame.status, None);
+    assert_eq!(
+        rows_text(shown(&frame, bid(1))),
+        "b1 r0\nb1 r1\nb1 r2\nb1 r3\nb1 r4\nb1 r5",
+        "the rows were asked for and answered in the same call"
+    );
+
+    // A key: the input goes out, the echo comes back inside that `send`, and is on screen.
+    let focus = session.read_with(&cx, |view, cx| view.focus_handle(cx));
+    cx.update(|window, cx| window.focus(&focus, cx));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("x");
+    cx.run_until_parked();
+    assert_eq!(sent.borrow().last(), Some(&SessionRequest::Input(b"x".to_vec())));
+    let frame = session.read_with(&cx, |view, _| view.last_frame().clone());
+    assert_eq!(rows_text(shown(&frame, bid(2))), "$\ntyped x");
+
+    // A block action from a click, the same way.
+    let before = sent.borrow().len();
+    let button = cx
+        .debug_bounds(Box::leak(action_id(bid(1), BlockAction::Bookmark).into_boxed_str()))
+        .expect("the action is on screen");
+    cx.simulate_click(button.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(
+        sent.borrow()[before..],
+        [SessionRequest::Action { block: bid(1), action: BlockAction::Bookmark }]
+    );
+}
+
+// --- first height estimates are bounded and lose nothing --------------------------------------------
+
+#[gpui::test]
+fn headers_of_blocks_that_arrive_while_the_pane_is_hidden_are_not_lost(cx: &mut TestAppContext) {
+    // A document of at most eight blocks, behind a pane without area: nothing is drawn, so
+    // the blocks that wait for a first height estimate pile up.
+    let limits = ViewLimits { max_blocks: 8, ..limits() };
+    let options = SessionViewOptions { limits, ..options() };
+    let mut t = Fixture::open_with(cx, Daemon::new(), options, size(px(0.), px(0.)), Answers::All);
+
+    // Thirty commands come and go; each is remembered for an estimate.
+    for n in 1..=30 {
+        let message = t.daemon.open(Block::command(n, "true", &[]));
+        t.deliver(message);
+        let message = t.daemon.remove(bid(n));
+        t.deliver(message);
+    }
+    // Then three stay. They have no rows: without an estimate they have no height, and a
+    // block without height is never laid out.
+    for n in 101..=103 {
+        let message = t.daemon.open(Block::command(n, "make", &[]));
+        t.deliver(message);
+    }
+    assert_eq!(t.sent(), [], "a hidden pane asked for nothing");
+
+    t.resize(PANE);
+    let frame = t.frame();
+    let ids: Vec<_> = frame.blocks.iter().map(|block| block.id).collect();
+    assert_eq!(ids, [bid(101), bid(102), bid(103)]);
+    for n in 101..=103 {
+        assert!(t.bounds(header_id(bid(n))).is_some(), "the header of block {n}");
+    }
+}
+
+// --- what a view leaves behind (spec §4.5, §2.4 M-07) -----------------------------------------------
+
+#[gpui::test]
+fn dropping_the_view_cancels_its_timers_and_sends_nothing(cx: &mut TestAppContext) {
+    // A view with both timers armed: a row fetch that failed, and a blinking cursor.
+    let prompt = Block::prompt(1, "$ ").with(|info| {
+        info.lifecycle = pb::BlockLifecycle::Active as i32;
+        info.cursor = Some(cursor(2, 0));
+    });
+    let options = SessionViewOptions { cursor_blink: true, ..options() };
+    let daemon = Daemon::with(vec![Block::generated(2, 6), prompt]);
+    let mut t = Fixture::open_with(cx, daemon, options, PANE, Answers::HoldRows);
+    t.focus();
+    for failed in std::mem::take(&mut t.held) {
+        t.receive(SessionMessage::RowsFailed(failed));
+    }
+    t.settle();
+    assert!(t.stats().wakeups_armed >= 1, "a wake-up is armed");
+    let draws = t.stats().draws;
+    t.cx.executor().advance_clock(Duration::from_millis(500));
+    t.settle();
+    assert!(t.stats().draws > draws, "and the timers do draw while the view lives");
+
+    // The pane is closed: the window drops the view, and so does the test.
+    let Fixture { mut cx, host, session, outbox, .. } = t;
+    let sent = outbox.all().len();
+    let weak = session.downgrade();
+    drop(session);
+    host.update(&mut cx, |host, _, cx| {
+        host.session = None;
+        cx.notify();
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(weak.upgrade().is_none(), "nothing keeps the view alive: no timer, no task");
+
+    // A minute passes: no timer fires into the void, and nothing is sent for a view that
+    // is gone (dropping a view ends nothing and asks for nothing, spec §4.5).
+    for _ in 0..600 {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        assert_eq!(cx.update(|window, cx| window.simulate_next_frame(cx)), 0);
+    }
+    assert_eq!(outbox.all().len(), sent);
+}
+
+#[gpui::test]
+fn a_cursor_that_is_not_on_screen_does_not_blink(cx: &mut TestAppContext) {
+    // The block with the cursor is the last of a long history; the cursor is on its third
+    // row.
+    let mut daemon = history(40);
+    daemon.blocks.push(Block::new(41, BlockKind::Prompt, &["one", "two", "$ "]).with(|info| {
+        info.lifecycle = pb::BlockLifecycle::Active as i32;
+        info.cursor = Some(cursor(2, 2));
+    }));
+    let options = SessionViewOptions { cursor_blink: true, ..options() };
+    let mut t = Fixture::open_with(cx, daemon, options, PANE, Answers::All);
+    t.focus();
+    let blinks = |t: &mut Fixture| {
+        let before = t.stats();
+        assert_eq!(t.pass_time(2_000), 0);
+        let after = t.stats();
+        assert_eq!(after.self_requested_frames, before.self_requested_frames);
+        after.draws - before.draws
+    };
+    assert_eq!(blinks(&mut t), 4, "on screen and focused: it blinks");
+
+    // Scrolled up by a row and a half: rows of the block still show, the cursor's row is
+    // below the pane. Nothing blinks.
+    let line = f32::from(t.metrics().line_height);
+    t.wheel(1.5 * line);
+    assert!(t.frame().blocks.iter().any(|block| block.id == bid(41)), "the block shows");
+    assert_eq!(blinks(&mut t), 0, "a cursor below the pane, in a block that shows");
+    // Further up, the block is gone from the screen: the same.
+    t.wheel(4. * line);
+    assert!(t.frame().blocks.iter().all(|block| block.id != bid(41)));
+    assert_eq!(blinks(&mut t), 0, "a cursor in a block that does not show");
+    t.view(|view, _, cx| view.scroll_to_bottom(cx));
+    assert_eq!(blinks(&mut t), 4);
+
+    // The pane is hidden: nothing is on screen at all.
+    t.resize(size(px(0.), px(0.)));
+    assert_eq!(blinks(&mut t), 0, "a hidden pane");
+    t.resize(PANE);
+    assert_eq!(blinks(&mut t), 4, "and it is back with the pane");
+}

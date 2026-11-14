@@ -1,6 +1,9 @@
 //! Required test 10 (spec §2.4 M-07): how many frames are drawn while time passes and
 //! nothing arrives. A frame is counted by `SessionViewStats::draws`; animation frames are
-//! counted by `Window::simulate_next_frame` and must never be asked for.
+//! counted by `Window::simulate_next_frame` and must never be asked for; frames the view
+//! asks itself for (`SessionViewStats::self_requested_frames`: a size to confirm, a height to
+//! correct) must not occur while it is idle, so that a bounded burst of them cannot pass for
+//! rest.
 
 use console_domain::Timestamp;
 use console_protocol::pb;
@@ -15,6 +18,16 @@ use super::{Answers, Fixture, PANE, options, shown};
 /// Draws of the view so far.
 fn draws(t: &Fixture) -> u64 {
     t.stats().draws
+}
+
+/// Lets `ms` milliseconds pass while nothing arrives. Whatever the timers draw meanwhile, no
+/// animation frame is asked for, and the view asks itself for no frame.
+#[track_caller]
+fn idle(t: &mut Fixture, ms: u64) {
+    let before = t.stats().self_requested_frames;
+    assert_eq!(t.pass_time(ms), 0, "an animation frame was asked for");
+    let asked = t.stats().self_requested_frames - before;
+    assert_eq!(asked, 0, "the view asked itself for {asked} frames while idle");
 }
 
 /// A history that is longer than the pane, with finished commands in it.
@@ -36,7 +49,7 @@ fn a_quiet_session_draws_nothing(cx: &mut TestAppContext) {
     let before = t.stats();
 
     // Ten minutes: no frame, no animation frame, no request, no timer.
-    assert_eq!(t.pass_time(600_000), 0);
+    idle(&mut t, 600_000);
     let after = t.stats();
     assert_eq!(after.draws, before.draws);
     assert_eq!(after.requests_sent, before.requests_sent);
@@ -46,7 +59,7 @@ fn a_quiet_session_draws_nothing(cx: &mut TestAppContext) {
     t.wheel(150.);
     assert!(t.frame().jump_to_bottom);
     let before = draws(&t);
-    assert_eq!(t.pass_time(60_000), 0);
+    idle(&mut t, 60_000);
     assert_eq!(draws(&t), before);
 
     // Control: the harness does see a frame when there is a reason for one.
@@ -68,7 +81,7 @@ fn a_running_header_ticks_once_per_second_only_while_it_is_on_screen(cx: &mut Te
     // (c) The pane follows the end: the running command is far above it. Nothing ticks.
     assert!(t.bounds(header_id(bid(1))).is_none());
     let before = draws(&t);
-    assert_eq!(t.pass_time(5_000), 0);
+    idle(&mut t, 5_000);
     assert_eq!(draws(&t), before, "a running block that is not on screen draws nothing");
 
     // (b) Scrolled to the top: the header is on screen and is drawn again when each second
@@ -78,7 +91,7 @@ fn a_running_header_ticks_once_per_second_only_while_it_is_on_screen(cx: &mut Te
     let shown_at = shown(&t.frame(), bid(1)).header.clone().unwrap().duration.clone();
     assert_eq!(shown_at.as_deref(), Some("5 s"), "five seconds have passed");
     let before = draws(&t);
-    assert_eq!(t.pass_time(10_000), 0, "a tick is a timer, never an animation frame");
+    idle(&mut t, 10_000);
     assert_eq!(draws(&t) - before, 10, "one frame per second of running time");
     let header = shown(&t.frame(), bid(1)).header.clone().unwrap();
     assert_eq!(header.duration.as_deref(), Some("15 s"), "the running time is content");
@@ -89,7 +102,7 @@ fn a_running_header_ticks_once_per_second_only_while_it_is_on_screen(cx: &mut Te
     assert!(t.bounds(header_id(bid(1))).is_none());
     assert_eq!(t.frame().blocks[0].id, bid(1), "its rows still show");
     let before = draws(&t);
-    assert_eq!(t.pass_time(5_000), 0);
+    idle(&mut t, 5_000);
     assert_eq!(draws(&t), before, "a header that is scrolled away has no timer");
 
     // The command ends while its header is on screen: the ticking stops.
@@ -98,7 +111,7 @@ fn a_running_header_ticks_once_per_second_only_while_it_is_on_screen(cx: &mut Te
     let message = t.daemon.finish(bid(1), 0, 21);
     t.deliver(message);
     let before = draws(&t);
-    assert_eq!(t.pass_time(5_000), 0);
+    idle(&mut t, 5_000);
     assert_eq!(draws(&t), before);
 }
 
@@ -121,15 +134,15 @@ fn a_failed_fetch_is_retried_by_one_wakeup(cx: &mut TestAppContext) {
     // Nothing happens until the wait is over; then exactly one frame, which asks again.
     let wait = u64::try_from(FETCH_RETRY_BASE.as_millis()).unwrap();
     let before = draws(&t);
-    assert_eq!(t.pass_time(wait - 100), 0);
+    idle(&mut t, wait - 100);
     assert_eq!(draws(&t), before, "no frame before the wake-up");
-    assert_eq!(t.pass_time(100), 0);
+    idle(&mut t, 100);
     assert_eq!(draws(&t), before + 1, "one frame at the wake-up");
     assert_eq!(t.held, [failed], "the same rows are asked for again");
 
     // That request is in flight: the view waits for the transport, without a timer.
     let before = t.stats();
-    assert_eq!(t.pass_time(60_000), 0);
+    idle(&mut t, 60_000);
     assert_eq!(t.stats().draws, before.draws);
     assert_eq!(t.stats().wakeups_armed, before.wakeups_armed);
 
@@ -137,7 +150,7 @@ fn a_failed_fetch_is_retried_by_one_wakeup(cx: &mut TestAppContext) {
     t.release_rows();
     assert_eq!(shown(&t.frame(), bid(1)).rows.as_ref().unwrap().missing, 0);
     let before = draws(&t);
-    assert_eq!(t.pass_time(60_000), 0);
+    idle(&mut t, 60_000);
     assert_eq!(draws(&t), before);
     let fetches = t
         .sent()
@@ -166,7 +179,7 @@ fn the_cursor_blinks_only_while_the_terminal_has_the_focus(cx: &mut TestAppConte
 
     // Without the focus: a hollow block that stands still.
     let before = draws(&t);
-    assert_eq!(t.pass_time(5_000), 0);
+    idle(&mut t, 5_000);
     assert_eq!(draws(&t), before, "an unfocused cursor draws nothing");
     assert!(cursor_of(&t).visible);
 
@@ -176,7 +189,7 @@ fn the_cursor_blinks_only_while_the_terminal_has_the_focus(cx: &mut TestAppConte
     let before = draws(&t);
     let mut phases = Vec::new();
     for _ in 0..6 {
-        assert_eq!(t.pass_time(500), 0);
+        idle(&mut t, 500);
         phases.push(cursor_of(&t).visible);
     }
     assert_eq!(draws(&t) - before, 6, "one frame per blink phase");
@@ -186,7 +199,7 @@ fn the_cursor_blinks_only_while_the_terminal_has_the_focus(cx: &mut TestAppConte
     t.cx.deactivate_window();
     t.settle();
     let before = draws(&t);
-    assert_eq!(t.pass_time(5_000), 0);
+    idle(&mut t, 5_000);
     assert_eq!(draws(&t), before);
     assert!(cursor_of(&t).visible);
 }
@@ -197,7 +210,7 @@ fn a_cursor_that_is_set_not_to_blink_draws_nothing(cx: &mut TestAppContext) {
     let mut t = Fixture::open(cx, with_cursor());
     t.focus();
     let before = draws(&t);
-    assert_eq!(t.pass_time(10_000), 0);
+    idle(&mut t, 10_000);
     assert_eq!(draws(&t), before);
 }
 
@@ -209,7 +222,7 @@ fn reduced_motion_stops_the_blink(cx: &mut TestAppContext) {
     t.cx.update(|_, cx| cx.set_reduce_motion(true));
     t.focus();
     let before = draws(&t);
-    assert_eq!(t.pass_time(5_000), 0);
+    idle(&mut t, 5_000);
     assert_eq!(draws(&t), before, "no motion, no frames");
     let cursor = shown(&t.frame(), bid(2)).rows.clone().unwrap().snapshot.cursor.unwrap();
     assert!(cursor.visible, "the cursor stands, in its \"on\" phase");
@@ -220,7 +233,7 @@ fn reduced_motion_stops_the_blink(cx: &mut TestAppContext) {
     let message = t.daemon.append(bid(2), &[], Some(cursor_at_end()));
     t.deliver(message);
     let before = draws(&t);
-    assert_eq!(t.pass_time(2_000), 0);
+    idle(&mut t, 2_000);
     assert_eq!(draws(&t) - before, 4);
 }
 

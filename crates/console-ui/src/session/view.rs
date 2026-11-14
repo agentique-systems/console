@@ -2,19 +2,20 @@
 //! user do to it. What a frame draws is built in `frame.rs`.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use console_domain::{BlockId, DocumentId, ExecEnv};
+use console_input::{MouseMode, TerminalModes};
 use console_protocol::pb;
 use console_render::LayoutKey;
-use console_render::document::{DeltaOutcome, DocumentView};
+use console_render::document::{BlockView, DeltaOutcome, DocumentView};
 use gpui::{
-    App, Context, Div, ElementId, EntityId, FocusHandle, Focusable, Font, IntoElement, KeyBinding,
-    Pixels, Render, Role, ScrollEvent, Stateful, Subscription, Task, Window, actions, div,
-    prelude::*,
+    App, Context, Div, ElementId, EntityId, FocusHandle, Focusable, Font, InputHandler,
+    IntoElement, KeyBinding, KeyDownEvent, Pixels, Render, Role, ScrollEvent, Stateful,
+    Subscription, Task, Window, actions, div, prelude::*,
 };
 
 use super::cache::{BlockCache, GridSlot};
@@ -26,7 +27,8 @@ use super::options::{SessionViewOptions, SessionViewStats};
 use super::transport::{SessionMessage, SessionRequest, SessionTransport};
 use crate::blocks::{BlockAction, BlockTheme};
 use crate::input::{
-    InputRequest, KEY_CONTEXT as TERMINAL_CONTEXT, PasteRisk, TerminalInput, TerminalInputHandler,
+    InputRequest, KEY_CONTEXT as TERMINAL_CONTEXT, PASSTHROUGH_CONTEXT, PasteRisk, TerminalInput,
+    TerminalInputHandler,
 };
 use crate::terminal::{CellMetrics, GridCache, TerminalTheme, default_terminal_font};
 
@@ -66,18 +68,24 @@ pub const ALT_SCREEN_CONTEXT: &str = "alt_screen";
 ///
 /// | Keys | Where | Action |
 /// |---|---|---|
-/// | Shift+PageUp, Shift+PageDown, Shift+Home, Shift+End | anywhere in the view, not on the alt screen | scroll a page, to the top, to the bottom |
-/// | F6 | anywhere in the view, not on the alt screen | focus the first block header |
+/// | Shift+PageUp, Shift+PageDown, Shift+Home, Shift+End | anywhere in the view; not on the alt screen, not with passthrough | scroll a page, to the top, to the bottom |
+/// | F6 | anywhere in the view; not on the alt screen, not with passthrough | focus the first block header |
 /// | PageUp, PageDown, Home, End | focus on a header, an action or a control | scroll |
 /// | Tab, Shift+Tab | focus on a header, an action or a control | next, previous stop |
 /// | Escape | focus on a header, an action or a control | focus the terminal |
 ///
 /// With the focus in the terminal, plain PageUp, PageDown, Home, End, Tab and Escape are
-/// the session's: shells and full-screen programs use every one of them. On the alt screen
-/// nothing is bound.
+/// the session's: shells and full-screen programs use every one of them. **Plain End is the
+/// shell's key** (end of line); Shift+End is the key that returns to the newest output,
+/// which is where spec §7.2's "pressing End" lands in a terminal. Typing does the same: input
+/// that is sent while the pane is scrolled up jumps to the bottom.
+///
+/// On the alt screen, and while passthrough is on
+/// ([`SessionView::set_passthrough`], spec §7.4 priority 2), the first two rows are not
+/// active: those keys reach the terminal's encoder.
 #[must_use]
 pub fn default_key_bindings() -> Vec<KeyBinding> {
-    let scrolling = format!("{KEY_CONTEXT} && !{ALT_SCREEN_CONTEXT}");
+    let scrolling = format!("{KEY_CONTEXT} && !{ALT_SCREEN_CONTEXT} && !{PASSTHROUGH_CONTEXT}");
     let chrome = format!("{KEY_CONTEXT} && !{TERMINAL_CONTEXT}");
     let (scrolling, chrome) = (Some(scrolling.as_str()), Some(chrome.as_str()));
     vec![
@@ -110,7 +118,16 @@ pub struct PendingPaste {
 /// may be in the middle of an update, so they never touch the view itself.
 pub(super) struct Shared {
     transport: RefCell<Box<dyn SessionTransport>>,
+    /// Requests the transport has not been handed yet, in order.
+    outgoing: RefCell<VecDeque<SessionRequest>>,
+    /// A task that hands `outgoing` to the transport is scheduled or running.
+    flushing: Cell<bool>,
     pending_paste: RefCell<Option<PendingPaste>>,
+    /// Input was sent since the last frame (spec §7.2: typing returns to the newest output).
+    pub(super) typed: Cell<bool>,
+    /// The last frame showed the newest output, or the alt screen: input changes nothing
+    /// about where the pane is.
+    pub(super) at_rest: Cell<bool>,
     sent: Cell<u64>,
     resizes: Cell<u64>,
     input_bytes: Cell<u64>,
@@ -118,8 +135,16 @@ pub(super) struct Shared {
 }
 
 impl Shared {
-    /// Hands one request to the transport.
-    pub(super) fn send(&self, request: SessionRequest) {
+    /// Queues one request for the transport.
+    ///
+    /// The transport is **not** called here. The view sends while it is being updated and
+    /// while a frame is being drawn, and a transport that answered at once (a test double, an
+    /// in-process daemon) would then call [`SessionView::receive`] on a view that is in the
+    /// middle of an update, which GPUI answers with a panic. So requests are queued, in
+    /// order, and handed over by a task on the UI thread: it runs when the current update has
+    /// returned, before the next event is handled. Inside `send` the view is at rest, and
+    /// `receive` may be called.
+    pub(super) fn send(self: &Rc<Self>, request: SessionRequest, cx: &App) {
         self.sent.set(self.sent.get() + 1);
         match &request {
             SessionRequest::Resize { .. } => self.resizes.set(self.resizes.get() + 1),
@@ -128,16 +153,40 @@ impl Shared {
             }
             SessionRequest::Document(_) | SessionRequest::Action { .. } => {}
         }
-        self.transport.borrow_mut().send(request);
+        self.outgoing.borrow_mut().push_back(request);
+        if !self.flushing.replace(true) {
+            let shared = Rc::clone(self);
+            cx.spawn(async move |_| shared.flush()).detach();
+        }
+    }
+
+    /// Hands every queued request to the transport, in order. A request that is queued
+    /// while the transport runs (it called `receive`, and the view answered) is handed over
+    /// by the same loop, after the one in hand: the transport is never entered twice.
+    fn flush(&self) {
+        loop {
+            // The queue is not borrowed while the transport runs.
+            let next = self.outgoing.borrow_mut().pop_front();
+            let Some(request) = next else { break };
+            self.transport.borrow_mut().send(request);
+        }
+        self.flushing.set(false);
     }
 
     /// Takes a request of the input element. Returns true when the view has to be drawn
     /// again.
-    fn on_input(&self, request: InputRequest) -> bool {
+    fn on_input(self: &Rc<Self>, request: InputRequest, cx: &App) -> bool {
         match request {
             InputRequest::Send(bytes) => {
-                self.send(SessionRequest::Input(bytes));
-                false
+                self.send(SessionRequest::Input(bytes), cx);
+                // A pane that is scrolled up returns to the newest output with its next
+                // frame. A pane that is there already has nothing to do: the flag is not
+                // set, so that it cannot undo a scroll that comes later.
+                let scrolled_up = !self.at_rest.get();
+                if scrolled_up {
+                    self.typed.set(true);
+                }
+                scrolled_up
             }
             InputRequest::ConfirmPaste { text, reason } => {
                 *self.pending_paste.borrow_mut() = Some(PendingPaste { text, reason });
@@ -236,8 +285,26 @@ pub struct SessionView {
     pub(super) root_focus: FocusHandle,
     /// The keyboard focus was inside the view when the last frame was built.
     pub(super) focus_within: bool,
+    /// The session's terminal modes as the daemon reported them.
+    modes: TerminalModes,
+    /// The modes the input element was last given; see [`Self::sync_modes`].
+    applied_modes: Option<TerminalModes>,
     pub(super) stats: SessionViewStats,
     _subscriptions: [Subscription; 4],
+}
+
+/// Whether `action` on a block goes to the transport (spec §4.6). `block` is the block as
+/// the model has it now, `None` when it is gone.
+///
+/// Collapsing is the view's own. A command whose text the model had to cut is not the
+/// command that ran: it is not copied and not rerun, also when a click was under way while
+/// the header still offered it. An action for a block that is gone is dropped.
+pub(super) fn forwards(action: BlockAction, block: Option<&BlockView>) -> bool {
+    match (action, block) {
+        (BlockAction::ToggleCollapse, _) | (_, None) => false,
+        (BlockAction::CopyCommand | BlockAction::Rerun, Some(block)) => !block.truncated.command,
+        (BlockAction::CopyOutput | BlockAction::Bookmark | BlockAction::Export, Some(_)) => true,
+    }
 }
 
 impl SessionView {
@@ -252,7 +319,11 @@ impl SessionView {
     ) -> Self {
         let shared = Rc::new(Shared {
             transport: RefCell::new(transport),
+            outgoing: RefCell::new(VecDeque::new()),
+            flushing: Cell::new(false),
             pending_paste: RefCell::new(None),
+            typed: Cell::new(false),
+            at_rest: Cell::new(true),
             sent: Cell::new(0),
             resizes: Cell::new(0),
             input_bytes: Cell::new(0),
@@ -262,7 +333,7 @@ impl SessionView {
         let mut input = TerminalInput::new(cx, {
             let shared = Rc::clone(&shared);
             move |request, _window, cx| {
-                if shared.on_input(request) {
+                if shared.on_input(request, cx) {
                     cx.notify(entity);
                 }
             }
@@ -331,6 +402,8 @@ impl SessionView {
             blink_on: true,
             root_focus: cx.focus_handle(),
             focus_within: false,
+            modes: TerminalModes::default(),
+            applied_modes: None,
             stats: SessionViewStats::default(),
             _subscriptions: subscriptions,
         }
@@ -365,13 +438,56 @@ impl SessionView {
                 }
             }
             SessionMessage::RowsFailed(request) => self.doc.fetch_failed(now, &request),
-            SessionMessage::Modes(modes) => self.input.set_modes(modes),
+            SessionMessage::Modes(modes) => self.modes = modes,
             SessionMessage::ConnectionReset => {
                 self.doc.connection_reset();
                 self.snapshot_blocks.clear();
             }
         }
+        self.sync_modes();
         cx.notify();
+    }
+
+    /// Gives the input element the modes it encodes with (spec §5.7).
+    ///
+    /// **Outside the alt screen the mouse mode is withheld.** The input element reports
+    /// mouse cells relative to the pane, which is right on the alt screen, where the
+    /// program's screen is the pane. In the block list the program's screen starts under a
+    /// header, somewhere down a scrolled list: a click would be reported in a cell the
+    /// program did not draw. Wrong coordinates are worse than none, so until the input
+    /// element can be told where the screen is, the wheel scrolls the list there and clicks
+    /// are the view's.
+    fn sync_modes(&mut self) {
+        let effective = if self.doc.alt_screen().is_some() {
+            self.modes
+        } else {
+            TerminalModes { mouse: MouseMode::Off, ..self.modes }
+        };
+        if self.applied_modes != Some(effective) {
+            self.applied_modes = Some(effective);
+            self.input.set_modes(effective);
+        }
+    }
+
+    /// Remembers blocks that need a first height estimate (see `frame.rs`, `premeasure`).
+    ///
+    /// The list holds at most [`ViewLimits::max_blocks`](console_render::ViewLimits) ids and
+    /// loses none that matters: when it is full, ids of blocks that are gone and repeated
+    /// ids are taken out, and what is left is a subset of the blocks of the document, of
+    /// which there are no more than the limit.
+    fn queue_premeasure(&mut self, blocks: impl IntoIterator<Item = BlockId>) {
+        let limit = self.doc.limits().max_blocks;
+        for block in blocks {
+            if self.premeasure.len() >= limit {
+                self.premeasure.retain(|queued| self.doc.block(*queued).is_some());
+                self.premeasure.sort_unstable();
+                self.premeasure.dedup();
+            }
+            if self.premeasure.len() < limit {
+                self.premeasure.push(block);
+            }
+            // Otherwise every block of the document is queued, this one included.
+        }
     }
 
     fn receive_subscribed(&mut self, response: &pb::DocumentSubscribeResponse) {
@@ -383,6 +499,8 @@ impl SessionView {
             }
             // A block without rows has no height until it has chrome, and a block without
             // height is never laid out: remember it, so that its header gets an estimate.
+            // A snapshot of more blocks than the limit is refused whole by the model, so
+            // nothing of a snapshot that is installed is cut off here.
             let room = self.doc.limits().max_blocks.saturating_sub(self.snapshot_blocks.len());
             self.snapshot_blocks.extend(
                 response
@@ -395,9 +513,8 @@ impl SessionView {
         }
         match self.doc.apply_subscribe(response) {
             Ok(()) if response.snapshot && !response.more => {
-                let room = self.doc.limits().max_blocks.saturating_sub(self.premeasure.len());
-                self.premeasure.extend(self.snapshot_blocks.drain(..).take(room));
-                self.snapshot_blocks.clear();
+                let blocks = std::mem::take(&mut self.snapshot_blocks);
+                self.queue_premeasure(blocks);
             }
             Ok(()) => {}
             Err(error) => {
@@ -416,19 +533,17 @@ impl SessionView {
                 // Blocks that were opened or changed get their first height estimate before
                 // the next frame, so that a new header does not push the newest output out
                 // of a pane that follows it.
-                let room = self.doc.limits().max_blocks.saturating_sub(self.premeasure.len());
-                self.premeasure.extend(
-                    delta
-                        .ops
-                        .iter()
-                        .filter_map(|op| match &op.op {
-                            Some(Op::BlockOpened(opened)) => opened.block.as_ref(),
-                            Some(Op::BlockChanged(info)) => Some(info),
-                            _ => None,
-                        })
-                        .filter_map(|info| BlockId::from_bytes(&info.block_id).ok())
-                        .take(room),
-                );
+                let blocks: Vec<BlockId> = delta
+                    .ops
+                    .iter()
+                    .filter_map(|op| match &op.op {
+                        Some(Op::BlockOpened(opened)) => opened.block.as_ref(),
+                        Some(Op::BlockChanged(info)) => Some(info),
+                        _ => None,
+                    })
+                    .filter_map(|info| BlockId::from_bytes(&info.block_id).ok())
+                    .collect();
+                self.queue_premeasure(blocks);
             }
             Ok(DeltaOutcome::Duplicate | DeltaOutcome::Gap { .. }) => {}
             Err(error) => tracing::debug!(%error, "a delta was refused"),
@@ -474,6 +589,24 @@ impl SessionView {
     #[must_use]
     pub fn is_following(&self) -> bool {
         self.doc.viewport().follow_output
+    }
+
+    /// Turns passthrough on or off for this pane (spec §7.4 priority 2). While it is on, the
+    /// view's own bindings for keys a program may want (Shift+PageUp, Shift+PageDown,
+    /// Shift+Home, Shift+End, F6) are not active: those keys go to the terminal's encoder.
+    /// The key contexts carry [`PASSTHROUGH_CONTEXT`](crate::input::PASSTHROUGH_CONTEXT), so
+    /// the application's own bindings can be written to yield in the same way.
+    pub fn set_passthrough(&mut self, passthrough: bool, cx: &mut Context<Self>) {
+        if self.input.passthrough() != passthrough {
+            self.input.set_passthrough(passthrough);
+            cx.notify();
+        }
+    }
+
+    /// Whether passthrough is on.
+    #[must_use]
+    pub fn passthrough(&self) -> bool {
+        self.input.passthrough()
     }
 
     // ---- paste -----------------------------------------------------------------------------
@@ -594,12 +727,43 @@ impl SessionView {
                 }
                 cx.notify();
             }
-            // A command that was cut is not the command that ran (the header does not offer
-            // these; a click that was under way is dropped here).
-            BlockAction::CopyCommand | BlockAction::Rerun
-                if self.doc.block(block).is_none_or(|view| view.truncated.command) => {}
-            action => self.shared.send(SessionRequest::Action { block, action }),
+            action if forwards(action, self.doc.block(block)) => {
+                self.shared.send(SessionRequest::Action { block, action }, cx);
+            }
+            // Not offered for this block as it is now; a click that was under way.
+            _ => {}
         }
+    }
+
+    /// A key that nothing in the view took, while the focus is on a block header, an action
+    /// or a control: the user is typing, and typing belongs to the terminal (spec §7.4). The
+    /// terminal gets the focus and the key.
+    ///
+    /// Enter and Space are not typing there: they activate the focused control.
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let terminal = self.input.focus_handle();
+        let keystroke = &event.keystroke;
+        let activates =
+            matches!(keystroke.key.as_str(), "enter" | "space") && !keystroke.modifiers.modified();
+        if terminal.is_focused(window) || activates || keystroke.key.is_empty() {
+            return;
+        }
+        window.focus(&terminal, cx);
+        cx.stop_propagation();
+        // The key is dispatched again when this dispatch is over, now to the terminal. (Not
+        // from inside an update of this view: the dispatch calls this listener again.)
+        let keystroke = keystroke.clone().with_simulated_ime();
+        let mut text_input = self.input.input_handler();
+        window.defer(cx, move |window, cx| {
+            if window.dispatch_keystroke(keystroke.clone(), cx) {
+                return;
+            }
+            // A key that types: the terminal left it to the text path, and the platform's
+            // text input is attached to the terminal only with the next frame.
+            if let Some(text) = &keystroke.key_char {
+                text_input.replace_text_in_range(None, text, window, cx);
+            }
+        });
     }
 }
 
@@ -612,14 +776,16 @@ impl Focusable for SessionView {
 
 /// The container of a session view (spec §7.5): a group named [`LIST_LABEL`] that carries the
 /// view's key context. Headers, actions and controls inside it are the tab stops.
-fn root_container(document: DocumentId, alt_screen: bool) -> Stateful<Div> {
+fn root_container(document: DocumentId, alt_screen: bool, passthrough: bool) -> Stateful<Div> {
     let id = root_id(document);
     let selector = id.clone();
-    let key_context = if alt_screen {
-        format!("{KEY_CONTEXT} {ALT_SCREEN_CONTEXT}")
-    } else {
-        KEY_CONTEXT.to_owned()
-    };
+    let mut key_context = KEY_CONTEXT.to_owned();
+    for (on, name) in [(alt_screen, ALT_SCREEN_CONTEXT), (passthrough, PASSTHROUGH_CONTEXT)] {
+        if on {
+            key_context.push(' ');
+            key_context.push_str(name);
+        }
+    }
     div()
         .id(ElementId::Name(id.clone().into()))
         .accessibility_id(id)
@@ -631,8 +797,10 @@ fn root_container(document: DocumentId, alt_screen: bool) -> Stateful<Div> {
 
 impl Render for SessionView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        root_container(self.document, self.doc.alt_screen().is_some())
+        let alt_screen = self.doc.alt_screen().is_some();
+        root_container(self.document, alt_screen, self.input.passthrough())
             .track_focus(&self.root_focus)
+            .on_key_down(cx.listener(Self::on_key_down))
             .on_action(cx.listener(|view, _: &ScrollPageUp, _, cx| view.scroll_pages(-1, cx)))
             .on_action(cx.listener(|view, _: &ScrollPageDown, _, cx| view.scroll_pages(1, cx)))
             .on_action(cx.listener(|view, _: &ScrollToTop, _, cx| view.scroll_to_top(cx)))
@@ -671,7 +839,7 @@ mod tests {
     #[test]
     fn the_view_is_a_group_named_as_the_list_of_blocks() {
         let document = DocumentId::new();
-        let root = root_container(document, false);
+        let root = root_container(document, false, false);
         let id = Element::id(&root).expect("the container has an id");
         let mut node = Node::new(root.a11y_role().expect("the container has a role"));
         root.write_a11y_info(&mut node);
@@ -692,6 +860,62 @@ mod tests {
         for binding in &bindings {
             let predicate = binding.predicate().expect("no binding is global");
             assert!(predicate.to_string().contains(KEY_CONTEXT), "{predicate}");
+        }
+    }
+
+    /// A block as the model holds it, with a command of which nothing was cut.
+    fn block() -> BlockView {
+        use console_domain::{BlockKind, BlockLifecycle, CommandMeta, Timestamp, Trust};
+        use console_render::document::Truncated;
+
+        BlockView {
+            id: BlockId::new(),
+            parent: None,
+            kind: Some(BlockKind::Command),
+            kind_id: std::borrow::Cow::Borrowed(BlockKind::Command.id()),
+            schema_version: 1,
+            trust: Trust::Verified,
+            lifecycle: BlockLifecycle::Finished,
+            created_at: Timestamp(0),
+            updated_at: Timestamp(0),
+            revision: 1,
+            line_count: 1,
+            row_count: 1,
+            command: Some(Box::new(CommandMeta {
+                command: Some("make".to_owned()),
+                ..CommandMeta::default()
+            })),
+            cursor: None,
+            truncated: Truncated::default(),
+            unreadable: false,
+        }
+    }
+
+    #[test]
+    fn actions_on_a_cut_command_are_dropped_when_they_arrive() {
+        let whole = block();
+        for action in BlockAction::ALL {
+            let expected = action != BlockAction::ToggleCollapse;
+            assert_eq!(forwards(action, Some(&whole)), expected, "{action:?}");
+        }
+
+        // The model had to cut the command text: what is left is not the command that ran.
+        let mut cut = block();
+        cut.truncated.command = true;
+        assert!(!forwards(BlockAction::CopyCommand, Some(&cut)));
+        assert!(!forwards(BlockAction::Rerun, Some(&cut)));
+        // What does not need the command text still goes out.
+        for action in [BlockAction::CopyOutput, BlockAction::Bookmark, BlockAction::Export] {
+            assert!(forwards(action, Some(&cut)), "{action:?}");
+        }
+        // A working directory that was dropped takes nothing away.
+        let mut no_cwd = block();
+        no_cwd.truncated.cwd = true;
+        assert!(forwards(BlockAction::Rerun, Some(&no_cwd)));
+
+        // A block that is gone gets no action at all.
+        for action in BlockAction::ALL {
+            assert!(!forwards(action, None), "{action:?}");
         }
     }
 }

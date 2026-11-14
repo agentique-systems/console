@@ -68,7 +68,11 @@ pub struct SessionViewStats {
     /// Draws of the view, including those of a hidden pane or of a size that has not
     /// settled, which build no frame.
     pub draws: u64,
-    /// Requests handed to the transport, of every kind.
+    /// Draws that asked for one more frame by themselves: to confirm a size, to correct a
+    /// height, to go on with first height estimates. Zero while the view is idle (spec §2.4
+    /// M-07): a view at rest asks for nothing.
+    pub self_requested_frames: u64,
+    /// Requests queued for the transport, of every kind.
     pub requests_sent: u64,
     /// The [`Resize`](super::SessionRequest::Resize) requests among them.
     pub resizes_sent: u64,
@@ -104,10 +108,23 @@ pub struct SessionViewStats {
     pub contents_built: u64,
     /// Frames of a header or error block that reused its content (closed blocks only).
     pub contents_reused: u64,
-    /// Bytes the view's own caches hold: grid snapshots and block contents of the blocks in
-    /// the last frame's plan. The document model reports its own memory
-    /// (`DocumentView::memory`).
+    /// Bytes the view's own caches hold after the last frame: the rows of the grid snapshots
+    /// (text and style runs) of the blocks in the plan and of the alt screen, plus the text
+    /// of the header and error contents kept for those blocks. Not counted: the shaped
+    /// glyphs of the grid painter's caches (bounded by the rows on screen), and the document
+    /// model, which reports its own memory (`DocumentView::memory`).
     pub cache_bytes: usize,
     /// Timers armed for the document model's `next_wakeup`.
     pub wakeups_armed: u64,
+}
+
+impl SessionViewStats {
+    /// Counts one header or error content of a frame: kept from an earlier frame, or derived.
+    pub(super) fn count_content(&mut self, kept: bool) {
+        if kept {
+            self.contents_reused += 1;
+        } else {
+            self.contents_built += 1;
+        }
+    }
 }
