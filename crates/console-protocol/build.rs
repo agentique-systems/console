@@ -5,7 +5,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // prost-build does not emit this itself when given a descriptor set.
     println!("cargo:rerun-if-changed=proto");
     // File names are relative to the include path and use forward slashes on every OS.
-    let descriptors = protox::compile(["console/v1/ipc.proto"], ["proto"])?;
+    let descriptors =
+        protox::compile(["console/v1/ipc.proto", "console/v1/session.proto"], ["proto"])?;
     prost_build::Config::new().compile_fds(descriptors)?;
     Ok(())
 }
