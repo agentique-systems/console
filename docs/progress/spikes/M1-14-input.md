@@ -168,8 +168,8 @@ An event that sends allocates once: the `Vec` handed to the owner in `InputReque
 unnecessary). No allocation for mouse motion inside a cell or for an event that sends
 nothing. The element adds one hitbox, one input handler, and four mouse listeners per frame,
 and paints nothing. Key latency is spec metric M-02 (keypress to photon); this package can
-only measure its own share. The figure in the report (about 2 µs per key press) is
-`InputState` alone, in a dev build on a busy machine: it excludes the `Vec` for the owner,
+only measure its own share. The figure in the report (0.5 to 2.4 µs per key press over two
+runs) is `InputState` alone, in a dev build on a shared machine: it excludes the `Vec` for the owner,
 GPUI's event dispatch, the IPC, and the frame. It is not an M-02 result.
 
 ## 7. Manual checklist (human, real keyboard; not run by any agent)
