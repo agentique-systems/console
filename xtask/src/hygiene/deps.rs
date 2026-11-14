@@ -61,6 +61,13 @@ pub(crate) const RULES: &[DepRule] = &[
         why: "daemon-side crates never depend on GPUI",
     },
     DepRule {
+        // Pure crates: models and encoders that are tested without a window, a daemon, or a
+        // runtime. `console-ui` may depend on `console-input` and `console-render`.
+        subjects: &["console-blocks", "console-input", "console-render"],
+        forbidden: &[GPUI, Forbid::Crate("tokio")],
+        why: "pure crates have no GPUI and no I/O runtime",
+    },
+    DepRule {
         subjects: &["console-ui", "console-render", "console"],
         forbidden: &[
             Forbid::Crate("console-pty"),
@@ -316,6 +323,9 @@ mod tests {
         "console-ui",
         "console",
         "consoled",
+        "console-blocks",
+        "console-input",
+        "console-render",
     ];
 
     /// The intended shape of the workspace (spec §12).
@@ -331,11 +341,31 @@ mod tests {
             ("console-client", &["console-domain", "console-protocol", "console-platform"]),
             (
                 "consoled",
-                &["console-platform", "console-pty", "console-terminal", "console-store", "tokio"],
+                &[
+                    "console-platform",
+                    "console-pty",
+                    "console-terminal",
+                    "console-store",
+                    "console-blocks",
+                    "tokio",
+                ],
             ),
-            ("console-ui", &["console-protocol", "console-client", "gpui", "gpui_platform"]),
+            (
+                "console-ui",
+                &[
+                    "console-protocol",
+                    "console-client",
+                    "console-input",
+                    "console-render",
+                    "gpui",
+                    "gpui_platform",
+                ],
+            ),
             ("gpui", &["gpui_macros", "smol"]),
             ("console", &["console-ui", "console-client", "gpui"]),
+            ("console-blocks", &["console-domain", "thiserror"]),
+            ("console-input", &["thiserror"]),
+            ("console-render", &["console-domain", "thiserror"]),
         ]
     }
 
@@ -349,9 +379,21 @@ mod tests {
         let mut edges = healthy();
         edges[0] = ("console-domain", &["uuid", "some-helper"]);
         edges.push(("some-helper", &["tokio"]));
+        let found = run(&Graph::from_edges(MEMBERS, &edges));
+        // The pure crates above console-domain are affected as well.
+        for subject in ["console-blocks", "console-render"] {
+            let expected =
+                format!("{subject} must not depend on tokio ({subject} -> console-domain");
+            assert!(
+                found.iter().any(|v| v.contains(&expected)),
+                "missing {expected:?} in {found:#?}"
+            );
+        }
         // console-protocol depends on console-domain, so it reaches tokio as well.
+        let contract: Vec<&String> =
+            found.iter().filter(|v| v.contains("domain and protocol crates")).collect();
         assert_eq!(
-            run(&Graph::from_edges(MEMBERS, &edges)),
+            contract,
             [
                 "crates/console-domain/Cargo.toml:1: dep-direction: console-domain must not depend on tokio \
                  (console-domain -> some-helper -> tokio): domain and protocol crates have no GPUI, no I/O \
@@ -437,6 +479,27 @@ mod tests {
         assert_eq!(found.len(), 2, "{found:#?}");
         assert!(found[0].contains("console must not depend on console-pty"));
         assert!(found[1].contains("console must not depend on console-store"));
+    }
+
+    #[test]
+    fn pure_crates_must_not_depend_on_gpui_or_tokio() {
+        let mut edges = healthy();
+        edges[14] = ("console-render", &["console-domain", "gpui"]);
+        edges[13] = ("console-input", &["thiserror", "tokio"]);
+        edges[12] = ("console-blocks", &["console-domain", "console-platform"]);
+        let found = run(&Graph::from_edges(MEMBERS, &edges));
+        for expected in [
+            "console-render must not depend on gpui (console-render -> gpui): pure crates",
+            "console-input must not depend on tokio (console-input -> tokio): pure crates",
+            "console-blocks must not depend on tokio (console-blocks -> console-platform -> tokio): pure",
+        ] {
+            assert!(
+                found.iter().any(|v| v.contains(expected)),
+                "missing {expected:?} in {found:#?}"
+            );
+        }
+        // console-ui may use console-input and console-render, and GPUI itself.
+        assert!(!found.iter().any(|v| v.starts_with("crates/console-ui/")), "{found:#?}");
     }
 
     #[test]

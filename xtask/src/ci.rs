@@ -50,7 +50,7 @@ pub enum Step {
     Clippy,
     /// `cargo nextest run --profile ci`.
     Nextest,
-    /// `cargo deny check licenses advisories bans` (spec §13.2 "Supply chain").
+    /// `cargo deny check licenses advisories bans sources` (spec §13.2 "Supply chain").
     Deny,
     /// The repository hygiene rules of `cargo xtask hygiene`.
     Hygiene,
@@ -135,7 +135,9 @@ fn plan(args: &Args) -> Vec<Planned> {
                     cargo(&["nextest", "run"], true, &["--profile", "ci", "--no-tests=warn"])
                 }
                 Step::Deny => {
-                    cargo(&["deny", "check", "licenses", "advisories", "bans"], false, &[])
+                    // `sources` enforces the pinned GPUI git source (spec §13.2, ADR-016).
+                    let checks = ["deny", "check", "licenses", "advisories", "bans", "sources"];
+                    cargo(&checks, false, &[])
                 }
                 Step::Hygiene => Action::Hygiene,
             };
@@ -342,7 +344,7 @@ mod tests {
                 "cargo fmt --all --check",
                 "cargo clippy --all-targets -- -D warnings",
                 "cargo nextest run --profile ci --no-tests=warn",
-                "cargo deny check licenses advisories bans",
+                "cargo deny check licenses advisories bans sources",
                 "cargo xtask hygiene",
             ]
         );
@@ -358,7 +360,7 @@ mod tests {
                 "cargo fmt --all --check",
                 "cargo clippy -p console-domain -p console-protocol --all-targets -- -D warnings",
                 "cargo nextest run -p console-domain -p console-protocol --profile ci --no-tests=warn",
-                "cargo deny check licenses advisories bans",
+                "cargo deny check licenses advisories bans sources",
                 "cargo xtask hygiene",
             ]
         );

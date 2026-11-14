@@ -78,7 +78,7 @@ cargo run -p console -- --channel dev                  # the application (from M
 | `fmt` | `cargo fmt --all --check` |
 | `clippy` | `cargo clippy --all-targets -- -D warnings` |
 | `nextest` | `cargo nextest run --profile ci` |
-| `deny` | `cargo deny check licenses advisories bans` |
+| `deny` | `cargo deny check licenses advisories bans sources` |
 | `hygiene` | `cargo xtask hygiene` |
 
 Options: `-p <crate>` (repeatable) limits clippy and the tests to some crates, `--gui` adds
@@ -93,7 +93,8 @@ fix each kind of violation):
 - OS-specific `cfg` only in the adapter crates (`console-platform`, `console-pty`,
   `console-wsl`) and the GPUI glue (spec §11.1 rule 4);
 - the crate dependency direction of spec §12 (domain and protocol crates have no GPUI and
-  no I/O; daemon crates have no GPUI; GUI crates have no PTY, store, or VT library);
+  no I/O; the pure crates `console-blocks`, `console-input`, and `console-render` have no
+  GPUI and no Tokio; daemon crates have no GPUI; GUI crates have no PTY, store, or VT library);
 - no `todo!()`, no untagged `unimplemented!()`, and no `#[ignore]` without a
   `// STATUS: <reason>` comment.
 

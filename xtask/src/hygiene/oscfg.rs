@@ -339,6 +339,10 @@ rustix = "1"
         assert_eq!(scope_of("apps/consoled/src/main.rs"), None);
         assert_eq!(scope_of("crates/console-pty-extra/src/lib.rs"), None);
         assert_eq!(scope_of("crates/console-domain/src/lib.rs"), None);
+        // The pure crates and the client get no exception either.
+        for name in ["console-blocks", "console-input", "console-render", "console-client"] {
+            assert_eq!(scope_of(&format!("crates/{name}/src/lib.rs")), None, "{name}");
+        }
     }
 
     #[test]
