@@ -31,6 +31,17 @@ use crate::height_index::HeightIndex;
 /// The position is always clamped so the viewport does not extend past the end of the
 /// document. An anchor whose block is not in the index resolves to the end.
 ///
+/// # The top floor (spec §5.5 item 4)
+///
+/// `clear` at the prompt scrolls earlier blocks out of view without deleting them: the new
+/// prompt is at the top edge although less than a viewport of content follows it.
+/// [`scroll_block_to_top`](Self::scroll_block_to_top) therefore sets a **floor**: while the
+/// floor block is in the index, the end of the scrollable range is the floor block's top edge
+/// when that lies below the usual end, and the space under the document's last block is
+/// blank. A following viewport sits at that position; a scroll up leaves it and a scroll down
+/// returns to it. The floor ends by itself once the content from the floor block on fills the
+/// viewport (ordinary following takes over), or when the floor block is removed.
+///
 /// # Follow output (spec §7.2)
 ///
 /// While `follow_output` is true, [`on_content_changed`](Self::on_content_changed) keeps the
@@ -67,6 +78,9 @@ pub struct Viewport {
     /// to find the nearest surviving block when the anchor block disappears from the index.
     /// `None` until the anchor has been resolved against an index, and while following.
     anchor_index: Option<usize>,
+    /// The block that [`scroll_block_to_top`](Self::scroll_block_to_top) put at the top edge
+    /// while less than a viewport of content follows it. Not persisted.
+    floor: Option<BlockId>,
 }
 
 /// One block intersecting the viewport ([`Viewport::visible`]).
@@ -140,7 +154,14 @@ impl Viewport {
     /// the state of a new pane (`console_domain::layout::Pane::new`).
     #[must_use]
     pub fn new(height: u64) -> Self {
-        Self { anchor: END, sub_row: 0, height, follow_output: true, anchor_index: None }
+        Self {
+            anchor: END,
+            sub_row: 0,
+            height,
+            follow_output: true,
+            anchor_index: None,
+            floor: None,
+        }
     }
 
     /// A viewport restored from a pane's persisted scroll anchor and follow mode.
@@ -149,14 +170,50 @@ impl Viewport {
     /// [`on_content_changed`](Self::on_content_changed) on a non-empty index normalizes it.
     #[must_use]
     pub fn restore(anchor: ScrollAnchor, follow_output: bool, height: u64) -> Self {
-        Self { anchor, sub_row: 0, height, follow_output, anchor_index: None }
+        Self { anchor, sub_row: 0, height, follow_output, anchor_index: None, floor: None }
     }
 
     /// The largest offset the top edge can have: the document height minus the viewport
-    /// height, or 0 when the content is shorter than the viewport.
+    /// height (0 when the content is shorter than the viewport), or the top edge of the
+    /// [floor](Self::floor) block when that lies further down. O(1) without a floor,
+    /// O(log n) with one.
     #[must_use]
     pub fn max_top(&self, index: &HeightIndex) -> u64 {
-        index.total_height().saturating_sub(self.height)
+        let end = index.total_height().saturating_sub(self.height);
+        let floor = self.floor.and_then(|block| index.offset_of(block)).unwrap_or(0);
+        end.max(floor)
+    }
+
+    /// The block a [`scroll_block_to_top`](Self::scroll_block_to_top) keeps at the end of
+    /// the scrollable range, while it does.
+    #[must_use]
+    pub fn floor(&self) -> Option<BlockId> {
+        self.floor
+    }
+
+    /// Scrolls so that `block` is at the top edge (spec §5.5 item 4: `clear` at the prompt
+    /// scrolls earlier blocks out of view; history stays reachable by scrolling up). Returns
+    /// false, and changes nothing, when the block is not in the index. O(log n).
+    ///
+    /// - More than a viewport of content from the block's top edge on: the viewport is
+    ///   anchored at the block and follow mode is turned off, as for any jump into history.
+    /// - Otherwise (the usual case: the block is the new prompt at the end of the document)
+    ///   the block becomes the [floor](Self::floor): the viewport stays at the end of the
+    ///   scrollable range, which now is the block's top edge, and keeps following. New
+    ///   output grows downward under the block; when it fills the viewport the floor ends
+    ///   and the viewport follows the document's end as usual.
+    pub fn scroll_block_to_top(&mut self, index: &HeightIndex, block: BlockId) -> bool {
+        let Some(top) = index.offset_of(block) else { return false };
+        if top.saturating_add(self.height) < index.total_height() {
+            self.floor = None;
+            self.follow_output = false;
+            self.pin(index, top);
+        } else {
+            self.floor = Some(block);
+            self.follow_end();
+            self.follow_output = true;
+        }
+        true
     }
 
     /// Offset of the viewport's top edge from the top of the document, derived from the
@@ -180,6 +237,9 @@ impl Viewport {
 
     /// The blocks, and inside tall blocks the rows, that intersect the viewport extended by
     /// `overdraw` layout units above and below (spec §5.6 "Virtualization").
+    ///
+    /// With a [floor](Self::floor) the viewport can reach past the document's last block;
+    /// the window then ends at the document's end and the rest of the viewport is blank.
     ///
     /// Costs O(log n) per block returned at worst, and O(log n) plus the number of blocks
     /// returned when no block has height zero; it never walks the history (spec §14.3
@@ -298,6 +358,14 @@ impl Viewport {
     /// always shown from its top, so content inserted or growing above the anchor pushes
     /// everything down until the document fills the viewport.
     pub fn on_content_changed(&mut self, index: &HeightIndex) {
+        // A floor that no longer lies below the document's usual end has done its work; one
+        // whose block is gone has nothing to hold.
+        if let Some(block) = self.floor {
+            let end = index.total_height().saturating_sub(self.height);
+            if index.offset_of(block).is_none_or(|top| top <= end) {
+                self.floor = None;
+            }
+        }
         if self.follow_output {
             self.follow_end();
             return;
@@ -332,6 +400,9 @@ impl Viewport {
     /// recovers from the anchor block's last known document position, which is off by the
     /// number of other blocks removed or inserted above it in the same batch.
     pub fn before_remove(&mut self, index: &HeightIndex, id: BlockId) {
+        if self.floor == Some(id) {
+            self.floor = None;
+        }
         if self.anchor.block != Some(id) {
             return;
         }
