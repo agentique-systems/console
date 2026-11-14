@@ -70,3 +70,20 @@ pwsh scripts/cargo-slot.ps1 check -p <crate> --all-targets --target aarch64-appl
 Write `docs/progress/wp/<WP-ID>.report.md` in the CLAUDE.md format (≤ 300 words), commit it on
 your branch, and return the same text as your final message. Measurements are numbers with
 units and conditions.
+
+## The machine is in use by a person (binding)
+
+The human works and plays on this PC while agents run. Therefore:
+
+- **Never take focus or cover the screen.** Any window you open (the app, a demo, a test
+  window) must start unfocused and off the primary display when a second display exists
+  (`grid_demo` has `--display N --focus no`; give new tools the same switches), or minimized.
+  Never call anything that activates a window, moves the mouse, or sends input.
+- **Never capture the screen or other windows.** If you need an image, read your own window
+  only (`PrintWindow` on your own HWND). Never use desktop or full-screen capture.
+- **Keep real-window runs rare and short.** Use the headless test context for behaviour; do at
+  most the real runs your brief names, then close the window. Reviewers do not launch GUI
+  windows unless the lead's request says so.
+- **Performance numbers taken while the machine is busy are indicative only.** Say so; do not
+  present them as passing or failing a spec metric.
+- Use unique file names in the shared scratchpad directory (other agents write there too).
