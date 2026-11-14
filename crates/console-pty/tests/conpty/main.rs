@@ -15,6 +15,8 @@
 mod common;
 #[path = "../shared/pinned.rs"]
 mod pinned;
+#[path = "../shared/proctable.rs"]
+mod proctable;
 
 mod followups;
 mod lifecycle;

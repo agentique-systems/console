@@ -53,6 +53,15 @@ workspace = true
 name = "grid_demo"
 test = true
 
+# --- WP M1-11: block chrome (`src/blocks`) -------------------------------------------------------
+# The domain vocabulary the chrome displays (block ids, command metadata, trust, environments)
+# and the pure head-and-tail preview ranges. Both crates are GPUI-free and do no I/O.
+[dependencies.console-domain]
+workspace = true
+
+[dependencies.console-render]
+workspace = true
+
 # --- WP M1-14: terminal input (`src/input`) -----------------------------------------------------
 # The key, paste, mouse, and focus encoders (spec §7.4). Pure: no I/O and no GPUI.
 [dependencies.console-input]

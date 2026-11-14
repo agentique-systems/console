@@ -14,6 +14,9 @@ mod support;
 #[cfg(windows)]
 #[path = "../shared/pinned.rs"]
 mod pinned;
+#[cfg(windows)]
+#[path = "../shared/proctable.rs"]
+mod proctable;
 
 mod suite;
 #[cfg(unix)]

@@ -140,8 +140,11 @@ fn batch_scripts_are_refused_with_a_typed_error() {
 }
 
 /// What the error tells the caller to do works: `cmd.exe /d /c <script>` runs the script.
-fn batch_scripts_run_through_an_explicit_cmd(_which: Which, api: &ConptyApi) {
-    let dir = script_dir("explicit");
+fn batch_scripts_run_through_an_explicit_cmd(which: Which, api: &ConptyApi) {
+    // A directory per build: the two variants of this test run at the same time, and each
+    // empties its directory first. (They shared one until WP M1-07 round 2, and one of them
+    // then failed about once in 40 runs with "path not found".)
+    let dir = script_dir(&format!("explicit-{}", which.name()));
     let script = dir.join("hello.bat");
     std::fs::write(&script, "@echo off\r\necho BATCH-%1-RAN\r\nexit /b 5\r\n")
         .expect("write the script");
