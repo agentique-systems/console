@@ -49,7 +49,7 @@ Status: `todo` → `running` → `review` → `merged` (or `blocked`). One row p
 | M1-01 | crate-implementer | `console-blocks`: segmentation state machine + block document (started early; needs only C-0.3) | running | worktree | |
 | M1-02 | crate-implementer | `console-input`: key/paste/mouse/focus encoder (started early; no dependencies) | review | worktree-agent-a0d9dcb3aa54d9e29 | pending |
 | M1-03 | crate-implementer | `console-render`: height index, viewport virtualization, follow mode (started early) | running | worktree | |
-| M1-04 | crate-implementer | `console-platform::procenv`: session environment capture (started early) | running | worktree | |
+| M1-04 | crate-implementer | `console-platform::procenv`: session environment capture (started early) | review | worktree-agent-aac514235afbf1ebb | pending |
 | M1-05 | ui-implementer | `console-ui::terminal`: terminal grid element (cell-grid text, colours, cursor), frame-time measurement (started early; needs M0-07) | running | worktree | |
 | M1-06 | crate-implementer | `console-shell`: integration scripts, injection, OSC 7711 parser, live shell tests through pinned ConPTY | running | worktree | |
 | M1-07 | crate-implementer | `console-pty`: cross-platform `Pty` adapter (POSIX impl, contract tests, M0-04 follow-ups) | running | worktree | |
