@@ -61,8 +61,9 @@ Status: `todo` → `running` → `review` → `merged` (or `blocked`). One row p
 | M1-09 | crate-implementer | `console-wsl` part 1: path translation, host channel protocol, install plan | **merged** (f2ffa8c) | pending removal | round 1 CHANGES_REQUIRED → fixed; round 2 APPROVE_WITH_FOLLOWUPS (101 tests); gate pending on main |
 | M1-10 | crate-implementer | `console-render::document`: client-side document model (deltas, row cache, fetch and window requests) | review | worktree-agent-ae47218bb23443dc7 | pending (108 tests; 4 protocol change requests) |
 | M1-11 | ui-implementer | `console-ui::blocks`: command header, status, trust badge, collapse, error block | fix round 1 | worktree-agent-af70b7b4a98bdf0dd | CHANGES_REQUIRED: untrusted text bounded in columns but not bytes (combining-mark floods); status glyph and text not pinned by tests |
-| M1-12 | crate-implementer | `console-blocks::history`: compact block history with per-client reflow | running | worktree | |
+| M1-12 | crate-implementer | `console-blocks::history`: compact block history with per-client reflow | review | worktree-agent-aa397d8c1651d5990 | pending (140 tests; about 84 bytes per 80-cell line) |
 | M1-13 | crate-implementer | `console-blocks::engine`: session engine (scanner + segmentation + VT screens + history → document changes) | running | worktree | |
+| M1-14 | ui-implementer | `console-ui::input`: GPUI keys, text, IME, paste, mouse, focus → `console-input` encoding | running | worktree | |
 
 ## Contract log
 
