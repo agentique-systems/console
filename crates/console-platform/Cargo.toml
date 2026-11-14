@@ -53,3 +53,13 @@ workspace = true
 [target.'cfg(windows)'.dev-dependencies.windows]
 workspace = true
 features = ["Wdk_Storage_FileSystem", "Win32_System_Environment"]
+
+# --- WP M1-08 (profiles) --------------------------------------------------------
+# Detected profiles are `console_domain::LaunchSpec` values (spec §3.4).
+[dependencies.console-domain]
+workspace = true
+
+# The login shell comes from the passwd database (`getpwuid_r`), which rustix does not wrap.
+# Not in the workspace table yet: contract change request in the M1-08 report.
+[target.'cfg(unix)'.dependencies.libc]
+version = "0.2"
