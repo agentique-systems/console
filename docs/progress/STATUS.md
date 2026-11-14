@@ -1,7 +1,7 @@
 # Console — STATUS (blackboard; only the lead writes this file)
 
 Updated: 2026-11-14 · Milestone: **M0 Foundations** · Plan: `docs/progress/PLAN-M0.md`
-Spec: `docs/spec/Console_Specification_v1.2.md` · Contract version: **C-1.0**
+Spec: `docs/spec/Console_Specification_v1.2.md` · Contract version: **C-1.1**
 
 ## Resume here (lead)
 
@@ -48,7 +48,7 @@ Status: `todo` → `running` → `review` → `merged` (or `blocked`). One row p
 | M0-09 | crate-implementer | `cargo xtask` hygiene/ci/bootstrap + CI workflow | **merged** | removed | CHANGES_REQUIRED → fixed in round 1; combined gate + hygiene passed on main |
 | M0-10 | ui-implementer | GUI ↔ daemon: toy resource view, reconnect | todo (needs 06, 07) | | |
 | M0-11 | test-hardener | Daemon integration harness: GUI-kill survival, job breakaway, reconnect | todo (needs 06) | | |
-| M1-01 | crate-implementer | `console-blocks`: segmentation state machine + block document (started early; needs only C-0.3) | **merged** (108b340) | pending removal | round 1 CHANGES_REQUIRED → fixed; round 2 APPROVE_WITH_FOLLOWUPS; gate on main running |
+| M1-01 | crate-implementer | `console-blocks`: segmentation state machine + block document (started early; needs only C-0.3) | **merged** (108b340) | removed | round 1 CHANGES_REQUIRED → fixed; round 2 APPROVE_WITH_FOLLOWUPS; gate (90 tests) + both cross checks passed on main |
 | M1-02 | crate-implementer | `console-input`: key/paste/mouse/focus encoder (started early; no dependencies) | **merged** (5b998ea) | removed | APPROVE_WITH_FOLLOWUPS; gate (101 tests) + both cross checks passed on main |
 | M1-03 | crate-implementer | `console-render`: height index, viewport virtualization, follow mode (started early) | **merged** | removed | CHANGES_REQUIRED → fixed in round 1; gate (50 tests) + both cross checks passed on main |
 | M1-04 | crate-implementer | `console-platform::procenv`: session environment capture (started early) | **merged** | removed | CHANGES_REQUIRED → fixed in round 1; gate (126 tests) + both cross checks passed on main |
@@ -56,10 +56,12 @@ Status: `todo` → `running` → `review` → `merged` (or `blocked`). One row p
 | M1-06 | crate-implementer | `console-shell`: integration scripts, injection, OSC 7711 parser, live shell tests through pinned ConPTY | running | worktree | |
 | M1-07 | crate-implementer | `console-pty`: cross-platform `Pty` adapter (POSIX impl, contract tests, M0-04 follow-ups) | fix round 1 | worktree-agent-a7205a4abb96c5ab9 | APPROVE_WITH_FOLLOWUPS; cmd.exe /c argument injection, drop contract, kill exit code sent back |
 | M0-12 | test-hardener | Benchmarks: named-pipe round trip, frame-size sweep, gate-safe baselines | running | worktree | |
-| M1-08 | crate-implementer | `console-platform::profiles`: shell and profile detection | review | worktree-agent-a60a8045a8e247435 | pending |
-| M1-09 | crate-implementer | `console-wsl` part 1: path translation, host channel protocol, install plan | running | worktree | |
+| M1-08 | crate-implementer | `console-platform::profiles`: shell and profile detection | fix round 1 | worktree-agent-a60a8045a8e247435 | APPROVE_WITH_FOLLOWUPS; remote drives on PATH, distro-name grammar sent back |
+| M1-09 | crate-implementer | `console-wsl` part 1: path translation, host channel protocol, install plan | review | worktree-agent-a1506c5d707eec96d | pending |
 | M1-10 | crate-implementer | `console-render::document`: client-side document model (deltas, row cache, fetch and window requests) | running | worktree | |
 | M1-11 | ui-implementer | `console-ui::blocks`: command header, status, trust badge, collapse, error block | running | worktree | |
+| M1-12 | crate-implementer | `console-blocks::history`: compact block history with per-client reflow | running | worktree | |
+| M1-13 | crate-implementer | `console-blocks::engine`: session engine (scanner + segmentation + VT screens + history → document changes) | running | worktree | |
 
 ## Contract log
 
@@ -69,6 +71,7 @@ Status: `todo` → `running` → `review` → `merged` (or `blocked`). One row p
 | C-0.2 | 2026-11-14 | Additive: `console-domain::layout` (`LayoutNode`, `Pane`, `Edge`, `Axis`, `Rect`, split/remove/move/swap/set_weights/rects, canonical form) and `model` (`Workspace`, `View` with revision-checked `edit_layout`/`close_pane`, `Surface`, `placements`, `close_view_impact`). No change to C-0.1 items. |
 | C-0.3 | 2026-11-14 | Additive: `console-domain::block` (`BlockKind` with stable ids, `BlockEnvelope`, `ContentOrigin`, `Trust`, `BlockLifecycle`, `CommandMeta`, `CommandStatus`, `ExitInfo`, `Timestamp`). New skeleton crates `console-blocks`, `console-input`, `console-client`. |
 | C-1.0 | 2026-11-14 | Additive: `proto/console/v1/session.proto` (LaunchSpec, sessions, TerminalModes, SessionEvent, documents: BlockInfo, Row/StyleRun, ViewportWindow, DocumentDelta, BlockRows, AltScreenDelta) wired into `ClientFrame`/`ServerFrame` (200–224); `console_protocol::convert`; capability `sessions.v0` (unstable until M2 exit). ADR-008 fixes OSC 7711 and the two-channel model. |
+| C-1.1 | 2026-11-14 | Additive: `console_protocol::STREAM_FRAME_TARGET_LEN` (64 KiB); `console_blocks::rows::{RowStore, SimpleRowStore}` (seam between the session engine and block history; rows are `console_terminal::Row`); workspace table gains the VT, unicode, `libc`, `base64`, `getrandom`, `subtle` crates; `criterion` pinned to 0.7. |
 
 ## Gate results
 

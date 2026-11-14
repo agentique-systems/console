@@ -1065,6 +1065,7 @@ name = "console-blocks"
 version = "0.1.0"
 dependencies = [
  "console-domain",
+ "console-terminal",
  "proptest",
  "thiserror 2.0.21",
 ]

@@ -139,10 +139,13 @@ mod input;
 mod sanitize;
 mod segmenter;
 
+pub mod rows;
+
 pub use action::{
     CommandMetaUpdate, IgnoreReason, Labeled, MarkerTag, SegAction, SegDiagnostic, SegPhase,
     SegState,
 };
 pub use document::{AltScreen, BlockEntry, CommandRecord, Document, DocumentError};
 pub use input::{MarkerKind, SegInput, SegLimits, ShellMarker};
+pub use rows::{RowStore, SimpleRowStore};
 pub use segmenter::Segmenter;
