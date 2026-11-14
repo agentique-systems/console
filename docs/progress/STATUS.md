@@ -17,6 +17,8 @@ Spec: `docs/spec/Console_Specification_v1.2.md` · Contract version: **C-1.0**
 | Q1 | Spec v1.2 makes Linux and macOS tier-1 with gates on all three; only a Windows 10 PC exists and pushing is not authorised. How should parity be evidenced? (ADR-012) | Windows fully verified; Linux/macOS compile-checked (`check --target`), tests written, CI workflow prepared; rows marked `pending CI`. No parity claim. |
 | Q2 | `wsl.exe --list` hangs (> 20 s) on this machine although Ubuntu (WSL2) and docker-desktop are registered. WSL2 work (M1: session host, Spike E part 2, Scenario N) needs it. Fix may need `wsl --shutdown`, which would interrupt Docker Desktop. | Not touched. WSL-dependent tests will skip with a visible reason until this is resolved. |
 | Q3 | Disk: 33 GB free, 15 GB reserve → ~18 GB working budget. Admin-only improvements: Defender exclusions for the repo, `%USERPROFILE%\.cargo`, and `%LOCALAPPDATA%\console-dev`. Dev Drive is not available on Windows 10. | 1 build slot, 7 jobs, 4 workers. |
+| Q4 | A rust-analyzer instance runs a workspace-wide, all-targets check on the main checkout outside the build slot (into the repo-local target directory, 2.1 GB so far, GPUI included). It competes for CPU, RAM and disk. If it is your editor: may I add a workspace rust-analyzer setting that scopes or disables check-on-save? | Left alone. |
+| Q5 | The agent session runs **elevated** (High integrity). Spec §11.2: Console never runs elevated; permission and peer-check tests should be re-run from a normal shell before M0 exit. Can the session be restarted non-elevated at a convenient point? | Continue; flag affected evidence. |
 
 ## Machine (probe 2026-11-14)
 
@@ -36,21 +38,21 @@ Status: `todo` → `running` → `review` → `merged` (or `blocked`). One row p
 | M0-L3 | lead | `console-protocol` v0.1 (schema, framing, negotiation, handshake) | merged | main | gate below |
 | M0-L4 | lead | GPUI pin (ADR-016) | merged | main | resolve only; build in M0-07 |
 | M0-01 | crate-implementer | `console-platform::ipc` — named pipe / Unix socket endpoint | **merged** (166f73d) | removed | APPROVE_WITH_FOLLOWUPS, 6 fixed in round 1; gate + both cross checks passed on main |
-| M0-02 | crate-implementer | `console-platform` dirs, single instance, detached spawn | review | worktree-agent-aa7bbdf97b5ad7d59 | pending |
+| M0-02 | crate-implementer | `console-platform` dirs, single instance, detached spawn | fix round 1 | worktree-agent-aa7bbdf97b5ad7d59 | APPROVE_WITH_FOLLOWUPS; 7 follow-ups sent back (suspended-child leak, broker plan integrity, SID hash in mutex, ADR-019 alignment) |
 | M0-03 | crate-implementer | VT-library comparison spike → ADR-011 | running | worktree | |
 | M0-04 | crate-implementer | ConPTY evaluation spike → ADR-015 | **merged** (1aae1e7) | removed | APPROVE_WITH_FOLLOWUPS; gate + both cross checks passed on main; ADR-015 accepted |
 | M0-05 | crate-implementer | `console-store` skeleton + `console-platform::fs` | review | worktree-agent-aef2e69f3a1eefa73 | pending |
 | M0-06 | crate-implementer | `consoled` skeleton + `console-client` + toy resource | todo (needs 01, 02) | | |
 | M0-07 | ui-implementer | GPUI window skeleton, headless tests, AccessKit check | **merged** (adb3ff7) | removed | APPROVE_WITH_FOLLOWUPS; gate passed on main |
-| M0-08 | test-hardener | Benchmark harness + protobuf delta benchmark | running | worktree | |
+| M0-08 | test-hardener | Benchmark harness + protobuf delta benchmark | review | worktree-agent-aa9471e24b22ffb5a | pending |
 | M0-09 | crate-implementer | `cargo xtask` hygiene/ci/bootstrap + CI workflow | review | worktree-agent-ae91f60ae0b71d2d2 | pending |
 | M0-10 | ui-implementer | GUI ↔ daemon: toy resource view, reconnect | todo (needs 06, 07) | | |
 | M0-11 | test-hardener | Daemon integration harness: GUI-kill survival, job breakaway, reconnect | todo (needs 06) | | |
-| M1-01 | crate-implementer | `console-blocks`: segmentation state machine + block document (started early; needs only C-0.3) | running | worktree | |
+| M1-01 | crate-implementer | `console-blocks`: segmentation state machine + block document (started early; needs only C-0.3) | review | worktree-agent-aa9102a52737da723 | pending |
 | M1-02 | crate-implementer | `console-input`: key/paste/mouse/focus encoder (started early; no dependencies) | **merged** (5b998ea) | removed | APPROVE_WITH_FOLLOWUPS; gate (101 tests) + both cross checks passed on main |
 | M1-03 | crate-implementer | `console-render`: height index, viewport virtualization, follow mode (started early) | running | worktree | |
 | M1-04 | crate-implementer | `console-platform::procenv`: session environment capture (started early) | review | worktree-agent-aac514235afbf1ebb | pending |
-| M1-05 | ui-implementer | `console-ui::terminal`: terminal grid element (cell-grid text, colours, cursor), frame-time measurement (started early; needs M0-07) | running | worktree | |
+| M1-05 | ui-implementer | `console-ui::terminal`: terminal grid element (cell-grid text, colours, cursor), frame-time measurement (started early; needs M0-07) | review | worktree-agent-a96ff3d58bd8967a0 | pending |
 | M1-06 | crate-implementer | `console-shell`: integration scripts, injection, OSC 7711 parser, live shell tests through pinned ConPTY | running | worktree | |
 | M1-07 | crate-implementer | `console-pty`: cross-platform `Pty` adapter (POSIX impl, contract tests, M0-04 follow-ups) | running | worktree | |
 
@@ -128,3 +130,8 @@ gated again on `main` (authoritative); results of M0-07 and M0-01 were re-gated 
 - F-14 (M1-02 review): under kitty flag 8 without flag 16, AltGr+Q emits `CSI 113 u` and the produced `@` is lost; decide (ADR) whether to send associated text or plain text there. Add a proptest strategy that nests paste end-markers deterministically.
 - F-15 (M0-05 report, **for the human**): the agent session's processes run **elevated** (High integrity). Files created without an explicit owner belong to Administrators, and permission/peer-check tests run as an elevated user. Spec §11.2: Console never runs elevated. Re-run the permission-sensitive suites from a non-elevated shell before M0 exit.
 - F-16 (M0-09 report): `integration-tests/` and `apps/consoled` are not in the OS-`cfg` allow-list; `xtask/tests/` must not exist (Windows cannot relink a running xtask.exe); content rules read the working tree.
+- F-17 (M1-05 report): the UI derives cluster widths with `unicode-width`; the daemon's VT library may disagree (emoji with variation selectors, ambiguous width). Decide with ADR-011: either one shared width rule or per-cluster widths on the wire `Row`.
+- F-18 (M1-05 report): the pinned GPUI wakes every vsync, idle CPU measured 0.6–1.9 % of a core against M-07's < 1 %; investigate in the M1 rendering work. Frame-time numbers so far are dev-profile on a busy machine: indicative only.
+- F-19 (M0-08 report): protobuf meets M-03 (24-row delta encode+decode p95 28–41 µs, 3–4 % of 1 ms, pipe I/O excluded; shared machine). `STREAM_FRAME_TARGET_LEN` = 64 KiB added to the protocol; baselines must be re-taken on quiet hardware; a p95 gate needs the median of three runs. Hook false positive: the guard splits on `;` inside quoted arguments and matches command names inside quoted text.
+- F-20 (M1-01 report): decide the Scenario M rule for `clear` typed as a command (ED 2/3 between `C` and `D`); accept `CommandLine { text, truncated }` and per-field trust (`Labeled<T>`).
+- F-21: the machine is used interactively by the human (a full-screen game ran during UI measurements; the M1-05 demo took focus). Binding do-not-disturb rule added to `wp/COMMON.md`.
