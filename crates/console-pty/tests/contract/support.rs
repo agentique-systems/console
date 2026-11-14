@@ -306,6 +306,11 @@ pub fn number_after(out: &Capture, name: &str) -> u32 {
 }
 
 /// A look at one process from the outside, to see it disappear.
+///
+/// **Read-only**: a probe waits and asks whether the process is still there (on POSIX with
+/// signal number 0, which delivers nothing). The id may come from the `Pty` (its child) or
+/// from the fixture's output (a grandchild); the latter is not proof of identity, which is
+/// why nothing is ever done to the process.
 pub struct Probe {
     #[cfg(windows)]
     handle: std::os::windows::io::OwnedHandle,
@@ -375,42 +380,15 @@ impl Probe {
 
 /// Processes the transport itself runs for this test process, as `(pid, name)`: console
 /// hosts (`OpenConsole.exe`, `conhost.exe`) on Windows, one per pseudoconsole. A POSIX pty
-/// has none. Other processes on the machine are not counted.
+/// has none. Other processes on the machine are not counted, also not one that merely carries
+/// this process's id as its parent id from an earlier life of that id
+/// (`tests/shared/proctable.rs`).
+///
+/// **Read-only.** Nothing found this way is ever terminated or signalled; the tests end
+/// processes only through the `Pty` that owns them.
 #[cfg(windows)]
 pub fn transport_processes() -> Vec<(u32, String)> {
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
-        TH32CS_SNAPPROCESS,
-    };
-
-    let me = std::process::id();
-    // SAFETY: no preconditions; the snapshot handle is owned and closed by OwnedHandle.
-    let snapshot = unsafe {
-        let raw = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).expect("process snapshot");
-        OwnedHandle::from_raw_handle(raw.0)
-    };
-    let snapshot_handle = HANDLE(snapshot.as_raw_handle());
-    let mut entry =
-        PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-    let mut hosts = Vec::new();
-    // SAFETY: the snapshot handle is open and `entry.dwSize` is set, as the API requires.
-    let mut more = unsafe { Process32FirstW(snapshot_handle, &mut entry) }.is_ok();
-    while more {
-        let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
-        let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-        if entry.th32ParentProcessID == me
-            && (name.eq_ignore_ascii_case("OpenConsole.exe")
-                || name.eq_ignore_ascii_case("conhost.exe"))
-        {
-            hosts.push((entry.th32ProcessID, name));
-        }
-        // SAFETY: as above.
-        more = unsafe { Process32NextW(snapshot_handle, &mut entry) }.is_ok();
-    }
-    hosts
+    crate::proctable::console_host_children()
 }
 
 /// See the Windows variant: a POSIX pty runs no process of its own.

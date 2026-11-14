@@ -199,7 +199,10 @@ fn ctrl_c_in_win32_input_mode(which: Which, api: &ConptyApi) {
     let mut pty = spawn_fixture(api, &["watch"]);
     pty.cap.expect("<<READY>>");
     pty.input.write_all(win32_ctrl_c().as_bytes()).expect("write Ctrl-C");
-    let delivered = pty.cap.wait_for(b"<<CTRL_C>>", Duration::from_secs(3)).is_some();
+    // The pinned build must deliver the event, so it gets the suite's timeout; "the in-box
+    // build does not" can only be a fixed wait.
+    let wait = if which == Which::Pinned { TIMEOUT } else { Duration::from_secs(3) };
+    let delivered = pty.cap.wait_for(b"<<CTRL_C>>", wait).is_some();
     pty.cap.settle(Duration::from_millis(200), Duration::from_secs(1));
     let seen = printable(&pty.cap.snapshot());
     measure(
@@ -226,17 +229,24 @@ fn raw_mode_program_reads_ctrl_c_as_a_key(which: Which, api: &ConptyApi) {
     let mut pty = spawn_fixture(api, &["watch", "--raw"]);
     pty.cap.expect("<<READY>>");
 
+    // What must arrive is waited for with the suite's timeout, not hoped for within a quiet
+    // period: on a machine without a free core the console host has taken longer than the
+    // settle time to deliver a key (seen once under synthetic load, WP M1-07 round 2). Only
+    // what must *not* arrive gets a short, fixed wait.
     pty.input.write_all(b"\x03").expect("write the byte");
-    let byte_key = pty.cap.wait_for(b"uc=3 ", Duration::from_secs(3));
+    let byte_key = pty.cap.wait_for(b"uc=3 ", TIMEOUT);
     pty.cap.settle(Duration::from_millis(200), Duration::from_secs(1));
     let after_byte = pty.cap.snapshot().len();
 
     pty.input.write_all(win32_ctrl_c().as_bytes()).expect("write the win32 form");
-    let win32_key_at = pty.cap.wait_for_from(b"uc=3 ", after_byte, Duration::from_secs(3));
+    let win32_wait = if which == Which::Pinned { TIMEOUT } else { Duration::from_secs(3) };
+    let win32_key_at = pty.cap.wait_for_from(b"uc=3 ", after_byte, win32_wait);
     pty.cap.settle(Duration::from_millis(200), Duration::from_secs(1));
     let after_win32 = pty.cap.snapshot().len();
 
     pty.input.write_all("aé".as_bytes()).expect("write text");
+    // The key-down of the second character; its key-up follows within the settle time.
+    pty.cap.wait_for_from(b"uc=233 ", after_win32, TIMEOUT);
     pty.cap.settle(Duration::from_millis(300), Duration::from_secs(2));
 
     let out = pty.cap.snapshot();
