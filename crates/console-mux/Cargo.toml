@@ -18,6 +18,18 @@ tracing.workspace = true
 # --- WP M1-17 (session runtime) appends below this line ---------------------------------------
 
 # --- WP M1-18 (document publisher) appends below this line ------------------------------------
+# Full table headers, so that these entries mean the same wherever the lines above end.
+
+# Encoded sizes of the wire messages, for byte budgets and backlog accounting.
+[dependencies.prost]
+workspace = true
+
+# The client-side document model is the oracle of the publisher's tests.
+[dev-dependencies.console-render]
+workspace = true
+
+[dev-dependencies.proptest]
+workspace = true
 
 [lints]
 workspace = true
