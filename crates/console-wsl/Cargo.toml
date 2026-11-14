@@ -1,0 +1,19 @@
+[package]
+name = "console-wsl"
+description = "Daemon side of WSL2 sessions: distribution discovery, path translation, session-host channel and install plan (spec §6.8, §11.3)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+console-domain.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true
