@@ -232,6 +232,10 @@
 //!     something a client can detect. The clamp guards one conversation against
 //!     contradicting itself; it does not make the client the authority on trust.
 //!   - *The op again after a reset* makes the new conversation bound like the old one.
+//!
+//!   `connection_reset` is all the view knows of a new conversation. A transport that calls
+//!   it to make a view that gave up try again on the **same** connection gives the snapshot
+//!   that follows the same standing; it should call it for that only when it means to.
 //! - **Telling the UI.** A label can change while the block's revision stands (the op
 //!   changes no revision; neither need a snapshot). [`DocumentView::trust_epoch`] moves by
 //!   one with every applied delta or installed snapshot after which a block that the view
