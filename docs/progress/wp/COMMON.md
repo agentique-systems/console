@@ -30,6 +30,10 @@ pwsh scripts/cargo-slot.ps1 check -p <crate> --all-targets --target aarch64-appl
 - A hook blocks raw `cargo check|build|test|clippy|run|nextest|install|bench|doc`. Always use
   the wrapper. `cargo fmt`, `cargo metadata`, `cargo tree`, `cargo add`, `cargo deny` are fine.
 - Never pass `--release`.
+- Worktrees start from an old commit: `git merge main` first. If `xtask hygiene` then reports
+  `scripts/cargo-slot:1: line-endings`, your working copy of that file is a stale CRLF copy
+  (the index is LF): delete the file and `git checkout -- scripts/cargo-slot`. Nothing tracked
+  changes.
 
 ## Workspace conventions
 
