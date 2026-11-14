@@ -158,13 +158,15 @@ impl DaemonStatus {
 
 /// The text shown for the toy resource: its value and sequence number (spec §6.5).
 ///
-/// While the window is not connected, the last value it saw is marked as such: a copy of
-/// daemon state is never shown as if it were live (spec §7.1).
+/// `live` says whether a subscription keeps the copy current. While none does (the connection
+/// is down, or it is up again and the subscription is not answered yet), the last value the
+/// window saw is marked as such: a copy of daemon state is never shown as if it were live
+/// (spec §7.1).
 #[must_use]
-pub fn toy_label(status: &DaemonStatus, toy: Option<&ToyState>) -> String {
+pub fn toy_label(toy: Option<&ToyState>, live: bool) -> String {
     match toy {
         None => "Toy resource: none".to_owned(),
-        Some(toy) if status.is_connected() => {
+        Some(toy) if live => {
             format!("Toy resource: value {}, sequence {}", toy.value, toy.seq)
         }
         Some(toy) => {
@@ -323,13 +325,11 @@ mod tests {
     #[test]
     fn the_toy_text_shows_value_and_sequence_number() {
         let toy = ToyState { resource: ResourceId::new(), value: 41, seq: 7 };
-        let connected = DaemonStatus::connected("0.1.0", 1);
-        assert_eq!(toy_label(&connected, Some(&toy)), "Toy resource: value 41, sequence 7");
-        assert_eq!(toy_label(&connected, None), "Toy resource: none");
-        assert_eq!(toy_label(&DaemonStatus::Offline, None), "Toy resource: none");
+        assert_eq!(toy_label(Some(&toy), true), "Toy resource: value 41, sequence 7");
+        assert_eq!(toy_label(None, true), "Toy resource: none");
+        assert_eq!(toy_label(None, false), "Toy resource: none");
         // A value that is not live says so.
-        let lost = DaemonStatus::reconnecting(1, "gone");
-        assert_eq!(toy_label(&lost, Some(&toy)), "Toy resource: value 41, sequence 7 (last known)");
+        assert_eq!(toy_label(Some(&toy), false), "Toy resource: value 41, sequence 7 (last known)");
     }
 
     #[test]

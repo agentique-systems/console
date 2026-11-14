@@ -64,14 +64,16 @@ pub struct ShellText {
 }
 
 impl ShellText {
-    /// The text for a connection in this state.
+    /// The text for a connection in this state. `toy_live` says whether a subscription keeps
+    /// `toy` current; a copy that is not live is shown as the last known value.
     #[must_use]
     pub fn of(
         status: &DaemonStatus,
         toy: Option<&ToyState>,
+        toy_live: bool,
         warning: Option<&'static str>,
     ) -> Self {
-        Self { status: status.label(), toy: toy_label(status, toy), warning }
+        Self { status: status.label(), toy: toy_label(toy, toy_live), warning }
     }
 }
 
@@ -160,9 +162,14 @@ impl RootView {
         match &self.connection {
             Some(connection) => {
                 let connection = connection.read(cx);
-                ShellText::of(connection.status(), connection.toy(), connection.warning())
+                ShellText::of(
+                    connection.status(),
+                    connection.toy(),
+                    connection.toy_is_live(),
+                    connection.warning(),
+                )
             }
-            None => ShellText::of(&DaemonStatus::Offline, None, None),
+            None => ShellText::of(&DaemonStatus::Offline, None, false, None),
         }
     }
 }
@@ -342,7 +349,7 @@ mod tests {
 
     /// The text of a window in `status`, following `toy`.
     fn text(status: &DaemonStatus, toy: Option<&ToyState>) -> ShellText {
-        ShellText::of(status, toy, None)
+        ShellText::of(status, toy, status.is_connected(), None)
     }
 
     #[test]

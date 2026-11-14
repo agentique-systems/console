@@ -99,13 +99,16 @@ struct Inner {
     dies_with_launcher: bool,
     /// When set, every request on a link fails with this text.
     failing_requests: Option<String>,
+    /// When set, a request on a link is not answered until the test calls
+    /// [`FakeDaemon::release`].
+    holding_requests: bool,
     toys: Vec<FakeToy>,
     links: Vec<LiveLink>,
     next_link: u64,
     calls: Vec<Call>,
     links_dropped: usize,
     connectors_dropped: usize,
-    /// Wakes connection attempts that hang.
+    /// Wakes connection attempts that hang and requests that are held.
     gate: (async_channel::Sender<()>, async_channel::Receiver<()>),
 }
 
@@ -122,6 +125,7 @@ impl FakeDaemon {
             pid: 4242,
             dies_with_launcher: false,
             failing_requests: None,
+            holding_requests: false,
             toys: Vec::new(),
             links: Vec::new(),
             next_link: 0,
@@ -157,7 +161,7 @@ impl FakeDaemon {
         self.lock().mode = mode;
     }
 
-    /// Lets one hanging connection attempt go on.
+    /// Lets one hanging connection attempt, or one held request, go on.
     fn release(&self) {
         self.lock().gate.0.try_send(()).expect("the gate is unbounded");
     }
@@ -281,13 +285,20 @@ struct FakeLink {
 }
 
 impl FakeLink {
-    /// Records a request and fails it if the script says so.
-    fn request(&self, call: Call) -> Result<MutexGuard<'_, Inner>, LinkError> {
-        let mut inner = self.fake.lock();
-        inner.calls.push(call);
-        match inner.failing_requests.clone() {
+    /// Records a request, holds it while the script says so, and fails it if the script says
+    /// so. On success the caller answers it.
+    async fn request(&self, call: Call) -> Result<(), LinkError> {
+        let (held, gate) = {
+            let mut inner = self.fake.lock();
+            inner.calls.push(call);
+            (inner.holding_requests, inner.gate.1.clone())
+        };
+        if held {
+            gate.recv().await.expect("the fake keeps the gate open");
+        }
+        match self.fake.lock().failing_requests.clone() {
             Some(error) => Err(LinkError::Failed(error)),
-            None => Ok(inner),
+            None => Ok(()),
         }
     }
 }
@@ -299,7 +310,8 @@ impl Link for FakeLink {
 
     fn toy_list(&mut self) -> LinkFuture<'_, Result<Vec<ToyState>, LinkError>> {
         Box::pin(async move {
-            let inner = self.request(Call::List)?;
+            self.request(Call::List).await?;
+            let inner = self.fake.lock();
             Ok(inner
                 .toys
                 .iter()
@@ -313,7 +325,8 @@ impl Link for FakeLink {
         tick_interval_ms: u32,
     ) -> LinkFuture<'_, Result<ResourceId, LinkError>> {
         Box::pin(async move {
-            let mut inner = self.request(Call::Create { tick_interval_ms })?;
+            self.request(Call::Create { tick_interval_ms }).await?;
+            let mut inner = self.fake.lock();
             let id = ResourceId::new();
             inner.toys.push(FakeToy { id, history: Vec::new(), retained_from: 1 });
             Ok(id)
@@ -326,7 +339,8 @@ impl Link for FakeLink {
         last_seq: u64,
     ) -> LinkFuture<'_, Result<ToyEvent, LinkError>> {
         Box::pin(async move {
-            let mut inner = self.request(Call::Subscribe { resource, last_seq })?;
+            self.request(Call::Subscribe { resource, last_seq }).await?;
+            let mut inner = self.fake.lock();
             let Some(toy) = inner.toys.iter().find(|toy| toy.id == resource) else {
                 return Err(LinkError::NotFound);
             };
@@ -646,6 +660,45 @@ fn a_connection_that_worked_is_retried_at_once(cx: &mut TestAppContext) {
         daemon.calls()[3..],
         [Call::Connect, Call::Subscribe { resource: toy, last_seq: 8 }]
     );
+}
+
+/// Found by the real end-to-end run: between the new connection and the answer to its
+/// subscription the window still holds the copy from before, which may even belong to a
+/// resource the new daemon does not have. It must not look live in that moment.
+#[gpui::test]
+fn an_old_value_is_not_shown_as_live_before_the_subscription_is_answered(cx: &mut TestAppContext) {
+    let (daemon, toy, window, cx) = connected_at_eight(cx);
+
+    // The connection is replaced at once, but the daemon takes its time with the subscription.
+    daemon.lock().holding_requests = true;
+    daemon.close_links("the daemon closed the connection");
+    daemon.bump(toy);
+    cx.run_until_parked();
+    assert_eq!(
+        shown(window, &cx),
+        ShellText {
+            status: CONNECTED.to_owned(),
+            toy: "Toy resource: value 8, sequence 8 (last known)".to_owned(),
+            warning: None,
+        }
+    );
+    assert_eq!(daemon.calls().last(), Some(&Call::Subscribe { resource: toy, last_seq: 8 }));
+
+    // The answer arrives: the copy is live again, and current.
+    daemon.lock().holding_requests = false;
+    daemon.release();
+    cx.run_until_parked();
+    assert_eq!(shown(window, &cx).toy, "Toy resource: value 9, sequence 9");
+    let live = |cx: &VisualTestContext| {
+        window.read_with(cx, |root, cx| root.connection().unwrap().read(cx).toy_is_live()).unwrap()
+    };
+    assert!(live(&cx));
+
+    // And when the connection goes, so does "live", with the status.
+    daemon.stop();
+    cx.run_until_parked();
+    assert!(!live(&cx));
+    assert!(shown(window, &cx).toy.ends_with("(last known)"));
 }
 
 #[gpui::test]

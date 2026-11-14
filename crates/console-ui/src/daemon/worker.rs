@@ -40,6 +40,10 @@ pub(crate) struct Projection {
     /// The window's copy of the toy resource, once it has attached to one. It is kept while
     /// the connection is down: the next subscription resumes after its sequence number.
     pub toy: Option<ToyState>,
+    /// Whether a subscription keeps [`toy`](Self::toy) current right now. False from the
+    /// moment a connection ends until the next subscription is answered: in between the copy
+    /// is the last state that was seen, and may belong to a resource that no longer exists.
+    pub toy_live: bool,
     /// A warning that stays visible while it applies.
     pub warning: Option<&'static str>,
 }
@@ -47,7 +51,12 @@ pub(crate) struct Projection {
 impl Projection {
     /// What a window shows before its worker has done anything.
     pub(crate) fn connecting() -> Self {
-        Self { status: DaemonStatus::Connecting { attempt: 1 }, toy: None, warning: None }
+        Self {
+            status: DaemonStatus::Connecting { attempt: 1 },
+            toy: None,
+            toy_live: false,
+            warning: None,
+        }
     }
 }
 
@@ -80,6 +89,8 @@ pub(crate) async fn run(
         executor.timer(wait).await;
 
         let end = session(connector.as_mut(), &executor, &mut shown, &updates).await;
+        // Whatever ended the connection ended the subscription with it.
+        shown.toy_live = false;
         let status = match end {
             SessionEnd::WindowClosed => return,
             SessionEnd::Incompatible(detail) => {
@@ -136,6 +147,7 @@ async fn session(
         Err(error) => return failed(format!("cannot attach to the toy resource: {error}")),
     };
     shown.toy = Some(toy);
+    shown.toy_live = true;
     if !updates.publish(shown.clone()) {
         return SessionEnd::WindowClosed;
     }

@@ -75,6 +75,14 @@ impl DaemonConnection {
         self.shown.toy.as_ref()
     }
 
+    /// Whether a subscription keeps [`toy`](Self::toy) current right now. It does not while
+    /// the connection is down, nor in the moment between a new connection and the answer to
+    /// its subscription.
+    #[must_use]
+    pub fn toy_is_live(&self) -> bool {
+        self.shown.toy_live
+    }
+
     /// A warning that should stay visible, if one applies: today only
     /// [`INSIDE_JOB_WARNING`](super::INSIDE_JOB_WARNING).
     #[must_use]

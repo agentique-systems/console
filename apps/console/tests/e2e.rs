@@ -323,17 +323,23 @@ mod real {
         toy.rsplit_once("sequence ")?.1.parse().ok()
     }
 
-    /// Waits until the toy resource has been seen to advance twice, and returns the last
-    /// sequence number: the value is live, not a picture of an old one.
-    fn wait_for_ticks(probe: &mut Probe, what: &str) -> u64 {
-        let mut seen: Vec<u64> = Vec::new();
+    /// Waits until the toy resource has been seen live at three sequence numbers, each one
+    /// more than the one before. Returns the first live sequence number that was seen at all
+    /// and the last one: the value is followed event by event, not a picture of an old one.
+    fn wait_for_ticks(probe: &mut Probe, what: &str) -> (u64, u64) {
+        let mut first: Option<u64> = None;
+        let mut run: Vec<u64> = Vec::new();
         probe.wait(what, |line| {
             let Line::Toy { text, .. } = line else { return None };
             let sequence = live_sequence(text)?;
-            if seen.last().is_none_or(|last| sequence > *last) {
-                seen.push(sequence);
+            let first = *first.get_or_insert(sequence);
+            match run.last() {
+                Some(last) if sequence == last + 1 => run.push(sequence),
+                Some(last) if sequence == *last => {}
+                // The first value, or a run that was broken: start counting here.
+                _ => run = vec![sequence],
             }
-            (seen.len() >= 3).then_some(sequence)
+            (run.len() >= 3).then_some((first, sequence))
         })
     }
 
@@ -460,8 +466,14 @@ mod real {
         });
         let second_pid = pid_in(&back).expect("the status names the new daemon's PID");
         assert_ne!(second_pid, first_pid, "a new daemon process serves the channel");
-        // The new daemon has a new resource, and the window follows it live.
+        // The new daemon has a new resource, and the window follows it live from its start:
+        // the value of the old resource is never shown as if it were the new one's.
         let second_ticks = wait_for_ticks(&mut probe, "ticking toy resource after the restart");
+        assert!(
+            second_ticks.0 <= 1,
+            "the first live value after the restart is the new resource's: {second_ticks:?}\n{}",
+            probe.said()
+        );
 
         // The daemon the window started is the one that serves the channel.
         let control = connect_within(&channel, STEP).expect("the second daemon answers");
@@ -502,7 +514,7 @@ mod real {
 
         println!(
             "E2E channel={channel} window_bounds={bounds} first_daemon={first_pid} \
-             second_daemon={second_pid} ticks={first_ticks}/{second_ticks}"
+             second_daemon={second_pid} ticks={first_ticks:?}/{second_ticks:?}"
         );
         println!(
             "E2E indicative, busy machine, dev profile: console start -> Connected read through \
