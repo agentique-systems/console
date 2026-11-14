@@ -1069,6 +1069,7 @@ dependencies = [
  "console-domain",
  "console-terminal",
  "criterion 0.7.0",
+ "memchr",
  "proptest",
  "thiserror 2.0.21",
 ]
