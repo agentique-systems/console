@@ -52,7 +52,7 @@ Status: `todo` → `running` → `review` → `merged` (or `blocked`). One row p
 | M1-02 | crate-implementer | `console-input`: key/paste/mouse/focus encoder (started early; no dependencies) | **merged** (5b998ea) | removed | APPROVE_WITH_FOLLOWUPS; gate (101 tests) + both cross checks passed on main |
 | M1-03 | crate-implementer | `console-render`: height index, viewport virtualization, follow mode (started early) | running | worktree | |
 | M1-04 | crate-implementer | `console-platform::procenv`: session environment capture (started early) | fix round 1 | worktree-agent-aac514235afbf1ebb | CHANGES_REQUIRED: unbounded REG_EXPAND_SZ expansion; plus strip CONSOLE_CROP_*, fallible overrides, redacted Debug |
-| M1-05 | ui-implementer | `console-ui::terminal`: terminal grid element (cell-grid text, colours, cursor), frame-time measurement (started early; needs M0-07) | review | worktree-agent-a96ff3d58bd8967a0 | pending |
+| M1-05 | ui-implementer | `console-ui::terminal`: terminal grid element (cell-grid text, colours, cursor), frame-time measurement (started early; needs M0-07) | fix round 1 | worktree-agent-a96ff3d58bd8967a0 | APPROVE_WITH_FOLLOWUPS; demo must not take focus, u16 overflow, bounded a11y text |
 | M1-06 | crate-implementer | `console-shell`: integration scripts, injection, OSC 7711 parser, live shell tests through pinned ConPTY | running | worktree | |
 | M1-07 | crate-implementer | `console-pty`: cross-platform `Pty` adapter (POSIX impl, contract tests, M0-04 follow-ups) | running | worktree | |
 
