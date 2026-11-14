@@ -47,6 +47,11 @@ pwsh scripts/cargo-slot.ps1 check -p <crate> --all-targets --target aarch64-appl
 - OS-specific code (`cfg(windows)`, `cfg(unix)`, `cfg(target_os)`) is allowed only in
   `console-platform`, `console-pty`, `console-wsl`, and the GPUI crates (spec §11.1 rule 4).
 - Keep paths short and file names lowercase; no symlinks; LF line endings.
+- **Licences:** never copy or adapt GPL/AGPL code. In the Zed checkout only the `gpui*`,
+  `sum_tree`, `collections`, `refineable`, `scheduler`, and `util`-style Apache-2.0 crates may be
+  used as API references; `terminal`, `terminal_view`, and the editor crates are
+  GPL-3.0-or-later. kitty and the Ghostty shell-integration scripts are GPL; Warp is AGPL.
+  Check a crate's `license` field before reading it for implementation ideas.
 - Stop every process you start. Test daemons and pipes use a unique channel name per test, for
   example `Channel::new(format!("t-{}", <random or pid+counter>))`.
 
