@@ -1049,10 +1049,12 @@ fn late_timers_do_not_make_the_running_time_skip_a_second(cx: &mut TestAppContex
     let (window, mut cx) = open(cx, ChromeView::new(running(250)));
     let clock = window.read_with(&cx, |view, _| Rc::clone(&view.clock_ms)).unwrap();
 
-    // Time passes in steps of 300 ms, so every timer fires up to 250 ms late.
+    // Time passes in steps of 300 ms while the UI thread is busy: the scheduler's clock is moved
+    // without running anything (`advance_clock` would run every timer at its exact time), and
+    // only then do the timers that are due run. So every timer fires up to 250 ms late.
     for _ in 0..40 {
         clock.set(clock.get() + 300);
-        cx.executor().advance_clock(Duration::from_millis(300));
+        cx.dispatcher.scheduler().clock().advance(Duration::from_millis(300));
         cx.run_until_parked();
         assert_eq!(deliver_next_frame(&mut cx), 0);
     }

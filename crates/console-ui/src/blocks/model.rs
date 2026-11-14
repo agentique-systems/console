@@ -540,6 +540,36 @@ mod tests {
         );
     }
 
+    /// The parts of a label are bounded one by one, and so is their sum: when the parts are
+    /// as large as they may be, the label is cut, and the cut falls into the command text.
+    #[test]
+    fn a_label_is_cut_inside_the_command_text() {
+        // Lines that are cut by the byte limit, not by the column limit: 1023 bytes each.
+        let heavy_line = format!("e{}", "\u{301}".repeat(7)).repeat(300);
+        let mut model = finished();
+        model.trust = Trust::Unverified;
+        model.meta.command = Some(format!("{heavy_line}\n{heavy_line}\n{heavy_line}"));
+        model.meta.cwd =
+            Some(EnvPath::Wsl { distro: heavy_line.clone(), path: heavy_line.clone() });
+        model.exec_env = ExecEnv::Wsl { distro: heavy_line.clone() };
+        let content = header_content(&model);
+
+        let cwd = content.cwd.as_deref().expect("a working directory");
+        let name = content.env_tag.as_deref().and_then(|tag| tag.strip_prefix("WSL · "));
+        let name = name.expect("an environment tag");
+        let lines: usize = content.command.lines.iter().map(String::len).sum();
+        let parts = lines + cwd.len() + name.len();
+        assert!(parts > MAX_LABEL_BYTES, "the parts alone are {parts} bytes");
+        assert!(content.label.len() <= MAX_LABEL_BYTES, "{} bytes", content.label.len());
+        assert!(content.label.len() > MAX_LABEL_BYTES - 8, "the label is filled up to the limit");
+        assert!(content.label.ends_with('…'), "the cut is said");
+        // What Console asserts, and the whole directory, are before the cut.
+        let start = format!(
+            "succeeded, 12 seconds, WSL {name}, unverified, directory: \"{cwd}\", command: \""
+        );
+        assert!(content.label.starts_with(&start));
+    }
+
     /// Blocker 1 of the review: every string a header draws or announces is bounded in bytes,
     /// whatever the metadata holds.
     #[test]
