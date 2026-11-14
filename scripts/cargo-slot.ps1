@@ -6,6 +6,16 @@
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
 $EnvFile = Join-Path $Root '.console-dev/env.json'
+# In a git worktree, use the main checkout's env.json: every worktree shares one slot, so they
+# must also share one configuration (jobs, slot size cap). A per-worktree probe would compute a
+# smaller cap from the disk free at that moment, and the lowest cap would wipe the shared slot.
+try {
+  $common = git -C $Root rev-parse --path-format=absolute --git-common-dir 2>$null
+  if ($LASTEXITCODE -eq 0 -and $common) {
+    $mainEnv = Join-Path (Split-Path -Parent $common) '.console-dev/env.json'
+    if (Test-Path $mainEnv) { $EnvFile = $mainEnv }
+  }
+} catch { }
 if (-not (Test-Path $EnvFile)) { & (Join-Path $PSScriptRoot 'dev-env-probe.ps1') | Out-Null }
 $cfg = Get-Content $EnvFile -Raw | ConvertFrom-Json
 
