@@ -1,0 +1,514 @@
+//! Windows: detached process creation and job escape (spec §6.7, §14.3 Spike C, §19 risk
+//! "Windows job-object teardown").
+//!
+//! Job rules that shape this code (Microsoft Learn, "Job Objects" and "Nested Jobs"):
+//!
+//! * a child process joins every job of its parent unless it breaks away;
+//! * `CREATE_BREAKAWAY_FROM_JOB` fails with `ERROR_ACCESS_DENIED` when the parent's immediate
+//!   job does not allow breakaway;
+//! * in a hierarchy of nested jobs the child breaks away only "until it reaches a job that does
+//!   not permit breakaway", so a successful breakaway can still leave the child in an outer
+//!   job. That is why the child is created suspended and checked before it is allowed to run.
+
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
+use std::io;
+use std::iter;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::PathBuf;
+
+use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, HANDLE, HANDLE_FLAG_INHERIT};
+use windows::Win32::Foundation::{MAX_PATH, SetHandleInformation};
+use windows::Win32::System::JobObjects::IsProcessInJob;
+use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+use windows::Win32::System::Threading::{
+    CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED,
+    CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS, DeleteProcThreadAttributeList,
+    EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, InitializeProcThreadAttributeList,
+    LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION,
+    ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
+    UpdateProcThreadAttribute,
+};
+use windows::core::{BOOL, PCWSTR, PWSTR};
+
+use super::{BrokerHelper, DetachedCommand, SpawnError, SpawnMethod, Spawned, broker};
+use crate::dirs::win::{io_error, wide};
+
+/// `CreateProcessW` accepts at most 32,767 characters, including the terminator.
+const MAX_COMMAND_LINE: usize = 32_767;
+
+/// Everything `CreateProcessW` needs, already in UTF-16. This is also what the launcher hands
+/// to the broker helper, so that both create the process in exactly the same way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Plan {
+    /// Application path, NUL-terminated.
+    pub(super) program: Vec<u16>,
+    /// Quoted command line, NUL-terminated.
+    pub(super) command_line: Vec<u16>,
+    /// Environment block: `NAME=value\0` entries followed by a final `\0`.
+    pub(super) env_block: Vec<u16>,
+    /// Working directory, NUL-terminated.
+    pub(super) cwd: Vec<u16>,
+    /// Log file path, NUL-terminated.
+    pub(super) log_file: Vec<u16>,
+}
+
+/// The result of starting a [`Plan`].
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Outcome {
+    pub(super) pid: u32,
+    pub(super) method: SpawnMethod,
+    /// Whether the new process is a member of any job.
+    pub(super) in_job: bool,
+}
+
+/// Entry point for [`super::spawn_detached_with`].
+pub(super) fn spawn(
+    cmd: &DetachedCommand,
+    helper: Option<&BrokerHelper>,
+) -> Result<Spawned, SpawnError> {
+    let plan = Plan::new(cmd)?;
+    let outcome = start(&plan, helper)?;
+    tracing::debug!(
+        pid = outcome.pid,
+        method = %outcome.method,
+        in_job = outcome.in_job,
+        "started detached process"
+    );
+    Ok(Spawned { pid: outcome.pid, method: outcome.method })
+}
+
+impl Plan {
+    pub(super) fn new(cmd: &DetachedCommand) -> Result<Self, SpawnError> {
+        let mut command_line = Vec::new();
+        append_argument(&mut command_line, cmd.program.as_os_str(), true);
+        for arg in &cmd.args {
+            command_line.push(u16::from(b' '));
+            append_argument(&mut command_line, arg, false);
+        }
+        command_line.push(0);
+        if command_line.len() > MAX_COMMAND_LINE {
+            return Err(SpawnError::InvalidCommand(
+                "the command line is longer than 32,767 characters",
+            ));
+        }
+        let cwd = match &cmd.cwd {
+            Some(cwd) => wide(cwd.as_os_str()),
+            None => system_directory().map_err(SpawnError::Stdio)?,
+        };
+        Ok(Self {
+            program: wide(cmd.program.as_os_str()),
+            command_line,
+            env_block: environment_block(std::env::vars_os(), &cmd.env),
+            cwd,
+            log_file: wide(cmd.log_file.as_os_str()),
+        })
+    }
+
+    /// The program path, for error messages.
+    fn program_path(&self) -> PathBuf {
+        from_wide(&self.program)
+    }
+
+    /// Checks the invariants `CreateProcessW` relies on. A plan decoded from the broker's
+    /// shared block is untrusted until this passes.
+    pub(super) fn is_well_formed(&self) -> bool {
+        let terminated =
+            |text: &[u16]| text.last() == Some(&0) && !text[..text.len() - 1].contains(&0);
+        terminated(&self.program)
+            && terminated(&self.command_line)
+            && self.command_line.len() <= MAX_COMMAND_LINE
+            && terminated(&self.cwd)
+            && terminated(&self.log_file)
+            && self.env_block.ends_with(&[0, 0])
+    }
+}
+
+/// A NUL-terminated UTF-16 string as a path.
+fn from_wide(text: &[u16]) -> PathBuf {
+    let end = text.iter().position(|&unit| unit == 0).unwrap_or(text.len());
+    PathBuf::from(OsString::from_wide(&text[..end]))
+}
+
+/// Appends `arg` so that `CommandLineToArgvW` and the C runtime parse it back unchanged
+/// (the rules of "Parsing C++ command-line arguments").
+pub(super) fn append_argument(line: &mut Vec<u16>, arg: &OsStr, force_quotes: bool) {
+    const BACKSLASH: u16 = b'\\' as u16;
+    const QUOTE: u16 = b'"' as u16;
+
+    let needs_quotes = force_quotes
+        || arg.is_empty()
+        || arg.encode_wide().any(|unit| unit == u16::from(b' ') || unit == u16::from(b'\t'));
+    if needs_quotes {
+        line.push(QUOTE);
+    }
+    let mut backslashes = 0usize;
+    for unit in arg.encode_wide() {
+        if unit == BACKSLASH {
+            backslashes += 1;
+        } else {
+            if unit == QUOTE {
+                // 2n+1 backslashes followed by a quote produce n backslashes and a literal
+                // quote; n of them are already in `line`.
+                line.extend(iter::repeat_n(BACKSLASH, backslashes + 1));
+            }
+            backslashes = 0;
+        }
+        line.push(unit);
+    }
+    if needs_quotes {
+        // Backslashes before the closing quote must be doubled.
+        line.extend(iter::repeat_n(BACKSLASH, backslashes));
+        line.push(QUOTE);
+    }
+}
+
+/// Builds a Unicode environment block from `inherited` with `overrides` applied. Names are
+/// case-insensitive on Windows; entries are sorted by upper-cased name.
+fn environment_block(
+    inherited: impl Iterator<Item = (OsString, OsString)>,
+    overrides: &[(OsString, OsString)],
+) -> Vec<u16> {
+    let mut variables = BTreeMap::new();
+    for (name, value) in inherited.chain(overrides.iter().cloned()) {
+        variables.insert(name.to_string_lossy().to_uppercase(), (name, value));
+    }
+    let mut block = Vec::new();
+    for (name, value) in variables.values() {
+        block.extend(name.encode_wide());
+        block.push(u16::from(b'='));
+        block.extend(value.encode_wide());
+        block.push(0);
+    }
+    if block.is_empty() {
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
+/// The Windows system directory, NUL-terminated: a working directory that always exists and
+/// is never removed, as for services.
+fn system_directory() -> io::Result<Vec<u16>> {
+    let mut buffer = vec![0u16; MAX_PATH as usize + 1];
+    // SAFETY: `buffer` is a writable slice; the function writes at most its length.
+    let length = unsafe { GetSystemDirectoryW(Some(&mut buffer)) } as usize;
+    if length == 0 || length >= buffer.len() {
+        return Err(io::Error::last_os_error());
+    }
+    buffer.truncate(length + 1);
+    Ok(buffer)
+}
+
+/// The two handles the new process inherits: `NUL` for standard input and the log file for
+/// standard output and standard error.
+struct Stdio {
+    nul: File,
+    log: File,
+}
+
+impl Stdio {
+    fn open(plan: &Plan) -> Result<Self, SpawnError> {
+        let nul = File::open("NUL").map_err(SpawnError::Stdio)?;
+        let path = from_wide(&plan.log_file);
+        let log = File::options()
+            .append(true)
+            .create(true)
+            .open(&path)
+            .map_err(|source| SpawnError::LogFile { path, source })?;
+        for file in [&nul, &log] {
+            // SAFETY: the handle is open and owned by `file`. Only the handles named in the
+            // attribute list of `create` are inherited by the process we start.
+            unsafe {
+                SetHandleInformation(
+                    HANDLE(file.as_raw_handle()),
+                    HANDLE_FLAG_INHERIT.0,
+                    HANDLE_FLAG_INHERIT,
+                )
+            }
+            .map_err(|error| SpawnError::Stdio(io_error(error)))?;
+        }
+        Ok(Self { nul, log })
+    }
+}
+
+/// A process created by [`create`].
+struct Created {
+    process: OwnedHandle,
+    thread: OwnedHandle,
+    pid: u32,
+}
+
+impl Created {
+    fn process(&self) -> HANDLE {
+        HANDLE(self.process.as_raw_handle())
+    }
+
+    /// Lets a process created with `CREATE_SUSPENDED` run.
+    fn resume(&self) -> io::Result<()> {
+        // SAFETY: `thread` is the open handle of the new process's main thread.
+        if unsafe { ResumeThread(HANDLE(self.thread.as_raw_handle())) } == u32::MAX {
+            let error = io::Error::last_os_error();
+            self.terminate();
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Ends a process that was never allowed to run.
+    fn terminate(&self) {
+        // SAFETY: `process` is an open handle with full access to the process we created.
+        if let Err(error) = unsafe { TerminateProcess(self.process(), 1) } {
+            tracing::warn!(pid = self.pid, %error, "cannot terminate a suspended process");
+        }
+    }
+}
+
+/// Deletes an initialised attribute list on drop.
+struct AttributeListGuard(LPPROC_THREAD_ATTRIBUTE_LIST);
+
+impl Drop for AttributeListGuard {
+    fn drop(&mut self) {
+        // SAFETY: the list was initialised by `InitializeProcThreadAttributeList` and its
+        // storage is still alive (the guard is declared after the storage).
+        unsafe { DeleteProcThreadAttributeList(self.0) };
+    }
+}
+
+/// Calls `CreateProcessW` with the spec §6.7 flags. The new process inherits exactly the two
+/// handles in `stdio`.
+fn create(
+    plan: &Plan,
+    stdio: &Stdio,
+    breakaway: bool,
+    suspended: bool,
+) -> Result<Created, io::Error> {
+    let handles = [HANDLE(stdio.nul.as_raw_handle()), HANDLE(stdio.log.as_raw_handle())];
+
+    let mut size = 0usize;
+    // SAFETY: a size query without a buffer. It fails with ERROR_INSUFFICIENT_BUFFER by
+    // design, so the result is ignored.
+    let _ = unsafe { InitializeProcThreadAttributeList(None, 1, None, &mut size) };
+    if size == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // `usize` elements give the opaque list pointer alignment.
+    let mut storage = vec![0usize; size.div_ceil(size_of::<usize>())];
+    let list = LPPROC_THREAD_ATTRIBUTE_LIST(storage.as_mut_ptr().cast());
+    // SAFETY: `storage` is writable for at least `size` bytes.
+    unsafe { InitializeProcThreadAttributeList(Some(list), 1, None, &mut size) }
+        .map_err(io_error)?;
+    let _list_guard = AttributeListGuard(list);
+    // SAFETY: `list` is initialised with room for one attribute. `handles` is a live array of
+    // inheritable handles and stays alive until after `CreateProcessW` returns.
+    unsafe {
+        UpdateProcThreadAttribute(
+            list,
+            0,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+            Some(handles.as_ptr().cast()),
+            size_of_val(&handles),
+            None,
+            None,
+        )
+    }
+    .map_err(io_error)?;
+
+    let mut startup = STARTUPINFOEXW::default();
+    startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = handles[0];
+    startup.StartupInfo.hStdOutput = handles[1];
+    startup.StartupInfo.hStdError = handles[1];
+    startup.lpAttributeList = list;
+
+    let mut flags = DETACHED_PROCESS
+        | CREATE_NEW_PROCESS_GROUP
+        | CREATE_UNICODE_ENVIRONMENT
+        | EXTENDED_STARTUPINFO_PRESENT;
+    if breakaway {
+        flags |= CREATE_BREAKAWAY_FROM_JOB;
+    }
+    if suspended {
+        flags |= CREATE_SUSPENDED;
+    }
+
+    // `CreateProcessW` may modify the command line in place.
+    let mut command_line = plan.command_line.clone();
+    let mut info = PROCESS_INFORMATION::default();
+    // SAFETY: every string is NUL-terminated and the environment block is double-NUL
+    // terminated (`Plan::new` builds them so; `Plan::is_well_formed` checks decoded plans).
+    // `startup` is a STARTUPINFOEXW, as EXTENDED_STARTUPINFO_PRESENT promises, and its
+    // attribute list and handles are alive. `info` is a valid out-pointer.
+    unsafe {
+        CreateProcessW(
+            PCWSTR(plan.program.as_ptr()),
+            Some(PWSTR(command_line.as_mut_ptr())),
+            None,
+            None,
+            true,
+            flags,
+            Some(plan.env_block.as_ptr().cast()),
+            PCWSTR(plan.cwd.as_ptr()),
+            &startup.StartupInfo,
+            &mut info,
+        )
+    }
+    .map_err(io_error)?;
+    // SAFETY: on success both handles are open and owned by the caller.
+    let (process, thread) = unsafe {
+        (
+            OwnedHandle::from_raw_handle(info.hProcess.0),
+            OwnedHandle::from_raw_handle(info.hThread.0),
+        )
+    };
+    Ok(Created { process, thread, pid: info.dwProcessId })
+}
+
+/// Whether the current process is a member of any job.
+pub(super) fn current_process_in_job() -> io::Result<bool> {
+    // SAFETY: `GetCurrentProcess` returns a pseudo-handle that is always valid.
+    in_any_job(unsafe { GetCurrentProcess() })
+}
+
+/// Whether `process` is a member of any job.
+fn in_any_job(process: HANDLE) -> io::Result<bool> {
+    let mut result = BOOL::default();
+    // SAFETY: `process` is a valid process handle or pseudo-handle with query access, and
+    // `result` is a valid out-pointer.
+    unsafe { IsProcessInJob(process, None, &mut result) }.map_err(io_error)?;
+    Ok(result.as_bool())
+}
+
+/// Starts `plan` so that it survives the closing of every job this process is in, through
+/// `helper` if necessary. `None` disables the broker; the broker helper itself passes `None`.
+pub(super) fn start(plan: &Plan, helper: Option<&BrokerHelper>) -> Result<Outcome, SpawnError> {
+    let start_error = |source| SpawnError::Start { program: plan.program_path(), source };
+    let stdio = Stdio::open(plan)?;
+
+    if !current_process_in_job().map_err(start_error)? {
+        // The breakaway flag is part of the spec §6.7 flag set; it has no effect outside a job.
+        let created = create(plan, &stdio, true, false).map_err(start_error)?;
+        return Ok(Outcome { pid: created.pid, method: SpawnMethod::NotInJob, in_job: false });
+    }
+
+    // In a job. Try to break away, but do not let the process run before we know where it is.
+    let partial_breakaway = match create(plan, &stdio, true, true) {
+        Ok(created) => {
+            if !in_any_job(created.process()).map_err(start_error)? {
+                created.resume().map_err(start_error)?;
+                return Ok(Outcome {
+                    pid: created.pid,
+                    method: SpawnMethod::Breakaway,
+                    in_job: false,
+                });
+            }
+            // It left the inner job(s), but an outer job does not permit breakaway. It has not
+            // run yet; end it now rather than keep a suspended process around while the
+            // broker works.
+            created.terminate();
+            true
+        }
+        // The immediate job does not permit breakaway.
+        Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED.0.cast_signed()) => false,
+        Err(error) => return Err(start_error(error)),
+    };
+
+    match helper {
+        Some(helper) => match broker::spawn_through_broker(plan, helper) {
+            Ok(report) => {
+                tracing::debug!(
+                    helper_in_job = report.helper_in_job,
+                    helper_has_console = report.helper_has_console,
+                    helper_method = %report.outcome.method,
+                    "the broker helper started the process"
+                );
+                if report.outcome.in_job {
+                    tracing::warn!(
+                        pid = report.outcome.pid,
+                        "the broker started the process inside a job of its own"
+                    );
+                }
+                return Ok(Outcome { method: SpawnMethod::Broker, ..report.outcome });
+            }
+            Err(error) => {
+                tracing::warn!(%error, "detach broker failed; starting inside the launcher's job");
+            }
+        },
+        None => tracing::warn!(
+            "the launcher's job forbids breakaway and no broker helper is available; \
+             starting inside the job"
+        ),
+    }
+
+    // Could not escape. Still leave as many jobs as the hierarchy permits.
+    let created = create(plan, &stdio, partial_breakaway, false).map_err(start_error)?;
+    Ok(Outcome { pid: created.pid, method: SpawnMethod::InsideJob, in_job: true })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn quoted(arg: &str, force: bool) -> String {
+        let mut line = Vec::new();
+        append_argument(&mut line, OsStr::new(arg), force);
+        String::from_utf16(&line).unwrap()
+    }
+
+    #[test]
+    fn arguments_are_quoted_like_the_c_runtime_expects() {
+        assert_eq!(quoted("plain", false), "plain");
+        assert_eq!(quoted("plain", true), r#""plain""#);
+        assert_eq!(quoted("", false), r#""""#);
+        assert_eq!(quoted("two words", false), r#""two words""#);
+        assert_eq!(quoted("tab\there", false), "\"tab\there\"");
+        assert_eq!(quoted(r#"say "hi""#, false), r#""say \"hi\"""#);
+        assert_eq!(quoted(r"C:\dir\", false), r"C:\dir\");
+        assert_eq!(quoted(r"C:\my dir\", false), r#""C:\my dir\\""#);
+        assert_eq!(quoted(r#"a\\"b"#, false), r#"a\\\\\"b"#);
+    }
+
+    #[test]
+    fn environment_block_merges_case_insensitively() {
+        let inherited =
+            vec![("Path".into(), r"C:\bin".into()), ("B".into(), "2".into())].into_iter();
+        let overrides = vec![("PATH".into(), r"D:\bin".into()), ("A".into(), "1".into())];
+        let block = environment_block(inherited, &overrides);
+        let text = String::from_utf16(&block).unwrap();
+        assert_eq!(text, "A=1\0B=2\0PATH=D:\\bin\0\0");
+    }
+
+    #[test]
+    fn empty_environment_block_is_double_terminated() {
+        assert_eq!(environment_block(iter::empty(), &[]), vec![0, 0]);
+    }
+
+    #[test]
+    fn system_directory_is_an_existing_directory() {
+        let dir = system_directory().unwrap();
+        assert_eq!(dir.last(), Some(&0));
+        assert!(from_wide(&dir).is_dir());
+    }
+
+    #[test]
+    fn plans_from_commands_are_well_formed() {
+        let cmd = DetachedCommand {
+            program: std::env::current_exe().unwrap(),
+            args: vec!["a b".into(), "".into()],
+            env: vec![("X".into(), "y".into())],
+            cwd: None,
+            log_file: std::env::temp_dir().join("x.log"),
+        };
+        let plan = Plan::new(&cmd).unwrap();
+        assert!(plan.is_well_formed());
+        let mut broken = plan.clone();
+        broken.cwd.pop();
+        assert!(!broken.is_well_formed());
+        let mut broken = plan;
+        broken.env_block.pop();
+        assert!(!broken.is_well_formed());
+    }
+}
