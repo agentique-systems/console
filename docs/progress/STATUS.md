@@ -42,12 +42,13 @@ Status: `todo` → `running` → `review` → `merged` (or `blocked`). One row p
 | M0-03 | crate-implementer | VT-library comparison spike → ADR-011 | **merged** | removed | CHANGES_REQUIRED → fixed in round 1; gate (103 tests) + both cross checks passed on main; ADR-011 accepted |
 | M0-04 | crate-implementer | ConPTY evaluation spike → ADR-015 | **merged** (1aae1e7) | removed | APPROVE_WITH_FOLLOWUPS; gate + both cross checks passed on main; ADR-015 accepted |
 | M0-05 | crate-implementer | `console-store` skeleton + `console-platform::fs` | **merged** | removed | CHANGES_REQUIRED → fixed in round 1; combined gate passed on main |
-| M0-06 | crate-implementer | `consoled` skeleton + `console-client` + toy resource | running | worktree | |
+| M0-06 | crate-implementer | `consoled` skeleton + `console-client` + toy resource | review | worktree-agent-a75c86ab2f6fbbed2 | pending (90 tests; only Ctrl-C is graceful → WP M0-13) |
 | M0-07 | ui-implementer | GPUI window skeleton, headless tests, AccessKit check | **merged** (adb3ff7) | removed | APPROVE_WITH_FOLLOWUPS; gate passed on main |
 | M0-08 | test-hardener | Benchmark harness + protobuf delta benchmark | **merged** (a84e29b) | removed | APPROVE_WITH_FOLLOWUPS; gate (90 tests) + both cross checks passed on main |
 | M0-09 | crate-implementer | `cargo xtask` hygiene/ci/bootstrap + CI workflow | **merged** | removed | CHANGES_REQUIRED → fixed in round 1; combined gate + hygiene passed on main |
 | M0-10 | ui-implementer | GUI ↔ daemon: toy resource view, reconnect | todo (needs 06, 07) | | |
 | M0-11 | test-hardener | Daemon integration harness: GUI-kill survival, job breakaway, reconnect | todo (needs 06) | | |
+| M0-13 | crate-implementer | `console-platform::{control, process}`: OS stop requests (console control events, signals), process queries by PID | running | worktree | |
 | M1-01 | crate-implementer | `console-blocks`: segmentation state machine + block document (started early; needs only C-0.3) | **merged** (108b340) | removed | round 1 CHANGES_REQUIRED → fixed; round 2 APPROVE_WITH_FOLLOWUPS; gate (90 tests) + both cross checks passed on main |
 | M1-02 | crate-implementer | `console-input`: key/paste/mouse/focus encoder (started early; no dependencies) | **merged** (5b998ea) | removed | APPROVE_WITH_FOLLOWUPS; gate (101 tests) + both cross checks passed on main |
 | M1-03 | crate-implementer | `console-render`: height index, viewport virtualization, follow mode (started early) | **merged** | removed | CHANGES_REQUIRED → fixed in round 1; gate (50 tests) + both cross checks passed on main |
@@ -56,7 +57,7 @@ Status: `todo` → `running` → `review` → `merged` (or `blocked`). One row p
 | M1-06 | crate-implementer | `console-shell`: integration scripts, injection, OSC 7711 parser, live shell tests through pinned ConPTY | running | worktree | |
 | M1-07 | crate-implementer | `console-pty`: cross-platform `Pty` adapter (POSIX impl, contract tests, M0-04 follow-ups) | fix round 1 | worktree-agent-a7205a4abb96c5ab9 | APPROVE_WITH_FOLLOWUPS; cmd.exe /c argument injection, drop contract, kill exit code sent back |
 | M0-12 | test-hardener | Benchmarks: named-pipe round trip, frame-size sweep, gate-safe baselines | review | worktree-agent-acd5f89b5c0b44cb0 | pending |
-| M1-08 | crate-implementer | `console-platform::profiles`: shell and profile detection | fix round 1 | worktree-agent-a60a8045a8e247435 | APPROVE_WITH_FOLLOWUPS; remote drives on PATH, distro-name grammar sent back |
+| M1-08 | crate-implementer | `console-platform::profiles`: shell and profile detection | **merged** (a6b29db) | pending removal | APPROVE_WITH_FOLLOWUPS → 4 fixed in round 1; gate pending on main |
 | M1-09 | crate-implementer | `console-wsl` part 1: path translation, host channel protocol, install plan | fix round 1 | worktree-agent-a1506c5d707eec96d | CHANGES_REQUIRED: host could run as root on a root-default distro; bind verify to exec; redact Spawn Debug |
 | M1-10 | crate-implementer | `console-render::document`: client-side document model (deltas, row cache, fetch and window requests) | running | worktree | |
 | M1-11 | ui-implementer | `console-ui::blocks`: command header, status, trust badge, collapse, error block | running | worktree | |
