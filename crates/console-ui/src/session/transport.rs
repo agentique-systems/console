@@ -14,11 +14,18 @@ use crate::blocks::BlockAction;
 ///
 /// # Contract
 ///
-/// * [`send`](Self::send) never blocks and never calls back into the view: it queues the
-///   request and returns. The view calls it while it is being updated.
-/// * Every request is sent once, in the order it was handed over.
+/// * [`send`](Self::send) never blocks.
+/// * It is called on the UI thread, by a task, **when no update of the view is under way**:
+///   the view queues its requests and hands them over, in order, after the update or the
+///   draw that made them has returned. A transport may therefore answer at once, by calling
+///   [`SessionView::receive`](super::SessionView::receive) from inside `send`; a request the
+///   view makes in turn is handed over after the one in hand, never inside it.
+/// * Every request is sent to the daemon once, in the order it was handed over. Input bytes
+///   are never dropped and never overtake each other.
 /// * A [`SessionRequest::Document`] request that has an answer is answered through
 ///   [`SessionView::receive`](super::SessionView::receive): see [`SessionMessage`].
+/// * Dropping the view sends nothing (spec §4.5): the transport unsubscribes when it is
+///   dropped itself.
 pub trait SessionTransport: 'static {
     /// Takes one request for the daemon: subscribe, set window, fetch rows, input bytes,
     /// resize, or a block action.

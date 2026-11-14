@@ -15,8 +15,10 @@
 //!
 //! # What the owner does
 //!
-//! 1. Implement [`SessionTransport`]: a `send` that queues and returns. Send every
-//!    [`SessionRequest`] to the daemon once, in order.
+//! 1. Implement [`SessionTransport`]: a `send` that does not block. Send every
+//!    [`SessionRequest`] to the daemon once, in order. The view hands its requests over from
+//!    a task, when no update of the view is under way, so `send` may call
+//!    [`SessionView::receive`] at once.
 //! 2. Create the view with [`SessionView::new`] and give it the pane. It sends nothing until
 //!    its size has settled; then one [`SessionRequest::Resize`] and the subscribe request.
 //! 3. Hand everything that arrives to [`SessionView::receive`] **in wire order**
@@ -24,7 +26,8 @@
 //!    [`SessionMessage::RowsFailed`] for a row request that got an error or no answer, the
 //!    session's modes, and [`SessionMessage::ConnectionReset`] first on every new connection.
 //!    The transport owns every timeout (see `console_render::document`).
-//! 4. Install [`default_key_bindings`], or bind the actions of this module to other keys.
+//! 4. Install [`default_key_bindings`], or bind the actions of this module to other keys;
+//!    turn passthrough on and off with [`SessionView::set_passthrough`].
 //! 5. Show the question for [`SessionView::pending_paste`] and answer it with
 //!    [`SessionView::confirm_paste`].
 //! 6. Perform the [`BlockAction`](crate::blocks::BlockAction)s that arrive as
@@ -34,9 +37,18 @@
 //!
 //! One frame is one plan of the document model and work proportional to the blocks and rows
 //! of that plan (spec §5.6, §14.3 Spike B). Row snapshots are kept per block revision and
-//! row range; header content is kept per revision for closed blocks and derived on every
-//! frame for a running one (its running time is content). The caches hold the blocks of the
-//! last plan and nothing else. [`SessionViewStats`] has the counters.
+//! row range. Header content is kept for closed blocks while **everything it was derived
+//! from** is equal: trust, lifecycle, command metadata, the execution environment; not the
+//! revision, because a block's trust changes without it (contract C-1.3). A running block's
+//! content is derived on every frame (its running time is content). The caches hold the
+//! blocks of the last plan and nothing else. [`SessionViewStats`] has the counters.
+//!
+//! # What a header offers (spec §4.6)
+//!
+//! Only what the view can stand behind: no Copy command and no Rerun for a command whose
+//! text the model had to cut (it is not the command that ran; a note under the header says
+//! so, and such an action is dropped if it arrives all the same), and no collapse toggle in
+//! the header's actions for a block the model does not collapse.
 //!
 //! # Size (spec §5.5 item 6)
 //!
@@ -57,11 +69,28 @@
 //! While the alt screen is shown (spec §5.7) the list is not drawn and does not scroll; it
 //! comes back at the position it had.
 //!
+//! Input returns to the newest output: bytes sent to the session while the pane is scrolled
+//! up (a key, a paste) jump to the bottom and follow again.
+//!
+//! # Keyboard and mouse (spec §7.4, §5.7)
+//!
+//! [`default_key_bindings`] has the key contract. A key that types while a block header, an
+//! action or a control has the focus goes to the terminal, focus and key; Enter and Space
+//! activate the focused control instead.
+//!
+//! **Mouse modes apply on the alt screen only.** The input element reports cells relative to
+//! the pane, which is the program's screen there. In the block list the screen starts under
+//! a header, down a scrolled list, so a report would name the wrong cell; none is sent, the
+//! wheel scrolls the list, and clicks are the view's. (The input element needs an origin
+//! for its grid before this can change.)
+//!
 //! # Idle (spec §2.4 M-07)
 //!
 //! A frame is drawn when a message arrived, the user did something, the pane changed, or a
-//! frame asked for one more (a size to confirm, a height to correct; bounded). Besides that
-//! there are three timers, and each exists only while it has something to do:
+//! frame asked for one more: to confirm a size (exactly one), or to correct a height (a few
+//! at most, bounded). [`SessionViewStats::self_requested_frames`] counts them; at rest there
+//! are none. Besides that there are three timers, and each exists only while it has
+//! something to do:
 //!
 //! * the document model's `next_wakeup` (a row fetch to repeat), one timer;
 //! * the running-time tick of a command header, once per second, only while the header of a

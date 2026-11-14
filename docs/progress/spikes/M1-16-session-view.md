@@ -34,8 +34,31 @@ shows it.
 
 `cx.notify()` during a draw is dropped by GPUI (`window.rs`, `invalidate_view`). A frame that
 wants another one sets `BuiltFrame::wants_frame`; the element asks through `Window::defer`.
-At most 8 frames in a row may do so (`MAX_FRAME_STREAK`), so a disagreement between this code
-and the model cannot draw forever.
+There are two kinds of reason, and they are kept apart (`frame::Wants`):
+
+- **progress**: a size to confirm, or blocks still waiting for a first height estimate. Finite
+  by construction (a size needs exactly one confirming frame; the list gets shorter), and
+  never capped. (Review round: the confirmation used to count against the cap, so after
+  eight frames of a drag the last size was never confirmed.)
+- **correction**: a height laid out differs from the plan's. At most 8 frames in a row may ask
+  for this (`MAX_FRAME_STREAK`), so a disagreement between this code and the model cannot
+  draw forever.
+
+`SessionViewStats::self_requested_frames` counts both; every idle test asserts that it does
+not move.
+
+### Requests leave by a task
+
+`Shared::send` queues a request and a task on the UI thread hands the queue to the transport
+when the current update has returned. The view sends while it is being updated and while a
+frame is drawn; a transport that answers at once (an in-process daemon, a test double) would
+otherwise call `SessionView::receive` on a view in the middle of an update, which GPUI
+answers with a panic. Queued, `receive` from inside `send` is simply allowed
+(`rules::a_transport_may_answer_from_inside_send`). Order is kept: one queue, one loop, and
+a request queued while the transport runs is handed over by the same loop. The alternative
+(assert in debug, drop in release) would have kept a contract that the type system cannot
+show; the cost of the queue is that input bytes leave when the event handler has returned,
+not inside it.
 
 ## 2. Caches
 
@@ -45,7 +68,7 @@ Per block of the last plan (`cache::BlockCache`, dropped when the block leaves t
 |---|---|---|
 | row snapshot (`Arc<GridSnapshot>`) | block revision, layout epoch, row range, which rows are loaded, columns | a cursor change copies the rows and keeps the snapshot revision, so the accessibility text is not rebuilt |
 | shaping cache (`GridCache`) | one per region | the painter's contract: sharing one cache between regions would discard every other region's rows each frame |
-| header content (`Arc<HeaderContent>`) | block revision, collapsed, row count | **closed blocks only**; a running block's content is derived on every frame (STATUS F-43) |
+| header content (`Arc<HeaderContent>`) | **every input**: block id, command metadata, lifecycle, trust, execution environment, collapsed, row count, "command was cut", "collapsing does something" | **closed blocks only**; a running block's content is derived on every frame (STATUS F-43). The revision is not the key: trust changes without it (contract C-1.3, and a snapshot at the same revision). The kept `CommandHeaderModel` is taken apart without `..`, so a new field does not compile until it is compared (`cache::CommandChrome::derived_from`) |
 | header height | block revision, layout epoch | measured by the layout |
 
 Rows are clipped to the pane's columns **before** they are copied (`convert::grid_row`), so a
@@ -66,15 +89,33 @@ terminal never declines PageUp. The contract instead:
 
 | Keys | Context | Action |
 |---|---|---|
-| Shift+PageUp/PageDown/Home/End | `SessionView && !alt_screen` | scroll |
-| F6 | `SessionView && !alt_screen` | focus the first block header |
+| Shift+PageUp/PageDown/Home/End | `SessionView && !alt_screen && !passthrough` | scroll |
+| F6 | `SessionView && !alt_screen && !passthrough` | focus the first block header |
 | PageUp/PageDown/Home/End, Tab, Shift+Tab, Escape | `SessionView && !TerminalInput` | scroll; next/previous stop; back to the terminal |
 
-Plain paging keys, Tab and Escape in the terminal are the session's.
+Plain paging keys, Tab and Escape in the terminal are the session's. **Plain End is the
+shell's key** (end of line); Shift+End returns to the newest output. This differs from the
+wording of spec §7.2 ("pressing End re-enables it"): in a terminal, End has to reach the
+shell. Typing does what §7.2 wants: input that is sent while the pane is scrolled up returns
+it to the bottom (so does End, as input).
+
+**Passthrough** (spec §7.4 priority 2): `SessionView::set_passthrough(true)` puts `passthrough`
+into the key context of the view and of the terminal; the first two rows then do not match
+(GPUI evaluates `!` against the whole context stack) and the keys reach the encoder.
 
 **Focus.** The block chrome is *not* inside `TerminalInput::element` (its child must not be
 focusable): the chrome is painted after the terminal, as siblings. A header that had the
-focus and leaves the screen gives the focus back to the terminal (`on_focus_lost`).
+focus and leaves the screen gives the focus back to the terminal (`on_focus_lost`). A key
+that types while a header, an action or a control has the focus moves the focus to the
+terminal and is delivered there; Enter and Space activate the control instead.
+
+**Mouse.** Mouse modes are passed to `TerminalInput` **only while the alt screen is shown**.
+Its cells are relative to the pane, which is the program's screen there. In the block list
+the screen starts under a header, down a scrolled list, above a remainder: a report would
+name a cell the program did not draw. Until the input element can be given the screen's
+origin (request 5), a mouse mode on the primary screen reports nothing: the wheel scrolls
+the list and clicks are the view's. This is a known limitation for programs that use the
+mouse without the alt screen (`fzf --height`, some prompts).
 
 **Anchoring.** One rule beyond the model's: a block that was never laid out and whose rows
 start above the pane is drawn as the model has it; then it is given an ordinary header's
@@ -108,8 +149,8 @@ Pane 800 × 600 logical pixels, test text system. `tests/session/scale.rs`.
 | model block-table visits per frame | 28 | 28 |
 | height-index node visits per frame | 52 | 63 |
 | one page scroll: frames / requests / rows converted / block visits | 4 / 8 / 44 / 121 | 4 / 8 / 44 / 121 |
-| view caches | 4,263 B | 4,361 B |
-| time per steady frame (indicative) | 1.1 ms | 1.4 ms |
+| view caches (row snapshots and content text) | 4,455 B | 4,553 B |
+| time per steady frame (indicative) | 0.8 ms | 0.8 ms |
 
 Idle (`tests/session/idle.rs`, simulated time): quiet session 0 frames in 10 minutes; running
 header on screen 10 frames in 10 s; running header scrolled away 0; failed fetch 1 frame at
@@ -136,17 +177,28 @@ tests, so `a_block_first_seen_at_the_top_edge_gets_its_header_above_the_pane` an
    every block whose chrome was never measured.
    *Workaround here:* `SessionView::premeasure` calls `set_measured` with an estimate for
    blocks named in deltas and for row-less blocks of a snapshot (at most 4,096 per frame).
+   The list of waiting blocks holds at most `max_blocks` ids and loses none of a live block:
+   when it is full, ids of blocks that are gone and repeated ids are taken out first.
 2. **`console_render::document`: `AltScreenView::revision: u64`**, raised by every patch.
    *Workaround:* a counter raised on every delta and subscribe response.
 3. **`console_render::document`: collapsing a block below the limit**, for example
    `set_collapsed(block, Option<bool>)`. Today `ToggleCollapse` changes nothing for a block
-   that would not collapse by itself.
+   that would not collapse by itself, so the view takes it out of the header's actions
+   there (lead's decision).
+3a. **`console_ui::blocks`: draw the collapse toggle only when `HeaderContent::actions` has
+   it.** `header_element` (`blocks/header.rs:157-170`) draws the toggle button
+   unconditionally and filters `actions` only for the other buttons. **Until that line
+   changes, the toggle is still painted on a block the model does not collapse**; pressing
+   it does nothing. The view's part is done and tested
+   (`rules::collapsing_is_offered_only_where_the_model_collapses` asserts the content); the
+   assertion on the painted button belongs in that test once the chrome honours the list.
 4. **`console_ui::input` (M1-14): `TerminalInput::set_tab_stop(bool)`.** GPUI reads
    `tab_stop` from the tracked copy of the focus handle, which is private. Without it the
    terminal is not a tab stop: Shift+Tab from the first header wraps to the last control.
 5. **`console_ui::input`: an origin for the cell grid**, for example
    `set_grid_offset(Point<Pixels>)`. Mouse cells are relative to the pane; in the block list
-   the active block's screen does not start at the pane's top. Exact on the alt screen.
+   the active block's screen does not start at the pane's top. Until then mouse modes are
+   withheld outside the alt screen (§3 "Mouse").
 6. **`console_ui::blocks` (M1-11): `CommandHeaderModel::command_truncated: bool`**, so the
    header does not offer Copy command and Rerun for a cut command. *Workaround:* the view
    removes the two actions from the built `HeaderContent` and drops the action if it arrives.
@@ -155,8 +207,11 @@ tests, so `a_block_first_seen_at_the_top_edge_gets_its_header_above_the_pane` an
 
 ## 6. Open design points
 
-- F6 as the default key that leaves the terminal for the block chrome (TUI programs use F6).
-- Typing while a header has the focus goes nowhere; Escape returns to the terminal.
+- F6 as the default key that leaves the terminal for the block chrome (TUI programs use F6;
+  passthrough gives it back to them).
+- Plain End is the shell's; Shift+End jumps to the bottom (differs from §7.2's wording).
+- No mouse reports outside the alt screen (§3 "Mouse").
+- The collapse toggle is still painted where it does nothing (request 3a).
 - The status line covers the first row of the pane.
 - `Text`, `Image`, `Table` and `Error` blocks are shown as error blocks until they have
   renderers.
@@ -208,6 +263,8 @@ impl SessionView {
     pub fn paste(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>);
     pub fn paste_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>);
     pub fn input_handler(&self) -> TerminalInputHandler;
+    pub fn set_passthrough(&mut self, passthrough: bool, cx: &mut Context<Self>);
+    pub fn passthrough(&self) -> bool;
     pub fn scroll_pages(&mut self, pages: i32, cx: &mut Context<Self>);
     pub fn scroll_rows(&mut self, rows: i32, cx: &mut Context<Self>);
     pub fn scroll_to_top(&mut self, cx: &mut Context<Self>);
@@ -228,8 +285,8 @@ pub const KEY_CONTEXT: &str = "SessionView";  pub const ALT_SCREEN_CONTEXT: &str
 ## 8. For the connection worker (WP M0-10)
 
 1. Once per application: `cx.bind_keys(console_ui::session::default_key_bindings())`.
-2. Implement `SessionTransport::send`: queue and return; never call `SessionView::receive`
-   from inside it.
+2. Implement `SessionTransport::send`: it must not block. It is called from a task on the UI
+   thread, never from inside an update of the view, so it may call `SessionView::receive`.
 3. Create the view on the UI thread:
    `cx.new(|cx| SessionView::new(document_id, Box::new(transport), SessionViewOptions { exec_env, ..Default::default() }, window, cx))`,
    put the entity into the pane, and focus it through `Focusable`.
@@ -240,7 +297,55 @@ pub const KEY_CONTEXT: &str = "SessionView";  pub const ALT_SCREEN_CONTEXT: &str
    `SessionInput`; `Resize` → `SessionResize`; `Action` → perform it (`Rerun`: insert the
    original command without submitting).
 5. Deliver with `entity.update(cx, |view, cx| view.receive(message, cx))`, **in wire order**:
-   `Delta` frames and row responses in the order the daemon sent them; `Modes` from
-   `SessionEvent.session.modes`; `ConnectionReset` first on every new connection, and when a
-   subscribe request times out.
+   `ConnectionReset` first on every new connection, and when a subscribe request times out.
 6. Show the question for `pending_paste()`; answer with `confirm_paste(bool, window, cx)`.
+
+From the review, for the wiring package:
+
+- **One ordered inbound stream.** Row responses and deltas reach `receive` in the order the
+  daemon sent them (contract C-1.2): one queue from the connection to the UI thread, not one
+  per message kind.
+- **An entity-to-worker queue that never drops or reorders input.** The view hands requests
+  over in order; when the worker's queue is full, input bytes must wait or the connection
+  must be reset, never be dropped or overtaken. Document requests may be coalesced only as
+  the model allows (it sends each once).
+- **Replay the last `Resize` at the start of every connection, before the subscribe.** The
+  view sends a size once per settled size and not again after `ConnectionReset`; the
+  transport keeps the last one (`SessionView::grid_size` has it too).
+- **`Modes` after every subscribe and resubscribe**, from `SessionEvent.session.modes`
+  (converted to `console_input::TerminalModes`), and whenever they change.
+- **Unsubscribe when the transport is dropped** (`DocumentUnsubscribe`): dropping the view
+  sends nothing itself (spec §4.5).
+- **Block actions go to the pane's owner on the UI thread**: `SessionRequest::Action` is the
+  user's request; the transport does not perform it on the worker.
+- **Passthrough is exposed**: `SessionView::set_passthrough` / `passthrough`; the
+  application's own bindings should carry `&& !passthrough` as the view's do.
+
+## 9. Review round: what changed, and the expectations that changed with it
+
+Fixed: header content is kept by its inputs, not by the revision (blocker 1); a size is
+confirmed however long the drag (blocker 2); the cut-command rule is tested in the view, in
+the unit and in the hostile property (blocker 3); mouse modes are withheld outside the alt
+screen; the collapse toggle is taken out of the actions where it does nothing; passthrough;
+typing from a header and while scrolled up; requests leave by a task; first height estimates
+lose nothing; `cache_bytes` counts what its doc says; a dropped view and a hidden or
+off-screen cursor have tests.
+
+Expectations of existing tests that changed, each because a decision changed the behaviour:
+
+| Test | Was | Is | Why |
+|---|---|---|---|
+| `flow::a_scripted_session_shows_what_the_model_says` | header content equals the chrome's content | equals it without `ToggleCollapse` | no toggle on a block the model does not collapse (decision 5) |
+| `io::the_mouse_and_the_wheel_go_where_the_modes_say` | a mouse mode on the primary screen reports presses and the wheel | it reports nothing and the wheel scrolls the list; reports only on the alt screen | pane-relative cells are wrong in the block list (decision 4) |
+| `io::focus_goes_from_the_list_…` | `x` on a focused header types nothing; `x` in the terminal at the start | Enter on a header does nothing (the `x` cases moved to `rules::typing_on_a_block_header_goes_to_the_terminal` with the opposite result) | typing returns to the terminal, and typing while scrolled up returns to the bottom, which would have removed the "jump to bottom" stop this test walks to (decision 7) |
+| every test of `idle.rs` | no animation frame | also: `self_requested_frames` does not move | a bounded burst must not pass for rest (blocker 2) |
+| `hostile::…` `check` | bounds only | also: offered actions, notes and trust follow the model's flags | blocker 3 |
+
+No assertion was weakened. One new test was written too strictly and corrected before it was
+committed: a trust downgrade may take two frames, not one, because the badge makes the
+header taller (the first frame already shows it; `cache`'s unit test pins that).
+
+Seeded defects of this round (one at a time): trust not compared; the size confirmation
+under the cap; Copy command and Rerun offered for a cut command; the same forwarded; mouse
+modes on the primary screen; the toggle always offered; typing does not jump; the blink of
+an off-screen cursor. All eight failed tests at once.
