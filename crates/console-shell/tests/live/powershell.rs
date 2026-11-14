@@ -1,0 +1,628 @@
+//! PowerShell-only tests: profile loading and execution policy (required test 10), a nested
+//! shell (required test 12), exit codes, long and multi-line command lines, cursor-position
+//! requests, and the open-channel variant.
+//!
+//! PowerShell runs the user's profiles itself, before the `-Command` text. These tests check
+//! that Console's text leaves the result alone, and they pin down the gap that this order
+//! has: a program that a profile starts inherits the nonce (review finding 1; the decided fix
+//! is blocked, see `known_gap_a_program_started_by_a_profile_inherits_the_nonce`).
+//!
+//! How profiles are tested without touching a user file: PowerShell derives `$PROFILE` from
+//! the Documents folder, and Windows derives that from `%USERPROFILE%`. The session runs with
+//! `USERPROFILE` pointing at a temporary directory, so the profiles are files the test wrote.
+
+use std::time::{Duration, Instant};
+
+use console_shell::{IntegrationLevel, ShellKind, VerifiedMarker, remote_install_snippet};
+
+use crate::flow::{osc_texts, squeeze};
+use crate::harness::{
+    Home, Options, START_TIMEOUT, STEP_TIMEOUT, Shell, Target, briefs, find, find_all, git_bash,
+    scan_7711, serial, verified,
+};
+
+/// The directory of the current user's profiles below the home directory.
+fn profile_dir(target: Target) -> &'static str {
+    match target {
+        Target::Pwsh => "Documents\\PowerShell",
+        _ => "Documents\\WindowsPowerShell",
+    }
+}
+
+/// The current-user, all-hosts profile (`$PROFILE.CurrentUserAllHosts`).
+fn profile_path(target: Target) -> String {
+    format!("{}\\profile.ps1", profile_dir(target))
+}
+
+/// The current-user, current-host profile (`$PROFILE` itself). PowerShell loads it after the
+/// all-hosts one.
+fn host_profile_path(target: Target) -> String {
+    format!("{}\\Microsoft.PowerShell_profile.ps1", profile_dir(target))
+}
+
+/// A profile as users write them. It records each load, starts a child process and writes
+/// down whether that child saw the nonce, and defines a prompt, a function, an alias, and two
+/// variables (one without a scope prefix: it is global only if the file is dot-sourced into
+/// the global scope, as PowerShell does).
+const PROFILE: &str = r#"Add-Content -LiteralPath (Join-Path $env:USERPROFILE 'profile-loads.txt') -Value 'all-hosts'
+$child = & cmd.exe /d /c "if defined CONSOLE_NONCE (echo child-sees-the-nonce) else (echo child-is-clean)"
+$inside = if (Test-Path Env:CONSOLE_NONCE) { 'profile-sees-the-nonce' } else { 'profile-is-clean' }
+Set-Content -LiteralPath (Join-Path $env:USERPROFILE 'profile-child.txt') -Value "$child $inside"
+function prompt { 'TESTPROMPT' + '> ' }
+function Get-ProfileThing { 'thing-' + 'from-profile' }
+Set-Alias -Name pthing -Value Get-ProfileThing
+$ProfileScoped = 'scoped-' + 'variable'
+$global:ProfileMark = 'profile-' + 'ran'
+"#;
+
+/// The second profile PowerShell loads.
+const HOST_PROFILE: &str = "Add-Content -LiteralPath (Join-Path $env:USERPROFILE 'profile-loads.txt') -Value 'current-host'\n\
+$HostProfileSaw = 'saw-' + $ProfileMark\n";
+
+/// One line that shows what the profiles left behind, between `<<` and `>>`. The typed text
+/// contains no `<<`, so the echo of the typing cannot be taken for the answer.
+const PROFILE_STATE: &str = "'<' + '<' + (pthing) + '|' + $ProfileScoped + '|' + $ProfileMark + '|' + $HostProfileSaw + '|' + (Get-Alias pthing).Definition + '|' + (Split-Path -Leaf $PROFILE.CurrentUserAllHosts) + '|' + (Split-Path -Leaf $PROFILE) + '>' + '>'";
+
+/// What [`PROFILE_STATE`] prints when both profiles were loaded as PowerShell loads them.
+const PROFILE_STATE_EXPECTED: &str = "thing-from-profile|scoped-variable|profile-ran|saw-profile-ran|Get-ProfileThing|profile.ps1|Microsoft.PowerShell_profile.ps1";
+
+/// Prints the process-scope execution policy, which is where `-ExecutionPolicy` puts it.
+/// `Get-ExecutionPolicy` would load a module, and under `Restricted` PowerShell 7 asks its
+/// publisher question for that module too.
+const POLICY: &str = "'policy=' + $env:PSExecutionPolicyPreference + '.'";
+
+/// The profiles that ran, in order.
+fn loads(home_path: &std::path::Path) -> Vec<String> {
+    std::fs::read_to_string(home_path.join("profile-loads.txt"))
+        .map(|text| text.lines().map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
+/// The text between the first `start` and the following `end` in `text`.
+fn between(text: &str, start: &str, end: &str) -> Option<String> {
+    let from = text.find(start)? + start.len();
+    let to = from + text[from..].find(end)?;
+    Some(text[from..to].to_owned())
+}
+
+/// The text between the last `<<` and the following `>>` in `bytes`.
+fn between_marks(bytes: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let start = text.rfind("<<")? + 2;
+    let end = start + text[start..].find(">>")?;
+    Some(text[start..end].to_owned())
+}
+
+macro_rules! for_powershells {
+    ($name:ident, $body:path) => {
+        mod $name {
+            use crate::harness::Target;
+
+            #[test]
+            fn pwsh() {
+                $body(Target::Pwsh);
+            }
+
+            #[test]
+            fn windows_powershell() {
+                $body(Target::WindowsPowerShell);
+            }
+        }
+    };
+}
+
+/// What the profiles leave behind in a PowerShell that Console did not touch: started with
+/// the same home and the same arguments, no injection. The reference for the test below.
+fn profile_state_without_console(target: Target) -> Option<String> {
+    let home = Home::new();
+    home.write(&profile_path(target), PROFILE);
+    home.write(&host_profile_path(target), HOST_PROFILE);
+    let options = Options {
+        args: &["-NoLogo", "-ExecutionPolicy", "RemoteSigned"],
+        no_injection: true,
+        ..Options::default()
+    };
+    let mut shell = Shell::start(target, home, &options)?;
+    // No markers here: the profile's prompt text says that the shell is ready.
+    let ready = shell.wait_text("TESTPROMPT> ", 0, START_TIMEOUT);
+    shell.type_line(PROFILE_STATE);
+    let answered = shell.wait_text(">>", ready, STEP_TIMEOUT);
+    let state = between_marks(&shell.cap.snapshot()[..answered + 2]).expect("an answer");
+    shell.finish();
+    Some(state)
+}
+
+/// Required test 10, first half: with `-NoExit -Command`, PowerShell loads the profiles by
+/// itself, each exactly once, in its own order, before Console's text runs. The text does not
+/// load them again and does not disturb what they define: the profile's function, alias,
+/// variables and prompt are there afterwards, and `$PROFILE` has its note properties. The
+/// answer is the same as from a PowerShell without Console.
+fn profiles_load_once_and_leave_what_powershell_leaves(target: Target) {
+    let _serial = serial();
+    let Some(reference) = profile_state_without_console(target) else { return };
+    assert_eq!(reference, PROFILE_STATE_EXPECTED, "PowerShell without Console");
+
+    let home = Home::new();
+    let home_path = home.path().to_path_buf();
+    home.write(&profile_path(target), PROFILE);
+    home.write(&host_profile_path(target), HOST_PROFILE);
+    // The user's own arguments: local scripts may run. Console adds no policy to them, and
+    // no profile switch.
+    let options =
+        Options { args: &["-NoLogo", "-ExecutionPolicy", "RemoteSigned"], ..Options::default() };
+    let Some(mut shell) = Shell::start(target, home, &options) else { return };
+    assert!(!shell.plan.args.contains(&"-NoProfile".to_owned()), "{:?}", shell.plan);
+
+    let boot = shell.boot();
+    assert_eq!(briefs(&boot), ["H", "W", "P", "I"]);
+    assert_eq!(loads(&home_path), ["all-hosts", "current-host"], "each profile once, in order");
+
+    // The user's prompt function still draws the prompt, between P and I.
+    let bytes = shell.cap.snapshot();
+    let (p, i) = (&boot[2], &boot[3]);
+    assert_eq!(String::from_utf8_lossy(&bytes[p.end..i.start]), "TESTPROMPT> ");
+
+    // What the user's history holds before they have typed anything. PowerShell records the
+    // `-Command` text there; taking it out again would need `Clear-History` in that text.
+    let ran = shell.run("'hist=' + @(Get-History).Count + '.'");
+    let history = between(&ran.output_text(), "hist=", ".").unwrap_or_default();
+    eprintln!("MEASURE [{target:?}] Get-History entries before the first command: {history}");
+
+    // What the profiles defined is there, exactly as without Console.
+    let ran = shell.run(PROFILE_STATE);
+    assert_eq!(between_marks(&ran.output).as_deref(), Some(reference.as_str()));
+    assert_eq!(loads(&home_path).len(), 2, "running commands loads no profile again");
+    shell.finish();
+}
+for_powershells!(
+    test10_profiles_load_once_and_leave_what_powershell_leaves,
+    crate::powershell::profiles_load_once_and_leave_what_powershell_leaves
+);
+
+/// **Known gap, pinned so that it cannot be forgotten** (review finding 1, open; spec §5.4
+/// rule 2, §6.6 "Console-internal secrets are never exported", ADR-008 decision 4).
+///
+/// PowerShell runs the profiles before the `-Command` text and has no hook before them, so
+/// while a profile runs `CONSOLE_NONCE` is still in the environment: the profile's code and
+/// every program it starts can read it. After the first prompt it is gone (test 9).
+///
+/// The decided fix, to start PowerShell with `-NoProfile` and to load the profiles from the
+/// text once the nonce is out of the environment, is written (commit 552e733) and not in
+/// use: Microsoft Defender classifies that command line as `Trojan:Win32/ClickFix.ZZI!MTB`
+/// and refuses to start PowerShell. This test asserts what happens today. When the gap is
+/// closed it fails, and its expectation becomes `child-is-clean profile-is-clean`.
+fn known_gap_a_program_started_by_a_profile_inherits_the_nonce(target: Target) {
+    let _serial = serial();
+    let home = Home::new();
+    let home_path = home.path().to_path_buf();
+    home.write(&profile_path(target), PROFILE);
+    let options =
+        Options { args: &["-NoLogo", "-ExecutionPolicy", "RemoteSigned"], ..Options::default() };
+    let Some(mut shell) = Shell::start(target, home, &options) else { return };
+    shell.boot();
+    let seen =
+        std::fs::read_to_string(home_path.join("profile-child.txt")).expect("the profile ran");
+    eprintln!("MEASURE [{target:?}] during a profile: {}", seen.trim());
+    assert_eq!(seen.trim(), "child-sees-the-nonce profile-sees-the-nonce");
+
+    // From the first prompt on, neither the shell nor a child has it.
+    let ran = shell.run("cmd /d /c \"if defined CONSOLE_NONCE (echo later-child-sees-it) else (echo later-child-is-clean)\"");
+    assert!(ran.output_text().contains("later-child-is-clean"), "{}", ran.output_text());
+    shell.finish();
+}
+for_powershells!(
+    test10_known_gap_a_program_started_by_a_profile_inherits_the_nonce,
+    crate::powershell::known_gap_a_program_started_by_a_profile_inherits_the_nonce
+);
+
+/// A profile with an error in it. PowerShell shows the error and goes on: after an error in
+/// one statement with the next statement, after a `throw` with the next profile. Console's
+/// text runs after all of that and the session is integrated all the same.
+fn a_failing_profile_fails_as_in_powershell(target: Target) {
+    let _serial = serial();
+    let home = Home::new();
+    home.write(
+        &profile_path(target),
+        "$global:StepA = 'a'\n\
+         [int]::Parse('not-a-number')\n\
+         $global:StepB = 'b'\n\
+         throw ('profile-' + 'boom')\n\
+         $global:StepC = 'c'\n",
+    );
+    home.write(&host_profile_path(target), "$global:StepD = 'd'\n");
+    let options =
+        Options { args: &["-NoLogo", "-ExecutionPolicy", "RemoteSigned"], ..Options::default() };
+    let Some(mut shell) = Shell::start(target, home, &options) else { return };
+
+    let boot = shell.boot();
+    assert_eq!(briefs(&boot), ["H", "W", "P", "I"], "the integration is active all the same");
+    let start_up = squeeze(&shell.cap.snapshot()[..boot[0].start]);
+    assert!(start_up.contains("profile-boom"), "the exception is shown: {start_up}");
+    assert!(start_up.contains("not-a-number") || start_up.contains("Parse"), "{start_up}");
+
+    // The statement after the first error ran, the one after the throw did not, and the
+    // second profile was loaded.
+    let ran =
+        shell.run("'<' + '<' + $StepA + '|' + $StepB + '|' + $StepC + '|' + $StepD + '>' + '>'");
+    assert_eq!(between_marks(&ran.output).as_deref(), Some("a|b||d"));
+    shell.finish();
+}
+for_powershells!(
+    test10_a_failing_profile_fails_as_in_powershell,
+    crate::powershell::a_failing_profile_fails_as_in_powershell
+);
+
+/// Required test 10, second half (spec §5.4: "PowerShell injection MUST work under the
+/// default execution policy without changing it"): under `Restricted`, which blocks every
+/// script file including the profile, the inline bootstrap still integrates the session.
+///
+/// What "integrates" means depends on PowerShell itself. Windows PowerShell 5.1 loads
+/// PSReadLine under `Restricted`, and the session is fully integrated. PowerShell 7.5 refuses
+/// PSReadLine's own format file under `Restricted` (it asks about the "untrusted publisher"
+/// first, then says "Cannot load PSReadline module"), with or without Console. The script
+/// then reports prompts, exit codes and the directory, and says so in its hello: `partial`.
+fn integrates_under_restricted_policy(target: Target) {
+    let _serial = serial();
+    let home = Home::new();
+    let home_path = home.path().to_path_buf();
+    home.write(&profile_path(target), PROFILE);
+    let options = Options { args: &["-ExecutionPolicy", "Restricted"], ..Options::default() };
+    let Some(mut shell) = Shell::start(target, home, &options) else { return };
+
+    // PowerShell may ask its publisher question before anything of Console's runs. The test
+    // answers like a user who presses Enter: the default, "Do not run".
+    let nonce = shell.nonce.clone();
+    let mut answered = 0;
+    loop {
+        let question = shell
+            .cap
+            .wait_until(shell.left(START_TIMEOUT), |bytes| {
+                if !verified(bytes, &nonce).is_empty() {
+                    return Some(None);
+                }
+                let asked = find_all(bytes, b"(default is \"D\"):").len();
+                (asked > answered).then_some(Some(asked))
+            })
+            .unwrap_or_else(|| panic!("neither a hello nor a question:\n{}", shell.dump()));
+        match question {
+            None => break,
+            Some(asked) => {
+                answered = asked;
+                shell.send(b"\r");
+            }
+        }
+    }
+
+    let boot = shell.boot();
+    assert_eq!(briefs(&boot), ["H", "W", "P", "I"]);
+    let VerifiedMarker::Hello { level, .. } = boot[0].marker.clone() else {
+        panic!("first marker is {:?}", boot[0].marker);
+    };
+    eprintln!(
+        "MEASURE [{target:?}] under -ExecutionPolicy Restricted: hello level {level:?}, \
+         {answered} publisher question(s) from PowerShell"
+    );
+    if target == Target::WindowsPowerShell {
+        assert_eq!(level, IntegrationLevel::Full);
+    }
+
+    // PowerShell itself tried the profile once and the policy refused it, as it does without
+    // Console. Nothing loaded it behind the policy's back.
+    let start_up = squeeze(&shell.cap.snapshot()[..boot[0].start]);
+    assert_eq!(
+        start_up.matches("runningscriptsisdisabled").count(),
+        1,
+        "one refusal for the one profile file: {start_up}"
+    );
+    assert_eq!(loads(&home_path).len(), 0, "the profile must not run under Restricted");
+
+    if level == IntegrationLevel::Full {
+        let ran = shell.run("echo ('con'+'sole-hi')");
+        assert_eq!(ran.names(), ["X(echo ('con'+'sole-hi'))", "E(0)", "W", "P"]);
+        assert!(ran.output_text().contains("console-hi"));
+        assert_eq!(shell.run("cmd /c exit 7").exit(), Some(7));
+        // The policy is what the user asked for: injection did not change it.
+        let ran = shell.run(POLICY);
+        assert!(ran.output_text().contains("policy=Restricted."), "{}", ran.output_text());
+    } else {
+        // Prompt-only: the command end and its exit code, but no output start and no
+        // command line, because none is known (spec §5.4 rule 6).
+        let (names, bytes) = shell.run_prompt_only("echo ('con'+'sole-hi')");
+        assert_eq!(names, ["E(0)"]);
+        assert!(find(&bytes, b"console-hi").is_some());
+        let (names, _) = shell.run_prompt_only("cmd /c exit 7");
+        assert_eq!(names, ["E(7)"]);
+        assert_eq!(shell.enter_blank(""), ["W", "P"], "Enter on an empty line claims no command");
+        let (_, bytes) = shell.run_prompt_only(POLICY);
+        assert!(find(&bytes, b"policy=Restricted.").is_some());
+    }
+    assert_eq!(loads(&home_path).len(), 0);
+    shell.finish();
+}
+for_powershells!(
+    test10_integrates_under_restricted_policy,
+    crate::powershell::integrates_under_restricted_policy
+);
+
+/// `-NoProfile` stays the user's decision: nothing loads the profile for them.
+fn no_profile_is_respected(target: Target) {
+    let _serial = serial();
+    let home = Home::new();
+    let home_path = home.path().to_path_buf();
+    home.write(&profile_path(target), PROFILE);
+    let options =
+        Options { args: &["-NoProfile", "-ExecutionPolicy", "RemoteSigned"], ..Options::default() };
+    let Some(mut shell) = Shell::start(target, home, &options) else { return };
+    assert_eq!(briefs(&shell.boot()), ["H", "W", "P", "I"]);
+    assert_eq!(shell.run("echo ('con'+'sole-hi')").exit(), Some(0));
+    assert_eq!(loads(&home_path).len(), 0);
+    // The switch is the user's own; Console adds none.
+    let switches = shell.plan.args.iter().filter(|arg| arg.as_str() == "-NoProfile").count();
+    assert_eq!(switches, 1, "{:?}", shell.plan);
+    shell.finish();
+}
+for_powershells!(test10_no_profile_is_respected, crate::powershell::no_profile_is_respected);
+
+/// Required test 12: a nested shell started without injection (pwsh → Git Bash) produces no
+/// verified markers of its own, and cannot see the nonce.
+fn nested_git_bash_is_silent(target: Target) {
+    let _serial = serial();
+    let bash = git_bash();
+    if !bash.is_file() {
+        eprintln!("SKIP: Git Bash is not installed; the nested-shell test needs it.");
+        return;
+    }
+    let Some(mut shell) = Shell::start(target, Home::new(), &Options::default()) else { return };
+    shell.boot();
+
+    let typed_at = shell.cap.snapshot().len();
+    shell.type_line(&format!("& '{}' --login -i", bash.display()));
+    let inside =
+        shell.peek("the output start (X)", |m| matches!(m, VerifiedMarker::OutputStart { .. })).end;
+    // Git Bash's prompt ends with "$ ".
+    let prompt = shell.wait_text("$ ", inside, START_TIMEOUT);
+    shell.type_line("echo nested-$((40+2)) nonce=${CONSOLE_NONCE:-none}");
+    let answered = shell.wait_text("nested-42 nonce=none", prompt, STEP_TIMEOUT);
+    shell.wait_text("$ ", answered, STEP_TIMEOUT);
+    shell.type_line("exit");
+    let ran = shell.finish_run(typed_at);
+    assert_eq!(ran.exit(), Some(0));
+
+    // Between the outer X and E lies everything the nested shell wrote.
+    assert!(find(&ran.output, b"nested-42 nonce=none").is_some());
+    assert_eq!(scan_7711(&ran.output, &shell.nonce), Vec::new(), "no OSC 7711 from inside");
+    let inner = osc_texts(&ran.output, 0, ran.output.len());
+    assert!(
+        inner.iter().all(|osc| !osc.starts_with("133;") && !osc.starts_with("7711;")),
+        "the nested shell reported: {inner:?}"
+    );
+    shell.finish();
+}
+for_powershells!(test12_nested_git_bash_is_silent, crate::powershell::nested_git_bash_is_silent);
+
+/// ADR-008 decision 6: without a nonce the same script reports on the open channel
+/// (OSC 133 with `aid`, OSC 9;9 for the directory on Windows) and never on OSC 7711.
+fn open_channel_without_a_nonce(target: Target) {
+    let _serial = serial();
+    let snippet = remote_install_snippet(ShellKind::Pwsh).expect("snippet");
+    let start = snippet.find("@'\n").expect("here-string start") + 3;
+    let end = snippet.find("\n'@\n").expect("here-string end") + 1;
+    let home = Home::new();
+    let script = home.write("remote\\console.ps1", &snippet[start..end]);
+    let work = home.work();
+    let command = format!(". '{}'", script.display());
+    let options = Options {
+        // What a remote profile does, spelled out; no plan is involved.
+        args: &[
+            "-NoLogo",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-NoExit",
+            "-Command",
+            command.as_str(),
+        ],
+        no_injection: true,
+        ..Options::default()
+    };
+    let Some(mut shell) = Shell::start(target, home, &options) else { return };
+
+    let first =
+        shell.until_osc(0, "the first input start (133;B)", |osc| osc.text().starts_with("133;B"));
+    shell.type_line("echo ('con'+'sole-hi')");
+    let done = shell
+        .until_osc(first.end, "the command end (133;D)", |osc| osc.text().starts_with("133;D"));
+    let next = shell
+        .until_osc(done.end, "the next input start (133;B)", |osc| osc.text().starts_with("133;B"));
+    shell.type_line("cmd /c exit 7");
+    let failed =
+        shell.until_osc(next.end, "the command end (133;D)", |osc| osc.text().starts_with("133;D"));
+    let last = shell.until_osc(failed.end, "the next input start (133;B)", |osc| {
+        osc.text().starts_with("133;B")
+    });
+
+    let bytes = shell.cap.snapshot();
+    let texts = osc_texts(&bytes, 0, last.end);
+    // The `aid` is the shell's own `$PID`. It is not always the id of the process Console
+    // started: a pwsh installed as a .NET tool is a launcher that starts the real one.
+    let pid = texts[1].strip_prefix("133;A;aid=").expect("133;A with aid").to_owned();
+    assert!(!pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()), "{pid}");
+    if target == Target::WindowsPowerShell {
+        assert_eq!(pid, shell.session.pid().to_string());
+    }
+    let cwd = format!("9;9;{}", work.display());
+    assert_eq!(
+        texts,
+        [
+            cwd.clone(),
+            format!("133;A;aid={pid}"),
+            format!("133;B;aid={pid}"),
+            format!("133;C;aid={pid}"),
+            format!("133;D;0;aid={pid}"),
+            cwd.clone(),
+            format!("133;A;aid={pid}"),
+            format!("133;B;aid={pid}"),
+            format!("133;C;aid={pid}"),
+            format!("133;D;7;aid={pid}"),
+            cwd,
+            format!("133;A;aid={pid}"),
+            format!("133;B;aid={pid}"),
+        ]
+    );
+    assert!(find(&bytes, b"]7711;").is_none(), "no verified channel without a nonce");
+    shell.finish();
+}
+for_powershells!(open_channel_without_a_nonce, crate::powershell::open_channel_without_a_nonce);
+
+/// The exit code of `E` (spec §5.4 table: "derived from `$?`/`$LASTEXITCODE`"; rule 6: none
+/// is invented). `$LASTEXITCODE` keeps the code of the last native program for ever, so it
+/// counts only when a native program ran in this command line. The script tells by the
+/// identity of the stored value, which PowerShell replaces each time a native program exits.
+fn exit_codes_are_not_taken_from_a_stale_lastexitcode(target: Target) {
+    let _serial = serial();
+    let Some(mut shell) = Shell::start(target, Home::new(), &Options::default()) else { return };
+    shell.boot();
+
+    assert_eq!(shell.run("cmd /c exit 7").exit(), Some(7));
+    // A cmdlet that fails without an error record (`-ErrorAction Ignore`): `$?` is false and
+    // `$LASTEXITCODE` still says 7, from the command before. The command's code is 1.
+    let ran = shell.run(r"Get-Item C:\nope-nope-nope -ErrorAction Ignore");
+    assert_eq!(ran.exit(), Some(1), "a stale $LASTEXITCODE must not be reported");
+    // A cmdlet that fails with an error record.
+    assert_eq!(shell.run(r"Get-Item C:\nope-nope-nope").exit(), Some(1));
+    // The same native code twice in a row is still that code, both times.
+    assert_eq!(shell.run("cmd /c exit 7").exit(), Some(7));
+    assert_eq!(shell.run("cmd /c exit 7").exit(), Some(7));
+    // A native program that succeeds, then a cmdlet that fails: there is no code but 1.
+    let ran = shell.run(r"cmd /c exit 0; Get-Item C:\nope-nope-nope -ErrorAction Ignore");
+    assert_eq!(ran.exit(), Some(1));
+    // A native failure followed by a success is a success, as in every shell.
+    assert_eq!(shell.run("cmd /c exit 3; 'fine'").exit(), Some(0));
+    // The user's own view of the last native exit code is untouched by all this.
+    let ran = shell.run("'code=' + $LASTEXITCODE + '.'");
+    assert!(ran.output_text().contains("code=3."), "{}", ran.output_text());
+    shell.finish();
+}
+for_powershells!(
+    exit_codes_are_not_taken_from_a_stale_lastexitcode,
+    crate::powershell::exit_codes_are_not_taken_from_a_stale_lastexitcode
+);
+
+/// A command over several lines arrives in `X` with its line feeds (ADR-021 decision 4), and
+/// a command line longer than the payload limit is cut at 3000 bytes with the flag `t`.
+fn multi_line_and_long_command_lines(target: Target) {
+    let _serial = serial();
+    let Some(mut shell) = Shell::start(target, Home::new(), &Options::default()) else { return };
+    shell.boot();
+
+    // An open parenthesis makes PSReadLine ask for more input; its prompt for that is `>> `.
+    let typed_at = shell.cap.snapshot().len();
+    shell.type_line("echo ('multi-' +");
+    shell.wait_text(">> ", typed_at, STEP_TIMEOUT);
+    shell.type_line("'line')");
+    let ran = shell.finish_run(typed_at);
+    assert_eq!(ran.names(), ["X(echo ('multi-' +\n'line'))", "E(0)", "W", "P"]);
+    assert!(ran.output_text().contains("multi-line"), "{}", ran.output_text());
+
+    // A long line. Typing 3500 characters would make PSReadLine redraw the line 3500 times,
+    // so a key handler inserts the text and the test presses that key, then Enter.
+    let ran = shell.run(
+        "Set-PSReadLineKeyHandler -Key F8 -ScriptBlock { \
+         [Microsoft.PowerShell.PSConsoleReadLine]::Insert('(''' + ('x' * 3500) + ''').Length') }",
+    );
+    assert_eq!(ran.exit(), Some(0), "{}", ran.output_text());
+    let typed_at = shell.cap.snapshot().len();
+    shell.send(b"\x1b[19~");
+    shell.wait_text("xxxxxxxxxxxxxxxx", typed_at, STEP_TIMEOUT);
+    shell.send(b"\r");
+    let ran = shell.finish_run(typed_at);
+    let long = format!("('{}').Length", "x".repeat(3500));
+    match &ran.markers[0].marker {
+        VerifiedMarker::OutputStart { command: Some(command), truncated: true } => {
+            assert_eq!(command.len(), 3000);
+            assert!(long.starts_with(command.as_str()));
+        }
+        other => panic!("expected a truncated command line, got {other:?}"),
+    }
+    assert!(ran.output_text().contains("3500"), "the whole line ran: {}", ran.output_text());
+    shell.finish();
+}
+for_powershells!(
+    multi_line_and_long_command_lines,
+    crate::powershell::multi_line_and_long_command_lines
+);
+
+/// The claim of the spike report about cursor-position requests, as a test. After output it
+/// passes through without interpreting it (every OSC 7711), the pinned console host asks the
+/// terminal for the cursor position (`CSI 6 n`) when a program reads it, and waits for the
+/// report. A terminal that does not answer makes every command slower by that wait.
+///
+/// What is asserted is what holds on a busy machine as well: the requests are there, without
+/// an answer a command takes at least most of one wait (about 510 ms were measured), and the
+/// fastest unanswered command is slower than the fastest answered one. The medians are
+/// printed and not asserted.
+#[test]
+fn unanswered_cursor_requests_delay_every_command() {
+    let _serial = serial();
+    let target = Target::WindowsPowerShell;
+    let mut medians = Vec::new();
+    let mut fastest = Vec::new();
+    for mute_terminal in [false, true] {
+        let options = Options { mute_terminal, ..Options::default() };
+        let Some(mut shell) = Shell::start(target, Home::new(), &options) else { return };
+        if mute_terminal {
+            // A session without answers was once seen to stop reacting. If that happens
+            // here, say so after 20 seconds instead of using up the whole test.
+            shell.step_limit = Some(Duration::from_secs(20));
+        }
+        shell.boot();
+        let mut times = Vec::new();
+        for _ in 0..5 {
+            // Stay clear of the host's wait that follows the prompt: input typed during an
+            // unanswered request was seen to get lost once (spike report, §3.1).
+            std::thread::sleep(Duration::from_millis(1500));
+            let typed = Instant::now();
+            let ran = shell.run("echo ('con'+'sole-hi')");
+            times.push(typed.elapsed());
+            assert_eq!(ran.exit(), Some(0));
+        }
+        times.sort();
+        let bytes = shell.cap.snapshot();
+        let requests = find_all(&bytes, b"\x1b[6n").len();
+        let prompts = verified(&bytes, &shell.nonce)
+            .iter()
+            .filter(|seen| seen.marker == VerifiedMarker::PromptStart)
+            .count();
+        eprintln!(
+            "MEASURE [{target:?}] cursor requests {}: {requests} requests for {prompts} prompts; \
+             command round trip min {:?}, median {:?}, max {:?}",
+            if mute_terminal { "unanswered" } else { "answered" },
+            times[0],
+            times[2],
+            times[4]
+        );
+        assert!(requests >= prompts, "one request per prompt at least: {requests} < {prompts}");
+        if mute_terminal {
+            assert!(
+                times[0] >= Duration::from_millis(400),
+                "without an answer every command waits for the host: fastest was {:?}",
+                times[0]
+            );
+        }
+        medians.push(times[2]);
+        fastest.push(times[0]);
+        shell.finish();
+    }
+    // The comparison that cannot pass by accident on a slow machine: the same five commands,
+    // and the best case without answers is slower than the best case with them.
+    assert!(
+        fastest[1] > fastest[0],
+        "unanswered ({:?}) must be slower than answered ({:?})",
+        fastest[1],
+        fastest[0]
+    );
+    eprintln!(
+        "MEASURE [{target:?}] median command round trip: answered {:?}, unanswered {:?}",
+        medians[0], medians[1]
+    );
+}

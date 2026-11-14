@@ -91,6 +91,15 @@ The human works and plays on this PC while agents run. Therefore:
 - **Performance numbers taken while the machine is busy are indicative only.** Say so; do not
   present them as passing or failing a spec metric.
 - Use unique file names in the shared scratchpad directory (other agents write there too).
+- **Never tune anything against the machine's security software.** Microsoft Defender is
+  active here and belongs to the person using the machine. Run a launch line or script as it
+  is designed. If Defender (or any security software) refuses or flags something of ours
+  (`Access is denied` on process creation, a detection in `Get-MpThreatDetection`): stop at the
+  first refusal, try **no** variant to get past it, change no setting, add no exclusion, and
+  report it to the lead with the exact command line and the detection name. Never run commit
+  552e733 of the M1-06 branch or anything shaped like it (PowerShell with `-NoProfile` plus an
+  inline text that loads profile files or creates a nested PowerShell object). ADR-008
+  Amendment B.
 - **Never generate synthetic load.** No busy-loop processes, stress tools, or "background load"
   to provoke a flaky test: the machine is shared with a person and with every other agent's
   builds and timing-sensitive tests (18 leaked busy loops held 11 of 12 cores for 90 minutes
