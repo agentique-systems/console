@@ -338,8 +338,10 @@ pub fn long_path_safe(path: &Path) -> Result<PathBuf, FsError> {
 /// older name `\\wsl$\` (spec §10.1: the store "always lives on the host filesystem, never
 /// inside a WSL2 distro, and is never accessed over `\\wsl.localhost`").
 ///
-/// The check is on the text of the path only, so it never wakes or waits for WSL. It is always
-/// `false` on unix, where such a share does not exist.
+/// The check is on the text of the path only, so it never wakes or waits for WSL. Pass an
+/// absolute path (see [`long_path_safe`]): a relative one says nothing about where it points.
+/// A drive letter mapped to the share, or a link that leads into it, is not recognized. It is
+/// always `false` on unix, where such a share does not exist.
 pub fn is_wsl_share(path: &Path) -> bool {
     sys::is_wsl_share(path)
 }

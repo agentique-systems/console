@@ -47,6 +47,15 @@ pub enum StoreError {
         path: PathBuf,
     },
 
+    /// One of the store's own directories (`db/`, `blobs/`, `blobs/tmp/`, `backups/`) already
+    /// exists and is accessible to someone other than the current user. The store neither
+    /// repairs nor uses such a directory (spec §10.4); nothing was created inside it.
+    #[error("{} already exists and is not private to the current user", .path.display())]
+    NotPrivate {
+        /// The directory that was refused.
+        path: PathBuf,
+    },
+
     /// Another process (or another `Store` in this one) has the database open. A store has
     /// exactly one owner so that startup orphan collection cannot race a writer.
     #[error("the store database {} is in use by another process", .path.display())]

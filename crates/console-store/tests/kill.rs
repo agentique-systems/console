@@ -146,9 +146,10 @@ fn killing_a_writer_never_leaves_a_row_without_its_file() -> Result<()> {
             .with_context(|| format!("round {round}: the store must open after a kill"))?;
         let recovery = store.recovery().clone();
         ensure!(
-            recovery.missing.is_empty(),
-            "round {round}: rows without files: {:?}",
-            recovery.missing
+            recovery.missing == 0,
+            "round {round}: {} rows without files, for example {:?}",
+            recovery.missing,
+            recovery.missing_sample
         );
         orphans += recovery.orphans_removed;
         temps += recovery.temps_removed;

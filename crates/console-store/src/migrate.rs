@@ -140,6 +140,8 @@ pub fn migrate(
 /// the backup was taken cannot come back: their rows are restored without their files, which
 /// `Store::open` reports in [`RecoveryReport::missing`](crate::RecoveryReport::missing).
 pub fn restore_backup(db: &Path, backup: &Path) -> Result<(), StoreError> {
+    // Reject paths SQLite cannot take before anything is created or removed.
+    db::sqlite_path(db)?;
     let source = open_backup(backup)?;
     ensure_unused(db)?;
 
@@ -162,12 +164,11 @@ fn write_restored(
     temp: &Path,
     db: &Path,
 ) -> Result<(), StoreError> {
+    let target = sqlite_path_text(temp)?;
     remove_file_retrying(temp)?;
     // An empty user-only file: `VACUUM INTO` accepts an existing file if it is empty.
     drop(create_private_file(temp)?);
-    source
-        .execute("VACUUM INTO ?1", [sqlite_path_text(temp)?])
-        .map_err(|err| bad_backup(backup, &err))?;
+    source.execute("VACUUM INTO ?1", [target]).map_err(|err| bad_backup(backup, &err))?;
     // The write-ahead log of the database being replaced must not survive: SQLite would
     // replay it into the restored file.
     remove_file_retrying(&sidecar(db, "-wal"))?;
@@ -223,6 +224,8 @@ fn verify_foreign_keys(tx: &Connection, version: u32) -> Result<(), StoreError> 
 
 /// Writes a verified copy of the database to `backups/console-v<version>-<UTC time>.db`.
 fn backup_database(conn: &Connection, backups: &Path, version: u32) -> Result<PathBuf, StoreError> {
+    // Reject a path SQLite cannot take before the directory is created.
+    db::sqlite_path(backups)?;
     create_private_dir_all(backups)?;
     let stamp = utc_stamp(SystemTime::now());
     let mut attempt = 0u32;
@@ -255,10 +258,11 @@ fn write_backup(
     dest: &Path,
     version: u32,
 ) -> Result<(), StoreError> {
+    let target = sqlite_path_text(temp)?;
     remove_file_retrying(temp)?;
     // An empty user-only file (spec §10.4); `VACUUM INTO` fills it.
     drop(create_private_file(temp)?);
-    conn.execute("VACUUM INTO ?1", [sqlite_path_text(temp)?])?;
+    conn.execute("VACUUM INTO ?1", [target])?;
     verify_backup(temp, version)?;
     publish_atomic(temp, dest)?;
     Ok(())

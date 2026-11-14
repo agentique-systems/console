@@ -1,19 +1,23 @@
 //! The store: one SQLite database plus a content-addressed blob directory (spec §10.1).
 
 use std::collections::HashSet;
-use std::io::{self, Write as _};
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
+use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use console_platform::fs::{
-    RetryPolicy, create_private_dir_all, create_private_file, is_wsl_share, long_path_safe,
-    publish_atomic, remove_file_retrying, retry_transient,
+    RetryPolicy, create_private_dir_all, create_private_file, is_private, is_wsl_share,
+    long_path_safe, publish_atomic, remove_file_retrying, retry_transient,
 };
 use rusqlite::{Connection, OptionalExtension as _};
 
 use crate::migrate::{MIGRATIONS, MigrationReport, migrate, unix_millis};
 use crate::{BlobId, Corruption, StoreError, db};
 
-/// File name of the metadata database under the store root.
+/// Directory of the metadata database and the files SQLite creates next to it.
+const DB_DIR: &str = "db";
+/// File name of the metadata database under `db/`.
 const DB_FILE: &str = "console.db";
 /// Directory of published blobs, sharded by the first byte of the id.
 const BLOBS_DIR: &str = "blobs";
@@ -21,6 +25,8 @@ const BLOBS_DIR: &str = "blobs";
 const TEMP_DIR: &str = "tmp";
 /// Directory of pre-migration database copies.
 const BACKUPS_DIR: &str = "backups";
+/// How many ids [`RecoveryReport::missing_sample`] holds at most.
+const MISSING_SAMPLE: usize = 16;
 
 /// What [`Store::open`] cleaned up (spec §10.1: "orphaned blobs are collected at startup").
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -33,10 +39,14 @@ pub struct RecoveryReport {
     /// Files that should have been removed but could not be (for example still held by a
     /// scanner after all retries). They are harmless and are retried at the next open.
     pub leftover: usize,
-    /// Rows whose file does not exist. The store never produces this state (spec §10.1); a
-    /// non-empty list means files were removed from outside or a backup was restored that
-    /// predates a deletion. Reading such a blob returns [`StoreError::BlobMissing`].
-    pub missing: Vec<BlobId>,
+    /// Number of rows whose file does not exist. The store never produces this state
+    /// (spec §10.1); a non-zero count means files were removed from outside or a backup was
+    /// restored that predates a deletion. Reading such a blob returns
+    /// [`StoreError::BlobMissing`].
+    pub missing: usize,
+    /// The first few ids counted in `missing` (at most 16), for diagnostics. Bounded so that
+    /// a store that lost all its files does not make `open` hold every id in memory.
+    pub missing_sample: Vec<BlobId>,
 }
 
 /// Points at which a test can stop an operation, as if the process had died there.
@@ -79,35 +89,39 @@ impl Store {
     /// Opens or creates the store under `root`: creates private directories, backs up and
     /// migrates the database, then collects orphaned and temporary blobs (spec §10.1, §10.2).
     ///
-    /// Directories and files the store creates are user-only (spec §10.4). If `root` already
-    /// exists its own permissions are left as they are; choosing them is up to whoever
-    /// created it.
+    /// Everything is kept in three subdirectories that the store creates user-only
+    /// (spec §10.4): `db/`, `blobs/`, and `backups/`. `root` itself is created user-only when
+    /// it is missing and is otherwise left as it is, so its permissions do not matter: no
+    /// file is ever created directly in it. If one of the subdirectories already exists and
+    /// is accessible to anyone else, `open` fails with [`StoreError::NotPrivate`]; it neither
+    /// repairs nor uses such a directory.
     ///
-    /// A root on the `\\wsl.localhost\` share is refused with [`StoreError::WslLocation`]: the
-    /// store lives on the host file system (spec §10.1).
+    /// The root is validated before anything is created: a root on the `\\wsl.localhost\`
+    /// share, given directly or through a relative path, is refused with
+    /// [`StoreError::WslLocation`] (spec §10.1), and a root that is not valid Unicode with
+    /// [`StoreError::NonUnicodePath`].
     ///
     /// Fails with [`StoreError::Busy`] if another owner has the store open, and with
     /// [`StoreError::SchemaTooNew`] if the database was written by a newer build; in both
     /// cases the database and the blobs are left exactly as they were.
     pub fn open(root: &Path) -> Result<Store, StoreError> {
-        // Spec §10.1: never inside a WSL2 distro. Checked on the text, before any file access
-        // that could start or wait for WSL.
-        if is_wsl_share(root) {
-            return Err(StoreError::WslLocation { path: root.to_path_buf() });
-        }
-        // One absolute, long-path-safe root, so every derived path works beyond MAX_PATH.
-        let root = long_path_safe(root)?;
+        let root = checked_root(root)?;
+        let db_dir = root.join(DB_DIR);
         let blobs = root.join(BLOBS_DIR);
         let temp = blobs.join(TEMP_DIR);
         let backups = root.join(BACKUPS_DIR);
-        for dir in [&root, &blobs, &temp, &backups] {
-            create_private_dir_all(dir)?;
+        create_private_dir_all(&root)?;
+        for dir in [&db_dir, &blobs, &temp, &backups] {
+            ensure_private_dir(dir)?;
         }
 
-        let db_path = root.join(DB_FILE);
+        let db_path = db_dir.join(DB_FILE);
         if !db_path.exists() {
-            // SQLite would create the file with default permissions. An empty file is a valid
-            // empty database, and SQLite gives the write-ahead log the same permissions.
+            // An empty file is a valid empty database. Creating it here makes it user-only
+            // on unix, where SQLite would create it with the default mode and then gives its
+            // write-ahead log and journal the mode of the database. On Windows those side
+            // files inherit the DACL of `db/`, which is why the database has a directory of
+            // its own.
             match create_private_file(&db_path) {
                 Ok(file) => drop(file),
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
@@ -129,9 +143,9 @@ impl Store {
             #[cfg(test)]
             failpoint: None,
         };
-        store.recovery = store.recover(&backups)?;
+        store.recovery = store.recover(&db_dir, &backups)?;
         let recovery = &store.recovery;
-        if recovery.missing.is_empty() {
+        if recovery.missing == 0 {
             tracing::debug!(
                 temps_removed = recovery.temps_removed,
                 orphans_removed = recovery.orphans_removed,
@@ -140,7 +154,7 @@ impl Store {
             );
         } else {
             tracing::warn!(
-                missing = recovery.missing.len(),
+                missing = recovery.missing,
                 "store opened with blob rows whose files are missing"
             );
         }
@@ -218,25 +232,44 @@ impl Store {
 
     /// Reads a blob back. `Ok(None)` means no such blob is recorded.
     ///
-    /// The bytes are checked against the recorded length and against the id itself, so the
-    /// result is always exactly what was stored. A recorded blob whose file is gone is
+    /// The file's size is compared with the recorded length before anything is read, and at
+    /// most the recorded number of bytes is read, so a file that was swapped for a larger one
+    /// costs no memory. The bytes are then checked against the id itself: the result is
+    /// always exactly what was stored. A recorded blob whose file is gone is
     /// [`StoreError::BlobMissing`]; a file that does not match is [`StoreError::BlobCorrupt`].
     pub fn get_blob(&self, id: &BlobId) -> Result<Option<Vec<u8>>, StoreError> {
         let Some(size) = self.blob_len(id)? else {
             return Ok(None);
         };
         let path = self.blob_path(id);
-        let bytes = match retry_transient(&RetryPolicy::DEFAULT, || std::fs::read(&path)) {
-            Ok(bytes) => bytes,
+        let opened = retry_transient(&RetryPolicy::DEFAULT, || {
+            let file = File::open(&path)?;
+            let len = file.metadata()?.len();
+            Ok((file, len))
+        });
+        let (file, on_disk) = match opened {
+            Ok(opened) => opened,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 return Err(StoreError::BlobMissing { id: *id });
             }
-            Err(err) => return Err(StoreError::io("read", &path, err)),
+            Err(err) => return Err(StoreError::io("open", &path, err)),
         };
-        let actual = bytes.len() as u64;
-        if actual != size {
-            let reason = Corruption::Length { expected: size, actual };
-            return Err(StoreError::BlobCorrupt { id: *id, reason });
+        let wrong_length = |actual: u64| StoreError::BlobCorrupt {
+            id: *id,
+            reason: Corruption::Length { expected: size, actual },
+        };
+        if on_disk != size {
+            return Err(wrong_length(on_disk));
+        }
+        let capacity = usize::try_from(size)
+            .map_err(|_| StoreError::io("read", &path, io::ErrorKind::FileTooLarge.into()))?;
+        let mut bytes = Vec::with_capacity(capacity);
+        file.take(size)
+            .read_to_end(&mut bytes)
+            .map_err(|err| StoreError::io("read", &path, err))?;
+        if bytes.len() as u64 != size {
+            // The file shrank between the size check and the read.
+            return Err(wrong_length(bytes.len() as u64));
         }
         if BlobId::of(&bytes) != *id {
             return Err(StoreError::BlobCorrupt { id: *id, reason: Corruption::Hash });
@@ -299,67 +332,118 @@ impl Store {
     }
 
     /// Startup cleanup (spec §10.1): removes unfinished temporary files and published files
-    /// that no row refers to, and lists rows whose file is missing.
+    /// that no row refers to, and counts rows whose file is missing.
     ///
     /// Safe because the store has a single owner: nothing else can be between "file
     /// published" and "row committed" while this runs.
-    fn recover(&self, backups: &Path) -> Result<RecoveryReport, StoreError> {
+    ///
+    /// Files and rows are compared one shard at a time, so memory is bounded by the largest
+    /// shard: one directory listing and one set of ids, about 1/256 of the blobs because
+    /// SHA-256 spreads ids evenly over the 256 shards. Nothing proportional to the whole
+    /// store is held.
+    fn recover(&self, db_dir: &Path, backups: &Path) -> Result<RecoveryReport, StoreError> {
         let mut report = RecoveryReport::default();
 
         // Everything in the temp directory belongs to a writer that no longer exists.
         for entry in read_dir(&self.temp)? {
             remove_garbage(&entry, &mut report.temps_removed, &mut report.leftover);
         }
-        // So does an unfinished backup, and an unfinished restore. Both are matched by their
-        // exact names: the root may hold files that are not the store's.
+        // So does an unfinished backup, and an unfinished restore.
         for entry in read_dir(backups)? {
             let name = entry.file_name().and_then(|name| name.to_str()).unwrap_or_default();
             if name.starts_with("console-v") && name.ends_with(".db.tmp") {
                 remove_garbage(&entry, &mut report.temps_removed, &mut report.leftover);
             }
         }
-        let unfinished_restore = self.root.join(format!("{DB_FILE}.restore.tmp"));
+        let unfinished_restore = db_dir.join(format!("{DB_FILE}.restore.tmp"));
         if unfinished_restore.exists() {
             remove_garbage(&unfinished_restore, &mut report.temps_removed, &mut report.leftover);
         }
 
-        let mut present: HashSet<BlobId> = HashSet::new();
-        let mut is_recorded = self.conn.prepare("SELECT 1 FROM blobs WHERE id = ?1")?;
-        for shard in read_dir(&self.blobs)? {
-            let Some(shard_name) = shard.file_name().and_then(|name| name.to_str()) else {
-                continue;
-            };
-            if shard_name.len() != 2 || !shard.is_dir() {
-                continue; // `tmp`, or something the store did not create
-            }
-            for file in read_dir(&shard)? {
-                let id = file
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .filter(|name| name.starts_with(shard_name))
-                    .and_then(|name| name.parse::<BlobId>().ok());
-                let Some(id) = id else {
-                    tracing::debug!(file = %file.display(), "ignoring unknown file in blob store");
-                    continue;
-                };
-                if is_recorded.exists([id.as_bytes().as_slice()])? {
-                    present.insert(id);
-                } else {
-                    remove_garbage(&file, &mut report.orphans_removed, &mut report.leftover);
+        // At most 256 shard directories, `tmp`, and whatever the store did not create.
+        let existing: HashSet<OsString> = read_dir(&self.blobs)?
+            .iter()
+            .filter_map(|entry| entry.file_name())
+            .map(OsStr::to_os_string)
+            .collect();
+        // Rows of one shard, in key order. BLOBs compare bytewise with a shorter prefix
+        // first, so the one-byte bounds select exactly the ids that start with that byte.
+        let mut rows_of_shard =
+            self.conn.prepare("SELECT id FROM blobs WHERE id >= ?1 AND id < ?2")?;
+        for first in 0..=u8::MAX {
+            let shard_name = format!("{first:02x}");
+            let shard = self.blobs.join(&shard_name);
+
+            // Files of this shard that are named like one of its blobs.
+            let mut on_disk: HashSet<BlobId> = HashSet::new();
+            if existing.contains(OsStr::new(&shard_name)) && shard.is_dir() {
+                for file in read_dir(&shard)? {
+                    let id = file
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .filter(|name| name.starts_with(&shard_name))
+                        .and_then(|name| name.parse::<BlobId>().ok());
+                    match id {
+                        Some(id) => {
+                            on_disk.insert(id);
+                        }
+                        None => {
+                            tracing::debug!(file = %file.display(), "ignoring unknown file in blob store");
+                        }
+                    }
                 }
             }
-        }
 
-        let mut all_ids = self.conn.prepare("SELECT id FROM blobs")?;
-        let mut rows = all_ids.query([])?;
-        while let Some(row) = rows.next()? {
-            let id = BlobId::from_bytes(row.get::<_, [u8; BlobId::LEN]>(0)?);
-            if !present.contains(&id) {
-                report.missing.push(id);
+            // Every row of the shard takes its file out of the set, or is missing one.
+            let lower = [first];
+            // Above every 32-byte id that starts with 0xff.
+            let upper = match first.checked_add(1) {
+                Some(next) => vec![next],
+                None => vec![u8::MAX; BlobId::LEN + 1],
+            };
+            let mut rows = rows_of_shard.query((lower.as_slice(), upper.as_slice()))?;
+            while let Some(row) = rows.next()? {
+                let id = BlobId::from_bytes(row.get::<_, [u8; BlobId::LEN]>(0)?);
+                if !on_disk.remove(&id) {
+                    report.missing += 1;
+                    if report.missing_sample.len() < MISSING_SAMPLE {
+                        report.missing_sample.push(id);
+                    }
+                }
+            }
+            // What is left has no row: orphans.
+            for id in on_disk {
+                let orphan = self.blob_path(&id);
+                remove_garbage(&orphan, &mut report.orphans_removed, &mut report.leftover);
             }
         }
         Ok(report)
     }
+}
+
+/// Makes `root` absolute and checks everything that can be checked without creating
+/// anything: not inside WSL (spec §10.1), and valid Unicode, which SQLite needs.
+///
+/// The WSL check runs on the absolute path, so a relative root resolved against a current
+/// directory on the `\\wsl.localhost\` share is caught too. Making a path absolute only
+/// consults the process's current directory; it does not access the path.
+fn checked_root(root: &Path) -> Result<PathBuf, StoreError> {
+    // One absolute, long-path-safe root, so every derived path works beyond MAX_PATH.
+    let absolute = long_path_safe(root)?;
+    if is_wsl_share(&absolute) {
+        return Err(StoreError::WslLocation { path: absolute });
+    }
+    if absolute.to_str().is_none() {
+        return Err(StoreError::NonUnicodePath { path: absolute });
+    }
+    Ok(absolute)
+}
+
+/// Creates `dir` user-only, or verifies that it already is (spec §10.4). A directory that
+/// exists and is accessible to others is refused: the store neither repairs nor uses it.
+fn ensure_private_dir(dir: &Path) -> Result<(), StoreError> {
+    create_private_dir_all(dir)?;
+    if is_private(dir)? { Ok(()) } else { Err(StoreError::NotPrivate { path: dir.to_path_buf() }) }
 }
 
 /// Creates `path` as a new user-only file containing `bytes`. Flushing is left to
@@ -425,7 +509,7 @@ mod tests {
     /// Asserts, with a connection of its own, that every row's file exists and matches its
     /// size and hash. Returns the recorded ids. The store must be closed.
     fn assert_no_dangling_rows(root: &Path) -> Vec<BlobId> {
-        let conn = Connection::open(root.join(DB_FILE)).unwrap();
+        let conn = Connection::open(root.join(DB_DIR).join(DB_FILE)).unwrap();
         let mut statement = conn.prepare("SELECT id, size FROM blobs").unwrap();
         let rows: Vec<([u8; 32], i64)> = statement
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
@@ -453,6 +537,20 @@ mod tests {
     }
 
     #[test]
+    fn the_root_is_validated_without_creating_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let wanted = dir.path().join("not").join("created");
+        let checked = checked_root(&wanted).unwrap();
+        assert!(checked.is_absolute() && checked.ends_with(Path::new("not").join("created")));
+        assert!(!dir.path().join("not").exists(), "validation must not touch the disk");
+
+        // A relative root is resolved first, so the checks see where it really points.
+        let relative = checked_root(Path::new("relative-root")).unwrap();
+        assert!(relative.is_absolute() && relative.ends_with("relative-root"));
+        assert!(!Path::new("relative-root").exists());
+    }
+
+    #[test]
     fn store_is_send() {
         fn assert_send<T: Send>() {}
         assert_send::<Store>();
@@ -475,7 +573,7 @@ mod tests {
         let store = Store::open(&root).unwrap();
         assert_eq!(store.recovery().temps_removed, 1);
         assert_eq!(store.recovery().orphans_removed, 0);
-        assert!(store.recovery().missing.is_empty());
+        assert!(store.recovery().missing == 0);
         assert!(files_under(&root.join(BLOBS_DIR).join(TEMP_DIR)).is_empty());
         assert_eq!(store.get_blob(&lost).unwrap(), None);
         assert_eq!(store.get_blob(&kept).unwrap().unwrap(), b"already stored");
@@ -503,7 +601,7 @@ mod tests {
         let store = Store::open(&root).unwrap();
         assert_eq!(store.recovery().orphans_removed, 1);
         assert_eq!(store.recovery().temps_removed, 0);
-        assert!(store.recovery().missing.is_empty());
+        assert!(store.recovery().missing == 0);
         assert!(!orphan_path.exists(), "the orphan should have been collected");
         assert_eq!(store.get_blob(&orphan).unwrap(), None);
         assert_eq!(store.get_blob(&kept).unwrap().unwrap(), b"already stored");
@@ -529,7 +627,7 @@ mod tests {
 
         let store = Store::open(&root).unwrap();
         assert_eq!(store.recovery().orphans_removed, 1);
-        assert!(store.recovery().missing.is_empty());
+        assert!(store.recovery().missing == 0);
         assert!(!doomed_path.exists());
         drop(store);
         assert_eq!(assert_no_dangling_rows(&root), [kept]);
@@ -569,7 +667,7 @@ mod tests {
         let root = root_of(&dir);
         drop(store);
         let stale_backup = root.join(BACKUPS_DIR).join("console-v1-20200101T000000Z.db.tmp");
-        let stale_restore = root.join("console.db.restore.tmp");
+        let stale_restore = root.join(DB_DIR).join("console.db.restore.tmp");
         std::fs::write(&stale_backup, b"partial").unwrap();
         std::fs::write(&stale_restore, b"partial").unwrap();
 

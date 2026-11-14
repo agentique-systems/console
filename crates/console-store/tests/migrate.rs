@@ -590,7 +590,8 @@ fn after_a_restore_open_reports_blobs_deleted_since_the_backup_and_removes_newer
     // The newer blob has no row any more: an orphan, removed. The deleted blob's row is back
     // without its file: reported, and a typed error on read.
     assert_eq!(store.recovery().orphans_removed, 1);
-    assert_eq!(store.recovery().missing, [deleted_later]);
+    assert_eq!(store.recovery().missing, 1);
+    assert_eq!(store.recovery().missing_sample, [deleted_later]);
     assert_eq!(store.get_blob(&added_later)?, None);
     assert!(!common::blob_file(&root, &added_later).exists());
     assert!(matches!(store.get_blob(&deleted_later), Err(StoreError::BlobMissing { .. })));

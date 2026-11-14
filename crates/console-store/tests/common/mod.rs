@@ -11,7 +11,7 @@ use console_store::rusqlite::Connection;
 
 /// Database file under a store root.
 pub fn db_path(root: &Path) -> PathBuf {
-    root.join("console.db")
+    root.join("db").join("console.db")
 }
 
 /// Where the store keeps the file of `id`.

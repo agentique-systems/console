@@ -26,6 +26,11 @@ fn latest() -> u32 {
     MIGRATIONS.last().unwrap().version
 }
 
+/// SQLite's write-ahead log, next to the database.
+fn wal_path(root: &Path) -> PathBuf {
+    db_path(root).with_file_name("console.db-wal")
+}
+
 // --- required test 4: fresh open, reopen ---------------------------------------------------
 
 #[test]
@@ -44,9 +49,19 @@ fn fresh_open_creates_the_latest_schema_and_the_documented_layout() -> Result<()
     assert!(db_path(&root).is_file());
     let dirs: Vec<PathBuf> =
         dirs_under(&root).iter().map(|d| d.strip_prefix(&root).unwrap().to_path_buf()).collect();
-    let expected =
-        [PathBuf::from("backups"), PathBuf::from("blobs"), Path::new("blobs").join("tmp")];
+    let expected = [
+        PathBuf::from("backups"),
+        PathBuf::from("blobs"),
+        Path::new("blobs").join("tmp"),
+        PathBuf::from("db"),
+    ];
     assert_eq!(dirs, expected);
+    assert_eq!(db_path(&root), root.join("db").join("console.db"));
+    let files_in_root: Vec<PathBuf> = files_under(&root)
+        .into_iter()
+        .filter(|file| file.parent() == Some(root.as_path()))
+        .collect();
+    assert!(files_in_root.is_empty(), "nothing is written directly into the root");
 
     let conn = Connection::open(db_path(&root))?;
     let tables: Vec<String> = conn
@@ -89,7 +104,7 @@ fn the_database_is_in_wal_mode() -> Result<()> {
     let (_dir, root) = new_root();
     let mut store = Store::open(&root)?;
     store.put_blob(b"x")?;
-    assert!(root.join("console.db-wal").is_file(), "an open store writes to the WAL");
+    assert!(wal_path(&root).is_file(), "an open store writes to the WAL");
     drop(store);
     // File-format versions 2/2 at header bytes 18 and 19 mark a WAL database.
     assert_eq!(std::fs::read(db_path(&root))?[18..20], [2, 2]);
@@ -117,9 +132,11 @@ fn a_root_inside_a_wsl_distribution_is_refused_without_touching_it() {
         println!("skipped: this platform has no \\\\wsl.localhost share");
         return;
     }
-    let err = Store::open(root).unwrap_err();
-    assert!(matches!(&err, StoreError::WslLocation { path } if path == root), "{err:?}");
-    assert!(err.to_string().contains("WSL"), "{err}");
+    for spelling in [root, Path::new(r"\\?\UNC\wsl$\NoSuchDistro\home\user\console")] {
+        let err = Store::open(spelling).unwrap_err();
+        assert!(matches!(&err, StoreError::WslLocation { .. }), "{err:?}");
+        assert!(err.to_string().contains("NoSuchDistro"), "{err}");
+    }
 }
 
 // --- spec §10.4: user-only files ---------------------------------------------------------
@@ -140,9 +157,9 @@ fn everything_the_store_creates_is_user_only() -> Result<()> {
 
     // While the store is open, which includes SQLite's write-ahead log ...
     let while_open = everything();
-    assert!(while_open.contains(&root.join("console.db-wal")));
-    // root, backups, blobs, blobs/tmp, two shard directories, two blobs, database, WAL.
-    assert!(while_open.len() >= 10, "expected the full layout, found {while_open:?}");
+    assert!(while_open.contains(&wal_path(&root)));
+    // root, backups, blobs, blobs/tmp, db, two shard directories, two blobs, database, WAL.
+    assert!(while_open.len() >= 11, "expected the full layout, found {while_open:?}");
     for entry in &while_open {
         assert!(is_private(entry)?, "open: {} is not user-only", entry.display());
     }
@@ -154,19 +171,78 @@ fn everything_the_store_creates_is_user_only() -> Result<()> {
     Ok(())
 }
 
+/// A directory that is not user-only, made by ordinary means: under the temp directory it
+/// inherits entries for other principals on Windows, and gets mode 0755 on unix unless the
+/// umask is unusually strict. Returns `None`, after printing why, if it came out private.
+fn shared_dir(parent: &Path, name: &str) -> Result<Option<PathBuf>> {
+    let dir = parent.join(name);
+    std::fs::create_dir_all(&dir)?;
+    if is_private(&dir)? {
+        println!("skipped: could not make a directory that is not user-only (strict umask?)");
+        return Ok(None);
+    }
+    Ok(Some(dir))
+}
+
+/// Review finding 1: SQLite creates the write-ahead log itself, and on Windows a file created
+/// that way takes its permissions from its directory. With a root that others can read, the
+/// log must still be user-only while the store is open.
 #[test]
-fn an_existing_root_keeps_its_own_permissions_but_its_contents_are_private() -> Result<()> {
+fn the_wal_is_private_while_the_store_is_open_below_a_shared_root() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    // The temp directory was not created by the store.
-    let root = dir.path().to_path_buf();
+    let Some(root) = shared_dir(dir.path(), "shared-root")? else { return Ok(()) };
+
     let mut store = Store::open(&root)?;
     let id = store.put_blob(b"inside a shared root")?;
-    drop(store);
 
+    let check = |when: &str| -> Result<()> {
+        let mut entries = dirs_under(&root);
+        entries.extend(files_under(&root));
+        for entry in &entries {
+            assert!(is_private(entry)?, "{when}: {} is not user-only", entry.display());
+        }
+        let loose: Vec<&PathBuf> =
+            entries.iter().filter(|e| e.is_file() && e.parent() == Some(root.as_path())).collect();
+        assert!(loose.is_empty(), "{when}: files directly in the shared root: {loose:?}");
+        assert!(!is_private(&root)?, "{when}: the root itself is left as it was");
+        Ok(())
+    };
+
+    // While open: the log exists, holds the committed row, and is user-only.
+    let wal = wal_path(&root);
+    assert!(std::fs::metadata(&wal)?.len() > 0, "the WAL should exist and hold the commit");
+    assert!(is_private(&wal)?, "the WAL must be user-only while the store is open");
     assert!(is_private(&db_path(&root))?);
-    assert!(is_private(&root.join("blobs"))?);
-    assert!(is_private(&root.join("backups"))?);
     assert!(is_private(&blob_file(&root, &id))?);
+    check("open")?;
+
+    drop(store);
+    check("closed")?;
+    Ok(())
+}
+
+/// Lead decision for finding 1: a store directory that already exists and is not user-only is
+/// refused with a typed error. It is neither repaired nor used.
+#[test]
+fn an_existing_store_directory_that_is_not_private_is_refused_untouched() -> Result<()> {
+    for sub in ["db", "blobs", "backups"] {
+        let dir = tempfile::tempdir()?;
+        let Some(root) = shared_dir(dir.path(), "shared-root")? else { return Ok(()) };
+        let Some(exposed) = shared_dir(&root, sub)? else { return Ok(()) };
+
+        let err = Store::open(&root).unwrap_err();
+
+        assert!(
+            matches!(&err, StoreError::NotPrivate { path } if path.ends_with(sub)),
+            "{sub}: {err:?}"
+        );
+        assert!(err.to_string().contains("not private"), "{sub}: {err}");
+        assert!(!is_private(&exposed)?, "{sub}: the directory must not be repaired");
+        assert!(files_under(&exposed).is_empty(), "{sub}: the directory must not be used");
+        assert!(dirs_under(&exposed).is_empty(), "{sub}: the directory must not be used");
+        assert!(!db_path(&root).exists(), "{sub}: no database may be created");
+        assert!(files_under(&root).is_empty(), "{sub}: nothing may be written anywhere");
+    }
     Ok(())
 }
 
@@ -258,14 +334,15 @@ fn a_missing_file_is_a_typed_error_reported_at_open_and_healed_by_putting_again(
     drop(store);
 
     let mut store = Store::open(&root)?;
-    assert_eq!(store.recovery().missing, [lost], "open reports rows without files");
+    assert_eq!(store.recovery().missing, 1, "open counts rows without files");
+    assert_eq!(store.recovery().missing_sample, [lost]);
     assert!(matches!(store.get_blob(&lost), Err(StoreError::BlobMissing { .. })));
 
     assert_eq!(store.put_blob(b"removed behind the store's back")?, lost);
     assert_eq!(store.get_blob(&lost)?.as_deref(), Some(&b"removed behind the store's back"[..]));
     drop(store);
     assert_eq!(assert_files_match_rows(&root).len(), 2);
-    assert!(Store::open(&root)?.recovery().missing.is_empty());
+    assert_eq!(*Store::open(&root)?.recovery(), RecoveryReport::default());
     Ok(())
 }
 
@@ -288,6 +365,28 @@ fn a_truncated_file_is_reported_as_a_length_mismatch() -> Result<()> {
     // Putting the same content again notices the wrong length and repairs the file.
     assert_eq!(store.put_blob(content)?, id);
     assert_eq!(store.get_blob(&id)?.as_deref(), Some(&content[..]));
+    Ok(())
+}
+
+/// Review finding 2: the size is checked before reading, so a file that grew is refused on
+/// its length and its extra content is never loaded.
+#[test]
+fn a_file_larger_than_recorded_is_refused_by_its_size() -> Result<()> {
+    let (_dir, root) = new_root();
+    let mut store = Store::open(&root)?;
+    let content = b"0123456789";
+    let id = store.put_blob(content)?;
+    // The right bytes followed by a megabyte that was never stored.
+    let mut swollen = content.to_vec();
+    swollen.resize(content.len() + (1 << 20), b'!');
+    std::fs::write(blob_file(&root, &id), &swollen)?;
+
+    let err = store.get_blob(&id).unwrap_err();
+    let expected = Corruption::Length { expected: 10, actual: swollen.len() as u64 };
+    assert!(
+        matches!(&err, StoreError::BlobCorrupt { id: bad, reason } if *bad == id && *reason == expected),
+        "{err:?}"
+    );
     Ok(())
 }
 
@@ -315,6 +414,71 @@ fn a_directory_in_place_of_a_blob_file_is_an_error_not_a_panic() -> Result<()> {
     std::fs::create_dir(blob_file(&root, &id))?;
 
     assert!(store.get_blob(&id).is_err());
+    Ok(())
+}
+
+// --- the startup sweep (review finding 4) -------------------------------------------------
+
+/// Content whose SHA-256 starts with `first`, found by trying a counter. Different labels
+/// give different content in the same shard.
+fn content_in_shard(first: u8, label: &str) -> Vec<u8> {
+    (0u32..)
+        .map(|n| format!("{label} {n}").into_bytes())
+        .find(|bytes| BlobId::of(bytes).as_bytes()[0] == first)
+        .unwrap()
+}
+
+#[test]
+fn the_sweep_handles_the_first_and_last_shards() -> Result<()> {
+    let (_dir, root) = new_root();
+    let mut store = Store::open(&root)?;
+    let low = store.put_blob(&content_in_shard(0x00, "stored"))?;
+    let middle = store.put_blob(&content_in_shard(0x80, "stored"))?;
+    let high = store.put_blob(&content_in_shard(0xff, "stored"))?;
+    assert!(low.to_hex().starts_with("00") && high.to_hex().starts_with("ff"));
+    drop(store);
+
+    // Nothing is mistaken for an orphan or for a missing file at either end of the key range.
+    let store = Store::open(&root)?;
+    assert_eq!(*store.recovery(), RecoveryReport::default());
+    drop(store);
+    assert_eq!(assert_files_match_rows(&root).len(), 3);
+
+    // Lose the file in the last shard, and plant unrecorded files in the first and last.
+    std::fs::remove_file(blob_file(&root, &high))?;
+    let orphans = [0x00u8, 0xff].map(|first| BlobId::of(&content_in_shard(first, "orphan")));
+    for orphan in &orphans {
+        std::fs::write(blob_file(&root, orphan), b"unrecorded")?;
+    }
+
+    let store = Store::open(&root)?;
+    assert_eq!(store.recovery().orphans_removed, 2);
+    assert_eq!(store.recovery().missing, 1);
+    assert_eq!(store.recovery().missing_sample, [high]);
+    for orphan in &orphans {
+        assert!(!blob_file(&root, orphan).exists());
+    }
+    assert!(store.get_blob(&low)?.is_some() && store.get_blob(&middle)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn the_sample_of_missing_blobs_is_capped_while_the_count_is_exact() -> Result<()> {
+    let (_dir, root) = new_root();
+    let mut store = Store::open(&root)?;
+    let ids: Vec<BlobId> = (0..40u32)
+        .map(|n| store.put_blob(format!("blob number {n}").as_bytes()))
+        .collect::<Result<_, _>>()?;
+    drop(store);
+    for id in &ids {
+        std::fs::remove_file(blob_file(&root, id))?;
+    }
+
+    let store = Store::open(&root)?;
+    assert_eq!(store.recovery().missing, 40);
+    assert_eq!(store.recovery().missing_sample.len(), 16);
+    assert!(store.recovery().missing_sample.iter().all(|id| ids.contains(id)));
+    assert_eq!(store.recovery().orphans_removed, 0);
     Ok(())
 }
 

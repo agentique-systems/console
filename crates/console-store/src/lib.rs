@@ -27,13 +27,17 @@
 //! # Layout under the store root
 //!
 //! ```text
-//! console.db (+ console.db-wal)      metadata
+//! db/console.db (+ console.db-wal)   metadata, and the files SQLite creates beside it
 //! blobs/<2 hex>/<64 hex sha-256>     published blobs
 //! blobs/tmp/                         files being written; emptied at every open
 //! backups/console-v<N>-<UTC time>.db database copies taken before each migration
 //! ```
 //!
-//! Everything is created user-only (spec §10.4). A store is owned by one process at a time.
+//! `db/`, `blobs/`, and `backups/` are created user-only (spec §10.4), and nothing is ever
+//! written directly into the root. The database has a directory of its own because SQLite
+//! creates its write-ahead log and journal itself, and on Windows such files take their
+//! permissions from the directory they are in. If one of the three directories already exists
+//! and is not user-only, the store refuses to open. A store is owned by one process at a time.
 //!
 //! This crate contains no `cfg(windows)`/`cfg(unix)` code (spec §11.1 rule 4); file semantics
 //! come from `console_platform::fs`.
