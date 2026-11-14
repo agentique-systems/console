@@ -11,12 +11,19 @@
 //!   client connection MUST NOT terminate a resource"). Removing a client touches only that
 //!   client's bookkeeping: its queue and its subscriptions.
 //! * **A slow client never delays anyone else.** Queues are bounded and filled with `try_send`.
-//!   A client whose queue is full is disconnected; it reconnects and resumes by sequence
-//!   number (spec §6.5 "Reliability").
+//!   A client that does not keep up with its *event stream* is disconnected; it reconnects
+//!   and resumes by sequence number (spec §6.5 "Reliability").
+//! * **A fast client is never disconnected for being fast.** Replies are not dropped and do
+//!   not disconnect: while a client's queue is above [`Limits::reply_pause_mark`] its
+//!   connection task stops reading requests, so the requests wait in the transport (spec §6.4
+//!   "bounded input and output queues").
 //! * **Replay and live events never overlap or leave a gap.** A subscription's reply, its
-//!   replay, and every later event are queued under the same lock, in order.
+//!   replay, and every later event are queued under the same lock, in order. An event that a
+//!   request causes is queued before the reply to that request; see [`Hub::handle`].
+//! * **A resource's self-tick timer ends with the resource**, at once, and with the daemon.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -25,6 +32,7 @@ use console_protocol::{Channel, RemoteError, pb};
 use pb::client_frame::Body as Request;
 use pb::server_frame::Body as Reply;
 use tokio::sync::{Notify, mpsc, watch};
+use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
 use crate::toy::{Event, EventLog, Resume};
@@ -63,7 +71,8 @@ pub struct Limits {
     pub frame_stall_timeout: Duration,
     /// How long a closing connection gets to write what is already queued for it.
     pub flush_timeout: Duration,
-    /// Frames queued per client before it counts as too slow and is disconnected.
+    /// Frames queued per client before a further *stream event* disconnects it as too slow.
+    /// Replies are held back earlier instead; see [`Limits::reply_pause_mark`].
     pub outbound_queue_frames: usize,
     /// Connections served at the same time; further ones are refused with `QUOTA_EXCEEDED`.
     pub max_connections: usize,
@@ -73,6 +82,8 @@ pub struct Limits {
     pub max_toys: usize,
     /// Shortest self-tick period a toy resource may ask for.
     pub min_tick_interval: Duration,
+    /// Longest self-tick period a toy resource may ask for.
+    pub max_tick_interval: Duration,
 }
 
 impl Default for Limits {
@@ -88,7 +99,29 @@ impl Default for Limits {
             toy_log_capacity: 1024,
             max_toys: 64,
             min_tick_interval: Duration::from_millis(10),
+            max_tick_interval: Duration::from_secs(3600),
         }
+    }
+}
+
+/// Queue slots kept free for replies beyond [`Limits::outbound_queue_frames`]. Stream events
+/// never use them, so a reply always finds room: the connection task handles one request at a
+/// time and stops reading requests long before the queue is that full.
+const REPLY_HEADROOM: usize = 16;
+
+impl Limits {
+    /// Queue length at which a connection stops reading further requests (spec §6.4
+    /// "bounded input and output queues"): half the queue. The client is not disconnected;
+    /// its requests simply wait in the transport until it has read some replies.
+    #[must_use]
+    pub fn reply_pause_mark(&self) -> usize {
+        (self.outbound_queue_frames / 2).max(1)
+    }
+
+    /// Queue length at or below which a paused connection reads requests again.
+    #[must_use]
+    pub fn reply_resume_mark(&self) -> usize {
+        self.reply_pause_mark() / 4
     }
 }
 
@@ -140,6 +173,36 @@ struct Client {
 struct Toy {
     log: EventLog,
     subscribers: BTreeSet<ConnId>,
+    /// The self-tick timer task, if the counter ticks by itself.
+    ticker: Option<AbortHandle>,
+}
+
+impl Toy {
+    /// Ends the self-tick timer now, whatever its period is.
+    fn stop_ticker(&mut self) {
+        if let Some(ticker) = self.ticker.take() {
+            ticker.abort();
+        }
+    }
+}
+
+impl Drop for Toy {
+    fn drop(&mut self) {
+        // A destroyed resource must not leave its timer behind until the next tick.
+        self.stop_ticker();
+    }
+}
+
+/// Counts one live self-tick timer task for as long as it exists. The task owns it, so the
+/// count goes down when the task ends in any way: finished, aborted, or dropped with the
+/// runtime.
+#[derive(Debug)]
+pub struct TickerGuard(Arc<AtomicUsize>);
+
+impl Drop for TickerGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// The daemon's state. See the module documentation.
@@ -156,6 +219,8 @@ pub struct Hub {
     connections: BTreeSet<ConnId>,
     clients: HashMap<ConnId, Client>,
     toys: BTreeMap<ResourceId, Toy>,
+    /// How many self-tick timer tasks exist right now.
+    live_tickers: Arc<AtomicUsize>,
     /// The instant the daemon exits unless something connects or is created before it.
     idle_deadline: watch::Sender<Option<Instant>>,
     stop: watch::Sender<Option<StopReason>>,
@@ -208,6 +273,7 @@ impl Hub {
             connections: BTreeSet::new(),
             clients: HashMap::new(),
             toys: BTreeMap::new(),
+            live_tickers: Arc::new(AtomicUsize::new(0)),
             idle_deadline,
             stop,
         };
@@ -258,10 +324,18 @@ impl Hub {
     /// The connection completed the handshake: it is a client from now on and gets an
     /// outbound queue.
     pub fn client_joined(&mut self, conn: ConnId) -> ClientLink {
-        let (frames, receiver) = mpsc::channel(self.limits.outbound_queue_frames.max(1));
+        let capacity = self.limits.outbound_queue_frames.saturating_add(REPLY_HEADROOM);
+        let (frames, receiver) = mpsc::channel(capacity);
         let kicked = Arc::new(Notify::new());
         self.clients.insert(conn, Client { frames, kicked: Arc::clone(&kicked) });
         ClientLink { frames: receiver, kicked }
+    }
+
+    /// How many frames are queued for a client and not yet taken by its writer. `None` when
+    /// the connection is not a client (any more).
+    pub fn backlog(&self, conn: ConnId) -> Option<usize> {
+        let frames = &self.clients.get(&conn)?.frames;
+        Some(frames.max_capacity() - frames.capacity())
     }
 
     /// Closes the client's outbound queue: what is queued can still be written, nothing new is
@@ -281,27 +355,47 @@ impl Hub {
         self.update_idle();
     }
 
-    /// Disconnects a client that cannot keep up, or whose writer is gone.
-    fn kick(&mut self, conn: ConnId) {
+    /// Disconnects a client: it does not keep up with its event stream, or its writer is gone.
+    fn kick(&mut self, conn: ConnId, why: &'static str) {
         if let Some(client) = self.clients.get(&conn) {
             client.kicked.notify_one();
-            tracing::warn!(conn, "client disconnected: its outbound queue is full or closed");
+            tracing::warn!(conn, why, "client disconnected");
         }
         self.client_left(conn);
     }
 
-    /// Queues a frame for a client. Never blocks: a full queue disconnects that client.
-    fn send(&mut self, conn: ConnId, frame: pb::ServerFrame) {
+    /// Queues the reply to a request. Never blocks and never disconnects a client for sending
+    /// requests quickly: the connection task stops reading requests at
+    /// [`Limits::reply_pause_mark`], and replies may use the slots that stream events may not,
+    /// so there is room for the replies to the requests that were already read.
+    fn send_reply(&mut self, conn: ConnId, frame: pb::ServerFrame) {
         let Some(client) = self.clients.get(&conn) else { return };
-        if client.frames.try_send(frame).is_err() {
-            self.kick(conn);
+        match client.frames.try_send(frame) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Closed(_)) => self.kick(conn, "its writer has ended"),
+            // Only reachable if a caller handled requests without honouring the pause mark.
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.kick(conn, "no room for a reply: requests were not held back");
+            }
         }
+    }
+
+    /// Queues a stream event. Never blocks: a client whose queue already holds
+    /// [`Limits::outbound_queue_frames`] frames is not keeping up and is disconnected. It
+    /// reconnects and resumes by sequence number (spec §6.5 "Reliability"); nobody else waits.
+    fn send_stream(&mut self, conn: ConnId, frame: pb::ServerFrame) {
+        let Some(backlog) = self.backlog(conn) else { return };
+        if backlog >= self.limits.outbound_queue_frames {
+            self.kick(conn, "it does not keep up with its event stream");
+            return;
+        }
+        self.send_reply(conn, frame);
     }
 
     /// Queues an error that answers no request, for example for a frame that could not be
     /// decoded (spec §13.2 "protocol validation with typed errors").
     pub fn protocol_error(&mut self, conn: ConnId, error: RemoteError) {
-        self.send(conn, error_frame(0, error));
+        self.send_reply(conn, error_frame(0, error));
     }
 
     // --- idle and stop -------------------------------------------------------------------
@@ -318,8 +412,9 @@ impl Hub {
         let idle_exit = self.idle_exit;
         self.idle_deadline.send_if_modified(|deadline| match (idle, *deadline, idle_exit) {
             (true, None, Some(after)) => {
-                *deadline = Some(Instant::now() + after);
-                true
+                // An idle time too long to be represented as an instant means "never".
+                *deadline = Instant::now().checked_add(after);
+                deadline.is_some()
             }
             (false, Some(_), _) => {
                 *deadline = None;
@@ -341,7 +436,7 @@ impl Hub {
         }
     }
 
-    /// Stops the daemon. The first reason wins.
+    /// Stops the daemon. The first reason wins. The self-tick timers end at once.
     pub fn request_stop(&mut self, reason: StopReason) {
         self.stop.send_if_modified(|current| {
             if current.is_none() {
@@ -351,6 +446,9 @@ impl Hub {
                 false
             }
         });
+        for toy in self.toys.values_mut() {
+            toy.stop_ticker();
+        }
     }
 
     // --- toy resources -------------------------------------------------------------------
@@ -363,7 +461,7 @@ impl Hub {
         let subscribers: Vec<ConnId> = toy.subscribers.iter().copied().collect();
         let frame = toy_event(id, event);
         for conn in subscribers {
-            self.send(conn, frame.clone());
+            self.send_stream(conn, frame.clone());
         }
         Some(event)
     }
@@ -374,12 +472,39 @@ impl Hub {
         self.stop_reason().is_none() && self.advance(id).is_some()
     }
 
+    /// A token for a self-tick timer task that is about to be started; the task keeps it for
+    /// as long as it exists. See [`Hub::ticker_count`].
+    pub fn ticker_guard(&self) -> TickerGuard {
+        self.live_tickers.fetch_add(1, Ordering::SeqCst);
+        TickerGuard(Arc::clone(&self.live_tickers))
+    }
+
+    /// Hands the hub the means to end a resource's self-tick timer. The hub ends it when the
+    /// resource is destroyed or the daemon stops, and at once if either has already happened.
+    pub fn ticker_started(&mut self, id: ResourceId, ticker: AbortHandle) {
+        match self.toys.get_mut(&id) {
+            Some(toy) if self.stop.borrow().is_none() => {
+                toy.stop_ticker();
+                toy.ticker = Some(ticker);
+            }
+            _ => ticker.abort(),
+        }
+    }
+
+    /// How many self-tick timer tasks exist: at most one per live self-ticking resource, plus
+    /// tasks that were just told to end and have not been dropped by the runtime yet.
+    pub fn ticker_count(&self) -> usize {
+        self.live_tickers.load(Ordering::SeqCst)
+    }
+
     fn toy_create(&mut self, request: &pb::ToyCreateRequest) -> Result<(Reply, Next), RemoteError> {
         let period = Duration::from_millis(u64::from(request.tick_interval_ms));
-        if request.tick_interval_ms != 0 && period < self.limits.min_tick_interval {
+        let (shortest, longest) = (self.limits.min_tick_interval, self.limits.max_tick_interval);
+        if request.tick_interval_ms != 0 && !(shortest..=longest).contains(&period) {
             return Err(RemoteError::invalid_request(format!(
-                "tick_interval_ms must be 0 or at least {}",
-                self.limits.min_tick_interval.as_millis()
+                "tick_interval_ms must be 0 or between {} and {}",
+                shortest.as_millis(),
+                longest.as_millis()
             )));
         }
         if self.toys.len() >= self.limits.max_toys {
@@ -390,7 +515,7 @@ impl Hub {
         }
         let id = ResourceId::new();
         let log = EventLog::new(self.limits.toy_log_capacity);
-        self.toys.insert(id, Toy { log, subscribers: BTreeSet::new() });
+        self.toys.insert(id, Toy { log, subscribers: BTreeSet::new(), ticker: None });
         self.update_idle();
         tracing::info!(resource = %id, tick_ms = request.tick_interval_ms, "toy resource created");
         let body = Reply::ToyCreate(pb::ToyCreateResponse { resource_id: id.to_bytes().to_vec() });
@@ -434,14 +559,15 @@ impl Hub {
         request: &pb::ToySubscribeRequest,
     ) -> Result<(), RemoteError> {
         let id = self.toy_id(&request.resource_id)?;
-        let (Some(toy), Some(client)) = (self.toys.get_mut(&id), self.clients.get(&conn)) else {
+        let backlog = self.backlog(conn);
+        let (Some(toy), Some(backlog)) = (self.toys.get_mut(&id), backlog) else {
             // `toy_id` just found the resource, and only clients send requests.
             return Err(RemoteError::internal("subscription state is inconsistent"));
         };
-        // A replay must fit into the client's queue together with its reply; otherwise the
-        // subscription itself would overflow the queue and disconnect the client, forever.
-        // A snapshot is always one frame.
-        let free = client.frames.capacity();
+        // A replay must fit into the part of the client's queue that stream events may use,
+        // behind its reply; otherwise the subscription itself would overflow the queue and
+        // disconnect the client, forever. A snapshot is always one frame.
+        let free = self.limits.outbound_queue_frames.saturating_sub(backlog);
         let (response, replay) = match toy.log.resume(request.last_seq) {
             Resume::Replay(events) if events.len() < free => {
                 let response = pb::ToySubscribeResponse {
@@ -461,9 +587,9 @@ impl Hub {
             }
         };
         toy.subscribers.insert(conn);
-        self.send(conn, reply(request_id, Reply::ToySubscribe(response)));
+        self.send_reply(conn, reply(request_id, Reply::ToySubscribe(response)));
         for event in replay {
-            self.send(conn, toy_event(id, event));
+            self.send_stream(conn, toy_event(id, event));
         }
         Ok(())
     }
@@ -472,18 +598,32 @@ impl Hub {
 
     /// Handles one request of a client and queues its reply, which always echoes the
     /// request's ID (spec §6.5, ADR-010).
+    ///
+    /// **Ordering guarantee.** Everything a request causes is queued for a client in the
+    /// order it happened, under one lock:
+    ///
+    /// * a stream event that a request causes is queued for every subscriber *before* the
+    ///   reply to that request. So a client that both subscribes to a resource and changes
+    ///   it (`ToyBump`) receives the event first and the reply second, and by the time it has
+    ///   the reply it has already been sent every event up to the sequence number in it;
+    /// * the reply to `ToySubscribe` is queued before the replay, and the replay before any
+    ///   later live event, so the stream has no gap and no duplicate.
+    ///
+    /// The caller must not hand over further requests of a connection while
+    /// [`Hub::backlog`] is at or above [`Limits::reply_pause_mark`]: that is what keeps room
+    /// for replies (the connection task waits for its writer instead).
     pub fn handle(&mut self, conn: ConnId, frame: pb::ClientFrame) -> Next {
         let request_id = frame.request_id;
         if request_id == 0 {
             // ID 0 marks stream events, so a reply could not be told from one.
             let error = RemoteError::invalid_request("request_id must not be 0");
-            self.send(conn, error_frame(0, error));
+            self.send_reply(conn, error_frame(0, error));
             return Next::Close;
         }
         let Some(body) = frame.body else {
             // An arm this daemon's schema does not know, or no body at all.
             let error = RemoteError::invalid_request("the request has no known body");
-            self.send(conn, error_frame(request_id, error));
+            self.send_reply(conn, error_frame(request_id, error));
             return Next::Close;
         };
 
@@ -524,11 +664,11 @@ impl Hub {
 
         match outcome {
             Ok((body, next)) => {
-                self.send(conn, reply(request_id, body));
+                self.send_reply(conn, reply(request_id, body));
                 next
             }
             Err(error) => {
-                self.send(conn, error_frame(request_id, error));
+                self.send_reply(conn, error_frame(request_id, error));
                 Next::Continue
             }
         }
@@ -966,7 +1106,168 @@ mod tests {
         assert!(hub.connection_opened().is_some());
     }
 
+    // --- replies and backpressure (spec §6.4) ----------------------------------------------
+
+    #[test]
+    fn the_pause_and_resume_marks_leave_room_for_replies() {
+        let limits = Limits::default();
+        assert_eq!((limits.reply_pause_mark(), limits.reply_resume_mark()), (1024, 256));
+        assert!(limits.reply_pause_mark() < limits.outbound_queue_frames);
+        let tiny = Limits { outbound_queue_frames: 1, ..Limits::default() };
+        assert_eq!((tiny.reply_pause_mark(), tiny.reply_resume_mark()), (1, 0));
+    }
+
+    /// A client is disconnected for not keeping up with stream events, never for a reply:
+    /// replies have room that stream events may not use.
+    #[test]
+    fn a_reply_finds_room_in_a_queue_that_stream_events_have_filled() {
+        let limits = Limits { outbound_queue_frames: 8, ..Limits::default() };
+        let (mut hub, _signals) = hub_with(limits, None);
+        let mut slow = Peer::join(&mut hub);
+        let mut driver = Peer::join(&mut hub);
+        let toy = driver.create(&mut hub);
+        slow.subscribe(&mut hub, &toy, 0);
+        assert_eq!(hub.backlog(slow.conn), Some(0));
+        for _ in 0..8 {
+            driver.bump(&mut hub, &toy);
+        }
+        // As many stream events as the queue may hold.
+        assert_eq!(hub.backlog(slow.conn), Some(8));
+
+        let ping = Some(Request::Ping(pb::PingRequest { nonce: 5 }));
+        let request = pb::ClientFrame { request_id: 77, operation_id: Vec::new(), body: ping };
+        assert_eq!(hub.handle(slow.conn, request), Next::Continue);
+        assert_eq!(hub.backlog(slow.conn), Some(9), "the reply was queued");
+        assert_eq!(hub.client_count(), 2, "nobody was disconnected for a reply");
+
+        // One more stream event is one too many: that is the client not keeping up.
+        driver.bump(&mut hub, &toy);
+        assert_eq!(hub.backlog(slow.conn), None);
+        assert_eq!(hub.client_count(), 1);
+
+        // What was queued stays in order for its writer: the events, then the reply.
+        let mut queued = Vec::new();
+        while let Ok(frame) = slow.link.frames.try_recv() {
+            queued.push(frame.request_id);
+        }
+        assert_eq!(queued, [0, 0, 0, 0, 0, 0, 0, 0, 77]);
+    }
+
+    /// Requests that arrive faster than their replies are taken produce a backlog that the
+    /// connection task can see and wait on; the hub itself never refuses or drops a reply
+    /// below the pause mark.
+    #[test]
+    fn the_backlog_counts_queued_frames_and_shrinks_as_the_writer_takes_them() {
+        let (mut hub, _signals) = hub();
+        let conn = hub.connection_opened().unwrap();
+        assert_eq!(hub.backlog(conn), None, "not a client before the handshake");
+        let mut link = hub.client_joined(conn);
+        let pause = hub.limits().reply_pause_mark();
+        for request_id in 1..=pause as u64 {
+            let ping = Some(Request::Ping(pb::PingRequest { nonce: request_id }));
+            let request = pb::ClientFrame { request_id, operation_id: Vec::new(), body: ping };
+            assert_eq!(hub.handle(conn, request), Next::Continue);
+        }
+        assert_eq!(hub.backlog(conn), Some(pause));
+        for expected in 1..=pause as u64 {
+            assert_eq!(link.frames.try_recv().unwrap().request_id, expected, "in order");
+        }
+        assert_eq!(hub.backlog(conn), Some(0));
+        hub.connection_closed(conn);
+        assert_eq!(hub.backlog(conn), None);
+    }
+
+    // --- self-tick timers ------------------------------------------------------------------
+
+    /// A stand-in for a resource's timer task: counted like one, and it would run forever.
+    fn spawn_timer(hub: &Hub) -> tokio::task::JoinHandle<()> {
+        let guard = hub.ticker_guard();
+        tokio::spawn(async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        })
+    }
+
+    fn create_ticking(peer: &mut Peer, hub: &mut Hub) -> ResourceId {
+        let create = Request::ToyCreate(pb::ToyCreateRequest { tick_interval_ms: 3_600_000 });
+        match peer.ok(hub, create) {
+            Reply::ToyCreate(created) => ResourceId::from_bytes(&created.resource_id).unwrap(),
+            other => panic!("unexpected reply {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_timer_ends_with_its_resource_and_with_the_daemon_whatever_its_period() {
+        let (mut hub, _signals) = hub();
+        let mut peer = Peer::join(&mut hub);
+
+        // Destroying the resource ends its timer, an hour before its first tick.
+        let toy = create_ticking(&mut peer, &mut hub);
+        let timer = spawn_timer(&hub);
+        hub.ticker_started(toy, timer.abort_handle());
+        assert_eq!(hub.ticker_count(), 1);
+        let destroy =
+            Request::ToyDestroy(pb::ToyDestroyRequest { resource_id: toy.to_bytes().to_vec() });
+        peer.ok(&mut hub, destroy);
+        assert!(timer.await.unwrap_err().is_cancelled());
+        assert_eq!(hub.ticker_count(), 0);
+
+        // A timer that is handed over for a resource that is already gone ends at once.
+        let late = spawn_timer(&hub);
+        hub.ticker_started(toy, late.abort_handle());
+        assert!(late.await.unwrap_err().is_cancelled());
+        assert_eq!(hub.ticker_count(), 0);
+
+        // Stopping the daemon ends the timers of the resources that are left.
+        let kept = create_ticking(&mut peer, &mut hub);
+        let timer = spawn_timer(&hub);
+        hub.ticker_started(kept, timer.abort_handle());
+        assert_eq!(hub.ticker_count(), 1);
+        hub.request_stop(StopReason::Requested);
+        assert!(timer.await.unwrap_err().is_cancelled());
+        assert_eq!(hub.ticker_count(), 0);
+
+        // And one that arrives after the stop is not kept either.
+        let after_stop = spawn_timer(&hub);
+        hub.ticker_started(kept, after_stop.abort_handle());
+        assert!(after_stop.await.unwrap_err().is_cancelled());
+        assert_eq!(hub.ticker_count(), 0);
+    }
+
+    #[test]
+    fn tick_periods_outside_the_documented_range_are_invalid_requests() {
+        let (mut hub, _signals) = hub();
+        let mut peer = Peer::join(&mut hub);
+        let create =
+            |tick_interval_ms| Request::ToyCreate(pb::ToyCreateRequest { tick_interval_ms });
+        for too_short in [1, 9] {
+            assert_eq!(peer.err(&mut hub, create(too_short)), pb::ErrorCode::InvalidRequest);
+        }
+        // Above one hour, up to the 49.7 days a u32 of milliseconds can express.
+        for too_long in [3_600_001, u32::MAX] {
+            assert_eq!(peer.err(&mut hub, create(too_long)), pb::ErrorCode::InvalidRequest);
+        }
+        assert_eq!(hub.resource_count(), 0, "a refused request creates nothing");
+        for allowed in [0, 10, 3_600_000] {
+            peer.call(&mut hub, create(allowed));
+        }
+        assert_eq!(hub.resource_count(), 3);
+    }
+
     // --- idle exit (spec §6.7) -------------------------------------------------------------
+
+    /// `--idle-exit-secs 18446744073709551615` must mean "practically never", not a panic.
+    #[test]
+    fn an_idle_time_too_long_to_represent_means_never() {
+        for idle in [Duration::from_secs(u64::MAX), Duration::MAX] {
+            let (mut hub, signals) = hub_with(Limits::default(), Some(idle));
+            assert_eq!(*signals.idle_deadline.borrow(), None, "{idle:?}");
+            let conn = hub.connection_opened().unwrap();
+            hub.connection_closed(conn);
+            assert_eq!(*signals.idle_deadline.borrow(), None, "{idle:?}");
+            assert!(!hub.try_idle_exit());
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn the_idle_deadline_is_armed_only_while_nothing_is_attached() {

@@ -62,6 +62,7 @@ pub mod toy;
 
 use control::{ControlEvents, CtrlC, NoControlEvents};
 use hub::{Hub, Identity, Limits, StopReason};
+use logging::LogHandle;
 
 /// The daemon's process exit codes. They are part of its interface: launchers and tests rely
 /// on them.
@@ -93,6 +94,10 @@ pub mod log_message {
     pub const ALREADY_RUNNING: &str = "another daemon already serves this channel; exiting";
     /// Logged at `info` when the daemon has stopped serving and is about to exit with 0.
     pub const STOPPED: &str = "daemon stopped";
+    /// Logged at `warn` by a daemon that exits with [`ENDPOINT_IN_USE`].
+    ///
+    /// [`ENDPOINT_IN_USE`]: super::exit_code::ENDPOINT_IN_USE
+    pub const ENDPOINT_IN_USE: &str = "the channel's endpoint is held by another process; exiting";
 }
 
 const AFTER_HELP: &str = "\
@@ -163,18 +168,31 @@ pub fn run(cli: &Cli) -> ExitCode {
             return ExitCode::from(exit_code::FAILURE);
         }
     };
-    if let Err(error) = logging::init(&dirs.logs, cli.log_level, cli.foreground) {
-        eprintln!("consoled: cannot open the log in {}: {error}", dirs.logs.display());
-        return ExitCode::from(exit_code::FAILURE);
-    }
-    // A panic must leave a trace in the log file, not only on standard error.
+    let log = match logging::init(&dirs.logs, cli.log_level, cli.foreground) {
+        Ok(log) => log,
+        Err(error) => {
+            eprintln!("consoled: cannot open the log in {}: {error}", dirs.logs.display());
+            return ExitCode::from(exit_code::FAILURE);
+        }
+    };
+    // A panic must leave a trace in the log file, not only on standard error. Its message can
+    // contain text from a peer, so it is escaped like any other.
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        tracing::error!(panic = %info, "panic");
+        tracing::error!(panic = %logging::sanitized(info), "panic");
         default_hook(info);
     }));
 
-    let code = match serve_channel(cli, &dirs) {
+    // The one place to wire another source of stop requests (see `control`).
+    let mut control: Box<dyn ControlEvents> =
+        if cli.foreground { Box::new(CtrlC) } else { Box::new(NoControlEvents) };
+    ExitCode::from(run_with(cli, &dirs, &log, control.as_mut()))
+}
+
+/// Runs the daemon with `control` as its source of stop requests, and tells `control` when
+/// the shutdown has finished, on every path.
+fn run_with(cli: &Cli, dirs: &Dirs, log: &LogHandle, control: &mut dyn ControlEvents) -> u8 {
+    let code = match serve_channel(cli, dirs, log, control) {
         Ok(code) => code,
         Err(error) => {
             tracing::error!(error = %format!("{error:#}"), "the daemon failed");
@@ -185,20 +203,31 @@ pub fn run(cli: &Cli) -> ExitCode {
             exit_code::FAILURE
         }
     };
-    ExitCode::from(code)
+    // Nothing of the daemon is left: connections, endpoint, and instance lock are released.
+    // An OS callback that was waiting for the end of the shutdown may return now.
+    control.shutdown_finished();
+    code
 }
 
 /// Becomes the channel's daemon and serves until it stops. Returns the exit code.
-fn serve_channel(cli: &Cli, dirs: &Dirs) -> anyhow::Result<u8> {
+fn serve_channel(
+    cli: &Cli,
+    dirs: &Dirs,
+    log: &LogHandle,
+    control: &mut dyn ControlEvents,
+) -> anyhow::Result<u8> {
     let channel = &cli.channel;
     let pid = std::process::id();
 
     // The lock first, then the endpoint (spec §6.7 "Single instance"). Of several daemons
-    // started at the same moment exactly one gets past this line.
+    // started at the same moment exactly one gets past this line. The others leave quietly:
+    // one appended log line, and nothing of the serving daemon is touched.
     let Some(lock) = InstanceLock::acquire(channel, dirs).context("instance lock")? else {
         tracing::info!(%channel, pid, "{}", log_message::ALREADY_RUNNING);
         return Ok(exit_code::ALREADY_RUNNING);
     };
+    // From here on this process is the channel's only daemon, and the log file is its own.
+    log.allow_rotation();
 
     // One thread: an idle daemon has no worker threads that could wake (spec §2.4 M-07).
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -219,8 +248,6 @@ fn serve_channel(cli: &Cli, dirs: &Dirs) -> anyhow::Result<u8> {
         };
         let idle_exit = (cli.idle_exit_secs > 0).then(|| Duration::from_secs(cli.idle_exit_secs));
         let (hub, signals) = Hub::new(identity, Limits::default(), idle_exit);
-        let control: Box<dyn ControlEvents> =
-            if cli.foreground { Box::new(CtrlC) } else { Box::new(NoControlEvents) };
         tracing::info!(
             %channel,
             pid,
@@ -236,7 +263,7 @@ fn serve_channel(cli: &Cli, dirs: &Dirs) -> anyhow::Result<u8> {
     })?;
 
     let Some(reason) = reason else {
-        tracing::warn!(%channel, pid, "the channel's endpoint is held by another process; exiting");
+        tracing::warn!(%channel, pid, "{}", log_message::ENDPOINT_IN_USE);
         return Ok(exit_code::ENDPOINT_IN_USE);
     };
     // Closes every connection and the endpoint before the lock is released, so a daemon that

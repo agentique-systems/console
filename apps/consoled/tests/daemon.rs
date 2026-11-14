@@ -160,7 +160,198 @@ fn requests_this_daemon_does_not_serve_are_answered_with_typed_errors() {
     assert_eq!(client.ping(4).unwrap(), 4);
 }
 
+/// Text that a client chose must not reach the log, or the operator's terminal in
+/// `--foreground` mode, as it is: no escape sequence, no bell (spec §13.2).
+#[test]
+fn control_characters_from_a_client_never_reach_the_log_or_the_terminal() {
+    let daemon = TestDaemon::start_foreground("esc");
+    // "Clear the screen", then ring the bell, then try to forge a log line.
+    let hostile = "1.0\u{1b}[2J\u{7}\r\n2026-01-01T00:00:00Z  INFO forged";
+    let mut raw = Raw::connect(&daemon.channel);
+    let hello =
+        console_protocol::handshake::hello(pb::ClientKind::Cli, hostile, CLIENT_SUPPORTED, &[]);
+    let request_id = raw.send(Request::Hello(hello));
+    match raw.recv(STEP) {
+        Received::Frame(frame) => {
+            assert_eq!(frame.request_id, request_id);
+            assert!(matches!(frame.body, Some(Reply::HelloAck(_))), "{frame:?}");
+        }
+        other => panic!("expected HelloAck, got {other:?}"),
+    }
+
+    let escaped = "1.0\\u{1b}[2J\\u{7}\\r\\n2026-01-01T00:00:00Z  INFO forged";
+    let stderr_file = common::stderr_path(daemon.dir.path());
+    let stderr = || String::from_utf8_lossy(&std::fs::read(&stderr_file).unwrap()).into_owned();
+    assert!(
+        wait_until(STEP, || daemon.log().contains(escaped) && stderr().contains(escaped)),
+        "the client's version was not logged in escaped form\n--- log:\n{}\n--- stderr:\n{}",
+        daemon.log(),
+        stderr()
+    );
+    for (name, text) in [("log file", daemon.log()), ("standard error", stderr())] {
+        let controls: Vec<char> =
+            text.chars().filter(|c| c.is_control() && !matches!(c, '\n' | '\r')).collect();
+        assert!(controls.is_empty(), "{name} contains control characters {controls:?}");
+        assert!(
+            !text.lines().any(|line| line.trim_start().starts_with("2026-01-01T00:00:00Z")),
+            "{name} contains a line the client forged:\n{text}"
+        );
+    }
+    // The connection itself is a perfectly good one.
+    raw.send(Request::Ping(pb::PingRequest { nonce: 1 }));
+    assert!(
+        matches!(raw.recv(STEP), Received::Frame(frame) if frame.body == Some(Reply::Ping(pb::PingResponse { nonce: 1 })))
+    );
+}
+
+// --- Requests faster than replies (spec §6.4) ------------------------------------------------
+
+/// A client may send requests as fast as it likes. Far more requests than the daemon's
+/// outbound queue holds, written at once while the client keeps reading: every one is
+/// answered, in order, and the client is not disconnected.
+#[test]
+fn twenty_thousand_pipelined_requests_are_all_answered_in_order() {
+    const REQUESTS: u64 = 20_000;
+    let daemon = TestDaemon::start("pipe");
+    assert!(REQUESTS as usize > 4 * consoled::hub::Limits::default().outbound_queue_frames);
+    let mut raw = Raw::connect(&daemon.channel);
+    raw.handshake();
+
+    let first_id = 1_000;
+    let bytes = common::encode_frames((0..REQUESTS).map(|i| pb::ClientFrame {
+        request_id: first_id + i,
+        operation_id: Vec::new(),
+        body: Some(Request::Ping(pb::PingRequest { nonce: i })),
+    }));
+    let begun = Instant::now();
+    // One write; the reader thread of `raw` takes the replies meanwhile.
+    raw.write_bytes(&bytes);
+    for i in 0..REQUESTS {
+        match raw.recv(STEP) {
+            Received::Frame(frame) => {
+                assert_eq!(frame.request_id, first_id + i, "replies out of order");
+                assert_eq!(frame.body, Some(Reply::Ping(pb::PingResponse { nonce: i })));
+            }
+            other => panic!("after {i} of {REQUESTS} replies: {other:?}"),
+        }
+    }
+    println!(
+        "{REQUESTS} pipelined pings ({} bytes) answered in {:?}",
+        bytes.len(),
+        begun.elapsed()
+    );
+
+    // Still connected, and the daemon did not count it as slow.
+    raw.send(Request::Ping(pb::PingRequest { nonce: 7 }));
+    assert!(
+        matches!(raw.recv(STEP), Received::Frame(frame) if frame.body == Some(Reply::Ping(pb::PingResponse { nonce: 7 })))
+    );
+    // The daemon logs `why=...` when it disconnects a client by its own decision.
+    assert!(!daemon.log().contains("why="), "{}", daemon.log());
+    assert_eq!(daemon.client().daemon_status().unwrap().client_count, 2);
+}
+
+// --- The log belongs to the lock holder (spec §6.7) ------------------------------------------
+
+/// A daemon that finds the channel taken leaves quietly: it must not rotate, truncate, or
+/// otherwise disturb the serving daemon's log, however large that log is. The serving daemon
+/// rotates its own log, and keeps logging into the file at the log's path afterwards.
+#[test]
+fn a_second_daemon_does_not_rotate_the_serving_daemons_log() {
+    use std::io::Write;
+
+    let daemon = TestDaemon::start("rotate");
+    let log_file = common::log_path(daemon.dir.path(), &daemon.channel);
+    let rotated = std::path::PathBuf::from(format!("{}.1", log_file.display()));
+    // Wait until the daemon has logged the end of the readiness probe and is quiet.
+    assert!(wait_until(STEP, || daemon.log().contains("client disconnected")), "{}", daemon.log());
+
+    // The log grows past the rotation limit (here: by hand).
+    let filler_line = format!("{}\n", "filler ".repeat(146));
+    let lines = consoled::logging::MAX_LOG_BYTES as usize / filler_line.len() + 2;
+    let mut file = std::fs::OpenOptions::new().append(true).open(&log_file).unwrap();
+    file.write_all(filler_line.repeat(lines).as_bytes()).unwrap();
+    drop(file);
+    let size_before = std::fs::metadata(&log_file).unwrap().len();
+    assert!(size_before > consoled::logging::MAX_LOG_BYTES);
+
+    // A second daemon on the channel: exit code 3, one appended line, nothing renamed.
+    let mut second = common::spawn_daemon(&daemon.channel, daemon.dir.path(), 600);
+    let status = common::wait_exit(&mut second, STEP);
+    if status.is_none() {
+        let _ = second.kill();
+        let _ = second.wait();
+    }
+    assert_eq!(
+        status.expect("the second daemon did not exit").code(),
+        Some(i32::from(consoled::exit_code::ALREADY_RUNNING))
+    );
+    assert!(!rotated.exists(), "the daemon that lost the lock rotated the log");
+    let log = daemon.log();
+    assert!(log.contains(consoled::log_message::LISTENING), "the serving daemon's lines are gone");
+    let last = log.lines().last().unwrap();
+    assert!(last.contains(consoled::log_message::ALREADY_RUNNING), "last line: {last}");
+    let size_after = std::fs::metadata(&log_file).unwrap().len();
+    assert_eq!(size_after, size_before + last.len() as u64 + 1, "exactly one line was appended");
+
+    // The serving daemon logs again: it holds the lock, so it rotates, and its new lines are
+    // in the file at the log's path, not in the one that was moved away.
+    let client = daemon.client();
+    assert!(wait_until(STEP, || rotated.exists()), "the lock holder did not rotate its full log");
+    assert!(
+        wait_until(STEP, || daemon.log().contains("client connected")),
+        "the serving daemon lost its log after the rotation:\n{}",
+        daemon.log()
+    );
+    let new_log = daemon.log();
+    assert!(!new_log.contains("filler"), "the new log starts empty");
+    assert!((new_log.len() as u64) < consoled::logging::MAX_LOG_BYTES);
+    let old = String::from_utf8_lossy(&std::fs::read(&rotated).unwrap()).into_owned();
+    assert!(old.contains(consoled::log_message::LISTENING));
+    assert!(old.contains(consoled::log_message::ALREADY_RUNNING));
+    assert_eq!(client.ping(1).unwrap(), 1);
+}
+
 // --- 4. Single instance (spec §6.7) ----------------------------------------------------------
+
+/// Exit code 4: the instance lock is free, but something else already listens on the
+/// channel's endpoint (a process squatting the name, spec §13.2; on Linux and macOS also a
+/// daemon with another `--data-dir`). The daemon must not serve, and must say why.
+#[test]
+fn a_daemon_that_finds_the_endpoint_taken_exits_with_its_own_code() {
+    let channel = common::unique_channel("squat");
+    let dir = tempfile::tempdir().unwrap();
+    // This test process holds the endpoint, and no instance lock.
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let listener = {
+        let _in_runtime = runtime.enter();
+        console_platform::ipc::Listener::bind(&channel).expect("bind the endpoint")
+    };
+
+    let mut daemon = common::spawn_daemon(&channel, dir.path(), 600);
+    let status = common::wait_exit(&mut daemon, STEP);
+    if status.is_none() {
+        let _ = daemon.kill();
+        let _ = daemon.wait();
+    }
+    assert_eq!(
+        status.expect("the daemon did not exit").code(),
+        Some(i32::from(consoled::exit_code::ENDPOINT_IN_USE))
+    );
+    assert_eq!(consoled::exit_code::ENDPOINT_IN_USE, 4);
+    let log = std::fs::read_to_string(common::log_path(dir.path(), &channel)).unwrap();
+    assert!(log.contains(consoled::log_message::ENDPOINT_IN_USE), "{log}");
+    assert!(!log.contains(consoled::log_message::LISTENING), "{log}");
+
+    // It released the instance lock on its way out: once the endpoint is free, a daemon runs.
+    drop(listener);
+    drop(runtime);
+    let mut daemon = common::spawn_daemon(&channel, dir.path(), 600);
+    let served = wait_until(STEP, || Client::connect(&common::options(&channel)).is_ok());
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+    assert!(served, "no daemon could serve the channel after the endpoint was released");
+}
 
 #[test]
 fn a_second_daemon_on_the_same_channel_exits_with_the_documented_code() {
@@ -505,6 +696,19 @@ fn an_idle_daemon_exits_with_code_zero() {
         Client::connect(&common::options(&daemon.channel)),
         Err(ClientError::NotRunning)
     ));
+}
+
+/// `--idle-exit-secs 18446744073709551615` once panicked on "overflow when adding duration to
+/// instant". It means "practically never".
+#[test]
+fn the_largest_idle_exit_time_is_accepted() {
+    let mut daemon = TestDaemon::start_with("huge", u64::MAX);
+    // The idle deadline is computed when the readiness probe's connection has gone.
+    assert!(wait_until(STEP, || daemon.log().contains("client disconnected")), "{}", daemon.log());
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(daemon.is_running(), "the daemon died:\n{}", daemon.log());
+    assert_eq!(daemon.client().ping(1).unwrap(), 1);
+    assert!(!daemon.log().contains("panic"), "{}", daemon.log());
 }
 
 #[test]

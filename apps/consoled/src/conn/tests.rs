@@ -345,6 +345,223 @@ async fn a_frame_that_arrives_in_pieces_within_the_limit_is_served() {
     assert_eq!((reply.request_id, reply.body), (3, Some(pong(8))));
 }
 
+// --- backpressure for replies (spec §6.4) -----------------------------------------------------
+
+/// The wire form of `count` pings with request IDs `first_id..`, each with its ID as nonce.
+fn pipelined_pings(first_id: u64, count: u64) -> BytesMut {
+    let mut bytes = BytesMut::new();
+    for request_id in first_id..first_id + count {
+        let frame =
+            pb::ClientFrame { request_id, operation_id: Vec::new(), body: Some(ping(request_id)) };
+        FrameCodec::new().encode(&frame, &mut bytes).expect("encode");
+    }
+    bytes
+}
+
+/// A client may send requests as fast as it likes: far more than the outbound queue holds, in
+/// one write, while it reads. Every one is answered, in order, and nobody is disconnected.
+#[tokio::test(start_paused = true)]
+async fn more_pipelined_requests_than_the_queue_holds_are_all_answered_in_order() {
+    const REQUESTS: u64 = 20_000;
+    for queue in [Limits::default().outbound_queue_frames, 16, 1] {
+        assert!(REQUESTS as usize > 4 * queue);
+        let rig = Rig::new(Limits { outbound_queue_frames: queue, ..Limits::default() });
+        let (mut wire, task) = rig.client().await;
+        let start = Instant::now();
+        // The handshake used request ID 1.
+        let bytes = pipelined_pings(2, REQUESTS);
+        let Wire { reader, writer, .. } = &mut wire;
+        let send = async { writer.write_all(&bytes).await.expect("write the requests") };
+        let receive = async {
+            for request_id in 2..2 + REQUESTS {
+                let frame =
+                    reader.read::<pb::ServerFrame>().await.expect("read").unwrap_or_else(|| {
+                        panic!("disconnected before reply {request_id} (queue {queue})")
+                    });
+                assert_eq!((frame.request_id, frame.body), (request_id, Some(pong(request_id))));
+            }
+        };
+        tokio::join!(send, receive);
+        assert_eq!(elapsed(start), Duration::ZERO, "nothing waited for a timer (queue {queue})");
+        assert_eq!(rig.clients(), 1);
+        assert!(!task.is_finished());
+        wire.next_request = 2 + REQUESTS;
+        assert_eq!(wire.call(ping(3)).await, pong(3));
+    }
+}
+
+/// The same with requests that each cause a stream event for their own sender: the event
+/// comes before the reply, every time, and the stream has no gap.
+#[tokio::test(start_paused = true)]
+async fn pipelined_requests_that_cause_events_keep_event_before_reply_order() {
+    const BUMPS: u64 = 5_000;
+    let rig = Rig::new(Limits { outbound_queue_frames: 64, ..Limits::default() });
+    let (mut wire, _task) = rig.client().await;
+    let toy = wire.create_toy(0).await;
+    wire.subscribe(&toy, 0).await;
+
+    let mut bytes = BytesMut::new();
+    for i in 0..BUMPS {
+        let bump = Request::ToyBump(pb::ToyBumpRequest { resource_id: toy.clone() });
+        let frame =
+            pb::ClientFrame { request_id: 100 + i, operation_id: Vec::new(), body: Some(bump) };
+        FrameCodec::new().encode(&frame, &mut bytes).unwrap();
+    }
+    let Wire { reader, writer, .. } = &mut wire;
+    let send = async { writer.write_all(&bytes).await.expect("write the requests") };
+    let receive = async {
+        for i in 0..BUMPS {
+            let seq = i + 1;
+            let event = reader.read::<pb::ServerFrame>().await.unwrap().expect("an event");
+            assert_eq!(event.request_id, 0, "the event comes before the reply (bump {seq})");
+            assert!(
+                matches!(event.body, Some(Reply::ToyEvent(e)) if e.seq == seq && e.value == seq)
+            );
+            let reply = reader.read::<pb::ServerFrame>().await.unwrap().expect("a reply");
+            assert_eq!(reply.request_id, 100 + i);
+            assert_eq!(reply.body, Some(Reply::ToyBump(pb::ToyBumpResponse { seq })));
+        }
+    };
+    tokio::join!(send, receive);
+    assert_eq!(rig.clients(), 1);
+}
+
+/// A client that sends requests and does not read the replies stalls itself and nobody else.
+/// It is not disconnected, however long it takes, and the time the daemon spent not reading
+/// its requests is not held against it.
+#[tokio::test(start_paused = true)]
+async fn a_client_that_does_not_read_its_replies_only_stalls_itself() {
+    // Far more than the pipes and the queue hold together, so the client's write must block.
+    const REQUESTS: u64 = 30_000;
+    let rig = Rig::new(Limits::default());
+    let (mut other, _other_task) = rig.client().await;
+    let (wire, task) = rig.client().await;
+    let Wire { mut reader, mut writer, .. } = wire;
+
+    // The write cannot finish: the daemon stops reading once the replies back up.
+    let bytes = pipelined_pings(2, REQUESTS);
+    let sending = tokio::spawn(async move {
+        writer.write_all(&bytes).await.expect("write the requests");
+        writer
+    });
+    // Four times the limit for an unfinished frame, with part of a request in the daemon's
+    // buffer and the rest still in the pipe.
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    assert!(!sending.is_finished(), "the daemon read requests it had no room to answer");
+    assert!(!task.is_finished());
+    assert_eq!(rig.clients(), 2, "a client must not be disconnected for not reading replies");
+    let backlog = lock(&rig.hub).backlog(2).expect("still a client");
+    assert!(backlog <= Limits::default().reply_pause_mark() + 1, "backlog {backlog}");
+
+    // Everybody else is served as if nothing had happened.
+    let start = Instant::now();
+    assert_eq!(other.call(ping(9)).await, pong(9));
+    assert_eq!(elapsed(start), Duration::ZERO);
+
+    // When the client finally reads, every request is answered, in order.
+    for request_id in 2..2 + REQUESTS {
+        let frame = reader.read::<pb::ServerFrame>().await.unwrap().expect("a reply");
+        assert_eq!((frame.request_id, frame.body), (request_id, Some(pong(request_id))));
+    }
+    sending.await.unwrap();
+    assert_eq!(rig.clients(), 2);
+}
+
+/// The limit for an unfinished frame measures the peer, not the daemon: when the daemon
+/// resumes reading after holding requests back, the frame's time starts afresh. From then on
+/// the limit holds as before.
+#[tokio::test(start_paused = true)]
+async fn time_the_daemon_spent_not_reading_does_not_count_against_an_unfinished_frame() {
+    let stall = Duration::from_secs(30);
+    let frame = pb::ClientFrame { request_id: 7, operation_id: Vec::new(), body: Some(ping(7)) };
+    let mut bytes = BytesMut::new();
+    FrameCodec::new().encode(&frame, &mut bytes).unwrap();
+    let (head, tail) = bytes.split_at(5);
+
+    let (mut client, server) = tokio::io::duplex(1024);
+    let mut inbound = Inbound::new(server, FrameCodec::new());
+    client.write_all(head).await.unwrap();
+    // The daemon takes in the first part of the frame, then stops reading for a minute.
+    assert!(timeout(Duration::from_secs(1), inbound.next(stall)).await.is_err());
+    tokio::time::sleep(Duration::from_secs(60)).await;
+
+    inbound.restart_stall_clock();
+    let start = Instant::now();
+    let rest = async {
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        client.write_all(tail).await.unwrap();
+    };
+    let (next, ()) = tokio::join!(inbound.next(stall), rest);
+    assert_eq!(next.unwrap(), Some(frame));
+    assert_eq!(elapsed(start), Duration::from_secs(20));
+
+    // Without a restart, the same wait is the peer's own: the frame is overdue at once.
+    client.write_all(head).await.unwrap();
+    assert!(timeout(Duration::from_secs(1), inbound.next(stall)).await.is_err());
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    let start = Instant::now();
+    assert!(matches!(inbound.next(stall).await, Err(InboundError::Stalled)));
+    assert_eq!(elapsed(start), Duration::ZERO);
+}
+
+// --- self-tick timers -------------------------------------------------------------------------
+
+/// Lets tasks that were told to end be dropped by the runtime.
+async fn settle() {
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Destroying a resource ends its timer task at once, whatever the period: creating and
+/// destroying resources any number of times leaves no task behind. Counted, not timed.
+#[tokio::test(start_paused = true)]
+async fn timers_of_destroyed_resources_do_not_accumulate() {
+    let rig = Rig::new(Limits::default());
+    let (mut wire, task) = rig.client().await;
+    let longest = u32::try_from(Limits::default().max_tick_interval.as_millis()).unwrap();
+    let tickers = || lock(&rig.hub).ticker_count();
+    assert_eq!(tickers(), 0);
+
+    let start = Instant::now();
+    for _ in 0..1_000 {
+        let toy = wire.create_toy(longest).await;
+        let destroy = Request::ToyDestroy(pb::ToyDestroyRequest { resource_id: toy });
+        assert_eq!(wire.call(destroy).await, Reply::ToyDestroy(pb::ToyDestroyResponse {}));
+    }
+    settle().await;
+    assert_eq!(tickers(), 0, "timer tasks of destroyed resources are still alive");
+    assert_eq!(elapsed(start), Duration::ZERO, "no timer had to fire for that");
+
+    // A live resource has exactly one, and keeps it when its creator is gone.
+    let kept = wire.create_toy(longest).await;
+    wire.create_toy(0).await;
+    settle().await;
+    assert_eq!(tickers(), 1);
+    drop(wire);
+    task.await.unwrap();
+    settle().await;
+    assert_eq!((tickers(), rig.resources()), (1, 2));
+
+    // A period above the documented maximum is refused and starts nothing.
+    let (mut wire, _task) = rig.client().await;
+    let too_long = Request::ToyCreate(pb::ToyCreateRequest { tick_interval_ms: longest + 1 });
+    let reply = wire.call(too_long).await;
+    assert!(matches!(reply, Reply::Error(e) if e.code == pb::ErrorCode::InvalidRequest as i32));
+    settle().await;
+    assert_eq!(tickers(), 1);
+
+    // Stopping the daemon ends the last one.
+    let destroy = Request::ToyDestroy(pb::ToyDestroyRequest { resource_id: kept });
+    wire.call(destroy).await;
+    wire.create_toy(longest).await;
+    settle().await;
+    assert_eq!(tickers(), 1);
+    lock(&rig.hub).request_stop(StopReason::Requested);
+    settle().await;
+    assert_eq!(tickers(), 0);
+}
+
 // --- lifecycle (spec §4.5 invariant, §6.7) ----------------------------------------------------
 
 #[tokio::test(start_paused = true)]

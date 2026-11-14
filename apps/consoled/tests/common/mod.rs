@@ -71,7 +71,13 @@ pub fn log_path(root: &Path, channel: &Channel) -> PathBuf {
 /// The child shares the test's (windowless) console and gets no standard I/O. Tests that need
 /// the launcher's detached start use `console_client`'s autostart instead.
 pub fn spawn_daemon(channel: &Channel, root: &Path, idle_exit_secs: u64) -> Child {
-    Command::new(daemon_program())
+    daemon_command(channel, root, idle_exit_secs).spawn().expect("start consoled")
+}
+
+/// The command [`spawn_daemon`] runs, for tests that add to it.
+pub fn daemon_command(channel: &Channel, root: &Path, idle_exit_secs: u64) -> Command {
+    let mut command = Command::new(daemon_program());
+    command
         .arg("--channel")
         .arg(channel.as_str())
         .arg("--data-dir")
@@ -81,9 +87,13 @@ pub fn spawn_daemon(channel: &Channel, root: &Path, idle_exit_secs: u64) -> Chil
         .args(["--log-level", "debug"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("start consoled")
+        .stderr(Stdio::null());
+    command
+}
+
+/// Where [`TestDaemon::start_foreground`] sends the daemon's standard error.
+pub fn stderr_path(root: &Path) -> PathBuf {
+    root.join("stderr.txt")
 }
 
 /// Waits for a child to exit by itself. `None` on timeout.
@@ -127,6 +137,22 @@ impl TestDaemon {
         let mut daemon = TestDaemon { child, channel, dir };
         let client = daemon.wait_ready();
         (daemon, client)
+    }
+
+    /// Starts a daemon with `--foreground`, its standard error going to [`stderr_path`], and
+    /// waits until it serves.
+    pub fn start_foreground(tag: &str) -> TestDaemon {
+        let channel = unique_channel(tag);
+        let dir = tempfile::tempdir().expect("temporary data directory");
+        let stderr = std::fs::File::create(stderr_path(dir.path())).expect("stderr file");
+        let child = daemon_command(&channel, dir.path(), 600)
+            .arg("--foreground")
+            .stderr(stderr)
+            .spawn()
+            .expect("start consoled");
+        let mut daemon = TestDaemon { child, channel, dir };
+        daemon.wait_ready();
+        daemon
     }
 
     /// Starts the daemon again on the same channel and directory after it has exited.
@@ -196,6 +222,15 @@ impl Drop for TestDaemon {
             }
         }
     }
+}
+
+/// The wire form of client frames, for tests that write many of them at once.
+pub fn encode_frames(frames: impl IntoIterator<Item = pb::ClientFrame>) -> Vec<u8> {
+    let mut writer = FrameWriter::new(Vec::new(), FrameCodec::new());
+    for frame in frames {
+        writer.write(&frame).expect("encode");
+    }
+    writer.get_ref().clone()
 }
 
 /// The next toy event on a client's event stream, as `(seq, value)`.

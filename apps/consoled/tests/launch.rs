@@ -14,6 +14,7 @@
 //! second net the daemons get `--idle-exit-secs`, so one that could not be reached would
 //! still leave by itself shortly after the test's connections are gone.
 
+use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -187,6 +188,16 @@ fn count_lines(log: &str, message: &str) -> usize {
     log.lines().filter(|line| line.contains(message)).count()
 }
 
+/// The PIDs of the daemon processes that logged `message` (`... pid=1234 ...`).
+fn pids_that_logged(log: &str, message: &str) -> BTreeSet<u32> {
+    log.lines()
+        .filter(|line| line.contains(message))
+        .filter_map(|line| {
+            line.split_whitespace().find_map(|field| field.strip_prefix("pid=")?.parse().ok())
+        })
+        .collect()
+}
+
 fn read_log(root: &Path, channel: &Channel) -> String {
     std::fs::read(log_path(root, channel))
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
@@ -214,8 +225,13 @@ fn autostart_starts_one_detached_daemon() {
         SpawnMethod::InsideJob,
         "the daemon must be detached from the launcher's job (spec §6.7)"
     );
-    // No race here: the process that was started is the one that serves.
-    assert_eq!(client.daemon().pid, spawned.pid);
+    // With one client, the process it started is the one that serves, unless the start was
+    // so slow that the client started a second process (then the log names one that gave up).
+    let gave_up =
+        pids_that_logged(&read_log(dir.path(), &channel), consoled::log_message::ALREADY_RUNNING);
+    if gave_up.is_empty() {
+        assert_eq!(client.daemon().pid, spawned.pid);
+    }
     assert_eq!(client.daemon().channel, channel);
     assert_eq!(client.ping(7).unwrap(), 7);
     assert!(!lock_is_free(&channel, dir.path()), "the daemon holds the instance lock");
@@ -272,30 +288,41 @@ fn eight_racing_clients_end_with_exactly_one_daemon() {
     let status = clients[0].daemon_status().unwrap();
     assert_eq!((status.pid, status.client_count), (pid, CLIENTS as u32));
 
-    // Every other daemon process that was started gave up at the instance lock.
+    // Every other daemon process that was started gave up at the instance lock. A client may
+    // have started more than one process (it starts another when the first has not appeared
+    // after a few seconds, and reports only the last), so the processes are identified by the
+    // PIDs in the log, not counted.
     let started: Vec<_> = clients.iter().filter_map(Client::spawned).collect();
     assert!(!started.is_empty(), "somebody must have started the daemon");
     assert!(started.iter().all(|spawned| spawned.method != SpawnMethod::InsideJob), "{started:?}");
-    let losers = started.len() - 1;
-    let already_running = consoled::log_message::ALREADY_RUNNING;
+    let known_losers: BTreeSet<u32> =
+        started.iter().map(|spawned| spawned.pid).filter(|started| *started != pid).collect();
+    let gave_up = || {
+        pids_that_logged(&read_log(dir.path(), &channel), consoled::log_message::ALREADY_RUNNING)
+    };
     assert!(
-        wait_until(STEP, || count_lines(&read_log(dir.path(), &channel), already_running)
-            >= losers),
-        "not every losing daemon reported its exit:\n{}",
+        wait_until(STEP, || known_losers.is_subset(&gave_up())),
+        "not every losing daemon reported its exit ({known_losers:?}):\n{}",
         read_log(dir.path(), &channel)
     );
     println!(
-        "race: {} of {CLIENTS} clients started a daemon ({}); pid {pid} serves",
+        "race: {} of {CLIENTS} clients started a daemon ({}); pid {pid} serves, {} gave up",
         started.len(),
-        started.iter().map(|s| s.method.to_string()).collect::<Vec<_>>().join(", ")
+        started.iter().map(|s| s.method.to_string()).collect::<Vec<_>>().join(", "),
+        gave_up().len()
     );
 
     drop(clients);
     assert!(daemon.stop(), "the daemon did not stop and release its lock");
-    // Exactly one process ever served the channel.
+    // Exactly one process ever served the channel: the one every client was connected to.
     let log = read_log(dir.path(), &channel);
     assert_eq!(count_lines(&log, consoled::log_message::LISTENING), 1, "{log}");
-    assert_eq!(count_lines(&log, already_running), losers, "{log}");
+    assert_eq!(
+        pids_that_logged(&log, consoled::log_message::LISTENING),
+        BTreeSet::from([pid]),
+        "{log}"
+    );
+    assert!(!gave_up().contains(&pid), "the serving daemon also reported giving up:\n{log}");
 }
 
 // --- 8. Client hard kill (spec §4.5 invariant) -----------------------------------------------

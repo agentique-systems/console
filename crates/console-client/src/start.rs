@@ -81,6 +81,14 @@ fn start_daemon(
     Ok(spawned)
 }
 
+/// The instant `timeout` from now. A timeout too long to be represented as an instant
+/// (`Duration::MAX`) means "no limit in practice", not a panic.
+fn deadline_after(timeout: Duration) -> Instant {
+    const FAR: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
+    let now = Instant::now();
+    now.checked_add(timeout).unwrap_or(now + FAR)
+}
+
 impl Client {
     /// Connects to the channel's daemon, starting it first if that is allowed and no daemon
     /// is there, then performs the handshake (spec §6.5, §6.7).
@@ -94,7 +102,7 @@ impl Client {
     /// Any number of processes and threads may call this at the same moment: exactly one
     /// daemon ends up serving the channel, and every caller is connected to it.
     pub fn connect(options: &ClientOptions) -> Result<Client, ClientError> {
-        let deadline = Instant::now() + options.connect_timeout;
+        let deadline = deadline_after(options.connect_timeout);
         let mut started: Option<(Spawned, Instant)> = None;
         let mut delay = RETRY_MIN;
         loop {
@@ -151,6 +159,7 @@ mod tests {
     use tokio::io::AsyncWriteExt;
 
     use super::*;
+    use crate::client::Tunables;
     use crate::{ClientEvent, DisconnectReason, EVENT_QUEUE_CAPACITY};
 
     /// Generous: the machine may be busy building.
@@ -289,6 +298,121 @@ mod tests {
     fn a_client_is_send_sync_and_clone() {
         fn check<T: Send + Sync + Clone>() {}
         check::<Client>();
+    }
+
+    #[test]
+    fn a_connect_timeout_too_long_to_represent_is_not_a_panic() {
+        let mut options = options(&unique_channel("forever"));
+        options.connect_timeout = Duration::MAX;
+        let result = Client::connect(&options);
+        assert!(matches!(result, Err(ClientError::NotRunning)), "{result:?}");
+        assert!(deadline_after(Duration::MAX) > Instant::now() + Duration::from_secs(3600));
+        assert!(deadline_after(Duration::ZERO) <= Instant::now());
+    }
+
+    /// A daemon that answers pings after the handshake.
+    fn ping_daemon(channel: &Channel) -> FakeDaemon {
+        FakeDaemon::start(
+            channel,
+            after_handshake(channel, |request| match &request.body {
+                Some(Request::Ping(ping)) => Act::Send(vec![frame(
+                    request.request_id,
+                    Reply::Ping(pb::PingResponse { nonce: ping.nonce }),
+                )]),
+                _ => Act::Close,
+            }),
+        )
+    }
+
+    /// Connects with short time limits, so the tests of the limits do not take minutes.
+    fn connect_with(channel: &Channel, tunables: Tunables) -> Client {
+        let stream = blocking::connect(channel).expect("connect");
+        Client::establish_with(stream, &options(channel), Instant::now() + STEP, None, tunables)
+            .expect("handshake")
+    }
+
+    #[test]
+    fn a_dropped_event_receiver_is_forgotten_at_once() {
+        let channel = unique_channel("prune");
+        let _daemon = ping_daemon(&channel);
+        let client = Client::connect(&options(&channel)).unwrap();
+        assert_eq!(client.receiver_count(), 0);
+
+        // No stream frame ever arrives on this connection, so nothing but the drop itself
+        // can tell the connection that a receiver is gone.
+        let kept = client.events();
+        for _ in 0..200 {
+            drop(client.events());
+        }
+        assert_eq!(client.receiver_count(), 1);
+        drop(kept);
+        assert_eq!(client.receiver_count(), 0);
+        assert_eq!(client.ping(1).unwrap(), 1);
+    }
+
+    /// A daemon that completes the handshake and then stops reading (hung, or suspended in a
+    /// debugger) must not block its callers forever: the request that cannot be written ends
+    /// the connection.
+    #[test]
+    fn a_daemon_that_stops_taking_requests_ends_the_connection_instead_of_blocking_callers() {
+        let channel = unique_channel("hung");
+        let _daemon = FakeDaemon::start(&channel, after_handshake(&channel, |_| Act::Silence));
+        let tunables = Tunables {
+            request_timeout: Duration::from_millis(100),
+            write_stall_limit: Duration::from_millis(400),
+            watch_period: Duration::from_millis(100),
+        };
+        let client = connect_with(&channel, tunables);
+        let events = client.events();
+        // Long enough for the watchdog to go to sleep on an idle connection.
+        std::thread::sleep(Duration::from_millis(350));
+
+        // Each request carries 48 KiB. The pipe takes one or two of them; nobody reads.
+        let big = || Request::ToyBump(pb::ToyBumpRequest { resource_id: vec![0; 48 * 1024] });
+        let begun = Instant::now();
+        let mut unanswered = 0;
+        let outcome = loop {
+            match client.request(big()) {
+                Err(ClientError::Timeout(_)) => {
+                    unanswered += 1;
+                    assert!(unanswered < 64, "the transport took 3 MiB that nobody read");
+                }
+                other => break other,
+            }
+        };
+        assert!(matches!(outcome, Err(ClientError::Disconnected)), "{outcome:?}");
+        assert!(begun.elapsed() < STEP, "the caller was blocked for {:?}", begun.elapsed());
+
+        match events.recv_timeout(STEP).unwrap() {
+            ClientEvent::Disconnected(DisconnectReason::Error(text)) => {
+                assert!(text.contains("did not accept a request"), "{text}");
+            }
+            other => panic!("expected the connection to end with an error, got {other:?}"),
+        }
+        assert!(matches!(client.ping(1), Err(ClientError::Disconnected)));
+    }
+
+    /// The watchdog must not mistake a busy connection for a stalled one: many short writes
+    /// over a time longer than the limit are not one long write.
+    #[test]
+    fn a_busy_connection_is_not_ended_by_the_write_limit() {
+        let channel = unique_channel("busy");
+        let _daemon = ping_daemon(&channel);
+        let tunables = Tunables {
+            request_timeout: STEP,
+            write_stall_limit: Duration::from_millis(200),
+            watch_period: Duration::from_millis(40),
+        };
+        let client = connect_with(&channel, tunables);
+        let begun = Instant::now();
+        let mut nonce = 0;
+        while begun.elapsed() < Duration::from_millis(800) {
+            nonce += 1;
+            assert_eq!(client.ping(nonce).unwrap(), nonce);
+        }
+        // And after a pause in which the watchdog went to sleep.
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(client.ping(0).unwrap(), 0);
     }
 
     #[test]

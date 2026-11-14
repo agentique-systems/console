@@ -1,13 +1,26 @@
 //! One connection to the daemon: handshake, request/reply correlation, and stream events
 //! (spec §6.5; ADR-010 "Request/reply").
 //!
-//! A connection has one reader thread. It blocks in the transport, hands every reply to the
-//! thread that waits for it (matched by `request_id`), and copies every stream frame
-//! (`request_id == 0`) to the event receivers. Requests are written by the calling thread
-//! under a short lock, so any number of threads can share one [`Client`].
+//! A connection has two helper threads. The *reader* blocks in the transport, hands every
+//! reply to the thread that waits for it (matched by `request_id`), and copies every stream
+//! frame (`request_id == 0`) to the event receivers. The *watchdog* sleeps; its only job is
+//! to end a connection whose daemon has stopped taking requests (see [`Tunables`]). Requests
+//! are written by the calling thread under a short lock, so any number of threads can share
+//! one [`Client`].
+//!
+//! # No call blocks forever
+//!
+//! * Waiting for a reply is bounded by the request timeout ([`ClientError::Timeout`]).
+//! * Writing a request blocks only while the daemon does not read. A healthy daemon reads
+//!   whenever this client's replies are not backed up, and they cannot back up here: the
+//!   reader thread never waits for anybody. So a write that does not finish means the daemon
+//!   is hung. The watchdog notices a write that has been in progress for the write limit
+//!   (30 s, detected within 40 s), ends the connection, and the call returns
+//!   [`ClientError::Disconnected`].
 
 use std::collections::HashMap;
 use std::fmt;
+use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -27,10 +40,6 @@ use pb::server_frame::Body as Reply;
 use crate::error::ClientError;
 use crate::options::ClientOptions;
 
-/// How long [`Client::request`] waits for a reply: 30 s *(tunable)*. The daemon answers every
-/// request at once; a longer silence means it hangs.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-
 /// Shortest wait for the daemon's `HelloAck`, even when the connect timeout is almost used up
 /// by starting the daemon.
 const MIN_HANDSHAKE_WAIT: Duration = Duration::from_millis(250);
@@ -41,6 +50,29 @@ pub const EVENT_QUEUE_CAPACITY: usize = 4096;
 
 /// Capabilities this client announces in its `Hello`.
 const CAPABILITIES: &[&str] = &[capability::TOY];
+
+/// The time limits of one connection. All *(tunable)*; the tests shorten them.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Tunables {
+    /// How long [`Client::request`] waits for a reply. The daemon answers every request at
+    /// once; a longer silence means it hangs.
+    pub request_timeout: Duration,
+    /// How long one request may take to be written before the connection counts as dead.
+    pub write_stall_limit: Duration,
+    /// How often the watchdog looks while requests are being written. A stalled write is
+    /// noticed at most this much after `write_stall_limit`.
+    pub watch_period: Duration,
+}
+
+impl Default for Tunables {
+    fn default() -> Self {
+        Self {
+            request_timeout: Duration::from_secs(30),
+            write_stall_limit: Duration::from_secs(30),
+            watch_period: Duration::from_secs(10),
+        }
+    }
+}
 
 /// The daemon at the other end, as it described itself in `HelloAck` (spec §6.5).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,7 +95,8 @@ pub enum DisconnectReason {
     /// The daemon closed the connection: it stopped, or it disconnected this client because
     /// the client did not keep up with its stream.
     Remote,
-    /// The transport or the framing failed; the text says how.
+    /// The transport or the framing failed, or the daemon stopped taking requests; the text
+    /// says which.
     Error(String),
 }
 
@@ -87,18 +120,23 @@ type Waiter = SyncSender<Option<Reply>>;
 struct State {
     /// Requests that were sent and not answered yet.
     pending: HashMap<u64, Waiter>,
-    /// The receivers handed out by [`Client::events`].
-    subscribers: Vec<SyncSender<ClientEvent>>,
+    /// The receivers handed out by [`Client::events`] that still exist, by registration.
+    subscribers: Vec<(u64, SyncSender<ClientEvent>)>,
+    next_subscriber: u64,
     /// Set once, when the connection has ended.
     closed: Option<DisconnectReason>,
 }
 
-/// What the reader thread and the requesting threads share.
+/// What the helper threads and the requesting threads share.
 #[derive(Debug, Default)]
 struct Shared {
     state: Mutex<State>,
     /// Set before this side shuts the connection down, so the reader can tell why it ended.
     closing: AtomicBool,
+    /// The request ID of the write that is in progress; 0 when none is.
+    writing: AtomicU64,
+    /// Whether the watchdog sleeps until somebody wakes it.
+    watchdog_asleep: AtomicBool,
 }
 
 /// A panic in a thread that holds one of this module's locks leaves the data consistent:
@@ -125,21 +163,24 @@ impl Shared {
         // A stream message added by a newer protocol minor decodes without a body.
         let Some(body) = frame.body else { return };
         let body = Box::new(body);
-        state.subscribers.retain(|subscriber| {
+        state.subscribers.retain(|(_, subscriber)| {
             let delivered = subscriber.try_send(ClientEvent::Stream(body.clone())).is_ok();
             if !delivered {
-                tracing::debug!("closing an event receiver that was dropped or fell behind");
+                tracing::debug!("closing an event receiver that fell behind");
             }
             delivered
         });
     }
 
-    /// Ends the connection for everybody who waits on it.
+    /// Ends the connection for everybody who waits on it. The first reason stays.
     fn close(&self, reason: DisconnectReason) {
         let mut state = lock(&self.state);
+        if state.closed.is_some() {
+            return;
+        }
         // Dropping the waiters wakes every pending request with `Disconnected`.
         state.pending.clear();
-        for subscriber in state.subscribers.drain(..) {
+        for (_, subscriber) in state.subscribers.drain(..) {
             let _ = subscriber.try_send(ClientEvent::Disconnected(reason.clone()));
         }
         state.closed = Some(reason);
@@ -164,40 +205,123 @@ fn read_loop(mut reader: FrameReader<Stream>, shared: &Shared) {
     shared.close(reason);
 }
 
-/// The transport side of a client: writer, reader thread, and the request table.
+/// The watchdog thread: ends the connection when one request has been in the transport's
+/// hands for longer than the write limit, which only a hung daemon causes.
+///
+/// It costs nothing while the connection is idle: after one period without a write it sleeps
+/// until the next writer wakes it. While requests flow it looks once per period.
+fn watch_writes(shared: &Shared, control: &Stream, tunables: Tunables) {
+    // The write that was in progress at an earlier look, and since when it has been seen.
+    let mut stalled: Option<(u64, Instant)> = None;
+    let mut quiet_looks = 0u32;
+    loop {
+        if shared.closing.load(Ordering::SeqCst) {
+            return;
+        }
+        let writing = shared.writing.load(Ordering::SeqCst);
+        if writing == 0 {
+            stalled = None;
+            if quiet_looks == 0 {
+                quiet_looks = 1;
+                std::thread::park_timeout(tunables.watch_period);
+                continue;
+            }
+            // Nothing was written for a whole period. Announce the sleep first and look
+            // again, so a writer that starts right now either is seen here or sees the
+            // announcement and wakes this thread.
+            quiet_looks = 0;
+            shared.watchdog_asleep.store(true, Ordering::SeqCst);
+            let idle = shared.writing.load(Ordering::SeqCst) == 0;
+            if idle && !shared.closing.load(Ordering::SeqCst) {
+                std::thread::park();
+            }
+            shared.watchdog_asleep.store(false, Ordering::SeqCst);
+            continue;
+        }
+        quiet_looks = 0;
+        match stalled {
+            Some((request, since)) if request == writing => {
+                if since.elapsed() >= tunables.write_stall_limit {
+                    let limit = tunables.write_stall_limit;
+                    tracing::warn!(
+                        ?limit,
+                        "the daemon does not take requests; closing the connection"
+                    );
+                    shared.close(DisconnectReason::Error(format!(
+                        "the daemon did not accept a request within {limit:?}"
+                    )));
+                    // Makes the blocked write, and the reader, return.
+                    let _ = control.shutdown();
+                    return;
+                }
+            }
+            _ => stalled = Some((writing, Instant::now())),
+        }
+        std::thread::park_timeout(tunables.watch_period);
+    }
+}
+
+/// The transport side of a client: writer, helper threads, and the request table.
 struct Link {
     writer: Mutex<FrameWriter<Stream>>,
     /// A handle that is only used to shut the connection down.
     control: Stream,
     shared: Arc<Shared>,
+    tunables: Tunables,
     next_request: AtomicU64,
     reader: Option<JoinHandle<()>>,
+    watchdog: Option<JoinHandle<()>>,
 }
 
 impl Link {
-    /// Takes over a connected stream and starts its reader thread.
-    fn start(stream: Stream) -> Result<Link, ClientError> {
+    /// Takes over a connected stream and starts its helper threads.
+    fn start(stream: Stream, tunables: Tunables) -> Result<Link, ClientError> {
         let io = |error| ClientError::Ipc(IpcError::Io(error));
         let control = stream.try_clone().map_err(io)?;
+        let watch_control = stream.try_clone().map_err(io)?;
         let reader = FrameReader::new(stream.try_clone().map_err(io)?, FrameCodec::new());
         let shared = Arc::new(Shared::default());
-        let thread_shared = Arc::clone(&shared);
+
+        let reader_shared = Arc::clone(&shared);
         let reader = std::thread::Builder::new()
             .name("console-client-reader".to_owned())
-            .spawn(move || read_loop(reader, &thread_shared))
+            .spawn(move || read_loop(reader, &reader_shared))
             .map_err(io)?;
-        Ok(Link {
+        let mut link = Link {
             writer: Mutex::new(FrameWriter::new(stream, FrameCodec::new())),
             control,
-            shared,
+            shared: Arc::clone(&shared),
+            tunables,
             // 0 is reserved for stream events (ADR-010).
             next_request: AtomicU64::new(1),
             reader: Some(reader),
-        })
+            watchdog: None,
+        };
+        // If this fails, dropping `link` shuts the connection down and ends the reader.
+        let watchdog = std::thread::Builder::new()
+            .name("console-client-watchdog".to_owned())
+            .spawn(move || watch_writes(&shared, &watch_control, tunables))
+            .map_err(io)?;
+        link.watchdog = Some(watchdog);
+        Ok(link)
     }
 
     fn forget(&self, request_id: u64) {
         lock(&self.shared.state).pending.remove(&request_id);
+    }
+
+    /// Writes one frame, watched: see [`watch_writes`].
+    fn write(&self, frame: &pb::ClientFrame) -> Result<(), IpcError> {
+        let mut writer = lock(&self.writer);
+        self.shared.writing.store(frame.request_id, Ordering::SeqCst);
+        if self.shared.watchdog_asleep.swap(false, Ordering::SeqCst)
+            && let Some(watchdog) = &self.watchdog
+        {
+            watchdog.thread().unpark();
+        }
+        let written = writer.write(frame);
+        self.shared.writing.store(0, Ordering::SeqCst);
+        written
     }
 
     /// Sends one request and waits up to `wait` for its reply.
@@ -213,8 +337,7 @@ impl Link {
         }
 
         let frame = pb::ClientFrame { request_id, operation_id: Vec::new(), body: Some(body) };
-        let written = lock(&self.writer).write(&frame);
-        if let Err(error) = written {
+        if let Err(error) = self.write(&frame) {
             self.forget(request_id);
             return Err(match error {
                 IpcError::Closed => ClientError::Disconnected,
@@ -244,14 +367,70 @@ impl Link {
 impl Drop for Link {
     fn drop(&mut self) {
         self.shared.closing.store(true, Ordering::SeqCst);
+        if let Some(watchdog) = self.watchdog.take() {
+            watchdog.thread().unpark();
+            let _ = watchdog.join();
+        }
         // The shutdown wakes the reader; it then drops its handle to the connection. Waiting
         // for that means the connection is fully closed when the last `Client` is gone
         // (on Windows the daemon sees the end only when every handle is closed).
-        if self.control.shutdown().is_ok()
-            && let Some(reader) = self.reader.take()
-        {
-            let _ = reader.join();
+        match self.control.shutdown() {
+            Ok(()) => {
+                if let Some(reader) = self.reader.take() {
+                    let _ = reader.join();
+                }
+            }
+            // The reader cannot be woken, so it cannot be waited for either. It ends when
+            // the daemon closes the connection or this process exits; say so instead of
+            // leaving a thread behind without a trace.
+            Err(error) => tracing::warn!(
+                %error,
+                "the connection could not be shut down; its reader thread stays until the \
+                 daemon closes the connection"
+            ),
         }
+    }
+}
+
+/// Takes a receiver's place in the connection's books away when the receiver is dropped.
+#[derive(Debug)]
+struct Registration {
+    shared: Arc<Shared>,
+    id: u64,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        lock(&self.shared.state).subscribers.retain(|(id, _)| *id != self.id);
+    }
+}
+
+/// The receiving end of a connection's event stream; see [`Client::events`].
+///
+/// It dereferences to [`std::sync::mpsc::Receiver<ClientEvent>`], so `recv`, `recv_timeout`,
+/// `try_recv`, and `iter` are called on it directly and it can be passed where a
+/// `&Receiver<ClientEvent>` is expected. Dropping it frees its buffer at once; the standard
+/// receiver alone could only be noticed missing when the next event failed to be delivered.
+#[derive(Debug)]
+pub struct EventReceiver {
+    receiver: mpsc::Receiver<ClientEvent>,
+    _registration: Registration,
+}
+
+impl Deref for EventReceiver {
+    type Target = mpsc::Receiver<ClientEvent>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.receiver
+    }
+}
+
+impl<'a> IntoIterator for &'a EventReceiver {
+    type Item = ClientEvent;
+    type IntoIter = mpsc::Iter<'a, ClientEvent>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.receiver.iter()
     }
 }
 
@@ -301,7 +480,18 @@ impl Client {
         deadline: Instant,
         spawned: Option<Spawned>,
     ) -> Result<Client, ClientError> {
-        let link = Link::start(stream)?;
+        Self::establish_with(stream, options, deadline, spawned, Tunables::default())
+    }
+
+    /// [`Client::establish`] with other time limits.
+    pub(crate) fn establish_with(
+        stream: Stream,
+        options: &ClientOptions,
+        deadline: Instant,
+        spawned: Option<Spawned>,
+        tunables: Tunables,
+    ) -> Result<Client, ClientError> {
+        let link = Link::start(stream, tunables)?;
         let hello =
             hello(options.client_kind, &options.client_version, CLIENT_SUPPORTED, CAPABILITIES);
         let wait = deadline.saturating_duration_since(Instant::now()).max(MIN_HANDSHAKE_WAIT);
@@ -363,10 +553,17 @@ impl Client {
     /// Sends one request and waits for its reply. A reply of type `Error` becomes
     /// [`ClientError::Remote`].
     ///
-    /// Fails with [`ClientError::Timeout`] when the daemon does not answer within 30 s, and
-    /// with [`ClientError::Disconnected`] when the connection ends first.
+    /// Never blocks forever: [`ClientError::Timeout`] when the daemon does not answer within
+    /// 30 s, and
+    /// [`ClientError::Disconnected`] when the connection ends first, including when the
+    /// daemon does not even take the request for 30 s.
+    ///
+    /// **Ordering.** If the request causes a stream event for this connection (for example
+    /// `ToyBump` on a resource this connection is subscribed to), the daemon sends the event
+    /// before the reply. When this call returns, the event is already in every receiver from
+    /// [`Client::events`] that existed when it arrived.
     pub fn request(&self, body: Request) -> Result<Reply, ClientError> {
-        self.inner.link.request(body, REQUEST_TIMEOUT)
+        self.inner.link.request(body, self.inner.link.tunables.request_timeout)
     }
 
     /// A new receiver for stream frames (`request_id == 0`) and the final
@@ -380,16 +577,25 @@ impl Client {
     /// while the connection and all other receivers carry on. Its owner then asks for a new
     /// receiver and subscribes again with the last sequence number it applied (spec §6.5
     /// "Reliability"). On a connection that has already ended, the receiver yields
-    /// `Disconnected` at once.
+    /// `Disconnected` at once. Dropping a receiver releases its buffer immediately.
     #[must_use]
-    pub fn events(&self) -> mpsc::Receiver<ClientEvent> {
+    pub fn events(&self) -> EventReceiver {
+        let shared = &self.inner.link.shared;
         let (sender, receiver) = mpsc::sync_channel(EVENT_QUEUE_CAPACITY);
-        let mut state = lock(&self.inner.link.shared.state);
+        let mut state = lock(&shared.state);
+        let id = state.next_subscriber;
+        state.next_subscriber += 1;
         match &state.closed {
             Some(reason) => drop(sender.try_send(ClientEvent::Disconnected(reason.clone()))),
-            None => state.subscribers.push(sender),
+            None => state.subscribers.push((id, sender)),
         }
-        receiver
+        EventReceiver { receiver, _registration: Registration { shared: Arc::clone(shared), id } }
+    }
+
+    /// How many event receivers the connection currently delivers to.
+    #[cfg(test)]
+    pub(crate) fn receiver_count(&self) -> usize {
+        lock(&self.inner.link.shared.state).subscribers.len()
     }
 
     /// Round trip to the daemon; returns the nonce it echoed.
@@ -414,8 +620,9 @@ impl Client {
     }
 
     /// Creates a toy counter in the daemon. It ticks by itself every `tick_interval_ms`
-    /// milliseconds; with 0 it only advances on [`Client::toy_bump`]. The resource belongs to
-    /// the daemon and outlives this connection.
+    /// milliseconds (10 ms to 1 hour; `INVALID_REQUEST` outside that range); with 0 it only
+    /// advances on [`Client::toy_bump`]. The resource belongs to the daemon and outlives this
+    /// connection.
     pub fn toy_create(&self, tick_interval_ms: u32) -> Result<ResourceId, ClientError> {
         let reply = self.request(Request::ToyCreate(pb::ToyCreateRequest { tick_interval_ms }))?;
         let created = expect_reply!(reply, "ToyCreate", Reply::ToyCreate)?;
@@ -430,6 +637,10 @@ impl Client {
     }
 
     /// Advances a toy counter by one; returns the sequence number of the resulting event.
+    ///
+    /// If this connection is subscribed to the resource, the event with that sequence number
+    /// has been delivered to its event receivers before this call returns: the daemon sends
+    /// an event that a request causes ahead of the reply to that request.
     pub fn toy_bump(&self, resource: ResourceId) -> Result<u64, ClientError> {
         let resource_id = resource.to_bytes().to_vec();
         let reply = self.request(Request::ToyBump(pb::ToyBumpRequest { resource_id }))?;
@@ -443,6 +654,7 @@ impl Client {
     /// [`Client::events`] without a gap or a duplicate, then the live ones. With
     /// `snapshot == true` the daemon's log no longer reaches back: the caller replaces its
     /// state with `snapshot_value` at `resume_seq`, and the events after `resume_seq` follow.
+    /// The reply is sent before the first of those events.
     pub fn toy_subscribe(
         &self,
         resource: ResourceId,
