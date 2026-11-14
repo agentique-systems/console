@@ -6,15 +6,16 @@ and `grid_demo_measure.ps1` · screenshot: `M1-05-grid.png` (133 KB).
 
 ## Result in one paragraph
 
+**Every number here is indicative only.** The machine was in use by a person and by other
+builds during all runs, and the build is the dev profile. Nothing below is a pass or a fail of
+M-04 or M-07; those need a release build on a quiet reference machine, and M-04 also needs the
+block list (it is defined for scrolling a 1M-line history).
+
 The element paints an 80×24 grid in a p50 of 1.4–1.8 ms and a 200×60 grid in a p50 of
-6.9–9.2 ms of UI-thread time per frame (dev build, every row full of content, one row changing
-per frame). On the final code both sizes stayed inside the M-04 numbers (p95 ≤ 16.7 ms, no
-frame > 50 ms) in both full runs made; earlier builds missed them at 200×60 in three runs of
-four. **This is not a pass of M-04**: M-04 is defined for scrolling a 1M-line history in a
-release build on reference hardware, and these runs were made in the dev profile on a machine
-that was busy (below). With no change the element draws nothing: 0 repaints in 8 s. Idle CPU
-was 0.6–1.9 % of one core in seven samples and 11.5 % in one that did not repeat, against the
-M-07 target of < 1 %; the element does not run while idle, so that cost is not the element's.
+6.9–9.2 ms of UI-thread time per frame (every row full of content, one row changing per
+frame). With no change the element draws nothing: 0 repaints in 8 s. Idle CPU was 0.6–1.9 % of
+one core in seven samples and 11.5 % in one that did not repeat; the element does not run
+while idle, so that cost is not the element's.
 
 ## Conditions
 
@@ -49,10 +50,10 @@ All values in milliseconds, p50 / p95 / max.
 
 | Run | Grid | Frames | Frame interval | Over 16.7 / over 50 | Frame build | of which prepaint | of which paint |
 |---|---|---:|---|---|---|---|---|
-| **D — final code** | 80×24 | 600 | 6.04 / 7.51 / 14.13 | 0 / 0 | 1.41 / 2.08 / 2.63 | 0.42 / 0.63 / 1.09 | 0.80 / 1.23 / 1.76 |
-| **D — final code** | 200×60 | 600 | 10.21 / 13.30 / 24.74 | 10 / 0 | 9.17 / 11.76 / 23.35 | 0.92 / 1.28 / 2.83 | 7.93 / 10.20 / 22.14 |
-| **C — final code** (`74ed0ef`) | 80×24 | 600 | 6.55 / 10.00 / 45.21 | 4 / 0 | 1.83 / 2.45 / 3.02 | 0.54 / 0.73 / 1.24 | 1.09 / 1.33 / 2.00 |
-| **C — final code** (`74ed0ef`) | 200×60 | 600 | 7.93 / 12.56 / 33.71 | 2 / 0 | 6.89 / 11.22 / 13.53 | 0.68 / 1.25 / 2.67 | 5.93 / 9.57 / 11.88 |
+| **D** (`aed036b`) | 80×24 | 600 | 6.04 / 7.51 / 14.13 | 0 / 0 | 1.41 / 2.08 / 2.63 | 0.42 / 0.63 / 1.09 | 0.80 / 1.23 / 1.76 |
+| **D** (`aed036b`) | 200×60 | 600 | 10.21 / 13.30 / 24.74 | 10 / 0 | 9.17 / 11.76 / 23.35 | 0.92 / 1.28 / 2.83 | 7.93 / 10.20 / 22.14 |
+| **C** (`74ed0ef`) | 80×24 | 600 | 6.55 / 10.00 / 45.21 | 4 / 0 | 1.83 / 2.45 / 3.02 | 0.54 / 0.73 / 1.24 | 1.09 / 1.33 / 2.00 |
+| **C** (`74ed0ef`) | 200×60 | 600 | 7.93 / 12.56 / 33.71 | 2 / 0 | 6.89 / 11.22 / 13.53 | 0.68 / 1.25 / 2.67 | 5.93 / 9.57 / 11.88 |
 | B — before the scene statistics | 80×24 | 600 | 6.92 / 9.04 / 10.94 | 0 / 0 | 1.52 / 2.45 / 3.50 | 0.47 / 0.72 / 1.26 | 0.87 / 1.36 / 1.84 |
 | B | 200×60 | 600 | 12.04 / 18.22 / 59.61 | 39 / 3 | 10.91 / 15.60 / 57.82 | 1.04 / 1.46 / 7.18 | 9.40 / 13.87 / 56.33 |
 | A3 — first build (`511924b`) | 80×24 | 300 | 6.05 / 6.33 / 6.93 | 0 / 0 | 1.49 / 2.34 / 2.80 | 0.79 / 1.24 / 1.52 | 0.58 / 0.91 / 1.09 |
@@ -76,15 +77,20 @@ How the runs differ:
   The interval does not sit cleanly on a refresh period (C: p50 6.55 and 7.93 ms; 13 to 50
   frames per run longer than 1.5 periods): with a game on the same GPU the compositor's pacing
   is irregular. The frame build column does not depend on that and is the number to compare
-  between runs. D is the last commit; it differs from C by one lint fix in the demo.
+  between runs. D differs from C by one lint fix in the demo.
+- **Not measured:** the review round after run D (`b97f4b5`: cursor lookup in `u32`, bounded
+  and cached accessibility text, and the demo's new defaults — unfocused, off the primary
+  display, no console window, never activating itself). No window was opened for it, because
+  the machine was in use; it is covered by the headless tests only.
 
-Comparison with M-04 (p95 ≤ 16.7 ms, no frame > 50 ms):
+Next to the M-04 thresholds (p95 ≤ 16.7 ms, no frame > 50 ms), as an indication and not as a
+verdict:
 
-- 80×24: inside the numbers in all six runs (worst p95 10.0 ms, worst frame 45.2 ms).
-- 200×60: inside in runs A3, C and D, outside in A2, A4 and B (p95 16.9, 19.0 and 18.2 ms;
-  three frames over 50 ms in B). The spread between A2, A3 and A4 — the same binary, minutes
-  apart, build p50 14.0, 8.3 and 11.5 ms — and between C and D (6.9 and 9.2 ms) is the load of
-  the machine, not the code.
+- 80×24: p95 between 6.3 and 10.0 ms in the five runs of the table; longest frame 45.2 ms.
+- 200×60: p95 11.9, 12.6 and 13.3 ms in runs A3, C and D, and 16.9, 19.0 and 18.2 ms in A2, A4
+  and B, with three frames over 50 ms in B. The spread between A2, A3 and A4 — the same
+  binary, minutes apart, build p50 14.0, 8.3 and 11.5 ms — and between C and D (6.9 and
+  9.2 ms) is the load of the machine, not the code.
 
 Where the time goes at 200×60 (run C, p50): prepaint 0.7 ms (60 cache lookups, one row shaped,
 the cursor) and paint 5.9 ms (2412 `paint_quad` calls and 940 `ShapedLine::paint` calls; most
@@ -109,11 +115,11 @@ window; the scheduler tick is 15.6 ms, so 5 s resolves steps of 0.3 % of one cor
 
 | Run | Grid | Repaints in 8 s | Renders in 8 s | CPU, % of one core (CPU time / window) | Working set | Private bytes |
 |---|---|---:|---:|---|---:|---:|
-| D — final code, unfocused | 80×24 | **0** | 0 | **11.53 (578.1 ms / 5.01 s)**, see below | 53.6 MB | 81.9 MB |
-| D — final code, unfocused | 200×60 | **0** | 0 | 1.87 (93.8 ms / 5.01 s) | 59.3 MB | 111.1 MB |
+| D, unfocused | 80×24 | **0** | 0 | **11.53 (578.1 ms / 5.01 s)**, see below | 53.6 MB | 81.9 MB |
+| D, unfocused | 200×60 | **0** | 0 | 1.87 (93.8 ms / 5.01 s) | 59.3 MB | 111.1 MB |
 | D2, D3 — repeats of the 80×24 idle run | 80×24 | 0, 0 | 0, 0 | 1.25 and 0.62 (62.5 and 31.2 ms / 5 s) | — | — |
-| C — final code, unfocused | 80×24 | **0** | 0 | 1.87 (93.8 ms / 5.02 s) | 53.7 MB | 81.7 MB |
-| C — final code, unfocused | 200×60 | **0** | 0 | 0.94 (46.9 ms / 5.01 s) | 59.1 MB | 110.9 MB |
+| C, unfocused | 80×24 | **0** | 0 | 1.87 (93.8 ms / 5.02 s) | 53.7 MB | 81.7 MB |
+| C, unfocused | 200×60 | **0** | 0 | 0.94 (46.9 ms / 5.01 s) | 59.1 MB | 110.9 MB |
 | A2 — first build, focused | 80×24 | 0 | 0 | 1.25 (62.5 ms / 5.00 s) | 56.1 MB | 82.6 MB |
 | A2 — first build, focused | 200×60 | 0 | 0 | 0.94 (46.9 ms / 5.01 s) | 64.0 MB | 115.6 MB |
 | B — focused, focus taken away during the run | 80×24 | 3 | 3 | 2.49 (125.0 ms / 5.02 s) | 56.4 MB | 83.8 MB |
@@ -121,8 +127,10 @@ window; the scheduler tick is 15.6 ms, so 5 s resolves steps of 0.3 % of one cor
 | Baseline: `console.exe` (placeholder shell, no grid) | — | — | — | 0.62 (31.2 ms / 5 s) | 49.0 MB | — |
 
 - The element requests no frames: with nothing changing there were no renders and no paints
-  (runs A2, C, D, D2, D3). The headless test `an_unchanged_grid_is_not_painted_again` asserts
-  the same over 5 s of simulated time.
+  (runs A2, C, D, D2, D3). The headless test
+  `an_unchanged_grid_requests_no_frame_and_is_not_painted_again` asserts over 5 s of simulated
+  time that no next-frame callback is pending and nothing is rendered or painted; it cannot
+  see the platform's own frame source, which is what the CPU numbers here show.
 - **One outlier, not explained:** the 80×24 idle sample of run D used 578 ms of CPU in 5 s
   (11.5 % of one core) while the demo counted 0 renders, 0 repaints and 0 activation changes.
   Two repeats straight after (D2, D3) used 62.5 and 31.2 ms, all of it kernel time on one or
@@ -135,7 +143,8 @@ window; the scheduler tick is 15.6 ms, so 5 s resolves steps of 0.3 % of one cor
   activation changes. The demo did not count activation changes yet. From run C on it does:
   0 activation changes and 0 repaints in every later run.
 - Apart from that outlier, idle CPU is 0.6–1.9 % of one core with zero repaints, and 0.6 % for
-  the placeholder shell without any grid. The pinned GPUI runs a vsync thread that wakes on
+  the placeholder shell without any grid (one sample; the script option that took it was
+  removed afterwards, because `console.exe` activates itself when it starts). The pinned GPUI runs a vsync thread that wakes on
   every compositor frame and invalidates every window (`gpui_windows/src/platform.rs`,
   `begin_vsync_thread`; comment at `events.rs:1361`), 165 times per second here. That is a
   cost of the backend in this build, measured too coarsely to be a verdict on M-07 (which
@@ -168,7 +177,9 @@ can be in it). Checked by eye on the screenshot and an enlargement of it:
 Accessibility, read from another process with UI Automation while the demo was running:
 `AutomationId` `grid-demo.screen`, control type Document, name `Terminal output`, no child
 nodes, ValuePattern available and read-only, value 1686 characters in 24 lines, the first being
-`philip@console:~/src/console (main) $ cargo nextest run -p console-ui  # line 0`.
+`philip@console:~/src/console (main) $ cargo nextest run -p console-ui  # line 0`. Since the
+review round the value is bounded (500 rows and 64 KiB of row text, then a line with `…`) and
+built once per snapshot revision; that version was not read through UI Automation.
 
 ## Facts about the pinned GPUI that later work needs
 
@@ -195,7 +206,10 @@ nodes, ValuePattern available and read-only, value 1686 characters in 24 lines, 
 
 ## Not measured, pending
 
-- Release profile and a quiet machine (the script is committed so the lead can repeat the run).
+- Release profile and a quiet machine. The script is committed for that; it opens the demo
+  unfocused, off the primary display when there is a second one, without a console window,
+  and reads only the demo's own window. Its `-NoNewWindow` start and the demo's automatic
+  choice of display have not been run on a real window yet.
 - M-04 as specified: scrolling a 1M-line, 10k-block history. That needs the block list.
 - macOS (Metal) and Linux (Vulkan): the default-font selection is written and compile-gated,
   nothing was run. Pending CI.
