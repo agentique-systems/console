@@ -109,3 +109,45 @@ Facts gathered before M1 planning. Each section is copied into the briefs that n
   endpoint enumeration (microsoft/WSL#12793); a Docker Desktop link is unconfirmed. Safe
   diagnostics: `Get-HnsNetwork`, `collect-wsl-logs.ps1` (needs Administrator). Do not restart
   HNS mid-hang. This stays an open question for the human (STATUS.md Q2).
+
+## R2 — POSIX shell integration, cmd, semantic prompts, private OSC · fetched 2026-11-14
+
+**Licence warning (verified):** Ghostty's bash and zsh integration scripts are **GPLv3** (derived
+from kitty), not MIT. kitty is GPL-3.0. Study only; never copy. VS Code's scripts are MIT.
+
+- **bash.** VS Code launches `bash --init-file <script>`. For a non-login shell the script
+  sources `~/.bashrc`; for a login shell (signalled by an environment flag) it sources
+  `/etc/profile`, then the first of `~/.bash_profile`, `~/.bash_login`, `~/.profile`. Ghostty
+  also sources `/etc/bash.bashrc` for non-login shells.
+  https://raw.githubusercontent.com/microsoft/vscode/main/src/vs/workbench/contrib/terminal/common/scripts/shellIntegration-bash.sh
+  - **Git Bash:** same form; `--login` is dropped and replaced by the flag; cwd through
+    `cygpath -m`. Git for Windows generates a `~/.bash_profile` that sources `~/.bashrc` when
+    only `.bashrc` exists.
+  - **`133;C` hook:** `PS0` needs bash 4.4+ (Windows Terminal tutorial). VS Code uses a `DEBUG`
+    trap and chains existing traps. bash-preexec supports 3.1+ (subshells off by default).
+    macOS ships bash 3.2, so a `DEBUG`-trap path is needed there.
+  - Pitfalls: `PROMPT_COMMAND` may be an array on bash 5.1+ (append, never overwrite); user
+    `PROMPT_COMMAND` and existing `DEBUG` traps must keep working.
+- **zsh.** VS Code puts four shims (`.zshenv`, `.zprofile`, `.zshrc`, `.zlogin`) in a temporary
+  `ZDOTDIR`; each sources its counterpart in the user's real `ZDOTDIR`; hooks are installed with
+  `add-zsh-hook` after the user's `.zshrc`; `HISTFILE` is reset first.
+  https://raw.githubusercontent.com/microsoft/vscode/main/src/vs/workbench/contrib/terminal/common/scripts/shellIntegration-rc.zsh
+  Pitfalls: an `/etc/zshenv` that sets `ZDOTDIR` defeats injection; powerlevel10k instant prompt
+  captures init output (interaction with markers UNVERIFIED).
+- **fish.** Native OSC 133 since 4.0.0; command line on `C` since 4.0.1; `B` since 4.3.0. Emits
+  `A;click_events=1`, `B`, `C;cmdline_url=`, `D;<status>`, and OSC 7.
+  https://fishshell.com/docs/current/relnotes.html
+  Left for Console: nonce metadata and `aid`. VS Code injects with `--init-command`, not
+  `XDG_DATA_DIRS` (the spec names `XDG_DATA_DIRS` vendor config; either is a documented hook).
+- **cmd.exe.** `PROMPT $e]133;D$e\$e]133;A$e\$e]9;9;$P$e\$P$G$e]133;B$e\` (Windows Terminal
+  tutorial). No exit code and no `C` — matches the spec's "Partial" level.
+- **Semantic prompts.** `aid` is the "current application identifier"; scripts use the shell
+  PID. `D;[code]` or bare `D`; `err=` takes precedence. `133;A` options `cl=line|m|v|w`,
+  `k=i|c|s|r`. `133;N` implicitly closes open commands matching `aid`. Ghostty ignores `aid`
+  and `cl`. (The primary proposal was bot-blocked; read from an excerpt — verify against
+  https://gitlab.freedesktop.org/Per_Bothner/specifications/blob/master/proposals/semantic-prompts.md)
+- **Private OSC number.** Taken by notable terminals: 0–19, 21, 22, 46, 50–52, 66, 72, 99,
+  104–119, 133, 176, 440, 555, 633, 666, 697, 701, 702, 710, 720, 776, 777, 1337, 3008, 5522,
+  7501, 7770, 7777, 30001, 30101 (terminfo.dev table, Ghostty `osc.zig`, WezTerm `osc.rs`).
+  **Proposal: OSC 7711** for Console's nonce-authenticated metadata. No registry exists;
+  Warp's numbers and kitty 5113 were not checked. To be fixed in ADR-008 (M1).
