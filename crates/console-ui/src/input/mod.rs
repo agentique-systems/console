@@ -38,10 +38,10 @@
 //!
 //! | Key-down | Path |
 //! |---|---|
-//! | a composition is active | text path: the key belongs to the input method |
+//! | a composition is active | text path: the key belongs to the input method. Escape, or a chord the input method did not take ([`HostOs::ends_composition`]), discards the composition first; the chord then follows the rows below |
 //! | a dead key, or the key after one (Windows) | text path: the layout composes |
 //! | the key's bytes would equal the text the platform is about to deliver | text path |
-//! | AltGr text under kitty report-all-keys without associated text | text path |
+//! | text made by AltGr or a composing Option, under kitty report-all-keys without associated text | text path |
 //! | everything else (keys without text, Control and Alt chords, keys that a keyboard mode encodes as an escape sequence) | key path |
 //!
 //! The third row is the common case: in the legacy modes a plain character goes to the text
@@ -51,7 +51,9 @@
 //!
 //! Committed text is sent as plain UTF-8 with control characters removed. It is not a paste:
 //! no bracketed-paste markers, no confirmation. The preedit string is exposed through
-//! [`TerminalInput::composition`] and never sent; a cancelled composition sends nothing.
+//! [`TerminalInput::composition`]; a cancelled composition sends nothing. The one case in
+//! which a preedit string is sent without a commit is `unmark_text` on macOS, where AppKit's
+//! contract is that the marked text is accepted ([`InputState::unmark_composition`]).
 //!
 //! # What the owner does
 //!
@@ -64,7 +66,10 @@
 //!    [`TerminalInput::composition`] at the cursor.
 //! 4. On the paste action call [`TerminalInput::paste_clipboard`]; on
 //!    [`InputRequest::ConfirmPaste`] ask the user and call [`TerminalInput::paste`] with
-//!    `confirmed`.
+//!    the text of that request and `confirmed`.
+//! 5. Put nothing focusable inside the wrapped child, and bind the keys the application or
+//!    the platform must keep (Alt+F4, Alt+Space, F10 on Windows): every key that no binding
+//!    takes is encoded and stopped.
 //!
 //! # Priority (spec §7.4)
 //!
@@ -72,13 +77,17 @@
 //! bindings that match (`gpui/src/window.rs:6435-6459`). Modal dialogs, app-reserved bindings,
 //! and the surface's own bindings therefore intercept first; a key that no binding handles
 //! reaches the encoder. [`TerminalInput::set_passthrough`] bypasses nothing: it only adds
-//! [`PASSTHROUGH_CONTEXT`] to the key context so that the owner's bindings can exclude it.
+//! [`PASSTHROUGH_CONTEXT`] to the key context so that the owner's bindings can exclude it,
+//! from the next render on.
 //!
-//! Mouse events are different: while a mouse mode is set and Shift is not held, the element's
-//! mouse listeners run before the owner's and stop the event. With Shift held or no mouse
-//! mode they do nothing, and selection and scrolling are the owner's.
+//! Mouse events are different: the element's mouse listeners run before the owner's. A press
+//! over a cell while a mouse mode is set and Shift is not held is the application's, and so
+//! are that button's drag and release, wherever the pointer goes and whatever Shift and the
+//! mode do meanwhile. Every other press is the owner's, with its drag and its release:
+//! selection and scrolling never lose half a gesture, and the application never gets a
+//! release without a press. Losing the focus releases the application's buttons to it.
 //!
-//! # Cost per key (spec §2.4)
+//! # Cost per key (spec §2.4, M-02)
 //!
 //! An event that sends allocates once: the `Vec` that [`InputRequest::Send`] hands to the
 //! owner, who moves it into the message for the daemon. Nothing else is allocated per event:
@@ -98,5 +107,7 @@ pub use element::{
 };
 pub use host::HostOs;
 pub use keys::{InputOptions, key_event_from_gpui, modifiers_from_gpui};
-pub use mouse::{GridGeometry, button_from_gpui, cell_at, mouse_event_from_gpui, nearest_cell};
+pub use mouse::{
+    GridGeometry, PointerAt, button_from_gpui, cell_at, mouse_event_from_gpui, nearest_cell,
+};
 pub use state::{Composition, Disposition, InputState, PasteOutcome, PasteRisk};

@@ -36,8 +36,10 @@ implements (`crates/console-ui/src/input/mod.rs`, "One source of text"):
 
 `InputState::key_down` leaves a key to the text path when (a) a composition is active, (b) it
 is a Windows dead key or the key after one, (c) the encoder's bytes for it would equal the
-text the platform is about to deliver, or (d) it is AltGr text under kitty report-all-keys
-without associated text. `HostOs::delivers_text` is the model of the table above; a key the
+text the platform is about to deliver, or (d) its text was made by a character-producing
+modifier (AltGr, a composing Option) under kitty report-all-keys without associated text. A
+key the input method did not take (Escape, a command chord; `HostOs::ends_composition`) ends
+a composition instead of being swallowed by it. `HostOs::delivers_text` is the model of the table above; a key the
 backend delivers no text for is never left to the text path (the lost-key case: Alt+letter on
 Windows, any modified key on Linux).
 
@@ -64,6 +66,7 @@ request, not something this package may do.
 | G13 | **Test platform**: the registered input handler cannot be taken by a test outside `gpui`. | `Z/gpui/src/app/test_context.rs:661` (`pub(crate) fn test_window`); `Window::platform_window` is private | Marked-text calls are made on `TerminalInput::input_handler()`, which shares its state with the registered handler; commits *are* driven through the registered handler with `Window::dispatch_keystroke`. | None needed; upstream could make `test_window` public. |
 | G14 | **Replayed keystrokes look like dead keys on Windows.** After a pending multi-key binding times out, GPUI replays the keys with `prefer_character_input: true`. | `Z/gpui/src/window.rs:6714-6750` | Only if the owner binds a multi-key sequence starting with a plain character: the replayed key and the next one take the text path. Each is still sent exactly once. | Fixed by G8. |
 | G15 | **Presentation feedback for the preedit string**: none needed from GPUI; listed so it is not forgotten. | — | The preedit string is exposed (`TerminalInput::composition`) but drawn by the owner; until the grid draws it, composing is blind. The candidate window is placed at `set_cursor_cell`. | Next UI package. |
+| G16 | **X11: a compose sequence that completes under Control is never ended.** The completing key is rewritten to the composed symbol; no commit, no unmark, and no text (Control is held). | `Z/gpui_linux/src/linux/x11/client.rs:1163-1207` (`Composed` branch 1166-1171), `x11/window.rs:1208-1221` | Dead key, then Control+letter where the letter composes (`´` then Control+C on a layout with `ć`): the chord is lost, because GPUI names the key `cacute`. Without the exit described in §3 the marked text would also stay for ever and swallow Enter and the arrow keys. | Upstream: reset the compose state when a non-Shift modifier is held, and send the original key. Here: the chord ends the composition (decision 8). |
 
 Not gaps (checked, because the brief asked): **key-up is reported on all three backends** for
 ordinary keys (`Z/gpui_windows/src/events.rs:411-422`, `453-468`; `Z/gpui_macos/src/events.rs:144-146`;
@@ -73,31 +76,59 @@ event, which is correct.
 
 ## 3. Decisions made in this package
 
-1. **`unmark_text` discards the preedit string.** AppKit's contract lets the receiver "dispose
-   of the marked text as it wishes"; an editor keeps it. A terminal must never send text the
-   user did not commit (brief: "the preedit string is exposed for drawing, never sent"), so
-   it is dropped. `gpui_linux` calls `unmark_text` when an XIM composition is reset on focus
-   loss (`x11/client.rs:1243-1247`): the half-typed text is lost there, not sent.
+1. **`unmark_text` depends on the host.** On macOS it commits: AppKit's contract for
+   `unmarkText` is that the receiver accepts the marked text as if it had been inserted, so
+   the preedit string is sent as committed text. On Linux it discards: `gpui_linux` calls it
+   when an XIM composition is reset by a **mouse press** (`x11/client.rs:1243-1247`), where
+   the user confirmed nothing. Windows never calls it (`Z/gpui/src/platform.rs:2137`). ADR
+   input 6.
 2. **Committed text is plain UTF-8 in every keyboard mode**, with C0, DEL and C1 removed. It
    is not a paste: no markers, no confirmation.
-3. **STATUS F-14 (AltGr under kitty flag 8 without flag 16).** Reading: a program that sets
-   report-all-keys without associated text derives text from the key code. For AltGr+Q the
-   encoder's `CSI 113 u` therefore *types `q`*; the `@` is not merely missing, the wrong
-   character appears. The produced text has to reach the program, and plain UTF-8 is the only
-   channel that mode leaves for text without a key (it is also how input-method text arrives
-   there). So `InputState::key_down` leaves such a key to the text path, and `@` is sent as
-   plain text. With flag 16 the encoder's `CSI 113;;64u` is used. See request C1.
-4. **Mouse:** while a mouse mode is set and Shift is not held, every mouse event over the grid
-   is consumed, whether or not the mode reports it (X10 reports no release; the release must
-   not start a selection). A reported press captures the pointer: drag and release are
-   reported with the nearest cell even outside the grid and even if Shift goes down.
+3. **STATUS F-14 (a character-producing modifier under kitty flag 8 without flag 16).**
+   Reading: a program that sets report-all-keys without associated text derives text from
+   the key code. For AltGr+Q the encoder's `CSI 113 u` therefore *types `q`*; the `@` is not
+   merely missing, the wrong character appears. The produced text has to reach the program,
+   and plain UTF-8 is the only channel that mode leaves for text without a key (it is also
+   how input-method text arrives there). So `InputState::key_down` leaves such a key to the
+   text path, and `@` is sent as plain text. With flag 16 the encoder's `CSI 113;;64u` is
+   used. The same rule covers the other character-producing modifier, a composing Option on
+   macOS (Option+S → `ß`, not `CSI 115 u`). See request C1 and ADR input 5.
+4. **Mouse: a press and its release belong to the same side.** A press over a cell while a
+   mouse mode is set and Shift is not held is the application's, and *claims* that button
+   (one claim per button, also when the mode does not report the button, as X10 with a side
+   button). A claimed button's drag and release are the application's, with the nearest cell
+   outside the grid, whatever Shift does meanwhile. Every other press is the owner's, with
+   its drag (`MouseMoveEvent::pressed_button` names a button nobody claimed) and its release:
+   Shift+press, Shift up, button up gives the owner its mouse-up and the application nothing,
+   and a mouse mode set in the middle of a drag changes nothing for that drag.
+   What ends a claim: the release; a move event that names no button (left, middle and right
+   only: the release was lost outside the window, and is reported then; X11 does not name the
+   side buttons in moves, `Z/gpui_linux/src/linux/x11/event.rs:56-66`); the loss of focus.
+   **Mode change while claimed:** the claim stays. The drag and the release are encoded with
+   the modes then in effect (the release is reported if the new mode reports releases,
+   nothing is written if the mode is off) and are still kept from the owner, who never saw
+   the press. **Focus loss while claimed:** every claimed button is released to the
+   application at the cell of its last report, before the focus report; a release that
+   arrives later is nobody's. A claimed button is never left pressed.
 5. **Focus:** GPUI's focus events already include window activation
    (`Z/gpui/src/window.rs:3772-3783`), so "terminal focused" = focus handle focused in an
-   active window. Losing the focus discards composition, pending dead key, and mouse capture.
+   active window. Losing the focus discards composition and pending dead key, and releases
+   the claimed mouse buttons (decision 4).
 6. **Copy and Paste keys** (`XF86Copy`, `XF86Paste`; `Z/gpui_linux/src/linux/platform.rs:1480-1481`)
    raise `InputRequest::CopySelection` and paste the clipboard. `InputRequest::Bell` is raised
    for a paste of which sanitisation leaves nothing.
-7. **Not done here:** middle-click paste from PRIMARY (`App::read_from_primary` exists on
+7. **The exit from a composition.** While text is marked, key-downs are left to the input
+   method. The input method sees keys before the key listeners on every host, so a key that
+   reaches them was declined; if it is Escape or a chord with a modifier that types nothing
+   on that host, the composition is discarded (nothing is sent for it). Escape does nothing
+   more; a chord is then encoded as usual. Windows: Escape, the Windows key, or exactly one
+   of Control and Alt (both is AltGr). macOS: Escape, Control, Command (Option types). Linux:
+   Escape, Control, Alt, Super. This is what keeps G16 from swallowing every key until the
+   next committed character. Plain keys (letters, Enter, arrows, Backspace) never end a
+   composition: they are the input method's.
+8. **Every key that no binding takes is the terminal's**, including Alt+F4, Alt+Space and F10
+   on Windows: they are encoded and stopped. Keeping them is an app-reserved binding.
+9. **Not done here:** middle-click paste from PRIMARY (`App::read_from_primary` exists on
    Linux only, `Z/gpui/src/app.rs:1874-1877`; it belongs with selection), "Send next key to
    terminal", drawing the preedit string.
 
@@ -105,7 +136,7 @@ event, which is correct.
 
 | # | Request | Why |
 |---|---|---|
-| C1 | `encode_key`: for an event with `alt_gr` and text, under `REPORT_ALL_KEYS` without `REPORT_TEXT`, write the text as plain UTF-8 (or decide otherwise by ADR, F-14). | Removes the special case in `InputState::key_down`; today the encoder alone would make the program type the wrong character. |
+| C1 | `encode_key`: for an event whose text comes from a character-producing modifier (`alt_gr`, or a composing Option), under `REPORT_ALL_KEYS` without `REPORT_TEXT`, write the text as plain UTF-8 (or decide otherwise by ADR, F-14). | Removes the special case in `InputState::key_down`; today the encoder alone would make the program type the wrong character. |
 | C2 | `pub fn encode_text(text: &str, modes: &TerminalModes, out: &mut Vec<u8>)` for committed text: plain UTF-8 with controls removed; under `REPORT_ALL_KEYS | REPORT_TEXT` the kitty form for text without a key (`CSI 0 ; ; cp:cp u`). | Composed and input-method text has no key. This package sends plain UTF-8 everywhere until the function exists. |
 | C3 | `KeyEvent::text` borrowed (`Option<&str>` or `Cow<str>`). | An owned `String` per key event; `InputState` recycles one buffer to avoid the allocation, which a borrowed field would make unnecessary. Low priority. |
 | C4 | Alternate scroll (DECSET 1007): `TerminalModes { alt_screen, alternate_scroll }` and wheel → cursor keys in `encode_mouse` or a sibling. | Unless Shift is held, `InputState::scroll` already offers every wheel step to `encode_mouse`, also with no mouse mode set, and leaves the event to the owner only when no mode is set and the encoder wrote nothing. Nothing changes here when the encoder learns it. |
@@ -120,8 +151,14 @@ change: `set_modes(modes)` from the daemon, `set_grid(cell_size, cols, rows)`,
 top-left corner) and draw `input.composition()` at the cursor. Paste action:
 `paste_clipboard`; on `ConfirmPaste` ask, then `paste(text, true, ..)`. App-reserved key
 bindings use the key context `TerminalInput` (`TerminalInput && !passthrough` to yield while
-`set_passthrough(true)`); bound actions always run before the encoder. Mouse handlers of the
-owner below the element never see an event while `reports_mouse(modifiers)` is true.
+`set_passthrough(true)`, effective from the next render); bound actions always run before
+the encoder, and every key that no binding takes is encoded and stopped (bind Alt+F4,
+Alt+Space, F10 to keep them). The child passed to `element` must not contain a focusable
+element: the input handler is registered only for the element's own focus handle, so typed
+text would be lost (debug builds assert it). `paste(text, true, ..)` is taken on trust: pass
+the text of the `ConfirmPaste` request, not a fresh clipboard read. The owner's mouse
+handlers get every gesture whose press the application did not get, complete, and nothing of
+the others.
 
 ## 6. Cost
 
@@ -130,7 +167,10 @@ An event that sends allocates once: the `Vec` handed to the owner in `InputReque
 `console_input::KeyEvent` is recycled by `InputState` (request C3 would make that
 unnecessary). No allocation for mouse motion inside a cell or for an event that sends
 nothing. The element adds one hitbox, one input handler, and four mouse listeners per frame,
-and paints nothing. Timing: see the report (indicative only; the machine was in use).
+and paints nothing. Key latency is spec metric M-02 (keypress to photon); this package can
+only measure its own share. The figure in the report (about 2 µs per key press) is
+`InputState` alone, in a dev build on a busy machine: it excludes the `Vec` for the owner,
+GPUI's event dispatch, the IPC, and the frame. It is not an M-02 result.
 
 ## 7. Manual checklist (human, real keyboard; not run by any agent)
 
@@ -163,7 +203,16 @@ pass/fail with the Windows build, the layout, and the ConPTY build (pinned or in
   Lock off and on. Expected today: the main-block bytes (G2).
 - W-9 Keys of G4: Pause, Scroll Lock, Print Screen, Ctrl+Break. Expected today: nothing.
 - W-10 PowerShell 7 with PSReadLine and `cmd`: Ctrl+C at the prompt and during `ping -t`,
-  Ctrl+Left/Right, Shift+arrows, F7, Alt+F4 must not reach the shell.
+  Ctrl+Left/Right, Shift+arrows, F7. Alt+F4, Alt+Space, F10: note whether the window menu or
+  the shell gets them (today the shell, unless the application binds them).
+- W-11 Alt+numpad code entry (Num Lock on): hold Alt, type `0 2 3 3` on the keypad, release
+  Alt → `é`, once. Note what `cat -v` shows while the digits are typed (expected today:
+  `^[0 ^[2 ^[3 ^[3` as well, because each digit is an Alt chord: record it).
+- W-12 After `printf '\e[>3u'` (kitty flags 1+2) with the Japanese IME: commit a word with
+  Enter. The Enter key-up must not arrive as `^[[13;1:3u` (Enter has no release at this
+  level; and the key-down was the input method's).
+- W-13 Dead key, then Backspace (`´`, Backspace, `e`): note whether `é`, `e`, or `´e`
+  arrives and whether the Backspace was sent (`^?`).
 
 **Paste, mouse, focus (any platform)**
 
@@ -175,6 +224,11 @@ pass/fail with the Windows build, the layout, and the ConPTY build (pinned or in
 - M-1 `printf '\e[?1003h\e[?1006h'; cat -v`: move the pointer slowly across one cell → one
   report; press, drag out of the pane, release → the release arrives; wheel one notch → note
   the number of reports (G12). With Shift held: no reports, selection works.
+- M-2 Same mode. Hold Shift, press the left button, release Shift, drag, release the button:
+  no report at all, and the selection ends at the release. Then press left, press right,
+  drag out of the window, release left, release right: `…M …M` and two releases `…m …m`.
+  Press left, Alt+Tab away while holding: one release `…m` arrives before `^[[O` (with
+  `printf '\e[?1004h'`).
 - F-1 `printf '\e[?1004h'; cat -v`: click another pane → `^[[O` once; click back → `^[[I`
   once; Alt+Tab away and back → one of each.
 
@@ -184,9 +238,61 @@ pass/fail with the Windows build, the layout, and the ConPTY build (pinned or in
   `e` → `é`. `Left`/`Right`: expected to behave like `Both` (G1).
 - A-2 Hold `a`: it repeats (no accent menu). Japanese IME as W-6. Cmd shortcuts do not reach
   the terminal.
+- A-3 `unmarkText`: type `nihon` with the Japanese IME (preedit visible), then click into
+  another pane or switch input source. Expected: the preedit text is committed (sent once).
+  Note when AppKit calls it at all.
+- A-4 `printf '\e[>8u'`, Option-as-Meta `None`: `Option+S` → `ß` as a plain character.
 
 **Linux (X11 and Wayland)**
 
 - L-1 German layout: `AltGr+Q` → `@`. Compose key: Compose `'` `e` → `é`. Dead key as W-4.
 - L-2 IBus and Fcitx (Wayland text-input and XIM): as W-6.
 - L-3 Keypad with `printf '\e='`: `+ - * /` send `^[Ok ^[Om ^[Oj ^[Oo`; digits do not (G3).
+- L-4 X11, Polish or US-International layout (G16): dead key `´`, then Control+C. Expected:
+  nothing is sent for the chord (known loss), and Enter and the arrow keys work immediately
+  afterwards. Then `´` followed by Escape: nothing sent, typing works.
+- L-5 X11 with an XIM input method: start a composition, click into the terminal with the
+  mouse. Expected: the preedit text is discarded.
+
+## 8. Inputs for an ADR (options and this package's recommendation)
+
+1. **TSF or IMM32 on Windows (G11).** Spec §7.4 requires TSF; the pinned GPUI uses IMM32.
+   Options: (a) accept IMM32 for M1 and amend §7.4 to "the platform's input-method API as
+   GPUI provides it"; (b) carry a TSF implementation as a patch on the GPUI pin; (c) wait
+   for upstream. Recommendation: (a) now, decided again after checklist W-6 and W-7. IMM32
+   composition and commit work through the same `InputHandler` calls; what TSF adds
+   (reconversion, surrounding text) a terminal cannot offer anyway. Voice typing and the
+   handwriting panel are the open risk, and W-7 measures it.
+2. **win32-input-mode without scan code and virtual key (G2).** ConPTY asks for it; exact
+   records need `wVirtualKeyCode`, `wVirtualScanCode` and the extended-key flag, which GPUI
+   drops. Options: (a) never answer win32-input-mode and send VT input, which conhost
+   translates back (M0-04 measured that it accepts it); (b) synthesise records from the key
+   name with `VkKeyScanW`/`MapVirtualKeyW` in the GUI, inexact for keypad, right-hand
+   modifiers and non-US layouts; (c) upstream the three fields. Recommendation: (a) for M1,
+   (c) as the fix. (b) puts layout tables and Win32 calls in the GUI and is still wrong for
+   the cases that matter (keypad, AltGr).
+3. **Application keypad on Windows and macOS (G2, G3).** Keypad keys arrive as main-block
+   keys. Options: (a) accept: DECKPAM has no effect there, and keypad Enter is Enter;
+   (b) upstream a keypad flag; (c) a per-platform raw-input side channel beside GPUI.
+   Recommendation: (a) for M1 with the gap in the compatibility matrix, then (b). (c) would
+   read input outside GPUI's event order and is not worth it for DECKPAM.
+4. **Option-as-Meta per side on macOS (G1).** Spec §7.4 makes it configurable per side; GPUI
+   reports no side. Options: (a) offer `None` and `Both` only until GPUI reports the side;
+   (b) offer all four and treat `Left`/`Right` as `Both` (what the encoder does with an
+   unknown side today); (c) upstream the side. Recommendation: (a) in the settings UI: a
+   setting that silently behaves like another is worse than a missing one. Then (c).
+5. **F-14: text of a character-producing modifier under kitty flag 8 without flag 16.**
+   Options: (a) plain UTF-8 text (implemented here; the only way the text arrives, and how
+   input-method text arrives in that mode anyway; cost: the program sees no key event for
+   that press); (b) `CSI <produced code point> u` (`CSI 64 u` for `@`): a key event that
+   yields the right character, but it names a key that does not exist on the layout and
+   breaks programs that map key codes to physical shortcuts; (c) strict `CSI <base> u`
+   (`CSI 113 u`): what the protocol text says, and the program types `q`. Recommendation:
+   (a). A program that wants both the key and the text sets flag 16 and gets
+   `CSI 113;;64u`; one that sets 8 alone has asked for keys, and the least harmful answer to
+   "which key is `@`" is to deliver `@`.
+6. **`unmark_text` on macOS.** Options: (a) commit the marked text (implemented; AppKit's
+   documented contract, and what every text view does); (b) discard, as on Linux, so that a
+   preedit string is never sent without an explicit commit. Recommendation: (a), verified
+   by checklist A-3. If A-3 shows that AppKit unmarks in situations where the user expects
+   the text to vanish, switch to (b): it is one line in `InputState::unmark_composition`.

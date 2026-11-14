@@ -15,7 +15,7 @@ use gpui::{
 
 use super::host::HostOs;
 use super::keys::InputOptions;
-use super::mouse::GridGeometry;
+use super::mouse::{GridGeometry, PointerAt};
 use super::state::{Composition, Disposition, InputState, PasteOutcome, PasteRisk};
 
 /// The key context of the element, for the owner's key bindings (spec §7.4 priority 2).
@@ -36,8 +36,10 @@ pub enum InputRequest {
     /// Write these bytes to the session's input. Mouse reports without SGR coordinates are not
     /// UTF-8; send the bytes unchanged.
     Send(Vec<u8>),
-    /// Ask the user before pasting `text`; then call [`TerminalInput::paste`] with
-    /// `confirmed`. Nothing has been sent.
+    /// Ask the user before pasting `text`; then call [`TerminalInput::paste`] with this very
+    /// `text` and `confirmed`. Nothing has been sent, and nothing is remembered: the element
+    /// cannot check that a confirmed paste is the one it asked about, so the owner must pass
+    /// back the text of the request and not read the clipboard again.
     ConfirmPaste {
         /// The text of the paste, unchanged.
         text: String,
@@ -120,7 +122,15 @@ impl Shared {
                 _ => {}
             }
         }
-        if self.run(window, cx, |state, out| state.key_down(event, out)) == Disposition::Handled {
+        let (disposition, composition_ended) = self.run(window, cx, |state, out| {
+            let was_composing = state.composition().is_some();
+            let disposition = state.key_down(event, out);
+            (disposition, was_composing && state.composition().is_none())
+        });
+        if composition_ended {
+            window.refresh();
+        }
+        if disposition == Disposition::Handled {
             cx.stop_propagation();
         }
     }
@@ -229,26 +239,17 @@ impl Shared {
         self.watch_focus(focus, window, cx);
         window.handle_input(focus, TerminalInputHandler { shared: Rc::clone(self) }, cx);
 
-        // Registered after the child's listeners, so in the bubble phase these run first: a
-        // reported event never reaches the owner's selection handling.
+        // Registered after the child's listeners, so in the bubble phase these run first: an
+        // event that is the application's never reaches the owner's selection handling.
         window.on_mouse_event({
             let (shared, hitbox, focus) = (Rc::clone(self), hitbox.clone(), focus.clone());
             move |event: &MouseDownEvent, phase, window, cx| {
                 if phase != DispatchPhase::Bubble {
                     return;
                 }
-                let hovered = hitbox.is_hovered_at(event.position, window);
-                let grid = shared.grid.get();
-                let disposition = shared.run(window, cx, |state, out| {
-                    state.mouse_down(
-                        event.button,
-                        event.position,
-                        &event.modifiers,
-                        hovered,
-                        &grid,
-                        out,
-                    )
-                });
+                let at = shared.pointer_at(event.position, event.modifiers, &hitbox, window);
+                let disposition =
+                    shared.run(window, cx, |state, out| state.mouse_down(event.button, &at, out));
                 if disposition == Disposition::Handled {
                     // The element's own click-to-focus listener is behind this one.
                     window.focus(&focus, cx);
@@ -262,18 +263,9 @@ impl Shared {
                 if phase != DispatchPhase::Bubble {
                     return;
                 }
-                let hovered = hitbox.is_hovered_at(event.position, window);
-                let grid = shared.grid.get();
-                let disposition = shared.run(window, cx, |state, out| {
-                    state.mouse_up(
-                        event.button,
-                        event.position,
-                        &event.modifiers,
-                        hovered,
-                        &grid,
-                        out,
-                    )
-                });
+                let at = shared.pointer_at(event.position, event.modifiers, &hitbox, window);
+                let disposition =
+                    shared.run(window, cx, |state, out| state.mouse_up(event.button, &at, out));
                 if disposition == Disposition::Handled {
                     cx.stop_propagation();
                 }
@@ -285,11 +277,9 @@ impl Shared {
                 if phase != DispatchPhase::Bubble {
                     return;
                 }
-                let hovered = hitbox.is_hovered_at(event.position, window);
-                let grid = shared.grid.get();
-                let disposition = shared.run(window, cx, |state, out| {
-                    state.mouse_move(event.position, &event.modifiers, hovered, &grid, out)
-                });
+                let at = shared.pointer_at(event.position, event.modifiers, &hitbox, window);
+                let disposition = shared
+                    .run(window, cx, |state, out| state.mouse_move(event.pressed_button, &at, out));
                 if disposition == Disposition::Handled {
                     cx.stop_propagation();
                 }
@@ -301,16 +291,31 @@ impl Shared {
                 if phase != DispatchPhase::Bubble {
                     return;
                 }
-                let hovered = hitbox.is_hovered_at(event.position, window);
-                let grid = shared.grid.get();
-                let disposition = shared.run(window, cx, |state, out| {
-                    state.scroll(event.delta, event.position, &event.modifiers, hovered, &grid, out)
-                });
+                let at = shared.pointer_at(event.position, event.modifiers, &hitbox, window);
+                let disposition =
+                    shared.run(window, cx, |state, out| state.scroll(event.delta, &at, out));
                 if disposition == Disposition::Handled {
                     cx.stop_propagation();
                 }
             }
         });
+    }
+
+    /// The pointer of a mouse event: where it is, and whether it is over this element with
+    /// nothing on top.
+    fn pointer_at(
+        &self,
+        position: Point<Pixels>,
+        modifiers: gpui::Modifiers,
+        hitbox: &Hitbox,
+        window: &Window,
+    ) -> PointerAt {
+        PointerAt {
+            position,
+            modifiers,
+            hovered: hitbox.is_hovered_at(position, window),
+            grid: self.grid.get(),
+        }
     }
 
     /// Window bounds of the cell the input method's candidate window belongs to.
@@ -432,7 +437,8 @@ impl TerminalInput {
     /// GPUI dispatches bound actions before it calls this element's key listeners
     /// (`gpui/src/window.rs:6435-6459`), so the owner always intercepts first. The setter only
     /// adds [`PASSTHROUGH_CONTEXT`] to the element's key context, so that the owner's bindings
-    /// can be written as `TerminalInput && !passthrough` and then stop matching.
+    /// can be written as `TerminalInput && !passthrough` and then stop matching. The key context
+    /// is part of the element, so the change takes effect with the next render.
     pub fn set_passthrough(&mut self, passthrough: bool) {
         self.passthrough = passthrough;
     }
@@ -469,6 +475,10 @@ impl TerminalInput {
     /// A paste that needs confirmation raises [`InputRequest::ConfirmPaste`] and sends nothing;
     /// call again with `confirmed` once the user agreed. A paste of which sanitisation leaves
     /// nothing raises [`InputRequest::Bell`]. An empty `text` does nothing.
+    ///
+    /// `confirmed` is taken on trust: it skips the check for whatever `text` it comes with.
+    /// Pass it only together with the `text` of the [`InputRequest::ConfirmPaste`] that the
+    /// user answered.
     pub fn paste(&mut self, text: &str, confirmed: bool, window: &mut Window, cx: &mut App) {
         self.shared.paste(text, confirmed, window, cx);
     }
@@ -492,6 +502,17 @@ impl TerminalInput {
     /// The result is as large as `child`, whose top-left corner is cell (0, 0). It is a
     /// focusable accessibility node with the `Group` role and the name given to
     /// [`TerminalInput::set_identity`]; the grid inside keeps its own `Terminal` node.
+    ///
+    /// **`child` must not contain a focusable element.** GPUI registers the input handler only
+    /// while this element's own focus handle is focused (`gpui/src/window.rs:5649`). With the
+    /// focus on a descendant, key events would still reach the listeners here, but typed text
+    /// and input methods would not: every character left to the text path would be lost. Debug
+    /// builds assert it.
+    ///
+    /// **Every key that no key binding takes is the terminal's.** That includes keys the
+    /// platform would otherwise act on, such as Alt+F4, Alt+Space, and F10 on Windows: they
+    /// are encoded and stopped. The owner binds the ones it wants to keep (spec §7.4
+    /// priority 2).
     pub fn element(&self, child: impl IntoElement) -> Stateful<Div> {
         let selector = self.id.clone();
         let key_context = if self.passthrough {
@@ -519,8 +540,15 @@ impl TerminalInput {
             .track_focus(&self.focus)
             .key_context(key_context.as_str())
             .on_key_down({
-                let shared = Rc::clone(&self.shared);
-                move |event, window, cx| shared.key_down(event, window, cx)
+                let (shared, focus) = (Rc::clone(&self.shared), self.focus.clone());
+                move |event, window, cx| {
+                    debug_assert!(
+                        focus.is_focused(window),
+                        "a descendant of `TerminalInput::element` has the focus: its child must \
+                         not be focusable, or typed text is lost"
+                    );
+                    shared.key_down(event, window, cx);
+                }
             })
             .on_key_up({
                 let shared = Rc::clone(&self.shared);
@@ -606,8 +634,10 @@ impl InputHandler for TerminalInputHandler {
         }
     }
 
-    fn unmark_text(&mut self, window: &mut Window, _cx: &mut App) {
-        if self.shared.state.borrow_mut().cancel_composition() {
+    /// macOS commits the preedit string, as AppKit's `unmarkText` contract says; the other
+    /// hosts discard it. See [`InputState::unmark_composition`].
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut App) {
+        if self.shared.run(window, cx, |state, out| state.unmark_composition(out)) {
             window.refresh();
         }
     }

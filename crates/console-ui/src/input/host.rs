@@ -78,6 +78,35 @@ impl HostOs {
             && !m.alt
             && !m.platform
     }
+
+    /// True when a key-down that arrives *during a composition* shows that the input method is
+    /// not composing any more: Escape, or a chord with a modifier that types nothing on this
+    /// host. Without this exit a composition whose end was never reported would swallow every
+    /// key until the next committed character.
+    ///
+    /// The input method sees keys before the key listeners do, so a key it wanted never gets
+    /// here; what gets here was declined:
+    /// * Windows: a key the IME processes is `VK_PROCESSKEY`, which `gpui_windows` cannot name
+    ///   and drops (`events.rs:1566`, `keyboard.rs:162-166`). Escape, the Windows key, or
+    ///   exactly one of Control and Alt end the composition. Control *and* Alt is AltGr, a
+    ///   character-producing modifier, and does not.
+    /// * macOS: with marked text every key goes to the input context first; a key it does
+    ///   not handle comes back through `doCommandBySelector:` (`gpui_macos/src/window.rs:2774-2805`,
+    ///   `3615-3632`). Escape, Control, or Command end the composition; Option types.
+    /// * Linux: `gpui_linux` composes by itself and still sends the key-down of every key of
+    ///   the sequence (`x11/client.rs:1163-1207`). A sequence that completes while Control is
+    ///   held rewrites the key to the composed symbol and delivers no text (`x11/window.rs:1210`),
+    ///   so nothing would ever end it. Escape, Control, Alt, or Super end the composition.
+    #[must_use]
+    pub fn ends_composition(self, keystroke: &Keystroke) -> bool {
+        let m = &keystroke.modifiers;
+        let chord = match self {
+            Self::Windows => m.platform || (m.control != m.alt),
+            Self::MacOs => m.control || m.platform,
+            Self::Linux => m.control || m.alt || m.platform,
+        };
+        chord || keystroke.key == "escape"
+    }
 }
 
 /// C0 controls, DEL, and C1 controls: never text, in a key event or in committed input.

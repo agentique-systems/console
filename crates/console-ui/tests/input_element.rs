@@ -8,8 +8,7 @@
 //! * **Key presses with their text:** `Window::dispatch_keystroke`, which is what
 //!   `simulate_keystrokes` calls. It dispatches the key-down and, only if no listener stopped
 //!   it, passes `key_char` to the input handler that the element registered
-//!   (`gpui/src/window.rs:5823-5846`). That is the sequence of every real backend, so these
-//!   tests cover the double-send and the lost-key case through the real registration.
+//!   (`gpui/src/window.rs:5823-5846`), whatever modifiers are held.
 //! * **Key events alone** (a dead key, keys during a composition): `simulate_event`.
 //! * **Marked text (preedit) and cancellation:** the `InputHandler` methods of
 //!   `TerminalInput::input_handler`, called with the test window. **This is the one path that
@@ -20,6 +19,23 @@
 //!   shows by committing through the window.
 //! * **Mouse:** `simulate_mouse_down` / `_up` / `_move` and `simulate_event(ScrollEvent)`.
 //! * **Focus:** `Window::focus`, `Window::blur`, `activate_window`, `deactivate_window`.
+//!
+//! # What these tests verify, and what only the model verifies
+//!
+//! "No double send, no lost key" is verified here **against GPUI's own dispatch and the
+//! registered input handler** for exactly these cases, in which the headless platform does
+//! what the real backends do (key-down first, text only if it was not stopped): a plain
+//! letter, Shift+letter, Space, Enter, Tab, Escape, Backspace, Control+C, a letter that a
+//! keyboard mode encodes (kitty report-all-keys), AltGr+Q, and the second stroke of a
+//! dead-key sequence.
+//!
+//! The headless platform is not a backend, so the following are verified only **against the
+//! model of the backends** in `input_state.rs` (`HostOs::delivers_text`, read from the pinned
+//! GPUI source), and on hardware by the checklist in `docs/progress/spikes/M1-14-input.md`:
+//! Alt+letter on Windows (`WM_SYSCHAR` never becomes text); the first stroke of a dead key
+//! (`WM_DEADCHAR`: here the event is dispatched alone, which states the expectation instead of
+//! testing it); the modifier rules of Linux and macOS for text delivery; keypad digits; and
+//! the commit of an input method, which is called on the handler directly.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -53,6 +69,8 @@ struct Owner {
     /// Whether the terminal is part of the rendered tree.
     visible: bool,
     clicks: Rc<Cell<usize>>,
+    /// Left-button releases that reached the owner's own handler.
+    ups: Rc<Cell<usize>>,
     scrolls: Rc<Cell<usize>>,
     reserved: Rc<Cell<usize>>,
 }
@@ -63,6 +81,7 @@ impl Owner {
             input,
             visible: true,
             clicks: Rc::default(),
+            ups: Rc::default(),
             scrolls: Rc::default(),
             reserved: Rc::default(),
         }
@@ -73,10 +92,12 @@ impl Render for Owner {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let (clicks, scrolls, reserved) =
             (self.clicks.clone(), self.scrolls.clone(), self.reserved.clone());
+        let ups = self.ups.clone();
         let grid = div()
             .w(px(800.))
             .h(px(480.))
             .on_mouse_down(MouseButton::Left, move |_, _, _| clicks.set(clicks.get() + 1))
+            .on_mouse_up(MouseButton::Left, move |_, _, _| ups.set(ups.get() + 1))
             .on_scroll(move |_, _, _| scrolls.set(scrolls.get() + 1));
         div()
             .size_full()
@@ -398,6 +419,43 @@ fn a_cancelled_composition_sends_nothing(cx: &mut TestAppContext) {
     assert_eq!(t.sent(), "a", "and typing works afterwards");
 }
 
+/// `unmark_text` is host-dependent: macOS accepts the marked text as inserted (AppKit's
+/// contract), the other hosts discard it (`a_cancelled_composition_sends_nothing`).
+#[gpui::test]
+fn unmarking_commits_the_preedit_on_macos(cx: &mut TestAppContext) {
+    let mut t = Fixture::focused(cx, HostOs::MacOs, TerminalModes::default());
+    t.ime(|h, window, cx| h.replace_and_mark_text_in_range(None, "にほん", None, window, cx));
+    t.ime(|h, window, cx| h.unmark_text(window, cx));
+    assert_eq!(t.take(), [InputRequest::Send("にほん".as_bytes().to_vec())]);
+    assert_eq!(t.preedit(), None);
+    t.ime(|h, window, cx| h.unmark_text(window, cx));
+    assert_eq!(t.take(), [], "nothing marked, nothing sent");
+}
+
+/// Review finding 2, through the window: a composition that the platform never ends (X11: a
+/// dead key, then a Control chord whose letter completes the sequence) is ended by the chord,
+/// and Enter works again.
+#[gpui::test]
+fn a_chord_ends_a_composition_that_the_platform_never_ended(cx: &mut TestAppContext) {
+    let mut t = Fixture::focused(cx, HostOs::Linux, TerminalModes::default());
+    t.ime(|h, window, cx| h.replace_and_mark_text_in_range(None, "´", None, window, cx));
+    t.key_down_only(keystroke("dead_acute", None), false);
+    let mut composed_chord = keystroke("cacute", Some("ć"));
+    composed_chord.modifiers.control = true;
+    t.key_down_only(composed_chord, false);
+    assert_eq!(t.take(), []);
+    assert_eq!(t.preedit(), None, "the stale composition is gone");
+    t.cx.simulate_keystrokes("enter ctrl-c");
+    assert_eq!(t.sent(), "\r\x03");
+    // Escape during a composition only ends it.
+    t.ime(|h, window, cx| h.replace_and_mark_text_in_range(None, "か", None, window, cx));
+    t.cx.simulate_keystrokes("escape");
+    assert_eq!(t.take(), []);
+    assert_eq!(t.preedit(), None);
+    t.cx.simulate_keystrokes("escape");
+    assert_eq!(t.sent(), "\x1b");
+}
+
 #[gpui::test]
 fn committed_text_is_never_bracketed_and_never_contains_control_characters(
     cx: &mut TestAppContext,
@@ -602,6 +660,29 @@ fn shift_or_no_mouse_mode_leaves_the_mouse_to_the_owner(cx: &mut TestAppContext)
     t.cx.simulate_event(scroll(cell(4, 3), 1., none));
     assert_eq!(t.take(), []);
     assert_eq!(t.owner(|owner, _, _| (owner.clicks.get(), owner.scrolls.get())), (2, 2));
+}
+
+/// Review finding 1a, through the window: a press the owner got (Shift held) is the owner's to
+/// the end. The application gets no release, and the owner gets its mouse-up.
+#[gpui::test]
+fn a_press_that_went_to_the_owner_is_released_to_the_owner(cx: &mut TestAppContext) {
+    let mut t = Fixture::open(cx, WIN, mouse(MouseMode::AnyEvent));
+    let none = Modifiers::none();
+    t.cx.simulate_mouse_down(cell(2, 3), MouseButton::Left, Modifiers::shift());
+    // Shift goes up while the button is still down.
+    t.cx.simulate_mouse_move(cell(4, 3), MouseButton::Left, none);
+    t.cx.simulate_mouse_up(cell(4, 3), MouseButton::Left, none);
+    assert_eq!(t.take(), [], "no drag and no release without a press");
+    assert_eq!(t.owner(|owner, _, _| (owner.clicks.get(), owner.ups.get())), (1, 1));
+
+    // A press the application got: the owner sees neither the press nor the release, also
+    // when the button goes up outside the grid.
+    t.cx.simulate_mouse_down(cell(2, 3), MouseButton::Left, none);
+    t.cx.simulate_mouse_down(cell(2, 3), MouseButton::Right, none);
+    t.cx.simulate_mouse_up(point(px(20.), px(10.)), MouseButton::Left, none);
+    t.cx.simulate_mouse_up(point(px(20.), px(10.)), MouseButton::Right, none);
+    assert_eq!(t.sent(), "\x1b[<0;3;4M\x1b[<2;3;4M\x1b[<0;1;1m\x1b[<2;1;1m");
+    assert_eq!(t.owner(|owner, _, _| (owner.clicks.get(), owner.ups.get())), (1, 1));
 }
 
 #[gpui::test]

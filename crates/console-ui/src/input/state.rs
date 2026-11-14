@@ -8,16 +8,16 @@
 use std::ops::Range;
 
 use console_input::{
-    KeyEvent, KeyEventKind, MouseEventKind, MouseMode, TerminalModes, encode_focus, encode_key,
-    encode_mouse, encode_paste, kitty_flags, paste_needs_confirmation,
+    KeyEvent, KeyEventKind, MouseEventKind, MouseMode, OptionAsMeta, TerminalModes, encode_focus,
+    encode_key, encode_mouse, encode_paste, kitty_flags, paste_needs_confirmation,
 };
-use gpui::{
-    KeyDownEvent, KeyUpEvent, Keystroke, ModifiersChangedEvent, Pixels, Point, ScrollDelta,
-};
+use gpui::{KeyDownEvent, KeyUpEvent, Keystroke, ModifiersChangedEvent, ScrollDelta};
 
 use super::host::{HostOs, is_control};
 use super::keys::{InputOptions, key_event_from_gpui, key_event_reusing, modifier_key_events};
-use super::mouse::{GridGeometry, WheelRemainder, button_from_gpui, mouse_event_from_gpui};
+use super::mouse::{
+    ClaimedButtons, PointerAt, WheelRemainder, button_from_gpui, mouse_event_from_gpui,
+};
 
 /// Text an input method is composing: shown at the cursor, never sent (spec §7.4).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -88,8 +88,8 @@ pub struct InputState {
     /// allocates nothing (spec §2.4).
     text_buffer: String,
     focused: bool,
-    /// The button whose press was reported: its drag and release are reported too.
-    pressed: Option<console_input::MouseButton>,
+    /// The buttons whose press was given to the application: their drag and release are too.
+    claimed: ClaimedButtons,
     /// The cell of the last mouse report, for one motion report per cell.
     last_cell: Option<(u16, u16)>,
     wheel: WheelRemainder,
@@ -110,7 +110,7 @@ impl InputState {
             text_routed: [None; TEXT_ROUTED_SLOTS],
             text_buffer: String::new(),
             focused: false,
-            pressed: None,
+            claimed: ClaimedButtons::default(),
             last_cell: None,
             wheel: WheelRemainder::default(),
         };
@@ -145,10 +145,14 @@ impl InputState {
 
     /// Sets the session's current terminal modes (spec §5.7). `option_as_meta` is a user
     /// setting, not a terminal mode, and is taken from [`InputOptions`] instead.
+    ///
+    /// A mouse button that is claimed stays claimed when the mouse mode changes: its drag and
+    /// release are encoded with the new modes (nothing is written when the mode is off) and
+    /// still kept from the owner, who never saw the press.
     pub fn set_modes(&mut self, modes: TerminalModes) {
         self.modes = TerminalModes { option_as_meta: self.options.option_as_meta, ..modes };
         if modes.mouse == MouseMode::Off {
-            self.reset_mouse();
+            self.wheel.reset();
         }
     }
 
@@ -171,18 +175,30 @@ impl InputState {
     /// Appends the key's bytes and returns [`Disposition::Handled`], or appends nothing and
     /// returns [`Disposition::Unhandled`]. The decision is the one-source-of-text rule:
     ///
-    /// 1. While a composition is active the key belongs to the input method.
+    /// 1. While a composition is active the key belongs to the input method. The exception is
+    ///    a key the input method evidently did not take ([`HostOs::ends_composition`]: Escape,
+    ///    or a chord with a modifier that types nothing): it discards the composition, which
+    ///    would otherwise swallow every key until the next commit. Escape does nothing more;
+    ///    a chord is then handled as below.
     /// 2. A dead key (Windows) and the key that completes it go to the layout.
     /// 3. A key whose bytes would be exactly the text the platform is about to deliver is left
     ///    to the text path, so that dead keys and input methods see every plain character.
-    /// 4. AltGr text that the keyboard protocol cannot carry (kitty report-all-keys without
-    ///    associated text) is left to the text path as well.
+    /// 4. Text made by a character-producing modifier (AltGr, a composing Option) that the
+    ///    keyboard protocol cannot carry (kitty report-all-keys without associated text) is
+    ///    left to the text path as well: the report would name the base key only.
     /// 5. Everything else is encoded here.
     pub fn key_down(&mut self, event: &KeyDownEvent, out: &mut Vec<u8>) -> Disposition {
         let keystroke = &event.keystroke;
         if self.composition.is_some() {
-            self.remember_text_routed(keystroke);
-            return Disposition::Unhandled;
+            let stale = self.host.ends_composition(keystroke);
+            if stale {
+                // The input method did not take this key, so it is not composing any more.
+                self.composition = None;
+            }
+            if !stale || keystroke.key == "escape" {
+                self.remember_text_routed(keystroke);
+                return Disposition::Unhandled;
+            }
         }
         let delivers = self.host.delivers_text(keystroke);
         if self.host.is_dead_key(event) {
@@ -222,7 +238,9 @@ impl InputState {
         let flags = self.modes.kitty_flags;
         let text_cannot_travel =
             flags & kitty_flags::REPORT_ALL_KEYS != 0 && flags & kitty_flags::REPORT_TEXT == 0;
-        if delivers && key.alt_gr && text_cannot_travel {
+        let composing_option = key.modifiers.alt && self.modes.option_as_meta == OptionAsMeta::None;
+        let text_from_a_modifier = key.text.is_some() && (key.alt_gr || composing_option);
+        if delivers && text_from_a_modifier && text_cannot_travel {
             self.remember_text_routed(keystroke);
             return Disposition::Unhandled;
         }
@@ -295,10 +313,25 @@ impl InputState {
     /// An empty `text` is how Windows and Linux report a deleted composition: nothing is sent.
     pub fn commit_text(&mut self, text: &str, out: &mut Vec<u8>) {
         self.composition = None;
-        let mut utf8 = [0u8; 4];
-        for c in text.chars().filter(|c| !is_control(*c)) {
-            out.extend_from_slice(c.encode_utf8(&mut utf8).as_bytes());
+        push_text(text, out);
+    }
+
+    /// The platform unmarked the text (`InputHandler::unmark_text`). Returns true when there
+    /// was a composition.
+    ///
+    /// * macOS: AppKit's contract for `unmarkText` is that the marked text is accepted as if
+    ///   it had been inserted. The preedit string is committed and sent.
+    /// * Linux: `gpui_linux` unmarks when an XIM composition is reset by a mouse press
+    ///   (`x11/client.rs:1243-1247`). Nothing was confirmed: the preedit string is discarded.
+    /// * Windows never calls it (`gpui/src/platform.rs:2137`); it is discarded there too.
+    pub fn unmark_composition(&mut self, out: &mut Vec<u8>) -> bool {
+        let Some(composition) = self.composition.take() else {
+            return false;
+        };
+        if self.host == HostOs::MacOs {
+            push_text(&composition.text, out);
         }
+        true
     }
 
     /// The input method shows `text` as its preedit string
@@ -323,8 +356,8 @@ impl InputState {
         }
     }
 
-    /// The composition ended without a commit (`InputHandler::unmark_text`, an emptied preedit,
-    /// loss of focus). The preedit string is discarded: only committed text is ever sent.
+    /// The composition ended without a commit (an emptied preedit, loss of focus, a key the
+    /// input method did not take). The preedit string is discarded.
     /// Returns true when there was a composition.
     pub fn cancel_composition(&mut self) -> bool {
         self.composition.take().is_some()
@@ -357,8 +390,10 @@ impl InputState {
     /// The terminal gained or lost the keyboard focus (spec §5.7 focus events).
     ///
     /// Appends `CSI I` or `CSI O` when mode 1004 is set, and only when `focused` differs from
-    /// the last call: one report per change. Losing the focus discards the composition, the
-    /// pending dead key, and the mouse capture. Returns true when the state changed.
+    /// the last call: one report per change. Losing the focus discards the composition and the
+    /// pending dead key, and releases every claimed mouse button: the application is sent the
+    /// release (at the cell of its last mouse report, if the mouse mode reports releases)
+    /// before the focus report. Returns true when the state changed.
     pub fn focus_changed(&mut self, focused: bool, out: &mut Vec<u8>) -> bool {
         if self.focused == focused {
             return false;
@@ -368,98 +403,125 @@ impl InputState {
             self.composition = None;
             self.dead_key_pending = false;
             self.text_routed = [None; TEXT_ROUTED_SLOTS];
-            self.reset_mouse();
+            // The release of a held button will not arrive here: the application gets it now.
+            let (cell, modifiers) = (self.last_cell, self.held);
+            for button in self.claimed.iter() {
+                self.release_claimed(button, cell, &modifiers, out);
+            }
+            self.last_cell = None;
+            self.wheel.reset();
         }
         encode_focus(focused, &self.modes, out);
         true
     }
 
     // ---- mouse -----------------------------------------------------------------------------
+    //
+    // A press and its release belong to the same side. The application is given a press when
+    // a mouse mode is set, Shift is not held, and the pointer is over a cell; that *claims*
+    // the button. A claimed button's drag and release go to the application, wherever the
+    // pointer is and whatever Shift or the mouse mode do meanwhile (the encoder decides, with
+    // the modes then in effect, whether anything is written), and the owner sees none of it.
+    // A button that is not claimed is the owner's from press to release: nothing of it is
+    // reported, also when a mouse mode is set or Shift is released in the middle of the drag.
+    //
+    // A claim ends with the button's release; with a pointer move that shows no button held
+    // (a release this window never received); or with the loss of focus, which reports the
+    // release to the application first. A claimed button is never left pressed.
 
-    /// True when mouse events over the grid go to the application instead of the owner
+    /// True when a mouse press over the grid is given to the application instead of the owner
     /// (selection, scrollback): a mouse mode is set and Shift is not held (spec §5.7).
     #[must_use]
     pub fn reports_mouse(&self, modifiers: &gpui::Modifiers) -> bool {
         self.modes.mouse != MouseMode::Off && !modifiers.shift
     }
 
-    /// A mouse button went down. `hovered` says whether the pointer is over the grid element
-    /// and nothing covers it.
+    /// A mouse button went down. Over a cell, with a mouse mode set and without Shift, the
+    /// press is the application's and the button is claimed; otherwise it is the owner's.
     pub fn mouse_down(
         &mut self,
         button: gpui::MouseButton,
-        position: Point<Pixels>,
-        modifiers: &gpui::Modifiers,
-        hovered: bool,
-        grid: &GridGeometry,
+        at: &PointerAt,
         out: &mut Vec<u8>,
     ) -> Disposition {
-        if !hovered || !self.reports_mouse(modifiers) {
+        if !at.hovered || !self.reports_mouse(&at.modifiers) {
             return Disposition::Unhandled;
         }
-        let Some(cell) = grid.cell_at(position) else {
+        let Some(cell) = at.grid.cell_at(at.position) else {
             return Disposition::Unhandled;
         };
-        let event = mouse_event_from_gpui(MouseEventKind::Press, Some(button), cell, modifiers);
-        if encode_mouse(&event, &self.modes, out) {
-            self.pressed = event.button;
-        }
+        let event = mouse_event_from_gpui(MouseEventKind::Press, Some(button), cell, &at.modifiers);
+        encode_mouse(&event, &self.modes, out);
+        // Claimed also when this mode does not report the button (X10 and a side button): its
+        // release must not reach the owner as half a click.
+        self.claimed.insert(button_from_gpui(button));
         self.last_cell = Some(cell);
         Disposition::Handled
     }
 
-    /// A mouse button went up. The release of a reported press is reported wherever the
-    /// pointer is, with the nearest cell, and whatever Shift does now.
+    /// A mouse button went up. The release of a claimed button is the application's, with the
+    /// cell nearest to the pointer; the release of any other button is the owner's and is
+    /// never reported.
     pub fn mouse_up(
         &mut self,
         button: gpui::MouseButton,
-        position: Point<Pixels>,
-        modifiers: &gpui::Modifiers,
-        hovered: bool,
-        grid: &GridGeometry,
+        at: &PointerAt,
         out: &mut Vec<u8>,
     ) -> Disposition {
-        let captured = self.pressed == Some(button_from_gpui(button));
-        if captured {
-            self.pressed = None;
-        } else if !hovered || !self.reports_mouse(modifiers) {
+        if !self.claimed.remove(button_from_gpui(button)) {
             return Disposition::Unhandled;
         }
-        let cell = if captured { grid.nearest_cell(position) } else { grid.cell_at(position) };
-        let Some(cell) = cell else {
-            return if captured { Disposition::Handled } else { Disposition::Unhandled };
-        };
-        let event = mouse_event_from_gpui(MouseEventKind::Release, Some(button), cell, modifiers);
-        encode_mouse(&event, &self.modes, out);
-        self.last_cell = Some(cell);
+        if let Some(cell) = at.grid.nearest_cell(at.position) {
+            let event =
+                mouse_event_from_gpui(MouseEventKind::Release, Some(button), cell, &at.modifiers);
+            encode_mouse(&event, &self.modes, out);
+            self.last_cell = Some(cell);
+        }
         Disposition::Handled
     }
 
-    /// The pointer moved. One report per cell entered; the encoder decides whether the mode
-    /// reports motion at all. While a reported button is held the pointer is followed outside
-    /// the grid, clamped to its edge.
+    /// The pointer moved; `pressed_button` is `MouseMoveEvent::pressed_button`.
+    ///
+    /// * A claimed button is held: the application's drag. One report per cell entered, with
+    ///   the first claimed button, followed outside the grid at its nearest cell.
+    /// * Another button is held: the owner's drag. Nothing is reported, in any mouse mode.
+    /// * No button is held: motion over the grid is the application's when a mouse mode is
+    ///   set and Shift is not held, once per cell. A claimed left, middle, or right button is
+    ///   released first: its release never reached this window. (The side buttons are not
+    ///   named in move events on every backend, so their claim waits for the release.)
     pub fn mouse_move(
         &mut self,
-        position: Point<Pixels>,
-        modifiers: &gpui::Modifiers,
-        hovered: bool,
-        grid: &GridGeometry,
+        pressed_button: Option<gpui::MouseButton>,
+        at: &PointerAt,
         out: &mut Vec<u8>,
     ) -> Disposition {
-        let captured = self.pressed.is_some();
-        if !captured && (!hovered || !self.reports_mouse(modifiers)) {
-            self.last_cell = None;
-            return Disposition::Unhandled;
+        let mut concluded_a_claim = false;
+        if pressed_button.is_none() {
+            let cell = at.grid.nearest_cell(at.position).or(self.last_cell);
+            for button in self.claimed.seen_in_moves() {
+                self.release_claimed(button, cell, &at.modifiers, out);
+                concluded_a_claim = true;
+            }
         }
-        let cell = if captured { grid.nearest_cell(position) } else { grid.cell_at(position) };
+
+        let dragging = !self.claimed.is_empty();
+        let ours = dragging
+            || (pressed_button.is_none() && at.hovered && self.reports_mouse(&at.modifiers));
+        let cell = match (ours, dragging) {
+            (false, _) => None,
+            (true, true) => at.grid.nearest_cell(at.position),
+            (true, false) => at.grid.cell_at(at.position),
+        };
         let Some(cell) = cell else {
             self.last_cell = None;
-            return if captured { Disposition::Handled } else { Disposition::Unhandled };
+            let claimed = dragging || concluded_a_claim;
+            return if claimed { Disposition::Handled } else { Disposition::Unhandled };
         };
         if self.last_cell != Some(cell) {
             self.last_cell = Some(cell);
-            let mut event = mouse_event_from_gpui(MouseEventKind::Motion, None, cell, modifiers);
-            event.button = self.pressed;
+            let mut event =
+                mouse_event_from_gpui(MouseEventKind::Motion, None, cell, &at.modifiers);
+            event.button = self.claimed.iter().next();
             encode_mouse(&event, &self.modes, out);
         }
         Disposition::Handled
@@ -471,39 +533,42 @@ impl InputState {
     /// when no mouse mode is set: what the wheel does then (nothing today, cursor keys once the
     /// encoder knows alternate scroll) is the encoder's decision. The event is claimed when a
     /// mouse mode is set or the encoder wrote something; otherwise scrolling is the owner's.
-    pub fn scroll(
-        &mut self,
-        delta: ScrollDelta,
-        position: Point<Pixels>,
-        modifiers: &gpui::Modifiers,
-        hovered: bool,
-        grid: &GridGeometry,
-        out: &mut Vec<u8>,
-    ) -> Disposition {
-        let cell = grid.cell_at(position).filter(|_| hovered && !modifiers.shift);
+    pub fn scroll(&mut self, delta: ScrollDelta, at: &PointerAt, out: &mut Vec<u8>) -> Disposition {
+        let cell = at.grid.cell_at(at.position).filter(|_| at.hovered && !at.modifiers.shift);
         let Some(cell) = cell else {
             self.wheel.reset();
             return Disposition::Unhandled;
         };
         let mut wrote = false;
-        for (button, count) in self.wheel.add(delta, grid.cell) {
-            let mut event = mouse_event_from_gpui(MouseEventKind::Press, None, cell, modifiers);
+        for (button, count) in self.wheel.add(delta, at.grid.cell) {
+            let mut event = mouse_event_from_gpui(MouseEventKind::Press, None, cell, &at.modifiers);
             event.button = Some(button);
             for _ in 0..count {
                 wrote |= encode_mouse(&event, &self.modes, out);
             }
         }
-        if wrote || self.reports_mouse(modifiers) {
+        if wrote || self.reports_mouse(&at.modifiers) {
             Disposition::Handled
         } else {
             Disposition::Unhandled
         }
     }
 
-    fn reset_mouse(&mut self) {
-        self.pressed = None;
-        self.last_cell = None;
-        self.wheel.reset();
+    /// Ends the claim on `button` and gives the application its release at `cell`, if the
+    /// mouse mode in effect reports releases.
+    fn release_claimed(
+        &mut self,
+        button: console_input::MouseButton,
+        cell: Option<(u16, u16)>,
+        modifiers: &gpui::Modifiers,
+        out: &mut Vec<u8>,
+    ) {
+        self.claimed.remove(button);
+        if let Some(cell) = cell {
+            let mut event = mouse_event_from_gpui(MouseEventKind::Release, None, cell, modifiers);
+            event.button = Some(button);
+            encode_mouse(&event, &self.modes, out);
+        }
     }
 
     // ---- releases of keys the text path took -----------------------------------------------
@@ -528,6 +593,14 @@ impl InputState {
             }
             None => false,
         }
+    }
+}
+
+/// Appends `text` as UTF-8 without its control characters.
+fn push_text(text: &str, out: &mut Vec<u8>) {
+    let mut utf8 = [0u8; 4];
+    for c in text.chars().filter(|c| !is_control(*c)) {
+        out.extend_from_slice(c.encode_utf8(&mut utf8).as_bytes());
     }
 }
 

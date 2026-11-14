@@ -11,8 +11,8 @@ use console_input::{
     MouseMode, OptionAsMeta, PASTE_END, PASTE_START, PasteOptions, TerminalModes, kitty_flags,
 };
 use console_ui::input::{
-    Disposition, GridGeometry, HostOs, InputOptions, InputState, PasteOutcome, PasteRisk, cell_at,
-    nearest_cell,
+    Disposition, GridGeometry, HostOs, InputOptions, InputState, PasteOutcome, PasteRisk,
+    PointerAt, cell_at, nearest_cell,
 };
 use gpui::{
     Capslock, KeyDownEvent, KeyUpEvent, Keystroke, ModifiersChangedEvent, MouseButton,
@@ -406,7 +406,7 @@ fn a_cancelled_composition_sends_nothing() {
         assert!(sim.state.set_composition("にほ", None));
         assert_eq!(sim.commit(""), b"");
         assert_eq!(sim.state.composition(), None);
-        // `unmark_text`: the preedit string is discarded, never sent.
+        // Discarded by the element (a key the input method did not take, loss of focus).
         assert!(sim.state.set_composition("にほ", None));
         assert!(sim.state.cancel_composition());
         assert!(!sim.state.cancel_composition());
@@ -420,6 +420,121 @@ fn a_cancelled_composition_sends_nothing() {
         // And typing works afterwards.
         assert_eq!(sim.press(&typed("a", "a")), Sent::text("a"));
     }
+}
+
+/// `InputHandler::unmark_text` means different things. AppKit's contract is that the marked
+/// text is accepted as if it had been inserted; `gpui_linux` unmarks when an XIM composition is
+/// reset by a mouse press, where nothing was confirmed; Windows never calls it.
+#[test]
+fn unmarking_commits_on_macos_and_discards_elsewhere() {
+    let mut sim = Sim::new(HostOs::MacOs, TerminalModes::default());
+    let mut out = Vec::new();
+    assert!(sim.state.set_composition("にほ\u{1b}ん", Some(2..2)));
+    assert!(sim.state.unmark_composition(&mut out));
+    assert_eq!(out, "にほん".as_bytes(), "committed, as plain text without control characters");
+    assert_eq!(sim.state.composition(), None);
+    assert!(!sim.state.unmark_composition(&mut out), "nothing marked, nothing to accept");
+    assert_eq!(out, "にほん".as_bytes());
+
+    for host in [HostOs::Linux, HostOs::Windows] {
+        let mut sim = Sim::new(host, TerminalModes::default());
+        let mut out = Vec::new();
+        assert!(sim.state.set_composition("にほん", None));
+        assert!(sim.state.unmark_composition(&mut out));
+        assert_eq!(out, b"", "{host:?}: the preedit string is discarded");
+        assert_eq!(sim.state.composition(), None);
+    }
+}
+
+/// Review finding 2. A composition whose end is never reported must not swallow keys for ever.
+/// The X11 sequence: a dead key (marked text), then a Control chord whose letter completes the
+/// compose sequence. `gpui_linux` rewrites that key to the composed symbol, sends no commit and
+/// no unmark, and delivers no text because Control is held (`x11/client.rs:1166-1171`,
+/// `x11/window.rs:1210`).
+#[test]
+fn a_composition_that_the_platform_never_ends_does_not_swallow_keys() {
+    let mut sim = Sim::new(HostOs::Linux, TerminalModes::default());
+    assert!(sim.state.set_composition("´", None));
+    assert_eq!(sim.press(&named("dead_acute")), Sent::nothing());
+    let composed_chord = with(typed("cacute", "ć"), |m| m.control = true);
+    // The chord itself cannot be recovered: GPUI replaced its key by `cacute`, which is no key.
+    assert_eq!(sim.press(&composed_chord), Sent::nothing());
+    assert_eq!(sim.state.composition(), None, "the stale composition is over");
+    assert_eq!(sim.press(&named("enter")), Sent::key(b"\r"), "Enter is a key again");
+    assert_eq!(sim.press(&named("left")), Sent::key(b"\x1b[D"));
+    assert_eq!(sim.press(&typed("a", "a")), Sent::text("a"));
+}
+
+/// The exit from a composition, per host: Escape, or a chord with a modifier that types nothing
+/// there. The input method sees keys first, so such a key reaching the listeners was declined.
+#[test]
+fn escape_or_a_command_chord_ends_a_composition() {
+    let ctrl_c = with(named("c"), |m| m.control = true);
+    let super_a = with(named("a"), |m| m.platform = true);
+    for host in HOSTS {
+        // A Control chord: the composition is discarded and the chord is sent.
+        let mut sim = Sim::new(host, TerminalModes::default());
+        sim.state.set_composition("にほ", None);
+        assert_eq!(sim.press(&ctrl_c), Sent::key(b"\x03"), "{host:?}");
+        assert_eq!(sim.state.composition(), None, "{host:?}");
+        // The Super / Windows / Command key: the same, even without a legacy encoding.
+        sim.state.set_composition("にほ", None);
+        assert_eq!(sim.press(&super_a), Sent::nothing(), "{host:?}");
+        assert_eq!(sim.state.composition(), None, "{host:?}");
+        // Escape only ends the composition: it is not sent, and its release is silent.
+        let mut sim = Sim::new(host, kitty(15));
+        sim.state.set_composition("にほ", None);
+        assert_eq!(sim.press(&named("escape")), Sent::nothing(), "{host:?}");
+        assert_eq!(sim.release(&named("escape")), b"", "{host:?}");
+        assert_eq!(sim.state.composition(), None, "{host:?}");
+        assert_eq!(sim.press(&named("escape")), Sent::key(b"\x1b[27u"), "{host:?}: the next one");
+        // Keys that belong to composing do not end it.
+        for event in [typed("n", "n"), named("enter"), named("backspace"), named("left")] {
+            sim.state.set_composition("にほ", None);
+            assert_eq!(sim.key_down_only(&event), b"", "{host:?}: {event:?}");
+            assert!(sim.state.composition().is_some(), "{host:?}: {event:?}");
+        }
+        sim.state.cancel_composition();
+    }
+
+    // Alt: a chord on Windows and Linux; on macOS Option types, so it belongs to composing.
+    let alt_x = with(named("x"), |m| m.alt = true);
+    for (host, ends) in [(HostOs::Windows, true), (HostOs::Linux, true), (HostOs::MacOs, false)] {
+        let mut sim = Sim::new(host, TerminalModes::default());
+        sim.state.set_composition("にほ", None);
+        let sent = sim.key_down_only(&alt_x);
+        assert_eq!(sim.state.composition().is_none(), ends, "{host:?}");
+        assert_eq!(sent, if ends { &b"\x1bx"[..] } else { &b""[..] }, "{host:?}");
+    }
+    // Control+Alt on Windows is AltGr, which types: it does not end a composition.
+    let mut sim = Sim::new(HostOs::Windows, TerminalModes::default());
+    sim.state.set_composition("にほ", None);
+    assert_eq!(sim.key_down_only(&alt_gr("q", "@")), b"");
+    assert!(sim.state.composition().is_some());
+}
+
+/// STATUS F-14 for every character-producing modifier: a composing Option on macOS under kitty
+/// report-all-keys without associated text would be reported as its base key, and the program
+/// would type `s` for `ß`.
+#[test]
+fn text_from_a_composing_option_is_delivered_in_every_keyboard_mode() {
+    let composing = InputOptions { option_as_meta: OptionAsMeta::None, ..InputOptions::default() };
+    let option_s = with(typed("s", "ß"), |m| m.alt = true);
+    for flags in 0..=kitty_flags::ALL {
+        let mut sim = Sim::with_options(HostOs::MacOs, kitty(flags), composing);
+        let all_keys = flags & kitty_flags::REPORT_ALL_KEYS != 0;
+        let with_text = flags & kitty_flags::REPORT_TEXT != 0;
+        let expected =
+            if all_keys && with_text { Sent::key(b"\x1b[115;;223u") } else { Sent::text("ß") };
+        assert_eq!(sim.press(&option_s), expected, "kitty flags {flags}");
+    }
+    // Option as Meta is a modifier, not text: always the key path.
+    for flags in [0, 1, 8, 24] {
+        let mut sim = Sim::new(HostOs::MacOs, kitty(flags));
+        let sent = sim.press(&option_s);
+        assert!(!sent.key.is_empty() && sent.text.is_empty(), "kitty flags {flags}: {sent:?}");
+    }
+    assert_eq!(Sim::new(HostOs::MacOs, kitty(8)).press(&option_s), Sent::key(b"\x1b[115;3u"));
 }
 
 #[test]
@@ -754,9 +869,10 @@ fn cell_at_with_fractional_cell_sizes() {
 
 const NO_MODS: gpui::Modifiers =
     gpui::Modifiers { control: false, alt: false, shift: false, platform: false, function: false };
+const SHIFT: gpui::Modifiers = gpui::Modifiers { shift: true, ..NO_MODS };
 
-fn mouse(mode: MouseMode, sgr: bool) -> InputState {
-    state_with(TerminalModes { mouse: mode, mouse_sgr: sgr, ..TerminalModes::default() })
+fn mouse_modes(mode: MouseMode, sgr: bool) -> TerminalModes {
+    TerminalModes { mouse: mode, mouse_sgr: sgr, ..TerminalModes::default() }
 }
 
 /// The middle of cell `(column, row)` of [`grid`].
@@ -764,231 +880,348 @@ fn cell(column: u16, row: u16) -> Point<Pixels> {
     at(105. + 10. * f32::from(column), 60. + 20. * f32::from(row))
 }
 
-/// One mouse event against the state: its disposition and what it sent.
-struct Pointer {
-    state: InputState,
+fn pointer(position: Point<Pixels>, modifiers: gpui::Modifiers, hovered: bool) -> PointerAt {
+    PointerAt { position, modifiers, hovered, grid: grid() }
 }
 
-impl Pointer {
-    fn down(
-        &mut self,
-        button: MouseButton,
-        p: Point<Pixels>,
-        m: &gpui::Modifiers,
-    ) -> (Disposition, String) {
+/// A mouse and the state it talks to. Like a backend, it knows which buttons are physically
+/// down and names the first of them in every move event.
+struct Mouse {
+    state: InputState,
+    down: Vec<MouseButton>,
+}
+
+type Outcome = (Disposition, String);
+
+impl Mouse {
+    fn new(mode: MouseMode, sgr: bool) -> Self {
+        Self { state: state_with(mouse_modes(mode, sgr)), down: Vec::new() }
+    }
+
+    fn press(&mut self, button: MouseButton, at: PointerAt) -> Outcome {
         let mut out = Vec::new();
-        let disposition = self.state.mouse_down(button, p, m, true, &grid(), &mut out);
+        self.down.push(button);
+        let disposition = self.state.mouse_down(button, &at, &mut out);
         (disposition, String::from_utf8_lossy(&out).into_owned())
     }
-    fn up(
-        &mut self,
-        button: MouseButton,
-        p: Point<Pixels>,
-        hovered: bool,
-    ) -> (Disposition, String) {
+
+    fn release(&mut self, button: MouseButton, at: PointerAt) -> Outcome {
         let mut out = Vec::new();
-        let disposition = self.state.mouse_up(button, p, &NO_MODS, hovered, &grid(), &mut out);
+        self.down.retain(|held| *held != button);
+        let disposition = self.state.mouse_up(button, &at, &mut out);
         (disposition, String::from_utf8_lossy(&out).into_owned())
     }
-    fn moved(&mut self, p: Point<Pixels>, hovered: bool) -> (Disposition, String) {
+
+    fn motion(&mut self, at: PointerAt) -> Outcome {
         let mut out = Vec::new();
-        let disposition = self.state.mouse_move(p, &NO_MODS, hovered, &grid(), &mut out);
+        let disposition = self.state.mouse_move(self.down.first().copied(), &at, &mut out);
         (disposition, String::from_utf8_lossy(&out).into_owned())
     }
-    fn wheel(
-        &mut self,
-        delta: ScrollDelta,
-        p: Point<Pixels>,
-        m: &gpui::Modifiers,
-    ) -> (Disposition, String) {
+
+    fn scroll(&mut self, delta: ScrollDelta, at: PointerAt) -> Outcome {
         let mut out = Vec::new();
-        let disposition = self.state.scroll(delta, p, m, true, &grid(), &mut out);
+        let disposition = self.state.scroll(delta, &at, &mut out);
         (disposition, String::from_utf8_lossy(&out).into_owned())
+    }
+
+    // The common cases: over the grid, no modifiers.
+    fn down(&mut self, button: MouseButton, p: Point<Pixels>) -> Outcome {
+        self.press(button, pointer(p, NO_MODS, true))
+    }
+    fn up(&mut self, button: MouseButton, p: Point<Pixels>, hovered: bool) -> Outcome {
+        self.release(button, pointer(p, NO_MODS, hovered))
+    }
+    fn moved(&mut self, p: Point<Pixels>, hovered: bool) -> Outcome {
+        self.motion(pointer(p, NO_MODS, hovered))
+    }
+    fn wheel(&mut self, delta: ScrollDelta, p: Point<Pixels>) -> Outcome {
+        self.scroll(delta, pointer(p, NO_MODS, true))
     }
 }
 
 const HANDLED: Disposition = Disposition::Handled;
 const UNHANDLED: Disposition = Disposition::Unhandled;
 
-fn sent(report: &str) -> (Disposition, String) {
+/// The event was the application's and this report was sent.
+fn sent(report: &str) -> Outcome {
     (HANDLED, report.to_owned())
 }
 
-fn swallowed() -> (Disposition, String) {
+/// The event was the application's, and the mouse mode reports nothing for it.
+fn swallowed() -> Outcome {
     (HANDLED, String::new())
 }
 
-fn left_alone() -> (Disposition, String) {
+/// The event is the owner's: nothing sent, propagation not stopped.
+fn left_alone() -> Outcome {
     (UNHANDLED, String::new())
 }
 
+const LEFT: MouseButton = MouseButton::Left;
+const RIGHT: MouseButton = MouseButton::Right;
+const BACK: MouseButton = MouseButton::Navigate(NavigationDirection::Back);
+
 #[test]
 fn mode_1000_reports_presses_releases_and_the_wheel() {
-    let mut p = Pointer { state: mouse(MouseMode::Normal, true) };
-    assert_eq!(p.down(MouseButton::Left, cell(2, 3), &NO_MODS), sent("\x1b[<0;3;4M"));
-    assert_eq!(p.moved(cell(5, 3), true), swallowed(), "mode 1000 reports no motion");
-    assert_eq!(p.up(MouseButton::Left, cell(5, 3), true), sent("\x1b[<0;6;4m"));
-    assert_eq!(p.down(MouseButton::Middle, cell(0, 0), &NO_MODS), sent("\x1b[<1;1;1M"));
-    assert_eq!(p.up(MouseButton::Middle, cell(0, 0), true), sent("\x1b[<1;1;1m"));
-    assert_eq!(p.down(MouseButton::Right, cell(79, 23), &NO_MODS), sent("\x1b[<2;80;24M"));
-    assert_eq!(p.up(MouseButton::Right, cell(79, 23), true), sent("\x1b[<2;80;24m"));
-    let back = MouseButton::Navigate(NavigationDirection::Back);
-    assert_eq!(p.down(back, cell(1, 1), &NO_MODS), sent("\x1b[<128;2;2M"));
-    assert_eq!(p.up(back, cell(1, 1), true), sent("\x1b[<128;2;2m"));
+    let mut m = Mouse::new(MouseMode::Normal, true);
+    assert_eq!(m.down(LEFT, cell(2, 3)), sent("\x1b[<0;3;4M"));
+    assert_eq!(m.moved(cell(5, 3), true), swallowed(), "mode 1000 reports no motion");
+    assert_eq!(m.up(LEFT, cell(5, 3), true), sent("\x1b[<0;6;4m"));
+    assert_eq!(m.down(MouseButton::Middle, cell(0, 0)), sent("\x1b[<1;1;1M"));
+    assert_eq!(m.up(MouseButton::Middle, cell(0, 0), true), sent("\x1b[<1;1;1m"));
+    assert_eq!(m.down(RIGHT, cell(79, 23)), sent("\x1b[<2;80;24M"));
+    assert_eq!(m.up(RIGHT, cell(79, 23), true), sent("\x1b[<2;80;24m"));
+    assert_eq!(m.down(BACK, cell(1, 1)), sent("\x1b[<128;2;2M"));
+    assert_eq!(m.up(BACK, cell(1, 1), true), sent("\x1b[<128;2;2m"));
 
     let up = ScrollDelta::Lines(point(0., 1.));
     let down = ScrollDelta::Lines(point(0., -1.));
-    assert_eq!(p.wheel(up, cell(2, 3), &NO_MODS), sent("\x1b[<64;3;4M"));
-    assert_eq!(p.wheel(down, cell(2, 3), &NO_MODS), sent("\x1b[<65;3;4M"));
+    assert_eq!(m.wheel(up, cell(2, 3)), sent("\x1b[<64;3;4M"));
+    assert_eq!(m.wheel(down, cell(2, 3)), sent("\x1b[<65;3;4M"));
     // A notch of three lines is three reports (GPUI reports lines, not notches).
     let three = ScrollDelta::Lines(point(0., 3.));
-    assert_eq!(p.wheel(three, cell(0, 0), &NO_MODS), sent(&"\x1b[<64;1;1M".repeat(3)));
+    assert_eq!(m.wheel(three, cell(0, 0)), sent(&"\x1b[<64;1;1M".repeat(3)));
     // A touchpad's pixel deltas add up to lines: 20 px is one row of this grid.
     let half = ScrollDelta::Pixels(point(px(0.), px(-10.)));
-    assert_eq!(p.wheel(half, cell(0, 0), &NO_MODS), swallowed());
-    assert_eq!(p.wheel(half, cell(0, 0), &NO_MODS), sent("\x1b[<65;1;1M"));
+    assert_eq!(m.wheel(half, cell(0, 0)), swallowed());
+    assert_eq!(m.wheel(half, cell(0, 0)), sent("\x1b[<65;1;1M"));
 
     // Modifiers: Alt is 8, Control is 16.
     let ctrl = gpui::Modifiers { control: true, ..NO_MODS };
     let alt = gpui::Modifiers { alt: true, ..NO_MODS };
-    assert_eq!(p.down(MouseButton::Left, cell(0, 0), &ctrl), sent("\x1b[<16;1;1M"));
-    assert_eq!(p.up(MouseButton::Left, cell(0, 0), true), sent("\x1b[<0;1;1m"));
-    assert_eq!(p.wheel(up, cell(0, 0), &alt), sent("\x1b[<72;1;1M"));
+    assert_eq!(m.press(LEFT, pointer(cell(0, 0), ctrl, true)), sent("\x1b[<16;1;1M"));
+    assert_eq!(m.up(LEFT, cell(0, 0), true), sent("\x1b[<0;1;1m"));
+    assert_eq!(m.scroll(up, pointer(cell(0, 0), alt, true)), sent("\x1b[<72;1;1M"));
 }
 
 #[test]
 fn mode_1002_reports_a_drag_once_per_cell() {
-    let mut p = Pointer { state: mouse(MouseMode::ButtonEvent, true) };
-    assert_eq!(p.moved(cell(1, 1), true), swallowed(), "no button, no report in mode 1002");
-    assert_eq!(p.down(MouseButton::Left, cell(2, 3), &NO_MODS), sent("\x1b[<0;3;4M"));
+    let mut m = Mouse::new(MouseMode::ButtonEvent, true);
+    assert_eq!(m.moved(cell(1, 1), true), swallowed(), "no button, no report in mode 1002");
+    assert_eq!(m.down(LEFT, cell(2, 3)), sent("\x1b[<0;3;4M"));
     // Several pixels inside the cell of the press: nothing.
-    assert_eq!(p.moved(at(121., 111.), true), swallowed());
-    assert_eq!(p.moved(at(129., 129.), true), swallowed());
+    assert_eq!(m.moved(at(121., 111.), true), swallowed());
+    assert_eq!(m.moved(at(129., 129.), true), swallowed());
     // The next cell: one report, and none for more pixels inside it.
-    assert_eq!(p.moved(cell(3, 3), true), sent("\x1b[<32;4;4M"));
-    assert_eq!(p.moved(at(131., 111.), true), swallowed());
-    assert_eq!(p.moved(cell(3, 4), true), sent("\x1b[<32;4;5M"));
+    assert_eq!(m.moved(cell(3, 3), true), sent("\x1b[<32;4;4M"));
+    assert_eq!(m.moved(at(131., 111.), true), swallowed());
+    assert_eq!(m.moved(cell(3, 4), true), sent("\x1b[<32;4;5M"));
     // Back to a cell that was reported before is a change again.
-    assert_eq!(p.moved(cell(3, 3), true), sent("\x1b[<32;4;4M"));
-    assert_eq!(p.up(MouseButton::Left, cell(3, 3), true), sent("\x1b[<0;4;4m"));
-    assert_eq!(p.moved(cell(9, 9), true), swallowed(), "the button is up again");
+    assert_eq!(m.moved(cell(3, 3), true), sent("\x1b[<32;4;4M"));
+    assert_eq!(m.up(LEFT, cell(3, 3), true), sent("\x1b[<0;4;4m"));
+    assert_eq!(m.moved(cell(9, 9), true), swallowed(), "the button is up again");
 }
 
 #[test]
 fn mode_1003_reports_motion_without_a_button_once_per_cell() {
-    let mut p = Pointer { state: mouse(MouseMode::AnyEvent, true) };
-    assert_eq!(p.moved(cell(1, 1), true), sent("\x1b[<35;2;2M"));
-    assert_eq!(p.moved(at(111., 71.), true), swallowed());
-    assert_eq!(p.moved(cell(2, 1), true), sent("\x1b[<35;3;2M"));
+    let mut m = Mouse::new(MouseMode::AnyEvent, true);
+    assert_eq!(m.moved(cell(1, 1), true), sent("\x1b[<35;2;2M"));
+    assert_eq!(m.moved(at(111., 71.), true), swallowed());
+    assert_eq!(m.moved(cell(2, 1), true), sent("\x1b[<35;3;2M"));
     // Leaving the grid and coming back to the same cell is a new entry.
-    assert_eq!(p.moved(at(5., 5.), false), left_alone());
-    assert_eq!(p.moved(cell(2, 1), true), sent("\x1b[<35;3;2M"));
+    assert_eq!(m.moved(at(5., 5.), false), left_alone());
+    assert_eq!(m.moved(cell(2, 1), true), sent("\x1b[<35;3;2M"));
     // With a button held the motion carries the button.
-    assert_eq!(p.down(MouseButton::Right, cell(2, 1), &NO_MODS), sent("\x1b[<2;3;2M"));
-    assert_eq!(p.moved(cell(2, 2), true), sent("\x1b[<34;3;3M"));
-    assert_eq!(p.up(MouseButton::Right, cell(2, 2), true), sent("\x1b[<2;3;3m"));
+    assert_eq!(m.down(RIGHT, cell(2, 1)), sent("\x1b[<2;3;2M"));
+    assert_eq!(m.moved(cell(2, 2), true), sent("\x1b[<34;3;3M"));
+    assert_eq!(m.up(RIGHT, cell(2, 2), true), sent("\x1b[<2;3;3m"));
 }
 
 #[test]
 fn a_drag_is_followed_outside_the_grid_and_its_release_is_reported() {
-    let mut p = Pointer { state: mouse(MouseMode::ButtonEvent, true) };
-    assert_eq!(p.down(MouseButton::Left, cell(78, 0), &NO_MODS), sent("\x1b[<0;79;1M"));
+    let mut m = Mouse::new(MouseMode::ButtonEvent, true);
+    assert_eq!(m.down(LEFT, cell(78, 0)), sent("\x1b[<0;79;1M"));
     // Right of the grid, over another element: the nearest cell, once.
-    assert_eq!(p.moved(at(950., 55.), false), sent("\x1b[<32;80;1M"));
-    assert_eq!(p.moved(at(990., 58.), false), swallowed());
+    assert_eq!(m.moved(at(950., 55.), false), sent("\x1b[<32;80;1M"));
+    assert_eq!(m.moved(at(990., 58.), false), swallowed());
     // Above and left of the grid.
-    assert_eq!(p.moved(at(20., 10.), false), sent("\x1b[<32;1;1M"));
-    assert_eq!(p.up(MouseButton::Left, at(20., 10.), false), sent("\x1b[<0;1;1m"));
-    // The capture is over: outside is outside again.
-    assert_eq!(p.moved(at(20., 10.), false), left_alone());
-    assert_eq!(p.up(MouseButton::Left, at(20., 10.), false), left_alone());
+    assert_eq!(m.moved(at(20., 10.), false), sent("\x1b[<32;1;1M"));
+    assert_eq!(m.up(LEFT, at(20., 10.), false), sent("\x1b[<0;1;1m"));
+    // The claim is over: outside is outside again.
+    assert_eq!(m.moved(at(20., 10.), false), left_alone());
+    assert_eq!(m.up(LEFT, at(20., 10.), false), left_alone());
+}
+
+/// Review finding 1b: every claimed button is remembered, not only the last one.
+#[test]
+fn each_of_two_held_buttons_is_released_outside_the_grid() {
+    let mut m = Mouse::new(MouseMode::ButtonEvent, true);
+    assert_eq!(m.down(LEFT, cell(2, 3)), sent("\x1b[<0;3;4M"));
+    assert_eq!(m.down(RIGHT, cell(2, 3)), sent("\x1b[<2;3;4M"));
+    // The drag names the first claimed button.
+    assert_eq!(m.moved(at(950., 55.), false), sent("\x1b[<32;80;1M"));
+    assert_eq!(m.up(LEFT, at(950., 55.), false), sent("\x1b[<0;80;1m"), "left is released");
+    // The right button is still the application's.
+    assert_eq!(m.moved(at(20., 10.), false), sent("\x1b[<34;1;1M"));
+    assert_eq!(m.up(RIGHT, at(20., 10.), false), sent("\x1b[<2;1;1m"), "right is released");
+    assert_eq!(m.moved(at(30., 10.), false), left_alone(), "nothing is claimed any more");
+
+    // The other order, and a side button.
+    assert_eq!(m.down(BACK, cell(0, 0)), sent("\x1b[<128;1;1M"));
+    assert_eq!(m.down(LEFT, cell(0, 0)), sent("\x1b[<0;1;1M"));
+    assert_eq!(m.up(BACK, at(5., 5.), false), sent("\x1b[<128;1;1m"));
+    assert_eq!(m.up(LEFT, at(5., 5.), false), sent("\x1b[<0;1;1m"));
+}
+
+/// Review finding 1a: a press the owner got stays the owner's to the end.
+#[test]
+fn a_press_that_went_to_the_owner_is_never_released_to_the_application() {
+    for mode in [MouseMode::X10, MouseMode::Normal, MouseMode::ButtonEvent, MouseMode::AnyEvent] {
+        // Shift+press starts a selection; Shift goes up; the button goes up over the grid.
+        let mut m = Mouse::new(mode, true);
+        assert!(m.state.reports_mouse(&NO_MODS) && !m.state.reports_mouse(&SHIFT));
+        assert_eq!(m.press(LEFT, pointer(cell(2, 3), SHIFT, true)), left_alone(), "{mode:?}");
+        assert_eq!(m.motion(pointer(cell(4, 3), SHIFT, true)), left_alone(), "{mode:?}");
+        assert_eq!(m.moved(cell(5, 3), true), left_alone(), "{mode:?}: Shift is up, same drag");
+        assert_eq!(m.up(LEFT, cell(5, 3), true), left_alone(), "{mode:?}: the owner's mouse-up");
+        // Afterwards the mouse is the application's again.
+        let expected =
+            if mode == MouseMode::AnyEvent { sent("\x1b[<35;7;4M") } else { swallowed() };
+        assert_eq!(m.moved(cell(6, 3), true), expected, "{mode:?}");
+        // The wheel with Shift is the owner's too.
+        let wheel = ScrollDelta::Lines(point(0., 1.));
+        assert_eq!(m.scroll(wheel, pointer(cell(2, 3), SHIFT, true)), left_alone(), "{mode:?}");
+
+        // Pressed beside the grid (another element), released over it.
+        let mut m = Mouse::new(mode, true);
+        assert_eq!(m.press(LEFT, pointer(at(950., 60.), NO_MODS, false)), left_alone());
+        assert_eq!(m.moved(cell(79, 0), true), left_alone(), "{mode:?}: the owner's drag");
+        assert_eq!(m.up(LEFT, cell(79, 0), true), left_alone(), "{mode:?}");
+    }
+    // The other way round: a press the application got is released to it even if Shift went
+    // down since.
+    let mut m = Mouse::new(MouseMode::Normal, true);
+    assert_eq!(m.down(LEFT, cell(2, 3)), sent("\x1b[<0;3;4M"));
+    assert_eq!(m.release(LEFT, pointer(cell(2, 3), SHIFT, true)), sent("\x1b[<4;3;4m"));
 }
 
 #[test]
-fn shift_leaves_the_mouse_to_the_owner() {
-    let shift = gpui::Modifiers { shift: true, ..NO_MODS };
-    for mode in [MouseMode::X10, MouseMode::Normal, MouseMode::ButtonEvent, MouseMode::AnyEvent] {
-        let mut p = Pointer { state: mouse(mode, true) };
-        assert!(p.state.reports_mouse(&NO_MODS));
-        assert!(!p.state.reports_mouse(&shift));
-        assert_eq!(p.down(MouseButton::Left, cell(2, 3), &shift), left_alone(), "{mode:?}");
-        let mut out = Vec::new();
-        assert_eq!(p.state.mouse_move(cell(4, 3), &shift, true, &grid(), &mut out), UNHANDLED);
-        assert_eq!(
-            p.state.mouse_up(MouseButton::Left, cell(4, 3), &shift, true, &grid(), &mut out),
-            UNHANDLED
-        );
-        let wheel = ScrollDelta::Lines(point(0., 1.));
-        assert_eq!(p.wheel(wheel, cell(2, 3), &shift), left_alone(), "{mode:?}");
-        assert_eq!(out, b"");
-    }
-    // A press that was reported is released to the application even if Shift went down since.
-    let mut p = Pointer { state: mouse(MouseMode::Normal, true) };
-    assert_eq!(p.down(MouseButton::Left, cell(2, 3), &NO_MODS), sent("\x1b[<0;3;4M"));
+fn a_mouse_mode_set_in_the_middle_of_a_drag_leaves_the_drag_to_the_owner() {
+    let mut m = Mouse::new(MouseMode::Off, true);
+    assert_eq!(m.down(LEFT, cell(2, 3)), left_alone(), "no mouse mode: the owner's press");
+    m.state.set_modes(mouse_modes(MouseMode::AnyEvent, true));
+    assert_eq!(m.moved(cell(4, 3), true), left_alone(), "still the owner's drag");
+    assert_eq!(m.up(LEFT, cell(4, 3), true), left_alone(), "no release without a press");
+    // From the next event on the mode applies.
+    assert_eq!(m.moved(cell(5, 3), true), sent("\x1b[<35;6;4M"));
+    assert_eq!(m.down(LEFT, cell(5, 3)), sent("\x1b[<0;6;4M"));
+    assert_eq!(m.up(LEFT, cell(5, 3), true), sent("\x1b[<0;6;4m"));
+}
+
+/// A claimed button stays the application's when the mode changes: the owner never saw the
+/// press, so it gets neither the drag nor the release. What is written follows the new mode.
+#[test]
+fn a_mouse_mode_changed_in_the_middle_of_a_drag_keeps_the_gesture_from_the_owner() {
+    // Turned off: nothing more is written, nothing reaches the owner.
+    let mut m = Mouse::new(MouseMode::ButtonEvent, true);
+    assert_eq!(m.down(LEFT, cell(2, 3)), sent("\x1b[<0;3;4M"));
+    m.state.set_modes(TerminalModes::default());
+    assert_eq!(m.moved(cell(5, 5), true), swallowed());
+    assert_eq!(m.up(LEFT, cell(5, 5), true), swallowed());
+    // The claim ended with the release.
+    assert_eq!(m.down(LEFT, cell(5, 5)), left_alone());
+    assert_eq!(m.up(LEFT, cell(5, 5), true), left_alone());
+
+    // Changed to a mode that reports releases but no motion: the release still arrives.
+    let mut m = Mouse::new(MouseMode::ButtonEvent, true);
+    assert_eq!(m.down(RIGHT, cell(2, 3)), sent("\x1b[<2;3;4M"));
+    m.state.set_modes(mouse_modes(MouseMode::Normal, true));
+    assert_eq!(m.moved(cell(5, 5), true), swallowed());
+    assert_eq!(m.up(RIGHT, cell(5, 5), true), sent("\x1b[<2;6;6m"));
+}
+
+/// The release of a held button will not reach a terminal that lost the focus (the window was
+/// deactivated, the pane was closed): the application is told now, before the focus report.
+#[test]
+fn losing_the_focus_releases_every_claimed_button() {
+    let modes = TerminalModes { focus_events: true, ..mouse_modes(MouseMode::ButtonEvent, true) };
+    let mut m = Mouse { state: state_with(modes), down: Vec::new() };
     let mut out = Vec::new();
+    m.state.focus_changed(true, &mut out);
+    assert_eq!(out, b"\x1b[I");
+    assert_eq!(m.down(LEFT, cell(2, 3)), sent("\x1b[<0;3;4M"));
+    assert_eq!(m.down(RIGHT, cell(2, 3)), sent("\x1b[<2;3;4M"));
+    assert_eq!(m.moved(cell(4, 3), true), sent("\x1b[<32;5;4M"));
+    out.clear();
+    m.state.focus_changed(false, &mut out);
     assert_eq!(
-        p.state.mouse_up(MouseButton::Left, cell(2, 3), &shift, true, &grid(), &mut out),
-        HANDLED
+        String::from_utf8_lossy(&out),
+        "\x1b[<0;5;4m\x1b[<2;5;4m\x1b[O",
+        "both releases at the last reported cell, then the focus report"
     );
-    assert_eq!(out, b"\x1b[<4;3;4m");
+    // If the releases do arrive after all, they are nobody's press.
+    assert_eq!(m.up(LEFT, cell(4, 3), true), left_alone());
+    assert_eq!(m.up(RIGHT, cell(4, 3), true), left_alone());
+}
+
+/// A move event that names no button proves that a claimed left, middle, or right button is
+/// up: its release was lost (released outside the window). It is reported then. Side buttons
+/// are not named in move events on X11, so their claim waits for the real release.
+#[test]
+fn a_release_that_never_arrived_is_reported_with_the_next_move() {
+    let mut m = Mouse::new(MouseMode::AnyEvent, true);
+    assert_eq!(m.down(LEFT, cell(2, 3)), sent("\x1b[<0;3;4M"));
+    m.down.clear(); // the button went up where this window could not see it
+    assert_eq!(m.moved(cell(6, 3), true), sent("\x1b[<0;7;4m\x1b[<35;7;4M"));
+    assert_eq!(m.moved(cell(7, 3), true), sent("\x1b[<35;8;4M"), "plain motion afterwards");
+    // Outside the grid the release is still reported, at the nearest cell.
+    assert_eq!(m.down(RIGHT, cell(0, 0)), sent("\x1b[<2;1;1M"));
+    m.down.clear();
+    assert_eq!(m.moved(at(20., 10.), false), sent("\x1b[<2;1;1m"));
+    assert_eq!(m.moved(at(21., 10.), false), left_alone());
+
+    // A side button: a move without a named button says nothing about it.
+    assert_eq!(m.down(BACK, cell(2, 3)), sent("\x1b[<128;3;4M"));
+    m.down.clear();
+    assert_eq!(m.moved(cell(3, 3), true), sent("\x1b[<160;4;4M"), "still its drag");
+    assert_eq!(m.up(BACK, cell(3, 3), true), sent("\x1b[<128;4;4m"));
 }
 
 #[test]
 fn without_a_mouse_mode_nothing_is_sent_and_nothing_is_claimed() {
-    let mut p = Pointer { state: mouse(MouseMode::Off, true) };
-    assert!(!p.state.reports_mouse(&NO_MODS));
-    assert_eq!(p.down(MouseButton::Left, cell(2, 3), &NO_MODS), left_alone());
-    assert_eq!(p.moved(cell(3, 3), true), left_alone());
-    assert_eq!(p.up(MouseButton::Left, cell(3, 3), true), left_alone());
-    assert_eq!(p.wheel(ScrollDelta::Lines(point(0., 5.)), cell(3, 3), &NO_MODS), left_alone());
+    let mut m = Mouse::new(MouseMode::Off, true);
+    assert!(!m.state.reports_mouse(&NO_MODS));
+    assert_eq!(m.down(LEFT, cell(2, 3)), left_alone());
+    assert_eq!(m.moved(cell(3, 3), true), left_alone());
+    assert_eq!(m.up(LEFT, cell(3, 3), true), left_alone());
+    assert_eq!(m.moved(cell(4, 3), true), left_alone());
+    assert_eq!(m.wheel(ScrollDelta::Lines(point(0., 5.)), cell(3, 3)), left_alone());
 }
 
 #[test]
 fn a_covered_or_missed_grid_gets_no_mouse_events() {
-    let mut state = mouse(MouseMode::AnyEvent, true);
-    let mut out = Vec::new();
+    let mut m = Mouse::new(MouseMode::AnyEvent, true);
     // Not hovered: something is on top of the grid at this position.
-    assert_eq!(
-        state.mouse_down(MouseButton::Left, cell(2, 3), &NO_MODS, false, &grid(), &mut out),
-        UNHANDLED
-    );
-    assert_eq!(state.mouse_move(cell(2, 3), &NO_MODS, false, &grid(), &mut out), UNHANDLED);
+    assert_eq!(m.press(LEFT, pointer(cell(2, 3), NO_MODS, false)), left_alone());
+    assert_eq!(m.up(LEFT, cell(2, 3), false), left_alone());
+    assert_eq!(m.moved(cell(2, 3), false), left_alone());
     let wheel = ScrollDelta::Lines(point(0., 1.));
-    assert_eq!(state.scroll(wheel, cell(2, 3), &NO_MODS, false, &grid(), &mut out), UNHANDLED);
+    assert_eq!(m.scroll(wheel, pointer(cell(2, 3), NO_MODS, false)), left_alone());
     // Hovered, but beside the cells (padding inside the element).
-    assert_eq!(
-        state.mouse_down(MouseButton::Left, at(950., 60.), &NO_MODS, true, &grid(), &mut out),
-        UNHANDLED
-    );
+    assert_eq!(m.down(LEFT, at(950., 60.)), left_alone());
+    assert_eq!(m.up(LEFT, at(950., 60.), true), left_alone());
     // No grid yet.
     let empty = GridGeometry { cols: 0, rows: 0, ..grid() };
-    assert_eq!(
-        state.mouse_down(MouseButton::Left, cell(2, 3), &NO_MODS, true, &empty, &mut out),
-        UNHANDLED
-    );
-    assert_eq!(out, b"");
+    let nowhere = PointerAt { grid: empty, ..pointer(cell(2, 3), NO_MODS, true) };
+    assert_eq!(m.press(LEFT, nowhere), left_alone());
+    assert_eq!(m.release(LEFT, nowhere), left_alone());
+    assert_eq!(m.motion(nowhere), left_alone());
 }
 
 #[test]
 fn x10_and_the_default_coordinate_encoding() {
     // Mode 9: presses only, as three raw bytes after `CSI M`.
-    let mut p = Pointer { state: mouse(MouseMode::X10, false) };
-    assert_eq!(p.down(MouseButton::Left, cell(0, 0), &NO_MODS), sent("\x1b[M !!"));
-    assert_eq!(p.up(MouseButton::Left, cell(0, 0), true), swallowed(), "X10 reports no release");
-    assert_eq!(p.wheel(ScrollDelta::Lines(point(0., 1.)), cell(0, 0), &NO_MODS), swallowed());
+    let mut m = Mouse::new(MouseMode::X10, false);
+    assert_eq!(m.down(LEFT, cell(0, 0)), sent("\x1b[M !!"));
+    assert_eq!(m.up(LEFT, cell(0, 0), true), swallowed(), "X10 reports no release");
+    assert_eq!(m.wheel(ScrollDelta::Lines(point(0., 1.)), cell(0, 0)), swallowed());
+    // A button X10 does not report is claimed all the same: the owner must not get half a click.
+    assert_eq!(m.down(BACK, cell(0, 0)), swallowed());
+    assert_eq!(m.up(BACK, cell(0, 0), true), swallowed());
     // Mode 1000 without SGR: the release does not name the button.
-    let mut p = Pointer { state: mouse(MouseMode::Normal, false) };
-    assert_eq!(p.down(MouseButton::Right, cell(1, 2), &NO_MODS), sent("\x1b[M\"\"#"));
-    assert_eq!(p.up(MouseButton::Right, cell(1, 2), true), sent("\x1b[M#\"#"));
-}
-
-#[test]
-fn turning_the_mouse_mode_off_ends_a_capture() {
-    let mut p = Pointer { state: mouse(MouseMode::ButtonEvent, true) };
-    assert_eq!(p.down(MouseButton::Left, cell(2, 3), &NO_MODS), sent("\x1b[<0;3;4M"));
-    p.state.set_modes(TerminalModes::default());
-    assert_eq!(p.moved(cell(5, 5), true), left_alone());
-    assert_eq!(p.up(MouseButton::Left, cell(5, 5), true), left_alone());
+    let mut m = Mouse::new(MouseMode::Normal, false);
+    assert_eq!(m.down(RIGHT, cell(1, 2)), sent("\x1b[M\"\"#"));
+    assert_eq!(m.up(RIGHT, cell(1, 2), true), sent("\x1b[M#\"#"));
 }
 
 // ---- focus (spec §5.7) -----------------------------------------------------------------------
@@ -1159,12 +1392,13 @@ enum Action {
     Compose(String),
     Commit(String),
     Cancel,
+    Unmark,
     Focus(bool),
     Paste(String, bool),
     Modes(TerminalModes),
     MouseDown(u8, (f32, f32), gpui::Modifiers, bool),
     MouseUp(u8, (f32, f32), gpui::Modifiers, bool),
-    MouseMove((f32, f32), gpui::Modifiers, bool),
+    MouseMove(Option<u8>, (f32, f32), gpui::Modifiers, bool),
     Scroll((f32, f32), bool, (f32, f32), gpui::Modifiers, bool),
 }
 
@@ -1191,6 +1425,7 @@ fn any_action() -> impl Strategy<Value = Action> {
         1 => Just(Action::Compose(String::new())),
         2 => plain_text.prop_map(Action::Commit),
         1 => Just(Action::Cancel),
+        1 => Just(Action::Unmark),
         1 => any::<bool>().prop_map(Action::Focus),
         1 => (plain_text, any::<bool>()).prop_map(|(text, confirmed)| Action::Paste(text, confirmed)),
         1 => any_modes().prop_map(Action::Modes),
@@ -1198,8 +1433,8 @@ fn any_action() -> impl Strategy<Value = Action> {
             .prop_map(|(b, p, m, h)| Action::MouseDown(b, p, m, h)),
         2 => (0_u8..5, position(), any_modifiers(), any::<bool>())
             .prop_map(|(b, p, m, h)| Action::MouseUp(b, p, m, h)),
-        3 => (position(), any_modifiers(), any::<bool>())
-            .prop_map(|(p, m, h)| Action::MouseMove(p, m, h)),
+        3 => (prop::option::of(0_u8..5), position(), any_modifiers(), any::<bool>())
+            .prop_map(|(b, p, m, h)| Action::MouseMove(b, p, m, h)),
         1 => (position(), any::<bool>(), position(), any_modifiers(), any::<bool>())
             .prop_map(|(d, pixels, p, m, h)| Action::Scroll(d, pixels, p, m, h)),
     ]
@@ -1266,8 +1501,10 @@ proptest! {
         }
     }
 
-    /// Arbitrary event sequences: nothing panics, a preedit string is never sent, a paste that
-    /// needs confirmation sends nothing, and mouse reports stay inside the grid.
+    /// Arbitrary event sequences: nothing panics; a preedit string is sent only by a macOS
+    /// unmark; a key is sent during a composition only if it ends it; a paste that needs
+    /// confirmation sends nothing; a mouse release or drag is the application's exactly when
+    /// the press was.
     #[test]
     fn arbitrary_event_sequences_keep_the_invariants(
         host in any_host(),
@@ -1275,15 +1512,21 @@ proptest! {
         actions in prop::collection::vec(any_action(), 0..60),
     ) {
         let mut state = InputState::new(host, options);
-        let geometry = grid();
+        // The buttons whose press the application was given, as the test follows them.
+        let mut claimed = std::collections::BTreeSet::new();
         for action in actions {
             let mut out = Vec::new();
+            let mut preedit_may_be_sent = false;
             match action {
                 Action::Press(event) => {
                     let composing = state.composition().is_some();
                     let disposition = state.key_down(&event, &mut out);
                     prop_assert_eq!(disposition == Disposition::Handled, !out.is_empty());
-                    prop_assert!(!composing || out.is_empty(), "a key was sent while composing");
+                    // Only a key the input method did not take is sent during a composition,
+                    // and it ends the composition.
+                    let declined = host.ends_composition(&event.keystroke);
+                    prop_assert!(!composing || out.is_empty() || declined);
+                    prop_assert!(!(composing && declined) || state.composition().is_none());
                 }
                 Action::Release(keystroke) => {
                     let composing = state.composition().is_some();
@@ -1308,12 +1551,22 @@ proptest! {
                     state.cancel_composition();
                     prop_assert!(state.composition().is_none());
                 }
+                Action::Unmark => {
+                    state.unmark_composition(&mut out);
+                    prop_assert!(state.composition().is_none());
+                    // Only macOS accepts unmarked text as inserted.
+                    prop_assert!(host == HostOs::MacOs || out.is_empty());
+                    preedit_may_be_sent = true;
+                }
                 Action::Focus(focused) => {
                     let was = state.is_focused();
                     let changed = state.focus_changed(focused, &mut out);
                     prop_assert_eq!(changed, was != focused);
                     prop_assert!(changed || out.is_empty(), "a report without a change");
                     prop_assert!(!changed || focused || state.composition().is_none());
+                    if changed && !focused {
+                        claimed.clear();
+                    }
                 }
                 Action::Paste(text, confirmed) => {
                     let outcome = state.paste(&text, confirmed, &mut out);
@@ -1327,20 +1580,34 @@ proptest! {
                 }
                 Action::Modes(modes) => state.set_modes(modes),
                 Action::MouseDown(b, (x, y), modifiers, hovered) => {
-                    let d = state.mouse_down(button(b), at(x, y), &modifiers, hovered, &geometry, &mut out);
+                    let d = state.mouse_down(button(b), &pointer(at(x, y), modifiers, hovered), &mut out);
                     prop_assert!(d == Disposition::Handled || out.is_empty());
                     prop_assert!(!modifiers.shift || out.is_empty(), "Shift bypasses reporting");
+                    if d == Disposition::Handled {
+                        claimed.insert(b);
+                    }
                 }
                 Action::MouseUp(b, (x, y), modifiers, hovered) => {
-                    let d = state.mouse_up(button(b), at(x, y), &modifiers, hovered, &geometry, &mut out);
+                    let d = state.mouse_up(button(b), &pointer(at(x, y), modifiers, hovered), &mut out);
+                    // A release is the application's exactly when the press was.
+                    prop_assert_eq!(d == Disposition::Handled, claimed.remove(&b));
                     prop_assert!(d == Disposition::Handled || out.is_empty());
                 }
-                Action::MouseMove((x, y), modifiers, hovered) => {
-                    let d = state.mouse_move(at(x, y), &modifiers, hovered, &geometry, &mut out);
+                Action::MouseMove(pressed, (x, y), modifiers, hovered) => {
+                    let pointer = pointer(at(x, y), modifiers, hovered);
+                    let pressed = pressed.map(button);
+                    let d = state.mouse_move(pressed, &pointer, &mut out);
                     prop_assert!(d == Disposition::Handled || out.is_empty());
+                    if pressed.is_none() {
+                        // Left, middle, and right cannot be down any more.
+                        claimed.retain(|b| *b > 2);
+                    } else if claimed.is_empty() {
+                        prop_assert!(out.is_empty(), "the owner's drag was reported");
+                        prop_assert_eq!(d, Disposition::Unhandled);
+                    }
                     // The same position again never reports again.
                     let mut again = Vec::new();
-                    state.mouse_move(at(x, y), &modifiers, hovered, &geometry, &mut again);
+                    state.mouse_move(pressed, &pointer, &mut again);
                     prop_assert!(again.is_empty(), "motion inside one cell reported twice");
                 }
                 Action::Scroll((dx, dy), pixels, (x, y), modifiers, hovered) => {
@@ -1349,12 +1616,12 @@ proptest! {
                     } else {
                         ScrollDelta::Lines(point(dx, dy))
                     };
-                    let d = state.scroll(delta, at(x, y), &modifiers, hovered, &geometry, &mut out);
+                    let d = state.scroll(delta, &pointer(at(x, y), modifiers, hovered), &mut out);
                     prop_assert!(d == Disposition::Handled || out.is_empty());
                     prop_assert!(!modifiers.shift || out.is_empty());
                 }
             }
-            prop_assert!(!contains_mark(&out), "a preedit string was sent");
+            prop_assert!(preedit_may_be_sent || !contains_mark(&out), "a preedit string was sent");
             if state.modes().mouse == MouseMode::Off {
                 prop_assert!(!state.reports_mouse(&NO_MODS));
             }

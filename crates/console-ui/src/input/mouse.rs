@@ -132,6 +132,70 @@ pub fn button_from_gpui(button: gpui::MouseButton) -> MouseButton {
     }
 }
 
+/// Where the pointer is for one mouse event, and over what (spec §5.7).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PointerAt {
+    /// The pointer, in window coordinates.
+    pub position: Point<Pixels>,
+    /// The modifiers held.
+    pub modifiers: gpui::Modifiers,
+    /// True when the pointer is over the grid element and nothing covers it there.
+    pub hovered: bool,
+    /// The cell grid.
+    pub grid: GridGeometry,
+}
+
+/// The buttons whose press was given to the application (spec §5.7).
+///
+/// A press and its release belong together: the application gets the drag and the release of
+/// exactly the buttons whose press it got, and the owner gets everything of the others.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ClaimedButtons(u8);
+
+impl ClaimedButtons {
+    /// In report order: with several buttons held, a drag names the first.
+    const ALL: [MouseButton; 5] = [
+        MouseButton::Left,
+        MouseButton::Middle,
+        MouseButton::Right,
+        MouseButton::Back,
+        MouseButton::Forward,
+    ];
+    /// The buttons every GPUI backend names in `MouseMoveEvent::pressed_button`
+    /// (`gpui_linux/src/linux/x11/event.rs:56-66` knows no others).
+    const SEEN_IN_MOVES: [MouseButton; 3] =
+        [MouseButton::Left, MouseButton::Middle, MouseButton::Right];
+
+    fn bit(button: MouseButton) -> u8 {
+        Self::ALL.iter().position(|b| *b == button).map_or(0, |index| 1 << index)
+    }
+
+    pub(crate) fn insert(&mut self, button: MouseButton) {
+        self.0 |= Self::bit(button);
+    }
+
+    /// Removes `button`; true when it was claimed.
+    pub(crate) fn remove(&mut self, button: MouseButton) -> bool {
+        let was = self.0 & Self::bit(button) != 0;
+        self.0 &= !Self::bit(button);
+        was
+    }
+
+    pub(crate) fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// The claimed buttons, in report order.
+    pub(crate) fn iter(self) -> impl Iterator<Item = MouseButton> {
+        Self::ALL.into_iter().filter(move |button| self.0 & Self::bit(*button) != 0)
+    }
+
+    /// The claimed buttons that a move event without a pressed button proves released.
+    pub(crate) fn seen_in_moves(self) -> impl Iterator<Item = MouseButton> {
+        self.iter().filter(|button| Self::SEEN_IN_MOVES.contains(button))
+    }
+}
+
 /// Scroll distance that has not yet added up to a whole line.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct WheelRemainder {
