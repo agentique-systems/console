@@ -19,7 +19,11 @@ use crate::machine::MachineInfo;
 
 /// Version of the result file format. Bumped on an incompatible change; a file with another
 /// version is rejected instead of being misread.
-pub const SCHEMA_VERSION: u32 = 1;
+///
+/// Version 2 (WP M0-12) added the required `batch` and `machine_conditions` keys. The
+/// optional `run_id` key was added later without a new version: a file without it reads as
+/// a result that belongs to no run, which the gate refuses as a current result.
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// Environment variable that overrides [`default_results_dir`].
 pub const RESULTS_DIR_ENV: &str = "CONSOLE_BENCH_OUT";
@@ -68,6 +72,42 @@ impl Statistic {
     }
 }
 
+/// How busy the machine was while a baseline was measured (spec §2.4: baselines are taken "on
+/// fixed reference hardware"). Stated by the person who stores the baseline
+/// (`bench-compare --save-baseline --conditions quiet|shared`) and kept in the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MachineConditions {
+    /// Nothing else of note was running: the numbers can gate.
+    Quiet,
+    /// Other work shared the machine (builds, a desktop session in use): the numbers are
+    /// indicative only, and the gate refuses them unless `--allow-shared-baseline` is given.
+    Shared,
+}
+
+impl MachineConditions {
+    /// The word used on the command line and in result files.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MachineConditions::Quiet => "quiet",
+            MachineConditions::Shared => "shared",
+        }
+    }
+}
+
+impl std::str::FromStr for MachineConditions {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "quiet" => Ok(MachineConditions::Quiet),
+            "shared" => Ok(MachineConditions::Shared),
+            other => Err(format!("{other:?} is not one of: quiet, shared")),
+        }
+    }
+}
+
 /// One measured metric with everything spec §2.4 requires next to the number: unit,
 /// conditions and dataset, hardware, OS, and build profile.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -83,6 +123,10 @@ pub struct BenchResult {
     pub direction: Direction,
     /// The statistic the regression gate compares.
     pub gate: Statistic,
+    /// Operations timed per sample; never zero. Fixed in code for every metric and never
+    /// calibrated at run time: samples of another batch size have a different distribution,
+    /// so two results with different batches are not comparable.
+    pub batch: u64,
     /// The run the gate compares. With repeats this is one of them, chosen by the harness
     /// (the choice is stated in `conditions`).
     pub summary: Summary,
@@ -93,8 +137,84 @@ pub struct BenchResult {
     /// Measurement conditions and dataset: iteration counts, batch size, message size, what
     /// is and is not included, whether the machine was shared.
     pub conditions: BTreeMap<String, String>,
+    /// How busy the machine was. `null` in the result of an ordinary run; always set in a
+    /// stored baseline (see [`MachineConditions`]).
+    pub machine_conditions: Option<MachineConditions>,
+    /// The run that wrote this result: one invocation of a bench target, or several that
+    /// were given the same `--run-id`. Empty in files written before run IDs existed (the
+    /// key is then absent). The gate accepts a set of current results only when all of them
+    /// carry the same, non-empty run ID, so a file left over from an earlier run cannot
+    /// stand in for a benchmark that stopped running.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub run_id: String,
     /// The machine and build that produced the numbers.
     pub machine: MachineInfo,
+}
+
+/// A run ID that no other invocation has: seconds since the Unix epoch and the process ID.
+#[must_use]
+pub fn default_run_id() -> String {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    format!("{seconds}-{}", std::process::id())
+}
+
+/// Whether `run_id` can be given with `--run-id`: 1–64 ASCII letters, digits, `.`, `_`, `-`.
+#[must_use]
+pub fn is_valid_run_id(run_id: &str) -> bool {
+    (1..=64).contains(&run_id.len())
+        && run_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+impl BenchResult {
+    /// Builds the result of a repeated measurement: `summary` is the repeat whose `gate`
+    /// statistic is the median of all repeats ([`median_by`]), and that choice is recorded
+    /// in the conditions (spec §2.4).
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn from_repeats(
+        metric: impl Into<String>,
+        unit: &str,
+        direction: Direction,
+        gate: Statistic,
+        batch: u64,
+        repeats: Vec<Summary>,
+        mut conditions: BTreeMap<String, String>,
+        machine: &MachineInfo,
+    ) -> BenchResult {
+        conditions.insert(
+            "selection".to_owned(),
+            format!("summary = the repeat with the median {gate:?} (upper median if even)"),
+        );
+        BenchResult {
+            schema_version: SCHEMA_VERSION,
+            metric: metric.into(),
+            unit: unit.to_owned(),
+            direction,
+            gate,
+            batch,
+            summary: median_by(&repeats, gate),
+            repeats,
+            conditions,
+            machine_conditions: None,
+            // Stamped when the results are written (`report::write_results`).
+            run_id: String::new(),
+            machine: machine.clone(),
+        }
+    }
+}
+
+/// The summary whose `gate` statistic is the median of all summaries (the upper median for
+/// an even count). An empty slice gives the empty summary.
+///
+/// On a machine that is not idle, one repeat of unchanged code can differ from the next by
+/// more than the 10 % threshold of spec §2.4; the median of three is what the gate compares.
+#[must_use]
+pub fn median_by(summaries: &[Summary], gate: Statistic) -> Summary {
+    let mut sorted: Vec<&Summary> = summaries.iter().collect();
+    sorted.sort_by(|a, b| gate.of(a).total_cmp(&gate.of(b)));
+    sorted.get(sorted.len() / 2).map_or(Summary::EMPTY, |s| **s)
 }
 
 /// The baseline directory name for the running OS: `windows`, `linux`, or `macos`
@@ -182,6 +302,9 @@ pub fn read_result(path: &Path) -> io::Result<BenchResult> {
 pub(crate) mod testing {
     use super::*;
 
+    /// A change applied to a fixture result in a table-driven test.
+    pub(crate) type Change = fn(&mut BenchResult);
+
     /// A machine record with fixed values, so tests do not depend on the host.
     pub(crate) fn machine() -> MachineInfo {
         MachineInfo {
@@ -214,6 +337,7 @@ pub(crate) mod testing {
             unit: "ns/msg".into(),
             direction: Direction::LowerIsBetter,
             gate: Statistic::P95,
+            batch: 1,
             summary: Summary {
                 count: 1000,
                 min: p95 * 0.5,
@@ -225,6 +349,9 @@ pub(crate) mod testing {
             },
             repeats: Vec::new(),
             conditions: BTreeMap::from([("iterations".to_owned(), "1000".to_owned())]),
+            // A stored baseline always states its conditions; only `quiet` ones can gate.
+            machine_conditions: Some(MachineConditions::Quiet),
+            run_id: "run-1".to_owned(),
             machine: machine(),
         }
     }
@@ -288,6 +415,7 @@ mod tests {
             "\n  \"unit\":",
             "\n  \"direction\":",
             "\n  \"gate\":",
+            "\n  \"batch\":",
             "\n  \"summary\":",
             "\n    \"count\":",
             "\n    \"min\":",
@@ -302,6 +430,8 @@ mod tests {
             "\n    \"dataset\":",
             "\n    \"iterations\":",
             "\n    \"rows\":",
+            "\n  \"machine_conditions\":",
+            "\n  \"run_id\":",
             "\n  \"machine\":",
             "\n    \"os\":",
             "\n    \"os_build\":",
@@ -336,6 +466,8 @@ mod tests {
         assert!(json.contains("\n  \"metric\": \"M-03.codec.decode.24rows\",\n"));
         assert!(json.contains("\n  \"direction\": \"lower_is_better\",\n"));
         assert!(json.contains("\n  \"gate\": \"p95\",\n"));
+        assert!(json.contains("\n  \"batch\": 1,\n"));
+        assert!(json.contains("\n  \"machine_conditions\": \"quiet\",\n"));
         assert!(json.contains("\n    \"display_hz\": null,\n"));
     }
 
@@ -381,6 +513,115 @@ mod tests {
         let err = read_result(&path).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("schema_version"), "{err}");
+    }
+
+    #[test]
+    fn a_file_of_the_previous_schema_version_is_rejected_not_misread() {
+        // Version 1 had no `batch` and no `machine_conditions`: such a baseline cannot be
+        // compared and must be stored again, whichever check notices it first.
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_result(dir.path(), &latency_result("M-03.x", 1.0)).unwrap();
+        let current = std::fs::read_to_string(&path).unwrap();
+        assert!(current.contains("\"schema_version\": 2,"), "{current}");
+
+        let relabelled = current.replace("\"schema_version\": 2,", "\"schema_version\": 1,");
+        std::fs::write(&path, relabelled).unwrap();
+        let err = read_result(&path).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("schema_version 1 is not supported"), "{err}");
+
+        let without_batch = current.replace("  \"batch\": 1,\n", "");
+        assert_ne!(without_batch, current);
+        std::fs::write(&path, without_batch).unwrap();
+        let err = read_result(&path).unwrap_err();
+        assert!(err.to_string().contains("missing field `batch`"), "{err}");
+    }
+
+    #[test]
+    fn machine_conditions_are_two_exact_words() {
+        for (word, conditions) in
+            [("quiet", MachineConditions::Quiet), ("shared", MachineConditions::Shared)]
+        {
+            assert_eq!(word.parse::<MachineConditions>(), Ok(conditions));
+            assert_eq!(conditions.as_str(), word);
+            assert_eq!(serde_json::to_string(&conditions).unwrap(), format!("\"{word}\""));
+        }
+        for bad in ["", "Quiet", "SHARED", "busy", "quiet ", "idle"] {
+            let err = bad.parse::<MachineConditions>().unwrap_err();
+            assert!(err.contains("quiet, shared"), "{err}");
+        }
+        // An ordinary run states nothing, and the key is still written.
+        let mut run = latency_result("M-03.x", 1.0);
+        run.machine_conditions = None;
+        assert!(to_json(&run).unwrap().contains("\n  \"machine_conditions\": null,\n"));
+    }
+
+    #[test]
+    fn a_file_without_a_run_id_reads_as_belonging_to_no_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let stamped = latency_result("M-03.x", 1.0);
+        let path = write_result(dir.path(), &stamped).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\n  \"run_id\": \"run-1\",\n"), "{text}");
+
+        // Baselines stored before run IDs existed have no such key and stay readable; an
+        // empty ID is not written, so reading and rewriting them changes nothing.
+        let without = text.replace("  \"run_id\": \"run-1\",\n", "");
+        std::fs::write(&path, &without).unwrap();
+        let old = read_result(&path).unwrap();
+        assert_eq!(old.run_id, "");
+        assert_eq!(to_json(&old).unwrap(), without);
+    }
+
+    #[test]
+    fn run_ids_are_unique_per_process_and_restricted_to_safe_characters() {
+        let id = default_run_id();
+        assert!(is_valid_run_id(&id), "{id}");
+        assert!(id.ends_with(&format!("-{}", std::process::id())), "{id}");
+        for good in ["ci-1234", "2026-11-14_a.b", "x", &"a".repeat(64)] {
+            assert!(is_valid_run_id(good), "{good}");
+        }
+        for bad in ["", "two words", "a/b", "é", &"a".repeat(65)] {
+            assert!(!is_valid_run_id(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn median_selection_picks_the_middle_repeat_by_the_gate() {
+        let s = |p50: f64, p95: f64| Summary {
+            count: 1,
+            min: 0.0,
+            p50,
+            p95,
+            p99: p95,
+            max: p95,
+            mean: p50,
+        };
+        let runs = [s(3.0, 10.0), s(1.0, 30.0), s(2.0, 20.0)];
+        assert_eq!(median_by(&runs, Statistic::P95), runs[2]);
+        assert_eq!(median_by(&runs, Statistic::P50), runs[2]);
+        assert_eq!(median_by(&runs[..2], Statistic::P95), runs[1]);
+        assert_eq!(median_by(&runs[..1], Statistic::P95), runs[0]);
+        assert_eq!(median_by(&[], Statistic::P95), Summary::EMPTY);
+
+        let result = BenchResult::from_repeats(
+            "M-03.x",
+            "ns/msg",
+            Direction::LowerIsBetter,
+            Statistic::P95,
+            8,
+            runs.to_vec(),
+            BTreeMap::new(),
+            &machine(),
+        );
+        assert_eq!(result.summary, runs[2]);
+        assert_eq!(result.repeats, runs);
+        assert_eq!((result.batch, result.schema_version), (8, SCHEMA_VERSION));
+        // A run never states machine conditions; only a stored baseline does. The run ID
+        // is stamped when the results are written.
+        assert_eq!(result.machine_conditions, None);
+        assert_eq!(result.run_id, "");
+        assert!(result.conditions["selection"].contains("median P95"), "{:?}", result.conditions);
     }
 
     #[test]

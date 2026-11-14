@@ -1,9 +1,9 @@
 //! Block documents and segmentation (spec §5.3–§5.5, §12: `console-blocks`).
 //!
 //! Platform-neutral and free of I/O: no `cfg(target_os)` logic (spec §11.1 rule 4, §12).
-//! Nothing here reads a clock. Segmentation and the document parse no escape sequences, own
-//! no VT screen, and store no content bytes; the [`engine`] module is where they meet the
-//! marker scanner, the session's VT screen, and the per-block row stores.
+//! Nothing here reads a clock. Segmentation and the document parse no escape sequences and
+//! own no VT screen; block content is stored only by [`history`]. The [`engine`] module is
+//! where they meet the marker scanner, the session's VT screen, and the per-block row stores.
 //!
 //! # What is here
 //!
@@ -143,6 +143,7 @@ mod sanitize;
 mod segmenter;
 
 pub mod engine;
+pub mod history;
 pub mod rows;
 
 pub use action::{
@@ -153,6 +154,7 @@ pub use document::{AltScreen, BlockEntry, CommandRecord, Document, DocumentError
 pub use engine::{
     EngineConfig, EngineError, EngineEvent, EventKind, MarkerVerifier, SessionEngine,
 };
+pub use history::{BlockHistory, HistoryLimits, HistoryMemory, HistoryOps};
 pub use input::{MarkerKind, SegInput, SegLimits, ShellMarker};
 pub use rows::{RowStore, SimpleRowStore};
 pub use segmenter::Segmenter;

@@ -17,13 +17,15 @@ pub trait RowStore {
     /// `wrapped == true` continues on the next row of the same logical line.
     fn append(&mut self, cols: u16, rows: Vec<Row>);
 
+    /// Ends the content appended so far: a logical line left open by a soft-wrapped last row
+    /// is closed, so a later append starts a new line. The session engine calls it when the
+    /// block closes and whenever the screen whose rows were handed over is discarded (a clear,
+    /// a region change). A store may also use the call to release scratch memory. Appending
+    /// after `seal` stays valid. The default does nothing.
+    fn seal(&mut self) {}
+
     /// Drops everything (ED 3 during a command clears that block's history, spec §5.5 item 4).
     fn clear(&mut self);
-
-    /// Ends an open logical line: rows appended later start a new line even if the last row
-    /// so far was `wrapped`. Called when the block closes or its screen is discarded; a store
-    /// may also compact. Calling it again without an append in between changes nothing.
-    fn seal(&mut self) {}
 
     /// Number of logical lines stored (a soft-wrapped run of rows is one line).
     fn line_count(&self) -> u64;
@@ -42,7 +44,7 @@ pub trait RowStore {
 /// The simplest [`RowStore`]: keeps rows exactly as they were produced.
 ///
 /// It does **not** reflow: `row_count` and `rows` ignore the requested width and answer at the
-/// width the rows were produced at. It exists so the session engine can be built and tested
+/// width the rows were produced at. [`RowStore::seal`] clears the soft-wrap flag of the last row. It exists so the session engine can be built and tested
 /// before the reflowing history lands; it is not used in the product.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SimpleRowStore {
@@ -72,6 +74,13 @@ impl RowStore for SimpleRowStore {
     fn append(&mut self, _cols: u16, rows: Vec<Row>) {
         self.bytes += rows.iter().map(row_bytes).sum::<usize>();
         self.rows.extend(rows);
+    }
+
+    fn seal(&mut self) {
+        // The only state a line can be left open in is a soft-wrapped last row.
+        if let Some(last) = self.rows.last_mut() {
+            last.wrapped = false;
+        }
     }
 
     fn clear(&mut self) {
@@ -146,6 +155,24 @@ mod tests {
         // A line that is still open at the end counts.
         store.append(4, vec![row("ijkl", true)]);
         assert_eq!(store.line_count(), 3);
+    }
+
+    #[test]
+    fn seal_closes_an_open_line_and_later_appends_start_a_new_one() {
+        let mut store = SimpleRowStore::new();
+        store.append(4, vec![row("abcd", true)]);
+        assert_eq!(store.line_count(), 1);
+        store.seal();
+        store.append(4, vec![row("ef", false)]);
+        assert_eq!(store.line_count(), 2, "the sealed line does not continue into `ef`");
+        assert!(!store.as_slice()[0].wrapped);
+        // Sealing twice, or sealing an empty store, changes nothing.
+        store.seal();
+        store.seal();
+        assert_eq!(store.line_count(), 2);
+        let mut empty = SimpleRowStore::new();
+        empty.seal();
+        assert_eq!(empty.row_count(80), 0);
     }
 
     #[test]

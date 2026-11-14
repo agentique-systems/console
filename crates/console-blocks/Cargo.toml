@@ -15,6 +15,12 @@ memchr.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+criterion.workspace = true
 
 [lints]
 workspace = true
+
+# WP M1-12: block history benchmarks (`pwsh scripts/cargo-slot.ps1 bench -p console-blocks`).
+[[bench]]
+name = "history"
+harness = false
