@@ -1,0 +1,387 @@
+//! Rule 6: OS-specific code is contained (spec §11.1 rule 4, §12, ADR-016).
+
+use super::lex::{self, Lexed};
+use super::{Rule, Violation};
+
+/// How much OS-specific configuration a path may contain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Scope {
+    /// Adapter crates and tooling: `cfg` in Rust code and `[target.…]` manifest tables.
+    Full,
+    /// GPUI crates: manifest tables, and Rust `cfg` for GPUI glue only. Hygiene cannot tell
+    /// glue from logic, so Rust uses are listed as warnings for the reviewer.
+    GuiGlue,
+}
+
+/// The only places where OS-specific `cfg` may appear (spec §11.1 rule 4: "OS-specific code
+/// lives only in the adapter crates and in GPUI"). Paths are repository-relative directory
+/// prefixes. `xtask` and `benchmarks` are tooling, not product code. Everything else needs an
+/// ADR and a new entry here.
+pub(crate) const OS_CFG_ALLOW: &[(&str, Scope)] = &[
+    ("crates/console-platform/", Scope::Full),
+    ("crates/console-pty/", Scope::Full),
+    ("crates/console-wsl/", Scope::Full),
+    ("apps/console-wsl-host/", Scope::Full),
+    ("xtask/", Scope::Full),
+    ("benchmarks/", Scope::Full),
+    ("crates/console-ui/", Scope::GuiGlue),
+    ("apps/console/", Scope::GuiGlue),
+];
+
+/// Configuration predicates that select an operating system or platform family.
+pub(crate) const OS_PREDICATES: &[&str] =
+    &["windows", "unix", "target_os", "target_family", "target_vendor", "target_env"];
+
+/// One OS-specific `cfg` use in a Rust source file.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CfgUse {
+    /// 1-based line of the `cfg` token.
+    pub line: usize,
+    /// The use as written, with whitespace collapsed.
+    pub text: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Form {
+    /// `#[cfg(…)]`, `#![cfg(…)]`, `cfg!(…)`.
+    Cfg,
+    /// `#[cfg_attr(predicate, …)]`: only the predicate matters.
+    CfgAttr,
+    /// `cfg_select! { predicate => … }`.
+    CfgSelect,
+}
+
+/// Finds every OS-specific `cfg`, `cfg!`, `cfg_attr`, and `cfg_select!` in Rust source.
+/// Comments and string literals are ignored.
+pub(crate) fn find_os_cfg(src: &str) -> Vec<CfgUse> {
+    let code = Lexed::new(src).code();
+    let bytes = code.as_bytes();
+    let mut uses = Vec::new();
+    for (word, form) in
+        [("cfg", Form::Cfg), ("cfg_attr", Form::CfgAttr), ("cfg_select", Form::CfgSelect)]
+    {
+        for at in lex::find_words(&code, word) {
+            let mut i = lex::skip_ws(bytes, at + word.len());
+            let is_macro = bytes.get(i) == Some(&b'!');
+            if is_macro {
+                i = lex::skip_ws(bytes, i + 1);
+            }
+            let plausible = match form {
+                Form::Cfg => is_macro || !is_call_or_definition(bytes, at),
+                Form::CfgAttr => !is_macro && !is_call_or_definition(bytes, at),
+                Form::CfgSelect => is_macro,
+            };
+            let opens = match bytes.get(i) {
+                Some(b'(') => true,
+                Some(b'{' | b'[') => is_macro,
+                _ => false,
+            };
+            if !plausible || !opens {
+                continue;
+            }
+            let Some(close) = lex::matching_close(bytes, i) else { continue };
+            let inner = &code[i + 1..close];
+            let predicate = if form == Form::CfgAttr { first_argument(inner) } else { inner };
+            if OS_PREDICATES.iter().any(|p| lex::find_words(predicate, p).next().is_some()) {
+                uses.push(CfgUse { line: lex::line_of(src, at), text: squash(&src[at..=close]) });
+            }
+        }
+    }
+    uses.sort_by_key(|u| u.line);
+    uses
+}
+
+/// True when the identifier at `at` is a method call (`x.cfg(…)`), a path segment
+/// (`build::cfg(…)`), or a function definition (`fn cfg(…)`), not an attribute.
+fn is_call_or_definition(bytes: &[u8], at: usize) -> bool {
+    let before = &bytes[..at];
+    let trimmed =
+        before.len() - before.iter().rev().take_while(|c| c.is_ascii_whitespace()).count();
+    let before = &before[..trimmed];
+    match before.last() {
+        Some(b'.' | b':') => true,
+        _ => {
+            before.ends_with(b"fn")
+                && !before[..before.len() - 2].last().copied().is_some_and(lex::is_ident_byte)
+        }
+    }
+}
+
+/// The text before the first comma that is not nested in brackets.
+fn first_argument(inner: &str) -> &str {
+    let mut depth = 0usize;
+    for (i, c) in inner.bytes().enumerate() {
+        match c {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => return &inner[..i],
+            _ => {}
+        }
+    }
+    inner
+}
+
+/// Collapses whitespace and shortens long snippets for one-line reports.
+fn squash(text: &str) -> String {
+    const MAX_CHARS: usize = 100;
+    let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if joined.chars().count() <= MAX_CHARS {
+        joined
+    } else {
+        let mut short: String = joined.chars().take(MAX_CHARS).collect();
+        short.push('…');
+        short
+    }
+}
+
+/// Finds `[target.…]` tables (and `target.… =` dotted keys) in a Cargo manifest. Every such
+/// table is platform-specific, whether it names a `cfg(…)` expression or a target triple.
+/// Returns `(line, header)` pairs.
+pub(crate) fn find_target_tables(manifest: &str) -> Vec<(usize, String)> {
+    manifest
+        .lines()
+        .enumerate()
+        .filter_map(|(n, raw)| {
+            let line = strip_toml_comment(raw).trim();
+            let key = line.trim_start_matches('[').trim_start();
+            key.starts_with("target.").then(|| (n + 1, line.to_string()))
+        })
+        .collect()
+}
+
+/// Removes a trailing `# comment`, honouring quoted strings.
+fn strip_toml_comment(line: &str) -> &str {
+    let mut quote = None;
+    for (i, c) in line.char_indices() {
+        match (quote, c) {
+            (None, '#') => return &line[..i],
+            (None, '"' | '\'') => quote = Some(c),
+            (Some(q), _) if q == c => quote = None,
+            _ => {}
+        }
+    }
+    line
+}
+
+/// The scope that [`OS_CFG_ALLOW`] grants to a repository-relative path, if any.
+pub(crate) fn scope_of(path: &str) -> Option<Scope> {
+    OS_CFG_ALLOW.iter().find(|(prefix, _)| path.starts_with(prefix)).map(|&(_, scope)| scope)
+}
+
+/// Applies rule 6 to one tracked file. Only `.rs` files and `Cargo.toml` manifests are checked.
+pub(crate) fn check(path: &str, src: &str) -> Vec<Violation> {
+    let scope = scope_of(path);
+    let name = path.rsplit('/').next().unwrap_or(path);
+    if name == "Cargo.toml" {
+        if scope.is_some() {
+            return Vec::new();
+        }
+        return find_target_tables(src)
+            .into_iter()
+            .map(|(line, header)| {
+                let detail =
+                    format!("platform-specific manifest table {header} outside the adapter crates");
+                Violation::error(Rule::OsCfg, path, line, detail)
+            })
+            .collect();
+    }
+    if !path.ends_with(".rs") || scope == Some(Scope::Full) {
+        return Vec::new();
+    }
+    find_os_cfg(src)
+        .into_iter()
+        .map(|found| match scope {
+            Some(_) => {
+                let detail = format!("{} (allowed for GPUI glue only, ADR-016)", found.text);
+                Violation::warning(Rule::OsCfg, path, found.line, detail)
+            }
+            None => {
+                let detail = format!("{} outside the adapter crates", found.text);
+                Violation::error(Rule::OsCfg, path, found.line, detail)
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hygiene::Severity;
+
+    fn texts(src: &str) -> Vec<String> {
+        find_os_cfg(src).into_iter().map(|u| u.text).collect()
+    }
+
+    #[test]
+    fn finds_the_attribute_macro_and_cfg_attr_forms() {
+        let src = r#"
+#[cfg(all(unix, feature = "x"))]
+fn a() {}
+fn b() -> bool { cfg!(target_os = "macos") }
+#[cfg_attr(windows, path = "win.rs")]
+mod c;
+#![cfg(windows)]
+#[cfg(not(target_family = "wasm"))]
+fn d() {}
+#[cfg(any(target_vendor = "apple", target_env = "msvc"))]
+fn e() {}
+"#;
+        assert_eq!(
+            find_os_cfg(src),
+            [
+                CfgUse { line: 2, text: r#"cfg(all(unix, feature = "x"))"#.into() },
+                CfgUse { line: 4, text: r#"cfg!(target_os = "macos")"#.into() },
+                CfgUse { line: 5, text: r#"cfg_attr(windows, path = "win.rs")"#.into() },
+                CfgUse { line: 7, text: "cfg(windows)".into() },
+                CfgUse { line: 8, text: r#"cfg(not(target_family = "wasm"))"#.into() },
+                CfgUse {
+                    line: 10,
+                    text: r#"cfg(any(target_vendor = "apple", target_env = "msvc"))"#.into()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn ignores_comments_and_string_literals() {
+        let src = r##"
+// #[cfg(windows)] in a line comment
+/// Doc: use `cfg!(unix)` here.
+/* block #[cfg(target_os = "linux")] /* nested cfg(unix) */ */
+const A: &str = "#[cfg(windows)]";
+const B: &str = r#"cfg!(target_os = "macos") and "quotes""#;
+const C: &[u8] = b"cfg(unix)";
+const Q: char = '"';
+#[cfg(unix)]
+fn real() {}
+"##;
+        assert_eq!(find_os_cfg(src), [CfgUse { line: 9, text: "cfg(unix)".into() }]);
+    }
+
+    #[test]
+    fn spans_lines_and_tolerates_spacing() {
+        let src = "#[cfg(\n    any(\n        windows,\n        test\n    )\n)]\nfn f() {}\n#[ cfg ( unix ) ]\nfn g() {}\n";
+        assert_eq!(
+            find_os_cfg(src),
+            [
+                CfgUse { line: 1, text: "cfg( any( windows, test ) )".into() },
+                CfgUse { line: 8, text: "cfg ( unix )".into() },
+            ]
+        );
+    }
+
+    #[test]
+    fn finds_nested_cfg_and_cfg_select() {
+        let src = r#"
+#[cfg_attr(feature = "x", cfg(windows))]
+fn a() {}
+fn b() { cfg_select! { unix => { one() } _ => { two() } } }
+"#;
+        assert_eq!(
+            texts(src),
+            ["cfg(windows)", "cfg_select! { unix => { one() } _ => { two() } }"]
+        );
+    }
+
+    #[test]
+    fn neutral_configuration_is_not_reported() {
+        let src = r#"
+#[cfg(test)]
+mod tests {}
+#[cfg(feature = "windows")]
+fn a() {}
+#[cfg_attr(test, allow(unused))]
+fn b() {}
+#[cfg_attr(feature = "serde", serde(rename = "unix"))]
+struct S;
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+fn c() -> bool { cfg!(debug_assertions) }
+fn cfg(windows: bool) -> bool { windows }
+fn d(build: Build, unix: bool) { build.cfg(unix); other::cfg(unix); let windows = 1; }
+"#;
+        assert_eq!(texts(src), Vec::<String>::new());
+    }
+
+    #[test]
+    fn manifest_tables_are_found_with_line_numbers() {
+        let manifest = r#"[package]
+name = "x" # [target.'cfg(windows)'.dependencies] in a comment
+description = "[target.x] in a string"
+
+[dependencies]
+target-lexicon = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows = "0.62"
+
+[target."cfg(unix)".dev-dependencies] # trailing comment
+rustix = "1"
+
+[target.x86_64-pc-windows-msvc.dependencies]
+"#;
+        assert_eq!(
+            find_target_tables(manifest),
+            [
+                (8, "[target.'cfg(windows)'.dependencies]".to_string()),
+                (11, "[target.\"cfg(unix)\".dev-dependencies]".to_string()),
+                (14, "[target.x86_64-pc-windows-msvc.dependencies]".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn allow_list_grants_scopes_by_directory() {
+        assert_eq!(scope_of("crates/console-pty/src/lib.rs"), Some(Scope::Full));
+        assert_eq!(scope_of("crates/console-platform/Cargo.toml"), Some(Scope::Full));
+        assert_eq!(scope_of("xtask/src/bootstrap.rs"), Some(Scope::Full));
+        assert_eq!(scope_of("apps/console/src/main.rs"), Some(Scope::GuiGlue));
+        // A sibling whose name merely starts the same is not covered.
+        assert_eq!(scope_of("apps/consoled/src/main.rs"), None);
+        assert_eq!(scope_of("crates/console-pty-extra/src/lib.rs"), None);
+        assert_eq!(scope_of("crates/console-domain/src/lib.rs"), None);
+    }
+
+    #[test]
+    fn cfg_in_a_forbidden_crate_is_an_error() {
+        let found = check("crates/console-domain/src/env.rs", "\n#[cfg(windows)]\nfn f() {}\n");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].severity, Severity::Error);
+        assert_eq!(
+            found[0].to_string(),
+            "crates/console-domain/src/env.rs:2: os-cfg: cfg(windows) outside the adapter crates"
+        );
+    }
+
+    #[test]
+    fn cfg_in_an_adapter_crate_passes() {
+        let src = "#[cfg(windows)]\nmod windows;\n#[cfg(unix)]\nmod unix;\n";
+        assert!(check("crates/console-platform/src/ipc/mod.rs", src).is_empty());
+        assert!(
+            check("crates/console-domain/src/env.rs", "#[cfg(test)]\nmod tests {}\n").is_empty()
+        );
+    }
+
+    #[test]
+    fn cfg_in_a_gui_crate_is_a_warning() {
+        let found =
+            check("crates/console-ui/src/lib.rs", "#[cfg(target_os = \"macos\")]\nfn f() {}\n");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].severity, Severity::Warning);
+    }
+
+    #[test]
+    fn manifest_tables_follow_the_allow_list() {
+        let manifest =
+            "[dependencies]\n\n[target.'cfg(windows)'.dependencies]\nwindows = \"0.62\"\n";
+        assert!(check("crates/console-pty/Cargo.toml", manifest).is_empty());
+        assert!(check("crates/console-ui/Cargo.toml", manifest).is_empty());
+        let found = check("crates/console-store/Cargo.toml", manifest);
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].line, found[0].severity), (3, Severity::Error));
+    }
+
+    #[test]
+    fn other_file_types_are_not_scanned() {
+        assert!(check("docs/notes.md", "#[cfg(windows)]").is_empty());
+    }
+}
