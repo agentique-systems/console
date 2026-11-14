@@ -228,13 +228,13 @@ fn the_demo_shows_the_six_header_states() {
     assert_eq!(
         labels,
         [
-            "cargo build --workspace, running, 12 seconds",
-            "cargo test, succeeded, 12 seconds, in C:\\src\\console",
-            "cargo clippy -- -D warnings, failed, exit code 101, 3 minutes 5 seconds",
-            "sleep 600, interrupted",
-            "command text unknown, exit unknown, 12 seconds",
-            "make -j8 all, succeeded, 12 seconds, in /home/u/app, WSL Ubuntu, unverified, \
-             output collapsed, 12,000 rows",
+            "running, 12 seconds, command: \"cargo build --workspace\"",
+            "succeeded, 12 seconds, directory: \"C:\\src\\console\", command: \"cargo test\"",
+            "failed, exit code 101, 3 minutes 5 seconds, command: \"cargo clippy -- -D warnings\"",
+            "interrupted, command: \"sleep 600\"",
+            "exit unknown, 12 seconds, command text unknown",
+            "succeeded, 12 seconds, WSL Ubuntu, unverified, output collapsed, 12,000 rows, \
+             directory: \"/home/u/app\", command: \"make -j8 all\"",
         ]
     );
 

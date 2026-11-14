@@ -8,9 +8,9 @@
 use console_domain::BlockId;
 use gpui::{Div, Role, Stateful, div, prelude::*};
 
-use super::header::element_id;
+use super::header::{element_id, untrusted_text};
 use super::status::StatusIcon;
-use super::text::{DisplayCommand, Keep, display_command, single_line};
+use super::text::{DisplayCommand, MAX_LABEL_BYTES, bound_bytes, display_command, single_line};
 use super::theme::BlockTheme;
 
 /// Columns of a kind id an error block shows.
@@ -20,6 +20,10 @@ pub const ERROR_KIND_MAX_COLS: usize = 80;
 pub const ERROR_TEXT_MAX_LINES: usize = 20;
 /// Columns of a line of fallback text an error block shows before it cuts the line.
 pub const ERROR_TEXT_MAX_COLS: usize = 200;
+/// Bytes of the fallback text that assistive technology is given. The shown lines are bounded
+/// one by one ([`MAX_LINE_BYTES`](super::MAX_LINE_BYTES)); this bounds their sum, which goes
+/// into the accessibility tree as one value.
+pub const ERROR_SPOKEN_MAX_BYTES: usize = 16 * 1024;
 
 /// What stands in front of the kind id, so that the block is recognisable without colour.
 const ERROR_TITLE: &str = "Unsupported content";
@@ -35,29 +39,35 @@ pub struct ErrorContent {
     /// `Unsupported content, kind console.chart`.
     pub label: String,
     /// The fallback text as assistive technology reads it: the shown lines, and a note for
-    /// the lines that are not shown. `None` when there is no fallback text.
+    /// the lines that are not shown; at most [`ERROR_SPOKEN_MAX_BYTES`]. `None` when there is
+    /// no fallback text.
     pub spoken_text: Option<String>,
 }
 
 /// Decides what the error block for an unknown `kind_id` shows (spec §8.2).
 ///
-/// The kind id is one bounded line and the fallback text is bounded in lines and columns;
-/// hidden characters in either are made visible, as in [`display_command`]. An empty kind id
-/// or fallback text is shown as nothing.
+/// The kind id is one bounded line and the fallback text is bounded in lines, columns and
+/// bytes; hidden characters in either are made visible, as in [`display_command`], and no
+/// more of either is read than is shown. An empty kind id or fallback text is shown as
+/// nothing.
+///
+/// The work is bounded but not free. A caller that renders often computes the content once
+/// per block revision and draws it with [`error_block_from`].
 #[must_use]
 pub fn error_content(kind_id: &str, fallback_text: &str) -> ErrorContent {
-    let kind = single_line(kind_id, ERROR_KIND_MAX_COLS, Keep::Start);
+    let kind = single_line(kind_id, ERROR_KIND_MAX_COLS);
     let (title, label) = if kind.is_empty() {
         (ERROR_TITLE.to_owned(), ERROR_TITLE.to_owned())
     } else {
         (format!("{ERROR_TITLE} · {kind}"), format!("{ERROR_TITLE}, kind {kind}"))
     };
+    let label = bound_bytes(label, MAX_LABEL_BYTES);
 
     let text = display_command(fallback_text, ERROR_TEXT_MAX_LINES, ERROR_TEXT_MAX_COLS);
     let spoken_text = (!text.is_empty()).then(|| {
         let mut lines = text.lines.clone();
         lines.extend(text.hidden_lines_note());
-        lines.join("\n")
+        bound_bytes(lines.join("\n"), ERROR_SPOKEN_MAX_BYTES)
     });
     ErrorContent { title, text, label, spoken_text }
 }
@@ -80,8 +90,19 @@ pub fn error_block(
     kind_id: &str,
     fallback_text: &str,
     theme: &BlockTheme,
-) -> impl IntoElement {
+) -> impl IntoElement + use<> {
     error_element(block, &error_content(kind_id, fallback_text), theme)
+}
+
+/// [`error_block`] for content the caller already has: nothing of the kind id or the fallback
+/// text is read again (spec §7.2: "caches by block revision"). The element owns what it draws
+/// and borrows neither argument.
+pub fn error_block_from(
+    block: BlockId,
+    content: &ErrorContent,
+    theme: &BlockTheme,
+) -> impl IntoElement + use<> {
+    error_element(block, content, theme)
 }
 
 fn error_element(block: BlockId, content: &ErrorContent, theme: &BlockTheme) -> Stateful<Div> {
@@ -90,8 +111,8 @@ fn error_element(block: BlockId, content: &ErrorContent, theme: &BlockTheme) -> 
         .flex()
         .gap_1()
         .text_color(theme.error_text)
-        .child(StatusIcon::Failed.glyph())
-        .child(content.title.clone());
+        .child(div().flex_none().child(StatusIcon::Failed.glyph()))
+        .child(untrusted_text(content.title.clone()).min_w_0());
 
     let element = div()
         .id(element_id(&id))
@@ -104,6 +125,8 @@ fn error_element(block: BlockId, content: &ErrorContent, theme: &BlockTheme) -> 
         .aria_label(content.label.clone())
         .w_full()
         .flex_none()
+        // Nothing an error block draws leaves the block.
+        .overflow_hidden()
         .flex()
         .flex_col()
         .gap_1()
@@ -135,12 +158,13 @@ fn fallback_text_element(
             .debug_selector(move || id)
             .role(Role::Label)
             .aria_value(spoken)
+            .overflow_hidden()
             .flex()
             .flex_col()
             .text_color(theme.text)
             .children(content.text.lines.iter().map(|line| {
                 let text = if line.is_empty() { " " } else { line.as_str() };
-                div().child(text.to_owned())
+                untrusted_text(text.to_owned())
             }))
             .children(
                 content
@@ -178,6 +202,7 @@ mod tests {
                     lines: vec!["parse 12.4".to_owned(), "render 8.1".to_owned()],
                     hidden_lines: 0,
                     clipped: false,
+                    unread_rest: false,
                 },
                 label: "Unsupported content, kind console.chart".to_owned(),
                 spoken_text: Some("parse 12.4\nrender 8.1".to_owned()),
@@ -201,7 +226,7 @@ mod tests {
     #[test]
     fn kind_id_and_fallback_text_are_untrusted_and_bounded() {
         let kind = format!("evil\u{202E}\n{}", "k".repeat(500));
-        let text = format!("{}\n", "t".repeat(1000)).repeat(100);
+        let text = format!("{}\n", "t".repeat(1000)).repeat(50);
         let content = error_content(&kind, &text);
 
         // The kind id is one line: its line feed is marked, not obeyed.
@@ -215,17 +240,89 @@ mod tests {
         assert_eq!(kind_shown.chars().count(), ERROR_KIND_MAX_COLS);
 
         assert_eq!(content.text.lines.len(), ERROR_TEXT_MAX_LINES);
-        assert_eq!(content.text.hidden_lines, 80);
+        assert_eq!(content.text.hidden_lines, 30);
         for line in &content.text.lines {
             assert_eq!(line.chars().count(), ERROR_TEXT_MAX_COLS);
         }
         let spoken = content.spoken_text.expect("fallback text");
-        assert!(spoken.ends_with("\n… 80 more lines"), "the cut is announced");
+        assert!(spoken.ends_with("\n… 30 more lines"), "the cut is announced");
         assert!(spoken.len() < ERROR_TEXT_MAX_LINES * (ERROR_TEXT_MAX_COLS + 4) + 32);
 
         // Hidden characters in the fallback text are made visible as well.
         let content = error_content("console.table", "a\u{200B}b\tc");
         assert_eq!(content.text.lines, ["a⟨U+200B⟩b  c"]);
+    }
+
+    /// Blocker 1 of the review: a megabyte of fallback text (the limit of spec §8.2), in the
+    /// shapes that defeat a bound in columns alone. Every string the block draws or announces
+    /// is bounded in bytes.
+    #[test]
+    fn a_megabyte_of_fallback_text_is_bounded_in_bytes() {
+        use super::super::text::{MAX_CLUSTER_CODE_POINTS, MAX_LINE_BYTES};
+
+        const MEGABYTE: usize = 1 << 20;
+        let zalgo = format!("z{}", "\u{301}".repeat(MEGABYTE / 2));
+        let one_line = "x".repeat(MEGABYTE);
+        let heavy_line = format!("e{}", "\u{301}".repeat(7)).repeat(MEGABYTE / 15);
+        let zalgo_lines = format!("z{}\n", "\u{301}".repeat(5_000)).repeat(105);
+        let short_lines = "row\n".repeat(MEGABYTE / 4);
+        let joiners = "\u{200D}".repeat(MEGABYTE / 3);
+
+        for text in [&zalgo, &one_line, &heavy_line, &zalgo_lines, &short_lines, &joiners] {
+            assert!(text.len() >= MEGABYTE - 16, "{} bytes", text.len());
+            // The kind id is as hostile as the text.
+            let content = error_content(text, text);
+
+            assert!(content.title.len() <= MAX_LINE_BYTES + 32, "title: {}", content.title.len());
+            assert!(content.label.len() <= MAX_LABEL_BYTES, "label: {}", content.label.len());
+            assert!(content.text.lines.len() <= ERROR_TEXT_MAX_LINES);
+            for line in &content.text.lines {
+                assert!(line.len() <= MAX_LINE_BYTES, "line: {} bytes", line.len());
+                let marks = line.chars().filter(|c| *c == '\u{301}').count();
+                let bases = line.chars().filter(|c| matches!(*c, 'z' | 'e')).count();
+                assert!(
+                    marks <= bases * (MAX_CLUSTER_CODE_POINTS - 1),
+                    "{marks} marks on {bases} characters"
+                );
+            }
+            let spoken = content.spoken_text.expect("fallback text");
+            assert!(spoken.len() <= ERROR_SPOKEN_MAX_BYTES, "spoken: {} bytes", spoken.len());
+            assert!(content.text.is_truncated(), "the cut is shown");
+        }
+
+        // The sum of the lines is bounded even when every line is as large as a line may be.
+        let fat = format!("{}\n", format!("e{}", "\u{301}".repeat(7)).repeat(200)).repeat(20);
+        let content = error_content("console.chart", &fat);
+        let shown: usize = content.text.lines.iter().map(String::len).sum();
+        assert!(shown > ERROR_SPOKEN_MAX_BYTES, "the shown lines are {shown} bytes");
+        let spoken = content.spoken_text.expect("fallback text");
+        assert!(spoken.len() <= ERROR_SPOKEN_MAX_BYTES);
+        assert!(spoken.ends_with('…'));
+    }
+
+    #[test]
+    fn an_error_block_clips_what_it_draws() {
+        use gpui::Overflow;
+
+        let content = error_content("console.chart", "z\u{301}\u{301}\u{301}");
+        let id = error_block_id(BlockId::new());
+        let mut block = error_element(BlockId::new(), &content, &BlockTheme::dark());
+        assert_eq!(block.style().overflow.x, Some(Overflow::Hidden));
+        assert_eq!(block.style().overflow.y, Some(Overflow::Hidden));
+        let mut text =
+            fallback_text_element(&id, &content, &BlockTheme::dark()).expect("fallback text");
+        assert_eq!(text.style().overflow.y, Some(Overflow::Hidden));
+    }
+
+    #[test]
+    fn prebuilt_content_gives_the_same_block() {
+        // `error_block` is `error_block_from` with fresh content; both name the same node.
+        let block = BlockId::new();
+        let content = error_content("console.chart", "parse 12.4");
+        let (id, node) = node_of(&error_element(block, &content, &BlockTheme::dark()));
+        assert_eq!(id, element_id(&error_block_id(block)));
+        assert_eq!(node.label(), Some(content.label.as_str()));
+        let _element = error_block_from(block, &content, &BlockTheme::dark());
     }
 
     #[test]

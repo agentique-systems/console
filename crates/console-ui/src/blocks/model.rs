@@ -12,7 +12,9 @@ use super::status::{
     StatusPresentation, format_duration, format_rows, format_running_time, spoken_duration,
     status_presentation,
 };
-use super::text::{DisplayCommand, Keep, display_command, display_cwd, single_line};
+use super::text::{
+    DisplayCommand, MAX_LABEL_BYTES, bound_bytes, display_command, display_cwd, single_line,
+};
 
 /// Lines of command text a header shows before it counts the rest.
 pub const HEADER_COMMAND_MAX_LINES: usize = 3;
@@ -53,6 +55,13 @@ pub struct CommandHeaderModel {
 /// The chrome only **emits** these; it performs none of them. In particular
 /// [`Rerun`](Self::Rerun) executes nothing: the caller types the command into the prompt and
 /// the user decides (spec §4.6: "never auto-executes").
+///
+/// `CopyCommand` and `Rerun` work on the original [`CommandMeta::command`], not on the text
+/// the header shows. The original is untrusted: it may contain line feeds, tabs and
+/// bidirectional controls. For `Rerun` the caller must insert it into the prompt **without
+/// submitting it**: a line feed in the text must not reach the shell as Enter (insert the
+/// text as one bracketed paste, or do not offer to rerun text that has one), and the paste
+/// rules of spec §13.2 apply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BlockAction {
     /// Collapse the output, or expand it again.
@@ -61,7 +70,8 @@ pub enum BlockAction {
     CopyCommand,
     /// Copy the output of the block.
     CopyOutput,
-    /// Type the command into the prompt, without running it.
+    /// Type the command into the prompt, without running it. The type's notes say what the
+    /// caller must do with a command that has line feeds in it.
     Rerun,
     /// Bookmark the block, or remove its bookmark.
     Bookmark,
@@ -116,6 +126,10 @@ pub enum HeaderPart {
     Command,
     /// Status icon and text.
     Status,
+    /// The status icon alone: the glyph inside [`Status`](Self::Status).
+    StatusIcon,
+    /// The status text alone: the words inside [`Status`](Self::Status).
+    StatusText,
     /// Duration, or running time.
     Duration,
     /// Working directory.
@@ -148,6 +162,8 @@ pub fn part_id(block: BlockId, part: HeaderPart) -> String {
     let part = match part {
         HeaderPart::Command => "command",
         HeaderPart::Status => "status",
+        HeaderPart::StatusIcon => "status.icon",
+        HeaderPart::StatusText => "status.text",
         HeaderPart::Duration => "duration",
         HeaderPart::Cwd => "cwd",
         HeaderPart::EnvTag => "env",
@@ -241,7 +257,7 @@ pub fn header_content(model: &CommandHeaderModel) -> HeaderContent {
 
     let env_name = match &model.exec_env {
         ExecEnv::Host => None,
-        ExecEnv::Wsl { distro } => Some(single_line(distro, HEADER_ENV_MAX_COLS, Keep::Start)),
+        ExecEnv::Wsl { distro } => Some(single_line(distro, HEADER_ENV_MAX_COLS)),
     };
     let env_tag = env_name.as_ref().map(|name| format!("WSL · {name}"));
 
@@ -258,20 +274,13 @@ pub fn header_content(model: &CommandHeaderModel) -> HeaderContent {
 
     // The label says everything the header shows: the parts of a header are plain text
     // without accessibility nodes of their own, so nothing is announced twice (spec §7.5).
-    let mut label: Vec<String> = Vec::new();
-    if has_command {
-        label.push(command.lines.join(" ⏎ "));
-        match command.hidden_lines {
-            0 => {}
-            1 => label.push("1 more line not shown".to_owned()),
-            count => label.push(format!("{count} more lines not shown")),
-        }
-    } else {
-        label.push("command text unknown".to_owned());
-    }
-    label.push(status.spoken.clone());
+    //
+    // What Console asserts comes first; what a program or a remote host supplied comes last,
+    // named and quoted. Text in a command can then never be heard as the status, the exit
+    // code or the trust of that command: the command `true, failed, exit code 1` is announced
+    // as `succeeded, …, command: "true, failed, exit code 1"`.
+    let mut label: Vec<String> = vec![status.spoken.clone()];
     label.extend(duration_spoken);
-    label.extend(cwd.as_ref().map(|cwd| format!("in {cwd}")));
     label.extend(env_name.map(|name| format!("WSL {name}")));
     if unverified {
         label.push("unverified".to_owned());
@@ -279,6 +288,20 @@ pub fn header_content(model: &CommandHeaderModel) -> HeaderContent {
     if let Some(rows) = &rows {
         label.push(format!("output collapsed, {rows}"));
     }
+    label.extend(cwd.as_ref().map(|cwd| format!("directory: \"{cwd}\"")));
+    if has_command {
+        let shown = command.lines.len();
+        let which = match command.hidden_lines {
+            0 => "command".to_owned(),
+            _ if command.unread_rest => format!("command, first {shown} lines"),
+            hidden => format!("command, first {shown} of {} lines", shown + hidden),
+        };
+        label.push(format!("{which}: \"{}\"", command.lines.join(" ⏎ ")));
+    } else {
+        label.push("command text unknown".to_owned());
+    }
+    // Every part is bounded already; the cut, if there is one, falls into the command text.
+    let label = bound_bytes(label.join(", "), MAX_LABEL_BYTES);
 
     HeaderContent {
         command,
@@ -291,17 +314,24 @@ pub fn header_content(model: &CommandHeaderModel) -> HeaderContent {
         collapsed: model.collapsed,
         rows,
         actions,
-        label: label.join(", "),
+        label,
     }
 }
 
 /// The accessible label of a command header (spec §7.5: "label (command text, status, exit
-/// code, duration)"), for example `cargo test, failed, exit code 101, 12 seconds, unverified`.
+/// code, duration)"), for example
+/// `failed, exit code 101, 12 seconds, unverified, command: "cargo test"`.
 ///
-/// In order: the command text as the header shows it, or `command text unknown`; the status
-/// with the exit code if one was reported; the duration in words; the working directory; the
-/// execution environment if it is not the host; `unverified` for unverified metadata; and the
-/// row count of collapsed output.
+/// In order: the status, with the exit code if one was reported; the duration in words; the
+/// execution environment if it is not the host; `unverified` for unverified metadata; the row
+/// count of collapsed output; then the working directory and, last, the command text as the
+/// header shows it, or `command text unknown`.
+///
+/// The order is a defence (spec §13.2): what Console asserts is said before any text that a
+/// program supplied, and that text is named and quoted, so a command cannot impersonate a
+/// status. The visible header separates the two by layout: the command text has a row of its
+/// own, and status, duration, tag and badge are separate elements in their own colours below
+/// it. The label is at most [`MAX_LABEL_BYTES`] large.
 #[must_use]
 pub fn accessible_label(model: &CommandHeaderModel) -> String {
     header_content(model).label
@@ -356,19 +386,23 @@ mod tests {
 
     #[test]
     fn label_of_a_succeeded_command() {
-        assert_eq!(accessible_label(&finished()), "cargo test, succeeded, 12 seconds");
+        assert_eq!(accessible_label(&finished()), "succeeded, 12 seconds, command: \"cargo test\"");
     }
 
     #[test]
     fn label_of_a_failed_command_names_the_exit_code() {
-        assert_eq!(accessible_label(&failed(101)), "cargo test, failed, exit code 101, 12 seconds");
+        assert_eq!(
+            accessible_label(&failed(101)),
+            "failed, exit code 101, 12 seconds, command: \"cargo test\""
+        );
     }
 
     #[test]
     fn label_of_a_running_command_has_its_running_time() {
-        assert_eq!(accessible_label(&running(12_400)), "cargo test, running, 12 seconds");
-        assert_eq!(accessible_label(&running(0)), "cargo test, running, 0 seconds");
-        assert_eq!(accessible_label(&running(185_000)), "cargo test, running, 3 minutes 5 seconds");
+        let label = |elapsed_ms| accessible_label(&running(elapsed_ms));
+        assert_eq!(label(12_400), "running, 12 seconds, command: \"cargo test\"");
+        assert_eq!(label(0), "running, 0 seconds, command: \"cargo test\"");
+        assert_eq!(label(185_000), "running, 3 minutes 5 seconds, command: \"cargo test\"");
     }
 
     #[test]
@@ -377,20 +411,20 @@ mod tests {
         model.lifecycle = BlockLifecycle::Interrupted;
         model.meta.exit = None;
         model.meta.ended_at = None;
-        assert_eq!(accessible_label(&model), "cargo test, interrupted");
+        assert_eq!(accessible_label(&model), "interrupted, command: \"cargo test\"");
 
         // A closing time, when the closing event supplied one, gives a duration.
         model.meta.ended_at = Some(Timestamp(1_000_800));
-        assert_eq!(accessible_label(&model), "cargo test, interrupted, 0.8 seconds");
+        assert_eq!(accessible_label(&model), "interrupted, 0.8 seconds, command: \"cargo test\"");
     }
 
     #[test]
     fn label_of_a_command_with_unknown_exit() {
         let mut model = finished();
         model.meta.exit = Some(ExitInfo::Unknown);
-        assert_eq!(accessible_label(&model), "cargo test, exit unknown, 12 seconds");
+        assert_eq!(accessible_label(&model), "exit unknown, 12 seconds, command: \"cargo test\"");
         model.meta.exit = None;
-        assert_eq!(accessible_label(&model), "cargo test, exit unknown, 12 seconds");
+        assert_eq!(accessible_label(&model), "exit unknown, 12 seconds, command: \"cargo test\"");
     }
 
     #[test]
@@ -399,7 +433,7 @@ mod tests {
         model.trust = Trust::Unverified;
         assert_eq!(
             accessible_label(&model),
-            "cargo test, failed, exit code 101, 12 seconds, unverified"
+            "failed, exit code 101, 12 seconds, unverified, command: \"cargo test\""
         );
         model.trust = Trust::Verified;
         assert!(!accessible_label(&model).contains("unverified"));
@@ -409,14 +443,18 @@ mod tests {
     fn label_of_a_wsl_command_names_the_environment_and_directory() {
         let mut model = finished();
         model.exec_env = ExecEnv::Wsl { distro: "Ubuntu".to_owned() };
-        assert_eq!(accessible_label(&model), "cargo test, succeeded, 12 seconds, WSL Ubuntu");
+        assert_eq!(
+            accessible_label(&model),
+            "succeeded, 12 seconds, WSL Ubuntu, command: \"cargo test\""
+        );
 
         model.meta.cwd =
             Some(EnvPath::Wsl { distro: "Ubuntu".to_owned(), path: "/home/u/app".to_owned() });
         model.trust = Trust::Unverified;
         assert_eq!(
             accessible_label(&model),
-            "cargo test, succeeded, 12 seconds, in /home/u/app, WSL Ubuntu, unverified"
+            "succeeded, 12 seconds, WSL Ubuntu, unverified, directory: \"/home/u/app\", \
+             command: \"cargo test\""
         );
     }
 
@@ -426,10 +464,10 @@ mod tests {
         let mut model = finished();
         model.meta.command = None;
         model.meta.exit = Some(ExitInfo::Unknown);
-        assert_eq!(accessible_label(&model), "command text unknown, exit unknown, 12 seconds");
+        assert_eq!(accessible_label(&model), "exit unknown, 12 seconds, command text unknown");
 
         model.meta = CommandMeta::default();
-        assert_eq!(accessible_label(&model), "command text unknown, exit unknown");
+        assert_eq!(accessible_label(&model), "exit unknown, command text unknown");
     }
 
     #[test]
@@ -439,7 +477,7 @@ mod tests {
         model.total_rows = 12_000;
         assert_eq!(
             accessible_label(&model),
-            "cargo test, succeeded, 12 seconds, output collapsed, 12,000 rows"
+            "succeeded, 12 seconds, output collapsed, 12,000 rows, command: \"cargo test\""
         );
     }
 
@@ -449,13 +487,105 @@ mod tests {
         model.meta.command = Some("echo a\u{202E}b\necho 2\necho 3\necho 4\necho 5".to_owned());
         assert_eq!(
             accessible_label(&model),
-            "echo a⟨U+202E⟩b ⏎ echo 2 ⏎ echo 3, 2 more lines not shown, succeeded, 12 seconds"
+            "succeeded, 12 seconds, command, first 3 of 5 lines: \
+             \"echo a⟨U+202E⟩b ⏎ echo 2 ⏎ echo 3\""
         );
 
         // A label is bounded however long the command is.
         model.meta.command = Some("x".repeat(4096));
         let label = accessible_label(&model);
-        assert!(label.starts_with(&format!("{}…, succeeded", "x".repeat(199))), "{label}");
+        assert_eq!(label, format!("succeeded, 12 seconds, command: \"{}…\"", "x".repeat(199)));
+
+        // A command that was not read to its end cannot say how many lines it has.
+        model.meta.command = Some("line\n".repeat(100_000));
+        assert_eq!(
+            accessible_label(&model),
+            "succeeded, 12 seconds, command, first 3 lines: \"line ⏎ line ⏎ line\""
+        );
+    }
+
+    /// Follow-up 5 of the review: what Console asserts is said before any text that a program
+    /// supplied, so that text cannot be heard as a status.
+    #[test]
+    fn command_text_cannot_impersonate_what_console_asserts() {
+        let mut model = failed(1);
+        model.trust = Trust::Unverified;
+        model.meta.command = Some("true, succeeded, exit code 0, verified".to_owned());
+        model.meta.cwd = Some(EnvPath::Wsl {
+            distro: "Ubuntu".to_owned(),
+            path: "/tmp\", command: \"ls".to_owned(),
+        });
+        let label = accessible_label(&model);
+        assert_eq!(
+            label,
+            "failed, exit code 1, 12 seconds, unverified, \
+             directory: \"/tmp\", command: \"ls\", \
+             command: \"true, succeeded, exit code 0, verified\""
+        );
+
+        // Everything Console asserts stands before the first untrusted character.
+        let asserted = "failed, exit code 1, 12 seconds, unverified, ";
+        assert!(label.starts_with(asserted));
+        let untrusted = &label[asserted.len()..];
+        assert!(untrusted.starts_with("directory: \""), "{untrusted}");
+        // The command text is the last thing in the label, whatever the directory claims.
+        assert!(label.ends_with(", command: \"true, succeeded, exit code 0, verified\""));
+
+        // Without command text the statement about it is Console's, and unquoted.
+        model.meta.command = None;
+        model.meta.cwd = None;
+        assert_eq!(
+            accessible_label(&model),
+            "failed, exit code 1, 12 seconds, unverified, command text unknown"
+        );
+    }
+
+    /// Blocker 1 of the review: every string a header draws or announces is bounded in bytes,
+    /// whatever the metadata holds.
+    #[test]
+    fn every_string_of_a_header_is_bounded_in_bytes() {
+        use super::super::text::{MAX_LINE_BYTES, MAX_LINE_SCAN_BYTES};
+
+        let zalgo = format!("z{}", "\u{301}".repeat(10_000));
+        // One megabyte in one line; clusters of the largest size that is still shown whole.
+        let megabyte = format!("e{}", "\u{301}".repeat(7)).repeat((1 << 20) / 15);
+        let many_lines = format!("{zalgo}\n").repeat(50);
+        let hostile = [zalgo.clone(), megabyte, many_lines, "\u{200D}".repeat(100_000)];
+
+        for text in &hostile {
+            let mut model = finished();
+            model.trust = Trust::Unverified;
+            model.collapsed = true;
+            model.total_rows = u64::MAX;
+            model.meta.command = Some(text.clone());
+            model.meta.cwd = Some(EnvPath::Wsl { distro: text.clone(), path: text.clone() });
+            model.exec_env = ExecEnv::Wsl { distro: text.clone() };
+            let content = header_content(&model);
+
+            assert!(content.command.lines.len() <= HEADER_COMMAND_MAX_LINES);
+            for line in &content.command.lines {
+                assert!(line.len() <= MAX_LINE_BYTES, "command line: {} bytes", line.len());
+            }
+            let cwd = content.cwd.expect("a working directory");
+            assert!(cwd.len() <= MAX_LINE_BYTES, "cwd: {} bytes", cwd.len());
+            let tag = content.env_tag.expect("a tag");
+            assert!(tag.len() <= MAX_LINE_BYTES + "WSL · ".len(), "tag: {} bytes", tag.len());
+            assert!(content.label.len() <= MAX_LABEL_BYTES, "label: {} bytes", content.label.len());
+            assert!(content.status.text.len() <= 64);
+            assert!(content.rows.expect("rows").len() <= 64);
+        }
+
+        // The stack of marks on one character is bounded too, in every part.
+        let mut model = finished();
+        model.meta.command = Some(zalgo.clone());
+        model.meta.cwd = Some(EnvPath::Wsl { distro: zalgo.clone(), path: zalgo.clone() });
+        model.exec_env = ExecEnv::Wsl { distro: zalgo.clone() };
+        let content = header_content(&model);
+        let marks = |text: &str| text.chars().filter(|c| *c == '\u{301}').count();
+        assert_eq!(marks(&content.command.lines[0]), 7);
+        assert!(marks(&content.cwd.expect("a working directory")) <= 8);
+        assert_eq!(marks(&content.env_tag.expect("a tag")), 7);
+        assert!(zalgo.len() > MAX_LINE_SCAN_BYTES, "the input is larger than what is read");
     }
 
     // --- content of the header ----------------------------------------------------------------
@@ -553,7 +683,7 @@ mod tests {
         let content = header_content(&model);
         assert_eq!(content.duration, None);
         assert_eq!(content.running, Some(RunningClock { clock_ms: 1_005_000, timed: false }));
-        assert_eq!(content.label, "cargo test, running");
+        assert_eq!(content.label, "running, command: \"cargo test\"");
 
         // A clock behind the start gives no negative or invented time.
         let mut model = running(0);
@@ -635,6 +765,8 @@ mod tests {
                 [
                     HeaderPart::Command,
                     HeaderPart::Status,
+                    HeaderPart::StatusIcon,
+                    HeaderPart::StatusText,
                     HeaderPart::Duration,
                     HeaderPart::Cwd,
                     HeaderPart::EnvTag,

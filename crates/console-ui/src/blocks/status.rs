@@ -285,6 +285,41 @@ mod tests {
         }
     }
 
+    /// The glyph of every status, pinned: a check mark must never come to stand for a failure
+    /// (spec §4.6, §7.5: the icon is one of the signals that are not colour).
+    #[test]
+    fn every_status_has_its_pinned_glyph() {
+        use CommandStatus::{Failed, Interrupted, Running, Succeeded, Unknown};
+
+        assert_eq!(StatusIcon::Running.glyph(), "●");
+        assert_eq!(StatusIcon::Succeeded.glyph(), "✓");
+        assert_eq!(StatusIcon::Failed.glyph(), "✗");
+        assert_eq!(StatusIcon::Interrupted.glyph(), "■");
+        assert_eq!(StatusIcon::Unknown.glyph(), "?");
+        assert_eq!(RUNNING_STEPS, ["◐", "◓", "◑", "◒"]);
+
+        // From the status of a command to the glyph next to its text.
+        let table = [
+            (Running, None, "running", "●"),
+            (Succeeded, Some(ExitInfo::Code(0)), "succeeded", "✓"),
+            (Failed, Some(ExitInfo::Code(101)), "failed · exit 101", "✗"),
+            (Interrupted, None, "interrupted", "■"),
+            (Unknown, Some(ExitInfo::Unknown), "exit unknown", "?"),
+            (Unknown, None, "exit unknown", "?"),
+            // A claim the exit does not support gets the glyph of "exit unknown" too.
+            (Succeeded, Some(ExitInfo::Code(1)), "exit unknown", "?"),
+            (Failed, Some(ExitInfo::Code(0)), "exit unknown", "?"),
+        ];
+        for (status, exit, text, glyph) in table {
+            let presentation = status_presentation(status, exit);
+            assert_eq!(
+                (presentation.text.as_str(), presentation.icon.glyph()),
+                (text, glyph),
+                "{status:?} with {exit:?}"
+            );
+        }
+    }
+
     #[test]
     fn no_status_is_shown_by_colour_alone() {
         for status in STATUSES {

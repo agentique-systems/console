@@ -7,7 +7,8 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use console_domain::BlockId;
 use gpui::{
@@ -46,26 +47,53 @@ pub(crate) type ActionHandler = Rc<dyn Fn(BlockId, BlockAction, &mut Window, &mu
 ///   Enter or Space on an action emits its [`BlockAction`] through `on_action`, as a click
 ///   does. Nothing is performed here; `Rerun` runs nothing.
 /// * **Frames** (spec §2.4 M-07): the header of a closed command asks for no frame. While the
-///   command runs, the header wakes the view that shows it once per second, and only while it
-///   is painted; the view then calls this function again with a new
-///   [`now`](CommandHeaderModel::now). With [`App::reduce_motion`] the running mark stands
-///   still.
+///   command runs, the header wakes the view that shows it once per second of running time,
+///   as long as the header is **in the element tree**; the view then calls this function
+///   again with a new [`now`](CommandHeaderModel::now). With [`App::reduce_motion`] the
+///   running mark stands still.
+///
+///   What is guaranteed is exactly that: a header that is not in the tree wakes nothing. GPUI
+///   paints the children of a scrolling container also when they are clipped away, so a
+///   running header that is merely scrolled out of sight still wakes its view. The block list
+///   must virtualise: build headers only for the blocks in its visible range (spec §5.6).
 ///
 /// The element ids are derived from the block id ([`header_id`], [`action_id`]), so several
 /// headers can be siblings. Font family and base font size are inherited from the container:
 /// the block list sets the terminal font there, which has ligatures off, so that `!=` in a
 /// command is not drawn as one glyph.
-pub fn command_header(
+///
+/// This function runs [`header_content`] on every call. A caller that renders often keeps the
+/// content of a closed block and uses [`command_header_from`].
+///
+/// The element owns what it draws: it borrows neither `model` nor `theme` (`use<F>`).
+pub fn command_header<F>(
     model: &CommandHeaderModel,
     theme: &BlockTheme,
-    on_action: impl Fn(BlockId, BlockAction, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    CommandHeader {
-        block: model.block,
-        content: header_content(model),
-        theme: theme.clone(),
-        on_action: Rc::new(on_action),
-    }
+    on_action: F,
+) -> impl IntoElement + use<F>
+where
+    F: Fn(BlockId, BlockAction, &mut Window, &mut App) + 'static,
+{
+    command_header_from(model.block, Arc::new(header_content(model)), theme, on_action)
+}
+
+/// [`command_header`] for content the caller already has (spec §7.2: "caches by block
+/// revision").
+///
+/// [`header_content`] reads the whole metadata of a block, and its result changes only when
+/// the block does, or once per second while its command runs. The block list computes it when
+/// a block's revision changes, keeps the [`Arc`], and passes it here on every render; nothing
+/// is derived again and no string is copied to hand it over.
+pub fn command_header_from<F>(
+    block: BlockId,
+    content: Arc<HeaderContent>,
+    theme: &BlockTheme,
+    on_action: F,
+) -> impl IntoElement + use<F>
+where
+    F: Fn(BlockId, BlockAction, &mut Window, &mut App) + 'static,
+{
+    CommandHeader { block, content, theme: theme.clone(), on_action: Rc::new(on_action) }
 }
 
 /// The header of a `GenericOutput` block (spec §4.6, §5.4 `NotIntegrated`).
@@ -73,7 +101,7 @@ pub fn command_header(
 /// Without shell integration there is no metadata, and none is invented: the header is a
 /// thin line between two regions of output. It has no text, no status, no action and no
 /// accessibility node; the output region below it is the node.
-pub fn generic_output_header(theme: &BlockTheme) -> impl IntoElement {
+pub fn generic_output_header(theme: &BlockTheme) -> impl IntoElement + use<> {
     generic_output_line(theme)
 }
 
@@ -91,7 +119,7 @@ fn generic_output_line(theme: &BlockTheme) -> Div {
 #[derive(IntoElement)]
 struct CommandHeader {
     block: BlockId,
-    content: HeaderContent,
+    content: Arc<HeaderContent>,
     theme: BlockTheme,
     on_action: ActionHandler,
 }
@@ -105,6 +133,14 @@ impl RenderOnce for CommandHeader {
 /// A [`String`] id as a GPUI element id.
 pub(crate) fn element_id(id: &str) -> ElementId {
     ElementId::Name(SharedString::from(id.to_owned()))
+}
+
+/// The container of one untrusted string (spec §13.2): the text is clipped to the box of its
+/// own line. Combining marks are drawn above and below the line they stand on; without the
+/// clip a stack of them would paint over the neighbours of the element. Every untrusted
+/// string of the chrome is drawn through this function.
+pub(crate) fn untrusted_text(text: impl Into<SharedString>) -> Div {
+    div().overflow_hidden().child(text.into())
 }
 
 /// The header: a focusable group with the command and the actions above the facts.
@@ -148,6 +184,8 @@ fn header_element(
         .tab_index(0)
         .w_full()
         .flex_none()
+        // Nothing a header draws leaves the header.
+        .overflow_hidden()
         .flex()
         .flex_col()
         .gap_1()
@@ -169,13 +207,12 @@ fn command_part(block: BlockId, command: &DisplayCommand, theme: &BlockTheme) ->
     if command.is_empty() {
         return column;
     }
-    let id = part_id(block, HeaderPart::Command);
     column
-        .debug_selector(move || id)
+        .debug_selector(move || part_id(block, HeaderPart::Command))
         .children(command.lines.iter().map(|line| {
             // An empty line of a multi-line command keeps its height.
             let text = if line.is_empty() { " " } else { line.as_str() };
-            div().truncate().child(SharedString::from(text.to_owned()))
+            untrusted_text(text.to_owned()).whitespace_nowrap().text_ellipsis()
         }))
         .children(
             command
@@ -184,10 +221,20 @@ fn command_part(block: BlockId, command: &DisplayCommand, theme: &BlockTheme) ->
         )
 }
 
-/// One fact of the header, findable in headless tests by [`part_id`].
+/// One fact of the header, findable in headless tests by [`part_id`]. The selector is a
+/// string that only debug builds with test support record; it is not built anywhere else.
 fn part(block: BlockId, part: HeaderPart) -> Div {
-    let id = part_id(block, part);
-    div().debug_selector(move || id)
+    div().debug_selector(move || part_id(block, part))
+}
+
+/// The two children of the status part: the glyph and the words (spec §4.6, §7.5: "color,
+/// icon, and text, never color alone"). The colour is added by the element around them.
+fn status_face(content: &HeaderContent, reduce_motion: bool) -> (&'static str, &str) {
+    let glyph = match content.running {
+        Some(clock) => running_glyph(clock.clock_ms, reduce_motion),
+        None => content.status.icon.glyph(),
+    };
+    (glyph, &content.status.text)
 }
 
 /// Status, duration, working directory, environment tag, trust badge and row count.
@@ -197,17 +244,14 @@ fn facts_row(
     theme: &BlockTheme,
     reduce_motion: bool,
 ) -> Div {
-    let glyph = match content.running {
-        Some(clock) => running_glyph(clock.clock_ms, reduce_motion),
-        None => content.status.icon.glyph(),
-    };
+    let (glyph, text) = status_face(content, reduce_motion);
     let status = part(block, HeaderPart::Status)
         .flex_none()
         .flex()
         .gap_1()
         .text_color(theme.status_color(content.status.role))
-        .child(glyph)
-        .child(content.status.text.clone());
+        .child(part(block, HeaderPart::StatusIcon).flex_none().child(glyph))
+        .child(part(block, HeaderPart::StatusText).flex_none().child(text.to_owned()));
 
     let mut row = div().flex().flex_wrap().items_center().gap_2().text_xs().child(status);
     if let Some(duration) = &content.duration {
@@ -222,9 +266,8 @@ fn facts_row(
         row = row.child(
             part(block, HeaderPart::Cwd)
                 .min_w_0()
-                .truncate()
                 .text_color(theme.muted_text)
-                .child(cwd.clone()),
+                .child(untrusted_text(cwd.clone()).whitespace_nowrap().text_ellipsis()),
         );
     }
     if let Some(tag) = &content.env_tag {
@@ -235,7 +278,7 @@ fn facts_row(
                 .rounded_sm()
                 .bg(theme.tag_background)
                 .text_color(theme.tag_text)
-                .child(tag.clone()),
+                .child(untrusted_text(tag.clone())),
         );
     }
     if content.unverified {
@@ -320,26 +363,47 @@ fn action_button(
     }
 }
 
-/// Wakes the view it is painted in once per second (spec §2.4 M-07, brief: "running time
-/// updates at most once per second and only while the block is visible").
+/// Wakes the view it is painted in once per second of running time (spec §2.4 M-07, brief:
+/// "running time updates at most once per second").
 ///
-/// It draws nothing. While it is painted it keeps one timer; when the timer fires, the view
-/// is notified, renders again with a new `now`, and the next paint starts the next timer.
-/// The timer lives in the element state: when the header is no longer painted (the command
-/// ended, or its block left the viewport) GPUI drops the state and with it the timer.
+/// It draws nothing. While it is in the element tree it keeps one timer; when the timer
+/// fires, the view is notified, renders again with a new `now`, and the next paint starts
+/// the next timer.
+///
+/// * **When.** The first wake-up is at the next whole second of the running time
+///   (`first_delay`). Every later one is a whole number of [`TICK`]s after the first: the
+///   wake-ups lie on a fixed grid, one second apart, on the executor's clock. A timer that
+///   fires late is followed by the next grid point, not by "one second later", so lateness
+///   does not add up and no second of the running time is skipped on the way.
+/// * **How often.** At most one wake-up per grid point, so at most one per second, whatever
+///   clock the caller supplies afterwards: `now` is read only for the first delay.
+/// * **How long.** The timer lives in GPUI element state, which GPUI drops when the element
+///   is not painted in a frame. A header that is no longer in the element tree (the command
+///   ended, or the block list no longer builds the block) therefore wakes nothing. GPUI
+///   paints clipped children too, so being scrolled out of sight is not enough; see
+///   [`command_header`].
 struct SecondTicker {
     /// The delay of the first timer: the rest of the current second of the running clock.
-    /// Every later timer is a whole [`TICK`], so the view is never woken more often than once
-    /// per second, whatever clock the caller supplies.
     first_delay: Duration,
 }
 
 /// The timer of a [`SecondTicker`], kept between frames.
 struct TickerState {
+    /// When the timer fires, on the executor's clock: a point of the grid.
+    due: Instant,
     /// True until the timer has fired.
     armed: Rc<Cell<bool>>,
     /// Dropping the task cancels the timer.
     _timer: Task<()>,
+}
+
+/// The first point after `now` of the grid that `due` lies on. A timer that fired on time
+/// (`now == due`) is followed by `due + TICK`; one that fired late by less than a second also;
+/// one that fired later skips the points that are already past.
+fn next_tick(due: Instant, now: Instant) -> Instant {
+    let late = now.saturating_duration_since(due);
+    let ticks = late.as_millis() / TICK.as_millis() + 1;
+    due + TICK.saturating_mul(u32::try_from(ticks).unwrap_or(u32::MAX))
 }
 
 impl IntoElement for SecondTicker {
@@ -399,11 +463,17 @@ impl Element for SecondTicker {
         let Some(id) = id else { return };
         let view = window.current_view();
         let first_delay = self.first_delay;
+        // The executor's clock, not `Instant::now`: tests run on simulated time.
+        let now = cx.background_executor().now();
         window.with_element_state(id, |state: Option<TickerState>, window| {
             let state = match state {
                 Some(state) if state.armed.get() => state,
                 previous => {
-                    let delay = if previous.is_some() { TICK } else { first_delay };
+                    let due = match previous {
+                        Some(previous) => next_tick(previous.due, now),
+                        None => now + first_delay,
+                    };
+                    let delay = due.saturating_duration_since(now);
                     let armed = Rc::new(Cell::new(true));
                     let fired = Rc::clone(&armed);
                     let timer = window.spawn(cx, async move |cx| {
@@ -412,7 +482,7 @@ impl Element for SecondTicker {
                         // The window may be gone by now; then there is nothing to draw.
                         cx.update(|_, cx| cx.notify(view)).ok();
                     });
-                    TickerState { armed, _timer: timer }
+                    TickerState { due, armed, _timer: timer }
                 }
             };
             ((), state)
@@ -475,7 +545,10 @@ mod tests {
         let expected_id = header_id(model.block);
         assert_eq!(id, element_id(&expected_id));
         assert_eq!(node.role(), Role::Group);
-        assert_eq!(node.label(), Some("cargo test, failed, exit code 101, 12 seconds, unverified"));
+        assert_eq!(
+            node.label(),
+            Some("failed, exit code 101, 12 seconds, unverified, command: \"cargo test\"")
+        );
         assert_eq!(node.label(), Some(super::super::accessible_label(&model).as_str()));
         assert_eq!(node.author_id(), Some(expected_id.as_str()), "exposed outside the process");
         assert!(node.supports_action(Action::Focus), "the header is a tab stop");
@@ -564,5 +637,122 @@ mod tests {
         // No running time: only the running mark moves, and not with reduced motion.
         assert_eq!(tick_delay(untimed(5_250), false), Some(Duration::from_millis(750)));
         assert_eq!(tick_delay(untimed(5_250), true), None);
+    }
+
+    /// Follow-up 8 of the review: wake-ups lie on a grid one second apart, so a timer that
+    /// fires late does not push every later wake-up back.
+    #[test]
+    fn the_next_wake_up_is_the_next_point_of_the_grid() {
+        let due = Instant::now();
+        let after = |late_ms| next_tick(due, due + Duration::from_millis(late_ms)) - due;
+
+        assert_eq!(after(0), Duration::from_secs(1), "on time: one second later");
+        assert_eq!(after(2), Duration::from_secs(1), "2 ms late: 998 ms later, not 1000");
+        assert_eq!(after(999), Duration::from_secs(1));
+        // A point that is already past is not caught up on: one wake-up, at the next point.
+        assert_eq!(after(1_000), Duration::from_secs(2));
+        assert_eq!(after(2_500), Duration::from_secs(3));
+        assert_eq!(after(3_600_000), Duration::from_secs(3_601));
+        // The next point is always in the future, and never more than a second away.
+        for late_ms in [0, 1, 500, 999, 1_000, 1_001, 59_999] {
+            let now = due + Duration::from_millis(late_ms);
+            let wait = next_tick(due, now) - now;
+            assert!(wait > Duration::ZERO && wait <= TICK, "{late_ms} ms late: {wait:?}");
+        }
+        // A clock that is behind the due time (it cannot be) still gives a later point.
+        assert_eq!(next_tick(due + TICK, due) - due, Duration::from_secs(2));
+    }
+
+    /// Blocker 2 of the review: the status part holds a glyph **and** words, and which ones.
+    #[test]
+    fn the_status_part_holds_the_glyph_and_the_words_of_the_status() {
+        let face = |change: &dyn Fn(&mut CommandHeaderModel), reduce_motion| {
+            let mut model = model();
+            change(&mut model);
+            let content = header_content(&model);
+            let (glyph, text) = status_face(&content, reduce_motion);
+            (glyph, text.to_owned())
+        };
+        let closed = |lifecycle, exit| {
+            face(
+                &move |model: &mut CommandHeaderModel| {
+                    model.lifecycle = lifecycle;
+                    model.meta.exit = exit;
+                },
+                false,
+            )
+        };
+        let text = |words: &str| words.to_owned();
+
+        assert_eq!(
+            closed(BlockLifecycle::Finished, Some(ExitInfo::Code(0))),
+            ("✓", text("succeeded"))
+        );
+        assert_eq!(
+            closed(BlockLifecycle::Finished, Some(ExitInfo::Code(101))),
+            ("✗", text("failed · exit 101"))
+        );
+        assert_eq!(closed(BlockLifecycle::Interrupted, None), ("■", text("interrupted")));
+        assert_eq!(
+            closed(BlockLifecycle::Finished, Some(ExitInfo::Unknown)),
+            ("?", text("exit unknown"))
+        );
+        assert_eq!(closed(BlockLifecycle::Finished, None), ("?", text("exit unknown")));
+
+        // Running: the model's command started at 1 s; `now` decides the step of the mark.
+        let running_at = |now_ms: u64, reduce_motion| {
+            face(
+                &move |model: &mut CommandHeaderModel| {
+                    model.lifecycle = BlockLifecycle::Active;
+                    model.now = Timestamp(now_ms);
+                },
+                reduce_motion,
+            )
+        };
+        assert_eq!(running_at(1_000, false), ("◐", text("running")));
+        assert_eq!(running_at(2_000, false), ("◓", text("running")));
+        assert_eq!(running_at(3_999, false), ("◑", text("running")));
+        assert_eq!(running_at(4_000, false), ("◒", text("running")));
+        for now_ms in [1_000, 2_000, 3_999, 4_000] {
+            assert_eq!(running_at(now_ms, true), ("●", text("running")), "reduced motion");
+        }
+        // Neither child is ever empty.
+        for (glyph, words) in [running_at(1_000, false), closed(BlockLifecycle::Finished, None)] {
+            assert!(!glyph.is_empty() && !words.is_empty());
+        }
+    }
+
+    /// Blocker 1 of the review: untrusted text cannot paint outside its own box.
+    #[test]
+    fn untrusted_text_is_clipped_to_its_box() {
+        use gpui::Overflow;
+
+        let mut text = untrusted_text("a\u{301}\u{301}\u{301}");
+        assert_eq!(text.style().overflow.x, Some(Overflow::Hidden));
+        assert_eq!(text.style().overflow.y, Some(Overflow::Hidden));
+
+        // And nothing a header draws leaves the header.
+        let model = model();
+        let content = header_content(&model);
+        let mut header =
+            header_element(model.block, &content, &BlockTheme::dark(), false, &no_action());
+        assert_eq!(header.style().overflow.x, Some(Overflow::Hidden));
+        assert_eq!(header.style().overflow.y, Some(Overflow::Hidden));
+    }
+
+    #[test]
+    fn prebuilt_content_is_drawn_as_it_is() {
+        // `command_header` is `command_header_from` with fresh content: one path for both.
+        let model = model();
+        let content = Arc::new(header_content(&model));
+        let _fresh = command_header(&model, &BlockTheme::dark(), |_, _, _, _| {});
+        let _cached = command_header_from(
+            model.block,
+            Arc::clone(&content),
+            &BlockTheme::dark(),
+            |_, _, _, _| {},
+        );
+        // Handing the content over copies no string: the element holds the same allocation.
+        assert_eq!(Arc::strong_count(&content), 2);
     }
 }

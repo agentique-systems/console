@@ -86,12 +86,15 @@ pub fn collapsed_notice_text(hidden_rows: u64) -> String {
 /// [`BlockAction::ToggleCollapse`] for `block` through `on_action`, the same callback the
 /// header takes; the notice expands nothing itself. With no hidden row there is nothing to
 /// say, and the element is empty.
-pub fn collapsed_notice(
+pub fn collapsed_notice<F>(
     block: BlockId,
     hidden_rows: u64,
     theme: &BlockTheme,
-    on_action: impl Fn(BlockId, BlockAction, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
+    on_action: F,
+) -> impl IntoElement + use<F>
+where
+    F: Fn(BlockId, BlockAction, &mut Window, &mut App) + 'static,
+{
     if hidden_rows == 0 {
         return Empty.into_any_element();
     }

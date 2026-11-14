@@ -10,16 +10,18 @@
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use console_domain::{
     BlockId, BlockLifecycle, CommandMeta, EnvPath, ExecEnv, ExitInfo, Timestamp, Trust,
 };
 use console_ui::blocks::{
-    BlockAction, BlockTheme, CommandHeaderModel, GENERIC_OUTPUT_HEADER_ID, HeaderPart,
-    PREVIEW_HEAD_ROWS, PREVIEW_TAIL_ROWS, action_id, collapsed_notice, collapsed_notice_id,
-    collapsed_preview, command_header, error_block, error_block_id, generic_output_header,
-    header_content, header_id, part_id,
+    BlockAction, BlockTheme, CommandHeaderModel, GENERIC_OUTPUT_HEADER_ID, HeaderContent,
+    HeaderPart, PREVIEW_HEAD_ROWS, PREVIEW_TAIL_ROWS, action_id, collapsed_notice,
+    collapsed_notice_id, collapsed_preview, command_header, command_header_from, error_block,
+    error_block_from, error_block_id, error_content, generic_output_header, header_content,
+    header_id, part_id,
 };
 use gpui::{
     App, Bounds, Context, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, Pixels,
@@ -36,6 +38,8 @@ enum Extra {
     None,
     /// An error block for unknown content, instead of the header.
     Error { kind: &'static str, text: &'static str },
+    /// The same error block, drawn from content that was computed before.
+    CachedError { kind: &'static str, text: &'static str },
     /// A generic-output header, instead of the command header.
     GenericOutput,
     /// Only the collapsed-rows notice, for this many hidden rows.
@@ -47,8 +51,15 @@ struct ChromeView {
     model: CommandHeaderModel,
     theme: BlockTheme,
     extra: Extra,
-    /// Whether the command header is in the tree at all (a block scrolled out of view is not).
+    /// Whether the command header is in the element tree at all. A block list that
+    /// virtualises does not build the chrome of a block outside its visible range.
     show_header: bool,
+    /// Whether the header is in the tree but clipped away: inside a container without height
+    /// that hides its overflow, as a block scrolled out of a list that does not virtualise.
+    clip_header: bool,
+    /// Content the caller computed earlier, drawn with `command_header_from` in place of the
+    /// model.
+    cached: Option<Arc<HeaderContent>>,
     /// The wall clock the view reads when it renders, in milliseconds since the epoch.
     clock_ms: Rc<Cell<u64>>,
     /// Every action the chrome emitted.
@@ -67,6 +78,8 @@ impl ChromeView {
             theme: BlockTheme::dark(),
             extra: Extra::None,
             show_header: true,
+            clip_header: false,
+            cached: None,
             actions: Rc::default(),
             apply_toggle: false,
             renders: Vec::new(),
@@ -99,6 +112,10 @@ impl Render for ChromeView {
             Extra::Error { kind, text } => {
                 column.child(error_block(block, kind, text, &self.theme))
             }
+            Extra::CachedError { kind, text } => {
+                let content = error_content(kind, text);
+                column.child(error_block_from(block, &content, &self.theme))
+            }
             Extra::GenericOutput => column.child(generic_output_header(&self.theme)),
             Extra::Notice(hidden_rows) => {
                 column.child(collapsed_notice(block, hidden_rows, &self.theme, on_action))
@@ -116,11 +133,23 @@ impl Render for ChromeView {
                         )
                     })
                     .flatten();
-                column.child(command_header(&self.model, &self.theme, on_action.clone())).children(
-                    preview.map(|preview| {
-                        collapsed_notice(block, preview.hidden_rows(), &self.theme, on_action)
-                    }),
-                )
+                let header = match &self.cached {
+                    Some(content) => {
+                        let content = Arc::clone(content);
+                        command_header_from(block, content, &self.theme, on_action.clone())
+                            .into_any_element()
+                    }
+                    None => command_header(&self.model, &self.theme, on_action.clone())
+                        .into_any_element(),
+                };
+                let header = if self.clip_header {
+                    div().h(px(0.)).flex_none().overflow_hidden().child(header).into_any_element()
+                } else {
+                    header
+                };
+                column.child(header).children(preview.map(|preview| {
+                    collapsed_notice(block, preview.hidden_rows(), &self.theme, on_action)
+                }))
             }
         }
     }
@@ -248,6 +277,25 @@ fn press(cx: &mut VisualTestContext, key: &'static str) {
         prefer_character_input: false,
     });
     cx.simulate_event(KeyUpEvent { keystroke });
+}
+
+/// The elements own what they draw. A view builds its model, content and theme inside
+/// `render`; the elements it returns must not borrow from them. (In edition 2024 a function
+/// that returns `impl IntoElement` borrows from every reference it takes unless it says
+/// otherwise; these functions say `use<…>`.)
+#[test]
+fn elements_borrow_nothing_from_their_arguments() {
+    fn owned(_: impl IntoElement + 'static) {}
+    let on_action = |_: BlockId, _: BlockAction, _: &mut Window, _: &mut App| {};
+    let block = BlockId::new();
+
+    owned(command_header(&finished(), &BlockTheme::dark(), on_action));
+    let content = Arc::new(header_content(&full()));
+    owned(command_header_from(block, content, &BlockTheme::light(), on_action));
+    owned(generic_output_header(&BlockTheme::high_contrast()));
+    owned(collapsed_notice(block, 3, &BlockTheme::dark(), on_action));
+    owned(error_block(block, &String::from("kind"), &String::from("text"), &BlockTheme::dark()));
+    owned(error_block_from(block, &error_content("kind", "text"), &BlockTheme::dark()));
 }
 
 // --- required test 5: what the header shows ---------------------------------------------------
@@ -393,6 +441,104 @@ fn painted_text_is_the_text_of_the_content(cx: &mut TestAppContext) {
     assert_eq!(second.cwd.as_deref(), Some("/srv/app/src"));
     assert!((width(&mut cx, HeaderPart::Duration) - duration_width * 2.).abs() < 0.5);
     assert!((width(&mut cx, HeaderPart::Cwd) - cwd_width * 3.).abs() < 0.5);
+}
+
+/// Blocker 2 of the review (spec §4.6, §7.5: "color, icon, and text, never color alone"): the
+/// status part of the painted header holds two things, a glyph and the words of the status.
+/// Which glyph and which words is pinned next to `status_presentation` and `status_face`; this
+/// test pins that the element draws both, the glyph first, with the lengths they must have.
+#[gpui::test]
+fn the_status_part_paints_a_glyph_and_the_words(cx: &mut TestAppContext) {
+    let mut model = finished();
+    // Forty characters in the font size of the status: a fortieth of their width is the
+    // advance of one character. (Layout rounds the edges of every element to whole pixels,
+    // so a width is exact to within a pixel; forty characters make that error small.)
+    model.meta.cwd = Some(EnvPath::Host(PathBuf::from(format!("/{}", "a".repeat(39)))));
+    let block = model.block;
+    let (window, mut cx) = open(cx, ChromeView::new(model));
+    let advance = f32::from(painted(&mut cx, part_id(block, HeaderPart::Cwd)).size.width) / 40.;
+    assert!(advance > 4., "one character is {advance} px wide");
+
+    let check = |cx: &mut VisualTestContext, words: &str| {
+        let content = window.read_with(cx, |view, _| header_content(&view.model)).unwrap();
+        assert_eq!(content.status.text, words);
+
+        let status = painted(cx, part_id(block, HeaderPart::Status));
+        let icon = painted(cx, part_id(block, HeaderPart::StatusIcon));
+        let text = painted(cx, part_id(block, HeaderPart::StatusText));
+        assert!(inside(icon, status) && inside(text, status), "{words}: {icon:?} {text:?}");
+        assert!(icon.right() <= text.left(), "{words}: the glyph stands before the words");
+        // One glyph, and as many characters as the status has: a character more or less is
+        // a whole advance, far more than the pixel of rounding that is allowed for here.
+        assert!((f32::from(icon.size.width) - advance).abs() <= 1., "{words}: {icon:?}");
+        let expected = advance * words.chars().count() as f32;
+        assert!((f32::from(text.size.width) - expected).abs() <= 1.5, "{words}: {text:?}");
+        // The part is the two of them and the gap between them, and nothing more.
+        let both = f32::from(icon.size.width + text.size.width);
+        let whole = f32::from(status.size.width);
+        assert!(whole > both && whole < both + advance, "{words}: {status:?}");
+    };
+
+    check(&mut cx, "succeeded");
+    change(window, &mut cx, |view| view.model.meta.exit = Some(ExitInfo::Code(101)));
+    check(&mut cx, "failed · exit 101");
+    change(window, &mut cx, |view| view.model.meta.exit = Some(ExitInfo::Unknown));
+    check(&mut cx, "exit unknown");
+    change(window, &mut cx, |view| view.model.lifecycle = BlockLifecycle::Interrupted);
+    check(&mut cx, "interrupted");
+    change(window, &mut cx, |view| {
+        view.model.lifecycle = BlockLifecycle::Active;
+        view.model.meta.ended_at = None;
+    });
+    check(&mut cx, "running");
+    // Reduced motion changes the glyph, not that there is one.
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    cx.run_until_parked();
+    check(&mut cx, "running");
+}
+
+/// Follow-up 4 of the review: content the caller computed earlier is drawn as it is.
+#[gpui::test]
+fn prebuilt_content_is_what_the_header_draws(cx: &mut TestAppContext) {
+    let model = full();
+    let block = model.block;
+    let content = Arc::new(header_content(&model));
+    let mut view = ChromeView::new(model);
+    view.cached = Some(Arc::clone(&content));
+    let (window, mut cx) = open(cx, view);
+
+    // Every part of the content is painted, and the actions work as with fresh content.
+    for part in [
+        HeaderPart::Command,
+        HeaderPart::StatusIcon,
+        HeaderPart::StatusText,
+        HeaderPart::Duration,
+        HeaderPart::Cwd,
+        HeaderPart::EnvTag,
+        HeaderPart::TrustBadge,
+        HeaderPart::Rows,
+    ] {
+        painted(&mut cx, part_id(block, part));
+    }
+    let export = painted(&mut cx, action_id(block, BlockAction::Export));
+    cx.simulate_click(export.center(), Modifiers::none());
+    assert_eq!(actions(window, &cx), [BlockAction::Export]);
+
+    // The header draws the content it was given and derives nothing from the model: the
+    // model changes, the cached content does not, and neither does the header.
+    change(window, &mut cx, |view| {
+        view.model.trust = Trust::Verified;
+        view.model.meta.cwd = None;
+    });
+    painted(&mut cx, part_id(block, HeaderPart::TrustBadge));
+    painted(&mut cx, part_id(block, HeaderPart::Cwd));
+
+    // New content, as a new revision of the block would bring it.
+    change(window, &mut cx, |view| {
+        view.cached = Some(Arc::new(header_content(&view.model)));
+    });
+    assert_eq!(part(&mut cx, block, HeaderPart::TrustBadge), None);
+    assert_eq!(part(&mut cx, block, HeaderPart::Cwd), None);
 }
 
 #[gpui::test]
@@ -654,6 +800,53 @@ fn an_error_block_paints_the_kind_and_the_fallback_text_and_nothing_else(cx: &mu
     change(window, &mut cx, |view| view.extra = Extra::Error { kind: "console.chart", text: "" });
     painted(&mut cx, error_block_id(block));
     assert_eq!(bounds_of(&mut cx, format!("{}.text", error_block_id(block))), None);
+
+    // Content that was computed earlier draws the same block (`error_block_from`).
+    let both = |cx: &mut VisualTestContext| {
+        let block_bounds = painted(cx, error_block_id(block));
+        (block_bounds, painted(cx, format!("{}.text", error_block_id(block))))
+    };
+    change(window, &mut cx, |view| {
+        view.extra = Extra::Error { kind: "console.chart", text: "one\ntwo\nthree" };
+    });
+    let fresh = both(&mut cx);
+    change(window, &mut cx, |view| {
+        view.extra = Extra::CachedError { kind: "console.chart", text: "one\ntwo\nthree" };
+    });
+    assert_eq!(both(&mut cx), fresh);
+}
+
+/// Blocker 1 of the review: a megabyte of fallback text and a hostile kind id reach neither
+/// layout nor the window in full. The block stays small, and nothing is painted outside it.
+#[gpui::test]
+fn a_megabyte_of_hostile_fallback_text_stays_inside_a_small_block(cx: &mut TestAppContext) {
+    let leak = |text: String| -> &'static str { Box::leak(text.into_boxed_str()) };
+    // One base character with half a million combining marks; and 300,000 lines whose
+    // clusters are as large as a cluster may be shown.
+    let zalgo = leak(format!("z{}", "\u{301}".repeat(1 << 19)));
+    let lines = leak(format!("e{}\n", "\u{301}".repeat(7)).repeat(300_000));
+    assert!(zalgo.len() > 1 << 20 && lines.len() > 1 << 20);
+
+    // A block of exactly twenty short lines, to compare with: twenty lines is all a block shows.
+    let model = finished();
+    let block = model.block;
+    let mut view = ChromeView::new(model);
+    view.extra = Extra::Error { kind: "console.chart", text: leak("line\n".repeat(20)) };
+    let (window, mut cx) = open(cx, view);
+    let viewport = cx.update(|window, _| window.viewport_size());
+    let twenty_lines = painted(&mut cx, format!("{}.text", error_block_id(block)));
+
+    for hostile in [zalgo, lines] {
+        // The kind id is as hostile as the text.
+        change(window, &mut cx, |view| view.extra = Extra::Error { kind: hostile, text: hostile });
+        let error = painted(&mut cx, error_block_id(block));
+        let text = painted(&mut cx, format!("{}.text", error_block_id(block)));
+        assert!(inside(text, error));
+        assert_eq!(error.size.width, viewport.width);
+        // Twenty lines and the note for the rest, at most.
+        assert!(text.size.height <= twenty_lines.size.height * 1.1, "{text:?}");
+        assert!(error.size.height <= twenty_lines.size.height * 1.3, "{error:?}");
+    }
 }
 
 #[gpui::test]
@@ -794,8 +987,10 @@ fn a_clock_that_stands_still_cannot_make_the_header_spin(cx: &mut TestAppContext
     assert_eq!(renders(window, &cx).len(), 1 + 5);
 }
 
+/// What is guaranteed: a header that is not in the element tree wakes nothing. Being out of
+/// sight is not enough; see `a_header_that_is_only_clipped_still_wakes_its_view`.
 #[gpui::test]
-fn the_clock_stops_when_the_block_ends_or_leaves_the_view(cx: &mut TestAppContext) {
+fn the_clock_stops_when_the_block_ends_or_leaves_the_element_tree(cx: &mut TestAppContext) {
     let (window, mut cx) = open(cx, ChromeView::new(running(0)));
     pass_time(window, &mut cx, 3_000);
     assert_eq!(renders(window, &cx).len(), 1 + 3);
@@ -810,7 +1005,8 @@ fn the_clock_stops_when_the_block_ends_or_leaves_the_view(cx: &mut TestAppContex
     assert_eq!(pass_time(window, &mut cx, 5_000), 0);
     assert_eq!(renders(window, &cx).len(), 1 + 3 + 1);
 
-    // A running block whose header is not in the tree (scrolled out of view) costs nothing.
+    // A running block whose header the view no longer builds (a block list that virtualises
+    // builds chrome only for its visible range) costs nothing.
     let (window, mut cx) = open(&mut cx, ChromeView::new(running(0)));
     pass_time(window, &mut cx, 2_000);
     assert_eq!(renders(window, &cx).len(), 1 + 2);
@@ -819,10 +1015,57 @@ fn the_clock_stops_when_the_block_ends_or_leaves_the_view(cx: &mut TestAppContex
     assert_eq!(pass_time(window, &mut cx, 5_000), 0);
     assert_eq!(renders(window, &cx).len(), before);
 
-    // Back in view: the clock runs again.
+    // Built again: the clock runs again.
     change(window, &mut cx, |view| view.show_header = true);
     pass_time(window, &mut cx, 3_000);
     assert_eq!(renders(window, &cx).len(), before + 1 + 3);
+}
+
+/// The limit of the guarantee, pinned so that nobody relies on more: GPUI paints the children
+/// of a container also when they are clipped away, so a running header that is in the tree
+/// but out of sight still wakes its view once per second. The block list must not keep such
+/// headers in the tree.
+#[gpui::test]
+fn a_header_that_is_only_clipped_still_wakes_its_view(cx: &mut TestAppContext) {
+    let model = running(0);
+    let block = model.block;
+    let mut view = ChromeView::new(model);
+    view.clip_header = true;
+    let (window, mut cx) = open(cx, view);
+
+    // The header is in the tree, inside a container without height that hides its overflow.
+    let header = bounds_of(&mut cx, header_id(block)).expect("the header is in the tree");
+    assert!(header.size.height > px(0.), "the header itself has its height; it is clipped");
+    assert_eq!(pass_time(window, &mut cx, 5_000), 0);
+    assert_eq!(renders(window, &cx).len(), 1 + 5, "one wake-up per second, although unseen");
+}
+
+/// Follow-up 8 of the review: wake-ups are on a grid of whole seconds of running time. A timer
+/// that fires late is followed by the next point of the grid, not by "a second later", so the
+/// lateness does not add up and no second of the running time is skipped.
+#[gpui::test]
+fn late_timers_do_not_make_the_running_time_skip_a_second(cx: &mut TestAppContext) {
+    // The window opens 250 ms into the command: the grid is at 750 ms, 1750 ms, … from now.
+    let (window, mut cx) = open(cx, ChromeView::new(running(250)));
+    let clock = window.read_with(&cx, |view, _| Rc::clone(&view.clock_ms)).unwrap();
+
+    // Time passes in steps of 300 ms, so every timer fires up to 250 ms late.
+    for _ in 0..40 {
+        clock.set(clock.get() + 300);
+        cx.executor().advance_clock(Duration::from_millis(300));
+        cx.run_until_parked();
+        assert_eq!(deliver_next_frame(&mut cx), 0);
+    }
+
+    let drawn = renders(window, &cx);
+    let seconds: Vec<u64> = drawn.iter().map(|now| (now - STARTED_MS) / 1000).collect();
+    // Twelve seconds passed: every second from 0 to 12 was shown, in order, once.
+    assert_eq!(seconds, (0..=12).collect::<Vec<u64>>(), "renders at {drawn:?}");
+    // Each wake-up came with the first step after its point of the grid.
+    for (second, now) in seconds.iter().zip(&drawn).skip(1) {
+        let late = (now - STARTED_MS) - second * 1000;
+        assert!(late < 300, "second {second} was shown {late} ms late");
+    }
 }
 
 #[gpui::test]

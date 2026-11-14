@@ -151,7 +151,7 @@ impl BlockTheme {
     /// Every pair of text colour and background the chrome draws: `(what, text, background)`.
     /// The elements of this module use exactly these pairs (spec §7.5: sufficient contrast).
     #[must_use]
-    pub fn text_pairs(&self) -> [(&'static str, Rgba, Rgba); 12] {
+    pub fn text_pairs(&self) -> [(&'static str, Rgba, Rgba); 13] {
         [
             ("command text", self.text, self.background),
             ("secondary text", self.muted_text, self.background),
@@ -165,6 +165,7 @@ impl BlockTheme {
             ("action", self.action_text, self.background),
             ("error title", self.error_text, self.error_background),
             ("error text", self.text, self.error_background),
+            ("error note", self.muted_text, self.error_background),
         ]
     }
 }
@@ -299,6 +300,14 @@ mod tests {
             );
         }
         assert!(pairs.iter().any(|(_, text, _)| *text == theme.badge_text));
+        // The note for the hidden lines of an error block: secondary text on the error
+        // background, not on the header background.
+        for (name, theme) in presets() {
+            let listed = theme.text_pairs().iter().any(|(_, text, background)| {
+                *text == theme.muted_text && *background == theme.error_background
+            });
+            assert!(listed, "{name}: the note of an error block is not in the contrast list");
+        }
     }
 
     #[test]
