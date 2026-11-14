@@ -68,3 +68,12 @@ features = ["Wdk_Storage_FileSystem", "Win32_System_Environment", "Win32_System_
 [[test]]
 name = "spawn_plain"
 harness = false
+
+# --- WP M1-08 (profiles) --------------------------------------------------------
+# Detected profiles are `console_domain::LaunchSpec` values (spec §3.4).
+[dependencies.console-domain]
+workspace = true
+
+# The login shell comes from the passwd database (`getpwuid_r`), which rustix does not wrap.
+[target.'cfg(unix)'.dependencies.libc]
+workspace = true

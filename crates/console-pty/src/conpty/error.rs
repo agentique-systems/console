@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 /// Errors of the ConPTY wrapper (spec §5.3, §6.6, §13.2).
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ConptyError {
     /// A path that must be absolute is not (spec §13.2: nothing is resolved through the
     /// current directory or `PATH`).
@@ -65,6 +66,17 @@ pub enum ConptyError {
     /// A spawn argument cannot be passed to the OS (for example, it contains a NUL).
     #[error("invalid spawn argument: {0}")]
     InvalidArgument(&'static str),
+
+    /// The program is a batch script (`.bat` or `.cmd`). Windows runs those through `cmd.exe`,
+    /// which parses its command line with rules of its own: arguments quoted for the standard
+    /// argument parser can be re-interpreted there as further commands. Start
+    /// `cmd.exe /d /c <script> <arguments…>` instead: when the program is `cmd.exe`, the
+    /// arguments after `/c` or `/k` are quoted for `cmd.exe` (spec §6.6 "Launch Spec").
+    #[error(
+        "{0} is a batch script: start cmd.exe explicitly, with the arguments `/d /c <script> \
+         <arguments…>`"
+    )]
+    BatchScript(PathBuf),
 
     /// An OS call failed.
     #[error("{op} failed: {source}")]
