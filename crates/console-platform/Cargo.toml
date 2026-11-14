@@ -40,10 +40,6 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 proptest.workspace = true
 
-# procenv tests compare against CreateEnvironmentBlock and ExpandEnvironmentStringsW.
-[target.'cfg(windows)'.dev-dependencies]
-windows = { workspace = true, features = ["Win32_System_Environment"] }
-
 [lints]
 workspace = true
 
@@ -53,6 +49,7 @@ workspace = true
 workspace = true
 
 # Tests read the pipe's type flags back with NtQueryInformationFile.
+# WP M1-04 (procenv): tests compare against CreateEnvironmentBlock and ExpandEnvironmentStringsW.
 [target.'cfg(windows)'.dev-dependencies.windows]
 workspace = true
-features = ["Wdk_Storage_FileSystem"]
+features = ["Wdk_Storage_FileSystem", "Win32_System_Environment"]
