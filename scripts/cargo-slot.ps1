@@ -113,7 +113,8 @@ try {
 
   [Console]::Error.WriteLine("cargo-slot: slot $slot/$($cfg.slots) jobs=$($cfg.jobs) checkout-id=$($cgu - 16) target=$target")
   # Child processes inherit the priority class on Windows; keeps the desktop and Claude Code responsive.
-  try { (Get-Process -Id $PID).PriorityClass = 'BelowNormal' } catch { }
+  # Benchmarks keep normal priority: a lowered priority adds preemption noise to the numbers.
+  if ($args.Count -eq 0 -or $args[0] -ne 'bench') { try { (Get-Process -Id $PID).PriorityClass = 'BelowNormal' } catch { } }
   & cargo @args
   $code = $LASTEXITCODE
   exit $code

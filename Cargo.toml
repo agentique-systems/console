@@ -13,7 +13,9 @@ default-members = [
   "crates/console-platform",
   "crates/console-pty",
   "crates/console-render",
+  "crates/console-shell",
   "crates/console-terminal",
+  "crates/console-wsl",
   "crates/console-store",
   "xtask",
   "benchmarks",
@@ -38,19 +40,25 @@ console-protocol = { path = "crates/console-protocol" }
 console-platform = { path = "crates/console-platform" }
 console-pty = { path = "crates/console-pty" }
 console-render = { path = "crates/console-render" }
+console-shell = { path = "crates/console-shell" }
 console-terminal = { path = "crates/console-terminal" }
 console-store = { path = "crates/console-store" }
 console-ui = { path = "crates/console-ui" }
+console-wsl = { path = "crates/console-wsl" }
 
 # --- external (versions only; members pick features with `dep = { workspace = true, features = [..] }`)
 anyhow = "1.0"
+base64 = "0.23"
 # GPUI is pinned to the upstream Zed release v1.28.1 (ADR-016). Never change the rev in a work
 # package; file a contract change request. Only console-ui and apps/console may depend on it.
 gpui = { git = "https://github.com/zed-industries/zed", rev = "e8bc16acee5ae1937600d571d441c4b5d7b0d288", default-features = false }
 gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "e8bc16acee5ae1937600d571d441c4b5d7b0d288", default-features = false }
 bytes = "1.12"
 clap = { version = "4.6", features = ["derive"] }
-criterion = "0.8"
+# 0.7, not 0.8: 0.8 depends on `alloca`, whose build script needs a C compiler, which breaks
+# the Linux and macOS cross checks for every crate that has a bench target (WP M1-03, M0-08).
+criterion = { version = "0.7", default-features = false, features = ["cargo_bench_support"] }
+getrandom = "0.4"
 prost = "0.14"
 prost-build = "0.14"
 proptest = "1.12"
@@ -60,6 +68,7 @@ rustix = "1.1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.11"
+subtle = "2.6"
 tempfile = "3.27"
 thiserror = "2.0"
 tokio = "1.54"
