@@ -147,3 +147,22 @@ gated again on `main` (authoritative); results of M0-07 and M0-01 were re-gated 
 - F-24 (M0-08 review): the stored Windows baselines are too noisy to gate on (an unchanged build failed `bench-compare`: decode.toy p50 +58 %, bimodal; calibrated batch differs between runs). Do not wire `bench-compare` into CI until: batch pinned per metric, baselines re-taken on a quiet machine, `--save-baseline` requires a clean tree, a metric without a baseline is not a silent pass, `MachineInfo` child processes use CREATE_NO_WINDOW. Measure 64 KiB and 256 KiB frames to confirm `STREAM_FRAME_TARGET_LEN`. The §20 Q5 answer is recorded as **indicative**: codec cost for a 24-row delta is 3–4 % of the M-03 budget (reviewer's independent run: p95 34 µs); M-03 itself (the daemon hop with pipe I/O) is not measured yet.
 - F-25: `console_ui::run` activates its window on start, so `console.exe` and `uia_probe.ps1` take focus. Make activation an `AppOptions` field (default on for the product, off for probes and tests) in WP M0-10.
 - F-26 (M0-02 round 1): `create_all` refuses only a non-private runtime directory; config, data and log directories with wider permissions are tightened, not refused (accepted). Residual broker case: a daemon can run unreported only if the launcher dies while waiting; the instance lock bounds it. WMI timeout paths are untested. All Windows evidence comes from a High-integrity session (Q5).
+
+## Interruption 2026-11-14: Fable usage limit (resets 2026-11-21 16:00 Europe/Stockholm)
+
+All nine running subagents stopped at once with HTTP 429 "You've hit your Fable limit". No
+process was left running; every worktree keeps its work (some uncommitted). To continue, resume
+each agent with SendMessage (same agent id keeps its context) once requests are accepted again;
+do not start fresh agents for these packages.
+
+| WP | State when interrupted | Worktree branch | Uncommitted files |
+|---|---|---|---|
+| M0-06 daemon + client | early (reading sources) | worktree-agent-a75c86ab2f6fbbed2 | 2 |
+| M0-03 VT spike | fix round 1, code done, writing docs | worktree-agent-a8a0574be30aaa3b7 | 3 |
+| M1-01 segmentation | fix round 1, fix committed (76cf24e), gates/report pending | worktree-agent-aa9102a52737da723 | 0 |
+| M1-06 shell integration | mid-implementation (PowerShell exit-code rule) | worktree-agent-a44e1349fd1770283 | 11 |
+| M1-07 PTY adapter | adapter committed (f8fc07b), gates/report pending | worktree-agent-a7205a4abb96c5ab9 | 0 |
+| M0-12 IPC benchmarks | early (IPC harness module) | worktree-agent-acd5f89b5c0b44cb0 | 9 |
+| M1-08 profile detection | mid-implementation | worktree-agent-a60a8045a8e247435 | 5 |
+| M1-09 WSL paths + channel | mid-implementation | worktree-agent-a1506c5d707eec96d | 5 |
+| M1-10 document model | just started | worktree-agent-ae47218bb23443dc7 | 0 |
