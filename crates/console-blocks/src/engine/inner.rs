@@ -14,7 +14,7 @@ use super::marker::{self, MarkerVerifier, Osc9};
 use super::watch::{Scan, Special, Stop, StopAt, Watcher};
 use super::{Desync, EngineConfig, EngineDiagnostic, EngineError, EngineEvent, EventKind};
 use crate::action::SegAction;
-use crate::document::Document;
+use crate::document::{BlockEntry, Document};
 use crate::input::{SegInput, ShellMarker};
 use crate::rows::RowStore;
 use crate::segmenter::Segmenter;
@@ -22,12 +22,14 @@ use crate::segmenter::Segmenter;
 const CAN: u8 = 0x18;
 
 /// Makes the primary grid blank with the cursor at the top left and leaves every mode, the
-/// pen, and the character sets as they are. See "Carry-over" in the `engine` documentation.
+/// pen, and the character sets as they are. See "What a region boundary resets" in the
+/// `engine` documentation.
 ///
 /// In order: save the pen and character sets (DECSC); default pen, so that the erase does not
 /// paint the pen's background; full scroll region; erase the screen; restore the pen (DECRC);
-/// origin mode off; cursor home.
-const CLEAN: &[u8] = b"\x1b7\x1b[m\x1b[r\x1b[2J\x1b8\x1b[?6l\x1b[H";
+/// origin mode off; cursor home; save again (DECSC), so that the saved-cursor slot of the new
+/// region is its top-left corner and not a position in the old one.
+const CLEAN: &[u8] = b"\x1b7\x1b[m\x1b[r\x1b[2J\x1b8\x1b[?6l\x1b[H\x1b7";
 
 /// Takes a screen out of the alternate screen whichever way it was entered.
 const LEAVE_ALT: &[u8] = b"\x1b[?1049l\x1b[?47l";
@@ -60,6 +62,18 @@ struct PendingRows {
     first: u64,
 }
 
+/// Which scrolled rows of a feed are kept.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scrolled {
+    /// Rows of the primary grid, unless the alternate grid is shown.
+    Keep,
+    /// Rows the final byte of a sequence that leaves the alternate screen brings out: they
+    /// left the hidden primary grid when it was resized.
+    KeepLeavingAlt,
+    /// None: an erase pushed them out.
+    Drop,
+}
+
 pub(crate) struct Inner<V, S> {
     config: EngineConfig,
     screen: V,
@@ -73,21 +87,28 @@ pub(crate) struct Inner<V, S> {
     revision: u64,
     /// Scratch buffer for segmentation actions.
     actions: Vec<SegAction>,
+    /// The open terminal regions, in the order they opened.
+    open_regions: Vec<BlockId>,
 
     /// The region whose live rows are on the primary grid.
     owner: Option<BlockId>,
-    /// The primary grid may hold something or its cursor may have moved: loud bytes reached
-    /// it since it was last cleaned.
+    /// Rows of the owner's history before this index, at the PTY width, are final: they
+    /// belong to logical lines that are closed.
+    owner_stable: u64,
+    /// The last row appended to the owner's history was soft-wrapped: its line is open.
+    owner_line_open: bool,
+    /// Touching bytes reached the primary grid since it was last cleaned: it may hold
+    /// something, or its cursor may have moved.
     dirty: bool,
-    /// The primary grid holds rows of a region that no longer owns it. It is cleaned as soon
-    /// as the stream is between sequences and the primary grid is active.
+    /// The primary grid holds what a region left behind that no longer owns it. It is
+    /// cleaned as soon as the stream is between sequences and the primary grid is active.
     clean_pending: bool,
     /// The screen shows its alternate grid.
     screen_alt: bool,
     parked: Option<Parked>,
-    /// Silent bytes that arrived while no region owned the grid.
+    /// Bytes that drew nothing and arrived while no region owned the grid.
     deferred: usize,
-    /// Rows that scrolled off while no region owned the grid, for the region about to open.
+    /// Rows that scrolled off during the run that opens a region, for that region.
     run_rows: Vec<Row>,
     /// A row with content scrolled off during the current run.
     run_drew: bool,
@@ -110,8 +131,9 @@ pub(crate) struct Inner<V, S> {
     last_output: Option<Timestamp>,
     reported_cwd: Option<(String, Trust)>,
     pub(crate) late_replies: Vec<u8>,
-    /// Work of the current step beyond its bytes, in byte equivalents.
-    pub(crate) extra_work: usize,
+    /// Work of the current call beyond one unit per byte; see "Bounds" in the `engine`
+    /// documentation.
+    pub(crate) work: usize,
 }
 
 fn after(now: Timestamp, delay: std::time::Duration) -> Timestamp {
@@ -148,7 +170,10 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
             watch: Watcher::default(),
             revision: 0,
             actions: Vec::new(),
+            open_regions: Vec::new(),
             owner: None,
+            owner_stable: 0,
+            owner_line_open: false,
             dirty: false,
             clean_pending: false,
             screen_alt: false,
@@ -168,7 +193,7 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
             last_output: None,
             reported_cwd: None,
             late_replies: Vec::new(),
-            extra_work: 0,
+            work: 0,
         })
     }
 
@@ -206,6 +231,17 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
         self.config.max_bytes_per_step.max(1)
     }
 
+    /// Work units of one hand-over of the grid: reading it, cleaning it, or an erase or
+    /// scroll of all of it.
+    pub(crate) fn grid_cost(&self) -> usize {
+        usize::from(self.cols) * usize::from(self.rows) / 16 + 64
+    }
+
+    /// Work units of one row: a row that scrolls off, or a sequence that edits one row.
+    pub(crate) fn row_cost(&self) -> usize {
+        usize::from(self.cols) / 16 + 1
+    }
+
     /// The alt-screen context is active for routing (segmentation's view; spec §5.7).
     fn alt(&self) -> bool {
         self.doc.alt_screen().is_some()
@@ -217,8 +253,9 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
     }
 
     /// How many rows of the primary grid belong to its owner: `.0` while the block is active
-    /// (through the cursor's row), `.1` when it closes (a blank cursor row and everything
-    /// below it is trimmed; blank rows above the cursor are lines the program wrote).
+    /// (through the cursor's row), `.1` when it gives the grid up (a blank cursor row and
+    /// everything below it is trimmed; blank rows above the cursor are lines the program
+    /// wrote).
     fn extent(&self) -> (usize, usize) {
         let cursor = usize::from(self.screen.cursor().row);
         let mut live = usize::from(self.screen.size().1).max(cursor + 1);
@@ -311,6 +348,23 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
             .collect()
     }
 
+    /// Bytes the document holds: per block its entry, its place in the index, and the
+    /// command line and working directory a marker supplied.
+    pub(crate) fn document_bytes(&self) -> usize {
+        // An index entry is an id and a position, with the table's overhead.
+        const INDEX_ENTRY: usize = 48;
+        self.doc
+            .blocks()
+            .map(|entry| {
+                let strings = entry.command.as_ref().map_or(0, |command| {
+                    command.command.as_ref().map_or(0, |text| text.value.capacity())
+                        + command.cwd.as_ref().map_or(0, |cwd| cwd.value.capacity())
+                });
+                mem::size_of::<BlockEntry>() + INDEX_ENTRY + strings
+            })
+            .sum()
+    }
+
     pub(crate) fn transient_bytes(&self) -> usize {
         let parked = self.parked.as_ref().map_or(0, |p| p.rows.iter().map(row_bytes).sum());
         self.watch.bytes()
@@ -318,12 +372,13 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
             + self.run_rows.iter().map(row_bytes).sum::<usize>()
             + self.late_replies.capacity()
             + self.actions.capacity() * mem::size_of::<SegAction>()
+            + self.open_regions.capacity() * mem::size_of::<BlockId>()
     }
 
     pub(crate) fn evict(
         &mut self,
         block: BlockId,
-    ) -> Result<Vec<crate::document::BlockEntry>, crate::document::DocumentError> {
+    ) -> Result<Vec<BlockEntry>, crate::document::DocumentError> {
         let evicted = self.doc.evict(block)?;
         for entry in &evicted {
             self.stores.remove(&entry.envelope.id);
@@ -352,14 +407,22 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
         self.diagnostic(EngineDiagnostic::Desync(what), cx);
     }
 
-    /// Notes that rows of `block` from its current history length on may change.
+    /// Notes that rows of `block` may change: for the owner from the start of its open
+    /// logical line (rows before it are final), for any other block from the end of its
+    /// history.
     fn mark_rows(&mut self, block: BlockId, cx: &mut Cx<'_>) {
-        if self.pending_rows.is_some_and(|pending| pending.block == block) {
-            return;
+        let first = if self.owner == Some(block) {
+            self.owner_stable
+        } else {
+            self.history_rows(block, self.cols)
+        };
+        match &mut self.pending_rows {
+            Some(pending) if pending.block == block => pending.first = pending.first.min(first),
+            _ => {
+                self.flush_rows(true, cx);
+                self.pending_rows = Some(PendingRows { block, first });
+            }
         }
-        self.flush_rows(true, cx);
-        let first = self.history_rows(block, self.cols);
-        self.pending_rows = Some(PendingRows { block, first });
     }
 
     /// Notes that every row of `block` may have changed.
@@ -401,6 +464,24 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
         }
     }
 
+    /// Start of a `feed` call: a synchronized update that is overdue ends here, so that a
+    /// worker that only feeds cannot hold rows back for longer (spec §5.5 item 7).
+    pub(crate) fn begin_feed(&mut self, cx: &mut Cx<'_>) {
+        self.work = 0;
+        self.last_output = Some(cx.now);
+        self.expire_sync(cx);
+    }
+
+    fn expire_sync(&mut self, cx: &mut Cx<'_>) {
+        if self.sync_deadline.is_some_and(|deadline| deadline <= cx.now) {
+            // The update is over for the clients, whatever the program does.
+            self.screen.end_synchronized_update();
+            self.sync_deadline = None;
+            self.flush_rows(true, cx);
+            self.flush_alt(true, cx);
+        }
+    }
+
     /// End of a public call: mode changes, the bell, and the row events that are due.
     pub(crate) fn finish_call(&mut self, cx: &mut Cx<'_>) {
         self.settle(cx);
@@ -421,28 +502,85 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
         self.flush_alt(false, cx);
     }
 
+    // ---- stores --------------------------------------------------------------------------
+
+    /// Appends rows to a block's history and keeps track of where the owner's open logical
+    /// line starts. The rows are appended in two parts, up to the last row that ends a line
+    /// and after it, so that the store can be asked for its row count in between: that is
+    /// the index up to which rows are final.
+    fn append(&mut self, block: BlockId, cols: u16, mut rows: Vec<Row>) {
+        if rows.is_empty() {
+            return;
+        }
+        let store = self.stores.entry(block).or_default();
+        let last_closing = rows.iter().rposition(|row| !row.wrapped);
+        let (stable, open) = match last_closing {
+            Some(index) => {
+                let tail = rows.split_off(index + 1);
+                store.append(cols, rows);
+                let stable = store.row_count(self.cols);
+                let open = !tail.is_empty();
+                store.append(cols, tail);
+                (Some(stable), open)
+            }
+            None => {
+                store.append(cols, rows);
+                (None, true)
+            }
+        };
+        if self.owner == Some(block) {
+            if let Some(stable) = stable {
+                self.owner_stable = stable;
+            }
+            self.owner_line_open = open;
+        }
+    }
+
+    /// Ends the open line of a block's history: what would have continued it is gone.
+    fn seal(&mut self, block: BlockId, cx: &mut Cx<'_>) {
+        if !self.stores.contains_key(&block) {
+            return;
+        }
+        let owner = self.owner == Some(block);
+        if owner && self.owner_line_open {
+            // The soft-wrap flag of the line's last row changes.
+            self.mark_rows(block, cx);
+        }
+        if let Some(store) = self.stores.get_mut(&block) {
+            store.seal();
+            if owner {
+                self.owner_stable = store.row_count(self.cols);
+                self.owner_line_open = false;
+            }
+        }
+    }
+
     // ---- the screen ----------------------------------------------------------------------
 
     /// Feeds bytes to the screen and hands on what comes out: replies to the PTY, scrolled
-    /// rows to the owner's history. With `discard`, scrolled rows are dropped.
-    fn feed_screen(&mut self, bytes: &[u8], discard: bool, cx: &mut Cx<'_>) {
+    /// rows to the owner's history.
+    fn feed_screen(&mut self, bytes: &[u8], scrolled: Scrolled, cx: &mut Cx<'_>) {
         let mut rest = bytes;
         while !rest.is_empty() {
             let used = self.screen.feed(rest);
             rest = &rest[used.min(rest.len())..];
-            let scrolled = self.screen.take_scrolled_rows();
-            if scrolled.cleared && !mem::take(&mut self.expect_cleared) {
+            let out = self.screen.take_scrolled_rows();
+            if out.cleared && !mem::take(&mut self.expect_cleared) {
                 self.desync(Desync::HistoryCleared, cx);
             }
-            if !scrolled.rows.is_empty() && !discard && !self.clean_pending && !self.screen_alt {
+            self.work = self.work.saturating_add(out.rows.len().saturating_mul(self.row_cost()));
+            let keep = match scrolled {
+                Scrolled::Keep => !self.screen_alt,
+                Scrolled::KeepLeavingAlt => true,
+                Scrolled::Drop => false,
+            };
+            if keep && !out.rows.is_empty() && !self.clean_pending {
                 if self.clear_watch {
-                    self.run_drew |= scrolled.rows.iter().any(|row| !blank(row));
+                    self.run_drew |= out.rows.iter().any(|row| !blank(row));
                 }
                 match self.owner {
-                    Some(owner) => {
-                        self.stores.entry(owner).or_default().append(self.cols, scrolled.rows);
-                    }
-                    None => self.run_rows.extend(scrolled.rows),
+                    Some(owner) => self.append(owner, self.cols, out.rows),
+                    None => self.run_rows.extend(out.rows),
                 }
             }
             let replies = self.screen.take_replies();
@@ -465,23 +603,23 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
         cx.replies.extend_from_slice(&replies);
         self.clean_pending = false;
         self.dirty = false;
-        self.extra_work += self.boundary_cost();
+        self.work = self.work.saturating_add(self.grid_cost());
         let cursor = self.screen.cursor();
         if cursor.row != 0 || cursor.col != 0 {
             self.desync(Desync::Screen, cx);
         }
-    }
-
-    fn boundary_cost(&self) -> usize {
-        usize::from(self.cols) * usize::from(self.rows) / 16 + 64
+        if let Some(owner) = self.owner {
+            // A region that got the grid while it was stale shows its cursor row now.
+            self.mark_rows(owner, cx);
+        }
     }
 
     /// Remembers the primary grid for its owner before the screen stops showing it.
     fn park(&mut self) {
         self.parked = None;
-        if self.owner.is_some() && self.dirty && !self.clean_pending {
+        if self.owner.is_some() && !self.clean_pending {
             let (live, keep) = self.extent();
-            self.extra_work += self.boundary_cost();
+            self.work = self.work.saturating_add(self.grid_cost());
             // Below the screen height, which fits `u16`.
             let rows = (0..live).map(|row| self.screen.row(row as u16)).collect();
             self.parked = Some(Parked { rows, keep, cols: self.cols });
@@ -496,46 +634,51 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
         };
         // The cursor row is no longer shown, so the block's row count changes in any case.
         self.mark_rows(block, cx);
-        self.owner = None;
-        if self.clean_pending || !self.dirty {
-            self.parked = None;
-            self.seal(block);
-            return;
-        }
-        let (rows, cols) = match self.parked.take() {
-            Some(mut parked) => {
-                parked.rows.truncate(parked.keep);
-                (parked.rows, parked.cols)
-            }
-            // Unreachable: a dirty grid is parked whenever the alternate grid takes over.
-            None if self.screen_alt => (Vec::new(), self.cols),
-            None => {
-                let keep = self.extent().1;
-                // Below the screen height, which fits `u16`.
-                ((0..keep).map(|row| self.screen.row(row as u16)).collect(), self.cols)
-            }
-        };
-        self.extra_work += self.boundary_cost();
-        if !rows.is_empty() {
-            self.stores.entry(block).or_default().append(cols, rows);
+        let parked = self.parked.take();
+        if !self.clean_pending && self.dirty {
+            let (rows, cols) = match parked {
+                Some(mut parked) => {
+                    parked.rows.truncate(parked.keep);
+                    (parked.rows, parked.cols)
+                }
+                // Not reachable: the grid is parked whenever the alternate grid takes over.
+                None if self.screen_alt => (Vec::new(), self.cols),
+                None => {
+                    let keep = self.extent().1;
+                    // Below the screen height, which fits `u16`.
+                    ((0..keep).map(|row| self.screen.row(row as u16)).collect(), self.cols)
+                }
+            };
+            self.work = self.work.saturating_add(self.grid_cost());
+            self.append(block, cols, rows);
+            self.clean_pending = true;
         }
         // The rows below were trimmed and the grid is cleaned next, so nothing continues the
         // last row, whatever its wrap flag says: its logical line ends here.
-        self.seal(block);
-        self.clean_pending = true;
-    }
-
-    /// Ends the open line of a block's history: what would have continued it is gone.
-    fn seal(&mut self, block: BlockId) {
-        if let Some(store) = self.stores.get_mut(&block) {
-            store.seal();
-        }
+        self.seal(block, cx);
+        self.owner = None;
+        self.owner_line_open = false;
     }
 
     fn set_owner(&mut self, block: BlockId, cx: &mut Cx<'_>) {
         self.owner = Some(block);
+        // Its history, if it has one, was sealed when it gave the grid up.
+        self.owner_stable = self.history_rows(block, self.cols);
+        self.owner_line_open = false;
         if mem::take(&mut self.scroll_pending) {
             self.emit(EventKind::ScrollBlockToTop { id: block }, cx);
+        }
+        // The cursor's row shows from now on.
+        self.mark_rows(block, cx);
+    }
+
+    /// Forgets what bytes without an owner left behind: they belong to no block. Such bytes
+    /// can have moved the cursor, so the grid is cleaned before a region gets it.
+    fn forget_unowned(&mut self) {
+        self.deferred = 0;
+        self.run_rows.clear();
+        if self.owner.is_none() && self.dirty {
+            self.clean_pending = true;
         }
     }
 
@@ -585,6 +728,7 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
                     cx,
                 );
                 if kind.is_terminal_region() {
+                    self.open_regions.push(*id);
                     if self.owner.is_some() {
                         // Not reachable: a region only opens for the innermost shell, whose
                         // previous region closed or was released before.
@@ -603,17 +747,16 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
                     self.set_owner(*block, cx);
                 }
                 self.mark_rows(*block, cx);
-                if !self.run_rows.is_empty() {
-                    let rows = mem::take(&mut self.run_rows);
-                    self.stores.entry(*block).or_default().append(self.cols, rows);
-                }
+                let rows = mem::take(&mut self.run_rows);
+                self.append(*block, self.cols, rows);
             }
             SegAction::RouteAltScreen { .. } => self.pending_alt = true,
             SegAction::CloseBlock { id, lifecycle, .. } => {
+                self.open_regions.retain(|region| region != id);
                 if self.owner == Some(*id) {
                     self.release_owner(cx);
                 } else {
-                    self.seal(*id);
+                    self.seal(*id, cx);
                 }
                 if self.pending_rows.is_some_and(|pending| pending.block == *id) {
                     self.flush_rows(true, cx);
@@ -635,7 +778,7 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
             SegAction::ScrollPromptToTop => match self.owner {
                 Some(owner) => {
                     // A clear at the prompt: the prompt's screen is about to be erased.
-                    self.seal(owner);
+                    self.seal(owner, cx);
                     self.emit(EventKind::ScrollBlockToTop { id: owner }, cx);
                 }
                 None => self.scroll_pending = true,
@@ -648,10 +791,14 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
                     if let Some(store) = self.stores.get_mut(block) {
                         store.clear();
                     }
+                    if self.owner == Some(*block) {
+                        self.owner_stable = 0;
+                        self.owner_line_open = false;
+                    }
                 } else {
                     self.mark_rows(*block, cx);
                     // The erased screen no longer continues the last row of the history.
-                    self.seal(*block);
+                    self.seal(*block, cx);
                 }
             }
             SegAction::Diagnostic(diagnostic) => {
@@ -668,20 +815,28 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
         let mut rest = bytes;
         while !rest.is_empty() {
             self.settle(cx);
+            let alt = self.alt();
             let stop_at = StopAt {
                 safe: self.idle_split_pending || (self.clean_pending && !self.screen_alt),
-                loud: self.owner.is_none() && !self.alt(),
-                draw: self.clear_watch && !self.alt(),
+                // A region opens with the first drawing byte; while a clear is pending, every
+                // drawing byte is checked against the screen.
+                draw: !alt && (self.owner.is_none() || self.clear_watch),
             };
             let scan = self.watch.scan(rest, stop_at);
             let (head, tail) = rest.split_at(scan.len);
             rest = tail;
             self.bell |= scan.bell;
+            self.work = self
+                .work
+                .saturating_add(usize::from(scan.heavy).saturating_mul(self.grid_cost()))
+                .saturating_add(usize::from(scan.line_ops).saturating_mul(self.row_cost()))
+                .saturating_add(scan.units as usize);
             match scan.stop {
                 Some(Stop::Special(special)) => {
                     let (before, last) = head.split_at(head.len() - 1);
                     self.run(before, scan, counted, cx);
                     self.special(special, last[0], cx);
+                    self.run_rows.clear();
                 }
                 Some(Stop::TitleChanged) => {
                     self.run(head, scan, counted, cx);
@@ -700,6 +855,7 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
             return;
         }
         if mem::take(&mut self.idle_split_pending) {
+            self.forget_unowned();
             self.seg_handle(SegInput::IdleTimeout, cx);
             self.after_boundary(cx);
         }
@@ -713,12 +869,13 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
         if bytes.is_empty() {
             return;
         }
+        self.run_rows.clear();
         if let Some(owner) = self.owner
             && !self.alt()
         {
             self.mark_rows(owner, cx);
         }
-        self.feed_screen(bytes, false, cx);
+        self.feed_screen(bytes, Scrolled::Keep, cx);
         let alt = self.screen.modes().alt_screen;
         if alt != self.screen_alt {
             // The screen switched grids at a sequence the watcher did not announce.
@@ -726,37 +883,41 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
             self.switched(alt, cx);
         }
         if counted {
-            self.account(bytes.len(), scan.loud, scan.may_draw, cx);
+            self.account(bytes.len(), scan.touch, scan.draw, cx);
+        } else if scan.touch && !self.alt() {
+            self.dirty = true;
         }
     }
 
     /// Reports bytes to segmentation, which routes them (spec §5.3).
-    fn account(&mut self, len: usize, loud: bool, may_draw: bool, cx: &mut Cx<'_>) {
+    fn account(&mut self, len: usize, touch: bool, draw: bool, cx: &mut Cx<'_>) {
         if self.alt() {
             let input = SegInput::Output { len, cursor_at_line_start: true, draws: true };
             self.seg_handle(input, cx);
             return;
         }
-        if self.owner.is_none() && !loud {
-            // Nothing visible and no region open: these bytes do not open one.
+        self.dirty |= touch;
+        if self.owner.is_none() && !draw {
+            // Nothing that shows and no region open: these bytes do not open one. They are
+            // counted with the next drawing byte, or with no block if a marker comes first.
+            // Rows they scrolled off hold nothing.
             self.deferred += len;
             self.run_rows.clear();
             return;
         }
         let len = len + mem::take(&mut self.deferred);
         let cursor = self.screen.cursor();
-        let mut draws = may_draw;
-        if self.clear_watch && may_draw {
+        let mut draws = draw;
+        if self.clear_watch && draw {
             // The screen was blank when the watch began, so a character that shows makes the
             // cursor's row (or a row that scrolled off) non-blank.
-            self.extra_work += usize::from(self.cols) / 8;
+            self.work = self.work.saturating_add(self.row_cost());
             draws = mem::take(&mut self.run_drew)
                 || (!self.screen_alt && !self.row_blank(usize::from(cursor.row)));
             if draws {
                 self.clear_watch = false;
             }
         }
-        self.dirty |= loud;
         let cursor_at_line_start = cursor.col == 0 && !cursor.pending_wrap;
         self.seg_handle(SegInput::Output { len, cursor_at_line_start, draws }, cx);
         self.run_rows.clear();
@@ -766,7 +927,7 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
     fn switched(&mut self, alt: bool, cx: &mut Cx<'_>) {
         self.screen_alt = alt;
         if alt {
-            self.deferred = 0;
+            self.forget_unowned();
         } else {
             self.parked = None;
             if let Some(owner) = self.owner {
@@ -788,10 +949,22 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
     fn alt_switch(&mut self, last: u8, cx: &mut Cx<'_>) {
         let was = self.screen_alt;
         let cursor = self.screen.cursor();
-        if !was {
+        // Entering erases the alternate grid.
+        self.work = self.work.saturating_add(self.grid_cost());
+        if was {
+            if let Some(owner) = self.owner {
+                self.mark_rows(owner, cx);
+            }
+            // Rows that left the hidden primary grid in a resize come out with this byte:
+            // they belong to the region that owns the primary grid (spec §5.3, §5.5 item 6).
+            self.feed_screen(&[last], Scrolled::KeepLeavingAlt, cx);
+            if self.owner.is_none() {
+                self.run_rows.clear();
+            }
+        } else {
             self.park();
+            self.feed_screen(&[last], Scrolled::Keep, cx);
         }
-        self.feed_screen(&[last], false, cx);
         let now = self.screen.modes().alt_screen;
         if now == was {
             if !was {
@@ -813,6 +986,7 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
 
     /// The final byte of ED 2 or ED 3 (spec §5.5 item 4).
     fn clear(&mut self, scrollback: bool, last: u8, cx: &mut Cx<'_>) {
+        self.work = self.work.saturating_add(self.grid_cost());
         if !self.alt() {
             // Before the screen is erased: a block that this clear closes keeps its rows.
             self.seg_handle(SegInput::Clear { scrollback }, cx);
@@ -821,7 +995,7 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
         }
         // Rows the erase pushes out are gone: the block was told to clear its screen, or it
         // closed and its rows were taken before.
-        self.feed_screen(&[last], true, cx);
+        self.feed_screen(&[last], Scrolled::Drop, cx);
         self.expect_cleared = false;
         self.account(1, false, false, cx);
     }
@@ -829,10 +1003,11 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
     /// The final byte of RIS: a full reset. For segmentation it is a clear of the screen.
     fn reset(&mut self, last: u8, cx: &mut Cx<'_>) {
         let was = self.screen_alt;
+        self.work = self.work.saturating_add(self.grid_cost());
         if !was {
             self.park();
         }
-        self.feed_screen(&[last], true, cx);
+        self.feed_screen(&[last], Scrolled::Drop, cx);
         if self.watch.reset_title() {
             self.emit(EventKind::TitleChanged, cx);
         }
@@ -865,8 +1040,8 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
     // ---- markers -------------------------------------------------------------------------
 
     pub(crate) fn on_marker(&mut self, marker: Marker, cx: &mut Cx<'_>) {
-        // Silent bytes before a marker belong to no block.
-        self.deferred = 0;
+        // Bytes without a region before a marker belong to no block.
+        self.forget_unowned();
         match marker {
             Marker::Osc133 { kind, params } => match marker::open_marker(kind, &params) {
                 Some(marker) => self.shell_marker(marker, cx),
@@ -943,10 +1118,6 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
 
     // ---- time, size, end -----------------------------------------------------------------
 
-    pub(crate) fn note_output(&mut self, now: Timestamp) {
-        self.last_output = Some(now);
-    }
-
     /// While not integrated, an open block is split after the idle period (spec §5.4).
     fn idle_deadline(&self) -> Option<Timestamp> {
         let open = self.seg.state().depth == 0 && self.doc.innermost_region().is_some();
@@ -962,11 +1133,7 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
     }
 
     pub(crate) fn tick(&mut self, cx: &mut Cx<'_>) {
-        if self.sync_deadline.is_some_and(|deadline| deadline <= cx.now) {
-            // Spec §5.5 item 7: the update is over for the clients, whatever the program does.
-            self.screen.end_synchronized_update();
-            self.sync_deadline = None;
-        }
+        self.expire_sync(cx);
         if self.idle_deadline().is_some_and(|deadline| deadline <= cx.now) {
             self.idle_split_pending = true;
         }
@@ -979,12 +1146,25 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
         let scrolled = self.screen.take_scrolled_rows();
         let replies = self.screen.take_replies();
         cx.replies.extend_from_slice(&replies);
-        if let Some(owner) = self.owner {
-            // History is laid out at the PTY width, so every row index may have moved.
-            self.mark_all_rows(owner, cx);
-            if !scrolled.rows.is_empty() && !self.clean_pending && !self.screen_alt {
-                self.stores.entry(owner).or_default().append(self.cols, scrolled.rows);
+        // History is laid out at the PTY width, so the rows of every open block have new
+        // numbers. Closed blocks get no hint: their content is final, at any width.
+        for index in 0..self.open_regions.len() {
+            let block = self.open_regions[index];
+            if self.owner == Some(block) {
+                continue;
             }
+            let row_count = self.history_rows(block, self.cols);
+            self.emit(EventKind::RowsChanged { block, first_row: 0, row_count }, cx);
+        }
+        if let Some(owner) = self.owner {
+            if !self.clean_pending && !self.screen_alt {
+                self.append(owner, self.cols, scrolled.rows);
+            }
+            // An open line was produced at another width: until it ends, appending to it can
+            // change every row of it, and where it starts at this width is not known.
+            self.owner_stable =
+                if self.owner_line_open { 0 } else { self.history_rows(owner, self.cols) };
+            self.mark_all_rows(owner, cx);
         }
         if self.alt() {
             self.pending_alt = true;
@@ -994,12 +1174,15 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
 
     /// The child exited or the PTY was lost: everything closes (spec §5.4).
     pub(crate) fn end(&mut self, cx: &mut Cx<'_>) {
-        self.deferred = 0;
         self.idle_split_pending = false;
         // Cancel a sequence or character that was cut off. What the screen makes of it (a
         // replacement character) still belongs to the region that received the bytes.
         self.watch.cancel();
-        self.feed_screen(&[CAN], false, cx);
+        if let Some(owner) = self.owner {
+            self.mark_rows(owner, cx);
+        }
+        self.feed_screen(&[CAN], Scrolled::Keep, cx);
+        self.forget_unowned();
         self.seg_handle(SegInput::SessionEnded, cx);
         self.after_boundary(cx);
         // Leave the screen ready for output that should not come any more but is never

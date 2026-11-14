@@ -55,48 +55,72 @@
 //!
 //! A session has **one** VT screen for its whole life. Its primary grid shows the region
 //! that receives output right now, the *owner*; its alternate grid is the session's
-//! alt-screen context (spec §5.7). When another region takes over:
+//! alt-screen context (spec §5.7). When another region takes over (a *hand-over*):
 //!
 //! 1. the rows on the grid go to the old owner's [`RowStore`] (rows that scrolled off before
 //!    went there as they left), and
-//! 2. the grid is **cleaned**: blank, cursor at row 0, column 0, full scroll region, origin
-//!    mode off.
+//! 2. the grid is **cleaned**.
 //!
 //! So every region starts on a fresh screen and no cursor movement can reach an earlier
 //! block (spec §5.5 item 2), and a closed block's store is never written again (spec §5.3).
 //!
-//! **Carry-over.** Because the screen is the same one, everything a real terminal keeps
-//! across a prompt is kept here too, with no list to maintain: bracketed paste, mouse modes
-//! and encodings, focus reporting, the kitty keyboard flags *and their stack*, application
-//! cursor and keypad modes, the pen (SGR state), character sets, tab stops, auto-wrap,
-//! insert mode, cursor shape and visibility, the parser's position inside a sequence. The
-//! alternative, a new screen per block with a replay of [`VtScreen::modes`], would lose
-//! what that struct does not carry (pen, kitty stack, character sets, cursor style).
+//! ## What a region boundary resets, and what persists
 //!
-//! The cleaning is done with seven standard sequences fed to the screen between two
-//! program sequences: `DECSC`, `SGR 0`, `DECSTBM` (full), `ED 2`, `DECRC`, `DECRST 6`,
-//! `CUP`. The pen is set aside around the erase so that the erase does not paint the pen's
-//! background into the new region. Two things are deliberately not carried: the scroll
-//! region and origin mode (they describe the old region's grid), and the program's saved
-//! cursor (`DECSC` slot), which pointed into the old region.
+//! The cleaning is done with eight standard sequences fed to the screen between two program
+//! sequences: `DECSC`, `SGR 0`, `DECSTBM` (full), `ED 2`, `DECRC`, `DECRST 6`, `CUP`,
+//! `DECSC`. The pen is set aside around the erase so that the erase does not paint the pen's
+//! background into the new region.
 //!
-//! **Which rows a block keeps.** While a block owns the grid its rows are its history plus
-//! the grid down to the cursor's row. When it gives the grid up, blank rows from the cursor's
-//! row down are trimmed; blank rows above the cursor stay, since the program wrote those
-//! lines. Rows reach the store with the soft-wrap flags the screen reported. A soft-wrapped
-//! last row leaves its logical line open in the store, which is right while the rest of the
-//! line is still on the screen; when it is not, the engine calls [`RowStore::seal`]: at
-//! every hand-over, when a block closes, and when a clear erases the screen under a block
-//! that stays open. Row numbers in events and of the cursor are always the store's
-//! `row_count` at the PTY width plus the grid, never a count of appended rows.
+//! **Reset** at every boundary:
 //!
-//! **A region opens with its first loud byte.** Bytes that can neither change a cell nor
-//! move the cursor (mode switches, SGR, queries, titles and other string sequences, `BEL`)
-//! are applied to the screen at once but do not open a `Prompt` or `GenericOutput` block
-//! when none is open: they are counted with the next loud byte, or with no block if a
-//! marker or an alt-screen switch comes first. Shells set bracketed paste before every
-//! prompt, and a pseudoconsole sets modes at start-up; neither creates an empty block
-//! (spec §5.3 "ConPTY caveat" item 3). The rule depends on the byte stream only.
+//! * the grid: blank, in the default background;
+//! * the cursor position: row 0, column 0, no pending wrap;
+//! * the scroll region (full) and origin mode (off): they describe the old region's grid;
+//! * the program's **saved-cursor slot** (`ESC 7`, `CSI s`, `CSI ? 1048 h`): it now holds
+//!   row 0, column 0 and the pen and character sets in force at the boundary. `ESC 8` in the
+//!   next region, before that region saved anything itself, therefore moves the cursor to
+//!   the region's top-left corner and re-applies that pen; it cannot jump to a position of
+//!   the old region.
+//!
+//! **Persists**, because the screen is the same one (nothing is replayed, so nothing can be
+//! forgotten): bracketed paste; mouse tracking and encoding; focus reporting; application
+//! cursor keys and keypad; the kitty keyboard flags *and their stack*; the pen (SGR colours
+//! and attributes) and an open OSC 8 hyperlink; the character sets G0–G3 and the active one
+//! (SO/SI); tab stops; insert mode (IRM); new-line mode (LNM); auto-wrap (DECAWM); cursor
+//! visibility (DECTCEM) and style (DECSCUSR); the title and the title stack; a synchronized
+//! update that is open; the parser's position inside a sequence.
+//!
+//! **Known difference: REP.** `CSI b` repeats the last printed character, and the VT
+//! library keeps that character across everything, a full reset included; no sequence
+//! clears it. A REP that is the first thing in a region repeats the last character of the
+//! region before, as it would on a terminal with one screen.
+//!
+//! ## Which rows a block keeps
+//!
+//! While a block owns the grid its rows are its history plus the grid down to the cursor's
+//! row. At a hand-over, blank rows from the cursor's row down are trimmed; blank rows above
+//! the cursor stay, since the program wrote those lines. Rows reach the store with the
+//! soft-wrap flags the screen reported. A soft-wrapped last row leaves its logical line open
+//! in the store, which is right while the rest of the line is still on the screen; when it
+//! is not, the engine calls [`RowStore::seal`]: at every hand-over, when a block closes, and
+//! when a clear erases the screen under a block that stays open.
+//!
+//! ## When a region opens
+//!
+//! Bytes are classified by effect (`watch.rs`): *drawing* bytes can write a character cell
+//! (a printable character, REP, DECALN); *touching* bytes change the grid or the cursor
+//! (drawing bytes, BS, HT, LF, VT, FF, CR, cursor movement, erasing, scrolling, restoring
+//! the cursor, origin and column mode, unknown sequences); the rest is *silent* (other
+//! modes, SGR, queries, titles and other strings, `BEL`).
+//!
+//! A `Prompt` or `GenericOutput` region **opens with its first drawing byte**. Bytes before
+//! it are applied to the screen at once and are counted with that byte, so a cursor
+//! movement before the first character is in effect for the region. If a marker or an
+//! alt-screen switch comes first, they belong to no block: nothing is opened that would
+//! hold nothing, and if they touched the grid it is cleaned before a region gets it. Shells
+//! set bracketed paste and move the cursor before every prompt, and a pseudoconsole sets
+//! modes at start-up; none of that creates a block (spec §5.3 "ConPTY caveat" item 3).
+//! A command's output region opens with the command and counts every byte.
 //!
 //! **Nested shells.** When segmentation starts or ends a shell context (spec §5.4 rule 3),
 //! the owner hands the grid over although its block stays open: its rows are stored, and if
@@ -109,19 +133,19 @@
 //! # Clear (spec §5.5 item 4, ADR-021 §3)
 //!
 //! ED 2, ED 3, and RIS are found at their final byte and reported to segmentation *before*
-//! that byte reaches the screen:
+//! that byte reaches the screen. RIS counts as ED 2.
 //!
-//! * the block closes (no integration, or between commands): its rows are stored first, so
-//!   earlier content stays reachable;
-//! * during a command, or at the prompt: the block stays and its screen is erased. Rows the
-//!   erase itself pushes out are dropped, whatever the VT library does with them. ED 3
-//!   during a command also clears that block's store;
+//! * The block closes (no integration, or between commands): its rows are stored first, so
+//!   earlier content stays reachable.
+//! * The block stays (during a command, or at the prompt): **ED 2 drops the visible rows it
+//!   erases and keeps the block's history**, whatever the VT library does with erased rows;
+//!   **ED 3 during a command also clears that block's history** and leaves its screen.
 //! * [`EventKind::ScrollBlockToTop`] names the block the view should start at: the open
 //!   prompt, or the next region that opens.
 //!
 //! The `draws` hint for "`clear` typed as a command" is taken from the screen: while a
-//! clear is pending, the engine stops after every byte that can write a cell and looks at
-//! the cursor's row. `cursor_at_line_start` is the screen's cursor column.
+//! clear is pending, the engine stops after every drawing byte and looks at the cursor's
+//! row. `cursor_at_line_start` is the screen's cursor column.
 //!
 //! # Alt screen (spec §5.7)
 //!
@@ -129,7 +153,8 @@
 //! grids itself; the engine remembers the primary grid's rows for the owner (so the block
 //! can be read, and can close, while a full-screen program runs), tells segmentation, and
 //! from then on routes bytes to the alt-screen context. No row of the alternate grid ever
-//! reaches a store.
+//! reaches a store. Rows that leave the hidden primary grid when the PTY shrinks come out
+//! when the alternate screen ends and go to the owner's history.
 //!
 //! # Events
 //!
@@ -138,50 +163,97 @@
 //! stream only. The *change hints* [`EventKind::RowsChanged`],
 //! [`EventKind::AltScreenRowsChanged`], [`EventKind::ModesChanged`], and
 //! [`EventKind::Bell`] are coalesced: at most one per block per call, so their number
-//! depends on how the stream is cut into calls. During a synchronized update (DEC 2026) the
-//! two row hints wait until the update ends or [`EngineConfig::sync_timeout`] passes
+//! depends on how the stream is cut into calls.
+//!
+//! **What `RowsChanged` guarantees.** Its range is in rows at the PTY width. A client that
+//! holds the rows of a block at the PTY width and, at every
+//! `RowsChanged { block, first_row, row_count }`, replaces its rows from `first_row` on with
+//! `rows(block, pty_cols, first_row, row_count)` holds exactly what a full read returns
+//! after every call. The hint starts at the first row of the history's open logical line,
+//! not at the first live row: that line's rows can still change (its last row's soft-wrap
+//! flag when it is sealed, all of it after a resize). After [`SessionEngine::resize`] every
+//! open block gets a hint from row 0; closed blocks get none, because their content is
+//! final and a client lays it out at whatever width it shows.
+//!
+//! During a synchronized update (DEC 2026) the two row hints wait until the update ends or
+//! [`EngineConfig::sync_timeout`] passes, which `tick` and the start of every `feed` check
 //! (spec §5.5 item 7); a block that closes meanwhile reports its rows first.
 //!
 //! # Bounds (spec §5.6, §6.4)
 //!
-//! * **Work per `feed` call.** Input is taken in slices of [`FEED_SLICE`] bytes until
-//!   [`EngineConfig::max_bytes_per_step`] work units are used: one unit per byte, plus
-//!   `cols × rows / 16 + 64` for every hand-over of the grid. A call therefore overshoots
-//!   by less than one slice.
-//! * **Memory.** Besides the document and the stores the engine holds: the scanner's
-//!   pending sequence (payload limit plus 16 bytes), one OSC string prefix and the title
-//!   stack ([`MAX_TITLE_BYTES`] bytes, 17 titles of at most 1,024 characters), one copy of
-//!   the primary grid while the alternate grid is shown, and the rows one escape sequence
-//!   can scroll off. None of it grows with the stream. The document grows by one entry per
-//!   block and a block needs at least three input bytes; the stores hold what scrolled off.
-//!   One `CSI 9999 S` pushes a whole screen of blank rows into history, so a store must be
-//!   compact for blank rows and the daemon must hold the session budget with
-//!   [`SessionEngine::evict`].
-//! * **No panic** on any byte sequence; no reply but those of the VT adapter's policy
-//!   (spec §13.2).
+//! **Work per `feed` call** is counted in units, charged when the work happens:
+//!
+//! * 1 per input byte;
+//! * `cols / 16 + 1` per row that scrolls off, and per sequence that edits one row;
+//! * `cols × rows / 16 + 64` per hand-over step (reading the grid, cleaning it), per clear
+//!   or reset, per alt-screen switch, and per sequence that erases or moves the whole grid
+//!   (ED, IL, DL, SU, SD, DECALN, column mode);
+//! * 1 per character a REP repeats.
+//!
+//! Input is taken one escape sequence at a time: a piece ends before the next `ESC`, after
+//! [`FEED_SLICE`] bytes, and early enough that its bytes cannot scroll the call over its
+//! budget. A call returns when [`EngineConfig::max_bytes_per_step`] units are used and gives
+//! the unconsumed rest back to the caller. It can exceed the budget only by what the one
+//! sequence of its last piece costs: at most six grid units (a marker that closes one
+//! region and opens another, on top of a pending clean), 65,535 repeated characters, and
+//! the rows one sequence can scroll off. [`SessionEngine::last_feed_work`] reports the
+//! units of the last call.
+//!
+//! **Memory.** [`SessionEngine::memory`] reports three parts:
+//!
+//! * *transient*: the engine's own buffers. The scanner's pending sequence (payload limit
+//!   plus 16 bytes), one OSC string prefix and the title stack ([`MAX_TITLE_BYTES`] bytes,
+//!   17 titles of at most 1,024 characters), one copy of the primary grid while the
+//!   alternate grid is shown, and the rows one escape sequence can scroll off. None of it
+//!   grows with the stream;
+//! * *document*: one entry per block, plus the command line and working directory of each
+//!   command (each within [`SegLimits::max_payload_bytes`]). A block needs at least three
+//!   input bytes (`x`, `ESC c`);
+//! * *stores*: what scrolled off and what regions left behind. One input byte can put up to
+//!   `max(1, rows / 7)` rows into a store (`CSI 9999 S` is seven bytes and scrolls a screen
+//!   of blank rows; REP reaches `8,192 / cols` rows per byte), each of at most `cols` cells.
+//!
+//! The last two grow with the session, so the daemon holds the session budget with
+//! [`SessionEngine::evict`], and a store must be compact for blank rows.
+//!
+//! **No panic** on any byte sequence; no reply but those of the VT adapter's policy
+//! (spec §13.2).
 //!
 //! # Requested from `console-terminal`
 //!
 //! [`VtScreen`] applies bytes but does not say where in the stream things happen, so the
 //! engine runs a second, small parser over the same bytes (`watch.rs`) and cleans the grid
-//! with escape sequences. These additions to the trait would replace both:
+//! with escape sequences. The screen's own parser already knows all of it; reporting it as
+//! effects, after the fact, needs no look-ahead:
 //!
 //! ```text
-//! /// What `feed` stopped in front of. The sequence's final byte is the next byte.
-//! enum ScreenStop { AltScreen { enter: bool }, Clear { scrollback: bool }, Reset }
-//! /// Things that happened inside the consumed bytes, in order.
-//! enum ScreenNote { Title(Option<String>), TitlePushed, TitlePopped, Bell }
-//! struct Fed { consumed: usize, stop: Option<ScreenStop>,
-//!              moved_or_wrote: bool,   // not only modes, pen, queries, strings ("loud")
-//!              wrote_cell: bool }      // a visible character cell was written ("draws")
-//!
-//! fn feed(&mut self, bytes: &[u8]) -> Fed;       // also returns before such a final byte
-//! fn feed_final(&mut self, byte: u8);            // lets the stopped sequence happen
-//! fn take_notes(&mut self) -> Vec<ScreenNote>;
-//! /// Primary grid blank, cursor home, full scroll region, origin mode off. Modes, pen,
-//! /// character sets, tab stops, and the saved cursor are untouched. Not during a sequence.
+//! /// Something the consumed bytes did, stamped with the offset (within the bytes of this
+//! /// `feed` call) of the last byte of the sequence that did it.
+//! enum ScreenNote {
+//!     /// DECSET/DECRST 47, 1047, 1049 changed the grid. While the alternate grid is shown,
+//!     /// `primary_row` and `primary_cursor` still read the hidden primary grid.
+//!     AltScreen { entered: bool },
+//!     /// ED 2 or ED 3 on the primary grid. `erased` holds the visible rows ED 2 removed,
+//!     /// top first, trimmed like harvested rows; they are not put into scrolled rows.
+//!     Cleared { scrollback: bool, erased: Vec<Row>, cursor: CursorState },
+//!     /// RIS. `erased` as above; `was_alt` if it also ended the alternate screen.
+//!     Reset { erased: Vec<Row>, cursor: CursorState, was_alt: bool },
+//!     Title(Option<String>),      // OSC 0/2 and the title stack, already sanitised
+//!     Bell,
+//! }
+//! /// `feed` returns right after a sequence that raised `AltScreen`, `Cleared`, or `Reset`
+//! /// (as it does at `MAX_PENDING_ROWS`), so the caller can act before the next byte.
+//! fn feed(&mut self, bytes: &[u8]) -> Fed;
+//! struct Fed { consumed: usize, touched: bool, drew: bool }   // by effect, as in watch.rs
+//! fn take_notes(&mut self) -> Vec<(usize, ScreenNote)>;
+//! fn primary_row(&self, row: u16) -> Row;
+//! fn primary_cursor(&self) -> CursorState;
+//! /// Between sequences only (`at_sequence_boundary`). Primary grid blank in the default
+//! /// background, cursor at row 0 column 0, full scroll region, origin mode off, and the
+//! /// REP character forgotten. The saved-cursor slot keeps its pen and character sets and
+//! /// gets row 0, column 0. Everything else is untouched.
 //! fn clean_primary(&mut self);
-//! fn at_sequence_boundary(&self) -> bool;        // between sequences and characters
+//! fn at_sequence_boundary(&self) -> bool;
 //! ```
 
 mod inner;
@@ -209,7 +281,7 @@ use inner::{Cx, Inner};
 pub use marker::{CommandText, MarkerVerifier, RejectAll, VerifiedEvent, VerifiedMarker};
 pub use watch::MAX_TITLE_BYTES;
 
-/// Size of the slices [`SessionEngine::feed`] takes its input in.
+/// Largest piece of input [`SessionEngine::feed`] hands on at once.
 pub const FEED_SLICE: usize = 1024;
 
 /// OSC numbers the engine asks the scanner for besides the standard ones: OSC 9 (working
@@ -217,6 +289,7 @@ pub const FEED_SLICE: usize = 1024;
 const EXTRA_OSC: [u32; 2] = [9, 777];
 
 const CAN: u8 = 0x18;
+const ESC: u8 = 0x1b;
 
 /// Settings of a [`SessionEngine`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -237,8 +310,8 @@ pub struct EngineConfig {
     /// Idle time after which output without shell integration starts a new block. Default
     /// 30 min (spec §5.4, tunable).
     pub idle_timeout: Duration,
-    /// Work one [`SessionEngine::feed`] call does at most, in bytes; see "Bounds" in the
-    /// module documentation. Default 64 KiB.
+    /// Work one [`SessionEngine::feed`] call does at most, in units of one plain byte; see
+    /// "Bounds" in the module documentation. Default 64 KiB.
     pub max_bytes_per_step: usize,
 }
 
@@ -410,6 +483,9 @@ pub enum Desync {
 pub struct EngineMemory {
     /// Number of blocks in the document.
     pub blocks: usize,
+    /// Bytes the document holds: its entries, its index, and the command lines and working
+    /// directories of its commands.
+    pub document_bytes: usize,
     /// Heap bytes all row stores report together.
     pub store_bytes: usize,
     /// Heap bytes of each block that has history, in document order, so that a retention
@@ -426,6 +502,8 @@ pub struct EngineMemory {
 pub struct SessionEngine<V: VtScreen, S: RowStore + Default> {
     scanner: MarkerScanner,
     inner: Inner<V, S>,
+    /// Work units of the last `feed` call.
+    last_feed_work: usize,
 }
 
 impl<V: VtScreen, S: RowStore + Default> std::fmt::Debug for SessionEngine<V, S> {
@@ -453,7 +531,7 @@ impl<V: VtScreen, S: RowStore + Default> SessionEngine<V, S> {
         let scanner = MarkerScanner::new(config.scan).with_extra_osc(&EXTRA_OSC);
         let segmenter = Segmenter::new(config.seg, ids);
         let inner = Inner::new(Document::new(document, session), segmenter, config, verifier)?;
-        Ok(Self { scanner, inner })
+        Ok(Self { scanner, inner, last_feed_work: 0 })
     }
 
     /// Processes the next PTY output bytes, in order (spec §5.3), and returns how many were
@@ -469,20 +547,29 @@ impl<V: VtScreen, S: RowStore + Default> SessionEngine<V, S> {
         events: &mut Vec<EngineEvent>,
         replies: &mut Vec<u8>,
     ) -> usize {
-        let Self { scanner, inner } = self;
+        let Self { scanner, inner, last_feed_work } = self;
         replies.append(&mut inner.late_replies);
         if bytes.is_empty() {
             return 0;
         }
-        inner.note_output(now);
         let mut cx = Cx { now, events, replies };
+        inner.begin_feed(&mut cx);
         let budget = inner.step_budget();
-        let mut used = 0;
-        let mut work = 0;
-        while used < bytes.len() && work < budget {
-            let len = (bytes.len() - used).min(FEED_SLICE).min(budget - work);
-            inner.extra_work = 0;
-            let mut chunks = scanner.feed(&bytes[used..used + len]).peekable();
+        // What one byte can cost at most besides itself: a line feed that scrolls a row off.
+        let per_byte = 1 + inner.row_cost();
+        let mut used: usize = 0;
+        loop {
+            let work = used.saturating_add(inner.work);
+            if used == bytes.len() || work >= budget {
+                *last_feed_work = work;
+                break;
+            }
+            let rest = &bytes[used..];
+            // A piece holds at most one escape sequence, and its other bytes cannot use more
+            // than what is left of the budget.
+            let most = ((budget - work) / per_byte).clamp(1, FEED_SLICE).min(rest.len());
+            let len = memchr::memchr(ESC, &rest[1..most]).map_or(most, |next| next + 1);
+            let mut chunks = scanner.feed(&rest[..len]).peekable();
             while let Some(chunk) = chunks.next() {
                 match chunk {
                     Chunk::Vt(vt) => {
@@ -497,10 +584,15 @@ impl<V: VtScreen, S: RowStore + Default> SessionEngine<V, S> {
                 }
             }
             used += len;
-            work = work.saturating_add(len).saturating_add(inner.extra_work);
         }
         inner.finish_call(&mut cx);
         used
+    }
+
+    /// Work units the last [`feed`](Self::feed) call used; see "Bounds" in the module
+    /// documentation. For fairness accounting and tests.
+    pub fn last_feed_work(&self) -> usize {
+        self.last_feed_work
     }
 
     /// The PTY was resized. The active region's screen reflows by the VT library's rules,
@@ -620,6 +712,7 @@ impl<V: VtScreen, S: RowStore + Default> SessionEngine<V, S> {
         let block_store_bytes = self.inner.store_bytes();
         EngineMemory {
             blocks: self.inner.document().len(),
+            document_bytes: self.inner.document_bytes(),
             store_bytes: block_store_bytes.iter().map(|(_, bytes)| bytes).sum(),
             block_store_bytes,
             transient_bytes: self.inner.transient_bytes() + self.scanner.buffered(),

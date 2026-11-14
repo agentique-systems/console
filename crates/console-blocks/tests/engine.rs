@@ -967,6 +967,49 @@ fn a_resize_touches_the_active_screen_and_no_closed_block() {
     assert_eq!(desyncs(&rig.events), []);
 }
 
+#[test]
+fn rows_pushed_off_the_hidden_primary_grid_are_kept_when_the_alt_screen_ends() {
+    // Review finding 1: a shrinking resize while the alt screen is shown scrolls rows of the
+    // primary grid into the VT library's history; they come out with the leaving sequence.
+    let mut rig = Rig::new(20, 6);
+    rig.feed("l0\r\nl1\r\nl2\r\nl3\r\nl4\r\nl5");
+    rig.feed("\x1b[?1049h");
+    rig.engine.resize(20, 3, rig.now, &mut rig.events);
+    rig.feed("\x1b[?1049l");
+    assert_eq!(rig.texts(id(1)), ["l0", "l1", "l2", "l3", "l4", "l5"]);
+}
+
+#[test]
+fn a_row_hint_covers_the_open_line_of_the_history() {
+    // Review finding 2: the last history row of an open logical line can still change.
+    let mut engine: SessionEngine<AlacrittyScreen, BlockHistory> = SessionEngine::new(
+        ResourceId::new(),
+        DocumentId::new(),
+        config(10, 3),
+        Box::new(fake_verifier),
+        sequential_ids(),
+    )
+    .expect("a screen");
+    let (mut events, mut replies) = (Vec::new(), Vec::new());
+    let stream = [v("P"), "$ ".into(), v("X;cat"), "abcdefghijklmnopqrstuvwxy\r\n".into()].concat();
+    assert_eq!(engine.feed(stream.as_bytes(), T0, &mut events, &mut replies), stream.len());
+    let output = id(3);
+    engine.resize(20, 3, T0, &mut events);
+    events.clear();
+    assert_eq!(engine.rows(output, 20, 0, 1).expect("the block")[0].text, "abcdefghij");
+
+    assert_eq!(engine.feed(b"x\r\ny\r\nz\r\n", T0, &mut events, &mut replies), 9);
+    assert_eq!(engine.rows(output, 20, 0, 1).expect("the block")[0].text, "abcdefghijklmnopqrst");
+    let hinted_from: Vec<u64> = events
+        .iter()
+        .filter_map(|event| match event.kind {
+            EventKind::RowsChanged { block, first_row, .. } if block == output => Some(first_row),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(hinted_from, [0], "row 0 changed, so the hint starts there");
+}
+
 // ---- 10. synchronized update -------------------------------------------------------------
 
 #[test]

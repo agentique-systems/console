@@ -13,16 +13,24 @@
 //! * the final byte of DECSET/DECRST 47, 1047, 1049, of ED 2 and ED 3, and of RIS, so the
 //!   engine can act exactly before that byte reaches the screen;
 //! * title changes (OSC 0, OSC 2, `CSI 22 t`, `CSI 23 t`);
-//! * for every scanned range: whether a `BEL` rang, whether a *loud* byte occurred, and
-//!   whether a byte occurred that can write a character cell.
+//! * for every scanned range: whether a `BEL` rang, whether a byte *touched* the grid,
+//!   whether a byte can *draw*, and how much work the sequences in it cost the screen.
 //!
-//! **Loud and silent bytes.** A byte is *silent* when it can neither change a cell nor move
-//! the cursor: mode switches, SGR, queries, cursor style, keypad and keyboard modes, charset
-//! selection, OSC and other string sequences, and the C0 controls other than BS, HT, LF, VT,
-//! FF, and CR. Everything else is *loud*, including every sequence this module does not know.
-//! The engine opens a block region with the first loud byte (see the module documentation of
-//! `engine`). The classification depends on the byte stream alone, never on how it is split
-//! into calls.
+//! **Silent, touching, drawing.** Classification is by effect:
+//!
+//! * a *drawing* byte can write a character cell: a printable character, REP, DECALN;
+//! * a *touching* byte changes the grid or the cursor: every drawing byte, the C0 controls
+//!   BS, HT, LF, VT, FF, CR, cursor movement, erasing, scrolling, DECSTBM, restoring the
+//!   cursor (`ESC 8`, `CSI u`, `CSI ? 1048 l`), origin mode (`CSI ? 6 h/l`, which homes the
+//!   cursor), column mode (`CSI ? 3 h/l`, which erases), and every sequence this module
+//!   does not know;
+//! * everything else is *silent*: other mode switches, SGR, queries, cursor style, keypad
+//!   and keyboard modes, charset selection, saving the cursor, tab stops, OSC and other
+//!   string sequences, and the remaining C0 controls.
+//!
+//! The engine opens a block region with the first drawing byte and cleans the grid after
+//! touching bytes (see the module documentation of `engine`). The classification depends
+//! on the byte stream alone, never on how it is split into calls.
 //!
 //! Whether the watcher and the screen agree is checked while the engine runs: the engine
 //! compares the screen's alt-screen flag and its "history cleared" flag with what the watcher
@@ -76,9 +84,7 @@ pub(crate) enum Stop {
 pub(crate) struct StopAt {
     /// Stop as soon as the parser is between sequences and between characters.
     pub safe: bool,
-    /// Stop right after the first loud byte.
-    pub loud: bool,
-    /// Stop right after the first byte that can write a character cell.
+    /// Stop right after the first drawing byte.
     pub draw: bool,
 }
 
@@ -89,13 +95,22 @@ pub(crate) struct Scan {
     pub len: usize,
     /// Set when the scan stopped at a sequence; its final byte is the last scanned byte.
     pub stop: Option<Stop>,
-    /// A loud byte was scanned (for a [`Stop::Special`]: before its final byte).
-    pub loud: bool,
+    /// A byte that changes the grid or moves the cursor was scanned (for a
+    /// [`Stop::Special`]: before its final byte).
+    pub touch: bool,
     /// A byte that can write a character cell was scanned: a printable character, REP, or
-    /// DECALN.
-    pub may_draw: bool,
+    /// DECALN. Implies `touch`.
+    pub draw: bool,
     /// A `BEL` was executed (not one that ends an OSC string).
     pub bell: bool,
+    /// Sequences scanned whose cost grows with the whole grid: erase in display, insert and
+    /// delete line, scroll up and down, DECALN, column mode.
+    pub heavy: u16,
+    /// Sequences scanned whose cost grows with one row: erase in line, insert, delete, and
+    /// erase character, reverse index, and unknown sequences.
+    pub line_ops: u16,
+    /// Characters that REP sequences asked to repeat.
+    pub units: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -135,6 +150,11 @@ struct Sequence {
     first_param: u16,
     /// A parameter is 47, 1047, or 1049.
     alt_screen: bool,
+    /// A parameter is 3 (column mode) or 6 (origin mode).
+    column_mode: bool,
+    origin_mode: bool,
+    /// A parameter is 1048 (save or restore the cursor).
+    saved_cursor: bool,
 }
 
 impl Sequence {
@@ -168,8 +188,12 @@ impl Sequence {
                 if self.params == 0 {
                     self.first_param = self.current;
                 }
-                if matches!(self.current, 47 | 1047 | 1049) {
-                    self.alt_screen = true;
+                match self.current {
+                    47 | 1047 | 1049 => self.alt_screen = true,
+                    3 => self.column_mode = true,
+                    6 => self.origin_mode = true,
+                    1048 => self.saved_cursor = true,
+                    _ => {}
                 }
                 self.params += 1;
             }
@@ -190,7 +214,7 @@ impl Sequence {
 }
 
 /// C0 controls that move the cursor: BS, HT, LF, VT, FF, CR.
-fn loud_control(byte: u8) -> bool {
+fn moving_control(byte: u8) -> bool {
     (0x08..=0x0d).contains(&byte)
 }
 
@@ -199,8 +223,8 @@ fn printable(byte: u8) -> bool {
     byte >= 0x20 && byte != 0x7f
 }
 
-fn loud_ground(byte: u8) -> bool {
-    printable(byte) || loud_control(byte)
+fn touching(byte: u8) -> bool {
+    printable(byte) || moving_control(byte)
 }
 
 /// Decodes and sanitises a title (spec §8.1): UTF-8 with replacement, no control characters,
@@ -303,21 +327,15 @@ impl Watcher {
                     pos += 1;
                 } else {
                     let mut text = &rest[..if stop_at.safe { 1 } else { run }];
-                    if stop_at.loud
-                        && !out.loud
-                        && let Some(first) = text.iter().position(|&b| loud_ground(b))
-                    {
-                        text = &text[..=first];
-                    }
                     if stop_at.draw
-                        && !out.may_draw
+                        && !out.draw
                         && let Some(first) = text.iter().position(|&b| printable(b))
                     {
                         text = &text[..=first];
                     }
                     out.bell |= memchr(BEL, text).is_some();
-                    out.loud |= text.iter().any(|&b| loud_ground(b));
-                    out.may_draw |= text.iter().any(|&b| printable(b));
+                    out.touch |= text.iter().any(|&b| touching(b));
+                    out.draw |= text.iter().any(|&b| printable(b));
                     pos += text.len();
                 }
             } else {
@@ -328,7 +346,7 @@ impl Watcher {
                     break;
                 }
             }
-            if (stop_at.loud && out.loud) || (stop_at.draw && out.may_draw) {
+            if stop_at.draw && out.draw {
                 break;
             }
             if stop_at.safe {
@@ -348,8 +366,8 @@ impl Watcher {
     fn execute(byte: u8, out: &mut Scan) {
         if byte == BEL {
             out.bell = true;
-        } else if loud_control(byte) {
-            out.loud = true;
+        } else if moving_control(byte) {
+            out.touch = true;
         }
     }
 
@@ -469,8 +487,8 @@ impl Watcher {
                         0x00..=0x1f => Self::execute(byte, out),
                         0x40..=0x7e => {
                             self.state = State::Ground;
-                            // Not on the silent list: loud.
-                            out.loud = true;
+                            // The VT parser drops the sequence; unknown to this module.
+                            out.touch = true;
                         }
                         _ => {}
                     }
@@ -534,14 +552,21 @@ impl Watcher {
             (b'c', []) => return Some(Stop::Special(Special::Reset)),
             // DECALN fills the screen.
             (b'8', [b'#']) => {
-                out.loud = true;
-                out.may_draw = true;
+                out.touch = true;
+                out.draw = true;
+                out.heavy = out.heavy.saturating_add(1);
             }
-            // Keypad modes, string terminator, save cursor, identify terminal.
-            (b'=' | b'>' | b'\\' | b'7' | b'Z', []) => {}
+            // Keypad modes, string terminator, save cursor, identify terminal, set tab stop.
+            (b'=' | b'>' | b'\\' | b'7' | b'Z' | b'H', []) => {}
             // Character set designation.
             (b'B' | b'0', [b'(' | b')' | b'*' | b'+']) => {}
-            _ => out.loud = true,
+            // Reverse index can scroll the region down.
+            (b'M', []) => {
+                out.touch = true;
+                out.line_ops = out.line_ops.saturating_add(1);
+            }
+            // Index, next line, restore cursor, and whatever else there is.
+            _ => out.touch = true,
         }
         None
     }
@@ -550,8 +575,9 @@ impl Watcher {
         self.sequence.end_value(true);
         let sequence = self.sequence;
         if sequence.ignoring {
-            // The VT parser drops the sequence. It is not on the silent list, so it is loud.
-            out.loud = true;
+            // The VT parser drops the sequence; unknown to this module, so it counts as
+            // touching.
+            out.touch = true;
             return None;
         }
         match (byte, sequence.intermediates()) {
@@ -559,11 +585,23 @@ impl Watcher {
                 if sequence.alt_screen {
                     return Some(Stop::Special(Special::AltSwitch));
                 }
+                // Column mode erases the screen; origin mode homes the cursor, set or reset;
+                // DECRST 1048 restores the cursor.
+                if sequence.column_mode {
+                    out.touch = true;
+                    out.heavy = out.heavy.saturating_add(1);
+                }
+                if sequence.origin_mode || (byte == b'l' && sequence.saved_cursor) {
+                    out.touch = true;
+                }
             }
             (b'J', []) => match sequence.first_param {
                 2 => return Some(Stop::Special(Special::Clear { scrollback: false })),
                 3 => return Some(Stop::Special(Special::Clear { scrollback: true })),
-                _ => out.loud = true,
+                _ => {
+                    out.touch = true;
+                    out.heavy = out.heavy.saturating_add(1);
+                }
             },
             (b't', []) => match sequence.first_or(1) {
                 22 => {
@@ -584,17 +622,38 @@ impl Watcher {
             },
             // REP repeats the last printed character.
             (b'b', []) => {
-                out.loud = true;
-                out.may_draw = true;
+                out.touch = true;
+                out.draw = true;
+                out.units = out.units.saturating_add(u32::from(sequence.first_or(1)));
             }
+            // Insert and delete line, scroll up and down: the whole region moves.
+            (b'L' | b'M' | b'S' | b'T', []) => {
+                out.touch = true;
+                out.heavy = out.heavy.saturating_add(1);
+            }
+            // Erase in line, insert, delete, and erase character: one row.
+            (b'K' | b'@' | b'P' | b'X', []) => {
+                out.touch = true;
+                out.line_ops = out.line_ops.saturating_add(1);
+            }
+            // Cursor movement and the scroll region: constant cost.
+            (
+                b'A' | b'B' | b'C' | b'D' | b'E' | b'F' | b'G' | b'H' | b'I' | b'Z' | b'a' | b'd'
+                | b'e' | b'f' | b'`' | b'r' | b'u',
+                [],
+            ) => out.touch = true,
             // ANSI modes, SGR and key-modifier options, status and attribute queries.
             (b'h' | b'l', []) | (b'm' | b'n' | b'c', _) => {}
-            // Mode queries, cursor style, kitty keyboard protocol, save cursor.
+            // Mode queries, cursor style, kitty keyboard protocol, save cursor, tab stops.
             (b'p', [b'$'] | [b'?', b'$'])
             | (b'q', [b' '])
             | (b'u', [b'?' | b'=' | b'>' | b'<'])
-            | (b's', []) => {}
-            _ => out.loud = true,
+            | (b's' | b'g', [])
+            | (b'W', [b'?']) => {}
+            _ => {
+                out.touch = true;
+                out.line_ops = out.line_ops.saturating_add(1);
+            }
         }
         None
     }
@@ -627,9 +686,12 @@ mod tests {
             let scan = watcher.scan(&bytes[pos..], StopAt::default());
             assert!(scan.len > 0, "a scan of non-empty input makes progress");
             pos += scan.len;
-            total.loud |= scan.loud;
-            total.may_draw |= scan.may_draw;
+            total.touch |= scan.touch;
+            total.draw |= scan.draw;
             total.bell |= scan.bell;
+            total.heavy += scan.heavy;
+            total.line_ops += scan.line_ops;
+            total.units += scan.units;
             if let Some(stop) = scan.stop {
                 stops.push((pos - 1, stop));
             }
@@ -644,7 +706,13 @@ mod tests {
 
     fn flags(bytes: &[u8]) -> (bool, bool, bool) {
         let (_, scan) = scan_all(&mut Watcher::default(), bytes);
-        (scan.loud, scan.may_draw, scan.bell)
+        (scan.touch, scan.draw, scan.bell)
+    }
+
+    /// (grid-wide sequences, row-wide sequences, repeated characters) of `bytes`.
+    fn costs(bytes: &[u8]) -> (u16, u16, u32) {
+        let (_, scan) = scan_all(&mut Watcher::default(), bytes);
+        (scan.heavy, scan.line_ops, scan.units)
     }
 
     const ALT: Stop = Stop::Special(Special::AltSwitch);
@@ -751,49 +819,82 @@ mod tests {
     }
 
     #[test]
-    fn silent_bytes_are_told_from_loud_ones() {
-        // (loud, may_draw, bell)
+    fn bytes_are_classified_by_their_effect() {
+        // (touch, draw, bell)
         for silent in [
             &b"\x1b[?2004h\x1b[?25l\x1b[4h"[..],
             b"\x1b[0;1;38;2;1;2;3m\x1b[m",
             b"\x1b]0;title\x07\x1b]8;;http://x\x1b\\",
-            b"\x1b=\x1b>\x1b(B\x1b)0\x1b7",
+            b"\x1b=\x1b>\x1b(B\x1b)0\x1b7\x1bH",
             b"\x1b[6n\x1b[c\x1b[>c\x1b[?2026$p\x1b[4$p",
-            b"\x1b[2 q\x1b[>5u\x1b[<u\x1b[=1;1u\x1b[?u\x1b[s\x1b[22t",
+            b"\x1b[2 q\x1b[>5u\x1b[<u\x1b[=1;1u\x1b[?u\x1b[s\x1b[22t\x1b[?5W",
             b"\x1bP+q544e\x1b\\\x1b^pm\x1b\\",
             b"\x00\x0e\x0f\x18\x1a\x7f",
+            // Saving the cursor changes nothing that shows.
+            b"\x1b[?1048h",
         ] {
             assert_eq!(flags(silent), (false, false, false), "{silent:?}");
         }
         assert_eq!(flags(b"\x07"), (false, false, true));
         assert_eq!(flags(b"\x1b]0;t\x07"), (false, false, false), "BEL ends the OSC");
         assert_eq!(flags(b"\x1b[\x07m"), (false, false, true), "BEL inside a CSI rings");
-        for loud in [&b"\r"[..], b"\n", b"\x08", b"\t", b"\x1b[H", b"\x1b[5A", b"\x1b[K", b"\x1b8"]
-        {
-            assert_eq!(flags(loud), (true, false, false), "{loud:?}");
+        for touching in [
+            &b"\r"[..],
+            b"\n",
+            b"\x08",
+            b"\t",
+            b"\x1b[H",
+            b"\x1b[5A",
+            b"\x1b[K",
+            b"\x1b[J",
+            b"\x1b[1J",
+            b"\x1b8",
+            b"\x1bM",
+            b"\x1bD",
+            b"\x1b[r",
+            b"\x1b[u",
+            b"\x1b[3S",
+            // A CR inside a CSI moves the cursor.
+            b"\x1b[3\rm",
+            // Restoring the cursor moves it; origin mode homes it, set or reset; column mode
+            // erases the screen.
+            b"\x1b[?1048l",
+            b"\x1b[?6h",
+            b"\x1b[?6l",
+            b"\x1b[?25;6h",
+            b"\x1b[?3h",
+            b"\x1b[?3l",
+            // Unknown and ignored sequences.
+            b"\x1b[5y",
+            b"\x1b[1<m",
+        ] {
+            assert_eq!(flags(touching), (true, false, false), "{touching:?}");
         }
-        assert_eq!(flags(b"\x1bM\x1b[r\x1b[u"), (true, false, false));
-        assert_eq!(flags(b"\x1b[3\rm"), (true, false, false), "CR inside a CSI moves");
-        for draws in [&b"x"[..], b" ", "é".as_bytes(), b"\xff", b"\x1b[5b", b"\x1b#8"] {
+        for draws in [&b"x"[..], b" ", "\u{e9}".as_bytes(), b"\xff", b"\x1b[5b", b"\x1b#8"] {
             assert_eq!(flags(draws), (true, true, false), "{draws:?}");
         }
-        // Unknown and ignored sequences count as loud.
-        assert_eq!(flags(b"\x1b[5y"), (true, false, false));
-        assert_eq!(flags(b"\x1b[1<m"), (true, false, false));
+    }
+
+    #[test]
+    fn sequences_report_what_they_cost_the_screen() {
+        // (grid-wide, row-wide, repeated characters)
+        assert_eq!(costs(b"plain text\r\n\x1b[31m\x1b[5;5H"), (0, 0, 0));
+        assert_eq!(costs(b"\x1b[J\x1b[1J\x1b[5S\x1b[2L\x1b[M\x1b[T\x1b#8\x1b[?3h"), (8, 0, 0));
+        assert_eq!(costs(b"\x1b[K\x1b[5X\x1b[P\x1b[@\x1bM\x1b[5y"), (0, 6, 0));
+        assert_eq!(costs(b"x\x1b[b\x1b[500b\x1b[0b"), (0, 0, 502));
+        assert_eq!(costs(b"\x1b[65535b\x1b[99999b"), (0, 0, 131_070));
     }
 
     #[test]
     fn a_scan_stops_where_it_is_asked_to() {
         let mut watcher = Watcher::default();
-        let loud = StopAt { loud: true, ..StopAt::default() };
-        let scan = watcher.scan(b"\x1b[?25l\x1b[mab", loud);
-        assert_eq!((scan.len, scan.loud), (10, true));
-        let scan = watcher.scan(b"\x1b[31m\x1b[Hab", loud);
-        assert_eq!((scan.len, scan.loud, scan.may_draw), (8, true, false));
-
         let draw = StopAt { draw: true, ..StopAt::default() };
-        let scan = watcher.scan(b"\r\n\x1b[Hxy", draw);
-        assert_eq!((scan.len, scan.may_draw), (6, true));
+        let scan = watcher.scan(b"\x1b[?25l\x1b[m\r\n\x1b[Hxy", draw);
+        assert_eq!((scan.len, scan.touch, scan.draw), (15, true, true));
+        let scan = watcher.scan(b"y\x1b[31m\x1b[4bz", draw);
+        assert_eq!((scan.len, scan.draw), (1, true));
+        let scan = watcher.scan(b"\x1b[31m\x1b[4bz", draw);
+        assert_eq!((scan.len, scan.draw, scan.units), (9, true, 4), "REP draws");
 
         // A safe point is between sequences and between characters.
         let safe = StopAt { safe: true, ..StopAt::default() };
@@ -874,16 +975,23 @@ mod tests {
             for cut in cuts {
                 let (stops, scan) = scan_all(&mut split, &stream[start..cut]);
                 found.extend(stops.into_iter().map(|(at, stop)| (at + start, stop)));
-                flags.loud |= scan.loud;
-                flags.may_draw |= scan.may_draw;
+                flags.touch |= scan.touch;
+                flags.draw |= scan.draw;
                 flags.bell |= scan.bell;
+                flags.heavy += scan.heavy;
+                flags.line_ops += scan.line_ops;
+                flags.units += scan.units;
                 start = cut;
             }
             proptest::prop_assert_eq!(found, expected);
             proptest::prop_assert_eq!(split.title(), whole.title());
             proptest::prop_assert_eq!(
-                (flags.loud, flags.may_draw, flags.bell),
-                (expected_flags.loud, expected_flags.may_draw, expected_flags.bell)
+                (flags.touch, flags.draw, flags.bell),
+                (expected_flags.touch, expected_flags.draw, expected_flags.bell)
+            );
+            proptest::prop_assert_eq!(
+                (flags.heavy, flags.line_ops, flags.units),
+                (expected_flags.heavy, expected_flags.line_ops, expected_flags.units)
             );
             proptest::prop_assert_eq!(split.at_safe_point(), whole.at_safe_point());
         }
