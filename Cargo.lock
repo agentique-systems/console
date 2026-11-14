@@ -590,7 +590,7 @@ version = "0.1.0"
 source = "git+https://github.com/zed-industries/zed?rev=e8bc16acee5ae1937600d571d441c4b5d7b0d288#e8bc16acee5ae1937600d571d441c4b5d7b0d288"
 dependencies = [
  "anyhow",
- "criterion",
+ "criterion 0.8.2",
  "libc",
  "perf-event2",
 ]
@@ -1018,6 +1018,17 @@ dependencies = [
 [[package]]
 name = "console-benchmarks"
 version = "0.1.0"
+dependencies = [
+ "bytes",
+ "console-protocol",
+ "criterion 0.7.0",
+ "proptest",
+ "prost",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "console-blocks"
@@ -1065,6 +1076,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "console-protocol",
+ "proptest",
  "prost",
  "rustix",
  "sha2 0.11.1",
@@ -1318,6 +1330,27 @@ dependencies = [
 
 [[package]]
 name = "criterion"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1c047a62b0cc3e145fa84415a3191f628e980b194c2755aa12300a4e6cbd928"
+dependencies = [
+ "anes",
+ "cast",
+ "ciborium",
+ "clap",
+ "criterion-plot 0.6.0",
+ "itertools 0.13.0",
+ "num-traits",
+ "oorandom",
+ "regex",
+ "serde",
+ "serde_json",
+ "tinytemplate",
+ "walkdir",
+]
+
+[[package]]
+name = "criterion"
 version = "0.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "950046b2aa2492f9a536f5f4f9a3de7b9e2476e575e05bd6c333371add4d98f3"
@@ -1327,7 +1360,7 @@ dependencies = [
  "cast",
  "ciborium",
  "clap",
- "criterion-plot",
+ "criterion-plot 0.8.2",
  "itertools 0.13.0",
  "num-traits",
  "oorandom",
@@ -1339,6 +1372,16 @@ dependencies = [
  "serde_json",
  "tinytemplate",
  "walkdir",
+]
+
+[[package]]
+name = "criterion-plot"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b1bcc0dc7dfae599d84ad0b1a55f80cde8af3725da8313b528da95ef783e338"
+dependencies = [
+ "cast",
+ "itertools 0.13.0",
 ]
 
 [[package]]

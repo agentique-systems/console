@@ -1,0 +1,81 @@
+{
+  "schema_version": 1,
+  "metric": "M-03.codec.decode.1mib.throughput",
+  "unit": "MB/s",
+  "direction": "higher_is_better",
+  "gate": "p50",
+  "summary": {
+    "count": 2000,
+    "min": 116.7627137463913,
+    "p50": 233.8474025974026,
+    "p95": 263.6360217614762,
+    "p99": 272.56032762240477,
+    "max": 290.8410775528266,
+    "mean": 229.93499633627795
+  },
+  "repeats": [
+    {
+      "count": 2000,
+      "min": 116.7627137463913,
+      "p50": 233.8474025974026,
+      "p95": 263.6360217614762,
+      "p99": 272.56032762240477,
+      "max": 290.8410775528266,
+      "mean": 229.93499633627795
+    },
+    {
+      "count": 2000,
+      "min": 112.95369345950998,
+      "p50": 233.09061488673137,
+      "p95": 263.15440440440443,
+      "p99": 272.242789830684,
+      "max": 282.6179853794883,
+      "mean": 230.78537483997818
+    },
+    {
+      "count": 2000,
+      "min": 56.82937110555073,
+      "p50": 239.92447922608318,
+      "p95": 269.99897296325776,
+      "p99": 277.43582302192436,
+      "max": 289.12182782986446,
+      "mean": 234.63349822582126
+    }
+  ],
+  "conditions": {
+    "batch": "1 messages per sample; values are batch means",
+    "codec": "console_protocol::FrameCodec (prost), 4-byte length prefix",
+    "dataset": "rows-delta-c1.0-v1 seed 0xc0ffee20261114: console.v1.ServerFrame { document_delta } holding the smallest number of distinct 24-row RowsDelta ops with a payload of at least 1 MiB",
+    "excludes": "pipe I/O, system calls, wake-ups, producing or applying the delta",
+    "frame_bytes": "1051565",
+    "includes": "codec work only, one thread, hot caches, reused buffers",
+    "machine_shared": "yes - shared with 7 other agent workers and an IDE, the one build slot was held by this run, background CPU load was not controlled",
+    "operation": "FrameCodec::decode + drop",
+    "repeats": "3",
+    "samples": "2000",
+    "selection": "summary = the repeat with the median P50 (upper median if even)",
+    "timer": "std::time::Instant",
+    "timer_step_ns": "100",
+    "warmup_samples": "200"
+  },
+  "machine": {
+    "os": "Microsoft Windows 10 Home",
+    "os_build": "10.0.19045.6466",
+    "arch": "x86_64",
+    "cpu_model": "AMD Ryzen 5 5600X 6-Core Processor",
+    "logical_cores": 12,
+    "ram_bytes": 17093017600,
+    "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
+    "target": "x86_64-pc-windows-msvc",
+    "profile": "release",
+    "opt_level": "3",
+    "debug_assertions": false,
+    "git_commit": "6486662fcc2f6980a0129dd700575bc205fca9f5",
+    "git_dirty": false,
+    "realtime_av": true,
+    "display_hz": 165,
+    "process_priority": "BelowNormal",
+    "cpu_load_percent": 43,
+    "codegen_units": "23"
+  }
+}

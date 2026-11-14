@@ -26,6 +26,9 @@ windows = { workspace = true, features = [
   "Win32_System_IO",
   "Win32_System_JobObjects",
   "Win32_System_Pipes",
+  "Win32_System_Registry",
+  "Win32_System_RemoteDesktop",
+  "Win32_System_SystemInformation",
   "Win32_System_Threading",
 ] }
 
@@ -35,6 +38,7 @@ rustix = { workspace = true, features = ["fs", "net", "process"] }
 [dev-dependencies]
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+proptest.workspace = true
 
 [lints]
 workspace = true
@@ -45,6 +49,7 @@ workspace = true
 workspace = true
 
 # Tests read the pipe's type flags back with NtQueryInformationFile.
+# WP M1-04 (procenv): tests compare against CreateEnvironmentBlock and ExpandEnvironmentStringsW.
 [target.'cfg(windows)'.dev-dependencies.windows]
 workspace = true
-features = ["Wdk_Storage_FileSystem"]
+features = ["Wdk_Storage_FileSystem", "Win32_System_Environment"]

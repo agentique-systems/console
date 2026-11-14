@@ -45,7 +45,7 @@ Status: `todo` → `running` → `review` → `merged` (or `blocked`). One row p
 | M0-06 | crate-implementer | `consoled` skeleton + `console-client` + toy resource | todo (needs 01, 02) | | |
 | M0-07 | ui-implementer | GPUI window skeleton, headless tests, AccessKit check | **merged** (adb3ff7) | removed | APPROVE_WITH_FOLLOWUPS; gate passed on main |
 | M0-08 | test-hardener | Benchmark harness + protobuf delta benchmark | review | worktree-agent-aa9471e24b22ffb5a | pending |
-| M0-09 | crate-implementer | `cargo xtask` hygiene/ci/bootstrap + CI workflow | review | worktree-agent-ae91f60ae0b71d2d2 | pending |
+| M0-09 | crate-implementer | `cargo xtask` hygiene/ci/bootstrap + CI workflow | fix round 1 | worktree-agent-ae91f60ae0b71d2d2 | CHANGES_REQUIRED: dependency-direction check missed optional features; dev-dependency rule, TOML parsing, workflow ConPTY step, README parity wording |
 | M0-10 | ui-implementer | GUI ↔ daemon: toy resource view, reconnect | todo (needs 06, 07) | | |
 | M0-11 | test-hardener | Daemon integration harness: GUI-kill survival, job breakaway, reconnect | todo (needs 06) | | |
 | M1-01 | crate-implementer | `console-blocks`: segmentation state machine + block document (started early; needs only C-0.3) | fix round 1 | worktree-agent-aa9102a52737da723 | CHANGES_REQUIRED: unverified markers could close verified blocks; ADR-021 decisions (cmd command blocks, clear-as-command, LF kept) |

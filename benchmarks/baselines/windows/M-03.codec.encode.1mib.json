@@ -1,0 +1,81 @@
+{
+  "schema_version": 1,
+  "metric": "M-03.codec.encode.1mib",
+  "unit": "ns/msg",
+  "direction": "lower_is_better",
+  "gate": "p50",
+  "summary": {
+    "count": 2000,
+    "min": 2714800.0,
+    "p50": 3109000.0,
+    "p95": 3645100.0,
+    "p99": 4079500.0,
+    "max": 9883500.0,
+    "mean": 3160202.75
+  },
+  "repeats": [
+    {
+      "count": 2000,
+      "min": 2769100.0,
+      "p50": 3365200.0,
+      "p95": 4763700.0,
+      "p99": 6169600.0,
+      "max": 13306700.0,
+      "mean": 3557491.0
+    },
+    {
+      "count": 2000,
+      "min": 2691300.0,
+      "p50": 3092200.0,
+      "p95": 3604600.0,
+      "p99": 3929700.0,
+      "max": 4413100.0,
+      "mean": 3136020.6
+    },
+    {
+      "count": 2000,
+      "min": 2714800.0,
+      "p50": 3109000.0,
+      "p95": 3645100.0,
+      "p99": 4079500.0,
+      "max": 9883500.0,
+      "mean": 3160202.75
+    }
+  ],
+  "conditions": {
+    "batch": "1 messages per sample; values are batch means",
+    "codec": "console_protocol::FrameCodec (prost), 4-byte length prefix",
+    "dataset": "rows-delta-c1.0-v1 seed 0xc0ffee20261114: console.v1.ServerFrame { document_delta } holding the smallest number of distinct 24-row RowsDelta ops with a payload of at least 1 MiB",
+    "excludes": "pipe I/O, system calls, wake-ups, producing or applying the delta",
+    "frame_bytes": "1051565",
+    "includes": "codec work only, one thread, hot caches, reused buffers",
+    "machine_shared": "yes - shared with 7 other agent workers and an IDE, the one build slot was held by this run, background CPU load was not controlled",
+    "operation": "FrameCodec::encode",
+    "repeats": "3",
+    "samples": "2000",
+    "selection": "summary = the repeat with the median P50 (upper median if even)",
+    "timer": "std::time::Instant",
+    "timer_step_ns": "100",
+    "warmup_samples": "200"
+  },
+  "machine": {
+    "os": "Microsoft Windows 10 Home",
+    "os_build": "10.0.19045.6466",
+    "arch": "x86_64",
+    "cpu_model": "AMD Ryzen 5 5600X 6-Core Processor",
+    "logical_cores": 12,
+    "ram_bytes": 17093017600,
+    "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
+    "target": "x86_64-pc-windows-msvc",
+    "profile": "release",
+    "opt_level": "3",
+    "debug_assertions": false,
+    "git_commit": "6486662fcc2f6980a0129dd700575bc205fca9f5",
+    "git_dirty": false,
+    "realtime_av": true,
+    "display_hz": 165,
+    "process_priority": "BelowNormal",
+    "cpu_load_percent": 43,
+    "codegen_units": "23"
+  }
+}
