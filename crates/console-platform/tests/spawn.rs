@@ -27,7 +27,8 @@ const LOG_ENV: &str = "CONSOLE_PLATFORM_TEST_LOG";
 const DIR_ENV: &str = "CONSOLE_PLATFORM_TEST_DIR";
 const STAY_ENV: &str = "CONSOLE_PLATFORM_TEST_STAY";
 const WAIT_ENV: &str = "CONSOLE_PLATFORM_TEST_WAIT";
-const NO_HELPER_ENV: &str = "CONSOLE_PLATFORM_TEST_NO_HELPER";
+/// Which broker helper the launcher uses: unset for the real one, `none`, or `broken`.
+const HELPER_ENV: &str = "CONSOLE_PLATFORM_TEST_HELPER";
 const INHERIT_ENV: &str = "CONSOLE_PLATFORM_TEST_INHERIT";
 const MARK_ENV: &str = "CONSOLE_PLATFORM_TEST_MARK";
 
@@ -99,7 +100,16 @@ fn launcher() -> i32 {
         std::io::stdin().read_line(&mut go).expect("read go");
     }
     let log = PathBuf::from(std::env::var_os(LOG_ENV).expect("log path"));
-    let helper = std::env::var_os(NO_HELPER_ENV).is_none().then(helper);
+    let helper = match std::env::var(HELPER_ENV).as_deref() {
+        Ok("none") => None,
+        // An executable that never calls `broker_helper_main`: the broker starts it, and it
+        // exits without doing anything.
+        Ok("broken") => Some(BrokerHelper {
+            program: PathBuf::from(std::env::var_os("ComSpec").expect("ComSpec")),
+            args: vec!["/d".into(), "/c".into(), "rem".into()],
+        }),
+        _ => Some(helper()),
+    };
     match spawn_detached_with(&daemon_command(&log), helper.as_ref()) {
         Ok(spawned) => println!(
             "{}spawned pid={} method={:?} console={}",
@@ -311,8 +321,8 @@ fn job_probe() {
 struct JobCase {
     /// Kill-on-close jobs to put the launcher in, outermost first; `true` allows breakaway.
     jobs: &'static [bool],
-    /// Whether the launcher may use the broker helper.
-    with_helper: bool,
+    /// The broker helper the launcher uses: `""` for the real one, `"none"`, or `"broken"`.
+    helper: &'static str,
     /// The `SpawnMethod` the launcher must report.
     method: &'static str,
     /// Whether the daemon must survive the closing of the jobs.
@@ -334,8 +344,8 @@ fn run_job_case(dir: &Path, case: &JobCase) -> Result<(), String> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    if !case.with_helper {
-        command.env(NO_HELPER_ENV, "1");
+    if !case.helper.is_empty() {
+        command.env(HELPER_ENV, case.helper);
     }
     let mut launcher = ChildGuard(command.spawn().map_err(|e| format!("spawn launcher: {e}"))?);
     let stdout = Lines::spawn(launcher.0.stdout.take().unwrap());
@@ -386,6 +396,11 @@ fn run_job_case(dir: &Path, case: &JobCase) -> Result<(), String> {
         if proc::win::in_any_job(report.pid) != Some(false) {
             return Err("the daemon is still a member of a job".to_owned());
         }
+        // Brief test 7 again, for the methods where the launcher itself creates the daemon:
+        // the launcher is dead, so its pipe ends only stay open if the daemon inherited them.
+        if !stdout.wait_eof(Duration::from_secs(10)) {
+            return Err("the daemon holds a copy of the launcher's stdout pipe".to_owned());
+        }
         let described = proc::wait_for_marked_line(&log, "daemon", Duration::from_secs(30))
             .ok_or_else(|| "the daemon wrote nothing to its log".to_owned())?;
         if field(&described, "pid") != Some(report.pid.to_string().as_str())
@@ -406,7 +421,7 @@ fn run_job_case(dir: &Path, case: &JobCase) -> Result<(), String> {
 
 #[cfg(windows)]
 const CASE_BREAKAWAY_ALLOWED: JobCase =
-    JobCase { jobs: &[true], with_helper: true, method: "Breakaway", survives: true };
+    JobCase { jobs: &[true], helper: "", method: "Breakaway", survives: true };
 
 /// Brief test 6, first half (Spike C): a launcher in a kill-on-close job **without**
 /// breakaway spawns the daemon; the job is closed; the daemon is alive and reports `Broker`.
@@ -414,7 +429,7 @@ const CASE_BREAKAWAY_ALLOWED: JobCase =
 #[test]
 fn daemon_survives_kill_on_close_job_without_breakaway_through_the_broker() {
     let dir = tempfile::tempdir().unwrap();
-    let case = JobCase { jobs: &[false], with_helper: true, method: "Broker", survives: true };
+    let case = JobCase { jobs: &[false], helper: "", method: "Broker", survives: true };
     run_job_case(dir.path(), &case).unwrap();
 }
 
@@ -478,8 +493,7 @@ fn scenario() -> i32 {
 #[test]
 fn partial_breakaway_from_nested_jobs_falls_back_to_the_broker() {
     let dir = tempfile::tempdir().unwrap();
-    let case =
-        JobCase { jobs: &[false, true], with_helper: true, method: "Broker", survives: true };
+    let case = JobCase { jobs: &[false, true], helper: "", method: "Broker", survives: true };
     run_job_case(dir.path(), &case).unwrap();
 }
 
@@ -489,6 +503,20 @@ fn partial_breakaway_from_nested_jobs_falls_back_to_the_broker() {
 #[test]
 fn without_a_broker_the_spawn_reports_inside_job() {
     let dir = tempfile::tempdir().unwrap();
-    let case = JobCase { jobs: &[false], with_helper: false, method: "InsideJob", survives: false };
+    let case = JobCase { jobs: &[false], helper: "none", method: "InsideJob", survives: false };
     run_job_case(dir.path(), &case).unwrap();
+}
+
+/// "If no broker works, start inside the job and return `InsideJob`": here the broker starts a
+/// helper that does nothing. The launcher must notice, fall back, and say so; exactly one
+/// daemon runs.
+#[cfg(windows)]
+#[test]
+fn a_failing_broker_falls_back_to_inside_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let case = JobCase { jobs: &[false], helper: "broken", method: "InsideJob", survives: false };
+    run_job_case(dir.path(), &case).unwrap();
+    let log = std::fs::read_to_string(dir.path().join("daemon.log")).unwrap_or_default();
+    let daemons = log.lines().filter(|line| line.contains("@@ daemon ")).count();
+    assert!(daemons <= 1, "more than one daemon was started:\n{log}");
 }
