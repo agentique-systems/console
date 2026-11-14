@@ -9,6 +9,7 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::time::Duration;
 
 use console_domain::{BlockKind, DocumentId};
 use console_protocol::pb;
@@ -66,6 +67,8 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
+/// The cost of a frame does not depend on the time.
+const T0: Duration = Duration::ZERO;
 const ROW: u64 = 20;
 const COLS: u32 = 120;
 const ROWS_PER_BLOCK: u64 = 3;
@@ -123,7 +126,7 @@ fn settled_view(blocks: u64) -> DocumentView {
 
     view.scroll_to_offset(blocks / 2 * ROWS_PER_BLOCK * ROW + ROW);
     for _ in 0..64 {
-        let requests = view.frame(15 * ROW).requests;
+        let requests = view.frame(T0, 15 * ROW).requests;
         if requests.is_empty() {
             return view;
         }
@@ -142,7 +145,7 @@ fn settled_view(blocks: u64) -> DocumentView {
                 first_row: fetch.first_row,
                 rows,
             };
-            view.apply_rows(&fetch, &response).expect("a valid row response");
+            view.apply_rows(T0, &fetch, &response).expect("a valid row response");
         }
     }
     panic!("the view never stopped asking");
@@ -170,7 +173,7 @@ fn frame_cost(view: &mut DocumentView) -> Cost {
         view.index().reset_node_visits();
         view.reset_block_visits();
         let (bytes, calls) = (BYTES.get(), CALLS.get());
-        let plan = view.frame(15 * ROW);
+        let plan = view.frame(T0, 15 * ROW);
         let cost = Cost {
             node_visits: 0,
             block_visits: 0,

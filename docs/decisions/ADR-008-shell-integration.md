@@ -94,7 +94,11 @@ Research: `docs/progress/research/M1-research.md` sections R1 and R2.
   accepted; the adversary this channel defends against is a program the user runs, not code the
   user loads into the shell.
 
-## Amendment B (Proposed 2026-11-14; needs the human's decision, STATUS Q7) — rekey at hello
+## Amendment B (Accepted 2026-11-14) — rekey at hello
+
+Decided by the lead on the human's delegation ("we need to build Console in a way that is safe
+and secure; the rest is up to you"). It replaces decision 4's claim that removing the variable
+keeps child processes from inheriting the secret.
 
 **Problem.** Decision 4 says the script removes the nonce from the environment "so child
 processes do not inherit it". That does not hold for everything that runs before the script:
@@ -130,7 +134,14 @@ random source in every script (PowerShell `RandomNumberGenerator`, bash ≥ 5.1 
 `/dev/urandom`, zsh, fish); the nonce still travels in clear in the PTY stream, so the rule
 that OSC 7711 payloads are kept out of everything stored, logged, or shown (STATUS F-41)
 stays. The changed PowerShell bootstrap must run once under the machine owner's antivirus with
-their consent before it is adopted.
+their consent before it is adopted (given by delegation on 2026-11-14).
+
+**Rule for security software (binding).** Console's launch lines and scripts are never tuned
+against an antivirus. A new or changed integrated launch is run as it is designed; if security
+software refuses or flags it, the run stops at the first refusal, no variant is tried to get
+past the detection, and the design is reconsidered (or a false positive is reported to the
+vendor by the human). The withdrawn profile-loading launch (commit 552e733 on the M1-06 branch)
+is never run again and is kept out of `main`'s history.
 
 **Independent of the choice:** an integrated launch can be refused by security software on any
 user's machine at any time. The session host falls back to a plain, non-integrated spawn when

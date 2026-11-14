@@ -43,7 +43,7 @@ fn history() -> Daemon {
 /// A view that has applied deltas `1..=upto` of `daemon`, in order.
 fn applied(daemon: &Daemon, upto: u64) -> DocumentView {
     let mut view = view();
-    view.frame(0);
+    view.frame(T0, 0);
     view.apply_subscribe(&replay(0)).unwrap();
     for seq in 1..=upto {
         assert_eq!(view.apply_delta(&daemon.delta(seq)), Ok(DeltaOutcome::Applied));
@@ -112,7 +112,7 @@ fn a_gap_is_detected_and_nothing_of_the_delta_is_applied() {
     assert_eq!(request, view.subscribe_request());
     // Deltas that still arrive before the response do not ask again.
     assert_eq!(view.apply_delta(&daemon.delta(9)), Ok(DeltaOutcome::Gap { expected: 4, got: 9 }));
-    assert!(view.frame(0).requests.is_empty());
+    assert!(view.frame(T0, 0).requests.is_empty());
 }
 
 #[test]
@@ -196,7 +196,7 @@ fn a_replay_that_starts_earlier_is_harmless_and_one_that_starts_later_is_refused
     // Resuming after what the view has would skip deltas for good.
     let error = view.apply_subscribe(&replay(9));
     assert_eq!(error, Err(ViewError::ResumeAhead { asked: 7, got: 9 }));
-    assert_eq!(view.sync_state(), SyncState::Subscribing);
+    assert_eq!(view.sync_state(), SyncState::AwaitingSnapshot { ignored_replays: 0 });
     assert!(subscribe_of(&mut view).force_snapshot, "the view asks for a snapshot instead");
     assert_same(&view, &applied(&daemon, 7));
 }
@@ -204,7 +204,7 @@ fn a_replay_that_starts_earlier_is_harmless_and_one_that_starts_later_is_refused
 #[test]
 fn a_reconnect_forgets_a_half_received_snapshot_and_fetches_in_flight() {
     let mut view = subscribed(2, vec![info(1, 30)]);
-    assert_eq!(fetches(&view.frame(0).requests).len(), 2);
+    assert_eq!(fetches(&view.frame(T0, 0).requests).len(), 2);
     assert_eq!(view.inflight_fetches(), 2);
     let page = page(9, 0, 2, vec![info(5, 1)], true);
     view.apply_subscribe(&page).unwrap();
@@ -217,5 +217,5 @@ fn a_reconnect_forgets_a_half_received_snapshot_and_fetches_in_flight() {
     assert_eq!(order(&view), vec![bid(1), bid(2)]);
     assert_eq!(view.last_seq(), 11);
     // The rows are asked for again on the new connection.
-    assert!(!fetches(&view.frame(0).requests).is_empty());
+    assert!(!fetches(&view.frame(T0, 0).requests).is_empty());
 }

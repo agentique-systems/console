@@ -1,17 +1,18 @@
 //! Wire → view conversions. Everything here validates and bounds: a peer that is newer,
-//! older, or faulty gets a typed error or a capped value, never a panic and never an
-//! allocation larger than the limits of [`super::types`].
+//! older, or faulty gets a typed error, a capped value, or a block marked unreadable, never a
+//! panic and never an allocation larger than the limits of [`super::types`].
 
 use std::borrow::Cow;
 
-use console_domain::{BlockId, BlockKind, CommandMeta, DocumentId, Timestamp};
+use console_domain::{
+    BlockId, BlockKind, BlockLifecycle, CommandMeta, DocumentId, EnvPath, ExitInfo, Timestamp,
+};
 use console_protocol::convert::{lifecycle_from_wire, trust_from_wire};
 use console_protocol::pb;
 
 use super::types::{
-    BlockView, ColorData, CursorData, CursorShapeData, MAX_ALT_SCREEN_ROW_BYTES,
-    MAX_ALT_SCREEN_ROWS, MAX_COMMAND_BYTES, MAX_KIND_ID_BYTES, MAX_PATH_BYTES, RowData, RunData,
-    ViewError,
+    BlockView, ColorData, CursorData, CursorShapeData, MAX_ALT_SCREEN_ROWS, MAX_COMMAND_BYTES,
+    MAX_KIND_ID_BYTES, MAX_PATH_BYTES, MAX_ROW_BYTES, RowData, RunData, Truncated, ViewError,
 };
 
 /// Reads a document id.
@@ -46,53 +47,68 @@ fn clip(text: &str, max: usize) -> (&str, bool) {
     (&text[..end], true)
 }
 
-/// Reads a `BlockInfo`. An unknown kind is kept (`kind == None`); an unknown trust value is
-/// `Unverified`; an unknown lifecycle or contradictory command metadata is an error. Strings
-/// over their limits are cut or dropped and the block is marked `truncated`.
+/// Reads a `BlockInfo`. Only an id that is not an id is an error: without it the view
+/// cannot tell which block is meant.
+///
+/// Everything else degrades the one block (spec §8.2), not the message:
+/// - an unknown kind is kept (`kind == None`);
+/// - an unknown trust value is `Unverified`;
+/// - a lifecycle this build does not know, or command metadata that contradicts itself,
+///   marks the block `unreadable`: it is shown as an Error block, with lifecycle
+///   `Interrupted` and without the contradictory exit status;
+/// - strings over their limits are cut or dropped and flagged in `truncated`.
 pub(super) fn block_view(info: &pb::BlockInfo) -> Result<BlockView, ViewError> {
-    let mut truncated = false;
+    let mut truncated = Truncated::default();
+    let mut unreadable = false;
+    let lifecycle = lifecycle_from_wire(info.lifecycle).unwrap_or_else(|_| {
+        unreadable = true;
+        BlockLifecycle::Interrupted
+    });
+    let command = info.command.as_ref().map(|meta| {
+        // Copy only what is kept, so that an oversized string is never duplicated.
+        let text = meta.command.as_deref().map(|text| clip(text, MAX_COMMAND_BYTES));
+        truncated.command = text.is_some_and(|(_, cut)| cut);
+        let cwd = meta.cwd.as_ref().filter(|cwd| {
+            cwd.path.len() <= MAX_PATH_BYTES && cwd.wsl_distro.len() <= MAX_PATH_BYTES
+        });
+        truncated.cwd = meta.cwd.is_some() && cwd.is_none();
+        let exit = match (meta.exit_code, meta.exit_unknown) {
+            (Some(code), false) => Some(ExitInfo::Code(code)),
+            (None, true) => Some(ExitInfo::Unknown),
+            (None, false) => None,
+            // Both an exit code and "no exit code was received": nothing is inferred.
+            (Some(_), true) => {
+                unreadable = true;
+                None
+            }
+        };
+        Box::new(CommandMeta {
+            command: text.map(|(text, _)| text.to_owned()),
+            cwd: cwd.cloned().map(EnvPath::from),
+            started_at: meta.started_ms.map(Timestamp),
+            ended_at: meta.ended_ms.map(Timestamp),
+            exit,
+        })
+    });
+    // An unreadable block is shown as an Error block whatever its kind.
     let kind = BlockKind::from_id(&info.kind);
     // A known kind borrows its static id: no allocation per block.
     let kind_id = match kind {
         Some(kind) => Cow::Borrowed(kind.id()),
         None => {
             let (id, cut) = clip(&info.kind, MAX_KIND_ID_BYTES);
-            truncated |= cut;
+            truncated.kind = cut;
             Cow::Owned(id.to_owned())
         }
-    };
-    let command = match &info.command {
-        Some(meta) => {
-            // Copy only what is kept, so that an oversized string is never duplicated.
-            let text = meta.command.as_deref().map(|text| clip(text, MAX_COMMAND_BYTES));
-            truncated |= text.is_some_and(|(_, cut)| cut);
-            let cwd = meta.cwd.as_ref().filter(|cwd| {
-                cwd.path.len() <= MAX_PATH_BYTES && cwd.wsl_distro.len() <= MAX_PATH_BYTES
-            });
-            truncated |= meta.cwd.is_some() && cwd.is_none();
-            let bounded = pb::CommandMeta {
-                command: text.map(|(text, _)| text.to_owned()),
-                cwd: cwd.cloned(),
-                started_ms: meta.started_ms,
-                ended_ms: meta.ended_ms,
-                exit_code: meta.exit_code,
-                exit_unknown: meta.exit_unknown,
-            };
-            let meta =
-                CommandMeta::try_from(bounded).map_err(|_| ViewError::BadBlock("command"))?;
-            Some(Box::new(meta))
-        }
-        None => None,
     };
     Ok(BlockView {
         id: block_id("block_id", &info.block_id)?,
         parent: opt_block_id("parent_id", &info.parent_id)?,
-        kind,
+        kind: kind.filter(|_| !unreadable),
         kind_id,
         schema_version: info.schema_version,
         trust: trust_from_wire(info.trust),
-        lifecycle: lifecycle_from_wire(info.lifecycle)
-            .map_err(|_| ViewError::BadBlock("lifecycle"))?,
+        lifecycle,
         created_at: Timestamp(info.created_ms),
         updated_at: Timestamp(info.updated_ms),
         revision: info.revision,
@@ -101,6 +117,7 @@ pub(super) fn block_view(info: &pb::BlockInfo) -> Result<BlockView, ViewError> {
         command,
         cursor: info.cursor.as_ref().map(cursor),
         truncated,
+        unreadable,
     })
 }
 
@@ -118,9 +135,18 @@ fn color(color: Option<&pb::Color>) -> ColorData {
     }
 }
 
-/// Reads a row. Cannot fail: text is already valid UTF-8 and every number is clamped.
-pub(super) fn row(row: &pb::Row) -> RowData {
-    RowData {
+/// Bytes a wire row will hold once converted: its text plus its style runs.
+pub(super) fn row_bytes(row: &pb::Row) -> usize {
+    row.text.len().saturating_add(row.runs.len().saturating_mul(size_of::<RunData>()))
+}
+
+/// Reads a row. Refuses one of more than [`MAX_ROW_BYTES`]; every number is clamped.
+pub(super) fn row(row: &pb::Row) -> Result<RowData, ViewError> {
+    let bytes = row_bytes(row);
+    if bytes > MAX_ROW_BYTES {
+        return Err(ViewError::RowTooLarge(bytes));
+    }
+    Ok(RowData {
         text: row.text.clone(),
         runs: row
             .runs
@@ -134,7 +160,12 @@ pub(super) fn row(row: &pb::Row) -> RowData {
             })
             .collect(),
         soft_wrapped: row.soft_wrapped,
-    }
+    })
+}
+
+/// Reads rows, refusing them all when one is too large.
+pub(super) fn rows(rows: &[pb::Row]) -> Result<Vec<RowData>, ViewError> {
+    rows.iter().map(row).collect()
 }
 
 /// Reads a cursor.
@@ -159,7 +190,7 @@ pub(super) struct AltPatch {
 
 /// Reads an alt-screen delta: `None` when it says the alt screen is off. Refuses a screen of
 /// more than [`MAX_ALT_SCREEN_ROWS`] rows, rows outside the screen, and a row of more than
-/// [`MAX_ALT_SCREEN_ROW_BYTES`].
+/// [`MAX_ROW_BYTES`].
 pub(super) fn alt_screen(alt: &pb::AltScreenDelta) -> Result<Option<AltPatch>, ViewError> {
     if !alt.active {
         return Ok(None);
@@ -175,18 +206,11 @@ pub(super) fn alt_screen(alt: &pb::AltScreenDelta) -> Result<Option<AltPatch>, V
             limit: u64::from(alt.rows),
         });
     }
-    for row in &alt.changed_rows {
-        let bytes =
-            row.text.len().saturating_add(row.runs.len().saturating_mul(size_of::<RunData>()));
-        if bytes > MAX_ALT_SCREEN_ROW_BYTES {
-            return Err(ViewError::AltScreenRowTooLarge(bytes));
-        }
-    }
     Ok(Some(AltPatch {
         cols: alt.cols,
         rows: alt.rows,
         first_row: alt.first_row,
-        changed: alt.changed_rows.iter().map(row).collect(),
+        changed: rows(&alt.changed_rows)?,
         cursor: alt.cursor.as_ref().map(cursor),
     }))
 }
