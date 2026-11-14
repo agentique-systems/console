@@ -12,6 +12,7 @@ default-members = [
   "crates/console-protocol",
   "crates/console-platform",
   "crates/console-pty",
+  "crates/console-render",
   "crates/console-terminal",
   "crates/console-store",
   "xtask",
@@ -36,6 +37,7 @@ console-input = { path = "crates/console-input" }
 console-protocol = { path = "crates/console-protocol" }
 console-platform = { path = "crates/console-platform" }
 console-pty = { path = "crates/console-pty" }
+console-render = { path = "crates/console-render" }
 console-terminal = { path = "crates/console-terminal" }
 console-store = { path = "crates/console-store" }
 console-ui = { path = "crates/console-ui" }
@@ -79,9 +81,17 @@ undocumented_unsafe_blocks = "deny"
 [profile.dev]
 debug = "line-tables-only"
 
+# Third-party packages are pinned to a fixed codegen-units value so that their artifacts are
+# identical for every checkout. scripts/cargo-slot.ps1 sets a different value per checkout for
+# the workspace's own crates, which keeps worktrees from reusing each other's artifacts in the
+# shared target directory (cargo keys workspace members by workspace-relative path).
 [profile.dev.package."*"]
+codegen-units = 16
 debug = false
 opt-level = 1
+
+[profile.release.package."*"]
+codegen-units = 16
 
 [profile.release]
 lto = "thin"
