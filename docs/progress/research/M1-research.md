@@ -1,0 +1,111 @@
+# Milestone 1 research notes (scout findings; lead-maintained)
+
+Facts gathered before M1 planning. Each section is copied into the briefs that need it.
+"UNVERIFIED" items must be checked by the worker that relies on them.
+
+## R1 — PowerShell shell integration (7.x and 5.1) · fetched 2026-11-14
+
+- **Hooks.** VS Code wraps `prompt` (emits D, A, cwd, the original prompt, B) and wraps
+  `PSConsoleHostReadLine` to emit the command text and then C. The wrap is installed only when
+  PSReadLine is loaded, and the script exits unless the session is in `FullLanguage` mode.
+  Without PSReadLine there is no C and no command text.
+  https://raw.githubusercontent.com/microsoft/vscode/main/src/vs/workbench/contrib/terminal/common/scripts/shellIntegration.ps1
+- Windows Terminal's documented sample is prompt-only (no C).
+  https://learn.microsoft.com/en-us/windows/terminal/tutorials/shell-integration
+- WezTerm documents only an OSC 7 prompt; upstream Ghostty has no PowerShell integration.
+- The `PSConsoleHostReadLine` wrap is the most robust choice (inference). `-NonInteractive`
+  behaviour: UNVERIFIED.
+- **Command text** = the return value of the wrapped `PSConsoleHostReadLine`.
+- **Exit status.** VS Code: `[int]!$global:?` (0/1 only), sent only when the history Id changed.
+  Windows Terminal: 0 if `$?`; -1 if `$Error[0].InvocationInfo.HistoryId` equals the last
+  history Id; otherwise `$LastExitCode`.
+- **Windows PowerShell 5.1.** `` `e `` exists only from PowerShell 6: use `[char]0x1b`. 5.1 ships
+  PSReadLine 2.0.0, which lacks `-Chord`. `$PSStyle` and encoding behaviour: UNVERIFIED.
+- **Launch.** VS Code uses `-noexit -command` to dot-source a file, wrapped in try/catch on 5.1
+  to swallow policy errors. The `Restricted` policy (Windows client default) blocks script files
+  and profiles but permits individual commands, so Console's bootstrap must be **inline text**
+  (spec §5.4), and dot-sourcing `$PROFILE` still obeys the policy.
+  https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_execution_policies
+- **Double-loading risk.** VS Code never dot-sources the profile, which implies the profile
+  loads automatically with `-NoExit -Command` unless `-NoProfile` is passed. Spec §5.4's wording
+  ("bootstrap that dot-sources the user's `$PROFILE`") would then load it twice. UNVERIFIED:
+  the M1 worker must test both forms and choose one; record it in ADR-008.
+- **Length limit.** `CreateProcessW` command line ≤ 32,767 characters; `-EncodedCommand` is
+  Base64 of UTF-16LE, so about 12k script characters (inference).
+- **Nonce.** VS Code passes `VSCODE_NONCE` in the environment, copies it to a global, then nulls
+  the variable; any PowerShell code in the session can still read it.
+- **Cwd.** VS Code uses private `633;P;Cwd=`; Windows Terminal uses OSC 9;9; WezTerm uses OSC 7.
+
+## R4 — Windows session environment and input · fetched 2026-11-14
+
+`T/` = https://github.com/microsoft/terminal/blob/main/
+
+- **Environment at spawn (spec §6.6).** `CreateEnvironmentBlock(&mut env, Some(token), false)`
+  returns the user's block without inheriting the caller's; free with `DestroyEnvironmentBlock`
+  (`windows::Win32::System::Environment`). UNVERIFIED: that it re-reads the registry on every
+  call, merges PATH, expands `REG_EXPAND_SZ`, and covers volatile keys; cargo feature name.
+  Windows Terminal does **not** use it: `til::env::regenerate()` reads HKLM
+  `Session Manager\Environment`, HKCU `Environment`, `Volatile Environment` and
+  `Volatile Environment\{SessionId}`, expands `REG_EXPAND_SZ` in a second pass, and concatenates
+  `Path`/`LibPath`/`Os2LibPath` (T/src/inc/til/env.h; called from `ConptyConnection::Initialize`
+  when `reloadEnvironmentVariables` is set). The spec wording ("rebuilt from the registry … with
+  PATH merged") matches the Terminal approach: implement that, test against
+  `CreateEnvironmentBlock` as an oracle.
+- **UTF-8 code page.** `CreatePseudoConsole` documents only `PSEUDOCONSOLE_INHERIT_CURSOR`; the
+  pipes are always UTF-8. Windows Terminal sets no code page. Inference: the child or the shell
+  bootstrap must call `SetConsoleCP`/`SetConsoleOutputCP` (e.g. `chcp 65001`, or
+  `[Console]::OutputEncoding` in PowerShell). UNVERIFIED: whether `HKCU\Console\CodePage`
+  applies under ConPTY; the code page cmd and PowerShell 5.1 start with (presumably OEM).
+- **win32-input-mode.** Spec: T/doc/specs/%234999%20-%20Improved%20keyboard%20handling%20in%20Conpty.md.
+  ConPTY always requests `CSI ? 9001 h`; a terminal may ignore it. Windows Terminal then sends
+  every key, including key-ups, as records (`_makeWin32Output`, T/src/terminal/input/terminalInput.cpp).
+  Conhost still parses plain input and synthesises keys via `VkKeyScanW`
+  (T/src/terminal/parser/InputStateMachineEngine.cpp); plain VT loses Ctrl+Break, key-ups, and
+  exact modifiers (inference). Paste is raw filtered text, wrapped in `ESC[200~`/`ESC[201~` only
+  when bracketed paste is enabled (`ControlCore::PasteText`). IME text: UNVERIFIED.
+- **AltGr.** Windows Terminal treats Ctrl+Alt as AltGr when the codepoint is > 0x20 and != 0x7f;
+  LeftCtrl counts as a real Ctrl only if pressed more than 50 ms apart from RightAlt
+  (terminalInput.cpp). `altGrAliasing` off suppresses character lookup for Ctrl+Alt without AltGr.
+- **Ctrl+C.** Byte 0x03 becomes a Ctrl+'C' key (`WriteCtrlKey` → `HandleGenericKeyEvent`); with
+  `ENABLE_PROCESSED_INPUT` it raises `CTRL_C_EVENT` and is not queued. Win32 records take the
+  same path; `VK_CANCEL` raises `CTRL_BREAK_EVENT` regardless of mode.
+- Not checked: whether Windows 10 19045's in-box conhost matches `main` (WP M0-04 measures it).
+
+## R3 — WSL session host mechanics · fetched 2026-11-14 (nothing was run locally)
+
+`W/` = https://github.com/microsoft/WSL/blob/master/src/windows/
+
+- **Stdio of `wsl.exe --exec`.** With non-console handles the relay is a raw byte loop: no CRLF
+  or UTF conversion, EOF on broken pipe, stdout and stderr on separate sockets
+  (W/common/relay.cpp, svccomm.cpp, WslClient.cpp). `--exec` skips the shell; the default mode
+  runs `/bin/bash -c`. `wsl.exe` reads stdin eagerly (microsoft/WSL#42094) and waits for stdin
+  to close (nodejs/node#18431). UNVERIFIED: behaviour with large or fast binary streams.
+- **Installing the host binary.** Writes through `\wsl$` act as the distro default user with
+  umask 022 (https://learn.microsoft.com/en-us/windows/wsl/file-permissions), so the file lands
+  0644 and still needs a chmod (inference). Piping bytes to
+  `wsl.exe --exec /bin/sh -c 'cat >f && chmod 700 f'` does both in one step. The spec also
+  forbids touching the store over `\wsl.localhost` (§10.1); prefer the pipe route.
+  UNVERIFIED: robustness on locked-down distros.
+- **Enumeration.** `wsl.exe --list` output is UTF-16LE without BOM; the environment variable
+  `WSL_UTF8=1` switches it to UTF-8 (microsoft/WSL#4607). Columns: `*`/space, NAME, STATE,
+  VERSION, padded to the longest name. Registry `Lxss\{GUID}` holds State, Version, BasePath,
+  Flags, DefaultUid (W/service/exe/DistributionRegistration.cpp). On this machine:
+  `HKCU\Software\Microsoft\Windows\CurrentVersion\Lxss` lists `Ubuntu` and `docker-desktop`,
+  both `Version=2`, `State=1` (lead probe, 2026-11-14). Meaning of State values: UNVERIFIED.
+- **WSLENV.** Colon-separated `NAME/flags`; `/p` path, `/l` list, `/u` Win32→WSL only, `/w`
+  WSL→Win32 only (https://learn.microsoft.com/en-us/windows/wsl/filesystems). `wsl.exe` passes
+  its own environment block to the service; delivery to an `--exec` process: UNVERIFIED.
+  The session nonce can instead travel inside the framed channel (spec §5.4 allows "directly by
+  the session host"), which avoids the question.
+- **Lifetime.** `vmIdleTimeout` 60000 ms (Windows 11 only), `instanceIdleTimeout` 15000 ms
+  (https://learn.microsoft.com/en-us/windows/wsl/wsl-config). When the channel closes `wsl.exe`
+  exits with code 1 (W/common/interop.cpp). Pipe EOF on `wsl --shutdown` is inferred;
+  keep-alive of the distro by a non-console process: UNVERIFIED.
+- **Building the musl host from Windows.** cargo-zigbuild 0.24.1 (2026-11-04) ships Windows
+  binaries. `linker = "rust-lld"` plus `rustup target add x86_64-unknown-linux-musl` works from
+  Windows for crates with no C dependencies (https://github.com/KodrAus/rust-cross-compile), so
+  Zig may be unnecessary if `console-wsl-host` stays pure Rust; aarch64 this way: UNVERIFIED.
+- **The local `wsl.exe` hang.** A maintainer traced a similar hang to WslService blocked on HNS
+  endpoint enumeration (microsoft/WSL#12793); a Docker Desktop link is unconfirmed. Safe
+  diagnostics: `Get-HnsNetwork`, `collect-wsl-logs.ps1` (needs Administrator). Do not restart
+  HNS mid-hang. This stays an open question for the human (STATUS.md Q2).
