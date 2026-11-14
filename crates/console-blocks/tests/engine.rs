@@ -1696,6 +1696,25 @@ fn cursor_movement_alone_opens_no_block_and_the_next_region_starts_clean() {
 }
 
 #[test]
+fn a_region_reports_its_cursor_row_as_soon_as_it_owns_the_screen() {
+    // A command's output region opens with the command, before any byte: its one row, where
+    // the cursor is, must be hinted, or a client would not know it exists.
+    let mut rig = Rig::new(40, 6);
+    rig.feed([o("A"), o("C")].concat());
+    let (command, output) = (id(1), id(2));
+    assert_eq!(
+        rig.take(),
+        [
+            opened(command, Command, None, Trust::Unverified),
+            opened(output, TerminalOutput, Some(command), Trust::Unverified),
+            rows_changed(output, 0, 1),
+        ]
+    );
+    assert_eq!(rig.texts(output), [""]);
+    assert_eq!(rig.engine.cursor().map(|(block, row, _)| (block, row)), Some((output, 0)));
+}
+
+#[test]
 fn without_integration_blank_lines_alone_open_no_block() {
     let mut rig = Rig::new(40, 6);
     rig.feed("\r\n\r\n");
@@ -2118,6 +2137,9 @@ fn marker_fragment() -> BoxedStrategy<Vec<u8>> {
         4 => open,
         4 => verified,
         1 => bytes_of("\x1b]7711;bad;P\x07"),
+        // A command that starts right after its prompt marker, with nothing in between.
+        1 => Just([o("A"), o("C")].concat().into_bytes()),
+        1 => Just([v("P"), v("X;ls")].concat().into_bytes()),
         1 => bytes_of("\x1b]7;file://h/tmp/x\x07"),
         1 => bytes_of("\x1b]9;9;C:\\x\x1b\\"),
         1 => bytes_of("\x1b]9;hello\x07"),
