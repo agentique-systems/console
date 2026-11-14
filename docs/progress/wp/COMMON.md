@@ -91,6 +91,16 @@ The human works and plays on this PC while agents run. Therefore:
 - **Performance numbers taken while the machine is busy are indicative only.** Say so; do not
   present them as passing or failing a spec metric.
 - Use unique file names in the shared scratchpad directory (other agents write there too).
+- **Never generate synthetic load.** No busy-loop processes, stress tools, or "background load"
+  to provoke a flaky test: the machine is shared with a person and with every other agent's
+  builds and timing-sensitive tests (18 leaked busy loops held 11 of 12 cores for 90 minutes
+  on 2026-11-14 and failed other packages' tests). Reproduce under the load that is already
+  there, or raise the iteration count.
+- **A process you start must be one you can stop.** `pwsh` on this machine is a launcher shim:
+  `Start-Process pwsh … -PassThru` returns the shim's ID, and stopping that leaves the real
+  `dotnet pwsh.dll` child running. Start helpers from a test (which holds the child handle or a
+  Job Object), or start `powershell.exe` (a real executable), and verify by command line that
+  nothing of yours is left before you report.
 - **Never act on a process you did not start.** Terminate, signal, or suspend only a process
   your test created and still holds a handle to, or the members of a Job Object your test
   owns. Never kill by name, by a PID read from output or a file, or by walking parent links in
