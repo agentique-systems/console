@@ -5,14 +5,24 @@
 //! | Platform | Endpoint | Access control | Peer check |
 //! |---|---|---|---|
 //! | Windows | named pipe `\\.\pipe\console-<channel>-<SID hash>`, first-instance creation, remote clients rejected | DACL: the user's SID and SYSTEM only | client PID → process token → user SID |
-//! | Linux | Unix socket in `$XDG_RUNTIME_DIR/console/` (fallback `/tmp/console-<uid>/`) | directory `0700`, owned by the user | `SO_PEERCRED` UID |
-//! | macOS | Unix socket in `/tmp/console-<uid>/` | directory `0700`, owned by the user | `getpeereid` UID |
+//! | Linux | Unix socket in `$XDG_RUNTIME_DIR/console/`; without the variable `/run/user/<uid>/console/` if that exists, else `$XDG_STATE_HOME/console/run/` | directory `0700`, owned by the user, parent not writable by others | `SO_PEERCRED` UID |
+//! | macOS | Unix socket in `$TMPDIR/console/` (the per-user temporary directory) | directory `0700`, owned by the user, parent not writable by others | `getpeereid` UID |
 //!
-//! Every implementation gives the same guarantees (spec §6.5): the endpoint is
-//! **user-private**, **peer-authenticated**, **ordered and stream-oriented**, and
-//! **squat-resistant**. Authentication runs in both directions: [`Listener::accept`] returns
-//! only peers that run as the listener's user, and [`connect`] / [`blocking::connect`] refuse
-//! an endpoint that is not served by the caller's own user.
+//! What each implementation enforces (spec §6.5 "user-private, peer-authenticated, ordered,
+//! stream-oriented"):
+//!
+//! * **Listener side.** [`Listener::accept`] hands out a [`Connection`] only for a peer whose
+//!   process token SID (Windows) or socket peer UID (Unix) equals the listener's own. The
+//!   Windows check starts from the client's process ID as the spec prescribes; the pipe's
+//!   DACL, not that check, is what keeps other users from opening the pipe at all.
+//! * **Client side.** [`connect`] and [`blocking::connect`] verify the server the same way
+//!   (server process SID, or socket peer UID) and fail with [`IpcError::PeerRejected`]
+//!   otherwise. On Unix they also refuse a socket directory that is not private.
+//! * **Squatting.** A second listener cannot take a live name: first-instance pipe creation
+//!   on Windows, an exclusive lock next to the socket on Unix.
+//!
+//! Not covered: other processes of the same user (and SYSTEM / root) are inside the trust
+//! zone (spec §13.1) and can connect, or bind a free name.
 //!
 //! * [`Listener`], [`Connection`], [`connect`] — the Tokio transport used by the daemon.
 //! * [`FrameReader`], [`FrameWriter`] — length-prefixed protobuf frames over any async stream,
@@ -82,10 +92,17 @@ pub enum IpcError {
     /// The endpoint exists but accepted no connection within 5 seconds.
     #[error("the endpoint exists but did not accept a connection in time")]
     Busy,
-    /// The directory that holds the Unix socket is not a real directory owned by the current
-    /// user with mode `0700` (spec §6.5 "Access control"). Never returned on Windows.
-    #[error("socket directory {} is not private to the current user", .0.display())]
+    /// The named directory cannot hold the Unix socket safely (spec §6.5 "Access control"):
+    /// the socket directory is not a real directory owned by the current user with mode
+    /// `0700`, or its parent is writable by group or others. Such a directory is refused,
+    /// never repaired. Never returned on Windows.
+    #[error("directory {} is not private to the current user", .0.display())]
     InsecureDirectory(PathBuf),
+    /// The environment names no per-user directory for the Unix socket: `TMPDIR` is unset on
+    /// macOS, or none of `XDG_RUNTIME_DIR`, `/run/user/<uid>`, `XDG_STATE_HOME`, and `HOME`
+    /// is usable on Linux. Never returned on Windows.
+    #[error("no per-user runtime directory is available for the socket")]
+    NoRuntimeDir,
     /// A framing error. Fatal for the connection: the caller must drop it.
     #[error(transparent)]
     Frame(#[from] FrameError),
@@ -150,8 +167,9 @@ impl Listener {
     /// * Windows: creates the first instance of the pipe (`FILE_FLAG_FIRST_PIPE_INSTANCE`,
     ///   `PIPE_REJECT_REMOTE_CLIENTS`) with a DACL that grants access to the user's SID and
     ///   SYSTEM only.
-    /// * Unix: creates the socket directory with mode `0700` if needed, verifies that it is
-    ///   owned by the user, replaces a stale socket file, and binds the socket.
+    /// * Unix: creates the socket directory with mode `0700` if it is missing, refuses one
+    ///   that is not private to the user ([`IpcError::InsecureDirectory`]), replaces a stale
+    ///   socket file, and binds the socket.
     ///
     /// Returns [`IpcError::AddrInUse`] when a live endpoint already exists (spec §13.2).
     pub fn bind(channel: &Channel) -> Result<Listener, IpcError> {
@@ -164,9 +182,10 @@ impl Listener {
 
     /// Waits for the next authenticated peer (spec §13.2 "peer identity check").
     ///
-    /// Returns only peers that run as the listener's user. A peer that fails the check is
-    /// closed before any frame is read and logged at `warn` without payload; `accept` then
-    /// keeps waiting.
+    /// Returns only peers that run as the listener's user. A peer that fails the check gets
+    /// no [`Connection`]: its connection is closed, nothing it sent reaches a
+    /// [`FrameReader`] or any other caller code, and the rejection is logged at `warn`
+    /// without payload. `accept` then keeps waiting.
     ///
     /// Cancel safe: dropping the future loses no connection.
     pub async fn accept(&mut self) -> Result<Connection, IpcError> {
@@ -264,8 +283,9 @@ mod tests {
         assert!(!other.same_user(&me));
     }
 
-    /// Spec §13.2 "peer identity check": a peer that fails it is closed before any frame is
-    /// read, and `accept` keeps waiting. A second OS account is not available to the tests,
+    /// Spec §13.2 "peer identity check": a peer that fails it is closed without a
+    /// `Connection` ever existing for it, and `accept` keeps waiting. A second OS account is
+    /// not available to the tests,
     /// so the listener is told to expect another identity; everything else is the real path.
     #[tokio::test]
     async fn a_rejected_peer_is_closed_and_accept_keeps_waiting() {

@@ -341,6 +341,10 @@ impl Drop for SecurityDescriptor {
 
 /// Creates one instance of the pipe `name` with the DACL described by `sddl`, rejecting
 /// remote clients. With `first`, creation fails if the name already exists (spec §13.2).
+///
+/// The security descriptor and the pipe type belong to the pipe name: the first instance
+/// sets them, and the system does not take them from later instances. Later instances pass
+/// the same values anyway, so there is one way to create an instance.
 fn create_instance(name: &str, sddl: &str, first: bool) -> io::Result<NamedPipeServer> {
     let descriptor = SecurityDescriptor::from_sddl(sddl)?;
     let mut attributes = SECURITY_ATTRIBUTES {
@@ -408,7 +412,11 @@ impl Listener {
                         %reason,
                         "rejected an IPC peer: identity check failed"
                     );
-                    // Dropping the instance closes it before any byte is read.
+                    // Dropping the instance closes the connection. The runtime's pipe
+                    // implementation (mio) starts a read of up to 4 KiB as soon as a client
+                    // connects, so bytes the peer already sent may sit in that internal
+                    // buffer; they are discarded with the instance. No byte reaches a
+                    // `FrameReader`, because no `Connection` is ever made for this peer.
                     drop(pipe);
                 }
             }
@@ -800,32 +808,28 @@ mod tests {
     /// Spec §6.5 / §13.2: the DACL grants access only to the user's SID and SYSTEM.
     #[tokio::test]
     async fn the_pipe_dacl_holds_exactly_the_user_and_system() {
+        // The DACL belongs to the pipe name and is set by its first instance, so reading it
+        // from that instance covers the whole pipe: later instances and client handles would
+        // report the same descriptor whatever they were created with.
         let channel = unique_channel("dacl");
-        let mut listener = Listener::bind(&channel, Identity::current().unwrap()).unwrap();
+        let listener = Listener::bind(&channel, Identity::current().unwrap()).unwrap();
         assert_user_and_system_only(HANDLE(listener.pending.as_raw_handle()));
 
-        // Later instances and the client's view of the pipe carry the same DACL.
-        let (client, accepted) = tokio::join!(connect(&channel), listener.accept());
-        let (Stream::Client(client), _) = client.unwrap() else { panic!("client end expected") };
-        let (Stream::Server(server), _) = accepted.unwrap() else { panic!("server end expected") };
-        assert_user_and_system_only(HANDLE(listener.pending.as_raw_handle()));
-        assert_user_and_system_only(HANDLE(server.as_raw_handle()));
-        assert_user_and_system_only(HANDLE(client.as_raw_handle()));
+        // The evidence for that: an instance created later with a DACL for Everyone still
+        // reports the DACL of the first one.
+        let later = create_instance(&listener.name, "D:P(A;;GA;;;WD)", false).unwrap();
+        assert_user_and_system_only(HANDLE(later.as_raw_handle()));
     }
 
     /// Spec §6.5 / §13.2: remote pipe clients are rejected (`PIPE_REJECT_REMOTE_CLIENTS`).
     #[tokio::test]
     async fn the_pipe_rejects_remote_clients() {
+        // Like the DACL, the type belongs to the pipe name and is fixed by its first
+        // instance, so that is the one to check.
         let channel = unique_channel("remote");
-        let mut listener = Listener::bind(&channel, Identity::current().unwrap()).unwrap();
+        let listener = Listener::bind(&channel, Identity::current().unwrap()).unwrap();
         let first = pipe_type(HANDLE(listener.pending.as_raw_handle()));
         assert_ne!(first & FILE_PIPE_REJECT_REMOTE_CLIENTS, 0, "pipe type {first:#x}");
-
-        // Every later instance is created the same way.
-        let (client, accepted) = tokio::join!(connect(&channel), listener.accept());
-        let (_client, _server) = (client.unwrap(), accepted.unwrap());
-        let later = pipe_type(HANDLE(listener.pending.as_raw_handle()));
-        assert_ne!(later & FILE_PIPE_REJECT_REMOTE_CLIENTS, 0, "pipe type {later:#x}");
 
         // Control: the query does tell the two kinds of pipe apart.
         let control_name = format!("{}-control", listener.name);

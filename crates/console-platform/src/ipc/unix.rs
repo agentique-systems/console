@@ -1,26 +1,30 @@
 //! Linux and macOS endpoint: a Unix domain socket (spec §6.5 transport table, §13.2 "IPC").
 //!
-//! * Location: `$XDG_RUNTIME_DIR/console/<channel>.sock` on Linux, with the fallback
-//!   `/tmp/console-<uid>/<channel>.sock` when the variable is unset. macOS has no runtime
-//!   directory convention, so it always uses `/tmp/console-<uid>/`: a short, per-user path
-//!   that does not depend on the environment, so every process of the user derives the same
-//!   name (the scheme tmux uses).
-//! * Access control: the directory is a real directory (not a symlink), owned by the user,
-//!   with mode `0700`. The listener creates or repairs it; clients only verify it. Because
-//!   nobody else can create a file in that directory, a client that finds a socket there
-//!   knows it belongs to its own user.
+//! * Location: `<runtime dir>/<channel>.sock`, where the runtime directory is never inside a
+//!   world-writable directory such as `/tmp`:
+//!   * Linux: `$XDG_RUNTIME_DIR/console`; without that variable `/run/user/<uid>/console` when
+//!     `/run/user/<uid>` exists; otherwise `$XDG_STATE_HOME/console/run` (default
+//!     `~/.local/state/console/run`).
+//!   * macOS: `$TMPDIR/console`, the per-user temporary directory
+//!     (`_CS_DARWIN_USER_TEMP_DIR`).
+//! * Access control: the directory must be a real directory (not a symlink), owned by the
+//!   user, with mode exactly `0700`, and its parent must not be writable by group or others.
+//!   The listener creates the directory when it is missing; a directory that exists with
+//!   anything else is refused, never repaired, because its contents cannot be trusted. Clients
+//!   make the same check before they connect.
 //! * Peer check: the listener compares the peer's UID (`SO_PEERCRED` on Linux, `getpeereid`
-//!   on macOS, both through `peer_cred`) with its own and drops other users.
+//!   on macOS, both through `peer_cred`) with its own and drops other users. Clients, async
+//!   and blocking, make the same check on the server's UID through one shared code path.
 //! * Squat resistance and stale sockets: a listener holds an exclusive `flock` on
 //!   `<channel>.sock.lock` for its lifetime. Whoever holds the lock may replace a leftover
 //!   socket file; a socket that still accepts connections is never replaced. A listener that
 //!   shuts down removes its socket file and then its lock file.
 
 use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions, Permissions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -77,13 +81,35 @@ impl Identity {
 
 /// The directory that holds the user's sockets (spec §6.5, §10.1 "Runtime").
 ///
-/// `xdg_runtime_dir` is the value of `XDG_RUNTIME_DIR`; pass `None` where the platform does
-/// not use it. A relative or empty value is ignored, as the XDG specification requires.
-fn socket_dir(uid: u32, xdg_runtime_dir: Option<OsString>) -> PathBuf {
-    match xdg_runtime_dir.map(PathBuf::from) {
-        Some(dir) if dir.is_absolute() => dir.join("console"),
-        _ => PathBuf::from(format!("/tmp/console-{uid}")),
+/// A pure function of its inputs, so both platform flavours are tested on every Unix host:
+/// `env` looks up an environment variable and `is_dir` tells whether a directory exists.
+/// Relative or empty variable values are ignored, as the XDG specification requires. No
+/// candidate lies in a world-writable directory.
+fn socket_dir(
+    macos: bool,
+    uid: u32,
+    env: &dyn Fn(&str) -> Option<OsString>,
+    is_dir: &dyn Fn(&Path) -> bool,
+) -> Result<PathBuf, IpcError> {
+    let absolute = |name: &str| env(name).map(PathBuf::from).filter(|path| path.is_absolute());
+    if macos {
+        // The per-user temporary directory (`_CS_DARWIN_USER_TEMP_DIR`), which launchd exports
+        // as `TMPDIR`. A `TMPDIR` that points into a shared directory is caught by the
+        // directory check, not here.
+        return absolute("TMPDIR").map(|tmp| tmp.join("console")).ok_or(IpcError::NoRuntimeDir);
     }
+    if let Some(runtime) = absolute("XDG_RUNTIME_DIR") {
+        return Ok(runtime.join("console"));
+    }
+    // The directory logind creates, for processes that lost the variable (`su`, cron).
+    let run_user = PathBuf::from(format!("/run/user/{uid}"));
+    if is_dir(&run_user) {
+        return Ok(run_user.join("console"));
+    }
+    absolute("XDG_STATE_HOME")
+        .or_else(|| absolute("HOME").map(|home| home.join(".local").join("state")))
+        .map(|state| state.join("console").join("run"))
+        .ok_or(IpcError::NoRuntimeDir)
 }
 
 /// The socket path for `channel` inside `dir`, or `NameTooLong` when it does not fit
@@ -108,8 +134,10 @@ fn lock_path_for(path: &Path) -> PathBuf {
 
 /// The socket directory and socket path for `channel` and the user `me`.
 fn locate(channel: &Channel, me: Identity) -> Result<(PathBuf, PathBuf), IpcError> {
-    let xdg = if cfg!(target_os = "macos") { None } else { std::env::var_os("XDG_RUNTIME_DIR") };
-    let dir = socket_dir(me.uid, xdg);
+    let dir =
+        socket_dir(cfg!(target_os = "macos"), me.uid, &|name| std::env::var_os(name), &|path| {
+            path.is_dir()
+        })?;
     let path = socket_path_in(&dir, channel)?;
     Ok((dir, path))
 }
@@ -123,49 +151,49 @@ pub(super) fn endpoint_name(channel: &Channel) -> Result<String, IpcError> {
 // Directory access control
 // ---------------------------------------------------------------------------------------
 
-/// Verifies that `dir` is a real directory owned by `uid` with no access for group or others.
+/// Verifies the socket directory (spec §6.5 "Access control"):
 ///
-/// With `repair`, a directory owned by the user but with other permission bits is set to
-/// exactly `0700`; without it, such a directory is refused.
-fn check_private_dir(dir: &Path, uid: u32, repair: bool) -> Result<(), IpcError> {
-    // `symlink_metadata` does not follow a symlink at `dir`: a link planted in a shared
-    // parent such as `/tmp` is refused instead of followed.
+/// * `dir` is a real directory, not a symlink, owned by `uid`, with mode exactly `0700`;
+/// * its parent is owned by `uid` or root and not writable by group or others, so nobody
+///   else can rename or replace `dir`. This rules out `/tmp` and every other shared parent.
+///
+/// A directory that fails is refused and never repaired: whatever was put into it while it
+/// was open to others would otherwise be trusted afterwards.
+fn check_private_dir(dir: &Path, uid: u32) -> Result<(), IpcError> {
+    // `symlink_metadata` does not follow a symlink at `dir`.
     let meta = fs::symlink_metadata(dir)?;
-    if !meta.file_type().is_dir() || meta.uid() != uid {
+    if !meta.file_type().is_dir() || meta.uid() != uid || meta.mode() & 0o777 != 0o700 {
         return Err(IpcError::InsecureDirectory(dir.to_path_buf()));
     }
-    if meta.mode() & 0o777 == 0o700 {
-        return Ok(());
-    }
-    if !repair {
+    let Some(parent) = dir.parent() else {
         return Err(IpcError::InsecureDirectory(dir.to_path_buf()));
+    };
+    // The parent may be reached through system symlinks (`/var` on macOS); what counts is
+    // the directory they lead to.
+    let meta = fs::metadata(parent)?;
+    let trusted_owner = meta.uid() == uid || meta.uid() == 0;
+    if !meta.is_dir() || !trusted_owner || meta.mode() & 0o022 != 0 {
+        return Err(IpcError::InsecureDirectory(parent.to_path_buf()));
     }
-    // The directory is the user's own, so nobody else can swap it between the check above
-    // and this call (the shared parent `/tmp` is sticky).
-    fs::set_permissions(dir, Permissions::from_mode(0o700))?;
-    let meta = fs::symlink_metadata(dir)?;
-    if meta.file_type().is_dir() && meta.uid() == uid && meta.mode() & 0o777 == 0o700 {
-        Ok(())
-    } else {
-        Err(IpcError::InsecureDirectory(dir.to_path_buf()))
-    }
+    Ok(())
 }
 
-/// Creates `dir` with mode `0700` if it does not exist, then verifies it (repairing the mode
-/// of a directory the user already owns). The parent directory must exist.
+/// Creates `dir` (and missing parents) with mode `0700` if it does not exist, then verifies
+/// it. An existing directory is only verified.
 fn ensure_private_dir(dir: &Path, uid: u32) -> Result<(), IpcError> {
-    match fs::DirBuilder::new().mode(0o700).create(dir) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(IpcError::Io(e)),
+    if let Err(e) = fs::DirBuilder::new().recursive(true).mode(0o700).create(dir) {
+        // Something that is not a directory is in the way: let the check name it.
+        if fs::symlink_metadata(dir).is_err() {
+            return Err(IpcError::Io(e));
+        }
     }
-    check_private_dir(dir, uid, true)
+    check_private_dir(dir, uid)
 }
 
 /// The client's view of the directory: absent means no daemon; anything but a private
 /// directory of the user is refused.
 fn check_dir_for_connect(dir: &Path, uid: u32) -> Result<(), IpcError> {
-    match check_private_dir(dir, uid, false) {
+    match check_private_dir(dir, uid) {
         Err(IpcError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Err(IpcError::NotRunning),
         other => other,
     }
@@ -340,14 +368,21 @@ fn retry_connect(e: io::Error, deadline: Instant) -> Result<(), IpcError> {
     }
 }
 
-pub(super) async fn connect(channel: &Channel) -> Result<(Stream, Option<u32>), IpcError> {
+/// What every client does before it connects: find the socket and verify its directory.
+fn prepare_connect(channel: &Channel) -> Result<(Identity, PathBuf), IpcError> {
     let me = Identity::current()?;
     let (dir, path) = locate(channel, me)?;
     check_dir_for_connect(&dir, me.uid)?;
+    Ok((me, path))
+}
+
+/// Connects to the socket at `path` and verifies that its server runs as `expected`
+/// (spec §13.1). The one code path behind both the async and the blocking client.
+async fn connect_at(path: &Path, expected: Identity) -> Result<(Stream, Option<u32>), IpcError> {
     let deadline = Instant::now() + BUSY_TIMEOUT;
     let mut delay = BUSY_RETRY_MIN;
     let stream = loop {
-        match UnixStream::connect(&path).await {
+        match UnixStream::connect(path).await {
             Ok(stream) => break stream,
             // A non-blocking connect to a socket with a full backlog fails with EAGAIN on
             // Linux instead of waiting.
@@ -356,10 +391,8 @@ pub(super) async fn connect(channel: &Channel) -> Result<(Stream, Option<u32>), 
         tokio::time::sleep(delay).await;
         delay = (delay * 2).min(BUSY_RETRY_MAX);
     };
-    // The private directory already proves who serves the socket; the credentials confirm it
-    // and give the daemon's PID.
     let cred = stream.peer_cred()?;
-    if !me.same_user(&Identity { uid: cred.uid() }) {
+    if !expected.same_user(&Identity { uid: cred.uid() }) {
         tracing::warn!(
             endpoint = %path.display(),
             peer_uid = cred.uid(),
@@ -369,6 +402,11 @@ pub(super) async fn connect(channel: &Channel) -> Result<(Stream, Option<u32>), 
     }
     let pid = cred.pid().and_then(|pid| u32::try_from(pid).ok());
     Ok((stream, pid))
+}
+
+pub(super) async fn connect(channel: &Channel) -> Result<(Stream, Option<u32>), IpcError> {
+    let (me, path) = prepare_connect(channel)?;
+    connect_at(&path, me).await
 }
 
 // ---------------------------------------------------------------------------------------
@@ -404,24 +442,43 @@ impl BlockingStream {
     }
 }
 
+/// The blocking twin of [`connect_at`]: it runs that same function, including the server-UID
+/// check, on a private current-thread runtime and then hands the socket over as a plain
+/// blocking one.
+///
+/// Peer credentials of a `std` socket are not available in stable Rust, and `block_on` panics
+/// on a thread that already drives a runtime, so the runtime lives on a helper thread of its
+/// own. A connect happens once per client session; the extra thread does not matter.
+fn connect_blocking_at(path: &Path, expected: Identity) -> Result<BlockingStream, IpcError> {
+    let connected = std::thread::scope(|scope| {
+        let helper = scope.spawn(|| -> Result<StdUnixStream, IpcError> {
+            let runtime =
+                tokio::runtime::Builder::new_current_thread().enable_io().enable_time().build()?;
+            let (stream, _pid) = runtime.block_on(connect_at(path, expected))?;
+            // Deregisters the socket from the private runtime before that is dropped.
+            Ok(stream.into_std()?)
+        });
+        helper.join()
+    });
+    let socket = match connected {
+        Ok(result) => result?,
+        Err(_) => return Err(IpcError::Io(io::Error::other("the connect helper thread panicked"))),
+    };
+    // Tokio's sockets are non-blocking; this stream's reads and writes must block.
+    socket.set_nonblocking(false)?;
+    Ok(BlockingStream { socket })
+}
+
 pub(super) fn connect_blocking(channel: &Channel) -> Result<BlockingStream, IpcError> {
-    let me = Identity::current()?;
-    let (dir, path) = locate(channel, me)?;
-    // The server's identity is established by the directory: only the user can create a
-    // socket inside a `0700` directory the user owns.
-    check_dir_for_connect(&dir, me.uid)?;
-    // A blocking connect waits for backlog space instead of failing, so no retry loop.
-    match StdUnixStream::connect(&path) {
-        Ok(socket) => Ok(BlockingStream { socket }),
-        Err(e) => match e.kind() {
-            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => Err(IpcError::NotRunning),
-            _ => Err(IpcError::Io(e)),
-        },
-    }
+    let (me, path) = prepare_connect(channel)?;
+    connect_blocking_at(&path, me)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt;
+
     use super::super::tests::unique_channel;
     use super::*;
 
@@ -433,19 +490,66 @@ mod tests {
         fs::symlink_metadata(path).unwrap().mode() & 0o777
     }
 
+    /// Resolves the socket directory for a made-up environment.
+    fn resolve(macos: bool, vars: &[(&str, &str)], existing: &[&str]) -> Result<PathBuf, IpcError> {
+        let env = |name: &str| {
+            vars.iter().find(|(key, _)| *key == name).map(|(_, value)| OsString::from(value))
+        };
+        let is_dir = |path: &Path| existing.iter().any(|dir| Path::new(dir) == path);
+        socket_dir(macos, 1000, &env, &is_dir)
+    }
+
     #[test]
-    fn the_socket_directory_follows_the_platform_convention() {
-        // Spec §6.5: `$XDG_RUNTIME_DIR/console/` on Linux.
+    fn the_linux_socket_directory_follows_the_documented_order() {
+        // Spec §6.5: `$XDG_RUNTIME_DIR/console/`.
+        let vars = [("XDG_RUNTIME_DIR", "/run/user/1000"), ("HOME", "/home/u")];
+        assert_eq!(resolve(false, &vars, &[]).unwrap(), Path::new("/run/user/1000/console"));
+        let vars = [("XDG_RUNTIME_DIR", "/custom/rt"), ("HOME", "/home/u")];
         assert_eq!(
-            socket_dir(1000, Some("/run/user/1000".into())),
-            PathBuf::from("/run/user/1000/console")
+            resolve(false, &vars, &["/run/user/1000"]).unwrap(),
+            Path::new("/custom/rt/console")
         );
-        // Unset, empty, or relative (invalid per the XDG specification): per-user fallback.
-        assert_eq!(socket_dir(1000, None), PathBuf::from("/tmp/console-1000"));
-        assert_eq!(socket_dir(1000, Some("".into())), PathBuf::from("/tmp/console-1000"));
-        assert_eq!(socket_dir(501, Some("run".into())), PathBuf::from("/tmp/console-501"));
-        // Different users never share a fallback directory.
-        assert_ne!(socket_dir(1000, None), socket_dir(1001, None));
+
+        // Unset, empty, or relative (invalid per the XDG specification): logind's directory
+        // when it exists.
+        for runtime in [None, Some(""), Some("run")] {
+            let mut vars = vec![("HOME", "/home/u")];
+            vars.extend(runtime.map(|value| ("XDG_RUNTIME_DIR", value)));
+            assert_eq!(
+                resolve(false, &vars, &["/run/user/1000"]).unwrap(),
+                Path::new("/run/user/1000/console")
+            );
+            // Otherwise the state directory.
+            assert_eq!(
+                resolve(false, &vars, &[]).unwrap(),
+                Path::new("/home/u/.local/state/console/run")
+            );
+        }
+        let vars = [("XDG_STATE_HOME", "/data/state"), ("HOME", "/home/u")];
+        assert_eq!(resolve(false, &vars, &[]).unwrap(), Path::new("/data/state/console/run"));
+        let vars = [("XDG_STATE_HOME", "relative"), ("HOME", "/home/u")];
+        assert_eq!(
+            resolve(false, &vars, &[]).unwrap(),
+            Path::new("/home/u/.local/state/console/run")
+        );
+
+        // Nothing to go by: an error, never a guess in a shared directory.
+        assert!(matches!(resolve(false, &[], &[]), Err(IpcError::NoRuntimeDir)));
+        assert!(matches!(resolve(false, &[("HOME", "home")], &[]), Err(IpcError::NoRuntimeDir)));
+    }
+
+    #[test]
+    fn the_macos_socket_directory_is_the_per_user_temporary_directory() {
+        let tmp = "/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T/";
+        let vars = [("TMPDIR", tmp), ("XDG_RUNTIME_DIR", "/ignored"), ("HOME", "/Users/u")];
+        let dir = resolve(true, &vars, &["/run/user/1000"]).unwrap();
+        assert_eq!(dir, Path::new("/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T/console"));
+        // The longest channel name still fits `sun_path` there (104 bytes on macOS).
+        let longest = "a".repeat(console_protocol::endpoint::MAX_CHANNEL_LEN);
+        assert!(dir.join(format!("{longest}.sock")).as_os_str().len() < 104);
+
+        assert!(matches!(resolve(true, &[("HOME", "/Users/u")], &[]), Err(IpcError::NoRuntimeDir)));
+        assert!(matches!(resolve(true, &[("TMPDIR", "tmp")], &[]), Err(IpcError::NoRuntimeDir)));
     }
 
     #[test]
@@ -480,22 +584,65 @@ mod tests {
     }
 
     #[test]
-    fn a_directory_with_wider_permissions_is_repaired_by_the_listener_only() {
+    fn a_directory_with_wider_permissions_is_refused_and_never_repaired() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("console");
         ensure_private_dir(&dir, me().uid).unwrap();
         assert_eq!(mode_of(&dir), 0o700);
-
-        fs::set_permissions(&dir, Permissions::from_mode(0o755)).unwrap();
-        // A client refuses it as it is.
-        assert!(matches!(
-            check_dir_for_connect(&dir, me().uid),
-            Err(IpcError::InsecureDirectory(_))
-        ));
-        // The listener owns the directory and restores the mode.
-        ensure_private_dir(&dir, me().uid).unwrap();
-        assert_eq!(mode_of(&dir), 0o700);
         check_dir_for_connect(&dir, me().uid).unwrap();
+
+        for mode in [0o755, 0o750, 0o701, 0o777, 0o500] {
+            fs::set_permissions(&dir, Permissions::from_mode(mode)).unwrap();
+            // Neither the listener nor a client accepts it, and nobody changes it back.
+            assert!(matches!(
+                ensure_private_dir(&dir, me().uid),
+                Err(IpcError::InsecureDirectory(refused)) if refused == dir
+            ));
+            assert!(matches!(
+                check_dir_for_connect(&dir, me().uid),
+                Err(IpcError::InsecureDirectory(_))
+            ));
+            assert_eq!(mode_of(&dir), mode, "the directory must be left as it was found");
+        }
+        fs::set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
+    }
+
+    /// Lead decision: the socket directory never lives in a directory others can write to.
+    #[test]
+    fn a_directory_inside_a_parent_writable_by_others_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("shared");
+        fs::create_dir(&parent).unwrap();
+        let dir = parent.join("console");
+
+        // Like `/tmp`: world-writable with the sticky bit; and plain group-writable.
+        for mode in [0o1777, 0o770, 0o757] {
+            fs::set_permissions(&parent, Permissions::from_mode(mode)).unwrap();
+            assert!(matches!(
+                ensure_private_dir(&dir, me().uid),
+                Err(IpcError::InsecureDirectory(refused)) if refused == parent
+            ));
+            assert!(matches!(
+                check_dir_for_connect(&dir, me().uid),
+                Err(IpcError::InsecureDirectory(_))
+            ));
+        }
+
+        fs::set_permissions(&parent, Permissions::from_mode(0o755)).unwrap();
+        ensure_private_dir(&dir, me().uid).unwrap();
+        check_dir_for_connect(&dir, me().uid).unwrap();
+    }
+
+    #[test]
+    fn missing_parents_of_the_state_directory_are_created_private() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("state").join("console").join("run");
+        ensure_private_dir(&dir, me().uid).unwrap();
+        for created in
+            [&dir, &root.path().join("state").join("console"), &root.path().join("state")]
+        {
+            assert_eq!(mode_of(created), 0o700, "{}", created.display());
+        }
     }
 
     #[test]
@@ -506,10 +653,7 @@ mod tests {
 
         // Owned by somebody else, as far as the check can tell.
         let other = Identity::other_for_tests().uid;
-        assert!(matches!(
-            check_private_dir(&dir, other, true),
-            Err(IpcError::InsecureDirectory(_))
-        ));
+        assert!(matches!(check_private_dir(&dir, other), Err(IpcError::InsecureDirectory(_))));
         assert!(matches!(check_dir_for_connect(&dir, other), Err(IpcError::InsecureDirectory(_))));
 
         // A symlink to a perfectly private directory is still not the directory itself.
@@ -521,10 +665,41 @@ mod tests {
         let file = root.path().join("file");
         fs::write(&file, b"").unwrap();
         assert!(matches!(ensure_private_dir(&file, me().uid), Err(IpcError::InsecureDirectory(_))));
+        assert_eq!(fs::read(&file).unwrap(), b"");
 
         // No directory at all: for a client that simply means no daemon.
         let absent = root.path().join("absent");
         assert!(matches!(check_dir_for_connect(&absent, me().uid), Err(IpcError::NotRunning)));
+    }
+
+    /// Spec §13.1: a client talks only to a server of its own user. The async and the
+    /// blocking client share the check; the blocking one is called from inside a runtime
+    /// here, which must not panic.
+    #[tokio::test]
+    async fn a_server_of_another_user_is_refused_by_async_and_blocking_clients() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("c.sock");
+        let _live = Listener::bind_at(path.clone(), me()).unwrap();
+
+        let other = Identity::other_for_tests();
+        assert!(matches!(connect_at(&path, other).await, Err(IpcError::PeerRejected)));
+        assert!(matches!(connect_blocking_at(&path, other), Err(IpcError::PeerRejected)));
+
+        let (_stream, pid) = connect_at(&path, me()).await.unwrap();
+        assert_eq!(pid, Some(std::process::id()));
+        let blocking = connect_blocking_at(&path, me()).unwrap();
+        // The handed-over socket blocks: with nothing to read it waits for the timeout,
+        // where a non-blocking socket would fail at once.
+        let wait = std::time::Duration::from_millis(200);
+        blocking.socket.set_read_timeout(Some(wait)).unwrap();
+        let started = Instant::now();
+        let mut byte = [0u8; 1];
+        let err = blocking.read(&mut byte).unwrap_err();
+        assert!(
+            matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut),
+            "{err:?}"
+        );
+        assert!(started.elapsed() >= wait / 2, "returned after {:?}", started.elapsed());
     }
 
     /// A leftover socket file with no listener is replaced; a live one is not.

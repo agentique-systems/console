@@ -16,7 +16,7 @@ use bytes::{Buf, BytesMut};
 use console_protocol::{Channel, FrameCodec};
 use prost::Message;
 
-use super::frame::{READ_CHUNK, release_large};
+use super::frame::release_large;
 use super::{IpcError, is_disconnect, sys, write_error};
 
 /// A blocking, authenticated connection to the daemon (spec §6.5).
@@ -73,6 +73,9 @@ pub fn connect(channel: &Channel) -> Result<Stream, IpcError> {
     Ok(Stream { inner: sys::connect_blocking(channel)? })
 }
 
+/// Size of the buffer that one transport read fills: the size of the pipe's own buffer.
+const READ_LEN: usize = 64 * 1024;
+
 /// Reads length-prefixed protobuf frames from a blocking stream (spec §6.5).
 ///
 /// Memory is bounded by the codec's frame limit: an oversized frame is rejected from its
@@ -82,12 +85,17 @@ pub struct FrameReader<R: Read> {
     inner: R,
     codec: FrameCodec,
     buf: BytesMut,
+    /// Target of every transport read, allocated once. Only the bytes a read returned are
+    /// copied into `buf`, so the work per read is proportional to the data that arrived and
+    /// not to the size of the frame that is being assembled.
+    scratch: Box<[u8]>,
 }
 
 impl<R: Read> FrameReader<R> {
     /// Wraps `inner`. Frames are decoded with `codec`, which carries the payload limit.
     pub fn new(inner: R, codec: FrameCodec) -> Self {
-        Self { inner, codec, buf: BytesMut::new() }
+        let scratch = vec![0; READ_LEN].into_boxed_slice();
+        Self { inner, codec, buf: BytesMut::new(), scratch }
     }
 
     /// The wrapped stream.
@@ -110,12 +118,8 @@ impl<R: Read> FrameReader<R> {
                 release_large(&mut self.buf, held);
                 return Ok(Some(message));
             }
-            // The codec has reserved room for the rest of a frame whose header is known;
-            // read up to that much, and at least one chunk.
-            let room = (self.buf.capacity() - held).max(READ_CHUNK);
-            self.buf.resize(held + room, 0);
             let read = loop {
-                match self.inner.read(&mut self.buf[held..]) {
+                match self.inner.read(&mut self.scratch) {
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                     other => break other,
                 }
@@ -123,15 +127,14 @@ impl<R: Read> FrameReader<R> {
             let n = match read {
                 Ok(n) => n,
                 Err(e) if is_disconnect(e.kind()) => 0,
-                Err(e) => {
-                    self.buf.truncate(held);
-                    return Err(IpcError::Io(e));
-                }
+                Err(e) => return Err(IpcError::Io(e)),
             };
-            self.buf.truncate(held + n);
             if n == 0 {
                 return if self.buf.is_empty() { Ok(None) } else { Err(IpcError::Closed) };
             }
+            // The codec has already reserved room for the rest of a frame whose header is
+            // known, so this does not reallocate per read.
+            self.buf.extend_from_slice(&self.scratch[..n]);
         }
     }
 }
@@ -226,6 +229,45 @@ mod tests {
             }
             assert_eq!(reader.read::<pb::ServerFrame>().unwrap(), None, "step {step}");
         }
+    }
+
+    /// A reader that records the largest buffer it was asked to fill.
+    struct Measured {
+        data: Cursor<Vec<u8>>,
+        step: usize,
+        calls: usize,
+        largest: usize,
+    }
+
+    impl Read for Measured {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.calls += 1;
+            self.largest = self.largest.max(buf.len());
+            let n = buf.len().min(self.step);
+            self.data.read(&mut buf[..n])
+        }
+    }
+
+    /// Assembling a large frame from many small reads must cost work proportional to the
+    /// bytes that arrive: every read is offered the same fixed buffer, however much of the
+    /// frame is still missing.
+    #[test]
+    fn a_large_frame_is_assembled_from_fixed_size_reads() {
+        let big = pb::ServerFrame {
+            request_id: 3,
+            body: Some(pb::server_frame::Body::Error(pb::Error {
+                code: 0,
+                message: "y".repeat(1024 * 1024),
+            })),
+        };
+        let bytes = wire(&[big.clone(), pong(4, 4)]);
+        let source = Measured { data: Cursor::new(bytes), step: 1000, calls: 0, largest: 0 };
+        let mut reader = FrameReader::new(source, FrameCodec::new());
+        assert_eq!(reader.read::<pb::ServerFrame>().unwrap(), Some(big));
+        assert_eq!(reader.read::<pb::ServerFrame>().unwrap(), Some(pong(4, 4)));
+        assert_eq!(reader.read::<pb::ServerFrame>().unwrap(), None);
+        assert!(reader.get_ref().calls > 1000);
+        assert_eq!(reader.get_ref().largest, READ_LEN);
     }
 
     #[test]
