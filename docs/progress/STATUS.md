@@ -72,7 +72,7 @@ Status: `todo` → `running` → `review` → `merged` (or `blocked`). One row p
 | M1-16 | ui-implementer | `console-ui::session`: session view — virtualised block list over the document model, grid, block chrome, input; fake transport | review | worktree-agent-af4a85aadebdee2f3 | pending (413 tests, headless; per-frame work identical at 1,000 and 100,000 blocks; quiet session 0 frames in 10 simulated minutes; seven requests to other modules) |
 | M1-17 | crate-implementer | `console-mux::session`: session runtime — PTY, session engine, lifecycle, ordered input, size authority, backpressure and fairness | running | worktree | |
 | M1-18 | crate-implementer | `console-mux::publish`: document publishing per C-1.2 — snapshots, gap-free deltas, per-subscriber windows and widths, ordered row fetches, coalescing | running | worktree | |
-| M1-19 | crate-implementer | `console-render`: apply `verification_lost` (C-1.3) in the client document model — in place, sticky, with a trust epoch for the UI | running | worktree | |
+| M1-19 | crate-implementer | `console-render`: apply `verification_lost` (C-1.3) in the client document model — in place, sticky, with a trust epoch for the UI | review | worktree-agent-a480f48987bb07b4b | pending (167 tests; the op is applied in place; sticky clamp; `trust_epoch()` for UI caches) |
 
 ## Contract log
 
