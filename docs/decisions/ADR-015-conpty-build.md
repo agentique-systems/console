@@ -161,3 +161,20 @@ and was not measured).
 - `ConptySession::spawn` clears the calling process's "ignore Ctrl-C" attribute, because
   children inherit it and a daemon started in a new process group would otherwise get sessions
   in which Ctrl-C does nothing.
+
+## Amendment (2026-11-14, WP M1-07 rounds 1 and 2)
+
+- **In-box host, split `CSI ? 1049 h`.** When the sequence is cut across two console writes,
+  the in-box host (build 19045) usually loses the marker that follows it (`MarkerLost`); if it
+  paints a frame between the two writes, the sequence itself is lost instead (`Lost`). Both
+  readings are recorded in the characterisation tests. The pinned build passes the sequence
+  through exactly in every run measured. Detail: `docs/progress/spikes/M1-07-round2.md`.
+- **In-box start-up frame.** A second reading (only `ESC[2J ESC[m ESC[H` before the child's
+  first bytes, the title following later) was observed twice under synthetic load and is **not**
+  accepted as a finding; the test reports the whole output if it occurs again.
+- **Kill exit code.** A session ended by the adapter's kill reports `0xE04B494C`
+  (`console_pty::KILL_EXIT_CODE`), not 1, so an ordinary exit code of 1 is never read as a kill.
+  A Ctrl-C typed by the user is the exit code `0xC000013A`, not a signal.
+- **`cmd.exe` arguments are data.** Only switches may precede `/c` or `/k`; the command and
+  each argument follow as separate elements and are quoted for `cmd.exe`; a ready-made command
+  line in one argument is not accepted. Compound start-up commands go in a script file.
