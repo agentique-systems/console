@@ -1,7 +1,7 @@
 # Console — STATUS (blackboard; only the lead writes this file)
 
 Updated: 2026-11-14 · Milestone: **M0 Foundations** · Plan: `docs/progress/PLAN-M0.md`
-Spec: `docs/spec/Console_Specification_v1.2.md` · Contract version: **C-0.3**
+Spec: `docs/spec/Console_Specification_v1.2.md` · Contract version: **C-1.0**
 
 ## Resume here (lead)
 
@@ -35,10 +35,10 @@ Status: `todo` → `running` → `review` → `merged` (or `blocked`). One row p
 | M0-L2 | lead | `console-domain` v0.1 (IDs, ExecEnv/EnvPath, LaunchSpec, session FSM) | merged | main | gate below |
 | M0-L3 | lead | `console-protocol` v0.1 (schema, framing, negotiation, handshake) | merged | main | gate below |
 | M0-L4 | lead | GPUI pin (ADR-016) | merged | main | resolve only; build in M0-07 |
-| M0-01 | crate-implementer | `console-platform::ipc` — named pipe / Unix socket endpoint | review | worktree-agent-adaad2f5a75300dfa | pending |
+| M0-01 | crate-implementer | `console-platform::ipc` — named pipe / Unix socket endpoint | **merged** (166f73d) | removed | APPROVE_WITH_FOLLOWUPS, 6 fixed in round 1; gate + both cross checks passed on main |
 | M0-02 | crate-implementer | `console-platform` dirs, single instance, detached spawn | running | worktree | |
 | M0-03 | crate-implementer | VT-library comparison spike → ADR-011 | running | worktree | |
-| M0-04 | crate-implementer | ConPTY evaluation spike → ADR-015 | running | worktree | |
+| M0-04 | crate-implementer | ConPTY evaluation spike → ADR-015 | review | worktree-agent-aaebe4edfb730a7ca | pending |
 | M0-05 | crate-implementer | `console-store` skeleton + `console-platform::fs` | running | worktree | |
 | M0-06 | crate-implementer | `consoled` skeleton + `console-client` + toy resource | todo (needs 01, 02) | | |
 | M0-07 | ui-implementer | GPUI window skeleton, headless tests, AccessKit check | **merged** (adb3ff7) | removed | APPROVE_WITH_FOLLOWUPS; gate passed on main |
@@ -59,6 +59,7 @@ Status: `todo` → `running` → `review` → `merged` (or `blocked`). One row p
 | C-0.1 | 2026-11-14 | `console-domain` 0.1: `ids`, `env`, `session`. `console-protocol` 0.1: `console.v1` schema (handshake, errors, daemon control, toy resource), `FrameCodec`, `negotiate`, `handshake::*`, `Channel`. Protocol version 1.0. |
 | C-0.2 | 2026-11-14 | Additive: `console-domain::layout` (`LayoutNode`, `Pane`, `Edge`, `Axis`, `Rect`, split/remove/move/swap/set_weights/rects, canonical form) and `model` (`Workspace`, `View` with revision-checked `edit_layout`/`close_pane`, `Surface`, `placements`, `close_view_impact`). No change to C-0.1 items. |
 | C-0.3 | 2026-11-14 | Additive: `console-domain::block` (`BlockKind` with stable ids, `BlockEnvelope`, `ContentOrigin`, `Trust`, `BlockLifecycle`, `CommandMeta`, `CommandStatus`, `ExitInfo`, `Timestamp`). New skeleton crates `console-blocks`, `console-input`, `console-client`. |
+| C-1.0 | 2026-11-14 | Additive: `proto/console/v1/session.proto` (LaunchSpec, sessions, TerminalModes, SessionEvent, documents: BlockInfo, Row/StyleRun, ViewportWindow, DocumentDelta, BlockRows, AltScreenDelta) wired into `ClientFrame`/`ServerFrame` (200–224); `console_protocol::convert`; capability `sessions.v0` (unstable until M2 exit). ADR-008 fixes OSC 7711 and the two-channel model. |
 
 ## Gate results
 
@@ -68,10 +69,11 @@ Status: `todo` → `running` → `review` → `merged` (or `blocked`). One row p
 | 2026-11-14 | default members after bootstrap (`ci-gate.ps1`) | pass | pass | 56 passed | pass (unmaintained scoped to workspace deps) | n/a | n/a |
 | 2026-11-14 | console-domain (C-0.2) | pass | pass | 51 passed, 0 failed | n/a | pass | pass |
 | 2026-11-14 | console-ui, console, domain, protocol after merging M0-07 | pass | pass | pass (console-ui + console: 20; domain; protocol) | pass (licenses, advisories, bans, sources) | n/a (GPUI) | n/a (GPUI) |
+| 2026-11-14 | console-platform, protocol (C-1.0), domain after merging M0-01, **with per-checkout artifact isolation** | pass | pass | 141 passed, 0 failed | pass | pass | pass |
 
 ## Decisions (ADRs)
 
-010 IPC protocol · 012 platform tiers + verification policy (**Q1**) · 016 GPUI pin · 017 toolchain/tooling · 018 direct PTY bindings.
+010 IPC protocol · 019 unix runtime directory · 012 platform tiers + verification policy (**Q1**) · 016 GPUI pin · 017 toolchain/tooling · 018 direct PTY bindings.
 Pending from spikes: 011 VT library (M0-03) · 015 ConPTY build (M0-04) · 009 daemon replacement (M2, Spike D) · 013 WSL host (M1, Spike E) · 014 installer (M5).
 
 ## Deviations from the kickoff prompt (spec wins)
@@ -99,3 +101,20 @@ Pending from spikes: 011 VT library (M0-03) · 015 ConPTY build (M0-04) · 009 d
 - F-5 (from M0-07 review, for WP M0-10): assert visible text in `console-ui` tests (today only a constant is checked); put `uia_probe.ps1` into a gate so an accidental accessibility opt-out in `run()` is caught; replace the substring manifest check with the `cargo xtask hygiene` graph rule; assert the title on the opened window.
 - F-6: Rust 1.97.1 builds the pinned GPUI (M0-07): no toolchain change. AccessKit: Windows verified at runtime; macOS and Linux present in source, unverified (pending CI). GPUI build cost: first `check -p console-ui` 1 m 30 s (+0.5 GB), test build 2 m 07 s (+0.76 GB, ~3 GB build RAM), `console.exe` 13.9 MB, idle app 51 MB. Always gate UI crates with exactly `-p console-ui -p console`.
 - F-7: `apps/console` is a console-subsystem binary for now (a conhost child appears); the GUI-subsystem switch and CLI attach behaviour (spec §6.1) are scheduled with the CLI work.
+- F-8 (M0-01 review, for the M5 security review / F-046): unverified whether an unelevated daemon can read an elevated client's token for the peer check; macOS full-backlog `ECONNREFUSED` behaviour; the PID-based peer check is weaker than a token-based one (the DACL is the real barrier).
+
+## Incident 2026-11-14: shared target directory mixed artifacts between worktrees (fixed)
+
+Cargo names artifacts of workspace members from their workspace-relative path, so all worktrees
+mapped e.g. `console-domain` to the same files in the shared slot target, and cargo's mtime
+freshness check reused another worktree's build. Found when `main` failed with "no `Trust` in
+`console_domain`". Any gate run before commit "per-checkout artifact isolation" may have compiled
+against another worktree's version of a workspace crate.
+Fix: `scripts/cargo-slot.ps1` gives each checkout its own `codegen-units` value for workspace
+members (part of the artifact hash; ids in `%LOCALAPPDATA%\console-dev\checkout-ids.json`), and
+the root manifest pins third-party packages to 16 so dependencies stay shared. Verified: main and
+a worktree build separate `console-domain` artifacts and each stays fresh after the other builds.
+Consequences: every running worker was told to merge `main` and re-run its gates; every merge is
+gated again on `main` (authoritative); results of M0-07 and M0-01 were re-gated on `main` after the fix
+(M0-01: yes, row above; M0-07: re-gate pending, see follow-up F-9).
+- F-9: re-run the gate for `-p console-ui -p console` on `main` with isolation active.

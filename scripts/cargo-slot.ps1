@@ -67,6 +67,43 @@ try {
     }
   }
 
+  # --- per-checkout artifact isolation --------------------------------------
+  # Cargo names the artifacts of workspace members from their workspace-relative path, so every
+  # worktree of this repository maps `console-domain` (etc.) to the same files in the shared
+  # target directory, and cargo's mtime-based freshness check then happily reuses another
+  # worktree's build. Each checkout therefore gets its own codegen-units value for workspace
+  # members (it is part of the artifact hash); third-party packages are pinned to 16 in the
+  # root manifest and stay shared. The checkout is the git toplevel of the current directory,
+  # so this script can be called from any worktree.
+  $checkout = $Root
+  try { $top = git rev-parse --show-toplevel 2>$null; if ($LASTEXITCODE -eq 0 -and $top) { $checkout = $top } } catch { }
+  $key = ([System.IO.Path]::GetFullPath($checkout)).TrimEnd('\','/').ToLowerInvariant()
+  $idsFile = Join-Path $cfg.cache 'checkout-ids.json'
+  $idsMutex = [System.Threading.Mutex]::new($false, 'Local\console-dev-checkout-ids')
+  try { [void]$idsMutex.WaitOne(30000) } catch [System.Threading.AbandonedMutexException] { }
+  try {
+    $ids = @{}
+    if (Test-Path $idsFile) {
+      try { (Get-Content $idsFile -Raw | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $ids[$_.Name] = [int]$_.Value } } catch { }
+    }
+    if (-not $ids.ContainsKey($key)) {
+      $next = 1 + ((@($ids.Values) + 0) | Measure-Object -Maximum).Maximum
+      if ($next -gt 239) {
+        # Out of fresh ids: reuse those of checkouts that no longer exist.
+        foreach ($k in @($ids.Keys)) { if (-not (Test-Path $k)) { $ids.Remove($k) } }
+        $used = @($ids.Values); $next = 1; while ($used -contains $next) { $next++ }
+        if ($next -gt 239) { [Console]::Error.WriteLine('cargo-slot: more than 239 live checkouts; remove merged worktrees.'); exit 70 }
+      }
+      $ids[$key] = [int]$next
+      $ids | ConvertTo-Json | Set-Content -Encoding utf8 $idsFile
+    }
+    $cgu = 16 + $ids[$key]
+  } finally { $idsMutex.ReleaseMutex(); $idsMutex.Dispose() }
+  $env:CARGO_PROFILE_DEV_CODEGEN_UNITS                    = "$cgu"
+  $env:CARGO_PROFILE_DEV_BUILD_OVERRIDE_CODEGEN_UNITS     = "$cgu"
+  $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS                = "$cgu"
+  $env:CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_CODEGEN_UNITS = "$cgu"
+
   $env:CARGO_TARGET_DIR     = $target
   $env:CARGO_BUILD_JOBS     = "$($cfg.jobs)"
   $env:NEXTEST_TEST_THREADS = "$($cfg.jobs)"
@@ -74,7 +111,7 @@ try {
   if (-not $env:CONSOLE_INCREMENTAL) { $env:CARGO_INCREMENTAL = '0' } else { $env:CARGO_INCREMENTAL = $env:CONSOLE_INCREMENTAL }
   if (-not $env:CARGO_TERM_COLOR) { $env:CARGO_TERM_COLOR = 'never' }
 
-  [Console]::Error.WriteLine("cargo-slot: slot $slot/$($cfg.slots) jobs=$($cfg.jobs) target=$target")
+  [Console]::Error.WriteLine("cargo-slot: slot $slot/$($cfg.slots) jobs=$($cfg.jobs) checkout-id=$($cgu - 16) target=$target")
   # Child processes inherit the priority class on Windows; keeps the desktop and Claude Code responsive.
   try { (Get-Process -Id $PID).PriorityClass = 'BelowNormal' } catch { }
   & cargo @args
