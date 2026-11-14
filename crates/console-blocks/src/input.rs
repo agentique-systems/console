@@ -49,7 +49,9 @@ pub struct ShellMarker {
     /// arrive with `None`.
     pub aid: Option<String>,
     /// `true` only when the marker arrived on Console's injected channel together with the
-    /// per-session nonce (spec §5.4 rule 2). The nonce check itself happens upstream.
+    /// per-session nonce (spec §5.4 rule 2; OSC 7711 in ADR-008). The nonce check itself
+    /// happens upstream. The flag is also part of the emitting shell's identity: markers
+    /// with the same `aid` on different channels belong to different shells.
     pub verified: bool,
 }
 

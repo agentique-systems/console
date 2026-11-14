@@ -160,8 +160,23 @@ fn run(limits: SegLimits, inputs: Vec<SegInput>) -> Result<(), TestCaseError> {
             expected_route_lengths.push(len);
         }
         let is_marker = matches!(input, SegInput::Marker(_));
+        let is_unverified_marker = matches!(&input, SegInput::Marker(marker) if !marker.verified);
 
         let actions = rig.feed(input);
+
+        // Trust never upgrades (spec §5.4 rule 2, ADR-008): whatever an unverified marker
+        // opens or sets is labelled unverified, in any interleaving with verified markers.
+        if is_unverified_marker {
+            for action in &actions {
+                match action {
+                    SegAction::OpenBlock { trust, .. }
+                    | SegAction::SetCommandMeta { trust, .. } => {
+                        prop_assert_eq!(*trust, Trust::Unverified, "{:?}", action);
+                    }
+                    _ => {}
+                }
+            }
+        }
 
         // Bounded state.
         prop_assert!(rig.seg.state().depth <= depth_limit);

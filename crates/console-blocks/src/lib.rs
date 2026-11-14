@@ -86,35 +86,46 @@
 //! 5. **Clear without integration** closes the `GenericOutput` block (spec §5.4) and also
 //!    emits `ScrollPromptToTop`, so the cleared content scrolls out of view as it would in
 //!    a plain terminal while staying in history.
-//! 6. **Nesting needs differing `aid`s** (rule 3). `A` during a command of the *same*
+//! 6. **A shell is identified by its `aid` and its channel** (rule 3, ADR-008). An injected
+//!    shell reports boundaries on the verified channel only, so a marker on the open
+//!    channel is never from that shell, whatever `aid` it carries (a remote shell's PID
+//!    may equal the local one, and an `aid` can be forged). Verified and unverified
+//!    streams therefore interleave without touching each other's blocks: an unverified
+//!    marker cannot close, move, or relabel a verified shell's blocks, and a shell on the
+//!    open channel never holds a `Verified` value. Trust cannot upgrade by construction.
+//! 7. **Nesting needs a different shell** (rule 3). `A` during a command of the *same*
 //!    shell is a missing `D` (rule 4). When that shell has no `aid`, a missing `D` and a
-//!    nested shell cannot be told apart: the innermost reading wins (one flat shell
-//!    context, the open command closes `Interrupted`) and the new prompt is labelled
-//!    `Unverified` even if its marker was verified.
-//! 7. **A new `aid` while the outer shell is at a prompt** (the outer shell sends no `C`,
+//!    nested shell on the same channel cannot be told apart: the innermost reading wins
+//!    (one flat shell context, the open command closes `Interrupted`) and the new prompt
+//!    is labelled `Unverified` even if its marker was verified.
+//! 8. **A new shell while the outer shell is at a prompt** (the outer shell sends no `C`,
 //!    or a forged `A`): there is no command to nest under, so the new shell's blocks are
 //!    siblings of the outer shell's. The outer context is kept and resumes at its next
 //!    accepted marker, which also closes whatever the inner shell left open.
-//! 8. **Markers without `aid` among shells with `aid`.** A boundary marker goes to the
-//!    innermost context that also has no `aid`; if there is none, `A` starts a new context
-//!    and anything else is ignored. A metadata marker (cwd, command line) goes to the
-//!    innermost context and is labelled `Unverified` when that context has an `aid`.
-//! 9. **Nesting bound.** At [`SegLimits::max_nesting_depth`] contexts (default 8), a
-//!    further shell replaces the innermost context rather than nesting deeper or being
-//!    ignored, so segmentation keeps working at the bound.
-//! 10. **Markers during the alt screen** are processed for shells already known (so a
+//! 9. **Markers that match no known shell.** `A` starts a new shell context; any other
+//!    boundary marker is ignored. A metadata marker without `aid` (OSC 7 and OSC 9;9
+//!    cannot carry one) describes the innermost context and is labelled `Unverified`
+//!    unless that context also has no `aid` and speaks on the same channel.
+//! 10. **One boundary, one channel.** Segmentation does not de-duplicate across channels.
+//!     A shell that reports the same boundary on both (fish's native OSC 133 next to
+//!     Console's injected markers) gets a second, unverified context for the open-channel
+//!     copies. Suppressing one copy is the integration script's or the controller's job.
+//! 11. **Nesting bound.** At [`SegLimits::max_nesting_depth`] contexts (default 8), a
+//!     further shell replaces the innermost context rather than nesting deeper or being
+//!     ignored, so segmentation keeps working at the bound.
+//! 12. **Markers during the alt screen** are processed for shells already known (so a
 //!     command that ends without leaving the alt screen still closes), but cannot start a
 //!     new shell context: a full-screen program relaying another shell's markers creates
 //!     no blocks (spec §5.7, Scenario E).
-//! 11. **Payload limits** (rule 5). Control characters (Unicode Cc, including newline and
+//! 13. **Payload limits** (rule 5). Control characters (Unicode Cc, including newline and
 //!     tab) are removed. A command line over the limit is truncated at a character
 //!     boundary; either alteration sets the `lossy` flag so the text is never mistaken
 //!     for the exact command. A cwd over the limit is dropped, because a truncated path is
 //!     a different path.
-//! 12. **Trust of blocks without a marker of their own.** `GenericOutput` without
+//! 14. **Trust of blocks without a marker of their own.** `GenericOutput` without
 //!     integration is `Unverified` (no verified boundary exists); between commands it
 //!     takes the trust of the `D` before it.
-//! 13. **Session end** closes everything and returns to `NotIntegrated`; prompts and
+//! 15. **Session end** closes everything and returns to `NotIntegrated`; prompts and
 //!     generic output close `Finished`, a running command `Interrupted`.
 
 mod action;

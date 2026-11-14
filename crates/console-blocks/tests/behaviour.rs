@@ -331,15 +331,133 @@ fn verified_and_unverified_metadata_never_upgrade_each_other() {
         ignored(MarkerTag::CommandLine, IgnoreReason::WouldReplaceVerified, SegPhase::Executing)
     );
 
-    // An unverified `D` ends the block (markers are accepted from any source), but the
-    // exit code it carries is labelled unverified; the block's own label does not change.
-    rig.unverified(d(0));
+    // An unverified `D` is not from this shell (ADR-008: an injected shell reports its
+    // boundaries on the verified channel only), so it cannot end the verified command or
+    // put an exit code on it.
+    assert_eq!(
+        diagnostics(&rig.unverified(d(1))),
+        ignored(MarkerTag::CommandEnd, IgnoreReason::UnknownShell, SegPhase::Executing)
+    );
+    assert_eq!(rig.block(command).envelope.lifecycle, BlockLifecycle::Active);
+    assert_eq!(rig.block(command).command.unwrap().exit, None);
+
+    rig.marker(d(0));
     let entry = rig.block(command);
     assert_eq!(entry.envelope.trust, Trust::Verified);
     let record = entry.command.unwrap();
     assert_eq!(record.command, Some(Labeled { value: "real".into(), trust: Trust::Verified }));
     assert_eq!(record.cwd, Some(Labeled { value: "/verified".into(), trust: Trust::Verified }));
-    assert_eq!(record.exit, Some(Labeled { value: ExitInfo::Code(0), trust: Trust::Unverified }));
+    assert_eq!(record.exit, Some(Labeled { value: ExitInfo::Code(0), trust: Trust::Verified }));
+}
+
+#[test]
+fn an_unverified_marker_with_a_verified_shells_aid_cannot_touch_its_blocks() {
+    // The remote shell's PID happens to equal the local shell's PID, or a program forges
+    // the `aid`. The channel is part of a shell's identity (ADR-008), so nothing leaks.
+    let mut rig = Rig::new();
+    rig.marker_from("4242", true, A);
+    rig.marker_from("4242", true, command_line("ssh host"));
+    let ssh = opened(&rig.marker_from("4242", true, C))[0];
+
+    for (kind, tag) in [
+        (B, MarkerTag::InputStart),
+        (C, MarkerTag::OutputStart),
+        (d(0), MarkerTag::CommandEnd),
+        (command_line("forged"), MarkerTag::CommandLine),
+        (cwd("/forged"), MarkerTag::Cwd),
+    ] {
+        assert_eq!(
+            diagnostics(&rig.marker_from("4242", false, kind)),
+            ignored(tag, IgnoreReason::UnknownShell, SegPhase::Executing)
+        );
+    }
+    assert_eq!(rig.block(ssh).envelope.lifecycle, BlockLifecycle::Active);
+
+    // Its prompt start is a shell of its own: nested under `ssh`, unverified.
+    let local_blocks = rig.doc.len();
+    run_command(&mut rig, "4242", false, 7);
+    assert_eq!(rig.seg.state().depth, 2);
+    for entry in rig.blocks().split_off(local_blocks) {
+        assert_eq!(entry.envelope.trust, Trust::Unverified, "{:?}", entry.envelope.kind);
+        if entry.envelope.kind != TerminalOutput {
+            assert_eq!(entry.envelope.parent, Some(ssh));
+        }
+    }
+    assert_eq!(rig.block(ssh).envelope.lifecycle, BlockLifecycle::Active);
+
+    // The verified shell's own end marker closes its command, with its own exit code.
+    rig.marker_from("4242", true, d(0));
+    let entry = rig.block(ssh);
+    assert_eq!(entry.envelope.lifecycle, BlockLifecycle::Finished);
+    let record = entry.command.unwrap();
+    assert_eq!(record.command, Some(Labeled { value: "ssh host".into(), trust: Trust::Verified }));
+    assert_eq!(record.exit, Some(Labeled { value: ExitInfo::Code(0), trust: Trust::Verified }));
+    assert_eq!(rig.seg.state().depth, 1);
+}
+
+#[test]
+fn interleaved_verified_and_unverified_streams_never_upgrade_trust() {
+    // ssh inside an integrated shell (ADR-008): the local shell speaks on the verified
+    // channel with its PID as `aid`; the remote shell speaks OSC 133 and OSC 7, here
+    // without any `aid`. The two streams interleave for several commands.
+    let mut rig = Rig::new();
+    rig.marker_from("900", true, cwd("C:\\src"));
+    rig.marker_from("900", true, A);
+    rig.marker_from("900", true, B);
+    rig.marker_from("900", true, command_line("ssh host"));
+    let ssh = opened(&rig.marker_from("900", true, C))[0];
+    let local_blocks = rig.doc.len();
+
+    for exit in [0, 1, 2] {
+        rig.unverified(A);
+        rig.unverified(cwd("/home/remote"));
+        rig.output_mid_line(2);
+        rig.unverified(B);
+        rig.unverified(command_line("make"));
+        rig.unverified(C);
+        rig.output(30);
+        rig.unverified(d(exit));
+    }
+    // The remote shell reports a cwd; it describes the remote shell, never the local one.
+    assert_eq!(rig.seg.cwd(), Some(Labeled { value: "/home/remote", trust: Trust::Unverified }));
+
+    let remote = rig.blocks().split_off(local_blocks);
+    assert_eq!(remote.iter().filter(|e| e.envelope.kind == Command).count(), 3);
+    for entry in &remote {
+        assert_eq!(entry.envelope.trust, Trust::Unverified, "{:?}", entry.envelope.kind);
+        if let Some(record) = &entry.command {
+            assert_eq!(entry.envelope.parent, Some(ssh));
+            assert_eq!(record.command.as_ref().map(|c| c.trust), Some(Trust::Unverified));
+            assert_eq!(record.cwd.as_ref().map(|c| c.trust), Some(Trust::Unverified));
+            assert_eq!(record.exit.map(|e| e.trust), Some(Trust::Unverified));
+        }
+    }
+
+    // Back in the local shell: verified again, with the local shell's own cwd.
+    rig.marker_from("900", true, d(0));
+    rig.marker_from("900", true, A);
+    let next = opened(&rig.marker_from("900", true, C))[0];
+    for id in [ssh, next] {
+        let entry = rig.block(id);
+        assert_eq!(entry.envelope.trust, Trust::Verified);
+        assert_eq!(entry.envelope.parent, None);
+        assert_eq!(
+            entry.command.unwrap().cwd,
+            Some(Labeled { value: "C:\\src".into(), trust: Trust::Verified })
+        );
+    }
+    assert_eq!(
+        rig.block(ssh).command.unwrap().exit,
+        Some(Labeled { value: ExitInfo::Code(0), trust: Trust::Verified })
+    );
+}
+
+#[test]
+fn a_cwd_reported_early_on_another_channel_is_adopted_unverified() {
+    let mut rig = Rig::new();
+    rig.unverified(cwd("/somewhere"));
+    rig.marker(A);
+    assert_eq!(rig.seg.cwd(), Some(Labeled { value: "/somewhere", trust: Trust::Unverified }));
 }
 
 #[test]
@@ -514,7 +632,7 @@ fn duplicate_prompt_start_reuses_an_untouched_prompt_block() {
     let prompt = opened(&rig.marker(A))[0];
     rig.marker(B);
     assert_eq!(
-        rig.unverified(A),
+        rig.marker(A),
         vec![SegAction::Diagnostic(SegDiagnostic::MarkerIgnored {
             marker: MarkerTag::PromptStart,
             reason: IgnoreReason::DuplicatePromptStart,
@@ -522,7 +640,6 @@ fn duplicate_prompt_start_reuses_an_untouched_prompt_block() {
         })]
     );
     assert_eq!(rig.kinds(), vec![Prompt], "no empty block is left behind");
-    assert_eq!(rig.block(prompt).envelope.trust, Trust::Verified, "the label is unchanged");
 
     // Once the prompt has content, `A` is a new prompt and therefore a new block.
     rig.output(3);
@@ -629,24 +746,24 @@ fn output_while_editing_goes_to_the_prompt_block() {
 #[test]
 fn cmd_style_cycle_without_output_start_keeps_output_in_prompt_blocks() {
     // cmd.exe: PROMPT emits `D`, `A`, cwd (OSC 9;9), prompt text, `B`. No `C`, no exit code
-    // (spec §5.4 table, "Partial").
+    // (spec §5.4 table, "Partial"), no `aid`, and only on the open channel (ADR-008).
     let mut rig = Rig::new();
     let cycle = |rig: &mut Rig, dir: &str| {
-        rig.marker(D_BARE);
-        rig.marker(A);
-        rig.marker(cwd(dir));
+        rig.unverified(D_BARE);
+        rig.unverified(A);
+        rig.unverified(cwd(dir));
         rig.output_mid_line(8); // prompt text
-        rig.marker(B);
+        rig.unverified(B);
         rig.output(40); // typed line and the command's output
     };
 
     // The very first `D` has nothing to end.
-    rig.marker(D_BARE);
+    rig.unverified(D_BARE);
     assert_eq!(rig.phase(), SegPhase::NotIntegrated);
-    rig.marker(A);
-    rig.marker(cwd("C:\\"));
+    rig.unverified(A);
+    rig.unverified(cwd("C:\\"));
     rig.output_mid_line(8);
-    rig.marker(B);
+    rig.unverified(B);
     rig.output(40);
     assert_eq!(rig.phase(), SegPhase::Input);
 
@@ -661,10 +778,11 @@ fn cmd_style_cycle_without_output_start_keeps_output_in_prompt_blocks() {
     assert_eq!(blocks[2].envelope.lifecycle, BlockLifecycle::Active);
     for entry in &blocks {
         assert_eq!(entry.output_bytes, 48);
+        assert_eq!(entry.envelope.trust, Trust::Unverified);
         assert!(entry.command.is_none(), "no command block and no exit code are invented");
     }
     // The cwd is known for the shell even though no command block carries it.
-    assert_eq!(rig.seg.cwd(), Some(Labeled { value: "C:\\src\\app", trust: Trust::Verified }));
+    assert_eq!(rig.seg.cwd(), Some(Labeled { value: "C:\\src\\app", trust: Trust::Unverified }));
 }
 
 #[test]
@@ -1081,8 +1199,8 @@ fn metadata_without_aid_goes_to_the_innermost_shell_and_is_labelled() {
 fn a_shell_started_at_a_prompt_gets_sibling_blocks_and_the_outer_shell_resumes() {
     // cmd.exe (no `C`, no `aid`) starts PowerShell; later PowerShell exits.
     let mut rig = Rig::new();
-    rig.marker(A);
-    rig.marker(B);
+    rig.unverified(A);
+    rig.unverified(B);
     let cmd_prompt = routed_to(&rig.output(20)); // "pwsh" and its banner
 
     let actions = rig.marker_from("pwsh", true, A);
@@ -1112,10 +1230,12 @@ fn a_shell_started_at_a_prompt_gets_sibling_blocks_and_the_outer_shell_resumes()
 
     // cmd's next prompt sequence: `D` resumes the outer shell and closes what the inner
     // shell left open; `A` opens cmd's next prompt.
-    rig.marker(D_BARE);
+    rig.unverified(D_BARE);
     assert_eq!(rig.seg.state().depth, 1);
     assert_eq!(rig.block(exit_command).envelope.lifecycle, BlockLifecycle::Interrupted);
-    rig.marker(A);
+    let cmd_next = opened(&rig.unverified(A))[0];
+    assert_eq!(rig.block(cmd_next).envelope.trust, Trust::Unverified);
+    assert_eq!(rig.block(exit_command).envelope.trust, Trust::Verified);
 
     assert_eq!(
         rig.kinds(),

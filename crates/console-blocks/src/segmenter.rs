@@ -55,10 +55,16 @@ enum ShellState {
     Finished { generic: Option<Region> },
 }
 
-/// One shell context, identified by its `aid` (spec §5.4 rule 3).
+/// One shell context, identified by its `aid` (spec §5.4 rule 3) and by the channel its
+/// markers arrive on (ADR-008).
 #[derive(Debug)]
 struct Frame {
     aid: Option<String>,
+    /// The channel this shell speaks on: `Verified` for Console's injected integration,
+    /// `Unverified` for the open channel. An injected shell reports its boundaries on the
+    /// verified channel only (ADR-008), so a marker on the other channel is never from this
+    /// shell, whatever `aid` it claims.
+    channel: Trust,
     /// The outer command block this shell's blocks nest under.
     parent: Option<BlockId>,
     state: ShellState,
@@ -242,9 +248,14 @@ impl Segmenter {
         if self.frames.is_empty() { when_not_integrated } else { IgnoreReason::UnknownShell }
     }
 
-    /// The innermost shell context with exactly this `aid` (spec §5.4 rule 3).
-    fn find(&self, aid: Option<&str>) -> Option<usize> {
-        self.frames.iter().rposition(|frame| frame.aid.as_deref() == aid)
+    /// The innermost shell context with exactly this `aid` on this channel (spec §5.4
+    /// rule 3, ADR-008). Keying on the channel keeps the two marker streams apart: an
+    /// unverified marker can never move, close, or relabel a verified shell's blocks, even
+    /// when it carries that shell's `aid`, and the other way round.
+    fn find(&self, aid: Option<&str>, channel: Trust) -> Option<usize> {
+        self.frames
+            .iter()
+            .rposition(|frame| frame.aid.as_deref() == aid && frame.channel == channel)
     }
 
     /// Drops every shell context above `index`: the shell at `index` spoke, so the shells
@@ -320,7 +331,7 @@ impl Segmenter {
         }
         match kind {
             MarkerKind::PromptStart => self.on_prompt_start(aid, trust, out),
-            MarkerKind::InputStart => self.on_input_start(aid.as_deref(), out),
+            MarkerKind::InputStart => self.on_input_start(aid.as_deref(), trust, out),
             MarkerKind::OutputStart => self.on_output_start(aid.as_deref(), trust, out),
             MarkerKind::CommandEnd { exit } => {
                 self.on_command_end(aid.as_deref(), exit, trust, out);
@@ -334,7 +345,7 @@ impl Segmenter {
 
     /// `A`: a prompt starts (spec §5.4 states; rules 3 and 4; §5.5 item 3).
     fn on_prompt_start(&mut self, aid: Option<String>, trust: Trust, out: &mut Vec<SegAction>) {
-        let Some(index) = self.find(aid.as_deref()) else {
+        let Some(index) = self.find(aid.as_deref(), trust) else {
             self.start_shell(aid, trust, out);
             return;
         };
@@ -406,8 +417,14 @@ impl Segmenter {
         let (parent, cwd) = match self.frames.last_mut() {
             None => {
                 close_region_if_open(self.loose.take(), out);
+                // The label survives only if the cwd came from this very shell: same `aid`,
+                // same channel. Otherwise the attribution is a guess.
                 let cwd = self.early_cwd.take().map(|early| Labeled {
-                    trust: if early.aid == aid { early.cwd.trust } else { Trust::Unverified },
+                    trust: if early.aid == aid && early.cwd.trust == trust {
+                        trust
+                    } else {
+                        Trust::Unverified
+                    },
                     value: early.cwd.value,
                 });
                 (None, cwd)
@@ -439,6 +456,7 @@ impl Segmenter {
         let region = open_region(BlockKind::Prompt, parent, trust, out);
         self.frames.push(Frame {
             aid,
+            channel: trust,
             parent,
             state: ShellState::Prompt { region: Some(region), input_started: false, pending: None },
             boundary_trust: trust,
@@ -448,8 +466,8 @@ impl Segmenter {
 
     /// `B`: the user's input starts. No document change; the prompt block keeps receiving
     /// output (spec §5.5 item 5).
-    fn on_input_start(&mut self, aid: Option<&str>, out: &mut Vec<SegAction>) {
-        let Some(index) = self.find(aid) else {
+    fn on_input_start(&mut self, aid: Option<&str>, trust: Trust, out: &mut Vec<SegAction>) {
+        let Some(index) = self.find(aid, trust) else {
             let reason = self.unattributed(IgnoreReason::NoPrompt);
             self.ignored(MarkerTag::InputStart, reason, out);
             return;
@@ -473,7 +491,7 @@ impl Segmenter {
 
     /// `C`: the prompt ends and a command starts (spec §5.4 states, §5.5 item 1).
     fn on_output_start(&mut self, aid: Option<&str>, trust: Trust, out: &mut Vec<SegAction>) {
-        let Some(index) = self.find(aid) else {
+        let Some(index) = self.find(aid, trust) else {
             let reason = self.unattributed(IgnoreReason::NoPrompt);
             self.ignored(MarkerTag::OutputStart, reason, out);
             return;
@@ -532,7 +550,7 @@ impl Segmenter {
         trust: Trust,
         out: &mut Vec<SegAction>,
     ) {
-        let Some(index) = self.find(aid) else {
+        let Some(index) = self.find(aid, trust) else {
             let reason = self.unattributed(IgnoreReason::NoCommand);
             self.ignored(MarkerTag::CommandEnd, reason, out);
             return;
@@ -563,18 +581,19 @@ impl Segmenter {
 
     /// The shell context a metadata marker describes, with the trust its value gets.
     ///
-    /// A marker with an `aid` describes exactly that shell. A marker without one (OSC 7 and
-    /// OSC 9;9 cannot carry it) describes the innermost shell; if that shell does have an
-    /// `aid`, the attribution is a guess and the value is labelled `Unverified`
-    /// (spec §5.4 rule 3).
+    /// A marker with an `aid` describes exactly that shell on that channel. A marker
+    /// without one (OSC 7 and OSC 9;9 cannot carry it) describes the innermost shell; unless
+    /// that shell also has no `aid` and speaks on the same channel, the attribution is a
+    /// guess and the value is labelled `Unverified` (spec §5.4 rule 3). So a shell on the
+    /// open channel never holds a `Verified` value.
     fn metadata_target(&self, aid: Option<&str>, trust: Trust) -> Option<(usize, Trust)> {
         match aid {
-            Some(_) => self.find(aid).map(|index| (index, trust)),
+            Some(_) => self.find(aid, trust).map(|index| (index, trust)),
             None => {
                 let index = self.frames.len().checked_sub(1)?;
-                let trust =
-                    if self.frames[index].aid.is_none() { trust } else { Trust::Unverified };
-                Some((index, trust))
+                let frame = &self.frames[index];
+                let same_shell = frame.aid.is_none() && frame.channel == trust;
+                Some((index, if same_shell { trust } else { Trust::Unverified }))
             }
         }
     }
