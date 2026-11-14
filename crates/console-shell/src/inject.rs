@@ -15,9 +15,9 @@ pub const TOKEN_ENV: &str = "CONSOLE_BOOTSTRAP_TOKEN";
 
 /// A switch for tests, read and removed by the injected scripts next to [`TOKEN_ENV`]. It can
 /// only take the cryptographic random source away or pick another one, never a weaker one:
-/// `none` makes a script behave as on a system without such a source (no hello, the session
-/// stays on the open channel), and `urandom` makes bash 5.1 and later read `/dev/urandom`
-/// as older versions do. No plan sets it.
+/// `none` makes a script behave as on a system without such a source (it spends the token
+/// on a hello without a nonce and stays on the open channel), and `urandom` makes bash 5.1
+/// and later read `/dev/urandom` as older versions do. No plan sets it.
 pub const REKEY_SOURCE_ENV: &str = "CONSOLE_REKEY_SOURCE";
 
 /// Whether `name` is one of the environment variables Console reserves: every name that
@@ -96,6 +96,11 @@ pub struct InjectionPlan {
     /// prompt: [`TOKEN_ENV`] (every shell but cmd), `CONSOLE_BASH_LOGIN` (bash),
     /// `CONSOLE_USER_ZDOTDIR` (zsh), `CONSOLE_FISH_INJECT` and `CONSOLE_FISH_XDG_DATA_DIRS`
     /// (fish). The other names are the shell's own: `ZDOTDIR`, `XDG_DATA_DIRS`, `PROMPT`.
+    ///
+    /// **This field holds the bootstrap token as a plain string**, because an environment
+    /// block has to. `Debug` of the plan redacts it; the field itself does not. Never log
+    /// it, and drop the plan (and the environment block built from it) as soon as the shell
+    /// is spawned: nothing overwrites these strings for the caller.
     pub env: Vec<(String, String)>,
     /// Files to write before the spawn, with their exact bytes (LF line endings). Every path
     /// is below the request's `integration_dir`; parent directories must be created. The

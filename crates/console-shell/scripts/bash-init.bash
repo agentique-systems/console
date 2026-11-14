@@ -24,7 +24,7 @@ if \builtin shopt -q expand_aliases; then __console_aliases=1; else __console_al
 
 # Sets __console_fresh to 128 bits from the system's cryptographic generator as 32 hex
 # digits, or to nothing when there is no such source. Never RANDOM, the clock or a process
-# id: without a source there is no nonce, no hello, and the session stays unverified.
+# id: without a source there is no nonce, and the session stays unverified.
 __console_random() {
   builtin local a b c d n i=0 hex= lc
   __console_fresh=
@@ -75,6 +75,12 @@ if [[ ${#__console_token} -eq 32 && $__console_token != *[!0-9a-f]* ]]; then
       "$__console_token" "$$" full "$__console_fresh"
     __console_nonce=$__console_fresh
     __console_hello=full
+  else
+    # No cryptographic source, so no nonce. The token is spent all the same, on a hello
+    # without a nonce: Console then trusts nothing on this channel, and nobody who inherited
+    # the token can use it. The session goes on reporting on the open channel.
+    \builtin printf '\033]7711;%s;H;bash;%s;__CONSOLE_INTEGRATION_VERSION__;none\033\\' \
+      "$__console_token" "$$"
   fi
 fi
 # The nonce is a shell variable and never an environment variable.

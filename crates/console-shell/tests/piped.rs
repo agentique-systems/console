@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 
 use console_shell::{
     AuthOutcome, AuthState, BootstrapToken, InjectionPlan, InjectionRequest, IntegrationLevel,
-    REKEY_SOURCE_ENV, SessionAuth, ShellKind, VerifiedMarker, is_reserved_env, plan_injection,
-    remote_install_snippet,
+    PoisonReason, REKEY_SOURCE_ENV, SessionAuth, ShellKind, VerifiedMarker, is_reserved_env,
+    plan_injection, remote_install_snippet,
 };
 
 mod support;
@@ -235,7 +235,7 @@ impl Streams {
             .into_iter()
             .filter_map(|outcome| match outcome {
                 AuthOutcome::Verified(marker) => Some(marker),
-                AuthOutcome::Rejected(_) | AuthOutcome::Poisoned => None,
+                AuthOutcome::Rejected(_) | AuthOutcome::Poisoned(_) => None,
             })
             .collect()
     }
@@ -650,16 +650,28 @@ fn fish_two_sessions_have_two_nonces_and_a_clean_environment() {
 }
 
 /// Required test 5 through pipes: without a cryptographic random source (the test switch)
-/// a script says no hello and sends nothing on the verified channel; the token has left the
-/// environment all the same. For bash and zsh the open channel then carries the markers.
-fn without_a_random_source_there_is_no_hello(name: &str, kind: ShellKind) {
+/// a script makes no nonce. It spends the token on a hello without one, which the controller
+/// answers with `Poisoned(InvalidHello)`, and sends nothing else on the verified channel; the
+/// token has left the environment all the same. For bash and zsh the open channel then
+/// carries the markers.
+fn without_a_random_source_the_token_is_spent(name: &str, kind: ShellKind) {
     let Some(program) = shell(name) else { return };
     let session = Session::new(kind, program, &["-i"], &[]);
     let streams = session.drive(&[(REKEY_SOURCE_ENV, "none")], listing_input(kind));
     let (outcomes, state) = streams.replay(&session.token);
-    assert_eq!(outcomes, Vec::new(), "nothing on the verified channel: {}", streams.text());
-    assert_eq!(state, AuthState::Unused);
-    assert!(streams.oscs().iter().all(|osc| !osc.starts_with("7711;")), "{:?}", streams.oscs());
+    assert_eq!(
+        outcomes,
+        [AuthOutcome::Poisoned(PoisonReason::InvalidHello)],
+        "one sequence on the verified channel, the spent token: {}",
+        streams.text()
+    );
+    assert_eq!(state, AuthState::Poisoned);
+    let spent = format!("7711;{};H;{name};", session.token.as_hex());
+    let verified_channel: Vec<String> =
+        streams.oscs().into_iter().filter(|osc| osc.starts_with("7711;")).collect();
+    assert_eq!(verified_channel.len(), 1);
+    assert!(verified_channel[0].starts_with(&spent) && verified_channel[0].ends_with(";none"));
+    assert!(streams.announced_nonces(&session.token).is_empty());
     assert!(streams.stdout().contains("HOME="), "{}", streams.text());
     assert!(!streams.stdout().contains("CONSOLE_"), "{}", streams.text());
     if kind != ShellKind::Fish {
@@ -672,20 +684,20 @@ fn without_a_random_source_there_is_no_hello(name: &str, kind: ShellKind) {
 }
 
 #[test]
-fn bash_without_a_random_source_there_is_no_hello() {
-    without_a_random_source_there_is_no_hello("bash", ShellKind::Bash);
+fn bash_without_a_random_source_the_token_is_spent() {
+    without_a_random_source_the_token_is_spent("bash", ShellKind::Bash);
 }
 
 /// **Unverified, pending CI** (zsh is not installed on the development machine).
 #[test]
-fn zsh_without_a_random_source_there_is_no_hello() {
-    without_a_random_source_there_is_no_hello("zsh", ShellKind::Zsh);
+fn zsh_without_a_random_source_the_token_is_spent() {
+    without_a_random_source_the_token_is_spent("zsh", ShellKind::Zsh);
 }
 
 /// **Unverified, pending CI** (fish is not installed on the development machine).
 #[test]
-fn fish_without_a_random_source_there_is_no_hello() {
-    without_a_random_source_there_is_no_hello("fish", ShellKind::Fish);
+fn fish_without_a_random_source_the_token_is_spent() {
+    without_a_random_source_the_token_is_spent("fish", ShellKind::Fish);
 }
 
 /// bash older than 5.1 has no `SRANDOM` and reads `/dev/urandom` itself. Forced on whatever

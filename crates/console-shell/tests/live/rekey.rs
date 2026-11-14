@@ -11,16 +11,17 @@
 //!   the session;
 //! * after the genuine hello nothing it sends is ever verified.
 //!
-//! They also cover a system without a cryptographic random source (no hello, the open
-//! channel still works), a nested shell that inherited the token (it says no hello), and the
-//! corrected level of bash's hello.
+//! They also cover a system without a cryptographic random source (the script spends the
+//! token and the open channel still works), a nested shell that inherited the token (it says
+//! no hello), the manual install in a PowerShell profile next to the injected text, and the
+//! restated level of bash's and PowerShell's hello.
 //!
 //! The forging programs are `cmd.exe` running a batch file from the test's home, and bash
 //! itself. No test types a secret: what a forger knows, it inherited.
 
 use console_shell::{
-    AuthOutcome, AuthState, IntegrationLevel, MarkerError, REKEY_SOURCE_ENV, ShellKind,
-    VerifiedMarker, remote_install_snippet,
+    AuthOutcome, AuthState, IntegrationLevel, MarkerError, PoisonReason, REKEY_SOURCE_ENV,
+    ShellKind, VerifiedMarker, remote_install_snippet,
 };
 
 use crate::flow::osc_texts;
@@ -28,10 +29,16 @@ use crate::harness::{
     Home, Options, Osc, STEP_TIMEOUT, Shell, Target, announced_nonces, briefs, find, git_bash,
     oscs_7711, replay, serial,
 };
-use crate::powershell::profile_path;
+use crate::powershell::{host_profile_path, profile_path};
 
 /// The nonce a forger announces. Not a secret: it is written in the forger's own file.
 const FORGED: &str = "f0e1d2c3b4a5968778695a4b3c2d1e0f";
+
+/// Two senders under the token: the second hello after a valid one.
+const CONFLICT: AuthOutcome = AuthOutcome::Poisoned(PoisonReason::ConflictingHello);
+
+/// A first hello under the token that cannot be accepted.
+const INVALID: AuthOutcome = AuthOutcome::Poisoned(PoisonReason::InvalidHello);
 
 macro_rules! for_powershells {
     ($name:ident, $body:path) => {
@@ -202,7 +209,7 @@ fn a_forger_that_says_hello_first_is_exposed_by_the_genuine_hello(target: Target
     assert!(seen[3].0.starts_with("7711;N0;H;p") && seen[3].0.ends_with(";n=N1"), "{seen:?}");
     assert!(seen.len() > 8, "the shell went on reporting: {seen:?}");
     for (text, outcome) in &seen[3..] {
-        assert_eq!(*outcome, AuthOutcome::Poisoned, "{text}");
+        assert_eq!(*outcome, CONFLICT, "{text}");
     }
     assert!(prompt.start > 0 && shell.auth_state() == AuthState::Poisoned);
     shell.finish();
@@ -232,13 +239,17 @@ fn test02_a_forger_with_another_pid_is_never_verified_where_the_hello_is_bound()
         seen[..3],
         [
             ("7711;N0;P".to_owned(), mismatch()),
-            ("7711;N0;H;forger;1;2;full;n=FORGED".to_owned(), AuthOutcome::Poisoned),
-            ("7711;FORGED;P".to_owned(), AuthOutcome::Poisoned),
+            // Not the process Console started: an invalid hello, and the token is dead.
+            ("7711;N0;H;forger;1;2;full;n=FORGED".to_owned(), INVALID),
+            ("7711;FORGED;P".to_owned(), INVALID),
         ],
         "{seen:?}"
     );
     assert!(seen.len() > 8, "{seen:?}");
-    assert!(seen.iter().all(|(_, outcome)| !matches!(outcome, AuthOutcome::Verified(_))));
+    // The genuine hello after it changes nothing, not even the reason.
+    for (text, outcome) in &seen[1..] {
+        assert_eq!(*outcome, INVALID, "{text}");
+    }
     shell.finish();
 }
 
@@ -280,8 +291,8 @@ fn a_forger_that_comes_after_the_genuine_hello_can_only_poison(target: Target) {
             // The token authenticates no marker, and says so like any wrong nonce.
             ("7711;N0;P".to_owned(), mismatch()),
             // A second hello under the token: fail closed.
-            (format!("7711;N0;H;forger;{pid};2;full;n=FORGED"), AuthOutcome::Poisoned),
-            ("7711;FORGED;P".to_owned(), AuthOutcome::Poisoned),
+            (format!("7711;N0;H;forger;{pid};2;full;n=FORGED"), CONFLICT),
+            ("7711;FORGED;P".to_owned(), CONFLICT),
         ],
         "{seen:?}"
     );
@@ -289,7 +300,7 @@ fn a_forger_that_comes_after_the_genuine_hello_can_only_poison(target: Target) {
     // tell the two senders apart, so it trusts neither.
     assert!(seen.len() > at + 8, "{seen:?}");
     for (text, outcome) in &seen[at + 3..] {
-        assert_eq!(*outcome, AuthOutcome::Poisoned, "{text}");
+        assert_eq!(*outcome, CONFLICT, "{text}");
     }
     assert_eq!(shell.auth_state(), AuthState::Poisoned);
     shell.finish();
@@ -376,7 +387,7 @@ fn test03_a_holder_from_before_the_wrapper_can_only_poison_a_running_session() {
     assert!(seen[at + 1].0.starts_with("7711;N0;H;forger;"), "{seen:?}");
     assert!(seen.len() > at + 6, "{seen:?}");
     for (text, outcome) in &seen[at + 1..] {
-        assert_eq!(*outcome, AuthOutcome::Poisoned, "{text}");
+        assert_eq!(*outcome, CONFLICT, "{text}");
     }
     assert_eq!(shell.auth_state(), AuthState::Poisoned);
     shell.finish();
@@ -416,16 +427,18 @@ fn test03_a_program_from_before_the_wrapper_that_says_hello_first_is_exposed() {
     assert!(seen[3].0.starts_with("7711;N0;H;bash;") && seen[3].0.ends_with(";n=N1"), "{seen:?}");
     assert!(seen.len() > 8, "{seen:?}");
     for (text, outcome) in &seen[3..] {
-        assert_eq!(*outcome, AuthOutcome::Poisoned, "{text}");
+        assert_eq!(*outcome, CONFLICT, "{text}");
     }
     shell.finish();
 }
 
 /// Required test 5: a system without a cryptographic random source (simulated with the test
-/// switch). The script never falls back to a weak source: it says no hello, sends nothing on
-/// the verified channel, and reports on the open channel, which still works. The token has
-/// left the environment all the same.
-fn without_a_random_source_there_is_no_hello_and_the_open_channel_works(target: Target) {
+/// switch). The script never falls back to a weak source, and it does not leave the token
+/// alive for whoever inherited it either: it spends it on a hello without a nonce, which the
+/// controller answers with `Poisoned(InvalidHello)`. That is the only sequence on the
+/// verified channel; the script reports on the open channel, which still works. The token
+/// has left the environment all the same.
+fn without_a_random_source_the_token_is_spent_and_the_open_channel_works(target: Target) {
     let _serial = serial();
     let (args, hello, probe): (&[&str], &str, &str) = match target {
         Target::GitBash => (
@@ -453,8 +466,12 @@ fn without_a_random_source_there_is_no_hello_and_the_open_channel_works(target: 
     let last = shell.until_osc(probed.end, "the next input start (133;B)", is_b);
 
     let bytes = shell.cap.snapshot();
-    assert_eq!(oscs_7711(&bytes), Vec::new(), "nothing on the verified channel");
-    assert_eq!(shell.auth_state(), AuthState::Unused);
+    // One sequence on the verified channel, before the first prompt: the spent token.
+    let seen = outcomes(&shell);
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0].1, INVALID, "{seen:?}");
+    assert_eq!(shell.auth_state(), AuthState::Poisoned);
+    assert!(oscs_7711(&bytes)[0].end <= first.start, "the token is spent before the first prompt");
     assert!(find(&bytes[first.end..done.start], b"console-hi").is_some());
     assert!(
         find(&bytes[next.end..probed.start], b"child-clean-clean").is_some(),
@@ -462,7 +479,8 @@ fn without_a_random_source_there_is_no_hello_and_the_open_channel_works(target: 
         String::from_utf8_lossy(&bytes[next.end..probed.start])
     );
     // The open channel: every boundary, with the shell's own process id as `aid`.
-    let texts = osc_texts(&bytes, 0, last.end);
+    let mut texts = osc_texts(&bytes, 0, last.end);
+    texts.retain(|text| !text.starts_with("7711;"));
     let aid = texts
         .iter()
         .find_map(|text| text.strip_prefix("133;A;aid="))
@@ -475,11 +493,18 @@ fn without_a_random_source_there_is_no_hello_and_the_open_channel_works(target: 
     assert_eq!(count(&format!("133;D;0;aid={aid}")), 2, "{texts:?}");
     let directory = if target == Target::GitBash { "7;file://" } else { "9;9;" };
     assert_eq!(count(directory), 3, "{texts:?}");
+    // The spent token is a hello without a nonce, from this very shell.
+    let name = match target {
+        Target::Pwsh => "pwsh",
+        Target::WindowsPowerShell => "powershell",
+        _ => "bash",
+    };
+    assert_eq!(seen[0].0, format!("7711;N0;H;{name};{aid};2;none"));
     shell.finish();
 }
 for_shells!(
-    test05_without_a_random_source_there_is_no_hello_and_the_open_channel_works,
-    crate::rekey::without_a_random_source_there_is_no_hello_and_the_open_channel_works
+    test05_without_a_random_source_the_token_is_spent_and_the_open_channel_works,
+    crate::rekey::without_a_random_source_the_token_is_spent_and_the_open_channel_works
 );
 
 /// bash older than 5.1 has no `SRANDOM`: the wrapper reads sixteen bytes from `/dev/urandom`
@@ -585,6 +610,139 @@ fn a_nested_shell_with_an_inherited_token_says_no_hello(target: Target) {
 for_shells!(
     test06_a_nested_shell_with_an_inherited_token_says_no_hello,
     crate::rekey::a_nested_shell_with_an_inherited_token_says_no_hello
+);
+
+/// The text between the last `<<` and the following `>>` in `text`.
+fn answer(text: &str) -> Option<String> {
+    let start = text.rfind("<<")? + 2;
+    let end = start + text[start..].find(">>")?;
+    Some(text[start..end].to_owned())
+}
+
+/// The manual install in the user's profile, in a session that Console starts: the profile
+/// loads the script first (it never looks at the token and sets up the open channel), then
+/// the injected text says hello and switches the hooks that are already there to the session
+/// nonce. One hello, a verified session, and every boundary reported once, on one channel.
+///
+/// The profile is loaded by PowerShell under the policy of this machine, which is not
+/// overridden: where it does not load profile scripts, the test says so and stops.
+fn the_manual_install_in_a_profile_plus_injection_reports_once(target: Target) {
+    let _serial = serial();
+    let snippet = remote_install_snippet(ShellKind::Pwsh).expect("snippet");
+    let start = snippet.find("@'\n").expect("here-string start") + 3;
+    let end = snippet.find("\n'@\n").expect("here-string end") + 1;
+    let home = Home::new();
+    let script = home.write(".config\\console\\console.ps1", &snippet[start..end]);
+    let profile = format!(
+        ". '{}'\n$global:ManualInstall = 'manual-' + 'loaded'\n",
+        script.display().to_string().replace('\'', "''")
+    );
+    home.write(&host_profile_path(target), &profile);
+    let options = Options { args: &["-NoLogo"], ..Options::default() };
+    let Some(mut shell) = Shell::start(target, home, &options) else { return };
+
+    assert_eq!(briefs(&shell.boot()), ["H", "W", "P", "I"]);
+    let line = "'<' + '<' + $ManualInstall + '|' + [Console]::OutputEncoding.CodePage + '>' + '>'";
+    let ran = shell.run(line);
+    let state = answer(&ran.output_text()).unwrap_or_default();
+    if !state.starts_with("manual-loaded") {
+        eprintln!(
+            "SKIP: {target:?}: the execution policy of this machine does not load profile \
+             scripts, so the manual install did not run before the injected text. The policy \
+             was not overridden."
+        );
+        shell.finish();
+        return;
+    }
+    // The hooks of the manual copy now belong to a session Console started: UTF-8 (spec §6.6).
+    assert_eq!(state, "manual-loaded|65001");
+    // Each boundary once: the exact run of markers, and nothing on another channel.
+    assert_eq!(ran.names(), [format!("X({line})").as_str(), "E(0)", "W", "P"]);
+    let ran = shell.run("cmd /c exit 7");
+    assert_eq!(ran.names(), ["X(cmd /c exit 7)", "E(7)", "W", "P"]);
+    let bytes = shell.cap.snapshot();
+    let others =
+        osc_texts(&bytes, 0, bytes.len()).iter().filter(|text| !text.starts_with("7711;")).count();
+    assert_eq!(others, 0, "no OSC 133 and no OSC 9;9 next to the verified channel");
+    let seen = outcomes(&shell);
+    assert!(seen.iter().all(|(_, outcome)| matches!(outcome, AuthOutcome::Verified(_))));
+    let hellos = seen.iter().filter(|(text, _)| text.contains(";H;")).count();
+    assert_eq!(hellos, 1, "one hello: the injected text's");
+    assert_eq!(shell.auth_state(), AuthState::Verified);
+    shell.finish();
+}
+for_powershells!(
+    the_manual_install_in_a_profile_plus_injection_reports_once,
+    crate::rekey::the_manual_install_in_a_profile_plus_injection_reports_once
+);
+
+/// PowerShell says hello before it installs its hooks, with the level it can see then:
+/// `partial` when PSReadLine is not loaded. When PSReadLine is loaded later, command lines
+/// are reported from the next prompt on, and the script restates the hello with `full`,
+/// under the session nonce. The command that loaded PSReadLine still gets its command end.
+///
+/// The profile takes PSReadLine out before the injected text runs. Where PowerShell has not
+/// loaded it by then, there is nothing to take out and the hello says `full`: the test says
+/// so and stops.
+fn powershell_restates_its_level_when_psreadline_is_loaded_later(target: Target) {
+    let _serial = serial();
+    let home = Home::new();
+    home.write(&profile_path(target), "Remove-Module PSReadLine -ErrorAction SilentlyContinue\n");
+    let options = Options { args: POWERSHELL_ARGS, ..Options::default() };
+    let Some(mut shell) = Shell::start(target, home, &options) else { return };
+
+    let boot = shell.boot();
+    assert_eq!(briefs(&boot), ["H", "W", "P", "I"]);
+    let VerifiedMarker::Hello { pid, level, .. } = boot[0].marker.clone() else {
+        panic!("first marker is {:?}", boot[0].marker);
+    };
+    if level == IntegrationLevel::Full {
+        eprintln!(
+            "SKIP: {target:?}: PSReadLine was not loaded yet when the profile ran, so the \
+             profile could not remove it and the hello says full. The restated hello was \
+             not exercised."
+        );
+        shell.finish();
+        return;
+    }
+
+    // Prompt-only: a command end with its exit code, no output start.
+    let (names, bytes) = shell.run_prompt_only("echo ('con'+'sole-hi')");
+    assert_eq!(names, ["E(0)"]);
+    assert!(find(&bytes, b"console-hi").is_some());
+
+    // PSReadLine arrives. At the next prompt the hook is installed and the hello restated;
+    // the command that loaded it was not read through the hook and still ends with `E`.
+    let (names, _) = shell.run_prompt_only("Import-Module PSReadLine");
+    assert_eq!(names, ["H", "E(0)"]);
+    let restated = shell
+        .markers()
+        .into_iter()
+        .filter_map(|seen| match seen.marker {
+            VerifiedMarker::Hello { pid, level, .. } => Some((pid, level)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(restated, [(pid, IntegrationLevel::Partial), (pid, IntegrationLevel::Full)]);
+    // Under the nonce, not under the token: the session is as verified as before.
+    let seen = outcomes(&shell);
+    let hellos: Vec<&str> = seen
+        .iter()
+        .filter(|(text, _)| text.contains(";H;"))
+        .map(|(text, _)| &text[..text.find(";H;").expect("found above")])
+        .collect();
+    assert_eq!(hellos, ["7711;N0", "7711;N1"]);
+    assert_eq!(shell.auth_state(), AuthState::Verified);
+
+    // From here on the session is fully integrated.
+    let ran = shell.run("echo ('con'+'sole-two')");
+    assert_eq!(ran.names(), ["X(echo ('con'+'sole-two'))", "E(0)", "W", "P"]);
+    assert!(ran.output_text().contains("console-two"));
+    shell.finish();
+}
+for_powershells!(
+    powershell_restates_its_level_when_psreadline_is_loaded_later,
+    crate::rekey::powershell_restates_its_level_when_psreadline_is_loaded_later
 );
 
 /// bash says hello before it reads the user's files, so it announces `full` before it knows

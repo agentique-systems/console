@@ -4,6 +4,8 @@
 //! ([`split`]); [`SessionAuth`](crate::SessionAuth) decides whether that field carries
 //! authority and only then asks for the marker.
 
+use std::fmt;
+
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
@@ -24,7 +26,12 @@ const MAX_NAME_LEN: usize = 32;
 ///
 /// Text fields are valid UTF-8 with control characters removed (spec §5.4 rule 5). Nothing
 /// here is inferred: a field the shell did not send is `None` (spec §5.4 rule 6).
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` shows a command line and a working directory as their lengths (`<15 bytes>`),
+/// never as text: what a user types can hold a password, and a caller that logs a marker or
+/// an [`AuthOutcome`](crate::AuthOutcome) must not log it by accident (terminal content is
+/// never logged at info level or above).
+#[derive(Clone, PartialEq, Eq)]
 pub enum VerifiedMarker {
     /// `H`: integration is active. The first one of a session is authenticated by the
     /// bootstrap token and announces the session nonce (ADR-008 Amendment B); the nonce
@@ -66,6 +73,40 @@ pub enum VerifiedMarker {
     /// `W`: the shell's working directory in the shell's own path syntax (`C:\Users\x` for
     /// PowerShell, `/c/Users/x` for Git Bash, `/home/x` for POSIX shells).
     Cwd(String),
+}
+
+/// Text from the session in `Debug` output: its length and nothing else.
+struct Redacted(usize);
+
+impl fmt::Debug for Redacted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "<{} bytes>", self.0)
+    }
+}
+
+impl fmt::Debug for VerifiedMarker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            VerifiedMarker::Hello { shell, pid, version, level } => f
+                .debug_struct("Hello")
+                .field("shell", shell)
+                .field("pid", pid)
+                .field("version", version)
+                .field("level", level)
+                .finish(),
+            VerifiedMarker::PromptStart => f.write_str("PromptStart"),
+            VerifiedMarker::InputStart => f.write_str("InputStart"),
+            VerifiedMarker::OutputStart { command, truncated } => f
+                .debug_struct("OutputStart")
+                .field("command", &command.as_ref().map(|text| Redacted(text.len())))
+                .field("truncated", truncated)
+                .finish(),
+            VerifiedMarker::CommandEnd { exit } => {
+                f.debug_struct("CommandEnd").field("exit", exit).finish()
+            }
+            VerifiedMarker::Cwd(cwd) => f.debug_tuple("Cwd").field(&Redacted(cwd.len())).finish(),
+        }
+    }
 }
 
 /// Why an OSC 7711 payload is not a verified marker. No variant carries data from a payload
