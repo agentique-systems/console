@@ -180,6 +180,76 @@ pub fn batch_frame(min_payload_bytes: usize, seed: u64) -> pb::ServerFrame {
     batch
 }
 
+/// Sequence number of a [`sized_frame`]. A stream of such frames can be numbered
+/// `STREAM_SEQ_BASE + i` for `i < 2^27` without changing the encoded size of a frame: every
+/// value in that range is a 4-byte varint.
+pub const STREAM_SEQ_BASE: u64 = 1 << 21;
+
+/// A stream frame carrying one `DocumentDelta` whose encoded payload is as large as whole
+/// rows allow without exceeding `max_payload_bytes`: distinct [`BATCH_DELTA_ROWS`]-row
+/// `RowsDelta` ops, then one op with fewer rows to fill the remainder.
+///
+/// This is the frame a sender produces when it splits content at a size limit such as
+/// `console_protocol::STREAM_FRAME_TARGET_LEN` (spec §6.5 "Streams"). The sequence number is
+/// [`STREAM_SEQ_BASE`]. A limit too small for a single row gives a frame without ops.
+#[must_use]
+pub fn sized_frame(max_payload_bytes: usize, seed: u64) -> pb::ServerFrame {
+    let mut rng = SplitMix64(seed);
+    let document_id = rng.id();
+    let mut sized = frame(document_id, STREAM_SEQ_BASE, Vec::new());
+    loop {
+        let mut rows = rows_delta_from(&mut rng, BATCH_DELTA_ROWS);
+        let Some(pb::server_frame::Body::DocumentDelta(delta)) = &mut sized.body else {
+            // `frame` always builds a document delta.
+            return sized;
+        };
+        delta.ops.push(pb::DocumentOp { op: Some(pb::document_op::Op::Rows(rows.clone())) });
+        if sized.encoded_len() <= max_payload_bytes {
+            continue;
+        }
+        // The whole op does not fit: shorten it row by row until it does, or drop it.
+        loop {
+            rows.rows.pop();
+            rows.row_count = rows.first_row + rows.rows.len() as u64;
+            if let Some(cursor) = &mut rows.cursor {
+                cursor.row = rows.row_count;
+            }
+            let Some(pb::server_frame::Body::DocumentDelta(delta)) = &mut sized.body else {
+                return sized;
+            };
+            delta.ops.pop();
+            if rows.rows.is_empty() {
+                return sized;
+            }
+            delta.ops.push(pb::DocumentOp { op: Some(pb::document_op::Op::Rows(rows.clone())) });
+            if sized.encoded_len() <= max_payload_bytes {
+                return sized;
+            }
+        }
+    }
+}
+
+/// Sets the sequence number of a `DocumentDelta` stream frame. Returns false, changing
+/// nothing, for any other frame.
+pub fn set_seq(frame: &mut pb::ServerFrame, seq: u64) -> bool {
+    match &mut frame.body {
+        Some(pb::server_frame::Body::DocumentDelta(delta)) => {
+            delta.seq = seq;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The sequence number of a `DocumentDelta` stream frame; `None` for any other frame.
+#[must_use]
+pub fn seq_of(frame: &pb::ServerFrame) -> Option<u64> {
+    match &frame.body {
+        Some(pb::server_frame::Body::DocumentDelta(delta)) => Some(delta.seq),
+        _ => None,
+    }
+}
+
 /// Every `RowsDelta` op in `frame`, in order. Empty for any other frame.
 #[must_use]
 pub fn rows_ops(frame: &pb::ServerFrame) -> Vec<&pb::RowsDelta> {
@@ -340,6 +410,57 @@ mod tests {
         let mut buf = BytesMut::new();
         codec.encode(&frame, &mut buf).unwrap();
         assert_eq!(codec.decode::<pb::ServerFrame>(&mut buf).unwrap(), Some(frame));
+    }
+
+    #[test]
+    fn a_sized_frame_fills_its_limit_without_exceeding_it() {
+        let codec = FrameCodec::new();
+        for max in [16 * 1024, 64 * 1024, 256 * 1024, MIB] {
+            let frame = sized_frame(max, DATASET_SEED);
+            let len = frame.encoded_len();
+            assert!(len <= max, "{len} > {max}");
+            // One more row would not fit: a row with its runs is at most about 330 bytes.
+            assert!(max - len < 400, "{max}: {} bytes unused", max - len);
+            assert_eq!(seq_of(&frame), Some(STREAM_SEQ_BASE));
+
+            let ops = rows_ops(&frame);
+            let (last, full) = ops.split_last().unwrap();
+            assert!(full.iter().all(|d| d.rows.len() == BATCH_DELTA_ROWS));
+            assert!((1..=BATCH_DELTA_ROWS).contains(&last.rows.len()), "{}", last.rows.len());
+            assert_eq!(last.row_count, last.first_row + last.rows.len() as u64);
+            if full.len() > 1 {
+                assert_ne!(full[0], full[1], "ops must be distinct");
+            }
+
+            assert_eq!(frame, sized_frame(max, DATASET_SEED));
+            let mut buf = BytesMut::new();
+            codec.encode(&frame, &mut buf).unwrap();
+            assert_eq!(buf.len(), 4 + len);
+            assert_eq!(codec.decode::<pb::ServerFrame>(&mut buf).unwrap(), Some(frame));
+        }
+    }
+
+    #[test]
+    fn numbering_a_stream_does_not_change_the_size_of_its_frames() {
+        let mut frame = sized_frame(16 * 1024, DATASET_SEED);
+        let len = frame.encoded_len();
+        for seq in [STREAM_SEQ_BASE + 1, STREAM_SEQ_BASE + 1_000_000, STREAM_SEQ_BASE + (1 << 27) - 1] {
+            assert!(set_seq(&mut frame, seq));
+            assert_eq!(seq_of(&frame), Some(seq));
+            assert_eq!(frame.encoded_len(), len, "seq {seq}");
+        }
+        let mut other = pb::ServerFrame::default();
+        assert!(!set_seq(&mut other, 7));
+        assert_eq!(seq_of(&other), None);
+    }
+
+    #[test]
+    fn a_limit_too_small_for_one_row_gives_a_frame_without_ops() {
+        for max in [0, 10, 60] {
+            let frame = sized_frame(max, DATASET_SEED);
+            assert!(rows_ops(&frame).is_empty(), "{max}");
+            assert!(matches!(frame.body, Some(pb::server_frame::Body::DocumentDelta(_))));
+        }
     }
 
     #[test]

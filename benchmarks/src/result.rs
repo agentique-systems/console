@@ -19,7 +19,9 @@ use crate::machine::MachineInfo;
 
 /// Version of the result file format. Bumped on an incompatible change; a file with another
 /// version is rejected instead of being misread.
-pub const SCHEMA_VERSION: u32 = 1;
+///
+/// Version 2 (WP M0-12) added the required `batch` and `machine_conditions` keys.
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// Environment variable that overrides [`default_results_dir`].
 pub const RESULTS_DIR_ENV: &str = "CONSOLE_BENCH_OUT";
@@ -68,6 +70,42 @@ impl Statistic {
     }
 }
 
+/// How busy the machine was while a baseline was measured (spec §2.4: baselines are taken "on
+/// fixed reference hardware"). Stated by the person who stores the baseline
+/// (`bench-compare --save-baseline --conditions quiet|shared`) and kept in the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MachineConditions {
+    /// Nothing else of note was running: the numbers can gate.
+    Quiet,
+    /// Other work shared the machine (builds, a desktop session in use): the numbers are
+    /// indicative only, and the gate refuses them unless `--allow-shared-baseline` is given.
+    Shared,
+}
+
+impl MachineConditions {
+    /// The word used on the command line and in result files.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MachineConditions::Quiet => "quiet",
+            MachineConditions::Shared => "shared",
+        }
+    }
+}
+
+impl std::str::FromStr for MachineConditions {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "quiet" => Ok(MachineConditions::Quiet),
+            "shared" => Ok(MachineConditions::Shared),
+            other => Err(format!("{other:?} is not one of: quiet, shared")),
+        }
+    }
+}
+
 /// One measured metric with everything spec §2.4 requires next to the number: unit,
 /// conditions and dataset, hardware, OS, and build profile.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -83,6 +121,10 @@ pub struct BenchResult {
     pub direction: Direction,
     /// The statistic the regression gate compares.
     pub gate: Statistic,
+    /// Operations timed per sample; never zero. Fixed in code for every metric and never
+    /// calibrated at run time: samples of another batch size have a different distribution,
+    /// so two results with different batches are not comparable.
+    pub batch: u64,
     /// The run the gate compares. With repeats this is one of them, chosen by the harness
     /// (the choice is stated in `conditions`).
     pub summary: Summary,
@@ -93,8 +135,59 @@ pub struct BenchResult {
     /// Measurement conditions and dataset: iteration counts, batch size, message size, what
     /// is and is not included, whether the machine was shared.
     pub conditions: BTreeMap<String, String>,
+    /// How busy the machine was. `null` in the result of an ordinary run; always set in a
+    /// stored baseline (see [`MachineConditions`]).
+    pub machine_conditions: Option<MachineConditions>,
     /// The machine and build that produced the numbers.
     pub machine: MachineInfo,
+}
+
+impl BenchResult {
+    /// Builds the result of a repeated measurement: `summary` is the repeat whose `gate`
+    /// statistic is the median of all repeats ([`median_by`]), and that choice is recorded
+    /// in the conditions (spec §2.4).
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn from_repeats(
+        metric: impl Into<String>,
+        unit: &str,
+        direction: Direction,
+        gate: Statistic,
+        batch: u64,
+        repeats: Vec<Summary>,
+        mut conditions: BTreeMap<String, String>,
+        machine: &MachineInfo,
+    ) -> BenchResult {
+        conditions.insert(
+            "selection".to_owned(),
+            format!("summary = the repeat with the median {gate:?} (upper median if even)"),
+        );
+        BenchResult {
+            schema_version: SCHEMA_VERSION,
+            metric: metric.into(),
+            unit: unit.to_owned(),
+            direction,
+            gate,
+            batch,
+            summary: median_by(&repeats, gate),
+            repeats,
+            conditions,
+            machine_conditions: None,
+            machine: machine.clone(),
+        }
+    }
+}
+
+/// The summary whose `gate` statistic is the median of all summaries (the upper median for
+/// an even count). An empty slice gives the empty summary.
+///
+/// On a machine that is not idle, one repeat of unchanged code can differ from the next by
+/// more than the 10 % threshold of spec §2.4; the median of three is what the gate compares.
+#[must_use]
+pub fn median_by(summaries: &[Summary], gate: Statistic) -> Summary {
+    let mut sorted: Vec<&Summary> = summaries.iter().collect();
+    sorted.sort_by(|a, b| gate.of(a).total_cmp(&gate.of(b)));
+    sorted.get(sorted.len() / 2).map_or(Summary::EMPTY, |s| **s)
 }
 
 /// The baseline directory name for the running OS: `windows`, `linux`, or `macos`
@@ -214,6 +307,7 @@ pub(crate) mod testing {
             unit: "ns/msg".into(),
             direction: Direction::LowerIsBetter,
             gate: Statistic::P95,
+            batch: 1,
             summary: Summary {
                 count: 1000,
                 min: p95 * 0.5,
@@ -225,6 +319,8 @@ pub(crate) mod testing {
             },
             repeats: Vec::new(),
             conditions: BTreeMap::from([("iterations".to_owned(), "1000".to_owned())]),
+            // A stored baseline always states its conditions; only `quiet` ones can gate.
+            machine_conditions: Some(MachineConditions::Quiet),
             machine: machine(),
         }
     }
@@ -288,6 +384,7 @@ mod tests {
             "\n  \"unit\":",
             "\n  \"direction\":",
             "\n  \"gate\":",
+            "\n  \"batch\":",
             "\n  \"summary\":",
             "\n    \"count\":",
             "\n    \"min\":",
@@ -302,6 +399,7 @@ mod tests {
             "\n    \"dataset\":",
             "\n    \"iterations\":",
             "\n    \"rows\":",
+            "\n  \"machine_conditions\":",
             "\n  \"machine\":",
             "\n    \"os\":",
             "\n    \"os_build\":",
@@ -336,6 +434,8 @@ mod tests {
         assert!(json.contains("\n  \"metric\": \"M-03.codec.decode.24rows\",\n"));
         assert!(json.contains("\n  \"direction\": \"lower_is_better\",\n"));
         assert!(json.contains("\n  \"gate\": \"p95\",\n"));
+        assert!(json.contains("\n  \"batch\": 1,\n"));
+        assert!(json.contains("\n  \"machine_conditions\": \"quiet\",\n"));
         assert!(json.contains("\n    \"display_hz\": null,\n"));
     }
 
