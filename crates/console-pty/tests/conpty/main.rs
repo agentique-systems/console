@@ -13,7 +13,10 @@
 #![cfg(windows)]
 
 mod common;
+#[path = "../shared/pinned.rs"]
+mod pinned;
 
+mod followups;
 mod lifecycle;
 mod load;
 mod passthrough;

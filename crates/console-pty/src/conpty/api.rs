@@ -187,6 +187,20 @@ impl ConptyApi {
         }
     }
 
+    /// The bytes this build's console host writes to a new session's output before any byte of
+    /// the child (spec §5.3 "ConPTY caveat" MUST 3): [`pin::STARTUP_NOISE`] for the pinned
+    /// build, nothing for the in-box build.
+    ///
+    /// The in-box host of Windows 10 emits nothing at creation. It prefixes its first rendered
+    /// frame with a clear-screen preamble instead, which cannot be told apart from the frame at
+    /// this level (ADR-015 "Known limitations").
+    pub fn startup_noise(&self) -> &'static [u8] {
+        match &self.build {
+            ConptyBuild::Pinned { .. } => pin::STARTUP_NOISE,
+            ConptyBuild::Inbox => b"",
+        }
+    }
+
     /// Fails if the pinned console host has disappeared since [`ConptyApi::load`].
     ///
     /// `conpty.dll` decides which host to start on its first `CreatePseudoConsole` call and
