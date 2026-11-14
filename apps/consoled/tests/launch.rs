@@ -13,6 +13,13 @@
 //! it when an assertion fails), then proves through the instance lock that it is gone. As a
 //! second net the daemons get `--idle-exit-secs`, so one that could not be reached would
 //! still leave by itself shortly after the test's connections are gone.
+//!
+//! **No process is ever killed by PID or by name** (COMMON.md: "Never act on a process you did
+//! not start"). A detached daemon is not a child of the test, so the test holds no handle to
+//! it; it is asked to stop over its own channel, which no other process uses. The PIDs that
+//! `Client::spawned` and the log report are only compared with each other. The processes that
+//! *are* killed here (the client helper, and daemons started as children by `TestDaemon`) are
+//! killed through the `std::process::Child` handle the test got when it created them.
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader};
