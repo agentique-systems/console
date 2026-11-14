@@ -26,8 +26,8 @@ pub mod quote;
 pub mod uri;
 
 pub use channel::{
-    ChannelSession, ErrorScope, ExitStatus, HostChannelError, HostCodec, HostErrorCode, HostEvent,
-    HostMessage, HostSignal, Nonce, RawBytes, Ready, Spawn, TermSize, TranslateDirection,
+    ChannelSession, ErrorScope, HostChannelError, HostCodec, HostErrorCode, HostEvent, HostMessage,
+    HostSignal, Nonce, RawBytes, Ready, Spawn, TermSize, TranslateDirection,
 };
 pub use distro::{DistroNameError, validate_distro_name};
 pub use flow::{FlowError, FlowReceiver, FlowWindow};

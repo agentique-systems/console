@@ -146,8 +146,14 @@ mod tests {
             quote("C:\\src\\app\\file.txt", ShellQuoting::PowerShell),
             "'C:\\src\\app\\file.txt'"
         );
-        assert_eq!(quote("/mnt/c/src/app/file.txt", ShellQuoting::Posix), "'/mnt/c/src/app/file.txt'");
-        assert_eq!(quote("C:\\src\\app\\file.txt", ShellQuoting::Cmd), "\"C:\\src\\app\\file.txt\"");
+        assert_eq!(
+            quote("/mnt/c/src/app/file.txt", ShellQuoting::Posix),
+            "'/mnt/c/src/app/file.txt'"
+        );
+        assert_eq!(
+            quote("C:\\src\\app\\file.txt", ShellQuoting::Cmd),
+            "\"C:\\src\\app\\file.txt\""
+        );
     }
 
     #[test]
@@ -332,7 +338,8 @@ mod tests {
 
     /// What PowerShell reads from one single-quoted string; `None` if the string ends early.
     fn powershell_unquote(word: &str) -> Option<String> {
-        let is_quote = |ch: char| matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}');
+        let is_quote =
+            |ch: char| matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}');
         let mut chars = word.chars().peekable();
         if !is_quote(chars.next()?) {
             return None;

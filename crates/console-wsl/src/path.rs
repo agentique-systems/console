@@ -538,7 +538,10 @@ mod tests {
             assert_eq!(to_wsl(path), Err(PathError::DevicePath { path: path.into() }), "{path}");
         }
         // Names that merely resemble device names are files.
-        assert_eq!(to_wsl("C:\\console\\COM10\\nullable").as_deref(), Ok("/mnt/c/console/COM10/nullable"));
+        assert_eq!(
+            to_wsl("C:\\console\\COM10\\nullable").as_deref(),
+            Ok("/mnt/c/console/COM10/nullable")
+        );
 
         let shares = [
             "\\\\server\\share\\file.txt",
@@ -662,7 +665,11 @@ mod tests {
             );
         }
         for path in ["/mnt/c/src/NUL", "/mnt/c/con.txt", "/mnt/d/COM3/x"] {
-            assert_eq!(to_windows(path), Err(PathError::DevicePath { path: path.into() }), "{path}");
+            assert_eq!(
+                to_windows(path),
+                Err(PathError::DevicePath { path: path.into() }),
+                "{path}"
+            );
         }
     }
 
@@ -697,7 +704,10 @@ mod tests {
 
         // `[automount] root = /` puts the drives at `/c`, `/d`, ….
         let at_root = DistroMounts::with_root("/");
-        assert_eq!(windows_to_wsl(Path::new("C:\\src"), "Ubuntu", &at_root).as_deref(), Ok("/c/src"));
+        assert_eq!(
+            windows_to_wsl(Path::new("C:\\src"), "Ubuntu", &at_root).as_deref(),
+            Ok("/c/src")
+        );
         assert_eq!(wsl_to_windows("/c/src", "Ubuntu", &at_root), Ok("C:\\src".into()));
         assert_eq!(
             wsl_to_windows("/home/u", "Ubuntu", &at_root),
@@ -836,10 +846,10 @@ mod tests {
     /// A file name valid on both sides: no reserved character, no trailing dot or space, not
     /// `.`/`..`, and not a DOS device name.
     fn shared_name() -> impl Strategy<Value = String> {
-        "[a-zA-Z0-9 _.$'`%&;()\\[\\]{}+=,~!@#^\u{e9}\u{6587}\u{1F600}-]{1,12}".prop_filter(
-            "a name both environments can hold",
-            |name| check_shared_name(name).is_ok() && !is_dos_device_name(name),
-        )
+        "[a-zA-Z0-9 _.$'`%&;()\\[\\]{}+=,~!@#^\u{e9}\u{6587}\u{1F600}-]{1,12}"
+            .prop_filter("a name both environments can hold", |name| {
+                check_shared_name(name).is_ok() && !is_dos_device_name(name)
+            })
     }
 
     /// A Windows path as a user or a program may write it, plus its normal form.
@@ -906,7 +916,8 @@ mod tests {
             }
             let windows = wsl_to_windows(&path, "Ubuntu", &mounts).unwrap();
             let text = windows.to_str().unwrap();
-            prop_assert!(text.starts_with(&format!("{}:\\", letter.to_ascii_uppercase())));
+            let drive = format!("{}:\\", letter.to_ascii_uppercase());
+            prop_assert!(text.starts_with(&drive));
             prop_assert_eq!(windows_to_wsl(&windows, "Ubuntu", &mounts).unwrap(), path);
         }
 

@@ -109,9 +109,9 @@ pub fn resolve_file_uri_as(
                 }
                 // `/`, `/c/src` (MSYS), `/home/u`, `//server/share`: not a Windows drive path.
                 Ok(WindowsPath::WslShare { .. })
-                | Err(
-                    PathError::Empty | PathError::Relative { .. } | PathError::UncShare { .. },
-                ) => Err(PathError::Relative { path }),
+                | Err(PathError::Empty | PathError::Relative { .. } | PathError::UncShare { .. }) => {
+                    Err(PathError::Relative { path })
+                }
                 Err(other) => Err(other),
             }
         }
@@ -282,8 +282,14 @@ mod tests {
             for env in [ExecEnv::Host, ubuntu()] {
                 let resolve = |uri, hostname| resolve_file_uri_as(uri, &env, hostname, style);
                 // A remote shell reached over SSH from this session.
-                assert_eq!(resolve("file://build-server/home/u", Some("here")), foreign("build-server"));
-                assert_eq!(resolve("file://build-server/C:/src", Some("here")), foreign("build-server"));
+                assert_eq!(
+                    resolve("file://build-server/home/u", Some("here")),
+                    foreign("build-server")
+                );
+                assert_eq!(
+                    resolve("file://build-server/C:/src", Some("here")),
+                    foreign("build-server")
+                );
                 // Without a known hostname nothing but the empty host and localhost is local.
                 assert_eq!(resolve("file://here/home/u", None), foreign("here"));
                 assert_eq!(resolve("file://here/home/u", Some("")), foreign("here"));
@@ -294,7 +300,10 @@ mod tests {
                     foreign("wsl.localhost")
                 );
                 // A prefix or a suffix of the hostname is another host.
-                assert_eq!(resolve("file://here.example.com/x", Some("here")), foreign("here.example.com"));
+                assert_eq!(
+                    resolve("file://here.example.com/x", Some("here")),
+                    foreign("here.example.com")
+                );
                 assert_eq!(resolve("file://user@here/x", Some("here")), foreign("user@here"));
                 assert_eq!(resolve("file://here:80/x", Some("here")), foreign("here:80"));
             }
@@ -303,7 +312,8 @@ mod tests {
 
     #[test]
     fn malformed_uris_are_errors() {
-        let resolve = |uri| resolve_file_uri_as(uri, &ubuntu(), Some("box"), HostPathStyle::Windows);
+        let resolve =
+            |uri| resolve_file_uri_as(uri, &ubuntu(), Some("box"), HostPathStyle::Windows);
         for uri in [
             "",
             "/home/u",
