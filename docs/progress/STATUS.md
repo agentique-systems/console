@@ -45,7 +45,7 @@ Status: `todo` → `running` → `review` → `merged` (or `blocked`). One row p
 | M0-03 | crate-implementer | VT-library comparison spike → ADR-011 | **merged** | removed | CHANGES_REQUIRED → fixed in round 1; gate (103 tests) + both cross checks passed on main; ADR-011 accepted |
 | M0-04 | crate-implementer | ConPTY evaluation spike → ADR-015 | **merged** (1aae1e7) | removed | APPROVE_WITH_FOLLOWUPS; gate + both cross checks passed on main; ADR-015 accepted |
 | M0-05 | crate-implementer | `console-store` skeleton + `console-platform::fs` | **merged** | removed | CHANGES_REQUIRED → fixed in round 1; combined gate passed on main |
-| M0-06 | crate-implementer | `consoled` skeleton + `console-client` + toy resource | **merged** (4cf4c1d); follow-up round on the branch | worktree-agent-a75c86ab2f6fbbed2 | round 1 CHANGES_REQUIRED -> fixed; round 2 APPROVE_WITH_FOLLOWUPS; gate (125 tests) + both cross checks + hygiene passed on main; 0 daemons left |
+| M0-06 | crate-implementer | `consoled` skeleton + `console-client` + toy resource | **merged** (4cf4c1d, follow-ups 30c69b5) | pending removal | round 1 CHANGES_REQUIRED -> fixed; round 2 APPROVE_WITH_FOLLOWUPS; gate (125 tests) + both cross checks + hygiene passed on main; 0 daemons left; follow-up round merged (143 tests; control handler wired; forced exit code 5): gate pending |
 | M0-07 | ui-implementer | GPUI window skeleton, headless tests, AccessKit check | **merged** (adb3ff7) | removed | APPROVE_WITH_FOLLOWUPS; gate passed on main |
 | M0-08 | test-hardener | Benchmark harness + protobuf delta benchmark | **merged** (a84e29b) | removed | APPROVE_WITH_FOLLOWUPS; gate (90 tests) + both cross checks passed on main |
 | M0-09 | crate-implementer | `cargo xtask` hygiene/ci/bootstrap + CI workflow | **merged** | removed | CHANGES_REQUIRED → fixed in round 1; combined gate + hygiene passed on main |
@@ -66,7 +66,7 @@ Status: `todo` → `running` → `review` → `merged` (or `blocked`). One row p
 | M1-11 | ui-implementer | `console-ui::blocks`: command header, status, trust badge, collapse, error block | **merged** (2cbdba6) | removed | round 1 CHANGES_REQUIRED → 9 fixed; round 2 APPROVE_WITH_FOLLOWUPS; gate (243 tests) + hygiene passed on main |
 | M1-12 | crate-implementer | `console-blocks::history`: compact block history with per-client reflow | **merged** (b036875) | removed | APPROVE_WITH_FOLLOWUPS → `seal` implemented in round 1; gate (146 tests) + both cross checks + hygiene passed on main |
 | M1-13 | crate-implementer | `console-blocks::engine`: session engine (scanner + segmentation + VT screens + history → document changes) | fix round 1 | worktree-agent-a1e7cadbd960469ca | CHANGES_REQUIRED (by reading): rows lost when the alt screen is left after a shrinking resize; change hints can start one row too late with the real history. Watcher compared with the VT parser state by state: no disagreement. ADR-022 written |
-| M1-14 | ui-implementer | `console-ui::input`: GPUI keys, text, IME, paste, mouse, focus → `console-input` encoding | **merged** (1528c3b); follow-up round on the branch | worktree-agent-a16e6efde238aa41b | round 1 CHANGES_REQUIRED → fixed; round 2 APPROVE_WITH_FOLLOWUPS (344 tests); gate pending on main |
+| M1-14 | ui-implementer | `console-ui::input`: GPUI keys, text, IME, paste, mouse, focus → `console-input` encoding | **merged** (1528c3b); follow-up round on the branch | worktree-agent-a16e6efde238aa41b | round 1 CHANGES_REQUIRED → fixed; round 2 APPROVE_WITH_FOLLOWUPS (344 tests); gate (344 tests) + hygiene passed on main |
 
 ## Contract log
 
