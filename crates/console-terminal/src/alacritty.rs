@@ -12,7 +12,11 @@
 //! * **Bounds.** The library has no limit on OSC length, zero-width characters per cell, title
 //!   length, or hyperlink length, and its kitty keyboard stack panics when it overflows. The
 //!   limits below make pathological output safe (spec §5.6).
-//! * **Gaps.** DECSET 47/1047/1048, X10 mouse mode, and the DECRQM answer for mode 2026.
+//! * **Split characters.** The library's parser loses a character when a multi-byte UTF-8
+//!   character is split between two calls and certain bytes follow. The adapter only passes
+//!   whole characters on and carries an incomplete one over to the next feed (spec §5.3).
+//! * **Gaps.** DECSET 47/1047/1048, X10 mouse mode, the DECRQM answer for mode 2026, the
+//!   kitty keyboard query after `CSI = u`, and ED 1 on the second row.
 //!
 //! All of this is done by a [`Handler`] proxy between the library's parser and its terminal.
 //! When `alacritty_terminal` or `vte` is upgraded, compare `vte::ansi::Handler` with the proxy:
@@ -25,7 +29,7 @@ use std::time::Duration;
 
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Row as GridRow};
-use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::index::Line;
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::{Config, Osc52, Term, TermMode};
 use alacritty_terminal::vte::ansi::cursor_icon::CursorIcon;
@@ -210,6 +214,33 @@ impl OscGuard {
     }
 }
 
+/// Number of bytes at the end of `bytes` that start a UTF-8 character without completing it.
+/// Bytes that can never become a character are sometimes included too; that only delays them.
+fn incomplete_utf8_suffix(bytes: &[u8]) -> usize {
+    for back in 1..=bytes.len().min(3) {
+        let byte = bytes[bytes.len() - back];
+        if byte < 0x80 {
+            return 0;
+        }
+        if byte >= 0xc0 {
+            let needed = match byte {
+                0xf0.. => 4,
+                0xe0.. => 3,
+                _ => 2,
+            };
+            return if needed > back { back } else { 0 };
+        }
+    }
+    0
+}
+
+/// Bytes of a UTF-8 character that was cut off by the end of a feed.
+#[derive(Default)]
+struct Utf8Carry {
+    bytes: [u8; 3],
+    len: usize,
+}
+
 /// Adapter state next to the library's terminal.
 struct Ext {
     replies: Replies,
@@ -282,35 +313,80 @@ fn convert_style(cell: &Cell) -> Style {
 /// Flags that make a cell visible even when it holds a space.
 const VISIBLE_FLAGS: Flags = Flags::INVERSE.union(Flags::ALL_UNDERLINES).union(Flags::STRIKEOUT);
 
+/// What one grid cell contributes to a row.
+enum CellKind {
+    /// Nothing: the second half of a wide character, or the padding before one that did not
+    /// fit at the end of the row.
+    Skip,
+    /// One blank cell: half of a wide character whose other half was erased or overwritten.
+    /// The library leaves such halves behind; like xterm, Console shows them blank.
+    Orphan,
+    /// A character that is one cell wide.
+    Narrow,
+    /// A character that is two cells wide, followed by its spacer.
+    Wide,
+}
+
+fn cell_kind(cells: &[Cell], index: usize) -> CellKind {
+    let flags = cells[index].flags;
+    if flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) && index + 1 == cells.len() {
+        CellKind::Skip
+    } else if flags.contains(Flags::WIDE_CHAR_SPACER) {
+        if index > 0 && cells[index - 1].flags.contains(Flags::WIDE_CHAR) {
+            CellKind::Skip
+        } else {
+            CellKind::Orphan
+        }
+    } else if flags.contains(Flags::WIDE_CHAR) {
+        if cells.get(index + 1).is_some_and(|next| next.flags.contains(Flags::WIDE_CHAR_SPACER)) {
+            CellKind::Wide
+        } else {
+            CellKind::Orphan
+        }
+    } else {
+        CellKind::Narrow
+    }
+}
+
 /// A cell that shows nothing: trailing cells like this are not part of the row's text.
-fn is_blank(cell: &Cell) -> bool {
-    (cell.c == ' ' || cell.c == '\t')
-        && cell.bg == ansi::Color::Named(NamedColor::Background)
-        && !cell.flags.intersects(VISIBLE_FLAGS | Flags::WIDE_CHAR | Flags::WIDE_CHAR_SPACER)
-        && cell.zerowidth().is_none_or(<[char]>::is_empty)
+fn is_blank(cells: &[Cell], index: usize) -> bool {
+    let cell = &cells[index];
+    let invisible = cell.bg == ansi::Color::Named(NamedColor::Background)
+        && !cell.flags.intersects(VISIBLE_FLAGS);
+    match cell_kind(cells, index) {
+        CellKind::Skip | CellKind::Wide => false,
+        CellKind::Orphan => invisible,
+        CellKind::Narrow => {
+            invisible
+                && (cell.c == ' ' || cell.c == '\t')
+                && cell.zerowidth().is_none_or(<[char]>::is_empty)
+        }
+    }
 }
 
 fn convert_row(row: &GridRow<Cell>) -> Row {
-    let cols = row.len();
-    let wrapped = cols > 0 && row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
-    let mut end = cols;
+    let cells = &row[..];
+    let wrapped = cells.last().is_some_and(|cell| cell.flags.contains(Flags::WRAPLINE));
+    let mut end = cells.len();
     if !wrapped {
-        while end > 0 && is_blank(&row[Column(end - 1)]) {
+        while end > 0 && is_blank(cells, end - 1) {
             end -= 1;
         }
     }
 
     let mut out = RowBuilder::new(wrapped, end);
-    for cell in &row[..Column(end)] {
-        // Spacers are the second half of a wide character, or padding before one that did not
-        // fit at the end of the row. Neither is text.
-        if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
-            continue;
+    for (index, cell) in cells[..end].iter().enumerate() {
+        let kind = cell_kind(cells, index);
+        match kind {
+            CellKind::Skip => {}
+            CellKind::Orphan => out.push(' ', &[], false, convert_style(cell)),
+            CellKind::Narrow | CellKind::Wide => {
+                // The library stores a tab character in the cell where a tab started.
+                let base = if cell.c == '\t' { ' ' } else { cell.c };
+                let marks = cell.zerowidth().unwrap_or_default();
+                out.push(base, marks, matches!(kind, CellKind::Wide), convert_style(cell));
+            }
         }
-        // The library stores a tab character in the cell where a tab started.
-        let base = if cell.c == '\t' { ' ' } else { cell.c };
-        let marks = cell.zerowidth().unwrap_or_default();
-        out.push(base, marks, cell.flags.contains(Flags::WIDE_CHAR), convert_style(cell));
     }
     out.finish()
 }
@@ -629,6 +705,7 @@ pub struct AlacrittyScreen {
     term: Term<Replies>,
     parser: Processor<NoSyncBuffer>,
     guard: OscGuard,
+    carry: Utf8Carry,
     ext: Ext,
 }
 
@@ -657,6 +734,7 @@ impl VtScreen for AlacrittyScreen {
             term,
             parser: Processor::new(),
             guard: OscGuard::default(),
+            carry: Utf8Carry::default(),
             ext: Ext {
                 replies,
                 scrolled: Vec::new(),
@@ -669,12 +747,34 @@ impl VtScreen for AlacrittyScreen {
         })
     }
 
-    fn feed(&mut self, bytes: &[u8]) {
-        let Self { term, parser, guard, ext } = self;
-        guard.filter(bytes, |slice| {
-            let mut proxy = Proxy { term: &mut *term, ext: &mut *ext };
-            parser.advance(&mut proxy, slice);
-        });
+    fn feed(&mut self, mut bytes: &[u8]) {
+        let Self { term, parser, guard, carry, ext } = self;
+        let mut parse = |piece: &[u8]| {
+            guard.filter(piece, |slice| {
+                let mut proxy = Proxy { term: &mut *term, ext: &mut *ext };
+                parser.advance(&mut proxy, slice);
+            });
+        };
+        // The parser must never see a piece that ends inside a UTF-8 character (see the module
+        // documentation). First complete a character carried over from the last feed.
+        while carry.len > 0 && !bytes.is_empty() {
+            let mut joined = [0u8; 8];
+            joined[..carry.len].copy_from_slice(&carry.bytes[..carry.len]);
+            let take = bytes.len().min(4);
+            joined[carry.len..carry.len + take].copy_from_slice(&bytes[..take]);
+            bytes = &bytes[take..];
+            let joined = &joined[..carry.len + take];
+            let (whole, rest) = joined.split_at(joined.len() - incomplete_utf8_suffix(joined));
+            parse(whole);
+            carry.bytes[..rest.len()].copy_from_slice(rest);
+            carry.len = rest.len();
+        }
+        if carry.len == 0 {
+            let (whole, rest) = bytes.split_at(bytes.len() - incomplete_utf8_suffix(bytes));
+            parse(whole);
+            carry.bytes[..rest.len()].copy_from_slice(rest);
+            carry.len = rest.len();
+        }
         harvest(term, &mut ext.scrolled);
     }
 
@@ -766,6 +866,8 @@ impl VtScreen for AlacrittyScreen {
 
 #[cfg(test)]
 mod tests {
+    use alacritty_terminal::index::Column;
+
     use super::*;
 
     fn guard_output(parts: &[&[u8]]) -> Vec<u8> {
@@ -813,6 +915,62 @@ mod tests {
         let mut sneaky = b"\x1b\n]0;".to_vec();
         sneaky.extend_from_slice(&payload);
         assert_eq!(guard_output(&[&sneaky]).len(), 3 + MAX_OSC_BYTES);
+    }
+
+    #[test]
+    fn incomplete_utf8_suffix_lengths() {
+        let cases: [(&[u8], usize); 12] = [
+            (b"", 0),
+            (b"abc", 0),
+            ("é".as_bytes(), 0),
+            (b"a\xc3", 1),
+            (b"\xe4\xb8", 2),
+            (b"\xe4", 1),
+            ("中".as_bytes(), 0),
+            (b"\xf0\x9f\x91", 3),
+            (b"\xf0\x9f", 2),
+            ("👨".as_bytes(), 0),
+            (b"\x80\x80\x80\x80", 0),
+            (b"\xc3a", 0),
+        ];
+        for (bytes, expected) in cases {
+            assert_eq!(incomplete_utf8_suffix(bytes), expected, "{bytes:?}");
+        }
+    }
+
+    /// Pins the upstream defect that the UTF-8 carry in `feed` works around: when a character
+    /// is split between two `advance` calls, the parser can drop the character after it.
+    /// When this test fails, the library was fixed (the carry is harmless and may stay).
+    #[test]
+    fn upstream_split_utf8_drops_the_next_character() {
+        let mut term = Term::new(Config::default(), &Dims::new(10, 2), Replies::default());
+        let mut parser: Processor<NoSyncBuffer> = Processor::new();
+        // "éaé" with the first character split after its first byte.
+        parser.advance(&mut term, b"\xc3");
+        parser.advance(&mut term, b"\xa9a\xc3\xa9");
+        assert_eq!(convert_row(&term.grid()[Line(0)]).text, "éé");
+
+        // The adapter does not lose it.
+        let mut screen = AlacrittyScreen::new(10, 2, ScreenOptions::default()).unwrap();
+        screen.feed(b"\xc3");
+        screen.feed(b"\xa9a\xc3\xa9");
+        assert_eq!(screen.row(0).text, "éaé");
+    }
+
+    /// Pins the upstream behaviour that `convert_row` normalises: erasing the second half of
+    /// a wide character leaves the first half flagged as wide.
+    #[test]
+    fn upstream_erased_wide_half_leaves_an_orphan() {
+        let mut term = Term::new(Config::default(), &Dims::new(4, 1), Replies::default());
+        let mut parser: Processor<NoSyncBuffer> = Processor::new();
+        parser.advance(&mut term, "한\x08\x1b[Xab".as_bytes());
+        let row = &term.grid()[Line(0)];
+        assert!(row[Column(0)].flags.contains(Flags::WIDE_CHAR));
+        assert!(!row[Column(1)].flags.contains(Flags::WIDE_CHAR_SPACER));
+
+        let converted = convert_row(row);
+        assert_eq!(converted.text, " ab");
+        assert_eq!(converted.cells(), 3);
     }
 
     /// Pins the upstream defect that the proxy's `clear_screen` works around: ED 1 with the

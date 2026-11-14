@@ -183,17 +183,52 @@ fn unknown_osc_passes_through_byte_for_byte() {
     }
 }
 
+/// ADR-008: the Console-private OSC 7711 is always handed to the caller with its payload
+/// (`<nonce>;<verb>[;<arg>]…`), with either terminator. The scanner does not check the nonce.
+#[test]
+fn console_private_osc_is_intercepted_by_default() {
+    assert_eq!(CONSOLE_OSC, 7711);
+    let nonce = "000102030405060708090a0b0c0d0e0f";
+    let input = format!(
+        "a\x1b]7711;{nonce};H;pwsh;4242;1\x1b\\b\x1b]7711;{nonce};X;bHMgLWxh\x07c\x1b]7711;{nonce};E;\x1b\\"
+    );
+    let private = |payload: String| Ev::M(Marker::Osc { number: 7711, payload });
+    assert_eq!(
+        scan(input.as_bytes()),
+        vec![
+            vt("a"),
+            private(format!("{nonce};H;pwsh;4242;1")),
+            vt("b"),
+            private(format!("{nonce};X;bHMgLWxh")),
+            vt("c"),
+            private(format!("{nonce};E;")),
+        ]
+    );
+    // Neighbouring numbers are other terminals' sequences and pass through.
+    for input in
+        [&b"\x1b]7710;x\x07"[..], b"\x1b]7712;x\x07", b"\x1b]771;x\x07", b"\x1b]77110;x\x07"]
+    {
+        assert_eq!(scan(input), vec![Ev::Vt(input.to_vec())], "{input:?}");
+    }
+    // The 4 KiB limit of ADR-008 applies.
+    let over = format!("\x1b]7711;{nonce};X;{}\x07", "A".repeat(4096));
+    assert_eq!(
+        scan(over.as_bytes()),
+        vec![Ev::M(Marker::Oversized { source: MarkerSource::Osc(7711), dropped: over.len() })]
+    );
+}
+
 #[test]
 fn extra_osc_numbers_are_intercepted_only_when_registered() {
-    let input = b"x\x1b]7711;nonce=abc;cmd=ls\x07y\x1b]9;9;C:\\Users\x1b\\z";
+    let input = b"x\x1b]633;E;ls\x07y\x1b]9;9;C:\\Users\x1b\\z";
     assert_eq!(scan(input), vec![Ev::Vt(input.to_vec())]);
 
-    let mut scanner = MarkerScanner::default().with_extra_osc(&[7711, 9]);
+    let mut scanner = MarkerScanner::default().with_extra_osc(&[633, 9]);
     assert_eq!(
         scan_parts(&mut scanner, &[input]),
         vec![
             vt("x"),
-            Ev::M(Marker::Osc { number: 7711, payload: "nonce=abc;cmd=ls".to_owned() }),
+            Ev::M(Marker::Osc { number: 633, payload: "E;ls".to_owned() }),
             vt("y"),
             Ev::M(Marker::Osc { number: 9, payload: "9;C:\\Users".to_owned() }),
             vt("z"),
@@ -549,7 +584,8 @@ fn ref_parse(s: &[u8], limits: ScanLimits, extra: &[u32]) -> Parsed {
                     Some(_) => break,
                 }
             }
-            let wanted = end > 2 && (number == 133 || number == 7 || extra.contains(&number));
+            let known = number == 133 || number == 7 || number == 7711;
+            let wanted = end > 2 && (known || extra.contains(&number));
             if !wanted {
                 return Parsed::NotMarker;
             }
@@ -637,7 +673,7 @@ fn reference(input: &[u8], limits: ScanLimits, extra: &[u32]) -> Vec<Ev> {
 // ---------------------------------------------------------------------------------------------
 
 const SMALL: ScanLimits = ScanLimits { max_osc_payload: 12, max_apc_payload: 20 };
-const EXTRA: &[u32] = &[9, 7711];
+const EXTRA: &[u32] = &[9, 633];
 
 /// Byte streams dense in introducers, terminators, and aborts, so that every state of the
 /// scanner is reached often. The limits are small so that oversized payloads are common too.
@@ -658,6 +694,7 @@ fn stream() -> impl Strategy<Value = Vec<u8>> {
         2 => Just(b"7".to_vec()),
         1 => Just(b"9".to_vec()),
         1 => Just(b"7711".to_vec()),
+        1 => Just(b"633".to_vec()),
         1 => Just(b"0".to_vec()),
         2 => Just(b"\x1b]133;".to_vec()),
         1 => Just(b"\x1b]7;".to_vec()),

@@ -6,7 +6,7 @@
 //! The crate has two parts, both sans-I/O:
 //!
 //! * [`MarkerScanner`] splits a PTY byte stream into plain VT bytes and markers (OSC 133,
-//!   OSC 7, a private OSC, APC) at their exact byte positions (spec §5.3, §5.4).
+//!   OSC 7, the Console-private OSC 7711, APC) at their exact byte positions (spec §5.3, §5.4).
 //! * [`VtScreen`] is one VT screen: an active block region or the alt-screen context of a
 //!   session (spec §5.5, §5.7). [`DefaultScreen`] is the backend chosen in ADR-011.
 //!
@@ -48,7 +48,8 @@ pub use crate::alacritty::AlacrittyScreen;
 #[cfg(feature = "ghostty")]
 pub use crate::ghostty::GhosttyScreen;
 pub use crate::scanner::{
-    Chunk, Feed, Marker, MarkerScanner, MarkerSource, Osc133Kind, SCAN_OVERHEAD, ScanLimits, Tail,
+    CONSOLE_OSC, Chunk, Feed, Marker, MarkerScanner, MarkerSource, Osc133Kind, SCAN_OVERHEAD,
+    ScanLimits, Tail,
 };
 pub use crate::screen::{
     Attrs, Color, CursorShape, CursorState, MIN_COLS, MIN_ROWS, Modes, MouseEncoding,

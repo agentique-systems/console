@@ -348,7 +348,11 @@ impl VtScreen for GhosttyScreen {
     }
 
     fn modes(&self) -> Modes {
-        let mouse_tracking = if self.mode(Mode::ANY_MOUSE) {
+        // The mode bits stay set independently; whether tracking is on at all follows xterm
+        // (resetting any of the modes turns it off) and is reported separately.
+        let mouse_tracking = if !self.term.is_mouse_tracking().unwrap_or(false) {
+            MouseTracking::Off
+        } else if self.mode(Mode::ANY_MOUSE) {
             MouseTracking::Motion
         } else if self.mode(Mode::BUTTON_MOUSE) {
             MouseTracking::Drag

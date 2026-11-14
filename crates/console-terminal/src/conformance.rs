@@ -540,6 +540,56 @@ pub(crate) fn wide_characters<S: VtScreen>() -> CaseResult {
     Ok(())
 }
 
+/// Erasing or overwriting one half of a wide character blanks the other half (xterm), and
+/// rows never claim more cells than the screen has.
+pub(crate) fn wide_character_halves<S: VtScreen>() -> CaseResult {
+    // ECH on the second half.
+    let s = fed::<S>(4, 1, "中\x08\x1b[Xab")?;
+    check_row(&s.row(0), 4)?;
+    ensure_eq!(s.row(0).text, " ab", "second half erased, then overwritten");
+    // Overwriting the first half.
+    let s = fed::<S>(4, 1, "中\rx")?;
+    check_row(&s.row(0), 4)?;
+    ensure_eq!(s.row(0).text, "x", "first half overwritten");
+    // Overwriting the second half.
+    let s = fed::<S>(4, 1, "中\x08y")?;
+    check_row(&s.row(0), 4)?;
+    ensure_eq!(s.row(0).text, " y", "second half overwritten");
+    Ok(())
+}
+
+/// Spec §5.3: a multi-byte character split between two feeds is neither lost nor does it
+/// cost its neighbours.
+pub(crate) fn utf8_split_across_feeds<S: VtScreen>() -> CaseResult {
+    for text in
+        ["éaé", "aé中👨x", "中a中a中", "👨a👨a", "x\u{301}é\u{301}é", "éa\u{ff}é", "é\u{80} é"]
+    {
+        let whole = fed::<S>(20, 2, text)?;
+        let bytes = text.as_bytes();
+        for first in 0..=bytes.len() {
+            for second in first..=bytes.len() {
+                let mut s = screen::<S>(20, 2)?;
+                s.feed(&bytes[..first]);
+                s.feed(&bytes[first..second]);
+                s.feed(&bytes[second..]);
+                ensure_eq!(
+                    s.row(0).text,
+                    whole.row(0).text,
+                    "{text:?} split at {first} and {second}"
+                );
+                ensure_eq!(
+                    pos(&s),
+                    pos(&whole),
+                    "cursor for {text:?} split at {first} and {second}"
+                );
+            }
+        }
+    }
+    let s = fed::<S>(20, 2, "éaé")?;
+    ensure_eq!(s.row(0).text, "éaé", "text");
+    Ok(())
+}
+
 /// Spec §14.2: combining marks attach to the previous cell.
 pub(crate) fn combining_marks<S: VtScreen>() -> CaseResult {
     let s = fed::<S>(10, 3, "e\u{301}x")?;
@@ -1281,6 +1331,8 @@ macro_rules! with_cases {
             reflow_keeps_rows_on_screen,
             reflow_keeps_logical_lines_across_harvest,
             wide_characters,
+            wide_character_halves,
+            utf8_split_across_feeds,
             combining_marks,
             emoji_zwj_width,
             sgr_16_colors,
@@ -1374,7 +1426,16 @@ mod alacritty {
 
 /// Cases libghostty-vt 1.0.1 fails behind the adapter, with the reason (ADR-011).
 #[cfg(feature = "ghostty")]
-const GHOSTTY_GAPS: &[KnownGap] = &[];
+const GHOSTTY_GAPS: &[KnownGap] = &[
+    (
+        "erase_scrollback_clears_history",
+        "the library has no notification for ED 3, so rows harvested earlier cannot be invalidated",
+    ),
+    (
+        "mouse_modes",
+        "modes 1000/1002/1003 are independent bits: resetting 1003 leaves 1002 on (xterm: off)",
+    ),
+];
 
 #[cfg(feature = "ghostty")]
 mod ghostty {

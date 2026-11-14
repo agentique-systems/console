@@ -1,6 +1,6 @@
 //! Position-exact marker pre-scanner (spec §5.3, §5.4 rules 4–5, §6.4).
 //!
-//! Neither VT-library candidate reports OSC 133, OSC 7, a private OSC, or APC at the byte
+//! Neither VT-library candidate reports OSC 133, OSC 7, the private OSC 7711, or APC at the byte
 //! position where it occurred (ADR-011). The [`MarkerScanner`] therefore sits in front of the VT
 //! library and splits a PTY byte stream into plain VT bytes and [`Marker`]s, in stream order.
 //!
@@ -30,6 +30,11 @@ const SUB: u8 = 0x1a;
 
 /// A lone `ESC` that was held back at the end of a feed and turned out to be VT data.
 const LONE_ESC: &[u8] = &[ESC];
+
+/// Number of the Console-private OSC (ADR-008): `ESC ] 7711 ; <nonce> ; <verb> [; <arg>]… ST`.
+/// It is always intercepted and reported as [`Marker::Osc`]; the session controller checks the
+/// nonce, the scanner does not.
+pub const CONSOLE_OSC: u32 = 7711;
 
 /// Longest OSC number the scanner reads (`u32::MAX` has ten digits).
 const MAX_OSC_DIGITS: u8 = 10;
@@ -97,8 +102,9 @@ pub enum Marker {
         /// The reported URI, normally `file://host/path`. Not validated.
         uri: String,
     },
-    /// Another intercepted OSC (a number registered with
-    /// [`MarkerScanner::with_extra_osc`]), or an OSC 133 whose payload has no valid kind letter.
+    /// Another intercepted OSC: the Console-private OSC [`CONSOLE_OSC`], a number registered
+    /// with [`MarkerScanner::with_extra_osc`], or an OSC 133 whose payload has no valid kind
+    /// letter.
     Osc {
         /// OSC number.
         number: u32,
@@ -186,9 +192,9 @@ enum State {
 /// `max(max_osc_payload, max_apc_payload) + SCAN_OVERHEAD` bytes between feeds, and its state
 /// survives any split of the stream into feeds (spec §5.3, §5.4 rule 5, §6.4).
 ///
-/// OSC 133, OSC 7, and APC are always intercepted; further OSC numbers (the Console-private
-/// OSC, OSC 9 for `cmd.exe`) are added with [`MarkerScanner::with_extra_osc`]. Every other
-/// sequence passes through byte for byte.
+/// OSC 133, OSC 7, the Console-private OSC 7711 (ADR-008), and APC are always intercepted;
+/// further OSC numbers (OSC 9 for the `9;9` working directory of `cmd.exe`) are added with
+/// [`MarkerScanner::with_extra_osc`]. Every other sequence passes through byte for byte.
 #[derive(Debug)]
 pub struct MarkerScanner {
     limits: ScanLimits,
@@ -201,7 +207,7 @@ pub struct MarkerScanner {
 }
 
 impl MarkerScanner {
-    /// Creates a scanner that intercepts OSC 133, OSC 7, and APC.
+    /// Creates a scanner that intercepts OSC 133, OSC 7, OSC 7711, and APC.
     pub fn new(limits: ScanLimits) -> Self {
         Self {
             limits,
@@ -296,7 +302,7 @@ pub struct Feed<'a> {
 
 impl<'a> Feed<'a> {
     fn intercepted(&self, number: u32) -> bool {
-        number == 133 || number == 7 || self.extra_osc.contains(&number)
+        number == 133 || number == 7 || number == CONSOLE_OSC || self.extra_osc.contains(&number)
     }
 
     /// Hands held bytes from earlier feeds to the VT stream. With `keep_trailing_esc`, the
