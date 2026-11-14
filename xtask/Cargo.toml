@@ -14,12 +14,21 @@ clap.workspace = true
 [lints]
 workspace = true
 
+# --- WP M0-04 (`cargo xtask conpty`), appended as separate tables to keep merges trivial ------
+# The pin (version, URL, SHA-256) lives in console-pty so the loader's tests and this task
+# cannot disagree about which build is "the pinned one".
+[dependencies.console-pty]
+workspace = true
+
+[dependencies.sha2]
+workspace = true
+
+[dev-dependencies.tempfile]
+workspace = true
+
 # --- WP M0-09: hygiene, ci, bootstrap (appended as separate tables to keep merges trivial) ---
 [dependencies.serde_json]
 workspace = true
 
 [dependencies.toml]
-workspace = true
-
-[dev-dependencies.tempfile]
 workspace = true
