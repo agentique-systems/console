@@ -1,0 +1,866 @@
+//! Position-exact watcher for the VT sequences the session engine must act on (spec §5.3).
+//!
+//! The VT adapter applies bytes to a screen but does not say *where* in the stream the
+//! alternate screen was entered, a full clear happened, or a title was set. The engine needs
+//! those positions: bytes before an alt-screen switch belong to a block and bytes after it do
+//! not (spec §5.7), and a full clear is a segmentation input (spec §5.4, §5.5 item 4).
+//!
+//! The [`Watcher`] is a second, much smaller parser that runs over the same bytes as the
+//! screen. It follows the state machine of the VT parser (Paul Williams' DEC ANSI parser with
+//! the `vte` crate's rules: 7-bit introducers only, OSC ends at `BEL`, at most two
+//! intermediates and 32 parameters) and reports:
+//!
+//! * the final byte of DECSET/DECRST 47, 1047, 1049, of ED 2 and ED 3, and of RIS, so the
+//!   engine can act exactly before that byte reaches the screen;
+//! * title changes (OSC 0, OSC 2, `CSI 22 t`, `CSI 23 t`);
+//! * for every scanned range: whether a `BEL` rang, whether a *loud* byte occurred, and
+//!   whether a byte occurred that can write a character cell.
+//!
+//! **Loud and silent bytes.** A byte is *silent* when it can neither change a cell nor move
+//! the cursor: mode switches, SGR, queries, cursor style, keypad and keyboard modes, charset
+//! selection, OSC and other string sequences, and the C0 controls other than BS, HT, LF, VT,
+//! FF, and CR. Everything else is *loud*, including every sequence this module does not know.
+//! The engine opens a block region with the first loud byte (see the module documentation of
+//! `engine`). The classification depends on the byte stream alone, never on how it is split
+//! into calls.
+//!
+//! Whether the watcher and the screen agree is checked while the engine runs: the engine
+//! compares the screen's alt-screen flag and its "history cleared" flag with what the watcher
+//! announced and reports a difference as a diagnostic.
+
+use memchr::memchr;
+
+const ESC: u8 = 0x1b;
+const BEL: u8 = 0x07;
+const CAN: u8 = 0x18;
+const SUB: u8 = 0x1a;
+
+/// Bytes of an OSC string kept for the title; the rest of a longer string is ignored.
+pub const MAX_TITLE_BYTES: usize = 4096;
+
+/// Longest title kept, in characters (spec §8.1: titles are length-limited).
+pub(crate) const MAX_TITLE_CHARS: usize = 1024;
+
+/// Depth of the title stack (`CSI 22 t`); a further push drops the oldest entry.
+pub(crate) const MAX_TITLE_STACK: usize = 16;
+
+/// Parameters of one control sequence that the VT parser keeps; a sequence with more is
+/// ignored as a whole.
+const MAX_PARAMS: u8 = 32;
+
+/// A sequence the engine acts on before its final byte reaches the screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Special {
+    /// DECSET or DECRST with 47, 1047, or 1049 among its parameters (spec §5.7).
+    AltSwitch,
+    /// ED 2 (`scrollback: false`) or ED 3 (`scrollback: true`); spec §5.5 item 4.
+    Clear {
+        /// `true` for ED 3.
+        scrollback: bool,
+    },
+    /// RIS (`ESC c`): a full reset.
+    Reset,
+}
+
+/// Why a scan stopped before the end of its input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stop {
+    /// The last scanned byte is the final byte of this sequence.
+    Special(Special),
+    /// The last scanned byte completed a sequence that changed the title.
+    TitleChanged,
+}
+
+/// Extra places at which [`Watcher::scan`] stops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct StopAt {
+    /// Stop as soon as the parser is between sequences and between characters.
+    pub safe: bool,
+    /// Stop right after the first loud byte.
+    pub loud: bool,
+    /// Stop right after the first byte that can write a character cell.
+    pub draw: bool,
+}
+
+/// Result of one [`Watcher::scan`] call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Scan {
+    /// Number of bytes scanned; at least one for non-empty input.
+    pub len: usize,
+    /// Set when the scan stopped at a sequence; its final byte is the last scanned byte.
+    pub stop: Option<Stop>,
+    /// A loud byte was scanned (for a [`Stop::Special`]: before its final byte).
+    pub loud: bool,
+    /// A byte that can write a character cell was scanned: a printable character, REP, or
+    /// DECALN.
+    pub may_draw: bool,
+    /// A `BEL` was executed (not one that ends an OSC string).
+    pub bell: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum State {
+    #[default]
+    Ground,
+    Escape,
+    EscapeIntermediate,
+    CsiEntry,
+    CsiParam,
+    CsiIntermediate,
+    CsiIgnore,
+    Osc,
+    DcsEntry,
+    DcsParam,
+    DcsIntermediate,
+    DcsPassthrough,
+    DcsIgnore,
+    SosPmApc,
+}
+
+/// Intermediates and parameters of the sequence being read.
+#[derive(Debug, Clone, Copy, Default)]
+struct Sequence {
+    intermediates: [u8; 2],
+    intermediate_len: u8,
+    /// The sequence has more intermediates or parameters than the VT parser keeps.
+    ignoring: bool,
+    /// The value being read.
+    current: u16,
+    /// Values read so far, parameters and sub-parameters.
+    count: u8,
+    /// The value being read is a parameter, not a sub-parameter.
+    is_param: bool,
+    /// Parameters read so far.
+    params: u8,
+    first_param: u16,
+    /// A parameter is 47, 1047, or 1049.
+    alt_screen: bool,
+}
+
+impl Sequence {
+    fn reset(&mut self) {
+        *self = Sequence { is_param: true, ..Sequence::default() };
+    }
+
+    fn collect(&mut self, byte: u8) {
+        if self.intermediate_len == 2 {
+            self.ignoring = true;
+        } else {
+            self.intermediates[usize::from(self.intermediate_len)] = byte;
+            self.intermediate_len += 1;
+        }
+    }
+
+    fn digit(&mut self, byte: u8) {
+        if self.count == MAX_PARAMS {
+            self.ignoring = true;
+        } else {
+            self.current = self.current.saturating_mul(10).saturating_add(u16::from(byte - b'0'));
+        }
+    }
+
+    /// Ends the value being read. `next_is_param` is false after `:`.
+    fn end_value(&mut self, next_is_param: bool) {
+        if self.count == MAX_PARAMS {
+            self.ignoring = true;
+        } else {
+            if self.is_param {
+                if self.params == 0 {
+                    self.first_param = self.current;
+                }
+                if matches!(self.current, 47 | 1047 | 1049) {
+                    self.alt_screen = true;
+                }
+                self.params += 1;
+            }
+            self.count += 1;
+            self.current = 0;
+        }
+        self.is_param = next_is_param;
+    }
+
+    fn intermediates(&self) -> &[u8] {
+        &self.intermediates[..usize::from(self.intermediate_len)]
+    }
+
+    /// The first parameter, or `default` when it is absent or zero.
+    fn first_or(&self, default: u16) -> u16 {
+        if self.first_param == 0 { default } else { self.first_param }
+    }
+}
+
+/// C0 controls that move the cursor: BS, HT, LF, VT, FF, CR.
+fn loud_control(byte: u8) -> bool {
+    (0x08..=0x0d).contains(&byte)
+}
+
+/// A byte that prints when the parser is between sequences.
+fn printable(byte: u8) -> bool {
+    byte >= 0x20 && byte != 0x7f
+}
+
+fn loud_ground(byte: u8) -> bool {
+    printable(byte) || loud_control(byte)
+}
+
+/// Decodes and sanitises a title (spec §8.1): UTF-8 with replacement, no control characters,
+/// trimmed, at most [`MAX_TITLE_CHARS`] characters. An empty title is no title.
+fn clean_title(bytes: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let title: String =
+        text.trim().chars().filter(|c| !c.is_control()).take(MAX_TITLE_CHARS).collect();
+    (!title.is_empty()).then_some(title)
+}
+
+/// The watcher; see the module documentation.
+#[derive(Debug, Default)]
+pub(crate) struct Watcher {
+    state: State,
+    sequence: Sequence,
+    /// The first bytes of the OSC string being read.
+    osc: Vec<u8>,
+    /// The last three bytes of the stream, to tell whether it ends inside a character.
+    tail: [u8; 3],
+    title: Option<String>,
+    title_stack: Vec<Option<String>>,
+}
+
+impl Watcher {
+    /// The session title: the last one set with OSC 0 or OSC 2, sanitised (spec §8.1).
+    pub(crate) fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+
+    /// Forgets the title and the title stack (RIS). Returns whether a title was set.
+    pub(crate) fn reset_title(&mut self) -> bool {
+        self.title_stack.clear();
+        self.title.take().is_some()
+    }
+
+    /// The stream was cut with a `CAN` that the watcher did not see: back to the ground state.
+    pub(crate) fn cancel(&mut self) {
+        self.state = State::Ground;
+        self.tail = [0; 3];
+    }
+
+    /// Whether the stream so far ends between sequences and between characters, so that
+    /// bytes of the engine's own can be put into it.
+    pub(crate) fn at_safe_point(&self) -> bool {
+        self.state == State::Ground && !self.ends_inside_character()
+    }
+
+    /// Heap bytes held.
+    pub(crate) fn bytes(&self) -> usize {
+        self.osc.capacity()
+            + self.title.as_ref().map_or(0, String::capacity)
+            + self.title_stack.iter().flatten().map(String::capacity).sum::<usize>()
+    }
+
+    /// Whether the last bytes start a UTF-8 character without completing it. This is the rule
+    /// by which the VT adapter holds bytes back until the character is whole.
+    fn ends_inside_character(&self) -> bool {
+        for back in 1..=3 {
+            let byte = self.tail[3 - back];
+            if byte < 0x80 {
+                return false;
+            }
+            if byte >= 0xc0 {
+                let needed = match byte {
+                    0xf0.. => 4,
+                    0xe0.. => 3,
+                    _ => 2,
+                };
+                return needed > back;
+            }
+        }
+        false
+    }
+
+    fn note(&mut self, consumed: &[u8]) {
+        match consumed {
+            [.., a, b, c] => self.tail = [*a, *b, *c],
+            short => {
+                for &byte in short {
+                    self.tail = [self.tail[1], self.tail[2], byte];
+                }
+            }
+        }
+    }
+
+    /// Scans `bytes` up to the next [`Stop`], the first place asked for in `stop_at`, or the
+    /// end. The state survives any split of the stream into calls.
+    pub(crate) fn scan(&mut self, bytes: &[u8], stop_at: StopAt) -> Scan {
+        let mut out = Scan::default();
+        let mut pos = 0;
+        let mut noted = 0;
+        while pos < bytes.len() {
+            if self.state == State::Ground {
+                let rest = &bytes[pos..];
+                let run = memchr(ESC, rest).unwrap_or(rest.len());
+                if run == 0 {
+                    self.sequence.reset();
+                    self.state = State::Escape;
+                    pos += 1;
+                } else {
+                    let mut text = &rest[..if stop_at.safe { 1 } else { run }];
+                    if stop_at.loud
+                        && !out.loud
+                        && let Some(first) = text.iter().position(|&b| loud_ground(b))
+                    {
+                        text = &text[..=first];
+                    }
+                    if stop_at.draw
+                        && !out.may_draw
+                        && let Some(first) = text.iter().position(|&b| printable(b))
+                    {
+                        text = &text[..=first];
+                    }
+                    out.bell |= memchr(BEL, text).is_some();
+                    out.loud |= text.iter().any(|&b| loud_ground(b));
+                    out.may_draw |= text.iter().any(|&b| printable(b));
+                    pos += text.len();
+                }
+            } else {
+                let byte = bytes[pos];
+                pos += 1;
+                if let Some(stop) = self.step(byte, &mut out) {
+                    out.stop = Some(stop);
+                    break;
+                }
+            }
+            if (stop_at.loud && out.loud) || (stop_at.draw && out.may_draw) {
+                break;
+            }
+            if stop_at.safe {
+                self.note(&bytes[noted..pos]);
+                noted = pos;
+                if self.at_safe_point() {
+                    break;
+                }
+            }
+        }
+        self.note(&bytes[noted..pos]);
+        out.len = pos;
+        out
+    }
+
+    /// A C0 control that the parser executes in the middle of a sequence.
+    fn execute(byte: u8, out: &mut Scan) {
+        if byte == BEL {
+            out.bell = true;
+        } else if loud_control(byte) {
+            out.loud = true;
+        }
+    }
+
+    /// `CAN`, `SUB`, and `ESC` act the same in every state but the ground and OSC states.
+    /// Returns whether `byte` was one of them.
+    fn anywhere(&mut self, byte: u8) -> bool {
+        match byte {
+            CAN | SUB => self.state = State::Ground,
+            ESC => {
+                self.sequence.reset();
+                self.state = State::Escape;
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Advances over one byte outside the ground state.
+    fn step(&mut self, byte: u8, out: &mut Scan) -> Option<Stop> {
+        match self.state {
+            // Handled by `scan`.
+            State::Ground => {}
+            State::Escape => match byte {
+                CAN | SUB => self.state = State::Ground,
+                // A further ESC keeps the state and what was collected (nothing).
+                ESC => {}
+                0x00..=0x1f => Self::execute(byte, out),
+                0x20..=0x2f => {
+                    self.sequence.collect(byte);
+                    self.state = State::EscapeIntermediate;
+                }
+                b'P' => {
+                    self.sequence.reset();
+                    self.state = State::DcsEntry;
+                }
+                b'X' | b'^' | b'_' => self.state = State::SosPmApc,
+                b'[' => {
+                    self.sequence.reset();
+                    self.state = State::CsiEntry;
+                }
+                b']' => {
+                    self.osc.clear();
+                    self.state = State::Osc;
+                }
+                0x30..=0x7e => {
+                    self.state = State::Ground;
+                    return self.esc_dispatch(byte, out);
+                }
+                // DEL and bytes from 0x80 are ignored.
+                _ => {}
+            },
+            State::EscapeIntermediate => {
+                if !self.anywhere(byte) {
+                    match byte {
+                        0x00..=0x1f => Self::execute(byte, out),
+                        0x20..=0x2f => self.sequence.collect(byte),
+                        0x30..=0x7e => {
+                            self.state = State::Ground;
+                            return self.esc_dispatch(byte, out);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            State::CsiEntry | State::CsiParam => {
+                if !self.anywhere(byte) {
+                    let entry = self.state == State::CsiEntry;
+                    match byte {
+                        0x00..=0x1f => Self::execute(byte, out),
+                        0x20..=0x2f => {
+                            self.sequence.collect(byte);
+                            self.state = State::CsiIntermediate;
+                        }
+                        b'0'..=b'9' => {
+                            self.sequence.digit(byte);
+                            self.state = State::CsiParam;
+                        }
+                        b':' => {
+                            self.sequence.end_value(false);
+                            self.state = State::CsiParam;
+                        }
+                        b';' => {
+                            self.sequence.end_value(true);
+                            self.state = State::CsiParam;
+                        }
+                        // A private marker is only valid right after the introducer.
+                        0x3c..=0x3f if entry => {
+                            self.sequence.collect(byte);
+                            self.state = State::CsiParam;
+                        }
+                        0x3c..=0x3f => self.state = State::CsiIgnore,
+                        0x40..=0x7e => {
+                            self.state = State::Ground;
+                            return self.csi_dispatch(byte, out);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            State::CsiIntermediate => {
+                if !self.anywhere(byte) {
+                    match byte {
+                        0x00..=0x1f => Self::execute(byte, out),
+                        0x20..=0x2f => self.sequence.collect(byte),
+                        0x30..=0x3f => self.state = State::CsiIgnore,
+                        0x40..=0x7e => {
+                            self.state = State::Ground;
+                            return self.csi_dispatch(byte, out);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            State::CsiIgnore => {
+                if !self.anywhere(byte) {
+                    match byte {
+                        0x00..=0x1f => Self::execute(byte, out),
+                        0x40..=0x7e => {
+                            self.state = State::Ground;
+                            // Not on the silent list: loud.
+                            out.loud = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            State::Osc => match byte {
+                BEL | CAN | SUB => {
+                    self.state = State::Ground;
+                    return self.osc_end();
+                }
+                ESC => {
+                    self.sequence.reset();
+                    self.state = State::Escape;
+                    return self.osc_end();
+                }
+                0x00..=0x1f => {}
+                _ => {
+                    if self.osc.len() < MAX_TITLE_BYTES {
+                        self.osc.push(byte);
+                    }
+                }
+            },
+            State::DcsEntry | State::DcsParam => {
+                if !self.anywhere(byte) {
+                    match byte {
+                        0x20..=0x2f => self.state = State::DcsIntermediate,
+                        0x30..=0x3b => self.state = State::DcsParam,
+                        0x3c..=0x3f if self.state == State::DcsEntry => {
+                            self.state = State::DcsParam;
+                        }
+                        0x3c..=0x3f => self.state = State::DcsIgnore,
+                        0x40..=0x7e => self.state = State::DcsPassthrough,
+                        _ => {}
+                    }
+                }
+            }
+            State::DcsIntermediate => {
+                if !self.anywhere(byte) {
+                    match byte {
+                        0x30..=0x3f => self.state = State::DcsIgnore,
+                        0x40..=0x7e => self.state = State::DcsPassthrough,
+                        _ => {}
+                    }
+                }
+            }
+            State::DcsPassthrough => {
+                // The one 8-bit control the VT parser knows: ST ends the passthrough.
+                if !self.anywhere(byte) && byte == 0x9c {
+                    self.state = State::Ground;
+                }
+            }
+            State::DcsIgnore | State::SosPmApc => {
+                self.anywhere(byte);
+            }
+        }
+        None
+    }
+
+    fn esc_dispatch(&mut self, byte: u8, out: &mut Scan) -> Option<Stop> {
+        match (byte, self.sequence.intermediates()) {
+            (b'c', []) => return Some(Stop::Special(Special::Reset)),
+            // DECALN fills the screen.
+            (b'8', [b'#']) => {
+                out.loud = true;
+                out.may_draw = true;
+            }
+            // Keypad modes, string terminator, save cursor, identify terminal.
+            (b'=' | b'>' | b'\\' | b'7' | b'Z', []) => {}
+            // Character set designation.
+            (b'B' | b'0', [b'(' | b')' | b'*' | b'+']) => {}
+            _ => out.loud = true,
+        }
+        None
+    }
+
+    fn csi_dispatch(&mut self, byte: u8, out: &mut Scan) -> Option<Stop> {
+        self.sequence.end_value(true);
+        let sequence = self.sequence;
+        if sequence.ignoring {
+            // The VT parser drops the sequence. It is not on the silent list, so it is loud.
+            out.loud = true;
+            return None;
+        }
+        match (byte, sequence.intermediates()) {
+            (b'h' | b'l', [b'?']) => {
+                if sequence.alt_screen {
+                    return Some(Stop::Special(Special::AltSwitch));
+                }
+            }
+            (b'J', []) => match sequence.first_param {
+                2 => return Some(Stop::Special(Special::Clear { scrollback: false })),
+                3 => return Some(Stop::Special(Special::Clear { scrollback: true })),
+                _ => out.loud = true,
+            },
+            (b't', []) => match sequence.first_or(1) {
+                22 => {
+                    if self.title_stack.len() == MAX_TITLE_STACK {
+                        self.title_stack.remove(0);
+                    }
+                    self.title_stack.push(self.title.clone());
+                }
+                23 => {
+                    if let Some(title) = self.title_stack.pop()
+                        && title != self.title
+                    {
+                        self.title = title;
+                        return Some(Stop::TitleChanged);
+                    }
+                }
+                _ => {}
+            },
+            // REP repeats the last printed character.
+            (b'b', []) => {
+                out.loud = true;
+                out.may_draw = true;
+            }
+            // ANSI modes, SGR and key-modifier options, status and attribute queries.
+            (b'h' | b'l', []) | (b'm' | b'n' | b'c', _) => {}
+            // Mode queries, cursor style, kitty keyboard protocol, save cursor.
+            (b'p', [b'$'] | [b'?', b'$'])
+            | (b'q', [b' '])
+            | (b'u', [b'?' | b'=' | b'>' | b'<'])
+            | (b's', []) => {}
+            _ => out.loud = true,
+        }
+        None
+    }
+
+    fn osc_end(&mut self) -> Option<Stop> {
+        let separator = self.osc.iter().position(|&b| b == b';')?;
+        if !matches!(&self.osc[..separator], b"0" | b"2") {
+            return None;
+        }
+        let title = clean_title(&self.osc[separator + 1..]);
+        if title == self.title {
+            return None;
+        }
+        self.title = title;
+        Some(Stop::TitleChanged)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Scans `bytes` to the end and returns every stop with the offset of its final byte,
+    /// plus the flags of all scans together.
+    fn scan_all(watcher: &mut Watcher, bytes: &[u8]) -> (Vec<(usize, Stop)>, Scan) {
+        let mut stops = Vec::new();
+        let mut total = Scan::default();
+        let mut pos = 0;
+        while pos < bytes.len() {
+            let scan = watcher.scan(&bytes[pos..], StopAt::default());
+            assert!(scan.len > 0, "a scan of non-empty input makes progress");
+            pos += scan.len;
+            total.loud |= scan.loud;
+            total.may_draw |= scan.may_draw;
+            total.bell |= scan.bell;
+            if let Some(stop) = scan.stop {
+                stops.push((pos - 1, stop));
+            }
+        }
+        total.len = pos;
+        (stops, total)
+    }
+
+    fn stops(bytes: &[u8]) -> Vec<(usize, Stop)> {
+        scan_all(&mut Watcher::default(), bytes).0
+    }
+
+    fn flags(bytes: &[u8]) -> (bool, bool, bool) {
+        let (_, scan) = scan_all(&mut Watcher::default(), bytes);
+        (scan.loud, scan.may_draw, scan.bell)
+    }
+
+    const ALT: Stop = Stop::Special(Special::AltSwitch);
+    const ED2: Stop = Stop::Special(Special::Clear { scrollback: false });
+    const ED3: Stop = Stop::Special(Special::Clear { scrollback: true });
+    const RIS: Stop = Stop::Special(Special::Reset);
+
+    #[test]
+    fn alt_screen_switches_are_found_at_their_final_byte() {
+        assert_eq!(stops(b"ab\x1b[?1049hcd"), [(9, ALT)]);
+        assert_eq!(stops(b"\x1b[?1049l"), [(7, ALT)]);
+        assert_eq!(stops(b"\x1b[?47h\x1b[?1047l"), [(5, ALT), (13, ALT)]);
+        // Among other parameters, with sub-parameters, and with leading zeros.
+        assert_eq!(stops(b"\x1b[?25;1049;2004h"), [(15, ALT)]);
+        assert_eq!(stops(b"\x1b[?01049h"), [(8, ALT)]);
+        assert_eq!(stops(b"\x1b[?1049:7h"), [(9, ALT)]);
+        // C0 controls inside the sequence are executed and do not end it.
+        assert_eq!(stops(b"\x1b[?10\r\n49h"), [(9, ALT)]);
+    }
+
+    #[test]
+    fn sequences_that_only_look_like_alt_screen_switches_are_not_reported() {
+        for bytes in [
+            &b"\x1b[1049h"[..],    // not private
+            b"\x1b[?1049$h",       // an intermediate
+            b"\x1b[?7:1049h",      // 1049 is a sub-parameter
+            b"\x1b[?1049\x18h",    // cancelled
+            b"\x1b[?1049\x1bh",    // restarted by ESC
+            b"\x1b]0;[?1049h\x07", // inside an OSC string
+        ] {
+            let found: Vec<_> = stops(bytes).into_iter().filter(|(_, stop)| *stop == ALT).collect();
+            assert_eq!(found, [], "{bytes:?}");
+        }
+        // An ESC ends an OSC string, so the sequence after it counts.
+        assert_eq!(stops(b"\x1b]0;\x1b[?1049h"), [(11, ALT)]);
+        // More than 32 values: the VT parser ignores the whole sequence.
+        let mut long = b"\x1b[?1049".to_vec();
+        long.extend(b";1".repeat(32));
+        long.push(b'h');
+        assert_eq!(stops(&long), []);
+        let mut fits = b"\x1b[?1049".to_vec();
+        fits.extend(b";1".repeat(31));
+        fits.push(b'h');
+        assert_eq!(stops(&fits), [(fits.len() - 1, ALT)]);
+        // Inside string sequences nothing is interpreted.
+        assert_eq!(stops(b"\x1bP1$r\x1b[?1049h"), [(12, ALT)], "the ESC ends the DCS");
+        assert_eq!(stops(b"\x1bP1$r[?1049h\x1b\\"), []);
+        assert_eq!(stops(b"\x1b^[?1049h\x1b\\\x1bX\x1b[2J"), [(17, ED2)]);
+    }
+
+    #[test]
+    fn full_clears_and_resets_are_found() {
+        assert_eq!(stops(b"\x1b[H\x1b[2J\x1b[3J"), [(6, ED2), (10, ED3)]);
+        assert_eq!(stops(b"\x1b[2;5J"), [(5, ED2)], "only the first parameter counts");
+        assert_eq!(stops(b"\x1b[J\x1b[0J\x1b[1J\x1b[4J\x1b[?2J\x1b[2 J"), []);
+        assert_eq!(stops(b"\x1bc"), [(1, RIS)]);
+        assert_eq!(stops(b"\x1b\x1bc"), [(2, RIS)]);
+        assert_eq!(stops(b"\x1b(c\x1b#c"), [], "with an intermediate it is not RIS");
+        assert_eq!(stops(b"\x1b(\x1bc"), [(3, RIS)]);
+    }
+
+    #[test]
+    fn titles_are_sanitised_bounded_and_stacked() {
+        let mut watcher = Watcher::default();
+        let (found, _) = scan_all(&mut watcher, b"\x1b]0;  build: ok\x07x\x1b]2;two\x1b\\");
+        assert_eq!(found, [(15, Stop::TitleChanged), (24, Stop::TitleChanged)]);
+        assert_eq!(watcher.title(), Some("two"));
+
+        // The same title again is no change; OSC 1 and other numbers are not titles.
+        let (found, _) = scan_all(&mut watcher, b"\x1b]2;two\x07\x1b]1;icon\x07\x1b]4;1;red\x07");
+        assert_eq!(found, []);
+
+        // Control characters are removed, invalid UTF-8 is replaced, length is limited.
+        scan_all(&mut watcher, b"\x1b]2;a\x01b\xffc\x07");
+        assert_eq!(watcher.title(), Some("ab\u{fffd}c"));
+        let mut long = b"\x1b]0;".to_vec();
+        long.extend(std::iter::repeat_n(b'x', 3 * MAX_TITLE_BYTES));
+        long.push(BEL);
+        scan_all(&mut watcher, &long);
+        assert_eq!(watcher.title().map(str::len), Some(MAX_TITLE_CHARS));
+        assert!(watcher.bytes() <= 2 * MAX_TITLE_BYTES + MAX_TITLE_CHARS * 4);
+
+        // Push, change, pop.
+        scan_all(&mut watcher, b"\x1b]0;shell\x07\x1b[22;0t\x1b]0;editor\x07");
+        assert_eq!(watcher.title(), Some("editor"));
+        let (found, _) = scan_all(&mut watcher, b"\x1b[23;0t");
+        assert_eq!(found, [(6, Stop::TitleChanged)]);
+        assert_eq!(watcher.title(), Some("shell"));
+        assert_eq!(scan_all(&mut watcher, b"\x1b[23t").0, [], "an empty stack changes nothing");
+
+        // The stack is bounded.
+        for _ in 0..10 * MAX_TITLE_STACK {
+            scan_all(&mut watcher, b"\x1b[22t");
+        }
+        assert_eq!(watcher.title_stack.len(), MAX_TITLE_STACK);
+
+        // An empty title is no title, and RIS forgets everything.
+        scan_all(&mut watcher, b"\x1b]0;\x07");
+        assert_eq!(watcher.title(), None);
+        scan_all(&mut watcher, b"\x1b]0;again\x07");
+        assert!(watcher.reset_title());
+        assert_eq!(watcher.title(), None);
+        assert!(watcher.title_stack.is_empty());
+    }
+
+    #[test]
+    fn silent_bytes_are_told_from_loud_ones() {
+        // (loud, may_draw, bell)
+        for silent in [
+            &b"\x1b[?2004h\x1b[?25l\x1b[4h"[..],
+            b"\x1b[0;1;38;2;1;2;3m\x1b[m",
+            b"\x1b]0;title\x07\x1b]8;;http://x\x1b\\",
+            b"\x1b=\x1b>\x1b(B\x1b)0\x1b7",
+            b"\x1b[6n\x1b[c\x1b[>c\x1b[?2026$p\x1b[4$p",
+            b"\x1b[2 q\x1b[>5u\x1b[<u\x1b[=1;1u\x1b[?u\x1b[s\x1b[22t",
+            b"\x1bP+q544e\x1b\\\x1b^pm\x1b\\",
+            b"\x00\x0e\x0f\x18\x1a\x7f",
+        ] {
+            assert_eq!(flags(silent), (false, false, false), "{silent:?}");
+        }
+        assert_eq!(flags(b"\x07"), (false, false, true));
+        assert_eq!(flags(b"\x1b]0;t\x07"), (false, false, false), "BEL ends the OSC");
+        assert_eq!(flags(b"\x1b[\x07m"), (false, false, true), "BEL inside a CSI rings");
+        for loud in [&b"\r"[..], b"\n", b"\x08", b"\t", b"\x1b[H", b"\x1b[5A", b"\x1b[K", b"\x1b8"]
+        {
+            assert_eq!(flags(loud), (true, false, false), "{loud:?}");
+        }
+        assert_eq!(flags(b"\x1bM\x1b[r\x1b[u"), (true, false, false));
+        assert_eq!(flags(b"\x1b[3\rm"), (true, false, false), "CR inside a CSI moves");
+        for draws in [&b"x"[..], b" ", "é".as_bytes(), b"\xff", b"\x1b[5b", b"\x1b#8"] {
+            assert_eq!(flags(draws), (true, true, false), "{draws:?}");
+        }
+        // Unknown and ignored sequences count as loud.
+        assert_eq!(flags(b"\x1b[5y"), (true, false, false));
+        assert_eq!(flags(b"\x1b[1<m"), (true, false, false));
+    }
+
+    #[test]
+    fn a_scan_stops_where_it_is_asked_to() {
+        let mut watcher = Watcher::default();
+        let loud = StopAt { loud: true, ..StopAt::default() };
+        let scan = watcher.scan(b"\x1b[?25l\x1b[mab", loud);
+        assert_eq!((scan.len, scan.loud), (10, true));
+        let scan = watcher.scan(b"\x1b[31m\x1b[Hab", loud);
+        assert_eq!((scan.len, scan.loud, scan.may_draw), (8, true, false));
+
+        let draw = StopAt { draw: true, ..StopAt::default() };
+        let scan = watcher.scan(b"\r\n\x1b[Hxy", draw);
+        assert_eq!((scan.len, scan.may_draw), (6, true));
+
+        // A safe point is between sequences and between characters.
+        let safe = StopAt { safe: true, ..StopAt::default() };
+        let mut watcher = Watcher::default();
+        assert!(watcher.at_safe_point());
+        assert_eq!(watcher.scan(b"\x1b[3", StopAt::default()).len, 3);
+        assert!(!watcher.at_safe_point());
+        assert_eq!(watcher.scan(b"1mxyz", safe).len, 2);
+        assert!(watcher.at_safe_point());
+        assert_eq!(watcher.scan(b"a\xe4\xb8", StopAt::default()).len, 3);
+        assert!(!watcher.at_safe_point());
+        assert_eq!(watcher.scan(b"\xadbc", safe).len, 1);
+        assert!(watcher.at_safe_point());
+        watcher.scan(b"\x1b]0;x", StopAt::default());
+        watcher.cancel();
+        assert!(watcher.at_safe_point());
+    }
+
+    proptest::proptest! {
+        /// Stops and titles do not depend on how the stream is split (spec §5.3).
+        #[test]
+        fn scanning_is_independent_of_splits(
+            parts in proptest::collection::vec(
+                proptest::prop_oneof![
+                    proptest::strategy::Just(b"\x1b[?1049h".to_vec()),
+                    proptest::strategy::Just(b"\x1b[?47l".to_vec()),
+                    proptest::strategy::Just(b"\x1b[2J".to_vec()),
+                    proptest::strategy::Just(b"\x1b[3J".to_vec()),
+                    proptest::strategy::Just(b"\x1bc".to_vec()),
+                    proptest::strategy::Just(b"\x1b]0;t\xc3\xa9\x07".to_vec()),
+                    proptest::strategy::Just(b"\x1b]2;u\x1b\\".to_vec()),
+                    proptest::strategy::Just(b"\x1b[22t".to_vec()),
+                    proptest::strategy::Just(b"\x1b[23t".to_vec()),
+                    proptest::strategy::Just(b"\x1bP".to_vec()),
+                    proptest::strategy::Just(b"\x18".to_vec()),
+                    proptest::collection::vec(proptest::prelude::any::<u8>(), 0..6),
+                ],
+                0..12,
+            ),
+            cuts in proptest::collection::vec(proptest::prelude::any::<usize>(), 0..6),
+        ) {
+            let stream: Vec<u8> = parts.concat();
+            let mut whole = Watcher::default();
+            let (expected, expected_flags) = scan_all(&mut whole, &stream);
+
+            let mut cuts: Vec<usize> = cuts.iter().map(|cut| cut % (stream.len() + 1)).collect();
+            cuts.push(stream.len());
+            cuts.sort_unstable();
+            let mut split = Watcher::default();
+            let mut found = Vec::new();
+            let mut flags = Scan::default();
+            let mut start = 0;
+            for cut in cuts {
+                let (stops, scan) = scan_all(&mut split, &stream[start..cut]);
+                found.extend(stops.into_iter().map(|(at, stop)| (at + start, stop)));
+                flags.loud |= scan.loud;
+                flags.may_draw |= scan.may_draw;
+                flags.bell |= scan.bell;
+                start = cut;
+            }
+            proptest::prop_assert_eq!(found, expected);
+            proptest::prop_assert_eq!(split.title(), whole.title());
+            proptest::prop_assert_eq!(
+                (flags.loud, flags.may_draw, flags.bell),
+                (expected_flags.loud, expected_flags.may_draw, expected_flags.bell)
+            );
+            proptest::prop_assert_eq!(split.at_safe_point(), whole.at_safe_point());
+        }
+    }
+}

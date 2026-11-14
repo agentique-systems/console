@@ -326,11 +326,15 @@ impl Segmenter {
             out.push(SegAction::RouteAltScreen { len });
             return;
         }
-        if draws
-            && let Some(Frame { state: ShellState::Executing(command), .. }) =
-                self.frames.last_mut()
-        {
-            command.cleared = false;
+        if draws {
+            // Whoever draws, the clear is no longer the last thing on the screen. That holds
+            // for every running command, not only the innermost: a nested shell that draws
+            // after an outer command's clear undoes it too (ADR-021 §3, amendment).
+            for frame in &mut self.frames {
+                if let ShellState::Executing(command) = &mut frame.state {
+                    command.cleared = false;
+                }
+            }
         }
         let region = self.active_region(out);
         region.mid_line = !cursor_at_line_start;

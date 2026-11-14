@@ -1066,6 +1066,7 @@ version = "0.1.0"
 dependencies = [
  "console-domain",
  "console-terminal",
+ "memchr",
  "proptest",
  "thiserror 2.0.21",
 ]
