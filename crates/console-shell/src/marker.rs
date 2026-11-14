@@ -1,16 +1,20 @@
 //! Parser for the verified channel, OSC 7711 (spec §5.4 rules 2, 5 and 6; ADR-008 decision 2).
+//!
+//! The parser knows no secret. It splits a payload into its first field and the rest
+//! ([`split`]); [`SessionAuth`](crate::SessionAuth) decides whether that field carries
+//! authority and only then asks for the marker.
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
 use crate::inject::IntegrationLevel;
-use crate::nonce::Nonce;
 
 /// The OSC number of the verified channel (ADR-008 decision 3).
 pub const VERIFIED_OSC: u16 = 7711;
 
-/// Largest payload [`parse_verified`] accepts, in bytes (spec §5.4 rule 5: 4 KiB, tunable).
-/// The scripts cut a command line after 3000 bytes so that a marker always fits.
+/// Largest payload [`SessionAuth::accept`](crate::SessionAuth::accept) looks at, in bytes
+/// (spec §5.4 rule 5: 4 KiB, tunable). The scripts cut a command line after 3000 bytes so
+/// that a marker always fits.
 pub const MAX_PAYLOAD_LEN: usize = 4096;
 
 /// Longest shell name and integration version accepted in a hello.
@@ -22,7 +26,10 @@ const MAX_NAME_LEN: usize = 32;
 /// here is inferred: a field the shell did not send is `None` (spec §5.4 rule 6).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VerifiedMarker {
-    /// `H`: integration is active; sent once per shell start.
+    /// `H`: integration is active. The first one of a session is authenticated by the
+    /// bootstrap token and announces the session nonce (ADR-008 Amendment B); the nonce
+    /// itself is not part of the marker. A later one, under the nonce, restates these fields
+    /// (a script sends it to correct the level).
     Hello {
         /// Shell name as the script reports it: `bash`, `zsh`, `fish`, `pwsh`, `powershell`.
         shell: String,
@@ -74,8 +81,10 @@ pub enum MarkerError {
     /// The payload has no nonce field.
     #[error("no nonce")]
     MissingNonce,
-    /// The nonce is not this session's: the sequence is unverified data and is ignored
-    /// (ADR-008 decision 4).
+    /// The first field is not the secret that carries authority at this point: the sequence
+    /// is unverified data and is ignored (ADR-008 decision 4). This is also the answer for a
+    /// marker that presents the bootstrap token, which authenticates a hello and nothing else
+    /// (Amendment B): the error does not say which of the two it was.
     #[error("nonce mismatch")]
     NonceMismatch,
     /// The nonce is right but the verb is not one this version knows (possibly empty). Ignore
@@ -108,94 +117,153 @@ pub enum MarkerError {
     },
 }
 
-/// Parses one OSC 7711 payload: the bytes between `7711;` and the terminator (`ST` or `BEL`).
-///
-/// The nonce is compared in constant time. A wrong nonce is [`MarkerError::NonceMismatch`]
-/// and carries no data: the caller drops the sequence (ADR-008 decision 4). Arguments beyond
-/// those a verb takes are ignored, so that later versions can add some.
-pub fn parse_verified(payload: &[u8], expected: &Nonce) -> Result<VerifiedMarker, MarkerError> {
-    if payload.len() > MAX_PAYLOAD_LEN {
-        return Err(MarkerError::Oversized { len: payload.len() });
-    }
-    let mut fields = payload.split(|&byte| byte == b';');
-    let nonce = fields.next().unwrap_or_default();
-    let verb = fields.next();
-    if nonce.is_empty() {
-        return Err(MarkerError::MissingNonce);
-    }
-    if !expected.matches(nonce) {
-        // A lone field that is not the nonce is a marker without one (`P`); anything else
-        // carries a nonce of some other session, or a forged one.
-        return Err(if verb.is_none() {
-            MarkerError::MissingNonce
-        } else {
-            MarkerError::NonceMismatch
-        });
-    }
-    let verb = verb.unwrap_or_default();
-    let mut args = fields;
-    match verb {
-        b"P" => Ok(VerifiedMarker::PromptStart),
-        b"I" => Ok(VerifiedMarker::InputStart),
-        b"H" => {
-            let shell = name(args.next(), 'H')?;
-            let pid = std::str::from_utf8(args.next().unwrap_or_default())
-                .ok()
-                .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
-                .and_then(|digits| digits.parse::<u32>().ok())
-                .ok_or(MarkerError::MalformedArgument { verb: 'H' })?;
-            let version = name(args.next(), 'H')?;
-            let level = match args.next() {
-                None | Some(b"full") => IntegrationLevel::Full,
-                Some(b"partial") => IntegrationLevel::Partial,
-                Some(_) => return Err(MarkerError::MalformedArgument { verb: 'H' }),
-            };
-            Ok(VerifiedMarker::Hello { shell, pid, version, level })
-        }
-        b"X" => {
-            let text = args.next().unwrap_or_default();
-            let truncated = matches!(args.next(), Some(b"t") | Some(b"\xe2\x80\xa6"));
-            let command = if text.is_empty() {
-                None
-            } else {
-                Some(strip_controls(&decode(text, 'X', truncated)?, true))
-            };
-            Ok(VerifiedMarker::OutputStart { command, truncated })
-        }
-        b"E" => {
-            let exit = match args.next().unwrap_or_default() {
-                b"" => None,
-                code => Some(exit_code(code).ok_or(MarkerError::MalformedArgument { verb: 'E' })?),
-            };
-            Ok(VerifiedMarker::CommandEnd { exit })
-        }
-        b"W" => {
-            let text = args.next().unwrap_or_default();
-            if text.is_empty() {
-                return Err(MarkerError::MissingArgument { verb: 'W' });
-            }
-            let cwd = strip_controls(&decode(text, 'W', false)?, false);
-            if cwd.is_empty() {
-                return Err(MarkerError::MalformedArgument { verb: 'W' });
-            }
-            Ok(VerifiedMarker::Cwd(cwd))
-        }
-        other => Err(MarkerError::UnknownVerb(
-            other
-                .iter()
-                .take(16)
-                .map(|&b| if b.is_ascii_graphic() { char::from(b) } else { '?' })
-                .collect(),
-        )),
+/// The first two fields of an OSC 7711 payload, and what follows them. Nothing here is
+/// trusted yet: [`SessionAuth`](crate::SessionAuth) decides whether `secret` carries
+/// authority before it asks for a marker.
+pub(crate) struct Parts<'a> {
+    /// The field that has to be one of the session's secrets.
+    pub(crate) secret: &'a [u8],
+    /// The verb, when the payload has a second field.
+    verb: Option<&'a [u8]>,
+    /// The bytes after the verb's separator, when there is one.
+    args: Option<&'a [u8]>,
+}
+
+/// A parsed `H`, with the nonce it announces when it is a rekey hello.
+pub(crate) struct Hello<'a> {
+    /// The hello as a marker.
+    pub(crate) marker: VerifiedMarker,
+    /// The shell's process id, as in the marker.
+    pub(crate) pid: u32,
+    /// The integration level, as in the marker.
+    pub(crate) level: IntegrationLevel,
+    /// The value of the `n=` argument: the fifth argument, after an explicit level.
+    pub(crate) rekey: Option<&'a [u8]>,
+}
+
+fn split_field(bytes: &[u8]) -> (&[u8], Option<&[u8]>) {
+    match bytes.iter().position(|&byte| byte == b';') {
+        Some(at) => (&bytes[..at], Some(&bytes[at + 1..])),
+        None => (bytes, None),
     }
 }
 
-/// Builds the payload [`parse_verified`] reads back: `<nonce>;<verb>[;args]`. Wrap it as
-/// `ESC ] 7711 ; <payload> ESC \` to get the sequence a script emits. For tests and tools:
-/// the daemon never emits markers. Text is not cut here, so a very long command line gives
-/// a payload beyond [`MAX_PAYLOAD_LEN`], which the parser rejects.
-pub fn encode_verified(marker: &VerifiedMarker, nonce: &Nonce) -> String {
-    let nonce = nonce.as_hex();
+/// Splits one OSC 7711 payload: the bytes between `7711;` and the terminator (`ST` or `BEL`).
+/// Fails for a payload beyond [`MAX_PAYLOAD_LEN`] and for one without a first field; both
+/// depend on the payload's shape only, never on a secret.
+pub(crate) fn split(payload: &[u8]) -> Result<Parts<'_>, MarkerError> {
+    if payload.len() > MAX_PAYLOAD_LEN {
+        return Err(MarkerError::Oversized { len: payload.len() });
+    }
+    let (secret, tail) = split_field(payload);
+    if secret.is_empty() {
+        return Err(MarkerError::MissingNonce);
+    }
+    let (verb, args) = match tail {
+        Some(tail) => {
+            let (verb, args) = split_field(tail);
+            (Some(verb), args)
+        }
+        None => (None, None),
+    };
+    Ok(Parts { secret, verb, args })
+}
+
+impl<'a> Parts<'a> {
+    /// Why this payload is ignored when its first field carries no authority. It depends on
+    /// the shape only: a lone field is a marker without a nonce (`P`); anything else carries
+    /// the nonce of some other session, a bootstrap token (which authenticates no marker), or
+    /// a forged value. The answer never tells these apart (no oracle).
+    pub(crate) fn unauthenticated(&self) -> MarkerError {
+        if self.verb.is_none() { MarkerError::MissingNonce } else { MarkerError::NonceMismatch }
+    }
+
+    /// Whether the verb is `H`.
+    pub(crate) fn is_hello(&self) -> bool {
+        self.verb == Some(b"H")
+    }
+
+    fn args(&self) -> impl Iterator<Item = &'a [u8]> + use<'a> {
+        self.args.into_iter().flat_map(|args| args.split(|&byte| byte == b';'))
+    }
+
+    /// The hello this payload carries. Call it only for a payload whose verb is `H`.
+    pub(crate) fn hello(&self) -> Result<Hello<'a>, MarkerError> {
+        let mut args = self.args();
+        let shell = name(args.next(), 'H')?;
+        let pid = std::str::from_utf8(args.next().unwrap_or_default())
+            .ok()
+            .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|digits| digits.parse::<u32>().ok())
+            .ok_or(MarkerError::MalformedArgument { verb: 'H' })?;
+        let version = name(args.next(), 'H')?;
+        let (level, explicit) = match args.next() {
+            None => (IntegrationLevel::Full, false),
+            Some(b"full") => (IntegrationLevel::Full, true),
+            Some(b"partial") => (IntegrationLevel::Partial, true),
+            Some(_) => return Err(MarkerError::MalformedArgument { verb: 'H' }),
+        };
+        let rekey =
+            if explicit { args.next().and_then(|arg| arg.strip_prefix(b"n=")) } else { None };
+        let marker = VerifiedMarker::Hello { shell, pid, version, level };
+        Ok(Hello { marker, pid, level, rekey })
+    }
+
+    /// The marker this payload carries. Call it only after the first field has been found to
+    /// be the session nonce. Arguments beyond those a verb takes are ignored, so that later
+    /// versions can add some.
+    pub(crate) fn marker(&self) -> Result<VerifiedMarker, MarkerError> {
+        let mut args = self.args();
+        match self.verb.unwrap_or_default() {
+            b"P" => Ok(VerifiedMarker::PromptStart),
+            b"I" => Ok(VerifiedMarker::InputStart),
+            b"H" => self.hello().map(|hello| hello.marker),
+            b"X" => {
+                let text = args.next().unwrap_or_default();
+                let truncated = matches!(args.next(), Some(b"t") | Some(b"\xe2\x80\xa6"));
+                let command = if text.is_empty() {
+                    None
+                } else {
+                    Some(strip_controls(&decode(text, 'X', truncated)?, true))
+                };
+                Ok(VerifiedMarker::OutputStart { command, truncated })
+            }
+            b"E" => {
+                let exit = match args.next().unwrap_or_default() {
+                    b"" => None,
+                    code => {
+                        Some(exit_code(code).ok_or(MarkerError::MalformedArgument { verb: 'E' })?)
+                    }
+                };
+                Ok(VerifiedMarker::CommandEnd { exit })
+            }
+            b"W" => {
+                let text = args.next().unwrap_or_default();
+                if text.is_empty() {
+                    return Err(MarkerError::MissingArgument { verb: 'W' });
+                }
+                let cwd = strip_controls(&decode(text, 'W', false)?, false);
+                if cwd.is_empty() {
+                    return Err(MarkerError::MalformedArgument { verb: 'W' });
+                }
+                Ok(VerifiedMarker::Cwd(cwd))
+            }
+            other => Err(MarkerError::UnknownVerb(
+                other
+                    .iter()
+                    .take(16)
+                    .map(|&b| if b.is_ascii_graphic() { char::from(b) } else { '?' })
+                    .collect(),
+            )),
+        }
+    }
+}
+
+/// Builds the payload of a marker as a script writes it: `<nonce>;<verb>[;args]`. For the
+/// tests of this crate. Text is not cut here, so a very long command line gives a payload
+/// beyond [`MAX_PAYLOAD_LEN`], which is rejected.
+#[cfg(test)]
+pub(crate) fn encode_verified(marker: &VerifiedMarker, nonce: &str) -> String {
     match marker {
         VerifiedMarker::Hello { shell, pid, version, level } => {
             let level = match level {
@@ -279,12 +347,23 @@ mod tests {
     const HEX: &str = "0123456789abcdef0123456789abcdef";
     const OTHER: &str = "fedcba9876543210fedcba9876543210";
 
-    fn nonce() -> Nonce {
-        Nonce::from_hex(HEX).expect("valid")
+    fn nonce() -> String {
+        HEX.to_owned()
+    }
+
+    /// The parser with the simplest possible authority check in front of it, so that these
+    /// tests are about parsing. Which secret carries authority, and when, is `SessionAuth`'s
+    /// business and tested there.
+    fn parse_verified(payload: &[u8], expected: &str) -> Result<VerifiedMarker, MarkerError> {
+        let parts = split(payload)?;
+        if parts.secret != expected.as_bytes() {
+            return Err(parts.unauthenticated());
+        }
+        parts.marker()
     }
 
     fn parse(tail: &str) -> Result<VerifiedMarker, MarkerError> {
-        parse_verified(format!("{HEX};{tail}").as_bytes(), &nonce())
+        parse_verified(format!("{HEX};{tail}").as_bytes(), HEX)
     }
 
     fn b64(text: impl AsRef<[u8]>) -> String {
@@ -573,6 +652,37 @@ mod tests {
                 parse(bad)
             );
         }
+    }
+
+    /// The nonce a rekey hello announces is its fifth argument, `n=…`, after an explicit
+    /// level (ADR-008 Amendment B). The parser hands it over as it is; `SessionAuth` judges it.
+    #[test]
+    fn the_rekey_argument_of_a_hello_is_the_fifth() {
+        let rekey = |tail: &str| {
+            let payload = format!("{HEX};{tail}");
+            let parts = split(payload.as_bytes()).expect("well-formed");
+            assert!(parts.is_hello());
+            parts.hello().map(|hello| (hello.pid, hello.rekey.map(<[u8]>::to_vec)))
+        };
+        assert_eq!(rekey("H;bash;7;2;full;n=abc"), Ok((7, Some(b"abc".to_vec()))));
+        assert_eq!(rekey("H;bash;7;2;partial;n="), Ok((7, Some(Vec::new()))));
+        assert_eq!(rekey("H;bash;7;2;full;n=abc;later"), Ok((7, Some(b"abc".to_vec()))));
+        // Not in its place, or without the level before it: no rekey argument.
+        assert_eq!(rekey("H;bash;7;2;full"), Ok((7, None)));
+        assert_eq!(rekey("H;bash;7;2"), Ok((7, None)));
+        assert_eq!(rekey("H;bash;7;2;full;x;n=abc"), Ok((7, None)));
+        assert_eq!(rekey("H;bash;7;2;full;N=abc"), Ok((7, None)));
+        assert_eq!(rekey("H;bash;7;2;n=abc"), Err(MarkerError::MalformedArgument { verb: 'H' }));
+        // As a marker under the session nonce, a hello with the argument is a plain hello.
+        assert_eq!(
+            parse("H;bash;7;2;partial;n=abc"),
+            Ok(VerifiedMarker::Hello {
+                shell: "bash".into(),
+                pid: 7,
+                version: "2".into(),
+                level: IntegrationLevel::Partial,
+            })
+        );
     }
 
     #[test]

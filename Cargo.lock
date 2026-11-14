@@ -1041,8 +1041,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "console-client",
+ "console-platform",
  "console-protocol",
  "console-ui",
+ "tempfile",
 ]
 
 [[package]]
@@ -1117,6 +1120,18 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "windows 0.62.2",
+]
+
+[[package]]
+name = "console-mux"
+version = "0.1.0"
+dependencies = [
+ "console-blocks",
+ "console-domain",
+ "console-protocol",
+ "console-terminal",
+ "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
@@ -1221,6 +1236,8 @@ dependencies = [
 name = "console-ui"
 version = "0.1.0"
 dependencies = [
+ "async-channel",
+ "console-client",
  "console-domain",
  "console-input",
  "console-protocol",

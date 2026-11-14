@@ -6,10 +6,12 @@
 
 use std::time::Duration;
 
-use console_shell::{INTEGRATION_VERSION, IntegrationLevel, VerifiedMarker};
+use console_shell::{AuthState, INTEGRATION_VERSION, IntegrationLevel, VerifiedMarker};
 
 use crate::flow::{cwd_of, only_verified_markers, without_cursor_traffic};
-use crate::harness::{Home, Options, STEP_TIMEOUT, Shell, Target, briefs, find, serial};
+use crate::harness::{
+    Home, Options, STEP_TIMEOUT, Shell, Target, briefs, command_lines, descendants, find, serial,
+};
 
 /// The commands a test types, in one shell's language. Where a test looks for output, the
 /// typed text never contains the output itself, so the echo of the typing cannot satisfy it.
@@ -307,21 +309,32 @@ fn ctrl_c(target: Target) {
 }
 for_shells!(test08_ctrl_c, crate::shells::ctrl_c);
 
-/// Required test 9: the nonce is not visible to a child process, and never appears in the
-/// output stream outside OSC 7711 ([`Shell::finish`] checks the whole stream).
-fn nonce_is_hidden(target: Target) {
+/// Required test 9 of WP M1-06 and test 4 of WP M1-15: neither secret is visible to a child
+/// process, in the environment, on a command line, or in the listings where the design
+/// hides it, and neither ever appears in the output stream outside OSC 7711
+/// ([`Shell::finish`] checks the whole stream). The hello carries a nonce that is not the
+/// token, and a second session gets another one.
+fn secrets_are_hidden(target: Target) {
     let _serial = serial();
     let d = dialect(target);
     let Some(mut shell) = start(target, Home::new()) else { return };
     shell.boot();
-    let nonce = shell.nonce.as_hex().to_owned();
+    let token = shell.auth.token.as_hex().to_owned();
+    let nonce = shell.session_nonce();
+    assert!(
+        nonce.len() == 32
+            && nonce.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "the nonce is 32 lowercase hex digits"
+    );
+    assert_ne!(nonce, token, "the session nonce is not the bootstrap token");
+    assert_eq!(shell.auth_state(), AuthState::Verified);
 
     let listings: &[&str] = match target {
         Target::GitBash => &[
             d.child_env,
             // Everything bash would hand to a child, PS1 included (Git for Windows exports it).
             "export -p",
-            "$BASH -c 'echo child-${CONSOLE_NONCE:-none}; env'",
+            "$BASH -c 'echo child-${CONSOLE_BOOTSTRAP_TOKEN:-none}; env'",
         ],
         _ => &[
             d.child_env,
@@ -339,17 +352,43 @@ fn nonce_is_hidden(target: Target) {
         let text = ran.output_text();
         if index == 0 {
             assert!(text.contains(d.env_witness), "the listing ran: {text}");
+            // What a child process inherits: no variable of Console's at all. The script took
+            // its launch variables out, and the session was started without any other.
+            assert!(!text.contains("CONSOLE_"), "a child inherits a Console variable: {text}");
         }
-        assert!(!text.contains("CONSOLE_NONCE"), "`{listing}` shows the variable: {text}");
-        assert!(!text.contains(&nonce), "`{listing}` shows the nonce");
+        for name in ["CONSOLE_BOOTSTRAP_TOKEN", "CONSOLE_NONCE", "CONSOLE_REKEY_SOURCE"] {
+            assert!(!text.contains(name), "`{listing}` shows {name}: {text}");
+        }
+        assert!(!text.contains(&token), "`{listing}` shows the bootstrap token");
+        assert!(!text.contains(&nonce), "`{listing}` shows the session nonce");
     }
     if target == Target::GitBash {
-        let ran = shell.run("$BASH -c 'echo child-${CONSOLE_NONCE:-none}'");
+        let ran = shell.run("$BASH -c 'echo child-${CONSOLE_BOOTSTRAP_TOKEN:-none}'");
         assert!(ran.output_text().contains("child-none"));
     }
+
+    // Neither secret is on the command line of any process of the session.
+    let pids: Vec<u32> = descendants(shell.session.pid()).iter().map(|p| p.pid).collect();
+    let lines = command_lines(&pids);
+    assert!(!lines.is_empty(), "the session's processes have command lines");
+    for line in &lines {
+        assert!(!line.contains(&token) && !line.contains(&nonce), "a secret on a command line");
+    }
+
     shell.finish();
+
+    // A second session of the same shell: another token, and another nonce.
+    let Some(mut second) = start(target, Home::new()) else { return };
+    second.boot();
+    let second_nonce = second.session_nonce();
+    assert_ne!(second.auth.token.as_hex(), token);
+    assert_ne!(second_nonce, nonce, "every session makes its own nonce");
+    assert_ne!(second_nonce, second.auth.token.as_hex());
+    // The first session's nonce appears nowhere in the second.
+    assert!(find(&second.cap.snapshot(), nonce.as_bytes()).is_none());
+    second.finish();
 }
-for_shells!(test09_nonce_is_hidden, crate::shells::nonce_is_hidden);
+for_shells!(test09_secrets_are_hidden, crate::shells::secrets_are_hidden);
 
 /// Required test 11 (spec §6.6): non-ASCII output round-trips as UTF-8, the console code page
 /// is 65001 for native children, and typed non-ASCII text arrives intact in `X`.

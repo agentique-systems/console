@@ -843,6 +843,9 @@ fn repair_ops(view: &DocumentView, ops: &mut [pb::DocumentOp]) {
                 }
             }
             Wire::AltScreen(alt) => repair_alt_screen(alt),
+            // Contract C-1.3: nothing to repair. The view refuses the op for now (interim),
+            // so this generator does not produce it.
+            Wire::VerificationLost(_) => {}
         }
     }
 }
