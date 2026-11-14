@@ -19,6 +19,9 @@
 //! **Silent, touching, drawing.** Classification is by effect:
 //!
 //! * a *drawing* byte can write a character cell: a printable character, REP, DECALN;
+//!   (an erase or a scroll can leave cells that show, too, when the pen has a background
+//!   colour; the watcher only knows whether the pen *may* have one, see
+//!   [`Watcher::pen_background_may_show`], and the engine then asks the screen)
 //! * a *touching* byte changes the grid or the cursor: every drawing byte, the C0 controls
 //!   BS, HT, LF, VT, FF, CR, cursor movement, erasing, scrolling, DECSTBM, restoring the
 //!   cursor (`ESC 8`, `CSI u`, `CSI ? 1048 l`), origin mode (`CSI ? 6 h/l`, which homes the
@@ -84,6 +87,9 @@ pub(crate) enum Stop {
 pub(crate) struct StopAt {
     /// Stop as soon as the parser is between sequences and between characters.
     pub safe: bool,
+    /// Stop right after the first touching byte that comes while the pen may have a
+    /// background colour ([`Scan::probe`]).
+    pub touch: bool,
     /// Stop right after the first drawing byte.
     pub draw: bool,
 }
@@ -103,11 +109,14 @@ pub(crate) struct Scan {
     pub draw: bool,
     /// A `BEL` was executed (not one that ends an OSC string).
     pub bell: bool,
+    /// The scan was asked to stop at touching bytes and did: its last byte touched the grid
+    /// while the pen may have had a background colour, so it may have left cells that show.
+    pub probe: bool,
     /// Sequences scanned whose cost grows with the whole grid: erase in display, insert and
     /// delete line, scroll up and down, DECALN, column mode.
     pub heavy: u16,
-    /// Sequences scanned whose cost grows with one row: erase in line, insert, delete, and
-    /// erase character, reverse index, and unknown sequences.
+    /// Sequences and controls scanned whose cost grows with one row: erase in line, insert,
+    /// delete, and erase character, reverse index, tabs, and unknown sequences.
     pub line_ops: u16,
     /// Characters that REP sequences asked to repeat.
     pub units: u32,
@@ -155,6 +164,9 @@ struct Sequence {
     origin_mode: bool,
     /// A parameter is 1048 (save or restore the cursor).
     saved_cursor: bool,
+    /// A value is one that, in an SGR sequence, can select a background colour: 40–48 or
+    /// 100–107. A colour index after `38;5;` counts too, which errs on the safe side.
+    background: bool,
 }
 
 impl Sequence {
@@ -196,6 +208,9 @@ impl Sequence {
                     _ => {}
                 }
                 self.params += 1;
+            }
+            if matches!(self.current, 40..=48 | 100..=107) {
+                self.background = true;
             }
             self.count += 1;
             self.current = 0;
@@ -247,6 +262,12 @@ pub(crate) struct Watcher {
     tail: [u8; 3],
     title: Option<String>,
     title_stack: Vec<Option<String>>,
+    /// The pen may have a background colour: an SGR sequence may have set one, or a saved
+    /// pen was restored, since the last `SGR 0` on its own or full reset.
+    pen_background: bool,
+    /// Take SGR sequences through the state machine like everything else. For the test
+    /// that compares the two ways.
+    stepwise_sgr: bool,
 }
 
 impl Watcher {
@@ -265,6 +286,13 @@ impl Watcher {
     pub(crate) fn cancel(&mut self) {
         self.state = State::Ground;
         self.tail = [0; 3];
+    }
+
+    /// Whether the pen may have a background colour. While it may, an erase, an insert, or a
+    /// scroll can leave cells that show although nothing was printed; only the screen knows.
+    /// Never `false` when the pen has one (checked against the screen by a property test).
+    pub(crate) fn pen_background_may_show(&self) -> bool {
+        self.pen_background
     }
 
     /// Whether the stream so far ends between sequences and between characters, so that
@@ -322,31 +350,68 @@ impl Watcher {
                 let rest = &bytes[pos..];
                 let run = memchr(ESC, rest).unwrap_or(rest.len());
                 if run == 0 {
+                    // Coloured output is one SGR sequence after another: those are taken
+                    // whole, without walking the state machine byte by byte.
+                    if !stop_at.safe
+                        && !self.stepwise_sgr
+                        && let Some(len) = self.whole_sgr(rest)
+                    {
+                        pos += len;
+                        continue;
+                    }
                     self.sequence.reset();
                     self.state = State::Escape;
                     pos += 1;
                 } else {
                     let mut text = &rest[..if stop_at.safe { 1 } else { run }];
+                    if stop_at.touch
+                        && self.pen_background
+                        && let Some(first) = text.iter().position(|&b| touching(b))
+                    {
+                        text = &text[..=first];
+                        out.probe = true;
+                    }
                     if stop_at.draw
                         && !out.draw
                         && let Some(first) = text.iter().position(|&b| printable(b))
                     {
                         text = &text[..=first];
                     }
-                    out.bell |= memchr(BEL, text).is_some();
-                    out.touch |= text.iter().any(|&b| touching(b));
-                    out.draw |= text.iter().any(|&b| printable(b));
+                    if let [byte] = *text {
+                        // One character between two sequences, as in densely styled output.
+                        if printable(byte) {
+                            out.touch = true;
+                            out.draw = true;
+                        } else {
+                            Self::execute(byte, &mut out);
+                        }
+                    } else {
+                        out.bell |= memchr(BEL, text).is_some();
+                        out.touch |= text.iter().any(|&b| touching(b));
+                        out.draw |= text.iter().any(|&b| printable(b));
+                        // A tab walks to the next tab stop, at most across the row.
+                        let tabs = memchr::memchr_iter(b'\t', text).count();
+                        out.line_ops =
+                            out.line_ops.saturating_add(u16::try_from(tabs).unwrap_or(u16::MAX));
+                    }
                     pos += text.len();
                 }
             } else {
                 let byte = bytes[pos];
                 pos += 1;
-                if let Some(stop) = self.step(byte, &mut out) {
+                let touched_before = std::mem::replace(&mut out.touch, false);
+                let stop = self.step(byte, &mut out);
+                let touched_now = out.touch;
+                out.touch |= touched_before;
+                if let Some(stop) = stop {
                     out.stop = Some(stop);
                     break;
                 }
+                if stop_at.touch && touched_now && self.pen_background {
+                    out.probe = true;
+                }
             }
-            if stop_at.draw && out.draw {
+            if (stop_at.draw && out.draw) || out.probe {
                 break;
             }
             if stop_at.safe {
@@ -362,12 +427,63 @@ impl Watcher {
         out
     }
 
+    /// Handles a complete, plain SGR sequence (`ESC [ parameters m`) at the start of `bytes`
+    /// in one go and returns its length. `None` for anything else: the state machine takes
+    /// it then. The effect is exactly what the state machine does with the same bytes (a
+    /// property test compares the two): SGR is silent, and only the pen-background flag
+    /// can change.
+    fn whole_sgr(&mut self, bytes: &[u8]) -> Option<usize> {
+        if bytes.len() < 3 || bytes[1] != b'[' {
+            return None;
+        }
+        let mut values = 1;
+        let mut current: u16 = 0;
+        let mut first = 0;
+        let mut background = false;
+        // A plain loop: this runs for every sequence of coloured output.
+        let mut at = 2;
+        while at < bytes.len() {
+            let byte = bytes[at];
+            at += 1;
+            match byte {
+                b'0'..=b'9' => {
+                    current = current.saturating_mul(10).saturating_add(u16::from(byte - b'0'));
+                }
+                b';' | b':' | b'm' => {
+                    background |= matches!(current, 40..=48 | 100..=107);
+                    if values == 1 {
+                        first = current;
+                    }
+                    if byte == b'm' {
+                        if values == 1 && first == 0 {
+                            self.pen_background = false;
+                        } else if background {
+                            self.pen_background = true;
+                        }
+                        return Some(at);
+                    }
+                    if values == MAX_PARAMS {
+                        // One value too many: the VT parser ignores the whole sequence.
+                        return None;
+                    }
+                    values += 1;
+                    current = 0;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
     /// A C0 control that the parser executes in the middle of a sequence.
     fn execute(byte: u8, out: &mut Scan) {
         if byte == BEL {
             out.bell = true;
         } else if moving_control(byte) {
             out.touch = true;
+            if byte == b'\t' {
+                out.line_ops = out.line_ops.saturating_add(1);
+            }
         }
     }
 
@@ -549,7 +665,15 @@ impl Watcher {
 
     fn esc_dispatch(&mut self, byte: u8, out: &mut Scan) -> Option<Stop> {
         match (byte, self.sequence.intermediates()) {
-            (b'c', []) => return Some(Stop::Special(Special::Reset)),
+            (b'c', []) => {
+                self.pen_background = false;
+                return Some(Stop::Special(Special::Reset));
+            }
+            // DECRC brings back a saved pen.
+            (b'8', []) => {
+                out.touch = true;
+                self.pen_background = true;
+            }
             // DECALN fills the screen.
             (b'8', [b'#']) => {
                 out.touch = true;
@@ -583,6 +707,8 @@ impl Watcher {
         match (byte, sequence.intermediates()) {
             (b'h' | b'l', [b'?']) => {
                 if sequence.alt_screen {
+                    // Leaving with 1049 restores the cursor, and with it a pen.
+                    self.pen_background = true;
                     return Some(Stop::Special(Special::AltSwitch));
                 }
                 // Column mode erases the screen; origin mode homes the cursor, set or reset;
@@ -593,6 +719,9 @@ impl Watcher {
                 }
                 if sequence.origin_mode || (byte == b'l' && sequence.saved_cursor) {
                     out.touch = true;
+                }
+                if byte == b'l' && sequence.saved_cursor {
+                    self.pen_background = true;
                 }
             }
             (b'J', []) => match sequence.first_param {
@@ -636,13 +765,32 @@ impl Watcher {
                 out.touch = true;
                 out.line_ops = out.line_ops.saturating_add(1);
             }
+            // Tabs forward and backward walk to a tab stop, at most across the row.
+            (b'I' | b'Z', []) => {
+                out.touch = true;
+                out.line_ops = out.line_ops.saturating_add(1);
+            }
+            // `CSI u` brings back a saved pen.
+            (b'u', []) => {
+                out.touch = true;
+                self.pen_background = true;
+            }
             // Cursor movement and the scroll region: constant cost.
             (
-                b'A' | b'B' | b'C' | b'D' | b'E' | b'F' | b'G' | b'H' | b'I' | b'Z' | b'a' | b'd'
-                | b'e' | b'f' | b'`' | b'r' | b'u',
+                b'A' | b'B' | b'C' | b'D' | b'E' | b'F' | b'G' | b'H' | b'a' | b'd' | b'e' | b'f'
+                | b'`' | b'r',
                 [],
             ) => out.touch = true,
-            // ANSI modes, SGR and key-modifier options, status and attribute queries.
+            // SGR: `CSI m` and `CSI 0 m` reset the pen; other parameters may give it a
+            // background colour.
+            (b'm', []) => {
+                if sequence.count == 1 && sequence.first_param == 0 {
+                    self.pen_background = false;
+                } else if sequence.background {
+                    self.pen_background = true;
+                }
+            }
+            // ANSI modes, key-modifier options, status and attribute queries.
             (b'h' | b'l', []) | (b'm' | b'n' | b'c', _) => {}
             // Mode queries, cursor style, kitty keyboard protocol, save cursor, tab stops.
             (b'p', [b'$'] | [b'?', b'$'])
@@ -675,6 +823,7 @@ impl Watcher {
 #[cfg(test)]
 mod tests {
     use console_terminal::{AlacrittyScreen, ScreenOptions, VtScreen};
+    use proptest::strategy::Strategy as _;
 
     use super::*;
 
@@ -703,11 +852,19 @@ mod tests {
     /// * RIS: both armed modes go off with one byte, the cursor is home, the grid is blank;
     /// * ED 2 on the primary grid: the byte is `J`, every glyph is gone, and the rows that
     ///   held them left the grid (this VT library moves erased rows into its history).
+    ///
+    /// It also checks the classification that row storage and cleaning rest on: as long as
+    /// the watcher has seen no drawing byte, and no touching byte or erase while the pen may
+    /// have had a background colour, every cell of the screen is blank, and so is every row
+    /// that scrolled off.
     fn check_against_screen(bytes: &[u8]) -> Result<(), String> {
         let mut watcher = Watcher::default();
         let mut screen =
             AlacrittyScreen::new(12, 4, ScreenOptions::default()).map_err(|e| e.to_string())?;
+        // Whether, by what the watcher saw, a cell may show something.
+        let mut may_show = false;
         for (at, &byte) in bytes.iter().enumerate() {
+            let pen_before = watcher.pen_background_may_show();
             let scan = watcher.scan(&[byte], StopAt::default());
             let special = match scan.stop {
                 Some(Stop::Special(special)) => Some(special),
@@ -771,6 +928,29 @@ mod tests {
             {
                 return fail("the screen erased its grid and moved the rows out (ED 2)");
             }
+
+            if special == Some(Special::Reset) {
+                // Blank grid, default pen.
+                may_show = false;
+            } else if scan.draw
+                || (scan.touch && watcher.pen_background_may_show())
+                || (special.is_some() && pen_before)
+            {
+                may_show = true;
+            }
+            if !may_show {
+                let rows = screen.size().1;
+                let shows = (0..rows).any(|row| !screen.row(row).runs.is_empty())
+                    || scrolled.rows.iter().any(|row| !row.runs.is_empty());
+                if shows {
+                    return Err(format!(
+                        "byte {at} ({byte:#04x}): a cell shows although the watcher saw nothing \
+                         draw (touch {}, pen background may show {})",
+                        scan.touch,
+                        watcher.pen_background_may_show()
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -786,9 +966,21 @@ mod tests {
             b"abc\x1bc\x1b=\x1b[?2004hdef\x1b[H\x1b[J",
             b"\x1b[41mcolour\r\n\x1b[2J\x1b[?2004;1049h\x1b[2J\x1b[3J\x1b[?1049l",
             b"x\r\n\r\n\r\nJ\r\nJ\x1b[9S\x1b[;2J",
+            // Nothing drawn: cursor movement, default-background erases, scrolling, tabs.
+            b"\r\n\t\x1b[5;5H\x1b[K\x1b[J\x1b[2J\x1b[3S\x1b[2L\x1b[4@\n\n\n\n\n\x1b[7m\x1b[K\x1b[4X",
+            // A background colour set and reset before anything is erased.
+            b"\x1b[41m\x1b[m\x1b[K\x1b[44m\x1b[0m\x1b[2J\n\n\n\n\n",
         ] {
             assert_eq!(agree(stream), Ok(()), "{stream:?}");
         }
+        // The check has teeth: a watcher that believed the pen had no background colour
+        // would be contradicted by a screen that shows a painted row.
+        let mut watcher = Watcher::default();
+        scan_all(&mut watcher, b"\x1b[44m");
+        assert!(watcher.pen_background_may_show());
+        let mut screen = AlacrittyScreen::new(12, 4, ScreenOptions::default()).expect("a screen");
+        screen.feed_all(b"\x1b[44m\x1b[K");
+        assert!(!screen.row(0).runs.is_empty(), "an erase with a background colour shows");
         // Sequences that only look like these events, and events behind string introducers.
         for stream in [
             &b"ab\x1b[1049h\x1b[;2J"[..],
@@ -1131,6 +1323,108 @@ mod tests {
     }
 
     #[test]
+    fn the_pen_background_flag_is_never_wrongly_off() {
+        let flag = |bytes: &[u8]| {
+            let mut watcher = Watcher::default();
+            scan_all(&mut watcher, bytes);
+            watcher.pen_background_may_show()
+        };
+        assert!(!flag(b"text\x1b[1;31m\x1b[39m\x1b[4:3m"), "foreground and attributes only");
+        for sets in [
+            &b"\x1b[41m"[..],
+            b"\x1b[1;44;33m",
+            b"\x1b[48;5;17m",
+            b"\x1b[48:2::1:2:3m",
+            b"\x1b[103m",
+            b"\x1b[0;45m",
+            // A saved pen comes back: with DECRC, `CSI u`, DECRST 1048, or the alt screen.
+            b"\x1b8",
+            b"\x1b[u",
+            b"\x1b[?1048l",
+            b"\x1b[?1049l",
+        ] {
+            assert!(flag(sets), "{sets:?}");
+        }
+        for resets in [&b"\x1b[41m\x1b[m"[..], b"\x1b[41m\x1b[0m", b"\x1b[41m\x1bc"] {
+            assert!(!flag(resets), "{resets:?}");
+        }
+        // Only a reset on its own turns it off: anything else might leave a colour.
+        for keeps in [&b"\x1b[41m\x1b[49m"[..], b"\x1b[41m\x1b[0;1m", b"\x1b[41m\x1b[;m"] {
+            assert!(flag(keeps), "{keeps:?}");
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig {
+            cases: 3000,
+            ..proptest::prelude::ProptestConfig::default()
+        })]
+
+        /// SGR sequences taken whole have exactly the effect they have when the state machine
+        /// walks them: same flags, same pen background, same state.
+        #[test]
+        fn sgr_sequences_taken_whole_equal_the_state_machine(
+            parts in proptest::collection::vec(
+                proptest::prop_oneof![
+                    6 => (
+                        proptest::collection::vec(
+                            (
+                                proptest::prop_oneof![
+                                    proptest::sample::select(vec![0u32, 1, 31, 38, 39, 40, 44, 48, 49, 100, 107, 108, 70_000]).prop_map(Some),
+                                    proptest::strategy::Just(None),
+                                ],
+                                proptest::sample::select(vec![";", ":"]),
+                            ),
+                            0..36,
+                        ),
+                        proptest::sample::select(vec!["m", "K", " m", "?m", "\rm", ""]),
+                    )
+                        .prop_map(|(values, last)| {
+                            let mut out = b"\x1b[".to_vec();
+                            let count = values.len();
+                            for (index, (value, separator)) in values.into_iter().enumerate() {
+                                if let Some(value) = value {
+                                    out.extend(value.to_string().into_bytes());
+                                }
+                                if index + 1 < count {
+                                    out.extend(separator.as_bytes());
+                                }
+                            }
+                            out.extend(last.as_bytes());
+                            out
+                        }),
+                    2 => proptest::sample::select(vec![
+                        &b"text\r\n"[..], b"\x1b[K", b"\x1b", b"\x1b[", b"\x1b]0;t\x07", b"\x18", b"\x1bc",
+                    ])
+                    .prop_map(<[u8]>::to_vec),
+                ],
+                0..12,
+            ),
+            cut in proptest::prelude::any::<usize>(),
+        ) {
+            let stream: Vec<u8> = parts.concat();
+            let cut = cut % (stream.len() + 1);
+            let mut whole = Watcher::default();
+            let mut stepwise = Watcher { stepwise_sgr: true, ..Watcher::default() };
+            for piece in [&stream[..cut], &stream[cut..]] {
+                let (stops, flags) = scan_all(&mut whole, piece);
+                let (expected_stops, expected) = scan_all(&mut stepwise, piece);
+                proptest::prop_assert_eq!(stops, expected_stops);
+                proptest::prop_assert_eq!(
+                    (flags.touch, flags.draw, flags.bell, flags.heavy, flags.line_ops, flags.units),
+                    (expected.touch, expected.draw, expected.bell, expected.heavy, expected.line_ops, expected.units)
+                );
+                proptest::prop_assert_eq!(
+                    whole.pen_background_may_show(),
+                    stepwise.pen_background_may_show()
+                );
+                proptest::prop_assert_eq!(whole.state, stepwise.state);
+                proptest::prop_assert_eq!(whole.at_safe_point(), stepwise.at_safe_point());
+            }
+        }
+    }
+
+    #[test]
     fn sequences_report_what_they_cost_the_screen() {
         // (grid-wide, row-wide, repeated characters)
         assert_eq!(costs(b"plain text\r\n\x1b[31m\x1b[5;5H"), (0, 0, 0));
@@ -1138,6 +1432,8 @@ mod tests {
         assert_eq!(costs(b"\x1b[K\x1b[5X\x1b[P\x1b[@\x1bM\x1b[5y"), (0, 6, 0));
         assert_eq!(costs(b"x\x1b[b\x1b[500b\x1b[0b"), (0, 0, 502));
         assert_eq!(costs(b"\x1b[65535b\x1b[99999b"), (0, 0, 131_070));
+        // Tabs walk to a tab stop, at most across the row.
+        assert_eq!(costs(b"a\tb\t\t\x1b[3I\x1b[Z\x1b[\tm"), (0, 6, 0));
     }
 
     #[test]
@@ -1150,6 +1446,14 @@ mod tests {
         assert_eq!((scan.len, scan.draw), (1, true));
         let scan = watcher.scan(b"\x1b[31m\x1b[4bz", draw);
         assert_eq!((scan.len, scan.draw, scan.units), (9, true, 4), "REP draws");
+        let touch = StopAt { touch: true, ..StopAt::default() };
+        // With the default pen a touching byte cannot paint: no stop.
+        let scan = watcher.scan(b"\r\n\x1b[K\x1b[41m\x00\x1b[K\r\n", touch);
+        assert_eq!((scan.len, scan.touch, scan.probe), (14, true, true), "after the second erase");
+        let scan = watcher.scan(b"\x07\r\n", touch);
+        assert_eq!((scan.len, scan.probe), (2, true), "after the first control that moves");
+        let scan = watcher.scan(b"\x1b[m\r\n\x1b[K", touch);
+        assert_eq!((scan.len, scan.touch, scan.probe), (8, true, false), "the pen was reset");
 
         // A safe point is between sequences and between characters.
         let safe = StopAt { safe: true, ..StopAt::default() };
