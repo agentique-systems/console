@@ -22,6 +22,7 @@
 //! `tests/root_view.rs` documents the headless test pattern for this crate.
 
 mod root;
+pub mod terminal;
 
 use std::cell::RefCell;
 use std::rc::Rc;
