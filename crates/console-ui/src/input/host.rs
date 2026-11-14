@@ -1,6 +1,7 @@
 //! The operating system whose GPUI backend produced an event, and what that backend does with
 //! a key press nobody handled (spec §7.4 "Platform-specific input requirements").
 
+use console_input::MouseButton;
 use gpui::{KeyDownEvent, Keystroke};
 
 /// The operating system whose GPUI backend reports the events (spec §7.4).
@@ -106,6 +107,43 @@ impl HostOs {
             Self::Linux => m.control || m.alt || m.platform,
         };
         chord || keystroke.key == "escape"
+    }
+
+    /// True when this host's backends name `button` in `MouseMoveEvent::pressed_button` while
+    /// it is held, so that a move naming no button can show that it is up.
+    ///
+    /// * Windows: all five, from the `MK_*` flags (`gpui_windows/src/events.rs:359-370`).
+    /// * macOS: all five, from the dragged event's button number
+    ///   (`gpui_macos/src/events.rs:291-302`).
+    /// * Linux: left, middle, and right only. X11 reads them from the button mask and knows no
+    ///   others (`gpui_linux/src/linux/x11/event.rs:56-66`); Wayland names any button, but
+    ///   this crate cannot tell the two backends apart.
+    #[must_use]
+    pub fn names_in_moves(self, button: MouseButton) -> bool {
+        match self {
+            Self::Windows | Self::MacOs => true,
+            Self::Linux => {
+                matches!(button, MouseButton::Left | MouseButton::Middle | MouseButton::Right)
+            }
+        }
+    }
+
+    /// True when a move naming no button still means "no button is held" after several
+    /// buttons were down at the same time.
+    ///
+    /// * macOS: yes. `NSEventTypeMouseMoved` is only sent with no button down; while one is
+    ///   held the events are `…MouseDragged` (`gpui_macos/src/events.rs:291-324`).
+    /// * Windows: no. Any button-up releases the mouse capture (`gpui_windows/src/events.rs:515`),
+    ///   and without capture a move over the non-client area always names no button
+    ///   (`events.rs:1046-1050`), whatever is still held.
+    /// * Linux: no. Wayland keeps one pressed-button slot that any release clears
+    ///   (`gpui_linux/src/linux/wayland/client.rs:2585`, `2600`, read at `2514`).
+    ///
+    /// With a single button held, every backend is right: Windows holds the capture from the
+    /// press, and Wayland's slot is that button.
+    #[must_use]
+    pub fn tracks_buttons_held_together(self) -> bool {
+        self == Self::MacOs
     }
 }
 

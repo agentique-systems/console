@@ -66,7 +66,8 @@ request, not something this package may do.
 | G13 | **Test platform**: the registered input handler cannot be taken by a test outside `gpui`. | `Z/gpui/src/app/test_context.rs:661` (`pub(crate) fn test_window`); `Window::platform_window` is private | Marked-text calls are made on `TerminalInput::input_handler()`, which shares its state with the registered handler; commits *are* driven through the registered handler with `Window::dispatch_keystroke`. | None needed; upstream could make `test_window` public. |
 | G14 | **Replayed keystrokes look like dead keys on Windows.** After a pending multi-key binding times out, GPUI replays the keys with `prefer_character_input: true`. | `Z/gpui/src/window.rs:6714-6750` | Only if the owner binds a multi-key sequence starting with a plain character: the replayed key and the next one take the text path. Each is still sent exactly once. | Fixed by G8. |
 | G15 | **Presentation feedback for the preedit string**: none needed from GPUI; listed so it is not forgotten. | — | The preedit string is exposed (`TerminalInput::composition`) but drawn by the owner; until the grid draws it, composing is blind. The candidate window is placed at `set_cursor_cell`. | Next UI package. |
-| G16 | **X11: a compose sequence that completes under Control is never ended.** The completing key is rewritten to the composed symbol; no commit, no unmark, and no text (Control is held). | `Z/gpui_linux/src/linux/x11/client.rs:1163-1207` (`Composed` branch 1166-1171), `x11/window.rs:1208-1221` | Dead key, then Control+letter where the letter composes (`´` then Control+C on a layout with `ć`): the chord is lost, because GPUI names the key `cacute`. Without the exit described in §3 the marked text would also stay for ever and swallow Enter and the arrow keys. | Upstream: reset the compose state when a non-Shift modifier is held, and send the original key. Here: the chord ends the composition (decision 8). |
+| G16 | **X11 and Wayland: a compose sequence that completes under Control is never ended.** The completing key is rewritten to the composed symbol; no commit, no unmark, and no text (Control is held). | X11: `Z/gpui_linux/src/linux/x11/client.rs:1163-1207` (`Composed` branch 1166-1171), `x11/window.rs:1208-1221`. Wayland: `wayland/client.rs:2200-2206`, `wayland/window.rs:1596-1606` | Dead key, then Control+letter where the letter composes (`´` then Control+C on a layout with `ć`): the chord is lost, because GPUI names the key `cacute`. Without the exit described in §3 the marked text would also stay for ever and swallow Enter and the arrow keys. | Upstream: reset the compose state when a non-Shift modifier is held, and send the original key. Here: the chord ends the composition (decision 8). |
+| G17 | **Which buttons are held is not reported truthfully once two were held together.** Wayland keeps one pressed-button slot that any release clears; Windows releases the mouse capture on any button-up, and a move over the non-client area always names no button; X11 never names the side buttons. | `Z/gpui_linux/src/linux/wayland/client.rs:2585`, `2600`, `2514`; `Z/gpui_windows/src/events.rs:515`, `1046-1050`; `Z/gpui_linux/src/linux/x11/event.rs:56-66` | A release that never reaches the window (button released outside it) is found from the next move only while that button was the only one in play (decision 4). After two buttons were held together on Windows or Linux, a lost release leaves the button claimed, and moves are reported as its drag, until the button is pressed again or the terminal loses the focus. On Linux a side button's lost release is ended by the next click of another button; really holding a side button and clicking another one ends its claim early, and its real release then goes to the owner. | Upstream: report the set of held buttons in `MouseMoveEvent`, or deliver `MouseExited`/capture-loss with that set. |
 
 Not gaps (checked, because the brief asked): **key-up is reported on all three backends** for
 ordinary keys (`Z/gpui_windows/src/events.rs:411-422`, `453-468`; `Z/gpui_macos/src/events.rs:144-146`;
@@ -101,9 +102,16 @@ event, which is correct.
    its drag (`MouseMoveEvent::pressed_button` names a button nobody claimed) and its release:
    Shift+press, Shift up, button up gives the owner its mouse-up and the application nothing,
    and a mouse mode set in the middle of a drag changes nothing for that drag.
-   What ends a claim: the release; a move event that names no button (left, middle and right
-   only: the release was lost outside the window, and is reported then; X11 does not name the
-   side buttons in moves, `Z/gpui_linux/src/linux/x11/event.rs:56-66`); the loss of focus.
+   What ends a claim: the release, or the loss of focus. Two rules end a claim whose release
+   never reached the window (G17). (1) A move event that names no button releases the claimed
+   buttons the host names in moves (`HostOs::names_in_moves`: all five on Windows and macOS;
+   left, middle and right on Linux). It applies on macOS always, and on Windows and Linux
+   only while the claimed button was the only button in play since its press: once another
+   button went down or up during the claim, their moves can name no button although one is
+   still held, and believing them would release it early and hand its real release to the
+   owner. (2) A claimed button the host never names in moves (Linux: the side buttons) is
+   released when another button is pressed and released during its claim; nothing else could
+   end it.
    **Mode change while claimed:** the claim stays. The drag and the release are encoded with
    the modes then in effect (the release is reported if the new mode reports releases,
    nothing is written if the mode is off) and are still kept from the owner, who never saw
@@ -248,9 +256,15 @@ pass/fail with the Windows build, the layout, and the ConPTY build (pinned or in
 - L-1 German layout: `AltGr+Q` → `@`. Compose key: Compose `'` `e` → `é`. Dead key as W-4.
 - L-2 IBus and Fcitx (Wayland text-input and XIM): as W-6.
 - L-3 Keypad with `printf '\e='`: `+ - * /` send `^[Ok ^[Om ^[Oj ^[Oo`; digits do not (G3).
-- L-4 X11, Polish or US-International layout (G16): dead key `´`, then Control+C. Expected:
-  nothing is sent for the chord (known loss), and Enter and the arrow keys work immediately
-  afterwards. Then `´` followed by Escape: nothing sent, typing works.
+- L-4 X11 and Wayland, Polish or US-International layout (G16): dead key `´`, then
+  Control+C. Expected: nothing is sent for the chord (known loss), and Enter and the arrow
+  keys work immediately afterwards. Then `´` followed by Escape. Expected by reading
+  `x11/client.rs:1184-1189` (Escape does not continue the sequence, so the compose state is
+  cancelled and the pending accent is committed): `´` is sent, then `^[`. Note what arrives.
+- L-6 Wayland, `printf '\e[?1002h\e[?1006h'; cat -v` (G17): press left, press right, release
+  left, drag: the drag must keep arriving and the right button's release must arrive once,
+  when it is released. Then hold a side button, click left, release the side button: note
+  what arrives (expected: the side button's release at the end of the left click).
 - L-5 X11 with an XIM input method: start a composition, click into the terminal with the
   mouse. Expected: the preedit text is discarded.
 
@@ -266,7 +280,9 @@ pass/fail with the Windows build, the layout, and the ConPTY build (pinned or in
 2. **win32-input-mode without scan code and virtual key (G2).** ConPTY asks for it; exact
    records need `wVirtualKeyCode`, `wVirtualScanCode` and the extended-key flag, which GPUI
    drops. Options: (a) never answer win32-input-mode and send VT input, which conhost
-   translates back (M0-04 measured that it accepts it); (b) synthesise records from the key
+   translates back (M0-04 measured that it accepts it); **with (a) the clause of spec §7.4
+   "including its win32-input-mode where the console host requests it" stays unmet**, and
+   native console programs lose key-ups and exact modifier state; (b) synthesise records from the key
    name with `VkKeyScanW`/`MapVirtualKeyW` in the GUI, inexact for keypad, right-hand
    modifiers and non-US layouts; (c) upstream the three fields. Recommendation: (a) for M1,
    (c) as the fix. (b) puts layout tables and Win32 calls in the GUI and is still wrong for
@@ -296,3 +312,17 @@ pass/fail with the Windows build, the layout, and the ConPTY build (pinned or in
    preedit string is never sent without an explicit commit. Recommendation: (a), verified
    by checklist A-3. If A-3 shows that AppKit unmarks in situations where the user expects
    the text to vanish, switch to (b): it is one line in `InputState::unmark_composition`.
+7. **Releasing claimed mouse buttons when the terminal loses the focus.** Implemented: every
+   button whose press the application got is released to it, at the cell of its last mouse
+   report, before the focus-out report (decision 4). xterm, by the reviewer's comparison,
+   synthesises no release when it loses the focus (not checked against xterm's source in
+   this package). Options: (a) synthesise the release (implemented): the button goes up
+   where this terminal no longer listens (another window, another pane), so otherwise the
+   application keeps a button pressed, a drag-select or a scrollbar drag in a TUI stays
+   active, and the claim would have to be kept for a release that may never come; the cost
+   is a release the user did not perform, at a cell the pointer may have left; (b) send
+   nothing, like xterm, and drop the claim silently: the application is told nothing false,
+   and can be stuck in a drag until the next press; (c) keep the claim across the focus loss
+   and wait for the real release: correct when it arrives, a stuck button when it does not
+   (G17 shows that it often does not). Recommendation: (a). Applications that track mouse
+   state already tolerate a release without motion in between, and mode 1004 tells them why.
