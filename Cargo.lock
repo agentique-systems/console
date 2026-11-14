@@ -1205,7 +1205,9 @@ dependencies = [
 name = "console-ui"
 version = "0.1.0"
 dependencies = [
+ "console-domain",
  "console-protocol",
+ "console-render",
  "gpui",
  "gpui_platform",
  "thiserror 2.0.21",
