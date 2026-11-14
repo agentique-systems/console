@@ -28,6 +28,13 @@
 //! `Path`, `LibPath` and `Os2LibPath` are appended to the existing value instead of replacing it
 //! (machine entries first), and one trailing `;` is dropped (measured for the user part).
 //!
+//! No value may exceed [`MAX_VALUE_UNITS`] (32,767 UTF-16 code units, Windows' limit for one
+//! variable). A `REG_EXPAND_SZ` value whose expansion would be longer is kept unexpanded; a
+//! value that is too long even so, or a merged path variable that would be, is refused and the
+//! variable keeps what it had. Each case is logged with the variable's name only. This is a
+//! safety rule of ours, not a measured one: without it, values that refer to each other
+//! multiply without bound.
+//!
 //! Two rules follow Windows Terminal's `til::env::regenerate` (MIT) because this machine cannot
 //! show them: the three path variables are expanded even when stored as `REG_SZ`, and `TEMP` /
 //! `TMP` are converted to their short (8.3) form when one exists.
@@ -66,8 +73,9 @@ pub(crate) enum RegKind {
     ExpandSz,
 }
 
-/// One string value of a registry key, in enumeration order.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One string value of a registry key, in enumeration order. (No `Debug`: the data may be a
+/// secret someone put into their environment.)
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct RegValue {
     pub name: Wide,
     pub kind: RegKind,
@@ -75,7 +83,7 @@ pub(crate) struct RegValue {
 }
 
 /// Everything the rebuild reads from the system.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Sources {
     /// The Windows directory (`GetSystemWindowsDirectoryW`), for example `C:\WINDOWS`.
     pub system_root: Option<Wide>,
@@ -125,6 +133,12 @@ pub(crate) fn wide(text: &str) -> Wide {
     text.encode_utf16().collect()
 }
 
+/// The longest value a variable may have, in UTF-16 code units: Windows' own limit for one
+/// environment variable. Without a bound, `REG_EXPAND_SZ` values that refer to each other
+/// multiply (`B` = many `%A%`, `C` = many `%B%`) and a few kilobytes of registry data would ask
+/// for terabytes at every spawn.
+pub(crate) const MAX_VALUE_UNITS: usize = 32_767;
+
 const PERCENT: u16 = b'%' as u16;
 const SEMICOLON: u16 = b';' as u16;
 
@@ -158,11 +172,11 @@ pub(crate) fn build(
     let system_drive = system_root.as_deref().and_then(drive_of);
     env.set_opt("SystemRoot", system_root.or_else(|| core("SystemRoot")));
     env.set_opt("SystemDrive", system_drive.or_else(|| core("SystemDrive")));
-    let program_data = sources.program_data.as_ref().map(|value| env.resolve(value));
+    let program_data = sources.program_data.as_ref().and_then(|value| env.resolve(value));
     let program_data = program_data.filter(|dir| !dir.is_empty());
     env.set_opt("ALLUSERSPROFILE", program_data.clone().or_else(|| core("ALLUSERSPROFILE")));
     env.set_opt("ProgramData", program_data.or_else(|| core("ProgramData")));
-    let public = sources.public.as_ref().map(|value| env.resolve(value));
+    let public = sources.public.as_ref().and_then(|value| env.resolve(value));
     env.set_opt("PUBLIC", public.filter(|dir| !dir.is_empty()).or_else(|| core("PUBLIC")));
     let computer_name = sources.computer_name.clone().filter(|name| !name.is_empty());
     env.set_opt("COMPUTERNAME", computer_name.or_else(|| core("COMPUTERNAME")));
@@ -219,9 +233,20 @@ impl WideEnv<'_> {
         self.vars.get(&fold(name)).map(|(_, value)| value.as_slice())
     }
 
-    /// Sets a variable. Empty names and empty values define nothing (measured).
+    /// Sets a variable. Empty names and empty values define nothing (measured). A value longer
+    /// than [`MAX_VALUE_UNITS`] is refused with a warning and the variable keeps what it had,
+    /// so no value in the environment ever exceeds the limit.
     fn set(&mut self, name: &[u16], value: Wide) {
         if name.is_empty() || value.is_empty() {
+            return;
+        }
+        if value.len() > MAX_VALUE_UNITS {
+            tracing::warn!(
+                name = %loggable(name),
+                units = value.len(),
+                limit = MAX_VALUE_UNITS,
+                "environment value too long; variable left as it was"
+            );
             return;
         }
         self.vars
@@ -240,10 +265,11 @@ impl WideEnv<'_> {
         self.vars.remove(&fold(name));
     }
 
-    /// The data of `value`, expanded if it is a `REG_EXPAND_SZ`.
-    fn resolve(&self, value: &RegValue) -> Wide {
+    /// The data of `value`, expanded if it is a `REG_EXPAND_SZ`. `None`: the expansion would
+    /// exceed [`MAX_VALUE_UNITS`].
+    fn resolve(&self, value: &RegValue) -> Option<Wide> {
         match value.kind {
-            RegKind::Sz => value.data.clone(),
+            RegKind::Sz => Some(value.data.clone()),
             RegKind::ExpandSz => self.expand(&value.data),
         }
     }
@@ -263,7 +289,14 @@ impl WideEnv<'_> {
                 }
                 let mut data = match kind {
                     RegKind::Sz => value.data.clone(),
-                    RegKind::ExpandSz => self.expand(&value.data),
+                    RegKind::ExpandSz => self.expand(&value.data).unwrap_or_else(|| {
+                        tracing::warn!(
+                            name = %loggable(&value.name),
+                            limit = MAX_VALUE_UNITS,
+                            "expanded environment value too long; kept unexpanded"
+                        );
+                        value.data.clone()
+                    }),
                 };
                 if is_any_of(&value.name, &["TEMP", "TMP"])
                     && let Some(short) = (self.shorten)(&data)
@@ -280,7 +313,8 @@ impl WideEnv<'_> {
     }
 
     /// Appends `value` to the path variable `name`, separated by one `;`, and drops one trailing
-    /// `;` from the result.
+    /// `;` from the result. If the result would exceed [`MAX_VALUE_UNITS`], [`set`](Self::set)
+    /// refuses it and the variable keeps the part it already had.
     fn append_path(&mut self, name: &[u16], value: Wide) {
         let mut joined = self.get(name).map(<[u16]>::to_vec).unwrap_or_default();
         if !joined.is_empty() && joined.last() != Some(&SEMICOLON) {
@@ -299,10 +333,18 @@ impl WideEnv<'_> {
     /// Measured rules: names are case-insensitive; an unknown name stays as written, and its
     /// closing `%` may open the next reference (`%NOPE%SystemRoot%` → `%NOPEC:\WINDOWS`); a `%`
     /// without a partner is literal.
-    fn expand(&self, input: &[u16]) -> Wide {
-        let mut output = Vec::with_capacity(input.len());
+    ///
+    /// `None`: the result would be longer than [`MAX_VALUE_UNITS`]. The length is checked after
+    /// every piece and every stored value is within the limit, so this never holds more than
+    /// about the limit plus one piece (a value or a stretch of the input), whatever the values
+    /// refer to.
+    fn expand(&self, input: &[u16]) -> Option<Wide> {
+        let mut output = Vec::with_capacity(input.len().min(MAX_VALUE_UNITS));
         let mut at = 0;
         while at < input.len() {
+            if output.len() > MAX_VALUE_UNITS {
+                return None;
+            }
             if input[at] != PERCENT {
                 output.push(input[at]);
                 at += 1;
@@ -326,8 +368,13 @@ impl WideEnv<'_> {
                 }
             }
         }
-        output
+        (output.len() <= MAX_VALUE_UNITS).then_some(output)
     }
+}
+
+/// A registry value name for a log line: at most 64 code units of it. Values are never logged.
+fn loggable(name: &[u16]) -> String {
+    super::loggable_name(&String::from_utf16_lossy(&name[..name.len().min(64)]))
 }
 
 /// `C:` for `C:\WINDOWS`.
@@ -420,7 +467,7 @@ mod tests {
         for (name, value) in vars {
             env.set(&wide(name), wide(value));
         }
-        String::from_utf16_lossy(&env.expand(&wide(input)))
+        String::from_utf16_lossy(&env.expand(&wide(input)).expect("within the limit"))
     }
 
     #[test]
@@ -602,6 +649,107 @@ mod tests {
     }
 
     #[test]
+    fn the_registry_wins_where_it_disagrees_with_the_calling_process() {
+        let mut src = sources();
+        src.user.push(expand_sz("HOMEBIN", r"%USERPROFILE%\bin;%SystemRoot%"));
+        let from_registry = built(&src);
+
+        src.process_core = vec![
+            (wide("USERPROFILE"), wide(r"C:\Users\somebody-else")),
+            (wide("USERNAME"), wide("somebody-else")),
+            (wide("USERDOMAIN"), wide("ELSEWHERE")),
+            (wide("APPDATA"), wide(r"C:\Users\somebody-else\AppData\Roaming")),
+            (wide("LOCALAPPDATA"), wide(r"C:\Users\somebody-else\AppData\Local")),
+            (wide("HOMEDRIVE"), wide("Z:")),
+            (wide("HOMEPATH"), wide(r"\elsewhere")),
+            (wide("SystemRoot"), wide(r"D:\OTHER")),
+            (wide("SystemDrive"), wide("D:")),
+            (wide("ProgramData"), wide(r"D:\ProgramData")),
+            (wide("ALLUSERSPROFILE"), wide(r"D:\ProgramData")),
+            (wide("PUBLIC"), wide(r"D:\Users\Public")),
+            (wide("COMPUTERNAME"), wide("OTHERBOX")),
+        ];
+        let vars = built(&src);
+        assert_eq!(value(&vars, "USERPROFILE"), Some(r"C:\Users\ada"));
+        assert_eq!(value(&vars, "USERNAME"), Some("ada"));
+        assert_eq!(value(&vars, "HOMEBIN"), Some(r"C:\Users\ada\bin;C:\WINDOWS"));
+        assert_eq!(value(&vars, "TEMP"), Some(r"C:\Users\ada\AppData\Local\Temp"));
+        assert_eq!(vars, from_registry, "no process value is used while the registry has one");
+    }
+
+    #[test]
+    fn chained_expansions_are_capped_instead_of_multiplying() {
+        // Unbounded, C alone would be 32,000 x 10,000 x 10,000 code units.
+        let a = "a".repeat(32_000);
+        let b = "%A%".repeat(10_000);
+        let c = "%B%".repeat(10_000);
+        let mut src = sources();
+        src.user = vec![
+            sz("A", &a),
+            expand_sz("B", &b),
+            expand_sz("C", &c),
+            expand_sz("ONCE", "%A%"),
+            expand_sz("FITS", &format!("{}%A%", "y".repeat(767))),
+            expand_sz("OVER", &format!("{}%A%", "y".repeat(768))),
+            expand_sz("Path", "%A%;%A%"),
+        ];
+        let vars = built(&src);
+        assert_eq!(value(&vars, "A"), Some(a.as_str()));
+        assert_eq!(value(&vars, "B"), Some(b.as_str()), "kept unexpanded");
+        assert_eq!(value(&vars, "C"), Some(c.as_str()), "kept unexpanded");
+        assert_eq!(value(&vars, "ONCE"), Some(a.as_str()));
+        assert_eq!(value(&vars, "FITS").map(str::len), Some(MAX_VALUE_UNITS), "exactly the limit");
+        assert_eq!(value(&vars, "OVER").map(str::len), Some(768 + "%A%".len()), "one over");
+        let path = value(&vars, "Path").expect("Path");
+        assert!(path.starts_with(r"C:\WINDOWS\system32;"), "the machine part stays");
+        assert!(path.ends_with(";%A%;%A%"), "the user part is appended unexpanded: it fits");
+        for (name, value) in &vars {
+            assert!(value.encode_utf16().count() <= MAX_VALUE_UNITS, "{name}");
+        }
+    }
+
+    #[test]
+    fn values_that_refer_to_each_other_are_expanded_once_not_recursively() {
+        let mut src = sources();
+        src.user = vec![expand_sz("A", "%B%"), expand_sz("B", "%A%"), expand_sz("C", "%C%%C%")];
+        let vars = built(&src);
+        assert_eq!(value(&vars, "A"), Some("%B%"), "B is not defined yet");
+        assert_eq!(value(&vars, "B"), Some("%B%"), "A's value is inserted, not expanded again");
+        assert_eq!(value(&vars, "C"), Some("%C%%C%"));
+    }
+
+    #[test]
+    fn oversized_values_are_refused_and_the_variable_keeps_what_it_had() {
+        let mut src = sources();
+        src.machine = vec![
+            sz("KEEP", "machine"),
+            expand_sz("Path", &format!(r"C:\m;{}", "p".repeat(20_000))),
+        ];
+        src.user = vec![
+            sz("KEEP", &"k".repeat(MAX_VALUE_UNITS + 1)),
+            sz("NEW", &"n".repeat(40_000)),
+            sz("EDGE", &"e".repeat(MAX_VALUE_UNITS)),
+            expand_sz("Path", &"u".repeat(20_000)),
+        ];
+        let vars = built(&src);
+        assert_eq!(value(&vars, "KEEP"), Some("machine"));
+        assert_eq!(value(&vars, "NEW"), None);
+        assert_eq!(value(&vars, "EDGE").map(str::len), Some(MAX_VALUE_UNITS));
+        assert_eq!(
+            value(&vars, "Path").map(str::len),
+            Some(r"C:\m;".len() + 20_000),
+            "a merged Path over the limit keeps the machine part only"
+        );
+    }
+
+    #[test]
+    fn loggable_names_are_short() {
+        let long = wide(&"N".repeat(20_000));
+        assert_eq!(loggable(&long).chars().count(), 64);
+        assert_eq!(loggable(&wide("Path")), "Path");
+    }
+
+    #[test]
     fn output_is_sorted_case_insensitively() {
         let vars = built(&sources());
         let names: Vec<String> = vars.iter().map(|(n, _)| n.to_ascii_uppercase()).collect();
@@ -674,6 +822,21 @@ mod tests {
             for (name, value) in &first {
                 prop_assert!(is_variable_name(name));
                 prop_assert!(!value.is_empty());
+                prop_assert!(value.len() <= MAX_VALUE_UNITS);
+            }
+        }
+
+        /// An expansion is exact when it fits and refused when it does not; it never grows
+        /// past the limit first.
+        #[test]
+        fn expansion_is_exact_or_refused(length in 1usize..20_000, count in 0usize..40) {
+            let mut env = WideEnv { vars: BTreeMap::new(), shorten: &no_short };
+            env.set(&wide("A"), vec![u16::from(b'a'); length]);
+            let expanded = env.expand(&wide(&"%A%".repeat(count)));
+            if length * count <= MAX_VALUE_UNITS {
+                prop_assert_eq!(expanded.map(|value| value.len()), Some(length * count));
+            } else {
+                prop_assert!(expanded.is_none());
             }
         }
     }
@@ -707,7 +870,7 @@ mod tests {
                 let name: Wide = name.encode_wide().collect();
                 env.set(&name, value.encode_wide().collect());
             }
-            env.expand(input)
+            env.expand(input).expect("within the limit")
         }
 
         #[test]

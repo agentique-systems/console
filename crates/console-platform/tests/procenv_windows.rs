@@ -361,16 +361,19 @@ fn reg_expand_sz_values_come_back_expanded_and_reg_sz_values_literal() {
     }
 }
 
-/// Restores the removed variables even if the test panics.
+/// Puts the process environment back as it was, even if the test panics.
 struct RestoreEnv(Vec<(&'static str, Option<OsString>)>);
 
 impl Drop for RestoreEnv {
     fn drop(&mut self) {
         for (name, value) in &self.0 {
-            if let Some(value) = value {
-                // SAFETY: the caller holds the `PROCESS_ENV` write lock, so no other thread of
-                // this test binary reads or writes the environment.
-                unsafe { std::env::set_var(name, value) };
+            // SAFETY: the caller holds the `PROCESS_ENV` write lock, so no other thread of this
+            // test binary reads or writes the environment.
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
             }
         }
     }
@@ -429,6 +432,54 @@ fn core_variables_are_present_even_when_the_calling_process_has_removed_them() {
     let path = text(stripped.get("PATH")).expect("PATH").to_ascii_lowercase();
     let root = text(stripped.get("SystemRoot")).expect("SystemRoot").to_ascii_lowercase();
     assert!(path.contains(&format!(r"{root}\system32")), "%SystemRoot% was expanded: {path}");
+}
+
+/// The daemon may have been started with a doctored environment (a wrapper, a test harness, a
+/// stale session). Where it disagrees with the registry, the registry wins.
+#[test]
+fn the_registry_wins_where_the_calling_process_disagrees() {
+    let _env = write_env();
+    let reference = current();
+    const DOCTORED: &[(&str, &str)] = &[
+        ("USERPROFILE", r"C:\Users\somebody-else"),
+        ("USERNAME", "somebody-else"),
+        ("USERDOMAIN", "ELSEWHERE"),
+        ("APPDATA", r"C:\Users\somebody-else\AppData\Roaming"),
+        ("LOCALAPPDATA", r"C:\Users\somebody-else\AppData\Local"),
+        ("HOMEDRIVE", "Z:"),
+        ("HOMEPATH", r"\elsewhere"),
+        ("SystemRoot", r"Z:\NOT-WINDOWS"),
+        ("SystemDrive", "Z:"),
+        ("ProgramData", r"Z:\ProgramData"),
+        ("COMPUTERNAME", "OTHERBOX"),
+        ("TEMP", r"Z:\temp"),
+        ("PATH", r"Z:\only\this"),
+    ];
+    let restore =
+        RestoreEnv(DOCTORED.iter().map(|(name, _)| (*name, std::env::var_os(name))).collect());
+    for (name, value) in DOCTORED {
+        // SAFETY: this test holds the `PROCESS_ENV` write lock, so no other thread of this
+        // test binary reads or writes the environment.
+        unsafe { std::env::set_var(name, value) };
+    }
+    assert_eq!(std::env::var("USERNAME").as_deref(), Ok("somebody-else"));
+
+    let expanded = UserValue::create("disagree", REG_EXPAND_SZ, r"%USERPROFILE%|%SystemRoot%");
+    let doctored = current();
+    drop(restore);
+
+    for (name, value) in DOCTORED {
+        assert_ne!(
+            text(doctored.get(name)).as_deref(),
+            Some(*value),
+            "{name} came from the process"
+        );
+        assert_eq!(doctored.get(name), reference.get(name), "{name}");
+    }
+    let profile = text(reference.get("USERPROFILE")).expect("USERPROFILE");
+    let root = text(reference.get("SystemRoot")).expect("SystemRoot");
+    assert_eq!(text(doctored.get(&expanded.name)), Some(format!("{profile}|{root}")));
+    expanded.remove();
 }
 
 // --- required test 6 -------------------------------------------------------------------------

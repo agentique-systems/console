@@ -204,17 +204,23 @@ fn login(case: NameCase) -> EnvBlock {
         ("CONSOLE_INTERNAL_", "secret"),
         ("CONSOLE_LOG", "trace"),
         ("CONSOLE_LOG_LEVEL", "debug"),
-        ("CONSOLE_CROP_SOCKET", "/run/crop"),
+        ("CONSOLE_CROP_SOCKET", "/run/crop-of-another-session"),
+        ("CONSOLE_CROP_TOKEN", "token-of-another-session"),
     ] {
         block.set(name, value);
     }
     block
 }
 
+/// `session_environment` for overrides that are valid.
+fn session(login: EnvBlock, overrides: &[(String, String)]) -> EnvBlock {
+    session_environment(login, &IDENTITY, overrides).expect("valid overrides")
+}
+
 #[test]
 fn session_environment_sets_the_five_identity_variables() {
     for case in [NameCase::Sensitive, NameCase::Insensitive] {
-        let env = session_environment(login(case), &IDENTITY, &[]);
+        let env = session(login(case), &[]);
         assert_eq!(env.get("TERM"), Some(OsStr::new("xterm-256color")));
         assert_eq!(env.get("COLORTERM"), Some(OsStr::new("truecolor")));
         assert_eq!(env.get("TERM_PROGRAM"), Some(OsStr::new("Console")));
@@ -228,7 +234,7 @@ fn session_environment_sets_the_five_identity_variables() {
 
 #[test]
 fn session_environment_sets_identity_on_an_empty_login_environment() {
-    let env = session_environment(EnvBlock::new(NameCase::Sensitive), &IDENTITY, &[]);
+    let env = session(EnvBlock::new(NameCase::Sensitive), &[]);
     assert_eq!(
         pairs(&env),
         owned(&[
@@ -244,34 +250,51 @@ fn session_environment_sets_identity_on_an_empty_login_environment() {
 #[test]
 fn session_environment_removes_internal_variables() {
     for case in [NameCase::Sensitive, NameCase::Insensitive] {
-        let env = session_environment(login(case), &IDENTITY, &[]);
+        let env = session(login(case), &[]);
         for internal in
             ["CONSOLE_INTERNAL_TOKEN", "CONSOLE_INTERNAL_", "CONSOLE_LOG", "CONSOLE_LOG_LEVEL"]
         {
             assert_eq!(env.get(internal), None, "{internal} must not reach a session ({case:?})");
         }
-        assert_eq!(
-            env.get("CONSOLE_CROP_SOCKET"),
-            Some(OsStr::new("/run/crop")),
-            "CROP variables are public"
-        );
+    }
+}
+
+/// CROP variables belong to one session. What the daemon inherited from the session it was
+/// started in must not be handed to another; the daemon sets fresh ones.
+#[test]
+fn session_environment_removes_inherited_crop_variables() {
+    for case in [NameCase::Sensitive, NameCase::Insensitive] {
+        let env = session(login(case), &[]);
+        assert_eq!(env.get("CONSOLE_CROP_SOCKET"), None, "{case:?}");
+        assert_eq!(env.get("CONSOLE_CROP_TOKEN"), None, "{case:?}");
+        assert!(env.iter().all(|(name, _)| !name.to_string_lossy().starts_with("CONSOLE_CROP_")));
+
+        // The fresh ones arrive like any other override and are kept.
+        let fresh = owned(&[("CONSOLE_CROP_SOCKET", "/run/fresh"), ("CONSOLE_CROP_TOKEN", "new")]);
+        let env = session(login(case), &fresh);
+        assert_eq!(env.get("CONSOLE_CROP_SOCKET"), Some(OsStr::new("/run/fresh")));
+        assert_eq!(env.get("CONSOLE_CROP_TOKEN"), Some(OsStr::new("new")));
     }
 }
 
 #[test]
-fn internal_variables_are_matched_under_the_blocks_comparison_rule() {
+fn removed_variables_are_matched_under_the_blocks_comparison_rule() {
     let mut windows = EnvBlock::new(NameCase::Insensitive);
     windows.set("Console_Internal_Token", "secret");
     windows.set("console_log", "trace");
-    let env = session_environment(windows, &IDENTITY, &[]);
+    windows.set("Console_Crop_Token", "stale");
+    let env = session(windows, &[]);
     assert_eq!(env.get("CONSOLE_INTERNAL_TOKEN"), None);
     assert_eq!(env.get("CONSOLE_LOG"), None);
+    assert_eq!(env.get("CONSOLE_CROP_TOKEN"), None);
 
     // On a case-sensitive system these are different, unrelated variables.
     let mut posix = EnvBlock::new(NameCase::Sensitive);
     posix.set("console_internal_token", "not ours");
-    let env = session_environment(posix, &IDENTITY, &[]);
+    posix.set("console_crop_token", "not ours either");
+    let env = session(posix, &[]);
     assert_eq!(env.get("console_internal_token"), Some(OsStr::new("not ours")));
+    assert_eq!(env.get("console_crop_token"), Some(OsStr::new("not ours either")));
 }
 
 #[test]
@@ -284,7 +307,7 @@ fn overrides_win_over_login_and_identity_values() {
         ("EMPTY", ""),
         ("NEW_VARIABLE", "last one wins"),
     ]);
-    let env = session_environment(login(NameCase::Sensitive), &IDENTITY, &overrides);
+    let env = session(login(NameCase::Sensitive), &overrides);
     assert_eq!(env.get("PATH"), Some(OsStr::new("/override/bin")));
     assert_eq!(env.get("TERM"), Some(OsStr::new("xterm-kitty")));
     assert_eq!(env.get("CONSOLE_SESSION_ID"), Some(OsStr::new("chosen")));
@@ -297,7 +320,7 @@ fn overrides_win_over_login_and_identity_values() {
 fn overrides_on_windows_replace_a_variable_whatever_its_spelling() {
     let mut login = EnvBlock::new(NameCase::Insensitive);
     login.set("Path", r"C:\WINDOWS");
-    let env = session_environment(login, &IDENTITY, &owned(&[("PATH", r"C:\mine")]));
+    let env = session(login, &owned(&[("PATH", r"C:\mine")]));
     assert_eq!(env.get("Path"), Some(OsStr::new(r"C:\mine")));
     assert_eq!(pairs(&env).iter().filter(|(name, _)| name.eq_ignore_ascii_case("path")).count(), 1);
 }
@@ -312,23 +335,87 @@ fn invalid_override_names_are_rejected() {
         ("NUL_VALUE", "a\0b"),
         ("GOOD", "kept"),
     ]);
-    let before = session_environment(login(NameCase::Sensitive), &IDENTITY, &[]);
-    let env = session_environment(login(NameCase::Sensitive), &IDENTITY, &overrides);
-    assert_eq!(env.get("GOOD"), Some(OsStr::new("kept")), "valid overrides still apply");
-    assert_eq!(env.len(), before.len() + 1, "nothing but GOOD was added: {:?}", pairs(&env));
-    for rejected in ["", "A=B", "A", "=LEADING", "NUL\0NAME", "NUL", "NUL_VALUE"] {
-        assert_eq!(env.get(rejected), None, "{rejected:?}");
-    }
+    // The whole Launch Spec is refused, wherever the invalid override stands in it.
+    let error = session_environment(login(NameCase::Sensitive), &IDENTITY, &overrides)
+        .expect_err("a spec with invalid overrides starts no session");
+    assert!(matches!(error, EnvError::InvalidOverride { .. }), "{error}");
+    let last = owned(&[("GOOD", "kept"), ("ALSO_GOOD", "kept"), ("", "empty name")]);
+    let error = session_environment(login(NameCase::Sensitive), &IDENTITY, &last)
+        .expect_err("invalid override in last place");
+    assert!(matches!(error, EnvError::InvalidOverride { .. }), "{error}");
 
-    for (name, value) in &overrides[..5] {
-        let error = check_override(name, value).expect_err("rejected");
-        assert!(
-            matches!(&error, EnvError::InvalidOverride { name: reported, .. } if reported == name),
-            "{error}"
-        );
+    // Each invalid override alone is refused, and the error names it (cut at `=` or NUL).
+    let reported_names = ["", "A", "", "NUL", "NUL_VALUE"];
+    for ((name, value), reported) in overrides[..5].iter().zip(reported_names) {
+        for error in [
+            check_override(name, value).expect_err("rejected"),
+            session_environment(
+                login(NameCase::Sensitive),
+                &IDENTITY,
+                &[(name.clone(), value.clone())],
+            )
+            .expect_err("rejected"),
+        ] {
+            assert!(
+                matches!(&error, EnvError::InvalidOverride { name, .. } if name == reported),
+                "{error}"
+            );
+        }
     }
     assert!(check_override("GOOD", "kept").is_ok());
     assert!(check_override("ünïcode name with spaces", "= is fine in a value").is_ok());
+    assert_eq!(
+        session(login(NameCase::Sensitive), &overrides[5..]).get("GOOD"),
+        Some(OsStr::new("kept"))
+    );
+}
+
+/// A caller that passes `KEY=secret` as the name gets an error, and the error — which the
+/// caller will log — holds the key but not the secret, however it is formatted.
+#[test]
+fn a_rejected_override_never_shows_a_value() {
+    let cases = [
+        ("API_KEY=hunter2-secret", "ignored-value-secret"),
+        ("API_KEY\0hunter2-secret", "ignored-value-secret"),
+        ("API_KEY", "value\0with-secret"),
+        ("", "empty-name-secret"),
+    ];
+    for (name, value) in cases {
+        let error = check_override(name, value).expect_err("rejected");
+        for shown in [error.to_string(), format!("{error:?}")] {
+            assert!(!shown.contains("secret"), "{shown}");
+        }
+    }
+    let error = check_override("API_KEY=hunter2-secret", "v").expect_err("rejected");
+    assert!(error.to_string().contains("API_KEY"), "{error}");
+
+    let long = "N".repeat(10_000);
+    let error = check_override(&format!("{long}=x"), "v").expect_err("rejected");
+    assert!(
+        error.to_string().len() < 200,
+        "a name in an error is capped: {}",
+        error.to_string().len()
+    );
+}
+
+// --- Debug output shows names and counts, never values ----------------------------------------
+
+#[test]
+fn debug_output_of_a_block_shows_names_and_counts_only() {
+    for case in [NameCase::Sensitive, NameCase::Insensitive] {
+        let mut block = EnvBlock::new(case);
+        block.set("GITHUB_TOKEN", "ghp_secret-value");
+        block.set("PATH", "/usr/bin:secret-dir");
+        for shown in [format!("{block:?}"), format!("{block:#?}")] {
+            assert!(!shown.contains("secret"), "{shown}");
+            assert!(shown.contains("GITHUB_TOKEN") && shown.contains("PATH"), "{shown}");
+            assert!(shown.contains("len: 2"), "{shown}");
+        }
+        let env = session(block, &owned(&[("OVERRIDE", "override-secret")]));
+        assert!(!format!("{env:?}").contains("secret"));
+    }
+    let login = console_platform::procenv::LoginEnv::new(Default::default());
+    assert!(format!("{login:?}").starts_with("LoginEnv"));
 }
 
 // --- parse_env0 (required test 7) -----------------------------------------------------------
@@ -541,9 +628,12 @@ proptest! {
         for (name, value) in &login_vars {
             login.set(name, value);
         }
-        let env = session_environment(login, &IDENTITY, &overrides);
+        let result = session_environment(login, &IDENTITY, &overrides);
+        let all_valid = overrides.iter().all(|(name, value)| check_override(name, value).is_ok());
+        prop_assert_eq!(result.is_ok(), all_valid, "one invalid override refuses the whole spec");
+        let Ok(env) = result else { return Ok(()) };
         let last_override = |name: &str| {
-            overrides.iter().rev().find(|(n, _)| n == name && check_override(n, "").is_ok()).map(|(_, v)| v.as_str())
+            overrides.iter().rev().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
         };
         for (name, identity) in [
             ("TERM", "xterm-256color"),
@@ -556,8 +646,11 @@ proptest! {
         }
         for (name, _) in env.iter() {
             let name = name.to_str().expect("generated names are ASCII");
-            let internal = name.starts_with("CONSOLE_INTERNAL_") || name == "CONSOLE_LOG" || name == "CONSOLE_LOG_LEVEL";
-            prop_assert!(!internal || last_override(name).is_some(), "{name} is internal");
+            let removed = name.starts_with("CONSOLE_INTERNAL_")
+                || name.starts_with("CONSOLE_CROP_")
+                || name == "CONSOLE_LOG"
+                || name == "CONSOLE_LOG_LEVEL";
+            prop_assert!(!removed || last_override(name).is_some(), "{name} must be removed");
             prop_assert!(!name.is_empty() && !name.contains('='));
         }
     }

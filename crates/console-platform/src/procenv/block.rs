@@ -41,10 +41,30 @@ enum Key {
 /// The block is a plain container and accepts any name and value. Entries an operating system
 /// cannot represent are left out by the conversions that feed a spawn
 /// ([`to_windows_block`](EnvBlock::to_windows_block)).
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Values can be secrets (tokens, passwords in a profile), so `Debug` shows the comparison
+/// rule, the number of variables and their names — never a value.
+#[derive(Clone, PartialEq, Eq)]
 pub struct EnvBlock {
     case: NameCase,
     vars: BTreeMap<Key, (OsString, OsString)>,
+}
+
+impl std::fmt::Debug for EnvBlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        /// The names of a block as a list.
+        struct Names<'a>(&'a EnvBlock);
+        impl std::fmt::Debug for Names<'_> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_list().entries(self.0.vars.values().map(|(name, _)| name)).finish()
+            }
+        }
+        f.debug_struct("EnvBlock")
+            .field("case", &self.case)
+            .field("len", &self.vars.len())
+            .field("names", &Names(self))
+            .finish()
+    }
 }
 
 impl EnvBlock {

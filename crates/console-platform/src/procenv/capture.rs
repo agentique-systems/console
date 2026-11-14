@@ -17,10 +17,88 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, PoisonError, mpsc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use super::{EnvError, parse_env0};
+use super::{EnvBlock, EnvError, NameCase, parse_env0};
+
+/// The capture of one `LoginEnv`: made once, shared by every caller, and — when it fails — not
+/// repeated for a while.
+///
+/// The lock is held while a capture runs. That is deliberate: callers that arrive meanwhile
+/// wait for the one capture in progress instead of starting shells of their own. What must not
+/// happen is that each of them then runs its *own* capture when the first one fails, because N
+/// waiting spawns would take N timeouts, one after the other. So a failure is remembered for
+/// `retry_after`: the waiting callers, and everyone else until that time has passed, get
+/// [`EnvError::CaptureBackoff`] at once. The alternative — releasing the lock while waiting —
+/// would need a second "in progress" state and a condition variable for the same result.
+pub(crate) struct CaptureCache {
+    state: Mutex<CaptureState>,
+}
+
+enum CaptureState {
+    /// Nothing captured yet.
+    Empty,
+    /// The capture; never replaced.
+    Captured(EnvBlock),
+    /// The last capture failed at `at` with `reason` (error text; it holds no values).
+    Failed { at: Instant, reason: String },
+}
+
+impl CaptureCache {
+    pub(crate) fn new() -> CaptureCache {
+        CaptureCache { state: Mutex::new(CaptureState::Empty) }
+    }
+
+    /// The captured environment. Runs `capture` if there is none and no failure younger than
+    /// `retry_after`.
+    pub(crate) fn get(
+        &self,
+        retry_after: Duration,
+        capture: impl FnOnce() -> Result<Vec<(OsString, OsString)>, EnvError>,
+    ) -> Result<EnvBlock, EnvError> {
+        // The state is replaced whole, never edited in place, so it is consistent even if a
+        // panic poisoned the lock.
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match &*state {
+            CaptureState::Captured(block) => return Ok(block.clone()),
+            CaptureState::Failed { at, reason } => {
+                if let Some(retry_in) = retry_after.checked_sub(at.elapsed())
+                    && !retry_in.is_zero()
+                {
+                    return Err(EnvError::CaptureBackoff { reason: reason.clone(), retry_in });
+                }
+            }
+            CaptureState::Empty => {}
+        }
+        match capture() {
+            Ok(vars) => {
+                let mut block = EnvBlock::new(NameCase::NATIVE);
+                for (name, value) in vars {
+                    block.set(name, value);
+                }
+                *state = CaptureState::Captured(block.clone());
+                Ok(block)
+            }
+            Err(error) => {
+                *state = CaptureState::Failed { at: Instant::now(), reason: error.to_string() };
+                Err(error)
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for CaptureCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never blocks (a capture may be running) and never shows a value.
+        match self.state.try_lock().as_deref() {
+            Ok(CaptureState::Empty) => f.write_str("not captured"),
+            Ok(CaptureState::Captured(block)) => write!(f, "captured ({} variables)", block.len()),
+            Ok(CaptureState::Failed { reason, .. }) => write!(f, "failed ({reason})"),
+            Err(_) => f.write_str("busy"),
+        }
+    }
+}
 
 /// Upper bound for what a shell may print before the end marker. Environments are far smaller
 /// (the kernel limits them to a few MiB at most); this only bounds memory if a profile floods
@@ -209,7 +287,108 @@ fn kill_and_reap(child: &mut Child) {
 mod tests {
     use super::*;
     use std::io::Cursor;
-    use std::time::Instant;
+
+    fn one_variable() -> Result<Vec<(OsString, OsString)>, EnvError> {
+        Ok(vec![("TOKEN".into(), "secret-value".into())])
+    }
+
+    fn timed_out() -> EnvError {
+        EnvError::Timeout { shell: PathBuf::from("/bin/sh"), timeout: Duration::from_secs(10) }
+    }
+
+    #[test]
+    fn a_successful_capture_is_made_once() {
+        let cache = CaptureCache::new();
+        let mut runs = 0;
+        for _ in 0..3 {
+            let block = cache
+                .get(Duration::from_secs(60), || {
+                    runs += 1;
+                    one_variable()
+                })
+                .expect("capture");
+            assert_eq!(block.get("TOKEN"), Some(std::ffi::OsStr::new("secret-value")));
+            assert_eq!(block.case(), NameCase::NATIVE);
+        }
+        assert_eq!(runs, 1);
+    }
+
+    #[test]
+    fn a_failed_capture_is_not_repeated_before_the_retry_time() {
+        let cache = CaptureCache::new();
+        let retry_after = Duration::from_secs(3600);
+        let first = cache.get(retry_after, || Err(timed_out())).expect_err("fails");
+        assert!(matches!(first, EnvError::Timeout { .. }), "the caller that ran it: {first}");
+
+        let started = Instant::now();
+        let second = cache
+            .get(retry_after, || panic!("no second capture inside the retry time"))
+            .expect_err("still failing");
+        assert!(started.elapsed() < Duration::from_secs(5), "answered at once");
+        match second {
+            EnvError::CaptureBackoff { reason, retry_in } => {
+                assert_eq!(reason, timed_out().to_string());
+                assert!(retry_in <= retry_after && retry_in > Duration::from_secs(3500));
+            }
+            other => panic!("expected a backoff error, got {other}"),
+        }
+    }
+
+    #[test]
+    fn a_failed_capture_is_repeated_after_the_retry_time() {
+        let cache = CaptureCache::new();
+        cache.get(Duration::ZERO, || Err(timed_out())).expect_err("fails");
+        // Zero: the very next call tries again; a longer time that has passed does too.
+        cache.get(Duration::ZERO, || Err(timed_out())).expect_err("fails again");
+        std::thread::sleep(Duration::from_millis(20));
+        let block = cache.get(Duration::from_millis(10), one_variable).expect("third attempt");
+        assert_eq!(block.len(), 1);
+        // Once captured, it stays.
+        let again = cache.get(Duration::ZERO, || panic!("already captured")).expect("cached");
+        assert_eq!(again, block);
+    }
+
+    #[test]
+    fn callers_waiting_for_a_failing_capture_do_not_each_run_their_own() {
+        let cache = CaptureCache::new();
+        let runs = AtomicU64::new(0);
+        let outcomes: Vec<EnvError> = std::thread::scope(|scope| {
+            let callers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        cache
+                            .get(Duration::from_secs(3600), || {
+                                runs.fetch_add(1, Ordering::SeqCst);
+                                // A profile that hangs until the timeout.
+                                std::thread::sleep(Duration::from_millis(200));
+                                Err(timed_out())
+                            })
+                            .expect_err("every caller fails")
+                    })
+                })
+                .collect();
+            callers.into_iter().map(|caller| caller.join().expect("no panic")).collect()
+        });
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "one capture for eight spawns");
+        let ran = outcomes.iter().filter(|e| matches!(e, EnvError::Timeout { .. })).count();
+        let backed_off =
+            outcomes.iter().filter(|e| matches!(e, EnvError::CaptureBackoff { .. })).count();
+        assert_eq!((ran, backed_off), (1, 7));
+    }
+
+    #[test]
+    fn debug_output_of_a_capture_shows_no_values() {
+        let cache = CaptureCache::new();
+        assert_eq!(format!("{cache:?}"), "not captured");
+        cache.get(Duration::ZERO, one_variable).expect("capture");
+        let shown = format!("{cache:?}");
+        assert_eq!(shown, "captured (1 variables)");
+        assert!(!shown.contains("secret-value"));
+
+        let failed = CaptureCache::new();
+        failed.get(Duration::ZERO, || Err(timed_out())).expect_err("fails");
+        assert!(format!("{failed:?}").starts_with("failed (login shell"));
+    }
 
     #[test]
     fn markers_are_unique_and_absent_from_the_script() {

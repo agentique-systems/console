@@ -24,7 +24,16 @@ fn stand_in_shell(dir: &Path, body: &str) -> PathBuf {
 }
 
 fn capturing(shell: PathBuf, timeout: Duration) -> LoginEnv {
-    LoginEnv::new(LoginEnvOptions { shell: Some(shell), timeout, capture_login_shell: true })
+    capturing_with_retry(shell, timeout, Duration::ZERO)
+}
+
+fn capturing_with_retry(shell: PathBuf, timeout: Duration, retry_after: Duration) -> LoginEnv {
+    LoginEnv::new(LoginEnvOptions {
+        shell: Some(shell),
+        timeout,
+        capture_login_shell: true,
+        retry_after,
+    })
 }
 
 /// Waits until `path` has content (the stand-in shell writes it right after starting).
@@ -151,8 +160,42 @@ fn the_timeout_is_enforced_and_the_shell_and_its_children_are_killed() {
     }
 }
 
+/// Spawns that wait behind a profile that hangs must not each wait for a timeout of their own:
+/// one capture runs, and its failure answers everyone until the retry time has passed.
 #[test]
-fn a_failed_capture_is_not_remembered() {
+fn a_hanging_profile_costs_waiting_spawns_one_timeout_in_total() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let runs = dir.path().join("runs");
+    let shell = stand_in_shell(dir.path(), &format!("echo run >> '{}'\nsleep 600", runs.display()));
+    let timeout = Duration::from_millis(500);
+    let login = capturing_with_retry(shell, timeout, Duration::from_secs(3600));
+
+    let started = Instant::now();
+    let errors: Vec<EnvError> = std::thread::scope(|scope| {
+        let callers: Vec<_> =
+            (0..6).map(|_| scope.spawn(|| login.current().expect_err("hangs"))).collect();
+        callers.into_iter().map(|caller| caller.join().expect("no panic")).collect()
+    });
+    let elapsed = started.elapsed();
+
+    assert_eq!(std::fs::read_to_string(&runs).expect("runs"), "run\n", "one shell for six calls");
+    assert_eq!(errors.iter().filter(|e| matches!(e, EnvError::Timeout { .. })).count(), 1);
+    assert_eq!(errors.iter().filter(|e| matches!(e, EnvError::CaptureBackoff { .. })).count(), 5);
+    assert!(elapsed < timeout * 4, "six serialised timeouts would take 3 s; took {elapsed:?}");
+
+    // Later calls are answered at once as well, and say when the next attempt is due.
+    let started = Instant::now();
+    let error = login.current().expect_err("still inside the retry time");
+    assert!(started.elapsed() < timeout, "no shell was started");
+    assert!(
+        matches!(&error, EnvError::CaptureBackoff { retry_in, .. } if *retry_in > Duration::from_secs(3000)),
+        "{error}"
+    );
+    assert_eq!(std::fs::read_to_string(&runs).expect("runs"), "run\n");
+}
+
+#[test]
+fn a_failed_capture_is_tried_again_after_the_retry_time() {
     let dir = tempfile::tempdir().expect("tempdir");
     let flag = dir.path().join("second-try");
     // Fails (no markers) on the first run, works from the second.

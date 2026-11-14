@@ -12,12 +12,15 @@
 //! * **Linux:** the process environment (the session / systemd user environment), or a
 //!   login-shell capture when [`LoginEnvOptions::capture_login_shell`] is set.
 //!
-//! [`session_environment`] then removes Console-internal variables, sets the terminal identity,
-//! and applies the Launch Spec's overrides (spec §3.4). [`EnvBlock::to_windows_block`] produces
-//! the block `CreateProcessW` takes.
+//! [`session_environment`] then removes Console-internal variables and inherited CROP
+//! variables, sets the terminal identity, and applies the Launch Spec's overrides (spec §3.4).
+//! [`EnvBlock::to_windows_block`] produces the block `CreateProcessW` takes.
 //!
-//! WSL2 environments and `WSLENV`, the CROP variables, and the console code page are handled by
-//! other crates.
+//! Values of environment variables can be secrets. Nothing here logs a value, and the `Debug`
+//! output of [`EnvBlock`] and [`LoginEnv`] shows names and counts only.
+//!
+//! WSL2 environments and `WSLENV`, setting the CROP variables of a session, and the console
+//! code page are handled by other crates.
 
 mod block;
 #[cfg(any(not(windows), test))]
@@ -49,12 +52,24 @@ pub const INTERNAL_PREFIX: &str = "CONSOLE_INTERNAL_";
 /// every session environment: the log filter and the log level of Console's own processes.
 ///
 /// Anything new that is private to Console should use [`INTERNAL_PREFIX`] instead of growing
-/// this list. `CONSOLE_SESSION_ID` and the CROP endpoint variables are public and are not
-/// removed.
+/// this list.
 pub const INTERNAL_VARIABLES: &[&str] = &["CONSOLE_LOG", "CONSOLE_LOG_LEVEL"];
+
+/// Prefix of the CROP endpoint variables (spec §8.2: `CONSOLE_CROP_SOCKET`,
+/// `CONSOLE_CROP_TOKEN`). They are public, but each session gets its own from the daemon: a
+/// value found in the login environment belongs to whatever session the daemon was started
+/// from, so [`session_environment`] removes it.
+pub const CROP_PREFIX: &str = "CONSOLE_CROP_";
 
 /// Default upper bound for a login-shell capture *(tunable)*.
 pub const DEFAULT_CAPTURE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default time a failed login-shell capture is remembered before the next attempt
+/// *(tunable)*.
+pub const DEFAULT_CAPTURE_RETRY: Duration = Duration::from_secs(30);
+
+/// Longest variable name shown in an error or a log line, in characters.
+const LOGGED_NAME_CHARS: usize = 64;
 
 /// Errors of this module (spec §6.6).
 #[derive(Debug, thiserror::Error)]
@@ -66,10 +81,20 @@ pub enum EnvError {
     /// A Launch Spec override that no operating system can represent (see [`check_override`]).
     #[error("invalid environment override {name:?}: {reason}")]
     InvalidOverride {
-        /// The rejected variable name.
+        /// The rejected variable name, cut at its first `=` or NUL and at 64 characters: a
+        /// caller that passes `KEY=secret` as the name must not find the secret in a log.
         name: String,
         /// What is wrong with the name or its value.
         reason: &'static str,
+    },
+    /// A login-shell capture failed a moment ago and is not attempted again yet (see
+    /// [`LoginEnvOptions::retry_after`]).
+    #[error("login-shell capture failed recently ({reason}); next attempt in {retry_in:?}")]
+    CaptureBackoff {
+        /// The failure, as text.
+        reason: String,
+        /// Time until a call captures again.
+        retry_in: Duration,
     },
     /// The login shell could not be started.
     #[error("cannot start login shell {}: {source}", .shell.display())]
@@ -145,6 +170,11 @@ pub struct LoginEnvOptions {
     /// "optionally captured from a login shell (setting)"). macOS always captures; Windows
     /// never does.
     pub capture_login_shell: bool,
+    /// How long a failed capture is remembered. Until it has passed, calls fail at once with
+    /// [`EnvError::CaptureBackoff`] instead of starting another shell, so a profile that hangs
+    /// costs waiting spawns one [`timeout`](Self::timeout) in total, not one each. Zero: every
+    /// call after a failure tries again. Unused on Windows.
+    pub retry_after: Duration,
 }
 
 impl Default for LoginEnvOptions {
@@ -153,6 +183,7 @@ impl Default for LoginEnvOptions {
             shell: None,
             timeout: DEFAULT_CAPTURE_TIMEOUT,
             capture_login_shell: false,
+            retry_after: DEFAULT_CAPTURE_RETRY,
         }
     }
 }
@@ -165,12 +196,23 @@ impl Default for LoginEnvOptions {
 /// * Linux: the process environment, or one login-shell capture when asked.
 ///
 /// The daemon creates one `LoginEnv` at start and calls `current` for every spawn.
-#[derive(Debug)]
+///
+/// `Debug` shows the options and how many variables were captured, never a value.
 pub struct LoginEnv {
     options: LoginEnvOptions,
-    /// The capture, once it has succeeded.
+    /// The capture, or its last failure.
     #[cfg(not(windows))]
-    captured: std::sync::Mutex<Option<EnvBlock>>,
+    capture: capture::CaptureCache,
+}
+
+impl fmt::Debug for LoginEnv {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut debug = f.debug_struct("LoginEnv");
+        debug.field("options", &self.options);
+        #[cfg(not(windows))]
+        debug.field("capture", &self.capture);
+        debug.finish()
+    }
 }
 
 impl LoginEnv {
@@ -179,7 +221,7 @@ impl LoginEnv {
         LoginEnv {
             options,
             #[cfg(not(windows))]
-            captured: std::sync::Mutex::new(None),
+            capture: capture::CaptureCache::new(),
         }
     }
 
@@ -190,11 +232,15 @@ impl LoginEnv {
 
     /// The login environment (spec §6.6).
     ///
-    /// On Windows this reads the registry (well under a millisecond) and fails only if the
-    /// machine or user `Environment` key cannot be read. Where a login shell is captured, the
-    /// first call blocks for up to [`LoginEnvOptions::timeout`]; a failed capture is not
-    /// remembered, so the next call tries again. A caller that cannot wait for a retry can fall
-    /// back to [`EnvBlock::from_process`].
+    /// On Windows this reads the registry (about a millisecond) and fails only if the machine
+    /// or user `Environment` key cannot be read.
+    ///
+    /// Where a login shell is captured, the first call blocks for up to
+    /// [`LoginEnvOptions::timeout`]. Calls that arrive meanwhile wait for that one capture and
+    /// share its result. A failure is remembered for [`LoginEnvOptions::retry_after`]: until
+    /// then every call, including the ones that were waiting, fails at once with
+    /// [`EnvError::CaptureBackoff`], so spawns never queue up behind one timeout each. A caller
+    /// that gets an error can start the session from [`EnvBlock::from_process`].
     pub fn current(&self) -> Result<EnvBlock, EnvError> {
         #[cfg(windows)]
         {
@@ -213,19 +259,10 @@ impl LoginEnv {
     /// The login-shell capture, made at most once successfully.
     #[cfg(not(windows))]
     fn captured(&self) -> Result<EnvBlock, EnvError> {
-        // The guarded value is a plain cache: a panic while it was held cannot have left it
-        // half-written, so a poisoned lock is still usable.
-        let mut captured = self.captured.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(block) = captured.as_ref() {
-            return Ok(block.clone());
-        }
-        let shell = self.options.shell.clone().unwrap_or_else(default_shell);
-        let mut block = EnvBlock::new(NameCase::NATIVE);
-        for (name, value) in capture::login_environment(&shell, self.options.timeout)? {
-            block.set(name, value);
-        }
-        *captured = Some(block.clone());
-        Ok(block)
+        self.capture.get(self.options.retry_after, || {
+            let shell = self.options.shell.clone().unwrap_or_else(default_shell);
+            capture::login_environment(&shell, self.options.timeout)
+        })
     }
 }
 
@@ -251,21 +288,26 @@ pub struct SessionIdentity<'a> {
 /// The final environment of a session (spec §6.6, §3.4 `LaunchSpec.env_overrides`):
 ///
 /// 1. start from the `login` environment;
-/// 2. remove Console-internal variables ([`INTERNAL_PREFIX`], [`INTERNAL_VARIABLES`]);
+/// 2. remove Console-internal variables ([`INTERNAL_PREFIX`], [`INTERNAL_VARIABLES`]) and
+///    inherited CROP variables ([`CROP_PREFIX`]; the daemon gives each session fresh ones);
 /// 3. set `TERM=xterm-256color`, `COLORTERM=truecolor`, `TERM_PROGRAM=Console`,
 ///    `TERM_PROGRAM_VERSION` and `CONSOLE_SESSION_ID`;
 /// 4. apply `overrides` in order; they win over everything above.
 ///
-/// An override that [`check_override`] rejects is skipped with a warning and the others still
-/// apply; callers that want to refuse such a Launch Spec validate it with [`check_override`]
-/// first. Override values are never logged.
+/// Fails with [`EnvError::InvalidOverride`] at the first override [`check_override`] rejects:
+/// a Launch Spec that cannot be honoured must not start a session that silently lacks part of
+/// it. Neither the error nor any log line contains an override's value.
 pub fn session_environment(
     mut login: EnvBlock,
     identity: &SessionIdentity<'_>,
     overrides: &[(String, String)],
-) -> EnvBlock {
+) -> Result<EnvBlock, EnvError> {
+    for (name, value) in overrides {
+        check_override(name, value)?;
+    }
+
     let case = login.case();
-    login.remove_where(|name| is_internal(name, case));
+    login.remove_where(|name| is_removed(name, case));
 
     login.set("TERM", TERM);
     login.set("COLORTERM", COLORTERM);
@@ -274,16 +316,16 @@ pub fn session_environment(
     login.set("CONSOLE_SESSION_ID", identity.session_id);
 
     for (name, value) in overrides {
-        match check_override(name, value) {
-            Ok(()) => login.set(name, value),
-            Err(error) => tracing::warn!(%error, "environment override skipped"),
-        }
+        login.set(name, value);
     }
-    login
+    Ok(login)
 }
 
 /// Checks one Launch Spec override (spec §3.4). A name must not be empty and must not contain
 /// `=` or NUL; a value must not contain NUL. No operating system can represent anything else.
+///
+/// The error carries the name only up to its first `=` or NUL and at most 64 characters of it,
+/// and never the value.
 pub fn check_override(name: &str, value: &str) -> Result<(), EnvError> {
     let reason = if name.is_empty() {
         "the name is empty"
@@ -296,19 +338,29 @@ pub fn check_override(name: &str, value: &str) -> Result<(), EnvError> {
     } else {
         return Ok(());
     };
-    Err(EnvError::InvalidOverride { name: name.to_owned(), reason })
+    Err(EnvError::InvalidOverride { name: loggable_name(name), reason })
 }
 
-/// Whether `name` is private to Console's own processes, under the block's comparison rule.
-fn is_internal(name: &OsStr, case: NameCase) -> bool {
-    // Both lists are ASCII, so comparing encoded bytes is exact for any name.
+/// The part of a variable name that may appear in an error or a log line: up to its first `=`
+/// or NUL (whatever follows may be a value someone passed by mistake) and at most 64
+/// characters.
+pub(crate) fn loggable_name(name: &str) -> String {
+    name.chars().take_while(|ch| *ch != '=' && *ch != '\0').take(LOGGED_NAME_CHARS).collect()
+}
+
+/// Whether [`session_environment`] removes `name` from the login environment, under the
+/// block's comparison rule: Console-internal variables and inherited CROP variables.
+fn is_removed(name: &OsStr, case: NameCase) -> bool {
+    // Every name compared with is ASCII, so comparing encoded bytes is exact for any name.
     let name = name.as_encoded_bytes();
     let same = |a: &[u8], b: &[u8]| match case {
         NameCase::Sensitive => a == b,
         NameCase::Insensitive => a.eq_ignore_ascii_case(b),
     };
-    let prefix = INTERNAL_PREFIX.as_bytes();
-    name.get(..prefix.len()).is_some_and(|start| same(start, prefix))
+    let starts_with =
+        |prefix: &str| name.get(..prefix.len()).is_some_and(|start| same(start, prefix.as_bytes()));
+    starts_with(INTERNAL_PREFIX)
+        || starts_with(CROP_PREFIX)
         || INTERNAL_VARIABLES.iter().any(|internal| same(name, internal.as_bytes()))
 }
 
@@ -362,17 +414,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn internal_names_follow_the_comparison_rule() {
-        let internal = |name: &str, case| is_internal(OsStr::new(name), case);
-        assert!(internal("CONSOLE_INTERNAL_TOKEN", NameCase::Sensitive));
-        assert!(internal("CONSOLE_INTERNAL_", NameCase::Sensitive));
-        assert!(internal("CONSOLE_LOG", NameCase::Sensitive));
-        assert!(!internal("console_internal_token", NameCase::Sensitive));
-        assert!(internal("console_internal_token", NameCase::Insensitive));
-        assert!(internal("Console_Log_Level", NameCase::Insensitive));
-        for public in ["CONSOLE_SESSION_ID", "CONSOLE_CROP_SOCKET", "CONSOLE_INTERNAL", "PATH"] {
-            assert!(!internal(public, NameCase::Insensitive), "{public}");
+    fn removed_names_follow_the_comparison_rule() {
+        let removed = |name: &str, case| is_removed(OsStr::new(name), case);
+        assert!(removed("CONSOLE_INTERNAL_TOKEN", NameCase::Sensitive));
+        assert!(removed("CONSOLE_INTERNAL_", NameCase::Sensitive));
+        assert!(removed("CONSOLE_LOG", NameCase::Sensitive));
+        assert!(removed("CONSOLE_CROP_SOCKET", NameCase::Sensitive));
+        assert!(removed("CONSOLE_CROP_TOKEN", NameCase::Sensitive));
+        assert!(!removed("console_internal_token", NameCase::Sensitive));
+        assert!(!removed("console_crop_token", NameCase::Sensitive));
+        assert!(removed("console_internal_token", NameCase::Insensitive));
+        assert!(removed("Console_Crop_Token", NameCase::Insensitive));
+        assert!(removed("Console_Log_Level", NameCase::Insensitive));
+        for kept in
+            ["CONSOLE_SESSION_ID", "CONSOLE_CROP", "CONSOLE_INTERNAL", "CONSOLE_LOGS", "PATH"]
+        {
+            assert!(!removed(kept, NameCase::Insensitive), "{kept}");
         }
+    }
+
+    #[test]
+    fn loggable_names_stop_at_a_value_and_at_64_characters() {
+        assert_eq!(loggable_name("PATH"), "PATH");
+        assert_eq!(loggable_name("KEY=secret"), "KEY");
+        assert_eq!(loggable_name("KEY\0secret"), "KEY");
+        assert_eq!(loggable_name("=secret"), "");
+        assert_eq!(loggable_name(""), "");
+        assert_eq!(loggable_name(&"ü".repeat(500)), "ü".repeat(64));
     }
 
     #[test]
