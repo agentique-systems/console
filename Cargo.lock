@@ -1105,6 +1105,18 @@ dependencies = [
 [[package]]
 name = "console-integration-tests"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "console-client",
+ "console-domain",
+ "console-platform",
+ "console-protocol",
+ "consoled",
+ "rustix",
+ "tempfile",
+ "thiserror 2.0.21",
+ "windows 0.62.2",
+]
 
 [[package]]
 name = "console-platform"
