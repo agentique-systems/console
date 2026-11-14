@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Git Bash shim: lets agents using the Bash tool call scripts/cargo-slot the same way as PowerShell.
+exec pwsh -NoProfile -ExecutionPolicy Bypass -File "$(dirname "$0")/cargo-slot.ps1" "$@"
