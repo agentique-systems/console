@@ -162,9 +162,26 @@ pub struct CursorData {
     pub visible: bool,
 }
 
+/// Why the session lost its verified channel (wire `VerificationLostReason`, contract C-1.3;
+/// ADR-008 Amendment B). Read it with
+/// [`DocumentView::verification_lost`](super::DocumentView::verification_lost) to say why the
+/// "verified" labels are gone (spec §5.2 "Provenance is visible").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum VerificationLostReason {
+    /// The daemon gave no reason, or one this build does not know (a newer daemon's).
+    #[default]
+    Unspecified,
+    /// A second shell announcement arrived under the bootstrap token: two senders hold it and
+    /// the daemon cannot tell which of them is the shell.
+    ConflictingHello,
+    /// The announcement under the bootstrap token was malformed or from an outdated script.
+    InvalidHello,
+}
+
 /// What the view knows about one block: the daemon's `BlockInfo`, validated (spec §5.2
-/// "Block envelope"). Trust and command metadata are exactly what the daemon sent: nothing
-/// is inferred (spec §5.4 rule 6) and provenance stays visible (spec §13.1).
+/// "Block envelope"). Command metadata is exactly what the daemon sent: nothing is inferred
+/// (spec §5.4 rule 6) and provenance stays visible (spec §13.1). Trust is what the daemon
+/// sent or less, never more: see [`BlockView::trust`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockView {
     /// Stable identity.
@@ -179,7 +196,15 @@ pub struct BlockView {
     pub kind_id: Cow<'static, str>,
     /// Version of the payload schema for this kind.
     pub schema_version: u32,
-    /// `Verified` only when the daemon said so; anything else is `Unverified`.
+    /// The label to show (spec §5.2, §5.4 rule 2). `Verified` only when the daemon said so
+    /// and has not withdrawn it: an unknown wire value is `Unverified`, and once the session
+    /// lost its verified channel
+    /// ([`DocumentView::verification_lost`](super::DocumentView::verification_lost)) every
+    /// block is `Unverified` whatever the daemon sends for it. The label can change while
+    /// the revision stands: see
+    /// [`DocumentView::trust_epoch`](super::DocumentView::trust_epoch). It is an attestation
+    /// that can be withdrawn, never a permanent property (ADR-021): whatever acts on
+    /// `Verified` reads it at the time it acts.
     pub trust: Trust,
     /// Lifecycle state.
     pub lifecycle: BlockLifecycle,
@@ -399,10 +424,6 @@ pub enum ViewError {
     /// A required field is absent.
     #[error("field `{0}` is missing")]
     Missing(&'static str),
-    /// The message uses a part of the protocol this view does not implement yet. Refusing it
-    /// makes the view ask for a snapshot, which carries the resulting state.
-    #[error("`{0}` is not supported by this view yet")]
-    Unsupported(&'static str),
     /// A block was opened, or listed in a snapshot, twice.
     #[error("block {0} already exists")]
     DuplicateBlock(BlockId),
@@ -483,6 +504,11 @@ pub struct ViewStats {
     pub ignored_replays: u64,
     /// Subscribe responses ignored because the view had given up ([`SyncState::Failed`]).
     pub ignored_while_failed: u64,
+    /// `Verified` labels stored as `Unverified` because the session had lost its verified
+    /// channel ([`DocumentView::verification_lost`](super::DocumentView::verification_lost)):
+    /// one per block of a `block_opened`, a `block_changed`, or an installed snapshot that
+    /// claimed it. A correct daemon never causes one (contract C-1.3).
+    pub trust_clamped: u64,
     /// Row chunks evicted to stay within [`ViewLimits::row_cache_bytes`].
     pub evicted_chunks: u64,
     /// Frames whose visible rows alone were larger than [`ViewLimits::row_cache_bytes`]:
