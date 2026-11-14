@@ -355,6 +355,43 @@ fn a_line_of_single_cell_styles_is_bounded_and_measured_incrementally() {
     assert!(cost.run_steps <= clusters + 1, "{cost:?}");
 }
 
+/// A seal after every row, as a program that clears the screen in a loop causes, with every
+/// third row soft-wrapped so that the seal has a line to close.
+///
+/// Bound: the text, 4 bytes per line, and 5 % of the text for chunk headers (a seal retires
+/// a chunk from 4 KiB on instead of shrinking and growing it again and again).
+#[test]
+fn sealing_after_every_row_stays_tight_and_correct() {
+    const ROWS: u64 = 20_000;
+    let len = |n: u64| 20 + (n % 100) as usize;
+    let mut history = BlockHistory::default();
+    let mut text = 0usize;
+    for n in 0..ROWS {
+        text += len(n);
+        history.append(120, vec![ascii_row(pattern_text(n, len(n)), n % 3 == 0)]);
+        history.seal();
+    }
+    assert_eq!(history.line_count(), ROWS, "every seal ends a line");
+    let memory = history.memory();
+    assert!(memory.text_bytes >= text);
+    assert!(
+        memory.total() <= text + 4 * ROWS as usize + text / 20,
+        "{memory:?} for {text} bytes of text in {ROWS} lines"
+    );
+
+    assert_eq!(history.row_count(120), ROWS);
+    let rows = history.rows(120, 0, u32::MAX);
+    assert_eq!(rows.len() as u64, ROWS);
+    for (n, row) in rows.iter().enumerate() {
+        assert_eq!(row.text, pattern_text(n as u64, len(n as u64)), "row {n}");
+        assert!(!row.wrapped, "a sealed line ends; row {n}");
+    }
+    let before = history.ops();
+    assert_eq!(history.rows(120, ROWS / 2, 100).len(), 100);
+    let cost = delta(history.ops(), before);
+    assert!(cost.lines_scanned <= u64::from(INDEX_STRIDE), "{cost:?}");
+}
+
 /// Many widths asked in turn: the cache is bounded, so memory does not grow with the number
 /// of widths ever asked for.
 #[test]

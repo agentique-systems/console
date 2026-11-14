@@ -6,8 +6,8 @@
 //! integer arithmetic, so the two share no logic.
 
 use console_blocks::history::{
-    BlockHistory, CHUNK_MAX_LINES, HistoryLimits, INDEX_STRIDE, MAX_CACHED_WIDTHS, MAX_LINE_BYTES,
-    MIN_WRAP_COLS,
+    BlockHistory, CHUNK_MAX_LINES, CHUNK_TARGET_BYTES, HistoryLimits, INDEX_STRIDE,
+    MAX_CACHED_WIDTHS, MAX_LINE_BYTES, MIN_WRAP_COLS,
 };
 use console_blocks::rows::{Attrs, Color, Row, RowStore, Style, StyleRun};
 use proptest::prelude::*;
@@ -133,6 +133,13 @@ impl Model {
                 line.open = wrapped;
             }
             _ => self.lines.push(Line { clusters: clusters.to_vec(), open: wrapped }),
+        }
+    }
+
+    /// A seal ends the open line where it is.
+    fn seal(&mut self) {
+        if let Some(line) = self.lines.last_mut() {
+            line.open = false;
         }
     }
 
@@ -1069,6 +1076,233 @@ fn debug_output_never_shows_content() {
     assert!(debug.contains("lines: 1"), "{debug}");
 }
 
+/// A line whose shape depends on `n`: styled, double-width, with clusters, plain, or empty.
+fn varied_line(n: u64) -> Line {
+    match n % 5 {
+        0 => styled_line(&[
+            (&format!("error {n}"), RED),
+            (": something failed in ", plain()),
+            (&format!("file{n}.rs"), BOLD_ON_BLUE),
+        ]),
+        1 => line(&format!("漢字{n}漢字 wide 한글 and 😀 at line {n}")),
+        2 => styled_line(&[
+            (&format!("{n} e\u{301}te\u{301} "), RGB_UNDERLINE),
+            ("👍\u{1f3fd}", plain()),
+            ("漢漢漢", RED),
+        ]),
+        3 => line(&format!("plain ascii line number {n}")),
+        _ => line(""),
+    }
+}
+
+#[test]
+fn styled_and_wide_lines_read_back_from_later_and_sealed_chunks() {
+    // About 400 KiB of text: several chunks filled by size, all but the last one sealed
+    // when the next began. The rows are sealed now and then, also inside a wrapped line.
+    let lines: Vec<Line> = (0..12_000).map(varied_line).collect();
+    let produced: Vec<ProducedRow> = lines.iter().flat_map(|line| wrap_line(line, 13)).collect();
+    let mut model = Model::default();
+    let mut history = BlockHistory::default();
+    for (index, batch) in produced.chunks(97).enumerate() {
+        for (row, clusters) in batch {
+            model.append(row.wrapped, clusters);
+        }
+        history.append(13, batch.iter().map(|(row, _)| row.clone()).collect());
+        if index % 40 == 39 {
+            history.seal();
+            model.seal();
+        }
+    }
+    history.seal();
+    model.seal();
+    assert!(model.lines.len() > lines.len(), "some seals fell inside a wrapped line");
+    assert_eq!(history.line_count(), model.lines.len() as u64);
+    assert!(history.memory().text_bytes > 4 * CHUNK_TARGET_BYTES, "{:?}", history.memory());
+    assert!(history.memory().style_bytes > 0);
+
+    for cols in [13u16, 5, 40] {
+        let expected = reference(&model.lines, cols);
+        let total = expected.len();
+        assert_eq!(history.row_count(cols), total as u64, "cols {cols}");
+        // Windows in the first chunk, deep in later ones, and at the very end.
+        for first in [0, total / 3, total / 2, total * 9 / 10, total - 50] {
+            let end = (first + 200).min(total);
+            assert_eq!(
+                history.rows(cols, first as u64, 200),
+                expected[first..end],
+                "cols {cols}, rows from {first}"
+            );
+        }
+        assert_eq!(all_rows(&mut history, cols), expected, "cols {cols}");
+    }
+    let widths: Vec<u32> = model.lines.iter().map(Line::cells).collect();
+    assert_eq!(history.line_widths(0, u32::MAX), widths);
+    let middle = widths.len() / 2;
+    assert_eq!(history.line_widths(middle as u64, 100), widths[middle..middle + 100]);
+
+    // Chunks filled by line count: short styled lines, more than two chunks of them.
+    let short: Vec<Line> = (0..CHUNK_MAX_LINES as u64 * 2 + 500)
+        .map(|n| match n % 3 {
+            0 => styled_line(&[("a", RED), ("漢", plain())]),
+            1 => styled_line(&[("e\u{301}", BOLD_ON_BLUE)]),
+            _ => line("😀"),
+        })
+        .collect();
+    let mut history = history_of(&short, 80);
+    assert!(history.memory().text_bytes < CHUNK_TARGET_BYTES * 3 / 2, "filled by lines, not text");
+    for cols in [2u16, 80] {
+        let expected = reference(&short, cols);
+        for first in [CHUNK_MAX_LINES - 2, CHUNK_MAX_LINES * 2 - 2, expected.len() - 10] {
+            let end = (first + 20).min(expected.len());
+            assert_eq!(history.rows(cols, first as u64, 20), expected[first..end], "cols {cols}");
+        }
+        assert_eq!(all_rows(&mut history, cols), expected, "cols {cols}");
+    }
+    let widths: Vec<u32> = short.iter().map(Line::cells).collect();
+    let at = CHUNK_MAX_LINES - 3;
+    assert_eq!(history.line_widths(at as u64, 6), widths[at..at + 6]);
+}
+
+// ---------------------------------------------------------------------------------------
+// Seal
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn seal_closes_an_open_line_and_the_next_append_starts_a_new_line() {
+    let first = styled_line(&[("ab漢字", RED), ("cdefgh", plain())]);
+    let second = line("ijklmnopq e\u{301}");
+    // At 4 columns the first line ends in a full row; the screen marked it as continuing.
+    let head = produce(&[Line { open: true, ..first.clone() }], 4);
+    assert!(head.last().is_some_and(|row| row.wrapped && row.cells() == 4));
+    let tail = produce(std::slice::from_ref(&second), 4);
+    let mut cleared = head.clone();
+    if let Some(last) = cleared.last_mut() {
+        last.wrapped = false;
+    }
+    let widths = [2u16, 3, 4, 5, 9, 80];
+
+    let mut history = BlockHistory::default();
+    history.append(4, head);
+    assert_eq!(history.line_count(), 1);
+    assert!(all_rows(&mut history, 4).last().is_some_and(|row| row.wrapped), "open: continues");
+
+    history.seal();
+    assert_eq!(history.line_count(), 1);
+    assert_eq!(all_rows(&mut history, 4), cleared, "the same rows, the last flag cleared");
+    for cols in widths {
+        let rows = all_rows(&mut history, cols);
+        assert_eq!(rows, reference(std::slice::from_ref(&first), cols), "cols {cols}");
+        assert!(rows.last().is_some_and(|row| !row.wrapped), "a sealed line ends; cols {cols}");
+    }
+
+    history.append(4, tail.clone());
+    assert_eq!(history.line_count(), 2, "the sealed line does not continue into the next rows");
+    assert_eq!(history.line_widths(0, 10), [first.cells(), second.cells()]);
+
+    // The same as a history that was fed those rows with the last flag cleared.
+    let mut unsealed = BlockHistory::default();
+    unsealed.append(4, cleared.into_iter().chain(tail).collect());
+    let lines = [first, second];
+    for cols in widths {
+        let rows = all_rows(&mut history, cols);
+        assert_eq!(rows, reference(&lines, cols), "cols {cols}");
+        assert_eq!(rows, all_rows(&mut unsealed, cols), "cols {cols}");
+        assert_eq!(history.row_count(cols), rows.len() as u64);
+    }
+}
+
+#[test]
+fn sealing_twice_or_sealing_an_empty_history_changes_nothing() {
+    let mut history = BlockHistory::default();
+    history.seal();
+    history.seal();
+    assert_eq!(history.line_count(), 0);
+    assert_eq!(history.row_count(80), 0);
+    assert!(history.rows(80, 0, 10).is_empty());
+    assert_eq!(history.bytes(), 0, "sealing an empty history allocates nothing");
+
+    history.append(4, vec![ascii_row("abcd", true)]);
+    history.seal();
+    let once = (history.line_count(), all_rows(&mut history, 3), history.line_widths(0, 10));
+    history.seal();
+    history.seal();
+    assert_eq!((history.line_count(), all_rows(&mut history, 3), history.line_widths(0, 10)), once);
+    assert_eq!(once.1, [ascii_row("abc", true), ascii_row("d", false)]);
+
+    // After a line that ended by itself a seal adds no empty line.
+    history.append(4, vec![ascii_row("x", false)]);
+    history.seal();
+    assert_eq!(history.line_count(), 2);
+
+    // An open line without content is an empty line once sealed.
+    history.append(4, vec![ascii_row("", true)]);
+    history.seal();
+    assert_eq!(history.line_count(), 3);
+    history.append(4, vec![ascii_row("y", false)]);
+    let texts: Vec<String> = all_rows(&mut history, 80).into_iter().map(|row| row.text).collect();
+    assert_eq!(texts, ["abcd", "x", "", "y"]);
+    assert_eq!(history.rows(80, 2, 1), [Row::default()]);
+}
+
+#[test]
+fn seal_keeps_cached_widths_consistent() {
+    let closed = [line("0123456789"), styled_line(&[("漢字漢字漢", RED), ("abc", plain())])];
+    let open =
+        styled_line(&[("x漢x漢x漢x漢x漢", BOLD_ON_BLUE), ("tail of the open line", plain())]);
+    let mut history = BlockHistory::default();
+    history.append(6, produce(&closed, 6));
+    history.append(6, produce(&[Line { open: true, ..open.clone() }], 6));
+
+    // Four widths: all stay cached. Each has measured the open line and remembers a row
+    // start inside it from a fetch of its last rows.
+    let widths = [3u16, 4, 7, 80];
+    let before = widths.map(|cols| {
+        let count = history.row_count(cols);
+        let rows = all_rows(&mut history, cols);
+        assert_eq!(rows.len() as u64, count);
+        assert_eq!(history.rows(cols, count.saturating_sub(2), 2), rows[rows.len().max(2) - 2..]);
+        rows
+    });
+    let ops_before = history.ops();
+
+    history.seal();
+    let mut lines = closed.to_vec();
+    lines.push(open);
+    for (cols, old) in widths.into_iter().zip(before) {
+        assert_eq!(history.row_count(cols), old.len() as u64, "a seal adds no row; cols {cols}");
+        let rows = all_rows(&mut history, cols);
+        assert_eq!(rows, reference(&lines, cols), "cols {cols}");
+        // Only the flag of the last row differs from before the seal.
+        let mut expected = old;
+        if let Some(last) = expected.last_mut() {
+            assert!(last.wrapped);
+            last.wrapped = false;
+        }
+        assert_eq!(rows, expected, "cols {cols}");
+        for first in 0..rows.len() {
+            let end = (first + 3).min(rows.len());
+            assert_eq!(history.rows(cols, first as u64, 3), rows[first..end], "cols {cols}");
+        }
+    }
+    let ops = history.ops();
+    assert_eq!(ops.index_builds, ops_before.index_builds, "no width was rebuilt");
+    assert_eq!(
+        ops.lines_indexed - ops_before.lines_indexed,
+        widths.len() as u64,
+        "each cached width takes the sealed line into its index once"
+    );
+
+    // Appending after the seal: a new line at every cached width.
+    lines.push(line("after the seal 漢字"));
+    history.append(6, produce(&lines[3..], 6));
+    for cols in widths {
+        let rows = all_rows(&mut history, cols);
+        assert_eq!(rows, reference(&lines, cols), "cols {cols}");
+        assert_eq!(history.row_count(cols), rows.len() as u64);
+    }
+    assert_eq!(history.ops().index_builds, ops_before.index_builds);
+}
+
 // ---------------------------------------------------------------------------------------
 // 4 and 5. Property tests
 // ---------------------------------------------------------------------------------------
@@ -1108,12 +1342,14 @@ fn line_strategy() -> impl Strategy<Value = Line> {
 }
 
 /// A session's worth of input: lines, the width each was produced at (a resize changes it),
-/// whether the last line is still open, and how the rows are cut into appends.
+/// whether the last line is still open, how the rows are cut into appends, and after which
+/// appends the history is sealed (a seal inside a soft-wrapped line splits it).
 #[derive(Debug, Clone)]
 struct Scenario {
     lines: Vec<Line>,
     widths: Vec<u16>,
     batches: Vec<usize>,
+    seals: Vec<bool>,
 }
 
 fn scenario_strategy(max_lines: usize) -> impl Strategy<Value = Scenario> {
@@ -1122,16 +1358,45 @@ fn scenario_strategy(max_lines: usize) -> impl Strategy<Value = Scenario> {
         prop::collection::vec(2u16..=200, 1..4),
         any::<bool>(),
         prop::collection::vec(1usize..9, 1..12),
+        prop::collection::vec(prop::bool::weighted(0.3), 1..8),
     )
-        .prop_map(|(mut lines, widths, open_last, batches)| {
+        .prop_map(|(mut lines, widths, open_last, batches, seals)| {
             if let Some(last) = lines.last_mut() {
                 last.open = open_last;
             }
-            Scenario { lines, widths, batches }
+            Scenario { lines, widths, batches, seals }
         })
 }
 
 impl Scenario {
+    /// Whether the history is sealed after append number `index`.
+    fn seals_after(&self, index: usize) -> bool {
+        self.seals[index % self.seals.len()]
+    }
+
+    /// Appends everything to `history` and seals where the scenario says so. Returns the
+    /// lines the history must hold, and the rows as they were fed, with the soft-wrap flag
+    /// cleared on each row that was the last one when the history was sealed.
+    fn feed(&self, history: &mut BlockHistory) -> (Model, Vec<Row>) {
+        let mut model = Model::default();
+        let mut fed: Vec<Row> = Vec::new();
+        for (index, (cols, batch)) in self.appends().into_iter().enumerate() {
+            for (row, clusters) in &batch {
+                model.append(row.wrapped, clusters);
+                fed.push(row.clone());
+            }
+            history.append(cols, batch.into_iter().map(|(row, _)| row).collect());
+            if self.seals_after(index) {
+                history.seal();
+                model.seal();
+                if let Some(last) = fed.last_mut() {
+                    last.wrapped = false;
+                }
+            }
+        }
+        (model, fed)
+    }
+
     /// The appends, in order.
     fn appends(&self) -> Vec<Append> {
         let mut produced = Vec::new();
@@ -1159,28 +1424,26 @@ impl Scenario {
 proptest! {
     #![proptest_config(ProptestConfig { cases: 48, ..ProptestConfig::default() })]
 
-    /// Required test 4: for arbitrary lines and arbitrary append batching, the rows at every
-    /// width in 2..=200 equal the reference wrapper's, and so does the row count.
+    /// Required test 4: for arbitrary lines, arbitrary append batching, and seals at
+    /// arbitrary points, the rows at every width in 2..=200 equal the reference wrapper's,
+    /// and so does the row count.
     #[test]
     fn every_width_matches_the_reference(scenario in scenario_strategy(10)) {
         let mut history = BlockHistory::default();
-        for (cols, batch) in scenario.appends() {
-            history.append(cols, batch.into_iter().map(|(row, _)| row).collect());
-        }
-        prop_assert_eq!(history.line_count(), scenario.lines.len() as u64);
-        let widths: Vec<u32> = scenario.lines.iter().map(Line::cells).collect();
+        let (model, fed) = scenario.feed(&mut history);
+        prop_assert_eq!(history.line_count(), model.lines.len() as u64);
+        let widths: Vec<u32> = model.lines.iter().map(Line::cells).collect();
         prop_assert_eq!(history.line_widths(0, u32::MAX), widths);
         for cols in 2u16..=200 {
-            let expected = reference(&scenario.lines, cols);
+            let expected = reference(&model.lines, cols);
             prop_assert_eq!(history.row_count(cols), expected.len() as u64, "cols {}", cols);
             let rows = all_rows(&mut history, cols);
             prop_assert_eq!(&rows, &expected, "cols {}", cols);
         }
-        // Rows produced at one width come back identical at that width.
+        // Rows produced at one width come back identical at that width; a seal only clears
+        // the soft-wrap flag of the row that was last.
         if let [cols] = scenario.widths[..] {
-            let produced: Vec<Row> =
-                scenario.appends().into_iter().flat_map(|(_, batch)| batch).map(|(row, _)| row).collect();
-            prop_assert_eq!(all_rows(&mut history, cols), produced);
+            prop_assert_eq!(all_rows(&mut history, cols), fed);
         }
     }
 }
@@ -1201,11 +1464,16 @@ proptest! {
         let mut history = BlockHistory::new(limits);
         let mut model = Model::default();
         let mut previous: Vec<(Vec<Row>, bool)> = widths.iter().map(|_| (Vec::new(), false)).collect();
-        for (cols, batch) in scenario.appends() {
+        for (index, (cols, batch)) in scenario.appends().into_iter().enumerate() {
             for (row, clusters) in &batch {
                 model.append(row.wrapped, clusters);
             }
             history.append(cols, batch.into_iter().map(|(row, _)| row).collect());
+            // A seal closes the open line: its last row keeps its text and stops continuing.
+            if scenario.seals_after(index) {
+                history.seal();
+                model.seal();
+            }
             prop_assert_eq!(history.line_count(), model.lines.len() as u64);
 
             for (&cols, (before, was_open)) in widths.iter().zip(&mut previous) {
@@ -1244,15 +1512,13 @@ proptest! {
     ) {
         let limits = HistoryLimits { max_line_bytes, ..HistoryLimits::default() };
         let mut history = BlockHistory::new(limits);
-        for (produced_at, batch) in scenario.appends() {
-            history.append(produced_at, batch.into_iter().map(|(row, _)| row).collect());
-        }
-        let cut = cut_lines(&scenario.lines, max_line_bytes);
+        let (model, _) = scenario.feed(&mut history);
+        let cut = cut_lines(&model.lines, max_line_bytes);
         prop_assert_eq!(history.line_count(), cut.len() as u64);
         let rows = all_rows(&mut history, cols);
         prop_assert_eq!(&rows, &reference(&cut, cols));
         prop_assert_eq!(history.row_count(cols), rows.len() as u64);
-        prop_assert_eq!(joined(&rows), joined(&reference(&scenario.lines, cols)));
+        prop_assert_eq!(joined(&rows), joined(&reference(&model.lines, cols)));
         let widths: Vec<u32> = cut.iter().map(Line::cells).collect();
         prop_assert_eq!(history.line_widths(0, u32::MAX), widths);
     }

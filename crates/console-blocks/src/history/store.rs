@@ -24,6 +24,12 @@ const MAX_STYLES: usize = (1 << (32 - META_STYLE_SHIFT)) - 2;
 const REPAIR_PIECE: usize = 64 * 1024;
 /// The scratch list of pieces is kept between rows up to this capacity.
 const SCRATCH_KEEP: usize = 1024;
+/// A seal retires the last chunk when it holds at least this much text ...
+const SEAL_RETIRE_BYTES: usize = 4096;
+/// ... or this many lines or runs.
+const SEAL_RETIRE_ENTRIES: usize = 512;
+/// A seal shrinks the style table only while it holds at most this many styles.
+const SEAL_SMALL_STYLES: usize = 256;
 
 /// The styles of a block, interned: a run stores a 30-bit id. Id 0 is the default style.
 #[derive(Debug, Default)]
@@ -68,6 +74,11 @@ impl StyleTable {
         }
     }
 
+    /// Number of styles besides the default one.
+    fn len(&self) -> usize {
+        self.styles.len()
+    }
+
     fn bytes(&self) -> usize {
         self.styles.capacity() * size_of::<Style>()
             + self.ids.capacity() * (size_of::<(Style, u32)>() + 1)
@@ -108,6 +119,14 @@ struct Chunk {
 impl Chunk {
     fn is_full(&self) -> bool {
         self.text.len() >= CHUNK_TARGET_BYTES || self.lines.len() >= CHUNK_MAX_LINES
+    }
+
+    /// Whether shrinking this chunk again and again would cost more than a small constant.
+    /// A seal retires such a chunk instead: it is shrunk once and takes no further line.
+    fn is_worth_retiring(&self) -> bool {
+        self.text.len() >= SEAL_RETIRE_BYTES
+            || self.lines.len() >= SEAL_RETIRE_ENTRIES
+            || self.runs.len() >= SEAL_RETIRE_ENTRIES
     }
 
     fn memory(&self) -> HistoryMemory {
@@ -207,6 +226,8 @@ pub(super) struct Store {
     styles: StyleTable,
     /// Memory of all chunks but the last, which no longer changes.
     sealed: HistoryMemory,
+    /// A seal shrank the last chunk and found it large: the next line starts a new chunk.
+    retire_last: bool,
     scratch: Vec<Piece>,
 }
 
@@ -219,6 +240,7 @@ impl Store {
             closed_lines: 0,
             styles: StyleTable::default(),
             sealed: HistoryMemory::default(),
+            retire_last: false,
             scratch: Vec::new(),
         }
     }
@@ -250,7 +272,7 @@ impl Store {
         memory
     }
 
-    /// Gives back the spare capacity of the buffers that are still growing.
+    /// Gives back the spare capacity of the buffers that are still growing. O(their size).
     pub(super) fn compact(&mut self) {
         if let Some(chunk) = self.chunks.last_mut() {
             chunk.shrink();
@@ -258,6 +280,27 @@ impl Store {
         self.chunks.shrink_to_fit();
         self.styles.shrink();
         self.scratch = Vec::new();
+    }
+
+    /// Closes the open line, if any, as a line that ends here: its last row is not
+    /// soft-wrapped, and the next appended row starts a new line. Then gives back spare
+    /// capacity at amortised constant cost, because a program can make the engine seal
+    /// after every row (a clear in a loop):
+    ///
+    /// - the last chunk is shrunk; if it is large, it is retired, so it is never shrunk or
+    ///   grown again and its size was paid for by the rows appended to it;
+    /// - a small style table is shrunk, a large one is left alone;
+    /// - the scratch list is dropped.
+    pub(super) fn seal(&mut self) {
+        self.close_line(false);
+        self.scratch = Vec::new();
+        if let Some(chunk) = self.chunks.last_mut() {
+            chunk.shrink();
+            self.retire_last = chunk.is_worth_retiring();
+        }
+        if self.styles.len() <= SEAL_SMALL_STYLES {
+            self.styles.shrink();
+        }
     }
 
     /// A view of the open line.
@@ -338,10 +381,15 @@ impl Store {
 
     /// Opens a line at the end of the last chunk, or in a new chunk if that one is full.
     fn begin_line(&mut self) {
-        if self.chunks.last().is_none_or(Chunk::is_full) {
+        if self.retire_last || self.chunks.last().is_none_or(Chunk::is_full) {
+            self.retire_last = false;
             if let Some(chunk) = self.chunks.last_mut() {
                 chunk.shrink();
                 self.sealed.add(chunk.memory());
+            }
+            if self.chunks.is_empty() {
+                // Most blocks fit one chunk: no spare chunk headers for them.
+                self.chunks.reserve_exact(1);
             }
             self.chunks.push(Chunk { first_line: self.closed_lines, ..Chunk::default() });
         }

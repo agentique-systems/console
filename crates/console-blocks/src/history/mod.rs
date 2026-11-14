@@ -31,8 +31,10 @@
 //!
 //! The engine appends rows as the VT screen produced them. Consecutive rows with
 //! `wrapped == true` join with the row after them into one logical line; a line may stay
-//! open at the end of an append and continue in the next one. The width the rows were
-//! produced at is not needed and not stored.
+//! open at the end of an append and continue in the next one. [`RowStore::seal`] closes an
+//! open line where it is: the engine calls it when the block closes or the screen the rows
+//! came from is discarded, and the next append then starts a new line. The width the rows
+//! were produced at is not needed and not stored.
 //!
 //! Rows are expected to follow the contract of [`StyleRun`](console_terminal::StyleRun):
 //! runs cover the text in order, and a run is either a sequence of one-`char` clusters or
@@ -61,13 +63,14 @@
 //! by a final row that was trimmed to nothing comes back without the empty row.
 //!
 //! While a line is open, its last row at a given width can still grow; every other row of
-//! the content is final.
+//! the content is final. Sealing an open line changes one thing: its last row is no longer
+//! `wrapped`, as if the last appended row had not been soft-wrapped.
 //!
 //! # Storage (spec §5.6 "Historical storage")
 //!
 //! Text is kept in append-only chunks: a chunk takes lines until it holds
-//! [`CHUNK_TARGET_BYTES`] of text or [`CHUNK_MAX_LINES`] lines, and a line never spans two
-//! chunks. Beside its text a chunk holds the line index, one `u32` per line (end offset,
+//! [`CHUNK_TARGET_BYTES`] of text or [`CHUNK_MAX_LINES`] lines, or until a
+//! [seal](RowStore::seal) finds it holding 4 KiB, and a line never spans two chunks. Beside its text a chunk holds the line index, one `u32` per line (end offset,
 //! soft-break flag, has-runs flag), and the style runs of the lines that need them, 12 bytes
 //! per run with interned styles and 12 bytes per such line. A line of unstyled one-cell
 //! ASCII stores no run at all: it costs its text plus **4 bytes**. Sealed chunks are shrunk
@@ -93,6 +96,21 @@
 //! A logical line longer than [`HistoryLimits::max_line_bytes`] is cut at a cluster boundary
 //! into several lines; the cut is a soft break (see above). Memory is the text plus a
 //! constant factor of the appended rows; no buffer grows with a single untrusted value.
+//!
+//! # What callers must bound themselves
+//!
+//! - **Chunk size.** A line never spans two chunks, so a chunk can reach
+//!   [`CHUNK_TARGET_BYTES`] plus [`HistoryLimits::max_line_bytes`] (64 KiB + 1 MiB by
+//!   default), not 64 KiB.
+//! - **Bytes per fetch.** A cell can hold a cluster of up to [`MAX_CLUSTER_BYTES`], so one
+//!   returned row can hold `cols` × 4,096 bytes of text. [`RowStore::rows`] limits rows, not
+//!   bytes: a caller that fills a size-limited message caps a fetch by bytes as well.
+//! - **Width changes.** With more than [`HistoryLimits::wrap_cache_widths`] widths in
+//!   rotation, or a new width on every step of a drag-resize, each fetch builds a row index
+//!   first: O(closed lines), about 17 ms for 1,000,000 lines on the development machine.
+//!   The layer that serves clients must debounce width changes.
+//! - **Eviction.** There is no way yet to drop or page out part of a history; a block is
+//!   kept whole or cleared. Partial eviction to disk comes with the store (M2).
 
 mod index;
 mod store;
@@ -279,7 +297,11 @@ impl BlockHistory {
 
     /// Gives back the spare capacity of the buffers that are still growing (spec §5.6:
     /// "Compaction runs off the hot path after a block finishes"). Content and answers do
-    /// not change; appending afterwards still works.
+    /// not change, an open line stays open, and appending afterwards still works.
+    ///
+    /// This is the thorough form, O(size of those buffers), for a caller that knows the
+    /// block is finished. The session engine only knows the trait and uses
+    /// [`RowStore::seal`], which closes the open line and compacts at constant cost.
     pub fn compact(&mut self) {
         self.store.compact();
         for index in &mut self.widths {
@@ -340,6 +362,24 @@ impl RowStore for BlockHistory {
         for row in &rows {
             self.store.append_row(row, &mut self.ops);
         }
+    }
+
+    /// Closes the open line and gives back spare capacity.
+    ///
+    /// The sealed line ends where its content ends: at every width its last row has
+    /// `wrapped == false`, exactly as if the last appended row had not been soft-wrapped,
+    /// and the next append starts a new line. Row counts do not change, and cached widths
+    /// take the line into their index on the next query. Sealing twice, or sealing an empty
+    /// history, changes nothing.
+    ///
+    /// A program can make the engine seal after every row (a clear in a loop), so the call
+    /// is cheap however large the history is: the chunk that is still growing is shrunk to
+    /// fit and, from 4 KiB of text or 512 lines or runs on, takes no further line, so no
+    /// buffer is shrunk and grown again and again. What stays is slack that only
+    /// [`BlockHistory::compact`] removes: at most 16 bytes per 64 lines and cached width,
+    /// about 100 bytes per chunk, and 10 bytes per style of a table of more than 256 styles.
+    fn seal(&mut self) {
+        self.store.seal();
     }
 
     fn clear(&mut self) {

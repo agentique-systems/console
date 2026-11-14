@@ -1,8 +1,8 @@
 //! Block documents and segmentation (spec §5.3–§5.5, §12: `console-blocks`).
 //!
 //! Platform-neutral and free of I/O: no `cfg(target_os)` logic (spec §11.1 rule 4, §12).
-//! Nothing here parses escape sequences, owns a VT screen, reads a clock, or stores content
-//! bytes.
+//! Nothing here parses escape sequences, owns a VT screen, or reads a clock; block content
+//! is stored only by [`history`].
 //!
 //! # What is here
 //!
