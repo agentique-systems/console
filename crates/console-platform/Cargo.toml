@@ -47,12 +47,20 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 [lints]
 workspace = true
 
-# WP M0-02: the process tests read the logon session of helper processes.
-[target.'cfg(windows)'.dev-dependencies]
-windows = { workspace = true, features = ["Win32_System_RemoteDesktop"] }
+# --- WP M0-01 (ipc) -----------------------------------------------------------
+# SHA-256 of the user SID for the pipe name (spec §6.5).
+[target.'cfg(windows)'.dependencies.sha2]
+workspace = true
 
-# WP M0-02: the plain `spawn_detached` needs a launcher whose `main` calls `broker_helper_main`,
-# which a libtest `main` cannot do.
+# Tests read the pipe's type flags back with NtQueryInformationFile (M0-01), and the logon
+# session of helper processes (M0-02).
+[target.'cfg(windows)'.dev-dependencies.windows]
+workspace = true
+features = ["Wdk_Storage_FileSystem", "Win32_System_RemoteDesktop"]
+
+# --- WP M0-02 (dirs, instance, spawn) -----------------------------------------
+# The plain `spawn_detached` needs a launcher whose `main` calls `broker_helper_main`, which a
+# libtest `main` cannot do.
 [[test]]
 name = "spawn_plain"
 harness = false

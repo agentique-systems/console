@@ -7,6 +7,7 @@
 //! * [`ipc`] — the per-user local endpoint: named pipes on Windows, Unix sockets elsewhere.
 //! * [`dirs`] — per-platform config, data, log, and runtime locations (spec §10.1).
 //! * [`instance`] — one daemon per user per release channel (spec §6.7).
+//! * [`procenv`] — the environment sessions are spawned with (spec §6.6).
 //! * [`spawn`] — starting the daemon detached from its launcher (spec §6.7).
 //! * [`fs`] — atomic publish, user-only permissions, transient-error retries (spec §10.1).
 
@@ -14,4 +15,5 @@ pub mod dirs;
 pub mod fs;
 pub mod instance;
 pub mod ipc;
+pub mod procenv;
 pub mod spawn;
