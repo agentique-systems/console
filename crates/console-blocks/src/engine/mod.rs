@@ -31,6 +31,10 @@
 //!   [`session_ended`](SessionEngine::session_ended).
 //! * To hold a memory budget (spec §5.6): [`memory`](SessionEngine::memory) and
 //!   [`evict`](SessionEngine::evict).
+//! * On [`EventKind::VerificationLost`] with a reason that
+//!   [withdraws labels](VerificationLoss::withdraws_labels), publish one document-wide
+//!   change (protocol `DocumentOp.verification_lost`): no block gets an event or a new
+//!   revision for it. With the reason `Revoked` no label changed, so publish no relabel.
 //!
 //! ```
 //! use console_blocks::engine::{EngineConfig, RejectAll, SessionEngine};

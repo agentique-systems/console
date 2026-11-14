@@ -1755,6 +1755,10 @@ fn verification_lost_during_the_alt_screen_withdraws_the_working_directory_label
     assert_eq!(rig.engine.cwd().map(|cwd| (cwd.value, cwd.trust)), Some(("/w", Trust::Unverified)));
     rig.feed("more");
     assert_eq!(rig.take_structural(), []);
+    // Markers that arrive now find the same directory: its label went with the event above
+    // and is not reported a second time.
+    rig.feed([v("E;0"), o("D;0"), "\x1b]7;file://host/w\x1b\\".into()].concat());
+    assert!(!rig.take_structural().contains(&EventKind::CwdChanged));
     rig.feed("\x1b[?1049l");
     assert_eq!(rig.take_structural().last(), Some(&EventKind::CwdChanged));
     assert_eq!(rig.engine.cwd(), None);
