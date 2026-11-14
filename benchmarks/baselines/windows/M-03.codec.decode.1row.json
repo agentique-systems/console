@@ -1,55 +1,56 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "metric": "M-03.codec.decode.1row",
   "unit": "ns/msg",
   "direction": "lower_is_better",
   "gate": "p50",
+  "batch": 64,
   "summary": {
     "count": 2000,
-    "min": 584.375,
-    "p50": 643.75,
-    "p95": 1212.5,
+    "min": 565.625,
+    "p50": 601.5625,
+    "p95": 1107.8125,
     "p99": 1315.625,
-    "max": 4640.625,
-    "mean": 725.4484375
+    "max": 3389.0625,
+    "mean": 664.25234375
   },
   "repeats": [
     {
       "count": 2000,
-      "min": 596.875,
-      "p50": 643.75,
-      "p95": 1225.0,
-      "p99": 1318.75,
-      "max": 6928.125,
-      "mean": 776.8109375
-    },
-    {
-      "count": 2000,
-      "min": 584.375,
-      "p50": 643.75,
-      "p95": 1212.5,
+      "min": 565.625,
+      "p50": 601.5625,
+      "p95": 1107.8125,
       "p99": 1315.625,
-      "max": 4640.625,
-      "mean": 725.4484375
+      "max": 3389.0625,
+      "mean": 664.25234375
     },
     {
       "count": 2000,
-      "min": 615.625,
-      "p50": 650.0,
-      "p95": 1196.875,
-      "p99": 1303.125,
-      "max": 3534.375,
-      "mean": 721.634375
+      "min": 578.125,
+      "p50": 601.5625,
+      "p95": 1132.8125,
+      "p99": 1237.5,
+      "max": 2625.0,
+      "mean": 670.52578125
+    },
+    {
+      "count": 2000,
+      "min": 571.875,
+      "p50": 598.4375,
+      "p95": 1148.4375,
+      "p99": 1229.6875,
+      "max": 3564.0625,
+      "mean": 691.11796875
     }
   ],
   "conditions": {
-    "batch": "32 messages per sample; values are batch means",
+    "batch": "64 message(s) per sample, fixed in code; values are batch means",
     "codec": "console_protocol::FrameCodec (prost), 4-byte length prefix",
     "dataset": "rows-delta-c1.0-v1 seed 0xc0ffee20261114: console.v1.ServerFrame { document_delta { one RowsDelta op: block id 16 B, revision, cursor, 1 row(s) of 80-200 B UTF-8 text with 0-8 style runs } }",
     "excludes": "pipe I/O, system calls, wake-ups, producing or applying the delta",
     "frame_bytes": "224",
     "includes": "codec work only, one thread, hot caches, reused buffers",
-    "machine_shared": "yes - shared with 7 other agent workers and an IDE, the one build slot was held by this run, background CPU load was not controlled",
+    "load": "machine shared with a person and other build workers",
     "operation": "FrameCodec::decode + drop",
     "repeats": "3",
     "samples": "2000",
@@ -58,6 +59,7 @@
     "timer_step_ns": "100",
     "warmup_samples": "200"
   },
+  "machine_conditions": "shared",
   "machine": {
     "os": "Microsoft Windows 10 Home",
     "os_build": "10.0.19045.6466",
@@ -70,12 +72,12 @@
     "profile": "release",
     "opt_level": "3",
     "debug_assertions": false,
-    "git_commit": "6486662fcc2f6980a0129dd700575bc205fca9f5",
+    "git_commit": "3dcf8af59edc9f06894a76f86d5d045f5a721185",
     "git_dirty": false,
     "realtime_av": true,
     "display_hz": 165,
-    "process_priority": "BelowNormal",
-    "cpu_load_percent": 43,
-    "codegen_units": "23"
+    "process_priority": "Normal",
+    "cpu_load_percent": 62,
+    "codegen_units": "32"
   }
 }

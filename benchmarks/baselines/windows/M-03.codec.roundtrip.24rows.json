@@ -1,45 +1,46 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "metric": "M-03.codec.roundtrip.24rows",
   "unit": "ns/msg",
   "direction": "lower_is_better",
   "gate": "p95",
+  "batch": 1,
   "summary": {
     "count": 100000,
-    "min": 17700.0,
-    "p50": 19800.0,
-    "p95": 36000.0,
-    "p99": 43700.0,
-    "max": 5301900.0,
-    "mean": 23139.249
+    "min": 17800.0,
+    "p50": 19700.0,
+    "p95": 37800.0,
+    "p99": 51900.0,
+    "max": 2908900.0,
+    "mean": 25376.111
   },
   "repeats": [
     {
       "count": 100000,
-      "min": 17800.0,
-      "p50": 19900.0,
-      "p95": 37500.0,
-      "p99": 47300.0,
-      "max": 814500.0,
-      "mean": 23826.593
+      "min": 17400.0,
+      "p50": 19500.0,
+      "p95": 36100.0,
+      "p99": 47800.0,
+      "max": 1189800.0,
+      "mean": 23292.691
     },
     {
       "count": 100000,
-      "min": 17700.0,
+      "min": 17500.0,
       "p50": 19800.0,
-      "p95": 36000.0,
-      "p99": 43700.0,
-      "max": 5301900.0,
-      "mean": 23139.249
+      "p95": 38800.0,
+      "p99": 63800.0,
+      "max": 1044600.0,
+      "mean": 26496.46
     },
     {
       "count": 100000,
-      "min": 17700.0,
+      "min": 17800.0,
       "p50": 19700.0,
-      "p95": 35400.0,
-      "p99": 40700.0,
-      "max": 1246600.0,
-      "mean": 22583.931
+      "p95": 37800.0,
+      "p99": 51900.0,
+      "max": 2908900.0,
+      "mean": 25376.111
     }
   ],
   "conditions": {
@@ -50,7 +51,7 @@
     "excludes": "pipe I/O, system calls, wake-ups, producing or applying the delta",
     "frame_bytes": "5164",
     "includes": "codec work only, one thread, hot caches, reused buffers",
-    "machine_shared": "yes - shared with 7 other agent workers and an IDE, the one build slot was held by this run, background CPU load was not controlled",
+    "load": "machine shared with a person and other build workers",
     "operation": "FrameCodec::encode + FrameCodec::decode + drop",
     "repeats": "3",
     "samples": "100000",
@@ -59,6 +60,7 @@
     "timer_step_ns": "100",
     "warmup_iterations": "10000"
   },
+  "machine_conditions": "shared",
   "machine": {
     "os": "Microsoft Windows 10 Home",
     "os_build": "10.0.19045.6466",
@@ -71,12 +73,12 @@
     "profile": "release",
     "opt_level": "3",
     "debug_assertions": false,
-    "git_commit": "6486662fcc2f6980a0129dd700575bc205fca9f5",
+    "git_commit": "3dcf8af59edc9f06894a76f86d5d045f5a721185",
     "git_dirty": false,
     "realtime_av": true,
     "display_hz": 165,
-    "process_priority": "BelowNormal",
-    "cpu_load_percent": 43,
-    "codegen_units": "23"
+    "process_priority": "Normal",
+    "cpu_load_percent": 62,
+    "codegen_units": "32"
   }
 }

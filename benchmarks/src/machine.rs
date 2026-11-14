@@ -11,6 +11,11 @@
 //! Collection is best effort: a fact that cannot be determined is recorded as `"unknown"`,
 //! `0`, or `null`, and never fails or blocks a benchmark run (every external command has a
 //! timeout).
+//!
+//! **No windows.** Every external command is built by `ChildSpec`, which on Windows sets
+//! `CREATE_NO_WINDOW`: a benchmark started from a process without a console (an IDE, a
+//! scheduled task) must not flash a console window on the desktop of the person using the
+//! machine.
 
 use std::io::Read;
 use std::path::Path;
@@ -61,7 +66,10 @@ pub struct MachineInfo {
     pub debug_assertions: bool,
     /// Commit of the source tree at run time (`git rev-parse HEAD`).
     pub git_commit: String,
-    /// Whether the working tree had uncommitted changes; `null` when unknown.
+    /// Whether the working tree had uncommitted changes (modified, staged, or untracked
+    /// files) outside `benchmarks/baselines/`; `null` when unknown. Stored baselines are
+    /// data that no build reads, so refreshing them does not make the measured code differ
+    /// from `git_commit`. A result with `true` or `null` here cannot become a baseline.
     pub git_dirty: Option<bool>,
     /// Whether real-time antivirus scanning was on. Windows: Microsoft Defender real-time
     /// protection (spec §10.1 requires gates to run with it enabled). `null` when unknown
@@ -132,17 +140,106 @@ impl MachineInfo {
     }
 }
 
+/// Win32 `CREATE_NO_WINDOW`: a console child process gets no console window.
+#[cfg(any(windows, test))]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// One external query, described before it becomes a process. The only place in this module
+/// that builds a [`Command`], so that no child can be started without the window rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChildSpec {
+    program: String,
+    args: Vec<String>,
+    /// Win32 process creation flags. Always contains `CREATE_NO_WINDOW` on Windows; `0` and
+    /// unused elsewhere.
+    creation_flags: u32,
+}
+
+impl ChildSpec {
+    fn new(program: &str, args: &[&str]) -> ChildSpec {
+        #[cfg(windows)]
+        let creation_flags = CREATE_NO_WINDOW;
+        #[cfg(not(windows))]
+        let creation_flags = 0;
+        ChildSpec {
+            program: program.to_owned(),
+            args: args.iter().map(|a| (*a).to_owned()).collect(),
+            creation_flags,
+        }
+    }
+
+    /// The command for this query: no stdin, stdout captured, stderr discarded, and on
+    /// Windows the creation flags of the spec.
+    fn command(&self) -> Command {
+        let mut command = Command::new(&self.program);
+        command.args(&self.args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(self.creation_flags);
+        }
+        command
+    }
+}
+
+/// Whether a text fact is missing: empty, or the [`UNKNOWN`] placeholder.
+fn is_unknown(fact: &str) -> bool {
+    let fact = fact.trim();
+    fact.is_empty() || fact == UNKNOWN
+}
+
+impl MachineInfo {
+    /// The first of the facts that identify a machine — `cpu_model`, `logical_cores`, `os`,
+    /// `os_build` — that could not be determined, or `None` when all four are known.
+    ///
+    /// A result with an unknown identity can be neither compared nor stored as a baseline:
+    /// two placeholders are equal as strings, but say nothing about the machines behind
+    /// them (spec §2.4: baselines are per platform, on fixed reference hardware).
+    #[must_use]
+    pub fn unknown_identity_fact(&self) -> Option<&'static str> {
+        if is_unknown(&self.cpu_model) {
+            Some("cpu_model")
+        } else if self.logical_cores == 0 {
+            Some("logical_cores")
+        } else if is_unknown(&self.os) {
+            Some("os")
+        } else if is_unknown(&self.os_build) {
+            Some("os_build")
+        } else {
+            None
+        }
+    }
+
+    /// `os_build` split into the build that identifies the OS release and the update
+    /// revision, when the string has one.
+    ///
+    /// Windows reports `10.0.<build>.<revision>`: the revision changes with every monthly
+    /// update, the build only with a feature release, so `10.0.19045.6466` is
+    /// `("10.0.19045", Some("6466"))`. Every other form (a Linux kernel release, a macOS
+    /// version with its build) is one build without a revision. The gate compares the build
+    /// strictly and reports a different revision as a note.
+    #[must_use]
+    pub fn os_build_parts(&self) -> (&str, Option<&str>) {
+        let build = self.os_build.trim();
+        let numeric = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+        match build.rsplit_once('.') {
+            Some((release, revision))
+                if release.split('.').count() == 3
+                    && release.split('.').all(numeric)
+                    && numeric(revision) =>
+            {
+                (release, Some(revision))
+            }
+            _ => (build, None),
+        }
+    }
+}
+
 /// Runs `program` with `args` and returns its stdout when it exits successfully within
 /// [`COMMAND_TIMEOUT`]. The child is killed on timeout, so a hanging tool cannot hang a
-/// benchmark run.
+/// benchmark run. On Windows the child has no console window (see `ChildSpec`).
 fn run_command(program: &str, args: &[&str]) -> Option<String> {
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+    let mut child = ChildSpec::new(program, args).command().spawn().ok()?;
     let mut stdout = child.stdout.take()?;
     // Read on a helper thread so a child that fills the pipe cannot deadlock the wait below.
     let (tx, rx) = mpsc::channel();
@@ -175,14 +272,20 @@ fn run_command(program: &str, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// `(HEAD commit, working tree dirty)` of the repository containing `dir`.
+/// `(HEAD commit, working tree dirty)` of the repository containing `dir`, the directory of
+/// this package. Changes below `<dir>/baselines/` do not count as dirty (see
+/// [`MachineInfo::git_dirty`]).
 fn git_state(dir: &Path) -> (Option<String>, Option<bool>) {
     let dir = dir.to_string_lossy();
     let commit = run_command("git", &["-C", &dir, "rev-parse", "HEAD"])
         .map(|out| out.trim().to_owned())
         .filter(|s| !s.is_empty());
-    let dirty = run_command("git", &["-C", &dir, "status", "--porcelain"])
-        .map(|out| !out.trim().is_empty());
+    // `:/` is the whole repository; the exclusion is relative to `dir`.
+    let dirty = run_command(
+        "git",
+        &["-C", &dir, "status", "--porcelain", "--", ":/", ":(exclude)baselines"],
+    )
+    .map(|out| !out.trim().is_empty());
     (commit, dirty)
 }
 
@@ -446,6 +549,151 @@ mod tests {
             "realtime_av = {:?}, display_hz = {:?}, cpu_load_percent = {:?}",
             info.realtime_av, info.display_hz, info.cpu_load_percent
         );
+    }
+
+    /// WP M0-12 required test 4: no child of the collector may open a window. The flag is
+    /// checked on the builder; the next test checks its effect on a real child.
+    #[test]
+    fn every_child_process_is_built_without_a_window() {
+        let spec = ChildSpec::new("git", &["status"]);
+        assert_eq!(spec.program, "git");
+        assert_eq!(spec.args, ["status"]);
+        if cfg!(windows) {
+            assert_eq!(spec.creation_flags & CREATE_NO_WINDOW, CREATE_NO_WINDOW);
+            assert_eq!(CREATE_NO_WINDOW, 0x0800_0000);
+        } else {
+            assert_eq!(spec.creation_flags, 0);
+        }
+        // The command carries the program and the arguments of the spec.
+        let command = spec.command();
+        assert_eq!(command.get_program(), "git");
+        assert_eq!(command.get_args().collect::<Vec<_>>(), ["status"]);
+
+        // Nothing else in this module may build a process: every query goes through
+        // `ChildSpec::command`, which applies the flags.
+        let source = include_str!("machine.rs");
+        let product = source.split("#[cfg(test)]\nmod tests").next().unwrap_or_default();
+        assert_eq!(product.matches("Command::new(").count(), 1, "a second process builder exists");
+        assert_eq!(product.matches(".spawn()").count(), 1, "a second spawn site exists");
+        assert!(product.contains("ChildSpec::new(program, args).command().spawn()"));
+        assert!(product.contains("command.creation_flags(self.creation_flags);"));
+    }
+
+    /// The effect of the flag, asked from inside a real child: it has no console window, or
+    /// at most an invisible one. Nothing is opened to test this: without the flag the child
+    /// would share this test's console, not create one.
+    #[cfg(windows)]
+    #[test]
+    fn a_child_process_has_no_visible_console_window() {
+        // No double quotes in the script, so command-line quoting cannot change it.
+        let script = "$q = [char]34; \
+            $sig = '[DllImport(' + $q + 'kernel32.dll' + $q + ')] \
+            public static extern System.IntPtr GetConsoleWindow(); \
+            [DllImport(' + $q + 'user32.dll' + $q + ')] \
+            public static extern bool IsWindowVisible(System.IntPtr h);'; \
+            $t = Add-Type -MemberDefinition $sig -Name ConsoleWindow -Namespace ConsoleBench \
+            -PassThru; \
+            $h = $t::GetConsoleWindow(); \
+            'hwnd=' + $h.ToInt64(); \
+            'visible=' + $t::IsWindowVisible($h)";
+        let out = run_command(
+            "powershell.exe",
+            &["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
+        );
+        let Some(out) = out else {
+            // Add-Type needs the C# compiler, which a locked-down machine may forbid.
+            eprintln!("SKIPPED: Windows PowerShell could not run the console-window probe");
+            return;
+        };
+        let value = |key: &str| {
+            out.lines()
+                .filter_map(|line| line.trim().split_once('='))
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v.trim().to_owned())
+        };
+        let (Some(hwnd), Some(visible)) = (value("hwnd"), value("visible")) else {
+            panic!("the probe printed no answer: {out:?}");
+        };
+        println!("console window of a child: hwnd={hwnd} visible={visible}");
+        assert!(
+            hwnd == "0" || visible.eq_ignore_ascii_case("false"),
+            "the child has a visible console window: hwnd={hwnd} visible={visible}"
+        );
+    }
+
+    /// Refreshing baselines must not make the tree look dirty; any other change must.
+    #[test]
+    fn the_dirty_check_ignores_the_baseline_directory_only() {
+        let root = tempfile::tempdir().unwrap();
+        let package = root.path().join("benchmarks");
+        std::fs::create_dir_all(package.join("baselines").join("windows")).unwrap();
+        let root_text = root.path().to_string_lossy();
+        assert!(
+            run_command("git", &["-C", &root_text, "init", "--quiet"]).is_some(),
+            "git init failed in {root_text}"
+        );
+        // Nothing but the baseline directory: clean. There is no commit yet.
+        std::fs::write(package.join("baselines").join("windows").join("m.json"), "{}").unwrap();
+        assert_eq!(git_state(&package), (None, Some(false)));
+        // A change in the package, or anywhere else in the repository: dirty.
+        std::fs::write(package.join("lib.rs"), "// change").unwrap();
+        assert_eq!(git_state(&package).1, Some(true));
+        std::fs::remove_file(package.join("lib.rs")).unwrap();
+        assert_eq!(git_state(&package).1, Some(false));
+        std::fs::write(root.path().join("elsewhere.rs"), "// change").unwrap();
+        assert_eq!(git_state(&package).1, Some(true));
+    }
+
+    /// A change applied to a machine record in a table-driven test.
+    type Change = fn(&mut MachineInfo);
+
+    fn known() -> MachineInfo {
+        crate::result::testing::machine()
+    }
+
+    #[test]
+    fn an_identity_is_unknown_when_any_identifying_fact_is_missing() {
+        assert_eq!(known().unknown_identity_fact(), None);
+        let cases: [(&str, Change); 7] = [
+            ("cpu_model", |m| m.cpu_model = UNKNOWN.into()),
+            ("cpu_model", |m| m.cpu_model = "  ".into()),
+            ("logical_cores", |m| m.logical_cores = 0),
+            ("os", |m| m.os = String::new()),
+            ("os", |m| m.os = UNKNOWN.into()),
+            ("os_build", |m| m.os_build = UNKNOWN.into()),
+            ("os_build", |m| m.os_build = String::new()),
+        ];
+        for (fact, change) in cases {
+            let mut m = known();
+            change(&mut m);
+            assert_eq!(m.unknown_identity_fact(), Some(fact));
+        }
+        // Facts that do not identify the machine may be unknown.
+        let mut m = known();
+        m.ram_bytes = 0;
+        m.realtime_av = None;
+        m.display_hz = None;
+        assert_eq!(m.unknown_identity_fact(), None);
+    }
+
+    #[test]
+    fn only_the_windows_form_of_an_os_build_has_an_update_revision() {
+        let parts = |os_build: &str| {
+            let mut m = known();
+            m.os_build = os_build.into();
+            let (build, revision) = m.os_build_parts();
+            (build.to_owned(), revision.map(str::to_owned))
+        };
+        assert_eq!(parts("10.0.19045.6466"), ("10.0.19045".into(), Some("6466".into())));
+        assert_eq!(parts(" 10.0.26100.1 "), ("10.0.26100".into(), Some("1".into())));
+        // Without a revision (the registry value was missing): the build alone.
+        assert_eq!(parts("10.0.19045"), ("10.0.19045".into(), None));
+        // Linux kernel releases and macOS versions are compared whole.
+        for whole in ["6.8.0-45-generic", "6.8.0.45-generic", "15.1 (24B83)", "1.2.3", "a.b.c.d"] {
+            assert_eq!(parts(whole), (whole.into(), None), "{whole}");
+        }
+        assert_eq!(parts("10.0.19045."), ("10.0.19045.".into(), None));
+        assert_eq!(parts("1.2.3.4.5"), ("1.2.3.4.5".into(), None));
     }
 
     #[test]

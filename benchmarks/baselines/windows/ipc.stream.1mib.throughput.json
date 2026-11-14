@@ -1,0 +1,85 @@
+{
+  "schema_version": 2,
+  "metric": "ipc.stream.1mib.throughput",
+  "unit": "MB/s",
+  "direction": "higher_is_better",
+  "gate": "p50",
+  "batch": 1,
+  "summary": {
+    "count": 256,
+    "min": 101.03370526680926,
+    "p50": 235.6340591923414,
+    "p95": 268.7206560738083,
+    "p99": 271.6938304873941,
+    "max": 275.95547016869756,
+    "mean": 225.4354532909775
+  },
+  "repeats": [
+    {
+      "count": 256,
+      "min": 120.52552932251317,
+      "p50": 252.21244046759995,
+      "p95": 271.56013674505334,
+      "p99": 276.47936717205005,
+      "max": 279.8814862267777,
+      "mean": 244.31563721641876
+    },
+    {
+      "count": 256,
+      "min": 82.89113575816027,
+      "p50": 206.37052490700466,
+      "p95": 259.1246756456197,
+      "p99": 264.778162167622,
+      "max": 269.7507138998225,
+      "mean": 200.7718923328737
+    },
+    {
+      "count": 256,
+      "min": 101.03370526680926,
+      "p50": 235.6340591923414,
+      "p95": 268.7206560738083,
+      "p99": 271.6938304873941,
+      "max": 275.95547016869756,
+      "mean": 225.4354532909775
+    }
+  ],
+  "conditions": {
+    "batch": "1 frame(s) per sample, fixed in code; MB = 10^6 bytes of frames",
+    "client": "blocking (overlapped I/O on Windows)",
+    "dataset": "rows-delta-c1.0-v1 seed 0xc0ffee20261114: one DocumentDelta frame of 24-row RowsDelta ops, the largest payload of whole rows not above 1048576 B, sent 256 times",
+    "excludes": "PTY, VT parsing, producing the deltas (one prepared frame is renumbered and re-encoded), applying them, rendering, a second process",
+    "frame_bytes": "1048548",
+    "frames": "256",
+    "includes": "server: encode + write of every frame; client: read + decode + drop of every frame, and the order check; the first interval also holds the request",
+    "load": "machine shared with a person and other build workers",
+    "max_payload_bytes": "1048576",
+    "operation": "DocumentSubscribeRequest -> a stream of DocumentDelta frames, server to client",
+    "repeats": "3",
+    "samples": "256",
+    "selection": "summary = the repeat with the median P50 (upper median if even)",
+    "timer": "std::time::Instant",
+    "topology": "one process: client on the calling thread, stand-in daemon on a Tokio multi-thread runtime with 2 workers",
+    "transport": "console_platform::ipc (named pipe on Windows, Unix domain socket elsewhere), FrameCodec (prost), 4-byte length prefix"
+  },
+  "machine_conditions": "shared",
+  "machine": {
+    "os": "Microsoft Windows 10 Home",
+    "os_build": "10.0.19045.6466",
+    "arch": "x86_64",
+    "cpu_model": "AMD Ryzen 5 5600X 6-Core Processor",
+    "logical_cores": 12,
+    "ram_bytes": 17093017600,
+    "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
+    "target": "x86_64-pc-windows-msvc",
+    "profile": "release",
+    "opt_level": "3",
+    "debug_assertions": false,
+    "git_commit": "3dcf8af59edc9f06894a76f86d5d045f5a721185",
+    "git_dirty": false,
+    "realtime_av": true,
+    "display_hz": 165,
+    "process_priority": "Normal",
+    "cpu_load_percent": 21,
+    "codegen_units": "32"
+  }
+}

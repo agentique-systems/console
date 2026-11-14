@@ -1050,6 +1050,7 @@ name = "console-benchmarks"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "console-platform",
  "console-protocol",
  "criterion 0.7.0",
  "proptest",
@@ -1058,6 +1059,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
@@ -1107,7 +1109,9 @@ name = "console-platform"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "console-domain",
  "console-protocol",
+ "libc",
  "proptest",
  "prost",
  "rustix",
@@ -1136,7 +1140,10 @@ dependencies = [
 name = "console-pty"
 version = "0.1.0"
 dependencies = [
+ "console-domain",
+ "libc",
  "proptest",
+ "rustix",
  "sha2 0.11.1",
  "tempfile",
  "thiserror 2.0.21",
@@ -1210,10 +1217,12 @@ dependencies = [
 name = "console-wsl"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "console-domain",
  "proptest",
+ "sha2 0.11.1",
+ "tempfile",
  "thiserror 2.0.21",
- "tracing",
 ]
 
 [[package]]
