@@ -12,7 +12,8 @@ use console_protocol::pb;
 
 use super::types::{
     BlockView, ColorData, CursorData, CursorShapeData, MAX_ALT_SCREEN_ROWS, MAX_COMMAND_BYTES,
-    MAX_KIND_ID_BYTES, MAX_PATH_BYTES, MAX_ROW_BYTES, RowData, RunData, Truncated, ViewError,
+    MAX_KIND_ID_BYTES, MAX_PATH_BYTES, MAX_ROW_BYTES, RowData, RunData, Truncated,
+    VerificationLostReason, ViewError,
 };
 
 /// Reads a document id.
@@ -52,7 +53,8 @@ fn clip(text: &str, max: usize) -> (&str, bool) {
 ///
 /// Everything else degrades the one block (spec §8.2), not the message:
 /// - an unknown kind is kept (`kind == None`);
-/// - an unknown trust value is `Unverified`;
+/// - an unknown trust value is `Unverified` (and the view stores no `Verified` at all once
+///   the session lost its verified channel: the caller clamps it);
 /// - a lifecycle this build does not know, or command metadata that contradicts itself,
 ///   marks the block `unreadable`: it is shown as an Error block, with lifecycle
 ///   `Interrupted` and without the contradictory exit status;
@@ -166,6 +168,18 @@ pub(super) fn row(row: &pb::Row) -> Result<RowData, ViewError> {
 /// Reads rows, refusing them all when one is too large.
 pub(super) fn rows(rows: &[pb::Row]) -> Result<Vec<RowData>, ViewError> {
     rows.iter().map(row).collect()
+}
+
+/// Reads why verification was lost (contract C-1.3). A value this build does not know is
+/// `Unspecified`: the labels are withdrawn all the same, only the explanation is missing.
+pub(super) fn lost_reason(reason: i32) -> VerificationLostReason {
+    match pb::VerificationLostReason::try_from(reason) {
+        Ok(pb::VerificationLostReason::ConflictingHello) => {
+            VerificationLostReason::ConflictingHello
+        }
+        Ok(pb::VerificationLostReason::InvalidHello) => VerificationLostReason::InvalidHello,
+        Ok(pb::VerificationLostReason::Unspecified) | Err(_) => VerificationLostReason::Unspecified,
+    }
 }
 
 /// Reads a cursor.

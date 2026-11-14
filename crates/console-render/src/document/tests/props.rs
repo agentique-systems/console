@@ -1,6 +1,8 @@
 //! Property tests (brief tests 4 and 5): reconnect delta correctness (spec §14.1) and
 //! robustness against malformed and hostile messages.
 
+use std::collections::HashMap;
+
 use console_domain::BlockKind;
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
@@ -13,31 +15,65 @@ use super::*;
 /// One change to the daemon's document.
 #[derive(Debug, Clone)]
 enum Act {
-    Open { at: usize, rows: usize, kind: u8, is_active: bool, verified: bool },
-    Write { block: usize, rewrite: usize, grow: i8, announce: u8, cursor: bool },
-    Reflow { block: usize, rows: usize },
-    Finish { block: usize },
-    Remove { block: usize },
-    ScrollToTop { block: usize },
-    AltScreen { rows: u32, first: u32, changed: u32 },
+    Open {
+        at: usize,
+        rows: usize,
+        kind: u8,
+        is_active: bool,
+        verified: bool,
+    },
+    Write {
+        block: usize,
+        rewrite: usize,
+        grow: i8,
+        announce: u8,
+        cursor: bool,
+    },
+    Reflow {
+        block: usize,
+        rows: usize,
+    },
+    Finish {
+        block: usize,
+    },
+    Remove {
+        block: usize,
+    },
+    ScrollToTop {
+        block: usize,
+    },
+    AltScreen {
+        rows: u32,
+        first: u32,
+        changed: u32,
+    },
     UnknownOp,
+    /// The session loses its verified channel (contract C-1.3); the reason may be one this
+    /// build does not know.
+    LoseVerification {
+        reason: i32,
+    },
 }
 
 fn act() -> impl Strategy<Value = Act> {
+    // The loss is rare, as it is in a session, so that documents with verified blocks and
+    // documents that lost verification both get their share of the sessions (the generator
+    // test below counts them).
     prop_oneof![
-        4 => (0usize..8, 0usize..7, 0u8..4, proptest::bool::weighted(0.7), any::<bool>()).prop_map(
+        12 => (0usize..8, 0usize..7, 0u8..4, proptest::bool::weighted(0.7), any::<bool>()).prop_map(
             |(at, rows, kind, is_active, verified)| Act::Open { at, rows, kind, is_active, verified }
         ),
-        6 => (0usize..8, 0usize..3, -3i8..6, 0u8..3, any::<bool>()).prop_map(
+        18 => (0usize..8, 0usize..3, -3i8..6, 0u8..3, any::<bool>()).prop_map(
             |(block, rewrite, grow, announce, cursor)| Act::Write { block, rewrite, grow, announce, cursor }
         ),
-        1 => (0usize..8, 0usize..9).prop_map(|(block, rows)| Act::Reflow { block, rows }),
-        1 => (0usize..8).prop_map(|block| Act::Finish { block }),
-        1 => (0usize..8).prop_map(|block| Act::Remove { block }),
-        1 => (0usize..8).prop_map(|block| Act::ScrollToTop { block }),
-        1 => (0u32..4, 0u32..4, 0u32..4)
+        3 => (0usize..8, 0usize..9).prop_map(|(block, rows)| Act::Reflow { block, rows }),
+        3 => (0usize..8).prop_map(|block| Act::Finish { block }),
+        3 => (0usize..8).prop_map(|block| Act::Remove { block }),
+        3 => (0usize..8).prop_map(|block| Act::ScrollToTop { block }),
+        3 => (0u32..4, 0u32..4, 0u32..4)
             .prop_map(|(rows, first, changed)| Act::AltScreen { rows, first, changed }),
-        1 => Just(Act::UnknownOp),
+        3 => Just(Act::UnknownOp),
+        2 => (0i32..5).prop_map(|reason| Act::LoseVerification { reason }),
     ]
 }
 
@@ -57,6 +93,7 @@ fn perform(daemon: &mut Daemon, act: &Act) {
         Act::ScrollToTop { block } => daemon.scroll_to_top(block),
         Act::AltScreen { rows, first, changed } => daemon.alt_screen(rows, first, changed),
         Act::UnknownOp => daemon.unknown_op(),
+        Act::LoseVerification { reason } => daemon.lose_verification(reason),
     }
 }
 
@@ -125,6 +162,10 @@ struct Session {
     shown: Vec<BlockId>,
     /// The last frame had every row it showed in memory.
     complete: bool,
+    /// Deltas carrying `verification_lost` that the view applied.
+    losses: u32,
+    /// Labels those deltas withdrew from blocks the view held.
+    withdrawn: u32,
 }
 
 impl Session {
@@ -136,11 +177,20 @@ impl Session {
             self.sent += 1;
             let delta = self.daemon.delta(self.sent);
             let before = self.view.last_seq();
+            let verified = verified_blocks(&self.view);
             let outcome =
                 self.view.apply_delta(&delta).expect("a correct daemon's delta is accepted");
             match outcome {
                 DeltaOutcome::Applied => {
-                    assert_eq!((before + 1, self.view.last_seq()), (delta.seq, delta.seq))
+                    assert_eq!((before + 1, self.view.last_seq()), (delta.seq, delta.seq));
+                    if carries_loss(&delta) {
+                        // In place: every label is gone with this delta, and no snapshot
+                        // is needed for it.
+                        assert_eq!(verified_blocks(&self.view), 0);
+                        assert!(self.view.verification_lost().is_some());
+                        self.losses += 1;
+                        self.withdrawn += verified as u32;
+                    }
                 }
                 DeltaOutcome::Duplicate => assert!(delta.seq <= before),
                 DeltaOutcome::Gap { expected, got } => {
@@ -268,7 +318,21 @@ impl Session {
         }
         self.view.validate().unwrap();
         assert_heights_fresh(&self.view);
+        // The view learns of a loss from the daemon only, and a correct daemon reports no
+        // block as verified afterwards: nothing is ever clamped.
+        assert!(self.daemon.lost || self.view.verification_lost().is_none());
+        assert_eq!(self.view.stats().trust_clamped, 0);
     }
+}
+
+/// True when `delta` carries a `verification_lost` op.
+fn carries_loss(delta: &pb::DocumentDelta) -> bool {
+    delta.ops.iter().any(|op| matches!(op.op, Some(Wire::VerificationLost(_))))
+}
+
+/// Number of blocks the view shows as verified.
+fn verified_blocks(view: &DocumentView) -> usize {
+    labels(view).iter().filter(|(_, trust)| *trust == Trust::Verified).count()
 }
 
 /// What a run went through. The property tests return it so that a fixed sample can show
@@ -286,6 +350,16 @@ struct Reached {
     measured_blocks: u64,
     over_budget_frames: u64,
     resized: u64,
+    /// Deltas carrying `verification_lost` that were applied.
+    losses: u64,
+    /// Labels those deltas withdrew from blocks the view held.
+    withdrawn: u64,
+    /// `Verified` labels stored as `Unverified` afterwards.
+    clamped: u64,
+    /// Times a snapshot after a reset ended the sticky state.
+    restored: u64,
+    /// Blocks seen as verified: at the end of a session, or summed over a run's messages.
+    verified: u64,
 }
 
 /// Plays `steps`, lets everything arrive, and checks that the view shows the daemon's
@@ -311,6 +385,8 @@ fn converge(
         resized: false,
         shown: Vec::new(),
         complete: false,
+        losses: 0,
+        withdrawn: 0,
     };
     for step in steps {
         session.run(step);
@@ -382,6 +458,11 @@ fn converge(
         measured_blocks,
         over_budget_frames: stats.frames_over_budget,
         resized: u64::from(session.resized),
+        losses: u64::from(session.losses),
+        withdrawn: u64::from(session.withdrawn),
+        clamped: stats.trust_clamped,
+        restored: 0,
+        verified: verified_blocks(&session.view) as u64,
     })
 }
 
@@ -402,6 +483,7 @@ proptest! {
     ) {
         let reached = converge(&steps, per_page, small_cache, end_with_reconnect)?;
         prop_assert_eq!(reached.refused_messages, 0, "a correct daemon is never refused");
+        prop_assert_eq!(reached.clamped, 0, "a correct daemon's labels are never clamped");
     }
 }
 
@@ -432,6 +514,9 @@ fn the_session_generator_reaches_every_recovery_path() {
         sessions.measured_blocks += u64::from(reached.measured_blocks > 0);
         sessions.over_budget_frames += u64::from(reached.over_budget_frames > 0);
         sessions.resized += reached.resized;
+        sessions.losses += u64::from(reached.losses > 0);
+        sessions.withdrawn += u64::from(reached.withdrawn > 0);
+        sessions.verified += u64::from(reached.verified > 0);
     }
     eprintln!("sessions (of 200) that reached each path: {sessions:?}");
     assert!(sessions.snapshots >= 20, "{sessions:?}");
@@ -444,6 +529,11 @@ fn the_session_generator_reaches_every_recovery_path() {
     assert!(sessions.measured_blocks >= 20, "{sessions:?}");
     assert!(sessions.over_budget_frames >= 20, "{sessions:?}");
     assert!(sessions.resized >= 20, "{sessions:?}");
+    // Verification is lost in place, with labels to withdraw, in some sessions; others end
+    // with verified blocks.
+    assert!(sessions.losses >= 20, "{sessions:?}");
+    assert!(sessions.withdrawn >= 10, "{sessions:?}");
+    assert!(sessions.verified >= 20, "{sessions:?}");
 }
 
 // ---- hostile messages (test 5) ----------------------------------------------------------
@@ -551,7 +641,12 @@ fn hostile_info() -> BoxedStrategy<pb::BlockInfo> {
                 hostile_id(),
                 prop_oneof![5 => Just(Vec::new()), 1 => hostile_id()],
                 kind,
-                any::<i32>(),
+                // Mostly a claim to be verified: the label a hostile daemon wants on screen.
+                prop_oneof![
+                    4 => Just(pb::Trust::Verified as i32),
+                    2 => Just(pb::Trust::Unverified as i32),
+                    1 => any::<i32>(),
+                ],
             ),
             (lifecycle, 0u64..5, hostile_count(), hostile_count(), command, hostile_cursor()),
         )
@@ -607,17 +702,22 @@ fn hostile_alt_screen() -> BoxedStrategy<pb::AltScreenDelta> {
 
 fn hostile_op() -> BoxedStrategy<pb::DocumentOp> {
     let strategy = {
+        // `verification_lost` at any place in a delta, rarely enough that a run has verified
+        // blocks for a while before it and often a reset and a snapshot after it (the
+        // generator test below counts both).
         let wire = prop_oneof![
-            4 => (
+            3 => prop_oneof![3 => 0i32..4, 1 => any::<i32>()]
+                .prop_map(|reason| Wire::VerificationLost(pb::VerificationLost { reason })),
+            12 => (
                 proptest::option::weighted(0.9, hostile_info()),
                 prop_oneof![1 => Just(Vec::new()), 3 => hostile_id()]
             )
                 .prop_map(|(block, after_block)| {
                     Wire::BlockOpened(pb::BlockOpened { block, after_block })
                 }),
-            3 => hostile_info().prop_map(Wire::BlockChanged),
-            1 => hostile_id().prop_map(Wire::BlockRemoved),
-            5 => (
+            9 => hostile_info().prop_map(Wire::BlockChanged),
+            3 => hostile_id().prop_map(Wire::BlockRemoved),
+            15 => (
                 hostile_id(),
                 (0u64..6, 0u64..6),
                 hostile_count(),
@@ -636,8 +736,8 @@ fn hostile_op() -> BoxedStrategy<pb::DocumentOp> {
                         base_revision,
                     })
                 }),
-            2 => hostile_alt_screen().prop_map(Wire::AltScreen),
-            1 => hostile_id().prop_map(Wire::ScrollBlockToTop),
+            6 => hostile_alt_screen().prop_map(Wire::AltScreen),
+            3 => hostile_id().prop_map(Wire::ScrollBlockToTop),
         ];
         proptest::option::weighted(0.95, wire).prop_map(|op| pb::DocumentOp { op })
     };
@@ -843,8 +943,7 @@ fn repair_ops(view: &DocumentView, ops: &mut [pb::DocumentOp]) {
                 }
             }
             Wire::AltScreen(alt) => repair_alt_screen(alt),
-            // Contract C-1.3: nothing to repair. The view refuses the op for now (interim),
-            // so this generator does not produce it.
+            // Contract C-1.3: nothing in it can be malformed, whatever its reason says.
             Wire::VerificationLost(_) => {}
         }
     }
@@ -922,7 +1021,17 @@ fn play(messages: Vec<Hostile>) -> Result<Reached, TestCaseError> {
     let mut cols = COLS;
     let mut asked: Vec<pb::BlockRowsRequest> = Vec::new();
     let mut reached = Reached::default();
+    // What the view must hold about trust, worked out from the messages alone. `sticky`:
+    // a delta carrying `verification_lost` was applied and no snapshot has ended it.
+    // `armed`: `connection_reset` was called and neither a replay response nor the op has
+    // arrived since, so a snapshot that comes now ends it.
+    let (mut sticky, mut armed) = (false, false);
     for message in messages {
+        let labels_before: HashMap<BlockId, Trust> = labels(&view).into_iter().collect();
+        let (epoch_before, lost_before) = (view.trust_epoch(), sticky);
+        // A snapshot this message installed and, when it came in one page, its blocks.
+        let mut snapshot_installed = false;
+        let mut installed: Option<Vec<pb::BlockInfo>> = None;
         match message {
             Hostile::Delta { seq, right_document, repair, mut ops } => {
                 if repair {
@@ -933,9 +1042,21 @@ fn play(messages: Vec<Hostile>) -> Result<Reached, TestCaseError> {
                     delta.document_id = bid(3).to_bytes().to_vec();
                 }
                 let before = (view.last_seq(), order(&view));
+                let unknown_before = view.stats().unknown_ops;
                 let result = view.apply_delta(&delta);
                 if result == Ok(DeltaOutcome::Applied) {
                     reached.applied_deltas += 1;
+                    // The op is one this build knows: only ops without a body are unknown.
+                    let unknown = delta.ops.iter().filter(|op| op.op.is_none()).count() as u64;
+                    prop_assert_eq!(view.stats().unknown_ops - unknown_before, unknown);
+                    if carries_loss(&delta) {
+                        reached.losses += 1;
+                        reached.withdrawn += labels_before
+                            .values()
+                            .filter(|trust| **trust == Trust::Verified)
+                            .count() as u64;
+                        (sticky, armed) = (true, false);
+                    }
                 } else {
                     // Refused, duplicate, or gap: the document is untouched.
                     prop_assert_eq!((view.last_seq(), order(&view)), before);
@@ -970,6 +1091,10 @@ fn play(messages: Vec<Hostile>) -> Result<Reached, TestCaseError> {
                 };
                 let before = (view.last_seq(), order(&view));
                 let was_failed = matches!(view.sync_state(), SyncState::Failed { .. });
+                // A replay, taken or not, continues the conversation the view was in.
+                if !response.snapshot && !was_failed {
+                    armed = false;
+                }
                 match view.apply_subscribe(&response) {
                     Err(_) => {
                         prop_assert_eq!((view.last_seq(), order(&view)), before);
@@ -986,6 +1111,10 @@ fn play(messages: Vec<Hostile>) -> Result<Reached, TestCaseError> {
                         reached.snapshots += 1;
                         prop_assert_eq!(view.sync_state(), SyncState::Live);
                         prop_assert_eq!(view.block_count() as u64, response.total_blocks);
+                        snapshot_installed = true;
+                        if response.page == 0 {
+                            installed = Some(response.blocks.clone());
+                        }
                     }
                     Ok(()) => {}
                 }
@@ -1089,6 +1218,12 @@ fn play(messages: Vec<Hostile>) -> Result<Reached, TestCaseError> {
                     };
                     prop_assert_eq!(view.apply_subscribe(&response), Ok(()));
                     prop_assert_eq!(view.sync_state(), SyncState::Live);
+                    if response.snapshot {
+                        snapshot_installed = true;
+                        installed = Some(response.blocks);
+                    } else {
+                        armed = false;
+                    }
                 }
                 if measure {
                     // Blocks a snapshot just removed are skipped.
@@ -1118,6 +1253,7 @@ fn play(messages: Vec<Hostile>) -> Result<Reached, TestCaseError> {
             Hostile::Reset => {
                 view.connection_reset();
                 asked.clear();
+                armed = sticky;
             }
             Hostile::End => view.scroll_to_end(),
         }
@@ -1126,6 +1262,32 @@ fn play(messages: Vec<Hostile>) -> Result<Reached, TestCaseError> {
         }
         assert_heights_fresh(&view);
         check_bounds(&view, budget)?;
+
+        // Trust (contract C-1.3). Only a snapshot that is the first answer after a reset
+        // ends the sticky state; until then no block is verified, whatever was sent.
+        if snapshot_installed && sticky && armed {
+            (sticky, armed) = (false, false);
+            reached.restored += 1;
+        }
+        let labels_after = labels(&view);
+        prop_assert_eq!(view.verification_lost().is_some(), sticky);
+        let verified = labels_after.iter().filter(|(_, trust)| *trust == Trust::Verified).count();
+        prop_assert!(!sticky || verified == 0, "{} verified blocks after the loss", verified);
+        reached.verified += verified as u64;
+        // A snapshot's labels are taken as sent, or all withdrawn: never anything else.
+        for info in installed.iter().flatten() {
+            let id = BlockId::from_bytes(&info.block_id).expect("an installed block's id");
+            let sent = info.trust == pb::Trust::Verified as i32;
+            let held = view.block(id).expect("an installed block").trust;
+            prop_assert_eq!(held == Trust::Verified, sent && !sticky, "label of {}", id);
+        }
+        // The epoch moves by one exactly when a block held before the message has another
+        // label or is gone, or when the sticky state began or ended. So a block that leaves
+        // and returns relabelled, in however many messages, is never of the same epoch.
+        let labels_now: HashMap<BlockId, Trust> = labels_after.into_iter().collect();
+        let moved = sticky != lost_before
+            || labels_before.iter().any(|(id, before)| labels_now.get(id) != Some(before));
+        prop_assert_eq!(view.trust_epoch(), epoch_before + u64::from(moved));
     }
     let stats = view.stats();
     reached.gaps = stats.gaps;
@@ -1134,6 +1296,7 @@ fn play(messages: Vec<Hostile>) -> Result<Reached, TestCaseError> {
     reached.evicted_chunks = stats.evicted_chunks;
     reached.refused_messages = stats.rejected_messages;
     reached.over_budget_frames = stats.frames_over_budget;
+    reached.clamped = stats.trust_clamped;
     Ok(reached)
 }
 
@@ -1144,6 +1307,12 @@ proptest! {
     /// inconsistent, and never make it hold more than its limits allow: after every message
     /// `validate` checks the height index, the cache's bookkeeping, and the in-flight cap,
     /// and `check_bounds` checks every part of the memory report against its bound.
+    ///
+    /// Nor can they put a "verified" label back (contract C-1.3): `verification_lost` comes
+    /// at any place in any delta, and once a delta carrying it was applied no block is
+    /// verified, whatever deltas and snapshots claim, until `connection_reset` is answered
+    /// with a snapshot. And the trust epoch moves exactly when a label on record changes,
+    /// a block leaves, or verification is lost or regained.
     #[test]
     fn hostile_messages_never_panic_and_never_exceed_the_bounds(
         messages in proptest::collection::vec(hostile(), 1..80),
@@ -1170,6 +1339,11 @@ fn the_hostile_generator_reaches_the_code_behind_the_checks() {
         total.duplicates += reached.duplicates;
         total.measured_blocks += reached.measured_blocks;
         total.over_budget_frames += reached.over_budget_frames;
+        total.losses += reached.losses;
+        total.withdrawn += reached.withdrawn;
+        total.clamped += reached.clamped;
+        total.restored += reached.restored;
+        total.verified += reached.verified;
     }
     eprintln!("over 200 hostile runs: {total:?}");
     assert!(total.applied_deltas >= 500, "{total:?}");
@@ -1181,6 +1355,13 @@ fn the_hostile_generator_reaches_the_code_behind_the_checks() {
     assert!(total.gaps >= 50 && total.duplicates >= 50, "{total:?}");
     assert!(total.measured_blocks >= 100, "{total:?}");
     assert!(total.over_budget_frames >= 20, "{total:?}");
+    // Trust: verification is lost while blocks are verified, verified claims follow and are
+    // clamped, resets and snapshots end the sticky state, and blocks are verified again.
+    assert!(total.losses >= 50, "{total:?}");
+    assert!(total.withdrawn >= 50, "{total:?}");
+    assert!(total.clamped >= 50, "{total:?}");
+    assert!(total.restored >= 20, "{total:?}");
+    assert!(total.verified >= 500, "{total:?}");
 }
 
 #[test]

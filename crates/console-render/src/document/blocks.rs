@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use console_domain::BlockId;
+use console_domain::{BlockId, Trust};
 
 use super::types::BlockView;
 
@@ -139,6 +139,19 @@ impl BlockTable {
         let state = self.map.remove(&id)?;
         self.heap_bytes -= state.view.heap_bytes();
         Some(state)
+    }
+
+    /// Labels every `Verified` block `Unverified` (contract C-1.3). The one pass over the
+    /// whole table outside tests: it counts every block as a visit, so it can never hide in
+    /// a frame. Trust takes no heap, so the byte count stands.
+    pub(super) fn withdraw_verified(&mut self) {
+        let visited = self.map.len() as u64;
+        self.visits.store(self.visits.load(Ordering::Relaxed) + visited, Ordering::Relaxed);
+        for state in self.map.values_mut() {
+            if state.view.trust == Trust::Verified {
+                state.view.trust = Trust::Unverified;
+            }
+        }
     }
 
     /// Empties the table and returns what it held, for a snapshot to pick over.

@@ -13,13 +13,32 @@ use console_terminal::{CursorState, Marker, MarkerSource, Modes, Row, VtScreen};
 use super::marker::{self, MarkerVerifier, Osc9, Verification};
 use super::watch::{Scan, Special, Stop, StopAt, Watcher};
 use super::{Desync, EngineConfig, EngineDiagnostic, EngineError, EngineEvent, EventKind};
-use crate::action::SegAction;
+use crate::action::{Labeled, SegAction};
 use crate::document::{BlockEntry, Document};
 use crate::input::{SegInput, ShellMarker};
 use crate::rows::RowStore;
 use crate::segmenter::Segmenter;
 
 const CAN: u8 = 0x18;
+
+/// `action` without a `Verified` label.
+fn unverified(action: &SegAction) -> SegAction {
+    let mut action = action.clone();
+    if let SegAction::OpenBlock { trust, .. } | SegAction::SetCommandMeta { trust, .. } =
+        &mut action
+    {
+        *trust = Trust::Unverified;
+    }
+    action
+}
+
+/// `cwd` without a `Verified` label if the labels are withdrawn.
+fn withdrawn(cwd: Option<Labeled<&str>>, lost: bool) -> Option<Labeled<&str>> {
+    cwd.map(|cwd| Labeled {
+        value: cwd.value,
+        trust: if lost { Trust::Unverified } else { cwd.trust },
+    })
+}
 
 /// Makes the primary grid blank with the cursor at the top left and leaves every mode, the
 /// pen, and the character sets as they are. See "What a region boundary resets" in the
@@ -85,6 +104,8 @@ pub(crate) struct Inner<V, S> {
     /// The verifier gave up on the session: nothing is verified any more (ADR-008
     /// Amendment B).
     poisoned: bool,
+    /// It gave up for a reason that withdrew the labels given before (ADR-021, amendment).
+    labels_withdrawn: bool,
     /// The shell contexts still have to end for that, once the alt screen is left.
     poison_close_pending: bool,
     stores: HashMap<BlockId, S>,
@@ -172,6 +193,7 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
             doc,
             verifier,
             poisoned: false,
+            labels_withdrawn: false,
             poison_close_pending: false,
             stores: HashMap::new(),
             watch: Watcher::default(),
@@ -714,7 +736,7 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
         if self.owner.is_some() && self.owner != self.seg.active_region_id() {
             self.release_owner(cx);
         }
-        let cwd = self.seg.cwd();
+        let cwd = withdrawn(self.seg.cwd(), self.labels_withdrawn);
         let same = match (&cwd, &self.reported_cwd) {
             (None, None) => true,
             (Some(new), Some((path, trust))) => new.value == path && new.trust == *trust,
@@ -726,7 +748,24 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
         }
     }
 
+    /// The innermost shell's working directory with its label, which is `Unverified` once
+    /// the labels are withdrawn.
+    pub(super) fn cwd(&self) -> Option<Labeled<&str>> {
+        withdrawn(self.seg.cwd(), self.labels_withdrawn)
+    }
+
     fn apply(&mut self, action: &SegAction, cx: &mut Cx<'_>) {
+        // Once the labels are withdrawn nothing is labelled verified any more, also not by a
+        // shell context that has yet to end (ADR-021, amendment). A guard: the segmenter
+        // opens nothing between the loss and the end of the contexts (they end at once, or
+        // the alt screen is shown and takes all output).
+        let withdrawn;
+        let action = if self.labels_withdrawn {
+            withdrawn = unverified(action);
+            &withdrawn
+        } else {
+            action
+        };
         if self.doc.apply(action, cx.now).is_err() {
             // Segmentation and the document are fed the same stream, so this does not happen.
             self.desync(Desync::Document, cx);
@@ -828,13 +867,21 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
         while !rest.is_empty() {
             self.settle(cx);
             let alt = self.alt();
+            // While no region owns the grid and the pen may have a background colour, an
+            // erase, an insert, or a scroll can leave cells that show, which is output like a
+            // printed character. Only the screen knows, so the scan stops after every such
+            // byte and the screen is asked. (A stale grid is not asked: what it shows
+            // belongs to a region that left.)
+            let probing = !alt && self.owner.is_none() && !self.clean_pending;
             let stop_at = StopAt {
                 safe: self.idle_split_pending || (self.clean_pending && !self.screen_alt),
+                touch: probing,
                 // A region opens with the first drawing byte; while a clear is pending, every
                 // drawing byte is checked against the screen.
                 draw: !alt && (self.owner.is_none() || self.clear_watch),
             };
             let scan = self.watch.scan(rest, stop_at);
+            let probe = scan.probe && !scan.draw;
             let (head, tail) = rest.split_at(scan.len);
             rest = tail;
             self.bell |= scan.bell;
@@ -846,15 +893,15 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
             match scan.stop {
                 Some(Stop::Special(special)) => {
                     let (before, last) = head.split_at(head.len() - 1);
-                    self.run(before, scan, counted, cx);
+                    self.run(before, scan, counted, false, cx);
                     self.special(special, last[0], cx);
                     self.run_rows.clear();
                 }
                 Some(Stop::TitleChanged) => {
-                    self.run(head, scan, counted, cx);
+                    self.run(head, scan, counted, probe, cx);
                     self.emit(EventKind::TitleChanged, cx);
                 }
-                None => self.run(head, scan, counted, cx),
+                None => self.run(head, scan, counted, probe, cx),
             }
         }
         self.settle(cx);
@@ -885,8 +932,15 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
         }
     }
 
-    /// Feeds a run of bytes that holds no special sequence and accounts for it.
-    fn run(&mut self, bytes: &[u8], scan: Scan, counted: bool, cx: &mut Cx<'_>) {
+    /// Whether any cell of the grid shows something.
+    fn grid_shows(&mut self) -> bool {
+        self.work = self.work.saturating_add(self.grid_cost());
+        (0..usize::from(self.screen.size().1)).any(|row| !self.row_blank(row))
+    }
+
+    /// Feeds a run of bytes that holds no special sequence and accounts for it. With `probe`
+    /// the run ends with a touching byte whose effect on the grid has to be looked at.
+    fn run(&mut self, bytes: &[u8], scan: Scan, counted: bool, probe: bool, cx: &mut Cx<'_>) {
         if bytes.is_empty() {
             return;
         }
@@ -896,13 +950,15 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
         {
             self.mark_rows(owner, cx);
         }
-        if self.owner.is_none() && !self.alt() {
-            // No region owns the grid. Rows that scroll off before the first drawing byte
-            // hold nothing and belong to no block, however the stream is cut into calls;
-            // rows that the drawing byte itself pushes out (a REP can fill many) belong to
-            // the region it opens. The scan stopped right after that byte.
-            let drawing = usize::from(scan.draw);
-            let (before, last) = bytes.split_at(bytes.len() - drawing);
+        let unowned = self.owner.is_none() && !self.alt();
+        if unowned {
+            // No region owns the grid, so the grid is blank. Rows that scroll off before the
+            // byte that may open a region are blank too and belong to no block, however the
+            // stream is cut into calls; rows that this byte itself pushes out (a REP can
+            // fill many, a scroll can paint the pen's background) belong to the region it
+            // opens, if they show anything. The scan stopped right after that byte.
+            let opening = usize::from(scan.draw || probe);
+            let (before, last) = bytes.split_at(bytes.len() - opening);
             self.feed_screen(before, Scrolled::Drop, cx);
             self.feed_screen(last, Scrolled::Keep, cx);
         } else {
@@ -914,8 +970,25 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
             self.desync(Desync::AltScreen, cx);
             self.switched(alt, cx);
         }
+        let mut draw = scan.draw;
+        if unowned && !self.alt() && !self.clean_pending && (scan.draw || probe) {
+            // Whether the byte left a cell that shows is for the screen to say: a printed
+            // blank does not, an erase or a scroll with a background colour does. A character
+            // or a control character can only have changed the row the cursor is left on
+            // (the last character of a REP is there; a line feed at the bottom of the scroll
+            // region brings in a new row there). A sequence that erases or scrolls can paint
+            // anywhere.
+            let anywhere = !scan.draw && bytes.last().is_some_and(|&last| last >= 0x20);
+            draw = self.run_rows.iter().any(|row| !blank(row))
+                || if anywhere {
+                    self.grid_shows()
+                } else {
+                    self.work = self.work.saturating_add(self.row_cost());
+                    !self.row_blank(usize::from(self.screen.cursor().row))
+                };
+        }
         if counted {
-            self.account(bytes.len(), scan.touch, scan.draw, cx);
+            self.account(bytes.len(), scan.touch, draw, cx);
         } else if scan.touch && !self.alt() {
             self.dirty = true;
         }
@@ -930,9 +1003,9 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
         }
         self.dirty |= touch;
         if self.owner.is_none() && !draw {
-            // Nothing that shows and no region open: these bytes do not open one. They are
-            // counted with the next drawing byte, or with no block if a marker comes first.
-            // Rows they scrolled off hold nothing.
+            // Nothing shows and no region is open: these bytes do not open one. They are
+            // counted with the next byte that leaves a cell non-blank, or with no block if a
+            // marker comes first. Rows they scrolled off are blank.
             self.deferred += len;
             self.run_rows.clear();
             return;
@@ -1029,7 +1102,14 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
         // closed and its rows were taken before.
         self.feed_screen(&[last], Scrolled::Drop, cx);
         self.expect_cleared = false;
-        self.account(1, false, false, cx);
+        // With a background colour in the pen the erase paints the whole grid: that is
+        // output, and opens a region if none is open.
+        let paints = !self.alt()
+            && self.owner.is_none()
+            && !self.clean_pending
+            && self.watch.pen_background_may_show()
+            && self.grid_shows();
+        self.account(1, paints, paints, cx);
     }
 
     /// The final byte of RIS: a full reset. For segmentation it is a clear of the screen.
@@ -1057,6 +1137,22 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
         if !self.alt() {
             self.seg_handle(SegInput::Clear { scrollback: false }, cx);
             self.after_boundary(cx);
+        }
+        if was
+            && !self.screen_alt
+            && let Some(owner) = self.owner
+            && let Some(mut parked) = self.parked.take()
+        {
+            // The reset ended the alt screen and the block goes on. Rows of the primary grid
+            // that no longer fit the screen after a resize had left it for the VT library's
+            // scrollback, which the reset has wiped; they were never erased as far as the
+            // user could see, so they stay in the block. The rows of the last screenful are
+            // the visible ones the reset erased.
+            let scrolled_off = parked.rows.len().saturating_sub(usize::from(self.rows));
+            parked.rows.truncate(scrolled_off);
+            self.mark_rows(owner, cx);
+            self.append(owner, parked.cols, parked.rows);
+            self.seal(owner, cx);
         }
         if !self.screen_alt {
             self.parked = None;
@@ -1111,10 +1207,19 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
                     Verification::Rejected => {
                         self.diagnostic(EngineDiagnostic::PrivateMarkerRejected, cx);
                     }
-                    Verification::Poisoned => {
+                    Verification::Poisoned(reason) => {
                         self.poisoned = true;
                         self.poison_close_pending = true;
-                        self.emit(EventKind::VerificationLost, cx);
+                        if reason.withdraws_labels() {
+                            // The labels go at once, whatever is on the screen (ADR-021,
+                            // amendment); only ending the shell contexts may have to wait.
+                            self.labels_withdrawn = true;
+                            self.doc.revoke_verification();
+                            if let Some((_, trust)) = &mut self.reported_cwd {
+                                *trust = Trust::Unverified;
+                            }
+                        }
+                        self.emit(EventKind::VerificationLost { reason }, cx);
                     }
                 }
             }
@@ -1257,5 +1362,30 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
     pub(crate) fn keep_late_replies(&mut self, mut replies: Vec<u8>) {
         replies.truncate(MAX_LATE_REPLIES.saturating_sub(self.late_replies.len()));
         self.late_replies.append(&mut replies);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use console_domain::{BlockKind, ExitInfo};
+
+    use super::*;
+    use crate::action::CommandMetaUpdate;
+
+    #[test]
+    fn an_action_loses_a_verified_label_and_nothing_else() {
+        let id = BlockId::new();
+        let open =
+            |trust| SegAction::OpenBlock { id, kind: BlockKind::Prompt, parent: None, trust };
+        assert_eq!(unverified(&open(Trust::Verified)), open(Trust::Unverified));
+        assert_eq!(unverified(&open(Trust::Unverified)), open(Trust::Unverified));
+        let exit = |trust| SegAction::SetCommandMeta {
+            block: id,
+            meta: CommandMetaUpdate::Exit(ExitInfo::Code(3)),
+            trust,
+        };
+        assert_eq!(unverified(&exit(Trust::Verified)), exit(Trust::Unverified));
+        let route = SegAction::RouteOutput { block: id, len: 7 };
+        assert_eq!(unverified(&route), route);
     }
 }

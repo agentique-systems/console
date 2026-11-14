@@ -3,7 +3,7 @@
 //!
 //! A [`DocumentView`] is the "subscription coordinator → presentation models" stage of the
 //! rendering pipeline (spec §7.2). It applies the daemon's subscribe responses and delta
-//! stream (`session.proto`, contract C-1.2), keeps the metadata of every block and a bounded
+//! stream (`session.proto`, contract C-1.3), keeps the metadata of every block and a bounded
 //! cache of rows near the viewport, drives the [`HeightIndex`](crate::HeightIndex) and the
 //! [`Viewport`](crate::Viewport), and says what to ask the daemon for. It performs no I/O and
 //! knows nothing about GPUI: the UI paints the [`FramePlan`] it is handed, and the transport
@@ -42,6 +42,7 @@
 //! hidden_rows(block) -> Option<Range<u64>>              alt_screen() -> Option<&AltScreenView>
 //! index() -> &HeightIndex    viewport() -> &Viewport    viewport_mut() -> &mut Viewport
 //! last_seq() -> u64   is_live() -> bool   subscribe_request() -> pb::DocumentSubscribeRequest
+//! verification_lost() -> Option<VerificationLostReason>    trust_epoch() -> u64
 //! stats() -> ViewStats   memory() -> MemoryReport   block_visits() -> u64
 //! row_cache_bytes() -> usize   inflight_fetches() -> usize
 //! ```
@@ -95,6 +96,21 @@
 //! 6. Show [`DocumentView::sync_state`] when it is not `Live`: `Subscribing` and
 //!    `AwaitingSnapshot` are "loading" or "reconnecting", `Failed { reason }` is an error the
 //!    view does not leave by itself.
+//! 7. Compare [`DocumentView::trust_epoch`] with the value of the previous frame. When it
+//!    differs, drop everything kept per block revision that depends on a block's label
+//!    (header content, error content, accessible labels) and build it again: a trust label
+//!    changed and no revision did. Or make `trust_epoch` part of the key of every such
+//!    cache: `(block, revision, trust_epoch)`.
+//! 8. Take a block's label as current only while [`DocumentView::sync_state`] is `Live`.
+//!    In every other state the view may be behind the daemon, and the delta it lacks may be
+//!    the one that withdraws the labels: show the labels as they are, and let nothing that
+//!    acts on `Verified` act until the view is live again.
+//! 9. Show [`DocumentView::verification_lost`] while it is `Some`, and never read `None` as
+//!    "this session is trusted": after a reconnect that was answered with a snapshot the
+//!    reason is gone from the view although the session may still be unverified. Whether a
+//!    session lost its verified channel is part of the session's info, which the daemon
+//!    keeps; this view only knows what its conversation was told. See
+//!    [Trust labels](self#trust-labels).
 //!
 //! # What the transport does
 //!
@@ -176,7 +192,85 @@
 //! - **Alt screen (spec §5.7).** Kept beside the block list; never in the height index. A
 //!   snapshot carries it in full.
 //! - **Faulty peers.** No message can make the view panic or hold more than the limits
-//!   above: see [`ViewError`], [`ViewStats`], and [`MemoryReport`].
+//!   above: see [`ViewError`], [`ViewStats`], and [`MemoryReport`]. And none can show a block
+//!   as verified in a document whose session lost its verified channel: see below.
+//!
+//! # Trust labels
+//!
+//! [`BlockView::trust`] is the label the UI shows (spec §5.2 "Provenance is visible", §5.4
+//! rule 2, §13.1). It is the daemon's attestation, and the daemon can withdraw it from a
+//! whole session at once (ADR-008 Amendment B, ADR-021 "losing verification withdraws it
+//! from the whole session"): the op `verification_lost` (contract C-1.3).
+//!
+//! - **Applying the op.** With the rest of its delta or not at all, every block the view
+//!   holds becomes `Unverified`: closed and active ones, inside and outside the window.
+//!   Nothing else changes: no revision, row, measured height, or scroll position, no
+//!   request is made, and the view stays `Live`. The op is never refused and never counted
+//!   as unknown; a reason this build does not know reads as
+//!   [`VerificationLostReason::Unspecified`]. Applying it again changes nothing.
+//! - **Where the label lives.** In the block, not in a flag to be consulted: the first op
+//!   walks the block table once, O(blocks), and every reader of a [`BlockView`] sees the
+//!   withdrawn label without knowing of the op. [`DocumentView::frame`] reads nothing new,
+//!   so a frame costs what it cost before. Further ops are O(1), so a daemon that repeats
+//!   the op buys no work with it: the table is walked again only after a snapshot was
+//!   installed, which is a pass over the blocks by itself.
+//! - **Sticky-unverified.** From the op's place in its delta on,
+//!   [`DocumentView::verification_lost`] is `Some` and the view stores no `Verified`: a
+//!   `block_opened`, a `block_changed`, or a snapshot that claims it gets `Unverified`, and
+//!   the claim is counted in [`ViewStats::trust_clamped`]. (Row responses carry no label.)
+//!   After the op a correct daemon reports no block of the document as verified, so such a
+//!   claim comes from a daemon that is faulty (a snapshot or a change assembled before the
+//!   relabel and sent after it) or hostile. Both are answered the same way, fail closed: the
+//!   view clamps and does not trust.
+//! - **When it ends.** Only with a snapshot that is the daemon's **first answer** after
+//!   [`DocumentView::connection_reset`]: installed before any replay response and before
+//!   the op arrived again. That snapshot's labels are taken as sent and
+//!   `verification_lost` is `None` again. The reasons for exactly this rule:
+//!   - *A snapshot on the same connection keeps it.* The conversation that said "nothing
+//!     here is verified any more" cannot unsay it: the daemon has no message for that, and
+//!     losing verification lasts for the session's remaining life (ADR-008 Amendment B
+//!     rule 3). A `Verified` in such a snapshot contradicts the conversation it is part of.
+//!   - *A replay after a reset keeps it, for the whole conversation.* A replay continues
+//!     the state the view has; the op lies before `last_seq` and is not sent again. The
+//!     new conversation has thereby taken over the old one's labels and their loss, so a
+//!     snapshot later in it (after a gap, or the one the view asks for after it refused a
+//!     message) is clamped like a snapshot on the old connection. A replay response counts
+//!     for this even when the view ignores or refuses it.
+//!   - *A snapshot as the first answer after a reset ends it.* The view is a copy of the
+//!     daemon's document and knows nothing the daemon did not tell it. A new connection
+//!     may reach another state of the session (a restarted daemon, a restored or replaced
+//!     session), a snapshot is that state in full, and it carries every label (C-1.3: "a
+//!     snapshot taken later carries the downgraded trust"). Holding on to an older
+//!     conversation's verdict against it would leave the view unable ever to show a
+//!     legitimately verified document again, and would protect nothing: a daemon that lies
+//!     consistently is not something a client can detect. The clamp guards one
+//!     conversation against contradicting itself; it does not make the client the
+//!     authority on trust.
+//!   - *The op again after a reset* makes the new conversation bound like the old one.
+//!
+//!   `connection_reset` is all the view knows of a new conversation. A transport that calls
+//!   it to make a view that gave up try again on the **same** connection gives the snapshot
+//!   that follows the same standing; it should call it for that only when it means to.
+//! - **`None` is not "trusted".** `verification_lost` says what this view was told on its
+//!   conversation. After a reset and a snapshot it is `None` whatever the session's state:
+//!   the daemon does not repeat the op, it sends the labels already withdrawn. The lasting
+//!   fact and its reason belong to the session's info.
+//! - **Telling the UI.** A label can change while the block's revision stands (the op
+//!   changes no revision; neither need a snapshot). [`DocumentView::trust_epoch`] moves by
+//!   one with every applied delta or installed snapshot after which a block that the view
+//!   held before has another label or is gone, or `verification_lost` changed between
+//!   `None` and `Some`. While it stands, every block held when it was read is still held
+//!   with the label it had. The view remembers nothing about blocks it no longer has, so a
+//!   block that leaves moves the epoch: if a faulty daemon brings the id back at the same
+//!   revision with another label, nothing kept for it can be mistaken for current. It does
+//!   not move for blocks that are opened or for clamped claims. `console_ui::blocks` keeps
+//!   header and error content per block revision: the session view must key that by
+//!   `(block, revision, trust_epoch)` or drop it when the epoch differs from the previous
+//!   frame's. Labels are current only while the view is `Live`. Whatever acts on
+//!   `Verified` (automation, agent permissions) reads the label at the time it acts
+//!   (ADR-021).
+//! - **Per-field trust.** The view exposes one label per block and none per field, so there
+//!   is nothing else to withdraw.
 
 mod blocks;
 mod rows;
@@ -188,7 +282,7 @@ pub use types::{
     AltScreenView, BlockView, ColorData, CursorData, CursorShapeData, DeltaOutcome,
     FETCH_RETRY_BASE, FETCH_RETRY_MAX, FramePlan, MAX_ALT_SCREEN_ROWS, MAX_COMMAND_BYTES,
     MAX_KIND_ID_BYTES, MAX_PATH_BYTES, MAX_ROW_BYTES, MemoryReport, Request, RowData, RunData,
-    SyncState, Truncated, ViewError, ViewLimits, ViewStats, VisibleRows,
+    SyncState, Truncated, VerificationLostReason, ViewError, ViewLimits, ViewStats, VisibleRows,
 };
 pub use view::DocumentView;
 
