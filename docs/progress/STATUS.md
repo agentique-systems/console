@@ -39,7 +39,7 @@ Status: `todo` → `running` → `review` → `merged` (or `blocked`). One row p
 | M0-L4 | lead | GPUI pin (ADR-016) | merged | main | resolve only; build in M0-07 |
 | M0-01 | crate-implementer | `console-platform::ipc` — named pipe / Unix socket endpoint | **merged** (166f73d) | removed | APPROVE_WITH_FOLLOWUPS, 6 fixed in round 1; gate + both cross checks passed on main |
 | M0-02 | crate-implementer | `console-platform` dirs, single instance, detached spawn | **merged** | removed | APPROVE_WITH_FOLLOWUPS → 7 fixed in round 1; combined gate passed on main |
-| M0-03 | crate-implementer | VT-library comparison spike → ADR-011 | fix round 1 | worktree-agent-a8a0574be30aaa3b7 | CHANGES_REQUIRED: OSC length guard bypass; ghostty licence gate fails; marker removal splices neighbours |
+| M0-03 | crate-implementer | VT-library comparison spike → ADR-011 | **merged** | removed | CHANGES_REQUIRED → fixed in round 1; gate (103 tests) + both cross checks passed on main; ADR-011 accepted |
 | M0-04 | crate-implementer | ConPTY evaluation spike → ADR-015 | **merged** (1aae1e7) | removed | APPROVE_WITH_FOLLOWUPS; gate + both cross checks passed on main; ADR-015 accepted |
 | M0-05 | crate-implementer | `console-store` skeleton + `console-platform::fs` | **merged** | removed | CHANGES_REQUIRED → fixed in round 1; combined gate passed on main |
 | M0-06 | crate-implementer | `consoled` skeleton + `console-client` + toy resource | running | worktree | |
@@ -54,7 +54,7 @@ Status: `todo` → `running` → `review` → `merged` (or `blocked`). One row p
 | M1-04 | crate-implementer | `console-platform::procenv`: session environment capture (started early) | **merged** | removed | CHANGES_REQUIRED → fixed in round 1; gate (126 tests) + both cross checks passed on main |
 | M1-05 | ui-implementer | `console-ui::terminal`: terminal grid element (cell-grid text, colours, cursor), frame-time measurement (started early; needs M0-07) | **merged** | removed | APPROVE_WITH_FOLLOWUPS → fixed in round 1; combined gate passed on main |
 | M1-06 | crate-implementer | `console-shell`: integration scripts, injection, OSC 7711 parser, live shell tests through pinned ConPTY | running | worktree | |
-| M1-07 | crate-implementer | `console-pty`: cross-platform `Pty` adapter (POSIX impl, contract tests, M0-04 follow-ups) | running | worktree | |
+| M1-07 | crate-implementer | `console-pty`: cross-platform `Pty` adapter (POSIX impl, contract tests, M0-04 follow-ups) | review | worktree-agent-a7205a4abb96c5ab9 | pending |
 | M0-12 | test-hardener | Benchmarks: named-pipe round trip, frame-size sweep, gate-safe baselines | running | worktree | |
 | M1-08 | crate-implementer | `console-platform::profiles`: shell and profile detection | running | worktree | |
 | M1-09 | crate-implementer | `console-wsl` part 1: path translation, host channel protocol, install plan | running | worktree | |
@@ -87,7 +87,8 @@ Status: `todo` → `running` → `review` → `merged` (or `blocked`). One row p
 
 010 IPC protocol · 019 unix runtime directory · 012 platform tiers + verification policy (**Q1**) · 016 GPUI pin · 017 toolchain/tooling · 018 direct PTY bindings.
 015 pinned ConPTY 1.25.261109001 (accepted) · 008 shell integration (OSC 7711) · 020 instance-lock name · 021 segmentation rules.
-Pending from spikes: 011 VT library (M0-03) · 009 daemon replacement (M2, Spike D) · 013 WSL host (M1, Spike E) · 014 installer (M5).
+011 VT library: `alacritty_terminal` 0.26.0 for M1–M3, re-decide before M4 (accepted).
+Pending from spikes: 009 daemon replacement (M2, Spike D) · 013 WSL host (M1, Spike E) · 014 installer (M5).
 
 ## Deviations from the kickoff prompt (spec wins)
 
@@ -169,3 +170,4 @@ do not start fresh agents for these packages.
 | M1-10 document model | just started | worktree-agent-ae47218bb23443dc7 | 0 |
 
 Resumed 2026-11-14: the human reset the Fable limit; all nine interrupted agents were resumed with SendMessage (context kept).
+- F-27 (ADR-011 / M0-03): `VtScreen::feed` returns the bytes consumed and must be looped with `take_scrolled_rows`/`take_replies`; every `Chunk::Marker` is preceded by `Chunk::Vt([0x18])` for the screen active before the marker; never require `VtScreen: Send`. Workspace now shares `unicode-width` 0.2 and `unicode-segmentation` between `console-terminal` and `console-ui` (F-17 partly closed: clustering rules still need one shared function). Upstream defects to report: six in `alacritty_terminal`/`vte`. Zig 0.17.1 (about 500 MB) remains in `%LOCALAPPDATA%\console-tools\`.

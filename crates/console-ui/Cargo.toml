@@ -36,13 +36,13 @@ workspace = true
 
 # --- WP M1-05: terminal grid element (`src/terminal`) -------------------------------------------
 # Grapheme clusters and their display width decide which cell a glyph is in (spec §8.1 item 1).
-# Both crates are MIT OR Apache-2.0 and already in the lockfile through GPUI, at these versions.
-# They are not in the workspace table yet: contract change request in the M1-05 report.
+# Both come from the workspace table: the GUI and the daemon side must count grid
+# columns with the same width table (STATUS F-17).
 [dependencies.unicode-segmentation]
-version = "1.13"
+workspace = true
 
 [dependencies.unicode-width]
-version = "0.1.14"
+workspace = true
 
 [dependencies.tracing]
 workspace = true

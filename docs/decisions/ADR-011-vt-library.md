@@ -1,6 +1,6 @@
 # ADR-011: VT library — `alacritty_terminal` behind the `console-terminal` adapter, libghostty-vt as the tracked alternative
 
-Status: Proposed (2026-11-14) · Spec: §5.1, §5.3, §5.5, §5.6, §5.7, §12.1 "VT state", §13.2, §14.2, §19, §20 question 1
+Status: Accepted (2026-11-14; proposed by WP M0-03, reviewed CHANGES_REQUIRED → fixed, accepted by the lead) · Spec: §5.1, §5.3, §5.5, §5.6, §5.7, §12.1 "VT state", §13.2, §14.2, §19, §20 question 1
 
 ## Context
 
@@ -181,3 +181,25 @@ Process:
   feature to drop them). They cost build time only.
 - CI needs no Zig. A job that runs the suite with `--features ghostty` is optional and can be
   added when a runner has Zig.
+
+## Lead decision (2026-11-14)
+
+Accepted as proposed: `alacritty_terminal` 0.26.0 (pinned exactly) behind the `console-terminal`
+adapter for Milestones 1–3, with a re-decision before Milestone 4. The deciding points:
+
+- **One build command on every platform (spec §12.1, §11.4).** It is pure Rust and passes the
+  Linux and macOS cross checks. libghostty-vt needs Zig and network downloads at build time,
+  its Rust binding was published the day of the spike, and its build dependencies fail the
+  licence gate (`webpki-roots`, CDLA-Permissive-2.0), which the lead declined to allow-list.
+- **No echo-back (spec §13.2).** With the adapter's reply policy, `alacritty_terminal` passes
+  the three no-reply cases; libghostty-vt reports back a colour the program set and answers
+  DECRQSS and XTGETTCAP.
+- **Per-block history (spec §5.5 item 1).** `alacritty_terminal` lets the adapter harvest
+  scrolled-off rows; libghostty-vt has no API for it and discards rows on ED 2.
+- Conformance after the fix round: 49/52 against 46/52.
+
+What this costs, and who pays it: no grapheme clustering in the library (the adapter and the
+GUI share one width table from the workspace; clustering beyond that is a known gap), 2 MiB per
+parser (one active screen per session, so per session), and six upstream defects worked around
+in the adapter, each pinned by a test that fails when upstream fixes it. The `ghostty` backend
+stays in the tree behind an off-by-default feature so the re-decision can be made with data.
