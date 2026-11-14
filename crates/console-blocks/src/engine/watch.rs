@@ -674,7 +674,262 @@ impl Watcher {
 
 #[cfg(test)]
 mod tests {
+    use console_terminal::{AlacrittyScreen, ScreenOptions, VtScreen};
+
     use super::*;
+
+    /// Sets two modes that only a full reset clears with a single byte: application keypad
+    /// (an escape sequence) and bracketed paste (a private mode).
+    const ARM: &[u8] = b"\x1b=\x1b[?2004h";
+
+    /// Number of rows from the top through the last one that shows a glyph.
+    fn glyph_rows(screen: &AlacrittyScreen) -> usize {
+        let rows = screen.size().1;
+        (0..rows)
+            .rev()
+            .find(|&row| !screen.row(row).text.trim().is_empty())
+            .map_or(0, |row| usize::from(row) + 1)
+    }
+
+    /// The differential check: feeds `bytes` to the watcher and to the VT screen one byte at
+    /// a time and compares, at every byte, what the watcher announced with what the screen
+    /// did. `Err` describes the first disagreement. Takes any input, so it can serve as the
+    /// body of a fuzz target as it is.
+    ///
+    /// What the screen shows of each event through its public interface:
+    ///
+    /// * alt-screen switch: its alt-screen mode changes with that byte;
+    /// * ED 3: it reports its history cleared with that byte (primary grid only);
+    /// * RIS: both armed modes go off with one byte, the cursor is home, the grid is blank;
+    /// * ED 2 on the primary grid: the byte is `J`, every glyph is gone, and the rows that
+    ///   held them left the grid (this VT library moves erased rows into its history).
+    fn check_against_screen(bytes: &[u8]) -> Result<(), String> {
+        let mut watcher = Watcher::default();
+        let mut screen =
+            AlacrittyScreen::new(12, 4, ScreenOptions::default()).map_err(|e| e.to_string())?;
+        for (at, &byte) in bytes.iter().enumerate() {
+            let scan = watcher.scan(&[byte], StopAt::default());
+            let special = match scan.stop {
+                Some(Stop::Special(special)) => Some(special),
+                _ => None,
+            };
+            let before = screen.modes();
+            let glyphs_before = glyph_rows(&screen);
+            if screen.feed(&[byte]) != 1 {
+                return Err(format!("byte {at}: the screen did not consume it"));
+            }
+            let scrolled = screen.take_scrolled_rows();
+            let _ = screen.take_replies();
+            let after = screen.modes();
+            let glyphs_after = glyph_rows(&screen);
+            let cursor = screen.cursor();
+            let fail = |what: &str| {
+                Err(format!("byte {at} ({byte:#04x}): {what}, but the watcher saw {special:?}"))
+            };
+
+            if after.alt_screen != before.alt_screen
+                && !matches!(special, Some(Special::AltSwitch | Special::Reset))
+            {
+                return fail("the screen changed grids");
+            }
+
+            let ed3 = special == Some(Special::Clear { scrollback: true });
+            if scrolled.cleared && !ed3 {
+                return fail("the screen cleared its history");
+            }
+            if ed3 && !before.alt_screen && !scrolled.cleared {
+                return fail("the screen did not clear its history");
+            }
+
+            let armed = before.app_keypad && before.bracketed_paste;
+            let disarmed = !after.app_keypad && !after.bracketed_paste;
+            if special == Some(Special::Reset) {
+                let reset = disarmed
+                    && !after.alt_screen
+                    && (cursor.row, cursor.col) == (0, 0)
+                    && glyphs_after == 0;
+                if !reset {
+                    return fail("the screen was not reset");
+                }
+            } else if armed && disarmed {
+                return fail("the screen was reset");
+            }
+
+            if special == Some(Special::Clear { scrollback: false }) {
+                if byte != b'J' || glyphs_after != 0 {
+                    return fail("the screen was not erased");
+                }
+                if !before.alt_screen && scrolled.rows.len() < glyphs_before {
+                    return fail("the erased rows did not leave the grid");
+                }
+            } else if byte == b'J'
+                && special.is_none()
+                && !before.alt_screen
+                && glyphs_before > 0
+                && glyphs_after == 0
+                && !scrolled.rows.is_empty()
+            {
+                return fail("the screen erased its grid and moved the rows out (ED 2)");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_differential_check_sees_each_event_on_the_screen() {
+        // The check itself must notice when the watcher misses something: streams where the
+        // screen acts and a watcher that is blind to it (scanning other bytes) disagree.
+        let agree = |bytes: &[u8]| check_against_screen(&[ARM, bytes].concat());
+        for stream in [
+            &b"text\r\nmore\x1b[2J\x1b[3J"[..],
+            b"a\x1b[?1049hb\x1b[?1049l\x1b[?47h\x1b[?47l\x1b[?1047h\x1bc",
+            b"abc\x1bc\x1b=\x1b[?2004hdef\x1b[H\x1b[J",
+            b"\x1b[41mcolour\r\n\x1b[2J\x1b[?2004;1049h\x1b[2J\x1b[3J\x1b[?1049l",
+            b"x\r\n\r\n\r\nJ\r\nJ\x1b[9S\x1b[;2J",
+        ] {
+            assert_eq!(agree(stream), Ok(()), "{stream:?}");
+        }
+        // Sequences that only look like these events, and events behind string introducers.
+        for stream in [
+            &b"ab\x1b[1049h\x1b[;2J"[..],
+            b"ab\x1b[?1049$h\x1b[2 J\x1b[>2J",
+            b"ab\x1b]0;\x1b[2J\x07\x1bP\x1b[2J\x1b\\",
+        ] {
+            assert_eq!(agree(stream), Ok(()), "{stream:?}");
+        }
+    }
+
+    /// Pieces of streams for the differential property: introducers, parameters with
+    /// sub-parameters and over-long lists, intermediates, final bytes, C1 controls as bytes
+    /// and as UTF-8, and string sequences with every way to end them.
+    fn differential_fragment() -> impl proptest::strategy::Strategy<Value = Vec<u8>> {
+        use proptest::prelude::*;
+        let pieces: Vec<&'static [u8]> = vec![
+            b"\x1b",
+            b"\x1b[",
+            b"\x1b[?",
+            b"\x1b]",
+            b"\x1bP",
+            b"\x1b_",
+            b"\x1b^",
+            b"\x1bX",
+            b"\x1b\\",
+            b"\x07",
+            b"\x18",
+            b"\x1a",
+            b"\x9c",
+            b"\x9b",
+            b"\x90",
+            b"\x9d",
+            b"\xc2\x9b",
+            b"\xc2\x9c",
+            b"\xc2\x90",
+            b"c",
+            b"J",
+            b"h",
+            b"l",
+            b"m",
+            b"S",
+            b"H",
+            b"?",
+            b";",
+            b":",
+            b"$",
+            b" ",
+            b">",
+            b"0",
+            b"2",
+            b"3",
+            b"6",
+            b"47",
+            b"1047",
+            b"1049",
+            b"2004",
+            b"65535",
+            b"99999",
+            b"\r\n",
+            b"text",
+            b"J\r\n",
+            b"0123456789ab",
+            b"\xc3\xa9",
+            b"\xe4\xb8\xad",
+            b"\x7f",
+            b"\x00",
+            b"\x1b=",
+            b"\x1b[?2004h",
+            b"\x1b=\x1b[?2004h",
+            b"\x1b[?1049h",
+            b"\x1b[?1049l",
+            b"\x1b[?47h",
+            b"\x1b[?1047l",
+            b"\x1b[2J",
+            b"\x1b[3J",
+            b"\x1b[J",
+            b"\x1bc",
+            b"\x1b[41m",
+            b"\x1b[H",
+            b"\x1b[5S",
+            b"\x1b]0;title",
+            b"\x1bP1$r",
+            b"\x1b[2:5J",
+            b"\x1b[3;9J",
+            b"\x1b[?1049:1h",
+            b"\x1b[?1;1049h",
+            b"\x1b(",
+            b"\x1b#",
+            b"\x1b\x07c",
+            b"\x1b[\n2J",
+        ];
+        let params = (
+            any::<bool>(),
+            proptest::collection::vec(
+                (
+                    proptest::sample::select(vec![
+                        0u32, 1, 2, 3, 6, 47, 1047, 1048, 1049, 2004, 70_000,
+                    ]),
+                    proptest::sample::select(vec![";", ":"]),
+                ),
+                0..40,
+            ),
+            proptest::sample::select(vec!["", "$", " ", "?"]),
+            proptest::sample::select(vec!["J", "h", "l", "c", "m", "S", "b", "t", "\x18", "\x1b"]),
+        )
+            .prop_map(|(private, values, intermediate, last)| {
+                let mut out = b"\x1b[".to_vec();
+                if private {
+                    out.push(b'?');
+                }
+                for (value, separator) in values {
+                    out.extend(format!("{value}{separator}").into_bytes());
+                }
+                out.extend(intermediate.as_bytes());
+                out.extend(last.as_bytes());
+                out
+            });
+        prop_oneof![
+            8 => proptest::sample::select(pieces).prop_map(<[u8]>::to_vec),
+            2 => params,
+            2 => proptest::collection::vec(any::<u8>(), 1..5),
+        ]
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig {
+            cases: 2000,
+            ..proptest::prelude::ProptestConfig::default()
+        })]
+
+        /// The watcher and the VT screen agree on the position of every alt-screen switch,
+        /// ED 2, ED 3, and RIS, for arbitrary bytes.
+        #[test]
+        fn the_watcher_agrees_with_the_screen(
+            parts in proptest::collection::vec(differential_fragment(), 0..40),
+        ) {
+            let stream = [ARM.to_vec(), parts.concat()].concat();
+            let outcome = check_against_screen(&stream);
+            proptest::prop_assert_eq!(outcome, Ok(()));
+        }
+    }
 
     /// Scans `bytes` to the end and returns every stop with the offset of its final byte,
     /// plus the flags of all scans together.

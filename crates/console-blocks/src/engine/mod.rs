@@ -115,7 +115,8 @@
 //!
 //! A `Prompt` or `GenericOutput` region **opens with its first drawing byte**. Bytes before
 //! it are applied to the screen at once and are counted with that byte, so a cursor
-//! movement before the first character is in effect for the region. If a marker or an
+//! movement before the first character is in effect for the region; rows that scroll off
+//! before it hold nothing and are dropped. If a marker or an
 //! alt-screen switch comes first, they belong to no block: nothing is opened that would
 //! hold nothing, and if they touched the grid it is cleaned before a region gets it. Shells
 //! set bracketed paste and move the cursor before every prompt, and a pseudoconsole sets
@@ -129,6 +130,22 @@
 //! **Idle split.** Without integration a block is split after the idle period (spec §5.4).
 //! If the stream stopped inside an escape sequence or a UTF-8 character, the split waits
 //! for its last byte, so that no character is torn between two blocks.
+//!
+//! # Verification lost (ADR-008 Amendment B)
+//!
+//! Every OSC 7711 payload goes to the [`MarkerVerifier`], which answers
+//! [`Verification::Verified`], `Rejected` (ignored with one diagnostic that carries nothing
+//! of the payload), or `Poisoned`. On `Poisoned` the engine
+//!
+//! * emits [`EventKind::VerificationLost`], once;
+//! * never asks the verifier again: every later OSC 7711 is rejected;
+//! * ends every shell context the way it ends when its shell is gone: a running command
+//!   and its output close `Interrupted` with exit unknown, a prompt closes `Finished`.
+//!   Blocks that were closed before keep their trust label and content (ADR-021 §1: a
+//!   verified block is never relabelled). Open-channel contexts end too, since they sit
+//!   above the verified shell; while the alt screen is shown this waits until it is left;
+//! * goes on as a session without integration: output goes to `GenericOutput` blocks until
+//!   OSC 133 markers start an unverified context.
 //!
 //! # Clear (spec §5.5 item 4, ADR-021 §3)
 //!
@@ -278,7 +295,9 @@ use crate::segmenter::Segmenter;
 
 use inner::{Cx, Inner};
 
-pub use marker::{CommandText, MarkerVerifier, RejectAll, VerifiedEvent, VerifiedMarker};
+pub use marker::{
+    CommandText, MarkerVerifier, RejectAll, Verification, VerifiedEvent, VerifiedMarker,
+};
 pub use watch::MAX_TITLE_BYTES;
 
 /// Largest piece of input [`SessionEngine::feed`] hands on at once.
@@ -426,6 +445,9 @@ pub enum EventKind {
         /// Percentage, at most 100.
         percent: Option<u8>,
     },
+    /// The verifier reported that the session can no longer be trusted (ADR-008 Amendment B).
+    /// Emitted once; see "Verification lost" in the module documentation.
+    VerificationLost,
     /// Console's shell integration announced itself on the verified channel (ADR-008 `H`).
     ShellHello {
         /// Shell name.
@@ -561,7 +583,6 @@ impl<V: VtScreen, S: RowStore + Default> SessionEngine<V, S> {
         loop {
             let work = used.saturating_add(inner.work);
             if used == bytes.len() || work >= budget {
-                *last_feed_work = work;
                 break;
             }
             let rest = &bytes[used..];
@@ -586,6 +607,7 @@ impl<V: VtScreen, S: RowStore + Default> SessionEngine<V, S> {
             used += len;
         }
         inner.finish_call(&mut cx);
+        *last_feed_work = used.saturating_add(inner.work);
         used
     }
 

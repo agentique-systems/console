@@ -10,7 +10,7 @@ use std::mem;
 use console_domain::{BlockId, Timestamp, Trust};
 use console_terminal::{CursorState, Marker, MarkerSource, Modes, Row, VtScreen};
 
-use super::marker::{self, MarkerVerifier, Osc9};
+use super::marker::{self, MarkerVerifier, Osc9, Verification};
 use super::watch::{Scan, Special, Stop, StopAt, Watcher};
 use super::{Desync, EngineConfig, EngineDiagnostic, EngineError, EngineEvent, EventKind};
 use crate::action::SegAction;
@@ -82,6 +82,11 @@ pub(crate) struct Inner<V, S> {
     seg: Segmenter,
     doc: Document,
     verifier: Box<dyn MarkerVerifier>,
+    /// The verifier gave up on the session: nothing is verified any more (ADR-008
+    /// Amendment B).
+    poisoned: bool,
+    /// The shell contexts still have to end for that, once the alt screen is left.
+    poison_close_pending: bool,
     stores: HashMap<BlockId, S>,
     watch: Watcher,
     revision: u64,
@@ -166,6 +171,8 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
             seg,
             doc,
             verifier,
+            poisoned: false,
+            poison_close_pending: false,
             stores: HashMap::new(),
             watch: Watcher::default(),
             revision: 0,
@@ -469,17 +476,22 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
     pub(crate) fn begin_feed(&mut self, cx: &mut Cx<'_>) {
         self.work = 0;
         self.last_output = Some(cx.now);
-        self.expire_sync(cx);
-    }
-
-    fn expire_sync(&mut self, cx: &mut Cx<'_>) {
-        if self.sync_deadline.is_some_and(|deadline| deadline <= cx.now) {
-            // The update is over for the clients, whatever the program does.
-            self.screen.end_synchronized_update();
-            self.sync_deadline = None;
+        if self.expire_sync(cx) {
+            // Report what was held at once: the bytes of this call may open a new update.
             self.flush_rows(true, cx);
             self.flush_alt(true, cx);
         }
+    }
+
+    /// Ends a synchronized update whose time is up. Returns whether it did.
+    fn expire_sync(&mut self, cx: &mut Cx<'_>) -> bool {
+        let overdue = self.sync_deadline.is_some_and(|deadline| deadline <= cx.now);
+        if overdue {
+            // The update is over for the clients, whatever the program does.
+            self.screen.end_synchronized_update();
+            self.sync_deadline = None;
+        }
+        overdue
     }
 
     /// End of a public call: mode changes, the bell, and the row events that are due.
@@ -859,6 +871,15 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
             self.seg_handle(SegInput::IdleTimeout, cx);
             self.after_boundary(cx);
         }
+        if self.poison_close_pending && !self.alt() {
+            // Verification is lost: every shell context ends the way it does when its shell
+            // is gone, and the session goes on without integration. This waits for the end
+            // of the alt screen, which belongs to the program that is still running.
+            self.poison_close_pending = false;
+            self.forget_unowned();
+            self.seg_handle(SegInput::SessionEnded, cx);
+            self.after_boundary(cx);
+        }
         if self.clean_pending && !self.screen_alt {
             self.clean(cx);
         }
@@ -875,7 +896,18 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
         {
             self.mark_rows(owner, cx);
         }
-        self.feed_screen(bytes, Scrolled::Keep, cx);
+        if self.owner.is_none() && !self.alt() {
+            // No region owns the grid. Rows that scroll off before the first drawing byte
+            // hold nothing and belong to no block, however the stream is cut into calls;
+            // rows that the drawing byte itself pushes out (a REP can fill many) belong to
+            // the region it opens. The scan stopped right after that byte.
+            let drawing = usize::from(scan.draw);
+            let (before, last) = bytes.split_at(bytes.len() - drawing);
+            self.feed_screen(before, Scrolled::Drop, cx);
+            self.feed_screen(last, Scrolled::Keep, cx);
+        } else {
+            self.feed_screen(bytes, Scrolled::Keep, cx);
+        }
         let alt = self.screen.modes().alt_screen;
         if alt != self.screen_alt {
             // The screen switched grids at a sequence the watcher did not announce.
@@ -1055,8 +1087,15 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
                 None => self.ignored(MarkerSource::Osc(7), cx),
             },
             Marker::Osc { number: console_terminal::CONSOLE_OSC, payload } => {
-                match self.verifier.verify(&payload) {
-                    Some(verified) => {
+                // After the verifier gave up it is not asked again: nothing it could say
+                // would be trusted.
+                let verification = if self.poisoned {
+                    Verification::Rejected
+                } else {
+                    self.verifier.verify(&payload)
+                };
+                match verification {
+                    Verification::Verified(verified) => {
                         let (markers, hello) = marker::verified_markers(verified);
                         if let Some(hello) = hello {
                             let kind = EventKind::ShellHello {
@@ -1069,7 +1108,14 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
                             self.shell_marker(marker, cx);
                         }
                     }
-                    None => self.diagnostic(EngineDiagnostic::PrivateMarkerRejected, cx),
+                    Verification::Rejected => {
+                        self.diagnostic(EngineDiagnostic::PrivateMarkerRejected, cx);
+                    }
+                    Verification::Poisoned => {
+                        self.poisoned = true;
+                        self.poison_close_pending = true;
+                        self.emit(EventKind::VerificationLost, cx);
+                    }
                 }
             }
             Marker::Osc { number: 9, payload } => match marker::parse_osc9(&payload) {
@@ -1133,6 +1179,7 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
     }
 
     pub(crate) fn tick(&mut self, cx: &mut Cx<'_>) {
+        // `finish_call` reports the rows that were held.
         self.expire_sync(cx);
         if self.idle_deadline().is_some_and(|deadline| deadline <= cx.now) {
             self.idle_split_pending = true;
@@ -1175,6 +1222,7 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
     /// The child exited or the PTY was lost: everything closes (spec §5.4).
     pub(crate) fn end(&mut self, cx: &mut Cx<'_>) {
         self.idle_split_pending = false;
+        self.poison_close_pending = false;
         // Cancel a sequence or character that was cut off. What the screen makes of it (a
         // replacement character) still belongs to the region that received the bytes.
         self.watch.cancel();

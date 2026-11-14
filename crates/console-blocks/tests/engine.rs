@@ -1,11 +1,12 @@
 //! The session engine with the real VT backend (spec §5.3, §5.5, §5.7, §6.4, §13.2;
 //! Scenarios A, E, F, M). The numbered comments refer to the required tests of WP M1-13.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use console_blocks::engine::{
     CommandText, Desync, EngineConfig, EngineDiagnostic, EngineEvent, EventKind, FEED_SLICE,
-    SessionEngine, VerifiedEvent, VerifiedMarker,
+    MarkerVerifier, SessionEngine, Verification, VerifiedEvent, VerifiedMarker,
 };
 use console_blocks::{
     BlockEntry, BlockHistory, CommandRecord, IgnoreReason, MarkerKind, MarkerTag, RowStore,
@@ -43,9 +44,23 @@ fn sequential_ids() -> impl FnMut() -> BlockId + Send + 'static {
     }
 }
 
-/// A scripted stand-in for `console_shell::parse_verified`: `<nonce>[@aid];<verb>[;arg…]`
-/// with plain-text arguments.
-fn fake_verifier(payload: &str) -> Option<VerifiedMarker> {
+/// A scripted stand-in for the verifier of `console-shell`: `<nonce>[@aid];<verb>[;arg…]`
+/// with plain-text arguments. The verb `!` stands for whatever makes the real verifier give
+/// up on the session (a second hello with the bootstrap token).
+fn fake_verifier(payload: &str) -> Verification {
+    match parse_fake(payload) {
+        Some(FakePayload::Poison) => Verification::Poisoned,
+        Some(FakePayload::Marker(marker)) => Verification::Verified(marker),
+        None => Verification::Rejected,
+    }
+}
+
+enum FakePayload {
+    Marker(VerifiedMarker),
+    Poison,
+}
+
+fn parse_fake(payload: &str) -> Option<FakePayload> {
     let mut fields = payload.split(';');
     let head = fields.next()?;
     let (nonce, aid) = match head.split_once('@') {
@@ -58,6 +73,7 @@ fn fake_verifier(payload: &str) -> Option<VerifiedMarker> {
     let verb = fields.next()?;
     let arg = fields.next();
     let event = match verb {
+        "!" => return Some(FakePayload::Poison),
         "H" => VerifiedEvent::Hello { shell: arg?.to_owned(), version: fields.next()?.to_owned() },
         "P" => VerifiedEvent::PromptStart,
         "I" => VerifiedEvent::InputStart { prompt_level: false },
@@ -68,7 +84,7 @@ fn fake_verifier(payload: &str) -> Option<VerifiedMarker> {
         "W" => VerifiedEvent::Cwd(arg?.to_owned()),
         _ => VerifiedEvent::Other,
     };
-    Some(VerifiedMarker { aid, event })
+    Some(FakePayload::Marker(VerifiedMarker { aid, event }))
 }
 
 /// A verified marker (OSC 7711 with the session nonce).
@@ -103,6 +119,8 @@ struct Rig {
     now: Timestamp,
     /// Largest and smallest number of bytes one `feed` call consumed.
     step_range: (usize, usize),
+    /// Most work units one `feed` call used.
+    most_work: usize,
 }
 
 impl Rig {
@@ -111,20 +129,20 @@ impl Rig {
     }
 
     fn with_config(config: EngineConfig) -> Self {
-        let engine = Engine::new(
-            ResourceId::new(),
-            DocumentId::new(),
-            config,
-            Box::new(fake_verifier),
-            sequential_ids(),
-        )
-        .expect("a screen");
+        Self::with_verifier(config, Box::new(fake_verifier))
+    }
+
+    fn with_verifier(config: EngineConfig, verifier: Box<dyn MarkerVerifier>) -> Self {
+        let engine =
+            Engine::new(ResourceId::new(), DocumentId::new(), config, verifier, sequential_ids())
+                .expect("a screen");
         Self {
             engine,
             events: Vec::new(),
             replies: Vec::new(),
             now: T0,
             step_range: (0, usize::MAX),
+            most_work: 0,
         }
     }
 
@@ -135,6 +153,7 @@ impl Rig {
             let used = self.engine.feed(rest, self.now, &mut self.events, &mut self.replies);
             assert!(used > 0 && used <= rest.len(), "feed must make progress: {used}");
             self.step_range = (self.step_range.0.max(used), self.step_range.1.min(used));
+            self.most_work = self.most_work.max(self.engine.last_feed_work());
             rest = &rest[used..];
         }
         self.engine.document().validate().expect("a valid document");
@@ -774,6 +793,87 @@ fn ten_thousand_lines_are_all_kept_in_order() {
     assert_eq!(desyncs(&rig.events), []);
 }
 
+// ---- on any store ------------------------------------------------------------------------
+
+fn engine_on<S: RowStore + Default>(cols: u16, rows: u16) -> SessionEngine<AlacrittyScreen, S> {
+    SessionEngine::new(
+        ResourceId::new(),
+        DocumentId::new(),
+        config(cols, rows),
+        Box::new(fake_verifier),
+        sequential_ids(),
+    )
+    .expect("a screen")
+}
+
+/// Feeds everything and returns the events.
+fn drive<S: RowStore + Default>(
+    engine: &mut SessionEngine<AlacrittyScreen, S>,
+    bytes: impl AsRef<[u8]>,
+) -> Vec<EngineEvent> {
+    let (mut events, mut replies) = (Vec::new(), Vec::new());
+    let mut rest = bytes.as_ref();
+    while !rest.is_empty() {
+        let used = engine.feed(rest, T0, &mut events, &mut replies);
+        assert!(used > 0 && used <= rest.len());
+        rest = &rest[used..];
+    }
+    events
+}
+
+/// Review finding 1 and its neighbours: rows that leave the hidden primary grid while the
+/// alt screen is shown are kept, whatever happens before the alt screen ends.
+fn resizes_during_the_alt_screen_lose_no_row<S: RowStore + Default>() {
+    let lines: String = (0..6).map(|n| format!("l{n}\r\n")).collect();
+    let command = [v("P"), "$ ".into(), v("X;cat"), lines].concat();
+    let all = ["l0", "l1", "l2", "l3", "l4", "l5"];
+    let output = id(3);
+    let mut events = Vec::new();
+
+    // Shrink, grow, and shrink again; then the program leaves the alt screen.
+    let mut engine = engine_on::<S>(20, 6);
+    drive(&mut engine, &command);
+    drive(&mut engine, "\x1b[?1049hTUI");
+    for (cols, rows) in [(20, 3), (20, 8), (20, 2)] {
+        engine.resize(cols, rows, T0, &mut events);
+        assert_eq!(logical_lines(&mut engine, output, 20)[..6], all, "while hidden");
+    }
+    drive(&mut engine, "\x1b[?1049l");
+    assert_eq!(logical_lines(&mut engine, output, 20), [&all[..], &[""]].concat());
+    drive(&mut engine, ["end\r\n".to_owned(), v("E;0")].concat());
+    assert_eq!(logical_lines(&mut engine, output, 20), [&all[..], &["end"]].concat());
+
+    // The block closes before the alt screen ends: its rows are complete at once, and the
+    // rows the leaving sequence brings out later are not added a second time.
+    let mut engine = engine_on::<S>(20, 6);
+    drive(&mut engine, &command);
+    drive(&mut engine, "\x1b[?1049hTUI");
+    engine.resize(20, 3, T0, &mut events);
+    drive(&mut engine, v("E;1"));
+    assert_eq!(logical_lines(&mut engine, output, 20), all);
+    drive(&mut engine, ["\x1b[?1049l".to_owned(), v("P"), "$ next".into()].concat());
+    assert_eq!(logical_lines(&mut engine, output, 20), all);
+    assert_eq!(logical_lines(&mut engine, id(4), 20), ["$ next"]);
+
+    // The width changes too: the hidden grid is reflowed, and no character is lost.
+    let long = "0123456789abcdefghij0123456789";
+    let mut engine = engine_on::<S>(20, 6);
+    drive(&mut engine, [v("P"), "$ ".into(), v("X;cat"), format!("{long}\r\nshort\r\n")].concat());
+    drive(&mut engine, "\x1b[?1049hTUI");
+    engine.resize(10, 4, T0, &mut events);
+    engine.resize(40, 3, T0, &mut events);
+    drive(&mut engine, "\x1b[?1049l");
+    drive(&mut engine, ["end\r\n".to_owned(), v("E;0")].concat());
+    assert_eq!(logical_lines(&mut engine, output, 40), [long, "short", "end"]);
+    assert_eq!(desyncs(&events), []);
+}
+
+#[test]
+fn resizes_during_the_alt_screen_lose_no_row_on_either_store() {
+    resizes_during_the_alt_screen_lose_no_row::<SimpleRowStore>();
+    resizes_during_the_alt_screen_lose_no_row::<BlockHistory>();
+}
+
 // ---- 1 and 8 again, with the reflowing history ------------------------------------------
 
 /// The text of each logical line of a block laid out `cols` wide: rows joined by their
@@ -1063,6 +1163,30 @@ fn a_synchronized_update_holds_row_events_until_it_ends_or_times_out() {
     );
 }
 
+#[test]
+fn an_overdue_synchronized_update_ends_at_the_next_feed_without_a_tick() {
+    // A busy worker that only feeds must not hold rows back beyond the timeout plus one call.
+    let mut rig = Rig::new(40, 6);
+    rig.feed([v("P"), "$ ".into(), v("X;draw"), "\x1b[?2026hone\r\n".into()].concat());
+    let output = id(3);
+    rig.take();
+    rig.now = Timestamp(T0.0 + 149);
+    rig.feed("two\r\n");
+    assert_eq!(rig.take(), [], "within the timeout");
+    rig.now = Timestamp(T0.0 + 150);
+    rig.feed("three\r\n");
+    assert_eq!(
+        rig.take(),
+        [rows_changed(output, 0, 3), EventKind::ModesChanged, rows_changed(output, 0, 4)],
+        "what was held is reported first, then this call's rows"
+    );
+    assert!(!rig.engine.modes().synchronized_update);
+    // The program is still inside its update and says so again: a new hold begins.
+    rig.feed("\x1b[?2026hfour");
+    assert_eq!(rig.take(), [EventKind::ModesChanged]);
+    assert_eq!(rig.engine.next_deadline(), Some(Timestamp(T0.0 + 300)));
+}
+
 // ---- 11. carry-over ----------------------------------------------------------------------
 
 #[test]
@@ -1286,6 +1410,90 @@ fn only_the_nonce_channel_yields_verified_blocks() {
     assert_eq!((exit.value, exit.trust), (ExitInfo::Code(5), Trust::Verified));
 }
 
+#[test]
+fn a_poisoned_verifier_ends_verification_for_the_rest_of_the_session() {
+    // ADR-008 Amendment B: the verifier gives up on its sixth payload (a second hello).
+    let mut calls = 0;
+    let verifier = move |payload: &str| {
+        calls += 1;
+        if calls == 6 { Verification::Poisoned } else { fake_verifier(payload) }
+    };
+    let mut rig = Rig::with_verifier(config(40, 6), Box::new(verifier));
+    rig.feed([v("P"), "$ ".into(), v("X;ls"), "a\r\n".into(), v("E;0")].concat());
+    rig.feed([v("P"), "$ ".into(), v("X;sleep 9"), "partial".into()].concat());
+    assert_eq!(rig.kinds(), [Prompt, Command, TerminalOutput, Prompt, Command, TerminalOutput]);
+    let before: Vec<BlockEntry> = rig.engine.document().blocks().take(4).cloned().collect();
+    let rows_before: Vec<Vec<Row>> = (1..=4).map(|n| rig.all_rows(id(n))).collect();
+    rig.take();
+
+    rig.feed(v("H;sh;1"));
+    assert_eq!(
+        rig.take_structural(),
+        [
+            EventKind::VerificationLost,
+            EventKind::BlockClosed { id: id(6), lifecycle: BlockLifecycle::Interrupted },
+            EventKind::BlockMetaChanged { id: id(5) },
+            EventKind::BlockClosed { id: id(5), lifecycle: BlockLifecycle::Interrupted },
+        ],
+        "the open command ends as it does when its shell is gone"
+    );
+    assert_eq!(rig.texts(id(6)), ["partial"]);
+    let exit = rig.entry(id(5)).command.clone().and_then(|c| c.exit).expect("an end");
+    assert_eq!((exit.value, exit.trust), (ExitInfo::Unknown, Trust::Unverified));
+    assert_eq!(rig.entry(id(5)).envelope.trust, Trust::Verified, "what was verified stays so");
+    assert_eq!(rig.engine.segmentation().phase, SegPhase::NotIntegrated);
+
+    // Later payloads are rejected, even ones that would verify: nothing is opened by them,
+    // and the session goes on without integration.
+    rig.feed([v("P"), "$ ".into(), v("X;rm -rf"), "out\r\n".into(), v("E;0"), v("!")].concat());
+    let rejected = EventKind::Diagnostic(EngineDiagnostic::PrivateMarkerRejected);
+    let events = rig.take_structural();
+    assert_eq!(events.iter().filter(|kind| **kind == rejected).count(), 4);
+    assert!(!events.contains(&EventKind::VerificationLost), "reported once");
+    assert_eq!(rig.kinds()[6..], [GenericOutput]);
+    assert_eq!(rig.entry(id(7)).envelope.trust, Trust::Unverified);
+    assert_eq!(rig.texts(id(7)), ["$ out", ""]);
+
+    // Open-channel markers still form contexts, unverified as always.
+    rig.feed([o("A"), "% ".into(), o("C"), "x\r\n".into(), o("D;0")].concat());
+    assert_eq!(rig.kinds()[7..], [Prompt, Command, TerminalOutput]);
+    assert!(
+        rig.engine.document().blocks().skip(6).all(|e| e.envelope.trust == Trust::Unverified),
+        "no verified block after the verifier gave up"
+    );
+    // Blocks closed before are unchanged.
+    let after: Vec<BlockEntry> = rig.engine.document().blocks().take(4).cloned().collect();
+    assert_eq!(after, before);
+    let rows_after: Vec<Vec<Row>> = (1..=4).map(|n| rig.all_rows(id(n))).collect();
+    assert_eq!(rows_after, rows_before);
+}
+
+#[test]
+fn verification_lost_during_the_alt_screen_ends_the_contexts_when_it_is_left() {
+    let mut rig = Rig::new(40, 6);
+    rig.feed([v("P"), "$ ".into(), v("X;vi"), "\x1b[?1049hTUI".into()].concat());
+    rig.take();
+    rig.feed(v("!"));
+    assert_eq!(rig.take_structural(), [EventKind::VerificationLost]);
+    assert!(rig.engine.alt_screen_rows().is_some(), "the program keeps its screen");
+    rig.feed(v("E;0"));
+    assert_eq!(rig.entry(id(2)).envelope.lifecycle, BlockLifecycle::Active, "rejected");
+    rig.take();
+    rig.feed("\x1b[?1049l");
+    assert_eq!(
+        rig.take_structural(),
+        [
+            EventKind::AltScreen { active: false },
+            EventKind::BlockClosed { id: id(3), lifecycle: BlockLifecycle::Interrupted },
+            EventKind::BlockMetaChanged { id: id(2) },
+            EventKind::BlockClosed { id: id(2), lifecycle: BlockLifecycle::Interrupted },
+        ]
+    );
+    rig.feed("after");
+    assert_eq!(rig.kinds(), [Prompt, Command, TerminalOutput, GenericOutput]);
+    assert_eq!(desyncs(&rig.events), []);
+}
+
 // ---- 14. query replies -------------------------------------------------------------------
 
 #[test]
@@ -1451,6 +1659,74 @@ fn bytes_that_show_nothing_open_no_block() {
     // Inside an open region every byte is counted.
     rig.feed([v("P"), "$ ".into(), "\x1b[?25l\x1b[?25h".into()].concat());
     assert_eq!(rig.entry(id(7)).output_bytes, 14);
+}
+
+#[test]
+fn cursor_movement_alone_opens_no_block_and_the_next_region_starts_clean() {
+    let mut rig = Rig::new(40, 6);
+    rig.feed([v("P"), "$ ".into(), v("X;true"), v("E;0")].concat());
+    assert_eq!(rig.kinds(), [Prompt, Command, TerminalOutput]);
+    // A prompt redraw that only moves the cursor and erases: nothing to show, so no block.
+    rig.feed("\r\x1b[K\x1b[3B\x1b[10C\x1b[A\n\x1b[J\x08\t");
+    assert_eq!(rig.kinds(), [Prompt, Command, TerminalOutput]);
+    // Restoring the cursor, origin mode, and column mode move the cursor or erase.
+    rig.feed("\x1b[4;7H\x1b[?1048h\x1b[H\x1b[?1048l\x1b[2;3r\x1b[?6h");
+    assert_eq!(rig.kinds(), [Prompt, Command, TerminalOutput]);
+    // The next region still starts at the top left of a clean screen.
+    rig.feed([v("P"), "$ ".into()].concat());
+    assert_eq!(rig.kinds(), [Prompt, Command, TerminalOutput, Prompt]);
+    assert_eq!(rig.texts(id(4)), ["$"]);
+    let (block, row, cursor) = rig.engine.cursor().expect("a cursor");
+    assert_eq!((block, row, cursor.row, cursor.col), (id(4), 0, 0, 2));
+
+    // Cursor movement before the first character of a region is in effect for it.
+    rig.feed([v("X;true"), v("E;0"), "\r\n\x1b[5C".into()].concat());
+    assert_eq!(rig.kinds().len(), 6, "no block yet");
+    rig.feed("x");
+    assert_eq!(rig.kinds()[6], GenericOutput);
+    assert_eq!(rig.texts(id(7)), ["", "     x"]);
+    assert_eq!(rig.entry(id(7)).output_bytes, 7, "the bytes before it are counted with it");
+
+    // A command region that saw only cursor movement leaves no trace on the next region.
+    rig.feed([v("P"), v("X;tput cup"), "\x1b[4;9H".into(), v("E;0"), v("P"), "$ ".into()].concat());
+    let prompt = rig.engine.document().blocks().last().expect("a block").envelope.id;
+    assert_eq!(rig.texts(prompt), ["$"]);
+    assert_eq!(rig.engine.cursor().map(|(_, row, cursor)| (row, cursor.col)), Some((0, 2)));
+    assert_eq!(desyncs(&rig.events), []);
+}
+
+#[test]
+fn without_integration_blank_lines_alone_open_no_block() {
+    let mut rig = Rig::new(40, 6);
+    rig.feed("\r\n\r\n");
+    assert_eq!(rig.kinds(), [BlockKind::Prompt; 0]);
+    rig.feed("x");
+    assert_eq!(rig.kinds(), [GenericOutput]);
+    assert_eq!(rig.texts(id(1)), ["", "", "x"], "the lines above it are part of the block");
+}
+
+#[test]
+fn the_saved_cursor_of_a_new_region_is_its_top_left_corner() {
+    // The clean ends with DECSC, so `ESC 8` cannot jump to a position of the old region.
+    let mut rig = Rig::new(40, 6);
+    rig.feed(
+        [v("P"), "$ ".into(), v("X;one"), "\r\n\r\n   \x1b7saved here".into(), v("E;0")].concat(),
+    );
+    rig.feed([v("P"), "$ ".into(), v("X;two"), "ab\x1b8Z".into()].concat());
+    assert_eq!(rig.texts(id(6)), ["Zb"]);
+    // A region that saves for itself gets its own position back.
+    rig.feed("\r\n12\x1b7345\x1b8X");
+    assert_eq!(rig.texts(id(6)), ["Zb", "12X45"]);
+}
+
+#[test]
+fn rep_after_a_boundary_repeats_the_previous_regions_character_known_difference() {
+    // The VT library never forgets the last printed character, and no sequence clears it
+    // (module documentation, "Known difference: REP"). This pins what happens.
+    let mut rig = Rig::new(40, 6);
+    rig.feed([v("P"), "$ ".into(), v("X;one"), "q".into(), v("E;0")].concat());
+    rig.feed([v("P"), v("X;two"), "\x1b[3b".into()].concat());
+    assert_eq!(rig.texts(id(5)), ["qqq"]);
 }
 
 #[test]
@@ -1661,26 +1937,86 @@ fn the_end_of_the_session_closes_everything_and_drops_no_byte() {
     assert_eq!(desyncs(&rig.events), []);
 }
 
+/// What one `feed` call may use beyond its budget, in work units: the one sequence of its
+/// last piece. Six grid units, the characters one REP repeats, and the rows one sequence
+/// can scroll off (module documentation, "Bounds").
+fn overshoot(cols: u16, rows: u16) -> usize {
+    let (cols, rows) = (usize::from(cols), usize::from(rows));
+    let grid = cols * rows / 16 + 64;
+    let row = cols / 16 + 1;
+    6 * grid + 65_535 + (131_070 / cols + 1 + rows) * row + 1
+}
+
 #[test]
 fn one_feed_call_does_bounded_work() {
-    // Plain text: at most `max_bytes_per_step` bytes per call.
-    let mut rig = Rig::with_config(EngineConfig { max_bytes_per_step: 2_500, ..config(40, 6) });
+    // Plain text: a call stops when its budget is used, counting the rows that scroll off.
+    let budget = 2_500;
+    let mut rig = Rig::with_config(EngineConfig { max_bytes_per_step: budget, ..config(40, 6) });
     let text = "all work and no play\r\n".repeat(1_000);
     rig.feed(&text);
-    assert_eq!(rig.step_range.0, 2_500);
+    assert!(rig.step_range.0 <= budget, "never more bytes than units");
+    assert!(rig.step_range.0 >= budget / 2, "most of the budget goes to the bytes");
+    assert!(rig.most_work >= budget && rig.most_work <= budget + overshoot(40, 6));
     assert_eq!(rig.texts(id(1)).len(), 1_001);
 
-    // Hand-overs of the screen cost extra, so a flood of markers yields earlier.
-    let mut rig = Rig::with_config(EngineConfig { max_bytes_per_step: 2_500, ..config(40, 6) });
+    // Hand-overs of the screen cost extra, so a flood of markers yields much earlier.
+    let mut rig = Rig::with_config(EngineConfig { max_bytes_per_step: budget, ..config(40, 6) });
     let flood = [o("A"), "x".into(), o("C"), "y".into(), o("D")].concat().repeat(400);
     rig.feed(&flood);
-    assert!(rig.step_range.0 <= FEED_SLICE, "a call stops after the slice that used the budget");
+    assert!(rig.step_range.0 <= FEED_SLICE / 2, "{:?}", rig.step_range);
+    assert!(rig.most_work <= budget + overshoot(40, 6));
     assert_eq!(rig.kinds().len(), 1_200);
     // Even a budget of nothing makes progress.
     let mut rig = Rig::with_config(EngineConfig { max_bytes_per_step: 0, ..config(40, 6) });
     rig.feed("ab");
     assert_eq!(rig.step_range, (1, 1));
     assert_eq!(rig.texts(id(1)), ["ab"]);
+}
+
+#[test]
+fn hostile_loops_on_the_largest_screen_stay_within_the_work_bound() {
+    // Units are counted, not time: every hand-over, clear, scroll, and grid-wide sequence is
+    // charged when it happens, and a call stops as soon as its budget is used.
+    let (cols, rows) = (1000, 500);
+    let budget = 10_000;
+    let bound = budget + overshoot(cols, rows);
+    let grid = usize::from(cols) * usize::from(rows) / 16 + 64;
+    let command = [v("P"), "$ ".into(), v("X;c")].concat().into_bytes();
+    let markers = [o("A"), "x".into(), o("C"), "y".into(), o("D")].concat().into_bytes();
+    // (name, stream, grid-wide operations it must be charged for at least)
+    let loops: Vec<(&str, Vec<u8>, usize)> = vec![
+        ("reset", b"x\x1bc".repeat(8), 8 * 4),
+        ("clear in a command", [command.clone(), b"\x1b[2J".repeat(10)].concat(), 10),
+        ("clear without integration", b"x\x1b[2J".repeat(8), 8 * 3),
+        ("scroll up", b"\x1b[9999S".repeat(10), 10 * 2),
+        ("erase and insert", b"\x1b[J\x1b[1J\x1b[99L\x1b[99M".repeat(4), 16),
+        ("markers", markers.repeat(5), 5 * 4),
+        ("alt screen", [command, b"z\x1b[?1049h\x1b[?1049l".repeat(8)].concat(), 8 * 3),
+        ("line feeds", vec![b'\n'; 2_000], 0),
+        ("repeat", b"x\x1b[65535b".to_vec(), 0),
+    ];
+    for (name, stream, grid_operations) in loops {
+        let config = EngineConfig { max_bytes_per_step: budget, ..config(cols, rows) };
+        let mut rig = Rig::with_config(config);
+        let mut rest: &[u8] = &stream;
+        let (mut calls, mut total) = (0, 0);
+        while !rest.is_empty() {
+            let used = rig.engine.feed(rest, T0, &mut rig.events, &mut rig.replies);
+            let work = rig.engine.last_feed_work();
+            assert!(used >= 1 && used <= rest.len(), "{name}: used {used}");
+            assert!(work <= bound, "{name}: {work} units in one call, bound {bound}");
+            rest = &rest[used..];
+            calls += 1;
+            total += work;
+            rig.events.clear();
+        }
+        assert!(
+            total >= stream.len() + grid_operations * grid,
+            "{name}: {total} units charged for {grid_operations} grid-wide operations"
+        );
+        // A grid unit is more than three budgets here, so no two of them share a call.
+        assert!(calls >= grid_operations / 6, "{name}: {calls} calls");
+    }
 }
 
 #[test]
@@ -1771,7 +2107,9 @@ fn marker_fragment() -> BoxedStrategy<Vec<u8>> {
         0 => o(kind).into_bytes(),
         aid => o(&format!("{kind};aid={aid}")).into_bytes(),
     });
-    let verbs = vec!["P", "I", "X;make", "X", "E;0", "E", "W;/w", "H;sh;1", "Q"];
+    // `!` makes the fake verifier give up on the session (ADR-008 Amendment B).
+    let verbs =
+        vec!["P", "I", "X;make", "X", "E;0", "E", "W;/w", "H;sh;1", "Q", "P", "X", "E;1", "!"];
     let verified = (proptest::sample::select(verbs), 0..3u8).prop_map(|(verb, aid)| match aid {
         0 => v(verb).into_bytes(),
         aid => format!("\x1b]7711;{NONCE}@{aid};{verb}\x07").into_bytes(),
@@ -1954,6 +2292,13 @@ fn hostile_fragment() -> BoxedStrategy<Vec<u8>> {
         1 => (1usize..400).prop_map(|count| b"\x1b[1;".repeat(count)),
         1 => (1usize..300).prop_map(|count| [o("A"), "x".into(), o("C")].concat().into_bytes().repeat(count)),
         1 => (1usize..300).prop_map(|count| b"x\x1b[2J".repeat(count)),
+        1 => (1usize..300).prop_map(|count| b"x\x1bc".repeat(count)),
+        1 => (1usize..300).prop_map(|count| b"\x1b[?1049hx\x1b[?1049ly".repeat(count)),
+        1 => (1usize..300).prop_map(|count| b"\x1b[9999S".repeat(count)),
+        1 => (1usize..600).prop_map(|count| b"\x1b[S".repeat(count)),
+        1 => (1usize..200).prop_map(|count| {
+            [v("P"), "x".into(), v("X;c"), "y".into(), v("E")].concat().into_bytes().repeat(count)
+        }),
         2 => proptest::collection::vec(any::<u8>(), 1..200),
         1 => (1usize..2_000).prop_map(|count| vec![b'\n'; count]),
     ]
@@ -1975,7 +2320,7 @@ fn visible(text: &str) -> String {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 1000, ..ProptestConfig::default() })]
+    #![proptest_config(ProptestConfig { cases: 3000, ..ProptestConfig::default() })]
 
     /// (a) The result does not depend on how the stream is cut into `feed` calls
     /// (spec §5.3): same document, same rows, same events (but for the coalesced hints).
@@ -2047,10 +2392,11 @@ proptest! {
 
 proptest! {
     // Heavier cases: each stream can scroll hundreds of thousands of rows.
-    #![proptest_config(ProptestConfig { cases: 128, ..ProptestConfig::default() })]
+    #![proptest_config(ProptestConfig { cases: 256, ..ProptestConfig::default() })]
 
-    /// (c) Hostile streams neither panic nor grow the engine's own memory, and every call
-    /// stays within its budget (spec §5.6, §6.4).
+    /// (c) Hostile streams do not panic; the engine's own memory does not grow with them;
+    /// document and stores stay within what the input can produce; and every call stays
+    /// within its work bound (spec §5.6, §6.4).
     #[test]
     fn hostile_streams_stay_within_bounds(
         parts in proptest::collection::vec(hostile_fragment(), 0..24),
@@ -2058,36 +2404,152 @@ proptest! {
         size in prop_oneof![Just((20u16, 6u16)), Just((2, 1)), Just((80, 24)), Just((300, 3))],
     ) {
         let stream: Vec<u8> = parts.concat();
+        let (cols, rows) = (usize::from(size.0), usize::from(size.1));
         let config = EngineConfig { max_bytes_per_step: step, ..config(size.0, size.1) };
         let mut rig = Rig::with_config(config);
         // The engine's own buffers: scanner (payload limit + 16), OSC prefix and titles,
         // the parked grid, replies, the action scratch buffer. Nothing scales with the input.
-        let cells = usize::from(size.0) * usize::from(size.1);
-        let bound = 8_192 + 16 + 2 * 4_096 + 18 * 8_192 + cells * 256 + 4_096 + 64 * 1024;
+        let transient = 8_192 + 16 + 2 * 4_096 + 18 * 8_192 + cols * rows * 256 + 4_096 + 64 * 1024;
+        let work_bound = step.max(1) + overshoot(size.0, size.1);
         let mut rest: &[u8] = &stream;
         while !rest.is_empty() {
             let used = rig.engine.feed(rest, T0, &mut rig.events, &mut rig.replies);
             prop_assert!(used >= 1 && used <= step.max(1) && used <= rest.len(), "used {}", used);
+            let work = rig.engine.last_feed_work();
+            prop_assert!(work <= work_bound, "{} units, bound {}", work, work_bound);
             rest = &rest[used..];
             let memory = rig.engine.memory();
-            prop_assert!(memory.transient_bytes <= bound, "{} > {}", memory.transient_bytes, bound);
+            prop_assert!(memory.transient_bytes <= transient, "{}", memory.transient_bytes);
             rig.events.clear();
             rig.replies.clear();
         }
-        // A block needs at least three bytes of input (`x`, then `ESC c`).
-        prop_assert!(rig.engine.memory().blocks <= stream.len() / 3 + 1);
         rig.engine.document().validate().expect("a valid document");
+
+        // The document: a block needs at least three bytes of input (`x`, then `ESC c`), and
+        // holds its entry, its index slot, and at most a command line and a working
+        // directory within the payload limit (their buffers may be twice that).
+        let memory = rig.engine.memory();
+        prop_assert!(memory.blocks <= stream.len() / 3 + 1);
+        let per_block =
+            std::mem::size_of::<BlockEntry>() + 48 + 4 * SegLimits::DEFAULT_MAX_PAYLOAD_BYTES;
+        prop_assert!(memory.document_bytes >= memory.blocks * std::mem::size_of::<BlockEntry>());
+        prop_assert!(memory.document_bytes <= memory.blocks * per_block);
+
+        // The stores: one input byte puts at most a screen of rows into history (a scroll
+        // sequence) or the rows a REP of double-width characters fills; a row holds at most
+        // `cols` cells of one character with up to 32 marks and one style run each.
+        let ids: Vec<BlockId> =
+            rig.engine.document().blocks().map(|entry| entry.envelope.id).collect();
+        let stored: usize = ids
+            .iter()
+            .map(|block| rig.engine.store(*block).map_or(0, |store| store.as_slice().len()))
+            .sum();
+        let row_bound = stream.len() * (rows + 16_384 / cols + 2) + rows;
+        prop_assert!(stored <= row_bound, "{} rows stored, bound {}", stored, row_bound);
+        prop_assert!(memory.store_bytes <= stored * (cols * 312 + 64));
+        let listed: usize = memory.block_store_bytes.iter().map(|(_, bytes)| bytes).sum();
+        prop_assert_eq!(listed, memory.store_bytes);
+
         rig.engine.resize(7, 3, T0, &mut rig.events);
         rig.engine.tick(Timestamp(u64::MAX), &mut rig.events);
         rig.end();
-        prop_assert!(rig.engine.memory().transient_bytes <= bound);
+        prop_assert!(rig.engine.memory().transient_bytes <= transient);
         prop_assert!(rig.engine.document().blocks().all(|e| e.envelope.lifecycle.is_closed()));
     }
 
 }
 
+/// The client of the hint-coverage property: it holds the rows of every block at the PTY
+/// width and re-reads only what `RowsChanged` names. After a resize it lays out closed
+/// blocks anew, as the module documentation says a client must.
+fn follow_hints(
+    engine: &mut SessionEngine<AlacrittyScreen, BlockHistory>,
+    held: &mut HashMap<BlockId, Vec<Row>>,
+    events: &mut Vec<EngineEvent>,
+    resized: bool,
+) -> Result<(), TestCaseError> {
+    prop_assert_eq!(desyncs(events), []);
+    let cols = engine.size().0;
+    let blocks: Vec<(BlockId, bool)> = engine
+        .document()
+        .blocks()
+        .map(|entry| (entry.envelope.id, entry.envelope.lifecycle.is_closed()))
+        .collect();
+    if resized {
+        for (block, closed) in &blocks {
+            if *closed {
+                held.insert(*block, engine.rows(*block, cols, 0, u32::MAX).expect("the block"));
+            }
+        }
+    }
+    for event in events.drain(..) {
+        if let EventKind::RowsChanged { block, first_row, .. } = event.kind {
+            let rows = held.entry(block).or_default();
+            prop_assert!(
+                first_row <= rows.len() as u64,
+                "a hint from row {} for a client that holds {} rows",
+                first_row,
+                rows.len()
+            );
+            rows.truncate(first_row as usize);
+            rows.extend(engine.rows(block, cols, first_row, u32::MAX).expect("the block"));
+        }
+    }
+    // During a synchronized update the hints are held back, and so is the comparison.
+    if !engine.modes().synchronized_update {
+        for (block, _) in blocks {
+            let all = engine.rows(block, cols, 0, u32::MAX).expect("the block");
+            let have = held.get(&block).cloned().unwrap_or_default();
+            prop_assert_eq!(have, all, "block {} at {} columns", block, cols);
+        }
+    }
+    Ok(())
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 1000, ..ProptestConfig::default() })]
+    #![proptest_config(ProptestConfig { cases: 3000, ..ProptestConfig::default() })]
+
+    /// Hint coverage: a client that re-reads exactly the rows `RowsChanged` names, on the
+    /// reflowing history and across resizes, always holds what a full read returns. This is
+    /// what makes it safe to leave the hints out of property (a).
+    #[test]
+    fn a_client_that_follows_the_row_hints_holds_every_row(
+        stream in any_stream(40),
+        cuts in cuts(),
+        resizes in proptest::collection::vec((any::<usize>(), 2u16..30, 1u16..8), 0..4),
+    ) {
+        let mut engine = engine_on::<BlockHistory>(20, 6);
+        let mut held = HashMap::new();
+        let (mut events, mut replies) = (Vec::new(), Vec::new());
+        let mut cuts: Vec<usize> = cuts.iter().map(|cut| cut % (stream.len() + 1)).collect();
+        cuts.push(stream.len());
+        cuts.sort_unstable();
+        let steps = cuts.len();
+        let mut start = 0;
+        for (step, cut) in cuts.into_iter().enumerate() {
+            let mut rest = &stream[start..cut];
+            start = cut;
+            while !rest.is_empty() {
+                let used = engine.feed(rest, T0, &mut events, &mut replies);
+                rest = &rest[used..];
+            }
+            follow_hints(&mut engine, &mut held, &mut events, false)?;
+            for (at, cols, rows) in &resizes {
+                if at % steps == step {
+                    engine.resize(*cols, *rows, T0, &mut events);
+                    follow_hints(&mut engine, &mut held, &mut events, true)?;
+                }
+            }
+        }
+        engine.tick(Timestamp(u64::MAX), &mut events);
+        follow_hints(&mut engine, &mut held, &mut events, false)?;
+        engine.session_ended(T0, &mut events);
+        follow_hints(&mut engine, &mut held, &mut events, false)?;
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 3000, ..ProptestConfig::default() })]
 
     /// (d) Every event names a block that is in the document, revisions only grow, row
     /// hints match what can be read, and a closed block never changes again (spec §5.3).

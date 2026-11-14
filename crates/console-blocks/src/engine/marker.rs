@@ -20,24 +20,39 @@
 use crate::input::{MarkerKind, ShellMarker};
 use console_terminal::Osc133Kind;
 
-/// Checks payloads of the Console-private OSC 7711 against the session nonce (ADR-008).
+/// Checks payloads of the Console-private OSC 7711 (ADR-008, Amendment B).
 ///
-/// The engine does not know the nonce or the payload format: `console-shell` owns both. The
-/// daemon passes an implementation to [`crate::engine::SessionEngine::new`].
+/// The engine knows neither the bootstrap token, nor the nonce, nor the payload format:
+/// `console-shell` owns them, and with them the state "token unused, nonce learned,
+/// poisoned". The daemon passes an implementation to
+/// [`crate::engine::SessionEngine::new`]. Every OSC 7711 payload, the hello included, goes
+/// to the verifier and nowhere else: the engine never stores, logs, or exposes it.
 pub trait MarkerVerifier {
-    /// Checks `payload`, the text after `7711;`, and decodes it.
-    ///
-    /// Returns `None` when the payload does not carry this session's nonce or is malformed:
-    /// the sequence is then ignored with a diagnostic and never downgraded to an unverified
-    /// marker (ADR-008 §4).
-    fn verify(&self, payload: &str) -> Option<VerifiedMarker>;
+    /// Checks `payload`, the text after `7711;`, and decodes it. The verifier is stateful
+    /// (the hello rekeys it), hence `&mut self`.
+    fn verify(&mut self, payload: &str) -> Verification;
+}
+
+/// What a [`MarkerVerifier`] makes of one OSC 7711 payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verification {
+    /// Authenticated: the marker takes effect on the verified channel.
+    Verified(VerifiedMarker),
+    /// Not authenticated, or malformed: the sequence is ignored with a diagnostic and never
+    /// downgraded to an unverified marker (ADR-008 §4).
+    Rejected,
+    /// The verifier can no longer tell the shell from an impostor (a second hello with the
+    /// bootstrap token): nothing on the verified channel is trusted for the rest of the
+    /// session. The engine stops asking; see "Verification lost" in the `engine`
+    /// documentation.
+    Poisoned,
 }
 
 impl<F> MarkerVerifier for F
 where
-    F: Fn(&str) -> Option<VerifiedMarker>,
+    F: FnMut(&str) -> Verification,
 {
-    fn verify(&self, payload: &str) -> Option<VerifiedMarker> {
+    fn verify(&mut self, payload: &str) -> Verification {
         self(payload)
     }
 }
@@ -47,12 +62,12 @@ where
 pub struct RejectAll;
 
 impl MarkerVerifier for RejectAll {
-    fn verify(&self, _payload: &str) -> Option<VerifiedMarker> {
-        None
+    fn verify(&mut self, _payload: &str) -> Verification {
+        Verification::Rejected
     }
 }
 
-/// An OSC 7711 payload that carried the session nonce (ADR-008).
+/// An OSC 7711 payload that the verifier authenticated (ADR-008).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedMarker {
     /// The emitting shell, normally its PID (spec §5.4 rule 3).
