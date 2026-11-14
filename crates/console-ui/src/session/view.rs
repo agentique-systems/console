@@ -25,7 +25,9 @@ use super::geometry::SizeSettle;
 use super::options::{SessionViewOptions, SessionViewStats};
 use super::transport::{SessionMessage, SessionRequest, SessionTransport};
 use crate::blocks::{BlockAction, BlockTheme};
-use crate::input::{InputRequest, KEY_CONTEXT as TERMINAL_CONTEXT, PasteRisk, TerminalInput};
+use crate::input::{
+    InputRequest, KEY_CONTEXT as TERMINAL_CONTEXT, PasteRisk, TerminalInput, TerminalInputHandler,
+};
 use crate::terminal::{CellMetrics, GridCache, TerminalTheme, default_terminal_font};
 
 actions!(
@@ -502,6 +504,14 @@ impl SessionView {
     /// Pastes the text of the platform clipboard, like [`paste`](Self::paste).
     pub fn paste_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.input.paste_clipboard(window, cx);
+    }
+
+    /// The handler the platform's text input and input methods talk to (spec §7.4). The view
+    /// registers one itself while the terminal has the focus; this one shares its state, for
+    /// an owner that routes text input on its own, and for tests.
+    #[must_use]
+    pub fn input_handler(&self) -> TerminalInputHandler {
+        self.input.input_handler()
     }
 
     // ---- scrolling -------------------------------------------------------------------------

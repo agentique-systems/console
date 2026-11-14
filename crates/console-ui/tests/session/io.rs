@@ -6,13 +6,14 @@ use console_render::document::{Request, SyncState};
 use console_ui::blocks::{BlockAction, header_id};
 use console_ui::input::PasteRisk;
 use console_ui::session::{
-    PendingPaste, SessionMessage, SessionRequest, jump_id, rows_id, status_id, sync_text,
+    PendingPaste, SessionMessage, SessionRequest, jump_id, preedit_id, rows_id, status_id,
+    sync_text,
 };
 use console_ui::terminal::{REGION_TEXT_MAX_BYTES, grid_size_for, region_text};
-use gpui::{Focusable, Modifiers, MouseButton, TestAppContext, point, px, size};
+use gpui::{Focusable, InputHandler, Modifiers, MouseButton, TestAppContext, point, px, size};
 
 use super::fake::{Block, Daemon, bid, cursor};
-use super::{Answers, Fixture, PANE, options, shown};
+use super::{Answers, Fixture, PANE, assert_px, options, shown};
 
 fn history(blocks: u64) -> Daemon {
     Daemon::with((1..=blocks).map(|n| Block::generated(n, 5)).collect())
@@ -151,6 +152,12 @@ fn typed_keys_reach_the_transport_as_bytes(cx: &mut TestAppContext) {
     assert_eq!(t.input_since(sent), b"ls\r");
     t.keys("ctrl-c");
     assert_eq!(t.input_since(sent), b"ls\r\x03");
+    // Tab, Home and End are bound for the chrome only: in the terminal they are the
+    // session's (completion, line editing).
+    let sent = t.sent().len();
+    t.keys("tab home end");
+    assert_eq!(t.input_since(sent), b"\t\x1b[H\x1b[F");
+    assert!(t.following(), "the view did not scroll");
 
     // Plain paging keys are the session's; with Shift they scroll the view (the binding
     // contract of `default_key_bindings`).
@@ -275,6 +282,38 @@ fn the_mouse_and_the_wheel_go_where_the_modes_say(cx: &mut TestAppContext) {
     let message = t.daemon.alt_screen_off();
     t.deliver(message);
     assert_eq!(t.frame().blocks[0].top, before.blocks[0].top, "the list is where it was");
+}
+
+#[gpui::test]
+fn the_preedit_text_is_drawn_at_the_cursor_and_never_sent(cx: &mut TestAppContext) {
+    // A prompt that holds the cursor in its third column.
+    let prompt = Block::prompt(2, "$ ").with(|info| {
+        info.lifecycle = pb::BlockLifecycle::Active as i32;
+        info.cursor = Some(cursor(2, 0));
+    });
+    let mut t = Fixture::open(cx, Daemon::with(vec![Block::output(1, &["hello"]), prompt]));
+    t.focus();
+    let document = t.daemon.document;
+    assert!(t.bounds(preedit_id(document)).is_none(), "no composition, no preedit text");
+
+    // The input method composes: the preedit string stands at the cursor's cell.
+    let sent = t.sent().len();
+    let mut ime = t.session.read_with(&t.cx, |view, _| view.input_handler());
+    t.cx.update(|window, cx| ime.replace_and_mark_text_in_range(None, "にほ", None, window, cx));
+    t.settle();
+    let metrics = t.metrics();
+    let preedit = t.bounds(preedit_id(document)).expect("the preedit text is painted");
+    let rows = t.bounds(rows_id(bid(2))).expect("the prompt is painted");
+    assert_px(preedit.left(), metrics.cell_width * 2., "at the cursor's column");
+    assert_px(preedit.top(), rows.top(), "on the cursor's row");
+    assert!(preedit.size.width > px(0.));
+    assert_eq!(t.input_since(sent), b"", "a preedit string is never sent");
+
+    // The commit is sent, and the preedit text is gone.
+    t.cx.update(|window, cx| ime.replace_text_in_range(None, "日本", window, cx));
+    t.settle();
+    assert_eq!(t.input_since(sent), "日本".as_bytes());
+    assert!(t.bounds(preedit_id(document)).is_none());
 }
 
 // --- required test 9: sync states -------------------------------------------------------------------

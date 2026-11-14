@@ -355,12 +355,15 @@ fn chrome_content(
     content
 }
 
+/// Rows of a block that are in memory, with their row numbers, ascending.
+type Loaded<'plan, 'rows> = &'plan [(u64, &'rows RowData)];
+
 /// The rows of `loaded` that lie in the head range of a block (rows before `head_end`) and
 /// those of its tail preview.
-fn split_loaded<'a, 'b>(
-    loaded: &'b [(u64, &'a RowData)],
+fn split_loaded<'plan, 'rows>(
+    loaded: Loaded<'plan, 'rows>,
     head_end: u64,
-) -> (&'b [(u64, &'a RowData)], &'b [(u64, &'a RowData)]) {
+) -> (Loaded<'plan, 'rows>, Loaded<'plan, 'rows>) {
     loaded.split_at(loaded.partition_point(|(row, _)| *row < head_end))
 }
 
@@ -1011,7 +1014,7 @@ impl SessionView {
     /// Bounds the frames that ask for another frame.
     fn finish(&mut self, mut built: BuiltFrame) -> BuiltFrame {
         if built.wants_frame {
-            self.frame_streak += 1;
+            self.frame_streak = self.frame_streak.saturating_add(1);
             if self.frame_streak > MAX_FRAME_STREAK {
                 tracing::debug!(frames = self.frame_streak, "the layout does not settle");
                 built.wants_frame = false;
