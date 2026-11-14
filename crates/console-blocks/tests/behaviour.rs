@@ -1,14 +1,19 @@
-//! Required behaviours of segmentation (WP M1-01 brief items 1–12), each traced to the spec
-//! rule it covers: §5.4 states and rules 1–6, §5.5 items 3–5, §5.7, §17 scenarios E, F, L, M.
+//! Required behaviours of segmentation (WP M1-01 brief items 1–12 and ADR-021), each traced
+//! to the rule it covers: spec §5.4 states and rules 1–6, §5.5 items 3–5, §5.7, §17
+//! scenarios E, F, L, M. The rule-to-test map is in the crate documentation.
 
 mod common;
 
-use common::{A, B, C, D_BARE, Rig, command_line, cwd, d, diagnostics, opened, routed_to};
+use common::{
+    A, B, B_PROMPT_LEVEL, C, D_BARE, Rig, command_line, cwd, d, diagnostics, opened, routed_to,
+};
 use console_blocks::{
     CommandMetaUpdate, IgnoreReason, Labeled, MarkerKind, MarkerTag, SegAction, SegDiagnostic,
     SegInput, SegLimits, SegPhase,
 };
-use console_domain::{BlockKind, BlockLifecycle, CommandStatus, ExitInfo, Trust};
+use console_domain::{
+    BlockId, BlockKind, BlockLifecycle, CommandStatus, DocumentId, ExitInfo, ResourceId, Trust,
+};
 
 use BlockKind::{Command, GenericOutput, Prompt, TerminalOutput};
 
@@ -16,7 +21,16 @@ fn ignored(marker: MarkerTag, reason: IgnoreReason, phase: SegPhase) -> Vec<SegD
     vec![SegDiagnostic::MarkerIgnored { marker, reason, phase }]
 }
 
-/// Runs one whole command in the shell `aid`: prompt, typing, output, end.
+fn close(id: BlockId, lifecycle: BlockLifecycle, ends_without_newline: bool) -> SegAction {
+    SegAction::CloseBlock { id, lifecycle, ends_without_newline }
+}
+
+fn exit_meta(block: BlockId, exit: ExitInfo, trust: Trust) -> SegAction {
+    SegAction::SetCommandMeta { block, meta: CommandMetaUpdate::Exit(exit), trust }
+}
+
+/// Runs one whole command in the shell `aid`: prompt, typing, output, end. It adds a Prompt
+/// block (5 bytes), a Command block, and its TerminalOutput block (10 bytes).
 fn run_command(rig: &mut Rig, aid: &str, verified: bool, exit: i32) {
     rig.marker_from(aid, verified, A);
     rig.output_mid_line(2);
@@ -38,17 +52,9 @@ fn not_integrated_output_goes_to_generic_blocks_split_on_clear_and_idle() {
     assert_eq!(routed_to(&rig.output_mid_line(5)), first, "same block until a split");
 
     // ED 2: the block ends; history is kept and scrolls out of view.
-    let actions = rig.feed(SegInput::Clear { scrollback: false });
     assert_eq!(
-        actions,
-        vec![
-            SegAction::CloseBlock {
-                id: first,
-                lifecycle: BlockLifecycle::Finished,
-                ends_without_newline: true,
-            },
-            SegAction::ScrollPromptToTop,
-        ]
+        rig.feed(SegInput::Clear { scrollback: false }),
+        vec![close(first, BlockLifecycle::Finished, true), SegAction::ScrollPromptToTop]
     );
     // ED 3 right after (as `clear` sends both): nothing is open, nothing happens.
     assert_eq!(rig.feed(SegInput::Clear { scrollback: true }), vec![]);
@@ -62,14 +68,9 @@ fn not_integrated_output_goes_to_generic_blocks_split_on_clear_and_idle() {
     assert_ne!(third, second);
 
     // 30 min idle: the next output starts a new block.
-    let actions = rig.feed(SegInput::IdleTimeout);
     assert_eq!(
-        actions,
-        vec![SegAction::CloseBlock {
-            id: third,
-            lifecycle: BlockLifecycle::Finished,
-            ends_without_newline: false,
-        }]
+        rig.feed(SegInput::IdleTimeout),
+        vec![close(third, BlockLifecycle::Finished, false)]
     );
     let fourth = routed_to(&rig.output(2));
     assert_ne!(fourth, third);
@@ -106,6 +107,8 @@ fn idle_timeout_only_splits_while_not_integrated() {
 fn zero_length_output_routes_nothing_and_opens_nothing() {
     let mut rig = Rig::new();
     assert_eq!(rig.output(0), vec![]);
+    rig.marker(A);
+    assert_eq!(rig.output(0), vec![]);
     assert!(rig.doc.is_empty());
 }
 
@@ -115,19 +118,18 @@ fn zero_length_output_routes_nothing_and_opens_nothing() {
 fn integrated_cycle_yields_prompt_command_output_then_next_prompt() {
     let mut rig = Rig::new();
 
-    let actions = rig.marker(A);
+    // `A` starts the prompt; its block opens with the first byte of prompt text.
+    assert_eq!(rig.marker(A), vec![]);
+    assert_eq!(rig.phase(), SegPhase::PromptStart);
+    let actions = rig.output_mid_line(2);
     let prompt = opened(&actions)[0];
     assert_eq!(
         actions,
-        vec![SegAction::OpenBlock {
-            id: prompt,
-            kind: Prompt,
-            parent: None,
-            trust: Trust::Verified
-        }]
+        vec![
+            SegAction::OpenBlock { id: prompt, kind: Prompt, parent: None, trust: Trust::Verified },
+            SegAction::RouteOutput { block: prompt, len: 2 },
+        ]
     );
-    assert_eq!(rig.phase(), SegPhase::PromptStart);
-    assert_eq!(routed_to(&rig.output_mid_line(2)), prompt);
 
     assert_eq!(rig.marker(B), vec![], "B changes the phase, not the document");
     assert_eq!(rig.phase(), SegPhase::Input);
@@ -138,11 +140,7 @@ fn integrated_cycle_yields_prompt_command_output_then_next_prompt() {
     assert_eq!(
         actions,
         vec![
-            SegAction::CloseBlock {
-                id: prompt,
-                lifecycle: BlockLifecycle::Finished,
-                ends_without_newline: false,
-            },
+            close(prompt, BlockLifecycle::Finished, false),
             SegAction::OpenBlock {
                 id: command,
                 kind: Command,
@@ -164,31 +162,19 @@ fn integrated_cycle_yields_prompt_command_output_then_next_prompt() {
         CommandStatus::Running
     );
 
-    let actions = rig.marker(d(0));
     assert_eq!(
-        actions,
+        rig.marker(d(0)),
         vec![
-            SegAction::CloseBlock {
-                id: output,
-                lifecycle: BlockLifecycle::Finished,
-                ends_without_newline: false,
-            },
-            SegAction::SetCommandMeta {
-                block: command,
-                meta: CommandMetaUpdate::Exit(ExitInfo::Code(0)),
-                trust: Trust::Verified,
-            },
-            SegAction::CloseBlock {
-                id: command,
-                lifecycle: BlockLifecycle::Finished,
-                ends_without_newline: false,
-            },
+            close(output, BlockLifecycle::Finished, false),
+            exit_meta(command, ExitInfo::Code(0), Trust::Verified),
+            close(command, BlockLifecycle::Finished, false),
         ]
     );
     assert_eq!(rig.phase(), SegPhase::Finished);
 
-    let next_prompt = opened(&rig.marker(A))[0];
+    rig.marker(A);
     assert_eq!(rig.phase(), SegPhase::PromptStart);
+    let next_prompt = routed_to(&rig.output_mid_line(2));
     assert_eq!(rig.kinds(), vec![Prompt, Command, TerminalOutput, Prompt]);
     assert_ne!(next_prompt, prompt);
     assert_eq!(rig.block(prompt).output_bytes, 5);
@@ -281,12 +267,13 @@ fn cwd_reported_before_the_first_prompt_reaches_the_first_command() {
     );
 }
 
-// ---- 3. Trust (spec §5.4 rule 2) --------------------------------------------------------------
+// ---- 3. Trust (spec §5.4 rule 2, ADR-008, ADR-021 §1) -----------------------------------------
 
 #[test]
 fn unverified_markers_label_blocks_and_metadata_unverified() {
     let mut rig = Rig::new();
     rig.unverified(A);
+    rig.output_mid_line(2);
     rig.unverified(cwd("/srv"));
     rig.unverified(command_line("whoami"));
     rig.unverified(C);
@@ -306,34 +293,27 @@ fn unverified_markers_label_blocks_and_metadata_unverified() {
 
 #[test]
 fn verified_and_unverified_metadata_never_upgrade_each_other() {
+    // One verified shell, here even without `aid`. Open-channel markers cannot label
+    // anything of it: not its cwd, not its command text, not its exit code.
     let mut rig = Rig::new();
     rig.marker(A);
     rig.marker(cwd("/verified"));
-
-    // An unverified cwd does not replace the verified one.
     assert_eq!(
         diagnostics(&rig.unverified(cwd("/forged"))),
-        ignored(MarkerTag::Cwd, IgnoreReason::WouldReplaceVerified, SegPhase::PromptStart)
+        ignored(MarkerTag::Cwd, IgnoreReason::UnknownShell, SegPhase::PromptStart)
     );
     assert_eq!(rig.seg.cwd(), Some(Labeled { value: "/verified", trust: Trust::Verified }));
 
-    // An unverified command line waits for the command; the verified one replaces it,
-    // value and label together; a later unverified one is refused.
-    rig.unverified(command_line("forged before"));
-    rig.marker(command_line("real"));
     assert_eq!(
-        diagnostics(&rig.unverified(command_line("forged after"))),
-        ignored(MarkerTag::CommandLine, IgnoreReason::WouldReplaceVerified, SegPhase::PromptStart)
+        diagnostics(&rig.unverified(command_line("forged before"))),
+        ignored(MarkerTag::CommandLine, IgnoreReason::UnknownShell, SegPhase::PromptStart)
     );
+    rig.marker(command_line("real"));
     let command = opened(&rig.marker(C))[0];
     assert_eq!(
         diagnostics(&rig.unverified(command_line("forged while running"))),
-        ignored(MarkerTag::CommandLine, IgnoreReason::WouldReplaceVerified, SegPhase::Executing)
+        ignored(MarkerTag::CommandLine, IgnoreReason::UnknownShell, SegPhase::Executing)
     );
-
-    // An unverified `D` is not from this shell (ADR-008: an injected shell reports its
-    // boundaries on the verified channel only), so it cannot end the verified command or
-    // put an exit code on it.
     assert_eq!(
         diagnostics(&rig.unverified(d(1))),
         ignored(MarkerTag::CommandEnd, IgnoreReason::UnknownShell, SegPhase::Executing)
@@ -351,13 +331,97 @@ fn verified_and_unverified_metadata_never_upgrade_each_other() {
 }
 
 #[test]
+fn metadata_without_aid_is_a_guess_and_never_replaces_what_the_shell_itself_reported() {
+    // A marker without `aid` on the verified channel, while the innermost verified shell
+    // has one: the attribution is a guess, so the value is labelled unverified even though
+    // its marker was verified, and it never replaces a value the shell reported itself.
+    let mut rig = Rig::new();
+    rig.marker_from("5", true, A);
+    rig.marker(cwd("/guessed"));
+    assert_eq!(rig.seg.cwd(), Some(Labeled { value: "/guessed", trust: Trust::Unverified }));
+    rig.marker_from("5", true, cwd("/known"));
+    assert_eq!(rig.seg.cwd(), Some(Labeled { value: "/known", trust: Trust::Verified }));
+    assert_eq!(
+        diagnostics(&rig.marker(cwd("/guessed again"))),
+        ignored(MarkerTag::Cwd, IgnoreReason::WouldReplaceVerified, SegPhase::PromptStart)
+    );
+
+    rig.marker(command_line("claimed"));
+    let command = opened(&rig.marker_from("5", true, C))[0];
+    let entry = rig.block(command);
+    assert_eq!(entry.envelope.trust, Trust::Verified);
+    assert_eq!(
+        entry.command.unwrap().command,
+        Some(Labeled { value: "claimed".into(), trust: Trust::Unverified }),
+        "a verified boundary does not make the text verified"
+    );
+
+    // The shell's own report replaces the guess, value and label together; after that a
+    // guess is refused.
+    rig.marker_from("5", true, command_line("actual"));
+    assert_eq!(
+        diagnostics(&rig.marker(command_line("claimed again"))),
+        ignored(MarkerTag::CommandLine, IgnoreReason::WouldReplaceVerified, SegPhase::Executing)
+    );
+    let record = rig.block(command).command.unwrap();
+    assert_eq!(record.command, Some(Labeled { value: "actual".into(), trust: Trust::Verified }));
+    assert_eq!(record.cwd, Some(Labeled { value: "/known".into(), trust: Trust::Verified }));
+}
+
+#[test]
+fn an_unverified_marker_never_closes_a_verified_command() {
+    // The review's sequence, without any `aid`: U:A, V:A, V:C, U:D. The open-channel `D`
+    // must not end the verified command, and the verified `D` must still deliver its code.
+    let mut rig = Rig::new();
+    rig.unverified(A);
+    rig.output(3);
+    rig.marker(A);
+    let actions = rig.marker(C);
+    let (command, output) = (opened(&actions)[0], opened(&actions)[1]);
+    rig.output(4);
+
+    for kind in [D_BARE, d(1), A, B, C] {
+        rig.unverified(kind);
+        rig.output(1);
+        assert_eq!(rig.block(command).envelope.lifecycle, BlockLifecycle::Active);
+        assert_eq!(rig.block(output).envelope.lifecycle, BlockLifecycle::Active);
+        assert_eq!(rig.block(command).command.unwrap().exit, None);
+    }
+
+    // The open-channel shell that appeared inside the command (its `A`, `B`, `C` above)
+    // is closed by the verified `D`, which then ends the verified command with its code.
+    let nested = rig.of_kind(Command)[1].envelope.id;
+    let exits: Vec<SegAction> = rig
+        .marker(d(42))
+        .into_iter()
+        .filter(|action| matches!(action, SegAction::SetCommandMeta { .. }))
+        .collect();
+    assert_eq!(
+        exits,
+        vec![
+            exit_meta(nested, ExitInfo::Unknown, Trust::Unverified),
+            exit_meta(command, ExitInfo::Code(42), Trust::Verified),
+        ]
+    );
+    let entry = rig.block(command);
+    assert_eq!(entry.envelope.lifecycle, BlockLifecycle::Finished);
+    assert_eq!(
+        entry.command.unwrap().exit,
+        Some(Labeled { value: ExitInfo::Code(42), trust: Trust::Verified })
+    );
+    assert!(rig.blocks().iter().all(|entry| entry.envelope.lifecycle.is_closed()));
+    assert_eq!(rig.seg.state().depth, 1);
+}
+
+#[test]
 fn an_unverified_marker_with_a_verified_shells_aid_cannot_touch_its_blocks() {
     // The remote shell's PID happens to equal the local shell's PID, or a program forges
     // the `aid`. The channel is part of a shell's identity (ADR-008), so nothing leaks.
     let mut rig = Rig::new();
     rig.marker_from("4242", true, A);
     rig.marker_from("4242", true, command_line("ssh host"));
-    let ssh = opened(&rig.marker_from("4242", true, C))[0];
+    let actions = rig.marker_from("4242", true, C);
+    let (ssh, ssh_output) = (opened(&actions)[0], opened(&actions)[1]);
 
     for (kind, tag) in [
         (B, MarkerTag::InputStart),
@@ -383,7 +447,9 @@ fn an_unverified_marker_with_a_verified_shells_aid_cannot_touch_its_blocks() {
             assert_eq!(entry.envelope.parent, Some(ssh));
         }
     }
+    // Neither the verified command nor its output region was closed by any of that.
     assert_eq!(rig.block(ssh).envelope.lifecycle, BlockLifecycle::Active);
+    assert_eq!(rig.block(ssh_output).envelope.lifecycle, BlockLifecycle::Active);
 
     // The verified shell's own end marker closes its command, with its own exit code.
     rig.marker_from("4242", true, d(0));
@@ -453,33 +519,32 @@ fn interleaved_verified_and_unverified_streams_never_upgrade_trust() {
 }
 
 #[test]
-fn a_cwd_reported_early_on_another_channel_is_adopted_unverified() {
+fn an_open_channel_cwd_reported_early_never_labels_a_verified_shell() {
     let mut rig = Rig::new();
     rig.unverified(cwd("/somewhere"));
     rig.marker(A);
-    assert_eq!(rig.seg.cwd(), Some(Labeled { value: "/somewhere", trust: Trust::Unverified }));
+    assert_eq!(rig.seg.cwd(), None);
+    let command = opened(&rig.marker(C))[0];
+    assert_eq!(rig.block(command).command.unwrap().cwd, None);
 }
 
 #[test]
-fn unverified_metadata_keeps_its_label_inside_a_verified_block() {
+fn a_verified_shell_takes_over_from_open_channel_contexts() {
+    // Open-channel markers arrive before the injected shell's first prompt (a prompt theme
+    // that prints OSC 133 itself, or startup noise). The verified shell does not nest
+    // under them: verified contexts always sit below unverified ones (ADR-021 §1).
     let mut rig = Rig::new();
-    rig.marker(A);
-    rig.unverified(command_line("claimed"));
-    let command = opened(&rig.marker(C))[0];
-    let entry = rig.block(command);
-    assert_eq!(entry.envelope.trust, Trust::Verified);
-    assert_eq!(
-        entry.command.unwrap().command,
-        Some(Labeled { value: "claimed".into(), trust: Trust::Unverified }),
-        "a verified boundary does not make the text verified"
-    );
+    rig.unverified(A);
+    rig.output(4);
+    let stray = opened(&rig.unverified(C))[0];
+    assert_eq!(rig.phase(), SegPhase::Executing);
 
-    // While the command runs, a verified value may replace the unverified one.
-    rig.marker(command_line("actual"));
-    assert_eq!(
-        rig.block(command).command.unwrap().command,
-        Some(Labeled { value: "actual".into(), trust: Trust::Verified })
-    );
+    rig.marker_from("77", true, A);
+    assert_eq!(rig.seg.state().depth, 1);
+    assert_eq!(rig.block(stray).envelope.lifecycle, BlockLifecycle::Interrupted);
+    let command = opened(&rig.marker_from("77", true, C))[0];
+    assert_eq!(rig.block(command).envelope.parent, None, "top level, not under the stray one");
+    assert_eq!(rig.block(command).envelope.trust, Trust::Verified);
 }
 
 #[test]
@@ -523,27 +588,12 @@ fn missing_d_closes_command_interrupted_at_next_prompt() {
     let (command, output) = (opened(&actions)[0], opened(&actions)[1]);
     rig.output_mid_line(9);
 
-    let actions = rig.marker_from("7", true, A);
-    let prompt = opened(&actions)[0];
     assert_eq!(
-        actions,
+        rig.marker_from("7", true, A),
         vec![
-            SegAction::CloseBlock {
-                id: output,
-                lifecycle: BlockLifecycle::Interrupted,
-                ends_without_newline: true,
-            },
-            SegAction::SetCommandMeta {
-                block: command,
-                meta: CommandMetaUpdate::Exit(ExitInfo::Unknown),
-                trust: Trust::Unverified,
-            },
-            SegAction::CloseBlock {
-                id: command,
-                lifecycle: BlockLifecycle::Interrupted,
-                ends_without_newline: false,
-            },
-            SegAction::OpenBlock { id: prompt, kind: Prompt, parent: None, trust: Trust::Verified },
+            close(output, BlockLifecycle::Interrupted, true),
+            exit_meta(command, ExitInfo::Unknown, Trust::Unverified),
+            close(command, BlockLifecycle::Interrupted, false),
         ]
     );
     let record = rig.block(command).command.unwrap();
@@ -551,6 +601,11 @@ fn missing_d_closes_command_interrupted_at_next_prompt() {
     assert_eq!(record.status(BlockLifecycle::Interrupted), CommandStatus::Interrupted);
     assert_eq!(rig.block(output).output_bytes, 9, "the output stays");
     assert_eq!(rig.phase(), SegPhase::PromptStart);
+
+    // With an `aid` there is no doubt whose prompt this is: it stays verified.
+    let prompt = routed_to(&rig.output(2));
+    assert_eq!(rig.block(prompt).envelope.kind, Prompt);
+    assert_eq!(rig.block(prompt).envelope.trust, Trust::Verified);
 }
 
 #[test]
@@ -606,30 +661,32 @@ fn out_of_order_markers_are_ignored_with_a_diagnostic_and_output_stays_visible()
 fn markers_from_an_unknown_shell_that_cannot_start_one_are_ignored() {
     let mut rig = Rig::new();
     rig.marker_from("1", true, A);
-    for (kind, tag) in [
-        (B, MarkerTag::InputStart),
-        (C, MarkerTag::OutputStart),
-        (d(1), MarkerTag::CommandEnd),
-        (command_line("x"), MarkerTag::CommandLine),
-        (cwd("/x"), MarkerTag::Cwd),
-    ] {
-        assert_eq!(
-            rig.marker_from("2", false, kind),
-            vec![SegAction::Diagnostic(SegDiagnostic::MarkerIgnored {
-                marker: tag,
-                reason: IgnoreReason::UnknownShell,
-                phase: SegPhase::PromptStart,
-            })]
-        );
+    for verified in [true, false] {
+        for (kind, tag) in
+            [(B, MarkerTag::InputStart), (C, MarkerTag::OutputStart), (d(1), MarkerTag::CommandEnd)]
+        {
+            assert_eq!(
+                rig.marker_from("2", verified, kind),
+                vec![SegAction::Diagnostic(SegDiagnostic::MarkerIgnored {
+                    marker: tag,
+                    reason: IgnoreReason::UnknownShell,
+                    phase: SegPhase::PromptStart,
+                })]
+            );
+        }
     }
-    assert_eq!(rig.kinds(), vec![Prompt]);
+    assert_eq!(
+        diagnostics(&rig.marker_from("2", true, command_line("x"))),
+        ignored(MarkerTag::CommandLine, IgnoreReason::UnknownShell, SegPhase::PromptStart)
+    );
+    assert!(rig.doc.is_empty());
     assert_eq!(rig.seg.state().depth, 1);
 }
 
 #[test]
-fn duplicate_prompt_start_reuses_an_untouched_prompt_block() {
+fn a_prompt_start_at_a_prompt_that_showed_nothing_is_a_duplicate() {
     let mut rig = Rig::new();
-    let prompt = opened(&rig.marker(A))[0];
+    rig.marker(A);
     rig.marker(B);
     assert_eq!(
         rig.marker(A),
@@ -639,14 +696,35 @@ fn duplicate_prompt_start_reuses_an_untouched_prompt_block() {
             phase: SegPhase::PromptStart,
         })]
     );
-    assert_eq!(rig.kinds(), vec![Prompt], "no empty block is left behind");
+    assert!(rig.doc.is_empty());
 
     // Once the prompt has content, `A` is a new prompt and therefore a new block.
-    rig.output(3);
-    let redrawn = opened(&rig.marker(A))[0];
+    let prompt = routed_to(&rig.output(3));
+    assert_eq!(rig.marker(A), vec![close(prompt, BlockLifecycle::Finished, false)]);
+    let redrawn = routed_to(&rig.output(3));
     assert_ne!(redrawn, prompt);
-    assert_eq!(rig.block(prompt).envelope.lifecycle, BlockLifecycle::Finished);
     assert_eq!(rig.kinds(), vec![Prompt, Prompt]);
+}
+
+#[test]
+fn prompts_that_show_nothing_leave_no_block() {
+    // ADR-021 §5: a storm of prompt markers cannot grow the document.
+    let mut rig = Rig::new();
+    for _ in 0..2_000 {
+        rig.unverified(A);
+        rig.unverified(B);
+        rig.unverified(D_BARE);
+        rig.marker(A);
+        rig.marker(D_BARE);
+    }
+    assert!(rig.doc.is_empty(), "{} blocks", rig.doc.len());
+    assert!(rig.seg.state().depth <= 2);
+
+    // A prompt with no text that does lead to a command leaves just the command.
+    rig.marker(A);
+    rig.marker(C);
+    rig.marker(d(0));
+    assert_eq!(rig.kinds(), vec![Command, TerminalOutput]);
 }
 
 // ---- 5. Output without trailing newline (spec §5.5 item 3, Scenario F) ------------------------
@@ -666,22 +744,18 @@ fn output_without_trailing_newline_ends_the_block_and_the_next_prompt_is_a_new_b
     let actions = rig.marker(d(0));
     assert_eq!(
         actions[0],
-        SegAction::CloseBlock {
-            id: output,
-            lifecycle: BlockLifecycle::Finished,
-            ends_without_newline: true,
-        },
+        close(output, BlockLifecycle::Finished, true),
         "the block ends where the cursor is"
     );
     let entry = rig.block(output);
     assert_eq!(entry.output_bytes, 5);
     assert!(entry.ends_without_newline);
 
-    let prompt = opened(&rig.marker(A))[0];
-    assert_ne!(prompt, output);
-    assert_eq!(routed_to(&rig.output_mid_line(2)), prompt, "the next prompt is a new block");
-    assert_eq!(rig.block(output).output_bytes, 5, "the finished block is untouched");
+    rig.marker(A);
+    let prompt = routed_to(&rig.output_mid_line(2));
+    assert_ne!(prompt, output, "the next prompt is a new block");
     assert_eq!(rig.block(prompt).envelope.kind, Prompt);
+    assert_eq!(rig.block(output).output_bytes, 5, "the finished block is untouched");
 }
 
 #[test]
@@ -718,24 +792,16 @@ fn output_between_commands_goes_to_generic_output() {
     );
     assert_eq!(routed_to(&rig.output(4)), generic);
 
-    let actions = rig.marker(A);
-    assert_eq!(
-        actions[0],
-        SegAction::CloseBlock {
-            id: generic,
-            lifecycle: BlockLifecycle::Finished,
-            ends_without_newline: false,
-        }
-    );
+    assert_eq!(rig.marker(A), vec![close(generic, BlockLifecycle::Finished, false)]);
     assert_eq!(rig.block(generic).output_bytes, 12);
-    assert_eq!(rig.kinds(), vec![Prompt, Command, TerminalOutput, GenericOutput, Prompt]);
+    assert_eq!(rig.kinds(), vec![Command, TerminalOutput, GenericOutput]);
 }
 
 #[test]
 fn output_while_editing_goes_to_the_prompt_block() {
     let mut rig = Rig::new();
-    let prompt = opened(&rig.marker(A))[0];
-    assert_eq!(routed_to(&rig.output_mid_line(2)), prompt, "prompt text");
+    rig.marker(A);
+    let prompt = routed_to(&rig.output_mid_line(2));
     rig.marker(B);
     assert_eq!(routed_to(&rig.output_mid_line(6)), prompt, "typed input");
     assert_eq!(routed_to(&rig.output(30)), prompt, "a background job while editing");
@@ -744,61 +810,65 @@ fn output_while_editing_goes_to_the_prompt_block() {
 }
 
 #[test]
-fn cmd_style_cycle_without_output_start_keeps_output_in_prompt_blocks() {
-    // cmd.exe: PROMPT emits `D`, `A`, cwd (OSC 9;9), prompt text, `B`. No `C`, no exit code
-    // (spec §5.4 table, "Partial"), no `aid`, and only on the open channel (ADR-008).
+fn a_prompt_level_shell_gets_command_blocks_with_exit_unknown() {
+    // cmd.exe (ADR-021 §2): its PROMPT emits `D`, `A`, cwd (OSC 9;9), the prompt text, and
+    // `B`, on the open channel, without `aid`. It can report neither `C` nor an exit code,
+    // so its `B` is declared prompt-level and starts the command.
     let mut rig = Rig::new();
     let cycle = |rig: &mut Rig, dir: &str| {
         rig.unverified(D_BARE);
         rig.unverified(A);
         rig.unverified(cwd(dir));
         rig.output_mid_line(8); // prompt text
-        rig.unverified(B);
-        rig.output(40); // typed line and the command's output
+        rig.unverified(B_PROMPT_LEVEL);
+        rig.output(40); // the echoed command line and the command's output
     };
 
-    // The very first `D` has nothing to end.
-    rig.unverified(D_BARE);
-    assert_eq!(rig.phase(), SegPhase::NotIntegrated);
-    rig.unverified(A);
-    rig.unverified(cwd("C:\\"));
-    rig.output_mid_line(8);
-    rig.unverified(B);
-    rig.output(40);
-    assert_eq!(rig.phase(), SegPhase::Input);
-
+    cycle(&mut rig, "C:\\");
+    assert_eq!(rig.phase(), SegPhase::Executing);
     cycle(&mut rig, "C:\\src");
     cycle(&mut rig, "C:\\src\\app");
 
-    // One prompt block per cycle, holding prompt, typed line, and output.
-    assert_eq!(rig.kinds(), vec![Prompt; 3]);
+    assert_eq!(
+        rig.kinds(),
+        [Prompt, Command, TerminalOutput].repeat(3),
+        "a prompt block and a command block with its output region per cycle"
+    );
     let blocks = rig.blocks();
-    assert_eq!(blocks[0].envelope.lifecycle, BlockLifecycle::Finished);
-    assert_eq!(blocks[1].envelope.lifecycle, BlockLifecycle::Finished);
-    assert_eq!(blocks[2].envelope.lifecycle, BlockLifecycle::Active);
-    for entry in &blocks {
-        assert_eq!(entry.output_bytes, 48);
-        assert_eq!(entry.envelope.trust, Trust::Unverified);
-        assert!(entry.command.is_none(), "no command block and no exit code are invented");
+    for (cycle, dir) in ["C:\\", "C:\\src", "C:\\src\\app"].into_iter().enumerate() {
+        let (prompt, command, output) =
+            (&blocks[cycle * 3], &blocks[cycle * 3 + 1], &blocks[cycle * 3 + 2]);
+        assert_eq!(prompt.output_bytes, 8);
+        assert_eq!(prompt.envelope.lifecycle, BlockLifecycle::Finished);
+        assert_eq!(output.output_bytes, 40, "echoed command line and output");
+        assert_eq!(output.envelope.parent, Some(command.envelope.id));
+        for entry in [prompt, command, output] {
+            assert_eq!(entry.envelope.trust, Trust::Unverified);
+        }
+        let record = command.command.clone().unwrap();
+        assert_eq!(record.command, None, "command text is never inferred");
+        assert_eq!(record.cwd, Some(Labeled { value: dir.into(), trust: Trust::Unverified }));
+        if cycle < 2 {
+            assert_eq!(command.envelope.lifecycle, BlockLifecycle::Finished);
+            assert_eq!(record.exit.map(|exit| exit.value), Some(ExitInfo::Unknown));
+            assert_eq!(record.status(BlockLifecycle::Finished), CommandStatus::Unknown);
+        } else {
+            assert_eq!(command.envelope.lifecycle, BlockLifecycle::Active);
+            assert_eq!(record.exit, None);
+        }
     }
-    // The cwd is known for the shell even though no command block carries it.
-    assert_eq!(rig.seg.cwd(), Some(Labeled { value: "C:\\src\\app", trust: Trust::Unverified }));
 }
 
 #[test]
-fn an_exit_code_with_no_command_to_attach_to_is_dropped_with_a_diagnostic() {
+fn a_command_end_at_a_prompt_ends_the_prompt_block_and_invents_no_command() {
+    // An empty line in a shell that does send `C`: `D` arrives with no command open.
     let mut rig = Rig::new();
-    let prompt = opened(&rig.marker(A))[0];
-    rig.output(2);
-    let actions = rig.marker(d(3));
+    rig.marker(A);
+    let prompt = routed_to(&rig.output(2));
     assert_eq!(
-        actions,
+        rig.marker(d(3)),
         vec![
-            SegAction::CloseBlock {
-                id: prompt,
-                lifecycle: BlockLifecycle::Finished,
-                ends_without_newline: false,
-            },
+            close(prompt, BlockLifecycle::Finished, false),
             SegAction::Diagnostic(SegDiagnostic::ExitCodeDropped),
         ]
     );
@@ -806,10 +876,95 @@ fn an_exit_code_with_no_command_to_attach_to_is_dropped_with_a_diagnostic() {
     assert!(rig.of_kind(Command).is_empty());
 }
 
-// ---- 7. Clear (spec §5.5 item 4, Scenario M) --------------------------------------------------
+// ---- 7. Clear (spec §5.5 item 4, Scenario M, ADR-021 §3) --------------------------------------
 
 #[test]
-fn clear_at_the_prompt_scrolls_and_deletes_nothing_scenario_m() {
+fn clear_typed_as_a_command_scrolls_the_next_prompt_to_the_top_scenario_m() {
+    // Scenario M with an integrated shell: `clear` (`Clear-Host`, `cls`) runs between `C`
+    // and `D`. It clears the screen and draws nothing afterwards.
+    let mut rig = Rig::new();
+    run_command(&mut rig, "1", true, 0);
+    run_command(&mut rig, "1", true, 1);
+    let before = rig.blocks();
+
+    rig.marker_from("1", true, A);
+    rig.output_mid_line(2);
+    rig.marker_from("1", true, B);
+    rig.output(6);
+    let actions = rig.marker_from("1", true, C);
+    let (command, output) = (opened(&actions)[0], opened(&actions)[1]);
+
+    // ED 2 and ED 3, with the cursor and mode sequences a pseudoconsole adds around them.
+    rig.control_output(6);
+    assert_eq!(
+        rig.feed(SegInput::Clear { scrollback: false }),
+        vec![SegAction::ClearActiveScreen { block: output, scrollback: false }]
+    );
+    rig.control_output(4);
+    assert_eq!(
+        rig.feed(SegInput::Clear { scrollback: true }),
+        vec![SegAction::ClearActiveScreen { block: output, scrollback: true }]
+    );
+    rig.control_output(9);
+
+    assert_eq!(
+        rig.marker_from("1", true, d(0)),
+        vec![
+            close(output, BlockLifecycle::Finished, false),
+            exit_meta(command, ExitInfo::Code(0), Trust::Verified),
+            close(command, BlockLifecycle::Finished, false),
+            SegAction::ScrollPromptToTop,
+        ],
+        "the next prompt starts at the top of the pane"
+    );
+
+    // Earlier blocks are all still there, unchanged, reachable by scrolling up.
+    assert_eq!(rig.blocks()[..before.len()], before[..]);
+    rig.marker_from("1", true, A);
+    let prompt = routed_to(&rig.output_mid_line(2));
+    assert_eq!(rig.block(prompt).envelope.kind, Prompt);
+    assert_eq!(rig.doc.len(), before.len() + 4);
+}
+
+#[test]
+fn a_clear_followed_by_more_output_only_clears_that_block() {
+    // A redraw: the program clears and draws again. Not a clear at the prompt.
+    let mut rig = Rig::new();
+    run_command(&mut rig, "1", true, 0);
+    rig.marker_from("1", true, A);
+    let output = opened(&rig.marker_from("1", true, C))[1];
+    rig.output(50);
+    let before: Vec<_> = rig.blocks().into_iter().filter(|e| e.envelope.id != output).collect();
+
+    assert_eq!(
+        rig.feed(SegInput::Clear { scrollback: false }),
+        vec![SegAction::ClearActiveScreen { block: output, scrollback: false }]
+    );
+    assert_eq!(
+        rig.feed(SegInput::Clear { scrollback: true }),
+        vec![SegAction::ClearActiveScreen { block: output, scrollback: true }]
+    );
+    let after: Vec<_> = rig.blocks().into_iter().filter(|e| e.envelope.id != output).collect();
+    assert_eq!(after, before, "no other block is affected");
+    assert_eq!(rig.block(output).envelope.lifecycle, BlockLifecycle::Active);
+
+    assert_eq!(routed_to(&rig.output(5)), output, "the command keeps its block");
+    let actions = rig.marker_from("1", true, d(0));
+    assert!(!actions.contains(&SegAction::ScrollPromptToTop), "{actions:?}");
+}
+
+#[test]
+fn a_command_without_its_end_marker_that_cleared_also_scrolls() {
+    let mut rig = Rig::new();
+    rig.marker_from("1", true, A);
+    rig.marker_from("1", true, C);
+    rig.feed(SegInput::Clear { scrollback: false });
+    let actions = rig.marker_from("1", true, A);
+    assert_eq!(actions.last(), Some(&SegAction::ScrollPromptToTop));
+}
+
+#[test]
+fn clear_at_the_prompt_scrolls_and_deletes_nothing() {
     let mut rig = Rig::new();
     run_command(&mut rig, "1", true, 0);
     run_command(&mut rig, "1", true, 1);
@@ -826,7 +981,7 @@ fn clear_at_the_prompt_scrolls_and_deletes_nothing_scenario_m() {
     // Earlier blocks are all still there, unchanged, and the prompt is still the active
     // region: the shell redraws into it.
     assert_eq!(rig.blocks(), before);
-    assert_eq!(rig.doc.active_region().unwrap().envelope.kind, Prompt);
+    assert_eq!(rig.doc.innermost_region().unwrap().envelope.kind, Prompt);
     assert_eq!(rig.phase(), SegPhase::Input);
 }
 
@@ -835,43 +990,23 @@ fn clear_between_commands_counts_as_at_the_prompt() {
     let mut rig = Rig::new();
     run_command(&mut rig, "1", true, 0);
     let generic = routed_to(&rig.output(5));
-    let actions = rig.feed(SegInput::Clear { scrollback: false });
     assert_eq!(
-        actions,
-        vec![
-            SegAction::CloseBlock {
-                id: generic,
-                lifecycle: BlockLifecycle::Finished,
-                ends_without_newline: false,
-            },
-            SegAction::ScrollPromptToTop,
-        ]
+        rig.feed(SegInput::Clear { scrollback: false }),
+        vec![close(generic, BlockLifecycle::Finished, false), SegAction::ScrollPromptToTop]
     );
     assert_eq!(rig.doc.len(), 4, "nothing is deleted");
 }
 
 #[test]
-fn clear_during_a_command_clears_only_that_block() {
+fn cls_in_a_prompt_level_shell_scrolls_too() {
     let mut rig = Rig::new();
-    run_command(&mut rig, "1", true, 0);
-    rig.marker_from("1", true, A);
-    let output = opened(&rig.marker_from("1", true, C))[1];
-    rig.output(50);
-    let before: Vec<_> = rig.blocks().into_iter().filter(|e| e.envelope.id != output).collect();
-
-    assert_eq!(
-        rig.feed(SegInput::Clear { scrollback: false }),
-        vec![SegAction::ClearActiveScreen { block: output, scrollback: false }]
-    );
-    assert_eq!(
-        rig.feed(SegInput::Clear { scrollback: true }),
-        vec![SegAction::ClearActiveScreen { block: output, scrollback: true }]
-    );
-
-    let after: Vec<_> = rig.blocks().into_iter().filter(|e| e.envelope.id != output).collect();
-    assert_eq!(after, before, "no other block is affected");
-    assert_eq!(rig.block(output).envelope.lifecycle, BlockLifecycle::Active);
-    assert_eq!(routed_to(&rig.output(5)), output, "the command keeps its block");
+    rig.unverified(A);
+    rig.output_mid_line(8);
+    rig.unverified(B_PROMPT_LEVEL);
+    rig.output(5); // the echoed `cls`
+    rig.feed(SegInput::Clear { scrollback: false });
+    rig.control_output(3);
+    assert_eq!(rig.unverified(D_BARE).last(), Some(&SegAction::ScrollPromptToTop));
 }
 
 // ---- 8. Alt screen (spec §5.7, Scenario E) ----------------------------------------------------
@@ -881,6 +1016,7 @@ fn alt_screen_inside_a_command_yields_exactly_one_command_block_scenario_e() {
     // Scenario E: `nvim` in an integrated shell.
     let mut rig = Rig::new();
     rig.marker(A);
+    rig.output_mid_line(2);
     rig.marker(command_line("nvim"));
     let actions = rig.marker(C);
     let (command, output) = (opened(&actions)[0], opened(&actions)[1]);
@@ -902,8 +1038,10 @@ fn alt_screen_inside_a_command_yields_exactly_one_command_block_scenario_e() {
 
     assert_eq!(rig.feed(SegInput::AltScreen { entered: false }), vec![SegAction::LeaveAltScreen]);
     assert_eq!(routed_to(&rig.output(2)), output, "the same command block continues");
-    rig.marker(d(0));
+    let actions = rig.marker(d(0));
+    assert!(!actions.contains(&SegAction::ScrollPromptToTop), "the alt screen's clear is its own");
     rig.marker(A);
+    rig.output_mid_line(2);
 
     assert_eq!(rig.kinds(), vec![Prompt, Command, TerminalOutput, Prompt]);
     let commands = rig.of_kind(Command);
@@ -956,9 +1094,8 @@ fn markers_relayed_through_the_alt_screen_cannot_start_a_shell_context() {
     rig.feed(SegInput::AltScreen { entered: true });
     let before = rig.blocks();
 
-    let actions = rig.marker_from("inner", false, A);
     assert_eq!(
-        actions,
+        rig.marker_from("inner", false, A),
         vec![SegAction::Diagnostic(SegDiagnostic::MarkerIgnored {
             marker: MarkerTag::PromptStart,
             reason: IgnoreReason::AltScreenActive,
@@ -986,10 +1123,11 @@ fn a_command_that_ends_without_leaving_the_alt_screen_still_closes() {
         Some(ExitInfo::Code(139))
     );
     // Output keeps going to the alt screen until the terminal really leaves it.
-    let prompt = opened(&rig.marker(A))[0];
+    rig.marker(A);
     assert_eq!(rig.output(3), vec![SegAction::RouteAltScreen { len: 3 }]);
     rig.feed(SegInput::AltScreen { entered: false });
-    assert_eq!(routed_to(&rig.output(3)), prompt);
+    let prompt = routed_to(&rig.output(3));
+    assert_eq!(rig.block(prompt).envelope.kind, Prompt);
 }
 
 // ---- 9. Nesting (spec §5.4 rule 3) ------------------------------------------------------------
@@ -1002,36 +1140,33 @@ fn a_different_aid_during_a_command_nests_under_that_command() {
     let (outer, outer_output) = (opened(&actions)[0], opened(&actions)[1]);
     rig.output(5);
 
-    // The inner shell's first prompt: the outer output region ends (one region is active
-    // at a time) and the inner prompt opens under the outer command.
-    let actions = rig.marker_from("200", true, A);
-    let inner_prompt = opened(&actions)[0];
-    assert_eq!(
-        actions,
-        vec![
-            SegAction::CloseBlock {
-                id: outer_output,
-                lifecycle: BlockLifecycle::Finished,
-                ends_without_newline: false,
-            },
-            SegAction::OpenBlock {
-                id: inner_prompt,
-                kind: Prompt,
-                parent: Some(outer),
-                trust: Trust::Verified,
-            },
-        ]
-    );
+    // The inner shell's first prompt opens under the outer command. The outer output
+    // region stays open underneath and receives nothing while the inner shell is there.
+    assert_eq!(rig.marker_from("200", false, A), vec![]);
     assert_eq!(rig.seg.state().depth, 2);
     assert_eq!(rig.phase(), SegPhase::PromptStart, "the innermost shell's phase is reported");
-    assert_eq!(routed_to(&rig.output(2)), inner_prompt);
+    let actions = rig.output(2);
+    let inner_prompt = opened(&actions)[0];
+    assert_eq!(
+        actions[0],
+        SegAction::OpenBlock {
+            id: inner_prompt,
+            kind: Prompt,
+            parent: Some(outer),
+            trust: Trust::Unverified,
+        }
+    );
+    assert_eq!(routed_to(&actions), inner_prompt);
+    assert_eq!(rig.block(outer_output).envelope.lifecycle, BlockLifecycle::Active);
+    assert_eq!(rig.doc.open_region_count(), 2);
 
-    let actions = rig.marker_from("200", true, C);
+    let actions = rig.marker_from("200", false, C);
     let (inner, inner_output) = (opened(&actions)[0], opened(&actions)[1]);
     assert_eq!(rig.block(inner).envelope.parent, Some(outer));
     assert_eq!(rig.block(inner_output).envelope.parent, Some(inner));
     assert_eq!(routed_to(&rig.output(7)), inner_output);
     assert_eq!(rig.block(outer).envelope.lifecycle, BlockLifecycle::Active);
+    assert_eq!(rig.block(outer_output).output_bytes, 5);
     assert_eq!(rig.depth_of(inner_output), 2);
 }
 
@@ -1061,42 +1196,23 @@ fn the_inner_shells_command_end_closes_inner_blocks_only() {
 fn the_outer_shells_command_end_closes_everything_nested_inside() {
     let mut rig = Rig::new();
     rig.marker_from("100", true, A);
-    let outer = opened(&rig.marker_from("100", true, C))[0];
+    let actions = rig.marker_from("100", true, C);
+    let (outer, outer_output) = (opened(&actions)[0], opened(&actions)[1]);
     rig.marker_from("200", false, A);
     // The inner shell runs `exit`: it announces the command and never reports its end.
     let actions = rig.marker_from("200", false, C);
     let (inner, inner_output) = (opened(&actions)[0], opened(&actions)[1]);
     rig.output(7);
 
-    let actions = rig.marker_from("100", true, d(0));
     assert_eq!(
-        actions,
+        rig.marker_from("100", true, d(0)),
         vec![
-            SegAction::CloseBlock {
-                id: inner_output,
-                lifecycle: BlockLifecycle::Interrupted,
-                ends_without_newline: false,
-            },
-            SegAction::SetCommandMeta {
-                block: inner,
-                meta: CommandMetaUpdate::Exit(ExitInfo::Unknown),
-                trust: Trust::Unverified,
-            },
-            SegAction::CloseBlock {
-                id: inner,
-                lifecycle: BlockLifecycle::Interrupted,
-                ends_without_newline: false,
-            },
-            SegAction::SetCommandMeta {
-                block: outer,
-                meta: CommandMetaUpdate::Exit(ExitInfo::Code(0)),
-                trust: Trust::Verified,
-            },
-            SegAction::CloseBlock {
-                id: outer,
-                lifecycle: BlockLifecycle::Finished,
-                ends_without_newline: false,
-            },
+            close(inner_output, BlockLifecycle::Interrupted, false),
+            exit_meta(inner, ExitInfo::Unknown, Trust::Unverified),
+            close(inner, BlockLifecycle::Interrupted, false),
+            close(outer_output, BlockLifecycle::Finished, false),
+            exit_meta(outer, ExitInfo::Code(0), Trust::Verified),
+            close(outer, BlockLifecycle::Finished, false),
         ]
     );
     assert_eq!(rig.seg.state().depth, 1);
@@ -1104,52 +1220,37 @@ fn the_outer_shells_command_end_closes_everything_nested_inside() {
     assert!(rig.blocks().iter().all(|entry| entry.envelope.lifecycle.is_closed()));
 
     // The next outer prompt is top-level again.
-    let prompt = opened(&rig.marker_from("100", true, A))[0];
+    rig.marker_from("100", true, A);
+    let prompt = routed_to(&rig.output(2));
     assert_eq!(rig.block(prompt).envelope.parent, None);
 }
 
 #[test]
 fn without_aid_a_conflicting_prompt_start_is_innermost_wins_and_unverified() {
-    // A shell without `aid` is running a command and `A` arrives, also without `aid`: a
-    // missing `D`, or a nested shell's prompt? Nobody can tell (spec §5.4 rule 3).
+    // A shell without `aid` is running a command and `A` arrives on the same channel, also
+    // without `aid`: a missing `D`, or a nested shell's prompt? Nobody can tell (spec §5.4
+    // rule 3).
     let mut rig = Rig::new();
     rig.marker(A);
     let actions = rig.marker(C);
     let (command, output) = (opened(&actions)[0], opened(&actions)[1]);
     rig.output(4);
 
-    let actions = rig.marker(A);
-    let prompt = opened(&actions)[0];
     assert_eq!(
-        actions,
+        rig.marker(A),
         vec![
-            SegAction::CloseBlock {
-                id: output,
-                lifecycle: BlockLifecycle::Interrupted,
-                ends_without_newline: false,
-            },
-            SegAction::SetCommandMeta {
-                block: command,
-                meta: CommandMetaUpdate::Exit(ExitInfo::Unknown),
-                trust: Trust::Unverified,
-            },
-            SegAction::CloseBlock {
-                id: command,
-                lifecycle: BlockLifecycle::Interrupted,
-                ends_without_newline: false,
-            },
+            close(output, BlockLifecycle::Interrupted, false),
+            exit_meta(command, ExitInfo::Unknown, Trust::Unverified),
+            close(command, BlockLifecycle::Interrupted, false),
             SegAction::Diagnostic(SegDiagnostic::AmbiguousPromptStart),
-            SegAction::OpenBlock {
-                id: prompt,
-                kind: Prompt,
-                parent: None,
-                trust: Trust::Unverified
-            },
-        ],
-        "the boundary is labelled unverified although its marker was verified"
+        ]
     );
-    // One flat context: the newest prompt owns it, nothing nests.
+    // One flat context: the newest prompt owns it, nothing nests, and the boundary is
+    // labelled unverified although its marker was verified.
     assert_eq!(rig.seg.state().depth, 1);
+    let prompt = routed_to(&rig.output(2));
+    assert_eq!(rig.block(prompt).envelope.trust, Trust::Unverified);
+    assert_eq!(rig.block(prompt).envelope.parent, None);
 
     // The following clean cycle is verified again.
     let next = opened(&rig.marker(C))[0];
@@ -1157,23 +1258,27 @@ fn without_aid_a_conflicting_prompt_start_is_innermost_wins_and_unverified() {
 }
 
 #[test]
-fn a_marker_without_aid_does_not_end_the_command_of_a_shell_with_aid() {
+fn echoed_markers_inside_a_verified_command_nest_and_are_cleaned_up() {
     // `cat` of a file containing OSC 133 sequences inside a verified shell.
     let mut rig = Rig::new();
     rig.marker_from("5", true, A);
-    let command = opened(&rig.marker_from("5", true, C))[0];
+    let actions = rig.marker_from("5", true, C);
+    let (command, output) = (opened(&actions)[0], opened(&actions)[1]);
+    rig.output(10);
 
     assert_eq!(
         diagnostics(&rig.unverified(d(0))),
         ignored(MarkerTag::CommandEnd, IgnoreReason::UnknownShell, SegPhase::Executing)
     );
-    assert_eq!(rig.block(command).envelope.lifecycle, BlockLifecycle::Active);
-
-    // An echoed `A` looks like a nested shell: it nests, unverified, and the real `D` of
-    // the outer shell cleans it up.
-    let echoed = opened(&rig.unverified(A))[0];
+    // An echoed `A` looks like a nested shell: what follows is shown under the command,
+    // labelled unverified. The verified output region is not closed by it.
+    rig.unverified(A);
+    let echoed = routed_to(&rig.output(6));
     assert_eq!(rig.block(echoed).envelope.parent, Some(command));
     assert_eq!(rig.block(echoed).envelope.trust, Trust::Unverified);
+    assert_eq!(rig.block(output).envelope.lifecycle, BlockLifecycle::Active);
+    assert_eq!(rig.block(command).envelope.lifecycle, BlockLifecycle::Active);
+
     rig.marker_from("5", true, d(0));
     assert_eq!(rig.block(command).envelope.lifecycle, BlockLifecycle::Finished);
     assert_eq!(
@@ -1181,112 +1286,80 @@ fn a_marker_without_aid_does_not_end_the_command_of_a_shell_with_aid() {
         Some(Labeled { value: ExitInfo::Code(0), trust: Trust::Verified })
     );
     assert_eq!(rig.seg.state().depth, 1);
+    assert_eq!(rig.routed_bytes(), 16, "all of the output is visible");
 }
 
 #[test]
-fn metadata_without_aid_goes_to_the_innermost_shell_and_is_labelled() {
-    // OSC 7 cannot carry an `aid`. The innermost shell has one, so the attribution is a
-    // guess and the value is labelled unverified even when its marker was verified.
-    let mut rig = Rig::new();
-    rig.marker_from("5", true, A);
-    rig.marker(cwd("/guessed"));
-    assert_eq!(rig.seg.cwd(), Some(Labeled { value: "/guessed", trust: Trust::Unverified }));
-    rig.marker_from("5", true, cwd("/known"));
-    assert_eq!(rig.seg.cwd(), Some(Labeled { value: "/known", trust: Trust::Verified }));
-}
-
-#[test]
-fn a_shell_started_at_a_prompt_gets_sibling_blocks_and_the_outer_shell_resumes() {
-    // cmd.exe (no `C`, no `aid`) starts PowerShell; later PowerShell exits.
+fn a_shell_started_from_a_prompt_level_shell_nests_under_its_command() {
+    // cmd.exe starts PowerShell with a manually installed integration (open channel, its
+    // PID as `aid`); later PowerShell exits.
     let mut rig = Rig::new();
     rig.unverified(A);
-    rig.unverified(B);
-    let cmd_prompt = routed_to(&rig.output(20)); // "pwsh" and its banner
+    rig.output_mid_line(8);
+    let actions = rig.unverified(B_PROMPT_LEVEL);
+    let cmd_command = opened(&actions)[0];
+    rig.output(20); // "pwsh" and its banner
 
-    let actions = rig.marker_from("pwsh", true, A);
-    let pwsh_prompt = opened(&actions)[0];
-    assert_eq!(
-        actions,
-        vec![
-            SegAction::CloseBlock {
-                id: cmd_prompt,
-                lifecycle: BlockLifecycle::Finished,
-                ends_without_newline: false,
-            },
-            SegAction::OpenBlock {
-                id: pwsh_prompt,
-                kind: Prompt,
-                parent: None,
-                trust: Trust::Verified,
-            },
-        ],
-        "nothing to nest under: the inner shell's blocks are siblings"
-    );
+    run_command(&mut rig, "pwsh", false, 0);
+    rig.marker_from("pwsh", false, A);
+    rig.output_mid_line(2);
+    let exit_command = opened(&rig.marker_from("pwsh", false, C))[0]; // `exit`
+    assert_eq!(rig.block(exit_command).envelope.parent, Some(cmd_command));
     assert_eq!(rig.seg.state().depth, 2);
-    rig.marker_from("pwsh", true, C);
-    rig.marker_from("pwsh", true, d(0));
-    rig.marker_from("pwsh", true, A);
-    let exit_command = opened(&rig.marker_from("pwsh", true, C))[0]; // `exit`
 
-    // cmd's next prompt sequence: `D` resumes the outer shell and closes what the inner
-    // shell left open; `A` opens cmd's next prompt.
+    // cmd's next prompt sequence: its `D` closes what PowerShell left open, then its own
+    // command, exit unknown.
     rig.unverified(D_BARE);
     assert_eq!(rig.seg.state().depth, 1);
     assert_eq!(rig.block(exit_command).envelope.lifecycle, BlockLifecycle::Interrupted);
-    let cmd_next = opened(&rig.unverified(A))[0];
-    assert_eq!(rig.block(cmd_next).envelope.trust, Trust::Unverified);
-    assert_eq!(rig.block(exit_command).envelope.trust, Trust::Verified);
-
+    assert_eq!(rig.block(cmd_command).envelope.lifecycle, BlockLifecycle::Finished);
     assert_eq!(
-        rig.kinds(),
-        vec![Prompt, Prompt, Command, TerminalOutput, Prompt, Command, TerminalOutput, Prompt]
+        rig.block(cmd_command).command.unwrap().exit.map(|exit| exit.value),
+        Some(ExitInfo::Unknown)
     );
     for entry in rig.blocks() {
-        if entry.envelope.kind != TerminalOutput {
-            assert_eq!(entry.envelope.parent, None);
+        let top_level = entry.envelope.id == cmd_command || entry.envelope.kind == Prompt;
+        if entry.envelope.parent.is_none() {
+            assert!(top_level, "{:?}", entry.envelope.kind);
         }
     }
+    assert_eq!(rig.of_kind(Command).len(), 3);
 }
 
 #[test]
-fn a_forged_prompt_start_at_a_verified_prompt_does_not_break_the_cycle() {
+fn a_new_shell_at_a_prompt_gets_sibling_blocks_and_the_outer_prompt_resumes() {
+    // A forged `A` while a verified shell is at its prompt. There is no command to nest
+    // under, so the forged context's blocks are siblings; the verified prompt block is not
+    // closed and takes over again at the shell's next marker.
     let mut rig = Rig::new();
     rig.marker_from("5", true, A);
-    rig.marker_from("5", true, B);
-    rig.output(4);
+    let prompt = routed_to(&rig.output(4));
 
-    // A background job prints an `A`.
-    let forged = opened(&rig.unverified(A))[0];
+    rig.unverified(A);
+    assert_eq!(rig.seg.state().depth, 2);
+    let forged = routed_to(&rig.output(2));
     assert_eq!(rig.block(forged).envelope.trust, Trust::Unverified);
-    rig.output(2);
+    assert_eq!(rig.block(forged).envelope.parent, None);
+    assert_eq!(rig.block(prompt).envelope.lifecycle, BlockLifecycle::Active);
 
-    // The real shell carries on: its `C` closes the forged context and starts the command.
-    let actions = rig.marker_from("5", true, C);
-    let command = opened(&actions)[0];
-    assert_eq!(rig.block(forged).envelope.lifecycle, BlockLifecycle::Finished);
-    assert_eq!(rig.block(command).envelope.trust, Trust::Verified);
+    assert_eq!(rig.marker_from("5", true, B), vec![close(forged, BlockLifecycle::Finished, false)]);
     assert_eq!(rig.seg.state().depth, 1);
+    assert_eq!(rig.phase(), SegPhase::Input);
+    assert_eq!(routed_to(&rig.output(3)), prompt, "the verified prompt block continues");
+    assert_eq!(rig.block(prompt).output_bytes, 7);
+
+    // Again, this time resolved by `C`: the cycle is intact.
+    rig.unverified(A);
+    rig.output(1);
+    let command = opened(&rig.marker_from("5", true, C))[0];
+    assert_eq!(rig.block(command).envelope.trust, Trust::Verified);
+    assert_eq!(rig.block(prompt).envelope.lifecycle, BlockLifecycle::Finished);
     rig.marker_from("5", true, d(0));
     assert_eq!(
         rig.block(command).command.unwrap().status(BlockLifecycle::Finished),
         CommandStatus::Succeeded
     );
-}
-
-#[test]
-fn input_start_from_a_resumed_outer_shell_reopens_its_prompt_lazily() {
-    let mut rig = Rig::new();
-    rig.marker_from("5", true, A);
-    rig.output(4);
-    rig.unverified(A); // forged context on top
-    assert_eq!(rig.seg.state().depth, 2);
-
-    rig.marker_from("5", true, B);
-    assert_eq!(rig.seg.state().depth, 1);
-    assert_eq!(rig.phase(), SegPhase::Input);
-    let reopened = routed_to(&rig.output(3));
-    assert_eq!(rig.block(reopened).envelope.kind, Prompt);
-    assert_eq!(rig.kinds(), vec![Prompt, Prompt, Prompt]);
+    assert_eq!(rig.kinds(), vec![Prompt, Prompt, Prompt, Command, TerminalOutput]);
 }
 
 // ---- 10. Session end --------------------------------------------------------------------------
@@ -1299,41 +1372,28 @@ fn session_end_closes_every_open_block() {
     let actions = rig.marker_from("1", true, C);
     let (outer, outer_output) = (opened(&actions)[0], opened(&actions)[1]);
     rig.output(3);
-    let inner_prompt = opened(&rig.marker_from("2", false, A))[0];
-    rig.output(2);
+    rig.marker_from("2", false, A);
+    let inner_prompt = routed_to(&rig.output(2));
     rig.feed(SegInput::AltScreen { entered: true });
 
-    let actions = rig.feed(SegInput::SessionEnded);
     assert_eq!(
-        actions,
+        rig.feed(SegInput::SessionEnded),
         vec![
             SegAction::LeaveAltScreen,
-            SegAction::CloseBlock {
-                id: inner_prompt,
-                lifecycle: BlockLifecycle::Finished,
-                ends_without_newline: false,
-            },
-            SegAction::SetCommandMeta {
-                block: outer,
-                meta: CommandMetaUpdate::Exit(ExitInfo::Unknown),
-                trust: Trust::Unverified,
-            },
-            SegAction::CloseBlock {
-                id: outer,
-                lifecycle: BlockLifecycle::Interrupted,
-                ends_without_newline: false,
-            },
+            close(inner_prompt, BlockLifecycle::Finished, false),
+            close(outer_output, BlockLifecycle::Interrupted, false),
+            exit_meta(outer, ExitInfo::Unknown, Trust::Unverified),
+            close(outer, BlockLifecycle::Interrupted, false),
         ]
     );
     assert!(rig.blocks().iter().all(|entry| entry.envelope.lifecycle.is_closed()));
-    assert_eq!(rig.block(outer_output).envelope.lifecycle, BlockLifecycle::Finished);
     assert_eq!(
         rig.block(outer).command.unwrap().status(BlockLifecycle::Interrupted),
         CommandStatus::Interrupted
     );
     assert_eq!(rig.phase(), SegPhase::NotIntegrated);
     assert_eq!(rig.seg.state().depth, 0);
-    assert!(rig.doc.active_region().is_none());
+    assert!(rig.doc.innermost_region().is_none());
     assert!(rig.doc.alt_screen().is_none());
 }
 
@@ -1365,7 +1425,7 @@ fn session_end_closes_generic_output_and_late_output_is_still_routed() {
     assert_eq!(rig.routed_bytes(), 7);
 }
 
-// ---- 11. Limits (spec §5.4 rule 5) ------------------------------------------------------------
+// ---- 11. Limits (spec §5.4 rule 5, ADR-021 §1, §4, §7) ----------------------------------------
 
 #[test]
 fn oversized_and_control_laden_payloads_are_bounded() {
@@ -1378,7 +1438,7 @@ fn oversized_and_control_laden_payloads_are_bounded() {
         ignored(MarkerTag::Cwd, IgnoreReason::PayloadTooLong, SegPhase::PromptStart)
     );
     assert_eq!(rig.seg.cwd(), None);
-    // Control characters never reach metadata.
+    // Control characters never reach a path.
     assert_eq!(
         diagnostics(&rig.marker(cwd("/home/\x1b]0;pwned\x07u\r\n"))),
         vec![SegDiagnostic::PayloadAltered { marker: MarkerTag::Cwd }]
@@ -1396,15 +1456,6 @@ fn oversized_and_control_laden_payloads_are_bounded() {
     assert!(record.command_lossy);
     rig.marker(d(0));
 
-    // Control characters are stripped from command text, which is then also lossy.
-    rig.marker(A);
-    rig.marker(command_line("echo a\x1b[2J\necho\tb\u{9b}"));
-    let command = opened(&rig.marker(C))[0];
-    let record = rig.block(command).command.unwrap();
-    assert_eq!(record.command.unwrap().value, "echo a[2Jechob");
-    assert!(record.command_lossy);
-    rig.marker(d(0));
-
     // Exactly at the limit: kept as is.
     rig.marker(A);
     rig.marker(command_line(&"y".repeat(4096)));
@@ -1418,6 +1469,45 @@ fn oversized_and_control_laden_payloads_are_bounded() {
         diagnostics(&rig.marker(cwd("\x07\x1b"))),
         ignored(MarkerTag::Cwd, IgnoreReason::EmptyPayload, SegPhase::Executing)
     );
+}
+
+#[test]
+fn command_text_keeps_line_feeds_and_tabs_and_loses_other_controls() {
+    // ADR-021 §4.
+    let mut rig = Rig::new();
+    let run = |rig: &mut Rig, text: &str| {
+        rig.marker(A);
+        let notes = diagnostics(&rig.marker(command_line(text)));
+        let command = opened(&rig.marker(C))[0];
+        rig.marker(d(0));
+        (rig.block(command).command.unwrap(), notes)
+    };
+
+    // A multi-line command, with CR LF as PowerShell sends it: readable, and not lossy.
+    let (record, notes) = run(&mut rig, "foreach ($f in $files) {\r\n\tWrite-Host $f\r\n}");
+    assert_eq!(record.command.unwrap().value, "foreach ($f in $files) {\n\tWrite-Host $f\n}");
+    assert!(!record.command_lossy);
+    assert_eq!(notes, vec![]);
+
+    // Escape sequences and other C0/C1 controls go, and the text is then flagged.
+    let (record, notes) = run(&mut rig, "echo a\x1b[2J\necho\tb\u{9b}\x07\rc");
+    assert_eq!(record.command.unwrap().value, "echo a[2J\necho\tbc");
+    assert!(record.command_lossy);
+    assert_eq!(notes, vec![SegDiagnostic::PayloadAltered { marker: MarkerTag::CommandLine }]);
+}
+
+#[test]
+fn a_command_line_truncated_by_its_sender_is_lossy() {
+    // ADR-008 / ADR-021 §7: the verified channel sends long command lines cut short, with a
+    // flag.
+    let mut rig = Rig::new();
+    rig.marker(A);
+    let kind = MarkerKind::CommandLine { text: "tar czf backup.tgz a b c".into(), truncated: true };
+    assert_eq!(rig.marker(kind), vec![], "nothing was altered here");
+    let command = opened(&rig.marker(C))[0];
+    let record = rig.block(command).command.unwrap();
+    assert_eq!(record.command.unwrap().value, "tar czf backup.tgz a b c");
+    assert!(record.command_lossy);
 }
 
 #[test]
@@ -1453,10 +1543,9 @@ fn nesting_depth_is_bounded() {
             diagnostics(&actions).contains(&SegDiagnostic::NestingLimitReached { limit: 3 }),
             "{actions:?}"
         );
-        let prompt = *opened(&actions).last().unwrap();
         // The new shell took the innermost slot: still under the second shell's command.
-        assert_eq!(rig.block(prompt).envelope.parent, Some(commands[1]));
-        rig.marker_from(&aid, false, C);
+        let command = opened(&rig.marker_from(&aid, false, C))[0];
+        assert_eq!(rig.block(command).envelope.parent, Some(commands[1]));
         rig.output(1);
         assert_eq!(rig.seg.state().depth, 3);
     }
@@ -1469,6 +1558,50 @@ fn nesting_depth_is_bounded() {
 }
 
 #[test]
+fn the_nesting_bound_never_evicts_a_verified_shell() {
+    // ADR-021 §1: not through the nesting bound either.
+    let limits = SegLimits { max_nesting_depth: 2, ..SegLimits::default() };
+    let mut rig = Rig::with_limits(limits);
+    rig.marker_from("v1", true, A);
+    let first = opened(&rig.marker_from("v1", true, C))[0];
+    rig.marker_from("v2", true, A);
+    let second = opened(&rig.marker_from("v2", true, C))[0];
+    assert_eq!(rig.seg.state().depth, 2);
+
+    // Both slots hold verified shells: an open-channel shell cannot take one.
+    for n in 0..20 {
+        assert_eq!(
+            diagnostics(&rig.marker_from(&format!("u{n}"), false, A)),
+            ignored(MarkerTag::PromptStart, IgnoreReason::NestingLimit, SegPhase::Executing)
+        );
+        rig.unverified(A);
+        rig.output(1);
+    }
+    for id in [first, second] {
+        assert_eq!(rig.block(id).envelope.lifecycle, BlockLifecycle::Active);
+    }
+    assert_eq!(rig.seg.state().depth, 2);
+
+    // With a free slot, open-channel shells replace each other in it, never the verified
+    // shell below; and a verified shell that needs the slot gets it.
+    rig.marker_from("v2", true, d(0));
+    rig.marker_from("v1", true, d(0));
+    rig.marker_from("v1", true, A);
+    let third = opened(&rig.marker_from("v1", true, C))[0];
+    for n in 0..20 {
+        rig.marker_from(&format!("u{n}"), false, A);
+        rig.output(1);
+        assert_eq!(rig.seg.state().depth, 2);
+        assert_eq!(rig.block(third).envelope.lifecycle, BlockLifecycle::Active);
+    }
+    rig.marker_from("v3", true, A);
+    let nested = opened(&rig.marker_from("v3", true, C))[0];
+    assert_eq!(rig.block(nested).envelope.parent, Some(third));
+    assert_eq!(rig.block(third).envelope.lifecycle, BlockLifecycle::Active);
+    assert_eq!(rig.seg.state().depth, 2);
+}
+
+#[test]
 fn a_depth_limit_of_zero_acts_as_one() {
     let limits = SegLimits { max_nesting_depth: 0, ..SegLimits::default() };
     let mut rig = Rig::with_limits(limits);
@@ -1476,7 +1609,8 @@ fn a_depth_limit_of_zero_acts_as_one() {
     rig.marker_from("a", true, C);
     rig.marker_from("b", true, A);
     assert_eq!(rig.seg.state().depth, 1);
-    assert_eq!(rig.kinds(), vec![Prompt, Command, TerminalOutput, Prompt]);
+    rig.marker_from("b", true, C);
+    assert_eq!(rig.kinds(), vec![Command, TerminalOutput, Command, TerminalOutput]);
     assert!(rig.blocks().iter().all(|entry| rig.depth_of(entry.envelope.id) <= 1));
 }
 
@@ -1488,7 +1622,6 @@ fn an_overlong_aid_is_ignored() {
         diagnostics(&rig.marker_from(&long, true, A)),
         ignored(MarkerTag::PromptStart, IgnoreReason::AidTooLong, SegPhase::NotIntegrated)
     );
-    assert!(rig.doc.is_empty());
     assert_eq!(rig.phase(), SegPhase::NotIntegrated);
 
     // At the limit it is accepted, and an empty `aid` means "absent".
@@ -1499,6 +1632,64 @@ fn an_overlong_aid_is_ignored() {
     rig.marker_from("", true, A);
     rig.marker(C);
     assert_eq!(rig.phase(), SegPhase::Executing);
+}
+
+// ---- Document upkeep (ADR-021 §5, §6) ---------------------------------------------------------
+
+#[test]
+fn closed_blocks_can_be_evicted_while_the_session_continues() {
+    let mut rig = Rig::new();
+    for exit in 0..10 {
+        run_command(&mut rig, "1", true, exit);
+    }
+    rig.marker_from("1", true, A);
+    rig.output_mid_line(2);
+    let running = opened(&rig.marker_from("1", true, C))[0];
+    assert_eq!(rig.doc.len(), 33);
+
+    // A retention policy drops the oldest finished blocks.
+    let oldest: Vec<BlockId> =
+        rig.blocks().iter().take(24).map(|entry| entry.envelope.id).collect();
+    let mut evicted = 0;
+    for id in oldest {
+        // A command takes its output region with it, so that id may already be gone.
+        if rig.doc.get(id).is_some() {
+            evicted += rig.doc.evict(id).unwrap().len();
+        }
+    }
+    assert_eq!(evicted, 24);
+    assert_eq!(rig.doc.len(), 9);
+    rig.doc.validate().unwrap();
+    assert!(rig.doc.evict(running).is_err(), "live blocks stay");
+
+    // The session carries on as if nothing happened.
+    rig.output(10);
+    rig.marker_from("1", true, d(0));
+    run_command(&mut rig, "1", true, 0);
+    assert_eq!(rig.doc.len(), 12);
+    assert_eq!(rig.block(running).envelope.lifecycle, BlockLifecycle::Finished);
+}
+
+#[test]
+fn the_same_inputs_and_ids_replay_to_the_same_document() {
+    // ADR-021 §6: block ids come from the caller, so a recorded session replays exactly.
+    let (document, session) = (DocumentId::new(), ResourceId::new());
+    let play = |seed: u8| {
+        let mut rig = Rig::replayable(SegLimits::default(), document, session, seed);
+        rig.output(3);
+        run_command(&mut rig, "1", true, 0);
+        rig.marker_from("1", true, A);
+        rig.marker_from("1", true, C);
+        run_command(&mut rig, "2", false, 1);
+        rig.feed(SegInput::Clear { scrollback: false });
+        rig.feed(SegInput::SessionEnded);
+        rig
+    };
+    let (first, second, other) = (play(7), play(7), play(8));
+    assert!(first.doc.len() >= 8);
+    assert_eq!(first.log, second.log, "identical actions, ids included");
+    assert_eq!(first.blocks(), second.blocks(), "identical documents");
+    assert_ne!(first.log, other.log, "the ids really come from the source");
 }
 
 // ---- 12. Presentation-only (spec §5.4 rule 1, §13.1) ------------------------------------------
@@ -1522,10 +1713,11 @@ fn every_action_is_a_document_change() {
         }
     }
     let mut rig = Rig::new();
-    let mut all = rig.unverified(A);
-    all.extend(rig.unverified(command_line("rm -rf / # a marker can only label, never run")));
-    all.extend(rig.unverified(C));
-    all.extend(rig.unverified(d(0)));
-    assert!(!all.is_empty());
-    assert!(all.iter().all(is_presentation_only));
+    rig.unverified(A);
+    rig.unverified(command_line("rm -rf / # a marker can only label, never run"));
+    rig.unverified(C);
+    rig.output(4);
+    rig.unverified(d(0));
+    assert!(rig.log.len() >= 6);
+    assert!(rig.log.iter().all(is_presentation_only));
 }

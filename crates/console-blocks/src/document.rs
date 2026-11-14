@@ -2,9 +2,10 @@
 //!
 //! The document holds structure and metadata only: ids, envelopes, command metadata, and
 //! byte counts per block. Content bytes live in VT state and in historical storage
-//! (spec §5.6), which are other crates' business, as are eviction and compaction.
+//! (spec §5.6), which are other crates' business. Retention policy is too; the document
+//! offers [`Document::evict`] for it (ADR-021 §5).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use console_domain::{
     BlockEnvelope, BlockId, BlockKind, BlockLifecycle, CommandMeta, CommandStatus, ContentOrigin,
@@ -17,15 +18,15 @@ use crate::action::{CommandMetaUpdate, Labeled, SegAction};
 const SCHEMA_VERSION: u32 = 1;
 
 /// Execution metadata of a `Command` block, each value with the trust of the marker that
-/// supplied it (spec §4.6, §5.4 rules 2 and 6).
+/// supplied it (spec §4.6, §5.4 rules 2 and 6; ADR-021 §7).
 ///
 /// Every optional field is `None` until a marker supplies it; nothing is inferred.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandRecord {
     /// The command line, if a marker carried one.
     pub command: Option<Labeled<String>>,
-    /// `true` when `command` is not exactly what the marker carried: control characters
-    /// were removed or it was truncated (spec §5.4 rule 5).
+    /// `true` when `command` is not the whole command: control characters were removed, or
+    /// it was truncated here or by the sender (spec §5.4 rule 5, ADR-008).
     pub command_lossy: bool,
     /// The shell's working directory when the command started, as text in the session's
     /// environment, if the shell reported one.
@@ -33,7 +34,7 @@ pub struct CommandRecord {
     /// How the command ended; `None` while it runs. A code is present only if `D` carried
     /// one.
     pub exit: Option<Labeled<ExitInfo>>,
-    /// When the command block opened (OSC 133 `C`).
+    /// When the command block opened.
     pub started_at: Timestamp,
     /// When the command block closed.
     pub ended_at: Option<Timestamp>,
@@ -47,8 +48,9 @@ impl CommandRecord {
         meta.status(lifecycle)
     }
 
-    /// The domain form of this record. The caller supplies `cwd` because only it knows the
-    /// session's execution environment (spec §11.3: paths are environment-tagged).
+    /// The domain form of this record, without trust labels. The caller supplies `cwd`
+    /// because only it knows the session's execution environment (spec §11.3: paths are
+    /// environment-tagged).
     #[must_use]
     pub fn to_meta(&self, cwd: Option<EnvPath>) -> CommandMeta {
         CommandMeta {
@@ -79,7 +81,8 @@ pub struct BlockEntry {
 /// The session's alt-screen context while it is active (spec §5.7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AltScreen {
-    /// The command that was running when the alt screen was entered, if known.
+    /// The command that was running when the alt screen was entered, if known and still in
+    /// the document.
     pub command: Option<BlockId>,
 }
 
@@ -95,6 +98,9 @@ pub enum DocumentError {
     /// The block is closed and can no longer change (spec §5.3).
     #[error("block {0} is closed")]
     BlockClosed(BlockId),
+    /// The block is still open, so it cannot be evicted.
+    #[error("block {0} is still open")]
+    BlockOpen(BlockId),
     /// The parent does not exist, is closed, or is not a `Command` block.
     #[error("block {block} cannot be opened under parent {parent}")]
     InvalidParent {
@@ -106,12 +112,13 @@ pub enum DocumentError {
     /// A `TerminalOutput` block needs a parent command (spec §5.2).
     #[error("terminal output block {0} has no parent command")]
     MissingParent(BlockId),
-    /// Another terminal region is still open; only one can be active (spec §5.3).
-    #[error("region {requested} cannot open while region {active} is active")]
-    RegionAlreadyActive {
-        /// The region that is open.
-        active: BlockId,
-        /// The region that was asked for.
+    /// Output was routed to a region that is open but not the innermost one: only one
+    /// region is active for routing at any time (spec §5.3).
+    #[error("output for region {requested}, but the innermost open region is {innermost}")]
+    NotInnermostRegion {
+        /// The region that receives output now.
+        innermost: BlockId,
+        /// The region that was named.
         requested: BlockId,
     },
     /// The block is not a terminal region (`Prompt`, `TerminalOutput`, `GenericOutput`).
@@ -150,15 +157,18 @@ pub enum DocumentError {
 ///
 /// Blocks are kept in the order they were opened, so a parent always precedes its children.
 /// The document enforces the structural invariants of spec §5.3: lifecycles only move
-/// forward, a closed block never changes, and at most one terminal region is active.
+/// forward, a closed block never changes, and exactly one region is active for routing: the
+/// innermost open one. Regions of outer shells may stay open underneath while an inner
+/// shell's blocks receive the output.
 #[derive(Debug, Clone)]
 pub struct Document {
     id: DocumentId,
     session: TerminalSessionId,
     blocks: Vec<BlockEntry>,
     index: HashMap<BlockId, usize>,
-    /// Position of the open terminal region, if any.
-    active_region: Option<usize>,
+    /// The open terminal regions in the order they were opened; the last one receives
+    /// output. Never longer than the segmenter's nesting bound.
+    open_regions: Vec<BlockId>,
     alt_screen: Option<AltScreen>,
     alt_screen_bytes: u64,
 }
@@ -172,7 +182,7 @@ impl Document {
             session,
             blocks: Vec::new(),
             index: HashMap::new(),
-            active_region: None,
+            open_regions: Vec::new(),
             alt_screen: None,
             alt_screen_bytes: 0,
         }
@@ -207,10 +217,18 @@ impl Document {
         self.index.get(&id).map(|&position| &self.blocks[position])
     }
 
-    /// The one terminal region that is open, if any (spec §5.3).
+    /// The innermost open terminal region: the only one output can be routed to
+    /// (spec §5.3).
     #[must_use]
-    pub fn active_region(&self) -> Option<&BlockEntry> {
-        self.active_region.map(|position| &self.blocks[position])
+    pub fn innermost_region(&self) -> Option<&BlockEntry> {
+        self.open_regions.last().and_then(|id| self.get(*id))
+    }
+
+    /// Number of terminal regions that are open (the innermost one plus those of outer
+    /// shells underneath).
+    #[must_use]
+    pub fn open_region_count(&self) -> usize {
+        self.open_regions.len()
     }
 
     /// The alt-screen context, while it is active (spec §5.7).
@@ -279,10 +297,46 @@ impl Document {
         }
     }
 
+    /// Removes a closed block and its descendants from the document and returns them in
+    /// document order, for retention policies (spec §5.6 budgets, ADR-021 §5).
+    ///
+    /// Only closed blocks can go: an open block is still part of the live session. A closed
+    /// block's descendants are closed too, so no parent link is left dangling. Costs O(n)
+    /// in the number of blocks.
+    pub fn evict(&mut self, id: BlockId) -> Result<Vec<BlockEntry>, DocumentError> {
+        let position = self.position(id)?;
+        if !self.blocks[position].envelope.lifecycle.is_closed() {
+            return Err(DocumentError::BlockOpen(id));
+        }
+        // A parent precedes its children, so one forward pass finds every descendant.
+        let mut doomed = HashSet::from([id]);
+        for entry in &self.blocks[position + 1..] {
+            if entry.envelope.parent.is_some_and(|parent| doomed.contains(&parent)) {
+                doomed.insert(entry.envelope.id);
+            }
+        }
+        let (evicted, kept): (Vec<BlockEntry>, Vec<BlockEntry>) = std::mem::take(&mut self.blocks)
+            .into_iter()
+            .partition(|entry| doomed.contains(&entry.envelope.id));
+        self.blocks = kept;
+        self.index = self
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(position, entry)| (entry.envelope.id, position))
+            .collect();
+        if let Some(alt_screen) = &mut self.alt_screen
+            && alt_screen.command.is_some_and(|command| doomed.contains(&command))
+        {
+            alt_screen.command = None;
+        }
+        Ok(evicted)
+    }
+
     /// Checks every structural invariant from scratch (spec §5.2, §5.3):
     /// ids are unique; parents exist, precede their children, and are commands; no open
-    /// block sits under a closed parent; at most one terminal region is open; command
-    /// metadata exists exactly on command blocks.
+    /// block sits under a closed parent; the open regions are tracked in opening order;
+    /// command metadata exists exactly on command blocks.
     pub fn validate(&self) -> Result<(), DocumentError> {
         let invalid = |block: Option<BlockId>, what: &'static str| {
             Err(DocumentError::Invalid { block, what })
@@ -342,14 +396,11 @@ impl Document {
                 }
             }
             if open && envelope.kind.is_terminal_region() {
-                open_regions.push(position);
+                open_regions.push(envelope.id);
             }
         }
-        if open_regions.len() > 1 {
-            return invalid(None, "more than one terminal region is active");
-        }
-        if open_regions.first().copied() != self.active_region {
-            return invalid(None, "active region is not tracked correctly");
+        if open_regions != self.open_regions {
+            return invalid(None, "open regions are not tracked in opening order");
         }
         for (entry, expected) in self.blocks.iter().zip(open_children) {
             if entry.open_children != expected {
@@ -410,14 +461,6 @@ impl Document {
                 }
             }
         };
-        if kind.is_terminal_region()
-            && let Some(active) = self.active_region
-        {
-            return Err(DocumentError::RegionAlreadyActive {
-                active: self.blocks[active].envelope.id,
-                requested: id,
-            });
-        }
 
         let position = self.blocks.len();
         self.blocks.push(BlockEntry {
@@ -451,13 +494,18 @@ impl Document {
             self.blocks[parent_position].open_children += 1;
         }
         if kind.is_terminal_region() {
-            self.active_region = Some(position);
+            self.open_regions.push(id);
         }
         Ok(())
     }
 
     fn route(&mut self, id: BlockId, len: usize, now: Timestamp) -> Result<(), DocumentError> {
         let position = self.open_region(id)?;
+        if let Some(&innermost) = self.open_regions.last()
+            && innermost != id
+        {
+            return Err(DocumentError::NotInnermostRegion { innermost, requested: id });
+        }
         let entry = &mut self.blocks[position];
         entry.output_bytes = entry.output_bytes.saturating_add(to_u64(len));
         touch(entry, now);
@@ -497,9 +545,7 @@ impl Document {
             command.ended_at = Some(now);
         }
         touch(entry, now);
-        if self.active_region == Some(position) {
-            self.active_region = None;
-        }
+        self.open_regions.retain(|region| *region != id);
         if let Some(parent_position) = parent_position {
             let parent = &mut self.blocks[parent_position];
             parent.open_children = parent.open_children.saturating_sub(1);
@@ -608,7 +654,7 @@ mod tests {
         assert!(matches!(entry.envelope.origin, ContentOrigin::Shell { .. }));
         assert!(entry.command.is_none());
         assert_eq!(doc.get(command).unwrap().command.as_ref().unwrap().started_at, T0);
-        assert_eq!(doc.active_region().unwrap().envelope.id, output);
+        assert_eq!(doc.innermost_region().unwrap().envelope.id, output);
     }
 
     #[test]
@@ -642,15 +688,25 @@ mod tests {
     }
 
     #[test]
-    fn only_one_terminal_region_can_be_active() {
-        let (mut doc, command, output) = running_command();
-        let (second, action) = open(BlockKind::Prompt, Some(command));
-        assert_eq!(
-            doc.apply(&action, T1),
-            Err(DocumentError::RegionAlreadyActive { active: output, requested: second })
-        );
-        doc.apply(&close(output), T1).unwrap();
+    fn only_the_innermost_open_region_receives_output() {
+        // An inner shell's prompt opens while the outer command's region stays open.
+        let (mut doc, command, outer) = running_command();
+        let (inner, action) = open(BlockKind::Prompt, Some(command));
         doc.apply(&action, T1).unwrap();
+        doc.validate().unwrap();
+        assert_eq!(doc.open_region_count(), 2);
+        assert_eq!(doc.innermost_region().unwrap().envelope.id, inner);
+
+        assert_eq!(
+            doc.apply(&SegAction::RouteOutput { block: outer, len: 1 }, T1),
+            Err(DocumentError::NotInnermostRegion { innermost: inner, requested: outer })
+        );
+        doc.apply(&SegAction::RouteOutput { block: inner, len: 3 }, T1).unwrap();
+
+        // Once the inner region closes, the outer one is the innermost again.
+        doc.apply(&close(inner), T1).unwrap();
+        assert_eq!(doc.innermost_region().unwrap().envelope.id, outer);
+        doc.apply(&SegAction::RouteOutput { block: outer, len: 1 }, T1).unwrap();
         doc.validate().unwrap();
     }
 
@@ -697,7 +753,7 @@ mod tests {
         doc.apply(&close(command), T1).unwrap();
         doc.validate().unwrap();
         assert_eq!(doc.get(command).unwrap().command.as_ref().unwrap().ended_at, Some(T1));
-        assert!(doc.active_region().is_none());
+        assert!(doc.innermost_region().is_none());
     }
 
     #[test]
@@ -829,8 +885,69 @@ mod tests {
         let (mut doc, command, _) = running_command();
         let before = doc.blocks().cloned().collect::<Vec<_>>();
         assert!(doc.apply(&close(command), T1).is_err());
-        assert!(doc.apply(&open(BlockKind::GenericOutput, None).1, T1).is_err());
+        assert!(doc.apply(&open(BlockKind::TerminalOutput, None).1, T1).is_err());
         assert_eq!(doc.blocks().cloned().collect::<Vec<_>>(), before);
+        doc.validate().unwrap();
+    }
+
+    #[test]
+    fn evicting_a_closed_command_removes_its_descendants_and_nothing_else() {
+        // Prompt, Command { TerminalOutput, nested Prompt }, GenericOutput (still open).
+        let mut doc = document();
+        let (prompt, action) = open(BlockKind::Prompt, None);
+        doc.apply(&action, T0).unwrap();
+        doc.apply(&close(prompt), T0).unwrap();
+        let (command, action) = open(BlockKind::Command, None);
+        doc.apply(&action, T0).unwrap();
+        let (output, action) = open(BlockKind::TerminalOutput, Some(command));
+        doc.apply(&action, T0).unwrap();
+        let (nested, action) = open(BlockKind::Prompt, Some(command));
+        doc.apply(&action, T0).unwrap();
+        doc.apply(&SegAction::RouteOutput { block: nested, len: 4 }, T0).unwrap();
+        doc.apply(&close(nested), T0).unwrap();
+
+        // Open blocks cannot go, and neither can unknown ones.
+        assert_eq!(doc.evict(command), Err(DocumentError::BlockOpen(command)));
+        assert_eq!(doc.evict(output), Err(DocumentError::BlockOpen(output)));
+        let unknown = BlockId::new();
+        assert_eq!(doc.evict(unknown), Err(DocumentError::UnknownBlock(unknown)));
+
+        doc.apply(&close(output), T0).unwrap();
+        doc.apply(&close(command), T0).unwrap();
+        let (generic, action) = open(BlockKind::GenericOutput, None);
+        doc.apply(&action, T0).unwrap();
+
+        let evicted = doc.evict(command).unwrap();
+        let evicted_ids: Vec<BlockId> = evicted.iter().map(|entry| entry.envelope.id).collect();
+        assert_eq!(evicted_ids, vec![command, output, nested], "in document order");
+        assert_eq!(evicted[2].output_bytes, 4, "the evicted entries are handed back whole");
+
+        doc.validate().unwrap();
+        let left: Vec<BlockId> = doc.blocks().map(|entry| entry.envelope.id).collect();
+        assert_eq!(left, vec![prompt, generic]);
+        assert_eq!(doc.get(command), None);
+        assert_eq!(doc.evict(command), Err(DocumentError::UnknownBlock(command)));
+
+        // The live region is untouched and still receives output.
+        doc.apply(&SegAction::RouteOutput { block: generic, len: 2 }, T1).unwrap();
+        assert_eq!(doc.innermost_region().unwrap().envelope.id, generic);
+
+        // A single closed child can go while its siblings stay.
+        assert_eq!(doc.evict(prompt).unwrap().len(), 1);
+        assert_eq!(doc.len(), 1);
+        doc.validate().unwrap();
+    }
+
+    #[test]
+    fn evicting_the_alt_screens_command_clears_the_reference() {
+        // A TUI crashed: its command closed while the terminal is still in the alt screen.
+        let (mut doc, command, output) = running_command();
+        doc.apply(&SegAction::EnterAltScreen { command: Some(command) }, T1).unwrap();
+        doc.apply(&close(output), T1).unwrap();
+        doc.apply(&close(command), T1).unwrap();
+        assert_eq!(doc.evict(command).unwrap().len(), 2);
+        assert_eq!(doc.alt_screen(), Some(AltScreen { command: None }));
+        assert!(doc.is_empty());
         doc.validate().unwrap();
     }
 }

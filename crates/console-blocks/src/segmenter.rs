@@ -1,9 +1,10 @@
 //! The segmentation state machine (spec §5.4 "Segmentation states" and rules 1–6, §5.5
-//! items 3–5, §5.7).
+//! items 3–5, §5.7; ADR-008, ADR-021).
 //!
-//! See the crate documentation for the block shapes each shell produces and for the points
-//! where the specification leaves a choice.
+//! See the crate documentation for the block shapes each shell produces and for the rules
+//! that ADR-021 adds to the specification.
 
+use std::fmt;
 use std::mem;
 
 use console_domain::{BlockId, BlockKind, BlockLifecycle, ExitInfo, Trust};
@@ -13,19 +14,26 @@ use crate::action::{
     SegState,
 };
 use crate::input::{MarkerKind, SegInput, SegLimits, ShellMarker};
-use crate::sanitize;
+use crate::sanitize::{self, Controls};
 
-/// An open terminal region: the one block that receives output right now.
+/// The caller's source of block ids (ADR-021 §6).
+struct IdSource(Box<dyn FnMut() -> BlockId + Send>);
+
+impl fmt::Debug for IdSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("IdSource")
+    }
+}
+
+/// An open terminal region of one shell context.
 #[derive(Debug)]
 struct Region {
     id: BlockId,
-    /// Whether any byte was routed to it.
-    touched: bool,
     /// Whether its last output left the cursor away from column 0.
     mid_line: bool,
 }
 
-/// A command line received before `C`, waiting for its command block.
+/// A command line received before the command started, waiting for its command block.
 #[derive(Debug)]
 struct PendingText {
     text: String,
@@ -33,26 +41,34 @@ struct PendingText {
     trust: Trust,
 }
 
-/// A running command: its block and, unless an inner shell took over, its output region.
+/// A running command: its block and its output region.
 #[derive(Debug)]
 struct OpenCommand {
     id: BlockId,
-    trust: Trust,
-    output: Option<Region>,
+    output: Region,
     /// Trust of the command text already set on the block, if any.
     text_trust: Option<Trust>,
+    /// A full clear happened and nothing was drawn since (ADR-021 §3).
+    cleared: bool,
 }
 
-/// Where one shell is in its prompt cycle. Regions are `None` while an inner shell context
-/// owns the output, and are opened again lazily if this shell receives bytes.
+/// Where one shell is in its prompt cycle.
 #[derive(Debug)]
 enum ShellState {
-    /// After `A` (and `B` once `input_started`): the prompt block receives output.
+    /// After `A` (and `B` once `input_started`). The prompt block opens with the first
+    /// output byte, so a prompt that shows nothing leaves no block (ADR-021 §5).
     Prompt { region: Option<Region>, input_started: bool, pending: Option<PendingText> },
-    /// After `C`: the command's output region receives output.
+    /// After `C`, or after `B` in a prompt-level shell: the command's output region
+    /// receives output.
     Executing(OpenCommand),
     /// After `D`: output goes to a `GenericOutput` block until the next `A`.
     Finished { generic: Option<Region> },
+}
+
+impl ShellState {
+    fn fresh_prompt() -> Self {
+        ShellState::Prompt { region: None, input_started: false, pending: None }
+    }
 }
 
 /// One shell context, identified by its `aid` (spec §5.4 rule 3) and by the channel its
@@ -68,39 +84,50 @@ struct Frame {
     /// The outer command block this shell's blocks nest under.
     parent: Option<BlockId>,
     state: ShellState,
-    /// Trust of the last boundary marker accepted for this shell; labels regions that are
-    /// opened lazily.
+    /// Trust of the last boundary marker accepted for this shell; labels regions that open
+    /// with their first byte.
     boundary_trust: Trust,
-    /// The shell's last reported working directory; attached to each command at `C`.
+    /// The shell's last reported working directory; attached to each command when it starts.
     cwd: Option<Labeled<String>>,
 }
 
-/// A cwd reported before any prompt marker; adopted by the first shell context.
+/// A cwd reported on one channel before any shell context of that channel exists.
 #[derive(Debug)]
 struct EarlyCwd {
     aid: Option<String>,
-    cwd: Labeled<String>,
+    path: String,
 }
 
 /// The segmentation state machine of spec §5.4.
 ///
 /// Feed it every [`SegInput`] of one session in stream order and apply the [`SegAction`]s it
-/// appends, in order, to that session's [`crate::Document`]. It holds no content and does no
-/// I/O. Its memory is bounded by [`SegLimits`]: at most `max_nesting_depth` shell contexts,
-/// each with an `aid` of at most `max_aid_bytes` and two payloads of at most
-/// `max_payload_bytes`.
+/// appends, in order, to that session's [`crate::Document`]. It holds no content, reads no
+/// clock, and does no I/O; block ids come from the source given to [`Segmenter::new`], so a
+/// recorded input sequence replays to the same actions (ADR-021 §6).
+///
+/// Its memory is bounded by [`SegLimits`]: at most `max_nesting_depth` shell contexts, each
+/// with an `aid` of at most `max_aid_bytes` and two payloads of at most `max_payload_bytes`.
 ///
 /// It never fails: unexpected input is ignored with a [`SegDiagnostic`], and output is always
 /// routed somewhere visible (spec §5.4 rule 4).
+///
+/// **Channels (ADR-021 §1).** Shell contexts on the verified channel always sit below those
+/// on the open channel, and an open-channel marker only ever sees the latter. So it can
+/// open, close, and label unverified blocks, but it cannot close, interrupt, evict, or
+/// relabel anything a verified shell created. A verified marker closes the unverified
+/// contexts above the shell it belongs to.
 #[derive(Debug)]
 pub struct Segmenter {
     limits: SegLimits,
-    /// Shell contexts, outermost first. Empty while not integrated.
+    ids: IdSource,
+    /// Shell contexts, outermost first: verified ones, then unverified ones. Empty while not
+    /// integrated.
     frames: Vec<Frame>,
     /// The open `GenericOutput` block while not integrated.
     loose: Option<Region>,
     alt_screen: bool,
-    early_cwd: Option<EarlyCwd>,
+    early_verified_cwd: Option<EarlyCwd>,
+    early_unverified_cwd: Option<EarlyCwd>,
 }
 
 fn trust_of(verified: bool) -> Trust {
@@ -108,14 +135,15 @@ fn trust_of(verified: bool) -> Trust {
 }
 
 fn open_region(
+    ids: &mut IdSource,
     kind: BlockKind,
     parent: Option<BlockId>,
     trust: Trust,
     out: &mut Vec<SegAction>,
 ) -> Region {
-    let id = BlockId::new();
+    let id = (ids.0)();
     out.push(SegAction::OpenBlock { id, kind, parent, trust });
-    Region { id, touched: false, mid_line: false }
+    Region { id, mid_line: false }
 }
 
 fn close_region(region: Region, lifecycle: BlockLifecycle, out: &mut Vec<SegAction>) {
@@ -140,9 +168,7 @@ fn close_command(
     exit_trust: Trust,
     out: &mut Vec<SegAction>,
 ) {
-    if let Some(region) = command.output {
-        close_region(region, lifecycle, out);
-    }
+    close_region(command.output, lifecycle, out);
     out.push(SegAction::SetCommandMeta {
         block: command.id,
         meta: CommandMetaUpdate::Exit(exit),
@@ -179,10 +205,20 @@ fn merge_labeled(slot: &mut Option<Labeled<String>>, value: String, trust: Trust
 }
 
 impl Segmenter {
-    /// Creates a state machine in the `NotIntegrated` state (spec §5.4).
+    /// Creates a state machine in the `NotIntegrated` state (spec §5.4). `ids` supplies the
+    /// id of every block it opens, in order (ADR-021 §6); pass `BlockId::new` for fresh ids
+    /// or a recorded sequence for replay.
     #[must_use]
-    pub fn new(limits: SegLimits) -> Self {
-        Self { limits, frames: Vec::new(), loose: None, alt_screen: false, early_cwd: None }
+    pub fn new(limits: SegLimits, ids: impl FnMut() -> BlockId + Send + 'static) -> Self {
+        Self {
+            limits,
+            ids: IdSource(Box::new(ids)),
+            frames: Vec::new(),
+            loose: None,
+            alt_screen: false,
+            early_verified_cwd: None,
+            early_unverified_cwd: None,
+        }
     }
 
     /// The current state: the innermost shell's phase, the alt-screen flag, and the number
@@ -193,29 +229,32 @@ impl Segmenter {
     }
 
     /// The innermost shell's last reported working directory with its trust label, if it
-    /// reported one. This is where a shell without `C` markers (cmd.exe, spec §5.4 table)
-    /// keeps its cwd, since it never gets a command block to attach it to.
+    /// reported one.
     #[must_use]
     pub fn cwd(&self) -> Option<Labeled<&str>> {
-        let cwd = match self.frames.last() {
-            Some(frame) => frame.cwd.as_ref(),
-            None => self.early_cwd.as_ref().map(|early| &early.cwd),
-        }?;
-        Some(Labeled { value: cwd.value.as_str(), trust: cwd.trust })
+        if let Some(frame) = self.frames.last() {
+            let cwd = frame.cwd.as_ref()?;
+            return Some(Labeled { value: cwd.value.as_str(), trust: cwd.trust });
+        }
+        if let Some(early) = &self.early_verified_cwd {
+            return Some(Labeled { value: early.path.as_str(), trust: Trust::Verified });
+        }
+        let early = self.early_unverified_cwd.as_ref()?;
+        Some(Labeled { value: early.path.as_str(), trust: Trust::Unverified })
     }
 
     /// Handles one input and appends the resulting actions to `out`, in the order they must
     /// be applied. `out` is not cleared.
     ///
-    /// Guarantees (spec §5.3 invariants, §5.4 rules 4 and 6):
+    /// Guarantees (spec §5.3 invariants, §5.4 rules 4 and 6, ADR-021 §1):
     /// - every byte of an [`SegInput::Output`] is routed by exactly one `RouteOutput` or
-    ///   `RouteAltScreen` in the same call;
-    /// - at most one terminal region is open at any time;
-    /// - command text and exit codes appear only when a marker carried them.
+    ///   `RouteAltScreen` in the same call, to the innermost open region;
+    /// - command text and exit codes appear only when a marker carried them;
+    /// - an unverified marker never closes or changes a block of a verified shell.
     pub fn handle(&mut self, input: SegInput, out: &mut Vec<SegAction>) {
         match input {
-            SegInput::Output { len, cursor_at_line_start } => {
-                self.on_output(len, cursor_at_line_start, out);
+            SegInput::Output { len, cursor_at_line_start, draws } => {
+                self.on_output(len, cursor_at_line_start, draws, out);
             }
             SegInput::Marker(marker) => self.on_marker(marker, out),
             SegInput::AltScreen { entered } => self.on_alt_screen(entered, out),
@@ -243,23 +282,25 @@ impl Segmenter {
         }));
     }
 
-    /// The reason to report for a marker whose `aid` matches no shell context.
+    /// The reason to report for a marker that matches no shell context.
     fn unattributed(&self, when_not_integrated: IgnoreReason) -> IgnoreReason {
         if self.frames.is_empty() { when_not_integrated } else { IgnoreReason::UnknownShell }
     }
 
     /// The innermost shell context with exactly this `aid` on this channel (spec §5.4
-    /// rule 3, ADR-008). Keying on the channel keeps the two marker streams apart: an
-    /// unverified marker can never move, close, or relabel a verified shell's blocks, even
-    /// when it carries that shell's `aid`, and the other way round.
+    /// rule 3, ADR-008). A marker never finds a context of the other channel, whatever
+    /// `aid` it carries.
     fn find(&self, aid: Option<&str>, channel: Trust) -> Option<usize> {
         self.frames
             .iter()
-            .rposition(|frame| frame.aid.as_deref() == aid && frame.channel == channel)
+            .rposition(|frame| frame.channel == channel && frame.aid.as_deref() == aid)
     }
 
     /// Drops every shell context above `index`: the shell at `index` spoke, so the shells
     /// that ran inside it are gone. Their open blocks close, innermost first.
+    ///
+    /// Verified contexts sit below unverified ones, so for an unverified shell everything
+    /// above it is unverified too (ADR-021 §1).
     fn pop_above(&mut self, index: usize, out: &mut Vec<SegAction>) {
         while self.frames.len() > index + 1 {
             if let Some(frame) = self.frames.pop() {
@@ -270,7 +311,13 @@ impl Segmenter {
 
     // ---- output -------------------------------------------------------------------------
 
-    fn on_output(&mut self, len: usize, cursor_at_line_start: bool, out: &mut Vec<SegAction>) {
+    fn on_output(
+        &mut self,
+        len: usize,
+        cursor_at_line_start: bool,
+        draws: bool,
+        out: &mut Vec<SegAction>,
+    ) {
         if len == 0 {
             return;
         }
@@ -279,35 +326,37 @@ impl Segmenter {
             out.push(SegAction::RouteAltScreen { len });
             return;
         }
+        if draws
+            && let Some(Frame { state: ShellState::Executing(command), .. }) =
+                self.frames.last_mut()
+        {
+            command.cleared = false;
+        }
         let region = self.active_region(out);
-        region.touched = true;
         region.mid_line = !cursor_at_line_start;
         let block = region.id;
         out.push(SegAction::RouteOutput { block, len });
     }
 
-    /// The region that receives output now, opened first if there is none
-    /// (spec §5.4 states, §5.5 item 5).
+    /// The innermost shell's region, opened first if it has none yet (spec §5.4 states,
+    /// §5.5 item 5). Regions of outer shells stay open underneath and receive nothing while
+    /// an inner shell context exists.
     fn active_region(&mut self, out: &mut Vec<SegAction>) -> &mut Region {
+        let ids = &mut self.ids;
         let Some(frame) = self.frames.last_mut() else {
             // Not integrated: no boundary was ever verified.
             return self.loose.get_or_insert_with(|| {
-                open_region(BlockKind::GenericOutput, None, Trust::Unverified, out)
+                open_region(ids, BlockKind::GenericOutput, None, Trust::Unverified, out)
             });
         };
         let (parent, trust) = (frame.parent, frame.boundary_trust);
         match &mut frame.state {
-            ShellState::Prompt { region, .. } => {
-                region.get_or_insert_with(|| open_region(BlockKind::Prompt, parent, trust, out))
-            }
-            ShellState::Executing(command) => {
-                let (id, trust) = (command.id, command.trust);
-                command.output.get_or_insert_with(|| {
-                    open_region(BlockKind::TerminalOutput, Some(id), trust, out)
-                })
-            }
-            ShellState::Finished { generic } => generic
-                .get_or_insert_with(|| open_region(BlockKind::GenericOutput, parent, trust, out)),
+            ShellState::Prompt { region, .. } => region
+                .get_or_insert_with(|| open_region(ids, BlockKind::Prompt, parent, trust, out)),
+            ShellState::Executing(command) => &mut command.output,
+            ShellState::Finished { generic } => generic.get_or_insert_with(|| {
+                open_region(ids, BlockKind::GenericOutput, parent, trust, out)
+            }),
         }
     }
 
@@ -319,10 +368,10 @@ impl Segmenter {
         let trust = trust_of(verified);
         let tag = match &kind {
             MarkerKind::PromptStart => MarkerTag::PromptStart,
-            MarkerKind::InputStart => MarkerTag::InputStart,
+            MarkerKind::InputStart { .. } => MarkerTag::InputStart,
             MarkerKind::OutputStart => MarkerTag::OutputStart,
             MarkerKind::CommandEnd { .. } => MarkerTag::CommandEnd,
-            MarkerKind::CommandLine(_) => MarkerTag::CommandLine,
+            MarkerKind::CommandLine { .. } => MarkerTag::CommandLine,
             MarkerKind::Cwd(_) => MarkerTag::Cwd,
         };
         if aid.as_ref().is_some_and(|aid| aid.len() > self.limits.max_aid_bytes) {
@@ -331,13 +380,15 @@ impl Segmenter {
         }
         match kind {
             MarkerKind::PromptStart => self.on_prompt_start(aid, trust, out),
-            MarkerKind::InputStart => self.on_input_start(aid.as_deref(), trust, out),
+            MarkerKind::InputStart { prompt_level } => {
+                self.on_input_start(aid.as_deref(), trust, prompt_level, out);
+            }
             MarkerKind::OutputStart => self.on_output_start(aid.as_deref(), trust, out),
             MarkerKind::CommandEnd { exit } => {
                 self.on_command_end(aid.as_deref(), exit, trust, out);
             }
-            MarkerKind::CommandLine(text) => {
-                self.on_command_line(aid.as_deref(), &text, trust, out);
+            MarkerKind::CommandLine { text, truncated } => {
+                self.on_command_line(aid.as_deref(), &text, truncated, trust, out);
             }
             MarkerKind::Cwd(path) => self.on_cwd(aid, &path, trust, out),
         }
@@ -349,30 +400,21 @@ impl Segmenter {
             self.start_shell(aid, trust, out);
             return;
         };
-
-        // `A` again before the prompt received anything: keep the block rather than leave
-        // an empty one behind. Its trust label does not change.
-        let mut duplicate = false;
-        if let ShellState::Prompt { region: Some(region), input_started, pending } =
-            &mut self.frames[index].state
-            && !region.touched
-        {
-            *input_started = false;
-            *pending = None;
-            duplicate = true;
-        }
-        if duplicate {
-            self.ignored(MarkerTag::PromptStart, IgnoreReason::DuplicatePromptStart, out);
-            return;
-        }
-
+        let closed_inner_shells = self.frames.len() > index + 1;
         self.pop_above(index, out);
         let frame = &mut self.frames[index];
-        let mut trust = trust;
-        match mem::replace(&mut frame.state, ShellState::Finished { generic: None }) {
-            ShellState::Prompt { region, .. } => close_region_if_open(region, out),
+        let mut label = Some(trust);
+        match mem::replace(&mut frame.state, ShellState::fresh_prompt()) {
+            // The next prompt always starts a new block (spec §5.5 item 3).
+            ShellState::Prompt { region: Some(region), .. } => {
+                close_region(region, BlockLifecycle::Finished, out);
+            }
+            // `A` again before the prompt showed anything: the prompt simply restarts. Its
+            // label stays as it was.
+            ShellState::Prompt { region: None, .. } => label = None,
             ShellState::Executing(command) => {
                 // Spec §5.4 rule 4: a command missing `D` closes at the next `A`.
+                let cleared = command.cleared;
                 close_command(
                     command,
                     BlockLifecycle::Interrupted,
@@ -380,24 +422,31 @@ impl Segmenter {
                     Trust::Unverified,
                     out,
                 );
+                if cleared {
+                    out.push(SegAction::ScrollPromptToTop);
+                }
                 // Spec §5.4 rule 3: without `aid` this may just as well be a nested shell's
                 // prompt. The innermost reading wins and the boundary is labelled.
                 if frame.aid.is_none() && trust == Trust::Verified {
-                    trust = Trust::Unverified;
+                    label = Some(Trust::Unverified);
                     out.push(SegAction::Diagnostic(SegDiagnostic::AmbiguousPromptStart));
                 }
             }
             ShellState::Finished { generic } => close_region_if_open(generic, out),
         }
-        let region = open_region(BlockKind::Prompt, frame.parent, trust, out);
-        frame.state =
-            ShellState::Prompt { region: Some(region), input_started: false, pending: None };
-        frame.boundary_trust = trust;
+        match label {
+            Some(label) => frame.boundary_trust = label,
+            // Only a marker that changed nothing is reported as ignored.
+            None if closed_inner_shells => {}
+            None => {
+                self.ignored(MarkerTag::PromptStart, IgnoreReason::DuplicatePromptStart, out);
+            }
+        }
     }
 
-    /// `A` from a shell not seen before: the first shell of the session, or a shell started
-    /// inside the innermost one (spec §5.4 rule 3).
-    fn start_shell(&mut self, aid: Option<String>, trust: Trust, out: &mut Vec<SegAction>) {
+    /// `A` from a shell not seen before on its channel: the first shell of the session, or
+    /// a shell started inside the innermost one (spec §5.4 rule 3).
+    fn start_shell(&mut self, aid: Option<String>, channel: Trust, out: &mut Vec<SegAction>) {
         if self.alt_screen {
             // A full-screen program is relaying someone's markers. Spec §5.7 and Scenario E:
             // no blocks for intermediate frames.
@@ -405,68 +454,91 @@ impl Segmenter {
             return;
         }
         let limit = self.limits.max_nesting_depth.max(1);
-        if self.frames.len() >= limit {
-            // Bounded nesting: the new shell takes the innermost slot instead of going
-            // deeper, so segmentation keeps working at the bound.
-            if let Some(frame) = self.frames.pop() {
-                close_frame(frame, out);
+        match channel {
+            Trust::Verified => {
+                // A verified shell goes below every unverified context: those close, so
+                // that nothing unverified can ever sit between verified shells or take a
+                // slot a verified shell needs (ADR-021 §1).
+                while self.frames.last().is_some_and(|top| top.channel == Trust::Unverified) {
+                    if let Some(frame) = self.frames.pop() {
+                        close_frame(frame, out);
+                    }
+                }
+                if self.frames.len() >= limit {
+                    if let Some(frame) = self.frames.pop() {
+                        close_frame(frame, out);
+                    }
+                    out.push(SegAction::Diagnostic(SegDiagnostic::NestingLimitReached { limit }));
+                }
             }
-            out.push(SegAction::Diagnostic(SegDiagnostic::NestingLimitReached { limit }));
+            Trust::Unverified => {
+                if self.frames.len() >= limit {
+                    // Bounded nesting: the new shell takes the innermost slot instead of
+                    // going deeper, but never a verified shell's slot (ADR-021 §1).
+                    if self.frames.last().is_some_and(|top| top.channel == Trust::Verified) {
+                        self.ignored(MarkerTag::PromptStart, IgnoreReason::NestingLimit, out);
+                        return;
+                    }
+                    if let Some(frame) = self.frames.pop() {
+                        close_frame(frame, out);
+                    }
+                    out.push(SegAction::Diagnostic(SegDiagnostic::NestingLimitReached { limit }));
+                }
+            }
         }
 
-        let (parent, cwd) = match self.frames.last_mut() {
+        let (parent, cwd) = match self.frames.last() {
             None => {
                 close_region_if_open(self.loose.take(), out);
-                // The label survives only if the cwd came from this very shell: same `aid`,
-                // same channel. Otherwise the attribution is a guess.
-                let cwd = self.early_cwd.take().map(|early| Labeled {
-                    trust: if early.aid == aid && early.cwd.trust == trust {
-                        trust
-                    } else {
-                        Trust::Unverified
-                    },
-                    value: early.cwd.value,
+                // The first shell of its channel takes over a cwd that channel reported
+                // early. The label survives only if the `aid` says it is the same shell.
+                let early = match channel {
+                    Trust::Verified => self.early_verified_cwd.take(),
+                    Trust::Unverified => self.early_unverified_cwd.take(),
+                };
+                let cwd = early.map(|early| Labeled {
+                    trust: if early.aid == aid { channel } else { Trust::Unverified },
+                    value: early.path,
                 });
                 (None, cwd)
             }
+            // The outer shell's region stays open underneath; it receives nothing while
+            // this context exists. During a command the new shell nests under it; at a
+            // prompt there is nothing to nest under, so its blocks are siblings.
             Some(outer) => {
-                // The outer shell's region closes: one region is active at a time. If the
-                // outer shell gets output again later, a new region opens for it.
-                let parent = match &mut outer.state {
-                    ShellState::Executing(command) => {
-                        close_region_if_open(command.output.take(), out);
-                        Some(command.id)
-                    }
-                    // The outer shell did not announce a command (cmd.exe never does):
-                    // there is nothing to nest under, so the new shell's blocks are
-                    // siblings of the outer shell's.
-                    ShellState::Prompt { region, .. } => {
-                        close_region_if_open(region.take(), out);
-                        outer.parent
-                    }
-                    ShellState::Finished { generic } => {
-                        close_region_if_open(generic.take(), out);
-                        outer.parent
-                    }
+                let parent = match &outer.state {
+                    ShellState::Executing(command) => Some(command.id),
+                    ShellState::Prompt { .. } | ShellState::Finished { .. } => outer.parent,
                 };
                 (parent, None)
             }
         };
 
-        let region = open_region(BlockKind::Prompt, parent, trust, out);
         self.frames.push(Frame {
             aid,
-            channel: trust,
+            channel,
             parent,
-            state: ShellState::Prompt { region: Some(region), input_started: false, pending: None },
-            boundary_trust: trust,
+            state: ShellState::fresh_prompt(),
+            boundary_trust: channel,
             cwd,
         });
+        // The order every channel rule rests on: verified contexts first (ADR-021 §1).
+        debug_assert!(
+            self.frames.is_sorted_by_key(|frame| frame.channel == Trust::Unverified),
+            "verified shell contexts must sit below unverified ones"
+        );
     }
 
-    /// `B`: the user's input starts. No document change; the prompt block keeps receiving
-    /// output (spec §5.5 item 5).
-    fn on_input_start(&mut self, aid: Option<&str>, trust: Trust, out: &mut Vec<SegAction>) {
+    /// `B`: the user's input starts. For a prompt-level shell it also starts the command
+    /// (ADR-021 §2); otherwise the document does not change and the prompt block keeps
+    /// receiving output (spec §5.5 item 5).
+    fn on_input_start(
+        &mut self,
+        aid: Option<&str>,
+        trust: Trust,
+        prompt_level: bool,
+        out: &mut Vec<SegAction>,
+    ) {
         let Some(index) = self.find(aid, trust) else {
             let reason = self.unattributed(IgnoreReason::NoPrompt);
             self.ignored(MarkerTag::InputStart, reason, out);
@@ -484,7 +556,9 @@ impl Segmenter {
             return;
         }
         self.pop_above(index, out);
-        if let ShellState::Prompt { input_started, .. } = &mut self.frames[index].state {
+        if prompt_level {
+            self.start_command(index, trust, out);
+        } else if let ShellState::Prompt { input_started, .. } = &mut self.frames[index].state {
             *input_started = true;
         }
     }
@@ -501,17 +575,25 @@ impl Segmenter {
             return;
         }
         self.pop_above(index, out);
+        self.start_command(index, trust, out);
+    }
+
+    /// Closes the prompt of the shell at `index` and opens its command block with a fresh
+    /// output region (spec §5.5 item 1). Does nothing unless that shell is at a prompt.
+    fn start_command(&mut self, index: usize, trust: Trust, out: &mut Vec<SegAction>) {
         let frame = &mut self.frames[index];
-        let ShellState::Prompt { region, pending, .. } =
-            mem::replace(&mut frame.state, ShellState::Finished { generic: None })
-        else {
-            // Not reachable: the state was checked to be `Prompt` above, and popping inner
-            // contexts does not touch this one.
-            return;
-        };
+        let (region, pending) =
+            match mem::replace(&mut frame.state, ShellState::Finished { generic: None }) {
+                ShellState::Prompt { region, pending, .. } => (region, pending),
+                // Callers check for a prompt first; restoring keeps this arm harmless.
+                other => {
+                    frame.state = other;
+                    return;
+                }
+            };
         close_region_if_open(region, out);
 
-        let id = BlockId::new();
+        let id = (self.ids.0)();
         out.push(SegAction::OpenBlock {
             id,
             kind: BlockKind::Command,
@@ -535,14 +617,13 @@ impl Segmenter {
                 trust: cwd.trust,
             });
         }
-        let output = open_region(BlockKind::TerminalOutput, Some(id), trust, out);
-        frame.state =
-            ShellState::Executing(OpenCommand { id, trust, output: Some(output), text_trust });
+        let output = open_region(&mut self.ids, BlockKind::TerminalOutput, Some(id), trust, out);
+        frame.state = ShellState::Executing(OpenCommand { id, output, text_trust, cleared: false });
         frame.boundary_trust = trust;
     }
 
     /// `D`: the command ends (spec §5.4 states, §5.5 item 3). At a prompt with no command
-    /// (a shell that sends no `C`, such as cmd.exe), it ends the prompt block instead.
+    /// (an empty line, or a shell that announced no command) it ends the prompt block.
     fn on_command_end(
         &mut self,
         aid: Option<&str>,
@@ -563,8 +644,14 @@ impl Segmenter {
         let frame = &mut self.frames[index];
         match mem::replace(&mut frame.state, ShellState::Finished { generic: None }) {
             ShellState::Executing(command) => {
+                let cleared = command.cleared;
                 let exit = exit.map_or(ExitInfo::Unknown, ExitInfo::Code);
                 close_command(command, BlockLifecycle::Finished, exit, trust, out);
+                if cleared {
+                    // `clear` typed as a command: a clear at the prompt after all, so the
+                    // next prompt starts at the top (ADR-021 §3, Scenario M).
+                    out.push(SegAction::ScrollPromptToTop);
+                }
             }
             ShellState::Prompt { region, .. } => {
                 close_region_if_open(region, out);
@@ -582,18 +669,17 @@ impl Segmenter {
     /// The shell context a metadata marker describes, with the trust its value gets.
     ///
     /// A marker with an `aid` describes exactly that shell on that channel. A marker
-    /// without one (OSC 7 and OSC 9;9 cannot carry it) describes the innermost shell; unless
-    /// that shell also has no `aid` and speaks on the same channel, the attribution is a
-    /// guess and the value is labelled `Unverified` (spec §5.4 rule 3). So a shell on the
-    /// open channel never holds a `Verified` value.
-    fn metadata_target(&self, aid: Option<&str>, trust: Trust) -> Option<(usize, Trust)> {
+    /// without one (OSC 7 and OSC 9;9 cannot carry it) describes the innermost shell of its
+    /// own channel; if that shell has an `aid`, the attribution is a guess and the value is
+    /// labelled `Unverified` (spec §5.4 rule 3). Metadata never crosses channels: an
+    /// open-channel marker cannot label a verified shell's blocks (ADR-021 §1).
+    fn metadata_target(&self, aid: Option<&str>, channel: Trust) -> Option<(usize, Trust)> {
         match aid {
-            Some(_) => self.find(aid, trust).map(|index| (index, trust)),
+            Some(_) => self.find(aid, channel).map(|index| (index, channel)),
             None => {
-                let index = self.frames.len().checked_sub(1)?;
-                let frame = &self.frames[index];
-                let same_shell = frame.aid.is_none() && frame.channel == trust;
-                Some((index, if same_shell { trust } else { Trust::Unverified }))
+                let index = self.frames.iter().rposition(|frame| frame.channel == channel)?;
+                let same_shell = self.frames[index].aid.is_none();
+                Some((index, if same_shell { channel } else { Trust::Unverified }))
             }
         }
     }
@@ -603,6 +689,7 @@ impl Segmenter {
         &mut self,
         aid: Option<&str>,
         raw: &str,
+        truncated: bool,
         trust: Trust,
         out: &mut Vec<SegAction>,
     ) {
@@ -611,12 +698,14 @@ impl Segmenter {
             self.ignored(MarkerTag::CommandLine, reason, out);
             return;
         };
-        let clean = sanitize::clean(raw, self.limits.max_payload_bytes);
+        let clean =
+            sanitize::clean(raw, self.limits.max_payload_bytes, Controls::KeepLineFeedAndTab);
         if clean.text.is_empty() {
             self.ignored(MarkerTag::CommandLine, IgnoreReason::EmptyPayload, out);
             return;
         }
-        let lossy = clean.stripped || clean.truncated;
+        let altered = clean.stripped || clean.truncated;
+        let lossy = altered || truncated;
 
         let rejected = match &mut self.frames[index].state {
             ShellState::Prompt { pending, .. } => {
@@ -653,16 +742,17 @@ impl Segmenter {
         };
         match rejected {
             Some(reason) => self.ignored(MarkerTag::CommandLine, reason, out),
-            None if lossy => out.push(SegAction::Diagnostic(SegDiagnostic::PayloadAltered {
+            None if altered => out.push(SegAction::Diagnostic(SegDiagnostic::PayloadAltered {
                 marker: MarkerTag::CommandLine,
             })),
             None => {}
         }
     }
 
-    /// The shell's working directory. Kept per shell and attached to each command at `C`.
+    /// The shell's working directory. Kept per shell and attached to each command when it
+    /// starts.
     fn on_cwd(&mut self, aid: Option<String>, raw: &str, trust: Trust, out: &mut Vec<SegAction>) {
-        let clean = sanitize::clean(raw, self.limits.max_payload_bytes);
+        let clean = sanitize::clean(raw, self.limits.max_payload_bytes, Controls::StripAll);
         if clean.truncated {
             // A truncated path is a different path: drop it rather than show it.
             self.ignored(MarkerTag::Cwd, IgnoreReason::PayloadTooLong, out);
@@ -674,15 +764,20 @@ impl Segmenter {
         }
         let accepted = match self.metadata_target(aid.as_deref(), trust) {
             Some((index, trust)) => merge_labeled(&mut self.frames[index].cwd, clean.text, trust),
+            // Before the first prompt marker of this channel: remember it for that
+            // channel's first shell. An open-channel cwd is only remembered while no shell
+            // is known at all, so that it cannot be pinned on some later, unrelated shell.
+            // (Verified contexts come first, so "no verified shell" is a look at the
+            // outermost context.)
+            None if trust == Trust::Verified
+                && self.frames.first().is_none_or(|f| f.channel == Trust::Unverified) =>
+            {
+                self.early_verified_cwd = Some(EarlyCwd { aid, path: clean.text });
+                true
+            }
             None if self.frames.is_empty() => {
-                // Before the first prompt marker: remember it for the first shell context.
-                let keeps_verified = trust == Trust::Unverified
-                    && self.early_cwd.as_ref().is_some_and(|old| old.cwd.trust == Trust::Verified);
-                if !keeps_verified {
-                    self.early_cwd =
-                        Some(EarlyCwd { aid, cwd: Labeled { value: clean.text, trust } });
-                }
-                !keeps_verified
+                self.early_unverified_cwd = Some(EarlyCwd { aid, path: clean.text });
+                true
             }
             None => {
                 self.ignored(MarkerTag::Cwd, IgnoreReason::UnknownShell, out);
@@ -718,7 +813,7 @@ impl Segmenter {
         }
     }
 
-    /// ED 2 / ED 3 (spec §5.4 "NotIntegrated", §5.5 item 4).
+    /// ED 2 / ED 3 (spec §5.4 "NotIntegrated", §5.5 item 4, ADR-021 §3).
     fn on_clear(&mut self, scrollback: bool, out: &mut Vec<SegAction>) {
         if self.alt_screen {
             // The clear belongs to the alt-screen context's own VT state.
@@ -735,9 +830,9 @@ impl Segmenter {
         match &mut frame.state {
             ShellState::Prompt { .. } => out.push(SegAction::ScrollPromptToTop),
             ShellState::Executing(command) => {
-                if let Some(region) = &command.output {
-                    out.push(SegAction::ClearActiveScreen { block: region.id, scrollback });
-                }
+                // Whether this was `clear` or a redraw shows when the command ends.
+                command.cleared = true;
+                out.push(SegAction::ClearActiveScreen { block: command.output.id, scrollback });
             }
             ShellState::Finished { generic } => {
                 // Between commands the shell owns the screen, as at the prompt.
@@ -766,6 +861,7 @@ impl Segmenter {
             close_frame(frame, out);
         }
         close_region_if_open(self.loose.take(), out);
-        self.early_cwd = None;
+        self.early_verified_cwd = None;
+        self.early_unverified_cwd = None;
     }
 }

@@ -2,7 +2,8 @@
 //! "Property-based: segmentation state machine under random marker/byte interleavings").
 //!
 //! The per-step invariants (every action applies, the document validates, one output is
-//! routed by exactly one action to the active region) are checked by `Rig::feed`.
+//! routed by exactly one action to the innermost open region, an unverified marker touches
+//! no verified block) are checked by `Rig::feed`.
 
 mod common;
 
@@ -12,7 +13,7 @@ use common::Rig;
 use console_blocks::{
     BlockEntry, MarkerKind, SegAction, SegDiagnostic, SegInput, SegLimits, SegPhase, ShellMarker,
 };
-use console_domain::{BlockId, BlockKind, BlockLifecycle, ExitInfo, Trust};
+use console_domain::{BlockId, BlockKind, BlockLifecycle, DocumentId, ExitInfo, ResourceId, Trust};
 use proptest::prelude::*;
 
 // ---- generators -------------------------------------------------------------------------------
@@ -28,11 +29,13 @@ fn aid() -> impl Strategy<Value = Option<String>> {
     ]
 }
 
-/// Payloads: plain, with control characters, non-ASCII, and longer than the small limits.
+/// Payloads: plain, with control characters (line feeds, tabs, CR LF among them), non-ASCII,
+/// and longer than the small limits.
 fn payload() -> impl Strategy<Value = String> {
     prop_oneof![
         3 => "[a-z /.-]{0,12}",
         2 => "[a-z\\x00-\\x1f\\x7f]{0,16}",
+        2 => "([a-z]{0,3}(\r\n|\n|\t|\r|\x1b)){0,5}[a-z]{0,3}",
         1 => "[a-zé漢\u{1F600}\u{85}]{0,12}",
         1 => "[a-z]{30,60}",
     ]
@@ -40,12 +43,14 @@ fn payload() -> impl Strategy<Value = String> {
 
 fn marker_kind() -> impl Strategy<Value = MarkerKind> {
     prop_oneof![
-        4 => Just(MarkerKind::PromptStart),
-        2 => Just(MarkerKind::InputStart),
-        4 => Just(MarkerKind::OutputStart),
-        4 => proptest::option::of(-2i32..4).prop_map(|exit| MarkerKind::CommandEnd { exit }),
-        2 => payload().prop_map(MarkerKind::CommandLine),
-        2 => payload().prop_map(MarkerKind::Cwd),
+        8 => Just(MarkerKind::PromptStart),
+        3 => Just(MarkerKind::InputStart { prompt_level: false }),
+        2 => Just(MarkerKind::InputStart { prompt_level: true }),
+        8 => Just(MarkerKind::OutputStart),
+        8 => proptest::option::of(-2i32..4).prop_map(|exit| MarkerKind::CommandEnd { exit }),
+        4 => (payload(), proptest::bool::weighted(0.2))
+            .prop_map(|(text, truncated)| MarkerKind::CommandLine { text, truncated }),
+        4 => payload().prop_map(MarkerKind::Cwd),
     ]
 }
 
@@ -56,8 +61,13 @@ fn marker() -> impl Strategy<Value = SegInput> {
 
 fn input() -> impl Strategy<Value = SegInput> {
     prop_oneof![
-        24 => (0usize..300, any::<bool>())
-            .prop_map(|(len, cursor_at_line_start)| SegInput::Output { len, cursor_at_line_start }),
+        24 => (0usize..300, any::<bool>(), proptest::bool::weighted(0.8)).prop_map(
+            |(len, cursor_at_line_start, draws)| SegInput::Output {
+                len,
+                cursor_at_line_start,
+                draws
+            }
+        ),
         40 => marker(),
         4 => any::<bool>().prop_map(|entered| SegInput::AltScreen { entered }),
         4 => any::<bool>().prop_map(|scrollback| SegInput::Clear { scrollback }),
@@ -77,17 +87,23 @@ fn limits() -> impl Strategy<Value = SegLimits> {
 
 // ---- oracle -----------------------------------------------------------------------------------
 
-/// An independent statement of spec §5.4 rule 5: control characters removed, at most
-/// `max_bytes` bytes kept, cut at a character boundary. Returns the text and whether it
-/// differs from what was sent.
-fn expected_payload(raw: &str, max_bytes: usize) -> (String, bool) {
-    let visible: String = raw.chars().filter(|c| !c.is_control()).collect();
+/// An independent statement of spec §5.4 rule 5 as refined by ADR-021 §4. Returns the text
+/// that may be kept and whether keeping it lost anything.
+///
+/// A path loses every control character. Command text keeps line feed and tab, and CR LF
+/// counts as a line feed. At most `max_bytes` bytes are kept, cut at a character boundary.
+fn expected_payload(raw: &str, max_bytes: usize, command_text: bool) -> (String, bool) {
+    let normalized = if command_text { raw.replace("\r\n", "\n") } else { raw.to_owned() };
+    let visible: String = normalized
+        .chars()
+        .filter(|c| !c.is_control() || (command_text && matches!(c, '\n' | '\t')))
+        .collect();
     let mut end = visible.len().min(max_bytes);
     while !visible.is_char_boundary(end) {
         end -= 1;
     }
     let kept = visible[..end].to_owned();
-    let lossy = kept != raw;
+    let lossy = kept != normalized;
     (kept, lossy)
 }
 
@@ -106,13 +122,13 @@ impl Fed {
     fn record(&mut self, input: &SegInput, limits: SegLimits) {
         let SegInput::Marker(marker) = input else { return };
         match &marker.kind {
-            MarkerKind::CommandLine(raw) => {
-                let (text, lossy) = expected_payload(raw, limits.max_payload_bytes);
-                self.command_lines.insert((text, lossy, marker.verified));
+            MarkerKind::CommandLine { text, truncated } => {
+                let (text, lossy) = expected_payload(text, limits.max_payload_bytes, true);
+                self.command_lines.insert((text, lossy || *truncated, marker.verified));
             }
             MarkerKind::Cwd(raw) => {
                 // A cwd that does not fit is dropped, never truncated.
-                let (path, _) = expected_payload(raw, usize::MAX);
+                let (path, _) = expected_payload(raw, usize::MAX, false);
                 if path.len() <= limits.max_payload_bytes {
                     self.cwds.insert((path, marker.verified));
                 }
@@ -126,7 +142,7 @@ impl Fed {
 }
 
 /// A `Verified` label needs a verified marker; an `Unverified` one may come from either
-/// (attribution without `aid` downgrades, spec §5.4 rule 3).
+/// (a guessed attribution downgrades, spec §5.4 rule 3).
 fn carried<T: Clone + Eq + std::hash::Hash>(
     fed: &HashSet<(T, bool)>,
     value: &T,
@@ -140,11 +156,57 @@ fn carried<T: Clone + Eq + std::hash::Hash>(
     }
 }
 
+/// Everything about the verified commands of a document that markers decide: lifecycle,
+/// metadata with labels, and which verified command each one nests under. Byte counts and
+/// ids are left out on purpose.
+#[derive(Debug, PartialEq, Eq)]
+struct VerifiedCommand {
+    lifecycle: BlockLifecycle,
+    command: Option<(String, Trust, bool)>,
+    cwd: Option<(String, Trust)>,
+    exit: Option<(ExitInfo, Trust)>,
+    /// Position of the parent among the verified commands, if it has a parent.
+    parent: Option<usize>,
+}
+
+fn verified_commands(rig: &Rig) -> Vec<VerifiedCommand> {
+    let verified: Vec<&BlockEntry> = rig
+        .doc
+        .blocks()
+        .filter(|entry| {
+            entry.envelope.kind == BlockKind::Command && entry.envelope.trust == Trust::Verified
+        })
+        .collect();
+    verified
+        .iter()
+        .map(|entry| {
+            let record = entry.command.as_ref().expect("a command block has a record");
+            VerifiedCommand {
+                lifecycle: entry.envelope.lifecycle,
+                command: record
+                    .command
+                    .as_ref()
+                    .map(|c| (c.value.clone(), c.trust, record.command_lossy)),
+                cwd: record.cwd.as_ref().map(|c| (c.value.clone(), c.trust)),
+                exit: record.exit.map(|e| (e.value, e.trust)),
+                parent: entry.envelope.parent.map(|parent| {
+                    verified
+                        .iter()
+                        .position(|other| other.envelope.id == parent)
+                        .expect("a verified command nests under a verified command")
+                }),
+            }
+        })
+        .collect()
+}
+
 // ---- driver -----------------------------------------------------------------------------------
 
 /// Feeds `inputs`, then ends the session, checking every required property on the way.
 fn run(limits: SegLimits, inputs: Vec<SegInput>) -> Result<(), TestCaseError> {
     let mut rig = Rig::with_limits(limits);
+    // The same session with every open-channel marker removed (ADR-021 §1).
+    let mut shadow = Rig::with_limits(limits);
     let mut fed = Fed::default();
     let mut expected_route_lengths = Vec::new();
     // Blocks as they were when they closed: a closed block never changes again.
@@ -161,22 +223,18 @@ fn run(limits: SegLimits, inputs: Vec<SegInput>) -> Result<(), TestCaseError> {
         }
         let is_marker = matches!(input, SegInput::Marker(_));
         let is_unverified_marker = matches!(&input, SegInput::Marker(marker) if !marker.verified);
+        if !is_unverified_marker {
+            shadow.feed(input.clone());
+        }
 
         let actions = rig.feed(input);
 
-        // Trust never upgrades (spec §5.4 rule 2, ADR-008): whatever an unverified marker
-        // opens or sets is labelled unverified, in any interleaving with verified markers.
-        if is_unverified_marker {
-            for action in &actions {
-                match action {
-                    SegAction::OpenBlock { trust, .. }
-                    | SegAction::SetCommandMeta { trust, .. } => {
-                        prop_assert_eq!(*trust, Trust::Unverified, "{:?}", action);
-                    }
-                    _ => {}
-                }
-            }
-        }
+        // ADR-021 §1: unverified markers never affect verified structure. Whatever the
+        // open channel sends, in any interleaving, the verified commands (lifecycle, exit
+        // code, command text, cwd, labels, nesting) are exactly what they would be had the
+        // open channel been silent: nothing verified is closed, interrupted, evicted, or
+        // relabelled by it, not even through the nesting bound.
+        prop_assert_eq!(verified_commands(&rig), verified_commands(&shadow));
 
         // Bounded state.
         prop_assert!(rig.seg.state().depth <= depth_limit);
@@ -229,13 +287,22 @@ fn run(limits: SegLimits, inputs: Vec<SegInput>) -> Result<(), TestCaseError> {
                 };
                 prop_assert!(found, "command text {:?} was never fed", command);
                 prop_assert!(command.value.len() <= limits.max_payload_bytes);
-                prop_assert!(!command.value.chars().any(char::is_control));
+                prop_assert!(
+                    !command.value.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+                );
                 prop_assert!(!command.value.is_empty());
             }
             if let Some(cwd) = &record.cwd {
                 prop_assert!(carried(&fed.cwds, &cwd.value, cwd.trust), "cwd {:?} never fed", cwd);
                 prop_assert!(cwd.value.len() <= limits.max_payload_bytes);
                 prop_assert!(!cwd.value.chars().any(char::is_control));
+            }
+            // A verified block holds nothing the open channel sent, and the other way
+            // round: a shell on the open channel never holds a verified value.
+            if entry.envelope.trust == Trust::Unverified {
+                prop_assert!(record.command.as_ref().is_none_or(|c| c.trust == Trust::Unverified));
+                prop_assert!(record.cwd.as_ref().is_none_or(|c| c.trust == Trust::Unverified));
+                prop_assert!(record.exit.is_none_or(|e| e.trust == Trust::Unverified));
             }
             match record.exit {
                 Some(exit) => {
@@ -258,7 +325,7 @@ fn run(limits: SegLimits, inputs: Vec<SegInput>) -> Result<(), TestCaseError> {
     for entry in rig.doc.blocks() {
         prop_assert!(entry.envelope.lifecycle.is_closed(), "left open: {:?}", entry.envelope);
     }
-    prop_assert!(rig.doc.active_region().is_none());
+    prop_assert!(rig.doc.innermost_region().is_none());
     prop_assert!(rig.doc.alt_screen().is_none());
     prop_assert_eq!(rig.seg.state().phase, SegPhase::NotIntegrated);
     prop_assert_eq!(rig.seg.state().depth, 0);
@@ -277,21 +344,15 @@ fn run(limits: SegLimits, inputs: Vec<SegInput>) -> Result<(), TestCaseError> {
     for entry in rig.doc.blocks() {
         let routed = per_block.get(&entry.envelope.id).copied().unwrap_or(0);
         prop_assert_eq!(entry.output_bytes, routed);
-        if entry.envelope.kind == BlockKind::Command {
-            prop_assert_eq!(routed, 0, "command blocks hold no bytes themselves");
-        }
-    }
-    // Each region is one contiguous run of the stream: once routing moves on from a block,
-    // it never comes back, except across an alt-screen stretch.
-    let mut finished_targets = HashSet::new();
-    let mut previous: Option<BlockId> = None;
-    for block in rig.routes.iter().filter_map(|(target, _)| *target) {
-        if previous != Some(block) {
-            prop_assert!(!finished_targets.contains(&block), "routing returned to a block");
-            if let Some(previous) = previous {
-                finished_targets.insert(previous);
+        match entry.envelope.kind {
+            BlockKind::Command => {
+                prop_assert_eq!(routed, 0, "command blocks hold no bytes themselves");
             }
-            previous = Some(block);
+            // ADR-021 §5: prompt and generic blocks exist only once they hold something.
+            BlockKind::Prompt | BlockKind::GenericOutput => {
+                prop_assert!(routed > 0, "an empty {:?} block was kept", entry.envelope.kind);
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -300,9 +361,9 @@ fn run(limits: SegLimits, inputs: Vec<SegInput>) -> Result<(), TestCaseError> {
 proptest! {
     #![proptest_config(ProptestConfig { cases: 512, ..ProptestConfig::default() })]
 
-    /// The brief's five properties, for arbitrary interleavings of outputs, markers (valid
-    /// and invalid, verified and not, with and without `aid`), alt-screen toggles, clears,
-    /// idle timeouts, and session ends, under default limits.
+    /// The brief's five properties and ADR-021 §1, for arbitrary interleavings of outputs,
+    /// markers (valid and invalid, verified and not, with and without `aid`), alt-screen
+    /// toggles, clears, idle timeouts, and session ends, under default limits.
     #[test]
     fn arbitrary_interleavings_keep_every_invariant(
         inputs in proptest::collection::vec(input(), 0..120),
@@ -355,7 +416,8 @@ proptest! {
     }
 
     /// Well-formed cycles from one shell give exactly one finished command per cycle, with
-    /// exactly the metadata and bytes that were sent (spec §5.4 states, rule 6).
+    /// exactly the metadata and bytes that were sent (spec §5.4 states, rule 6). A
+    /// prompt-level shell (ADR-021 §2) gets the same shape from `A`, `B`, `D`.
     #[test]
     fn well_formed_cycles_produce_one_command_each(
         cycles in proptest::collection::vec(
@@ -372,6 +434,7 @@ proptest! {
         ),
         aid in proptest::option::of("[0-9]{1,5}"),
         verified in any::<bool>(),
+        prompt_level in any::<bool>(),
     ) {
         let mut rig = Rig::new();
         let trust = if verified { Trust::Verified } else { Trust::Unverified };
@@ -382,14 +445,21 @@ proptest! {
         for (prompt, send_b, typed, line, chunks, exit, after) in &cycles {
             mark(&mut rig, MarkerKind::PromptStart);
             rig.output_mid_line(*prompt);
-            if *send_b {
-                mark(&mut rig, MarkerKind::InputStart);
-            }
-            rig.output(*typed);
             if let Some(line) = line {
-                mark(&mut rig, MarkerKind::CommandLine(line.clone()));
+                let kind = MarkerKind::CommandLine { text: line.clone(), truncated: false };
+                mark(&mut rig, kind);
             }
-            mark(&mut rig, MarkerKind::OutputStart);
+            if prompt_level {
+                // `B` starts the command; the typed line is echoed into its region.
+                mark(&mut rig, MarkerKind::InputStart { prompt_level: true });
+                rig.output(*typed);
+            } else {
+                if *send_b {
+                    mark(&mut rig, MarkerKind::InputStart { prompt_level: false });
+                }
+                rig.output(*typed);
+                mark(&mut rig, MarkerKind::OutputStart);
+            }
             for chunk in chunks {
                 rig.output(*chunk);
             }
@@ -407,8 +477,14 @@ proptest! {
         for (prompt, _, typed, line, chunks, exit, after) in &cycles {
             let (prompt_block, command, output) = (&blocks[next], &blocks[next + 1], &blocks[next + 2]);
             next += 3;
-            prop_assert_eq!(prompt_block.output_bytes, (*prompt + *typed) as u64);
-            prop_assert_eq!(output.output_bytes, chunks.iter().sum::<usize>() as u64);
+            let chunk_bytes = chunks.iter().sum::<usize>();
+            let (prompt_bytes, output_bytes) = if prompt_level {
+                (*prompt, *typed + chunk_bytes)
+            } else {
+                (*prompt + *typed, chunk_bytes)
+            };
+            prop_assert_eq!(prompt_block.output_bytes, prompt_bytes as u64);
+            prop_assert_eq!(output.output_bytes, output_bytes as u64);
             prop_assert_eq!(output.envelope.parent, Some(command.envelope.id));
             prop_assert_eq!(command.envelope.parent, None);
             for entry in [prompt_block, command, output] {
@@ -429,14 +505,39 @@ proptest! {
         }
         prop_assert_eq!(rig.seg.state().depth, 1);
     }
+
+    /// ADR-021 §6: with the same id source, the same inputs give the same actions and the
+    /// same document, whatever the inputs are.
+    #[test]
+    fn a_recorded_session_replays_exactly(
+        limits in limits(),
+        inputs in proptest::collection::vec(input(), 0..100),
+    ) {
+        let (document, session) = (DocumentId::new(), ResourceId::new());
+        let mut first = Rig::replayable(limits, document, session, 9);
+        let mut second = Rig::replayable(limits, document, session, 9);
+        for input in inputs {
+            first.feed(input.clone());
+            second.feed(input);
+        }
+        prop_assert_eq!(&first.log, &second.log);
+        prop_assert_eq!(first.blocks(), second.blocks());
+    }
 }
 
 /// The oracle itself, pinned on fixed cases so that it cannot drift with the implementation.
 #[test]
 fn the_payload_oracle_matches_spec_rule_5() {
-    assert_eq!(expected_payload("ls -la", 4096), ("ls -la".to_owned(), false));
-    assert_eq!(expected_payload("a\x1bb\n", 4096), ("ab".to_owned(), true));
-    assert_eq!(expected_payload("abcdef", 4), ("abcd".to_owned(), true));
-    assert_eq!(expected_payload("ééé", 5), ("éé".to_owned(), true));
-    assert_eq!(expected_payload("", 4), (String::new(), false));
+    let text = |raw, max| expected_payload(raw, max, true);
+    let path = |raw, max| expected_payload(raw, max, false);
+    assert_eq!(text("ls -la", 4096), ("ls -la".to_owned(), false));
+    assert_eq!(text("a\x1bb", 4096), ("ab".to_owned(), true));
+    assert_eq!(text("a\nb\tc", 4096), ("a\nb\tc".to_owned(), false));
+    assert_eq!(text("a\r\nb", 4096), ("a\nb".to_owned(), false));
+    assert_eq!(text("a\rb", 4096), ("ab".to_owned(), true));
+    assert_eq!(text("abcdef", 4), ("abcd".to_owned(), true));
+    assert_eq!(text("ééé", 5), ("éé".to_owned(), true));
+    assert_eq!(text("", 4), (String::new(), false));
+    assert_eq!(path("/a\nb\t", 4096), ("/ab".to_owned(), true));
+    assert_eq!(path("/srv/app", 4096), ("/srv/app".to_owned(), false));
 }

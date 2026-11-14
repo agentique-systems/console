@@ -42,7 +42,8 @@ pub enum SegAction {
     /// Route the `len` bytes of the current [`crate::SegInput::Output`] to this block's VT
     /// screen. Every output byte is routed exactly once, in order (spec §5.3 invariants).
     RouteOutput {
-        /// The active region: a `Prompt`, `TerminalOutput`, or `GenericOutput` block.
+        /// The innermost open region: a `Prompt`, `TerminalOutput`, or `GenericOutput`
+        /// block.
         block: BlockId,
         /// Number of bytes.
         len: usize,
@@ -80,11 +81,14 @@ pub enum SegAction {
     },
     /// The alt-screen context ended; the timeline returns (spec §5.7).
     LeaveAltScreen,
-    /// A clear while the shell, not a command, owns the screen: the view jumps so that the
-    /// content from here on starts at the top; earlier blocks stay in the document and stay
-    /// reachable by scrolling (spec §5.5 item 4, Scenario M).
+    /// A clear at the prompt: the view jumps so that the content from here on starts at the
+    /// top; earlier blocks stay in the document and stay reachable by scrolling (spec §5.5
+    /// item 4, Scenario M). Emitted for a clear while the shell owns the screen, and at the
+    /// end of a command that cleared the screen and drew nothing afterwards, which is what
+    /// `clear` typed as a command looks like (ADR-021 §3).
     ScrollPromptToTop,
-    /// A clear during a command: it affects this block only (spec §5.5 item 4).
+    /// A clear during a command: it affects this block only (spec §5.5 item 4). Emitted at
+    /// once, since only the command's end tells whether more output follows.
     ClearActiveScreen {
         /// The running command's output region.
         block: BlockId,
@@ -102,11 +106,12 @@ pub enum SegAction {
 pub enum CommandMetaUpdate {
     /// The command line.
     Command {
-        /// The text, with control characters removed and cut to the payload limit.
+        /// The text, cut to the payload limit, with control characters removed except line
+        /// feed and tab; CR LF is stored as LF (spec §5.4 rule 5, ADR-021 §4).
         text: String,
-        /// `true` when the text is not exactly what the marker carried (characters were
-        /// removed or it was truncated). A lossy command must not be offered for rerun as
-        /// if it were exact.
+        /// `true` when the text is not the whole command: characters were removed, or it
+        /// was truncated here or by the sender. A lossy command must not be offered for
+        /// rerun as if it were exact.
         lossy: bool,
     },
     /// The working directory when the command started, as text in the session's
@@ -142,9 +147,14 @@ pub enum IgnoreReason {
     NoCommand,
     /// `A` again before the prompt received any output.
     DuplicatePromptStart,
+    /// A new unverified shell at the nesting bound would have had to replace a verified
+    /// shell context (ADR-021 §1).
+    NestingLimit,
     /// `B` twice.
     DuplicateInputStart,
-    /// The `aid` matches no known shell, and this marker cannot start one.
+    /// No known shell on the marker's channel has this `aid`, and this marker cannot start
+    /// one. This is also what an open-channel marker gets when only verified shells are
+    /// known: it cannot touch them (ADR-021 §1).
     UnknownShell,
     /// The `aid` is longer than [`crate::SegLimits::max_aid_bytes`].
     AidTooLong,
@@ -211,7 +221,8 @@ pub enum SegDiagnostic {
     AmbiguousPromptStart,
     /// `D` carried an exit code but there was no command block to attach it to.
     ExitCodeDropped,
-    /// A further shell appeared at the nesting limit and replaced the innermost context.
+    /// A further shell appeared at the nesting limit and replaced the innermost context
+    /// (never a verified context for an unverified shell, ADR-021 §1).
     NestingLimitReached {
         /// The limit in force.
         limit: usize,

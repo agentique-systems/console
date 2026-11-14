@@ -1,4 +1,4 @@
-//! Inputs to segmentation (spec §5.3, §5.4).
+//! Inputs to segmentation (spec §5.3, §5.4; ADR-008, ADR-021).
 //!
 //! The VT adapter and the Block Session Controller turn a session's ordered byte stream into
 //! [`SegInput`] values, one per event, in stream order (spec §5.3: "markers are applied at
@@ -14,6 +14,12 @@ pub enum SegInput {
         /// Whether the cursor is at column 0 after these bytes. Used only to record that a
         /// block ended without a trailing newline (spec §5.5 item 3).
         cursor_at_line_start: bool,
+        /// Whether these bytes wrote at least one character cell, as opposed to only moving
+        /// the cursor, changing modes, or erasing. Used only to tell `clear` typed as a
+        /// command from a redraw (ADR-021 §3): the bytes of the clear sequence itself, and
+        /// the cursor and mode sequences a pseudoconsole adds around it, do not draw. Pass
+        /// `true` when the adapter cannot tell.
+        draws: bool,
     },
     /// A shell-integration marker at this exact position in the stream (spec §5.4).
     Marker(ShellMarker),
@@ -35,7 +41,7 @@ pub enum SegInput {
     SessionEnded,
 }
 
-/// A shell-integration marker (spec §5.4 "Standards used").
+/// A shell-integration marker (spec §5.4 "Standards used", ADR-008).
 ///
 /// Markers are presentation-only (spec §5.4 rule 1): they can open and close blocks and set
 /// display metadata, nothing else, so they are accepted from any source.
@@ -48,10 +54,11 @@ pub struct ShellMarker {
     /// empty string both mean "absent". Markers that cannot carry an `aid` (OSC 7, OSC 9;9)
     /// arrive with `None`.
     pub aid: Option<String>,
-    /// `true` only when the marker arrived on Console's injected channel together with the
-    /// per-session nonce (spec §5.4 rule 2; OSC 7711 in ADR-008). The nonce check itself
-    /// happens upstream. The flag is also part of the emitting shell's identity: markers
-    /// with the same `aid` on different channels belong to different shells.
+    /// The channel: `true` only when the marker arrived on Console's injected channel
+    /// together with the per-session nonce (OSC 7711, ADR-008; spec §5.4 rule 2). The nonce
+    /// check itself happens upstream. The channel is part of the emitting shell's identity,
+    /// and a marker with `verified: false` can never close, interrupt, evict, or relabel
+    /// anything a verified shell created (ADR-021 §1).
     pub verified: bool,
 }
 
@@ -80,7 +87,14 @@ pub enum MarkerKind {
     /// OSC 133 `A`: a prompt starts.
     PromptStart,
     /// OSC 133 `B`: the prompt text ended; the user's input starts.
-    InputStart,
+    InputStart {
+        /// Declares a *prompt-level* shell (ADR-021 §2): one that reports prompt boundaries
+        /// but can never report an output start, such as cmd.exe, whose `PROMPT` string is
+        /// Console's own. For such a shell this marker also starts the command: the Prompt
+        /// block closes and a Command block opens whose output region holds the echoed
+        /// command line and the output. `false` for every shell that sends `C`.
+        prompt_level: bool,
+    },
     /// OSC 133 `C`: the line was accepted; command output starts.
     OutputStart,
     /// OSC 133 `D[;exit]`: the command ended.
@@ -88,9 +102,15 @@ pub enum MarkerKind {
         /// The exit code, if the marker carried one (`err=` takes precedence upstream).
         exit: Option<i32>,
     },
-    /// The exact command line, from Console's private OSC or a shell that reports it.
-    CommandLine(String),
-    /// The shell's working directory (OSC 7, OSC 9;9, or Console's private OSC), already
+    /// The command line, from Console's verified channel or a shell that reports it.
+    CommandLine {
+        /// The text as received.
+        text: String,
+        /// The sender already cut the text short (ADR-008: long command lines are sent
+        /// truncated with a flag).
+        truncated: bool,
+    },
+    /// The shell's working directory (OSC 7, OSC 9;9, or the verified channel), already
     /// decoded to a path in the session's environment.
     Cwd(String),
 }
@@ -103,10 +123,10 @@ pub struct SegLimits {
     /// as lossy; a longer cwd is dropped, because a truncated path is a different path.
     /// Default 4 KiB (spec §5.4 rule 5, tunable).
     pub max_payload_bytes: usize,
-    /// Largest number of shell contexts tracked at once (one per distinct `aid`), which is
-    /// also the deepest block nesting segmentation creates. When a further shell appears, it
-    /// replaces the innermost context instead of nesting deeper. Values below 1 act as 1.
-    /// Default 8.
+    /// Largest number of shell contexts tracked at once, which is also the deepest block
+    /// nesting segmentation creates. At the bound a further shell replaces the innermost
+    /// context of its own channel instead of nesting deeper; an unverified shell never
+    /// replaces a verified one (ADR-021 §1). Values below 1 act as 1. Default 8.
     pub max_nesting_depth: usize,
     /// Longest `aid` accepted, in bytes. A marker with a longer `aid` is ignored with a
     /// diagnostic. Default 64.
