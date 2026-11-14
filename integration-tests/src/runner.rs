@@ -50,9 +50,11 @@ fn select<'a>(names: &[&'a str], args: &[String]) -> Vec<&'a str> {
         .copied()
         .filter(|name| {
             filters.is_empty()
-                || filters.iter().any(|filter| {
-                    if exact { name == filter } else { name.contains(filter) }
-                })
+                || filters.iter().any(
+                    |filter| {
+                        if exact { name == filter } else { name.contains(filter) }
+                    },
+                )
         })
         .collect()
 }

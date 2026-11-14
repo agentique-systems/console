@@ -29,9 +29,7 @@ pub enum Received {
 }
 
 /// The wire form of client frames, for writing many of them in one go.
-pub fn encode_frames(
-    frames: impl IntoIterator<Item = pb::ClientFrame>,
-) -> anyhow::Result<Vec<u8>> {
+pub fn encode_frames(frames: impl IntoIterator<Item = pb::ClientFrame>) -> anyhow::Result<Vec<u8>> {
     let mut writer = FrameWriter::new(Vec::new(), FrameCodec::new());
     for frame in frames {
         writer.write(&frame).context("encode a frame")?;
@@ -143,9 +141,10 @@ impl RawClient {
     /// The next frame, which must be a toy event.
     pub fn toy_event(&self, timeout: Duration) -> anyhow::Result<pb::ToyEvent> {
         match self.recv(timeout) {
-            Received::Frame(pb::ServerFrame { request_id: 0, body: Some(Reply::ToyEvent(event)) }) => {
-                Ok(event)
-            }
+            Received::Frame(pb::ServerFrame {
+                request_id: 0,
+                body: Some(Reply::ToyEvent(event)),
+            }) => Ok(event),
             other => bail!("expected a toy event, got {other:?}"),
         }
     }

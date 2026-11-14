@@ -13,8 +13,9 @@
 //!   Second net: it runs with a short `--idle-exit-secs`. Third net, for the daemon that
 //!   holds a live resource and therefore never becomes idle: a marker file per channel that
 //!   the next run (and `it-client sweep`) uses to ask a leftover daemon to stop.
-//! * A scenario that must **crash** a detached daemon first proves which process it is
-//!   ([`DaemonHarness::adopt_daemon`], see [`os::ProcessRef::open_verified`]) and terminates
+//! * A scenario that must **crash** a detached daemon first pins the process
+//!   (`console_platform::process::ProcessHandle`) and proves through the pinned handle which
+//!   process it is ([`DaemonHarness::adopt_daemon`], see [`os::prove_identity`]); then it ends
 //!   it through that handle. Without the proof nothing is killed and the call fails.
 
 use std::fs::{File, OpenOptions};
@@ -28,9 +29,10 @@ use anyhow::{Context, anyhow, bail, ensure};
 use console_client::{Autostart, Client, ClientError, ClientOptions, DAEMON_STDIO_LOG};
 use console_platform::dirs::Dirs;
 use console_platform::instance::InstanceLock;
+use console_platform::process::{EXIT_CODE_UNKNOWN, ProcessHandle};
 use console_protocol::{Channel, pb};
 
-use crate::os::{self, ProcStats, ProcessRef, Stamp};
+use crate::os::{self, ProcStats, Stamp};
 use crate::script::{ClientProcess, ClientScript};
 
 /// Upper bound for any single step of a scenario. Generous: the machine may be busy building.
@@ -186,15 +188,14 @@ pub fn sweep_leftovers() -> Sweep {
         if file.try_lock().is_err() {
             continue;
         }
-        let Some(channel) =
-            path.file_name().and_then(|name| name.to_str()).and_then(|name| name.parse().ok())
-        else {
+        let name = path.file_name().and_then(|name| name.to_str());
+        let Some(channel) = name.and_then(|name| name.parse::<Channel>().ok()) else {
             continue;
         };
         sweep.stale += 1;
         let mut data_dir = String::new();
         let _ = file.read_to_string(&mut data_dir);
-        let options = ClientOptions::new(Channel::clone(&channel), pb::ClientKind::Cli);
+        let options = ClientOptions::new(channel.clone(), pb::ClientKind::Cli);
         let gone = match Client::connect(&options) {
             Err(ClientError::NotRunning) => true,
             Ok(client) => {
@@ -243,8 +244,8 @@ pub struct DaemonHarness {
     autostart: bool,
     /// The daemon the harness started directly.
     child: Option<Child>,
-    /// A detached daemon whose identity was proven.
-    adopted: Option<ProcessRef>,
+    /// A detached daemon, pinned, whose identity was proven through the pin.
+    adopted: Option<ProcessHandle>,
     /// Recorded before any daemon could have been autostarted on this channel, and again
     /// whenever the harness saw a daemon die.
     not_before: Stamp,
@@ -399,8 +400,9 @@ impl DaemonHarness {
     /// A client connection in the test process. In an autostart harness the test executable
     /// must have called `broker_helper_main` first ([`crate::runner::main`] does).
     pub fn client(&self, kind: pb::ClientKind) -> anyhow::Result<Client> {
-        Client::connect(&self.options(kind))
-            .with_context(|| format!("connect to the daemon on {}\n{}", self.channel, self.log_tail()))
+        Client::connect(&self.options(kind)).with_context(|| {
+            format!("connect to the daemon on {}\n{}", self.channel, self.log_tail())
+        })
     }
 
     /// A client connection that fails with `NotRunning` instead of starting a daemon.
@@ -459,21 +461,36 @@ impl DaemonHarness {
         }
     }
 
-    /// Takes a handle to a detached daemon, by the process ID a client reported
-    /// (`Client::daemon().pid`), after proving through the handle that the process runs this
-    /// harness's `consoled` binary and was not created before the harness could have caused
-    /// its start. Fails, and touches nothing, when that cannot be proven.
+    /// The `Child` handle of the daemon the harness started directly, for putting that
+    /// process into a job object the test owns.
+    #[must_use]
+    pub fn daemon_child(&self) -> Option<&Child> {
+        self.child.as_ref()
+    }
+
+    /// Pins a detached daemon by the process ID a client reported (`Client::daemon().pid`;
+    /// call this while that client is still connected, so the ID names the daemon), and
+    /// proves through the pinned handle that the process runs this harness's `consoled`
+    /// binary and was not created before the harness could have caused its start. Fails, and
+    /// touches nothing, when that cannot be proven.
+    ///
+    /// From then on the harness watches the daemon through the handle
+    /// ([`DaemonHarness::daemon_running`]), sees its exit code in [`DaemonHarness::stop`],
+    /// and may end it with [`DaemonHarness::kill_daemon`].
     pub fn adopt_daemon(&mut self, pid: u32) -> anyhow::Result<()> {
         ensure!(self.child.is_none(), "the harness already holds its daemon as a child process");
-        let process = ProcessRef::open_verified(pid, &self.daemon_program, self.not_before)
-            .with_context(|| format!("the identity of daemon process {pid} cannot be proven"))?;
+        let process = ProcessHandle::open(pid)
+            .with_context(|| format!("open daemon process {pid}"))?
+            .with_context(|| format!("no process with ID {pid} is running"))?;
+        os::prove_identity(&process, &self.daemon_program, self.not_before)
+            .with_context(|| format!("the identity of daemon process {pid} is not proven"))?;
         self.adopted = Some(process);
         Ok(())
     }
 
-    /// The handle to the adopted detached daemon.
+    /// The pinned handle to the adopted detached daemon.
     #[must_use]
-    pub fn adopted(&self) -> Option<&ProcessRef> {
+    pub fn adopted(&self) -> Option<&ProcessHandle> {
         self.adopted.as_ref()
     }
 
@@ -482,19 +499,21 @@ impl DaemonHarness {
         if let Some(child) = &mut self.child {
             return matches!(child.try_wait(), Ok(None));
         }
-        self.adopted.as_ref().is_some_and(ProcessRef::is_running)
+        self.adopted.as_ref().is_some_and(ProcessHandle::is_alive)
     }
 
     /// Hard-kills the daemon: a crash, with no chance to clean up (`TerminateProcess` /
     /// `SIGKILL`). Always through a handle the harness holds: the `Child` of a daemon it
-    /// started, or the proven handle from [`DaemonHarness::adopt_daemon`]. Without either it
-    /// fails and kills nothing.
+    /// started, or the pinned and proven handle from [`DaemonHarness::adopt_daemon`]. Without
+    /// either it fails and kills nothing.
     pub fn kill_daemon(&mut self) -> anyhow::Result<()> {
         if let Some(mut child) = self.child.take() {
             child.kill().context("kill the daemon")?;
             child.wait().context("reap the daemon")?;
         } else if let Some(process) = self.adopted.take() {
-            process.terminate()?;
+            process.kill().context("end the adopted daemon")?;
+            let exit = process.wait(Duration::from_secs(10)).context("wait for the daemon")?;
+            ensure!(exit.is_some(), "daemon process {} did not end within 10 s", process.pid());
         } else {
             bail!(
                 "the harness holds no handle to a daemon on {}: adopt_daemon must prove its \
@@ -553,9 +572,19 @@ impl DaemonHarness {
     }
 
     /// Stops the daemon on the channel by request (`DaemonStop { force: true }`) and requires
-    /// the instance lock to be free afterwards. This is how a detached daemon is stopped.
+    /// the instance lock to be free afterwards. This is how a detached daemon is stopped. An
+    /// adopted daemon must also be seen, through its pinned handle, to exit with code 0.
     pub fn stop(&mut self) -> anyhow::Result<()> {
         self.request_stop();
+        if let Some(process) = self.adopted.take() {
+            let exit = process.wait(STEP).context("wait for the daemon")?;
+            ensure!(
+                matches!(exit, Some(0) | Some(EXIT_CODE_UNKNOWN)),
+                "the daemon (pid {}) did not exit cleanly after the stop request: {exit:?}\n{}",
+                process.pid(),
+                self.log_tail()
+            );
+        }
         if let Some(child) = &mut self.child {
             let exited = wait_until(STEP, || matches!(child.try_wait(), Ok(Some(_))));
             if !exited {
@@ -571,7 +600,6 @@ impl DaemonHarness {
             self.channel,
             self.log_tail()
         );
-        self.adopted = None;
         self.not_before = Stamp::now();
         Ok(())
     }
@@ -586,14 +614,11 @@ impl DaemonHarness {
         body(&mut self).map_err(|error| anyhow!("{error:#}\n{}", self.log_tail()))
     }
 
-    /// The resource use of the daemon the harness holds a handle to.
+    /// The resource use of the daemon the harness started directly, read through its `Child`
+    /// handle. `None` when the harness has no such daemon.
     #[must_use]
     pub fn stats(&self) -> Option<ProcStats> {
-        match (&self.child, &self.adopted) {
-            (Some(child), _) => Some(os::child_stats(child)),
-            (None, Some(process)) => Some(process.stats()),
-            (None, None) => None,
-        }
+        self.child.as_ref().map(os::child_stats)
     }
 
     fn read(&self, path: &Path) -> Option<String> {
@@ -643,14 +668,14 @@ impl Drop for DaemonHarness {
             self.request_stop();
             let mut free = wait_until(STEP, || self.lock_is_free());
             if !free && let Some(process) = self.adopted.take() {
-                // Its identity was proven through this handle when it was adopted.
+                // Its identity was proven through this pinned handle when it was adopted.
                 eprintln!(
-                    "the daemon on {} ignored the stop request; terminating pid {} through \
-                     the verified handle",
+                    "the daemon on {} ignored the stop request; ending pid {} through the \
+                     pinned and verified handle",
                     self.channel,
                     process.pid()
                 );
-                let _ = process.terminate();
+                let _ = process.kill();
                 free = wait_until(STEP, || self.lock_is_free());
             }
             if free {

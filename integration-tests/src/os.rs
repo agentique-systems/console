@@ -1,15 +1,17 @@
-//! What the harness needs from the operating system about *processes*: a handle to a daemon
-//! that is not a child of the test, job objects, process groups, and process statistics
-//! (spec §6.7, §14.3 Spike C, §19 "Windows job-object teardown").
+//! What the harness needs from the operating system about *processes* beyond
+//! `console_platform::process`: the proof that a pinned process is the daemon the test
+//! started, job objects, process groups, and process statistics (spec §6.7, §14.3 Spike C,
+//! §19 "Windows job-object teardown").
 //!
-//! This is the only module of the crate with operating-system-specific code. It is meant to be
-//! replaced by `console_platform::process` (WP M0-13) where that offers the same call.
+//! This is the only module of the crate with operating-system-specific code. Pinning, waiting
+//! for, and ending a process that is not a child is `console_platform::process::ProcessHandle`
+//! (WP M0-13); what is here is what that module does not offer.
 //!
 //! # Rules this module keeps (COMMON.md "The machine is in use by a person")
 //!
 //! * A process is terminated only through a handle the test holds: the `Child` it spawned, a
-//!   job object it created, or a [`ProcessRef`] whose identity was proven *through the
-//!   handle* before anything was done with it.
+//!   job object it created, or a pinned `ProcessHandle` whose identity was proven *through
+//!   the handle* ([`prove_identity`]) before anything was done with it.
 //! * Nothing here looks a process up by name, walks the process table, or sends a console
 //!   control event. Statistics are read through a held handle.
 //! * A signal is only ever sent to a process group the test created for its own child.
@@ -27,8 +29,8 @@ use unix as sys;
 use win as sys;
 
 pub use sys::{
-    HAS_PROCESS_GROUPS, HAS_PROCESS_HANDLES, Job, ProcessRef, Stamp, child_stats,
-    hang_up_and_kill_group, own_group, quiet,
+    HAS_PROCESS_GROUPS, HAS_PROCESS_HANDLES, Job, Stamp, child_stats, hang_up_and_kill_group,
+    in_any_job, own_group, prove_identity, quiet,
 };
 
 /// Why an operating-system helper did nothing.

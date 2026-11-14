@@ -5,13 +5,14 @@ use std::convert::Infallible;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
+use console_platform::process::ProcessHandle;
 use rustix::process::{Pid, Signal, kill_process_group};
 
 use super::{OsError, ProcStats};
 
-/// Whether [`ProcessRef::open_verified`] can prove a process's identity on this platform.
+/// Whether [`prove_identity`] can prove a process's identity on this platform.
 pub const HAS_PROCESS_HANDLES: bool = false;
 
 /// Whether [`hang_up_and_kill_group`] works on this platform.
@@ -29,60 +30,29 @@ impl Stamp {
     }
 }
 
-/// A handle to a process that is not a child of the test.
+/// Always fails on these platforms.
 ///
-/// There is none on these platforms: a process ID is only a number, which can be reused, and
-/// nothing portable proves through it which process it names. So this type cannot be
-/// constructed here, [`ProcessRef::open_verified`] always fails, and a scenario that needs to
-/// hard-kill a daemon it did not spawn itself prints a visible `SKIP:` line.
-#[derive(Debug)]
-pub struct ProcessRef {
-    never: Infallible,
+/// `ProcessHandle` pins a process here too, but nothing reads the executable image and the
+/// creation time *through the pin* yet, and the harness never acts on a process whose
+/// identity is not proven. A scenario that needs to hard-kill a daemon it did not spawn
+/// itself prints a visible `SKIP:` line.
+pub fn prove_identity(
+    process: &ProcessHandle,
+    image: &Path,
+    not_before: Stamp,
+) -> anyhow::Result<()> {
+    anyhow::bail!(
+        "cannot prove that process {} is {} and was started after {:?}: this platform offers no \
+         way to read a pinned process's image and creation time",
+        process.pid(),
+        image.display(),
+        not_before.0
+    )
 }
 
-impl ProcessRef {
-    /// Always fails; see the type.
-    pub fn open_verified(pid: u32, image: &Path, _not_before: Stamp) -> anyhow::Result<ProcessRef> {
-        anyhow::bail!(
-            "cannot prove that process {pid} is {}: this platform has no process handles, and \
-             the harness never acts on a bare process ID",
-            image.display()
-        )
-    }
-
-    /// The process ID.
-    #[must_use]
-    pub fn pid(&self) -> u32 {
-        match self.never {}
-    }
-
-    /// Whether the process has not exited yet.
-    #[must_use]
-    pub fn is_running(&self) -> bool {
-        match self.never {}
-    }
-
-    /// Waits for the process to exit.
-    #[must_use]
-    pub fn wait_exit(&self, _timeout: Duration) -> bool {
-        match self.never {}
-    }
-
-    /// Terminates the process.
-    pub fn terminate(&self) -> anyhow::Result<()> {
-        match self.never {}
-    }
-
-    /// Whether the process is a member of any job object.
-    pub fn in_any_job(&self) -> anyhow::Result<bool> {
-        match self.never {}
-    }
-
-    /// The process's current resource use.
-    #[must_use]
-    pub fn stats(&self) -> ProcStats {
-        match self.never {}
-    }
+/// Job objects are a Windows facility: never.
+pub fn in_any_job(_process: &ProcessHandle) -> anyhow::Result<bool> {
+    Ok(false)
 }
 
 /// The resource use of a child process, from `/proc` where that exists (Linux). The child has
@@ -151,8 +121,8 @@ impl Job {
         match self.never {}
     }
 
-    /// Whether another process is in this job.
-    pub fn contains(&self, _process: &ProcessRef) -> anyhow::Result<bool> {
+    /// Whether a pinned process is in this job.
+    pub fn contains(&self, _process: &ProcessHandle) -> anyhow::Result<bool> {
         match self.never {}
     }
 

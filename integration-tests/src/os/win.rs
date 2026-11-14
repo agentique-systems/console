@@ -1,31 +1,31 @@
-//! Windows: process handles, kill-on-close job objects, and statistics.
+//! Windows: identity of a pinned process, kill-on-close job objects, and statistics.
 
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::Duration;
 
 use anyhow::{Context, ensure};
-use windows::Win32::Foundation::{FILETIME, HANDLE, NTSTATUS, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use console_platform::process::ProcessHandle;
+use windows::Win32::Foundation::{FILETIME, HANDLE, NTSTATUS};
 use windows::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JobObjectExtendedLimitInformation, SetInformationJobObject,
+    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+    SetInformationJobObject,
 };
 use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows::Win32::System::Threading::{
-    GetProcessHandleCount, GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW,
-    THREAD_QUERY_LIMITED_INFORMATION, TerminateProcess, WaitForSingleObject,
+    GetProcessHandleCount, GetProcessTimes, PROCESS_NAME_WIN32, QueryFullProcessImageNameW,
+    THREAD_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::System::WindowsProgramming::QueryProcessCycleTime;
 use windows::core::{BOOL, PCWSTR, PWSTR};
 
 use super::{OsError, ProcStats};
 
-/// Whether [`ProcessRef::open_verified`] can prove a process's identity on this platform.
+/// Whether [`prove_identity`] can prove a process's identity on this platform.
 pub const HAS_PROCESS_HANDLES: bool = true;
 
 /// Whether [`hang_up_and_kill_group`] works on this platform.
@@ -39,8 +39,8 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 ///
 /// `std::time::SystemTime::now` reads the *precise* system time, which runs up to one clock
 /// tick ahead of this one. A process created just after a precise reading could therefore
-/// carry an earlier creation time. Both sides of the comparison in
-/// [`ProcessRef::open_verified`] use the same clock instead.
+/// carry an earlier creation time. Both sides of the comparison in [`prove_identity`] use the
+/// same clock instead, so the check needs no tolerance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Stamp(u64);
 
@@ -59,6 +59,11 @@ impl Stamp {
 
 fn raw(handle: &OwnedHandle) -> HANDLE {
     HANDLE(handle.as_raw_handle())
+}
+
+/// The process handle inside a pinned process, valid while `process` is borrowed.
+fn pinned(process: &ProcessHandle) -> HANDLE {
+    HANDLE(process.as_handle().as_raw_handle())
 }
 
 /// The creation time of the process behind `process`.
@@ -89,103 +94,46 @@ fn image_path(process: HANDLE) -> anyhow::Result<PathBuf> {
     Ok(PathBuf::from(String::from_utf16(&buffer[..len as usize]).context("image path")?))
 }
 
-/// A handle to a process that is not a child of the test, whose identity was proven through
-/// the handle (see [`ProcessRef::open_verified`]). While it is held, the process ID cannot be
-/// reused for another process.
-#[derive(Debug)]
-pub struct ProcessRef {
-    handle: OwnedHandle,
-    pid: u32,
+/// Proves that a pinned process is the one the caller means, **through the pinned handle**:
+/// its executable image must be exactly `image`, and it must not have been created before
+/// `not_before`, a moment the caller recorded before it caused the process to be started.
+///
+/// The handle was opened first (`ProcessHandle::open`), so the process ID cannot be reused
+/// while the questions are asked, and both answers are about the pinned process by
+/// construction. Nothing is done to the process here; a caller that gets an error must not
+/// act on the process either.
+pub fn prove_identity(
+    process: &ProcessHandle,
+    image: &Path,
+    not_before: Stamp,
+) -> anyhow::Result<()> {
+    let pid = process.pid();
+    let actual = image_path(pinned(process))?;
+    let same = std::fs::canonicalize(&actual).with_context(|| actual.display().to_string())?
+        == std::fs::canonicalize(image).with_context(|| image.display().to_string())?;
+    ensure!(
+        same,
+        "process {pid} runs {}, not {}: it is not the process this test started",
+        actual.display(),
+        image.display()
+    );
+    let created = creation_time(pinned(process))?;
+    ensure!(
+        created >= not_before.0,
+        "process {pid} was created {} ms before this test could have started it: it is not \
+         the process this test started",
+        (not_before.0 - created) / 10_000
+    );
+    Ok(())
 }
 
-impl ProcessRef {
-    /// Opens the process with ID `pid` and proves that it is the one the caller means.
-    ///
-    /// The handle is opened **first**. Then, through that handle: the executable image must be
-    /// exactly `image`, and the process must not have been created before `not_before`, a
-    /// moment the caller recorded before it caused the process to be started. Only a handle
-    /// that passes both checks is returned; otherwise it is closed and nothing was done to
-    /// the process.
-    pub fn open_verified(pid: u32, image: &Path, not_before: Stamp) -> anyhow::Result<ProcessRef> {
-        let access = PROCESS_QUERY_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE;
-        // SAFETY: no pointers are passed; failure is reported as an error.
-        let handle = unsafe { OpenProcess(access, false, pid) }
-            .with_context(|| format!("cannot open process {pid}"))?;
-        // SAFETY: on success the handle is open and owned by this function alone.
-        let handle = unsafe { OwnedHandle::from_raw_handle(handle.0) };
-
-        let actual = image_path(raw(&handle))?;
-        let same = std::fs::canonicalize(&actual).with_context(|| actual.display().to_string())?
-            == std::fs::canonicalize(image).with_context(|| image.display().to_string())?;
-        ensure!(
-            same,
-            "process {pid} runs {}, not {}: it is not the process this test started",
-            actual.display(),
-            image.display()
-        );
-        let created = creation_time(raw(&handle))?;
-        ensure!(
-            created >= not_before.0,
-            "process {pid} was created {} ms before this test could have started it: it is not \
-             the process this test started",
-            (not_before.0 - created) / 10_000
-        );
-        Ok(ProcessRef { handle, pid })
-    }
-
-    /// The process ID the handle was opened with.
-    #[must_use]
-    pub fn pid(&self) -> u32 {
-        self.pid
-    }
-
-    /// Whether the process has not exited yet.
-    #[must_use]
-    pub fn is_running(&self) -> bool {
-        // SAFETY: the handle is open and has SYNCHRONIZE access.
-        unsafe { WaitForSingleObject(raw(&self.handle), 0) == WAIT_TIMEOUT }
-    }
-
-    /// Waits for the process to exit. `false` on timeout.
-    #[must_use]
-    pub fn wait_exit(&self, timeout: Duration) -> bool {
-        let millis = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX - 1);
-        // SAFETY: the handle is open and has SYNCHRONIZE access.
-        unsafe { WaitForSingleObject(raw(&self.handle), millis) == WAIT_OBJECT_0 }
-    }
-
-    /// Terminates the process through this handle (a daemon *crash*: it gets no chance to
-    /// clean up) and waits until it is gone.
-    pub fn terminate(&self) -> anyhow::Result<()> {
-        if !self.is_running() {
-            return Ok(());
-        }
-        // SAFETY: the handle is open and has PROCESS_TERMINATE access; it was verified to be
-        // the process this test started.
-        unsafe { TerminateProcess(raw(&self.handle), 1) }.context("TerminateProcess")?;
-        ensure!(
-            self.wait_exit(Duration::from_secs(10)),
-            "process {} did not end within 10 s of TerminateProcess",
-            self.pid
-        );
-        Ok(())
-    }
-
-    /// Whether the process is a member of any job object.
-    pub fn in_any_job(&self) -> anyhow::Result<bool> {
-        let mut result = BOOL::default();
-        // SAFETY: the handle is open with query access; `result` is a valid out-pointer. No job
-        // handle means "any job".
-        unsafe { IsProcessInJob(raw(&self.handle), None, &mut result) }
-            .context("IsProcessInJob")?;
-        Ok(result.as_bool())
-    }
-
-    /// The process's current resource use.
-    #[must_use]
-    pub fn stats(&self) -> ProcStats {
-        stats_of(raw(&self.handle))
-    }
+/// Whether a pinned process is a member of any job object.
+pub fn in_any_job(process: &ProcessHandle) -> anyhow::Result<bool> {
+    let mut result = BOOL::default();
+    // SAFETY: the handle is open with query access while `process` is borrowed; `result` is a
+    // valid out-pointer. No job handle means "any job".
+    unsafe { IsProcessInJob(pinned(process), None, &mut result) }.context("IsProcessInJob")?;
+    Ok(result.as_bool())
 }
 
 /// The resource use of a child process, read through the handle `std` got when it spawned it.
@@ -204,9 +152,10 @@ const STATUS_NO_MORE_ENTRIES: NTSTATUS = NTSTATUS(0x8000_001A_u32.cast_signed())
 /// Counts the threads of a process through its handle.
 ///
 /// `NtGetNextThread` enumerates the threads of *one* process, given a handle to it with
-/// `PROCESS_QUERY_INFORMATION` access. The documented alternatives (a Toolhelp snapshot,
-/// `NtQuerySystemInformation`) list every thread of every process on the machine, which this
-/// harness does not do. The `windows` crate has no binding for it, hence the declaration above.
+/// `PROCESS_QUERY_INFORMATION` access (the handle of a child has it). The documented
+/// alternatives (a Toolhelp snapshot, `NtQuerySystemInformation`) list every thread of every
+/// process on the machine, which this harness does not do. The `windows` crate has no binding
+/// for the function, hence the declaration above.
 fn thread_count(process: HANDLE) -> Option<u32> {
     let mut count = 0u32;
     let mut previous: Option<OwnedHandle> = None;
@@ -225,8 +174,8 @@ fn thread_count(process: HANDLE) -> Option<u32> {
             return None;
         }
         count += 1;
-        // SAFETY: on success `next` is an open thread handle owned by this function. Dropping
-        // the previous one here closes it.
+        // SAFETY: on success `next` is an open thread handle owned by this function. Assigning
+        // drops, and thereby closes, the previous one.
         previous = Some(unsafe { OwnedHandle::from_raw_handle(next.0) });
     }
 }
@@ -271,7 +220,8 @@ fn stats_of(process: HANDLE) -> ProcStats {
 }
 
 /// Keeps a child process from ever showing a console window (COMMON.md: never open a
-/// window). It gets a console of its own, so it also shares no console with the test.
+/// window). It gets a console of its own, so it shares no console with the test either, and
+/// no console control event that reaches the test's console reaches it.
 pub fn quiet(command: &mut Command) {
     command.creation_flags(CREATE_NO_WINDOW);
 }
@@ -296,9 +246,8 @@ pub struct Job(OwnedHandle);
 impl Job {
     /// Creates an empty, unnamed job that kills its processes when its last handle closes.
     pub fn kill_on_close() -> Result<Job, OsError> {
-        let failed = |what: &str, error: windows::core::Error| {
-            OsError::Failed(format!("{what}: {error}"))
-        };
+        let failed =
+            |what: &str, error: windows::core::Error| OsError::Failed(format!("{what}: {error}"));
         // SAFETY: default security attributes and no name.
         let job = unsafe { CreateJobObjectW(None, PCWSTR::null()) }
             .map_err(|error| failed("CreateJobObjectW", error))?;
@@ -343,9 +292,9 @@ impl Job {
         self.has(HANDLE(child.as_raw_handle()))
     }
 
-    /// Whether another process is in this job.
-    pub fn contains(&self, process: &ProcessRef) -> anyhow::Result<bool> {
-        self.has(raw(&process.handle))
+    /// Whether a pinned process is in this job.
+    pub fn contains(&self, process: &ProcessHandle) -> anyhow::Result<bool> {
+        self.has(pinned(process))
     }
 
     /// Closes the job's only handle: every process in it is terminated.
@@ -356,36 +305,48 @@ impl Job {
 
 #[cfg(test)]
 mod tests {
+    use windows::Win32::System::Threading::GetCurrentProcess;
+
     use super::*;
+
+    fn own_process() -> ProcessHandle {
+        ProcessHandle::open(std::process::id()).unwrap().expect("this process is running")
+    }
 
     #[test]
     fn a_process_that_predates_the_recorded_moment_is_refused() {
-        // This test process was created before "now", and it is not `consoled` either.
+        // This test process was created before "now".
         let own = std::env::current_exe().unwrap();
-        let error = ProcessRef::open_verified(std::process::id(), &own, Stamp::now()).unwrap_err();
+        let error = prove_identity(&own_process(), &own, Stamp::now()).unwrap_err();
         assert!(error.to_string().contains("before this test could have started it"), "{error}");
     }
 
     #[test]
     fn a_process_with_another_image_is_refused() {
         let other = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap().join("explorer.exe");
-        let error = ProcessRef::open_verified(std::process::id(), &other, Stamp(0)).unwrap_err();
+        let error = prove_identity(&own_process(), &other, Stamp(0)).unwrap_err();
         assert!(error.to_string().contains("it is not the process this test started"), "{error}");
     }
 
     #[test]
-    fn the_own_process_is_accepted_and_measured() {
+    fn the_right_image_and_a_later_creation_are_accepted() {
         let own = std::env::current_exe().unwrap();
-        let process = ProcessRef::open_verified(std::process::id(), &own, Stamp(0)).unwrap();
-        assert!(process.is_running());
-        assert!(!process.wait_exit(Duration::ZERO));
-        let stats = process.stats();
+        prove_identity(&own_process(), &own, Stamp(0)).unwrap();
+        // Whether this test process is in a job depends on who runs it; the call must work.
+        in_any_job(&own_process()).unwrap();
+    }
+
+    #[test]
+    fn statistics_are_read_through_a_handle() {
+        // SAFETY: the pseudo-handle of the current process is always valid.
+        let own = unsafe { GetCurrentProcess() };
+        let stats = stats_of(own);
         assert!(stats.handles.unwrap() > 0, "{stats}");
         assert!(stats.working_set.unwrap() > 0, "{stats}");
         assert!(stats.cycles.unwrap() > 0, "{stats}");
         assert!(stats.cpu_time.is_some(), "{stats}");
 
-        // The thread count follows threads that are started and joined.
+        // The thread count follows a thread that is started.
         let before = stats.threads.expect("thread count");
         assert!(before >= 1);
         let (release, wait) = std::sync::mpsc::channel::<()>();
@@ -395,7 +356,7 @@ mod tests {
             let _ = wait.recv();
         });
         started.recv().unwrap();
-        assert!(process.stats().threads.unwrap() > before);
+        assert!(stats_of(own).threads.unwrap() > before);
         drop(release);
         thread.join().unwrap();
     }

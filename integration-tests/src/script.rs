@@ -21,9 +21,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail, ensure};
-use console_client::{
-    Autostart, Client, ClientError, ClientEvent, ClientOptions, EventReceiver,
-};
+use console_client::{Autostart, Client, ClientError, ClientEvent, ClientOptions, EventReceiver};
 use console_domain::ResourceId;
 use console_protocol::version::CLIENT_SUPPORTED;
 use console_protocol::{Channel, pb};
@@ -166,9 +164,10 @@ impl Step {
             "until" => Step::Until { seq: number(parts.next(), arg)? },
             "watch" => Step::Watch,
             "flood" => Step::Flood,
-            "cycle" => {
-                Step::Cycle { count: number(parts.next(), arg)?, replay: number(parts.next(), arg)? }
-            }
+            "cycle" => Step::Cycle {
+                count: number(parts.next(), arg)?,
+                replay: number(parts.next(), arg)?,
+            },
             "raw-pipeline" => Step::RawPipeline { count: number(parts.next(), arg)? },
             "raw-unread" => Step::RawUnread,
             "garbage" => Step::Garbage { rounds: number(parts.next(), arg)? },
@@ -304,7 +303,9 @@ pub struct Line {
 }
 
 impl Line {
-    fn parse(line: &str) -> Option<Line> {
+    /// Parses one line of a helper's standard output. `None` for a line without [`MARK`].
+    #[must_use]
+    pub fn parse(line: &str) -> Option<Line> {
         let rest = line.strip_prefix(MARK)?;
         let (kind, text) = rest.split_once(' ').unwrap_or((rest, ""));
         Some(Line { kind: kind.to_owned(), text: text.trim_end().to_owned() })
@@ -353,7 +354,8 @@ impl ClientProcess {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let stderr_path = harness.data_dir().join(format!("client-{n}.stderr.txt"));
-        let stderr = File::create(&stderr_path).with_context(|| stderr_path.display().to_string())?;
+        let stderr =
+            File::create(&stderr_path).with_context(|| stderr_path.display().to_string())?;
 
         let mut command = Command::new(helper_program()?);
         command
@@ -845,9 +847,9 @@ impl State {
                     let frames = raw
                         .frames_until_closed(STEP)
                         .with_context(|| format!("garbage round {round}"))?;
-                    let typed = frames.iter().any(|frame| {
-                        matches!(frame.body, Some(pb::server_frame::Body::Error(_)))
-                    });
+                    let typed = frames
+                        .iter()
+                        .any(|frame| matches!(frame.body, Some(pb::server_frame::Body::Error(_))));
                     ensure!(typed, "garbage round {round}: closed without a typed error");
                     closed += 1;
                 }
@@ -855,6 +857,36 @@ impl State {
             }
         }
         Ok(())
+    }
+}
+
+/// `it-client leak`: plays a test process that is killed before it could stop the daemon it
+/// autostarted. It creates a harness of its own, connects (which starts the daemon,
+/// detached), reports `leaked channel=<name> daemon_pid=<pid>`, and then waits to be killed.
+///
+/// The daemon it leaves behind holds no resource and runs with the harness's short idle exit,
+/// so it leaves by itself even if nobody sweeps it. The process ends itself after 60 s.
+fn leak() -> i32 {
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(60));
+        // Without unwinding: a harness that is dropped would stop the daemon.
+        std::process::exit(EXIT_EXPIRED);
+    });
+    let run = || -> anyhow::Result<()> {
+        let harness = DaemonHarness::autostart_only()?;
+        let client = harness.client(pb::ClientKind::Cli)?;
+        say("leaked", &format!("channel={} daemon_pid={}", harness.channel(), client.daemon().pid));
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    };
+    match run() {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("it-client: leak failed: {error:#}");
+            say("violation", &format!("step=leak {error:#}").replace(['\r', '\n'], " "));
+            EXIT_VIOLATION
+        }
     }
 }
 
@@ -870,6 +902,9 @@ pub fn helper_main() -> i32 {
             sweep.stale, sweep.stopped, sweep.still_running
         );
         return i32::from(sweep.still_running != 0);
+    }
+    if args.first().map(String::as_str) == Some("leak") {
+        return leak();
     }
     let invocation = match Invocation::parse(&args) {
         Ok(invocation) => invocation,
@@ -888,13 +923,8 @@ pub fn helper_main() -> i32 {
         std::process::exit(EXIT_EXPIRED);
     });
 
-    let mut state = State {
-        options: invocation.options,
-        client: None,
-        events: None,
-        toy: None,
-        shadow: None,
-    };
+    let mut state =
+        State { options: invocation.options, client: None, events: None, toy: None, shadow: None };
     for step in invocation.steps {
         if let Err(error) = state.run(step) {
             let text = format!("{error:#}").replace(['\r', '\n'], " ");
@@ -945,13 +975,17 @@ mod tests {
 
     #[test]
     fn report_lines_are_parsed() {
-        let line = Line::parse("@@ connected daemon_pid=12 spawned=none method=broker ms=3").unwrap();
+        let line =
+            Line::parse("@@ connected daemon_pid=12 spawned=none method=broker ms=3").unwrap();
         assert_eq!(line.kind, "connected");
         assert_eq!(line.num("daemon_pid").unwrap(), 12);
         assert_eq!(line.field("method"), Some("broker"));
         assert_eq!(line.field("spawned"), Some("none"));
         assert!(line.num("spawned").is_err());
-        assert_eq!(Line::parse("@@ bye ").unwrap(), Line { kind: "bye".into(), text: String::new() });
+        assert_eq!(
+            Line::parse("@@ bye ").unwrap(),
+            Line { kind: "bye".into(), text: String::new() }
+        );
         assert_eq!(Line::parse("chatter"), None);
     }
 
