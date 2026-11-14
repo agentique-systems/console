@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::ops::Range;
+use std::time::Duration;
 
 use console_domain::{
     BlockId, BlockKind, BlockLifecycle, CommandMeta, EnvPath, IdError, Timestamp, Trust,
@@ -9,27 +10,33 @@ use console_domain::{
 use console_protocol::pb;
 
 /// Longest block kind id kept, in bytes. A longer id is cut and the block is marked
-/// [`BlockView::truncated`].
+/// [`Truncated::kind`].
 pub const MAX_KIND_ID_BYTES: usize = 128;
 /// Longest command text kept, in bytes. A longer one is cut and the block is marked
-/// [`BlockView::truncated`].
+/// [`Truncated::command`].
 pub const MAX_COMMAND_BYTES: usize = 64 * 1024;
 /// Longest working-directory path (and WSL distribution name) kept, in bytes. A longer one is
 /// dropped, not cut (a cut path names another directory), and the block is marked
-/// [`BlockView::truncated`].
+/// [`Truncated::cwd`].
 pub const MAX_PATH_BYTES: usize = 4096;
+/// Most bytes one row may hold: its text plus 20 bytes per style run. A row with more is
+/// refused, in a block and on the alt screen alike.
+///
+/// The limit covers the worst row a terminal can legitimately produce: 1,000 columns, every
+/// cell with a style of its own (1,000 runs × 20 bytes = 20,000 bytes) and 45 bytes of text
+/// (a long emoji sequence with combining marks) in every cell (45,000 bytes), together
+/// 65,000 bytes.
+pub const MAX_ROW_BYTES: usize = 64 * 1024;
 /// Most rows an alt screen may have. The grid is allocated in full when the alt screen is
-/// entered.
+/// entered. With [`MAX_ROW_BYTES`] this bounds the alt screen to about 64 MiB; a screen of
+/// 60 × 240 plain cells takes about 20 KiB.
 pub const MAX_ALT_SCREEN_ROWS: u32 = 1024;
-/// Most bytes (text plus style runs) one alt-screen row may hold. With
-/// [`MAX_ALT_SCREEN_ROWS`] this bounds the alt screen to about 16 MiB.
-pub const MAX_ALT_SCREEN_ROW_BYTES: usize = 16 * 1024;
-/// Frames the view waits before it asks again for a chunk whose fetch brought nothing, while
-/// the block's revision and row count stay the same. Doubles with every further fruitless
-/// fetch of the chunk.
-pub const FETCH_RETRY_BASE_FRAMES: u64 = 32;
-/// The longest such wait, in frames.
-pub const FETCH_RETRY_MAX_FRAMES: u64 = 2048;
+/// How long the view waits before it asks again for a chunk whose fetch brought nothing,
+/// while the block's revision and row count stay the same. Doubles with every further
+/// fruitless fetch of the chunk.
+pub const FETCH_RETRY_BASE: Duration = Duration::from_millis(500);
+/// The longest such wait.
+pub const FETCH_RETRY_MAX: Duration = Duration::from_secs(30);
 
 /// Tunable bounds of one [`DocumentView`](super::DocumentView) (spec §5.6 "Budgets").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,8 +63,14 @@ pub struct ViewLimits {
     /// Rows of the tail preview of a collapsed block.
     pub collapse_tail_rows: u64,
     /// Most blocks a document may have. A snapshot announcing more, and a delta opening
-    /// more, is refused. Block metadata is kept for every block (about 313 bytes each).
+    /// more, is refused. Block metadata is kept for every block: 334 bytes each as measured
+    /// (index entry included), so about 84 MiB at the default of 262,144 blocks.
     pub max_blocks: usize,
+    /// Most bytes all blocks together may hold in strings (kind ids, command text, working
+    /// directories) and command metadata. A block that would take the total past this keeps
+    /// its identity and counts but loses its command text and working directory, and is
+    /// marked [`Truncated`]. Kind ids (at most [`MAX_KIND_ID_BYTES`] each) are always kept.
+    pub block_string_bytes: usize,
 }
 
 impl Default for ViewLimits {
@@ -70,7 +83,8 @@ impl Default for ViewLimits {
             collapse_limit_rows: 5_000,
             collapse_head_rows: 50,
             collapse_tail_rows: 50,
-            max_blocks: 4 * 1024 * 1024,
+            max_blocks: 262_144,
+            block_string_bytes: 32 * 1024 * 1024,
         }
     }
 }
@@ -184,10 +198,35 @@ pub struct BlockView {
     pub command: Option<Box<CommandMeta>>,
     /// The cursor, on the block that holds it (the active region).
     pub cursor: Option<CursorData>,
-    /// True when a string of this block was longer than its limit: the kind id or the
-    /// command text was cut, or the working directory was dropped. The UI marks the block
-    /// and must not offer the cut command for rerun or copy.
-    pub truncated: bool,
+    /// Which strings of this block are not what the daemon sent.
+    pub truncated: Truncated,
+    /// True when a field held a value this build cannot read: a lifecycle a newer daemon
+    /// introduced, or command metadata that contradicts itself. The block is kept (with
+    /// `kind == None`, lifecycle `Interrupted`, and the unreadable part left out) and the UI
+    /// shows it as an Error block (spec §8.2): one block degrades, not the document.
+    pub unreadable: bool,
+}
+
+/// Which strings of a block were cut or dropped ([`BlockView::truncated`]). The UI marks
+/// such a block and must not offer a cut command for rerun or copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Truncated {
+    /// The kind id was longer than [`MAX_KIND_ID_BYTES`] and was cut.
+    pub kind: bool,
+    /// The command text was longer than [`MAX_COMMAND_BYTES`] and was cut, or was dropped
+    /// because the blocks' strings together exceeded [`ViewLimits::block_string_bytes`].
+    pub command: bool,
+    /// The working directory was longer than [`MAX_PATH_BYTES`], or the strings budget was
+    /// exhausted: it was dropped.
+    pub cwd: bool,
+}
+
+impl Truncated {
+    /// True when any string was cut or dropped.
+    #[must_use]
+    pub fn any(self) -> bool {
+        self.kind || self.command || self.cwd
+    }
 }
 
 impl BlockView {
@@ -266,7 +305,7 @@ pub struct AltScreenView {
     /// Height in rows; `grid.len()`. At most [`MAX_ALT_SCREEN_ROWS`].
     pub rows: u32,
     /// Every row of the screen, top to bottom. Rows the daemon has not sent are empty. A
-    /// row holds at most [`MAX_ALT_SCREEN_ROW_BYTES`].
+    /// row holds at most [`MAX_ROW_BYTES`].
     pub grid: Vec<RowData>,
     /// The cursor, when the daemon reported one.
     pub cursor: Option<CursorData>,
@@ -321,11 +360,22 @@ pub enum SyncState {
     /// A subscribe request is due or under way, or a snapshot is being received: the
     /// document on screen may be behind the daemon's. The view recovers by itself.
     Subscribing,
+    /// A message was refused and the view has asked for a snapshot (`force_snapshot`); only
+    /// a snapshot ends this state. Replays are ignored meanwhile, because the deltas they
+    /// announce include the refused one. The view has no clock for this wait: the transport
+    /// owns the timeout and calls
+    /// [`connection_reset`](super::DocumentView::connection_reset) when no snapshot comes.
+    AwaitingSnapshot {
+        /// Replays ignored since the snapshot was asked for. Above zero, the daemon has
+        /// answered, and not with what was asked: a reason to reset sooner.
+        ignored_replays: u64,
+    },
     /// Subscribed and in step: deltas are applied as they arrive.
     Live,
     /// The daemon's messages were refused twice with fewer than 64 deltas applied in
-    /// between: the view has stopped asking and shows what it had. It starts again only on
-    /// [`connection_reset`](super::DocumentView::connection_reset).
+    /// between: the view has stopped asking and shows what it had. Subscribe responses are
+    /// ignored in this state (deltas that are next in sequence are still applied). It ends
+    /// only with [`connection_reset`](super::DocumentView::connection_reset).
     Failed {
         /// The refusal that made the view give up.
         reason: ViewError,
@@ -349,9 +399,6 @@ pub enum ViewError {
     /// A required field is absent.
     #[error("field `{0}` is missing")]
     Missing(&'static str),
-    /// A `BlockInfo` field holds a value this build cannot represent.
-    #[error("block field `{0}` has an unknown or inconsistent value")]
-    BadBlock(&'static str),
     /// A block was opened, or listed in a snapshot, twice.
     #[error("block {0} already exists")]
     DuplicateBlock(BlockId),
@@ -390,9 +437,9 @@ pub enum ViewError {
     /// An alt screen with more rows than [`MAX_ALT_SCREEN_ROWS`].
     #[error("alt screen of {0} rows is too large")]
     AltScreenTooLarge(u32),
-    /// An alt-screen row larger than [`MAX_ALT_SCREEN_ROW_BYTES`].
-    #[error("alt-screen row of {0} bytes is too large")]
-    AltScreenRowTooLarge(usize),
+    /// A row, of a block or of the alt screen, larger than [`MAX_ROW_BYTES`].
+    #[error("row of {0} bytes is too large")]
+    RowTooLarge(usize),
     /// A snapshot page is out of order, repeated, disagrees with the pages before it, or the
     /// pages do not add up to the announced number of blocks.
     #[error("snapshot pages are out of order, inconsistent, or incomplete")]
@@ -426,11 +473,12 @@ pub struct ViewStats {
     /// Row responses dropped: not asked for, for another width, or for another revision.
     pub discarded_fetches: u64,
     /// Row fetches that brought no row: failed, refused, for another revision, or empty. The
-    /// chunk is asked for again only after a wait or a change (see
-    /// [`FETCH_RETRY_BASE_FRAMES`]).
+    /// chunk is asked for again only after a wait or a change (see [`FETCH_RETRY_BASE`]).
     pub fruitless_fetches: u64,
     /// Replay responses ignored because the view had asked for a snapshot.
     pub ignored_replays: u64,
+    /// Subscribe responses ignored because the view had given up ([`SyncState::Failed`]).
+    pub ignored_while_failed: u64,
     /// Row chunks evicted to stay within [`ViewLimits::row_cache_bytes`].
     pub evicted_chunks: u64,
     /// Frames whose visible rows alone were larger than [`ViewLimits::row_cache_bytes`]:
@@ -446,22 +494,25 @@ pub struct ViewStats {
 pub struct MemoryReport {
     /// Blocks in the document; at most [`ViewLimits::max_blocks`].
     pub blocks: usize,
-    /// Bytes of block metadata: a fixed part per block plus kind ids, command text, and
-    /// working directories, each capped per block.
+    /// Bytes of block metadata: a fixed part per block plus `block_string_bytes`.
     pub block_metadata_bytes: usize,
+    /// Bytes of the blocks' strings and command metadata. At most
+    /// [`ViewLimits::block_string_bytes`] plus, per block, a kind id and the fixed part of
+    /// its command metadata, which are kept past the budget.
+    pub block_string_bytes: usize,
     /// Bytes of row data in the cache.
     pub row_cache_bytes: usize,
     /// The part of `row_cache_bytes` that the current frame shows and that is therefore
     /// never evicted. The cache exceeds [`ViewLimits::row_cache_bytes`] only when this does.
     pub row_cache_pinned_bytes: usize,
-    /// Bytes of the alt screen; at most [`MAX_ALT_SCREEN_ROWS`] rows of
-    /// [`MAX_ALT_SCREEN_ROW_BYTES`].
+    /// Bytes of the alt screen; at most [`MAX_ALT_SCREEN_ROWS`] rows of [`MAX_ROW_BYTES`].
     pub alt_screen_bytes: usize,
     /// Blocks of a snapshot received so far and not yet installed; at most the snapshot's
     /// announced total and [`ViewLimits::max_blocks`].
     pub pending_snapshot_blocks: usize,
     /// Bytes of their metadata.
     pub pending_snapshot_bytes: usize,
-    /// Row fetches in flight plus chunks waiting to be asked for again.
+    /// Row fetches in flight plus chunks waiting to be asked for again; at most
+    /// [`ViewLimits::max_inflight_fetches`] plus the chunks on screen.
     pub fetch_records: usize,
 }

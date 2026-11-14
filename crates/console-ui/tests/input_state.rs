@@ -1154,27 +1154,148 @@ fn losing_the_focus_releases_every_claimed_button() {
     assert_eq!(m.up(RIGHT, cell(4, 3), true), left_alone());
 }
 
-/// A move event that names no button proves that a claimed left, middle, or right button is
-/// up: its release was lost (released outside the window). It is reported then. Side buttons
-/// are not named in move events on X11, so their claim waits for the real release.
-#[test]
-fn a_release_that_never_arrived_is_reported_with_the_next_move() {
-    let mut m = Mouse::new(MouseMode::AnyEvent, true);
-    assert_eq!(m.down(LEFT, cell(2, 3)), sent("\x1b[<0;3;4M"));
-    m.down.clear(); // the button went up where this window could not see it
-    assert_eq!(m.moved(cell(6, 3), true), sent("\x1b[<0;7;4m\x1b[<35;7;4M"));
-    assert_eq!(m.moved(cell(7, 3), true), sent("\x1b[<35;8;4M"), "plain motion afterwards");
-    // Outside the grid the release is still reported, at the nearest cell.
-    assert_eq!(m.down(RIGHT, cell(0, 0)), sent("\x1b[<2;1;1M"));
-    m.down.clear();
-    assert_eq!(m.moved(at(20., 10.), false), sent("\x1b[<2;1;1m"));
-    assert_eq!(m.moved(at(21., 10.), false), left_alone());
+/// A mouse on `host` with SGR coordinates.
+fn mouse_on(host: HostOs, mode: MouseMode) -> Mouse {
+    let mut state = InputState::new(host, InputOptions::default());
+    state.set_modes(mouse_modes(mode, true));
+    Mouse { state, down: Vec::new() }
+}
 
-    // A side button: a move without a named button says nothing about it.
+impl Mouse {
+    /// A move event that names no button, whatever is held: what Wayland sends once any
+    /// button went up, what Windows sends over the non-client area without capture, and what
+    /// every backend sends when no button is down.
+    fn moved_naming_no_button(&mut self, p: Point<Pixels>, hovered: bool) -> Outcome {
+        let mut out = Vec::new();
+        let disposition = self.state.mouse_move(None, &pointer(p, NO_MODS, hovered), &mut out);
+        (disposition, String::from_utf8_lossy(&out).into_owned())
+    }
+}
+
+/// With one button in play every backend's moves are truthful: a move that names no button
+/// proves that the claimed button is up, and its lost release is reported then.
+#[test]
+fn a_lost_release_of_the_only_button_is_reported_with_the_next_move_on_every_host() {
+    for host in HOSTS {
+        let mut m = mouse_on(host, MouseMode::AnyEvent);
+        assert_eq!(m.down(LEFT, cell(2, 3)), sent("\x1b[<0;3;4M"), "{host:?}");
+        // The button went up where this window could not see it.
+        assert_eq!(
+            m.moved_naming_no_button(cell(6, 3), true),
+            sent("\x1b[<0;7;4m\x1b[<35;7;4M"),
+            "{host:?}"
+        );
+        assert_eq!(m.moved_naming_no_button(cell(7, 3), true), sent("\x1b[<35;8;4M"), "{host:?}");
+        // Outside the grid the release is still reported, at the nearest cell.
+        assert_eq!(m.down(RIGHT, cell(0, 0)), sent("\x1b[<2;1;1M"), "{host:?}");
+        assert_eq!(m.moved_naming_no_button(at(20., 10.), false), sent("\x1b[<2;1;1m"), "{host:?}");
+        assert_eq!(m.moved_naming_no_button(at(21., 10.), false), left_alone(), "{host:?}");
+        // A real drag is never cut short: the move names the button.
+        m.down.clear();
+        assert_eq!(m.down(LEFT, cell(2, 3)), sent("\x1b[<0;3;4M"), "{host:?}");
+        assert_eq!(m.moved(cell(3, 3), true), sent("\x1b[<32;4;4M"), "{host:?}");
+        assert_eq!(m.up(LEFT, cell(3, 3), true), sent("\x1b[<0;4;4m"), "{host:?}");
+    }
+}
+
+/// Round-2 finding 1. After one of two held buttons went up, Wayland's single pressed-button
+/// slot is empty and Windows has dropped the capture, so their moves can name no button while
+/// the other button is still down. Such a move must not release it: the real release would
+/// then reach the owner unpaired.
+#[test]
+fn with_two_buttons_in_play_a_move_naming_no_button_releases_nothing_on_windows_and_linux() {
+    for host in [HostOs::Windows, HostOs::Linux] {
+        let mut m = mouse_on(host, MouseMode::ButtonEvent);
+        assert_eq!(m.down(LEFT, cell(2, 3)), sent("\x1b[<0;3;4M"), "{host:?}");
+        assert_eq!(m.down(RIGHT, cell(2, 3)), sent("\x1b[<2;3;4M"), "{host:?}");
+        assert_eq!(m.up(LEFT, cell(2, 3), true), sent("\x1b[<0;3;4m"), "{host:?}");
+        // Right is still held; the backend names nothing. It stays the application's drag.
+        assert_eq!(m.moved_naming_no_button(cell(4, 3), true), sent("\x1b[<34;5;4M"), "{host:?}");
+        assert_eq!(
+            m.moved_naming_no_button(at(20., 10.), false),
+            sent("\x1b[<34;1;1M"),
+            "{host:?}"
+        );
+        assert_eq!(m.up(RIGHT, at(20., 10.), false), sent("\x1b[<2;1;1m"), "{host:?}: paired");
+        // With no claim left the backend is believed again.
+        m.down.clear();
+        assert_eq!(m.down(LEFT, cell(2, 3)), sent("\x1b[<0;3;4M"), "{host:?}");
+        assert_eq!(m.moved_naming_no_button(cell(5, 3), true), sent("\x1b[<0;6;4m"), "{host:?}");
+
+        // The second button can be the owner's (Shift held): its release empties Wayland's
+        // slot just the same.
+        let mut m = mouse_on(host, MouseMode::ButtonEvent);
+        assert_eq!(m.down(LEFT, cell(2, 3)), sent("\x1b[<0;3;4M"), "{host:?}");
+        assert_eq!(m.press(RIGHT, pointer(cell(2, 3), SHIFT, true)), left_alone(), "{host:?}");
+        assert_eq!(m.release(RIGHT, pointer(cell(2, 3), SHIFT, true)), left_alone(), "{host:?}");
+        assert_eq!(m.moved_naming_no_button(cell(4, 3), true), sent("\x1b[<32;5;4M"), "{host:?}");
+        assert_eq!(m.up(LEFT, cell(4, 3), true), sent("\x1b[<0;5;4m"), "{host:?}: paired");
+    }
+}
+
+/// macOS sends `mouseMoved` only with no button down, also after several were held: there a
+/// move that names no button is always believed.
+#[test]
+fn with_two_buttons_in_play_macos_moves_are_still_believed() {
+    let mut m = mouse_on(HostOs::MacOs, MouseMode::ButtonEvent);
+    assert_eq!(m.down(LEFT, cell(2, 3)), sent("\x1b[<0;3;4M"));
+    assert_eq!(m.down(RIGHT, cell(2, 3)), sent("\x1b[<2;3;4M"));
+    assert_eq!(m.up(LEFT, cell(2, 3), true), sent("\x1b[<0;3;4m"));
+    // While Right is held macOS sends drags that name it.
+    assert_eq!(m.moved(cell(3, 3), true), sent("\x1b[<34;4;4M"));
+    // A plain move: Right went up unseen.
+    assert_eq!(m.moved_naming_no_button(cell(4, 3), true), sent("\x1b[<2;5;4m"));
+    assert_eq!(m.up(RIGHT, cell(4, 3), true), left_alone(), "already released");
+}
+
+/// Side buttons. Windows and macOS name them in move events, so a lost release is found like
+/// any other. X11 does not, and on Linux the claim of a side button would otherwise make
+/// every later move the application's drag until the focus is lost.
+#[test]
+fn a_lost_release_of_a_side_button_is_bounded_on_every_host() {
+    for host in [HostOs::Windows, HostOs::MacOs] {
+        let mut m = mouse_on(host, MouseMode::AnyEvent);
+        assert_eq!(m.down(BACK, cell(2, 3)), sent("\x1b[<128;3;4M"), "{host:?}");
+        assert_eq!(
+            m.moved_naming_no_button(cell(3, 3), true),
+            sent("\x1b[<128;4;4m\x1b[<35;4;4M"),
+            "{host:?}"
+        );
+    }
+
+    // Linux: a move without a named button says nothing about a side button.
+    let mut m = mouse_on(HostOs::Linux, MouseMode::AnyEvent);
+    assert_eq!(m.down(BACK, cell(2, 3)), sent("\x1b[<128;3;4M"));
+    assert_eq!(m.moved_naming_no_button(cell(3, 3), true), sent("\x1b[<160;4;4M"), "its drag");
+    assert_eq!(m.up(BACK, cell(3, 3), true), sent("\x1b[<128;4;4m"), "the real release");
+
+    // Its release is lost. The next whole click of another button ends the claim.
+    let mut m = mouse_on(HostOs::Linux, MouseMode::AnyEvent);
     assert_eq!(m.down(BACK, cell(2, 3)), sent("\x1b[<128;3;4M"));
     m.down.clear();
-    assert_eq!(m.moved(cell(3, 3), true), sent("\x1b[<160;4;4M"), "still its drag");
-    assert_eq!(m.up(BACK, cell(3, 3), true), sent("\x1b[<128;4;4m"));
+    assert_eq!(m.moved_naming_no_button(cell(3, 3), true), sent("\x1b[<160;4;4M"));
+    assert_eq!(m.down(LEFT, cell(3, 3)), sent("\x1b[<0;4;4M"));
+    assert_eq!(m.up(LEFT, cell(3, 3), true), sent("\x1b[<0;4;4m\x1b[<128;4;4m"));
+    assert_eq!(m.moved_naming_no_button(cell(5, 3), true), sent("\x1b[<35;6;4M"), "plain motion");
+    assert_eq!(m.up(BACK, cell(5, 3), true), left_alone(), "nothing is claimed");
+
+    // The click can be the owner's: the side button is released to the application, and the
+    // click stays the owner's.
+    let mut m = mouse_on(HostOs::Linux, MouseMode::AnyEvent);
+    assert_eq!(m.down(BACK, cell(2, 3)), sent("\x1b[<128;3;4M"));
+    assert_eq!(m.press(LEFT, pointer(cell(3, 3), SHIFT, true)), left_alone());
+    assert_eq!(
+        m.release(LEFT, pointer(cell(3, 3), SHIFT, true)),
+        (UNHANDLED, "\x1b[<132;4;4m".to_owned())
+    );
+
+    // A button that was already down when the side button was pressed is no such click.
+    let mut m = mouse_on(HostOs::Linux, MouseMode::ButtonEvent);
+    assert_eq!(m.down(LEFT, cell(2, 3)), sent("\x1b[<0;3;4M"));
+    assert_eq!(m.down(BACK, cell(2, 3)), sent("\x1b[<128;3;4M"));
+    assert_eq!(m.up(LEFT, cell(2, 3), true), sent("\x1b[<0;3;4m"), "only the left button");
+    assert_eq!(m.moved_naming_no_button(cell(4, 3), true), sent("\x1b[<160;5;4M"), "still held");
+    assert_eq!(m.up(BACK, cell(4, 3), true), sent("\x1b[<128;5;4m"));
 }
 
 #[test]
@@ -1512,7 +1633,8 @@ proptest! {
         actions in prop::collection::vec(any_action(), 0..60),
     ) {
         let mut state = InputState::new(host, options);
-        // The buttons whose press the application was given, as the test follows them.
+        // The buttons whose press the application was given and whose release it has not
+        // seen yet. (A lost release found by a move is not followed: a superset is enough.)
         let mut claimed = std::collections::BTreeSet::new();
         for action in actions {
             let mut out = Vec::new();
@@ -1589,19 +1711,21 @@ proptest! {
                 }
                 Action::MouseUp(b, (x, y), modifiers, hovered) => {
                     let d = state.mouse_up(button(b), &pointer(at(x, y), modifiers, hovered), &mut out);
-                    // A release is the application's exactly when the press was.
-                    prop_assert_eq!(d == Disposition::Handled, claimed.remove(&b));
-                    prop_assert!(d == Disposition::Handled || out.is_empty());
+                    // A release is the application's only if the press was.
+                    let pressed_for_the_application = claimed.remove(&b);
+                    prop_assert!(d == Disposition::Unhandled || pressed_for_the_application);
+                    // The owner's release sends nothing, except that on Linux it can end the
+                    // claim of a side button whose own release was lost.
+                    prop_assert!(
+                        d == Disposition::Handled || out.is_empty() || host == HostOs::Linux
+                    );
                 }
                 Action::MouseMove(pressed, (x, y), modifiers, hovered) => {
                     let pointer = pointer(at(x, y), modifiers, hovered);
                     let pressed = pressed.map(button);
                     let d = state.mouse_move(pressed, &pointer, &mut out);
                     prop_assert!(d == Disposition::Handled || out.is_empty());
-                    if pressed.is_none() {
-                        // Left, middle, and right cannot be down any more.
-                        claimed.retain(|b| *b > 2);
-                    } else if claimed.is_empty() {
+                    if pressed.is_some() && claimed.is_empty() {
                         prop_assert!(out.is_empty(), "the owner's drag was reported");
                         prop_assert_eq!(d, Disposition::Unhandled);
                     }

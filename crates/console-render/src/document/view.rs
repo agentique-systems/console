@@ -2,16 +2,17 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::time::Duration;
 
 use console_domain::{BlockId, DocumentId, ScrollAnchor};
 use console_protocol::pb;
 
-use super::blocks::{BlockState, BlockTable};
+use super::blocks::{self, BlockState, BlockTable};
 use super::rows::{MAX_CHUNK_ROWS, RowCache};
 use super::types::{
-    AltScreenView, BlockView, CursorData, DeltaOutcome, FETCH_RETRY_BASE_FRAMES,
-    FETCH_RETRY_MAX_FRAMES, FramePlan, MemoryReport, Request, RowData, SyncState, ViewError,
-    ViewLimits, ViewStats, VisibleRows,
+    AltScreenView, BlockView, CursorData, DeltaOutcome, FETCH_RETRY_BASE, FETCH_RETRY_MAX,
+    FramePlan, MemoryReport, Request, RowData, SyncState, ViewError, ViewLimits, ViewStats,
+    VisibleRows,
 };
 use super::wire::{self, AltPatch};
 use crate::collapse::collapsed_rows;
@@ -26,10 +27,6 @@ const MAX_STRIKES: u8 = 2;
 /// keeps sending unreadable messages costs at most one snapshot per this many deltas.
 const REFUSAL_WINDOW_DELTAS: u32 = 64;
 
-/// Most chunks remembered as "asked for in vain". When the table is full it is emptied: the
-/// chunks may then be asked for once more before they are remembered again.
-const MAX_DAMPED: usize = 4096;
-
 /// Where the subscription stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Link {
@@ -39,7 +36,7 @@ enum Link {
     Awaiting,
     /// Subscribed: deltas arrive, rows can be fetched.
     Live,
-    /// Refused twice in a row. Nothing is requested until
+    /// Refused twice. Nothing is requested, and no subscribe response is taken, until
     /// [`DocumentView::connection_reset`].
     Failed(ViewError),
 }
@@ -64,6 +61,8 @@ struct PendingSnapshot {
     seen: HashSet<BlockId>,
     /// Bytes of `blocks`.
     bytes: usize,
+    /// The part of `bytes` that is strings and command metadata.
+    strings: usize,
 }
 
 /// One chunk of one block's rows: the block and the chunk's index.
@@ -79,15 +78,18 @@ struct Inflight {
     row_count: u64,
 }
 
-/// A chunk whose fetch brought no row. It is not asked for again before frame `not_before`
+/// A chunk on screen whose fetch brought no row. It is not asked for again before `due`
 /// while the block still has this revision and row count.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Damped {
     revision: u64,
     row_count: u64,
     /// Fruitless fetches in a row.
     failures: u32,
-    not_before: u64,
+    /// The time from which the chunk may be asked for again.
+    due: Duration,
+    /// The rows of the chunk the viewport wants.
+    wanted: Range<u64>,
 }
 
 /// A validated op of a delta.
@@ -190,7 +192,8 @@ fn estimate(limits: &ViewLimits, state: &BlockState) -> BlockEstimate {
     BlockEstimate {
         line_count: state.view.line_count,
         wrapped_rows_hint: Some(Shown::of(limits, state).display_rows()),
-        chrome: 0,
+        // What the UI's layout added to the rows the last time it measured this block.
+        chrome: state.chrome,
     }
 }
 
@@ -241,11 +244,15 @@ pub struct DocumentView {
     strikes: u8,
     /// Deltas applied since the last refusal.
     applied_since_refusal: u32,
+    /// Replays ignored since the view began to ask for a snapshot.
+    ignored_replays: u64,
     pending: Option<PendingSnapshot>,
     window: Window,
     /// `window` or `cols` changed since they were last sent.
     window_dirty: bool,
     alt_screen: Option<AltScreenView>,
+    /// The block that holds the cursor. At most one does: the newest claim wins.
+    cursor_block: Option<BlockId>,
     /// A `scroll_block_to_top` not yet turned into a scroll position.
     scroll_top: Option<BlockId>,
     /// A scroll position to restore once its block is known.
@@ -283,7 +290,7 @@ impl DocumentView {
             limits,
             index: HeightIndex::new(row_height, key),
             viewport: Viewport::new(0),
-            blocks: BlockTable::default(),
+            blocks: BlockTable::new(limits.block_string_bytes),
             cache: RowCache::new(limits.fetch_chunk_rows, limits.row_cache_bytes),
             inflight: HashMap::new(),
             damped: HashMap::new(),
@@ -292,10 +299,12 @@ impl DocumentView {
             force_snapshot: false,
             strikes: 0,
             applied_since_refusal: 0,
+            ignored_replays: 0,
             pending: None,
             window: Window::Tail(tail_blocks(0, limits.margin_blocks)),
             window_dirty: false,
             alt_screen: None,
+            cursor_block: None,
             scroll_top: None,
             restore: None,
             list_complete: false,
@@ -332,14 +341,17 @@ impl DocumentView {
         self.last_seq
     }
 
-    /// Where the subscription stands: in step, catching up, or given up. After an `Err` from
-    /// [`apply_delta`](Self::apply_delta) or [`apply_subscribe`](Self::apply_subscribe) this
-    /// tells a first refusal (`Subscribing`: the view asks for a snapshot) from the final
-    /// one (`Failed`).
+    /// Where the subscription stands: in step, catching up, waiting for a snapshot it asked
+    /// for, or given up. After an `Err` from [`apply_delta`](Self::apply_delta) or
+    /// [`apply_subscribe`](Self::apply_subscribe) this tells a first refusal
+    /// (`AwaitingSnapshot`) from the final one (`Failed`).
     #[must_use]
     pub fn sync_state(&self) -> SyncState {
         match &self.link {
             Link::Live => SyncState::Live,
+            Link::NeedSubscribe | Link::Awaiting if self.force_snapshot => {
+                SyncState::AwaitingSnapshot { ignored_replays: self.ignored_replays }
+            }
             Link::NeedSubscribe | Link::Awaiting => SyncState::Subscribing,
             Link::Failed(reason) => SyncState::Failed { reason: reason.clone() },
         }
@@ -394,10 +406,18 @@ impl DocumentView {
         self.cache.get(block, row)
     }
 
-    /// The cursor of a block, when it holds one.
+    /// The cursor of a block, when it holds one. At most one block does: when the daemon
+    /// reports the cursor on a block, the view takes it off every other block (the newest
+    /// claim wins), so a missed or late "cursor left" never shows two cursors.
     #[must_use]
     pub fn cursor(&self, block: BlockId) -> Option<CursorData> {
         self.blocks.get(block)?.view.cursor
+    }
+
+    /// The block that holds the cursor, if any.
+    #[must_use]
+    pub fn cursor_block(&self) -> Option<BlockId> {
+        self.cursor_block
     }
 
     /// The rows hidden by auto-collapse (spec §4.6), when the block is shown collapsed.
@@ -435,6 +455,7 @@ impl DocumentView {
         MemoryReport {
             blocks: self.blocks.len(),
             block_metadata_bytes: self.blocks.bytes(),
+            block_string_bytes: self.blocks.string_bytes(),
             row_cache_bytes: self.cache.bytes(),
             row_cache_pinned_bytes: self.cache.pinned_bytes(),
             alt_screen_bytes: self.alt_screen.as_ref().map_or(0, AltScreenView::bytes),
@@ -493,6 +514,7 @@ impl DocumentView {
         self.damped.clear();
         self.pending = None;
         self.strikes = 0;
+        self.ignored_replays = 0;
         self.link = Link::NeedSubscribe;
     }
 
@@ -501,8 +523,10 @@ impl DocumentView {
     /// - A **replay** (`snapshot == false`) changes nothing: the deltas after `resume_seq`
     ///   follow. It is refused when it resumes after [`last_seq`](Self::last_seq). While the
     ///   view is asking for a snapshot (after a refused message) a replay is ignored and
-    ///   counted: it answers an older request, and the deltas it announces include the one
-    ///   that was refused.
+    ///   counted in [`SyncState::AwaitingSnapshot`]: it answers an older request, and the
+    ///   deltas it announces include the one that was refused. If the daemon never sends the
+    ///   snapshot the view stays in that state: the transport owns the timeout and calls
+    ///   [`connection_reset`](Self::connection_reset).
     /// - A **snapshot** replaces the block list and the alt screen, and `last_seq` becomes
     ///   `resume_seq`. Its pages must arrive in order (`page` 0, 1, 2, …), agree on
     ///   `resume_seq` and `total_blocks`, and add up to exactly `total_blocks` distinct
@@ -513,7 +537,9 @@ impl DocumentView {
     ///
     /// On an error nothing is applied and collected pages are dropped. The first refusal
     /// makes the view ask for a snapshot on the next frame; a second one before 64 further
-    /// deltas were applied makes it give up ([`SyncState::Failed`]).
+    /// deltas were applied makes it give up ([`SyncState::Failed`]). A view that has given
+    /// up ignores every subscribe response, complete snapshots included, until
+    /// [`connection_reset`](Self::connection_reset).
     pub fn apply_subscribe(
         &mut self,
         response: &pb::DocumentSubscribeResponse,
@@ -525,9 +551,14 @@ impl DocumentView {
     }
 
     fn try_subscribe(&mut self, response: &pb::DocumentSubscribeResponse) -> Result<(), ViewError> {
+        if matches!(self.link, Link::Failed(_)) {
+            self.stats.ignored_while_failed += 1;
+            return Ok(());
+        }
         if !response.snapshot {
             if self.force_snapshot {
                 self.stats.ignored_replays += 1;
+                self.ignored_replays += 1;
                 return Ok(());
             }
             if response.resume_seq > self.last_seq {
@@ -554,6 +585,7 @@ impl DocumentView {
                 blocks: Vec::new(),
                 seen: HashSet::new(),
                 bytes: 0,
+                strings: 0,
             }
         } else {
             match self.pending.take() {
@@ -573,11 +605,15 @@ impl DocumentView {
         }
         pending.blocks.reserve(response.blocks.len());
         for info in &response.blocks {
-            let view = wire::block_view(info)?;
+            let mut view = wire::block_view(info)?;
             if !pending.seen.insert(view.id) {
                 return Err(ViewError::DuplicateBlock(view.id));
             }
-            pending.bytes += size_of::<BlockView>() + view.heap_bytes();
+            // The same strings budget as the block table's: what is cut here is what the
+            // table would cut when the snapshot is installed.
+            let strings = blocks::fit(&mut view, pending.strings, self.limits.block_string_bytes);
+            pending.strings += strings;
+            pending.bytes += size_of::<BlockView>() + strings;
             pending.blocks.push(view);
         }
         if response.more {
@@ -624,6 +660,7 @@ impl DocumentView {
         let old_index = std::mem::replace(&mut self.index, fresh);
         let old_blocks = self.blocks.take();
         self.blocks.reserve(snapshot.blocks.len());
+        self.cursor_block = None;
 
         for view in snapshot.blocks {
             let id = view.id;
@@ -633,7 +670,12 @@ impl DocumentView {
                 old.view.revision == view.revision && old.view.row_count == view.row_count
             });
             let was_collapsed = old.map(|old| Shown::of(&self.limits, old).is_collapsed());
-            let state = BlockState { expanded: old.is_some_and(|old| old.expanded), view };
+            let holds_cursor = view.cursor.is_some();
+            let state = BlockState {
+                expanded: old.is_some_and(|old| old.expanded),
+                chrome: old.map_or(0, |old| old.chrome),
+                view,
+            };
             if !unchanged {
                 self.cache.drop_block(id);
             }
@@ -649,6 +691,9 @@ impl DocumentView {
                 self.index.set_measured(id, revision, key, height);
             }
             self.blocks.insert(state);
+            if holds_cursor {
+                self.cursor_claimed(id, true);
+            }
         }
 
         let gone: Vec<BlockId> =
@@ -662,6 +707,7 @@ impl DocumentView {
         }
         self.last_seq = snapshot.resume_seq;
         self.force_snapshot = false;
+        self.ignored_replays = 0;
         self.list_complete = true;
     }
 
@@ -676,8 +722,10 @@ impl DocumentView {
     /// A delta is applied as a whole or not at all. It is refused with an error when it is
     /// malformed (an id of the wrong length, rows outside the stated row count, an opened
     /// block that exists or whose predecessor does not, more blocks than
-    /// [`ViewLimits::max_blocks`], an oversized alt screen, a block field this build cannot
-    /// read). The view then asks for a **snapshot** on the next frame (`force_snapshot`), so
+    /// [`ViewLimits::max_blocks`], an oversized alt screen, a row of more than
+    /// [`MAX_ROW_BYTES`](super::MAX_ROW_BYTES)). A block whose lifecycle or command metadata
+    /// this build cannot read does not make the delta malformed: that block alone is marked
+    /// [`BlockView::unreadable`]. The view then asks for a **snapshot** on the next frame (`force_snapshot`), so
     /// that the same delta is not replayed to it. If another message is refused before the
     /// view has applied 64 further deltas, the view gives up ([`SyncState::Failed`]) until
     /// [`connection_reset`](Self::connection_reset): a peer whose messages it cannot read
@@ -789,7 +837,7 @@ impl DocumentView {
                         revision: rows.revision,
                         first_row: rows.first_row,
                         row_count: rows.row_count,
-                        rows: rows.rows.iter().map(wire::row).collect(),
+                        rows: wire::rows(&rows.rows)?,
                         cursor: rows.cursor.as_ref().map(wire::cursor),
                     }
                 }
@@ -812,10 +860,12 @@ impl DocumentView {
                 let id = view.id;
                 // `plan` checked that `after` exists and that `id` does not.
                 let at = after.and_then(|after| self.index.index_of(after)).map_or(0, |at| at + 1);
-                let state = BlockState { view, expanded: false };
+                let holds_cursor = view.cursor.is_some();
+                let state = BlockState { view, expanded: false, chrome: 0 };
                 let estimate = estimate(&self.limits, &state);
                 if self.index.insert(at, id, state.view.revision, estimate).is_ok() {
                     self.blocks.insert(state);
+                    self.cursor_claimed(id, holds_cursor);
                 } else {
                     self.stats.unknown_block_ops += 1;
                 }
@@ -843,7 +893,9 @@ impl DocumentView {
                 let Some(state) = self.blocks.get(id) else { return };
                 let recollapsed = was_collapsed != Shown::of(&self.limits, state).is_collapsed();
                 let unmeasure = same_revision && (reflowed || recollapsed);
+                let holds_cursor = state.view.cursor.is_some();
                 Self::reindex(&mut self.index, &self.limits, state, unmeasure);
+                self.cursor_claimed(id, holds_cursor);
             }
             Op::Remove(id) => {
                 if self.blocks.remove(id).is_none() {
@@ -854,6 +906,7 @@ impl DocumentView {
                 self.index.remove(id);
                 self.cache.drop_block(id);
                 held.remove(&id);
+                self.cursor_claimed(id, false);
             }
             Op::Rows { block, base_revision, revision, first_row, row_count, rows, cursor } => {
                 let far = self.far(block, row_count);
@@ -881,7 +934,9 @@ impl DocumentView {
                 held.insert(block, revision);
                 let recollapsed = was_collapsed != Shown::of(&self.limits, state).is_collapsed();
                 let unmeasure = same_revision && (resized || recollapsed);
+                let holds_cursor = state.view.cursor.is_some();
                 Self::reindex(&mut self.index, &self.limits, state, unmeasure);
+                self.cursor_claimed(block, holds_cursor);
             }
             Op::AltScreenOff => self.alt_screen = None,
             Op::AltScreen(patch) => self.patch_alt_screen(patch),
@@ -892,6 +947,21 @@ impl DocumentView {
                     self.stats.unknown_block_ops += 1;
                 }
             }
+        }
+    }
+
+    /// Keeps the cursor on one block: `id` holds it now (`holds`), or does not. A block that
+    /// gains the cursor takes it from the block that had it.
+    fn cursor_claimed(&mut self, id: BlockId, holds: bool) {
+        if holds {
+            if let Some(old) = self.cursor_block.filter(|old| *old != id)
+                && let Some(state) = self.blocks.get_mut(old)
+            {
+                state.view.cursor = None;
+            }
+            self.cursor_block = Some(id);
+        } else if self.cursor_block == Some(id) {
+            self.cursor_block = None;
         }
     }
 
@@ -984,15 +1054,20 @@ impl DocumentView {
     /// dropped with it.
     ///
     /// The response is **refused** with an error, and nothing is stored, when it does not
-    /// start at the request's first row, carries more rows than were asked for, or carries
-    /// rows past its own row count. (No rows at all is not an error: the block may have
-    /// fewer rows at this width than the view asked for.)
+    /// start at the request's first row, carries more rows than were asked for, carries rows
+    /// past its own row count, or carries a row of more than
+    /// [`MAX_ROW_BYTES`](super::MAX_ROW_BYTES). (No rows at all is not an error: the block
+    /// may have fewer rows at this width than the view asked for.)
     ///
     /// A response that brings no row (discarded for its revision, refused, or empty) makes
-    /// the view wait before it asks for the chunk again; see
-    /// [`FETCH_RETRY_BASE_FRAMES`](super::FETCH_RETRY_BASE_FRAMES).
+    /// the view wait before it asks for the chunk again: [`FETCH_RETRY_BASE`](super::FETCH_RETRY_BASE)
+    /// from `now`, doubling with every further fruitless fetch up to
+    /// [`FETCH_RETRY_MAX`](super::FETCH_RETRY_MAX). See [`next_wakeup`](Self::next_wakeup).
+    ///
+    /// `now` is the caller's monotonic clock, as for [`frame`](Self::frame).
     pub fn apply_rows(
         &mut self,
+        now: Duration,
         request: &pb::BlockRowsRequest,
         response: &pb::BlockRowsResponse,
     ) -> Result<(), ViewError> {
@@ -1012,7 +1087,7 @@ impl DocumentView {
         }
         if response.revision != state.view.revision {
             self.stats.discarded_fetches += 1;
-            self.damp(key, sent);
+            self.damp(key, sent, now);
             return Ok(());
         }
         let count = response.rows.len();
@@ -1038,11 +1113,14 @@ impl DocumentView {
         } else {
             None
         };
-        if let Some(error) = refusal {
-            self.stats.rejected_messages += 1;
-            self.damp(key, sent);
-            return Err(error);
-        }
+        let rows = match (refusal, wire::rows(&response.rows)) {
+            (Some(error), _) | (None, Err(error)) => {
+                self.stats.rejected_messages += 1;
+                self.damp(key, sent, now);
+                return Err(error);
+            }
+            (None, Ok(rows)) => rows,
+        };
         if response.row_count != state.view.row_count {
             // The same revision laid out for this width: other rows, another height.
             self.cache.drop_block(block);
@@ -1050,10 +1128,9 @@ impl DocumentView {
             Self::reindex(&mut self.index, &self.limits, state, true);
         }
         if count == 0 {
-            self.damp(key, sent);
+            self.damp(key, sent, now);
             return Ok(());
         }
-        let rows = response.rows.iter().map(wire::row).collect();
         self.cache.insert(block, response.first_row, rows, self.frame_no, &|chunk| far.of(chunk));
         self.cache.enforce();
         self.damped.remove(&key);
@@ -1061,12 +1138,42 @@ impl DocumentView {
     }
 
     /// A [`Request::FetchRows`] got no response (an error reply, a timeout): frees its slot.
-    /// The rows are asked for again after a wait, or as soon as the block changes.
-    pub fn fetch_failed(&mut self, request: &pb::BlockRowsRequest) {
+    /// The rows are asked for again after a wait counted from `now`, or as soon as the block
+    /// changes.
+    pub fn fetch_failed(&mut self, now: Duration, request: &pb::BlockRowsRequest) {
         // A malformed request was never one of this view's.
         if let Ok(Some((key, sent))) = self.settle(request) {
-            self.damp(key, sent);
+            self.damp(key, sent, now);
         }
+    }
+
+    /// The time at which the UI should draw a frame although nothing arrived and the user
+    /// did nothing: the earliest moment a chunk that is on screen, still lacks rows, and was
+    /// fetched in vain may be asked for again. `None` when there is no such chunk, or when
+    /// the wait is for something that wakes the UI anyway (a response to a request in
+    /// flight, a subscribe response).
+    ///
+    /// The UI arms **one** timer for this time after every frame (and re-arms it when the
+    /// value changes); when it fires, it draws a frame with the current time, which makes
+    /// the request. A time that is not in the future means "draw a frame now". Chunks that
+    /// left the screen never cause a wake-up: the view forgets them with the next frame.
+    #[must_use]
+    pub fn next_wakeup(&self) -> Option<Duration> {
+        if self.link != Link::Live || self.inflight.len() >= self.limits.max_inflight_fetches {
+            return None;
+        }
+        self.damped
+            .iter()
+            .filter(|(key, damped)| {
+                !self.inflight.contains_key(key)
+                    && self.blocks.get(key.0).is_some_and(|state| {
+                        state.view.revision == damped.revision
+                            && state.view.row_count == damped.row_count
+                    })
+                    && self.cache.has_missing(key.0, damped.wanted.clone())
+            })
+            .map(|(_, damped)| damped.due)
+            .min()
     }
 
     /// Takes `request` out of the in-flight table. `None` when it is not there.
@@ -1092,11 +1199,18 @@ impl DocumentView {
     }
 
     /// Remembers that a fetch of chunk `key` brought no row, so that the chunk is not asked
-    /// for again at once: not before a number of frames that doubles with every fruitless
-    /// fetch in a row, up to `FETCH_RETRY_MAX_FRAMES`. The wait is void as soon as the block
-    /// has another revision or row count than when the fetch was `sent`.
-    fn damp(&mut self, key: ChunkKey, sent: Inflight) {
+    /// for again at once: not before a wait from `now` that doubles with every fruitless
+    /// fetch in a row, from `FETCH_RETRY_BASE` up to `FETCH_RETRY_MAX`. The wait is void as
+    /// soon as the block has another revision or row count than when the fetch was `sent`.
+    ///
+    /// Only chunks the current frame shows are remembered: a chunk that left the screen has
+    /// nothing to wait for, and is asked for afresh if it comes into view again.
+    fn damp(&mut self, key: ChunkKey, sent: Inflight, now: Duration) {
         self.stats.fruitless_fetches += 1;
+        if !self.cache.is_pinned(key.0, key.1) {
+            self.damped.remove(&key);
+            return;
+        }
         let failures = match self.damped.get(&key) {
             Some(d) if d.revision == sent.revision && d.row_count == sent.row_count => {
                 d.failures.saturating_add(1)
@@ -1104,14 +1218,18 @@ impl DocumentView {
             _ => 1,
         };
         // The shift is capped so that the product cannot overflow before it is clamped.
-        let wait = (FETCH_RETRY_BASE_FRAMES << (failures - 1).min(16)).min(FETCH_RETRY_MAX_FRAMES);
-        if self.damped.len() >= MAX_DAMPED {
-            self.damped.clear();
-        }
-        let not_before = self.frame_no.saturating_add(wait);
+        let wait =
+            FETCH_RETRY_BASE.saturating_mul(1 << (failures - 1).min(16)).min(FETCH_RETRY_MAX);
+        let wanted = sent.first_row..sent.first_row.saturating_add(u64::from(sent.max_rows));
         self.damped.insert(
             key,
-            Damped { revision: sent.revision, row_count: sent.row_count, failures, not_before },
+            Damped {
+                revision: sent.revision,
+                row_count: sent.row_count,
+                failures,
+                due: now.saturating_add(wait),
+                wanted,
+            },
         );
     }
 
@@ -1149,8 +1267,28 @@ impl DocumentView {
     /// when `revision` is not the block's current revision (spec §5.6 invalidation key). A
     /// recorded height is dropped again when the block's revision, its row count, the way it
     /// is shown (collapsed or not), the width, or the layout key changes.
+    ///
+    /// The view remembers what the layout added to the block's rows (its **chrome**: header,
+    /// padding; `height − rows × row height`) and includes it in the block's estimates from
+    /// then on. A block that changes with every delta, like the active one, therefore keeps
+    /// the height the UI gives it between the delta and the next layout, and a viewport that
+    /// follows it does not shift back and forth.
     pub fn set_measured(&mut self, block: BlockId, revision: u64, height: u64) -> bool {
-        self.index.set_measured(block, revision, self.index.layout_key(), height)
+        let key = self.index.layout_key();
+        if !self.index.set_measured(block, revision, key, height) {
+            return false;
+        }
+        if let Some(state) = self.blocks.get_mut(block) {
+            let rows = Shown::of(&self.limits, state).display_rows();
+            let chrome = height.saturating_sub(rows.saturating_mul(self.index.row_height()));
+            if state.chrome != chrome {
+                state.chrome = chrome;
+                // The revision stands, so the measurement does; the estimate under it
+                // changes.
+                Self::reindex(&mut self.index, &self.limits, state, false);
+            }
+        }
+        true
     }
 
     /// Expands a block that would be auto-collapsed (spec §4.6), or lets it collapse again.
@@ -1210,13 +1348,17 @@ impl DocumentView {
     /// Costs O(visible blocks and rows + log n): no step walks the block list, and nothing
     /// allocated is proportional to the document (spec §14.3 Spike B).
     ///
+    /// `now` is the caller's monotonic clock: the time since any fixed origin, never going
+    /// back. The view has no clock of its own; it uses `now` only to space out repeated
+    /// fetches (see [`next_wakeup`](Self::next_wakeup)).
+    ///
     /// A frame with nothing new to show asks for nothing: every request is made once, a
     /// chunk in flight is not asked for again, and a chunk whose fetch brought no row is
     /// asked for again only after a wait or when its block changed.
     ///
     /// The plan borrows the view: take what is needed from it (the requests are owned)
     /// before calling the view again.
-    pub fn frame(&mut self, overdraw: u64) -> FramePlan<'_> {
+    pub fn frame(&mut self, now: Duration, overdraw: u64) -> FramePlan<'_> {
         self.frame_no += 1;
         self.apply_restore();
         if let Some(block) = self.scroll_top.take()
@@ -1273,13 +1415,8 @@ impl DocumentView {
                 let (first, end) = (wanted.start / per_chunk, (wanted.end - 1) / per_chunk + 1);
                 chunks = Some(chunks.map_or(first..end, |c| c.start.min(first)..c.end.max(end)));
                 if live {
-                    self.plan_fetches(
-                        block.id,
-                        (revision, row_count),
-                        wanted,
-                        bounds,
-                        &mut requests,
-                    );
+                    let shape = (revision, row_count);
+                    self.plan_fetches(now, block.id, shape, wanted, bounds, &mut requests);
                 }
             }
             if let Some(chunks) = chunks {
@@ -1287,7 +1424,9 @@ impl DocumentView {
             }
             segments.push(Some((rows, tail_rows, hidden)));
         }
-        // What the previous frame showed and this one does not is no longer protected.
+        // What the previous frame showed and this one does not is no longer protected, and
+        // no longer waited for.
+        self.damped.retain(|key, _| self.cache.is_pinned(key.0, key.1));
         self.cache.enforce();
         if self.cache.bytes() > self.limits.row_cache_bytes {
             self.stats.frames_over_budget += 1;
@@ -1409,6 +1548,7 @@ impl DocumentView {
     /// the in-flight limit. A request covers every missing row of its chunk inside `bounds`.
     fn plan_fetches(
         &mut self,
+        now: Duration,
         block: BlockId,
         shape: (u64, u64),
         wanted: &Range<u64>,
@@ -1430,20 +1570,25 @@ impl DocumentView {
             }
             let rows = self.cache.chunk_range(chunk);
             let part = wanted.start.max(rows.start)..wanted.end.min(rows.end);
-            if !self.cache.has_missing(block, part) {
+            if !self.cache.has_missing(block, part.clone()) {
+                // Nothing of this chunk is wanted and missing: nothing to wait for either.
+                self.damped.remove(&key);
                 continue;
             }
-            match self.damped.get(&key) {
+            let outdated = match self.damped.get_mut(&key) {
                 Some(d) if d.revision == revision && d.row_count == row_count => {
-                    if self.frame_no < d.not_before {
+                    d.wanted = part;
+                    if now < d.due {
                         continue;
                     }
+                    false
                 }
                 // The block changed since the fruitless fetch: ask at once.
-                Some(_) => {
-                    self.damped.remove(&key);
-                }
-                None => {}
+                Some(_) => true,
+                None => false,
+            };
+            if outdated {
+                self.damped.remove(&key);
             }
             let Some(span) = self.cache.missing_span(block, chunk, bounds) else { continue };
             // A span lies inside one chunk, which has at most `MAX_CHUNK_ROWS` rows.
@@ -1472,8 +1617,17 @@ impl DocumentView {
         if self.blocks.len() > self.limits.max_blocks {
             return Err(format!("{} blocks", self.blocks.len()));
         }
-        if self.blocks.heap_bytes() != self.blocks.recount() {
+        if self.blocks.string_bytes() != self.blocks.recount() {
             return Err("block metadata byte count is stale".to_owned());
+        }
+        let cursors: Vec<BlockId> = self
+            .blocks
+            .iter()
+            .filter(|state| state.view.cursor.is_some())
+            .map(|state| state.view.id)
+            .collect();
+        if cursors.len() > 1 || cursors.first().copied() != self.cursor_block {
+            return Err(format!("cursor on {cursors:?}, recorded on {:?}", self.cursor_block));
         }
         for state in self.blocks.iter() {
             let id = state.view.id;
@@ -1483,7 +1637,8 @@ impl DocumentView {
             }
             if !info.measured {
                 let rows = Shown::of(&self.limits, state).display_rows();
-                let height = rows.saturating_mul(self.index.row_height());
+                let height =
+                    rows.saturating_mul(self.index.row_height()).saturating_add(state.chrome);
                 if info.height != height {
                     return Err(format!("block {id}: estimate {} != {height}", info.height));
                 }
@@ -1495,8 +1650,10 @@ impl DocumentView {
         if self.inflight.len() > self.limits.max_inflight_fetches {
             return Err(format!("{} fetches in flight", self.inflight.len()));
         }
-        if self.damped.len() > MAX_DAMPED {
-            return Err(format!("{} chunks remembered as fruitless", self.damped.len()));
+        if let Some((block, chunk)) =
+            self.damped.keys().find(|key| !self.cache.is_pinned(key.0, key.1))
+        {
+            return Err(format!("chunk {chunk} of {block} is waited for but not on screen"));
         }
         if let Some(alt) = &self.alt_screen
             && alt.grid.len() != alt.rows as usize
