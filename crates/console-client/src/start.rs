@@ -299,6 +299,26 @@ mod tests {
         assert!(begun.elapsed() < Duration::from_secs(5), "it must not wait for a daemon");
     }
 
+    /// A daemon program that cannot be started is reported at once, not after the connect
+    /// timeout. (Starting a real daemon is tested with the `consoled` binary, in its package.)
+    #[test]
+    fn a_daemon_program_that_cannot_be_started_is_a_spawn_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("no-such-daemon-program");
+        for program in [std::path::PathBuf::from("relative-consoled"), missing] {
+            let mut options = options(&unique_channel("nospawn"));
+            options.autostart = Autostart::IfAbsent {
+                daemon_program: program.clone(),
+                data_dir: Some(dir.path().to_path_buf()),
+                daemon_args: Vec::new(),
+            };
+            let begun = Instant::now();
+            let result = Client::connect(&options);
+            assert!(matches!(result, Err(ClientError::Spawn(_))), "{program:?}: {result:?}");
+            assert!(begun.elapsed() < options.connect_timeout, "{program:?}");
+        }
+    }
+
     #[test]
     fn the_handshake_yields_the_daemons_description() {
         let channel = unique_channel("hs");

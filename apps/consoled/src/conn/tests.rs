@@ -411,7 +411,12 @@ async fn a_client_that_never_reads_is_disconnected_and_does_not_delay_others() {
     }
     assert_eq!(elapsed(start), Duration::ZERO, "the fast client never waited for the slow one");
 
-    slow_task.await.unwrap();
+    // The slow client's connection task ends by itself. (Bounded, so that a daemon which
+    // fails to disconnect it fails this test instead of hanging it.)
+    timeout(Duration::from_secs(60), slow_task)
+        .await
+        .expect("the slow client was never disconnected")
+        .unwrap();
     assert_eq!((rig.clients(), rig.resources()), (1, 1));
     // The slow client finds what was written before it was cut off, then the end.
     let mut seen = 0;
