@@ -575,7 +575,7 @@ fn two_clients_typing_at_once_never_interleave_inside_a_line() {
     let mut in_sequence = accepted.clone();
     in_sequence.sort();
     let expected: Vec<String> = in_sequence.into_iter().map(|(_, word)| word).collect();
-    let is_word = |row: &str| row.len() == 6 && row.starts_with('c') && row.as_bytes()[2] == b'w';
+    let is_word = |row: &str| row.len() == 5 && row.starts_with('c') && row.as_bytes()[2] == b'w';
     wait_until("every line to be executed", || {
         all_rows(&session).iter().filter(|row| is_word(row)).count() == 2 * LINES
     });
@@ -607,7 +607,9 @@ fn a_graceful_end_closes_the_shell_and_leaves_no_process() {
     assert_eq!(seen.states()[..2], [SessionState::Running, SessionState::Terminating]);
     assert!(asked.elapsed() < Duration::from_secs(5), "the grace was not needed");
     fx.wait_gone(pid, image);
-    assert_eq!(fx.runtime.stats().threads, 1, "only the worker of the exited session");
+    // Only the worker of the exited session is left (the listers' workers end by themselves).
+    wait_until("the threads of the process listers to end", || fx.runtime.stats().threads == 1);
+    assert_eq!(fx.runtime.stats().sessions, 1);
     fx.finish();
 }
 
@@ -742,7 +744,7 @@ fn a_flood_is_held_back_at_the_budget_and_arrives_complete() {
     std::thread::sleep(Duration::from_millis(500));
     let still = session.stats();
     assert_eq!((still.bytes_read, still.reader_paused), (paused.bytes_read, true));
-    assert!(generated_rows(&session).len() < LINES, "the shell cannot have finished");
+    // (The document cannot be asked now: the worker is the consumer that has stopped.)
 
     stalled.store(false, Ordering::SeqCst);
     let last = generated(LINES);
@@ -757,6 +759,8 @@ fn a_flood_is_held_back_at_the_budget_and_arrives_complete() {
     }
     let stats = session.stats();
     assert_eq!(stats.bytes_read, stats.bytes_parsed, "nothing was dropped");
+    // Most of the output came after the pause: the shell was held back, not finished.
+    assert!(stats.bytes_read > 2 * paused.bytes_read, "{stats:?}");
     assert!(stats.unparsed_peak <= BUDGET + READ_CHUNK, "{stats:?}");
     assert!(stats.reader_pauses >= 1);
     eprintln!(

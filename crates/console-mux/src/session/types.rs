@@ -241,7 +241,7 @@ pub struct SessionInfo {
     pub size: (u16, u16),
     /// The title the program set (spec §8.1). Untrusted text.
     pub title: Option<String>,
-    /// The working directory the shell reported.
+    /// The working directory the shell reported last. It is kept when the session ends.
     pub cwd: Option<SessionCwd>,
     /// The terminal modes input encoding needs (spec §5.7).
     pub modes: Modes,

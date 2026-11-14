@@ -653,10 +653,16 @@ impl Worker {
                 info.title = self.engine.title().map(str::to_owned);
             }
             if cwd {
-                info.cwd = self.engine.cwd().map(|reported| SessionCwd {
+                let reported = self.engine.cwd().map(|reported| SessionCwd {
                     path: reported.value.to_owned(),
                     trust: reported.trust,
                 });
+                // The end of the session ends every shell context, and with it the engine's
+                // answer; the session keeps the last directory it was told (a restart starts
+                // there).
+                if reported.is_some() || !self.stream_ended {
+                    info.cwd = reported;
+                }
             }
             if modes {
                 info.modes = self.engine.modes();
