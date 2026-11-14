@@ -455,6 +455,7 @@ mod private {
     //! under test: SDDL text from the system, the user's SID from `whoami`.
 
     use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::process::CommandExt;
     use std::path::Path;
     use std::process::Command;
 
@@ -468,9 +469,16 @@ mod private {
     };
     use windows::core::{PCWSTR, PWSTR};
 
+    /// Console tools run without a window: the machine is in use (COMMON.md).
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
     /// The current user's SID, as `whoami` prints it.
     fn user_sid() -> String {
-        let output = Command::new("whoami").args(["/user", "/fo", "csv", "/nh"]).output().unwrap();
+        let output = Command::new("whoami")
+            .args(["/user", "/fo", "csv", "/nh"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .unwrap();
         assert!(output.status.success());
         let text = String::from_utf8_lossy(&output.stdout);
         let sid = text.trim().rsplit(',').next().unwrap().trim_matches('"').to_owned();
@@ -557,6 +565,7 @@ mod private {
         let status = Command::new("icacls")
             .arg(dir)
             .args(["/grant", "*S-1-1-0:(OI)(CI)RX"])
+            .creation_flags(CREATE_NO_WINDOW)
             .stdout(std::process::Stdio::null())
             .status()
             .unwrap();
