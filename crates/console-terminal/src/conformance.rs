@@ -1640,6 +1640,11 @@ const GHOSTTY_GAPS: &[KnownGap] = &[
     ),
     ("no_reply_to_decrqss", "DECRQSS is answered (the SGR state the program set is reported back)"),
     (
+        "no_reply_to_color_query_after_set",
+        "a colour set with OSC 4 is reported back by an OSC 4 query",
+    ),
+    ("no_reply_to_xtgettcap", "XTGETTCAP is answered for Co, RGB, and key capabilities"),
+    (
         "mouse_modes",
         "modes 1000/1002/1003 are independent bits: resetting 1003 leaves 1002 on (xterm: off)",
     ),
