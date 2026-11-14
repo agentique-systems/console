@@ -143,39 +143,80 @@ fn second_acquire_in_the_same_process_is_refused_until_drop() {
     assert!(InstanceLock::acquire(&channel, &dirs).unwrap().is_some());
 }
 
-/// Spec §6.7: on Windows the lock is the named mutex `Local\console-<channel>`.
+/// Whether a mutex with this name exists.
 #[cfg(windows)]
-#[test]
-fn windows_lock_is_the_named_mutex_from_the_spec() {
+fn mutex_exists(name: &str) -> bool {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
     use windows::core::HSTRING;
 
+    // SAFETY: the name is a NUL-terminated string that outlives the call.
+    match unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, &HSTRING::from(name)) } {
+        Ok(handle) => {
+            // SAFETY: the handle was just opened and is closed exactly once.
+            unsafe { CloseHandle(handle) }.unwrap();
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Spec §6.7 with the lead's amendment: on Windows the lock is a named mutex in the session
+/// namespace, `Local\console-<channel>-<user SID hash>`, with the same hash as the channel's
+/// pipe name.
+#[cfg(windows)]
+#[test]
+fn windows_lock_is_a_named_mutex_with_the_pipe_names_user_hash() {
     let root = tempfile::tempdir().unwrap();
     let channel = proc::unique_channel();
     let dirs = Dirs::under_root(root.path(), &channel);
-    let name = format!(r"Local\console-{channel}");
-    let exists = || {
-        // SAFETY: the name is a NUL-terminated string that outlives the call.
-        match unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, &HSTRING::from(&name)) } {
-            Ok(handle) => {
-                // SAFETY: the handle was just opened and is closed exactly once.
-                unsafe { CloseHandle(handle) }.unwrap();
-                true
-            }
-            Err(_) => false,
-        }
-    };
 
-    assert!(!exists());
+    let pipe = console_platform::ipc::endpoint_name(&channel).unwrap();
+    let object = pipe.strip_prefix(r"\\.\pipe\").expect("a pipe name");
+    let hash = object.strip_prefix(&format!("console-{channel}-")).expect("channel in the name");
+    assert_eq!(hash.len(), 16, "{pipe}");
+    assert!(hash.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()), "{pipe}");
+    let name = format!(r"Local\console-{channel}-{hash}");
+
+    assert!(!mutex_exists(&name));
     let lock = InstanceLock::acquire(&channel, &dirs).unwrap().expect("acquire");
     assert_eq!(lock.name(), name);
-    assert!(exists());
+    assert!(mutex_exists(&name));
+    // The spec's literal name, without the user, is not used.
+    assert!(!mutex_exists(&format!(r"Local\console-{channel}")));
     drop(lock);
-    assert!(!exists());
+    assert!(!mutex_exists(&name));
     // No lock file and no runtime directory on Windows: named objects only (spec §10.1).
     assert_eq!(dirs.runtime, None);
-    assert!(!root.path().join(format!("console-{channel}")).exists());
+    assert!(!root.path().join("run").exists());
+}
+
+/// The build wrapper (`scripts/cargo-slot.ps1`) holds `Local\console-dev-slot-<n>`. With the
+/// user hash in the name, the channel `dev-slot-1` no longer collides with it.
+#[cfg(windows)]
+#[test]
+fn channel_dev_slot_does_not_collide_with_the_build_wrappers_mutex() {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+
+    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::core::w;
+
+    // Make sure the wrapper's name exists, whether or not a wrapper is running. Holding a
+    // handle does not take ownership of the mutex, so a running wrapper is not disturbed.
+    // SAFETY: a static NUL-terminated name and default security attributes.
+    let wrapper = unsafe { CreateMutexW(None, false, w!(r"Local\console-dev-slot-1")) }.unwrap();
+    // SAFETY: on success the handle is open and owned by this test.
+    let _wrapper = unsafe { OwnedHandle::from_raw_handle(wrapper.0) };
+    assert!(mutex_exists(r"Local\console-dev-slot-1"));
+
+    let root = tempfile::tempdir().unwrap();
+    let channel = Channel::new("dev-slot-1").unwrap();
+    let dirs = Dirs::under_root(root.path(), &channel);
+    let lock = InstanceLock::acquire(&channel, &dirs).unwrap();
+    let lock = lock.expect("the wrapper's mutex must not count as a running daemon");
+    assert!(lock.name().starts_with(r"Local\console-dev-slot-1-"), "{}", lock.name());
+    // And it still excludes a second daemon on that channel.
+    assert!(InstanceLock::acquire(&channel, &dirs).unwrap().is_none());
 }
 
 /// Spec §6.7 and §10.1: on Linux and macOS the lock is a file in the private runtime directory.
@@ -201,6 +242,27 @@ fn unix_lock_is_a_private_file_in_the_runtime_directory() {
     drop(lock);
     assert!(path.exists());
     assert!(InstanceLock::acquire(&channel, &dirs).unwrap().is_some());
+}
+
+/// ADR-019: a runtime directory that is not private is refused, not repaired.
+#[cfg(unix)]
+#[test]
+fn unix_lock_refuses_a_runtime_directory_that_is_not_private() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use console_platform::instance::InstanceError;
+
+    let root = tempfile::tempdir().unwrap();
+    let channel = proc::unique_channel();
+    let dirs = Dirs::under_root(root.path(), &channel);
+    let runtime = dirs.runtime.clone().expect("runtime directory");
+    std::fs::create_dir(&runtime).unwrap();
+    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let error = InstanceLock::acquire(&channel, &dirs).unwrap_err();
+    assert!(matches!(error, InstanceError::RuntimeDir(_)), "{error:?}");
+    assert_eq!(std::fs::metadata(&runtime).unwrap().permissions().mode() & 0o777, 0o755);
+    assert!(!runtime.join(format!("{channel}.lock")).exists());
 }
 
 /// Without a runtime directory there is nowhere to put the lock file.

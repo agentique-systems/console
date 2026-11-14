@@ -8,19 +8,40 @@
 //! [`super::broker_helper_main`]), and the helper, which is outside the job, starts the real
 //! process with [`super::win::start`], exactly as the launcher would have.
 //!
-//! Launcher and helper talk through a named shared-memory block in the session namespace,
-//! readable only by the user:
+//! Launcher and helper talk through a named shared-memory block in the session namespace:
 //!
 //! 1. the launcher writes the [`Plan`] into the block and asks WMI to start
-//!    `<helper> <args> console-detach-helper:<token>`;
-//! 2. the helper opens the block named by the token, *claims* it, starts the process, and
-//!    writes the process ID or the error back;
-//! 3. the launcher waits for the result. If it gives up, it *cancels* the block first, so a
-//!    slow helper can never start a second copy after the launcher has fallen back.
+//!    `<helper> <args> console-detach-helper:<pid>-<nonce>-<SHA-256 of the plan>`;
+//! 2. the helper opens the block named by the token, checks that the block belongs to its own
+//!    user and that the plan has the digest in the token, *claims* the block, and creates the
+//!    process suspended;
+//! 3. the helper *commits*: only if the launcher has not cancelled in the meantime does it let
+//!    the process run, and it then reports the process ID;
+//! 4. the launcher waits for the result. When it gives up, it cancels first.
 //!
-//! Nothing is written to disk, and the environment never leaves the user's own memory.
+//! Trust: the block is owned by and readable only by the user, and carries a mandatory label at
+//! the launcher's integrity level with no-write-up and no-read-up, so a process of the same
+//! user at a lower integrity level can neither read the environment in it nor change the plan.
+//! The digest travels on the helper's command line, which comes from the launcher through WMI,
+//! not through the block. Nothing is written to disk.
+//!
+//! Exactly-once: the state word moves forward only, by compare-and-swap:
+//!
+//! ```text
+//! PENDING --helper--> CLAIMED --helper--> COMMITTED --helper--> DONE
+//!    |                   |                    |
+//!    +--launcher--> CANCELLED <--launcher-----+ (not from COMMITTED)
+//! ```
+//!
+//! The launcher can cancel until the helper commits, and the helper lets the process run only
+//! after it has committed, so a cancelled start never runs. If the helper disappears between
+//! commit and report, the launcher knows the process ID from the block and terminates that
+//! process before it falls back. What remains: if that termination fails, or if the launcher
+//! itself dies while it waits, a process may run that no launcher knows about. For the daemon
+//! the instance lock then decides which one stays.
 
 use std::ffi::OsStr;
+use std::fmt::Write as _;
 use std::io;
 use std::mem::size_of;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -29,6 +50,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use sha2::{Digest, Sha256};
 use windows::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, ERROR_SUCCESS, GetLastError, HANDLE,
     INVALID_HANDLE_VALUE, SetLastError, WAIT_OBJECT_0,
@@ -54,9 +76,9 @@ use windows::Win32::System::Wmi::{
 };
 use windows::core::{BSTR, HSTRING, IUnknown, Interface, PCWSTR, w};
 
-use super::win::{self, Outcome, Plan};
-use super::{BrokerHelper, SpawnMethod};
-use crate::dirs::win::{SecurityDescriptor, UserSid, io_error};
+use super::win::{self, Outcome, Plan, StartFailure};
+use super::{BrokerHelper, SpawnError, SpawnMethod};
+use crate::dirs::win::{SecurityDescriptor, UserSid, io_error, kernel_object_owned_by};
 
 /// Marks the helper token in the helper's arguments.
 const HELPER_ARG_PREFIX: &str = "console-detach-helper:";
@@ -70,10 +92,14 @@ const HELPER_TIMEOUT: Duration = Duration::from_secs(20);
 /// `RPC_C_AUTHN_WINNT` and `RPC_C_AUTHZ_NONE` from `rpcdce.h`.
 const RPC_C_AUTHN_WINNT: u32 = 10;
 const RPC_C_AUTHZ_NONE: u32 = 0;
+/// `READ_CONTROL` from `winnt.h`: the right to read an object's owner.
+const READ_CONTROL: u32 = 0x0002_0000;
+/// `CreateProcessW` accepts at most 32,767 characters, including the terminator.
+const MAX_COMMAND_LINE: usize = 32_767;
 
 // --- shared block layout: a header of u32 fields, a message area, then the encoded plan -----
 
-const MAGIC: u32 = 0x4344_4231; // "CDB1"
+const MAGIC: u32 = 0x4344_4232; // "CDB2"
 const OFFSET_MAGIC: usize = 0;
 const OFFSET_STATE: usize = 4;
 const OFFSET_PID: usize = 8;
@@ -93,14 +119,17 @@ const HELPER_HAS_CONSOLE: u32 = 2;
 
 /// The launcher has written the plan; no helper has taken it yet.
 const STATE_PENDING: u32 = 0;
-/// A helper has taken the plan and is starting the process.
+/// A helper has taken the plan and is creating the process, suspended.
 const STATE_CLAIMED: u32 = 1;
-/// The helper started the process; PID, method, and job membership are valid.
-const STATE_DONE: u32 = 2;
-/// The helper failed; error code and message are valid.
-const STATE_FAILED: u32 = 3;
-/// The launcher gave up before a helper claimed the plan.
-const STATE_CANCELLED: u32 = 4;
+/// The helper is letting the process run; PID, method, and job membership are valid. The
+/// launcher can no longer cancel.
+const STATE_COMMITTED: u32 = 2;
+/// The process is running.
+const STATE_DONE: u32 = 3;
+/// The helper failed and nothing is running; error code and message are valid.
+const STATE_FAILED: u32 = 4;
+/// The launcher gave up before the helper committed. Nothing was, or will be, started.
+const STATE_CANCELLED: u32 = 5;
 
 /// Why the broker could not start the process. Never returned to callers of
 /// [`super::spawn_detached`]: the launcher logs it and falls back to its own job.
@@ -108,6 +137,8 @@ const STATE_CANCELLED: u32 = 4;
 pub(super) enum BrokerError {
     #[error("cannot set up the shared block: {0}")]
     Block(#[source] io::Error),
+    #[error("the broker helper's command line is longer than 32,767 characters")]
+    CommandLineTooLong,
     #[error("WMI call failed: {0}")]
     Wmi(#[source] windows::core::Error),
     #[error("Win32_Process.Create returned {0}")]
@@ -139,10 +170,12 @@ struct SharedBlock {
 }
 
 impl SharedBlock {
-    /// Creates a new block of at least `len` bytes that only the current user can open.
+    /// Creates a new block of at least `len` bytes. Only the current user can open it, and
+    /// only at this process's integrity level or above.
     fn create(name: &str, len: usize) -> io::Result<Self> {
         let sid = UserSid::current()?.to_string_sid()?;
-        let descriptor = SecurityDescriptor::user_only(&sid, "", "GA")?;
+        let level = UserSid::integrity_level()?.to_string_sid()?;
+        let descriptor = SecurityDescriptor::user_only_labelled(&sid, &level)?;
         let attributes = descriptor.attributes();
         let wide_name = HSTRING::from(name);
         let size = u32::try_from(len)
@@ -173,15 +206,22 @@ impl SharedBlock {
         Self::map(mapping, len)
     }
 
-    /// Opens a block created by another process.
+    /// Opens a block created by another process, and refuses it unless it is owned by the
+    /// current user: an object that somebody else planted under the expected name is not a
+    /// plan from our launcher.
     fn open(name: &str) -> io::Result<Self> {
         let wide_name = HSTRING::from(name);
+        let access = (FILE_MAP_READ | FILE_MAP_WRITE).0 | READ_CONTROL;
         // SAFETY: `wide_name` is NUL-terminated.
-        let mapping =
-            unsafe { OpenFileMappingW((FILE_MAP_READ | FILE_MAP_WRITE).0, false, &wide_name) }
-                .map_err(io_error)?;
+        let mapping = unsafe { OpenFileMappingW(access, false, &wide_name) }.map_err(io_error)?;
         // SAFETY: `mapping` is an open handle owned by this function.
         let mapping = unsafe { OwnedHandle::from_raw_handle(mapping.0) };
+        if !kernel_object_owned_by(HANDLE(mapping.as_raw_handle()), &UserSid::current()?)? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the shared block is not owned by the current user",
+            ));
+        }
         Self::map(mapping, 0)
     }
 
@@ -229,6 +269,11 @@ impl SharedBlock {
         self.field(OFFSET_STATE)
     }
 
+    /// Moves the state from `from` to `to` if it is still `from`.
+    fn advance(&self, from: u32, to: u32) -> bool {
+        self.state().compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+
     /// Copies `bytes` into the block at `offset`. Returns `false` when they do not fit.
     fn write_bytes(&self, offset: usize, bytes: &[u8]) -> bool {
         if offset.checked_add(bytes.len()).is_none_or(|end| end > self.len) {
@@ -256,7 +301,7 @@ impl SharedBlock {
         Some(bytes)
     }
 
-    /// Records a failure for the launcher and publishes it.
+    /// Helper side: records a failure and publishes it, unless the launcher has cancelled.
     fn fail(&self, error: &io::Error) {
         let message = error.to_string();
         let mut end = message.len().min(MESSAGE_CAPACITY);
@@ -267,7 +312,22 @@ impl SharedBlock {
         self.field(OFFSET_MESSAGE_LEN).store(end as u32, Ordering::Relaxed);
         let code = error.raw_os_error().unwrap_or(0).cast_unsigned();
         self.field(OFFSET_ERROR_CODE).store(code, Ordering::Relaxed);
-        self.state().store(STATE_FAILED, Ordering::Release);
+        if !self.advance(STATE_CLAIMED, STATE_FAILED) {
+            self.advance(STATE_COMMITTED, STATE_FAILED);
+        }
+    }
+
+    /// Launcher side: gives up. Cancels the plan if the helper has not committed yet, and
+    /// returns the state after that: `STATE_CANCELLED` means nothing was, or will be, started.
+    fn abandon(&self) -> u32 {
+        // The state only moves forward, so trying the two cancellable states in order is
+        // enough: if both exchanges fail, the helper has committed, finished, or failed.
+        if self.advance(STATE_PENDING, STATE_CANCELLED)
+            || self.advance(STATE_CLAIMED, STATE_CANCELLED)
+        {
+            return STATE_CANCELLED;
+        }
+        self.state().load(Ordering::Acquire)
     }
 }
 
@@ -281,7 +341,7 @@ impl Drop for SharedBlock {
     }
 }
 
-// --- plan encoding ---------------------------------------------------------------------------
+// --- plan encoding and token -----------------------------------------------------------------
 
 /// Serialises the plan as five length-prefixed UTF-16 arrays (little endian).
 fn encode_plan(plan: &Plan) -> Vec<u8> {
@@ -313,6 +373,47 @@ fn decode_plan(mut bytes: &[u8]) -> Option<Plan> {
     (bytes.is_empty() && plan.is_well_formed()).then_some(plan)
 }
 
+/// SHA-256 of an encoded plan, in lowercase hex.
+fn plan_digest(encoded: &[u8]) -> String {
+    let mut hex = String::with_capacity(64);
+    for byte in Sha256::digest(encoded).iter() {
+        // Writing to a `String` cannot fail.
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// The parts of a helper token `<block id>-<plan digest>`, where the block id is
+/// `<launcher pid>-<nonce>`. `None` for anything else.
+fn parse_token(token: &str) -> Option<(&str, &str)> {
+    let hex = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_hexdigit());
+    let (block_id, digest) = token.rsplit_once('-')?;
+    let (pid, nonce) = block_id.split_once('-')?;
+    (pid.bytes().all(|byte| byte.is_ascii_digit())
+        && !pid.is_empty()
+        && hex(nonce)
+        && digest.len() == 64
+        && hex(digest))
+    .then_some((block_id, digest))
+}
+
+/// The object name of the shared block, in the session's namespace.
+fn block_name(block_id: &str) -> String {
+    format!(r"Local\console-detach-{block_id}")
+}
+
+/// A random number without a dependency: the standard library seeds each `RandomState` from
+/// the system's random number generator.
+fn random_u64() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    std::collections::hash_map::RandomState::new().build_hasher().finish()
+}
+
+/// A fresh block id: `<this process's id>-<nonce>`.
+fn new_block_id() -> String {
+    format!("{}-{:016x}", std::process::id(), random_u64())
+}
+
 fn method_code(method: SpawnMethod) -> u32 {
     match method {
         SpawnMethod::NotInJob => 1,
@@ -324,14 +425,21 @@ fn method_code(method: SpawnMethod) -> u32 {
 // --- launcher side ---------------------------------------------------------------------------
 
 /// Starts `plan` through WMI and `helper`. On success the process is running; the returned
-/// method is the one the helper used.
+/// method is the one the helper used. On failure nothing that the broker started is running
+/// (see the module documentation for the two residual cases).
 pub(super) fn spawn_through_broker(
     plan: &Plan,
     helper: &BrokerHelper,
 ) -> Result<BrokerReport, BrokerError> {
     let encoded = encode_plan(plan);
-    let token = format!("{}-{:016x}", std::process::id(), random_u64());
-    let block = SharedBlock::create(&block_name(&token), OFFSET_PLAN + encoded.len())
+    let block_id = new_block_id();
+    let token = format!("{block_id}-{}", plan_digest(&encoded));
+    let command_line = helper_command_line(helper, &token);
+    if command_line.len() >= MAX_COMMAND_LINE {
+        return Err(BrokerError::CommandLineTooLong);
+    }
+
+    let block = SharedBlock::create(&block_name(&block_id), OFFSET_PLAN + encoded.len())
         .map_err(BrokerError::Block)?;
     block.field(OFFSET_MAGIC).store(MAGIC, Ordering::Relaxed);
     block.field(OFFSET_PLAN_LEN).store(encoded.len() as u32, Ordering::Relaxed);
@@ -340,16 +448,15 @@ pub(super) fn spawn_through_broker(
     }
     block.state().store(STATE_PENDING, Ordering::Release);
 
-    let command_line = quote_helper_command(helper, &token);
-
     let helper_pid = match wmi_create_process(command_line, plan.cwd.clone()) {
         Ok(pid) => pid,
         Err(error) => {
             // The WMI thread may still be running. If a helper appears later it must not act.
-            return match cancel(&block) {
-                Ok(()) => Err(error),
-                Err(()) => wait_for_helper(&block, None, false),
-            };
+            if block.abandon() == STATE_CANCELLED {
+                return Err(error);
+            }
+            // A helper exists after all and has gone too far to be cancelled.
+            return wait_for_helper(&block, None, false);
         }
     };
     tracing::debug!(helper_pid, "broker helper started through WMI");
@@ -366,20 +473,8 @@ pub(super) fn spawn_through_broker(
     wait_for_helper(&block, helper_process.as_ref(), helper_exited)
 }
 
-/// The object name of the shared block for `token`, in the session's namespace.
-fn block_name(token: &str) -> String {
-    format!(r"Local\console-detach-{token}")
-}
-
-/// A random number without a dependency: the standard library seeds each `RandomState` from
-/// the system's random number generator.
-fn random_u64() -> u64 {
-    use std::hash::{BuildHasher, Hasher};
-    std::collections::hash_map::RandomState::new().build_hasher().finish()
-}
-
-/// The helper's command line: program, its arguments, then the token argument.
-fn quote_helper_command(helper: &BrokerHelper, token: &str) -> Vec<u16> {
+/// The helper's command line: program, its arguments, then the token argument. No terminator.
+fn helper_command_line(helper: &BrokerHelper, token: &str) -> Vec<u16> {
     let token_arg = format!("{HELPER_ARG_PREFIX}{token}");
     let mut line = Vec::new();
     win::append_argument(&mut line, helper.program.as_os_str(), true);
@@ -390,13 +485,25 @@ fn quote_helper_command(helper: &BrokerHelper, token: &str) -> Vec<u16> {
     line
 }
 
-/// Moves the block from pending to cancelled. `Err` when a helper has already claimed it.
-fn cancel(block: &SharedBlock) -> Result<(), ()> {
-    block
-        .state()
-        .compare_exchange(STATE_PENDING, STATE_CANCELLED, Ordering::AcqRel, Ordering::Acquire)
-        .map(drop)
-        .map_err(drop)
+/// Terminates the process that a vanished helper had committed to. It may never have been
+/// resumed, and nobody would report it; the launcher is about to start its own.
+fn terminate_committed(pid: u32) {
+    // SAFETY: no pointers are passed; failure is handled.
+    match unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) } {
+        Ok(handle) => {
+            // SAFETY: on success the handle is open and owned by this function.
+            let handle = unsafe { OwnedHandle::from_raw_handle(handle.0) };
+            // SAFETY: `handle` is open with PROCESS_TERMINATE access.
+            if let Err(error) = unsafe { TerminateProcess(HANDLE(handle.as_raw_handle()), 1) } {
+                tracing::warn!(pid, %error, "cannot terminate the process of a vanished helper");
+            }
+        }
+        // No such process: it never ran, or it has ended already.
+        Err(error) if error.code() == ERROR_INVALID_PARAMETER.to_hresult() => {}
+        Err(error) => {
+            tracing::warn!(pid, %error, "cannot open the process of a vanished helper");
+        }
+    }
 }
 
 /// Waits until the helper publishes a result, exits, or runs out of time.
@@ -411,7 +518,8 @@ fn wait_for_helper(
     const POLL_MS: u32 = 10;
     let deadline = Instant::now() + HELPER_TIMEOUT;
     loop {
-        match block.state().load(Ordering::Acquire) {
+        let seen = block.state().load(Ordering::Acquire);
+        match seen {
             STATE_DONE => {
                 let method = match block.field(OFFSET_METHOD).load(Ordering::Relaxed) {
                     1 => SpawnMethod::NotInJob,
@@ -437,34 +545,48 @@ fn wait_for_helper(
                     message: String::from_utf8_lossy(&message.unwrap_or_default()).into_owned(),
                 });
             }
-            state if helper_exited => {
-                // Nobody may pick the plan up after the launcher has moved on.
-                let _ = cancel(block);
-                return Err(BrokerError::HelperGone(state));
-            }
             _ => {}
         }
-        if Instant::now() >= deadline {
-            if cancel(block).is_err()
+
+        let timed_out = Instant::now() >= deadline;
+        if helper_exited || timed_out {
+            if timed_out
+                && !helper_exited
                 && let Some(process) = helper_process
             {
-                // The helper claimed the plan but did not finish: stop it, then look at the
-                // state one last time (it may have finished just now).
+                // Stop the helper, so that the state cannot move any further under us.
                 // SAFETY: `process` is an open handle with PROCESS_TERMINATE access.
                 let _ = unsafe { TerminateProcess(HANDLE(process.as_raw_handle()), 1) };
                 // SAFETY: `process` is an open handle with SYNCHRONIZE access.
                 unsafe { WaitForSingleObject(HANDLE(process.as_raw_handle()), 5_000) };
-                if matches!(block.state().load(Ordering::Acquire), STATE_DONE | STATE_FAILED) {
-                    continue;
-                }
             }
-            return Err(BrokerError::Timeout("the broker helper"));
+            // The error names the state the helper left the block in.
+            let give_up = |state| {
+                if helper_exited {
+                    BrokerError::HelperGone(state)
+                } else {
+                    BrokerError::Timeout("the broker helper")
+                }
+            };
+            return match block.abandon() {
+                // It finished at the last moment: the next round returns the result.
+                STATE_DONE | STATE_FAILED => continue,
+                // The helper committed and then vanished (or hangs). The process exists, may
+                // never have been resumed, and nobody will report it.
+                STATE_COMMITTED => {
+                    terminate_committed(block.field(OFFSET_PID).load(Ordering::Relaxed));
+                    Err(give_up(STATE_COMMITTED))
+                }
+                // Cancelled: nothing was started and nothing will be.
+                _ => Err(give_up(seen)),
+            };
         }
+
         match helper_process {
             Some(process) => {
                 // SAFETY: `process` is an open handle with SYNCHRONIZE access.
                 let wait = unsafe { WaitForSingleObject(HANDLE(process.as_raw_handle()), POLL_MS) };
-                // Read the state once more before concluding anything from the exit.
+                // The state is read once more before anything is concluded from the exit.
                 helper_exited = wait == WAIT_OBJECT_0;
             }
             None => std::thread::sleep(Duration::from_millis(u64::from(POLL_MS))),
@@ -610,22 +732,19 @@ pub(super) fn helper_main() -> Option<i32> {
 }
 
 /// Exit codes: 0 done (success or a failure reported through the block), 2 bad token,
-/// 3 no block, 4 block not ours, 5 not pending (cancelled or taken).
+/// 3 no block or not our user's block, 4 not a block of this protocol, 5 cancelled or taken.
 fn run_helper(token: &str) -> i32 {
-    if token.is_empty() || !token.bytes().all(|byte| byte.is_ascii_hexdigit() || byte == b'-') {
+    let Some((block_id, digest)) = parse_token(token) else {
         return 2;
-    }
-    let Ok(block) = SharedBlock::open(&block_name(token)) else {
+    };
+    let Ok(block) = SharedBlock::open(&block_name(block_id)) else {
         return 3;
     };
     if block.field(OFFSET_MAGIC).load(Ordering::Relaxed) != MAGIC {
         return 4;
     }
-    if block
-        .state()
-        .compare_exchange(STATE_PENDING, STATE_CLAIMED, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
+    // From here on the launcher is waiting for us; before, it could still be anybody's block.
+    if !block.advance(STATE_PENDING, STATE_CLAIMED) {
         return 5;
     }
 
@@ -640,38 +759,58 @@ fn run_helper(token: &str) -> i32 {
     block.field(OFFSET_HELPER_FLAGS).store(flags, Ordering::Relaxed);
 
     let plan_len = block.field(OFFSET_PLAN_LEN).load(Ordering::Relaxed) as usize;
-    let Some(plan) = block.read_bytes(OFFSET_PLAN, plan_len).as_deref().and_then(decode_plan)
-    else {
+    let Some(encoded) = block.read_bytes(OFFSET_PLAN, plan_len) else {
+        block.fail(&io::Error::new(io::ErrorKind::InvalidData, "plan is out of bounds"));
+        return 0;
+    };
+    // The digest came through WMI on our command line, not through the block: a plan that
+    // was changed in the block after the launcher wrote it does not match.
+    if plan_digest(&encoded) != digest.to_ascii_lowercase() {
+        block.fail(&io::Error::new(io::ErrorKind::InvalidData, "plan does not match the token"));
+        return 0;
+    }
+    let Some(plan) = decode_plan(&encoded) else {
         block.fail(&io::Error::new(io::ErrorKind::InvalidData, "malformed plan"));
         return 0;
     };
+
+    // The process exists but is suspended when `commit` runs. It may run only if the launcher
+    // has not cancelled; from then on the launcher can no longer cancel.
+    let commit = |outcome: &Outcome| {
+        block.field(OFFSET_PID).store(outcome.pid, Ordering::Relaxed);
+        block.field(OFFSET_METHOD).store(method_code(outcome.method), Ordering::Relaxed);
+        block.field(OFFSET_IN_JOB).store(u32::from(outcome.in_job), Ordering::Relaxed);
+        block.advance(STATE_CLAIMED, STATE_COMMITTED)
+    };
     // No broker from here: the helper is the broker's end of the line.
-    match win::start(&plan, None) {
-        Ok(outcome) => {
-            block.field(OFFSET_PID).store(outcome.pid, Ordering::Relaxed);
-            block.field(OFFSET_METHOD).store(method_code(outcome.method), Ordering::Relaxed);
-            block.field(OFFSET_IN_JOB).store(u32::from(outcome.in_job), Ordering::Relaxed);
-            block.state().store(STATE_DONE, Ordering::Release);
+    match win::start(&plan, None, &commit) {
+        Ok(_) => {
+            block.advance(STATE_COMMITTED, STATE_DONE);
+            0
         }
-        Err(error) => {
+        // The launcher cancelled; the process was terminated before it ran.
+        Err(StartFailure::NotCommitted) => 5,
+        Err(StartFailure::Error(error)) => {
             let os_error = match &error {
-                super::SpawnError::Start { source, .. }
-                | super::SpawnError::LogFile { source, .. }
-                | super::SpawnError::Stdio(source) => source.raw_os_error(),
-                super::SpawnError::InvalidCommand(_) => None,
+                SpawnError::Start { source, .. }
+                | SpawnError::LogFile { source, .. }
+                | SpawnError::Stdio(source) => source.raw_os_error(),
+                SpawnError::InvalidCommand(_) => None,
             };
             let text = error.to_string();
             block.fail(&match os_error {
                 Some(code) => io::Error::from_raw_os_error(code),
                 None => io::Error::other(text),
             });
+            0
         }
     }
-    0
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::{Path, PathBuf};
+
     use super::*;
     use crate::dirs::win::wide;
 
@@ -694,13 +833,23 @@ mod tests {
         }
     }
 
-    fn cmd_exe() -> std::path::PathBuf {
+    fn this_binary_as_helper() -> BrokerHelper {
+        BrokerHelper {
+            program: std::env::current_exe().unwrap(),
+            args: ["--exact", "spawn::broker::tests::helper_entry", "--nocapture"]
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+        }
+    }
+
+    fn cmd_exe() -> PathBuf {
         let system = std::env::var_os("SystemRoot").expect("SystemRoot");
-        std::path::Path::new(&system).join("System32").join("cmd.exe")
+        Path::new(&system).join("System32").join("cmd.exe")
     }
 
     /// A plan that makes `cmd.exe` write `text` to `log`.
-    fn echo_plan(text: &str, log: &std::path::Path) -> Plan {
+    fn echo_plan(text: &str, log: &Path) -> Plan {
         let cmd = super::super::DetachedCommand {
             program: cmd_exe(),
             args: vec!["/d".into(), "/c".into(), format!("echo {text}").into()],
@@ -711,6 +860,30 @@ mod tests {
         Plan::new(&cmd).unwrap()
     }
 
+    fn wait_for_text(log: &Path, text: &str) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            if std::fs::read_to_string(log).unwrap_or_default().contains(text) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    /// A launcher-side block with `plan` in it, as `spawn_through_broker` sets it up, and the
+    /// token a helper would get.
+    fn published(plan: &Plan) -> (SharedBlock, String) {
+        let encoded = encode_plan(plan);
+        let block_id = new_block_id();
+        let block = SharedBlock::create(&block_name(&block_id), OFFSET_PLAN + encoded.len())
+            .expect("create block");
+        block.field(OFFSET_MAGIC).store(MAGIC, Ordering::Relaxed);
+        block.field(OFFSET_PLAN_LEN).store(encoded.len() as u32, Ordering::Relaxed);
+        assert!(block.write_bytes(OFFSET_PLAN, &encoded));
+        (block, format!("{block_id}-{}", plan_digest(&encoded)))
+    }
+
     /// The broker on its own, whatever job this test process is in or not in: WMI starts the
     /// helper outside every job and without a console (nothing flashes on the desktop), and
     /// the helper starts the program with the plan's standard I/O.
@@ -718,33 +891,18 @@ mod tests {
     fn broker_starts_the_program_outside_every_job() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("out.log");
-        let helper = BrokerHelper {
-            program: std::env::current_exe().unwrap(),
-            args: ["--exact", "spawn::broker::tests::helper_entry", "--nocapture"]
-                .into_iter()
-                .map(Into::into)
-                .collect(),
-        };
-        let report = spawn_through_broker(&echo_plan("broker-ok", &log), &helper).unwrap();
+        let report =
+            spawn_through_broker(&echo_plan("broker-ok", &log), &this_binary_as_helper()).unwrap();
         assert!(!report.helper_in_job, "WMI started the helper inside a job");
         assert!(!report.helper_has_console, "WMI gave the helper a console");
         assert_eq!(report.outcome.method, SpawnMethod::NotInJob);
         assert!(!report.outcome.in_job);
         assert_ne!(report.outcome.pid, 0);
-
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            let text = std::fs::read_to_string(&log).unwrap_or_default();
-            if text.contains("broker-ok") {
-                break;
-            }
-            assert!(Instant::now() < deadline, "the program wrote nothing to its log: {text:?}");
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        assert!(wait_for_text(&log, "broker-ok"), "the program wrote nothing to its log");
     }
 
     /// A helper executable that does not call the hook must not hang the launcher or start
-    /// anything: the launcher sees it exit without a result.
+    /// anything: the launcher sees it exit without a result, and cancels the plan.
     #[test]
     fn a_helper_that_ignores_the_token_is_reported() {
         let dir = tempfile::tempdir().unwrap();
@@ -779,20 +937,37 @@ mod tests {
     }
 
     #[test]
-    fn shared_block_carries_plan_and_result_between_two_mappings() {
-        let token = format!("{}-{:016x}", std::process::id(), random_u64());
-        let encoded = encode_plan(&plan());
-        let launcher =
-            SharedBlock::create(&block_name(&token), OFFSET_PLAN + encoded.len()).unwrap();
-        assert!(launcher.write_bytes(OFFSET_PLAN, &encoded));
-        launcher.field(OFFSET_PLAN_LEN).store(encoded.len() as u32, Ordering::Relaxed);
+    fn tokens_carry_block_id_and_digest() {
+        let digest = plan_digest(b"abc");
+        // The SHA-256 test vector for "abc".
+        assert_eq!(digest, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        let token = format!("1234-00ff00ff00ff00ff-{digest}");
+        assert_eq!(parse_token(&token), Some(("1234-00ff00ff00ff00ff", digest.as_str())));
+        let bad = [
+            String::new(),
+            "1234".to_owned(),
+            "1234-00ff".to_owned(),
+            format!("1234-{digest}"),
+            format!("x-00ff-{digest}"),
+            format!("1234-zz-{digest}"),
+            format!(r"..\x-00ff-{digest}"),
+            format!("1234-00ff-{}", &digest[1..]),
+        ];
+        for token in &bad {
+            assert_eq!(parse_token(token), None, "{token}");
+        }
+    }
 
-        let helper = SharedBlock::open(&block_name(&token)).unwrap();
+    #[test]
+    fn shared_block_carries_plan_and_result_between_two_mappings() {
+        let (launcher, token) = published(&plan());
+        let (block_id, _) = parse_token(&token).unwrap();
+
+        let helper = SharedBlock::open(&block_name(block_id)).unwrap();
         let len = helper.field(OFFSET_PLAN_LEN).load(Ordering::Relaxed) as usize;
-        assert_eq!(
-            helper.read_bytes(OFFSET_PLAN, len).as_deref().and_then(decode_plan),
-            Some(plan())
-        );
+        let read = helper.read_bytes(OFFSET_PLAN, len);
+        assert_eq!(read.as_deref().and_then(decode_plan), Some(plan()));
+        assert!(helper.advance(STATE_PENDING, STATE_CLAIMED));
         helper.fail(&io::Error::from_raw_os_error(5));
         assert_eq!(launcher.state().load(Ordering::Acquire), STATE_FAILED);
         assert_eq!(launcher.field(OFFSET_ERROR_CODE).load(Ordering::Relaxed), 5);
@@ -801,37 +976,205 @@ mod tests {
         assert!(helper.read_bytes(helper.len, 1).is_none());
         assert!(!helper.write_bytes(usize::MAX, &[1]));
         // A second create with the same name must not adopt the existing object.
-        assert!(SharedBlock::create(&block_name(&token), OFFSET_PLAN).is_err());
+        assert!(SharedBlock::create(&block_name(block_id), OFFSET_PLAN).is_err());
+    }
+
+    /// The block is owned by the user and labelled at this process's integrity level with
+    /// no-write-up and no-read-up, read back from the object itself.
+    #[test]
+    fn shared_block_is_owned_by_the_user_and_labelled() {
+        use windows::Win32::Foundation::{HLOCAL, LocalFree};
+        use windows::Win32::Security::Authorization::{
+            ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
+            SE_KERNEL_OBJECT,
+        };
+        use windows::Win32::Security::{
+            DACL_SECURITY_INFORMATION, LABEL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+            PSECURITY_DESCRIPTOR,
+        };
+        use windows::core::PWSTR;
+
+        let (block, _) = published(&plan());
+        let user = UserSid::current().unwrap();
+        let handle = HANDLE(block._mapping.as_raw_handle());
+        assert!(kernel_object_owned_by(handle, &user).unwrap());
+
+        let information =
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION;
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: `handle` is an open handle with full access; `descriptor` is a valid
+        // out-pointer.
+        let status = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_KERNEL_OBJECT,
+                information,
+                None,
+                None,
+                None,
+                None,
+                Some(&mut descriptor),
+            )
+        };
+        assert_eq!(status, ERROR_SUCCESS);
+        let mut text = PWSTR::null();
+        // SAFETY: `descriptor` is the valid descriptor returned above; `text` is a valid
+        // out-pointer.
+        unsafe {
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                descriptor,
+                SDDL_REVISION_1,
+                information,
+                &mut text,
+                None,
+            )
+        }
+        .unwrap();
+        // SAFETY: on success `text` is a NUL-terminated string.
+        let sddl = unsafe { text.to_string() }.unwrap();
+        // SAFETY: both were allocated by the system with `LocalAlloc` and are not used again.
+        unsafe {
+            LocalFree(Some(HLOCAL(text.0.cast())));
+            LocalFree(Some(HLOCAL(descriptor.0)));
+        }
+
+        let sid = user.to_string_sid().unwrap();
+        assert!(sddl.starts_with(&format!("O:{sid}D:P")), "{sddl}");
+        // Exactly one access entry, for the user.
+        let dacl = sddl.split("S:").next().unwrap();
+        assert_eq!(dacl.matches('(').count(), 1, "{sddl}");
+        assert!(dacl.contains(&format!(";;;{sid})")), "{sddl}");
+        // Exactly one label entry: no-write-up and no-read-up at this process's own integrity
+        // level. The system prints well-known levels by alias and others as a SID.
+        let label = sddl.split("S:").nth(1).unwrap_or_else(|| panic!("no label in {sddl}"));
+        let level = UserSid::integrity_level().unwrap().to_string_sid().unwrap();
+        let alias = match level.as_str() {
+            "S-1-16-4096" => "LW",
+            "S-1-16-8192" => "ME",
+            "S-1-16-12288" => "HI",
+            "S-1-16-16384" => "SI",
+            other => other,
+        };
+        assert_eq!(label.matches('(').count(), 1, "{sddl}");
+        assert!(label.ends_with(&format!("(ML;;NWNR;;;{alias})")), "level {level}: {sddl}");
+    }
+
+    /// A plan that was changed in the block after the launcher published it is not started:
+    /// the digest in the token, which did not travel through the block, does not match.
+    #[test]
+    fn a_plan_that_does_not_match_the_token_is_not_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("out.log");
+        let (block, token) = published(&echo_plan("original", &log));
+        // Something rewrites the plan after the launcher has published it.
+        let forged = encode_plan(&echo_plan("forged", &log));
+        block.field(OFFSET_PLAN_LEN).store(forged.len() as u32, Ordering::Relaxed);
+        assert!(block.write_bytes(OFFSET_PLAN, &forged));
+
+        assert_eq!(run_helper(&token), 0);
+        assert_eq!(block.state().load(Ordering::Acquire), STATE_FAILED);
+        let error = wait_for_helper(&block, None, true).unwrap_err();
+        assert!(
+            matches!(&error, BrokerError::Helper { message, .. } if message.contains("token")),
+            "{error:?}"
+        );
+        assert!(!log.exists() || std::fs::read_to_string(&log).unwrap().is_empty());
+    }
+
+    /// The untampered plan, through the same in-process helper call, does run.
+    #[test]
+    fn a_plan_that_matches_the_token_is_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("out.log");
+        let (block, token) = published(&echo_plan("original", &log));
+        assert_eq!(run_helper(&token), 0);
+        let report = wait_for_helper(&block, None, true).unwrap();
+        assert_ne!(report.outcome.pid, 0);
+        assert!(wait_for_text(&log, "original"));
     }
 
     #[test]
     fn a_cancelled_block_cannot_be_claimed() {
-        let token = format!("{}-{:016x}", std::process::id(), random_u64());
-        let block = SharedBlock::create(&block_name(&token), OFFSET_PLAN).unwrap();
-        block.field(OFFSET_MAGIC).store(MAGIC, Ordering::Relaxed);
-        assert_eq!(cancel(&block), Ok(()));
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("out.log");
+        let (block, token) = published(&echo_plan("never", &log));
+        assert_eq!(block.abandon(), STATE_CANCELLED);
         // The helper finds the block cancelled and starts nothing.
         assert_eq!(run_helper(&token), 5);
         assert_eq!(block.state().load(Ordering::Acquire), STATE_CANCELLED);
+        assert!(!log.exists());
+    }
+
+    /// The launcher gives up after the helper has claimed the plan but before it commits: the
+    /// cancellation wins, and the helper's commit is refused.
+    #[test]
+    fn a_claimed_block_can_still_be_cancelled_and_then_refuses_to_commit() {
+        let (block, _) = published(&plan());
+        assert!(block.advance(STATE_PENDING, STATE_CLAIMED));
+        assert_eq!(block.abandon(), STATE_CANCELLED);
+        assert!(!block.advance(STATE_CLAIMED, STATE_COMMITTED));
+        // A late failure report does not resurrect it either.
+        block.fail(&io::Error::other("late"));
+        assert_eq!(block.state().load(Ordering::Acquire), STATE_CANCELLED);
+    }
+
+    /// The launcher gives up after the helper has committed and vanished: it cannot cancel
+    /// any more, so it terminates the process the helper had created.
+    #[test]
+    fn a_committed_process_of_a_vanished_helper_is_terminated() {
+        use std::os::windows::process::CommandExt;
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut child = std::process::Command::new(cmd_exe())
+            .args(["/d", "/c", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+
+        let (block, _) = published(&plan());
+        assert!(block.advance(STATE_PENDING, STATE_CLAIMED));
+        block.field(OFFSET_PID).store(child.id(), Ordering::Relaxed);
+        assert!(block.advance(STATE_CLAIMED, STATE_COMMITTED));
+        assert_eq!(block.abandon(), STATE_COMMITTED);
+
+        let error = wait_for_helper(&block, None, true).unwrap_err();
+        assert!(matches!(error, BrokerError::HelperGone(STATE_COMMITTED)), "{error:?}");
+        // `pause` never returns by itself: the process ended because it was terminated.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                panic!("the committed process was not terminated");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(status.code(), Some(1));
     }
 
     #[test]
     fn helper_rejects_bad_tokens_and_missing_blocks() {
         assert_eq!(run_helper(""), 2);
         assert_eq!(run_helper(r"..\x"), 2);
-        assert_eq!(run_helper("0-0000000000000000"), 3);
+        assert_eq!(run_helper("0-0000000000000000"), 2);
+        let digest = plan_digest(b"");
+        assert_eq!(run_helper(&format!("0-0000000000000000-{digest}")), 3);
     }
 
     #[test]
     fn helper_command_line_ends_with_the_token() {
         let helper = BrokerHelper {
             program: r"C:\Program Files\Console\console.exe".into(),
-            args: vec!["--exact".into(), "two words".into()],
+            args: vec!["--exact".into(), "two words".into(), r#"say "hi""#.into()],
         };
-        let line = String::from_utf16(&quote_helper_command(&helper, "12-ab")).unwrap();
+        let line = String::from_utf16(&helper_command_line(&helper, "12-ab-cd")).unwrap();
         assert_eq!(
             line,
-            r#""C:\Program Files\Console\console.exe" --exact "two words" console-detach-helper:12-ab"#
+            r#""C:\Program Files\Console\console.exe" --exact "two words" "say \"hi\"" console-detach-helper:12-ab-cd"#
         );
     }
 }

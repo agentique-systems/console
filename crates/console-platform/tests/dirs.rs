@@ -38,7 +38,8 @@ const WINDOWS_ENV: [(&str, &str); 3] = [
     ("LOCALAPPDATA", r"C:\Users\ada\AppData\Local"),
     ("USERPROFILE", r"C:\Users\ada"),
 ];
-const MACOS_ENV: [(&str, &str); 1] = [("HOME", "/Users/ada")];
+const MACOS_ENV: [(&str, &str); 2] =
+    [("HOME", "/Users/ada"), ("TMPDIR", "/var/folders/zz/abc123/T/")];
 const LINUX_ENV: [(&str, &str); 5] = [
     ("HOME", "/home/ada"),
     ("XDG_CONFIG_HOME", "/xdg/config"),
@@ -108,17 +109,24 @@ fn macos_locations_match_the_spec_table() {
             "/Users/ada/Library/Application Support/Console",
             "/Users/ada/Library/Application Support/Console",
             "/Users/ada/Library/Logs/Console",
-            // "per-user 0700 directory": inside the user's own Application Support.
-            Some("/Users/ada/Library/Application Support/Console/run"),
+            // ADR-019: the per-user temporary directory plus `console`.
+            Some("/var/folders/zz/abc123/T/console"),
         )
     );
-    let error = resolve_macos(&env(&[]), &Channel::stable()).unwrap_err();
+    let error = resolve_macos(&env(&[("TMPDIR", "/tmp")]), &Channel::stable()).unwrap_err();
     assert!(matches!(error, DirsError::MissingEnv("HOME")), "{error:?}");
+    // No per-user temporary directory, or a relative one: no runtime directory.
+    for tmpdir in [None, Some("T")] {
+        let mut vars = vec![("HOME", "/Users/ada")];
+        vars.extend(tmpdir.map(|value| ("TMPDIR", value)));
+        let error = resolve_macos(&env(&vars), &Channel::stable()).unwrap_err();
+        assert!(matches!(error, DirsError::MissingEnv("TMPDIR")), "{error:?}");
+    }
 }
 
 #[test]
 fn linux_locations_match_the_spec_table() {
-    let dirs = resolve_linux(&env(&LINUX_ENV), &Channel::stable()).unwrap();
+    let dirs = resolve_linux(&env(&LINUX_ENV), None, &Channel::stable()).unwrap();
     assert_eq!(
         strings(&dirs),
         expect(
@@ -128,21 +136,38 @@ fn linux_locations_match_the_spec_table() {
             Some("/run/user/1000/console"),
         )
     );
+    // XDG_RUNTIME_DIR wins over the logind directory.
+    let logind = Path::new("/run/user/4242");
+    let dirs = resolve_linux(&env(&LINUX_ENV), Some(logind), &Channel::stable()).unwrap();
+    assert_eq!(dirs.runtime.as_deref().and_then(Path::to_str), Some("/run/user/1000/console"));
 }
 
 #[test]
 fn linux_uses_the_xdg_defaults_when_variables_are_unset() {
-    let dirs = resolve_linux(&env(&[("HOME", "/home/ada")]), &Channel::stable()).unwrap();
+    let dirs = resolve_linux(&env(&[("HOME", "/home/ada")]), None, &Channel::stable()).unwrap();
     assert_eq!(
         strings(&dirs),
         expect(
             "/home/ada/.config/console",
             "/home/ada/.local/share/console",
             "/home/ada/.local/state/console",
-            // No XDG_RUNTIME_DIR: a directory only the user can create, in the state directory.
+            // ADR-019, last resort: a directory only the user can create.
             Some("/home/ada/.local/state/console/run"),
         )
     );
+}
+
+#[test]
+fn linux_runtime_directory_follows_adr_019() {
+    // Without XDG_RUNTIME_DIR: the logind directory, when the caller found it.
+    let logind = Path::new("/run/user/1000");
+    let home = [("HOME", "/home/ada")];
+    let dirs = resolve_linux(&env(&home), Some(logind), &Channel::stable()).unwrap();
+    assert_eq!(dirs.runtime.as_deref().and_then(Path::to_str), Some("/run/user/1000/console"));
+    // Without either: `$XDG_STATE_HOME/console/run`.
+    let state = [("HOME", "/home/ada"), ("XDG_STATE_HOME", "/xdg/state")];
+    let dirs = resolve_linux(&env(&state), None, &Channel::stable()).unwrap();
+    assert_eq!(dirs.runtime.as_deref().and_then(Path::to_str), Some("/xdg/state/console/run"));
 }
 
 #[test]
@@ -156,6 +181,7 @@ fn linux_ignores_empty_and_relative_xdg_values() {
             ("XDG_STATE_HOME", "/xdg/state"),
             ("XDG_RUNTIME_DIR", "run"),
         ]),
+        None,
         &Channel::stable(),
     )
     .unwrap();
@@ -174,9 +200,9 @@ fn linux_ignores_empty_and_relative_xdg_values() {
 fn linux_needs_home_only_for_the_fallbacks() {
     let mut vars = LINUX_ENV.to_vec();
     vars.retain(|(name, _)| *name != "HOME");
-    assert!(resolve_linux(&env(&vars), &Channel::stable()).is_ok());
+    assert!(resolve_linux(&env(&vars), None, &Channel::stable()).is_ok());
     vars.retain(|(name, _)| *name != "XDG_DATA_HOME");
-    let error = resolve_linux(&env(&vars), &Channel::stable()).unwrap_err();
+    let error = resolve_linux(&env(&vars), None, &Channel::stable()).unwrap_err();
     assert!(matches!(error, DirsError::MissingEnv("HOME")), "{error:?}");
 }
 
@@ -194,22 +220,24 @@ fn non_stable_channels_use_sibling_directories() {
             None,
         )
     );
+    // The runtime directory is the one exception (ADR-019): one directory for all channels,
+    // with the channel in the file names.
     assert_eq!(
         strings(&resolve_macos(&env(&MACOS_ENV), &dev).unwrap()),
         expect(
             "/Users/ada/Library/Application Support/Console-dev",
             "/Users/ada/Library/Application Support/Console-dev",
             "/Users/ada/Library/Logs/Console-dev",
-            Some("/Users/ada/Library/Application Support/Console-dev/run"),
+            Some("/var/folders/zz/abc123/T/console"),
         )
     );
     assert_eq!(
-        strings(&resolve_linux(&env(&LINUX_ENV), &dev).unwrap()),
+        strings(&resolve_linux(&env(&LINUX_ENV), None, &dev).unwrap()),
         expect(
             "/xdg/config/console-dev",
             "/xdg/data/console-dev",
             "/xdg/state/console-dev",
-            Some("/run/user/1000/console-dev"),
+            Some("/run/user/1000/console"),
         )
     );
 }
@@ -225,6 +253,12 @@ fn overlaps(a: &str, b: &str) -> bool {
     inside(a, b) || inside(b, a)
 }
 
+/// Config, data, and logs: what a channel stores.
+fn stored(dirs: &Dirs) -> [String; 3] {
+    let [config, data, logs, _runtime] = strings(dirs);
+    [config.unwrap(), data.unwrap(), logs.unwrap()]
+}
+
 #[test]
 fn no_channel_overlaps_another_channels_directories() {
     // Names chosen to provoke prefix confusion with "stable", "console", and each other.
@@ -237,21 +271,26 @@ fn no_channel_overlaps_another_channels_directories() {
     let resolvers: [(&str, Resolver); 5] = [
         ("windows", Box::new(|c| resolve_windows(&env(&WINDOWS_ENV), c).unwrap())),
         ("macos", Box::new(|c| resolve_macos(&env(&MACOS_ENV), c).unwrap())),
-        ("linux", Box::new(|c| resolve_linux(&env(&LINUX_ENV), c).unwrap())),
-        ("linux fallback", Box::new(move |c| resolve_linux(&env(&linux_fallback), c).unwrap())),
+        ("linux", Box::new(|c| resolve_linux(&env(&LINUX_ENV), None, c).unwrap())),
+        (
+            "linux fallback",
+            Box::new(move |c| resolve_linux(&env(&linux_fallback), None, c).unwrap()),
+        ),
         ("under_root", Box::new(move |c| Dirs::under_root(root, c))),
     ];
     for (platform, resolve) in &resolvers {
         for first in &channels {
             for second in channels.iter().filter(|second| *second != first) {
-                for a in strings(&resolve(first)).iter().flatten() {
-                    for b in strings(&resolve(second)).iter().flatten() {
+                for a in &stored(&resolve(first)) {
+                    for b in &stored(&resolve(second)) {
                         assert!(
                             !overlaps(a, b),
                             "{platform}: channel {first} uses {a}, channel {second} uses {b}"
                         );
                     }
                 }
+                // ADR-019: every channel shares the one runtime directory.
+                assert_eq!(resolve(first).runtime, resolve(second).runtime, "{platform}");
             }
         }
     }
@@ -268,7 +307,10 @@ fn for_channel_uses_this_platforms_resolver() {
     #[cfg(target_os = "macos")]
     let expected = resolve_macos(&lookup, &channel);
     #[cfg(not(any(windows, target_os = "macos")))]
-    let expected = resolve_linux(&lookup, &channel);
+    let expected = {
+        let logind = PathBuf::from(format!("/run/user/{}", rustix::process::geteuid().as_raw()));
+        resolve_linux(&lookup, logind.is_dir().then_some(logind.as_path()), &channel)
+    };
     let dirs = Dirs::for_channel(&channel).unwrap();
     assert_eq!(dirs, expected.unwrap());
     assert_eq!(dirs.runtime.is_none(), cfg!(windows));
@@ -285,9 +327,11 @@ fn under_root_keeps_everything_under_the_root() {
     assert_eq!(dirs.config, base.join("config"));
     assert_eq!(dirs.data, base.join("data"));
     assert_eq!(dirs.logs, base.join("logs"));
-    assert_eq!(dirs.runtime, if cfg!(windows) { None } else { Some(base.join("run")) });
+    let runtime = if cfg!(windows) { None } else { Some(root.path().join("run")) };
+    assert_eq!(dirs.runtime, runtime);
     let dev = Dirs::under_root(root.path(), &Channel::dev());
     assert_eq!(dev.data, root.path().join("console-dev").join("data"));
+    assert_eq!(dev.runtime, runtime);
 }
 
 // --- brief test 3: create_all makes directories only the current user can access -------------
@@ -336,6 +380,53 @@ fn create_all_refuses_a_file_in_the_way() {
     assert!(matches!(error, DirsError::NotOwned { .. } | DirsError::Create { .. }), "{error:?}");
 }
 
+/// ADR-019: a runtime directory that is not private is refused and left exactly as it was.
+#[cfg(unix)]
+#[test]
+fn create_all_refuses_a_runtime_directory_that_is_not_private() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+    let chmod = |path: &Path, mode: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+
+    // Wrong mode.
+    let root = tempfile::tempdir().unwrap();
+    let dirs = Dirs::under_root(root.path(), &Channel::dev());
+    let runtime = dirs.runtime.clone().expect("runtime directory");
+    std::fs::create_dir(&runtime).unwrap();
+    chmod(&runtime, 0o755);
+    let error = dirs.create_all().unwrap_err();
+    assert!(
+        matches!(&error, DirsError::InsecureRuntimeDir { path } if *path == runtime),
+        "{error:?}"
+    );
+    assert_eq!(mode(&runtime), 0o755, "the directory was repaired instead of refused");
+
+    // Right mode, but a parent that others can write: they could swap the directory.
+    chmod(&runtime, 0o700);
+    chmod(root.path(), 0o777);
+    let error = dirs.create_all().unwrap_err();
+    assert!(
+        matches!(&error, DirsError::InsecureRuntimeDir { path } if path == root.path()),
+        "{error:?}"
+    );
+    chmod(root.path(), 0o700);
+    dirs.create_all().unwrap();
+
+    // A symlink to a private directory is not a private directory.
+    let root = tempfile::tempdir().unwrap();
+    let dirs = Dirs::under_root(root.path(), &Channel::dev());
+    let runtime = dirs.runtime.clone().expect("runtime directory");
+    let elsewhere = root.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    chmod(&elsewhere, 0o700);
+    std::os::unix::fs::symlink(&elsewhere, &runtime).unwrap();
+    let error = dirs.create_all().unwrap_err();
+    assert!(matches!(error, DirsError::InsecureRuntimeDir { .. }), "{error:?}");
+}
+
 #[cfg(unix)]
 mod private {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -345,7 +436,7 @@ mod private {
     pub fn assert_user_only_dir(dir: &Path) {
         let metadata = std::fs::metadata(dir).unwrap();
         assert_eq!(metadata.mode() & 0o7777, 0o700, "{}", dir.display());
-        assert_eq!(metadata.uid(), rustix::process::getuid().as_raw());
+        assert_eq!(metadata.uid(), rustix::process::geteuid().as_raw());
     }
 
     /// Files are not `create_all`'s business on unix; the directory mode already shuts

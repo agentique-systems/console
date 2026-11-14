@@ -27,8 +27,10 @@ const LOG_ENV: &str = "CONSOLE_PLATFORM_TEST_LOG";
 const DIR_ENV: &str = "CONSOLE_PLATFORM_TEST_DIR";
 const STAY_ENV: &str = "CONSOLE_PLATFORM_TEST_STAY";
 const WAIT_ENV: &str = "CONSOLE_PLATFORM_TEST_WAIT";
-/// Which broker helper the launcher uses: unset for the real one, `none`, or `broken`.
+/// Which broker helper the launcher uses: unset for the real one, `none`, `broken`, or
+/// `copy` for the copy of this binary at [`HELPER_PATH_ENV`].
 const HELPER_ENV: &str = "CONSOLE_PLATFORM_TEST_HELPER";
+const HELPER_PATH_ENV: &str = "CONSOLE_PLATFORM_TEST_HELPER_PATH";
 const INHERIT_ENV: &str = "CONSOLE_PLATFORM_TEST_INHERIT";
 const MARK_ENV: &str = "CONSOLE_PLATFORM_TEST_MARK";
 
@@ -108,6 +110,16 @@ fn launcher() -> i32 {
             program: PathBuf::from(std::env::var_os("ComSpec").expect("ComSpec")),
             args: vec!["/d".into(), "/c".into(), "rem".into()],
         }),
+        // A helper whose path has spaces and whose arguments have spaces and quotes. The
+        // extra argument is a test filter that matches nothing.
+        Ok("copy") => {
+            let mut args = proc::helper_args();
+            args.push(r#"say "hi" twice"#.into());
+            Some(BrokerHelper {
+                program: PathBuf::from(std::env::var_os(HELPER_PATH_ENV).expect("helper path")),
+                args,
+            })
+        }
         _ => Some(helper()),
     };
     match spawn_detached_with(&daemon_command(&log), helper.as_ref()) {
@@ -321,7 +333,8 @@ fn job_probe() {
 struct JobCase {
     /// Kill-on-close jobs to put the launcher in, outermost first; `true` allows breakaway.
     jobs: &'static [bool],
-    /// The broker helper the launcher uses: `""` for the real one, `"none"`, or `"broken"`.
+    /// The broker helper the launcher uses: `""` for the real one, `"none"`, `"broken"`, or
+    /// `"copy"`.
     helper: &'static str,
     /// The `SpawnMethod` the launcher must report.
     method: &'static str,
@@ -346,6 +359,14 @@ fn run_job_case(dir: &Path, case: &JobCase) -> Result<(), String> {
         .stderr(Stdio::null());
     if !case.helper.is_empty() {
         command.env(HELPER_ENV, case.helper);
+    }
+    if case.helper == "copy" {
+        // A path with spaces and parentheses; quotes cannot occur in a Windows path.
+        let helper_dir = dir.join("helper dir (1)");
+        let helper = helper_dir.join("console helper.exe");
+        std::fs::create_dir(&helper_dir).map_err(|e| format!("create helper dir: {e}"))?;
+        std::fs::copy(this_exe(), &helper).map_err(|e| format!("copy helper: {e}"))?;
+        command.env(HELPER_PATH_ENV, &helper);
     }
     let mut launcher = ChildGuard(command.spawn().map_err(|e| format!("spawn launcher: {e}"))?);
     let stdout = Lines::spawn(launcher.0.stdout.take().unwrap());
@@ -519,4 +540,25 @@ fn a_failing_broker_falls_back_to_inside_job() {
     let log = std::fs::read_to_string(dir.path().join("daemon.log")).unwrap_or_default();
     let daemons = log.lines().filter(|line| line.contains("@@ daemon ")).count();
     assert!(daemons <= 1, "more than one daemon was started:\n{log}");
+}
+
+/// The broker's command line survives a helper path with spaces and helper arguments with
+/// spaces and quotes, end to end: WMI starts the right executable, and it finds its token.
+#[cfg(windows)]
+#[test]
+fn broker_helper_path_and_arguments_may_contain_spaces_and_quotes() {
+    let dir = tempfile::tempdir().unwrap();
+    let case = JobCase { jobs: &[false], helper: "copy", method: "Broker", survives: true };
+    run_job_case(dir.path(), &case).unwrap();
+}
+
+/// A broker helper that WMI's command line cannot carry is rejected before anything starts.
+#[test]
+fn broker_helper_with_control_characters_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("daemon.log");
+    let bad = BrokerHelper { program: this_exe(), args: vec!["line\nbreak".into()] };
+    let error = spawn_detached_with(&daemon_command(&log), Some(&bad)).unwrap_err();
+    assert!(matches!(error, SpawnError::InvalidCommand(_)), "{error:?}");
+    assert!(!log.exists(), "something was started");
 }

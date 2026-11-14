@@ -1,15 +1,22 @@
 //! Single daemon instance per user per release channel (spec §6.7 "Single instance").
 //!
-//! "The lock is a lock file on POSIX and a named mutex in the user's session namespace
-//! (`Local\console-<channel>`) on Windows."
+//! "The lock is a lock file on POSIX and a named mutex in the user's session namespace on
+//! Windows."
 //!
-//! * **Windows:** the lock is held by *existence* of the named mutex, not by mutex ownership.
-//!   Ownership belongs to a thread and would be abandoned when that thread exits; a handle
-//!   belongs to the process. The kernel destroys the object when the last handle is closed,
-//!   which also happens when the holder is killed.
-//! * **Linux / macOS:** `flock(LOCK_EX | LOCK_NB)` on `<runtime dir>/<channel>.lock`. The lock
-//!   belongs to the open file description and is released by the kernel when the holder dies.
-//!   The file itself is never deleted: unlinking a lock file races with the next acquirer.
+//! * **Windows:** the mutex is `Local\console-<channel>-<user SID hash>`. The spec's literal
+//!   name `Local\console-<channel>` has no user in it, so two users in one logon session
+//!   (`runas`) would exclude each other; the lead decided to add the hash (recorded in an ADR).
+//!   It is the hash in the pipe name of [`crate::ipc::endpoint_name`], so lock and endpoint
+//!   always name the same user and channel.
+//!
+//!   The lock is held by *existence* of the mutex, not by mutex ownership. Ownership belongs
+//!   to a thread and would be abandoned when that thread exits; a handle belongs to the
+//!   process. The kernel destroys the object when the last handle is closed, which also
+//!   happens when the holder is killed.
+//! * **Linux / macOS:** `flock(LOCK_EX | LOCK_NB)` on `<runtime dir>/<channel>.lock`, next to
+//!   the channel's socket (ADR-019). The lock belongs to the open file description and is
+//!   released by the kernel when the holder dies. The file itself is never deleted: unlinking
+//!   a lock file races with the next acquirer.
 
 use std::fmt;
 use std::io;
@@ -33,8 +40,8 @@ pub struct InstanceLock {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum InstanceError {
-    /// The lock object exists but this process may not open it: it belongs to another user or
-    /// elevation level in the same logon session.
+    /// The lock object exists but this process may not open it: it belongs to another
+    /// elevation level of the same user in the same logon session.
     #[error("the instance lock {name} belongs to a different security context")]
     AccessDenied {
         /// The native lock name.
@@ -43,6 +50,9 @@ pub enum InstanceError {
     /// `dirs.runtime` is `None` on a platform whose lock is a file.
     #[error("no runtime directory is configured for the instance lock file")]
     NoRuntimeDir,
+    /// The runtime directory could not be created or is not private (ADR-019).
+    #[error("instance lock: {0}")]
+    RuntimeDir(#[source] crate::dirs::DirsError),
     /// Any other OS failure.
     #[error("instance lock {name}: {source}")]
     Io {
@@ -57,11 +67,11 @@ pub enum InstanceError {
 impl InstanceLock {
     /// Tries to become the single instance for `channel`. Never blocks.
     ///
-    /// Returns `Ok(None)` when another live holder exists for this channel, in this or in
-    /// another process. Different channels never conflict.
+    /// Returns `Ok(None)` when another live holder exists for this channel and user, in this
+    /// or in another process. Different channels never conflict.
     ///
     /// On Linux and macOS the lock file lives in `dirs.runtime`, which is created (mode
-    /// `0700`) when missing. On Windows `dirs` is not used.
+    /// `0700`) when missing and refused when it is not private. On Windows `dirs` is not used.
     pub fn acquire(channel: &Channel, dirs: &Dirs) -> Result<Option<InstanceLock>, InstanceError> {
         acquire(channel, dirs)
     }
@@ -79,6 +89,20 @@ impl fmt::Debug for InstanceLock {
     }
 }
 
+/// `Local\console-<channel>-<user SID hash>`: the last component of the channel's pipe name,
+/// in the logon session's namespace.
+#[cfg(windows)]
+fn mutex_name(channel: &Channel) -> Result<String, InstanceError> {
+    let io = |source| InstanceError::Io { name: format!(r"Local\console-{channel}"), source };
+    let endpoint =
+        crate::ipc::endpoint_name(channel).map_err(|error| io(io::Error::other(error)))?;
+    // `\\.\pipe\console-<channel>-<hash>`; pipe names contain no further backslash.
+    let object = endpoint.rsplit('\\').next().filter(|name| !name.is_empty());
+    let object =
+        object.ok_or_else(|| io(io::Error::other("the endpoint name has no object name")))?;
+    Ok(format!(r"Local\{object}"))
+}
+
 #[cfg(windows)]
 fn acquire(channel: &Channel, _dirs: &Dirs) -> Result<Option<InstanceLock>, InstanceError> {
     use std::os::windows::io::{FromRawHandle, OwnedHandle};
@@ -91,8 +115,8 @@ fn acquire(channel: &Channel, _dirs: &Dirs) -> Result<Option<InstanceLock>, Inst
 
     use crate::dirs::win::io_error;
 
-    // Spec §6.7. Mutex names are case-sensitive; channel names are lowercase by construction.
-    let name = format!(r"Local\console-{channel}");
+    // Mutex names are case-sensitive; channel names and the hash are lowercase by construction.
+    let name = mutex_name(channel)?;
     let wide_name = HSTRING::from(name.as_str());
 
     // SAFETY: clearing the calling thread's last-error value has no preconditions.
@@ -121,16 +145,16 @@ fn acquire(channel: &Channel, _dirs: &Dirs) -> Result<Option<InstanceLock>, Inst
 #[cfg(unix)]
 fn acquire(channel: &Channel, dirs: &Dirs) -> Result<Option<InstanceLock>, InstanceError> {
     use std::io::Write;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
 
     use rustix::fs::{FlockOperation, flock};
 
     let runtime = dirs.runtime.as_ref().ok_or(InstanceError::NoRuntimeDir)?;
+    crate::dirs::ensure_private_runtime_dir(runtime).map_err(InstanceError::RuntimeDir)?;
     let path = runtime.join(format!("{channel}.lock"));
     let name = path.display().to_string();
     let io = |source| InstanceError::Io { name: name.clone(), source };
 
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(runtime).map_err(io)?;
     // std opens with O_CLOEXEC, so the lock is not inherited by the sessions' child processes.
     let mut file = std::fs::OpenOptions::new()
         .read(true)

@@ -97,6 +97,10 @@ pub struct Spawned {
 
 /// The executable that the Windows broker starts outside the launcher's job. It must call
 /// [`broker_helper_main`] before doing anything else.
+///
+/// Program and arguments travel through WMI as one command line, so they must be valid Unicode
+/// without control characters; anything else is rejected as [`SpawnError::InvalidCommand`].
+/// Spaces and quotes are fine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrokerHelper {
     /// Absolute path of the helper executable.
@@ -160,6 +164,9 @@ pub fn spawn_detached_with(
     helper: Option<&BrokerHelper>,
 ) -> Result<Spawned, SpawnError> {
     validate(cmd)?;
+    if let Some(helper) = helper {
+        validate_helper(helper)?;
+    }
     #[cfg(windows)]
     {
         win::spawn(cmd, helper)
@@ -224,6 +231,22 @@ fn validate(cmd: &DetachedCommand) -> Result<(), SpawnError> {
     Ok(())
 }
 
+/// Rejects a broker helper whose command line WMI could truncate or misread: a NUL or another
+/// control character (a line break ends the command line early), or text that is not Unicode.
+fn validate_helper(helper: &BrokerHelper) -> Result<(), SpawnError> {
+    if !helper.program.is_absolute() {
+        return Err(SpawnError::InvalidCommand("the broker helper must be an absolute path"));
+    }
+    let clean =
+        |text: &OsStr| text.to_str().is_some_and(|text| !text.chars().any(char::is_control));
+    if !clean(helper.program.as_os_str()) || !helper.args.iter().all(|arg| clean(arg)) {
+        return Err(SpawnError::InvalidCommand(
+            "the broker helper's path or arguments contain control characters or are not Unicode",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -259,6 +282,32 @@ mod tests {
         }
         let cmd = DetachedCommand { env: vec![("A".into(), "v\0".into())], ..command() };
         assert!(matches!(validate(&cmd), Err(SpawnError::InvalidCommand(_))));
+    }
+
+    #[test]
+    fn broker_helpers_are_validated() {
+        let exe = std::env::current_exe().unwrap();
+        let helper = |args: &[&str]| BrokerHelper {
+            program: exe.clone(),
+            args: args.iter().map(Into::into).collect(),
+        };
+        // Spaces, quotes, backslashes, and non-ASCII text are all expressible.
+        assert!(validate_helper(&helper(&["two words", "say \"hi\"", "back\\", "ünï"])).is_ok());
+        for bad in ["a\0b", "line\nbreak", "carriage\rreturn", "tab\tstop", "bell\u{7}", "\u{7f}"] {
+            let result = validate_helper(&helper(&["ok", bad]));
+            assert!(matches!(result, Err(SpawnError::InvalidCommand(_))), "{bad:?}");
+        }
+        let relative = BrokerHelper { program: "helper.exe".into(), args: Vec::new() };
+        assert!(matches!(validate_helper(&relative), Err(SpawnError::InvalidCommand(_))));
+        let mut path = exe.clone().into_os_string();
+        path.push("\n");
+        let broken = BrokerHelper { program: path.into(), args: Vec::new() };
+        assert!(matches!(validate_helper(&broken), Err(SpawnError::InvalidCommand(_))));
+
+        // And `spawn_detached_with` applies the check before it starts anything.
+        let bad = helper(&["line\nbreak"]);
+        let result = spawn_detached_with(&command(), Some(&bad));
+        assert!(matches!(result, Err(SpawnError::InvalidCommand(_))));
     }
 
     #[test]

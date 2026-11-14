@@ -9,6 +9,9 @@
 //! * in a hierarchy of nested jobs the child breaks away only "until it reaches a job that does
 //!   not permit breakaway", so a successful breakaway can still leave the child in an outer
 //!   job. That is why the child is created suspended and checked before it is allowed to run.
+//!
+//! Every process is created suspended and owned by a guard that terminates it unless it is
+//! resumed, so no error path leaves a suspended process behind.
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -27,9 +30,9 @@ use windows::Win32::System::Threading::{
     CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED,
     CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS, DeleteProcThreadAttributeList,
     EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, InitializeProcThreadAttributeList,
-    LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION,
-    ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
-    UpdateProcThreadAttribute,
+    LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
+    STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR};
 
@@ -70,7 +73,17 @@ pub(super) fn spawn(
     helper: Option<&BrokerHelper>,
 ) -> Result<Spawned, SpawnError> {
     let plan = Plan::new(cmd)?;
-    let outcome = start(&plan, helper)?;
+    let outcome = match start(&plan, helper, &|_| true) {
+        Ok(outcome) => outcome,
+        Err(StartFailure::Error(error)) => return Err(error),
+        // Unreachable with a commit function that always agrees; reported rather than assumed.
+        Err(StartFailure::NotCommitted) => {
+            return Err(SpawnError::Start {
+                program: cmd.program.clone(),
+                source: io::Error::other("the start was not committed"),
+            });
+        }
+    };
     tracing::debug!(
         pid = outcome.pid,
         method = %outcome.method,
@@ -234,31 +247,40 @@ impl Stdio {
     }
 }
 
-/// A process created by [`create`].
-struct Created {
+/// A process created by [`create`]: suspended, and terminated on drop unless [`resume`]d.
+///
+/// [`resume`]: Suspended::resume
+struct Suspended {
     process: OwnedHandle,
     thread: OwnedHandle,
     pid: u32,
+    /// Whether dropping the value must terminate the process.
+    armed: bool,
 }
 
-impl Created {
+impl Suspended {
     fn process(&self) -> HANDLE {
         HANDLE(self.process.as_raw_handle())
     }
 
-    /// Lets a process created with `CREATE_SUSPENDED` run.
-    fn resume(&self) -> io::Result<()> {
+    /// Lets the process run and gives up ownership of it. On failure the process is
+    /// terminated (by the drop).
+    fn resume(mut self) -> io::Result<()> {
         // SAFETY: `thread` is the open handle of the new process's main thread.
         if unsafe { ResumeThread(HANDLE(self.thread.as_raw_handle())) } == u32::MAX {
-            let error = io::Error::last_os_error();
-            self.terminate();
-            return Err(error);
+            return Err(io::Error::last_os_error());
         }
+        self.armed = false;
         Ok(())
     }
+}
 
-    /// Ends a process that was never allowed to run.
-    fn terminate(&self) {
+impl Drop for Suspended {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        // The process has not run a single instruction of its program.
         // SAFETY: `process` is an open handle with full access to the process we created.
         if let Err(error) = unsafe { TerminateProcess(self.process(), 1) } {
             tracing::warn!(pid = self.pid, %error, "cannot terminate a suspended process");
@@ -277,14 +299,9 @@ impl Drop for AttributeListGuard {
     }
 }
 
-/// Calls `CreateProcessW` with the spec §6.7 flags. The new process inherits exactly the two
-/// handles in `stdio`.
-fn create(
-    plan: &Plan,
-    stdio: &Stdio,
-    breakaway: bool,
-    suspended: bool,
-) -> Result<Created, io::Error> {
+/// Calls `CreateProcessW` with the spec §6.7 flags, plus `CREATE_SUSPENDED`. The new process
+/// inherits exactly the two handles in `stdio`.
+fn create(plan: &Plan, stdio: &Stdio, breakaway: bool) -> Result<Suspended, io::Error> {
     let handles = [HANDLE(stdio.nul.as_raw_handle()), HANDLE(stdio.log.as_raw_handle())];
 
     let mut size = 0usize;
@@ -327,12 +344,10 @@ fn create(
     let mut flags = DETACHED_PROCESS
         | CREATE_NEW_PROCESS_GROUP
         | CREATE_UNICODE_ENVIRONMENT
-        | EXTENDED_STARTUPINFO_PRESENT;
+        | EXTENDED_STARTUPINFO_PRESENT
+        | CREATE_SUSPENDED;
     if breakaway {
         flags |= CREATE_BREAKAWAY_FROM_JOB;
-    }
-    if suspended {
-        flags |= CREATE_SUSPENDED;
     }
 
     // `CreateProcessW` may modify the command line in place.
@@ -364,13 +379,23 @@ fn create(
             OwnedHandle::from_raw_handle(info.hThread.0),
         )
     };
-    Ok(Created { process, thread, pid: info.dwProcessId })
+    Ok(Suspended { process, thread, pid: info.dwProcessId, armed: true })
 }
 
 /// Whether the current process is a member of any job.
 pub(super) fn current_process_in_job() -> io::Result<bool> {
     // SAFETY: `GetCurrentProcess` returns a pseudo-handle that is always valid.
     in_any_job(unsafe { GetCurrentProcess() })
+}
+
+/// Whether the process with this ID is a member of any job.
+pub(super) fn pid_in_job(pid: u32) -> io::Result<bool> {
+    // SAFETY: no pointers are passed; failure is returned.
+    let process =
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.map_err(io_error)?;
+    // SAFETY: on success the handle is open and owned by this function.
+    let process = unsafe { OwnedHandle::from_raw_handle(process.0) };
+    in_any_job(HANDLE(process.as_raw_handle()))
 }
 
 /// Whether `process` is a member of any job.
@@ -382,33 +407,65 @@ fn in_any_job(process: HANDLE) -> io::Result<bool> {
     Ok(result.as_bool())
 }
 
+/// Why [`start`] started nothing.
+#[derive(Debug)]
+pub(super) enum StartFailure {
+    /// The OS refused.
+    Error(SpawnError),
+    /// The process was created, but the `commit` function did not let it run; it was
+    /// terminated before it executed anything.
+    NotCommitted,
+}
+
+/// The method to report for a process that the broker started: `Broker` only when the process
+/// really is outside every job (spec §6.7: "never inside a job that the GUI or its launcher
+/// could close").
+pub(super) fn brokered_method(in_job: bool) -> SpawnMethod {
+    if in_job { SpawnMethod::InsideJob } else { SpawnMethod::Broker }
+}
+
 /// Starts `plan` so that it survives the closing of every job this process is in, through
 /// `helper` if necessary. `None` disables the broker; the broker helper itself passes `None`.
-pub(super) fn start(plan: &Plan, helper: Option<&BrokerHelper>) -> Result<Outcome, SpawnError> {
-    let start_error = |source| SpawnError::Start { program: plan.program_path(), source };
-    let stdio = Stdio::open(plan)?;
+///
+/// When this process creates the program itself, `commit` is asked once, with the process
+/// still suspended, whether it may run. A refusal terminates it and yields
+/// [`StartFailure::NotCommitted`]. The broker helper uses this to honour a cancellation by its
+/// launcher; see `broker.rs`.
+pub(super) fn start(
+    plan: &Plan,
+    helper: Option<&BrokerHelper>,
+    commit: &dyn Fn(&Outcome) -> bool,
+) -> Result<Outcome, StartFailure> {
+    let start_error =
+        |source| StartFailure::Error(SpawnError::Start { program: plan.program_path(), source });
+    let run = |created: Suspended, method: SpawnMethod, in_job: bool| {
+        let outcome = Outcome { pid: created.pid, method, in_job };
+        if !commit(&outcome) {
+            // Dropping `created` terminates the process.
+            return Err(StartFailure::NotCommitted);
+        }
+        created.resume().map_err(start_error)?;
+        Ok(outcome)
+    };
+    let stdio = Stdio::open(plan).map_err(StartFailure::Error)?;
 
     if !current_process_in_job().map_err(start_error)? {
         // The breakaway flag is part of the spec §6.7 flag set; it has no effect outside a job.
-        let created = create(plan, &stdio, true, false).map_err(start_error)?;
-        return Ok(Outcome { pid: created.pid, method: SpawnMethod::NotInJob, in_job: false });
+        let created = create(plan, &stdio, true).map_err(start_error)?;
+        return run(created, SpawnMethod::NotInJob, false);
     }
 
     // In a job. Try to break away, but do not let the process run before we know where it is.
-    let partial_breakaway = match create(plan, &stdio, true, true) {
+    let partial_breakaway = match create(plan, &stdio, true) {
         Ok(created) => {
+            // On an error here, dropping `created` terminates the suspended process.
             if !in_any_job(created.process()).map_err(start_error)? {
-                created.resume().map_err(start_error)?;
-                return Ok(Outcome {
-                    pid: created.pid,
-                    method: SpawnMethod::Breakaway,
-                    in_job: false,
-                });
+                return run(created, SpawnMethod::Breakaway, false);
             }
             // It left the inner job(s), but an outer job does not permit breakaway. It has not
             // run yet; end it now rather than keep a suspended process around while the
             // broker works.
-            created.terminate();
+            drop(created);
             true
         }
         // The immediate job does not permit breakaway.
@@ -425,13 +482,14 @@ pub(super) fn start(plan: &Plan, helper: Option<&BrokerHelper>) -> Result<Outcom
                     helper_method = %report.outcome.method,
                     "the broker helper started the process"
                 );
-                if report.outcome.in_job {
-                    tracing::warn!(
-                        pid = report.outcome.pid,
-                        "the broker started the process inside a job of its own"
-                    );
+                // Do not take the helper's word for it: look at the process itself. If it is
+                // gone already, the helper's report is all there is.
+                let pid = report.outcome.pid;
+                let in_job = report.outcome.in_job || pid_in_job(pid).unwrap_or(false);
+                if in_job {
+                    tracing::warn!(pid, "the broker started the process, but it is in a job");
                 }
-                return Ok(Outcome { method: SpawnMethod::Broker, ..report.outcome });
+                return Ok(Outcome { pid, method: brokered_method(in_job), in_job });
             }
             Err(error) => {
                 tracing::warn!(%error, "detach broker failed; starting inside the launcher's job");
@@ -444,8 +502,8 @@ pub(super) fn start(plan: &Plan, helper: Option<&BrokerHelper>) -> Result<Outcom
     }
 
     // Could not escape. Still leave as many jobs as the hierarchy permits.
-    let created = create(plan, &stdio, partial_breakaway, false).map_err(start_error)?;
-    Ok(Outcome { pid: created.pid, method: SpawnMethod::InsideJob, in_job: true })
+    let created = create(plan, &stdio, partial_breakaway).map_err(start_error)?;
+    run(created, SpawnMethod::InsideJob, true)
 }
 
 #[cfg(test)]
@@ -491,6 +549,84 @@ mod tests {
         let dir = system_directory().unwrap();
         assert_eq!(dir.last(), Some(&0));
         assert!(from_wide(&dir).is_dir());
+    }
+
+    fn cmd_plan(text: &str, log: &std::path::Path) -> Plan {
+        let system = std::env::var_os("SystemRoot").expect("SystemRoot");
+        let cmd = DetachedCommand {
+            program: std::path::Path::new(&system).join("System32").join("cmd.exe"),
+            args: vec!["/d".into(), "/c".into(), format!("echo {text}").into()],
+            env: Vec::new(),
+            cwd: None,
+            log_file: log.to_owned(),
+        };
+        Plan::new(&cmd).unwrap()
+    }
+
+    fn wait_for_text(log: &std::path::Path, text: &str) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
+            if std::fs::read_to_string(log).unwrap_or_default().contains(text) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        false
+    }
+
+    /// Whether a process with this ID exists and has not exited.
+    fn is_running(pid: u32) -> bool {
+        use windows::Win32::Foundation::WAIT_TIMEOUT;
+        use windows::Win32::System::Threading::{PROCESS_SYNCHRONIZE, WaitForSingleObject};
+
+        // SAFETY: no pointers are passed; failure is handled.
+        let Ok(handle) = (unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }) else {
+            return false;
+        };
+        // SAFETY: the handle was just opened and is owned here.
+        let handle = unsafe { OwnedHandle::from_raw_handle(handle.0) };
+        // SAFETY: `handle` is open with SYNCHRONIZE access.
+        unsafe { WaitForSingleObject(HANDLE(handle.as_raw_handle()), 0) == WAIT_TIMEOUT }
+    }
+
+    /// A process that is not committed never runs: it is created suspended and terminated.
+    #[test]
+    fn an_uncommitted_process_never_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("out.log");
+        let asked = std::cell::Cell::new(None);
+        let result = start(&cmd_plan("must-not-run", &log), None, &|outcome| {
+            asked.set(Some(outcome.pid));
+            false
+        });
+        assert!(matches!(result, Err(StartFailure::NotCommitted)), "{result:?}");
+        let pid = asked.get().expect("commit was asked");
+        // The process is gone...
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while is_running(pid) {
+            assert!(std::time::Instant::now() < deadline, "the uncommitted process is alive");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // ...and it wrote nothing.
+        assert_eq!(std::fs::read_to_string(&log).unwrap_or_default(), "");
+    }
+
+    /// The same plan, committed, runs and writes to its log.
+    #[test]
+    fn a_committed_process_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("out.log");
+        let outcome = start(&cmd_plan("did-run", &log), None, &|_| true).unwrap();
+        assert_ne!(outcome.pid, 0);
+        assert!(wait_for_text(&log, "did-run"));
+    }
+
+    /// Spec §6.7: a daemon that ended up in a job is never reported as brokered.
+    #[test]
+    fn a_brokered_process_in_a_job_is_reported_as_inside_job() {
+        assert_eq!(brokered_method(false), SpawnMethod::Broker);
+        assert_eq!(brokered_method(true), SpawnMethod::InsideJob);
+        assert!(pid_in_job(std::process::id()).is_ok());
     }
 
     #[test]
