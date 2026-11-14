@@ -8,10 +8,11 @@ mod fetching;
 mod frames;
 mod props;
 mod sequence;
+mod trust;
 
 use std::time::Duration;
 
-use console_domain::{BlockId, BlockKind, DocumentId};
+use console_domain::{BlockId, BlockKind, DocumentId, Trust};
 use console_protocol::pb;
 use pb::document_op::Op as Wire;
 
@@ -172,6 +173,24 @@ pub(super) fn rows_op(
 
 pub(super) fn scroll_top(n: u64) -> pb::DocumentOp {
     op(Wire::ScrollBlockToTop(id_bytes(n)))
+}
+
+/// A `verification_lost` op (contract C-1.3) with the wire value `reason`.
+pub(super) fn lost(reason: i32) -> pb::DocumentOp {
+    op(Wire::VerificationLost(pb::VerificationLost { reason }))
+}
+
+/// `block` with the label `Unverified`.
+pub(super) fn unverified(block: pb::BlockInfo) -> pb::BlockInfo {
+    pb::BlockInfo { trust: pb::Trust::Unverified as i32, ..block }
+}
+
+/// The label of every block, in document order.
+pub(super) fn labels(view: &DocumentView) -> Vec<(BlockId, Trust)> {
+    order(view)
+        .into_iter()
+        .map(|id| (id, view.block(id).expect("an indexed block").trust))
+        .collect()
 }
 
 pub(super) fn delta(seq: u64, ops: Vec<pb::DocumentOp>) -> pb::DocumentDelta {
@@ -414,6 +433,8 @@ pub(super) struct Daemon {
     next_block: u64,
     /// Makes the text of every written row unique.
     stamp: u64,
+    /// The session lost its verified channel: no block is verified, now or later (C-1.3).
+    pub lost: bool,
 }
 
 impl Default for Daemon {
@@ -428,6 +449,7 @@ impl Default for Daemon {
             pending: Vec::new(),
             next_block: 0,
             stamp: 0,
+            lost: false,
         }
     }
 }
@@ -472,6 +494,8 @@ impl Daemon {
         self.next_block += 1;
         let mut block = if is_active { active(n, rows as u64) } else { info(n, rows as u64) };
         block.kind = kind.to_owned();
+        // After the loss no block of the document is reported as verified.
+        let verified = verified && !self.lost;
         block.trust = if verified { pb::Trust::Verified } else { pb::Trust::Unverified } as i32;
         if kind == BlockKind::Command.id() {
             block.command = Some(pb::CommandMeta {
@@ -609,6 +633,20 @@ impl Daemon {
             changed_rows: written,
             cursor: Some(cursor),
         })));
+    }
+
+    /// The session's verified channel can no longer be trusted: relabels every block, at
+    /// its revision, and says so once in the stream (contract C-1.3). The engine reports the
+    /// loss once; a second call does nothing.
+    pub fn lose_verification(&mut self, reason: i32) {
+        if self.lost {
+            return;
+        }
+        self.lost = true;
+        for block in &mut self.blocks {
+            block.info.trust = pb::Trust::Unverified as i32;
+        }
+        self.pending.push(lost(reason));
     }
 
     /// An op a newer daemon might send: no body this build knows.
