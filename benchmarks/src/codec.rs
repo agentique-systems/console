@@ -54,8 +54,11 @@ const MIN_STEPS_PER_SAMPLE: u32 = 200;
 /// Upper bound for the calibrated batch size.
 const MAX_BATCH: u64 = 1 << 20;
 
-/// Samples taken per candidate batch size during calibration.
+/// Fewest samples taken per candidate batch size during calibration.
 const CALIBRATION_RUNS: u32 = 5;
+
+/// Shortest time spent sampling one candidate batch size during calibration.
+const CALIBRATION_WINDOW: Duration = Duration::from_millis(20);
 
 /// Why a codec measurement could not be completed. Every variant fails the run: a benchmark
 /// that measured something else than intended must not produce a number.
@@ -320,8 +323,12 @@ impl Run<'_> {
     }
 
     /// The smallest power-of-two batch whose sample lasts at least `MIN_STEPS_PER_SAMPLE`
-    /// timer steps. Judged by the fastest of `CALIBRATION_RUNS` samples after one warm-up
-    /// sample, so that a preempted sample cannot make the batch too small.
+    /// timer steps.
+    ///
+    /// Each candidate is judged by its fastest sample over a window of at least
+    /// `CALIBRATION_RUNS` samples and `CALIBRATION_WINDOW`: on a shared machine a burst of
+    /// outside load slows several consecutive samples, and a batch chosen from slow samples
+    /// would be too small and differ from run to run.
     fn calibrate_batch(
         &self,
         mut run_batch: impl FnMut(u64) -> Result<Duration, CodecBenchError>,
@@ -329,10 +336,14 @@ impl Run<'_> {
         let target = self.timer.min_sample();
         let mut batch = 1u64;
         loop {
+            // Warm caches and buffers for this batch size.
             run_batch(batch)?;
+            let window = Instant::now();
             let mut fastest = Duration::MAX;
-            for _ in 0..CALIBRATION_RUNS {
+            let mut runs = 0u32;
+            while runs < CALIBRATION_RUNS || window.elapsed() < CALIBRATION_WINDOW {
                 fastest = fastest.min(run_batch(batch)?);
+                runs += 1;
             }
             if fastest >= target || batch >= MAX_BATCH {
                 return Ok(batch);
