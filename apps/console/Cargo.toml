@@ -8,6 +8,11 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+anyhow.workspace = true
+clap.workspace = true
+console-protocol.workspace = true
+# All GPUI code lives in console-ui (spec §7.1); this binary does not depend on GPUI itself.
+console-ui.workspace = true
 
 [lints]
 workspace = true
