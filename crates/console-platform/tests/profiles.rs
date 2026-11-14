@@ -1412,62 +1412,108 @@ fn any_fake() -> impl Strategy<Value = (Fake, HostOs)> {
     let passwd = prop::option::of(any_path());
     let etc_shells =
         prop::option::of(prop::collection::vec(any_path(), 0..8).prop_map(|l| l.join("\n")));
-    let all_files = prop::bool::weighted(0.15);
+    // `(every file exists, start from a machine's standard environment)`.
+    let flags = (prop::bool::weighted(0.15), any::<bool>());
 
-    (os, env, files, dirs, git_values, lxss_default, distros, passwd, etc_shells, all_files)
-        .prop_map(
-            |(
-                os,
-                env,
-                files,
-                dirs,
-                git_values,
-                lxss_default,
-                distros,
-                passwd,
-                etc_shells,
-                all_files,
-            )| {
-                let mut fake = Fake {
-                    windows: os == HostOs::Windows,
-                    all_files,
-                    passwd,
-                    etc_shells,
-                    ..Fake::default()
-                };
-                for (name, value) in env {
-                    fake = fake.env(name, &value);
-                }
-                for path in files {
-                    fake = fake.file(&path);
-                }
-                for (parent, names) in dirs {
-                    let names: Vec<&str> = names.iter().map(String::as_str).collect();
-                    fake = fake.dir(&parent, &names);
-                }
-                for (hive, key, value) in git_values {
-                    fake = fake.value(hive, key, "InstallPath", value);
-                }
-                if let Some(value) = lxss_default {
-                    fake = fake.value(RegHive::CurrentUser, LXSS, "DefaultDistribution", value);
-                }
-                if let Some(distros) = distros {
-                    let guids: Vec<&str> = distros.iter().map(|(guid, _)| guid.as_str()).collect();
-                    fake = fake.subkeys(RegHive::CurrentUser, LXSS, &guids);
-                    for (guid, values) in &distros {
-                        for (name, value) in values {
-                            fake = fake.value(
-                                RegHive::CurrentUser,
-                                &format!("{LXSS}\\{guid}"),
-                                name,
-                                value.clone(),
-                            );
-                        }
+    (os, env, files, dirs, git_values, lxss_default, distros, passwd, etc_shells, flags).prop_map(
+        |(
+            os,
+            env,
+            files,
+            dirs,
+            git_values,
+            lxss_default,
+            distros,
+            passwd,
+            etc_shells,
+            (all_files, standard_env),
+        )| {
+            let base = match (standard_env, os) {
+                (false, _) => Fake::default(),
+                (true, HostOs::Windows) => Fake::windows(),
+                (true, HostOs::Linux | HostOs::MacOs) => Fake::unix(),
+            };
+            let mut fake =
+                Fake { windows: os == HostOs::Windows, all_files, passwd, etc_shells, ..base };
+            for (name, value) in env {
+                fake = fake.env(name, &value);
+            }
+            for path in files {
+                fake = fake.file(&path);
+            }
+            for (parent, names) in dirs {
+                let names: Vec<&str> = names.iter().map(String::as_str).collect();
+                fake = fake.dir(&parent, &names);
+            }
+            for (hive, key, value) in git_values {
+                fake = fake.value(hive, key, "InstallPath", value);
+            }
+            if let Some(value) = lxss_default {
+                fake = fake.value(RegHive::CurrentUser, LXSS, "DefaultDistribution", value);
+            }
+            if let Some(distros) = distros {
+                let guids: Vec<&str> = distros.iter().map(|(guid, _)| guid.as_str()).collect();
+                fake = fake.subkeys(RegHive::CurrentUser, LXSS, &guids);
+                for (guid, values) in &distros {
+                    for (name, value) in values {
+                        fake = fake.value(
+                            RegHive::CurrentUser,
+                            &format!("{LXSS}\\{guid}"),
+                            name,
+                            value.clone(),
+                        );
                     }
                 }
-                (fake, os)
-            },
-        )
+            }
+            (fake, os)
+        },
+    )
+}
+
+/// The property test below is only worth something if the generated views reach every rule.
+/// With a fixed seed, the generator must produce every kind of profile on every OS.
+#[test]
+fn the_generator_reaches_every_kind_of_profile() {
+    use proptest::strategy::ValueTree;
+    use proptest::test_runner::TestRunner;
+
+    let mut runner = TestRunner::deterministic();
+    let strategy = any_fake();
+    let mut seen = BTreeSet::new();
+    let mut warned = false;
+    for _ in 0..3000 {
+        let (fake, os) = strategy.new_tree(&mut runner).expect("the strategy generates").current();
+        let detection = detect_with(&fake, os);
+        warned |= detection.warnings.iter().any(|warning| warning.contains("Lxss"));
+        for found in detection.profiles {
+            seen.insert(format!(
+                "{os:?} {:?} {:?} hidden={}",
+                found.source, found.family, found.hidden
+            ));
+        }
+    }
+    let mut expected: Vec<String> = [
+        "HostShell Pwsh",
+        "HostShell WindowsPowerShell",
+        "HostShell Cmd",
+        "GitBash Bash",
+        "Msys2 Bash",
+        "Wsl Other",
+    ]
+    .iter()
+    .map(|kind| format!("Windows {kind} hidden=false"))
+    .collect();
+    expected.push("Windows Wsl Other hidden=true".to_owned());
+    for os in ["Linux", "MacOs"] {
+        for family in ["Bash", "Zsh", "Fish", "Pwsh", "Other"] {
+            expected.push(format!("{os} HostShell {family} hidden=false"));
+        }
+    }
+    for kind in &expected {
+        assert!(seen.contains(kind), "never generated: {kind}; seen: {seen:#?}");
+    }
+    assert_eq!(seen.len(), expected.len(), "unexpected kinds: {seen:#?}");
+    assert!(warned, "no generated registry produced a warning");
 }
 
 proptest! {
