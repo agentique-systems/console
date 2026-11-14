@@ -2,3 +2,63 @@
 //!
 //! Hides the selected VT library (ADR-011) behind Console's own types so it can be
 //! replaced. UI crates never see VT-library internals (spec §12).
+//!
+//! The crate has two parts, both sans-I/O:
+//!
+//! * [`MarkerScanner`] splits a PTY byte stream into plain VT bytes and markers (OSC 133,
+//!   OSC 7, a private OSC, APC) at their exact byte positions (spec §5.3, §5.4).
+//! * [`VtScreen`] is one VT screen: an active block region or the alt-screen context of a
+//!   session (spec §5.5, §5.7). [`DefaultScreen`] is the backend chosen in ADR-011.
+//!
+//! A session wires them together like this (the block controller of spec §5.3 decides which
+//! screen is active; that logic lives in `console-blocks`):
+//!
+//! ```
+//! use console_terminal::{Chunk, DefaultScreen, MarkerScanner, ScreenOptions, VtScreen};
+//!
+//! let mut scanner = MarkerScanner::default();
+//! let mut screen = DefaultScreen::new(80, 24, ScreenOptions::default())?;
+//! let mut markers = Vec::new();
+//! for chunk in scanner.feed(b"\x1b]133;C\x07hello\r\n\x1b[6n") {
+//!     match chunk {
+//!         Chunk::Vt(bytes) => screen.feed(bytes),
+//!         Chunk::Marker(marker) => markers.push(marker),
+//!     }
+//! }
+//! assert_eq!(markers.len(), 1);
+//! assert_eq!(screen.row(0).text, "hello");
+//! assert_eq!(screen.take_replies(), b"\x1b[2;1R"); // written back to the PTY by the caller
+//! # Ok::<(), console_terminal::ScreenError>(())
+//! ```
+
+#![forbid(unsafe_code)]
+
+#[cfg(feature = "alacritty")]
+mod alacritty;
+#[cfg(feature = "ghostty")]
+mod ghostty;
+mod scanner;
+mod screen;
+
+#[cfg(test)]
+mod conformance;
+
+#[cfg(feature = "alacritty")]
+pub use crate::alacritty::AlacrittyScreen;
+#[cfg(feature = "ghostty")]
+pub use crate::ghostty::GhosttyScreen;
+pub use crate::scanner::{
+    Chunk, Feed, Marker, MarkerScanner, MarkerSource, Osc133Kind, SCAN_OVERHEAD, ScanLimits, Tail,
+};
+pub use crate::screen::{
+    Attrs, Color, CursorShape, CursorState, MIN_COLS, MIN_ROWS, Modes, MouseEncoding,
+    MouseTracking, Row, ScreenError, ScreenOptions, Scrolled, Style, StyleRun, VtScreen,
+};
+
+/// The VT backend Console builds on (ADR-011).
+#[cfg(feature = "alacritty")]
+pub type DefaultScreen = AlacrittyScreen;
+
+/// The VT backend Console builds on (ADR-011).
+#[cfg(all(feature = "ghostty", not(feature = "alacritty")))]
+pub type DefaultScreen = GhosttyScreen;
