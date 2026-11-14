@@ -960,7 +960,7 @@ impl Worker {
     /// Gives up the pseudoterminal and collects the session's other threads. With `kill`,
     /// what is left of the session's processes is ended first.
     fn close_pty(&mut self, kill: bool) {
-        self.shared.input.close();
+        let writing = self.shared.input.close();
         let pty = self.pty.take();
         if kill && let Some(pty) = &pty {
             let _ = pty.kill();
@@ -973,12 +973,15 @@ impl Worker {
         // The last reference: the pseudoterminal goes away after its reader has reached the
         // end (`console_pty::Pty` "keep the `Pty` until its reader has returned `Ok(0)`").
         drop(pty);
-        for thread in [self.reader.take(), self.writer.take()].into_iter().flatten() {
-            if !self.reader_abandoned {
+        // A thread that is blocked on a terminal which a foreign process holds ends when that
+        // process lets go: it is counted, never joined. That is the reader of an abandoned
+        // terminal, and its writer if it was inside a write (otherwise it has seen the close).
+        let threads = [(self.reader.take(), true), (self.writer.take(), writing)];
+        for (thread, may_be_blocked) in threads {
+            let Some(thread) = thread else { continue };
+            if !(self.reader_abandoned && may_be_blocked) {
                 let _ = thread.join();
             } else if !thread.is_finished() {
-                // Blocked on a terminal a foreign process holds; it ends when that process
-                // lets go. Counted, never joined.
                 self.runtime.thread_abandoned();
             }
         }

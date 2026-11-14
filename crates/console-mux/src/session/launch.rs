@@ -42,7 +42,7 @@ use console_platform::procenv::{
 };
 use console_pty::{PtyError, PtySize, SpawnSpec};
 use console_shell::{
-    BootstrapToken, InjectionRequest, IntegrationLevel, detect_shell, is_reserved_env,
+    BootstrapToken, InjectionRequest, IntegrationLevel, TOKEN_ENV, detect_shell, is_reserved_env,
     plan_injection,
 };
 
@@ -275,6 +275,9 @@ pub(crate) fn launch(
     if level == IntegrationLevel::None {
         return spawn_plain(PlainReason::NotAvailable);
     }
+    // A plan carries the token exactly when a script will be there to take it (`cmd.exe`
+    // has none): only then is there a verified channel, and a verifier for it.
+    let has_verified_channel = plan.env.iter().any(|(name, _)| name == TOKEN_ENV);
     if write_plan_files(&config.integration_dir, &plan.files).is_err() {
         tracing::warn!(session = %config.id, "integration not prepared; starting without it");
         return spawn_plain(PlainReason::NotPrepared);
@@ -299,14 +302,16 @@ pub(crate) fn launch(
     };
     match spawned {
         Ok(pty) => {
-            let verifier = deps.verifier.verifier(IntegratedLaunch {
-                session: config.id,
-                token,
-                pid: pty.control.pid(),
-                shell,
-                level,
+            let verifier = has_verified_channel.then(|| {
+                deps.verifier.verifier(IntegratedLaunch {
+                    session: config.id,
+                    token,
+                    pid: pty.control.pid(),
+                    shell,
+                    level,
+                })
             });
-            Ok(Launched { pty, path: LaunchPath::Integrated(level), verifier: Some(verifier) })
+            Ok(Launched { pty, path: LaunchPath::Integrated(level), verifier })
         }
         Err(error) if refused_by_os(&error) => {
             // ADR-008 Amendment B: stop at the first refusal, try no variant of the

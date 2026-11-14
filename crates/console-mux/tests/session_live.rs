@@ -392,6 +392,8 @@ fn a_shell_runs_a_typed_command_and_exits_with_its_code() {
         LaunchPath::Plain(PlainReason::NotAvailable)
     };
     assert_eq!(running.launch, Some(expected));
+    // Neither has a verified channel: cmd has no script that could take a token.
+    assert_eq!(running.verification, SessionVerification::Unavailable);
     wait_ready(&session, integrated);
 
     type_line(&session, "echo hi");

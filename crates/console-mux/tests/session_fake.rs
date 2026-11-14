@@ -727,9 +727,9 @@ fn a_terminal_that_stays_open_after_a_forced_end_is_given_up_after_the_grace() {
     assert!(exited.output_incomplete, "the end of the output was never seen");
     assert_eq!(all_rows(&session), ["before"]);
 
-    // The reader is still blocked on the terminal, and is accounted for.
+    // The reader is still blocked on the terminal, and is accounted for: it and the worker.
     let stats = fx.runtime.stats();
-    assert!((1..=2).contains(&stats.abandoned_threads), "{stats:?}");
+    assert_eq!((stats.abandoned_threads, stats.threads), (1, 2), "{stats:?}");
     // Whatever the foreign process still writes is taken out of the terminal and dropped.
     assert!(pty.emit(b"late\r\n"));
     wait_until("the late output to be taken", || pty.taken() == 14);
@@ -1395,6 +1395,27 @@ fn a_shell_that_announced_itself_keeps_its_channel_past_the_deadline() {
     };
     assert_eq!(plain.info().verification, SessionVerification::Unavailable);
     assert_eq!(plain_seen.infos().len(), 1);
+}
+
+/// `cmd.exe` is integrated through its prompt and has no script that could take a token:
+/// it gets none, and it has no verified channel that could be lost.
+#[test]
+fn a_shell_that_is_integrated_without_a_token_has_no_verified_channel() {
+    let fx = fixture(FakeOptions::default());
+    let mut config = fx.config("cmd.exe", &[]);
+    config.limits.hello_timeout = Duration::from_millis(50);
+    let (session, seen) = fx.start_with(config, None);
+    let running = seen.wait_state(SessionState::Running);
+    assert_eq!(running.launch, Some(LaunchPath::Integrated(IntegrationLevel::Partial)));
+    assert_eq!(running.verification, SessionVerification::Unavailable);
+    let spec = &fx.host.specs()[0];
+    assert!(env_value(spec, "PROMPT").is_some(), "the plan's prompt markers");
+    assert_eq!(env_value(spec, TOKEN_ENV), None);
+    assert!(fx.verifiers.0.launches.lock().unwrap().is_empty(), "no verifier was made");
+    // No deadline runs for it.
+    std::thread::sleep(Duration::from_millis(250));
+    assert_eq!(session.info().verification, SessionVerification::Unavailable);
+    assert_eq!(seen.infos().len(), 1);
 }
 
 // ---------------------------------------------------------------------------------------

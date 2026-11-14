@@ -46,6 +46,8 @@ struct State {
     refusing: bool,
     /// The writer thread must end.
     closed: bool,
+    /// The writer thread is inside a write to the terminal.
+    writing: bool,
     /// The client that focused the session most recently.
     focused: Option<ClientId>,
     /// The client whose resizes apply (spec §6.3).
@@ -184,13 +186,16 @@ impl InputQueue {
     }
 
     /// Ends the input side: input is refused, unwritten input is forgotten, and the writer
-    /// thread returns as soon as it is not inside a write.
-    pub(crate) fn close(&self) {
+    /// thread returns as soon as it is not inside a write. Returns whether it is inside one
+    /// right now (it then returns when the terminal takes or refuses the bytes).
+    pub(crate) fn close(&self) -> bool {
         let mut state = self.state();
         self.refuse(&mut state);
         state.closed = true;
+        let writing = state.writing;
         drop(state);
         self.wake.notify_all();
+        writing
     }
 
     pub(crate) fn counters(&self) -> InputCounters {
@@ -221,9 +226,11 @@ impl InputQueue {
                         return;
                     }
                     if !state.replies.is_empty() {
+                        state.writing = true;
                         break Job::Replies(std::mem::take(&mut state.replies));
                     }
                     if let Some(chunk) = state.chunks.pop_front() {
+                        state.writing = true;
                         break Job::Input(chunk);
                     }
                     state = self.wake.wait(state).unwrap_or_else(PoisonError::into_inner);
@@ -251,8 +258,11 @@ impl InputQueue {
                 }
             } else {
                 state.queued_bytes = state.queued_bytes.saturating_sub(bytes.len());
-                state.written += 1;
+                if written.is_ok() {
+                    state.written += 1;
+                }
             }
+            state.writing = false;
             if let Err(error) = &written {
                 // Expected when the session ends; the kind says nothing about the content.
                 tracing::debug!(kind = ?error.kind(), "pty input closed");
