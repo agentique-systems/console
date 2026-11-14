@@ -46,8 +46,8 @@ Status: `todo` → `running` → `review` → `merged` (or `blocked`). One row p
 | M0-09 | crate-implementer | `cargo xtask` hygiene/ci/bootstrap + CI workflow | running | worktree | |
 | M0-10 | ui-implementer | GUI ↔ daemon: toy resource view, reconnect | todo (needs 06, 07) | | |
 | M0-11 | test-hardener | Daemon integration harness: GUI-kill survival, job breakaway, reconnect | todo (needs 06) | | |
-| M1-01 | crate-implementer | `console-blocks`: segmentation state machine + block document (started early; needs only C-0.3) | todo | | |
-| M1-02 | crate-implementer | `console-input`: key/paste/mouse/focus encoder (started early; no dependencies) | todo | | |
+| M1-01 | crate-implementer | `console-blocks`: segmentation state machine + block document (started early; needs only C-0.3) | running | worktree | |
+| M1-02 | crate-implementer | `console-input`: key/paste/mouse/focus encoder (started early; no dependencies) | running | worktree | |
 
 ## Contract log
 
