@@ -1,0 +1,13 @@
+[package]
+name = "console-integration-tests"
+description = "Cross-crate behaviour tests for Console (spec §14.1)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

@@ -1,0 +1,217 @@
+// Console client <-> daemon IPC schema, protocol major 1 (spec §6.5, ADR-010).
+//
+// Evolution rules (same major = compatible; minor = additive only):
+//   * Never change or reuse a field number. Removed fields are `reserved`.
+//   * New fields, new enum values, and new oneof arms bump the minor version.
+//   * Never move an existing field into a oneof.
+//   * Receivers ignore unknown fields and treat unknown enum values as UNSPECIFIED.
+//   * Entity IDs are 16-byte UUIDv7 values (spec §3.3).
+syntax = "proto3";
+
+package console.v1;
+
+// ---------------------------------------------------------------------------
+// Handshake
+// ---------------------------------------------------------------------------
+
+message ProtocolVersion {
+  uint32 major = 1;
+  uint32 minor = 2;
+}
+
+enum ClientKind {
+  CLIENT_KIND_UNSPECIFIED = 0;
+  CLIENT_KIND_GUI = 1;
+  CLIENT_KIND_CLI = 2;
+  CLIENT_KIND_CROP = 3;
+}
+
+// First frame on every connection, client -> daemon.
+message Hello {
+  // One entry per protocol major the client speaks, with the highest minor it knows for
+  // that major. A GUI lists the current and the previous major (spec §6.7).
+  repeated ProtocolVersion supported = 1;
+  ClientKind client_kind = 2;
+  string client_version = 3;
+  repeated string capabilities = 4;
+}
+
+// Reply to Hello when a common major exists; otherwise the daemon replies with an Error
+// (ERROR_CODE_INCOMPATIBLE_VERSION) and closes the connection.
+message HelloAck {
+  // Highest common major, and the lower of both sides' minors for it.
+  ProtocolVersion negotiated = 1;
+  string daemon_version = 2;
+  repeated string capabilities = 3;
+  // Release channel this daemon serves (spec §6.7), e.g. "stable", "preview", "dev".
+  string channel = 4;
+  uint32 daemon_pid = 5;
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+enum ErrorCode {
+  ERROR_CODE_UNSPECIFIED = 0;
+  ERROR_CODE_STALE_REVISION = 1;
+  ERROR_CODE_NOT_FOUND = 2;
+  ERROR_CODE_PERMISSION_DENIED = 3;
+  ERROR_CODE_QUOTA_EXCEEDED = 4;
+  ERROR_CODE_UNSUPPORTED = 5;
+  ERROR_CODE_INTERNAL = 6;
+  // The request was malformed or not valid in the connection's current state.
+  ERROR_CODE_INVALID_REQUEST = 7;
+  // No protocol major in common (handshake only).
+  ERROR_CODE_INCOMPATIBLE_VERSION = 8;
+}
+
+message Error {
+  ErrorCode code = 1;
+  // Human-readable detail. Never contains terminal output or secrets.
+  string message = 2;
+}
+
+// ---------------------------------------------------------------------------
+// Daemon control
+// ---------------------------------------------------------------------------
+
+message PingRequest {
+  uint64 nonce = 1;
+}
+
+message PingResponse {
+  uint64 nonce = 1;
+}
+
+message DaemonStatusRequest {}
+
+message DaemonStatusResponse {
+  string daemon_version = 1;
+  string channel = 2;
+  uint32 pid = 3;
+  uint64 uptime_ms = 4;
+  uint32 client_count = 5;
+  uint32 live_resource_count = 6;
+}
+
+// Asks the daemon to exit. Refused with ERROR_CODE_PERMISSION_DENIED while live resources
+// exist unless `force` is set: stopping the daemon ends its sessions, so it must be an
+// explicit choice (spec §4.5, §6.7).
+message DaemonStopRequest {
+  bool force = 1;
+}
+
+message DaemonStopResponse {}
+
+// ---------------------------------------------------------------------------
+// Toy resource (M0 exit criterion: "GUI and daemon communicate and reconnect to a toy
+// resource"). A daemon-owned counter that ticks by itself and keeps a bounded event log.
+// It exercises the same create / subscribe / resume-by-sequence shape that documents use
+// (spec §6.5 "Reliability"). Removed once real terminal sessions exist.
+// ---------------------------------------------------------------------------
+
+message ToyCreateRequest {
+  // Tick period in milliseconds; 0 means the counter only advances on ToyBump.
+  uint32 tick_interval_ms = 1;
+}
+
+message ToyCreateResponse {
+  bytes resource_id = 1;
+}
+
+message ToyListRequest {}
+
+message ToyListResponse {
+  repeated ToyInfo resources = 1;
+}
+
+message ToyInfo {
+  bytes resource_id = 1;
+  uint64 last_seq = 2;
+  uint64 value = 3;
+}
+
+message ToyBumpRequest {
+  bytes resource_id = 1;
+}
+
+message ToyBumpResponse {
+  uint64 seq = 1;
+}
+
+// Subscribes to a toy resource. `last_seq` is the last event sequence number the client
+// has already applied (0 = none).
+message ToySubscribeRequest {
+  bytes resource_id = 1;
+  uint64 last_seq = 2;
+}
+
+// Followed by ToyEvent stream frames (request_id = 0) for every event after `resume_seq`.
+message ToySubscribeResponse {
+  // True when the daemon's log no longer reaches back to `last_seq`: the client must
+  // replace its state with `snapshot_value` at `resume_seq`.
+  bool snapshot = 1;
+  // Sequence number the stream resumes after.
+  uint64 resume_seq = 2;
+  uint64 snapshot_value = 3;
+}
+
+message ToyEvent {
+  bytes resource_id = 1;
+  // Strictly increasing per resource, starting at 1, with no gaps.
+  uint64 seq = 2;
+  uint64 value = 3;
+}
+
+message ToyDestroyRequest {
+  bytes resource_id = 1;
+}
+
+message ToyDestroyResponse {}
+
+// ---------------------------------------------------------------------------
+// Frames
+// ---------------------------------------------------------------------------
+
+// Every client -> daemon frame.
+message ClientFrame {
+  // Chosen by the client, non-zero, unique per connection. The reply echoes it.
+  uint64 request_id = 1;
+  // Idempotency key for mutating requests: a 16-byte UUID, or empty (spec §6.5).
+  bytes operation_id = 2;
+
+  oneof body {
+    Hello hello = 10;
+    PingRequest ping = 11;
+    DaemonStatusRequest daemon_status = 12;
+    DaemonStopRequest daemon_stop = 13;
+
+    ToyCreateRequest toy_create = 100;
+    ToyListRequest toy_list = 101;
+    ToyBumpRequest toy_bump = 102;
+    ToySubscribeRequest toy_subscribe = 103;
+    ToyDestroyRequest toy_destroy = 104;
+  }
+}
+
+// Every daemon -> client frame.
+message ServerFrame {
+  // The request this frame answers; 0 for stream events.
+  uint64 request_id = 1;
+
+  oneof body {
+    Error error = 10;
+    HelloAck hello_ack = 11;
+    PingResponse ping = 12;
+    DaemonStatusResponse daemon_status = 13;
+    DaemonStopResponse daemon_stop = 14;
+
+    ToyCreateResponse toy_create = 100;
+    ToyListResponse toy_list = 101;
+    ToyBumpResponse toy_bump = 102;
+    ToySubscribeResponse toy_subscribe = 103;
+    ToyDestroyResponse toy_destroy = 104;
+    ToyEvent toy_event = 105;
+  }
+}

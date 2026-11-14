@@ -1,0 +1,18 @@
+[package]
+name = "console-domain"
+description = "Console domain model: IDs, entities, invariants, execution environments (spec §3). No I/O, no GPUI."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

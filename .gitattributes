@@ -1,0 +1,20 @@
+# Line endings are fixed here so builds and tests never depend on core.autocrlf (spec §11.4).
+* text=auto eol=lf
+
+# Shell-integration scripts for POSIX shells MUST stay LF, also under WSL2 and MSYS2 (spec §5.4).
+*.sh   text eol=lf
+*.bash text eol=lf
+*.zsh  text eol=lf
+*.fish text eol=lf
+
+# Windows-only scripts that require CRLF.
+*.cmd text eol=crlf
+*.bat text eol=crlf
+
+# Byte-exact test fixtures and binaries.
+fixtures/** -text
+*.png  binary
+*.jpg  binary
+*.gif  binary
+*.ico  binary
+*.bin  binary

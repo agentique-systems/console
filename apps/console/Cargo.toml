@@ -1,0 +1,13 @@
+[package]
+name = "console"
+description = "The Console GPUI application and CLI (spec §6.1)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

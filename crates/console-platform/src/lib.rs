@@ -1,0 +1,17 @@
+//! OS adapters for Console (spec §12: `console-platform`).
+//!
+//! This is one of the few crates allowed to contain `cfg(windows)` / `cfg(unix)` code
+//! (spec §11.1 rule 4). Everything above it is platform-neutral. Every adapter lands with
+//! Windows, Linux, and macOS implementations in the same change (spec §11.1 rule 3).
+//!
+//! * [`ipc`] — the per-user local endpoint: named pipes on Windows, Unix sockets elsewhere.
+//! * [`dirs`] — per-platform config, data, log, and runtime locations (spec §10.1).
+//! * [`instance`] — one daemon per user per release channel (spec §6.7).
+//! * [`spawn`] — starting the daemon detached from its launcher (spec §6.7).
+//! * [`fs`] — atomic publish, user-only permissions, transient-error retries (spec §10.1).
+
+pub mod dirs;
+pub mod fs;
+pub mod instance;
+pub mod ipc;
+pub mod spawn;

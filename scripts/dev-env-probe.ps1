@@ -20,7 +20,8 @@ $freeGB = [math]::Floor(([System.IO.DriveInfo]::new([System.IO.Path]::GetPathRoo
 function Clamp($v, $lo, $hi) { [math]::Max($lo, [math]::Min($hi, $v)) }
 # Build slots: one per ~6 GB RAM after reserving 4 GB for OS + Claude Code. Compilation is the RAM hog.
 $slots   = if ($env:SLOTS)   { [int]$env:SLOTS }   else { Clamp ([math]::Floor(($ramGB - 4) / 6)) 1 3 }
-$jobs    = if ($env:JOBS)    { [int]$env:JOBS }    else { Clamp ([math]::Floor($cores / $slots)) 1 64 }
+# Jobs are RAM-aware as well: about one rustc per 2 GB of RAM per slot, so a 16 GB machine does not swap.
+$jobs    = if ($env:JOBS)    { [int]$env:JOBS }    else { Clamp ([math]::Min([math]::Floor($cores / $slots), [math]::Floor($ramGB / 2 / $slots))) 1 64 }
 # Subagents run inside Claude Code and cost little RAM while reasoning/editing; they only queue to compile.
 # So fan out wide: 3 code-writing workers per slot, min 4, max 8.
 $workers = if ($env:WORKERS) { [int]$env:WORKERS } else { Clamp ($slots * 3) 4 8 }

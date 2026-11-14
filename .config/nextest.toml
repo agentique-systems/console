@@ -1,0 +1,8 @@
+[profile.default]
+slow-timeout = { period = "30s", terminate-after = 4 }
+
+# Used by scripts/ci-gate.ps1 and CI: run everything, report every failure.
+[profile.ci]
+fail-fast = false
+slow-timeout = { period = "60s", terminate-after = 3 }
+failure-output = "immediate-final"

@@ -1,0 +1,25 @@
+[package]
+name = "console-protocol"
+description = "Console client<->daemon IPC contract: protobuf schema, framing, version negotiation, endpoint naming (spec §6.5). No I/O, no GPUI."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[dependencies]
+bytes.workspace = true
+console-domain.workspace = true
+prost.workspace = true
+thiserror.workspace = true
+
+[build-dependencies]
+prost-build.workspace = true
+protox.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

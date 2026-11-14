@@ -1,0 +1,7 @@
+# Pinned toolchain (spec §21 readiness checklist). Bump deliberately; record the change in STATUS.md.
+# Cross targets are used only for `cargo check` of the platform-neutral and cfg(unix) code (spec §11.1).
+[toolchain]
+channel = "1.97.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]
+targets = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]

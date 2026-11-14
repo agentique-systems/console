@@ -1,0 +1,13 @@
+[package]
+name = "console-store"
+description = "Durable storage: SQLite metadata, content chunks, assets (spec §10)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

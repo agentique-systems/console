@@ -1,0 +1,87 @@
+# Console — STATUS (blackboard; only the lead writes this file)
+
+Updated: 2026-11-14 · Milestone: **M0 Foundations** · Plan: `docs/progress/PLAN-M0.md`
+Spec: `docs/spec/Console_Specification_v1.2.md` · Contract version: **C-0.1**
+
+## Resume here (lead)
+
+1. Re-read this file and `PLAN-M0.md`. Briefs and reports are in `docs/progress/wp/`.
+2. Check `git worktree list` and `git branch` for unmerged WP branches.
+3. Keep up to 4 code-writing workers running (1 build slot). Review → merge → gate → refill.
+
+## Open questions for the human (work continues meanwhile)
+
+| # | Question | Default taken |
+|---|---|---|
+| Q1 | Spec v1.2 makes Linux and macOS tier-1 with gates on all three; only a Windows 10 PC exists and pushing is not authorised. How should parity be evidenced? (ADR-012) | Windows fully verified; Linux/macOS compile-checked (`check --target`), tests written, CI workflow prepared; rows marked `pending CI`. No parity claim. |
+| Q2 | `wsl.exe --list` hangs (> 20 s) on this machine although Ubuntu (WSL2) and docker-desktop are registered. WSL2 work (M1: session host, Spike E part 2, Scenario N) needs it. Fix may need `wsl --shutdown`, which would interrupt Docker Desktop. | Not touched. WSL-dependent tests will skip with a visible reason until this is resolved. |
+| Q3 | Disk: 33 GB free, 15 GB reserve → ~18 GB working budget. Admin-only improvements: Defender exclusions for the repo, `%USERPROFILE%\.cargo`, and `%LOCALAPPDATA%\console-dev`. Dev Drive is not available on Windows 10. | 1 build slot, 7 jobs, 4 workers. |
+
+## Machine (probe 2026-11-14)
+
+Windows 10 Home 22H2 (19045) · 12 cores · 16 GB RAM · 33 GB free on C: (NTFS) · `SLOTS=1 JOBS=7 WORKERS=4`
+Rust 1.97.1 (pinned) · VS Build Tools 2022/2026 + SDK 10.0.22621 · Git Bash · pwsh 7.5.13 (dotnet tool)
+Shells present: pwsh 7, Windows PowerShell 5.1, cmd, Git Bash, ssh.exe. Missing: nvim, less, fzf, btop, zsh, fish.
+Installed by the lead (user-level): PowerShell 7 (dotnet global tool), cargo-nextest, cargo-deny, rust-std for linux-gnu and aarch64-apple-darwin.
+
+## Work packages — M0
+
+Status: `todo` → `running` → `review` → `merged` (or `blocked`). One row per WP.
+
+| WP | Agent | Title | Status | Branch | Reviewer verdict |
+|---|---|---|---|---|---|
+| M0-L1 | lead | Workspace bootstrap, toolchain, lint/deny config | merged | main | gate below |
+| M0-L2 | lead | `console-domain` v0.1 (IDs, ExecEnv/EnvPath, LaunchSpec, session FSM) | merged | main | gate below |
+| M0-L3 | lead | `console-protocol` v0.1 (schema, framing, negotiation, handshake) | merged | main | gate below |
+| M0-L4 | lead | GPUI pin (ADR-016) | merged | main | resolve only; build in M0-07 |
+| M0-01 | crate-implementer | `console-platform::ipc` — named pipe / Unix socket endpoint | todo | | |
+| M0-02 | crate-implementer | `console-platform` dirs, single instance, detached spawn | todo | | |
+| M0-03 | crate-implementer | VT-library comparison spike → ADR-011 | todo | | |
+| M0-04 | crate-implementer | ConPTY evaluation spike → ADR-015 | todo | | |
+| M0-05 | crate-implementer | `console-store` skeleton + `console-platform::fs` | todo | | |
+| M0-06 | crate-implementer | `consoled` skeleton + `console-client` + toy resource | todo (needs 01, 02) | | |
+| M0-07 | ui-implementer | GPUI window skeleton, headless tests, AccessKit check | todo | | |
+| M0-08 | test-hardener | Benchmark harness + protobuf delta benchmark | todo | | |
+| M0-09 | crate-implementer | `cargo xtask` hygiene/ci/bootstrap + CI workflow | todo | | |
+| M0-10 | ui-implementer | GUI ↔ daemon: toy resource view, reconnect | todo (needs 06, 07) | | |
+| M0-11 | test-hardener | Daemon integration harness: GUI-kill survival, job breakaway, reconnect | todo (needs 06) | | |
+
+## Contract log
+
+| Version | Date | Change |
+|---|---|---|
+| C-0.1 | 2026-11-14 | `console-domain` 0.1: `ids`, `env`, `session`. `console-protocol` 0.1: `console.v1` schema (handshake, errors, daemon control, toy resource), `FrameCodec`, `negotiate`, `handshake::*`, `Channel`. Protocol version 1.0. |
+
+## Gate results
+
+| Date | Scope | fmt | clippy | nextest | deny | linux check | macOS check |
+|---|---|---|---|---|---|---|---|
+| 2026-11-14 | console-domain, console-protocol | pass | pass | 56 passed, 0 failed | (see below) | pass | pass |
+
+## Decisions (ADRs)
+
+010 IPC protocol · 012 platform tiers + verification policy (**Q1**) · 016 GPUI pin · 017 toolchain/tooling · 018 direct PTY bindings.
+Pending from spikes: 011 VT library (M0-03) · 015 ConPTY build (M0-04) · 009 daemon replacement (M2, Spike D) · 013 WSL host (M1, Spike E) · 014 installer (M5).
+
+## Deviations from the kickoff prompt (spec wins)
+
+- Platforms: spec v1.2 = three tier-1 platforms, not "Windows primary, POSIX compiles" (ADR-012).
+- Spec was at the repo root; moved to `docs/spec/`. Agent definition referenced v1.1; fixed to v1.2.
+- `cargo xtask` is the contributor entry point (spec §11.4); `scripts/*.ps1` stay as local orchestration (ADR-017).
+- Extra crates in the workspace: `console-platform`, `console-wsl`, `console-wsl-host`, `xtask` (spec §12), and `console-client` (ADR-017).
+- Probe default for `jobs` made RAM-aware (16 GB → 7).
+
+## Metrics and measurements
+
+| What | Value | Conditions |
+|---|---|---|
+| Zed git dependency in `~/.cargo/git` | 1.2 GB (db 495 MB + checkout 637 MB) | rev e8bc16ac, 2026-11-14 |
+| Lockfile size | 597 packages | with GPUI |
+| Slot target after tool install + contract crates | debug 0.30 GB, release 1.44 GB | `cargo install` of nextest + deny |
+
+## Follow-ups
+
+- F-1: `LICENSE-MIT` / `LICENSE-APACHE` files and NOTICE (ConPTY MIT notice ships with Console, spec §12.2).
+- F-2: `console-domain` v0.2: workspace/view/pane/surface entities, layout tree invariants, ownership rules (§3.2), §4.5 semantics as tests — lead, during wave 1.
+- F-3: Release-build reproducibility check (M0 exit) — lead only, `CONSOLE_ALLOW_RELEASE=1`, one at a time.
+- F-4: Unit tests cannot cover "peer with a different user SID is rejected" without a second account; documented gap unless a second local account is provided.

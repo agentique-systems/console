@@ -1,0 +1,67 @@
+# Common facts for every work package (read once; part of every brief)
+
+## Machine and toolchain
+
+- Windows 10 Home 22H2 (build 19045), 12 cores, 16 GB RAM, about 33 GB free disk. **One build
+  slot** shared by all workers: `cargo-slot` waiting for the slot is normal and can take many
+  minutes while another worker builds GPUI. Do your reading, design, and editing while you wait.
+- Rust **1.97.1** is pinned in `rust-toolchain.toml`. Edition 2024. Do not change the toolchain.
+- Shells on this machine: `pwsh` 7.5, Windows PowerShell 5.1, `cmd`, Git Bash
+  (`C:\Program Files\Git\bin\bash.exe`), `ssh.exe`. Not installed: zsh, fish, nvim, less, fzf.
+- **WSL2 is not usable** right now (`wsl.exe` hangs). Do not call `wsl.exe`. Tests that need
+  WSL2 or a missing tool print a visible skip reason and are listed in your report.
+- No Linux or macOS machine exists. `cfg(unix)` code is **compile-checked only** (see gates).
+  Write the unix implementation and its tests anyway: spec §11.1 rule 3 requires all three
+  platforms in the same change. List unix tests in your report as "compile-checked, pending CI".
+
+## Gates (run all; quote the result lines in your report)
+
+```
+cargo fmt --all --check
+pwsh scripts/cargo-slot.ps1 clippy -p <crate> --all-targets -- -D warnings
+pwsh scripts/cargo-slot.ps1 nextest run -p <crate>
+pwsh scripts/cargo-slot.ps1 check -p <crate> --all-targets --target x86_64-unknown-linux-gnu
+pwsh scripts/cargo-slot.ps1 check -p <crate> --all-targets --target aarch64-apple-darwin
+```
+
+- The last two apply to every crate without C dependencies or GPUI. If a cross check cannot
+  work for your crate (for example bundled SQLite needs a C cross compiler), say so in the
+  report with the error line; do not work around it.
+- A hook blocks raw `cargo check|build|test|clippy|run|nextest|install|bench|doc`. Always use
+  the wrapper. `cargo fmt`, `cargo metadata`, `cargo tree`, `cargo add`, `cargo deny` are fine.
+- Never pass `--release`.
+
+## Workspace conventions
+
+- `missing_docs` warns and clippy runs with `-D warnings`: **every public item needs a doc
+  comment**, citing the spec section it implements. `clippy::undocumented_unsafe_blocks` is
+  denied: every `unsafe` block needs a `// SAFETY:` comment.
+- Dependencies: versions are in the root `[workspace.dependencies]`; use
+  `dep = { workspace = true, features = [...] }` in your crate. If a crate you need is not
+  listed there, add it to **your crate's** `Cargo.toml` with an explicit version and file a
+  contract change request in your report so the lead can move it to the workspace table.
+  Never edit the root `Cargo.toml`. If `Cargo.lock` changes, commit it.
+- Errors: `thiserror` in libraries; `anyhow` only in binaries and tests. No `unwrap()` or
+  `expect()` in library or daemon paths except on a proven invariant, with a comment.
+- `tracing` with structured fields. Never log terminal output or secrets at info or above.
+- OS-specific code (`cfg(windows)`, `cfg(unix)`, `cfg(target_os)`) is allowed only in
+  `console-platform`, `console-pty`, `console-wsl`, and the GPUI crates (spec §11.1 rule 4).
+- Keep paths short and file names lowercase; no symlinks; LF line endings.
+- Stop every process you start. Test daemons and pipes use a unique channel name per test, for
+  example `Channel::new(format!("t-{}", <random or pid+counter>))`.
+
+## Contract crates on `main` (version C-0.1) — read them, never edit them
+
+- `console-domain`: `ids` (UUIDv7 newtypes), `env` (`ExecEnv`, `EnvPath`, `LaunchSpec`),
+  `session` (`SessionState`, `SessionEvent`).
+- `console-protocol`: `pb` (generated from `proto/console/v1/ipc.proto`), `FrameCodec`
+  (sans-I/O, 4-byte big-endian length prefix, 4 MiB default limit), `version::negotiate`,
+  `handshake::{hello, accept_hello, hello_ack, check_ack}`, `Channel`, `RemoteError`.
+- Decisions: `docs/decisions/ADR-010` (IPC), `ADR-012` (platforms), `ADR-016` (GPUI pin),
+  `ADR-017` (toolchain and tooling), `ADR-018` (direct PTY bindings).
+
+## Report
+
+Write `docs/progress/wp/<WP-ID>.report.md` in the CLAUDE.md format (≤ 300 words), commit it on
+your branch, and return the same text as your final message. Measurements are numbers with
+units and conditions.

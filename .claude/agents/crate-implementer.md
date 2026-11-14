@@ -15,7 +15,7 @@ You are a senior Rust systems engineer implementing **exactly one work package (
 ## Procedure
 
 0. **Sync.** Your worktree branches from `main`. Run `git log -1 --oneline main` and confirm the contracts named in your brief exist. If they don't, report `BLOCKED` immediately; don't build substitutes.
-1. **Understand.** Read your brief (`docs/progress/wp/<WP-ID>.brief.md`), then read only the spec sections it references in `docs/spec/Console_Specification_v1.1.md`, plus any relevant ADRs. List for yourself every MUST/invariant in those sections. Each one needs a test.
+1. **Understand.** Read your brief (`docs/progress/wp/<WP-ID>.brief.md`), then read only the spec sections it references in `docs/spec/Console_Specification_v1.2.md`, plus any relevant ADRs. List for yourself every MUST/invariant in those sections. Each one needs a test.
 2. **Inspect interfaces.** Read the consumed interfaces on your branch (they came from `main`). Don't modify paths you don't own. If a contract is wrong or missing, design around a local adapter if you can, and file a contract change request in your report.
 3. **Test first.** Write failing tests for the required behaviors and invariants: unit tests, `proptest` for state machines and trees, integration tests where the brief asks for them.
 4. **Implement** the simplest correct design that satisfies the spec. Avoid speculative abstraction. Handle errors explicitly. Respect the backpressure and size limits named in the spec.

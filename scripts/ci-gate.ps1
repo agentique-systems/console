@@ -12,7 +12,8 @@ function Step($name, [scriptblock]$cmd) {
   if ($LASTEXITCODE -ne 0) { Write-Output "GATE FAILED at: $name (exit $LASTEXITCODE)"; exit $LASTEXITCODE }
 }
 Step 'fmt'    { cargo fmt --all --check }
-Step 'clippy' { & $slot clippy @scope --all-targets -- -D warnings }
+# '--' is quoted: PowerShell would otherwise swallow a bare -- when calling a script with &.
+Step 'clippy' { & $slot clippy @scope --all-targets '--' -D warnings }
 Step 'tests'  { & $slot nextest run @scope --profile ci --no-tests=warn }
 if ((Get-Command cargo-deny -ErrorAction SilentlyContinue) -and (Test-Path deny.toml)) {
   Step 'deny' { cargo deny check licenses advisories bans }
