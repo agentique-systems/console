@@ -43,7 +43,7 @@ Status: `todo` → `running` → `review` → `merged` (or `blocked`). One row p
 | M0-03 | crate-implementer | VT-library comparison spike → ADR-011 | **merged** | removed | CHANGES_REQUIRED → fixed in round 1; gate (103 tests) + both cross checks passed on main; ADR-011 accepted |
 | M0-04 | crate-implementer | ConPTY evaluation spike → ADR-015 | **merged** (1aae1e7) | removed | APPROVE_WITH_FOLLOWUPS; gate + both cross checks passed on main; ADR-015 accepted |
 | M0-05 | crate-implementer | `console-store` skeleton + `console-platform::fs` | **merged** | removed | CHANGES_REQUIRED → fixed in round 1; combined gate passed on main |
-| M0-06 | crate-implementer | `consoled` skeleton + `console-client` + toy resource | fix round 1 | worktree-agent-a75c86ab2f6fbbed2 | CHANGES_REQUIRED: no backpressure on replies (pipelined requests disconnect the client), destroyed toy tickers leak, a losing daemon can rotate the shared log, client strings logged unescaped |
+| M0-06 | crate-implementer | `consoled` skeleton + `console-client` + toy resource | review (round 2) | worktree-agent-a75c86ab2f6fbbed2 | round 1 CHANGES_REQUIRED → 4 blockers and follow-ups 5–10 fixed (125 tests); round 2 pending. Request: `ipc::Connection::abort_handle()` |
 | M0-07 | ui-implementer | GPUI window skeleton, headless tests, AccessKit check | **merged** (adb3ff7) | removed | APPROVE_WITH_FOLLOWUPS; gate passed on main |
 | M0-08 | test-hardener | Benchmark harness + protobuf delta benchmark | **merged** (a84e29b) | removed | APPROVE_WITH_FOLLOWUPS; gate (90 tests) + both cross checks passed on main |
 | M0-09 | crate-implementer | `cargo xtask` hygiene/ci/bootstrap + CI workflow | **merged** | removed | CHANGES_REQUIRED → fixed in round 1; combined gate + hygiene passed on main |
