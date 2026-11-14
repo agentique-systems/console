@@ -1010,7 +1010,7 @@ version = "0.1.0"
 dependencies = [
  "console-domain",
  "proptest",
- "thiserror",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1020,7 +1020,7 @@ dependencies = [
  "console-domain",
  "console-platform",
  "console-protocol",
- "thiserror",
+ "thiserror 2.0.21",
  "tracing",
 ]
 
@@ -1038,7 +1038,7 @@ name = "console-input"
 version = "0.1.0"
 dependencies = [
  "proptest",
- "thiserror",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1083,7 +1083,7 @@ version = "0.1.0"
 dependencies = [
  "console-domain",
  "proptest",
- "thiserror",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

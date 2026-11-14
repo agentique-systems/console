@@ -41,7 +41,7 @@ Status: `todo` → `running` → `review` → `merged` (or `blocked`). One row p
 | M0-04 | crate-implementer | ConPTY evaluation spike → ADR-015 | running | worktree | |
 | M0-05 | crate-implementer | `console-store` skeleton + `console-platform::fs` | running | worktree | |
 | M0-06 | crate-implementer | `consoled` skeleton + `console-client` + toy resource | todo (needs 01, 02) | | |
-| M0-07 | ui-implementer | GPUI window skeleton, headless tests, AccessKit check | review | worktree-agent-af3ab0966d8cd2d9e | pending |
+| M0-07 | ui-implementer | GPUI window skeleton, headless tests, AccessKit check | **merged** (adb3ff7) | removed | APPROVE_WITH_FOLLOWUPS; gate passed on main |
 | M0-08 | test-hardener | Benchmark harness + protobuf delta benchmark | running | worktree | |
 | M0-09 | crate-implementer | `cargo xtask` hygiene/ci/bootstrap + CI workflow | running | worktree | |
 | M0-10 | ui-implementer | GUI ↔ daemon: toy resource view, reconnect | todo (needs 06, 07) | | |
@@ -50,6 +50,7 @@ Status: `todo` → `running` → `review` → `merged` (or `blocked`). One row p
 | M1-02 | crate-implementer | `console-input`: key/paste/mouse/focus encoder (started early; no dependencies) | running | worktree | |
 | M1-03 | crate-implementer | `console-render`: height index, viewport virtualization, follow mode (started early) | running | worktree | |
 | M1-04 | crate-implementer | `console-platform::procenv`: session environment capture (started early) | running | worktree | |
+| M1-05 | ui-implementer | `console-ui::terminal`: terminal grid element (cell-grid text, colours, cursor), frame-time measurement (started early; needs M0-07) | running | worktree | |
 
 ## Contract log
 
@@ -66,6 +67,7 @@ Status: `todo` → `running` → `review` → `merged` (or `blocked`). One row p
 | 2026-11-14 | console-domain, console-protocol (C-0.1) | pass | pass | 56 passed, 0 failed | pass | pass | pass |
 | 2026-11-14 | default members after bootstrap (`ci-gate.ps1`) | pass | pass | 56 passed | pass (unmaintained scoped to workspace deps) | n/a | n/a |
 | 2026-11-14 | console-domain (C-0.2) | pass | pass | 51 passed, 0 failed | n/a | pass | pass |
+| 2026-11-14 | console-ui, console, domain, protocol after merging M0-07 | pass | pass | pass (console-ui + console: 20; domain; protocol) | pass (licenses, advisories, bans, sources) | n/a (GPUI) | n/a (GPUI) |
 
 ## Decisions (ADRs)
 
@@ -94,3 +96,6 @@ Pending from spikes: 011 VT library (M0-03) · 015 ConPTY build (M0-04) · 009 d
 - F-2: done (C-0.2). Remaining domain work for M3: undo/redo stack, focus-neighbour navigation, minimum pane size, layout presets.
 - F-3: Release-build reproducibility check (M0 exit) — lead only, `CONSOLE_ALLOW_RELEASE=1`, one at a time.
 - F-4: Unit tests cannot cover "peer with a different user SID is rejected" without a second account; documented gap unless a second local account is provided.
+- F-5 (from M0-07 review, for WP M0-10): assert visible text in `console-ui` tests (today only a constant is checked); put `uia_probe.ps1` into a gate so an accidental accessibility opt-out in `run()` is caught; replace the substring manifest check with the `cargo xtask hygiene` graph rule; assert the title on the opened window.
+- F-6: Rust 1.97.1 builds the pinned GPUI (M0-07): no toolchain change. AccessKit: Windows verified at runtime; macOS and Linux present in source, unverified (pending CI). GPUI build cost: first `check -p console-ui` 1 m 30 s (+0.5 GB), test build 2 m 07 s (+0.76 GB, ~3 GB build RAM), `console.exe` 13.9 MB, idle app 51 MB. Always gate UI crates with exactly `-p console-ui -p console`.
+- F-7: `apps/console` is a console-subsystem binary for now (a conhost child appears); the GUI-subsystem switch and CLI attach behaviour (spec §6.1) are scheduled with the CLI work.
