@@ -9,7 +9,7 @@
 //! | [`apply_toy_event`], [`ToyState`] | the pure reducer: replay, snapshot, duplicates, gaps |
 //! | [`reconnect_delay`] | when to try again: at once, then doubling up to a cap |
 //! | [`Connector`], [`Link`] | the seam to the IPC client; a scripted fake in tests |
-//! | [`ClientConnector`] | the real connector, over `console-client` |
+//! | [`ClientConnector`] | the real connector, over `console-client`; rations daemon starts |
 //! | [`DaemonConnection`] | the GPUI entity views observe; it runs the connection worker |
 //! | [`DaemonStatus`], [`display_line`] | the status and its text; daemon strings are sanitised |
 //!
@@ -40,6 +40,7 @@
 //!
 //! Nothing in this module is platform-specific.
 
+mod autostart;
 mod backoff;
 mod client;
 mod connection;
@@ -49,6 +50,7 @@ mod toy;
 mod watch;
 mod worker;
 
+pub use autostart::{MAX_STARTS, START_GRACE, START_WAIT, START_WINDOW};
 pub use backoff::{
     INCOMPATIBLE_RETRY_DELAY, RECONNECT_DELAY_CAP, RECONNECT_DELAY_STEP, STABLE_CONNECTION,
     reconnect_delay,

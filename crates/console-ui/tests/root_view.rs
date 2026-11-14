@@ -18,10 +18,11 @@
 //!   ([`console_ui::a11y_id`]).
 //! * State is asserted on the entity: `window.read_with(&cx, |view, _| ..)`. Text is asserted
 //!   on what the last frame showed ([`RootView::shown`]), and the title on the opened window.
-//! * **No test here reaches a daemon.** The windows are opened with [`DaemonLaunch::Offline`];
-//!   `daemon.rs` opens them with a scripted daemon instead. A headless test must never open
-//!   the main window with the product default, which connects to the user's own daemon and
-//!   starts one if it is absent.
+//! * **No test can reach a real daemon by accident.** [`open_main_window`] takes the
+//!   connector as an argument and cannot make one: these tests pass `None`, `daemon.rs` passes
+//!   a scripted daemon. Only `console_ui::run`, which starts the real platform, builds the IPC
+//!   connector, and [`AppOptions::default`] is offline. See
+//!   `no_option_makes_a_headless_window_connect`.
 //!
 //! # What the test platform cannot do (pinned GPUI, Zed v1.28.1)
 //!
@@ -32,14 +33,14 @@
 
 use console_protocol::Channel;
 use console_ui::{
-    AppOptions, DaemonLaunch, DaemonStatus, RootView, WINDOW_TITLE, a11y_id, main_window_options,
-    open_main_window,
+    AppOptions, DaemonLaunch, DaemonStatus, RootView, RunError, WINDOW_TITLE, WindowPlacement,
+    a11y_id, main_window_options, open_main_window,
 };
-use gpui::{Bounds, Pixels, TestAppContext, VisualTestContext, WindowHandle, px, size};
+use gpui::{Bounds, DisplayId, Pixels, TestAppContext, VisualTestContext, WindowHandle, px, size};
 
-/// Options for a window that talks to no daemon and does not ask for the focus.
+/// Options for a window that does not ask for the focus. Like every default, it is offline.
 fn offline() -> AppOptions {
-    AppOptions { activate: false, daemon: DaemonLaunch::Offline, ..AppOptions::default() }
+    AppOptions { activate: false, ..AppOptions::default() }
 }
 
 /// Opens the main window on the test platform, exactly as `console_ui::run` does.
@@ -48,7 +49,7 @@ fn open(
     options: &AppOptions,
 ) -> (WindowHandle<RootView>, VisualTestContext) {
     let window = cx
-        .update(|cx| open_main_window(cx, options))
+        .update(|cx| open_main_window(cx, options, None))
         .expect("the test platform can always open a window");
     let cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
@@ -159,7 +160,7 @@ fn shell_keeps_its_layout_when_the_window_is_resized(cx: &mut TestAppContext) {
 #[gpui::test]
 fn window_is_titled_console(cx: &mut TestAppContext) {
     assert_eq!(WINDOW_TITLE, "Console");
-    let options = cx.update(|cx| main_window_options(cx, &offline()));
+    let options = cx.update(|cx| main_window_options(cx, &offline())).expect("default placement");
     let title = options.titlebar.and_then(|titlebar| titlebar.title);
     assert_eq!(title.as_deref(), Some("Console"));
 
@@ -168,21 +169,70 @@ fn window_is_titled_console(cx: &mut TestAppContext) {
     assert_eq!(cx.window_title().as_deref(), Some("Console"));
 }
 
-/// STATUS F-25: the window takes the keyboard focus only when the options say so. Probes and
-/// tests open it without, so it cannot take the focus from whoever uses the machine.
+/// STATUS F-25: the window takes the keyboard focus only when the options say so. That is
+/// all `activate` decides: a user who asks for no focus does not get the window moved.
 #[gpui::test]
 fn the_window_asks_for_the_focus_only_when_activated(cx: &mut TestAppContext) {
+    // A second display exists, so a window could be moved there.
+    cx.simulate_display_added(DisplayId::new(7707), None);
+
     let product = AppOptions::default();
     assert!(product.activate, "the product comes to the foreground");
-    let focused = cx.update(|cx| main_window_options(cx, &product));
+    let focused = cx.update(|cx| main_window_options(cx, &product)).unwrap();
     assert!(focused.focus);
-    assert_eq!(focused.display_id, None, "the product opens on the primary display");
+    assert_eq!(focused.display_id, None, "the product opens where GPUI puts a window");
 
-    let quiet = cx.update(|cx| main_window_options(cx, &offline()));
+    let quiet = cx.update(|cx| main_window_options(cx, &offline())).unwrap();
     assert!(!quiet.focus, "a window that is not activated must not take the focus");
-    assert!(quiet.show, "it is still shown: a probe reads it");
-    // The test platform has one display, so there is no other display to prefer.
-    assert_eq!(quiet.display_id, None);
+    assert!(quiet.show, "it is still shown");
+    assert_eq!(quiet.display_id, None, "no focus is not a reason to move the window");
+}
+
+/// The test-only placement: a real window of a test opens on a display that is not the
+/// primary one, or not at all. It is independent of the focus.
+#[gpui::test]
+fn avoiding_the_primary_display_never_falls_back_to_it(cx: &mut TestAppContext) {
+    let away = AppOptions { placement: WindowPlacement::AvoidPrimaryDisplay, ..offline() };
+
+    // The test platform starts with one display: there is nowhere else to go, so no window.
+    let refused = cx.update(|cx| main_window_options(cx, &away));
+    assert!(matches!(refused, Err(RunError::NoOtherDisplay)));
+    let opened = cx.update(|cx| open_main_window(cx, &away, None));
+    assert!(matches!(opened, Err(RunError::NoOtherDisplay)));
+    assert!(cx.windows().is_empty(), "nothing was opened on the only display");
+
+    // With a second display the window goes there, focused or not.
+    let other = DisplayId::new(7707);
+    cx.simulate_display_added(other, None);
+    for activate in [false, true] {
+        let options = AppOptions { activate, ..away.clone() };
+        let placed = cx.update(|cx| main_window_options(cx, &options)).unwrap();
+        assert_eq!(placed.display_id, Some(other));
+        assert_eq!(placed.focus, activate);
+    }
+}
+
+/// The guard against touching the person's own daemon from a test: whatever the options ask
+/// for, a window opened here has no connection unless a connector is passed. (`daemon` is
+/// acted on by `console_ui::run` only, which starts the real platform.)
+#[gpui::test]
+fn no_option_makes_a_headless_window_connect(cx: &mut TestAppContext) {
+    assert_eq!(AppOptions::default().daemon, DaemonLaunch::Offline);
+    // A channel nobody uses: if this guard ever broke, the test would at least not find the
+    // person's stable daemon.
+    let channel = Channel::new(format!("t-guard-{}", std::process::id())).expect("a valid name");
+    for daemon in [DaemonLaunch::Autostart, DaemonLaunch::ConnectOnly, DaemonLaunch::Offline] {
+        let options = AppOptions { daemon, channel: channel.clone(), ..offline() };
+        let (window, cx) = open(cx, &options);
+        let (connected, status, shown) = window
+            .read_with(&cx, |root, cx| {
+                (root.connection().is_some(), root.daemon_status(cx), root.shown().clone())
+            })
+            .unwrap();
+        assert!(!connected, "{daemon:?} built a connection");
+        assert_eq!(status, DaemonStatus::Offline);
+        assert_eq!(shown.status, "Daemon: offline");
+    }
 }
 
 #[gpui::test]

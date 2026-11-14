@@ -4,12 +4,15 @@
 #
 # The machine may be in use by a person (docs/progress/wp/COMMON.md), so the probe
 #   * never starts a program in a new console window: console.exe is started with
-#     CreateNoWindow, and always with --no-activate (no focus; not on the primary display when
-#     a second display exists);
+#     CreateNoWindow, always with --no-activate (no focus) and, when a second display exists,
+#     with --avoid-primary-display;
 #   * never activates a window, moves the mouse or sends input. The only message it sends is
 #     WM_CLOSE to the window it probes, which is what the close button sends;
 #   * never captures the screen: it reads names, types and bounds of the probed window only;
-#   * only ever stops the process it started itself, through the handle it got at start.
+#   * only ever stops the process it started itself, through the handle it got at start, and
+#     posts WM_CLOSE only after checking that the window still belongs to the probed process;
+#   * runs under whatever execution policy the machine has. If PowerShell refuses to run this
+#     file, do not start it another way: that policy belongs to the owner of the machine.
 #
 # Two modes:
 #
@@ -17,7 +20,7 @@
 #    elements, close the window, and check that the process exits on its own without having
 #    started a child process (spec §4.5).
 #
-#      powershell -NoProfile -ExecutionPolicy Bypass -File uia_probe.ps1 -Exe <path to console.exe>
+#      powershell -NoProfile -File uia_probe.ps1 -Exe <path to console.exe>
 #
 #    Exit code: 0 = every check passed, 1 = a check failed, 2 = the window never appeared.
 #
@@ -33,7 +36,8 @@
 #      CLOSED <tab> unix-ms
 #      ERROR  <tab> text
 #
-#    Exit code: 0 = closed on request, 2 = no window, 3 = timed out.
+#    Exit code: 0 = closed on request, 2 = no window, 3 = timed out (the window is left as it
+#    is: the driver owns the process), 4 = the window handle no longer belonged to the process.
 #
 # Works in Windows PowerShell 5.1 and PowerShell 7. Needs an interactive desktop session.
 param(
@@ -55,6 +59,8 @@ Add-Type -Namespace ConsoleProbe -Name Native -MemberDefinition @'
 public static extern bool PostMessage(System.IntPtr hWnd, uint msg, System.IntPtr wParam, System.IntPtr lParam);
 [DllImport("user32.dll")]
 public static extern System.IntPtr GetForegroundWindow();
+[DllImport("user32.dll")]
+public static extern uint GetWindowThreadProcessId(System.IntPtr hWnd, out uint processId);
 '@
 $WM_CLOSE = 0x0010
 $STATUS_ID = 'console.status-bar.daemon'
@@ -72,6 +78,15 @@ function Find-AppWindow($processId) {
 }
 
 function Is-Foreground($hwnd) { return ([ConsoleProbe.Native]::GetForegroundWindow() -eq $hwnd) }
+
+# Whether the window handle belongs to the process right now. A handle is only a number: after
+# its window is gone, the number can name a window of another program. Checked immediately
+# before the one message this probe sends.
+function Owned-By($hwnd, $processId) {
+  $owner = [uint32]0
+  [void][ConsoleProbe.Native]::GetWindowThreadProcessId($hwnd, [ref]$owner)
+  return ($owner -ne 0 -and $owner -eq [uint32]$processId)
+}
 
 # Whether most of the window is on the primary display.
 function On-PrimaryDisplay($hwnd) { return [System.Windows.Forms.Screen]::FromHandle($hwnd).Primary }
@@ -114,6 +129,7 @@ if ($Attach -ne 0) {
   $saidForeground = $false
   while ((Get-Date) -lt $deadline) {
     if ($CloseMarker -and (Test-Path -LiteralPath $CloseMarker)) {
+      if (-not (Owned-By $hwnd $Attach)) { Say "ERROR`tthe window no longer belongs to process $Attach; nothing was closed"; exit 4 }
       [void][ConsoleProbe.Native]::PostMessage($hwnd, $WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero)
       Say ("CLOSED`t{0}" -f (Now-Ms))
       exit 0
@@ -182,6 +198,8 @@ $result = [ordered]@{ exe = $Exe; channel = $Channel }
 $start = New-Object System.Diagnostics.ProcessStartInfo
 $start.FileName = $Exe
 $start.Arguments = "--channel $Channel --no-activate --no-daemon"
+# Never on the display the person works on, if there is another one.
+if ([System.Windows.Forms.Screen]::AllScreens.Count -gt 1) { $start.Arguments += ' --avoid-primary-display' }
 $start.UseShellExecute = $false
 $start.CreateNoWindow = $true
 $process = [System.Diagnostics.Process]::Start($start)
@@ -250,7 +268,11 @@ try {
 
   # 5. Closing the window does nothing but exit. WM_CLOSE is what the close button sends.
   if (Is-Foreground $hwnd) { $failures.Add('the window became the foreground window while it was probed') }
-  [void][ConsoleProbe.Native]::PostMessage($hwnd, $WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero)
+  if (Owned-By $hwnd $process.Id) {
+    [void][ConsoleProbe.Native]::PostMessage($hwnd, $WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero)
+  } else {
+    $failures.Add('the window no longer belongs to the started process; it was not closed')
+  }
   $result.exited_after_close = $process.WaitForExit(10000)
   if ($result.exited_after_close) { $result.exit_code = $process.ExitCode } else { $failures.Add('the process did not exit within 10 s of closing its window') }
   if ($result.exited_after_close -and $process.ExitCode -ne 0) { $failures.Add("exit code $($process.ExitCode) after closing the window") }

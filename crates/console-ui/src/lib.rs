@@ -1,8 +1,9 @@
 //! GPUI frontend for Console (spec §7, §12: `console-ui`).
 //!
-//! GPUI entities are projections of daemon state. This crate talks to the daemon only
-//! through `console-protocol`; it never touches PTYs or VT-library internals, and dropping
-//! an entity or closing a window never terminates a resource (spec §4.5).
+//! GPUI entities are projections of daemon state. This crate reaches the daemon only through
+//! the IPC client (`console-client`) and the contract crates; it never touches PTYs or
+//! VT-library internals, and dropping an entity or closing a window never terminates a
+//! resource (spec §4.5).
 //!
 //! GPUI is pinned to one upstream Zed revision (ADR-016, spec §7.1) and all GPUI-specific
 //! code stays in this crate: `apps/console` only calls [`run`].
@@ -11,7 +12,18 @@
 //!
 //! The window is a client of the per-user daemon (spec §6.1): [`daemon`] connects, starting
 //! the daemon if it is absent, follows a daemon-owned resource, and reconnects by itself.
-//! [`AppOptions::daemon`] chooses between that, connecting only, and no connection at all.
+//!
+//! **Nothing in this crate reaches a real daemon by default.** A real connection touches the
+//! person's own environment: it creates the per-user directories of the channel, connects to
+//! the daemon that serves it, may start one, and creates a resource in it. So:
+//!
+//! * [`AppOptions::default`] is offline. The product binary asks for
+//!   [`DaemonLaunch::Autostart`] explicitly.
+//! * The IPC connector is built in exactly one place, inside [`run`], which starts the real
+//!   platform and so cannot be called from a headless test. [`open_main_window`], which tests
+//!   do call, takes its connector as an argument and has no way to make one: a test gets a
+//!   connection only by passing a connector, and a real one only by writing
+//!   `ClientConnector::new` itself. A test in this file checks that this stays so.
 //!
 //! # Accessibility (spec §7.5)
 //!
@@ -57,16 +69,31 @@ const INITIAL_WINDOW_SIZE: (f32, f32) = (1100., 700.);
 /// Smallest size the main window can be resized to, in logical pixels.
 const MIN_WINDOW_SIZE: (f32, f32) = (480., 320.);
 
-/// How a window relates to the daemon (spec §6.1, §6.7 "Start and discovery").
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// How the application relates to the daemon (spec §6.1, §6.7 "Start and discovery").
+///
+/// Only [`run`] acts on it. There is deliberately no default: whoever wants a connection
+/// says so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DaemonLaunch {
-    /// Connect to the channel's daemon and start it when it is absent. The product default.
-    #[default]
+    /// Connect to the channel's daemon and start it when it is absent. What the product
+    /// binary asks for.
     Autostart,
     /// Connect to a daemon that is already running, and keep trying; never start one.
     ConnectOnly,
     /// No connection at all: the window shows the shell and [`DaemonStatus::Offline`].
     Offline,
+}
+
+/// Where the main window opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WindowPlacement {
+    /// Where GPUI puts a new window: centred on the primary display.
+    #[default]
+    Default,
+    /// On a display that is not the primary one. For tests that must show a real window on a
+    /// machine somebody is using: if there is no other display, the window is not opened at
+    /// all ([`RunError::NoOtherDisplay`]) rather than put in front of that person.
+    AvoidPrimaryDisplay,
 }
 
 /// Start-up options of the GUI application (spec §6.1).
@@ -76,25 +103,28 @@ pub struct AppOptions {
     /// user per channel; `console --channel <name>` selects it.
     pub channel: Channel,
     /// Whether the application comes to the foreground and its window takes the keyboard
-    /// focus when it opens. On for the product. Probes and tests turn it off: the window then
-    /// opens without the focus and, when a second display exists, not on the primary one, so
-    /// it does not disturb whoever is using the machine.
+    /// focus when it opens. This is about the focus only; where the window opens is
+    /// [`placement`](Self::placement).
     pub activate: bool,
-    /// Whether the window connects to the daemon, and whether it may start it.
+    /// Where the window opens.
+    pub placement: WindowPlacement,
+    /// Whether [`run`] connects to the daemon, and whether it may start it.
     pub daemon: DaemonLaunch,
-    /// Passed as `--data-dir` to a daemon this window starts: everything the daemon stores
-    /// goes under this directory. `None`: the per-user locations of the channel (spec §10.1).
-    /// Tests always set it.
+    /// Passed as `--data-dir` to a daemon this application starts: everything the daemon
+    /// stores goes under this directory. `None`: the per-user locations of the channel
+    /// (spec §10.1). Tests always set it.
     pub data_dir: Option<PathBuf>,
 }
 
 impl Default for AppOptions {
-    /// The stable channel, activated, starting the daemon when it is absent.
+    /// The stable channel, activated, in the default place, and **offline**: the library
+    /// default reaches no daemon. `apps/console` sets [`DaemonLaunch::Autostart`] itself.
     fn default() -> Self {
         Self {
             channel: Channel::stable(),
             activate: true,
-            daemon: DaemonLaunch::default(),
+            placement: WindowPlacement::Default,
+            daemon: DaemonLaunch::Offline,
             data_dir: None,
         }
     }
@@ -106,35 +136,45 @@ pub enum RunError {
     /// The platform could not open the main window.
     #[error("failed to open the main window")]
     OpenWindow(#[source] Box<dyn std::error::Error + Send + Sync + 'static>),
+    /// [`WindowPlacement::AvoidPrimaryDisplay`] was asked for and the primary display is the
+    /// only one. No window was opened.
+    #[error("there is no display other than the primary one to open the window on")]
+    NoOtherDisplay,
 }
 
 /// Runs the GUI application: starts GPUI on the current platform, opens the main window and
 /// blocks until the application quits (spec §7.1).
 ///
+/// This is the only function that connects to a real daemon, as [`AppOptions::daemon`] says.
+///
 /// The application quits when its last window is closed on Windows and Linux, and on an
 /// explicit quit on macOS (GPUI's default `QuitMode`). Quitting never terminates a daemon
-/// resource (spec §4.5); the GUI owns none. A daemon this window started keeps running.
+/// resource (spec §4.5); the GUI owns none. A daemon this application started keeps running.
 ///
 /// The application comes to the foreground only with [`AppOptions::activate`].
 ///
 /// # Errors
 ///
-/// Returns [`RunError::OpenWindow`] if the main window cannot be opened. On macOS the event
-/// loop ends by terminating the process, so this function does not return there once the
-/// application has started.
+/// Returns [`RunError`] if the main window cannot be opened. On macOS the event loop ends by
+/// terminating the process, so this function does not return there once the application has
+/// started.
 pub fn run(options: AppOptions) -> Result<(), RunError> {
     let failure = Rc::new(RefCell::new(None));
     let failure_in_app = Rc::clone(&failure);
+    let connector =
+        client_connector(&options).map(|connector| Box::new(connector) as Box<dyn Connector>);
 
-    gpui_platform::application().run(move |cx: &mut App| match open_main_window(cx, &options) {
-        Ok(_) => {
-            if options.activate {
-                cx.activate(true);
+    gpui_platform::application().run(move |cx: &mut App| {
+        match open_main_window(cx, &options, connector) {
+            Ok(_) => {
+                if options.activate {
+                    cx.activate(true);
+                }
             }
-        }
-        Err(error) => {
-            *failure_in_app.borrow_mut() = Some(error);
-            cx.quit();
+            Err(error) => {
+                *failure_in_app.borrow_mut() = Some(error);
+                cx.quit();
+            }
         }
     });
 
@@ -144,28 +184,45 @@ pub fn run(options: AppOptions) -> Result<(), RunError> {
     }
 }
 
-/// The display a window that must not disturb opens on: the first one that is not the primary
-/// display. `None` when there is no other display; GPUI then uses the primary one.
-fn quiet_display<Id: Copy + PartialEq>(displays: &[Id], primary: Option<Id>) -> Option<Id> {
+/// The IPC connector [`AppOptions::daemon`] asks for; `None` for an offline application.
+///
+/// The one place in this crate that builds a real connector, and [`run`] is its one caller.
+fn client_connector(options: &AppOptions) -> Option<ClientConnector> {
+    let start = match options.daemon {
+        DaemonLaunch::Autostart => DaemonStart::IfAbsent { data_dir: options.data_dir.clone() },
+        DaemonLaunch::ConnectOnly => DaemonStart::Never,
+        DaemonLaunch::Offline => return None,
+    };
+    Some(ClientConnector::new(options.channel.clone(), start))
+}
+
+/// The first display that is not the primary one, if there is one.
+fn other_display<Id: Copy + PartialEq>(displays: &[Id], primary: Option<Id>) -> Option<Id> {
     displays.iter().copied().find(|display| Some(*display) != primary)
 }
 
 /// The options the main window is opened with: titled [`WINDOW_TITLE`], resizable, centred on
-/// its display.
+/// its display. The window asks for the keyboard focus only with [`AppOptions::activate`],
+/// and it is moved off the primary display only with
+/// [`WindowPlacement::AvoidPrimaryDisplay`]; the two are independent.
 ///
-/// With [`AppOptions::activate`] that is the primary display and the window takes the focus.
-/// Without it the window opens unfocused and on another display when there is one.
-#[must_use]
-pub fn main_window_options(cx: &App, options: &AppOptions) -> WindowOptions {
+/// # Errors
+///
+/// Returns [`RunError::NoOtherDisplay`] if the placement asks for another display and there
+/// is none.
+pub fn main_window_options(cx: &App, options: &AppOptions) -> Result<WindowOptions, RunError> {
     let (width, height) = INITIAL_WINDOW_SIZE;
     let (min_width, min_height) = MIN_WINDOW_SIZE;
-    let display: Option<DisplayId> = if options.activate {
-        None
-    } else {
-        let displays: Vec<DisplayId> = cx.displays().iter().map(|display| display.id()).collect();
-        quiet_display(&displays, cx.primary_display().map(|display| display.id()))
+    let display: Option<DisplayId> = match options.placement {
+        WindowPlacement::Default => None,
+        WindowPlacement::AvoidPrimaryDisplay => {
+            let displays: Vec<DisplayId> =
+                cx.displays().iter().map(|display| display.id()).collect();
+            let primary = cx.primary_display().map(|display| display.id());
+            Some(other_display(&displays, primary).ok_or(RunError::NoOtherDisplay)?)
+        }
     };
-    WindowOptions {
+    Ok(WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             display,
             size(px(width), px(height)),
@@ -176,52 +233,28 @@ pub fn main_window_options(cx: &App, options: &AppOptions) -> WindowOptions {
         focus: options.activate,
         window_min_size: Some(size(px(min_width), px(min_height))),
         ..Default::default()
-    }
+    })
 }
 
-/// Opens the main window with a [`RootView`] for the channel in `options` (spec §4.1) and,
-/// unless [`AppOptions::daemon`] is [`DaemonLaunch::Offline`], starts connecting to the
-/// channel's daemon over the local IPC endpoint.
+/// Opens the main window with a [`RootView`] for the channel in `options` (spec §4.1), with
+/// the daemon reached through `connector`; `None` opens it offline.
 ///
-/// [`run`] calls this once at start-up.
+/// [`AppOptions::daemon`] is not looked at here, and this function cannot make a connector:
+/// see the crate documentation. [`run`] passes the IPC connector; headless tests pass a
+/// scripted one or none, and so exercise the same window, view and connection worker as the
+/// application without a daemon.
 ///
 /// # Errors
 ///
-/// Returns [`RunError::OpenWindow`] if the platform cannot open a window.
+/// Returns [`RunError`] if the window cannot be opened where the options say.
 pub fn open_main_window(
-    cx: &mut App,
-    options: &AppOptions,
-) -> Result<WindowHandle<RootView>, RunError> {
-    let start = match options.daemon {
-        DaemonLaunch::Autostart => {
-            Some(DaemonStart::IfAbsent { data_dir: options.data_dir.clone() })
-        }
-        DaemonLaunch::ConnectOnly => Some(DaemonStart::Never),
-        DaemonLaunch::Offline => None,
-    };
-    let connector = start.map(|start| {
-        Box::new(ClientConnector::new(options.channel.clone(), start)) as Box<dyn Connector>
-    });
-    open_main_window_with(cx, options, connector)
-}
-
-/// Opens the main window with the daemon reached through `connector`; `None` opens it offline.
-/// [`AppOptions::daemon`] is not looked at.
-///
-/// This is [`open_main_window`] with the IPC client replaced. Headless tests call it on the
-/// GPUI test platform with a scripted connector (or none), so they exercise the same window,
-/// view and connection worker as the real application without a daemon.
-///
-/// # Errors
-///
-/// Returns [`RunError::OpenWindow`] if the platform cannot open a window.
-pub fn open_main_window_with(
     cx: &mut App,
     options: &AppOptions,
     connector: Option<Box<dyn Connector>>,
 ) -> Result<WindowHandle<RootView>, RunError> {
     let channel = options.channel.clone();
-    cx.open_window(main_window_options(cx, options), |window, cx| {
+    let window_options = main_window_options(cx, options)?;
+    cx.open_window(window_options, |window, cx| {
         // The platform has the title from the window options already. Setting it here as well
         // gives it to the accessibility tree, and to the test platform, which keeps no other.
         window.set_window_title(WINDOW_TITLE);
@@ -236,48 +269,111 @@ pub fn open_main_window_with(
 mod tests {
     use super::*;
 
+    /// This file without its comments, with every run of white space as one blank: the tests
+    /// below look for code, however it is laid out.
+    fn code() -> String {
+        let lines =
+            include_str!("lib.rs").lines().filter(|line| !line.trim_start().starts_with("//"));
+        lines.flat_map(str::split_whitespace).collect::<Vec<_>>().join(" ")
+    }
+
+    /// The text of the function that starts with `signature`, up to the next function.
+    fn function<'a>(code: &'a str, signature: &str) -> &'a str {
+        let start = code.find(signature).unwrap_or_else(|| panic!("no `{signature}`"));
+        let rest = &code[start..];
+        let end =
+            rest[signature.len()..].find(" fn ").map_or(rest.len(), |at| at + signature.len());
+        &rest[..end]
+    }
+
+    /// The library default reaches no daemon: it would be the person's own.
     #[test]
-    fn the_product_default_activates_and_starts_the_daemon() {
+    fn the_library_default_is_offline_and_builds_no_connector() {
         let options = AppOptions::default();
         assert_eq!(options.channel, Channel::stable());
-        assert!(options.activate);
-        assert_eq!(options.daemon, DaemonLaunch::Autostart);
+        assert_eq!(options.daemon, DaemonLaunch::Offline);
+        assert_eq!(options.placement, WindowPlacement::Default);
         assert_eq!(options.data_dir, None);
+        assert!(options.activate);
+        assert!(client_connector(&options).is_none());
     }
 
     #[test]
-    fn a_quiet_window_avoids_the_primary_display_when_there_is_another() {
-        assert_eq!(quiet_display(&[7, 9], Some(7)), Some(9));
-        assert_eq!(quiet_display(&[9, 7], Some(7)), Some(9));
-        assert_eq!(quiet_display(&[7, 9, 11], Some(9)), Some(7));
-        // One display: there is nothing to avoid, and GPUI uses the primary display.
-        assert_eq!(quiet_display(&[7], Some(7)), None);
-        assert_eq!(quiet_display::<u32>(&[], None), None);
+    fn a_connector_is_built_only_when_the_options_ask_for_one() {
+        let data_dir = PathBuf::from("some-dir");
+        let autostart = AppOptions {
+            daemon: DaemonLaunch::Autostart,
+            data_dir: Some(data_dir.clone()),
+            ..AppOptions::default()
+        };
+        let connector = client_connector(&autostart).expect("autostart connects");
+        assert_eq!(connector.start(), &DaemonStart::IfAbsent { data_dir: Some(data_dir) });
+
+        let connect_only =
+            AppOptions { daemon: DaemonLaunch::ConnectOnly, ..AppOptions::default() };
+        let connector = client_connector(&connect_only).expect("connect-only connects");
+        assert_eq!(connector.start(), &DaemonStart::Never);
+
+        let offline = AppOptions { daemon: DaemonLaunch::Offline, ..autostart };
+        assert!(client_connector(&offline).is_none());
+    }
+
+    /// The guard of the crate documentation: the real connector is built in one place, that
+    /// place is called from [`run`] only, and [`open_main_window`] neither builds a connector
+    /// nor looks at the option that asks for one. (The needles are split so that this test
+    /// does not find itself.)
+    #[test]
+    fn only_run_can_reach_a_real_daemon() {
+        let code = code();
+        let constructor = ["ClientConnector", "::new("].concat();
+        let factory = ["client_", "connector("].concat();
+        assert_eq!(code.matches(&constructor).count(), 1, "one place builds the IPC connector");
+        assert!(function(&code, &format!("fn {factory}")).contains(&constructor));
+
+        // Outside the tests the factory is named twice: its definition and its call in `run`.
+        let library = code.split_once("#[cfg(test)]").expect("the tests come last").0;
+        assert_eq!(library.matches(&factory).count(), 2);
+        assert!(function(library, "pub fn run(").contains(&factory));
+
+        let open = function(library, &["pub fn open_main", "_window("].concat());
+        for forbidden in
+            ["ClientConnector", factory.as_str(), "DaemonStart", ".daemon", "DaemonLaunch"]
+        {
+            assert!(!open.contains(forbidden), "`open_main_window` mentions {forbidden}");
+        }
+        assert!(open.contains("connector: Option<Box<dyn Connector>>"));
+    }
+
+    #[test]
+    fn another_display_is_one_that_is_not_the_primary() {
+        assert_eq!(other_display(&[7, 9], Some(7)), Some(9));
+        assert_eq!(other_display(&[9, 7], Some(7)), Some(9));
+        assert_eq!(other_display(&[7, 9, 11], Some(9)), Some(7));
+        assert_eq!(other_display(&[7], Some(7)), None);
+        assert_eq!(other_display::<u32>(&[], None), None);
     }
 
     /// Spec §7.5: Console never opts out of accessibility, and [`run`] is the only place that
     /// could. STATUS F-25: the application is activated in exactly one place, behind
-    /// [`AppOptions::activate`]. (The needles are split so that this test does not find
-    /// itself.)
+    /// [`AppOptions::activate`], and nothing but that option decides about the focus.
     #[test]
     fn run_keeps_accessibility_on_and_activates_only_when_asked() {
-        let source = include_str!("lib.rs");
-        let code: String = source
-            .lines()
-            .filter(|line| !line.trim_start().starts_with("//"))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let code = code();
         assert!(!code.contains(&["new_", "inaccessible"].concat()));
         assert!(code.contains(&["gpui_platform::appli", "cation()"].concat()));
 
         let activation = ["cx.acti", "vate("].concat();
         assert_eq!(code.matches(&activation).count(), 1, "one activation, in `run`");
-        let guarded = format!("if options.activate {{\n                {activation}true);");
+        let guarded = format!("if options.activate {{ {activation}true); }}");
         assert!(code.contains(&guarded), "the activation is behind `AppOptions::activate`");
         assert!(!code.contains(&[".activate_", "window("].concat()));
         assert!(
             code.contains(&["focus: options", ".activate,"].concat()),
             "the focus follows the option"
         );
+        // The placement never decides about the focus, nor the focus about the placement.
+        let window_options = function(&code, "pub fn main_window_options(");
+        assert_eq!(window_options.matches("options.activate").count(), 1);
+        assert_eq!(window_options.matches("options.placement").count(), 1);
     }
 }

@@ -3,7 +3,7 @@
 //!
 //! The pattern is the one of `root_view.rs`: a GPUI app on the test platform, no OS window, a
 //! deterministic executor and a simulated clock. The window is opened through
-//! [`open_main_window_with`], which is the production path with the IPC client replaced: the
+//! [`open_main_window`], which is the production path with the IPC client replaced: the
 //! real root view, the real [`DaemonConnection`](console_ui::daemon::DaemonConnection) and
 //! the real connection worker run against [`FakeDaemon`], a scripted stand-in that plays the
 //! daemon's side of the `Connector`/`Link` seam and records every call it gets.
@@ -24,9 +24,7 @@ use console_ui::daemon::{
     LinkError, LinkEvent, LinkFuture, RECONNECT_DELAY_CAP, STABLE_CONNECTION, TOY_TICK_INTERVAL_MS,
     ToyEvent, ToyState, reconnect_delay,
 };
-use console_ui::{
-    AppOptions, DaemonLaunch, DaemonStatus, RootView, ShellText, a11y_id, open_main_window_with,
-};
+use console_ui::{AppOptions, DaemonStatus, RootView, ShellText, a11y_id, open_main_window};
 use gpui::{Bounds, Pixels, TestAppContext, VisualTestContext, WindowHandle, px, size};
 
 // --- the scripted daemon --------------------------------------------------------------------------
@@ -383,10 +381,9 @@ fn open(
     daemon: &FakeDaemon,
 ) -> (WindowHandle<RootView>, VisualTestContext) {
     // `daemon` in the options is not looked at: the connector is given directly.
-    let options =
-        AppOptions { activate: false, daemon: DaemonLaunch::Offline, ..AppOptions::default() };
+    let options = AppOptions { activate: false, ..AppOptions::default() };
     let window = cx
-        .update(|cx| open_main_window_with(cx, &options, Some(daemon.connector())))
+        .update(|cx| open_main_window(cx, &options, Some(daemon.connector())))
         .expect("the test platform can always open a window");
     let cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();

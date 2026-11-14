@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use anyhow::Context as _;
 use clap::Parser;
 use console_protocol::Channel;
-use console_ui::{AppOptions, DaemonLaunch};
+use console_ui::{AppOptions, DaemonLaunch, WindowPlacement};
 
 /// Console: a terminal-born development environment.
 #[derive(Debug, Parser)]
@@ -33,10 +33,15 @@ struct Cli {
     data_dir: Option<PathBuf>,
 
     /// Open the window without bringing it to the foreground or giving it the keyboard
-    /// focus, and not on the primary display when there is another one. For probes and tests
-    /// on a machine somebody is using.
+    /// focus. The window opens where it otherwise would.
     #[arg(long, hide_short_help = true)]
     no_activate: bool,
+
+    /// Open the window on a display that is not the primary one, and do not open it at all if
+    /// there is no other display. For tests that show a real window on a machine somebody is
+    /// using.
+    #[arg(long, hide_short_help = true)]
+    avoid_primary_display: bool,
 }
 
 impl From<Cli> for AppOptions {
@@ -48,7 +53,18 @@ impl From<Cli> for AppOptions {
         } else {
             DaemonLaunch::Autostart
         };
-        Self { channel: cli.channel, activate: !cli.no_activate, daemon, data_dir: cli.data_dir }
+        let placement = if cli.avoid_primary_display {
+            WindowPlacement::AvoidPrimaryDisplay
+        } else {
+            WindowPlacement::Default
+        };
+        Self {
+            channel: cli.channel,
+            activate: !cli.no_activate,
+            placement,
+            daemon,
+            data_dir: cli.data_dir,
+        }
     }
 }
 
@@ -107,11 +123,25 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::UnknownArgument);
     }
 
-    /// Without flags the product behaviour: come to the foreground, connect to the daemon and
-    /// start it when it is absent, in the per-user directories.
+    /// Without flags the product behaviour: come to the foreground where a window normally
+    /// opens, connect to the daemon and start it when it is absent, in the per-user
+    /// directories. The binary asks for the daemon itself: the library's default is offline,
+    /// so that nothing but this program reaches the user's daemon unasked.
     #[test]
     fn the_defaults_are_the_product_defaults() {
-        assert_eq!(options(&["console"]).unwrap(), AppOptions::default());
+        let product = options(&["console"]).unwrap();
+        assert_eq!(
+            product,
+            AppOptions {
+                channel: Channel::stable(),
+                activate: true,
+                placement: WindowPlacement::Default,
+                daemon: DaemonLaunch::Autostart,
+                data_dir: None,
+            }
+        );
+        assert_eq!(AppOptions::default().daemon, DaemonLaunch::Offline);
+        assert_ne!(product, AppOptions::default());
     }
 
     /// Required test 8.
@@ -135,6 +165,18 @@ mod tests {
         assert!(!quiet.activate);
         assert_eq!(quiet.daemon, DaemonLaunch::Autostart, "the flags are independent");
         assert!(!options(&["console", "--no-activate", "--no-daemon"]).unwrap().activate);
+        // No focus is not a request to move the window.
+        assert_eq!(quiet.placement, WindowPlacement::Default);
+    }
+
+    #[test]
+    fn avoid_primary_display_is_a_switch_of_its_own() {
+        assert_eq!(options(&["console"]).unwrap().placement, WindowPlacement::Default);
+        let away = options(&["console", "--avoid-primary-display"]).unwrap();
+        assert_eq!(away.placement, WindowPlacement::AvoidPrimaryDisplay);
+        assert!(away.activate, "the placement does not decide about the focus");
+        let both = options(&["console", "--avoid-primary-display", "--no-activate"]).unwrap();
+        assert_eq!((both.placement, both.activate), (WindowPlacement::AvoidPrimaryDisplay, false));
     }
 
     #[test]
@@ -152,12 +194,20 @@ mod tests {
     #[test]
     fn the_help_lists_the_daemon_flags() {
         let help = Cli::command().render_long_help().to_string();
-        for flag in ["--channel", "--connect-only", "--no-daemon", "--data-dir", "--no-activate"] {
+        for flag in [
+            "--channel",
+            "--connect-only",
+            "--no-daemon",
+            "--data-dir",
+            "--no-activate",
+            "--avoid-primary-display",
+        ] {
             assert!(help.contains(flag), "{flag} is missing from --help");
         }
-        // The switch for probes stays out of the short summary.
+        // The switches for probes and tests stay out of the short summary.
         let summary = Cli::command().render_help().to_string();
         assert!(!summary.contains("--no-activate"));
+        assert!(!summary.contains("--avoid-primary-display"));
         assert!(summary.contains("--no-daemon"));
     }
 

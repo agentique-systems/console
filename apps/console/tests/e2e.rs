@@ -22,9 +22,14 @@
 //!
 //! (`-p consoled` in the same command builds the daemon next to the GUI from this checkout.)
 //!
-//! * It runs only when a **second display** exists; the window opens there, **without the
-//!   keyboard focus** (`console --no-activate`), and the probe reports if it ever becomes the
+//! * It runs only when a **second display** exists; the window opens there
+//!   (`console --avoid-primary-display`, which opens no window at all otherwise), **without
+//!   the keyboard focus** (`--no-activate`), and the probe reports if it ever becomes the
 //!   foreground window, which fails the run.
+//! * The probe is a script, started as `powershell.exe -NoProfile -NonInteractive -File`
+//!   under whatever execution policy the machine has. If PowerShell refuses to run it, the
+//!   test prints `SKIP` with the reason and stops; it never tries another policy or another
+//!   way of starting it.
 //! * No program is started in a console window of its own (`CREATE_NO_WINDOW`).
 //! * Nothing is captured, and no input is sent. The probe reads names of elements of this
 //!   run's own window and, at the end, posts `WM_CLOSE` to it.
@@ -74,8 +79,12 @@ mod real {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     /// The longest any single step may take. Generous: the machine may be busy building.
     const STEP: Duration = Duration::from_secs(20);
-    /// How long the probe may live in all; it closes the window when this runs out.
+    /// How long the probe may live in all. When this runs out it exits (code 3) and leaves
+    /// the window alone; the test then fails its wait, and its guard stops the window's
+    /// process through the handle it holds.
     const PROBE_SECONDS: u32 = 50;
+    /// Marks a line of the probe's standard error in the stream of its lines.
+    const STDERR: &str = "STDERR\t";
 
     fn powershell() -> PathBuf {
         let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
@@ -276,21 +285,69 @@ mod real {
         }
     }
 
+    /// Whether PowerShell's error text says that it will not run the script because of the
+    /// machine's execution policy. That policy is the owner's: the test then skips.
+    fn refused_by_policy(errors: &str) -> bool {
+        let errors = errors.to_lowercase();
+        [
+            "running scripts is disabled",
+            "is not digitally signed",
+            "execution policy",
+            "execution_policies",
+            "unauthorizedaccess",
+        ]
+        .iter()
+        .any(|sign| errors.contains(sign))
+    }
+
     /// The probe's output, line by line, with everything it said so far.
     struct Probe {
         lines: mpsc::Receiver<String>,
         transcript: Vec<String>,
+        /// A line that was read ahead by [`Probe::started`].
+        pending: Option<String>,
     }
 
     impl Probe {
+        /// Waits for the probe's first line. `Err` with PowerShell's words when it refused to
+        /// run the script; any other silence fails the test.
+        fn started(&mut self) -> Result<(), String> {
+            let deadline = Instant::now() + STEP;
+            let mut errors = String::new();
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                match self.lines.recv_timeout(left) {
+                    Ok(raw) => {
+                        let Some(error) = raw.strip_prefix(STDERR) else {
+                            self.pending = Some(raw);
+                            return Ok(());
+                        };
+                        errors.push_str(error.trim());
+                        errors.push(' ');
+                        if refused_by_policy(&errors) {
+                            return Err(errors.trim().to_owned());
+                        }
+                    }
+                    Err(_) if refused_by_policy(&errors) => return Err(errors.trim().to_owned()),
+                    Err(_) => panic!("the probe printed nothing; its errors: {errors}"),
+                }
+            }
+        }
+
         /// Reads lines until `pick` accepts one. Fails the test if the window ever takes the
         /// focus, if the probe reports an error, or if nothing is accepted in time.
         fn wait<T>(&mut self, what: &str, mut pick: impl FnMut(&Line) -> Option<T>) -> T {
             let deadline = Instant::now() + STEP;
             loop {
                 let left = deadline.saturating_duration_since(Instant::now());
-                let Ok(raw) = self.lines.recv_timeout(left) else {
-                    panic!("no {what} within {STEP:?}; the probe said:\n{}", self.said());
+                let raw = match self.pending.take() {
+                    Some(raw) => raw,
+                    None => match self.lines.recv_timeout(left) {
+                        Ok(raw) => raw,
+                        Err(_) => {
+                            panic!("no {what} within {STEP:?}; the probe said:\n{}", self.said())
+                        }
+                    },
                 };
                 self.transcript.push(raw.clone());
                 let line = parse(&raw);
@@ -343,6 +400,62 @@ mod real {
         })
     }
 
+    // --- the helpers above, without a window -------------------------------------------------
+
+    #[test]
+    fn a_policy_refusal_is_recognised_and_other_errors_are_not() {
+        // What Windows PowerShell 5.1 prints when the execution policy forbids scripts.
+        let refusal = "File C:\\x\\uia_probe.ps1 cannot be loaded because running scripts is \
+                       disabled on this system. For more information, see \
+                       about_Execution_Policies at https:/go.microsoft.com/fwlink/?LinkID=135170. \
+                       + CategoryInfo : SecurityError: (:) [], ParentContainsErrorRecordException \
+                       + FullyQualifiedErrorId : UnauthorizedAccess";
+        assert!(refused_by_policy(refusal));
+        assert!(refused_by_policy("File x.ps1 cannot be loaded. x.ps1 is not digitally signed."));
+        // A script that ran and failed is a failure of the test, not a reason to skip.
+        assert!(!refused_by_policy("Unable to find type [System.Windows.Automation.Foo]."));
+        assert!(!refused_by_policy(""));
+    }
+
+    #[test]
+    fn probe_lines_are_parsed() {
+        assert_eq!(
+            parse("WINDOW\tConsole\t-1518,151,1116,739\tforeground=False\tprimary_display=False"),
+            Line::Window {
+                foreground: false,
+                primary_display: false,
+                bounds: "-1518,151,1116,739".to_owned()
+            }
+        );
+        // Anything but a clear "False" counts as a violation.
+        assert_eq!(
+            parse("WINDOW\tConsole\t0,0,1,1\tforeground=True\t"),
+            Line::Window { foreground: true, primary_display: true, bounds: "0,0,1,1".to_owned() }
+        );
+        assert_eq!(
+            parse("STATUS\t1700000000123\tDaemon: connecting"),
+            Line::Status { at_ms: 1_700_000_000_123, text: "Daemon: connecting".to_owned() }
+        );
+        assert_eq!(
+            parse("TOY\t5\tToy resource: none"),
+            Line::Toy { at_ms: 5, text: "Toy resource: none".to_owned() }
+        );
+        assert_eq!(parse("FOREGROUND\t5"), Line::Foreground);
+        assert_eq!(parse("CLOSED\t5"), Line::Closed);
+        assert_eq!(parse("ERROR\tno window"), Line::Error("no window".to_owned()));
+        assert_eq!(parse(&format!("{STDERR}some warning")), Line::Other);
+        assert_eq!(parse(""), Line::Other);
+    }
+
+    #[test]
+    fn status_and_toy_texts_are_read() {
+        assert_eq!(pid_in("Daemon: connected (version 0.1.0, PID 4242)"), Some(4242));
+        assert_eq!(pid_in("Daemon: connecting"), None);
+        assert_eq!(live_sequence("Toy resource: value 7, sequence 9"), Some(9));
+        assert_eq!(live_sequence("Toy resource: value 7, sequence 9 (last known)"), None);
+        assert_eq!(live_sequence("Toy resource: none"), None);
+    }
+
     pub(super) fn run() {
         let started = Instant::now();
         let console_exe = PathBuf::from(env!("CARGO_BIN_EXE_console"));
@@ -392,7 +505,8 @@ mod real {
         assert_eq!(control.daemon().pid, first_pid);
 
         let console = hidden(&console_exe)
-            .args(["--channel", channel.as_str(), "--no-activate", "--data-dir"])
+            .args(["--channel", channel.as_str(), "--no-activate", "--avoid-primary-display"])
+            .arg("--data-dir")
             .arg(&data_path)
             .spawn()
             .expect("console starts");
@@ -401,17 +515,20 @@ mod real {
         run.console = Some(console);
 
         let mut probe_process = hidden(powershell())
-            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+            .args(["-NoProfile", "-NonInteractive", "-File"])
             .arg(&probe_script)
             .args(["-Attach", &console_pid.to_string(), "-CloseMarker"])
             .arg(&close_marker)
             .args(["-TimeoutSeconds", &PROBE_SECONDS.to_string()])
             .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .expect("the probe starts");
         let output = probe_process.stdout.take().expect("the probe's output is piped");
+        let errors = probe_process.stderr.take().expect("the probe's errors are piped");
         run.probe = Some(probe_process);
         let (sender, lines) = mpsc::channel();
+        let error_sender = sender.clone();
         std::thread::spawn(move || {
             for line in BufReader::new(output).lines().map_while(Result::ok) {
                 if sender.send(line).is_err() {
@@ -419,7 +536,20 @@ mod real {
                 }
             }
         });
-        let mut probe = Probe { lines, transcript: Vec::new() };
+        std::thread::spawn(move || {
+            for line in BufReader::new(errors).lines().map_while(Result::ok) {
+                if error_sender.send(format!("{STDERR}{line}")).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut probe = Probe { lines, transcript: Vec::new(), pending: None };
+        if let Err(refusal) = probe.started() {
+            // The policy is the machine owner's. No other policy and no other form is tried;
+            // the guard stops the window and the daemon.
+            eprintln!("SKIP: PowerShell did not run the probe script: {refusal}");
+            return;
+        }
 
         // The window is there, did not take the focus, and is not on the primary display.
         let (foreground, primary_display, bounds) = probe.wait("window", |line| match line {

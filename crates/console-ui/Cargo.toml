@@ -70,9 +70,9 @@ workspace = true
 
 # Wakes the connection worker from the client's reader thread, and the view from the worker,
 # without polling (spec §2.4 M-07). Not a new package in the build: GPUI depends on the same
-# version. Not in the workspace table yet (contract change request in the M0-10 report).
+# version.
 [dependencies.async-channel]
-version = "2.5"
+workspace = true
 
 # --- WP M1-14: terminal input (`src/input`) -----------------------------------------------------
 # The key, paste, mouse, and focus encoders (spec §7.4). Pure: no I/O and no GPUI.

@@ -94,7 +94,10 @@ pub(crate) async fn run(
         let status = match end {
             SessionEnd::WindowClosed => return,
             SessionEnd::Incompatible(detail) => {
-                tracing::warn!("the daemon speaks no protocol version this window speaks");
+                // Said once when it is found, not at every later look.
+                if !matches!(shown.status, DaemonStatus::Incompatible { .. }) {
+                    tracing::warn!("the daemon speaks no protocol version this window speaks");
+                }
                 failures = failures.saturating_add(1);
                 DaemonStatus::incompatible(&detail)
             }

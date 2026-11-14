@@ -14,10 +14,15 @@
 //! When the worker drops a link, its `Client` is dropped: the connection closes, the client's
 //! receiver yields `Disconnected`, and the pump thread ends. Nothing here ever stops the
 //! daemon or ends one of its resources (spec §4.5).
+//!
+//! Starting the daemon is rationed ([`AutostartBudget`]) and never done for a window that is
+//! gone; see [`ClientConnector`].
 
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::Instant;
 
 use console_client::{
     Autostart, Client, ClientError, ClientEvent, ClientOptions, DisconnectReason, SpawnMethod,
@@ -28,6 +33,7 @@ use console_protocol::version::CLIENT_SUPPORTED;
 use console_protocol::{Channel, HandshakeError, ProtocolVersion, pb};
 use pb::server_frame::Body as Reply;
 
+use super::autostart::{AutostartBudget, START_WAIT};
 use super::link::{
     ConnectError, Connector, DaemonIdentity, Link, LinkError, LinkEvent, LinkFuture,
 };
@@ -55,10 +61,24 @@ pub enum DaemonStart {
 }
 
 /// Connects to the daemon of one release channel over the local IPC endpoint.
+///
+/// # Starting the daemon
+///
+/// With [`DaemonStart::IfAbsent`] an attempt first connects to a daemon that is there; only
+/// when none serves the channel does it start one, and only as often as the
+/// [`AutostartBudget`] allows: a daemon that cannot run is not started for ever. When the
+/// budget says no, the attempt fails with a text that says so and when the next start is due;
+/// connecting goes on at every step of the backoff schedule.
+///
+/// Dropping the future of [`Connector::connect`] (the window closed) abandons the attempt:
+/// the helper thread checks a flag before the step that starts the daemon and does not start
+/// one for a window that is gone. A start that is already under way is not undone, and a
+/// daemon that was started stays (spec §4.5, §6.7).
 #[derive(Debug)]
 pub struct ClientConnector {
     channel: Channel,
     start: DaemonStart,
+    budget: AutostartBudget,
     /// The process ID of a daemon this connector started and could not detach from the
     /// launcher's job. Remembered so that the warning survives a reconnect to that daemon.
     inside_job_pid: Option<u32>,
@@ -68,23 +88,35 @@ impl ClientConnector {
     /// A connector for the daemon of `channel`.
     #[must_use]
     pub fn new(channel: Channel, start: DaemonStart) -> Self {
-        Self { channel, start, inside_job_pid: None }
+        Self { channel, start, budget: AutostartBudget::default(), inside_job_pid: None }
     }
 
-    /// The options of one connection attempt.
-    fn options(&self) -> Result<ClientOptions, ConnectError> {
+    /// Whether this connector may start the daemon; see [`DaemonStart`].
+    #[must_use]
+    pub fn start(&self) -> &DaemonStart {
+        &self.start
+    }
+
+    /// The options for connecting to a daemon that is already running.
+    fn options(&self) -> ClientOptions {
         let mut options = ClientOptions::new(self.channel.clone(), pb::ClientKind::Gui);
         options.client_version = env!("CARGO_PKG_VERSION").to_owned();
-        if let DaemonStart::IfAbsent { data_dir } = &self.start {
-            let daemon_program = default_daemon_program().map_err(|error| {
-                ConnectError::Failed(format!("cannot locate the daemon program: {error}"))
-            })?;
-            options.autostart = Autostart::IfAbsent {
-                daemon_program,
-                data_dir: data_dir.clone(),
-                daemon_args: Vec::new(),
-            };
-        }
+        options
+    }
+
+    /// The options for the step that starts the daemon. One such connect call makes one
+    /// start: it gives up before `console-client` would make a second one ([`START_WAIT`]).
+    fn start_options(&self, data_dir: Option<&PathBuf>) -> Result<ClientOptions, ConnectError> {
+        let daemon_program = default_daemon_program().map_err(|error| {
+            ConnectError::Failed(format!("cannot locate the daemon program: {error}"))
+        })?;
+        let mut options = self.options();
+        options.connect_timeout = START_WAIT;
+        options.autostart = Autostart::IfAbsent {
+            daemon_program,
+            data_dir: data_dir.cloned(),
+            daemon_args: Vec::new(),
+        };
         Ok(options)
     }
 }
@@ -92,17 +124,106 @@ impl ClientConnector {
 impl Connector for ClientConnector {
     fn connect(&mut self) -> LinkFuture<'_, Result<Box<dyn Link>, ConnectError>> {
         Box::pin(async move {
-            let options = self.options()?;
-            let opened = run_blocking("console-ui-connect", move || ClientLink::open(&options))
-                .await
-                .map_err(ConnectError::Failed)?;
-            let (mut link, started_inside_job) = opened?;
-            if started_inside_job {
-                self.inside_job_pid = Some(link.daemon.pid);
+            let now = Instant::now();
+            let existing = self.options();
+            // The options for starting the daemon if this attempt may start it; otherwise why
+            // it may not (never, for a connector that only connects).
+            let (start, refused) = match &self.start {
+                DaemonStart::Never => (None, None),
+                DaemonStart::IfAbsent { data_dir } => match self.budget.allow(now) {
+                    Ok(()) => (Some(self.start_options(data_dir.as_ref())?), None),
+                    Err(why) => (None, Some(why)),
+                },
+            };
+
+            // Set when this future is dropped, which is how the worker abandons an attempt.
+            let abandoned = Arc::new(AtomicBool::new(false));
+            let _abandon = SetOnDrop(Arc::clone(&abandoned));
+            let opened = run_blocking("console-ui-connect", move || {
+                ClientLink::open(&existing, start.as_ref(), &abandoned)
+            })
+            .await
+            .map_err(ConnectError::Failed)?;
+
+            if opened.start_attempted {
+                let error = opened.result.as_ref().err().map(ToString::to_string);
+                self.budget.started(now, error);
             }
-            link.daemon.dies_with_launcher = self.inside_job_pid == Some(link.daemon.pid);
-            Ok(Box::new(link) as Box<dyn Link>)
+            match opened.result {
+                Ok((mut link, started_inside_job)) => {
+                    self.budget.connected();
+                    if started_inside_job {
+                        self.inside_job_pid = Some(link.daemon.pid);
+                    }
+                    link.daemon.dies_with_launcher = self.inside_job_pid == Some(link.daemon.pid);
+                    Ok(Box::new(link) as Box<dyn Link>)
+                }
+                Err(OpenError::Client(ClientError::NotRunning)) if refused.is_some() => {
+                    let why = refused.unwrap_or_default();
+                    Err(ConnectError::Failed(format!("{}; {why}", ClientError::NotRunning)))
+                }
+                Err(OpenError::Client(error)) => Err(connect_error(error)),
+                Err(OpenError::Other(error)) => Err(ConnectError::Failed(error)),
+            }
         })
+    }
+}
+
+/// Sets its flag when it is dropped.
+struct SetOnDrop(Arc<AtomicBool>);
+
+impl Drop for SetOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Why [`ClientLink::open`] produced no link.
+#[derive(Debug)]
+enum OpenError {
+    /// The client library said why.
+    Client(ClientError),
+    /// Something else failed, or the attempt was abandoned.
+    Other(String),
+}
+
+impl std::fmt::Display for OpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Client(error) => error.fmt(f),
+            Self::Other(error) => f.write_str(error),
+        }
+    }
+}
+
+/// What one run of [`ClientLink::open`] did.
+struct Opened {
+    /// The link, and whether this call started the serving daemon inside the launcher's job.
+    result: Result<(ClientLink, bool), OpenError>,
+    /// Whether the step that starts the daemon ran. It counts against the budget whether or
+    /// not it led to a connection.
+    start_attempted: bool,
+}
+
+/// The two steps of a connection attempt: connect to a daemon that is there, and only if
+/// none is, start one. Returns the result and whether the starting step ran.
+///
+/// `start` is `None` when this attempt may not start the daemon. `abandoned` is looked at
+/// immediately before the starting step: an attempt nobody waits for any more (its window was
+/// closed) starts nothing.
+fn connect_in_steps<C>(
+    abandoned: &AtomicBool,
+    existing: impl FnOnce() -> Result<C, ClientError>,
+    start: Option<impl FnOnce() -> Result<C, ClientError>>,
+) -> (Result<C, ClientError>, bool) {
+    match (existing(), start) {
+        (Err(ClientError::NotRunning), Some(start)) => {
+            if abandoned.load(Ordering::SeqCst) {
+                return (Err(ClientError::NotRunning), false);
+            }
+            (start(), true)
+        }
+        (result, _) => (result, false),
     }
 }
 
@@ -114,11 +235,33 @@ struct ClientLink {
 }
 
 impl ClientLink {
-    /// Connects, completes the handshake and starts the event pump. Blocking: runs on a
-    /// helper thread. The second value says whether this call started the serving daemon
-    /// inside the launcher's job.
-    fn open(options: &ClientOptions) -> Result<(Self, bool), ConnectError> {
-        let client = Client::connect(options).map_err(connect_error)?;
+    /// Connects (starting the daemon with the `start` options if none is running and `start`
+    /// is given), completes the handshake and starts the event pump. Blocking: runs on a
+    /// helper thread.
+    fn open(
+        existing: &ClientOptions,
+        start: Option<&ClientOptions>,
+        abandoned: &AtomicBool,
+    ) -> Opened {
+        let (connected, start_attempted) = connect_in_steps(
+            abandoned,
+            || Client::connect(existing),
+            start.map(|start| move || Client::connect(start)),
+        );
+        let result = match connected {
+            // Nobody waits for this connection: close it instead of starting its threads.
+            Ok(_) if abandoned.load(Ordering::SeqCst) => {
+                Err(OpenError::Other("the connection attempt was abandoned".to_owned()))
+            }
+            Ok(client) => Self::attach(client),
+            Err(error) => Err(OpenError::Client(error)),
+        };
+        Opened { result, start_attempted }
+    }
+
+    /// Wraps a connected client and starts its event pump. The second value says whether the
+    /// connect call started the serving daemon inside the launcher's job.
+    fn attach(client: Client) -> Result<(Self, bool), OpenError> {
         let info = client.daemon();
         // Several clients may start the daemon at once; all but one of the started processes
         // exit. The warning is about the process that serves.
@@ -137,9 +280,7 @@ impl ClientLink {
         std::thread::Builder::new()
             .name("console-ui-events".to_owned())
             .spawn(move || pump(&source, &sender))
-            .map_err(|error| {
-                ConnectError::Failed(format!("cannot start the event thread: {error}"))
-            })?;
+            .map_err(|error| OpenError::Other(format!("cannot start the event thread: {error}")))?;
         Ok((Self { client, daemon, events }, started_inside_job))
     }
 
@@ -385,14 +526,15 @@ fn incompatible_detail(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::pin::pin;
-    use std::sync::Arc;
     use std::task::{Context, Poll, Wake, Waker};
     use std::time::Duration;
 
     use console_protocol::{NegotiationError, RemoteError};
 
     use super::*;
+    use crate::daemon::autostart::MAX_STARTS;
 
     /// Runs a future to completion on this thread, parking it between polls.
     fn block_on<F: Future>(future: F) -> F::Output {
@@ -718,7 +860,8 @@ mod tests {
     #[test]
     fn connecting_without_a_daemon_fails_and_starts_nothing() {
         let mut connector = ClientConnector::new(unused_channel(), DaemonStart::Never);
-        let options = connector.options().expect("no daemon program is needed");
+        assert_eq!(connector.start(), &DaemonStart::Never);
+        let options = connector.options();
         assert_eq!(options.autostart, Autostart::Never);
         assert_eq!(options.client_kind, pb::ClientKind::Gui);
 
@@ -726,23 +869,119 @@ mod tests {
         assert_eq!(error, ConnectError::Failed("no daemon is running on this channel".to_owned()));
         // A second attempt on the same connector behaves the same: it holds no stale state.
         assert!(block_on(connector.connect()).is_err());
+        assert_eq!(connector.budget.counted(), 0);
     }
 
     #[test]
-    fn autostart_names_the_daemon_next_to_this_executable() {
+    fn the_starting_step_names_the_daemon_next_to_this_executable_and_gives_up_early() {
         let data_dir = PathBuf::from("some-data-dir");
         let connector = ClientConnector::new(
             unused_channel(),
             DaemonStart::IfAbsent { data_dir: Some(data_dir.clone()) },
         );
-        let options = connector.options().expect("the current executable has a directory");
+        // The first step of every attempt only connects.
+        assert_eq!(connector.options().autostart, Autostart::Never);
+
+        let options =
+            connector.start_options(Some(&data_dir)).expect("this executable has a directory");
         let Autostart::IfAbsent { daemon_program, data_dir: passed_on, daemon_args } =
             options.autostart
         else {
-            panic!("autostart is on")
+            panic!("the starting step may start the daemon")
         };
         assert_eq!(daemon_program, default_daemon_program().unwrap());
         assert_eq!(passed_on, Some(data_dir));
         assert!(daemon_args.is_empty());
+        // One connect call, one start: it ends before the client library would start another.
+        assert_eq!(options.connect_timeout, START_WAIT);
+    }
+
+    // --- starting the daemon: only when needed, rationed, never for a closed window -------------
+
+    #[test]
+    fn a_daemon_is_started_only_when_none_is_running() {
+        let waited_for = AtomicBool::new(false);
+        let starts = Cell::new(0u32);
+        let start = || {
+            starts.set(starts.get() + 1);
+            Ok::<_, ClientError>("started")
+        };
+
+        // A daemon answers: nothing is started.
+        let (result, started) = connect_in_steps(&waited_for, || Ok("existing"), Some(start));
+        assert!(matches!(result, Ok("existing")));
+        assert!(!started);
+
+        // A daemon is there but the attempt fails for another reason: nothing is started.
+        let (result, started) =
+            connect_in_steps(&waited_for, || Err(ClientError::Disconnected), Some(start));
+        assert!(matches!(result, Err(ClientError::Disconnected)));
+        assert!(!started);
+        assert_eq!(starts.get(), 0);
+
+        // No daemon, and this attempt may not start one.
+        let no_start: Option<fn() -> Result<&'static str, ClientError>> = None;
+        let (result, started) =
+            connect_in_steps(&waited_for, || Err(ClientError::NotRunning), no_start);
+        assert!(matches!(result, Err(ClientError::NotRunning)));
+        assert!(!started);
+
+        // No daemon: exactly one start.
+        let (result, started) =
+            connect_in_steps(&waited_for, || Err(ClientError::NotRunning), Some(start));
+        assert!(matches!(result, Ok("started")));
+        assert!(started);
+        assert_eq!(starts.get(), 1);
+    }
+
+    #[test]
+    fn an_abandoned_attempt_starts_nothing() {
+        let abandoned = AtomicBool::new(false);
+        // The window is closed while the first step is still looking for a daemon.
+        let existing = || {
+            abandoned.store(true, Ordering::SeqCst);
+            Err(ClientError::NotRunning)
+        };
+        let start = || -> Result<&'static str, ClientError> {
+            panic!("a daemon was started for a window that is gone")
+        };
+        let (result, started) = connect_in_steps(&abandoned, existing, Some(start));
+        assert!(matches!(result, Err(ClientError::NotRunning)));
+        assert!(!started);
+    }
+
+    #[test]
+    fn dropping_the_attempt_sets_the_flag_the_starting_step_looks_at() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let guard = SetOnDrop(Arc::clone(&flag));
+        assert!(!flag.load(Ordering::SeqCst));
+        drop(guard);
+        assert!(flag.load(Ordering::SeqCst));
+    }
+
+    /// When the budget is used up, an attempt still connects, starts nothing, and says why.
+    /// (The budget is filled by hand: this test must not start a process.)
+    #[test]
+    fn an_exhausted_budget_connects_without_starting_and_says_so() {
+        let mut connector = ClientConnector::new(
+            unused_channel(),
+            DaemonStart::IfAbsent { data_dir: Some(PathBuf::from("never-created")) },
+        );
+        let now = Instant::now();
+        for _ in 0..MAX_STARTS {
+            connector.budget.started(now, Some("the daemon was not reachable".to_owned()));
+        }
+
+        let error = block_on(connector.connect()).err().expect("nothing serves this channel");
+        let ConnectError::Failed(text) = error else { panic!("{error:?}") };
+        assert!(
+            text.starts_with(
+                "no daemon is running on this channel; starting the daemon was tried 3 times; \
+                 it is tried again in about "
+            ),
+            "{text}"
+        );
+        assert!(text.ends_with("(last start: the daemon was not reachable)"), "{text}");
+        assert_eq!(connector.budget.counted(), MAX_STARTS, "the attempt started nothing");
     }
 }
