@@ -207,8 +207,8 @@ impl EchoServer {
         let (stop_tx, stop_rx) = oneshot::channel();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), IpcBenchError>>();
         let served = Arc::clone(&shared);
-        let thread = std::thread::Builder::new().name("bench-ipc-server".to_owned()).spawn(
-            move || {
+        let thread =
+            std::thread::Builder::new().name("bench-ipc-server".to_owned()).spawn(move || {
                 let runtime = tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(SERVER_WORKERS)
                     .thread_name("bench-ipc-worker")
@@ -223,8 +223,7 @@ impl EchoServer {
                         let _ = ready_tx.send(Err(e.into()));
                     }
                 }
-            },
-        )?;
+            })?;
         let mut server = EchoServer { shared, stop: Some(stop_tx), thread: Some(thread) };
         match ready_rx.recv_timeout(START_TIMEOUT) {
             Ok(Ok(())) => Ok(server),
@@ -346,7 +345,9 @@ async fn serve_endpoint(
     // aborted, which closes their pipe instances or sockets.
     let drained = tokio::time::timeout(DRAIN_GRACE, async {
         while let Some(finished) = connections.join_next().await {
-            if let Err(e) = finished && e.is_panic() {
+            if let Err(e) = finished
+                && e.is_panic()
+            {
                 shared.fail("a connection task panicked".to_owned());
             }
         }
@@ -692,8 +693,7 @@ impl Watchdog {
             std::thread::Builder::new().name("bench-ipc-watchdog".to_owned()).spawn(move || {
                 let wait = deadline.saturating_duration_since(Instant::now());
                 if let Err(mpsc::RecvTimeoutError::Timeout) = disarmed.recv_timeout(wait) {
-                    let mut watched =
-                        shared.watched.lock().unwrap_or_else(PoisonError::into_inner);
+                    let mut watched = shared.watched.lock().unwrap_or_else(PoisonError::into_inner);
                     shared.fired.store(true, Ordering::SeqCst);
                     if let Some(stream) = watched.take() {
                         let _ = stream.shutdown();
@@ -969,7 +969,12 @@ impl Run<'_> {
     }
 
     /// Conditions common to every result of this run.
-    fn conditions(&self, operation: &str, includes: &str, excludes: &str) -> BTreeMap<String, String> {
+    fn conditions(
+        &self,
+        operation: &str,
+        includes: &str,
+        excludes: &str,
+    ) -> BTreeMap<String, String> {
         let mut c = self.config.extra_conditions.clone();
         let mut put = |k: &str, v: String| {
             c.insert(k.to_owned(), v);
@@ -1066,7 +1071,12 @@ impl Run<'_> {
         ping_conditions.insert("budget".to_owned(), budget.to_owned());
         let mut conditions = ping_conditions.clone();
         conditions.insert("client".to_owned(), "blocking (overlapped I/O on Windows)".to_owned());
-        out.push(self.latency("M-03.ipc.ping.blocking", UNIT_NS_PER_ROUND_TRIP, &repeats, conditions));
+        out.push(self.latency(
+            "M-03.ipc.ping.blocking",
+            UNIT_NS_PER_ROUND_TRIP,
+            &repeats,
+            conditions,
+        ));
 
         // --- ping, Tokio client, same server --------------------------------------------
         let repeats = self.async_pings(server.channel(), samples, warmup)?;
@@ -1110,7 +1120,12 @@ impl Run<'_> {
         );
         conditions.insert("client".to_owned(), "blocking (overlapped I/O on Windows)".to_owned());
         conditions.insert("budget".to_owned(), budget.to_owned());
-        out.push(self.latency("M-03.ipc.echo.blocking", UNIT_NS_PER_ROUND_TRIP, &repeats, conditions));
+        out.push(self.latency(
+            "M-03.ipc.echo.blocking",
+            UNIT_NS_PER_ROUND_TRIP,
+            &repeats,
+            conditions,
+        ));
         Self::check_stats(
             "echo",
             server.stop()?,
@@ -1186,9 +1201,9 @@ impl Run<'_> {
              the writer, encode + write Hello, read + decode HelloAck, check the negotiated \
              version; server: accept, verify the client's identity, create the next pipe \
              instance, spawn the connection task, negotiate, reply",
-            "starting a daemon, subscribing, the first snapshot or delta (M-05 ends at the \
-             first usable frame), rebuilding client state, closing the connection, a second \
-             process",
+            "PTY, VT parsing, rendering; starting a daemon, subscribing, the first snapshot or \
+             delta (M-05 ends at the first usable frame), rebuilding client state, closing the \
+             connection, a second process",
         );
         conditions.insert("samples".to_owned(), samples.to_string());
         conditions.insert("warmup_connections".to_owned(), warmup.to_string());
@@ -1198,7 +1213,12 @@ impl Run<'_> {
             "budget".to_owned(),
             "M-05: reconnect p95 < 300 ms (spec 2.4); this is connect + handshake only".to_owned(),
         );
-        out.push(self.latency("M-05.ipc.connect.blocking", UNIT_NS_PER_CONNECT, &repeats, conditions));
+        out.push(self.latency(
+            "M-05.ipc.connect.blocking",
+            UNIT_NS_PER_CONNECT,
+            &repeats,
+            conditions,
+        ));
         let total = (warmup + samples * self.config.repeats) as u64;
         Self::check_stats(
             "connect",
@@ -1215,7 +1235,11 @@ impl Run<'_> {
             // One short untimed stream first, then the measured document.
             let warmup_frames = plan.window.max(plan.frames / 16);
             let specs = vec![
-                StreamSpec { document_id: b"warm-up".to_vec(), frame: frame.clone(), frames: warmup_frames },
+                StreamSpec {
+                    document_id: b"warm-up".to_vec(),
+                    frame: frame.clone(),
+                    frames: warmup_frames,
+                },
                 StreamSpec { document_id: b"measured".to_vec(), frame, frames: plan.frames },
             ];
             let per_client = warmup_frames + plan.frames * self.config.repeats as u64;
@@ -1228,7 +1252,14 @@ impl Run<'_> {
                 let recorded = self.blocking_stream(&mut client, plan, warmup_frames);
                 self.timed_out(&watchdog, recorded)?
             };
-            self.stream_results(plan, "", "blocking (overlapped I/O on Windows)", frame_bytes, &repeats, out)?;
+            self.stream_results(
+                plan,
+                "",
+                "blocking (overlapped I/O on Windows)",
+                frame_bytes,
+                &repeats,
+                out,
+            )?;
             let mut expected = ServerStats {
                 connections: 1,
                 requests: 2 + self.config.repeats as u64,
@@ -1251,7 +1282,14 @@ impl Run<'_> {
                     Ok(repeats)
                 };
                 let repeats = self.block_on_until_deadline(&runtime, measurement)?;
-                self.stream_results(plan, ".async", "Tokio, current-thread runtime", frame_bytes, &repeats, out)?;
+                self.stream_results(
+                    plan,
+                    ".async",
+                    "Tokio, current-thread runtime",
+                    frame_bytes,
+                    &repeats,
+                    out,
+                )?;
                 expected = ServerStats {
                     connections: 2,
                     requests: expected.requests * 2,
@@ -1356,7 +1394,10 @@ impl Run<'_> {
         conditions.insert("samples".to_owned(), (plan.frames / plan.window).to_string());
         conditions.insert(
             "batch".to_owned(),
-            format!("{} frame(s) per sample, fixed in code; MB = 10^6 bytes of frames", plan.window),
+            format!(
+                "{} frame(s) per sample, fixed in code; MB = 10^6 bytes of frames",
+                plan.window
+            ),
         );
         out.push(BenchResult::from_repeats(
             metric,
@@ -1529,7 +1570,16 @@ mod tests {
                 matches!(&err, IpcBenchError::Remote(e) if e.code == pb::ErrorCode::InvalidRequest),
                 "{err}"
             );
-            assert!(matches!(client.ping(2), Err(IpcBenchError::ServerClosed)));
+            // Closed: seen by the write when the server's end is already gone, by the read
+            // otherwise.
+            let closed = client.ping(2).unwrap_err();
+            assert!(
+                matches!(
+                    closed,
+                    IpcBenchError::ServerClosed | IpcBenchError::Ipc(IpcError::Closed)
+                ),
+                "{closed}"
+            );
             drop(client);
 
             // A second Hello, an unknown document, and an unsupported request.
@@ -1658,7 +1708,18 @@ mod tests {
                 assert!(s.min > 0.0 && s.min <= s.p50 && s.p50 <= s.p95, "{}: {s:?}", r.metric);
                 assert!(s.p95 <= s.p99 && s.p99 <= s.max && s.max.is_finite(), "{}", r.metric);
             }
-            for key in ["operation", "transport", "topology", "includes", "excludes", "batch", "samples", "client", "selection", "load"] {
+            for key in [
+                "operation",
+                "transport",
+                "topology",
+                "includes",
+                "excludes",
+                "batch",
+                "samples",
+                "client",
+                "selection",
+                "load",
+            ] {
                 assert!(r.conditions.contains_key(key), "{} lacks condition {key}", r.metric);
             }
             assert!(r.conditions["excludes"].contains("PTY"), "{}", r.metric);
@@ -1672,7 +1733,10 @@ mod tests {
                 assert_eq!(budget_of(&r.metric), None);
                 assert_eq!(r.summary.count, 8, "{}", r.metric);
             } else {
-                assert_eq!((r.direction, r.gate, r.batch), (Direction::LowerIsBetter, Statistic::P95, 1));
+                assert_eq!(
+                    (r.direction, r.gate, r.batch),
+                    (Direction::LowerIsBetter, Statistic::P95, 1)
+                );
                 assert!(r.conditions.contains_key("budget"), "{}", r.metric);
                 let (_, budget) = budget_of(&r.metric).unwrap();
                 let expected = if r.metric.starts_with("M-05.") { 3e8 } else { 1e6 };

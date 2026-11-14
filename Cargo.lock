@@ -1020,6 +1020,7 @@ name = "console-benchmarks"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "console-platform",
  "console-protocol",
  "criterion 0.7.0",
  "proptest",
@@ -1028,6 +1029,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

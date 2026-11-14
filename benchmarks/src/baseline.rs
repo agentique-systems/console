@@ -100,11 +100,7 @@ impl fmt::Display for SaveReport {
 }
 
 /// Checks one result of a run and returns it stamped with `conditions`.
-fn checked(
-    path: &Path,
-    name: &str,
-    conditions: MachineConditions,
-) -> Result<BenchResult, Refusal> {
+fn checked(path: &Path, name: &str, conditions: MachineConditions) -> Result<BenchResult, Refusal> {
     let mut result = read_result(path).map_err(|e| Refusal::Unreadable(e.to_string()))?;
     if result.metric != name {
         return Err(Refusal::WrongName(result.metric));
@@ -244,7 +240,12 @@ mod tests {
         }
         let text = report.to_string();
         assert!(text.contains("SAVED      M-03.a"), "{text}");
-        assert!(text.ends_with("2 baseline(s) stored, conditions: shared; review the diff before committing"), "{text}");
+        assert!(
+            text.ends_with(
+                "2 baseline(s) stored, conditions: shared; review the diff before committing"
+            ),
+            "{text}"
+        );
 
         // Storing again with the same word replaces the files; the run itself is untouched.
         let again = save_baselines(&d.run, &d.baseline, MachineConditions::Shared).unwrap();
@@ -331,6 +332,8 @@ mod tests {
         let report = save_baselines(&d.run, &d.baseline, MachineConditions::Quiet).unwrap();
         assert!(!report.saved());
         assert_eq!(report.to_string(), "no result files found: nothing stored");
-        assert!(save_baselines(&d.run.join("nope"), &d.baseline, MachineConditions::Quiet).is_err());
+        assert!(
+            save_baselines(&d.run.join("nope"), &d.baseline, MachineConditions::Quiet).is_err()
+        );
     }
 }

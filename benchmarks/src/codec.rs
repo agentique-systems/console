@@ -810,9 +810,8 @@ mod tests {
             deadline: Instant::now() + config.time_box,
         };
         let mut results = Vec::new();
-        let err = run
-            .encode_and_decode("toy", "toy", &toy_event_frame(), &mut results)
-            .unwrap_err();
+        let err =
+            run.encode_and_decode("toy", "toy", &toy_event_frame(), &mut results).unwrap_err();
         assert!(
             matches!(&err, CodecBenchError::SampleTooShort { metric, min_ns, .. }
                 if metric == "M-03.codec.encode.toy" && *min_ns == 50_000_000_000),
@@ -820,9 +819,8 @@ mod tests {
         );
         assert!(results.is_empty());
 
-        let err = run
-            .encode_and_decode("unlisted", "toy", &toy_event_frame(), &mut results)
-            .unwrap_err();
+        let err =
+            run.encode_and_decode("unlisted", "toy", &toy_event_frame(), &mut results).unwrap_err();
         assert!(matches!(err, CodecBenchError::NoFixedBatch(_)), "{err}");
     }
 

@@ -7,7 +7,8 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 use console_benchmarks::{
-    BenchResult, Direction, MachineInfo, SCHEMA_VERSION, Statistic, Summary, write_result,
+    BenchResult, Direction, MachineConditions, MachineInfo, SCHEMA_VERSION, Statistic, Summary,
+    read_result, write_result,
 };
 
 fn machine() -> MachineInfo {
@@ -46,6 +47,7 @@ fn result(
         unit: unit.into(),
         direction,
         gate,
+        batch: 1,
         // Every statistic carries the same value, so the test does not depend on the gate.
         summary: Summary {
             count: 10,
@@ -58,8 +60,17 @@ fn result(
         },
         repeats: Vec::new(),
         conditions: BTreeMap::new(),
+        // As a stored baseline states it. The gate ignores this field of a current result.
+        machine_conditions: Some(MachineConditions::Quiet),
         machine: machine(),
     }
+}
+
+/// A result as a benchmark run writes it: no stated machine conditions.
+fn run_result(metric: &str, p95_ns: f64) -> BenchResult {
+    let mut r = latency(metric, p95_ns);
+    r.machine_conditions = None;
+    r
 }
 
 fn latency(metric: &str, p95_ns: f64) -> BenchResult {
@@ -224,8 +235,203 @@ fn help_exits_zero_and_documents_the_exit_codes() {
     assert!(text.contains("--threshold") && text.contains("0.10"), "{text}");
 }
 
+// ----- WP M0-12: the gate never passes silently ---------------------------------------------
+
+#[test]
+fn a_metric_without_a_baseline_exits_one_unless_allow_new() {
+    let f = fixture(
+        &[latency("M-03.a", 1000.0)],
+        &[run_result("M-03.a", 1000.0), run_result("M-03.new", 1000.0)],
+    );
+    let (code, text) = gate(&f, &[]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("NEW        M-03.new: no baseline stored; store one"), "{text}");
+    assert!(text.contains("PASS       M-03.a"), "{text}");
+    assert!(text.contains("1 metric(s) compared, 1 failure(s): gate FAILED"), "{text}");
+    // Another exception does not cover it.
+    assert_eq!(gate(&f, &["--allow-missing"]).0, Some(1));
+
+    let (code, text) = gate(&f, &["--allow-new"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("NEW        M-03.new: no baseline stored (not gated"), "{text}");
+
+    // New metrics alone verify nothing, allowed or not.
+    let f = fixture(&[], &[run_result("M-03.new", 1000.0)]);
+    assert_eq!(gate(&f, &["--allow-new"]).0, Some(1));
+}
+
+#[test]
+fn another_cpu_or_os_build_exits_one_unless_allow_different_machine() {
+    for change in
+        [(|m: &mut MachineInfo| m.cpu_model = "Other CPU".into()) as fn(&mut MachineInfo), |m| {
+            m.os_build = "2".into()
+        }]
+    {
+        let mut current = run_result("M-03.a", 1000.0);
+        change(&mut current.machine);
+        let f = fixture(&[latency("M-03.a", 1000.0)], &[current]);
+        let (code, text) = gate(&f, &[]);
+        assert_eq!(code, Some(1), "{text}");
+        assert!(text.contains("INCOMPARABLE M-03.a: different machine"), "{text}");
+        assert!(text.contains("--allow-different-machine"), "{text}");
+        assert_eq!(gate(&f, &["--allow-shared-baseline", "--allow-new"]).0, Some(1));
+
+        let (code, text) = gate(&f, &["--allow-different-machine"]);
+        assert_eq!(code, Some(0), "{text}");
+        assert!(text.contains("note:") && text.contains("differs"), "{text}");
+    }
+
+    // The same machine passes without the flag, and the flag does not hide a regression.
+    let f = fixture(&[latency("M-03.a", 1000.0)], &[run_result("M-03.a", 1000.0)]);
+    assert_eq!(gate(&f, &[]).0, Some(0));
+    let mut slower = run_result("M-03.a", 1200.0);
+    slower.machine.cpu_model = "Other CPU".into();
+    let f = fixture(&[latency("M-03.a", 1000.0)], &[slower]);
+    assert_eq!(gate(&f, &["--allow-different-machine"]).0, Some(1));
+}
+
+#[test]
+fn a_shared_baseline_exits_one_unless_allow_shared_baseline() {
+    let mut shared = latency("M-03.a", 1000.0);
+    shared.machine_conditions = Some(MachineConditions::Shared);
+    let f = fixture(std::slice::from_ref(&shared), &[run_result("M-03.a", 1000.0)]);
+    let (code, text) = gate(&f, &[]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.contains("INCOMPARABLE M-03.a: the baseline for M-03.a was taken on a shared"),
+        "{text}"
+    );
+    assert_eq!(gate(&f, &["--allow-different-machine", "--allow-new"]).0, Some(1));
+
+    let (code, text) = gate(&f, &["--allow-shared-baseline"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("indicative only"), "{text}");
+    // Indicative, but a regression still fails.
+    let f = fixture(&[shared], &[run_result("M-03.a", 1200.0)]);
+    assert_eq!(gate(&f, &["--allow-shared-baseline"]).0, Some(1));
+
+    // A baseline that states no conditions was not stored through the tool: never usable.
+    let f = fixture(&[run_result("M-03.a", 1000.0)], &[run_result("M-03.a", 1000.0)]);
+    let (code, text) = gate(&f, &["--allow-shared-baseline", "--allow-different-machine"]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("does not state its machine conditions"), "{text}");
+}
+
+#[test]
+fn a_different_batch_exits_one_whatever_is_allowed() {
+    let mut rebatched = run_result("M-03.a", 1000.0);
+    rebatched.batch = 512;
+    let f = fixture(&[latency("M-03.a", 1000.0)], std::slice::from_ref(&rebatched));
+    let (code, text) = gate(&f, &[]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("INCOMPARABLE M-03.a: batch mismatch"), "{text}");
+    let everything = [
+        "--allow-new",
+        "--allow-missing",
+        "--allow-different-machine",
+        "--allow-shared-baseline",
+        "--threshold",
+        "100",
+    ];
+    assert_eq!(gate(&f, &everything).0, Some(1));
+
+    // The same batch on both sides is comparable.
+    let mut baseline = rebatched.clone();
+    baseline.machine_conditions = Some(MachineConditions::Quiet);
+    let f = fixture(&[baseline], &[rebatched]);
+    assert_eq!(gate(&f, &[]).0, Some(0));
+}
+
+fn json_files(dir: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut names: Vec<String> =
+        entries.map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    names
+}
+
+fn save(f: &Fixture, extra: &[&str]) -> (Option<i32>, String) {
+    let mut args = vec!["--save-baseline"];
+    args.extend_from_slice(extra);
+    gate(f, &args)
+}
+
+#[test]
+fn save_baseline_stores_a_clean_run_with_its_conditions() {
+    let f = fixture(&[], &[run_result("M-03.a", 1000.0), run_result("M-03.b", 2000.0)]);
+    let (code, text) = save(&f, &["--conditions", "shared"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("2 baseline(s) stored, conditions: shared"), "{text}");
+    assert_eq!(json_files(&f.baseline), ["M-03.a.json", "M-03.b.json"]);
+    let stored = read_result(&f.baseline.join("M-03.a.json")).unwrap();
+    assert_eq!(stored.machine_conditions, Some(MachineConditions::Shared));
+    assert_eq!(stored.summary, run_result("M-03.a", 1000.0).summary);
+    let raw = std::fs::read_to_string(f.baseline.join("M-03.a.json")).unwrap();
+    assert!(raw.contains("\n  \"machine_conditions\": \"shared\",\n"), "{raw}");
+
+    // The stored word is enforced by the gate afterwards.
+    assert_eq!(gate(&f, &[]).0, Some(1));
+    assert_eq!(gate(&f, &["--allow-shared-baseline"]).0, Some(0));
+
+    // The same run stored as `quiet` gates without a flag.
+    let (code, text) = save(&f, &["--conditions", "quiet"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(gate(&f, &[]).0, Some(0));
+}
+
+#[test]
+fn save_baseline_refuses_a_dirty_tree_and_stores_nothing() {
+    let mut dirty = run_result("M-03.dirty", 1000.0);
+    dirty.machine.git_dirty = Some(true);
+    let f = fixture(&[], &[run_result("M-03.clean", 1000.0), dirty]);
+    let (code, text) = save(&f, &["--conditions", "quiet"]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("REFUSED    M-03.dirty: measured on a dirty working tree"), "{text}");
+    assert!(text.contains("NOT SAVED  M-03.clean"), "{text}");
+    assert!(text.contains("1 result(s) refused: nothing stored"), "{text}");
+    assert!(json_files(&f.baseline).is_empty(), "{:?}", json_files(&f.baseline));
+
+    // A tree whose state is unknown is not known to be clean.
+    let mut unknown = run_result("M-03.unknown", 1000.0);
+    unknown.machine.git_dirty = None;
+    let f = fixture(&[], &[unknown]);
+    let (code, text) = save(&f, &["--conditions", "quiet"]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("the commit or the state of the working tree is unknown"), "{text}");
+    assert!(json_files(&f.baseline).is_empty());
+
+    // An existing baseline is left alone by a refused save.
+    let mut dirty = run_result("M-03.a", 5.0);
+    dirty.machine.git_dirty = Some(true);
+    let f = fixture(&[latency("M-03.a", 1000.0)], &[dirty]);
+    assert_eq!(save(&f, &["--conditions", "quiet"]).0, Some(1));
+    assert_eq!(read_result(&f.baseline.join("M-03.a.json")).unwrap(), latency("M-03.a", 1000.0));
+}
+
+#[test]
+fn save_baseline_requires_explicit_conditions() {
+    let f = fixture(&[], &[run_result("M-03.a", 1000.0)]);
+    let (code, text) = save(&f, &[]);
+    assert_eq!(code, Some(2), "{text}");
+    assert!(text.contains("--save-baseline requires --conditions quiet|shared"), "{text}");
+    for bad in [&["--conditions", "busy"][..], &["--conditions", "quiet", "--allow-new"]] {
+        let (code, text) = save(&f, bad);
+        assert_eq!(code, Some(2), "{bad:?}: {text}");
+    }
+    // `--conditions` alone is not a compare run.
+    assert_eq!(gate(&f, &["--conditions", "quiet"]).0, Some(2));
+    assert!(json_files(&f.baseline).is_empty());
+
+    // An empty run stores nothing and says so with a failure.
+    let f = fixture(&[], &[]);
+    let (code, text) = save(&f, &["--conditions", "quiet"]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("no result files found: nothing stored"), "{text}");
+}
+
 /// The baselines committed for this platform must be readable by the gate, and must pass
-/// against themselves: a stored baseline the comparer cannot use protects nothing.
+/// against themselves: a stored baseline the comparer cannot use protects nothing. Baselines
+/// taken on a shared machine pass only with the flag that says so.
 #[test]
 fn committed_baselines_for_this_platform_pass_against_themselves() {
     let dir = console_benchmarks::baseline_dir();
@@ -245,10 +451,42 @@ fn committed_baselines_for_this_platform_pass_against_themselves() {
         );
         return;
     }
+    let mut shared = 0;
+    let mut total = 0;
+    for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|x| x == "json") {
+            let baseline = read_result(&path).unwrap();
+            // Every committed baseline was stored through `bench-compare --save-baseline`:
+            // clean tree, stated conditions, a fixed batch.
+            assert_eq!(baseline.machine.git_dirty, Some(false), "{}", path.display());
+            assert!(baseline.machine_conditions.is_some(), "{}", path.display());
+            assert!(baseline.batch >= 1, "{}", path.display());
+            total += 1;
+            if baseline.machine_conditions == Some(MachineConditions::Shared) {
+                shared += 1;
+            }
+        }
+    }
     let dir = dir.to_str().unwrap();
-    let out = run(&["--baseline", dir, "--current", dir, "--threshold", "0"]);
-    let text = String::from_utf8_lossy(&out.stdout);
-    assert_eq!(out.status.code(), Some(0), "{text}");
-    assert!(text.contains("0 failure(s): gate PASSED"), "{text}");
-    assert!(!text.contains("note:"), "a baseline differs from itself:\n{text}");
+    let strict = run(&["--baseline", dir, "--current", dir, "--threshold", "0"]);
+    let lenient =
+        run(&["--baseline", dir, "--current", dir, "--threshold", "0", "--allow-shared-baseline"]);
+    let text = String::from_utf8_lossy(&lenient.stdout);
+    assert_eq!(lenient.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains(&format!("{total} metric(s) compared, 0 failure(s): gate PASSED")),
+        "{text}"
+    );
+    // The only note a baseline may get against itself is the shared-machine warning.
+    assert_eq!(text.matches("note:").count(), shared, "a baseline differs from itself:\n{text}");
+    println!("{total} committed baseline(s), {shared} taken on a shared machine");
+    if shared > 0 {
+        // Indicative baselines cannot gate by accident.
+        let text = String::from_utf8_lossy(&strict.stdout);
+        assert_eq!(strict.status.code(), Some(1), "{text}");
+        assert!(text.contains("taken on a shared machine and cannot gate"), "{text}");
+    } else {
+        assert_eq!(strict.status.code(), Some(0));
+    }
 }

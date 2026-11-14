@@ -444,7 +444,9 @@ mod tests {
     fn numbering_a_stream_does_not_change_the_size_of_its_frames() {
         let mut frame = sized_frame(16 * 1024, DATASET_SEED);
         let len = frame.encoded_len();
-        for seq in [STREAM_SEQ_BASE + 1, STREAM_SEQ_BASE + 1_000_000, STREAM_SEQ_BASE + (1 << 27) - 1] {
+        for seq in
+            [STREAM_SEQ_BASE + 1, STREAM_SEQ_BASE + 1_000_000, STREAM_SEQ_BASE + (1 << 27) - 1]
+        {
             assert!(set_seq(&mut frame, seq));
             assert_eq!(seq_of(&frame), Some(seq));
             assert_eq!(frame.encoded_len(), len, "seq {seq}");

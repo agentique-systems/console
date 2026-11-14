@@ -1,5 +1,6 @@
 //! Percentile measurement of the codec against the M-03 budget (spec §2.4: daemon hop p95
-//! ≤ 1 ms; §6.5 "Framing and encoding"; §20 question 5).
+//! ≤ 1 ms; §6.5 "Framing and encoding"; §20 question 5), and the frame-size sweep behind
+//! `console_protocol::STREAM_FRAME_TARGET_LEN`.
 //!
 //! Criterion (`--bench codec`) reports means. This target records every sample with
 //! `LatencyRecorder`, prints p50/p95/p99 for each repeat, writes one result file per metric,
@@ -7,19 +8,22 @@
 //!
 //! ```text
 //! pwsh scripts/cargo-slot.ps1 bench -p console-benchmarks --bench codec_p95 -- \
-//!     [--out <dir>] [--save-baseline] [--condition machine_shared="..."]
+//!     [--out <dir>] [--condition load="..."]
 //! ```
 //!
-//! Pipe I/O is **not** measured here; see `console_benchmarks::codec`.
+//! Pipe I/O is **not** measured here; see `--bench ipc_roundtrip`. A run never writes into
+//! the repository; `bench-compare --save-baseline` stores a run as the baseline.
 
 use std::process::ExitCode;
 use std::time::Instant;
 
 use console_benchmarks::cli::{SUITE_USAGE, SuiteArgs};
 use console_benchmarks::codec::{
-    HEADLINE_METRIC, M03_BUDGET_NS, SuiteConfig, TimerFacts, UNIT_NS_PER_MSG, run_suite,
+    HEADLINE_METRIC, M03_BUDGET_NS, SWEEP_SIZES, SuiteConfig, TimerFacts, UNIT_NS_PER_MSG,
+    run_suite,
 };
-use console_benchmarks::{BenchResult, MachineInfo, Summary, write_result};
+use console_benchmarks::report::{machine_text, result_text, write_results};
+use console_benchmarks::{BenchResult, MachineInfo};
 
 fn main() -> ExitCode {
     let raw: Vec<String> = std::env::args().skip(1).collect();
@@ -43,7 +47,7 @@ fn main() -> ExitCode {
 
     // Collected before the measurement so that its own cost is not part of any sample.
     let machine = MachineInfo::collect();
-    print_machine(&machine);
+    println!("{}", machine_text(&machine));
 
     let timer = TimerFacts::measure();
     println!(
@@ -76,6 +80,7 @@ fn main() -> ExitCode {
     for result in &results {
         print_result(result);
     }
+    print_sweep(&results);
 
     let mut ok = match results.iter().find(|r| r.metric == HEADLINE_METRIC) {
         Some(headline) => print_budget(headline),
@@ -86,74 +91,59 @@ fn main() -> ExitCode {
     };
 
     if args.bench_mode {
-        for result in &results {
-            match write_result(&args.out, result) {
-                Ok(path) => println!("wrote {}", path.display()),
-                Err(e) => {
-                    eprintln!("codec_p95: cannot write {}: {e}", result.metric);
-                    ok = false;
-                }
-            }
-        }
-        if args.save_baseline {
-            println!("stored as baselines; review the diff before committing");
-        }
+        ok &= write_results("codec_p95", &args.out, &results);
     }
     if ok { ExitCode::SUCCESS } else { ExitCode::from(1) }
 }
 
-fn print_machine(m: &MachineInfo) {
-    println!("machine: {} ({}), {}", m.os, m.os_build, m.arch);
-    println!(
-        "         {}, {} logical cores, {:.1} GiB RAM",
-        m.cpu_model,
-        m.logical_cores,
-        m.ram_bytes as f64 / (1u64 << 30) as f64
-    );
-    println!(
-        "         {}, profile {} (opt-level {}, codegen-units {}, debug assertions {}), commit {}{}",
-        m.rustc,
-        m.profile,
-        m.opt_level,
-        m.codegen_units,
-        if m.debug_assertions { "on" } else { "off" },
-        m.git_commit,
-        match m.git_dirty {
-            Some(true) => " (dirty)",
-            Some(false) => "",
-            None => " (dirty state unknown)",
-        }
-    );
-    println!(
-        "         real-time AV {:?}, display {:?} Hz, priority {:?}, CPU load before run {:?} %",
-        m.realtime_av, m.display_hz, m.process_priority, m.cpu_load_percent
-    );
-    println!();
-}
-
-fn print_summary(label: &str, s: &Summary, unit: &str) {
-    println!(
-        "  {label:<10} n={:<7} min {:>12.1}  p50 {:>12.1}  p95 {:>12.1}  p99 {:>12.1}  max {:>12.1}  mean {:>12.1}  {unit}",
-        s.count, s.min, s.p50, s.p95, s.p99, s.max, s.mean
-    );
-}
-
 fn print_result(r: &BenchResult) {
-    println!(
-        "{}  [gate {:?}, frame {} B, batch: {}]",
-        r.metric, r.gate, r.conditions["frame_bytes"], r.conditions["batch"]
-    );
-    for (i, repeat) in r.repeats.iter().enumerate() {
-        print_summary(&format!("repeat {}", i + 1), repeat, &r.unit);
-    }
-    print_summary("selected", &r.summary, &r.unit);
+    print!("{}", result_text(r));
     // Frame bytes per second at the median per-message time, for the latency metrics.
     if r.unit == UNIT_NS_PER_MSG
         && r.summary.p50 > 0.0
-        && let Ok(bytes) = r.conditions["frame_bytes"].parse::<f64>()
+        && let Some(Ok(bytes)) = r.conditions.get("frame_bytes").map(|b| b.parse::<f64>())
     {
         let rate = bytes / r.summary.p50 * 1e3;
         println!("  at p50: {rate:.0} MB/s (10^6 bytes of frame data per second)");
+    }
+    println!();
+}
+
+/// The frame-size sweep as one table: per-frame encode and decode time of the selected
+/// repeat, their sum against the M-03 budget, and the cost per KiB.
+fn print_sweep(results: &[BenchResult]) {
+    println!("frame-size sweep (selected repeat; one frame per sample; codec only, no pipe):");
+    println!(
+        "  {:<7} {:>9} {:>11} {:>11} {:>11} {:>11} {:>14} {:>12}",
+        "size",
+        "frame B",
+        "enc p50 us",
+        "enc p95 us",
+        "dec p50 us",
+        "dec p95 us",
+        "enc+dec p95",
+        "ns/KiB p50"
+    );
+    for (name, _) in SWEEP_SIZES {
+        let find = |operation: &str| {
+            results.iter().find(|r| r.metric == format!("M-03.codec.{operation}.{name}"))
+        };
+        let (Some(encode), Some(decode)) = (find("encode"), find("decode")) else { continue };
+        let bytes: f64 =
+            encode.conditions.get("frame_bytes").and_then(|b| b.parse().ok()).unwrap_or(0.0);
+        let both_p95 = encode.summary.p95 + decode.summary.p95;
+        let both_p50 = encode.summary.p50 + decode.summary.p50;
+        println!(
+            "  {:<7} {:>9.0} {:>11.1} {:>11.1} {:>11.1} {:>11.1} {:>8.1} % M-03 {:>12.0}",
+            name,
+            bytes,
+            encode.summary.p50 / 1e3,
+            encode.summary.p95 / 1e3,
+            decode.summary.p50 / 1e3,
+            decode.summary.p95 / 1e3,
+            both_p95 / M03_BUDGET_NS * 100.0,
+            if bytes > 0.0 { both_p50 / (bytes / 1024.0) } else { 0.0 }
+        );
     }
     println!();
 }

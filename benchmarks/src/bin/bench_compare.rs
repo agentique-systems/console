@@ -30,18 +30,16 @@ fn main() -> ExitCode {
     println!("baseline: {}", args.baseline.display());
     println!("current:  {}", args.current.display());
     match args.mode {
-        GateMode::Compare(options) => {
-            match compare_dirs(&args.baseline, &args.current, &options) {
-                Ok(report) => {
-                    println!("{report}");
-                    if report.passed() { ExitCode::SUCCESS } else { ExitCode::from(1) }
-                }
-                Err(e) => {
-                    eprintln!("bench-compare: cannot read the result directories: {e}");
-                    ExitCode::from(2)
-                }
+        GateMode::Compare(options) => match compare_dirs(&args.baseline, &args.current, &options) {
+            Ok(report) => {
+                println!("{report}");
+                if report.passed() { ExitCode::SUCCESS } else { ExitCode::from(1) }
             }
-        }
+            Err(e) => {
+                eprintln!("bench-compare: cannot read the result directories: {e}");
+                ExitCode::from(2)
+            }
+        },
         GateMode::SaveBaseline(conditions) => {
             match save_baselines(&args.current, &args.baseline, conditions) {
                 Ok(report) => {

@@ -388,9 +388,11 @@ mod tests {
             assert!(err.contains("bench-compare --save-baseline"), "{err}");
         }
         let parsed = SuiteArgs::parse(args(&["--bench"])).unwrap();
-        assert!(!parsed.out.starts_with(env!("CARGO_MANIFEST_DIR")) || {
-            // Only a developer's explicit override can point into the repository.
-            std::env::var_os(crate::result::RESULTS_DIR_ENV).is_some()
-        });
+        assert!(
+            !parsed.out.starts_with(env!("CARGO_MANIFEST_DIR")) || {
+                // Only a developer's explicit override can point into the repository.
+                std::env::var_os(crate::result::RESULTS_DIR_ENV).is_some()
+            }
+        );
     }
 }
