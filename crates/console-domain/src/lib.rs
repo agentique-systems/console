@@ -7,11 +7,18 @@
 
 pub mod env;
 pub mod ids;
+pub mod layout;
+pub mod model;
 pub mod session;
 
 pub use env::{EnvPath, ExecEnv, LaunchSpec};
 pub use ids::{
     BlockId, DocumentId, IdError, PaneId, ResourceId, SurfaceId, TerminalSessionId, ViewId,
     WorkspaceId,
+};
+pub use layout::{Axis, Edge, LayoutError, LayoutNode, Pane, Rect, ScrollAnchor};
+pub use model::{
+    CloseViewImpact, ResourceBinding, ResourceKind, Surface, SurfaceKind, View, ViewEditError,
+    Workspace, close_view_impact, placements,
 };
 pub use session::{ExitStatus, SessionEvent, SessionState, TransitionError};

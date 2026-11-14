@@ -1,7 +1,7 @@
 # Console — STATUS (blackboard; only the lead writes this file)
 
 Updated: 2026-11-14 · Milestone: **M0 Foundations** · Plan: `docs/progress/PLAN-M0.md`
-Spec: `docs/spec/Console_Specification_v1.2.md` · Contract version: **C-0.1**
+Spec: `docs/spec/Console_Specification_v1.2.md` · Contract version: **C-0.2**
 
 ## Resume here (lead)
 
@@ -51,12 +51,15 @@ Status: `todo` → `running` → `review` → `merged` (or `blocked`). One row p
 | Version | Date | Change |
 |---|---|---|
 | C-0.1 | 2026-11-14 | `console-domain` 0.1: `ids`, `env`, `session`. `console-protocol` 0.1: `console.v1` schema (handshake, errors, daemon control, toy resource), `FrameCodec`, `negotiate`, `handshake::*`, `Channel`. Protocol version 1.0. |
+| C-0.2 | 2026-11-14 | Additive: `console-domain::layout` (`LayoutNode`, `Pane`, `Edge`, `Axis`, `Rect`, split/remove/move/swap/set_weights/rects, canonical form) and `model` (`Workspace`, `View` with revision-checked `edit_layout`/`close_pane`, `Surface`, `placements`, `close_view_impact`). No change to C-0.1 items. |
 
 ## Gate results
 
 | Date | Scope | fmt | clippy | nextest | deny | linux check | macOS check |
 |---|---|---|---|---|---|---|---|
-| 2026-11-14 | console-domain, console-protocol | pass | pass | 56 passed, 0 failed | (see below) | pass | pass |
+| 2026-11-14 | console-domain, console-protocol (C-0.1) | pass | pass | 56 passed, 0 failed | pass | pass | pass |
+| 2026-11-14 | default members after bootstrap (`ci-gate.ps1`) | pass | pass | 56 passed | pass (unmaintained scoped to workspace deps) | n/a | n/a |
+| 2026-11-14 | console-domain (C-0.2) | pass | pass | 51 passed, 0 failed | n/a | pass | pass |
 
 ## Decisions (ADRs)
 
@@ -82,6 +85,6 @@ Pending from spikes: 011 VT library (M0-03) · 015 ConPTY build (M0-04) · 009 d
 ## Follow-ups
 
 - F-1: `LICENSE-MIT` / `LICENSE-APACHE` files and NOTICE (ConPTY MIT notice ships with Console, spec §12.2).
-- F-2: `console-domain` v0.2: workspace/view/pane/surface entities, layout tree invariants, ownership rules (§3.2), §4.5 semantics as tests — lead, during wave 1.
+- F-2: done (C-0.2). Remaining domain work for M3: undo/redo stack, focus-neighbour navigation, minimum pane size, layout presets.
 - F-3: Release-build reproducibility check (M0 exit) — lead only, `CONSOLE_ALLOW_RELEASE=1`, one at a time.
 - F-4: Unit tests cannot cover "peer with a different user SID is rejected" without a second account; documented gap unless a second local account is provided.
