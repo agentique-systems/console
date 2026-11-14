@@ -1120,6 +1120,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "console-mux"
+version = "0.1.0"
+dependencies = [
+ "console-blocks",
+ "console-domain",
+ "console-protocol",
+ "console-terminal",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
 name = "console-platform"
 version = "0.1.0"
 dependencies = [
