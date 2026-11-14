@@ -66,7 +66,7 @@ Status: `todo` → `running` → `review` → `merged` (or `blocked`). One row p
 | M1-11 | ui-implementer | `console-ui::blocks`: command header, status, trust badge, collapse, error block | **merged** (2cbdba6) | removed | round 1 CHANGES_REQUIRED → 9 fixed; round 2 APPROVE_WITH_FOLLOWUPS; gate (243 tests) + hygiene passed on main |
 | M1-12 | crate-implementer | `console-blocks::history`: compact block history with per-client reflow | **merged** (b036875) | removed | APPROVE_WITH_FOLLOWUPS → `seal` implemented in round 1; gate (146 tests) + both cross checks + hygiene passed on main |
 | M1-13 | crate-implementer | `console-blocks::engine`: session engine (scanner + segmentation + VT screens + history → document changes) | fix round 1 | worktree-agent-a1e7cadbd960469ca | CHANGES_REQUIRED (by reading): rows lost when the alt screen is left after a shrinking resize; change hints can start one row too late with the real history. Watcher compared with the VT parser state by state: no disagreement. ADR-022 written |
-| M1-14 | ui-implementer | `console-ui::input`: GPUI keys, text, IME, paste, mouse, focus → `console-input` encoding | review (round 2) | worktree-agent-a16e6efde238aa41b | round 1 CHANGES_REQUIRED → fixed (mouse claims per button; stale-composition exit; 344 tests with main merged); round 2 pending |
+| M1-14 | ui-implementer | `console-ui::input`: GPUI keys, text, IME, paste, mouse, focus → `console-input` encoding | **merged** (1528c3b); follow-up round on the branch | worktree-agent-a16e6efde238aa41b | round 1 CHANGES_REQUIRED → fixed; round 2 APPROVE_WITH_FOLLOWUPS (344 tests); gate pending on main |
 
 ## Contract log
 
