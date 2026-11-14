@@ -50,6 +50,13 @@ fn main() -> ExitCode {
         "timer:   std::time::Instant, step {} ns, start/elapsed pair costs {:.1} ns (not subtracted)",
         timer.step_ns, timer.overhead_ns
     );
+    // Every decode builds and moves one of these, whatever the message carried; the size is
+    // set by the largest `oneof` arm of the schema.
+    println!(
+        "types:   ServerFrame is {} bytes in memory, ClientFrame {} bytes",
+        std::mem::size_of::<console_protocol::pb::ServerFrame>(),
+        std::mem::size_of::<console_protocol::pb::ClientFrame>()
+    );
 
     let started = Instant::now();
     let results = match run_suite(&config, &machine) {
