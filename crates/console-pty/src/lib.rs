@@ -1,14 +1,40 @@
 //! Pseudoterminal adapter (spec §12: `console-pty`).
 //!
-//! ConPTY (pinned side-by-side build, spec §5.3 and ADR-015) plus a Job Object per session
-//! on Windows; a POSIX PTY with its own session/process group on Linux and macOS
-//! (spec §6.6). OS-specific code is allowed here (spec §11.1 rule 4).
+//! One API for every platform (spec §5.3 "PTY sources by platform", §11.1 rule 3):
 //!
-//! Milestone 0 provides the Windows half only: [`pin`] names the pinned ConPTY build and
-//! `conpty` wraps a pseudoconsole, its child process, and the per-session Job Object. The
-//! POSIX PTY and the cross-platform trait arrive in M1 (ADR-018).
+//! * [`Pty::spawn`] starts a program in a new pseudoterminal and returns the session with its
+//!   blocking [`PtyReader`] and [`PtyWriter`].
+//! * [`Pty`] exposes exactly the operations the domain has (spec §6.6): `resize`,
+//!   `interrupt`, `terminate`, `kill`, `try_wait`, and `wait`. Exit statuses are
+//!   `console_domain::ExitStatus`.
+//! * [`PtyBackend`] says how sessions are hosted: the pinned side-by-side ConPTY build plus a
+//!   Job Object per session on Windows (spec §5.3 MUST 1, ADR-015); a POSIX pseudoterminal
+//!   with a session and process group of its own on Linux and macOS.
+//!
+//! OS-specific code is allowed here (spec §11.1 rule 4) and nowhere above this crate: callers
+//! use the items re-exported from this file and never a `cfg`.
+//!
+//! The bindings are direct (ADR-018): the `windows` crate on Windows (module `conpty`, which
+//! is also public for the ConPTY measurements of ADR-015), `rustix` elsewhere. [`pin`] names
+//! the pinned ConPTY build.
 
 pub mod pin;
 
 #[cfg(windows)]
 pub mod conpty;
+
+#[cfg(any(unix, windows))]
+mod error;
+#[cfg(windows)]
+mod noise;
+#[cfg(any(unix, windows))]
+mod pty;
+#[cfg(unix)]
+mod unix;
+#[cfg(windows)]
+mod win;
+
+#[cfg(any(unix, windows))]
+pub use error::PtyError;
+#[cfg(any(unix, windows))]
+pub use pty::{Pty, PtyBackend, PtyReader, PtySize, PtyWriter, SpawnSpec};
