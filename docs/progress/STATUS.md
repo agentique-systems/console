@@ -59,6 +59,7 @@ Status: `todo` → `running` → `review` → `merged` (or `blocked`). One row p
 | M1-08 | crate-implementer | `console-platform::profiles`: shell and profile detection | running | worktree | |
 | M1-09 | crate-implementer | `console-wsl` part 1: path translation, host channel protocol, install plan | running | worktree | |
 | M1-10 | crate-implementer | `console-render::document`: client-side document model (deltas, row cache, fetch and window requests) | running | worktree | |
+| M1-11 | ui-implementer | `console-ui::blocks`: command header, status, trust badge, collapse, error block | running | worktree | |
 
 ## Contract log
 
@@ -166,3 +167,5 @@ do not start fresh agents for these packages.
 | M1-08 profile detection | mid-implementation | worktree-agent-a60a8045a8e247435 | 5 |
 | M1-09 WSL paths + channel | mid-implementation | worktree-agent-a1506c5d707eec96d | 5 |
 | M1-10 document model | just started | worktree-agent-ae47218bb23443dc7 | 0 |
+
+Resumed 2026-11-14: the human reset the Fable limit; all nine interrupted agents were resumed with SendMessage (context kept).
