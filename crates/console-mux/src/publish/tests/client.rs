@@ -33,9 +33,6 @@ pub(super) struct Client {
     clock: Duration,
     /// The connection does not drain: nothing is applied.
     pub stalled: bool,
-    /// Deltas with a `verification_lost` op that the view may still refuse (the interim rule
-    /// of contract C-1.3: it answers with a forced snapshot).
-    pub refused: u32,
     /// Deltas applied, by sequence number.
     pub applied: Vec<u64>,
     /// Every delta that arrived, applied or not.
@@ -58,10 +55,20 @@ fn body_bytes(body: &Body) -> usize {
 
 impl Client {
     pub(super) fn new(id: u64, document: DocumentId, cols: u32) -> Self {
-        Self::with_limits(id, document, cols, ViewLimits { fetch_chunk_rows: 8, ..ViewLimits::default() })
+        Self::with_limits(
+            id,
+            document,
+            cols,
+            ViewLimits { fetch_chunk_rows: 8, ..ViewLimits::default() },
+        )
     }
 
-    pub(super) fn with_limits(id: u64, document: DocumentId, cols: u32, limits: ViewLimits) -> Self {
+    pub(super) fn with_limits(
+        id: u64,
+        document: DocumentId,
+        cols: u32,
+        limits: ViewLimits,
+    ) -> Self {
         let key = LayoutKey { width_cols: cols, metrics: 1 };
         let mut view = DocumentView::new(document, cols, 1, key, limits);
         view.set_viewport_height(VIEWPORT_ROWS);
@@ -73,7 +80,6 @@ impl Client {
             next_request: id * 1_000_000,
             clock: Duration::ZERO,
             stalled: false,
-            refused: 0,
             applied: Vec::new(),
             deltas: Vec::new(),
             pages: 0,
@@ -171,16 +177,10 @@ impl Client {
     fn apply(&mut self, message: Outbound) {
         match message {
             Outbound::Stream { body: Body::DocumentDelta(delta), .. } => {
-                let lost = delta
-                    .ops
-                    .iter()
-                    .any(|op| matches!(op.op, Some(pb::document_op::Op::VerificationLost(_))));
-                let outcome = self.view.apply_delta(&delta);
-                match outcome {
+                // Every delta is the next one and is applied: never refused, no gap, no
+                // duplicate.
+                match self.view.apply_delta(&delta) {
                     Ok(DeltaOutcome::Applied) => self.applied.push(delta.seq),
-                    // After the one refusal the view waits for its snapshot.
-                    Ok(DeltaOutcome::Gap { .. }) if !self.view.is_live() && self.refused > 0 => {}
-                    Err(_) if lost && self.refused == 0 => self.refused += 1,
                     other => panic!("delta {} of {:?}: {other:?}", delta.seq, self.id),
                 }
                 self.deltas.push(delta);
@@ -220,9 +220,12 @@ impl Client {
             self.view.sync_state()
         );
         let stats = self.view.stats();
-        assert_eq!(u64::from(self.refused), stats.rejected_messages, "{stats:?}");
+        assert_eq!(stats.rejected_messages, 0, "{stats:?}");
         assert_eq!(stats.stale_ops, 0, "an op with an outdated revision");
-        assert_eq!(stats.duplicate_deltas, 0);
+        assert_eq!((stats.duplicate_deltas, stats.gaps), (0, 0));
+        // Once verification was withdrawn, nothing the publisher sends says `Verified`
+        // (contract C-1.3): the view never has to correct a label.
+        assert_eq!(stats.trust_clamped, 0, "a block was published as verified after the loss");
     }
 }
 
@@ -354,7 +357,9 @@ pub(super) fn assert_converged(client: &Client, source: &mut dyn DocumentSource,
             let cursor = alt.cursor.map(|state| expected_cursor(u64::from(state.row), &state));
             assert_eq!(held.cursor, cursor, "{who:?}: alt screen cursor");
         }
-        (held, alt) => panic!("{who:?}: alt screen {:?}, source {:?}", held.is_some(), alt.is_some()),
+        (held, alt) => {
+            panic!("{who:?}: alt screen {:?}, source {:?}", held.is_some(), alt.is_some())
+        }
     }
 }
 
@@ -366,7 +371,8 @@ pub(super) fn assert_visible_rows_loaded(client: &mut Client) {
     let plan = client.view.frame(client.clock, OVERDRAW);
     assert!(plan.requests.is_empty(), "{who:?} still asks for {:?}", plan.requests);
     for block in &plan.visible {
-        let wanted = (block.rows.end - block.rows.start) + (block.tail_rows.end - block.tail_rows.start);
+        let wanted =
+            (block.rows.end - block.rows.start) + (block.tail_rows.end - block.tail_rows.start);
         assert_eq!(
             block.loaded.len() as u64,
             wanted,

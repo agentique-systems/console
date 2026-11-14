@@ -16,7 +16,13 @@ use crate::publish::PublishError;
 
 const SUB: SubscriberId = SubscriberId(1);
 
-fn request(stage: &Stage, block: BlockId, first_row: u64, max_rows: u32, cols: u32) -> pb::BlockRowsRequest {
+fn request(
+    stage: &Stage,
+    block: BlockId,
+    first_row: u64,
+    max_rows: u32,
+    cols: u32,
+) -> pb::BlockRowsRequest {
     pb::BlockRowsRequest {
         document_id: stage.document().to_bytes().to_vec(),
         block_id: block.to_bytes().to_vec(),
@@ -37,16 +43,25 @@ fn stage(limits: PublisherLimits) -> (Stage, BlockId, BlockId) {
     stage.source.print(open, &["open line 0"]);
     stage.publish();
     let subscribe = stage.subscribe_request(0, 20, 0);
-    stage.publisher.subscribe(&mut stage.source, SUB, 1, &subscribe, stage.now, &mut stage.out).unwrap();
+    stage
+        .publisher
+        .subscribe(&mut stage.source, SUB, 1, &subscribe, stage.now, &mut stage.out)
+        .unwrap();
     stage.out.clear();
     (stage, closed, open)
 }
 
-fn fetch(stage: &mut Stage, id: u64, request: &pb::BlockRowsRequest) -> Result<Option<pb::BlockRowsResponse>, PublishError> {
+fn fetch(
+    stage: &mut Stage,
+    id: u64,
+    request: &pb::BlockRowsRequest,
+) -> Result<Option<pb::BlockRowsResponse>, PublishError> {
     stage.out.clear();
     stage.publisher.fetch_rows(&mut stage.source, SUB, id, request, stage.now, &mut stage.out)?;
     Ok(stage.out.iter().find_map(|message| match message {
-        Outbound::Reply { request_id, body: Body::BlockRows(rows), .. } if *request_id == id => Some(rows.clone()),
+        Outbound::Reply { request_id, body: Body::BlockRows(rows), .. } if *request_id == id => {
+            Some(rows.clone())
+        }
         _ => None,
     }))
 }
@@ -116,7 +131,14 @@ fn unknown_and_removed_blocks_and_malformed_requests_are_refused() {
     assert_eq!(fetch(&mut stage, 2, &ask), Err(PublishError::WidthMismatch));
     let ask = request(&stage, closed, 0, 10, 20);
     stage.out.clear();
-    let stranger = stage.publisher.fetch_rows(&mut stage.source, SubscriberId(9), 2, &ask, stage.now, &mut stage.out);
+    let stranger = stage.publisher.fetch_rows(
+        &mut stage.source,
+        SubscriberId(9),
+        2,
+        &ask,
+        stage.now,
+        &mut stage.out,
+    );
     assert_eq!(stranger, Err(PublishError::NotSubscribed));
     assert!(stage.out.is_empty());
 }
@@ -169,7 +191,10 @@ fn a_waiting_request_for_a_block_that_goes_away_gets_an_error_frame() {
         window: None,
         cols: 33,
     };
-    stage.publisher.set_window(&mut stage.source, SUB, 2, &window, stage.now, &mut stage.out).unwrap();
+    stage
+        .publisher
+        .set_window(&mut stage.source, SUB, 2, &window, stage.now, &mut stage.out)
+        .unwrap();
     let ask = request(&stage, closed, 0, 10, 33);
     assert_eq!(fetch(&mut stage, 3, &ask), Ok(None));
     stage.source.remove(closed);
@@ -190,7 +215,11 @@ enum Step {
     /// The open block is redrawn from one of its lines on.
     Rewrite(u8),
     /// A row request for the open block or the closed one.
-    Fetch { open: bool, first_row: u8, max_rows: u8 },
+    Fetch {
+        open: bool,
+        first_row: u8,
+        max_rows: u8,
+    },
     /// A synchronized update starts or ends.
     Sync(bool),
     /// The open block closes and another opens.
@@ -217,7 +246,7 @@ fn step() -> impl Strategy<Value = Step> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 400, ..ProptestConfig::default() })]
+    #![proptest_config(ProptestConfig { cases: super::cases(400), ..ProptestConfig::default() })]
 
     /// The ordering rule of contract C-1.2, checked on the order of `out`: a client that
     /// applies the stream in order finds each block at exactly the revision of every row

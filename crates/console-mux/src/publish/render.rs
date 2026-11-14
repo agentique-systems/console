@@ -61,12 +61,17 @@ impl Publisher {
         };
         for op in record {
             match op {
-                LogOp::Opened(block) => self.opened(source, sub, &mut draft, block, fresh.is_some()),
+                LogOp::Opened(block) => {
+                    self.opened(source, sub, &mut draft, block, fresh.is_some())
+                }
                 LogOp::Changed { block, revision, forced } => {
-                    let change = fresh.and_then(|batch| Some(batch.changes[*batch.index.get(&block)?]));
+                    let change =
+                        fresh.and_then(|batch| Some(batch.changes[*batch.index.get(&block)?]));
                     match change {
                         Some(change) => self.changed(source, sub, &mut draft, &change),
-                        None => self.changed_earlier(source, sub, &mut draft, block, revision, forced),
+                        None => {
+                            self.changed_earlier(source, sub, &mut draft, block, revision, forced)
+                        }
                     }
                 }
                 LogOp::Removed(block) => {
@@ -224,10 +229,12 @@ impl Publisher {
             }
             Some(base) if base == revision => {
                 draft.push(self.rows_op(block, (revision, revision), from, Vec::new(), from), 48);
-                draft.push(self.rows_op(block, (revision, revision), start, rows, row_count), bytes);
+                draft
+                    .push(self.rows_op(block, (revision, revision), start, rows, row_count), bytes);
             }
             _ => {
-                draft.push(self.rows_op(block, (revision, revision), start, rows, row_count), bytes);
+                draft
+                    .push(self.rows_op(block, (revision, revision), start, rows, row_count), bytes);
             }
         }
     }
@@ -436,7 +443,12 @@ impl Publisher {
     /// The subscriber's own work, as far as the draft's budget allows: results of a
     /// re-layout, the rows it was not sent while it was slow or behind, and the rest of the
     /// alt screen.
-    fn private(&mut self, source: &mut dyn DocumentSource, sub: &mut Subscriber, draft: &mut Draft) {
+    fn private(
+        &mut self,
+        source: &mut dyn DocumentSource,
+        sub: &mut Subscriber,
+        draft: &mut Draft,
+    ) {
         for info in sub.sweep_ready.drain(..) {
             let bytes = wire::op_bytes(&info);
             draft.push(Op::BlockChanged(info), bytes);

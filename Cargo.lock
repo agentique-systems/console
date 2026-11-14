@@ -1129,7 +1129,10 @@ dependencies = [
  "console-blocks",
  "console-domain",
  "console-protocol",
+ "console-render",
  "console-terminal",
+ "proptest",
+ "prost",
  "thiserror 2.0.21",
  "tracing",
 ]

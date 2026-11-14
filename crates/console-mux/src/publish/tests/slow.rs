@@ -111,7 +111,8 @@ fn a_slow_subscriber_gets_every_sequence_number_and_no_rows_and_converges_after_
     slow.deliver(&mut stage.publisher, usize::MAX);
     let before = slow.deltas.len();
     stage.publisher.tick(&mut stage.source, stage.now, &mut stage.out);
-    let drained: Vec<pb::DocumentDelta> = deltas_for(&stage.out, slow.id).into_iter().cloned().collect();
+    let drained: Vec<pb::DocumentDelta> =
+        deltas_for(&stage.out, slow.id).into_iter().cloned().collect();
     // Six blocks got rows while it was slow: one `rows` op each, the newest block first.
     assert_eq!(op_names(&drained), ["rows"; 6]);
     let Op::Rows(newest) = ops(&drained[0])[0] else { panic!() };
@@ -162,8 +163,11 @@ fn memory_for_a_slow_subscriber_does_not_grow_with_the_output() {
 
 #[test]
 fn the_delta_log_stays_within_its_bounds() {
-    let limits =
-        PublisherLimits { delta_log_len: 100, delta_log_bytes: 4_000, ..PublisherLimits::default() };
+    let limits = PublisherLimits {
+        delta_log_len: 100,
+        delta_log_bytes: 4_000,
+        ..PublisherLimits::default()
+    };
     let mut stage = Stage::new(40, 8, limits);
     let block = stage.source.open(BlockKind::GenericOutput, None);
     stage.publish();
@@ -212,7 +216,8 @@ fn a_slow_subscriber_learns_of_the_alt_screen_and_gets_its_rows_when_it_has_drai
     stage.publish();
     stage.source.draw_alt(&["load 0.7", "tasks 81"]);
     stage.publish();
-    let sent: Vec<pb::DocumentDelta> = deltas_for(&stage.out, client.id).into_iter().cloned().collect();
+    let sent: Vec<pb::DocumentDelta> =
+        deltas_for(&stage.out, client.id).into_iter().cloned().collect();
     assert_eq!(op_names(&sent), ["alt", "alt"]);
     assert!(sent.iter().all(|delta| !carries_rows(delta)));
     client.queue.extend(stage.out.drain(..));
@@ -220,5 +225,8 @@ fn a_slow_subscriber_learns_of_the_alt_screen_and_gets_its_rows_when_it_has_drai
     assert_eq!(client.view.alt_screen().map(|alt| alt.grid[0].text.clone()), Some(String::new()));
     stage.settle(&mut [&mut client]);
     stage.assert_converged(&mut client);
-    assert_eq!(client.view.alt_screen().map(|alt| alt.grid[0].text.clone()), Some("load 0.7".into()));
+    assert_eq!(
+        client.view.alt_screen().map(|alt| alt.grid[0].text.clone()),
+        Some("load 0.7".into())
+    );
 }

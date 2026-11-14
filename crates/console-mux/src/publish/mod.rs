@@ -73,6 +73,17 @@
 //!   **last** rows that fit are sent with `base_revision == revision`: a patch that stands
 //!   alone, so the client drops the rows it held (they are of another revision) and fetches
 //!   the others when it shows them. Rows are never split over several deltas.
+//! * **Rows of closed blocks only when no line wraps.** An open block's rows are at the PTY
+//!   width whatever the client's width is, so they can always be sent. A closed block is
+//!   laid out for the subscriber's width, and the client may be at another width than the
+//!   publisher knows (it has resized; its request is on its way or inside the debounce
+//!   interval). `RowsDelta` does not say which width its rows are for, so the client would
+//!   keep rows of the old layout, and nothing corrects them when the row count happens to be
+//!   the same at both widths. Rows of a closed block are therefore sent unasked, or left
+//!   with the client when the block closes, only if the block has as many rows as lines:
+//!   then another width gives the same rows or a different row count, which the client is
+//!   told. A closed block with wrapped lines gets `block_changed`, and the client fetches its
+//!   rows, with its width in the request.
 //! * **`block_changed`** instead, for blocks outside its window: the client drops the rows
 //!   of the older revision and fetches again when it needs them.
 //! * **The cursor** on exactly one block: every `BlockInfo` and `RowsDelta` of the block that
@@ -92,7 +103,12 @@
 //! See [`Publisher::subscribe`]. A **replay** is rendered from the delta log, whose records
 //! say what changed, never how: each replayed delta carries the changed blocks as they are
 //! *now* (only the record that announced a block's current revision carries it), and rows
-//! follow for the blocks in the window. A **snapshot** describes the document at one
+//! follow for the blocks in the window. A replay conveys the alt screen too: its records say
+//! when it started or ended, and since they do not say which of its rows the client was sent
+//! before, the screen is sent again in full while it is shown. After a replay every closed
+//! block with rows gets a `block_changed` with its row count at the subscriber's width (a
+//! bounded number per `tick`): the request does not say which width the client's row counts
+//! are for. A **snapshot** describes the document at one
 //! sequence number although it is sent in pages over several calls: the few blocks that are
 //! open are copied when it starts, closed blocks cannot change, and the deltas assigned
 //! meanwhile are sent after the last page. The alt screen on the last page is the one of that

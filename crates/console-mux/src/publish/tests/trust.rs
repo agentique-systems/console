@@ -27,7 +27,10 @@ fn verified_stage() -> (Stage, Vec<console_domain::BlockId>) {
 fn subscribe_raw(stage: &mut Stage, id: u64, last_seq: u64, tail: u32) -> SubscriberId {
     let id = SubscriberId(id);
     let request = stage.subscribe_request(last_seq, 40, tail);
-    stage.publisher.subscribe(&mut stage.source, id, 1, &request, stage.now, &mut stage.out).unwrap();
+    stage
+        .publisher
+        .subscribe(&mut stage.source, id, 1, &request, stage.now, &mut stage.out)
+        .unwrap();
     id
 }
 
@@ -59,7 +62,8 @@ fn one_op_tells_every_subscriber_whatever_its_window_or_backlog() {
         (outside, vec!["changed", "lost"]),
         (slow, vec!["changed", "lost"]),
     ] {
-        let sent: Vec<pb::DocumentDelta> = deltas_for(&stage.out, id).into_iter().cloned().collect();
+        let sent: Vec<pb::DocumentDelta> =
+            deltas_for(&stage.out, id).into_iter().cloned().collect();
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].seq, seq + 1, "it gets a sequence number like any other change");
         assert_eq!(op_names(&sent), expected, "{id:?}");
@@ -93,7 +97,8 @@ fn one_op_tells_every_subscriber_whatever_its_window_or_backlog() {
 
     // Someone who resumes from before it gets it at its place in the replay.
     let resumed = subscribe_raw(&mut stage, 5, seq, 8);
-    let replayed: Vec<pb::DocumentDelta> = deltas_for(&stage.out, resumed).into_iter().cloned().collect();
+    let replayed: Vec<pb::DocumentDelta> =
+        deltas_for(&stage.out, resumed).into_iter().cloned().collect();
     assert_eq!(replayed.len(), 1);
     assert_eq!(replayed[0].seq, seq + 1);
     assert!(op_names(&replayed).contains(&"lost"), "{:?}", op_names(&replayed));
@@ -122,7 +127,10 @@ fn nothing_is_published_as_verified_afterwards_even_if_the_source_has_not_relabe
         match op {
             Op::BlockChanged(info) => assert_eq!(info.trust, pb::Trust::Unverified as i32),
             Op::BlockOpened(opened) => {
-                assert_eq!(opened.block.as_ref().map(|b| b.trust), Some(pb::Trust::Unverified as i32));
+                assert_eq!(
+                    opened.block.as_ref().map(|b| b.trust),
+                    Some(pb::Trust::Unverified as i32)
+                );
             }
             _ => {}
         }
@@ -191,26 +199,42 @@ fn a_snapshot_under_way_and_a_relayout_under_way_do_not_carry_the_old_label() {
 }
 
 #[test]
-fn the_view_takes_one_forced_snapshot_and_ends_with_every_block_unverified() {
+fn the_view_applies_the_op_and_never_has_to_correct_a_label_afterwards() {
     let (mut stage, blocks) = verified_stage();
     let mut client = Client::new(1, stage.document(), 40);
     stage.settle(&mut [&mut client]);
     assert_eq!(client.view.block(blocks[0]).map(|b| b.trust), Some(Trust::Verified));
     let pages = client.pages;
 
-    stage.source.lose_verification();
+    // The event alone: the source's blocks still say `Verified`, as the engine's do today.
+    stage.source.events.push(console_blocks::engine::EngineEvent {
+        revision: 0,
+        kind: console_blocks::engine::EventKind::VerificationLost,
+    });
     stage.source.print(blocks[3], &["and on it goes"]);
     stage.run(&mut [&mut client]);
-    // The interim rule of C-1.3: the view refuses the op once and asks for a snapshot.
-    assert_eq!(client.refused, 1);
-    assert_eq!(client.pages, pages + 1);
+    // The view applies the op in place: no refusal, no snapshot.
+    assert_eq!(client.pages, pages);
+    assert!(client.view.verification_lost().is_some());
     assert_converged(&client, &mut stage.source, true);
     for position in 0..client.view.block_count() {
         assert_eq!(client.view.block_at(position).map(|b| b.trust), Some(Trust::Unverified));
     }
-    // Nothing after that is refused.
-    stage.source.print(blocks[3], &["more"]);
+    // Whatever follows (changes, new blocks, a re-layout, a new connection with a replay or
+    // a snapshot) says `Unverified`: the view never has to correct a label.
+    stage.source.close(blocks[3]);
+    let next = stage.source.open(BlockKind::GenericOutput, None);
+    stage.source.verify(next);
+    stage.source.print(next, &["more"]);
     stage.run(&mut [&mut client]);
-    assert_eq!(client.refused, 1);
-    assert_converged(&client, &mut stage.source, true);
+    client.set_cols(17);
+    stage.settle(&mut [&mut client]);
+    client.reconnect(&mut stage.publisher, 2);
+    stage.settle(&mut [&mut client]);
+    let mut late = Client::new(3, stage.document(), 40);
+    stage.settle(&mut [&mut client, &mut late]);
+    for client in [&client, &late] {
+        assert_eq!(client.view.stats().trust_clamped, 0);
+        assert_converged(client, &mut stage.source, true);
+    }
 }

@@ -31,6 +31,13 @@ use super::{DocumentSource, EngineSource, Outbound, Publisher, PublisherLimits, 
 
 type Engine = SessionEngine<AlacrittyScreen, BlockHistory>;
 
+/// Number of cases of a property: `default`, times `PUBLISH_TEST_SCALE` when that is set, for
+/// a longer search than the gate runs.
+fn cases(default: u32) -> u32 {
+    let scale = std::env::var("PUBLISH_TEST_SCALE").ok().and_then(|scale| scale.parse().ok());
+    default.saturating_mul(scale.unwrap_or(1))
+}
+
 const NONCE: &str = "5ec2e7";
 
 /// A verified marker (OSC 7711 with the session's nonce). The verb `!` makes the scripted
@@ -100,7 +107,7 @@ impl Rig {
     }
 
     fn publish(&mut self, events: &[EngineEvent]) {
-        self.lost |= events.iter().any(|e| matches!(e.kind, EventKind::VerificationLost { .. }));
+        self.lost |= events.iter().any(|e| matches!(e.kind, EventKind::VerificationLost));
         let mut source = EngineSource::new(&mut self.engine, &self.env);
         self.publisher.on_engine_events(&mut source, events, self.now, &mut self.out);
     }
@@ -239,7 +246,12 @@ impl Stage {
         assert_visible_rows_loaded(client);
     }
 
-    fn subscribe_request(&self, last_seq: u64, cols: u32, tail: u32) -> pb::DocumentSubscribeRequest {
+    fn subscribe_request(
+        &self,
+        last_seq: u64,
+        cols: u32,
+        tail: u32,
+    ) -> pb::DocumentSubscribeRequest {
         pb::DocumentSubscribeRequest {
             document_id: self.document().to_bytes().to_vec(),
             last_seq,

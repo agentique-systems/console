@@ -5,9 +5,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 
 use console_blocks::engine::{EngineEvent, EventKind};
-use console_domain::{
-    BlockId, BlockKind, BlockLifecycle, CommandMeta, ExitInfo, Timestamp, Trust,
-};
+use console_domain::{BlockId, BlockKind, BlockLifecycle, CommandMeta, ExitInfo, Timestamp, Trust};
 use console_terminal::{CursorShape, CursorState, Row, Style, StyleRun};
 
 use crate::publish::{AltScreenFacts, BlockFacts, DocumentSource};
@@ -234,7 +232,13 @@ impl FakeSource {
     }
 
     pub(super) fn cursor_at(&mut self, id: BlockId, row: u64, col: u16) {
-        let state = CursorState { row: 0, col, visible: true, shape: CursorShape::Bar, ..Default::default() };
+        let state = CursorState {
+            row: 0,
+            col,
+            visible: true,
+            shape: CursorShape::Bar,
+            ..Default::default()
+        };
         self.cursor = Some((id, row, state));
     }
 

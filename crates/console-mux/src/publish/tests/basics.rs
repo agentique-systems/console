@@ -8,7 +8,7 @@ use console_protocol::pb;
 use console_protocol::pb::document_op::Op;
 
 use super::client::Client;
-use super::{PublisherLimits, Rig, Stage, deltas_for, o, op_name, op_names, ops};
+use super::{PublisherLimits, Rig, Stage, deltas_for, o, op_names, ops};
 
 fn texts(client: &Client, block: console_domain::BlockId, rows: u64) -> Vec<String> {
     (0..rows)
@@ -32,7 +32,8 @@ fn two_subscribers_see_closed_blocks_at_their_widths_and_the_active_block_at_pty
     rig.assert_converged(&mut narrow);
     rig.assert_converged(&mut wide);
 
-    let blocks: Vec<_> = rig.engine.document().blocks().map(|entry| entry.envelope.clone()).collect();
+    let blocks: Vec<_> =
+        rig.engine.document().blocks().map(|entry| entry.envelope.clone()).collect();
     let closed = blocks.iter().find(|b| b.kind == BlockKind::TerminalOutput).expect("an output");
     let active = blocks.iter().rev().find(|b| b.kind == BlockKind::TerminalOutput).expect("one");
     assert!(closed.lifecycle.is_closed() && !active.lifecycle.is_closed());
@@ -99,7 +100,10 @@ fn blocks_outside_the_window_get_metadata_only_and_the_tail_follows_new_blocks()
     // A window of the newest block only.
     let id = super::SubscriberId(1);
     let request = stage.subscribe_request(0, 40, 1);
-    stage.publisher.subscribe(&mut stage.source, id, 1, &request, stage.now, &mut stage.out).unwrap();
+    stage
+        .publisher
+        .subscribe(&mut stage.source, id, 1, &request, stage.now, &mut stage.out)
+        .unwrap();
     stage.out.clear();
 
     // The only block is the newest: its changes come as rows.
@@ -135,7 +139,10 @@ fn blocks_outside_the_window_get_metadata_only_and_the_tail_follows_new_blocks()
         window: Some(window),
         cols: 40,
     };
-    stage.publisher.set_window(&mut stage.source, id, 2, &request, stage.now, &mut stage.out).unwrap();
+    stage
+        .publisher
+        .set_window(&mut stage.source, id, 2, &request, stage.now, &mut stage.out)
+        .unwrap();
     assert_eq!(stage.out.len(), 1, "the reply and nothing else");
     assert!(deltas_for(&stage.out, id).is_empty());
     stage.out.clear();
@@ -145,19 +152,26 @@ fn blocks_outside_the_window_get_metadata_only_and_the_tail_follows_new_blocks()
     let sent: Vec<_> = deltas_for(&stage.out, id).into_iter().cloned().collect();
     assert_eq!(op_names(&sent), ["rows", "changed"]);
     let Op::Rows(rows) = ops(&sent[0])[0] else { panic!() };
-    assert_eq!((rows.block_id.as_slice(), rows.first_row, rows.row_count), (&outer.to_bytes()[..], 3, 4));
+    assert_eq!(
+        (rows.block_id.as_slice(), rows.first_row, rows.row_count),
+        (&outer.to_bytes()[..], 3, 4)
+    );
 }
 
 #[test]
 fn a_window_larger_than_the_limit_is_clamped_to_its_last_blocks() {
     let limits = PublisherLimits { max_window_blocks: 2, ..PublisherLimits::default() };
     let mut stage = Stage::new(40, 8, limits);
-    let blocks: Vec<_> = (0..4).map(|_| stage.source.open(BlockKind::GenericOutput, None)).collect();
+    let blocks: Vec<_> =
+        (0..4).map(|_| stage.source.open(BlockKind::GenericOutput, None)).collect();
     stage.publish();
     let id = super::SubscriberId(1);
     // The tail is clamped to two blocks, although ten were asked for.
     let request = stage.subscribe_request(0, 40, 10);
-    stage.publisher.subscribe(&mut stage.source, id, 1, &request, stage.now, &mut stage.out).unwrap();
+    stage
+        .publisher
+        .subscribe(&mut stage.source, id, 1, &request, stage.now, &mut stage.out)
+        .unwrap();
     stage.out.clear();
     for block in &blocks {
         stage.source.print(*block, &["x"]);
@@ -261,7 +275,10 @@ fn many_width_changes_inside_the_debounce_interval_cause_one_relayout() {
         client.deliver(&mut stage.publisher, usize::MAX);
     }
     assert_eq!(client.deltas.len(), sent, "no delta during the drag");
-    assert!(client.responses.iter().all(|(request, ..)| request.cols == 50), "no rows at a passing width");
+    assert!(
+        client.responses.iter().all(|(request, ..)| request.cols == 50),
+        "no rows at a passing width"
+    );
     assert_eq!(stage.publisher.stats().relayouts, before.relayouts);
     // Just before the deadline nothing happens; at the deadline the last width takes effect.
     stage.publisher.tick(&mut stage.source, Timestamp(2_149), &mut stage.out);
@@ -298,10 +315,17 @@ fn a_row_request_at_the_new_width_waits_for_the_debounce() {
     let document = stage.document().to_bytes().to_vec();
     let set_window = pb::DocumentSetWindowRequest {
         document_id: document.clone(),
-        window: Some(pb::ViewportWindow { follow_tail: true, tail_blocks: 8, ..Default::default() }),
+        window: Some(pb::ViewportWindow {
+            follow_tail: true,
+            tail_blocks: 8,
+            ..Default::default()
+        }),
         cols: 20,
     };
-    stage.publisher.set_window(&mut stage.source, client.id, 7, &set_window, stage.now, &mut stage.out).unwrap();
+    stage
+        .publisher
+        .set_window(&mut stage.source, client.id, 7, &set_window, stage.now, &mut stage.out)
+        .unwrap();
     stage.out.clear();
     let fetch = |cols| pb::BlockRowsRequest {
         document_id: document.clone(),
@@ -311,18 +335,35 @@ fn a_row_request_at_the_new_width_waits_for_the_debounce() {
         cols,
     };
     // The old width is still served at once; the new one waits; any other is refused.
-    stage.publisher.fetch_rows(&mut stage.source, client.id, 8, &fetch(50), stage.now, &mut stage.out).unwrap();
+    stage
+        .publisher
+        .fetch_rows(&mut stage.source, client.id, 8, &fetch(50), stage.now, &mut stage.out)
+        .unwrap();
     assert_eq!(stage.out.len(), 1);
     stage.out.clear();
-    stage.publisher.fetch_rows(&mut stage.source, client.id, 9, &fetch(20), stage.now, &mut stage.out).unwrap();
+    stage
+        .publisher
+        .fetch_rows(&mut stage.source, client.id, 9, &fetch(20), stage.now, &mut stage.out)
+        .unwrap();
     assert!(stage.out.is_empty(), "no index is built for a width that may not last");
-    let other = stage.publisher.fetch_rows(&mut stage.source, client.id, 10, &fetch(33), stage.now, &mut stage.out);
+    let other = stage.publisher.fetch_rows(
+        &mut stage.source,
+        client.id,
+        10,
+        &fetch(33),
+        stage.now,
+        &mut stage.out,
+    );
     assert_eq!(other, Err(super::super::PublishError::WidthMismatch));
 
     let due = stage.publisher.next_deadline().expect("the debounce deadline");
     stage.publisher.tick(&mut stage.source, due, &mut stage.out);
     let reply = stage.out.iter().find_map(|message| match message {
-        super::Outbound::Reply { request_id: 9, body: pb::server_frame::Body::BlockRows(rows), .. } => Some(rows),
+        super::Outbound::Reply {
+            request_id: 9,
+            body: pb::server_frame::Body::BlockRows(rows),
+            ..
+        } => Some(rows),
         _ => None,
     });
     let reply = reply.expect("the waiting request is answered when the width takes effect");
@@ -347,7 +388,10 @@ fn exactly_one_block_holds_the_cursor_and_the_one_that_loses_it_is_told() {
         window: Some(pb::ViewportWindow::default()),
         cols: 40,
     };
-    stage.publisher.set_window(&mut stage.source, outside.id, 5, &empty, stage.now, &mut stage.out).unwrap();
+    stage
+        .publisher
+        .set_window(&mut stage.source, outside.id, 5, &empty, stage.now, &mut stage.out)
+        .unwrap();
     stage.settle(&mut [&mut inside, &mut outside]);
     for client in [&mut inside, &mut outside] {
         stage.assert_converged(client);
@@ -372,7 +416,9 @@ fn exactly_one_block_holds_the_cursor_and_the_one_that_loses_it_is_told() {
             .iter()
             .flat_map(|delta| ops(delta))
             .filter_map(|op| match op {
-                Op::BlockOpened(opened) => opened.block.as_ref().map(|b| (b.block_id.clone(), b.cursor.is_some())),
+                Op::BlockOpened(opened) => {
+                    opened.block.as_ref().map(|b| (b.block_id.clone(), b.cursor.is_some()))
+                }
                 Op::BlockChanged(info) => Some((info.block_id.clone(), info.cursor.is_some())),
                 Op::Rows(rows) => Some((rows.block_id.clone(), rows.cursor.is_some())),
                 _ => None,
@@ -428,7 +474,10 @@ fn the_alt_screen_is_sent_on_enter_change_and_leave_and_to_a_subscriber_that_joi
     // Someone resumes from before the alt screen: the replay conveys it.
     let mut resumed = Client::new(3, stage.document(), 20);
     let request = stage.subscribe_request(1, 20, 4);
-    stage.publisher.subscribe(&mut stage.source, resumed.id, 1, &request, stage.now, &mut stage.out).unwrap();
+    stage
+        .publisher
+        .subscribe(&mut stage.source, resumed.id, 1, &request, stage.now, &mut stage.out)
+        .unwrap();
     let replayed: Vec<_> = deltas_for(&stage.out, resumed.id).into_iter().cloned().collect();
     resumed.take(&mut stage.publisher, &mut stage.out);
     assert!(op_names(&replayed).contains(&"alt"), "{:?}", op_names(&replayed));
@@ -510,11 +559,13 @@ fn scroll_to_top_and_removal_reach_every_subscriber() {
     // Someone who resumes from before the removal is told too.
     let resumed = Client::new(2, stage.document(), 40);
     let request = stage.subscribe_request(1, 40, 4);
-    stage.publisher.subscribe(&mut stage.source, resumed.id, 1, &request, stage.now, &mut stage.out).unwrap();
+    stage
+        .publisher
+        .subscribe(&mut stage.source, resumed.id, 1, &request, stage.now, &mut stage.out)
+        .unwrap();
     let replayed: Vec<_> = deltas_for(&stage.out, resumed.id).into_iter().cloned().collect();
     assert!(op_names(&replayed).contains(&"removed"));
     assert!(op_names(&replayed).contains(&"scroll"));
-    let _ = op_name;
 }
 
 #[test]
@@ -535,4 +586,94 @@ fn a_removal_that_was_not_reported_ends_in_a_snapshot_for_everyone() {
     assert!(client.pages > pages, "a new snapshot under the subscribe request");
     stage.assert_converged(&mut client);
     assert_eq!(client.view.block_count(), 1);
+}
+
+// ---- row patches -----------------------------------------------------------------------
+
+#[test]
+fn a_small_change_patches_and_a_large_one_sends_the_last_rows_to_stand_alone() {
+    let limits = PublisherLimits { max_rows_per_delta: 4, ..PublisherLimits::default() };
+    let mut stage = Stage::new(40, 8, limits);
+    let mut client = Client::new(1, stage.document(), 40);
+    let block = stage.source.open(BlockKind::GenericOutput, None);
+    stage.source.print(block, &["one", "two", "three"]);
+    stage.run(&mut [&mut client]);
+    stage.assert_converged(&mut client);
+    let revision = client.view.block(block).map(|b| b.revision).expect("the block");
+
+    // One more line: a patch on the revision the client holds, from the first changed row.
+    stage.source.print(block, &["four"]);
+    stage.publish();
+    let sent = deltas_for(&stage.out, client.id);
+    let Op::Rows(rows) = ops(sent[0])[0] else { panic!() };
+    assert_eq!(rows.base_revision, revision);
+    assert!(rows.revision > revision);
+    assert_eq!((rows.first_row, rows.rows.len(), rows.row_count), (3, 1, 4));
+    let revision = rows.revision;
+    stage.settle(&mut [&mut client]);
+    assert_eq!(texts(&client, block, 4), ["one", "two", "three", "four"], "nothing was dropped");
+
+    // Ten more: more than a delta carries. The last four stand alone; the client drops the
+    // rows it had and fetches the ones it shows.
+    let lines: Vec<String> = (5..15).map(|n| format!("line {n}")).collect();
+    stage.source.print(block, &lines.iter().map(String::as_str).collect::<Vec<_>>());
+    stage.publish();
+    let sent = deltas_for(&stage.out, client.id);
+    assert_eq!(sent.len(), 1, "rows are never split over several deltas");
+    let Op::Rows(rows) = ops(sent[0])[0] else { panic!() };
+    assert!(rows.revision > revision);
+    assert_eq!(rows.base_revision, rows.revision);
+    assert_eq!((rows.first_row, rows.rows.len(), rows.row_count), (10, 4, 14));
+    client.take(&mut stage.publisher, &mut stage.out);
+    client.deliver(&mut stage.publisher, usize::MAX);
+    assert_eq!(texts(&client, block, 4)[0], "<none>", "the rows of the older revision are gone");
+    assert_eq!(texts(&client, block, 14)[13], "line 14");
+    stage.settle(&mut [&mut client]);
+    stage.assert_converged(&mut client);
+}
+
+#[test]
+fn rows_that_change_more_often_than_the_revision_can_count_are_still_dropped() {
+    let limits = PublisherLimits { max_rows_per_delta: 2, ..PublisherLimits::default() };
+    let mut stage = Stage::new(30, 8, limits);
+    // One resize can be counted between two changes of the block itself; the next cannot.
+    stage.publisher.local_max = 1;
+    let mut inside = Client::new(1, stage.document(), 40);
+    let mut outside = Client::new(2, stage.document(), 40);
+    let block = stage.source.open(BlockKind::GenericOutput, None);
+    let line = "0123456789".repeat(9);
+    stage.source.print(block, &[&line, &line, "end"]);
+    stage.run(&mut [&mut inside, &mut outside]);
+    let empty = pb::DocumentSetWindowRequest {
+        document_id: stage.document().to_bytes().to_vec(),
+        window: Some(pb::ViewportWindow::default()),
+        cols: 40,
+    };
+    stage
+        .publisher
+        .set_window(&mut stage.source, outside.id, 5, &empty, stage.now, &mut stage.out)
+        .unwrap();
+    stage.settle(&mut [&mut inside, &mut outside]);
+
+    let before = inside.view.block(block).map(|b| b.revision).expect("the block");
+    let mut revisions = Vec::new();
+    for cols in [45u16, 18, 90, 30, 45] {
+        // The PTY is resized: every row of the open block moves, and the block itself is
+        // untouched.
+        stage.source.resize(cols, 8);
+        stage.run(&mut [&mut inside, &mut outside]);
+        for client in [&mut inside, &mut outside] {
+            stage.assert_converged(client);
+        }
+        revisions.push(inside.view.block(block).map(|b| b.revision).expect("the block"));
+    }
+    assert!(before < revisions[0], "the first resize is counted: {revisions:?}");
+    assert_eq!(revisions, [revisions[0]; 5], "the counter is at its end: {revisions:?}");
+    // Output raises the revision again.
+    stage.source.print(block, &["more"]);
+    stage.run(&mut [&mut inside, &mut outside]);
+    assert!(inside.view.block(block).map(|b| b.revision) > Some(revisions[4]));
+    for client in [&mut inside, &mut outside] {
+        stage.assert_converged(client);
+    }
 }

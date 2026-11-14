@@ -40,7 +40,7 @@ pub(super) struct DeltaLog {
 }
 
 fn record_bytes(ops: &[LogOp]) -> usize {
-    size_of::<Vec<LogOp>>() + ops.len() * size_of::<LogOp>()
+    size_of::<Vec<LogOp>>() + size_of_val(ops)
 }
 
 impl DeltaLog {

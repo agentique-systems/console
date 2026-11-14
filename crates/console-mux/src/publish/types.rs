@@ -249,6 +249,7 @@ pub struct PublisherStats {
     /// Times the block index was rebuilt because the document did not match it: the caller
     /// removed blocks without [`Publisher::on_blocks_removed`](super::Publisher::on_blocks_removed).
     pub resyncs: u64,
-    /// Calls into the [`DocumentSource`](super::DocumentSource).
+    /// Reads of block metadata, rows, row counts, the cursor, and the alt screen from the
+    /// [`DocumentSource`](super::DocumentSource). (Its O(1) lookups are not counted.)
     pub source_calls: u64,
 }

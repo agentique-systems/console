@@ -121,26 +121,28 @@ fn limits() -> impl Strategy<Value = PublisherLimits> {
             (1u32..12, 1u32..4, prop_oneof![Just(600usize), Just(4_000), Just(1 << 20)]),
             (prop_oneof![Just(200usize), Just(4_096), Just(65_536)], 0u64..150),
         )
-            .prop_map(|((log, window, rows, ops), (fetch, page, pending), (bytes, debounce))| {
-                PublisherLimits {
-                    delta_log_len: log,
-                    max_window_blocks: window,
-                    max_rows_per_delta: rows,
-                    max_ops_per_delta: ops,
-                    max_fetch_rows: fetch,
-                    snapshot_page_blocks: page,
-                    max_pending_bytes_per_subscriber: pending,
-                    max_delta_bytes: bytes,
-                    max_fetch_bytes: bytes,
-                    snapshot_page_bytes: bytes,
-                    width_change_debounce: Duration::from_millis(debounce),
-                    ..PublisherLimits::default()
+            .prop_map(
+                |((log, window, rows, ops), (fetch, page, pending), (bytes, debounce))| {
+                    PublisherLimits {
+                        delta_log_len: log,
+                        max_window_blocks: window,
+                        max_rows_per_delta: rows,
+                        max_ops_per_delta: ops,
+                        max_fetch_rows: fetch,
+                        snapshot_page_blocks: page,
+                        max_pending_bytes_per_subscriber: pending,
+                        max_delta_bytes: bytes,
+                        max_fetch_bytes: bytes,
+                        snapshot_page_bytes: bytes,
+                        width_change_debounce: Duration::from_millis(debounce),
+                        ..PublisherLimits::default()
+                    }
                 }
-            }),
+            ),
     ]
 }
 
-fn run(limits: PublisherLimits, steps: Vec<Step>) {
+fn run(limits: PublisherLimits, steps: Vec<Step>) -> Reached {
     let mut rig = Rig::new(31, 6, limits);
     let view_limits = ViewLimits { fetch_chunk_rows: 5, margin_blocks: 2, ..ViewLimits::default() };
     let mut clients: Vec<Client> = [20u32, 31, 47]
@@ -221,10 +223,74 @@ fn run(limits: PublisherLimits, steps: Vec<Step>) {
         client.view.scroll_to_end();
     }
     check(&mut rig, &mut clients);
+    Reached {
+        stats: rig.publisher.stats(),
+        lost: rig.lost,
+        row_responses: clients.iter().map(|client| client.responses.len() as u64).sum(),
+        errors: clients.iter().map(|client| u64::from(client.errors)).sum(),
+    }
+}
+
+/// What a session exercised.
+struct Reached {
+    stats: crate::publish::PublisherStats,
+    lost: bool,
+    row_responses: u64,
+    errors: u64,
+}
+
+/// The generated sessions are only worth their name if they reach the publisher's paths. A
+/// fixed batch of them must: replays and snapshots, snapshots started over, slow
+/// subscribers, row requests that wait, re-layouts, sequence numbers for one subscriber's
+/// own work, and the loss of verification.
+#[test]
+fn the_generated_sessions_reach_every_path() {
+    use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
+    let config = Config { cases: 300, failure_persistence: None, ..Config::default() };
+    let rng = TestRng::deterministic_rng(RngAlgorithm::ChaCha);
+    let mut runner = TestRunner::new_with_rng(config, rng);
+    let total =
+        std::cell::RefCell::new((crate::publish::PublisherStats::default(), 0u64, 0u64, 0u64));
+    let strategy = (limits(), proptest::collection::vec(step(), 1..90));
+    runner
+        .run(&strategy, |(limits, steps)| {
+            let reached = run(limits, steps);
+            let mut total = total.borrow_mut();
+            let (sum, stats) = (&mut total.0, reached.stats);
+            sum.seqs += stats.seqs;
+            sum.idle_seqs += stats.idle_seqs;
+            sum.rows += stats.rows;
+            sum.coalesced += stats.coalesced;
+            sum.snapshots += stats.snapshots;
+            sum.snapshot_restarts += stats.snapshot_restarts;
+            sum.pages += stats.pages;
+            sum.replays += stats.replays;
+            sum.relayouts += stats.relayouts;
+            sum.fetches += stats.fetches;
+            sum.deferred_fetches += stats.deferred_fetches;
+            total.1 += u64::from(reached.lost);
+            total.2 += reached.row_responses;
+            total.3 += reached.errors;
+            Ok(())
+        })
+        .expect("every session converges");
+    let (stats, lost, row_responses, errors) = *total.borrow();
+    println!("{stats:?} lost {lost} row responses {row_responses} errors {errors}");
+    assert!(stats.seqs > 3_000, "{stats:?}");
+    assert!(stats.rows > 10_000, "{stats:?}");
+    assert!(stats.replays > 50 && stats.snapshots > 300, "{stats:?}");
+    assert!(stats.pages > stats.snapshots, "paged snapshots: {stats:?}");
+    assert!(stats.snapshot_restarts > 10, "{stats:?}");
+    assert!(stats.coalesced > 50, "{stats:?}");
+    assert!(stats.idle_seqs > 50, "{stats:?}");
+    assert!(stats.relayouts > 50, "{stats:?}");
+    assert!(stats.fetches > 500 && row_responses > 500, "{stats:?}");
+    assert!(stats.deferred_fetches > 20, "{stats:?}");
+    assert!(lost > 5, "verification lost in {lost} sessions");
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 400, ..ProptestConfig::default() })]
+    #![proptest_config(ProptestConfig { cases: super::cases(1500), ..ProptestConfig::default() })]
 
     #[test]
     fn every_view_accepts_everything_and_converges_to_the_engine(
@@ -236,7 +302,7 @@ proptest! {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 60, ..ProptestConfig::default() })]
+    #![proptest_config(ProptestConfig { cases: super::cases(200), ..ProptestConfig::default() })]
 
     /// Longer sessions with the default limits: more blocks, more rows per block.
     #[test]

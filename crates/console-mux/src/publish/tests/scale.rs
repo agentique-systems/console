@@ -48,7 +48,10 @@ fn session(blocks: usize, subscribers: u64) -> Session {
     for (at, id) in ids.iter().enumerate() {
         let cols = 20 + 7 * at as u32;
         let request = stage.subscribe_request(0, cols, 1 + at as u32);
-        stage.publisher.subscribe(&mut stage.source, *id, 1, &request, stage.now, &mut stage.out).unwrap();
+        stage
+            .publisher
+            .subscribe(&mut stage.source, *id, 1, &request, stage.now, &mut stage.out)
+            .unwrap();
         if at == 1 {
             // One subscriber looks at the far end of the history.
             let window = pb::DocumentSetWindowRequest {
@@ -60,7 +63,10 @@ fn session(blocks: usize, subscribers: u64) -> Session {
                 }),
                 cols,
             };
-            stage.publisher.set_window(&mut stage.source, *id, 2, &window, stage.now, &mut stage.out).unwrap();
+            stage
+                .publisher
+                .set_window(&mut stage.source, *id, 2, &window, stage.now, &mut stage.out)
+                .unwrap();
         }
     }
     // The snapshots: a bounded piece of work per tick, however large the document is.
@@ -95,7 +101,9 @@ fn measure(session: &mut Session) -> Cost {
         }
     };
     for step in 0..60 {
-        stage.source.print(*output, &[&format!("   Compiling crate-{step} v0.1.0"), "    Finished"]);
+        stage
+            .source
+            .print(*output, &[&format!("   Compiling crate-{step} v0.1.0"), "    Finished"]);
         stage.source.cursor_at(*output, 2 * step + 2, 0);
         publish(stage);
     }
@@ -123,7 +131,10 @@ fn measure(session: &mut Session) -> Cost {
             max_rows: 20,
             cols: 20 + 7 * at as u32,
         };
-        stage.publisher.fetch_rows(&mut stage.source, *id, 9, &request, stage.now, &mut stage.out).unwrap();
+        stage
+            .publisher
+            .fetch_rows(&mut stage.source, *id, 9, &request, stage.now, &mut stage.out)
+            .unwrap();
     }
     stage.publisher.tick(&mut stage.source, stage.now, &mut stage.out);
     stage.out.clear();
@@ -165,7 +176,8 @@ fn work_per_engine_call_does_not_depend_on_the_number_of_closed_blocks() {
     assert!(large_cost.ops <= 84 * 8 * 4, "{large_cost:?}");
 
     // Memory: an index entry per block; nothing per subscriber grows with the document.
-    let (small_memory, large_memory) = (small.stage.publisher.memory(), large.stage.publisher.memory());
+    let (small_memory, large_memory) =
+        (small.stage.publisher.memory(), large.stage.publisher.memory());
     assert!(large_memory.index_bytes <= 100_002 * 80, "{large_memory:?}");
     assert_eq!(small_memory.largest_subscriber_bytes, large_memory.largest_subscriber_bytes);
     assert!(large_memory.largest_subscriber_bytes <= 4 * 1024, "{large_memory:?}");
@@ -204,7 +216,10 @@ fn a_request_far_back_in_a_large_document_costs_a_logarithm() {
         cols: 20,
     };
     let calls = stage.source.calls.get();
-    stage.publisher.set_window(&mut stage.source, SubscriberId(0), 5, &window, stage.now, &mut stage.out).unwrap();
+    stage
+        .publisher
+        .set_window(&mut stage.source, SubscriberId(0), 5, &window, stage.now, &mut stage.out)
+        .unwrap();
     let request = pb::BlockRowsRequest {
         document_id: stage.document().to_bytes().to_vec(),
         block_id: first.to_bytes().to_vec(),
@@ -212,7 +227,10 @@ fn a_request_far_back_in_a_large_document_costs_a_logarithm() {
         max_rows: 50,
         cols: 20,
     };
-    stage.publisher.fetch_rows(&mut stage.source, SubscriberId(0), 6, &request, stage.now, &mut stage.out).unwrap();
+    stage
+        .publisher
+        .fetch_rows(&mut stage.source, SubscriberId(0), 6, &request, stage.now, &mut stage.out)
+        .unwrap();
     let cost = stage.source.calls.get() - calls;
     assert!(cost <= 120, "{cost} source calls for a window and a fetch");
     assert_eq!(stage.out.len(), 2);

@@ -180,7 +180,8 @@ impl Subscriber {
         let paging = match &self.phase {
             Phase::Paging(paging) => {
                 paging.captured_bytes
-                    + paging.captured.capacity() * (size_of::<BlockId>() + size_of::<pb::BlockInfo>())
+                    + paging.captured.capacity()
+                        * (size_of::<BlockId>() + size_of::<pb::BlockInfo>())
             }
             Phase::Following => 0,
         };

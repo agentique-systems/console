@@ -71,7 +71,10 @@ fn a_client_inside_the_log_gets_a_replay_and_one_outside_a_snapshot() {
     assert_eq!(pages.len(), 1);
     assert!(!pages[0].snapshot && pages[0].blocks.is_empty());
     assert_eq!((pages[0].resume_seq, pages[0].total_blocks, pages[0].page), (13, 0, 0));
-    assert_eq!(deltas.iter().map(|delta| delta.seq).collect::<Vec<_>>(), (14..=21).collect::<Vec<_>>());
+    assert_eq!(
+        deltas.iter().map(|delta| delta.seq).collect::<Vec<_>>(),
+        (14..=21).collect::<Vec<_>>()
+    );
     // The block is announced once, as it is now, by the record of its current revision; its
     // rows follow, since it is in the window.
     assert_eq!(op_names(&deltas), ["changed", "rows"]);
@@ -111,7 +114,10 @@ fn force_snapshot_a_future_sequence_number_and_zero_get_a_snapshot() {
         };
         stage.out.clear();
         let id = SubscriberId(500 + last_seq % 100);
-        stage.publisher.subscribe(&mut stage.source, id, 9, &request, stage.now, &mut stage.out).unwrap();
+        stage
+            .publisher
+            .subscribe(&mut stage.source, id, 9, &request, stage.now, &mut stage.out)
+            .unwrap();
         let page = pages_for(&stage.out, id)[0].clone();
         (page.snapshot, page.resume_seq)
     };
@@ -127,7 +133,10 @@ fn an_empty_document_is_one_empty_page() {
     let mut stage = Stage::new(40, 8, PublisherLimits::default());
     let request = stage.subscribe_request(0, 40, 4);
     let id = SubscriberId(1);
-    stage.publisher.subscribe(&mut stage.source, id, 9, &request, stage.now, &mut stage.out).unwrap();
+    stage
+        .publisher
+        .subscribe(&mut stage.source, id, 9, &request, stage.now, &mut stage.out)
+        .unwrap();
     let pages = pages_for(&stage.out, id);
     assert_eq!(pages.len(), 1);
     let page = pages[0];
@@ -210,7 +219,13 @@ fn a_snapshot_of_ten_thousand_blocks_is_paged_and_of_one_moment_while_output_goe
         stage.publisher.tick(&mut stage.source, stage.now, &mut stage.out);
         let per_tick = stage.source.calls.get() - calls;
         assert!(per_tick < 20_000, "one tick read the source {per_tick} times");
-        pages.extend(stage.out.iter().filter(|message| message.subscriber() == client.id).filter_map(page_of));
+        pages.extend(
+            stage
+                .out
+                .iter()
+                .filter(|message| message.subscriber() == client.id)
+                .filter_map(page_of),
+        );
         client.take(&mut stage.publisher, &mut stage.out);
         client.deliver(&mut stage.publisher, usize::MAX);
     }
@@ -253,11 +268,8 @@ fn a_snapshot_of_ten_thousand_blocks_is_paged_and_of_one_moment_while_output_goe
 
 #[test]
 fn a_subscriber_that_falls_behind_the_log_while_paging_starts_over() {
-    let limits = PublisherLimits {
-        delta_log_len: 4,
-        snapshot_page_blocks: 2,
-        ..PublisherLimits::default()
-    };
+    let limits =
+        PublisherLimits { delta_log_len: 4, snapshot_page_blocks: 2, ..PublisherLimits::default() };
     let mut stage = Stage::new(40, 8, limits);
     for n in 0..40 {
         stage.source.seed(BlockKind::GenericOutput, &[&format!("block {n}")], true);
@@ -290,7 +302,14 @@ fn subscribers_are_limited_and_a_second_subscribe_replaces_the_first() {
             .unwrap();
     }
     assert_eq!(stage.publisher.subscriber_count(), 2);
-    let third = stage.publisher.subscribe(&mut stage.source, SubscriberId(3), 1, &request, stage.now, &mut stage.out);
+    let third = stage.publisher.subscribe(
+        &mut stage.source,
+        SubscriberId(3),
+        1,
+        &request,
+        stage.now,
+        &mut stage.out,
+    );
     assert_eq!(third, Err(super::super::PublishError::TooManySubscribers { limit: 2 }));
     stage.publisher.unsubscribe(SubscriberId(1));
     stage

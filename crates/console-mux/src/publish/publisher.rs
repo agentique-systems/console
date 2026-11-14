@@ -324,7 +324,11 @@ impl Publisher {
         self.in_sync
     }
 
-    pub(super) fn facts(&mut self, source: &dyn DocumentSource, id: BlockId) -> Option<&BlockFacts> {
+    pub(super) fn facts(
+        &mut self,
+        source: &dyn DocumentSource,
+        id: BlockId,
+    ) -> Option<&BlockFacts> {
         let stats = &mut self.stats;
         self.scratch
             .facts
@@ -551,7 +555,8 @@ impl Publisher {
     /// [`PublisherLimits::max_window_blocks`] blocks. A range that names a block the document
     /// does not hold, or that is reversed, selects nothing.
     fn range_window(&self, source: &dyn DocumentSource, first: BlockId, last: BlockId) -> Window {
-        let (Some(from), Some(to)) = (self.position_of(source, first), self.position_of(source, last))
+        let (Some(from), Some(to)) =
+            (self.position_of(source, first), self.position_of(source, last))
         else {
             return Window::Empty;
         };
@@ -737,13 +742,15 @@ impl Publisher {
                 EventKind::AltScreen { .. } => batch.alt = Some(batch.alt.unwrap_or(false)),
                 EventKind::AltScreenRowsChanged { .. } => batch.alt = Some(true),
                 EventKind::ScrollBlockToTop { id } => batch.scroll = Some(*id),
-                // The pattern also matches the variant once it carries a reason.
-                EventKind::VerificationLost { .. } => {
-                    if self.lost.is_none() {
-                        let reason = pb::VerificationLostReason::Unspecified as i32;
-                        self.lost = Some(reason);
-                        batch.slots.push(Slot::VerificationLost(reason));
-                    }
+                // The only source of the op (contract C-1.3): the engine emits the event for
+                // the two hello conflicts and for nothing else. Sent once per document. The
+                // struct pattern keeps matching when the variant gains its reason; until
+                // then the reason is unspecified.
+                #[allow(clippy::unneeded_struct_pattern)]
+                EventKind::VerificationLost { .. } if self.lost.is_none() => {
+                    let reason = pb::VerificationLostReason::Unspecified as i32;
+                    self.lost = Some(reason);
+                    batch.slots.push(Slot::VerificationLost(reason));
                 }
                 // Session facts (modes, title, working directory, bell, notifications,
                 // progress) travel in session events, not in the document.
@@ -944,7 +951,8 @@ impl Publisher {
         let mut sub = Subscriber::new(request_id, request.cols, cols, window);
         let head = self.log.head();
         let last = request.last_seq;
-        let replay = !request.force_snapshot && last != 0 && last <= head && last >= self.log.floor();
+        let replay =
+            !request.force_snapshot && last != 0 && last <= head && last >= self.log.floor();
         if replay {
             self.stats.replays += 1;
             sub.sent_seq = last;

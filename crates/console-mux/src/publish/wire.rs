@@ -217,10 +217,7 @@ mod tests {
         assert_eq!(wire.runs[0].fg, None);
         assert_eq!(wire.runs[1].cells, 2);
         assert_eq!(wire.runs[1].attrs, 1);
-        assert_eq!(
-            wire.runs[1].fg,
-            Some(pb::Color { color: Some(pb::color::Color::Indexed(3)) })
-        );
+        assert_eq!(wire.runs[1].fg, Some(pb::Color { color: Some(pb::color::Color::Indexed(3)) }));
         assert_eq!(
             wire.runs[1].bg,
             Some(pb::Color { color: Some(pb::color::Color::Rgb(0x0001_0203)) })
