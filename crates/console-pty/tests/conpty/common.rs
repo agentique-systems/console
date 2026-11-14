@@ -5,6 +5,7 @@ use std::ffi::OsString;
 use std::io::Read;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -103,7 +104,14 @@ pub fn os_build() -> Option<u32> {
     static BUILD: OnceLock<Option<u32>> = OnceLock::new();
     *BUILD.get_or_init(|| {
         let cmd = Path::new(&std::env::var_os("SystemRoot")?).join("System32").join("cmd.exe");
-        let output = std::process::Command::new(cmd).args(["/d", "/c", "ver"]).output().ok()?;
+        // CREATE_NO_WINDOW: a test process without a console must not make Windows open a
+        // console window for `cmd.exe` (the machine is in use; nothing may take the focus).
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let output = std::process::Command::new(cmd)
+            .args(["/d", "/c", "ver"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
         parse_ver(&String::from_utf8_lossy(&output.stdout))
     })
 }
