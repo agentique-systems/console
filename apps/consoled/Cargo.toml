@@ -8,6 +8,29 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+clap.workspace = true
+console-domain.workspace = true
+console-platform.workspace = true
+console-protocol.workspace = true
+thiserror.workspace = true
+# `signal`: the portable Ctrl-C notification used in `--foreground` mode (see `control.rs`).
+tokio = { workspace = true, features = ["rt", "time", "sync", "macros", "io-util", "signal"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+console-client.workspace = true
+proptest.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+# Tests that start the daemon the way a launcher does (`spawn_detached`) need a `main` that
+# calls `broker_helper_main` first, which a libtest `main` cannot do.
+[[test]]
+name = "launch"
+harness = false
 
 [lints]
 workspace = true

@@ -14,5 +14,9 @@ console-protocol.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
+[dev-dependencies]
+# The unit tests play the daemon in-process, and the daemon side of the endpoint is async.
+tokio = { workspace = true, features = ["rt", "time", "sync", "io-util"] }
+
 [lints]
 workspace = true

@@ -1,0 +1,583 @@
+//! The real `consoled` binary behind its real endpoint, driven by `console_client` and by raw
+//! connections (WP M0-06 required tests 1–4, 6, 7, 9–13; spec §4.5, §6.5, §6.7, §13.2).
+//!
+//! Each test starts its own daemon on a unique channel with a temporary `--data-dir`, as a
+//! child process that a guard kills on every exit path. The detached start through
+//! `console_client`'s autostart, and the killed client process, are in `launch.rs`.
+
+use std::sync::{Arc, Barrier};
+use std::time::{Duration, Instant};
+
+use console_client::{Client, ClientError, ClientEvent, DisconnectReason};
+use console_protocol::version::{CLIENT_SUPPORTED, CURRENT};
+use console_protocol::{ProtocolVersion, capability, pb};
+use pb::client_frame::Body as Request;
+use pb::server_frame::Body as Reply;
+
+mod common;
+
+use common::{Raw, Received, STEP, TestDaemon, expect_no_event, toy_event, wait_until};
+
+/// The code of a typed error the daemon answered a request with.
+fn remote_code<T: std::fmt::Debug>(result: Result<T, ClientError>) -> pb::ErrorCode {
+    match result {
+        Err(ClientError::Remote(remote)) => remote.code,
+        other => panic!("expected a typed error from the daemon, got {other:?}"),
+    }
+}
+
+fn client_count(client: &Client) -> u32 {
+    client.daemon_status().expect("status").client_count
+}
+
+// --- 1. Handshake ----------------------------------------------------------------------------
+
+#[test]
+fn handshake_reports_the_negotiated_version_channel_and_pid() {
+    let daemon = TestDaemon::start("hs");
+    let client = daemon.client();
+    assert_eq!(client.negotiated(), CURRENT);
+    assert_eq!(client.daemon().channel, daemon.channel);
+    assert_eq!(client.daemon().pid, daemon.pid());
+    assert_eq!(client.daemon().version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(client.daemon().capabilities, [capability::TOY]);
+    assert_eq!(client.spawned(), None, "nothing was started by this connect");
+
+    // The same on the wire.
+    let mut raw = Raw::connect(&daemon.channel);
+    let ack = raw.handshake();
+    assert_eq!(ack.negotiated, Some(CURRENT.into()));
+    assert_eq!(ack.channel, daemon.channel.as_str());
+    assert_eq!(ack.daemon_pid, daemon.pid());
+}
+
+// --- 2. Refused handshakes -------------------------------------------------------------------
+
+#[test]
+fn a_hello_with_only_an_unknown_major_gets_incompatible_version_and_a_close() {
+    let daemon = TestDaemon::start("major");
+    let mut raw = Raw::connect(&daemon.channel);
+    let request_id = raw.send_hello(&[ProtocolVersion::new(CURRENT.major + 8, 0)]);
+    raw.expect_error_then_close(request_id, pb::ErrorCode::IncompatibleVersion);
+
+    // The daemon is unimpressed.
+    assert_eq!(daemon.client().ping(1).unwrap(), 1);
+}
+
+#[test]
+fn a_first_frame_that_is_not_hello_gets_invalid_request_and_a_close() {
+    let daemon = TestDaemon::start("first");
+    let mut raw = Raw::connect(&daemon.channel);
+    let request_id = raw.send(Request::Ping(pb::PingRequest { nonce: 1 }));
+    raw.expect_error_then_close(request_id, pb::ErrorCode::InvalidRequest);
+    assert_eq!(daemon.client().ping(2).unwrap(), 2);
+}
+
+#[test]
+fn a_connection_without_hello_is_closed_after_the_timeout() {
+    let daemon = TestDaemon::start("mute");
+    let begun = Instant::now();
+    let raw = Raw::connect(&daemon.channel);
+    // Not before the 5 s limit ...
+    assert_eq!(raw.recv(Duration::from_secs(4)), Received::Timeout);
+    // ... and soon after it.
+    assert_eq!(raw.recv(Duration::from_secs(10)), Received::Closed);
+    let closed_after = begun.elapsed();
+    assert!(closed_after >= Duration::from_secs(5), "closed after {closed_after:?}");
+    assert_eq!(daemon.client().ping(3).unwrap(), 3);
+}
+
+// --- 3. Malformed input ----------------------------------------------------------------------
+
+#[test]
+fn garbage_and_oversized_frames_close_only_their_own_connection() {
+    let mut daemon = TestDaemon::start("junk");
+    let bystander = daemon.client();
+    let events = bystander.events();
+    let toy = bystander.toy_create(0).unwrap();
+    bystander.toy_subscribe(toy, 0).unwrap();
+
+    // Before the handshake: a valid length, then bytes that are not a message.
+    let mut raw = Raw::connect(&daemon.channel);
+    raw.write_bytes(&[0, 0, 0, 2, 0x12, 0x7F]);
+    raw.expect_error_then_close(0, pb::ErrorCode::InvalidRequest);
+
+    // Before the handshake: a header that announces 4 GiB.
+    let mut raw = Raw::connect(&daemon.channel);
+    raw.write_bytes(&[0xFF; 4]);
+    raw.expect_error_then_close(0, pb::ErrorCode::InvalidRequest);
+
+    // After the handshake: the same two, and a frame without a body.
+    let mut raw = Raw::connect(&daemon.channel);
+    raw.handshake();
+    raw.write_bytes(&[0, 0, 0, 2, 0x12, 0x7F]);
+    raw.expect_error_then_close(0, pb::ErrorCode::InvalidRequest);
+
+    let mut raw = Raw::connect(&daemon.channel);
+    raw.handshake();
+    raw.write_bytes(&u32::MAX.to_be_bytes());
+    raw.expect_error_then_close(0, pb::ErrorCode::InvalidRequest);
+
+    let mut raw = Raw::connect(&daemon.channel);
+    raw.handshake();
+    raw.send_frame(&pb::ClientFrame { request_id: 7, operation_id: Vec::new(), body: None });
+    raw.expect_error_then_close(7, pb::ErrorCode::InvalidRequest);
+
+    // Random-looking bytes of some length.
+    let mut raw = Raw::connect(&daemon.channel);
+    raw.handshake();
+    let noise: Vec<u8> =
+        (0..4096u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+    raw.write_bytes(&noise);
+    match raw.recv(STEP) {
+        Received::Frame(frame) => {
+            assert!(matches!(frame.body, Some(Reply::Error(_))), "unexpected frame {frame:?}");
+            assert_eq!(raw.recv(STEP), Received::Closed);
+        }
+        other => panic!("expected a typed error and a close, got {other:?}"),
+    }
+
+    // The client that was connected the whole time keeps working, and so does its resource.
+    assert!(daemon.is_running(), "the daemon died");
+    assert_eq!(bystander.toy_bump(toy).unwrap(), 1);
+    assert_eq!(toy_event(&events), (1, 1));
+    let status = bystander.daemon_status().unwrap();
+    assert_eq!((status.client_count, status.live_resource_count), (1, 1));
+}
+
+#[test]
+fn requests_this_daemon_does_not_serve_are_answered_with_typed_errors() {
+    let daemon = TestDaemon::start("unsup");
+    let client = daemon.client();
+    let sessions = client.request(Request::SessionList(pb::SessionListRequest::default()));
+    assert_eq!(remote_code(sessions), pb::ErrorCode::Unsupported);
+    let missing = console_domain::ResourceId::new();
+    assert_eq!(remote_code(client.toy_bump(missing)), pb::ErrorCode::NotFound);
+    assert_eq!(remote_code(client.toy_subscribe(missing, 0)), pb::ErrorCode::NotFound);
+    assert_eq!(remote_code(client.toy_destroy(missing)), pb::ErrorCode::NotFound);
+    assert_eq!(remote_code(client.toy_create(1)), pb::ErrorCode::InvalidRequest);
+    // The connection is still good.
+    assert_eq!(client.ping(4).unwrap(), 4);
+}
+
+// --- 4. Single instance (spec §6.7) ----------------------------------------------------------
+
+#[test]
+fn a_second_daemon_on_the_same_channel_exits_with_the_documented_code() {
+    let daemon = TestDaemon::start("single");
+    let client = daemon.client();
+
+    let mut second = common::spawn_daemon(&daemon.channel, daemon.dir.path(), 600);
+    let status = common::wait_exit(&mut second, STEP);
+    if status.is_none() {
+        let _ = second.kill();
+        let _ = second.wait();
+    }
+    let status = status.expect("the second daemon did not exit");
+    assert_eq!(status.code(), Some(i32::from(consoled::exit_code::ALREADY_RUNNING)));
+    assert_eq!(consoled::exit_code::ALREADY_RUNNING, 3);
+
+    // The first keeps serving, on the connection it had and on new ones.
+    assert_eq!(client.ping(1).unwrap(), 1);
+    let again = daemon.client();
+    assert_eq!(again.daemon().pid, daemon.pid());
+    // It said why it left, quietly.
+    assert!(daemon.log().contains(consoled::log_message::ALREADY_RUNNING), "{}", daemon.log());
+}
+
+#[test]
+fn daemons_on_different_channels_run_side_by_side() {
+    let one = TestDaemon::start("side-a");
+    let two = TestDaemon::start("side-b");
+    let (a, b) = (one.client(), two.client());
+    assert_ne!(a.daemon().pid, b.daemon().pid);
+    assert_eq!((a.daemon().pid, b.daemon().pid), (one.pid(), two.pid()));
+    assert_eq!((&a.daemon().channel, &b.daemon().channel), (&one.channel, &two.channel));
+
+    // Their resources are separate.
+    a.toy_create(0).unwrap();
+    assert_eq!(a.daemon_status().unwrap().live_resource_count, 1);
+    assert_eq!(b.daemon_status().unwrap().live_resource_count, 0);
+}
+
+// --- 6. Event sequence -----------------------------------------------------------------------
+
+#[test]
+fn toy_events_arrive_in_sequence_without_gaps() {
+    let daemon = TestDaemon::start("seq");
+
+    // A counter that advances on request.
+    let client = daemon.client();
+    let events = client.events();
+    let toy = client.toy_create(0).unwrap();
+    let subscription = client.toy_subscribe(toy, 0).unwrap();
+    assert_eq!((subscription.snapshot, subscription.resume_seq), (false, 0));
+    for expected in 1..=25 {
+        assert_eq!(client.toy_bump(toy).unwrap(), expected);
+    }
+    for expected in 1..=25 {
+        assert_eq!(toy_event(&events), (expected, expected));
+    }
+    expect_no_event(&events);
+
+    // A counter that ticks by itself.
+    let ticking = daemon.client();
+    let ticks = ticking.events();
+    let toy = ticking.toy_create(10).unwrap();
+    ticking.toy_subscribe(toy, 0).unwrap();
+    for expected in 1..=30 {
+        assert_eq!(toy_event(&ticks), (expected, expected));
+    }
+    ticking.toy_destroy(toy).unwrap();
+    let listed = ticking.toy_list().unwrap();
+    assert_eq!(listed.len(), 1, "only the first counter is left: {listed:?}");
+    assert_eq!((listed[0].last_seq, listed[0].value), (25, 25));
+}
+
+// --- 7. Reconnect (spec §6.5 "Reliability") --------------------------------------------------
+
+#[test]
+fn a_reconnecting_client_resumes_right_after_the_last_event_it_saw() {
+    let daemon = TestDaemon::start("resume");
+    let driver = daemon.client();
+    let toy = driver.toy_create(0).unwrap();
+
+    // The client sees three of five events before its connection goes away mid-stream.
+    let client = daemon.client();
+    let events = client.events();
+    client.toy_subscribe(toy, 0).unwrap();
+    for _ in 0..5 {
+        driver.toy_bump(toy).unwrap();
+    }
+    let mut last_seen = 0;
+    for expected in 1..=3 {
+        assert_eq!(toy_event(&events), (expected, expected));
+        last_seen = expected;
+    }
+    drop(client);
+    drop(events);
+    assert!(wait_until(STEP, || client_count(&driver) == 1), "the client was not forgotten");
+
+    // The resource advances while the client is away.
+    for _ in 0..7 {
+        driver.toy_bump(toy).unwrap();
+    }
+
+    // It comes back with the last sequence number it applied.
+    let client = daemon.client();
+    let events = client.events();
+    let subscription = client.toy_subscribe(toy, last_seen).unwrap();
+    assert_eq!((subscription.snapshot, subscription.resume_seq), (false, last_seen));
+    for expected in last_seen + 1..=12 {
+        assert_eq!(toy_event(&events), (expected, expected), "no gap and no duplicate");
+    }
+    // Live events follow the replay, once.
+    assert_eq!(driver.toy_bump(toy).unwrap(), 13);
+    assert_eq!(toy_event(&events), (13, 13));
+    expect_no_event(&events);
+}
+
+#[test]
+fn a_client_whose_position_was_pruned_from_the_log_gets_a_snapshot() {
+    let daemon = TestDaemon::start("snap");
+    let log_capacity = consoled::hub::Limits::default().toy_log_capacity as u64;
+    let driver = daemon.client();
+    let toy = driver.toy_create(0).unwrap();
+
+    // Far more events than the log keeps.
+    let total = log_capacity + 100;
+    for expected in 1..=total {
+        assert_eq!(driver.toy_bump(toy).unwrap(), expected);
+    }
+    let oldest_kept = total - log_capacity + 1;
+
+    // A client that last saw event 3 cannot be brought up to date with deltas.
+    let stale = daemon.client();
+    let events = stale.events();
+    let subscription = stale.toy_subscribe(toy, 3).unwrap();
+    assert!(subscription.snapshot);
+    assert_eq!((subscription.resume_seq, subscription.snapshot_value), (total, total));
+    // The stream continues from `resume_seq`.
+    assert_eq!(driver.toy_bump(toy).unwrap(), total + 1);
+    assert_eq!(toy_event(&events), (total + 1, total + 1));
+    drop(stale);
+
+    // The boundary: one event further back than the log reaches is a snapshot, ...
+    let oldest_kept = oldest_kept + 1; // one more event was appended
+    let just_too_old = daemon.client();
+    let subscription = just_too_old.toy_subscribe(toy, oldest_kept - 2).unwrap();
+    assert!(subscription.snapshot, "event {} is no longer kept", oldest_kept - 1);
+    assert_eq!(subscription.resume_seq, total + 1);
+
+    // ... and a client that needs exactly the oldest kept event gets the whole log replayed.
+    let just_in_time = daemon.client();
+    let events = just_in_time.events();
+    let subscription = just_in_time.toy_subscribe(toy, oldest_kept - 1).unwrap();
+    assert_eq!((subscription.snapshot, subscription.resume_seq), (false, oldest_kept - 1));
+    for expected in oldest_kept..=total + 1 {
+        assert_eq!(toy_event(&events), (expected, expected));
+    }
+    expect_no_event(&events);
+}
+
+// --- 9. Several subscribers ------------------------------------------------------------------
+
+#[test]
+fn two_subscribers_of_one_resource_see_identical_sequences() {
+    let daemon = TestDaemon::start("two");
+    let first = daemon.client();
+    let first_events = first.events();
+    let toy = first.toy_create(10).unwrap();
+    first.toy_subscribe(toy, 0).unwrap();
+
+    // The second subscriber arrives while the counter is running.
+    std::thread::sleep(Duration::from_millis(150));
+    let second = daemon.client();
+    let second_events = second.events();
+    second.toy_subscribe(toy, 0).unwrap();
+
+    let collect = |events| (0..60).map(|_| toy_event(events)).collect::<Vec<_>>();
+    let (seen_first, seen_second) = (collect(&first_events), collect(&second_events));
+    assert_eq!(seen_first, seen_second);
+    assert_eq!(seen_first, (1..=60).map(|n| (n, n)).collect::<Vec<_>>());
+}
+
+// --- 10. A subscriber that does not read (spec §6.4) -----------------------------------------
+
+#[test]
+fn a_subscriber_that_never_reads_does_not_delay_another_subscriber() {
+    let daemon = TestDaemon::start("slow");
+    let fast = daemon.client();
+    let events = fast.events();
+    let toy = fast.toy_create(0).unwrap();
+    fast.toy_subscribe(toy, 0).unwrap();
+
+    // Shakes hands and subscribes, then never reads a byte of what the daemon sends.
+    let mut slow = Raw::connect_unread(&daemon.channel);
+    slow.send_hello(CLIENT_SUPPORTED);
+    slow.send(Request::ToySubscribe(pb::ToySubscribeRequest {
+        resource_id: toy.to_bytes().to_vec(),
+        last_seq: 0,
+    }));
+    assert!(wait_until(STEP, || client_count(&fast) == 2), "the slow client did not connect");
+
+    // Bump until the daemon gives up on the slow client: its pipe fills, then its queue.
+    let begun = Instant::now();
+    let mut bumps = 0u64;
+    let mut worst = Duration::ZERO;
+    while client_count(&fast) == 2 {
+        assert!(bumps < 200_000, "the slow client was never disconnected");
+        for _ in 0..200 {
+            let sent = Instant::now();
+            bumps += 1;
+            assert_eq!(fast.toy_bump(toy).unwrap(), bumps);
+            assert_eq!(toy_event(&events), (bumps, bumps));
+            worst = worst.max(sent.elapsed());
+        }
+    }
+    println!(
+        "slow subscriber: disconnected after {bumps} events in {:?}; the fast subscriber's \
+         slowest round trip (request, event, reply) took {worst:?}",
+        begun.elapsed()
+    );
+    assert!(worst < Duration::from_secs(2), "the fast subscriber was held up for {worst:?}");
+
+    // Nothing but the slow client's own bookkeeping changed.
+    let status = fast.daemon_status().unwrap();
+    assert_eq!((status.client_count, status.live_resource_count), (1, 1));
+    assert_eq!(fast.toy_bump(toy).unwrap(), bumps + 1);
+    assert_eq!(toy_event(&events), (bumps + 1, bumps + 1));
+
+    // What the slow client finds when it finally reads: the two replies, an unbroken prefix
+    // of the events, and the end of the connection.
+    slow.start_reading();
+    let mut replies = 0;
+    let mut seen = 0u64;
+    loop {
+        match slow.recv(STEP) {
+            Received::Frame(pb::ServerFrame {
+                request_id: 0,
+                body: Some(Reply::ToyEvent(event)),
+            }) => {
+                assert_eq!(event.seq, seen + 1, "gap in what the slow client received");
+                seen = event.seq;
+            }
+            Received::Frame(frame) => {
+                assert_ne!(frame.request_id, 0, "unexpected stream frame {frame:?}");
+                replies += 1;
+            }
+            Received::Closed => break,
+            Received::Timeout => panic!("the slow client's connection was never closed"),
+        }
+    }
+    assert_eq!(replies, 2, "the handshake and the subscription were answered");
+    assert!(seen > 0 && seen < bumps, "the slow client saw {seen} of {bumps} events");
+
+    // It reconnects and resumes by sequence number (spec §6.5 "Reliability").
+    let back = daemon.client();
+    let back_events = back.events();
+    let subscription = back.toy_subscribe(toy, seen).unwrap();
+    let current = bumps + 1;
+    if subscription.snapshot {
+        assert_eq!((subscription.resume_seq, subscription.snapshot_value), (current, current));
+    } else {
+        for expected in seen + 1..=current {
+            assert_eq!(toy_event(&back_events), (expected, expected));
+        }
+    }
+    assert_eq!(fast.toy_bump(toy).unwrap(), current + 1);
+    assert_eq!(toy_event(&back_events), (current + 1, current + 1));
+}
+
+// --- 11. Status and stop ---------------------------------------------------------------------
+
+#[test]
+fn status_counts_clients_and_resources_and_stop_needs_force_while_resources_live() {
+    let mut daemon = TestDaemon::start("status");
+    let a = daemon.client();
+    let status = a.daemon_status().unwrap();
+    assert_eq!(status.daemon_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(status.channel, daemon.channel.as_str());
+    assert_eq!(status.pid, daemon.pid());
+    assert_eq!((status.client_count, status.live_resource_count), (1, 0));
+
+    let b = daemon.client();
+    let first = b.toy_create(0).unwrap();
+    let _second = b.toy_create(50).unwrap();
+    let status = a.daemon_status().unwrap();
+    assert_eq!((status.client_count, status.live_resource_count), (2, 2));
+    assert!(a.daemon_status().unwrap().uptime_ms >= status.uptime_ms);
+
+    // A client leaves; the resources it created stay (spec §4.5 invariant).
+    drop(b);
+    assert!(wait_until(STEP, || client_count(&a) == 1));
+    assert_eq!(a.daemon_status().unwrap().live_resource_count, 2);
+
+    // Stopping would end them, so it needs an explicit choice.
+    assert_eq!(remote_code(a.daemon_stop(false)), pb::ErrorCode::PermissionDenied);
+    a.toy_destroy(first).unwrap();
+    assert_eq!(remote_code(a.daemon_stop(false)), pb::ErrorCode::PermissionDenied);
+    assert_eq!(a.ping(1).unwrap(), 1, "a refused stop changes nothing");
+    assert!(daemon.is_running());
+
+    let events = a.events();
+    a.daemon_stop(true).unwrap();
+    assert_eq!(daemon.wait_exit(STEP), Some(i32::from(consoled::exit_code::OK)));
+    assert_eq!(
+        events.recv_timeout(STEP).unwrap(),
+        ClientEvent::Disconnected(DisconnectReason::Remote)
+    );
+    assert!(matches!(a.ping(2), Err(ClientError::Disconnected)));
+    assert!(matches!(
+        Client::connect(&common::options(&daemon.channel)),
+        Err(ClientError::NotRunning)
+    ));
+}
+
+#[test]
+fn stop_without_force_works_when_no_resource_lives_and_the_channel_is_free_again() {
+    let mut daemon = TestDaemon::start("stop");
+    let first_pid = daemon.pid();
+    let client = daemon.client();
+    let toy = client.toy_create(0).unwrap();
+    client.toy_destroy(toy).unwrap();
+    client.daemon_stop(false).unwrap();
+    assert_eq!(daemon.wait_exit(STEP), Some(i32::from(consoled::exit_code::OK)));
+    assert!(daemon.log().contains(consoled::log_message::STOPPED));
+
+    // Lock and endpoint are released: a new daemon takes the same channel and directory.
+    daemon.restart(600);
+    let client = daemon.client();
+    assert_eq!(client.daemon().pid, daemon.pid());
+    assert_ne!(client.daemon().pid, first_pid);
+    assert!(client.toy_list().unwrap().is_empty(), "toy resources do not outlive their daemon");
+}
+
+// --- 12. Idle exit (spec §6.7) ---------------------------------------------------------------
+
+#[test]
+fn an_idle_daemon_exits_with_code_zero() {
+    let mut daemon = TestDaemon::start_with("idle", 1);
+    let begun = Instant::now();
+    assert_eq!(daemon.wait_exit(Duration::from_secs(5)), Some(i32::from(consoled::exit_code::OK)));
+    println!("idle exit after {:?} (limit 1 s, counted from the readiness probe)", begun.elapsed());
+    assert!(matches!(
+        Client::connect(&common::options(&daemon.channel)),
+        Err(ClientError::NotRunning)
+    ));
+}
+
+#[test]
+fn a_daemon_with_a_client_or_a_resource_does_not_exit_idle() {
+    let (mut daemon, client) = TestDaemon::start_connected("busy", 1);
+
+    // A connected client keeps it alive, three idle periods long.
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(daemon.is_running(), "exited with a client connected");
+    assert_eq!(client.ping(1).unwrap(), 1);
+
+    // So does a resource with no client at all.
+    let toy = client.toy_create(0).unwrap();
+    drop(client);
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(daemon.is_running(), "exited with a live resource");
+
+    // Once both are gone it leaves by itself.
+    let client = daemon.client();
+    assert_eq!(client.toy_list().unwrap().len(), 1);
+    client.toy_destroy(toy).unwrap();
+    drop(client);
+    assert_eq!(daemon.wait_exit(Duration::from_secs(5)), Some(i32::from(consoled::exit_code::OK)));
+}
+
+// --- 13. Request/reply correlation -----------------------------------------------------------
+
+#[test]
+fn concurrent_requests_on_one_client_get_their_own_replies() {
+    const THREADS: u64 = 8;
+    const PINGS: u64 = 200;
+    let daemon = TestDaemon::start("corr");
+    let client = daemon.client();
+    let start = Arc::new(Barrier::new(THREADS as usize));
+
+    let threads: Vec<_> = (0..THREADS)
+        .map(|thread| {
+            let (client, start) = (client.clone(), Arc::clone(&start));
+            std::thread::spawn(move || {
+                start.wait();
+                for i in 0..PINGS {
+                    let nonce = (thread << 32) | i;
+                    assert_eq!(client.ping(nonce).unwrap(), nonce, "thread {thread}, ping {i}");
+                }
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread.join().expect("a ping thread failed");
+    }
+    assert_eq!(client_count(&client), 1, "all of it went over one connection");
+}
+
+// --- Measurement -----------------------------------------------------------------------------
+
+/// Not a pass/fail gate: prints the connect-plus-handshake latency against a running daemon
+/// for the WP report. Run with `--no-capture` to see it.
+#[test]
+fn report_connect_plus_handshake_latency() {
+    let daemon = TestDaemon::start("lat");
+    let options = common::options(&daemon.channel);
+    let mut samples: Vec<Duration> = (0..100)
+        .map(|_| {
+            let begun = Instant::now();
+            let client = Client::connect(&options).expect("connect");
+            let taken = begun.elapsed();
+            drop(client);
+            taken
+        })
+        .collect();
+    samples.sort();
+    println!(
+        "connect + handshake, 100 samples: median {:?}, p95 {:?}, max {:?}",
+        samples[49], samples[94], samples[99]
+    );
+}
