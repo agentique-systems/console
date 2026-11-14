@@ -24,6 +24,7 @@
 pub mod blocks;
 pub mod input;
 mod root;
+pub mod session;
 pub mod terminal;
 
 use std::cell::RefCell;
