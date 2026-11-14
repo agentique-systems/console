@@ -1,0 +1,422 @@
+//! The result and baseline file format (spec §2.4).
+//!
+//! One metric is one JSON file, `<metric>.json`. Stored baselines live in
+//! `benchmarks/baselines/<platform>/` ("each platform has its own stored baseline"); the
+//! results of an ordinary run go to a directory outside the repository.
+//!
+//! The JSON is pretty-printed with a fixed key order — struct fields in declaration order,
+//! `conditions` sorted by key — and ends with a newline, so a baseline update shows up in
+//! review as a small diff of the numbers that changed.
+
+use std::collections::BTreeMap;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::latency::Summary;
+use crate::machine::MachineInfo;
+
+/// Version of the result file format. Bumped on an incompatible change; a file with another
+/// version is rejected instead of being misread.
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// Environment variable that overrides [`default_results_dir`].
+pub const RESULTS_DIR_ENV: &str = "CONSOLE_BENCH_OUT";
+
+/// Which way a metric improves. Explicit in every result so that the comparer never has to
+/// guess from the unit (spec §2.4 has both kinds: latencies, and the M-06 throughput).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Direction {
+    /// Smaller values are better (latency, frame time, memory).
+    LowerIsBetter,
+    /// Larger values are better (throughput).
+    HigherIsBetter,
+}
+
+/// Which statistic of the [`Summary`] the regression gate compares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Statistic {
+    /// Smallest sample.
+    Min,
+    /// Median.
+    P50,
+    /// 95th percentile: the statistic the spec §2.4 latency targets are written in.
+    P95,
+    /// 99th percentile.
+    P99,
+    /// Largest sample.
+    Max,
+    /// Arithmetic mean.
+    Mean,
+}
+
+impl Statistic {
+    /// The value of this statistic in `summary`.
+    #[must_use]
+    pub fn of(self, summary: &Summary) -> f64 {
+        match self {
+            Statistic::Min => summary.min,
+            Statistic::P50 => summary.p50,
+            Statistic::P95 => summary.p95,
+            Statistic::P99 => summary.p99,
+            Statistic::Max => summary.max,
+            Statistic::Mean => summary.mean,
+        }
+    }
+}
+
+/// One measured metric with everything spec §2.4 requires next to the number: unit,
+/// conditions and dataset, hardware, OS, and build profile.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BenchResult {
+    /// File format version; see [`SCHEMA_VERSION`].
+    pub schema_version: u32,
+    /// Metric name, e.g. `M-03.codec.decode.24rows`. Also the file name, so it is limited to
+    /// ASCII letters, digits, `.`, `_`, and `-`, and must not start with `.`.
+    pub metric: String,
+    /// Unit of every value in `summary` and `repeats`, e.g. `ns/msg` or `MB/s`.
+    pub unit: String,
+    /// Which way the metric improves.
+    pub direction: Direction,
+    /// The statistic the regression gate compares.
+    pub gate: Statistic,
+    /// The run the gate compares. With repeats this is one of them, chosen by the harness
+    /// (the choice is stated in `conditions`).
+    pub summary: Summary,
+    /// Every repeat of the run in execution order, so a reader can judge run-to-run noise
+    /// against the regression threshold. Empty when the run was not repeated.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repeats: Vec<Summary>,
+    /// Measurement conditions and dataset: iteration counts, batch size, message size, what
+    /// is and is not included, whether the machine was shared.
+    pub conditions: BTreeMap<String, String>,
+    /// The machine and build that produced the numbers.
+    pub machine: MachineInfo,
+}
+
+/// The baseline directory name for the running OS: `windows`, `linux`, or `macos`
+/// (spec §2.4: per-platform baselines).
+#[must_use]
+pub fn platform_dir_name() -> &'static str {
+    std::env::consts::OS
+}
+
+/// `benchmarks/baselines/<platform>/` in the source tree this crate was built from.
+#[must_use]
+pub fn baseline_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("baselines").join(platform_dir_name())
+}
+
+/// Where the results of an ordinary run go: `$CONSOLE_BENCH_OUT` when set, otherwise
+/// `<system temp dir>/console-bench/<platform>/` — outside the repository, so a run never
+/// dirties the working tree.
+#[must_use]
+pub fn default_results_dir() -> PathBuf {
+    match std::env::var_os(RESULTS_DIR_ENV) {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+        _ => std::env::temp_dir().join("console-bench").join(platform_dir_name()),
+    }
+}
+
+/// Whether `metric` is usable as a file name on every platform and cannot leave the
+/// directory it is written to.
+fn is_valid_metric_name(metric: &str) -> bool {
+    !metric.is_empty()
+        && !metric.starts_with('.')
+        && metric.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// The file a metric is stored in inside `dir`.
+fn result_path(dir: &Path, metric: &str) -> io::Result<PathBuf> {
+    if !is_valid_metric_name(metric) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("metric name {metric:?} is not a valid file name"),
+        ));
+    }
+    Ok(dir.join(format!("{metric}.json")))
+}
+
+/// Renders `r` exactly as [`write_result`] stores it.
+pub fn to_json(r: &BenchResult) -> io::Result<String> {
+    let mut json = serde_json::to_string_pretty(r)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    json.push('\n');
+    Ok(json)
+}
+
+/// Writes `r` to `<dir>/<metric>.json`, creating `dir` if needed, and returns the path
+/// (spec §2.4). The output is deterministic: the same result always produces the same bytes.
+pub fn write_result(dir: &Path, r: &BenchResult) -> io::Result<PathBuf> {
+    let path = result_path(dir, &r.metric)?;
+    let json = to_json(r)?;
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(&path, json)?;
+    Ok(path)
+}
+
+/// Reads a result or baseline file written by [`write_result`].
+///
+/// Fails with [`io::ErrorKind::InvalidData`] when the file is not valid JSON of this format
+/// or has a different [`SCHEMA_VERSION`].
+pub fn read_result(path: &Path) -> io::Result<BenchResult> {
+    let text = std::fs::read_to_string(path)?;
+    let result: BenchResult =
+        serde_json::from_str(&text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if result.schema_version != SCHEMA_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "schema_version {} is not supported (expected {SCHEMA_VERSION})",
+                result.schema_version
+            ),
+        ));
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+
+    /// A machine record with fixed values, so tests do not depend on the host.
+    pub(crate) fn machine() -> MachineInfo {
+        MachineInfo {
+            os: "Test OS".into(),
+            os_build: "1.2.3".into(),
+            arch: "x86_64".into(),
+            cpu_model: "Test CPU".into(),
+            logical_cores: 12,
+            ram_bytes: 17_096_318_976,
+            rustc: "rustc 1.97.1".into(),
+            target: "x86_64-pc-windows-msvc".into(),
+            profile: "release".into(),
+            opt_level: "3".into(),
+            debug_assertions: false,
+            git_commit: "0123456789abcdef0123456789abcdef01234567".into(),
+            git_dirty: Some(false),
+            realtime_av: Some(true),
+            display_hz: None,
+            process_priority: Some("BelowNormal".into()),
+            cpu_load_percent: Some(7),
+        }
+    }
+
+    /// A lower-is-better latency result whose p95 (the gate) is `p95`.
+    pub(crate) fn latency_result(metric: &str, p95: f64) -> BenchResult {
+        BenchResult {
+            schema_version: SCHEMA_VERSION,
+            metric: metric.into(),
+            unit: "ns/msg".into(),
+            direction: Direction::LowerIsBetter,
+            gate: Statistic::P95,
+            summary: Summary {
+                count: 1000,
+                min: p95 * 0.5,
+                p50: p95 * 0.75,
+                p95,
+                p99: p95 * 1.5,
+                max: p95 * 4.0,
+                mean: p95 * 0.8,
+            },
+            repeats: Vec::new(),
+            conditions: BTreeMap::from([("iterations".to_owned(), "1000".to_owned())]),
+            machine: machine(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::{latency_result, machine};
+    use super::*;
+
+    fn sample() -> BenchResult {
+        let mut r = latency_result("M-03.codec.decode.24rows", 2300.0);
+        // An awkward mean: not exactly representable, many digits.
+        r.summary.mean = 2_187.123_456_789_012_3;
+        r.repeats = vec![r.summary, r.summary.scaled(1.0 / 3.0), r.summary.scaled(1.1)];
+        // Inserted out of order on purpose.
+        r.conditions = BTreeMap::new();
+        for (k, v) in [("rows", "24"), ("dataset", "delta-v1"), ("iterations", "100000")] {
+            r.conditions.insert(k.to_owned(), v.to_owned());
+        }
+        r
+    }
+
+    #[test]
+    fn write_then_read_round_trips_exactly() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = sample();
+        let path = write_result(dir.path(), &original).unwrap();
+        assert_eq!(path, dir.path().join("M-03.codec.decode.24rows.json"));
+        assert_eq!(read_result(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn a_result_without_repeats_round_trips_and_omits_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = latency_result("M-03.x", 10.0);
+        let path = write_result(dir.path(), &original).unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("\"repeats\""));
+        assert_eq!(read_result(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn write_creates_missing_directories_and_overwrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("a").join("windows");
+        let first = latency_result("M-03.x", 10.0);
+        let path = write_result(&nested, &first).unwrap();
+        let second = latency_result("M-03.x", 20.0);
+        assert_eq!(write_result(&nested, &second).unwrap(), path);
+        assert_eq!(read_result(&path).unwrap(), second);
+    }
+
+    #[test]
+    fn json_key_order_is_stable_and_diff_friendly() {
+        let json = to_json(&sample()).unwrap();
+
+        // Top-level keys in declaration order, machine keys in declaration order.
+        let expected_order = [
+            "\n  \"schema_version\":",
+            "\n  \"metric\":",
+            "\n  \"unit\":",
+            "\n  \"direction\":",
+            "\n  \"gate\":",
+            "\n  \"summary\":",
+            "\n    \"count\":",
+            "\n    \"min\":",
+            "\n    \"p50\":",
+            "\n    \"p95\":",
+            "\n    \"p99\":",
+            "\n    \"max\":",
+            "\n    \"mean\":",
+            "\n  \"repeats\":",
+            "\n  \"conditions\":",
+            // BTreeMap: sorted by key whatever the insertion order was.
+            "\n    \"dataset\":",
+            "\n    \"iterations\":",
+            "\n    \"rows\":",
+            "\n  \"machine\":",
+            "\n    \"os\":",
+            "\n    \"os_build\":",
+            "\n    \"arch\":",
+            "\n    \"cpu_model\":",
+            "\n    \"logical_cores\":",
+            "\n    \"ram_bytes\":",
+            "\n    \"rustc\":",
+            "\n    \"target\":",
+            "\n    \"profile\":",
+            "\n    \"opt_level\":",
+            "\n    \"debug_assertions\":",
+            "\n    \"git_commit\":",
+            "\n    \"git_dirty\":",
+            "\n    \"realtime_av\":",
+            "\n    \"display_hz\":",
+            "\n    \"process_priority\":",
+            "\n    \"cpu_load_percent\":",
+        ];
+        let mut cursor = 0;
+        for key in expected_order {
+            let found = json[cursor..]
+                .find(key)
+                .unwrap_or_else(|| panic!("key {key:?} missing or out of order in:\n{json}"));
+            cursor += found + key.len();
+        }
+
+        // One value per line, LF only, trailing newline: line-based diffs stay small.
+        assert!(json.ends_with("}\n"));
+        assert!(!json.contains('\r'));
+        assert!(json.contains("\n  \"metric\": \"M-03.codec.decode.24rows\",\n"));
+        assert!(json.contains("\n  \"direction\": \"lower_is_better\",\n"));
+        assert!(json.contains("\n  \"gate\": \"p95\",\n"));
+        assert!(json.contains("\n    \"display_hz\": null,\n"));
+    }
+
+    #[test]
+    fn serialization_is_deterministic_and_stable_across_a_round_trip() {
+        let original = sample();
+        let first = to_json(&original).unwrap();
+        assert_eq!(first, to_json(&original.clone()).unwrap());
+        // Reading a file and writing it back must not change a byte, or every baseline
+        // refresh would rewrite unrelated lines.
+        let reparsed: BenchResult = serde_json::from_str(&first).unwrap();
+        assert_eq!(to_json(&reparsed).unwrap(), first);
+    }
+
+    #[test]
+    fn metric_names_that_are_not_safe_file_names_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        for bad in ["", ".hidden", "..", "../escape", "a/b", "a\\b", "c:evil", "sp ace", "é"] {
+            let mut r = latency_result("ok", 1.0);
+            r.metric = bad.to_owned();
+            let err = write_result(dir.path(), &r).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "metric {bad:?}");
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        assert!(is_valid_metric_name("M-06.flood_ingest.1GB"));
+    }
+
+    #[test]
+    fn reading_rejects_garbage_missing_files_and_other_schema_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            read_result(&dir.path().join("absent.json")).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+
+        let garbage = dir.path().join("garbage.json");
+        std::fs::write(&garbage, "{ not json").unwrap();
+        assert_eq!(read_result(&garbage).unwrap_err().kind(), io::ErrorKind::InvalidData);
+
+        let mut future = latency_result("M-03.x", 1.0);
+        future.schema_version = SCHEMA_VERSION + 1;
+        let path = write_result(dir.path(), &future).unwrap();
+        let err = read_result(&path).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("schema_version"), "{err}");
+    }
+
+    #[test]
+    fn baseline_and_result_directories_are_per_platform() {
+        let platform = platform_dir_name();
+        assert!(["windows", "linux", "macos"].contains(&platform), "{platform}");
+        let baselines = baseline_dir();
+        assert!(baselines.ends_with(Path::new("baselines").join(platform)));
+        assert!(baselines.starts_with(env!("CARGO_MANIFEST_DIR")));
+        // The default results directory is outside the repository.
+        if std::env::var_os(RESULTS_DIR_ENV).is_none() {
+            let results = default_results_dir();
+            assert!(results.ends_with(Path::new("console-bench").join(platform)));
+            assert!(!results.starts_with(env!("CARGO_MANIFEST_DIR")));
+        }
+    }
+
+    #[test]
+    fn statistic_selects_the_matching_summary_field() {
+        let s = Summary { count: 6, min: 1.0, p50: 2.0, p95: 3.0, p99: 4.0, max: 5.0, mean: 2.5 };
+        let picked: Vec<f64> = [
+            Statistic::Min,
+            Statistic::P50,
+            Statistic::P95,
+            Statistic::P99,
+            Statistic::Max,
+            Statistic::Mean,
+        ]
+        .iter()
+        .map(|stat| stat.of(&s))
+        .collect();
+        assert_eq!(picked, [1.0, 2.0, 3.0, 4.0, 5.0, 2.5]);
+    }
+
+    #[test]
+    fn machine_fixture_serializes_every_field() {
+        // Guards the key-order test above against a field being added without a key check.
+        let value = serde_json::to_value(machine()).unwrap();
+        assert_eq!(value.as_object().unwrap().len(), 17);
+    }
+}
