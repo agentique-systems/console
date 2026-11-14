@@ -104,10 +104,11 @@ fn print_machine(m: &MachineInfo) {
         m.ram_bytes as f64 / (1u64 << 30) as f64
     );
     println!(
-        "         {}, profile {} (opt-level {}, debug assertions {}), commit {}{}",
+        "         {}, profile {} (opt-level {}, codegen-units {}, debug assertions {}), commit {}{}",
         m.rustc,
         m.profile,
         m.opt_level,
+        m.codegen_units,
         if m.debug_assertions { "on" } else { "off" },
         m.git_commit,
         match m.git_dirty {

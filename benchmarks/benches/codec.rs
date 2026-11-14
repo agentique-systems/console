@@ -5,8 +5,10 @@
 //! for encode, decode, and encode + decode through `FrameCodec`:
 //!
 //! * `toy` — `pb::ServerFrame` carrying a `ToyEvent`;
-//! * `1row`, `24rows`, `200rows` — the bench-local row-update delta;
-//! * `1mib` — one frame of batched deltas with a payload of at least 1 MiB.
+//! * `input` — `pb::ClientFrame` carrying a one-byte `SessionInputRequest` (a keypress);
+//! * `1row`, `24rows`, `200rows` — `pb::ServerFrame` carrying a `DocumentDelta` with one
+//!   `RowsDelta` (contract C-1.0, `session.proto`);
+//! * `1mib` — one `DocumentDelta` frame of 24-row `RowsDelta` ops, payload at least 1 MiB.
 //!
 //! The timed operations are the ones in `console_benchmarks::codec`, shared with the
 //! percentile benchmark (`--bench codec_p95`). Pipe I/O is not measured.
@@ -15,7 +17,7 @@
 //! pwsh scripts/cargo-slot.ps1 bench -p console-benchmarks --bench codec
 //! ```
 //!
-//! Time box: 14 benchmarks of 1 s warm-up + 3 s measurement, about 70 s in total.
+//! Time box: 17 benchmarks of 1 s warm-up + 3 s measurement, about 85 s in total.
 
 use std::time::Duration;
 
@@ -23,7 +25,7 @@ use bytes::BytesMut;
 use console_benchmarks::codec::{
     MIB, time_decodes, time_encodes, time_roundtrips, toy_event_frame, verified_wire,
 };
-use console_benchmarks::delta::{DATASET_SEED, batch_frame, delta_frame};
+use console_benchmarks::delta::{DATASET_SEED, batch_frame, delta_frame, input_frame};
 use console_protocol::FrameCodec;
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use prost::Message;
@@ -58,6 +60,7 @@ where
 
 fn codec(c: &mut Criterion) {
     bench_message(c, "toy", &toy_event_frame(), true);
+    bench_message(c, "input", &input_frame(), true);
     for (name, rows) in [("1row", 1), ("24rows", 24), ("200rows", 200)] {
         bench_message(c, name, &delta_frame(rows, DATASET_SEED), true);
     }

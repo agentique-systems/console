@@ -202,6 +202,7 @@ pub(crate) mod testing {
             display_hz: None,
             process_priority: Some("BelowNormal".into()),
             cpu_load_percent: Some(7),
+            codegen_units: "23".into(),
         }
     }
 
@@ -319,6 +320,7 @@ mod tests {
             "\n    \"display_hz\":",
             "\n    \"process_priority\":",
             "\n    \"cpu_load_percent\":",
+            "\n    \"codegen_units\":",
         ];
         let mut cursor = 0;
         for key in expected_order {
@@ -417,6 +419,6 @@ mod tests {
     fn machine_fixture_serializes_every_field() {
         // Guards the key-order test above against a field being added without a key check.
         let value = serde_json::to_value(machine()).unwrap();
-        assert_eq!(value.as_object().unwrap().len(), 17);
+        assert_eq!(value.as_object().unwrap().len(), 18);
     }
 }

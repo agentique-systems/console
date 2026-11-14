@@ -77,6 +77,12 @@ pub struct MachineInfo {
     /// (Windows: `Win32_Processor.LoadPercentage`; Linux: 1-minute load average divided by
     /// the logical core count). `null` when unknown.
     pub cpu_load_percent: Option<u32>,
+    /// `codegen-units` the workspace crates were compiled with: the per-checkout value set
+    /// by `scripts/cargo-slot.ps1`, or `profile default` when cargo ran without the wrapper.
+    /// Third-party crates are pinned to 16 in the root manifest. It can change optimised
+    /// code slightly, so two results built with different values are not strictly
+    /// like for like.
+    pub codegen_units: String,
 }
 
 /// Facts that only the OS can provide. Everything defaults to "not determined".
@@ -121,6 +127,7 @@ impl MachineInfo {
             display_hz: facts.display_hz,
             process_priority: facts.process_priority,
             cpu_load_percent: facts.cpu_load_percent,
+            codegen_units: env!("CONSOLE_BENCH_CODEGEN_UNITS").to_owned(),
         }
     }
 }
@@ -409,6 +416,7 @@ mod tests {
             ("profile", &info.profile),
             ("opt_level", &info.opt_level),
             ("git_commit", &info.git_commit),
+            ("codegen_units", &info.codegen_units),
         ] {
             assert!(!value.trim().is_empty(), "{name} is empty");
             assert_ne!(value, UNKNOWN, "{name} could not be determined");

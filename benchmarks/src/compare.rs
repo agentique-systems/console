@@ -156,6 +156,7 @@ fn collect_warnings(baseline: &BenchResult, current: &BenchResult) -> Vec<String
         ("os_build", &b.os_build, &c.os_build),
         ("arch", &b.arch, &c.arch),
         ("rustc", &b.rustc, &c.rustc),
+        ("codegen_units", &b.codegen_units, &c.codegen_units),
     ] {
         if base != cur {
             warnings.push(format!("{what} differs: baseline {base:?}, current {cur:?}"));
@@ -691,15 +692,23 @@ mod tests {
         current.machine.cpu_model = "Other CPU".into();
         current.machine.logical_cores = 4;
         current.machine.realtime_av = Some(false);
+        current.machine.codegen_units = "99".into();
         current.conditions.insert("iterations".into(), "5".into());
         current.conditions.insert("extra".into(), "yes".into());
         let v = compare(&base, &current, 0.10);
         assert!(v.is_pass(), "{v:?}");
         let warnings = comparison(&v).warnings.join("\n");
-        for needle in ["cpu_model", "logical_cores", "realtime_av", "\"iterations\"", "\"extra\""] {
+        for needle in [
+            "cpu_model",
+            "logical_cores",
+            "realtime_av",
+            "codegen_units",
+            "\"iterations\"",
+            "\"extra\"",
+        ] {
             assert!(warnings.contains(needle), "missing {needle} in:\n{warnings}");
         }
-        assert_eq!(comparison(&v).warnings.len(), 5, "{warnings}");
+        assert_eq!(comparison(&v).warnings.len(), 6, "{warnings}");
     }
 
     proptest! {

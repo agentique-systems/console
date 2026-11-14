@@ -29,6 +29,7 @@ fn machine() -> MachineInfo {
         display_hz: Some(60),
         process_priority: None,
         cpu_load_percent: None,
+        codegen_units: "16".into(),
     }
 }
 

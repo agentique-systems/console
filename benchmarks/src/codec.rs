@@ -546,8 +546,9 @@ fn median_by(summaries: &[Summary], gate: Statistic) -> Summary {
 /// Dataset description for a delta of `rows` rows.
 fn delta_dataset(rows: usize) -> String {
     format!(
-        "{DATASET} seed {DATASET_SEED:#x}: block id 16 B, revision, {rows} row(s) of \
-         {}-{} B UTF-8 text with 0-{} style runs",
+        "{DATASET} seed {DATASET_SEED:#x}: console.v1.ServerFrame {{ document_delta {{ one \
+         RowsDelta op: block id 16 B, revision, cursor, {rows} row(s) of {}-{} B UTF-8 text \
+         with 0-{} style runs }} }}",
         delta::MIN_TEXT_BYTES,
         delta::MAX_TEXT_BYTES,
         delta::MAX_STYLE_RUNS
@@ -557,7 +558,8 @@ fn delta_dataset(rows: usize) -> String {
 /// Runs every codec measurement and returns one [`BenchResult`] per metric:
 ///
 /// * `M-03.codec.roundtrip.24rows` — the headline; gate p95 of single-message samples;
-/// * `M-03.codec.{encode,decode}.{toy,1row,24rows,200rows,1mib}` — gate p50 of batch means;
+/// * `M-03.codec.{encode,decode}.{toy,input,1row,24rows,200rows,1mib}` — gate p50 of batch
+///   means (`input` is the keypress request the daemon decodes at the start of the M-03 path);
 /// * `M-03.codec.decode.1mib.throughput` — MB/s, higher is better.
 ///
 /// `machine` is attached to every result (spec §2.4).
@@ -579,14 +581,20 @@ pub fn run_suite(
         &toy_event_frame(),
         &mut results,
     )?;
+    run.encode_and_decode(
+        "input",
+        "console.v1.ClientFrame { session_input: 16 B session id, 1 B data }",
+        &delta::input_frame(),
+        &mut results,
+    )?;
     for (name, rows) in [("1row", 1), ("24rows", 24), ("200rows", 200)] {
         let msg = delta::delta_frame(rows, DATASET_SEED);
         run.encode_and_decode(name, &delta_dataset(rows), &msg, &mut results)?;
     }
     let batch = delta::batch_frame(MIB, DATASET_SEED);
     let dataset = format!(
-        "{DATASET} seed {DATASET_SEED:#x}: one frame holding the smallest batch of distinct \
-         {}-row deltas with a payload of at least 1 MiB",
+        "{DATASET} seed {DATASET_SEED:#x}: console.v1.ServerFrame {{ document_delta }} holding \
+         the smallest number of distinct {}-row RowsDelta ops with a payload of at least 1 MiB",
         delta::BATCH_DELTA_ROWS
     );
     run.encode_and_decode("1mib", &dataset, &batch, &mut results)?;
@@ -665,16 +673,17 @@ mod tests {
         let mut buf = BytesMut::new();
 
         let truncated = &wire[..wire.len() - 1];
-        let err = time_decodes::<delta::DeltaFrame>(&codec, truncated, &mut buf, 1).unwrap_err();
+        let err = time_decodes::<pb::ServerFrame>(&codec, truncated, &mut buf, 1).unwrap_err();
         assert!(matches!(err, CodecBenchError::Incomplete), "{err}");
 
-        // Keep the header, cut the payload short by declaring the string longer than it is.
+        // Drop the last payload byte and declare the shorter length in the header: the frame
+        // is complete, but the nested message lengths now reach past its end.
         let mut corrupt = wire.clone();
         let last = corrupt.len() - 1;
         corrupt.truncate(last);
         let declared = (corrupt.len() - 4) as u32;
         corrupt[..4].copy_from_slice(&declared.to_be_bytes());
-        let err = time_decodes::<delta::DeltaFrame>(&codec, &corrupt, &mut buf, 1).unwrap_err();
+        let err = time_decodes::<pb::ServerFrame>(&codec, &corrupt, &mut buf, 1).unwrap_err();
         assert!(matches!(err, CodecBenchError::Frame(FrameError::Decode(_))), "{err}");
     }
 
@@ -729,6 +738,8 @@ mod tests {
                 "M-03.codec.roundtrip.24rows",
                 "M-03.codec.encode.toy",
                 "M-03.codec.decode.toy",
+                "M-03.codec.encode.input",
+                "M-03.codec.decode.input",
                 "M-03.codec.encode.1row",
                 "M-03.codec.decode.1row",
                 "M-03.codec.encode.24rows",

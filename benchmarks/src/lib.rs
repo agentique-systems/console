@@ -7,7 +7,7 @@
 //! * [`result`] — [`BenchResult`] and the JSON result/baseline file format.
 //! * [`mod@compare`] — the 10 % regression gate of spec §2.4 ([`compare()`], [`compare_dirs`]),
 //!   run in CI by the `bench-compare` binary (spec §14.1 "Performance gates").
-//! * [`delta`] — bench-local model of the document-delta stream messages.
+//! * [`delta`] — deterministic `DocumentDelta` / `RowsDelta` frames (contract C-1.0) to measure.
 //! * [`codec`] — codec cost against the M-03 budget (spec §6.5, §20 question 5).
 //! * [`cli`] — argument parsing for `bench-compare` and the result-writing bench targets.
 //!
@@ -18,9 +18,9 @@
 //! # Running
 //!
 //! ```text
-//! # criterion: time per message and MB/s (about 70 s)
+//! # criterion: time per message and MB/s (about 85 s)
 //! pwsh scripts/cargo-slot.ps1 bench -p console-benchmarks --bench codec
-//! # percentiles against the M-03 budget; writes <dir>/<metric>.json (about 35 s)
+//! # percentiles against the M-03 budget; writes <dir>/<metric>.json (about 40 s)
 //! pwsh scripts/cargo-slot.ps1 bench -p console-benchmarks --bench codec_p95 -- --out <dir>
 //! # the gate: exit code 1 when a metric is more than 10 % worse than its baseline
 //! pwsh scripts/cargo-slot.ps1 run -p console-benchmarks --bin bench-compare -- --current <dir>
