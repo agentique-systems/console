@@ -38,6 +38,8 @@ enum Extra {
     Error { kind: &'static str, text: &'static str },
     /// A generic-output header, instead of the command header.
     GenericOutput,
+    /// Only the collapsed-rows notice, for this many hidden rows.
+    Notice(u64),
 }
 
 /// A view that shows one block's chrome at the top of the window, as the block list will.
@@ -98,6 +100,9 @@ impl Render for ChromeView {
                 column.child(error_block(block, kind, text, &self.theme))
             }
             Extra::GenericOutput => column.child(generic_output_header(&self.theme)),
+            Extra::Notice(hidden_rows) => {
+                column.child(collapsed_notice(block, hidden_rows, &self.theme, on_action))
+            }
             Extra::None if !self.show_header => column,
             Extra::None => {
                 let preview = self
@@ -583,6 +588,31 @@ fn a_collapsed_block_that_fits_in_its_previews_has_no_notice(cx: &mut TestAppCon
 
     change(window, &mut cx, |view| view.model.total_rows += 1);
     painted(&mut cx, collapsed_notice_id(block));
+}
+
+#[gpui::test]
+fn a_notice_for_no_hidden_row_is_empty(cx: &mut TestAppContext) {
+    let model = finished();
+    let block = model.block;
+    let mut view = ChromeView::new(model);
+    view.extra = Extra::Notice(0);
+    let (window, mut cx) = open(cx, view);
+
+    // Nothing is hidden: nothing is painted, and there is no tab stop.
+    assert_eq!(bounds_of(&mut cx, collapsed_notice_id(block)), None);
+    focus_next(&mut cx);
+    assert!(cx.update(|window, cx| window.focused(cx)).is_none());
+
+    // One hidden row: the notice is there, takes the focus, and emits when activated.
+    change(window, &mut cx, |view| view.extra = Extra::Notice(1));
+    let viewport = cx.update(|window, _| window.viewport_size());
+    let notice = painted(&mut cx, collapsed_notice_id(block));
+    assert_eq!(notice.size.width, viewport.width);
+    focus_next(&mut cx);
+    press(&mut cx, "enter");
+    assert_eq!(actions(window, &cx), [BlockAction::ToggleCollapse]);
+    let emitted_for = window.read_with(&cx, |view, _| view.actions.borrow()[0].0).unwrap();
+    assert_eq!(emitted_for, block);
 }
 
 // --- required test 6: error block, and the generic-output header -------------------------------

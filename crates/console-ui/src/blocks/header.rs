@@ -52,7 +52,9 @@ pub(crate) type ActionHandler = Rc<dyn Fn(BlockId, BlockAction, &mut Window, &mu
 ///   still.
 ///
 /// The element ids are derived from the block id ([`header_id`], [`action_id`]), so several
-/// headers can be siblings.
+/// headers can be siblings. Font family and base font size are inherited from the container:
+/// the block list sets the terminal font there, which has ligatures off, so that `!=` in a
+/// command is not drawn as one glyph.
 pub fn command_header(
     model: &CommandHeaderModel,
     theme: &BlockTheme,
