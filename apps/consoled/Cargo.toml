@@ -15,8 +15,7 @@ console-domain.workspace = true
 console-platform.workspace = true
 console-protocol.workspace = true
 thiserror.workspace = true
-# `signal`: the portable Ctrl-C notification used in `--foreground` mode (see `control.rs`).
-tokio = { workspace = true, features = ["rt", "time", "sync", "macros", "io-util", "signal"] }
+tokio = { workspace = true, features = ["rt", "time", "sync", "macros", "io-util"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 

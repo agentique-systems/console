@@ -1170,6 +1170,7 @@ name = "console-render"
 version = "0.1.0"
 dependencies = [
  "console-domain",
+ "console-protocol",
  "criterion 0.7.0",
  "proptest",
  "thiserror 2.0.21",
@@ -1219,10 +1220,12 @@ name = "console-ui"
 version = "0.1.0"
 dependencies = [
  "console-domain",
+ "console-input",
  "console-protocol",
  "console-render",
  "gpui",
  "gpui_platform",
+ "proptest",
  "thiserror 2.0.21",
  "tracing",
  "unicode-segmentation",
@@ -6322,7 +6325,6 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
- "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",

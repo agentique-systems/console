@@ -75,6 +75,8 @@ pub struct Limits {
     /// Replies are held back earlier instead; see [`Limits::reply_pause_mark`].
     pub outbound_queue_frames: usize,
     /// Connections served at the same time; further ones are refused with `QUOTA_EXCEEDED`.
+    /// On Windows this does not bound the pipe handles of disconnected clients that never
+    /// read and never close; see the crate documentation ("Known limit").
     pub max_connections: usize,
     /// Events each toy resource retains for replay.
     pub toy_log_capacity: usize,
@@ -299,6 +301,12 @@ impl Hub {
     /// Connections that completed the handshake and are still served.
     pub fn client_count(&self) -> usize {
         self.clients.len()
+    }
+
+    /// Connections that were accepted and are not closed yet, with or without a handshake.
+    /// This is what [`Limits::max_connections`] bounds.
+    pub fn connection_count(&self) -> usize {
+        self.connections.len()
     }
 
     /// Live resources (toy resources, until sessions exist).
