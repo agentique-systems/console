@@ -62,11 +62,24 @@ workspace = true
 [dependencies.console-render]
 workspace = true
 
+# --- WP M0-10: daemon connection (`src/daemon`) --------------------------------------------------
+# The client side of the IPC: connect or start the daemon, handshake, requests, event stream
+# (spec §6.5, §6.7). It is the only way this crate reaches the daemon.
+[dependencies.console-client]
+workspace = true
+
+# Wakes the connection worker from the client's reader thread, and the view from the worker,
+# without polling (spec §2.4 M-07). Not a new package in the build: GPUI depends on the same
+# version.
+[dependencies.async-channel]
+workspace = true
+
 # --- WP M1-14: terminal input (`src/input`) -----------------------------------------------------
 # The key, paste, mouse, and focus encoders (spec §7.4). Pure: no I/O and no GPUI.
 [dependencies.console-input]
 workspace = true
 
-# Property tests of the input state machine (`tests/input_state.rs`).
+# Property tests of the input state machine (`tests/input_state.rs`) and of the toy resource's
+# reducer against a model of the daemon's event log (WP M0-10, `src/daemon/toy.rs`).
 [dev-dependencies.proptest]
 workspace = true
