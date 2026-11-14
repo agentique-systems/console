@@ -9,6 +9,8 @@ mod frames;
 mod props;
 mod sequence;
 
+use std::time::Duration;
+
 use console_domain::{BlockId, BlockKind, DocumentId};
 use console_protocol::pb;
 use pb::document_op::Op as Wire;
@@ -25,6 +27,13 @@ pub(super) const COLS: u32 = 80;
 pub(super) const NARROW: u32 = 60;
 /// What the test UI adds to a block's rows when it lays the block out.
 pub(super) const CHROME: u64 = 7;
+/// The time of every frame in tests that do not care about time.
+pub(super) const T0: Duration = Duration::ZERO;
+
+/// `n` milliseconds on the tests' clock.
+pub(super) fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
 
 /// The document under test.
 pub(super) fn doc() -> DocumentId {
@@ -44,6 +53,7 @@ pub(super) fn limits() -> ViewLimits {
         collapse_head_rows: 5,
         collapse_tail_rows: 5,
         max_blocks: 10_000,
+        block_string_bytes: 1024 * 1024,
     }
 }
 
@@ -98,6 +108,11 @@ pub(super) fn row(text: &str) -> pb::Row {
         }],
         soft_wrapped: false,
     }
+}
+
+/// A wire row as the view holds it.
+pub(super) fn data(row: &pb::Row) -> RowData {
+    wire::row(row).expect("a row within the size limit")
 }
 
 /// Rows `range` of block `n` in their canonical test content.
@@ -241,7 +256,7 @@ pub(super) fn windows(requests: &[Request]) -> Vec<pb::ViewportWindow> {
 
 /// The subscribe request of the next frame, which must ask for nothing else.
 pub(super) fn subscribe_of(view: &mut DocumentView) -> pb::DocumentSubscribeRequest {
-    match view.frame(0).requests.as_slice() {
+    match view.frame(T0, 0).requests.as_slice() {
         [Request::Subscribe(request)] => request.clone(),
         other => panic!("expected one subscribe request, got {other:?}"),
     }
@@ -275,23 +290,40 @@ pub(super) fn answer(
 pub(super) fn load_all(view: &mut DocumentView, blocks: &[(u64, u64)]) -> usize {
     let mut answered = 0;
     for _ in 0..64 {
-        let requests = fetches(&view.frame(0).requests);
+        let requests = fetches(&view.frame(T0, 0).requests);
         if requests.is_empty() {
             return answered;
         }
         for request in requests {
             let id = BlockId::from_bytes(&request.block_id).unwrap();
             let &(n, count) = blocks.iter().find(|(n, _)| bid(*n) == id).expect("a known block");
-            view.apply_rows(&request, &answer(n, 1, count, &request)).unwrap();
+            view.apply_rows(T0, &request, &answer(n, 1, count, &request)).unwrap();
             answered += 1;
         }
     }
     panic!("the view never stopped asking for rows");
 }
 
-/// Runs `frames` frames without any input and returns the requests they made.
+/// Runs `frames` frames without any input, and without time passing, and returns the
+/// requests they made.
 pub(super) fn idle(view: &mut DocumentView, frames: u64) -> Vec<Request> {
-    (0..frames).flat_map(|_| view.frame(0).requests).collect()
+    (0..frames).flat_map(|_| view.frame(T0, 0).requests).collect()
+}
+
+/// Runs a frame every 16 ms from `from` to just before `until`, without any input, and
+/// returns the requests they made.
+pub(super) fn frames_between(
+    view: &mut DocumentView,
+    from: Duration,
+    until: Duration,
+) -> Vec<Request> {
+    let mut requests = Vec::new();
+    let mut now = from;
+    while now < until {
+        requests.extend(view.frame(now, 0).requests);
+        now += ms(16);
+    }
+    requests
 }
 
 // ---- the test UI's layout -----------------------------------------------------------------
@@ -319,7 +351,8 @@ pub(super) fn measure(view: &mut DocumentView, shown: &[BlockId]) {
 
 /// Runs a frame and lays out what it shows.
 pub(super) fn measure_visible(view: &mut DocumentView) {
-    let shown: Vec<BlockId> = view.frame(0).visible.iter().map(|shown| shown.block.id).collect();
+    let shown: Vec<BlockId> =
+        view.frame(T0, 0).visible.iter().map(|shown| shown.block.id).collect();
     measure(view, &shown);
 }
 
@@ -478,6 +511,7 @@ impl Daemon {
         let base_revision = block.info.revision;
         block.info.revision += 1;
         block.info.row_count = new as u64;
+        let id = block.info.block_id.clone();
         block.info.cursor = cursor.then_some(pb::Cursor {
             col: (new % 7) as u32,
             row: new as u64,
@@ -494,6 +528,13 @@ impl Daemon {
             base_revision,
         }));
         let announcement = changed(block.info.clone());
+        if cursor {
+            // The cursor is in one place: the block that gains it takes it from the others.
+            // The view works that out by itself (the newest claim wins).
+            for other in self.blocks.iter_mut().filter(|other| other.info.block_id != id) {
+                other.info.cursor = None;
+            }
+        }
         match announce {
             1 => self.pending.extend([announcement, rows]),
             2 => self.pending.extend([rows, announcement]),
@@ -556,7 +597,7 @@ impl Daemon {
             }),
         };
         for (slot, row) in alt.grid.iter_mut().skip(first as usize).zip(&written) {
-            *slot = wire::row(row);
+            *slot = data(row);
         }
         let cursor = pb::Cursor { col: first, row: u64::from(first), shape: 0, visible: true };
         alt.cursor = Some(wire::cursor(&cursor));
@@ -695,7 +736,7 @@ pub(super) fn assert_matches(view: &DocumentView, daemon: &Daemon, exact_counts:
         let count = rows.len() as u64;
         for (number, row) in rows.iter().enumerate() {
             if let Some(loaded) = view.row(*id, number as u64) {
-                assert_eq!(loaded, &wire::row(row), "row {number} of {id}");
+                assert_eq!(loaded, &data(row), "row {number} of {id}");
             }
         }
         for beyond in count..count + 20 {

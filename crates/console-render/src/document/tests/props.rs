@@ -115,6 +115,8 @@ struct Session {
     snapshots: u32,
     /// Row responses the view stored.
     stored_fetches: u32,
+    /// The UI's clock. A frame takes 16 ms.
+    now: Duration,
     /// Row responses on their way: produced by the daemon, not yet applied.
     late: Vec<(pb::BlockRowsRequest, Option<pb::BlockRowsResponse>)>,
     /// The width changed at some point: row counts of closed blocks may be the old width's.
@@ -170,9 +172,10 @@ impl Session {
         fetch: &pb::BlockRowsRequest,
         response: Option<pb::BlockRowsResponse>,
     ) {
-        let Some(response) = response else { return self.view.fetch_failed(fetch) };
+        let now = self.now;
+        let Some(response) = response else { return self.view.fetch_failed(now, fetch) };
         let discarded = self.view.stats().discarded_fetches;
-        self.view.apply_rows(fetch, &response).expect("a correct daemon's rows are accepted");
+        self.view.apply_rows(now, fetch, &response).expect("a correct daemon's rows are accepted");
         if self.view.stats().discarded_fetches == discarded && !response.rows.is_empty() {
             self.stored_fetches += 1;
         }
@@ -181,7 +184,8 @@ impl Session {
     /// Runs one frame and plays the daemon for its requests. Returns the number of requests.
     fn frame(&mut self, scroll: i64, hold: bool) -> usize {
         self.view.scroll_by(scroll);
-        let plan = self.view.frame(ROW);
+        self.now += ms(16);
+        let plan = self.view.frame(self.now, ROW);
         self.shown = plan.visible.iter().map(|shown| shown.block.id).collect();
         self.complete = plan.visible.iter().all(|shown| {
             let wanted =
@@ -206,6 +210,9 @@ impl Session {
                 }
             }
         }
+        // A wake-up that is due is honoured by the frame that follows it: the view never
+        // asks to be woken at once again.
+        assert!(self.view.next_wakeup().is_none_or(|due| due > self.now));
         requests.len()
     }
 
@@ -299,6 +306,7 @@ fn converge(
         per_page,
         snapshots: 0,
         stored_fetches: 0,
+        now: T0,
         late: Vec::new(),
         resized: false,
         shown: Vec::new(),
@@ -339,19 +347,26 @@ fn converge(
 
     // In step with the daemon, every row on screen gets loaded, however small the cache: at
     // once, or after the wait that follows a response that brought nothing (a response held
-    // back from before a width change can settle a newer request for the same rows). Then
-    // the view comes to rest: it asks for nothing more.
+    // back from before a width change can settle a newer request for the same rows). The UI
+    // draws no frame while it has nothing to do: it sleeps until the wake-up the view names.
     let mut settled = false;
-    for _ in 0..4 * FETCH_RETRY_BASE_FRAMES {
+    for _ in 0..64 {
         if session.frame(0, false) == 0 && session.complete {
             settled = true;
             break;
         }
+        if let Some(due) = session.view.next_wakeup() {
+            session.now = session.now.max(due);
+        }
     }
     prop_assert!(settled, "the rows on screen were never all loaded");
+    // Then the view comes to rest: no wake-up, and no request however long it is left alone.
     // (The same frame as before: another overdraw would be new input.)
-    let mut frames = 0..3 * FETCH_RETRY_BASE_FRAMES;
-    prop_assert!(frames.all(|_| session.view.frame(ROW).requests.is_empty()));
+    prop_assert_eq!(session.view.next_wakeup(), None);
+    for _ in 0..100 {
+        session.now += ms(1_000);
+        prop_assert!(session.view.frame(session.now, ROW).requests.is_empty());
+    }
     assert_matches(&session.view, &session.daemon, true);
 
     let stats = session.view.stats();
@@ -468,7 +483,7 @@ fn hostile_text(long: usize) -> BoxedStrategy<String> {
 fn hostile_row() -> BoxedStrategy<pb::Row> {
     let strategy = {
         (
-            hostile_text(MAX_ALT_SCREEN_ROW_BYTES),
+            hostile_text(MAX_ROW_BYTES),
             proptest::collection::vec((any::<u32>(), any::<u32>(), any::<u32>()), 0..3),
             any::<bool>(),
         )
@@ -669,14 +684,18 @@ enum Hostile {
     Failed {
         pick: usize,
     },
-    /// A frame; `answer` plays a daemon that answers the frame's subscribe request, with
-    /// `blocks` when a snapshot is asked for. `measure` reports laid-out heights.
+    /// A frame, `wait` milliseconds after the last one, or at the view's wake-up when `wake`
+    /// is set and there is one. `answer` plays a daemon that answers the frame's subscribe
+    /// request, with `blocks` when a snapshot is asked for. `measure` reports laid-out
+    /// heights.
     Frame {
         overdraw: u64,
         scroll: i64,
         answer: bool,
         measure: bool,
         blocks: Vec<pb::BlockInfo>,
+        wait: u64,
+        wake: bool,
     },
     Layout {
         cols: u32,
@@ -718,9 +737,10 @@ fn hostile() -> BoxedStrategy<Hostile> {
                     Hostile::Rows { pick, made_up, repair, revision, first_row, row_count, rows }
                 }),
             1 => (0usize..8).prop_map(|pick| Hostile::Failed { pick }),
-            8 => (0u64..200, -400i64..400, likely(), any::<bool>(), infos())
-                .prop_map(|(overdraw, scroll, answer, measure, blocks)| {
-                    Hostile::Frame { overdraw, scroll, answer, measure, blocks }
+            8 => (0u64..200, -400i64..400, likely(), any::<bool>(), infos(),
+                  prop_oneof![4 => 0u64..40, 1 => 0u64..40_000], any::<bool>())
+                .prop_map(|(overdraw, scroll, answer, measure, blocks, wait, wake)| {
+                    Hostile::Frame { overdraw, scroll, answer, measure, blocks, wait, wake }
                 }),
             1 => (0u32..200, 0u64..30).prop_map(|(cols, row_height)| Hostile::Layout { cols, row_height }),
             1 => (0u64..500).prop_map(Hostile::Height),
@@ -768,7 +788,7 @@ fn repair_alt_screen(alt: &mut pb::AltScreenDelta) {
     alt.rows %= 12;
     alt.first_row = alt.first_row.min(alt.rows);
     alt.changed_rows.truncate((alt.rows - alt.first_row) as usize);
-    alt.changed_rows.retain(|row| row.text.len() + row.runs.len() * 32 <= MAX_ALT_SCREEN_ROW_BYTES);
+    alt.changed_rows.retain(|row| wire::row_bytes(row) <= MAX_ROW_BYTES);
 }
 
 /// Makes every op of a delta well-formed for `view` as it will be when the op is reached.
@@ -808,6 +828,7 @@ fn repair_ops(view: &DocumentView, ops: &mut [pb::DocumentOp]) {
             }
             Wire::Rows(rows) => {
                 let id = repaired_id(&mut rows.block_id);
+                rows.rows.retain(|row| wire::row_bytes(row) <= MAX_ROW_BYTES);
                 if rows.first_row.checked_add(rows.rows.len() as u64).is_none() {
                     rows.first_row = 0;
                 }
@@ -854,6 +875,14 @@ fn check_bounds(view: &DocumentView, budget: usize) -> Result<(), TestCaseError>
     let memory = view.memory();
     prop_assert!(memory.blocks <= limits.max_blocks);
     prop_assert!(memory.block_metadata_bytes <= memory.blocks * block_bytes_bound());
+    // The strings budget holds; past it a block keeps its kind id and the fixed part of its
+    // command metadata.
+    let kept = MAX_KIND_ID_BYTES + size_of::<console_domain::CommandMeta>();
+    prop_assert!(
+        memory.block_string_bytes <= limits.block_string_bytes + memory.blocks * kept,
+        "{} bytes of block strings",
+        memory.block_string_bytes
+    );
     // The cache is within its budget, or holds nothing but the rows on screen.
     prop_assert!(
         memory.row_cache_bytes <= budget || memory.row_cache_bytes == memory.row_cache_pinned_bytes,
@@ -876,15 +905,17 @@ fn check_bounds(view: &DocumentView, budget: usize) -> Result<(), TestCaseError>
 /// Plays `messages` against a view with a small row cache and a small block limit, checking
 /// after every one that the view is consistent and within its bounds.
 fn play(messages: Vec<Hostile>) -> Result<Reached, TestCaseError> {
-    let budget = 1_200;
+    let budget = 600;
     let limits = ViewLimits {
         row_cache_bytes: budget,
         fetch_chunk_rows: 4,
         collapse_limit_rows: 20,
         max_blocks: 5,
+        block_string_bytes: 100_000,
         ..limits()
     };
     let mut view = view_with(limits);
+    let mut now = T0;
     let mut cols = COLS;
     let mut asked: Vec<pb::BlockRowsRequest> = Vec::new();
     let mut reached = Reached::default();
@@ -939,8 +970,14 @@ fn play(messages: Vec<Hostile>) -> Result<Reached, TestCaseError> {
                 match view.apply_subscribe(&response) {
                     Err(_) => {
                         prop_assert_eq!((view.last_seq(), order(&view)), before);
-                        prop_assert!(!view.is_live() || was_failed);
+                        prop_assert!(!view.is_live() && !was_failed);
                         prop_assert!(!(repair && snapshot), "a well-formed snapshot was refused");
+                    }
+                    // A view that gave up takes nothing until it is reset.
+                    Ok(()) if was_failed => {
+                        prop_assert_eq!((view.last_seq(), order(&view)), before);
+                        let still_failed = matches!(view.sync_state(), SyncState::Failed { .. });
+                        prop_assert!(still_failed);
                     }
                     Ok(()) if response.snapshot && !response.more => {
                         reached.snapshots += 1;
@@ -971,7 +1008,8 @@ fn play(messages: Vec<Hostile>) -> Result<Reached, TestCaseError> {
                     rows: Vec::new(),
                 };
                 if repair {
-                    // What a daemon would send, except for the row count and the row sizes.
+                    // What a daemon would send, except for the row count.
+                    rows.retain(|row| wire::row_bytes(row) <= MAX_ROW_BYTES);
                     rows.truncate(request.max_rows as usize);
                     response.first_row = request.first_row;
                     response.revision = block.map_or(1, |b| b.revision);
@@ -984,7 +1022,7 @@ fn play(messages: Vec<Hostile>) -> Result<Reached, TestCaseError> {
                 response.rows = rows;
                 let discarded = view.stats().discarded_fetches;
                 let fruitless = view.stats().fruitless_fetches;
-                let result = view.apply_rows(&request, &response);
+                let result = view.apply_rows(now, &request, &response);
                 let stats = view.stats();
                 if result.is_ok()
                     && stats.discarded_fetches == discarded
@@ -1003,12 +1041,16 @@ fn play(messages: Vec<Hostile>) -> Result<Reached, TestCaseError> {
             Hostile::Failed { pick } => {
                 if !asked.is_empty() {
                     let request = asked.swap_remove(pick % asked.len());
-                    view.fetch_failed(&request);
+                    view.fetch_failed(now, &request);
                 }
             }
-            Hostile::Frame { overdraw, scroll, answer, measure, blocks } => {
+            Hostile::Frame { overdraw, scroll, answer, measure, blocks, wait, wake } => {
                 view.scroll_by(scroll);
-                let plan = view.frame(overdraw);
+                now = match view.next_wakeup() {
+                    Some(due) if wake => now.max(due),
+                    _ => now + ms(wait),
+                };
+                let plan = view.frame(now, overdraw);
                 let top_offset = plan.top_offset;
                 let shown: Vec<BlockId> = plan.visible.iter().map(|shown| shown.block.id).collect();
                 let mut top = None;
@@ -1017,10 +1059,11 @@ fn play(messages: Vec<Hostile>) -> Result<Reached, TestCaseError> {
                     top = Some(shown.top);
                     prop_assert!(shown.rows.end <= shown.block.row_count);
                     prop_assert!(shown.tail_rows.end <= shown.block.row_count);
-                    for (number, _) in &shown.loaded {
+                    for (number, row) in &shown.loaded {
                         prop_assert!(
                             shown.rows.contains(number) || shown.tail_rows.contains(number)
                         );
+                        prop_assert!(row.heap_bytes() <= MAX_ROW_BYTES);
                     }
                 }
                 let fetched = fetches(&plan.requests);
@@ -1033,6 +1076,8 @@ fn play(messages: Vec<Hostile>) -> Result<Reached, TestCaseError> {
                     _ => None,
                 });
                 prop_assert_eq!(top_offset, view.viewport().top(view.index()));
+                // The frame honoured every wake-up that was due: no timer fires at once.
+                prop_assert!(view.next_wakeup().is_none_or(|due| due > now));
                 if let (true, Some(request)) = (answer, subscribe) {
                     let response = if request.force_snapshot {
                         repaired_snapshot(request.last_seq, blocks, limits.max_blocks, None)
