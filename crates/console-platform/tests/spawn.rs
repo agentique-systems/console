@@ -197,6 +197,7 @@ fn parse_report(line: &str) -> Report {
 /// Brief tests 5 and 7; test 8 (own session) on Linux and macOS.
 #[test]
 fn detached_child_outlives_launcher_and_logs_to_file() {
+    let test_start = std::time::SystemTime::now();
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("daemon.log");
     let launcher_cwd = dir.path().join("launcher-cwd");
@@ -217,7 +218,8 @@ fn detached_child_outlives_launcher_and_logs_to_file() {
     let line = stdout.next_marked("", Duration::from_secs(60)).expect("launcher report");
     assert!(line.starts_with("spawned"), "launcher failed: {line}");
     let report = parse_report(&line);
-    let daemon = PidGuard(report.pid);
+    // The ID comes from the launcher's output: pinned and verified before it may be killed.
+    let daemon = PidGuard::pin(report.pid, &this_exe(), test_start).expect("the reported daemon");
     println!("detached: the launcher reported method {}", report.method);
 
     let status = launcher.wait_timeout(Duration::from_secs(30)).expect("launcher exits");
@@ -348,6 +350,7 @@ struct JobCase {
 fn run_job_case(dir: &Path, case: &JobCase) -> Result<(), String> {
     use proc::win::Job;
 
+    let test_start = std::time::SystemTime::now();
     let log = dir.join("daemon.log");
     let mut command = proc::self_command("launcher");
     command
@@ -391,7 +394,8 @@ fn run_job_case(dir: &Path, case: &JobCase) -> Result<(), String> {
         return Err(format!("launcher failed: {line}"));
     }
     let report = parse_report(&line);
-    let _daemon = PidGuard(report.pid);
+    // The ID comes from the launcher's output: pinned and verified before it may be killed.
+    let _daemon = PidGuard::pin(report.pid, &this_exe(), test_start)?;
     println!("job case {:?}: the launcher reported method {}", case.jobs, report.method);
     if report.method != case.method {
         return Err(format!("expected method {}, got {}", case.method, report.method));
@@ -463,6 +467,7 @@ fn daemon_survives_kill_on_close_job_without_breakaway_through_the_broker() {
 #[cfg(windows)]
 #[test]
 fn daemon_breaks_away_from_a_job_that_allows_it() {
+    let test_start = std::time::SystemTime::now();
     let dir = tempfile::tempdir().unwrap();
     if proc::win::current_job_limits().is_none() {
         run_job_case(dir.path(), &CASE_BREAKAWAY_ALLOWED).unwrap();
@@ -478,7 +483,7 @@ fn daemon_breaks_away_from_a_job_that_allows_it() {
         log_file: log.clone(),
     };
     let driver = spawn_detached_with(&cmd, Some(&helper())).unwrap();
-    let _driver = PidGuard(driver.pid);
+    let _driver = PidGuard::pin(driver.pid, &this_exe(), test_start).expect("the driver");
     println!("breakaway case: the driver left the test runner's job by {:?}", driver.method);
     let result = proc::wait_for_marked_line(&log, "scenario", Duration::from_secs(90));
     let log_text = std::fs::read_to_string(&log).unwrap_or_default();
