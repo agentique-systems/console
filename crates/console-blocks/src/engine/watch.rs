@@ -692,7 +692,7 @@ mod tests {
         // Inside string sequences nothing is interpreted.
         assert_eq!(stops(b"\x1bP1$r\x1b[?1049h"), [(12, ALT)], "the ESC ends the DCS");
         assert_eq!(stops(b"\x1bP1$r[?1049h\x1b\\"), []);
-        assert_eq!(stops(b"\x1b^[?1049h\x1b\\\x1bX\x1b[2J"), [(17, ED2)]);
+        assert_eq!(stops(b"\x1b^[?1049h\x1b\\\x1bX\x1b[2J"), [(16, ED2)]);
     }
 
     #[test]

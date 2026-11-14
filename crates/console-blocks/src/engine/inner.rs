@@ -85,8 +85,6 @@ pub(crate) struct Inner<V, S> {
     /// The screen shows its alternate grid.
     screen_alt: bool,
     parked: Option<Parked>,
-    /// Number of shell contexts segmentation tracked after the last boundary.
-    depth: usize,
     /// Silent bytes that arrived while no region owned the grid.
     deferred: usize,
     /// Rows that scrolled off while no region owned the grid, for the region about to open.
@@ -152,7 +150,6 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
             clean_pending: false,
             screen_alt: false,
             parked: None,
-            depth: 0,
             deferred: 0,
             run_rows: Vec::new(),
             run_drew: false,
@@ -498,6 +495,7 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
         self.owner = None;
         if self.clean_pending || !self.dirty {
             self.parked = None;
+            self.seal(block);
             return;
         }
         let (mut rows, cols) = match self.parked.take() {
@@ -523,7 +521,15 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
         if !rows.is_empty() {
             self.stores.entry(block).or_default().append(cols, rows);
         }
+        self.seal(block);
         self.clean_pending = true;
+    }
+
+    /// Ends the open line of a block's history: what would have continued it is gone.
+    fn seal(&mut self, block: BlockId) {
+        if let Some(store) = self.stores.get_mut(&block) {
+            store.seal();
+        }
     }
 
     fn set_owner(&mut self, block: BlockId, cx: &mut Cx<'_>) {
@@ -548,11 +554,9 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
     /// After an input that can move the active region: a marker, a clear, the idle timeout,
     /// the end of the session.
     fn after_boundary(&mut self, cx: &mut Cx<'_>) {
-        // A shell context appeared or went away. If the owner is still open, it belongs to a
-        // shell that is not the innermost one any more: another region gets the grid.
-        let depth = self.seg.state().depth;
-        if depth != self.depth {
-            self.depth = depth;
+        // The owner is still open but output no longer goes to it: a shell context appeared
+        // or went away (spec §5.4 rule 3). The region that is active now gets the grid.
+        if self.owner.is_some() && self.owner != self.seg.active_region_id() {
             self.release_owner(cx);
         }
         let cwd = self.seg.cwd();
@@ -608,6 +612,8 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
             SegAction::CloseBlock { id, lifecycle, .. } => {
                 if self.owner == Some(*id) {
                     self.release_owner(cx);
+                } else {
+                    self.seal(*id);
                 }
                 if self.pending_rows.is_some_and(|pending| pending.block == *id) {
                     self.flush_rows(true, cx);
@@ -627,7 +633,11 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
                 self.emit(EventKind::AltScreen { active: false }, cx);
             }
             SegAction::ScrollPromptToTop => match self.owner {
-                Some(owner) => self.emit(EventKind::ScrollBlockToTop { id: owner }, cx),
+                Some(owner) => {
+                    // A clear at the prompt: the prompt's screen is about to be erased.
+                    self.seal(owner);
+                    self.emit(EventKind::ScrollBlockToTop { id: owner }, cx);
+                }
                 None => self.scroll_pending = true,
             },
             SegAction::ClearActiveScreen { block, scrollback } => {
@@ -640,6 +650,8 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
                     }
                 } else {
                     self.mark_rows(*block, cx);
+                    // The erased screen no longer continues the last row of the history.
+                    self.seal(*block);
                 }
             }
             SegAction::Diagnostic(diagnostic) => {

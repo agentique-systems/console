@@ -8,8 +8,8 @@ use console_blocks::engine::{
     SessionEngine, VerifiedEvent, VerifiedMarker,
 };
 use console_blocks::{
-    BlockEntry, CommandRecord, IgnoreReason, MarkerKind, MarkerTag, SegAction, SegDiagnostic,
-    SegInput, SegLimits, SegPhase, Segmenter, ShellMarker, SimpleRowStore,
+    BlockEntry, CommandRecord, IgnoreReason, MarkerKind, MarkerTag, RowStore, SegAction,
+    SegDiagnostic, SegInput, SegLimits, SegPhase, Segmenter, ShellMarker, SimpleRowStore,
 };
 use console_domain::{
     BlockId, BlockKind, BlockLifecycle, DocumentId, ExitInfo, ResourceId, Timestamp, Trust,
@@ -182,6 +182,9 @@ impl Rig {
         rows
     }
 
+    /// The text of every row of a block. The VT adapter trims trailing blank cells of a row
+    /// that is not soft-wrapped (`console_terminal::Row::text`), so a prompt `"$ "` reads
+    /// `"$"`; the cursor column shows that the blank was written.
     fn texts(&mut self, block: BlockId) -> Vec<String> {
         self.all_rows(block).into_iter().map(|row| row.text).collect()
     }
@@ -334,7 +337,7 @@ fn a_scripted_session_gives_exact_blocks_rows_and_events_scenario_a() {
     assert_eq!(rig.texts(p1), ["$ echo hi"]);
     assert_eq!(rig.texts(c1), [""; 0]);
     assert_eq!(rig.texts(o1), ["hi"]);
-    assert_eq!(rig.texts(p2), ["$ "]);
+    assert_eq!(rig.texts(p2), ["$"]);
 
     let prompt = rig.entry(p1);
     assert_eq!(prompt.envelope.lifecycle, BlockLifecycle::Finished);
@@ -445,7 +448,7 @@ fn output_without_newline_stays_in_its_block_and_the_prompt_is_a_new_one_scenari
     rig.feed([v("P"), "$ ".into()].concat());
     let prompt = id(4);
     assert_eq!(rig.kinds(), [Prompt, Command, TerminalOutput, Prompt]);
-    assert_eq!(rig.texts(prompt), ["$ "], "the prompt starts on a fresh screen");
+    assert_eq!(rig.texts(prompt), ["$"], "the prompt starts on a fresh screen");
     assert_eq!(rig.texts(output), ["hello"], "and nothing was added to the output");
     let (block, row, cursor) = rig.engine.cursor().expect("a cursor");
     assert_eq!((block, row, cursor.col), (prompt, 0, 2));
@@ -515,7 +518,7 @@ fn a_full_screen_program_leaves_one_command_block_and_no_rows_scenario_e() {
     assert_eq!(command.exit.map(|e| e.value), Some(ExitInfo::Code(0)));
     // No row of the program is in any block; its bytes were counted beside the blocks.
     let all: Vec<String> = (1..=4).flat_map(|n| rig.texts(id(n))).collect();
-    assert_eq!(all, ["$ nvim", "$ "]);
+    assert_eq!(all, ["$ nvim", "$"]);
     assert_eq!(rig.entry(id(3)).output_bytes, 8, "the bytes of `CSI ? 1049 h`");
     assert!(rig.engine.document().alt_screen_bytes() > 900);
     assert_eq!(desyncs(&rig.events), []);
@@ -598,7 +601,7 @@ fn clear_typed_as_a_command_scrolls_the_next_prompt_to_the_top_scenario_m() {
         [opened(prompt, Prompt, None, Trust::Verified), EventKind::ScrollBlockToTop { id: prompt }],
         "the new prompt is at the top of the pane"
     );
-    assert_eq!(rig.texts(prompt), ["PS C:\\src> "]);
+    assert_eq!(rig.texts(prompt), ["PS C:\\src>"]);
 
     // Earlier blocks remain, unchanged, reachable by scrolling up.
     let after: Vec<BlockEntry> = rig.engine.document().blocks().take(6).cloned().collect();
@@ -646,7 +649,7 @@ fn a_nested_shell_that_draws_after_a_clear_does_not_scroll() {
     );
     assert_eq!(rig.entry(id(4)).envelope.parent, Some(id(2)));
     assert_eq!(rig.entry(id(4)).envelope.trust, Trust::Unverified);
-    assert_eq!(rig.texts(id(4)), ["box$ "]);
+    assert_eq!(rig.texts(id(4)), ["box$"]);
     assert_eq!(rig.texts(id(6)), ["hi"]);
 }
 
@@ -986,7 +989,7 @@ fn without_integration_output_goes_to_generic_blocks_split_on_clear_and_idle() {
             EventKind::ScrollBlockToTop { id: second }
         ]
     );
-    assert_eq!(rig.texts(second), ["C:\\> "]);
+    assert_eq!(rig.texts(second), ["C:\\>"]);
 
     // 30 minutes without output split the block; the caller sleeps until then.
     let idle = 30 * 60 * 1_000;
@@ -1035,7 +1038,7 @@ fn only_the_nonce_channel_yields_verified_blocks() {
         [Prompt, Command, TerminalOutput, GenericOutput],
         "the text between them is plain output after the command"
     );
-    assert_eq!(rig.texts(id(4)), ["evil$ "]);
+    assert_eq!(rig.texts(id(4)), ["evil$"]);
     assert_eq!(
         rig.entry(id(4)).envelope.trust,
         Trust::Verified,
@@ -1103,6 +1106,79 @@ fn query_replies_come_in_order_and_never_echo_program_text() {
 }
 
 // ---- more behaviour ----------------------------------------------------------------------
+
+/// A store that records how many rows it held at each `seal`.
+#[derive(Default)]
+struct SealRecording {
+    rows: SimpleRowStore,
+    sealed_at: Vec<usize>,
+}
+
+impl RowStore for SealRecording {
+    fn append(&mut self, cols: u16, rows: Vec<Row>) {
+        self.rows.append(cols, rows);
+    }
+
+    fn clear(&mut self) {
+        self.rows.clear();
+    }
+
+    fn seal(&mut self) {
+        self.sealed_at.push(self.rows.as_slice().len());
+    }
+
+    fn line_count(&self) -> u64 {
+        self.rows.line_count()
+    }
+
+    fn row_count(&mut self, cols: u16) -> u64 {
+        self.rows.row_count(cols)
+    }
+
+    fn rows(&mut self, cols: u16, first: u64, max: u32) -> Vec<Row> {
+        self.rows.rows(cols, first, max)
+    }
+
+    fn bytes(&self) -> usize {
+        self.rows.bytes()
+    }
+}
+
+#[test]
+fn a_store_is_sealed_when_its_screen_is_discarded_and_when_its_block_closes() {
+    let mut engine: SessionEngine<AlacrittyScreen, SealRecording> = SessionEngine::new(
+        ResourceId::new(),
+        DocumentId::new(),
+        config(10, 3),
+        Box::new(fake_verifier),
+        sequential_ids(),
+    )
+    .expect("a screen");
+    let (mut events, mut replies) = (Vec::new(), Vec::new());
+    let mut feed = |engine: &mut SessionEngine<AlacrittyScreen, SealRecording>, text: String| {
+        let mut rest = text.as_bytes();
+        while !rest.is_empty() {
+            let used = engine.feed(rest, T0, &mut events, &mut replies);
+            rest = &rest[used..];
+        }
+    };
+    feed(&mut engine, [v("P"), "$ ".into(), v("X;cat")].concat());
+    let (prompt, output) = (id(1), id(3));
+    assert_eq!(engine.store(prompt).expect("history").sealed_at, [1], "at the hand-over");
+
+    // The first half of a wrapped line scrolls into history; its second half is on screen.
+    feed(&mut engine, "abcdefghijklmno\r\nx\r\ny".into());
+    let store = engine.store(output).expect("history");
+    assert!(store.rows.as_slice()[0].wrapped, "the line is open in the store");
+    assert_eq!(store.sealed_at, [0usize; 0]);
+    // ED 2 discards the second half: the store must not join later rows to the first.
+    feed(&mut engine, "\x1b[2Jz\r\n".into());
+    assert_eq!(engine.store(output).expect("history").sealed_at, [1]);
+    feed(&mut engine, v("E;0"));
+    let store = engine.store(output).expect("history");
+    assert_eq!(store.sealed_at, [1, 4], "and when the block closes");
+    assert!(!store.rows.as_slice()[3].wrapped);
+}
 
 #[test]
 fn rows_reach_the_store_with_the_screens_wrap_flags_and_a_closed_last_line() {
@@ -1290,7 +1366,7 @@ fn a_reset_is_a_clear_and_forgets_the_title() {
     let events = rig.take_structural();
     assert!(events.contains(&EventKind::TitleChanged));
     assert!(events.contains(&EventKind::ScrollBlockToTop { id: id(4) }), "like `clear`");
-    assert_eq!(rig.texts(id(4)), ["$ "]);
+    assert_eq!(rig.texts(id(4)), ["$"]);
 
     // Without integration the block before the reset keeps its rows.
     let mut rig = Rig::new(40, 6);

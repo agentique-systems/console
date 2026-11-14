@@ -20,6 +20,11 @@ pub trait RowStore {
     /// Drops everything (ED 3 during a command clears that block's history, spec §5.5 item 4).
     fn clear(&mut self);
 
+    /// Ends an open logical line: rows appended later start a new line even if the last row
+    /// so far was `wrapped`. Called when the block closes or its screen is discarded; a store
+    /// may also compact. Calling it again without an append in between changes nothing.
+    fn seal(&mut self) {}
+
     /// Number of logical lines stored (a soft-wrapped run of rows is one line).
     fn line_count(&self) -> u64;
 

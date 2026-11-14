@@ -243,6 +243,23 @@ impl Segmenter {
         Some(Labeled { value: early.path.as_str(), trust: Trust::Unverified })
     }
 
+    /// The open region output is routed to: the innermost shell's region, or the open
+    /// `GenericOutput` block while not integrated. `None` when that region would first be
+    /// opened by the next output (ADR-021 §5). While the alt screen is active, output
+    /// bypasses the region (spec §5.7); it is still reported here.
+    #[must_use]
+    pub fn active_region_id(&self) -> Option<BlockId> {
+        let region = match self.frames.last() {
+            None => self.loose.as_ref(),
+            Some(frame) => match &frame.state {
+                ShellState::Prompt { region, .. } => region.as_ref(),
+                ShellState::Executing(command) => Some(&command.output),
+                ShellState::Finished { generic } => generic.as_ref(),
+            },
+        };
+        region.map(|region| region.id)
+    }
+
     /// Handles one input and appends the resulting actions to `out`, in the order they must
     /// be applied. `out` is not cleared.
     ///
@@ -867,5 +884,72 @@ impl Segmenter {
         close_region_if_open(self.loose.take(), out);
         self.early_verified_cwd = None;
         self.early_unverified_cwd = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The region the last `RouteOutput` named, if any.
+    fn routed(actions: &[SegAction]) -> Option<BlockId> {
+        actions.iter().rev().find_map(|action| match action {
+            SegAction::RouteOutput { block, .. } => Some(*block),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn active_region_is_where_the_next_output_goes_if_that_region_is_open() {
+        let mut segmenter = Segmenter::new(SegLimits::default(), BlockId::new);
+        let mut actions = Vec::new();
+        let output = SegInput::Output { len: 1, cursor_at_line_start: false, draws: true };
+        let marker = |kind, aid: &str| SegInput::Marker(ShellMarker::new(kind, true).with_aid(aid));
+
+        // Not integrated: the block opens with its first byte.
+        assert_eq!(segmenter.active_region_id(), None);
+        segmenter.handle(output.clone(), &mut actions);
+        let loose = routed(&actions);
+        assert!(loose.is_some());
+        assert_eq!(segmenter.active_region_id(), loose);
+
+        // A prompt has no region until it shows something.
+        segmenter.handle(marker(MarkerKind::PromptStart, "1"), &mut actions);
+        assert_eq!(segmenter.active_region_id(), None);
+        actions.clear();
+        segmenter.handle(output.clone(), &mut actions);
+        let prompt = routed(&actions);
+        assert_eq!(segmenter.active_region_id(), prompt);
+
+        // A command's output region opens with the command.
+        actions.clear();
+        segmenter.handle(marker(MarkerKind::OutputStart, "1"), &mut actions);
+        let command_output = actions.iter().find_map(|action| match action {
+            SegAction::OpenBlock { id, kind: BlockKind::TerminalOutput, .. } => Some(*id),
+            _ => None,
+        });
+        assert!(command_output.is_some());
+        assert_eq!(segmenter.active_region_id(), command_output);
+
+        // A nested shell takes over without a region of its own; the outer one stays open.
+        segmenter.handle(marker(MarkerKind::PromptStart, "2"), &mut actions);
+        assert_eq!(segmenter.active_region_id(), None);
+        actions.clear();
+        segmenter.handle(output.clone(), &mut actions);
+        assert_eq!(segmenter.active_region_id(), routed(&actions));
+        assert_ne!(segmenter.active_region_id(), command_output);
+
+        // The alt screen bypasses the region and does not change it.
+        let inner = segmenter.active_region_id();
+        segmenter.handle(SegInput::AltScreen { entered: true }, &mut actions);
+        assert_eq!(segmenter.active_region_id(), inner);
+        segmenter.handle(SegInput::AltScreen { entered: false }, &mut actions);
+        assert_eq!(segmenter.active_region_id(), inner);
+
+        // After the command there is nothing open until output arrives.
+        segmenter.handle(marker(MarkerKind::CommandEnd { exit: None }, "1"), &mut actions);
+        assert_eq!(segmenter.active_region_id(), None);
+        segmenter.handle(SegInput::SessionEnded, &mut actions);
+        assert_eq!(segmenter.active_region_id(), None);
     }
 }

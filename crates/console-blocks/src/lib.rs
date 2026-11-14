@@ -1,8 +1,9 @@
 //! Block documents and segmentation (spec §5.3–§5.5, §12: `console-blocks`).
 //!
 //! Platform-neutral and free of I/O: no `cfg(target_os)` logic (spec §11.1 rule 4, §12).
-//! Nothing here parses escape sequences, owns a VT screen, reads a clock, or stores content
-//! bytes.
+//! Nothing here reads a clock. Segmentation and the document parse no escape sequences, own
+//! no VT screen, and store no content bytes; the [`engine`] module is where they meet the
+//! marker scanner, the session's VT screen, and the per-block row stores.
 //!
 //! # What is here
 //!
@@ -10,6 +11,8 @@
 //!   ordered stream of [`SegInput`]s (output byte counts, shell markers, alt-screen toggles,
 //!   clears, idle timeout, session end) into [`SegAction`]s.
 //! - [`Document`]: the ordered block document those actions build.
+//! - [`engine::SessionEngine`]: the pipeline of spec §5.3 for one session, from PTY output
+//!   bytes to ordered document changes, rows per block, and replies for the PTY.
 //!
 //! ```
 //! use console_blocks::{Document, MarkerKind, SegInput, SegLimits, Segmenter, ShellMarker};
