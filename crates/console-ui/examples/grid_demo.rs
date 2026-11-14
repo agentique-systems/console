@@ -529,7 +529,7 @@ fn mixed_row(index: usize, cols: u16) -> GridRow {
         2 => {
             let mut color = (index * 7 % 240) as u8;
             while row.remaining() > 0 {
-                let fg = if color % 2 == 0 { CellColor::Indexed(15) } else { CellColor::Indexed(0) };
+                let fg = CellColor::Indexed(if color.is_multiple_of(2) { 15 } else { 0 });
                 row.push(&format!("{}", color % 10), fg, CellColor::Indexed(16 + color % 240), plain);
                 color = color.wrapping_add(1);
             }
