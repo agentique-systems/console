@@ -2,11 +2,16 @@
 //! Shared by the `conpty` and `contract` test suites (included with `#[path]`).
 //!
 //! Review follow-up 2 of WP M1-07: a test that needs the pinned build must not pass silently
-//! without it. By default it prints `SKIP <test>: <reason>` on standard error (nextest shows
-//! it with `--success-output final`, cargo test with `--nocapture`). With
-//! `CONSOLE_REQUIRE_PINNED_CONPTY=1` in the environment the test **fails** instead: that is
-//! what CI and the definition-of-done run set, so a green run proves the pinned build was
-//! exercised.
+//! without it.
+//!
+//! * A run without the pinned pair is **never green**: the test
+//!   `pinned_conpty_is_installed_or_the_pinned_tests_were_skipped` fails, once per suite, so
+//!   the default nextest output shows the skip by name, with the reason and the fix in its
+//!   failure output. (A test cannot report "skipped" at run time, and nextest hides the
+//!   output of passing tests.)
+//! * Every other pinned test prints `SKIP <test>: <reason>` on standard error and passes.
+//! * With `CONSOLE_REQUIRE_PINNED_CONPTY=1` in the environment every pinned test **fails**
+//!   instead: that is what CI sets, so a green run there proves that each one ran.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -68,6 +73,24 @@ pub fn resolve(located: Result<PathBuf, String>, required: bool) -> Option<PathB
             eprintln!("SKIP {test}: {reason}. (Set {REQUIRE_PINNED}=1 to make this a failure.)");
             None
         }
+    }
+}
+
+/// The message of the sentinel test when the pinned pair is missing.
+pub fn skipped_message(reason: &str) -> String {
+    format!(
+        "the tests of the pinned ConPTY build were SKIPPED in this run (they pass without \
+         testing anything): {reason}"
+    )
+}
+
+/// The visible record of a skip (see the module documentation): fails exactly when the tests
+/// of the pinned build did not run.
+#[test]
+fn pinned_conpty_is_installed_or_the_pinned_tests_were_skipped() {
+    static LOCATED: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    if let Err(reason) = LOCATED.get_or_init(|| locate(pin::dev_dir())) {
+        panic!("{}", skipped_message(reason));
     }
 }
 

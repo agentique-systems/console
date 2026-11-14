@@ -240,7 +240,11 @@ impl Capture {
         let prefix = format!("{tag}:");
         let mut bytes = Vec::new();
         for line in text.split('\n') {
-            if let Some(hex) = line.trim_end_matches('\r').strip_prefix(&prefix) {
+            // The first line of a report need not start a line of the stream: a program that
+            // ran before the fixture (cmd.exe sets a window title) may have written in front.
+            let line = line.trim_end_matches('\r');
+            if let Some(at) = line.rfind(&prefix) {
+                let hex = &line[at + prefix.len()..];
                 bytes.extend(decode_hex(hex).unwrap_or_else(|| panic!("bad report line {line:?}")));
             }
         }

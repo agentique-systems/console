@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 /// Errors of the ConPTY wrapper (spec §5.3, §6.6, §13.2).
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ConptyError {
     /// A path that must be absolute is not (spec §13.2: nothing is resolved through the
     /// current directory or `PATH`).
@@ -68,11 +69,12 @@ pub enum ConptyError {
 
     /// The program is a batch script (`.bat` or `.cmd`). Windows runs those through `cmd.exe`,
     /// which parses its command line with rules of its own: arguments quoted for the standard
-    /// argument parser can be re-interpreted there as further commands. The caller must start
-    /// `cmd.exe /d /c …` itself, with quoting made for `cmd.exe` (spec §6.6 "Launch Spec").
+    /// argument parser can be re-interpreted there as further commands. Start
+    /// `cmd.exe /d /c <script> <arguments…>` instead: when the program is `cmd.exe`, the
+    /// arguments after `/c` or `/k` are quoted for `cmd.exe` (spec §6.6 "Launch Spec").
     #[error(
-        "{0} is a batch script: start cmd.exe with `/d /c` explicitly and quote the script's \
-         arguments for cmd.exe"
+        "{0} is a batch script: start cmd.exe explicitly, with the arguments `/d /c <script> \
+         <arguments…>`"
     )]
     BatchScript(PathBuf),
 

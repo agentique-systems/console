@@ -60,8 +60,18 @@ pub struct SpawnSpec {
     /// Absolute path of the executable. Nothing is searched on `PATH` (spec §13.2).
     pub program: OsString,
     /// Arguments after the program name, passed to the program unchanged. On Windows they are
-    /// quoted for the standard argument parser; `cmd.exe` and batch scripts need quoting of
-    /// their own (see [`PtyError::BatchScript`]).
+    /// quoted for the standard argument parser.
+    ///
+    /// **`cmd.exe` is the exception**, because it reads its command line by rules of its own.
+    /// When the program is `cmd.exe` (any directory, any letter case), arguments before `/c`
+    /// or `/k` must be plain switches (`/d`, `/q`, `/v:on`, …), and the arguments after it are
+    /// the command and its arguments, **one each, taken literally**: `["/d", "/c", "x.bat",
+    /// "a&b"]` runs `x.bat` with the argument `a&b` and nothing else. Operators
+    /// (`& | < > ( ) ^`) and quotes are quoted for `cmd.exe`; `%` is escaped so that no
+    /// variable is expanded (this adds `/e:ON`); `!` is made inert by adding `/v:OFF`; an
+    /// argument with a line break is refused ([`PtyError::InvalidArgument`]). A ready-made
+    /// command string with operators cannot be passed this way; put it in a script. Batch
+    /// scripts cannot be the program itself ([`PtyError::BatchScript`]).
     pub args: Vec<OsString>,
     /// Working directory; `None` inherits the caller's.
     pub cwd: Option<PathBuf>,
@@ -157,17 +167,24 @@ impl PtyBackend {
 /// `Pty` is the safety net for error paths: it is a **forced end that does not block and
 /// leaves no process behind**.
 ///
-/// * **Windows:** `TerminateJobObject` ends the child and everything it started (exit code
-///   1), at once. `ClosePseudoConsole` then runs on a helper thread, the console host exits,
-///   and the [`PtyReader`] reaches its end. If the reader is gone, or has not drained the
-///   remaining output within two seconds, a reaper thread discards that output, so that no
-///   console host is left behind. If the whole process dies instead, closing the job handle
-///   has the same effect (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`).
+/// * **Windows:** `TerminateJobObject` ends the child and everything it started, at once.
+///   `ClosePseudoConsole` then runs on a helper thread, and the console host exits once its
+///   remaining output has been read. If the whole process dies instead, closing the job
+///   handle has the same effect (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`).
 /// * **Linux, macOS:** `SIGKILL` goes to the session's process group, and the session's
 ///   `pty-wait` thread reaps the child as soon as it has ended, so no zombie stays. The master
 ///   side closes when the [`PtyReader`] and [`PtyWriter`] are dropped as well. A process that
 ///   left the process group on its own (`setsid`, `setpgid`) is not reached; containing those
 ///   needs an OS facility beyond the process group of spec §6.6.
+///
+/// **What the reader sees after a drop.** Dropping the `Pty` ends the session, and the
+/// [`PtyReader`] then returns the rest of the output followed by `Ok(0)`, **or an error;
+/// never bytes from behind a gap**. The error case is Windows only: a console host cannot
+/// exit while its output is unread, so if the reader does not read for two seconds after the
+/// drop (or no longer exists), a reaper thread discards the output, and from then on every
+/// read fails with [`io::ErrorKind::ConnectionAborted`]. A daemon that wants all of the
+/// output therefore **keeps the `Pty` until the reader has returned `Ok(0)`**: `terminate()`
+/// or `kill()`, read to the end, then drop.
 ///
 /// # Threads
 ///
@@ -310,9 +327,10 @@ impl Pty {
     /// |---|---|---|
     /// | all | exited by itself with code `n` | `Code(n)` |
     /// | POSIX | was ended by signal `n` | `Signaled(n)` |
-    /// | Windows | was ended by [`kill`](Self::kill) (job termination) | `Signaled(9)` |
-    /// | Windows | was ended by a console control event (exit code `0xC000013A`) after [`terminate`](Self::terminate) | `Signaled(1)` |
-    /// | Windows | was ended by a console control event otherwise (Ctrl-C, Ctrl-Break) | `Signaled(2)` |
+    /// | Windows | was ended by [`kill`](Self::kill) or a drop: the job's exit code, `0xE04B494C`, which no program returns by accident | `Signaled(9)` |
+    /// | Windows | ended with the console's control-event code `0xC000013A` after [`terminate`](Self::terminate) | `Signaled(1)` |
+    /// | Windows | ended with `0xC000013A` after [`interrupt`](Self::interrupt) | `Signaled(2)` |
+    /// | Windows | ended with `0xC000013A` otherwise (its own doing, or Ctrl-C typed by the user) | `Code(-1073741510)` |
     /// | POSIX | was reaped by someone else (`SIGCHLD` ignored by the caller) | `Unknown` |
     ///
     /// Windows has no signals; the numbers are those of the POSIX signal the same operation
@@ -332,13 +350,18 @@ impl Pty {
 /// The read side of a session: everything the terminal's programs write, as bytes. Blocking;
 /// meant to be drained by one daemon thread per session (spec §5.3 "PTY reader").
 ///
-/// * **No byte is dropped or reordered** (spec §5.3 invariant). The only bytes kept out of
-///   the stream are the transport's own start-up sequence, which
-///   [`take_startup_noise`](Self::take_startup_noise) hands out.
+/// * **No byte is dropped or reordered** (spec §5.3 invariant): what `read` returns is
+///   always a gapless prefix of the session's output. The only bytes kept out of the stream
+///   are the transport's own start-up sequence, which
+///   [`take_startup_noise`](Self::take_startup_noise) hands out. The stream is cut short in
+///   one case only, and then with an error rather than silently: the [`Pty`] was dropped
+///   while output was still unread (see "What the reader sees after a drop" on [`Pty`]).
 /// * **The end of the output is `Ok(0)`, exactly that, on every platform**, and it is final:
 ///   once returned, every later read returns `Ok(0)` again. Linux reports the end as `EIO` on
 ///   the master side, macOS as a zero-length read, and ConPTY as a broken pipe; none of these
-///   surface. `Ok(0)` is never returned before the end (unless the buffer is empty).
+///   surface. `Ok(0)` is never returned before the end (unless the buffer is empty): a
+///   zero-length write of the console host, which also arrives as a zero-length read, is not
+///   taken for it.
 /// * On POSIX the end comes when the last process holding the terminal has gone. **On Windows
 ///   it comes only after the pseudoconsole has been closed**: [`Pty::terminate`], or dropping
 ///   the [`Pty`]. A child that exits by itself does not end the stream (ADR-015).

@@ -5,6 +5,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -29,8 +30,14 @@ use super::api::{CloseFn, ConptyApi, wide_nul};
 use super::cmdline::{command_line, environment_block, is_batch_script};
 use super::error::ConptyError;
 
-/// Exit code given to every process of a session ended with [`ConptySession::kill`].
-pub const KILL_EXIT_CODE: u32 = 1;
+/// Exit code given to every process of a session ended with [`ConptySession::kill`] (or by
+/// dropping the session).
+///
+/// The value is one no program returns by accident, so that a forced end can be told from a
+/// program's own exit code (a plain `1` could be either): it is shaped like an NTSTATUS in
+/// the customer-defined range (severity "error", customer bit set), and its low bytes spell
+/// `KIL`.
+pub const KILL_EXIT_CODE: u32 = 0xE04B_494C;
 
 /// How long the reaper thread lets a live [`OutputReader`] drain the output of a dropped
 /// session before it discards that output itself.
@@ -49,6 +56,13 @@ pub struct SpawnConfig {
     pub program: PathBuf,
     /// Arguments after the program name. They are quoted so that the standard Windows
     /// argument parser returns them unchanged.
+    ///
+    /// `cmd.exe` is the exception, because it reads its command line by rules of its own:
+    /// when the program is `cmd.exe`, arguments before `/c` or `/k` must be plain switches,
+    /// and the arguments after it are the command and its arguments, one each, quoted so
+    /// that `cmd.exe` runs nothing and expands nothing from them (`%` is escaped and adds
+    /// `/e:ON`; `!` adds `/v:OFF`; a line break is refused). A ready-made command string
+    /// with operators cannot be passed; put it in a script.
     pub args: Vec<OsString>,
     /// Working directory; `None` inherits the caller's.
     pub cwd: Option<PathBuf>,
@@ -75,27 +89,97 @@ impl SpawnConfig {
     }
 }
 
+/// The read end of a session's output pipe, shared by the [`OutputReader`], the session, and
+/// the reaper thread of a dropped session.
+#[derive(Debug)]
+struct OutputPipe {
+    file: File,
+    /// Set by the reaper thread of a dropped session **before** it reads anything. From then
+    /// on bytes may be missing from what the [`OutputReader`] would see, so the reader
+    /// reports an error instead of data.
+    discarding: AtomicBool,
+}
+
+impl OutputPipe {
+    fn new(read_end: OwnedHandle) -> OutputPipe {
+        OutputPipe { file: File::from(read_end), discarding: AtomicBool::new(false) }
+    }
+
+    /// Reads the next bytes of the stream. `Ok(0)` means that the console host has closed its
+    /// end and everything has been read, and nothing else.
+    ///
+    /// A zero-length read alone does not say that: a zero-length *write* by the console host
+    /// arrives as one too, and std reports a broken pipe the same way. The two are told apart
+    /// by looking at the pipe.
+    fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            match (&self.file).read(buf) {
+                Ok(0) if !self.host_has_exited() => {}
+                Err(e) if e.kind() == io::ErrorKind::BrokenPipe => return Ok(0),
+                other => return other,
+            }
+        }
+    }
+
+    /// Whether the console host has closed its end of the pipe (it does so by exiting) and
+    /// everything it wrote has been read: the pipe is then broken, and looking into it fails.
+    ///
+    /// On a synchronous handle this waits behind a read that is in progress on another
+    /// thread, so it is never called on the thread that drops a session.
+    fn host_has_exited(&self) -> bool {
+        // SAFETY: the handle is open for the duration of the call; every out-pointer is
+        // optional and omitted, so nothing is written.
+        unsafe { PeekNamedPipe(HANDLE(self.file.as_raw_handle()), None, 0, None, None, None) }
+            .is_err()
+    }
+}
+
 /// The read side of a session: everything the console host emits, as UTF-8 and VT sequences.
 ///
 /// Reads block. End of stream (`Ok(0)`) arrives once the pseudoconsole is closed and the
-/// console host has exited. **Keep reading while the session is alive**: the console host
-/// blocks when this pipe is full, and on Windows builds before 26100 a graceful
-/// [`ConptySession::close`] cannot finish until the pipe has been drained.
+/// console host has exited, and only then: a zero-length write of the console host is not
+/// the end. **Keep reading while the session is alive**: the console host blocks when this
+/// pipe is full, and on Windows builds before 26100 a graceful [`ConptySession::close`]
+/// cannot finish until the pipe has been drained.
 ///
 /// Dropping the reader does not close the pipe (the session keeps it open); it only means
 /// that nobody drains it, so the child eventually blocks on its next write.
+///
+/// **After the session has been dropped** the reader returns the rest of the output and then
+/// `Ok(0)` if it keeps reading. If it does not read for two seconds, the session's reaper
+/// thread discards the output so that the console host can exit, and from then on every read
+/// fails with [`io::ErrorKind::ConnectionAborted`]. The reader never returns bytes from
+/// behind a gap. Keep the session until the reader has returned `Ok(0)`.
 #[derive(Debug)]
 pub struct OutputReader {
-    pipe: Arc<File>,
+    pipe: Arc<OutputPipe>,
+}
+
+impl OutputReader {
+    fn discarded() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "the session was dropped and its unread output was discarded",
+        )
+    }
 }
 
 impl Read for OutputReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match (&*self.pipe).read(buf) {
-            // The console host closed its end: that is the end of the stream.
-            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(0),
-            other => other,
+        if self.pipe.discarding.load(Ordering::SeqCst) {
+            return Err(Self::discarded());
         }
+        let n = self.pipe.read(buf)?;
+        // Checked again after the read: the reaper sets the flag before it takes its first
+        // byte, so a read that completes with the flag unset saw nothing but contiguous
+        // output, and one that completes with it set may come from behind a gap.
+        if self.pipe.discarding.load(Ordering::SeqCst) {
+            return Err(Self::discarded());
+        }
+        Ok(n)
     }
 }
 
@@ -141,11 +225,13 @@ enum Pcon {
 /// | kill (forced) | [`kill`](Self::kill) | `TerminateJobObject` |
 ///
 /// Dropping the session is a forced end, and it **never blocks**: the job is terminated at
-/// once (`TerminateJobObject`), and closing the pseudoconsole is handed to helper threads
-/// (`conpty-close`, `conpty-reaper`). The console host exits as soon as its output has been
-/// read; if a live [`OutputReader`] has not drained it within two seconds, or there is no
-/// reader, the reaper discards the remaining output so that no console host is left behind
-/// (with either build: a console host blocked on a full output pipe cannot exit).
+/// once (`TerminateJobObject`, exit code [`KILL_EXIT_CODE`]), and closing the pseudoconsole
+/// is handed to helper threads (`conpty-close`, `conpty-reaper`). The console host exits as
+/// soon as its output has been read. If a live [`OutputReader`] has not drained it within two
+/// seconds, or there is no reader, the reaper discards the remaining output so that no
+/// console host is left behind (with either build: a console host blocked on a full output
+/// pipe cannot exit); the reader then gets an error, never a stream with a gap in it. **Keep
+/// the session until the reader has returned `Ok(0)`.**
 pub struct ConptySession {
     /// The pseudoconsole's state. The lock is held across `ResizePseudoConsole` so that a
     /// resize can never use a handle that a concurrent close is releasing.
@@ -157,7 +243,7 @@ pub struct ConptySession {
     pid: u32,
     /// The read end of the output pipe, shared with the [`OutputReader`], so that the reaper
     /// can discard pending output if nobody else does.
-    output: Arc<File>,
+    output: Arc<OutputPipe>,
     /// The write end of the input pipe, shared with the [`InputWriter`], so that the pipe
     /// stays open for as long as the session does.
     input: Arc<File>,
@@ -257,7 +343,7 @@ impl ConptySession {
             }
         };
 
-        let output = Arc::new(File::from(output_read));
+        let output = Arc::new(OutputPipe::new(output_read));
         let input = Arc::new(File::from(input_write));
         tracing::debug!(
             pid,
@@ -458,7 +544,7 @@ fn close_detached(close_fn: CloseFn, hpc: HPCON) {
 /// have finished). A `conpty-reaper` thread then sees to it that the console host really goes
 /// away ([`reap`]). Nothing here touches the output pipe on the caller's thread: even looking
 /// at it would wait behind a reader that is blocked in a read.
-fn teardown(pcon: Pcon, close_fn: CloseFn, output: &Arc<File>, pid: u32) {
+fn teardown(pcon: Pcon, close_fn: CloseFn, output: &Arc<OutputPipe>, pid: u32) {
     let closing = match pcon {
         Pcon::Closed => None,
         Pcon::Closing(done) => Some(done),
@@ -490,14 +576,16 @@ fn teardown(pcon: Pcon, close_fn: CloseFn, output: &Arc<File>, pid: u32) {
 /// `ClosePseudoConsole` does not even return until then, and the pinned host, whose close
 /// returns at once, stays behind as a process. So a live reader gets [`DROP_READER_GRACE`] to
 /// drain what the host still has to say; if there is no reader, or it is not reading, the
-/// output is discarded here.
-fn reap(closing: Option<Receiver<()>>, output: &File, reader_alive: bool, pid: u32) {
+/// output is discarded here. The reader is told first (`OutputPipe::discarding`), so that it
+/// never hands out bytes from behind the gap this makes.
+fn reap(closing: Option<Receiver<()>>, output: &OutputPipe, reader_alive: bool, pid: u32) {
     let deadline = Instant::now() + if reader_alive { DROP_READER_GRACE } else { Duration::ZERO };
-    while !host_has_exited(output) {
+    while !output.host_has_exited() {
         if Instant::now() >= deadline {
+            output.discarding.store(true, Ordering::SeqCst);
             let mut sink = vec![0u8; 64 * 1024];
-            // Ends with an error (broken pipe) when the console host exits.
-            while matches!((&*output).read(&mut sink), Ok(n) if n > 0) {}
+            // Ends when the console host has exited (or the pipe fails otherwise).
+            while matches!(output.read(&mut sink), Ok(n) if n > 0) {}
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -507,17 +595,6 @@ fn reap(closing: Option<Receiver<()>>, output: &File, reader_alive: bool, pid: u
     {
         tracing::warn!(pid, "conpty drop: ClosePseudoConsole has not returned");
     }
-}
-
-/// Whether the console host has closed its end of the output pipe (it does so by exiting) and
-/// everything it wrote has been read: the pipe is then broken, and looking into it fails.
-///
-/// On a synchronous handle this waits behind a read that is in progress, which is fine on the
-/// reaper thread: that read is somebody draining the pipe.
-fn host_has_exited(output: &File) -> bool {
-    // SAFETY: the handle is open for the duration of the call; every out-pointer is optional
-    // and omitted, so nothing is written.
-    unsafe { PeekNamedPipe(HANDLE(output.as_raw_handle()), None, 0, None, None, None) }.is_err()
 }
 
 fn coord(cols: u16, rows: u16) -> Result<COORD, ConptyError> {
@@ -704,8 +781,6 @@ fn start_child(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
     use windows::Win32::System::JobObjects::QueryInformationJobObject;
 
     use super::*;
@@ -775,7 +850,7 @@ mod tests {
         assert!(!FAKE_HOST_GONE.load(Ordering::SeqCst), "the pipe must be full by now");
 
         // No `OutputReader` exists: the session holds the only reference to the pipe.
-        let output = Arc::new(File::from(output_read));
+        let output = Arc::new(OutputPipe::new(output_read));
         let started = Instant::now();
         teardown(Pcon::Open(HPCON(0x1234)), blocking_close, &output, 0);
         let took = started.elapsed();
@@ -791,6 +866,137 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         host.join().expect("host thread").expect("the host wrote everything");
+    }
+
+    /// A message-type pipe, read end and write end. A zero-length write on it completes a
+    /// read with zero bytes. (On the anonymous byte pipes this module creates for ConPTY, a
+    /// zero-length write did not complete a pending read at all when tried in WP M1-07; the
+    /// reader must not depend on that.)
+    fn message_pipe(tag: &str) -> (OwnedHandle, OwnedHandle) {
+        use windows::Win32::Storage::FileSystem::{
+            FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_INBOUND,
+        };
+        use windows::Win32::System::Pipes::{
+            CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE,
+            PIPE_WAIT,
+        };
+
+        let name = format!(r"\\.\pipe\console-pty-test-{}-{tag}", std::process::id());
+        let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        // SAFETY: the name is NUL-terminated and outlives the call; no security attributes.
+        let server = unsafe {
+            CreateNamedPipeW(
+                PCWSTR(wide.as_ptr()),
+                PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_MESSAGE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                4096,
+                4096,
+                0,
+                None,
+            )
+        };
+        assert!(!server.is_invalid(), "CreateNamedPipeW: {}", io::Error::last_os_error());
+        // SAFETY: the call succeeded, so the handle is open and owned by nobody else.
+        let server = unsafe { OwnedHandle::from_raw_handle(server.0) };
+        let client = std::fs::OpenOptions::new().write(true).open(&name).expect("connect");
+        (server, OwnedHandle::from(client))
+    }
+
+    /// Writes `bytes` with exactly one `WriteFile` call, also when `bytes` is empty.
+    fn write_once(pipe: &OwnedHandle, bytes: &[u8]) {
+        use windows::Win32::Storage::FileSystem::WriteFile;
+        let mut written = 0u32;
+        // SAFETY: the handle is open; the buffer and the out-pointer are valid for the call.
+        unsafe { WriteFile(HANDLE(pipe.as_raw_handle()), Some(bytes), Some(&mut written), None) }
+            .expect("WriteFile");
+        assert_eq!(written as usize, bytes.len());
+    }
+
+    /// Review finding 7 of WP M1-07: a zero-length write by the other end completes a read
+    /// with zero bytes, which is also how std reports the end of a pipe. Only the real end
+    /// may be reported as `Ok(0)`.
+    #[test]
+    fn a_zero_length_write_is_not_the_end_of_the_output() {
+        // First the premise, on a bare pipe: the zero-length write does arrive as `Ok(0)`.
+        let (read_end, write_end) = message_pipe("premise");
+        let (seen_tx, seen_rx) = mpsc::channel();
+        let raw = File::from(read_end);
+        std::thread::spawn(move || seen_tx.send((&raw).read(&mut [0u8; 16])));
+        std::thread::sleep(Duration::from_millis(150));
+        write_once(&write_end, b"");
+        let premise = seen_rx.recv_timeout(Duration::from_secs(5));
+        // Closing the write end releases the reader thread whatever happened.
+        drop(write_end);
+        let premise =
+            premise.expect("a zero-length write must complete a pending read").expect("read");
+        assert_eq!(premise, 0, "this test proves nothing unless the read sees zero bytes");
+
+        // Now through the reader: empty writes in between change nothing, and the end is
+        // reported once the write end is gone.
+        let (read_end, write_end) = message_pipe("reader");
+        let mut reader = OutputReader { pipe: Arc::new(OutputPipe::new(read_end)) };
+        let (all_tx, all_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut all = Vec::new();
+            let mut buf = [0u8; 16];
+            let outcome = loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break Ok(all),
+                    Ok(n) => all.extend_from_slice(&buf[..n]),
+                    Err(error) => break Err(error),
+                }
+            };
+            all_tx.send(outcome)
+        });
+        let parts: [&[u8]; 6] = [b"", b"abc", b"", b"", b"def", b""];
+        for part in parts {
+            // Each write meets a reader that is already waiting.
+            std::thread::sleep(Duration::from_millis(50));
+            write_once(&write_end, part);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(all_rx.try_recv().is_err(), "the reader must still be waiting for more");
+        drop(write_end);
+        let all =
+            all_rx.recv_timeout(Duration::from_secs(5)).expect("the reader ends").expect("read");
+        assert_eq!(all, b"abcdef");
+    }
+
+    /// Review finding 2 of WP M1-07: when the reaper of a dropped session has to discard
+    /// output because a live reader does not read, that reader gets an error from then on.
+    /// It never gets bytes from behind the gap.
+    #[test]
+    fn a_reader_never_sees_output_from_behind_what_the_reaper_discarded() {
+        unsafe extern "system" fn close_at_once(_hpc: HPCON) {}
+
+        let (read_end, write_end) = pipe().expect("pipe");
+        let output = Arc::new(OutputPipe::new(read_end));
+        let mut reader = OutputReader { pipe: Arc::clone(&output) };
+        // The fake console host numbers its output, so that a gap would show.
+        let host = std::thread::spawn(move || {
+            let mut pipe = File::from(write_end);
+            (0..20_000u32).try_for_each(|i| pipe.write_all(format!("{i:07}\n").as_bytes()))
+        });
+
+        // The reader takes the first lines, as a daemon thread would, and then stalls.
+        let mut seen = vec![0u8; 800];
+        reader.read_exact(&mut seen).expect("the first hundred lines");
+        let expected: String = (0..100u32).map(|i| format!("{i:07}\n")).collect();
+        assert_eq!(seen, expected.as_bytes());
+
+        let started = Instant::now();
+        teardown(Pcon::Open(HPCON(0x1234)), close_at_once, &output, 0);
+        assert!(started.elapsed() < Duration::from_millis(100), "teardown blocked");
+        // After the grace period the reaper discards the rest, and the fake host finishes.
+        host.join().expect("host thread").expect("the host wrote everything");
+        assert!(started.elapsed() >= DROP_READER_GRACE, "the reader was not given its grace");
+
+        let mut buf = [0u8; 64];
+        for _ in 0..3 {
+            let error = reader.read(&mut buf).expect_err("no data after a gap");
+            assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted, "{error}");
+        }
     }
 
     /// The daemon moves sessions and their pipe ends between threads, and shares a session

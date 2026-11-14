@@ -3,6 +3,7 @@
 //! product API, in the `contract` suite.)
 
 use std::ffi::OsString;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -10,8 +11,9 @@ use console_pty::conpty::{ConptyApi, ConptyError, ConptySession, SpawnConfig};
 use console_pty::pin;
 
 use crate::common::{
-    Capture, Process, TIMEOUT, Which, api, assert_no_hosts, both_builds, fixture_config,
-    host_children, inbox_findings_hold_on, measure, ms, os_build, parse_ver, wait_for_host_count,
+    Capture, Process, TIMEOUT, Which, api, assert_no_hosts, both_builds, find, fixture_config,
+    host_children, inbox_findings_hold_on, measure, ms, os_build, parse_ver, printable,
+    wait_for_host_count,
 };
 use crate::pinned::{REQUIRE_PINNED, locate, required_by, resolve};
 
@@ -219,3 +221,283 @@ fn a_failed_spawn_returns_at_once_and_leaves_no_console_host(which: Which, api: 
     assert!(failed < Duration::from_secs(1), "the failed spawn took {failed:?}");
 }
 both_builds!(failed_spawn, super::a_failed_spawn_returns_at_once_and_leaves_no_console_host);
+
+// ---------------------------------------------------------------------------------------
+// Review of WP M1-07, finding 1: nothing in an argument of cmd.exe is a command
+// ---------------------------------------------------------------------------------------
+
+fn cmd_exe() -> PathBuf {
+    let system_root = std::env::var_os("SystemRoot").expect("SystemRoot");
+    Path::new(&system_root).join("System32").join("cmd.exe")
+}
+
+/// The cross-platform fixture: its `args` command reports its arguments byte for byte.
+fn args_fixture() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_pty-fixture"))
+}
+
+/// Arguments that are commands, redirections, or variables if `cmd.exe` gets to read them.
+/// Had one of the `echo`s run, `INJECTED` would be in the output; had a redirection been
+/// honoured, a file would be in the working directory; had a variable been expanded, the
+/// argument would not arrive as it was sent.
+const HOSTILE: &[&str] = &[
+    "a&b",
+    "&echo INJECTED",
+    "&&echo INJECTED",
+    "|echo INJECTED",
+    "||echo INJECTED",
+    "\"&echo INJECTED&\"",
+    "x\" & echo INJECTED & \"y",
+    "\"",
+    "\"\"",
+    "a\"b c\"d",
+    "<in.txt",
+    ">out.txt",
+    ">>out.txt",
+    "2>err.txt",
+    "(echo INJECTED)",
+    "^",
+    "^&echo INJECTED",
+    "a^b",
+    "%OS%",
+    "%PATH%",
+    "%%OS%%",
+    "%",
+    "100%",
+    "%CD:~0,3%",
+    "%CONSOLE_T_SECRET%",
+    "!OS!",
+    "!CONSOLE_T_SECRET!",
+    "!",
+    "^!OS^!",
+    "",
+    " ",
+    "a b",
+    "tab\there",
+    "C:\\dir\\",
+    "C:\\dir with space\\",
+    "a\\\"b",
+    "\\\\",
+    "\\",
+    "@echo INJECTED",
+    ";",
+    ",",
+    "=",
+    "a=b",
+    "a,b;c",
+    "*.txt",
+    "?",
+    "~",
+    "'",
+    "`",
+    "$x",
+    "caf\u{e9} \u{2713} \u{65e5}\u{672c}",
+];
+
+/// Waits for the fixture's report `tag` (lines `TAG:<hex>`, closed by a line `TAG.`) and
+/// returns its bytes.
+fn report(cap: &Capture, tag: &str) -> Vec<u8> {
+    let end = cap.expect(&format!("{tag}.\r\n"));
+    let out = cap.snapshot();
+    let text = String::from_utf8_lossy(&out[..end]);
+    let prefix = format!("{tag}:");
+    let mut bytes = Vec::new();
+    for line in text.split('\n') {
+        // The first line of a report need not start a line of the stream: the console host
+        // puts its start-up sequence, and the title that cmd.exe sets, in front of it.
+        let line = line.trim_end_matches('\r');
+        if let Some(at) = line.rfind(&prefix) {
+            let hex = &line[at + prefix.len()..];
+            for pair in hex.as_bytes().chunks(2) {
+                let digits = std::str::from_utf8(pair).expect("hex digits");
+                bytes.push(u8::from_str_radix(digits, 16).expect("hex digits"));
+            }
+        }
+    }
+    bytes
+}
+
+/// `out` without window-title sequences (`OSC 0 ; text`, ended by ST or BEL).
+fn without_titles(out: &[u8]) -> Vec<u8> {
+    const TITLE: &[u8] = b"\x1b]0;";
+    let mut kept = Vec::new();
+    let mut rest = out;
+    while let Some(at) = find(rest, TITLE) {
+        kept.extend_from_slice(&rest[..at]);
+        let title = &rest[at + TITLE.len()..];
+        let end =
+            title.iter().position(|&byte| byte == 0x07 || byte == 0x1b).unwrap_or(title.len());
+        // Skip the terminator as well: BEL, or ESC and the backslash after it.
+        let skip = if title.get(end) == Some(&0x1b) { end + 2 } else { end + 1 };
+        rest = &title[skip.min(title.len())..];
+    }
+    kept.extend_from_slice(rest);
+    kept
+}
+
+/// Runs `cmd.exe <switches> <fixture> args <HOSTILE…>` in an empty working directory and
+/// checks that the fixture got exactly the hostile arguments and that nothing else happened.
+fn hostile_arguments_arrive_literally(api: &ConptyApi, switches: &[&str], fixture: &Path) {
+    let cwd = tempfile::tempdir().expect("tempdir");
+    let mut cfg = SpawnConfig::new(cmd_exe());
+    cfg.cwd = Some(cwd.path().to_path_buf());
+    // The caller's environment, plus a variable whose value would show an expansion.
+    let mut env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+    env.push(("CONSOLE_T_SECRET".into(), "EXPANDED".into()));
+    cfg.env = Some(env);
+    cfg.args = switches.iter().map(OsString::from).collect();
+    cfg.args.push(fixture.as_os_str().to_owned());
+    cfg.args.push("args".into());
+    cfg.args.extend(HOSTILE.iter().map(OsString::from));
+
+    let (session, reader, _input) = ConptySession::spawn(api, &cfg).expect("spawn cmd.exe");
+    let cap = Capture::start(reader);
+    let received = report(&cap, "ARGS");
+    let received: Vec<String> = received
+        .split(|&byte| byte == 0)
+        .map(|arg| String::from_utf8(arg.to_vec()).expect("UTF-8 argument"))
+        .collect();
+    // Every argument is followed by a NUL, so the split leaves one empty piece at the end.
+    let (last, received) = received.split_last().expect("at least the final piece");
+    assert_eq!(last, "", "{switches:?}");
+    assert_eq!(received, HOSTILE, "{switches:?}: the arguments must arrive as they were sent");
+
+    if switches.iter().any(|switch| switch.eq_ignore_ascii_case("/k")) {
+        // cmd.exe stays, as an interactive shell; let it reach its prompt.
+        cap.settle(Duration::from_millis(300), Duration::from_secs(3));
+        assert_eq!(session.try_wait().expect("try_wait"), None);
+    } else {
+        assert_eq!(session.wait(TIMEOUT).expect("wait"), Some(0), "{}", cap.dump());
+    }
+    // With `/k`, cmd.exe shows the command it runs in the window title. That is the command
+    // line as text, not the output of anything that ran, so titles are left out of the search.
+    let out = without_titles(&cap.snapshot());
+    assert!(find(&out, b"INJECTED").is_none(), "{switches:?}: a command ran: {}", printable(&out));
+    assert!(find(&out, b"EXPANDED").is_none(), "{switches:?}: a variable was expanded");
+    let left: Vec<_> = std::fs::read_dir(cwd.path())
+        .expect("read the working directory")
+        .map(|entry| entry.expect("entry").file_name())
+        .collect();
+    assert!(left.is_empty(), "{switches:?}: a redirection was honoured: {left:?}");
+    drop(session);
+}
+
+/// The reviewer's reproduction, and every other operator: with `cmd.exe /c`, an argument such
+/// as `a&b` used to run `b`, and `%OS%` used to be expanded.
+#[test]
+fn cmd_runs_nothing_and_expands_nothing_from_its_arguments() {
+    let Some(api) = api(Which::Pinned) else { return };
+    hostile_arguments_arrive_literally(&api, &["/d", "/c"], &args_fixture());
+    hostile_arguments_arrive_literally(&api, &["/D", "/C"], &args_fixture());
+}
+
+/// The switches the quoting relies on override what the caller asked for: delayed expansion
+/// is off although the caller wrote `/v:on`, and extensions are on although the caller wrote
+/// `/e:off` (the `%` escape needs them).
+#[test]
+fn cmd_quoting_holds_whatever_switches_the_caller_passes() {
+    let Some(api) = api(Which::Pinned) else { return };
+    hostile_arguments_arrive_literally(&api, &["/d", "/v:on", "/c"], &args_fixture());
+    hostile_arguments_arrive_literally(&api, &["/d", "/e:off", "/q", "/c"], &args_fixture());
+}
+
+/// `/k` takes a command the same way and then stays as a shell.
+#[test]
+fn cmd_k_is_quoted_like_cmd_c() {
+    let Some(api) = api(Which::Pinned) else { return };
+    hostile_arguments_arrive_literally(&api, &["/d", "/k"], &args_fixture());
+}
+
+/// The command itself may have a hostile name too: a program in a directory whose name has
+/// spaces and operators in it is run, and nothing else.
+#[test]
+fn cmd_runs_a_program_whose_path_has_operators_in_it() {
+    let Some(api) = api(Which::Pinned) else { return };
+    let dir = script_dir("odd names").join("a & b (c) %OS% ^d!");
+    std::fs::create_dir_all(&dir).expect("create the directory");
+    let fixture = dir.join("pty-fixture.exe");
+    std::fs::copy(args_fixture(), &fixture).expect("copy the fixture");
+    hostile_arguments_arrive_literally(&api, &["/d", "/c"], &fixture);
+}
+
+/// A batch script gets hostile arguments without anything in them being run on the way.
+#[test]
+fn a_batch_script_can_be_given_hostile_arguments() {
+    let Some(api) = api(Which::Pinned) else { return };
+    let dir = script_dir("hostile-batch");
+    let script = dir.join("count args.bat");
+    // The script does not look at its parameters: what a script does with them once it has
+    // them is its own business. This is about the way there.
+    std::fs::write(&script, "@echo off\r\necho SCRIPT-RAN\r\nexit /b 7\r\n")
+        .expect("write the script");
+    let mut cfg = SpawnConfig::new(cmd_exe());
+    cfg.cwd = Some(dir.clone());
+    cfg.args = vec!["/d".into(), "/c".into(), script.clone().into_os_string()];
+    cfg.args.extend(HOSTILE.iter().map(OsString::from));
+    let (session, reader, _input) = ConptySession::spawn(&api, &cfg).expect("spawn cmd.exe");
+    let cap = Capture::start(reader);
+    cap.expect("SCRIPT-RAN");
+    assert_eq!(session.wait(TIMEOUT).expect("wait"), Some(7), "{}", cap.dump());
+    let out = cap.snapshot();
+    assert!(find(&out, b"INJECTED").is_none(), "a command ran: {}", printable(&out));
+    let left: Vec<_> = std::fs::read_dir(&dir)
+        .expect("read the directory")
+        .map(|entry| entry.expect("entry").file_name())
+        .collect();
+    assert_eq!(left, [script.file_name().expect("name")], "a redirection was honoured");
+}
+
+/// What cannot be made safe is refused before anything starts, with a typed error.
+#[test]
+fn cmd_arguments_that_cannot_be_quoted_are_refused() {
+    let api = api(Which::Inbox).expect("the in-box build is always available");
+    let cases: [&[&str]; 6] = [
+        &["/d", "/c", "echo", "line\nbreak"],
+        &["/d", "/c", "echo", "carriage\rreturn"],
+        &["echo", "hello"],
+        &["/d", "&echo INJECTED", "/c", "echo", "x"],
+        &["/d/c", "echo", "x"],
+        &["/cecho", "x"],
+    ];
+    for args in cases {
+        let mut cfg = SpawnConfig::new(cmd_exe());
+        cfg.args = args.iter().map(OsString::from).collect();
+        let error = ConptySession::spawn(&api, &cfg).expect_err("must be refused");
+        assert!(matches!(error, ConptyError::InvalidArgument(_)), "{args:?}: {error:?}");
+        assert!(error.to_string().contains("cmd.exe"), "{args:?}: {error}");
+    }
+    assert_no_hosts("a refused command line must not start anything");
+}
+
+// ---------------------------------------------------------------------------------------
+// Review of WP M1-07, finding 2: a dropped session never leaves a reader a stream with holes
+// ---------------------------------------------------------------------------------------
+
+/// The session is dropped while a live reader is not reading. After two seconds the reaper
+/// discards the output so that the console host can exit. The reader, when it reads again,
+/// gets an error and no data: what it would read now comes from behind what was discarded.
+fn a_stalled_reader_gets_an_error_after_a_drop_not_a_stream_with_holes(
+    _which: Which,
+    api: &ConptyApi,
+) {
+    assert_no_hosts("before");
+    let (session, mut reader, input) =
+        ConptySession::spawn(api, &fixture_config(&["spam"])).expect("spawn");
+    // The reader takes a little, as a daemon thread would, and then stalls.
+    let mut first = [0u8; 256];
+    reader.read_exact(&mut first).expect("the first bytes");
+    std::thread::sleep(Duration::from_millis(500));
+
+    drop(session);
+    assert!(wait_for_host_count(0, TIMEOUT), "console host leaked: {:?}", host_children());
+    let mut buf = [0u8; 4096];
+    for _ in 0..3 {
+        let error = reader.read(&mut buf).expect_err("no data from behind the discarded output");
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionAborted, "{error}");
+    }
+    drop(input);
+}
+both_builds!(
+    drop_stalled_reader,
+    super::a_stalled_reader_gets_an_error_after_a_drop_not_a_stream_with_holes
+);

@@ -7,7 +7,7 @@ use std::time::Duration;
 use console_domain::ExitStatus;
 use console_pty::Pty;
 
-use crate::support::{TIMEOUT, backend, spec, start};
+use crate::support::{TIMEOUT, backend, fixture, spec, start};
 
 /// The value of `name=` in the fixture's `<<TTY …>>` line.
 fn field(line: &str, name: &str) -> String {
@@ -110,4 +110,27 @@ fn dropping_the_reader_and_writer_ends_nothing() {
     assert_eq!(pty.wait(Duration::from_secs(1)).expect("wait"), None);
     pty.kill().expect("kill");
     assert_eq!(pty.wait(TIMEOUT).expect("wait"), Some(ExitStatus::Signaled(libc::SIGKILL)));
+}
+
+/// Review finding 5 of WP M1-07: the program in a session inherits nothing but its terminal.
+/// A descriptor of the spawning process that is not close-on-exec (as `dup` makes them) is
+/// not open in the child.
+#[test]
+fn the_child_inherits_no_descriptor_but_its_terminal() {
+    use std::os::fd::AsRawFd;
+    let Some(backend) = backend() else { return };
+    let file = std::fs::File::open(fixture()).expect("open some file");
+    // SAFETY: `file` is open; `dup` returns a new descriptor without the close-on-exec flag.
+    let inheritable = unsafe { libc::dup(file.as_raw_fd()) };
+    assert!(inheritable >= 3, "dup failed: {inheritable}");
+
+    let session = start(&backend, &["fds"]);
+    let open = session.out.report("FDS");
+    // SAFETY: `inheritable` is a descriptor this test owns and closes exactly once.
+    unsafe { libc::close(inheritable) };
+    assert!(
+        open.is_empty(),
+        "the child has descriptors {open:?} open (this test left {inheritable} inheritable)"
+    );
+    assert_eq!(session.pty.wait(TIMEOUT).expect("wait"), Some(ExitStatus::Code(0)));
 }

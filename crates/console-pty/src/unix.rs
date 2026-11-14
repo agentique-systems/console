@@ -4,7 +4,10 @@
 //!
 //! Differences between Linux and macOS are handled here, behind `cfg(target_os)`:
 //!
-//! * `posix_openpt` takes `O_CLOEXEC` on Linux only; elsewhere the flag is set afterwards.
+//! * `posix_openpt` takes `O_CLOEXEC` on Linux only; elsewhere the flag is set afterwards,
+//!   which leaves a window in which a process forked by another thread inherits the master
+//!   side (see [`open_master`]). Children started here never do: every descriptor above 2 is
+//!   marked close-on-exec between fork and exec ([`close_inherited_descriptors`]).
 //! * The end of the output is `EIO` on Linux and a zero-length read on macOS.
 //! * macOS answers `EPERM` when a signal is sent to a process group that holds only zombies.
 //! * macOS drops output that has not been read yet when the last process of a session exits,
@@ -174,9 +177,14 @@ fn open_master() -> Result<OwnedFd, PtyError> {
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY;
     let master = rustix::pty::openpt(flags).map_err(PtyError::os("posix_openpt"))?;
-    // macOS's `posix_openpt` takes no `O_CLOEXEC`, so the flag is set in a second step. A
-    // process forked by another thread in between inherits the descriptor until it execs
-    // something that closes it; there is no atomic alternative on that platform.
+    // macOS's `posix_openpt` takes no `O_CLOEXEC`, so the flag is set in a second step, and
+    // there is no atomic alternative on that platform. **The race:** a process that another
+    // thread forks between the two calls inherits the master side without the flag, and
+    // keeps it across its `exec`. While such a stray copy is open, this session's terminal
+    // side never sees a hang-up when the adapter closes its own copy, and the stray process
+    // could read or write the session. Sessions started by this adapter are not affected
+    // (`close_inherited_descriptors`); a daemon that forks other children on macOS should
+    // start them with the same care (std's `Command` does not close inherited descriptors).
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     rustix::io::fcntl_setfd(&master, rustix::io::FdFlags::CLOEXEC)
         .map_err(PtyError::os("setting close-on-exec on the pty"))?;
@@ -214,9 +222,10 @@ fn winsize(size: PtySize) -> Winsize {
 /// input, output, and error. Makes the child the leader of a new session (and so of a new
 /// process group) whose controlling terminal is the pty (spec §6.6 containment).
 ///
-/// Only async-signal-safe functions are called here: `signal`, `setsid`, `ioctl`, and on
-/// macOS `open` and `close`.
+/// Only async-signal-safe functions are called here: `signal`, `setsid`, `ioctl`, the calls
+/// of [`close_inherited_descriptors`], and on macOS `open` and `close`.
 fn become_session_leader() -> io::Result<()> {
+    close_inherited_descriptors();
     for signal in RESET_SIGNALS {
         // SAFETY: `signal` is async-signal-safe; `SIG_DFL` is a valid disposition for every
         // signal in the list. The result is ignored: the call cannot fail for these signals.
@@ -236,6 +245,50 @@ fn become_session_leader() -> io::Result<()> {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     drop(rustix::fs::open(c"/dev/tty", OFlags::RDWR | OFlags::CLOEXEC, Mode::empty()));
     Ok(())
+}
+
+/// The highest descriptor number (exclusive) that [`close_inherited_descriptors`] visits
+/// one by one where the kernel cannot mark a whole range.
+const DESCRIPTOR_SCAN_LIMIT: libc::rlim_t = 65_536;
+
+/// Makes sure that the program started in the session inherits nothing but its terminal:
+/// every descriptor above 2 is marked close-on-exec (review finding 5 of WP M1-07; spec §13.2
+/// "no secrets in shell environments" applies to open files as well). Runs between fork and
+/// exec and calls only async-signal-safe functions (`syscall`, `getrlimit`, `fcntl`).
+///
+/// The descriptors are marked, not closed: std reports a failed `exec` to the parent through
+/// a pipe that must stay open until the `exec` has happened.
+///
+/// * **Linux 5.11 and later:** one `close_range(3, ∞, CLOSE_RANGE_CLOEXEC)` call covers every
+///   descriptor.
+/// * **Older Linux, macOS, and others:** each descriptor from 3 up to the process's
+///   descriptor limit is marked with `fcntl`. The scan is bounded by
+///   [`DESCRIPTOR_SCAN_LIMIT`]: with a higher limit, descriptors numbered 65536 and above
+///   are not covered.
+fn close_inherited_descriptors() {
+    #[cfg(target_os = "linux")]
+    {
+        const CLOSE_RANGE_CLOEXEC: libc::c_uint = 4;
+        let first: libc::c_uint = 3;
+        // SAFETY: a system call that takes three integers and touches no memory. It is made
+        // through `syscall` because C libraries older than the kernel feature have no
+        // wrapper for it; an unknown call or flag fails with ENOSYS or EINVAL.
+        let marked = unsafe {
+            libc::syscall(libc::SYS_close_range, first, libc::c_uint::MAX, CLOSE_RANGE_CLOEXEC)
+        };
+        if marked == 0 {
+            return;
+        }
+    }
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: `limit` is a valid `rlimit` for the call to fill in.
+    let known = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } == 0;
+    let end = if known { limit.rlim_cur.min(DESCRIPTOR_SCAN_LIMIT) } else { 1024 };
+    for descriptor in 3..end as libc::c_int {
+        // SAFETY: F_SETFD only sets the close-on-exec flag of an open descriptor and fails
+        // with EBADF for a number that is not open; nothing else can happen.
+        unsafe { libc::fcntl(descriptor, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
 }
 
 /// Types the failures of `exec` that `Pty::spawn` could not rule out beforehand.
@@ -426,7 +479,10 @@ impl Pty {
             // macOS answers EPERM for a group that holds only zombies; the group is this
             // adapter's own, so on that platform there is no other reason for the error.
             #[cfg(any(target_os = "macos", target_os = "ios"))]
-            Err(Errno::PERM) => Ok(()),
+            Err(Errno::PERM) => {
+                tracing::debug!(pid = self.pid(), op, "pty: EPERM, taken as an empty group");
+                Ok(())
+            }
             Err(errno) => Err(PtyError::os(op)(errno)),
         }
     }
@@ -475,12 +531,20 @@ impl Drop for Pty {
         if !state.pid_released {
             // Whether or not the child itself has exited, the group may still have members.
             match rustix::process::kill_process_group(self.pid, Signal::KILL) {
-                Ok(()) | Err(Errno::SRCH | Errno::PERM) => {}
+                Ok(()) | Err(Errno::SRCH) => {}
+                // Expected on macOS for a group that holds only zombies; anywhere else it
+                // means that something is left running. Never silent either way.
+                Err(Errno::PERM) if cfg!(any(target_os = "macos", target_os = "ios")) => {
+                    tracing::debug!(
+                        pid = self.pid(),
+                        "pty drop: EPERM from kill, taken as an empty process group"
+                    );
+                }
                 Err(errno) => {
                     tracing::warn!(
                         pid = self.pid(),
                         error = %errno,
-                        "pty drop: cannot kill the process group"
+                        "pty drop: cannot kill the process group; processes may be left"
                     );
                 }
             }

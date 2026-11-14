@@ -104,8 +104,8 @@ pub(crate) fn spawn(
         Pty {
             session,
             size: Mutex::new(spec.size),
-            kill_sent: AtomicBool::new(false),
             hangup_sent: AtomicBool::new(false),
+            interrupt_sent: AtomicBool::new(false),
         },
         Reader {
             inner: output,
@@ -139,10 +139,10 @@ fn spawn_error(error: ConptyError, spec: &SpawnSpec) -> PtyError {
 pub(crate) struct Pty {
     session: ConptySession,
     size: Mutex<PtySize>,
-    /// `kill` was called while the child was still running.
-    kill_sent: AtomicBool,
     /// `terminate` was called while the child was still running.
     hangup_sent: AtomicBool,
+    /// `interrupt` was called while the child was still running.
+    interrupt_sent: AtomicBool,
 }
 
 impl Pty {
@@ -166,6 +166,9 @@ impl Pty {
         if self.session.is_closed() {
             return Err(PtyError::Closed);
         }
+        if self.session.try_wait()?.is_none() {
+            self.interrupt_sent.store(true, Ordering::SeqCst);
+        }
         self.session.write_input(b"\x03").map_err(|source| {
             if source.kind() == io::ErrorKind::BrokenPipe {
                 // The console host is gone: there is no terminal to press Ctrl-C in.
@@ -184,19 +187,8 @@ impl Pty {
     }
 
     pub(crate) fn kill(&self) -> Result<(), PtyError> {
-        // Set before the call so that a concurrent `wait` never sees the exit without it.
-        let was_running = self.session.try_wait()?.is_none();
-        let already_sent = self.kill_sent.load(Ordering::SeqCst);
-        if was_running {
-            self.kill_sent.store(true, Ordering::SeqCst);
-        }
-        if let Err(error) = self.session.kill() {
-            if was_running && !already_sent {
-                self.kill_sent.store(false, Ordering::SeqCst);
-            }
-            return Err(error.into());
-        }
-        Ok(())
+        // No bookkeeping: the job's exit code says by itself that this happened.
+        Ok(self.session.kill()?)
     }
 
     pub(crate) fn try_wait(&self) -> Result<Option<ExitStatus>, PtyError> {
@@ -211,20 +203,25 @@ impl Pty {
     fn status(&self, code: u32) -> ExitStatus {
         exit_status(
             code,
-            self.kill_sent.load(Ordering::SeqCst),
             self.hangup_sent.load(Ordering::SeqCst),
+            self.interrupt_sent.load(Ordering::SeqCst),
         )
     }
 }
 
-fn exit_status(code: u32, kill_sent: bool, hangup_sent: bool) -> ExitStatus {
-    if code == STATUS_CONTROL_C_EXIT {
-        ExitStatus::Signaled(if hangup_sent { SIGHUP } else { SIGINT })
-    } else if code == KILL_EXIT_CODE && kill_sent {
-        ExitStatus::Signaled(SIGKILL)
-    } else {
-        // Exit codes are unsigned on Windows; the domain keeps the same 32 bits.
-        ExitStatus::Code(code as i32)
+/// `Signaled` is reported only for what this adapter did to the session: the job's own exit
+/// code after a forced end, and the console's "ended by a control event" code after this
+/// adapter closed the console or sent Ctrl-C. A program that returns `0xC000013A` on its own,
+/// or that the user interrupts by typing Ctrl-C, reports that number as its code.
+fn exit_status(code: u32, hangup_sent: bool, interrupt_sent: bool) -> ExitStatus {
+    // Exit codes are unsigned on Windows; the domain keeps the same 32 bits.
+    let own_code = ExitStatus::Code(code as i32);
+    match code {
+        // No program returns this by accident (see `KILL_EXIT_CODE`).
+        KILL_EXIT_CODE => ExitStatus::Signaled(SIGKILL),
+        STATUS_CONTROL_C_EXIT if hangup_sent => ExitStatus::Signaled(SIGHUP),
+        STATUS_CONTROL_C_EXIT if interrupt_sent => ExitStatus::Signaled(SIGINT),
+        _ => own_code,
     }
 }
 
@@ -260,8 +257,9 @@ impl Reader {
             if self.ended {
                 return Ok(0);
             }
-            // `OutputReader` reports the broken pipe of a console host that has exited as a
-            // zero-length read: the end of the output.
+            // `OutputReader` returns zero only at the real end of the output (a console
+            // host that has exited), never for a zero-length write of the host; and it fails
+            // once the reaper of a dropped session has discarded output.
             let n = self.inner.read(buf)?;
             if self.filter.is_decided() {
                 // The steady state: bytes go straight into the caller's buffer.
@@ -320,16 +318,24 @@ mod tests {
 
     #[test]
     fn exit_codes_map_to_the_domain_status() {
-        // A program's own exit codes, including the code a kill would give, stay codes.
+        // A program's own exit codes stay codes, whatever the adapter did meanwhile. Exit
+        // code 1 in particular is not a kill (review finding 3 of WP M1-07).
         assert_eq!(exit_status(0, false, false), ExitStatus::Code(0));
+        assert_eq!(exit_status(1, true, true), ExitStatus::Code(1));
         assert_eq!(exit_status(7, true, true), ExitStatus::Code(7));
-        assert_eq!(exit_status(KILL_EXIT_CODE, false, false), ExitStatus::Code(1));
         assert_eq!(exit_status(0xFFFF_FFFF, false, false), ExitStatus::Code(-1));
-        // Ended by the adapter or by the console.
-        assert_eq!(exit_status(KILL_EXIT_CODE, true, false), ExitStatus::Signaled(9));
-        assert_eq!(exit_status(STATUS_CONTROL_C_EXIT, false, false), ExitStatus::Signaled(2));
-        assert_eq!(exit_status(STATUS_CONTROL_C_EXIT, false, true), ExitStatus::Signaled(1));
-        // The close event won the race against a later kill.
+        // The job's exit code is distinctive, so it alone says "forced end".
+        assert_ne!(KILL_EXIT_CODE, 1);
+        assert_eq!(exit_status(KILL_EXIT_CODE, false, false), ExitStatus::Signaled(9));
+        // The control-event code is a signal only if this adapter sent the event.
+        assert_eq!(
+            exit_status(STATUS_CONTROL_C_EXIT, false, false),
+            ExitStatus::Code(STATUS_CONTROL_C_EXIT as i32),
+            "a self-exit with this code is not a signal from the adapter"
+        );
+        assert_eq!(exit_status(STATUS_CONTROL_C_EXIT, false, true), ExitStatus::Signaled(2));
+        assert_eq!(exit_status(STATUS_CONTROL_C_EXIT, true, false), ExitStatus::Signaled(1));
+        // Closing the console is the later and stronger of the two.
         assert_eq!(exit_status(STATUS_CONTROL_C_EXIT, true, true), ExitStatus::Signaled(1));
     }
 }

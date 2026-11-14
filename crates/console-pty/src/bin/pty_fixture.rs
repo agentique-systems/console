@@ -11,6 +11,8 @@
 //! | `write HEX…` | write each hex-decoded argument with one write call, then exit 0 |
 //! | `burst BYTES` | write BYTES bytes of numbered 64-byte lines as fast as possible, then exit 0 at once |
 //! | `env` | report the working directory (`CWD`) and the complete environment (`ENV`) |
+//! | `args [ARG…]` | report the arguments after `args`, each followed by a NUL (`ARGS`) |
+//! | `fds` | POSIX only: report the open descriptors from 3 to 255, one byte each (`FDS`) |
 //! | `echo-input` | print `<<READY>>`, read raw input up to `<<END>>`, report it (`IN`), exit 0 |
 //! | `watch [--stubborn] [--spawn-child]` | print `<<SIZE CxR>>` and `<<READY>>`; then report resizes (`<<SIZE CxR>>`), interrupts (`<<INTERRUPT>>`), and a hang-up (`<<HANGUP>>`, exit 3); `q` on the input prints `<<QUIT>>` and exits 0 |
 //! | `tty` | POSIX only: report the session, process group, controlling terminal, and UTF-8 mode |
@@ -51,6 +53,8 @@ fn run() -> i32 {
         "write" => write(rest),
         "burst" => burst(rest),
         "env" => env(),
+        "args" => args_report(rest),
+        "fds" => fds(),
         "echo-input" => echo_input(),
         "watch" => watch(rest),
         "tty" => tty(),
@@ -189,6 +193,27 @@ fn env() -> i32 {
     } else {
         EXIT_TERMINAL
     }
+}
+
+fn args_report(args: &[String]) -> i32 {
+    let Some(out) = sys::Out::open() else { return EXIT_TERMINAL };
+    let mut bytes = Vec::new();
+    for arg in args {
+        bytes.extend_from_slice(arg.as_bytes());
+        bytes.push(0);
+    }
+    if report(&out, "ARGS", &bytes) { 0 } else { EXIT_TERMINAL }
+}
+
+#[cfg(unix)]
+fn fds() -> i32 {
+    let Some(out) = sys::Out::open() else { return EXIT_TERMINAL };
+    if report(&out, "FDS", &sys::open_descriptors()) { 0 } else { EXIT_TERMINAL }
+}
+
+#[cfg(not(unix))]
+fn fds() -> i32 {
+    EXIT_USAGE
 }
 
 fn echo_input() -> i32 {
@@ -420,6 +445,12 @@ mod sys {
                 Err(_) => return super::EXIT_TERMINAL,
             }
         }
+    }
+
+    /// The descriptors from 3 to 255 that are open in this process.
+    pub(crate) fn open_descriptors() -> Vec<u8> {
+        // SAFETY: F_GETFD reads the flags of a descriptor and fails for one that is not open.
+        (3..=255u8).filter(|&fd| unsafe { libc::fcntl(fd.into(), libc::F_GETFD) } != -1).collect()
     }
 
     /// Whether the terminal on standard input is in UTF-8 mode (`IUTF8`), where that exists.

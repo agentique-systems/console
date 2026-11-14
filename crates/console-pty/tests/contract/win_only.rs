@@ -229,3 +229,87 @@ fn an_empty_environment_is_passed_as_it_is() {
     assert!(reported.is_empty(), "{}", printable(&reported));
     assert_eq!(session.pty.wait(TIMEOUT).expect("wait"), Some(ExitStatus::Code(0)));
 }
+
+// ---------------------------------------------------------------------------------------
+// Review of WP M1-07: cmd.exe arguments, and exit statuses that are not signals
+// ---------------------------------------------------------------------------------------
+
+/// Finding 1, through the product API: arguments of `cmd.exe /c` are data. Nothing in them
+/// is run, and no variable is expanded.
+#[test]
+fn cmd_arguments_are_data_not_commands() {
+    let Some(backend) = backend() else { return };
+    let cwd = tempfile::tempdir().expect("tempdir");
+    let hostile = [
+        "a&b",
+        "&echo INJECTED",
+        "x\" & echo INJECTED & \"y",
+        "|echo INJECTED",
+        ">out.txt",
+        "(echo INJECTED)",
+        "^&echo INJECTED",
+        "%CONSOLE_T_SECRET%",
+        "!CONSOLE_T_SECRET!",
+        "%SystemRoot%",
+        "a b",
+        "",
+    ];
+    let system_root = std::env::var_os("SystemRoot").expect("SystemRoot");
+    let mut launch = spec(&[]);
+    launch.program = Path::new(&system_root).join("System32").join("cmd.exe").into_os_string();
+    launch.cwd = Some(cwd.path().to_path_buf());
+    launch.env.push(("CONSOLE_T_SECRET".into(), "EXPANDED".into()));
+    launch.args = vec!["/d".into(), "/c".into(), crate::support::fixture(), "args".into()];
+    launch.args.extend(hostile.iter().map(OsString::from));
+    let session = start_spec(&backend, &launch);
+
+    let received = session.out.report("ARGS");
+    let received: Vec<&[u8]> = received.split(|&byte| byte == 0).collect();
+    let expected: Vec<&[u8]> = hostile.iter().map(|arg| arg.as_bytes()).chain([&b""[..]]).collect();
+    assert_eq!(received, expected, "the arguments must arrive as they were sent");
+    assert_eq!(session.pty.wait(TIMEOUT).expect("wait"), Some(ExitStatus::Code(0)));
+    let out = session.out.snapshot();
+    assert!(find(&out, b"INJECTED").is_none(), "a command ran: {}", printable(&out));
+    assert!(find(&out, b"EXPANDED").is_none(), "a variable was expanded: {}", printable(&out));
+    assert_eq!(std::fs::read_dir(cwd.path()).expect("read_dir").count(), 0, "a file was made");
+
+    // A line break cannot be made safe: refused, with a typed error.
+    launch.args.push("line\nbreak".into());
+    let error = console_pty::Pty::spawn(&backend, &launch).map(|_| ()).expect_err("refused");
+    assert!(matches!(error, PtyError::InvalidArgument(_)), "{error:?}");
+}
+
+/// Finding 3: exit code 1 is a program's own, also when `kill` is called around its exit.
+/// Only the job's distinctive exit code is reported as `Signaled(9)`.
+#[test]
+fn an_exit_code_of_one_is_not_a_kill() {
+    let Some(backend) = backend() else { return };
+    for _ in 0..5 {
+        let session = start(&backend, &["exit", "1"]);
+        // As close to the exit as a caller can get, on either side of it.
+        session.pty.kill().expect("kill");
+        let status = session.pty.wait(TIMEOUT).expect("wait").expect("ended");
+        assert!(
+            matches!(status, ExitStatus::Code(1) | ExitStatus::Signaled(9)),
+            "either the program's own code or the kill, never a mix: {status:?}"
+        );
+    }
+    let session = start(&backend, &["exit", "1"]);
+    assert_eq!(session.pty.wait(TIMEOUT).expect("wait"), Some(ExitStatus::Code(1)));
+    session.pty.kill().expect("kill after the end");
+    assert_eq!(session.pty.try_wait().expect("try_wait"), Some(ExitStatus::Code(1)));
+}
+
+/// Finding 3: a program that ends with the console's control-event code without this adapter
+/// having sent the event (here: Ctrl-C typed by the user, through the writer) reports that
+/// code. `Signaled` is for what `interrupt`, `terminate`, and `kill` did.
+#[test]
+fn ctrl_c_typed_by_the_user_is_an_exit_code_not_a_signal() {
+    use std::io::Write;
+    let Some(backend) = backend() else { return };
+    let mut session = start(&backend, &["idle", "--announce"]);
+    session.out.expect("<<IDLE>>");
+    session.input.write_all(b"\x03").expect("type Ctrl-C");
+    let control_c_exit = 0xC000_013A_u32 as i32;
+    assert_eq!(session.pty.wait(TIMEOUT).expect("wait"), Some(ExitStatus::Code(control_c_exit)));
+}

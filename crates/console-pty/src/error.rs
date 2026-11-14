@@ -27,11 +27,13 @@ pub enum PtyError {
     CwdNotFound(PathBuf),
 
     /// The program is a batch script (`.bat`, `.cmd`). Windows runs those through `cmd.exe`,
-    /// whose command-line rules make the standard argument quoting unsafe. Start
-    /// `cmd.exe /d /c …` explicitly, with quoting made for `cmd.exe`. Windows only.
+    /// whose command-line rules make the standard argument quoting unsafe. Start `cmd.exe`
+    /// with the arguments `/d /c <script> <arguments…>` instead: for `cmd.exe` the adapter
+    /// quotes the arguments so that nothing in them is read as a command (see
+    /// `SpawnSpec::args`). Windows only.
     #[error(
-        "{0} is a batch script: start cmd.exe with `/d /c` explicitly and quote the script's \
-         arguments for cmd.exe"
+        "{0} is a batch script: start cmd.exe explicitly, with the arguments `/d /c <script> \
+         <arguments…>`"
     )]
     BatchScript(PathBuf),
 
