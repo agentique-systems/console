@@ -11,7 +11,6 @@ publish.workspace = true
 console-domain.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
-tracing.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true

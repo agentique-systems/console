@@ -14,7 +14,9 @@
 //!   remote shell (SSH), and its path would name an unrelated local file. When the hostname of
 //!   the environment is not known, only the empty host and `localhost` are accepted. On Windows
 //!   this also means `file://server/share/x` is never turned into `\\server\share\x`.
-//! - Percent escapes are decoded; the result must be UTF-8 without NUL. A lone `%` is an error.
+//! - Percent escapes are decoded; the result must be UTF-8. A lone `%` is an error. A decoded
+//!   path that contains a control character (NUL, the C0 set including line feed and escape,
+//!   DEL, the C1 set) is an error in every environment ([`PathError::InvalidCharacter`]).
 //!   Characters that should have been escaped but were not (spaces, non-ASCII) are taken
 //!   literally, because several shells' OSC 7 hooks do not escape.
 //! - A query or a fragment is an error ([`PathError::UriQueryOrFragment`]).
@@ -91,8 +93,10 @@ pub fn resolve_file_uri_as(
     }
 
     let path = percent_decode(raw_path)?;
-    if path.contains('\0') {
-        return Err(PathError::InvalidCharacter { ch: '\0' });
+    // The URI is PTY output. A path with a control character (NUL, C0, DEL, C1) is refused for
+    // every environment: shown or typed back into a terminal it would act as a control.
+    if let Some(ch) = path.chars().find(|ch| ch.is_control()) {
+        return Err(PathError::InvalidCharacter { ch });
     }
 
     match (env, style) {
@@ -240,7 +244,6 @@ mod tests {
             ("file://localhost/home/u/app", None, "/home/u/app"),
             ("file://ubuntu-box/", Some("ubuntu-box"), "/"),
             ("file://ubuntu-box/home/u/a%20b/%E6%96%87", Some("ubuntu-box"), "/home/u/a b/文"),
-            ("file://ubuntu-box/home/u/a%0Ab", Some("ubuntu-box"), "/home/u/a\nb"),
             ("file://ubuntu-box/home/u/100%25", Some("ubuntu-box"), "/home/u/100%"),
             // Kept as reported: nothing is normalised.
             ("file://ubuntu-box/home/u/../v//x/", Some("ubuntu-box"), "/home/u/../v//x/"),
@@ -334,6 +337,41 @@ mod tests {
         }
         assert_eq!(resolve("file:///home/%FF%FE"), Err(PathError::NotUnicode));
         assert_eq!(resolve("file:///home/a%00b"), Err(PathError::InvalidCharacter { ch: '\0' }));
+    }
+
+    #[test]
+    fn control_characters_in_a_decoded_path_are_refused_in_every_environment() {
+        let cases = [
+            ("file:///home/u/a%0Ab", '\n'),
+            ("file:///home/u/a%0Db", '\r'),
+            ("file:///home/u/a%09b", '\t'),
+            ("file:///home/u/a%1B%5D0;x%07", '\u{1b}'),
+            ("file:///home/u/a%03", '\u{3}'),
+            ("file:///home/u/a%7Fb", '\u{7f}'),
+            ("file:///home/u/a%C2%9Bb", '\u{9b}'),
+            ("file:///home/u/a%00b", '\0'),
+            // Not escaped at all.
+            ("file:///home/u/a\nb", '\n'),
+            ("file:///home/u/a\u{1b}[31m", '\u{1b}'),
+            ("file:///C:/src/a%0Ab", '\n'),
+        ];
+        for (uri, ch) in cases {
+            for style in [HostPathStyle::Windows, HostPathStyle::Posix] {
+                for env in [ExecEnv::Host, ubuntu()] {
+                    assert_eq!(
+                        resolve_file_uri_as(uri, &env, None, style),
+                        Err(PathError::InvalidCharacter { ch }),
+                        "{uri:?} {env:?} {style:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn queries_and_fragments_are_refused_unless_escaped() {
+        let resolve =
+            |uri| resolve_file_uri_as(uri, &ubuntu(), Some("box"), HostPathStyle::Windows);
         for uri in ["file:///home/u/x.rs#L10", "file:///home/u/x?y=1", "file://box/x?#"] {
             assert_eq!(resolve(uri), Err(PathError::UriQueryOrFragment), "{uri}");
         }
@@ -374,7 +412,7 @@ mod tests {
     proptest! {
         /// Any absolute POSIX path survives encoding and resolution unchanged.
         #[test]
-        fn encoded_posix_paths_round_trip(tail in "[^\\x00]{0,40}") {
+        fn encoded_posix_paths_round_trip(tail in "\\PC{0,40}") {
             let path = format!("/{tail}");
             let uri = format!("file://box{}", percent_encode(&path));
             let resolved = resolve_file_uri_as(&uri, &ubuntu(), Some("box"), HostPathStyle::Windows);

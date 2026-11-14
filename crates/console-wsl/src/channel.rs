@@ -140,7 +140,10 @@ pub enum TranslateDirection {
 
 /// What a [`Spawn`] request carries: the launch spec of a session in the distribution's own
 /// syntax (spec §6.6 "explicit Launch Spec").
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` prints the names of the environment overrides and never their values: a value may be
+/// the CROP token of the session (spec §8.2) or another secret.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Spawn {
     /// Identifier the daemon chose for the new session. It must not be in use on this channel.
     pub session: ChannelSession,
@@ -161,6 +164,22 @@ pub struct Spawn {
     /// Session nonce for the injected shell integration (spec §5.4); `None` when integration
     /// is disabled for the surface.
     pub nonce: Option<Nonce>,
+}
+
+impl fmt::Debug for Spawn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let env_names: Vec<&str> = self.env.iter().map(|(name, _)| name.as_str()).collect();
+        f.debug_struct("Spawn")
+            .field("session", &self.session)
+            .field("program", &self.program)
+            .field("args", &self.args)
+            .field("cwd", &self.cwd)
+            .field("env_names", &env_names)
+            .field("size", &self.size)
+            .field("window", &self.window)
+            .field("nonce", &self.nonce)
+            .finish()
+    }
 }
 
 /// Daemon → host.
@@ -229,8 +248,9 @@ pub struct Ready {
     /// The distribution's hostname, which its sessions put into `file://` URIs
     /// (spec §11.3; see [`crate::uri`]).
     pub hostname: String,
-    /// Numeric user the host runs as. The daemon refuses a host that reports 0
-    /// (spec §6.8 "never as root").
+    /// Numeric user the host runs as. Never 0: [`HostCodec::decode_event`] refuses a `Ready`
+    /// from a host that runs as root with [`HostChannelError::RootHost`] (spec §6.8 "never as
+    /// root"; the install plan already refuses root before the host is started).
     pub uid: u32,
     /// Name of that user.
     pub user: String,
@@ -393,6 +413,10 @@ pub enum HostChannelError {
     /// A second handshake frame arrived.
     #[error("a second handshake frame")]
     DuplicateHandshake,
+    /// The host reports that it runs as root (user ID 0). The daemon never uses such a host
+    /// (spec §6.8 "never as root"); it closes the channel, which ends the host.
+    #[error("the session host runs as root")]
+    RootHost,
 }
 
 // Kind bytes. Messages and events use disjoint ranges, so a frame fed to the wrong decoder is
@@ -472,12 +496,19 @@ impl HostCodec {
 
     /// Appends bytes read from the pipe. Call a `decode_*` method until it returns `Ok(None)`
     /// before feeding more, so that the buffer stays near one frame in size.
-    pub fn feed(&mut self, bytes: &[u8]) {
+    ///
+    /// A codec that has failed takes no more input: it buffers nothing and returns the error it
+    /// failed with.
+    pub fn feed(&mut self, bytes: &[u8]) -> Result<(), HostChannelError> {
+        if let Some(error) = &self.failed {
+            return Err(error.clone());
+        }
         if self.consumed > 0 && self.consumed >= self.received.len() / 2 {
             self.received.drain(..self.consumed);
             self.consumed = 0;
         }
         self.received.extend_from_slice(bytes);
+        Ok(())
     }
 
     /// Call when the pipe reports end of stream: an error if it ended inside a frame.
@@ -968,7 +999,10 @@ fn read_event(kind: u8, r: &mut Reader<'_>) -> Result<HostEvent, HostChannelErro
                 _ => return Err(r.malformed("unknown architecture")),
             },
             hostname: r.text()?,
-            uid: r.u32()?,
+            uid: match r.u32()? {
+                0 => return Err(HostChannelError::RootHost),
+                uid => uid,
+            },
             user: r.text()?,
             home: r.text()?,
             shell: r.text()?,
@@ -1103,7 +1137,7 @@ mod tests {
                 version: HOST_PROTOCOL_VERSION,
                 arch: HostArch::Aarch64,
                 hostname: String::new(),
-                uid: 0,
+                uid: u32::MAX,
                 user: String::new(),
                 home: String::new(),
                 shell: String::new(),
@@ -1199,7 +1233,7 @@ mod tests {
         let mut expected = vec![hello()];
         expected.extend(later_messages());
         let mut codec = HostCodec::new();
-        codec.feed(&encode_messages(&expected));
+        codec.feed(&encode_messages(&expected)).unwrap();
         assert_eq!(drain_messages(&mut codec), expected);
         assert_eq!(codec.buffered(), 0);
         assert_eq!(codec.finish(), Ok(()));
@@ -1211,7 +1245,7 @@ mod tests {
             let mut expected = vec![first];
             expected.extend(later_events());
             let mut codec = HostCodec::new();
-            codec.feed(&encode_events(&expected));
+            codec.feed(&encode_events(&expected)).unwrap();
             assert_eq!(drain_events(&mut codec), expected);
             assert_eq!(codec.finish(), Ok(()));
         }
@@ -1262,7 +1296,7 @@ mod tests {
         // The payload appears verbatim on the wire.
         assert!(wire.windows(data.len()).any(|window| window == data));
         let mut codec = HostCodec::new();
-        codec.feed(&wire);
+        codec.feed(&wire).unwrap();
         let events = drain_events(&mut codec);
         let HostEvent::Output { data: decoded, .. } = &events[1] else { panic!("{events:?}") };
         assert_eq!(decoded.0, data);
@@ -1284,11 +1318,25 @@ mod tests {
                 "{:?}",
                 HostMessage::Spawn(Spawn { nonce: Some(Nonce(secret.into())), ..spawn() })
             ),
+            // Environment values may carry the CROP token: names only.
+            format!(
+                "{:?}",
+                HostMessage::Spawn(Spawn {
+                    env: vec![
+                        ("CONSOLE_CROP_TOKEN".into(), secret.into()),
+                        ("TERM".into(), "xterm-256color".into()),
+                    ],
+                    ..spawn()
+                })
+            ),
         ];
-        for text in texts {
+        for text in &texts {
             assert!(!text.contains("hunter2"), "{text}");
             assert!(!text.contains("104, 117"), "{text}");
         }
+        assert!(texts[3].contains(r#"env_names: ["CONSOLE_CROP_TOKEN", "TERM"]"#), "{}", texts[3]);
+        assert!(!texts[3].contains("xterm-256color"), "{}", texts[3]);
+        assert!(texts[2].contains("Nonce(<redacted>)"), "{}", texts[2]);
         assert_eq!(format!("{:?}", RawBytes(vec![1, 2, 3])), "RawBytes(3 bytes)");
     }
 
@@ -1296,25 +1344,31 @@ mod tests {
     fn an_oversized_frame_is_rejected_from_its_header() {
         let mut codec = HostCodec::with_max_frame_len(64);
         // Only the four header bytes arrive; the declared payload never does.
-        codec.feed(&65u32.to_be_bytes());
+        codec.feed(&65u32.to_be_bytes()).unwrap();
         let error = HostChannelError::FrameTooLarge { len: 65, max: 64 };
         assert_eq!(codec.decode_event(), Err(error.clone()));
-        // The codec stays failed and holds nothing.
-        codec.feed(&encode_events(&[ready()]));
+        // The codec stays failed: it refuses further input and buffers none of it.
+        assert_eq!(codec.buffered(), 0);
+        assert_eq!(codec.feed(&encode_events(&[ready()])), Err(error.clone()));
+        assert_eq!(codec.feed(&[0; 4096]), Err(error.clone()));
+        assert_eq!(codec.buffered(), 0);
+        assert!(codec.received.is_empty());
         assert_eq!(codec.decode_event(), Err(error.clone()));
         assert_eq!(codec.finish(), Err(error));
 
         // A frame exactly at the limit is accepted.
         let mut codec = HostCodec::with_max_frame_len(9);
-        codec.feed(&encode_messages(&[
-            hello(),
-            HostMessage::Ack { session: ChannelSession(1), bytes: 1 },
-        ]));
+        codec
+            .feed(&encode_messages(&[
+                hello(),
+                HostMessage::Ack { session: ChannelSession(1), bytes: 1 },
+            ]))
+            .unwrap();
         assert_eq!(drain_messages(&mut codec).len(), 2);
 
         // What `wsl.exe` prints when it fails (UTF-16 text) is refused at once.
         let mut codec = HostCodec::new();
-        codec.feed(&[b'T', 0, b'h', 0, b'e', 0]);
+        codec.feed(&[b'T', 0, b'h', 0, b'e', 0]).unwrap();
         assert_eq!(
             codec.decode_event(),
             Err(HostChannelError::FrameTooLarge { len: 0x5400_6800, max: DEFAULT_MAX_FRAME_LEN })
@@ -1344,7 +1398,7 @@ mod tests {
             encode_events(&[ready(), HostEvent::Spawned { session: ChannelSession(1), pid: 2 }]);
         for cut in 1..wire.len() {
             let mut codec = HostCodec::new();
-            codec.feed(&wire[..cut]);
+            codec.feed(&wire[..cut]).unwrap();
             let decoded = drain_events(&mut codec);
             assert!(decoded.len() < 2, "cut at {cut}");
             let buffered = codec.buffered();
@@ -1359,7 +1413,7 @@ mod tests {
                 );
             }
             // The rest completes the stream.
-            codec.feed(&wire[cut..]);
+            codec.feed(&wire[cut..]).unwrap();
             assert_eq!(decoded.len() + drain_events(&mut codec).len(), 2);
             assert_eq!(codec.finish(), Ok(()));
         }
@@ -1372,8 +1426,8 @@ mod tests {
         let payload = &wire[HEADER_LEN..];
         for len in 1..payload.len() {
             let mut codec = HostCodec::new();
-            codec.feed(&encode_events(&[ready()]));
-            codec.feed(&frame(&payload[..len]));
+            codec.feed(&encode_events(&[ready()])).unwrap();
+            codec.feed(&frame(&payload[..len])).unwrap();
             assert_eq!(codec.decode_event(), Ok(Some(ready())));
             assert_eq!(
                 codec.decode_event(),
@@ -1387,8 +1441,8 @@ mod tests {
         let mut long = payload.to_vec();
         long.push(0);
         let mut codec = HostCodec::new();
-        codec.feed(&encode_events(&[ready()]));
-        codec.feed(&frame(&long));
+        codec.feed(&encode_events(&[ready()])).unwrap();
+        codec.feed(&frame(&long)).unwrap();
         codec.decode_event().unwrap();
         assert_eq!(
             codec.decode_event(),
@@ -1413,8 +1467,8 @@ mod tests {
         ];
         for (payload, what) in cases {
             let mut codec = HostCodec::new();
-            codec.feed(&encode_events(&[ready()]));
-            codec.feed(&frame(payload));
+            codec.feed(&encode_events(&[ready()])).unwrap();
+            codec.feed(&frame(payload)).unwrap();
             codec.decode_event().unwrap();
             assert_eq!(
                 codec.decode_event(),
@@ -1438,8 +1492,8 @@ mod tests {
         ];
         for (payload, what) in cases {
             let mut codec = HostCodec::new();
-            codec.feed(&encode_messages(&[hello()]));
-            codec.feed(&frame(payload));
+            codec.feed(&encode_messages(&[hello()])).unwrap();
+            codec.feed(&frame(payload)).unwrap();
             codec.decode_message().unwrap();
             assert_eq!(
                 codec.decode_message(),
@@ -1453,8 +1507,8 @@ mod tests {
     fn an_unknown_kind_is_an_error() {
         for kind in [0x00, 0x09, 0x7f, 0x80, 0x89, 0xff, MSG_INPUT, MSG_SHUTDOWN] {
             let mut codec = HostCodec::new();
-            codec.feed(&encode_events(&[ready()]));
-            codec.feed(&frame(&[kind, 0, 0, 0, 0]));
+            codec.feed(&encode_events(&[ready()])).unwrap();
+            codec.feed(&frame(&[kind, 0, 0, 0, 0])).unwrap();
             codec.decode_event().unwrap();
             assert_eq!(
                 codec.decode_event(),
@@ -1464,13 +1518,13 @@ mod tests {
         }
         // The host's decoder refuses events in the same way.
         let mut codec = HostCodec::new();
-        codec.feed(&encode_messages(&[hello()]));
-        codec.feed(&frame(&[EV_OUTPUT, 0, 0, 0, 0]));
+        codec.feed(&encode_messages(&[hello()])).unwrap();
+        codec.feed(&frame(&[EV_OUTPUT, 0, 0, 0, 0])).unwrap();
         codec.decode_message().unwrap();
         assert_eq!(codec.decode_message(), Err(HostChannelError::UnknownKind { kind: EV_OUTPUT }));
         // A frame without a kind.
         let mut codec = HostCodec::new();
-        codec.feed(&[0, 0, 0, 0]);
+        codec.feed(&[0, 0, 0, 0]).unwrap();
         assert_eq!(codec.decode_event(), Err(HostChannelError::EmptyFrame));
     }
 
@@ -1482,21 +1536,23 @@ mod tests {
 
             // Host side: the daemon's Hello.
             let mut codec = HostCodec::new();
-            codec.feed(&encode_messages(&[HostMessage::Hello { version: theirs }]));
+            codec.feed(&encode_messages(&[HostMessage::Hello { version: theirs }])).unwrap();
             assert_eq!(codec.decode_message(), Err(mismatch.clone()));
 
             // Daemon side: the host's Ready. Another revision may lay out the rest of the frame
             // differently, so the version is judged before anything else is read.
             let HostEvent::Ready(base) = ready() else { unreachable!() };
             let mut codec = HostCodec::new();
-            codec.feed(&encode_events(&[HostEvent::Ready(Ready { version: theirs, ..base })]));
+            codec
+                .feed(&encode_events(&[HostEvent::Ready(Ready { version: theirs, ..base })]))
+                .unwrap();
             assert_eq!(codec.decode_event(), Err(mismatch.clone()));
             let mut payload = vec![EV_READY];
             payload.extend_from_slice(&HOST_MAGIC.to_be_bytes());
             payload.extend_from_slice(&theirs.to_be_bytes());
             payload.extend_from_slice(b"a layout this build does not know");
             let mut codec = HostCodec::new();
-            codec.feed(&frame(&payload));
+            codec.feed(&frame(&payload)).unwrap();
             assert_eq!(codec.decode_event(), Err(mismatch));
         }
     }
@@ -1507,33 +1563,49 @@ mod tests {
         payload.extend_from_slice(b"WSL!");
         payload.extend_from_slice(&HOST_PROTOCOL_VERSION.to_be_bytes());
         let mut codec = HostCodec::new();
-        codec.feed(&frame(&payload));
+        codec.feed(&frame(&payload)).unwrap();
         assert_eq!(codec.decode_event(), Err(HostChannelError::BadMagic { found: 0x5753_4C21 }));
+    }
+
+    #[test]
+    fn a_host_that_runs_as_root_is_refused_at_the_handshake() {
+        // Spec §6.8 "never as root". The install plan refuses root before the host starts; this
+        // is the last check, on what the host itself reports.
+        let HostEvent::Ready(base) = ready() else { unreachable!() };
+        let mut codec = HostCodec::new();
+        codec.feed(&encode_events(&[HostEvent::Ready(Ready { uid: 0, ..base })])).unwrap();
+        assert_eq!(codec.decode_event(), Err(HostChannelError::RootHost));
+        // The channel is dead: nothing the host sends afterwards is accepted.
+        let later = encode_events(&[HostEvent::Spawned { session: ChannelSession(1), pid: 2 }]);
+        assert_eq!(codec.feed(&later), Err(HostChannelError::RootHost));
+        assert_eq!(codec.decode_event(), Err(HostChannelError::RootHost));
     }
 
     #[test]
     fn the_handshake_comes_first_and_only_once() {
         let mut codec = HostCodec::new();
-        codec.feed(&encode_events(&[HostEvent::Spawned { session: ChannelSession(1), pid: 2 }]));
+        codec
+            .feed(&encode_events(&[HostEvent::Spawned { session: ChannelSession(1), pid: 2 }]))
+            .unwrap();
         assert_eq!(
             codec.decode_event(),
             Err(HostChannelError::HandshakeExpected { kind: EV_SPAWNED })
         );
 
         let mut codec = HostCodec::new();
-        codec.feed(&encode_messages(&[HostMessage::Shutdown]));
+        codec.feed(&encode_messages(&[HostMessage::Shutdown])).unwrap();
         assert_eq!(
             codec.decode_message(),
             Err(HostChannelError::HandshakeExpected { kind: MSG_SHUTDOWN })
         );
 
         let mut codec = HostCodec::new();
-        codec.feed(&encode_events(&[ready(), ready()]));
+        codec.feed(&encode_events(&[ready(), ready()])).unwrap();
         assert_eq!(codec.decode_event(), Ok(Some(ready())));
         assert_eq!(codec.decode_event(), Err(HostChannelError::DuplicateHandshake));
 
         let mut codec = HostCodec::new();
-        codec.feed(&encode_messages(&[hello(), hello()]));
+        codec.feed(&encode_messages(&[hello(), hello()])).unwrap();
         assert_eq!(codec.decode_message(), Ok(Some(hello())));
         assert_eq!(codec.decode_message(), Err(HostChannelError::DuplicateHandshake));
     }
@@ -1541,7 +1613,7 @@ mod tests {
     #[test]
     fn the_receive_buffer_does_not_grow_with_the_stream() {
         let mut codec = HostCodec::new();
-        codec.feed(&encode_events(&[ready()]));
+        codec.feed(&encode_events(&[ready()])).unwrap();
         assert_eq!(drain_events(&mut codec).len(), 1);
         let chunk = encode_events(&[HostEvent::Output {
             session: ChannelSession(1),
@@ -1551,7 +1623,7 @@ mod tests {
         let stream: Vec<u8> = chunk.iter().copied().cycle().take(chunk.len() * 500).collect();
         let mut decoded = 0;
         for piece in stream.chunks(777) {
-            codec.feed(piece);
+            codec.feed(piece).unwrap();
             decoded += drain_events(&mut codec).len();
             assert!(codec.received.len() <= 2 * (chunk.len() + 777), "{}", codec.received.len());
         }
@@ -1679,7 +1751,7 @@ mod tests {
         let mut decoded = Vec::new();
         let mut start = 0;
         for end in positions {
-            codec.feed(&wire[start..end]);
+            codec.feed(&wire[start..end]).unwrap();
             decoded.extend(drain(&mut codec));
             start = end;
         }
@@ -1723,10 +1795,10 @@ mod tests {
         ) {
             let mut codec = HostCodec::with_max_frame_len(128);
             if after_handshake {
-                codec.feed(&encode_events(&[ready()]));
+                codec.feed(&encode_events(&[ready()])).unwrap();
                 prop_assert!(codec.decode_event().unwrap().is_some());
             }
-            codec.feed(&bytes);
+            codec.feed(&bytes).unwrap();
             loop {
                 match codec.decode_event() {
                     Ok(Some(_)) => {}

@@ -13,9 +13,11 @@
 //! - [`install`]: the checksum-verified install-and-launch plan for the host binary
 //!   (spec §6.8, §13.1, §6.7).
 //!
-//! Nothing in this crate starts a process. [`install::CommandSpec`] describes commands; a later
-//! work package runs them. The only code that reads the real system is
-//! [`install::system_wsl_exe`] and [`uri::HostPathStyle::NATIVE`].
+//! Nothing in this crate starts a process or reads the system. [`install::CommandSpec`]
+//! describes commands; a later work package runs them, and passes in what the operating system
+//! reports (the Windows system directory). The only target-dependent items are
+//! [`uri::HostPathStyle::NATIVE`] and the no-console-window flag in
+//! [`install::CommandSpec::to_command`].
 
 pub mod channel;
 pub mod distro;
@@ -32,9 +34,10 @@ pub use channel::{
 pub use distro::{DistroNameError, validate_distro_name};
 pub use flow::{FlowError, FlowReceiver, FlowWindow};
 pub use install::{
-    CommandSpec, FallbackReason, HostArch, HostBinary, HostVerifier, InstallPlan, PlanError,
-    PlanNext, PlanStep, StdinSpec, VerifyError, WslTarget, install_plan, launch_command,
-    parse_arch, probe_arch_command, sha256, system_wsl_exe,
+    CommandSpec, FallbackReason, HostArch, HostBinary, HostGate, InstallPlan, PlanError, PlanNext,
+    PlanStep, Probe, StdinSpec, StepResult, Verified, VerifyError, WslTarget, check_install,
+    check_probe, check_refused_start, install_plan, launch_command, parse_arch, parse_probe,
+    probe_command, sha256,
 };
 pub use path::{DistroMounts, PathError, translate, windows_to_wsl, wsl_to_windows};
 pub use quote::{QuoteError, ShellQuoting, quote_for_shell};

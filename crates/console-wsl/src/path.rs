@@ -506,6 +506,13 @@ mod tests {
             ("\\\\wsl.localhost\\Ubuntu\\", "/"),
             ("\\\\wsl$\\Ubuntu\\mnt\\c\\src", "/mnt/c/src"),
             ("\\\\wsl.localhost\\Ubuntu\\home\\u\\..\\v", "/home/v"),
+            // `..` is relative to the share and stops at its root, as in Win32: it never
+            // reaches the server or another distribution's share.
+            ("\\\\wsl.localhost\\Ubuntu\\..\\Debian\\x", "/Debian/x"),
+            ("\\\\wsl$\\Ubuntu\\..\\..\\Debian\\x", "/Debian/x"),
+            ("\\\\wsl.localhost\\Ubuntu\\home\\..\\..\\..\\etc\\passwd", "/etc/passwd"),
+            ("\\\\wsl.localhost\\Ubuntu\\..", "/"),
+            ("\\\\wsl.localhost\\Ubuntu\\.\\home\\.\\u", "/home/u"),
         ];
         for (windows, wsl) in table {
             assert_eq!(to_wsl(windows).as_deref(), Ok(wsl), "{windows}");
@@ -557,7 +564,13 @@ mod tests {
             assert_eq!(to_wsl(path), Err(PathError::UncShare { path: path.into() }), "{path}");
         }
 
-        for path in ["\\\\wsl.localhost\\Debian\\home\\u", "\\\\wsl$\\Debian\\home\\u"] {
+        // The share name decides the distribution; `..` after it cannot change it.
+        for path in [
+            "\\\\wsl.localhost\\Debian\\home\\u",
+            "\\\\wsl$\\Debian\\home\\u",
+            "\\\\wsl.localhost\\Debian\\..\\Ubuntu\\home\\u",
+            "\\\\wsl$\\Debian\\..\\..\\wsl$\\Ubuntu\\x",
+        ] {
             assert_eq!(
                 to_wsl(path),
                 Err(PathError::OtherDistro { expected: "Ubuntu".into(), found: "Debian".into() }),
