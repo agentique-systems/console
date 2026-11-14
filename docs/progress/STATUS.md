@@ -36,9 +36,9 @@ Status: `todo` → `running` → `review` → `merged` (or `blocked`). One row p
 | M0-L3 | lead | `console-protocol` v0.1 (schema, framing, negotiation, handshake) | merged | main | gate below |
 | M0-L4 | lead | GPUI pin (ADR-016) | merged | main | resolve only; build in M0-07 |
 | M0-01 | crate-implementer | `console-platform::ipc` — named pipe / Unix socket endpoint | **merged** (166f73d) | removed | APPROVE_WITH_FOLLOWUPS, 6 fixed in round 1; gate + both cross checks passed on main |
-| M0-02 | crate-implementer | `console-platform` dirs, single instance, detached spawn | running | worktree | |
+| M0-02 | crate-implementer | `console-platform` dirs, single instance, detached spawn | review | worktree-agent-aa7bbdf97b5ad7d59 | pending |
 | M0-03 | crate-implementer | VT-library comparison spike → ADR-011 | running | worktree | |
-| M0-04 | crate-implementer | ConPTY evaluation spike → ADR-015 | review | worktree-agent-aaebe4edfb730a7ca | pending |
+| M0-04 | crate-implementer | ConPTY evaluation spike → ADR-015 | **merged** (1aae1e7) | removed | APPROVE_WITH_FOLLOWUPS; gate + both cross checks passed on main; ADR-015 accepted |
 | M0-05 | crate-implementer | `console-store` skeleton + `console-platform::fs` | running | worktree | |
 | M0-06 | crate-implementer | `consoled` skeleton + `console-client` + toy resource | todo (needs 01, 02) | | |
 | M0-07 | ui-implementer | GPUI window skeleton, headless tests, AccessKit check | **merged** (adb3ff7) | removed | APPROVE_WITH_FOLLOWUPS; gate passed on main |
@@ -47,10 +47,12 @@ Status: `todo` → `running` → `review` → `merged` (or `blocked`). One row p
 | M0-10 | ui-implementer | GUI ↔ daemon: toy resource view, reconnect | todo (needs 06, 07) | | |
 | M0-11 | test-hardener | Daemon integration harness: GUI-kill survival, job breakaway, reconnect | todo (needs 06) | | |
 | M1-01 | crate-implementer | `console-blocks`: segmentation state machine + block document (started early; needs only C-0.3) | running | worktree | |
-| M1-02 | crate-implementer | `console-input`: key/paste/mouse/focus encoder (started early; no dependencies) | running | worktree | |
+| M1-02 | crate-implementer | `console-input`: key/paste/mouse/focus encoder (started early; no dependencies) | review | worktree-agent-a0d9dcb3aa54d9e29 | pending |
 | M1-03 | crate-implementer | `console-render`: height index, viewport virtualization, follow mode (started early) | running | worktree | |
 | M1-04 | crate-implementer | `console-platform::procenv`: session environment capture (started early) | running | worktree | |
 | M1-05 | ui-implementer | `console-ui::terminal`: terminal grid element (cell-grid text, colours, cursor), frame-time measurement (started early; needs M0-07) | running | worktree | |
+| M1-06 | crate-implementer | `console-shell`: integration scripts, injection, OSC 7711 parser, live shell tests through pinned ConPTY | running | worktree | |
+| M1-07 | crate-implementer | `console-pty`: cross-platform `Pty` adapter (POSIX impl, contract tests, M0-04 follow-ups) | running | worktree | |
 
 ## Contract log
 
@@ -74,7 +76,8 @@ Status: `todo` → `running` → `review` → `merged` (or `blocked`). One row p
 ## Decisions (ADRs)
 
 010 IPC protocol · 019 unix runtime directory · 012 platform tiers + verification policy (**Q1**) · 016 GPUI pin · 017 toolchain/tooling · 018 direct PTY bindings.
-Pending from spikes: 011 VT library (M0-03) · 015 ConPTY build (M0-04) · 009 daemon replacement (M2, Spike D) · 013 WSL host (M1, Spike E) · 014 installer (M5).
+015 pinned ConPTY 1.25.261109001 (accepted) · 008 shell integration (OSC 7711).
+Pending from spikes: 011 VT library (M0-03) · 009 daemon replacement (M2, Spike D) · 013 WSL host (M1, Spike E) · 014 installer (M5).
 
 ## Deviations from the kickoff prompt (spec wins)
 
@@ -118,3 +121,7 @@ Consequences: every running worker was told to merge `main` and re-run its gates
 gated again on `main` (authoritative); results of M0-07 and M0-01 were re-gated on `main` after the fix
 (both re-gated on `main` after the fix: M0-01 row above; M0-07 see F-9).
 - F-9: done. `-p console-ui -p console` re-gated on `main` with isolation active: pass.
+- F-10 (M0-04 review → WP M1-07): daemon must be console-less or install a control handler (spawn clears "ignore Ctrl-C" process-wide); require-pinned switch for tests; OS-build guard on in-box expectations; `.bat`/`.cmd` quoting; non-blocking drop.
+- F-11 (M0-02 report): `Local\console-<channel>` mutex has no user SID (two users in one logon session collide; channel `dev-slot-N` collides with the build wrapper's mutex) → add the SID hash; `Dirs.runtime` and the ipc socket directory differ → align both on ADR-019.
+- F-12 (M0-02 report): every executable that calls `spawn_detached` must begin `main` with `console_platform::spawn::broker_helper_main()`; cargo/rustup put child processes in a kill-on-close job without breakaway, so dev runs take the WMI broker path.
+- F-13 (M1-02 report): the scratchpad directory is shared between workers; workers must use unique file names there.
