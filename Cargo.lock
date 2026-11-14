@@ -1106,7 +1106,9 @@ name = "console-platform"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "console-domain",
  "console-protocol",
+ "libc",
  "proptest",
  "prost",
  "rustix",
