@@ -17,6 +17,10 @@
 //! to lay out, and [`subscription_window`] to learn which block range to subscribe to
 //! (spec §6.5). Laid-out heights flow back through [`HeightIndex::set_measured`].
 //!
+//! [`document::DocumentView`] is that coordinator: it applies the daemon's messages, keeps
+//! block metadata and a bounded row cache, and hands the UI one [`document::FramePlan`] per
+//! frame.
+//!
 //! No operation used per frame touches the whole history: every lookup is O(log n) in the
 //! number of blocks plus the number of visible blocks (spec §14.3 Spike B).
 //!
@@ -65,10 +69,12 @@
 //! ```
 
 mod collapse;
+pub mod document;
 mod height_index;
 mod viewport;
 
 pub use collapse::collapsed_rows;
+pub use document::{DocumentView, FramePlan, Request, ViewLimits};
 pub use height_index::{
     BlockEstimate, BlockInfo, Blocks, DEFAULT_FANOUT, HeightIndex, HeightIndexError, Hit,
     InvariantViolation, LayoutKey,
