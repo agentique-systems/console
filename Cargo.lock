@@ -1172,6 +1172,7 @@ dependencies = [
  "console-pty",
  "getrandom 0.4.3",
  "proptest",
+ "sha2 0.11.1",
  "subtle",
  "tempfile",
  "thiserror 2.0.21",
