@@ -823,6 +823,15 @@ name = "console-benchmarks"
 version = "0.1.0"
 
 [[package]]
+name = "console-blocks"
+version = "0.1.0"
+dependencies = [
+ "console-domain",
+ "proptest",
+ "thiserror",
+]
+
+[[package]]
 name = "console-client"
 version = "0.1.0"
 dependencies = [
@@ -840,6 +849,14 @@ dependencies = [
  "proptest",
  "thiserror",
  "uuid",
+]
+
+[[package]]
+name = "console-input"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "thiserror",
 ]
 
 [[package]]

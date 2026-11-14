@@ -1,13 +1,14 @@
 # Console — STATUS (blackboard; only the lead writes this file)
 
 Updated: 2026-11-14 · Milestone: **M0 Foundations** · Plan: `docs/progress/PLAN-M0.md`
-Spec: `docs/spec/Console_Specification_v1.2.md` · Contract version: **C-0.2**
+Spec: `docs/spec/Console_Specification_v1.2.md` · Contract version: **C-0.3**
 
 ## Resume here (lead)
 
 1. Re-read this file and `PLAN-M0.md`. Briefs and reports are in `docs/progress/wp/`.
 2. Check `git worktree list` and `git branch` for unmerged WP branches.
-3. Keep up to 4 code-writing workers running (1 build slot). Review → merge → gate → refill.
+3. Keep up to 8–10 code-writing workers running (1 build slot; the human asked for more parallelism). Review → merge → gate → refill.
+4. M1 research is in `docs/progress/research/M1-research.md`. Early M1 packages (M1-01, M1-02) run alongside M0.
 
 ## Open questions for the human (work continues meanwhile)
 
@@ -19,7 +20,7 @@ Spec: `docs/spec/Console_Specification_v1.2.md` · Contract version: **C-0.2**
 
 ## Machine (probe 2026-11-14)
 
-Windows 10 Home 22H2 (19045) · 12 cores · 16 GB RAM · 33 GB free on C: (NTFS) · `SLOTS=1 JOBS=7 WORKERS=4`
+Windows 10 Home 22H2 (19045) · 12 cores · 16 GB RAM · 29 GB free on C: (NTFS) · `SLOTS=1 JOBS=7 WORKERS=8` (raised from 4 at the human's request, 2026-11-14; hard cap 12 concurrent subagents incl. reviewers)
 Rust 1.97.1 (pinned) · VS Build Tools 2022/2026 + SDK 10.0.22621 · Git Bash · pwsh 7.5.13 (dotnet tool)
 Shells present: pwsh 7, Windows PowerShell 5.1, cmd, Git Bash, ssh.exe. Missing: nvim, less, fzf, btop, zsh, fish.
 Installed by the lead (user-level): PowerShell 7 (dotnet global tool), cargo-nextest, cargo-deny, rust-std for linux-gnu and aarch64-apple-darwin.
@@ -36,15 +37,17 @@ Status: `todo` → `running` → `review` → `merged` (or `blocked`). One row p
 | M0-L4 | lead | GPUI pin (ADR-016) | merged | main | resolve only; build in M0-07 |
 | M0-01 | crate-implementer | `console-platform::ipc` — named pipe / Unix socket endpoint | running | worktree | |
 | M0-02 | crate-implementer | `console-platform` dirs, single instance, detached spawn | running | worktree | |
-| M0-03 | crate-implementer | VT-library comparison spike → ADR-011 | todo | | |
+| M0-03 | crate-implementer | VT-library comparison spike → ADR-011 | running | worktree | |
 | M0-04 | crate-implementer | ConPTY evaluation spike → ADR-015 | running | worktree | |
-| M0-05 | crate-implementer | `console-store` skeleton + `console-platform::fs` | todo | | |
+| M0-05 | crate-implementer | `console-store` skeleton + `console-platform::fs` | running | worktree | |
 | M0-06 | crate-implementer | `consoled` skeleton + `console-client` + toy resource | todo (needs 01, 02) | | |
 | M0-07 | ui-implementer | GPUI window skeleton, headless tests, AccessKit check | running | worktree | |
-| M0-08 | test-hardener | Benchmark harness + protobuf delta benchmark | todo | | |
-| M0-09 | crate-implementer | `cargo xtask` hygiene/ci/bootstrap + CI workflow | todo | | |
+| M0-08 | test-hardener | Benchmark harness + protobuf delta benchmark | running | worktree | |
+| M0-09 | crate-implementer | `cargo xtask` hygiene/ci/bootstrap + CI workflow | running | worktree | |
 | M0-10 | ui-implementer | GUI ↔ daemon: toy resource view, reconnect | todo (needs 06, 07) | | |
 | M0-11 | test-hardener | Daemon integration harness: GUI-kill survival, job breakaway, reconnect | todo (needs 06) | | |
+| M1-01 | crate-implementer | `console-blocks`: segmentation state machine + block document (started early; needs only C-0.3) | todo | | |
+| M1-02 | crate-implementer | `console-input`: key/paste/mouse/focus encoder (started early; no dependencies) | todo | | |
 
 ## Contract log
 
@@ -52,6 +55,7 @@ Status: `todo` → `running` → `review` → `merged` (or `blocked`). One row p
 |---|---|---|
 | C-0.1 | 2026-11-14 | `console-domain` 0.1: `ids`, `env`, `session`. `console-protocol` 0.1: `console.v1` schema (handshake, errors, daemon control, toy resource), `FrameCodec`, `negotiate`, `handshake::*`, `Channel`. Protocol version 1.0. |
 | C-0.2 | 2026-11-14 | Additive: `console-domain::layout` (`LayoutNode`, `Pane`, `Edge`, `Axis`, `Rect`, split/remove/move/swap/set_weights/rects, canonical form) and `model` (`Workspace`, `View` with revision-checked `edit_layout`/`close_pane`, `Surface`, `placements`, `close_view_impact`). No change to C-0.1 items. |
+| C-0.3 | 2026-11-14 | Additive: `console-domain::block` (`BlockKind` with stable ids, `BlockEnvelope`, `ContentOrigin`, `Trust`, `BlockLifecycle`, `CommandMeta`, `CommandStatus`, `ExitInfo`, `Timestamp`). New skeleton crates `console-blocks`, `console-input`, `console-client`. |
 
 ## Gate results
 
