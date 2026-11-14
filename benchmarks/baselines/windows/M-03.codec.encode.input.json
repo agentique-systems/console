@@ -1,55 +1,56 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "metric": "M-03.codec.encode.input",
   "unit": "ns/msg",
   "direction": "lower_is_better",
   "gate": "p50",
+  "batch": 1024,
   "summary": {
     "count": 2000,
-    "min": 48.4375,
-    "p50": 50.78125,
-    "p95": 86.9140625,
-    "p99": 99.609375,
-    "max": 210.7421875,
-    "mean": 55.8962890625
+    "min": 46.875,
+    "p50": 49.51171875,
+    "p95": 85.25390625,
+    "p99": 98.33984375,
+    "max": 199.21875,
+    "mean": 55.769677734375
   },
   "repeats": [
     {
       "count": 2000,
-      "min": 50.0,
-      "p50": 51.3671875,
-      "p95": 88.0859375,
-      "p99": 100.78125,
-      "max": 222.4609375,
-      "mean": 57.60205078125
+      "min": 46.875,
+      "p50": 49.51171875,
+      "p95": 84.765625,
+      "p99": 93.84765625,
+      "max": 157.12890625,
+      "mean": 55.016162109375
     },
     {
       "count": 2000,
-      "min": 49.0234375,
-      "p50": 50.5859375,
-      "p95": 87.3046875,
-      "p99": 99.8046875,
-      "max": 215.8203125,
-      "mean": 55.89013671875
+      "min": 46.875,
+      "p50": 49.51171875,
+      "p95": 85.25390625,
+      "p99": 98.33984375,
+      "max": 199.21875,
+      "mean": 55.769677734375
     },
     {
       "count": 2000,
       "min": 48.4375,
-      "p50": 50.78125,
-      "p95": 86.9140625,
-      "p99": 99.609375,
-      "max": 210.7421875,
-      "mean": 55.8962890625
+      "p50": 49.8046875,
+      "p95": 84.66796875,
+      "p99": 98.53515625,
+      "max": 218.06640625,
+      "mean": 55.586376953125
     }
   ],
   "conditions": {
-    "batch": "512 messages per sample; values are batch means",
+    "batch": "1024 message(s) per sample, fixed in code; values are batch means",
     "codec": "console_protocol::FrameCodec (prost), 4-byte length prefix",
     "dataset": "console.v1.ClientFrame { session_input: 16 B session id, 1 B data }",
     "excludes": "pipe I/O, system calls, wake-ups, producing or applying the delta",
     "frame_bytes": "31",
     "includes": "codec work only, one thread, hot caches, reused buffers",
-    "machine_shared": "yes - shared with 7 other agent workers and an IDE, the one build slot was held by this run, background CPU load was not controlled",
+    "load": "machine shared with a person and other build workers",
     "operation": "FrameCodec::encode",
     "repeats": "3",
     "samples": "2000",
@@ -58,6 +59,7 @@
     "timer_step_ns": "100",
     "warmup_samples": "200"
   },
+  "machine_conditions": "shared",
   "machine": {
     "os": "Microsoft Windows 10 Home",
     "os_build": "10.0.19045.6466",
@@ -70,12 +72,12 @@
     "profile": "release",
     "opt_level": "3",
     "debug_assertions": false,
-    "git_commit": "6486662fcc2f6980a0129dd700575bc205fca9f5",
+    "git_commit": "3dcf8af59edc9f06894a76f86d5d045f5a721185",
     "git_dirty": false,
     "realtime_av": true,
     "display_hz": 165,
-    "process_priority": "BelowNormal",
-    "cpu_load_percent": 43,
-    "codegen_units": "23"
+    "process_priority": "Normal",
+    "cpu_load_percent": 62,
+    "codegen_units": "32"
   }
 }

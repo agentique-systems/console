@@ -2,16 +2,73 @@
 //! CI performance gates and require explicit sign-off"; §14.1 "Performance gates").
 //!
 //! [`compare`] judges one metric; [`compare_dirs`] judges a directory of results against a
-//! directory of baselines and is what the `bench-compare` binary runs in CI.
+//! directory of baselines and is what the `bench-compare` binary runs in CI. The directory
+//! gate also checks that the current results are one clean run on one machine
+//! ([`crate::runset`]): a verdict about a mixed or stale set of files means nothing.
 
 use std::fmt;
 use std::io;
 use std::path::Path;
 
-use crate::result::{BenchResult, Direction, Statistic, read_result};
+use crate::result::{BenchResult, Direction, MachineConditions, Statistic, read_result};
+use crate::runset::{SetProblem, check_run_set};
 
 /// The regression threshold of spec §2.4: 10 %.
 pub const DEFAULT_THRESHOLD: f64 = 0.10;
+
+/// What [`compare_with`] tolerates. The default tolerates nothing: every exception to the
+/// rules of spec §2.4 ("each platform has its own stored baseline on fixed reference
+/// hardware") has to be asked for by name.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CompareOptions {
+    /// Regression threshold as a fraction; [`DEFAULT_THRESHOLD`] is the 10 % of spec §2.4.
+    pub threshold: f64,
+    /// Compare although the CPU model or the number of logical cores differs from the
+    /// baseline's (`--allow-different-cpu`). The differences are reported as notes.
+    pub allow_different_cpu: bool,
+    /// Compare although the OS product or the OS build differs from the baseline's
+    /// (`--allow-different-os-build`). The differences are reported as notes. A different
+    /// update revision of the same build (Windows `10.0.19045.<revision>`) needs no flag: it
+    /// is always compared, with a note.
+    pub allow_different_os_build: bool,
+    /// Compare against a baseline that was taken on a shared machine
+    /// (`--allow-shared-baseline`). The verdict is then indicative only, and says so.
+    pub allow_shared_baseline: bool,
+}
+
+impl CompareOptions {
+    /// The strict rules with the given threshold.
+    #[must_use]
+    pub const fn strict(threshold: f64) -> CompareOptions {
+        CompareOptions {
+            threshold,
+            allow_different_cpu: false,
+            allow_different_os_build: false,
+            allow_shared_baseline: false,
+        }
+    }
+}
+
+impl Default for CompareOptions {
+    fn default() -> Self {
+        CompareOptions::strict(DEFAULT_THRESHOLD)
+    }
+}
+
+/// What the directory gate ([`compare_dirs`]) tolerates. The default tolerates nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct GateOptions {
+    /// The rules for each pair of results.
+    pub compare: CompareOptions,
+    /// A baseline without a current result is skipped instead of failing (`--allow-missing`).
+    pub allow_missing: bool,
+    /// A current result without a baseline is reported instead of failing (`--allow-new`).
+    pub allow_new: bool,
+    /// Current results measured on a dirty working tree, or at more than one commit, are
+    /// reported instead of failing (`--allow-dirty-current`): for a developer checking
+    /// uncommitted work. Results of several runs or machines are never tolerated.
+    pub allow_dirty_current: bool,
+}
 
 /// The numbers behind a verdict.
 #[derive(Debug, Clone, PartialEq)]
@@ -92,6 +149,83 @@ pub enum CompareError {
         /// Profile and optimisation level of the current result.
         current: String,
     },
+    /// The two results timed a different number of operations per sample. Batch sizes are
+    /// fixed in code, so this means the benchmark changed: store a new baseline.
+    #[error(
+        "batch mismatch for {metric}: the baseline timed {baseline} operation(s) per sample, \
+         the current run {current}; store a new baseline"
+    )]
+    BatchMismatch {
+        /// The metric.
+        metric: String,
+        /// Batch of the baseline.
+        baseline: u64,
+        /// Batch of the current result.
+        current: u64,
+    },
+    /// A result claims to have timed zero operations per sample.
+    #[error("{side} result for {metric} has a batch of zero")]
+    ZeroBatch {
+        /// The metric.
+        metric: String,
+        /// `baseline` or `current`.
+        side: &'static str,
+    },
+    /// The results come from different hardware or a different OS build (spec §2.4: baselines
+    /// are per platform, on fixed reference hardware). Tolerated only with the flag named in
+    /// the message: `--allow-different-cpu` for `cpu_model` and `logical_cores`,
+    /// `--allow-different-os-build` for `os` and `os_build`.
+    #[error(
+        "different machine for {metric}: {fact} is {baseline:?} in the baseline and \
+         {current:?} now (pass {flag} to compare anyway)"
+    )]
+    DifferentMachine {
+        /// The metric.
+        metric: String,
+        /// `cpu_model`, `logical_cores`, `os`, or `os_build` (the build without its update
+        /// revision).
+        fact: &'static str,
+        /// The baseline's value.
+        baseline: String,
+        /// The current result's value.
+        current: String,
+        /// The flag that tolerates this difference.
+        flag: &'static str,
+    },
+    /// A result does not know which machine produced it. Two unknown machines are not the
+    /// same machine: never tolerated.
+    #[error(
+        "the machine of the {side} result for {metric} is unknown ({fact} could not be \
+         determined): it cannot be compared"
+    )]
+    UnknownMachine {
+        /// The metric.
+        metric: String,
+        /// `baseline` or `current`.
+        side: &'static str,
+        /// The identifying fact that is missing.
+        fact: &'static str,
+    },
+    /// The baseline was taken on a shared machine, so it is indicative only. Tolerated only
+    /// with `--allow-shared-baseline`.
+    #[error(
+        "the baseline for {metric} was taken on a shared machine and cannot gate \
+         (pass --allow-shared-baseline for an indicative comparison)"
+    )]
+    SharedBaseline {
+        /// The metric.
+        metric: String,
+    },
+    /// The baseline does not say under which conditions it was taken, so it was not stored
+    /// with `bench-compare --save-baseline`. Never tolerated: store it properly.
+    #[error(
+        "the baseline for {metric} does not state its machine conditions; store it with \
+         bench-compare --save-baseline --conditions quiet|shared"
+    )]
+    UnstatedBaselineConditions {
+        /// The metric.
+        metric: String,
+    },
     /// One side has no samples.
     #[error("{side} result for {metric} has no samples")]
     NoSamples {
@@ -100,8 +234,9 @@ pub enum CompareError {
         /// `baseline` or `current`.
         side: &'static str,
     },
-    /// A gate value is not a finite, non-negative number, or the baseline is zero (a
-    /// relative change against zero is undefined).
+    /// A gate value is not a finite number above zero. A relative change against a zero
+    /// baseline is undefined, and a current value of zero is a broken measurement (a latency
+    /// of nothing, a throughput of nothing), not an improvement.
     #[error("{side} value {value} for {metric} cannot be used in a relative comparison")]
     UnusableValue {
         /// The metric.
@@ -150,10 +285,21 @@ fn build_profile(r: &BenchResult) -> String {
 fn collect_warnings(baseline: &BenchResult, current: &BenchResult) -> Vec<String> {
     let mut warnings = Vec::new();
     let (b, c) = (&baseline.machine, &current.machine);
+    let ((base_build, base_revision), (cur_build, cur_revision)) =
+        (b.os_build_parts(), c.os_build_parts());
+    if base_build != cur_build {
+        warnings
+            .push(format!("os_build differs: baseline {:?}, current {:?}", b.os_build, c.os_build));
+    } else if base_revision != cur_revision {
+        warnings.push(format!(
+            "os update revision differs: baseline {}, current {} (same OS build {base_build})",
+            base_revision.unwrap_or("none"),
+            cur_revision.unwrap_or("none")
+        ));
+    }
     for (what, base, cur) in [
         ("cpu_model", &b.cpu_model, &c.cpu_model),
         ("os", &b.os, &c.os),
-        ("os_build", &b.os_build, &c.os_build),
         ("arch", &b.arch, &c.arch),
         ("rustc", &b.rustc, &c.rustc),
         ("codegen_units", &b.codegen_units, &c.codegen_units),
@@ -189,18 +335,37 @@ fn collect_warnings(baseline: &BenchResult, current: &BenchResult) -> Vec<String
     warnings
 }
 
+/// Compares `current` against `baseline` under the strict rules (spec §2.4): shorthand for
+/// [`compare_with`] and [`CompareOptions::strict`].
+pub fn compare(baseline: &BenchResult, current: &BenchResult, threshold: f64) -> Verdict {
+    compare_with(baseline, current, &CompareOptions::strict(threshold))
+}
+
 /// Compares `current` against `baseline` (spec §2.4).
 ///
 /// The gate statistic and the direction are taken from the results themselves and must
 /// agree. `current` is a regression when it is worse than the baseline by **more than**
-/// `threshold` (a fraction; [`DEFAULT_THRESHOLD`] is 10 %): exactly at the threshold passes.
-/// "Worse" is larger for [`Direction::LowerIsBetter`] and smaller for
+/// `options.threshold` (a fraction; [`DEFAULT_THRESHOLD`] is 10 %): exactly at the threshold
+/// passes. "Worse" is larger for [`Direction::LowerIsBetter`] and smaller for
 /// [`Direction::HigherIsBetter`]. An improvement of any size passes.
 ///
-/// Different metric, unit, direction, gate statistic, or build profile, an empty summary, or
-/// an unusable value make the results [`Verdict::Incomparable`].
-pub fn compare(baseline: &BenchResult, current: &BenchResult, threshold: f64) -> Verdict {
-    match try_compare(baseline, current, threshold) {
+/// The results are [`Verdict::Incomparable`] when
+///
+/// * metric, unit, direction, gate statistic, build profile, or batch size differ;
+/// * either machine is unknown (`MachineInfo::unknown_identity_fact`);
+/// * the CPU model or the number of logical cores differs, unless
+///   `options.allow_different_cpu`;
+/// * the OS product or the OS build differs, unless `options.allow_different_os_build`
+///   (a different update revision of the same build is only a note);
+/// * the baseline was taken on a shared machine, unless `options.allow_shared_baseline`,
+///   or does not state its conditions at all;
+/// * a summary is empty, or a gate value is not a finite number above zero.
+pub fn compare_with(
+    baseline: &BenchResult,
+    current: &BenchResult,
+    options: &CompareOptions,
+) -> Verdict {
+    match try_compare(baseline, current, options) {
         Ok(comparison) if comparison.worse_by > comparison.threshold => {
             Verdict::Regression(comparison)
         }
@@ -212,8 +377,9 @@ pub fn compare(baseline: &BenchResult, current: &BenchResult, threshold: f64) ->
 fn try_compare(
     baseline: &BenchResult,
     current: &BenchResult,
-    threshold: f64,
+    options: &CompareOptions,
 ) -> Result<Comparison, CompareError> {
+    let threshold = options.threshold;
     if !threshold.is_finite() || threshold < 0.0 {
         return Err(CompareError::InvalidThreshold(threshold));
     }
@@ -254,6 +420,68 @@ fn try_compare(
         });
     }
     for (side, result) in [("baseline", baseline), ("current", current)] {
+        if result.batch == 0 {
+            return Err(CompareError::ZeroBatch { metric, side });
+        }
+    }
+    if baseline.batch != current.batch {
+        return Err(CompareError::BatchMismatch {
+            metric,
+            baseline: baseline.batch,
+            current: current.batch,
+        });
+    }
+    for (side, result) in [("baseline", baseline), ("current", current)] {
+        if let Some(fact) = result.machine.unknown_identity_fact() {
+            return Err(CompareError::UnknownMachine { metric, side, fact });
+        }
+    }
+    let (b, c) = (&baseline.machine, &current.machine);
+    const CPU: &str = "--allow-different-cpu";
+    const OS: &str = "--allow-different-os-build";
+    for (fact, base, cur, allowed, flag) in [
+        ("cpu_model", b.cpu_model.clone(), c.cpu_model.clone(), options.allow_different_cpu, CPU),
+        (
+            "logical_cores",
+            b.logical_cores.to_string(),
+            c.logical_cores.to_string(),
+            options.allow_different_cpu,
+            CPU,
+        ),
+        ("os", b.os.clone(), c.os.clone(), options.allow_different_os_build, OS),
+        (
+            // The build without its update revision; the revision is a note.
+            "os_build",
+            b.os_build_parts().0.to_owned(),
+            c.os_build_parts().0.to_owned(),
+            options.allow_different_os_build,
+            OS,
+        ),
+    ] {
+        if base != cur && !allowed {
+            return Err(CompareError::DifferentMachine {
+                metric,
+                fact,
+                baseline: base,
+                current: cur,
+                flag,
+            });
+        }
+    }
+    let mut warnings = collect_warnings(baseline, current);
+    match baseline.machine_conditions {
+        None => return Err(CompareError::UnstatedBaselineConditions { metric }),
+        Some(MachineConditions::Shared) if !options.allow_shared_baseline => {
+            return Err(CompareError::SharedBaseline { metric });
+        }
+        Some(MachineConditions::Shared) => warnings.insert(
+            0,
+            "the baseline was taken on a shared machine: this verdict is indicative only"
+                .to_owned(),
+        ),
+        Some(MachineConditions::Quiet) => {}
+    }
+    for (side, result) in [("baseline", baseline), ("current", current)] {
         if result.summary.count == 0 {
             return Err(CompareError::NoSamples { metric, side });
         }
@@ -265,7 +493,7 @@ fn try_compare(
     if !base.is_finite() || base <= 0.0 {
         return Err(CompareError::UnusableValue { metric, side: "baseline", value: base });
     }
-    if !cur.is_finite() || cur < 0.0 {
+    if !cur.is_finite() || cur <= 0.0 {
         return Err(CompareError::UnusableValue { metric, side: "current", value: cur });
     }
 
@@ -282,7 +510,7 @@ fn try_compare(
         current: cur,
         worse_by,
         threshold,
-        warnings: collect_warnings(baseline, current),
+        warnings,
     })
 }
 
@@ -294,7 +522,8 @@ pub enum Outcome {
     /// The baseline has no counterpart in the current results. A failure unless missing
     /// results are allowed: a benchmark that silently stopped running hides regressions.
     MissingCurrent,
-    /// A current result without a baseline: reported, never a failure (a new metric).
+    /// A current result without a baseline. A failure unless new metrics are allowed: a
+    /// metric that is measured but compared with nothing must not look like a pass.
     NoBaseline,
     /// A file could not be read or parsed. Always a failure.
     Unreadable(String),
@@ -307,6 +536,13 @@ pub struct GateReport {
     pub entries: Vec<(String, Outcome)>,
     /// Whether a baseline without a current result is tolerated.
     pub allow_missing: bool,
+    /// Whether a current result without a baseline is tolerated.
+    pub allow_new: bool,
+    /// Why the current results, taken together, are not one clean run on one machine. Every
+    /// entry fails the gate.
+    pub set_problems: Vec<SetProblem>,
+    /// Problems of the current set that were tolerated on request (`--allow-dirty-current`).
+    pub set_notes: Vec<SetProblem>,
 }
 
 impl GateReport {
@@ -316,15 +552,16 @@ impl GateReport {
         match outcome {
             Outcome::Compared(verdict) => !verdict.is_pass(),
             Outcome::MissingCurrent => !self.allow_missing,
-            Outcome::NoBaseline => false,
+            Outcome::NoBaseline => !self.allow_new,
             Outcome::Unreadable(_) => true,
         }
     }
 
-    /// Number of entries that fail the gate.
+    /// Number of failures: entries that fail the gate, plus problems of the current set.
     #[must_use]
     pub fn failures(&self) -> usize {
         self.entries.iter().filter(|(_, outcome)| self.is_failure(outcome)).count()
+            + self.set_problems.len()
     }
 
     /// True when at least one metric was actually compared and nothing failed. A gate that
@@ -349,11 +586,27 @@ impl fmt::Display for GateReport {
                     let label = if self.allow_missing { "SKIPPED   " } else { "MISSING   " };
                     writeln!(f, "{label} {name}: baseline exists but the run produced no result")?;
                 }
+                Outcome::NoBaseline if self.allow_new => {
+                    writeln!(f, "NEW        {name}: no baseline stored (not gated: --allow-new)")?;
+                }
                 Outcome::NoBaseline => {
-                    writeln!(f, "NEW        {name}: no baseline stored (not gated)")?;
+                    writeln!(
+                        f,
+                        "NEW        {name}: no baseline stored; store one, or pass --allow-new"
+                    )?;
                 }
                 Outcome::Unreadable(why) => writeln!(f, "UNREADABLE {name}: {why}")?,
             }
+        }
+        for problem in &self.set_problems {
+            write!(f, "CURRENT RUN: {problem}")?;
+            if problem.is_about_the_tree() {
+                write!(f, " (pass --allow-dirty-current to compare anyway)")?;
+            }
+            writeln!(f)?;
+        }
+        for note in &self.set_notes {
+            writeln!(f, "note: current run: {note} (allowed: --allow-dirty-current)")?;
         }
         let compared =
             self.entries.iter().filter(|(_, o)| matches!(o, Outcome::Compared(_))).count();
@@ -407,47 +660,78 @@ fn metric_files(dir: &Path) -> io::Result<Vec<String>> {
 }
 
 /// Compares every result in `current_dir` with the baseline of the same file name in
-/// `baseline_dir` (spec §2.4, §14.1 "Performance gates").
+/// `baseline_dir` (spec §2.4, §14.1 "Performance gates"), and checks that the current
+/// results are one clean run on one machine ([`check_run_set`]).
 ///
-/// Fails with an I/O error only when a directory cannot be listed; problems with single
-/// files become [`Outcome::Unreadable`] entries so that one bad file does not hide the
-/// verdicts for the others.
+/// Fails with an I/O error when a directory cannot be listed, and when both paths name the
+/// same directory: results compared with themselves always pass and prove nothing. Problems
+/// with single files become [`Outcome::Unreadable`] entries so that one bad file does not
+/// hide the verdicts for the others.
 pub fn compare_dirs(
     baseline_dir: &Path,
     current_dir: &Path,
-    threshold: f64,
-    allow_missing: bool,
+    options: &GateOptions,
 ) -> io::Result<GateReport> {
     let baselines = metric_files(baseline_dir)?;
     let currents = metric_files(current_dir)?;
+    if std::fs::canonicalize(baseline_dir)? == std::fs::canonicalize(current_dir)? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "the baseline directory and the current directory are the same ({}): results \
+                 compared with themselves prove nothing",
+                baseline_dir.display()
+            ),
+        ));
+    }
     let mut names: Vec<&String> = baselines.iter().chain(currents.iter()).collect();
     names.sort();
     names.dedup();
 
+    // Every current result is read, also those without a baseline: the checks on the set
+    // cover all of them.
+    let mut current_results: Vec<BenchResult> = Vec::new();
     let mut entries = Vec::with_capacity(names.len());
     for name in names {
+        let file = format!("{name}.json");
         let has_baseline = baselines.binary_search(name).is_ok();
-        let has_current = currents.binary_search(name).is_ok();
-        let outcome = match (has_baseline, has_current) {
-            (true, false) => Outcome::MissingCurrent,
-            (false, _) => Outcome::NoBaseline,
-            (true, true) => {
-                let file = format!("{name}.json");
-                match (
-                    read_result(&baseline_dir.join(&file)),
-                    read_result(&current_dir.join(&file)),
-                ) {
-                    (Ok(baseline), Ok(current)) => {
-                        Outcome::Compared(compare(&baseline, &current, threshold))
+        let current = currents
+            .binary_search(name)
+            .is_ok()
+            .then(|| read_result(&current_dir.join(&file)).map_err(|e| format!("current: {e}")));
+        let outcome = match (has_baseline, current) {
+            (true, None) => Outcome::MissingCurrent,
+            (_, Some(Err(unreadable))) => Outcome::Unreadable(unreadable),
+            (false, Some(Ok(current))) => {
+                current_results.push(current);
+                Outcome::NoBaseline
+            }
+            // A name that is in neither list cannot come out of the two lists.
+            (false, None) => continue,
+            (true, Some(Ok(current))) => {
+                let outcome = match read_result(&baseline_dir.join(&file)) {
+                    Ok(baseline) => {
+                        Outcome::Compared(compare_with(&baseline, &current, &options.compare))
                     }
-                    (Err(e), _) => Outcome::Unreadable(format!("baseline: {e}")),
-                    (_, Err(e)) => Outcome::Unreadable(format!("current: {e}")),
-                }
+                    Err(e) => Outcome::Unreadable(format!("baseline: {e}")),
+                };
+                current_results.push(current);
+                outcome
             }
         };
         entries.push((name.clone(), outcome));
     }
-    Ok(GateReport { entries, allow_missing })
+
+    let (set_notes, set_problems) = check_run_set(&current_results.iter().collect::<Vec<_>>())
+        .into_iter()
+        .partition(|problem| options.allow_dirty_current && problem.is_about_the_tree());
+    Ok(GateReport {
+        entries,
+        allow_missing: options.allow_missing,
+        allow_new: options.allow_new,
+        set_problems,
+        set_notes,
+    })
 }
 
 #[cfg(test)]
@@ -456,7 +740,7 @@ mod tests {
 
     use super::*;
     use crate::latency::Summary;
-    use crate::result::testing::latency_result;
+    use crate::result::testing::{Change, latency_result};
     use crate::result::write_result;
 
     const METRIC: &str = "M-03.codec.decode.24rows";
@@ -477,6 +761,11 @@ mod tests {
             mean: p50,
         };
         r
+    }
+
+    /// Gate options with the default threshold.
+    fn gate(allow_missing: bool, allow_new: bool) -> GateOptions {
+        GateOptions { allow_missing, allow_new, ..GateOptions::default() }
     }
 
     fn comparison(v: &Verdict) -> &Comparison {
@@ -668,8 +957,26 @@ mod tests {
             compare(&zero, &base, 0.10),
             Verdict::Incomparable(CompareError::UnusableValue { side: "baseline", .. })
         ));
-        // A current value of zero is a legitimate (if surprising) improvement.
-        assert!(compare(&base, &zero, 0.10).is_pass());
+        // A current value of zero is a broken measurement, not an improvement: a latency
+        // of nothing must not pass as "100 % better".
+        assert_eq!(
+            compare(&base, &zero, 0.10),
+            Verdict::Incomparable(CompareError::UnusableValue {
+                metric: METRIC.into(),
+                side: "current",
+                value: 0.0
+            })
+        );
+        // The smallest real value is still an improvement.
+        let mut tiny = base.clone();
+        tiny.summary.p95 = f64::MIN_POSITIVE;
+        assert!(compare(&base, &tiny, 0.10).is_pass());
+        // A throughput of zero is the same error, not merely a regression.
+        let zero_rate = throughput_result("M-06.x", 0.0);
+        assert!(matches!(
+            compare(&throughput_result("M-06.x", 500.0), &zero_rate, 0.10),
+            Verdict::Incomparable(CompareError::UnusableValue { side: "current", .. })
+        ));
 
         for bad in [f64::NAN, f64::INFINITY, -1.0] {
             let mut broken = base.clone();
@@ -686,7 +993,7 @@ mod tests {
     }
 
     #[test]
-    fn different_hardware_and_conditions_are_reported_as_warnings() {
+    fn different_hardware_and_conditions_are_reported_as_warnings_when_allowed() {
         let base = latency_result(METRIC, 1000.0);
         let mut current = base.clone();
         current.machine.cpu_model = "Other CPU".into();
@@ -695,7 +1002,12 @@ mod tests {
         current.machine.codegen_units = "99".into();
         current.conditions.insert("iterations".into(), "5".into());
         current.conditions.insert("extra".into(), "yes".into());
-        let v = compare(&base, &current, 0.10);
+        let lenient = CompareOptions {
+            allow_different_cpu: true,
+            allow_different_os_build: true,
+            ..CompareOptions::default()
+        };
+        let v = compare_with(&base, &current, &lenient);
         assert!(v.is_pass(), "{v:?}");
         let warnings = comparison(&v).warnings.join("\n");
         for needle in [
@@ -709,6 +1021,244 @@ mod tests {
             assert!(warnings.contains(needle), "missing {needle} in:\n{warnings}");
         }
         assert_eq!(comparison(&v).warnings.len(), 6, "{warnings}");
+    }
+
+    #[test]
+    fn another_cpu_model_or_os_build_is_incomparable_unless_allowed() {
+        let base = latency_result(METRIC, 1000.0);
+        let lenient = CompareOptions {
+            allow_different_cpu: true,
+            allow_different_os_build: true,
+            ..CompareOptions::default()
+        };
+
+        let mut other_cpu = base.clone();
+        other_cpu.machine.cpu_model = "Other CPU".into();
+        assert_eq!(
+            compare(&base, &other_cpu, 0.10),
+            Verdict::Incomparable(CompareError::DifferentMachine {
+                metric: METRIC.into(),
+                fact: "cpu_model",
+                baseline: "Test CPU".into(),
+                current: "Other CPU".into(),
+                flag: "--allow-different-cpu",
+            })
+        );
+        assert!(compare_with(&base, &other_cpu, &lenient).is_pass());
+
+        // A patched OS (Windows revision, Linux kernel release) is another OS build: the
+        // cost of system calls, which the IPC metrics consist of, changes with it.
+        let mut other_os = base.clone();
+        other_os.machine.os_build = "1.2.4".into();
+        let v = compare(&base, &other_os, 0.10);
+        assert!(
+            matches!(
+                v,
+                Verdict::Incomparable(CompareError::DifferentMachine { fact: "os_build", .. })
+            ),
+            "{v:?}"
+        );
+        assert!(compare_with(&base, &other_os, &lenient).is_pass());
+
+        // The exception does not hide a regression.
+        let mut slower = other_cpu.clone();
+        slower.summary.p95 = 2000.0;
+        assert!(matches!(compare_with(&base, &slower, &lenient), Verdict::Regression(_)));
+
+        // Facts that do not identify the machine stay notes under the strict rules.
+        let mut other_ram = base.clone();
+        other_ram.machine.ram_bytes /= 2;
+        let v = compare(&base, &other_ram, 0.10);
+        assert!(v.is_pass(), "{v:?}");
+        assert_eq!(comparison(&v).warnings.len(), 1);
+    }
+
+    #[test]
+    fn each_machine_difference_has_its_own_flag() {
+        let base = latency_result(METRIC, 1000.0);
+        let cpu = CompareOptions { allow_different_cpu: true, ..CompareOptions::default() };
+        let os = CompareOptions { allow_different_os_build: true, ..CompareOptions::default() };
+        let cases: [(&str, Change, &str); 4] = [
+            ("cpu_model", |r| r.machine.cpu_model = "Other CPU".into(), "--allow-different-cpu"),
+            ("logical_cores", |r| r.machine.logical_cores = 4, "--allow-different-cpu"),
+            ("os", |r| r.machine.os = "Other OS".into(), "--allow-different-os-build"),
+            ("os_build", |r| r.machine.os_build = "9.9.9".into(), "--allow-different-os-build"),
+        ];
+        for (fact, change, flag) in cases {
+            let mut current = base.clone();
+            change(&mut current);
+            let strict = compare(&base, &current, 0.10);
+            assert!(
+                matches!(&strict, Verdict::Incomparable(CompareError::DifferentMachine {
+                    fact: f, flag: g, ..
+                }) if *f == fact && *g == flag),
+                "{fact}: {strict:?}"
+            );
+            let Verdict::Incomparable(error) = &strict else { unreachable!() };
+            assert!(error.to_string().contains(&format!("(pass {flag} to compare anyway)")));
+            // Only the matching flag helps.
+            let (right, wrong) = if flag.ends_with("cpu") { (&cpu, &os) } else { (&os, &cpu) };
+            assert!(compare_with(&base, &current, right).is_pass(), "{fact}");
+            assert!(!compare_with(&base, &current, wrong).is_pass(), "{fact}");
+        }
+    }
+
+    #[test]
+    fn an_update_revision_of_the_same_os_build_is_a_note_not_a_difference() {
+        let mut base = latency_result(METRIC, 1000.0);
+        base.machine.os_build = "10.0.19045.5131".into();
+        let mut updated = base.clone();
+        updated.machine.os_build = "10.0.19045.6466".into();
+        let v = compare(&base, &updated, 0.10);
+        assert!(v.is_pass(), "{v:?}");
+        assert_eq!(
+            comparison(&v).warnings,
+            ["os update revision differs: baseline 5131, current 6466 (same OS build 10.0.19045)"]
+        );
+        // The note does not hide a regression.
+        let mut slower = updated.clone();
+        slower.summary.p95 = 1200.0;
+        assert!(matches!(compare(&base, &slower, 0.10), Verdict::Regression(_)));
+
+        // Another build number is another OS build, whatever the revision.
+        let mut feature_update = base.clone();
+        feature_update.machine.os_build = "10.0.19046.5131".into();
+        let v = compare(&base, &feature_update, 0.10);
+        assert!(
+            matches!(&v, Verdict::Incomparable(CompareError::DifferentMachine {
+                fact: "os_build", baseline, current, ..
+            }) if baseline == "10.0.19045" && current == "10.0.19046"),
+            "{v:?}"
+        );
+        // Equal builds: no note at all.
+        assert!(comparison(&compare(&base, &base, 0.10)).warnings.is_empty());
+    }
+
+    #[test]
+    fn an_unknown_machine_is_never_comparable_even_with_itself() {
+        let base = latency_result(METRIC, 1000.0);
+        let everything = CompareOptions {
+            threshold: 0.10,
+            allow_different_cpu: true,
+            allow_different_os_build: true,
+            allow_shared_baseline: true,
+        };
+        let changes: [(&str, Change); 4] = [
+            ("cpu_model", |r| r.machine.cpu_model = crate::machine::UNKNOWN.into()),
+            ("logical_cores", |r| r.machine.logical_cores = 0),
+            ("os", |r| r.machine.os = String::new()),
+            ("os_build", |r| r.machine.os_build = crate::machine::UNKNOWN.into()),
+        ];
+        for (fact, change) in changes {
+            let mut unknown = base.clone();
+            change(&mut unknown);
+            for options in [CompareOptions::default(), everything] {
+                // Equal placeholders on both sides are not the same machine.
+                assert_eq!(
+                    compare_with(&unknown, &unknown, &options),
+                    Verdict::Incomparable(CompareError::UnknownMachine {
+                        metric: METRIC.into(),
+                        side: "baseline",
+                        fact
+                    })
+                );
+                assert_eq!(
+                    compare_with(&base, &unknown, &options),
+                    Verdict::Incomparable(CompareError::UnknownMachine {
+                        metric: METRIC.into(),
+                        side: "current",
+                        fact
+                    })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_shared_baseline_is_incomparable_unless_allowed_and_then_says_so() {
+        let current = latency_result(METRIC, 1000.0);
+        let mut shared = current.clone();
+        shared.machine_conditions = Some(MachineConditions::Shared);
+        assert_eq!(
+            compare(&shared, &current, 0.10),
+            Verdict::Incomparable(CompareError::SharedBaseline { metric: METRIC.into() })
+        );
+
+        let lenient = CompareOptions { allow_shared_baseline: true, ..CompareOptions::default() };
+        let v = compare_with(&shared, &current, &lenient);
+        assert!(v.is_pass(), "{v:?}");
+        assert!(comparison(&v).warnings[0].contains("indicative only"), "{v:?}");
+        // The exception does not hide a regression.
+        let mut slower = current.clone();
+        slower.summary.p95 = 1200.0;
+        assert!(matches!(compare_with(&shared, &slower, &lenient), Verdict::Regression(_)));
+
+        // Only the baseline's conditions decide: an ordinary run states none.
+        let mut ordinary = current.clone();
+        ordinary.machine_conditions = None;
+        assert!(compare(&current, &ordinary, 0.10).is_pass());
+        let mut shared_run = current.clone();
+        shared_run.machine_conditions = Some(MachineConditions::Shared);
+        assert!(compare(&current, &shared_run, 0.10).is_pass());
+    }
+
+    #[test]
+    fn a_baseline_without_stated_conditions_is_never_comparable() {
+        let current = latency_result(METRIC, 1000.0);
+        let mut unstated = current.clone();
+        unstated.machine_conditions = None;
+        let everything = CompareOptions {
+            threshold: 0.10,
+            allow_different_cpu: true,
+            allow_different_os_build: true,
+            allow_shared_baseline: true,
+        };
+        for options in [CompareOptions::default(), everything] {
+            assert_eq!(
+                compare_with(&unstated, &current, &options),
+                Verdict::Incomparable(CompareError::UnstatedBaselineConditions {
+                    metric: METRIC.into()
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn a_different_batch_is_incomparable_whatever_is_allowed() {
+        let base = latency_result(METRIC, 1000.0);
+        let mut current = base.clone();
+        current.batch = 64;
+        let everything = CompareOptions {
+            threshold: 0.10,
+            allow_different_cpu: true,
+            allow_different_os_build: true,
+            allow_shared_baseline: true,
+        };
+        for options in [CompareOptions::default(), everything] {
+            assert_eq!(
+                compare_with(&base, &current, &options),
+                Verdict::Incomparable(CompareError::BatchMismatch {
+                    metric: METRIC.into(),
+                    baseline: 1,
+                    current: 64
+                })
+            );
+            assert!(compare_with(&current, &current, &options).is_pass());
+        }
+
+        let mut zero = base.clone();
+        zero.batch = 0;
+        assert_eq!(
+            compare(&base, &zero, 0.10),
+            Verdict::Incomparable(CompareError::ZeroBatch {
+                metric: METRIC.into(),
+                side: "current"
+            })
+        );
+        assert!(matches!(
+            compare(&zero, &zero, 0.10),
+            Verdict::Incomparable(CompareError::ZeroBatch { side: "baseline", .. })
+        ));
     }
 
     proptest! {
@@ -763,7 +1313,7 @@ mod tests {
         write_result(&d.baseline, &throughput_result("M-06.b", 500.0)).unwrap();
         write_result(&d.current, &latency_result("M-03.a", 1050.0)).unwrap();
         write_result(&d.current, &throughput_result("M-06.b", 480.0)).unwrap();
-        let report = compare_dirs(&d.baseline, &d.current, DEFAULT_THRESHOLD, false).unwrap();
+        let report = compare_dirs(&d.baseline, &d.current, &gate(false, false)).unwrap();
         assert!(report.passed(), "{report}");
         assert_eq!(report.failures(), 0);
         assert_eq!(report.entries.len(), 2);
@@ -777,7 +1327,7 @@ mod tests {
         write_result(&d.baseline, &latency_result("M-03.b", 1000.0)).unwrap();
         write_result(&d.current, &latency_result("M-03.a", 1000.0)).unwrap();
         write_result(&d.current, &latency_result("M-03.b", 1500.0)).unwrap();
-        let report = compare_dirs(&d.baseline, &d.current, DEFAULT_THRESHOLD, false).unwrap();
+        let report = compare_dirs(&d.baseline, &d.current, &gate(false, false)).unwrap();
         assert!(!report.passed());
         assert_eq!(report.failures(), 1);
         let text = report.to_string();
@@ -794,37 +1344,185 @@ mod tests {
         write_result(&d.baseline, &latency_result("M-03.gone", 1000.0)).unwrap();
         write_result(&d.current, &latency_result("M-03.a", 1000.0)).unwrap();
 
-        let strict = compare_dirs(&d.baseline, &d.current, DEFAULT_THRESHOLD, false).unwrap();
+        let strict = compare_dirs(&d.baseline, &d.current, &gate(false, false)).unwrap();
         assert!(!strict.passed());
         assert_eq!(strict.failures(), 1);
         assert!(strict.to_string().contains("MISSING    M-03.gone"), "{strict}");
 
-        let lenient = compare_dirs(&d.baseline, &d.current, DEFAULT_THRESHOLD, true).unwrap();
+        let lenient = compare_dirs(&d.baseline, &d.current, &gate(true, false)).unwrap();
         assert!(lenient.passed(), "{lenient}");
         assert!(lenient.to_string().contains("SKIPPED    M-03.gone"), "{lenient}");
     }
 
     #[test]
-    fn a_new_metric_without_a_baseline_is_reported_but_not_gated() {
+    fn a_new_metric_without_a_baseline_fails_unless_allowed() {
         let d = dirs();
         write_result(&d.baseline, &latency_result("M-03.a", 1000.0)).unwrap();
         write_result(&d.current, &latency_result("M-03.a", 1000.0)).unwrap();
         write_result(&d.current, &latency_result("M-03.new", 9e9)).unwrap();
-        let report = compare_dirs(&d.baseline, &d.current, DEFAULT_THRESHOLD, false).unwrap();
+
+        let strict = compare_dirs(&d.baseline, &d.current, &gate(false, false)).unwrap();
+        assert!(!strict.passed(), "{strict}");
+        assert_eq!(strict.failures(), 1);
+        let text = strict.to_string();
+        assert!(text.contains("NEW        M-03.new: no baseline stored; store one"), "{text}");
+        assert!(text.ends_with("1 metric(s) compared, 1 failure(s): gate FAILED"), "{text}");
+
+        // Allowing a missing result does not allow a new one.
+        assert!(!compare_dirs(&d.baseline, &d.current, &gate(true, false)).unwrap().passed());
+
+        let lenient = compare_dirs(&d.baseline, &d.current, &gate(false, true)).unwrap();
+        assert!(lenient.passed(), "{lenient}");
+        assert!(lenient.to_string().contains("NEW        M-03.new: no baseline stored (not gated"));
+    }
+
+    #[test]
+    fn the_directory_gate_applies_the_machine_and_shared_baseline_rules() {
+        let d = dirs();
+        let mut shared = latency_result("M-03.a", 1000.0);
+        shared.machine_conditions = Some(MachineConditions::Shared);
+        write_result(&d.baseline, &shared).unwrap();
+        let mut current = latency_result("M-03.a", 1000.0);
+        current.machine_conditions = None;
+        current.machine.cpu_model = "Other CPU".into();
+        write_result(&d.current, &current).unwrap();
+
+        let mut options = gate(false, false);
+        let report = compare_dirs(&d.baseline, &d.current, &options).unwrap();
+        assert!(!report.passed());
+        assert!(report.to_string().contains("INCOMPARABLE M-03.a: different machine"), "{report}");
+
+        options.compare.allow_different_cpu = true;
+        let report = compare_dirs(&d.baseline, &d.current, &options).unwrap();
+        assert!(!report.passed());
+        assert!(report.to_string().contains("taken on a shared machine"), "{report}");
+
+        options.compare.allow_shared_baseline = true;
+        let report = compare_dirs(&d.baseline, &d.current, &options).unwrap();
         assert!(report.passed(), "{report}");
-        assert!(report.to_string().contains("NEW        M-03.new"), "{report}");
+        assert!(report.to_string().contains("note: the baseline was taken on a shared"));
+    }
+
+    /// The current results must be one clean run on one machine.
+    #[test]
+    fn a_stale_or_mixed_current_set_fails_the_gate() {
+        let d = dirs();
+        write_result(&d.baseline, &latency_result("M-03.a", 1000.0)).unwrap();
+        write_result(&d.baseline, &latency_result("M-03.b", 1000.0)).unwrap();
+        write_result(&d.current, &latency_result("M-03.a", 1000.0)).unwrap();
+        // Left over from an earlier run: the benchmark behind it no longer runs.
+        let mut stale = latency_result("M-03.b", 1000.0);
+        stale.run_id = "run-0".into();
+        write_result(&d.current, &stale).unwrap();
+
+        let report = compare_dirs(&d.baseline, &d.current, &gate(false, false)).unwrap();
+        assert!(!report.passed(), "{report}");
+        assert_eq!(report.failures(), 1);
+        assert!(matches!(&report.set_problems[..], [SetProblem::MixedRuns { .. }]));
+        let text = report.to_string();
+        assert!(
+            text.contains("CURRENT RUN: the results come from 2 runs (run-0, run-1)"),
+            "{text}"
+        );
+        assert!(text.ends_with("2 metric(s) compared, 1 failure(s): gate FAILED"), "{text}");
+
+        // No flag tolerates it.
+        let lenient = GateOptions {
+            allow_missing: true,
+            allow_new: true,
+            allow_dirty_current: true,
+            ..GateOptions::default()
+        };
+        assert!(!compare_dirs(&d.baseline, &d.current, &lenient).unwrap().passed());
+
+        // The same results as one run pass.
+        write_result(&d.current, &latency_result("M-03.b", 1000.0)).unwrap();
+        assert!(compare_dirs(&d.baseline, &d.current, &gate(false, false)).unwrap().passed());
+
+        // Results that carry no run ID are not a run.
+        let mut unstamped = latency_result("M-03.b", 1000.0);
+        unstamped.run_id = String::new();
+        write_result(&d.current, &unstamped).unwrap();
+        let report = compare_dirs(&d.baseline, &d.current, &gate(false, false)).unwrap();
+        assert!(matches!(&report.set_problems[..], [SetProblem::NoRunId { .. }]), "{report}");
+
+        // Two machines in one set: also when each result matches its own baseline.
+        let mut other = latency_result("M-03.b", 1000.0);
+        other.machine.cpu_model = "Other CPU".into();
+        write_result(&d.baseline, &other).unwrap();
+        write_result(&d.current, &other).unwrap();
+        let report = compare_dirs(&d.baseline, &d.current, &lenient).unwrap();
+        assert!(matches!(&report.set_problems[..], [SetProblem::MixedMachines { .. }]), "{report}");
+        assert!(
+            report.to_string().contains("CURRENT RUN: the results come from different machines")
+        );
+    }
+
+    #[test]
+    fn a_dirty_or_two_commit_current_run_fails_unless_allowed() {
+        let d = dirs();
+        write_result(&d.baseline, &latency_result("M-03.a", 1000.0)).unwrap();
+        write_result(&d.baseline, &latency_result("M-03.b", 1000.0)).unwrap();
+        let mut dirty = latency_result("M-03.a", 1000.0);
+        dirty.machine.git_dirty = Some(true);
+        write_result(&d.current, &dirty).unwrap();
+        let mut other_commit = latency_result("M-03.b", 1000.0);
+        other_commit.machine.git_commit = "f".repeat(40);
+        write_result(&d.current, &other_commit).unwrap();
+
+        let strict = compare_dirs(&d.baseline, &d.current, &gate(false, false)).unwrap();
+        assert!(!strict.passed());
+        assert_eq!(strict.failures(), 2, "{strict}");
+        let text = strict.to_string();
+        assert!(text.contains("CURRENT RUN: the results were measured at 2 commits"), "{text}");
+        assert!(
+            text.contains("CURRENT RUN: 1 result(s) were measured on a working tree"),
+            "{text}"
+        );
+        assert!(text.contains("(pass --allow-dirty-current to compare anyway)"), "{text}");
+
+        let lenient = GateOptions { allow_dirty_current: true, ..GateOptions::default() };
+        let report = compare_dirs(&d.baseline, &d.current, &lenient).unwrap();
+        assert!(report.passed(), "{report}");
+        assert_eq!((report.set_problems.len(), report.set_notes.len()), (0, 2));
+        assert!(report.to_string().contains("note: current run: 1 result(s) were measured"));
+
+        // A tree in an unknown state is not known to be clean.
+        let mut unknown = latency_result("M-03.a", 1000.0);
+        unknown.machine.git_dirty = None;
+        write_result(&d.current, &unknown).unwrap();
+        write_result(&d.current, &latency_result("M-03.b", 1000.0)).unwrap();
+        let report = compare_dirs(&d.baseline, &d.current, &gate(false, false)).unwrap();
+        assert!(matches!(&report.set_problems[..], [SetProblem::Dirty { .. }]), "{report}");
+    }
+
+    #[test]
+    fn comparing_a_directory_with_itself_is_an_error() {
+        let d = dirs();
+        write_result(&d.baseline, &latency_result("M-03.a", 1000.0)).unwrap();
+        let err = compare_dirs(&d.baseline, &d.baseline, &gate(false, false)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("prove nothing"), "{err}");
+        // Also through another spelling of the same path.
+        let detour = d.baseline.join("..").join("baseline");
+        assert!(compare_dirs(&d.baseline, &detour, &gate(false, false)).is_err());
+        // A copy in another directory is a comparison like any other.
+        write_result(&d.current, &latency_result("M-03.a", 1000.0)).unwrap();
+        assert!(compare_dirs(&d.baseline, &d.current, &gate(false, false)).unwrap().passed());
     }
 
     #[test]
     fn a_gate_that_compared_nothing_does_not_pass() {
         let d = dirs();
-        let report = compare_dirs(&d.baseline, &d.current, DEFAULT_THRESHOLD, true).unwrap();
+        let report = compare_dirs(&d.baseline, &d.current, &gate(true, true)).unwrap();
         assert!(!report.passed());
         assert_eq!(report.failures(), 0);
 
         // Only new metrics, or only skipped ones: still nothing was verified.
         write_result(&d.current, &latency_result("M-03.new", 1.0)).unwrap();
-        assert!(!compare_dirs(&d.baseline, &d.current, 0.10, true).unwrap().passed());
+        let report = compare_dirs(&d.baseline, &d.current, &gate(true, true)).unwrap();
+        assert_eq!(report.failures(), 0);
+        assert!(!report.passed());
     }
 
     #[test]
@@ -840,7 +1538,7 @@ mod tests {
         // Not a result file at all: ignored.
         std::fs::write(d.current.join("notes.txt"), "hello").unwrap();
 
-        let report = compare_dirs(&d.baseline, &d.current, DEFAULT_THRESHOLD, true).unwrap();
+        let report = compare_dirs(&d.baseline, &d.current, &gate(true, false)).unwrap();
         assert_eq!(report.entries.len(), 2);
         assert_eq!(report.failures(), 2);
         assert!(!report.passed());
@@ -853,7 +1551,7 @@ mod tests {
     fn a_missing_directory_is_an_io_error() {
         let d = dirs();
         let missing = d.baseline.join("nope");
-        assert!(compare_dirs(&missing, &d.current, 0.10, false).is_err());
-        assert!(compare_dirs(&d.baseline, &missing, 0.10, false).is_err());
+        assert!(compare_dirs(&missing, &d.current, &gate(false, false)).is_err());
+        assert!(compare_dirs(&d.baseline, &missing, &gate(false, false)).is_err());
     }
 }
