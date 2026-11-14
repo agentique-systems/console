@@ -14,13 +14,48 @@ pub enum AuthState {
     Unused,
     /// One hello was accepted; markers under the nonce it announced are verified.
     Verified,
-    /// Trust is withdrawn for the rest of the session: a second sender showed that it holds
-    /// the bootstrap token, or the controller called [`SessionAuth::revoke`]. Nothing is
-    /// verified again, and what the session labelled `Verified` before is in doubt.
+    /// Trust is withdrawn for the rest of the session, for the reason
+    /// [`SessionAuth::poison_reason`] gives. Nothing is verified again, and what the session
+    /// labelled `Verified` before is withdrawn with it (ADR-021, amendment on losing
+    /// verification).
     Poisoned,
 }
 
+/// Why a session's verified channel is no longer trusted (ADR-008 Amendment B). The first
+/// cause stays: a session that is poisoned keeps its reason whatever arrives later.
+///
+/// What each reason should tell the person at the session:
+///
+/// * [`PoisonReason::ConflictingHello`]: "Two senders announced themselves as this
+///   session's shell. One of them is a program that got hold of the session's start-up
+///   token (for example one that the shell's own start-up files launched); Console cannot
+///   tell which is the shell, so it trusts neither." This is the reason that points at
+///   something in the session imitating the shell. It deserves a visible notice.
+/// * [`PoisonReason::InvalidHello`]: "The shell integration announced itself in a way this
+///   version of Console does not accept." Usually harmless: an integration script from an
+///   older version is still installed, or the shell had no secure random source and said so
+///   (the script then goes on without verification). A status line, not an alarm; the same
+///   reason is also what a damaged or deliberately malformed announcement gives.
+/// * [`PoisonReason::Revoked`]: "Console ended verification itself": the shell has exited,
+///   or it did not announce itself within the start-up time Console allows. Informational.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PoisonReason {
+    /// A hello under the bootstrap token arrived after a valid one had been accepted: two
+    /// senders hold the token (Amendment B, rule 3).
+    ConflictingHello,
+    /// The first hello under the bootstrap token could not be accepted: malformed fields, no
+    /// nonce (a script from before the rekey, or one that had no cryptographic random source
+    /// and spent the token on purpose), a nonce that is malformed, all zero or the token
+    /// itself, or a process id other than the one the controller bound.
+    InvalidHello,
+    /// The controller called [`SessionAuth::revoke`].
+    Revoked,
+}
+
 /// What [`SessionAuth::accept`] made of one OSC 7711 payload.
+///
+/// `Debug` shows no text that came from the session: a command line and a working directory
+/// appear as their lengths (see [`VerifiedMarker`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthOutcome {
     /// The payload carried the secret that has authority at this point. The marker is
@@ -29,9 +64,9 @@ pub enum AuthOutcome {
     /// The payload is ignored: it is not authentic, or it is authentic and malformed. It is
     /// never downgraded to an unverified marker (ADR-008 decision 4). The state did not change.
     Rejected(MarkerError),
-    /// The session is poisoned, by this payload or before it: see [`AuthState::Poisoned`].
-    /// The payload is ignored, like every later one.
-    Poisoned,
+    /// The session is poisoned, by this payload or before it, for this reason: see
+    /// [`AuthState::Poisoned`]. The payload is ignored, like every later one.
+    Poisoned(PoisonReason),
 }
 
 /// Controller-side state of one session's verified channel (ADR-008 Amendment B).
@@ -53,16 +88,22 @@ pub enum AuthOutcome {
 /// | State | Payload | Outcome | Next state |
 /// |---|---|---|---|
 /// | `Unused` | hello under N0 that is acceptable | `Verified(Hello)` | `Verified` |
-/// | `Unused` | hello under N0 that is not acceptable | `Poisoned` | `Poisoned` |
+/// | `Unused` | hello under N0 that is not acceptable | `Poisoned(InvalidHello)` | `Poisoned` |
 /// | `Unused` | anything else, including N0 with another verb | `Rejected` | `Unused` |
 /// | `Verified` | marker under N1 | `Verified(marker)`, or `Rejected` when malformed | `Verified` |
-/// | `Verified` | any hello under N0 | `Poisoned` | `Poisoned` |
+/// | `Verified` | any hello under N0 | `Poisoned(ConflictingHello)` | `Poisoned` |
 /// | `Verified` | anything else, including N0 with another verb | `Rejected` | `Verified` |
-/// | `Poisoned` | anything | `Poisoned` | `Poisoned` |
+/// | `Poisoned` | anything | `Poisoned`, with the reason of the first cause | `Poisoned` |
+/// | any | [`SessionAuth::revoke`] | — | `Poisoned` (`Revoked`, unless poisoned already) |
 ///
 /// A hello is **acceptable** when its fields are well-formed, N1 is 32 lowercase hex digits,
 /// not all zero and not N0, and its process id is the expected one if the controller bound
 /// one ([`SessionAuth::expect_pid`]).
+///
+/// A script that cannot make a nonce (no cryptographic random source) **spends the token on
+/// purpose**: it sends `7711 ; <N0> ; H ; <shell> ; <pid> ; <version> ; none`, a hello without
+/// `n=`. That is a hello which is not acceptable, so the token is dead from then on and
+/// nobody who inherited it can use it; the script goes on reporting on the open channel.
 ///
 /// # A hello under N0 is final (the token is burnt by the first one, whatever it says)
 ///
@@ -96,12 +137,15 @@ pub enum AuthOutcome {
 /// # No oracle
 ///
 /// Both secrets are compared in constant time, as fingerprints: this type never holds N0 or
-/// N1 themselves, so it has "erased" the token before the first payload arrives and can
-/// still recognise a second hello. For a payload whose first field has no authority, the
-/// outcome depends on the payload's shape alone; in particular N0 with a verb other than `H`
-/// gets the same [`MarkerError::NonceMismatch`] as a random value. The two outcomes that do
-/// depend on N0, accepting a hello and poisoning, are the protocol itself. A specific parse
-/// error is returned only to a sender that has presented N1.
+/// N1 themselves. The fingerprint of N0 is kept while the session is `Unused` and
+/// `Verified`, because it is what recognises a second hello, and is dropped with the
+/// fingerprint of N1 when the session is poisoned.
+///
+/// For a payload whose first field has no authority, the outcome depends on the payload's
+/// shape alone; in particular N0 with a verb other than `H` gets the same
+/// [`MarkerError::NonceMismatch`] as a random value. The two outcomes that do depend on N0,
+/// accepting a hello and poisoning, are the protocol itself. A specific parse error is
+/// returned only to a sender that has presented N1.
 ///
 /// The work per payload is bounded: payloads beyond
 /// [`MAX_PAYLOAD_LEN`](crate::MAX_PAYLOAD_LEN) are refused unread, and at most two
@@ -119,7 +163,7 @@ pub enum AuthOutcome {
 /// | [`AuthOutcome::Verified`] | verified, with `aid` = [`SessionAuth::shell_pid`] as decimal text (read after the call) and the event below |
 /// | `Rejected(`[`MarkerError::UnknownVerb`]`)` | verified, event "other": authentic, a verb of a later version, changes nothing |
 /// | any other [`AuthOutcome::Rejected`] | rejected |
-/// | [`AuthOutcome::Poisoned`] | poisoned |
+/// | [`AuthOutcome::Poisoned`] | poisoned, with the same reason ([`PoisonReason`] has the engine's three) |
 ///
 /// | [`VerifiedMarker`] | Event |
 /// |---|---|
@@ -135,9 +179,17 @@ pub struct SessionAuth {
 }
 
 enum State {
-    Unused { token: Fingerprint },
-    Verified { token: Fingerprint, nonce: Fingerprint, shell_pid: u32, level: IntegrationLevel },
-    Poisoned,
+    Unused {
+        token: Fingerprint,
+    },
+    Verified {
+        token: Fingerprint,
+        nonce: Fingerprint,
+        shell_pid: u32,
+        level: IntegrationLevel,
+    },
+    /// Holds no fingerprint any more: nothing is compared in this state.
+    Poisoned(PoisonReason),
 }
 
 impl SessionAuth {
@@ -168,8 +220,8 @@ impl SessionAuth {
     ///
     /// Constant-time comparisons, bounded work, no panics; see the state table on the type.
     pub fn accept(&mut self, payload: &[u8]) -> AuthOutcome {
-        if matches!(self.state, State::Poisoned) {
-            return AuthOutcome::Poisoned;
+        if let State::Poisoned(reason) = self.state {
+            return AuthOutcome::Poisoned(reason);
         }
         let parts = match marker::split(payload) {
             Ok(parts) => parts,
@@ -192,7 +244,7 @@ impl SessionAuth {
                         self.state = State::Verified { token, nonce, shell_pid, level };
                         AuthOutcome::Verified(hello.marker)
                     }
-                    None => self.poison(),
+                    None => self.poison(PoisonReason::InvalidHello),
                 }
             }
             State::Verified { token, nonce, .. } => {
@@ -217,11 +269,11 @@ impl SessionAuth {
                 if is_token && parts.is_hello() {
                     // A second sender holds the token: the controller cannot tell which of
                     // the two is the shell, so it trusts neither (Amendment B, rule 3).
-                    return self.poison();
+                    return self.poison(PoisonReason::ConflictingHello);
                 }
                 AuthOutcome::Rejected(parts.unauthenticated())
             }
-            State::Poisoned => AuthOutcome::Poisoned,
+            State::Poisoned(reason) => AuthOutcome::Poisoned(*reason),
         }
     }
 
@@ -230,7 +282,15 @@ impl SessionAuth {
         match self.state {
             State::Unused { .. } => AuthState::Unused,
             State::Verified { .. } => AuthState::Verified,
-            State::Poisoned => AuthState::Poisoned,
+            State::Poisoned(_) => AuthState::Poisoned,
+        }
+    }
+
+    /// Why the session is [`AuthState::Poisoned`]: the first cause.
+    pub fn poison_reason(&self) -> Option<PoisonReason> {
+        match self.state {
+            State::Poisoned(reason) => Some(reason),
+            State::Unused { .. } | State::Verified { .. } => None,
         }
     }
 
@@ -240,7 +300,7 @@ impl SessionAuth {
     pub fn shell_pid(&self) -> Option<u32> {
         match self.state {
             State::Verified { shell_pid, .. } => Some(shell_pid),
-            State::Unused { .. } | State::Poisoned => None,
+            State::Unused { .. } | State::Poisoned(_) => None,
         }
     }
 
@@ -251,24 +311,28 @@ impl SessionAuth {
     pub fn level(&self) -> Option<IntegrationLevel> {
         match self.state {
             State::Verified { level, .. } => Some(level),
-            State::Unused { .. } | State::Poisoned => None,
+            State::Unused { .. } | State::Poisoned(_) => None,
         }
     }
 
     /// Withdraws trust for good, on evidence of the controller's own: every later payload is
-    /// [`AuthOutcome::Poisoned`], whatever the state was.
+    /// [`AuthOutcome::Poisoned`], whatever the state was. The reason is
+    /// [`PoisonReason::Revoked`], unless the session was poisoned already (the first cause
+    /// stays).
     ///
     /// For the cases the payloads cannot show: the shell process has exited (what still
     /// writes to the session is not the shell), no hello arrived within the time the
     /// controller allows for a start-up (an unused token must not stay good for ever), or
     /// the process id of the accepted hello turned out not to belong to the session.
     pub fn revoke(&mut self) {
-        self.state = State::Poisoned;
+        if !matches!(self.state, State::Poisoned(_)) {
+            self.state = State::Poisoned(PoisonReason::Revoked);
+        }
     }
 
-    fn poison(&mut self) -> AuthOutcome {
-        self.state = State::Poisoned;
-        AuthOutcome::Poisoned
+    fn poison(&mut self, reason: PoisonReason) -> AuthOutcome {
+        self.state = State::Poisoned(reason);
+        AuthOutcome::Poisoned(reason)
     }
 }
 
@@ -314,6 +378,8 @@ mod tests {
     const N1: &str = "aa11bb22cc33dd44ee55ff6600778899";
     const OTHER: &str = "fedcba9876543210fedcba9876543210";
     const ZERO: &str = "00000000000000000000000000000000";
+    const INVALID: AuthOutcome = AuthOutcome::Poisoned(PoisonReason::InvalidHello);
+    const CONFLICT: AuthOutcome = AuthOutcome::Poisoned(PoisonReason::ConflictingHello);
 
     fn auth() -> SessionAuth {
         SessionAuth::new(BootstrapToken::from_hex(N0).expect("valid"))
@@ -456,19 +522,20 @@ mod tests {
             ("bad shell name", format!("{N0};H;ba sh;41;2;full;n={N1}")),
             ("shell name too long", format!("{N0};H;{long};41;2;full;n={N1}")),
             ("bad level", format!("{N0};H;bash;41;2;none;n={N1}")),
+            // What a script sends that has no cryptographic random source: it spends the
+            // token on purpose, so that nobody who inherited it can use it.
+            ("a script that cannot rekey", format!("{N0};H;bash;41;2;none")),
         ];
         for (what, payload) in cases {
             let mut auth = auth();
-            assert_eq!(auth.accept(payload.as_bytes()), AuthOutcome::Poisoned, "{what}");
+            assert_eq!(auth.accept(payload.as_bytes()), INVALID, "{what}");
             assert_eq!(auth.state(), AuthState::Poisoned, "{what}");
-            assert_eq!(auth.shell_pid(), None);
-            // The genuine hello after it is not accepted, and neither is its nonce.
-            assert_eq!(
-                auth.accept(hello_payload(N0, 41, N1).as_bytes()),
-                AuthOutcome::Poisoned,
-                "{what}"
-            );
-            assert_eq!(auth.accept(format!("{N1};P").as_bytes()), AuthOutcome::Poisoned, "{what}");
+            assert_eq!(auth.poison_reason(), Some(PoisonReason::InvalidHello), "{what}");
+            assert_eq!((auth.shell_pid(), auth.level()), (None, None));
+            // The genuine hello after it is not accepted, and neither is its nonce. The
+            // reason stays the first one: this is not a conflict between two valid senders.
+            assert_eq!(auth.accept(hello_payload(N0, 41, N1).as_bytes()), INVALID, "{what}");
+            assert_eq!(auth.accept(format!("{N1};P").as_bytes()), INVALID, "{what}");
         }
     }
 
@@ -482,19 +549,22 @@ mod tests {
             ("malformed", format!("{N0};H")),
             ("from before the rekey", format!("{N0};H;bash;41;1;full")),
             ("N1 equals N0", hello_payload(N0, 41, N0)),
+            ("a script that cannot rekey", format!("{N0};H;bash;41;2;none")),
         ] {
             let mut auth = verified();
-            assert_eq!(auth.accept(payload.as_bytes()), AuthOutcome::Poisoned, "{what}");
+            assert_eq!(auth.poison_reason(), None);
+            assert_eq!(auth.accept(payload.as_bytes()), CONFLICT, "{what}");
             assert_eq!(auth.state(), AuthState::Poisoned, "{what}");
+            assert_eq!(auth.poison_reason(), Some(PoisonReason::ConflictingHello), "{what}");
             assert_eq!(auth.shell_pid(), None);
         }
     }
 
-    /// `Poisoned`: every payload, for ever.
+    /// `Poisoned`: every payload, for ever, with the reason of the first cause.
     #[test]
     fn every_payload_after_poisoning_is_poisoned() {
         let mut auth = verified();
-        assert_eq!(auth.accept(hello_payload(N0, 7, OTHER).as_bytes()), AuthOutcome::Poisoned);
+        assert_eq!(auth.accept(hello_payload(N0, 7, OTHER).as_bytes()), CONFLICT);
         let oversized = format!("{N1};X;{}", "A".repeat(crate::MAX_PAYLOAD_LEN));
         for payload in [
             format!("{N1};P"),
@@ -510,10 +580,13 @@ mod tests {
             oversized,
         ] {
             for _ in 0..3 {
-                assert_eq!(auth.accept(payload.as_bytes()), AuthOutcome::Poisoned, "{payload}");
+                assert_eq!(auth.accept(payload.as_bytes()), CONFLICT, "{payload}");
                 assert_eq!(auth.state(), AuthState::Poisoned);
             }
         }
+        // Revoking afterwards does not change the reason either.
+        auth.revoke();
+        assert_eq!(auth.poison_reason(), Some(PoisonReason::ConflictingHello));
     }
 
     /// `Verified`: N0 with a verb other than `H` carries no authority, changes nothing, and
@@ -651,9 +724,9 @@ mod tests {
         // A holder of the token that states another process id is not the shell Console
         // started. Its hello is final like every hello under the token: poisoned.
         let mut bound = auth().expect_pid(41);
-        assert_eq!(bound.accept(hello_payload(N0, 42, OTHER).as_bytes()), AuthOutcome::Poisoned);
-        assert_eq!(bound.accept(hello_payload(N0, 41, N1).as_bytes()), AuthOutcome::Poisoned);
-        assert_eq!(bound.accept(format!("{OTHER};P").as_bytes()), AuthOutcome::Poisoned);
+        assert_eq!(bound.accept(hello_payload(N0, 42, OTHER).as_bytes()), INVALID);
+        assert_eq!(bound.accept(hello_payload(N0, 41, N1).as_bytes()), INVALID);
+        assert_eq!(bound.accept(format!("{OTHER};P").as_bytes()), INVALID);
 
         // Without a binding the id is taken as stated.
         let mut unbound = auth();
@@ -678,25 +751,57 @@ mod tests {
             auth.accept(format!("{OTHER};P").as_bytes()),
             AuthOutcome::Verified(VerifiedMarker::PromptStart)
         );
-        assert_eq!(auth.accept(hello_payload(N0, 41, N1).as_bytes()), AuthOutcome::Poisoned);
-        assert_eq!(auth.accept(format!("{OTHER};P").as_bytes()), AuthOutcome::Poisoned);
-        assert_eq!(auth.accept(format!("{N1};P").as_bytes()), AuthOutcome::Poisoned);
+        assert_eq!(auth.accept(hello_payload(N0, 41, N1).as_bytes()), CONFLICT);
+        assert_eq!(auth.accept(format!("{OTHER};P").as_bytes()), CONFLICT);
+        assert_eq!(auth.accept(format!("{N1};P").as_bytes()), CONFLICT);
     }
 
     #[test]
     fn revoke_ends_trust_from_every_state() {
+        let revoked = AuthOutcome::Poisoned(PoisonReason::Revoked);
         let mut unused = auth();
         unused.revoke();
         assert_eq!(unused.state(), AuthState::Poisoned);
-        assert_eq!(unused.accept(hello_payload(N0, 41, N1).as_bytes()), AuthOutcome::Poisoned);
+        assert_eq!(unused.poison_reason(), Some(PoisonReason::Revoked));
+        // A hello that arrives after the start-up deadline finds a dead token. The reason
+        // stays "revoked": the late hello is not what ended trust.
+        assert_eq!(unused.accept(hello_payload(N0, 41, N1).as_bytes()), revoked);
+        assert_eq!(unused.accept(format!("{N1};P").as_bytes()), revoked);
 
         let mut live = verified();
         live.revoke();
         assert_eq!(live.state(), AuthState::Poisoned);
-        assert_eq!(live.shell_pid(), None);
-        assert_eq!(live.accept(format!("{N1};P").as_bytes()), AuthOutcome::Poisoned);
+        assert_eq!((live.shell_pid(), live.level()), (None, None));
+        assert_eq!(live.accept(format!("{N1};P").as_bytes()), revoked);
+        assert_eq!(live.accept(hello_payload(N0, 7, OTHER).as_bytes()), revoked);
         live.revoke();
-        assert_eq!(live.state(), AuthState::Poisoned);
+        assert_eq!(live.poison_reason(), Some(PoisonReason::Revoked));
+    }
+
+    /// `Debug` of an outcome shows no text that came from the session: a caller that logs an
+    /// outcome cannot log a command line or a directory by accident.
+    #[test]
+    fn debug_of_an_outcome_shows_lengths_and_no_session_text() {
+        let mut auth = verified();
+        let command = auth.accept(format!("{N1};X;cm0gLXJmIH4vc2VjcmV0;t").as_bytes());
+        let cwd = auth.accept(format!("{N1};W;L2hvbWUvbWUvc2VjcmV0").as_bytes());
+        assert!(matches!(
+            &command,
+            AuthOutcome::Verified(VerifiedMarker::OutputStart { command: Some(text), truncated: true })
+                if text == "rm -rf ~/secret"
+        ));
+        assert_eq!(cwd, AuthOutcome::Verified(VerifiedMarker::Cwd("/home/me/secret".into())));
+        let shown = format!("{command:?} {cwd:?} {command:#?} {cwd:#?}");
+        for text in ["secret", "rm -rf", "/home", "cm0g", "L2hv"] {
+            assert!(!shown.contains(text), "{text} in {shown}");
+        }
+        assert!(shown.contains("15 bytes") && shown.contains("OutputStart"), "{shown}");
+        assert!(shown.contains("Cwd") && shown.contains("truncated: true"), "{shown}");
+        // What is not session text stays readable.
+        let end = auth.accept(format!("{N1};E;7").as_bytes());
+        assert_eq!(format!("{end:?}"), "Verified(CommandEnd { exit: Some(7) })");
+        let poisoned = auth.accept(hello_payload(N0, 1, OTHER).as_bytes());
+        assert_eq!(format!("{poisoned:?}"), "Poisoned(ConflictingHello)");
     }
 
     #[test]
@@ -731,7 +836,7 @@ mod tests {
     enum Model {
         Unused,
         Verified { nonce: Vec<u8> },
-        Poisoned,
+        Poisoned(PoisonReason),
     }
 
     #[derive(Debug, PartialEq, Eq)]
@@ -739,7 +844,7 @@ mod tests {
         VerifiedHello,
         UnderNonce,
         Rejected,
-        Poisoned,
+        Poisoned(PoisonReason),
     }
 
     fn good_nonce(nonce: &[u8]) -> bool {
@@ -770,8 +875,8 @@ mod tests {
 
     impl Model {
         fn step(&mut self, payload: &[u8]) -> Expected {
-            if *self == Model::Poisoned {
-                return Expected::Poisoned;
+            if let Model::Poisoned(reason) = self {
+                return Expected::Poisoned(*reason);
             }
             if payload.len() > crate::MAX_PAYLOAD_LEN {
                 return Expected::Rejected;
@@ -785,14 +890,14 @@ mod tests {
                         Expected::VerifiedHello
                     }
                     None => {
-                        *self = Model::Poisoned;
-                        Expected::Poisoned
+                        *self = Model::Poisoned(PoisonReason::InvalidHello);
+                        Expected::Poisoned(PoisonReason::InvalidHello)
                     }
                 },
                 Model::Verified { nonce } if fields[0] == nonce => Expected::UnderNonce,
                 Model::Verified { .. } if under_token => {
-                    *self = Model::Poisoned;
-                    Expected::Poisoned
+                    *self = Model::Poisoned(PoisonReason::ConflictingHello);
+                    Expected::Poisoned(PoisonReason::ConflictingHello)
                 }
                 _ => Expected::Rejected,
             }
@@ -821,6 +926,7 @@ mod tests {
             Just("H".to_owned()),
             Just("H;bash;41;2;full".to_owned()),
             Just("H;bash;41;1".to_owned()),
+            Just("H;bash;41;2;none".to_owned()),
             arb_secret().prop_map(|nonce| format!("H;bash;41;2;full;n={nonce}")),
             arb_secret().prop_map(|nonce| format!("H;pwsh;7;2;partial;n={nonce};later")),
             arb_secret().prop_map(|nonce| format!("H;bash;x;2;full;n={nonce}")),
@@ -852,7 +958,7 @@ mod tests {
             let mut auth = auth();
             let mut model = Model::Unused;
             let mut hello_seen = false;
-            let mut poisoned = false;
+            let mut poisoned = None;
             for payload in &payloads {
                 let expected = model.step(payload);
                 let outcome = auth.accept(payload);
@@ -875,21 +981,27 @@ mod tests {
                             "a payload without authority got {error:?}: {shown}"
                         );
                     }
-                    (Expected::Poisoned, AuthOutcome::Poisoned) => poisoned = true,
+                    (Expected::Poisoned(wanted), AuthOutcome::Poisoned(reason)) if wanted == reason => {
+                        // The reason is the first cause, and it never changes.
+                        prop_assert_eq!(*poisoned.get_or_insert(*reason), *reason);
+                        // A conflict needs a valid hello before it; an invalid hello has none.
+                        prop_assert_eq!(hello_seen, *reason == PoisonReason::ConflictingHello);
+                    }
                     _ => prop_assert!(false, "expected {expected:?}, got {outcome:?} for {shown}"),
                 }
                 if matches!(outcome, AuthOutcome::Verified(_)) {
                     prop_assert!(hello_seen, "verified without a hello: {shown}");
-                    prop_assert!(!poisoned, "verified after poisoning: {shown}");
+                    prop_assert!(poisoned.is_none(), "verified after poisoning: {shown}");
                 }
-                if poisoned {
-                    prop_assert_eq!(&outcome, &AuthOutcome::Poisoned);
+                if let Some(reason) = poisoned {
+                    prop_assert_eq!(&outcome, &AuthOutcome::Poisoned(reason));
                     prop_assert_eq!(auth.state(), AuthState::Poisoned);
                 }
+                prop_assert_eq!(auth.poison_reason(), poisoned);
                 let state = match model {
                     Model::Unused => AuthState::Unused,
                     Model::Verified { .. } => AuthState::Verified,
-                    Model::Poisoned => AuthState::Poisoned,
+                    Model::Poisoned(_) => AuthState::Poisoned,
                 };
                 prop_assert_eq!(auth.state(), state);
             }

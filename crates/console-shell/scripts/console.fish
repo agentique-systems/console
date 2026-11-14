@@ -56,12 +56,29 @@ if status is-interactive
 
     # >>> injected only
     # Rekey at hello, before any hook is installed. The nonce is 128 bits from /dev/urandom:
-    # fish has no cryptographic generator of its own (its random builtin is not one), and
-    # the clock and process ids are never used. Without a source there is no nonce, no
-    # hello, and the session stays on the open channel.
-    if string match -qr '^[0-9a-f]{32}$' -- $__console_token; and test "$__console_source" != none; and test -r /dev/urandom; and command -q od
-        # One bounded read of sixteen bytes.
-        set -l __console_hex (command od -An -tx1 -N16 /dev/urandom 2>/dev/null | string replace -ra '[^0-9a-f]' '' | string join '')
+    # fish has no cryptographic generator of its own (its random builtin is not one) and
+    # cannot read binary data by itself, and the clock and process ids are never used.
+    if string match -qr '^[0-9a-f]{32}$' -- $__console_token
+        set -l __console_hex ''
+        if test "$__console_source" != none; and test -r /dev/urandom
+            # od from its usual places first, then from PATH: PATH is whatever the snippets
+            # that ran earlier left behind.
+            set -l __console_od ''
+            set -l __console_candidate ''
+            for __console_candidate in /usr/bin/od /bin/od
+                if test -x $__console_candidate
+                    set __console_od $__console_candidate
+                    break
+                end
+            end
+            if test -z "$__console_od"; and command -q od
+                set __console_od (command -s od)
+            end
+            if test -n "$__console_od"
+                # One bounded read of sixteen bytes.
+                set __console_hex ($__console_od -An -tx1 -N16 /dev/urandom 2>/dev/null | string replace -ra '[^0-9a-f]' '' | string join '')
+            end
+        end
         # 32 hex digits, not all of them zero, and not the token.
         if string match -qr '^[0-9a-f]{32}$' -- $__console_hex; and string match -qr '[1-9a-f]' -- $__console_hex; and test "$__console_hex" != "$__console_token"
             # "partial" when command lines cannot be encoded.
@@ -71,6 +88,12 @@ if status is-interactive
             end
             printf '\e]7711;%s;H;fish;%s;__CONSOLE_INTEGRATION_VERSION__;%s;n=%s\e\\' $__console_token $fish_pid $__console_l $__console_hex
             set __console_n $__console_hex
+        else
+            # No cryptographic source, so no nonce. The token is spent all the same, on a
+            # hello without a nonce: Console then trusts nothing on this channel, and nobody
+            # who inherited the token can use it. The session goes on reporting on the open
+            # channel.
+            printf '\e]7711;%s;H;fish;%s;__CONSOLE_INTEGRATION_VERSION__;none\e\\' $__console_token $fish_pid
         end
     end
     # <<< injected only

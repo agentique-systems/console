@@ -28,6 +28,7 @@
     $env:CONSOLE_REKEY_SOURCE = $null
     # <<< injected only
     $nonce = ''
+    $level = ''
     $injected = $false
 
     # Constrained or restricted language mode: stay out of the way (no hello, no markers).
@@ -44,25 +45,36 @@
 
         # >>> injected only
         # Rekey at hello. The session nonce is made here from the system's cryptographic
-        # generator and from nothing else: without one there is no hello, and the session
-        # stays on the open channel. The hello goes out before any hook is installed.
+        # generator and from nothing else. The hello goes out before any hook is installed.
         $injected = $true
-        try {
-            if ($token -cmatch '^[0-9a-f]{32}$' -and $source -ne 'none') {
-                $bytes = [byte[]]::new(16)
-                $generator = [System.Security.Cryptography.RandomNumberGenerator]::Create()
-                try { $generator.GetBytes($bytes) } finally { $generator.Dispose() }
-                $fresh = [System.BitConverter]::ToString($bytes).Replace('-', '').ToLowerInvariant()
-                if ($fresh -cmatch '^[0-9a-f]{32}$' -and $fresh -cne $token -and $fresh -cne ('0' * 32)) {
+        if ($token -cmatch '^[0-9a-f]{32}$') {
+            $fresh = ''
+            try {
+                if ($source -ne 'none') {
+                    $bytes = [byte[]]::new(16)
+                    $generator = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+                    try { $generator.GetBytes($bytes) } finally { $generator.Dispose() }
+                    $fresh = [System.BitConverter]::ToString($bytes).Replace('-', '').ToLowerInvariant()
+                    if ($fresh -cnotmatch '^[0-9a-f]{32}$' -or $fresh -ceq $token -or $fresh -ceq ('0' * 32)) { $fresh = '' }
+                }
+            } catch { $fresh = '' }
+            try {
+                if ($fresh) {
                     # The last argument but one says whether command lines will be reported
                     # (full) or only prompts, exit codes and the directory (partial).
                     $level = 'partial'
                     if (Get-Item -LiteralPath function:PSConsoleHostReadLine -ErrorAction Ignore) { $level = 'full' }
                     [Console]::Write($esc + ']7711;' + $token + ';H;' + $shell + ';' + $PID + ';__CONSOLE_INTEGRATION_VERSION__;' + $level + ';n=' + $fresh + $esc + '\')
                     $nonce = $fresh
+                } else {
+                    # No cryptographic source, so no nonce. The token is spent all the same,
+                    # on a hello without a nonce: Console then trusts nothing on this channel,
+                    # and nobody who inherited the token can use it. The session goes on
+                    # reporting on the open channel.
+                    [Console]::Write($esc + ']7711;' + $token + ';H;' + $shell + ';' + $PID + ';__CONSOLE_INTEGRATION_VERSION__;none' + $esc + '\')
                 }
-            }
-        } catch { $nonce = '' }
+            } catch { $nonce = '' }
+        }
         $token = $null
         $fresh = $null
         # <<< injected only
@@ -95,6 +107,7 @@
             if ($nonce) {
                 $s.Text = & $newText $nonce
                 $s.Verified = $true
+                $s.Level = $level
             }
             & $s.Utf8
             # <<< injected only
@@ -104,6 +117,7 @@
         $s = @{
             Version    = '__CONSOLE_INTEGRATION_VERSION__'
             Verified   = [bool]$nonce
+            Level      = $level
             Local      = $injected
             Shell      = $shell
             Windows    = $windows
@@ -168,6 +182,12 @@
                 try { & $global:__ConsoleShell.Accepted $line } catch { }
                 $line
             }
+            # The hello said partial because PSReadLine was not there yet. Command lines are
+            # reported from now on: the hello is restated, under the session nonce.
+            if ($st.Verified -and $st.Level -eq 'partial') {
+                $st.Level = 'full'
+                & $st.Mark ('H;' + $st.Shell + ';' + $PID + ';' + $st.Version + ';full') ''
+            }
         }
 
         # Output start: a non-blank line was accepted and is about to run.
@@ -189,6 +209,9 @@
             param([bool]$Ok)
             Set-StrictMode -Off
             $st = $global:__ConsoleShell
+            # Whether the command that has just ended was read through the hook: one that
+            # loaded PSReadLine itself was not, and still gets its command end below.
+            $hooked = [bool]$st.ReadLine
             & $st.Hook
             $entry = & $st.LastHistory
             $id = [long]0
@@ -203,7 +226,7 @@
             # Nothing has run before the first prompt: the text that loaded this script becomes
             # a history entry of its own, and that is not a command of the user's.
             $ran = ($null -ne $st.HistoryId) -and ($id -ne $st.HistoryId)
-            if ($st.Running -or (-not $st.ReadLine -and $ran)) {
+            if ($st.Running -or (-not $hooked -and $ran)) {
                 # No history entry means nothing was executed (a syntax error): the command
                 # ends without an exit code, because none was produced.
                 $code = ''
