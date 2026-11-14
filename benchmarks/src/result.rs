@@ -484,6 +484,83 @@ mod tests {
     }
 
     #[test]
+    fn a_file_of_the_previous_schema_version_is_rejected_not_misread() {
+        // Version 1 had no `batch` and no `machine_conditions`: such a baseline cannot be
+        // compared and must be stored again, whichever check notices it first.
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_result(dir.path(), &latency_result("M-03.x", 1.0)).unwrap();
+        let current = std::fs::read_to_string(&path).unwrap();
+        assert!(current.contains("\"schema_version\": 2,"), "{current}");
+
+        let relabelled = current.replace("\"schema_version\": 2,", "\"schema_version\": 1,");
+        std::fs::write(&path, relabelled).unwrap();
+        let err = read_result(&path).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("schema_version 1 is not supported"), "{err}");
+
+        let without_batch = current.replace("  \"batch\": 1,\n", "");
+        assert_ne!(without_batch, current);
+        std::fs::write(&path, without_batch).unwrap();
+        let err = read_result(&path).unwrap_err();
+        assert!(err.to_string().contains("missing field `batch`"), "{err}");
+    }
+
+    #[test]
+    fn machine_conditions_are_two_exact_words() {
+        for (word, conditions) in
+            [("quiet", MachineConditions::Quiet), ("shared", MachineConditions::Shared)]
+        {
+            assert_eq!(word.parse::<MachineConditions>(), Ok(conditions));
+            assert_eq!(conditions.as_str(), word);
+            assert_eq!(serde_json::to_string(&conditions).unwrap(), format!("\"{word}\""));
+        }
+        for bad in ["", "Quiet", "SHARED", "busy", "quiet ", "idle"] {
+            let err = bad.parse::<MachineConditions>().unwrap_err();
+            assert!(err.contains("quiet, shared"), "{err}");
+        }
+        // An ordinary run states nothing, and the key is still written.
+        let mut run = latency_result("M-03.x", 1.0);
+        run.machine_conditions = None;
+        assert!(to_json(&run).unwrap().contains("\n  \"machine_conditions\": null,\n"));
+    }
+
+    #[test]
+    fn median_selection_picks_the_middle_repeat_by_the_gate() {
+        let s = |p50: f64, p95: f64| Summary {
+            count: 1,
+            min: 0.0,
+            p50,
+            p95,
+            p99: p95,
+            max: p95,
+            mean: p50,
+        };
+        let runs = [s(3.0, 10.0), s(1.0, 30.0), s(2.0, 20.0)];
+        assert_eq!(median_by(&runs, Statistic::P95), runs[2]);
+        assert_eq!(median_by(&runs, Statistic::P50), runs[2]);
+        assert_eq!(median_by(&runs[..2], Statistic::P95), runs[1]);
+        assert_eq!(median_by(&runs[..1], Statistic::P95), runs[0]);
+        assert_eq!(median_by(&[], Statistic::P95), Summary::EMPTY);
+
+        let result = BenchResult::from_repeats(
+            "M-03.x",
+            "ns/msg",
+            Direction::LowerIsBetter,
+            Statistic::P95,
+            8,
+            runs.to_vec(),
+            BTreeMap::new(),
+            &machine(),
+        );
+        assert_eq!(result.summary, runs[2]);
+        assert_eq!(result.repeats, runs);
+        assert_eq!((result.batch, result.schema_version), (8, SCHEMA_VERSION));
+        // A run never states machine conditions; only a stored baseline does.
+        assert_eq!(result.machine_conditions, None);
+        assert!(result.conditions["selection"].contains("median P95"), "{:?}", result.conditions);
+    }
+
+    #[test]
     fn baseline_and_result_directories_are_per_platform() {
         let platform = platform_dir_name();
         assert!(["windows", "linux", "macos"].contains(&platform), "{platform}");
