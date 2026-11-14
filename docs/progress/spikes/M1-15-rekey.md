@@ -22,8 +22,21 @@ every marker:   ESC ] 7711 ; <N1> ; <verb> [ ; args ] ST
 is required in a hello. `n=<N1>` is the fifth argument; later arguments are ignored. The
 grammar, the 4 KiB limit and the other verbs are ADR-008's. `INTEGRATION_VERSION` is now `2`.
 
-One addition to the grammar: **`H` under N1** restates the hello. bash uses it to correct the
-level (§3). It can never change the nonce or the process id.
+Two additions to the grammar (round 2 of this work package added the first use by PowerShell
+and the second form):
+
+- **`H` under N1** restates the hello. bash uses it to correct `full` to `partial`, PowerShell
+  to correct `partial` to `full` when PSReadLine is loaded after start-up (§3). It can never
+  change the nonce or the process id.
+- **`H` under N0 without `n=`**, level `none`:
+  `7711 ; <N0> ; H ; <shell> ; <pid> ; <version> ; none`. A script that cannot make a nonce
+  spends the token with it (§3, §4).
+
+**Spec §5.4 rule 2 per shell** (the reviewer's judgement, adopted): **bash: met**, tested on
+Git Bash, unverified on unix. **zsh:** as bash by construction, unverified. **PowerShell:
+narrowed**: a program that a profile starts has a head start until the injected text says
+hello, and is the sole announcer if that text never runs. **fish: narrowed** in the same way
+for snippets fish reads before Console's, by reading only, unverified.
 
 How shells are started did not change. The PowerShell launch arguments are the same
 (`-NoExit -Command <text>` after the user's own); the text differs by the rekey lines and by
@@ -32,25 +45,39 @@ the removal of the hello at its end.
 ## 2. Controller side: `SessionAuth`
 
 `SessionAuth::new(token)`, `.expect_pid(pid)`, `accept(&mut self, payload: &[u8]) -> AuthOutcome`,
-`state()`, `shell_pid()`, `level()`, `revoke()`.
+`state()`, `poison_reason()`, `shell_pid()`, `level()`, `revoke()`.
 
 | State | Payload | Outcome | Next state |
 |---|---|---|---|
 | `Unused` | hello under N0 that is acceptable | `Verified(Hello)` | `Verified` |
-| `Unused` | hello under N0 that is not acceptable | `Poisoned` | `Poisoned` |
+| `Unused` | hello under N0 that is not acceptable | `Poisoned(InvalidHello)` | `Poisoned` |
 | `Unused` | anything else, including N0 with another verb | `Rejected` | `Unused` |
 | `Verified` | marker under N1 | `Verified(marker)`, or `Rejected` when malformed | `Verified` |
-| `Verified` | any hello under N0 | `Poisoned` | `Poisoned` |
+| `Verified` | any hello under N0 | `Poisoned(ConflictingHello)` | `Poisoned` |
 | `Verified` | anything else, including N0 with another verb | `Rejected` | `Verified` |
-| `Poisoned` | anything | `Poisoned` | `Poisoned` |
+| `Poisoned` | anything | `Poisoned`, with the reason of the first cause | `Poisoned` |
+| any | `revoke()` | — | `Poisoned` (`Revoked`, unless poisoned already) |
 
 Acceptable: well-formed fields; N1 is 32 lowercase hex digits, not all zero, not N0; the
 process id is the bound one when the controller bound one.
 
+**`PoisonReason`** and what each should tell the person at the session (also in the type's
+documentation):
+
+| Reason | When | For the person |
+|---|---|---|
+| `ConflictingHello` | a hello under N0 after a valid one | "Two senders announced themselves as this session's shell; one is a program that got hold of the start-up token. Console cannot tell which is the shell and trusts neither." A visible notice: this is the reason that points at something imitating the shell. |
+| `InvalidHello` | the first hello under N0 cannot be accepted | "The shell integration announced itself in a way this version does not accept." Usually harmless: an older script is still installed, or the shell had no secure random source and said so. A status line, not an alarm. A damaged or deliberately malformed hello gives the same reason. |
+| `Revoked` | the controller called `revoke()` | "Console ended verification itself": the shell exited, or did not announce itself in time. |
+
 **The type holds neither secret.** It keeps SHA-256 fingerprints of N0 and N1 and compares
-fingerprints in constant time (`subtle`). So N0 is "erased" before the first payload arrives,
-and a second hello under it is still recognised. The fingerprint type has no `==` (a
-compile-time check in the tests): the constant-time comparison is the only one.
+fingerprints in constant time (`subtle`). The fingerprint of N0 is kept while the session is
+`Unused` and `Verified` (it is what recognises a second hello) and is dropped, with the one
+of N1, when the session is poisoned. The fingerprint type has no `==` (a compile-time check
+in the tests): the constant-time comparison is the only one.
+
+`Debug` of an outcome and of a marker shows a command line and a working directory as their
+lengths (`<15 bytes>`), so a caller that logs an outcome cannot log what a user typed.
 
 **No oracle.** For a payload whose first field has no authority the outcome depends on the
 payload's shape only (`MissingNonce` for a lone field, `NonceMismatch` otherwise, `Oversized`
@@ -73,8 +100,9 @@ the token usable.
   is not acceptable should not occur.
 
 The brief's baseline ("rejected and consumes nothing") is therefore not what is built; the
-outcome for such a hello is `Poisoned`. A hello from a script of version 1 (no `n=`) is such
-a hello: a stale script on disk gives a poisoned session, not a trusted one.
+outcome for such a hello is `Poisoned(InvalidHello)` (the review agreed). A hello from a
+script of version 1 (no `n=`) is such a hello: a stale script on disk gives a poisoned
+session, not a trusted one.
 
 ### 2.2 For the adapter to the session engine
 
@@ -88,7 +116,7 @@ Read at `worktree-agent-a1e7cadbd960469ca`, head `03208ae`
 | `Verified(marker)` | `Verified`, `aid` = `shell_pid()` as decimal text (read after the call), event below |
 | `Rejected(MarkerError::UnknownVerb(_))` | `Verified` with `VerifiedEvent::Other` (authentic, a verb of a later version) |
 | any other `Rejected(_)` | `Rejected` |
-| `Poisoned` | `Poisoned` |
+| `Poisoned(reason)` | `Poisoned`, with the same reason: `ConflictingHello`, `InvalidHello`, `Revoked` |
 
 | `console_shell::VerifiedMarker` | Engine event |
 |---|---|
@@ -106,11 +134,27 @@ Notes for the engine and console-mux:
   lossily or strips control characters first, a payload can only stop matching.
 - **The scanner must drop an over-long OSC 7711, not cut it.** A payload cut inside the
   base64 text of `X` could still decode, to a shorter command line.
-- **On `Poisoned`, what the session labelled `Verified` so far is in doubt too** (§4, first
-  bullet): the label should be withdrawn from the session's earlier blocks, not only from
-  later ones.
+- **On `Poisoned`, the `Verified` label is withdrawn from the whole session**, closed blocks
+  included (ADR-021, amendment on losing verification; §4).
 - A session in the `Partial` level under PowerShell still sends `E` with an exit code; whether
   the engine's prompt-level context keeps that code is for the adapter's tests to show.
+- **After `Poisoned(InvalidHello)` from a script that spent its token, open-channel markers
+  follow** (OSC 133, OSC 7 or 9;9): the script goes on reporting there. Whether the engine
+  segments by them after a lost verification is the engine's decision; if it ignores them,
+  such a session shows generic output blocks.
+
+### 2.3 What the session host must do (also in the crate documentation)
+
+1. Remove every `CONSOLE_…` variable (`is_reserved_env`) from the inherited environment and
+   from a launch spec's overrides, set the session's own, then apply `InjectionPlan::env`.
+2. Never log `InjectionPlan::env` (it holds N0 as a plain string; `Debug` of the plan redacts
+   it, the field does not), and drop the plan and the environment block right after the spawn.
+3. Call `revoke()` when the shell process exits, and when no hello arrived within a start-up
+   deadline. Suggested default: 60 s from the spawn *(tunable)*: first prompts took 1 to 3 s
+   in these tests, and this machine stalled every process for up to a minute under load. A
+   start-up that waits for the person exceeds any deadline; the session then runs without
+   integration and its status should say why.
+4. On `Poisoned`, withdraw the label from the whole session and show the reason.
 
 ## 3. Scripts
 
@@ -127,16 +171,27 @@ the first statements → nonce from the cryptographic source → hello → hooks
 
 | Shell | Where the rekey runs | Random source | Fork | Where N1 lives | Level in the hello |
 |---|---|---|---|---|---|
-| pwsh 7, Windows PowerShell 5.1 | first statements of the inline text (after the profiles, which PowerShell runs first) | `[System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes(byte[16])` | no | the closure, as before; in no variable | known: `full` when PSReadLine's function exists |
+| pwsh 7, Windows PowerShell 5.1 | first statements of the inline text (after the profiles, which PowerShell runs first) | `[System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes(byte[16])` | no | the closure, as before; in no variable | `full` when PSReadLine's function exists, else `partial`; restated as `full` under N1 when PSReadLine is loaded later |
 | bash ≥ 5.1 | launch wrapper, **before any user file** | `SRANDOM`, four reads, only where `/dev/urandom` is readable | no | `__console_nonce`, not exported | `full`; restated as `partial` under N1 if a user file took the `DEBUG` trap (bash < 4.4 only) |
 | bash < 5.1 | same | sixteen single-byte `read`s from `/dev/urandom` | no | same | same |
 | zsh (unverified) | `.zshenv` shim, **before any user file** | one `read -k 16 -u 0` from `/dev/urandom` | no | `__console_nonce`, `typeset -H`, not exported | `full` |
-| fish (unverified) | first lines of the vendor snippet | `od -An -tx1 -N16 /dev/urandom` | one | `__console_nonce`, global, not exported | known: `full` when `base64` and `tr` exist |
+| fish (unverified) | first lines of the vendor snippet | `od -An -tx1 -N16 /dev/urandom`, with `od` taken from `/usr/bin/od` or `/bin/od` and only then from `PATH` | one | `__console_nonce`, global, not exported | known: `full` when `base64` and `tr` exist |
 | cmd | — (no token, no nonce) | — | — | — | — |
 
 No script uses `RANDOM`, fish's `random`, the clock, or a process id (unit-tested on the
-text). A script validates its nonce (32 hex digits, not all zero, not the token) and
-otherwise says nothing: **no source → no hello → the session reports on the open channel.**
+text). A script validates its nonce (32 hex digits, not all zero, not the token).
+
+**A script that cannot make a nonce spends the token** (round 2): it sends the hello without
+`n=` and with the level `none`, which the controller answers with `Poisoned(InvalidHello)`,
+and goes on reporting on the open channel. Before, such a session kept a live token for
+whoever had inherited it. Tested live for pwsh, Windows PowerShell and Git Bash and through
+pipes for bash (`test05`, `…_the_token_is_spent`); zsh and fish skip.
+
+fish and `od`: I know of no way to read binary data from `/dev/urandom` with fish built-ins
+(`read` and `string` work on text and cannot hold a NUL byte), so fish keeps the one external
+program; that it cannot be done is my reading of the documentation, not a test result. The
+absolute candidates keep a `PATH` that an earlier snippet changed out of the choice where
+`od` is in a usual place. **Unverified either way: fish is not installed here.**
 
 What the documentation says, and what was run:
 
@@ -201,13 +256,14 @@ What the design guarantees, and what the tests show against real shells:
 | Holder says hello **after** the genuine one | `Poisoned`; nothing verified again | test02 "after" (pwsh, 5.1), test03 "after" (Git Bash) |
 | Holder says hello **before** the genuine one | holder is the verified sender until the genuine hello, which poisons | test02 "before" (pwsh, 5.1), test03 "before" (Git Bash, a stage in front of the planned shell) |
 | Program started from `~/.bashrc` | inherits no token (the wrapper said hello first) | test03 |
-| The genuine script never says hello | **a holder can send the only hello and stays verified** | none: this is the residual |
+| The script runs but has no cryptographic source | the script spends the token: `Poisoned(InvalidHello)`, nobody is verified | test05 (pwsh, 5.1, Git Bash; piped bash) |
+| The genuine script never runs | **a holder can send the only hello and stays verified until the controller revokes** | none: this is the residual |
 
-When does the genuine script never say hello?
+When does the genuine script never say anything?
 
-1. It has no cryptographic source (none of the tested systems; simulated in test05).
-2. It cannot run: PowerShell in constrained language mode (the text returns at once).
-3. The shell's start-up never reaches it: a PowerShell profile that exits, blocks for ever,
+1. It cannot run: PowerShell in constrained language mode (the text returns at once; not
+   tested, and not changed in round 2).
+2. The shell's start-up never reaches it: a PowerShell profile that exits, blocks for ever,
    or runs another interactive shell as its last statement (that nested shell and everything
    in it inherit N0 for as long as it runs); a system-wide bashrc or `/etc/zshenv` that does
    the same.
@@ -217,18 +273,40 @@ What is built against it:
 - **The hello is as early as each shell allows.** bash and zsh say it before any user
   startup file; a user file that exits or `exec`s no longer leaves the token unspent.
   PowerShell and fish have no earlier point than their first statements.
-- **`SessionAuth::revoke()`** for what only the controller can know. console-mux should call
-  it when the shell process exits (whatever still writes to the session is not the shell),
-  and may call it when no hello arrived within a start-up deadline of its own. The deadline
-  has a cost: a slow but honest start-up (a profile that asks for a passphrase) then loses
-  integration for the whole session, because the scripts send OSC 7711 instead of OSC 133.
+- **A script that runs but cannot rekey spends the token** (§3).
+- **`SessionAuth::revoke()`** for what only the controller can know: the shell process has
+  exited (whatever still writes to the session is not the shell), or no hello arrived within
+  the start-up deadline (§2.3). The deadline has a cost: a slow but honest start-up (a
+  profile that asks for a passphrase) then loses integration for the whole session, because
+  the scripts send OSC 7711 instead of OSC 133.
 - **Burn on any hello under N0** (§2.1).
 
-**Not built, proposed (ADR change, needs the lead's decision):** a script that runs but
-cannot rekey (cases 1 and 2) could spend the token itself by sending a hello without `n=`.
-The controller side already answers that with `Poisoned`, so nobody could be verified in
-such a session. The brief says to send nothing on the verified channel in that case, so the
-scripts stay silent today.
+### 4.1 The price of withdrawing trust: anyone with the token can un-verify a session
+
+ADR-021's amendment makes a poisoned session lose the `Verified` label on **everything**,
+earlier blocks included. That is what makes the head start of §4 harmless after the fact.
+It also means, stated plainly:
+
+- **Whatever holds N0 can strip the `Verified` label from a session's genuine history at any
+  time**, by sending one hello under it. It needs no other ability than writing to the
+  session's terminal.
+- Who holds N0: on Windows, what a PowerShell profile started, and the launcher programs
+  that stay alive with the start-up environment (Git's `bin\bash.exe`, a .NET-tool `pwsh`).
+  **On Linux and macOS: every process of the same user**, through `/proc/<pid>/environ`
+  (`ps e` on macOS). Removing the variable in the shell does not help there: until the script
+  has removed it the live environment has it, and afterwards the kernel still shows the
+  initial environment block the process was started with, for as long as the shell lives.
+  Such a process still has to write into the session's terminal to use it, which a process
+  of the same user generally can (the PTY's slave device is the user's).
+- So on unix the verified label of a session is deniable by any same-user process for the
+  whole life of the session. It cannot be forged that way, only removed, and the removal is
+  visible (`ConflictingHello`).
+- The label is therefore an attestation that can be withdrawn, never a permanent property.
+  Anything that acts on `Verified` (automation, agent permissions) must check it at the time
+  it acts, and nothing should treat "was verified a minute ago" as a fact.
+
+Closing this would need a transport for N0 that other processes cannot read (the descriptor
+of M1-06 §5), which Amendment B set aside. Nothing is built for it here.
 
 ## 5. Which `CONSOLE_*` variables a session may inherit (spec §6.6)
 
@@ -264,11 +342,12 @@ the runner had any such variable. It now asks for `CONSOLE_BOOTSTRAP_TOKEN` and
 | System startup files that run first (`/etc/bash.bashrc`, `/etc/zshenv`), launchers, `/proc/<pid>/environ` | **see it** | never |
 | Code running inside the shell | — | bash, fish: `set`/`declare -p` list it; zsh: by name; PowerShell: `& $__ConsoleShell.Text` returns a marker with it (unchanged, accepted) |
 | Anything that records the raw terminal stream | in the hello | in the hello and in every marker (unchanged; F-41 stays) |
-| The daemon's memory | never: `SessionAuth` keeps a fingerprint; the caller's `BootstrapToken` is overwritten on drop (best effort) | never: a fingerprint |
+| The daemon's memory | **yes, until the spawn**: `InjectionPlan::env` holds it as a plain `String`, and so does the environment block the session host builds from it; neither is overwritten by this crate (the caller drops them promptly and never logs them, §2.3). The `BootstrapToken` overwrites its digits on drop (best effort). `SessionAuth` holds only a fingerprint, through `Unused` and `Verified`, and nothing once poisoned. | never as text: `SessionAuth` holds a fingerprint. The payload buffers of the scanner hold it while a marker is processed. |
 
-Seeing N0 is worth one hello, with the results of §4. The unix transport by descriptor
-(M1-06 §5) is superseded for the purpose it had: reading N0 from `/proc/<pid>/environ` after
-the hello yields a downgrade at most. A gap remains only in the residual of §4.
+Seeing N0 is worth one hello, with the results of §4, and the ability to un-verify the
+session (§4.1). The unix transport by descriptor (M1-06 §5) is superseded for forgery:
+reading N0 from `/proc/<pid>/environ` after the hello yields a downgrade at most. It is not
+superseded for §4.1 and for the residual of §4.
 
 ## 7. Microsoft Defender
 
@@ -285,7 +364,17 @@ WP M1-06.
 | reworked manual-install test alone, pwsh | 23:29:57 – 23:30:02 | not refused | none (checked 23:30:07) |
 | the same, Windows PowerShell | 23:30:16 – 23:30:20 | not refused | none (checked 23:30:25) |
 | third full suite | 23:31:55 – 23:32:46 | not refused | none (checked 23:32:53) |
-| fourth full suite (final code) | 23:34:02 – 23:34:53 | not refused | none (checked 23:35:14) |
+| fourth full suite (final code of round 1) | 23:34:02 – 23:34:53 | not refused | none (checked 23:35:14) |
+
+Round 2 (2026-11-15; the inline text changed by the lines that spend the token and restate
+the level):
+
+| Run | Window (local time, 2026-11-15) | Process creation | New detection |
+|---|---|---|---|
+| one live test, pwsh (`shells::test05_boundaries::pwsh`) | 00:02:08 – 00:02:46 (the test itself 2.2 s) | not refused | none (checked 00:02:51) |
+| one live test, Windows PowerShell | 00:02:57 – 00:04:12 (the test itself 1.5 s; the rest was waiting for the build slot) | not refused | none (checked 00:04:17) |
+| full suite | 00:04:23 – 00:05:01 | not refused | none (checked with the next row) |
+| full suite (final code, no `CONSOLE_*` variable set) | 00:06:38 – 00:07:16 | not refused | none (checked 00:07:41) |
 
 The forging programs of the tests are `cmd.exe` running a batch file from the test's home
 and bash; no test starts a PowerShell from a profile. No live test passes
@@ -327,11 +416,38 @@ PowerShells loaded the test's profile under the machine's own policy.
 `/etc/bash.bashrc` itself was not used: it is the system's file. The stage in front of the
 planned shell has the same position (before the wrapper, with the token in its environment).
 
+### 8.1 Round 2
+
+`nextest run -p console-shell`: `182 tests run: 182 passed, 0 skipped`, twice, the second
+time on the final code with no `CONSOLE_*` variable in the runner's environment (88 unit and
+property tests, 5 hygiene, 18 piped, 71 live). The same eight tests skip at run time (zsh,
+fish). No PowerShell test printed a `SKIP`.
+
+| Follow-up | Where | Result |
+|---|---|---|
+| A script without a random source spends the token | `live/rekey.rs` test05 (pwsh, 5.1, Git Bash); `piped.rs` `…_the_token_is_spent`; `src/scripts.rs` (text) | one OSC 7711, `Poisoned(InvalidHello)`, open channel works; zsh, fish skip |
+| Poison reasons | `src/auth.rs` (state table, property test with the reason in the model); every live forger test asserts its reason | `ConflictingHello` after a valid hello, `InvalidHello` for a first hello that is not acceptable (also the wrong pid where bound), `Revoked`; the first cause stays |
+| Manual install in a profile plus injection (PowerShell) | `live/rekey.rs` `the_manual_install_in_a_profile_plus_injection_reports_once` | pwsh, 5.1: one hello, `Verified`, exact marker runs, no OSC 133 or 9;9 next to them, code page 65001 |
+| PSReadLine loaded after start-up | `live/rekey.rs` `powershell_restates_its_level_when_psreadline_is_loaded_later` | pwsh, 5.1: hello `partial`, then `H … full` under N1 at the prompt after `Import-Module PSReadLine`, then `X`/`E` |
+| `Debug` shows no session text | `src/auth.rs` `debug_of_an_outcome_shows_lengths_and_no_session_text` | pass |
+
+Found on the way and fixed: the command that loaded PSReadLine lost its command end (the
+prompt hook installed the read-line hook before it decided whether the command that had just
+ended was read through it). It now ends with `E` like every prompt-only command.
+
+The second new test takes PSReadLine out in the profile (`Remove-Module PSReadLine`), which
+worked on both PowerShells here: PowerShell had loaded it before the profiles ran. Where it
+has not, the test prints a `SKIP` and the restated hello is not exercised.
+
 ## 9. Not verified
 
 - zsh and fish in any form: the rekey code in `zsh-env.zsh` and `console.fish` was written
-  from the documentation and has never run. Their piped tests assert the hello, two nonces
-  for two sessions, a clean environment and the no-source case, and skip visibly here.
+  from the documentation and has never run, including the lines that spend the token and
+  fish's search for `od`. Their piped tests assert the hello, two nonces for two sessions, a
+  clean environment and the no-source case, and skip visibly here.
+- A manual PowerShell install of an older script version followed by the injected text: the
+  injected text switches the hooks that are there, and an older table does not restate its
+  level.
 - bash older than 5.1 itself (both of its paths were forced on 5.2), bash on Linux and macOS.
 - PowerShell in constrained language mode; PowerShell 7 from an MSI install (there the hello
   could be bound to the spawned process).
