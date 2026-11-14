@@ -151,3 +151,51 @@ from kitty), not MIT. kitty is GPL-3.0. Study only; never copy. VS Code's script
   7501, 7770, 7777, 30001, 30101 (terminfo.dev table, Ghostty `osc.zig`, WezTerm `osc.rs`).
   **Proposal: OSC 7711** for Console's nonce-authenticated metadata. No registry exists;
   Warp's numbers and kitty 5113 were not checked. To be fixed in ADR-008 (M1).
+
+## R5 — GPUI APIs for terminal rendering and input at the pinned revision · read from source 2026-11-14
+
+`Z` = `~/.cargo/git/checkouts/zed-a70e2ad075855582/e8bc16a/crates`.
+
+**Licence warning (verified in the manifests):** `Z/terminal_view` and `Z/terminal` are
+**GPL-3.0-or-later**. They may be read to learn which *GPUI APIs* exist, but no code, structure,
+or key tables may be copied or adapted from them. `gpui`, `sum_tree`, and `gpui_tokio` are
+Apache-2.0. Console's rendering and key encoding are written independently against the
+Apache-2.0 GPUI API and the public xterm/kitty protocol documents.
+
+GPUI API facts (Apache-2.0 crates):
+
+- **Text.** `window.text_system().shape_line(text: SharedString, font_size: Pixels,
+  runs: &[TextRun], force_width: Option<Pixels>) -> ShapedLine` (`Z/gpui/src/text_system.rs:672`);
+  `ShapedLine::paint(&self, origin, line_height, TextAlign, align_width: Option<Pixels>, window,
+  cx) -> Result<()>` (`Z/gpui/src/text_system/line.rs:108`). `force_width` pins glyphs to a cell
+  grid. Font metrics: `cx.text_system().resolve_font(&font)`, `.advance(font_id, font_px, 'm')`,
+  `em_advance` (`text_system.rs:441`).
+- **Quads.** `window.paint_quad(fill(bounds, color))` (`Z/gpui/src/window.rs:4934`, `fill` :8124).
+- **Custom elements.** `Element` trait at `Z/gpui/src/element.rs:52` with `RequestLayoutState`,
+  `PrepaintState`, `id()`, `source_location()`, `request_layout(&mut self,
+  Option<&GlobalElementId>, Option<&InspectorElementId>, &mut Window, &mut App) -> (LayoutId,
+  Self::RequestLayoutState)` :74, `prepaint` (+ bounds, state) :84, `paint` :96. The simplest
+  custom painter is `canvas(prepaint: FnOnce(Bounds<Pixels>, &mut Window, &mut App) -> T,
+  paint: FnOnce(Bounds<Pixels>, T, &mut Window, &mut App))` (`Z/gpui/src/elements/canvas.rs:10`).
+- **Virtualized lists.** `uniform_list(id, item_count, Fn(Range<usize>, &mut Window, &mut App)
+  -> Vec<R>)` (`elements/uniform_list.rs:22`, `track_scroll` :686, `scroll_to_item` :150).
+  `list(ListState, FnMut(usize, &mut Window, &mut App) -> AnyElement)` (`elements/list.rs:24`);
+  `ListState::new(item_count, ListAlignment, overdraw)` :314; items are `Unmeasured { size_hint }`
+  or `Measured` :232; `measure_all` :336, `splice` :490, `remeasure_items` :411; scrolling:
+  `scroll_to(ListOffset { item_ix, offset_in_item })` :664, `scroll_by` :555, `scroll_to_end`
+  :592, `set_follow_mode` :605, `logical_scroll_top` :550, `set_scroll_handler` :542.
+- **Sum tree.** `pub struct SumTree<T: Item>` (`Z/sum_tree/src/sum_tree.rs:213`), Apache-2.0,
+  `publish = false`: usable only as a git dependency on the same pinned revision.
+- **Focus and keys.** `.track_focus(&focus_handle)`, `.key_context(..)`, `.on_action(cx.listener(..))`,
+  `.on_key_down(cx.listener(..))`; `Keystroke { modifiers, key, key_char }`
+  (`Z/gpui/src/platform/keystroke.rs:18`).
+- **IME.** Implement `InputHandler` (`Z/gpui/src/platform.rs:2336`) or use `ElementInputHandler`
+  (`Z/gpui/src/input.rs:152`); register during paint with `window.handle_input(&focus, handler,
+  cx)` (`window.rs:5641`). On Windows GPUI uses IMM32, not TSF (M0 scout) — a gap against spec
+  §7.4 ("IME composition goes through TSF") to assess in M1.
+- **Clipboard.** `cx.read_from_clipboard() -> Option<ClipboardItem>` (`Z/gpui/src/app.rs:1834`).
+- **Frames.** `window.on_next_frame(FnOnce(&mut Window, &mut App))` (`window.rs:2922`),
+  `request_animation_frame()` :2942. These run **before** draw and present. A
+  presentation-complete callback was NOT FOUND (`present` at :3839 is private): M-02
+  keypress-to-photon needs another measurement route (e.g. DXGI frame statistics or an external
+  capture), to be designed in M1.
