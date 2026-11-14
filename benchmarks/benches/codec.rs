@@ -18,6 +18,9 @@
 //! ```
 //!
 //! Time box: 17 benchmarks of 1 s warm-up + 3 s measurement, about 85 s in total.
+// criterion 0.7's `criterion_group!` expands to a public function without a doc comment, and the
+// workspace warns on `missing_docs`; nothing else in this bench target is public.
+#![allow(missing_docs)]
 
 use std::time::Duration;
 
