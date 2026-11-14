@@ -14,9 +14,6 @@ use console_pty::conpty::{
     ConptyApi, ConptyBuild, ConptySession, InputWriter, OutputReader, SpawnConfig,
 };
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
-use windows::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
-};
 use windows::Win32::System::Threading::{
     GetExitCodeProcess, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, WaitForSingleObject,
@@ -330,33 +327,13 @@ pub fn ms(duration: Duration) -> String {
 
 /// Console-host processes (`OpenConsole.exe`, `conhost.exe`) that are direct children of this
 /// test process, as `(pid, image name)`. Every pseudoconsole this process creates has exactly
-/// one. Other processes on the machine are not counted, so concurrent work cannot disturb it.
+/// one. Other processes on the machine are not counted, also not one that merely carries this
+/// process's id as its parent id from an earlier life of that id (`tests/shared/proctable.rs`).
+///
+/// **Read-only.** Nothing found this way is ever terminated or signalled; the tests end
+/// processes only through the session that owns them.
 pub fn host_children() -> Vec<(u32, String)> {
-    let me = std::process::id();
-    // SAFETY: no preconditions; the snapshot handle is owned and closed by OwnedHandle.
-    let snapshot = unsafe {
-        let raw = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).expect("process snapshot");
-        OwnedHandle::from_raw_handle(raw.0)
-    };
-    let snapshot_handle = HANDLE(snapshot.as_raw_handle());
-    let mut entry =
-        PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-    let mut hosts = Vec::new();
-    // SAFETY: the snapshot handle is open and `entry.dwSize` is set, as the API requires.
-    let mut more = unsafe { Process32FirstW(snapshot_handle, &mut entry) }.is_ok();
-    while more {
-        let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
-        let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-        if entry.th32ParentProcessID == me
-            && (name.eq_ignore_ascii_case("OpenConsole.exe")
-                || name.eq_ignore_ascii_case("conhost.exe"))
-        {
-            hosts.push((entry.th32ProcessID, name));
-        }
-        // SAFETY: as above.
-        more = unsafe { Process32NextW(snapshot_handle, &mut entry) }.is_ok();
-    }
-    hosts
+    crate::proctable::console_host_children()
 }
 
 /// Fails unless this process has no console-host child.
@@ -380,6 +357,11 @@ pub fn wait_for_host_count(count: usize, timeout: Duration) -> bool {
 }
 
 /// An open handle to some process, for checking on processes the session does not own.
+///
+/// **Read-only**: the handle allows waiting and asking for the exit code and the image
+/// path, and nothing that changes the process. The id may come from the session (its child),
+/// from the fixture's output (a grandchild), or from [`host_children`]; in the last two cases
+/// it is not proof of identity, which is why nothing is ever done to the process.
 pub struct Process(OwnedHandle);
 
 impl Process {

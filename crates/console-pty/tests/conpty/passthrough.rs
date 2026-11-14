@@ -157,7 +157,20 @@ fn expected_split(which: Which, id: &str) -> &'static [Outcome] {
             "sgr-truecolor" | "text-crlf" | "text-utf8" => &[Exact],
             "text-lf" => &[Intact],
             "osc0-title-bel" => &[Early, Late],
-            "dec1049-h" => &[MarkerLost],
+            // Entering the alternate screen discards main-screen text that has not been
+            // painted yet. Normally both writes fall into one frame, and the first marker is
+            // lost with it (`MarkerLost`). When the host paints a frame between the two
+            // writes, the first marker is already out: both markers arrive, and the sequence
+            // itself is still not forwarded (`Lost`).
+            //
+            // Seen in WP M1-07 round 2 (build 19045): once in 50 runs of this test, in a run
+            // of the whole `console-pty` suite while six synthetic busy threads were running
+            // (1 of 10 such runs; 0 of 20 runs of the matrix tests alone without them). In
+            // that run the second marker took 939 ms to arrive; the output was
+            // `…\e[?25h<<B>>\e[25l\e[H<<A>>\e[K\r\n…`. This test had failed before, once in
+            // five gate runs on a machine busy with other builds only; that message was not
+            // kept, so it is likely, not certain, that it was this case.
+            "dec1049-h" => &[MarkerLost, Lost],
             _ => &[Lost],
         },
     }
@@ -169,6 +182,8 @@ struct Observation {
     between: Vec<u8>,
     /// Everything the session emitted.
     all: Vec<u8>,
+    /// When things happened, for the message of an unexpected outcome.
+    timing: String,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -186,20 +201,31 @@ fn observe(api: &ConptyApi, seq: &[u8], split: bool) -> Observation {
     };
     let mut args = vec!["write"];
     args.extend(writes.iter().map(String::as_str));
+    let started = Instant::now();
     let pty = spawn_fixture(api, &args);
 
     let arrived = pty.cap.wait_for(AFTER, TIMEOUT).is_some();
+    let marker_after = started.elapsed();
+    let bytes_at_marker = pty.cap.snapshot().len();
     // Give a late or displaced copy of the sequence the chance to show up.
     pty.cap.settle(Duration::from_millis(150), Duration::from_secs(2));
     let all = pty.cap.snapshot();
+    let timing = format!(
+        "second marker arrived: {arrived}, after {}; {bytes_at_marker} bytes by then, {} bytes \
+         after settling for {}; child exit code: {:?}",
+        ms(marker_after),
+        all.len(),
+        ms(started.elapsed() - marker_after),
+        pty.session.try_wait().ok().flatten(),
+    );
     drop(pty);
 
     let (Some(before_at), true) = (find(&all, BEFORE), arrived) else {
-        return Observation { outcome: MarkerLost, between: Vec::new(), all };
+        return Observation { outcome: MarkerLost, between: Vec::new(), all, timing };
     };
     let between_start = before_at + BEFORE.len();
     let Some(after_at) = find(&all[between_start..], AFTER).map(|at| between_start + at) else {
-        return Observation { outcome: MarkerLost, between: Vec::new(), all };
+        return Observation { outcome: MarkerLost, between: Vec::new(), all, timing };
     };
     let between = all[between_start..after_at].to_vec();
     let outcome = if between == seq {
@@ -213,7 +239,7 @@ fn observe(api: &ConptyApi, seq: &[u8], split: bool) -> Observation {
     } else {
         Lost
     };
-    Observation { outcome, between, all }
+    Observation { outcome, between, all, timing }
 }
 
 /// Shortens long payloads so the report table stays readable.
@@ -251,11 +277,15 @@ fn run_matrix(
         ));
         let expected = expected(which, case.id);
         if !expected.contains(&seen.outcome) {
+            // Everything needed to tell a nondeterministic console host from a test that
+            // looked too early: the complete output and when it arrived.
             surprises.push(format!(
-                "{}: recorded {expected:?}, observed {:?}; whole output: {}",
+                "{}: recorded {expected:?}, observed {:?}\n    {}\n    whole output ({} bytes): {}",
                 case.id,
                 seen.outcome,
-                brief(&seen.all)
+                seen.timing,
+                seen.all.len(),
+                printable(&seen.all)
             ));
         }
     }
@@ -466,13 +496,24 @@ both_builds!(load_chunked_writes, super::order_under_load_chunked);
 /// that never touches its console, and everything that precedes the child's first byte.
 fn startup_noise(which: Which, api: &ConptyApi) {
     let idle = spawn_fixture(api, &["idle"]);
+    // What the pinned host must write is waited for with the suite's timeout: on a machine
+    // without a free core it has taken longer than the quiet period below to start up (seen
+    // once in 60 runs under synthetic load, WP M1-07 round 2). "And nothing more", like the
+    // in-box host's "nothing at all", can only be a quiet period.
+    if which == Which::Pinned {
+        idle.cap.wait_for(console_pty::pin::STARTUP_NOISE, TIMEOUT);
+    }
     idle.cap.settle(Duration::from_millis(700), Duration::from_secs(5));
     let idle_noise = idle.cap.snapshot();
     drop(idle);
 
     let writer = spawn_fixture(api, &["write", &hex(b"<<FIRST>>")]);
     let first = writer.cap.expect("<<FIRST>>");
-    let before_first = writer.cap.snapshot()[..first].to_vec();
+    // Whatever the host still has to say right after the child's first bytes is kept too,
+    // for the message of an unexpected reading.
+    writer.cap.settle(Duration::from_millis(150), Duration::from_secs(2));
+    let whole = writer.cap.snapshot();
+    let before_first = whole[..first].to_vec();
     drop(writer);
 
     measure(
@@ -499,7 +540,17 @@ fn startup_noise(which: Which, api: &ConptyApi) {
             assert_eq!(printable(&idle_noise), "");
             let title = fixture().display().to_string();
             let frame = format!("\x1b[2J\x1b[m\x1b[H\x1b]0;{title}\x07\x1b[?25h");
-            assert_eq!(printable(&before_first), printable(frame.as_bytes()));
+            // Not a recorded finding yet: twice in WP M1-07 round 2, and only under synthetic
+            // load, the clearing alone (`ESC[2J ESC[m ESC[H`) preceded the child's first
+            // bytes, with the title and the cursor not out yet. The whole output was not
+            // kept then. It is in the message now, so that the next occurrence can be
+            // recorded with evidence (compare `dec1049-h` in `expected_split`).
+            assert_eq!(
+                printable(&before_first),
+                printable(frame.as_bytes()),
+                "whole output: {}",
+                printable(&whole)
+            );
         }
     }
 }
