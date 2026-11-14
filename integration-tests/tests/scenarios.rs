@@ -21,6 +21,7 @@
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Barrier};
@@ -32,14 +33,15 @@ use console_client::{
 };
 use console_domain::ResourceId;
 use console_integration_tests::harness::{
-    DaemonHarness, SAFETY_IDLE_EXIT_SECS, STEP, consoled_program, eventually, helper_program,
-    sweep_leftovers, wait_until,
+    AUTOSTART_CONNECT_TIMEOUT, DaemonHarness, SAFETY_IDLE_EXIT_SECS, STEP, consoled_program,
+    eventually, helper_program, sweep_leftovers, wait_until,
 };
 use console_integration_tests::os::{self, OsError, ProcStats};
 use console_integration_tests::raw::{RawClient, Received};
 use console_integration_tests::runner::{self, Scenario};
 use console_integration_tests::script::{ClientScript, Line, Step};
 use console_integration_tests::shadow::ToyShadow;
+use console_platform::dirs::Dirs;
 use console_platform::process::ProcessHandle;
 use console_protocol::handshake::check_ack;
 use console_protocol::version::{CLIENT_SUPPORTED, CURRENT};
@@ -187,14 +189,41 @@ fn pids_that_logged(log: &str, message: &str) -> BTreeSet<u32> {
         .collect()
 }
 
+/// Whether the daemon process `pid` logged that it stopped because a client asked it to.
+///
+/// An exit code of 0 does not prove a clean stop: Windows also ends the members of a closed
+/// kill-on-close job with code 0. The line is the daemon's own word, written before it
+/// released its instance lock.
+fn logged_stop_by_request(log: &str, pid: u32) -> bool {
+    let (pid, reason) =
+        (format!("pid={pid}"), format!("reason={:?}", consoled::hub::StopReason::Requested));
+    log.lines().filter(|line| line.contains(log_message::STOPPED)).any(|line| {
+        let has = |field: &str| line.split_whitespace().any(|word| word == field);
+        has(&pid) && has(&reason)
+    })
+}
+
+/// Text of two daemon log lines that `consoled::log_message` does not export (contract change
+/// request in the WP report). If the daemon's wording changes, the check for
+/// [`LOG_SLOW_CLIENT`] fails loudly; the check that [`LOG_CONNECTION_REFUSED`] is *absent*
+/// would pass silently, which is why the soak's proof that nothing was refused is what the
+/// clients themselves saw, with the log as a second witness only.
+const LOG_CONNECTION_REFUSED: &str = "connection refused: the limit is reached";
+const LOG_SLOW_CLIENT: &str = "it does not keep up with its event stream";
+
 fn millis(duration: Duration) -> String {
     format!("{:.3}", duration.as_secs_f64() * 1000.0)
 }
 
-/// `median / p95 / max` of the samples, in milliseconds.
+/// The sample at `per_mille` of the way through the sorted samples.
+fn percentile(sorted: &[Duration], per_mille: usize) -> Duration {
+    sorted[(sorted.len() - 1) * per_mille / 1000]
+}
+
+/// `median / p95 / max` of the samples, in milliseconds. Sorts them.
 fn spread(samples: &mut [Duration]) -> String {
     samples.sort();
-    let at = |per_mille: usize| samples[(samples.len() - 1) * per_mille / 1000];
+    let at = |per_mille: usize| percentile(samples, per_mille);
     format!(
         "median {} ms, p95 {} ms, max {} ms",
         millis(at(500)),
@@ -521,7 +550,9 @@ fn launcher_teardown(kind: Teardown) -> anyhow::Result<()> {
         }
         launcher.go()?;
 
-        let connected = launcher.expect("connected", Duration::from_secs(90))?;
+        // The launcher's own bound for starting the daemon, and a little for reporting it.
+        let connected =
+            launcher.expect("connected", AUTOSTART_CONNECT_TIMEOUT + Duration::from_secs(10))?;
         let daemon_pid = u32::try_from(connected.num("daemon_pid")?)?;
         let method = connected.field("method").unwrap_or("none").to_owned();
         ensure!(method != "none", "the launcher found a daemon instead of starting one");
@@ -620,6 +651,8 @@ fn launcher_teardown(kind: Teardown) -> anyhow::Result<()> {
         let log = daemon.log();
         ensure!(count_lines(&log, log_message::LISTENING) == 1, "{log}");
         ensure!(count_lines(&log, log_message::STOPPED) == 1, "{log}");
+        // Its own word that it stopped because it was asked to, not an exit code alone.
+        ensure!(logged_stop_by_request(&log, daemon_pid), "{log}");
         Ok(())
     })
 }
@@ -887,6 +920,8 @@ fn a_crashed_daemon_is_replaced_by_the_next_connect() -> anyhow::Result<()> {
         // The second life, a detached daemon that holds a live resource, crashes too.
         let mut lives = BTreeSet::from([first_pid, second_pid]);
         let mut second_cold_start = None;
+        // The life that is stopped by request at the end.
+        let mut last_pid = second_pid;
         if os::HAS_PROCESS_HANDLES {
             daemon.adopt_daemon(second_pid)?;
             let events = second.events();
@@ -902,7 +937,8 @@ fn a_crashed_daemon_is_replaced_by_the_next_connect() -> anyhow::Result<()> {
             ensure!(lives.insert(third.daemon().pid), "a dead daemon's PID serves again");
             ensure!(third.ping(3)? == 3);
             // Pinned while this connection proves the ID, so that `stop` sees it exit with 0.
-            daemon.adopt_daemon(third.daemon().pid)?;
+            last_pid = third.daemon().pid;
+            daemon.adopt_daemon(last_pid)?;
         } else {
             skip(
                 "hard-killing a detached daemon needs a process handle to prove its identity; \
@@ -922,6 +958,16 @@ fn a_crashed_daemon_is_replaced_by_the_next_connect() -> anyhow::Result<()> {
         ensure!(
             count_lines(&log, log_message::ENDPOINT_IN_USE) == 0,
             "a new daemon found the dead daemon's endpoint held:\n{log}"
+        );
+        // A clean stop is the daemon's own "stopped" line, not exit code 0 alone. The last
+        // life wrote it, for the reason "requested"; the lives that crashed wrote none.
+        ensure!(
+            logged_stop_by_request(&log, last_pid),
+            "the last daemon (pid {last_pid}) did not log that it stopped by request:\n{log}"
+        );
+        ensure!(
+            pids_that_logged(&log, log_message::STOPPED) == BTreeSet::from([last_pid]),
+            "a crashed daemon logged a clean stop:\n{log}"
         );
         measure(&format!(
             "crash-restart: autostart method {}; connect-to-ready after a crash {} ms (child \
@@ -1070,6 +1116,14 @@ struct Race {
 /// timer tick, which spreads the arrivals further.
 const RACE_OFFSETS_MS: [i64; 10] = [-20, -12, -8, -4, -2, 0, 1, 2, 4, 8];
 
+/// The longest a client that arrives at the idle deadline may take to be connected. The
+/// slowest legitimate path is: the client starts a daemon that finds the old one still
+/// holding the instance lock and gives up, and starts another one 3 s later
+/// (`console_client`'s `RESTART_AFTER`), through the broker. That fits several times over.
+/// The client's own timeout is 30 s (`AUTOSTART_CONNECT_TIMEOUT`), so a meeting that takes
+/// longer than this bound is reported as too slow, not as a hang.
+const MEETING_BOUND: Duration = Duration::from_secs(15);
+
 /// One channel, one client at a time: it leaves, comes back one idle period later, and must
 /// be served, by the old daemon or by one it starts.
 ///
@@ -1078,8 +1132,8 @@ const RACE_OFFSETS_MS: [i64; 10] = [-20, -12, -8, -4, -2, 0, 1, 2, 4, 8];
 /// stops the last one by request and requires the instance lock to be free.
 fn race_chain(chain: usize, rounds: usize) -> anyhow::Result<Vec<Race>> {
     DaemonHarness::autostart_idle(&format!("race{chain}"), 1)?.run(|daemon| {
-        let mut options = daemon.options(CLI);
-        options.connect_timeout = Duration::from_secs(45);
+        let options = daemon.options(CLI);
+        ensure!(options.connect_timeout > MEETING_BOUND);
         let mut races = Vec::new();
         let mut client = Client::connect(&options).context("the first connect")?;
         let mut pid = client.daemon().pid;
@@ -1100,6 +1154,11 @@ fn race_chain(chain: usize, rounds: usize) -> anyhow::Result<Vec<Race>> {
                 format!("chain {chain} round {round}: a client at the idle deadline was not served")
             })?;
             let took = begun.elapsed();
+            ensure!(
+                took < MEETING_BOUND,
+                "chain {chain} round {round} (offset {offset_ms} ms): the client was served, but \
+                 only after {took:?} (bound {MEETING_BOUND:?})"
+            );
             let nonce = round as u64;
             ensure!(client.ping(nonce)? == nonce);
             let restarted = client.daemon().pid != pid;
@@ -1124,7 +1183,8 @@ fn race_chain(chain: usize, rounds: usize) -> anyhow::Result<Vec<Race>> {
 /// Spec §6.7: the daemon "exits by itself after 10 minutes with no sessions and no clients".
 /// With `--idle-exit-secs 1` it exits with code 0 when nothing is attached, and a client
 /// that arrives at the deadline is either served by it or finds it gone and starts a new
-/// one. It never hangs and never fails. The race is run 50 times.
+/// one. It never fails, never hangs, and is connected within [`MEETING_BOUND`] (15 s). The
+/// race is run 50 times.
 ///
 /// Processes: the daemon of the first part is a child of the test (guard: `Child` handle).
 /// The daemons of the race are detached; see [`race_chain`].
@@ -1174,7 +1234,8 @@ fn a_client_at_the_idle_deadline_is_served_or_restarts_the_daemon() -> anyhow::R
     measure(&format!(
         "idle-exit: exit code 0 after {} ms with --idle-exit-secs 1; race at the deadline, {} \
          meetings: {} served by the idle daemon (slowest connect {} ms), {} restarted the \
-         daemon (slowest connect {} ms), 0 failed or hung; slowest of all {} ms at offset {} ms",
+         daemon (slowest connect {} ms), 0 failed or hung; slowest of all {} ms at offset {} ms \
+         (bound 15000 ms)",
         millis(idle_exit),
         races.len(),
         races.len() - restarted,
@@ -1195,17 +1256,41 @@ fn a_client_at_the_idle_deadline_is_served_or_restarts_the_daemon() -> anyhow::R
 ///
 /// A helper plays the killed test: it autostarts a daemon through a harness of its own and
 /// is then hard-killed. Afterwards one sweep must leave the channel without a daemon, and
-/// the daemon must have exited with code 0 (stopped by request, not killed) well before its
-/// idle exit would have ended it.
+/// the daemon must have logged that it stopped by request (and exited with code 0), well
+/// before its idle exit would have ended it.
 ///
 /// Processes: the helper is a child of the test (guard: `Child` handle; it also ends itself
 /// after 60 s). The daemon is detached, holds no resource, and has a 20 s idle exit; it is
 /// stopped by the sweep's `DaemonStop { force }`. The test pins it, proves its identity
 /// through the pin, and uses the handle only to see it exit.
+///
+/// Files: the daemon's data directory belongs to this test, not to the helper that dies, and
+/// is removed on every exit path.
 fn a_daemon_left_behind_by_a_killed_test_process_is_swept() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir().context("temporary data directory")?;
+    let root = dir.path().to_path_buf();
+    let outcome = leave_a_daemon_behind_and_sweep(&root);
+    if outcome.is_err() {
+        // The helper is gone (its guard). If its daemon is still there, ask it to stop.
+        sweep_leftovers();
+    }
+    // A daemon that has just stopped may hold its log file for a moment longer.
+    let mut removed = Ok(());
+    wait_until(STEP, || {
+        removed = std::fs::remove_dir_all(&root);
+        removed.is_ok() || !root.exists()
+    });
+    drop(dir);
+    outcome?;
+    ensure!(!root.exists(), "the test's data directory {} is left: {removed:?}", root.display());
+    Ok(())
+}
+
+fn leave_a_daemon_behind_and_sweep(root: &Path) -> anyhow::Result<()> {
     let before = os::Stamp::now();
     let mut command = Command::new(helper_program()?);
-    command.arg("leak").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    command.arg("leak").arg(root);
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     os::quiet(&mut command);
     let mut helper = Children(vec![command.spawn().context("start the helper")?]);
     let stdout = helper.0[0].stdout.take().context("the helper's output is a pipe")?;
@@ -1241,8 +1326,20 @@ fn a_daemon_left_behind_by_a_killed_test_process_is_swept() -> anyhow::Result<()
     })?;
     if let Some(process) = &pinned {
         let exit = process.wait(STEP)?;
-        ensure!(exit == Some(0), "the leftover daemon was not stopped by request: {exit:?}");
+        ensure!(exit == Some(0), "the leftover daemon did not exit cleanly: {exit:?}");
     }
+    // Exit code 0 alone would not tell a clean stop from a job teardown or an idle exit: the
+    // daemon's own log line does.
+    let log_file = Dirs::under_root(root, &channel).logs.join(consoled::logging::LOG_FILE_NAME);
+    let log = || {
+        std::fs::read(&log_file)
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .unwrap_or_default()
+    };
+    eventually("the leftover daemon logged that it stopped by request", || {
+        logged_stop_by_request(&log(), daemon_pid)
+    })
+    .with_context(log)?;
     let took = killed.elapsed();
     ensure!(
         took < Duration::from_secs(SAFETY_IDLE_EXIT_SECS / 2),
@@ -1275,25 +1372,37 @@ fn settled_stats(daemon: &DaemonHarness) -> anyhow::Result<ProcStats> {
 }
 
 /// 2,000 connect → handshake → subscribe → replay → disconnect cycles from four client
-/// processes against one daemon, in at most 120 s. Afterwards the daemon's handle count,
-/// thread count, and working set are back within stated margins of the baseline, and no
-/// connection was refused (the documented limit is 256 at a time; at most five are open).
+/// processes against one daemon. The brief allows 120 s; the scenario's own budget is 60 s,
+/// below the 120 s at which nextest ends a test, so that an overrun fails with this
+/// scenario's message. Afterwards the daemon's handle count, thread count, and working set
+/// are back within stated margins of the baseline, and no connection was refused (the
+/// documented limit is 256 at a time; at most five are open).
 ///
-/// Margins, chosen before measuring: handles +4 (a leak of one handle per 500 cycles shows),
-/// threads +2 (room for a runtime helper thread that is started lazily), working set +2 MiB
-/// (a leak of 1 KiB per cycle shows).
+/// The margins, and exactly what each one detects over the 2,000 cycles (a check trips when
+/// the value after the soak is *more than* the margin above the baseline):
+///
+/// * handles +3: trips at +4, that is a leak of one handle per 500 cycles or more. A leak of
+///   one handle per connection would be +2,000.
+/// * threads +2: trips at +3, that is a leak of one thread per 667 cycles or more. The
+///   allowance is for runtime helper threads that are started lazily.
+/// * working set +1,024 KiB: trips above that. A leak of 1 KiB per cycle is +2,000 KiB and
+///   trips. Without any leak the working set grew by 172 to 288 KiB in eight runs (pages
+///   touched for the first time), so a leak below about 0.37 KiB per cycle can stay inside
+///   the margin: this check finds per-connection leaks, not small ones.
+///
+/// In those eight runs the handle and thread counts did not change at all.
 ///
 /// Processes: the daemon and the helpers are children of the test (guards: `Child` handles);
-/// each helper is also bounded to 150 s of life.
+/// each helper is also bounded to 90 s of life.
 fn two_thousand_connect_subscribe_disconnect_cycles_leak_nothing() -> anyhow::Result<()> {
     const PROCESSES: u32 = 4;
     const CYCLES: u32 = 500;
     const WARM_UP: u32 = 50;
     const REPLAY: u64 = 16;
-    const BUDGET: Duration = Duration::from_secs(120);
-    const HANDLE_MARGIN: u32 = 4;
+    const BUDGET: Duration = Duration::from_secs(60);
+    const HANDLE_MARGIN: u32 = 3;
     const THREAD_MARGIN: u32 = 2;
-    const WORKING_SET_MARGIN: u64 = 2 * 1024 * 1024;
+    const WORKING_SET_MARGIN: u64 = 1024 * 1024;
 
     DaemonHarness::start_tagged("soak")?.run(|daemon| {
         let observer = daemon.client(CLI)?;
@@ -1304,7 +1413,7 @@ fn two_thousand_connect_subscribe_disconnect_cycles_leak_nothing() -> anyhow::Re
                 .gate()
                 .toy(toy)
                 .step(Step::Cycle { count, replay: REPLAY })
-                .lifetime(Duration::from_secs(150))
+                .lifetime(Duration::from_secs(90))
         };
 
         // Warm up, so that what the daemon allocates once is part of the baseline.
@@ -1346,8 +1455,9 @@ fn two_thousand_connect_subscribe_disconnect_cycles_leak_nothing() -> anyhow::Re
              connected at a time (the documented limit is 256)",
             PROCESSES + 1
         );
+        // The clients' own account above is the proof; the daemon's log is a second witness.
         ensure!(
-            count_lines(&daemon.log(), "connection refused") == 0,
+            count_lines(&daemon.log(), LOG_CONNECTION_REFUSED) == 0,
             "the daemon logged a refused connection"
         );
         eventually("the soak's connections are gone", || {
@@ -1435,15 +1545,19 @@ fn round_trips(
 
 /// Spec §6.4 (bounded queues), §13.2 (protocol validation): a subscriber in another process
 /// that never reads, plus a process that keeps sending garbage, do not hold up a
-/// well-behaved client. Stated bound: no round trip of the good client (request, event,
-/// reply) takes 2 s or more while the two are at work.
+/// well-behaved client. Stated bounds for the good client's round trip (request, event,
+/// reply) while the two are at work: the 95th percentile stays below 50 ms (alone it is about
+/// 0.1 ms, with the offenders about 0.25 ms; the bound leaves room for a busy machine and
+/// still catches a daemon that serves the good client only between the offenders' turns),
+/// and no single round trip takes 2 s (the guard against a hang). No request is lost.
 ///
 /// Processes: the daemon and both offenders are children of the test (guards: `Child`
 /// handles). The never-reading one is bounded to 60 s of life and killed through its handle;
 /// the garbage sender makes a fixed number of connections and exits by itself.
 fn a_never_reading_subscriber_and_a_garbage_sender_do_not_delay_a_good_client() -> anyhow::Result<()>
 {
-    const BOUND: Duration = Duration::from_secs(2);
+    const P95_BOUND: Duration = Duration::from_millis(50);
+    const HANG_BOUND: Duration = Duration::from_secs(2);
     const GARBAGE_ROUNDS: u32 = 1500;
     DaemonHarness::start_tagged("hostile")?.run(|daemon| {
         let good = daemon.client(CLI)?;
@@ -1489,26 +1603,40 @@ fn a_never_reading_subscriber_and_a_garbage_sender_do_not_delay_a_good_client() 
         // already dropped.
         slow.kill()?;
 
-        let worst = samples.iter().copied().max().context("there were round trips")?;
         let events_while_slow = samples.len();
+        let (alone_spread, slow_spread) = (spread(&mut alone), spread(&mut samples));
+        let (p95, worst) = (percentile(&samples, 950), percentile(&samples, 1000));
         measure(&format!(
             "slow-and-hostile: good client's round trip (request, event, reply) alone, 500 \
-             samples: {}; with a never-reading subscriber process and a garbage process \
-             ({GARBAGE_ROUNDS} offending connections), {events_while_slow} samples: {}; stated \
-             bound {} ms",
-            spread(&mut alone),
-            spread(&mut samples),
-            millis(BOUND)
+             samples: {alone_spread}; with a never-reading subscriber process and a garbage \
+             process ({GARBAGE_ROUNDS} offending connections), {events_while_slow} samples: \
+             {slow_spread}; bounds: p95 < {} ms, max < {} ms",
+            millis(P95_BOUND),
+            millis(HANG_BOUND)
         ));
-        ensure!(worst < BOUND, "the good client was held up for {worst:?}");
+        ensure!(
+            p95 < P95_BOUND,
+            "the good client was slowed down: p95 {p95:?} with the offenders at work ({slow_spread})"
+        );
+        ensure!(worst < HANG_BOUND, "the good client was held up for {worst:?}");
+
+        // No request was lost: every bump was answered with its sequence number and its
+        // event arrived (`round_trips`), and there were exactly as many events as bumps.
+        let sent = (alone.len() + samples.len()) as u64;
+        ensure!(shadow.drain(&events, QUIET)? == 0);
+        ensure!(
+            (shadow.seq(), shadow.applied()) == (sent, sent),
+            "{sent} requests were sent, but the stream ended at seq {} after {} events",
+            shadow.seq(),
+            shadow.applied()
+        );
 
         // Only the offenders' own connections were affected.
         let status = good.daemon_status()?;
         ensure!((status.client_count, status.live_resource_count) == (1, 1), "{status:?}");
-        ensure!(shadow.drain(&events, QUIET)? == 0);
         same_as_daemon(&good, &shadow, "after the offenders are gone")?;
         ensure!(
-            daemon.log().contains("it does not keep up with its event stream"),
+            daemon.log().contains(LOG_SLOW_CLIENT),
             "the daemon did not log why it disconnected the never-reading subscriber"
         );
         Ok(())
@@ -1517,16 +1645,42 @@ fn a_never_reading_subscriber_and_a_garbage_sender_do_not_delay_a_good_client() 
 
 // --- 10. Idle cost ---------------------------------------------------------------------------------
 
-/// Spec §2.4 M-07 (indicative): a daemon with one connected, silent client for 60 s. The CPU
-/// time and CPU cycles it used are reported. The only hard check is that it does not spin:
-/// less than 1 s of CPU time in the window.
+/// The environment variable that sets the length of the idle window in seconds.
+const IDLE_WINDOW_ENV: &str = "CONSOLE_IT_IDLE_WINDOW_SECS";
+
+/// The idle window without that variable. Short, so that this measurement does not dominate
+/// the suite; `CONSOLE_IT_IDLE_WINDOW_SECS=60` gives the window of the Milestone 0 evidence.
+const DEFAULT_IDLE_WINDOW_SECS: u64 = 15;
+
+/// The idle window: [`IDLE_WINDOW_ENV`] or the default. 5 to 90 s, so that the scenario ends
+/// well before nextest's 120 s.
+fn idle_window() -> anyhow::Result<Duration> {
+    let secs = match std::env::var(IDLE_WINDOW_ENV) {
+        Ok(text) => text.parse().with_context(|| format!("{IDLE_WINDOW_ENV}={text:?}"))?,
+        Err(_) => DEFAULT_IDLE_WINDOW_SECS,
+    };
+    ensure!((5..=90).contains(&secs), "{IDLE_WINDOW_ENV} must be between 5 and 90, not {secs}");
+    Ok(Duration::from_secs(secs))
+}
+
+/// Spec §2.4 M-07 (indicative): a daemon with one connected, silent client. The window is
+/// 15 s by default and `CONSOLE_IT_IDLE_WINDOW_SECS` seconds when that is set (60 for the
+/// Milestone 0 evidence). The CPU time and CPU cycles the daemon used are reported.
+///
+/// The hard check: at most 250 ms of CPU time per 60 s of window, scaled with the window
+/// (62.5 ms for 15 s). That is about twice the M-07 daemon budget (0.2% of one core is 120 ms
+/// per 60 s); the factor leaves room for the 15.6 ms step in which Windows accounts CPU time.
+/// A daemon that polls or spins is far above it.
 ///
 /// The number of context switches or timer wake-ups is not reported: it is only obtainable
 /// by listing every thread of every process on the machine, which this harness does not do.
 ///
 /// Processes: the daemon is a child of the test (guard: `Child` handle).
 fn idle_cost_with_one_connected_client() -> anyhow::Result<()> {
-    const WINDOW: Duration = Duration::from_secs(60);
+    /// CPU time allowed per 60 s of idle window.
+    const CPU_PER_MINUTE: Duration = Duration::from_millis(250);
+    let window = idle_window()?;
+    let cpu_bound = CPU_PER_MINUTE.mul_f64(window.as_secs_f64() / 60.0);
     DaemonHarness::start_tagged("m07")?.run(|daemon| {
         let client = daemon.client(CLI)?;
         ensure!(client.ping(1)? == 1);
@@ -1534,7 +1688,7 @@ fn idle_cost_with_one_connected_client() -> anyhow::Result<()> {
         std::thread::sleep(Duration::from_secs(2));
         let before = daemon.stats().context("the daemon is a child")?;
         // The measurement window, not a synchronisation.
-        std::thread::sleep(WINDOW);
+        std::thread::sleep(window);
         let after = daemon.stats().context("the daemon is a child")?;
         ensure!(daemon.daemon_running(), "the daemon exited with a client connected");
         ensure!(client.ping(2)? == 2);
@@ -1555,12 +1709,13 @@ fn idle_cost_with_one_connected_client() -> anyhow::Result<()> {
         measure(&format!(
             "idle-cost (M-07, indicative; dev profile, machine shared): daemon with 1 idle \
              connected client for {} s: CPU time delta {} ms ({:.4}% of one core; M-07 daemon \
-             budget 0.2%), CPU cycles delta {}; threads {} -> {}, handles {} -> {}, working \
-             set {} -> {} KiB; context switches: not measured (not obtainable through a held \
-             handle)",
-            WINDOW.as_secs(),
+             budget 0.2%; this scenario's bound {} ms), CPU cycles delta {}; threads {} -> {}, \
+             handles {} -> {}, working set {} -> {} KiB; context switches: not measured (not \
+             obtainable through a held handle)",
+            window.as_secs(),
             millis(cpu),
-            cpu.as_secs_f64() / WINDOW.as_secs_f64() * 100.0,
+            cpu.as_secs_f64() / window.as_secs_f64() * 100.0,
+            millis(cpu_bound),
             cycles.map_or_else(|| "n/a".to_owned(), |cycles| cycles.to_string()),
             before.threads.map_or(0, u64::from),
             after.threads.map_or(0, u64::from),
@@ -1570,8 +1725,9 @@ fn idle_cost_with_one_connected_client() -> anyhow::Result<()> {
             after.working_set.map_or(0, |bytes| bytes / 1024),
         ));
         ensure!(
-            cpu < Duration::from_secs(1),
-            "an idle daemon used {cpu:?} of CPU time in {WINDOW:?}: it is spinning"
+            cpu <= cpu_bound,
+            "an idle daemon used {cpu:?} of CPU time in {window:?} (bound {cpu_bound:?}): it \
+             polls or spins"
         );
         Ok(())
     })

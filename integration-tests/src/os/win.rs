@@ -162,8 +162,11 @@ fn thread_count(process: HANDLE) -> Option<u32> {
     loop {
         let after = previous.as_ref().map_or(HANDLE::default(), raw);
         let mut next = HANDLE::default();
-        // SAFETY: `process` is an open process handle; `after` is null or an open thread handle
-        // of that process returned by the previous call; `next` is a valid out-pointer.
+        // SAFETY: `process` is an open process handle. The call requires the
+        // `PROCESS_QUERY_INFORMATION` access right on it (the limited query right is not
+        // enough); a handle without that right makes the call fail with an error status,
+        // which is handled below, and has no other effect. `after` is null or an open thread
+        // handle of that process returned by the previous call; `next` is a valid out-pointer.
         let status = unsafe {
             NtGetNextThread(process, after, THREAD_QUERY_LIMITED_INFORMATION.0, 0, 0, &mut next)
         };

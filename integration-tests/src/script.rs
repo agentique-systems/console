@@ -13,7 +13,7 @@
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -27,7 +27,10 @@ use console_protocol::version::CLIENT_SUPPORTED;
 use console_protocol::{Channel, pb};
 use pb::client_frame::Body as Request;
 
-use crate::harness::{DaemonHarness, STEP, helper_program, sweep_leftovers, wait_until};
+use crate::harness::{
+    AUTOSTART_CONNECT_TIMEOUT, DaemonHarness, SAFETY_IDLE_EXIT_SECS, STEP, helper_program,
+    sweep_leftovers, wait_until,
+};
 use crate::os;
 use crate::raw::{RawClient, encode_frames};
 use crate::shadow::ToyShadow;
@@ -618,7 +621,7 @@ impl Invocation {
                     "debug".into(),
                 ],
             };
-            options.connect_timeout = Duration::from_secs(60);
+            options.connect_timeout = AUTOSTART_CONNECT_TIMEOUT;
         }
         Ok(Invocation { options, lifetime, steps })
     }
@@ -860,20 +863,25 @@ impl State {
     }
 }
 
-/// `it-client leak`: plays a test process that is killed before it could stop the daemon it
-/// autostarted. It creates a harness of its own, connects (which starts the daemon,
-/// detached), reports `leaked channel=<name> daemon_pid=<pid>`, and then waits to be killed.
+/// `it-client leak <data-dir>`: plays a test process that is killed before it could stop the
+/// daemon it autostarted. It creates a harness of its own in the caller's directory, connects
+/// (which starts the daemon, detached), reports `leaked channel=<name> daemon_pid=<pid>`, and
+/// then waits to be killed.
 ///
-/// The daemon it leaves behind holds no resource and runs with the harness's short idle exit,
-/// so it leaves by itself even if nobody sweeps it. The process ends itself after 60 s.
-fn leak() -> i32 {
+/// The data directory belongs to the caller, which removes it: this process dies without
+/// tidying up, by design. The daemon it leaves behind holds no resource and runs with the
+/// harness's short idle exit, so it leaves by itself even if nobody sweeps it. The process
+/// ends itself after 60 s.
+fn leak(data_dir: Option<&String>) -> i32 {
     std::thread::spawn(|| {
         std::thread::sleep(Duration::from_secs(60));
         // Without unwinding: a harness that is dropped would stop the daemon.
         std::process::exit(EXIT_EXPIRED);
     });
     let run = || -> anyhow::Result<()> {
-        let harness = DaemonHarness::autostart_only()?;
+        let data_dir = data_dir.context("leak needs the data directory as its argument")?;
+        let harness =
+            DaemonHarness::autostart_in("leak", SAFETY_IDLE_EXIT_SECS, Path::new(data_dir))?;
         let client = harness.client(pb::ClientKind::Cli)?;
         say("leaked", &format!("channel={} daemon_pid={}", harness.channel(), client.daemon().pid));
         loop {
@@ -898,13 +906,14 @@ pub fn helper_main() -> i32 {
     if args.first().map(String::as_str) == Some("sweep") {
         let sweep = sweep_leftovers();
         println!(
-            "sweep: {} stale marker(s), {} daemon(s) stopped, {} still running",
-            sweep.stale, sweep.stopped, sweep.still_running
+            "sweep: {} stale marker(s), {} daemon(s) stopped, {} still running, {} file(s) \
+             refused",
+            sweep.stale, sweep.stopped, sweep.still_running, sweep.refused
         );
-        return i32::from(sweep.still_running != 0);
+        return i32::from(sweep.still_running != 0 || sweep.refused != 0);
     }
     if args.first().map(String::as_str) == Some("leak") {
-        return leak();
+        return leak(args.get(1));
     }
     let invocation = match Invocation::parse(&args) {
         Ok(invocation) => invocation,

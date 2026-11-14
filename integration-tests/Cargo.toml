@@ -15,7 +15,7 @@ console-platform.workspace = true
 console-protocol.workspace = true
 # The daemon's library: exit codes, the fixed log messages, and the log file name. The daemon
 # *binary* is not built by this dependency; see `harness::consoled_program`.
-consoled = { path = "../apps/consoled" }
+consoled.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 

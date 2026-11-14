@@ -7,8 +7,17 @@
 //! `--ignored`, name filters, and `--exact <name>`.
 
 use std::panic::{UnwindSafe, catch_unwind};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::Duration;
 
 use crate::harness::sweep_leftovers;
+
+/// After how long nextest ends a test (`.config/nextest.toml`: `slow-timeout` of 30 s,
+/// `terminate-after = 4`).
+pub const RUNNER_LIMIT: Duration = Duration::from_secs(120);
+
+/// When a scenario that is still running says so itself.
+const OVERDUE_AFTER: Duration = Duration::from_secs(100);
 
 /// A scenario: its name and its body. A failed check is an `Err` or a panic; both unwind
 /// through the guards that stop the scenario's processes.
@@ -80,17 +89,35 @@ pub fn main(scenarios: &[Scenario]) -> ! {
     }
 
     let sweep = sweep_leftovers();
-    if sweep.stale > 0 {
+    if sweep.stale > 0 || sweep.refused > 0 {
         eprintln!(
-            "leftovers of an earlier run: {} marker(s), {} daemon(s) stopped, {} still running",
-            sweep.stale, sweep.stopped, sweep.still_running
+            "leftovers of an earlier run: {} marker(s), {} daemon(s) stopped, {} still running, \
+             {} file(s) refused",
+            sweep.stale, sweep.stopped, sweep.still_running, sweep.refused
         );
     }
 
     println!("running {} tests", selected.len());
     let mut failed = Vec::new();
     for (name, body) in scenarios.iter().filter(|(name, _)| selected.contains(name)) {
-        match run_one(*body) {
+        // Every bound a scenario waits on is shorter than nextest's limit, so a stuck step
+        // fails with its own message. Should a chain of steps still add up to the limit, this
+        // says so before nextest ends the process without a word.
+        let (finished, watch) = mpsc::channel::<()>();
+        let scenario = *name;
+        let overdue = std::thread::spawn(move || {
+            if watch.recv_timeout(OVERDUE_AFTER) == Err(RecvTimeoutError::Timeout) {
+                eprintln!(
+                    "OVERDUE: scenario {scenario} has been running for {OVERDUE_AFTER:?}; the \
+                     test runner ends it at {RUNNER_LIMIT:?}. A step did not fail within its \
+                     own bound."
+                );
+            }
+        });
+        let outcome = run_one(*body);
+        drop(finished);
+        let _ = overdue.join();
+        match outcome {
             Ok(()) => println!("test {name} ... ok"),
             Err(error) => {
                 println!("test {name} ... FAILED\n{error}");
