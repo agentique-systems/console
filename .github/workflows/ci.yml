@@ -1,0 +1,118 @@
+# Console CI: the same gate on Windows, Linux, and macOS for every push and pull request
+# (spec §11.1 rule 2, §11.4 "CI", §21 items 1-3, F-041, F-047; ADR-012).
+#
+# The workflow only prepares the machine. All logic is in `cargo xtask` (spec §11.4
+# "Automation in Rust"), so a contributor runs exactly what CI runs:
+#
+#   cargo xtask bootstrap   # user-level tools: cargo-nextest, cargo-deny
+#   cargo xtask ci          # fmt -> clippy -> nextest -> cargo-deny -> hygiene
+#
+# STATUS: this workflow has never run. No push was authorised when it was written (ADR-012),
+# so the Linux and macOS results, the Linux package list, and the job durations are unverified.
+
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  # Everything except the GPUI crates: the workspace default members.
+  gate:
+    name: gate (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v6
+
+      # Installs the channel, components, and targets pinned in rust-toolchain.toml.
+      # `rustup toolchain install` without arguments needs rustup 1.28 or newer.
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+
+      # Caches ~/.cargo (registry, git checkouts, and the tools that bootstrap installs into
+      # ~/.cargo/bin) and ./target. The first run on each OS builds cargo-nextest and
+      # cargo-deny from source; later runs take them from the cache.
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Bootstrap
+        run: cargo xtask bootstrap
+
+      - name: Gate
+        run: cargo xtask ci
+
+  # The GPUI crates (console-ui, console). They are not workspace default members because
+  # they are heavy to build, so they get their own job per OS.
+  gui:
+    name: gui (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v6
+
+      # Keep this list equal to LINUX_GUI_APT in xtask/src/bootstrap.rs (a unit test checks it).
+      - name: Install GPUI system packages (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxkbcommon-x11-dev libvulkan1
+
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Bootstrap
+        run: cargo xtask bootstrap
+
+      # fmt, cargo-deny, and hygiene cover the whole workspace and already ran in `gate`.
+      - name: Gate (GUI crates)
+        run: cargo xtask ci --gui --skip fmt --skip deny --skip hygiene
+
+  # ---------------------------------------------------------------------------------------
+  # WSL2 integration tests: UNDECIDED (spec §11.4 "CI", §16 M0 deliverables, §21 item 1).
+  #
+  # The spec asks for "WSL2 integration tests on a Windows runner that has WSL2" and notes
+  # that hosted runners may not support WSL2 because it needs nested virtualisation. This
+  # could not be tried: no push is authorised, and WSL2 is not usable on the development
+  # machine either. Options, to be decided by the product owner and the lead:
+  #
+  #   (a) Try WSL2 on `windows-latest` once pushes are allowed. Keep it only if the distro
+  #       really runs as WSL 2 (`wsl -l -v` shows VERSION 2), not WSL 1.
+  #   (b) A self-hosted Windows runner with WSL2 and a provisioned distro (sketch below).
+  #   (c) No WSL2 in CI: run `cargo xtask test --all-envs` (from M1) on a fully provisioned
+  #       machine before each milestone exit, and record the result in STATUS.md.
+  #
+  # Until this is decided, tests that need WSL2 skip with a visible reason (spec §11.4) and
+  # their evidence stays "pending CI".
+  #
+  # wsl2:
+  #   name: wsl2 integration (self-hosted)
+  #   runs-on: [self-hosted, windows, wsl2]
+  #   timeout-minutes: 60
+  #   steps:
+  #     - uses: actions/checkout@v6
+  #     - run: rustup toolchain install
+  #     - run: cargo xtask bootstrap
+  #     - run: cargo xtask test --all-envs
+  # ---------------------------------------------------------------------------------------
