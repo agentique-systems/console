@@ -57,7 +57,7 @@ Status: `todo` → `running` → `review` → `merged` (or `blocked`). One row p
 | M1-07 | crate-implementer | `console-pty`: cross-platform `Pty` adapter (POSIX impl, contract tests, M0-04 follow-ups) | fix round 1 | worktree-agent-a7205a4abb96c5ab9 | APPROVE_WITH_FOLLOWUPS; cmd.exe /c argument injection, drop contract, kill exit code sent back |
 | M0-12 | test-hardener | Benchmarks: named-pipe round trip, frame-size sweep, gate-safe baselines | running | worktree | |
 | M1-08 | crate-implementer | `console-platform::profiles`: shell and profile detection | fix round 1 | worktree-agent-a60a8045a8e247435 | APPROVE_WITH_FOLLOWUPS; remote drives on PATH, distro-name grammar sent back |
-| M1-09 | crate-implementer | `console-wsl` part 1: path translation, host channel protocol, install plan | review | worktree-agent-a1506c5d707eec96d | pending |
+| M1-09 | crate-implementer | `console-wsl` part 1: path translation, host channel protocol, install plan | fix round 1 | worktree-agent-a1506c5d707eec96d | CHANGES_REQUIRED: host could run as root on a root-default distro; bind verify to exec; redact Spawn Debug |
 | M1-10 | crate-implementer | `console-render::document`: client-side document model (deltas, row cache, fetch and window requests) | running | worktree | |
 | M1-11 | ui-implementer | `console-ui::blocks`: command header, status, trust badge, collapse, error block | running | worktree | |
 | M1-12 | crate-implementer | `console-blocks::history`: compact block history with per-client reflow | running | worktree | |
