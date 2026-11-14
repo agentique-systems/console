@@ -236,7 +236,8 @@
 //!   show (see "When a region opens");
 //! * 1 per character a REP repeats.
 //!
-//! Input is taken one escape sequence at a time: a piece ends before the next `ESC`, after
+//! Input is taken one escape sequence at a time: a piece ends before the next `ESC` that
+//! does not start an SGR sequence (those cost no more than their bytes), after
 //! [`FEED_SLICE`] bytes, and early enough that its bytes cannot scroll the call over its
 //! budget. A call returns when [`EngineConfig::max_bytes_per_step`] units are used and gives
 //! the unconsumed rest back to the caller. It can exceed the budget only by what the one
@@ -338,6 +339,25 @@ const EXTRA_OSC: [u32; 2] = [9, 777];
 
 const CAN: u8 = 0x18;
 const ESC: u8 = 0x1b;
+
+/// Length of the SGR sequence (`ESC [ parameters m`) that `bytes` starts with, if it starts
+/// with a complete one. Only used to cut the input into pieces: what a sequence does is
+/// decided by the parsers, not here.
+fn sgr_len(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() < 3 || bytes[0] != ESC || bytes[1] != b'[' {
+        return None;
+    }
+    // A plain loop: this runs for every sequence of coloured output.
+    let mut at = 2;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'0'..=b'9' | b';' | b':' => at += 1,
+            b'm' => return Some(at + 1),
+            _ => return None,
+        }
+    }
+    None
+}
 
 /// Settings of a [`SessionEngine`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -616,10 +636,23 @@ impl<V: VtScreen, S: RowStore + Default> SessionEngine<V, S> {
                 break;
             }
             let rest = &bytes[used..];
-            // A piece holds at most one escape sequence, and its other bytes cannot use more
-            // than what is left of the budget.
+            // A piece holds at most one escape sequence that can cost more than its bytes,
+            // and its other bytes cannot use more than what is left of the budget. SGR
+            // sequences cost nothing more, and coloured output is full of them, so a piece
+            // runs on over those.
             let most = ((budget - work) / per_byte).clamp(1, FEED_SLICE).min(rest.len());
-            let len = memchr::memchr(ESC, &rest[1..most]).map_or(most, |next| next + 1);
+            let mut len = most;
+            let mut from = 1;
+            while let Some(next) = memchr::memchr(ESC, &rest[from..most]) {
+                let at = from + next;
+                match sgr_len(&rest[at..most]) {
+                    Some(sgr) => from = at + sgr,
+                    None => {
+                        len = at;
+                        break;
+                    }
+                }
+            }
             let mut chunks = scanner.feed(&rest[..len]).peekable();
             while let Some(chunk) = chunks.next() {
                 match chunk {

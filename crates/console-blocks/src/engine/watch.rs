@@ -265,6 +265,9 @@ pub(crate) struct Watcher {
     /// The pen may have a background colour: an SGR sequence may have set one, or a saved
     /// pen was restored, since the last `SGR 0` on its own or full reset.
     pen_background: bool,
+    /// Take SGR sequences through the state machine like everything else. For the test
+    /// that compares the two ways.
+    stepwise_sgr: bool,
 }
 
 impl Watcher {
@@ -347,6 +350,15 @@ impl Watcher {
                 let rest = &bytes[pos..];
                 let run = memchr(ESC, rest).unwrap_or(rest.len());
                 if run == 0 {
+                    // Coloured output is one SGR sequence after another: those are taken
+                    // whole, without walking the state machine byte by byte.
+                    if !stop_at.safe
+                        && !self.stepwise_sgr
+                        && let Some(len) = self.whole_sgr(rest)
+                    {
+                        pos += len;
+                        continue;
+                    }
                     self.sequence.reset();
                     self.state = State::Escape;
                     pos += 1;
@@ -365,13 +377,23 @@ impl Watcher {
                     {
                         text = &text[..=first];
                     }
-                    out.bell |= memchr(BEL, text).is_some();
-                    out.touch |= text.iter().any(|&b| touching(b));
-                    out.draw |= text.iter().any(|&b| printable(b));
-                    // A tab walks to the next tab stop, at most across the row.
-                    let tabs = memchr::memchr_iter(b'\t', text).count();
-                    out.line_ops =
-                        out.line_ops.saturating_add(u16::try_from(tabs).unwrap_or(u16::MAX));
+                    if let [byte] = *text {
+                        // One character between two sequences, as in densely styled output.
+                        if printable(byte) {
+                            out.touch = true;
+                            out.draw = true;
+                        } else {
+                            Self::execute(byte, &mut out);
+                        }
+                    } else {
+                        out.bell |= memchr(BEL, text).is_some();
+                        out.touch |= text.iter().any(|&b| touching(b));
+                        out.draw |= text.iter().any(|&b| printable(b));
+                        // A tab walks to the next tab stop, at most across the row.
+                        let tabs = memchr::memchr_iter(b'\t', text).count();
+                        out.line_ops =
+                            out.line_ops.saturating_add(u16::try_from(tabs).unwrap_or(u16::MAX));
+                    }
                     pos += text.len();
                 }
             } else {
@@ -403,6 +425,54 @@ impl Watcher {
         self.note(&bytes[noted..pos]);
         out.len = pos;
         out
+    }
+
+    /// Handles a complete, plain SGR sequence (`ESC [ parameters m`) at the start of `bytes`
+    /// in one go and returns its length. `None` for anything else: the state machine takes
+    /// it then. The effect is exactly what the state machine does with the same bytes (a
+    /// property test compares the two): SGR is silent, and only the pen-background flag
+    /// can change.
+    fn whole_sgr(&mut self, bytes: &[u8]) -> Option<usize> {
+        if bytes.len() < 3 || bytes[1] != b'[' {
+            return None;
+        }
+        let mut values = 1;
+        let mut current: u16 = 0;
+        let mut first = 0;
+        let mut background = false;
+        // A plain loop: this runs for every sequence of coloured output.
+        let mut at = 2;
+        while at < bytes.len() {
+            let byte = bytes[at];
+            at += 1;
+            match byte {
+                b'0'..=b'9' => {
+                    current = current.saturating_mul(10).saturating_add(u16::from(byte - b'0'));
+                }
+                b';' | b':' | b'm' => {
+                    background |= matches!(current, 40..=48 | 100..=107);
+                    if values == 1 {
+                        first = current;
+                    }
+                    if byte == b'm' {
+                        if values == 1 && first == 0 {
+                            self.pen_background = false;
+                        } else if background {
+                            self.pen_background = true;
+                        }
+                        return Some(at);
+                    }
+                    if values == MAX_PARAMS {
+                        // One value too many: the VT parser ignores the whole sequence.
+                        return None;
+                    }
+                    values += 1;
+                    current = 0;
+                }
+                _ => return None,
+            }
+        }
+        None
     }
 
     /// A C0 control that the parser executes in the middle of a sequence.
@@ -753,6 +823,7 @@ impl Watcher {
 #[cfg(test)]
 mod tests {
     use console_terminal::{AlacrittyScreen, ScreenOptions, VtScreen};
+    use proptest::strategy::Strategy as _;
 
     use super::*;
 
@@ -1280,6 +1351,76 @@ mod tests {
         // Only a reset on its own turns it off: anything else might leave a colour.
         for keeps in [&b"\x1b[41m\x1b[49m"[..], b"\x1b[41m\x1b[0;1m", b"\x1b[41m\x1b[;m"] {
             assert!(flag(keeps), "{keeps:?}");
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig {
+            cases: 3000,
+            ..proptest::prelude::ProptestConfig::default()
+        })]
+
+        /// SGR sequences taken whole have exactly the effect they have when the state machine
+        /// walks them: same flags, same pen background, same state.
+        #[test]
+        fn sgr_sequences_taken_whole_equal_the_state_machine(
+            parts in proptest::collection::vec(
+                proptest::prop_oneof![
+                    6 => (
+                        proptest::collection::vec(
+                            (
+                                proptest::prop_oneof![
+                                    proptest::sample::select(vec![0u32, 1, 31, 38, 39, 40, 44, 48, 49, 100, 107, 108, 70_000]).prop_map(Some),
+                                    proptest::strategy::Just(None),
+                                ],
+                                proptest::sample::select(vec![";", ":"]),
+                            ),
+                            0..36,
+                        ),
+                        proptest::sample::select(vec!["m", "K", " m", "?m", "\rm", ""]),
+                    )
+                        .prop_map(|(values, last)| {
+                            let mut out = b"\x1b[".to_vec();
+                            let count = values.len();
+                            for (index, (value, separator)) in values.into_iter().enumerate() {
+                                if let Some(value) = value {
+                                    out.extend(value.to_string().into_bytes());
+                                }
+                                if index + 1 < count {
+                                    out.extend(separator.as_bytes());
+                                }
+                            }
+                            out.extend(last.as_bytes());
+                            out
+                        }),
+                    2 => proptest::sample::select(vec![
+                        &b"text\r\n"[..], b"\x1b[K", b"\x1b", b"\x1b[", b"\x1b]0;t\x07", b"\x18", b"\x1bc",
+                    ])
+                    .prop_map(<[u8]>::to_vec),
+                ],
+                0..12,
+            ),
+            cut in proptest::prelude::any::<usize>(),
+        ) {
+            let stream: Vec<u8> = parts.concat();
+            let cut = cut % (stream.len() + 1);
+            let mut whole = Watcher::default();
+            let mut stepwise = Watcher { stepwise_sgr: true, ..Watcher::default() };
+            for piece in [&stream[..cut], &stream[cut..]] {
+                let (stops, flags) = scan_all(&mut whole, piece);
+                let (expected_stops, expected) = scan_all(&mut stepwise, piece);
+                proptest::prop_assert_eq!(stops, expected_stops);
+                proptest::prop_assert_eq!(
+                    (flags.touch, flags.draw, flags.bell, flags.heavy, flags.line_ops, flags.units),
+                    (expected.touch, expected.draw, expected.bell, expected.heavy, expected.line_ops, expected.units)
+                );
+                proptest::prop_assert_eq!(
+                    whole.pen_background_may_show(),
+                    stepwise.pen_background_may_show()
+                );
+                proptest::prop_assert_eq!(whole.state, stepwise.state);
+                proptest::prop_assert_eq!(whole.at_safe_point(), stepwise.at_safe_point());
+            }
         }
     }
 
