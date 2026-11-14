@@ -31,6 +31,24 @@
 //! [`exit_code::ALREADY_RUNNING`] and one `info` line in the log, so launchers that race to
 //! start the daemon need no coordination of their own.
 //!
+//! # Known limit: what `max_connections` does not bound on Windows
+//!
+//! When the daemon disconnects a client that does not keep up with its event stream, and that
+//! client never reads and never closes its end, the daemon's pipe handle for it stays open:
+//! the transport does not cancel a write that is pending, and the handle lives until that
+//! write completes, which is when the client reads or closes. The connection itself is gone
+//! from the daemon's books at once (its slot, queue, and subscriptions are freed), so
+//! [`hub::Limits::max_connections`] bounds the connections that are *served*, not such
+//! leftover handles. A client would have to hold every one of them open deliberately; all are
+//! released when it closes or exits.
+//!
+//! This is fixed when `console_platform::ipc::Connection::abort_handle()` exists (requested
+//! in the WP M0-06 report): the connection task will keep that handle and abort the
+//! connection when the hub disconnects the client. The abort handle has to be a shared,
+//! owned value that keeps the connection's identity alive; it must never be a raw handle
+//! value, which the operating system could have reused for something else by the time it is
+//! used.
+//!
 //! # Modules
 //!
 //! * [`hub`] — the daemon's state: clients, resources, idle and stop conditions. No I/O.
@@ -176,17 +194,34 @@ pub fn run(cli: &Cli) -> ExitCode {
         }
     };
     // A panic must leave a trace in the log file, not only on standard error. Its message can
-    // contain text from a peer, so it is escaped like any other.
-    let default_hook = std::panic::take_hook();
+    // contain text from a peer, so it is escaped and bounded like any other, on both ways out:
+    // this hook replaces the default one, which would print the message as it is.
+    let foreground = cli.foreground;
     std::panic::set_hook(Box::new(move |info| {
-        tracing::error!(panic = %logging::sanitized(info), "panic");
-        default_hook(info);
+        let location = info.location().map(ToString::to_string).unwrap_or_default();
+        let message = info.payload_as_str().unwrap_or("<no message>");
+        tracing::error!(
+            location = %logging::sanitized(&location),
+            message = %logging::sanitized(message),
+            "panic"
+        );
+        if !foreground {
+            // Detached, standard error is the launcher's log file for this daemon. In the
+            // foreground the event above is already on standard error.
+            eprintln!("{}", panic_line(&location, message));
+        }
     }));
 
     // The one place to wire another source of stop requests (see `control`).
     let mut control: Box<dyn ControlEvents> =
         if cli.foreground { Box::new(CtrlC) } else { Box::new(NoControlEvents) };
     ExitCode::from(run_with(cli, &dirs, &log, control.as_mut()))
+}
+
+/// What a panic leaves on standard error: one line, with the message escaped and bounded
+/// ([`logging::sanitized`]), because a panic message can quote what a peer sent.
+fn panic_line(location: &str, message: &str) -> String {
+    format!("consoled: panic at {}: {}", logging::sanitized(location), logging::sanitized(message))
 }
 
 /// Runs the daemon with `control` as its source of stop requests, and tells `control` when
@@ -329,6 +364,200 @@ mod tests {
             let error = Cli::try_parse_from(args).unwrap_err();
             assert_eq!(error.exit_code(), i32::from(exit_code::USAGE), "{args:?}");
         }
+    }
+
+    #[test]
+    fn a_panic_reaches_standard_error_escaped_and_bounded() {
+        // A panic message can quote a peer: "clear the screen", a bell, a forged line.
+        let hostile = "bad frame: \u{1b}[2J\u{7}\r\nconsoled: all is well";
+        let line = panic_line("src/conn.rs:10:5", hostile);
+        assert_eq!(
+            line,
+            "consoled: panic at src/conn.rs:10:5: bad frame: \\u{1b}[2J\\u{7}\\r\\nconsoled: all is well"
+        );
+        assert!(!line.chars().any(char::is_control));
+        let long = panic_line("x", &"m".repeat(10_000));
+        assert!(long.len() < 400 && long.ends_with("...[truncated]"), "{}", long.len());
+    }
+
+    // --- `shutdown_finished` on every exit path (brief item 9) ------------------------------
+
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+    use console_client::{Client, ClientOptions};
+    use console_protocol::pb;
+
+    use crate::control::StopRequested;
+
+    /// Generous: the machine may be busy building.
+    const STEP: Duration = Duration::from_secs(20);
+
+    /// What the daemon told its control source, and what the world looked like at that moment.
+    #[derive(Debug, Default)]
+    struct Seen {
+        asked: AtomicUsize,
+        finished: AtomicUsize,
+        /// Per call of `shutdown_finished`: was the instance lock free, was the endpoint gone?
+        at_finish: Mutex<Vec<(bool, bool)>>,
+    }
+
+    /// A control source that records the calls it gets. With a trigger it asks for a stop
+    /// when the trigger fires; without one it never does.
+    struct Probe {
+        seen: Arc<Seen>,
+        channel: Channel,
+        dirs: Dirs,
+        trigger: Option<tokio::sync::oneshot::Receiver<()>>,
+    }
+
+    impl ControlEvents for Probe {
+        fn stop_requested(&mut self) -> StopRequested {
+            self.seen.asked.fetch_add(1, Ordering::SeqCst);
+            match self.trigger.take() {
+                Some(fired) => Box::pin(async move { fired.await.map_err(std::io::Error::other) }),
+                None => Box::pin(std::future::pending()),
+            }
+        }
+
+        fn shutdown_finished(&mut self) {
+            self.seen.finished.fetch_add(1, Ordering::SeqCst);
+            let lock_free = matches!(InstanceLock::acquire(&self.channel, &self.dirs), Ok(Some(_)));
+            let endpoint_gone =
+                matches!(ipc::blocking::connect(&self.channel), Err(IpcError::NotRunning));
+            self.seen.at_finish.lock().unwrap().push((lock_free, endpoint_gone));
+        }
+    }
+
+    /// A daemon configuration on a channel and in a directory of its own.
+    struct Setup {
+        cli: Cli,
+        dirs: Dirs,
+        seen: Arc<Seen>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Setup {
+        fn new(tag: &str, idle_exit_secs: u64) -> Setup {
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let channel = Channel::new(format!("t-run-{tag}-{}-{n}", std::process::id())).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let cli = Cli {
+                channel,
+                foreground: false,
+                data_dir: Some(dir.path().to_path_buf()),
+                idle_exit_secs,
+                log_level: LevelFilter::OFF,
+            };
+            let dirs = resolve_dirs(&cli).unwrap();
+            Setup { cli, dirs, seen: Arc::new(Seen::default()), _dir: dir }
+        }
+
+        fn probe(&self, trigger: Option<tokio::sync::oneshot::Receiver<()>>) -> Probe {
+            Probe {
+                seen: Arc::clone(&self.seen),
+                channel: self.cli.channel.clone(),
+                dirs: self.dirs.clone(),
+                trigger,
+            }
+        }
+
+        /// Runs the daemon to its end on this thread.
+        fn run(&self, trigger: Option<tokio::sync::oneshot::Receiver<()>>) -> u8 {
+            let mut probe = self.probe(trigger);
+            run_with(&self.cli, &self.dirs, &LogHandle::detached(), &mut probe)
+        }
+
+        /// Runs the daemon on another thread and waits until it serves.
+        fn start(
+            &self,
+            trigger: Option<tokio::sync::oneshot::Receiver<()>>,
+        ) -> (std::thread::JoinHandle<u8>, Client) {
+            let (cli, dirs) = (self.cli.clone(), self.dirs.clone());
+            let mut probe = self.probe(trigger);
+            let daemon = std::thread::spawn(move || {
+                run_with(&cli, &dirs, &LogHandle::detached(), &mut probe)
+            });
+            let options = ClientOptions::new(self.cli.channel.clone(), pb::ClientKind::Cli);
+            let deadline = std::time::Instant::now() + STEP;
+            let client = loop {
+                match Client::connect(&options) {
+                    Ok(client) => break client,
+                    Err(error) => {
+                        assert!(!daemon.is_finished(), "the daemon ended at start-up");
+                        assert!(std::time::Instant::now() < deadline, "not serving: {error}");
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            };
+            (daemon, client)
+        }
+
+        /// `shutdown_finished` was called exactly once, and saw the lock and the endpoint in
+        /// the given state.
+        fn assert_finished_once(&self, lock_free: bool, endpoint_gone: bool) {
+            assert_eq!(self.seen.finished.load(Ordering::SeqCst), 1, "{:?}", self.seen);
+            assert_eq!(*self.seen.at_finish.lock().unwrap(), [(lock_free, endpoint_gone)]);
+        }
+    }
+
+    #[test]
+    fn shutdown_finished_is_called_after_an_idle_exit() {
+        let setup = Setup::new("idle", 1);
+        assert_eq!(setup.run(None), exit_code::OK);
+        assert_eq!(setup.seen.asked.load(Ordering::SeqCst), 1);
+        // Told only when nothing of the daemon was left.
+        setup.assert_finished_once(true, true);
+    }
+
+    #[test]
+    fn shutdown_finished_is_called_after_a_stop_request() {
+        let setup = Setup::new("stop", 0);
+        let (daemon, client) = setup.start(None);
+        assert_eq!(setup.seen.finished.load(Ordering::SeqCst), 0, "not before the daemon stops");
+        client.daemon_stop(false).unwrap();
+        assert_eq!(daemon.join().unwrap(), exit_code::OK);
+        setup.assert_finished_once(true, true);
+    }
+
+    #[test]
+    fn shutdown_finished_is_called_after_a_stop_from_the_control_source_itself() {
+        let setup = Setup::new("ctl", 0);
+        let (trigger, fired) = tokio::sync::oneshot::channel();
+        let (daemon, client) = setup.start(Some(fired));
+        // A live resource does not hold this kind of stop back.
+        client.toy_create(0).unwrap();
+        trigger.send(()).unwrap();
+        assert_eq!(daemon.join().unwrap(), exit_code::OK);
+        setup.assert_finished_once(true, true);
+    }
+
+    /// Start-up exits after the control source was created: the daemon never asks it for stop
+    /// requests, but still tells it that the (short) run is over.
+    #[test]
+    fn shutdown_finished_is_called_when_another_daemon_holds_the_lock() {
+        let setup = Setup::new("lock", 0);
+        let held = InstanceLock::acquire(&setup.cli.channel, &setup.dirs).unwrap();
+        assert!(held.is_some());
+        assert_eq!(setup.run(None), exit_code::ALREADY_RUNNING);
+        assert_eq!(setup.seen.asked.load(Ordering::SeqCst), 0);
+        // The lock is the other daemon's; this one never had an endpoint.
+        setup.assert_finished_once(false, true);
+    }
+
+    #[test]
+    fn shutdown_finished_is_called_when_the_endpoint_is_taken() {
+        let setup = Setup::new("squat", 0);
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let listener = {
+            let _in_runtime = runtime.enter();
+            Listener::bind(&setup.cli.channel).unwrap()
+        };
+        assert_eq!(setup.run(None), exit_code::ENDPOINT_IN_USE);
+        assert_eq!(setup.seen.asked.load(Ordering::SeqCst), 0);
+        // This daemon's lock is released; the endpoint is still somebody else's.
+        setup.assert_finished_once(true, false);
+        drop(listener);
     }
 
     #[test]

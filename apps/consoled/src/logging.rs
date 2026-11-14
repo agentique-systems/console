@@ -11,10 +11,14 @@
 //! particular a second daemon that is about to exit because the channel is taken, only ever
 //! *appends*: it must not disturb the serving daemon's log (spec §6.7).
 //!
-//! **Somebody else moved the file.** Before every write the writer checks that the file it
-//! holds is still the one at the log's path. If it is not (renamed, replaced, or removed by
-//! another process or by the user), it opens the path again instead of writing into a file
-//! that nobody will look at.
+//! **Somebody else moved the file.** The writer checks that the file it holds is still the one
+//! at the log's path, and opens the path again if it is not (renamed, replaced, or removed by
+//! another process or by the user), instead of writing into a file that nobody will look at.
+//! The check costs a few metadata calls, so it is made at most once per 64 lines or once a
+//! second ([`CheckCadence`]), and always immediately before a decision to rotate. A moved file
+//! therefore receives at most 63 more lines, or one second's worth, before the writer follows
+//! the path; a full file is noticed at the next line, because the writer counts what it
+//! writes.
 //!
 //! **Text from peers.** Anything a client sent that ends up in a log line goes through
 //! [`sanitized`], which escapes control characters and bounds the length. A client must not
@@ -27,6 +31,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::layer::SubscriberExt;
@@ -59,13 +64,21 @@ pub fn sanitized<T: fmt::Display>(value: T) -> Sanitized<T> {
     Sanitized(value)
 }
 
-/// Whether `c` could change how a terminal or a log viewer shows the text around it.
+/// Whether `c` could change how a terminal or a log viewer shows the text around it:
+///
+/// * every control character (`Cc`: C0, DEL, C1, which includes NEL U+0085);
+/// * the line and paragraph separators U+2028 and U+2029;
+/// * every Unicode bidirectional formatting character (`Bidi_Control`): U+061C (Arabic
+///   letter mark), U+200E, U+200F (left-to-right and right-to-left marks), U+202A–U+202E
+///   (embeddings, overrides, and their pop), U+2066–U+2069 (isolates and their pop);
+/// * U+FEFF (byte order mark, invisible);
+/// * the backslash, so that an escape in the output can only have been written here.
 fn needs_escape(c: char) -> bool {
     c.is_control()
         || c == '\\'
         || matches!(
             c,
-            '\u{2028}' | '\u{2029}' | '\u{200e}' | '\u{200f}' | '\u{feff}'
+            '\u{2028}' | '\u{2029}' | '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{feff}'
                 | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
         )
 }
@@ -113,6 +126,32 @@ impl<T: fmt::Display> fmt::Display for Sanitized<T> {
 
 // --- the log file ------------------------------------------------------------------------
 
+/// How often a [`RotatingFile`] looks at the file system to see whether the file it holds is
+/// still the one at the log's path. A look costs two or three metadata calls, so it is not
+/// made for every line. *(tunable)*
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckCadence {
+    /// A look is made when this many lines were written since the last one.
+    pub every_lines: u32,
+    /// A look is made when this much time has passed since the last one.
+    pub interval: Duration,
+}
+
+impl CheckCadence {
+    /// A look before every single line.
+    #[must_use]
+    pub const fn every_line() -> Self {
+        Self { every_lines: 1, interval: Duration::ZERO }
+    }
+}
+
+impl Default for CheckCadence {
+    /// Every 64 lines or once a second, whichever comes first.
+    fn default() -> Self {
+        Self { every_lines: 64, interval: Duration::from_secs(1) }
+    }
+}
+
 /// An append-only log file that follows its path and, once allowed, rotates at `max_bytes`.
 #[derive(Debug)]
 pub struct RotatingFile {
@@ -121,6 +160,13 @@ pub struct RotatingFile {
     file: File,
     /// Set once this process holds the instance lock.
     may_rotate: Arc<AtomicBool>,
+    cadence: CheckCadence,
+    /// The file's length as far as this writer knows: what it found at its last look plus
+    /// what it has written since. Appends by other processes are missing until the next look.
+    known_len: u64,
+    lines_since_look: u32,
+    looked_at: Instant,
+    looks: u64,
 }
 
 fn open_append(path: &Path) -> io::Result<File> {
@@ -131,8 +177,35 @@ impl RotatingFile {
     /// Opens `path` for appending, creating it when missing. Its directory must exist. The
     /// file is never renamed or truncated until `may_rotate` is set.
     pub fn open(path: PathBuf, max_bytes: u64, may_rotate: Arc<AtomicBool>) -> io::Result<Self> {
+        Self::open_with(path, max_bytes, may_rotate, CheckCadence::default())
+    }
+
+    /// [`RotatingFile::open`] with another cadence for the looks at the file system.
+    pub fn open_with(
+        path: PathBuf,
+        max_bytes: u64,
+        may_rotate: Arc<AtomicBool>,
+        cadence: CheckCadence,
+    ) -> io::Result<Self> {
         let file = open_append(&path)?;
-        Ok(Self { path, max_bytes, file, may_rotate })
+        let known_len = file.metadata()?.len();
+        Ok(Self {
+            path,
+            max_bytes,
+            file,
+            may_rotate,
+            cadence,
+            known_len,
+            lines_since_look: 0,
+            looked_at: Instant::now(),
+            looks: 0,
+        })
+    }
+
+    /// How many times this writer has looked at the file system since it was opened.
+    #[must_use]
+    pub fn looks(&self) -> u64 {
+        self.looks
     }
 
     /// Where the previous log file is kept.
@@ -142,11 +215,31 @@ impl RotatingFile {
         PathBuf::from(name)
     }
 
+    /// Called before every line. Decides whether a look at the file system is due: by the
+    /// cadence, or at once when this process may rotate and, by its own count, the file is
+    /// full. A rotation is only ever decided inside [`RotatingFile::look`], right after the
+    /// check that the file is still the one at the path.
+    fn prepare(&mut self) {
+        self.lines_since_look = self.lines_since_look.saturating_add(1);
+        let may_rotate = self.may_rotate.load(Ordering::Relaxed);
+        let seems_full = may_rotate && self.known_len >= self.max_bytes;
+        let due = seems_full
+            || self.lines_since_look >= self.cadence.every_lines
+            || self.looked_at.elapsed() >= self.cadence.interval;
+        if due {
+            self.look(may_rotate);
+        }
+    }
+
     /// Makes sure the file that is written next is the one at the log's path, and that it is
     /// below the size limit if this process may rotate it. Never fails: when the path cannot
     /// be opened or the file cannot be renamed, the file that is already open keeps being
     /// used, because losing log lines is worse than a log in the wrong place.
-    fn prepare(&mut self) {
+    fn look(&mut self, may_rotate: bool) {
+        self.looks += 1;
+        self.lines_since_look = 0;
+        self.looked_at = Instant::now();
+
         let held = self.file.metadata().map(|meta| meta.len()).ok();
         let at_path = std::fs::metadata(&self.path).map(|meta| meta.len()).ok();
         // The same file has the same length through the handle and through the path. A
@@ -156,15 +249,15 @@ impl RotatingFile {
         {
             self.file = file;
         }
-        if !self.may_rotate.load(Ordering::Relaxed) {
-            return;
-        }
-        let len = self.file.metadata().map(|meta| meta.len()).unwrap_or(0);
-        if len >= self.max_bytes
+        // The real length, which includes what other processes appended.
+        self.known_len = self.file.metadata().map(|meta| meta.len()).unwrap_or(self.known_len);
+        if may_rotate
+            && self.known_len >= self.max_bytes
             && std::fs::rename(&self.path, self.rotated_path()).is_ok()
             && let Ok(file) = open_append(&self.path)
         {
             self.file = file;
+            self.known_len = 0;
         }
     }
 }
@@ -172,7 +265,9 @@ impl RotatingFile {
 impl Write for RotatingFile {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.prepare();
-        self.file.write(buf)
+        let n = self.file.write(buf)?;
+        self.known_len = self.known_len.saturating_add(n as u64);
+        Ok(n)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -191,6 +286,13 @@ impl LogHandle {
     /// from then on this process is the only daemon of the channel, and the file is its own.
     pub fn allow_rotation(&self) {
         self.may_rotate.store(true, Ordering::Relaxed);
+    }
+
+    /// A handle that belongs to no log file, for tests that run the daemon in-process
+    /// without installing the process-wide subscriber.
+    #[cfg(test)]
+    pub(crate) fn detached() -> LogHandle {
+        LogHandle { may_rotate: Arc::new(AtomicBool::new(false)) }
     }
 }
 
@@ -245,6 +347,28 @@ mod tests {
             let c = char::from_u32(code).unwrap();
             let shown = sanitized(c).to_string();
             assert!(shown.starts_with('\\') && !shown.contains(c), "U+{code:04X}: {shown:?}");
+        }
+    }
+
+    /// The characters that reorder or break text without being control characters: every
+    /// Unicode bidirectional formatting character (`Bidi_Control`) and the two separators.
+    #[test]
+    fn bidirectional_formatting_and_separator_characters_are_escaped() {
+        let bidi_controls =
+            [0x061C, 0x200E, 0x200F].into_iter().chain(0x202A..=0x202E).chain(0x2066..=0x2069);
+        let separators = [0x2028, 0x2029];
+        let mut checked = 0;
+        for code in bidi_controls.chain(separators) {
+            let c = char::from_u32(code).unwrap();
+            let shown = sanitized(format!("a{c}b")).to_string();
+            assert_eq!(shown, format!("a\\u{{{code:x}}}b"), "U+{code:04X}");
+            checked += 1;
+        }
+        assert_eq!(checked, 14, "12 Bidi_Control characters and 2 separators");
+        // Their neighbours are ordinary characters and stay as they are.
+        for code in [0x061B, 0x061D, 0x200D, 0x2010, 0x2027, 0x202F, 0x206A] {
+            let c = char::from_u32(code).unwrap();
+            assert_eq!(sanitized(c).to_string(), c.to_string(), "U+{code:04X}");
         }
     }
 
@@ -326,7 +450,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(LOG_FILE_NAME);
         let moved = dir.path().join("moved-away.log");
-        let mut log = RotatingFile::open(path.clone(), MAX_LOG_BYTES, flag(true)).unwrap();
+        let every_line = CheckCadence::every_line();
+        let mut log =
+            RotatingFile::open_with(path.clone(), MAX_LOG_BYTES, flag(true), every_line).unwrap();
         log.write_all(b"before\n").unwrap();
 
         // Renamed, nothing in its place.
@@ -341,6 +467,81 @@ mod tests {
         log.write_all(b"after the replacement\n").unwrap();
         assert_eq!(read(&moved), "after the rename\n");
         assert_eq!(read(&path), "started by somebody else\nafter the replacement\n");
+    }
+
+    /// The look at the file system is rationed: not one per line. With the default cadence a
+    /// moved file is still followed, at the latest when 64 lines have been written since the
+    /// last look, and no line is lost on the way.
+    #[test]
+    fn looks_are_rationed_and_a_moved_file_is_followed_within_the_line_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LOG_FILE_NAME);
+        let moved = dir.path().join("moved-away.log");
+        // The time-based look is switched off, so the count below is exact.
+        let cadence = CheckCadence { interval: Duration::MAX, ..CheckCadence::default() };
+        assert_eq!(cadence.every_lines, 64);
+        let mut log =
+            RotatingFile::open_with(path.clone(), MAX_LOG_BYTES, flag(true), cadence).unwrap();
+
+        // One write per line, as the log's formatter does it.
+        for i in 0..1000 {
+            log.write_all(format!("line {i}\n").as_bytes()).unwrap();
+        }
+        assert_eq!(log.looks(), 1000 / 64, "one look per 64 lines, not one per line");
+
+        std::fs::rename(&path, &moved).unwrap();
+        for i in 1000..1100 {
+            log.write_all(format!("line {i}\n").as_bytes()).unwrap();
+        }
+        let stayed = read(&moved);
+        let followed = read(&path);
+        let after_move = stayed.lines().count() - 1000;
+        assert!(after_move < 64, "{after_move} lines went into the file that was moved away");
+        assert_eq!(after_move + followed.lines().count(), 100, "no line was lost");
+        assert!(followed.ends_with("line 1099\n"));
+        // Every line arrived exactly once, in order.
+        let all: Vec<String> = stayed.lines().chain(followed.lines()).map(str::to_owned).collect();
+        assert_eq!(all, (0..1100).map(|i| format!("line {i}")).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_moved_file_is_also_followed_when_the_interval_has_passed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LOG_FILE_NAME);
+        let moved = dir.path().join("moved-away.log");
+        let cadence = CheckCadence { every_lines: u32::MAX, interval: Duration::from_millis(50) };
+        let mut log =
+            RotatingFile::open_with(path.clone(), MAX_LOG_BYTES, flag(false), cadence).unwrap();
+        log.write_all(b"before\n").unwrap();
+        std::fs::rename(&path, &moved).unwrap();
+        std::thread::sleep(Duration::from_millis(120));
+        log.write_all(b"after the pause\n").unwrap();
+        assert_eq!(read(&path), "after the pause\n");
+        assert!(!read(&moved).contains("after the pause"));
+    }
+
+    /// A rotation is decided only right after a look, and a look is forced as soon as the
+    /// writer's own count says the file is full, whatever the cadence.
+    #[test]
+    fn a_full_file_is_rotated_at_the_next_line_whatever_the_cadence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LOG_FILE_NAME);
+        let never = CheckCadence { every_lines: u32::MAX, interval: Duration::MAX };
+        let mut log = RotatingFile::open_with(path.clone(), 64, flag(true), never).unwrap();
+        log.write_all(&[b'x'; 80]).unwrap();
+        assert_eq!(log.looks(), 0);
+        log.write_all(b"next\n").unwrap();
+        assert_eq!(log.looks(), 1);
+        assert_eq!(read(&path), "next\n");
+        assert_eq!(read(&log.rotated_path()).len(), 80);
+
+        // The same writer without the lock never looks for that reason, and never rotates.
+        let path = dir.path().join("other.log");
+        let mut log = RotatingFile::open_with(path.clone(), 64, flag(false), never).unwrap();
+        log.write_all(&[b'x'; 80]).unwrap();
+        log.write_all(b"next\n").unwrap();
+        assert_eq!(log.looks(), 0);
+        assert!(!log.rotated_path().exists());
     }
 
     #[test]

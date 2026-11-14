@@ -80,7 +80,8 @@ pub async fn serve(
                 if let Err(error) = ended
                     && error.is_panic()
                 {
-                    tracing::error!(%error, "a connection task panicked");
+                    // The panic message can quote what the peer sent.
+                    tracing::error!(error = %sanitized(&error), "a connection task panicked");
                 }
             }
             // The deadline changed: go around and sleep on the new one.
@@ -98,7 +99,10 @@ pub async fn serve(
                         tracing::info!("console control event: stopping");
                         lock(&hub).request_stop(StopReason::ControlEvent);
                     }
-                    Err(error) => tracing::warn!(%error, "console control events are unavailable"),
+                    Err(error) => tracing::warn!(
+                        error = %sanitized(&error),
+                        "console control events are unavailable"
+                    ),
                 }
             }
         }

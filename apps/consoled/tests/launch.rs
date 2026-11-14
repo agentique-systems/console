@@ -232,13 +232,22 @@ fn autostart_starts_one_detached_daemon() {
         SpawnMethod::InsideJob,
         "the daemon must be detached from the launcher's job (spec §6.7)"
     );
-    // With one client, the process it started is the one that serves, unless the start was
-    // so slow that the client started a second process (then the log names one that gave up).
-    let gave_up =
-        pids_that_logged(&read_log(dir.path(), &channel), consoled::log_message::ALREADY_RUNNING);
-    if gave_up.is_empty() {
-        assert_eq!(client.daemon().pid, spawned.pid);
-    }
+    // The whole truth about the process this client started, whatever the timing was: it
+    // either is the daemon that serves, or it is a daemon that found the channel taken and
+    // said so. (A client starts a second process when the first has not appeared after a few
+    // seconds, and `spawned()` reports the last one; then one of the two gave up.)
+    let serving = client.daemon().pid;
+    let gave_up = || {
+        pids_that_logged(&read_log(dir.path(), &channel), consoled::log_message::ALREADY_RUNNING)
+    };
+    assert!(
+        spawned.pid == serving || wait_until(STEP, || gave_up().contains(&spawned.pid)),
+        "the process this client started (pid {}) neither serves (pid {serving}) nor reported \
+         that it gave up:\n{}",
+        spawned.pid,
+        read_log(dir.path(), &channel)
+    );
+    assert!(!gave_up().contains(&serving), "the serving daemon reported giving up");
     assert_eq!(client.daemon().channel, channel);
     assert_eq!(client.ping(7).unwrap(), 7);
     assert!(!lock_is_free(&channel, dir.path()), "the daemon holds the instance lock");
@@ -246,19 +255,25 @@ fn autostart_starts_one_detached_daemon() {
     // A second client finds it and starts nothing.
     let second = Client::connect(&options).expect("connect to the running daemon");
     assert_eq!(second.spawned(), None);
-    assert_eq!(second.daemon().pid, spawned.pid);
+    assert_eq!(second.daemon().pid, serving);
 
     // It outlives its launcher's connections (spec §4.5, §6.1).
     drop(client);
     drop(second);
     std::thread::sleep(Duration::from_millis(500));
     let later = Client::connect(&common::options(&channel)).expect("the daemon is still there");
-    assert_eq!(later.daemon().pid, spawned.pid);
+    assert_eq!(later.daemon().pid, serving);
     drop(later);
 
     assert!(daemon.stop(), "the daemon did not stop and release its lock");
+    // Exactly one process ever served the channel, and it stopped once.
     let log = read_log(dir.path(), &channel);
     assert_eq!(count_lines(&log, consoled::log_message::LISTENING), 1, "{log}");
+    assert_eq!(
+        pids_that_logged(&log, consoled::log_message::LISTENING),
+        BTreeSet::from([serving]),
+        "{log}"
+    );
     assert_eq!(count_lines(&log, consoled::log_message::STOPPED), 1, "{log}");
 }
 
