@@ -1,0 +1,707 @@
+//! Rule 7: the dependency direction of spec §12, checked on the resolved crate graph from
+//! `cargo metadata` ("enforced in CI … a crate-graph check").
+
+use std::collections::{BTreeMap, VecDeque};
+use std::path::Path;
+
+use anyhow::Context;
+use serde_json::Value;
+
+use super::{Rule, Violation};
+
+/// What a rule forbids its subjects to depend on, directly or transitively.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Forbid {
+    /// A crate with exactly this name.
+    Crate(&'static str),
+    /// Every crate whose name starts with this prefix.
+    Prefix(&'static str),
+    /// Every workspace member except the named ones.
+    WorkspaceExcept(&'static [&'static str]),
+}
+
+/// Whether a rule also looks at the subject's own dev-dependencies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DevDeps {
+    /// The subject's dev-dependencies count: its tests must respect the rule too. A crate
+    /// whose tests pull in GPUI or an I/O runtime is no longer cheap or headless to test.
+    Count,
+    /// Only what is linked into the crate counts. Tests may use the forbidden crates.
+    Ignore,
+}
+
+/// One row of the dependency-direction table.
+pub(crate) struct DepRule {
+    /// Package names the rule applies to. Packages that do not exist yet are skipped.
+    pub subjects: &'static [&'static str],
+    /// What the subjects must not reach.
+    pub forbidden: &'static [Forbid],
+    /// Whether the subject's dev-dependencies are followed.
+    pub dev_deps: DevDeps,
+    /// The reason, quoted in the violation.
+    pub why: &'static str,
+}
+
+/// Every GPUI crate of the pinned Zed revision starts with this (`gpui`, `gpui_platform`,
+/// `gpui_windows`, …; ADR-016).
+const GPUI: Forbid = Forbid::Prefix("gpui");
+
+/// The dependency direction of spec §12 as a table. Crate names compare with `-` and `_`
+/// treated as equal. Optional dependencies count: the graph is resolved with `--all-features`.
+///
+/// Dev-dependencies: only the subject's own can matter (cargo never builds the
+/// dev-dependencies of a dependency). The "no GPUI" and "no I/O runtime" rules count them;
+/// the GUI rule ignores them, because the GUI may be tested against real daemon-side crates
+/// without linking them. No crate needs an exception today; if one does, give it its own row
+/// with [`DevDeps::Ignore`] and say why in `why`.
+pub(crate) const RULES: &[DepRule] = &[
+    DepRule {
+        subjects: &["console-domain", "console-protocol"],
+        forbidden: &[GPUI, Forbid::Crate("tokio"), Forbid::WorkspaceExcept(&["console-domain"])],
+        dev_deps: DevDeps::Count,
+        why: "domain and protocol crates have no GPUI, no I/O runtime, and no workspace crate above them",
+    },
+    DepRule {
+        subjects: &[
+            "console-platform",
+            "console-pty",
+            "console-wsl",
+            "console-terminal",
+            "console-blocks",
+            "console-store",
+            "console-mux",
+            "console-shell",
+            "console-integrations",
+            "console-client",
+            "consoled",
+            "console-wsl-host",
+        ],
+        forbidden: &[GPUI],
+        dev_deps: DevDeps::Count,
+        why: "daemon-side crates never depend on GPUI",
+    },
+    DepRule {
+        // Pure crates: models and encoders that are tested without a window, a daemon, or a
+        // runtime. `console-ui` may depend on `console-input` and `console-render`.
+        subjects: &["console-blocks", "console-input", "console-render"],
+        forbidden: &[GPUI, Forbid::Crate("tokio")],
+        dev_deps: DevDeps::Count,
+        why: "pure crates have no GPUI and no I/O runtime",
+    },
+    DepRule {
+        subjects: &["console-ui", "console-render", "console"],
+        forbidden: &[
+            Forbid::Crate("console-pty"),
+            Forbid::Crate("console-terminal"),
+            Forbid::Crate("console-store"),
+            Forbid::Crate("alacritty_terminal"),
+            Forbid::Crate("vte"),
+            Forbid::Prefix("ghostty-vt"),
+            Forbid::Prefix("libghostty-vt"),
+        ],
+        dev_deps: DevDeps::Ignore,
+        why: "GUI crates never touch PTYs, the store, or VT-library internals",
+    },
+];
+
+/// One package of the resolved graph.
+#[derive(Debug, Default)]
+struct Node {
+    name: String,
+    workspace_member: bool,
+    /// Repository-relative path of the manifest (workspace members only).
+    manifest: String,
+    /// Dependencies on every platform and with every feature enabled.
+    deps: Vec<Edge>,
+}
+
+/// One dependency edge.
+#[derive(Debug)]
+struct Edge {
+    /// Package id of the dependency.
+    to: String,
+    /// True when the edge exists only as a dev-dependency (not normal, not build).
+    dev_only: bool,
+}
+
+/// The resolved package graph, keyed by cargo package id.
+#[derive(Debug, Default)]
+pub(crate) struct Graph {
+    nodes: BTreeMap<String, Node>,
+}
+
+impl Graph {
+    /// Builds the graph from `cargo metadata --format-version 1` output. Manifest paths are
+    /// made relative to the `workspace_root` that the metadata reports.
+    pub(crate) fn from_metadata(metadata: &Value) -> anyhow::Result<Self> {
+        let mut graph = Graph::default();
+        let root =
+            metadata["workspace_root"].as_str().context("cargo metadata: no `workspace_root`")?;
+        let root = Path::new(root);
+        let packages =
+            metadata["packages"].as_array().context("cargo metadata: no `packages` array")?;
+        for package in packages {
+            let id = package["id"].as_str().context("cargo metadata: package without `id`")?;
+            let name =
+                package["name"].as_str().context("cargo metadata: package without `name`")?;
+            let manifest = package["manifest_path"].as_str().unwrap_or_default();
+            let manifest = Path::new(manifest).strip_prefix(root).map_or_else(
+                |_| manifest.to_string(),
+                |relative| relative.to_string_lossy().replace('\\', "/"),
+            );
+            let node = Node { name: name.to_string(), manifest, ..Node::default() };
+            graph.nodes.insert(id.to_string(), node);
+        }
+        let members = metadata["workspace_members"]
+            .as_array()
+            .context("cargo metadata: no `workspace_members` array")?;
+        for id in members.iter().filter_map(Value::as_str) {
+            if let Some(node) = graph.nodes.get_mut(id) {
+                node.workspace_member = true;
+            }
+        }
+        let resolved = metadata["resolve"]["nodes"]
+            .as_array()
+            .context("cargo metadata: no `resolve.nodes` array")?;
+        for entry in resolved {
+            let id = entry["id"].as_str().context("cargo metadata: resolve node without `id`")?;
+            let deps =
+                entry["deps"].as_array().context("cargo metadata: resolve node without `deps`")?;
+            let edges: Vec<Edge> = deps
+                .iter()
+                .filter_map(|dep| {
+                    let to = dep["pkg"].as_str()?.to_string();
+                    Some(Edge { to, dev_only: is_dev_only(dep) })
+                })
+                .collect();
+            if let Some(node) = graph.nodes.get_mut(id) {
+                node.deps = edges;
+            }
+        }
+        Ok(graph)
+    }
+
+    /// Test helper: builds a graph from `(name, [dependency names])` rows. A package is a
+    /// workspace member when it is listed in `members`. A dependency written as `dev:name`
+    /// is a dev-dependency.
+    #[cfg(test)]
+    fn from_edges(members: &[&str], edges: &[(&str, &[&str])]) -> Self {
+        let mut graph = Graph::default();
+        for (name, deps) in edges {
+            let deps: Vec<(&str, bool)> = deps
+                .iter()
+                .map(|dep| dep.strip_prefix("dev:").map_or((*dep, false), |d| (d, true)))
+                .collect();
+            for package in std::iter::once(*name).chain(deps.iter().map(|(dep, _)| *dep)) {
+                graph.nodes.entry(package.to_string()).or_insert_with(|| Node {
+                    name: package.to_string(),
+                    workspace_member: members.contains(&package),
+                    manifest: format!("crates/{package}/Cargo.toml"),
+                    deps: Vec::new(),
+                });
+            }
+            if let Some(node) = graph.nodes.get_mut(*name) {
+                node.deps.extend(
+                    deps.iter().map(|&(dep, dev_only)| Edge { to: dep.to_string(), dev_only }),
+                );
+            }
+        }
+        graph
+    }
+
+    /// Shortest dependency path (package ids, subject first) from `start` to each reachable
+    /// package, found breadth-first. Dev-dependency edges are followed only out of `start`
+    /// itself, and only when `dev_deps` is [`DevDeps::Count`]: cargo never builds the
+    /// dev-dependencies of a dependency.
+    fn paths_from(&self, start: &str, dev_deps: DevDeps) -> BTreeMap<&str, Vec<&str>> {
+        let mut parent: BTreeMap<&str, &str> = BTreeMap::new();
+        let mut queue = VecDeque::new();
+        if let Some((id, _)) = self.nodes.get_key_value(start) {
+            queue.push_back(id.as_str());
+        }
+        while let Some(id) = queue.pop_front() {
+            let Some(node) = self.nodes.get(id) else { continue };
+            let follow_dev = id == start && dev_deps == DevDeps::Count;
+            for edge in node.deps.iter().filter(|edge| follow_dev || !edge.dev_only) {
+                let dep = edge.to.as_str();
+                if dep != start && !parent.contains_key(dep) && self.nodes.contains_key(dep) {
+                    parent.insert(dep, id);
+                    queue.push_back(dep);
+                }
+            }
+        }
+        parent
+            .keys()
+            .map(|&target| {
+                let mut path = vec![target];
+                let mut at = target;
+                while let Some(&up) = parent.get(at) {
+                    path.push(up);
+                    at = up;
+                }
+                path.reverse();
+                (target, path)
+            })
+            .collect()
+    }
+}
+
+/// True when a `resolve.nodes[].deps[]` entry is only a dev-dependency.
+fn is_dev_only(dep: &Value) -> bool {
+    dep["dep_kinds"].as_array().is_some_and(|kinds| {
+        !kinds.is_empty() && kinds.iter().all(|kind| kind["kind"].as_str() == Some("dev"))
+    })
+}
+
+/// Crate names compare with `-` and `_` treated as equal, as cargo does.
+fn normalized(name: &str) -> String {
+    name.replace('-', "_")
+}
+
+impl Forbid {
+    fn matches(self, node: &Node) -> bool {
+        let name = normalized(&node.name);
+        match self {
+            Forbid::Crate(exact) => name == normalized(exact),
+            Forbid::Prefix(prefix) => name.starts_with(&normalized(prefix)),
+            Forbid::WorkspaceExcept(allowed) => {
+                node.workspace_member && !allowed.iter().any(|a| normalized(a) == name)
+            }
+        }
+    }
+}
+
+/// Applies `rules` to the graph. `manifest_text` returns the text of a manifest by its
+/// repository-relative path; it is used only to point the violation at the right line.
+pub(crate) fn check(
+    graph: &Graph,
+    rules: &[DepRule],
+    manifest_text: &dyn Fn(&str) -> Option<String>,
+) -> Vec<Violation> {
+    let mut found = Vec::new();
+    for rule in rules {
+        for subject in rule.subjects {
+            let Some((subject_id, subject_node)) = graph.nodes.iter().find(|(_, node)| {
+                node.workspace_member && normalized(&node.name) == normalized(subject)
+            }) else {
+                continue; // The crate does not exist yet.
+            };
+            for path in graph.paths_from(subject_id, rule.dev_deps).values() {
+                let names: Vec<&str> = path
+                    .iter()
+                    .filter_map(|id| graph.nodes.get(*id))
+                    .map(|node| node.name.as_str())
+                    .collect();
+                let Some(target) = path.last().and_then(|id| graph.nodes.get(*id)) else {
+                    continue;
+                };
+                if !rule.forbidden.iter().any(|forbid| forbid.matches(target)) {
+                    continue;
+                }
+                let line = names
+                    .get(1)
+                    .and_then(|first_hop| {
+                        manifest_text(&subject_node.manifest)
+                            .and_then(|text| dependency_line(&text, first_hop))
+                    })
+                    .unwrap_or(1);
+                // Say so when the path starts with a dev-dependency: the fix is in
+                // `[dev-dependencies]`, not in `[dependencies]`.
+                let via_dev = path.get(1).is_some_and(|first_hop| {
+                    subject_node.deps.iter().any(|edge| edge.dev_only && edge.to == *first_hop)
+                });
+                let detail = format!(
+                    "{} must not depend on {} ({}{}): {}",
+                    subject_node.name,
+                    target.name,
+                    names.join(" -> "),
+                    if via_dev { ", a dev-dependency" } else { "" },
+                    rule.why
+                );
+                found.push(Violation::error(
+                    Rule::DepDirection,
+                    &subject_node.manifest,
+                    line,
+                    detail,
+                ));
+            }
+        }
+    }
+    found
+}
+
+/// The 1-based line of a manifest on which the dependency `name` is declared, if it can be
+/// found (`name = …`, `name.workspace = true`, or `[dependencies.name]`).
+fn dependency_line(manifest: &str, name: &str) -> Option<usize> {
+    let wanted = normalized(name);
+    manifest
+        .lines()
+        .position(|line| {
+            let line = line.trim();
+            // `[dependencies.name]` declares `name`; any other line is `name = …` or `name.key = …`.
+            let key = if line.starts_with('[') {
+                line.trim_end_matches(']').rsplit('.').next().unwrap_or_default()
+            } else {
+                line
+            };
+            let key: String = key
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                .collect();
+            !key.is_empty() && normalized(&key) == wanted
+        })
+        .map(|index| index + 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(graph: &Graph) -> Vec<String> {
+        check(graph, RULES, &|_| None).iter().map(ToString::to_string).collect()
+    }
+
+    const MEMBERS: &[&str] = &[
+        "console-domain",
+        "console-protocol",
+        "console-platform",
+        "console-pty",
+        "console-terminal",
+        "console-store",
+        "console-client",
+        "console-ui",
+        "console",
+        "consoled",
+        "console-blocks",
+        "console-input",
+        "console-render",
+    ];
+
+    /// The intended shape of the workspace (spec §12).
+    fn healthy() -> Vec<(&'static str, &'static [&'static str])> {
+        vec![
+            ("console-domain", &["uuid", "thiserror"]),
+            ("console-protocol", &["console-domain", "prost", "bytes"]),
+            ("console-platform", &["console-protocol", "tokio", "windows"]),
+            ("console-pty", &["console-domain", "windows", "rustix"]),
+            ("console-terminal", &["console-domain", "alacritty_terminal"]),
+            ("alacritty_terminal", &["vte"]),
+            ("console-store", &["console-domain", "rusqlite"]),
+            ("console-client", &["console-domain", "console-protocol", "console-platform"]),
+            (
+                "consoled",
+                &[
+                    "console-platform",
+                    "console-pty",
+                    "console-terminal",
+                    "console-store",
+                    "console-blocks",
+                    "tokio",
+                ],
+            ),
+            (
+                "console-ui",
+                &[
+                    "console-protocol",
+                    "console-client",
+                    "console-input",
+                    "console-render",
+                    "gpui",
+                    "gpui_platform",
+                ],
+            ),
+            ("gpui", &["gpui_macros", "smol"]),
+            ("console", &["console-ui", "console-client", "gpui"]),
+            ("console-blocks", &["console-domain", "thiserror"]),
+            ("console-input", &["thiserror"]),
+            ("console-render", &["console-domain", "thiserror"]),
+        ]
+    }
+
+    #[test]
+    fn the_intended_workspace_shape_passes() {
+        assert_eq!(run(&Graph::from_edges(MEMBERS, &healthy())), Vec::<String>::new());
+    }
+
+    #[test]
+    fn domain_must_not_depend_on_tokio_even_transitively() {
+        let mut edges = healthy();
+        edges[0] = ("console-domain", &["uuid", "some-helper"]);
+        edges.push(("some-helper", &["tokio"]));
+        let found = run(&Graph::from_edges(MEMBERS, &edges));
+        // The pure crates above console-domain are affected as well.
+        for subject in ["console-blocks", "console-render"] {
+            let expected =
+                format!("{subject} must not depend on tokio ({subject} -> console-domain");
+            assert!(
+                found.iter().any(|v| v.contains(&expected)),
+                "missing {expected:?} in {found:#?}"
+            );
+        }
+        // console-protocol depends on console-domain, so it reaches tokio as well.
+        let contract: Vec<&String> =
+            found.iter().filter(|v| v.contains("domain and protocol crates")).collect();
+        assert_eq!(
+            contract,
+            [
+                "crates/console-domain/Cargo.toml:1: dep-direction: console-domain must not depend on tokio \
+                 (console-domain -> some-helper -> tokio): domain and protocol crates have no GPUI, no I/O \
+                 runtime, and no workspace crate above them",
+                "crates/console-protocol/Cargo.toml:1: dep-direction: console-protocol must not depend on tokio \
+                 (console-protocol -> console-domain -> some-helper -> tokio): domain and protocol crates have \
+                 no GPUI, no I/O runtime, and no workspace crate above them",
+            ]
+        );
+    }
+
+    #[test]
+    fn protocol_must_not_depend_on_other_workspace_crates() {
+        let mut edges = healthy();
+        edges[1] = ("console-protocol", &["console-domain", "console-platform"]);
+        let found = run(&Graph::from_edges(MEMBERS, &edges));
+        // console-platform itself, and tokio through it.
+        assert_eq!(found.len(), 2, "{found:#?}");
+        assert!(found[0].contains("console-protocol must not depend on console-platform"));
+        assert!(found[1].contains("(console-protocol -> console-platform -> tokio)"));
+    }
+
+    #[test]
+    fn domain_must_not_depend_on_protocol() {
+        let mut edges = healthy();
+        edges[0] = ("console-domain", &["uuid", "console-protocol"]);
+        let found = run(&Graph::from_edges(MEMBERS, &edges));
+        assert!(
+            found.iter().any(|v| v.contains("console-domain must not depend on console-protocol")),
+            "{found:#?}"
+        );
+    }
+
+    #[test]
+    fn domain_and_protocol_must_not_depend_on_gpui() {
+        let mut edges = healthy();
+        edges[1] = ("console-protocol", &["console-domain", "gpui"]);
+        // Crates above console-protocol are affected too; look at the protocol crate only.
+        let found: Vec<String> = run(&Graph::from_edges(MEMBERS, &edges))
+            .into_iter()
+            .filter(|v| v.starts_with("crates/console-protocol/"))
+            .collect();
+        assert_eq!(found.len(), 2, "{found:#?}");
+        assert!(found[0].contains("console-protocol must not depend on gpui "));
+        assert!(found[1].contains("console-protocol must not depend on gpui_macros "));
+    }
+
+    #[test]
+    fn daemon_side_crates_must_not_depend_on_gpui() {
+        let mut edges = healthy();
+        edges[8] = ("consoled", &["console-platform", "console-ui"]);
+        let found = run(&Graph::from_edges(MEMBERS, &edges));
+        assert!(found.iter().any(|v| {
+            v.contains("consoled must not depend on gpui (consoled -> console-ui -> gpui)")
+        }));
+        assert!(
+            found.iter().all(|v| v.contains("daemon-side crates never depend on GPUI")),
+            "{found:#?}"
+        );
+    }
+
+    #[test]
+    fn gui_crates_must_not_reach_pty_store_or_vt_libraries() {
+        let mut edges = healthy();
+        edges[9] = ("console-ui", &["console-protocol", "gpui", "console-terminal"]);
+        let found = run(&Graph::from_edges(MEMBERS, &edges));
+        for expected in [
+            "console-ui must not depend on console-terminal (console-ui -> console-terminal)",
+            "console-ui must not depend on alacritty_terminal (console-ui -> console-terminal -> alacritty_terminal)",
+            "console-ui must not depend on vte (console-ui -> console-terminal -> alacritty_terminal -> vte)",
+            // The app depends on console-ui, so it is affected too.
+            "console must not depend on console-terminal (console -> console-ui -> console-terminal)",
+        ] {
+            assert!(
+                found.iter().any(|v| v.contains(expected)),
+                "missing {expected:?} in {found:#?}"
+            );
+        }
+
+        let mut edges = healthy();
+        edges[11] = ("console", &["console-ui", "console-pty", "console-store"]);
+        let found = run(&Graph::from_edges(MEMBERS, &edges));
+        assert_eq!(found.len(), 2, "{found:#?}");
+        assert!(found[0].contains("console must not depend on console-pty"));
+        assert!(found[1].contains("console must not depend on console-store"));
+    }
+
+    #[test]
+    fn pure_crates_must_not_depend_on_gpui_or_tokio() {
+        let mut edges = healthy();
+        edges[14] = ("console-render", &["console-domain", "gpui"]);
+        edges[13] = ("console-input", &["thiserror", "tokio"]);
+        edges[12] = ("console-blocks", &["console-domain", "console-platform"]);
+        let found = run(&Graph::from_edges(MEMBERS, &edges));
+        for expected in [
+            "console-render must not depend on gpui (console-render -> gpui): pure crates",
+            "console-input must not depend on tokio (console-input -> tokio): pure crates",
+            "console-blocks must not depend on tokio (console-blocks -> console-platform -> tokio): pure",
+        ] {
+            assert!(
+                found.iter().any(|v| v.contains(expected)),
+                "missing {expected:?} in {found:#?}"
+            );
+        }
+        // console-ui may use console-input and console-render, and GPUI itself.
+        assert!(!found.iter().any(|v| v.starts_with("crates/console-ui/")), "{found:#?}");
+    }
+
+    #[test]
+    fn names_compare_with_dashes_and_underscores_equal() {
+        let edges: Vec<(&str, &[&str])> =
+            vec![("console-ui", &["libghostty_vt_sys", "ghostty-vt"])];
+        let found = run(&Graph::from_edges(&["console-ui"], &edges));
+        assert_eq!(found.len(), 2, "{found:#?}");
+    }
+
+    #[test]
+    fn rules_for_crates_that_do_not_exist_yet_are_skipped() {
+        let edges: Vec<(&str, &[&str])> = vec![("console-domain", &["uuid"])];
+        assert!(run(&Graph::from_edges(&["console-domain"], &edges)).is_empty());
+        // A registry crate that happens to share a subject's name is not a subject.
+        let edges: Vec<(&str, &[&str])> = vec![("console", &["console-pty"])];
+        assert!(run(&Graph::from_edges(&[], &edges)).is_empty());
+    }
+
+    fn metadata(dep_kinds: Value) -> Value {
+        serde_json::json!({
+            "workspace_root": "/w",
+            "packages": [
+                { "id": "path+file:///w/crates/console-domain#0.1.0", "name": "console-domain",
+                  "manifest_path": "/w/crates/console-domain/Cargo.toml" },
+                { "id": "registry+tokio@1.54.1", "name": "tokio", "manifest_path": "/reg/tokio/Cargo.toml" },
+                { "id": "registry+uuid@1.29.0", "name": "uuid", "manifest_path": "/reg/uuid/Cargo.toml" },
+            ],
+            "workspace_members": ["path+file:///w/crates/console-domain#0.1.0"],
+            "resolve": { "nodes": [
+                { "id": "path+file:///w/crates/console-domain#0.1.0", "deps": [
+                    { "name": "tokio", "pkg": "registry+tokio@1.54.1", "dep_kinds": dep_kinds },
+                    { "name": "uuid", "pkg": "registry+uuid@1.29.0", "dep_kinds": [{ "kind": null, "target": null }] },
+                ]},
+                { "id": "registry+tokio@1.54.1", "deps": [] },
+                { "id": "registry+uuid@1.29.0", "deps": [] },
+            ]},
+        })
+    }
+
+    #[test]
+    fn cargo_metadata_is_parsed_and_checked() {
+        let normal = metadata(serde_json::json!([{ "kind": null, "target": "cfg(unix)" }]));
+        let graph = Graph::from_metadata(&normal).expect("valid metadata");
+        let manifest = "[package]\nname = \"console-domain\"\n\n[dependencies]\nuuid.workspace = true\ntokio = { workspace = true }\n";
+        let found = check(&graph, RULES, &|path| {
+            (path == "crates/console-domain/Cargo.toml").then(|| manifest.to_string())
+        });
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert!(found[0].to_string().starts_with(
+            "crates/console-domain/Cargo.toml:6: dep-direction: console-domain must not depend on tokio (console-domain -> tokio)"
+        ));
+    }
+
+    /// The GUI rule alone, once ignoring and once counting dev-dependencies.
+    fn gui_rule(dev_deps: DevDeps) -> [DepRule; 1] {
+        [DepRule {
+            subjects: &["console-ui"],
+            forbidden: &[Forbid::Crate("console-pty")],
+            dev_deps,
+            why: "test rule",
+        }]
+    }
+
+    #[test]
+    fn dev_dependencies_count_for_the_gpui_and_tokio_rules() {
+        // The two cases the review reproduced as false passes.
+        let mut edges = healthy();
+        edges[6] = ("console-store", &["console-domain", "rusqlite", "dev:gpui"]);
+        edges[1] = ("console-protocol", &["console-domain", "prost", "bytes", "dev:tokio"]);
+        edges[13] = ("console-input", &["thiserror", "dev:tokio"]);
+        let found = run(&Graph::from_edges(MEMBERS, &edges));
+        for expected in [
+            "console-store must not depend on gpui (console-store -> gpui, a dev-dependency): daemon-side",
+            "console-protocol must not depend on tokio (console-protocol -> tokio, a dev-dependency): domain",
+            "console-input must not depend on tokio (console-input -> tokio, a dev-dependency): pure",
+        ] {
+            assert!(
+                found.iter().any(|v| v.contains(expected)),
+                "missing {expected:?} in {found:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn dev_dependencies_of_a_dependency_never_count() {
+        // console-platform's tests use GPUI (hypothetically); console-client only links
+        // console-platform, so only console-platform breaks the rule.
+        let mut edges = healthy();
+        edges[2] = ("console-platform", &["console-protocol", "tokio", "windows", "dev:gpui"]);
+        let found = run(&Graph::from_edges(MEMBERS, &edges));
+        assert!(
+            found.iter().any(|v| v.contains("console-platform must not depend on gpui ")),
+            "{found:#?}"
+        );
+        assert!(!found.iter().any(|v| v.starts_with("crates/console-client/")), "{found:#?}");
+        assert!(!found.iter().any(|v| v.starts_with("crates/consoled/")), "{found:#?}");
+    }
+
+    #[test]
+    fn the_gui_rule_ignores_dev_dependencies() {
+        let mut edges = healthy();
+        edges[9] =
+            ("console-ui", &["console-protocol", "gpui", "dev:console-pty", "dev:console-store"]);
+        let graph = Graph::from_edges(MEMBERS, &edges);
+        assert_eq!(run(&graph), Vec::<String>::new());
+        // The same graph fails a rule that counts them, so the difference is the rule's flag.
+        assert!(check(&graph, &gui_rule(DevDeps::Ignore), &|_| None).is_empty());
+        assert_eq!(check(&graph, &gui_rule(DevDeps::Count), &|_| None).len(), 1);
+    }
+
+    #[test]
+    fn build_dependencies_count_and_dev_dependencies_follow_the_rule() {
+        let build = metadata(serde_json::json!([{ "kind": "build", "target": null }]));
+        let graph = Graph::from_metadata(&build).expect("valid metadata");
+        assert_eq!(check(&graph, RULES, &|_| None).len(), 1);
+
+        // console-domain's rule counts dev-dependencies; a rule that ignores them passes.
+        let dev = metadata(serde_json::json!([{ "kind": "dev", "target": null }]));
+        let graph = Graph::from_metadata(&dev).expect("valid metadata");
+        let found = check(&graph, RULES, &|_| None);
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert!(
+            found[0].detail.contains("(console-domain -> tokio, a dev-dependency)"),
+            "{found:#?}"
+        );
+        let ignoring = [DepRule {
+            subjects: &["console-domain"],
+            forbidden: &[Forbid::Crate("tokio")],
+            dev_deps: DevDeps::Ignore,
+            why: "test rule",
+        }];
+        assert!(check(&graph, &ignoring, &|_| None).is_empty());
+
+        let both = metadata(
+            serde_json::json!([{ "kind": "dev", "target": null }, { "kind": null, "target": null }]),
+        );
+        let graph = Graph::from_metadata(&both).expect("valid metadata");
+        assert_eq!(check(&graph, RULES, &|_| None).len(), 1);
+    }
+
+    #[test]
+    fn malformed_metadata_is_an_error_not_a_pass() {
+        let broken = serde_json::json!({ "workspace_root": "/w", "packages": [] });
+        assert!(Graph::from_metadata(&broken).is_err());
+    }
+
+    #[test]
+    fn dependency_lines_are_located_in_manifests() {
+        let manifest = "[package]\nname = \"x\"\n\n[dependencies]\nbytes.workspace = true\ntokio_util = \"0.7\"\n\n[dependencies.gpui]\ngit = \"…\"\n";
+        assert_eq!(dependency_line(manifest, "bytes"), Some(5));
+        assert_eq!(dependency_line(manifest, "tokio-util"), Some(6));
+        assert_eq!(dependency_line(manifest, "gpui"), Some(8));
+        assert_eq!(dependency_line(manifest, "serde"), None);
+    }
+}
