@@ -91,3 +91,10 @@ The human works and plays on this PC while agents run. Therefore:
 - **Performance numbers taken while the machine is busy are indicative only.** Say so; do not
   present them as passing or failing a spec metric.
 - Use unique file names in the shared scratchpad directory (other agents write there too).
+- **Never act on a process you did not start.** Terminate, signal, or suspend only a process
+  your test created and still holds a handle to, or the members of a Job Object your test
+  owns. Never kill by name, by a PID read from output or a file, or by walking parent links in
+  the process table: process IDs are reused, and a walk has already matched a program of the
+  person using this machine (WP M1-06). Read-only walks must check that a child is not older
+  than its parent and hold the parent's handle open while looking. Never generate console
+  control events or signals on a console or process group you share with anything else.
