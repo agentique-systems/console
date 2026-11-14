@@ -1,0 +1,365 @@
+// Terminal sessions and content documents (spec §3.4, §5.2, §6.2, §6.3, §6.5).
+//
+// Part of package console.v1. Status: unstable until the Milestone 2 exit; the evolution
+// rules at the top of ipc.proto bind from the first released build.
+syntax = "proto3";
+
+package console.v1;
+
+// ---------------------------------------------------------------------------
+// Execution environments and launch specs (spec §3.4, §11.3)
+// ---------------------------------------------------------------------------
+
+// Where a session runs. An empty `wsl_distro` is the host OS.
+message ExecEnv {
+  string wsl_distro = 1;
+}
+
+// A path tagged with the environment whose syntax it uses. Never a bare string.
+message EnvPath {
+  // Empty: a host path. Otherwise: a POSIX path inside this WSL2 distribution.
+  string wsl_distro = 1;
+  string path = 2;
+}
+
+message EnvVar {
+  string name = 1;
+  string value = 2;
+}
+
+message LaunchSpec {
+  ExecEnv env = 1;
+  string program = 2;
+  repeated string args = 3;
+  // Absent: the workspace or profile default.
+  EnvPath cwd = 4;
+  repeated EnvVar env_overrides = 5;
+}
+
+// ---------------------------------------------------------------------------
+// Sessions (spec §6.2, §6.3, §6.6)
+// ---------------------------------------------------------------------------
+
+enum SessionState {
+  SESSION_STATE_UNSPECIFIED = 0;
+  SESSION_STATE_CREATING = 1;
+  SESSION_STATE_RUNNING = 2;
+  SESSION_STATE_TERMINATING = 3;
+  SESSION_STATE_EXITED = 4;
+  SESSION_STATE_LOST = 5;
+  SESSION_STATE_FAILED = 6;
+}
+
+message ExitStatus {
+  oneof status {
+    int32 code = 1;
+    int32 signal = 2;
+    bool unknown = 3;
+  }
+}
+
+enum MouseMode {
+  MOUSE_MODE_OFF = 0;
+  MOUSE_MODE_X10 = 1;
+  MOUSE_MODE_NORMAL = 2;
+  MOUSE_MODE_BUTTON_EVENT = 3;
+  MOUSE_MODE_ANY_EVENT = 4;
+}
+
+// The terminal modes a client needs to encode input and choose its presentation
+// (spec §5.7, §7.4). Authoritative in the daemon; mirrored to clients.
+message TerminalModes {
+  bool app_cursor = 1;
+  bool app_keypad = 2;
+  uint32 modify_other_keys = 3;
+  uint32 kitty_flags = 4;
+  bool win32_input = 5;
+  bool bracketed_paste = 6;
+  MouseMode mouse = 7;
+  bool mouse_sgr = 8;
+  bool focus_events = 9;
+  bool alt_screen = 10;
+}
+
+message SessionInfo {
+  bytes session_id = 1;
+  bytes surface_id = 2;
+  bytes document_id = 3;
+  SessionState state = 4;
+  // Present once the state is EXITED.
+  ExitStatus exit = 5;
+  uint32 cols = 6;
+  uint32 rows = 7;
+  LaunchSpec launch = 8;
+  // Sanitized, length-limited OSC 0/2 title (spec §8.1).
+  string title = 9;
+  // Last reported working directory, in the session's own environment.
+  EnvPath cwd = 10;
+  // True while verified shell integration is active (ADR-008).
+  bool integrated = 11;
+  TerminalModes modes = 12;
+}
+
+message SessionCreateRequest {
+  LaunchSpec launch = 1;
+  uint32 cols = 2;
+  uint32 rows = 3;
+  // Injection is on by default (spec §5.4); set to opt out for this session.
+  bool disable_shell_integration = 4;
+}
+
+message SessionCreateResponse {
+  SessionInfo session = 1;
+}
+
+message SessionListRequest {}
+
+message SessionListResponse {
+  repeated SessionInfo sessions = 1;
+}
+
+// Input bytes, already encoded for the session's current modes. The daemon serializes
+// input from all attachments in one per-session order (spec §6.3).
+message SessionInputRequest {
+  bytes session_id = 1;
+  bytes data = 2;
+}
+
+message SessionInputResponse {
+  // The daemon-assigned sequence number of this input.
+  uint64 input_seq = 1;
+}
+
+message SessionResizeRequest {
+  bytes session_id = 1;
+  uint32 cols = 2;
+  uint32 rows = 3;
+}
+
+message SessionResizeResponse {
+  // The size in effect after clamping and size-authority rules (spec §6.3).
+  uint32 cols = 1;
+  uint32 rows = 2;
+}
+
+// Explicit termination (spec §4.5 "Terminate session"). `force` skips the grace period.
+message SessionTerminateRequest {
+  bytes session_id = 1;
+  bool force = 2;
+}
+
+message SessionTerminateResponse {}
+
+// Subscribes this connection to SessionEvent stream frames for all sessions.
+message SessionSubscribeRequest {}
+
+message SessionSubscribeResponse {
+  repeated SessionInfo sessions = 1;
+}
+
+// Stream frame: a session's state, size, title, cwd, or modes changed.
+message SessionEvent {
+  SessionInfo session = 1;
+}
+
+// ---------------------------------------------------------------------------
+// Content documents (spec §5.1, §5.2, §5.6, §6.5 "Viewport subscriptions")
+// ---------------------------------------------------------------------------
+
+enum Trust {
+  TRUST_UNSPECIFIED = 0;
+  TRUST_VERIFIED = 1;
+  TRUST_UNVERIFIED = 2;
+}
+
+enum BlockLifecycle {
+  BLOCK_LIFECYCLE_UNSPECIFIED = 0;
+  BLOCK_LIFECYCLE_ACTIVE = 1;
+  BLOCK_LIFECYCLE_FINISHED = 2;
+  BLOCK_LIFECYCLE_INTERRUPTED = 3;
+}
+
+// Execution metadata of a command block (spec §4.6). Absent fields were not received;
+// nothing is inferred (spec §5.4 rule 6).
+message CommandMeta {
+  optional string command = 1;
+  EnvPath cwd = 2;
+  optional uint64 started_ms = 3;
+  optional uint64 ended_ms = 4;
+  optional int32 exit_code = 5;
+  // The command ended but no exit code was received.
+  bool exit_unknown = 6;
+}
+
+message BlockInfo {
+  bytes block_id = 1;
+  // Empty for top-level blocks.
+  bytes parent_id = 2;
+  // Stable kind id, e.g. "console.command". Unknown kinds render as an error block.
+  string kind = 3;
+  uint32 schema_version = 4;
+  Trust trust = 5;
+  BlockLifecycle lifecycle = 6;
+  uint64 created_ms = 7;
+  uint64 updated_ms = 8;
+  uint64 revision = 9;
+  // Size facts for height estimation before content is fetched (spec §5.6).
+  uint64 line_count = 10;
+  // Rows at the subscriber's width.
+  uint64 row_count = 11;
+  // Only for command blocks.
+  CommandMeta command = 12;
+}
+
+// A cell colour. An absent Color means the theme default.
+message Color {
+  oneof color {
+    // 0..=255 palette index.
+    uint32 indexed = 1;
+    // 0x00RRGGBB.
+    fixed32 rgb = 2;
+  }
+}
+
+// A run of grid cells sharing one style.
+message StyleRun {
+  // Width in grid columns.
+  uint32 cells = 1;
+  Color fg = 2;
+  Color bg = 3;
+  // Bit set: 1 bold, 2 italic, 4 underline, 8 strikethrough, 16 inverse, 32 dim, 64 hidden.
+  uint32 attrs = 4;
+  // 0 = none; otherwise an id into the block's hyperlink table (OSC 8).
+  uint32 hyperlink = 5;
+}
+
+message Row {
+  // Grapheme clusters in column order; a wide cluster occupies two columns.
+  string text = 1;
+  repeated StyleRun runs = 2;
+  // True when this row continues on the next row without a line break.
+  bool soft_wrapped = 3;
+}
+
+enum CursorShape {
+  CURSOR_SHAPE_BLOCK = 0;
+  CURSOR_SHAPE_BAR = 1;
+  CURSOR_SHAPE_UNDERLINE = 2;
+}
+
+message Cursor {
+  uint32 col = 1;
+  // Row index in the same row space as RowsDelta.
+  uint64 row = 2;
+  CursorShape shape = 3;
+  bool visible = 4;
+}
+
+// The part of a document a client wants full content for (spec §6.5). Blocks outside the
+// window send metadata deltas only.
+message ViewportWindow {
+  bytes first_block = 1;
+  bytes last_block = 2;
+  // The window tracks the newest `tail_blocks` blocks instead of a fixed range.
+  bool follow_tail = 3;
+  uint32 tail_blocks = 4;
+}
+
+message DocumentSubscribeRequest {
+  bytes document_id = 1;
+  // Last delta sequence number the client applied (0 = none).
+  uint64 last_seq = 2;
+  ViewportWindow window = 3;
+  // The client's width in columns: finished blocks reflow to it (spec §5.5 item 6).
+  uint32 cols = 4;
+}
+
+// Followed by DocumentDelta stream frames with seq > resume_seq.
+message DocumentSubscribeResponse {
+  // True when the delta log no longer reaches back to `last_seq`: `blocks` is then the
+  // complete block list and the client replaces its state.
+  bool snapshot = 1;
+  uint64 resume_seq = 2;
+  repeated BlockInfo blocks = 3;
+  // More blocks follow in further DocumentSubscribeResponse frames with the same request id.
+  bool more = 4;
+}
+
+message DocumentSetWindowRequest {
+  bytes document_id = 1;
+  ViewportWindow window = 2;
+  uint32 cols = 3;
+}
+
+message DocumentSetWindowResponse {}
+
+message DocumentUnsubscribeRequest {
+  bytes document_id = 1;
+}
+
+message DocumentUnsubscribeResponse {}
+
+// Fetches rows of one block on demand (historical ranges, spec §5.6).
+message BlockRowsRequest {
+  bytes document_id = 1;
+  bytes block_id = 2;
+  uint64 first_row = 3;
+  uint32 max_rows = 4;
+  uint32 cols = 5;
+}
+
+message BlockRowsResponse {
+  uint64 revision = 1;
+  uint64 row_count = 2;
+  uint64 first_row = 3;
+  repeated Row rows = 4;
+}
+
+// Replaces rows [first_row, first_row + rows.len) of a block and sets its total row count.
+message RowsDelta {
+  bytes block_id = 1;
+  uint64 revision = 2;
+  uint64 first_row = 3;
+  repeated Row rows = 4;
+  uint64 row_count = 5;
+  // Present for the active block while it holds the cursor.
+  Cursor cursor = 6;
+}
+
+message BlockOpened {
+  BlockInfo block = 1;
+  // The block this one follows in document order; empty = first.
+  bytes after_block = 2;
+}
+
+// The session's alt-screen context (spec §5.7): beside the block list, never reflowed.
+message AltScreenDelta {
+  bool active = 1;
+  uint32 cols = 2;
+  uint32 rows = 3;
+  uint32 first_row = 4;
+  repeated Row changed_rows = 5;
+  Cursor cursor = 6;
+}
+
+message DocumentOp {
+  oneof op {
+    BlockOpened block_opened = 1;
+    // Metadata, lifecycle, or size changed.
+    BlockInfo block_changed = 2;
+    // Removed by a clear-history action (spec §4.5).
+    bytes block_removed = 3;
+    // Content change; sent only for blocks inside the subscriber's window.
+    RowsDelta rows = 4;
+    AltScreenDelta alt_screen = 5;
+    // `clear` at the prompt: scroll so this block is at the top; history stays (spec §5.5 item 4).
+    bytes scroll_block_to_top = 6;
+  }
+}
+
+// Stream frame. `seq` is strictly increasing per document, with no gaps per subscriber.
+message DocumentDelta {
+  bytes document_id = 1;
+  uint64 seq = 2;
+  repeated DocumentOp ops = 3;
+}
