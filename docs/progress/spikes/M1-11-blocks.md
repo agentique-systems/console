@@ -115,6 +115,22 @@ bidirectional range, action filter, a low-contrast colour, the badge condition, 
 condition, the error-text bound, the preview limit): 35 tests failed, at least one per defect.
 The defects were reverted.
 
+In review round 1, thirteen more, one per fix (no cluster limit, no byte limit, no line scan
+limit, no text scan limit, the glyphs of success and failure swapped, the status text child
+removed, "one second after paint" for the next tick, no clip, the emoji selectors not treated
+as selectors, the error-note pair removed, the command first in the label, no label bound, no
+bound on the spoken fallback text): 29 tests failed. Two defects were **not** caught at first:
+
+- *The old tick rule.* The test meant to catch it advanced time with `advance_clock`, which
+  runs every timer at its exact time, so no timer was ever late and both rules behaved alike.
+  The test now moves the scheduler's clock without running anything and runs the due timers
+  afterwards, as a busy UI thread does.
+- *No label bound.* No test input made the bounded parts of a label add up to more than the
+  limit. One does now.
+
+With those two tests, the three defects that had no test of their own were put in again:
+exactly three tests failed, one per defect. All defects were reverted.
+
 ## Review round 1
 
 The review found two blockers and seven follow-ups; all nine are done. No window was opened.
