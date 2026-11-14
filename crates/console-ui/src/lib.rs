@@ -21,6 +21,7 @@
 //!
 //! `tests/root_view.rs` documents the headless test pattern for this crate.
 
+pub mod blocks;
 mod root;
 pub mod terminal;
 

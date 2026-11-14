@@ -1050,6 +1050,7 @@ name = "console-benchmarks"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "console-platform",
  "console-protocol",
  "criterion 0.7.0",
  "proptest",
@@ -1058,6 +1059,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
@@ -1066,6 +1068,7 @@ version = "0.1.0"
 dependencies = [
  "console-domain",
  "console-terminal",
+ "criterion 0.7.0",
  "proptest",
  "thiserror 2.0.21",
 ]
@@ -1201,7 +1204,9 @@ dependencies = [
 name = "console-ui"
 version = "0.1.0"
 dependencies = [
+ "console-domain",
  "console-protocol",
+ "console-render",
  "gpui",
  "gpui_platform",
  "thiserror 2.0.21",
@@ -1214,10 +1219,12 @@ dependencies = [
 name = "console-wsl"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "console-domain",
  "proptest",
+ "sha2 0.11.1",
+ "tempfile",
  "thiserror 2.0.21",
- "tracing",
 ]
 
 [[package]]
