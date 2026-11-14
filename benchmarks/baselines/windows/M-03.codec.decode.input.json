@@ -1,55 +1,56 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "metric": "M-03.codec.decode.input",
   "unit": "ns/msg",
   "direction": "lower_is_better",
   "gate": "p50",
+  "batch": 256,
   "summary": {
     "count": 2000,
-    "min": 185.15625,
-    "p50": 199.21875,
-    "p95": 376.5625,
-    "p99": 414.0625,
-    "max": 709.375,
-    "mean": 230.04375
+    "min": 180.078125,
+    "p50": 193.75,
+    "p95": 342.1875,
+    "p99": 369.53125,
+    "max": 1142.1875,
+    "mean": 213.5376953125
   },
   "repeats": [
     {
       "count": 2000,
-      "min": 185.15625,
-      "p50": 203.125,
-      "p95": 384.375,
-      "p99": 489.84375,
-      "max": 1677.34375,
-      "mean": 242.4421875
+      "min": 178.515625,
+      "p50": 194.921875,
+      "p95": 351.171875,
+      "p99": 376.953125,
+      "max": 1019.53125,
+      "mean": 219.8490234375
     },
     {
       "count": 2000,
-      "min": 185.9375,
-      "p50": 196.875,
-      "p95": 374.21875,
-      "p99": 403.125,
-      "max": 1823.4375,
-      "mean": 231.085546875
+      "min": 180.078125,
+      "p50": 193.75,
+      "p95": 342.1875,
+      "p99": 369.53125,
+      "max": 1142.1875,
+      "mean": 213.5376953125
     },
     {
       "count": 2000,
-      "min": 185.15625,
-      "p50": 199.21875,
-      "p95": 376.5625,
-      "p99": 414.0625,
-      "max": 709.375,
-      "mean": 230.04375
+      "min": 176.5625,
+      "p50": 192.96875,
+      "p95": 357.8125,
+      "p99": 407.421875,
+      "max": 863.28125,
+      "mean": 241.3943359375
     }
   ],
   "conditions": {
-    "batch": "128 messages per sample; values are batch means",
+    "batch": "256 message(s) per sample, fixed in code; values are batch means",
     "codec": "console_protocol::FrameCodec (prost), 4-byte length prefix",
     "dataset": "console.v1.ClientFrame { session_input: 16 B session id, 1 B data }",
     "excludes": "pipe I/O, system calls, wake-ups, producing or applying the delta",
     "frame_bytes": "31",
     "includes": "codec work only, one thread, hot caches, reused buffers",
-    "machine_shared": "yes - shared with 7 other agent workers and an IDE, the one build slot was held by this run, background CPU load was not controlled",
+    "load": "machine shared with a person and other build workers",
     "operation": "FrameCodec::decode + drop",
     "repeats": "3",
     "samples": "2000",
@@ -58,6 +59,7 @@
     "timer_step_ns": "100",
     "warmup_samples": "200"
   },
+  "machine_conditions": "shared",
   "machine": {
     "os": "Microsoft Windows 10 Home",
     "os_build": "10.0.19045.6466",
@@ -70,12 +72,12 @@
     "profile": "release",
     "opt_level": "3",
     "debug_assertions": false,
-    "git_commit": "6486662fcc2f6980a0129dd700575bc205fca9f5",
+    "git_commit": "3dcf8af59edc9f06894a76f86d5d045f5a721185",
     "git_dirty": false,
     "realtime_av": true,
     "display_hz": 165,
-    "process_priority": "BelowNormal",
-    "cpu_load_percent": 43,
-    "codegen_units": "23"
+    "process_priority": "Normal",
+    "cpu_load_percent": 62,
+    "codegen_units": "32"
   }
 }
