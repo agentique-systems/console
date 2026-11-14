@@ -102,23 +102,19 @@ fn a_fetch_is_trimmed_to_the_rows_the_chunk_lacks_and_to_the_block() {
 #[test]
 fn a_paged_snapshot_becomes_visible_only_when_complete() {
     let mut view = subscribed(3, vec![info(1, 5)]);
-    let page = |blocks, more| pb::DocumentSubscribeResponse {
-        snapshot: true,
-        resume_seq: 9,
-        blocks,
-        more,
-    };
-    view.apply_subscribe(&page(vec![info(2, 1), info(3, 1)], true)).unwrap();
-    view.apply_subscribe(&page(vec![info(4, 1)], true)).unwrap();
+    view.apply_subscribe(&page(9, 0, 4, vec![info(2, 1), info(3, 1)], true)).unwrap();
+    view.apply_subscribe(&page(9, 1, 4, vec![info(4, 1)], true)).unwrap();
     // Still the old document.
     assert_eq!(order(&view), vec![bid(1)]);
     assert_eq!(view.last_seq(), 3);
     assert_eq!(view.frame(0).visible[0].block.id, bid(1));
+    assert_eq!(view.memory().pending_snapshot_blocks, 3);
 
-    view.apply_subscribe(&page(vec![info(5, 1)], false)).unwrap();
+    view.apply_subscribe(&page(9, 2, 4, vec![info(5, 1)], false)).unwrap();
     assert_eq!(order(&view), vec![bid(2), bid(3), bid(4), bid(5)]);
     assert_eq!(view.last_seq(), 9);
     assert!(view.block(bid(1)).is_none());
+    assert_eq!(view.memory().pending_snapshot_blocks, 0);
     view.validate().unwrap();
 }
 
@@ -139,29 +135,31 @@ fn a_snapshot_keeps_rows_and_heights_of_unchanged_blocks_only() {
 }
 
 #[test]
-fn a_bad_snapshot_changes_nothing_and_stops_the_view_from_asking() {
+fn a_bad_snapshot_changes_nothing_and_is_asked_for_once_more() {
     let mut view = subscribed(3, vec![info(1, 5)]);
     let error = view.apply_subscribe(&snapshot(9, vec![info(2, 1), info(2, 1)]));
     assert_eq!(error, Err(ViewError::DuplicateBlock(bid(2))));
     assert_eq!((order(&view), view.last_seq()), (vec![bid(1)], 3));
-    assert!(!view.is_live());
-    assert!(view.frame(0).requests.is_empty(), "no automatic retry of a refused response");
-    view.connection_reset();
-    assert!(
-        matches!(view.frame(0).requests.as_slice(), [Request::Subscribe(r)] if r.last_seq == 3)
-    );
+    // The first refusal: the view asks again, for a snapshot.
+    assert_eq!(view.sync_state(), SyncState::Subscribing);
+    let request = subscribe_of(&mut view);
+    assert_eq!((request.last_seq, request.force_snapshot), (3, true));
 
-    // A page that disagrees with the pages before it.
-    let page = |seq, more| pb::DocumentSubscribeResponse {
-        snapshot: true,
-        resume_seq: seq,
-        blocks: vec![],
-        more,
-    };
-    view.apply_subscribe(&page(10, true)).unwrap();
-    assert_eq!(view.apply_subscribe(&page(11, false)), Err(ViewError::SnapshotPageMismatch));
-    assert_eq!(order(&view), vec![bid(1)]);
+    // The second refusal in a row: the view gives up and says why.
+    let error = view.apply_subscribe(&page(10, 1, 4, vec![], false));
+    assert_eq!(error, Err(ViewError::SnapshotPageMismatch));
+    assert_eq!(view.sync_state(), SyncState::Failed { reason: ViewError::SnapshotPageMismatch });
+    assert!(idle(&mut view, 50).is_empty(), "a failed view asks for nothing");
+    assert_eq!((order(&view), view.last_seq()), (vec![bid(1)], 3), "and shows what it had");
     assert_eq!(view.stats().rejected_messages, 2);
+
+    // Only the caller can start it again.
+    view.connection_reset();
+    assert_eq!(view.sync_state(), SyncState::Subscribing);
+    assert!(subscribe_of(&mut view).force_snapshot);
+    view.apply_subscribe(&snapshot(11, vec![info(1, 5), info(3, 1)])).unwrap();
+    assert_eq!(view.sync_state(), SyncState::Live);
+    assert!(!view.subscribe_request().force_snapshot);
 }
 
 // ---- delta ops (test 2) -----------------------------------------------------------------
@@ -275,25 +273,33 @@ fn rows_replace_grow_and_shrink() {
 }
 
 #[test]
-fn the_cursor_follows_the_rows_and_goes_when_the_block_closes() {
-    let mut view = subscribed(0, vec![active(1, 2)]);
-    let cursor =
-        pb::Cursor { col: 3, row: 1, shape: pb::CursorShape::Underline as i32, visible: true };
+fn the_cursor_comes_with_rows_and_with_block_metadata() {
+    // A snapshot names the block that holds the cursor (contract C-1.2).
+    let at =
+        |col, row| pb::Cursor { col, row, shape: pb::CursorShape::Underline as i32, visible: true };
+    let data = |col, row| CursorData { col, row, shape: CursorShapeData::Underline, visible: true };
+    let mut view = subscribed(0, vec![pb::BlockInfo { cursor: Some(at(0, 0)), ..active(1, 2) }]);
+    assert_eq!(view.cursor(bid(1)), Some(data(0, 0)));
+
     let with_cursor = op(Wire::Rows(pb::RowsDelta {
         block_id: bid(1).to_bytes().to_vec(),
         revision: 2,
         first_row: 1,
         rows: vec![row("$ ls")],
         row_count: 2,
-        cursor: Some(cursor),
+        cursor: Some(at(3, 1)),
+        base_revision: 1,
     }));
     view.apply_delta(&delta(1, vec![with_cursor])).unwrap();
-    let expected = CursorData { col: 3, row: 1, shape: CursorShapeData::Underline, visible: true };
-    assert_eq!(view.cursor(bid(1)), Some(expected));
-    assert_eq!(view.frame(0).visible[0].cursor, Some(expected));
+    assert_eq!(view.cursor(bid(1)), Some(data(3, 1)));
+    assert_eq!(view.frame(0).visible[0].block.cursor, Some(data(3, 1)));
 
-    let finished = pb::BlockInfo { revision: 3, ..info(1, 2) };
-    view.apply_delta(&delta(2, vec![changed(finished)])).unwrap();
+    // `block_changed` carries it too; a block that no longer holds the cursor says so.
+    let moved = pb::BlockInfo { revision: 3, cursor: Some(at(5, 1)), ..active(1, 2) };
+    view.apply_delta(&delta(2, vec![changed(moved)])).unwrap();
+    assert_eq!(view.cursor(bid(1)), Some(data(5, 1)));
+    let finished = pb::BlockInfo { revision: 4, ..info(1, 2) };
+    view.apply_delta(&delta(3, vec![changed(finished)])).unwrap();
     assert_eq!(view.cursor(bid(1)), None);
 }
 
@@ -371,6 +377,7 @@ fn scroll_to_top_of_the_new_prompt_shows_it_at_the_top_and_keeps_following() {
             plan.visible.iter().map(|v| (v.block.id, v.top - plan.top_offset)).collect();
         assert_eq!(shown, vec![(bid(5), 0)]);
     }
+    assert_eq!(view.viewport().top(view.index()), 50 * ROW);
     assert!(view.viewport().follow_output, "output is still followed");
     // The window is the tail, not a block range.
     assert!(view.subscribe_request().window.unwrap().follow_tail);
@@ -393,14 +400,23 @@ fn scroll_to_top_of_the_new_prompt_shows_it_at_the_top_and_keeps_following() {
 }
 
 #[test]
-fn a_scroll_up_ends_the_clear_floor() {
+fn a_scroll_up_from_the_cleared_screen_is_continuous() {
     let blocks = (0..5).map(|n| info(n, 10)).collect();
     let mut view = subscribed(0, blocks);
     view.apply_delta(&delta(1, vec![opened(active(5, 1), Some(4)), scroll_top(5)])).unwrap();
     assert_eq!(view.frame(0).top_offset, 50 * ROW);
+    assert_eq!(view.viewport().top(view.index()), 50 * ROW, "the viewport agrees with the plan");
+    // Two rows up from the prompt's top edge: two rows of history above the prompt.
     view.scroll_by(-(2 * ROW as i64));
-    // From the document's end (top edge at row 41), two rows up.
-    assert_eq!(view.frame(0).top_offset, 39 * ROW);
+    let plan = view.frame(0);
+    assert_eq!(plan.top_offset, 48 * ROW);
+    let shown: Vec<_> = plan.visible.iter().map(|v| (v.block.id, v.rows.clone())).collect();
+    assert_eq!(shown, vec![(bid(4), 8..10), (bid(5), 0..1)]);
+    assert!(!view.viewport().follow_output);
+    // And back down to the cleared screen.
+    view.scroll_by(5 * ROW as i64);
+    assert_eq!(view.frame(0).top_offset, 50 * ROW);
+    assert!(view.viewport().follow_output);
 }
 
 // ---- metadata (test 10) -----------------------------------------------------------------
@@ -483,6 +499,15 @@ fn a_malformed_delta_is_refused_whole() {
         rows: u32::MAX,
         ..Default::default()
     }));
+    let long_alt_row = op(Wire::AltScreen(pb::AltScreenDelta {
+        active: true,
+        cols: 80,
+        rows: 2,
+        first_row: 0,
+        // One style run plus text one byte over the limit.
+        changed_rows: vec![row(&"x".repeat(MAX_ALT_SCREEN_ROW_BYTES + 1))],
+        cursor: None,
+    }));
     let alt_beyond = op(Wire::AltScreen(pb::AltScreenDelta {
         active: true,
         cols: 80,
@@ -509,6 +534,10 @@ fn a_malformed_delta_is_refused_whole() {
         (beyond, ViewError::RowsOutOfRange { first_row: 3, rows: 3, limit: 5 }),
         (overflow, ViewError::RowsOutOfRange { first_row: u64::MAX, rows: 2, limit: u64::MAX }),
         (huge_alt, ViewError::AltScreenTooLarge(u32::MAX)),
+        (
+            long_alt_row,
+            ViewError::AltScreenRowTooLarge(MAX_ALT_SCREEN_ROW_BYTES + 1 + size_of::<RunData>()),
+        ),
         (alt_beyond, ViewError::RowsOutOfRange { first_row: 1, rows: 2, limit: 2 }),
     ];
     for (bad, expected) in cases {
@@ -520,62 +549,88 @@ fn a_malformed_delta_is_refused_whole() {
         assert!(view.alt_screen().is_none());
         assert!(!view.is_live());
         assert_eq!(view.stats().rejected_messages, 1);
-        // A replay would deliver the same delta again: ask for everything.
-        let plan = view.frame(0);
-        let [Request::Subscribe(request)] = plan.requests.as_slice() else {
-            panic!("expected a subscribe request after {expected}");
-        };
-        assert_eq!(request.last_seq, 0);
+        assert_eq!(view.sync_state(), SyncState::Subscribing);
+        // A replay would deliver the same delta again: ask for a snapshot.
+        let request = subscribe_of(&mut view);
+        assert_eq!((request.last_seq, request.force_snapshot), (4, true));
         // The snapshot heals the view.
         view.apply_subscribe(&snapshot(6, vec![info(1, 5)])).unwrap();
         assert_eq!((order(&view), view.last_seq(), view.is_live()), (vec![bid(1)], 6, true));
         assert_eq!(view.subscribe_request().last_seq, 6);
+        assert!(!view.subscribe_request().force_snapshot);
     }
 }
 
 #[test]
-fn a_replay_from_zero_after_a_refused_delta_rebuilds_the_document() {
+fn a_replay_is_ignored_while_the_view_needs_a_snapshot() {
     let mut view = subscribed(4, vec![info(1, 5), info(2, 5)]);
     assert!(view.apply_delta(&delta(5, vec![removed(1), op(Wire::BlockRemoved(vec![]))])).is_err());
-    view.frame(0);
-    // The daemon's log reaches back to the start: it replays instead of sending a snapshot.
-    view.apply_subscribe(&replay(0)).unwrap();
-    assert_eq!((view.block_count(), view.last_seq()), (0, 0));
+    assert!(subscribe_of(&mut view).force_snapshot);
+    // A replay answers an older request; the deltas it announces include the refused one.
+    view.apply_subscribe(&replay(4)).unwrap();
+    assert_eq!(view.sync_state(), SyncState::Subscribing);
+    assert_eq!(view.stats().ignored_replays, 1);
+    assert_eq!(order(&view), vec![bid(1), bid(2)]);
+    // The snapshot that was asked for is taken.
+    view.apply_subscribe(&snapshot(5, vec![info(2, 5)])).unwrap();
     assert_eq!(
-        view.apply_delta(&delta(1, vec![opened(info(1, 5), None)])),
-        Ok(DeltaOutcome::Applied)
+        (view.sync_state(), order(&view), view.last_seq()),
+        (SyncState::Live, vec![bid(2)], 5)
     );
-    assert_eq!(order(&view), vec![bid(1)]);
     view.validate().unwrap();
 }
 
 #[test]
-fn a_delta_refused_again_after_a_replay_does_not_loop() {
-    let bad = delta(5, vec![op(Wire::BlockRemoved(vec![7; 3]))]);
+fn a_peer_that_keeps_sending_unreadable_deltas_costs_one_snapshot() {
+    let bad = |seq| delta(seq, vec![op(Wire::BlockRemoved(vec![7; 3]))]);
     let mut view = subscribed(4, vec![info(1, 5)]);
-    assert!(view.apply_delta(&bad).is_err());
-    assert!(
-        matches!(view.frame(0).requests.as_slice(), [Request::Subscribe(r)] if r.last_seq == 0)
-    );
-    // The daemon replays from the start, and with it the delta this build cannot read.
-    view.apply_subscribe(&replay(0)).unwrap();
-    for seq in 1..5 {
+    let error = view.apply_delta(&bad(5)).unwrap_err();
+    assert_eq!(view.sync_state(), SyncState::Subscribing, "the first refusal is recoverable");
+    assert!(subscribe_of(&mut view).force_snapshot);
+    view.apply_subscribe(&snapshot(5, vec![info(1, 5)])).unwrap();
+    assert_eq!(view.sync_state(), SyncState::Live);
+
+    // A few good deltas, then another unreadable one: the view gives up instead of asking
+    // for a snapshot per bad delta.
+    for seq in 6..10 {
         assert_eq!(view.apply_delta(&delta(seq, vec![])), Ok(DeltaOutcome::Applied));
     }
-    assert!(view.apply_delta(&bad).is_err());
-    // Asking again would download the history again, for ever: the view stops.
-    assert!(!view.is_live());
-    assert!(view.frame(0).requests.is_empty());
-    assert_eq!(view.apply_delta(&delta(6, vec![])), Ok(DeltaOutcome::Gap { expected: 5, got: 6 }));
-    assert!(view.frame(0).requests.is_empty());
-    // Only the caller can start over, for example on a new connection.
-    view.connection_reset();
-    assert!(
-        matches!(view.frame(0).requests.as_slice(), [Request::Subscribe(r)] if r.last_seq == 0)
+    assert_eq!(view.apply_delta(&bad(10)), Err(error.clone()));
+    assert_eq!(view.sync_state(), SyncState::Failed { reason: error });
+    assert!(idle(&mut view, 50).is_empty());
+    assert_eq!(
+        view.apply_delta(&delta(11, vec![])),
+        Ok(DeltaOutcome::Gap { expected: 10, got: 11 })
     );
-    view.apply_subscribe(&snapshot(9, vec![info(1, 5)])).unwrap();
+    assert!(idle(&mut view, 50).is_empty());
+
+    // Only the caller can start it again, for example on a new connection.
+    view.connection_reset();
+    let request = subscribe_of(&mut view);
+    assert_eq!((request.last_seq, request.force_snapshot), (9, true));
+    view.apply_subscribe(&snapshot(11, vec![info(1, 5)])).unwrap();
     assert!(view.is_live());
-    assert_eq!(view.subscribe_request().last_seq, 9);
+}
+
+#[test]
+fn refusals_far_apart_are_each_recovered_from() {
+    let bad = |seq| delta(seq, vec![op(Wire::BlockRemoved(vec![7; 3]))]);
+    let mut view = subscribed(0, vec![info(1, 5)]);
+    let mut seq = 0;
+    for _ in 0..3 {
+        // 64 applied deltas between two refusals: each is a first refusal.
+        for _ in 0..64 {
+            seq += 1;
+            assert_eq!(view.apply_delta(&delta(seq, vec![])), Ok(DeltaOutcome::Applied));
+        }
+        seq += 1;
+        assert!(view.apply_delta(&bad(seq)).is_err());
+        assert_eq!(view.sync_state(), SyncState::Subscribing);
+        assert!(subscribe_of(&mut view).force_snapshot);
+        view.apply_subscribe(&snapshot(seq, vec![info(1, 5)])).unwrap();
+        assert_eq!(view.sync_state(), SyncState::Live);
+    }
+    assert_eq!(view.stats().rejected_messages, 3);
 }
 
 #[test]

@@ -285,3 +285,99 @@ fn a_restored_scroll_position_takes_effect_when_the_block_list_arrives() {
     assert_eq!(view.frame(0).top_offset, 490 * ROW);
     assert!(view.viewport().follow_output);
 }
+
+// ---- measured heights and what voids them (review finding 1) ---------------------------
+
+#[test]
+fn a_height_measured_before_the_new_row_count_arrives_is_dropped() {
+    // `set_layout` → `frame` → `set_measured` → `apply_rows`.
+    let mut view = subscribed(0, vec![info(1, 8), info(2, 8)]);
+    view.scroll_to_offset(0);
+    load_all(&mut view, &[(1, 8), (2, 8)]);
+    measure_visible(&mut view);
+    assert_eq!(view.index().height_of(bid(1)), Some((8 * ROW + CHROME, true)));
+
+    // A narrower pane with the same font. The caller's key does not even change: the new
+    // width alone voids every measured height.
+    view.set_layout(40, ROW, KEY);
+    assert_eq!(view.index().height_of(bid(1)), Some((8 * ROW, false)));
+    let requests = fetches(&view.frame(0).requests);
+    assert_eq!((requests[0].block_id.as_slice(), requests[0].cols), (&bid(1).to_bytes()[..], 40));
+
+    // The UI lays the blocks out with what it has: the row counts of the old width.
+    measure_visible(&mut view);
+    assert_eq!(view.index().height_of(bid(1)), Some((8 * ROW + CHROME, true)));
+
+    // The rows for the new width arrive: 16 of them, at the same revision. The height that
+    // was measured for 8 rows must not survive.
+    let reflowed =
+        pb::BlockRowsResponse { revision: 1, row_count: 16, first_row: 0, rows: rows_of(1, 0..8) };
+    view.apply_rows(&requests[0], &reflowed).unwrap();
+    assert_eq!(view.block(bid(1)).unwrap().row_count, 16);
+    assert_eq!(view.index().height_of(bid(1)), Some((16 * ROW, false)));
+    assert!(!view.frame(0).visible[0].measured, "the UI is told to lay the block out again");
+    assert_heights_fresh(&view);
+    view.validate().unwrap();
+}
+
+#[test]
+fn a_new_row_count_at_the_same_revision_voids_the_measured_height() {
+    let mut view = subscribed(0, vec![info(1, 8), active(2, 4)]);
+    assert!(view.set_measured(bid(1), 1, 99));
+    assert!(view.set_measured(bid(2), 1, 55));
+
+    // `block_changed` with the same revision and the same count: the height stands.
+    let touched = pb::BlockInfo { updated_ms: 5, ..info(1, 8) };
+    view.apply_delta(&delta(1, vec![changed(touched)])).unwrap();
+    assert_eq!(view.index().height_of(bid(1)), Some((99, true)));
+    // The same revision laid out with another count: void.
+    view.apply_delta(&delta(2, vec![changed(info(1, 12))])).unwrap();
+    assert_eq!(view.index().height_of(bid(1)), Some((12 * ROW, false)));
+
+    // A `rows` op that changes the count without a new revision: void as well.
+    let grown = rows_from(2, 1, 1, 4, rows_of(2, 4..6), 6);
+    view.apply_delta(&delta(3, vec![grown])).unwrap();
+    assert_eq!(view.index().height_of(bid(2)), Some((6 * ROW, false)));
+    // One that changes neither: the height stands.
+    assert!(view.set_measured(bid(2), 1, 77));
+    let rewritten = rows_from(2, 1, 1, 0, rows_of(2, 0..1), 6);
+    view.apply_delta(&delta(4, vec![rewritten])).unwrap();
+    assert_eq!(view.index().height_of(bid(2)), Some((77, true)));
+    view.validate().unwrap();
+}
+
+// ---- expansion is the user's (review finding 8) -----------------------------------------
+
+#[test]
+fn an_expanded_block_stays_expanded_whatever_the_daemon_sends() {
+    let mut view = subscribed(0, vec![info(1, 1_000), active(2, 1)]);
+    assert!(view.set_expanded(bid(1), true));
+    assert!(view.set_expanded(bid(2), true));
+
+    // A delta with new metadata and a new revision.
+    let moved = pb::BlockInfo { revision: 2, updated_ms: 9, ..info(1, 1_000) };
+    view.apply_delta(&delta(1, vec![changed(moved)])).unwrap();
+    assert_eq!(view.hidden_rows(bid(1)), None);
+    // A reflow at the same revision.
+    let reflowed = pb::BlockInfo { revision: 2, ..info(1, 2_000) };
+    view.apply_delta(&delta(2, vec![changed(reflowed)])).unwrap();
+    assert_eq!(view.hidden_rows(bid(1)), None);
+    assert_eq!(view.index().height_of(bid(1)), Some((2_000 * ROW, false)));
+
+    // An active block the user expanded grows past the limit and finishes: not collapsed.
+    let burst = rows_op(2, 2, 1, rows_of(2, 1..300), 300);
+    let finished = pb::BlockInfo { revision: 3, ..info(2, 300) };
+    view.apply_delta(&delta(3, vec![burst, changed(finished)])).unwrap();
+    assert_eq!(view.hidden_rows(bid(2)), None);
+
+    // A snapshot keeps the choice for the blocks that are still there.
+    let again = pb::BlockInfo { revision: 7, ..info(1, 3_000) };
+    view.apply_subscribe(&snapshot(9, vec![again, info(3, 1_000)])).unwrap();
+    assert_eq!(view.hidden_rows(bid(1)), None);
+    assert_eq!(view.hidden_rows(bid(3)), Some(5..995), "a block the user did not expand");
+
+    // Collapsing again is the user's choice too.
+    assert!(view.set_expanded(bid(1), false));
+    assert_eq!(view.hidden_rows(bid(1)), Some(5..2_995));
+    view.validate().unwrap();
+}

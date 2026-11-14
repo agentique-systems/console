@@ -111,7 +111,7 @@ fn a_revision_change_keeps_rows_when_the_delta_carries_the_new_ones() {
     load_all(&mut view, &[(1, 8)]);
     view.apply_delta(&delta(1, vec![changed(pb::BlockInfo { revision: 2, ..active(1, 8) })]))
         .unwrap();
-    view.apply_delta(&delta(2, vec![rows_op(1, 2, 7, vec![row("seven")], 8)])).unwrap();
+    view.apply_delta(&delta(2, vec![rows_from(1, 2, 2, 7, vec![row("seven")], 8)])).unwrap();
     assert_eq!(view.row(bid(1), 0), None);
     assert_eq!(view.row(bid(1), 7).map(|r| r.text.as_str()), Some("seven"));
 
@@ -189,31 +189,34 @@ fn a_response_nobody_asked_for_is_discarded() {
 
 #[test]
 fn a_malformed_row_response_is_refused_and_frees_its_slot() {
-    let mut view = subscribed(0, vec![info(1, 8)]);
-    let request = fetches(&view.frame(0).requests).remove(0);
-    let mut too_many = answer(1, 1, 8, &request);
-    too_many.rows.push(row("extra"));
-    too_many.row_count = 9;
-    assert_eq!(
-        view.apply_rows(&request, &too_many),
-        Err(ViewError::RowsOutOfRange { first_row: 0, rows: 9, limit: 8 })
-    );
-    assert_eq!((view.row(bid(1), 0), view.inflight_fetches()), (None, 0));
-
-    let request = fetches(&view.frame(0).requests).remove(0);
-    let mut beyond = answer(1, 1, 8, &request);
-    beyond.first_row = 4;
-    assert_eq!(
-        view.apply_rows(&request, &beyond),
-        Err(ViewError::RowsOutOfRange { first_row: 4, rows: 8, limit: 8 })
-    );
-    let request = fetches(&view.frame(0).requests).remove(0);
-    let mut overflow = answer(1, 1, 8, &request);
-    overflow.first_row = u64::MAX;
-    assert!(view.apply_rows(&request, &overflow).is_err());
-    assert_eq!(view.row_cache_bytes(), 0);
-    assert_eq!(view.stats().rejected_messages, 3);
-    assert!(view.is_live(), "a bad row response does not put the document in doubt");
+    // Each case: a response to the request for rows 0..8 of a block of 8 rows.
+    let refused = |change: &dyn Fn(&mut pb::BlockRowsResponse)| {
+        let mut view = subscribed(0, vec![info(1, 8)]);
+        let request = fetches(&view.frame(0).requests).remove(0);
+        assert_eq!((request.first_row, request.max_rows), (0, 8));
+        let mut response = answer(1, 1, 8, &request);
+        change(&mut response);
+        let error = view.apply_rows(&request, &response).unwrap_err();
+        assert_eq!((view.row(bid(1), 0), view.inflight_fetches()), (None, 0));
+        assert_eq!(view.row_cache_bytes(), 0);
+        assert_eq!(view.stats().rejected_messages, 1);
+        assert!(view.is_live(), "a bad row response does not put the document in doubt");
+        error
+    };
+    // More rows than were asked for.
+    let too_many = refused(&|response| {
+        response.rows.push(row("extra"));
+        response.row_count = 9;
+    });
+    assert_eq!(too_many, ViewError::RowsOutOfRange { first_row: 0, rows: 9, limit: 8 });
+    // Rows past the response's own row count.
+    let beyond = refused(&|response| response.row_count = 5);
+    assert_eq!(beyond, ViewError::RowsOutOfRange { first_row: 0, rows: 8, limit: 5 });
+    // Other rows than were asked for (contract C-1.2: `first_row` equals the request's).
+    let elsewhere = refused(&|response| response.first_row = 4);
+    assert_eq!(elsewhere, ViewError::UnrequestedRows { asked: 0, got: 4 });
+    let far_away = refused(&|response| response.first_row = u64::MAX);
+    assert_eq!(far_away, ViewError::UnrequestedRows { asked: 0, got: u64::MAX });
 }
 
 #[test]
@@ -230,28 +233,24 @@ fn fetches_in_flight_are_not_repeated_and_are_capped() {
     assert_eq!(starts(&first), vec![0, 8, 16, 24], "no more than the cap of four");
     assert_eq!(view.inflight_fetches(), 4);
     // In flight: nothing is asked twice, and the cap leaves no room for more.
-    assert!(view.frame(0).requests.is_empty());
-    assert!(view.frame(0).requests.is_empty());
+    assert!(idle(&mut view, 100).is_empty());
 
     // One answer frees one slot, which goes to the next missing chunk.
     view.apply_rows(&first[1], &answer(1, 1, 80, &first[1])).unwrap();
     let second = fetches(&view.frame(0).requests);
     assert_eq!(starts(&second), vec![32]);
-
-    // A failed fetch frees its slot too, and its rows are asked for again.
-    view.fetch_failed(&first[0]);
-    assert_eq!(view.inflight_fetches(), 3);
-    let retry = fetches(&view.frame(0).requests);
-    assert_eq!(starts(&retry), vec![0]);
-    // A failure reported twice, or for a request the view did not make, changes nothing.
+    // An answer applied twice, or a failure reported for a request that is settled, changes
+    // nothing.
+    view.apply_rows(&first[1], &answer(1, 1, 80, &first[1])).unwrap();
     view.fetch_failed(&first[1]);
     assert_eq!(view.inflight_fetches(), 4);
 
     // Answering everything loads the block, never above the cap.
-    let pending = vec![first[2].clone(), first[3].clone(), second[0].clone(), retry[0].clone()];
+    let pending = vec![first[0].clone(), first[2].clone(), first[3].clone(), second[0].clone()];
     let answered = load_all_with_pending(&mut view, pending);
     assert_eq!(answered, 9);
     assert_eq!(view.frame(0).visible[0].loaded.len(), 80);
+    assert!(idle(&mut view, 100).is_empty(), "a loaded view asks for nothing");
 }
 
 /// Like [`load_all`], but first answers `pending`, and checks the cap after every frame.
@@ -296,4 +295,43 @@ fn a_short_response_is_followed_by_a_request_for_the_rest() {
         pb::BlockRowsResponse { revision: 1, row_count: 8, first_row: 0, rows: rows_of(1, 0..3) };
     view.apply_rows(&request, &response).unwrap();
     assert_eq!(fetch_list(&view.frame(0).requests), vec![(bid(1), 3, 5)]);
+}
+
+#[test]
+fn rows_of_another_revision_are_dropped_not_patched() {
+    // The view holds rows of revision 1. A patch for revision 5 → 6 does not apply to them
+    // (contract C-1.2 `base_revision`): they go, and only the patch's rows are in memory.
+    let mut view = subscribed(0, vec![active(1, 8)]);
+    view.scroll_to_offset(0);
+    load_all(&mut view, &[(1, 8)]);
+    assert!(view.row(bid(1), 0).is_some());
+    let patch = rows_from(1, 5, 6, 7, vec![row("seven")], 8);
+    assert_eq!(view.apply_delta(&delta(1, vec![patch])), Ok(DeltaOutcome::Applied));
+    assert_eq!(view.row(bid(1), 0), None);
+    assert_eq!(view.row(bid(1), 7).map(|r| r.text.as_str()), Some("seven"));
+    assert_eq!(view.block(bid(1)).unwrap().revision, 6);
+    // The rest is fetched again, at revision 6.
+    let request = fetches(&view.frame(0).requests).remove(0);
+    assert_eq!((request.first_row, request.max_rows), (0, 7));
+    view.apply_rows(&request, &answer(1, 6, 8, &request)).unwrap();
+
+    // A patch for the revision the view holds is applied on top: 6 → 9 in one step.
+    let patch = rows_from(1, 6, 9, 0, vec![row("zero")], 8);
+    assert_eq!(view.apply_delta(&delta(2, vec![patch])), Ok(DeltaOutcome::Applied));
+    let text = |row| view.row(bid(1), row).map(|r| r.text.as_str());
+    assert_eq!((text(0), text(1), text(7)), (Some("zero"), Some("b1r1"), Some("seven")));
+
+    // Two patches in one delta chain: 9 → 10 → 11. A patch that skips a revision does not.
+    let chain = vec![
+        rows_from(1, 9, 10, 1, vec![row("one")], 8),
+        rows_from(1, 10, 11, 2, vec![row("two")], 8),
+    ];
+    assert_eq!(view.apply_delta(&delta(3, chain)), Ok(DeltaOutcome::Applied));
+    let text = |row| view.row(bid(1), row).map(|r| r.text.as_str());
+    assert_eq!((text(0), text(1), text(2)), (Some("zero"), Some("one"), Some("two")));
+    let skipping = rows_from(1, 12, 13, 3, vec![row("three")], 8);
+    assert_eq!(view.apply_delta(&delta(4, vec![skipping])), Ok(DeltaOutcome::Applied));
+    let text = |row| view.row(bid(1), row).map(|r| r.text.as_str());
+    assert_eq!((text(0), text(2), text(3)), (None, None, Some("three")));
+    view.validate().unwrap();
 }

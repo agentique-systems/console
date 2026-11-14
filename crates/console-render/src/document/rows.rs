@@ -1,13 +1,18 @@
 //! The bounded row cache (spec §5.6 "the GUI never needs a whole history in memory").
 //!
 //! Rows are kept in **chunks** of a fixed number of rows per block. A chunk is the unit of
-//! fetching and of eviction: it carries the number of the last frame in which one of its rows
-//! was wanted or written, and when the cache is over its byte budget the chunk with the
-//! oldest such frame goes first. A block of a million rows therefore costs only the chunks
-//! around the rows on screen, and a block that is visible all the time still gives up the
-//! rows that scrolled away.
+//! fetching and of eviction. Every chunk carries the number of the last frame in which one
+//! of its rows was wanted or written, and how far it was from the viewport then. When the
+//! cache is over its byte budget, chunks go in this order: the one used longest ago first,
+//! and among chunks used in the same frame the one farthest from the viewport first.
+//!
+//! The chunks the current frame shows are **pinned**: they are never evicted, whatever the
+//! budget, because a frame that evicted its own rows would ask for them again at once. The
+//! budget therefore bounds everything that is not on screen; the cache as a whole exceeds it
+//! only when the rows on screen alone do.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
 use console_domain::BlockId;
@@ -20,7 +25,11 @@ pub(super) const MAX_CHUNK_ROWS: u32 = 65_536;
 
 /// Bytes charged for a chunk besides its slots and rows: the chunk itself and its entries in
 /// the per-block map and the eviction order.
-const CHUNK_OVERHEAD: usize = size_of::<Chunk>() + 2 * size_of::<(u64, BlockId, u64)>();
+const CHUNK_OVERHEAD: usize = size_of::<Chunk>() + 2 * size_of::<OrderKey>();
+
+/// Position of a chunk in the eviction order: frame of last use, closeness to the viewport
+/// (`u64::MAX - distance`, so that the farthest sorts first), block, chunk.
+type OrderKey = (u64, u64, BlockId, u64);
 
 /// Rows `[chunk × chunk_rows, (chunk + 1) × chunk_rows)` of one block; slot `i` is row
 /// `chunk × chunk_rows + i`. The slot table is only as long as the highest row written.
@@ -31,6 +40,8 @@ struct Chunk {
     bytes: usize,
     /// The last frame in which a row of this chunk was wanted or written.
     stamp: u64,
+    /// Distance from the viewport at that time; 0 = on screen.
+    far: u64,
 }
 
 impl Chunk {
@@ -43,6 +54,10 @@ impl Chunk {
     fn is_loaded(&self, slot: usize) -> bool {
         self.rows.get(slot).is_some_and(Option::is_some)
     }
+
+    fn key(&self, block: BlockId, index: u64) -> OrderKey {
+        (self.stamp, u64::MAX - self.far, block, index)
+    }
 }
 
 /// Rows of the blocks near the viewport, within a byte budget.
@@ -52,8 +67,10 @@ pub(super) struct RowCache {
     budget: usize,
     bytes: usize,
     blocks: HashMap<BlockId, BTreeMap<u64, Chunk>>,
-    /// Every chunk as `(stamp, block, chunk)`: the first element is the next to evict.
-    order: BTreeSet<(u64, BlockId, u64)>,
+    /// Every chunk; the first element is the next to evict.
+    order: BTreeSet<OrderKey>,
+    /// The chunks the current frame wants, loaded or not: never evicted.
+    pinned: HashSet<(BlockId, u64)>,
     evicted: u64,
 }
 
@@ -65,6 +82,7 @@ impl RowCache {
             bytes: 0,
             blocks: HashMap::new(),
             order: BTreeSet::new(),
+            pinned: HashSet::new(),
             evicted: 0,
         }
     }
@@ -77,6 +95,15 @@ impl RowCache {
     /// Bytes currently charged.
     pub(super) fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    /// Bytes charged for the chunks the current frame wants.
+    pub(super) fn pinned_bytes(&self) -> usize {
+        self.pinned
+            .iter()
+            .filter_map(|(block, index)| self.blocks.get(block)?.get(index))
+            .map(|chunk| chunk.bytes)
+            .sum()
     }
 
     /// Chunks evicted so far.
@@ -179,13 +206,15 @@ impl RowCache {
     }
 
     /// Stores `rows` as rows `first_row..` of `block`, replacing what was there, and marks
-    /// their chunks as used in frame `stamp`. Does not evict: call [`Self::enforce`].
+    /// their chunks as used in frame `stamp` at distance `far(chunk)` from the viewport
+    /// (pinned chunks are at distance 0). Does not evict: call [`Self::enforce`].
     pub(super) fn insert(
         &mut self,
         block: BlockId,
         first_row: u64,
         rows: Vec<RowData>,
         stamp: u64,
+        far: &dyn Fn(u64) -> u64,
     ) {
         if rows.is_empty() {
             return;
@@ -200,13 +229,13 @@ impl RowCache {
             let slot = (number % per_chunk) as usize;
             let room = per_chunk as usize - slot;
             let chunk = match chunks.entry(index) {
-                std::collections::btree_map::Entry::Occupied(held) => {
+                Entry::Occupied(held) => {
                     let chunk = held.into_mut();
-                    self.order.remove(&(chunk.stamp, block, index));
+                    self.order.remove(&chunk.key(block, index));
                     self.bytes -= chunk.bytes;
                     chunk
                 }
-                std::collections::btree_map::Entry::Vacant(free) => free.insert(Chunk::default()),
+                Entry::Vacant(free) => free.insert(Chunk::default()),
             };
             let mut next = slot;
             for row in rows.by_ref().take(room) {
@@ -218,9 +247,10 @@ impl RowCache {
                 next += 1;
             }
             chunk.stamp = stamp;
+            chunk.far = if self.pinned.contains(&(block, index)) { 0 } else { far(index) };
             chunk.bytes = chunk.cost();
             self.bytes += chunk.bytes;
-            self.order.insert((stamp, block, index));
+            self.order.insert(chunk.key(block, index));
             number = number.saturating_add((next - slot) as u64);
             if number == u64::MAX {
                 break;
@@ -228,18 +258,26 @@ impl RowCache {
         }
     }
 
-    /// Marks the chunks holding rows of `range` as used in frame `stamp`.
-    pub(super) fn touch(&mut self, block: BlockId, range: Range<u64>, stamp: u64) {
+    /// A new frame begins: nothing is pinned until the frame says what it wants.
+    pub(super) fn begin_frame(&mut self) {
+        self.pinned.clear();
+    }
+
+    /// The frame `stamp` shows rows `range` of `block`: pins their chunks, loaded or not,
+    /// and marks the loaded ones as used now, on screen.
+    pub(super) fn want(&mut self, block: BlockId, range: Range<u64>, stamp: u64) {
         if range.is_empty() {
             return;
         }
+        let (first, last) = (range.start / self.chunk_rows, (range.end - 1) / self.chunk_rows);
+        self.pinned.extend((first..=last).map(|index| (block, index)));
         let Some(chunks) = self.blocks.get_mut(&block) else { return };
-        let last = (range.end - 1) / self.chunk_rows;
-        for (&index, chunk) in chunks.range_mut(range.start / self.chunk_rows..=last) {
-            if chunk.stamp != stamp {
-                self.order.remove(&(chunk.stamp, block, index));
+        for (&index, chunk) in chunks.range_mut(first..=last) {
+            if chunk.stamp != stamp || chunk.far != 0 {
+                self.order.remove(&chunk.key(block, index));
                 chunk.stamp = stamp;
-                self.order.insert((stamp, block, index));
+                chunk.far = 0;
+                self.order.insert(chunk.key(block, index));
             }
         }
     }
@@ -252,7 +290,7 @@ impl RowCache {
         // Chunks wholly at or after the new end. A partly kept chunk stays in the map.
         let dead = chunks.split_off(&if keep == 0 { boundary } else { boundary + 1 });
         for (index, chunk) in dead {
-            self.order.remove(&(chunk.stamp, block, index));
+            self.order.remove(&chunk.key(block, index));
             self.bytes -= chunk.bytes;
         }
         if keep > 0
@@ -273,23 +311,34 @@ impl RowCache {
     pub(super) fn drop_block(&mut self, block: BlockId) -> bool {
         let Some(chunks) = self.blocks.remove(&block) else { return false };
         for (index, chunk) in chunks {
-            self.order.remove(&(chunk.stamp, block, index));
+            self.order.remove(&chunk.key(block, index));
             self.bytes -= chunk.bytes;
         }
         true
     }
 
-    /// Drops everything.
+    /// Drops every row. What the frame wants stays pinned.
     pub(super) fn clear(&mut self) {
         self.blocks.clear();
         self.order.clear();
         self.bytes = 0;
     }
 
-    /// Evicts least-recently-used chunks until the cache is within its budget.
+    /// Evicts chunks, in eviction order and skipping the pinned ones, until the cache is
+    /// within its budget or only pinned chunks are left.
     pub(super) fn enforce(&mut self) {
+        if self.bytes <= self.budget {
+            return;
+        }
+        // Pinned chunks met on the way; they go back into the order.
+        let mut kept = Vec::new();
         while self.bytes > self.budget {
-            let Some((_, block, index)) = self.order.pop_first() else { break };
+            let Some(key) = self.order.pop_first() else { break };
+            let (_, _, block, index) = key;
+            if self.pinned.contains(&(block, index)) {
+                kept.push(key);
+                continue;
+            }
             let Some(chunks) = self.blocks.get_mut(&block) else { continue };
             if let Some(chunk) = chunks.remove(&index) {
                 self.bytes -= chunk.bytes;
@@ -299,13 +348,15 @@ impl RowCache {
                 self.blocks.remove(&block);
             }
         }
+        self.order.extend(kept);
     }
 
-    /// Checks the cache's own bookkeeping; for tests.
+    /// Checks the cache's own bookkeeping and its bound; for tests.
     #[cfg(test)]
     pub(super) fn validate(&self) -> Result<(), String> {
         let mut bytes = 0usize;
         let mut count = 0usize;
+        let mut unpinned = 0usize;
         for (block, chunks) in &self.blocks {
             if chunks.is_empty() {
                 return Err(format!("block {block} has an empty chunk map"));
@@ -317,11 +368,12 @@ impl RowCache {
                 if chunk.rows.len() as u64 > self.chunk_rows {
                     return Err(format!("chunk {index} of {block}: too many slots"));
                 }
-                if !self.order.contains(&(chunk.stamp, *block, *index)) {
+                if !self.order.contains(&chunk.key(*block, *index)) {
                     return Err(format!("chunk {index} of {block}: not in the eviction order"));
                 }
                 bytes += chunk.bytes;
                 count += 1;
+                unpinned += usize::from(!self.pinned.contains(&(*block, *index)));
             }
         }
         if bytes != self.bytes {
@@ -329,6 +381,12 @@ impl RowCache {
         }
         if count != self.order.len() {
             return Err(format!("{count} chunks, {} in the eviction order", self.order.len()));
+        }
+        if self.bytes > self.budget && unpinned > 0 {
+            return Err(format!(
+                "{} bytes held against a budget of {} with {unpinned} chunks that could go",
+                self.bytes, self.budget
+            ));
         }
         Ok(())
     }

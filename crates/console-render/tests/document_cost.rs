@@ -92,6 +92,7 @@ fn info(n: u64) -> pb::BlockInfo {
         line_count: ROWS_PER_BLOCK,
         row_count: ROWS_PER_BLOCK,
         command: None,
+        cursor: None,
     }
 }
 
@@ -105,13 +106,16 @@ fn settled_view(blocks: u64) -> DocumentView {
 
     // The snapshot arrives in pages, as it would over frames of bounded size.
     let numbers: Vec<u64> = (0..blocks).collect();
-    let mut pages = numbers.chunks(8_192).peekable();
-    while let Some(page) = pages.next() {
+    let mut pages = numbers.chunks(8_192).enumerate().peekable();
+    while let Some((number, page)) = pages.next() {
         let response = pb::DocumentSubscribeResponse {
             snapshot: true,
             resume_seq: 1,
             blocks: page.iter().map(|n| info(*n)).collect(),
             more: pages.peek().is_some(),
+            alt_screen: None,
+            page: number as u32,
+            total_blocks: blocks,
         };
         view.apply_subscribe(&response).expect("a valid snapshot page");
     }
@@ -148,6 +152,7 @@ fn settled_view(blocks: u64) -> DocumentView {
 #[derive(Debug, Clone, Copy)]
 struct Cost {
     node_visits: u64,
+    block_visits: u64,
     allocated_bytes: usize,
     allocations: usize,
     visible_blocks: usize,
@@ -163,10 +168,12 @@ fn frame_cost(view: &mut DocumentView) -> Cost {
     for step in 0..4 {
         view.scroll_by(if step % 2 == 0 { ROW as i64 } else { -(ROW as i64) });
         view.index().reset_node_visits();
+        view.reset_block_visits();
         let (bytes, calls) = (BYTES.get(), CALLS.get());
         let plan = view.frame(15 * ROW);
         let cost = Cost {
             node_visits: 0,
+            block_visits: 0,
             allocated_bytes: BYTES.get() - bytes,
             allocations: CALLS.get() - calls,
             visible_blocks: plan.visible.len(),
@@ -175,7 +182,11 @@ fn frame_cost(view: &mut DocumentView) -> Cost {
         };
         assert!(plan.requests.is_empty(), "a settled view asks for nothing: {:?}", plan.requests);
         drop(plan);
-        let cost = Cost { node_visits: view.index().node_visits(), ..cost };
+        let cost = Cost {
+            node_visits: view.index().node_visits(),
+            block_visits: view.block_visits(),
+            ..cost
+        };
         if best.is_none_or(|best| cost.allocated_bytes < best.allocated_bytes) {
             best = Some(cost);
         }
@@ -211,6 +222,18 @@ fn a_frame_costs_the_visible_blocks_plus_log_n() {
         "{} visits for 100,000 blocks against {} for 1,000",
         large.node_visits,
         small.node_visits
+    );
+
+    // Block metadata: the block table is the other structure as large as the document. Every
+    // access to it is counted, an iteration once per block it yields, so a pass over the
+    // history shows here even if it allocates nothing. A frame looks each visible block up a
+    // fixed number of times and no other block at all.
+    assert_eq!(large.block_visits, small.block_visits);
+    assert!(
+        large.block_visits <= 2 * large.visible_blocks as u64,
+        "{} block-table visits for {} visible blocks",
+        large.block_visits,
+        large.visible_blocks
     );
 
     // Allocations: the frame's own lists (visible blocks, their rows). Nothing in them

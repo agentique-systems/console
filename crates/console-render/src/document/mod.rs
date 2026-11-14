@@ -3,7 +3,7 @@
 //!
 //! A [`DocumentView`] is the "subscription coordinator → presentation models" stage of the
 //! rendering pipeline (spec §7.2). It applies the daemon's subscribe responses and delta
-//! stream (`session.proto`, contract C-1.0), keeps the metadata of every block and a bounded
+//! stream (`session.proto`, contract C-1.2), keeps the metadata of every block and a bounded
 //! cache of rows near the viewport, drives the [`HeightIndex`](crate::HeightIndex) and the
 //! [`Viewport`](crate::Viewport), and says what to ask the daemon for. It performs no I/O and
 //! knows nothing about GPUI: the UI paints the [`FramePlan`] it is handed, and the transport
@@ -22,10 +22,10 @@
 //! apply_rows(&mut self, &pb::BlockRowsRequest, &pb::BlockRowsResponse) -> Result<(), ViewError>
 //! fetch_failed(&mut self, &pb::BlockRowsRequest)
 //! connection_reset(&mut self)
-//! subscribe_request(&self) -> pb::DocumentSubscribeRequest
 //!
 //! // from the UI
 //! frame(&mut self, overdraw: u64) -> FramePlan<'_>
+//! sync_state(&self) -> SyncState                    // Live | Subscribing | Failed { reason }
 //! set_layout(&mut self, cols, row_height, key)      set_viewport_height(&mut self, height)
 //! set_measured(&mut self, block, revision, height) -> bool
 //! set_expanded(&mut self, block, expanded) -> bool
@@ -37,7 +37,8 @@
 //! row(block, row) -> Option<&RowData>                   cursor(block) -> Option<CursorData>
 //! hidden_rows(block) -> Option<Range<u64>>              alt_screen() -> Option<&AltScreenView>
 //! index() -> &HeightIndex    viewport() -> &Viewport    viewport_mut() -> &mut Viewport
-//! last_seq() -> u64   is_live() -> bool   stats() -> ViewStats
+//! last_seq() -> u64   is_live() -> bool   subscribe_request() -> pb::DocumentSubscribeRequest
+//! stats() -> ViewStats   memory() -> MemoryReport   block_visits() -> u64
 //! row_cache_bytes() -> usize   inflight_fetches() -> usize
 //! ```
 //!
@@ -46,7 +47,7 @@
 //! ```
 //! use console_domain::DocumentId;
 //! use console_render::LayoutKey;
-//! use console_render::document::{DocumentView, Request, ViewLimits};
+//! use console_render::document::{DocumentView, Request, SyncState, ViewLimits};
 //!
 //! let key = LayoutKey { width_cols: 120, metrics: 1 };
 //! let mut view = DocumentView::new(DocumentId::new(), 120, 20, key, ViewLimits::default());
@@ -64,6 +65,7 @@
 //! // A new view asks to subscribe and has nothing to paint.
 //! assert!(matches!(plan.requests.as_slice(), [Request::Subscribe(_)]));
 //! assert!(plan.visible.is_empty() && plan.alt_screen.is_none());
+//! assert_eq!(view.sync_state(), SyncState::Subscribing);
 //! ```
 //!
 //! # What the UI does each frame
@@ -77,6 +79,8 @@
 //!    [`FramePlan::visible`] at `top - top_offset`, with the rows in `loaded`.
 //! 4. Report the height of every block it laid out whose `measured` is false with
 //!    [`DocumentView::set_measured`].
+//! 5. Show [`DocumentView::sync_state`] when it is not `Live`: `Subscribing` is "loading" or
+//!    "reconnecting", `Failed { reason }` is an error the view does not leave by itself.
 //!
 //! # What the transport does
 //!
@@ -84,12 +88,19 @@
 //!   [`Request::FetchRows`] have responses; `SetWindow`'s carries nothing.
 //! - Hands a `BlockRowsResponse` to `apply_rows` **together with its request**, and calls
 //!   `fetch_failed` when a fetch gets an error or no reply: a fetch that is never settled
-//!   holds one of the [`ViewLimits::max_inflight_fetches`] slots.
+//!   holds one of the [`ViewLimits::max_inflight_fetches`] slots. Each request is settled
+//!   once, and never after `connection_reset`: the view tells requests apart by what they
+//!   ask for, so a response delivered late can settle a newer request for the same rows
+//!   (its rows are then discarded for their revision, and asked for again after a wait).
 //! - Delivers deltas and responses **in the order the daemon sent them**. A row response is
-//!   accepted only when its revision is the block's revision at the moment it is applied.
-//! - Delivers only the pages of the latest subscribe request. On a new connection it calls
-//!   `connection_reset` before anything else; the next frame then subscribes from
-//!   `last_seq`.
+//!   stored only when its revision is the block's revision at the moment it is applied,
+//!   which contract C-1.2 guarantees for messages applied in wire order.
+//! - Should deliver only the pages of the latest subscribe request. The view does not
+//!   depend on it for correctness: pages that do not form one complete, consistent snapshot
+//!   are refused whole.
+//! - On a new connection it calls `connection_reset` before anything else; the next frame
+//!   then subscribes from `last_seq`. The same call makes a view that gave up
+//!   ([`SyncState::Failed`]) try again.
 //! - On [`DeltaOutcome::Gap`] or an error from `apply_delta` it does nothing special: the
 //!   next frame's requests contain the new subscribe request.
 //!
@@ -98,42 +109,61 @@
 //! - **Sequence (spec §6.5 "Reliability").** A delta is applied only when its `seq` is
 //!   `last_seq + 1`, and then as a whole. After a gap the view converges from the subscribe
 //!   response: a replay continues, a snapshot replaces the block list.
-//! - **Rows and revisions (spec §7.2 "revision keys").** A `rows` op patches a block: the
-//!   rows it lists are replaced, the row count is set, and the rows the view already holds
-//!   stay valid. When a `block_changed` raises a block's revision and the same delta carries
-//!   no `rows` op for that block at that revision or later, the view drops the block's rows
-//!   and fetches them again. A daemon therefore invalidates all rows of a block (reflow,
-//!   compaction when the block finishes) by sending `block_changed` alone.
-//! - **Memory (spec §5.6).** Block metadata is kept for every block. Rows are kept in chunks
-//!   of [`ViewLimits::fetch_chunk_rows`] within [`ViewLimits::row_cache_bytes`]; the chunk
-//!   that was least recently on screen (or written) is evicted first.
+//! - **Refusals.** A malformed delta or subscribe response is refused whole. The view then
+//!   subscribes with `force_snapshot`, so the refused delta is not replayed. A second
+//!   refusal before 64 further deltas were applied ends in [`SyncState::Failed`]: no request
+//!   is made until `connection_reset`. A peer whose messages the view cannot read therefore
+//!   costs one snapshot, not one per message.
+//! - **Rows and revisions (spec §7.2 "revision keys").** The rows the view holds for a block
+//!   are always of the block's current revision. A `rows` op patches them when they are of
+//!   its `base_revision` and drops them first when they are not. A delta that raises a
+//!   block's revision without bringing its rows there (a `block_changed` alone: reflow,
+//!   compaction when the block finishes) drops the block's rows; they are fetched again.
+//! - **Memory (spec §5.6).** Block metadata is kept for every block, up to
+//!   [`ViewLimits::max_blocks`]; its strings are capped ([`MAX_KIND_ID_BYTES`],
+//!   [`MAX_COMMAND_BYTES`], [`MAX_PATH_BYTES`]). Rows are kept in chunks of
+//!   [`ViewLimits::fetch_chunk_rows`] within [`ViewLimits::row_cache_bytes`]; the chunk used
+//!   longest ago is evicted first, and of chunks used in the same frame the one farthest
+//!   from the viewport. Rows the current frame shows are never evicted. The alt screen is
+//!   capped by [`MAX_ALT_SCREEN_ROWS`] and [`MAX_ALT_SCREEN_ROW_BYTES`]. A snapshot being
+//!   received is capped by its announced size and by `max_blocks`. [`DocumentView::memory`]
+//!   reports every part.
 //! - **Fetching.** A frame asks for the missing rows of the visible blocks, one request per
-//!   chunk, never twice for a chunk in flight, never more than the in-flight limit.
+//!   chunk, never twice for a chunk in flight, never more than the in-flight limit. A chunk
+//!   whose fetch brought no row (it failed, was refused, was for another revision, or was
+//!   empty) is asked for again only when the block's revision or row count, the width, or
+//!   the connection has changed, or after [`FETCH_RETRY_BASE_FRAMES`] frames, doubling up to
+//!   [`FETCH_RETRY_MAX_FRAMES`]. A view with nothing new to show asks for nothing.
 //! - **Window (spec §6.5).** Following output, the window is the newest blocks; otherwise the
 //!   visible blocks plus [`ViewLimits::margin_blocks`] on each side. It moves only when the
 //!   visible blocks come within half the margin of its edge.
+//! - **Heights (spec §5.6).** A measured height is dropped when the block's revision, its row
+//!   count, the way it is shown, the width, or the layout key changes.
 //! - **Auto-collapse (spec §4.6).** A closed block with more rows than
 //!   [`ViewLimits::collapse_limit_rows`] is shown as a head preview, one row for the hidden
 //!   rows, and a tail preview, until it is expanded.
-//! - **Clear (spec §5.5 item 4).** `scroll_block_to_top` anchors the viewport at the block
-//!   and turns follow-output off when more than a viewport of content follows the block's
-//!   top. Otherwise (the usual case: the block is the new prompt) the viewport keeps
-//!   following and the frame shows the block at the top edge with blank space below, until
-//!   the content fills the viewport.
-//! - **Alt screen (spec §5.7).** Kept beside the block list; never in the height index.
-//! - **Faulty peers.** No message can make the view panic or allocate more than the message
-//!   itself warrants: see [`ViewError`] and [`ViewStats`].
+//! - **Clear (spec §5.5 item 4).** `scroll_block_to_top` goes to
+//!   [`Viewport::scroll_block_to_top`](crate::Viewport::scroll_block_to_top): the block is at
+//!   the top edge; when less than a viewport of content follows it, the viewport keeps
+//!   following and the space below is blank.
+//! - **Alt screen (spec §5.7).** Kept beside the block list; never in the height index. A
+//!   snapshot carries it in full.
+//! - **Faulty peers.** No message can make the view panic or hold more than the limits
+//!   above: see [`ViewError`], [`ViewStats`], and [`MemoryReport`].
 
+mod blocks;
 mod rows;
 mod types;
 mod view;
 mod wire;
 
 pub use types::{
-    AltScreenView, BlockView, ColorData, CursorData, CursorShapeData, DeltaOutcome, FramePlan,
-    Request, RowData, RunData, ViewError, ViewLimits, ViewStats, VisibleRows,
+    AltScreenView, BlockView, ColorData, CursorData, CursorShapeData, DeltaOutcome,
+    FETCH_RETRY_BASE_FRAMES, FETCH_RETRY_MAX_FRAMES, FramePlan, MAX_ALT_SCREEN_ROW_BYTES,
+    MAX_ALT_SCREEN_ROWS, MAX_COMMAND_BYTES, MAX_KIND_ID_BYTES, MAX_PATH_BYTES, MemoryReport,
+    Request, RowData, RunData, SyncState, ViewError, ViewLimits, ViewStats, VisibleRows,
 };
-pub use view::{DocumentView, MAX_ALT_SCREEN_ROWS};
+pub use view::DocumentView;
 
 #[cfg(test)]
 mod tests;
