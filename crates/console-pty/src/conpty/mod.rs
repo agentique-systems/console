@@ -6,8 +6,9 @@
 //!   per-session Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), and returns the session
 //!   with its [`OutputReader`] and [`InputWriter`].
 //!
-//! The bindings are direct `windows`-crate calls (ADR-018). M1 puts this module behind the
-//! cross-platform PTY trait.
+//! The bindings are direct `windows`-crate calls (ADR-018). The product path is the
+//! cross-platform `console_pty::Pty`, which is built on this module; the module stays public
+//! for the ConPTY measurements and for tests that need a specific build.
 //!
 //! ConPTY is not a byte-transparent channel (spec §5.3 "ConPTY caveat"). What each build does
 //! to the byte stream is measured by this crate's `conpty` integration tests and recorded in
