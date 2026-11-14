@@ -1,0 +1,117 @@
+# Console
+
+Console is a native desktop development environment built in Rust with GPUI: a fast,
+terminal-compatible shell experience with built-in multiplexing backed by a daemon.
+Its primary content model is a typed block stream of commands, output, and rich content,
+not one global character grid. Windows, Linux, and macOS are equal tier-1 platforms,
+including first-class WSL2 sessions on Windows.
+
+The specification is the source of truth: [`docs/spec/Console_Specification_v1.2.md`](docs/spec/Console_Specification_v1.2.md).
+Decisions are in [`docs/decisions/`](docs/decisions/), progress in [`docs/progress/STATUS.md`](docs/progress/STATUS.md).
+
+**Status:** Milestone 0 (foundations). There is nothing to use yet. Commands marked
+"from M0-xx" below start working when that work package lands.
+
+## Prerequisites
+
+Building needs only Git, Rust, and the platform's native C toolchain (spec §11.4). No WSL2,
+MSYS2, Git Bash, PowerShell 7, or Make is required.
+
+| Platform | Install once |
+|---|---|
+| Windows 10 22H2+ / 11 | [Git](https://git-scm.com), [rustup](https://rustup.rs), and the Visual Studio Build Tools (or Visual Studio) with the "Desktop development with C++" workload: MSVC compiler plus a Windows 10/11 SDK. |
+| macOS 13+ | Xcode Command Line Tools (`xcode-select --install`) and [rustup](https://rustup.rs). |
+| Linux (glibc) | Git, a C toolchain, and [rustup](https://rustup.rs). Debian/Ubuntu: `sudo apt-get install -y git build-essential pkg-config`. |
+
+Linux only, and only for the GUI crates: GPUI needs system packages. Debian/Ubuntu:
+
+```sh
+sudo apt-get install -y libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxkbcommon-x11-dev libvulkan1
+```
+
+rustup installs the pinned toolchain from `rust-toolchain.toml` by itself the first time
+`cargo` runs in the repository.
+
+## Clone, bootstrap, build, test
+
+The commands are the same in every shell on every platform.
+
+```sh
+git clone https://github.com/agentique-systems/console.git
+cd console
+
+cargo xtask bootstrap    # checks the toolchain; installs cargo-nextest and cargo-deny (user-level)
+cargo xtask conpty       # Windows only: fetch the pinned ConPTY build (from M0-04)
+
+cargo build              # everything except the GUI crates
+cargo test               # or: cargo nextest run
+cargo xtask ci           # the full gate that CI runs
+```
+
+`cargo xtask bootstrap` never needs Administrator or root rights and never edits `PATH`.
+`cargo xtask bootstrap --check` only reports what is missing.
+
+The GUI crates (`console-ui`, `console`) are not built by default because GPUI is heavy:
+
+```sh
+cargo build -p console          # the desktop application (from M0-07)
+cargo xtask ci --gui            # the gate for the GUI crates
+```
+
+## Run a development instance
+
+Development builds use the `dev` channel: their own pipe or socket name and their own data
+directory, so they never touch the sessions of an installed Console (spec §11.4 "Debugging").
+Both programs run in the foreground, so a debugger can attach.
+
+```sh
+cargo run -p consoled -- --foreground --channel dev    # the daemon (from M0-06)
+cargo run -p console -- --channel dev                  # the application (from M0-07; talks to the daemon from M0-10)
+```
+
+## The gate
+
+`cargo xtask ci` runs, in this order, and stops at the first failure:
+
+| Step | Command |
+|---|---|
+| `fmt` | `cargo fmt --all --check` |
+| `clippy` | `cargo clippy --all-targets -- -D warnings` |
+| `nextest` | `cargo nextest run --profile ci` |
+| `deny` | `cargo deny check licenses advisories bans` |
+| `hygiene` | `cargo xtask hygiene` |
+
+Options: `-p <crate>` (repeatable) limits clippy and the tests to some crates, `--gui` adds
+the GUI crates, `--skip <step>` skips a step.
+
+`cargo xtask hygiene` checks the repository rules mechanically (`--fix-hints` explains how to
+fix each kind of violation):
+
+- no symbolic links, no names that differ only in case, no names Windows cannot create,
+  paths of at most 140 characters;
+- LF line endings in shell scripts, and the required `.gitattributes` rules;
+- OS-specific `cfg` only in the adapter crates (`console-platform`, `console-pty`,
+  `console-wsl`) and the GPUI glue (spec §11.1 rule 4);
+- the crate dependency direction of spec §12 (domain and protocol crates have no GPUI and
+  no I/O; daemon crates have no GPUI; GUI crates have no PTY, store, or VT library);
+- no `todo!()`, no untagged `unimplemented!()`, and no `#[ignore]` without a
+  `// STATUS: <reason>` comment.
+
+CI runs the same two commands on Windows, Linux, and macOS: [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+
+## Repository layout
+
+```text
+apps/console        GPUI application and CLI
+apps/consoled       per-user daemon that owns sessions
+crates/             console-domain, console-protocol, console-platform, console-pty, ...
+xtask/              cargo xtask: bootstrap, ci, hygiene, conpty (Rust only)
+integration-tests/  behaviour across crates
+benchmarks/         the spec §2.4 metrics
+docs/               spec, decisions (ADRs), progress
+scripts/            orchestration for the resource-limited agent machine; not needed to build or test (ADR-017)
+```
+
+## Licence
+
+MIT OR Apache-2.0 ([`LICENSE-MIT`](LICENSE-MIT), [`LICENSE-APACHE`](LICENSE-APACHE)).
