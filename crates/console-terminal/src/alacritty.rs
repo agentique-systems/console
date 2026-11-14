@@ -42,8 +42,8 @@ use alacritty_terminal::vte::ansi::{
 use unicode_width::UnicodeWidthChar;
 
 use crate::screen::{
-    Attrs, Color, CursorShape, CursorState, MIN_COLS, MIN_ROWS, Modes, MouseEncoding,
-    MouseTracking, Row, RowBuilder, ScreenError, ScreenOptions, Scrolled, Style, VtScreen,
+    Attrs, Color, CursorShape, CursorState, MAX_PENDING_ROWS, Modes, MouseEncoding, MouseTracking,
+    Row, RowBuilder, ScreenError, ScreenOptions, Scrolled, Style, VtScreen, clamp_size, next_piece,
 };
 
 const ESC: u8 = 0x1b;
@@ -112,7 +112,8 @@ struct Dims {
 
 impl Dims {
     fn new(cols: u16, rows: u16) -> Self {
-        Self { cols: usize::from(cols.max(MIN_COLS)), rows: usize::from(rows.max(MIN_ROWS)) }
+        let (cols, rows) = clamp_size(cols, rows);
+        Self { cols: usize::from(cols), rows: usize::from(rows) }
     }
 }
 
@@ -178,12 +179,13 @@ impl OscGuard {
                     None => pos = bytes.len(),
                 },
                 GuardState::Esc => {
-                    // The parser stays in its escape state over C0 controls and DEL.
+                    // The parser leaves its escape state on CAN, SUB, and the printable
+                    // bytes 0x20..=0x7E. It stays in it over every other byte: C0 controls,
+                    // another ESC, DEL, and all bytes from 0x80.
                     self.state = match bytes[pos] {
                         b']' => GuardState::Osc(0),
-                        CAN | SUB => GuardState::Other,
-                        0x00..=0x1f | 0x7f => GuardState::Esc,
-                        _ => GuardState::Other,
+                        CAN | SUB | 0x20..=0x7e => GuardState::Other,
+                        _ => GuardState::Esc,
                     };
                     pos += 1;
                 }
@@ -719,35 +721,9 @@ impl fmt::Debug for AlacrittyScreen {
     }
 }
 
-impl VtScreen for AlacrittyScreen {
-    fn new(cols: u16, rows: u16, options: ScreenOptions) -> Result<Self, ScreenError> {
-        let replies = Replies::default();
-        let config = Config {
-            scrolling_history: HISTORY_LIMIT,
-            kitty_keyboard: options.kitty_keyboard,
-            // Clipboard access needs the policy of spec §13.2 first.
-            osc52: Osc52::Disabled,
-            ..Config::default()
-        };
-        let term = Term::new(config, &Dims::new(cols, rows), replies.clone());
-        Ok(Self {
-            term,
-            parser: Processor::new(),
-            guard: OscGuard::default(),
-            carry: Utf8Carry::default(),
-            ext: Ext {
-                replies,
-                scrolled: Vec::new(),
-                cleared: false,
-                sync: false,
-                x10_mouse: false,
-                kitty_keyboard: options.kitty_keyboard,
-                keyboard_depth: [0, 0],
-            },
-        })
-    }
-
-    fn feed(&mut self, mut bytes: &[u8]) {
+impl AlacrittyScreen {
+    /// Processes one piece of input completely and harvests the rows it scrolled off.
+    fn feed_piece(&mut self, mut bytes: &[u8]) {
         let Self { term, parser, guard, carry, ext } = self;
         let mut parse = |piece: &[u8]| {
             guard.filter(piece, |slice| {
@@ -776,6 +752,48 @@ impl VtScreen for AlacrittyScreen {
             carry.len = rest.len();
         }
         harvest(term, &mut ext.scrolled);
+    }
+}
+
+impl VtScreen for AlacrittyScreen {
+    fn new(cols: u16, rows: u16, options: ScreenOptions) -> Result<Self, ScreenError> {
+        let replies = Replies::default();
+        let config = Config {
+            scrolling_history: HISTORY_LIMIT,
+            kitty_keyboard: options.kitty_keyboard,
+            // Clipboard access needs the policy of spec §13.2 first.
+            osc52: Osc52::Disabled,
+            ..Config::default()
+        };
+        let term = Term::new(config, &Dims::new(cols, rows), replies.clone());
+        Ok(Self {
+            term,
+            parser: Processor::new(),
+            guard: OscGuard::default(),
+            carry: Utf8Carry::default(),
+            ext: Ext {
+                replies,
+                scrolled: Vec::new(),
+                cleared: false,
+                sync: false,
+                x10_mouse: false,
+                kitty_keyboard: options.kitty_keyboard,
+                keyboard_depth: [0, 0],
+            },
+        })
+    }
+
+    fn feed(&mut self, bytes: &[u8]) -> usize {
+        let mut consumed = 0;
+        while consumed < bytes.len() {
+            if consumed > 0 && self.ext.scrolled.len() >= MAX_PENDING_ROWS {
+                break;
+            }
+            let piece = next_piece(&bytes[consumed..]);
+            self.feed_piece(&bytes[consumed..consumed + piece]);
+            consumed += piece;
+        }
+        consumed
     }
 
     fn resize(&mut self, cols: u16, rows: u16) {
@@ -911,10 +929,116 @@ mod tests {
         assert_eq!(guard_output(&[&stream]), expected);
         let chunks: Vec<&[u8]> = stream.chunks(4099).collect();
         assert_eq!(guard_output(&chunks), expected);
-        // The parser stays in its escape state over C0 controls, so the guard must too.
+        // The parser stays in its escape state over C0 controls, DEL, and 8-bit bytes, so the
+        // guard must too.
+        for prefix in [&b"\x1b\xff]0;"[..], b"\x1b\x7f\x80\x9c]0;", b"\x1b\x00\x1b\xc3\xa9]0;"] {
+            let mut stream = prefix.to_vec();
+            stream.extend_from_slice(&payload);
+            assert_eq!(
+                guard_output(&[&stream]).len(),
+                prefix.len() - 2 + MAX_OSC_BYTES,
+                "{prefix:?}"
+            );
+        }
         let mut sneaky = b"\x1b\n]0;".to_vec();
         sneaky.extend_from_slice(&payload);
         assert_eq!(guard_output(&[&sneaky]).len(), 3 + MAX_OSC_BYTES);
+    }
+
+    /// Reports whether the parser dispatched an OSC.
+    #[derive(Default)]
+    struct OscProbe {
+        dispatched: bool,
+    }
+
+    impl alacritty_terminal::vte::Perform for OscProbe {
+        fn osc_dispatch(&mut self, _params: &[&[u8]], _bell_terminated: bool) {
+            self.dispatched = true;
+        }
+    }
+
+    /// Whether the library's parser is inside an OSC string after `stream`: only then does a
+    /// BEL dispatch an OSC.
+    fn parser_is_in_osc_string(stream: &[u8]) -> bool {
+        let mut parser: alacritty_terminal::vte::Parser = alacritty_terminal::vte::Parser::new();
+        parser.advance(&mut OscProbe::default(), stream);
+        let mut probe = OscProbe::default();
+        parser.advance(&mut probe, &[BEL]);
+        probe.dispatched
+    }
+
+    #[test]
+    fn guard_follows_the_parser_over_eight_bit_bytes() {
+        for stream in [
+            &b"\x1b]"[..],
+            b"\x1b\xff]",
+            b"\x1b\x7f]",
+            b"\x1b\x80\x9c]",
+            b"\x1b\x00\x1f]",
+            b"\x1b\x1b]",
+            b"\x1b\xc3\xa9]",
+        ] {
+            assert!(parser_is_in_osc_string(stream), "{stream:?}");
+            let mut guard = OscGuard::default();
+            guard.filter(stream, |_| {});
+            assert!(matches!(guard.state, GuardState::Osc(_)), "{stream:?}");
+        }
+        for stream in [
+            &b"\x1b ]"[..],
+            b"\x1b[]",
+            b"\x1b\x18]",
+            b"\x1b\x1a]",
+            b"]",
+            b"\x1b]\x07",
+            b"\x1b]\x18",
+        ] {
+            assert!(!parser_is_in_osc_string(stream), "{stream:?}");
+            let mut guard = OscGuard::default();
+            guard.filter(stream, |_| {});
+            assert!(!matches!(guard.state, GuardState::Osc(_)), "{stream:?}");
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig {
+            cases: 4000,
+            ..proptest::prelude::ProptestConfig::default()
+        })]
+
+        /// The guard is inside an OSC string exactly when the library's parser is, whatever
+        /// the bytes are. If the guard were outside while the parser is inside, the parser's
+        /// unbounded OSC buffer would be reachable (spec §5.6).
+        #[test]
+        fn guard_state_matches_the_parser(
+            stream in proptest::collection::vec(
+                proptest::prop_oneof![
+                    6 => proptest::strategy::Just(ESC),
+                    4 => proptest::strategy::Just(b']'),
+                    2 => proptest::strategy::Just(BEL),
+                    1 => proptest::strategy::Just(CAN),
+                    1 => proptest::strategy::Just(SUB),
+                    1 => proptest::strategy::Just(0x7f_u8),
+                    1 => proptest::strategy::Just(b'X'),
+                    3 => 0x00_u8..0x20,
+                    3 => 0x20_u8..0x7f,
+                    4 => 0x80_u8..=0xff,
+                    2 => proptest::sample::select(b"[P_X^Y;0123 ".to_vec()),
+                ],
+                0..24,
+            ),
+            cut in proptest::prelude::any::<usize>(),
+        ) {
+            let mut guard = OscGuard::default();
+            let mut forwarded = Vec::new();
+            let (first, second) = stream.split_at(cut % (stream.len() + 1));
+            guard.filter(first, |slice| forwarded.extend_from_slice(slice));
+            guard.filter(second, |slice| forwarded.extend_from_slice(slice));
+            proptest::prop_assert_eq!(&forwarded, &stream);
+            proptest::prop_assert_eq!(
+                matches!(guard.state, GuardState::Osc(_)),
+                parser_is_in_osc_string(&stream)
+            );
+        }
     }
 
     #[test]
@@ -952,8 +1076,8 @@ mod tests {
 
         // The adapter does not lose it.
         let mut screen = AlacrittyScreen::new(10, 2, ScreenOptions::default()).unwrap();
-        screen.feed(b"\xc3");
-        screen.feed(b"\xa9a\xc3\xa9");
+        screen.feed_all(b"\xc3");
+        screen.feed_all(b"\xa9a\xc3\xa9");
         assert_eq!(screen.row(0).text, "éaé");
     }
 

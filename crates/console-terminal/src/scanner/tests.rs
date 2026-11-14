@@ -23,13 +23,31 @@ fn push_vt(out: &mut Vec<Ev>, bytes: &[u8]) {
     }
 }
 
-fn push(out: &mut Vec<Ev>, chunk: Chunk<'_>) {
-    match chunk {
-        Chunk::Vt(bytes) => {
-            assert!(!bytes.is_empty(), "the scanner never yields an empty VT chunk");
-            push_vt(out, bytes);
+/// Collects the chunks of one feed.
+///
+/// Every marker must be preceded by a chunk of its own that holds the single `CAN` standing in
+/// for the removed sequence. That is asserted here for every test, and the `CAN` is left out
+/// of the collected events, so that expectations read like the input stream.
+fn collect(out: &mut Vec<Ev>, feed: Feed<'_>) {
+    let chunks: Vec<Chunk<'_>> = feed.collect();
+    for (index, chunk) in chunks.iter().enumerate() {
+        match chunk {
+            Chunk::Vt(bytes) => {
+                assert!(!bytes.is_empty(), "the scanner never yields an empty VT chunk");
+                let stands_in =
+                    *bytes == [CAN] && matches!(chunks.get(index + 1), Some(Chunk::Marker(_)));
+                if !stands_in {
+                    push_vt(out, bytes);
+                }
+            }
+            Chunk::Marker(marker) => {
+                assert!(
+                    index > 0 && chunks[index - 1] == Chunk::Vt(&[CAN]),
+                    "no CAN chunk before {marker:?}"
+                );
+                out.push(Ev::M(marker.clone()));
+            }
         }
-        Chunk::Marker(marker) => out.push(Ev::M(marker)),
     }
 }
 
@@ -38,16 +56,19 @@ fn scan_parts(scanner: &mut MarkerScanner, parts: &[&[u8]]) -> Vec<Ev> {
     let bound = scanner.limits.max_osc_payload.max(scanner.limits.max_apc_payload) + SCAN_OVERHEAD;
     let mut out = Vec::new();
     for part in parts {
-        for chunk in scanner.feed(part) {
-            push(&mut out, chunk);
-        }
+        collect(&mut out, scanner.feed(part));
         assert!(scanner.buffered() <= bound, "held {} bytes, bound {bound}", scanner.buffered());
     }
     let tail = scanner.finish();
-    if let Some(marker) = tail.oversized {
-        out.push(Ev::M(marker));
+    match tail.oversized {
+        Some(marker) => {
+            // The CAN that stands in for the dropped sequence comes first.
+            assert_eq!(tail.vt.first(), Some(&CAN), "no CAN in the tail of {marker:?}");
+            out.push(Ev::M(marker));
+            push_vt(&mut out, &tail.vt[1..]);
+        }
+        None => push_vt(&mut out, &tail.vt),
     }
-    push_vt(&mut out, &tail.vt);
     out
 }
 
@@ -347,22 +368,16 @@ fn oversized_payload_is_not_buffered() {
     let block = [b'x'; 1024];
     let total = 8 * 1024;
 
-    for chunk in scanner.feed(b"\x1b]133;D;") {
-        push(&mut events, chunk);
-    }
+    collect(&mut events, scanner.feed(b"\x1b]133;D;"));
     for _ in 0..total {
-        for chunk in scanner.feed(&block) {
-            push(&mut events, chunk);
-        }
+        collect(&mut events, scanner.feed(&block));
         assert!(scanner.buffered() <= bound);
     }
     assert_eq!(scanner.buffered(), 0, "nothing is held while dropping");
     assert!(scanner.hold.capacity() <= 2 * bound, "capacity {}", scanner.hold.capacity());
     assert_eq!(events, vec![], "the report comes with the terminator");
 
-    for chunk in scanner.feed(b"\x07visible") {
-        push(&mut events, chunk);
-    }
+    collect(&mut events, scanner.feed(b"\x07visible"));
     let dropped = 8 + total * 1024 + 1;
     assert_eq!(
         events,
@@ -487,6 +502,80 @@ fn esc_inside_a_payload() {
     assert_eq!(
         scan_parts(&mut scanner, &[b"a\x1b]133;A\x1b", b"]133;B", b"\x07c"]),
         vec![vt("a\x1b]133;A"), osc133(Osc133Kind::InputStart, ""), vt("c")]
+    );
+}
+
+/// The cut is neutral: one CAN takes the place of every removed sequence, so that the bytes
+/// before and after it cannot join into a sequence that was never in the stream.
+#[test]
+fn a_can_stands_in_for_every_removed_sequence() {
+    fn chunks(input: &[u8]) -> Vec<Chunk<'_>> {
+        // The scanner is leaked so that the chunks can outlive this helper.
+        let scanner: &'static mut MarkerScanner = Box::leak(Box::default());
+        scanner.feed(input).collect()
+    }
+    let marker = |kind| Chunk::Marker(Marker::Osc133 { kind, params: String::new() });
+    let can = Chunk::Vt(&[CAN]);
+
+    assert_eq!(
+        chunks(b"ab\x1b]133;A\x07cd"),
+        vec![Chunk::Vt(b"ab"), can.clone(), marker(Osc133Kind::PromptStart), Chunk::Vt(b"cd")]
+    );
+    assert_eq!(
+        chunks(b"\x1b]133;A\x07\x1b]133;B\x07"),
+        vec![
+            can.clone(),
+            marker(Osc133Kind::PromptStart),
+            can.clone(),
+            marker(Osc133Kind::InputStart)
+        ]
+    );
+    // `ESC`, marker, `c` must not reach the VT parser as `ESC c` (full reset).
+    assert_eq!(
+        chunks(b"\x1b\x1b]133;A\x07c"),
+        vec![Chunk::Vt(b"\x1b"), can.clone(), marker(Osc133Kind::PromptStart), Chunk::Vt(b"c")]
+    );
+    // `ESC [ 3`, marker, `1 m` must not become SGR 31.
+    assert_eq!(
+        chunks(b"\x1b[3\x1b]133;A\x071m"),
+        vec![Chunk::Vt(b"\x1b[3"), can.clone(), marker(Osc133Kind::PromptStart), Chunk::Vt(b"1m")]
+    );
+    // The two halves of a character must not join over a removed sequence either.
+    assert_eq!(
+        chunks(b"\xe4\xb8\x1b_G\x1b\\\xad"),
+        vec![
+            Chunk::Vt(b"\xe4\xb8"),
+            can.clone(),
+            Chunk::Marker(Marker::Apc { payload: b"G".to_vec() }),
+            Chunk::Vt(b"\xad")
+        ]
+    );
+    // A dropped oversized sequence is a removed sequence too.
+    let mut scanner = MarkerScanner::new(ScanLimits { max_osc_payload: 4, max_apc_payload: 4 });
+    let oversized: Vec<Chunk<'_>> = scanner.feed(b"x\x1b]7;123456\x07y").collect();
+    assert_eq!(
+        oversized,
+        vec![
+            Chunk::Vt(b"x"),
+            can.clone(),
+            Chunk::Marker(Marker::Oversized { source: MarkerSource::Osc(7), dropped: 11 }),
+            Chunk::Vt(b"y")
+        ]
+    );
+    // An input CAN right before a marker stays in the stream as well.
+    assert_eq!(
+        chunks(b"\x18\x1b]133;A\x07"),
+        vec![Chunk::Vt(b"\x18"), can.clone(), marker(Osc133Kind::PromptStart)]
+    );
+    // At the end of the stream the CAN of a dropped sequence is in the tail.
+    let mut scanner = MarkerScanner::new(ScanLimits { max_osc_payload: 4, max_apc_payload: 4 });
+    assert_eq!(scanner.feed(b"\x1b]7;123456").count(), 0);
+    assert_eq!(
+        scanner.finish(),
+        Tail {
+            vt: vec![CAN],
+            oversized: Some(Marker::Oversized { source: MarkerSource::Osc(7), dropped: 10 })
+        }
     );
 }
 

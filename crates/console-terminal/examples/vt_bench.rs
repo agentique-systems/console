@@ -140,9 +140,13 @@ fn throughput<S: VtScreen>(data: &[u8]) -> Result<(f64, usize), String> {
     let mut harvested = 0;
     let start = Instant::now();
     for piece in data.chunks(64 * 1024) {
-        screen.feed(piece);
-        harvested += screen.take_scrolled_rows().rows.len();
-        drop(screen.take_replies());
+        let mut rest = piece;
+        while !rest.is_empty() {
+            let used = screen.feed(rest);
+            rest = &rest[used..];
+            harvested += screen.take_scrolled_rows().rows.len();
+            drop(screen.take_replies());
+        }
     }
     let seconds = start.elapsed().as_secs_f64();
     Ok((mib(data.len() as f64) / seconds, harvested))
@@ -167,12 +171,12 @@ fn bench_backend<S: VtScreen>(name: &str, ascii: &[u8], sgr: &[u8]) -> Result<()
     );
     report_memory("1,000 idle screens", heap_before, process_before);
     for screen in &mut screens {
-        screen.feed(b"$ echo hello\r\nhello\r\n");
+        screen.feed_all(b"$ echo hello\r\nhello\r\n");
     }
     report_memory("1,000 screens after two lines each", heap_before, process_before);
     for screen in &mut screens {
         for _ in 0..40 {
-            screen.feed(b"a line that scrolls off the top of the screen\r\n");
+            screen.feed_all(b"a line that scrolls off the top of the screen\r\n");
         }
         drop(screen.take_scrolled_rows());
     }
@@ -194,7 +198,7 @@ fn bench_backend<S: VtScreen>(name: &str, ascii: &[u8], sgr: &[u8]) -> Result<()
 
     // 3. Memory growth of one screen after 100,000 lines with harvesting.
     let mut screen = S::new(80, 24, ScreenOptions::default()).map_err(|e| e.to_string())?;
-    screen.feed(b"warm up\r\n");
+    screen.feed_all(b"warm up\r\n");
     let heap_before = live();
     let process_before = process_memory();
     let mut harvested = 0;
@@ -204,7 +208,7 @@ fn bench_backend<S: VtScreen>(name: &str, ascii: &[u8], sgr: &[u8]) -> Result<()
         line.clear();
         // Writing to a String cannot fail.
         let _ = write!(line, "line {index:06} of the sustained output test, 80 columns wide\r\n");
-        screen.feed(line.as_bytes());
+        screen.feed_all(line.as_bytes());
         if index % 64 == 63 {
             harvested += screen.take_scrolled_rows().rows.len();
         }

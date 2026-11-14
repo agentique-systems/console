@@ -19,6 +19,12 @@
 //!   (§5.4 rule 5). APC payloads are returned as raw bytes.
 //! * Every input byte ends up in exactly one place: a [`Chunk::Vt`] slice, a marker, or the
 //!   dropped count of a [`Marker::Oversized`]. Nothing is reordered (§5.3 invariants).
+//! * **The cut is neutral.** In place of every removed sequence the VT stream gets one `CAN`
+//!   (0x18), yielded as its own chunk right before the marker. The `ESC` of the removed
+//!   sequence would have cancelled whatever escape sequence or character the VT parser was in
+//!   the middle of; the `CAN` does the same. Without it the bytes on both sides of the cut
+//!   could join into a sequence that was never in the stream: `ESC`, a marker, `c` would be a
+//!   full reset. The `CAN` goes to the screen that was active before the marker.
 
 use std::cell::OnceCell;
 use std::mem;
@@ -27,6 +33,9 @@ const ESC: u8 = 0x1b;
 const BEL: u8 = 0x07;
 const CAN: u8 = 0x18;
 const SUB: u8 = 0x1a;
+
+/// The `CAN` that takes the place of a removed sequence in the VT stream.
+const CUT: &[u8] = &[CAN];
 
 /// A lone `ESC` that was held back at the end of a feed and turned out to be VT data.
 const LONE_ESC: &[u8] = &[ESC];
@@ -156,14 +165,17 @@ impl Marker {
 pub enum Chunk<'a> {
     /// Bytes for the VT library. Chunk boundaries carry no meaning.
     Vt(&'a [u8]),
-    /// A marker that occurred exactly here in the stream.
+    /// A marker that occurred exactly here in the stream. The chunk before it is always a
+    /// `Vt` chunk holding the single `CAN` that stands in for the removed sequence.
     Marker(Marker),
 }
 
 /// What is left in a scanner at the end of its stream; see [`MarkerScanner::finish`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Tail {
-    /// Bytes of an unterminated sequence. They belong to the VT stream.
+    /// Bytes for the VT stream: those of an unterminated sequence, or, when `oversized` is
+    /// set, the `CAN` that stands in for the dropped sequence (followed by an `ESC` if the
+    /// stream ended with one).
     pub vt: Vec<u8>,
     /// Report for an oversized sequence that was still being dropped.
     pub oversized: Option<Marker>,
@@ -194,7 +206,8 @@ enum State {
 ///
 /// OSC 133, OSC 7, the Console-private OSC 7711 (ADR-008), and APC are always intercepted;
 /// further OSC numbers (OSC 9 for the `9;9` working directory of `cmd.exe`) are added with
-/// [`MarkerScanner::with_extra_osc`]. Every other sequence passes through byte for byte.
+/// [`MarkerScanner::with_extra_osc`]. Every other sequence passes through byte for byte. The
+/// only byte the scanner adds is one `CAN` in place of each removed sequence.
 #[derive(Debug)]
 pub struct MarkerScanner {
     limits: ScanLimits,
@@ -242,7 +255,7 @@ impl MarkerScanner {
             pos: 0,
             vt_start: 0,
             seq_start: 0,
-            queued: None,
+            queued: [None, None],
             done: false,
         }
     }
@@ -261,6 +274,7 @@ impl MarkerScanner {
         let mut vt = mem::take(&mut self.hold);
         let oversized = match state {
             State::Discard { source, dropped, esc } => {
+                vt.push(CAN);
                 if esc {
                     // The trailing ESC was not part of the dropped sequence yet.
                     vt.push(ESC);
@@ -295,8 +309,8 @@ pub struct Feed<'a> {
     vt_start: usize,
     /// Start of the pending sequence within `input` (0 when it began in an earlier feed).
     seq_start: usize,
-    /// A chunk to yield before scanning continues.
-    queued: Option<Chunk<'a>>,
+    /// Chunks to yield, in this order, before scanning continues.
+    queued: [Option<Chunk<'a>>; 2],
     done: bool,
 }
 
@@ -354,6 +368,18 @@ impl<'a> Feed<'a> {
         }
     }
 
+    /// Yields `before`, then the `CAN` that stands in for the removed sequence, then `marker`.
+    fn emit_marker(&mut self, before: &'a [u8], marker: Marker) -> Chunk<'a> {
+        let marker = Chunk::Marker(marker);
+        if before.is_empty() {
+            self.queued = [Some(marker), None];
+            Chunk::Vt(CUT)
+        } else {
+            self.queued = [Some(Chunk::Vt(CUT)), Some(marker)];
+            Chunk::Vt(before)
+        }
+    }
+
     /// The pending sequence ends at `self.pos` (terminator consumed) and becomes `marker`.
     fn complete(&mut self, build: impl FnOnce(&[u8]) -> Marker) -> Chunk<'a> {
         let end = self.pos;
@@ -367,12 +393,7 @@ impl<'a> Feed<'a> {
         };
         self.vt_start = end;
         *self.state = State::Ground;
-        if before.is_empty() {
-            Chunk::Marker(marker)
-        } else {
-            self.queued = Some(Chunk::Marker(marker));
-            Chunk::Vt(before)
-        }
+        self.emit_marker(before, marker)
     }
 
     /// The payload exceeded its limit at `self.pos`: drop what was read and keep dropping.
@@ -389,7 +410,7 @@ impl<'a> Feed<'a> {
     fn end_discard(&mut self, source: MarkerSource, dropped: usize) -> Chunk<'a> {
         self.vt_start = self.pos;
         *self.state = State::Ground;
-        Chunk::Marker(Marker::Oversized { source, dropped })
+        self.emit_marker(&[], Marker::Oversized { source, dropped })
     }
 
     /// End of `input`: yield the remaining VT run and keep an unfinished sequence for later.
@@ -471,7 +492,7 @@ impl<'a> Feed<'a> {
                 return Some(self.end_discard(source, dropped + 2));
             }
             // The ESC starts a new sequence; it is not part of the dropped one.
-            let marker = Chunk::Marker(Marker::Oversized { source, dropped });
+            let first = self.emit_marker(&[], Marker::Oversized { source, dropped });
             *self.state = State::Esc;
             if self.pos == 0 {
                 self.hold.push(ESC);
@@ -481,7 +502,7 @@ impl<'a> Feed<'a> {
                 self.seq_start = self.pos - 1;
                 self.vt_start = self.pos - 1;
             }
-            return Some(marker);
+            return Some(first);
         }
 
         let bel_terminates = matches!(source, MarkerSource::Osc(_));
@@ -515,7 +536,7 @@ impl<'a> Iterator for Feed<'a> {
     type Item = Chunk<'a>;
 
     fn next(&mut self) -> Option<Chunk<'a>> {
-        if let Some(chunk) = self.queued.take() {
+        if let Some(chunk) = self.queued[0].take().or_else(|| self.queued[1].take()) {
             return Some(chunk);
         }
         if self.done {

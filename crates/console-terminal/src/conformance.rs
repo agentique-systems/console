@@ -9,8 +9,8 @@
 use proptest::prelude::*;
 
 use crate::screen::{
-    Attrs, Color, CursorShape, MIN_COLS, MIN_ROWS, Modes, MouseEncoding, MouseTracking, Row,
-    ScreenOptions, Style, VtScreen,
+    Attrs, Color, CursorShape, FEED_PIECE, MAX_COLS, MAX_PENDING_ROWS, MAX_ROWS, MIN_COLS,
+    MIN_ROWS, Modes, MouseEncoding, MouseTracking, Row, ScreenOptions, Style, VtScreen,
 };
 
 pub(crate) type CaseResult = Result<(), String>;
@@ -43,7 +43,7 @@ fn screen<S: VtScreen>(cols: u16, rows: u16) -> Result<S, String> {
 
 fn fed<S: VtScreen>(cols: u16, rows: u16, input: &str) -> Result<S, String> {
     let mut s = screen::<S>(cols, rows)?;
-    s.feed(input.as_bytes());
+    s.feed_all(input.as_bytes());
     Ok(s)
 }
 
@@ -160,7 +160,7 @@ pub(crate) fn fresh_screen<S: VtScreen>() -> CaseResult {
 pub(crate) fn cursor_addressing<S: VtScreen>() -> CaseResult {
     let mut s = screen::<S>(20, 10)?;
     let mut step = |input: &str, expected: (u16, u16)| -> CaseResult {
-        s.feed(input.as_bytes());
+        s.feed_all(input.as_bytes());
         ensure_eq!(pos(&s), expected, "after {input:?}");
         Ok(())
     };
@@ -191,14 +191,14 @@ pub(crate) fn cursor_position_report<S: VtScreen>() -> CaseResult {
     let mut s = fed::<S>(20, 10, "\x1b[5;10H\x1b[6n")?;
     ensure_eq!(replies(&mut s), "\x1b[5;10R", "CPR");
     ensure_eq!(replies(&mut s), "", "replies are handed out once");
-    s.feed(b"\x1b[5n");
+    s.feed_all(b"\x1b[5n");
     ensure_eq!(replies(&mut s), "\x1b[0n", "DSR 5");
-    s.feed(b"\x1b[H\x1b[6n\x1b[2;2H\x1b[6n");
+    s.feed_all(b"\x1b[H\x1b[6n\x1b[2;2H\x1b[6n");
     ensure_eq!(replies(&mut s), "\x1b[1;1R\x1b[2;2R", "replies keep their order");
     // A reply split over two feeds.
-    s.feed(b"\x1b[6");
+    s.feed_all(b"\x1b[6");
     ensure_eq!(replies(&mut s), "", "incomplete query");
-    s.feed(b"n");
+    s.feed_all(b"n");
     ensure_eq!(replies(&mut s), "\x1b[2;2R", "query completed by the next feed");
     Ok(())
 }
@@ -208,7 +208,7 @@ pub(crate) fn device_attributes<S: VtScreen>() -> CaseResult {
     let mut s = fed::<S>(20, 5, "\x1b[c")?;
     let da1 = replies(&mut s);
     ensure!(da1.starts_with("\x1b[?") && da1.ends_with('c'), "DA1 reply {da1:?}");
-    s.feed(b"\x1b[>c");
+    s.feed_all(b"\x1b[>c");
     let da2 = replies(&mut s);
     ensure!(da2.starts_with("\x1b[>") && da2.ends_with('c'), "DA2 reply {da2:?}");
     Ok(())
@@ -217,7 +217,7 @@ pub(crate) fn device_attributes<S: VtScreen>() -> CaseResult {
 fn numbered_rows<S: VtScreen>(cols: u16, rows: u16) -> Result<S, String> {
     let mut s = screen::<S>(cols, rows)?;
     for row in 0..rows {
-        s.feed(format!("\x1b[{};1HL{row}", row + 1).as_bytes());
+        s.feed_all(format!("\x1b[{};1HL{row}", row + 1).as_bytes());
     }
     Ok(s)
 }
@@ -225,25 +225,25 @@ fn numbered_rows<S: VtScreen>(cols: u16, rows: u16) -> Result<S, String> {
 /// Spec §5.5 item 1: scroll regions act on the per-block screen.
 pub(crate) fn scroll_regions<S: VtScreen>() -> CaseResult {
     let mut s = numbered_rows::<S>(10, 6)?;
-    s.feed(b"\x1b[2;4r");
+    s.feed_all(b"\x1b[2;4r");
     ensure_eq!(pos(&s), (0, 0), "DECSTBM homes the cursor");
 
-    s.feed(b"\x1b[4;1H\n");
+    s.feed_all(b"\x1b[4;1H\n");
     ensure_eq!(texts(&s), strings(&["L0", "L2", "L3", "", "L4", "L5"]), "LF at region bottom");
     ensure_eq!(pos(&s), (3, 0), "cursor stays at the region bottom");
 
-    s.feed(b"\x1b[2;1H\x1bM");
+    s.feed_all(b"\x1b[2;1H\x1bM");
     ensure_eq!(texts(&s), strings(&["L0", "", "L2", "L3", "L4", "L5"]), "RI at region top");
 
-    s.feed(b"\x1b[2S");
+    s.feed_all(b"\x1b[2S");
     ensure_eq!(texts(&s), strings(&["L0", "L3", "", "", "L4", "L5"]), "SU inside the region");
-    s.feed(b"\x1b[1T");
+    s.feed_all(b"\x1b[1T");
     ensure_eq!(texts(&s), strings(&["L0", "", "L3", "", "L4", "L5"]), "SD inside the region");
 
     ensure!(s.take_scrolled_rows().rows.is_empty(), "a region below row 0 scrolls nothing off");
 
     // With the region reset, a line feed on the last row scrolls the whole screen.
-    s.feed(b"\x1b[r\x1b[6;1H\n");
+    s.feed_all(b"\x1b[r\x1b[6;1H\n");
     ensure_eq!(texts(&s), strings(&["", "L3", "", "L4", "L5", ""]), "LF with the full region");
     ensure_eq!(texts_of(&s.take_scrolled_rows().rows), strings(&["L0"]), "scrolled-off row");
     Ok(())
@@ -257,11 +257,11 @@ fn texts_of(rows: &[Row]) -> Vec<String> {
 pub(crate) fn origin_mode<S: VtScreen>() -> CaseResult {
     let mut s = fed::<S>(10, 6, "\x1b[2;4r\x1b[?6h")?;
     ensure_eq!(pos(&s), (1, 0), "DECOM homes to the region top");
-    s.feed(b"\x1b[2;3H");
+    s.feed_all(b"\x1b[2;3H");
     ensure_eq!(pos(&s), (2, 2), "CUP is relative to the region");
-    s.feed(b"\x1b[99;1H");
+    s.feed_all(b"\x1b[99;1H");
     ensure_eq!(pos(&s), (3, 0), "CUP cannot leave the region");
-    s.feed(b"\x1b[?6l\x1b[1;1H");
+    s.feed_all(b"\x1b[?6l\x1b[1;1H");
     ensure_eq!(pos(&s), (0, 0), "absolute addressing after DECOM reset");
     Ok(())
 }
@@ -277,30 +277,30 @@ pub(crate) fn origin_mode_cursor_report<S: VtScreen>() -> CaseResult {
 pub(crate) fn erase_operations<S: VtScreen>() -> CaseResult {
     let mut s = fed::<S>(10, 4, "abcdefgh\x1b[1;4H\x1b[K")?;
     ensure_eq!(s.row(0).text, "abc", "EL 0");
-    s.feed(b"\x1b[2;1Habcdefgh\x1b[2;4H\x1b[1K");
+    s.feed_all(b"\x1b[2;1Habcdefgh\x1b[2;4H\x1b[1K");
     ensure_eq!(s.row(1).text, "    efgh", "EL 1");
-    s.feed(b"\x1b[3;1Hxyz\x1b[2K");
+    s.feed_all(b"\x1b[3;1Hxyz\x1b[2K");
     ensure_eq!(s.row(2).text, "", "EL 2");
-    s.feed(b"\x1b[4;1Habcdefgh\x1b[4;3H\x1b[2X");
+    s.feed_all(b"\x1b[4;1Habcdefgh\x1b[4;3H\x1b[2X");
     ensure_eq!(s.row(3).text, "ab  efgh", "ECH");
     ensure_eq!(pos(&s), (3, 2), "ECH does not move the cursor");
-    s.feed(b"\x1b[4;1H\x1b[2P");
+    s.feed_all(b"\x1b[4;1H\x1b[2P");
     ensure_eq!(s.row(3).text, "  efgh", "DCH");
-    s.feed(b"\x1b[3@");
+    s.feed_all(b"\x1b[3@");
     ensure_eq!(s.row(3).text, "     efgh", "ICH");
 
     let mut s = numbered_rows::<S>(10, 4)?;
-    s.feed(b"\x1b[2;2H\x1b[J");
+    s.feed_all(b"\x1b[2;2H\x1b[J");
     ensure_eq!(texts(&s), strings(&["L0", "L", "", ""]), "ED 0");
 
     let mut s = numbered_rows::<S>(10, 4)?;
-    s.feed(b"\x1b[3;1H\x1b[1J");
+    s.feed_all(b"\x1b[3;1H\x1b[1J");
     ensure_eq!(texts(&s), strings(&["", "", " 2", "L3"]), "ED 1");
 
     let mut s = numbered_rows::<S>(10, 4)?;
-    s.feed(b"\x1b[2;1H\x1b[L");
+    s.feed_all(b"\x1b[2;1H\x1b[L");
     ensure_eq!(texts(&s), strings(&["L0", "", "L1", "L2"]), "IL");
-    s.feed(b"\x1b[M");
+    s.feed_all(b"\x1b[M");
     ensure_eq!(texts(&s), strings(&["L0", "L1", "L2", ""]), "DL");
     ensure!(s.take_scrolled_rows().rows.is_empty(), "IL and DL scroll nothing off");
     Ok(())
@@ -309,7 +309,7 @@ pub(crate) fn erase_operations<S: VtScreen>() -> CaseResult {
 /// ED 1 with the cursor on the second row erases the first row too.
 pub(crate) fn erase_above_from_second_row<S: VtScreen>() -> CaseResult {
     let mut s = numbered_rows::<S>(10, 4)?;
-    s.feed(b"\x1b[2;1H\x1b[1J");
+    s.feed_all(b"\x1b[2;1H\x1b[1J");
     ensure_eq!(texts(&s), strings(&["", " 1", "L2", "L3"]), "ED 1 on the second row");
     Ok(())
 }
@@ -324,9 +324,23 @@ pub(crate) fn insert_mode<S: VtScreen>() -> CaseResult {
 /// Spec §5.5 item 4: ED 2 during a command clears that block's screen.
 pub(crate) fn erase_display_clears_screen<S: VtScreen>() -> CaseResult {
     let mut s = numbered_rows::<S>(10, 4)?;
-    s.feed(b"\x1b[2;3H\x1b[2J");
+    s.feed_all(b"\x1b[2;3H\x1b[2J");
     ensure_eq!(texts(&s), strings(&["", "", "", ""]), "ED 2");
     ensure_eq!(pos(&s), (1, 2), "ED 2 does not move the cursor");
+    Ok(())
+}
+
+/// Spec §5.5 item 4: clearing the screen at the prompt must not delete what was on it. The
+/// rows that ED 2 erases become history, in order.
+pub(crate) fn erase_display_keeps_rows_as_history<S: VtScreen>() -> CaseResult {
+    let mut s = numbered_rows::<S>(10, 4)?;
+    s.feed_all(b"\x1b[2J");
+    ensure_eq!(
+        texts_of(&s.take_scrolled_rows().rows),
+        strings(&["L0", "L1", "L2", "L3"]),
+        "rows moved into history by ED 2"
+    );
+    ensure_eq!(texts(&s), strings(&["", "", "", ""]), "screen after ED 2");
     Ok(())
 }
 
@@ -334,7 +348,7 @@ pub(crate) fn erase_display_clears_screen<S: VtScreen>() -> CaseResult {
 pub(crate) fn erase_scrollback_clears_history<S: VtScreen>() -> CaseResult {
     let mut s = screen::<S>(10, 3)?;
     for line in 0..10 {
-        s.feed(format!("l{line}\r\n").as_bytes());
+        s.feed_all(format!("l{line}\r\n").as_bytes());
     }
     let first = s.take_scrolled_rows();
     ensure!(!first.cleared, "no clear yet");
@@ -345,13 +359,13 @@ pub(crate) fn erase_scrollback_clears_history<S: VtScreen>() -> CaseResult {
     );
 
     // Three more rows scroll off, then the program clears the scrollback.
-    s.feed(b"m0\r\nm1\r\nm2\r\n\x1b[3J");
+    s.feed_all(b"m0\r\nm1\r\nm2\r\n\x1b[3J");
     let second = s.take_scrolled_rows();
     ensure!(second.cleared, "ED 3 is reported");
     ensure!(second.rows.is_empty(), "rows scrolled off before ED 3 are gone: {:?}", second.rows);
     ensure_eq!(texts(&s), strings(&["m1", "m2", ""]), "ED 3 leaves the screen alone");
 
-    s.feed(b"n\r\n");
+    s.feed_all(b"n\r\n");
     let third = s.take_scrolled_rows();
     ensure!(!third.cleared, "the flag is reported once");
     ensure_eq!(texts_of(&third.rows), strings(&["m1"]), "rows after ED 3");
@@ -384,7 +398,7 @@ pub(crate) fn autowrap_and_soft_wrap_flags<S: VtScreen>() -> CaseResult {
     ensure_eq!(pos(&s), (0, 9), "cursor stays on the last column");
     ensure!(s.cursor().pending_wrap, "wrap is pending");
     ensure!(!s.row(0).wrapped, "a full row is not soft-wrapped yet");
-    s.feed(b"\r\nx");
+    s.feed_all(b"\r\nx");
     ensure_eq!(
         shape(&rows_of(&s)),
         vec![("0123456789".to_owned(), false), ("x".to_owned(), false)],
@@ -569,9 +583,9 @@ pub(crate) fn utf8_split_across_feeds<S: VtScreen>() -> CaseResult {
         for first in 0..=bytes.len() {
             for second in first..=bytes.len() {
                 let mut s = screen::<S>(20, 2)?;
-                s.feed(&bytes[..first]);
-                s.feed(&bytes[first..second]);
-                s.feed(&bytes[second..]);
+                s.feed_all(&bytes[..first]);
+                s.feed_all(&bytes[first..second]);
+                s.feed_all(&bytes[second..]);
                 ensure_eq!(
                     s.row(0).text,
                     whole.row(0).text,
@@ -702,23 +716,23 @@ pub(crate) fn sgr_colon_subparameters<S: VtScreen>() -> CaseResult {
 /// and cursor afterwards. The alternate screen never produces scrolled rows.
 pub(crate) fn alt_screen_1049<S: VtScreen>() -> CaseResult {
     let mut s = fed::<S>(10, 4, "main1\r\nmain2")?;
-    s.feed(b"\x1b[?1049h");
+    s.feed_all(b"\x1b[?1049h");
     ensure!(s.modes().alt_screen, "alt screen flag");
     ensure_eq!(texts(&s), strings(&["", "", "", ""]), "the alternate screen starts blank");
-    s.feed(b"\x1b[HALT");
+    s.feed_all(b"\x1b[HALT");
     ensure_eq!(s.row(0).text, "ALT", "text on the alternate screen");
     for _ in 0..20 {
-        s.feed(b"x\r\n");
+        s.feed_all(b"x\r\n");
     }
     ensure!(s.take_scrolled_rows().rows.is_empty(), "the alternate screen has no history");
-    s.feed(b"\x1b[?1049l");
+    s.feed_all(b"\x1b[?1049l");
     ensure!(!s.modes().alt_screen, "alt screen flag after leaving");
     ensure_eq!(texts(&s), strings(&["main1", "main2", "", ""]), "main screen is preserved");
     ensure_eq!(pos(&s), (1, 5), "cursor is restored");
     ensure!(s.take_scrolled_rows().rows.is_empty(), "nothing scrolled on the main screen");
 
     // Entering again shows a blank screen, not the old alternate content.
-    s.feed(b"\x1b[?1049h");
+    s.feed_all(b"\x1b[?1049h");
     ensure_eq!(texts(&s), strings(&["", "", "", ""]), "the alternate screen is cleared on entry");
     Ok(())
 }
@@ -727,12 +741,12 @@ pub(crate) fn alt_screen_1049<S: VtScreen>() -> CaseResult {
 pub(crate) fn alt_screen_47_and_1047<S: VtScreen>() -> CaseResult {
     for mode in [47, 1047] {
         let mut s = fed::<S>(10, 3, "main")?;
-        s.feed(format!("\x1b[?{mode}h").as_bytes());
+        s.feed_all(format!("\x1b[?{mode}h").as_bytes());
         ensure!(s.modes().alt_screen, "mode {mode}: alt screen flag");
         ensure_eq!(s.row(0).text, "", "mode {mode}: blank alternate screen");
-        s.feed(b"\x1b[HALT");
+        s.feed_all(b"\x1b[HALT");
         ensure_eq!(s.row(0).text, "ALT", "mode {mode}: text on the alternate screen");
-        s.feed(format!("\x1b[?{mode}l").as_bytes());
+        s.feed_all(format!("\x1b[?{mode}l").as_bytes());
         ensure!(!s.modes().alt_screen, "mode {mode}: flag after leaving");
         ensure_eq!(s.row(0).text, "main", "mode {mode}: main screen is preserved");
     }
@@ -743,29 +757,29 @@ pub(crate) fn alt_screen_47_and_1047<S: VtScreen>() -> CaseResult {
 /// byte fed during an update is lost.
 pub(crate) fn synchronized_update<S: VtScreen>() -> CaseResult {
     let mut s = screen::<S>(20, 3)?;
-    s.feed(b"\x1b[?2026h");
+    s.feed_all(b"\x1b[?2026h");
     ensure!(s.modes().synchronized_update, "BSU sets the mode");
-    s.feed(b"abc");
-    s.feed(b"\x1b[?2026l");
+    s.feed_all(b"abc");
+    s.feed_all(b"\x1b[?2026l");
     ensure!(!s.modes().synchronized_update, "ESU resets the mode");
     ensure_eq!(s.row(0).text, "abc", "text fed during the update");
 
-    s.feed(b"\x1b[?20");
+    s.feed_all(b"\x1b[?20");
     ensure!(!s.modes().synchronized_update, "incomplete BSU");
-    s.feed(b"26h");
+    s.feed_all(b"26h");
     ensure!(s.modes().synchronized_update, "BSU split over two feeds");
-    s.feed(b"def\x1b[6n");
+    s.feed_all(b"def\x1b[6n");
     s.end_synchronized_update();
     ensure!(!s.modes().synchronized_update, "the timeout ends the update");
     ensure_eq!(s.row(0).text, "abcdef", "text fed before the timeout");
     ensure_eq!(replies(&mut s), "\x1b[1;7R", "a query inside an update is answered");
-    s.feed(b"\x1b[?2026l");
+    s.feed_all(b"\x1b[?2026l");
     ensure!(!s.modes().synchronized_update, "a late ESU is harmless");
 
     // ESU split over two feeds.
-    s.feed(b"\x1b[?2026h\x1b[?2026");
+    s.feed_all(b"\x1b[?2026h\x1b[?2026");
     ensure!(s.modes().synchronized_update, "BSU before a split ESU");
-    s.feed(b"l");
+    s.feed_all(b"l");
     ensure!(!s.modes().synchronized_update, "ESU split over two feeds");
     Ok(())
 }
@@ -774,7 +788,7 @@ pub(crate) fn synchronized_update<S: VtScreen>() -> CaseResult {
 pub(crate) fn synchronized_update_query<S: VtScreen>() -> CaseResult {
     let mut s = fed::<S>(20, 3, "\x1b[?2026$p")?;
     ensure_eq!(replies(&mut s), "\x1b[?2026;2$y", "DECRQM while reset");
-    s.feed(b"\x1b[?2026h\x1b[?2026$p");
+    s.feed_all(b"\x1b[?2026h\x1b[?2026$p");
     ensure_eq!(replies(&mut s), "\x1b[?2026;1$y", "DECRQM while set");
     Ok(())
 }
@@ -783,7 +797,7 @@ pub(crate) fn synchronized_update_query<S: VtScreen>() -> CaseResult {
 pub(crate) fn input_mode_flags<S: VtScreen>() -> CaseResult {
     let mut s = screen::<S>(20, 3)?;
     let mut step = |input: &str, check: fn(&Modes) -> bool, what: &str| -> CaseResult {
-        s.feed(input.as_bytes());
+        s.feed_all(input.as_bytes());
         ensure!(check(&s.modes()), "{what} after {input:?}: {:?}", s.modes());
         Ok(())
     };
@@ -804,7 +818,7 @@ pub(crate) fn input_mode_flags<S: VtScreen>() -> CaseResult {
 pub(crate) fn mouse_modes<S: VtScreen>() -> CaseResult {
     let mut s = screen::<S>(20, 3)?;
     let mut step = |input: &str, tracking: MouseTracking, encoding: MouseEncoding| -> CaseResult {
-        s.feed(input.as_bytes());
+        s.feed_all(input.as_bytes());
         let modes = s.modes();
         ensure_eq!(
             (modes.mouse_tracking, modes.mouse_encoding),
@@ -828,7 +842,7 @@ pub(crate) fn mouse_modes<S: VtScreen>() -> CaseResult {
 pub(crate) fn mouse_x10_mode<S: VtScreen>() -> CaseResult {
     let mut s = fed::<S>(20, 3, "\x1b[?9h")?;
     ensure_eq!(s.modes().mouse_tracking, MouseTracking::X10, "DECSET 9");
-    s.feed(b"\x1b[?9l");
+    s.feed_all(b"\x1b[?9l");
     ensure_eq!(s.modes().mouse_tracking, MouseTracking::Off, "DECRST 9");
     Ok(())
 }
@@ -837,17 +851,17 @@ pub(crate) fn mouse_x10_mode<S: VtScreen>() -> CaseResult {
 pub(crate) fn cursor_style<S: VtScreen>() -> CaseResult {
     let mut s = fed::<S>(20, 3, "\x1b[?25l")?;
     ensure!(!s.cursor().visible, "DECTCEM reset hides the cursor");
-    s.feed(b"\x1b[?25h");
+    s.feed_all(b"\x1b[?25h");
     ensure!(s.cursor().visible, "DECTCEM set shows the cursor");
-    s.feed(b"\x1b[5 q");
+    s.feed_all(b"\x1b[5 q");
     ensure_eq!((s.cursor().shape, s.cursor().blinking), (CursorShape::Bar, true), "DECSCUSR 5");
-    s.feed(b"\x1b[4 q");
+    s.feed_all(b"\x1b[4 q");
     ensure_eq!(
         (s.cursor().shape, s.cursor().blinking),
         (CursorShape::Underline, false),
         "DECSCUSR 4"
     );
-    s.feed(b"\x1b[2 q");
+    s.feed_all(b"\x1b[2 q");
     ensure_eq!((s.cursor().shape, s.cursor().blinking), (CursorShape::Block, false), "DECSCUSR 2");
     Ok(())
 }
@@ -858,7 +872,7 @@ pub(crate) fn kitty_keyboard_flags<S: VtScreen>() -> CaseResult {
     ensure_eq!(s.modes().kitty_keyboard, 0, "initial flags");
     ensure_eq!(replies(&mut s), "\x1b[?0u", "query with no flags");
     let mut step = |input: &str, expected: u8| -> CaseResult {
-        s.feed(input.as_bytes());
+        s.feed_all(input.as_bytes());
         ensure_eq!(s.modes().kitty_keyboard, expected, "flags after {input:?}");
         Ok(())
     };
@@ -868,9 +882,9 @@ pub(crate) fn kitty_keyboard_flags<S: VtScreen>() -> CaseResult {
     step("\x1b[=3;1u", 3)?;
     step("\x1b[=4;2u", 7)?;
     step("\x1b[=1;3u", 6)?;
-    s.feed(b"\x1b[?u");
+    s.feed_all(b"\x1b[?u");
     ensure_eq!(replies(&mut s), "\x1b[?6u", "query");
-    s.feed(b"\x1b[<9u");
+    s.feed_all(b"\x1b[<9u");
     ensure_eq!(s.modes().kitty_keyboard, 0, "popping more than was pushed");
     Ok(())
 }
@@ -879,9 +893,9 @@ pub(crate) fn kitty_keyboard_flags<S: VtScreen>() -> CaseResult {
 pub(crate) fn kitty_keyboard_per_screen_stack<S: VtScreen>() -> CaseResult {
     let mut s = fed::<S>(20, 3, "\x1b[>1u\x1b[?1049h")?;
     ensure_eq!(s.modes().kitty_keyboard, 0, "the alternate screen starts with no flags");
-    s.feed(b"\x1b[>2u");
+    s.feed_all(b"\x1b[>2u");
     ensure_eq!(s.modes().kitty_keyboard, 2, "flags pushed on the alternate screen");
-    s.feed(b"\x1b[?1049l");
+    s.feed_all(b"\x1b[?1049l");
     ensure_eq!(s.modes().kitty_keyboard, 1, "the main screen's flags come back");
     Ok(())
 }
@@ -890,14 +904,14 @@ pub(crate) fn kitty_keyboard_per_screen_stack<S: VtScreen>() -> CaseResult {
 pub(crate) fn kitty_keyboard_stack_overflow<S: VtScreen>() -> CaseResult {
     let mut s = screen::<S>(20, 3)?;
     for _ in 0..10_000 {
-        s.feed(b"\x1b[>1u");
+        s.feed_all(b"\x1b[>1u");
     }
     ensure_eq!(s.modes().kitty_keyboard, 1, "flags after 10,000 pushes");
     for _ in 0..10_000 {
-        s.feed(b"\x1b[<u");
+        s.feed_all(b"\x1b[<u");
     }
     ensure_eq!(s.modes().kitty_keyboard, 0, "flags after 10,000 pops");
-    s.feed(b"\x1b[>3u");
+    s.feed_all(b"\x1b[>3u");
     ensure_eq!(s.modes().kitty_keyboard, 3, "the stack still works");
     Ok(())
 }
@@ -910,13 +924,13 @@ pub(crate) fn tabs<S: VtScreen>() -> CaseResult {
 
     let mut s = fed::<S>(40, 3, "\x1b[5G\x1bH\r\tX")?;
     ensure_eq!(s.row(0).text, "    X", "custom tab stop (HTS)");
-    s.feed(b"\tY");
+    s.feed_all(b"\tY");
     ensure_eq!(s.row(0).text, "    X   Y", "default tab stop after a custom one");
-    s.feed(b"\x1b[Z");
+    s.feed_all(b"\x1b[Z");
     ensure_eq!(pos(&s), (0, 8), "CBT");
-    s.feed(b"\x1b[2I");
+    s.feed_all(b"\x1b[2I");
     ensure_eq!(pos(&s), (0, 24), "CHT 2");
-    s.feed(b"\x1b[3g\r\t");
+    s.feed_all(b"\x1b[3g\r\t");
     ensure_eq!(pos(&s), (0, 39), "a tab with no stops goes to the last column");
     Ok(())
 }
@@ -925,7 +939,7 @@ pub(crate) fn tabs<S: VtScreen>() -> CaseResult {
 pub(crate) fn save_and_restore_cursor<S: VtScreen>() -> CaseResult {
     let mut s = fed::<S>(20, 5, "\x1b[3;4H\x1b7\x1b[H\x1b8")?;
     ensure_eq!(pos(&s), (2, 3), "DECSC/DECRC");
-    s.feed(b"\x1b[2;2H\x1b[s\x1b[H\x1b[u");
+    s.feed_all(b"\x1b[2;2H\x1b[s\x1b[H\x1b[u");
     ensure_eq!(pos(&s), (1, 1), "CSI s / CSI u");
     Ok(())
 }
@@ -936,7 +950,7 @@ pub(crate) fn full_reset<S: VtScreen>() -> CaseResult {
     ensure_eq!(pos(&s), (0, 0), "cursor after RIS");
     ensure_eq!(texts(&s), strings(&["", "", ""]), "screen after RIS");
     ensure_eq!(s.modes(), Modes::default(), "modes after RIS");
-    s.feed(b"x");
+    s.feed_all(b"x");
     ensure_eq!(styled(&s.row(0)), vec![("x".to_owned(), Style::default())], "style after RIS");
     Ok(())
 }
@@ -958,7 +972,7 @@ pub(crate) fn scrolled_rows_in_order<S: VtScreen>() -> CaseResult {
     let mut s = screen::<S>(12, 5)?;
     let mut harvested = Vec::new();
     for chunk in input.as_bytes().chunks(7) {
-        s.feed(chunk);
+        s.feed_all(chunk);
         harvested.extend(s.take_scrolled_rows().rows);
     }
     ensure_eq!(texts_of(&harvested), expected, "harvested rows with small feeds");
@@ -1007,14 +1021,14 @@ pub(crate) fn no_row_lost_in_100k_lines<S: VtScreen>() -> CaseResult {
     let mut s = screen::<S>(80, 24)?;
     let mut harvested = Vec::new();
     for chunk in input.as_bytes().chunks(16 * 1024) {
-        s.feed(chunk);
+        s.feed_all(chunk);
         harvested.extend(s.take_scrolled_rows().rows);
     }
     check(&harvested, "harvest after every 16 KiB")?;
     ensure_eq!(s.row(22).text, format!("line {:06}", LINES - 1), "last line on the screen");
 
     let mut s = screen::<S>(80, 24)?;
-    s.feed(input.as_bytes());
+    s.feed_all(input.as_bytes());
     check(&s.take_scrolled_rows().rows, "one feed, one harvest")?;
     Ok(())
 }
@@ -1022,11 +1036,11 @@ pub(crate) fn no_row_lost_in_100k_lines<S: VtScreen>() -> CaseResult {
 /// Spec §13.2: no echo-back of strings the program can set. Title reports stay unanswered.
 pub(crate) fn no_reply_to_title_report<S: VtScreen>() -> CaseResult {
     let mut s = fed::<S>(40, 3, "\x1b]2;$(touch /tmp/pwned)\x07\x1b]1;icon;rm -rf\x1b\\")?;
-    s.feed(b"\x1b[21t");
+    s.feed_all(b"\x1b[21t");
     ensure_eq!(replies(&mut s), "", "CSI 21 t (report window title)");
-    s.feed(b"\x1b[20t");
+    s.feed_all(b"\x1b[20t");
     ensure_eq!(replies(&mut s), "", "CSI 20 t (report icon label)");
-    s.feed(b"\x1b[22;0t\x1b]2;other\x07\x1b[23;0t\x1b[21t");
+    s.feed_all(b"\x1b[22;0t\x1b]2;other\x07\x1b[23;0t\x1b[21t");
     ensure_eq!(replies(&mut s), "", "CSI 21 t after a title push and pop");
     Ok(())
 }
@@ -1035,6 +1049,93 @@ pub(crate) fn no_reply_to_title_report<S: VtScreen>() -> CaseResult {
 pub(crate) fn no_reply_to_clipboard_read<S: VtScreen>() -> CaseResult {
     let mut s = fed::<S>(40, 3, "\x1b]52;c;c2VjcmV0\x07\x1b]52;c;?\x07\x1b]52;p;?\x1b\\\x05")?;
     ensure_eq!(replies(&mut s), "", "OSC 52 query and ENQ");
+    Ok(())
+}
+
+/// Spec §13.2: a colour the program set is not reported back when it asks for it.
+pub(crate) fn no_reply_to_color_query_after_set<S: VtScreen>() -> CaseResult {
+    let mut s = fed::<S>(40, 3, "\x1b]4;1;rgb:12/34/56\x07\x1b]4;1;?\x07")?;
+    ensure_eq!(replies(&mut s), "", "OSC 4 query after OSC 4 set");
+    s.feed_all(b"\x1b]10;#123456\x07\x1b]10;?\x07");
+    ensure_eq!(replies(&mut s), "", "OSC 10 query after OSC 10 set");
+    s.feed_all(b"\x1b]11;rgb:00/00/00\x1b\\\x1b]11;?\x1b\\\x1b]12;red\x07\x1b]12;?\x07");
+    ensure_eq!(replies(&mut s), "", "OSC 11 and OSC 12 queries after a set");
+    Ok(())
+}
+
+/// Spec §13.2: DECRQSS would report state the program set (SGR, margins, cursor style).
+pub(crate) fn no_reply_to_decrqss<S: VtScreen>() -> CaseResult {
+    let mut s = fed::<S>(40, 6, "\x1b[1;38;2;1;2;3m\x1b[2;4r\x1b[5 q")?;
+    s.feed_all(b"\x1bP$qm\x1b\\");
+    ensure_eq!(replies(&mut s), "", "DECRQSS for SGR");
+    s.feed_all(b"\x1bP$qr\x1b\\\x1bP$q q\x1b\\");
+    ensure_eq!(replies(&mut s), "", "DECRQSS for DECSTBM and DECSCUSR");
+    Ok(())
+}
+
+/// Spec §13.2: XTGETTCAP (terminfo queries) is not answered.
+pub(crate) fn no_reply_to_xtgettcap<S: VtScreen>() -> CaseResult {
+    let mut s =
+        fed::<S>(40, 3, "\x1bP+q544e\x1b\\\x1bP+q436f\x1b\\\x1bP+q524742;6b63757531\x1b\\")?;
+    ensure_eq!(replies(&mut s), "", "XTGETTCAP for TN, Co, RGB, kcuu1");
+    Ok(())
+}
+
+/// Spec §5.6, §6.4: sizes are limited, `feed` stops when enough rows are waiting, and the
+/// number of waiting rows stays within the documented bound.
+pub(crate) fn feed_is_bounded<S: VtScreen>() -> CaseResult {
+    let huge = screen::<S>(u16::MAX, u16::MAX)?;
+    ensure_eq!(huge.size(), (MAX_COLS, MAX_ROWS), "size is lowered to the maximum");
+    drop(huge);
+    let mut s = screen::<S>(80, 24)?;
+    s.resize(u16::MAX, 30);
+    ensure_eq!(s.size(), (MAX_COLS, 30), "resize is lowered to the maximum");
+    s.resize(80, 24);
+
+    // `CSI 9999 S` scrolls a whole screen with seven bytes; 10,000 of them in one buffer.
+    let flood = b"\x1b[9999S".repeat(10_000);
+    let bound = MAX_PENDING_ROWS + FEED_PIECE + 24;
+    let mut rest: &[u8] = &flood;
+    let mut calls = 0;
+    let mut total = 0;
+    while !rest.is_empty() {
+        let used = s.feed(rest);
+        ensure!(used > 0, "feed made no progress");
+        rest = &rest[used..];
+        let rows = s.take_scrolled_rows().rows.len();
+        ensure!(rows <= bound, "{rows} rows were waiting after one feed call, bound {bound}");
+        total += rows;
+        calls += 1;
+    }
+    ensure!(
+        calls > 1 || total < MAX_PENDING_ROWS,
+        "feed consumed the whole flood in one call although {total} rows scrolled off"
+    );
+
+    // `CSI 65535 b` repeats a double-width character: the worst a single piece can do.
+    let mut s = screen::<S>(80, 24)?;
+    let repeat = "中\x1b[65535b".as_bytes();
+    let used = s.feed(repeat);
+    ensure_eq!(used, repeat.len(), "one short write is consumed in one call");
+    let rows = s.take_scrolled_rows().rows.len();
+    let bound = MAX_PENDING_ROWS + FEED_PIECE + 131_070 / 80 + 1;
+    ensure!(rows <= bound, "{rows} rows from one REP, bound {bound}");
+
+    // Without taking rows, every call still consumes one piece.
+    let mut s = screen::<S>(80, 24)?;
+    let lines = b"x\x1b[m".repeat(4);
+    let mut flood = Vec::new();
+    for _ in 0..(MAX_PENDING_ROWS + 100) {
+        flood.extend_from_slice(b"line\x1b[0m\x1bE");
+    }
+    flood.extend_from_slice(&lines);
+    let mut rest: &[u8] = &flood;
+    while !rest.is_empty() {
+        let used = s.feed(rest);
+        ensure!(used > 0, "feed made no progress with rows waiting");
+        rest = &rest[used..];
+    }
+    ensure_eq!(s.take_scrolled_rows().rows.len(), MAX_PENDING_ROWS + 100 - 23, "all rows arrive");
     Ok(())
 }
 
@@ -1079,12 +1180,12 @@ pub(crate) fn bounded_combining_marks<S: VtScreen>() -> CaseResult {
 /// output after its terminator nor breaks the screen.
 pub(crate) fn oversized_osc_is_survivable<S: VtScreen>() -> CaseResult {
     let mut s = screen::<S>(20, 3)?;
-    s.feed(b"\x1b]0;");
+    s.feed_all(b"\x1b]0;");
     let block = [b'x'; 64 * 1024];
     for _ in 0..64 {
-        s.feed(&block);
+        s.feed_all(&block);
     }
-    s.feed(b"\x07after");
+    s.feed_all(b"\x07after");
     ensure_eq!(s.row(0).text, "after", "text after a 4 MiB OSC string");
     ensure_eq!(replies(&mut s), "", "no reply");
     Ok(())
@@ -1130,7 +1231,7 @@ fn observe<S: VtScreen>(cols: u16, rows: u16, parts: &[&[u8]]) -> Result<Observa
     let mut cleared = false;
     let mut replies = Vec::new();
     for part in parts {
-        s.feed(part);
+        s.feed_all(part);
         let taken = s.take_scrolled_rows();
         if taken.cleared {
             cleared = true;
@@ -1156,6 +1257,11 @@ fn observe<S: VtScreen>(cols: u16, rows: u16, parts: &[&[u8]]) -> Result<Observa
 
 /// Streams made of text, control characters, well-formed and broken escape sequences.
 pub(crate) fn vt_stream() -> impl Strategy<Value = Vec<u8>> {
+    proptest::collection::vec(vt_fragment(), 0..60).prop_map(|parts| parts.concat())
+}
+
+/// One piece of a random VT stream.
+fn vt_fragment() -> impl Strategy<Value = Vec<u8>> {
     let csi_final = prop::sample::select(b"ABCDEFGHJKLMPSTXZ@`abcdefghilmnpqrstu".to_vec());
     let csi = (
         prop::sample::select(vec!["", "?", ">", "<", "="]),
@@ -1179,7 +1285,7 @@ pub(crate) fn vt_stream() -> impl Strategy<Value = Vec<u8>> {
         .prop_map(|(mode, set)| {
             format!("\x1b[?{mode}{}", if set { 'h' } else { 'l' }).into_bytes()
         });
-    let fragment = prop_oneof![
+    prop_oneof![
         6 => "[ -~]{0,30}".prop_map(String::into_bytes),
         3 => Just(b"\r\n".to_vec()),
         2 => Just(b"\n".to_vec()),
@@ -1201,8 +1307,7 @@ pub(crate) fn vt_stream() -> impl Strategy<Value = Vec<u8>> {
         1 => Just(b"\x1b".to_vec()),
         1 => Just(b"\x1b[".to_vec()),
         1 => Just(b"\x1b]".to_vec()),
-    ];
-    proptest::collection::vec(fragment, 0..60).prop_map(|parts| parts.concat())
+    ]
 }
 
 /// Any stream: no panic, the cursor stays inside, rows stay well-formed, and any split of the
@@ -1225,6 +1330,73 @@ pub(crate) fn check_random_stream<S: VtScreen>(
     parts.push(&data[start..]);
     let split = observe::<S>(cols, rows, &parts).map_err(TestCaseError::fail)?;
     prop_assert_eq!(split, whole);
+    Ok(())
+}
+
+/// Streams of VT fragments mixed with the sequences the scanner removes: complete, cut short,
+/// and oversized ones.
+#[cfg(feature = "alacritty")]
+fn marked_stream() -> impl Strategy<Value = Vec<u8>> {
+    let marker = prop_oneof![
+        8 => prop::sample::select(vec![
+            "\x1b]133;A\x07", "\x1b]133;B\x1b\\", "\x1b]133;C;aid=7\x07", "\x1b]133;D;0\x07",
+            "\x1b]133;D\x1b\\", "\x1b]7;file://host/tmp\x07", "\x1b]7711;00ff;P\x1b\\",
+            "\x1b]7711;00ff;X;bHM\x07", "\x1b_Gf=100,a=T;AAAA\x1b\\", "\x1b_G\x1b\\",
+        ])
+        .prop_map(|sequence| sequence.as_bytes().to_vec()),
+        // Cut short: no terminator, or cancelled.
+        3 => prop::sample::select(vec![
+            "\x1b]133;", "\x1b]133;A", "\x1b]7;file://h", "\x1b]7711;00", "\x1b_G", "\x1b]133",
+            "\x1b]133;A\x1b", "\x1b]7;x\x18", "\x1b_Ga\x1a",
+        ])
+        .prop_map(|sequence| sequence.as_bytes().to_vec()),
+        // Over the 4 KiB limit, ended in different ways.
+        1 => prop::sample::select(vec!["\x07", "\x1b\\", "\x1b[1m", "\x18", ""]).prop_map(|end| {
+            let mut sequence = b"\x1b]133;D;".to_vec();
+            sequence.extend(std::iter::repeat_n(b'9', 5000));
+            sequence.extend_from_slice(end.as_bytes());
+            sequence
+        }),
+    ];
+    proptest::collection::vec(prop_oneof![3 => vt_fragment(), 2 => marker], 0..40)
+        .prop_map(|parts| parts.concat())
+}
+
+/// Removing markers must not change what the terminal shows: a screen fed through the scanner
+/// equals a screen fed the raw stream. (`alacritty_terminal` ignores OSC 133, OSC 7, OSC 7711,
+/// and APC, so the raw stream is the reference.) This holds only because the scanner puts a
+/// CAN where it removed a sequence.
+#[cfg(feature = "alacritty")]
+fn check_scanner_is_transparent(
+    cols: u16,
+    rows: u16,
+    data: &[u8],
+    cuts: &[usize],
+) -> Result<(), TestCaseError> {
+    use crate::scanner::{Chunk, MarkerScanner};
+
+    let raw =
+        observe::<crate::AlacrittyScreen>(cols, rows, &[data]).map_err(TestCaseError::fail)?;
+
+    let mut points: Vec<usize> = cuts.iter().map(|cut| cut % (data.len() + 1)).collect();
+    points.push(data.len());
+    points.sort_unstable();
+    let mut scanner = MarkerScanner::default();
+    let mut vt: Vec<Vec<u8>> = Vec::new();
+    let mut start = 0;
+    for point in points {
+        for chunk in scanner.feed(&data[start..point]) {
+            if let Chunk::Vt(bytes) = chunk {
+                vt.push(bytes.to_vec());
+            }
+        }
+        start = point;
+    }
+    vt.push(scanner.finish().vt);
+    let parts: Vec<&[u8]> = vt.iter().map(Vec::as_slice).collect();
+    let scanned =
+        observe::<crate::AlacrittyScreen>(cols, rows, &parts).map_err(TestCaseError::fail)?;
+    prop_assert_eq!(scanned, raw);
     Ok(())
 }
 
@@ -1272,11 +1444,6 @@ pub(crate) fn probes<S: VtScreen>() -> Vec<(&'static str, String)> {
     reply("DECRQSS SGR (DCS $ q m ST)", "\x1b[1m\x1bP$qm\x1b\\");
     reply("XTGETTCAP TN (DCS + q 544e ST)", "\x1bP+q544e\x1b\\");
 
-    if let Ok(mut s) = numbered_rows::<S>(10, 4) {
-        s.feed(b"\x1b[2J");
-        let rows = s.take_scrolled_rows().rows.len();
-        out.push(("rows moved into history by ED 2 on a full 4-row screen", rows.to_string()));
-    }
     for (name, text) in [
         ("cells of a ZWJ family emoji", "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}"),
         ("cells of U+2764 U+FE0F (emoji presentation)", "\u{2764}\u{fe0f}"),
@@ -1325,6 +1492,7 @@ macro_rules! with_cases {
             erase_above_from_second_row,
             insert_mode,
             erase_display_clears_screen,
+            erase_display_keeps_rows_as_history,
             erase_scrollback_clears_history,
             autowrap_and_soft_wrap_flags,
             reflow_on_resize,
@@ -1357,6 +1525,10 @@ macro_rules! with_cases {
             no_row_lost_in_100k_lines,
             no_reply_to_title_report,
             no_reply_to_clipboard_read,
+            no_reply_to_color_query_after_set,
+            no_reply_to_decrqss,
+            no_reply_to_xtgettcap,
+            feed_is_bounded,
             resize_basics,
             bounded_combining_marks,
             oversized_osc_is_survivable,
@@ -1422,6 +1594,37 @@ const ALACRITTY_GAPS: &[KnownGap] = &[
 #[cfg(feature = "alacritty")]
 mod alacritty {
     with_cases!(backend_tests!(crate::AlacrittyScreen, super::ALACRITTY_GAPS));
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 600, ..ProptestConfig::default() })]
+
+        #[test]
+        fn scanner_does_not_change_the_screen(
+            data in super::marked_stream(),
+            cuts in proptest::collection::vec(any::<usize>(), 0..4),
+            cols in 2u16..40,
+            rows in 1u16..12,
+        ) {
+            super::check_scanner_is_transparent(cols, rows, &data, &cuts)?;
+        }
+    }
+
+    /// The two examples of the review, and a character split by a marker.
+    #[test]
+    fn scanner_cut_examples() {
+        for stream in [
+            &b"\x1b\x1b]133;A\x07c after"[..],
+            b"\x1b[3\x1b]133;A\x071mtext",
+            b"\xe4\xb8\x1b]133;A\x07\xad",
+            b"\x1b]0;title\x1b]7;file://h/p\x07 rest",
+            b"\x1bP$q\x1b_G\x1b\\m\x1b[6n",
+        ] {
+            for cols in [2, 3, 20] {
+                super::check_scanner_is_transparent(cols, 4, stream, &[]).unwrap();
+                super::check_scanner_is_transparent(cols, 4, stream, &[1, 2, 5, 9]).unwrap();
+            }
+        }
+    }
 }
 
 /// Cases libghostty-vt 1.0.1 fails behind the adapter, with the reason (ADR-011).
@@ -1431,6 +1634,11 @@ const GHOSTTY_GAPS: &[KnownGap] = &[
         "erase_scrollback_clears_history",
         "the library has no notification for ED 3, so rows harvested earlier cannot be invalidated",
     ),
+    (
+        "erase_display_keeps_rows_as_history",
+        "ED 2 erases the rows without moving them into history",
+    ),
+    ("no_reply_to_decrqss", "DECRQSS is answered (the SGR state the program set is reported back)"),
     (
         "mouse_modes",
         "modes 1000/1002/1003 are independent bits: resetting 1003 leaves 1002 on (xterm: off)",

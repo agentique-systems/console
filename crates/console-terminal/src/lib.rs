@@ -21,7 +21,8 @@
 //! let mut markers = Vec::new();
 //! for chunk in scanner.feed(b"\x1b]133;C\x07hello\r\n\x1b[6n") {
 //!     match chunk {
-//!         Chunk::Vt(bytes) => screen.feed(bytes),
+//!         // Short input: `feed_all`. A daemon uses the loop shown at `VtScreen::feed`.
+//!         Chunk::Vt(bytes) => screen.feed_all(bytes),
 //!         Chunk::Marker(marker) => markers.push(marker),
 //!     }
 //! }
@@ -52,8 +53,9 @@ pub use crate::scanner::{
     ScanLimits, Tail,
 };
 pub use crate::screen::{
-    Attrs, Color, CursorShape, CursorState, MIN_COLS, MIN_ROWS, Modes, MouseEncoding,
-    MouseTracking, Row, ScreenError, ScreenOptions, Scrolled, Style, StyleRun, VtScreen,
+    Attrs, Color, CursorShape, CursorState, FEED_PIECE, MAX_COLS, MAX_PENDING_ROWS, MAX_ROWS,
+    MIN_COLS, MIN_ROWS, Modes, MouseEncoding, MouseTracking, Row, ScreenError, ScreenOptions,
+    Scrolled, Style, StyleRun, VtScreen,
 };
 
 /// The VT backend Console builds on (ADR-011).

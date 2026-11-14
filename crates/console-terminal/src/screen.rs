@@ -12,6 +12,38 @@ pub const MIN_COLS: u16 = 2;
 /// Smallest supported screen height in rows. Smaller requests are raised to this value.
 pub const MIN_ROWS: u16 = 1;
 
+/// Largest supported screen width in cells. Larger requests are lowered to this value.
+pub const MAX_COLS: u16 = 1000;
+
+/// Largest supported screen height in rows. Larger requests are lowered to this value.
+pub const MAX_ROWS: u16 = 500;
+
+/// Number of scrolled rows waiting to be taken at which [`VtScreen::feed`] stops consuming
+/// input (spec §5.6, §6.4).
+pub const MAX_PENDING_ROWS: usize = 4096;
+
+/// Largest piece of input that [`VtScreen::feed`] processes between two checks of
+/// [`MAX_PENDING_ROWS`]. A piece also ends before every `ESC`.
+pub const FEED_PIECE: usize = 1024;
+
+/// The size a screen really gets for a requested size.
+#[cfg(any(feature = "alacritty", feature = "ghostty"))]
+pub(crate) fn clamp_size(cols: u16, rows: u16) -> (u16, u16) {
+    (cols.clamp(MIN_COLS, MAX_COLS), rows.clamp(MIN_ROWS, MAX_ROWS))
+}
+
+/// Length of the next piece of `bytes` for [`VtScreen::feed`]: it ends before the next `ESC`
+/// after its first byte and is at most [`FEED_PIECE`] bytes long. Every escape sequence
+/// therefore starts a piece, and a piece holds at most one.
+#[cfg(any(feature = "alacritty", feature = "ghostty"))]
+pub(crate) fn next_piece(bytes: &[u8]) -> usize {
+    let limit = bytes.len().min(FEED_PIECE);
+    if limit <= 1 {
+        return limit;
+    }
+    memchr::memchr(0x1b, &bytes[1..limit]).map_or(limit, |offset| offset + 1)
+}
+
 /// Options for a new screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScreenOptions {
@@ -328,12 +360,12 @@ pub struct Scrolled {
 ///
 /// # Contract
 ///
-/// * A new screen is blank, has the requested size (raised to [`MIN_COLS`] × [`MIN_ROWS`]),
-///   and has its cursor at row 0, column 0 (spec §5.5 item 1). Cursor addressing cannot leave
-///   the screen (item 2).
+/// * A new screen is blank, has the requested size (limited to [`MIN_COLS`]..=[`MAX_COLS`]
+///   by [`MIN_ROWS`]..=[`MAX_ROWS`]), and has its cursor at row 0, column 0 (spec §5.5
+///   item 1). Cursor addressing cannot leave the screen (item 2).
 /// * `feed` accepts any bytes, in any split, and never panics. The result does not depend on
 ///   how the stream is split into calls (spec §5.3). Pathological input does not cause
-///   unbounded allocation (spec §5.6).
+///   unbounded allocation (spec §5.6): see [`feed`](VtScreen::feed) for the bound on rows.
 /// * Rows that scroll off the top of the primary screen are handed out by
 ///   [`take_scrolled_rows`](VtScreen::take_scrolled_rows) exactly once, in order, with their
 ///   soft-wrap flags and styles. After a `feed` or `resize` call returns, the screen keeps no
@@ -348,8 +380,46 @@ pub trait VtScreen {
     where
         Self: Sized;
 
-    /// Processes the next bytes of the VT stream.
-    fn feed(&mut self, bytes: &[u8]);
+    /// Processes the next bytes of the VT stream and returns how many of them were consumed.
+    ///
+    /// The input is processed in pieces. A piece ends before the next `ESC` and is at most
+    /// [`FEED_PIECE`] bytes long. Before every piece but the first, the call returns if
+    /// [`MAX_PENDING_ROWS`] or more scrolled rows are waiting. The caller then takes the rows
+    /// and the replies and calls again with the rest (spec §6.4):
+    ///
+    /// ```
+    /// # use console_terminal::{DefaultScreen, ScreenOptions, VtScreen};
+    /// # let mut screen = DefaultScreen::new(80, 24, ScreenOptions::default())?;
+    /// # let pty_bytes = b"one\r\ntwo\r\n";
+    /// let mut rest: &[u8] = pty_bytes;
+    /// while !rest.is_empty() {
+    ///     let used = screen.feed(rest);
+    ///     rest = &rest[used..];
+    ///     let scrolled = screen.take_scrolled_rows(); // becomes block history
+    ///     let replies = screen.take_replies(); // goes back to the PTY
+    /// #   let _ = (scrolled, replies);
+    /// }
+    /// # Ok::<(), console_terminal::ScreenError>(())
+    /// ```
+    ///
+    /// A call with non-empty input always consumes at least one piece.
+    ///
+    /// **Bound.** With that loop, at most `MAX_PENDING_ROWS - 1` rows plus the rows of one
+    /// piece are ever waiting. One piece scrolls at most [`FEED_PIECE`] rows with its text,
+    /// plus what its one escape sequence can scroll: the screen height (`CSI n S`, ED 2) or
+    /// `131,070 / cols + 1` rows (`CSI 65535 b` repeating a double-width character). Each row
+    /// holds at most `cols` cells.
+    #[must_use = "bytes that were not consumed must be fed again after taking the scrolled rows"]
+    fn feed(&mut self, bytes: &[u8]) -> usize;
+
+    /// Feeds all of `bytes` without taking rows in between. For tests and short writes: the
+    /// number of waiting rows is then limited only by the input.
+    fn feed_all(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            let used = self.feed(bytes);
+            bytes = &bytes[used..];
+        }
+    }
 
     /// Changes the screen size. The primary screen reflows by the backend's rules; the
     /// alternate screen is not reflowed (spec §5.5 item 6). Rows pushed off the top become

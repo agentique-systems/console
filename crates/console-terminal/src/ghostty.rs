@@ -24,17 +24,13 @@ use ghostty_vt::terminal::{
 };
 
 use crate::screen::{
-    Attrs, Color, CursorShape, CursorState, MIN_COLS, MIN_ROWS, Modes, MouseEncoding,
-    MouseTracking, Row, RowBuilder, ScreenError, ScreenOptions, Scrolled, Style, VtScreen,
+    Attrs, Color, CursorShape, CursorState, MAX_PENDING_ROWS, Modes, MouseEncoding, MouseTracking,
+    Row, RowBuilder, ScreenError, ScreenOptions, Scrolled, Style, VtScreen, clamp_size, next_piece,
 };
 
 /// Scrollback budget of the library. It only has to hold the rows that scroll off while one
 /// piece of input is processed; they are harvested right after.
 const SCROLLBACK_BYTES: usize = 256 * 1024 * 1024;
-
-/// Input is passed to the library in pieces of this size, with a harvest after each, so that
-/// the scrollback budget cannot be exceeded between harvests.
-const FEED_PIECE: usize = 4096;
 
 /// Cell size passed to the library on resize. Console has no pixel geometry in the daemon;
 /// pixel size reports are turned off.
@@ -253,8 +249,7 @@ impl GhosttyScreen {
 
 impl VtScreen for GhosttyScreen {
     fn new(cols: u16, rows: u16, _options: ScreenOptions) -> Result<Self, ScreenError> {
-        let cols = cols.max(MIN_COLS);
-        let rows = rows.max(MIN_ROWS);
+        let (cols, rows) = clamp_size(cols, rows);
         let fail = |error: ghostty_vt::Error| ScreenError::Backend {
             cols,
             rows,
@@ -280,18 +275,19 @@ impl VtScreen for GhosttyScreen {
         })
     }
 
-    fn feed(&mut self, bytes: &[u8]) {
-        let mut rest = bytes;
-        while !rest.is_empty() {
-            // A piece ends before the next ESC (or at the size limit). Every escape sequence
-            // therefore starts a piece, and the rows that scrolled off before it are harvested
-            // before it can switch screens or clear the scrollback. That makes the harvest
-            // independent of how the stream is split into feeds.
-            let limit = rest.len().min(FEED_PIECE);
-            let end = memchr::memchr(0x1b, &rest[1..limit]).map_or(limit, |offset| offset + 1);
-            let (piece, tail) = rest.split_at(end);
-            rest = tail;
-            self.term.vt_write(piece);
+    fn feed(&mut self, bytes: &[u8]) -> usize {
+        let mut consumed = 0;
+        while consumed < bytes.len() {
+            if consumed > 0 && self.scrolled.len() >= MAX_PENDING_ROWS {
+                break;
+            }
+            // Every escape sequence starts a piece, so the rows that scrolled off before it are
+            // harvested before it can switch screens or clear the scrollback. That makes the
+            // harvest independent of how the stream is split into feeds, and it keeps the
+            // library's scrollback within its budget between harvests.
+            let piece = next_piece(&bytes[consumed..]);
+            self.term.vt_write(&bytes[consumed..consumed + piece]);
+            consumed += piece;
             if self.term.has_events() {
                 for event in self.term.events() {
                     if let Event::PtyWrite(data) = event {
@@ -301,11 +297,11 @@ impl VtScreen for GhosttyScreen {
             }
             self.harvest();
         }
+        consumed
     }
 
     fn resize(&mut self, cols: u16, rows: u16) {
-        let cols = cols.max(MIN_COLS);
-        let rows = rows.max(MIN_ROWS);
+        let (cols, rows) = clamp_size(cols, rows);
         if self.term.resize(cols, rows, CELL_PIXELS.0, CELL_PIXELS.1).is_ok() {
             self.cols = cols;
             self.rows = rows;
