@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 5ce8a7bcb180cd058028b29203c6656a97496713ddf60a87f65fa55b5d58916c # shrinks to inputs = [Marker(ShellMarker { kind: PromptStart, aid: None, verified: false }), Marker(ShellMarker { kind: PromptStart, aid: Some("a"), verified: false }), Output { len: 1, cursor_at_line_start: false, draws: false }, Marker(ShellMarker { kind: PromptStart, aid: None, verified: false })]
+cc 647136a8cb4cf0c956b64ecbc3e66ce970f7d02370dccc361910725cf918cfe7 # shrinks to limits = SegLimits { max_payload_bytes: 8, max_nesting_depth: 3, max_aid_bytes: 1 }, inputs = [Marker(ShellMarker { kind: PromptStart, aid: Some("a"), verified: true }), Marker(ShellMarker { kind: PromptStart, aid: None, verified: false }), Output { len: 1, cursor_at_line_start: false, draws: false }, Marker(ShellMarker { kind: PromptStart, aid: Some("a"), verified: true })]
+cc 71762722b20e1b6799fd1a6af20618fea2d12165d200bcafa90a5cef8131ca75 # shrinks to limits = SegLimits { max_payload_bytes: 8, max_nesting_depth: 3, max_aid_bytes: 1 }, inputs = [Marker(ShellMarker { kind: PromptStart, aid: None, verified: false }), Marker(ShellMarker { kind: PromptStart, aid: None, verified: false }), Marker(ShellMarker { kind: PromptStart, aid: Some("a"), verified: false }), Output { len: 1, cursor_at_line_start: false, draws: false }, Marker(ShellMarker { kind: PromptStart, aid: None, verified: false })]
