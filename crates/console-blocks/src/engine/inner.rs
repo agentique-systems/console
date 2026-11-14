@@ -828,13 +828,21 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
         while !rest.is_empty() {
             self.settle(cx);
             let alt = self.alt();
+            // While no region owns the grid and the pen may have a background colour, an
+            // erase, an insert, or a scroll can leave cells that show, which is output like a
+            // printed character. Only the screen knows, so the scan stops after every such
+            // byte and the screen is asked. (A stale grid is not asked: what it shows
+            // belongs to a region that left.)
+            let probing = !alt && self.owner.is_none() && !self.clean_pending;
             let stop_at = StopAt {
                 safe: self.idle_split_pending || (self.clean_pending && !self.screen_alt),
+                touch: probing,
                 // A region opens with the first drawing byte; while a clear is pending, every
                 // drawing byte is checked against the screen.
                 draw: !alt && (self.owner.is_none() || self.clear_watch),
             };
             let scan = self.watch.scan(rest, stop_at);
+            let probe = scan.probe && !scan.draw;
             let (head, tail) = rest.split_at(scan.len);
             rest = tail;
             self.bell |= scan.bell;
@@ -846,15 +854,15 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
             match scan.stop {
                 Some(Stop::Special(special)) => {
                     let (before, last) = head.split_at(head.len() - 1);
-                    self.run(before, scan, counted, cx);
+                    self.run(before, scan, counted, false, cx);
                     self.special(special, last[0], cx);
                     self.run_rows.clear();
                 }
                 Some(Stop::TitleChanged) => {
-                    self.run(head, scan, counted, cx);
+                    self.run(head, scan, counted, probe, cx);
                     self.emit(EventKind::TitleChanged, cx);
                 }
-                None => self.run(head, scan, counted, cx),
+                None => self.run(head, scan, counted, probe, cx),
             }
         }
         self.settle(cx);
@@ -885,8 +893,15 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
         }
     }
 
-    /// Feeds a run of bytes that holds no special sequence and accounts for it.
-    fn run(&mut self, bytes: &[u8], scan: Scan, counted: bool, cx: &mut Cx<'_>) {
+    /// Whether any cell of the grid shows something.
+    fn grid_shows(&mut self) -> bool {
+        self.work = self.work.saturating_add(self.grid_cost());
+        (0..usize::from(self.screen.size().1)).any(|row| !self.row_blank(row))
+    }
+
+    /// Feeds a run of bytes that holds no special sequence and accounts for it. With `probe`
+    /// the run ends with a touching byte whose effect on the grid has to be looked at.
+    fn run(&mut self, bytes: &[u8], scan: Scan, counted: bool, probe: bool, cx: &mut Cx<'_>) {
         if bytes.is_empty() {
             return;
         }
@@ -897,12 +912,13 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
             self.mark_rows(owner, cx);
         }
         if self.owner.is_none() && !self.alt() {
-            // No region owns the grid. Rows that scroll off before the first drawing byte
-            // hold nothing and belong to no block, however the stream is cut into calls;
-            // rows that the drawing byte itself pushes out (a REP can fill many) belong to
-            // the region it opens. The scan stopped right after that byte.
-            let drawing = usize::from(scan.draw);
-            let (before, last) = bytes.split_at(bytes.len() - drawing);
+            // No region owns the grid, so the grid is blank. Rows that scroll off before the
+            // byte that may open a region are blank too and belong to no block, however the
+            // stream is cut into calls; rows that this byte itself pushes out (a REP can
+            // fill many, a scroll can paint the pen's background) belong to the region it
+            // opens, if they show anything. The scan stopped right after that byte.
+            let opening = usize::from(scan.draw || probe);
+            let (before, last) = bytes.split_at(bytes.len() - opening);
             self.feed_screen(before, Scrolled::Drop, cx);
             self.feed_screen(last, Scrolled::Keep, cx);
         } else {
@@ -914,8 +930,23 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
             self.desync(Desync::AltScreen, cx);
             self.switched(alt, cx);
         }
+        let mut draw = scan.draw;
+        if probe && !self.alt() {
+            // An erase or a scroll with a background colour leaves cells that show. A control
+            // character can paint only the row it leaves the cursor on (a line feed at the
+            // bottom of the scroll region brings in a new row there); a sequence can paint
+            // anywhere.
+            let control = bytes.last().is_some_and(|&last| last < 0x20);
+            draw = self.run_rows.iter().any(|row| !blank(row))
+                || if control {
+                    self.work = self.work.saturating_add(self.row_cost());
+                    !self.row_blank(usize::from(self.screen.cursor().row))
+                } else {
+                    self.grid_shows()
+                };
+        }
         if counted {
-            self.account(bytes.len(), scan.touch, scan.draw, cx);
+            self.account(bytes.len(), scan.touch, draw, cx);
         } else if scan.touch && !self.alt() {
             self.dirty = true;
         }
@@ -930,9 +961,9 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
         }
         self.dirty |= touch;
         if self.owner.is_none() && !draw {
-            // Nothing that shows and no region open: these bytes do not open one. They are
-            // counted with the next drawing byte, or with no block if a marker comes first.
-            // Rows they scrolled off hold nothing.
+            // Nothing shows and no region is open: these bytes do not open one. They are
+            // counted with the next byte that leaves a cell non-blank, or with no block if a
+            // marker comes first. Rows they scrolled off are blank.
             self.deferred += len;
             self.run_rows.clear();
             return;
@@ -1029,7 +1060,14 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
         // closed and its rows were taken before.
         self.feed_screen(&[last], Scrolled::Drop, cx);
         self.expect_cleared = false;
-        self.account(1, false, false, cx);
+        // With a background colour in the pen the erase paints the whole grid: that is
+        // output, and opens a region if none is open.
+        let paints = !self.alt()
+            && self.owner.is_none()
+            && !self.clean_pending
+            && self.watch.pen_background_may_show()
+            && self.grid_shows();
+        self.account(1, paints, paints, cx);
     }
 
     /// The final byte of RIS: a full reset. For segmentation it is a clear of the screen.
@@ -1057,6 +1095,22 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
         if !self.alt() {
             self.seg_handle(SegInput::Clear { scrollback: false }, cx);
             self.after_boundary(cx);
+        }
+        if was
+            && !self.screen_alt
+            && let Some(owner) = self.owner
+            && let Some(mut parked) = self.parked.take()
+        {
+            // The reset ended the alt screen and the block goes on. Rows of the primary grid
+            // that no longer fit the screen after a resize had left it for the VT library's
+            // scrollback, which the reset has wiped; they were never erased as far as the
+            // user could see, so they stay in the block. The rows of the last screenful are
+            // the visible ones the reset erased.
+            let scrolled_off = parked.rows.len().saturating_sub(usize::from(self.rows));
+            parked.rows.truncate(scrolled_off);
+            self.mark_rows(owner, cx);
+            self.append(owner, parked.cols, parked.rows);
+            self.seal(owner, cx);
         }
         if !self.screen_alt {
             self.parked = None;

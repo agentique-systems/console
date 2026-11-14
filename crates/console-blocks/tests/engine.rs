@@ -1726,16 +1726,110 @@ fn without_integration_blank_lines_alone_open_no_block() {
 
 #[test]
 fn the_saved_cursor_of_a_new_region_is_its_top_left_corner() {
-    // The clean ends with DECSC, so `ESC 8` cannot jump to a position of the old region.
+    // The clean ends with DECSC, so `ESC 8` cannot jump to a position of the old region. The
+    // slot holds the pen in force at the boundary (here red), as ADR-022 says.
     let mut rig = Rig::new(40, 6);
     rig.feed(
-        [v("P"), "$ ".into(), v("X;one"), "\r\n\r\n   \x1b7saved here".into(), v("E;0")].concat(),
+        [v("P"), "$ ".into(), v("X;one"), "\r\n\r\n   \x1b7saved here\x1b[31m".into(), v("E;0")]
+            .concat(),
     );
-    rig.feed([v("P"), "$ ".into(), v("X;two"), "ab\x1b8Z".into()].concat());
-    assert_eq!(rig.texts(id(6)), ["Zb"]);
-    // A region that saves for itself gets its own position back.
-    rig.feed("\r\n12\x1b7345\x1b8X");
-    assert_eq!(rig.texts(id(6)), ["Zb", "12X45"]);
+    rig.feed([v("P"), "$ ".into(), v("X;two"), "\x1b[32mab\x1b8Z".into()].concat());
+    let output = id(6);
+    assert_eq!(rig.texts(output), ["Zb"]);
+    let rows = rig.all_rows(output);
+    let styles: Vec<(&str, Color)> =
+        rows[0].styled().map(|(text, style)| (text, style.fg)).collect();
+    assert_eq!(
+        styles,
+        [("Z", Color::Indexed(1)), ("b", Color::Indexed(2))],
+        "the restore brought back the boundary pen, not the pen of the old region's save"
+    );
+    // A region that saves for itself gets its own position and pen back.
+    rig.feed("\r\n\x1b[34m12\x1b7\x1b[35m345\x1b8X");
+    assert_eq!(rig.texts(output), ["Zb", "12X45"]);
+    let rows = rig.all_rows(output);
+    let styles: Vec<(&str, Color)> =
+        rows[1].styled().map(|(text, style)| (text, style.fg)).collect();
+    assert_eq!(styles, [("12X", Color::Indexed(4)), ("45", Color::Indexed(5))]);
+}
+
+#[test]
+fn a_bar_of_background_colour_is_output_and_opens_a_region() {
+    // Integrated: between two prompts a program paints a full-width bar with an erase.
+    let mut rig = Rig::new(20, 4);
+    rig.feed([v("P"), "$ ".into(), v("X;true"), v("E;0")].concat());
+    rig.feed("\x1b[44m\x1b[K\x1b[m\r\n");
+    assert_eq!(rig.kinds(), [Prompt, Command, TerminalOutput, GenericOutput]);
+    let bar = id(4);
+    rig.feed([v("P"), "$ ".into()].concat());
+    let rows = rig.all_rows(bar);
+    assert_eq!(rows.len(), 1, "the bar and nothing else");
+    assert_eq!(rows[0].cells(), 20, "full width");
+    assert_eq!(rows[0].text.trim(), "", "no character");
+    assert!(rows[0].styled().all(|(_, style)| style.bg == Color::Indexed(4)));
+    assert_eq!(rig.entry(bar).output_bytes, 5 + 3 + 3 + 2, "with the bytes around it");
+    assert_eq!(rig.texts(id(5)), ["$"], "and the prompt after it starts clean");
+
+    // The same erases with the default background show nothing and open nothing, also
+    // right after the pen had a colour.
+    rig.feed(
+        [v("X;true"), v("E;0"), "\x1b[44m\x1b[m\x1b[K\x1b[2K\x1b[J\x1b[5X\r\n".into()].concat(),
+    );
+    assert_eq!(rig.kinds().len(), 7, "{:?}", rig.kinds());
+
+    // A scroll paints too: the rows that come in at the bottom have the pen's background.
+    rig.feed("\x1b[41m\n\n\n\n\n");
+    assert_eq!(rig.kinds()[7], GenericOutput);
+    rig.feed(["\x1b[m".to_owned(), v("P"), "$ ".into()].concat());
+    let painted = rig.all_rows(id(8));
+    assert!(painted.iter().any(|row| row.styled().any(|(_, style)| style.bg == Color::Indexed(1))));
+
+    // Not integrated: a bar is the first thing the session shows.
+    let mut rig = Rig::new(20, 4);
+    rig.feed("\x1b[?25l\x1b[42m\x1b[2K");
+    assert_eq!(rig.kinds(), [GenericOutput]);
+    assert_eq!(rig.all_rows(id(1))[0].cells(), 20);
+    // Erasing the whole display with a background colour paints every row.
+    let mut rig = Rig::new(6, 3);
+    rig.feed("\x1b[45m\x1b[2J\x1b[m");
+    assert_eq!(rig.kinds(), [GenericOutput]);
+    let rows = rig.all_rows(id(1));
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|row| row.cells() == 6));
+    // With the default pen the same sequences leave the session without a block.
+    let mut rig = Rig::new(6, 3);
+    rig.feed("\x1b[2J\x1b[K\n\n\n\n\x1b[3S");
+    assert_eq!(rig.kinds(), [BlockKind::Prompt; 0]);
+    assert_eq!(desyncs(&rig.events), []);
+}
+
+#[test]
+fn a_reset_on_the_alt_screen_keeps_the_rows_that_had_left_the_shrunken_primary_grid() {
+    // Review round 2, item 9. The primary grid holds l1..l5 and the cursor row when the alt
+    // screen starts; the PTY shrinks to three rows, so l1..l3 leave the grid.
+    let lines: String = (0..6).map(|n| format!("l{n}\r\n")).collect();
+    let mut rig = Rig::new(20, 6);
+    rig.feed([v("P"), "$ ".into(), v("X;cat"), lines.clone()].concat());
+    let output = id(3);
+    rig.feed("\x1b[?1049hTUI");
+    rig.engine.resize(20, 3, rig.now, &mut rig.events);
+    rig.feed("\x1bc");
+    assert_eq!(rig.engine.alt_screen_rows(), None, "the reset ended the alt screen");
+    // The command goes on: the reset erased what was visible (l4, l5), as ED 2 would have;
+    // what had scrolled off stays.
+    assert_eq!(rig.texts(output), ["l0", "l1", "l2", "l3", ""]);
+    rig.feed(["end\r\n".to_owned(), v("E;0")].concat());
+    assert_eq!(rig.texts(output), ["l0", "l1", "l2", "l3", "end"]);
+
+    // Without integration the reset closes the block, which keeps all it had.
+    let mut rig = Rig::new(20, 6);
+    rig.feed(&lines);
+    rig.feed("\x1b[?1049hTUI");
+    rig.engine.resize(20, 3, rig.now, &mut rig.events);
+    rig.feed("\x1bcnext");
+    assert_eq!(rig.texts(id(1)), ["l0", "l1", "l2", "l3", "l4", "l5"]);
+    assert_eq!(rig.texts(id(2)), ["next"]);
+    assert_eq!(desyncs(&rig.events), []);
 }
 
 #[test]
@@ -1957,13 +2051,13 @@ fn the_end_of_the_session_closes_everything_and_drops_no_byte() {
 }
 
 /// What one `feed` call may use beyond its budget, in work units: the one sequence of its
-/// last piece. Six grid units, the characters one REP repeats, and the rows one sequence
+/// last piece. Seven grid units, the characters one REP repeats, and the rows one sequence
 /// can scroll off (module documentation, "Bounds").
 fn overshoot(cols: u16, rows: u16) -> usize {
     let (cols, rows) = (usize::from(cols), usize::from(rows));
     let grid = cols * rows / 16 + 64;
     let row = cols / 16 + 1;
-    6 * grid + 65_535 + (131_070 / cols + 1 + rows) * row + 1
+    7 * grid + 65_535 + (131_070 / cols + 1 + rows) * row + 1
 }
 
 #[test]
@@ -1975,7 +2069,10 @@ fn one_feed_call_does_bounded_work() {
     rig.feed(&text);
     assert!(rig.step_range.0 <= budget, "never more bytes than units");
     assert!(rig.step_range.0 >= budget / 2, "most of the budget goes to the bytes");
-    assert!(rig.most_work >= budget && rig.most_work <= budget + overshoot(40, 6));
+    // Plain text has no sequence to overshoot with: a piece is cut so that its bytes and the
+    // rows they scroll off fit what is left, so a call ends within one byte and its row.
+    let per_byte = 1 + 2 * (40 / 16 + 1);
+    assert!(rig.most_work >= budget && rig.most_work < budget + per_byte, "{}", rig.most_work);
     assert_eq!(rig.texts(id(1)).len(), 1_001);
 
     // Hand-overs of the screen cost extra, so a flood of markers yields much earlier.
@@ -2033,8 +2130,8 @@ fn hostile_loops_on_the_largest_screen_stay_within_the_work_bound() {
             total >= stream.len() + grid_operations * grid,
             "{name}: {total} units charged for {grid_operations} grid-wide operations"
         );
-        // A grid unit is more than three budgets here, so no two of them share a call.
-        assert!(calls >= grid_operations / 6, "{name}: {calls} calls");
+        // A grid unit is more than three budgets here, so no two sequences share a call.
+        assert!(calls >= grid_operations / 7, "{name}: {calls} calls");
     }
 }
 
@@ -2065,19 +2162,13 @@ fn closed_blocks_can_be_evicted_with_their_history() {
     assert!(rig.engine.evict(id(10)).is_err());
 }
 
-/// Indicative only: dev profile, shared machine. Run with `--no-capture` to see the figures.
-#[test]
-fn throughput_of_plain_text_is_measured() {
-    let line = "The quick brown fox jumps over the lazy dog 0123456789 abcdefghij\r\n";
-    let text = line.repeat(2 * 1024 * 1024 / line.len());
-    let megabytes = text.len() as f64 / (1024.0 * 1024.0);
-    let rate = |elapsed: Duration| megabytes / elapsed.max(Duration::from_micros(1)).as_secs_f64();
-
-    // The VT screen alone, driven the way its contract asks, with its rows put into a store.
+/// Feeds `text` to a bare VT screen, driven the way its contract asks, with its rows put
+/// into a store; returns the time taken.
+fn bare_screen_time(text: &[u8]) -> Duration {
     let mut screen = AlacrittyScreen::new(120, 40, ScreenOptions::default()).expect("a screen");
     let mut store = SimpleRowStore::new();
     let start = Instant::now();
-    for piece in text.as_bytes().chunks(64 * 1024) {
+    for piece in text.chunks(64 * 1024) {
         let mut rest = piece;
         while !rest.is_empty() {
             let used = screen.feed(rest);
@@ -2086,27 +2177,62 @@ fn throughput_of_plain_text_is_measured() {
             let _ = screen.take_replies();
         }
     }
-    let screen_alone = start.elapsed();
+    let elapsed = start.elapsed();
+    assert!(store.as_slice().len() > 100, "the text scrolled");
+    elapsed
+}
 
-    // The whole engine: scanner, watcher, segmentation, document, the same screen and store.
+/// Feeds `text` through the whole engine as the output of one command; returns the time.
+fn engine_time(text: &[u8]) -> Duration {
     let mut rig = Rig::new(120, 40);
     rig.feed([v("P"), "$ ".into(), v("X;cat big.txt")].concat());
     let start = Instant::now();
-    for piece in text.as_bytes().chunks(64 * 1024) {
+    for piece in text.chunks(64 * 1024) {
         rig.feed(piece);
         rig.events.clear();
     }
-    let engine = start.elapsed();
-    println!(
-        "throughput, {megabytes:.1} MiB of plain text: VT screen alone {:.1} MiB/s, whole engine \
-         {:.1} MiB/s (engine time / screen time = {:.2})",
-        rate(screen_alone),
-        rate(engine),
-        engine.as_secs_f64() / screen_alone.as_secs_f64().max(1e-9),
-    );
+    let elapsed = start.elapsed();
     rig.feed(v("E;0"));
-    assert_eq!(rig.stored(id(3)).len(), text.len() / line.len());
-    assert!(store.as_slice().len() > 30_000, "the bare screen scrolled the same text");
+    assert!(rig.stored(id(3)).len() > 100, "the text scrolled");
+    elapsed
+}
+
+/// Indicative only: dev profile, shared machine. Run with `--no-capture` to see the figures.
+/// Each workload is measured three times, alternating, and the best time of each side counts.
+#[test]
+fn throughput_is_measured_on_plain_and_on_sgr_dense_text() {
+    let megabyte = 1024 * 1024;
+    let plain = "The quick brown fox jumps over the lazy dog 0123456789 abcdefghij\r\n";
+    // Like `ls --color`: an SGR pair around every eight characters.
+    let listing: String =
+        (0..12).map(|n| format!("\x1b[01;34mdir{n:05}\x1b[0m ")).collect::<String>() + "\r\n";
+    // A truecolor gradient: every cell sets its own background.
+    let gradient: String = (0..100)
+        .map(|n| format!("\x1b[48;2;{};{};{}m ", n * 2, 255 - n * 2, n))
+        .collect::<String>()
+        + "\x1b[0m\r\n";
+    let workloads = [
+        ("plain text", plain),
+        ("SGR pair every 8 bytes", listing.as_str()),
+        ("truecolor gradient", gradient.as_str()),
+    ];
+    for (name, line) in workloads {
+        let text = line.repeat(megabyte / 2 / line.len());
+        let bytes = text.as_bytes();
+        let (mut screen, mut engine) = (Duration::MAX, Duration::MAX);
+        for _ in 0..3 {
+            screen = screen.min(bare_screen_time(bytes));
+            engine = engine.min(engine_time(bytes));
+        }
+        let rate = |time: Duration| 1.0 / time.as_secs_f64().max(1e-9);
+        println!(
+            "throughput, 0.5 MiB of {name}: VT screen alone {:.1} MiB/s, whole engine {:.1} MiB/s, \
+             engine time / screen time = {:.2}",
+            rate(screen) / 2.0,
+            rate(engine) / 2.0,
+            engine.as_secs_f64() / screen.as_secs_f64().max(1e-9),
+        );
+    }
 }
 
 // ---- 15. properties ----------------------------------------------------------------------

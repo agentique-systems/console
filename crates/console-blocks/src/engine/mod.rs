@@ -19,6 +19,12 @@
 //!   them all, giving other sessions a turn between calls (spec §6.4). Write `replies` to
 //!   the PTY at once: ConPTY waits for the answer to `CSI 6n` after a resize.
 //! * The client changed size: resize the PTY, then call [`resize`](SessionEngine::resize).
+//!   When the PTY *width* changed, tell every subscriber to lay closed blocks out again:
+//!   closed blocks get no `RowsChanged`, because their content did not change, only the
+//!   width they are read at.
+//! * `resize`, `tick`, and `session_ended` have no reply buffer. If one of them makes the
+//!   screen answer, the bytes come out of the next `feed` call; `feed(&[], ..)` does nothing
+//!   but hand them over, so call it after `resize` when no output is at hand.
 //! * Sleep until [`next_deadline`](SessionEngine::next_deadline) or until bytes arrive,
 //!   never poll; when the deadline passes call [`tick`](SessionEngine::tick).
 //! * The child exited or the PTY was lost: after the last byte call
@@ -113,15 +119,19 @@
 //! the cursor, origin and column mode, unknown sequences); the rest is *silent* (other
 //! modes, SGR, queries, titles and other strings, `BEL`).
 //!
-//! A `Prompt` or `GenericOutput` region **opens with its first drawing byte**. Bytes before
-//! it are applied to the screen at once and are counted with that byte, so a cursor
-//! movement before the first character is in effect for the region; rows that scroll off
-//! before it hold nothing and are dropped. If a marker or an
-//! alt-screen switch comes first, they belong to no block: nothing is opened that would
-//! hold nothing, and if they touched the grid it is cleaned before a region gets it. Shells
-//! set bracketed paste and move the cursor before every prompt, and a pseudoconsole sets
-//! modes at start-up; none of that creates a block (spec §5.3 "ConPTY caveat" item 3).
-//! A command's output region opens with the command and counts every byte.
+//! A `Prompt` or `GenericOutput` region **opens with the first byte that leaves a cell
+//! non-blank**. That is a drawing byte, or a touching byte that paints the pen's background
+//! colour: an erase, an insert, or a scroll while the pen has one (a coloured bar without a
+//! single character is output). The watcher cannot know the pen, so while it may have a
+//! background colour and no region is open, the engine asks the screen after every touching
+//! byte whether a cell shows. Bytes before the opening byte are applied to the screen at
+//! once and are counted with it, so a cursor movement before the first character is in
+//! effect for the region; rows that scroll off before it are blank and are dropped. If a
+//! marker or an alt-screen switch comes first, those bytes belong to no block: nothing is
+//! opened that would hold nothing, and if they touched the grid it is cleaned before a
+//! region gets it. Shells set bracketed paste and move the cursor before every prompt, and
+//! a pseudoconsole sets modes at start-up; none of that creates a block (spec §5.3 "ConPTY
+//! caveat" item 3). A command's output region opens with the command and counts every byte.
 //!
 //! **Nested shells.** When segmentation starts or ends a shell context (spec §5.4 rule 3),
 //! the owner hands the grid over although its block stays open: its rows are stored, and if
@@ -150,7 +160,11 @@
 //! # Clear (spec §5.5 item 4, ADR-021 §3)
 //!
 //! ED 2, ED 3, and RIS are found at their final byte and reported to segmentation *before*
-//! that byte reaches the screen. RIS counts as ED 2.
+//! that byte reaches the screen. RIS counts as ED 2. One case needs care: a RIS that also
+//! ends the alt screen after the PTY shrank. Rows of the primary grid that no longer fit the
+//! screen had left it for the VT library's scrollback, and the reset wipes that. They were
+//! never erased as far as the user could see, so the engine keeps them from its own copy of
+//! the primary grid: every row above the last screenful stays in the block.
 //!
 //! * The block closes (no integration, or between commands): its rows are stored first, so
 //!   earlier content stays reachable.
@@ -192,28 +206,43 @@
 //! open block gets a hint from row 0; closed blocks get none, because their content is
 //! final and a client lays it out at whatever width it shows.
 //!
+//! Read `RowsChanged { block, first_row, .. }` as: *discard what you hold of `block` from
+//! `first_row` on, and read again from there to the end*. `row_count` is the length of that
+//! tail when the event was made; a later event of the same call may supersede it.
+//!
+//! A subscriber that shows a block at **another width** than the PTY's cannot use
+//! `first_row` as it is: rows are numbered at the PTY width. It needs the logical line the
+//! row belongs to, which the engine does not report yet. It could do so cheaply, since it
+//! already knows where the history's open line starts: the index of that logical line
+//! (`RowStore::line_count` of the closed lines) next to `first_row`. Until then such a
+//! subscriber re-reads the active block on every hint.
+//!
 //! During a synchronized update (DEC 2026) the two row hints wait until the update ends or
 //! [`EngineConfig::sync_timeout`] passes, which `tick` and the start of every `feed` check
-//! (spec §5.5 item 7); a block that closes meanwhile reports its rows first.
+//! (spec §5.5 item 7); a block that closes meanwhile reports its rows first. Only the hints
+//! wait: [`SessionEngine::rows`] always shows the screen as it is, in the middle of the
+//! update too, so a subscriber that must not show half-drawn frames reads on hints only.
 //!
 //! # Bounds (spec §5.6, §6.4)
 //!
 //! **Work per `feed` call** is counted in units, charged when the work happens:
 //!
 //! * 1 per input byte;
-//! * `cols / 16 + 1` per row that scrolls off, and per sequence that edits one row;
+//! * `cols / 16 + 1` per row that scrolls off, per sequence that edits one row, and per tab
+//!   (a tab walks to the next stop, across the row once the stops are cleared);
 //! * `cols × rows / 16 + 64` per hand-over step (reading the grid, cleaning it), per clear
-//!   or reset, per alt-screen switch, and per sequence that erases or moves the whole grid
-//!   (ED, IL, DL, SU, SD, DECALN, column mode);
+//!   or reset, per alt-screen switch, per sequence that erases or moves the whole grid
+//!   (ED, IL, DL, SU, SD, DECALN, column mode), and per look at the grid for cells that
+//!   show (see "When a region opens");
 //! * 1 per character a REP repeats.
 //!
 //! Input is taken one escape sequence at a time: a piece ends before the next `ESC`, after
 //! [`FEED_SLICE`] bytes, and early enough that its bytes cannot scroll the call over its
 //! budget. A call returns when [`EngineConfig::max_bytes_per_step`] units are used and gives
 //! the unconsumed rest back to the caller. It can exceed the budget only by what the one
-//! sequence of its last piece costs: at most six grid units (a marker that closes one
-//! region and opens another, on top of a pending clean), 65,535 repeated characters, and
-//! the rows one sequence can scroll off. [`SessionEngine::last_feed_work`] reports the
+//! sequence of its last piece costs: at most seven grid units (a marker that closes one
+//! region and opens another, on top of a pending clean and a look at the grid), 65,535
+//! repeated characters, and the rows one sequence can scroll off. [`SessionEngine::last_feed_work`] reports the
 //! units of the last call.
 //!
 //! **Memory.** [`SessionEngine::memory`] reports three parts:
@@ -577,8 +606,9 @@ impl<V: VtScreen, S: RowStore + Default> SessionEngine<V, S> {
         let mut cx = Cx { now, events, replies };
         inner.begin_feed(&mut cx);
         let budget = inner.step_budget();
-        // What one byte can cost at most besides itself: a line feed that scrolls a row off.
-        let per_byte = 1 + inner.row_cost();
+        // What one byte can cost at most besides itself: a line feed that scrolls a row off
+        // and whose new row is looked at, or a tab.
+        let per_byte = 1 + 2 * inner.row_cost();
         let mut used: usize = 0;
         loop {
             let work = used.saturating_add(inner.work);
