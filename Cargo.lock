@@ -1201,9 +1201,11 @@ dependencies = [
 name = "console-ui"
 version = "0.1.0"
 dependencies = [
+ "console-input",
  "console-protocol",
  "gpui",
  "gpui_platform",
+ "proptest",
  "thiserror 2.0.21",
  "tracing",
  "unicode-segmentation",
