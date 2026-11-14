@@ -1,7 +1,0 @@
-# Seeds for failure cases proptest has generated in the past. It is
-# automatically read and these particular cases re-run before any
-# novel cases are generated.
-#
-# It is recommended to check this file in to source control so that
-# everyone who runs the test benefits from these saved cases.
-cc 7cd5c83f806e5b6cb5d3f2e430bc5a0264fce5098904f427379d0bdb9544ebea # shrinks to steps = [Sync(true), Fetch { open: true, first_row: 0, max_rows: 0 }, Next], in_window = false

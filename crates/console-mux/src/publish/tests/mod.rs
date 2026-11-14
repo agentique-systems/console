@@ -16,8 +16,8 @@ mod trust;
 
 use console_blocks::BlockHistory;
 use console_blocks::engine::{
-    EngineConfig, EngineEvent, EventKind, SessionEngine, Verification, VerifiedEvent,
-    VerifiedMarker,
+    EngineConfig, EngineEvent, EventKind, SessionEngine, Verification, VerificationLoss,
+    VerifiedEvent, VerifiedMarker,
 };
 use console_domain::{BlockId, DocumentId, ExecEnv, ResourceId, Timestamp};
 use console_protocol::pb;
@@ -58,7 +58,11 @@ fn verifier(payload: &str) -> Verification {
         return Verification::Rejected;
     }
     let event = match (fields.next(), fields.next()) {
-        (Some("!"), _) => return Verification::Poisoned,
+        (Some("!"), Some("revoked")) => return Verification::Poisoned(VerificationLoss::Revoked),
+        (Some("!"), Some("invalid")) => {
+            return Verification::Poisoned(VerificationLoss::InvalidHello);
+        }
+        (Some("!"), _) => return Verification::Poisoned(VerificationLoss::ConflictingHello),
         (Some("P"), _) => VerifiedEvent::PromptStart,
         (Some("I"), _) => VerifiedEvent::InputStart { prompt_level: false },
         (Some("X"), text) => VerifiedEvent::OutputStart {
@@ -107,7 +111,9 @@ impl Rig {
     }
 
     fn publish(&mut self, events: &[EngineEvent]) {
-        self.lost |= events.iter().any(|e| matches!(e.kind, EventKind::VerificationLost));
+        self.lost |= events.iter().any(|event| {
+            matches!(event.kind, EventKind::VerificationLost { reason } if reason.withdraws_labels())
+        });
         let mut source = EngineSource::new(&mut self.engine, &self.env);
         self.publisher.on_engine_events(&mut source, events, self.now, &mut self.out);
     }

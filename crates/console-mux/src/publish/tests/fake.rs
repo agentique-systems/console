@@ -4,7 +4,7 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 
-use console_blocks::engine::{EngineEvent, EventKind};
+use console_blocks::engine::{EngineEvent, EventKind, VerificationLoss};
 use console_domain::{BlockId, BlockKind, BlockLifecycle, CommandMeta, ExitInfo, Timestamp, Trust};
 use console_terminal::{CursorShape, CursorState, Row, Style, StyleRun};
 
@@ -268,12 +268,17 @@ impl FakeSource {
         self.emit(EventKind::AltScreen { active: false });
     }
 
+    /// The verifier was revoked: one event, and every label stays.
+    pub(super) fn revoke_verification(&mut self) {
+        self.emit(EventKind::VerificationLost { reason: VerificationLoss::Revoked });
+    }
+
     /// Verification is withdrawn: every block is relabelled, and one event says so.
     pub(super) fn lose_verification(&mut self) {
         for block in &mut self.blocks {
             block.facts.trust = Trust::Unverified;
         }
-        self.emit(EventKind::VerificationLost);
+        self.emit(EventKind::VerificationLost { reason: VerificationLoss::ConflictingHello });
     }
 
     pub(super) fn verify(&mut self, id: BlockId) {

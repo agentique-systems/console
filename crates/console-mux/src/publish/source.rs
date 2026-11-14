@@ -97,7 +97,7 @@ pub trait DocumentSource {
 
 /// [`DocumentSource`] for a [`SessionEngine`]. It borrows the engine for one publisher call:
 ///
-/// ```ignore
+/// ```text
 /// publisher.on_engine_events(&mut EngineSource::new(&mut engine, &env), &events, now, &mut out);
 /// ```
 pub struct EngineSource<'a, V: VtScreen, S: RowStore + Default> {

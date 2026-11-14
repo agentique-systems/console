@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::mem::size_of;
 
-use console_blocks::engine::{EngineEvent, EventKind};
+use console_blocks::engine::{EngineEvent, EventKind, VerificationLoss};
 use console_domain::{BlockId, DocumentId, Timestamp};
 use console_protocol::pb;
 use console_terminal::MAX_COLS;
@@ -742,13 +742,21 @@ impl Publisher {
                 EventKind::AltScreen { .. } => batch.alt = Some(batch.alt.unwrap_or(false)),
                 EventKind::AltScreenRowsChanged { .. } => batch.alt = Some(true),
                 EventKind::ScrollBlockToTop { id } => batch.scroll = Some(*id),
-                // The only source of the op (contract C-1.3): the engine emits the event for
-                // the two hello conflicts and for nothing else. Sent once per document. The
-                // struct pattern keeps matching when the variant gains its reason; until
-                // then the reason is unspecified.
-                #[allow(clippy::unneeded_struct_pattern)]
-                EventKind::VerificationLost { .. } if self.lost.is_none() => {
-                    let reason = pb::VerificationLostReason::Unspecified as i32;
+                // The only source of the op (contract C-1.3), once per document, and only
+                // for a reason that withdraws the labels given so far: then the engine has
+                // relabelled its whole document, without a new revision for any block. For
+                // `Revoked` no label changed and no op is sent; clients would relabel
+                // blocks that the document still calls verified.
+                EventKind::VerificationLost { reason }
+                    if reason.withdraws_labels() && self.lost.is_none() =>
+                {
+                    let reason = match reason {
+                        VerificationLoss::ConflictingHello => {
+                            pb::VerificationLostReason::ConflictingHello
+                        }
+                        VerificationLoss::InvalidHello => pb::VerificationLostReason::InvalidHello,
+                        VerificationLoss::Revoked => pb::VerificationLostReason::Unspecified,
+                    } as i32;
                     self.lost = Some(reason);
                     batch.slots.push(Slot::VerificationLost(reason));
                 }

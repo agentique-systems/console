@@ -34,6 +34,7 @@ fn fragment() -> BoxedStrategy<Vec<u8>> {
         2 => fixed(v("E;0")),
         1 => fixed(v("W;/home/me")),
         1 => fixed(v("!")),
+        1 => fixed(v("!;revoked")),
         // Clears.
         1 => fixed("\x1b[2J\x1b[H".into()),
         1 => fixed("\x1b[3J".into()),

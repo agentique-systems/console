@@ -5,7 +5,7 @@ use console_protocol::pb;
 use console_protocol::pb::document_op::Op;
 
 use super::client::{Client, assert_converged};
-use super::{PublisherLimits, Stage, SubscriberId, deltas_for, op_names, ops, pages_for};
+use super::{PublisherLimits, Rig, Stage, SubscriberId, deltas_for, op_names, ops, pages_for, v};
 
 /// Three verified closed blocks and an open verified one.
 fn verified_stage() -> (Stage, Vec<console_domain::BlockId>) {
@@ -74,7 +74,7 @@ fn one_op_tells_every_subscriber_whatever_its_window_or_backlog() {
                 _ => None,
             })
             .collect();
-        assert_eq!(lost, [pb::VerificationLostReason::Unspecified as i32]);
+        assert_eq!(lost, [pb::VerificationLostReason::ConflictingHello as i32]);
         // What the same delta says about a block is already downgraded.
         for op in ops(&sent[0]) {
             if let Op::BlockChanged(info) = op {
@@ -112,7 +112,9 @@ fn nothing_is_published_as_verified_afterwards_even_if_the_source_has_not_relabe
     // The event alone: the source's blocks still say `Verified`.
     stage.source.events.push(console_blocks::engine::EngineEvent {
         revision: 0,
-        kind: console_blocks::engine::EventKind::VerificationLost,
+        kind: console_blocks::engine::EventKind::VerificationLost {
+            reason: console_blocks::engine::VerificationLoss::InvalidHello,
+        },
     });
     stage.publish();
     assert_eq!(stage.source.get(blocks[0]).facts.trust, Trust::Verified);
@@ -209,7 +211,9 @@ fn the_view_applies_the_op_and_never_has_to_correct_a_label_afterwards() {
     // The event alone: the source's blocks still say `Verified`, as the engine's do today.
     stage.source.events.push(console_blocks::engine::EngineEvent {
         revision: 0,
-        kind: console_blocks::engine::EventKind::VerificationLost,
+        kind: console_blocks::engine::EventKind::VerificationLost {
+            reason: console_blocks::engine::VerificationLoss::InvalidHello,
+        },
     });
     stage.source.print(blocks[3], &["and on it goes"]);
     stage.run(&mut [&mut client]);
@@ -236,5 +240,108 @@ fn the_view_applies_the_op_and_never_has_to_correct_a_label_afterwards() {
     for client in [&client, &late] {
         assert_eq!(client.view.stats().trust_clamped, 0);
         assert_converged(client, &mut stage.source, true);
+    }
+}
+
+#[test]
+fn the_reason_of_the_engine_is_the_reason_on_the_wire() {
+    let (mut stage, _blocks) = verified_stage();
+    let id = subscribe_raw(&mut stage, 1, 0, 8);
+    stage.out.clear();
+    stage.source.events.push(console_blocks::engine::EngineEvent {
+        revision: 0,
+        kind: console_blocks::engine::EventKind::VerificationLost {
+            reason: console_blocks::engine::VerificationLoss::InvalidHello,
+        },
+    });
+    stage.publish();
+    let reasons: Vec<i32> = deltas_for(&stage.out, id)
+        .into_iter()
+        .flat_map(ops)
+        .filter_map(|op| match op {
+            Op::VerificationLost(lost) => Some(lost.reason),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reasons, [pb::VerificationLostReason::InvalidHello as i32]);
+}
+
+#[test]
+fn a_revoked_verifier_sends_no_op_and_withdraws_no_label() {
+    let (mut stage, blocks) = verified_stage();
+    let mut client = Client::new(1, stage.document(), 40);
+    stage.settle(&mut [&mut client]);
+    let raw = subscribe_raw(&mut stage, 2, 0, 0);
+    stage.out.clear();
+
+    // The shell exited and the authenticator is revoked: nothing that was verified is in
+    // doubt.
+    stage.source.revoke_verification();
+    stage.source.print(blocks[3], &["last words"]);
+    stage.source.close(blocks[3]);
+    // Later blocks arrive unverified, as the engine labels them.
+    let later = stage.source.open(BlockKind::GenericOutput, None);
+    stage.source.print(later, &["unverified output"]);
+    stage.publish();
+    let sent: Vec<pb::DocumentDelta> = deltas_for(&stage.out, raw).into_iter().cloned().collect();
+    assert!(!op_names(&sent).contains(&"lost"), "{:?}", op_names(&sent));
+    for op in sent.iter().flat_map(ops) {
+        if let Op::BlockChanged(info) = op {
+            assert_eq!(info.trust, pb::Trust::Verified as i32, "the label of a block stays");
+        }
+    }
+    stage.settle(&mut [&mut client]);
+    assert_eq!(client.view.verification_lost(), None);
+    assert_converged(&client, &mut stage.source, false);
+    for block in &blocks {
+        assert_eq!(client.view.block(*block).map(|b| b.trust), Some(Trust::Verified));
+        assert_eq!(stage.source.get(*block).facts.trust, Trust::Verified);
+    }
+    assert_eq!(client.view.block(later).map(|b| b.trust), Some(Trust::Unverified));
+    // Someone who joins later sees the same labels.
+    let late = subscribe_raw(&mut stage, 3, 0, 8);
+    let page = pages_for(&stage.out, late)[0].clone();
+    assert_eq!(trusts(&page)[..4], [pb::Trust::Verified as i32; 4]);
+    assert_eq!(trusts(&page)[4], pb::Trust::Unverified as i32);
+}
+
+#[test]
+fn the_real_engine_and_the_view_agree_after_a_conflict_and_after_a_revocation() {
+    let cycle =
+        [v("P"), "> ".into(), v("I"), "ls\r\n".into(), v("X;ls"), "a.txt\r\n".into(), v("E;0")]
+            .concat();
+    let verified = |client: &Client| {
+        (0..client.view.block_count())
+            .filter(|at| client.view.block_at(*at).map(|b| b.trust) == Some(Trust::Verified))
+            .count()
+    };
+    for (poison, withdraws) in [("!", true), ("!;invalid", true), ("!;revoked", false)] {
+        let mut rig = Rig::new(40, 6, PublisherLimits::default());
+        let mut client = Client::new(1, rig.document(), 40);
+        rig.feed(&cycle);
+        rig.feed([v("P"), "> ".into()].concat());
+        rig.settle(&mut [&mut client]);
+        rig.assert_converged(&mut client);
+        let before = verified(&client);
+        assert!(before >= 3, "{before} verified blocks");
+
+        rig.feed(v(poison));
+        rig.feed("plain output afterwards\r\n");
+        rig.settle(&mut [&mut client]);
+        assert_eq!(rig.lost, withdraws, "{poison}");
+        // The view holds what the engine's document says, label by label.
+        rig.assert_converged(&mut client);
+        assert_eq!(client.view.verification_lost().is_some(), withdraws, "{poison}");
+        assert_eq!(verified(&client), if withdraws { 0 } else { before }, "{poison}");
+        assert_eq!(client.view.stats().trust_clamped, 0);
+
+        // A client that joins now, and one that comes back, hold the same.
+        let mut late = Client::new(2, rig.document(), 31);
+        client.reconnect(&mut rig.publisher, 3);
+        rig.settle(&mut [&mut client, &mut late]);
+        rig.assert_converged(&mut client);
+        rig.assert_converged(&mut late);
+        assert_eq!(verified(&late), if withdraws { 0 } else { before }, "{poison}");
+        assert_eq!(late.view.stats().trust_clamped, 0);
     }
 }

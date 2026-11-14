@@ -91,9 +91,15 @@
 //!   read after every engine call, since it can move without an event.
 //! * **The alt screen** (spec §5.7): in full when it starts or changes, `active = false` when
 //!   it ends, at PTY size. A screen larger than a delta may carry is sent in parts, in turn.
-//! * **`scroll_block_to_top`** and **`verification_lost`** as the engine reports them. After
-//!   `verification_lost` no block is published as verified, in deltas and snapshots alike
-//!   (C-1.3), whether or not the source has relabelled its blocks yet.
+//! * **`scroll_block_to_top`** as the engine reports it.
+//! * **`verification_lost`** (C-1.3): one op for the whole document, once, when the engine
+//!   reports that verification was lost for a reason that withdraws the labels given so far
+//!   (a conflicting or an invalid hello). The engine has then relabelled its document
+//!   without a new revision for any block; no `block_changed` is sent for it. From that
+//!   delta on nothing is published as verified: labels are read from the document when a
+//!   message is built, block metadata that was waiting to be sent is relabelled, and the
+//!   publisher overrides a `Verified` label should a source still report one. For the
+//!   reason `Revoked` no label changed and no op is sent.
 //! * During a **synchronized update** (spec §5.5 item 7) the engine holds back its hints,
 //!   and the publisher holds back what would show the half-done change: the announced row
 //!   count and cursor of open blocks stand, and row requests for open blocks wait.

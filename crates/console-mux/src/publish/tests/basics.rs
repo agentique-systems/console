@@ -677,3 +677,70 @@ fn rows_that_change_more_often_than_the_revision_can_count_are_still_dropped() {
         stage.assert_converged(client);
     }
 }
+
+// ---- found by the oracle property -------------------------------------------------------
+
+#[test]
+fn rows_laid_out_for_the_old_width_never_stay_with_a_client_that_resized() {
+    let mut stage = Stage::new(31, 8, PublisherLimits::default());
+    let mut client = Client::new(1, stage.document(), 31);
+    let block = stage.source.open(BlockKind::GenericOutput, None);
+    stage.source.print(block, &["$ build"]);
+    stage.run(&mut [&mut client]);
+    stage.assert_converged(&mut client);
+
+    // The pane is resized; its request is still on its way. Meanwhile the block gets a line
+    // of 62 cells and closes: two rows at 31 columns, and two (55 + 7) at 55.
+    client.set_cols(55);
+    let line = "0123456789".repeat(6) + "ab";
+    stage.source.rewrite(block, 0, &[&line]);
+    stage.source.close(block);
+    stage.publish();
+    let sent: Vec<_> = deltas_for(&stage.out, client.id).into_iter().cloned().collect();
+    // No rows are sent for it: the client could not tell which width they are for, and the
+    // row count is the same at both.
+    assert_eq!(op_names(&sent), ["changed"]);
+    client.take(&mut stage.publisher, &mut stage.out);
+    client.deliver(&mut stage.publisher, usize::MAX);
+    stage.settle(&mut [&mut client]);
+    stage.assert_converged(&mut client);
+    assert_eq!(texts(&client, block, 2), [&line[..55], &line[55..]]);
+
+    // A block whose lines do not wrap is sent with its rows: any other width gives the same
+    // rows or another row count.
+    let next = stage.source.open(BlockKind::GenericOutput, None);
+    stage.source.print(next, &["short", "lines"]);
+    stage.source.close(next);
+    stage.publish();
+    let sent: Vec<_> = deltas_for(&stage.out, client.id).into_iter().cloned().collect();
+    assert_eq!(op_names(&sent), ["opened", "rows"]);
+    stage.settle(&mut [&mut client]);
+    stage.assert_converged(&mut client);
+}
+
+#[test]
+fn a_client_that_resumes_in_the_middle_of_an_alt_screen_gets_all_of_it_again() {
+    let limits = PublisherLimits { max_rows_per_delta: 1, ..PublisherLimits::default() };
+    let mut stage = Stage::new(20, 4, limits);
+    let mut client = Client::new(1, stage.document(), 20);
+    let block = stage.source.open(BlockKind::GenericOutput, None);
+    stage.source.print(block, &["$ vim"]);
+    stage.run(&mut [&mut client]);
+    stage.source.enter_alt(&["one", "two", "three", "four"]);
+    stage.run(&mut [&mut client]);
+    stage.assert_converged(&mut client);
+
+    // The screen changes; one row per delta. The client applies the first and loses its
+    // connection: it holds one new row and three old ones.
+    stage.source.draw_alt(&["ONE", "TWO", "THREE", "FOUR"]);
+    stage.publish();
+    client.take(&mut stage.publisher, &mut stage.out);
+    assert_eq!(client.deliver(&mut stage.publisher, 1), 1);
+    let held: Vec<String> =
+        client.view.alt_screen().expect("shown").grid.iter().map(|row| row.text.clone()).collect();
+    assert_eq!(held, ["ONE", "two", "three", "four"]);
+    client.reconnect(&mut stage.publisher, 2);
+    stage.settle(&mut [&mut client]);
+    assert_eq!(stage.publisher.stats().replays, 1);
+    stage.assert_converged(&mut client);
+}

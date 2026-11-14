@@ -172,7 +172,7 @@ fn the_delta_log_stays_within_its_bounds() {
     let block = stage.source.open(BlockKind::GenericOutput, None);
     stage.publish();
     for n in 0..5_000 {
-        stage.source.print(block, &["x"]);
+        stage.source.rewrite(block, 0, &["x"]);
         if n % 7 == 0 {
             stage.source.set_command(block, "y");
         }
