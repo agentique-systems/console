@@ -5,6 +5,7 @@ members = ["apps/*", "crates/*", "xtask", "benchmarks", "integration-tests"]
 # with an explicit `-p` (CLAUDE.md "Resource rules").
 default-members = [
   "apps/consoled",
+  "crates/console-client",
   "crates/console-domain",
   "crates/console-protocol",
   "crates/console-platform",
@@ -26,6 +27,7 @@ publish = false
 
 [workspace.dependencies]
 # --- workspace crates -------------------------------------------------------
+console-client = { path = "crates/console-client" }
 console-domain = { path = "crates/console-domain" }
 console-protocol = { path = "crates/console-protocol" }
 console-platform = { path = "crates/console-platform" }

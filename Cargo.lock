@@ -823,6 +823,17 @@ name = "console-benchmarks"
 version = "0.1.0"
 
 [[package]]
+name = "console-client"
+version = "0.1.0"
+dependencies = [
+ "console-domain",
+ "console-platform",
+ "console-protocol",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
 name = "console-domain"
 version = "0.1.0"
 dependencies = [
