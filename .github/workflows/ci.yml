@@ -17,6 +17,8 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Actions are pinned by commit SHA (spec §13.2 "Supply chain"); the tag is in the comment.
+# Both SHAs were read from the action's own repository through the GitHub API on 2026-11-14.
 permissions:
   contents: read
 
@@ -39,7 +41,7 @@ jobs:
       matrix:
         os: [windows-latest, ubuntu-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       # Installs the channel, components, and targets pinned in rust-toolchain.toml.
       # `rustup toolchain install` without arguments needs rustup 1.28 or newer.
@@ -49,10 +51,23 @@ jobs:
       # Caches ~/.cargo (registry, git checkouts, and the tools that bootstrap installs into
       # ~/.cargo/bin) and ./target. The first run on each OS builds cargo-nextest and
       # cargo-deny from source; later runs take them from the cache.
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Bootstrap
         run: cargo xtask bootstrap
+
+      # Windows: the tests load the pinned side-by-side ConPTY build (spec §5.3, ADR-015).
+      # Without it they would skip, so it is fetched first and then required: with
+      # CONSOLE_REQUIRE_PINNED_CONPTY=1 a missing pinned build is a failure, not a skip.
+      # (The tests read that switch from WP M1-07 on; before that it has no effect.)
+      - name: Fetch the pinned ConPTY build (Windows)
+        if: runner.os == 'Windows'
+        run: cargo xtask conpty
+
+      - name: Require the pinned ConPTY build in tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '"CONSOLE_REQUIRE_PINNED_CONPTY=1" >> $env:GITHUB_ENV'
 
       - name: Gate
         run: cargo xtask ci
@@ -68,7 +83,7 @@ jobs:
       matrix:
         os: [windows-latest, ubuntu-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       # Keep this list equal to LINUX_GUI_APT in xtask/src/bootstrap.rs (a unit test checks it).
       - name: Install GPUI system packages (Linux)
@@ -80,10 +95,23 @@ jobs:
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Bootstrap
         run: cargo xtask bootstrap
+
+      # Windows: the tests load the pinned side-by-side ConPTY build (spec §5.3, ADR-015).
+      # Without it they would skip, so it is fetched first and then required: with
+      # CONSOLE_REQUIRE_PINNED_CONPTY=1 a missing pinned build is a failure, not a skip.
+      # (The tests read that switch from WP M1-07 on; before that it has no effect.)
+      - name: Fetch the pinned ConPTY build (Windows)
+        if: runner.os == 'Windows'
+        run: cargo xtask conpty
+
+      - name: Require the pinned ConPTY build in tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '"CONSOLE_REQUIRE_PINNED_CONPTY=1" >> $env:GITHUB_ENV'
 
       # fmt, cargo-deny, and hygiene cover the whole workspace and already ran in `gate`.
       - name: Gate (GUI crates)
@@ -111,7 +139,7 @@ jobs:
   #   runs-on: [self-hosted, windows, wsl2]
   #   timeout-minutes: 60
   #   steps:
-  #     - uses: actions/checkout@v6
+  #     - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
   #     - run: rustup toolchain install
   #     - run: cargo xtask bootstrap
   #     - run: cargo xtask test --all-envs

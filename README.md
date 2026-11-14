@@ -3,8 +3,12 @@
 Console is a native desktop development environment built in Rust with GPUI: a fast,
 terminal-compatible shell experience with built-in multiplexing backed by a daemon.
 Its primary content model is a typed block stream of commands, output, and rich content,
-not one global character grid. Windows, Linux, and macOS are equal tier-1 platforms,
-including first-class WSL2 sessions on Windows.
+not one global character grid. The specification targets Windows, Linux, and macOS as
+equal tier-1 platforms, with WSL2 sessions on Windows.
+
+**Platform status today (ADR-012):** only Windows is verified, on one development machine.
+Linux and macOS code is compile-checked (`cargo check --target …`) and has never been run;
+the CI workflow that would verify it has not run yet. WSL2 is not implemented.
 
 The specification is the source of truth: [`docs/spec/Console_Specification_v1.2.md`](docs/spec/Console_Specification_v1.2.md).
 Decisions are in [`docs/decisions/`](docs/decisions/), progress in [`docs/progress/STATUS.md`](docs/progress/STATUS.md).
@@ -34,7 +38,8 @@ rustup installs the pinned toolchain from `rust-toolchain.toml` by itself the fi
 
 ## Clone, bootstrap, build, test
 
-The commands are the same in every shell on every platform.
+The commands are meant to be the same in every shell on every platform. They have been run
+on Windows only; on Linux and macOS they are untested until CI runs.
 
 ```sh
 git clone https://github.com/agentique-systems/console.git
@@ -98,7 +103,12 @@ fix each kind of violation):
 - no `todo!()`, no untagged `unimplemented!()`, and no `#[ignore]` without a
   `// STATUS: <reason>` comment.
 
-CI runs the same two commands on Windows, Linux, and macOS: [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+Rule 6 does not see a `cfg` whose predicate a macro builds (`#[cfg($t)]`) or run-time checks
+such as `std::env::consts::OS`; those stay a review matter.
+
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) is written to run the same two commands
+on Windows, Linux, and macOS, but it has never run: no push has been authorised yet. Until
+it does, the Linux and macOS results are pending.
 
 ## Repository layout
 

@@ -1,4 +1,19 @@
 //! Rule 6: OS-specific code is contained (spec §11.1 rule 4, §12, ADR-016).
+//!
+//! What is detected:
+//!
+//! - in `.rs` files: `#[cfg(…)]`, `#![cfg(…)]`, `cfg!(…)`, `#[cfg_attr(…, …)]`, and
+//!   `cfg_select!` whose predicate names an operating system or platform family
+//!   ([`OS_PREDICATES`]), found by a lexer that skips comments and literals;
+//! - in `Cargo.toml` manifests: every `target.<selector>` table, found by parsing the TOML.
+//!
+//! What is NOT detected, and stays a review matter:
+//!
+//! - a `cfg` whose predicate is built by a macro, for example `#[cfg($target)]` inside
+//!   `macro_rules!`: the scanner sees the macro variable, not the value it will have;
+//! - run-time checks such as `std::env::consts::OS == "windows"` or `consts::FAMILY`: they
+//!   are ordinary expressions, not conditional compilation;
+//! - `cfg` values set by a build script (`cargo:rustc-cfg=…`).
 
 use super::lex::{self, Lexed};
 use super::{Rule, Violation};
@@ -134,19 +149,50 @@ fn squash(text: &str) -> String {
     }
 }
 
-/// Finds `[target.…]` tables (and `target.… =` dotted keys) in a Cargo manifest. Every such
-/// table is platform-specific, whether it names a `cfg(…)` expression or a target triple.
-/// Returns `(line, header)` pairs.
-pub(crate) fn find_target_tables(manifest: &str) -> Vec<(usize, String)> {
-    manifest
-        .lines()
-        .enumerate()
-        .filter_map(|(n, raw)| {
-            let line = strip_toml_comment(raw).trim();
-            let key = line.trim_start_matches('[').trim_start();
-            key.starts_with("target.").then(|| (n + 1, line.to_string()))
+/// Finds the platform-specific tables of a Cargo manifest: everything below the top-level
+/// `target` key, whether the selector is a `cfg(…)` expression or a target triple.
+///
+/// The manifest is parsed as TOML, so every spelling is found: `[target.'cfg(unix)'.x]`,
+/// `[target . 'cfg(unix)' . x]`, `["target".'cfg(unix)'.x]`, dotted keys, and an inline
+/// `target = { … }`. Returns `(line, table)` pairs with the table in canonical form; the line
+/// is a best-effort hint found by text search. `Err` carries the TOML error.
+pub(crate) fn find_target_tables(manifest: &str) -> Result<Vec<(usize, String)>, String> {
+    let parsed: toml::Table =
+        manifest.parse().map_err(|error: toml::de::Error| error.message().to_string())?;
+    let Some(target) = parsed.get("target") else { return Ok(Vec::new()) };
+    let Some(selectors) = target.as_table() else {
+        return Ok(vec![(locate(manifest, &["target"]), "[target]".to_string())]);
+    };
+    let mut found = Vec::new();
+    for (selector, sections) in selectors {
+        match sections.as_table().filter(|sections| !sections.is_empty()) {
+            Some(sections) => {
+                for section in sections.keys() {
+                    let line = locate(manifest, &["target", selector, section]);
+                    found.push((line, format!("[target.'{selector}'.{section}]")));
+                }
+            }
+            None => {
+                let line = locate(manifest, &["target", selector]);
+                found.push((line, format!("[target.'{selector}']")));
+            }
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// The 1-based line that most likely declares a table: the first line (comments removed)
+/// that contains all of `words`, then all but the last, and so on; line 1 when nothing
+/// matches (for example when the selector is written with escapes).
+fn locate(manifest: &str, words: &[&str]) -> usize {
+    let lines: Vec<&str> = manifest.lines().map(strip_toml_comment).collect();
+    (1..=words.len())
+        .rev()
+        .find_map(|count| {
+            lines.iter().position(|line| words[..count].iter().all(|word| line.contains(word)))
         })
-        .collect()
+        .map_or(1, |index| index + 1)
 }
 
 /// Removes a trailing `# comment`, honouring quoted strings.
@@ -176,14 +222,23 @@ pub(crate) fn check(path: &str, src: &str) -> Vec<Violation> {
         if scope.is_some() {
             return Vec::new();
         }
-        return find_target_tables(src)
-            .into_iter()
-            .map(|(line, header)| {
+        return match find_target_tables(src) {
+            Ok(tables) => tables
+                .into_iter()
+                .map(|(line, table)| {
+                    let detail = format!(
+                        "platform-specific manifest table {table} outside the adapter crates"
+                    );
+                    Violation::error(Rule::OsCfg, path, line, detail)
+                })
+                .collect(),
+            // Never a silent pass: a manifest that cannot be parsed cannot be checked.
+            Err(error) => {
                 let detail =
-                    format!("platform-specific manifest table {header} outside the adapter crates");
-                Violation::error(Rule::OsCfg, path, line, detail)
-            })
-            .collect();
+                    format!("manifest is not valid TOML, so it cannot be checked: {error}");
+                vec![Violation::error(Rule::OsCfg, path, 1, detail)]
+            }
+        };
     }
     if !path.ends_with(".rs") || scope == Some(Scope::Full) {
         return Vec::new();
@@ -321,12 +376,75 @@ rustix = "1"
 "#;
         assert_eq!(
             find_target_tables(manifest),
-            [
+            Ok(vec![
                 (8, "[target.'cfg(windows)'.dependencies]".to_string()),
-                (11, "[target.\"cfg(unix)\".dev-dependencies]".to_string()),
-                (14, "[target.x86_64-pc-windows-msvc.dependencies]".to_string()),
-            ]
+                (11, "[target.'cfg(unix)'.dev-dependencies]".to_string()),
+                (14, "[target.'x86_64-pc-windows-msvc'.dependencies]".to_string()),
+            ])
         );
+    }
+
+    #[test]
+    fn every_toml_spelling_of_a_target_table_is_found() {
+        // The three spellings the review found missing, plus dotted keys.
+        for (manifest, line) in [
+            (
+                "[package]\nname = \"x\"\n\n[target . 'cfg(unix)' . dependencies]\nrustix = \"1\"\n",
+                4,
+            ),
+            (
+                "[package]\nname = \"x\"\n\n[\"target\".'cfg(unix)'.dependencies]\nrustix = \"1\"\n",
+                4,
+            ),
+            (
+                "target = { 'cfg(unix)' = { dependencies = { rustix = \"1\" } } }\n\n[package]\nname = \"x\"\n",
+                1,
+            ),
+            ("target.'cfg(unix)'.dependencies.rustix = \"1\"\n\n[package]\nname = \"x\"\n", 1),
+            // No single line names the whole table: the hint is the `[target]` header.
+            ("[package]\nname = \"x\"\n\n[target]\n'cfg(unix)'.dependencies.rustix = \"1\"\n", 4),
+        ] {
+            assert_eq!(
+                find_target_tables(manifest),
+                Ok(vec![(line, "[target.'cfg(unix)'.dependencies]".to_string())]),
+                "{manifest}"
+            );
+        }
+    }
+
+    #[test]
+    fn manifests_without_target_tables_pass() {
+        let manifest = "[package]\nname = \"target\"\n\n[dependencies]\ntarget-lexicon = \"1\"\n\n[package.metadata.x]\ntarget = \"y\"\n\n[profile.dev.package.target]\nopt-level = 1\n";
+        assert_eq!(find_target_tables(manifest), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn a_selector_written_with_escapes_is_found_with_a_fallback_line() {
+        let manifest = "[package]\nname = \"x\"\n\n[target.\"cfg(target_os = \\\"linux\\\")\".dependencies]\nrustix = \"1\"\n";
+        assert_eq!(
+            find_target_tables(manifest),
+            Ok(vec![(4, "[target.'cfg(target_os = \"linux\")'.dependencies]".to_string())])
+        );
+    }
+
+    #[test]
+    fn an_unparsable_manifest_is_a_violation_not_a_pass() {
+        let found = check("crates/console-store/Cargo.toml", "[package\nname = \"x\"\n");
+        assert_eq!(found.len(), 1);
+        assert!(found[0].to_string().starts_with(
+            "crates/console-store/Cargo.toml:1: os-cfg: manifest is not valid TOML, so it cannot be checked: "
+        ));
+        // Allow-listed crates are not parsed at all.
+        assert!(check("crates/console-pty/Cargo.toml", "[package\n").is_empty());
+    }
+
+    #[test]
+    fn macro_built_and_run_time_checks_are_documented_gaps() {
+        // Not detected by design (see the module documentation); this pins the behaviour so
+        // that a change is deliberate.
+        let src = "macro_rules! on { ($t:meta) => { #[cfg($t)] fn f() {} }; }\n\
+                   fn g() -> bool { std::env::consts::OS == \"windows\" }\n";
+        assert!(find_os_cfg(src).is_empty());
     }
 
     #[test]

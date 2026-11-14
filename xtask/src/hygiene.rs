@@ -368,9 +368,19 @@ fn parse_ls_files(stdout: &[u8]) -> Vec<TrackedFile> {
 
 /// The resolved dependency graph of the workspace, for every platform.
 fn cargo_metadata(root: &Path) -> anyhow::Result<serde_json::Value> {
+    cargo_metadata_with(root, ALL_FEATURES)
+}
+
+/// Without `--all-features` cargo resolves only the default features, and an optional
+/// dependency behind a non-default feature would be invisible to rule 7.
+const ALL_FEATURES: &[&str] = &["--all-features"];
+
+/// Runs `cargo metadata` with the given feature-selection arguments.
+fn cargo_metadata_with(root: &Path, feature_args: &[&str]) -> anyhow::Result<serde_json::Value> {
     // `--locked`: a hygiene check must not rewrite Cargo.lock.
     let output = Command::new(cargo())
         .args(["metadata", "--format-version", "1", "--locked"])
+        .args(feature_args)
         .current_dir(root)
         .output()
         .context("failed to run `cargo metadata`")?;
@@ -596,6 +606,50 @@ mod tests {
         let root = workspace_root();
         assert!(root.join("xtask/src/hygiene.rs").is_file(), "{}", root.display());
         assert!(root.join("Cargo.toml").is_file());
+    }
+
+    /// A dependency behind a non-default feature is still a dependency (review finding 1).
+    /// This runs the real cargo on a two-crate workspace with path dependencies only, so it
+    /// needs no network: `console-domain` has an optional dependency on a local crate named
+    /// `tokio`, enabled by the non-default feature `runtime`.
+    #[test]
+    fn optional_dependencies_behind_features_are_seen() {
+        let (dir, _) = fixture(&[
+            ("Cargo.toml", b"[workspace]\nresolver = \"2\"\nmembers = [\"console-domain\", \"tokio\"]\n"),
+            (
+                "console-domain/Cargo.toml",
+                b"[package]\nname = \"console-domain\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+                  [features]\nruntime = [\"dep:tokio\"]\n\n\
+                  [dependencies]\ntokio = { path = \"../tokio\", optional = true }\n",
+            ),
+            ("console-domain/src/lib.rs", b""),
+            ("tokio/Cargo.toml", b"[package]\nname = \"tokio\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+            ("tokio/src/lib.rs", b""),
+        ]);
+        let locked = Command::new(cargo())
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(dir.path())
+            .output()
+            .expect("cargo runs");
+        assert!(locked.status.success(), "{}", String::from_utf8_lossy(&locked.stderr));
+
+        let violations = |metadata: &serde_json::Value| -> Vec<String> {
+            let graph = deps::Graph::from_metadata(metadata).expect("valid metadata");
+            deps::check(&graph, deps::RULES, &|_| None).iter().map(ToString::to_string).collect()
+        };
+        // With default features only, the edge does not exist in the resolved graph.
+        let default_features = cargo_metadata_with(dir.path(), &[]).expect("cargo metadata works");
+        assert_eq!(violations(&default_features), Vec::<String>::new());
+        // What hygiene really runs.
+        let found = violations(&cargo_metadata(dir.path()).expect("cargo metadata works"));
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert!(
+            found[0].starts_with(
+                "console-domain/Cargo.toml:1: dep-direction: console-domain must not depend on tokio \
+                 (console-domain -> tokio)"
+            ),
+            "{found:#?}"
+        );
     }
 
     /// Required test 3 of WP M0-09: the repository itself passes. This runs the real `git`
