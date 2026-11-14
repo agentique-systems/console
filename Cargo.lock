@@ -1160,6 +1160,9 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "thiserror 2.0.21",
+ "tracing",
+ "unicode-segmentation",
+ "unicode-width",
 ]
 
 [[package]]
