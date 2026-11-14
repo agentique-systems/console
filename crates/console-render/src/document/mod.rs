@@ -97,10 +97,20 @@
 //!    `AwaitingSnapshot` are "loading" or "reconnecting", `Failed { reason }` is an error the
 //!    view does not leave by itself.
 //! 7. Compare [`DocumentView::trust_epoch`] with the value of the previous frame. When it
-//!    differs, drop everything kept per block revision that depends on a block's metadata
+//!    differs, drop everything kept per block revision that depends on a block's label
 //!    (header content, error content, accessible labels) and build it again: a trust label
-//!    changed and no revision did. Show [`DocumentView::verification_lost`] while it is
-//!    `Some`. See [Trust labels](self#trust-labels).
+//!    changed and no revision did. Or make `trust_epoch` part of the key of every such
+//!    cache: `(block, revision, trust_epoch)`.
+//! 8. Take a block's label as current only while [`DocumentView::sync_state`] is `Live`.
+//!    In every other state the view may be behind the daemon, and the delta it lacks may be
+//!    the one that withdraws the labels: show the labels as they are, and let nothing that
+//!    acts on `Verified` act until the view is live again.
+//! 9. Show [`DocumentView::verification_lost`] while it is `Some`, and never read `None` as
+//!    "this session is trusted": after a reconnect that was answered with a snapshot the
+//!    reason is gone from the view although the session may still be unverified. Whether a
+//!    session lost its verified channel is part of the session's info, which the daemon
+//!    keeps; this view only knows what its conversation was told. See
+//!    [Trust labels](self#trust-labels).
 //!
 //! # What the transport does
 //!
@@ -212,39 +222,53 @@
 //!   claim comes from a daemon that is faulty (a snapshot or a change assembled before the
 //!   relabel and sent after it) or hostile. Both are answered the same way, fail closed: the
 //!   view clamps and does not trust.
-//! - **When it ends.** Only with the first snapshot installed after
-//!   [`DocumentView::connection_reset`], provided the op did not arrive again in between.
-//!   That snapshot's labels are taken as sent and `verification_lost` is `None` again. The
-//!   reasons for exactly this rule:
+//! - **When it ends.** Only with a snapshot that is the daemon's **first answer** after
+//!   [`DocumentView::connection_reset`]: installed before any replay response and before
+//!   the op arrived again. That snapshot's labels are taken as sent and
+//!   `verification_lost` is `None` again. The reasons for exactly this rule:
 //!   - *A snapshot on the same connection keeps it.* The conversation that said "nothing
 //!     here is verified any more" cannot unsay it: the daemon has no message for that, and
 //!     losing verification lasts for the session's remaining life (ADR-008 Amendment B
 //!     rule 3). A `Verified` in such a snapshot contradicts the conversation it is part of.
-//!   - *A replay after a reset keeps it.* A replay continues the state the view has; the
-//!     op lies before `last_seq` and is not sent again.
-//!   - *A snapshot after a reset ends it.* The view is a copy of the daemon's document and
-//!     knows nothing the daemon did not tell it. A new connection may reach another state
-//!     of the session (a restarted daemon, a restored or replaced session), a snapshot is
-//!     that state in full, and it carries every label (C-1.3: "a snapshot taken later
-//!     carries the downgraded trust"). Holding on to an older conversation's verdict
-//!     against it would leave the view unable ever to show a legitimately verified
-//!     document again, and would protect nothing: a daemon that lies consistently is not
-//!     something a client can detect. The clamp guards one conversation against
-//!     contradicting itself; it does not make the client the authority on trust.
+//!   - *A replay after a reset keeps it, for the whole conversation.* A replay continues
+//!     the state the view has; the op lies before `last_seq` and is not sent again. The
+//!     new conversation has thereby taken over the old one's labels and their loss, so a
+//!     snapshot later in it (after a gap, or the one the view asks for after it refused a
+//!     message) is clamped like a snapshot on the old connection. A replay response counts
+//!     for this even when the view ignores or refuses it.
+//!   - *A snapshot as the first answer after a reset ends it.* The view is a copy of the
+//!     daemon's document and knows nothing the daemon did not tell it. A new connection
+//!     may reach another state of the session (a restarted daemon, a restored or replaced
+//!     session), a snapshot is that state in full, and it carries every label (C-1.3: "a
+//!     snapshot taken later carries the downgraded trust"). Holding on to an older
+//!     conversation's verdict against it would leave the view unable ever to show a
+//!     legitimately verified document again, and would protect nothing: a daemon that lies
+//!     consistently is not something a client can detect. The clamp guards one
+//!     conversation against contradicting itself; it does not make the client the
+//!     authority on trust.
 //!   - *The op again after a reset* makes the new conversation bound like the old one.
 //!
 //!   `connection_reset` is all the view knows of a new conversation. A transport that calls
 //!   it to make a view that gave up try again on the **same** connection gives the snapshot
 //!   that follows the same standing; it should call it for that only when it means to.
+//! - **`None` is not "trusted".** `verification_lost` says what this view was told on its
+//!   conversation. After a reset and a snapshot it is `None` whatever the session's state:
+//!   the daemon does not repeat the op, it sends the labels already withdrawn. The lasting
+//!   fact and its reason belong to the session's info.
 //! - **Telling the UI.** A label can change while the block's revision stands (the op
 //!   changes no revision; neither need a snapshot). [`DocumentView::trust_epoch`] moves by
 //!   one with every applied delta or installed snapshot after which a block that the view
-//!   held before, and holds still, has another label. It does not move for blocks that are
-//!   opened or removed, for clamped claims, or for the op when nothing was verified.
-//!   `console_ui::blocks` keeps header and error content per block revision: the session
-//!   view must key that by `(block, revision, trust_epoch)` or drop it when the epoch
-//!   differs from the previous frame's. Whatever acts on `Verified` (automation, agent
-//!   permissions) reads the label at the time it acts (ADR-021).
+//!   held before has another label or is gone, or `verification_lost` changed between
+//!   `None` and `Some`. While it stands, every block held when it was read is still held
+//!   with the label it had. The view remembers nothing about blocks it no longer has, so a
+//!   block that leaves moves the epoch: if a faulty daemon brings the id back at the same
+//!   revision with another label, nothing kept for it can be mistaken for current. It does
+//!   not move for blocks that are opened or for clamped claims. `console_ui::blocks` keeps
+//!   header and error content per block revision: the session view must key that by
+//!   `(block, revision, trust_epoch)` or drop it when the epoch differs from the previous
+//!   frame's. Labels are current only while the view is `Live`. Whatever acts on
+//!   `Verified` (automation, agent permissions) reads the label at the time it acts
+//!   (ADR-021).
 //! - **Per-field trust.** The view exposes one label per block and none per field, so there
 //!   is nothing else to withdraw.
 

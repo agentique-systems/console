@@ -255,6 +255,8 @@ fn later_claims_on_the_same_connection_are_stored_unverified_and_counted() {
     // Nor is a block that claims nothing.
     apply(&mut view, vec![opened(unverified(info(5, 1)), Some(4))]);
     assert_eq!((label_string(&view), clamped(&view)), ("UUUUU".to_owned(), 3));
+    // No claim moved the trust epoch: every label on record is what it was.
+    assert_eq!(view.trust_epoch(), epoch);
 
     // A snapshot on the same connection, in pages: every claim in it is clamped.
     view.apply_subscribe(&page(20, 0, 3, vec![info(1, 2), info(6, 1)], true)).unwrap();
@@ -268,9 +270,8 @@ fn later_claims_on_the_same_connection_are_stored_unverified_and_counted() {
     view.apply_subscribe(&snapshot(21, vec![info(1, 2), info(8, 1)])).unwrap();
     assert_eq!((label_string(&view), clamped(&view)), ("UU".to_owned(), 7));
 
-    // All along the document said why, and no label on record ever changed.
+    // All along the document said why.
     assert_eq!(view.verification_lost(), Some(VerificationLostReason::ConflictingHello));
-    assert_eq!(view.trust_epoch(), epoch);
     view.validate().unwrap();
 }
 
@@ -315,7 +316,7 @@ fn the_first_snapshot_after_a_reconnect_is_taken_as_sent() {
     assert_eq!(label_string(&view), "VUVV");
     assert_eq!(view.verification_lost(), None);
     assert_eq!(view.stats().trust_clamped, 0);
-    assert_eq!(view.trust_epoch(), 2, "blocks 1 and 3 are verified again: one step");
+    assert_eq!(view.trust_epoch(), 2, "the loss is over, two blocks are verified: one step");
 
     // The new conversation's later messages are taken as sent, too.
     apply(&mut view, vec![opened(info(5, 1), Some(4)), changed(at_revision(2, info(2, 2)))]);
@@ -328,30 +329,90 @@ fn the_first_snapshot_after_a_reconnect_is_taken_as_sent() {
     assert_eq!(view.verification_lost(), Some(VerificationLostReason::InvalidHello));
 }
 
+/// What the daemon answers first after a reset decides. A replay: the conversation goes on
+/// with the labels the view has, and with their loss, to its end.
 #[test]
-fn a_snapshot_that_follows_a_replay_after_a_reconnect_ends_it_as_well() {
+fn a_replay_as_the_first_answer_binds_the_whole_conversation() {
     let mut view = lost_view();
     view.connection_reset();
     subscribe_of(&mut view);
     view.apply_subscribe(&replay(2)).unwrap();
     apply(&mut view, vec![opened(info(2, 1), Some(1))]);
     assert_eq!(label_string(&view), "UU");
-    // A gap, and this time the daemon answers with a snapshot.
+
+    // A gap, and this time the daemon answers with a snapshot. It is a snapshot of the
+    // conversation that took the loss over, not the first word of a new one: clamped.
     let gap = view.apply_delta(&delta(9, vec![]));
     assert_eq!(gap, Ok(DeltaOutcome::Gap { expected: 4, got: 9 }));
     subscribe_of(&mut view);
     view.apply_subscribe(&snapshot(9, vec![info(1, 2), info(2, 1)])).unwrap();
-    assert_eq!((label_string(&view), view.verification_lost()), ("VV".to_owned(), None));
+    assert_eq!((label_string(&view), view.stats().trust_clamped), ("UU".to_owned(), 3));
+    assert_eq!(view.verification_lost(), Some(VerificationLostReason::ConflictingHello));
+
+    // So is the snapshot the view asks for after it refused a message, however much later.
+    assert!(view.apply_delta(&delta(10, vec![op(Wire::BlockRemoved(vec![1]))])).is_err());
+    assert!(subscribe_of(&mut view).force_snapshot);
+    view.apply_subscribe(&snapshot(10, vec![info(1, 2)])).unwrap();
+    assert_eq!((label_string(&view), view.stats().trust_clamped), ("U".to_owned(), 4));
+
+    // Only another reset that is answered with a snapshot ends it.
+    view.connection_reset();
+    subscribe_of(&mut view);
+    view.apply_subscribe(&snapshot(11, vec![info(1, 2)])).unwrap();
+    assert_eq!((label_string(&view), view.verification_lost()), ("V".to_owned(), None));
 }
 
+/// The other order. A snapshot first: the conversation's labels are the daemon's, and a
+/// replay later in it has nothing to keep.
 #[test]
-fn the_op_again_after_a_reconnect_binds_the_new_connection() {
+fn a_snapshot_as_the_first_answer_frees_the_whole_conversation() {
     let mut view = lost_view();
     view.connection_reset();
     subscribe_of(&mut view);
+    view.apply_subscribe(&snapshot(5, vec![info(1, 2)])).unwrap();
+    assert_eq!((label_string(&view), view.verification_lost()), ("V".to_owned(), None));
+
+    let gap = view.apply_delta(&delta(9, vec![]));
+    assert_eq!(gap, Ok(DeltaOutcome::Gap { expected: 6, got: 9 }));
+    subscribe_of(&mut view);
+    view.apply_subscribe(&replay(5)).unwrap();
+    apply(&mut view, vec![opened(info(2, 1), Some(1))]);
+    view.apply_subscribe(&snapshot(8, vec![info(1, 2), info(3, 1)])).unwrap();
+    assert_eq!((label_string(&view), view.stats().trust_clamped), ("VV".to_owned(), 0));
+    assert_eq!(view.verification_lost(), None);
+}
+
+#[test]
+fn a_replay_that_is_ignored_or_refused_binds_the_conversation_too() {
+    // Ignored: the view had refused a message and waits for the snapshot it asked for.
+    let mut view = lost_view();
+    assert!(view.apply_delta(&delta(3, vec![op(Wire::BlockRemoved(vec![1]))])).is_err());
+    view.connection_reset();
+    assert!(subscribe_of(&mut view).force_snapshot);
     view.apply_subscribe(&replay(2)).unwrap();
-    // The new conversation says it itself (with another reason; the first one stands).
+    assert_eq!(view.sync_state(), SyncState::AwaitingSnapshot { ignored_replays: 1 });
+    view.apply_subscribe(&snapshot(3, vec![info(1, 2)])).unwrap();
+    assert_eq!((label_string(&view), view.stats().trust_clamped), ("U".to_owned(), 1));
+
+    // Refused: it resumes after what the view has.
+    let mut view = lost_view();
+    view.connection_reset();
+    subscribe_of(&mut view);
+    assert!(matches!(view.apply_subscribe(&replay(7)), Err(ViewError::ResumeAhead { .. })));
+    assert!(subscribe_of(&mut view).force_snapshot);
+    view.apply_subscribe(&snapshot(7, vec![info(1, 2)])).unwrap();
+    assert_eq!((label_string(&view), view.stats().trust_clamped), ("U".to_owned(), 1));
+    assert_eq!(view.verification_lost(), Some(VerificationLostReason::ConflictingHello));
+}
+
+#[test]
+fn the_op_before_any_answer_after_a_reconnect_binds_the_new_connection() {
+    let mut view = lost_view();
+    view.connection_reset();
+    // The stream goes on before the subscribe response, and the new conversation says it
+    // itself (with another reason; the first one stands).
     apply(&mut view, vec![lost(INVALID)]);
+    subscribe_of(&mut view);
     view.apply_subscribe(&snapshot(5, vec![info(1, 2)])).unwrap();
     assert_eq!((label_string(&view), view.stats().trust_clamped), ("U".to_owned(), 1));
     assert_eq!(view.verification_lost(), Some(VerificationLostReason::ConflictingHello));
@@ -406,95 +467,147 @@ fn the_reason_is_exposed_and_an_unknown_one_is_unspecified() {
 // ---- the trust epoch (test 7) -------------------------------------------------------------
 
 #[test]
-fn the_trust_epoch_moves_exactly_when_a_label_on_record_changes() {
+fn the_trust_epoch_moves_when_a_label_changes_a_block_leaves_or_verification_is_lost() {
     let mut view = view();
     assert_eq!(view.trust_epoch(), 0);
     let first = vec![info(1, 2), info(2, 2), unverified(info(3, 2))];
     view.apply_subscribe(&snapshot(1, first)).unwrap();
-    assert_eq!(view.trust_epoch(), 0, "a first snapshot relabels nothing the view held");
+    assert_eq!(view.trust_epoch(), 0, "the view held nothing before its first snapshot");
 
-    // Messages that change no label.
+    // Messages after which every block is still there with the label it had.
     assert_eq!(epoch_step(&mut view, vec![opened(info(4, 1), Some(3))]), 0);
-    assert_eq!(epoch_step(&mut view, vec![removed(4)]), 0);
     assert_eq!(epoch_step(&mut view, vec![changed(at_revision(2, info(1, 3)))]), 0);
     assert_eq!(epoch_step(&mut view, vec![rows_op(2, 2, 0, rows_of(2, 0..1), 2)]), 0);
     assert_eq!(epoch_step(&mut view, vec![pb::DocumentOp { op: None }, scroll_top(1)]), 0);
-    assert_eq!(label_string(&view), "VVU");
+    assert_eq!(label_string(&view), "VVUV");
 
     // A label changes: at the revision the block has, and with a new one.
     let relabel = changed(unverified(at_revision(2, info(1, 3))));
     assert_eq!(epoch_step(&mut view, vec![relabel]), 1);
     assert_eq!(epoch_step(&mut view, vec![changed(at_revision(3, info(1, 3)))]), 1);
-    assert_eq!(label_string(&view), "VVU");
+    assert_eq!(label_string(&view), "VVUV");
     // One step for a message, however many labels it changes.
     let both = vec![
         changed(unverified(at_revision(3, info(1, 3)))),
         changed(unverified(at_revision(2, info(2, 2)))),
     ];
     assert_eq!(epoch_step(&mut view, both), 1);
-    assert_eq!(label_string(&view), "UUU");
+    assert_eq!(label_string(&view), "UUUV");
     // There and back within one delta is no change.
     let there_and_back =
         vec![changed(at_revision(3, info(1, 3))), changed(unverified(at_revision(3, info(1, 3))))];
     assert_eq!(epoch_step(&mut view, there_and_back), 0);
-    // Relabelled and removed in one delta: the block is gone, no label on record changed.
-    assert_eq!(epoch_step(&mut view, vec![changed(info(3, 2)), removed(3)]), 0);
-    // Removed and opened again under the same id with another label is a change.
+
+    // A block leaves: what was kept for it must not outlive it.
+    assert_eq!(epoch_step(&mut view, vec![removed(4)]), 1);
+    assert_eq!(epoch_step(&mut view, vec![changed(info(3, 2)), removed(3)]), 1);
+    assert_eq!(label_string(&view), "UU");
+    // Removed and opened again within one delta, the block never left: a step only when it
+    // comes back with another label.
+    let same = vec![removed(2), opened(unverified(info(2, 2)), Some(1))];
+    assert_eq!(epoch_step(&mut view, same), 0);
     assert_eq!(epoch_step(&mut view, vec![removed(2), opened(info(2, 2), Some(1))]), 1);
     assert_eq!(label_string(&view), "UV");
-    // A block the delta itself opened had no label before.
+    // A block the delta itself opened had no label before, whatever the delta does with it.
     let opened_and_changed = vec![opened(info(5, 1), Some(2)), changed(unverified(info(5, 1)))];
     assert_eq!(epoch_step(&mut view, opened_and_changed), 0);
+    assert_eq!(epoch_step(&mut view, vec![opened(info(6, 1), Some(5)), removed(6)]), 0);
     assert_eq!(label_string(&view), "UVU");
 
-    // Losing verification: one step for all the labels withdrawn; none when said again; none
-    // for claims that are clamped.
+    // Losing verification: one step; none when said again; none for claims that are clamped.
     assert_eq!(epoch_step(&mut view, vec![lost(CONFLICTING)]), 1);
     assert_eq!(epoch_step(&mut view, vec![lost(CONFLICTING)]), 0);
     let claims = vec![opened(info(6, 1), Some(5)), changed(at_revision(4, info(1, 3)))];
     assert_eq!(epoch_step(&mut view, claims), 0);
     assert_eq!((label_string(&view), view.stats().trust_clamped), ("UUUU".to_owned(), 2));
 
-    // Snapshots: clamped on the same connection (no change); after a reset the labels of
-    // blocks the view keeps may change; blocks that come or go never count.
+    // Snapshots. The same blocks with their claims clamped: nothing on record changed.
     let epoch = view.trust_epoch();
-    view.apply_subscribe(&snapshot(40, vec![info(1, 3), info(2, 2), info(7, 1)])).unwrap();
+    let same = vec![info(1, 3), info(2, 2), info(5, 1), info(6, 1)];
+    view.apply_subscribe(&snapshot(40, same)).unwrap();
     assert_eq!(view.trust_epoch(), epoch);
+    // Blocks left.
+    view.apply_subscribe(&snapshot(41, vec![info(1, 3), info(2, 2), info(7, 1)])).unwrap();
+    assert_eq!(view.trust_epoch(), epoch + 1);
     view.connection_reset();
-    assert_eq!(view.trust_epoch(), epoch, "a reset changes no label");
+    assert_eq!(view.trust_epoch(), epoch + 1, "a reset changes nothing");
+    // The first answer after a reset: the loss is over and labels are as sent. One step.
     let kept = vec![info(1, 3), unverified(info(2, 2)), info(8, 1)];
-    view.apply_subscribe(&snapshot(41, kept.clone())).unwrap();
-    assert_eq!((label_string(&view), view.trust_epoch()), ("VUV".to_owned(), epoch + 1));
-    view.apply_subscribe(&snapshot(42, kept)).unwrap();
-    assert_eq!(view.trust_epoch(), epoch + 1, "the same labels again");
-    view.apply_subscribe(&snapshot(43, vec![info(9, 1)])).unwrap();
-    assert_eq!(view.trust_epoch(), epoch + 1, "only new blocks");
+    view.apply_subscribe(&snapshot(42, kept.clone())).unwrap();
+    assert_eq!((label_string(&view), view.trust_epoch()), ("VUV".to_owned(), epoch + 2));
+    view.apply_subscribe(&snapshot(43, kept.clone())).unwrap();
+    assert_eq!(view.trust_epoch(), epoch + 2, "the same blocks with the same labels");
+    let more: Vec<pb::BlockInfo> = kept.into_iter().chain([info(9, 1)]).collect();
+    view.apply_subscribe(&snapshot(44, more.clone())).unwrap();
+    assert_eq!(view.trust_epoch(), epoch + 2, "a new block only");
+    let relabelled: Vec<pb::BlockInfo> = more.into_iter().map(unverified).collect();
+    view.apply_subscribe(&snapshot(45, relabelled)).unwrap();
+    assert_eq!((label_string(&view), view.trust_epoch()), ("UUUU".to_owned(), epoch + 3));
     view.validate().unwrap();
 }
 
 #[test]
-fn the_trust_epoch_counts_only_labels_that_were_on_record_before_the_delta() {
-    // Nothing was verified: no label changes, and the document is sticky all the same.
+fn the_trust_epoch_moves_whenever_verification_is_lost_and_once_for_its_delta() {
+    // Nothing was verified: every label stays, but what the document says of itself changed.
     let mut plain = subscribed(1, vec![unverified(info(1, 2))]);
-    assert_eq!(epoch_step(&mut plain, vec![lost(CONFLICTING)]), 0);
+    assert_eq!(epoch_step(&mut plain, vec![lost(CONFLICTING)]), 1);
     assert!(plain.verification_lost().is_some());
 
-    // A block opened as verified by the delta that loses verification never was on record.
+    // Whatever else the delta does, it is one step.
     let mut fresh = subscribed(1, vec![unverified(info(1, 2))]);
-    assert_eq!(epoch_step(&mut fresh, vec![opened(info(2, 1), Some(1)), lost(CONFLICTING)]), 0);
+    assert_eq!(epoch_step(&mut fresh, vec![opened(info(2, 1), Some(1)), lost(CONFLICTING)]), 1);
     assert_eq!((label_string(&fresh), fresh.stats().trust_clamped), ("UU".to_owned(), 0));
-
-    // A verified block that the delta removes after the op is gone, not relabelled.
     let mut gone = subscribed(1, vec![info(1, 2), unverified(info(2, 2))]);
-    assert_eq!(epoch_step(&mut gone, vec![lost(CONFLICTING), removed(1)]), 0);
+    assert_eq!(epoch_step(&mut gone, vec![lost(CONFLICTING), removed(1)]), 1);
     assert_eq!(label_string(&gone), "U");
-
-    // A block the delta made verified before the op ends as it began.
-    let mut back = subscribed(1, vec![unverified(info(1, 2))]);
-    assert_eq!(epoch_step(&mut back, vec![changed(info(1, 2)), lost(CONFLICTING)]), 0);
-    assert_eq!(label_string(&back), "U");
-    // Beside one that was verified all along, the message is one change.
     let mut mixed = subscribed(1, vec![unverified(info(1, 2)), info(2, 2)]);
     assert_eq!(epoch_step(&mut mixed, vec![changed(info(1, 2)), lost(CONFLICTING)]), 1);
     assert_eq!(label_string(&mixed), "UU");
+}
+
+/// A block id that leaves and comes back between two frames, at the same revision and with
+/// another label (review of WP M1-19). A UI that keeps a block's header by
+/// `(block, revision, trust_epoch)` must not find the old one.
+#[test]
+fn a_block_that_leaves_and_returns_relabelled_is_of_another_epoch() {
+    const X: u64 = 7;
+    let key = |view: &DocumentView| {
+        let block = view.block(bid(X)).expect("block X");
+        (block.id, block.revision, view.trust_epoch())
+    };
+
+    // The last verified block leaves, verification is lost with nothing verified on record,
+    // and the block returns: clamped, at its revision.
+    let mut view = subscribed(1, vec![unverified(info(1, 2)), info(X, 2)]);
+    assert_eq!(view.block(bid(X)).unwrap().trust, Trust::Verified);
+    let kept = key(&view);
+    apply(&mut view, vec![removed(X)]);
+    apply(&mut view, vec![lost(CONFLICTING)]);
+    apply(&mut view, vec![opened(info(X, 2), Some(1))]);
+    assert_eq!(view.block(bid(X)).unwrap().trust, Trust::Unverified);
+    let now = key(&view);
+    assert_eq!((now.0, now.1), (kept.0, kept.1), "the same block at the same revision");
+    assert_ne!(now.2, kept.2, "what was kept for it as verified is of an older epoch");
+
+    // Each half alone moves the epoch: the block leaving and returning relabelled...
+    let mut view = subscribed(1, vec![info(X, 2)]);
+    let kept = key(&view);
+    apply(&mut view, vec![removed(X)]);
+    apply(&mut view, vec![opened(unverified(info(X, 2)), None)]);
+    assert_ne!(key(&view).2, kept.2);
+    // ...also by way of snapshots...
+    let mut view = subscribed(1, vec![info(1, 1), info(X, 2)]);
+    let kept = key(&view);
+    view.apply_subscribe(&snapshot(2, vec![info(1, 1)])).unwrap();
+    view.apply_subscribe(&snapshot(3, vec![info(1, 1), unverified(info(X, 2))])).unwrap();
+    assert_ne!(key(&view).2, kept.2);
+    // ...and the loss while the block is away.
+    let mut view = subscribed(1, vec![info(X, 2)]);
+    let kept = key(&view);
+    view.apply_subscribe(&snapshot(2, vec![])).unwrap();
+    let after_leaving = view.trust_epoch();
+    apply(&mut view, vec![lost(CONFLICTING)]);
+    assert_ne!(view.trust_epoch(), after_leaving);
+    apply(&mut view, vec![opened(info(X, 2), None)]);
+    assert_ne!(key(&view).2, kept.2);
 }
