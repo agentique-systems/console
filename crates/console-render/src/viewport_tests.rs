@@ -539,6 +539,130 @@ proptest! {
     }
 }
 
+// ---- the top floor (spec §5.5 item 4: `clear` at the prompt) --------------------------
+
+#[test]
+fn scroll_block_to_top_puts_a_short_tail_at_the_top_and_keeps_following() {
+    // 50 rows of history, then a prompt of one row; the viewport shows 10 rows.
+    let mut index = index_of_lines(10, &[10, 10, 10, 10, 10, 1]);
+    let mut viewport = Viewport::new(100);
+    assert_eq!(viewport.top(&index), 410);
+
+    assert!(viewport.scroll_block_to_top(&index, bid(5)));
+    viewport.on_content_changed(&index);
+    assert_eq!(viewport.floor(), Some(bid(5)));
+    assert!(viewport.follow_output, "output is still followed");
+    assert_eq!(viewport.top(&index), 500, "the prompt's top edge");
+    assert_eq!(viewport.max_top(&index), 500);
+    assert!(viewport.is_at_end(&index));
+    // Only the prompt is visible; the nine rows below it are blank.
+    let visible = viewport.visible(&index, 0);
+    assert_eq!((visible.top_offset, visible.window.clone()), (500, 500..510));
+    assert_eq!(spans(&visible), vec![(bid(5), 0..10, 0..1)]);
+    // Overdraw reaches back into the history that was scrolled out of view.
+    assert_eq!(viewport.visible(&index, 20).window, 480..510);
+
+    // Output grows under the prompt: the prompt stays at the top edge.
+    index.push(bid(6), 1, lines(6)).unwrap();
+    viewport.on_content_changed(&index);
+    assert_eq!((viewport.top(&index), viewport.floor()), (500, Some(bid(5))));
+
+    // Once the content from the prompt on fills the viewport, the floor has done its work
+    // and the viewport follows the end of the document.
+    assert!(index.update(bid(6), 2, lines(30)));
+    viewport.on_content_changed(&index);
+    assert_eq!(viewport.floor(), None);
+    assert_eq!(viewport.top(&index), 710);
+    assert!(viewport.follow_output);
+}
+
+#[test]
+fn scrolling_up_from_the_floor_is_continuous_and_scrolling_down_returns_to_it() {
+    let index = index_of_lines(10, &[10, 10, 10, 10, 10, 1]);
+    let mut viewport = Viewport::new(100);
+    viewport.scroll_block_to_top(&index, bid(5));
+    assert_eq!(viewport.top(&index), 500);
+
+    // Two rows up: two rows of history come into view above the prompt. No jump.
+    viewport.scroll_by(&index, -20);
+    assert_eq!(viewport.top(&index), 480);
+    assert_eq!(position(&viewport), (anchor(4, 8), 0, false));
+    viewport.on_content_changed(&index);
+    assert_eq!(viewport.top(&index), 480, "a valid position: it is not clamped away");
+    assert_eq!(viewport.floor(), Some(bid(5)));
+
+    // New output while scrolled up moves nothing.
+    let mut grown = index_of_lines(10, &[10, 10, 10, 10, 10, 1, 3]);
+    viewport.on_content_changed(&grown);
+    assert_eq!(viewport.top(&grown), 480);
+
+    // Back down: the end of the scrollable range is the prompt's top edge again.
+    viewport.scroll_by(&grown, 1_000);
+    assert_eq!(viewport.top(&grown), 500);
+    assert!(viewport.follow_output);
+    // End does the same.
+    viewport.scroll_by(&grown, -300);
+    viewport.scroll_to_end(&grown);
+    assert_eq!(viewport.top(&grown), 500);
+
+    // Removing the floor block ends the floor: the viewport is at the usual end.
+    viewport.before_remove(&grown, bid(5));
+    grown.remove(bid(5));
+    viewport.on_content_changed(&grown);
+    assert_eq!(viewport.floor(), None);
+    assert_eq!(viewport.top(&grown), 430);
+}
+
+#[test]
+fn scroll_block_to_top_anchors_a_block_with_a_viewport_of_content_below() {
+    let index = index_of_lines(10, &[10, 10, 10, 10, 10, 1]);
+    let mut viewport = Viewport::new(100);
+    assert!(viewport.scroll_block_to_top(&index, bid(2)));
+    assert_eq!(position(&viewport), (anchor(2, 0), 0, false));
+    assert_eq!(viewport.floor(), None);
+    assert_eq!(viewport.top(&index), 200);
+    viewport.on_content_changed(&index);
+    assert_eq!(position(&viewport), (anchor(2, 0), 0, false));
+
+    // Exactly a viewport of content from the block on: its top edge is the usual end of the
+    // range, so the viewport keeps following and no floor remains.
+    let exact = index_of_lines(10, &[10, 10, 10, 10, 10]);
+    let mut viewport = Viewport::new(100);
+    assert!(viewport.scroll_block_to_top(&exact, bid(4)));
+    viewport.on_content_changed(&exact);
+    assert_eq!(position(&viewport), (ScrollAnchor::default(), 0, true));
+    assert_eq!((viewport.top(&exact), viewport.floor()), (400, None));
+
+    // A block that is not in the index changes nothing.
+    let before = viewport;
+    assert!(!viewport.scroll_block_to_top(&index, bid(99)));
+    assert_eq!(viewport, before);
+}
+
+#[test]
+fn a_floor_in_a_document_shorter_than_the_viewport() {
+    // Three rows, then `clear`: the prompt goes to the top although everything would fit.
+    let mut index = index_of_lines(10, &[2, 1]);
+    let mut viewport = Viewport::new(100);
+    assert_eq!(viewport.top(&index), 0);
+    viewport.scroll_block_to_top(&index, bid(1));
+    viewport.on_content_changed(&index);
+    assert_eq!(viewport.top(&index), 20);
+    assert_eq!(spans(&viewport.visible(&index, 0)), vec![(bid(1), 0..10, 0..1)]);
+    // The first block of a document is at the top anyway: no floor is kept.
+    viewport.scroll_block_to_top(&index, bid(0));
+    viewport.on_content_changed(&index);
+    assert_eq!((viewport.top(&index), viewport.floor()), (0, None));
+    // A floor of height zero at the very end: the whole viewport is blank.
+    index.push(bid(2), 1, lines(0)).unwrap();
+    viewport.scroll_block_to_top(&index, bid(2));
+    viewport.on_content_changed(&index);
+    assert_eq!(viewport.top(&index), 30);
+    assert!(viewport.visible(&index, 0).is_empty());
+    viewport.scroll_by(&index, -10);
+    assert_eq!(viewport.top(&index), 20);
+}
+
 // ---- scroll anchoring (brief item 4) -------------------------------------------------
 
 #[test]

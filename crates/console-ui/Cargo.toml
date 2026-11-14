@@ -61,3 +61,12 @@ workspace = true
 
 [dependencies.console-render]
 workspace = true
+
+# --- WP M1-14: terminal input (`src/input`) -----------------------------------------------------
+# The key, paste, mouse, and focus encoders (spec §7.4). Pure: no I/O and no GPUI.
+[dependencies.console-input]
+workspace = true
+
+# Property tests of the input state machine (`tests/input_state.rs`).
+[dev-dependencies.proptest]
+workspace = true

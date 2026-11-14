@@ -71,3 +71,67 @@ Research: `docs/progress/research/M1-research.md` sections R1 and R2.
 - A user who captures raw PTY output (for example with `script`) records the nonce of that one
   session. It authenticates presentation metadata only and expires with the session.
 - cmd.exe sessions never show verified boundaries (accepted difference, spec §11.5).
+
+## Amendment A (2026-11-14, WP M1-06) — accepted refinements
+
+- **Hello level.** `H` carries the integration level the script reached (`full`, `partial`), so
+  the controller knows what to expect from a shell whose hooks could not all be installed.
+- **`X` without a command line.** `X` is sent without text when the shell has no trustworthy
+  record of the line (for example bash under `HISTCONTROL=ignoreboth` for a repeated or
+  space-prefixed line). Command text is then absent, never guessed (spec §5.4 rule 6).
+- **Truncation flag.** A command line cut at the payload limit is marked with the flag `t`
+  instead of an in-band ellipsis.
+- **fish.** fish ≥ 4 emits its own OSC 133; the plan starts fish with
+  `--features no-mark-prompt` so only Console's markers remain (ADR-021 amendment). fish's own
+  OSC 7 cannot be turned off; the controller ignores an open-channel OSC 7 once the verified
+  shell has reported its directory. Unverified on a real fish (pending CI).
+- **cmd.exe.** Prompt-level markers carry `aid=cmd` and `level=prompt`; the start-up command is
+  a batch file (`/K <dir>\console-init.cmd`) that also selects code page 65001. Markers of the
+  same kinds already present in the user's `PROMPT` are replaced (best effort).
+- **Where the nonce lives in each shell** after start-up is documented in
+  `docs/progress/spikes/M1-06-shells.md` §3.3. Code running inside the shell (sourced scripts,
+  prompt themes) can read it in bash and fish (`set`) and can call the emitter in PowerShell:
+  accepted; the adversary this channel defends against is a program the user runs, not code the
+  user loads into the shell.
+
+## Amendment B (Proposed 2026-11-14; needs the human's decision, STATUS Q7) — rekey at hello
+
+**Problem.** Decision 4 says the script removes the nonce from the environment "so child
+processes do not inherit it". That does not hold for everything that runs before the script:
+programs started by a PowerShell profile (PowerShell loads profiles before the injected
+bootstrap), system start-up files (`/etc/bash.bashrc`, `/etc/zshenv`), fish `conf.d` snippets,
+launcher shims that keep the start-up environment, and on Linux and macOS the initial
+environment readable through `/proc/<pid>/environ`. Loading the PowerShell profiles from the
+bootstrap instead was tried and is classified as malware by Microsoft Defender
+(`Trojan:Win32/ClickFix.ZZI!MTB`); it is withdrawn.
+
+**Proposal.** The environment value becomes a one-time **bootstrap token** N0, not the session
+nonce:
+
+1. The script reads N0, removes it from the environment, generates a fresh 128-bit nonce N1
+   inside the shell process from the platform's cryptographic random source, and sends
+   `H ; … ; N1` authenticated by N0.
+2. The controller accepts exactly one hello authenticated by N0. From then on only markers
+   authenticated by N1 are verified; N0 authenticates nothing else, ever.
+3. A second hello authenticated by N0 (something else inherited the token and raced or
+   followed the real script) makes the session **unverified** for its remaining life: the
+   controller cannot tell which sender is the shell, so it trusts neither. Fail closed.
+4. A nested or manually installed integration that finds an inherited N0 gets no upgrade: its
+   hello is the second one.
+
+**Why it is sound.** N1 never exists outside the shell process and the PTY stream; nothing that
+ran before the script can know it. An attacker holding N0 can at most be first, which the
+real script's later hello exposes (rule 3), or be second, which changes nothing but the
+session's trust level downward. No return channel to the shell is needed, the way each shell is
+started does not change, and no file or pipe is involved.
+
+**Costs.** Controller state (token consumed, nonce learned, poisoned flag); a cryptographic
+random source in every script (PowerShell `RandomNumberGenerator`, bash ≥ 5.1 `SRANDOM` or
+`/dev/urandom`, zsh, fish); the nonce still travels in clear in the PTY stream, so the rule
+that OSC 7711 payloads are kept out of everything stored, logged, or shown (STATUS F-41)
+stays. The changed PowerShell bootstrap must run once under the machine owner's antivirus with
+their consent before it is adopted.
+
+**Independent of the choice:** an integrated launch can be refused by security software on any
+user's machine at any time. The session host falls back to a plain, non-integrated spawn when
+process creation is denied, and says so in the session's status.

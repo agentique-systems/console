@@ -105,6 +105,8 @@ fn daemon() -> i32 {
 }
 
 fn run(dir: &Path) -> Result<(), String> {
+    let test_start = std::time::SystemTime::now();
+    let this_exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let log = dir.join("daemon.log");
     let mut command = proc::self_command("launcher");
     command.env(LOG_ENV, &log).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
@@ -132,7 +134,8 @@ fn run(dir: &Path) -> Result<(), String> {
     }
     let pid: u32 = field(&line, "pid").and_then(|pid| pid.parse().ok()).ok_or("no pid")?;
     let method = field(&line, "method").ok_or("no method")?;
-    let _daemon = PidGuard(pid);
+    // The ID comes from the launcher's output: pinned and verified before it may be killed.
+    let _daemon = PidGuard::pin(pid, &this_exe, test_start)?;
     println!("plain spawn_detached: the launcher reported method {method}");
 
     #[cfg(windows)]

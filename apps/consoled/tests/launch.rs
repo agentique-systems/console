@@ -1,0 +1,418 @@
+//! Starting the daemon the way a launcher does, and killing a client process (WP M0-06
+//! required tests 5 and 8; spec §4.5 invariant, §6.7 "Start and discovery").
+//!
+//! `console_client`'s autostart calls `spawn_detached`, and every executable that does must
+//! call `broker_helper_main` first thing in `main`. A libtest `main` cannot, so this test
+//! binary has its own (`harness = false`) and implements the small part of the harness
+//! command line that `cargo test` and `cargo-nextest` rely on: `--list --format terse` and
+//! `--exact <name>`.
+//!
+//! **A daemon started here is really detached.** cargo and nextest run tests inside job
+//! objects, so on Windows the daemon is started through the broker and survives the test
+//! process. Each test therefore stops its daemon by request on every exit path (a guard does
+//! it when an assertion fails), then proves through the instance lock that it is gone. As a
+//! second net the daemons get `--idle-exit-secs`, so one that could not be reached would
+//! still leave by itself shortly after the test's connections are gone.
+//!
+//! **No process is ever killed by PID or by name** (COMMON.md: "Never act on a process you did
+//! not start"). A detached daemon is not a child of the test, so the test holds no handle to
+//! it; it is asked to stop over its own channel, which no other process uses. The PIDs that
+//! `Client::spawned` and the log report are only compared with each other. The processes that
+//! *are* killed here (the client helper, and daemons started as children by `TestDaemon`) are
+//! killed through the `std::process::Child` handle the test got when it created them.
+
+use std::collections::BTreeSet;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Barrier, mpsc};
+use std::time::Duration;
+
+use console_client::{Autostart, Client, ClientError, ClientOptions, SpawnMethod};
+use console_domain::ResourceId;
+use console_platform::dirs::Dirs;
+use console_platform::instance::InstanceLock;
+use console_protocol::Channel;
+
+mod common;
+
+use common::{STEP, TestDaemon, log_path, toy_event, unique_channel, wait_until};
+
+/// Selects the role a re-executed copy of this binary plays.
+const ROLE_ENV: &str = "CONSOLED_TEST_ROLE";
+const CHANNEL_ENV: &str = "CONSOLED_TEST_CHANNEL";
+const TOY_ENV: &str = "CONSOLED_TEST_TOY";
+/// Marks a line a helper process writes for its parent.
+const MARK: &str = "@@ ";
+
+/// How long an autostarted daemon lingers when the test could not stop it.
+const SAFETY_IDLE_EXIT_SECS: &str = "20";
+
+type Test = (&'static str, fn());
+
+const TESTS: &[Test] = &[
+    ("autostart_starts_one_detached_daemon", autostart_starts_one_detached_daemon),
+    (
+        "eight_racing_clients_end_with_exactly_one_daemon",
+        eight_racing_clients_end_with_exactly_one_daemon,
+    ),
+    (
+        "killing_a_client_process_changes_nothing_in_the_daemon",
+        killing_a_client_process_changes_nothing_in_the_daemon,
+    ),
+];
+
+fn main() {
+    // What every Console launcher does first (spec §6.7; WP M0-02).
+    if let Some(code) = console_platform::spawn::broker_helper_main() {
+        std::process::exit(code);
+    }
+    if let Ok(role) = std::env::var(ROLE_ENV) {
+        std::process::exit(match role.as_str() {
+            "subscriber" => subscriber(),
+            other => {
+                eprintln!("unknown helper role {other:?}");
+                2
+            }
+        });
+    }
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let has = |flag: &str| args.iter().any(|arg| arg == flag);
+    if has("--list") {
+        // None of the tests is an ignored one.
+        if !has("--ignored") {
+            for (name, _) in TESTS {
+                println!("{name}: test");
+            }
+        }
+        return;
+    }
+    // Every argument that is neither an option nor an option's value is a name filter.
+    let mut filters = Vec::new();
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--format" | "--test-threads" | "--color" | "--skip" | "-Z" => drop(rest.next()),
+            option if option.starts_with('-') => {}
+            filter => filters.push(filter),
+        }
+    }
+    let exact = has("--exact");
+    let selected: Vec<&Test> = TESTS
+        .iter()
+        .filter(|(name, _)| {
+            filters.is_empty()
+                || filters
+                    .iter()
+                    .any(|filter| if exact { name == filter } else { name.contains(filter) })
+        })
+        .filter(|_| !has("--ignored"))
+        .collect();
+
+    println!("running {} tests", selected.len());
+    let mut failed = Vec::new();
+    for (name, test) in selected {
+        // A failed assertion unwinds, which runs the guards that stop the daemons.
+        match std::panic::catch_unwind(test) {
+            Ok(()) => println!("test {name} ... ok"),
+            Err(_) => {
+                println!("test {name} ... FAILED");
+                failed.push(*name);
+            }
+        }
+    }
+    if failed.is_empty() {
+        println!("test result: ok");
+    } else {
+        println!("test result: FAILED: {}", failed.join(", "));
+        std::process::exit(101);
+    }
+}
+
+// --- helpers ---------------------------------------------------------------------------------
+
+/// Options that start the daemon under test when none serves the channel.
+fn autostart_options(channel: &Channel, root: &Path) -> ClientOptions {
+    let mut options = common::options(channel);
+    options.autostart = Autostart::IfAbsent {
+        daemon_program: common::daemon_program(),
+        data_dir: Some(root.to_path_buf()),
+        daemon_args: vec!["--idle-exit-secs".into(), SAFETY_IDLE_EXIT_SECS.into()],
+    };
+    // Starting through the Windows broker can take seconds on a busy machine.
+    options.connect_timeout = Duration::from_secs(60);
+    options
+}
+
+/// Whether no daemon holds the channel's instance lock (spec §6.7 "Single instance").
+fn lock_is_free(channel: &Channel, root: &Path) -> bool {
+    let dirs = Dirs::under_root(root, channel);
+    matches!(InstanceLock::acquire(channel, &dirs), Ok(Some(_)))
+}
+
+/// Owns a detached daemon: stops it by request and waits until it is gone.
+struct Detached {
+    channel: Channel,
+    root: PathBuf,
+    stopped: bool,
+}
+
+impl Detached {
+    fn new(channel: &Channel, root: &Path) -> Detached {
+        Detached { channel: channel.clone(), root: root.to_path_buf(), stopped: false }
+    }
+
+    /// Asks the daemon to stop and returns whether the channel is free afterwards.
+    fn stop(&mut self) -> bool {
+        self.stopped = true;
+        match Client::connect(&common::options(&self.channel)) {
+            Ok(client) => {
+                if let Err(error) = client.daemon_stop(true) {
+                    eprintln!("stopping the daemon on {} failed: {error}", self.channel);
+                }
+            }
+            Err(ClientError::NotRunning) => {}
+            Err(error) => eprintln!("the daemon on {} is not reachable: {error}", self.channel),
+        }
+        wait_until(STEP, || lock_is_free(&self.channel, &self.root))
+    }
+}
+
+impl Drop for Detached {
+    fn drop(&mut self) {
+        if !self.stopped && !self.stop() {
+            eprintln!(
+                "A DAEMON MAY BE LEFT RUNNING on channel {}; it exits by itself {} s after its \
+                 last client is gone",
+                self.channel, SAFETY_IDLE_EXIT_SECS
+            );
+        }
+    }
+}
+
+fn count_lines(log: &str, message: &str) -> usize {
+    log.lines().filter(|line| line.contains(message)).count()
+}
+
+/// The PIDs of the daemon processes that logged `message` (`... pid=1234 ...`).
+fn pids_that_logged(log: &str, message: &str) -> BTreeSet<u32> {
+    log.lines()
+        .filter(|line| line.contains(message))
+        .filter_map(|line| {
+            line.split_whitespace().find_map(|field| field.strip_prefix("pid=")?.parse().ok())
+        })
+        .collect()
+}
+
+fn read_log(root: &Path, channel: &Channel) -> String {
+    std::fs::read(log_path(root, channel))
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_default()
+}
+
+// --- 5. Autostart (spec §6.7) ----------------------------------------------------------------
+
+fn autostart_starts_one_detached_daemon() {
+    let channel = unique_channel("auto");
+    let dir = tempfile::tempdir().expect("temporary data directory");
+    let options = autostart_options(&channel, dir.path());
+
+    // Nothing serves the channel, and a client that may not start a daemon says so.
+    let absent = Client::connect(&common::options(&channel));
+    assert!(matches!(absent, Err(ClientError::NotRunning)), "{absent:?}");
+    assert!(lock_is_free(&channel, dir.path()));
+
+    let mut daemon = Detached::new(&channel, dir.path());
+    let client = Client::connect(&options).expect("connect with autostart");
+    let spawned = client.spawned().expect("this connect started the daemon");
+    println!("autostart: daemon pid {} started with method {}", spawned.pid, spawned.method);
+    assert_ne!(
+        spawned.method,
+        SpawnMethod::InsideJob,
+        "the daemon must be detached from the launcher's job (spec §6.7)"
+    );
+    // With one client, the process it started is the one that serves, unless the start was
+    // so slow that the client started a second process (then the log names one that gave up).
+    let gave_up =
+        pids_that_logged(&read_log(dir.path(), &channel), consoled::log_message::ALREADY_RUNNING);
+    if gave_up.is_empty() {
+        assert_eq!(client.daemon().pid, spawned.pid);
+    }
+    assert_eq!(client.daemon().channel, channel);
+    assert_eq!(client.ping(7).unwrap(), 7);
+    assert!(!lock_is_free(&channel, dir.path()), "the daemon holds the instance lock");
+
+    // A second client finds it and starts nothing.
+    let second = Client::connect(&options).expect("connect to the running daemon");
+    assert_eq!(second.spawned(), None);
+    assert_eq!(second.daemon().pid, spawned.pid);
+
+    // It outlives its launcher's connections (spec §4.5, §6.1).
+    drop(client);
+    drop(second);
+    std::thread::sleep(Duration::from_millis(500));
+    let later = Client::connect(&common::options(&channel)).expect("the daemon is still there");
+    assert_eq!(later.daemon().pid, spawned.pid);
+    drop(later);
+
+    assert!(daemon.stop(), "the daemon did not stop and release its lock");
+    let log = read_log(dir.path(), &channel);
+    assert_eq!(count_lines(&log, consoled::log_message::LISTENING), 1, "{log}");
+    assert_eq!(count_lines(&log, consoled::log_message::STOPPED), 1, "{log}");
+}
+
+fn eight_racing_clients_end_with_exactly_one_daemon() {
+    const CLIENTS: usize = 8;
+    let channel = unique_channel("race");
+    let dir = tempfile::tempdir().expect("temporary data directory");
+    let options = autostart_options(&channel, dir.path());
+    let mut daemon = Detached::new(&channel, dir.path());
+
+    let start = Arc::new(Barrier::new(CLIENTS));
+    let threads: Vec<_> = (0..CLIENTS)
+        .map(|_| {
+            let (options, start) = (options.clone(), Arc::clone(&start));
+            std::thread::spawn(move || {
+                start.wait();
+                Client::connect(&options)
+            })
+        })
+        .collect();
+    let clients: Vec<Client> = threads
+        .into_iter()
+        .map(|thread| {
+            thread.join().expect("a client thread panicked").expect("connect with autostart")
+        })
+        .collect();
+
+    // Eight working clients, all on the same daemon process.
+    let pid = clients[0].daemon().pid;
+    for (nonce, client) in clients.iter().enumerate() {
+        assert_eq!(client.daemon().pid, pid, "two daemons are serving the channel");
+        assert_eq!(client.ping(nonce as u64).unwrap(), nonce as u64);
+    }
+    let status = clients[0].daemon_status().unwrap();
+    assert_eq!((status.pid, status.client_count), (pid, CLIENTS as u32));
+
+    // Every other daemon process that was started gave up at the instance lock. A client may
+    // have started more than one process (it starts another when the first has not appeared
+    // after a few seconds, and reports only the last), so the processes are identified by the
+    // PIDs in the log, not counted.
+    let started: Vec<_> = clients.iter().filter_map(Client::spawned).collect();
+    assert!(!started.is_empty(), "somebody must have started the daemon");
+    assert!(started.iter().all(|spawned| spawned.method != SpawnMethod::InsideJob), "{started:?}");
+    let known_losers: BTreeSet<u32> =
+        started.iter().map(|spawned| spawned.pid).filter(|started| *started != pid).collect();
+    let gave_up = || {
+        pids_that_logged(&read_log(dir.path(), &channel), consoled::log_message::ALREADY_RUNNING)
+    };
+    assert!(
+        wait_until(STEP, || known_losers.is_subset(&gave_up())),
+        "not every losing daemon reported its exit ({known_losers:?}):\n{}",
+        read_log(dir.path(), &channel)
+    );
+    println!(
+        "race: {} of {CLIENTS} clients started a daemon ({}); pid {pid} serves, {} gave up",
+        started.len(),
+        started.iter().map(|s| s.method.to_string()).collect::<Vec<_>>().join(", "),
+        gave_up().len()
+    );
+
+    drop(clients);
+    assert!(daemon.stop(), "the daemon did not stop and release its lock");
+    // Exactly one process ever served the channel: the one every client was connected to.
+    let log = read_log(dir.path(), &channel);
+    assert_eq!(count_lines(&log, consoled::log_message::LISTENING), 1, "{log}");
+    assert_eq!(
+        pids_that_logged(&log, consoled::log_message::LISTENING),
+        BTreeSet::from([pid]),
+        "{log}"
+    );
+    assert!(!gave_up().contains(&pid), "the serving daemon also reported giving up:\n{log}");
+}
+
+// --- 8. Client hard kill (spec §4.5 invariant) -----------------------------------------------
+
+/// The helper process: a client that subscribes to a toy resource and never leaves by itself.
+fn subscriber() -> i32 {
+    let channel: Channel =
+        std::env::var(CHANNEL_ENV).expect("channel").parse().expect("channel name");
+    let toy: ResourceId = std::env::var(TOY_ENV).expect("toy").parse().expect("resource ID");
+    let client = Client::connect(&common::options(&channel)).expect("connect");
+    let events = client.events();
+    client.toy_subscribe(toy, 0).expect("subscribe");
+    let (seq, _) = toy_event(&events);
+    println!("{MARK}subscribed seq={seq}");
+    // Keep receiving until the parent kills this process.
+    while events.recv().is_ok() {}
+    1
+}
+
+fn killing_a_client_process_changes_nothing_in_the_daemon() {
+    let daemon = TestDaemon::start("kill");
+    let observer = daemon.client();
+    let toy = observer.toy_create(10).unwrap();
+
+    let mut helper = Command::new(std::env::current_exe().expect("current_exe"))
+        .env(ROLE_ENV, "subscriber")
+        .env(CHANNEL_ENV, daemon.channel.as_str())
+        .env(TOY_ENV, toy.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start the client process");
+    let stdout = helper.stdout.take().expect("piped stdout");
+    let (line_sender, lines) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if line_sender.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let subscribed = lines.recv_timeout(STEP);
+    if subscribed.is_err() {
+        let _ = helper.kill();
+        let _ = helper.wait();
+    }
+    let subscribed = subscribed.expect("the client process did not subscribe");
+    assert!(subscribed.starts_with(MARK), "unexpected output {subscribed:?}");
+    assert_eq!(observer.daemon_status().unwrap().client_count, 2);
+
+    // `Child::kill` is `TerminateProcess` on Windows and `SIGKILL` elsewhere: the client gets
+    // no chance to say goodbye.
+    helper.kill().expect("kill the client process");
+    helper.wait().expect("reap the client process");
+
+    // The daemon forgets the client and nothing else.
+    assert!(
+        wait_until(STEP, || observer.daemon_status().unwrap().client_count == 1),
+        "the killed client is still counted"
+    );
+    let status = observer.daemon_status().unwrap();
+    assert_eq!((status.pid, status.live_resource_count), (daemon.pid(), 1));
+
+    // The resource keeps running and advancing.
+    let seq_of = |client: &Client| {
+        let listed = client.toy_list().unwrap();
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(listed[0].resource_id, toy.to_bytes());
+        listed[0].last_seq
+    };
+    let before = seq_of(&observer);
+    assert!(
+        wait_until(STEP, || seq_of(&observer) >= before + 10),
+        "the resource stopped advancing"
+    );
+
+    // And a new client resumes its stream without a gap.
+    let events = observer.events();
+    let last_seq = seq_of(&observer);
+    let subscription = observer.toy_subscribe(toy, last_seq).unwrap();
+    assert_eq!((subscription.snapshot, subscription.resume_seq), (false, last_seq));
+    for expected in last_seq + 1..=last_seq + 5 {
+        assert_eq!(toy_event(&events), (expected, expected));
+    }
+}

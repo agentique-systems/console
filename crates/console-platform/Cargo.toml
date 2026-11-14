@@ -77,3 +77,12 @@ workspace = true
 # The login shell comes from the passwd database (`getpwuid_r`), which rustix does not wrap.
 [target.'cfg(unix)'.dependencies.libc]
 workspace = true
+
+# --- WP M0-13 (control, process) ------------------------------------------------
+# The control tests prove by enumeration that their helper processes show no window and take
+# no focus (COMMON.md "The machine is in use by a person"): top-level windows and the process
+# tree. A second table for the same dependency keeps this edit append-only; cargo merges the
+# feature lists.
+[target.'cfg(target_os = "windows")'.dev-dependencies.windows]
+workspace = true
+features = ["Win32_System_Diagnostics_ToolHelp", "Win32_UI_WindowsAndMessaging"]
