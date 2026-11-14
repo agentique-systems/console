@@ -12,7 +12,15 @@
 //!
 //! Signals are only ever sent to a positive `pid_t`: zero and negative values address process
 //! groups, and are rejected before this module is reached ([`super::validate`]) and again by
-//! [`pid_of`].
+//! [`pid_of`]. A handle that could not be pinned (no `pidfd`, no start time) sends nothing.
+//!
+//! # What only a run on Linux and macOS can show (pending CI)
+//!
+//! This file is compile-checked on the Windows development machine. Besides running the
+//! tests, CI must exercise what they cannot reach on an ordinary machine: the fallback when
+//! `pidfd_open` is unavailable (a kernel before 5.3, or a seccomp filter); what
+//! `proc_pidinfo` answers for a zombie on macOS (assumed: `ESRCH`, or the status `SZOMB`);
+//! and `waitid` with `WNOWAIT` on both systems (the status stays for `std::process::Child`).
 
 use std::io;
 use std::time::{Duration, Instant};
@@ -53,8 +61,10 @@ enum Pin {
     /// A `pidfd`: no reuse hazard at all.
     #[cfg(target_os = "linux")]
     PidFd(std::os::fd::OwnedFd),
-    /// The start time the process had when the handle was opened; `None` when the platform
-    /// did not tell, in which case the handle is no better than the bare PID.
+    /// The start time the process had when the handle was opened. `None` is the unpinned
+    /// handle: the process table could not be read for this process (see [`probe`] and the
+    /// documentation of the parent module), so nothing but the PID is known. Such a handle
+    /// answers like the bare PID and never signals.
     StartTime(Option<StartTime>),
 }
 
@@ -166,11 +176,6 @@ pub(super) fn is_alive(pid: u32) -> bool {
     pid_of(pid).is_ok_and(|pid| running(pid).is_some())
 }
 
-/// See [`super::kill`].
-pub(super) fn kill(pid: u32) -> io::Result<()> {
-    gone_is_ok(kill_process(pid_of(pid)?, Signal::KILL))
-}
-
 /// Waits up to `timeout` for the process behind a `pidfd` to end: the descriptor becomes
 /// readable at that moment, also when the process stays a zombie.
 #[cfg(target_os = "linux")]
@@ -232,6 +237,15 @@ impl Handle {
         Ok(running(pid).map(|start| Self { pid, pin: Pin::StartTime(start) }))
     }
 
+    /// See [`super::ProcessHandle::is_pinned`].
+    pub(super) fn is_pinned(&self) -> bool {
+        match &self.pin {
+            #[cfg(target_os = "linux")]
+            Pin::PidFd(_) => true,
+            Pin::StartTime(start) => start.is_some(),
+        }
+    }
+
     /// See [`super::ProcessHandle::is_alive`].
     pub(super) fn is_alive(&self) -> bool {
         match &self.pin {
@@ -279,12 +293,17 @@ impl Handle {
         match &self.pin {
             #[cfg(target_os = "linux")]
             Pin::PidFd(fd) => gone_is_ok(rustix::process::pidfd_send_signal(fd, Signal::KILL)),
+            // Without a start time there is no telling whose ID this is by now.
+            Pin::StartTime(None) => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the process could not be pinned; refusing to signal a bare process ID",
+            )),
             // Checked first, so that a process that got the ID later is not signalled. A
             // window of microseconds remains between the check and the signal.
-            Pin::StartTime(_) if self.is_alive() => {
+            Pin::StartTime(Some(_)) if self.is_alive() => {
                 gone_is_ok(kill_process(self.pid, Signal::KILL))
             }
-            Pin::StartTime(_) => Ok(()),
+            Pin::StartTime(Some(_)) => Ok(()),
         }
     }
 }

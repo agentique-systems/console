@@ -1,4 +1,4 @@
-//! Process queries by PID: alive, kill, wait (spec §6.7 "Start and discovery", §11.1 rule 4).
+//! Process queries by PID: alive, wait, kill (spec §6.7 "Start and discovery", §11.1 rule 4).
 //!
 //! The daemon is started detached ([`crate::spawn`]), so whoever started it holds nothing but
 //! a process ID. This module is the one place that turns a PID into answers, so that the
@@ -9,16 +9,23 @@
 //! A process ID names a process only while that process exists. Afterwards the OS may give the
 //! same number to an unrelated process.
 //!
-//! * [`is_alive`] and [`kill`] take a bare PID and are **subject to reuse**: they act on
-//!   whatever process has that ID at the moment of the call. Use them only when something else
-//!   keeps the ID from being reused (an open [`std::process::Child`], a [`ProcessHandle`]) or
-//!   in a window short enough for the risk to be acceptable.
+//! * [`is_alive`] takes a bare PID and is **subject to reuse**: it answers for whatever
+//!   process has that ID at the moment of the call. It only reads. There is deliberately no
+//!   function that kills by bare PID: a process can only be ended through a
+//!   [`ProcessHandle`], that is, after it has been pinned.
 //! * [`ProcessHandle`] pins one process. On Windows it is a process handle: the ID cannot be
 //!   reused while the handle is open. On Linux it is a `pidfd` (kernel 5.3 or later), which
 //!   keeps referring to the same process forever. On macOS, and on Linux without `pidfd`, it
 //!   is the PID together with the process's start time: every call first checks that the
 //!   process with that ID still has that start time, which leaves a window of microseconds
 //!   between the check and the action.
+//! * **An unpinned handle.** Where neither a `pidfd` nor a start time can be had, the handle
+//!   holds nothing but the PID ([`ProcessHandle::is_pinned`] is `false`). That is the case on
+//!   Linux when `pidfd_open` is unavailable (a kernel before 5.3, or a sandbox that filters
+//!   the call) **and** `/proc` is not mounted or hides the process; on macOS when the process
+//!   belongs to another user; and always on other POSIX systems. Its `is_alive` and `wait`
+//!   are then as subject to reuse as [`is_alive`], and its `kill` refuses to act
+//!   ([`io::ErrorKind::Unsupported`]). Never the case on Windows.
 //!
 //! # What "alive" means
 //!
@@ -28,8 +35,8 @@
 //!
 //! # Scope
 //!
-//! [`kill`] ends exactly one process: never its children, its job, or its process group.
-//! Process trees belong to the PTY adapter.
+//! [`ProcessHandle::kill`] ends exactly one process: never its children, its job, or its
+//! process group. Process trees belong to the PTY adapter.
 
 use std::fmt;
 use std::io;
@@ -49,9 +56,14 @@ use win as imp;
 /// not a child of the caller: there, exit statuses are visible to the parent alone.
 pub const EXIT_CODE_UNKNOWN: i32 = i32::MIN;
 
-/// The exit code of a process ended by [`kill`] or [`ProcessHandle::kill`] on Windows. On Linux
-/// and macOS such a process ends by `SIGKILL` and [`ProcessHandle::wait`] reports `-9`.
-pub const KILLED_EXIT_CODE: i32 = 1;
+/// The exit code of a process ended by [`ProcessHandle::kill`] on Windows: `0xE04B494C`, the
+/// value `console-pty` gives the sessions it kills. No program returns it by accident, so a
+/// kill is never mistaken for an ordinary failure (exit code 1), nor the other way round. As
+/// an `i32` it is negative, like every code above `i32::MAX` (see [`ProcessHandle::wait`]).
+///
+/// On Linux and macOS a killed process ends by `SIGKILL`, and [`ProcessHandle::wait`] reports
+/// `-9` for a child of the caller.
+pub const KILLED_EXIT_CODE: i32 = 0xE04B_494C_u32.cast_signed();
 
 /// Checks that `pid` can name a single process on every platform.
 ///
@@ -78,25 +90,6 @@ pub fn is_alive(pid: u32) -> bool {
     validate(pid).is_ok_and(imp::is_alive)
 }
 
-/// Ends the process with this ID, and only that process (spec §6.7).
-///
-/// The process gets no chance to clean up: `TerminateProcess` with exit code
-/// [`KILLED_EXIT_CODE`] on Windows, `SIGKILL` elsewhere. The call returns once the request is
-/// made; use [`ProcessHandle::wait`] to learn when the process is gone.
-///
-/// Subject to PID reuse: see the [module documentation](self).
-///
-/// # Errors
-///
-/// * [`io::ErrorKind::InvalidInput`] for zero and for values above `i32::MAX`. Nothing is
-///   signalled.
-/// * [`io::ErrorKind::PermissionDenied`] when the process belongs to somebody else.
-///
-/// A process that has already exited, or an ID that names no process, is `Ok`.
-pub fn kill(pid: u32) -> io::Result<()> {
-    imp::kill(validate(pid)?)
-}
-
 /// One pinned process (spec §6.7): the answers keep referring to the process that had the ID
 /// when the handle was opened, even after that process has exited and its ID has been given
 /// to another one. See the [module documentation](self) for how each platform pins.
@@ -120,6 +113,14 @@ impl ProcessHandle {
     pub fn open(pid: u32) -> io::Result<Option<ProcessHandle>> {
         let pid = validate(pid)?;
         Ok(imp::Handle::open(pid)?.map(|inner| ProcessHandle { inner, pid }))
+    }
+
+    /// Whether the handle really pins its process. Always `true` on Windows. `false` for the
+    /// unpinned handle that the [module documentation](self) describes: the answers of such
+    /// a handle are subject to PID reuse, and it does not kill.
+    #[must_use]
+    pub fn is_pinned(&self) -> bool {
+        self.inner.is_pinned()
     }
 
     /// The ID the process had when the handle was opened. Once the process has exited, the
@@ -156,12 +157,18 @@ impl ProcessHandle {
         self.inner.wait(timeout)
     }
 
-    /// Ends the pinned process, and only that process. `Ok` when it has already exited. Like
-    /// [`kill`], it does not wait for the process to be gone.
+    /// Ends the pinned process, and only that process. `Ok` when it has already exited.
+    ///
+    /// The process gets no chance to clean up: `TerminateProcess` with exit code
+    /// [`KILLED_EXIT_CODE`] on Windows, `SIGKILL` elsewhere. The call returns once the request
+    /// is made; use [`wait`](Self::wait) to learn when the process is gone.
     ///
     /// # Errors
     ///
-    /// [`io::ErrorKind::PermissionDenied`] when the process belongs to somebody else.
+    /// * [`io::ErrorKind::PermissionDenied`] when the process belongs to somebody else.
+    /// * [`io::ErrorKind::Unsupported`] when the handle is not pinned
+    ///   ([`is_pinned`](Self::is_pinned)): nothing is signalled, because the ID may belong
+    ///   to another process by now.
     pub fn kill(&self) -> io::Result<()> {
         self.inner.kill()
     }
@@ -194,10 +201,18 @@ mod tests {
     fn invalid_ids_never_reach_the_os() {
         for pid in [0, i32::MAX.cast_unsigned() + 1, u32::MAX] {
             assert!(!is_alive(pid), "{pid}");
-            assert_eq!(kill(pid).expect_err("kill").kind(), io::ErrorKind::InvalidInput);
             let error = ProcessHandle::open(pid).expect_err("open");
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         }
+    }
+
+    /// The same value as `console_pty::conpty::KILL_EXIT_CODE`, and not a code that programs
+    /// return.
+    #[test]
+    fn the_exit_code_of_a_kill_is_distinctive() {
+        assert_eq!(KILLED_EXIT_CODE.cast_unsigned(), 0xE04B_494C);
+        assert!(!(0..=255).contains(&KILLED_EXIT_CODE));
+        assert_ne!(KILLED_EXIT_CODE, EXIT_CODE_UNKNOWN);
     }
 
     #[test]
@@ -213,6 +228,7 @@ mod tests {
         let handle = ProcessHandle::open(pid).expect("open").expect("this process exists");
         assert_eq!(handle.pid(), pid);
         assert!(handle.is_alive());
+        assert!(handle.is_pinned(), "Windows, Linux, and macOS can pin a process of this user");
         assert_eq!(handle.wait(Duration::ZERO).expect("wait"), None);
         assert_eq!(handle.wait(Duration::from_millis(30)).expect("wait"), None);
         assert!(format!("{handle:?}").contains(&pid.to_string()));

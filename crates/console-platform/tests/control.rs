@@ -17,7 +17,12 @@
 //! * the test process installs a handler of its own that counts what it receives, and every
 //!   test asserts that the count is still zero;
 //! * one test generates nothing and proves the premise by enumeration: the helper is alone on
-//!   its console, and no process below the test owns a visible window or the foreground.
+//!   its console, and neither the helper nor its console host owns a visible window or the
+//!   foreground. Only processes that the test holds a handle to are looked at: the helper,
+//!   and console hosts that are found as its children (or as children of the test process,
+//!   for a pseudoconsole) while the parent's handle is open, that are not older than their
+//!   parent, and that are pinned by a handle before they are trusted. Nothing is ever acted
+//!   on by process ID, and no chain of parent links is followed.
 //!
 //! On Linux and macOS a signal is sent to the helper's process ID only, while the test still
 //! owns the helper as its unreaped child.
@@ -60,6 +65,9 @@ const EXIT_FAILED: i32 = 3;
 const EXIT_REFUSED: i32 = 97;
 /// Generous: the machine may be busy with builds.
 const LONG: Duration = Duration::from_secs(30);
+/// How long the blocking callback of the `pty-block` helper blocks.
+#[cfg(windows)]
+const BLOCK_TIME: Duration = Duration::from_millis(500);
 
 // ---------------------------------------------------------------------------------------
 // The test process
@@ -278,7 +286,7 @@ mod windows_helper {
             "panic" => panicking_callback(),
             "noconsole" => no_console(),
             "pty-exit" => pty_exit(),
-            "pty-block" => pty_block(Duration::from_millis(1500)),
+            "pty-block" => pty_block(super::BLOCK_TIME),
             "pty-hang" => pty_block(Duration::from_secs(60)),
             "pty-default" => pty_default(),
             other => fail(format!("unknown role {other}")),
@@ -432,7 +440,12 @@ mod windows_helper {
         require_private_console();
         let _handler = ControlHandler::install(move |event| {
             report(format!("enter {event:?}"));
-            std::thread::sleep(time);
+            // By this process's own monotonic clock, whatever the timer behind the sleep
+            // does: the callback does not return before `time` has passed.
+            let start = std::time::Instant::now();
+            while start.elapsed() < time {
+                std::thread::sleep(time - start.elapsed().min(time));
+            }
             report(format!("leave {event:?}"));
         })
         .unwrap_or_else(|error| fail(format!("install: {error}")));
@@ -466,10 +479,15 @@ mod desktop {
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
+    use windows::Win32::System::Threading::{
+        GetProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetForegroundWindow, GetWindowThreadProcessId, IsWindowVisible,
     };
     use windows::core::BOOL;
+
+    use super::proc;
 
     /// The process that owns a window.
     fn owner(window: HWND) -> u32 {
@@ -508,7 +526,8 @@ mod desktop {
         (!window.is_invalid()).then(|| owner(window))
     }
 
-    /// `(process, parent, executable name)` for every process.
+    /// `(process, parent, executable name)` for every process, as the process table says.
+    /// IDs in it are only hints: see [`console_hosts`].
     fn processes() -> Vec<(u32, u32, String)> {
         // SAFETY: a snapshot of the process list needs no pointers.
         let snapshot =
@@ -531,25 +550,73 @@ mod desktop {
         list
     }
 
-    /// `root` and every process below it, with executable names.
-    pub fn process_tree(root: u32) -> Vec<(u32, String)> {
-        let all = processes();
-        let mut tree: Vec<(u32, String)> = all
-            .iter()
-            .filter(|(pid, _, _)| *pid == root)
-            .map(|(pid, _, name)| (*pid, name.clone()))
-            .collect();
-        let mut at = 0;
-        while at < tree.len() {
-            let parent = tree[at].0;
-            for (pid, of, name) in &all {
-                if *of == parent && tree.iter().all(|(known, _)| known != pid) {
-                    tree.push((*pid, name.clone()));
-                }
+    /// A console host process of this test, pinned by an open handle.
+    #[derive(Debug)]
+    pub struct Host {
+        pub pid: u32,
+        /// The process it serves or that created its pseudoconsole: one of the `parents`
+        /// given to [`console_hosts`].
+        pub parent: u32,
+        _pin: OwnedHandle,
+    }
+
+    fn is_console_host(name: &str) -> bool {
+        name.eq_ignore_ascii_case("conhost.exe") || name.eq_ignore_ascii_case("OpenConsole.exe")
+    }
+
+    /// The console hosts that are direct children of `parents`.
+    ///
+    /// Process IDs are reused, and the parent ID in the process table is never updated, so
+    /// the table alone proves nothing (COMMON.md, "Never act on a process you did not
+    /// start"). A host is reported only when all of this holds:
+    ///
+    /// * its parent is one of `parents`, each given as `(ID, handle)`. **The caller keeps
+    ///   those handles open during the call**, so the IDs cannot have been given to other
+    ///   processes while the table is read;
+    /// * it could be opened, which pins its own ID, and with the handle held the table still
+    ///   names the same parent and program for that ID;
+    /// * it is not older than its parent: a process created before the parent has the
+    ///   parent's ID in the table only because that ID belonged to something else once.
+    ///
+    /// Only direct children are looked at; no chain of parent links is followed. Nothing is
+    /// done to any process: the handles have query access only.
+    pub fn console_hosts(parents: &[(u32, HANDLE)]) -> Vec<Host> {
+        let candidate = |(pid, parent, name): &(u32, u32, String)| {
+            let created = parents.iter().find(|(id, _)| id == parent)?.1;
+            is_console_host(name).then_some((*pid, *parent, created))
+        };
+        let mut hosts = Vec::new();
+        for (pid, parent, parent_handle) in processes().iter().filter_map(candidate) {
+            // SAFETY: no pointers are passed; failure is handled.
+            let opened = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) };
+            let Ok(handle) = opened else { continue };
+            // SAFETY: on success the handle is open and owned by this function.
+            let pin = unsafe { OwnedHandle::from_raw_handle(handle.0) };
+            let raw = HANDLE(pin.as_raw_handle());
+            // `OpenProcess` ignores the two low bits of the ID.
+            // SAFETY: `raw` is an open process handle with query access.
+            if unsafe { GetProcessId(raw) } != pid {
+                continue;
             }
-            at += 1;
+            let (Some(born), Some(parent_born)) =
+                (proc::win::creation_time(raw), proc::win::creation_time(parent_handle))
+            else {
+                continue;
+            };
+            if born < parent_born {
+                continue;
+            }
+            hosts.push(Host { pid, parent, _pin: pin });
         }
-        tree
+        // With every candidate pinned, the table is read again: an ID that was reused
+        // between the first reading and the pinning shows a different entry now.
+        let table = processes();
+        hosts.retain(|host| {
+            table.iter().any(|(pid, parent, name)| {
+                *pid == host.pid && *parent == host.parent && is_console_host(name)
+            })
+        });
+        hosts
     }
 }
 
@@ -618,8 +685,9 @@ mod pty {
         console: Option<HPCON>,
         input: File,
         process: ProcessHandle,
-        /// Keeps the process ID from being reused while `process` is in use.
-        _owner: OwnedHandle,
+        /// The handle `CreateProcessW` returned: the helper itself, whatever happens to its
+        /// process ID.
+        owner: OwnedHandle,
         drain: Option<JoinHandle<()>>,
         closer: Option<JoinHandle<()>>,
     }
@@ -738,7 +806,7 @@ mod pty {
                 console: Some(console),
                 input: File::from(input_write),
                 process,
-                _owner: owner,
+                owner,
                 drain: Some(drain),
                 closer: None,
             }
@@ -746,6 +814,11 @@ mod pty {
 
         pub fn pid(&self) -> u32 {
             self.process.pid()
+        }
+
+        /// The helper's process handle, open for as long as this value lives.
+        pub fn handle(&self) -> HANDLE {
+            HANDLE(self.owner.as_raw_handle())
         }
 
         /// Types `bytes` into the pseudoconsole.
@@ -793,16 +866,20 @@ mod pty {
 #[cfg(windows)]
 mod windows_tests {
     use std::io::Write;
+    use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::CommandExt;
     use std::process::Stdio;
     use std::time::{Duration, Instant};
 
+    use console_platform::control::CLOSE_GRACE;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Threading::GetCurrentProcess;
+
     use super::proc::{self, ChildGuard};
     use super::pty::PtyChild;
-    use console_platform::control::CLOSE_GRACE;
-
     use super::{
-        EXIT_OK, LONG, REPORT_ENV, Report, assert_parent_untouched, desktop, watch_parent,
+        BLOCK_TIME, EXIT_OK, LONG, REPORT_ENV, Report, assert_parent_untouched, desktop,
+        watch_parent,
     };
 
     /// `CREATE_NO_WINDOW`: a console of its own, without a window.
@@ -811,6 +888,11 @@ mod windows_tests {
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     /// `STATUS_CONTROL_C_EXIT`: the exit code of a process that the default handler ended.
     const CONTROL_C_EXIT: i32 = 0xC000_013A_u32.cast_signed();
+    /// The resolution of the system timer that Windows measures its grace period with.
+    const TIMER_TICK: Duration = Duration::from_millis(16);
+    /// "Not ended by the grace period": clearly before `CLOSE_GRACE`, with seconds to spare
+    /// for a busy machine.
+    const BEFORE_GRACE: Duration = CLOSE_GRACE.saturating_sub(Duration::from_millis(500));
 
     fn spawn(role: &str, report: &Report, creation_flags: u32) -> ChildGuard {
         let mut command = proc::self_command(role);
@@ -836,16 +918,27 @@ mod windows_tests {
         }
     }
 
-    /// No process below the test owns a visible window or the foreground window.
+    /// Neither the helper, nor its console host, nor this process owns a visible window or
+    /// the foreground window. `helper` is the helper's open process handle; it pins
+    /// `helper_pid` for the duration of the call. Returns the console hosts that were found.
     #[track_caller]
-    fn assert_nothing_on_screen() -> Vec<(u32, String)> {
-        let tree = desktop::process_tree(std::process::id());
-        let ours = |pid: &u32| tree.iter().any(|(known, _)| known == pid);
+    fn assert_nothing_on_screen(helper_pid: u32, helper: HANDLE) -> Vec<desktop::Host> {
+        let own_pid = std::process::id();
+        // SAFETY: returns the pseudo-handle of this process; no preconditions.
+        let own = unsafe { GetCurrentProcess() };
+        // A `CREATE_NO_WINDOW` console is hosted by a child of the helper; the host of a
+        // pseudoconsole is a child of the process that created it, which is this one.
+        let hosts = desktop::console_hosts(&[(helper_pid, helper), (own_pid, own)]);
+        // All of these are pinned while the windows are enumerated: the helper by `helper`,
+        // the hosts by the handles in `hosts`, this process by being alive.
+        let ours = |pid: &u32| {
+            *pid == helper_pid || *pid == own_pid || hosts.iter().any(|host| host.pid == *pid)
+        };
         let visible: Vec<u32> = desktop::visible_window_owners().into_iter().filter(ours).collect();
-        assert!(visible.is_empty(), "visible windows of {visible:?}; our processes: {tree:?}");
+        assert!(visible.is_empty(), "visible windows of {visible:?}; console hosts: {hosts:?}");
         let foreground = desktop::foreground_owner().filter(ours);
-        assert_eq!(foreground, None, "a process of this test has the focus; ours: {tree:?}");
-        tree
+        assert_eq!(foreground, None, "a process of this test has the focus; hosts: {hosts:?}");
+        hosts
     }
 
     /// The premise of every other test here: a helper's console is its own, has no window on
@@ -862,11 +955,12 @@ mod windows_tests {
         report.wait_for("private");
 
         // The helper and its console host are alive now: look at the desktop.
-        let tree = assert_nothing_on_screen();
         let pid = child.0.id();
-        assert!(tree.iter().any(|(known, _)| *known == pid), "the helper is in {tree:?}");
-        let hosts = tree.iter().filter(|(_, name)| name.eq_ignore_ascii_case("conhost.exe"));
-        assert!(hosts.count() >= 1, "the helper's console host is in {tree:?}");
+        let hosts = assert_nothing_on_screen(pid, HANDLE(child.0.as_raw_handle()));
+        assert!(
+            hosts.iter().any(|host| host.parent == pid),
+            "the helper's console host was looked at: {hosts:?}"
+        );
 
         child.0.stdin.take().expect("stdin").write_all(b"\n").expect("release the helper");
         assert_eq!(exit_code(&mut child, &report), EXIT_OK);
@@ -956,21 +1050,24 @@ mod windows_tests {
         report.wait_for("ready");
         let console = report.wait_for("console");
         assert!(is_private_and_invisible(&console), "{console}");
-        let tree = assert_nothing_on_screen();
-        assert!(tree.iter().any(|(pid, _)| *pid == child.pid()), "the helper is in {tree:?}");
+        let hosts = assert_nothing_on_screen(child.pid(), child.handle());
+        assert!(
+            hosts.iter().any(|host| host.parent == std::process::id()),
+            "the host of the pseudoconsole was looked at: {hosts:?}"
+        );
 
         child.send(&[0x03]);
         report.wait_for("event Interrupt");
 
-        let start = Instant::now();
         child.close_console();
         let code = child.wait(LONG);
-        let elapsed = start.elapsed();
         let lines = report.lines();
+        // The helper's own exit code, and no `fail` line from a callback that outlived the
+        // grace period: the process ended by itself, not by the hand of Windows. No clock is
+        // needed to tell the two apart.
         assert_eq!(code, Some(EXIT_OK), "{lines:#?}");
         assert!(report.has("event Close") && report.has("flushed"), "{lines:#?}");
         report.assert_clean();
-        assert!(elapsed < CLOSE_GRACE - Duration::from_secs(1), "took {elapsed:?}");
         assert_parent_untouched();
     }
 
@@ -987,13 +1084,15 @@ mod windows_tests {
         let code = child.wait(LONG);
         let elapsed = start.elapsed();
         let lines = report.lines();
-        // The callback slept 1.5 s and returned (`leave`); only then Windows ended the
-        // process. The lower bound allows for the coarse system timer behind the sleep.
+        // The callback blocked for `BLOCK_TIME` by its own clock and returned (`leave`); only
+        // then Windows ended the process.
         assert_eq!(lines, ["ready", "enter Close", "leave Close"], "exit code {code:?}");
         assert_eq!(code, Some(CONTROL_C_EXIT), "{code:x?}");
-        assert!(elapsed >= Duration::from_millis(1400), "ended early: {elapsed:?}");
-        assert!(elapsed < CLOSE_GRACE - Duration::from_millis(500), "ended late: {elapsed:?}");
-        eprintln!("callback blocked 1.5 s; the process ended {elapsed:?} after the close");
+        // Strict: this clock started before the callback's and stopped after it.
+        assert!(elapsed >= BLOCK_TIME, "ended before the callback returned: {elapsed:?}");
+        // Generous: anything that is clearly not the grace period running out.
+        assert!(elapsed < BEFORE_GRACE, "ended by the grace period, not the return: {elapsed:?}");
+        eprintln!("callback blocked {BLOCK_TIME:?}; the process ended {elapsed:?} after the close");
         assert_parent_untouched();
     }
 
@@ -1010,10 +1109,12 @@ mod windows_tests {
         let code = child.wait(LONG);
         let elapsed = start.elapsed();
         let lines = report.lines();
+        // The callback blocks for a minute and never reports `leave`; the main thread sleeps
+        // as long. That the helper has ended at all within `LONG` is the cut-off.
         assert_eq!(lines, ["ready", "enter Close"], "exit code {code:?}");
         assert_eq!(code, Some(CONTROL_C_EXIT), "{code:x?}");
-        assert!(elapsed >= CLOSE_GRACE - Duration::from_millis(500), "too early: {elapsed:?}");
-        assert!(elapsed < CLOSE_GRACE + Duration::from_secs(5), "too late: {elapsed:?}");
+        // Strict, to the resolution of the timer Windows uses: not before `CLOSE_GRACE`.
+        assert!(elapsed >= CLOSE_GRACE - TIMER_TICK, "cut off early: {elapsed:?}");
         eprintln!("CLOSE_GRACE is {CLOSE_GRACE:?}; Windows ended the process after {elapsed:?}");
         assert_parent_untouched();
     }
@@ -1032,7 +1133,9 @@ mod windows_tests {
         let elapsed = start.elapsed();
         assert_eq!(report.lines(), ["ready"]);
         assert_eq!(code, Some(CONTROL_C_EXIT), "{code:x?}");
-        assert!(elapsed < Duration::from_secs(3), "took {elapsed:?}");
+        // Generous: anything that is clearly not a routine that blocked until the grace
+        // period ran out.
+        assert!(elapsed < BEFORE_GRACE, "took {elapsed:?}");
         assert_parent_untouched();
     }
 }

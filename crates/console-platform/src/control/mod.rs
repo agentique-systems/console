@@ -23,6 +23,13 @@
 //! callback is caught and logged.
 //!
 //! Because delivery is serial, an event waits while the callback is busy with an earlier one.
+//! The number of events that may wait is bounded: on Windows 16 (`QUEUE_CAPACITY`; a further
+//! event is declined and takes the course it would take without a handler), elsewhere the
+//! capacity of a pipe (at least 16 KiB, one byte per signal; a further signal is dropped).
+//!
+//! An event belongs to the handler that was installed when it arrived. It is never delivered
+//! to a handler that was installed later. See [`ControlHandler`] for what dropping does to
+//! events that are still waiting.
 //!
 //! # What happens after the callback returns
 //!
@@ -43,9 +50,14 @@
 //! * **Linux and macOS:** a signal that is ignored when the handler is installed stays
 //!   ignored (`nohup` for `SIGHUP`, a shell's background job for `SIGINT`).
 //! * A process without a console (Windows) gets no events at all; installing still succeeds.
+//! * **Windows:** other handler routines. The routine of this module is registered with the
+//!   first install and keeps that position in the process's chain for good: routines that
+//!   other code registers later are asked first, also for a [`ControlHandler`] that is
+//!   installed after them, and a routine that answers `TRUE` keeps the event from this module.
 
 use std::io;
 use std::panic::{self, AssertUnwindSafe};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -85,37 +97,57 @@ pub enum ControlEvent {
 ///   the budget on one platform fits it on all.
 pub const CLOSE_GRACE: Duration = Duration::from_secs(5);
 
-/// The type-erased callback of the installed handler.
+/// The type-erased callback of a handler.
 type Callback = dyn Fn(ControlEvent) + Send + Sync;
 
-/// The callback of the live [`ControlHandler`], if there is one. The lock is held only to read
-/// or replace the value, never while the callback runs or while the OS is called.
-static CURRENT: Mutex<Option<Arc<Callback>>> = Mutex::new(None);
+/// The installed handler: its callback, and a number that no other handler of this process
+/// ever has. Events carry the number of the handler they arrived under.
+///
+/// On Windows the delivery thread reads both. On Linux and macOS the pipe keeps that record
+/// (`unix.rs`) and the value only reserves the slot.
+#[cfg_attr(unix, allow(dead_code))]
+struct Live {
+    generation: u64,
+    callback: Arc<Callback>,
+}
+
+/// The live [`ControlHandler`], if there is one. The lock is held only to read or replace the
+/// value, never while a callback runs or while the OS is called.
+static CURRENT: Mutex<Option<Live>> = Mutex::new(None);
+
+/// The generation of the most recently installed handler.
+static GENERATIONS: AtomicU64 = AtomicU64::new(0);
 
 /// Locks [`CURRENT`]. A poisoned lock is still usable: the value is replaced as a whole.
-fn current() -> MutexGuard<'static, Option<Arc<Callback>>> {
+fn current() -> MutexGuard<'static, Option<Live>> {
     CURRENT.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Whether a handler is installed right now. (The signal handler of Linux and macOS cannot
-/// take a lock, so only the Windows routine asks.)
+/// The generation of the handler that is installed right now. (The signal handler of Linux
+/// and macOS cannot take a lock, so only the Windows routine asks.)
 #[cfg(any(windows, test))]
-fn is_installed() -> bool {
-    current().is_some()
+fn live_generation() -> Option<u64> {
+    current().as_ref().map(|live| live.generation)
 }
 
-/// Runs the installed callback for `event` on the calling thread, which is the platform's
-/// delivery thread. Returns `false` when no handler is installed.
-fn dispatch(event: ControlEvent) -> bool {
+/// The callback of the installed handler, if that handler is `generation`.
+#[cfg(windows)]
+fn live_callback(generation: u64) -> Option<Arc<Callback>> {
     // The guard is dropped at the end of this statement: the callback runs without the lock.
-    let callback = current().clone();
-    let Some(callback) = callback else { return false };
+    current()
+        .as_ref()
+        .filter(|live| live.generation == generation)
+        .map(|live| live.callback.clone())
+}
+
+/// Runs `callback` for `event` on the calling thread, which is the platform's delivery
+/// thread. A panic is caught and logged.
+fn run(callback: Arc<Callback>, event: ControlEvent) {
     // The closure owns the callback, so a panic in its destructor is caught as well (this
     // may be the last reference when the handler is dropped during the call).
     if panic::catch_unwind(AssertUnwindSafe(move || callback(event))).is_err() {
         tracing::error!(?event, "the control event callback panicked");
     }
-    true
 }
 
 /// The process's handler for [`ControlEvent`]s (spec §6.7). Installed for the life of the
@@ -123,6 +155,24 @@ fn dispatch(event: ControlEvent) -> bool {
 ///
 /// There is at most one per process. See the [module documentation](self) for how and when
 /// the callback runs.
+///
+/// # Dropping
+///
+/// Dropping never waits, so it is safe inside the callback and while the callback blocks.
+/// From the moment `drop` returns, an event that arrives is handled as it was before the
+/// handler was installed. For the events that arrived earlier, exactly this holds:
+///
+/// * A call of the callback that has begun runs to its end.
+/// * **Windows:** an event that is waiting for the callback is declined at once, also when
+///   the callback never returns: Windows asks the routines registered before this module's,
+///   and then takes its default action (the process exits). One event at most can escape
+///   this: the one that the delivery thread took from the queue just before the drop, whose
+///   call then still begins.
+/// * **Linux and macOS:** a signal that this module had already consumed cannot be given
+///   back to the OS. It is delivered to the callback of the dropped handler, in order, after
+///   `drop` has returned; the callback is released when those signals are through. A signal
+///   that is caught in the very moment of the drop is raised again and meets the restored
+///   action.
 #[derive(Debug)]
 pub struct ControlHandler {
     platform: imp::Installed,
@@ -147,7 +197,7 @@ impl ControlHandler {
         on_event: impl Fn(ControlEvent) + Send + Sync + 'static,
     ) -> io::Result<ControlHandler> {
         let callback: Arc<Callback> = Arc::new(on_event);
-        {
+        let generation = {
             let mut slot = current();
             if slot.is_some() {
                 return Err(io::Error::new(
@@ -155,10 +205,12 @@ impl ControlHandler {
                     "a control handler is already installed in this process",
                 ));
             }
-            *slot = Some(callback);
-        }
+            let generation = GENERATIONS.fetch_add(1, Ordering::Relaxed) + 1;
+            *slot = Some(Live { generation, callback: Arc::clone(&callback) });
+            generation
+        };
         // The slot is reserved, so no other thread can be in `imp::install` now.
-        match imp::install() {
+        match imp::install(generation, callback) {
             Ok(platform) => Ok(ControlHandler { platform }),
             Err(error) => {
                 uninstall_callback();
@@ -171,25 +223,22 @@ impl ControlHandler {
 /// Empties [`CURRENT`]. The callback is dropped after the lock has been released, because its
 /// destructor is foreign code.
 fn uninstall_callback() {
-    let callback = current().take();
-    drop(callback);
+    let live = current().take();
+    drop(live);
 }
 
 impl Drop for ControlHandler {
-    /// Restores the previous behaviour. Does not wait for a callback that is running: it
-    /// finishes on the delivery thread. Events that have not been delivered yet are treated
-    /// as if no handler had been installed.
+    /// See "Dropping" in the documentation of the type.
     fn drop(&mut self) {
-        // First the OS side, so that no event is swallowed between the two steps.
+        // The platform side frees the slot (`uninstall_callback`) at the point of its own
+        // sequence where that is right.
         self.platform.restore();
-        uninstall_callback();
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::mpsc;
+    use std::sync::atomic::AtomicUsize;
 
     use super::*;
 
@@ -204,95 +253,43 @@ mod tests {
     fn a_second_handler_is_refused_until_the_first_is_dropped() {
         let _exclusive = exclusive();
         let first = ControlHandler::install(|_| {}).expect("first install");
+        let generation = live_generation().expect("installed");
         let second = ControlHandler::install(|_| {}).expect_err("second install");
         assert_eq!(second.kind(), io::ErrorKind::AlreadyExists);
         // The refused install did not disturb the live handler.
-        assert!(is_installed());
+        assert_eq!(live_generation(), Some(generation));
         drop(first);
-        assert!(!is_installed());
+        assert_eq!(live_generation(), None);
         let again = ControlHandler::install(|_| {}).expect("install after drop");
+        // Every handler has a number of its own.
+        assert!(live_generation().is_some_and(|next| next > generation));
         drop(again);
-        assert!(!is_installed());
+        assert_eq!(live_generation(), None);
     }
 
     #[test]
-    fn events_go_to_the_installed_callback_and_to_nobody_after_drop() {
-        let _exclusive = exclusive();
-        assert!(!dispatch(ControlEvent::Interrupt), "nothing is installed");
-
-        let (sender, receiver) = mpsc::channel();
-        let handler = ControlHandler::install(move |event| {
-            let _ = sender.send(event);
-        })
-        .expect("install");
-        let all = [
-            ControlEvent::Interrupt,
-            ControlEvent::Break,
-            ControlEvent::Close,
-            ControlEvent::Terminate,
-        ];
-        for event in all {
-            assert!(dispatch(event));
-        }
-        assert_eq!(receiver.try_iter().collect::<Vec<_>>(), all);
-
-        drop(handler);
-        assert!(!dispatch(ControlEvent::Break));
-        // The callback, and with it the sender, is gone.
-        assert!(receiver.recv().is_err());
-    }
-
-    #[test]
-    fn a_panicking_callback_is_contained() {
-        let _exclusive = exclusive();
-        static CALLS: AtomicUsize = AtomicUsize::new(0);
-        CALLS.store(0, Ordering::SeqCst);
-        let handler = ControlHandler::install(|event| {
-            if CALLS.fetch_add(1, Ordering::SeqCst) == 0 {
-                panic!("deliberate panic in a control callback: {event:?}");
+    fn a_panic_in_the_callback_or_in_its_destructor_is_contained() {
+        struct PanicsOnDrop;
+        impl Drop for PanicsOnDrop {
+            fn drop(&mut self) {
+                panic!("deliberate panic in the destructor of a control callback");
             }
-        })
-        .expect("install");
-        assert!(dispatch(ControlEvent::Break), "the panic does not escape");
-        assert!(dispatch(ControlEvent::Break), "and the handler keeps working");
+        }
+
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        let callback: Arc<Callback> = Arc::new(|event| {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            panic!("deliberate panic in a control callback: {event:?}");
+        });
+        run(Arc::clone(&callback), ControlEvent::Break);
+        run(callback, ControlEvent::Close);
         assert_eq!(CALLS.load(Ordering::SeqCst), 2);
-        drop(handler);
-    }
 
-    /// The callback runs without a lock of this module: it can install, drop, and ask.
-    #[test]
-    fn the_callback_may_call_back_into_the_module() {
-        let _exclusive = exclusive();
-        let (sender, receiver) = mpsc::channel();
-        let handler = ControlHandler::install(move |_| {
-            let nested = ControlHandler::install(|_| {}).map(drop).map_err(|error| error.kind());
-            let _ = sender.send((is_installed(), nested));
-        })
-        .expect("install");
-        assert!(dispatch(ControlEvent::Interrupt));
-        let (installed, nested) = receiver.recv().expect("the callback ran");
-        assert!(installed);
-        assert_eq!(nested, Err(io::ErrorKind::AlreadyExists));
-        drop(handler);
-    }
-
-    /// A handler dropped from inside its own callback: the running call finishes.
-    #[test]
-    fn the_handler_may_be_dropped_while_its_callback_runs() {
-        let _exclusive = exclusive();
-        let slot: Arc<Mutex<Option<ControlHandler>>> = Arc::new(Mutex::new(None));
-        let in_callback = Arc::clone(&slot);
-        let (sender, receiver) = mpsc::channel();
-        let handler = ControlHandler::install(move |_| {
-            let taken = in_callback.lock().unwrap_or_else(PoisonError::into_inner).take();
-            drop(taken);
-            let _ = sender.send(is_installed());
-        })
-        .expect("install");
-        *slot.lock().expect("slot") = Some(handler);
-        assert!(dispatch(ControlEvent::Close));
-        assert_eq!(receiver.recv().ok(), Some(false));
-        assert!(!dispatch(ControlEvent::Close));
+        let guard = PanicsOnDrop;
+        let last_reference: Arc<Callback> = Arc::new(move |_| {
+            let _ = &guard;
+        });
+        run(last_reference, ControlEvent::Interrupt);
     }
 
     #[test]

@@ -76,14 +76,6 @@ pub(super) fn is_alive(pid: u32) -> bool {
     }
 }
 
-/// See [`super::kill`].
-pub(super) fn kill(pid: u32) -> io::Result<()> {
-    match Handle::open(pid)? {
-        Some(handle) => handle.kill(),
-        None => Ok(()),
-    }
-}
-
 impl Handle {
     /// See [`super::ProcessHandle::open`].
     pub(super) fn open(pid: u32) -> io::Result<Option<Self>> {
@@ -94,6 +86,11 @@ impl Handle {
             return Ok(None);
         }
         Ok(Some(Self { process }))
+    }
+
+    /// See [`super::ProcessHandle::is_pinned`]: a process handle always pins.
+    pub(super) fn is_pinned(&self) -> bool {
+        true
     }
 
     /// See [`super::ProcessHandle::is_alive`].

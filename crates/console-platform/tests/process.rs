@@ -1,9 +1,10 @@
-//! Tests for `console_platform::process` (spec §6.7): alive, kill, wait, and the pinning
+//! Tests for `console_platform::process` (spec §6.7): alive, wait, kill, and the pinning
 //! handle, on child processes of the test.
 //!
-//! Every process that is killed here was started by the test and is still owned by a
-//! `std::process::Child` at that moment, so its ID cannot have been given to another process.
-//! IDs that name nobody are chosen so that no process can have them.
+//! Every process that is killed here was started by the test and is killed through a
+//! `ProcessHandle` that was opened while the test's `std::process::Child` still owned it, so
+//! the handle cannot name anything else. Bare process IDs are only read (`is_alive`), never
+//! acted on; the library has no function that kills by bare ID.
 
 mod proc;
 
@@ -72,16 +73,16 @@ fn a_child_is_alive_until_it_is_killed() {
     assert!(process::is_alive(pid));
     assert!(child.0.try_wait().expect("try_wait").is_none(), "std agrees: still running");
 
-    process::kill(pid).expect("kill");
+    assert!(handle.is_pinned());
+    handle.kill().expect("kill");
     assert_eq!(handle.wait(LONG).expect("wait"), Some(killed_code()));
     assert!(!handle.is_alive());
     // Exited, but not collected yet (and on Windows still held open by `child`): not alive.
     assert!(!process::is_alive(pid));
     assert!(ProcessHandle::open(pid).expect("open").is_none(), "an exited process is not opened");
 
-    // Killing what has already exited is a success, by ID and by handle.
-    process::kill(pid).expect("kill of an exited process");
-    handle.kill().expect("kill of an exited process through its handle");
+    // Killing what has already exited is a success.
+    handle.kill().expect("kill of an exited process");
 
     // The exit status was only looked at, not taken: std can still collect it.
     let status = child.0.wait().expect("std wait");
@@ -137,22 +138,18 @@ fn a_handle_outlives_its_process_and_reports_the_exit_code() {
 fn an_id_that_nobody_has_is_not_a_process() {
     assert!(!process::is_alive(NOBODY));
     assert!(ProcessHandle::open(NOBODY).expect("open").is_none());
-    process::kill(NOBODY).expect("nothing to kill is a success");
 }
 
 #[test]
 fn ids_that_name_no_single_process_are_rejected() {
     // POSIX `kill` reads 0 as "my process group" and negative values (u32::MAX is -1) as
-    // groups or "every process". If any of these reached the OS, this test process and its
-    // neighbours would be signalled.
+    // groups or "every process". None of these may reach the OS, not even for a query, and
+    // no handle (the only thing that can kill) exists for them.
     for pid in [0, u32::MAX, u32::MAX - 1, i32::MAX.cast_unsigned() + 1] {
         assert!(!process::is_alive(pid), "{pid}");
-        let error = process::kill(pid).expect_err("kill must refuse");
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{pid}");
         let error = ProcessHandle::open(pid).expect_err("open must refuse");
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{pid}");
     }
-    assert!(process::is_alive(std::process::id()), "and nothing was signalled");
 }
 
 /// `OpenProcess` ignores the two low bits of the ID. A wrong ID must not act on the process
@@ -166,19 +163,39 @@ fn a_neighbouring_id_is_not_the_process() {
     let handle = ProcessHandle::open(pid).expect("open").expect("running");
     for neighbour in [pid + 1, pid + 2, pid + 3] {
         assert!(!process::is_alive(neighbour), "{neighbour}");
+        // No handle, so nothing that could kill.
         assert!(ProcessHandle::open(neighbour).expect("open").is_none(), "{neighbour}");
-        process::kill(neighbour).expect("nothing to kill");
     }
-    assert_eq!(handle.wait(Duration::from_millis(300)).expect("wait"), None, "untouched");
+    assert!(handle.is_alive());
     assert!(child.0.try_wait().expect("try_wait").is_none());
 }
 
-/// The helpers that the other test binaries use are the library's functions.
+/// The guard that the spawn tests use for a detached process: it pins at construction, only
+/// after it has checked that the process is the expected program, started by this test.
 #[test]
-fn the_test_guards_kill_by_id() {
+fn the_pid_guard_pins_and_verifies_before_it_may_kill() {
+    let before = std::time::SystemTime::now();
+    let this_exe = std::env::current_exe().expect("current_exe");
     let child = spawn("sleep");
     let pid = child.0.id();
-    assert!(proc::is_alive(pid));
-    drop(proc::PidGuard(pid));
-    assert!(!proc::is_alive(pid));
+
+    // Not the expected program: refused, and the process is left alone.
+    let other = std::env::temp_dir().join("some-other-program.exe");
+    let refused = proc::PidGuard::pin(pid, &other, before).expect_err("wrong program");
+    assert!(refused.contains("not the expected program"), "{refused}");
+    // Started "too early" to be ours: refused as well.
+    let later = std::time::SystemTime::now() + Duration::from_secs(3600);
+    let refused = proc::PidGuard::pin(pid, &this_exe, later).expect_err("older than the test");
+    assert!(refused.contains("before"), "{refused}");
+    assert!(process::is_alive(pid), "a refused guard kills nothing");
+
+    // A process that is already gone: nothing to guard, and nothing happens on drop.
+    let nobody = proc::PidGuard::pin(NOBODY, &this_exe, before).expect("no such process");
+    assert!(!nobody.is_guarding());
+    drop(nobody);
+
+    let guard = proc::PidGuard::pin(pid, &this_exe, before).expect("the helper is ours");
+    assert!(guard.is_guarding());
+    drop(guard);
+    assert!(!process::is_alive(pid), "the guard killed the pinned process");
 }
