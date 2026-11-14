@@ -1086,6 +1086,14 @@ dependencies = [
 [[package]]
 name = "console-pty"
 version = "0.1.0"
+dependencies = [
+ "proptest",
+ "sha2 0.11.1",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+ "windows 0.62.2",
+]
 
 [[package]]
 name = "console-render"
@@ -7040,6 +7048,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "console-pty",
+ "sha2 0.11.1",
+ "tempfile",
 ]
 
 [[package]]

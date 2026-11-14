@@ -7,7 +7,40 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+# Test fixture: a console program that writes exact bytes and reports resize, key, and control
+# events, so that no shell influences the ConPTY measurements (WP M0-04, spec §14.3 Spike E).
+# It is never shipped; packaging copies binaries by name.
+[[bin]]
+name = "conpty-fixture"
+path = "src/bin/conpty_fixture.rs"
+test = false
+doc = false
+
 [dependencies]
+thiserror.workspace = true
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_System_Console",
+  "Win32_System_JobObjects",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Pipes",
+  "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+proptest.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+windows = { workspace = true, features = [
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_UI_Shell",
+] }
 
 [lints]
 workspace = true
