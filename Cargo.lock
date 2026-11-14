@@ -1041,8 +1041,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "console-client",
+ "console-platform",
  "console-protocol",
  "console-ui",
+ "tempfile",
 ]
 
 [[package]]
@@ -1207,6 +1210,8 @@ dependencies = [
 name = "console-ui"
 version = "0.1.0"
 dependencies = [
+ "async-channel",
+ "console-client",
  "console-domain",
  "console-input",
  "console-protocol",

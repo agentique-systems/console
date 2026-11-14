@@ -17,5 +17,11 @@ console-platform.workspace = true
 # All GPUI code lives in console-ui (spec §7.1); this binary does not depend on GPUI itself.
 console-ui.workspace = true
 
+[dev-dependencies]
+# `tests/e2e.rs`, the one real end-to-end run: it talks to the daemon as a second client (to
+# ask it to stop, and to see that it is alive) and gives the daemons a directory of their own.
+console-client.workspace = true
+tempfile.workspace = true
+
 [lints]
 workspace = true

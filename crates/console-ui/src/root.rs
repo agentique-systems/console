@@ -273,12 +273,19 @@ fn status_bar(text: &ShellText) -> Stateful<Div> {
         .bg(rgb(color::PANEL))
         .border_t_1()
         .border_color(rgb(color::BORDER))
+        .overflow_hidden()
         .children(text.warning.map(daemon_warning))
         .child(daemon_status(text))
 }
 
-/// The daemon connection status, as text (spec §7.5: no colour-only status). A long error
-/// text is cut on screen with an ellipsis; the accessible name keeps the whole (bounded) text.
+/// The daemon connection status, as text (spec §7.5: no colour-only status).
+///
+/// This is the one element of the shell that draws text from outside the process (the
+/// daemon's version, error messages). The string is sanitised and bounded by
+/// [`DaemonStatus::label`]; the element in addition clips it to its own box, as the block
+/// chrome does for untrusted text (spec §13.2): combining marks are drawn above and below
+/// their line and would otherwise paint over the neighbours. A long text is cut on screen
+/// with an ellipsis; the accessible name keeps the whole (bounded) text.
 fn daemon_status(text: &ShellText) -> Stateful<Div> {
     text_node(a11y_id::DAEMON_STATUS, text.status.clone()).min_w_0().truncate()
 }
@@ -430,6 +437,21 @@ mod tests {
         assert_eq!(name, "Daemon: connected (version 1⟨U+001B⟩[2J⟨U+202E⟩x, PID 5)");
     }
 
+    /// Spec §13.2: text from the daemon cannot paint outside its own box, and nothing the
+    /// status bar draws leaves the bar.
+    #[test]
+    fn daemon_text_is_clipped_to_its_box() {
+        use gpui::Overflow;
+
+        let shown = text(&DaemonStatus::reconnecting(1, "a\u{301}\u{301}\u{301}"), None);
+        let mut status = daemon_status(&shown);
+        assert_eq!(status.style().overflow.x, Some(Overflow::Hidden));
+        assert_eq!(status.style().overflow.y, Some(Overflow::Hidden));
+        let mut bar = status_bar(&shown);
+        assert_eq!(bar.style().overflow.x, Some(Overflow::Hidden));
+        assert_eq!(bar.style().overflow.y, Some(Overflow::Hidden));
+    }
+
     /// `labelled` names an element through its label, which AccessKit ignores for
     /// `Role::Label`; text nodes must be built with `text_node`.
     #[test]
@@ -457,9 +479,9 @@ mod tests {
     /// Spec §12: UI crates never touch PTY handles or VT-library internals; the UI reaches the
     /// daemon only through the IPC client (`console-client`) and the contract crates.
     ///
-    /// This looks at the manifest of this crate only. The same rule for everything the crate
-    /// pulls in is a dependency-graph rule for `cargo xtask hygiene` (requested in the M0-10
-    /// report).
+    /// This looks at the manifest of this crate only, and is stricter than needed there: it
+    /// also keeps out crates the GUI has no use for. What the crate may reach through its
+    /// dependencies is rule 7 of `cargo xtask hygiene`, on the resolved graph.
     #[test]
     fn manifest_has_no_daemon_side_dependency() {
         let manifest = include_str!("../Cargo.toml");
