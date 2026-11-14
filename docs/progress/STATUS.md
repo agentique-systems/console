@@ -116,5 +116,5 @@ the root manifest pins third-party packages to 16 so dependencies stay shared. V
 a worktree build separate `console-domain` artifacts and each stays fresh after the other builds.
 Consequences: every running worker was told to merge `main` and re-run its gates; every merge is
 gated again on `main` (authoritative); results of M0-07 and M0-01 were re-gated on `main` after the fix
-(M0-01: yes, row above; M0-07: re-gate pending, see follow-up F-9).
-- F-9: re-run the gate for `-p console-ui -p console` on `main` with isolation active.
+(both re-gated on `main` after the fix: M0-01 row above; M0-07 see F-9).
+- F-9: done. `-p console-ui -p console` re-gated on `main` with isolation active: pass.
