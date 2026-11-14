@@ -539,26 +539,16 @@ fn startup_noise(which: Which, api: &ConptyApi) {
             // home, the program's path as window title, show cursor.
             assert_eq!(printable(&idle_noise), "");
             let title = fixture().display().to_string();
-            let cleared = "\x1b[2J\x1b[m\x1b[H";
-            let frame = format!("{cleared}\x1b]0;{title}\x07\x1b[?25h");
-            // A second reading, from the same cause as `dec1049-h` in `expected_split`: the
-            // host's frames do not line up with the program's writes. The title and the
-            // cursor are then not out yet when the child's first bytes arrive, and only the
-            // clearing precedes them.
-            //
-            // Seen in WP M1-07 round 2 (build 19045) under synthetic load only: in 2 of 12
-            // runs of the whole suite while six synthetic busy threads were running; in 0 of
-            // 16 further such runs, 0 of 60 runs of this test with eighteen, and 0 of 13
-            // suite runs without any. Where the title goes instead was not captured; the
-            // whole output of such a run is recorded now.
-            let recorded = [printable(frame.as_bytes()), printable(cleared.as_bytes())];
-            if printable(&before_first) == recorded[1] {
-                measure(which, "startup-noise-title-after-first-byte", &printable(&whole));
-            }
-            assert!(
-                recorded.contains(&printable(&before_first)),
-                "before the child's first byte: {}\nwhole output: {}",
+            let frame = format!("\x1b[2J\x1b[m\x1b[H\x1b]0;{title}\x07\x1b[?25h");
+            // Not a recorded finding yet: twice in WP M1-07 round 2, and only under synthetic
+            // load, the clearing alone (`ESC[2J ESC[m ESC[H`) preceded the child's first
+            // bytes, with the title and the cursor not out yet. The whole output was not
+            // kept then. It is in the message now, so that the next occurrence can be
+            // recorded with evidence (compare `dec1049-h` in `expected_split`).
+            assert_eq!(
                 printable(&before_first),
+                printable(frame.as_bytes()),
+                "whole output: {}",
                 printable(&whole)
             );
         }
