@@ -15,11 +15,14 @@
 //! still leave by itself shortly after the test's connections are gone.
 //!
 //! **No process is ever killed by PID or by name** (COMMON.md: "Never act on a process you did
-//! not start"). A detached daemon is not a child of the test, so the test holds no handle to
-//! it; it is asked to stop over its own channel, which no other process uses. The PIDs that
-//! `Client::spawned` and the log report are only compared with each other. The processes that
-//! *are* killed here (the client helper, and daemons started as children by `TestDaemon`) are
-//! killed through the `std::process::Child` handle the test got when it created them.
+//! not start"). A detached daemon is not a child of the test. It is never killed: it is asked
+//! to stop over its own channel, which no other process uses. The test pins the *serving*
+//! daemon with a `console_platform::process::ProcessHandle`, opened while a live connection
+//! proves which process has that ID, and uses the handle only to watch it exit. The PIDs
+//! that `Client::spawned` and the log report for the other daemon processes are only compared
+//! with each other. The processes that *are* killed here (the client helper, and daemons
+//! started as children by `TestDaemon`) are killed through the `std::process::Child` handle
+//! the test got when it created them.
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader};
@@ -32,6 +35,7 @@ use console_client::{Autostart, Client, ClientError, ClientOptions, SpawnMethod}
 use console_domain::ResourceId;
 use console_platform::dirs::Dirs;
 use console_platform::instance::InstanceLock;
+use console_platform::process::{EXIT_CODE_UNKNOWN, ProcessHandle};
 use console_protocol::Channel;
 
 mod common;
@@ -195,6 +199,32 @@ fn count_lines(log: &str, message: &str) -> usize {
     log.lines().filter(|line| line.contains(message)).count()
 }
 
+/// Pins the daemon that serves a live connection of the caller, to watch it, never to end it.
+///
+/// The PID comes from that connection's handshake, and the connection is still open, so the
+/// process that has the ID right now is the daemon: the lookup cannot hit a reused ID. From
+/// here on the handle, not the number, names the process.
+fn pin_serving_daemon(pid: u32) -> ProcessHandle {
+    let process = ProcessHandle::open(pid)
+        .expect("open the serving daemon")
+        .expect("the daemon that serves this test is a running process");
+    assert!(process.is_alive());
+    process
+}
+
+/// After the daemon was asked to stop: the pinned process has ended, with exit code 0 where
+/// the platform tells (on Linux and macOS the exit code of a process that is not a child is
+/// not visible).
+fn assert_exited_cleanly(process: &ProcessHandle) {
+    let exit = process.wait(STEP).expect("wait for the daemon");
+    assert!(
+        matches!(exit, Some(0) | Some(EXIT_CODE_UNKNOWN)),
+        "the daemon (pid {}) did not exit cleanly: {exit:?}",
+        process.pid()
+    );
+    assert!(!process.is_alive());
+}
+
 /// The PIDs of the daemon processes that logged `message` (`... pid=1234 ...`).
 fn pids_that_logged(log: &str, message: &str) -> BTreeSet<u32> {
     log.lines()
@@ -248,6 +278,7 @@ fn autostart_starts_one_detached_daemon() {
         read_log(dir.path(), &channel)
     );
     assert!(!gave_up().contains(&serving), "the serving daemon reported giving up");
+    let process = pin_serving_daemon(serving);
     assert_eq!(client.daemon().channel, channel);
     assert_eq!(client.ping(7).unwrap(), 7);
     assert!(!lock_is_free(&channel, dir.path()), "the daemon holds the instance lock");
@@ -266,6 +297,7 @@ fn autostart_starts_one_detached_daemon() {
     drop(later);
 
     assert!(daemon.stop(), "the daemon did not stop and release its lock");
+    assert_exited_cleanly(&process);
     // Exactly one process ever served the channel, and it stopped once.
     let log = read_log(dir.path(), &channel);
     assert_eq!(count_lines(&log, consoled::log_message::LISTENING), 1, "{log}");
@@ -309,6 +341,7 @@ fn eight_racing_clients_end_with_exactly_one_daemon() {
     }
     let status = clients[0].daemon_status().unwrap();
     assert_eq!((status.pid, status.client_count), (pid, CLIENTS as u32));
+    let process = pin_serving_daemon(pid);
 
     // Every other daemon process that was started gave up at the instance lock. A client may
     // have started more than one process (it starts another when the first has not appeared
@@ -336,6 +369,7 @@ fn eight_racing_clients_end_with_exactly_one_daemon() {
 
     drop(clients);
     assert!(daemon.stop(), "the daemon did not stop and release its lock");
+    assert_exited_cleanly(&process);
     // Exactly one process ever served the channel: the one every client was connected to.
     let log = read_log(dir.path(), &channel);
     assert_eq!(count_lines(&log, consoled::log_message::LISTENING), 1, "{log}");
