@@ -17,8 +17,9 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use console_shell::{
-    InjectionPlan, InjectionRequest, IntegrationLevel, Nonce, ShellKind, VerifiedMarker,
-    parse_verified, plan_injection, remote_install_snippet,
+    AuthOutcome, AuthState, BootstrapToken, InjectionPlan, InjectionRequest, IntegrationLevel,
+    REKEY_SOURCE_ENV, SessionAuth, ShellKind, VerifiedMarker, is_reserved_env, plan_injection,
+    remote_install_snippet,
 };
 
 mod support;
@@ -42,14 +43,14 @@ fn shell(name: &str) -> Option<PathBuf> {
 /// A temporary home directory with the plan's files written below `integration`.
 struct Session {
     home: tempfile::TempDir,
-    nonce: Nonce,
+    token: BootstrapToken,
     plan: InjectionPlan,
 }
 
 impl Session {
     fn new(kind: ShellKind, program: PathBuf, args: &[&str], env: &[(&str, &str)]) -> Session {
         let home = tempfile::Builder::new().prefix("cs-piped-").tempdir().expect("temp dir");
-        let nonce = Nonce::generate().expect("random source");
+        let token = BootstrapToken::generate().expect("random source");
         let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
         let env: Vec<(String, String)> =
             env.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
@@ -59,7 +60,7 @@ impl Session {
             program: program.to_str().expect("UTF-8"),
             args: &args,
             env: &env,
-            nonce: &nonce,
+            token: &token,
             integration_dir: &integration_dir,
         });
         for (path, bytes) in &plan.files {
@@ -67,7 +68,7 @@ impl Session {
             std::fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
             std::fs::write(path, bytes).expect("write plan file");
         }
-        Session { home, nonce, plan }
+        Session { home, token, plan }
     }
 
     fn write(&self, relative: &str, text: &str) {
@@ -89,8 +90,13 @@ impl Session {
 
     /// Runs `command` in this home directory with `input` on standard input.
     fn run(&self, mut command: Command, extra_env: &[(&str, &str)], input: &str) -> Streams {
+        // Like the session host: no variable that Console reserves is passed on (spec §6.6).
+        for (name, _) in std::env::vars_os() {
+            if is_reserved_env(&name.to_string_lossy()) {
+                command.env_remove(name);
+            }
+        }
         for name in [
-            "CONSOLE_NONCE",
             "PROMPT_COMMAND",
             "PS0",
             "PS1",
@@ -154,7 +160,7 @@ impl Session {
             out: out.join().expect("stdout thread"),
             err: err.join().expect("stderr thread"),
         };
-        streams.assert_nonce_confined(&self.nonce);
+        streams.assert_secrets_confined(&self.token);
         streams
     }
 
@@ -209,23 +215,65 @@ impl Streams {
             .collect()
     }
 
-    /// The verified markers of both streams, standard output first.
-    fn verified(&self, nonce: &Nonce) -> Vec<VerifiedMarker> {
-        scan_osc(&self.out)
+    /// What a controller makes of the session: every OSC 7711 payload of both streams fed to
+    /// one [`SessionAuth`], standard output first, and the state afterwards. The hello is
+    /// written to standard output before anything else, so this order keeps it first.
+    fn replay(&self, token: &BootstrapToken) -> (Vec<AuthOutcome>, AuthState) {
+        let mut auth = SessionAuth::new(token.clone());
+        let outcomes = scan_osc(&self.out)
             .into_iter()
             .chain(scan_osc(&self.err))
-            .filter_map(|payload| parse_verified(payload.strip_prefix(b"7711;")?, nonce).ok())
+            .filter_map(|payload| Some(auth.accept(payload.strip_prefix(b"7711;")?)))
+            .collect();
+        (outcomes, auth.state())
+    }
+
+    /// The verified markers of both streams, standard output first.
+    fn verified(&self, token: &BootstrapToken) -> Vec<VerifiedMarker> {
+        self.replay(token)
+            .0
+            .into_iter()
+            .filter_map(|outcome| match outcome {
+                AuthOutcome::Verified(marker) => Some(marker),
+                AuthOutcome::Rejected(_) | AuthOutcome::Poisoned => None,
+            })
             .collect()
     }
 
-    fn assert_nonce_confined(&self, nonce: &Nonce) {
-        for bytes in [&self.out, &self.err] {
-            let text = String::from_utf8_lossy(bytes);
-            let prefix = format!("\u{1b}]7711;{}", nonce.as_hex());
+    /// The nonces that hellos under `token` announce, read from the raw streams.
+    fn announced_nonces(&self, token: &BootstrapToken) -> Vec<String> {
+        let head = format!("7711;{};H;", token.as_hex());
+        scan_osc(&self.out)
+            .into_iter()
+            .chain(scan_osc(&self.err))
+            .filter_map(|payload| {
+                let text = String::from_utf8_lossy(&payload).into_owned();
+                let rest = text.strip_prefix(&head)?;
+                Some(rest.split(';').find_map(|field| field.strip_prefix("n="))?.to_owned())
+            })
+            .collect()
+    }
+
+    /// Neither secret appears anywhere but in its place inside an OSC 7711: the token as the
+    /// first field of a hello, a nonce as the `n=` argument of that hello and as the first
+    /// field of the markers after it.
+    fn assert_secrets_confined(&self, token: &BootstrapToken) {
+        let nonces = self.announced_nonces(token);
+        let everything =
+            format!("{}{}", String::from_utf8_lossy(&self.out), String::from_utf8_lossy(&self.err));
+        let hello = format!("\u{1b}]7711;{};H;", token.as_hex());
+        assert_eq!(
+            everything.matches(token.as_hex()).count(),
+            everything.matches(&hello).count(),
+            "the bootstrap token appears outside the hello"
+        );
+        for nonce in nonces {
+            let marker = format!("\u{1b}]7711;{nonce};");
+            let announced = format!(";n={nonce}\u{1b}\\");
             assert_eq!(
-                text.matches(nonce.as_hex()).count(),
-                text.matches(&prefix).count(),
-                "the nonce appears outside OSC 7711"
+                everything.matches(&nonce).count(),
+                everything.matches(&marker).count() + everything.matches(&announced).count(),
+                "a session nonce appears outside OSC 7711"
             );
         }
     }
@@ -288,11 +336,11 @@ $BASH -c 'exit 7'\n\
 cd integration\n\
 false | true | $BASH -c 'exit 3'\n\
 echo \"statuses=${PIPESTATUS[*]}.\"\n\
-echo \"child=$($BASH -c 'echo ${CONSOLE_NONCE:-none}') login=${CONSOLE_BASH_LOGIN:-none}\"\n\
+echo \"child=$($BASH -c 'echo ${CONSOLE_BOOTSTRAP_TOKEN:-none}') login=${CONSOLE_BASH_LOGIN:-none}\"\n\
 exit\n";
 
 fn assert_bash_session(session: &Session, streams: &Streams) {
-    let markers = streams.verified(&session.nonce);
+    let markers = streams.verified(&session.token);
     assert_eq!(
         hellos(&markers),
         [("bash".to_owned(), IntegrationLevel::Full)],
@@ -307,7 +355,7 @@ fn assert_bash_session(session: &Session, streams: &Streams) {
             "cd integration",
             "false | true | $BASH -c 'exit 3'",
             "echo \"statuses=${PIPESTATUS[*]}.\"",
-            "echo \"child=$($BASH -c 'echo ${CONSOLE_NONCE:-none}') login=${CONSOLE_BASH_LOGIN:-none}\"",
+            "echo \"child=$($BASH -c 'echo ${CONSOLE_BOOTSTRAP_TOKEN:-none}') login=${CONSOLE_BASH_LOGIN:-none}\"",
             "exit",
         ]),
         "{}",
@@ -377,7 +425,7 @@ fn bash_does_not_guess_a_line_hidden_from_history() {
     let session = Session::new(ShellKind::Bash, program, &["-i"], &[]);
     let input = "echo one\n echo hidden\necho one\nexit\n";
     let streams = session.drive(&[("HISTCONTROL", "ignorespace")], input);
-    let markers = streams.verified(&session.nonce);
+    let markers = streams.verified(&session.token);
     assert_eq!(
         commands(&markers),
         [Some("echo one".to_owned()), None, Some("echo one".to_owned()), Some("exit".to_owned())],
@@ -452,10 +500,10 @@ fn zsh_interactive() {
         cd integration\n\
         false | true | sh -c 'exit 3'\n\
         echo \"statuses=${pipestatus[*]}.\"\n\
-        echo \"child=$(zsh -c 'echo ${CONSOLE_NONCE:-none}') zdotdir=${ZDOTDIR:-unset}\"\n\
+        echo \"child=$(zsh -c 'echo ${CONSOLE_BOOTSTRAP_TOKEN:-none}') zdotdir=${ZDOTDIR:-unset}\"\n\
         exit\n";
     let streams = session.drive(&[], input);
-    let markers = streams.verified(&session.nonce);
+    let markers = streams.verified(&session.token);
     assert_eq!(
         hellos(&markers),
         [("zsh".to_owned(), IntegrationLevel::Full)],
@@ -470,7 +518,7 @@ fn zsh_interactive() {
             "cd integration",
             "false | true | sh -c 'exit 3'",
             "echo \"statuses=${pipestatus[*]}.\"",
-            "echo \"child=$(zsh -c 'echo ${CONSOLE_NONCE:-none}') zdotdir=${ZDOTDIR:-unset}\"",
+            "echo \"child=$(zsh -c 'echo ${CONSOLE_BOOTSTRAP_TOKEN:-none}') zdotdir=${ZDOTDIR:-unset}\"",
             "exit",
         ]),
         "{}",
@@ -504,7 +552,7 @@ fn zsh_interactive() {
 fn fish_interactive() {
     let Some(program) = shell("fish") else { return };
     let session = Session::new(ShellKind::Fish, program, &["-i"], &[]);
-    let input = "echo \"nonce=[$CONSOLE_NONCE] inject=[$CONSOLE_FISH_INJECT] xdg=[$XDG_DATA_DIRS]\"\n\
+    let input = "echo \"nonce=[$CONSOLE_BOOTSTRAP_TOKEN] inject=[$CONSOLE_FISH_INJECT] xdg=[$XDG_DATA_DIRS]\"\n\
         functions -q __console_preexec __console_postexec __console_prompt; and echo handlers-ok\n\
         emit fish_preexec 'echo hi'\n\
         true\n\
@@ -512,7 +560,7 @@ fn fish_interactive() {
         emit fish_prompt\n\
         exit\n";
     let streams = session.drive(&[], input);
-    let markers = streams.verified(&session.nonce);
+    let markers = streams.verified(&session.token);
     assert_eq!(
         hellos(&markers),
         [("fish".to_owned(), IntegrationLevel::Full)],
@@ -532,6 +580,154 @@ fn fish_interactive() {
         "{}",
         streams.text()
     );
+}
+
+// ---------------------------------------------------------------------------------------
+// Rekey at hello (WP M1-15, ADR-008 Amendment B). bash runs on the development machine;
+// zsh and fish print a visible SKIP line there (unverified, pending CI).
+// ---------------------------------------------------------------------------------------
+
+/// Commands that list what a child process would inherit and what the shell shows of its
+/// own variables where the design hides the nonce. Any appearance of a secret outside
+/// OSC 7711 fails [`Streams::assert_secrets_confined`], which every run ends with.
+fn listing_input(kind: ShellKind) -> &'static str {
+    match kind {
+        // `set` and `declare -p` list the nonce variable in bash (accepted, ADR-008
+        // Amendment A); what a child inherits is the environment.
+        ShellKind::Bash => "env\nexport -p\n$BASH -c env\nexit\n",
+        // zsh hides the value from listings (`typeset -H`).
+        ShellKind::Zsh => "env\nexport -p\ntypeset\nzsh -c env\nexit\n",
+        // fish lists it with `set` (accepted); `set -x` is what a child inherits.
+        _ => "env\nset -x\nfish -c env\nexit\n",
+    }
+}
+
+/// Required test 4 through pipes: the hello announces a nonce that is not the token, a
+/// second session gets another one, and no variable of Console's is in the environment of a
+/// child process.
+fn two_sessions_have_two_nonces_and_a_clean_environment(name: &str, kind: ShellKind) {
+    let mut nonces = Vec::new();
+    for _ in 0..2 {
+        let Some(program) = shell(name) else { return };
+        let session = Session::new(kind, program, &["-i"], &[]);
+        let streams = session.drive(&[], listing_input(kind));
+        let (outcomes, state) = streams.replay(&session.token);
+        assert_eq!(state, AuthState::Verified, "{}", streams.text());
+        assert!(
+            matches!(outcomes.first(), Some(AuthOutcome::Verified(VerifiedMarker::Hello { .. }))),
+            "the hello is the first sequence: {}",
+            streams.text()
+        );
+        assert_eq!(hellos(&streams.verified(&session.token)).len(), 1, "{}", streams.text());
+        let announced = streams.announced_nonces(&session.token);
+        assert_eq!(announced.len(), 1, "{}", streams.text());
+        assert_ne!(announced[0], session.token.as_hex());
+        assert!(announced[0].len() == 32 && announced[0].bytes().all(|b| b.is_ascii_hexdigit()));
+        // The listings ran, and show nothing of Console's: the script took its launch
+        // variables out of the environment, the token first.
+        assert!(streams.stdout().contains("HOME="), "{}", streams.text());
+        assert!(!streams.stdout().contains("CONSOLE_"), "{}", streams.text());
+        nonces.push(announced[0].clone());
+    }
+    assert_ne!(nonces[0], nonces[1], "every session makes its own nonce");
+}
+
+#[test]
+fn bash_two_sessions_have_two_nonces_and_a_clean_environment() {
+    two_sessions_have_two_nonces_and_a_clean_environment("bash", ShellKind::Bash);
+}
+
+/// **Unverified, pending CI** (zsh is not installed on the development machine).
+#[test]
+fn zsh_two_sessions_have_two_nonces_and_a_clean_environment() {
+    two_sessions_have_two_nonces_and_a_clean_environment("zsh", ShellKind::Zsh);
+}
+
+/// **Unverified, pending CI** (fish is not installed on the development machine).
+#[test]
+fn fish_two_sessions_have_two_nonces_and_a_clean_environment() {
+    two_sessions_have_two_nonces_and_a_clean_environment("fish", ShellKind::Fish);
+}
+
+/// Required test 5 through pipes: without a cryptographic random source (the test switch)
+/// a script says no hello and sends nothing on the verified channel; the token has left the
+/// environment all the same. For bash and zsh the open channel then carries the markers.
+fn without_a_random_source_there_is_no_hello(name: &str, kind: ShellKind) {
+    let Some(program) = shell(name) else { return };
+    let session = Session::new(kind, program, &["-i"], &[]);
+    let streams = session.drive(&[(REKEY_SOURCE_ENV, "none")], listing_input(kind));
+    let (outcomes, state) = streams.replay(&session.token);
+    assert_eq!(outcomes, Vec::new(), "nothing on the verified channel: {}", streams.text());
+    assert_eq!(state, AuthState::Unused);
+    assert!(streams.oscs().iter().all(|osc| !osc.starts_with("7711;")), "{:?}", streams.oscs());
+    assert!(streams.stdout().contains("HOME="), "{}", streams.text());
+    assert!(!streams.stdout().contains("CONSOLE_"), "{}", streams.text());
+    if kind != ShellKind::Fish {
+        // fish does not run its prompt events for input from a pipe.
+        let oscs = streams.oscs();
+        for open in ["133;A;aid=", "133;C;aid=", "133;D;0;aid=", "7;file://"] {
+            assert!(oscs.iter().any(|osc| osc.starts_with(open)), "no {open}: {oscs:?}");
+        }
+    }
+}
+
+#[test]
+fn bash_without_a_random_source_there_is_no_hello() {
+    without_a_random_source_there_is_no_hello("bash", ShellKind::Bash);
+}
+
+/// **Unverified, pending CI** (zsh is not installed on the development machine).
+#[test]
+fn zsh_without_a_random_source_there_is_no_hello() {
+    without_a_random_source_there_is_no_hello("zsh", ShellKind::Zsh);
+}
+
+/// **Unverified, pending CI** (fish is not installed on the development machine).
+#[test]
+fn fish_without_a_random_source_there_is_no_hello() {
+    without_a_random_source_there_is_no_hello("fish", ShellKind::Fish);
+}
+
+/// bash older than 5.1 has no `SRANDOM` and reads `/dev/urandom` itself. Forced on whatever
+/// bash is installed, so that both sources are run wherever the tests run.
+#[test]
+fn bash_reads_dev_urandom_where_there_is_no_srandom() {
+    let Some(program) = shell("bash") else { return };
+    let session = Session::new(ShellKind::Bash, program, &["-i"], &[]);
+    let streams = session.drive(&[(REKEY_SOURCE_ENV, "urandom")], BASH_INPUT);
+    assert_bash_session(&session, &streams);
+    assert_eq!(streams.replay(&session.token).1, AuthState::Verified);
+}
+
+/// Required test 6 through pipes: a shell that only inherited a bootstrap token. The manual
+/// install (the remote snippet's script in the user's startup file) never looks at it: no
+/// hello, nothing on OSC 7711, the open channel carries the markers, and the token is still
+/// where it was (the script is not the one that may spend it).
+#[test]
+fn bash_manual_install_with_an_inherited_token_says_no_hello() {
+    let Some(program) = shell("bash") else { return };
+    let session = Session::new(ShellKind::Unknown, program.clone(), &[], &[]);
+    assert_eq!(session.plan.level, IntegrationLevel::None);
+    let snippet = remote_install_snippet(ShellKind::Bash).expect("snippet");
+    let start = snippet.find("EOF'\n").expect("here-document start") + 5;
+    let end = snippet.find("\nCONSOLE_INTEGRATION_EOF\n").expect("here-document end") + 1;
+    session.write(".config/console/console.bash", &snippet[start..end]);
+    session.write(".bashrc", ". ~/.config/console/console.bash\n");
+    let mut command = Command::new(&program);
+    command.arg("-i");
+    let inherited = session.token.as_hex().to_owned();
+    let streams = session.run(
+        command,
+        &[("CONSOLE_BOOTSTRAP_TOKEN", inherited.as_str()), ("__console_nonce", inherited.as_str())],
+        "echo con''sole-hi token=${CONSOLE_BOOTSTRAP_TOKEN:+inherited}\nexit\n",
+    );
+    assert!(streams.stdout().contains("console-hi token=inherited"), "{}", streams.text());
+    let oscs = streams.oscs();
+    assert!(oscs.iter().all(|osc| !osc.starts_with("7711;")), "{oscs:?}");
+    assert_eq!(streams.replay(&session.token), (Vec::new(), AuthState::Unused));
+    for open in ["133;A;aid=", "133;B;aid=", "133;C;aid=", "133;D;0;aid="] {
+        assert!(oscs.iter().any(|osc| osc.starts_with(open)), "no {open}: {oscs:?}");
+    }
 }
 
 /// What a function that the user's prompt code calls finds in `PIPESTATUS` and `$?`.

@@ -5,22 +5,23 @@ use console_shell::{IntegrationLevel, ShellKind, VerifiedMarker, remote_install_
 
 use crate::flow::osc_texts;
 use crate::harness::{
-    Home, Options, START_TIMEOUT, STEP_TIMEOUT, Shell, Target, briefs, find, scan_7711, serial,
+    Home, Options, START_TIMEOUT, STEP_TIMEOUT, Shell, Target, briefs, find, oscs_7711, serial,
 };
 
 /// Startup files that record each time they are read.
 fn write_startup_files(home: &Home) {
     // Each of the user's files also notes whether it, or a program it starts, can see the
-    // nonce. The launch wrapper takes it out of the environment before it sources them.
-    const SEES: &str = "echo \"self=${CONSOLE_NONCE:-clean} \
-                        child=$(\"$BASH\" -c 'echo ${CONSOLE_NONCE:-clean}')\" >> ~/nonce.txt\n";
+    // bootstrap token. The launch wrapper takes it out of the environment, and spends it on
+    // the hello, before it sources them.
+    const SEES: &str = "echo \"self=${CONSOLE_BOOTSTRAP_TOKEN:-clean} \
+                        child=$(\"$BASH\" -c 'echo ${CONSOLE_BOOTSTRAP_TOKEN:-clean}')\" >> ~/nonce.txt\n";
     home.write(".bash_profile", &format!("echo bash_profile >> ~/loads.txt\n{SEES}"));
     home.write(".bash_login", "echo bash_login >> ~/loads.txt\n");
     home.write(".profile", "echo profile >> ~/loads.txt\n");
     home.write(
         ".bashrc",
         "echo bashrc >> ~/loads.txt\n\
-         echo \"self=${CONSOLE_NONCE:-clean} child=$(\"$BASH\" -c 'echo ${CONSOLE_NONCE:-clean}')\" >> ~/nonce.txt\n\
+         echo \"self=${CONSOLE_BOOTSTRAP_TOKEN:-clean} child=$(\"$BASH\" -c 'echo ${CONSOLE_BOOTSTRAP_TOKEN:-clean}')\" >> ~/nonce.txt\n\
          PS1='TESTPROMPT\\$ '\n\
          PROMPT_COMMAND='user_status=$?; user_prompts=$(( ${user_prompts:-0} + 1 ))'\n\
          alias printf='echo ALIASED'\n",
@@ -213,14 +214,16 @@ fn nested_bash_is_silent() {
         shell.peek("the output start (X)", |m| matches!(m, VerifiedMarker::OutputStart { .. })).end;
     let prompt = shell.wait_text("$ ", inside, START_TIMEOUT);
     shell.type_line(
-        "echo nested-$((40+2)) nonce=${CONSOLE_NONCE:-none} mark=${__console_input:-none}",
+        "echo nested-$((40+2)) token=${CONSOLE_BOOTSTRAP_TOKEN:-none} \
+         nonce=${__console_nonce:-none} mark=${__console_input:-none}",
     );
-    let answered = shell.wait_text("nested-42 nonce=none mark=none", prompt, STEP_TIMEOUT);
+    let answered =
+        shell.wait_text("nested-42 token=none nonce=none mark=none", prompt, STEP_TIMEOUT);
     shell.wait_text("$ ", answered, STEP_TIMEOUT);
     shell.type_line("exit");
     let ran = shell.finish_run(typed_at);
 
-    assert_eq!(scan_7711(&ran.output, &shell.nonce), Vec::new(), "no OSC 7711 from inside");
+    assert_eq!(oscs_7711(&ran.output), Vec::new(), "no OSC 7711 from inside");
     let inner = osc_texts(&ran.output, 0, ran.output.len());
     assert!(inner.iter().all(|osc| !osc.starts_with("133;")), "{inner:?}");
     shell.finish();
@@ -282,8 +285,10 @@ fn open_channel_without_a_nonce() {
     shell.finish();
 }
 
-/// A host that has the manual install in `~/.bashrc` and is also started by Console: the
-/// nonce upgrades the session to the verified channel, with one hello and no OSC 133.
+/// A host that has the manual install in `~/.bashrc` and is also started by Console. The
+/// launch wrapper has said hello before `~/.bashrc` is read, so the manual copy finds the
+/// session nonce as a variable of this very shell and reports on the verified channel: one
+/// hello (the wrapper's), and no OSC 133. The manual copy itself never reads a token.
 #[test]
 fn manual_install_plus_injection_reports_once_on_the_verified_channel() {
     let _serial = serial();

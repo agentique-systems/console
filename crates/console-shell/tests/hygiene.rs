@@ -11,7 +11,8 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use console_shell::{
-    InjectionPlan, InjectionRequest, Nonce, ShellKind, plan_injection, remote_install_snippet,
+    BootstrapToken, InjectionPlan, InjectionRequest, ShellKind, plan_injection,
+    remote_install_snippet,
 };
 
 mod support;
@@ -19,13 +20,13 @@ mod support;
 const TIMEOUT: Duration = Duration::from_secs(100);
 
 fn plan(shell: ShellKind) -> InjectionPlan {
-    let nonce = Nonce::generate().expect("random source");
+    let token = BootstrapToken::generate().expect("random source");
     plan_injection(&InjectionRequest {
         shell,
         program: "shell",
         args: &[],
         env: &[],
-        nonce: &nonce,
+        token: &token,
         integration_dir: Path::new("/console/shell/1"),
     })
 }

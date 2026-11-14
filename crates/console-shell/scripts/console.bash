@@ -1,10 +1,13 @@
 # Console shell integration for bash 3.2 and later (spec 5.4, ADR-008).
 # Written for Console. Licence: MIT OR Apache-2.0.
 #
-# Local sessions: Console starts bash with --init-file pointing at a wrapper that loads the
-# user's own startup files and then this text, with the session nonce in CONSOLE_NONCE; markers
-# then go out on the verified channel (OSC 7711). Without a nonce (the file is sourced from
-# ~/.bashrc on a remote host) they go out on the open channel (OSC 133 with aid, OSC 7).
+# Local sessions: Console starts bash with --init-file pointing at a wrapper that says hello,
+# loads the user's own startup files and then this text. The wrapper makes the session nonce
+# and leaves it in the shell variable __console_nonce; markers then go out on the verified
+# channel (OSC 7711). Without that variable (the file is sourced from ~/.bashrc on a remote
+# host, or in a shell Console did not start) they go out on the open channel (OSC 133 with
+# aid, OSC 7). This file never reads Console's bootstrap token and never says the first hello:
+# a shell that merely inherited a token gets nothing from it (ADR-008 Amendment B).
 #
 # Hooks: PROMPT_COMMAND (first and last entry), a PS1 suffix, and PS0 (bash 4.4+) or, on older
 # versions, a DEBUG trap when the user has none. Everything it defines starts with __console_.
@@ -18,8 +21,8 @@
 case $- in
   *i*) ;;
   *)
-    # Not interactive: nothing to report, and the nonce must not reach child processes.
-    \builtin unset CONSOLE_NONCE CONSOLE_BASH_HOOK
+    # Not interactive: nothing to report.
+    \builtin unset CONSOLE_BASH_HOOK
     \builtin return 0
     ;;
 esac
@@ -251,23 +254,27 @@ __console_ps1() {
   __console_at_prompt=1
 }
 
-# Takes the nonce out of the environment and keeps it in shell variables that are not exported.
-# PS1 and PS0 may be exported (MSYS2 and Git for Windows export PS1), so they only ever name
-# these variables and never contain the nonce.
-__console_take_nonce() {
-  # The launch wrapper has already moved the nonce into __console_nonce_in.
-  builtin local n="${CONSOLE_NONCE-}"
-  [[ -n $n ]] || n=${__console_nonce_in-}
-  builtin unset CONSOLE_NONCE __console_nonce_in
-  __console_new_nonce=
-  case $n in
-    ''|*[!0-9a-f]*) ;;
-    *)
-      __console_nonce=$n
-      __console_input=$'\033]7711;'$n$';I\033\\'
-      __console_new_nonce=1
-      ;;
+# Looks at the session nonce and sets the input-start marker for the channel in use. The
+# nonce is the shell variable the launch wrapper set after its hello. It is never taken from
+# the environment: a variable of that name that is exported came from a parent process and is
+# dropped, so a nested shell cannot speak with an inherited nonce. PS1 and PS0 may be
+# exported (MSYS2 and Git for Windows export PS1), so they only ever name these variables
+# and never contain the nonce.
+__console_adopt_nonce() {
+  if [[ -n ${__console_nonce-} ]]; then
+    case $(builtin declare -p __console_nonce 2>/dev/null) in
+      'declare -'*x*' __console_nonce='*) builtin unset __console_nonce ;;
+    esac
+  fi
+  # Assigned only when it has no value: under `set -a` an assignment would export it.
+  case ${__console_nonce-} in
+    ''|*[!0-9a-f]*) __console_nonce= ;;
   esac
+  if [[ -n $__console_nonce ]]; then
+    __console_input=$'\033]7711;'$__console_nonce$';I\033\\'
+  else
+    __console_input=$'\033]133;B;aid='"$$"$'\033\\'
+  fi
   builtin export -n __console_nonce __console_input
   # The directory is reported again, in the form of the channel now in use.
   __console_pwd_mark=
@@ -308,27 +315,35 @@ __console_install() {
     # empty line. The subscript sets the flag in this shell; the substitution prints the marker.
     PS0='${__console_ps0[__console_running=1]-}$(__console_preexec 2>/dev/null)'${PS0-}
     __console_level=full
-  elif [[ -z $(builtin trap -p DEBUG) ]]; then
+  elif [[ -z $__console_debug_taken ]]; then
     builtin trap '__console_debug' DEBUG
     __console_level=full
   fi
   builtin unset CONSOLE_BASH_HOOK
 }
 
-__console_nonce=${__console_nonce-}
 __console_pwd=${__console_pwd-}
-if [[ -z ${__console_input-} ]]; then __console_input=$'\033]133;B;aid='"$$"$'\033\\'; fi
-__console_take_nonce
+__console_adopt_nonce
 if [[ -z ${__console_loaded-} ]]; then
   __console_loaded=1
+  # Whether the user has a DEBUG trap already. Asked here and not in the function that
+  # installs the hooks: a function does not see the trap (bash shows none there unless
+  # functrace is on) and would replace it. Only the hook for bash older than 4.4 needs it.
+  __console_debug_taken=
+  if [[ ${CONSOLE_BASH_HOOK-} == debug ]] ||
+    (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4) )); then
+    if [[ -n $(builtin trap -p DEBUG) ]]; then __console_debug_taken=1; fi
+  fi
   __console_install
+  \builtin unset __console_debug_taken
 fi
-# Hello: integration is active (verified channel only, once per nonce). The last argument is
-# "full", or "partial" when command lines cannot be reported.
-if [[ -n $__console_new_nonce ]]; then
+# The wrapper's hello said "full" before the hooks were installed. If command lines cannot be
+# reported after all (bash older than 4.4 whose DEBUG trap a user file has taken), the hello
+# is restated with the level that was reached, authenticated by the nonce like every marker.
+if [[ -n $__console_nonce && -n ${__console_hello-} && $__console_level != "$__console_hello" ]]; then
   __console_mark "H;bash;$$;__CONSOLE_INTEGRATION_VERSION__;$__console_level" ''
 fi
-\builtin unset __console_new_nonce
+\builtin unset __console_hello
 
 if [[ -n $__console_aliases ]]; then \builtin shopt -s expand_aliases; fi
 \builtin unset __console_aliases
