@@ -161,11 +161,6 @@ impl ClaimedButtons {
         MouseButton::Back,
         MouseButton::Forward,
     ];
-    /// The buttons every GPUI backend names in `MouseMoveEvent::pressed_button`
-    /// (`gpui_linux/src/linux/x11/event.rs:56-66` knows no others).
-    const SEEN_IN_MOVES: [MouseButton; 3] =
-        [MouseButton::Left, MouseButton::Middle, MouseButton::Right];
-
     fn bit(button: MouseButton) -> u8 {
         Self::ALL.iter().position(|b| *b == button).map_or(0, |index| 1 << index)
     }
@@ -188,11 +183,6 @@ impl ClaimedButtons {
     /// The claimed buttons, in report order.
     pub(crate) fn iter(self) -> impl Iterator<Item = MouseButton> {
         Self::ALL.into_iter().filter(move |button| self.0 & Self::bit(*button) != 0)
-    }
-
-    /// The claimed buttons that a move event without a pressed button proves released.
-    pub(crate) fn seen_in_moves(self) -> impl Iterator<Item = MouseButton> {
-        self.iter().filter(|button| Self::SEEN_IN_MOVES.contains(button))
     }
 }
 
