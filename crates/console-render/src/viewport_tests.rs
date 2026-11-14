@@ -26,6 +26,11 @@ fn anchor(block: u64, row: u32) -> ScrollAnchor {
     ScrollAnchor { block: Some(bid(block)), row }
 }
 
+/// The scroll position of a viewport: `(anchor, sub_row, follow_output)`.
+fn position(viewport: &Viewport) -> (ScrollAnchor, u64, bool) {
+    (viewport.anchor, viewport.sub_row, viewport.follow_output)
+}
+
 /// `(id, span, rows)` of every visible block.
 fn spans(visible: &VisibleRange) -> Vec<(BlockId, std::ops::Range<u64>, std::ops::Range<u64>)> {
     visible.blocks.iter().map(|b| (b.id, b.span.clone(), b.rows.clone())).collect()
@@ -205,27 +210,49 @@ fn overdraw_extends_the_window_and_is_clamped_at_both_ends() {
 }
 
 #[test]
-fn zero_height_blocks_are_included_between_visible_blocks_but_not_at_the_edges() {
+fn zero_height_blocks_are_spanned_by_the_range_but_not_listed() {
     // Heights: 0, 10, 0, 0, 10, 0, 10, 0.
     let index = index_of_lines(10, &[0, 1, 0, 0, 1, 0, 1, 0]);
     let mut viewport = Viewport::new(20);
     viewport.scroll_to_offset(&index, 0);
     let visible = viewport.visible(&index, 0);
     assert_eq!(visible.window, 0..20);
+    // Positions 1 to 4: the empty blocks 2 and 3 lie inside the range, 0 and 5 outside it.
     assert_eq!(visible.indices, 1..5);
-    assert_eq!(
-        spans(&visible),
-        vec![
-            (bid(1), 0..10, 0..1),
-            (bid(2), 0..0, 0..0),
-            (bid(3), 0..0, 0..0),
-            (bid(4), 0..10, 0..1)
-        ]
-    );
+    assert_eq!(spans(&visible), vec![(bid(1), 0..10, 0..1), (bid(4), 0..10, 0..1)]);
+    assert_eq!(visible.blocks.iter().map(|b| b.index).collect::<Vec<_>>(), vec![1, 4]);
+    // The subscription window still covers the empty blocks in between.
+    assert_eq!(subscription_window(&index, &visible, 0), Some((bid(1), bid(4))));
 
     // A document of only zero-height blocks has nothing to show.
     let empty = index_of_lines(10, &[0, 0, 0]);
     assert!(Viewport::new(20).visible(&empty, 5).is_empty());
+}
+
+/// Review follow-up 3: a long run of empty blocks inside the window is skipped, not walked.
+#[test]
+fn a_run_of_zero_height_blocks_is_skipped_in_logarithmic_time() {
+    const RUN: u64 = 200_000;
+    let mut index = HeightIndex::new(10, KEY);
+    index.push(bid(0), 1, lines(3)).unwrap();
+    for n in 1..=RUN {
+        index.push(bid(n), 1, lines(0)).unwrap();
+    }
+    index.push(bid(RUN + 1), 1, lines(3)).unwrap();
+    index.push(bid(RUN + 2), 1, lines(0)).unwrap();
+    assert_eq!(index.total_height(), 60);
+
+    let mut viewport = Viewport::new(40);
+    viewport.scroll_to_offset(&index, 10);
+    index.reset_node_visits();
+    let visible = viewport.visible(&index, 0);
+    let visits = index.node_visits();
+
+    assert_eq!(visible.window, 10..50);
+    assert_eq!(visible.indices, 0..RUN as usize + 2);
+    assert_eq!(spans(&visible), vec![(bid(0), 10..30, 1..3), (bid(RUN + 1), 0..20, 0..2)]);
+    assert!(visits <= 48, "visible walked the empty run: {visits} node visits");
+    assert_eq!(subscription_window(&index, &visible, 0), Some((bid(0), bid(RUN + 1))));
 }
 
 #[test]
@@ -269,9 +296,10 @@ proptest! {
         match (hit.first(), hit.last()) {
             (Some(&first), Some(&last)) => {
                 prop_assert_eq!(visible.indices.clone(), first..last + 1);
-                prop_assert_eq!(visible.blocks.len(), last + 1 - first);
+                // Exactly the blocks with some height that intersect the window.
+                prop_assert_eq!(visible.blocks.len(), hit.len());
                 let mut covered = 0;
-                for (block, expected) in visible.blocks.iter().zip(&all[first..=last]) {
+                for (block, expected) in visible.blocks.iter().zip(hit.iter().map(|&i| &all[i])) {
                     prop_assert_eq!(block.index, expected.index);
                     prop_assert_eq!(block.id, expected.id);
                     prop_assert_eq!(block.top, expected.top);
@@ -518,14 +546,14 @@ fn correcting_an_estimate_above_the_viewport_shifts_the_offset_not_the_content()
     let mut index = index_of_lines(10, &[5; 20]); // 20 blocks of 50 units
     let mut viewport = Viewport::new(100);
     viewport.scroll_to_offset(&index, 525);
-    let before = viewport;
-    assert_eq!((viewport.anchor, viewport.sub_row), (anchor(10, 2), 5));
+    let before = position(&viewport);
+    assert_eq!(before, (anchor(10, 2), 5, false));
     let shown = spans(&viewport.visible(&index, 0));
 
     // Block 3 is laid out and turns out 37 units taller than estimated.
     assert!(index.set_measured(bid(3), 1, KEY, 87));
     viewport.on_content_changed(&index);
-    assert_eq!(viewport, before);
+    assert_eq!(position(&viewport), before);
     assert_eq!(viewport.top(&index), 562);
     assert_eq!(spans(&viewport.visible(&index, 0)), shown);
 
@@ -533,23 +561,68 @@ fn correcting_an_estimate_above_the_viewport_shifts_the_offset_not_the_content()
     viewport.before_remove(&index, bid(0));
     assert!(index.remove(bid(0)));
     viewport.on_content_changed(&index);
-    assert_eq!(viewport, before);
+    assert_eq!(position(&viewport), before);
     assert_eq!(viewport.top(&index), 512);
     assert_eq!(spans(&viewport.visible(&index, 0)), shown);
 
     // Older history is inserted at the front.
     index.insert(0, bid(500), 1, lines(100)).unwrap();
     viewport.on_content_changed(&index);
-    assert_eq!(viewport, before);
+    assert_eq!(position(&viewport), before);
     assert_eq!(viewport.top(&index), 1_512);
     assert_eq!(spans(&viewport.visible(&index, 0)), shown);
 
     // The width changes: every measurement is dropped, the anchor still holds.
     index.set_layout_key(crate::LayoutKey { width_cols: 132, metrics: 1 });
     viewport.on_content_changed(&index);
-    assert_eq!(viewport, before);
+    assert_eq!(position(&viewport), before);
     assert_eq!(viewport.top(&index), 1_475);
     assert_eq!(spans(&viewport.visible(&index, 0)), shown);
+}
+
+/// Review finding 1: when the anchor block shrinks below the anchor row, the anchor must
+/// move to the block that is at the top edge, or later height changes between the two
+/// blocks would move the content.
+#[test]
+fn shrinking_the_anchor_block_re_anchors_at_the_top_edge() {
+    let mut line_counts = vec![5, 5, 100];
+    line_counts.extend([5; 27]);
+    let mut index = index_of_lines(10, &line_counts);
+    let mut viewport = Viewport::new(100);
+    viewport.scroll_to_offset(&index, 1_000);
+    assert_eq!(position(&viewport), (anchor(2, 90), 0, false));
+
+    // Block 2 is re-wrapped from 100 rows to 10. Offset 1,000 is now the top of block 19.
+    assert!(index.update(bid(2), 2, lines(10)));
+    viewport.on_content_changed(&index);
+    assert_eq!(viewport.top(&index), 1_000, "the viewport itself does not move");
+    assert_eq!(position(&viewport), (anchor(19, 0), 0, false));
+    let shown = spans(&viewport.visible(&index, 0));
+    assert_eq!(shown[0], (bid(19), 0..50, 0..5));
+
+    // A block between the old anchor block and the top edge changes height: the content at
+    // the top edge stays, the offset shifts.
+    assert!(index.set_measured(bid(5), 1, KEY, 87));
+    viewport.on_content_changed(&index);
+    assert_eq!(position(&viewport), (anchor(19, 0), 0, false));
+    assert_eq!(viewport.top(&index), 1_037);
+    assert_eq!(spans(&viewport.visible(&index, 0)), shown);
+
+    // The same when a measurement comes in smaller than the anchor row.
+    viewport.scroll_to_offset(&index, 1_037 + 30);
+    assert_eq!(position(&viewport), (anchor(19, 3), 0, false));
+    assert!(index.set_measured(bid(19), 1, KEY, 20));
+    viewport.on_content_changed(&index);
+    assert_eq!(position(&viewport), (anchor(20, 1), 0, false));
+    assert_eq!(viewport.top(&index), 1_067);
+
+    // A block that shrinks to nothing under the anchor hands over to the next block.
+    viewport.scroll_to_offset(&index, 1_057);
+    assert_eq!(position(&viewport), (anchor(20, 0), 0, false));
+    assert!(index.update(bid(20), 2, lines(0)));
+    viewport.on_content_changed(&index);
+    assert_eq!(position(&viewport), (anchor(21, 0), 0, false));
+    assert_eq!(viewport.top(&index), 1_057);
 }
 
 #[test]
@@ -565,35 +638,73 @@ fn removing_the_anchor_block_moves_the_anchor_to_the_next_block() {
     viewport.before_remove(&index, bid(10));
     assert!(index.remove(bid(10)));
     viewport.on_content_changed(&index);
-    assert_eq!((viewport.anchor, viewport.sub_row), (anchor(11, 0), 0));
+    assert_eq!(position(&viewport), (anchor(11, 0), 0, false));
     assert_eq!(viewport.top(&index), 500);
-    assert!(!viewport.follow_output);
 
     // Pruning a run of blocks that contains the anchor lands on the first survivor.
-    for n in 11..15 {
+    for n in (5..10).chain(11..15) {
         viewport.before_remove(&index, bid(n));
         assert!(index.remove(bid(n)));
     }
     viewport.on_content_changed(&index);
     assert_eq!(viewport.anchor, anchor(15, 0));
-    assert_eq!(viewport.top(&index), 500);
+    assert_eq!(viewport.top(&index), 250);
 }
 
+/// Review follow-up 4: forgetting `before_remove` degrades gracefully. The viewport lands
+/// on the block that took the removed block's place, not at the end of the document.
 #[test]
-fn removing_the_anchor_block_without_notice_falls_back_to_the_end_without_following() {
+fn removing_the_anchor_block_without_notice_lands_on_its_successor() {
     let mut index = index_of_lines(10, &[5; 20]);
     let mut viewport = Viewport::new(100);
     viewport.scroll_to_offset(&index, 525);
+    // In the same batch a block above is measured and the anchor block is removed.
+    assert!(index.set_measured(bid(3), 1, KEY, 87));
     assert!(index.remove(bid(10)));
 
-    // Before the repair the stale anchor resolves to the end.
-    assert_eq!(viewport.top(&index), 850);
     viewport.on_content_changed(&index);
-    assert_eq!(viewport.anchor, anchor(18, 0));
-    assert!(!viewport.follow_output);
+    assert_eq!(position(&viewport), (anchor(11, 0), 0, false));
+    assert_eq!(viewport.top(&index), 537);
+
+    // The repaired anchor does not follow new output.
     index.push(bid(100), 1, lines(50)).unwrap();
     viewport.on_content_changed(&index);
-    assert_eq!(viewport.top(&index), 850, "the repaired anchor does not follow new output");
+    assert_eq!(viewport.top(&index), 537);
+
+    // The anchor block and everything after it disappear: the viewport is pinned to the
+    // end of what is left, and stays there when output resumes.
+    for n in (11..20).chain([100]) {
+        assert!(index.remove(bid(n)));
+    }
+    viewport.on_content_changed(&index);
+    assert_eq!(index.total_height(), 537);
+    assert_eq!(viewport.top(&index), 437);
+    assert_eq!(position(&viewport), (anchor(8, 0), 0, false));
+    index.push(bid(101), 1, lines(50)).unwrap();
+    viewport.on_content_changed(&index);
+    assert_eq!(viewport.top(&index), 437);
+}
+
+#[test]
+fn a_document_emptied_under_a_scrolled_viewport_refills_from_the_top() {
+    let mut index = index_of_lines(10, &[5; 20]);
+    let mut viewport = Viewport::new(100);
+    viewport.scroll_to_offset(&index, 525);
+    for n in 0..20 {
+        assert!(index.remove(bid(n)));
+    }
+    viewport.on_content_changed(&index);
+    assert!(!viewport.follow_output);
+    assert_eq!(viewport.top(&index), 0);
+    assert!(viewport.visible(&index, 0).is_empty());
+
+    // New content arrives: the viewport was at offset 0 and stays there.
+    for n in 0..30 {
+        index.push(bid(200 + n), 1, lines(5)).unwrap();
+    }
+    viewport.on_content_changed(&index);
+    assert_eq!(position(&viewport), (anchor(200, 0), 0, false));
+    assert_eq!(viewport.top(&index), 0);
 }
 
 #[test]
@@ -607,27 +718,77 @@ fn removing_the_last_block_under_the_anchor_goes_to_the_end() {
     assert!(index.remove(bid(2)));
     viewport.on_content_changed(&index);
     assert_eq!(viewport.top(&index), 0);
-    assert!(!viewport.follow_output);
+    assert_eq!(position(&viewport), (anchor(0, 0), 0, false));
 }
 
+/// Lead decision 2: a viewport that is not following never moves on new content, also
+/// after the document became too short for its anchor.
 #[test]
-fn an_anchor_past_the_end_is_clamped_and_recovers_when_content_returns() {
+fn a_viewport_clamped_by_a_shrinking_document_stays_put_when_content_returns() {
     let mut index = index_of_lines(10, &[5; 20]);
     let mut viewport = Viewport::new(100);
     viewport.scroll_to_offset(&index, 700);
     assert_eq!(viewport.anchor, anchor(14, 0));
 
-    // The tail of the document shrinks: the viewport is clamped to the new end.
+    // The tail of the document shrinks: the viewport is clamped to the new end, and the
+    // anchor moves to the content that is at the top edge now.
     for n in 15..20 {
         assert!(index.update(bid(n), 2, lines(0)));
     }
     viewport.on_content_changed(&index);
-    assert_eq!(viewport.anchor, anchor(14, 0));
     assert_eq!(viewport.top(&index), 650);
-    // The content grows back: the viewport is where the user left it.
+    assert_eq!(position(&viewport), (anchor(13, 0), 0, false));
+    let shown = spans(&viewport.visible(&index, 0));
+
+    // The content grows back: nothing moves.
     assert!(index.update(bid(19), 3, lines(30)));
     viewport.on_content_changed(&index);
-    assert_eq!(viewport.top(&index), 700);
+    assert_eq!(viewport.top(&index), 650);
+    assert_eq!(position(&viewport), (anchor(13, 0), 0, false));
+    assert_eq!(spans(&viewport.visible(&index, 0)), shown);
+
+    // The document becomes shorter than the viewport: everything is shown from the top...
+    for n in 2..20 {
+        assert!(index.update(bid(n), 4, lines(0)));
+    }
+    viewport.on_content_changed(&index);
+    assert_eq!(viewport.top(&index), 0);
+    assert_eq!(position(&viewport), (anchor(0, 0), 0, false));
+    // ...and when output resumes, the top edge stays at the top of the document.
+    index.push(bid(300), 1, lines(500)).unwrap();
+    viewport.on_content_changed(&index);
+    assert_eq!(viewport.top(&index), 0);
+    assert!(!viewport.follow_output);
+}
+
+#[test]
+fn a_restored_anchor_waits_for_the_document_to_load() {
+    // The viewport is restored before the block list has arrived.
+    let mut index = HeightIndex::new(10, KEY);
+    let mut viewport = Viewport::restore(anchor(7, 2), false, 100);
+    viewport.on_content_changed(&index);
+    assert_eq!(position(&viewport), (anchor(7, 2), 0, false), "nothing to resolve against yet");
+
+    for n in 0..20 {
+        index.push(bid(n), 1, lines(5)).unwrap();
+    }
+    viewport.on_content_changed(&index);
+    assert_eq!(position(&viewport), (anchor(7, 2), 0, false));
+    assert_eq!(viewport.top(&index), 370);
+
+    // A restored anchor whose block no longer exists shows the end, without following.
+    let mut gone = Viewport::restore(anchor(999, 2), false, 100);
+    gone.on_content_changed(&index);
+    assert_eq!(position(&gone), (anchor(18, 0), 0, false));
+    index.push(bid(50), 1, lines(5)).unwrap();
+    gone.on_content_changed(&index);
+    assert_eq!(gone.top(&index), 900);
+
+    // A restored anchor that points past the end of its block is normalized.
+    let mut stale = Viewport::restore(anchor(7, 9), false, 100);
+    stale.on_content_changed(&index);
+    assert_eq!(position(&stale), (anchor(8, 4), 0, false));
+    assert_eq!(stale.top(&index), 440);
 }
 
 #[test]
@@ -671,7 +832,7 @@ proptest! {
         line_counts in prop::collection::vec(1u64..12, 2..70),
         fanout in prop_oneof![Just(4usize), Just(32usize)],
         height in 1u64..120,
-        position in 0.0f64..1.0,
+        fraction in 0.0f64..1.0,
         changes in prop::collection::vec(change(), 1..40),
     ) {
         const ROW: u64 = 4;
@@ -679,11 +840,11 @@ proptest! {
         let mut viewport = Viewport::new(height);
         let max_top = viewport.max_top(&index);
         prop_assume!(max_top > 0);
-        let target = ((max_top as f64 * position) as u64).min(max_top - 1);
+        let target = ((max_top as f64 * fraction) as u64).min(max_top - 1);
         viewport.scroll_to_offset(&index, target);
         prop_assert!(!viewport.follow_output);
 
-        let anchored = viewport;
+        let anchored = position(&viewport);
         let anchor_block = viewport.anchor.block.expect("a scrolled-up viewport has a block anchor");
         let in_block = target - index.offset_of(anchor_block).unwrap();
         let shown = spans(&viewport.visible(&index, 0));
@@ -727,7 +888,7 @@ proptest! {
             viewport.on_content_changed(&index);
 
             // The anchor is unchanged...
-            prop_assert_eq!(viewport, anchored);
+            prop_assert_eq!(position(&viewport), anchored);
             // ...the absolute offset shifts by exactly the change in height above...
             let block_top = index.offset_of(anchor_block).unwrap();
             let top_after = viewport.top(&index);
@@ -740,6 +901,169 @@ proptest! {
             let visible = viewport.visible(&index, 0);
             prop_assert_eq!(visible.top_offset, top_after);
             prop_assert_eq!(spans(&visible), shown.clone());
+            if let Err(violation) = index.validate() {
+                return Err(TestCaseError::fail(violation.to_string()));
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum AnyChange {
+    Measure {
+        pick: prop::sample::Index,
+        height: u64,
+    },
+    Update {
+        pick: prop::sample::Index,
+        lines: u64,
+    },
+    Remove {
+        pick: prop::sample::Index,
+        notify: bool,
+    },
+    Insert {
+        pick: prop::sample::Index,
+        lines: u64,
+    },
+    /// Shrinks the anchor block itself to `lines` rows (review finding 1).
+    ShrinkAnchor {
+        lines: u64,
+    },
+    /// Removes the anchor block itself.
+    RemoveAnchor {
+        notify: bool,
+    },
+    SetLayout {
+        width: u32,
+    },
+}
+
+fn any_change() -> impl Strategy<Value = AnyChange> {
+    let pick = any::<prop::sample::Index>;
+    prop_oneof![
+        3 => (pick(), 0u64..120).prop_map(|(pick, height)| AnyChange::Measure { pick, height }),
+        3 => (pick(), 0u64..20).prop_map(|(pick, lines)| AnyChange::Update { pick, lines }),
+        2 => (pick(), any::<bool>()).prop_map(|(pick, notify)| AnyChange::Remove { pick, notify }),
+        2 => (pick(), 0u64..20).prop_map(|(pick, lines)| AnyChange::Insert { pick, lines }),
+        3 => (0u64..4).prop_map(|lines| AnyChange::ShrinkAnchor { lines }),
+        1 => any::<bool>().prop_map(|notify| AnyChange::RemoveAnchor { notify }),
+        1 => (80u32..83).prop_map(|width| AnyChange::SetLayout { width }),
+    ]
+}
+
+proptest! {
+    /// Review finding 1 and lead decision 2 as a property. Blocks anywhere in the document
+    /// change, including the anchor block shrinking below the anchor row, the anchor block
+    /// disappearing (with or without `before_remove`), and the document becoming shorter
+    /// than the viewport. After every `on_content_changed` on a viewport that is not
+    /// following:
+    ///
+    /// 1. the anchor is normalized: it names the block at the top edge and nothing clamps;
+    /// 2. follow mode stays off;
+    /// 3. a height change above the anchor block then shifts the offset and nothing else;
+    /// 4. new output at the end then moves nothing at all.
+    #[test]
+    fn anchor_stays_normalized_whatever_changes(
+        line_counts in prop::collection::vec(1u64..12, 2..50),
+        fanout in prop_oneof![Just(4usize), Just(32usize)],
+        height in 1u64..150,
+        position_in_document in 0.0f64..1.0,
+        changes in prop::collection::vec(any_change(), 1..40),
+    ) {
+        const ROW: u64 = 4;
+        let mut index = index_with_fanout(ROW, &line_counts, fanout);
+        let mut viewport = Viewport::new(height);
+        let max_top = viewport.max_top(&index);
+        prop_assume!(max_top > 0);
+        viewport.scroll_to_offset(&index, (max_top as f64 * position_in_document) as u64 % max_top);
+        prop_assert!(!viewport.follow_output);
+
+        let mut next_id = 70_000u64;
+        let mut key = KEY;
+        for change in &changes {
+            let len = index.len();
+            let anchor_block = viewport.anchor.block.and_then(|id| index.info(id));
+            match change {
+                AnyChange::Measure { pick, height } if len > 0 => {
+                    let block = index.get(pick.index(len)).unwrap();
+                    prop_assert!(index.set_measured(block.id, block.revision, key, *height));
+                }
+                AnyChange::Update { pick, lines: count } if len > 0 => {
+                    let block = index.get(pick.index(len)).unwrap();
+                    prop_assert!(index.update(block.id, block.revision + 1, lines(*count)));
+                }
+                AnyChange::Remove { pick, notify } if len > 0 => {
+                    let block = index.get(pick.index(len)).unwrap();
+                    if *notify {
+                        viewport.before_remove(&index, block.id);
+                    }
+                    prop_assert!(index.remove(block.id));
+                }
+                AnyChange::Insert { pick, lines: count } => {
+                    next_id += 1;
+                    index.insert(pick.index(len + 1), bid(next_id), 1, lines(*count)).unwrap();
+                }
+                AnyChange::ShrinkAnchor { lines: count } => {
+                    if let Some(block) = anchor_block {
+                        prop_assert!(index.update(block.id, block.revision + 1, lines(*count)));
+                    }
+                }
+                AnyChange::RemoveAnchor { notify } => {
+                    if let Some(block) = anchor_block {
+                        if *notify {
+                            viewport.before_remove(&index, block.id);
+                        }
+                        prop_assert!(index.remove(block.id));
+                    }
+                }
+                AnyChange::SetLayout { width } => {
+                    key = crate::LayoutKey { width_cols: *width, ..KEY };
+                    index.set_layout_key(key);
+                }
+                AnyChange::Measure { .. } | AnyChange::Update { .. } | AnyChange::Remove { .. } => {}
+            }
+            viewport.on_content_changed(&index);
+
+            // 2. Content changes never turn follow mode on.
+            prop_assert!(!viewport.follow_output);
+            // 1. The anchor is normalized.
+            let top = viewport.top(&index);
+            let Some(anchor_id) = viewport.anchor.block else {
+                // Only when there is nothing to anchor to: no content at the top edge.
+                prop_assert_eq!(index.block_at(viewport.max_top(&index)), None);
+                prop_assert_eq!(top, viewport.max_top(&index));
+                continue;
+            };
+            let block = index.info(anchor_id).expect("the anchor names a block in the index");
+            let offset = u64::from(viewport.anchor.row) * ROW + viewport.sub_row;
+            prop_assert!(offset < block.height, "anchor row {} is outside its block", offset);
+            prop_assert_eq!(top, block.top + offset, "the position is being clamped");
+            let hit = index.block_at(top).expect("content at the top edge");
+            prop_assert_eq!((hit.id, hit.offset_in_block), (anchor_id, offset));
+            let pinned = position(&viewport);
+            let shown = spans(&viewport.visible(&index, 0));
+            prop_assert_eq!(shown[0].0, anchor_id);
+
+            // 3. A block above the anchor block changes height: only the offset moves.
+            //    (A document shorter than the viewport is shown from its top, so there the
+            //    content has to move when something above it grows.)
+            if block.index > 0 && index.total_height() >= viewport.height {
+                let above = index.get(block.index / 2).unwrap();
+                prop_assert!(index.set_measured(above.id, above.revision, key, above.height + 7));
+                viewport.on_content_changed(&index);
+                prop_assert_eq!(position(&viewport), pinned);
+                prop_assert_eq!(viewport.top(&index), top + 7);
+                prop_assert_eq!(spans(&viewport.visible(&index, 0)), shown.clone());
+            }
+
+            // 4. New output arrives at the end: nothing moves.
+            let top = viewport.top(&index);
+            next_id += 1;
+            index.push(bid(next_id), 1, lines(3)).unwrap();
+            viewport.on_content_changed(&index);
+            prop_assert_eq!(position(&viewport), pinned);
+            prop_assert_eq!(viewport.top(&index), top);
             if let Err(violation) = index.validate() {
                 return Err(TestCaseError::fail(violation.to_string()));
             }

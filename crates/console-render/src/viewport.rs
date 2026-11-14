@@ -29,7 +29,7 @@ use crate::height_index::HeightIndex;
 ///   Rows count from the block's top edge in units of the index's row height.
 ///
 /// The position is always clamped so the viewport does not extend past the end of the
-/// document. An anchor whose block is no longer in the index resolves to the end.
+/// document. An anchor whose block is not in the index resolves to the end.
 ///
 /// # Follow output (spec §7.2)
 ///
@@ -38,11 +38,21 @@ use crate::height_index::HeightIndex;
 /// [`scroll_to_end`](Self::scroll_to_end) (the End key) turns it on again. While it is off,
 /// new content never moves the viewport.
 ///
+/// # Normalized anchors
+///
+/// With follow mode off, every scroll and every
+/// [`on_content_changed`](Self::on_content_changed) leaves the anchor **normalized**: it
+/// names the block that really is at the top edge (the row offset lies inside the block) and
+/// the position is not being clamped. Only a normalized anchor keeps the content at the top
+/// edge still, so call `on_content_changed` after every batch of changes to the index.
+///
 /// # Persistence
 ///
 /// `anchor` and `follow_output` are the values stored on the pane
 /// (`console_domain::layout::Pane`). `sub_row` is the sub-row remainder that smooth
-/// scrolling needs; it is not persisted and restores as 0.
+/// scrolling needs; it is not persisted and restores as 0. Create or restore a viewport
+/// once the document's block list is loaded: an anchor block that is unknown when
+/// `on_content_changed` first runs on a non-empty index is treated as gone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Viewport {
     /// Block and row at the top edge of the viewport; `block == None` means the end.
@@ -53,6 +63,10 @@ pub struct Viewport {
     pub height: u64,
     /// Whether the pane follows new output (spec §7.2).
     pub follow_output: bool,
+    /// Document position of the anchor block when the anchor was last normalized. Used only
+    /// to find the nearest surviving block when the anchor block disappears from the index.
+    /// `None` until the anchor has been resolved against an index, and while following.
+    anchor_index: Option<usize>,
 }
 
 /// One block intersecting the viewport ([`Viewport::visible`]).
@@ -89,10 +103,12 @@ pub struct VisibleRange {
     /// The window that was queried: the viewport extended by the overdraw on both sides and
     /// clamped to the document, as absolute offsets.
     pub window: Range<u64>,
-    /// Document positions of the blocks in `blocks` (half-open). Empty when nothing is
-    /// visible.
+    /// Document positions from the first to the last visible block (half-open). Empty when
+    /// nothing is visible. Blocks of height zero inside this range are part of it but are
+    /// not listed in `blocks`.
     pub indices: Range<usize>,
-    /// The visible blocks in document order, one per position in `indices`.
+    /// The visible blocks in document order. Every one has a height above zero and a
+    /// non-empty `span`; the spans tile `window` exactly.
     pub blocks: Vec<VisibleBlock>,
 }
 
@@ -124,13 +140,16 @@ impl Viewport {
     /// the state of a new pane (`console_domain::layout::Pane::new`).
     #[must_use]
     pub fn new(height: u64) -> Self {
-        Self { anchor: END, sub_row: 0, height, follow_output: true }
+        Self { anchor: END, sub_row: 0, height, follow_output: true, anchor_index: None }
     }
 
     /// A viewport restored from a pane's persisted scroll anchor and follow mode.
+    ///
+    /// The anchor is taken as it is. The first
+    /// [`on_content_changed`](Self::on_content_changed) on a non-empty index normalizes it.
     #[must_use]
     pub fn restore(anchor: ScrollAnchor, follow_output: bool, height: u64) -> Self {
-        Self { anchor, sub_row: 0, height, follow_output }
+        Self { anchor, sub_row: 0, height, follow_output, anchor_index: None }
     }
 
     /// The largest offset the top edge can have: the document height minus the viewport
@@ -145,10 +164,11 @@ impl Viewport {
     #[must_use]
     pub fn top(&self, index: &HeightIndex) -> u64 {
         let max_top = self.max_top(index);
-        let anchored = self.anchor.block.and_then(|block| index.offset_of(block)).map(|top| {
-            let rows = u64::from(self.anchor.row).saturating_mul(index.row_height());
-            top.saturating_add(rows).saturating_add(self.sub_row)
-        });
+        let anchored = self
+            .anchor
+            .block
+            .and_then(|block| index.offset_of(block))
+            .map(|block_top| block_top.saturating_add(self.anchor_offset(index)));
         anchored.map_or(max_top, |top| top.min(max_top))
     }
 
@@ -161,10 +181,11 @@ impl Viewport {
     /// The blocks, and inside tall blocks the rows, that intersect the viewport extended by
     /// `overdraw` layout units above and below (spec §5.6 "Virtualization").
     ///
-    /// Costs O(log n) plus the number of blocks returned; it never walks the history
-    /// (spec §14.3 Spike B). The range is contiguous: it runs from the block containing the
-    /// window's first unit to the block containing its last unit. Blocks of height zero
-    /// between those two are included with an empty span; at the edges they are not.
+    /// Costs O(log n) per block returned at worst, and O(log n) plus the number of blocks
+    /// returned when no block has height zero; it never walks the history (spec §14.3
+    /// Spike B). The result runs from the block containing the window's first unit to the
+    /// block containing its last unit. Blocks of height zero have nothing to show and are
+    /// not returned; a run of them is skipped in O(log n) however long it is.
     #[must_use]
     pub fn visible(&self, index: &HeightIndex, overdraw: u64) -> VisibleRange {
         let top = self.top(index);
@@ -182,12 +203,23 @@ impl Viewport {
         let (Some(first), Some(last)) = (index.block_at(start), index.block_at(end - 1)) else {
             return visible;
         };
-        let count = last.index.saturating_sub(first.index) + 1;
         let row_height = index.row_height();
-        visible.blocks.reserve_exact(count);
-        for block in index.iter_from(first.index).take(count) {
+        let mut blocks = index.iter_from(first.index);
+        while let Some(block) = blocks.next() {
+            if block.index > last.index {
+                break;
+            }
+            if block.height == 0 {
+                // Skip the whole run of empty blocks: the next block with any height is the
+                // one that contains this offset.
+                match index.block_at(block.top) {
+                    Some(hit) if hit.index <= last.index => blocks = index.iter_from(hit.index),
+                    _ => break,
+                }
+                continue;
+            }
             let bottom = block.top.saturating_add(block.height);
-            let span = start.max(block.top) - block.top..end.min(bottom).max(block.top) - block.top;
+            let span = start.max(block.top) - block.top..end.min(bottom) - block.top;
             let rows = span.start / row_height..span.end.div_ceil(row_height);
             visible.blocks.push(VisibleBlock {
                 index: block.index,
@@ -200,7 +232,7 @@ impl Viewport {
                 rows,
             });
         }
-        visible.indices = first.index..first.index + visible.blocks.len();
+        visible.indices = first.index..last.index + 1;
         visible
     }
 
@@ -233,31 +265,61 @@ impl Viewport {
 
     /// Jumps to the end of the document and turns follow mode on (the End key, spec §7.2).
     pub fn scroll_to_end(&mut self, _index: &HeightIndex) {
-        self.anchor = END;
-        self.sub_row = 0;
+        self.follow_end();
         self.follow_output = true;
     }
 
     /// Call once after a batch of changes to the index (spec §7.2 "Output updates are
-    /// batched per frame"). O(1), or O(log n) when the anchor has to be repaired.
+    /// batched per frame"). O(log n).
     ///
-    /// - Follow mode on: the viewport stays at the end.
-    /// - Follow mode off: the anchor is kept, so the content at the top edge stays put while
-    ///   heights above it change and new output arrives below.
+    /// **Follow mode on:** the viewport stays at the end.
     ///
-    /// With follow mode off, an anchor that names no block in the index (the end-of-document
-    /// anchor, or a block removed without [`before_remove`](Self::before_remove)) is
-    /// replaced by the concrete position the end resolves to now, so that later output does
-    /// not drag the viewport along.
+    /// **Follow mode off:** the content at the top edge stays where it is, whatever arrives
+    /// below it and however heights above it change. A valid anchor is left alone. An anchor
+    /// that no longer describes the top edge is replaced by one that does, without moving
+    /// the viewport:
+    ///
+    /// - The anchor row lies past the end of its block (the block shrank, for example a
+    ///   re-wrap at a wider width, or a measurement smaller than the estimate): the anchor
+    ///   moves to the block that is at the top edge now.
+    /// - The document became too short for the anchor (the position is being clamped): the
+    ///   anchor moves to the clamped position, so the viewport stays there when the
+    ///   document grows again.
+    /// - The anchor block is gone (removed without [`before_remove`](Self::before_remove)):
+    ///   the anchor moves to the top of the block that took its document position, the
+    ///   nearest surviving neighbour, or to the end when nothing follows. This is exact when
+    ///   the batch removed no other block above it and inserted none; `before_remove` is
+    ///   exact always.
+    /// - The anchor was never resolved (a restored viewport whose block is unknown, or the
+    ///   end-of-document anchor): it is pinned to the position the end resolves to now. On
+    ///   an empty index it is left untouched until content arrives.
+    ///
+    /// One case cannot keep the content still: a document shorter than the viewport is
+    /// always shown from its top, so content inserted or growing above the anchor pushes
+    /// everything down until the document fills the viewport.
     pub fn on_content_changed(&mut self, index: &HeightIndex) {
         if self.follow_output {
-            self.anchor = END;
-            self.sub_row = 0;
+            self.follow_end();
             return;
         }
-        let anchored = self.anchor.block.is_some_and(|block| index.contains(block));
-        if !anchored {
-            self.anchor_at(index, self.max_top(index));
+        let max_top = self.max_top(index);
+        if let Some(block) = self.anchor.block.and_then(|block| index.info(block)) {
+            let offset = self.anchor_offset(index);
+            let top = block.top.saturating_add(offset);
+            if offset >= block.height || top > max_top {
+                self.pin(index, top.min(max_top));
+            } else {
+                self.anchor_index = Some(block.index);
+            }
+            return;
+        }
+        match self.anchor_index {
+            Some(position) => match index.get(position) {
+                Some(next) => self.pin(index, next.top.min(max_top)),
+                None => self.pin(index, max_top),
+            },
+            None if index.is_empty() => {}
+            None => self.pin(index, max_top),
         }
     }
 
@@ -265,32 +327,50 @@ impl Viewport {
     /// block, the anchor moves to the top of the block after it (or to the end of the
     /// document when it is the last block), so the viewport stays next to the removed
     /// content rather than jumping. O(log n) when the anchor block is `id`, O(1) otherwise.
+    ///
+    /// Optional but exact: without it, [`on_content_changed`](Self::on_content_changed)
+    /// recovers from the anchor block's last known document position, which is off by the
+    /// number of other blocks removed or inserted above it in the same batch.
     pub fn before_remove(&mut self, index: &HeightIndex, id: BlockId) {
         if self.anchor.block != Some(id) {
             return;
         }
-        let next = index.index_of(id).and_then(|position| index.get(position + 1));
+        let position = index.index_of(id);
+        let next = position.and_then(|position| index.get(position + 1));
         self.anchor = next.map_or(END, |block| ScrollAnchor { block: Some(block.id), row: 0 });
         self.sub_row = 0;
+        // After the removal the next block sits at the removed block's position.
+        self.anchor_index = position;
+    }
+
+    /// Distance from the anchor block's top edge to the viewport's top edge.
+    fn anchor_offset(&self, index: &HeightIndex) -> u64 {
+        u64::from(self.anchor.row).saturating_mul(index.row_height()).saturating_add(self.sub_row)
+    }
+
+    /// Anchors to the end of the document.
+    fn follow_end(&mut self) {
+        self.anchor = END;
+        self.sub_row = 0;
+        self.anchor_index = None;
     }
 
     /// Applies the follow-mode rules for a move to `target` and re-anchors there.
     fn move_to(&mut self, index: &HeightIndex, target: u64, upward: bool) {
-        let max_top = self.max_top(index);
-        if target >= max_top {
-            self.anchor = END;
-            self.sub_row = 0;
+        if target >= self.max_top(index) {
+            self.follow_end();
             self.follow_output = true;
             return;
         }
         if upward {
             self.follow_output = false;
         }
-        self.anchor_at(index, target);
+        self.pin(index, target);
     }
 
-    /// Anchors the top edge at absolute offset `top`.
-    fn anchor_at(&mut self, index: &HeightIndex, top: u64) {
+    /// Anchors the top edge at absolute offset `top`: the anchor names the block that
+    /// contains `top`, which makes it normalized.
+    fn pin(&mut self, index: &HeightIndex, top: u64) {
         match index.block_at(top) {
             Some(hit) => {
                 let row_height = index.row_height();
@@ -299,10 +379,15 @@ impl Viewport {
                 // Whatever does not fit in `row` (the sub-row remainder, and the excess of a
                 // block taller than `u32::MAX` rows) stays in `sub_row`, so no offset is lost.
                 self.sub_row = hit.offset_in_block - u64::from(row) * row_height;
+                self.anchor_index = Some(hit.index);
             }
             None => {
+                // Nothing at `top`: the document has no content there (it is empty, or
+                // `top` is its very end). Remember the position so that the first block to
+                // appear there becomes the anchor and the viewport stays at this offset.
                 self.anchor = END;
                 self.sub_row = 0;
+                self.anchor_index = Some(index.len());
             }
         }
     }

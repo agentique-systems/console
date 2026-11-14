@@ -461,6 +461,117 @@ fn a_zero_row_height_is_raised_to_one() {
     assert_eq!(index.row_height(), 1);
 }
 
+// ---- drain and refill (review follow-up 5) -------------------------------------------
+
+/// An index drained to empty, in any order, is as good as new: the tree collapses to one
+/// empty leaf, every query answers "nothing", and refilling it (reusing some of the removed
+/// IDs) gives the same answers as a fresh `Vec` model, in the same memory.
+#[test]
+fn drain_to_empty_then_insert_again() {
+    const BLOCKS: u64 = 300;
+    let shape = |n: u64| BlockEstimate { line_count: n % 5, wrapped_rows_hint: None, chrome: 1 };
+
+    for fanout in [4usize, 5, 32] {
+        for order in ["front", "back", "middle", "alternate"] {
+            let context = format!("fanout {fanout}, draining from the {order}");
+            let mut index = HeightIndex::with_fanout(2, KEY, fanout);
+            let mut filled_bytes = 0;
+
+            for round in 0..3u64 {
+                // Fill: a third appended, a third prepended, a third inserted in the middle.
+                // Round 0 uses IDs 0..300; later rounds reuse half of them.
+                let first_id = round * BLOCKS / 2;
+                let mut model: Vec<(BlockId, u64)> = Vec::new();
+                for n in 0..BLOCKS {
+                    let id = bid(first_id + n);
+                    let at = match n % 3 {
+                        0 => model.len(),
+                        1 => 0,
+                        _ => model.len() / 2,
+                    };
+                    index.insert(at, id, round + 1, shape(n)).unwrap();
+                    model.insert(at, (id, shape(n).height(2)));
+                    assert!(index.set_measured(id, round + 1, KEY, shape(n).height(2) + n % 2));
+                    model[at].1 += n % 2;
+                }
+                index.validate().unwrap_or_else(|violation| panic!("{context}: {violation}"));
+                assert_eq!(index.len(), model.len(), "{context}");
+                let mut top = 0;
+                for (position, &(id, height)) in model.iter().enumerate() {
+                    assert_eq!(
+                        index.info(id).map(|i| (i.index, i.top, i.height)),
+                        Some((position, top, height)),
+                        "{context}"
+                    );
+                    if height > 0 {
+                        assert_eq!(index.block_at(top).map(|hit| hit.id), Some(id), "{context}");
+                    }
+                    top += height;
+                }
+                assert_eq!(index.total_height(), top, "{context}");
+                assert!(index.depth() >= if fanout == 32 { 2 } else { 4 }, "{context}");
+
+                // The arena reuses freed nodes: refilling does not need more memory.
+                if round == 0 {
+                    filled_bytes = index.memory_bytes();
+                } else {
+                    let bytes = index.memory_bytes();
+                    assert!(
+                        bytes <= filled_bytes + filled_bytes / 4,
+                        "{context}: {bytes} bytes after refill, {filled_bytes} after the first fill"
+                    );
+                }
+
+                // Drain to empty, checking the invariants after every removal.
+                let mut step = 0usize;
+                while !model.is_empty() {
+                    let pick = match order {
+                        "front" => 0,
+                        "back" => model.len() - 1,
+                        "middle" => model.len() / 2,
+                        _ if step.is_multiple_of(2) => 0,
+                        _ => model.len() - 1,
+                    };
+                    let (id, _) = model.remove(pick);
+                    assert!(index.remove(id), "{context}");
+                    index.validate().unwrap_or_else(|violation| panic!("{context}: {violation}"));
+                    step += 1;
+                    if step.is_multiple_of(50) {
+                        let total: u64 = model.iter().map(|&(_, height)| height).sum();
+                        assert_eq!(index.total_height(), total, "{context}");
+                        assert_eq!(
+                            index.iter_from(0).map(|b| b.id).collect::<Vec<_>>(),
+                            model.iter().map(|&(id, _)| id).collect::<Vec<_>>(),
+                            "{context}"
+                        );
+                    }
+                }
+
+                // Empty: one leaf, and every query answers "nothing".
+                assert!(index.is_empty(), "{context}");
+                assert_eq!(index.len(), 0, "{context}");
+                assert_eq!(index.total_height(), 0, "{context}");
+                assert_eq!(index.depth(), 1, "{context}");
+                assert_eq!(index.block_at(0), None, "{context}");
+                assert_eq!(index.get(0), None, "{context}");
+                assert_eq!(index.iter_from(0).next(), None, "{context}");
+                assert_eq!(index.offset_of(bid(first_id)), None, "{context}");
+                assert!(!index.contains(bid(first_id)), "{context}");
+                assert!(!index.remove(bid(first_id)), "{context}");
+                assert!(!index.update(bid(first_id), 9, lines(1)), "{context}");
+                assert!(!index.set_measured(bid(first_id), 1, KEY, 5), "{context}");
+            }
+
+            // And a single block after the last drain.
+            index.push(bid(9_999), 1, lines(4)).unwrap();
+            assert_eq!(index.offset_of(bid(9_999)), Some(0), "{context}");
+            assert_eq!(index.total_height(), 8, "{context}");
+            assert_eq!(index.block_at(7).map(|hit| hit.id), Some(bid(9_999)), "{context}");
+            index.validate().unwrap_or_else(|violation| panic!("{context}: {violation}"));
+        }
+    }
+}
+
 // ---- lazy layout invalidation (brief item 3) -----------------------------------------
 
 #[test]

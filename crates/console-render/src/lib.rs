@@ -25,6 +25,44 @@
 //! Heights and offsets are integer **layout units** (`u64`) chosen by the caller, for example
 //! device pixels or 1/64 pixel. They are never `f32`: 1,000,000 rows of 20 px already exceed
 //! the range in which `f32` represents every integer. All arithmetic saturates at `u64::MAX`.
+//!
+//! # One frame, in code
+//!
+//! ```
+//! use console_domain::BlockId;
+//! use console_render::{BlockEstimate, HeightIndex, LayoutKey, Viewport, subscription_window};
+//!
+//! let key = LayoutKey { width_cols: 120, metrics: 1 };
+//! let mut index = HeightIndex::new(20, key); // 20 layout units per row
+//! let mut viewport = Viewport::new(600); // a new pane: at the end, following output
+//!
+//! // Metadata deltas from the daemon (`BlockInfo.line_count`, `BlockInfo.row_count`).
+//! let block = BlockId::new();
+//! let estimate = BlockEstimate { line_count: 40, wrapped_rows_hint: Some(44), chrome: 30 };
+//! index.push(block, 1, estimate).unwrap();
+//!
+//! // Once per batch: keep following, or keep the content at the top edge where it is.
+//! viewport.on_content_changed(&index);
+//!
+//! // What to lay out (half a viewport of overdraw) and what to subscribe to.
+//! let visible = viewport.visible(&index, 300);
+//! let window = subscription_window(&index, &visible, 32);
+//! assert_eq!(window, Some((block, block)));
+//!
+//! // Laid-out heights flow back; a stale revision or layout key is ignored.
+//! for shown in &visible.blocks {
+//!     if !shown.measured {
+//!         index.set_measured(shown.id, shown.revision, key, shown.height + 4);
+//!     }
+//! }
+//! assert_eq!(index.height_of(block), Some((44 * 20 + 30 + 4, true)));
+//!
+//! // Before removing a block, tell every viewport of the document, so that a viewport
+//! // anchored to it moves to the next block exactly.
+//! viewport.before_remove(&index, block);
+//! index.remove(block);
+//! viewport.on_content_changed(&index);
+//! ```
 
 mod collapse;
 mod height_index;
