@@ -38,3 +38,13 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]
 workspace = true
+
+# --- WP M0-01 (ipc) -----------------------------------------------------------
+# SHA-256 of the user SID for the pipe name (spec §6.5).
+[target.'cfg(windows)'.dependencies.sha2]
+workspace = true
+
+# Tests read the pipe's type flags back with NtQueryInformationFile.
+[target.'cfg(windows)'.dev-dependencies.windows]
+workspace = true
+features = ["Wdk_Storage_FileSystem"]

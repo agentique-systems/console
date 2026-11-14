@@ -16,6 +16,6 @@ Step 'fmt'    { cargo fmt --all --check }
 Step 'clippy' { & $slot clippy @scope --all-targets '--' -D warnings }
 Step 'tests'  { & $slot nextest run @scope --profile ci --no-tests=warn }
 if ((Get-Command cargo-deny -ErrorAction SilentlyContinue) -and (Test-Path deny.toml)) {
-  Step 'deny' { cargo deny check licenses advisories bans }
+  Step 'deny' { cargo deny check licenses advisories bans sources }
 } else { Write-Output 'WARN: cargo-deny or deny.toml missing - license gate skipped' }
 Write-Output "`nGATE PASSED"
