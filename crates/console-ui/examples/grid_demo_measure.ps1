@@ -4,9 +4,14 @@
 #   bench 80x24, bench 200x60 : frame times, printed by the demo itself (RESULT lines)
 #   idle  80x24, idle  200x60 : CPU over 5 s and memory, sampled here from outside the process;
 #                               the demo counts its own repaints
-# With -Screenshot, the client area of the idle 80x24 window is saved as a PNG.
+# With -Screenshot, the client area of the idle 80x24 window is saved as a PNG. The picture is
+# taken with PrintWindow, which asks the window itself for its content: nothing else that is on
+# the screen can end up in it, whatever covers the window.
 #
-#   pwsh -NoProfile -File crates/console-ui/examples/grid_demo_measure.ps1 -Exe <grid_demo.exe> [-Screenshot <png>]
+# -Display N opens the windows on the N-th display, and -Focus no keeps them from taking the
+# keyboard focus, so that a run does not interrupt whoever is using the machine.
+#
+#   pwsh -NoProfile -File crates/console-ui/examples/grid_demo_measure.ps1 -Exe <grid_demo.exe> [-Screenshot <png>] [-Baseline <console.exe>] [-Display 1 -Focus no]
 #
 # The window is found with EnumWindows, not UI Automation: a UI Automation client would switch
 # accessibility on in the app and make it draw a frame, which would spoil the idle measurement.
@@ -16,7 +21,11 @@ param(
   [string] $Screenshot = '',
   [int] $Frames = 600,
   [double] $FontSize = 13,
-  [int] $IdleSeconds = 8
+  [int] $IdleSeconds = 8,
+  [int] $Display = -1,
+  [ValidateSet('yes', 'no')] [string] $Focus = 'yes',
+  # Optional: another GPUI executable (console.exe) whose idle CPU is measured for comparison.
+  [string] $Baseline = ''
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
@@ -28,13 +37,13 @@ namespace GridDemo {
   public static class Native {
     public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
     [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
-    [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
     [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr hWnd, StringBuilder name, int max);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hWnd);
     [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr hWnd, out RECT rect);
-    [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr hWnd, ref POINT point);
+    // Flags 3 = PW_CLIENTONLY | PW_RENDERFULLCONTENT: the client area, as the compositor has it.
+    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hWnd, IntPtr hdc, uint flags);
 
     // The visible top-level window of the process that is not its console window.
     public static IntPtr FindAppWindow(uint processId) {
@@ -52,18 +61,19 @@ namespace GridDemo {
       return found;
     }
 
-    // Client area in screen coordinates: left, top, width, height.
-    public static int[] ClientArea(IntPtr hWnd) {
-      RECT rect; POINT origin = new POINT();
+    // Size of the client area: width, height.
+    public static int[] ClientSize(IntPtr hWnd) {
+      RECT rect;
       GetClientRect(hWnd, out rect);
-      ClientToScreen(hWnd, ref origin);
-      return new int[] { origin.X, origin.Y, rect.Right - rect.Left, rect.Bottom - rect.Top };
+      return new int[] { rect.Right - rect.Left, rect.Bottom - rect.Top };
     }
   }
 }
 '@
 
 function Start-Demo([string[]] $Arguments, [string] $OutFile) {
+  $Arguments += @('--focus', $Focus)
+  if ($Display -ge 0) { $Arguments += @('--display', $Display) }
   $process = Start-Process -FilePath $Exe -ArgumentList $Arguments -PassThru -RedirectStandardOutput $OutFile
   # Reading the handle now keeps the exit code readable after the process has gone.
   $null = $process.Handle
@@ -123,13 +133,16 @@ function Invoke-Idle([int] $Cols, [int] $Rows, [string] $ScreenshotPath) {
       $hwnd = [GridDemo.Native]::FindAppWindow([uint32]$process.Id)
       if ($hwnd -eq [IntPtr]::Zero) { Write-Output 'FAIL: no window to take a screenshot of' }
       else {
-        $area = [GridDemo.Native]::ClientArea($hwnd)
-        $bitmap = New-Object System.Drawing.Bitmap($area[2], $area[3])
+        $area = [GridDemo.Native]::ClientSize($hwnd)
+        $bitmap = New-Object System.Drawing.Bitmap($area[0], $area[1])
         $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
-        $graphics.CopyFromScreen($area[0], $area[1], 0, 0, $bitmap.Size)
-        $bitmap.Save($ScreenshotPath, [System.Drawing.Imaging.ImageFormat]::Png)
+        $hdc = $graphics.GetHdc()
+        $printed = [GridDemo.Native]::PrintWindow($hwnd, $hdc, 3)
+        $graphics.ReleaseHdc($hdc)
+        if ($printed) { $bitmap.Save($ScreenshotPath, [System.Drawing.Imaging.ImageFormat]::Png) }
         $graphics.Dispose(); $bitmap.Dispose()
-        Write-Output ("MEASURED screenshot {0} {1}x{2} px, {3:N0} bytes" -f $ScreenshotPath, $area[2], $area[3], (Get-Item $ScreenshotPath).Length)
+        if ($printed) { Write-Output ("MEASURED screenshot {0} {1}x{2} px, {3:N0} bytes" -f $ScreenshotPath, $area[0], $area[1], (Get-Item $ScreenshotPath).Length) }
+        else { Write-Output 'FAIL: PrintWindow could not read the window' }
       }
     }
     if (-not $process.WaitForExit(($IdleSeconds + 10) * 1000)) { Write-Output "FAIL: idle ${Cols}x${Rows} did not quit by itself" }
@@ -139,15 +152,45 @@ function Invoke-Idle([int] $Cols, [int] $Rows, [string] $ScreenshotPath) {
   Remove-Item -Path $out -ErrorAction SilentlyContinue
 }
 
+# Idle CPU of another GPUI program (the Console placeholder shell, which has no terminal grid),
+# measured the same way: what an idle GPUI window costs on this machine by itself.
+function Invoke-Baseline {
+  $process = Start-Process -FilePath $Baseline -PassThru
+  try {
+    Start-Sleep -Milliseconds 2500
+    $process.Refresh()
+    $cpuBefore = $process.TotalProcessorTime
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    Start-Sleep -Seconds 5
+    $process.Refresh()
+    $cpuAfter = $process.TotalProcessorTime
+    $cpuPercent = 100 * ($cpuAfter - $cpuBefore).TotalSeconds / $clock.Elapsed.TotalSeconds
+    Write-Output ("MEASURED baseline {0} idle cpu_percent_of_one_core={1:N3} cpu_ms={2:N1} working_set_mb={3:N1}" -f `
+        [System.IO.Path]::GetFileName($Baseline), $cpuPercent, ($cpuAfter - $cpuBefore).TotalMilliseconds, ($process.WorkingSet64 / 1MB))
+  }
+  finally { Stop-Demo $process }
+}
+
+# The machine is shared with other builds; the load of the whole machine is a condition of
+# every number below.
+function Write-Load([string] $When) {
+  $load = (Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average
+  Write-Output ("CONDITIONS machine_cpu_load_percent={0:N0} ({1})" -f $load, $When)
+}
+
 $video = Get-CimInstance Win32_VideoController | Select-Object -First 1
 Write-Output ("CONDITIONS gpu=`"{0}`" resolution={1}x{2} refresh_hz={3} os=`"{4}`" cpu=`"{5}`"" -f `
     $video.Name, $video.CurrentHorizontalResolution, $video.CurrentVerticalResolution, $video.CurrentRefreshRate, `
     (Get-CimInstance Win32_OperatingSystem).Caption, ((Get-CimInstance Win32_Processor).Name).Trim())
 
+Write-Load 'before bench 80x24'
 Invoke-Bench 80 24
+Write-Load 'before bench 200x60'
 Invoke-Bench 200 60
+Write-Load 'before idle'
 Invoke-Idle 80 24 $Screenshot
 Invoke-Idle 200 60 ''
+if ($Baseline) { Invoke-Baseline }
 
 $left = @(Get-Process -Name ([System.IO.Path]::GetFileNameWithoutExtension($Exe)) -ErrorAction SilentlyContinue)
 Write-Output "MEASURED processes_left_running=$($left.Count)"

@@ -58,8 +58,15 @@ pub struct GridStats {
     pub last_prepaint: Duration,
     /// Time the last paint took: emitting quads and glyphs into the GPUI scene.
     pub last_paint: Duration,
-    /// TEMP: part of `last_paint` spent on background quads.
-    pub last_paint_backgrounds: Duration,
+    /// Background rectangles the last paint emitted.
+    pub last_background_quads: usize,
+    /// Shaped pieces of text the last paint emitted: one per run of grid-safe text, one per
+    /// cluster that is placed alone.
+    pub last_text_pieces: usize,
+    /// Times a run shaped with `force_width` had a glyph off its cell and was shaped again
+    /// cluster by cluster, since the cache was created. Not zero means a fallback font is
+    /// in play for characters the grid expects the terminal font to cover.
+    pub regridded_runs: u64,
 }
 
 /// The per-row cache of shaped text of one terminal region (spec §7.2: "glyph shaping … and
@@ -90,7 +97,6 @@ impl GridCache {
     }
 }
 
-thread_local! { static TEMP_SHAPE: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) }; static TEMP_CURSOR: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) }; }
 /// What the shaped rows of a cache depend on, besides the rows themselves.
 #[derive(Clone, PartialEq)]
 struct CacheContext {
@@ -126,21 +132,21 @@ impl CacheInner {
 
     /// The shaped form of `row`, from the cache or made by `shape`.
     fn row(&mut self, row: &GridRow, shape: impl FnOnce() -> ShapedRow) -> Rc<ShapedRow> {
+        // Most rows were on screen in the last frame, so look there first.
+        if let Some((key, shaped)) = self.previous.remove_entry(row) {
+            self.stats.rows_reused += 1;
+            self.current.insert(key, Rc::clone(&shaped));
+            return shaped;
+        }
+        // A row equal to one already painted in this frame (blank rows) shares its shaping.
         if let Some(shaped) = self.current.get(row) {
             self.stats.rows_reused += 1;
             return Rc::clone(shaped);
         }
-        let (key, shaped) = match self.previous.remove_entry(row) {
-            Some(entry) => {
-                self.stats.rows_reused += 1;
-                entry
-            }
-            None => {
-                self.stats.rows_shaped += 1;
-                (row.clone(), Rc::new(shape()))
-            }
-        };
-        self.current.insert(key, Rc::clone(&shaped));
+        self.stats.rows_shaped += 1;
+        let shaped = Rc::new(shape());
+        self.stats.regridded_runs += u64::from(shaped.regridded_runs);
+        self.current.insert(row.clone(), Rc::clone(&shaped));
         shaped
     }
 }
@@ -149,6 +155,8 @@ impl CacheInner {
 struct ShapedRow {
     backgrounds: Vec<Background>,
     lines: Vec<PlacedLine>,
+    /// Runs of this row that failed the grid check; see [`GridStats::regridded_runs`].
+    regridded_runs: u32,
 }
 
 /// A background rectangle of a row.
@@ -295,25 +303,13 @@ impl Element for TerminalGrid {
             .get(painted.clone())
             .unwrap_or_default()
             .iter()
-            .map(|row| {
-                cache.row(row, || {
-                    let t = Instant::now();
-                    let r = shape_row(row, &context, window);
-                    TEMP_SHAPE.with(|c| c.set(c.get() + t.elapsed()));
-                    r
-                })
-            })
+            .map(|row| cache.row(row, || shape_row(row, &context, window)))
             .collect();
         cache.stats.last_painted_rows = painted;
         drop(cache);
 
-        let tc = Instant::now();
         let cursor = self.cursor(&rows, bounds, &context, window);
-        let cursor_time = tc.elapsed();
         self.opts.cache.0.borrow_mut().stats.last_prepaint = started.elapsed();
-        self.opts.cache.0.borrow_mut().stats.last_paint_backgrounds =
-            TEMP_SHAPE.with(|c| c.replace(Duration::ZERO));
-        TEMP_CURSOR.with(|c| c.set(cursor_time));
         GridPrepaint { rows, shaped, cursor }
     }
 
@@ -328,7 +324,6 @@ impl Element for TerminalGrid {
         cx: &mut App,
     ) {
         let started = Instant::now();
-        let mut backgrounds_done = started;
         let metrics = self.opts.metrics;
         let row_top = |index: usize| bounds.top() + metrics.line_height * index;
         let col_left = |col: u16| bounds.left() + metrics.cell_width * usize::from(col);
@@ -346,7 +341,6 @@ impl Element for TerminalGrid {
                     window.paint_quad(fill(Bounds::new(origin, extent), background.color));
                 }
             }
-            backgrounds_done = Instant::now();
             for (index, row) in prepaint.rows.clone().zip(&prepaint.shaped) {
                 for placed in &row.lines {
                     let origin =
@@ -367,9 +361,10 @@ impl Element for TerminalGrid {
 
         let mut cache = self.opts.cache.0.borrow_mut();
         cache.stats.paints += 1;
+        cache.stats.last_background_quads =
+            prepaint.shaped.iter().map(|row| row.backgrounds.len()).sum();
+        cache.stats.last_text_pieces = prepaint.shaped.iter().map(|row| row.lines.len()).sum();
         cache.stats.last_paint = started.elapsed();
-        let _ = backgrounds_done;
-        cache.stats.last_paint = TEMP_CURSOR.with(|c| c.get());
     }
 
     fn a11y_role(&self) -> Option<Role> {
@@ -394,11 +389,11 @@ impl TerminalGrid {
         window: &Window,
     ) -> Option<CursorPaint> {
         let cursor = self.snapshot.cursor.filter(|cursor| cursor.visible)?;
-        let index = usize::from(cursor.row).checked_sub(self.opts.first_row)?;
+        let index = cursor.row.checked_sub(self.opts.first_row)?;
         if !painted.contains(&index) {
             return None;
         }
-        let row = self.snapshot.rows.get(usize::from(cursor.row))?;
+        let row = self.snapshot.rows.get(cursor.row)?;
         let col = cursor.col.min(self.snapshot.cols.checked_sub(1)?);
 
         // The cursor covers the whole cluster it is on: both cells of a wide one.
@@ -499,7 +494,7 @@ fn cursor_quad(shape: CursorShape, cell: Bounds<Pixels>, color: Hsla) -> PaintQu
 
 /// Shapes one row: resolves its colours and shapes its text (spec §7.2).
 fn shape_row(row: &GridRow, context: &CacheContext, window: &Window) -> ShapedRow {
-    let mut shaped = ShapedRow { backgrounds: Vec::new(), lines: Vec::new() };
+    let mut shaped = ShapedRow { backgrounds: Vec::new(), lines: Vec::new(), regridded_runs: 0 };
     // Adjacent `Grid` runs are shaped in one call, so a row of plain text is one shaped line
     // however many colours it has.
     let mut group: Vec<TextPaint> = Vec::new();
@@ -519,7 +514,8 @@ fn shape_row(row: &GridRow, context: &CacheContext, window: &Window) -> ShapedRo
                 let joins = text.placement == Placement::Grid
                     && group.last().is_some_and(|last| last.col + last.cells == text.col);
                 if !joins {
-                    shape_group(&row.text, &group, context, window, &mut shaped.lines);
+                    shaped.regridded_runs +=
+                        shape_group(&row.text, &group, context, window, &mut shaped.lines);
                     group.clear();
                 }
                 match text.placement {
@@ -535,7 +531,7 @@ fn shape_row(row: &GridRow, context: &CacheContext, window: &Window) -> ShapedRo
             }
         }
     }
-    shape_group(&row.text, &group, context, window, &mut shaped.lines);
+    shaped.regridded_runs += shape_group(&row.text, &group, context, window, &mut shaped.lines);
     shaped
 }
 
@@ -545,15 +541,17 @@ fn shape_row(row: &GridRow, context: &CacheContext, window: &Window) -> ShapedRo
 /// character produced exactly one glyph of at least half a cell: a fallback font can break
 /// this. So the result is checked ([`glyphs_on_grid`]), and if any glyph is off its cell, every
 /// cluster of the group is shaped alone and placed at its own column instead.
+///
+/// Returns 1 if the group failed the check, else 0.
 fn shape_group(
     row_text: &str,
     group: &[TextPaint],
     context: &CacheContext,
     window: &Window,
     out: &mut Vec<PlacedLine>,
-) {
+) -> u32 {
     let (Some(first), Some(last)) = (group.first(), group.last()) else {
-        return;
+        return 0;
     };
     let text = &row_text[first.bytes.start..last.bytes.end];
     let runs: Vec<TextRun> =
@@ -573,7 +571,7 @@ fn shape_group(
     if glyphs_on_grid(text, glyphs, cell_width) {
         let dy = baseline_shift(&line, &context.metrics);
         out.push(PlacedLine { col: first.col, dx: px(0.), dy, line });
-        return;
+        return 0;
     }
 
     for run in group {
@@ -592,6 +590,7 @@ fn shape_group(
             ));
         }
     }
+    1
 }
 
 /// Whether every glyph of a shaped [`Placement::Grid`] group sits on the cell of its
@@ -811,7 +810,7 @@ mod tests {
     }
 
     fn empty_row() -> ShapedRow {
-        ShapedRow { backgrounds: Vec::new(), lines: Vec::new() }
+        ShapedRow { backgrounds: Vec::new(), lines: Vec::new(), regridded_runs: 0 }
     }
 
     #[test]

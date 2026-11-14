@@ -150,7 +150,13 @@ fn grid_lays_out_to_rows_times_line_height(cx: &mut TestAppContext) {
     assert_eq!(bounds.size.height, metrics.line_height * 24usize);
     assert_eq!(bounds.size.width, viewport.width, "a region is as wide as its pane");
     assert_eq!(bounds.origin, gpui::point(px(0.), px(0.)));
-    assert_eq!(stats(window, &cx).last_painted_rows, 0..24);
+    let stats = stats(window, &cx);
+    assert_eq!(stats.last_painted_rows, 0..24);
+    // A row of plain text is one shaped line and no rectangle, and with a font whose advance
+    // is the cell width every glyph is on its cell after `force_width`.
+    assert_eq!(stats.last_text_pieces, 24);
+    assert_eq!(stats.last_background_quads, 0);
+    assert_eq!(stats.regridded_runs, 0);
 }
 
 #[gpui::test]
@@ -246,6 +252,7 @@ fn changing_one_row_reshapes_only_that_row(cx: &mut TestAppContext) {
             fg: CellColor::Indexed(1),
             bg: CellColor::Rgb(0, 0, 80),
             attrs: CellAttrs { bold: true, underline: true, ..CellAttrs::default() },
+            hyperlink: 0,
         }];
     });
     assert_eq!(stats(window, &cx).rows_shaped, 26);

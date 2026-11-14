@@ -40,7 +40,41 @@ pub struct CellAttrs {
     pub hidden: bool,
 }
 
+impl CellAttrs {
+    /// The attributes of a wire bit set (`StyleRun.attrs` in `console/v1/session.proto`):
+    /// 1 bold, 2 italic, 4 underline, 8 strikethrough, 16 inverse, 32 dim, 64 hidden. Bits
+    /// this version does not know are ignored.
+    #[must_use]
+    pub fn from_bits(bits: u32) -> Self {
+        Self {
+            bold: bits & 1 != 0,
+            italic: bits & 2 != 0,
+            underline: bits & 4 != 0,
+            strikethrough: bits & 8 != 0,
+            inverse: bits & 16 != 0,
+            dim: bits & 32 != 0,
+            hidden: bits & 64 != 0,
+        }
+    }
+
+    /// The wire bit set of these attributes; the inverse of [`CellAttrs::from_bits`].
+    #[must_use]
+    pub fn bits(self) -> u32 {
+        u32::from(self.bold)
+            | u32::from(self.italic) << 1
+            | u32::from(self.underline) << 2
+            | u32::from(self.strikethrough) << 3
+            | u32::from(self.inverse) << 4
+            | u32::from(self.dim) << 5
+            | u32::from(self.hidden) << 6
+    }
+}
+
 /// A run of cells that share one style. `cells` is the width in grid columns.
+///
+/// It carries everything the wire `StyleRun` of `console/v1/session.proto` does, so a run
+/// converts without loss: an absent wire colour is [`CellColor::Default`], and the attribute
+/// bit set is [`CellAttrs::from_bits`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct StyleRun {
     /// Width of the run in grid columns. A wide cluster counts two.
@@ -51,6 +85,9 @@ pub struct StyleRun {
     pub bg: CellColor,
     /// Character attributes.
     pub attrs: CellAttrs,
+    /// 0 for none; otherwise the id of the run's hyperlink in the block's hyperlink table
+    /// (OSC 8, spec §8.1 item 1). The grid carries it and does not draw links yet.
+    pub hyperlink: u32,
 }
 
 impl StyleRun {
@@ -72,7 +109,7 @@ impl StyleRun {
 ///
 /// The column of a cluster is derived by [`clusters`](super::clusters); the producer must count
 /// columns the same way. [`GridRow::mismatch`] reports a row that does not fit its grid.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GridRow {
     /// The grapheme clusters of the row, in column order.
     pub text: String,
@@ -80,6 +117,16 @@ pub struct GridRow {
     pub runs: Vec<StyleRun>,
     /// Whether the row continues on the next row without a line break (spec §5.6).
     pub soft_wrapped: bool,
+}
+
+impl std::hash::Hash for GridRow {
+    /// Hashes the text and the number of runs, not every run. Equal rows still hash equally;
+    /// rows that differ only in style share a hash and are told apart by `==`. The shaping
+    /// cache looks every visible row up on every frame, and a row can have a run per cell.
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.text.hash(state);
+        self.runs.len().hash(state);
+    }
 }
 
 impl GridRow {
@@ -110,8 +157,10 @@ pub enum CursorShape {
 pub struct GridCursor {
     /// Column of the cursor, from 0.
     pub col: u16,
-    /// Row of the cursor: an index into [`GridSnapshot::rows`].
-    pub row: u16,
+    /// Row of the cursor: an index into [`GridSnapshot::rows`]. (The wire cursor has a `u64`
+    /// row in the row space of the document; the converter subtracts the first row of the
+    /// snapshot.)
+    pub row: usize,
     /// Shape of the cursor.
     pub shape: CursorShape,
     /// Whether the cursor is drawn at all (DECTCEM, or the "off" phase of a blink).
@@ -160,6 +209,54 @@ mod tests {
 
     fn snapshot(rows: Vec<GridRow>) -> GridSnapshot {
         GridSnapshot { cols: 10, rows, cursor: None, revision: 1 }
+    }
+
+    #[test]
+    fn attribute_bits_match_the_wire_contract() {
+        // `StyleRun.attrs` in console/v1/session.proto.
+        let one = |bits: u32| CellAttrs::from_bits(bits);
+        assert_eq!(one(0), CellAttrs::default());
+        assert_eq!(one(1), CellAttrs { bold: true, ..CellAttrs::default() });
+        assert_eq!(one(2), CellAttrs { italic: true, ..CellAttrs::default() });
+        assert_eq!(one(4), CellAttrs { underline: true, ..CellAttrs::default() });
+        assert_eq!(one(8), CellAttrs { strikethrough: true, ..CellAttrs::default() });
+        assert_eq!(one(16), CellAttrs { inverse: true, ..CellAttrs::default() });
+        assert_eq!(one(32), CellAttrs { dim: true, ..CellAttrs::default() });
+        assert_eq!(one(64), CellAttrs { hidden: true, ..CellAttrs::default() });
+        for bits in 0..128 {
+            assert_eq!(CellAttrs::from_bits(bits).bits(), bits, "round trip of {bits:#09b}");
+        }
+        // Bits of a newer protocol version are ignored, not misread.
+        assert_eq!(CellAttrs::from_bits(0xffff_ff80), CellAttrs::default());
+        assert_eq!(CellAttrs::from_bits(128 | 5).bits(), 5);
+    }
+
+    #[test]
+    fn rows_that_differ_only_in_style_are_different_rows() {
+        use std::collections::HashMap;
+
+        let styled = |fg: u8, hyperlink: u32| GridRow {
+            runs: vec![StyleRun {
+                cells: 3,
+                fg: CellColor::Indexed(fg),
+                hyperlink,
+                ..StyleRun::default()
+            }],
+            ..GridRow::plain("abc")
+        };
+        let (red, blue, linked) = (styled(1, 0), styled(4, 0), styled(4, 7));
+        let wrapped = GridRow { soft_wrapped: true, ..blue.clone() };
+        // They share a hash (the hash covers the text), and a map still keeps them apart.
+        let mut map = HashMap::new();
+        for (index, row) in [&red, &blue, &linked, &wrapped].into_iter().enumerate() {
+            assert_eq!(map.insert(row.clone(), index), None);
+        }
+        assert_eq!(map.len(), 4);
+        assert_eq!(map[&red], 0);
+        assert_eq!(map[&blue], 1);
+        assert_eq!(map[&linked], 2);
+        assert_eq!(map[&wrapped], 3);
+        assert_eq!(map.get(&GridRow::plain("abc")), None);
     }
 
     #[test]

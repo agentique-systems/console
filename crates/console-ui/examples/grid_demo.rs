@@ -16,6 +16,11 @@
 //!
 //! Both modes print `RESULT …` lines and quit by themselves. `grid_demo_measure.ps1` runs
 //! them, samples CPU and memory from outside, and takes the screenshot.
+//!
+//! `--display N` opens the window on the N-th display instead of the primary one, and
+//! `--focus no` opens it without taking the keyboard focus, so a measurement does not interrupt
+//! whoever is using the machine. An unfocused window is not throttled here: the demo switches
+//! GPUI's frame-rate limit for inactive windows off.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -28,8 +33,8 @@ use console_ui::terminal::{
     clusters, grid_size_for, pick_family, terminal_font, terminal_grid,
 };
 use gpui::{
-    App, AppContext as _, Bounds, Context, Font, IntoElement, Render, TitlebarOptions, Window,
-    WindowBounds, WindowOptions, canvas, div, prelude::*, px, size,
+    App, AppContext as _, Bounds, Context, Font, IntoElement, Render, Subscription,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, canvas, div, prelude::*, px, size,
 };
 
 /// Frames drawn before recording starts: glyph atlas and caches are warm by then.
@@ -52,11 +57,23 @@ struct Args {
     font_size: f32,
     frames: usize,
     seconds: u64,
+    /// Index of the display to open the window on; the primary display if `None`.
+    display: Option<usize>,
+    /// Whether the window takes the keyboard focus when it opens.
+    focus: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut args =
-        Args { mode: Mode::Idle, cols: 80, rows: 24, font_size: 13., frames: 600, seconds: 8 };
+    let mut args = Args {
+        mode: Mode::Idle,
+        cols: 80,
+        rows: 24,
+        font_size: 13.,
+        frames: 600,
+        seconds: 8,
+        display: None,
+        focus: true,
+    };
     let mut input = std::env::args().skip(1);
     while let Some(flag) = input.next() {
         let value = input.next().ok_or_else(|| format!("{flag} needs a value"))?;
@@ -74,6 +91,14 @@ fn parse_args() -> Result<Args, String> {
             "--font-size" => args.font_size = value.parse().map_err(|_| invalid())?,
             "--frames" => args.frames = value.parse().map_err(|_| invalid())?,
             "--seconds" => args.seconds = value.parse().map_err(|_| invalid())?,
+            "--display" => args.display = Some(value.parse().map_err(|_| invalid())?),
+            "--focus" => {
+                args.focus = match value.as_str() {
+                    "yes" => true,
+                    "no" => false,
+                    _ => return Err(invalid()),
+                }
+            }
             _ => return Err(format!("unknown option {flag}")),
         }
     }
@@ -117,19 +142,31 @@ fn main() {
             metrics.line_height * usize::from(args.rows),
         );
 
+        let display = args.display.and_then(|index| cx.displays().get(index).map(|d| d.id()));
+        let defaults = WindowOptions::default();
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, content, cx))),
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(display, content, cx))),
+            display_id: display,
             titlebar: Some(TitlebarOptions {
                 title: Some(format!("grid_demo {}x{}", args.cols, args.rows).into()),
                 ..Default::default()
             }),
-            ..Default::default()
+            focus: args.focus,
+            // GPUI limits an inactive window to about 30 frames per second. A measurement
+            // that does not take the focus must not measure that limit.
+            inactive_frame_interval: if args.focus {
+                defaults.inactive_frame_interval
+            } else {
+                None
+            },
+            ..defaults
         };
-        let opened = cx.open_window(options, |_window, cx| {
-            cx.new(|_| DemoView::new(args, font, family.to_owned()))
+        let opened = cx.open_window(options, |window, cx| {
+            cx.new(|cx| DemoView::new(args, font, family.to_owned(), window, cx))
         });
         match opened {
-            Ok(_) => cx.activate(true),
+            Ok(_) if args.focus => cx.activate(true),
+            Ok(_) => {}
             Err(error) => {
                 eprintln!("grid_demo: cannot open a window: {error}");
                 cx.quit();
@@ -155,16 +192,27 @@ struct DemoView {
     /// Time of the grid's prepaint and paint in each recorded frame, in milliseconds.
     prepaint_times: Rc<RefCell<Vec<f64>>>,
     paint_times: Rc<RefCell<Vec<f64>>>,
-    bg_times: Rc<RefCell<Vec<f64>>>,
     stats_at_start: Option<GridStats>,
     finished: bool,
     idle_timer_started: bool,
     renders: u64,
+    /// Times the window was activated or deactivated. GPUI redraws a window when that
+    /// happens, so the idle check reports these next to its repaints.
+    activation_changes: u64,
+    _activation: Subscription,
 }
 
 impl DemoView {
-    fn new(args: Args, font: Font, family: String) -> Self {
+    fn new(
+        args: Args,
+        font: Font,
+        family: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let rows = (0..args.rows).map(|row| mixed_row(usize::from(row), args.cols)).collect();
+        let activation =
+            cx.observe_window_activation(window, |view, _, _| view.activation_changes += 1);
         Self {
             args,
             theme: Arc::new(TerminalTheme::dark()),
@@ -178,11 +226,12 @@ impl DemoView {
             build_times: Rc::new(RefCell::new(Vec::with_capacity(args.frames))),
             prepaint_times: Rc::new(RefCell::new(Vec::with_capacity(args.frames))),
             paint_times: Rc::new(RefCell::new(Vec::with_capacity(args.frames))),
-            bg_times: Rc::new(RefCell::new(Vec::with_capacity(args.frames))),
             stats_at_start: None,
             finished: false,
             idle_timer_started: false,
             renders: 0,
+            activation_changes: 0,
+            _activation: activation,
         }
     }
 
@@ -202,7 +251,7 @@ impl DemoView {
             rows,
             cursor: Some(GridCursor {
                 col: cursor_col,
-                row: live as u16,
+                row: live,
                 shape: CursorShape::Block,
                 visible: true,
             }),
@@ -215,7 +264,7 @@ impl DemoView {
         let (cols, rows) = grid_size_for(viewport, metrics);
         format!(
             "cols={} rows={} font=\"{}\" font_size={} cell={}x{} scale={} viewport={}x{} \
-             fits={}x{} painted_rows={:?}",
+             fits={}x{} window_x={} focused={}",
             self.args.cols,
             self.args.rows,
             self.family,
@@ -227,7 +276,8 @@ impl DemoView {
             f32::from(viewport.height),
             cols,
             rows,
-            self.cache.stats().last_painted_rows,
+            f32::from(window.bounds().origin.x),
+            window.is_window_active(),
         )
     }
 
@@ -235,16 +285,23 @@ impl DemoView {
         let stats = self.cache.stats();
         let start = self.stats_at_start.clone().unwrap_or_default();
         let frames = self.intervals.len() as f64;
-        println!("RESULT mode=bench {} frames={}", self.describe(window, metrics), frames);
+        println!(
+            "RESULT mode=bench {} frames={} painted_rows={:?} activation_changes={}",
+            self.describe(window, metrics),
+            frames,
+            stats.last_painted_rows,
+            self.activation_changes
+        );
 
         let (p50, p95, max) = percentiles(&self.intervals);
         let over_p95_target = self.intervals.iter().filter(|ms| **ms > M04_P95_MS).count();
         let over_max_target = self.intervals.iter().filter(|ms| **ms > M04_MAX_MS).count();
+        // A frame that took more than one and a half periods missed a refresh.
+        let late = self.intervals.iter().filter(|ms| **ms > 1.5 * p50).count();
         println!(
             "RESULT frame_interval_ms p50={p50:.2} p95={p95:.2} max={max:.2} \
              frames_over_16.7ms={over_p95_target} frames_over_50ms={over_max_target} \
-             M-04={}",
-            if p95 <= M04_P95_MS && max <= M04_MAX_MS { "met" } else { "NOT met" }
+             frames_over_1.5_periods={late}"
         );
         let (p50, p95, max) = percentiles(&self.build_times.borrow());
         println!("RESULT frame_build_ms p50={p50:.3} p95={p95:.3} max={max:.3}");
@@ -252,8 +309,10 @@ impl DemoView {
         println!("RESULT grid_prepaint_ms p50={p50:.3} p95={p95:.3} max={max:.3}");
         let (p50, p95, max) = percentiles(&self.paint_times.borrow());
         println!("RESULT grid_paint_ms p50={p50:.3} p95={p95:.3} max={max:.3}");
-        let (p50, p95, max) = percentiles(&self.bg_times.borrow());
-        println!("RESULT TEMP grid_paint_backgrounds_ms p50={p50:.3} p95={p95:.3} max={max:.3}");
+        println!(
+            "RESULT scene background_quads={} text_pieces={} regridded_runs={}",
+            stats.last_background_quads, stats.last_text_pieces, stats.regridded_runs
+        );
         let paints = stats.paints - start.paints;
         println!(
             "RESULT rows_shaped_per_paint={:.2} rows_reused_per_paint={:.2} paints={paints}",
@@ -295,22 +354,27 @@ impl Render for DemoView {
                 cx.spawn(async move |this, cx| {
                     // Let the first frames settle, then watch an idle window.
                     cx.background_executor().timer(Duration::from_secs(1)).await;
-                    let before =
-                        this.update(cx, |view, _| (view.cache.stats().paints, view.renders));
+                    let sample = |view: &mut DemoView, _: &mut Context<DemoView>| {
+                        (view.cache.stats(), view.renders, view.activation_changes)
+                    };
+                    let before = this.update(cx, sample);
                     cx.background_executor().timer(Duration::from_secs(seconds)).await;
-                    let after =
-                        this.update(cx, |view, _| (view.cache.stats().paints, view.renders));
-                    if let (
-                        Ok((paints_before, renders_before)),
-                        Ok((paints_after, renders_after)),
-                    ) = (before, after)
+                    let after = this.update(cx, sample);
+                    if let (Ok((stats_before, renders_before, active_before)), Ok(after)) =
+                        (before, after)
                     {
-                        println!("RESULT mode=idle {description} seconds={seconds}");
+                        let (stats, renders, active) = after;
                         println!(
-                            "RESULT idle paints_before={paints_before} paints_after={paints_after} \
-                             renders_before={renders_before} renders_after={renders_after} \
-                             repaints_while_idle={}",
-                            paints_after - paints_before
+                            "RESULT mode=idle {description} seconds={seconds} painted_rows={:?}",
+                            stats.last_painted_rows
+                        );
+                        println!(
+                            "RESULT idle repaints_while_idle={} renders_while_idle={} \
+                             activation_changes_while_idle={} paints_total={}",
+                            stats.paints - stats_before.paints,
+                            renders - renders_before,
+                            active - active_before,
+                            stats.paints
                         );
                     }
                     cx.update(|cx| cx.quit());
@@ -338,7 +402,6 @@ impl Render for DemoView {
         let build_times = Rc::clone(&self.build_times);
         let prepaint_times = Rc::clone(&self.prepaint_times);
         let paint_times = Rc::clone(&self.paint_times);
-        let bg_times = Rc::clone(&self.bg_times);
         let cache = self.cache.clone();
         let stopwatch = canvas(
             |_, _, _| (),
@@ -348,7 +411,6 @@ impl Render for DemoView {
                     let stats = cache.stats();
                     prepaint_times.borrow_mut().push(millis(stats.last_prepaint));
                     paint_times.borrow_mut().push(millis(stats.last_paint));
-                    bg_times.borrow_mut().push(millis(stats.last_paint_backgrounds));
                 }
             },
         )
@@ -400,7 +462,7 @@ impl RowBuilder {
             cells += cluster.cells;
         }
         if cells > 0 {
-            self.row.runs.push(StyleRun { cells, fg, bg, attrs });
+            self.row.runs.push(StyleRun { cells, fg, bg, attrs, hyperlink: 0 });
             self.used += cells;
         }
         self

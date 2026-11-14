@@ -348,7 +348,7 @@ mod tests {
     const BLUE: CellColor = CellColor::Rgb(0, 0, 255);
 
     fn run(cells: u16, fg: CellColor, bg: CellColor) -> StyleRun {
-        StyleRun { cells, fg, bg, attrs: CellAttrs::default() }
+        StyleRun { cells, fg, bg, attrs: CellAttrs::default(), hyperlink: 0 }
     }
 
     fn row(text: &str, runs: Vec<StyleRun>) -> GridRow {
@@ -406,7 +406,7 @@ mod tests {
             vec![
                 run(2, RED, CellColor::Default),
                 run(2, BLUE, CellColor::Default),
-                StyleRun { cells: 2, fg: BLUE, bg: CellColor::Default, attrs: bold },
+                StyleRun { cells: 2, fg: BLUE, bg: CellColor::Default, attrs: bold, hyperlink: 0 },
                 run(2, BLUE, RED),
             ],
         );
@@ -417,6 +417,20 @@ mod tests {
         assert_eq!(texts[1].fg, BLUE);
         assert!(texts[2].attrs.bold && !texts[1].attrs.bold);
         assert_eq!(texts[3].bg, RED);
+    }
+
+    #[test]
+    fn a_hyperlink_does_not_split_what_is_painted() {
+        // Links are carried in the snapshot and not drawn yet, so they do not cut text runs
+        // or rectangles.
+        let linked = StyleRun { cells: 4, fg: RED, bg: BLUE, hyperlink: 9, ..StyleRun::default() };
+        let row = row("see docs here", vec![run(4, RED, BLUE), linked, run(5, RED, BLUE)]);
+        let runs = batch_row(&row, 80);
+        assert_eq!(spans(&row, &runs), [(0, 13, "see docs here")]);
+        assert_eq!(
+            backgrounds(&runs),
+            [BackgroundPaint { col: 0, cells: 13, color: BLUE, is_fg: false }]
+        );
     }
 
     #[test]
@@ -466,7 +480,7 @@ mod tests {
             "abSECRETcd",
             vec![
                 StyleRun::plain(2),
-                StyleRun { cells: 6, fg: RED, bg: BLUE, attrs: hidden },
+                StyleRun { cells: 6, fg: RED, bg: BLUE, attrs: hidden, hyperlink: 0 },
                 StyleRun::plain(2),
             ],
         );
@@ -489,7 +503,7 @@ mod tests {
                 run(2, RED, CellColor::Default),
                 run(2, RED, BLUE),
                 // Same background, other foreground and attributes: one rectangle.
-                StyleRun { cells: 3, fg: CellColor::Default, bg: BLUE, attrs: bold },
+                StyleRun { cells: 3, fg: CellColor::Default, bg: BLUE, attrs: bold, hyperlink: 0 },
                 run(1, RED, CellColor::Default),
                 run(2, RED, RED),
             ],
@@ -531,8 +545,9 @@ mod tests {
                     fg: CellColor::Default,
                     bg: CellColor::Default,
                     attrs: inverse,
+                    hyperlink: 0,
                 },
-                StyleRun { cells: 2, fg: RED, bg: BLUE, attrs: inverse },
+                StyleRun { cells: 2, fg: RED, bg: BLUE, attrs: inverse, hyperlink: 0 },
             ],
         );
         assert_eq!(
@@ -888,6 +903,7 @@ mod tests {
                         underline: next(5) == 0,
                         ..CellAttrs::default()
                     },
+                    hyperlink: next(2) as u32,
                 })
                 .collect();
             let cols = next(50) as u16;
