@@ -10,6 +10,8 @@ syntax = "proto3";
 
 package console.v1;
 
+import "console/v1/session.proto";
+
 // ---------------------------------------------------------------------------
 // Handshake
 // ---------------------------------------------------------------------------
@@ -192,6 +194,18 @@ message ClientFrame {
     ToyBumpRequest toy_bump = 102;
     ToySubscribeRequest toy_subscribe = 103;
     ToyDestroyRequest toy_destroy = 104;
+
+    SessionCreateRequest session_create = 200;
+    SessionListRequest session_list = 201;
+    SessionInputRequest session_input = 202;
+    SessionResizeRequest session_resize = 203;
+    SessionTerminateRequest session_terminate = 204;
+    SessionSubscribeRequest session_subscribe = 205;
+
+    DocumentSubscribeRequest document_subscribe = 220;
+    DocumentSetWindowRequest document_set_window = 221;
+    DocumentUnsubscribeRequest document_unsubscribe = 222;
+    BlockRowsRequest block_rows = 223;
   }
 }
 
@@ -213,5 +227,19 @@ message ServerFrame {
     ToySubscribeResponse toy_subscribe = 103;
     ToyDestroyResponse toy_destroy = 104;
     ToyEvent toy_event = 105;
+
+    SessionCreateResponse session_create = 200;
+    SessionListResponse session_list = 201;
+    SessionInputResponse session_input = 202;
+    SessionResizeResponse session_resize = 203;
+    SessionTerminateResponse session_terminate = 204;
+    SessionSubscribeResponse session_subscribe = 205;
+    SessionEvent session_event = 206;
+
+    DocumentSubscribeResponse document_subscribe = 220;
+    DocumentSetWindowResponse document_set_window = 221;
+    DocumentUnsubscribeResponse document_unsubscribe = 222;
+    BlockRowsResponse block_rows = 223;
+    DocumentDelta document_delta = 224;
   }
 }
