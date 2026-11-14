@@ -1015,6 +1015,35 @@ fn without_integration_output_goes_to_generic_blocks_split_on_clear_and_idle() {
     assert_eq!(rig.engine.segmentation().phase, SegPhase::NotIntegrated);
 }
 
+#[test]
+fn an_idle_split_waits_for_the_end_of_a_character_or_sequence() {
+    let idle = 30 * 60 * 1_000;
+    // The stream stops inside a three-byte character.
+    let mut rig = Rig::new(40, 6);
+    rig.feed(b"ab\xe4\xb8");
+    rig.take();
+    rig.engine.tick(Timestamp(T0.0 + idle), &mut rig.events);
+    assert_eq!(rig.take(), [], "the block cannot be split inside a character");
+    assert_eq!(rig.engine.next_deadline(), None, "and there is nothing to wait for");
+    rig.now = Timestamp(T0.0 + 2 * idle);
+    rig.feed(b"\xadcd");
+    assert_eq!(rig.kinds(), [GenericOutput, GenericOutput]);
+    assert_eq!(rig.texts(id(1)), ["ab\u{4e2d}"], "the character is whole, in the old block");
+    assert_eq!(rig.entry(id(1)).envelope.lifecycle, BlockLifecycle::Finished);
+    assert_eq!(rig.texts(id(2)), ["cd"]);
+
+    // The stream stops inside a control sequence: it still takes effect, for the session.
+    let mut rig = Rig::new(40, 6);
+    rig.feed("x\x1b[3");
+    rig.engine.tick(Timestamp(T0.0 + idle), &mut rig.events);
+    rig.feed("1mred");
+    assert_eq!(rig.texts(id(1)), ["x"]);
+    let rows = rig.all_rows(id(2));
+    let (text, style) = rows[0].styled().next().expect("a run");
+    assert_eq!((text, style.fg), ("red", Color::Indexed(1)));
+    assert_eq!(desyncs(&rig.events), []);
+}
+
 // ---- 13. verified and unverified ---------------------------------------------------------
 
 #[test]
@@ -1283,6 +1312,29 @@ fn a_prompt_level_shell_gets_command_blocks_with_exit_unknown() {
     let cwd = command.cwd.expect("the cwd");
     assert_eq!((cwd.value.as_str(), cwd.trust), ("C:\\", Trust::Unverified));
     assert_eq!(rig.entry(id(5)).envelope.lifecycle, BlockLifecycle::Active);
+}
+
+#[test]
+fn a_region_that_gets_output_again_continues_on_a_clean_screen() {
+    let mut rig = Rig::new(40, 6);
+    rig.feed([v("P"), "$ ".into()].concat());
+    let outer = id(1);
+    // Another shell reports a prompt while the verified shell is at its own: its blocks are
+    // siblings, and the outer prompt region stays open underneath (crate docs, rule 7).
+    rig.feed([o("A;aid=5"), "sub$ ".into()].concat());
+    let inner = id(2);
+    assert_eq!(rig.stored(outer), ["$"], "the outer rows were stored at the hand-over");
+    assert_eq!(rig.texts(inner), ["sub$"]);
+    // The verified shell speaks again: the inner prompt closes and the outer one resumes.
+    rig.feed([v("I"), "ls".into()].concat());
+    assert_eq!(rig.kinds(), [Prompt, Prompt]);
+    assert_eq!(rig.entry(inner).envelope.lifecycle, BlockLifecycle::Finished);
+    assert_eq!(rig.entry(outer).envelope.lifecycle, BlockLifecycle::Active);
+    assert_eq!(rig.texts(outer), ["$", "ls"], "history, then the fresh screen");
+    let (block, row, cursor) = rig.engine.cursor().expect("a cursor");
+    assert_eq!((block, row, cursor.col), (outer, 1, 2));
+    assert_eq!(rig.texts(inner), ["sub$"]);
+    assert_eq!(desyncs(&rig.events), []);
 }
 
 #[test]

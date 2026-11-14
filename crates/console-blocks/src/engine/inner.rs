@@ -98,6 +98,9 @@ pub(crate) struct Inner<V, S> {
     scroll_pending: bool,
     /// The screen is about to report that it cleared its history (ED 3).
     expect_cleared: bool,
+    /// The idle period passed while the stream was inside a sequence or a character: the
+    /// block is split as soon as that is complete, so that its last bytes stay with it.
+    idle_split_pending: bool,
 
     pending_rows: Option<PendingRows>,
     pending_alt: bool,
@@ -156,6 +159,7 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
             clear_watch: false,
             scroll_pending: false,
             expect_cleared: false,
+            idle_split_pending: false,
             pending_rows: None,
             pending_alt: false,
             bell: false,
@@ -399,7 +403,7 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
 
     /// End of a public call: mode changes, the bell, and the row events that are due.
     pub(crate) fn finish_call(&mut self, cx: &mut Cx<'_>) {
-        self.clean_if_due(cx);
+        self.settle(cx);
         let modes = self.screen.modes();
         if !modes.synchronized_update {
             self.sync_deadline = None;
@@ -667,9 +671,9 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
     pub(crate) fn on_vt(&mut self, bytes: &[u8], counted: bool, cx: &mut Cx<'_>) {
         let mut rest = bytes;
         while !rest.is_empty() {
-            self.clean_if_due(cx);
+            self.settle(cx);
             let stop_at = StopAt {
-                safe: self.clean_pending && !self.screen_alt,
+                safe: self.idle_split_pending || (self.clean_pending && !self.screen_alt),
                 loud: self.owner.is_none() && !self.alt(),
                 draw: self.clear_watch && !self.alt(),
             };
@@ -690,12 +694,20 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
                 None => self.run(head, scan, counted, cx),
             }
         }
-        self.clean_if_due(cx);
+        self.settle(cx);
     }
 
-    /// Cleans the primary grid if that is due and possible now.
-    fn clean_if_due(&mut self, cx: &mut Cx<'_>) {
-        if self.clean_pending && !self.screen_alt && self.watch.at_safe_point() {
+    /// Does what had to wait for the stream to be between sequences and characters: the
+    /// idle split, and cleaning the primary grid for the next region.
+    fn settle(&mut self, cx: &mut Cx<'_>) {
+        if !self.watch.at_safe_point() {
+            return;
+        }
+        if mem::take(&mut self.idle_split_pending) {
+            self.seg_handle(SegInput::IdleTimeout, cx);
+            self.after_boundary(cx);
+        }
+        if self.clean_pending && !self.screen_alt {
             self.clean(cx);
         }
     }
@@ -921,7 +933,7 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
             }
         }
         // A marker is always between sequences: the next region finds its screen ready.
-        self.clean_if_due(cx);
+        self.settle(cx);
     }
 
     fn ignored(&mut self, source: MarkerSource, cx: &mut Cx<'_>) {
@@ -942,7 +954,8 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
     /// While not integrated, an open block is split after the idle period (spec §5.4).
     fn idle_deadline(&self) -> Option<Timestamp> {
         let open = self.seg.state().depth == 0 && self.doc.innermost_region().is_some();
-        open.then(|| after(self.last_output.unwrap_or_default(), self.config.idle_timeout))
+        (open && !self.idle_split_pending)
+            .then(|| after(self.last_output.unwrap_or_default(), self.config.idle_timeout))
     }
 
     pub(crate) fn next_deadline(&self) -> Option<Timestamp> {
@@ -959,8 +972,7 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
             self.sync_deadline = None;
         }
         if self.idle_deadline().is_some_and(|deadline| deadline <= cx.now) {
-            self.seg_handle(SegInput::IdleTimeout, cx);
-            self.after_boundary(cx);
+            self.idle_split_pending = true;
         }
         self.finish_call(cx);
     }
@@ -987,6 +999,7 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
     /// The child exited or the PTY was lost: everything closes (spec §5.4).
     pub(crate) fn end(&mut self, cx: &mut Cx<'_>) {
         self.deferred = 0;
+        self.idle_split_pending = false;
         // Cancel a sequence or character that was cut off. What the screen makes of it (a
         // replacement character) still belongs to the region that received the bytes.
         self.watch.cancel();

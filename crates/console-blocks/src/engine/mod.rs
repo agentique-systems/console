@@ -102,6 +102,10 @@
 //! the owner hands the grid over although its block stays open: its rows are stored, and if
 //! it receives output again later it continues on a clean grid.
 //!
+//! **Idle split.** Without integration a block is split after the idle period (spec §5.4).
+//! If the stream stopped inside an escape sequence or a UTF-8 character, the split waits
+//! for its last byte, so that no character is torn between two blocks.
+//!
 //! # Clear (spec §5.5 item 4, ADR-021 §3)
 //!
 //! ED 2, ED 3, and RIS are found at their final byte and reported to segmentation *before*
@@ -155,6 +159,30 @@
 //!   [`SessionEngine::evict`].
 //! * **No panic** on any byte sequence; no reply but those of the VT adapter's policy
 //!   (spec §13.2).
+//!
+//! # Requested from `console-terminal`
+//!
+//! [`VtScreen`] applies bytes but does not say where in the stream things happen, so the
+//! engine runs a second, small parser over the same bytes (`watch.rs`) and cleans the grid
+//! with escape sequences. These additions to the trait would replace both:
+//!
+//! ```text
+//! /// What `feed` stopped in front of. The sequence's final byte is the next byte.
+//! enum ScreenStop { AltScreen { enter: bool }, Clear { scrollback: bool }, Reset }
+//! /// Things that happened inside the consumed bytes, in order.
+//! enum ScreenNote { Title(Option<String>), TitlePushed, TitlePopped, Bell }
+//! struct Fed { consumed: usize, stop: Option<ScreenStop>,
+//!              moved_or_wrote: bool,   // not only modes, pen, queries, strings ("loud")
+//!              wrote_cell: bool }      // a visible character cell was written ("draws")
+//!
+//! fn feed(&mut self, bytes: &[u8]) -> Fed;       // also returns before such a final byte
+//! fn feed_final(&mut self, byte: u8);            // lets the stopped sequence happen
+//! fn take_notes(&mut self) -> Vec<ScreenNote>;
+//! /// Primary grid blank, cursor home, full scroll region, origin mode off. Modes, pen,
+//! /// character sets, tab stops, and the saved cursor are untouched. Not during a sequence.
+//! fn clean_primary(&mut self);
+//! fn at_sequence_boundary(&self) -> bool;        // between sequences and characters
+//! ```
 
 mod inner;
 mod marker;
