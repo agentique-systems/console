@@ -39,7 +39,7 @@ Status: `todo` → `running` → `review` → `merged` (or `blocked`). One row p
 | M0-L4 | lead | GPUI pin (ADR-016) | merged | main | resolve only; build in M0-07 |
 | M0-01 | crate-implementer | `console-platform::ipc` — named pipe / Unix socket endpoint | **merged** (166f73d) | removed | APPROVE_WITH_FOLLOWUPS, 6 fixed in round 1; gate + both cross checks passed on main |
 | M0-02 | crate-implementer | `console-platform` dirs, single instance, detached spawn | fix round 1 | worktree-agent-aa7bbdf97b5ad7d59 | APPROVE_WITH_FOLLOWUPS; 7 follow-ups sent back (suspended-child leak, broker plan integrity, SID hash in mutex, ADR-019 alignment) |
-| M0-03 | crate-implementer | VT-library comparison spike → ADR-011 | running | worktree | |
+| M0-03 | crate-implementer | VT-library comparison spike → ADR-011 | review | worktree-agent-a8a0574be30aaa3b7 | pending |
 | M0-04 | crate-implementer | ConPTY evaluation spike → ADR-015 | **merged** (1aae1e7) | removed | APPROVE_WITH_FOLLOWUPS; gate + both cross checks passed on main; ADR-015 accepted |
 | M0-05 | crate-implementer | `console-store` skeleton + `console-platform::fs` | review | worktree-agent-aef2e69f3a1eefa73 | pending |
 | M0-06 | crate-implementer | `consoled` skeleton + `console-client` + toy resource | todo (needs 01, 02) | | |
@@ -135,3 +135,4 @@ gated again on `main` (authoritative); results of M0-07 and M0-01 were re-gated 
 - F-19 (M0-08 report): protobuf meets M-03 (24-row delta encode+decode p95 28–41 µs, 3–4 % of 1 ms, pipe I/O excluded; shared machine). `STREAM_FRAME_TARGET_LEN` = 64 KiB added to the protocol; baselines must be re-taken on quiet hardware; a p95 gate needs the median of three runs. Hook false positive: the guard splits on `;` inside quoted arguments and matches command names inside quoted text.
 - F-20 (M1-01 report): decide the Scenario M rule for `clear` typed as a command (ED 2/3 between `C` and `D`); accept `CommandLine { text, truncated }` and per-field trust (`Labeled<T>`).
 - F-21: the machine is used interactively by the human (a full-screen game ran during UI measurements; the M1-05 demo took focus). Binding do-not-disturb rule added to `wp/COMMON.md`.
+- F-22 (M0-03 report, pending review): both VT backends run behind `VtScreen` (conformance: alacritty 44/47, ghostty 45/47). ADR-011 (Proposed) recommends `alacritty_terminal` for M1–M3 and a re-decision before M4: libghostty-vt is the better emulator (grapheme clustering, far lower resident memory) but needs Zig and network downloads at build time, a binding published the same day, a `!Send` handle, and has no API for scrolled-off rows. Six `alacritty_terminal`/`vte` defects are worked around in the adapter. Zig 0.17.1 (399 MB + 96 MB zip) remains in `%LOCALAPPDATA%\console-tools\`.
