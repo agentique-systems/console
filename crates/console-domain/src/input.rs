@@ -238,13 +238,31 @@ pub enum InputEvent {
     Key(KeyEvent),
     /// Text committed by an input method (spec §8.4).
     Text(String),
-    /// Pasted text. The session host sanitizes it and wraps it in bracketed-paste markers when
-    /// the program enabled them (spec §4.6, §12.2).
-    Paste(String),
+    /// One part of a paste (spec §4.6, §12.2).
+    Paste(PastePart),
     /// A mouse event.
     Mouse(MouseEvent),
     /// The client's focus on the live cell was gained (`true`) or lost.
     Focus(bool),
+}
+
+/// One part of a paste. A paste larger than a frame is sent in several parts; one that fits is
+/// one part with both `first` and `last` set.
+///
+/// The parts of a paste are consecutive in the kernel session's input order: nothing else is
+/// written between the first and the last part. The session host treats the parts as one text:
+/// it sanitizes the whole paste (a sequence split between two parts is still removed, spec
+/// §12.2) and writes one bracketed-paste start before the first part and one end after the last
+/// when the program enabled bracketed paste (spec §4.6). A paste whose sender went away is ended
+/// by an empty part with only `last` set.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PastePart {
+    /// The text of this part. Newlines and controls are the session host's to sanitize.
+    pub text: String,
+    /// This part starts the paste.
+    pub first: bool,
+    /// This part ends the paste.
+    pub last: bool,
 }
 
 /// Why an input event was refused.
@@ -256,7 +274,7 @@ pub enum InputError {
     /// Key or input-method text is too long or contains control characters.
     #[error("invalid text")]
     BadText,
-    /// Pasted or committed text is empty.
+    /// Committed text, or a paste part other than an ending one, is empty.
     #[error("empty text")]
     Empty,
     /// A press or release without a button, or a position outside the largest screen.
@@ -267,9 +285,9 @@ pub enum InputError {
 impl InputEvent {
     /// Checks the event: character keys are not controls, function keys are F1–F35, key text
     /// is at most [`MAX_KEY_TEXT_BYTES`] and input-method text is non-empty, both without
-    /// control characters; paste is non-empty (its controls are the session host's to sanitize,
-    /// spec §12.2); mouse presses and releases name a button and positions fit the largest
-    /// terminal.
+    /// control characters; a paste part is non-empty unless it only ends a paste (its controls
+    /// are the session host's to sanitize, spec §12.2); mouse presses and releases name a button
+    /// and positions fit the largest terminal.
     pub fn validate(&self) -> Result<(), InputError> {
         match self {
             InputEvent::Key(key) => {
@@ -290,8 +308,9 @@ impl InputEvent {
                     return Err(InputError::BadText);
                 }
             }
-            InputEvent::Paste(text) => {
-                if text.is_empty() {
+            InputEvent::Paste(part) => {
+                let only_ends = part.last && !part.first;
+                if part.text.is_empty() && !only_ends {
                     return Err(InputError::Empty);
                 }
             }
@@ -363,8 +382,20 @@ mod tests {
         assert_eq!(InputEvent::Text(String::new()).validate(), Err(InputError::Empty));
         assert_eq!(InputEvent::Text("a\nb".into()).validate(), Err(InputError::BadText));
         // Paste may hold newlines and controls; the session host sanitizes it (spec §12.2).
-        assert_eq!(InputEvent::Paste("line 1\nline 2\u{1b}[201~".into()).validate(), Ok(()));
-        assert_eq!(InputEvent::Paste(String::new()).validate(), Err(InputError::Empty));
+        let whole = |text: &str| {
+            InputEvent::Paste(PastePart { text: text.into(), first: true, last: true })
+        };
+        assert_eq!(whole("line 1\nline 2\u{1b}[201~").validate(), Ok(()));
+        assert_eq!(whole("").validate(), Err(InputError::Empty));
+        // A paste larger than a frame comes in parts; an empty last part ends an abandoned one.
+        let part = |text: &str, first, last| {
+            InputEvent::Paste(PastePart { text: text.into(), first, last })
+        };
+        assert_eq!(part("a", true, false).validate(), Ok(()));
+        assert_eq!(part("b", false, false).validate(), Ok(()));
+        assert_eq!(part("", false, true).validate(), Ok(()));
+        assert_eq!(part("", false, false).validate(), Err(InputError::Empty));
+        assert_eq!(part("", true, false).validate(), Err(InputError::Empty));
         let click = MouseEvent {
             action: MouseAction::Press,
             button: Some(MouseButton::Left),

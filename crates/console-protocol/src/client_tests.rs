@@ -51,6 +51,8 @@ fn every_request() -> Vec<Request> {
         Request::SubscribeKernelSessions(Default::default()),
         Request::UnsubscribeKernelSessions(Default::default()),
         Request::FetchOutput(Default::default()),
+        Request::DaemonStatus(Default::default()),
+        Request::StopDaemon(Default::default()),
     ]
 }
 
@@ -74,6 +76,8 @@ fn every_answer() -> Vec<Answer> {
         Answer::InputAccepted(Default::default()),
         Answer::DocumentSubscribed(Default::default()),
         Answer::OutputLines(Default::default()),
+        Answer::DaemonStatus(Default::default()),
+        Answer::DaemonStopping(Default::default()),
         Answer::SnapshotPage(Default::default()),
         Answer::Delta(Default::default()),
         Answer::Screen(Default::default()),
@@ -117,7 +121,10 @@ fn every_request_has_exactly_one_kind_of_reply_or_an_error() {
 fn mutating_requests_and_only_they_carry_an_operation_id() {
     // Spec §7.5: mutating requests carry an operation ID.
     let mutating: Vec<bool> = every_request().iter().map(is_mutating).collect();
-    assert_eq!(mutating.iter().filter(|m| **m).count(), 25);
+    assert_eq!(mutating.iter().filter(|m| **m).count(), 26);
+    assert!(is_mutating(&Request::StopDaemon(Default::default())));
+    assert!(!is_mutating(&Request::DaemonStatus(Default::default())));
+    assert!(is_mutating(&Request::SetPaneState(Default::default())));
     assert!(is_mutating(&Request::Input(Default::default())), "typing twice must be impossible");
     assert!(!is_mutating(&Request::FetchOutput(Default::default())));
 
@@ -172,6 +179,55 @@ fn client_and_daemon_of_this_build_agree_and_accept_their_kinds() {
     let host = hello(ClientKind::Host, "0.1.0", CLIENT_SUPPORTED, &[]);
     assert!(accept_hello(&host, DAEMON_SUPPORTED, ACCEPTED_KINDS).is_err());
     assert_eq!(IDEMPOTENCY_WINDOW.as_secs(), 300);
+}
+
+#[test]
+fn daemon_control_and_pane_state_have_their_replies() {
+    // Spec §6.1 `console daemon status|stop`, F-044.
+    assert_eq!(
+        expected_reply(&Request::DaemonStatus(Default::default())),
+        Some(Reply::DaemonStatus)
+    );
+    assert_eq!(
+        expected_reply(&Request::StopDaemon(Default::default())),
+        Some(Reply::DaemonStopping)
+    );
+    // Pane state is outside the view's revision: its reply carries no view.
+    assert_eq!(expected_reply(&Request::SetPaneState(Default::default())), Some(Reply::Done));
+    // The kernel-session list streams after the reply, one session per frame.
+    assert_eq!(
+        expected_reply(&Request::SubscribeKernelSessions(Default::default())),
+        Some(Reply::Done)
+    );
+    let status = pb::DaemonStatusReply {
+        daemon_version: "0.2.0".into(),
+        channel: "dev".into(),
+        instance_id: vec![7; 16],
+        uptime_ms: 1_000,
+        clients: 2,
+        kernel_sessions: 3,
+    };
+    let answer = Answer::DaemonStatus(status.clone());
+    assert!(answers(&Request::DaemonStatus(Default::default()), &answer));
+    assert_eq!(pb::DaemonStatusReply::decode(status.encode_to_vec().as_slice()).unwrap(), status);
+}
+
+#[test]
+fn list_pages_fit_their_budget_and_never_come_back_empty() {
+    // Spec §7.2: every reply fits one frame. Items are bounded; pages stop at a budget.
+    let item = |n: usize| crate::common::pb::Surface { title: "s".repeat(n), ..Default::default() };
+    let items: Vec<_> = (0..100).map(|_| item(1_000)).collect();
+    let (page, more) = take_page(items.clone(), 0, 10_000);
+    assert!(more);
+    assert!(!page.is_empty() && page.len() < 10, "{} items", page.len());
+    let (page, more) = take_page(items.clone(), 5, 1 << 20);
+    assert_eq!((page.len(), more), (5, true));
+    let (page, more) = take_page(items, 0, 1 << 20);
+    assert_eq!((page.len(), more), (100, false));
+    let (page, more) = take_page(vec![item(50_000)], 0, 100);
+    assert_eq!((page.len(), more), (1, false), "one item always goes out");
+    let (page, more) = take_page(Vec::<crate::common::pb::Surface>::new(), 0, 100);
+    assert!(page.is_empty() && !more);
 }
 
 fn busy_document() -> (Document, Vec<Delta>) {

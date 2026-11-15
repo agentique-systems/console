@@ -16,9 +16,10 @@ pub mod lifecycle;
 
 use std::collections::BTreeMap;
 
-use crate::env::EnvPath;
+use crate::env::{EnvPath, PathError};
 use crate::ids::{DocumentId, KernelSessionId, PaneId, ProfileId, SurfaceId, ViewId, WorkspaceId};
 use crate::kernel::{KernelSession, is_valid_name};
+use crate::limits::{MAX_VIEWS_PER_WORKSPACE, MAX_WORKSPACE_ROOTS};
 use crate::time::Timestamp;
 
 pub use layout::{
@@ -39,6 +40,12 @@ pub enum EditError {
     /// A name is too long or contains control characters (spec §12.2).
     #[error("invalid name")]
     InvalidName,
+    /// A workspace root is not a valid path.
+    #[error(transparent)]
+    InvalidPath(PathError),
+    /// A bound of [`crate::limits`] would be exceeded.
+    #[error("too many {0}")]
+    Limit(&'static str),
     /// The layout operation itself was invalid.
     #[error(transparent)]
     Layout(#[from] LayoutError),
@@ -74,8 +81,26 @@ pub struct Workspace {
 impl Workspace {
     /// A new workspace at revision 1 with no views.
     pub fn new(id: WorkspaceId, name: String, roots: Vec<EnvPath>) -> Result<Self, EditError> {
-        check_name(&name)?;
-        Ok(Self { id, name, roots, views: Vec::new(), revision: 1 })
+        let workspace = Self { id, name, roots, views: Vec::new(), revision: 1 };
+        workspace.validate()?;
+        Ok(workspace)
+    }
+
+    /// Checks the name, at most [`MAX_WORKSPACE_ROOTS`] valid roots, and at most
+    /// [`MAX_VIEWS_PER_WORKSPACE`] views listed once each, so a workspace fits one frame.
+    pub fn validate(&self) -> Result<(), EditError> {
+        check_name(&self.name)?;
+        if self.roots.len() > MAX_WORKSPACE_ROOTS {
+            return Err(EditError::Limit("workspace roots"));
+        }
+        for root in &self.roots {
+            root.validate().map_err(EditError::InvalidPath)?;
+        }
+        let unique: std::collections::BTreeSet<_> = self.views.iter().collect();
+        if self.views.len() > MAX_VIEWS_PER_WORKSPACE || unique.len() != self.views.len() {
+            return Err(EditError::Limit("views in the workspace"));
+        }
+        Ok(())
     }
 
     /// Renames the workspace at `expected_revision`.
@@ -87,12 +112,17 @@ impl Workspace {
         Ok(())
     }
 
-    /// Appends a newly created view to the sidebar order.
-    pub fn add_view(&mut self, view: ViewId) {
-        if !self.views.contains(&view) {
-            self.views.push(view);
-            self.revision += 1;
+    /// Appends a newly created view to the sidebar order; at most [`MAX_VIEWS_PER_WORKSPACE`].
+    pub fn add_view(&mut self, view: ViewId) -> Result<(), EditError> {
+        if self.views.contains(&view) {
+            return Ok(());
         }
+        if self.views.len() >= MAX_VIEWS_PER_WORKSPACE {
+            return Err(EditError::Limit("views in the workspace"));
+        }
+        self.views.push(view);
+        self.revision += 1;
+        Ok(())
     }
 }
 
@@ -108,8 +138,9 @@ pub struct View {
     pub name: String,
     /// The layout; `None` when the view has no panes.
     pub layout: Option<LayoutNode>,
-    /// Bumped by every committed change; the concurrency token of layout transactions
-    /// (spec §3.9).
+    /// Bumped by every committed change of the layout's structure and of the view's name and
+    /// archive state; the concurrency token of layout transactions (spec §3.9). Pane state
+    /// (scroll anchor, follow mode, draft) is outside it.
     pub revision: u64,
     /// When the view was closed. A closed view is archived for 7 days *(tunable)* (spec §3.10).
     pub archived_at: Option<Timestamp>,
@@ -137,8 +168,10 @@ impl View {
     }
 
     /// Applies one layout transaction (spec §3.9): replaces the layout at `expected_revision`.
-    /// A stale revision is rejected; the new layout must be in canonical form. No layout
-    /// transaction starts, suspends, or ends a kernel session.
+    /// A stale revision is rejected; the new layout must be in canonical form. A pane whose ID
+    /// and surface survive keeps its current state; the given state applies to new panes and to
+    /// panes whose surface was replaced. No layout transaction starts, suspends, or ends a
+    /// kernel session.
     pub fn apply_layout(
         &mut self,
         expected_revision: u64,
@@ -160,8 +193,11 @@ impl View {
         check_revision(expected_revision, self.revision)?;
         let mut draft = self.layout.clone();
         let value = edit(&mut draft)?;
-        if let Some(layout) = &draft {
+        if let Some(layout) = &mut draft {
             layout.validate()?;
+            if let Some(current) = &self.layout {
+                keep_pane_state(current, layout);
+            }
         }
         self.layout = draft;
         self.revision += 1;
@@ -169,8 +205,9 @@ impl View {
     }
 
     /// Records a pane's per-placement state (spec §2.1 "Pane", §3.3): scroll anchor, follow
-    /// mode, and input draft. Not a layout transaction: it carries no expected revision (the
-    /// state is the pane's own, last writer wins) but bumps the revision like every change.
+    /// mode, and input draft. Not a layout transaction: it carries no revision and leaves the
+    /// view's revision alone, so saving a draft never makes a layout transaction stale. Last
+    /// writer wins.
     pub fn set_pane_state(
         &mut self,
         pane: PaneId,
@@ -178,17 +215,17 @@ impl View {
         follow: bool,
         draft: String,
     ) -> Result<(), EditError> {
-        let revision = self.revision;
-        self.edit_layout(revision, |layout| {
-            let slot = layout
-                .as_mut()
-                .and_then(|l| l.pane_mut(pane))
-                .ok_or(LayoutError::PaneNotFound(pane))?;
-            slot.scroll = scroll;
-            slot.follow = follow;
-            slot.draft = draft;
-            Ok(())
-        })
+        let slot = self
+            .layout
+            .as_mut()
+            .and_then(|l| l.pane_mut(pane))
+            .ok_or(EditError::Layout(LayoutError::PaneNotFound(pane)))?;
+        let state = Pane { scroll, follow, draft, ..slot.clone() };
+        if !state.has_valid_draft() {
+            return Err(EditError::Limit("bytes in the pane draft"));
+        }
+        *slot = state;
+        Ok(())
     }
 
     /// Renames the view at `expected_revision`.
@@ -271,6 +308,17 @@ impl Surface {
         self.kernel = Some(kernel.id());
         self.revision += 1;
         Ok(())
+    }
+}
+
+/// Copies the state of every pane of `current` whose ID and surface survive in `next`.
+fn keep_pane_state(current: &LayoutNode, next: &mut LayoutNode) {
+    for pane in current.panes() {
+        if let Some(slot) = next.pane_mut(pane.id).filter(|slot| slot.surface == pane.surface) {
+            slot.scroll = pane.scroll;
+            slot.follow = pane.follow;
+            slot.draft.clone_from(&pane.draft);
+        }
     }
 }
 

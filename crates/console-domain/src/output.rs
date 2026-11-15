@@ -16,7 +16,8 @@ use crate::limits::{MAX_LINK_URI_BYTES, MAX_LINKS_PER_LINE, MAX_TEXT_BYTES, has_
 /// count, byte count, longest line in cells").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct OutputSize {
-    /// Lines appended so far. Line indexes are `0..lines`.
+    /// Line segments appended so far. Line indexes are `0..lines` and count segments (see
+    /// [`LogicalLine`]).
     pub lines: u64,
     /// UTF-8 bytes of text appended so far, removed lines included.
     pub bytes: u64,
@@ -299,7 +300,8 @@ impl StyledText {
 
 /// One logical line of output (spec §7.4 kind 2): soft-wrapped rows joined, with styles and
 /// hyperlinks. A logical line longer than [`MAX_TEXT_BYTES`] is carried as several segments;
-/// each segment but the last has `continues` set.
+/// each segment but the last has `continues` set, and a client joins them for wrapping, copy,
+/// and search. Line indexes count segments.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct LogicalLine {
     /// The text of this segment.

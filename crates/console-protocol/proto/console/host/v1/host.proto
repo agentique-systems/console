@@ -4,8 +4,8 @@
 // Connection. The session host exposes one private endpoint (spec §6.3, §7.1); the daemon
 // connects to it, at the host's start and again after a daemon restart or upgrade (spec §6.8,
 // §10.4). The host speaks first with `hello` (client kind HOST); the daemon answers
-// `hello_ack` (its version, channel, and instance ID) or `error`. The host then sends `status`,
-// and the daemon answers with `ack` (what it has stored) and `credit`.
+// `hello_ack` (its version, channel, and instance ID) or `error`. The host then sends `status`
+// and `credit`; the daemon answers with `ack` (what it has stored) and `credit`.
 //
 // Reliability. Host messages that change the daemon's record of the kernel session are
 // *reliable*: they carry `seq` 1, 2, 3, … for the host's whole lifetime, across daemon
@@ -14,13 +14,28 @@
 // unacknowledged reliable message within its budget (spec §10.3: 8 MB) and, on a new
 // connection, resends those after the daemon's `ack`, in order. A receiver ignores a reliable
 // message it already has (seq <= last received) and treats a gap as a protocol error. All
-// other host messages carry `seq` 0.
+// other host messages carry `seq` 0. The daemon's store persists the acknowledged
+// `through_seq` atomically with the data it covers.
 //
-// Flow control (spec §6.5). Each side grants the other credit in bytes with `credit`; grants
-// add up. Every message after the handshake counts its encoded length (frame header excluded)
-// against the receiver's credit, except `hello`, `hello_ack`, `error`, `status`, `credit`, and
-// `ack`. A host without credit stops reading the pseudoterminal (output lines are never
-// dropped) and keeps only the latest screen state; a daemon without credit holds its input.
+// Resume. `status` names the run the kernel is executing (handed over, started or not) and the
+// last input sequence number applied. The daemon sends no `submit_run` before it has received
+// every reliable message below `status.next_seq`. A `submit_run` for the run the host handed
+// over last is ignored, so the daemon may repeat it after a reconnect without a second
+// execution (spec §3.6 "No hidden replay"); a `submit_run` for another run while one is in
+// progress is a protocol error. Input sequence numbers continue from `last_input_seq` (spec
+// §4.6); the host ignores input whose sequence number is not greater than the last applied.
+//
+// Flow control (spec §6.5). Credit bounds data, never control. Only `output` and `screen`
+// count against the credit the daemon grants the host, and only `input` against the credit the
+// host grants the daemon; every other message is exempt. A message counts its encoded length
+// (frame header excluded). Credit starts at zero on every connection: the host grants its
+// initial window right after `status`, the daemon right after its `ack`. Every grant is at least
+// the frame limit (1 MiB), so the next data message always fits once a grant arrives, and a
+// grant never waits for a message from the peer: the daemon grants as soon as it has flushed
+// what it holds, the host as soon as it has written input to the pseudoterminal. A host without
+// credit stops reading the pseudoterminal (output lines are never dropped) and keeps only the
+// latest screen state; a daemon without credit holds its input. A reliable control message
+// still waits for the reliable messages before it (order), which wait only for such grants.
 //
 // Evolution rules: see console/common/v1/common.proto. A daemon supports the current and the
 // previous host protocol major, so a new daemon reconnects to old hosts (spec §6.8).
@@ -85,9 +100,13 @@ message HostStatus {
   // The `seq` the host's next new reliable message will carry.
   uint64 next_seq = 3;
   console.common.v1.TerminalSize size = 4;
+  // The run handed to the kernel and not yet finished, started or not; empty when none.
+  bytes run = 5;
+  // The last input sequence number applied (0: none).
+  uint64 last_input_seq = 6;
 }
 
-// Grants the receiver this many more bytes of credit.
+// Grants the receiver this many more bytes of credit; at least 1 MiB (the frame limit).
 message Credit {
   uint64 bytes = 1;
 }
@@ -109,7 +128,8 @@ message Launch {
   bytes raw_run = 3;
 }
 
-// Hands the next run to the kernel (spec §3.6: only when the kernel is idle).
+// Hands the next run to the kernel (spec §3.6: only when the kernel is idle). Repeating it for
+// the run handed over last is ignored; another run while one is in progress is a protocol error.
 message SubmitRun {
   bytes run = 1;
   // Exactly the text to execute (spec P-05).
@@ -118,7 +138,7 @@ message SubmitRun {
 
 // An input event for the running run, in the kernel session's input order (spec §4.6). The
 // host encodes it with the terminal's current modes (spec §5.5) and drops it when `run` is not
-// running any more.
+// running any more, or when `seq` is not greater than the last one applied.
 message Input {
   bytes run = 1;
   uint64 seq = 2;

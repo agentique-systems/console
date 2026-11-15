@@ -128,11 +128,11 @@ fn a_restarted_daemon_resumes_after_what_it_stored() {
 }
 
 #[test]
-fn credit_is_granted_in_bytes_and_spent_by_messages() {
-    // Spec §6.3, §6.5: credit-based flow control; out of credit, the sender holds back.
+fn credit_is_granted_in_bytes_and_spent_by_data() {
+    // Spec §6.3, §6.5: credit-based flow control; out of credit, the sender holds data back.
     let mut credit = Credit::new();
-    assert!(!credit.try_spend(1));
-    credit.grant(DAEMON_UNFLUSHED_BUDGET);
+    assert!(!credit.try_spend(1), "credit starts at zero on every connection");
+    credit.grant(DAEMON_UNFLUSHED_BUDGET).unwrap();
     let batch = 64 * 1024;
     let mut sent = 0;
     while credit.try_spend(batch) {
@@ -140,21 +140,114 @@ fn credit_is_granted_in_bytes_and_spent_by_messages() {
     }
     assert_eq!(sent, DAEMON_UNFLUSHED_BUDGET);
     assert_eq!(credit.available(), 0);
-    credit.grant(batch);
-    assert!(credit.try_spend(batch));
-    credit.grant(u64::MAX);
-    credit.grant(u64::MAX);
+    // Every grant is at least the frame limit, so the next data message always fits.
+    assert_eq!(credit.grant(batch), Err(SmallGrant(batch)));
+    assert_eq!(credit.available(), 0);
+    credit.grant(MIN_CREDIT_GRANT).unwrap();
+    let largest_frame = u64::try_from(crate::common::MAX_FRAME_LEN).unwrap();
+    assert!(credit.try_spend(largest_frame));
+    credit.grant(u64::MAX).unwrap();
+    credit.grant(u64::MAX).unwrap();
     assert_eq!(credit.available(), u64::MAX, "grants saturate");
+    assert_eq!(HOST_UNACKED_BUDGET, 8 * 1024 * 1024);
+}
 
-    // Which messages count.
+#[test]
+fn credit_bounds_data_and_never_blocks_control() {
+    // Daemon to host: only input counts. An interrupt or kill reaches a program that reads no
+    // input, and a run is handed over even when input is held back.
+    assert!(daemon_message_uses_credit(&DaemonBody::Input(Default::default())));
+    for control in [
+        DaemonBody::Launch(Default::default()),
+        DaemonBody::SubmitRun(Default::default()),
+        DaemonBody::Resize(Default::default()),
+        DaemonBody::Interrupt(Default::default()),
+        DaemonBody::Terminate(Default::default()),
+        DaemonBody::Kill(Default::default()),
+        DaemonBody::WatchScreen(Default::default()),
+        DaemonBody::Credit(Default::default()),
+        DaemonBody::Ack(Default::default()),
+        DaemonBody::Error(Default::default()),
+        DaemonBody::HelloAck(Default::default()),
+    ] {
+        assert!(!daemon_message_uses_credit(&control), "{control:?}");
+    }
+    // Host to daemon: only output and screen count; run events and status never wait for it.
     let output = HostBody::try_from(&events()[2]).unwrap();
     assert!(host_message_uses_credit(&output));
     assert!(host_message_uses_credit(&HostBody::Screen(Default::default())));
-    assert!(!host_message_uses_credit(&HostBody::Credit(pb::Credit { bytes: 1 })));
-    assert!(!host_message_uses_credit(&HostBody::Status(pb::HostStatus::default())));
-    assert!(daemon_message_uses_credit(&DaemonBody::Input(Default::default())));
-    assert!(!daemon_message_uses_credit(&DaemonBody::Ack(pb::Ack { through_seq: 1 })));
-    assert_eq!(HOST_UNACKED_BUDGET, 8 * 1024 * 1024);
+    for (i, event) in events().iter().enumerate().filter(|(i, _)| ![2, 3, 4].contains(i)) {
+        let body = HostBody::try_from(event).unwrap();
+        assert!(!host_message_uses_credit(&body), "event {i}");
+    }
+    for control in [
+        HostBody::Hello(Default::default()),
+        HostBody::Status(Default::default()),
+        HostBody::Credit(Default::default()),
+    ] {
+        assert!(!host_message_uses_credit(&control));
+    }
+}
+
+#[test]
+fn host_status_tells_a_new_daemon_where_to_resume() {
+    // Spec §6.8, §10.4: the run handed to the kernel and the last input applied.
+    let run = RunId::new();
+    let status = HostStatus {
+        kernel_session: console_domain::ids::KernelSessionId::new(),
+        launched: true,
+        next_seq: 42,
+        size: TerminalSize::new(120, 30).unwrap(),
+        run: Some(run),
+        last_input_seq: 77,
+    };
+    let wire = pb::HostStatus::from(&status);
+    let decoded = pb::HostStatus::decode(wire.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(HostStatus::try_from(decoded), Ok(status));
+    let idle = HostStatus { run: None, ..status };
+    assert_eq!(HostStatus::try_from(pb::HostStatus::from(&idle)), Ok(idle));
+    let unlaunched = pb::HostStatus { launched: false, ..pb::HostStatus::from(&status) };
+    assert!(HostStatus::try_from(unlaunched).is_err(), "no run before launch");
+    let zero = pb::HostStatus { next_seq: 0, ..pb::HostStatus::from(&status) };
+    assert_eq!(HostStatus::try_from(zero), Err(ConvertError::OutOfRange("next_seq")));
+}
+
+#[test]
+fn a_repeated_submit_run_is_ignored_and_never_runs_twice() {
+    // Spec §3.6 "No hidden replay": after a reconnect the daemon may repeat `submit_run` for the
+    // run it handed over; the host executes it once.
+    let (a, b) = (RunId::new(), RunId::new());
+    let mut host = HandedRun::new();
+    assert_eq!(host.in_progress(), None);
+    assert_eq!(host.submit(a), Ok(Submission::Execute));
+    assert_eq!(host.in_progress(), Some(a), "what `status.run` reports");
+    assert_eq!(host.submit(a), Ok(Submission::AlreadyHandedOver));
+    // Another run while one is in progress is a protocol error (spec §3.6: one at a time).
+    assert_eq!(host.submit(b), Err(RunInProgress { current: a, submitted: b }));
+    host.finished(a);
+    assert_eq!(host.in_progress(), None);
+    assert_eq!(host.submit(a), Ok(Submission::AlreadyHandedOver), "a finished run is not rerun");
+    assert_eq!(host.submit(b), Ok(Submission::Execute));
+}
+
+#[test]
+fn input_sequence_numbers_continue_across_reconnects() {
+    // Spec §4.6: one monotonic sequence number per kernel session.
+    let mut old_daemon = InputSequence::continuing_after(0);
+    let mut host = InputSequence::continuing_after(0);
+    for _ in 0..3 {
+        let seq = old_daemon.assign();
+        assert!(host.accept(seq));
+    }
+    // The daemon restarts; the host reports `last_input_seq` 3 in its status.
+    let mut new_daemon = InputSequence::continuing_after(host.last());
+    let next = new_daemon.assign();
+    assert_eq!(next, 4);
+    assert!(host.accept(next));
+    // Nothing is typed twice: a number not above the last applied is ignored.
+    assert!(!host.accept(4));
+    assert!(!host.accept(2));
+    assert_eq!(host.last(), 4);
 }
 
 #[test]

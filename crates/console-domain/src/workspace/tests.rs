@@ -93,6 +93,85 @@ fn pane_state_is_per_placement_and_persisted_with_the_view() {
         "the other placement is untouched"
     );
     assert!(view.set_pane_state(PaneId::new(), None, true, String::new()).is_err());
+    let too_long = "x".repeat(crate::limits::MAX_DRAFT_BYTES + 1);
+    assert_eq!(
+        view.set_pane_state(panes[0], None, true, too_long),
+        Err(EditError::Limit("bytes in the pane draft"))
+    );
+}
+
+#[test]
+fn saving_pane_state_never_makes_a_layout_transaction_stale() {
+    let mut view = view_with(&[SurfaceId::new(), SurfaceId::new()]);
+    let based_on = view.revision;
+    let pane = view.panes()[0].id;
+    view.set_pane_state(pane, None, false, "git sta".into()).unwrap();
+    assert_eq!(view.revision, based_on, "pane state is outside the layout revision");
+    let other = view.panes()[1].id;
+    view.edit_layout(based_on, |l| l.as_mut().unwrap().remove(other).map(|_| ())).unwrap();
+}
+
+#[test]
+fn a_layout_transaction_keeps_the_state_of_surviving_panes() {
+    let (s1, s2, s3) = (SurfaceId::new(), SurfaceId::new(), SurfaceId::new());
+    let mut view = view_with(&[s1, s2]);
+    let (a, b) = (view.panes()[0].id, view.panes()[1].id);
+    view.set_pane_state(a, None, false, "cargo t".into()).unwrap();
+    view.set_pane_state(b, None, false, "ls".into()).unwrap();
+
+    // A client sends a layout built from its older copy: blank drafts, follow on, the second
+    // pane replaced by another surface, and a new pane.
+    let mut sent = view.layout.clone().unwrap();
+    for id in [a, b] {
+        let slot = sent.pane_mut(id).unwrap();
+        slot.draft.clear();
+        slot.follow = true;
+    }
+    sent.pane_mut(b).unwrap().surface = s3;
+    let fresh = Pane { draft: "new".into(), ..Pane::new(s1) };
+    sent.split(a, Edge::Bottom, fresh.clone()).unwrap();
+    view.apply_layout(view.revision, Some(sent)).unwrap();
+
+    let state = |id| view.layout.as_ref().unwrap().pane(id).unwrap().clone();
+    assert_eq!(
+        (state(a).draft.as_str(), state(a).follow),
+        ("cargo t", false),
+        "ID and surface survived"
+    );
+    assert_eq!(
+        (state(b).draft.as_str(), state(b).follow),
+        ("", true),
+        "surface replaced: the state given"
+    );
+    assert_eq!(state(fresh.id).draft, "new");
+}
+
+#[test]
+fn views_and_workspaces_are_bounded() {
+    let surfaces: Vec<SurfaceId> =
+        (0..crate::limits::MAX_PANES_PER_VIEW).map(|_| SurfaceId::new()).collect();
+    let mut view = view_with(&surfaces);
+    let first = view.panes()[0].id;
+    let err = view.edit_layout(view.revision, |l| {
+        l.as_mut().unwrap().split(first, Edge::Right, Pane::new(SurfaceId::new()))
+    });
+    assert_eq!(err, Err(EditError::Layout(LayoutError::Invalid("too many panes"))));
+
+    let roots = vec![EnvPath::Host(PathBuf::from("/srv")); crate::limits::MAX_WORKSPACE_ROOTS + 1];
+    assert_eq!(
+        Workspace::new(WorkspaceId::new(), "w".into(), roots),
+        Err(EditError::Limit("workspace roots"))
+    );
+    let bad_root = vec![EnvPath::Wsl { distro: "Ubuntu".into(), path: "relative".into() }];
+    assert!(matches!(
+        Workspace::new(WorkspaceId::new(), "w".into(), bad_root),
+        Err(EditError::InvalidPath(_))
+    ));
+    let mut ws = Workspace::new(WorkspaceId::new(), "w".into(), Vec::new()).unwrap();
+    for _ in 0..crate::limits::MAX_VIEWS_PER_WORKSPACE {
+        ws.add_view(ViewId::new()).unwrap();
+    }
+    assert_eq!(ws.add_view(ViewId::new()), Err(EditError::Limit("views in the workspace")));
 }
 
 #[test]
@@ -210,8 +289,8 @@ fn names_and_revisions_of_workspaces_views_and_surfaces() {
     assert_eq!(ws.rename(1, "x".into()), Err(EditError::StaleRevision { expected: 1, actual: 2 }));
     assert_eq!(ws.rename(2, "bad\u{1b}".into()), Err(EditError::InvalidName));
     let view = ViewId::new();
-    ws.add_view(view);
-    ws.add_view(view);
+    ws.add_view(view).unwrap();
+    ws.add_view(view).unwrap();
     assert_eq!(ws.views, vec![view]);
     assert!(
         Workspace::new(

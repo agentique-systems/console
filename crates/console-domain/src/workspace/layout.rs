@@ -12,12 +12,13 @@
 //! 2. no child of a split is a split with the same axis (nested same-axis splits are flattened);
 //! 3. the weights of a split are finite, positive, and sum to 1;
 //! 4. pane IDs are unique within the tree. (A *surface* may appear in several panes, §2.2.)
-//! 5. every pane's input draft is at most [`MAX_CELL_TEXT_BYTES`] and has no NUL.
+//! 5. every pane's input draft is at most [`MAX_DRAFT_BYTES`] and has no NUL;
+//! 6. the tree has at most [`MAX_PANES_PER_VIEW`] panes, so a view fits one frame.
 
 use std::collections::{BTreeSet, VecDeque};
 
 use crate::ids::{CellId, PaneId, SurfaceId};
-use crate::limits::MAX_CELL_TEXT_BYTES;
+use crate::limits::{MAX_DRAFT_BYTES, MAX_PANES_PER_VIEW};
 
 /// Tolerance for weight sums.
 const WEIGHT_EPSILON: f32 = 1e-3;
@@ -95,10 +96,10 @@ impl Pane {
         Self { id: PaneId::new(), surface, scroll: None, follow: true, draft: String::new() }
     }
 
-    /// True when the draft is within [`MAX_CELL_TEXT_BYTES`] and has no NUL.
+    /// True when the draft is within [`MAX_DRAFT_BYTES`] and has no NUL.
     #[must_use]
     pub fn has_valid_draft(&self) -> bool {
-        self.draft.len() <= MAX_CELL_TEXT_BYTES && !self.draft.contains('\0')
+        self.draft.len() <= MAX_DRAFT_BYTES && !self.draft.contains('\0')
     }
 }
 
@@ -220,7 +221,11 @@ impl LayoutNode {
     /// Checks the canonical form (see the module docs).
     pub fn validate(&self) -> Result<(), LayoutError> {
         let mut seen = BTreeSet::new();
-        self.validate_node(None, &mut seen)
+        self.validate_node(None, &mut seen)?;
+        if seen.len() > MAX_PANES_PER_VIEW {
+            return Err(LayoutError::Invalid("too many panes"));
+        }
+        Ok(())
     }
 
     fn validate_node(

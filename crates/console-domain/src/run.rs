@@ -5,7 +5,7 @@
 //! `Interrupted` without ever running. A finished run is immutable (spec P-06): only its output
 //! may be removed, by retention or an explicit clear (spec §3.10, §10.3).
 
-use crate::env::EnvPath;
+use crate::env::{EnvPath, PathError};
 use crate::ids::{CellId, KernelSessionId, RunId};
 use crate::limits::MAX_CELL_TEXT_BYTES;
 use crate::output::OutputSize;
@@ -75,6 +75,9 @@ pub enum RunError {
     /// The output size is inconsistent.
     #[error("invalid output size")]
     BadOutputSize,
+    /// A working directory is not a valid path.
+    #[error(transparent)]
+    InvalidPath(PathError),
 }
 
 /// One execution of a command cell (spec §2.1, §2.5).
@@ -169,6 +172,9 @@ impl Run {
         }
         if self.execution_number == Some(0) {
             return Err(RunError::ZeroExecutionNumber);
+        }
+        for cwd in [&self.cwd_before, &self.cwd_after].into_iter().flatten() {
+            cwd.validate().map_err(RunError::InvalidPath)?;
         }
         if !self.output.is_valid() {
             return Err(RunError::BadOutputSize);

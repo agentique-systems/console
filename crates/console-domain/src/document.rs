@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::env::EnvPath;
 use crate::ids::{CellId, DocumentId, KernelSessionId, RunId, SurfaceId};
 use crate::kernel::LostReason;
-use crate::limits::MAX_CELL_TEXT_BYTES;
+use crate::limits::{MAX_CELL_TEXT_BYTES, MAX_RUNS_PER_CELL};
 use crate::output::{OutputSize, OutputSource};
 use crate::run::{Run, RunError, RunOrigin, RunStatus};
 use crate::time::Timestamp;
@@ -209,6 +209,9 @@ pub enum DocumentError {
     /// (spec §3.6).
     #[error("run {0} breaks its kernel session's order of execution")]
     ExecutionOrder(RunId),
+    /// The command cell lists [`MAX_RUNS_PER_CELL`] runs already.
+    #[error("cell {0} has the most runs a cell can list")]
+    TooManyRuns(CellId),
     /// A finished run would change (spec P-06).
     #[error("run {0} is finished and cannot change")]
     FinishedRun(RunId),
@@ -280,6 +283,9 @@ impl Cell {
                 let unique: BTreeSet<_> = command.runs.iter().collect();
                 if unique.len() != command.runs.len() {
                     return invalid("a run is listed twice");
+                }
+                if command.runs.len() > MAX_RUNS_PER_CELL {
+                    return invalid("too many runs");
                 }
             }
             CellKind::Markdown { source } => check_text(self.id, source)?,
@@ -769,6 +775,9 @@ impl Document {
         let CellKind::Command(command) = &mut cell.kind else {
             return Err(DocumentError::WrongCellKind(id));
         };
+        if command.runs.len() >= MAX_RUNS_PER_CELL {
+            return Err(DocumentError::TooManyRuns(id));
+        }
         if let Some(draft) = command.draft.take() {
             command.text = draft;
         }
@@ -824,7 +833,8 @@ impl Document {
     }
 
     /// A run ended with `status` (spec §3.4, §4.5). A run that never started can only end as
-    /// `Interrupted`. Its output size must be final already.
+    /// `Interrupted`. Its output size must be final already. An end time before the start time
+    /// (the session host's and the daemon's clocks may differ) is recorded as the start time.
     pub fn finish_run(
         &mut self,
         id: RunId,
@@ -837,6 +847,7 @@ impl Document {
         if run.is_finished() || !status.is_finished() {
             return Err(DocumentError::WrongRunStatus { run: id, status: run.status });
         }
+        let at = run.started_at.map_or(at, |started| at.max(started));
         let ended = Run {
             status,
             ended_at: Some(at),

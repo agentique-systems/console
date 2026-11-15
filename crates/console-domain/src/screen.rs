@@ -6,7 +6,7 @@
 //! coalesced updates (spec §6.5). An update never lays text out for a client: rows are at the
 //! terminal's width, which is the kernel session's one size (spec §7.6).
 
-use crate::env::EnvPath;
+use crate::env::{EnvPath, PathError};
 use crate::ids::RunId;
 use crate::kernel::TerminalSize;
 use crate::limits::{MAX_TITLE_CHARS, has_control_chars};
@@ -125,6 +125,43 @@ pub enum ScreenError {
     /// The title is too long or has control characters.
     #[error("invalid title")]
     BadTitle,
+    /// A row is listed twice.
+    #[error("row {0} is listed twice")]
+    DuplicateRow(u16),
+    /// The working directory is not a valid path.
+    #[error(transparent)]
+    BadCwd(PathError),
+}
+
+impl ScreenUpdate {
+    /// Checks the update on its own (it comes from a program's output, spec §12.1): rows and the
+    /// cursor lie within `size`, no row is listed twice, the title is at most
+    /// [`MAX_TITLE_CHARS`] characters without control characters (spec §12.2), and the working
+    /// directory is a valid path.
+    pub fn validate(&self) -> Result<(), ScreenError> {
+        let (cols, rows) = (self.size.cols(), self.size.rows());
+        let mut seen = std::collections::BTreeSet::new();
+        for (index, _) in &self.rows {
+            if *index >= rows {
+                return Err(ScreenError::RowOutOfRange(*index));
+            }
+            if !seen.insert(*index) {
+                return Err(ScreenError::DuplicateRow(*index));
+            }
+        }
+        if self.cursor.col >= cols || self.cursor.row >= rows {
+            return Err(ScreenError::CursorOutOfRange);
+        }
+        if let Some(title) = &self.title
+            && (title.chars().count() > MAX_TITLE_CHARS || has_control_chars(title))
+        {
+            return Err(ScreenError::BadTitle);
+        }
+        if let Some(cwd) = &self.cwd {
+            cwd.validate().map_err(ScreenError::BadCwd)?;
+        }
+        Ok(())
+    }
 }
 
 /// The state of a live screen, as a client or the daemon's relay holds it.
@@ -201,18 +238,7 @@ impl Screen {
         if !update.reset && update.size != self.size {
             return Err(ScreenError::SizeWithoutReset);
         }
-        let (cols, rows) = (update.size.cols(), update.size.rows());
-        if let Some((index, _)) = update.rows.iter().find(|(index, _)| *index >= rows) {
-            return Err(ScreenError::RowOutOfRange(*index));
-        }
-        if update.cursor.col >= cols || update.cursor.row >= rows {
-            return Err(ScreenError::CursorOutOfRange);
-        }
-        if let Some(title) = &update.title
-            && (title.chars().count() > MAX_TITLE_CHARS || has_control_chars(title))
-        {
-            return Err(ScreenError::BadTitle);
-        }
+        update.validate()?;
         if update.reset {
             *self = Screen::new(update.size);
         }
@@ -327,6 +353,23 @@ mod tests {
         bad.title = Some("t".repeat(MAX_TITLE_CHARS + 1));
         assert_eq!(screen.apply(&bad), Err(ScreenError::BadTitle));
         assert_eq!(screen, before);
+    }
+
+    #[test]
+    fn updates_are_validated_on_their_own() {
+        let run = RunId::new();
+        let mut twice = update(run, true, size(80, 24));
+        twice.rows = vec![(1, row("a")), (1, row("b"))];
+        assert_eq!(twice.validate(), Err(ScreenError::DuplicateRow(1)));
+        let mut bad_cwd = update(run, true, size(80, 24));
+        bad_cwd.cwd = Some(EnvPath::Wsl { distro: "Ubuntu".into(), path: "relative".into() });
+        assert_eq!(bad_cwd.validate(), Err(ScreenError::BadCwd(PathError::NotAbsolute)));
+        let mut far = update(run, true, size(80, 24));
+        far.cursor.row = 24;
+        assert_eq!(far.validate(), Err(ScreenError::CursorOutOfRange));
+        let mut long = update(run, true, size(80, 24));
+        long.title = Some("t".repeat(MAX_TITLE_CHARS));
+        assert_eq!(long.validate(), Ok(()), "1,024 characters is the limit (spec §12.2)");
     }
 
     #[test]

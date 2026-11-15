@@ -90,6 +90,8 @@ pub enum Reply {
     InputAccepted,
     DocumentSubscribed,
     OutputLines,
+    DaemonStatus,
+    DaemonStopping,
 }
 
 /// The reply a request gets when it succeeds; `None` for `hello`, which is answered by the
@@ -101,16 +103,13 @@ pub fn expected_reply(request: &Request) -> Option<Reply> {
         Request::ListWorkspaces(_) => Reply::Workspaces,
         Request::ListViews(_) => Reply::Views,
         Request::ListSurfaces(_) => Reply::Surfaces,
-        Request::ListKernelSessions(_) | Request::SubscribeKernelSessions(_) => {
-            Reply::KernelSessions
-        }
+        Request::ListKernelSessions(_) => Reply::KernelSessions,
         Request::ListProfiles(_) => Reply::Profiles,
         Request::CreateWorkspace(_) | Request::RenameWorkspace(_) => Reply::Workspace,
         Request::CreateView(_)
         | Request::RenameView(_)
         | Request::CloseView(_)
-        | Request::ApplyLayout(_)
-        | Request::SetPaneState(_) => Reply::View,
+        | Request::ApplyLayout(_) => Reply::View,
         Request::CreateSurface(_) | Request::RenameSurface(_) => Reply::Surface,
         Request::InsertCell(_) | Request::EditCell(_) => Reply::Cell,
         Request::SubmitCommand(_) | Request::RunCell(_) => Reply::Run,
@@ -119,7 +118,11 @@ pub fn expected_reply(request: &Request) -> Option<Reply> {
         Request::Input(_) => Reply::InputAccepted,
         Request::SubscribeDocument(_) => Reply::DocumentSubscribed,
         Request::FetchOutput(_) => Reply::OutputLines,
-        Request::DeleteWorkspace(_)
+        Request::DaemonStatus(_) => Reply::DaemonStatus,
+        Request::StopDaemon(_) => Reply::DaemonStopping,
+        Request::SetPaneState(_)
+        | Request::SubscribeKernelSessions(_)
+        | Request::DeleteWorkspace(_)
         | Request::DeleteSurface(_)
         | Request::MoveCell(_)
         | Request::DeleteCell(_)
@@ -155,6 +158,8 @@ pub fn reply_kind(answer: &Answer) -> Option<Reply> {
         Answer::InputAccepted(_) => Reply::InputAccepted,
         Answer::DocumentSubscribed(_) => Reply::DocumentSubscribed,
         Answer::OutputLines(_) => Reply::OutputLines,
+        Answer::DaemonStatus(_) => Reply::DaemonStatus,
+        Answer::DaemonStopping(_) => Reply::DaemonStopping,
         Answer::Error(_)
         | Answer::HelloAck(_)
         | Answer::SnapshotPage(_)
@@ -191,7 +196,38 @@ pub fn is_mutating(request: &Request) -> bool {
             | Request::SubscribeKernelSessions(_)
             | Request::UnsubscribeKernelSessions(_)
             | Request::FetchOutput(_)
+            | Request::DaemonStatus(_)
     )
+}
+
+/// Fills one page of a list reply: items in order, at most `limit` of them (0: no count limit),
+/// ending early so that their encoded size stays within `budget` bytes, but never empty while
+/// items remain. Returns the page and whether items remain after it (the reply's `more`).
+///
+/// Every list item is bounded (`console_domain::limits`) so that one item fits a frame with room
+/// to spare; a `budget` of [`crate::common::STREAM_TARGET_LEN`] keeps pages near the stream
+/// target (spec §7.2).
+pub fn take_page<T: Message>(
+    items: impl IntoIterator<Item = T>,
+    limit: usize,
+    budget: usize,
+) -> (Vec<T>, bool) {
+    let mut items = items.into_iter().peekable();
+    let mut page = Vec::new();
+    let mut size = 0usize;
+    while let Some(item) = items.peek() {
+        let len = item.encoded_len() + 8;
+        let full = (limit != 0 && page.len() >= limit) || (!page.is_empty() && size + len > budget);
+        if full {
+            break;
+        }
+        size += len;
+        if let Some(item) = items.next() {
+            page.push(item);
+        }
+    }
+    let more = items.peek().is_some();
+    (page, more)
 }
 
 /// Checks a request after the handshake: a non-zero request ID, a body other than `hello`, and

@@ -248,7 +248,7 @@ fn pane_state_is_editable_in_place() {
 #[test]
 fn a_pane_draft_is_bounded() {
     let mut p = pane();
-    p.draft = "x".repeat(MAX_CELL_TEXT_BYTES + 1);
+    p.draft = "x".repeat(MAX_DRAFT_BYTES + 1);
     assert!(LayoutNode::single(p.clone()).validate().is_err());
     p.draft = "a\0b".into();
     assert!(LayoutNode::single(p).validate().is_err());

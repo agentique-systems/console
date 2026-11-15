@@ -3,7 +3,9 @@
 // Frames are length-prefixed (spec §7.2; console_protocol::FrameCodec, at most 1 MiB). The
 // first frame is a ClientMessage carrying `hello`; the daemon answers `hello_ack` or `error`.
 // Every later request gets exactly one answer with its `request_id`: the reply named next to
-// the request below, or `error` (spec §7.5). Stream messages carry `request_id` 0.
+// the request below, or `error` (spec §7.5). Stream messages carry `request_id` 0. Every
+// answer and stream message fits one frame: lists are paged, and every record is bounded
+// (console_domain::limits) so that the largest one fits.
 //
 // Mutating requests (marked [op]) carry a 16-byte `operation_id`; the daemon applies a
 // repeated operation ID within 5 minutes at most once, across reconnects, and answers it again
@@ -41,7 +43,7 @@ message ClientMessage {
     RenameView rename_view = 34;                     // [op] -> view
     CloseView close_view = 35;                       // [op] -> view
     ApplyLayout apply_layout = 36;                   // [op] -> view
-    SetPaneState set_pane_state = 37;                // [op] -> view
+    SetPaneState set_pane_state = 37;                // [op] -> done
     CreateSurface create_surface = 38;               // [op] -> surface
     RenameSurface rename_surface = 39;               // [op] -> surface
     DeleteSurface delete_surface = 40;               // [op] -> done
@@ -71,11 +73,15 @@ message ClientMessage {
     UnsubscribeDocument unsubscribe_document = 91;   // -> done
     SubscribeScreen subscribe_screen = 92;           // -> done
     UnsubscribeScreen unsubscribe_screen = 93;       // -> done
-    SubscribeKernelSessions subscribe_kernel_sessions = 94;     // -> kernel_sessions
+    SubscribeKernelSessions subscribe_kernel_sessions = 94;     // -> done
     UnsubscribeKernelSessions unsubscribe_kernel_sessions = 95; // -> done
 
     // Fetches (spec §7.4 kind 2).
     FetchOutput fetch_output = 100;                  // -> output_lines
+
+    // Daemon control (spec §6.1 `console daemon status|stop`, F-044).
+    DaemonStatus daemon_status = 110;                // -> daemon_status
+    StopDaemon stop_daemon = 111;                    // [op] -> daemon_stopping
   }
 }
 
@@ -104,6 +110,8 @@ message ServerMessage {
     InputAccepted input_accepted = 33;
     DocumentSubscribed document_subscribed = 34;
     OutputLines output_lines = 35;
+    DaemonStatusReply daemon_status = 36;
+    DaemonStopping daemon_stopping = 37;
 
     // Streams (request_id 0).
     DocumentSnapshotPage snapshot_page = 100;
@@ -121,38 +129,61 @@ message Done {}
 // Queries
 // ---------------------------------------------------------------------------
 
-message ListWorkspaces {}
+// Lists are paged. Items come in ID order; `after` is the ID of the last item already received
+// (empty: from the start) and `limit` caps the count (0: the daemon's choice). The daemon ends a
+// page early so that it fits a frame, never with no item while items remain, and sets `more`
+// when items remain after it.
+message ListWorkspaces {
+  bytes after = 1;
+  uint32 limit = 2;
+}
 
 message Workspaces {
   repeated console.common.v1.Workspace workspaces = 1;
+  bool more = 2;
 }
 
 // The views of one workspace, closed (archived) ones included.
 message ListViews {
   bytes workspace = 1;
+  bytes after = 2;
+  uint32 limit = 3;
 }
 
 message Views {
   repeated console.common.v1.View views = 1;
+  bool more = 2;
 }
 
-message ListSurfaces {}
+message ListSurfaces {
+  bytes after = 1;
+  uint32 limit = 2;
+}
 
 message Surfaces {
   repeated console.common.v1.Surface surfaces = 1;
+  bool more = 2;
 }
 
 // Every kernel session the daemon holds, detached ones included (spec §3.1 kernel manager).
-message ListKernelSessions {}
+message ListKernelSessions {
+  bytes after = 1;
+  uint32 limit = 2;
+}
 
 message KernelSessions {
   repeated console.common.v1.KernelSessionInfo kernel_sessions = 1;
+  bool more = 2;
 }
 
-message ListProfiles {}
+message ListProfiles {
+  bytes after = 1;
+  uint32 limit = 2;
+}
 
 message Profiles {
   repeated console.common.v1.Profile profiles = 1;
+  bool more = 2;
 }
 
 // ---------------------------------------------------------------------------
@@ -208,7 +239,9 @@ message ApplyLayout {
   console.common.v1.LayoutNode layout = 3;
 }
 
-// Records one pane's per-placement state (spec §2.1, §3.3). Last writer wins.
+// Records one pane's per-placement state (spec §2.1, §3.3). Last writer wins. Pane state is
+// outside the view's revision: this never makes a layout transaction stale, and a layout
+// transaction keeps the state of every pane whose ID and surface survive.
 message SetPaneState {
   bytes view = 1;
   bytes pane = 2;
@@ -347,7 +380,8 @@ message Resize {
 // ---------------------------------------------------------------------------
 
 // An input event for the live run `run` (spec §4.6). BUSY when that run is not running: input
-// meant for one program never reaches another.
+// meant for one program never reaches another. A paste larger than a frame is sent as several
+// `paste` parts in order; the daemon forwards them consecutively.
 message Input {
   bytes run = 1;
   console.common.v1.InputEvent event = 2;
@@ -391,7 +425,8 @@ message UnsubscribeScreen {
   bytes run = 1;
 }
 
-// The reply lists every kernel session; KernelSessionChanged follows for each change.
+// After the reply, the daemon sends KernelSessionChanged for every kernel session it holds, one
+// per frame, then one for each change.
 message SubscribeKernelSessions {}
 
 message UnsubscribeKernelSessions {}
@@ -432,6 +467,36 @@ message DocumentDelta {
   bytes document = 1;
   uint64 seq = 2;
   repeated console.common.v1.DocumentChange changes = 3;
+}
+
+// ---------------------------------------------------------------------------
+// Daemon control (spec §6.1, F-044)
+// ---------------------------------------------------------------------------
+
+message DaemonStatus {}
+
+message DaemonStatusReply {
+  string daemon_version = 1;
+  string channel = 2;
+  // The daemon instance ID (spec §7.2).
+  bytes instance_id = 3;
+  uint64 uptime_ms = 4;
+  // Connected clients, this one included.
+  uint32 clients = 5;
+  // Live kernel sessions.
+  uint32 kernel_sessions = 6;
+}
+
+// Stops the daemon. While kernel sessions are live it is refused with BUSY unless `force`:
+// the daemon never ends a kernel session without an explicit choice (spec §3.10). With
+// `force`, the reply lists the kernel sessions that end; the daemon then ends them (spec §6.7)
+// and exits.
+message StopDaemon {
+  bool force = 1;
+}
+
+message DaemonStopping {
+  repeated bytes ending_kernels = 1;
 }
 
 message KernelSessionChanged {

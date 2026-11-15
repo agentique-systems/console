@@ -172,6 +172,7 @@ impl From<DocumentError> for RemoteError {
             | DocumentError::ExecutionOrder(_)
             | DocumentError::FinishedRun(_)
             | DocumentError::OutputChange(_) => ErrorCode::Busy,
+            DocumentError::TooManyRuns(_) => ErrorCode::QuotaExceeded,
             DocumentError::WrongCellKind(_)
             | DocumentError::InvalidRun { .. }
             | DocumentError::InvalidCell { .. } => ErrorCode::Unsupported,
@@ -188,9 +189,10 @@ impl From<DocumentError> for RemoteError {
 impl From<KernelError> for RemoteError {
     fn from(e: KernelError) -> Self {
         let code = match e {
-            KernelError::InvalidLaunch(_) | KernelError::InvalidSize | KernelError::ForeignPath => {
-                ErrorCode::Unsupported
-            }
+            KernelError::InvalidLaunch(_)
+            | KernelError::InvalidSize
+            | KernelError::ForeignPath
+            | KernelError::InvalidPath(_) => ErrorCode::Unsupported,
             KernelError::WrongState(_)
             | KernelError::WrongLevel(_)
             | KernelError::AlreadySubmitted(_)
@@ -207,7 +209,10 @@ impl From<EditError> for RemoteError {
         let code = match &e {
             EditError::StaleRevision { .. } => ErrorCode::StaleRevision,
             EditError::Layout(LayoutError::PaneNotFound(_)) => ErrorCode::NotFound,
-            EditError::InvalidName | EditError::Layout(_) => ErrorCode::Unsupported,
+            EditError::InvalidName | EditError::InvalidPath(_) | EditError::Layout(_) => {
+                ErrorCode::Unsupported
+            }
+            EditError::Limit(_) => ErrorCode::QuotaExceeded,
             EditError::Binding(_) => ErrorCode::Busy,
         };
         RemoteError::new(code, e.to_string())

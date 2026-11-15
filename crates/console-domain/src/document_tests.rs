@@ -218,6 +218,51 @@ fn a_finished_run_never_changes_except_by_losing_output() {
 }
 
 #[test]
+fn an_end_before_the_start_is_recorded_at_the_start() {
+    // The session host's and the daemon's clocks may differ: never refuse a run's end for it.
+    let mut d = doc();
+    let kernel = KernelSessionId::new();
+    let (_, run) = started(&mut d, kernel, 1);
+    let started_at = d.run(run).unwrap().started_at.unwrap();
+    d.finish_run(run, RunStatus::Succeeded, Timestamp(started_at.0 - 5), None, false).unwrap();
+    assert_eq!(d.run(run).unwrap().ended_at, Some(started_at));
+}
+
+#[test]
+fn a_cell_lists_a_bounded_number_of_runs() {
+    // Every cell must fit one frame (spec §7.2).
+    let mut d = doc();
+    let kernel = KernelSessionId::new();
+    let cell = CellId::new();
+    let full: Vec<RunId> = (0..crate::limits::MAX_RUNS_PER_CELL).map(|_| RunId::new()).collect();
+    let snapshot = Snapshot {
+        cells: vec![Cell {
+            id: cell,
+            kind: CellKind::Command(CommandCell {
+                text: "x".into(),
+                draft: None,
+                runs: full.clone(),
+            }),
+            revision: 1,
+        }],
+        runs: full
+            .iter()
+            .map(|r| Run {
+                status: RunStatus::Interrupted,
+                ended_at: Some(Timestamp(1)),
+                ..Run::queued(*r, cell, kernel, "x".into(), RunOrigin::User).unwrap()
+            })
+            .collect(),
+        ..d.snapshot()
+    };
+    d = Document::from_snapshot(snapshot).unwrap();
+    assert_eq!(
+        d.run_cell(cell, 1, RunId::new(), kernel, RunOrigin::User),
+        Err(DocumentError::TooManyRuns(cell))
+    );
+}
+
+#[test]
 fn a_run_that_never_started_ends_interrupted_or_is_withdrawn() {
     // Spec §4.5 rule 3 and §3.6 "No hidden replay".
     let mut d = doc();

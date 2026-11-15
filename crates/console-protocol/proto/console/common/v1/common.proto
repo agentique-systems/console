@@ -332,7 +332,9 @@ message Link {
   string uri = 3;
 }
 
-// One segment of a logical output line.
+// One segment of a logical output line. Line indexes and `OutputSize.lines` count segments: a
+// logical line longer than 16 KiB is several segments, each but the last with `continues`; a
+// client joins them for wrapping, copy, and search.
 message Line {
   string text = 1;
   repeated StyleRun styles = 2;
@@ -618,11 +620,22 @@ message MouseEvent {
   uint32 modifiers = 5;
 }
 
+// One part of a paste (see console_domain::input::PastePart). A paste that fits one frame is one
+// part with `first` and `last`; a larger one is split. The parts of one paste are consecutive in
+// the kernel session's input order; the session host sanitizes them as one text and writes one
+// bracketed-paste start and end around the whole paste (spec §4.6, §12.2). An empty part with
+// only `last` ends a paste whose sender went away.
+message PastePart {
+  string text = 1;
+  bool first = 2;
+  bool last = 3;
+}
+
 message InputEvent {
   oneof event {
     KeyEvent key = 1;
     string text = 2;
-    string paste = 3;
+    PastePart paste = 3;
     MouseEvent mouse = 4;
     bool focus = 5;
   }

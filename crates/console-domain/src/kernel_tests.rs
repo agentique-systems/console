@@ -182,6 +182,65 @@ fn a_kernel_that_cannot_start_fails() {
 }
 
 #[test]
+fn a_raw_kernel_that_cannot_start_fails_with_its_run_unstarted() {
+    // A Raw-level kernel is Busy with its one run from the start; until that run started, a
+    // spawn failure is still a failure (spec §6.6 `Failed`), also after an end was requested.
+    let mut k = session(KernelLevel::Raw);
+    let run = RunId::new();
+    k.submit(run).unwrap();
+    k.dispatch();
+    let failed =
+        k.apply(KernelEvent::SpawnFailed(FailureReason::ProgramNotFound)).unwrap().unwrap();
+    assert_eq!(failed.run_in_progress, Some(run));
+    assert_eq!(k.state(), KernelState::Failed(FailureReason::ProgramNotFound));
+
+    let mut k = session(KernelLevel::Raw);
+    k.submit(run).unwrap();
+    k.dispatch();
+    k.apply(KernelEvent::EndRequested).unwrap();
+    assert_eq!(k.state(), KernelState::Ending(Some(run)));
+    k.apply(KernelEvent::SpawnFailed(FailureReason::AccessDenied)).unwrap();
+    assert_eq!(k.state(), KernelState::Failed(FailureReason::AccessDenied));
+
+    // Once the run started, the kernel did start: no spawn failure any more.
+    let mut k = session(KernelLevel::Raw);
+    k.submit(run).unwrap();
+    k.dispatch();
+    k.run_started(run).unwrap();
+    assert!(k.apply(KernelEvent::SpawnFailed(FailureReason::Other)).is_err());
+}
+
+#[test]
+fn a_kernel_ended_while_starting_can_still_fail_to_start() {
+    let mut k = session(KernelLevel::Full);
+    k.apply(KernelEvent::EndRequested).unwrap();
+    k.apply(KernelEvent::SpawnFailed(FailureReason::HostUnavailable)).unwrap();
+    assert_eq!(k.state(), KernelState::Failed(FailureReason::HostUnavailable));
+    let mut k = idle(KernelLevel::Full);
+    k.apply(KernelEvent::EndRequested).unwrap();
+    assert!(k.apply(KernelEvent::SpawnFailed(FailureReason::Other)).is_err(), "Hello arrived");
+}
+
+#[test]
+fn launch_specs_are_bounded_and_their_paths_validated() {
+    let mut spec = launch(KernelLevel::Full);
+    spec.args = vec!["a".repeat(MAX_LAUNCH_BYTES)];
+    assert_eq!(spec.validate(), Err(KernelError::InvalidLaunch("launch spec is too large")));
+    let mut spec = launch(KernelLevel::Full);
+    spec.cwd = Some(EnvPath::Host(PathBuf::from("C:\\a\u{7}")));
+    assert_eq!(spec.validate(), Err(KernelError::InvalidPath(PathError::ControlCharacter)));
+    let mut spec = launch(KernelLevel::Full);
+    spec.env = ExecEnv::Wsl { distro: "bad name".into() };
+    spec.cwd = None;
+    assert_eq!(spec.validate(), Err(KernelError::InvalidPath(PathError::BadDistro)));
+    let mut k = idle(KernelLevel::Full);
+    assert_eq!(
+        k.set_cwd(EnvPath::Host(PathBuf::new())),
+        Err(KernelError::InvalidPath(PathError::Empty))
+    );
+}
+
+#[test]
 fn restart_binds_a_new_session_to_the_same_surface_and_numbers_start_again() {
     // Spec §6.6, Scenario M: new KernelSessionId, same surface, last cwd, numbers from 1.
     let mut k = idle(KernelLevel::Full);

@@ -13,6 +13,10 @@ version **2.0**.
   **1 MiB** per frame (`common::MAX_FRAME_LEN`); stream messages target **64 KiB**
   (`common::STREAM_TARGET_LEN`) and are split by their producers.
 - Client → daemon frames are `ClientMessage`, daemon → client frames are `ServerMessage`.
+- **Every answer and stream message fits one frame.** Lists are paged, and every record is
+  bounded (`console_domain::limits`) so that the largest one fits: cell text 256 KiB and at
+  most 4,096 runs per cell, pane drafts 16 KiB and at most 32 panes per view, 16 roots and 256
+  views per workspace, paths 32 KiB, launch specs 128 KiB, line segments 16 KiB.
 
 ## Handshake
 
@@ -35,29 +39,49 @@ carry none (`client::check_request`, `client::expected_reply`).
 
 | Family (spec §7.3) | Requests |
 |---|---|
-| Queries | `list_workspaces`, `list_views`, `list_surfaces`, `list_kernel_sessions`, `list_profiles` |
+| Queries | `list_workspaces`, `list_views`, `list_surfaces`, `list_kernel_sessions`, `list_profiles` (paged) |
 | Workspace and layout | `create/rename/delete_workspace`, `create/rename/close_view`, `apply_layout`, `set_pane_state`, `create/rename/delete_surface` |
 | Document | `insert_cell`, `edit_cell`, `move_cell`, `delete_cell`, `submit_command`, `run_cell`, `interrupt_run`, `cancel_run`, `clear_output` |
 | Kernel | `start_kernel`, `restart_kernel`, `end_kernel`, `resize` (with `claim_authority`) |
-| Input | `input`: key, text, paste, mouse, focus events for one running run |
+| Input | `input`: key, text, paste part, mouse, focus events for one running run |
 | Subscriptions | `subscribe/unsubscribe_document`, `_screen`, `_kernel_sessions` |
 | Fetches | `fetch_output` |
+| Daemon control (spec §6.1, F-044) | `daemon_status`, `stop_daemon` |
 
-Edits carry the revision they were based on: a cell's revision for document edits, the view's
-for layout transactions (`apply_layout` replaces the whole tree, in canonical form), the
-workspace's or surface's for renames and deletes. A stale one is `STALE_REVISION`.
+**Paging.** A list request carries `after` (the ID of the last item already received; empty
+from the start) and `limit` (0: the daemon's choice). Items come in ID order; the daemon ends
+a page early so that it fits a frame, never with no item while items remain, and sets `more`
+when items remain (`client::take_page`).
 
-Lifecycle rules (spec §3.10): `close_view` and `delete_workspace` end only the kernels listed
-in `end_kernels`, and only those of surfaces shown nowhere else (`PERMISSION_DENIED`
+**Revisions.** Edits carry the revision they were based on: a cell's revision for document
+edits, the view's for layout transactions (`apply_layout` replaces the whole tree, in
+canonical form), the workspace's or surface's for renames and deletes. A stale one is
+`STALE_REVISION`. **Pane state** (scroll anchor, follow mode, draft) is outside the view's
+revision: `set_pane_state` (last writer wins, reply `done`) never makes a layout transaction
+stale, and a layout transaction keeps the state of every pane whose ID and surface survive.
+
+**Lifecycle rules** (spec §3.10): `close_view` and `delete_workspace` end only the kernels
+listed in `end_kernels`, and only those of surfaces shown nowhere else (`PERMISSION_DENIED`
 otherwise); `delete_surface` needs its kernel ended or named. Nothing ends a kernel because a
 connection closed.
+
+**Daemon control.** `daemon_status` answers the daemon version, channel, instance ID, uptime,
+connected clients, and live kernel sessions. `stop_daemon` is refused with `BUSY` while kernel
+sessions are live unless `force` is set; with `force` the reply lists the kernel sessions that
+end, and the daemon then ends them and exits. The daemon never ends a kernel without that
+explicit choice.
+
+**Paste.** A paste larger than one frame is sent as several `paste` parts in order, the first
+with `first`, the last with `last` (a paste that fits is one part with both). The daemon
+forwards the parts consecutively; the session host sanitizes them as one text and writes one
+bracketed-paste start and end around the whole paste (spec §4.6, §12.2).
 
 ## Errors
 
 Exactly the codes of spec §7.3: `STALE_REVISION`, `NOT_FOUND`, `PERMISSION_DENIED`,
-`QUOTA_EXCEEDED`, `UNSUPPORTED` (also for a malformed request), `INCOMPATIBLE_VERSION`,
-`BUSY` (the target's state does not allow it), `INTERNAL`. Messages never contain terminal
-output, command text, or secrets.
+`QUOTA_EXCEEDED` (a bound would be exceeded), `UNSUPPORTED` (also for a malformed request),
+`INCOMPATIBLE_VERSION`, `BUSY` (the target's state does not allow it), `INTERNAL`. Messages
+never contain terminal output, command text, or secrets.
 
 ## Synchronization (spec §7.4)
 
@@ -69,20 +93,24 @@ Three kinds of data, one mechanism each. No message lays text out for a client's
    `delta` has the next per-document sequence number (+1, no gaps) and an ordered list of
    changes: cell inserted / updated / moved / deleted, run updated / removed. Applying them to
    a snapshot with `console_domain::document::Document::apply` reproduces the daemon's
-   document. Run metadata carries the output size: lines, bytes, longest line in cells, and
-   the first line still kept.
+   document. Run metadata carries the output size: line segments, bytes, longest logical line
+   in cells, and the first line still kept.
 2. **Output lines.** `fetch_output` by `(source, first_line, max_lines)`, where the source is a
-   run, or the cell holding background or startup output. Lines are immutable logical lines
-   (text, style runs by byte length, OSC 8 link annotations, width in cells; long lines are
-   split into segments marked `continues`) and may be cached forever by `(source, index)`.
-   Lines are never pushed.
+   run, or the cell holding background or startup output. Lines are immutable (text, style
+   runs by byte length, OSC 8 link annotations, width in cells) and may be cached forever by
+   `(source, index)`. Lines are never pushed. **Line indexes count segments:** a logical line
+   longer than 16 KiB is carried as several lines, each but the last with `continues`; a
+   client joins them for wrapping, copy, and search.
 3. **Live screens.** `subscribe_screen(run)`; the daemon sends a `screen` update with `reset`
    (blank screen of the terminal size, then rows), then updates with changed rows, cursor,
    modes (reverse video, mouse tracking, bracketed paste), alternate-screen flag, and title
-   and working directory when they change. Slow clients get coalesced updates.
+   and working directory when they change. Slow clients get coalesced updates. Updates are
+   validated on receipt: rows and cursor within the screen, title at most 1,024 characters
+   without control characters (spec §12.2), valid paths.
 
-`kernel_session_changed` streams kernel-session status. `unsubscribed` tells a client that the
-daemon ended a subscription (deleted, run finished, or the client fell behind its bounded
+After `subscribe_kernel_sessions` the daemon sends `kernel_session_changed` for every kernel
+session it holds, one per frame, then one for each change. `unsubscribed` tells a client that
+the daemon ended a subscription (deleted, run finished, or the client fell behind its bounded
 queue: subscribe again).
 
 ## Not in this version

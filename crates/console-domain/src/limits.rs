@@ -31,9 +31,38 @@ pub const MAX_LINKS_PER_LINE: usize = 32;
 /// keeps its text and loses the annotation (spec §3.8, §12.2).
 pub const MAX_LINK_URI_BYTES: usize = 8 * 1024;
 
-/// Largest command text, cell draft, run text, Markdown source, or pane input draft, in bytes
-/// *(tunable)*. Bounds every document metadata record so that it fits one frame (spec §7.2).
+/// Largest command text, cell draft, run text, or Markdown source, in bytes *(tunable)*. Bounds
+/// every document metadata record so that it fits one frame (spec §7.2).
 pub const MAX_CELL_TEXT_BYTES: usize = 256 * 1024;
+
+/// Most runs a command cell lists *(tunable)*. With [`MAX_CELL_TEXT_BYTES`] it keeps a cell
+/// within one frame (spec §7.2); running a full cell again is refused.
+pub const MAX_RUNS_PER_CELL: usize = 4096;
+
+/// Largest persisted input-editor draft of a pane, in bytes *(tunable)*. With
+/// [`MAX_PANES_PER_VIEW`] it keeps a view within one frame (spec §7.2).
+pub const MAX_DRAFT_BYTES: usize = 16 * 1024;
+
+/// Most panes in one view *(tunable)*. Panes are at least 20 × 4 cells (spec §3.9), so this is
+/// more than a screen holds.
+pub const MAX_PANES_PER_VIEW: usize = 32;
+
+/// Most views in one workspace *(tunable)*.
+pub const MAX_VIEWS_PER_WORKSPACE: usize = 256;
+
+/// Most root directories of one workspace *(tunable)*.
+pub const MAX_WORKSPACE_ROOTS: usize = 16;
+
+/// Longest path, in UTF-8 bytes *(tunable)*: room for a Windows long path (32,767 UTF-16 units of
+/// ASCII) and far beyond POSIX `PATH_MAX` (spec §13.4).
+pub const MAX_PATH_BYTES: usize = 32 * 1024;
+
+/// Longest WSL distribution name, in bytes *(tunable)*.
+pub const MAX_DISTRO_NAME_BYTES: usize = 64;
+
+/// Largest launch spec: program, arguments, environment overrides, and working directory
+/// together, in bytes *(tunable)*. Windows bounds a command line to 32,767 characters.
+pub const MAX_LAUNCH_BYTES: usize = 128 * 1024;
 
 /// Smallest terminal width a kernel session is given, in columns (spec §3.9 "minimum of
 /// 20 columns × 4 rows", §7.6 "clamped to the minimum pane size").

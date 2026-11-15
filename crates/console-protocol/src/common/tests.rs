@@ -12,7 +12,8 @@ use console_domain::ids::{
     CellId, DocumentId, KernelSessionId, PaneId, ProfileId, RunId, SurfaceId, ViewId, WorkspaceId,
 };
 use console_domain::input::{
-    InputEvent, Key, KeyAction, KeyEvent, Modifiers, MouseAction, MouseButton, MouseEvent, NamedKey,
+    InputEvent, Key, KeyAction, KeyEvent, Modifiers, MouseAction, MouseButton, MouseEvent,
+    NamedKey, PastePart,
 };
 use console_domain::kernel::{
     FailureReason, KernelExit, KernelLevel, KernelSessionInfo, KernelState, LaunchSpec, LostReason,
@@ -425,7 +426,8 @@ fn input_event() -> impl Strategy<Value = InputEvent> {
             }
         ),
         "[a-z日本]{1,8}".prop_map(InputEvent::Text),
-        ".{1,64}".prop_map(InputEvent::Paste),
+        (".{1,64}", any::<bool>(), any::<bool>())
+            .prop_map(|(text, first, last)| InputEvent::Paste(PastePart { text, first, last })),
         (button, 0u16..1000, 0u16..500, modifiers).prop_map(|(button, col, row, modifiers)| {
             InputEvent::Mouse(MouseEvent {
                 action: MouseAction::Press,
@@ -527,6 +529,211 @@ fn invalid_input_events_are_refused() {
         InputEvent::try_from(pb::InputEvent::default()),
         Err(ConvertError::Missing("event"))
     );
+}
+
+#[test]
+fn untrusted_paths_are_validated_when_decoded() {
+    // Spec §12.1: paths a kernel or distribution reports are untrusted.
+    let ok = pb::EnvPath { wsl_distro: "Ubuntu-22.04".into(), path: "/home/u".into() };
+    assert!(EnvPath::try_from(ok).is_ok());
+    for bad in [
+        pb::EnvPath { wsl_distro: String::new(), path: String::new() },
+        pb::EnvPath { wsl_distro: String::new(), path: "C:\\a\u{1b}[2J".into() },
+        pb::EnvPath {
+            wsl_distro: String::new(),
+            path: "x".repeat(console_domain::limits::MAX_PATH_BYTES + 1),
+        },
+        pb::EnvPath { wsl_distro: "Ubuntu".into(), path: "relative".into() },
+        pb::EnvPath { wsl_distro: "bad name".into(), path: "/".into() },
+        pb::EnvPath { wsl_distro: "a/../b".into(), path: "/".into() },
+    ] {
+        assert!(
+            matches!(EnvPath::try_from(bad.clone()), Err(ConvertError::Invalid { .. })),
+            "{bad:?}"
+        );
+    }
+    assert!(ExecEnv::try_from(pb::ExecEnv { wsl_distro: "x y".into() }).is_err());
+    // A run's working directory and a workspace's roots are checked too.
+    let mut run = pb::Run::try_from(&finished_run(RunStatus::Succeeded)).unwrap();
+    run.cwd_after = Some(pb::EnvPath { wsl_distro: String::new(), path: "a\u{0}b".into() });
+    assert!(Run::try_from(run).is_err());
+    let roots = vec![
+        pb::EnvPath { wsl_distro: String::new(), path: "/srv".into() };
+        console_domain::limits::MAX_WORKSPACE_ROOTS + 1
+    ];
+    let ws = pb::Workspace {
+        id: WorkspaceId::new().to_bytes().to_vec(),
+        name: "w".into(),
+        roots,
+        ..Default::default()
+    };
+    assert!(Workspace::try_from(ws).is_err(), "roots are bounded");
+}
+
+#[test]
+fn screen_updates_are_validated_when_decoded() {
+    // Spec §12.2: titles at most 1,024 characters; rows and the cursor within the screen.
+    let base = ScreenUpdate {
+        run: RunId::new(),
+        reset: true,
+        size: size(),
+        alternate: false,
+        cursor: Cursor::default(),
+        modes: ScreenModes::default(),
+        title: None,
+        cwd: None,
+        rows: Vec::new(),
+        more: false,
+    };
+    let wire = |update: &ScreenUpdate| pb::ScreenUpdate::try_from(update).unwrap();
+    let long_title = ScreenUpdate { title: Some("t".repeat(1025)), ..base.clone() };
+    assert!(ScreenUpdate::try_from(wire(&long_title)).is_err());
+    let control_title = ScreenUpdate { title: Some("a\u{7}b".into()), ..base.clone() };
+    assert!(ScreenUpdate::try_from(wire(&control_title)).is_err());
+    let far_row = ScreenUpdate { rows: vec![(40, ScreenRow::default())], ..base.clone() };
+    assert!(ScreenUpdate::try_from(wire(&far_row)).is_err());
+    let far_cursor =
+        ScreenUpdate { cursor: Cursor { col: 120, ..Cursor::default() }, ..base.clone() };
+    assert!(ScreenUpdate::try_from(wire(&far_cursor)).is_err());
+    assert_eq!(ScreenUpdate::try_from(wire(&base)), Ok(base));
+}
+
+#[test]
+fn line_segments_join_into_their_logical_line() {
+    // A logical line longer than 16 KiB travels as segments; line indexes count segments and a
+    // client joins segments with `continues` for wrapping, copy, and search.
+    let limit = console_domain::limits::MAX_TEXT_BYTES;
+    let logical = "ab".repeat(limit + limit / 2);
+    let chunks: Vec<&str> =
+        logical.as_bytes().chunks(limit).map(|c| std::str::from_utf8(c).unwrap()).collect();
+    assert_eq!(chunks.len(), 3);
+    let wire: Vec<pb::Line> = chunks
+        .iter()
+        .enumerate()
+        .map(|(i, text)| {
+            let line = LogicalLine {
+                text: StyledText::plain(*text).unwrap(),
+                cells: 0,
+                continues: i + 1 < chunks.len(),
+            };
+            pb::Line::from(&line)
+        })
+        .collect();
+    let mut joined = Vec::new();
+    let mut current = String::new();
+    for line in wire {
+        let line =
+            LogicalLine::try_from(pb::Line::decode(line.encode_to_vec().as_slice()).unwrap())
+                .unwrap();
+        current.push_str(line.text.text());
+        if !line.continues {
+            joined.push(std::mem::take(&mut current));
+        }
+    }
+    assert_eq!(joined, vec![logical]);
+}
+
+#[test]
+fn the_largest_records_fit_one_frame() {
+    // Spec §7.2: every message fits one frame. Each record type at its bounds, in the message
+    // that carries it, stays below 1 MiB.
+    use console_domain::limits::{
+        MAX_CELL_TEXT_BYTES, MAX_DRAFT_BYTES, MAX_LAUNCH_BYTES, MAX_PANES_PER_VIEW, MAX_PATH_BYTES,
+        MAX_RUNS_PER_CELL, MAX_TITLE_CHARS, MAX_VIEWS_PER_WORKSPACE, MAX_WORKSPACE_ROOTS,
+    };
+    let frame = |len: usize| assert!(len + 64 < MAX_FRAME_LEN, "{len} bytes");
+    let name = "é".repeat(MAX_TITLE_CHARS);
+    let path = |n| EnvPath::Host(PathBuf::from("p".repeat(n)));
+
+    let mut ws = Workspace::new(
+        WorkspaceId::new(),
+        name.clone(),
+        vec![path(MAX_PATH_BYTES); MAX_WORKSPACE_ROOTS],
+    )
+    .unwrap();
+    for _ in 0..MAX_VIEWS_PER_WORKSPACE {
+        ws.add_view(ViewId::new()).unwrap();
+    }
+    frame(pb::Workspace::try_from(&ws).unwrap().encoded_len());
+
+    let mut layout = LayoutNode::single(Pane {
+        draft: "d".repeat(MAX_DRAFT_BYTES),
+        ..Pane::new(SurfaceId::new())
+    });
+    for _ in 1..MAX_PANES_PER_VIEW {
+        let target = layout.panes()[0].id;
+        let pane = Pane {
+            draft: "d".repeat(MAX_DRAFT_BYTES),
+            scroll: Some(ScrollAnchor { cell: CellId::new(), line: u64::MAX }),
+            ..Pane::new(SurfaceId::new())
+        };
+        layout.split(target, Edge::Bottom, pane).unwrap();
+    }
+    let view = View::new(ViewId::new(), ws.id, name.clone(), Some(layout)).unwrap();
+    frame(pb::View::from(&view).encoded_len());
+
+    let mut launch = launch();
+    launch.env = ExecEnv::Host;
+    launch.cwd = None;
+    launch.args = vec!["a".repeat(MAX_LAUNCH_BYTES - launch.program.len() - 9)];
+    launch.env_overrides = vec![("N".into(), "v".into())];
+    let info = KernelSessionInfo {
+        id: KernelSessionId::new(),
+        surface: SurfaceId::new(),
+        launch: launch.clone(),
+        level: KernelLevel::Full,
+        state: KernelState::Ended(KernelExit::Code(1)),
+        size: size(),
+        cwd: Some(path(MAX_PATH_BYTES)),
+    };
+    frame(pb::KernelSessionInfo::try_from(&info).unwrap().encoded_len());
+    frame(
+        pb::Profile::try_from(&Profile { id: ProfileId::new(), name: name.clone(), launch })
+            .unwrap()
+            .encoded_len(),
+    );
+
+    let cell = Cell {
+        id: CellId::new(),
+        kind: CellKind::Command(CommandCell {
+            text: "t".repeat(MAX_CELL_TEXT_BYTES),
+            draft: Some("d".repeat(MAX_CELL_TEXT_BYTES)),
+            runs: (0..MAX_RUNS_PER_CELL).map(|_| RunId::new()).collect(),
+        }),
+        revision: u64::MAX,
+    };
+    frame(pb::Cell::from(&cell).encoded_len());
+    let run = Run {
+        submitted_text: "t".repeat(MAX_CELL_TEXT_BYTES),
+        cwd_before: Some(path(MAX_PATH_BYTES)),
+        cwd_after: Some(path(MAX_PATH_BYTES)),
+        ..finished_run(RunStatus::Failed(i32::MIN))
+    };
+    frame(pb::Run::try_from(&run).unwrap().encoded_len());
+
+    // The largest line segment: all text, a style run per byte, and every link at its limit.
+    let text = "x".repeat(console_domain::limits::MAX_TEXT_BYTES);
+    let busy = Style {
+        fg: Color::Rgb(255, 255, 255),
+        bg: Color::Rgb(1, 1, 1),
+        underline_color: Color::Rgb(2, 2, 2),
+        underline: Underline::Dashed,
+        flags: StyleFlags::from_bits(255),
+    };
+    let styles = vec![StyleRun { len: 1, style: busy }; text.len()];
+    let links = (0..console_domain::limits::MAX_LINKS_PER_LINE as u32)
+        .map(|i| Link {
+            start: i,
+            len: 1,
+            uri: "u".repeat(console_domain::limits::MAX_LINK_URI_BYTES),
+        })
+        .collect();
+    let line = LogicalLine {
+        text: StyledText::new(text, styles, links).unwrap(),
+        cells: u32::MAX,
+        continues: true,
+    };
+    frame(pb::Line::from(&line).encoded_len());
 }
 
 // ---------------------------------------------------------------------------------------------

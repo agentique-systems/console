@@ -17,7 +17,8 @@ use console_domain::ids::{
     ViewId, WorkspaceId,
 };
 use console_domain::input::{
-    InputEvent, Key, KeyAction, KeyEvent, Modifiers, MouseAction, MouseButton, MouseEvent, NamedKey,
+    InputEvent, Key, KeyAction, KeyEvent, Modifiers, MouseAction, MouseButton, MouseEvent,
+    NamedKey, PastePart,
 };
 use console_domain::kernel::{
     FailureReason, KernelExit, KernelLevel, KernelSessionInfo, KernelState, LaunchSpec, LostReason,
@@ -316,13 +317,18 @@ impl From<&ExecEnv> for pb::ExecEnv {
     }
 }
 
-impl From<pb::ExecEnv> for ExecEnv {
-    fn from(env: pb::ExecEnv) -> Self {
-        if env.wsl_distro.is_empty() {
+/// An empty distribution is the host; a named one must be valid ([`ExecEnv::validate`]).
+impl TryFrom<pb::ExecEnv> for ExecEnv {
+    type Error = ConvertError;
+
+    fn try_from(env: pb::ExecEnv) -> Result<Self> {
+        let env = if env.wsl_distro.is_empty() {
             ExecEnv::Host
         } else {
             ExecEnv::Wsl { distro: env.wsl_distro }
-        }
+        };
+        env.validate().map_err(|e| invalid("env", e))?;
+        Ok(env)
     }
 }
 
@@ -345,13 +351,19 @@ impl TryFrom<&EnvPath> for pb::EnvPath {
     }
 }
 
-impl From<pb::EnvPath> for EnvPath {
-    fn from(path: pb::EnvPath) -> Self {
-        if path.wsl_distro.is_empty() {
+/// Paths from the wire are untrusted (spec §12.1): they are checked with
+/// [`EnvPath::validate`] (length, no control characters, valid distribution, absolute WSL path).
+impl TryFrom<pb::EnvPath> for EnvPath {
+    type Error = ConvertError;
+
+    fn try_from(path: pb::EnvPath) -> Result<Self> {
+        let path = if path.wsl_distro.is_empty() {
             EnvPath::Host(PathBuf::from(path.path))
         } else {
             EnvPath::Wsl { distro: path.wsl_distro, path: path.path }
-        }
+        };
+        path.validate().map_err(|e| invalid("path", e))?;
+        Ok(path)
     }
 }
 
@@ -359,8 +371,9 @@ fn path_to_wire(path: Option<&EnvPath>) -> Result<Option<pb::EnvPath>> {
     path.map(pb::EnvPath::try_from).transpose()
 }
 
-fn path_from_wire(path: Option<pb::EnvPath>) -> Option<EnvPath> {
-    path.map(EnvPath::from)
+/// An optional path field, validated.
+pub fn optional_path(path: Option<pb::EnvPath>) -> Result<Option<EnvPath>> {
+    path.map(EnvPath::try_from).transpose()
 }
 
 impl TryFrom<&LaunchSpec> for pb::LaunchSpec {
@@ -387,10 +400,10 @@ impl TryFrom<pb::LaunchSpec> for LaunchSpec {
 
     fn try_from(spec: pb::LaunchSpec) -> Result<Self> {
         let launch = LaunchSpec {
-            env: spec.env.map(ExecEnv::from).unwrap_or(ExecEnv::Host),
+            env: spec.env.map(ExecEnv::try_from).transpose()?.unwrap_or(ExecEnv::Host),
             program: spec.program,
             args: spec.args,
-            cwd: path_from_wire(spec.cwd),
+            cwd: optional_path(spec.cwd)?,
             env_overrides: spec.env_overrides.into_iter().map(|v| (v.name, v.value)).collect(),
             level: kernel_level_from_wire(spec.level)?,
         };
@@ -572,7 +585,7 @@ impl TryFrom<pb::KernelSessionInfo> for KernelSessionInfo {
             level: kernel_level_from_wire(info.level)?,
             state: required("state", info.state)?.try_into()?,
             size: required("size", info.size)?.try_into()?,
-            cwd: path_from_wire(info.cwd),
+            cwd: optional_path(info.cwd)?,
         })
     }
 }
@@ -602,11 +615,12 @@ impl TryFrom<pb::Workspace> for Workspace {
         let mut workspace = Workspace::new(
             id("id", &ws.id)?,
             ws.name,
-            ws.roots.into_iter().map(EnvPath::from).collect(),
+            ws.roots.into_iter().map(EnvPath::try_from).collect::<Result<_>>()?,
         )
         .map_err(|e| invalid("workspace", e))?;
         workspace.views = ids("views", &ws.views)?;
         workspace.revision = ws.revision;
+        workspace.validate().map_err(|e| invalid("workspace", e))?;
         Ok(workspace)
     }
 }
@@ -1057,8 +1071,8 @@ impl TryFrom<pb::Run> for Run {
             status: run_status_from_wire(run.status, run.exit_code)?,
             started_at: run.started_at_ms.map(Timestamp),
             ended_at: run.ended_at_ms.map(Timestamp),
-            cwd_before: path_from_wire(run.cwd_before),
-            cwd_after: path_from_wire(run.cwd_after),
+            cwd_before: optional_path(run.cwd_before)?,
+            cwd_after: optional_path(run.cwd_after)?,
             output: output_size("output", run.output)?,
             interactive: run.interactive,
         };
@@ -1167,7 +1181,7 @@ impl TryFrom<pb::ScreenUpdate> for ScreenUpdate {
     fn try_from(update: pb::ScreenUpdate) -> Result<Self> {
         let cursor = required("cursor", update.cursor)?;
         let modes = required("modes", update.modes)?;
-        Ok(ScreenUpdate {
+        let update = ScreenUpdate {
             run: id("run", &update.run)?,
             reset: update.reset,
             size: required("size", update.size)?.try_into()?,
@@ -1185,7 +1199,7 @@ impl TryFrom<pb::ScreenUpdate> for ScreenUpdate {
                 bracketed_paste: modes.bracketed_paste,
             },
             title: update.title,
-            cwd: path_from_wire(update.cwd),
+            cwd: optional_path(update.cwd)?,
             rows: update
                 .rows
                 .into_iter()
@@ -1198,7 +1212,9 @@ impl TryFrom<pb::ScreenUpdate> for ScreenUpdate {
                 })
                 .collect::<Result<_>>()?,
             more: update.more,
-        })
+        };
+        update.validate().map_err(|e| invalid("screen", e))?;
+        Ok(update)
     }
 }
 
@@ -1225,7 +1241,11 @@ impl From<&InputEvent> for pb::InputEvent {
                 })
             }
             InputEvent::Text(text) => Event::Text(text.clone()),
-            InputEvent::Paste(text) => Event::Paste(text.clone()),
+            InputEvent::Paste(part) => Event::Paste(pb::PastePart {
+                text: part.text.clone(),
+                first: part.first,
+                last: part.last,
+            }),
             InputEvent::Mouse(mouse) => Event::Mouse(pb::MouseEvent {
                 action: mouse_action_to_wire(mouse.action),
                 button: mouse
@@ -1274,7 +1294,9 @@ impl TryFrom<pb::InputEvent> for InputEvent {
                 })
             }
             Event::Text(text) => InputEvent::Text(text),
-            Event::Paste(text) => InputEvent::Paste(text),
+            Event::Paste(part) => {
+                InputEvent::Paste(PastePart { text: part.text, first: part.first, last: part.last })
+            }
             Event::Mouse(mouse) => {
                 let button = if mouse.button == pb::MouseButton::Unspecified as i32 {
                     None

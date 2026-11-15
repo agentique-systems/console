@@ -23,11 +23,11 @@
 
 use std::collections::VecDeque;
 
-use crate::env::{EnvPath, ExecEnv};
+use crate::env::{EnvPath, ExecEnv, PathError};
 use crate::ids::{KernelSessionId, ProfileId, RunId, SurfaceId};
 use crate::limits::{
-    MAX_TERMINAL_COLS, MAX_TERMINAL_ROWS, MAX_TITLE_CHARS, MIN_TERMINAL_COLS, MIN_TERMINAL_ROWS,
-    has_control_chars,
+    MAX_LAUNCH_BYTES, MAX_TERMINAL_COLS, MAX_TERMINAL_ROWS, MAX_TITLE_CHARS, MIN_TERMINAL_COLS,
+    MIN_TERMINAL_ROWS, has_control_chars,
 };
 
 /// How a kernel integrates with Console (spec §4.2).
@@ -78,12 +78,24 @@ pub struct LaunchSpec {
 
 impl LaunchSpec {
     /// Checks the spec: a program is named, no string carries NUL, variable names are
-    /// non-empty and contain no `=`, a WSL distribution is named, and `cwd` is a path of the
-    /// launch environment (spec §13.4: paths never cross environments silently).
+    /// non-empty and contain no `=`, the environment and `cwd` are valid ([`EnvPath::validate`])
+    /// and `cwd` is a path of the launch environment (spec §13.4: paths never cross
+    /// environments silently), and everything together is at most [`MAX_LAUNCH_BYTES`].
     pub fn validate(&self) -> Result<(), KernelError> {
         let invalid = KernelError::InvalidLaunch;
         if self.program.is_empty() {
             return Err(invalid("program is empty"));
+        }
+        let cwd_len = self.cwd.as_ref().map_or(0, |cwd| match cwd {
+            EnvPath::Host(path) => path.as_os_str().len(),
+            EnvPath::Wsl { path, .. } => path.len(),
+        });
+        let total = self.program.len()
+            + self.args.iter().map(String::len).sum::<usize>()
+            + self.env_overrides.iter().map(|(n, v)| n.len() + v.len()).sum::<usize>()
+            + cwd_len;
+        if total > MAX_LAUNCH_BYTES {
+            return Err(invalid("launch spec is too large"));
         }
         let strings = std::iter::once(&self.program).chain(&self.args);
         if strings
@@ -95,9 +107,7 @@ impl LaunchSpec {
         if self.env_overrides.iter().any(|(name, _)| name.is_empty() || name.contains('=')) {
             return Err(invalid("environment variable name is empty or contains '='"));
         }
-        if matches!(&self.env, ExecEnv::Wsl { distro } if distro.is_empty()) {
-            return Err(invalid("WSL distribution name is empty"));
-        }
+        self.env.validate().map_err(KernelError::InvalidPath)?;
         if let Some(cwd) = &self.cwd {
             check_native(cwd, &self.env)?;
         }
@@ -106,6 +116,7 @@ impl LaunchSpec {
 }
 
 fn check_native(path: &EnvPath, env: &ExecEnv) -> Result<(), KernelError> {
+    path.validate().map_err(KernelError::InvalidPath)?;
     if path.is_native_to(env) { Ok(()) } else { Err(KernelError::ForeignPath) }
 }
 
@@ -274,7 +285,8 @@ pub enum KernelEvent {
     EndRequested,
     /// The kernel process ended.
     Exited(KernelExit),
-    /// The kernel could not be started.
+    /// The kernel could not be started. Valid until the kernel got going: before `Hello`, or
+    /// for a Raw-level kernel before its one run started.
     SpawnFailed(FailureReason),
     /// The host or pseudoterminal was lost.
     Lost(LostReason),
@@ -303,6 +315,9 @@ pub enum KernelError {
     /// A path of another execution environment (spec §13.4).
     #[error("path belongs to another execution environment")]
     ForeignPath,
+    /// An invalid path or environment.
+    #[error(transparent)]
+    InvalidPath(PathError),
     /// The operation is not valid in the kernel's current state.
     #[error("not valid while the kernel is {0:?}")]
     WrongState(KernelState),
@@ -338,6 +353,8 @@ pub struct KernelSession {
     cwd: Option<EnvPath>,
     runs_started: u64,
     current_started: bool,
+    // The kernel got going: `Hello` arrived (Full, Prompt), or the one run started (Raw).
+    ready: bool,
     queue: VecDeque<RunId>,
 }
 
@@ -380,6 +397,7 @@ impl KernelSession {
             size,
             runs_started: 0,
             current_started: false,
+            ready: false,
             queue: VecDeque::new(),
         })
     }
@@ -524,6 +542,7 @@ impl KernelSession {
             return Err(KernelError::AlreadyStarted(run));
         }
         self.current_started = true;
+        self.ready = true;
         self.runs_started += 1;
         Ok(self.runs_started)
     }
@@ -570,6 +589,7 @@ impl KernelSession {
                 }
                 self.level = level;
                 self.state = S::Idle;
+                self.ready = true;
                 return Ok(None);
             }
             (S::Starting | S::Idle, KernelEvent::EndRequested) => {
@@ -580,7 +600,11 @@ impl KernelSession {
                 self.state = S::Ending(Some(run));
                 return Ok(None);
             }
-            (S::Starting, KernelEvent::SpawnFailed(reason)) => S::Failed(reason),
+            // The kernel never got going: a Full or Prompt kernel before `Hello`, a Raw kernel
+            // before its one run started, also when an end was requested meanwhile.
+            (state, KernelEvent::SpawnFailed(reason)) if state.is_live() && !self.ready => {
+                S::Failed(reason)
+            }
             (state, KernelEvent::Exited(exit)) if state.is_live() => S::Ended(exit),
             (state, KernelEvent::Lost(reason)) if state.is_live() => S::Lost(reason),
             (state, _) => return Err(KernelError::WrongState(state)),
