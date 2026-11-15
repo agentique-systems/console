@@ -546,3 +546,56 @@ fn a_block_that_closes_while_the_cursor_stands_is_announced_without_it() {
         run(smallest_limits(), steps.clone(), driver);
     }
 }
+
+#[test]
+fn deltas_worked_out_after_a_held_snapshot_start_from_what_the_subscriber_was_sent() {
+    // Found by the review's stress run of the property (seed in `proptest-regressions`).
+    // Traced: client 2 was sent a held snapshot at number 2 and then deltas 3 to 5 worked
+    // out from the document (the log had lost them): delta 5 opened a block that the log's
+    // record 6 opens. The client reconnected with `last_seq` 5 and was replayed from the
+    // log: record 6 opened the block a second time, and the view refused it as a
+    // duplicate. Up to the number a plan leads to, a number does not mean the same state
+    // to every subscriber; no replay starts below it now. (The other fault the review
+    // named, a plan that starts from the snapshot's list instead of what the deltas from
+    // the log told the subscriber, is `progress::a_plan_starts_from_the_deltas_…`.)
+    let feed = |text: String| Step::Feed(Bytes(text.into_bytes()));
+    let clear = || feed("\x1b[2J\x1b[H".into());
+    let steps = vec![
+        feed([v("P"), "> ".into(), v("I"), "ls -l\r\n".into(), v("X;ls -l")].concat()),
+        clear(),
+        Step::Frame(2),
+        clear(),
+        Step::Resize(20, 2),
+        feed(v("E;0")),
+        feed("\x1b[?1049l".into()),
+        Step::Tick(0),
+        feed([o("A"), "$ ".into(), o("B"), "make\r\n".into(), o("C")].concat()),
+        Step::EngineTick,
+        feed(o("D;0")),
+        Step::Tick(0),
+        Step::Deliver(2, 6),
+        Step::Reconnect(2),
+        Step::Tick(0),
+    ];
+    let limits = PublisherLimits {
+        delta_log_len: 2,
+        max_window_blocks: 1,
+        max_rows_per_delta: 1,
+        max_delta_bytes: 200,
+        max_fetch_rows: 1,
+        max_fetch_bytes: 200,
+        max_pending_bytes_per_subscriber: 600,
+        snapshot_page_blocks: 1,
+        snapshot_page_bytes: 200,
+        width_change_debounce: Duration::ZERO,
+        private_work_interval: Duration::ZERO,
+        max_held_snapshots: 1,
+        ..PublisherLimits::default()
+    };
+    for driver in [
+        Driver { skip_empty: false, through_access: false, hold: true },
+        Driver { skip_empty: true, through_access: true, hold: true },
+    ] {
+        run(limits, steps.clone(), driver);
+    }
+}

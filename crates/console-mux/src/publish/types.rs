@@ -59,9 +59,16 @@ pub struct PublisherLimits {
     /// snapshot, which a subscription gets when two of its snapshots had to start over
     /// because of what the document did (see "Subscribing" in the
     /// [module documentation](super)). It is the one thing the publisher holds whose size
-    /// grows with the document. With 0 no snapshot is ever held, and a subscriber that
-    /// cannot keep up with a document that keeps changing may never finish one.
+    /// grows with the document, within [`max_held_bytes`](Self::max_held_bytes). With 0
+    /// no snapshot is ever held, and a subscriber that cannot keep up with a document that
+    /// keeps changing may never finish one.
     pub max_held_snapshots: usize,
+    /// Most bytes all held snapshots together may hold: the metadata they have read ahead
+    /// of their pages (inline and heap bytes of each `BlockInfo`) and 16 bytes per block for
+    /// the ids of what their subscribers were told. A held snapshot starts only while the
+    /// copies hold less, and reads ahead only while they do; the rest of it is read from
+    /// the document page by page, as any snapshot is.
+    pub max_held_bytes: usize,
     /// How long a subscriber may hold such a copy without taking a page or a delta before a
     /// subscriber that waits for a place may have it. A connection that has stopped draining
     /// then waits in turn, and gets a new snapshot when it drains again.
@@ -87,6 +94,7 @@ impl Default for PublisherLimits {
             width_change_debounce: Duration::from_millis(100),
             private_work_interval: Duration::from_millis(20),
             max_held_snapshots: 4,
+            max_held_bytes: 32 * 1024 * 1024,
             held_snapshot_patience: Duration::from_secs(5),
         }
     }
@@ -255,8 +263,11 @@ pub struct PublisherStats {
     /// behind the delta log, a block it had not been sent yet was removed while it was
     /// paging, or the document had to be read again (a resync).
     pub snapshot_restarts: u64,
-    /// Snapshots that copied the document's block list when they started (held snapshots).
+    /// Held snapshots started: snapshots that read the document's block list ahead of
+    /// their pages.
     pub held_snapshots: u64,
+    /// Blocks held snapshots read ahead of their pages.
+    pub blocks_copied: u64,
     /// Times a subscriber that held a copy of the block list and took nothing lost its
     /// place to one that waited.
     pub places_taken: u64,

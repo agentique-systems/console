@@ -13,7 +13,7 @@ use prost::Message;
 use super::log::{DeltaLog, LogOp};
 use super::source::{BlockFacts, DocumentSource};
 use super::sub::{
-    DeferredFetch, LAZY_SNAPSHOTS, Listed, Pages, Paging, PendingWidth, Phase, Plan, Subscriber,
+    DeferredFetch, Held, LAZY_SNAPSHOTS, Listed, Paging, PendingWidth, Phase, Plan, Subscriber,
     Sweep, Window,
 };
 use super::types::{
@@ -31,6 +31,9 @@ const PAGES_PER_CALL: u32 = 4;
 
 /// Most deltas one call sends to one subscriber that is behind the log.
 const CATCH_UP_PER_CALL: u32 = 64;
+
+/// Most blocks a held snapshot reads ahead of its pages in one call.
+pub(super) const COPY_PER_CALL: usize = 4096;
 
 /// Why a snapshot starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,6 +165,9 @@ pub struct Publisher {
     /// Most snapshot pages one call sends to one subscriber: [`PAGES_PER_CALL`]. Tests lower
     /// it, so that small documents take several calls to page.
     pub(super) pages_per_call: u32,
+    /// The highest sequence number a [`Plan`] led a subscriber to. Up to it, a number does
+    /// not mean the same state to every subscriber: no replay starts below it.
+    plan_floor: u64,
     now: Timestamp,
     synced: bool,
     /// PTY size and synchronized-update state of the source when the current call began.
@@ -219,6 +225,7 @@ impl Publisher {
             local_max: (1 << REVISION_SHIFT) - 1,
             lazy_snapshots: LAZY_SNAPSHOTS,
             pages_per_call: PAGES_PER_CALL,
+            plan_floor: 0,
             now: Timestamp(0),
             synced: false,
             pty: (0, 0),
@@ -333,7 +340,7 @@ impl Publisher {
         let mut earliest = |at: Timestamp| due = Some(due.map_or(at, |due: Timestamp| due.min(at)));
         // When a subscriber that waits for a place among the held snapshots can have one:
         // now, or when the holder that takes nothing has run out of patience.
-        let place = if self.holders() < self.limits.max_held_snapshots {
+        let place = if self.has_place() {
             Some(self.now)
         } else {
             let holders = self.subs.values().filter(|sub| sub.holds_snapshot());
@@ -342,6 +349,10 @@ impl Publisher {
         for sub in self.subs.values() {
             if let Some(pending) = sub.pending_width {
                 earliest(pending.due);
+            }
+            if self.wants_copy(sub) {
+                // A held snapshot reads ahead whether or not its subscriber is slow.
+                earliest(self.now);
             }
             if sub.slow(limit) {
                 continue;
@@ -955,14 +966,10 @@ impl Publisher {
                 info.trust = unverified;
             }
             if let Phase::Paging(paging) = &mut sub.phase {
-                match &mut paging.blocks {
-                    Pages::Lazy { captured, .. } => {
-                        captured.values_mut().for_each(|info| info.trust = unverified);
-                    }
-                    // O(blocks not sent yet), once per document.
-                    Pages::Held { infos, .. } => {
-                        infos.iter_mut().for_each(|info| info.trust = unverified);
-                    }
+                paging.captured.values_mut().for_each(|info| info.trust = unverified);
+                // O(blocks read ahead), once per document.
+                if let Some(held) = &mut paging.held {
+                    held.ahead.iter_mut().for_each(|info| info.trust = unverified);
                 }
             }
         }
@@ -980,6 +987,7 @@ impl Publisher {
             let Some(mut sub) = self.subs.remove(&id) else { continue };
             if sub.following() && sub.sent_seq + 1 == seq {
                 self.send_delta(source, id, &mut sub, seq, fresh, out);
+                self.settle(&mut sub);
             }
             self.subs.insert(id, sub);
         }
@@ -1051,8 +1059,10 @@ impl Publisher {
         let mut sub = Subscriber::new(request_id, request.cols, cols, window);
         let head = self.log.head();
         let last = request.last_seq;
-        let replay =
-            !request.force_snapshot && last != 0 && last <= head && last >= self.log.floor();
+        // A number up to that of a plan means the document's state only to a subscriber
+        // that followed the log; one that was sent a plan holds another state there.
+        let floor = self.log.floor().max(self.plan_floor);
+        let replay = !request.force_snapshot && last != 0 && last <= head && last >= floor;
         if replay {
             self.stats.replays += 1;
             sub.sent_seq = last;
@@ -1302,6 +1312,9 @@ impl Publisher {
             if matches!(sub.phase, Phase::Waiting) && !sub.slow(limit) {
                 self.start_snapshot(source, &mut sub, Restart::Waited);
             }
+            if !self.copy_ahead(source, &mut sub) {
+                self.start_snapshot(source, &mut sub, Restart::Document);
+            }
             if !sub.following() {
                 self.send_pages(source, id, &mut sub, out);
             }
@@ -1399,22 +1412,24 @@ impl Publisher {
 
     /// Starts a snapshot of the document as it is now.
     ///
-    /// Normally the pages are read from the document as they are sent ([`Pages::Lazy`]):
-    /// the blocks that are open are copied, so that the pages show them as they were at the
-    /// snapshot's sequence number however long the paging takes; closed blocks do not
-    /// change. Such a snapshot cannot be finished when a block it has not sent yet is
-    /// removed or the deltas after it leave the log; it then starts over
+    /// Its pages are read from the document as they are sent: the blocks that are open are
+    /// copied here, so that the pages show them as they were at the snapshot's sequence
+    /// number however long the paging takes; closed blocks do not change. Such a snapshot
+    /// cannot be finished when a block it has not read yet is removed, or (unless it is
+    /// held) when the deltas after it leave the log; it then starts over
     /// ([`Restart::Document`]).
     ///
     /// **Progress.** After [`LAZY_SNAPSHOTS`] such restarts in a row, the next snapshot of
-    /// the subscription copies the metadata of every block here, in this call
-    /// ([`Pages::Held`]: two reads per block, once), and is then paged to its end at the
-    /// subscriber's pace whatever the document does. If the log has lost the deltas since by
-    /// then, they are worked out from the document ([`Publisher::plan_catch_up`]). At most
-    /// [`PublisherLimits::max_held_snapshots`] subscribers hold such a copy at a time; a
-    /// further one waits for a place ([`Phase::Waiting`]) and is sent nothing meanwhile. It
-    /// gets one when a holder has caught up or is gone, or has taken nothing for
-    /// [`PublisherLimits::held_snapshot_patience`] ([`Publisher::take_place`]).
+    /// the subscription is **held** ([`Held`]): it reads the document ahead of its pages,
+    /// at most [`COPY_PER_CALL`] blocks per call ([`Publisher::copy_ahead`]), and once it has
+    /// read every block nothing the document does can make it start over. If the log has
+    /// lost the deltas after it by the time its last page is sent, they are worked out from
+    /// the document ([`Publisher::plan_catch_up`]). A held snapshot starts only while fewer
+    /// than [`PublisherLimits::max_held_snapshots`] subscribers hold one and the copies
+    /// hold less than [`PublisherLimits::max_held_bytes`]; otherwise the subscriber waits
+    /// ([`Phase::Waiting`]) and is sent nothing meanwhile, until there is room or a holder
+    /// has taken nothing for [`PublisherLimits::held_snapshot_patience`]
+    /// ([`Publisher::take_place`]).
     fn start_snapshot(
         &mut self,
         source: &mut dyn DocumentSource,
@@ -1441,67 +1456,66 @@ impl Publisher {
         if held {
             // `sub` is not among `self.subs` while a call works on it.
             sub.phase = Phase::Waiting;
-            if self.holders() >= self.limits.max_held_snapshots && !self.take_place() {
+            if !self.has_place() && !self.take_place() {
                 return;
             }
             sub.progress = self.now;
+            self.stats.held_snapshots += 1;
         }
         self.stats.snapshots += 1;
         let total = source.block_count();
-        let (total, blocks) = if held {
-            self.stats.held_snapshots += 1;
-            let mut infos = VecDeque::with_capacity(total);
-            let mut listed = Listed {
-                ids: Vec::with_capacity(total),
-                open: Vec::with_capacity(self.open.len()),
-                lost: self.lost.is_some(),
-            };
-            let mut bytes = 0;
-            // What this call has read so far is kept; what the copy reads is not, or the
-            // call would hold everything twice.
-            let scratch = std::mem::take(&mut self.scratch);
-            for position in 0..total {
-                let Some(id) = source.block_id_at(position) else { break };
-                let Some(info) = self.info(source, sub.cols, id) else { continue };
-                if self.open.contains_key(&id) {
-                    listed.open.push(id);
-                }
-                bytes += wire::op_bytes(&info);
-                infos.push_back(info);
-                listed.ids.push(id);
-                if position % 256 == 255 {
-                    self.scratch = Scratch::default();
-                }
+        let mut captured = HashMap::with_capacity(self.open.len());
+        let mut captured_bytes = 0;
+        let open: Vec<BlockId> = self.open.keys().copied().collect();
+        for id in open {
+            if let Some(info) = self.info(source, sub.cols, id) {
+                captured_bytes += wire::op_bytes(&info);
+                captured.insert(id, info);
             }
-            self.scratch = scratch;
-            (listed.ids.len(), Pages::Held { infos, bytes, listed })
-        } else {
-            let mut captured = HashMap::with_capacity(self.open.len());
-            let mut captured_bytes = 0;
-            let open: Vec<BlockId> = self.open.keys().copied().collect();
-            for id in open {
-                if let Some(info) = self.info(source, sub.cols, id) {
-                    captured_bytes += wire::op_bytes(&info);
-                    captured.insert(id, info);
-                }
-            }
-            let next = source.block_id_at(0);
-            let last = total.checked_sub(1).and_then(|last| source.block_id_at(last));
-            (total, Pages::Lazy { captured, captured_bytes, next, last })
-        };
+        }
+        let held = held.then(|| {
+            Box::new(Held {
+                listed: Listed {
+                    open: captured.keys().copied().collect(),
+                    lost: self.lost.is_some(),
+                    ..Listed::default()
+                },
+                ..Held::default()
+            })
+        });
         sub.phase = Phase::Paging(Paging {
             resume_seq: self.log.head(),
             cols: sub.cols,
             total,
             sent: 0,
             page: 0,
-            blocks,
+            captured,
+            captured_bytes,
+            read: 0,
+            next: source.block_id_at(0),
+            last: total.checked_sub(1).and_then(|last| source.block_id_at(last)),
+            held,
         });
+        // A held snapshot reads its first blocks ahead at once: a document of up to
+        // `COPY_PER_CALL` blocks is held whole before anything else can happen to it. (A
+        // snapshot that has just started can always be read.)
+        self.copy_ahead(source, sub);
     }
 
     /// Number of subscribers that hold a copy of the block list.
     fn holders(&self) -> usize {
         self.subs.values().filter(|sub| sub.holds_snapshot()).count()
+    }
+
+    /// Bytes the held snapshots hold, for all subscribers among `self.subs`.
+    fn held_in_use(&self) -> usize {
+        self.subs.values().map(Subscriber::held_bytes).sum()
+    }
+
+    /// A held snapshot may start: fewer holders than allowed, and room in the byte budget.
+    fn has_place(&self) -> bool {
+        self.holders() < self.limits.max_held_snapshots
+            && self.held_in_use() < self.limits.max_held_bytes
     }
 
     /// When a holder that takes nothing has had its place for long enough to lose it.
@@ -1511,8 +1525,14 @@ impl Publisher {
 
     /// Frees a place among the held snapshots for a subscriber that waits, if a holder has
     /// taken neither a page nor a delta for [`PublisherLimits::held_snapshot_patience`]: the
-    /// one that has taken nothing for the longest loses its copy and waits in turn. So a
-    /// connection that has stopped draining cannot keep the others from their snapshots.
+    /// one that has taken nothing for the longest loses its copy. So a connection that has
+    /// stopped draining cannot keep the others from their snapshots.
+    ///
+    /// A holder that was still paging waits for a place in turn. So does one that was being
+    /// sent deltas worked out from the document ([`Plan`]): its state is known only through
+    /// what it has been told, and the rest of the plan is lost with the copy, so it needs a
+    /// snapshot. One that reads the log keeps reading it, and gets a snapshot like any
+    /// subscriber if the log no longer reaches it.
     fn take_place(&mut self) -> bool {
         let now = self.now;
         let stuck = self
@@ -1524,16 +1544,93 @@ impl Publisher {
         let Some(sub) = stuck.and_then(|id| self.subs.get_mut(&id)) else { return false };
         self.stats.places_taken += 1;
         sub.listed = None;
-        sub.plan = None;
-        if !sub.following() {
+        let planned = sub.plan.take().is_some();
+        if !sub.following() || planned {
             sub.phase = Phase::Waiting;
         }
-        // One that was catching up after its last page finds the log gone and no list of
-        // what it holds: it gets a snapshot like any subscriber behind the log.
         true
     }
 
-    /// The blocks of a snapshot's next page. `None`: the snapshot cannot be continued.
+    /// Reads the next blocks of a snapshot from the document, in order: at most `most`
+    /// blocks, and beyond the first, while their encoded size is below `most_bytes` and
+    /// their size in memory below `memory`. A held snapshot lists their ids. `None`: a block
+    /// not read yet was removed, and the snapshot cannot be finished.
+    fn read_blocks(
+        &mut self,
+        source: &mut dyn DocumentSource,
+        paging: &mut Paging,
+        most: usize,
+        most_bytes: usize,
+        memory: usize,
+    ) -> Option<Vec<pb::BlockInfo>> {
+        let remaining = paging.total - paging.read;
+        let mut blocks: Vec<pb::BlockInfo> = Vec::new();
+        if remaining == 0 || most == 0 {
+            return Some(blocks);
+        }
+        // Blocks are added at the end only, so the blocks still to read are those from
+        // `next` to `last`: all of them are there exactly when both ends are and nothing is
+        // missing between them.
+        let from = source.position_of(paging.next?)?;
+        let to = source.position_of(paging.last?)?;
+        if to < from || to - from + 1 != remaining {
+            return None;
+        }
+        let (mut size, mut held_bytes) = (0, 0);
+        let mut position = from;
+        while blocks.len() < remaining.min(most)
+            && (blocks.is_empty() || (size < most_bytes && held_bytes < memory))
+        {
+            let block = source.block_id_at(position)?;
+            let info = match paging.captured.get(&block) {
+                Some(info) => info.clone(),
+                None => self.info(source, paging.cols, block)?,
+            };
+            size += wire::op_bytes(&info);
+            held_bytes += wire::info_bytes(&info) + size_of::<BlockId>();
+            if let Some(held) = &mut paging.held {
+                held.listed.ids.push(block);
+            }
+            blocks.push(info);
+            position += 1;
+        }
+        paging.read += blocks.len();
+        paging.next = source.block_id_at(position);
+        Some(blocks)
+    }
+
+    /// Reads a held snapshot's next blocks ahead of its pages: at most [`COPY_PER_CALL`]
+    /// blocks per call, whether or not the subscriber is slow, and only while the held
+    /// copies of all subscribers hold less than [`PublisherLimits::max_held_bytes`] (they
+    /// may pass it by what one call reads). `false`: a block not read yet was removed.
+    fn copy_ahead(&mut self, source: &mut dyn DocumentSource, sub: &mut Subscriber) -> bool {
+        let in_use = self.held_in_use() + sub.held_bytes();
+        let room = self.limits.max_held_bytes.saturating_sub(in_use);
+        let Phase::Paging(paging) = &mut sub.phase else { return true };
+        if paging.held.is_none() || room == 0 || paging.read == paging.total {
+            return true;
+        }
+        let Some(blocks) = self.read_blocks(source, paging, COPY_PER_CALL, usize::MAX, room) else {
+            return false;
+        };
+        self.stats.blocks_copied += blocks.len() as u64;
+        if let Some(held) = &mut paging.held {
+            for info in blocks {
+                held.ahead_bytes += wire::info_bytes(&info);
+                held.ahead.push_back(info);
+            }
+        }
+        true
+    }
+
+    /// A held snapshot has blocks to read ahead and room for them.
+    fn wants_copy(&self, sub: &Subscriber) -> bool {
+        matches!(&sub.phase, Phase::Paging(paging) if paging.held.is_some() && paging.read < paging.total)
+            && self.held_in_use() < self.limits.max_held_bytes
+    }
+
+    /// The blocks of a snapshot's next page: what a held snapshot has read ahead, then
+    /// blocks read from the document. `None`: the snapshot cannot be continued.
     fn next_page(
         &mut self,
         source: &mut dyn DocumentSource,
@@ -1543,51 +1640,29 @@ impl Publisher {
         let most_bytes = self.limits.snapshot_page_bytes;
         let mut blocks: Vec<pb::BlockInfo> = Vec::new();
         let mut size = 0;
-        match &mut paging.blocks {
-            Pages::Held { infos, bytes, .. } => {
+        let mut ahead = false;
+        match &mut paging.held {
+            Some(held) => {
                 while blocks.len() < most_blocks && (blocks.is_empty() || size < most_bytes) {
-                    let Some(info) = infos.pop_front() else { break };
-                    let info_bytes = wire::op_bytes(&info);
-                    *bytes = bytes.saturating_sub(info_bytes);
-                    size += info_bytes;
+                    let Some(info) = held.ahead.pop_front() else { break };
+                    held.ahead_bytes = held.ahead_bytes.saturating_sub(wire::info_bytes(&info));
+                    size += wire::op_bytes(&info);
                     blocks.push(info);
                 }
-                if infos.is_empty() {
-                    *infos = VecDeque::new();
+                ahead = !held.ahead.is_empty();
+                if !ahead {
+                    held.ahead = VecDeque::new();
                 }
             }
-            Pages::Lazy { captured, next, last, .. } => {
-                // The deltas that follow the snapshot must still be in the log.
-                if self.log.floor() > paging.resume_seq {
-                    return None;
-                }
-                let remaining = paging.total - paging.sent;
-                if remaining > 0 {
-                    // Blocks are added at the end only, so the blocks still to send are
-                    // those from `next` to `last`: all of them are there exactly when both
-                    // ends are and nothing is missing between them.
-                    let from = source.position_of((*next)?)?;
-                    let to = source.position_of((*last)?)?;
-                    if to < from || to - from + 1 != remaining {
-                        return None;
-                    }
-                    let mut position = from;
-                    while blocks.len() < remaining
-                        && blocks.len() < most_blocks
-                        && (blocks.is_empty() || size < most_bytes)
-                    {
-                        let block = source.block_id_at(position)?;
-                        let info = match captured.get(&block) {
-                            Some(info) => info.clone(),
-                            None => self.info(source, paging.cols, block)?,
-                        };
-                        size += wire::op_bytes(&info);
-                        blocks.push(info);
-                        position += 1;
-                    }
-                    *next = source.block_id_at(position);
-                }
-            }
+            // The deltas that follow the snapshot must still be in the log. (A held
+            // snapshot works them out from the document if they are not.)
+            None if self.log.floor() > paging.resume_seq => return None,
+            None => {}
+        }
+        if !ahead && blocks.len() < most_blocks && (blocks.is_empty() || size < most_bytes) {
+            let most = most_blocks - blocks.len();
+            let bytes = if blocks.is_empty() { most_bytes } else { most_bytes - size };
+            blocks.extend(self.read_blocks(source, paging, most, bytes, usize::MAX)?);
         }
         paging.sent += blocks.len();
         Some(blocks)
@@ -1623,10 +1698,7 @@ impl Publisher {
             paging.page = paging.page.saturating_add(1);
             let mut alt_screen = None;
             if !more {
-                let listed = match &mut paging.blocks {
-                    Pages::Held { listed, .. } => Some(std::mem::take(listed)),
-                    Pages::Lazy { .. } => None,
-                };
+                let listed = paging.held.take().map(|held| held.listed);
                 // The alt screen is beside the block list and is replaced whole: it is sent
                 // as it is now, and the deltas after `resume_seq` that concern it send it
                 // again.
@@ -1744,16 +1816,23 @@ impl Publisher {
         if let (Some(reason), false) = (self.lost, listed.lost) {
             ops.push_back(LogOp::VerificationLost(reason));
         }
-        // Position of the last listed block that is still there.
+        // Position of the last listed block that is still there. Blocks it was told were
+        // removed are not listed any more.
+        let removed = std::mem::take(&mut listed.removed);
         let mut last = None;
-        listed.ids.retain(|id| match source.position_of(*id) {
-            Some(position) => {
-                last = Some(position);
-                true
+        listed.ids.retain(|id| {
+            if removed.contains(id) {
+                return false;
             }
-            None => {
-                ops.push_back(LogOp::Removed(*id));
-                false
+            match source.position_of(*id) {
+                Some(position) => {
+                    last = Some(position);
+                    true
+                }
+                None => {
+                    ops.push_back(LogOp::Removed(*id));
+                    false
+                }
             }
         });
         // Every block that was open is announced as it is now, whether or not it changed,
@@ -1780,6 +1859,7 @@ impl Publisher {
         listed.lost = self.lost.is_some();
         listed.open = self.open.keys().copied().collect();
         sub.listed = Some(listed);
+        self.plan_floor = self.plan_floor.max(self.log.head());
         sub.plan = Some(Plan { ops, upto: self.log.head() });
     }
 

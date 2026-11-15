@@ -155,47 +155,57 @@
 //! snapshot is paged, do not disturb it: the removal follows as a delta, and the blocks are
 //! laid out for the new width after the last page.
 //!
-//! **A snapshot starts over** under the same request id, from page 0 (C-1.4), when it cannot
-//! be finished:
+//! **A snapshot starts over** under the same request id, from page 0 (C-1.4, in the words of
+//! the comment on `DocumentSubscribeResponse`), when it cannot be finished:
 //!
-//! 1. the deltas after it left the delta log before its last page was sent, or before the
-//!    subscriber had caught up with them (it was slow);
-//! 2. a block it had not sent yet was removed;
-//! 3. a held snapshot (below) lost its place: it had taken nothing for
-//!    [`PublisherLimits::held_snapshot_patience`] while another subscriber waited for one;
-//! 4. a **resync**: every subscriber, live ones included, gets a new snapshot under the id of
-//!    its subscribe request when a call finds that the document does not hold what the
-//!    publisher was told: its block count differs from the count the events and
-//!    [`Publisher::on_blocks_removed`] add up to (blocks were removed without a report), an
-//!    event names a block the document does not hold, or a block is open that no event
-//!    opened. [`Publisher::on_engine_events`], [`Publisher::on_blocks_removed`],
-//!    [`Publisher::subscribe`], [`Publisher::set_window`], and [`Publisher::tick`] check
-//!    it. It is the answer to a
-//!    caller's mistake and never happens while the session worker keeps its duties
-//!    ([`PublisherStats::resyncs`] counts it; the tests require 0).
+//! 1. "the deltas after it left the delta log before its last page was sent or before the
+//!    subscriber caught up with them" (a held snapshot works them out from the document
+//!    instead, see below);
+//! 2. "a block it had not sent yet was removed" (for a held snapshot: one it had not read
+//!    yet);
+//! 3. "the daemon's resources for holding a snapshot were reclaimed from a subscriber that
+//!    took nothing for a while": a held snapshot's subscriber took nothing for
+//!    [`PublisherLimits::held_snapshot_patience`] while another one waited for a place, or
+//!    it lost its place while it was being sent deltas worked out from the document;
+//! 4. "after an internal inconsistency" (a **resync**): every subscriber, live ones
+//!    included, gets a new snapshot under the id of its subscribe request when a call finds
+//!    that the document does not hold what the publisher was told: its block count differs
+//!    from the count the events and [`Publisher::on_blocks_removed`] add up to (blocks were
+//!    removed without a report), an event names a block the document does not hold, or a
+//!    block is open that no event opened. [`Publisher::on_engine_events`],
+//!    [`Publisher::on_blocks_removed`], [`Publisher::subscribe`], [`Publisher::set_window`],
+//!    and [`Publisher::tick`] check it. It is the answer to a caller's mistake and never
+//!    happens while the session worker keeps its duties ([`PublisherStats::resyncs`] counts
+//!    it; the tests require 0).
 //!
-//! The comment on `DocumentSubscribeResponse` in `session.proto` names reasons 1 and 2 ("the
-//! document changed too much while paging", "fell behind the delta log before it had caught
-//! up") and a width change, which no longer starts a snapshot over; reasons 3 and 4 are not
-//! named there (contract change request in the M1-18 report).
+//! A width that takes effect while a snapshot is paged does not start it over.
 //!
-//! **Progress guarantee.** A subscriber whose connection drains finishes its snapshot,
-//! however the document changes. Reasons 1 and 2 start a subscription's snapshot over at
-//! most `LAZY_SNAPSHOTS` (2) times in a row; the next snapshot is **held**: it copies the
-//! metadata of every block when it starts and is paged to its end whatever the document
-//! does. If the log has lost the deltas after it by then, they are worked out from the
-//! document (blocks listed and gone are removed, blocks after the last listed one are new,
-//! blocks that were open are announced as they are now) and spread over the sequence
-//! numbers up to the current one. So a client sees at most three first pages per subscribe
-//! request from what the document does (it gives up after 32), and at least one page per
-//! call that finds it not slow once it has a place. A held copy costs the metadata of every
-//! block and 16 bytes per block for its ids, about 380 bytes per block in all (3.8 MB for
-//! 10,000 blocks, measured in `tests/progress.rs`), until the subscriber is up to date; at
-//! most [`PublisherLimits::max_held_snapshots`]
-//! subscribers hold one at a time, and a further one waits for a place, sent nothing,
-//! until a holder is up to date, gone, or out of patience (reason 3). Not covered: a
-//! resync (reason 4), and a subscriber that stops draining while holding a place others
-//! wait for.
+//! **Progress guarantee** ("a subscriber that keeps reading sees at most three first pages
+//! per request from what the document does"). Reasons 1 and 2 start a subscription's
+//! snapshot over at most `LAZY_SNAPSHOTS` (2) times in a row; the next snapshot is
+//! **held**: it reads the document ahead of its pages, oldest block first, at most
+//! `COPY_PER_CALL` (4,096) blocks per call (the work of one call stays bounded), and keeps
+//! the metadata until it is sent and the ids of every block until the subscriber is up to
+//! date. Once it has read every block, nothing the document does can make it start over.
+//! If the log has lost the deltas after it by then, they are worked out from the document
+//! (blocks it was told of and that are gone are removed, blocks after the last one it was
+//! told of are new, blocks that were open are announced as they are now) and spread over
+//! the sequence numbers up to the current one; no replay starts below that number, since
+//! up to it the numbers do not mean the same state to every subscriber. The guarantee
+//! holds when the held snapshot reads a block before it is removed: retention removes the
+//! oldest blocks, which the copy reads first, so it holds unless more blocks are removed
+//! between two calls than the copy has read ahead. **It does not hold** when the held
+//! copies' byte budget ([`PublisherLimits::max_held_bytes`], 32 MiB for all subscribers
+//! together, measured as the `BlockInfo`s in memory plus 16 bytes per id) is full: the copy
+//! then pauses, the rest of the snapshot is read page by page from the document, and a
+//! removal of a block it has not read yet starts it over again. At the bounds of command
+//! text (64 KiB) and working directory (4 KiB) a block takes about 69 KiB and the budget
+//! about 470 blocks; a block without a command about 530 bytes (measured in
+//! `tests/progress.rs`), and the budget about 60,000 such blocks. At most
+//! [`PublisherLimits::max_held_snapshots`] subscribers hold a copy at a time, and a held
+//! snapshot starts only while the budget has room; a further subscriber waits for a place,
+//! sent nothing, until a holder is up to date, gone, or out of patience (reason 3). Also
+//! not covered: a resync (reason 4).
 //!
 //! # Windows and widths
 //!
@@ -227,10 +237,10 @@
 //!   ([`PublisherLimits::snapshot_page_blocks`] entries, [`PublisherLimits::max_delta_bytes`]
 //!   plus one entry); and, during a snapshot, the metadata of the blocks that are open (the
 //!   engine's nesting bound, a few dozen). None of it depends on the document or on how
-//!   much the session has printed, with one exception: a held snapshot (see "Subscribing")
-//!   copies the metadata of every block, for at most
-//!   [`PublisherLimits::max_held_snapshots`] subscribers at a time and only until each is
-//!   up to date.
+//!   much the session has printed, with one exception: held snapshots (see "Subscribing")
+//!   copy block metadata and ids, within [`PublisherLimits::max_held_bytes`] for all
+//!   subscribers together (passed by at most one block and one call's ids), and only until
+//!   each subscriber is up to date.
 //! * **The delta log**: [`PublisherLimits::delta_log_len`] records and
 //!   [`PublisherLimits::delta_log_bytes`] (32 bytes per changed block; one record may exceed
 //!   the byte bound alone).

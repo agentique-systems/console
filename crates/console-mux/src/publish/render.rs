@@ -79,6 +79,11 @@ impl Publisher {
         out: &mut Vec<Outbound>,
     ) {
         let record = self.log.get(seq).map(<[LogOp]>::to_vec).unwrap_or_default();
+        if let Some(listed) = &mut sub.listed {
+            // What it is told from here on, for deltas that may have to be worked out from
+            // the document later.
+            listed.follow(&record);
+        }
         self.send_record(source, id, sub, seq, record, fresh, out);
     }
 

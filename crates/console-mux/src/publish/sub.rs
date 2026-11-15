@@ -1,10 +1,10 @@
 //! What the publisher holds for one subscriber. Every part is bounded by
 //! [`PublisherLimits`](super::PublisherLimits) and by the number of blocks that are open; none
 //! grows with the document or with the session's output, with one exception: a *held*
-//! snapshot ([`Pages::Held`]) is a copy of the document's block list, which at most
-//! [`PublisherLimits::max_held_snapshots`] subscribers have at a time.
+//! snapshot ([`Held`]) copies the document's block list, within
+//! [`PublisherLimits::max_held_bytes`] for all subscribers together.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem::size_of;
 
 use console_domain::{BlockId, Timestamp};
@@ -40,6 +40,13 @@ pub(super) struct PendingWidth {
 }
 
 /// A snapshot that is being sent page by page.
+///
+/// Its blocks are read from the document in order, oldest first: closed blocks do not
+/// change, and the blocks that were open at `resume_seq` were copied when it started
+/// (`captured`, as they were then). The blocks not read yet are those from `next` to `last`;
+/// positions shift when blocks are removed, and these two say where the rest of the snapshot
+/// is now, and by their distance whether all of it is still there. When a block not read yet
+/// is removed, the snapshot cannot be finished.
 #[derive(Debug)]
 pub(super) struct Paging {
     /// The sequence number the snapshot describes.
@@ -54,56 +61,82 @@ pub(super) struct Paging {
     pub sent: usize,
     /// Number of the next page.
     pub page: u32,
-    /// Where the pages come from.
-    pub blocks: Pages,
+    pub captured: HashMap<BlockId, pb::BlockInfo>,
+    /// Bytes of `captured`.
+    pub captured_bytes: usize,
+    /// Blocks read from the document so far: those sent and those read ahead.
+    pub read: usize,
+    pub next: Option<BlockId>,
+    pub last: Option<BlockId>,
+    /// `Some` for a held snapshot.
+    pub held: Option<Box<Held>>,
 }
 
-/// Where the pages of a snapshot come from.
-#[derive(Debug)]
-pub(super) enum Pages {
-    /// From the document, page by page. Only the blocks that were open at the snapshot's
-    /// sequence number were copied (`captured`, as they were then); closed blocks do not
-    /// change and are read when their page is built. It costs next to nothing to hold, and it
-    /// stands for as long as no block that is still to be sent is removed and the deltas
-    /// since stay in the log.
-    Lazy {
-        captured: HashMap<BlockId, pb::BlockInfo>,
-        /// Bytes of `captured`.
-        captured_bytes: usize,
-        /// The next block to send and the last block of the snapshot. Positions shift when
-        /// blocks are removed; these two say where the rest of the snapshot is now, and by
-        /// their distance whether all of it is still there.
-        next: Option<BlockId>,
-        last: Option<BlockId>,
-    },
-    /// From a copy of every block's metadata, made when the snapshot started. Nothing the
-    /// document does afterwards can make it start over.
-    Held {
-        /// The metadata not sent yet, in order.
-        infos: VecDeque<pb::BlockInfo>,
-        /// Bytes of `infos`.
-        bytes: usize,
-        listed: Listed,
-    },
+/// What a held snapshot keeps besides its pages: the metadata it has read ahead of them,
+/// and the ids of every block it has read. It reads ahead a bounded number of blocks per
+/// call, within the byte budget of all held snapshots together
+/// ([`PublisherLimits::max_held_bytes`]). Once every block is read, nothing the document
+/// does can make it start over; and since the ids say what the subscriber was told, the
+/// deltas after it can be worked out from the document when the log has lost them
+/// ([`Plan`]).
+#[derive(Debug, Default)]
+pub(super) struct Held {
+    /// The metadata read and not sent yet, in order.
+    pub ahead: VecDeque<pb::BlockInfo>,
+    /// Bytes of `ahead`, inline and on the heap (`wire::info_bytes`).
+    pub ahead_bytes: usize,
+    pub listed: Listed,
 }
 
-/// The blocks a subscriber was told of at one sequence number: by a held snapshot, or by a
-/// [`Plan`] since. With them the changes since can be read off the document when the delta
-/// log no longer holds them: a block that is listed and gone was removed, a block that is
-/// there and not listed is new, and only a block that was open can have changed.
+impl Held {
+    pub(super) fn bytes(&self) -> usize {
+        self.ahead_bytes
+            + (self.ahead.capacity() - self.ahead.len()) * size_of::<pb::BlockInfo>()
+            + self.listed.bytes()
+    }
+}
+
+/// The blocks a subscriber was told of: by a held snapshot, by the deltas from the log
+/// sent after it, or by a [`Plan`]. With them the changes since can be read off the
+/// document when the delta log no longer holds them: a block that is listed and gone was
+/// removed, a block after the last listed one is new, and only a block that was open can
+/// have changed.
 #[derive(Debug, Default)]
 pub(super) struct Listed {
-    /// Every block, in document order.
+    /// Every block it was told of, in document order, including those it was told were
+    /// removed (`removed`).
     pub ids: Vec<BlockId>,
-    /// Those that were open.
+    /// Blocks of `ids` it was told were removed.
+    pub removed: HashSet<BlockId>,
+    /// Blocks that were open when it was told of them.
     pub open: Vec<BlockId>,
     /// Verification had been withdrawn by then (contract C-1.3).
     pub lost: bool,
 }
 
 impl Listed {
-    fn bytes(&self) -> usize {
+    pub(super) fn bytes(&self) -> usize {
         (self.ids.capacity() + self.open.capacity()) * size_of::<BlockId>()
+            + self.removed.capacity() * (size_of::<BlockId>() + 8)
+    }
+
+    /// What a delta built from the log's `record` told the subscriber. A block it was told
+    /// of by such a record counts as open: whatever happened to it since, a plan announces
+    /// it as it is now.
+    pub(super) fn follow(&mut self, record: &[LogOp]) {
+        for op in record {
+            match *op {
+                LogOp::Opened(block) => {
+                    self.ids.push(block);
+                    self.open.push(block);
+                }
+                LogOp::Removed(block) => {
+                    self.removed.insert(block);
+                }
+                LogOp::VerificationLost(_) => self.lost = true,
+                LogOp::Changed { .. } | LogOp::Alt | LogOp::ScrollTop(_) => {}
+            }
+        }
     }
 }
 
@@ -123,8 +156,8 @@ pub(super) struct Plan {
 pub(super) enum Phase {
     /// It is being sent a snapshot; deltas wait in the log.
     Paging(Paging),
-    /// It is owed a held snapshot and as many subscribers as may hold one do. It is sent
-    /// nothing until one of them has caught up or is gone.
+    /// It is owed a held snapshot, and as many subscribers as may hold one do, or their
+    /// copies fill the byte budget. It is sent nothing until there is room.
     Waiting,
     /// It reads the delta log from `sent_seq`.
     Following,
@@ -304,10 +337,18 @@ impl Subscriber {
         }
     }
 
+    /// Bytes of its held snapshot: what it has read ahead, and the ids of what it was told.
+    pub(super) fn held_bytes(&self) -> usize {
+        let held = match &self.phase {
+            Phase::Paging(Paging { held: Some(held), .. }) => held.bytes(),
+            _ => 0,
+        };
+        held + self.listed.as_ref().map_or(0, Listed::bytes)
+    }
+
     /// It holds a copy of the document's block list, or the ids of one.
     pub(super) fn holds_snapshot(&self) -> bool {
-        self.listed.is_some()
-            || matches!(&self.phase, Phase::Paging(Paging { blocks: Pages::Held { .. }, .. }))
+        self.listed.is_some() || matches!(&self.phase, Phase::Paging(Paging { held: Some(_), .. }))
     }
 
     /// The publisher's estimate of the transport's queue for this subscriber.
@@ -358,21 +399,17 @@ impl Subscriber {
     /// Bytes held for this subscriber.
     pub(super) fn bytes(&self) -> usize {
         let paging = match &self.phase {
-            Phase::Paging(Paging {
-                blocks: Pages::Lazy { captured, captured_bytes, .. }, ..
-            }) => {
-                captured_bytes
-                    + captured.capacity() * (size_of::<BlockId>() + size_of::<pb::BlockInfo>())
-            }
-            Phase::Paging(Paging { blocks: Pages::Held { infos, bytes, listed }, .. }) => {
-                bytes + infos.capacity() * size_of::<pb::BlockInfo>() + listed.bytes()
+            Phase::Paging(paging) => {
+                paging.captured_bytes
+                    + paging.captured.capacity()
+                        * (size_of::<BlockId>() + size_of::<pb::BlockInfo>())
             }
             Phase::Following | Phase::Waiting => 0,
         };
         let plan = self.plan.as_ref().map_or(0, |plan| plan.ops.capacity() * size_of::<LogOp>());
         size_of::<Self>()
             + paging
-            + self.listed.as_ref().map_or(0, Listed::bytes)
+            + self.held_bytes()
             + plan
             + self.dirty.bytes()
             + self.sweep_ready.capacity() * size_of::<pb::BlockInfo>()

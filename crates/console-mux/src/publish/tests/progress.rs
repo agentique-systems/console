@@ -6,7 +6,9 @@ use console_domain::{BlockId, BlockKind, Timestamp};
 use console_protocol::pb;
 
 use super::client::Client;
-use super::{Op, Outbound, PublisherLimits, Stage, SubscriberId, deltas_for, ops, pages_for};
+use super::{
+    Op, Outbound, PublisherLimits, Rig, Stage, SubscriberId, deltas_for, o, ops, pages_for,
+};
 use crate::publish::sub::{LAZY_SNAPSHOTS, Phase};
 
 /// Runs the publisher until nothing is due, for subscribers whose connections drain at once.
@@ -95,9 +97,10 @@ fn a_slow_subscriber_finishes_its_snapshot_while_the_document_changes_on_every_t
     assert!(stats.diffs >= 1, "{stats:?}");
     // What the client saw: three first pages, far below the 32 restarts it accepts.
     assert_eq!(client.snapshots, LAZY_SNAPSHOTS + 1);
-    // The memory of a held snapshot: the metadata of the blocks not sent yet and 16 bytes
-    // per block for their ids, and nothing once the subscriber is up to date.
-    assert!(peak > BLOCKS * 16 && peak < BLOCKS * 400, "{peak} bytes for {BLOCKS} blocks");
+    // The memory of a held snapshot: the metadata of the blocks not sent yet, measured as
+    // `BlockInfo`s in memory (about 530 bytes for a block without a command), and 16 bytes
+    // per block for their ids; nothing once the subscriber is up to date.
+    assert!(peak > BLOCKS * 16 && peak < BLOCKS * 600, "{peak} bytes for {BLOCKS} blocks");
     assert!(stage.publisher.memory().largest_subscriber_bytes < 4 * 1024);
     stage.settle(&mut [&mut client]);
     stage.assert_converged(&mut client);
@@ -601,4 +604,280 @@ fn a_block_that_closes_inside_the_debounce_interval_is_announced_again_for_the_n
         })
         .collect();
     assert_eq!(counts, [(2, 40), (2, 0), (3, 0)], "(row count, width of a `rows` op)");
+}
+
+// ---- review round: plans, places, the byte budget, closing patches ---------------------------
+
+#[test]
+fn a_holder_that_loses_its_place_while_it_is_sent_a_plan_gets_a_snapshot() {
+    // One message per tick: the subscriber is slow after each.
+    let limits = PublisherLimits {
+        delta_log_len: 1,
+        snapshot_page_blocks: 1,
+        max_ops_per_delta: 1,
+        max_held_snapshots: 1,
+        max_pending_bytes_per_subscriber: 1,
+        ..PublisherLimits::default()
+    };
+    let mut stage = Stage::new(40, 8, limits);
+    stage.publisher.lazy_snapshots = 0;
+    stage.publisher.pages_per_call = 1;
+    for n in 0..3 {
+        stage.source.seed(BlockKind::GenericOutput, &[&format!("block {n}")], true);
+    }
+    stage.source.open(BlockKind::GenericOutput, None);
+    stage.publish();
+    let mut holder = Client::new(1, stage.document(), 40);
+    holder.frame(&mut stage.publisher, &mut stage.source, stage.now, &mut stage.out);
+    // While it is paged three blocks open, and the last one prints: four records, of which
+    // the log keeps one. Its plan is four changes for four numbers, one per number.
+    let mut opened = Vec::new();
+    for _ in 0..3 {
+        opened.push(stage.source.open(BlockKind::GenericOutput, None));
+        stage.publish();
+    }
+    stage.source.print(opened[2], &["output"]);
+    stage.publish();
+    // It takes what it is sent until all of its plan but the last delta is out. The log
+    // still holds the number after it, whose record is another change than the plan's last.
+    for round in 0.. {
+        assert!(round < 100, "no plan");
+        holder.take(&mut stage.publisher, &mut stage.out);
+        holder.deliver(&mut stage.publisher, usize::MAX);
+        let sub = stage.publisher.subscriber(holder.id).expect("subscribed");
+        if sub.plan.as_ref().is_some_and(|plan| sub.sent_seq + 1 == plan.upto) {
+            break;
+        }
+        stage.publisher.tick(&mut stage.source, stage.now, &mut stage.out);
+    }
+    assert!(stage.publisher.stats().diffs == 1);
+    // Another subscriber waits for the place; the holder stops draining and runs out of
+    // patience. Its plan goes with its place: it waits for a snapshot of its own.
+    holder.stalled = true;
+    stage.publisher.set_backlog(holder.id, usize::MAX);
+    let mut waiter = Client::new(2, stage.document(), 40);
+    waiter.frame(&mut stage.publisher, &mut stage.source, stage.now, &mut stage.out);
+    stage.now = Timestamp(stage.now.0 + 5_001);
+    stage.publisher.tick(&mut stage.source, stage.now, &mut stage.out);
+    assert_eq!(stage.publisher.stats().places_taken, 1);
+    let phase = stage.publisher.subscriber(holder.id).map(|sub| &sub.phase);
+    assert!(matches!(phase, Some(Phase::Waiting)), "{phase:?}");
+    holder.stalled = false;
+    stage.settle(&mut [&mut holder, &mut waiter]);
+    stage.assert_converged(&mut holder);
+    stage.assert_converged(&mut waiter);
+    assert_eq!(holder.snapshots, 2);
+}
+
+#[test]
+fn a_plan_starts_from_the_deltas_the_subscriber_was_sent_after_its_snapshot() {
+    // A held snapshot ends; the log still holds the numbers after it, and the subscriber is
+    // sent some of them (a block opens, one is removed); then the log loses the rest. The plan
+    // starts from what those deltas told it: nothing is announced twice, nothing is missed.
+    let limits = PublisherLimits {
+        delta_log_len: 3,
+        snapshot_page_blocks: 1,
+        max_pending_bytes_per_subscriber: 1,
+        ..PublisherLimits::default()
+    };
+    let mut stage = Stage::new(40, 8, limits);
+    stage.publisher.lazy_snapshots = 0;
+    stage.publisher.pages_per_call = 1;
+    let blocks: Vec<BlockId> = (0..2)
+        .map(|n| stage.source.seed(BlockKind::GenericOutput, &[&format!("block {n}")], true))
+        .collect();
+    stage.publish();
+    let mut client = Client::new(1, stage.document(), 40);
+    client.frame(&mut stage.publisher, &mut stage.source, stage.now, &mut stage.out);
+    // One message per tick: two pages, then the deltas.
+    let step = |stage: &mut Stage, client: &mut Client| {
+        client.take(&mut stage.publisher, &mut stage.out);
+        client.deliver(&mut stage.publisher, usize::MAX);
+        stage.publisher.tick(&mut stage.source, stage.now, &mut stage.out);
+        client.take(&mut stage.publisher, &mut stage.out);
+    };
+    // While it is paged: a block opens, the first one is removed, and the new one prints
+    // (three records, all in the log). After its last page it is sent the first two.
+    let new = stage.source.open(BlockKind::GenericOutput, None);
+    stage.publish();
+    remove(&mut stage, &[blocks[0]]);
+    stage.source.print(new, &["output"]);
+    stage.publish();
+    for _ in 0..3 {
+        step(&mut stage, &mut client);
+    }
+    let sub = stage.publisher.subscriber(client.id).expect("subscribed");
+    assert!(
+        sub.listed.is_some() && sub.plan.is_none() && sub.sent_seq < stage.publisher.seq(),
+        "it reads the log: sent {} of {}, listed {}, plan {}, {:?}",
+        sub.sent_seq,
+        stage.publisher.seq(),
+        sub.listed.is_some(),
+        sub.plan.is_some(),
+        sub.phase
+    );
+    // Now the log loses what follows before the subscriber is sent it.
+    client.stalled = true;
+    for n in 0..4 {
+        stage.source.print(new, &[&format!("line {n}")]);
+        stage.publish();
+    }
+    stage.source.open(BlockKind::GenericOutput, None);
+    stage.publish();
+    client.stalled = false;
+    stage.settle(&mut [&mut client]);
+    stage.assert_converged(&mut client);
+    let stats = stage.publisher.stats();
+    assert_eq!((stats.held_snapshots, stats.diffs, client.snapshots), (1, 1, 1));
+}
+
+#[test]
+fn held_snapshots_stay_within_their_byte_budget_with_metadata_at_its_bounds() {
+    use console_domain::{CommandMeta, EnvPath};
+    // Command blocks whose command text and working directory are at their bounds: 64 KiB
+    // and 4 KiB. 600 of them are about 41 MB, more than the default budget of 32 MiB.
+    const BLOCKS: usize = 600;
+    let limits = PublisherLimits {
+        snapshot_page_blocks: 16,
+        snapshot_page_bytes: 4 * 1024 * 1024,
+        max_pending_bytes_per_subscriber: 8 * 1024 * 1024,
+        ..PublisherLimits::default()
+    };
+    let budget = limits.max_held_bytes;
+    let mut stage = Stage::new(40, 8, limits);
+    stage.publisher.lazy_snapshots = 0;
+    for n in 0..BLOCKS {
+        let id = stage.source.seed(BlockKind::Command, &[&format!("block {n}")], true);
+        let at = stage.source.ids().iter().position(|block| *block == id).expect("seeded");
+        stage.source.blocks[at].facts.command = Some(CommandMeta {
+            command: Some("x".repeat(crate::publish::wire::MAX_COMMAND_BYTES)),
+            cwd: Some(EnvPath::Wsl { distro: "Ubuntu".into(), path: "/".repeat(4096) }),
+            ..CommandMeta::default()
+        });
+    }
+    stage.source.open(BlockKind::GenericOutput, None);
+    stage.publish();
+    let one = {
+        let id = stage.source.ids()[0];
+        let facts = stage.source.get(id).facts.clone();
+        crate::publish::wire::info_bytes(&crate::publish::wire::block_info(&facts, 0, 1, None))
+    };
+    assert!(one > 68 * 1024, "{one} bytes for one block's metadata");
+    println!("{one} bytes per block at the bounds");
+
+    // Raw subscribers: what they are sent is counted, not applied.
+    let (first, second) = (SubscriberId(1), SubscriberId(2));
+    subscribe(&mut stage, first, 40, 4);
+    stage.publisher.set_backlog(first, usize::MAX);
+    stage.publisher.tick(&mut stage.source, stage.now, &mut stage.out);
+    // The first copy fills the budget (its reading stops past it by one block); the second
+    // subscriber waits, although there are places for four.
+    let held = |stage: &Stage| stage.publisher.memory().subscriber_bytes;
+    assert!(held(&stage) >= budget, "{} bytes held", held(&stage));
+    subscribe(&mut stage, second, 40, 4);
+    let phase = stage.publisher.subscriber(second).map(|sub| &sub.phase);
+    assert!(matches!(phase, Some(Phase::Waiting)), "{phase:?}");
+    // Both finish their snapshots; the copies never pass the budget by more than one
+    // block and the ids.
+    let mut peak = 0;
+    let mut received = [0usize; 2];
+    let mut last_pages = [false; 2];
+    for round in 0.. {
+        assert!(round < 10_000, "no rest");
+        for (at, id) in [first, second].into_iter().enumerate() {
+            for page in pages_for(&stage.out, id) {
+                assert!(page.snapshot);
+                if page.page == 0 {
+                    received[at] = 0;
+                }
+                received[at] += page.blocks.len();
+                last_pages[at] |= !page.more;
+            }
+            stage.publisher.set_backlog(id, 0);
+        }
+        stage.out.clear();
+        peak = peak.max(held(&stage));
+        let Some(due) = stage.publisher.next_deadline() else { break };
+        stage.now = Timestamp(stage.now.0.max(due.0));
+        stage.publisher.tick(&mut stage.source, stage.now, &mut stage.out);
+    }
+    println!("{peak} bytes held at most, budget {budget}");
+    assert!(peak <= budget + one + 32 * BLOCKS + 64 * 1024, "{peak} bytes");
+    assert_eq!(received, [BLOCKS + 1; 2]);
+    assert_eq!(last_pages, [true; 2]);
+    let stats = stage.publisher.stats();
+    assert_eq!((stats.held_snapshots, stats.snapshot_restarts), (2, 0));
+    assert!(held(&stage) < 64 * 1024, "{} bytes held at rest", held(&stage));
+}
+
+#[test]
+fn a_held_snapshot_reads_ahead_a_bounded_number_of_blocks_per_call() {
+    const BLOCKS: usize = 20_000;
+    let mut stage = Stage::new(40, 8, PublisherLimits::default());
+    stage.publisher.lazy_snapshots = 0;
+    for n in 0..BLOCKS {
+        stage.source.seed(BlockKind::GenericOutput, &[&format!("block {n}")], true);
+    }
+    stage.source.open(BlockKind::GenericOutput, None);
+    stage.publish();
+    let id = SubscriberId(1);
+    let copy = crate::publish::publisher::COPY_PER_CALL;
+    // The subscribe call reads the first blocks ahead, and sends its first pages from them.
+    subscribe(&mut stage, id, 40, 4);
+    assert_eq!(stage.publisher.stats().blocks_copied, copy as u64);
+    // The connection does not drain: no page goes out, and the copy goes on.
+    stage.publisher.set_backlog(id, usize::MAX);
+    let mut calls = 0;
+    loop {
+        let before = (stage.source.calls.get(), stage.publisher.stats().blocks_copied);
+        stage.publisher.tick(&mut stage.source, stage.now, &mut stage.out);
+        let after = (stage.source.calls.get(), stage.publisher.stats().blocks_copied);
+        let copied = after.1 - before.1;
+        if copied == 0 {
+            break;
+        }
+        calls += 1;
+        assert!(copied <= copy as u64);
+        // A few reads per block copied.
+        assert!(after.0 - before.0 <= 4 * copied + 64, "{} reads", after.0 - before.0);
+    }
+    assert_eq!(stage.publisher.stats().blocks_copied, BLOCKS as u64 + 1);
+    assert_eq!(calls, (BLOCKS + 1).div_ceil(copy) - 1);
+}
+
+#[test]
+fn a_command_that_ends_with_thirty_new_rows_is_patched_on_the_published_revision() {
+    // The rule: the rows from the first changed row to the end are one patch on the revision
+    // the subscriber holds when they fit what the delta may still carry
+    // (`max_rows_per_delta`, `max_delta_bytes`); only when they do not, the last rows that
+    // fit stand alone. At the default limits a command's last screenful is such a patch.
+    let thirty: Vec<String> = (0..30).map(|n| format!("line {n}")).collect();
+    let lines: Vec<&str> = thirty.iter().map(String::as_str).collect();
+    assert_eq!(
+        closing_delta(PublisherLimits::default(), 40, &lines, false),
+        [(false, 40, 3, 30, 33)]
+    );
+
+    // The same with the real engine: the call that prints thirty lines also ends the
+    // command. No `rows` op of the block stands alone, and the client keeps its rows.
+    let mut rig = Rig::new(40, 10, PublisherLimits::default());
+    let mut client = Client::new(1, rig.document(), 40);
+    rig.feed([o("A"), "$ ".into(), o("B"), "make\r\n".into(), o("C")].concat());
+    rig.feed("first line\r\n");
+    rig.settle(&mut [&mut client]);
+    let output: String = (0..30).map(|n| format!("line {n}\r\n")).collect();
+    rig.feed(output + &o("D;0"));
+    let sent = deltas_for(&rig.out, client.id);
+    let mut patches = 0;
+    for op in sent.iter().flat_map(|delta| ops(delta)) {
+        if let Op::Rows(rows) = op {
+            assert_ne!(rows.base_revision, rows.revision, "a patch that stands alone");
+            patches += 1;
+        }
+    }
+    assert!(patches > 0);
+    let before = client.discarded_rows;
+    rig.settle(&mut [&mut client]);
+    rig.assert_converged(&mut client);
+    assert_eq!(client.discarded_rows, before);
 }
