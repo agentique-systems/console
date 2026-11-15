@@ -538,6 +538,40 @@ mod tests {
         assert!(zsh_dir()[0].1.contains(TOKEN_ENV), "the .zshenv shim takes the token");
     }
 
+    /// Spec §5.5 item 4 (Spike A finding 2): both renderings of the PowerShell script wrap
+    /// `Clear-Host`. The wrapper keeps the function that was there before (PowerShell's own or
+    /// the user's), runs it first, and then writes cursor home, ED 2 and ED 3. It is defined
+    /// once, after the hooks, in the part both renderings share, and nothing else in the
+    /// script writes a clear. The live test is `clear_host_reaches_the_terminal_as_a_clear`.
+    #[test]
+    fn powershell_wraps_clear_host_and_keeps_the_previous_one() {
+        for (name, text) in [("manual", powershell()), ("bootstrap", powershell_bootstrap())] {
+            let code = code_lines(&text);
+            let saved = "$clear = Get-Item -LiteralPath function:Clear-Host -ErrorAction Ignore";
+            let at = |line: &str| {
+                code.iter()
+                    .position(|code| *code == line)
+                    .unwrap_or_else(|| panic!("{name}: no line {line:?}"))
+            };
+            let order = [
+                at("& $s.Hook"),
+                at(saved),
+                at("if ($clear) { $s.ClearHost = $clear.ScriptBlock }"),
+                at("function global:Clear-Host {"),
+                at("if ($st.ClearHost) { & $st.ClearHost @args }"),
+                at("[Console]::Write($e + '[H' + $e + '[2J' + $e + '[3J')"),
+                at("function global:prompt {"),
+            ];
+            assert!(order.is_sorted() && order[3] + 4 == order[5], "{name}: {order:?}");
+            assert_eq!(code[order[5] - 1], "$e = [string][char]27", "{name}");
+            assert_eq!(text.matches("function global:Clear-Host").count(), 1, "{name}");
+            assert_eq!(text.matches("[2J").count(), 1, "{name}");
+            assert_eq!(text.matches("[3J").count(), 1, "{name}");
+        }
+        // The previous Clear-Host is kept in the state table, not in a variable of its own.
+        assert!(powershell().contains("ClearHost  = $null"));
+    }
+
     #[test]
     fn cmd_prompt_is_the_documented_string() {
         assert_eq!(

@@ -13,9 +13,10 @@
 # with the comment lines removed. It must parse on Windows PowerShell 5.1. The lines between
 # the two marks "injected only" exist in the inline text and not in the file for profiles.
 #
-# It defines one global variable (__ConsoleShell) and wraps two functions: prompt, and
-# PSConsoleHostReadLine when PSReadLine is loaded. It never changes the execution policy, never
-# reads or writes a file, and never loads the profile (PowerShell has already done that).
+# It defines one global variable (__ConsoleShell) and wraps three functions: prompt,
+# Clear-Host, and PSConsoleHostReadLine when PSReadLine is loaded. It never changes the
+# execution policy, never reads or writes a file, and never loads the profile (PowerShell has
+# already done that).
 & {
     # >>> injected only
     # The bootstrap token must not reach child processes, whatever happens next. What the
@@ -122,6 +123,7 @@
             Shell      = $shell
             Windows    = $windows
             Prompt     = $function:prompt
+            ClearHost  = $null
             ReadLine   = $null
             Running    = $false
             HistoryId  = $null
@@ -270,6 +272,22 @@
         $global:__ConsoleShell = $s
         & $s.Utf8
         & $s.Hook
+
+        # Spec 5.5 item 4: Clear-Host (and cls, its alias) is a clear at the prompt. PowerShell
+        # clears through the console API. A pseudoconsole turns that into a clear sequence only
+        # for a client whose image is pwsh.exe or powershell.exe; PowerShell 7 started through
+        # another image (a .NET tool runs as dotnet.exe) reaches the terminal as a repaint of
+        # blank rows, which no terminal can tell from output. So after whatever Clear-Host was
+        # defined before (PowerShell's own, or the user's from a profile, which keeps running)
+        # the wrapper writes what a terminal recognises as a clear: cursor home, ED 2, ED 3.
+        $clear = Get-Item -LiteralPath function:Clear-Host -ErrorAction Ignore
+        if ($clear) { $s.ClearHost = $clear.ScriptBlock }
+        function global:Clear-Host {
+            $st = $global:__ConsoleShell
+            if ($st.ClearHost) { & $st.ClearHost @args }
+            $e = [string][char]27
+            [Console]::Write($e + '[H' + $e + '[2J' + $e + '[3J')
+        }
 
         function global:prompt {
             $ok = $?
