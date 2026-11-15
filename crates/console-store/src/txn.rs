@@ -1,0 +1,876 @@
+//! Metadata transactions (spec §6.4 "revisioned transactions", §10.2 "Metadata changes are
+//! transactions with a schema version and revisions").
+//!
+//! A [`Txn`] is one SQLite transaction (`BEGIN IMMEDIATE`; the store holds the database
+//! exclusively). Everything done through it commits together or not at all: a document change,
+//! the kernel session record it implies, published output lines, and the host protocol's
+//! acknowledged `through_seq` that covers them. Dropping a `Txn` without
+//! [`commit`](Txn::commit) rolls it back.
+//!
+//! # Ordering against files (spec §10.2)
+//!
+//! * Chunk files are published during [`Txn::publish`], before the rows that reference them
+//!   are committed.
+//! * Chunk files of deleted output are removed by [`Txn::commit`], after the commit.
+//!
+//! So a crash at any point leaves at worst files that no row references, which
+//! [`Store::open`](crate::Store::open) removes; never a row that references a missing file.
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+use console_domain::document::{Delta, DocumentChange};
+use console_domain::ids::{
+    CellId, DocumentId, KernelSessionId, PaneId, ProfileId, RunId, SurfaceId, ViewId, WorkspaceId,
+};
+use console_domain::kernel::Profile;
+use console_domain::output::{OutputSize, OutputSource};
+use console_domain::run::Run;
+use console_domain::workspace::{Pane, Surface, View, Workspace, validate_draft};
+use console_platform::fs::remove_file_retrying;
+use console_protocol::common::pb;
+use rusqlite::{OptionalExtension as _, Transaction, params};
+
+use crate::StoreError;
+use crate::codec::{cell_body, cell_kind, encode, run_body, run_status};
+use crate::output::{self, OutputWriter, Staged};
+use crate::read::KernelSessionRecord;
+use crate::store::{Failpoint, Failpoints, Paths};
+
+/// Where a moved cell waits while the others close and open the gap (see [`Txn::shift`]).
+const PARKED: i64 = i64::MIN;
+
+/// What a committed transaction did besides writing its rows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Committed {
+    /// Chunk files of deleted output that were removed after the commit.
+    pub files_removed: usize,
+    /// Chunk files that could not be removed (for example held by a scanner after all
+    /// retries). No row references them; the next [`Store::open`](crate::Store::open) collects
+    /// them.
+    pub leftover: usize,
+}
+
+/// One metadata transaction (module documentation). Created by
+/// [`Store::begin`](crate::Store::begin).
+pub struct Txn<'s> {
+    tx: Transaction<'s>,
+    paths: &'s Paths,
+    failpoints: Failpoints,
+    staged: Vec<(&'s mut OutputWriter, Staged)>,
+    removals: Vec<PathBuf>,
+}
+
+impl std::fmt::Debug for Txn<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Txn")
+            .field("staged", &self.staged.len())
+            .field("removals", &self.removals.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Converts a domain count to an SQLite integer.
+fn sql_int(what: &'static str, value: u64) -> Result<i64, StoreError> {
+    i64::try_from(value).map_err(|_| StoreError::invalid(what, "number out of range"))
+}
+
+impl<'s> Txn<'s> {
+    pub(crate) fn new(tx: Transaction<'s>, paths: &'s Paths, failpoints: Failpoints) -> Self {
+        Txn { tx, paths, failpoints, staged: Vec::new(), removals: Vec::new() }
+    }
+
+    /// Commits: the rows become durable (`synchronous = FULL`), the writers that published
+    /// in this transaction take their lines as durable, and then the chunk files of deleted
+    /// output are removed.
+    ///
+    /// On error nothing was committed (the writers are unchanged), except when the error
+    /// comes from a test failpoint placed after the commit.
+    pub fn commit(self) -> Result<Committed, StoreError> {
+        let Txn { tx, failpoints, staged, removals, .. } = self;
+        failpoints.check(Failpoint::BeforeCommit)?;
+        tx.commit()?;
+        for (writer, staged) in staged {
+            writer.commit(staged);
+        }
+        failpoints.check(Failpoint::AfterCommit)?;
+        let mut committed = Committed::default();
+        for file in removals {
+            match remove_file_retrying(&file) {
+                Ok(()) => committed.files_removed += 1,
+                Err(err) => {
+                    committed.leftover += 1;
+                    tracing::warn!(error = %err, "could not remove deleted output; the next open collects it");
+                }
+            }
+        }
+        Ok(committed)
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Revisions
+    // -----------------------------------------------------------------------------------------
+
+    /// Checks that `table` holds `id` at `expected`: [`StoreError::NotFound`] or
+    /// [`StoreError::Stale`] otherwise (spec §3.9, §7.3).
+    fn check_revision(
+        &self,
+        table: &'static str,
+        what: &'static str,
+        id: [u8; 16],
+        shown: impl std::fmt::Display,
+        expected: u64,
+    ) -> Result<(), StoreError> {
+        let actual: Option<u64> = self
+            .tx
+            .prepare_cached(&format!("SELECT revision FROM {table} WHERE id = ?1"))?
+            .query_row([id], |row| row.get(0))
+            .optional()?;
+        match actual {
+            None => Err(StoreError::not_found(what, shown)),
+            Some(actual) if actual != expected => Err(StoreError::Stale { expected, actual }),
+            Some(_) => Ok(()),
+        }
+    }
+
+    fn check_increase(what: &'static str, expected: u64, new: u64) -> Result<(), StoreError> {
+        if new > expected {
+            Ok(())
+        } else {
+            Err(StoreError::invalid(what, "the revision must increase"))
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Profiles
+    // -----------------------------------------------------------------------------------------
+
+    /// Stores a profile, replacing the one with the same ID (spec §10.6: profiles are
+    /// detected again on demand). Checked with [`Profile::validate`].
+    pub fn put_profile(&mut self, profile: &Profile) -> Result<(), StoreError> {
+        profile.validate().map_err(|err| StoreError::invalid("profile", err))?;
+        let body = encode::<_, pb::Profile>("profile", profile)?;
+        self.tx
+            .prepare_cached(
+                "INSERT INTO profiles (id, body) VALUES (?1, ?2) \
+                 ON CONFLICT (id) DO UPDATE SET body = excluded.body",
+            )?
+            .execute(params![profile.id.to_bytes(), body])?;
+        Ok(())
+    }
+
+    /// Deletes a profile. Refused with [`StoreError::Constraint`] while a surface was created
+    /// from it. Returns whether it existed.
+    pub fn delete_profile(&mut self, id: ProfileId) -> Result<bool, StoreError> {
+        let deleted = self
+            .tx
+            .prepare_cached("DELETE FROM profiles WHERE id = ?1")?
+            .execute([id.to_bytes()])?;
+        Ok(deleted > 0)
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Workspaces and views
+    // -----------------------------------------------------------------------------------------
+
+    /// Stores a new workspace. Its views are added with [`Txn::insert_view`], so
+    /// `workspace.views` must be empty.
+    pub fn insert_workspace(&mut self, workspace: &Workspace) -> Result<(), StoreError> {
+        workspace.validate().map_err(|err| StoreError::invalid("workspace", err))?;
+        if !workspace.views.is_empty() {
+            return Err(StoreError::invalid("workspace", "views are added with insert_view"));
+        }
+        let body = workspace_body(workspace)?;
+        self.tx
+            .prepare_cached("INSERT INTO workspaces (id, revision, body) VALUES (?1, ?2, ?3)")?
+            .execute(params![
+                workspace.id.to_bytes(),
+                sql_int("workspace", workspace.revision)?,
+                body
+            ])?;
+        Ok(())
+    }
+
+    /// Stores a changed workspace at `expected_revision` (rename, view order): stale is
+    /// [`StoreError::Stale`]. `workspace.views` must list exactly the workspace's stored
+    /// views; their order becomes the sidebar order.
+    pub fn update_workspace(
+        &mut self,
+        workspace: &Workspace,
+        expected_revision: u64,
+    ) -> Result<(), StoreError> {
+        workspace.validate().map_err(|err| StoreError::invalid("workspace", err))?;
+        let key = workspace.id.to_bytes();
+        self.check_revision("workspaces", "workspace", key, workspace.id, expected_revision)?;
+        Self::check_increase("workspace", expected_revision, workspace.revision)?;
+        let stored: BTreeSet<[u8; 16]> = self
+            .tx
+            .prepare_cached("SELECT id FROM views WHERE workspace = ?1")?
+            .query_map([key], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        let listed: BTreeSet<[u8; 16]> = workspace.views.iter().map(|v| v.to_bytes()).collect();
+        if stored != listed {
+            return Err(StoreError::invalid("workspace", "views differ from the stored views"));
+        }
+        for (position, view) in workspace.views.iter().enumerate() {
+            self.tx
+                .prepare_cached("UPDATE views SET position = ?2 WHERE id = ?1")?
+                .execute(params![view.to_bytes(), position as i64])?;
+        }
+        self.tx
+            .prepare_cached("UPDATE workspaces SET revision = ?2, body = ?3 WHERE id = ?1")?
+            .execute(params![
+                key,
+                sql_int("workspace", workspace.revision)?,
+                workspace_body(workspace)?
+            ])?;
+        Ok(())
+    }
+
+    /// Deletes a workspace at `expected_revision`, with its views, their panes, and the drafts
+    /// of panes no other view holds (spec §3.10 "Delete workspace"). Surfaces are not part of a
+    /// workspace and are left as they are, possibly unplaced (spec §2.2).
+    pub fn delete_workspace(
+        &mut self,
+        id: WorkspaceId,
+        expected_revision: u64,
+    ) -> Result<(), StoreError> {
+        self.check_revision("workspaces", "workspace", id.to_bytes(), id, expected_revision)?;
+        self.tx.prepare_cached("DELETE FROM workspaces WHERE id = ?1")?.execute([id.to_bytes()])?;
+        Ok(())
+    }
+
+    /// Stores a new view at the end of its workspace's sidebar order, with its panes. Every
+    /// pane must show a stored surface.
+    pub fn insert_view(&mut self, view: &View) -> Result<(), StoreError> {
+        check_view(view)?;
+        let workspace = view.workspace.to_bytes();
+        self.tx
+            .prepare_cached(
+                "INSERT INTO views (id, workspace, position, revision, body) \
+                 VALUES (?1, ?2, (SELECT coalesce(max(position) + 1, 0) FROM views \
+                 WHERE workspace = ?2), ?3, ?4)",
+            )?
+            .execute(params![
+                view.id.to_bytes(),
+                workspace,
+                sql_int("view", view.revision)?,
+                encode::<_, pb::View>("view", view)?
+            ])?;
+        self.write_panes(view)
+    }
+
+    /// Stores a changed view at `expected_revision`: a layout transaction, a rename, a close
+    /// (archive), or a reopen (spec §3.9, §3.10). Panes that left the view lose their rows,
+    /// and their drafts too once no view holds them (`workspace::orphaned_panes`). Pane state
+    /// is written as `view` holds it.
+    pub fn update_view(&mut self, view: &View, expected_revision: u64) -> Result<(), StoreError> {
+        check_view(view)?;
+        let key = view.id.to_bytes();
+        self.check_revision("views", "view", key, view.id, expected_revision)?;
+        Self::check_increase("view", expected_revision, view.revision)?;
+        let workspace: [u8; 16] = self
+            .tx
+            .prepare_cached("SELECT workspace FROM views WHERE id = ?1")?
+            .query_row([key], |row| row.get(0))?;
+        if workspace != view.workspace.to_bytes() {
+            return Err(StoreError::invalid("view", "a view never changes workspace"));
+        }
+        self.tx
+            .prepare_cached("UPDATE views SET revision = ?2, body = ?3 WHERE id = ?1")?
+            .execute(params![
+                key,
+                sql_int("view", view.revision)?,
+                encode::<_, pb::View>("view", view)?
+            ])?;
+        self.write_panes(view)
+    }
+
+    /// Replaces the `view_panes` rows of `view` with its panes: removed panes first (the
+    /// draft trigger sees the remaining views), then an upsert of the current ones.
+    fn write_panes(&mut self, view: &View) -> Result<(), StoreError> {
+        let key = view.id.to_bytes();
+        let current: BTreeSet<[u8; 16]> = view.panes().iter().map(|p| p.id.to_bytes()).collect();
+        let stored: Vec<[u8; 16]> = self
+            .tx
+            .prepare_cached("SELECT pane FROM view_panes WHERE view = ?1")?
+            .query_map([key], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        for pane in stored.iter().filter(|pane| !current.contains(*pane)) {
+            self.tx
+                .prepare_cached("DELETE FROM view_panes WHERE view = ?1 AND pane = ?2")?
+                .execute(params![key, pane])?;
+        }
+        for pane in view.panes() {
+            let (cell, line) = scroll_columns(pane)?;
+            self.tx
+                .prepare_cached(
+                    "INSERT INTO view_panes (view, pane, surface, scroll_cell, scroll_line, follow) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (view, pane) DO UPDATE SET \
+                     surface = excluded.surface, scroll_cell = excluded.scroll_cell, \
+                     scroll_line = excluded.scroll_line, follow = excluded.follow",
+                )?
+                .execute(params![
+                    key,
+                    pane.id.to_bytes(),
+                    pane.surface.to_bytes(),
+                    cell,
+                    line,
+                    pane.follow
+                ])?;
+        }
+        Ok(())
+    }
+
+    /// Records a pane's scroll anchor and follow mode (spec §2.1 "Pane"). Not a layout
+    /// transaction: no revision is checked or changed, last writer wins (C-2.0
+    /// `set_pane_state`). The pane must be in `view`, showing `pane.surface`.
+    pub fn set_pane_state(&mut self, view: ViewId, pane: &Pane) -> Result<(), StoreError> {
+        let (cell, line) = scroll_columns(pane)?;
+        let updated = self
+            .tx
+            .prepare_cached(
+                "UPDATE view_panes SET scroll_cell = ?4, scroll_line = ?5, follow = ?6 \
+                 WHERE view = ?1 AND pane = ?2 AND surface = ?3",
+            )?
+            .execute(params![
+                view.to_bytes(),
+                pane.id.to_bytes(),
+                pane.surface.to_bytes(),
+                cell,
+                line,
+                pane.follow
+            ])?;
+        if updated == 0 {
+            return Err(StoreError::not_found("pane", pane.id));
+        }
+        Ok(())
+    }
+
+    /// Deletes a view at `expected_revision` with its panes; drafts of panes that no other
+    /// view holds go with them (spec §3.10: an archived view is deleted after 7 days).
+    pub fn delete_view(&mut self, id: ViewId, expected_revision: u64) -> Result<(), StoreError> {
+        self.check_revision("views", "view", id.to_bytes(), id, expected_revision)?;
+        self.tx.prepare_cached("DELETE FROM views WHERE id = ?1")?.execute([id.to_bytes()])?;
+        Ok(())
+    }
+
+    /// Stores a pane's input draft (spec §3.3), a record of its own of up to 256 KiB; an
+    /// empty draft deletes it. The pane must be in some view, open or closed.
+    pub fn set_pane_draft(&mut self, pane: PaneId, draft: &str) -> Result<(), StoreError> {
+        validate_draft(draft).map_err(|err| StoreError::invalid("draft", err))?;
+        let held = self
+            .tx
+            .prepare_cached("SELECT 1 FROM view_panes WHERE pane = ?1 LIMIT 1")?
+            .query_row([pane.to_bytes()], |_| Ok(()))
+            .optional()?
+            .is_some();
+        if !held {
+            return Err(StoreError::not_found("pane", pane));
+        }
+        if draft.is_empty() {
+            self.tx
+                .prepare_cached("DELETE FROM pane_drafts WHERE pane = ?1")?
+                .execute([pane.to_bytes()])?;
+        } else {
+            self.tx
+                .prepare_cached(
+                    "INSERT INTO pane_drafts (pane, draft) VALUES (?1, ?2) \
+                     ON CONFLICT (pane) DO UPDATE SET draft = excluded.draft",
+                )?
+                .execute(params![pane.to_bytes(), draft])?;
+        }
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Surfaces and kernel sessions
+    // -----------------------------------------------------------------------------------------
+
+    /// Stores a new surface and its empty document (spec §2.2: a surface owns its document).
+    /// Its profile must be stored; a bound kernel session must be stored in this transaction
+    /// too, for this surface.
+    pub fn insert_surface(&mut self, surface: &Surface) -> Result<(), StoreError> {
+        check_name("surface", &surface.title)?;
+        self.tx
+            .prepare_cached(
+                "INSERT INTO surfaces (id, document, profile, kernel, revision, body) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?
+            .execute(params![
+                surface.id.to_bytes(),
+                surface.document.to_bytes(),
+                surface.profile.to_bytes(),
+                surface.kernel.map(KernelSessionId::to_bytes),
+                sql_int("surface", surface.revision)?,
+                encode::<_, pb::Surface>("surface", surface)?
+            ])?;
+        self.tx
+            .prepare_cached("INSERT INTO documents (id, surface, seq) VALUES (?1, ?2, 0)")?
+            .execute(params![surface.document.to_bytes(), surface.id.to_bytes()])?;
+        Ok(())
+    }
+
+    /// Stores a changed surface at `expected_revision`: a rename, or a newly bound kernel
+    /// session (spec §2.2, §6.6). Its document and profile never change.
+    pub fn update_surface(
+        &mut self,
+        surface: &Surface,
+        expected_revision: u64,
+    ) -> Result<(), StoreError> {
+        check_name("surface", &surface.title)?;
+        let key = surface.id.to_bytes();
+        self.check_revision("surfaces", "surface", key, surface.id, expected_revision)?;
+        Self::check_increase("surface", expected_revision, surface.revision)?;
+        let (document, profile): ([u8; 16], [u8; 16]) = self
+            .tx
+            .prepare_cached("SELECT document, profile FROM surfaces WHERE id = ?1")?
+            .query_row([key], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        if document != surface.document.to_bytes() || profile != surface.profile.to_bytes() {
+            return Err(StoreError::invalid("surface", "document and profile never change"));
+        }
+        self.tx
+            .prepare_cached(
+                "UPDATE surfaces SET kernel = ?2, revision = ?3, body = ?4 WHERE id = ?1",
+            )?
+            .execute(params![
+                key,
+                surface.kernel.map(KernelSessionId::to_bytes),
+                sql_int("surface", surface.revision)?,
+                encode::<_, pb::Surface>("surface", surface)?
+            ])?;
+        Ok(())
+    }
+
+    /// Deletes a surface at `expected_revision` with its document, cells, runs, output, and
+    /// kernel session records (spec §3.10 "Delete surface"): rows now, chunk files after the
+    /// commit. Refused with [`StoreError::Constraint`] while its kernel session is live, or
+    /// while a pane of any view, open or closed, shows it.
+    pub fn delete_surface(
+        &mut self,
+        id: SurfaceId,
+        expected_revision: u64,
+    ) -> Result<(), StoreError> {
+        let key = id.to_bytes();
+        self.check_revision("surfaces", "surface", key, id, expected_revision)?;
+        let document: [u8; 16] = self
+            .tx
+            .prepare_cached("SELECT document FROM surfaces WHERE id = ?1")?
+            .query_row([key], |row| row.get(0))?;
+        let files = output::files_where(
+            &self.tx,
+            &self.paths.output,
+            "s.run IN (SELECT r.id FROM runs r JOIN cells c ON c.id = r.cell \
+             WHERE c.document = ?1) OR s.cell IN (SELECT id FROM cells WHERE document = ?1)",
+            document,
+        )?;
+        self.tx.prepare_cached("DELETE FROM surfaces WHERE id = ?1")?.execute([key])?;
+        self.removals.extend(files);
+        Ok(())
+    }
+
+    /// Stores a new kernel session record (spec §6.6). It must belong to a stored surface; a
+    /// surface has at most one live kernel session ([`StoreError::Constraint`] otherwise).
+    pub fn insert_kernel_session(
+        &mut self,
+        record: &KernelSessionRecord,
+    ) -> Result<(), StoreError> {
+        let body = kernel_body(record)?;
+        self.tx
+            .prepare_cached(
+                "INSERT INTO kernel_sessions \
+                 (id, surface, live, runs_started, started_at_ms, ended_at_ms, body) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?
+            .execute(params![
+                record.info.id.to_bytes(),
+                record.info.surface.to_bytes(),
+                record.info.state.is_live(),
+                sql_int("kernel session", record.runs_started)?,
+                sql_int("kernel session", record.started_at.0)?,
+                record.ended_at.map(|t| sql_int("kernel session", t.0)).transpose()?,
+                body
+            ])?;
+        Ok(())
+    }
+
+    /// Stores a kernel session's new state, size, working directory, and run count. A final
+    /// record never changes and a count never goes down ([`StoreError::Constraint`]).
+    pub fn update_kernel_session(
+        &mut self,
+        record: &KernelSessionRecord,
+    ) -> Result<(), StoreError> {
+        let body = kernel_body(record)?;
+        let updated = self
+            .tx
+            .prepare_cached(
+                "UPDATE kernel_sessions SET live = ?3, runs_started = ?4, started_at_ms = ?5, \
+                 ended_at_ms = ?6, body = ?7 WHERE id = ?1 AND surface = ?2",
+            )?
+            .execute(params![
+                record.info.id.to_bytes(),
+                record.info.surface.to_bytes(),
+                record.info.state.is_live(),
+                sql_int("kernel session", record.runs_started)?,
+                sql_int("kernel session", record.started_at.0)?,
+                record.ended_at.map(|t| sql_int("kernel session", t.0)).transpose()?,
+                body
+            ])?;
+        if updated == 0 {
+            return Err(StoreError::not_found("kernel session", record.info.id));
+        }
+        Ok(())
+    }
+
+    /// Records that the daemon acknowledges the kernel session host's reliable messages
+    /// through `through_seq` (C-2.0 host protocol): in this transaction, with the data they
+    /// carried. It never goes down ([`StoreError::Constraint`]).
+    pub fn set_acked_seq(
+        &mut self,
+        kernel: KernelSessionId,
+        through_seq: u64,
+    ) -> Result<(), StoreError> {
+        let updated = self
+            .tx
+            .prepare_cached("UPDATE kernel_sessions SET acked_seq = ?2 WHERE id = ?1")?
+            .execute(params![kernel.to_bytes(), sql_int("acked sequence", through_seq)?])?;
+        if updated == 0 {
+            return Err(StoreError::not_found("kernel session", kernel));
+        }
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Documents
+    // -----------------------------------------------------------------------------------------
+
+    /// Stores one document delta (spec §7.4 kind 1), as produced by the domain's `Document`
+    /// operations. Its sequence number must be the stored one plus 1 ([`StoreError::Stale`]
+    /// otherwise): the per-document sequence is the revision of a document.
+    ///
+    /// A queued run is stored with the change that created it, so a daemon that commits this
+    /// before it hands the run to a kernel never loses a run the kernel may execute (C-2.0
+    /// host protocol). Output sizes in the delta are ignored: the output streams hold them.
+    pub fn apply_delta(&mut self, delta: &Delta) -> Result<(), StoreError> {
+        let document = delta.document.to_bytes();
+        let stored: u64 = self
+            .tx
+            .prepare_cached("SELECT seq FROM documents WHERE id = ?1")?
+            .query_row([document], |row| row.get(0))
+            .optional()?
+            .ok_or_else(|| StoreError::not_found("document", delta.document))?;
+        if delta.seq != stored + 1 {
+            return Err(StoreError::Stale {
+                expected: delta.seq.saturating_sub(1),
+                actual: stored,
+            });
+        }
+        for change in &delta.changes {
+            self.apply_change(delta.document, change)?;
+        }
+        self.tx
+            .prepare_cached("UPDATE documents SET seq = ?2 WHERE id = ?1")?
+            .execute(params![document, sql_int("document", delta.seq)?])?;
+        Ok(())
+    }
+
+    fn apply_change(
+        &mut self,
+        document: DocumentId,
+        change: &DocumentChange,
+    ) -> Result<(), StoreError> {
+        match change {
+            DocumentChange::CellInserted { after, cell } => {
+                cell.validate().map_err(|err| StoreError::invalid("cell", err))?;
+                let at = self.position_after(document, *after)?;
+                self.shift(document, at, 1, None)?;
+                self.tx
+                    .prepare_cached(
+                        "INSERT INTO cells (id, document, position, kind, revision, body) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    )?
+                    .execute(params![
+                        cell.id.to_bytes(),
+                        document.to_bytes(),
+                        at,
+                        cell_kind(cell),
+                        sql_int("cell", cell.revision)?,
+                        cell_body(cell)
+                    ])?;
+                if let Some(output) = cell.output() {
+                    output::create_stream(&self.tx, OutputSource::Cell(cell.id), output.sealed)?;
+                }
+            }
+            DocumentChange::CellUpdated(cell) => {
+                cell.validate().map_err(|err| StoreError::invalid("cell", err))?;
+                self.cell_position(document, cell.id)?;
+                self.tx
+                    .prepare_cached(
+                        "UPDATE cells SET kind = ?2, revision = ?3, body = ?4 WHERE id = ?1",
+                    )?
+                    .execute(params![
+                        cell.id.to_bytes(),
+                        cell_kind(cell),
+                        sql_int("cell", cell.revision)?,
+                        cell_body(cell)
+                    ])?;
+                if cell.output().is_some_and(|output| output.sealed) {
+                    output::seal(&self.tx, OutputSource::Cell(cell.id))?;
+                }
+            }
+            DocumentChange::CellMoved { cell, after } => {
+                if *after == Some(*cell) {
+                    return Err(StoreError::invalid("cell move", "a cell cannot follow itself"));
+                }
+                let from = self.cell_position(document, *cell)?;
+                if let Some(anchor) = after {
+                    self.cell_position(document, *anchor)?;
+                }
+                self.set_position(*cell, PARKED)?;
+                self.shift(document, from + 1, -1, Some(*cell))?;
+                let to = self.position_after(document, *after)?;
+                self.shift(document, to, 1, Some(*cell))?;
+                self.set_position(*cell, to)?;
+            }
+            DocumentChange::CellDeleted(cell) => {
+                let at = self.cell_position(document, *cell)?;
+                let files = output::files_where(
+                    &self.tx,
+                    &self.paths.output,
+                    "s.run IN (SELECT id FROM runs WHERE cell = ?1) OR s.cell = ?1",
+                    cell.to_bytes(),
+                )?;
+                self.tx
+                    .prepare_cached("DELETE FROM cells WHERE id = ?1")?
+                    .execute([cell.to_bytes()])?;
+                self.shift(document, at + 1, -1, None)?;
+                self.removals.extend(files);
+            }
+            DocumentChange::RunUpdated(run) => self.put_run(document, run)?,
+            DocumentChange::RunRemoved(run) => {
+                self.run_in_document(document, *run)?;
+                let files = output::files_where(
+                    &self.tx,
+                    &self.paths.output,
+                    "s.run = ?1",
+                    run.to_bytes(),
+                )?;
+                self.tx
+                    .prepare_cached("DELETE FROM runs WHERE id = ?1")?
+                    .execute([run.to_bytes()])?;
+                self.removals.extend(files);
+            }
+        }
+        Ok(())
+    }
+
+    /// Inserts a new run (and its empty output stream), or stores a run's new state. A
+    /// finished run that changed only its output is left alone; any other change to it is
+    /// refused by the database (spec P-06).
+    fn put_run(&mut self, document: DocumentId, run: &Run) -> Result<(), StoreError> {
+        run.validate().map_err(|err| StoreError::invalid("run", err))?;
+        self.cell_position(document, run.cell)?;
+        let body = run_body(run)?;
+        let key = run.id.to_bytes();
+        let stored: Option<Vec<u8>> = self
+            .tx
+            .prepare_cached("SELECT body FROM runs WHERE id = ?1")?
+            .query_row([key], |row| row.get(0))
+            .optional()?;
+        let execution_number =
+            run.execution_number.map(|n| sql_int("execution number", n)).transpose()?;
+        match stored {
+            Some(stored) if stored == body => {}
+            Some(_) => {
+                self.tx
+                    .prepare_cached(
+                        "UPDATE runs SET cell = ?2, kernel_session = ?3, execution_number = ?4, \
+                         status = ?5, body = ?6 WHERE id = ?1",
+                    )?
+                    .execute(params![
+                        key,
+                        run.cell.to_bytes(),
+                        run.kernel_session.to_bytes(),
+                        execution_number,
+                        run_status(run),
+                        body
+                    ])?;
+            }
+            None => {
+                self.tx
+                    .prepare_cached(
+                        "INSERT INTO runs (id, cell, kernel_session, execution_number, status, body) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    )?
+                    .execute(params![
+                        key,
+                        run.cell.to_bytes(),
+                        run.kernel_session.to_bytes(),
+                        execution_number,
+                        run_status(run),
+                        body
+                    ])?;
+                output::create_stream(&self.tx, OutputSource::Run(run.id), run.is_finished())?;
+            }
+        }
+        if run.is_finished() {
+            output::seal(&self.tx, OutputSource::Run(run.id))?;
+        }
+        Ok(())
+    }
+
+    fn cell_position(&self, document: DocumentId, cell: CellId) -> Result<i64, StoreError> {
+        self.tx
+            .prepare_cached("SELECT position FROM cells WHERE id = ?1 AND document = ?2")?
+            .query_row(params![cell.to_bytes(), document.to_bytes()], |row| row.get(0))
+            .optional()?
+            .ok_or_else(|| StoreError::not_found("cell", cell))
+    }
+
+    fn run_in_document(&self, document: DocumentId, run: RunId) -> Result<(), StoreError> {
+        self.tx
+            .prepare_cached(
+                "SELECT 1 FROM runs r JOIN cells c ON c.id = r.cell \
+                 WHERE r.id = ?1 AND c.document = ?2",
+            )?
+            .query_row(params![run.to_bytes(), document.to_bytes()], |_| Ok(()))
+            .optional()?
+            .ok_or_else(|| StoreError::not_found("run", run))
+    }
+
+    /// The position a cell inserted after `after` takes (`None`: the start).
+    fn position_after(
+        &self,
+        document: DocumentId,
+        after: Option<CellId>,
+    ) -> Result<i64, StoreError> {
+        match after {
+            None => Ok(0),
+            Some(anchor) => Ok(self.cell_position(document, anchor)? + 1),
+        }
+    }
+
+    fn set_position(&self, cell: CellId, position: i64) -> Result<(), StoreError> {
+        self.tx
+            .prepare_cached("UPDATE cells SET position = ?2 WHERE id = ?1")?
+            .execute(params![cell.to_bytes(), position])?;
+        Ok(())
+    }
+
+    /// Moves every cell of `document` at `from` or later by `delta` (±1), except `except`.
+    ///
+    /// Positions are unique per document (`UNIQUE (document, position)`), which SQLite checks
+    /// row by row, so the shift runs in two passes through negative positions: first
+    /// `p → -(p + delta) - 1`, then `q → -q - 1`. Neither pass can collide with another row.
+    fn shift(
+        &self,
+        document: DocumentId,
+        from: i64,
+        delta: i64,
+        except: Option<CellId>,
+    ) -> Result<(), StoreError> {
+        let document = document.to_bytes();
+        let except = except.map(CellId::to_bytes);
+        self.tx
+            .prepare_cached(
+                "UPDATE cells SET position = -(position + ?3) - 1 \
+                 WHERE document = ?1 AND position >= ?2 AND id IS NOT ?4",
+            )?
+            .execute(params![document, from, delta, except])?;
+        self.tx
+            .prepare_cached(
+                "UPDATE cells SET position = -position - 1 \
+                 WHERE document = ?1 AND position < 0 AND position <> ?2 AND id IS NOT ?3",
+            )?
+            .execute(params![document, PARKED, except])?;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Output
+    // -----------------------------------------------------------------------------------------
+
+    /// Publishes the writer's pending lines (spec §10.2; see the write path in
+    /// [`crate::output`]): the chunk file is durable when this returns, and its rows are part
+    /// of this transaction. Returns the stream's size as it will be once committed; the
+    /// writer takes it as durable at [`commit`](Self::commit). Lines below `size.lines` may
+    /// then be acknowledged to the session host.
+    ///
+    /// Refused with [`StoreError::OutputClosed`] unless the stream's run is running or its
+    /// cell is unsealed, and with [`StoreError::StaleWriter`] if another writer published to
+    /// the stream since this one was created.
+    pub fn publish(&mut self, writer: &'s mut OutputWriter) -> Result<OutputSize, StoreError> {
+        let staged = output::publish(
+            &self.tx,
+            &self.paths.output,
+            &self.paths.output_temp,
+            self.failpoints,
+            writer,
+        )?;
+        match staged {
+            None => Ok(writer.durable()),
+            Some(staged) => {
+                let size = staged.size();
+                self.staged.push((writer, staged));
+                Ok(size)
+            }
+        }
+    }
+
+    /// Removes the lines of `source` below `first_line` (spec §3.10 "Clear output" with
+    /// `first_line` = its line count, §10.3 retention): the rows of the chunks entirely below
+    /// it now, their files after the commit (spec §10.5: in the same operation). Returns the
+    /// new size.
+    pub fn remove_output(
+        &mut self,
+        source: OutputSource,
+        first_line: u64,
+    ) -> Result<OutputSize, StoreError> {
+        let (size, files) = output::remove(&self.tx, &self.paths.output, source, first_line)?;
+        self.removals.extend(files);
+        Ok(size)
+    }
+}
+
+fn check_name(what: &'static str, name: &str) -> Result<(), StoreError> {
+    if console_domain::kernel::is_valid_name(name) {
+        Ok(())
+    } else {
+        Err(StoreError::invalid(what, "the name is too long or has control characters"))
+    }
+}
+
+fn check_view(view: &View) -> Result<(), StoreError> {
+    check_name("view", &view.name)?;
+    if let Some(layout) = &view.layout {
+        layout.validate().map_err(|err| StoreError::invalid("view", err))?;
+    }
+    Ok(())
+}
+
+fn workspace_body(workspace: &Workspace) -> Result<Vec<u8>, StoreError> {
+    let stored = Workspace { views: Vec::new(), ..workspace.clone() };
+    encode::<_, pb::Workspace>("workspace", &stored)
+}
+
+fn kernel_body(record: &KernelSessionRecord) -> Result<Vec<u8>, StoreError> {
+    let info = &record.info;
+    info.launch.validate().map_err(|err| StoreError::invalid("kernel session", err))?;
+    if record.ended_at.is_some() != info.state.is_final() {
+        return Err(StoreError::invalid("kernel session", "an end time exactly when final"));
+    }
+    encode::<_, pb::KernelSessionInfo>("kernel session", info)
+}
+
+fn scroll_columns(pane: &Pane) -> Result<(Option<[u8; 16]>, Option<i64>), StoreError> {
+    match pane.scroll {
+        None => Ok((None, None)),
+        Some(anchor) => {
+            Ok((Some(anchor.cell.to_bytes()), Some(sql_int("scroll anchor", anchor.line)?)))
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "txn_tests.rs"]
+mod tests;

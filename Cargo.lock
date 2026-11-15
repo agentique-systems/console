@@ -1229,8 +1229,11 @@ name = "console-store"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "console-domain",
  "console-platform",
+ "console-protocol",
  "proptest",
+ "prost",
  "rusqlite",
  "sha2 0.11.1",
  "tempfile",

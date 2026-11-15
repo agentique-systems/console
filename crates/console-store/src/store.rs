@@ -1,18 +1,28 @@
-//! The store: one SQLite database plus a content-addressed blob directory (spec §10.1).
+//! The store: one SQLite database, output chunk files, and a content-addressed blob directory
+//! (spec §10.1).
 
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read as _, Write as _};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+use console_domain::document::Document;
+use console_domain::ids::{DocumentId, KernelSessionId, PaneId, WorkspaceId};
+use console_domain::kernel::Profile;
+use console_domain::output::{OutputSize, OutputSource};
+use console_domain::workspace::{Surface, View, Workspace};
 use console_platform::fs::{
     RetryPolicy, create_private_dir_all, create_private_file, is_private, is_wsl_share,
     long_path_safe, publish_atomic, remove_file_retrying, retry_transient,
 };
-use rusqlite::{Connection, OptionalExtension as _};
+use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params};
 
 use crate::migrate::{MIGRATIONS, MigrationReport, migrate, unix_millis};
+use crate::output::{self, LineRange, OutputWriter};
+use crate::read::{self, KernelSessionRecord};
+use crate::txn::Txn;
 use crate::{BlobId, Corruption, StoreError, db};
 
 /// Directory of the metadata database and the files SQLite creates next to it.
@@ -21,14 +31,28 @@ const DB_DIR: &str = "db";
 const DB_FILE: &str = "console.db";
 /// Directory of published blobs, sharded by the first byte of the id.
 const BLOBS_DIR: &str = "blobs";
-/// Directory under `blobs/` for files that are still being written.
+/// Directory under `blobs/` and `output/` for files that are still being written.
 const TEMP_DIR: &str = "tmp";
+/// Directory of output chunk files, sharded by the last byte of the run or cell ID.
+const OUTPUT_DIR: &str = "output";
 /// Directory of pre-migration database copies.
 const BACKUPS_DIR: &str = "backups";
 /// How many ids [`RecoveryReport::missing_sample`] holds at most.
 const MISSING_SAMPLE: usize = 16;
 
-/// What [`Store::open`] cleaned up (spec §10.1: "orphaned blobs are collected at startup").
+/// The directories of a store, all absolute and long-path safe.
+#[derive(Debug)]
+pub(crate) struct Paths {
+    pub(crate) root: PathBuf,
+    pub(crate) db_dir: PathBuf,
+    pub(crate) blobs: PathBuf,
+    pub(crate) blob_temp: PathBuf,
+    pub(crate) output: PathBuf,
+    pub(crate) output_temp: PathBuf,
+    pub(crate) backups: PathBuf,
+}
+
+/// What [`Store::open`] cleaned up (spec §10.2: "orphaned chunks are collected at startup").
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RecoveryReport {
     /// Unfinished temporary files removed: a writer stopped before the rename.
@@ -36,17 +60,24 @@ pub struct RecoveryReport {
     /// Published blob files without a row removed: a writer stopped between publishing the
     /// file and committing the row, or between deleting the row and removing the file.
     pub orphans_removed: usize,
+    /// Chunk files without a row removed: a transaction published a chunk and did not commit,
+    /// or committed the deletion of output and stopped before removing its files.
+    pub chunk_orphans_removed: usize,
     /// Files that should have been removed but could not be (for example still held by a
     /// scanner after all retries). They are harmless and are retried at the next open.
     pub leftover: usize,
-    /// Number of rows whose file does not exist. The store never produces this state
-    /// (spec §10.1); a non-zero count means files were removed from outside or a backup was
+    /// Number of blob rows whose file does not exist. The store never produces this state
+    /// (spec §10.2); a non-zero count means files were removed from outside or a backup was
     /// restored that predates a deletion. Reading such a blob returns
     /// [`StoreError::BlobMissing`].
     pub missing: usize,
     /// The first few ids counted in `missing` (at most 16), for diagnostics. Bounded so that
     /// a store that lost all its files does not make `open` hold every id in memory.
     pub missing_sample: Vec<BlobId>,
+    /// Chunk rows whose file does not exist. The store never produces this state (spec
+    /// §10.2: "metadata never points to a missing chunk"); a non-zero count means files were
+    /// removed from outside. Reading those lines returns [`StoreError::ChunkMissing`].
+    pub chunks_missing: usize,
 }
 
 /// Points at which a test can stop an operation, as if the process had died there.
@@ -61,61 +92,99 @@ pub enum Failpoint {
     AfterPublish,
     /// `delete_blob`: the row deletion is committed, the file is still there.
     AfterRowDelete,
+    /// `Txn::publish`: the chunk's temporary file is written, the rename has not happened.
+    ChunkBeforeRename,
+    /// `Txn::publish`: the chunk file is published, its rows are not written.
+    ChunkAfterPublish,
+    /// `Txn::commit`: every row is written, the commit has not happened.
+    BeforeCommit,
+    /// `Txn::commit`: committed, the files of deleted output are still there.
+    AfterCommit,
 }
 
-/// The durable store (spec §10.1): metadata in SQLite (WAL), blobs as content-addressed
-/// files, and the rule that a row never refers to a file that is not there.
+/// The failpoint a test armed, if any; in other builds it never fires.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Failpoints {
+    #[cfg(test)]
+    pub(crate) armed: Option<Failpoint>,
+}
+
+impl Failpoints {
+    /// Stops the operation at `at` when a test armed that failpoint; otherwise does nothing.
+    pub(crate) fn check(self, at: Failpoint) -> Result<(), StoreError> {
+        #[cfg(test)]
+        if self.armed == Some(at) {
+            return Err(StoreError::Failpoint(at));
+        }
+        let _ = at;
+        Ok(())
+    }
+}
+
+/// The durable store (spec §10.1): metadata in SQLite (WAL), output lines in chunk files with
+/// a line index, assets as content-addressed files, and the rule that a row never refers to a
+/// file that is not there (spec §10.2).
 ///
 /// `Store` is `Send` but not `Sync`: it owns one connection and is used from one thread at a
 /// time. Its methods block on file and database I/O, and may sleep briefly while retrying a
-/// file that a scanner holds (spec §10.1); async callers run it on a blocking thread.
+/// file that a scanner holds (spec §10.2); the daemon calls it off its I/O threads (spec §6.4).
 ///
 /// A store has one owner. A second [`Store::open`] on the same root, from this or any other
 /// process, fails with [`StoreError::Busy`] until the first is dropped.
 #[derive(Debug)]
 pub struct Store {
     conn: Connection,
-    root: PathBuf,
-    blobs: PathBuf,
-    temp: PathBuf,
+    paths: Paths,
     migration: MigrationReport,
     recovery: RecoveryReport,
     temp_counter: u64,
-    #[cfg(test)]
-    failpoint: Option<Failpoint>,
+    failpoints: Failpoints,
 }
 
 impl Store {
     /// Opens or creates the store under `root`: creates private directories, backs up and
-    /// migrates the database, then collects orphaned and temporary blobs (spec §10.1, §10.2).
+    /// migrates the database, then removes temporary files and orphaned chunks and blobs, and
+    /// counts rows whose file is missing (spec §10.2).
     ///
-    /// Everything is kept in three subdirectories that the store creates user-only
-    /// (spec §10.4): `db/`, `blobs/`, and `backups/`. `root` itself is created user-only when
-    /// it is missing and is otherwise left as it is, so its permissions do not matter: no
+    /// Everything is kept in four subdirectories that the store creates user-only (spec
+    /// §10.5): `db/`, `output/`, `blobs/`, and `backups/`. `root` itself is created user-only
+    /// when it is missing and is otherwise left as it is, so its permissions do not matter: no
     /// file is ever created directly in it. If one of the subdirectories already exists and
     /// is accessible to anyone else, `open` fails with [`StoreError::NotPrivate`]; it neither
     /// repairs nor uses such a directory.
     ///
     /// The root is validated before anything is created: a root on the `\\wsl.localhost\`
     /// share, given directly or through a relative path, is refused with
-    /// [`StoreError::WslLocation`] (spec §10.1), and a root that is not valid Unicode with
+    /// [`StoreError::WslLocation`] (spec §13.4), and a root that is not valid Unicode with
     /// [`StoreError::NonUnicodePath`].
     ///
     /// Fails with [`StoreError::Busy`] if another owner has the store open, and with
     /// [`StoreError::SchemaTooNew`] if the database was written by a newer build; in both
-    /// cases the database and the blobs are left exactly as they were.
+    /// cases the database and the files are left exactly as they were.
     pub fn open(root: &Path) -> Result<Store, StoreError> {
         let root = checked_root(root)?;
-        let db_dir = root.join(DB_DIR);
-        let blobs = root.join(BLOBS_DIR);
-        let temp = blobs.join(TEMP_DIR);
-        let backups = root.join(BACKUPS_DIR);
-        create_private_dir_all(&root)?;
-        for dir in [&db_dir, &blobs, &temp, &backups] {
+        let paths = Paths {
+            db_dir: root.join(DB_DIR),
+            blobs: root.join(BLOBS_DIR),
+            blob_temp: root.join(BLOBS_DIR).join(TEMP_DIR),
+            output: root.join(OUTPUT_DIR),
+            output_temp: root.join(OUTPUT_DIR).join(TEMP_DIR),
+            backups: root.join(BACKUPS_DIR),
+            root,
+        };
+        create_private_dir_all(&paths.root)?;
+        for dir in [
+            &paths.db_dir,
+            &paths.blobs,
+            &paths.blob_temp,
+            &paths.output,
+            &paths.output_temp,
+            &paths.backups,
+        ] {
             ensure_private_dir(dir)?;
         }
 
-        let db_path = db_dir.join(DB_FILE);
+        let db_path = paths.db_dir.join(DB_FILE);
         if !db_path.exists() {
             // An empty file is a valid empty database. Creating it here makes it user-only
             // on unix, where SQLite would create it with the default mode and then gives its
@@ -130,32 +199,31 @@ impl Store {
         }
         let supported = MIGRATIONS.last().map_or(0, |last| last.version);
         let mut conn = db::open_database(&db_path, supported)?;
-        let migration = migrate(&mut conn, &backups, MIGRATIONS)?;
+        let migration = migrate(&mut conn, &paths.backups, MIGRATIONS)?;
 
         let mut store = Store {
             conn,
-            root,
-            blobs,
-            temp,
+            paths,
             migration,
             recovery: RecoveryReport::default(),
             temp_counter: 0,
-            #[cfg(test)]
-            failpoint: None,
+            failpoints: Failpoints::default(),
         };
-        store.recovery = store.recover(&db_dir, &backups)?;
+        store.recovery = store.recover()?;
         let recovery = &store.recovery;
-        if recovery.missing == 0 {
+        if recovery.missing == 0 && recovery.chunks_missing == 0 {
             tracing::debug!(
                 temps_removed = recovery.temps_removed,
                 orphans_removed = recovery.orphans_removed,
+                chunk_orphans_removed = recovery.chunk_orphans_removed,
                 leftover = recovery.leftover,
                 "store opened"
             );
         } else {
             tracing::warn!(
                 missing = recovery.missing,
-                "store opened with blob rows whose files are missing"
+                chunks_missing = recovery.chunks_missing,
+                "store opened with rows whose files are missing"
             );
         }
         Ok(store)
@@ -168,7 +236,7 @@ impl Store {
 
     /// The store root as an absolute path (`\\?\`-prefixed on Windows).
     pub fn root(&self) -> &Path {
-        &self.root
+        &self.paths.root
     }
 
     /// What the migration step of [`Store::open`] did.
@@ -181,8 +249,80 @@ impl Store {
         &self.recovery
     }
 
+    /// Starts a metadata transaction (see [`Txn`]). Dropping it without
+    /// [`Txn::commit`] rolls it back.
+    pub fn begin(&mut self) -> Result<Txn<'_>, StoreError> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Ok(Txn::new(tx, &self.paths, self.failpoints))
+    }
+
+    /// Every profile, in ID order.
+    pub fn profiles(&self) -> Result<Vec<Profile>, StoreError> {
+        read::profiles(&self.conn)
+    }
+
+    /// Every workspace, in ID order, with its views in sidebar order.
+    pub fn workspaces(&self) -> Result<Vec<Workspace>, StoreError> {
+        read::workspaces(&self.conn)
+    }
+
+    /// The views of a workspace in sidebar order, open and archived, with their panes' scroll
+    /// anchors and follow modes.
+    pub fn views(&self, workspace: WorkspaceId) -> Result<Vec<View>, StoreError> {
+        read::views(&self.conn, workspace)
+    }
+
+    /// Every surface, in ID order (spec §2.2: surfaces are not owned by workspaces).
+    pub fn surfaces(&self) -> Result<Vec<Surface>, StoreError> {
+        read::surfaces(&self.conn)
+    }
+
+    /// Every kernel session record, in creation order.
+    pub fn kernel_sessions(&self) -> Result<Vec<KernelSessionRecord>, StoreError> {
+        read::kernel_sessions(&self.conn)
+    }
+
+    /// The host protocol's acknowledged `through_seq` of a kernel session: everything up to
+    /// it is in this store (C-2.0 host protocol, spec §10.4).
+    pub fn acked_seq(&self, kernel: KernelSessionId) -> Result<u64, StoreError> {
+        read::acked_seq(&self.conn, kernel)
+    }
+
+    /// A pane's input draft; `None` when it has none.
+    pub fn pane_draft(&self, pane: PaneId) -> Result<Option<String>, StoreError> {
+        read::pane_draft(&self.conn, pane)
+    }
+
+    /// A document with its cells in order and all its runs, checked as a snapshot
+    /// (`Document::from_snapshot`) at the stored sequence number (spec §7.4 kind 1).
+    pub fn document(&self, id: DocumentId) -> Result<Document, StoreError> {
+        read::document(&self.conn, id)
+    }
+
+    /// The stored size of an output stream (spec §7.4).
+    pub fn output_size(&self, source: OutputSource) -> Result<OutputSize, StoreError> {
+        output::size(&self.conn, source)
+    }
+
+    /// A writer that appends to the stream of a stored run or output-holding cell (spec
+    /// §10.2). Refused with [`StoreError::OutputClosed`] once the stream is sealed.
+    pub fn output_writer(&self, source: OutputSource) -> Result<OutputWriter, StoreError> {
+        output::writer(&self.conn, source)
+    }
+
+    /// Reads the lines of `range` that the stream still holds (spec §7.4 kind 2: fetched by
+    /// range, never pushed). The range is clipped to the kept lines; only the chunks that
+    /// overlap it are read. The caller bounds the range: the result holds every line of it.
+    pub fn read_lines(
+        &self,
+        source: OutputSource,
+        range: Range<u64>,
+    ) -> Result<LineRange, StoreError> {
+        output::read_lines(&self.conn, &self.paths.output, source, range)
+    }
+
     /// Publishes `bytes` as a content-addressed file, then records it in the same call:
-    /// file first, row second (spec §10.1). Idempotent for identical content.
+    /// file first, row second (spec §10.2). Idempotent for identical content.
     ///
     /// When this returns `Ok`, both the file and the row are on stable storage. If it fails
     /// or the process dies part-way, the worst outcome is a file without a row, which the
@@ -212,12 +352,12 @@ impl Store {
             let _ = remove_file_retrying(&temp);
             return Err(err);
         }
-        self.failpoint(Failpoint::BeforeRename)?;
+        self.failpoints.check(Failpoint::BeforeRename)?;
         if let Err(err) = publish_atomic(&temp, &path) {
             let _ = remove_file_retrying(&temp);
             return Err(err.into());
         }
-        self.failpoint(Failpoint::AfterPublish)?;
+        self.failpoints.check(Failpoint::AfterPublish)?;
 
         if recorded.is_none() {
             // `synchronous = FULL`: the row is durable when this returns. The size fits: a
@@ -289,7 +429,7 @@ impl Store {
         Ok(size.map(|size| size.max(0) as u64))
     }
 
-    /// Deletes a blob: row first, file second (spec §10.1). Returns whether a row existed.
+    /// Deletes a blob: row first, file second (spec §10.2). Returns whether a row existed.
     ///
     /// The row deletion is durable before the file is touched, so a crash in between leaves
     /// an unreferenced file for the next [`Store::open`] to remove, never a row without its
@@ -298,7 +438,7 @@ impl Store {
     pub fn delete_blob(&mut self, id: &BlobId) -> Result<bool, StoreError> {
         let deleted =
             self.conn.execute("DELETE FROM blobs WHERE id = ?1", [id.as_bytes().as_slice()])?;
-        self.failpoint(Failpoint::AfterRowDelete)?;
+        self.failpoints.check(Failpoint::AfterRowDelete)?;
         remove_file_retrying(&self.blob_path(id))?;
         Ok(deleted > 0)
     }
@@ -306,14 +446,14 @@ impl Store {
     /// `blobs/<first byte as 2 hex>/<64 hex>`.
     fn blob_path(&self, id: &BlobId) -> PathBuf {
         let hex = id.to_hex();
-        self.blobs.join(&hex[..2]).join(hex)
+        self.paths.blobs.join(&hex[..2]).join(hex)
     }
 
     fn next_temp_path(&mut self) -> PathBuf {
         self.temp_counter += 1;
         // The store has one owner and empties this directory at open, so the process id and a
         // counter are unique; the clock guards against a file the sweep could not remove.
-        self.temp.join(format!(
+        self.paths.blob_temp.join(format!(
             "{:x}-{:x}-{:x}.tmp",
             std::process::id(),
             self.temp_counter,
@@ -321,47 +461,122 @@ impl Store {
         ))
     }
 
-    /// Stops the operation at `at` when a test armed that failpoint; otherwise does nothing.
-    fn failpoint(&self, at: Failpoint) -> Result<(), StoreError> {
-        #[cfg(test)]
-        if self.failpoint == Some(at) {
-            return Err(StoreError::Failpoint(at));
-        }
-        let _ = at;
-        Ok(())
-    }
-
-    /// Startup cleanup (spec §10.1): removes unfinished temporary files and published files
-    /// that no row refers to, and counts rows whose file is missing.
+    /// Startup cleanup (spec §10.2): removes unfinished temporary files, and published chunk
+    /// and blob files that no row refers to; counts rows whose file is missing.
     ///
     /// Safe because the store has a single owner: nothing else can be between "file
     /// published" and "row committed" while this runs.
-    ///
-    /// Files and rows are compared one shard at a time, so memory is bounded by the largest
-    /// shard: one directory listing and one set of ids, about 1/256 of the blobs because
-    /// SHA-256 spreads ids evenly over the 256 shards. Nothing proportional to the whole
-    /// store is held.
-    fn recover(&self, db_dir: &Path, backups: &Path) -> Result<RecoveryReport, StoreError> {
+    fn recover(&self) -> Result<RecoveryReport, StoreError> {
         let mut report = RecoveryReport::default();
+        let paths = &self.paths;
 
-        // Everything in the temp directory belongs to a writer that no longer exists.
-        for entry in read_dir(&self.temp)? {
-            remove_garbage(&entry, &mut report.temps_removed, &mut report.leftover);
+        // Everything in the temp directories belongs to a writer that no longer exists.
+        for temp in [&paths.blob_temp, &paths.output_temp] {
+            for entry in read_dir(temp)? {
+                remove_garbage(&entry, &mut report.temps_removed, &mut report.leftover);
+            }
         }
         // So does an unfinished backup, and an unfinished restore.
-        for entry in read_dir(backups)? {
+        for entry in read_dir(&paths.backups)? {
             let name = entry.file_name().and_then(|name| name.to_str()).unwrap_or_default();
             if name.starts_with("console-v") && name.ends_with(".db.tmp") {
                 remove_garbage(&entry, &mut report.temps_removed, &mut report.leftover);
             }
         }
-        let unfinished_restore = db_dir.join(format!("{DB_FILE}.restore.tmp"));
+        let unfinished_restore = paths.db_dir.join(format!("{DB_FILE}.restore.tmp"));
         if unfinished_restore.exists() {
             remove_garbage(&unfinished_restore, &mut report.temps_removed, &mut report.leftover);
         }
 
+        self.recover_chunks(&mut report)?;
+        self.recover_blobs(&mut report)?;
+        Ok(report)
+    }
+
+    /// Removes chunk files without a row and counts chunk rows without a file.
+    ///
+    /// One pass over the shard directories looks up each file's row (an indexed query, so
+    /// memory is bounded by one directory listing). Every row has a distinct file name, so
+    /// when the files that have a row are as many as the rows, no row lacks its file; only
+    /// otherwise are the rows walked to count the missing ones.
+    fn recover_chunks(&self, report: &mut RecoveryReport) -> Result<(), StoreError> {
+        let lookup = |column: &str| {
+            self.conn.prepare(&format!(
+                "SELECT 1 FROM output_chunks c JOIN output_streams s ON s.id = c.stream \
+                 WHERE s.{column} = ?1 AND c.seq = ?2"
+            ))
+        };
+        let (mut run_has_row, mut cell_has_row) = (lookup("run")?, lookup("cell")?);
+        let mut matched = 0u64;
+        for shard in read_dir(&self.paths.output)? {
+            let Some(shard_name) = shard.file_name().and_then(OsStr::to_str) else { continue };
+            if shard_name == TEMP_DIR || !shard.is_dir() {
+                continue;
+            }
+            for file in read_dir(&shard)? {
+                let parsed = file
+                    .file_name()
+                    .and_then(OsStr::to_str)
+                    .and_then(output::parse_file_name)
+                    .filter(|(source, _)| output::shard_of(*source) == shard_name);
+                let Some((source, seq)) = parsed else {
+                    tracing::debug!(file = %file.display(), "ignoring unknown file in output store");
+                    continue;
+                };
+                let has_row = match source {
+                    OutputSource::Run(_) => &mut run_has_row,
+                    OutputSource::Cell(_) => &mut cell_has_row,
+                };
+                let found = has_row
+                    .query_row(params![output::source_key(source), seq], |_| Ok(()))
+                    .optional()?
+                    .is_some();
+                if found {
+                    matched += 1;
+                } else {
+                    remove_garbage(&file, &mut report.chunk_orphans_removed, &mut report.leftover);
+                }
+            }
+        }
+        let rows: u64 =
+            self.conn.query_row("SELECT count(*) FROM output_chunks", [], |row| row.get(0))?;
+        if matched != rows {
+            let mut statement = self.conn.prepare(
+                "SELECT s.run, s.cell, c.seq FROM output_chunks c \
+                 JOIN output_streams s ON s.id = c.stream",
+            )?;
+            let mut all = statement.query([])?;
+            while let Some(row) = all.next()? {
+                let run: Option<[u8; 16]> = row.get(0)?;
+                let cell: Option<[u8; 16]> = row.get(1)?;
+                let seq: u64 = row.get(2)?;
+                let source = match (run, cell) {
+                    (Some(run), _) => console_domain::ids::RunId::from_bytes(&run)
+                        .map(OutputSource::Run)
+                        .map_err(|e| StoreError::corrupt("output stream", e))?,
+                    (None, Some(cell)) => console_domain::ids::CellId::from_bytes(&cell)
+                        .map(OutputSource::Cell)
+                        .map_err(|e| StoreError::corrupt("output stream", e))?,
+                    (None, None) => return Err(StoreError::corrupt("output stream", "no source")),
+                };
+                if !output::chunk_path(&self.paths.output, source, seq).is_file() {
+                    report.chunks_missing += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes blob files without a row and counts blob rows without a file.
+    ///
+    /// Files and rows are compared one shard at a time, so memory is bounded by the largest
+    /// shard: one directory listing and one set of ids, about 1/256 of the blobs because
+    /// SHA-256 spreads ids evenly over the 256 shards. Nothing proportional to the whole
+    /// store is held.
+    fn recover_blobs(&self, report: &mut RecoveryReport) -> Result<(), StoreError> {
+        let blobs = &self.paths.blobs;
         // At most 256 shard directories, `tmp`, and whatever the store did not create.
-        let existing: HashSet<OsString> = read_dir(&self.blobs)?
+        let existing: HashSet<OsString> = read_dir(blobs)?
             .iter()
             .filter_map(|entry| entry.file_name())
             .map(OsStr::to_os_string)
@@ -372,7 +587,7 @@ impl Store {
             self.conn.prepare("SELECT id FROM blobs WHERE id >= ?1 AND id < ?2")?;
         for first in 0..=u8::MAX {
             let shard_name = format!("{first:02x}");
-            let shard = self.blobs.join(&shard_name);
+            let shard = blobs.join(&shard_name);
 
             // Files of this shard that are named like one of its blobs.
             let mut on_disk: HashSet<BlobId> = HashSet::new();
@@ -417,12 +632,12 @@ impl Store {
                 remove_garbage(&orphan, &mut report.orphans_removed, &mut report.leftover);
             }
         }
-        Ok(report)
+        Ok(())
     }
 }
 
 /// Makes `root` absolute and checks everything that can be checked without creating
-/// anything: not inside WSL (spec §10.1), and valid Unicode, which SQLite needs.
+/// anything: not inside WSL (spec §13.4), and valid Unicode, which SQLite needs.
 ///
 /// The WSL check runs on the absolute path, so a relative root resolved against a current
 /// directory on the `\\wsl.localhost\` share is caught too. Making a path absolute only
@@ -439,7 +654,7 @@ fn checked_root(root: &Path) -> Result<PathBuf, StoreError> {
     Ok(absolute)
 }
 
-/// Creates `dir` user-only, or verifies that it already is (spec §10.4). A directory that
+/// Creates `dir` user-only, or verifies that it already is (spec §10.5). A directory that
 /// exists and is accessible to others is refused: the store neither repairs nor uses it.
 fn ensure_private_dir(dir: &Path) -> Result<(), StoreError> {
     create_private_dir_all(dir)?;
@@ -474,8 +689,16 @@ fn remove_garbage(path: &Path, removed: &mut usize, leftover: &mut usize) {
 }
 
 #[cfg(test)]
+impl Store {
+    /// Arms a failpoint for the operations that follow (tests only).
+    pub(crate) fn arm(&mut self, at: Option<Failpoint>) {
+        self.failpoints.armed = at;
+    }
+}
+
+#[cfg(test)]
 mod tests {
-    //! Failpoint tests for the decisive invariant (spec §10.1): at no point of `put_blob` or
+    //! Failpoint tests for the decisive invariant (spec §10.2): at no point of `put_blob` or
     //! `delete_blob` does a row exist without its file, and whatever a stopped operation
     //! leaves behind is removed by the next `open`.
 
@@ -531,7 +754,7 @@ mod tests {
     }
 
     fn stop_at(store: &mut Store, at: Failpoint, op: impl FnOnce(&mut Store) -> StoreError) {
-        store.failpoint = Some(at);
+        store.arm(Some(at));
         let err = op(store);
         assert!(matches!(err, StoreError::Failpoint(hit) if hit == at), "unexpected: {err}");
     }
@@ -639,14 +862,14 @@ mod tests {
         let root = root_of(&dir);
         for at in [Failpoint::BeforeRename, Failpoint::AfterPublish] {
             stop_at(&mut store, at, |s| s.put_blob(b"second time lucky").unwrap_err());
-            store.failpoint = None;
+            store.arm(None);
             let id = store.put_blob(b"second time lucky").unwrap();
             assert_eq!(store.get_blob(&id).unwrap().unwrap(), b"second time lucky");
             assert!(store.delete_blob(&id).unwrap());
         }
         let id = store.put_blob(b"delete twice").unwrap();
         stop_at(&mut store, Failpoint::AfterRowDelete, |s| s.delete_blob(&id).unwrap_err());
-        store.failpoint = None;
+        store.arm(None);
         // The row is already gone, so this reports `false`, and still removes the file.
         assert!(!store.delete_blob(&id).unwrap());
         assert!(!store.blob_path(&id).exists());
@@ -678,7 +901,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_files_in_the_blob_directory_are_left_alone() {
+    fn unknown_files_in_the_blob_and_output_directories_are_left_alone() {
         let (dir, mut store) = new_store();
         let root = root_of(&dir);
         let id = store.put_blob(b"real blob").unwrap();
@@ -686,12 +909,19 @@ mod tests {
         drop(store);
         let stranger = shard.join("notes.txt");
         let misplaced = root.join(BLOBS_DIR).join("readme");
-        std::fs::write(&stranger, b"not ours").unwrap();
-        std::fs::write(&misplaced, b"not ours").unwrap();
+        let output_shard = root.join(OUTPUT_DIR).join("ab");
+        std::fs::create_dir_all(&output_shard).unwrap();
+        let output_stranger = output_shard.join("notes.txt");
+        let output_misplaced = root.join(OUTPUT_DIR).join("readme");
+        for file in [&stranger, &misplaced, &output_stranger, &output_misplaced] {
+            std::fs::write(file, b"not ours").unwrap();
+        }
 
         let store = Store::open(&root).unwrap();
         assert_eq!(*store.recovery(), RecoveryReport::default());
-        assert!(stranger.exists() && misplaced.exists());
+        for file in [&stranger, &misplaced, &output_stranger, &output_misplaced] {
+            assert!(file.exists(), "{} was removed", file.display());
+        }
         assert_eq!(store.get_blob(&id).unwrap().unwrap(), b"real blob");
     }
 }
