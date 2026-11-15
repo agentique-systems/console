@@ -123,13 +123,24 @@ impl Default for Limits {
 }
 
 impl Limits {
-    /// The sizes at which a stream frame disconnects a client.
+    /// The sizes at which a frame disconnects a client. The whole queue of a client, replies
+    /// and every document's frames together, holds at most
+    /// [`max_client_bytes`](Self::max_client_bytes).
     #[must_use]
     pub fn outlet(&self) -> OutletLimits {
         OutletLimits {
             stream_frames: self.outbound_queue_frames,
             stream_bytes: self.outbound_queue_bytes,
+            total_bytes: self.max_client_bytes(),
         }
+    }
+
+    /// The most bytes queued for one client, whatever it subscribes to: the stream's share,
+    /// plus room for the replies that are on their way when the connection pauses (spec
+    /// §6.4). A frame beyond it disconnects the client.
+    #[must_use]
+    pub fn max_client_bytes(&self) -> usize {
+        self.outbound_queue_bytes.saturating_add(self.reply_pause_bytes)
     }
 
     /// Whether a connection whose queue holds `frames` frames and `bytes` bytes, with
@@ -741,7 +752,7 @@ impl Hub {
                 (Reply::ToyDestroy(pb::ToyDestroyResponse {}), Next::Continue)
             }),
             Request::SessionCreate(create) => {
-                let created = self.sessions.create(&frame.operation_id, &create);
+                let created = self.sessions.create(conn, &frame.operation_id, &create);
                 self.update_idle();
                 created.map(|session| {
                     let body =
@@ -764,7 +775,7 @@ impl Hub {
                 })
             }
             Request::SessionTerminate(terminate) => {
-                self.sessions.terminate(&frame.operation_id, &terminate).map(|()| {
+                self.sessions.terminate(conn, &frame.operation_id, &terminate).map(|()| {
                     (Reply::SessionTerminate(pb::SessionTerminateResponse {}), Next::Continue)
                 })
             }
