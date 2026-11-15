@@ -180,6 +180,8 @@ pub(super) fn block_info(
         row_count,
         command: facts.command.as_ref().map(command),
         cursor,
+        // The kinds this publisher announces have their content in their rows (C-1.5).
+        fallback_text: None,
     }
 }
 

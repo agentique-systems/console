@@ -101,6 +101,7 @@ impl Block {
                 row_count: rows.len() as u64,
                 command: None,
                 cursor: None,
+                fallback_text: None,
             },
             rows: rows.iter().map(|text| row(text)).collect(),
             n,

@@ -96,6 +96,7 @@ fn info(n: u64) -> pb::BlockInfo {
         row_count: ROWS_PER_BLOCK,
         command: None,
         cursor: None,
+        fallback_text: None,
     }
 }
 
