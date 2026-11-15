@@ -38,8 +38,9 @@ use super::cache::{
     BlockCache, GridSlot, HeaderContext, Refresh, Region, command_chrome, error_chrome,
 };
 use super::chrome::{
-    ALT_SCREEN_LABEL, GENERIC_LINE_HEIGHT, ROWS_LABEL, block_notes, chrome_box, generic_line,
-    jump_button, jump_id, preedit_element, preedit_id, status_id, status_line, sync_text,
+    ALT_SCREEN_LABEL, GENERIC_LINE_HEIGHT, ROWS_LABEL, StatusKind, block_notes, chrome_box,
+    generic_line, jump_button, jump_id, preedit_element, preedit_id, status_id, status_line,
+    sync_text, trust_status_id, verification_lost_text,
 };
 use super::convert::CursorLook;
 use super::element::{BuiltFrame, Piece};
@@ -161,6 +162,9 @@ pub struct FrameRecord {
     pub alt_screen: Option<Arc<GridSnapshot>>,
     /// The text of the status line, when the view is not in step with the daemon.
     pub status: Option<SharedString>,
+    /// The text of the line that says the session lost its verified channel, while the
+    /// document model says so ([`verification_lost_text`](super::verification_lost_text)).
+    pub verification_lost: Option<SharedString>,
     /// Whether the "jump to bottom" control was shown.
     pub jump_to_bottom: bool,
     /// The settled size of the pane in cells; `None` for a hidden pane or before a size has
@@ -945,20 +949,38 @@ impl SessionView {
             });
         }
 
-        // The sync state, over the last good content (spec §6.5 "Reliability").
+        // The status lines, over the last good content: where the subscription stands (spec
+        // §6.5 "Reliability"), and that the session lost its verified channel, with the
+        // reason, for as long as the model says so (spec §5.2, contract C-1.3).
         let state = self.doc.sync_state();
         self.was_live |= state == SyncState::Live;
-        if let Some(text) = sync_text(&state, self.was_live) {
-            let failed = matches!(state, SyncState::Failed { .. });
+        let theme = &self.block_theme;
+        let sync_line = sync_text(&state, self.was_live).map(|text| {
+            let kind = match state {
+                SyncState::Failed { .. } => StatusKind::Failed,
+                _ => StatusKind::Waiting,
+            };
+            let line = status_line(&status_id(self.document), &text, kind, theme);
+            self.record.status = Some(text.into());
+            line
+        });
+        let trust_line = self.doc.verification_lost().map(|reason| {
+            let text = verification_lost_text(reason);
+            self.record.verification_lost = Some(text.into());
+            status_line(&trust_status_id(self.document), text, StatusKind::Unverified, theme)
+        });
+        if sync_line.is_some() || trust_line.is_some() {
             built.pieces.push(Piece {
                 element: div()
                     .w(width)
-                    .child(status_line(&status_id(self.document), &text, failed, &self.block_theme))
+                    .flex()
+                    .flex_col()
+                    .children(sync_line)
+                    .children(trust_line)
                     .into_any_element(),
                 origin: bounds.origin,
                 space: Some(full_width(width)),
             });
-            self.record.status = Some(text.into());
         }
 
         // "Jump to bottom", while the pane does not follow output (spec §7.2).

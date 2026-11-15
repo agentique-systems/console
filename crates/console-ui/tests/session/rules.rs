@@ -10,11 +10,11 @@ use std::time::Duration;
 use console_domain::BlockKind;
 use console_input::{MouseMode, TerminalModes};
 use console_protocol::pb;
-use console_render::document::{Request, SyncState, ViewLimits};
+use console_render::document::{Request, SyncState, VerificationLostReason, ViewLimits};
 use console_ui::blocks::{BlockAction, HeaderPart, action_id, header_id, part_id};
 use console_ui::session::{
     SessionMessage, SessionRequest, SessionTransport, SessionView, SessionViewOptions,
-    default_key_bindings, notes_id,
+    default_key_bindings, notes_id, trust_status_id, verification_lost_text,
 };
 use console_ui::terminal::grid_size_for;
 use gpui::{
@@ -95,21 +95,64 @@ fn verification_lost_downgrades_every_header_on_screen(cx: &mut TestAppContext) 
     let mut t = Fixture::open(cx, verified_session());
     assert_trust(&mut t, false);
 
-    // Contract C-1.3. Today the model refuses the op and takes a snapshot, which the daemon
-    // answers with the downgraded labels; when the model applies the op in place, the same
-    // holds without the snapshot. Either way no header may go on saying "verified".
-    let lost = t.daemon.lose_verification();
-    t.deliver(lost);
-    let state = t.session.read_with(&t.cx, |view, _| view.document().sync_state());
-    assert_eq!(state, SyncState::Live);
-    assert_eq!(t.frame().status, None);
-    assert_trust(&mut t, true);
+    let model = |t: &Fixture| {
+        t.session.read_with(&t.cx, |view, _| {
+            let document = view.document();
+            let revisions = [bid(2), bid(3)].map(|block| document.block(block).unwrap().revision);
+            (document.sync_state(), document.verification_lost(), document.trust_epoch(), revisions)
+        })
+    };
+    let (_, lost_before, epoch_before, revisions_before) = model(&t);
+    assert_eq!(lost_before, None);
+    assert_eq!(t.frame().verification_lost, None);
+    assert!(t.bounds(trust_status_id(t.daemon.document)).is_none());
 
-    // It stays that way: later frames and later output change nothing about it.
+    // Contract C-1.3: the model applies the op in place. Nothing is refused and no snapshot
+    // is asked for; no revision changes; the view stays live. The frame that follows the
+    // delta already says "unverified" on every header (the badge makes a header a little
+    // taller, which that frame corrects with one more).
+    let (sent, frames) = (t.sent().len(), t.stats().frames);
+    let lost = t.daemon.lose_verification();
+    t.receive(lost);
+    t.cx.run_until_parked();
+    let drawn = t.stats().frames - frames;
+    assert!((1..=2).contains(&drawn), "{drawn} frames");
+    assert_trust(&mut t, true);
+    assert_eq!(t.outbox.since(sent), [], "applied in place: no snapshot is asked for");
+    let (state, lost, epoch, revisions) = model(&t);
+    assert_eq!(state, SyncState::Live);
+    assert_eq!(lost, Some(VerificationLostReason::ConflictingHello));
+    assert_eq!(revisions, revisions_before, "no revision changed");
+    assert_ne!(epoch, epoch_before, "the model says that labels changed");
+
+    // The status line says what happened to the whole session, and why: text, and the
+    // name of a status node. The sync status has nothing to say.
+    let expected = verification_lost_text(VerificationLostReason::ConflictingHello);
+    assert!(expected.contains("a second program announced itself as its shell"));
+    assert_eq!(t.frame().verification_lost.as_deref(), Some(expected));
+    assert_eq!(t.frame().status, None);
+    let line = t.bounds(trust_status_id(t.daemon.document)).expect("the line is painted");
+    assert_eq!((line.left(), line.top(), line.size.width), (px(0.), px(0.), PANE.width));
+
+    // It stays that way: later frames, later output, and a block that opens claiming to be
+    // verified change nothing about it.
     let message = t.daemon.append(bid(3), &["Compiling more"], None);
+    t.deliver(message);
+    let message = t.daemon.open(Block::command(4, "echo trust me", &["trust me"]));
     t.deliver(message);
     t.wheel(20.);
     t.wheel(-20.);
+    assert_trust(&mut t, true);
+    let claimed = shown(&t.frame(), bid(4)).header.clone().unwrap();
+    assert!(claimed.unverified, "a later claim of \"verified\" is not shown as verified");
+    assert_eq!(t.frame().verification_lost.as_deref(), Some(expected));
+
+    // A reconnect that continues the conversation (a replay) keeps the line. (After one that
+    // is answered with a snapshot the model no longer has the reason: the lasting fact is
+    // the session's info, which the owner of the view shows.)
+    t.deliver(SessionMessage::ConnectionReset);
+    assert_eq!(model(&t).0, SyncState::Live);
+    assert_eq!(t.frame().verification_lost.as_deref(), Some(expected));
     assert_trust(&mut t, true);
 }
 
@@ -417,18 +460,85 @@ fn typing_on_a_block_header_goes_to_the_terminal(cx: &mut TestAppContext) {
     t.keys("s");
     assert_eq!(t.input_since(sent), b"ls", "and the terminal goes on taking keys");
 
-    // So is a key without text, from an action button this time.
+    // So is a shifted letter, from an action button this time.
     t.keys("f6 tab");
-    assert_ne!(focused(&mut t), Some(terminal.clone()));
+    let button = focused(&mut t).expect("an action has the focus");
+    assert_ne!(button, terminal);
     let sent = t.sent().len();
-    t.keys("up");
-    assert_eq!(t.input_since(sent), b"\x1b[A");
+    t.keys("shift-l");
+    assert_eq!(t.input_since(sent), b"L");
     assert_eq!(focused(&mut t), Some(terminal.clone()));
+
+    // Everything else is not typing, and is not sent to a session the user is not at the
+    // prompt of: a chord (Ctrl+C on a header must not interrupt the shell), a key that types
+    // nothing, a modified Enter. Nothing goes out, and the focus stays where it is.
     t.keys("f6");
+    let header = focused(&mut t).expect("the header has the focus");
+    assert_ne!(header, terminal);
     let sent = t.sent().len();
-    t.keys("ctrl-c");
-    assert_eq!(t.input_since(sent), b"\x03");
+    for keys in ["ctrl-c", "ctrl-d", "alt-b", "up", "backspace", "delete", "f5", "shift-enter"] {
+        t.keys(keys);
+        assert_eq!(t.outbox.since(sent), [], "{keys} on a header sends nothing");
+        assert_eq!(focused(&mut t), Some(header.clone()), "{keys} leaves the focus alone");
+    }
+
+    // A paste is the user's input like typing: the terminal takes the focus and the text.
+    t.view(|view, window, cx| view.paste("echo pasted", window, cx));
+    assert_eq!(t.input_since(sent), b"echo pasted");
     assert_eq!(focused(&mut t), Some(terminal));
+}
+
+#[gpui::test]
+fn a_focus_report_is_not_typing(cx: &mut TestAppContext) {
+    // The session asked for focus reports (DECSET 1004), and the user reads older output.
+    let mut blocks: Vec<Block> = (1..=40).map(|n| Block::generated(n, 5)).collect();
+    blocks.insert(36, Block::command(100, "cargo test", &["ok"]));
+    let mut t = Fixture::open(cx, Daemon::with(blocks));
+    t.deliver(SessionMessage::Modes(TerminalModes {
+        focus_events: true,
+        ..TerminalModes::default()
+    }));
+    t.focus();
+    t.wheel(200.);
+    assert!(!t.following());
+    let header = t.bounds(header_id(bid(100))).expect("the command's header is on screen");
+    let top_block = t.frame().blocks[0].clone();
+    let reading = |t: &Fixture| {
+        let frame = t.frame();
+        !t.following() && frame.jump_to_bottom && frame.blocks[0].top == top_block.top
+    };
+
+    // The focus goes to the header: the terminal reports "focus lost" to the program. That
+    // is the terminal's report, not the user's typing: the pane stays where it is.
+    let sent = t.sent().len();
+    t.keys("f6");
+    assert_eq!(t.input_since(sent), b"\x1b[O", "the report is sent");
+    assert!(reading(&t), "a focus report must not jump to the bottom");
+
+    // And back to the terminal, with Escape and with a click on a header: "focus gained",
+    // "focus lost", and still no jump.
+    let sent = t.sent().len();
+    t.keys("escape");
+    assert_eq!(t.input_since(sent), b"\x1b[I");
+    assert!(reading(&t));
+    let sent = t.sent().len();
+    t.cx.simulate_click(header.center(), Modifiers::none());
+    t.settle();
+    assert_eq!(t.input_since(sent), b"\x1b[O");
+    assert!(reading(&t));
+    // The window loses and regains the keyboard: the same.
+    t.keys("escape");
+    t.cx.deactivate_window();
+    t.settle();
+    t.cx.update(|window, _| window.activate_window());
+    t.settle();
+    assert!(reading(&t));
+
+    // A key the user types does jump, with the same mode set.
+    let sent = t.sent().len();
+    t.keys("a");
+    assert_eq!(t.input_since(sent), b"a");
+    assert!(t.following(), "typing returns to the newest output");
 }
 
 #[gpui::test]
@@ -611,6 +721,57 @@ fn headers_of_blocks_that_arrive_while_the_pane_is_hidden_are_not_lost(cx: &mut 
     for n in 101..=103 {
         assert!(t.bounds(header_id(bid(n))).is_some(), "the header of block {n}");
     }
+}
+
+#[gpui::test]
+fn remembering_blocks_behind_a_hidden_pane_costs_a_constant_per_block(cx: &mut TestAppContext) {
+    // The list of blocks that wait for an estimate is full for as long as the pane is
+    // hidden. Each new block must still cost a constant amount of work, not a pass over the
+    // list (64 here; 262,144 by default).
+    let limits = ViewLimits { max_blocks: 64, ..limits() };
+    let options = SessionViewOptions { limits, ..options() };
+    let mut t = Fixture::open_with(cx, Daemon::new(), options, size(px(0.), px(0.)), Answers::All);
+
+    // One command stays from the start; a thousand come and go behind it. The list fills
+    // with ids of blocks that are gone.
+    let message = t.daemon.open(Block::command(1, "make", &[]));
+    t.deliver(message);
+    let churn = 1_000;
+    for n in 0..churn {
+        let message = t.daemon.open(Block::command(1_000 + n, "true", &[]));
+        t.receive(message);
+        let message = t.daemon.remove(bid(1_000 + n));
+        t.receive(message);
+    }
+    t.settle();
+    let steps = t.stats().premeasure_queue_steps;
+    let queued = churn + 1;
+    assert!(steps >= queued, "every block was remembered: {steps} steps");
+    assert!(steps <= 3 * queued, "{steps} steps for {queued} blocks: not a constant per block");
+
+    // The worst case: the document is full, every block is remembered, and the blocks keep
+    // changing. Tidying the list finds almost nothing to take out, so it must not run for
+    // every id.
+    for n in 2..=64 {
+        let message = t.daemon.open(Block::command(n, "make", &[]));
+        t.receive(message);
+    }
+    let changes = 2_000;
+    for round in 0..changes {
+        let message = t.daemon.change(bid(1 + round % 64), |info| info.updated_ms += 1);
+        t.receive(message);
+    }
+    t.settle();
+    let steps = t.stats().premeasure_queue_steps;
+    let queued = queued + 63 + changes;
+    assert!(steps <= 3 * queued, "{steps} steps for {queued} blocks: not a constant per block");
+
+    // And the command that stayed was not pushed out by those that came and went: its
+    // header is there when the pane is, at the top of the document.
+    t.resize(PANE);
+    t.view(|view, _, cx| view.scroll_to_top(cx));
+    assert_eq!(t.frame().blocks[0].id, bid(1));
+    assert!(t.bounds(header_id(bid(1))).is_some());
 }
 
 // --- what a view leaves behind (spec §4.5, §2.4 M-07) -----------------------------------------------

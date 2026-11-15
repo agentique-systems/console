@@ -2,7 +2,7 @@
 //! user do to it. What a frame draws is built in `frame.rs`.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -14,7 +14,7 @@ use console_render::LayoutKey;
 use console_render::document::{BlockView, DeltaOutcome, DocumentView};
 use gpui::{
     App, Context, Div, ElementId, EntityId, FocusHandle, Focusable, Font, InputHandler,
-    IntoElement, KeyBinding, KeyDownEvent, Pixels, Render, Role, ScrollEvent, Stateful,
+    IntoElement, KeyBinding, KeyDownEvent, Keystroke, Pixels, Render, Role, ScrollEvent, Stateful,
     Subscription, Task, Window, actions, div, prelude::*,
 };
 
@@ -128,6 +128,10 @@ pub(super) struct Shared {
     /// The last frame showed the newest output, or the alt screen: input changes nothing
     /// about where the pane is.
     pub(super) at_rest: Cell<bool>,
+    /// The session asked for focus reports (DECSET 1004).
+    focus_reports: Cell<bool>,
+    /// What the encoder sends for "focus gained" and "focus lost".
+    focus_report: [Vec<u8>; 2],
     sent: Cell<u64>,
     resizes: Cell<u64>,
     input_bytes: Cell<u64>,
@@ -173,20 +177,36 @@ impl Shared {
         self.flushing.set(false);
     }
 
+    /// True when `bytes` are a report of the terminal and not the user's input: a focus
+    /// report (DECSET 1004), with or without the releases of held mouse buttons that the
+    /// input element sends ahead of a "focus lost".
+    ///
+    /// `InputRequest::Send` does not say what made its bytes, so the kind is derived: a
+    /// send that ends with the encoder's own focus report, while focus reports are on, is
+    /// one. No key ends that way (no key is encoded as `CSI I` or `CSI O`, and typed or
+    /// pasted text arrives without the ESC). Mouse reports need no test of their own: they
+    /// are sent on the alt screen only, where the list does not scroll.
+    fn is_report(&self, bytes: &[u8]) -> bool {
+        self.focus_reports.get()
+            && self.focus_report.iter().any(|report| bytes.ends_with(report.as_slice()))
+    }
+
     /// Takes a request of the input element. Returns true when the view has to be drawn
     /// again.
     fn on_input(self: &Rc<Self>, request: InputRequest, cx: &App) -> bool {
         match request {
             InputRequest::Send(bytes) => {
+                // Bytes the user typed or pasted return a pane that is scrolled up to the
+                // newest output, with its next frame. A report the terminal sends by itself
+                // does not: the user did nothing to the session. (A pane that is at the
+                // bottom has nothing to do: the flag is not set, so that it cannot undo a
+                // scroll that comes later.)
+                let jumps = !self.at_rest.get() && !self.is_report(&bytes);
                 self.send(SessionRequest::Input(bytes), cx);
-                // A pane that is scrolled up returns to the newest output with its next
-                // frame. A pane that is there already has nothing to do: the flag is not
-                // set, so that it cannot undo a scroll that comes later.
-                let scrolled_up = !self.at_rest.get();
-                if scrolled_up {
+                if jumps {
                     self.typed.set(true);
                 }
-                scrolled_up
+                jumps
             }
             InputRequest::ConfirmPaste { text, reason } => {
                 *self.pending_paste.borrow_mut() = Some(PendingPaste { text, reason });
@@ -265,7 +285,9 @@ pub struct SessionView {
     /// The revision of the last snapshot built.
     pub(super) next_snapshot: u64,
     /// Blocks that arrived and have not been given a first height estimate.
-    pub(super) premeasure: Vec<BlockId>,
+    pub(super) premeasure: VecDeque<BlockId>,
+    /// Ids queued since the full list was last tidied; see [`Self::queue_premeasure`].
+    queued_since_tidy: usize,
     /// The same, for the pages of a snapshot that is still arriving.
     snapshot_blocks: Vec<BlockId>,
     /// The view was in step with the daemon at least once.
@@ -291,6 +313,27 @@ pub struct SessionView {
     applied_modes: Option<TerminalModes>,
     pub(super) stats: SessionViewStats,
     _subscriptions: [Subscription; 4],
+}
+
+/// True when a key press types text: a printable key, alone or with Shift. That is the one
+/// kind of key that goes from the block chrome to the terminal (spec §7.4).
+///
+/// Not text: a chord with Control, Alt, the platform key or Fn (`Ctrl+C` on a focused header
+/// must not interrupt the shell); a key that types nothing (Backspace, Delete, arrows,
+/// function keys); and Enter, Tab and Space, with or without Shift, which are control
+/// characters or activate the focused control.
+pub(super) fn types_text(keystroke: &Keystroke) -> bool {
+    let modifiers = &keystroke.modifiers;
+    if modifiers.control || modifiers.alt || modifiers.platform || modifiers.function {
+        return false;
+    }
+    if matches!(keystroke.key.as_str(), "enter" | "tab" | "space") {
+        return false;
+    }
+    // The text the platform reports for the key, or, for an event that carries none, the
+    // text GPUI derives from the key's name.
+    let typed = keystroke.clone().with_simulated_ime().key_char;
+    typed.is_some_and(|text| !text.is_empty() && !text.chars().any(char::is_control))
 }
 
 /// Whether `action` on a block goes to the transport (spec §4.6). `block` is the block as
@@ -324,6 +367,13 @@ impl SessionView {
             pending_paste: RefCell::new(None),
             typed: Cell::new(false),
             at_rest: Cell::new(true),
+            focus_reports: Cell::new(false),
+            focus_report: [true, false].map(|gained| {
+                let reporting = TerminalModes { focus_events: true, ..TerminalModes::default() };
+                let mut report = Vec::new();
+                console_input::encode_focus(gained, &reporting, &mut report);
+                report
+            }),
             sent: Cell::new(0),
             resizes: Cell::new(0),
             input_bytes: Cell::new(0),
@@ -389,7 +439,8 @@ impl SessionView {
             alt: GridSlot::new(alt_screen_id(document)),
             alt_epoch: 0,
             next_snapshot: 0,
-            premeasure: Vec::new(),
+            premeasure: VecDeque::new(),
+            queued_since_tidy: 0,
             snapshot_blocks: Vec::new(),
             was_live: false,
             frame_no: 0,
@@ -466,27 +517,45 @@ impl SessionView {
         if self.applied_modes != Some(effective) {
             self.applied_modes = Some(effective);
             self.input.set_modes(effective);
+            self.shared.focus_reports.set(effective.focus_events);
         }
     }
 
     /// Remembers blocks that need a first height estimate (see `frame.rs`, `premeasure`).
     ///
-    /// The list holds at most [`ViewLimits::max_blocks`](console_render::ViewLimits) ids and
-    /// loses none that matters: when it is full, ids of blocks that are gone and repeated
-    /// ids are taken out, and what is left is a subset of the blocks of the document, of
-    /// which there are no more than the limit.
+    /// The list holds at most [`ViewLimits::max_blocks`](console_render::ViewLimits) ids,
+    /// and queueing an id costs O(1) amortised, also when the list is full and nothing
+    /// drains it (a hidden pane):
+    ///
+    /// * a full list is tidied (ids of blocks that are gone and repeated ids are taken out)
+    ///   at most once per `max_blocks / 2` ids queued, so the pass over the list is paid for
+    ///   by the ids that came since the last one: at most three steps per id;
+    /// * a list that is full again before that drops its **oldest** id for each new one.
+    ///   That takes a list in which more than half the ids are of different blocks that
+    ///   still exist.
+    ///
+    /// A dropped id loses little: a block with rows gets its estimate when it is first
+    /// planned, and only the row-less header of a block that old stays without one until
+    /// its block changes.
+    /// [`SessionViewStats::premeasure_queue_steps`] counts the work.
     fn queue_premeasure(&mut self, blocks: impl IntoIterator<Item = BlockId>) {
-        let limit = self.doc.limits().max_blocks;
+        let limit = self.doc.limits().max_blocks.max(1);
         for block in blocks {
             if self.premeasure.len() >= limit {
-                self.premeasure.retain(|queued| self.doc.block(*queued).is_some());
-                self.premeasure.sort_unstable();
-                self.premeasure.dedup();
+                if self.queued_since_tidy >= limit.div_ceil(2) {
+                    self.queued_since_tidy = 0;
+                    self.stats.premeasure_queue_steps += self.premeasure.len() as u64;
+                    let mut seen = HashSet::with_capacity(self.premeasure.len());
+                    self.premeasure
+                        .retain(|queued| self.doc.block(*queued).is_some() && seen.insert(*queued));
+                }
+                if self.premeasure.len() >= limit {
+                    self.premeasure.pop_front();
+                }
             }
-            if self.premeasure.len() < limit {
-                self.premeasure.push(block);
-            }
-            // Otherwise every block of the document is queued, this one included.
+            self.premeasure.push_back(block);
+            self.queued_since_tidy += 1;
+            self.stats.premeasure_queue_steps += 1;
         }
     }
 
@@ -623,6 +692,7 @@ impl SessionView {
     pub fn confirm_paste(&mut self, confirmed: bool, window: &mut Window, cx: &mut Context<Self>) {
         let pending = self.shared.pending_paste.borrow_mut().take();
         if let (Some(pending), true) = (pending, confirmed) {
+            self.terminal_takes_over(window, cx);
             self.input.paste(&pending.text, true, window, cx);
         }
         cx.notify();
@@ -630,13 +700,26 @@ impl SessionView {
 
     /// Pastes `text` into the session (spec §7.4, §13.2 "Paste"). A paste that needs the
     /// user's answer becomes the [`pending_paste`](Self::pending_paste) and sends nothing.
+    /// Like typing, a paste belongs to the terminal: when the focus is on a block header or
+    /// a control of this view, it moves to the terminal.
     pub fn paste(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.terminal_takes_over(window, cx);
         self.input.paste(text, false, window, cx);
     }
 
     /// Pastes the text of the platform clipboard, like [`paste`](Self::paste).
     pub fn paste_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.terminal_takes_over(window, cx);
         self.input.paste_clipboard(window, cx);
+    }
+
+    /// Moves the focus from the view's chrome to the terminal. A focus outside the view is
+    /// left where it is: the view takes the keyboard from nobody else.
+    fn terminal_takes_over(&self, window: &mut Window, cx: &mut App) {
+        let terminal = self.input.focus_handle();
+        if !terminal.is_focused(window) && self.root_focus.contains_focused(window, cx) {
+            window.focus(&terminal, cx);
+        }
     }
 
     /// The handler the platform's text input and input methods talk to (spec §7.4). The view
@@ -736,23 +819,22 @@ impl SessionView {
     }
 
     /// A key that nothing in the view took, while the focus is on a block header, an action
-    /// or a control: the user is typing, and typing belongs to the terminal (spec §7.4). The
-    /// terminal gets the focus and the key.
+    /// or a control. When the key **types text** ([`types_text`]) the user is typing, and
+    /// typing belongs to the terminal (spec §7.4): the terminal gets the focus and the key.
     ///
-    /// Enter and Space are not typing there: they activate the focused control.
+    /// Every other key does nothing there: Enter and Space activate the focused control, and
+    /// a chord or a control key (Ctrl+C, Backspace, an arrow, a function key) is not sent to
+    /// a session the user is not looking at the prompt of.
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let terminal = self.input.focus_handle();
-        let keystroke = &event.keystroke;
-        let activates =
-            matches!(keystroke.key.as_str(), "enter" | "space") && !keystroke.modifiers.modified();
-        if terminal.is_focused(window) || activates || keystroke.key.is_empty() {
+        if terminal.is_focused(window) || !types_text(&event.keystroke) {
             return;
         }
         window.focus(&terminal, cx);
         cx.stop_propagation();
         // The key is dispatched again when this dispatch is over, now to the terminal. (Not
         // from inside an update of this view: the dispatch calls this listener again.)
-        let keystroke = keystroke.clone().with_simulated_ime();
+        let keystroke = event.keystroke.clone().with_simulated_ime();
         let mut text_input = self.input.input_handler();
         window.defer(cx, move |window, cx| {
             if window.dispatch_keystroke(keystroke.clone(), cx) {
@@ -888,6 +970,65 @@ mod tests {
             cursor: None,
             truncated: Truncated::default(),
             unreadable: false,
+        }
+    }
+
+    #[test]
+    fn only_keys_that_type_text_go_from_the_chrome_to_the_terminal() {
+        let types = |keys: &'static str| types_text(&Keystroke::parse(keys).expect("a keystroke"));
+
+        // Printable keys, alone or with Shift.
+        for keys in ["a", "z", "7", "/", "-", "shift-a", "shift-1", "é"] {
+            assert!(types(keys), "{keys} types text");
+        }
+        // Chords: never. `Ctrl+C` on a focused header must not interrupt the shell.
+        for keys in ["ctrl-c", "ctrl-d", "alt-b", "cmd-v", "ctrl-shift-c", "ctrl-alt-q", "fn-a"] {
+            assert!(!types(keys), "{keys} is a chord");
+        }
+        // Keys that type nothing.
+        let silent = [
+            "backspace",
+            "delete",
+            "up",
+            "down",
+            "left",
+            "right",
+            "home",
+            "end",
+            "pageup",
+            "pagedown",
+            "escape",
+            "f1",
+            "f6",
+            "f12",
+            "insert",
+        ];
+        for keys in silent {
+            assert!(!types(keys), "{keys} types nothing");
+        }
+        // Enter, Tab and Space are the chrome's own, with or without Shift.
+        for keys in
+            ["enter", "shift-enter", "ctrl-enter", "tab", "shift-tab", "space", "shift-space"]
+        {
+            assert!(!types(keys), "{keys} is not forwarded");
+        }
+
+        // The platform's text for the key decides, when the event carries it: a control
+        // character is not text, whatever the key is called.
+        let mut with_text = Keystroke::parse("x").unwrap();
+        with_text.key_char = Some("\u{3}".to_owned());
+        assert!(!types_text(&with_text));
+        with_text.key_char = Some("ß".to_owned());
+        assert!(types_text(&with_text));
+
+        // A chord stays a chord when the platform reports text for it (Option+B types "∫"
+        // on macOS, Control+Alt+Q types "@" on a German layout): from the chrome only an
+        // unmodified or shifted key is typing.
+        for (keys, text) in [("alt-b", "∫"), ("ctrl-alt-q", "@"), ("cmd-v", "v"), ("ctrl-c", "c")]
+        {
+            let mut chord = Keystroke::parse(keys).unwrap();
+            chord.key_char = Some(text.to_owned());
+            assert!(!types_text(&chord), "{keys} with the text {text:?}");
         }
     }
 
