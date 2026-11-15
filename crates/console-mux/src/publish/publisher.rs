@@ -168,6 +168,8 @@ pub struct Publisher {
     /// The highest sequence number a [`Plan`] led a subscriber to. Up to it, a number does
     /// not mean the same state to every subscriber: no replay starts below it.
     plan_floor: u64,
+    /// Public calls so far: a held snapshot reads ahead at most once per call.
+    calls: u64,
     now: Timestamp,
     synced: bool,
     /// PTY size and synchronized-update state of the source when the current call began.
@@ -226,6 +228,7 @@ impl Publisher {
             lazy_snapshots: LAZY_SNAPSHOTS,
             pages_per_call: PAGES_PER_CALL,
             plan_floor: 0,
+            calls: 0,
             now: Timestamp(0),
             synced: false,
             pty: (0, 0),
@@ -384,6 +387,7 @@ impl Publisher {
     // ---- reading the source, once per call -------------------------------------------
 
     fn begin(&mut self, source: &mut dyn DocumentSource, now: Timestamp) {
+        self.calls += 1;
         self.now = now;
         self.scratch = Scratch::default();
         self.pty = source.pty_size();
@@ -1600,16 +1604,22 @@ impl Publisher {
     }
 
     /// Reads a held snapshot's next blocks ahead of its pages: at most [`COPY_PER_CALL`]
-    /// blocks per call, whether or not the subscriber is slow, and only while the held
-    /// copies of all subscribers hold less than [`PublisherLimits::max_held_bytes`] (they
-    /// may pass it by what one call reads). `false`: a block not read yet was removed.
+    /// blocks, once per call and subscriber (also when its snapshot started over in this
+    /// call), whether or not the subscriber is slow, and only while the held copies of all
+    /// subscribers hold less than [`PublisherLimits::max_held_bytes`] (they pass it by at
+    /// most one block). `false`: a block not read yet was removed.
     fn copy_ahead(&mut self, source: &mut dyn DocumentSource, sub: &mut Subscriber) -> bool {
         let in_use = self.held_in_use() + sub.held_bytes();
         let room = self.limits.max_held_bytes.saturating_sub(in_use);
         let Phase::Paging(paging) = &mut sub.phase else { return true };
+        // Once per call and subscriber, also when the snapshot started over in this call.
         if paging.held.is_none() || room == 0 || paging.read == paging.total {
             return true;
         }
+        if sub.copied_in == self.calls {
+            return true;
+        }
+        sub.copied_in = self.calls;
         let Some(blocks) = self.read_blocks(source, paging, COPY_PER_CALL, usize::MAX, room) else {
             return false;
         };

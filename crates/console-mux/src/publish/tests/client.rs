@@ -233,6 +233,75 @@ impl Client {
         }
     }
 
+    /// What a publisher owes a client of contract C-1.4 in the `rows` ops of a delta,
+    /// asserted on the delta as it was sent, before the view applies it (the view filters
+    /// nothing here; it does its own discarding):
+    ///
+    /// * a `rows` op is laid out for the width the block has **after the whole delta**: `cols`
+    ///   0 (the PTY's) while it is active, the subscriber's width once it is closed. So a
+    ///   block that closes arrives with rows for the subscriber, never PTY-width rows the
+    ///   client would have to drop: it is never blank for a frame;
+    /// * rows of a closed block carry no cursor;
+    /// * an op without rows names `first_row == row_count`: it cannot be read as replacing
+    ///   rows;
+    /// * rows laid out for one width are never the only op that announces a revision: a
+    ///   client at another width discards them and is still told.
+    fn check_rows(&self, delta: &pb::DocumentDelta) {
+        use pb::document_op::Op;
+        let active = pb::BlockLifecycle::Active as i32;
+        // Closed or not, and at which revision, by what this delta says of a block.
+        let mut said: HashMap<&[u8], (bool, u64)> = HashMap::new();
+        for op in delta.ops.iter().filter_map(|op| op.op.as_ref()) {
+            let info = match op {
+                Op::BlockOpened(opened) => opened.block.as_ref(),
+                Op::BlockChanged(info) => Some(info),
+                _ => None,
+            };
+            if let Some(info) = info {
+                said.insert(&info.block_id, (info.lifecycle != active, info.revision));
+            }
+        }
+        for op in delta.ops.iter().filter_map(|op| op.op.as_ref()) {
+            let Op::Rows(rows) = op else { continue };
+            assert!(
+                !rows.rows.is_empty() || rows.first_row == rows.row_count,
+                "delta {}: an op without rows that names rows {}..{}",
+                delta.seq,
+                rows.first_row,
+                rows.row_count
+            );
+            let held = BlockId::from_bytes(&rows.block_id).ok().and_then(|id| self.view.block(id));
+            let before = held.map(|block| (block.lifecycle.is_closed(), block.revision));
+            let Some((closed, _)) = said.get(rows.block_id.as_slice()).copied().or(before) else {
+                // A block the client does not hold: the view counts the op and goes on.
+                continue;
+            };
+            assert_eq!(
+                rows.cols != 0,
+                closed,
+                "delta {}: rows laid out for width {} for a block that is {} after the delta",
+                delta.seq,
+                rows.cols,
+                if closed { "closed" } else { "active" }
+            );
+            if !closed {
+                continue;
+            }
+            assert!(
+                rows.cursor.is_none(),
+                "delta {}: rows of a closed block with the cursor",
+                delta.seq
+            );
+            let known = before.is_some_and(|(_, revision)| revision == rows.revision)
+                || said.get(rows.block_id.as_slice()).is_some_and(|said| said.1 == rows.revision);
+            assert!(
+                known,
+                "delta {}: rows for one width are the only op that announces a revision",
+                delta.seq
+            );
+        }
+    }
+
     /// Applies up to `most` queued messages in order. Panics on anything the view refuses.
     pub(super) fn deliver(&mut self, publisher: &mut Publisher, most: usize) -> usize {
         let mut applied = 0;
@@ -252,6 +321,7 @@ impl Client {
         }
         match message {
             Outbound::Stream { body: Body::DocumentDelta(delta), .. } => {
+                self.check_rows(&delta);
                 // Every delta is the next one and is applied: never refused, no gap, no
                 // duplicate.
                 match self.view.apply_delta(&delta) {

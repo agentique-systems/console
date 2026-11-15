@@ -212,6 +212,20 @@
 //! sent nothing, until a holder is up to date, gone, or out of patience (reason 3). Also
 //! not covered: a resync (reason 4).
 //!
+//! **What the budget covers, exactly.** The read-ahead of all held snapshots stops once
+//! their bytes reach [`PublisherLimits::max_held_bytes`], so it passes the budget by at most
+//! one block's metadata (69 KiB at the bounds) and the spare capacity of its lists (they
+//! grow by doubling: at most as much again as the ids and entries they hold). A held
+//! snapshot reads ahead once per call, also when it starts over within that call: at most
+//! `COPY_PER_CALL` blocks per call and subscriber. Beyond the budget, each holder keeps,
+//! until its subscriber is up to date, the ids of every block it was told of since the
+//! snapshot started: 16 bytes per block of the snapshot (also those paged from the live
+//! document after the read-ahead paused), 32 per block opened while it catches up (listed,
+//! and counted as open), and about 24 per block it was told was removed; each up to twice
+//! that with spare capacity. For a snapshot of the client's limit of 262,144 blocks that is
+//! at most 8 MiB per holder, and there are at most
+//! [`PublisherLimits::max_held_snapshots`] holders.
+//!
 //! # Windows and widths
 //!
 //! See [`Publisher::set_window`]. A window is the newest blocks or a range of blocks; whether
@@ -244,8 +258,9 @@
 //!   engine's nesting bound, a few dozen). None of it depends on the document or on how
 //!   much the session has printed, with one exception: held snapshots (see "Subscribing")
 //!   copy block metadata and ids, within [`PublisherLimits::max_held_bytes`] for all
-//!   subscribers together (passed by at most one block and one call's ids), and only until
-//!   each subscriber is up to date.
+//!   subscribers together and only until each subscriber is up to date; what passes the
+//!   budget (one block, spare capacity, and up to 32 bytes per block of ids per holder) is
+//!   stated exactly in "Subscribing".
 //! * **The delta log**: [`PublisherLimits::delta_log_len`] records and
 //!   [`PublisherLimits::delta_log_bytes`] (32 bytes per changed block; one record may exceed
 //!   the byte bound alone).

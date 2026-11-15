@@ -67,7 +67,9 @@ pub struct PublisherLimits {
     /// of their pages (inline and heap bytes of each `BlockInfo`) and 16 bytes per block for
     /// the ids of what their subscribers were told. A held snapshot starts only while the
     /// copies hold less, and reads ahead only while they do; the rest of it is read from
-    /// the document page by page, as any snapshot is.
+    /// the document page by page, as any snapshot is. What may pass it (one block, spare
+    /// capacity, the ids of blocks paged from the live document) is stated exactly in the
+    /// module documentation ("Subscribing").
     pub max_held_bytes: usize,
     /// How long a subscriber may hold such a copy without taking a page or a delta before a
     /// subscriber that waits for a place may have it. A connection that has stopped draining

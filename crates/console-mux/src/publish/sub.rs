@@ -303,6 +303,8 @@ pub(super) struct Subscriber {
     /// When it was last sent a snapshot page or a delta it was behind for: a subscriber
     /// that holds a copy of the block list and takes nothing can lose its place.
     pub progress: Timestamp,
+    /// The public call in which its held snapshot last read ahead (`Publisher::copy_ahead`).
+    pub copied_in: u64,
 }
 
 /// How often a snapshot that is read from the document page by page may start over because
@@ -334,6 +336,7 @@ impl Subscriber {
             listed: None,
             plan: None,
             progress: Timestamp(0),
+            copied_in: 0,
         }
     }
 
