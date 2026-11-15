@@ -1111,10 +1111,13 @@ name = "console-integration-tests"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "console-blocks",
  "console-client",
  "console-domain",
+ "console-mux",
  "console-platform",
  "console-protocol",
+ "console-pty",
  "consoled",
  "rustix",
  "tempfile",

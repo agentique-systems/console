@@ -160,9 +160,30 @@ impl Machine {
     }
 }
 
+/// A Windows path as Git Bash names it (`C:\a\b` is `/c/a/b`); any other path with forward
+/// slashes.
+pub fn msys_path(path: &str) -> String {
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        let drive = char::from(bytes[0]).to_ascii_lowercase();
+        format!("/{drive}{}", path[2..].replace('\\', "/"))
+    } else {
+        path.replace('\\', "/")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_paths_become_msys_paths() {
+        assert_eq!(
+            msys_path(r"C:\Program Files\Git\bin\bash.exe"),
+            "/c/Program Files/Git/bin/bash.exe"
+        );
+        assert_eq!(msys_path("/usr/bin/bash"), "/usr/bin/bash");
+    }
 
     #[test]
     fn names_are_unique_and_round_trip() {

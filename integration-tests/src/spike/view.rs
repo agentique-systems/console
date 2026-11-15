@@ -141,10 +141,9 @@ pub fn snapshot(engine: &mut dyn EngineAccess, with_rows: bool) -> DocView {
             parent: entry.envelope.parent,
             trust: entry.envelope.trust,
             lifecycle: entry.envelope.lifecycle,
-            text: record.and_then(|record| record.command.as_ref()).map(|text| Labelled {
-                value: text.value.clone(),
-                trust: text.trust,
-            }),
+            text: record
+                .and_then(|record| record.command.as_ref())
+                .map(|text| Labelled { value: text.value.clone(), trust: text.trust }),
             text_lossy: record.is_some_and(|record| record.command_lossy),
             cwd: record
                 .and_then(|record| record.cwd.as_ref())

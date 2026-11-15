@@ -133,7 +133,9 @@ pub fn row_name(build: &str, shell: &str, case: &str) -> String {
 /// same `NEXTEST_RUN_ID`; without it, the run is this process.
 pub fn run_id() -> String {
     let named = std::env::var("NEXTEST_RUN_ID").ok().filter(|id| {
-        !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        !id.is_empty()
+            && id.len() <= 64
+            && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
     });
     named.unwrap_or_else(|| format!("local-{}", std::process::id()))
 }
@@ -371,6 +373,26 @@ pub fn render(results: &[RowResult], header: &Header) -> String {
         }
     }
 
+    let mut noted: Vec<&RowResult> = results
+        .iter()
+        .filter(|result| result.facts.iter().any(|(key, _)| key.starts_with("note.")))
+        .collect();
+    noted.sort_by_key(|result| result.name());
+    if !noted.is_empty() {
+        text.push_str("## Notes per row\n\n");
+        for result in noted {
+            let notes: Vec<String> = result
+                .facts
+                .iter()
+                .filter_map(|(key, value)| {
+                    key.strip_prefix("note.").map(|key| format!("{key}: `{}`", cell(value)))
+                })
+                .collect();
+            let _ = writeln!(text, "- `{}`: {}", result.name(), notes.join("; "));
+        }
+        text.push('\n');
+    }
+
     text.push_str("## Process proof\n\n");
     let ran: Vec<&RowResult> = results.iter().filter(|r| r.fact("proof").is_some()).collect();
     let clean = ran.iter().filter(|r| r.fact("proof.clean") == Some("yes")).count();
@@ -413,6 +435,7 @@ mod tests {
                 ("seq.osc133".to_owned(), "exact".to_owned()),
                 ("proof".to_owned(), "pid 1 = gone".to_owned()),
                 ("proof.clean".to_owned(), "yes".to_owned()),
+                ("note.policy".to_owned(), "RemoteSigned".to_owned()),
             ],
             millis: 1234,
         }
@@ -452,6 +475,7 @@ mod tests {
         assert!(text.contains("### `inbox::bash::a_one`") && text.contains("line = two"));
         assert!(text.contains("| pinned | bash | exact |"), "{text}");
         assert!(text.contains("**SKIP: why \\| not** (1 rows): pinned::zsh::a_one"), "{text}");
+        assert!(text.contains("- `inbox::bash::a_one`: policy: `RemoteSigned`"), "{text}");
         // The same row again replaces its earlier result.
         record(dir.path(), &result("inbox", "bash", "a_one", Verdict::Pass), &header).expect("4");
         let text = fs::read_to_string(dir.path().join(DOCUMENT)).expect("document");

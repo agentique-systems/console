@@ -233,6 +233,59 @@ fn escaped(clean: &[u8]) -> String {
     text
 }
 
+/// The first `max` bytes of `part` in [`printable`] form. `part` is a piece of `whole` (the
+/// whole stream), which may end inside a secret: the secrets are found in `whole`, every
+/// prefix of one of them is redacted where `part` ends, and only then is the text cut.
+pub fn printable_head(part: &[u8], whole: &[u8], max: usize) -> String {
+    let secrets = secrets(whole);
+    let mut clean = Vec::with_capacity(part.len());
+    let mut at = 0;
+    while at < part.len() {
+        let rest = &part[at..];
+        // A whole secret, or the start of one that the end of `part` cuts off.
+        let hit = secrets.iter().find_map(|secret| {
+            if rest.starts_with(secret) {
+                Some(secret.len())
+            } else if rest.len() < secret.len() && rest.len() >= 4 && secret.starts_with(rest) {
+                Some(rest.len())
+            } else {
+                None
+            }
+        });
+        match hit {
+            Some(len) => {
+                clean.extend_from_slice(b"<secret>");
+                at += len;
+            }
+            None => {
+                clean.push(part[at]);
+                at += 1;
+            }
+        }
+    }
+    // Hex digits right after an OSC 7711 introducer are never shown, whole or not.
+    let mut shown = redact(&clean);
+    if let Some(prefix) = find(&shown, VERIFIED_PREFIX, 0).map(|at| at + VERIFIED_PREFIX.len()) {
+        let mut from = prefix;
+        while let Some(start) = (from <= shown.len()).then_some(from) {
+            let run = shown[start..].iter().take_while(|byte| byte.is_ascii_hexdigit()).count();
+            if run > 0 {
+                shown.splice(start..start + run, b"<secret>".iter().copied());
+            }
+            match find(&shown, VERIFIED_PREFIX, start + 1) {
+                Some(next) => from = next + VERIFIED_PREFIX.len(),
+                None => break,
+            }
+        }
+    }
+    let cut = shown.len().min(max);
+    let mut text = escaped(&shown[..cut]);
+    if cut < shown.len() {
+        text.push_str(&format!(" ({} more bytes)", shown.len() - cut));
+    }
+    text
+}
+
 /// The last `max` bytes of `bytes` in [`printable`] form, with a note of how much was left
 /// out. The whole stream is redacted before it is cut, so that a cut inside an OSC 7711
 /// cannot show part of a secret.
@@ -309,6 +362,14 @@ mod tests {
         for max in [8, 40, 70, 200] {
             let tail = printable_tail(stream.as_bytes(), max);
             assert!(!tail.contains(nonce) && !tail.contains(&nonce[..12]), "{max}: {tail}");
+            // A cut inside a secret must not show its first digits either.
+            for cut in 0..stream.len() {
+                let head = printable_head(&stream.as_bytes()[..cut], stream.as_bytes(), max);
+                assert!(
+                    !head.contains(&nonce[..8]) && !head.contains(&token[..8]),
+                    "{cut}/{max}: {head}"
+                );
+            }
         }
         assert_eq!(printable(b"a\xffb\r\n"), "a\\xffb\\r\\n");
     }
