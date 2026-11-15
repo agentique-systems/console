@@ -35,7 +35,6 @@ pub(crate) fn clamp_size(cols: u16, rows: u16) -> (u16, u16) {
 /// Length of the next piece of `bytes` for [`VtScreen::feed`]: it ends before the next `ESC`
 /// after its first byte and is at most [`FEED_PIECE`] bytes long. Every escape sequence
 /// therefore starts a piece, and a piece holds at most one.
-#[cfg(any(feature = "alacritty", feature = "ghostty"))]
 pub(crate) fn next_piece(bytes: &[u8]) -> usize {
     let limit = bytes.len().min(FEED_PIECE);
     if limit <= 1 {

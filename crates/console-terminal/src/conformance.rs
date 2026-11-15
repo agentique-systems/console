@@ -1,13 +1,15 @@
-//! Conformance suite that every [`VtScreen`] backend runs (spec §14.2; brief M0-03).
+//! Conformance suite of the emulator adapter (spec §15.1 "Emulator conformance", §19.2 Spike V).
 //!
-//! Each case is a generic function that returns `Err` with a reason when the backend deviates
-//! from the expected terminal behaviour. A backend lists the cases it is known to fail together
-//! with the reason; its tests assert that exactly those cases fail, so both a regression and an
-//! unexpected fix are noticed. The pass/fail table per backend is printed by the `summary` test
-//! and recorded in `docs/progress/spikes/M0-03-vt.md`.
+//! Every case drives an [`Emulator`] over one library through the adapter API only, so both
+//! libraries are measured on exactly the same suite. A case returns `Err` with a reason when
+//! the result deviates from the expected terminal behaviour. A library lists the cases it is
+//! known to fail together with the reason; its tests assert that exactly those fail, so a
+//! regression and an unexpected fix are both noticed. The `summary` test prints the pass/fail
+//! table per library (`--no-capture`), which `docs/progress/spikes/V.md` records.
 
 use proptest::prelude::*;
 
+use crate::emulator::{Emulator, MAX_LINE_BYTES, OutputEvent, OutputLine};
 use crate::screen::{
     Attrs, Color, CursorShape, FEED_PIECE, MAX_COLS, MAX_PENDING_ROWS, MAX_ROWS, MIN_COLS,
     MIN_ROWS, Modes, MouseEncoding, MouseTracking, Row, ScreenOptions, Style, VtScreen,
@@ -37,35 +39,63 @@ macro_rules! ensure_eq {
 // Helpers
 // ---------------------------------------------------------------------------------------------
 
-fn screen<S: VtScreen>(cols: u16, rows: u16) -> Result<S, String> {
-    S::new(cols, rows, ScreenOptions::default()).map_err(|error| error.to_string())
+fn screen<S: VtScreen>(cols: u16, rows: u16) -> Result<Emulator<S>, String> {
+    Emulator::new(cols, rows, ScreenOptions::default()).map_err(|error| error.to_string())
 }
 
-fn fed<S: VtScreen>(cols: u16, rows: u16, input: &str) -> Result<S, String> {
+fn fed<S: VtScreen>(cols: u16, rows: u16, input: &str) -> Result<Emulator<S>, String> {
     let mut s = screen::<S>(cols, rows)?;
     s.feed_all(input.as_bytes());
     Ok(s)
 }
 
-fn rows_of<S: VtScreen>(s: &S) -> Vec<Row> {
+fn rows_of<S: VtScreen>(s: &Emulator<S>) -> Vec<Row> {
     (0..s.size().1).map(|row| s.row(row)).collect()
 }
 
-fn texts<S: VtScreen>(s: &S) -> Vec<String> {
+fn texts<S: VtScreen>(s: &Emulator<S>) -> Vec<String> {
     rows_of(s).into_iter().map(|row| row.text).collect()
 }
 
-fn pos<S: VtScreen>(s: &S) -> (u16, u16) {
+fn pos<S: VtScreen>(s: &Emulator<S>) -> (u16, u16) {
     let cursor = s.cursor();
     (cursor.row, cursor.col)
 }
 
-fn replies<S: VtScreen>(s: &mut S) -> String {
+fn replies<S: VtScreen>(s: &mut Emulator<S>) -> String {
     String::from_utf8_lossy(&s.take_replies()).into_owned()
 }
 
 fn strings(items: &[&str]) -> Vec<String> {
     items.iter().map(|item| (*item).to_owned()).collect()
+}
+
+/// The output events as text: a line's text (with `+` appended when it continues), and
+/// `<cleared>` for a clear marker.
+fn shape_of(events: &[OutputEvent]) -> Vec<String> {
+    events
+        .iter()
+        .map(|event| match event {
+            OutputEvent::Line(line) if line.continues => format!("{}+", line.text),
+            OutputEvent::Line(line) => line.text.clone(),
+            OutputEvent::Cleared => "<cleared>".to_owned(),
+        })
+        .collect()
+}
+
+/// Takes the output and returns its shape (see [`shape_of`]).
+fn output<S: VtScreen>(s: &mut Emulator<S>) -> Vec<String> {
+    shape_of(&s.take_output())
+}
+
+fn lines_of(events: Vec<OutputEvent>) -> Vec<OutputLine> {
+    events
+        .into_iter()
+        .filter_map(|event| match event {
+            OutputEvent::Line(line) => Some(line),
+            OutputEvent::Cleared => None,
+        })
+        .collect()
 }
 
 /// `(text, soft-wrapped)` of rows, without trailing empty rows.
@@ -99,8 +129,27 @@ fn logical(rows: &[Row]) -> Vec<String> {
     lines
 }
 
+/// Every logical line of the run so far: `taken` (the output taken earlier, extended with the
+/// output waiting now), then the line still arriving, joined with the rows on the screen.
+fn document<S: VtScreen>(s: &mut Emulator<S>, taken: &mut Vec<String>) -> Vec<String> {
+    taken.extend(lines_of(s.take_output()).into_iter().map(|line| line.text));
+    let mut rows: Vec<Row> = s
+        .open_line()
+        .map(|line| Row { text: line.text.clone(), runs: Vec::new(), wrapped: true })
+        .into_iter()
+        .collect();
+    rows.extend(rows_of(s));
+    let mut all = taken.clone();
+    all.extend(logical(&rows));
+    all
+}
+
 fn styled(row: &Row) -> Vec<(String, Style)> {
     row.styled().map(|(text, style)| (text.to_owned(), style)).collect()
+}
+
+fn styled_line(line: &OutputLine) -> Vec<(String, Style)> {
+    line.styled().map(|(text, style)| (text.to_owned(), style)).collect()
 }
 
 fn fg(color: Color) -> Style {
@@ -111,33 +160,47 @@ fn attrs(attrs: Attrs) -> Style {
     Style { attrs, ..Style::default() }
 }
 
-/// Checks the structural rules of a row that every backend must keep.
+/// Checks the structural rules of a row that every library must keep.
 fn check_row(row: &Row, cols: u16) -> CaseResult {
-    let mut offset = 0;
-    for run in &row.runs {
-        ensure_eq!(run.start, offset, "run start in {row:?}");
-        ensure!(run.len > 0 && run.cells > 0, "empty run in {row:?}");
-        offset += run.len;
-        let text = row
-            .text
-            .get(run.start as usize..(run.start + run.len) as usize)
-            .ok_or_else(|| format!("run outside the text in {row:?}"))?;
-        let clusters = usize::from(run.cells) / if run.wide { 2 } else { 1 };
-        ensure!(
-            clusters == text.chars().count() || clusters == 1,
-            "run is neither single-char clusters nor one cluster in {row:?}"
-        );
-    }
-    ensure_eq!(offset as usize, row.text.len(), "runs cover the text of {row:?}");
+    check_runs(&row.text, &row.runs, &format!("{row:?}"))?;
     ensure!(row.cells() <= usize::from(cols), "row wider than the screen: {row:?}");
     Ok(())
 }
 
+/// Runs start where the previous one ended, cover the text, and are either single-char
+/// clusters or one cluster.
+fn check_runs(text: &str, runs: &[crate::StyleRun], what: &str) -> CaseResult {
+    let mut offset = 0;
+    for run in runs {
+        ensure_eq!(run.start, offset, "run start in {what}");
+        ensure!(run.len > 0 && run.cells > 0, "empty run in {what}");
+        offset += run.len;
+        let part = text
+            .get(run.start as usize..(run.start + run.len) as usize)
+            .ok_or_else(|| format!("run outside the text in {what}"))?;
+        let clusters = usize::from(run.cells) / if run.wide { 2 } else { 1 };
+        ensure!(
+            clusters == part.chars().count() || clusters == 1,
+            "run is neither single-char clusters nor one cluster in {what}"
+        );
+    }
+    ensure_eq!(offset as usize, text.len(), "runs cover the text of {what}");
+    Ok(())
+}
+
+fn numbered_rows<S: VtScreen>(cols: u16, rows: u16) -> Result<Emulator<S>, String> {
+    let mut s = screen::<S>(cols, rows)?;
+    for row in 0..rows {
+        s.feed_all(format!("\x1b[{};1HL{row}", row + 1).as_bytes());
+    }
+    Ok(s)
+}
+
 // ---------------------------------------------------------------------------------------------
-// Cases
+// Screen cases (spec §5.2, §15.2)
 // ---------------------------------------------------------------------------------------------
 
-/// Spec §5.5 item 1: a fresh screen per block, sized to the PTY, cursor at (0, 0).
+/// A new emulator: requested size, cursor at (0, 0), blank, default modes, no output.
 pub(crate) fn fresh_screen<S: VtScreen>() -> CaseResult {
     let mut s = screen::<S>(80, 24)?;
     ensure_eq!(s.size(), (80, 24), "size");
@@ -147,8 +210,7 @@ pub(crate) fn fresh_screen<S: VtScreen>() -> CaseResult {
     ensure!(rows_of(&s).iter().all(|row| *row == Row::default()), "all rows are blank");
     ensure_eq!(s.modes(), Modes::default(), "modes");
     ensure_eq!(replies(&mut s), "", "replies");
-    let scrolled = s.take_scrolled_rows();
-    ensure!(scrolled.rows.is_empty() && !scrolled.cleared, "nothing scrolled");
+    ensure!(s.take_output().is_empty(), "no output");
     ensure_eq!(s.row(24), Row::default(), "row below the screen");
 
     let tiny = screen::<S>(0, 0)?;
@@ -156,7 +218,7 @@ pub(crate) fn fresh_screen<S: VtScreen>() -> CaseResult {
     Ok(())
 }
 
-/// Spec §5.5 items 1–2: absolute and relative cursor addressing stays inside the screen.
+/// Absolute and relative cursor addressing stays inside the screen.
 pub(crate) fn cursor_addressing<S: VtScreen>() -> CaseResult {
     let mut s = screen::<S>(20, 10)?;
     let mut step = |input: &str, expected: (u16, u16)| -> CaseResult {
@@ -186,7 +248,7 @@ pub(crate) fn cursor_addressing<S: VtScreen>() -> CaseResult {
     Ok(())
 }
 
-/// Spec §5.5 item 1: cursor reports (CPR) and device status reports are collected as replies.
+/// Cursor position reports and device status reports are answered, in order, once.
 pub(crate) fn cursor_position_report<S: VtScreen>() -> CaseResult {
     let mut s = fed::<S>(20, 10, "\x1b[5;10H\x1b[6n")?;
     ensure_eq!(replies(&mut s), "\x1b[5;10R", "CPR");
@@ -195,7 +257,6 @@ pub(crate) fn cursor_position_report<S: VtScreen>() -> CaseResult {
     ensure_eq!(replies(&mut s), "\x1b[0n", "DSR 5");
     s.feed_all(b"\x1b[H\x1b[6n\x1b[2;2H\x1b[6n");
     ensure_eq!(replies(&mut s), "\x1b[1;1R\x1b[2;2R", "replies keep their order");
-    // A reply split over two feeds.
     s.feed_all(b"\x1b[6");
     ensure_eq!(replies(&mut s), "", "incomplete query");
     s.feed_all(b"n");
@@ -203,7 +264,7 @@ pub(crate) fn cursor_position_report<S: VtScreen>() -> CaseResult {
     Ok(())
 }
 
-/// Spec §14.2: capability queries DA1 and DA2 are answered.
+/// Spec §15.2: DA1 and DA2 are answered.
 pub(crate) fn device_attributes<S: VtScreen>() -> CaseResult {
     let mut s = fed::<S>(20, 5, "\x1b[c")?;
     let da1 = replies(&mut s);
@@ -214,15 +275,23 @@ pub(crate) fn device_attributes<S: VtScreen>() -> CaseResult {
     Ok(())
 }
 
-fn numbered_rows<S: VtScreen>(cols: u16, rows: u16) -> Result<S, String> {
-    let mut s = screen::<S>(cols, rows)?;
-    for row in 0..rows {
-        s.feed_all(format!("\x1b[{};1HL{row}", row + 1).as_bytes());
-    }
-    Ok(s)
+/// Spec §12.2, §15.2: the replies that carry no program-set text are answered: DA1, DA2,
+/// DECRQM, CPR, DSR, the kitty keyboard query, and XTVERSION.
+pub(crate) fn replies_that_are_answered<S: VtScreen>() -> CaseResult {
+    let mut s = fed::<S>(20, 5, "\x1b[?2004h\x1b[?2004$p\x1b[?2004l\x1b[?2004$p")?;
+    ensure_eq!(replies(&mut s), "\x1b[?2004;1$y\x1b[?2004;2$y", "DECRQM 2004");
+    s.feed_all(b"\x1b[?u");
+    ensure_eq!(replies(&mut s), "\x1b[?0u", "kitty keyboard query");
+    s.feed_all(b"\x1b[>q");
+    let version = replies(&mut s);
+    ensure!(
+        version.starts_with("\x1bP>|") && version.ends_with("\x1b\\") && version.len() > 6,
+        "XTVERSION reply {version:?}"
+    );
+    Ok(())
 }
 
-/// Spec §5.5 item 1: scroll regions act on the per-block screen.
+/// Scroll regions; a region below row 0 scrolls nothing into the output.
 pub(crate) fn scroll_regions<S: VtScreen>() -> CaseResult {
     let mut s = numbered_rows::<S>(10, 6)?;
     s.feed_all(b"\x1b[2;4r");
@@ -240,17 +309,12 @@ pub(crate) fn scroll_regions<S: VtScreen>() -> CaseResult {
     s.feed_all(b"\x1b[1T");
     ensure_eq!(texts(&s), strings(&["L0", "", "L3", "", "L4", "L5"]), "SD inside the region");
 
-    ensure!(s.take_scrolled_rows().rows.is_empty(), "a region below row 0 scrolls nothing off");
+    ensure!(s.take_output().is_empty(), "a region below row 0 scrolls nothing off");
 
-    // With the region reset, a line feed on the last row scrolls the whole screen.
     s.feed_all(b"\x1b[r\x1b[6;1H\n");
     ensure_eq!(texts(&s), strings(&["", "L3", "", "L4", "L5", ""]), "LF with the full region");
-    ensure_eq!(texts_of(&s.take_scrolled_rows().rows), strings(&["L0"]), "scrolled-off row");
+    ensure_eq!(output(&mut s), strings(&["L0"]), "the row that left the screen");
     Ok(())
-}
-
-fn texts_of(rows: &[Row]) -> Vec<String> {
-    rows.iter().map(|row| row.text.clone()).collect()
 }
 
 /// DECOM: cursor addressing relative to the scroll region.
@@ -273,7 +337,7 @@ pub(crate) fn origin_mode_cursor_report<S: VtScreen>() -> CaseResult {
     Ok(())
 }
 
-/// Spec §5.5 item 1: erase and edit operations (EL, ECH, DCH, ICH, ED 0/1, IL, DL).
+/// Erase and edit operations (EL, ECH, DCH, ICH, ED 0/1, IL, DL).
 pub(crate) fn erase_operations<S: VtScreen>() -> CaseResult {
     let mut s = fed::<S>(10, 4, "abcdefgh\x1b[1;4H\x1b[K")?;
     ensure_eq!(s.row(0).text, "abc", "EL 0");
@@ -302,7 +366,7 @@ pub(crate) fn erase_operations<S: VtScreen>() -> CaseResult {
     ensure_eq!(texts(&s), strings(&["L0", "", "L1", "L2"]), "IL");
     s.feed_all(b"\x1b[M");
     ensure_eq!(texts(&s), strings(&["L0", "L1", "L2", ""]), "DL");
-    ensure!(s.take_scrolled_rows().rows.is_empty(), "IL and DL scroll nothing off");
+    ensure!(s.take_output().is_empty(), "IL and DL produce no output");
     Ok(())
 }
 
@@ -321,7 +385,7 @@ pub(crate) fn insert_mode<S: VtScreen>() -> CaseResult {
     Ok(())
 }
 
-/// Spec §5.5 item 4: ED 2 during a command clears that block's screen.
+/// ED 2 clears the screen and leaves the cursor where it is.
 pub(crate) fn erase_display_clears_screen<S: VtScreen>() -> CaseResult {
     let mut s = numbered_rows::<S>(10, 4)?;
     s.feed_all(b"\x1b[2;3H\x1b[2J");
@@ -330,49 +394,7 @@ pub(crate) fn erase_display_clears_screen<S: VtScreen>() -> CaseResult {
     Ok(())
 }
 
-/// Spec §5.5 item 4: clearing the screen at the prompt must not delete what was on it. The
-/// rows that ED 2 erases become history, in order.
-pub(crate) fn erase_display_keeps_rows_as_history<S: VtScreen>() -> CaseResult {
-    let mut s = numbered_rows::<S>(10, 4)?;
-    s.feed_all(b"\x1b[2J");
-    ensure_eq!(
-        texts_of(&s.take_scrolled_rows().rows),
-        strings(&["L0", "L1", "L2", "L3"]),
-        "rows moved into history by ED 2"
-    );
-    ensure_eq!(texts(&s), strings(&["", "", "", ""]), "screen after ED 2");
-    Ok(())
-}
-
-/// Spec §5.5 item 4: ED 3 clears that block's history, and only it.
-pub(crate) fn erase_scrollback_clears_history<S: VtScreen>() -> CaseResult {
-    let mut s = screen::<S>(10, 3)?;
-    for line in 0..10 {
-        s.feed_all(format!("l{line}\r\n").as_bytes());
-    }
-    let first = s.take_scrolled_rows();
-    ensure!(!first.cleared, "no clear yet");
-    ensure_eq!(
-        texts_of(&first.rows),
-        strings(&["l0", "l1", "l2", "l3", "l4", "l5", "l6", "l7"]),
-        "rows before ED 3"
-    );
-
-    // Three more rows scroll off, then the program clears the scrollback.
-    s.feed_all(b"m0\r\nm1\r\nm2\r\n\x1b[3J");
-    let second = s.take_scrolled_rows();
-    ensure!(second.cleared, "ED 3 is reported");
-    ensure!(second.rows.is_empty(), "rows scrolled off before ED 3 are gone: {:?}", second.rows);
-    ensure_eq!(texts(&s), strings(&["m1", "m2", ""]), "ED 3 leaves the screen alone");
-
-    s.feed_all(b"n\r\n");
-    let third = s.take_scrolled_rows();
-    ensure!(!third.cleared, "the flag is reported once");
-    ensure_eq!(texts_of(&third.rows), strings(&["m1"]), "rows after ED 3");
-    Ok(())
-}
-
-/// Spec §5.5 item 6, §5.6: auto-wrap sets the soft-wrap flag; hard line ends do not.
+/// Auto-wrap sets the soft-wrap flag; hard line ends do not.
 pub(crate) fn autowrap_and_soft_wrap_flags<S: VtScreen>() -> CaseResult {
     let s = fed::<S>(10, 4, "abcdefghijklmnopqrstuvwxy")?;
     ensure_eq!(
@@ -393,7 +415,6 @@ pub(crate) fn autowrap_and_soft_wrap_flags<S: VtScreen>() -> CaseResult {
         "hard line end"
     );
 
-    // A full row is not wrapped until a character actually wraps.
     let mut s = fed::<S>(10, 4, "0123456789")?;
     ensure_eq!(pos(&s), (0, 9), "cursor stays on the last column");
     ensure!(s.cursor().pending_wrap, "wrap is pending");
@@ -405,7 +426,6 @@ pub(crate) fn autowrap_and_soft_wrap_flags<S: VtScreen>() -> CaseResult {
         "full row followed by a hard line end"
     );
 
-    // Trailing spaces of a soft-wrapped row belong to the logical line.
     let s = fed::<S>(10, 4, "abcdefgh  xy")?;
     ensure_eq!(
         shape(&rows_of(&s)),
@@ -414,7 +434,6 @@ pub(crate) fn autowrap_and_soft_wrap_flags<S: VtScreen>() -> CaseResult {
     );
     ensure_eq!(logical(&rows_of(&s)), strings(&["abcdefgh  xy"]), "logical line");
 
-    // DECAWM off: the last column is overwritten.
     let s = fed::<S>(10, 4, "\x1b[?7labcdefghijklmno")?;
     ensure_eq!(
         shape(&rows_of(&s)),
@@ -425,9 +444,8 @@ pub(crate) fn autowrap_and_soft_wrap_flags<S: VtScreen>() -> CaseResult {
     Ok(())
 }
 
-/// Spec §5.5 item 6: the active screen reflows on resize (narrow → wide → narrow). Rows may
-/// leave the top during a reflow; the logical lines of history plus screen never change, the
-/// cursor follows its line, and what is on the screen is re-joined when it fits.
+/// Reflow on resize (narrow, wide, narrow): the logical lines of output plus screen never
+/// change, the cursor follows its line, rows stay well-formed.
 pub(crate) fn reflow_on_resize<S: VtScreen>() -> CaseResult {
     let long = "0123456789abcdefghijklmnopqrst";
     let mut s = fed::<S>(20, 6, &format!("{long}\r\ntail"))?;
@@ -440,26 +458,22 @@ pub(crate) fn reflow_on_resize<S: VtScreen>() -> CaseResult {
         ],
         "20 columns"
     );
-
-    let mut history = s.take_scrolled_rows().rows;
+    let mut taken = Vec::new();
     for cols in [10u16, 40, 15, 7, 30] {
         s.resize(cols, 6);
         ensure_eq!(s.size(), (cols, 6), "size");
-        history.extend(s.take_scrolled_rows().rows);
-        let screen = rows_of(&s);
-        for row in &screen {
-            check_row(row, cols)?;
+        for row in rows_of(&s) {
+            check_row(&row, cols)?;
         }
-        let mut document = history.clone();
-        document.extend(screen.iter().cloned());
-        ensure_eq!(logical(&document), strings(&[long, "tail"]), "logical lines at {cols} columns");
-
+        ensure_eq!(
+            document(&mut s, &mut taken),
+            strings(&[long, "tail"]),
+            "logical lines at {cols} columns"
+        );
         let cursor = s.cursor();
         ensure_eq!(s.row(cursor.row).text, "tail", "the cursor follows its line at {cols} columns");
         ensure_eq!(cursor.col, 4, "cursor column at {cols} columns");
-
-        // A soft-wrapped row on the screen is full: nothing more of its line would fit.
-        for row in &screen {
+        for row in rows_of(&s) {
             ensure!(
                 !row.wrapped || row.cells() == usize::from(cols),
                 "a soft-wrapped row is not full at {cols} columns: {row:?}"
@@ -469,18 +483,17 @@ pub(crate) fn reflow_on_resize<S: VtScreen>() -> CaseResult {
     Ok(())
 }
 
-/// Reflow quality (spec §12.1): narrowing a screen that has blank rows to spare keeps every
-/// row on the screen, so that widening it again restores the original rows.
+/// Reflow quality: narrowing a screen that has blank rows to spare keeps every row on the
+/// screen (nothing becomes output), so that widening restores the original rows.
 pub(crate) fn reflow_keeps_rows_on_screen<S: VtScreen>() -> CaseResult {
     let long = "0123456789abcdefghijklmnopqrst";
     let mut s = fed::<S>(20, 6, &format!("{long}\r\ntail"))?;
     s.resize(10, 6);
-    let scrolled = s.take_scrolled_rows().rows;
+    let out = s.take_output();
     ensure!(
-        scrolled.is_empty(),
-        "narrowing scrolled {} row(s) off although 2 rows were blank: {:?}",
-        scrolled.len(),
-        texts_of(&scrolled)
+        out.is_empty() && s.open_line().is_none(),
+        "narrowing output {:?} although 2 rows were blank",
+        shape_of(&out)
     );
     ensure_eq!(
         shape(&rows_of(&s)),
@@ -501,9 +514,9 @@ pub(crate) fn reflow_keeps_rows_on_screen<S: VtScreen>() -> CaseResult {
     Ok(())
 }
 
-/// Spec §5.5 items 1 and 6: rows pushed off the top by a reflow keep their soft-wrap flags, so
-/// logical lines survive any sequence of resizes even though harvested rows are immutable.
-pub(crate) fn reflow_keeps_logical_lines_across_harvest<S: VtScreen>() -> CaseResult {
+/// Rows pushed off the top by a reflow keep their soft-wrap flags, so logical lines survive
+/// any sequence of resizes although output is immutable.
+pub(crate) fn reflow_keeps_logical_lines_across_output<S: VtScreen>() -> CaseResult {
     let lines: Vec<String> = (0..5u8)
         .map(|index| {
             let letter = char::from(b'a' + index);
@@ -511,14 +524,11 @@ pub(crate) fn reflow_keeps_logical_lines_across_harvest<S: VtScreen>() -> CaseRe
         })
         .collect();
     let mut s = fed::<S>(20, 3, &lines.join("\r\n"))?;
-    let mut history = s.take_scrolled_rows().rows;
+    let mut taken = Vec::new();
     for (cols, rows) in [(10, 3), (40, 3), (7, 3), (33, 5), (20, 2)] {
         s.resize(cols, rows);
         ensure_eq!(s.size(), (cols, rows), "size");
-        history.extend(s.take_scrolled_rows().rows);
-        let mut document = history.clone();
-        document.extend(rows_of(&s));
-        ensure_eq!(logical(&document), lines, "logical lines at {cols}x{rows}");
+        ensure_eq!(document(&mut s, &mut taken), lines, "logical lines at {cols}x{rows}");
         for row in rows_of(&s) {
             check_row(&row, cols)?;
         }
@@ -526,7 +536,7 @@ pub(crate) fn reflow_keeps_logical_lines_across_harvest<S: VtScreen>() -> CaseRe
     Ok(())
 }
 
-/// Spec §14.2: East Asian wide characters take two cells and wrap as a unit.
+/// East Asian wide characters take two cells and wrap as a unit.
 pub(crate) fn wide_characters<S: VtScreen>() -> CaseResult {
     let s = fed::<S>(10, 3, "a中b")?;
     let row = s.row(0);
@@ -542,7 +552,6 @@ pub(crate) fn wide_characters<S: VtScreen>() -> CaseResult {
         .collect();
     ensure_eq!(wide, vec!["中"], "wide runs");
 
-    // A wide character that does not fit on the last column moves to the next row.
     let s = fed::<S>(10, 3, "xxxxxxxxx中")?;
     ensure_eq!(
         shape(&rows_of(&s)),
@@ -554,26 +563,21 @@ pub(crate) fn wide_characters<S: VtScreen>() -> CaseResult {
     Ok(())
 }
 
-/// Erasing or overwriting one half of a wide character blanks the other half (xterm), and
-/// rows never claim more cells than the screen has.
+/// Erasing or overwriting one half of a wide character blanks the other half (xterm).
 pub(crate) fn wide_character_halves<S: VtScreen>() -> CaseResult {
-    // ECH on the second half.
     let s = fed::<S>(4, 1, "中\x08\x1b[Xab")?;
     check_row(&s.row(0), 4)?;
     ensure_eq!(s.row(0).text, " ab", "second half erased, then overwritten");
-    // Overwriting the first half.
     let s = fed::<S>(4, 1, "中\rx")?;
     check_row(&s.row(0), 4)?;
     ensure_eq!(s.row(0).text, "x", "first half overwritten");
-    // Overwriting the second half.
     let s = fed::<S>(4, 1, "中\x08y")?;
     check_row(&s.row(0), 4)?;
     ensure_eq!(s.row(0).text, " y", "second half overwritten");
     Ok(())
 }
 
-/// Spec §5.3: a multi-byte character split between two feeds is neither lost nor does it
-/// cost its neighbours.
+/// A multi-byte character split between two feeds is neither lost nor costs its neighbours.
 pub(crate) fn utf8_split_across_feeds<S: VtScreen>() -> CaseResult {
     for text in
         ["éaé", "aé中👨x", "中a中a中", "👨a👨a", "x\u{301}é\u{301}é", "éa\u{ff}é", "é\u{80} é"]
@@ -604,7 +608,7 @@ pub(crate) fn utf8_split_across_feeds<S: VtScreen>() -> CaseResult {
     Ok(())
 }
 
-/// Spec §14.2: combining marks attach to the previous cell.
+/// Combining marks attach to the previous cell.
 pub(crate) fn combining_marks<S: VtScreen>() -> CaseResult {
     let s = fed::<S>(10, 3, "e\u{301}x")?;
     let row = s.row(0);
@@ -615,15 +619,16 @@ pub(crate) fn combining_marks<S: VtScreen>() -> CaseResult {
     Ok(())
 }
 
-/// Spec §14.2, §8.1 (grapheme clusters): an emoji ZWJ sequence is one two-cell cluster.
+/// Spec §5.7 (grapheme clustering), §15.2: an emoji ZWJ sequence is one two-cell cluster.
 pub(crate) fn emoji_zwj_width<S: VtScreen>() -> CaseResult {
     let s = fed::<S>(20, 3, "👨\u{200d}👩\u{200d}👧x")?;
     ensure_eq!(pos(&s), (0, 3), "cursor after a ZWJ family emoji and one letter");
     ensure_eq!(s.row(0).cells(), 3, "cells");
+    ensure_eq!(s.row(0).text, "👨\u{200d}👩\u{200d}👧x", "text");
     Ok(())
 }
 
-/// Spec §14.2: 16-colour SGR.
+/// 16-colour SGR.
 pub(crate) fn sgr_16_colors<S: VtScreen>() -> CaseResult {
     let s = fed::<S>(20, 2, "\x1b[31mr\x1b[42mg\x1b[91;102mb\x1b[39;49mn\x1b[0m")?;
     let row = s.row(0);
@@ -647,7 +652,7 @@ pub(crate) fn sgr_16_colors<S: VtScreen>() -> CaseResult {
     Ok(())
 }
 
-/// Spec §14.2: 256-colour and 24-bit SGR.
+/// 256-colour and 24-bit SGR.
 pub(crate) fn sgr_256_and_truecolor<S: VtScreen>() -> CaseResult {
     let s = fed::<S>(
         20,
@@ -670,7 +675,7 @@ pub(crate) fn sgr_256_and_truecolor<S: VtScreen>() -> CaseResult {
     Ok(())
 }
 
-/// Spec §14.2: SGR attributes.
+/// SGR attributes.
 pub(crate) fn sgr_attributes<S: VtScreen>() -> CaseResult {
     let s = fed::<S>(
         20,
@@ -712,8 +717,8 @@ pub(crate) fn sgr_colon_subparameters<S: VtScreen>() -> CaseResult {
     Ok(())
 }
 
-/// Spec §5.7: DECSET 1049 switches to a blank alternate screen and restores the main screen
-/// and cursor afterwards. The alternate screen never produces scrolled rows.
+/// Spec §5.4: DECSET 1049 switches to a blank alternate screen and back; the alternate screen
+/// produces no output however much it scrolls.
 pub(crate) fn alt_screen_1049<S: VtScreen>() -> CaseResult {
     let mut s = fed::<S>(10, 4, "main1\r\nmain2")?;
     s.feed_all(b"\x1b[?1049h");
@@ -724,20 +729,20 @@ pub(crate) fn alt_screen_1049<S: VtScreen>() -> CaseResult {
     for _ in 0..20 {
         s.feed_all(b"x\r\n");
     }
-    ensure!(s.take_scrolled_rows().rows.is_empty(), "the alternate screen has no history");
+    s.feed_all(b"\x1b[2J\x1b[3J");
+    ensure!(s.take_output().is_empty(), "the alternate screen has no output, and no clears");
     s.feed_all(b"\x1b[?1049l");
     ensure!(!s.modes().alt_screen, "alt screen flag after leaving");
     ensure_eq!(texts(&s), strings(&["main1", "main2", "", ""]), "main screen is preserved");
     ensure_eq!(pos(&s), (1, 5), "cursor is restored");
-    ensure!(s.take_scrolled_rows().rows.is_empty(), "nothing scrolled on the main screen");
+    ensure!(s.take_output().is_empty(), "nothing left the main screen");
 
-    // Entering again shows a blank screen, not the old alternate content.
     s.feed_all(b"\x1b[?1049h");
     ensure_eq!(texts(&s), strings(&["", "", "", ""]), "the alternate screen is cleared on entry");
     Ok(())
 }
 
-/// Spec §5.7: the older alternate-screen modes 47 and 1047.
+/// Spec §5.4: the older alternate-screen modes 47 and 1047.
 pub(crate) fn alt_screen_47_and_1047<S: VtScreen>() -> CaseResult {
     for mode in [47, 1047] {
         let mut s = fed::<S>(10, 3, "main")?;
@@ -753,8 +758,7 @@ pub(crate) fn alt_screen_47_and_1047<S: VtScreen>() -> CaseResult {
     Ok(())
 }
 
-/// Spec §5.5 item 7: DEC 2026 state is tracked, can be ended by the daemon's timeout, and no
-/// byte fed during an update is lost.
+/// DEC 2026 state: tracked, can be ended by the caller's timeout, no byte lost.
 pub(crate) fn synchronized_update<S: VtScreen>() -> CaseResult {
     let mut s = screen::<S>(20, 3)?;
     s.feed_all(b"\x1b[?2026h");
@@ -776,7 +780,6 @@ pub(crate) fn synchronized_update<S: VtScreen>() -> CaseResult {
     s.feed_all(b"\x1b[?2026l");
     ensure!(!s.modes().synchronized_update, "a late ESU is harmless");
 
-    // ESU split over two feeds.
     s.feed_all(b"\x1b[?2026h\x1b[?2026");
     ensure!(s.modes().synchronized_update, "BSU before a split ESU");
     s.feed_all(b"l");
@@ -784,7 +787,63 @@ pub(crate) fn synchronized_update<S: VtScreen>() -> CaseResult {
     Ok(())
 }
 
-/// Spec §14.2 (DECRQM): programs detect DEC 2026 support by querying the mode.
+/// Spec §5.3: screen updates are held while a synchronized update is open and released by its
+/// end or by the caller's timeout.
+pub(crate) fn synchronized_update_holds_screen<S: VtScreen>() -> CaseResult {
+    let mut s = fed::<S>(20, 3, "one")?;
+    ensure!(s.take_screen_update().is_some_and(|u| u.full), "the first update is full");
+    s.feed_all(b"\x1b[?2026h\x1b[Htwo");
+    ensure!(s.take_screen_update().is_none(), "held during the update");
+    s.feed_all(b"\x1b[2;1Hthree");
+    ensure!(s.take_screen_update().is_none(), "still held");
+    s.feed_all(b"\x1b[?2026l");
+    let update = s.take_screen_update().ok_or("no update after ESU")?;
+    ensure_eq!(
+        update.rows.iter().map(|(index, row)| (*index, row.text.clone())).collect::<Vec<_>>(),
+        vec![(0, "two".to_owned()), (1, "three".to_owned())],
+        "the update after ESU has every change"
+    );
+    s.feed_all(b"\x1b[?2026h\x1b[3;1Hfour");
+    ensure!(s.take_screen_update().is_none(), "held again");
+    s.end_synchronized_update();
+    let update = s.take_screen_update().ok_or("no update after the timeout")?;
+    ensure_eq!(update.rows.len(), 1, "one changed row after the timeout");
+    Ok(())
+}
+
+/// Spec §7.4 kind 3: an update carries only the rows that changed; a cursor move alone is an
+/// update without rows; a resize or a screen switch is a full update.
+pub(crate) fn screen_updates_carry_changed_rows<S: VtScreen>() -> CaseResult {
+    let mut s = fed::<S>(10, 4, "a\r\nb\r\nc")?;
+    let first = s.take_screen_update().ok_or("no first update")?;
+    ensure!(first.full && first.rows.len() == 4, "first update: {first:?}");
+    ensure!(s.take_screen_update().is_none(), "nothing changed");
+    s.feed_all(b"\x1b[2;1HB");
+    let update = s.take_screen_update().ok_or("no update after a change")?;
+    ensure!(!update.full, "a partial update");
+    ensure_eq!(
+        update.rows.iter().map(|(index, row)| (*index, row.text.clone())).collect::<Vec<_>>(),
+        vec![(1, "B".to_owned())],
+        "changed rows"
+    );
+    ensure_eq!((update.cursor.row, update.cursor.col), (1, 1), "cursor");
+    s.feed_all(b"\x1b[4;5H");
+    let update = s.take_screen_update().ok_or("no update after a cursor move")?;
+    ensure!(
+        update.rows.is_empty() && (update.cursor.row, update.cursor.col) == (3, 4),
+        "{update:?}"
+    );
+    s.feed_all(b"\x1b[?2004h");
+    let update = s.take_screen_update().ok_or("no update after a mode change")?;
+    ensure!(update.rows.is_empty() && update.modes.bracketed_paste, "{update:?}");
+    s.resize(12, 4);
+    ensure!(s.take_screen_update().is_some_and(|u| u.full && u.size == (12, 4)), "resize");
+    s.feed_all(b"\x1b[?1049h");
+    ensure!(s.take_screen_update().is_some_and(|u| u.full && u.modes.alt_screen), "alt screen");
+    Ok(())
+}
+
+/// DECRQM for mode 2026: programs detect synchronized output by querying it.
 pub(crate) fn synchronized_update_query<S: VtScreen>() -> CaseResult {
     let mut s = fed::<S>(20, 3, "\x1b[?2026$p")?;
     ensure_eq!(replies(&mut s), "\x1b[?2026;2$y", "DECRQM while reset");
@@ -793,7 +852,7 @@ pub(crate) fn synchronized_update_query<S: VtScreen>() -> CaseResult {
     Ok(())
 }
 
-/// Spec §5.7: bracketed paste, focus events, application cursor and keypad modes.
+/// Spec §5.5: bracketed paste, focus events, application cursor and keypad modes.
 pub(crate) fn input_mode_flags<S: VtScreen>() -> CaseResult {
     let mut s = screen::<S>(20, 3)?;
     let mut step = |input: &str, check: fn(&Modes) -> bool, what: &str| -> CaseResult {
@@ -814,7 +873,8 @@ pub(crate) fn input_mode_flags<S: VtScreen>() -> CaseResult {
     Ok(())
 }
 
-/// Spec §5.7: mouse tracking modes 1000/1002/1003 and encodings 1005/1006.
+/// Spec §5.5: mouse tracking modes 1000/1002/1003 and encodings 1005/1006 (xterm semantics:
+/// resetting the active tracking mode turns tracking off).
 pub(crate) fn mouse_modes<S: VtScreen>() -> CaseResult {
     let mut s = screen::<S>(20, 3)?;
     let mut step = |input: &str, tracking: MouseTracking, encoding: MouseEncoding| -> CaseResult {
@@ -838,7 +898,7 @@ pub(crate) fn mouse_modes<S: VtScreen>() -> CaseResult {
     Ok(())
 }
 
-/// Spec §5.7: X10 mouse mode (DECSET 9).
+/// Spec §5.5: X10 mouse mode (DECSET 9).
 pub(crate) fn mouse_x10_mode<S: VtScreen>() -> CaseResult {
     let mut s = fed::<S>(20, 3, "\x1b[?9h")?;
     ensure_eq!(s.modes().mouse_tracking, MouseTracking::X10, "DECSET 9");
@@ -866,7 +926,7 @@ pub(crate) fn cursor_style<S: VtScreen>() -> CaseResult {
     Ok(())
 }
 
-/// Spec §5.7: kitty keyboard protocol flags: push, pop, set, and query.
+/// Spec §5.5: kitty keyboard protocol flags: push, pop, set, and query.
 pub(crate) fn kitty_keyboard_flags<S: VtScreen>() -> CaseResult {
     let mut s = fed::<S>(20, 3, "\x1b[?u")?;
     ensure_eq!(s.modes().kitty_keyboard, 0, "initial flags");
@@ -900,7 +960,7 @@ pub(crate) fn kitty_keyboard_per_screen_stack<S: VtScreen>() -> CaseResult {
     Ok(())
 }
 
-/// Spec §5.6: a program cannot crash or bloat the screen by pushing keyboard modes forever.
+/// A program cannot crash or bloat the emulator by pushing keyboard modes forever.
 pub(crate) fn kitty_keyboard_stack_overflow<S: VtScreen>() -> CaseResult {
     let mut s = screen::<S>(20, 3)?;
     for _ in 0..10_000 {
@@ -955,85 +1015,247 @@ pub(crate) fn full_reset<S: VtScreen>() -> CaseResult {
     Ok(())
 }
 
-/// Spec §5.5 item 1: rows that scroll off the top are harvested in order, exactly once, with
-/// their soft-wrap flags and styles.
-pub(crate) fn scrolled_rows_in_order<S: VtScreen>() -> CaseResult {
+/// Resizing: the size changes, the cursor stays inside, rows pushed off the top become output,
+/// and a taller screen does not pull output back.
+pub(crate) fn resize_basics<S: VtScreen>() -> CaseResult {
+    let mut s = screen::<S>(20, 5)?;
+    s.resize(30, 8);
+    ensure_eq!(s.size(), (30, 8), "size after resize");
+    s.resize(0, 0);
+    ensure_eq!(s.size(), (MIN_COLS, MIN_ROWS), "size is raised to the minimum");
+    ensure_eq!(pos(&s), (0, 0), "cursor on the smallest screen");
+
+    let mut s = fed::<S>(10, 5, "l0\r\nl1\r\nl2\r\nl3\r\nl4")?;
+    s.resize(10, 3);
+    ensure_eq!(output(&mut s), strings(&["l0", "l1"]), "output of a shorter screen");
+    ensure_eq!(texts(&s), strings(&["l2", "l3", "l4"]), "rows on the shorter screen");
+    ensure_eq!(pos(&s), (2, 2), "cursor on the shorter screen");
+
+    s.resize(10, 5);
+    ensure_eq!(
+        shape(&rows_of(&s)),
+        vec![("l2".to_owned(), false), ("l3".to_owned(), false), ("l4".to_owned(), false)],
+        "rows on the taller screen"
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Run output cases (spec §5.3, §7.4 kind 2)
+// ---------------------------------------------------------------------------------------------
+
+/// Spec §5.3: rows leaving the top become output lines in order, exactly once, with soft
+/// wraps joined and styles kept, whatever the feed sizes.
+pub(crate) fn output_lines_in_order<S: VtScreen>() -> CaseResult {
     let input: String = (0..100).map(|line| format!("L{line:03}\r\n")).collect();
     let expected: Vec<String> = (0..96).map(|line| format!("L{line:03}")).collect();
 
     let mut s = fed::<S>(12, 5, &input)?;
-    let scrolled = s.take_scrolled_rows();
-    ensure_eq!(texts_of(&scrolled.rows), expected, "harvested rows");
-    ensure!(scrolled.rows.iter().all(|row| !row.wrapped), "hard line ends");
-    ensure!(s.take_scrolled_rows().rows.is_empty(), "rows are handed out once");
+    ensure_eq!(output(&mut s), expected, "output lines");
+    ensure!(s.take_output().is_empty(), "lines are handed out once");
     ensure_eq!(texts(&s), strings(&["L096", "L097", "L098", "L099", ""]), "rows on the screen");
 
-    // The same stream in small feeds, harvesting after each.
     let mut s = screen::<S>(12, 5)?;
-    let mut harvested = Vec::new();
+    let mut taken = Vec::new();
     for chunk in input.as_bytes().chunks(7) {
         s.feed_all(chunk);
-        harvested.extend(s.take_scrolled_rows().rows);
+        taken.extend(output(&mut s));
     }
-    ensure_eq!(texts_of(&harvested), expected, "harvested rows with small feeds");
+    ensure_eq!(taken, expected, "output lines with small feeds");
 
-    // Soft-wrap flags and styles survive the harvest.
     let mut s = fed::<S>(10, 3, "abcdefghijklmnopqrstuvwxy\r\n\x1b[31mred\x1b[0m\r\n\r\n\r\n\r\n")?;
-    let rows = s.take_scrolled_rows().rows;
-    ensure!(rows.len() >= 4, "four rows scrolled off, got {}", rows.len());
-    ensure_eq!(
-        shape(&rows[..4]),
-        vec![
-            ("abcdefghij".to_owned(), true),
-            ("klmnopqrst".to_owned(), true),
-            ("uvwxy".to_owned(), false),
-            ("red".to_owned(), false),
-        ],
-        "harvested rows keep their soft-wrap flags"
-    );
-    ensure_eq!(
-        styled(&rows[3]),
-        vec![("red".to_owned(), fg(Color::Indexed(1)))],
-        "harvested rows keep their styles"
-    );
-    for row in &rows {
-        check_row(row, 10)?;
+    let lines = lines_of(s.take_output());
+    ensure!(lines.len() >= 2, "two lines left the screen, got {}", lines.len());
+    ensure_eq!(lines[0].text, "abcdefghijklmnopqrstuvwxy", "a soft-wrapped line is one line");
+    ensure!(!lines[0].continues, "the joined line is complete");
+    ensure_eq!(lines[0].cells(), 25, "cells of the joined line");
+    ensure_eq!(styled_line(&lines[1]), vec![("red".to_owned(), fg(Color::Indexed(1)))], "styles");
+    for line in &lines {
+        check_runs(&line.text, &line.runs, &format!("{line:?}"))?;
     }
     Ok(())
 }
 
-/// Spec §5.3 and §6.4: no row is lost or reordered under sustained output, whether the caller
-/// harvests often or not at all during a feed.
-pub(crate) fn no_row_lost_in_100k_lines<S: VtScreen>() -> CaseResult {
+/// Spec §5.3: a line whose rows only partly left the screen is not output until its last row
+/// has; style runs cross the soft wraps unchanged; wide characters and grapheme clusters keep
+/// their cells.
+pub(crate) fn wrapped_line_leaves_as_one_line<S: VtScreen>() -> CaseResult {
+    let mut s = fed::<S>(10, 2, "\x1b[1mbold-and-\x1b[0mplain-and-\x1b[32m中文e\u{301}x\x1b[0m")?;
+    // Three rows on a two-row screen: the first row left, the line is not complete yet.
+    ensure!(s.take_output().is_empty(), "nothing is output while the line continues on screen");
+    ensure!(s.open_line().is_some(), "the first row is held");
+    s.feed_all(b"\r\n\r\n");
+    let lines = lines_of(s.take_output());
+    ensure_eq!(lines.len(), 1, "one logical line");
+    let line = &lines[0];
+    ensure_eq!(line.text, "bold-and-plain-and-中文e\u{301}x", "joined text");
+    // 25 cells: the padding cell before the wide character that did not fit at the end of the
+    // second row is not part of the text.
+    ensure_eq!(line.cells(), 25, "cells");
+    let green = fg(Color::Indexed(2));
+    ensure_eq!(
+        styled_line(line).into_iter().fold(
+            Vec::<(String, Style)>::new(),
+            |mut merged, (text, style)| {
+                match merged.last_mut() {
+                    Some((last, last_style)) if *last_style == style => last.push_str(&text),
+                    _ => merged.push((text, style)),
+                }
+                merged
+            }
+        ),
+        vec![
+            ("bold-and-".to_owned(), attrs(Attrs::BOLD)),
+            ("plain-and-".to_owned(), Style::default()),
+            ("中文e\u{301}x".to_owned(), green),
+        ],
+        "styles across the wraps"
+    );
+    check_runs(&line.text, &line.runs, "the joined line")?;
+    Ok(())
+}
+
+/// Spec §5.3: erase-display during a run affects only the screen. Lines already output remain,
+/// a clear marker records the position, and the erased rows are not output.
+pub(crate) fn erase_display_during_run<S: VtScreen>() -> CaseResult {
+    let mut s = screen::<S>(10, 3)?;
+    for line in 0..6 {
+        s.feed_all(format!("l{line}\r\n").as_bytes());
+    }
+    ensure_eq!(output(&mut s), strings(&["l0", "l1", "l2", "l3"]), "output before ED 2");
+    ensure_eq!(texts(&s), strings(&["l4", "l5", ""]), "screen before ED 2");
+    s.feed_all(b"\x1b[2J");
+    ensure_eq!(output(&mut s), strings(&["<cleared>"]), "ED 2 records a clear and outputs nothing");
+    ensure_eq!(texts(&s), strings(&["", "", ""]), "screen after ED 2");
+    ensure_eq!(pos(&s), (2, 0), "cursor after ED 2");
+    s.feed_all(b"\x1b[Hm0\r\nm1\r\nm2\r\nm3\r\n");
+    ensure_eq!(output(&mut s), strings(&["m0", "m1"]), "output after ED 2");
+    let finished = shape_of(&s.finish_run());
+    ensure_eq!(finished, strings(&["m2", "m3"]), "rows on the screen at the end of the run");
+    Ok(())
+}
+
+/// Spec §5.3: clear-scrollback during a run does not take back lines already output; it records
+/// a clear marker and leaves the screen alone. A line that was leaving the screen when the
+/// clear came is output in parts around the marker.
+pub(crate) fn clear_scrollback_during_run<S: VtScreen>() -> CaseResult {
+    let mut s = screen::<S>(10, 3)?;
+    for line in 0..10 {
+        s.feed_all(format!("l{line}\r\n").as_bytes());
+    }
+    ensure_eq!(
+        output(&mut s),
+        strings(&["l0", "l1", "l2", "l3", "l4", "l5", "l6", "l7"]),
+        "output before ED 3"
+    );
+    s.feed_all(b"m0\r\nm1\r\nm2\r\n\x1b[3J");
+    ensure_eq!(output(&mut s), strings(&["l8", "l9", "m0", "<cleared>"]), "ED 3 is a marker");
+    ensure_eq!(texts(&s), strings(&["m1", "m2", ""]), "ED 3 leaves the screen alone");
+    s.feed_all(b"n\r\n");
+    ensure_eq!(output(&mut s), strings(&["m1"]), "output after ED 3");
+
+    let mut s = fed::<S>(4, 2, "abcdefgh")?;
+    s.feed_all(b"\r\n\x1b[3J\r\n");
+    ensure_eq!(
+        output(&mut s),
+        strings(&["abcd+", "<cleared>", "efgh"]),
+        "a line that was leaving the screen is split at the marker"
+    );
+    Ok(())
+}
+
+/// Spec §5.3: at the end of a run the rows still on the screen are output, trailing blank rows
+/// trimmed, soft wraps joined; nothing is output twice.
+pub(crate) fn finish_run_outputs_the_screen<S: VtScreen>() -> CaseResult {
+    let mut s = fed::<S>(10, 6, "a\r\nb\r\n\r\n0123456789abc\r\n")?;
+    ensure!(s.take_output().is_empty(), "nothing left the screen");
+    ensure_eq!(
+        shape_of(&s.finish_run()),
+        strings(&["a", "b", "", "0123456789abc"]),
+        "screen rows as lines"
+    );
+    ensure!(s.finish_run().is_empty(), "finishing twice outputs nothing more");
+
+    let mut s = fed::<S>(10, 2, "x\r\n0123456789ab")?;
+    ensure_eq!(output(&mut s), strings(&["x"]), "the first line left");
+    ensure_eq!(shape_of(&s.finish_run()), strings(&["0123456789ab"]), "the line still arriving");
+    Ok(())
+}
+
+/// Spec §5.3: after a run the screen is cleared and the cursor homed, so the next run starts on
+/// a cleared screen; modes, the pen, and the keyboard stack persist; an unfinished sequence of
+/// the previous program is cancelled.
+pub(crate) fn finish_run_clears_and_keeps_modes<S: VtScreen>() -> CaseResult {
+    let mut s = fed::<S>(10, 3, "old\r\nrows\x1b[?2004h\x1b[>1u\x1b[1m\x1b[3")?;
+    ensure_eq!(shape_of(&s.finish_run()), strings(&["old", "rows"]), "output of the run");
+    ensure_eq!(texts(&s), strings(&["", "", ""]), "cleared screen");
+    ensure_eq!(pos(&s), (0, 0), "cursor home");
+    ensure!(s.take_output().is_empty(), "the old rows are not output again");
+    ensure!(s.modes().bracketed_paste, "bracketed paste persists");
+    ensure_eq!(s.modes().kitty_keyboard, 1, "keyboard flags persist");
+    s.feed_all(b"1mx");
+    ensure_eq!(styled(&s.row(0)), vec![("1mx".to_owned(), attrs(Attrs::BOLD))], "pen persists");
+    ensure_eq!(replies(&mut s), "", "no replies");
+    for _ in 0..5 {
+        s.feed_all(b"\r\n");
+    }
+    ensure_eq!(output(&mut s), strings(&["1mx", "", ""]), "only the new rows leave the screen");
+    Ok(())
+}
+
+/// Spec §10.3: a logical line longer than `MAX_LINE_BYTES` is output in parts; the parts
+/// concatenate to the line.
+pub(crate) fn long_lines_are_output_in_parts<S: VtScreen>() -> CaseResult {
+    let text: String =
+        (0..(MAX_LINE_BYTES * 2 + 1234)).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+    let mut s = screen::<S>(80, 24)?;
+    s.feed_all(text.as_bytes());
+    let mut events = s.take_output();
+    events.extend(s.finish_run());
+    let lines = lines_of(events);
+    ensure!(lines.len() >= 3, "{} parts", lines.len());
+    ensure!(lines[..lines.len() - 1].iter().all(|line| line.continues), "parts continue");
+    ensure!(!lines[lines.len() - 1].continues, "the last part ends the line");
+    ensure!(lines.iter().all(|line| line.text.len() < MAX_LINE_BYTES + 80), "parts are bounded");
+    let joined: String = lines.iter().map(|line| line.text.as_str()).collect();
+    ensure!(joined == text, "the parts concatenate to the line");
+    Ok(())
+}
+
+/// Spec §5.3, §6.5: no line is lost or reordered under sustained output, whether the caller
+/// takes output often or once.
+pub(crate) fn no_line_lost_in_100k_lines<S: VtScreen>() -> CaseResult {
     const LINES: usize = 100_000;
     let input: String = (0..LINES).map(|line| format!("line {line:06}\r\n")).collect();
-
-    let check = |rows: &[Row], what: &str| -> CaseResult {
-        ensure_eq!(rows.len(), LINES - 23, "{what}: number of harvested rows");
-        for (index, row) in rows.iter().enumerate() {
-            if row.text != format!("line {index:06}") {
-                return Err(format!("{what}: row {index} is {:?}", row.text));
+    let check = |lines: &[String], what: &str| -> CaseResult {
+        ensure_eq!(lines.len(), LINES - 23, "{what}: number of output lines");
+        for (index, line) in lines.iter().enumerate() {
+            if *line != format!("line {index:06}") {
+                return Err(format!("{what}: line {index} is {line:?}"));
             }
         }
         Ok(())
     };
-
     let mut s = screen::<S>(80, 24)?;
-    let mut harvested = Vec::new();
+    let mut taken = Vec::new();
     for chunk in input.as_bytes().chunks(16 * 1024) {
         s.feed_all(chunk);
-        harvested.extend(s.take_scrolled_rows().rows);
+        taken.extend(output(&mut s));
     }
-    check(&harvested, "harvest after every 16 KiB")?;
+    check(&taken, "take after every 16 KiB")?;
     ensure_eq!(s.row(22).text, format!("line {:06}", LINES - 1), "last line on the screen");
 
     let mut s = screen::<S>(80, 24)?;
     s.feed_all(input.as_bytes());
-    check(&s.take_scrolled_rows().rows, "one feed, one harvest")?;
+    check(&output(&mut s), "one feed, one take")?;
     Ok(())
 }
 
-/// Spec §13.2: no echo-back of strings the program can set. Title reports stay unanswered.
+// ---------------------------------------------------------------------------------------------
+// Security cases (spec §12.2)
+// ---------------------------------------------------------------------------------------------
+
+/// Title reports stay unanswered.
 pub(crate) fn no_reply_to_title_report<S: VtScreen>() -> CaseResult {
     let mut s = fed::<S>(40, 3, "\x1b]2;$(touch /tmp/pwned)\x07\x1b]1;icon;rm -rf\x1b\\")?;
     s.feed_all(b"\x1b[21t");
@@ -1045,14 +1267,14 @@ pub(crate) fn no_reply_to_title_report<S: VtScreen>() -> CaseResult {
     Ok(())
 }
 
-/// Spec §13.2: clipboard reads (OSC 52 query) and ENQ answerback are not answered either.
+/// Clipboard reads (OSC 52 query) and ENQ answerback stay unanswered.
 pub(crate) fn no_reply_to_clipboard_read<S: VtScreen>() -> CaseResult {
     let mut s = fed::<S>(40, 3, "\x1b]52;c;c2VjcmV0\x07\x1b]52;c;?\x07\x1b]52;p;?\x1b\\\x05")?;
     ensure_eq!(replies(&mut s), "", "OSC 52 query and ENQ");
     Ok(())
 }
 
-/// Spec §13.2: a colour the program set is not reported back when it asks for it.
+/// A colour the program set is not reported back when it asks for it.
 pub(crate) fn no_reply_to_color_query_after_set<S: VtScreen>() -> CaseResult {
     let mut s = fed::<S>(40, 3, "\x1b]4;1;rgb:12/34/56\x07\x1b]4;1;?\x07")?;
     ensure_eq!(replies(&mut s), "", "OSC 4 query after OSC 4 set");
@@ -1063,7 +1285,7 @@ pub(crate) fn no_reply_to_color_query_after_set<S: VtScreen>() -> CaseResult {
     Ok(())
 }
 
-/// Spec §13.2: DECRQSS would report state the program set (SGR, margins, cursor style).
+/// DECRQSS would report state the program set (SGR, margins, cursor style).
 pub(crate) fn no_reply_to_decrqss<S: VtScreen>() -> CaseResult {
     let mut s = fed::<S>(40, 6, "\x1b[1;38;2;1;2;3m\x1b[2;4r\x1b[5 q")?;
     s.feed_all(b"\x1bP$qm\x1b\\");
@@ -1073,7 +1295,7 @@ pub(crate) fn no_reply_to_decrqss<S: VtScreen>() -> CaseResult {
     Ok(())
 }
 
-/// Spec §13.2: XTGETTCAP (terminfo queries) is not answered.
+/// XTGETTCAP replies echo the capability names the program sent; they are not answered.
 pub(crate) fn no_reply_to_xtgettcap<S: VtScreen>() -> CaseResult {
     let mut s =
         fed::<S>(40, 3, "\x1bP+q544e\x1b\\\x1bP+q436f\x1b\\\x1bP+q524742;6b63757531\x1b\\")?;
@@ -1081,8 +1303,12 @@ pub(crate) fn no_reply_to_xtgettcap<S: VtScreen>() -> CaseResult {
     Ok(())
 }
 
-/// Spec §5.6, §6.4: sizes are limited, `feed` stops when enough rows are waiting, and the
-/// number of waiting rows stays within the documented bound.
+// ---------------------------------------------------------------------------------------------
+// Robustness cases (spec §5.2, §10.3, §12.2 limits)
+// ---------------------------------------------------------------------------------------------
+
+/// Sizes are limited, `feed` stops when enough output waits, and the number of waiting rows
+/// stays within the documented bound.
 pub(crate) fn feed_is_bounded<S: VtScreen>() -> CaseResult {
     let huge = screen::<S>(u16::MAX, u16::MAX)?;
     ensure_eq!(huge.size(), (MAX_COLS, MAX_ROWS), "size is lowered to the maximum");
@@ -1091,6 +1317,7 @@ pub(crate) fn feed_is_bounded<S: VtScreen>() -> CaseResult {
     s.resize(u16::MAX, 30);
     ensure_eq!(s.size(), (MAX_COLS, 30), "resize is lowered to the maximum");
     s.resize(80, 24);
+    drop(s.take_output());
 
     // `CSI 9999 S` scrolls a whole screen with seven bytes; 10,000 of them in one buffer.
     let flood = b"\x1b[9999S".repeat(10_000);
@@ -1102,14 +1329,14 @@ pub(crate) fn feed_is_bounded<S: VtScreen>() -> CaseResult {
         let used = s.feed(rest);
         ensure!(used > 0, "feed made no progress");
         rest = &rest[used..];
-        let rows = s.take_scrolled_rows().rows.len();
-        ensure!(rows <= bound, "{rows} rows were waiting after one feed call, bound {bound}");
-        total += rows;
+        let lines = s.take_output().len();
+        ensure!(lines <= bound, "{lines} lines were waiting after one feed call, bound {bound}");
+        total += lines;
         calls += 1;
     }
     ensure!(
         calls > 1 || total < MAX_PENDING_ROWS,
-        "feed consumed the whole flood in one call although {total} rows scrolled off"
+        "feed consumed the whole flood in one call although {total} lines were output"
     );
 
     // `CSI 65535 b` repeats a double-width character: the worst a single piece can do.
@@ -1117,55 +1344,28 @@ pub(crate) fn feed_is_bounded<S: VtScreen>() -> CaseResult {
     let repeat = "中\x1b[65535b".as_bytes();
     let used = s.feed(repeat);
     ensure_eq!(used, repeat.len(), "one short write is consumed in one call");
-    let rows = s.take_scrolled_rows().rows.len();
+    let lines = s.take_output().len();
     let bound = MAX_PENDING_ROWS + FEED_PIECE + 131_070 / 80 + 1;
-    ensure!(rows <= bound, "{rows} rows from one REP, bound {bound}");
+    ensure!(lines <= bound, "{lines} lines from one REP, bound {bound}");
 
-    // Without taking rows, every call still consumes one piece.
+    // Without taking output, every call still consumes something.
     let mut s = screen::<S>(80, 24)?;
-    let lines = b"x\x1b[m".repeat(4);
     let mut flood = Vec::new();
     for _ in 0..(MAX_PENDING_ROWS + 100) {
         flood.extend_from_slice(b"line\x1b[0m\x1bE");
     }
-    flood.extend_from_slice(&lines);
+    flood.extend_from_slice(&b"x\x1b[m".repeat(4));
     let mut rest: &[u8] = &flood;
     while !rest.is_empty() {
         let used = s.feed(rest);
-        ensure!(used > 0, "feed made no progress with rows waiting");
+        ensure!(used > 0, "feed made no progress with output waiting");
         rest = &rest[used..];
     }
-    ensure_eq!(s.take_scrolled_rows().rows.len(), MAX_PENDING_ROWS + 100 - 23, "all rows arrive");
+    ensure_eq!(s.take_output().len(), MAX_PENDING_ROWS + 100 - 23, "all lines arrive");
     Ok(())
 }
 
-/// Resizing: the size changes, the cursor stays inside, and rows pushed off the top by a
-/// shorter screen are harvested (spec §5.5 item 1).
-pub(crate) fn resize_basics<S: VtScreen>() -> CaseResult {
-    let mut s = screen::<S>(20, 5)?;
-    s.resize(30, 8);
-    ensure_eq!(s.size(), (30, 8), "size after resize");
-    s.resize(0, 0);
-    ensure_eq!(s.size(), (MIN_COLS, MIN_ROWS), "size is raised to the minimum");
-    ensure_eq!(pos(&s), (0, 0), "cursor on the smallest screen");
-
-    let mut s = fed::<S>(10, 5, "l0\r\nl1\r\nl2\r\nl3\r\nl4")?;
-    s.resize(10, 3);
-    ensure_eq!(texts_of(&s.take_scrolled_rows().rows), strings(&["l0", "l1"]), "harvested rows");
-    ensure_eq!(texts(&s), strings(&["l2", "l3", "l4"]), "rows on the shorter screen");
-    ensure_eq!(pos(&s), (2, 2), "cursor on the shorter screen");
-
-    // A taller screen does not pull harvested rows back: they are immutable history.
-    s.resize(10, 5);
-    ensure_eq!(
-        shape(&rows_of(&s)),
-        vec![("l2".to_owned(), false), ("l3".to_owned(), false), ("l4".to_owned(), false)],
-        "rows on the taller screen"
-    );
-    Ok(())
-}
-
-/// Spec §5.6: pathological combining-mark floods do not grow a cell without bound.
+/// Pathological combining-mark floods do not grow a cell without bound.
 pub(crate) fn bounded_combining_marks<S: VtScreen>() -> CaseResult {
     let mut input = String::from("a");
     input.extend(std::iter::repeat_n('\u{301}', 100_000));
@@ -1176,8 +1376,8 @@ pub(crate) fn bounded_combining_marks<S: VtScreen>() -> CaseResult {
     Ok(())
 }
 
-/// Spec §5.4 rule 4, §5.6: an unterminated or oversized string sequence neither hides the
-/// output after its terminator nor breaks the screen.
+/// An unterminated or oversized string sequence neither hides the output after its terminator
+/// nor breaks the screen.
 pub(crate) fn oversized_osc_is_survivable<S: VtScreen>() -> CaseResult {
     let mut s = screen::<S>(20, 3)?;
     s.feed_all(b"\x1b]0;");
@@ -1191,7 +1391,7 @@ pub(crate) fn oversized_osc_is_survivable<S: VtScreen>() -> CaseResult {
     Ok(())
 }
 
-/// Spec §5.3: the result does not depend on how the stream is split into feeds.
+/// The result does not depend on how the stream is split into feeds.
 pub(crate) fn split_invariance<S: VtScreen>() -> CaseResult {
     let mut stream = String::new();
     stream.push_str("plain text\r\n\x1b[1;31mbold red\x1b[0m\r\n");
@@ -1201,8 +1401,11 @@ pub(crate) fn split_invariance<S: VtScreen>() -> CaseResult {
     stream.push_str("\r\n\x1b[?1049halt\x1b[?1049l\x1b[?2004h\x1b[>1u\x1b[38;2;1;2;3mrgb\x1b[m");
     for line in 0..40 {
         stream.push_str(&format!("\x1b[3{}mline {line}\x1b[0m\r\n", line % 8));
+        if line == 20 {
+            stream.push_str("\x1b[3J");
+        }
     }
-    stream.push_str("\x1b[c\x1b]2;title\x07tail\x1b[6n");
+    stream.push_str("\x1b[c\x1b]2;title\x07tail\x1b[6n\x1b[2Jend");
     let bytes = stream.as_bytes();
 
     let whole = observe::<S>(24, 8, &[bytes])?;
@@ -1214,12 +1417,11 @@ pub(crate) fn split_invariance<S: VtScreen>() -> CaseResult {
     Ok(())
 }
 
-/// Everything observable about a screen after a stream, harvesting after every feed.
+/// Everything observable about an emulator after a stream, taking output after every feed.
 #[derive(Debug, PartialEq)]
 struct Observation {
     rows: Vec<Row>,
-    scrolled: Vec<Row>,
-    cleared: bool,
+    output: Vec<OutputEvent>,
     cursor: crate::CursorState,
     modes: Modes,
     replies: Vec<u8>,
@@ -1227,17 +1429,11 @@ struct Observation {
 
 fn observe<S: VtScreen>(cols: u16, rows: u16, parts: &[&[u8]]) -> Result<Observation, String> {
     let mut s = screen::<S>(cols, rows)?;
-    let mut scrolled = Vec::new();
-    let mut cleared = false;
+    let mut output = Vec::new();
     let mut replies = Vec::new();
     for part in parts {
         s.feed_all(part);
-        let taken = s.take_scrolled_rows();
-        if taken.cleared {
-            cleared = true;
-            scrolled.clear();
-        }
-        scrolled.extend(taken.rows);
+        output.extend(s.take_output());
         replies.extend(s.take_replies());
     }
     let (now_cols, now_rows) = s.size();
@@ -1245,14 +1441,20 @@ fn observe<S: VtScreen>(cols: u16, rows: u16, parts: &[&[u8]]) -> Result<Observa
     let cursor = s.cursor();
     ensure!(cursor.row < rows && cursor.col < cols, "cursor outside the screen: {cursor:?}");
     let rows = rows_of(&s);
-    for row in rows.iter().chain(&scrolled) {
+    for row in &rows {
         check_row(row, cols)?;
     }
-    Ok(Observation { rows, scrolled, cleared, cursor, modes: s.modes(), replies })
+    for event in &output {
+        if let OutputEvent::Line(line) = event {
+            check_runs(&line.text, &line.runs, &format!("{line:?}"))?;
+        }
+    }
+    output.extend(s.finish_run());
+    Ok(Observation { rows, output, cursor, modes: s.modes(), replies })
 }
 
 // ---------------------------------------------------------------------------------------------
-// Property test body (spec §14.1: fuzz-like VT input)
+// Property test bodies (spec §15.1: fuzz-like VT input)
 // ---------------------------------------------------------------------------------------------
 
 /// Streams made of text, control characters, well-formed and broken escape sequences.
@@ -1299,6 +1501,7 @@ fn vt_fragment() -> impl Strategy<Value = Vec<u8>> {
         2 => prop::sample::select(vec![
             "\x1b]0;title\x07", "\x1b]2;t\x1b\\", "\x1b]8;;http://x\x1b\\", "\x1b]8;;\x1b\\",
             "\x1b]52;c;?\x07", "\x1b]11;?\x07", "\x1b]4;1;?\x07", "\x1bP$qm\x1b\\", "\x1b_G\x1b\\",
+            "\x1b[2J", "\x1b[3J", "\x1bP+q544e\x1b\\", "\x1b[>q",
         ])
         .prop_map(|sequence| sequence.as_bytes().to_vec()),
         2 => prop::sample::select(vec!["中", "é", "e\u{301}", "👨\u{200d}👩", "\u{fe0f}", "한", "ａ"])
@@ -1310,8 +1513,8 @@ fn vt_fragment() -> impl Strategy<Value = Vec<u8>> {
     ]
 }
 
-/// Any stream: no panic, the cursor stays inside, rows stay well-formed, and any split of the
-/// stream gives the same screen, harvest, and replies.
+/// Any stream: no panic, the cursor stays inside, rows and lines stay well-formed, and any
+/// split of the stream gives the same screen, output, and replies.
 pub(crate) fn check_random_stream<S: VtScreen>(
     cols: u16,
     rows: u16,
@@ -1333,8 +1536,7 @@ pub(crate) fn check_random_stream<S: VtScreen>(
     Ok(())
 }
 
-/// Streams of VT fragments mixed with the sequences the scanner removes: complete, cut short,
-/// and oversized ones.
+/// Streams of VT fragments mixed with the sequences the marker scanner removes.
 #[cfg(feature = "alacritty")]
 fn marked_stream() -> impl Strategy<Value = Vec<u8>> {
     let marker = prop_oneof![
@@ -1344,13 +1546,11 @@ fn marked_stream() -> impl Strategy<Value = Vec<u8>> {
             "\x1b]7711;00ff;X;bHM\x07", "\x1b_Gf=100,a=T;AAAA\x1b\\", "\x1b_G\x1b\\",
         ])
         .prop_map(|sequence| sequence.as_bytes().to_vec()),
-        // Cut short: no terminator, or cancelled.
         3 => prop::sample::select(vec![
             "\x1b]133;", "\x1b]133;A", "\x1b]7;file://h", "\x1b]7711;00", "\x1b_G", "\x1b]133",
             "\x1b]133;A\x1b", "\x1b]7;x\x18", "\x1b_Ga\x1a",
         ])
         .prop_map(|sequence| sequence.as_bytes().to_vec()),
-        // Over the 4 KiB limit, ended in different ways.
         1 => prop::sample::select(vec!["\x07", "\x1b\\", "\x1b[1m", "\x18", ""]).prop_map(|end| {
             let mut sequence = b"\x1b]133;D;".to_vec();
             sequence.extend(std::iter::repeat_n(b'9', 5000));
@@ -1362,10 +1562,10 @@ fn marked_stream() -> impl Strategy<Value = Vec<u8>> {
         .prop_map(|parts| parts.concat())
 }
 
-/// Removing markers must not change what the terminal shows: a screen fed through the scanner
-/// equals a screen fed the raw stream. (`alacritty_terminal` ignores OSC 133, OSC 7, OSC 7711,
-/// and APC, so the raw stream is the reference.) This holds only because the scanner puts a
-/// CAN where it removed a sequence.
+/// Removing markers must not change what the emulator shows: a stream fed through the marker
+/// scanner gives the same observation as the raw stream (`alacritty_terminal` ignores the
+/// marker sequences, so the raw stream is the reference). This holds because the scanner puts
+/// a CAN where it removed a sequence.
 #[cfg(feature = "alacritty")]
 fn check_scanner_is_transparent(
     cols: u16,
@@ -1377,7 +1577,6 @@ fn check_scanner_is_transparent(
 
     let raw =
         observe::<crate::AlacrittyScreen>(cols, rows, &[data]).map_err(TestCaseError::fail)?;
-
     let mut points: Vec<usize> = cuts.iter().map(|cut| cut % (data.len() + 1)).collect();
     points.push(data.len());
     points.sort_unstable();
@@ -1404,13 +1603,13 @@ fn check_scanner_is_transparent(
 // Harness
 // ---------------------------------------------------------------------------------------------
 
-/// A case a backend is known to fail, and why.
+/// A case a library is known to fail, and why.
 pub(crate) type KnownGap = (&'static str, &'static str);
 
-/// A conformance case: its name and its function for one backend.
+/// A conformance case: its name and its function for one library.
 pub(crate) type Case = (&'static str, fn() -> CaseResult);
 
-/// Asserts that `result` matches what is documented for the backend.
+/// Asserts that `result` matches what is documented for the library.
 pub(crate) fn check(name: &str, result: CaseResult, gaps: &[KnownGap]) {
     let gap = gaps.iter().find(|(case, _)| *case == name);
     match (result, gap) {
@@ -1423,8 +1622,8 @@ pub(crate) fn check(name: &str, result: CaseResult, gaps: &[KnownGap]) {
     }
 }
 
-/// Behaviour that differs between terminals without one answer being wrong. The values are
-/// recorded in the spike report next to the pass/fail table; nothing is asserted.
+/// Behaviour that differs between libraries without one answer being wrong. Recorded in the
+/// spike report next to the pass/fail table; nothing is asserted.
 pub(crate) fn probes<S: VtScreen>() -> Vec<(&'static str, String)> {
     let mut out = Vec::new();
     let mut reply = |name: &'static str, query: &str| {
@@ -1438,11 +1637,31 @@ pub(crate) fn probes<S: VtScreen>() -> Vec<(&'static str, String)> {
     reply("DA2 reply (CSI > c)", "\x1b[>c");
     reply("XTVERSION reply (CSI > q)", "\x1b[>q");
     reply("DECRQM 2027 grapheme clustering (CSI ? 2027 $ p)", "\x1b[?2027$p");
-    reply("DECRQM 2026 synchronized output", "\x1b[?2026$p");
     reply("size in characters (CSI 18 t)", "\x1b[18t");
-    reply("OSC 11 background colour query", "\x1b]11;?\x07");
-    reply("DECRQSS SGR (DCS $ q m ST)", "\x1b[1m\x1bP$qm\x1b\\");
-    reply("XTGETTCAP TN (DCS + q 544e ST)", "\x1bP+q544e\x1b\\");
+    reply("OSC 11 background colour query (filtered)", "\x1b]11;?\x07");
+
+    // What the library itself does, before the adapter's rules (spec §5.3, §12.2).
+    let raw = |query: &[u8]| match S::new(80, 24, ScreenOptions::default()) {
+        Ok(mut s) => {
+            s.feed_all(query);
+            format!("{:?}", String::from_utf8_lossy(&s.take_replies()))
+        }
+        Err(error) => format!("error: {error}"),
+    };
+    out.push(("library reply to DECRQSS SGR before the filter", raw(b"\x1b[1m\x1bP$qm\x1b\\")));
+    out.push(("library reply to XTGETTCAP TN before the filter", raw(b"\x1bP+q544e\x1b\\")));
+    out.push((
+        "library reply to OSC 4 query after a set, before the filter",
+        raw(b"\x1b]4;1;rgb:12/34/56\x07\x1b]4;1;?\x07"),
+    ));
+    let ed2 = match S::new(10, 4, ScreenOptions::default()) {
+        Ok(mut s) => {
+            s.feed_all(b"r0\r\nr1\r\nr2\r\nr3\x1b[2J");
+            format!("{} rows", s.take_scrolled_rows().rows.len())
+        }
+        Err(error) => format!("error: {error}"),
+    };
+    out.push(("rows the library moves to its scrollback on ED 2 (the adapter drops them)", ed2));
 
     for (name, text) in [
         ("cells of a ZWJ family emoji", "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}"),
@@ -1457,10 +1676,10 @@ pub(crate) fn probes<S: VtScreen>() -> Vec<(&'static str, String)> {
     out
 }
 
-/// Prints the pass/fail table of a backend (run with `--no-capture` to see it).
-pub(crate) fn print_summary(backend: &str, cases: &[Case], probes: &[(&str, String)]) {
+/// Prints the pass/fail table of a library (run with `--no-capture` to see it).
+pub(crate) fn print_summary(library: &str, cases: &[Case], probes: &[(&str, String)]) {
     let mut passed = 0;
-    println!("conformance summary for {backend}");
+    println!("conformance summary for {library}");
     for (name, case) in cases {
         match case() {
             Ok(()) => {
@@ -1470,7 +1689,7 @@ pub(crate) fn print_summary(backend: &str, cases: &[Case], probes: &[(&str, Stri
             Err(error) => println!("  FAIL  {name}: {error}"),
         }
     }
-    println!("conformance result for {backend}: {passed} of {} cases pass", cases.len());
+    println!("conformance result for {library}: {passed} of {} cases pass", cases.len());
     for (name, value) in probes {
         println!("  PROBE {name}: {value}");
     }
@@ -1485,6 +1704,7 @@ macro_rules! with_cases {
             cursor_addressing,
             cursor_position_report,
             device_attributes,
+            replies_that_are_answered,
             scroll_regions,
             origin_mode,
             origin_mode_cursor_report,
@@ -1492,12 +1712,10 @@ macro_rules! with_cases {
             erase_above_from_second_row,
             insert_mode,
             erase_display_clears_screen,
-            erase_display_keeps_rows_as_history,
-            erase_scrollback_clears_history,
             autowrap_and_soft_wrap_flags,
             reflow_on_resize,
             reflow_keeps_rows_on_screen,
-            reflow_keeps_logical_lines_across_harvest,
+            reflow_keeps_logical_lines_across_output,
             wide_characters,
             wide_character_halves,
             utf8_split_across_feeds,
@@ -1510,6 +1728,8 @@ macro_rules! with_cases {
             alt_screen_1049,
             alt_screen_47_and_1047,
             synchronized_update,
+            synchronized_update_holds_screen,
+            screen_updates_carry_changed_rows,
             synchronized_update_query,
             input_mode_flags,
             mouse_modes,
@@ -1521,15 +1741,21 @@ macro_rules! with_cases {
             tabs,
             save_and_restore_cursor,
             full_reset,
-            scrolled_rows_in_order,
-            no_row_lost_in_100k_lines,
+            resize_basics,
+            output_lines_in_order,
+            wrapped_line_leaves_as_one_line,
+            erase_display_during_run,
+            clear_scrollback_during_run,
+            finish_run_outputs_the_screen,
+            finish_run_clears_and_keeps_modes,
+            long_lines_are_output_in_parts,
+            no_line_lost_in_100k_lines,
             no_reply_to_title_report,
             no_reply_to_clipboard_read,
             no_reply_to_color_query_after_set,
             no_reply_to_decrqss,
             no_reply_to_xtgettcap,
             feed_is_bounded,
-            resize_basics,
             bounded_combining_marks,
             oversized_osc_is_survivable,
             split_invariance,
@@ -1538,7 +1764,7 @@ macro_rules! with_cases {
 }
 
 /// Expands to one test per conformance case, a summary test, and the property test.
-macro_rules! backend_tests {
+macro_rules! library_tests {
     (($screen:ty, $gaps:expr) $($case:ident),* $(,)?) => {
         use proptest::prelude::*;
 
@@ -1574,7 +1800,7 @@ macro_rules! backend_tests {
     };
 }
 
-/// Cases `alacritty_terminal` 0.26 fails behind the adapter, with the reason (ADR-011).
+/// Cases `alacritty_terminal` 0.26 fails behind the adapter, with the reason.
 #[cfg(feature = "alacritty")]
 const ALACRITTY_GAPS: &[KnownGap] = &[
     (
@@ -1589,11 +1815,12 @@ const ALACRITTY_GAPS: &[KnownGap] = &[
         "reflow_keeps_rows_on_screen",
         "narrowing scrolls rows into the scrollback even when blank rows are free below the cursor",
     ),
+    ("replies_that_are_answered", "XTVERSION (CSI > q) is not implemented"),
 ];
 
 #[cfg(feature = "alacritty")]
 mod alacritty {
-    with_cases!(backend_tests!(crate::AlacrittyScreen, super::ALACRITTY_GAPS));
+    with_cases!(library_tests!(crate::AlacrittyScreen, super::ALACRITTY_GAPS));
 
     proptest! {
         #![proptest_config(ProptestConfig { cases: 600, ..ProptestConfig::default() })]
@@ -1609,7 +1836,7 @@ mod alacritty {
         }
     }
 
-    /// The two examples of the review, and a character split by a marker.
+    /// Streams where a marker cuts an escape sequence or a character.
     #[test]
     fn scanner_cut_examples() {
         for stream in [
@@ -1627,30 +1854,41 @@ mod alacritty {
     }
 }
 
-/// Cases libghostty-vt 1.0.1 fails behind the adapter, with the reason (ADR-011).
+/// Cases libghostty-vt 1.0.1 fails behind the adapter, with the reason.
 #[cfg(feature = "ghostty")]
-const GHOSTTY_GAPS: &[KnownGap] = &[
-    (
-        "erase_scrollback_clears_history",
-        "the library has no notification for ED 3, so rows harvested earlier cannot be invalidated",
-    ),
-    (
-        "erase_display_keeps_rows_as_history",
-        "ED 2 erases the rows without moving them into history",
-    ),
-    ("no_reply_to_decrqss", "DECRQSS is answered (the SGR state the program set is reported back)"),
-    (
-        "no_reply_to_color_query_after_set",
-        "a colour set with OSC 4 is reported back by an OSC 4 query",
-    ),
-    ("no_reply_to_xtgettcap", "XTGETTCAP is answered for Co, RGB, and key capabilities"),
-    (
-        "mouse_modes",
-        "modes 1000/1002/1003 are independent bits: resetting 1003 leaves 1002 on (xterm: off)",
-    ),
-];
+const GHOSTTY_GAPS: &[KnownGap] = &[(
+    "mouse_modes",
+    "modes 1000/1002/1003 are independent bits: resetting 1003 leaves 1002 on (xterm: off)",
+)];
 
 #[cfg(feature = "ghostty")]
 mod ghostty {
-    with_cases!(backend_tests!(crate::GhosttyScreen, super::GHOSTTY_GAPS));
+    with_cases!(library_tests!(crate::GhosttyScreen, super::GHOSTTY_GAPS));
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 300, ..ProptestConfig::default() })]
+
+        /// The visible rows the backend converts incrementally (only rows the library marks
+        /// as changed) equal a full conversion after any stream.
+        #[test]
+        fn incremental_rows_equal_a_full_read(
+            data in super::vt_stream(),
+            cuts in proptest::collection::vec(any::<usize>(), 0..6),
+            cols in 2u16..40,
+            rows in 1u16..12,
+        ) {
+            use crate::screen::VtScreen;
+            let mut screen = crate::GhosttyScreen::new(cols, rows, Default::default()).unwrap();
+            let mut points: Vec<usize> = cuts.iter().map(|cut| cut % (data.len() + 1)).collect();
+            points.push(data.len());
+            points.sort_unstable();
+            let mut start = 0;
+            for point in points {
+                screen.feed_all(&data[start..point]);
+                start = point;
+                let incremental: Vec<_> = (0..screen.size().1).map(|row| screen.row(row)).collect();
+                prop_assert_eq!(incremental, screen.reread_rows());
+            }
+        }
+    }
 }

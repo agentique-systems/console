@@ -32,12 +32,16 @@
 //! # Ok::<(), console_terminal::ScreenError>(())
 //! ```
 
-#![forbid(unsafe_code)]
+// Only the libghostty-vt binding uses `unsafe` (FFI); everything else stays safe code.
+#![deny(unsafe_code)]
 
 #[cfg(feature = "alacritty")]
 mod alacritty;
+mod emulator;
 #[cfg(feature = "ghostty")]
+#[allow(unsafe_code, reason = "FFI binding to the libghostty-vt C ABI")]
 mod ghostty;
+mod replies;
 mod scanner;
 mod screen;
 
@@ -46,8 +50,9 @@ mod conformance;
 
 #[cfg(feature = "alacritty")]
 pub use crate::alacritty::AlacrittyScreen;
+pub use crate::emulator::{Emulator, MAX_LINE_BYTES, OutputEvent, OutputLine, ScreenUpdate};
 #[cfg(feature = "ghostty")]
-pub use crate::ghostty::GhosttyScreen;
+pub use crate::ghostty::{GhosttyScreen, LibraryMemory};
 pub use crate::scanner::{
     CONSOLE_OSC, Chunk, Feed, Marker, MarkerScanner, MarkerSource, Osc133Kind, SCAN_OVERHEAD,
     ScanLimits, Tail,
@@ -61,6 +66,10 @@ pub use crate::screen::{
 /// The VT backend Console builds on (ADR-011).
 #[cfg(feature = "alacritty")]
 pub type DefaultScreen = AlacrittyScreen;
+
+/// The emulator adapter over [`DefaultScreen`] (spec §5.7).
+#[cfg(any(feature = "alacritty", feature = "ghostty"))]
+pub type DefaultEmulator = Emulator<DefaultScreen>;
 
 /// The VT backend Console builds on (ADR-011).
 #[cfg(all(feature = "ghostty", not(feature = "alacritty")))]
