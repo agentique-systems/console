@@ -292,8 +292,9 @@ message DocumentSubscribeRequest {
 // has every page in order; a missing, repeated, or out-of-order page, or more blocks than
 // `total_blocks`, is a protocol error (resubscribe). Pages of any other request id are not
 // part of this response. The daemon may restart a snapshot under the same request id (page 0
-// again) when the document changed too much while paging; the client then discards the pages
-// it held. `cols` of 0 in a request is refused with INVALID_REQUEST; widths above 1,000 are
+// again) — when the document changed too much while paging, when the subscriber fell behind
+// the delta log before it had caught up, or when its width changed while paging; the client
+// then discards the pages it held. `cols` of 0 in a request is refused with INVALID_REQUEST; widths above 1,000 are
 // clamped to 1,000. (C-1.4)
 message DocumentSubscribeResponse {
   // True when the delta log no longer reaches back to `last_seq` (or the client asked for
