@@ -156,6 +156,12 @@ pub struct Publisher {
     pub(super) limits: PublisherLimits,
     /// Most changes announced for an open block between two changes of its source revision.
     pub(super) local_max: u64,
+    /// How often a subscription's snapshot may start over for what the document did before
+    /// the next one is held: [`LAZY_SNAPSHOTS`]. Tests lower it.
+    pub(super) lazy_snapshots: u32,
+    /// Most snapshot pages one call sends to one subscriber: [`PAGES_PER_CALL`]. Tests lower
+    /// it, so that small documents take several calls to page.
+    pub(super) pages_per_call: u32,
     now: Timestamp,
     synced: bool,
     /// PTY size and synchronized-update state of the source when the current call began.
@@ -211,6 +217,8 @@ impl Publisher {
             document_id: document,
             limits,
             local_max: (1 << REVISION_SHIFT) - 1,
+            lazy_snapshots: LAZY_SNAPSHOTS,
+            pages_per_call: PAGES_PER_CALL,
             now: Timestamp(0),
             synced: false,
             pty: (0, 0),
@@ -323,7 +331,14 @@ impl Publisher {
         let limit = self.limits.max_pending_bytes_per_subscriber;
         let mut due: Option<Timestamp> = None;
         let mut earliest = |at: Timestamp| due = Some(due.map_or(at, |due: Timestamp| due.min(at)));
-        let place = self.holders() < self.limits.max_held_snapshots;
+        // When a subscriber that waits for a place among the held snapshots can have one:
+        // now, or when the holder that takes nothing has run out of patience.
+        let place = if self.holders() < self.limits.max_held_snapshots {
+            Some(self.now)
+        } else {
+            let holders = self.subs.values().filter(|sub| sub.holds_snapshot());
+            holders.map(|sub| self.place_due(sub).max(self.now)).min()
+        };
         for sub in self.subs.values() {
             if let Some(pending) = sub.pending_width {
                 earliest(pending.due);
@@ -335,7 +350,12 @@ impl Publisher {
             // blocks of a re-layout: work that assigns no sequence number. A subscriber that
             // waits for a place among the held snapshots has work when there is one.
             let bulk = match sub.phase {
-                Phase::Waiting => place,
+                Phase::Waiting => {
+                    if let Some(place) = place {
+                        earliest(place);
+                    }
+                    false
+                }
                 Phase::Paging(_) => true,
                 Phase::Following => {
                     sub.sent_seq < head || (sub.sweep.is_some() && !sub.page_full(&self.limits))
@@ -783,13 +803,19 @@ impl Publisher {
                 {
                     let reason = match reason {
                         VerificationLoss::ConflictingHello => {
-                            pb::VerificationLostReason::ConflictingHello
+                            Some(pb::VerificationLostReason::ConflictingHello)
                         }
-                        VerificationLoss::InvalidHello => pb::VerificationLostReason::InvalidHello,
-                        VerificationLoss::Revoked => pb::VerificationLostReason::Unspecified,
-                    } as i32;
-                    self.lost = Some(reason);
-                    batch.slots.push(Slot::VerificationLost(reason));
+                        VerificationLoss::InvalidHello => {
+                            Some(pb::VerificationLostReason::InvalidHello)
+                        }
+                        // The wire's `REVOKED` is for `SessionInfo` only and never in this
+                        // op (contract C-1.5): whatever `withdraws_labels` says, no op.
+                        VerificationLoss::Revoked => None,
+                    };
+                    if let Some(reason) = reason {
+                        self.lost = Some(reason as i32);
+                        batch.slots.push(Slot::VerificationLost(reason as i32));
+                    }
                 }
                 // Session facts (modes, title, working directory, bell, notifications,
                 // progress) travel in session events, not in the document.
@@ -1384,7 +1410,9 @@ impl Publisher {
     /// subscriber's pace whatever the document does. If the log has lost the deltas since by
     /// then, they are worked out from the document ([`Publisher::plan_catch_up`]). At most
     /// [`PublisherLimits::max_held_snapshots`] subscribers hold such a copy at a time; a
-    /// further one waits for a place ([`Phase::Waiting`]) and is sent nothing meanwhile.
+    /// further one waits for a place ([`Phase::Waiting`]) and is sent nothing meanwhile. It
+    /// gets one when a holder has caught up or is gone, or has taken nothing for
+    /// [`PublisherLimits::held_snapshot_patience`] ([`Publisher::take_place`]).
     fn start_snapshot(
         &mut self,
         source: &mut dyn DocumentSource,
@@ -1407,13 +1435,14 @@ impl Publisher {
         sub.sweep_ready_bytes = 0;
         sub.alt_remaining = 0;
         sub.alt_resend = false;
-        let held = sub.restarts >= LAZY_SNAPSHOTS && self.limits.max_held_snapshots > 0;
+        let held = sub.restarts >= self.lazy_snapshots && self.limits.max_held_snapshots > 0;
         if held {
             // `sub` is not among `self.subs` while a call works on it.
             sub.phase = Phase::Waiting;
-            if self.holders() >= self.limits.max_held_snapshots {
+            if self.holders() >= self.limits.max_held_snapshots && !self.take_place() {
                 return;
             }
+            sub.progress = self.now;
         }
         self.stats.snapshots += 1;
         let total = source.block_count();
@@ -1471,6 +1500,35 @@ impl Publisher {
     /// Number of subscribers that hold a copy of the block list.
     fn holders(&self) -> usize {
         self.subs.values().filter(|sub| sub.holds_snapshot()).count()
+    }
+
+    /// When a holder that takes nothing has had its place for long enough to lose it.
+    fn place_due(&self, sub: &Subscriber) -> Timestamp {
+        deadline(sub.progress, self.limits.held_snapshot_patience)
+    }
+
+    /// Frees a place among the held snapshots for a subscriber that waits, if a holder has
+    /// taken neither a page nor a delta for [`PublisherLimits::held_snapshot_patience`]: the
+    /// one that has taken nothing for the longest loses its copy and waits in turn. So a
+    /// connection that has stopped draining cannot keep the others from their snapshots.
+    fn take_place(&mut self) -> bool {
+        let now = self.now;
+        let stuck = self
+            .subs
+            .iter()
+            .filter(|(_, sub)| sub.holds_snapshot() && self.place_due(sub) <= now)
+            .min_by_key(|(_, sub)| sub.progress)
+            .map(|(id, _)| *id);
+        let Some(sub) = stuck.and_then(|id| self.subs.get_mut(&id)) else { return false };
+        self.stats.places_taken += 1;
+        sub.listed = None;
+        sub.plan = None;
+        if !sub.following() {
+            sub.phase = Phase::Waiting;
+        }
+        // One that was catching up after its last page finds the log gone and no list of
+        // what it holds: it gets a snapshot like any subscriber behind the log.
+        true
     }
 
     /// The blocks of a snapshot's next page. `None`: the snapshot cannot be continued.
@@ -1543,15 +1601,20 @@ impl Publisher {
         out: &mut Vec<Outbound>,
     ) {
         let limit = self.limits.max_pending_bytes_per_subscriber;
-        for _ in 0..PAGES_PER_CALL {
+        let mut pages = 0;
+        while pages < self.pages_per_call {
             if sub.slow(limit) {
                 return;
             }
             let Phase::Paging(paging) = &mut sub.phase else { return };
             let Some(blocks) = self.next_page(source, paging) else {
+                // It starts over, with its first page in this call: a snapshot that has
+                // just started can always be read, so this happens once per call at most.
                 self.start_snapshot(source, sub, Restart::Document);
                 continue;
             };
+            pages += 1;
+            sub.progress = self.now;
             let more = paging.sent < paging.total;
             let (resume_seq, total, page, cols) =
                 (paging.resume_seq, paging.total, paging.page, paging.cols);
@@ -1623,6 +1686,7 @@ impl Publisher {
                 break;
             }
             let seq = sub.sent_seq + 1;
+            sub.progress = self.now;
             if let Some(plan) = &mut sub.plan {
                 // The plan's changes are spread evenly over the numbers up to `upto`. Each
                 // of them took an op of a record of those numbers (but the alt screen's),

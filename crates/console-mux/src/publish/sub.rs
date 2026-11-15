@@ -267,6 +267,9 @@ pub(super) struct Subscriber {
     pub listed: Option<Listed>,
     /// The deltas after `sent_seq` that are built from a plan and not from the log.
     pub plan: Option<Plan>,
+    /// When it was last sent a snapshot page or a delta it was behind for: a subscriber
+    /// that holds a copy of the block list and takes nothing can lose its place.
+    pub progress: Timestamp,
 }
 
 /// How often a snapshot that is read from the document page by page may start over because
@@ -297,6 +300,7 @@ impl Subscriber {
             restarts: 0,
             listed: None,
             plan: None,
+            progress: Timestamp(0),
         }
     }
 

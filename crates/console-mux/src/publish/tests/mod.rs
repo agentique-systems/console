@@ -10,6 +10,7 @@ mod fetch;
 mod hostile;
 mod oracle;
 mod pacing;
+mod progress;
 mod scale;
 mod seam;
 mod slow;
@@ -147,30 +148,73 @@ impl Rig {
         });
     }
 
+    /// Everything the publisher keeps or has announced of what it reads from the engine,
+    /// and whether a synchronized update is open: the block list, every block's metadata
+    /// and row count, the rows of the blocks that are open, the cursor, and the alt screen.
+    /// (The PTY's size is read anew by every call and kept by none: a resize of a session
+    /// without rows reports no event, and needs none.)
+    fn reads(&mut self) -> (bool, String) {
+        use std::fmt::Write as _;
+        let mut source = EngineSource::new(&mut self.engine, &self.env);
+        let (cols, _) = source.pty_size();
+        let mut all = format!("{:?} {:?}", source.cursor(), source.alt_screen());
+        for position in 0..source.block_count() {
+            let Some(id) = source.block_id_at(position) else { break };
+            let open = source.block_lifecycle(id).is_some_and(|lifecycle| !lifecycle.is_closed());
+            // An open block is laid out at the PTY's width; a closed one at a subscriber's,
+            // whatever the PTY's is.
+            let count = source.row_count(id, if open { cols } else { 40 });
+            let _ = write!(all, "\n{:?} {count:?}", source.block(id));
+            if open {
+                let _ = write!(all, " {:?}", source.rows(id, cols, 0, u32::MAX));
+            }
+        }
+        (source.synchronized_update(), all)
+    }
+
+    /// One call of the engine, published as the worker publishes it.
+    ///
+    /// It also holds the engine to what the publisher assumes of it (module documentation,
+    /// "What the publisher assumes of the engine"): a call that reports no event has changed
+    /// nothing the publisher reads, unless a synchronized update is open.
+    fn engine_call<R>(&mut self, call: impl FnOnce(&mut Engine, &mut Vec<EngineEvent>) -> R) -> R {
+        let before = self.reads();
+        let mut events = Vec::new();
+        let result = call(&mut self.engine, &mut events);
+        if events.is_empty() {
+            let after = self.reads();
+            assert!(
+                before.0 || after.0 || before.1 == after.1,
+                "an engine call without an event changed what the publisher reads:\n{}\n{}",
+                before.1,
+                after.1
+            );
+        }
+        self.publish(&events);
+        result
+    }
+
     /// Feeds PTY output; the publisher hears of every engine call.
     fn feed(&mut self, bytes: impl AsRef<[u8]>) {
         let mut rest = bytes.as_ref();
-        let (mut events, mut replies) = (Vec::new(), Vec::new());
+        let now = self.now;
         while !rest.is_empty() {
-            let used = self.engine.feed(rest, self.now, &mut events, &mut replies);
+            let used =
+                self.engine_call(|engine, events| engine.feed(rest, now, events, &mut Vec::new()));
             rest = &rest[used..];
-            self.publish(&events);
-            events.clear();
         }
     }
 
     fn resize(&mut self, cols: u16, rows: u16) {
-        let mut events = Vec::new();
-        self.engine.resize(cols, rows, self.now, &mut events);
-        self.publish(&events);
+        let now = self.now;
+        self.engine_call(|engine, events| engine.resize(cols, rows, now, events));
     }
 
     /// Lets engine time pass: an open synchronized update ends.
     fn engine_tick(&mut self) {
-        let mut events = Vec::new();
         self.now = Timestamp(self.now.0 + 1_000);
-        self.engine.tick(self.now, &mut events);
-        self.publish(&events);
+        let now = self.now;
+        self.engine_call(|engine, events| engine.tick(now, events));
     }
 
     /// Removes the first closed top-level block, as a retention policy would.

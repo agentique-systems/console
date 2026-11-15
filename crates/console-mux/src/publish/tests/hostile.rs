@@ -3,6 +3,8 @@
 //! and nothing the publisher sends is refused by the client model. Against the scripted
 //! source and against the real engine.
 
+use std::collections::HashSet;
+
 use console_domain::{BlockId, BlockKind, Timestamp};
 use console_protocol::pb;
 use console_protocol::pb::server_frame::Body;
@@ -153,6 +155,15 @@ fn viewport(document: &[u8], blocks: &[BlockId], spec: &WindowSpec) -> Option<pb
     })
 }
 
+/// Ids of the row requests start here; a subscribe request has id 1, a window request 2.
+const FIRST_FETCH_ID: u64 = 1_000;
+
+/// Ticks within which every accepted row request is answered once its connection drains:
+/// the pages of a snapshot of this test's documents (a few blocks, four per page, four pages
+/// per tick), the deltas of the whole log (16, of 64 per tick), one debounce interval, and
+/// the same again for each subscriber that had to wait for a place among the held snapshots.
+const ANSWER_TICKS: usize = 16;
+
 /// Checks a message for a subscriber that has no view: sizes within the limits.
 fn check_bounds(message: &Outbound, limits: &PublisherLimits) {
     let row_ok = |row: &pb::Row| row.text.len() + row.runs.len() * ROW_RUN_BYTES <= MAX_ROW_BYTES;
@@ -203,6 +214,21 @@ fn abuse<B: Bed>(bed: &mut B, steps: Vec<Step>) -> Result<(), TestCaseError> {
     // Views for hostile subscribers that were answered with a snapshot: whatever they asked
     // for, what they are sent must be applicable.
     let mut views: Vec<Client> = Vec::new();
+    // Row requests the publisher accepted and has not answered yet. Each has an id of its
+    // own, so that its answer can be told from any other.
+    let mut waiting: HashSet<(SubscriberId, u64)> = HashSet::new();
+    let mut next_fetch = FIRST_FETCH_ID;
+    let answered = |out: &[Outbound], waiting: &mut HashSet<(SubscriberId, u64)>| {
+        for message in out {
+            if let Outbound::Reply { subscriber, request_id, body } = message
+                && matches!(body, Body::BlockRows(_) | Body::Error(_))
+                && *request_id >= FIRST_FETCH_ID
+            {
+                // Exactly one answer for each request.
+                assert!(waiting.remove(&(*subscriber, *request_id)), "a second answer");
+            }
+        }
+    };
 
     for step in steps {
         let blocks = bed.blocks();
@@ -256,10 +282,14 @@ fn abuse<B: Bed>(bed: &mut B, steps: Vec<Step>) -> Result<(), TestCaseError> {
                     cols: *cols,
                 };
                 let before = bed.rows_read();
-                bed.with(|publisher, source, now, out| {
-                    let _ =
-                        publisher.fetch_rows(source, SubscriberId(*who), 3, &request, *now, out);
+                next_fetch += 1;
+                let (who, id) = (SubscriberId(*who), next_fetch);
+                let accepted = bed.with(|publisher, source, now, out| {
+                    publisher.fetch_rows(source, who, id, &request, *now, out).is_ok()
                 });
+                if accepted {
+                    waiting.insert((who, id));
+                }
                 let read = bed.rows_read() - before;
                 prop_assert!(read <= 16, "{} rows read for one request", read);
             }
@@ -281,6 +311,7 @@ fn abuse<B: Bed>(bed: &mut B, steps: Vec<Step>) -> Result<(), TestCaseError> {
             for message in out.iter() {
                 check_bounds(message, &limits);
             }
+            answered(out, &mut waiting);
             // The views apply what is theirs, in order.
             for view in &mut views {
                 let id = view.id;
@@ -289,13 +320,15 @@ fn abuse<B: Bed>(bed: &mut B, steps: Vec<Step>) -> Result<(), TestCaseError> {
                 *out = rest;
                 for message in mine {
                     // Replies to requests the view did not make are not for it to judge.
-                    if matches!(message, Outbound::Reply { request_id: 2 | 3, .. }) {
+                    if matches!(message, Outbound::Reply { request_id, .. } if request_id != 1) {
                         continue;
                     }
                     view.queue.push_back(message);
                 }
                 while !view.queue.is_empty() {
-                    view.deliver(publisher, usize::MAX);
+                    // The queue makes progress: nothing in it stops the view.
+                    let applied = view.deliver(publisher, usize::MAX);
+                    assert!(applied > 0, "a view's queue does not drain");
                 }
             }
             honest.take(publisher, out);
@@ -308,6 +341,25 @@ fn abuse<B: Bed>(bed: &mut B, steps: Vec<Step>) -> Result<(), TestCaseError> {
         prop_assert!(memory.largest_subscriber_bytes <= 32 * 1024, "{:?}", memory);
         prop_assert!(memory.log_entries <= 16);
     }
+
+    // Every request the publisher accepted is answered, and within a bounded number of
+    // ticks once the connections drain: whatever a subscriber was in the middle of (a
+    // snapshot, catching up with the log, a width change inside the debounce interval, the
+    // wait for a place among the held snapshots), a few ticks see it through.
+    for _ in 0..ANSWER_TICKS {
+        bed.with(|publisher, source, now, out| {
+            for who in 0..6 {
+                publisher.set_backlog(SubscriberId(who), 0);
+            }
+            *now = Timestamp(now.0 + 300);
+            publisher.tick(source, *now, out);
+            answered(out, &mut waiting);
+            honest.take(publisher, out);
+            honest.deliver(publisher, usize::MAX);
+            out.clear();
+        });
+    }
+    prop_assert!(waiting.is_empty(), "requests without an answer: {:?}", waiting);
 
     // The honest client was never disturbed and holds the document.
     bed.with(|publisher, _, _, out| {

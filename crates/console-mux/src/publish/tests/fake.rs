@@ -221,8 +221,13 @@ impl FakeSource {
 
     /// Removes a block, as an eviction does. The caller tells the publisher.
     pub(super) fn remove(&mut self, id: BlockId) {
-        let at = self.at(id);
-        self.blocks.remove(at);
+        self.remove_many(&[id]);
+    }
+
+    /// Removes blocks in one pass over the document, whatever their number.
+    pub(super) fn remove_many(&mut self, ids: &[BlockId]) {
+        let gone: std::collections::HashSet<BlockId> = ids.iter().copied().collect();
+        self.blocks.retain(|block| !gone.contains(&block.facts.id));
         self.index = self
             .blocks
             .iter()

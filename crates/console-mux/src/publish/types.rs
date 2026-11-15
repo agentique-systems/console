@@ -62,6 +62,10 @@ pub struct PublisherLimits {
     /// grows with the document. With 0 no snapshot is ever held, and a subscriber that
     /// cannot keep up with a document that keeps changing may never finish one.
     pub max_held_snapshots: usize,
+    /// How long a subscriber may hold such a copy without taking a page or a delta before a
+    /// subscriber that waits for a place may have it. A connection that has stopped draining
+    /// then waits in turn, and gets a new snapshot when it drains again.
+    pub held_snapshot_patience: Duration,
 }
 
 impl Default for PublisherLimits {
@@ -83,6 +87,7 @@ impl Default for PublisherLimits {
             width_change_debounce: Duration::from_millis(100),
             private_work_interval: Duration::from_millis(20),
             max_held_snapshots: 4,
+            held_snapshot_patience: Duration::from_secs(5),
         }
     }
 }
@@ -252,6 +257,9 @@ pub struct PublisherStats {
     pub snapshot_restarts: u64,
     /// Snapshots that copied the document's block list when they started (held snapshots).
     pub held_snapshots: u64,
+    /// Times a subscriber that held a copy of the block list and took nothing lost its
+    /// place to one that waited.
+    pub places_taken: u64,
     /// Times the deltas a subscriber had missed were worked out from the document, after a
     /// held snapshot, because the delta log no longer held them.
     pub diffs: u64,
