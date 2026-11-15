@@ -125,6 +125,32 @@ impl Dirs {
         }
     }
 
+    /// The per-user directory below which the shell-integration files of integration version
+    /// `version` are written: `<data>/integration/<version>` (spec §5.4 "Injection", ADR-008
+    /// decision 5: "written to a versioned per-user directory").
+    ///
+    /// One directory level per version means that an update never rewrites a script that a
+    /// running shell may still read (spec §6.7): a new version writes next to the old one.
+    /// The directory is below [`data`](Self::data), so it is private to the user once it is
+    /// created, and separate for every release channel.
+    ///
+    /// `version` becomes exactly one path component and can never leave the directory: every
+    /// character other than an ASCII letter, a digit, `.`, `-`, or `_` is replaced by `_`,
+    /// and a name without a letter or digit (empty, `.`, `..`) becomes `_`.
+    ///
+    /// Nothing is created here: whoever writes the files creates the directory, private to
+    /// the user (`console_platform::fs::create_private_dir_all`).
+    #[must_use]
+    pub fn integration_dir(&self, version: &str) -> PathBuf {
+        let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_');
+        let mut component: String =
+            version.chars().map(|c| if plain(c) { c } else { '_' }).collect();
+        if !component.chars().any(|c| c.is_ascii_alphanumeric()) {
+            component = "_".to_owned();
+        }
+        self.data.join("integration").join(component)
+    }
+
     /// Creates the directories, restricted to the current user (spec §10.1 "User-only
     /// permissions"): mode `0700` on Linux and macOS; on Windows a protected DACL that is owned
     /// by and grants access only to the user.
@@ -366,6 +392,33 @@ mod tests {
         assert!(is_absolute_posix(OsStr::new("/x")));
         for bad in ["", "x/y", "./x", "~/x"] {
             assert!(!is_absolute_posix(OsStr::new(bad)), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_integration_directory_is_versioned_and_stays_below_the_data_directory() {
+        let root = std::env::temp_dir().join("console-dirs-test");
+        let stable = Dirs::under_root(&root, &Channel::stable());
+        let base = stable.data.join("integration");
+        assert_eq!(stable.integration_dir("2"), base.join("2"));
+        assert_ne!(stable.integration_dir("2"), stable.integration_dir("3"));
+        assert_eq!(stable.integration_dir("1.2-rc_3"), base.join("1.2-rc_3"));
+        // Another channel never shares the scripts of this one.
+        let dev = Dirs::under_root(&root, &Channel::dev());
+        assert_ne!(dev.integration_dir("2"), stable.integration_dir("2"));
+
+        // Whatever the version text is, the result is one normal component below
+        // `<data>/integration`.
+        let up = ["..", ".."].join(std::path::MAIN_SEPARATOR_STR);
+        for hostile in ["", ".", "..", up.as_str(), "a/b", "a\\b", "c:x", "2\0", " ", "\u{e9}"] {
+            let dir = stable.integration_dir(hostile);
+            assert_eq!(dir.parent(), Some(base.as_path()), "{hostile:?} -> {}", dir.display());
+            let name = dir.file_name().and_then(OsStr::to_str).expect("one normal component");
+            assert!(
+                name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')),
+                "{hostile:?} -> {name:?}"
+            );
+            assert!(name != "." && name != "..", "{hostile:?} -> {name:?}");
         }
     }
 

@@ -12,9 +12,9 @@
 
 use std::fmt::Write as _;
 use std::io;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -472,6 +472,40 @@ impl AsyncWrite for Stream {
             Stream::Server(pipe) => Pin::new(pipe).poll_shutdown(cx),
             Stream::Client(pipe) => Pin::new(pipe).poll_shutdown(cx),
         }
+    }
+}
+
+/// See [`super::AbortHandle`]: a duplicate of the pipe handle, kept until it is used.
+#[derive(Debug)]
+pub(super) struct AbortHandle {
+    /// `None` once the connection was aborted.
+    pipe: Mutex<Option<OwnedHandle>>,
+}
+
+impl AbortHandle {
+    pub(super) fn of(stream: &Stream) -> io::Result<AbortHandle> {
+        let pipe = match stream {
+            Stream::Server(pipe) => pipe.as_handle().try_clone_to_owned()?,
+            Stream::Client(pipe) => pipe.as_handle().try_clone_to_owned()?,
+        };
+        Ok(AbortHandle { pipe: Mutex::new(Some(pipe)) })
+    }
+
+    pub(super) fn abort(&self) {
+        // The slot only ever goes from `Some` to `None`.
+        let pipe = self.pipe.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let Some(pipe) = pipe else { return };
+        // The duplicate names the same pipe instance as the runtime's handle, and
+        // cancellation works on the instance: every operation this process has in flight on
+        // it ends with `ERROR_OPERATION_ABORTED`, including a write that the runtime would
+        // otherwise wait for until the peer reads. `ERROR_NOT_FOUND` (nothing was in flight)
+        // is not a failure.
+        //
+        // SAFETY: `pipe` is a handle this value owns, so it is valid for the call; no
+        // `OVERLAPPED` is named, which means "every operation on the file".
+        let _ = unsafe { CancelIoEx(HANDLE(pipe.as_raw_handle()), None) };
+        // Dropping the duplicate releases this value's reference to the instance.
+        drop(pipe);
     }
 }
 

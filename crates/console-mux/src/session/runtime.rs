@@ -13,7 +13,7 @@ use super::handle::SessionHandle;
 use super::launch::LoginEnvSource;
 use super::pty::PtyHost;
 use super::sched::Scheduler;
-use super::types::{SessionConfig, SessionError, SessionInfo, SessionSink};
+use super::types::{SessionConfig, SessionError, SessionInfo, SessionSink, StartOptions};
 use super::verify::{SessionVerification, VerifierFactory};
 use super::worker::{self, Shared};
 
@@ -262,6 +262,17 @@ pub fn spawn_session(
     sink: Box<dyn SessionSink>,
     runtime: &SessionRuntime,
 ) -> Result<SessionHandle, SessionError> {
+    spawn_session_with(config, StartOptions::default(), sink, runtime)
+}
+
+/// [`spawn_session`] with [`StartOptions`]: the way to create a session without shell
+/// integration (spec §5.4 "Injection": on by default, off per session).
+pub fn spawn_session_with(
+    config: SessionConfig,
+    options: StartOptions,
+    sink: Box<dyn SessionSink>,
+    runtime: &SessionRuntime,
+) -> Result<SessionHandle, SessionError> {
     let limits = config.limits;
     for (limit, name) in [
         (limits.input_queue_bytes, "input_queue_bytes is zero"),
@@ -311,7 +322,7 @@ pub fn spawn_session(
         .name("session-worker".to_owned())
         .spawn(move || {
             let _guard = guard;
-            worker::run(worker_shared, worker_runtime, config, sink);
+            worker::run(worker_shared, worker_runtime, config, options, sink);
         })
         .map_err(SessionError::Thread)?;
     registry.sessions.insert(id, Entry { shared: Arc::clone(&shared), thread });
