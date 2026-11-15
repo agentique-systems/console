@@ -32,12 +32,14 @@ nothing running.
 | WP | Title | Model | Depends | State |
 |---|---|---|---|---|
 | M0-01 | Salvage audit (read-only) | opus | — | **merged** (2a3e244): `docs/progress/salvage.md`, deletion order S1–S14 |
-| M0-02 | Contracts: domain, client and host protocols, codec benchmark | opus | — | dispatched |
+| M0-02 | Contracts: domain, client and host protocols, codec benchmark | opus | — | DONE; independent review running |
 | M0-03 | `cargo xtask remote`: EC2 build farm, images, guardrails | opus | — | dispatched |
 | M0-04 | Spike K: kernel loops, kernel channel, contract suite | opus | — | dispatched |
-| M0-05 | Spike V: emulator library | opus | — | dispatched |
-| M0-06 | Spike E part 1: ConPTY fidelity | opus | — | dispatched; marker ranking relayed to K |
-| M0-07 | Retire the WMI broker (S1) and `console-wsl-host` (S2); WMI hygiene rule | opus | M0-01 | dispatched |
+| M0-05 | Spike V: emulator library | opus | — | round 1 PARTIAL: libghostty-vt 58/59 vs alacritty 55/59, far less memory, parser 9× faster, but output path 23 MiB/s (per-cell FFI). Lead: libghostty-vt provisionally, if bulk row read fixes the output path and Linux passes. Round 2 running (bulk read, XTVERSION). Then independent review of the FFI layer |
+| M0-06 | Spike E part 1: ConPTY fidelity | opus | — | **merged** (dbe9786), PARTIAL as planned: pinned ConPTY passes every §5.8 case; marker = `OSC n ; ASCII ST`; pending: kernel suite through both builds (after M0-04), EC2 in-box run |
+| M0-07 | Retire the WMI broker (S1) and `console-wsl-host` (S2); WMI hygiene rule | opus | M0-01 | DONE; independent review running |
+| M0-08 | Store skeleton: C-2.0 schema, output chunks, line index, crash safety | opus | M0-02, M0-07 | briefed |
+| M0-09 | Daemon and client core on C-2.0; retire v1 runtime (S7, S9, client S10) | opus | M0-02, M0-07, M0-03 | briefed |
 
 Facts for every brief:
 - Agent shells on the local PC run **elevated** (High integrity); SSM runs as SYSTEM on EC2.
