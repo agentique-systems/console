@@ -22,6 +22,7 @@ pub mod raw;
 pub mod runner;
 pub mod script;
 pub mod shadow;
+pub mod spike;
 
 pub use harness::{DaemonHarness, STEP, eventually, wait_until};
 pub use raw::{RawClient, Received};

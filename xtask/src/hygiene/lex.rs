@@ -38,6 +38,22 @@ impl<'a> Lexed<'a> {
         self.view(Kind::Comment)
     }
 
+    /// The source with everything except string and character literals replaced by spaces,
+    /// **line breaks outside literals included**: literals that follow each other in the code
+    /// (the elements of an argument list, one per line) read as one line of text. Line breaks
+    /// inside a literal are kept. Byte offsets are the same as in the original.
+    pub(crate) fn literals_joined(&self) -> String {
+        let mut out = String::with_capacity(self.src.len());
+        for (at, ch) in self.src.char_indices() {
+            if self.kinds[at] == Kind::Literal {
+                out.push(ch);
+            } else {
+                out.extend(std::iter::repeat_n(' ', ch.len_utf8()));
+            }
+        }
+        out
+    }
+
     fn view(&self, keep: Kind) -> String {
         let mut out = String::with_capacity(self.src.len());
         for (at, ch) in self.src.char_indices() {
@@ -252,6 +268,21 @@ mod tests {
             assert_eq!(view.len(), src.len());
             assert_eq!(view.matches('\n').count(), src.matches('\n').count());
         }
+    }
+
+    #[test]
+    fn joined_literals_keep_offsets_and_drop_line_breaks_between_literals() {
+        let src = "f(\n    \"a\", // ü \"c\"\n    r#\"b\nd\"#,\n);\n";
+        let joined = Lexed::new(src).literals_joined();
+        assert_eq!(joined.len(), src.len());
+        assert_eq!(joined.find("\"a\""), src.find("\"a\""));
+        assert_eq!(joined.find("r#\"b"), src.find("r#\"b"));
+        // Only the line break inside the raw string is left; code and comments are blank.
+        assert_eq!(joined.matches('\n').count(), 1);
+        assert_eq!(
+            joined.split(' ').filter(|s| !s.is_empty()).collect::<Vec<_>>(),
+            ["\"a\"", "r#\"b\nd\"#"]
+        );
     }
 
     #[test]
