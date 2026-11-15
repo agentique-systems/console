@@ -7,6 +7,7 @@
 
 use crate::ids::RunId;
 use crate::limits::{MAX_TERMINAL_COLS, MAX_TERMINAL_ROWS, has_control_chars};
+use crate::time::Timestamp;
 
 /// Longest text a single key event may produce, in bytes *(tunable)*: a key produces a few
 /// characters at most (a dead key and a base character, a ligature key).
@@ -342,17 +343,23 @@ pub enum PasteRefusal {
     OutOfOrder,
 }
 
+/// How long an open paste may go without a part before the daemon ends it, in milliseconds
+/// *(tunable)*: a client that stalls mid-paste cannot hold a kernel session's input forever.
+pub const PASTE_TIMEOUT_MS: u64 = 5_000;
+
 /// The daemon's paste order for one kernel session (spec §4.6, §12.2): the parts of a paste
 /// stay consecutive in the input order.
 ///
 /// At most one paste is open. While it is open, any other input to the session is refused with
 /// [`PasteRefusal::PasteOpen`]; a part that does not continue it is refused with
-/// [`PasteRefusal::OutOfOrder`]. When the pasting client goes away or the run ends, the daemon
-/// sends the ending part itself ([`PasteOrder::client_gone`], [`PasteOrder::run_ended`]), so the
-/// session host always writes the bracketed-paste end. `C` identifies a client connection.
+/// [`PasteRefusal::OutOfOrder`]. The daemon sends the ending part itself when the pasting client
+/// goes away ([`PasteOrder::client_gone`]), when the run ends ([`PasteOrder::run_ended`]), and
+/// when the paste has seen no part for [`PASTE_TIMEOUT_MS`] ([`PasteOrder::expire`], called
+/// before [`PasteOrder::admit`] and on a timer), so the session host always writes the
+/// bracketed-paste end. `C` identifies a client connection; the caller supplies the time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PasteOrder<C> {
-    open: Option<(C, RunId)>,
+    open: Option<(C, RunId, Timestamp)>,
 }
 
 impl<C> Default for PasteOrder<C> {
@@ -371,11 +378,18 @@ impl<C: Copy + Eq> PasteOrder<C> {
     /// The open paste: its client and run.
     #[must_use]
     pub fn open(&self) -> Option<(C, RunId)> {
-        self.open
+        self.open.map(|(client, run, _)| (client, run))
     }
 
-    /// Decides on an input event from `client` for `run`: forward it (`Ok`) or refuse it.
-    pub fn admit(&mut self, client: C, run: RunId, event: &InputEvent) -> Result<(), PasteRefusal> {
+    /// Decides on an input event from `client` for `run` at `now`: forward it (`Ok`) or refuse
+    /// it.
+    pub fn admit(
+        &mut self,
+        client: C,
+        run: RunId,
+        event: &InputEvent,
+        now: Timestamp,
+    ) -> Result<(), PasteRefusal> {
         let part = match event {
             InputEvent::Paste(part) => part,
             _ if self.open.is_some() => return Err(PasteRefusal::PasteOpen),
@@ -384,24 +398,34 @@ impl<C: Copy + Eq> PasteOrder<C> {
         match self.open {
             None if part.first => {
                 if !part.last {
-                    self.open = Some((client, run));
+                    self.open = Some((client, run, now));
                 }
                 Ok(())
             }
-            Some(open) if open == (client, run) && !part.first => {
-                if part.last {
-                    self.open = None;
-                }
+            Some((owner, open, _)) if (owner, open) == (client, run) && !part.first => {
+                self.open = (!part.last).then_some((client, run, now));
                 Ok(())
             }
             _ => Err(PasteRefusal::OutOfOrder),
         }
     }
 
+    /// Ends an open paste that has seen no part for [`PASTE_TIMEOUT_MS`] at `now`: the ending
+    /// part to send for it.
+    pub fn expire(&mut self, now: Timestamp) -> Option<(RunId, InputEvent)> {
+        match self.open {
+            Some((_, run, last)) if now.0.saturating_sub(last.0) >= PASTE_TIMEOUT_MS => {
+                self.open = None;
+                Some((run, Self::ending()))
+            }
+            _ => None,
+        }
+    }
+
     /// The client went away: if it had a paste open, the ending part to send for it.
     pub fn client_gone(&mut self, client: C) -> Option<(RunId, InputEvent)> {
         match self.open {
-            Some((owner, run)) if owner == client => {
+            Some((owner, run, _)) if owner == client => {
                 self.open = None;
                 Some((run, Self::ending()))
             }
@@ -412,7 +436,7 @@ impl<C: Copy + Eq> PasteOrder<C> {
     /// The run ended: if a paste was open for it, the ending part to send for it.
     pub fn run_ended(&mut self, run: RunId) -> Option<(RunId, InputEvent)> {
         match self.open {
-            Some((_, open)) if open == run => {
+            Some((_, open, _)) if open == run => {
                 self.open = None;
                 Some((run, Self::ending()))
             }
@@ -509,6 +533,8 @@ mod tests {
         assert_eq!(InputEvent::Focus(true).validate(), Ok(()));
     }
 
+    const T: Timestamp = Timestamp(1_000);
+
     fn paste(text: &str, first: bool, last: bool) -> InputEvent {
         InputEvent::Paste(PastePart { text: text.into(), first, last })
     }
@@ -518,26 +544,29 @@ mod tests {
         let run = RunId::new();
         let mut order = PasteOrder::<u32>::new();
         let key = InputEvent::Focus(true);
-        assert_eq!(order.admit(1, run, &key), Ok(()), "no paste open");
-        assert_eq!(order.admit(1, run, &paste("a", true, false)), Ok(()));
+        assert_eq!(order.admit(1, run, &key, T), Ok(()), "no paste open");
+        assert_eq!(order.admit(1, run, &paste("a", true, false), T), Ok(()));
         assert_eq!(order.open(), Some((1, run)));
         // Other input waits, from any client.
-        assert_eq!(order.admit(2, run, &key), Err(PasteRefusal::PasteOpen));
-        assert_eq!(order.admit(1, run, &key), Err(PasteRefusal::PasteOpen));
+        assert_eq!(order.admit(2, run, &key, T), Err(PasteRefusal::PasteOpen));
+        assert_eq!(order.admit(1, run, &key, T), Err(PasteRefusal::PasteOpen));
         // Parts that do not continue the open paste.
-        assert_eq!(order.admit(2, run, &paste("x", false, false)), Err(PasteRefusal::OutOfOrder));
-        assert_eq!(order.admit(1, run, &paste("x", true, false)), Err(PasteRefusal::OutOfOrder));
         assert_eq!(
-            order.admit(1, RunId::new(), &paste("x", false, false)),
+            order.admit(2, run, &paste("x", false, false), T),
             Err(PasteRefusal::OutOfOrder)
         );
-        assert_eq!(order.admit(1, run, &paste("b", false, false)), Ok(()));
-        assert_eq!(order.admit(1, run, &paste("c", false, true)), Ok(()));
+        assert_eq!(order.admit(1, run, &paste("x", true, false), T), Err(PasteRefusal::OutOfOrder));
+        assert_eq!(
+            order.admit(1, RunId::new(), &paste("x", false, false), T),
+            Err(PasteRefusal::OutOfOrder)
+        );
+        assert_eq!(order.admit(1, run, &paste("b", false, false), T), Ok(()));
+        assert_eq!(order.admit(1, run, &paste("c", false, true), T), Ok(()));
         assert_eq!(order.open(), None);
-        assert_eq!(order.admit(2, run, &key), Ok(()));
+        assert_eq!(order.admit(2, run, &key, T), Ok(()));
         // A later part with no paste open, and a whole paste in one part.
-        assert_eq!(order.admit(1, run, &paste("x", false, true)), Err(PasteRefusal::OutOfOrder));
-        assert_eq!(order.admit(1, run, &paste("whole", true, true)), Ok(()));
+        assert_eq!(order.admit(1, run, &paste("x", false, true), T), Err(PasteRefusal::OutOfOrder));
+        assert_eq!(order.admit(1, run, &paste("whole", true, true), T), Ok(()));
         assert_eq!(order.open(), None);
     }
 
@@ -545,7 +574,7 @@ mod tests {
     fn the_daemon_ends_an_abandoned_paste() {
         let run = RunId::new();
         let mut order = PasteOrder::<u32>::new();
-        order.admit(1, run, &paste("a", true, false)).unwrap();
+        order.admit(1, run, &paste("a", true, false), T).unwrap();
         assert_eq!(order.client_gone(2), None, "another client");
         let (to, ending) = order.client_gone(1).unwrap();
         assert_eq!(to, run);
@@ -553,9 +582,38 @@ mod tests {
         assert_eq!(ending.validate(), Ok(()));
         assert_eq!(order.open(), None);
 
-        order.admit(3, run, &paste("a", true, false)).unwrap();
+        order.admit(3, run, &paste("a", true, false), T).unwrap();
         assert_eq!(order.run_ended(RunId::new()), None, "another run");
         assert_eq!(order.run_ended(run), Some((run, paste("", false, true))));
-        assert_eq!(order.admit(4, run, &InputEvent::Focus(false)), Ok(()));
+        assert_eq!(order.admit(4, run, &InputEvent::Focus(false), T), Ok(()));
+    }
+
+    #[test]
+    fn a_stalled_paste_expires() {
+        let run = RunId::new();
+        let mut order = PasteOrder::<u32>::new();
+        let at = |ms: u64| Timestamp(ms);
+        order.admit(1, run, &paste("a", true, false), at(10_000)).unwrap();
+        assert_eq!(order.expire(at(10_000 + PASTE_TIMEOUT_MS - 1)), None, "not yet");
+        // A part keeps the paste alive.
+        order.admit(1, run, &paste("b", false, false), at(14_000)).unwrap();
+        assert_eq!(order.expire(at(10_000 + PASTE_TIMEOUT_MS)), None);
+        assert_eq!(
+            order.admit(2, run, &InputEvent::Focus(true), at(15_000)),
+            Err(PasteRefusal::PasteOpen)
+        );
+        // No part for the timeout: the daemon ends it, and other input flows again.
+        assert_eq!(
+            order.expire(at(14_000 + PASTE_TIMEOUT_MS)),
+            Some((run, paste("", false, true)))
+        );
+        assert_eq!(order.open(), None);
+        assert_eq!(order.admit(2, run, &InputEvent::Focus(true), at(20_000)), Ok(()));
+        assert_eq!(order.expire(at(u64::MAX)), None, "nothing open");
+        // The late part of the expired paste no longer continues anything.
+        assert_eq!(
+            order.admit(1, run, &paste("c", false, true), at(20_001)),
+            Err(PasteRefusal::OutOfOrder)
+        );
     }
 }

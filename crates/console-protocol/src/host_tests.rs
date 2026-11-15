@@ -306,6 +306,55 @@ proptest::proptest! {
 }
 
 #[test]
+fn screens_and_resent_duplicates_never_exhaust_the_window() {
+    // Consumed means: a screen applied to the relay's state, an output discarded as a duplicate.
+    // Neither waits for a flush, so a stream of them flows even while nothing is flushed.
+    let (mut daemon, initial) = Window::open(DAEMON_UNFLUSHED_BUDGET).unwrap();
+    let mut host = Credit::new();
+    host.receive(initial).unwrap();
+    // The new daemon's store already holds everything the host resends: seq 1..=200.
+    let mut sequence = ReliableReceiver::new(200);
+    let run = RunId::new();
+    let screen = HostBody::Screen(Default::default());
+    let output = HostBody::from(&HostEvent::Output {
+        stream: OutputStream::Run(run),
+        first_line: 0,
+        lines: Vec::new(),
+        at: Timestamp(1),
+    });
+    let large = MIN_WINDOW / 2 + 1;
+    for seq in 1..=200u64 {
+        for (body, delivery) in [(&output, Some(sequence.receive(seq).unwrap())), (&screen, None)] {
+            assert!(host.try_spend(large), "the window ran dry at seq {seq}");
+            daemon.received(large).unwrap();
+            assert_eq!(host_data_consumption(body, delivery), Some(Consumption::Now));
+            host.receive(daemon.consumed(large)).unwrap();
+        }
+    }
+    assert_eq!(daemon.held(), 0);
+    // A new output waits for its flush; control uses no credit.
+    assert_eq!(host_data_consumption(&output, Some(Delivery::New)), Some(Consumption::WhenFlushed));
+    assert_eq!(host_data_consumption(&HostBody::Credit(Default::default()), None), None);
+}
+
+#[test]
+fn input_is_written_or_dropped_and_its_credit_returns_either_way() {
+    let (a, b) = (RunId::new(), RunId::new());
+    let mut order = InputSequence::continuing_after(0);
+    let mut handed = HandedRun::new();
+    handed.submit(a).unwrap();
+    assert_eq!(input_consumption(&mut order, &handed, a, 1), Consumption::WhenWritten);
+    assert_eq!(
+        input_consumption(&mut order, &handed, a, 1),
+        Consumption::Now,
+        "a repeat is dropped"
+    );
+    assert_eq!(input_consumption(&mut order, &handed, b, 2), Consumption::Now, "another run");
+    handed.finished(a);
+    assert_eq!(input_consumption(&mut order, &handed, a, 3), Consumption::Now, "the run ended");
+}
+
+#[test]
 fn after_a_reconnection_no_screen_until_watched() {
     // Spec §6.8: a new daemon asks for the screens it relays.
     let (a, b) = (RunId::new(), RunId::new());

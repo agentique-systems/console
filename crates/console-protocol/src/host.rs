@@ -289,6 +289,46 @@ impl Window {
     }
 }
 
+/// When a receiver has consumed a data message and returns its length as credit (spec §6.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Consumption {
+    /// At once, on receipt: a `screen` update applied to the relay's screen state, an `output`
+    /// the daemon already has (resent after a reconnect), an `input` the host drops.
+    Now,
+    /// Once the daemon has flushed the lines of an `output` to its store (spec §10.2).
+    WhenFlushed,
+    /// Once the host has written an `input` to the pseudoterminal.
+    WhenWritten,
+}
+
+/// Daemon side: when the credit of a host message returns; `None` for control messages, which
+/// use no credit. `delivery` is how [`ReliableReceiver::receive`] classified an `output`.
+#[must_use]
+pub fn host_data_consumption(body: &HostBody, delivery: Option<Delivery>) -> Option<Consumption> {
+    match body {
+        HostBody::Output(_) if delivery == Some(Delivery::Duplicate) => Some(Consumption::Now),
+        HostBody::Output(_) => Some(Consumption::WhenFlushed),
+        HostBody::Screen(_) => Some(Consumption::Now),
+        _ => None,
+    }
+}
+
+/// Host side: what becomes of an `input` for `run` with sequence number `seq`, and when its
+/// credit returns. It is written (credit when written) only if `run` is the run in progress and
+/// `seq` is above the last applied; otherwise it is dropped and its credit returns at once.
+pub fn input_consumption(
+    order: &mut InputSequence,
+    handed: &HandedRun,
+    run: RunId,
+    seq: u64,
+) -> Consumption {
+    if handed.in_progress() == Some(run) && order.accept(seq) {
+        Consumption::WhenWritten
+    } else {
+        Consumption::Now
+    }
+}
+
 /// The session host's record of the live screen the daemon watches on this connection. After a
 /// (re)connection nothing is watched: the host sends no `screen` until `watch_screen`
 /// (spec §6.8, §7.4 kind 3).

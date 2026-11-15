@@ -48,6 +48,7 @@ message ClientMessage {
     CreateSurface create_surface = 38;               // [op] -> surface
     RenameSurface rename_surface = 39;               // [op] -> surface
     DeleteSurface delete_surface = 40;               // [op] -> done
+    ReopenView reopen_view = 41;                     // [op] -> view
 
     // Document operations (spec §3.6, §3.10, §7.3).
     InsertCell insert_cell = 50;                     // [op] -> cell
@@ -232,9 +233,17 @@ message CloseView {
   repeated bytes end_kernels = 3;
 }
 
+// Reopens a closed (archived) view: the undo of `close_view` (spec §3.10). Its panes and their
+// drafts are as they were.
+message ReopenView {
+  bytes view = 1;
+  uint64 expected_revision = 2;
+}
+
 // A layout transaction: replaces the view's layout (absent: no panes). The layout must be in
-// canonical form; a stale revision is STALE_REVISION (spec §3.9). Never starts, suspends, or
-// ends a kernel session.
+// canonical form, with at most 256 panes nested at most 24 splits deep (a deeper tree would not
+// decode); clients check with console_protocol::client::apply_layout_request. A stale revision
+// is STALE_REVISION (spec §3.9). Never starts, suspends, or ends a kernel session.
 message ApplyLayout {
   bytes view = 1;
   uint64 expected_revision = 2;
@@ -245,8 +254,9 @@ message ApplyLayout {
 // mode, and, when `draft` is present, its input draft (a separate record per pane, up to
 // 256 KiB). Last writer wins. Pane state is outside the view's revision: this never makes a
 // layout transaction stale. A layout transaction keeps the scroll anchor and follow mode of
-// every pane whose ID and surface survive, and deletes the draft of every pane that is removed
-// or shows another surface.
+// every pane whose ID and surface survive. Drafts are keyed by pane ID: a draft is deleted only
+// when no view, open or closed, holds its pane any more. To move a pane to another view with
+// its draft, add it to the target view before removing it from the source.
 message SetPaneState {
   bytes view = 1;
   bytes pane = 2;
@@ -401,7 +411,7 @@ message Resize {
 // (console_domain::input::PasteOrder): while it is open, other input to the session is BUSY; a
 // part that does not continue it (another client, `first` while open, a later part while none
 // is open) is UNSUPPORTED; when the pasting client disconnects or the run ends, the daemon
-// sends the ending part itself.
+// sends the ending part itself, also when the paste has seen no part for 5 s (tunable).
 message Input {
   bytes run = 1;
   console.common.v1.InputEvent event = 2;

@@ -149,12 +149,43 @@ fn a_layout_transaction_keeps_the_state_of_surviving_panes() {
         "surface replaced: the state given"
     );
     assert!(!state(fresh.id).follow);
-    // The daemon deletes the drafts of panes whose state did not survive.
-    assert_eq!(dropped, vec![b, c]);
-    assert_eq!(
-        dropped_pane_state(view.layout.as_ref(), None),
-        view.panes().iter().map(|p| p.id).collect::<Vec<_>>()
-    );
+    // Only the pane that left the view is reported; the re-surfaced pane keeps its draft.
+    assert_eq!(dropped, vec![c]);
+    assert_eq!(orphaned_panes(&dropped, [&view]), vec![c]);
+}
+
+#[test]
+fn a_draft_survives_a_move_to_another_view_and_the_undo_of_a_close() {
+    // Drafts are keyed by pane ID; only a pane no view holds any more loses its draft.
+    let surface = SurfaceId::new();
+    let mut source = view_with(&[surface, SurfaceId::new()]);
+    let mut target = view_with(&[SurfaceId::new()]);
+    let moved = source.panes()[0].clone();
+
+    // Move: add the pane to the target view first, then remove it from the source.
+    let anchor = target.panes()[0].id;
+    target
+        .edit_layout(target.revision, |l| {
+            l.as_mut().unwrap().split(anchor, Edge::Right, moved.clone())
+        })
+        .unwrap();
+    let mut without = source.layout.clone().unwrap();
+    without.remove(moved.id).unwrap();
+    let left = source.apply_layout(source.revision, Some(without)).unwrap();
+    assert_eq!(left, vec![moved.id]);
+    assert!(orphaned_panes(&left, [&source, &target]).is_empty(), "the draft moves with the pane");
+
+    // Close a view and undo it: its panes exist all along, so nothing is orphaned.
+    let kept = source.panes()[0].id;
+    source.archive(source.revision, Timestamp(9)).unwrap();
+    assert!(orphaned_panes(&[kept], [&source, &target]).is_empty());
+    source.reopen(source.revision).unwrap();
+    assert_eq!(source.archived_at, None);
+    assert_eq!(source.panes()[0].id, kept);
+
+    // Deleting the view (its workspace) orphans the panes no other view holds.
+    let gone: Vec<PaneId> = source.panes().iter().map(|p| p.id).collect();
+    assert_eq!(orphaned_panes(&gone, [&target]), gone);
 }
 
 #[test]

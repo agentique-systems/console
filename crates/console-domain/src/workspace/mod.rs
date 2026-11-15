@@ -176,19 +176,19 @@ impl View {
     /// applies to new panes and to panes whose surface was replaced. No layout transaction
     /// starts, suspends, or ends a kernel session.
     ///
-    /// Returns the panes whose state does not survive ([`dropped_pane_state`]): their draft
-    /// records are deleted with the transaction.
+    /// Returns the panes that left this view ([`removed_panes`]). Their drafts are deleted only
+    /// if no other view holds them ([`orphaned_panes`]).
     pub fn apply_layout(
         &mut self,
         expected_revision: u64,
         layout: Option<LayoutNode>,
     ) -> Result<Vec<PaneId>, EditError> {
-        let dropped = dropped_pane_state(self.layout.as_ref(), layout.as_ref());
+        let removed = removed_panes(self.layout.as_ref(), layout.as_ref());
         self.edit_layout(expected_revision, |current| {
             *current = layout;
             Ok(())
         })?;
-        Ok(dropped)
+        Ok(removed)
     }
 
     /// Applies one layout transaction built by `edit` on a copy of the layout. If `edit` fails
@@ -241,8 +241,18 @@ impl View {
         Ok(())
     }
 
+    /// Reopens a closed (archived) view at `expected_revision`: the undo of a close (spec
+    /// §3.10). Its panes, and their drafts, are as they were.
+    pub fn reopen(&mut self, expected_revision: u64) -> Result<(), EditError> {
+        check_revision(expected_revision, self.revision)?;
+        self.archived_at = None;
+        self.revision += 1;
+        Ok(())
+    }
+
     /// Closes (archives) the view at `expected_revision` (spec §3.10 "Close view"). The
-    /// kernel sessions behind its surfaces are not touched here: see [`lifecycle`].
+    /// kernel sessions behind its surfaces are not touched here: see [`lifecycle`]. Its panes
+    /// still exist, so their drafts are kept until the view is deleted.
     pub fn archive(&mut self, expected_revision: u64, at: Timestamp) -> Result<(), EditError> {
         check_revision(expected_revision, self.revision)?;
         self.archived_at = Some(at);
@@ -325,19 +335,31 @@ fn keep_pane_state(current: &LayoutNode, next: &mut LayoutNode) {
     }
 }
 
-/// The panes of `current` whose per-placement state does not survive `next`: removed, or now
-/// showing another surface (a draft or scroll anchor belongs to the surface it was made for).
+/// The panes of `current` that are not in `next`: they left the view.
 #[must_use]
-pub fn dropped_pane_state(current: Option<&LayoutNode>, next: Option<&LayoutNode>) -> Vec<PaneId> {
+pub fn removed_panes(current: Option<&LayoutNode>, next: Option<&LayoutNode>) -> Vec<PaneId> {
     let Some(current) = current else { return Vec::new() };
     current
         .panes()
         .into_iter()
-        .filter(|pane| {
-            next.and_then(|n| n.pane(pane.id)).is_none_or(|kept| kept.surface != pane.surface)
-        })
+        .filter(|pane| next.and_then(|n| n.pane(pane.id)).is_none())
         .map(|pane| pane.id)
         .collect()
+}
+
+/// Of `candidates`, the panes no view holds any more, open or closed: their drafts are deleted.
+///
+/// Drafts are keyed by pane ID alone (pane IDs are unique), so a pane moved to another view keeps
+/// its draft: the mover adds the pane to the target view before removing it from the source.
+/// A closed view keeps its panes until it is deleted, so reopening it finds their drafts.
+#[must_use]
+pub fn orphaned_panes<'a>(
+    candidates: &[PaneId],
+    views: impl IntoIterator<Item = &'a View>,
+) -> Vec<PaneId> {
+    let held: std::collections::BTreeSet<PaneId> =
+        views.into_iter().flat_map(|v| v.panes().into_iter().map(|p| p.id)).collect();
+    candidates.iter().copied().filter(|pane| !held.contains(pane)).collect()
 }
 
 /// Checks a pane's input draft (spec §3.3): a separate record per pane, at most

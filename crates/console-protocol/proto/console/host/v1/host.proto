@@ -7,6 +7,10 @@
 // `hello_ack` (its version, channel, and instance ID) or `error`. The host then sends `status`
 // and `credit`; the daemon answers with `ack` (what it has stored) and `credit`.
 //
+// Store failure. A daemon whose store fails reports it and exits; it never keeps a host waiting
+// for acknowledgements or credit it cannot give. A new daemon holds nothing and opens its window
+// at once.
+//
 // Reliability. Host messages that change the daemon's record of the kernel session are
 // *reliable*: they carry `seq` 1, 2, 3, … for the host's whole lifetime, across daemon
 // connections. The daemon acknowledges `through_seq` only once everything up to it is
@@ -34,8 +38,11 @@
 // (frame header excluded). Credit is a window, per connection: the first `credit` on a
 // connection opens it (at least the frame limit, 1 MiB: the daemon grants 1 MB, its §10.3
 // budget of unflushed output per kernel session; the host grants 1 MiB of unwritten input), and
-// every later `credit` returns exactly the bytes the receiver has consumed since (flushed to
-// the store, resp. written to the pseudoterminal), promptly and in any size. Outstanding credit
+// every later `credit` returns exactly the bytes the receiver has consumed since, promptly and
+// in any size. Consumed means: `output` flushed to the store, or discarded as a duplicate resent
+// after a reconnect; `screen` applied to the relay's screen state; `input` written to the
+// pseudoterminal, or dropped (its run is not running, or its sequence number is not above the
+// last applied). Outstanding credit
 // therefore never exceeds the window, and a blocked sender always gets the whole window back,
 // which fits any frame. A receiver opens a new window only once it holds nothing from an
 // earlier connection. The host opens its window right after `status`, the daemon right after

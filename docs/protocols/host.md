@@ -101,10 +101,17 @@ Credit bounds data, never control, and is a **bounded window** per connection.
   of unflushed output per kernel session, `DAEMON_UNFLUSHED_BUDGET`), the host 1 MiB for input
   (`HOST_INPUT_WINDOW`: the most unwritten input it holds). The host opens its window right
   after `status`, the daemon right after its `ack`.
-- **Returns.** Every later `credit` returns exactly the bytes the receiver has consumed since
-  (flushed to the store, resp. written to the pseudoterminal), promptly and in any size. A
-  grant that would raise the sender's credit above the window, or data beyond it, is a
-  protocol error (`host::Credit`, `host::Window`).
+- **Returns.** Every later `credit` returns exactly the bytes the receiver has consumed since,
+  promptly and in any size. A grant that would raise the sender's credit above the window, or
+  data beyond it, is a protocol error (`host::Credit`, `host::Window`).
+- **Consumed** means, per kind (`host::Consumption`, `host_data_consumption`,
+  `input_consumption`):
+  - `output`: flushed to the store, or discarded as a duplicate resent after a reconnect;
+  - `screen`: applied to the relay's screen state, on receipt;
+  - `input`: written to the pseudoterminal, or dropped because its run is not running or its
+    sequence number is not above the last applied.
+
+  So screens and resent duplicates never wait for a flush, and never exhaust the window.
 - **Bounded and live.** Outstanding credit never exceeds the window, so the receiver never
   holds more than its budget; and a blocked sender always gets its whole window back, which
   fits any frame, so it never stalls forever (property test
@@ -112,6 +119,9 @@ Credit bounds data, never control, and is a **bounded window** per connection.
   random consumption, reconnects).
 - **Reconnect.** Credit starts at zero on every connection; a receiver opens a new window only
   once it holds nothing from an earlier connection.
+- **Store failure.** A daemon whose store fails reports it and exits; it never keeps a host
+  waiting for acknowledgements or credit it cannot give. A new daemon holds nothing and opens
+  its window at once, and the host resends what was not acknowledged.
 - A host without credit stops reading the pseudoterminal (output is never dropped) and keeps
   only the latest screen state; a daemon without credit holds its input. A reliable control
   message still waits for the reliable messages before it (their order matters), which wait

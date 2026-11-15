@@ -31,6 +31,7 @@ fn every_request() -> Vec<Request> {
         Request::CreateSurface(Default::default()),
         Request::RenameSurface(Default::default()),
         Request::DeleteSurface(Default::default()),
+        Request::ReopenView(Default::default()),
         Request::InsertCell(Default::default()),
         Request::EditCell(Default::default()),
         Request::MoveCell(Default::default()),
@@ -123,7 +124,9 @@ fn every_request_has_exactly_one_kind_of_reply_or_an_error() {
 fn mutating_requests_and_only_they_carry_an_operation_id() {
     // Spec §7.5: mutating requests carry an operation ID.
     let mutating: Vec<bool> = every_request().iter().map(is_mutating).collect();
-    assert_eq!(mutating.iter().filter(|m| **m).count(), 26);
+    assert_eq!(mutating.iter().filter(|m| **m).count(), 27);
+    assert!(is_mutating(&Request::ReopenView(Default::default())));
+    assert_eq!(expected_reply(&Request::ReopenView(Default::default())), Some(Reply::View));
     assert!(is_mutating(&Request::StopDaemon(Default::default())));
     assert!(!is_mutating(&Request::DaemonStatus(Default::default())));
     assert!(is_mutating(&Request::SetPaneState(Default::default())));
@@ -233,6 +236,65 @@ fn list_pages_fit_their_budget_and_never_come_back_empty() {
     assert_eq!((page.len(), more), (1, false), "one item always goes out");
     let (page, more) = take_page(Vec::<crate::common::pb::Surface>::new(), 0, 100);
     assert!(page.is_empty() && !more);
+}
+
+#[test]
+fn a_layout_is_checked_before_it_is_sent_and_the_deepest_one_decodes() {
+    use console_domain::ids::{ViewId, WorkspaceId};
+    use console_domain::limits::MAX_LAYOUT_DEPTH;
+    use console_domain::workspace::{Edge, LayoutError, LayoutNode, Pane, View};
+    // The deepest layout the cap allows: splits alternating axis, each inside the last.
+    let first = Pane::new(SurfaceId::new());
+    let mut layout = LayoutNode::single(first.clone());
+    let mut target = first.id;
+    for i in 0..MAX_LAYOUT_DEPTH {
+        let next = Pane::new(SurfaceId::new());
+        let edge = if i.is_multiple_of(2) { Edge::Right } else { Edge::Bottom };
+        layout.split(target, edge, next.clone()).unwrap();
+        target = next.id;
+    }
+    let view_id = ViewId::new();
+    let request = apply_layout_request(view_id, 3, Some(&layout)).unwrap();
+    assert_eq!(request.expected_revision, 3);
+
+    // It decodes inside the deepest message that carries it: a `views` reply.
+    let view = View::new(view_id, WorkspaceId::new(), "deep".into(), Some(layout.clone())).unwrap();
+    let reply = pb::ServerMessage {
+        request_id: 9,
+        body: Some(Answer::Views(pb::Views {
+            views: vec![crate::common::pb::View::from(&view)],
+            more: false,
+        })),
+    };
+    let decoded = pb::ServerMessage::decode(reply.encode_to_vec().as_slice()).unwrap();
+    let Some(Answer::Views(views)) = decoded.body else { panic!("not a views reply") };
+    assert_eq!(View::try_from(views.views[0].clone()).unwrap(), view);
+
+    // One level more is refused before it is sent.
+    let mut deeper = layout;
+    let edge = if MAX_LAYOUT_DEPTH.is_multiple_of(2) { Edge::Right } else { Edge::Bottom };
+    deeper.split(target, edge, Pane::new(SurfaceId::new())).unwrap();
+    assert_eq!(
+        apply_layout_request(view_id, 3, Some(&deeper)),
+        Err(LayoutError::Invalid("splits nested too deeply"))
+    );
+    assert!(apply_layout_request(view_id, 3, None).is_ok(), "a view with no panes");
+
+    // Why the cap exists: far deeper nesting does not decode at all.
+    let mut node = crate::common::pb::LayoutNode {
+        node: Some(crate::common::pb::layout_node::Node::Pane(crate::common::pb::Pane::default())),
+    };
+    for _ in 0..40 {
+        let split = crate::common::pb::Split {
+            axis: crate::common::pb::Axis::Horizontal as i32,
+            children: vec![crate::common::pb::SplitChild { weight: 1.0, node: Some(node) }],
+        };
+        node = crate::common::pb::LayoutNode {
+            node: Some(crate::common::pb::layout_node::Node::Split(split)),
+        };
+    }
+    let too_deep = crate::common::pb::View { layout: Some(node), ..Default::default() };
+    assert!(crate::common::pb::View::decode(too_deep.encode_to_vec().as_slice()).is_err());
 }
 
 fn busy_document() -> (Document, Vec<Delta>) {

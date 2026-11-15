@@ -9,6 +9,8 @@
 use std::time::Duration;
 
 use console_domain::document::{Delta, Snapshot};
+use console_domain::ids::ViewId;
+use console_domain::workspace::{LayoutError, LayoutNode};
 use prost::Message;
 
 use crate::common::convert::{ConvertError, WireId, id};
@@ -110,6 +112,7 @@ pub fn expected_reply(request: &Request) -> Option<Reply> {
         Request::CreateWorkspace(_) | Request::RenameWorkspace(_) => Reply::Workspace,
         Request::CreateView(_)
         | Request::RenameView(_)
+        | Request::ReopenView(_)
         | Request::CloseView(_)
         | Request::ApplyLayout(_) => Reply::View,
         Request::CreateSurface(_) | Request::RenameSurface(_) => Reply::Surface,
@@ -255,6 +258,21 @@ pub fn check_request(message: &pb::ClientMessage) -> Result<Option<OperationId>,
         (false, 0) => Ok(None),
         (false, _) => unsupported("only mutating requests carry an operation id"),
     }
+}
+
+/// Builds an `apply_layout` request after checking the layout as the daemon will: canonical
+/// form, at most [`console_domain::limits::MAX_PANES_PER_VIEW`] panes, splits nested at most
+/// [`console_domain::limits::MAX_LAYOUT_DEPTH`] deep (spec §3.9, §7.2). A layout that fails
+/// would be refused, or would not decode at all, so a client never sends one.
+pub fn apply_layout_request(
+    view: ViewId,
+    expected_revision: u64,
+    layout: Option<&LayoutNode>,
+) -> Result<pb::ApplyLayout, LayoutError> {
+    if let Some(layout) = layout {
+        layout.validate()?;
+    }
+    Ok(pb::ApplyLayout { view: view.to_wire(), expected_revision, layout: layout.map(Into::into) })
 }
 
 // ---------------------------------------------------------------------------------------------
