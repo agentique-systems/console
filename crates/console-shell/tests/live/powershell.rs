@@ -548,19 +548,14 @@ fn open_channel_without_a_nonce(target: Target) {
     });
     let first = match started {
         Some(Some(first)) => first,
-        Some(None) => {
-            eprintln!(
-                "SKIP: {target:?}: the execution policy of this machine does not load profile \
-                 scripts, so the manual install in a profile did not run. The policy was not \
-                 overridden. PowerShell said: {}",
-                String::from_utf8_lossy(&shell.cap.snapshot())
-                    .lines()
-                    .find(|line| line.contains("disabled") || line.contains("cannot be loaded"))
-                    .unwrap_or("(nothing about the profile)")
-                    .trim()
-            );
+        // Only a refusal by the machine's policy is a skip. A prompt without markers that
+        // PowerShell did not refuse is a broken manual install: it fails.
+        Some(None) if skipped_for_policy(&shell, "the manual install in a profile") => {
             shell.finish();
             return;
+        }
+        Some(None) => {
+            panic!("{target:?}: a prompt without markers, and no refusal:\n{}", shell.dump())
         }
         None => panic!("{target:?}: no prompt:\n{}", shell.dump()),
     };
