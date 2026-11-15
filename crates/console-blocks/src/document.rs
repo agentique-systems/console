@@ -451,8 +451,17 @@ impl Document {
         Ok(())
     }
 
+    /// The position of block `id` in document order among the blocks the document holds
+    /// (0 is the first), or `None` if it does not hold the block. Constant time. Positions of
+    /// later blocks shift when earlier blocks are evicted, so a caller must not keep them
+    /// across an eviction (spec §5.6; used by the document publisher for window tests).
+    #[must_use]
+    pub fn position_of(&self, id: BlockId) -> Option<usize> {
+        self.index.get(&id).copied()
+    }
+
     fn position(&self, id: BlockId) -> Result<usize, DocumentError> {
-        self.index.get(&id).copied().ok_or(DocumentError::UnknownBlock(id))
+        self.position_of(id).ok_or(DocumentError::UnknownBlock(id))
     }
 
     /// The position of `id`, provided it is an open terminal region.

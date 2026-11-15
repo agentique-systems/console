@@ -1,0 +1,145 @@
+//! The session view: one pane that shows a session's block document (spec §4.6, §5.5, §5.7,
+//! §7.2, §7.4, §7.5).
+//!
+//! [`SessionView`] assembles four parts behind a small transport seam:
+//!
+//! | Part | Module | What the view does with it |
+//! |---|---|---|
+//! | document model | `console_render::document` | applies messages, takes one plan per frame, reports heights |
+//! | grid painter | [`crate::terminal`] | paints the rows of each block and the alt screen from row snapshots |
+//! | block chrome | [`crate::blocks`] | headers, the collapsed-rows notice, the error block |
+//! | input | [`crate::input`] | wraps the rows; its bytes go to the transport unchanged |
+//!
+//! The view is a projection (spec §7.1): it holds no session, and dropping it sends nothing
+//! and ends nothing (spec §4.5).
+//!
+//! # What the owner does
+//!
+//! 1. Implement [`SessionTransport`]: a `send` that does not block. Send every
+//!    [`SessionRequest`] to the daemon once, in order. The view hands its requests over from
+//!    a task, when no update of the view is under way, so `send` may call
+//!    [`SessionView::receive`] at once.
+//! 2. Create the view with [`SessionView::new`] and give it the pane. It sends nothing until
+//!    its size has settled; then one [`SessionRequest::Resize`] and the subscribe request.
+//! 3. Hand everything that arrives to [`SessionView::receive`] **in wire order**
+//!    ([`SessionMessage`]): subscribe responses, deltas, each row response with its request,
+//!    [`SessionMessage::RowsFailed`] for a row request that got an error or no answer, the
+//!    session's modes, and [`SessionMessage::ConnectionReset`] first on every new connection.
+//!    The transport owns every timeout (see `console_render::document`).
+//! 4. Install [`default_key_bindings`], or bind the actions of this module to other keys;
+//!    turn passthrough on and off with [`SessionView::set_passthrough`].
+//! 5. Show the question for [`SessionView::pending_paste`] and answer it with
+//!    [`SessionView::confirm_paste`].
+//! 6. Perform the [`BlockAction`](crate::blocks::BlockAction)s that arrive as
+//!    [`SessionRequest::Action`]. The view applies only `ToggleCollapse`, on its model.
+//!
+//! # What a frame costs
+//!
+//! One frame is one plan of the document model and work proportional to the blocks and rows
+//! of that plan (spec §5.6, §14.3 Spike B). Row snapshots are kept per block revision and
+//! row range. Header content is kept for closed blocks while **everything it was derived
+//! from** is equal: trust, lifecycle, command metadata, the execution environment; not the
+//! revision, because a block's trust changes without it (contract C-1.3). A running block's
+//! content is derived on every frame (its running time is content). The caches hold the
+//! blocks of the last plan and nothing else. [`SessionViewStats`] has the counters.
+//!
+//! # What a header offers (spec §4.6)
+//!
+//! Only what the view can stand behind: no Copy command and no Rerun for a command whose
+//! text the model had to cut (it is not the command that ran; a note under the header says
+//! so, and such an action is dropped if it arrives all the same), and no collapse toggle in
+//! the header's actions for a block the model does not collapse.
+//!
+//! # Size (spec §5.5 item 6)
+//!
+//! The pane's bounds and the cell metrics give `cols × rows`. **A size is settled when two
+//! frames in a row compute it**: the frame that sees a new size asks for one more frame, and
+//! that frame, if it sees the same size, gives the model the new width and sends one
+//! `Resize`. A window that is being dragged therefore sends nothing until it rests. The size
+//! is never zero in either direction; a pane that is hidden or smaller than one cell sends
+//! nothing at all, not even the subscription.
+//!
+//! # Scrolling and anchoring (spec §7.2)
+//!
+//! Scroll position and follow mode are the document model's. The view adds one rule of its
+//! own: when a block that was never laid out gets its header height while the viewport is
+//! anchored in that block's rows, the scroll position moves by the same amount, so that
+//! the rows on screen stay where they are.
+//!
+//! While the alt screen is shown (spec §5.7) the list is not drawn and does not scroll; it
+//! comes back at the position it had.
+//!
+//! Input returns to the newest output: bytes sent to the session while the pane is scrolled
+//! up (a key, a paste) jump to the bottom and follow again.
+//!
+//! # Keyboard and mouse (spec §7.4, §5.7)
+//!
+//! [`default_key_bindings`] has the key contract. A key that types while a block header, an
+//! action or a control has the focus goes to the terminal, focus and key; Enter and Space
+//! activate the focused control instead.
+//!
+//! **Mouse modes apply on the alt screen only.** The input element reports cells relative to
+//! the pane, which is the program's screen there. In the block list the screen starts under
+//! a header, down a scrolled list, so a report would name the wrong cell; none is sent, the
+//! wheel scrolls the list, and clicks are the view's. (The input element needs an origin
+//! for its grid before this can change.)
+//!
+//! # Idle (spec §2.4 M-07)
+//!
+//! A frame is drawn when a message arrived, the user did something, the pane changed, or a
+//! frame asked for one more: to confirm a size (exactly one), or to correct a height (a few
+//! at most, bounded). [`SessionViewStats::self_requested_frames`] counts them; at rest there
+//! are none. Besides that there are three timers, and each exists only while it has
+//! something to do:
+//!
+//! * the document model's `next_wakeup` (a row fetch to repeat), one timer;
+//! * the running-time tick of a command header, once per second, only while the header of a
+//!   running command is on screen (the chrome's own timer; a header that is scrolled away
+//!   is not built);
+//! * the cursor's blink, only while the terminal has the keyboard focus, the cursor is on
+//!   screen, [`SessionViewOptions::cursor_blink`] is set and motion is not reduced.
+//!
+//! # Untrusted content (spec §13.1, §13.2)
+//!
+//! Everything from the model was sent by another process. Command text, working directory
+//! and kind ids go through the chrome's bounded text; rows go through the grid painter,
+//! clipped to the pane's columns before they are copied (a row wider than the pane is
+//! clipped, never wrapped: reflow is the daemon's job); the status line and the preedit
+//! text are bounded lines. Nothing is interpreted: no links, no markup.
+//!
+//! # Accessibility (spec §7.5)
+//!
+//! The view is a group named [`LIST_LABEL`]. Inside it, in paint and tab order: the terminal
+//! (a group named [`TERMINAL_LABEL`]) with one `Terminal` node per block region on screen,
+//! named [`ROWS_LABEL`], whose value is the text of the rows **on screen**, at most
+//! [`REGION_TEXT_MAX_ROWS`](crate::terminal::REGION_TEXT_MAX_ROWS) rows and
+//! [`REGION_TEXT_MAX_BYTES`](crate::terminal::REGION_TEXT_MAX_BYTES) bytes (the same bound
+//! holds for the alt screen, named [`ALT_SCREEN_LABEL`]); then each block header with its
+//! actions (the chrome's nodes); then the status line (a status, or an alert for a failure)
+//! and the "jump to bottom" button.
+
+mod cache;
+mod chrome;
+mod convert;
+mod element;
+mod frame;
+mod geometry;
+mod options;
+mod transport;
+mod view;
+
+pub use cache::{rows_id, tail_rows_id};
+pub use chrome::{
+    ALT_SCREEN_LABEL, JUMP_LABEL, LIST_LABEL, ROWS_LABEL, TERMINAL_LABEL, alt_screen_id,
+    block_notes, chrome_id, jump_id, notes_id, preedit_id, root_id, status_id, sync_text,
+    terminal_id,
+};
+pub use convert::PLACEHOLDER_MARK;
+pub use frame::{FrameBlock, FrameRecord, FrameRows};
+pub use options::{SessionViewOptions, SessionViewStats};
+pub use transport::{SessionMessage, SessionRequest, SessionTransport};
+pub use view::{
+    ALT_SCREEN_CONTEXT, FocusBlocks, FocusNext, FocusPrevious, FocusTerminal, KEY_CONTEXT,
+    PendingPaste, ScrollPageDown, ScrollPageUp, ScrollToBottom, ScrollToTop, SessionView,
+    default_key_bindings,
+};

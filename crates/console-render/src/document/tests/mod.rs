@@ -157,6 +157,7 @@ pub(super) fn rows_from(
         row_count,
         cursor: None,
         base_revision,
+        cols: 0,
     }))
 }
 
@@ -550,6 +551,7 @@ impl Daemon {
             row_count: new as u64,
             cursor: block.info.cursor,
             base_revision,
+            cols: 0,
         }));
         let announcement = changed(block.info.clone());
         if cursor {
