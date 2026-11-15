@@ -296,6 +296,7 @@ fn the_ordered_stream_follows_the_wire_through_a_restarted_snapshot() {
         }),
     );
     let client = Client::connect(&options(&channel)).unwrap();
+    let events = client.events();
     let (requests, stream) = client.open_stream();
     let subscribe = subscribe_request(document, 120);
     let rows = rows_request(document, 7, 8);
@@ -305,7 +306,7 @@ fn the_ordered_stream_follows_the_wire_through_a_restarted_snapshot() {
     requests.block_rows(rows.clone()).unwrap();
     requests.document_set_window(window.clone()).unwrap();
     let mut items: Vec<StreamItem> = (0..16).map(|_| next(&stream).unwrap()).collect();
-    // After the last page: an unsubscribe sent earlier would have superseded the snapshot.
+    // After the last page: an unsubscribe on the wire drops the pages still due.
     requests.document_unsubscribe(document).unwrap();
     items.push(next(&stream).unwrap());
     assert_eq!(
@@ -329,6 +330,140 @@ fn the_ordered_stream_follows_the_wire_through_a_restarted_snapshot() {
     }
     assert_eq!(stream.try_recv(), Ok(None));
     assert_eq!(client.stats(), Default::default(), "nothing was dropped");
+    // Session events and deltas went to the ordered stream only.
+    assert_eq!(events.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+}
+
+/// The daemon resyncs a live subscriber: page 0 again under the original subscribe id. A
+/// subscribe request that could not be sent leaves the live one in place.
+#[test]
+fn a_resync_reaches_a_live_subscription_and_a_failed_subscribe_supersedes_nothing() {
+    let channel = unique_channel("resync");
+    let document = DocumentId::new();
+    let subscribed = Arc::new(AtomicU64::new(0));
+    let original = Arc::clone(&subscribed);
+    let _daemon = FakeDaemon::start(
+        &channel,
+        after_handshake(&channel, move |request| {
+            let id = request.request_id;
+            let frames = match &request.body {
+                Some(Request::DocumentSubscribe(_)) => {
+                    original.store(id, Ordering::SeqCst);
+                    vec![snapshot_page(id, 0, false, 1, 1, 10), delta(document, 11)]
+                }
+                // The trigger: a resync of the original subscription, a stray page after it.
+                Some(Request::Ping(ping)) => {
+                    let id = original.load(Ordering::SeqCst);
+                    vec![
+                        delta(document, 12),
+                        snapshot_page(id, 0, true, 1, 2, 20),
+                        snapshot_page(id, 1, false, 1, 2, 20),
+                        snapshot_page(id, 2, false, 1, 2, 20),
+                        delta(document, 21),
+                        frame(
+                            request.request_id,
+                            Reply::Ping(pb::PingResponse { nonce: ping.nonce }),
+                        ),
+                    ]
+                }
+                _ => return Act::Close,
+            };
+            Act::Send(frames)
+        }),
+    );
+    let client = Client::connect(&options(&channel)).unwrap();
+    let (requests, stream) = client.open_stream();
+    let subscribe = subscribe_request(document, 80);
+    requests.document_subscribe(subscribe.clone()).unwrap();
+    assert_eq!(labels(&[next(&stream).unwrap(), next(&stream).unwrap()]), ["P0", "D11"]);
+
+    // A newer subscribe request that does not fit into a frame is not sent, and supersedes
+    // nothing.
+    let mut oversized = subscribe_request(document, 81);
+    if let Some(window) = &mut oversized.window {
+        window.first_block = vec![1; 5 * 1024 * 1024];
+    }
+    let refused = requests.document_subscribe(oversized);
+    assert!(matches!(refused, Err(ClientError::Ipc(_))), "{refused:?}");
+
+    assert_eq!(client.ping(1).unwrap(), 1);
+    let items: Vec<StreamItem> = (0..4).map(|_| next(&stream).unwrap()).collect();
+    assert_eq!(labels(&items), ["D12", "P0", "P1", "D21"]);
+    let StreamItem::Subscribed { request, page } = &items[1] else { unreachable!() };
+    assert_eq!((request, page.resume_seq), (&subscribe, 20), "the original request");
+    assert_eq!(stream.try_recv(), Ok(None));
+    assert_eq!(client.stats().unmatched_replies, 1, "the page after the last");
+}
+
+/// A resync that arrives while the connection is idle (its watchdog asleep) and whose next
+/// page never comes still times out: the reader wakes the watchdog.
+#[test]
+fn a_resync_whose_next_page_never_comes_times_out_on_an_idle_connection() {
+    let channel = unique_channel("stuck");
+    let document = DocumentId::new();
+    let _daemon = FakeDaemon::start(
+        &channel,
+        after_handshake(&channel, move |request| match &request.body {
+            Some(Request::DocumentSubscribe(_)) => {
+                let id = request.request_id;
+                Act::Paced(vec![
+                    (Duration::ZERO, snapshot_page(id, 0, false, 1, 1, 10)),
+                    // Long after the watchdog went to sleep: a resync, and then nothing.
+                    (Duration::from_millis(800), snapshot_page(id, 0, true, 1, 2, 20)),
+                ])
+            }
+            _ => Act::Close,
+        }),
+    );
+    let timeout = Duration::from_millis(300);
+    let tunables = Tunables {
+        request_timeout: timeout,
+        write_stall_limit: STEP,
+        watch_period: Duration::from_millis(50),
+    };
+    let client = connect_with(&channel, tunables);
+    let (requests, stream) = client.open_stream();
+    requests.document_subscribe(subscribe_request(document, 80)).unwrap();
+    assert_eq!(labels(&[next(&stream).unwrap(), next(&stream).unwrap()]), ["P0", "P0"]);
+    match next(&stream).unwrap() {
+        StreamItem::SubscribeFailed { failure, .. } => {
+            assert_eq!(failure, Failure::Timeout(timeout))
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(client.stats().timed_out_requests, 1);
+}
+
+/// A frame of empty entries counts at its decoded size: a delta of 1.3 million empty rows
+/// (2.6 MB on the wire, more than 64 MiB decoded) is dropped and counted, and the stream and
+/// the connection go on.
+#[test]
+fn a_frame_of_empty_entries_is_measured_decoded() {
+    const ROWS: usize = 1_300_000;
+    let channel = unique_channel("empties");
+    let document = DocumentId::new();
+    let _daemon = FakeDaemon::start(
+        &channel,
+        after_handshake(&channel, move |request| match &request.body {
+            Some(Request::DocumentSubscribe(_)) => {
+                let mut flood = delta(document, 1);
+                if let Some(Reply::DocumentDelta(delta)) = &mut flood.body {
+                    let rows = pb::RowsDelta {
+                        rows: vec![pb::Row::default(); ROWS],
+                        ..Default::default()
+                    };
+                    delta.ops = vec![pb::DocumentOp { op: Some(pb::document_op::Op::Rows(rows)) }];
+                }
+                Act::Send(vec![replay(request.request_id, 0), flood, delta(document, 2)])
+            }
+            _ => Act::Close,
+        }),
+    );
+    let client = Client::connect(&options(&channel)).unwrap();
+    let (requests, stream) = client.open_stream();
+    requests.document_subscribe(subscribe_request(document, 80)).unwrap();
+    assert_eq!(labels(&[next(&stream).unwrap(), next(&stream).unwrap()]), ["P0", "D2"]);
+    assert_eq!(client.stats().oversized_messages, 1);
 }
 
 #[test]

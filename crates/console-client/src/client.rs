@@ -34,8 +34,8 @@ use std::fmt;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::thread::JoinHandle;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::thread::{JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
 use console_domain::ResourceId;
@@ -146,6 +146,9 @@ pub(crate) struct Shared {
     writing: AtomicU64,
     /// Whether the watchdog sleeps until somebody wakes it.
     watchdog_asleep: AtomicBool,
+    /// The watchdog thread, so the reader can wake it: a frame can give the connection a
+    /// deadline (a resync makes a page of a live subscription due).
+    watchdog: OnceLock<Thread>,
 }
 
 /// A panic in a thread that holds one of this crate's locks leaves the data consistent:
@@ -165,7 +168,19 @@ impl Shared {
 fn read_loop(mut reader: FrameReader<Stream>, shared: &Shared) {
     let reason = loop {
         match reader.read::<pb::ServerFrame>() {
-            Ok(Some(frame)) => lock(&shared.router).dispatch(frame, Instant::now()),
+            Ok(Some(frame)) => {
+                lock(&shared.router).dispatch(frame, Instant::now());
+                // The watchdog announces its sleep before it looks at the deadlines for the
+                // last time, so either it sees the one this frame set, or this sees the
+                // announcement.
+                if shared.watchdog_asleep.load(Ordering::SeqCst)
+                    && lock(&shared.router).timed() > 0
+                    && shared.watchdog_asleep.swap(false, Ordering::SeqCst)
+                    && let Some(watchdog) = shared.watchdog.get()
+                {
+                    watchdog.unpark();
+                }
+            }
             Ok(None) if shared.closing.load(Ordering::SeqCst) => break DisconnectReason::Local,
             Ok(None) => break DisconnectReason::Remote,
             Err(_) if shared.closing.load(Ordering::SeqCst) => break DisconnectReason::Local,
@@ -185,8 +200,9 @@ fn read_loop(mut reader: FrameReader<Stream>, shared: &Shared) {
 /// requests of the ordered stream) when they have been unanswered for the request timeout.
 ///
 /// It costs nothing while the connection is idle: after one period without a write and
-/// without such a request it sleeps until the next sender wakes it. Otherwise it looks once
-/// per period.
+/// without such a request it sleeps until the next sender wakes it, or the reader, when a
+/// frame makes a page of a live subscription due (a resync). Otherwise it looks once per
+/// period.
 fn watch_writes(shared: &Shared, control: &Stream, tunables: Tunables) {
     // The write that was in progress at an earlier look, and since when it has been seen.
     let mut stalled: Option<(u64, Instant)> = None;
@@ -288,6 +304,8 @@ impl Link {
             .name("console-client-watchdog".to_owned())
             .spawn(move || watch_writes(&shared, &watch_control, tunables))
             .map_err(io)?;
+        // Set once, here; nothing else sets it.
+        let _ = link.shared.watchdog.set(watchdog.thread().clone());
         link.watchdog = Some(watchdog);
         Ok(link)
     }
@@ -603,9 +621,15 @@ impl Client {
         request: StreamRequest,
     ) -> Result<(), ClientError> {
         let now = Instant::now();
+        let supersedes = request.supersedes();
         let register =
             |router: &mut Router, id| router.register_stream(id, generation, request, now);
-        self.inner.link.send(Vec::new(), body, register).map(|_| ())
+        let id = self.inner.link.send(Vec::new(), body, register)?;
+        // Only now that the request is on the wire does it replace the older ones.
+        if let Some(document_id) = supersedes {
+            lock(&self.shared().router).supersede(generation, id, &document_id);
+        }
+        Ok(())
     }
 
     /// What the connection's threads share.
@@ -627,7 +651,12 @@ impl Client {
     /// A new receiver for stream frames (`request_id == 0`) and the final
     /// [`ClientEvent::Disconnected`].
     ///
-    /// Every receiver gets every frame that arrives after this call, in order. Call it
+    /// Session events and document deltas are not among them: they go to the ordered stream
+    /// ([`Client::open_stream`]) only, in their place among the replies a document model
+    /// needs. Everything else (toy events, and stream messages of a newer protocol minor that
+    /// this build decodes) comes here.
+    ///
+    /// Every receiver gets every such frame that arrives after this call, in order. Call it
     /// *before* subscribing to a resource, otherwise the first events can be missed.
     ///
     /// A receiver buffers up to [`EVENT_QUEUE_CAPACITY`] events. One that falls further behind

@@ -20,7 +20,8 @@ use crate::route::{Router, StreamRequest};
 use crate::session::OperationId;
 use crate::stream::{
     Failure, InputReplies, MAX_DELTA_OPS, MAX_OUTSTANDING_INPUTS, MAX_PAGE_BLOCKS,
-    MAX_STREAM_REQUESTS, STREAM_QUEUE_ITEMS, StreamEnd, StreamItem, StreamQueue,
+    MAX_STREAM_REQUESTS, STREAM_QUEUE_BYTES, STREAM_QUEUE_ITEMS, StreamEnd, StreamItem,
+    StreamQueue,
 };
 use crate::{ClientStats, MAX_SESSIONS};
 
@@ -103,11 +104,73 @@ fn a_snapshot_of_three_pages_arrives_page_by_page_with_its_request() {
         assert_eq!(*request, subscribe_request(document, 7), "each page comes with its request");
         assert_eq!((page.blocks.len(), page.total_blocks, page.resume_seq), (2, 6, 10));
     }
-    // The last page finished the request: a page after it is dropped and counted.
-    assert_eq!(router.timed(), 0);
+    // The last page made the subscription live: no deadline, still routable, and a page
+    // after the last other than page 0 is dropped and counted.
+    assert_eq!((router.timed(), router.subscription_count()), (0, 1));
     router.dispatch(page(7, 3, false), Instant::now());
+    router.dispatch(page(7, 1, true), Instant::now());
     assert_eq!(drain(&queue).0, []);
+    assert_eq!(router.stats().unmatched_replies, 2);
+}
+
+/// After an internal inconsistency the daemon sends a new snapshot, page 0 under the id of
+/// the original subscribe request, to a subscriber that has gone live (contract C-1.4).
+#[test]
+fn a_resync_snapshot_of_a_live_subscription_is_delivered() {
+    let document = DocumentId::new();
+    let (mut router, generation, queue) = open();
+    subscribe(&mut router, generation, 4, document);
+    router.dispatch(page(4, 0, false), Instant::now());
+    router.dispatch(delta(document, 11), Instant::now());
+    // The resync: three pages, a delta between them, a stray page after the last.
+    router.dispatch(page(4, 0, true), Instant::now());
+    assert_eq!(router.timed(), 1, "a page is due again");
+    router.dispatch(delta(document, 12), Instant::now());
+    router.dispatch(page(4, 1, true), Instant::now());
+    router.dispatch(page(4, 2, false), Instant::now());
+    router.dispatch(page(4, 3, false), Instant::now());
+    // And another resync, in one page.
+    router.dispatch(page(4, 0, false), Instant::now());
+    let (items, end) = drain(&queue);
+    assert_eq!(end, None);
+    assert_eq!(labels(&items), ["P0", "D11", "P0", "D12", "P1", "P2", "P0"]);
+    for item in &items {
+        if let StreamItem::Subscribed { request, .. } = item {
+            assert_eq!(*request, subscribe_request(document, 4), "with the original request");
+        }
+    }
     assert_eq!(router.stats().unmatched_replies, 1);
+    assert_eq!((router.timed(), router.subscription_count()), (0, 1));
+}
+
+/// A live subscription never times out and does not count against the bound on unanswered
+/// requests; a resync whose next page does not come times out like any request.
+#[test]
+fn a_live_subscription_has_no_deadline_and_takes_no_place_among_unanswered_requests() {
+    let document = DocumentId::new();
+    let timeout = Duration::from_secs(30);
+    let start = Instant::now();
+    let (mut router, generation, queue) = open();
+    subscribe(&mut router, generation, 1, document);
+    router.dispatch(page(1, 0, false), start);
+    router.expire(start + Duration::from_secs(3_600), timeout);
+    assert_eq!(drain(&queue).0.len(), 1, "only the page: no timeout");
+    for id in 2..2 + MAX_STREAM_REQUESTS as u64 {
+        rows(&mut router, generation, id, document);
+    }
+    let over = router.register_stream(0, generation, StreamRequest::Sessions, start);
+    assert!(matches!(over, Err(ClientError::TooManyRequests { .. })), "{over:?}");
+    let (generation, queue) = router.open_stream();
+    subscribe(&mut router, generation, 9_000, document);
+    router.dispatch(page(9_000, 0, false), start);
+    let resync = start + Duration::from_secs(100);
+    router.dispatch(page(9_000, 0, true), resync);
+    router.expire(resync + timeout - Duration::from_secs(1), timeout);
+    router.expire(resync + timeout, timeout);
+    let (items, _) = drain(&queue);
+    assert_eq!(labels(&items), ["P0", "P0", "F9000"]);
+    assert!(matches!(&items[2], StreamItem::SubscribeFailed { failure: Failure::Timeout(_), .. }));
+    assert_eq!(router.subscription_count(), 0);
 }
 
 #[test]
@@ -191,20 +254,19 @@ fn errors_settle_each_kind_of_request_in_its_place() {
     rows(&mut router, generation, 2, document);
     window(&mut router, generation, 3, document);
     let now = Instant::now();
+    // Registered but not (yet) on the wire: it supersedes nothing (see `supersede`).
     router.register_stream(4, generation, StreamRequest::Unsubscribe(document), now).unwrap();
     router.register_stream(5, generation, StreamRequest::Sessions, now).unwrap();
-    // The unsubscribe superseded the subscribe request (counted), so it is answered by
-    // nothing: its error is a stray.
-    assert_eq!(router.stats().superseded_requests, 1);
     for id in [1, 2, 3, 4, 5] {
         router.dispatch(remote_error(id, pb::ErrorCode::NotFound), Instant::now());
     }
     let (items, _) = drain(&queue);
     let refused = Failure::Remote(RemoteError::new(pb::ErrorCode::NotFound, "refused"));
-    assert_eq!(labels(&items), ["F2", "F3", "UF", "LF"]);
+    assert_eq!(labels(&items), ["F1", "F2", "F3", "UF", "LF"]);
     for item in &items {
         let failure = match item {
-            StreamItem::RowsFailed { failure, .. }
+            StreamItem::SubscribeFailed { failure, .. }
+            | StreamItem::RowsFailed { failure, .. }
             | StreamItem::WindowFailed { failure, .. }
             | StreamItem::UnsubscribeFailed { failure, .. }
             | StreamItem::SessionsFailed(failure) => failure,
@@ -212,33 +274,150 @@ fn errors_settle_each_kind_of_request_in_its_place() {
         };
         assert_eq!(*failure, refused);
     }
-    assert_eq!(router.stats().unmatched_replies, 1);
+    assert_eq!(router.stats(), ClientStats::default());
     assert_eq!(router.timed(), 0, "every request is settled once");
+    assert_eq!(router.subscription_count(), 0, "a refused subscribe request is gone");
 }
 
 #[test]
-fn a_newer_subscribe_or_an_unsubscribe_supersedes_the_pages_of_an_older_one() {
+fn a_newer_subscribe_or_an_unsubscribe_on_the_wire_supersedes_the_older_ones() {
     let document = DocumentId::new();
+    let bytes = document.to_bytes().to_vec();
     let (mut router, generation, queue) = open();
     subscribe(&mut router, generation, 1, document);
     router.dispatch(page(1, 0, true), Instant::now());
     // Another document's request is not touched.
     subscribe(&mut router, generation, 9, DocumentId::new());
     subscribe(&mut router, generation, 2, document);
-    assert_eq!(router.stats().superseded_requests, 1);
+    // Registered, not yet written: the older request still takes its pages.
     router.dispatch(page(1, 1, true), Instant::now());
+    router.supersede(generation, 2, &bytes);
+    assert_eq!(router.stats().superseded_requests, 1, "request 1 was half-answered");
+    router.dispatch(page(1, 2, false), Instant::now());
     router.dispatch(page(2, 0, false), Instant::now());
     router.dispatch(page(9, 0, true), Instant::now());
 
     let now = Instant::now();
     router.register_stream(3, generation, StreamRequest::Unsubscribe(document), now).unwrap();
-    assert_eq!(router.stats().superseded_requests, 1, "request 2 was already finished");
+    router.supersede(generation, 3, &bytes);
+    assert_eq!(router.stats().superseded_requests, 1, "request 2 was live: not given up");
+    // A resync of the live request 2 is no longer taken.
+    router.dispatch(page(2, 0, false), now);
     router.dispatch(frame(3, Reply::DocumentUnsubscribe(Default::default())), now);
     let (items, _) = drain(&queue);
-    assert_eq!(labels(&items), ["P0", "P0", "P0", "U"]);
-    let StreamItem::Unsubscribed { document: gone } = &items[3] else { unreachable!() };
+    assert_eq!(labels(&items), ["P0", "P1", "P0", "P0", "U"]);
+    let StreamItem::Unsubscribed { document: gone } = &items[4] else { unreachable!() };
     assert_eq!(*gone, document);
-    assert_eq!(router.stats().unmatched_replies, 1, "the page of the superseded request");
+    assert_eq!(router.stats().unmatched_replies, 2);
+    assert_eq!(router.subscription_count(), 1, "request 9 of the other document");
+}
+
+/// A subscribe request that is refused, or whose write fails, leaves the older one intact; and
+/// an older request id never supersedes a newer one.
+#[test]
+fn only_a_subscribe_request_on_the_wire_supersedes_and_only_older_ones() {
+    let document = DocumentId::new();
+    let bytes = document.to_bytes().to_vec();
+    let (mut router, generation, queue) = open();
+    subscribe(&mut router, generation, 1, document);
+    router.dispatch(page(1, 0, false), Instant::now());
+    for id in 2..2 + MAX_STREAM_REQUESTS as u64 {
+        rows(&mut router, generation, id, document);
+    }
+    let request = StreamRequest::Subscribe(subscribe_request(document, 5_000));
+    let refused = router.register_stream(5_000, generation, request.clone(), Instant::now());
+    assert!(matches!(refused, Err(ClientError::TooManyRequests { .. })), "{refused:?}");
+    // The write of a registered request fails: the request is forgotten, nothing superseded.
+    router.forget(2);
+    router.register_stream(5_001, generation, request, Instant::now()).unwrap();
+    router.forget(5_001);
+    router.dispatch(page(1, 0, false), Instant::now());
+    // Request 7_000 was written after request 6_000; their supersede steps run in the
+    // other order.
+    router.forget(3);
+    router.forget(4);
+    subscribe(&mut router, generation, 6_000, document);
+    subscribe(&mut router, generation, 7_000, document);
+    router.supersede(generation, 7_000, &bytes);
+    router.supersede(generation, 6_000, &bytes);
+    router.dispatch(page(7_000, 0, false), Instant::now());
+    router.dispatch(page(6_000, 0, false), Instant::now());
+    // A supersede step of another stream does nothing.
+    router.supersede(generation + 1, 8_000, &bytes);
+    router.dispatch(page(7_000, 0, false), Instant::now());
+    let (items, _) = drain(&queue);
+    assert_eq!(labels(&items), ["P0", "P0", "P0", "P0"]);
+    let cols = |item: &StreamItem| match item {
+        StreamItem::Subscribed { request, .. } => request.cols,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(items.iter().map(cols).collect::<Vec<_>>(), [1, 1, 7_000, 7_000]);
+    assert_eq!(router.stats().unmatched_replies, 1, "the page of request 6_000");
+}
+
+#[test]
+fn session_and_document_traffic_goes_to_the_ordered_stream_only() {
+    let document = DocumentId::new();
+    let (mut router, _generation, queue) = open();
+    let (sender, events) = mpsc::sync_channel(16);
+    router.subscribe(sender);
+    let toy = pb::ToyEvent { resource_id: Vec::new(), seq: 1, value: 2 };
+    router.dispatch(delta(document, 1), Instant::now());
+    router.dispatch(session_event(ResourceId::new(), 5), Instant::now());
+    router.dispatch(frame(0, Reply::ToyEvent(toy.clone())), Instant::now());
+    assert_eq!(labels(&drain(&queue).0), ["D1", "E5"]);
+    assert_eq!(events.try_recv(), Ok(ClientEvent::Stream(Box::new(Reply::ToyEvent(toy)))));
+    assert_eq!(events.try_recv(), Err(mpsc::TryRecvError::Empty));
+}
+
+/// The stream's byte bound counts what items decode to: a frame of empty entries is counted
+/// at its decoded size, and one larger than the whole bound is dropped and counted.
+#[test]
+fn the_byte_bound_counts_decoded_memory_not_wire_bytes() {
+    let document = DocumentId::new();
+    let empty_rows = |seq, rows: usize| {
+        let mut frame = delta(document, seq);
+        if let Some(Reply::DocumentDelta(delta)) = &mut frame.body {
+            let rows = pb::RowsDelta { rows: vec![pb::Row::default(); rows], ..Default::default() };
+            delta.ops = vec![pb::DocumentOp { op: Some(pb::document_op::Op::Rows(rows)) }];
+        }
+        frame
+    };
+    let row = size_of::<pb::Row>();
+    // One delta whose rows alone exceed the bound: dropped, a gap the model notices.
+    let (mut router, generation, queue) = open();
+    router.dispatch(empty_rows(1, STREAM_QUEUE_BYTES / row + 1), Instant::now());
+    // A row answer of that size fails its request.
+    let mut asked = rows_request(document, 1, 1);
+    asked.max_rows = 1;
+    router
+        .register_stream(1, generation, StreamRequest::Rows(asked.clone()), Instant::now())
+        .unwrap();
+    let mut huge = rows_response(1, &asked, 0, 1);
+    if let Some(Reply::BlockRows(response)) = &mut huge.body {
+        let runs =
+            vec![pb::StyleRun::default(); STREAM_QUEUE_BYTES / size_of::<pb::StyleRun>() + 1];
+        response.rows = vec![pb::Row { runs, ..Default::default() }];
+    }
+    router.dispatch(huge, Instant::now());
+    router.dispatch(delta(document, 2), Instant::now());
+    let (items, end) = drain(&queue);
+    assert_eq!(end, None);
+    assert_eq!(labels(&items), ["F1", "D2"]);
+    assert!(matches!(&items[0], StreamItem::RowsFailed { failure: Failure::Oversized, .. }));
+    assert_eq!(router.stats().oversized_messages, 2);
+
+    // Three deltas of a third of the bound each: two fit, the third ends the stream, long
+    // before their wire size (two bytes a row) would have.
+    let third = STREAM_QUEUE_BYTES / 3 / row;
+    for seq in 3..=5 {
+        let frame = empty_rows(seq, third);
+        assert!(frame.encoded_len() < STREAM_QUEUE_BYTES / 20);
+        router.dispatch(frame, Instant::now());
+    }
+    let (items, end) = drain(&queue);
+    assert_eq!(labels(&items), ["D3", "D4"]);
+    assert_eq!(end, Some(StreamEnd::Lagged));
 }
 
 #[test]
@@ -264,11 +443,11 @@ fn a_consumer_that_falls_behind_gets_what_fitted_then_lagged_never_a_gap() {
     assert_eq!(router.timed(), 0);
     let refused = router.register_stream(2, generation, StreamRequest::Sessions, Instant::now());
     assert!(matches!(refused, Err(ClientError::StreamClosed)), "{refused:?}");
-    // The receivers of `Client::events` are not affected.
+    // The receivers of `Client::events` get none of it: deltas go to the ordered stream only.
     while let Ok(event) = receiver.try_recv() {
         events.push(event);
     }
-    assert_eq!(events.len(), STREAM_QUEUE_ITEMS + 5);
+    assert_eq!(events, []);
     // A new stream works.
     let (generation, queue) = router.open_stream();
     subscribe(&mut router, generation, 3, document);
@@ -513,7 +692,7 @@ enum Op {
     Event,
     Rows(usize),
     Window(usize),
-    Page { more: bool },
+    Page { more: bool, restart: bool },
     Error(usize),
     Stray(u64),
     Unknown,
@@ -525,7 +704,8 @@ fn op() -> impl Strategy<Value = Op> {
         1 => Just(Op::Event),
         2 => (0usize..8).prop_map(Op::Rows),
         1 => (0usize..4).prop_map(Op::Window),
-        2 => any::<bool>().prop_map(|more| Op::Page { more }),
+        3 => (any::<bool>(), prop::bool::weighted(0.2))
+            .prop_map(|(more, restart)| Op::Page { more, restart }),
         1 => (0usize..13).prop_map(Op::Error),
         1 => (0u64..1_000).prop_map(Op::Stray),
         1 => Just(Op::Unknown),
@@ -538,8 +718,8 @@ const SUBSCRIBE: u64 = 300;
 
 proptest! {
     /// The ordering rule (crate::route): whatever the daemon sends, the stream holds exactly
-    /// the frames that answer an open request or are stream frames, in wire order, and every
-    /// other frame is counted.
+    /// the frames that answer an open request, the pages of a subscription (a snapshot, a
+    /// restart, a resync), and the stream frames, in wire order; every other frame is counted.
     #[test]
     fn the_stream_is_the_wire_order_of_what_it_takes(ops in prop::collection::vec(op(), 0..80)) {
         let document = DocumentId::new();
@@ -555,57 +735,80 @@ proptest! {
         let mut ids: Vec<u64> = (0..8).map(|n| ROWS + n).collect();
         ids.extend((0..4).map(|n| WINDOWS + n));
         ids.push(SUBSCRIBE);
-        let mut open_ids: std::collections::HashSet<u64> = ids.iter().copied().collect();
+        // The requests other than the subscribe request that are open.
+        let mut open_ids: std::collections::HashSet<u64> =
+            ids.iter().copied().filter(|id| *id != SUBSCRIBE).collect();
+        // The subscribe request: `Some(true)` while a page is due, `Some(false)` while live,
+        // `None` once it failed.
+        let mut due: Option<bool> = Some(true);
 
-        let (mut seq, mut cols, mut page_no, mut strays) = (0u64, 0u32, 0u32, 0u64);
+        let (mut seq, mut cols, mut next_page, mut strays) = (0u64, 0u32, 0u32, 0u64);
         let mut expected = Vec::new();
         for op in ops {
-            let (frame_out, label_out, id) = match op {
+            let (frame_out, (id, label)) = match op {
                 Op::Delta => {
                     seq += 1;
-                    (delta(document, seq), format!("D{seq}"), None)
+                    expected.push(format!("D{seq}"));
+                    router.dispatch(delta(document, seq), Instant::now());
+                    continue;
                 }
                 Op::Event => {
                     cols += 1;
-                    (session_event(session, cols), format!("E{cols}"), None)
+                    expected.push(format!("E{cols}"));
+                    router.dispatch(session_event(session, cols), Instant::now());
+                    continue;
+                }
+                Op::Unknown => {
+                    router.dispatch(pb::ServerFrame { request_id: 0, body: None }, Instant::now());
+                    continue;
+                }
+                Op::Page { more, restart } => {
+                    let number = if restart { 0 } else { next_page };
+                    let frame = page(SUBSCRIBE, number, more);
+                    // Due: every page is taken. Live: only page 0. Failed: none.
+                    let taken = match due {
+                        Some(true) => true,
+                        Some(false) => number == 0,
+                        None => false,
+                    };
+                    if taken {
+                        expected.push(format!("P{number}"));
+                        next_page = number + 1;
+                        due = Some(more);
+                    } else {
+                        strays += 1;
+                    }
+                    router.dispatch(frame, Instant::now());
+                    continue;
                 }
                 Op::Rows(n) => {
                     let (id, request) = &requests[n];
-                    (rows_response(*id, request, 2, 1), format!("R{id}"), Some(*id))
+                    (rows_response(*id, request, 2, 1), (*id, format!("R{id}")))
                 }
                 Op::Window(n) => {
                     let (id, request) = &windows[n];
-                    (window_response(*id, request, 90), format!("W{id}"), Some(*id))
-                }
-                Op::Page { more } => {
-                    let label = format!("P{page_no}");
-                    (page(SUBSCRIBE, page_no, more), label, Some(SUBSCRIBE))
+                    (window_response(*id, request, 90), (*id, format!("W{id}")))
                 }
                 Op::Error(n) => {
                     let id = ids[n];
-                    (remote_error(id, pb::ErrorCode::Internal), format!("F{id}"), Some(id))
+                    (remote_error(id, pb::ErrorCode::Internal), (id, format!("F{id}")))
                 }
                 Op::Stray(n) => {
                     let id = 1_000 + n;
-                    (frame(id, Reply::Ping(pb::PingResponse { nonce: n })), String::new(), Some(id))
+                    (frame(id, Reply::Ping(pb::PingResponse { nonce: n })), (id, String::new()))
                 }
-                Op::Unknown => (pb::ServerFrame { request_id: 0, body: None }, String::new(), None),
             };
-            let is_page = matches!(op, Op::Page { .. });
-            match id {
-                None if label_out.is_empty() => {}
-                None => expected.push(label_out),
-                Some(id) if open_ids.contains(&id) => {
-                    expected.push(label_out);
-                    let finished = !(is_page && matches!(op, Op::Page { more: true }));
-                    if is_page {
-                        page_no += 1;
-                    }
-                    if finished {
-                        open_ids.remove(&id);
-                    }
+            if id == SUBSCRIBE {
+                // Only errors are sent under the subscribe id here: they end it.
+                if due.take().is_some() {
+                    expected.push(label);
+                } else {
+                    strays += 1;
                 }
-                Some(_) => strays += 1,
+            } else if open_ids.remove(&id) {
+                expected.push(label);
+            } else {
+                strays += 1;
             }
             router.dispatch(frame_out, Instant::now());
         }
@@ -613,7 +816,8 @@ proptest! {
         prop_assert_eq!(end, None);
         prop_assert_eq!(labels(&items), expected);
         prop_assert_eq!(router.stats().unmatched_replies, strays);
-        prop_assert_eq!(router.timed(), open_ids.len());
+        prop_assert_eq!(router.timed(), open_ids.len() + usize::from(due == Some(true)));
+        prop_assert_eq!(router.subscription_count(), usize::from(due.is_some()));
     }
 
     /// No frame a daemon can send makes the router panic or exceed its bounds.

@@ -8,9 +8,15 @@
 //! everything a document model consumes goes through **one queue**, filled by the
 //! connection's reader thread in the order the frames arrived:
 //!
-//! * the stream frames `SessionEvent` and `DocumentDelta`, and
+//! * the stream frames `SessionEvent` and `DocumentDelta` (and only here: the receivers of
+//!   [`Client::events`] do not get them), and
 //! * the replies to the requests made through [`StreamRequests`]: every page of a subscribe
 //!   reply, row responses, window responses, each **with its request**.
+//!
+//! **The ordering rule.** Every item of the stream is queued by the one thread that reads the
+//! connection, at the moment its frame is read, so items are in the order of their frames on
+//! the wire. Nothing is held back or reordered: a delta that follows a page, a row answer or
+//! a window answer on the wire is never delivered before it.
 //!
 //! [`Client::open_stream`] returns the two halves: [`StreamRequests`] sends, [`OrderedStream`]
 //! receives. Requests made any other way ([`Client::request`], the blocking calls) are not
@@ -26,26 +32,28 @@
 //! here; and the deltas that follow the last page are in the same queue behind it, which is
 //! the ordering the model needs.
 //!
-//! A subscribe request is finished by its first page without `more`, or by an error. Pages
-//! that arrive under its id later are dropped and counted.
+//! A subscribe request stays routable after its last page. The daemon may send a new
+//! snapshot to a subscriber that has already gone live (a resync: page 0 under the id of the
+//! original subscribe request, contract C-1.4); it arrives as `Subscribed` items like any
+//! snapshot. After the last page, pages other than page 0 are dropped and counted. A subscribe
+//! request ends when a newer subscribe request or an unsubscribe for the same document has
+//! been sent (it gets nothing further), with an error or a timeout while a page is due
+//! ([`StreamItem::SubscribeFailed`]), or with the stream.
 //!
 //! ## Every request is settled once
 //!
-//! Each request [`StreamRequests`] accepted gets exactly one final item: its answer, a
+//! Each other request [`StreamRequests`] accepted gets exactly one final item: its answer, a
 //! `…Failed` item (the daemon's error, an answer that could not be used, or no answer within
-//! the request timeout of 30 s), or the end of the stream, which settles all of them. The
-//! one exception is a subscribe request that the caller itself replaced by a newer one for
-//! the same document, or by an unsubscribe: it gets nothing further.
+//! the request timeout of 30 s), or the end of the stream, which settles all of them.
 //!
 //! ## A consumer that falls behind
 //!
-//! The queue holds at most [`STREAM_QUEUE_ITEMS`] items and [`STREAM_QUEUE_BYTES`] bytes. The
-//! reader thread never waits for the consumer (the daemon must always be read, see the crate
-//! documentation), so when the next item does not fit, the stream **ends** there with
+//! The reader thread never waits for the consumer (the daemon must always be read, see the
+//! crate documentation), so when the next item does not fit, the stream **ends** there with
 //! [`StreamEnd::Lagged`]: the consumer receives what was queued, in order, then the end, and
 //! never a stream with a hole in it. Its requests fail with [`ClientError::StreamClosed`].
-//! The caller answers by opening a new stream and subscribing again from the last sequence
-//! number it applied (spec §6.5 "Reliability").
+//!
+//! The bounds and what the GUI's connection worker must do are in the crate documentation.
 //!
 //! # Input that does not wait
 //!
@@ -73,10 +81,9 @@ use crate::session::{OperationId, SessionInfo, input_request};
 /// Items an [`OrderedStream`] buffers *(tunable)*.
 pub const STREAM_QUEUE_ITEMS: usize = 4096;
 
-/// Bytes an [`OrderedStream`] buffers, counted as the size of the frames on the wire
-/// *(tunable)*. A decoded message takes more memory than its frame; the list limits
-/// ([`MAX_PAGE_BLOCKS`], [`MAX_DELTA_OPS`], [`MAX_SESSIONS`](crate::MAX_SESSIONS)) bound by
-/// how much.
+/// Memory an [`OrderedStream`] buffers, as an estimate of the decoded items: the size of
+/// each frame on the wire plus the arrays of its repeated fields *(tunable)*. See the
+/// [crate documentation](crate), "Bounds".
 pub const STREAM_QUEUE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Requests of one [`StreamRequests`] that may be unanswered at the same time *(tunable)*.
@@ -129,14 +136,16 @@ pub enum StreamItem {
     Session(Box<SessionInfo>),
     /// A subscribe reply, or one page of it, for
     /// `DocumentView::apply_subscribe`. Pages of one request arrive in the daemon's order;
-    /// `page.page == 0` after other pages is the daemon starting the snapshot over.
+    /// `page.page == 0` after other pages is the daemon starting the snapshot over, or, after
+    /// the last page, a new snapshot for a live subscription (a resync).
     Subscribed {
         /// The request as it was sent.
         request: pb::DocumentSubscribeRequest,
         /// The reply, or one page of it. The last one has `more == false`.
         page: pb::DocumentSubscribeResponse,
     },
-    /// A subscribe request was refused or got no usable answer; no page of it follows.
+    /// A subscribe request was refused, got no usable answer, or got no page within the
+    /// request timeout while one was due; no page of it follows. Subscribe again.
     SubscribeFailed {
         /// The request as it was sent.
         request: pb::DocumentSubscribeRequest,
@@ -204,7 +213,7 @@ pub enum StreamEnd {
 
 pub(crate) type StreamQueue = Queue<StreamItem, StreamEnd>;
 
-/// The receiving half of a connection's ordered stream; see the [module documentation](self).
+/// The receiving half of a connection's ordered stream; see the [crate documentation](crate).
 ///
 /// It does not keep the connection open: when the last [`Client`] and [`StreamRequests`] are
 /// gone, the connection closes and the stream ends with [`StreamEnd::Disconnected`]. Dropping
@@ -253,7 +262,7 @@ impl Drop for OrderedStream {
 
 /// The sending half of a connection's ordered stream: requests whose answers arrive on the
 /// [`OrderedStream`] it was opened with, in their place among the deltas; see the
-/// [module documentation](self).
+/// [crate documentation](crate).
 ///
 /// No call waits for an answer. A call returns when the request has been handed to the
 /// transport, which takes it at once unless the daemon has stopped reading (then the
@@ -290,8 +299,9 @@ impl StreamRequests {
     /// [`StreamItem::Subscribed`], or [`StreamItem::SubscribeFailed`]; the deltas after its
     /// `resume_seq` follow as [`StreamItem::Delta`].
     ///
-    /// A request for a document replaces an unanswered or half-answered one for the same
-    /// document: pages of the older request are dropped from then on.
+    /// Once this request is on the wire it replaces the older subscribe requests for the same
+    /// document, answered or not: their pages are dropped from then on. A call that fails
+    /// leaves them as they are.
     pub fn document_subscribe(
         &self,
         request: pb::DocumentSubscribeRequest,
@@ -318,8 +328,8 @@ impl StreamRequests {
     }
 
     /// Ends this connection's subscription to a document. The answer is
-    /// [`StreamItem::Unsubscribed`] or [`StreamItem::UnsubscribeFailed`]. Pages of a subscribe
-    /// request for the document that is still being answered are dropped from now on. This
+    /// [`StreamItem::Unsubscribed`] or [`StreamItem::UnsubscribeFailed`]. Once the request is
+    /// on the wire, pages under the subscribe requests for the document are dropped. This
     /// ends nothing in the daemon but the subscription (spec §4.5).
     pub fn document_unsubscribe(&self, document: DocumentId) -> Result<(), ClientError> {
         let body = Request::DocumentUnsubscribe(pb::DocumentUnsubscribeRequest {
@@ -361,7 +371,7 @@ impl InputShared {
 }
 
 /// The replies to the inputs sent with [`Client::send_input`], in the order the daemon sent
-/// them; see the [module documentation](self).
+/// them; see the [crate documentation](crate).
 ///
 /// A connection has one queue of replies. Every handle from [`Client::input_replies`] reads
 /// from it, and each reply is handed out once: use one consumer. The handle does not keep the
@@ -416,7 +426,7 @@ impl InputReplies {
 
 impl Client {
     /// Opens the connection's ordered stream: everything a document model and a session list
-    /// consume, in the order the daemon sent it. See the [module documentation](self).
+    /// consume, in the order the daemon sent it. See the [crate documentation](crate).
     ///
     /// A connection has one ordered stream at a time. Opening another ends the previous one
     /// with [`StreamEnd::Replaced`] and voids its unanswered requests. Open the stream before

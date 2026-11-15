@@ -32,6 +32,10 @@ pub const MAX_SESSIONS: usize = 4096;
 /// The idempotency key of one mutating request: 16 bytes, a UUIDv7 (spec §6.5 "Reliability";
 /// contract C-1.5).
 ///
+/// The daemon remembers the outcome of a keyed request (at least the 1,024 most recent keys,
+/// for at least 60 s each) and answers a request that repeats a key with that outcome, so a
+/// retry after a lost connection never starts a second shell or types an input twice.
+///
 /// One key stands for one action of the user. Passing the same key again repeats *that*
 /// request and nothing else: the daemon refuses a known key on another kind of request or
 /// for another session with `INVALID_REQUEST`.
@@ -284,7 +288,7 @@ impl Client {
     /// or `Running`; a launch that failed is a session in state `Failed` with a
     /// `failure_reason`, not an error of this call.
     ///
-    /// `key` makes the request idempotent, see the [module documentation](self): after
+    /// `key` makes the request idempotent, see [`OperationId`]: after
     /// [`ClientError::Disconnected`] or [`ClientError::Timeout`] call again with the same key,
     /// on a new connection if need be, and no second shell is started.
     ///

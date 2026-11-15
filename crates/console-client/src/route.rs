@@ -17,12 +17,25 @@
 //! Therefore two items of the stream are always in the order of their frames on the wire. No
 //! frame is held back to wait for another, so there is no place where two could be swapped.
 //!
+//! # Subscriptions
+//!
+//! A subscribe request stays routable after its last page: the daemon may send a new
+//! snapshot, page 0 under the id of the original subscribe request, to a subscriber that has
+//! already gone live (contract C-1.4, "a resync"). So the router keeps every subscribe
+//! request of the open stream until a newer subscribe request or an unsubscribe for the same
+//! document has been sent, or the stream ends. While a snapshot is being paged (the first
+//! one, a restart, or a resync), the request waits for its next page and times out like any
+//! request; while it is live it does neither. Only a subscribe request that has never been
+//! answered completely counts against [`MAX_STREAM_REQUESTS`]. A page of a live subscription
+//! other than page 0 is dropped and counted.
+//!
 //! # A daemon that sends nonsense
 //!
 //! No frame makes the router panic or keep more than its bounds. A reply for a request id
-//! nobody waits for, a reply of the wrong kind, a list beyond its limit, and a session
-//! description with a broken id are dropped and counted in [`ClientStats`]; where a request
-//! was waiting for the frame, the request fails instead of waiting for ever.
+//! nobody waits for, a reply of the wrong kind, a list beyond its limit, a message whose
+//! decoded size exceeds the whole stream's byte bound, and a session description with a
+//! broken id are dropped and counted in [`ClientStats`]; where a request was waiting for the
+//! frame, the request fails instead of waiting for ever.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -36,6 +49,7 @@ use pb::server_frame::Body as Reply;
 use prost::Message as _;
 
 use crate::client::{ClientEvent, DisconnectReason};
+use crate::cost;
 use crate::error::ClientError;
 use crate::queue::PushError;
 use crate::session::{ListError, OperationId, SessionInfo, sessions_from_wire};
@@ -45,22 +59,20 @@ use crate::stream::{
     StreamQueue,
 };
 
-/// What a stream item costs beside its frame: the item itself and the copy of its request.
-const ITEM_OVERHEAD: usize = 256;
-
 /// Counters of what a connection dropped or gave up (spec §13.2 "protocol validation"). They
 /// only grow. For diagnostics: none of them is an error of a call.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ClientStats {
     /// Frames with a request id that no open request has: an id that was never used, a
-    /// request that timed out or was voided with its stream, a page after the last page of a
-    /// subscribe reply.
+    /// request that timed out or was voided with its stream, a page other than page 0 after
+    /// the last page of a subscribe reply.
     pub unmatched_replies: u64,
     /// Replies of another kind than their request asks for, where the request did not wait
     /// in a blocking call (those return [`ClientError::UnexpectedReply`]).
     pub mismatched_replies: u64,
-    /// Messages dropped because a list in them exceeds its limit.
+    /// Messages dropped because a list in them exceeds its limit, or because their decoded
+    /// size exceeds [`STREAM_QUEUE_BYTES`].
     pub oversized_messages: u64,
     /// Session events and session lists dropped because a description in them is missing or
     /// has an id that is not an id.
@@ -103,17 +115,38 @@ impl StreamRequest {
         }
     }
 
-    /// Whether this is a subscribe request for the document with these id bytes.
-    fn subscribes_to(&self, document_id: &[u8]) -> bool {
-        matches!(self, Self::Subscribe(request) if request.document_id == document_id)
+    /// The document whose older subscribe requests this request supersedes once it is sent.
+    pub(crate) fn supersedes(&self) -> Option<Vec<u8>> {
+        match self {
+            Self::Subscribe(request) => Some(request.document_id.clone()),
+            Self::Unsubscribe(document) => Some(document.to_bytes().to_vec()),
+            _ => None,
+        }
     }
 }
 
+/// A request of the stream other than a subscribe request, not answered yet.
 #[derive(Debug)]
 struct OpenRequest {
     request: StreamRequest,
-    /// When the request was sent or, for a subscribe request, when its last page arrived.
     since: Instant,
+}
+
+/// Where a subscribe request stands; see the module documentation, "Subscriptions".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Paging {
+    /// A page is due: none arrived since `since`, the time the request was sent or the last
+    /// page with `more` arrived. `answered`: a snapshot of this request has been completed
+    /// before (this is a restart after a resync).
+    Due { since: Instant, answered: bool },
+    /// The last page arrived; the subscription is live.
+    Live,
+}
+
+#[derive(Debug)]
+struct Subscription {
+    request: pb::DocumentSubscribeRequest,
+    paging: Paging,
 }
 
 #[derive(Debug)]
@@ -136,9 +169,12 @@ pub(crate) struct Router {
     waiters: HashMap<u64, Waiter>,
     /// Inputs sent without waiting, not answered yet.
     open_inputs: HashMap<u64, OpenInput>,
-    /// Requests of the open stream, not (completely) answered yet. Empty while no stream is
-    /// open: a stream takes its requests with it when it ends.
+    /// Requests of the open stream other than subscribe requests, not answered yet. Empty
+    /// while no stream is open: a stream takes its requests with it when it ends.
     open_requests: HashMap<u64, OpenRequest>,
+    /// The subscribe requests of the open stream, by request id, from the moment they are
+    /// sent until they are superseded or the stream ends.
+    subscriptions: HashMap<u64, Subscription>,
     /// The ordered stream that is open, if one is.
     stream: Option<StreamSlot>,
     last_generation: u64,
@@ -163,6 +199,7 @@ impl Router {
             waiters: HashMap::new(),
             open_inputs: HashMap::new(),
             open_requests: HashMap::new(),
+            subscriptions: HashMap::new(),
             stream: None,
             last_generation: 0,
             inputs: Arc::new(InputShared::new()),
@@ -205,7 +242,19 @@ impl Router {
         Ok(())
     }
 
+    /// The requests that count against [`MAX_STREAM_REQUESTS`]: every request of the stream
+    /// that has not been answered, a subscribe request until its first snapshot is complete.
+    fn unanswered(&self) -> usize {
+        let paging = self.subscriptions.values().filter(|subscription| {
+            matches!(subscription.paging, Paging::Due { answered: false, .. })
+        });
+        self.open_requests.len() + paging.count()
+    }
+
     /// A request of the stream with this `generation` is about to be sent as request `id`.
+    ///
+    /// Nothing is superseded here: a request that is refused, or whose write fails, leaves
+    /// the older ones as they are. [`Router::supersede`] follows once it is on the wire.
     pub(crate) fn register_stream(
         &mut self,
         id: u64,
@@ -219,23 +268,41 @@ impl Router {
         if self.stream.as_ref().is_none_or(|slot| slot.generation != generation) {
             return Err(ClientError::StreamClosed);
         }
-        // What the new request replaces: the document model wants the pages of its latest
-        // subscribe request only, and none after it unsubscribed.
-        let replaced = match &request {
-            StreamRequest::Subscribe(new) => Some(new.document_id.clone()),
-            StreamRequest::Unsubscribe(document) => Some(document.to_bytes().to_vec()),
-            _ => None,
-        };
-        if let Some(document_id) = replaced {
-            let before = self.open_requests.len();
-            self.open_requests.retain(|_, open| !open.request.subscribes_to(&document_id));
-            self.stats.superseded_requests += (before - self.open_requests.len()) as u64;
-        }
-        if self.open_requests.len() >= MAX_STREAM_REQUESTS {
+        if self.unanswered() >= MAX_STREAM_REQUESTS {
             return Err(ClientError::TooManyRequests { limit: MAX_STREAM_REQUESTS });
         }
-        self.open_requests.insert(id, OpenRequest { request, since: now });
+        match request {
+            StreamRequest::Subscribe(request) => {
+                let paging = Paging::Due { since: now, answered: false };
+                self.subscriptions.insert(id, Subscription { request, paging });
+            }
+            request => {
+                self.open_requests.insert(id, OpenRequest { request, since: now });
+            }
+        }
         Ok(())
+    }
+
+    /// Request `id` of stream `generation`, a subscribe or unsubscribe request for
+    /// `document_id`, is on the wire: the subscribe requests for that document sent before it
+    /// get nothing further. The document model wants the pages of its latest subscribe
+    /// request only, and none after it unsubscribed.
+    ///
+    /// Request ids grow in the order requests are written, so `id` tells the older requests
+    /// from a newer one that another thread may have sent in the meantime.
+    pub(crate) fn supersede(&mut self, generation: u64, id: u64, document_id: &[u8]) {
+        if self.stream.as_ref().is_none_or(|slot| slot.generation != generation) {
+            return;
+        }
+        let mut given_up = 0;
+        self.subscriptions.retain(|older, subscription| {
+            let superseded = *older < id && subscription.request.document_id == document_id;
+            if superseded && matches!(subscription.paging, Paging::Due { .. }) {
+                given_up += 1;
+            }
+            !superseded
+        });
+        self.stats.superseded_requests += given_up;
     }
 
     /// Request `id` was not sent after all, or its blocking caller stopped waiting: nothing
@@ -243,6 +310,7 @@ impl Router {
     pub(crate) fn forget(&mut self, id: u64) {
         self.waiters.remove(&id);
         self.open_requests.remove(&id);
+        self.subscriptions.remove(&id);
         if self.open_inputs.remove(&id).is_some() {
             self.inputs.outstanding.fetch_sub(1, Ordering::SeqCst);
         }
@@ -250,7 +318,11 @@ impl Router {
 
     /// How many unanswered requests have a deadline that [`Router::expire`] enforces.
     pub(crate) fn timed(&self) -> usize {
-        self.open_inputs.len() + self.open_requests.len()
+        let paging = self
+            .subscriptions
+            .values()
+            .filter(|subscription| matches!(subscription.paging, Paging::Due { .. }));
+        self.open_inputs.len() + self.open_requests.len() + paging.count()
     }
 
     // --- the ordered stream ---------------------------------------------------------------
@@ -276,21 +348,23 @@ impl Router {
         }
     }
 
-    /// Ends the open stream, if one is open, and voids its requests.
+    /// Ends the open stream, if one is open, and voids its requests and subscriptions.
     fn end_stream(&mut self, end: StreamEnd) {
         if let Some(slot) = self.stream.take() {
             slot.queue.end(end);
             self.open_requests.clear();
+            self.subscriptions.clear();
         }
     }
 
-    /// Puts an item into the ordered stream. A stream that cannot take it ends there.
-    fn deliver(&mut self, item: StreamItem, frame_len: usize) {
+    /// Puts an item that cost `cost` bytes (see [`cost`]) into the ordered stream. A stream
+    /// that cannot take it ends there.
+    fn push(&mut self, item: StreamItem, cost: usize) {
         let Some(slot) = &self.stream else {
             self.stats.unrouted_frames += 1;
             return;
         };
-        match slot.queue.push(item, frame_len.saturating_add(ITEM_OVERHEAD)) {
+        match slot.queue.push(item, cost) {
             Ok(()) => {}
             Err(PushError::Full) => {
                 tracing::debug!("the ordered stream's consumer fell behind; ending the stream");
@@ -300,6 +374,32 @@ impl Router {
             // Only this router ends the queue, and it forgets the slot when it does.
             Err(PushError::Ended) => self.end_stream(StreamEnd::Replaced),
         }
+    }
+
+    /// Puts an item decoded from a frame of `wire` bytes into the ordered stream. One whose
+    /// decoded size alone exceeds the stream's byte bound is dropped and counted; the answer
+    /// to a request becomes its `Oversized` failure.
+    fn deliver(&mut self, item: StreamItem, wire: usize) {
+        let cost = cost::item(&item, wire);
+        if cost <= STREAM_QUEUE_BYTES {
+            return self.push(item, cost);
+        }
+        self.stats.oversized_messages += 1;
+        let failed = match item {
+            StreamItem::Sessions(_) => StreamItem::SessionsFailed(Failure::Oversized),
+            StreamItem::Rows { request, .. } => {
+                StreamItem::RowsFailed { request, failure: Failure::Oversized }
+            }
+            StreamItem::Window { request, .. } => {
+                StreamItem::WindowFailed { request, failure: Failure::Oversized }
+            }
+            // A dropped delta is a gap in the sequence numbers that the model notices at the
+            // next delta and answers by subscribing again; a session description is replaced
+            // by the next one. (Pages do not come through here.)
+            _ => return,
+        };
+        let cost = cost::item(&failed, 0);
+        self.push(failed, cost);
     }
 
     // --- frames from the daemon -----------------------------------------------------------
@@ -316,9 +416,12 @@ impl Router {
         } else if let Some(input) = self.open_inputs.remove(&id) {
             self.input_reply(input, frame.body);
         } else if let Some(open) = self.open_requests.remove(&id) {
-            // Before the body is taken apart: how much of the stream's byte bound it uses.
-            let frame_len = frame.encoded_len();
-            self.stream_reply(id, open.request, frame.body, frame_len, now);
+            // Before the body is taken apart: the frame's size, for the stream's byte bound.
+            let wire = frame.encoded_len();
+            self.stream_reply(open.request, frame.body, wire);
+        } else if self.subscriptions.contains_key(&id) {
+            let wire = frame.encoded_len();
+            self.subscription_reply(id, frame.body, wire, now);
         } else {
             self.stats.unmatched_replies += 1;
             tracing::debug!(request_id = id, "dropping a reply that no open request waits for");
@@ -346,16 +449,9 @@ impl Router {
         }
     }
 
-    /// The answer, or one frame of it, to a request of the ordered stream. The request has
-    /// been taken out of the table; a subscribe reply that goes on puts it back.
-    fn stream_reply(
-        &mut self,
-        id: u64,
-        request: StreamRequest,
-        body: Option<Reply>,
-        frame_len: usize,
-        now: Instant,
-    ) {
+    /// The answer to a request of the ordered stream other than a subscribe request. The
+    /// request has been taken out of the table.
+    fn stream_reply(&mut self, request: StreamRequest, body: Option<Reply>, wire: usize) {
         let item = match (request, body) {
             (request, Some(Reply::Error(error))) => request.failed(Failure::Remote(error.into())),
             (StreamRequest::Sessions, Some(Reply::SessionSubscribe(reply))) => {
@@ -369,24 +465,6 @@ impl Router {
                         self.stats.malformed_messages += 1;
                         StreamItem::SessionsFailed(Failure::UnexpectedReply)
                     }
-                }
-            }
-            (StreamRequest::Subscribe(request), Some(Reply::DocumentSubscribe(page))) => {
-                if page.blocks.len() > MAX_PAGE_BLOCKS {
-                    // Dropping the page alone would leave the model waiting for it.
-                    self.stats.oversized_messages += 1;
-                    StreamItem::SubscribeFailed { request, failure: Failure::Oversized }
-                } else {
-                    if page.more {
-                        // The reply goes on under the same id: a further page, or page 0
-                        // again when the daemon starts the snapshot over.
-                        let open = OpenRequest {
-                            request: StreamRequest::Subscribe(request.clone()),
-                            since: now,
-                        };
-                        self.open_requests.insert(id, open);
-                    }
-                    StreamItem::Subscribed { request, page }
                 }
             }
             (StreamRequest::Rows(request), Some(Reply::BlockRows(response))) => {
@@ -410,27 +488,65 @@ impl Router {
                 request.failed(Failure::UnexpectedReply)
             }
         };
-        self.deliver(item, frame_len);
+        self.deliver(item, wire);
     }
 
-    /// A frame that answers no request.
+    /// A frame under the id of a subscribe request: a page of a snapshot, the first one, a
+    /// restart, or a resync of a live subscription.
+    fn subscription_reply(&mut self, id: u64, body: Option<Reply>, wire: usize, now: Instant) {
+        let Some(subscription) = self.subscriptions.get(&id) else { return };
+        let paging = subscription.paging;
+        let page = match body {
+            Some(Reply::DocumentSubscribe(page)) => page,
+            Some(Reply::Error(error)) => {
+                return self.fail_subscription(id, Failure::Remote(error.into()));
+            }
+            _ => {
+                self.stats.mismatched_replies += 1;
+                if paging != Paging::Live {
+                    self.fail_subscription(id, Failure::UnexpectedReply);
+                }
+                return;
+            }
+        };
+        if paging == Paging::Live && page.page != 0 {
+            self.stats.unmatched_replies += 1;
+            tracing::debug!(request_id = id, "dropping a page after the last page");
+            return;
+        }
+        let request = subscription.request.clone();
+        let more = page.more;
+        let item = StreamItem::Subscribed { request, page };
+        let cost = cost::item(&item, wire);
+        let StreamItem::Subscribed { page, .. } = &item else { return };
+        if page.blocks.len() > MAX_PAGE_BLOCKS || cost > STREAM_QUEUE_BYTES {
+            // Dropping the page alone would leave the model waiting for it.
+            self.stats.oversized_messages += 1;
+            return self.fail_subscription(id, Failure::Oversized);
+        }
+        let answered = matches!(paging, Paging::Live | Paging::Due { answered: true, .. });
+        if let Some(subscription) = self.subscriptions.get_mut(&id) {
+            subscription.paging =
+                if more { Paging::Due { since: now, answered } } else { Paging::Live };
+        }
+        self.push(item, cost);
+    }
+
+    /// Ends a subscribe request with its failure: no page of it is taken any more.
+    fn fail_subscription(&mut self, id: u64, failure: Failure) {
+        if let Some(subscription) = self.subscriptions.remove(&id) {
+            let item = StreamItem::SubscribeFailed { request: subscription.request, failure };
+            self.deliver(item, 0);
+        }
+    }
+
+    /// A frame that answers no request. Session events and document deltas go to the ordered
+    /// stream only; everything else to the receivers of `Client::events`.
     fn stream_frame(&mut self, frame: pb::ServerFrame) {
-        // A stream message added by a newer protocol minor decodes without a body.
-        let Some(body) = &frame.body else { return };
-        if !matches!(body, Reply::SessionEvent(_) | Reply::DocumentDelta(_)) {
-            let Some(body) = frame.body else { return };
-            return self.fan_out(Box::new(body));
-        }
-        let frame_len = frame.encoded_len();
-        // The receivers of `Client::events` see every stream frame, as they always did.
-        if !self.subscribers.is_empty()
-            && let Some(body) = &frame.body
-        {
-            self.fan_out(Box::new(body.clone()));
-        }
+        let wire = frame.encoded_len();
         match frame.body {
             Some(Reply::SessionEvent(event)) => match event.session.map(SessionInfo::try_from) {
-                Some(Ok(info)) => self.deliver(StreamItem::Session(Box::new(info)), frame_len),
+                Some(Ok(info)) => self.deliver(StreamItem::Session(Box::new(info)), wire),
                 Some(Err(_)) | None => self.stats.malformed_messages += 1,
             },
             Some(Reply::DocumentDelta(delta)) => {
@@ -439,10 +555,12 @@ impl Router {
                     // subscribes again.
                     self.stats.oversized_messages += 1;
                 } else {
-                    self.deliver(StreamItem::Delta(delta), frame_len);
+                    self.deliver(StreamItem::Delta(delta), wire);
                 }
             }
-            _ => {}
+            Some(body) => self.fan_out(Box::new(body)),
+            // A stream message added by a newer protocol minor decodes without a body.
+            None => {}
         }
     }
 
@@ -468,7 +586,8 @@ impl Router {
     // --- time and the end -----------------------------------------------------------------
 
     /// Gives up every input and every request of the stream that has been unanswered for
-    /// `timeout`: each gets its failure, in the place of the answer that did not come.
+    /// `timeout`: each gets its failure, in the place of the answer that did not come. A
+    /// subscribe request is unanswered while a page of it is due.
     pub(crate) fn expire(&mut self, now: Instant, timeout: Duration) {
         let late = |since: Instant| now.saturating_duration_since(since) >= timeout;
 
@@ -498,12 +617,18 @@ impl Router {
             .filter(|(_, open)| late(open.since))
             .map(|(id, _)| *id)
             .collect();
+        requests.extend(self.subscriptions.iter().filter_map(|(id, subscription)| {
+            matches!(subscription.paging, Paging::Due { since, .. } if late(since)).then_some(*id)
+        }));
         requests.sort_unstable();
         for id in requests {
             // A failure that does not fit ends the stream, and the rest with it.
             if let Some(open) = self.open_requests.remove(&id) {
                 self.stats.timed_out_requests += 1;
                 self.deliver(open.request.failed(Failure::Timeout(timeout)), 0);
+            } else if self.subscriptions.contains_key(&id) {
+                self.stats.timed_out_requests += 1;
+                self.fail_subscription(id, Failure::Timeout(timeout));
             }
         }
     }
@@ -549,6 +674,12 @@ impl Router {
     #[cfg(test)]
     pub(crate) fn subscriber_count(&self) -> usize {
         self.subscribers.len()
+    }
+
+    /// How many subscribe requests the router keeps routable (tests only).
+    #[cfg(test)]
+    pub(crate) fn subscription_count(&self) -> usize {
+        self.subscriptions.len()
     }
 
     pub(crate) fn inputs(&self) -> Arc<InputShared> {

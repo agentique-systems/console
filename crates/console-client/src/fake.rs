@@ -45,6 +45,9 @@ pub(crate) enum Act {
     Close,
     /// Keep the connection open, never answer, and read nothing further.
     Silence,
+    /// Write these frames, each after its pause (reading nothing in the meantime), then go on
+    /// reading: a daemon that sends something on its own later.
+    Paced(Vec<(Duration, pb::ServerFrame)>),
 }
 
 pub(crate) type Script = Arc<dyn Fn(&pb::ClientFrame) -> Act + Send + Sync>;
@@ -106,6 +109,15 @@ pub(crate) async fn follow(connection: Connection, script: Script) {
             Act::Raw(bytes) => (bytes, false),
             Act::Close => return,
             Act::Silence => std::future::pending().await,
+            Act::Paced(frames) => {
+                for (pause, frame) in frames {
+                    tokio::time::sleep(pause).await;
+                    if write_half.write_all(&encode(&frame)).await.is_err() {
+                        return;
+                    }
+                }
+                continue;
+            }
         };
         if write_half.write_all(&bytes).await.is_err() || close {
             return;
