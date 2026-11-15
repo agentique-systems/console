@@ -17,9 +17,9 @@ use console_domain::{
 };
 use console_mux::session::{
     ClientId, EngineAccess, EngineCall, FailureReason, InputSeq, IntegrationLevel, LaunchPath,
-    PlainReason, READ_CHUNK, SessionConfig, SessionError, SessionHandle, SessionInfo,
-    SessionRuntime, SessionSink, SessionVerification, ShellAuth, VerificationLoss, VerifierFactory,
-    spawn_session,
+    PlainReason, READ_CHUNK, SINK_CALL_BUDGET, SessionConfig, SessionError, SessionHandle,
+    SessionInfo, SessionRuntime, SessionSink, SessionVerification, ShellAuth, VerificationLoss,
+    VerifierFactory, spawn_session,
 };
 use console_shell::TOKEN_ENV;
 use proptest::prelude::*;
@@ -105,6 +105,7 @@ fn a_session_runs_shows_output_exits_and_keeps_its_history() {
     let info = session.info();
     assert_eq!(info.state, SessionState::Running);
     assert_eq!((info.pid, info.size), (Some(4242), (80, 24)));
+    assert_eq!((session.process_count(), info.processes_at_end), (Some(1), None));
     assert_eq!(info.launch, Some(LaunchPath::Plain(PlainReason::NotAvailable)));
 
     assert_eq!(session.input(A, b"echo hi\r\n".to_vec()).expect("accepted"), InputSeq(1));
@@ -116,6 +117,8 @@ fn a_session_runs_shows_output_exits_and_keeps_its_history() {
     pty.exit(ExitStatus::Code(0));
     let exited = seen.wait_state(SessionState::Exited(ExitStatus::Code(0)));
     assert_eq!((exited.pid, exited.output_incomplete, exited.failure), (None, false, None));
+    assert_eq!((exited.processes_at_end, exited.terminal_held), (Some(0), false));
+    assert_eq!(session.process_count(), None, "the session holds no pseudoterminal any more");
     assert_eq!(seen.states(), [SessionState::Running, SessionState::Exited(ExitStatus::Code(0))]);
     assert_eq!(fx.host.log.count(&Entry::Terminate), 1, "the terminal was closed once");
     assert_eq!(fx.host.log.count(&Entry::Kill), 0, "nothing was killed");
@@ -480,6 +483,9 @@ fn a_full_input_queue_refuses_with_a_typed_error_and_drops_nothing() {
     // A refusal took no sequence number.
     assert_eq!(session.input(A, vec![b'e'; 64]).expect("room again"), InputSeq(4));
     assert_eq!(pty.wait_written(124).len(), 124);
+    // The writer counts an input after its write call returned, so the bytes can be visible a
+    // moment before the count: wait for the count, as the test above does.
+    wait_until("the last input to be counted", || session.stats().inputs_written == 4);
     let stats = session.stats();
     assert_eq!((stats.inputs_accepted, stats.inputs_written), (4, 4));
 }
@@ -740,6 +746,51 @@ fn a_terminal_that_stays_open_after_a_forced_end_is_given_up_after_the_grace() {
     wait_until("the reader to end", || fx.runtime.stats().threads == 1);
 }
 
+/// Unix by nature (a background job keeps the terminal open after the shell), and the same
+/// rule everywhere: the session reports the shell's exit, leaves the survivors alone, and
+/// keeps their terminal empty.
+#[test]
+fn a_shell_that_exits_while_something_holds_the_terminal_is_reported_exited() {
+    const DRAIN: Duration = Duration::from_millis(200);
+    let fx = fixture(FakeOptions::default());
+    let (session, seen, pty) = fx.start(|config| config.limits.drain_grace = DRAIN);
+    assert!(pty.emit(b"before\r\n"));
+    wait_for_row(&session, "the output", |row| row == "before");
+
+    // The shell exits; a background job still has the terminal.
+    pty.hold();
+    let exited_at = Instant::now();
+    pty.exit(ExitStatus::Code(3));
+    let exited = seen.wait_state(SessionState::Exited(ExitStatus::Code(3)));
+    assert!(exited_at.elapsed() >= DRAIN, "the terminal was given the grace to close");
+    assert!(exited.terminal_held);
+    assert!(!exited.output_incomplete, "nothing of the shell's output is missing");
+    assert_eq!(exited.processes_at_end, Some(1), "the survivor was counted, not ended");
+    assert_eq!(seen.states(), [SessionState::Running, SessionState::Exited(ExitStatus::Code(3))]);
+    // The survivors were told that the terminal is going (the hang-up), and nothing more.
+    assert_eq!(fx.host.log.count(&Entry::Terminate), 1);
+    assert_eq!(fx.host.log.count(&Entry::Kill), 0);
+    assert_eq!(all_rows(&session), ["before"]);
+
+    // What they write now is taken out of the terminal, so that they never block, and is
+    // not shown: the document was final when the session ended.
+    assert!(pty.emit(b"from the background job\r\n"));
+    wait_until("the late output to be taken", || pty.taken() == 8 + 25);
+    assert_eq!(all_rows(&session), ["before"]);
+    let stats = fx.runtime.stats();
+    assert_eq!((stats.abandoned_threads, stats.threads), (1, 2), "the reader stays: {stats:?}");
+
+    // Removing the session does not end them either: the reader keeps the pseudoterminal.
+    session.remove().expect("exited");
+    wait_until("the worker to leave", || fx.runtime.stats().sessions == 0);
+    assert_eq!(fx.host.log.count(&Entry::Kill), 0);
+    assert!(pty.emit(b"still writing\r\n"), "the terminal is still open for them");
+    // The last of them exits: the terminal closes and the reader ends by itself.
+    pty.release();
+    wait_until("the reader to end", || fx.runtime.stats().threads == 0);
+    assert_eq!(fx.host.log.count(&Entry::Kill), 0);
+}
+
 #[test]
 fn losing_the_pty_while_the_program_runs_makes_the_session_lost() {
     let fx = fixture(FakeOptions::default());
@@ -758,19 +809,186 @@ fn losing_the_pty_while_the_program_runs_makes_the_session_lost() {
     assert!(matches!(session.input(A, vec![1]), Err(SessionError::NotRunning { .. })));
 }
 
+// ---------------------------------------------------------------------------------------
+// Panics in foreign code never end a session (spec §4.5)
+// ---------------------------------------------------------------------------------------
+
 #[test]
-fn a_sink_that_panics_ends_the_session_and_leaves_no_process() {
-    let fx = fixture(FakeOptions::default());
+fn a_sink_that_panics_is_retired_and_the_session_runs_on_until_a_new_sink_is_attached() {
+    let fx = fixture(FakeOptions { echo: true, ..FakeOptions::default() });
     let hook: EngineHook = Box::new(|_, _| panic!("scripted sink failure (expected by the test)"));
     let (session, seen) = fx.start_with(fx.config("prog", &[]), Some(hook));
     seen.wait_state(SessionState::Running);
     let pty = fx.host.pty(0);
-    assert!(pty.emit(b"x"));
-    wait_until("the worker to be gone", || fx.runtime.stats().sessions == 0);
-    assert_eq!(session.info().state, SessionState::Lost);
-    assert_eq!(pty.exit_status(), Some(ExitStatus::Signaled(9)));
-    assert!(matches!(session.input(A, vec![1]), Err(SessionError::Removed)));
-    wait_until("every thread to end", || fx.runtime.stats().threads == 0);
+    assert!(pty.emit(b"first\r\n"));
+    wait_until("the failure to show", || session.info().sink_failed);
+
+    // The session is untouched: it runs, nothing was ended, and it still parses and takes
+    // input. Only nobody is told.
+    let info = session.info();
+    assert_eq!((info.state, info.pid), (SessionState::Running, Some(4242)));
+    assert_eq!(fx.host.log.count(&Entry::Kill) + fx.host.log.count(&Entry::Terminate), 0);
+    assert_eq!(pty.exit_status(), None);
+    session.input(A, b"typed\r\n".to_vec()).expect("accepted");
+    wait_for_row(&session, "the echo", |row| row == "typed");
+    assert_eq!(all_rows(&session)[..2], ["first", "typed"]);
+    assert_eq!(fx.runtime.stats().threads, 4, "every thread of the session is still there");
+    let told_before = (seen.infos().len(), seen.engine_calls());
+
+    // A new sink gets the whole picture first, then everything from there on.
+    let (sink, again) = TestSink::new(&fx.host.log);
+    session.attach_sink(Box::new(sink)).expect("accepted");
+    wait_until("the resynchronisation", || again.attached().len() == 1);
+    let (attached, rows) = again.attached().remove(0);
+    assert_eq!((attached.state, attached.sink_failed), (SessionState::Running, false));
+    assert_eq!(rows[..2], ["first", "typed"], "history was not dropped");
+    assert!(!session.info().sink_failed);
+    assert!(pty.emit(b"later\r\n"));
+    wait_until("events for the new sink", || again.engine_calls() > 0);
+    assert_eq!((seen.infos().len(), seen.engine_calls()), told_before, "the old sink is gone");
+
+    pty.exit(ExitStatus::Code(0));
+    again.wait_state(SessionState::Exited(ExitStatus::Code(0)));
+    assert_eq!(fx.host.log.count(&Entry::Kill), 0);
+    let rows = all_rows(&session);
+    assert_eq!(rows, ["first", "typed", "later"]);
+}
+
+#[test]
+fn a_sink_that_panics_in_any_call_is_retired() {
+    /// Panics where it is told to.
+    struct Fragile(&'static str);
+    impl SessionSink for Fragile {
+        fn on_engine(
+            &mut self,
+            _: &mut dyn EngineAccess,
+            _: &[console_blocks::EngineEvent],
+            _: Timestamp,
+        ) {
+        }
+        fn on_state(&mut self, info: &SessionInfo) {
+            if self.0 == "on_state" && info.size != (80, 24) {
+                panic!("scripted sink failure in on_state (expected by the test)");
+            }
+        }
+        fn next_deadline(&self) -> Option<Timestamp> {
+            if self.0 == "next_deadline" {
+                panic!("scripted sink failure in next_deadline (expected by the test)");
+            }
+            None
+        }
+    }
+    impl Drop for Fragile {
+        fn drop(&mut self) {
+            if self.0 == "drop" && !std::thread::panicking() {
+                panic!("scripted sink failure in drop (expected by the test)");
+            }
+        }
+    }
+    let fx = fixture(FakeOptions::default());
+    for place in ["on_state", "next_deadline", "drop"] {
+        let config = fx.config("prog", &[]);
+        let session =
+            spawn_session(config, Box::new(Fragile(place)), &fx.runtime).expect("spawned");
+        wait_until("the session to run", || session.info().state == SessionState::Running);
+        match place {
+            // The state changes: the sink hears of it and panics.
+            "on_state" => {
+                session.resize(A, 100, 30).expect("accepted");
+                wait_until("the failure to show", || session.info().sink_failed);
+            }
+            // The first question after the start already panicked.
+            "next_deadline" => wait_until("the failure to show", || session.info().sink_failed),
+            // The sink is replaced: its destructor panics on the worker, and nothing happens.
+            _ => {
+                let (sink, again) = TestSink::new(&fx.host.log);
+                session.attach_sink(Box::new(sink)).expect("accepted");
+                wait_until("the new sink", || again.attached().len() == 1);
+            }
+        }
+        assert_eq!(session.info().state, SessionState::Running, "{place}");
+        assert_eq!(query(&session, |engine| engine.document().len()), 0, "{place}: still served");
+    }
+    assert_eq!(fx.host.log.count(&Entry::Kill) + fx.host.log.count(&Entry::Terminate), 0);
+    assert_eq!(fx.runtime.stats().sessions, 3);
+}
+
+#[test]
+fn an_engine_call_that_panics_is_reported_and_the_session_carries_on() {
+    let fx = fixture(FakeOptions { echo: true, ..FakeOptions::default() });
+    let (session, seen, pty) = fx.start(|_| {});
+    assert!(pty.emit(b"before\r\n"));
+    wait_for_row(&session, "the output", |row| row == "before");
+
+    // Through `call`: a typed error for the caller.
+    let reply = session
+        .call(|_| -> u32 { panic!("scripted call failure (expected by the test)") })
+        .expect("queued");
+    assert!(matches!(reply.wait(PATIENCE), Err(SessionError::EngineCallPanicked)));
+    // Through `with_engine`: the call simply has no result.
+    let (sender, result) = mpsc::channel::<u32>();
+    session
+        .with_engine(Box::new(move |_| {
+            let _keep = sender;
+            panic!("scripted call failure (expected by the test)");
+        }))
+        .expect("queued");
+    assert!(result.recv_timeout(PATIENCE).is_err(), "the channel closes without a value");
+    wait_until("both panics to be counted", || session.stats().engine_call_panics == 2);
+
+    // Nothing else happened: the session runs, its sink works, and calls are served.
+    let info = session.info();
+    assert_eq!((info.state, info.sink_failed), (SessionState::Running, false));
+    assert_eq!(fx.host.log.count(&Entry::Kill) + fx.host.log.count(&Entry::Terminate), 0);
+    assert_eq!(
+        session.call(|engine| engine.size()).expect("queued").wait(PATIENCE).ok(),
+        Some((80, 24))
+    );
+    session.input(A, b"after\r\n".to_vec()).expect("accepted");
+    wait_for_row(&session, "the echo", |row| row == "after");
+    assert_eq!(all_rows(&session)[..2], ["before", "after"]);
+    assert_eq!(seen.states(), [SessionState::Running]);
+    assert_eq!(fx.runtime.stats().threads, 4);
+
+    // A reply that is asked too early says so, and one for a removed session too.
+    let (entered, in_call) = mpsc::channel::<()>();
+    let (release, released) = mpsc::channel::<()>();
+    let slow = session
+        .call(move |_| {
+            entered.send(()).expect("the test listens");
+            let _ = released.recv_timeout(PATIENCE);
+            7
+        })
+        .expect("queued");
+    in_call.recv_timeout(PATIENCE).expect("the call runs");
+    assert!(matches!(slow.wait(Duration::from_millis(10)), Err(SessionError::Timeout)));
+    release.send(()).expect("the call waits");
+    assert_eq!(slow.wait(PATIENCE).ok(), Some(7));
+}
+
+/// A sink must not block. Debug builds measure every call and count the ones that take longer
+/// than the budget, so that a blocking sink is found in tests.
+#[test]
+fn a_sink_call_that_blocks_is_counted_in_debug_builds() {
+    let fx = fixture(FakeOptions::default());
+    let mut slow_once = true;
+    let hook: EngineHook = Box::new(move |_, _| {
+        if std::mem::take(&mut slow_once) {
+            std::thread::sleep(SINK_CALL_BUDGET + Duration::from_millis(50));
+        }
+    });
+    let (session, seen) = fx.start_with(fx.config("prog", &[]), Some(hook));
+    seen.wait_state(SessionState::Running);
+    let pty = fx.host.pty(0);
+    assert_eq!(session.stats().slow_sink_calls, 0);
+    assert!(pty.emit(b"one\r\n"));
+    wait_for_row(&session, "the output", |row| row == "one");
+    assert!(pty.emit(b"two\r\n"));
+    wait_for_row(&session, "the output", |row| row == "two");
+    // (On a machine that stalls, another call can be slow as well: at least the one.)
+    let counted = session.stats().slow_sink_calls;
+    assert!(if cfg!(debug_assertions) { counted >= 1 } else { counted == 0 }, "{counted}");
+    assert!(!session.info().sink_failed);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -890,6 +1108,184 @@ fn a_program_that_never_reads_its_replies_stops_being_parsed_until_it_does() {
     });
     let items = parse_written(&pty.written()).expect("whole replies");
     assert_eq!(items.len(), queries);
+}
+
+// ---------------------------------------------------------------------------------------
+// The memory ceiling (spec §5.6, M-08, ADR-022 "bound the growth of an open block")
+// ---------------------------------------------------------------------------------------
+
+const CEILING: usize = 512 * 1024;
+/// How far past the ceiling a document can get: what one check interval of output adds.
+const CEILING_SLACK: usize = 256 * 1024;
+
+/// One command of an integrated shell with about 64 KiB of output.
+fn command_with_output(index: usize) -> Vec<u8> {
+    let osc = |payload: &str| format!("\x1b]7711;{payload}\x07");
+    let mut text =
+        [osc("ok;P"), "$ ".to_owned(), osc("ok;I"), osc(&format!("ok;X;job {index}"))].concat();
+    for row in 0..1024 {
+        text.push_str(&line(index * 1024 + row));
+        text.push_str("\r\n");
+    }
+    text.push_str(&osc("ok;E;0"));
+    text.into_bytes()
+}
+
+/// Evicts every closed command of the document, with its output; returns how many.
+fn evict_closed_commands(engine: &mut dyn EngineAccess) -> usize {
+    let closed: Vec<_> = engine
+        .document()
+        .blocks()
+        .filter(|block| {
+            block.envelope.kind == BlockKind::Command
+                && block.envelope.lifecycle != console_domain::BlockLifecycle::Active
+        })
+        .map(|block| block.envelope.id)
+        .collect();
+    closed.into_iter().filter(|block| engine.evict(*block).is_ok()).count()
+}
+
+#[test]
+fn the_memory_ceiling_holds_output_back_until_room_is_made() {
+    const COMMANDS: usize = 40;
+    let fx = fixture(FakeOptions { pipe_chunks: 2, ..FakeOptions::default() });
+    let mut config = fx.config("bash", &[]);
+    config.limits.memory_budget_bytes = CEILING;
+    config.limits.parse_quantum_bytes = 8 * 1024;
+    let (session, seen) = fx.start_with(config, None);
+    seen.wait_state(SessionState::Running);
+    let pty = fx.host.pty(0);
+    let total: usize = (0..COMMANDS).map(|index| command_with_output(index).len()).sum();
+    let program = {
+        let pty = pty.clone();
+        std::thread::spawn(move || {
+            // A bounded generator: forty commands, then it stops.
+            for index in 0..COMMANDS {
+                assert!(pty.emit(&command_with_output(index)), "the output ended early");
+            }
+        })
+    };
+
+    // The document reaches its ceiling: parsing stops, the reader stops at its budget, and
+    // the program blocks. The session says so.
+    let limited = seen.wait_info("the ceiling", |info| info.memory_limited);
+    assert_eq!(limited.state, SessionState::Running);
+    wait_until("the reader to pause", || session.stats().reader_paused);
+    let held = session.stats();
+    assert!(
+        held.memory_bytes > CEILING && held.memory_bytes <= CEILING + CEILING_SLACK,
+        "{held:?}"
+    );
+    assert!(held.bytes_parsed < total as u64);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(session.stats(), held, "nothing moves while the session is at its ceiling");
+
+    // Room is made, again and again, until the program has finished: memory never passes
+    // the ceiling by more than the slack, however much is printed.
+    let mut evicted = 0;
+    let mut peak = held.memory_bytes;
+    wait_until("the program's output to be parsed", || {
+        if session.info().memory_limited {
+            let reply = session.call(evict_closed_commands).expect("queued");
+            evicted += reply.wait(PATIENCE).expect("the call ran");
+        }
+        let stats = session.stats();
+        peak = peak.max(stats.memory_bytes);
+        stats.bytes_parsed == total as u64
+    });
+    program.join().expect("the program finished");
+    assert!(evicted > 0);
+    assert!(peak <= CEILING + CEILING_SLACK, "peak {peak}");
+    assert!(session.stats().reader_pauses >= 1);
+    // The last check may have found the document over its ceiling once more.
+    wait_until("the session to be below its ceiling", || {
+        if session.info().memory_limited {
+            let reply = session.call(evict_closed_commands).expect("queued");
+            reply.wait(PATIENCE).expect("the call ran");
+        }
+        !session.info().memory_limited
+    });
+    let limits: Vec<bool> = seen.infos().iter().map(|info| info.memory_limited).collect();
+    assert!(limits.contains(&true) && limits.last() == Some(&false), "{limits:?}");
+    assert_eq!(fx.host.log.count(&Entry::Kill) + fx.host.log.count(&Entry::Terminate), 0);
+}
+
+#[test]
+fn a_retention_policy_in_the_sink_keeps_the_session_below_its_ceiling() {
+    const COMMANDS: usize = 40;
+    let fx = fixture(FakeOptions::default());
+    let mut config = fx.config("bash", &[]);
+    config.limits.memory_budget_bytes = CEILING;
+    let (sink, seen) = TestSink::new(&fx.host.log);
+    // The policy: when asked to make room, forget the commands that have ended.
+    let sink = sink.with_pressure_hook(Box::new(|engine, used, budget| {
+        assert!(used > budget);
+        evict_closed_commands(engine);
+    }));
+    let session = spawn_session(config, Box::new(sink), &fx.runtime).expect("spawned");
+    seen.wait_state(SessionState::Running);
+    let pty = fx.host.pty(0);
+    let mut total = 0;
+    for index in 0..COMMANDS {
+        let command = command_with_output(index);
+        total += command.len();
+        assert!(pty.emit(&command));
+    }
+    wait_until("everything to be parsed", || session.stats().bytes_parsed == total as u64);
+    assert!(seen.pressure_calls() > 0, "the policy was asked");
+    assert!(seen.infos().iter().all(|info| !info.memory_limited), "and it was enough");
+    let stats = session.stats();
+    assert!(stats.memory_bytes <= CEILING + CEILING_SLACK, "{stats:?}");
+}
+
+/// What cannot be done here: an open block cannot be trimmed (the engine has no operation
+/// for it). One command that prints more than the ceiling stops at the ceiling; the session
+/// says so, stays bounded, and can still be ended.
+#[test]
+fn one_open_block_at_the_ceiling_stops_the_session_and_it_can_still_be_ended() {
+    const DRAIN: Duration = Duration::from_millis(200);
+    let fx = fixture(FakeOptions { pipe_chunks: 2, ..FakeOptions::default() });
+    let (sink, seen) = TestSink::new(&fx.host.log);
+    let sink = sink.with_pressure_hook(Box::new(|engine, _, _| {
+        assert_eq!(evict_closed_commands(engine), 0, "there is nothing to evict");
+    }));
+    let mut config = fx.config("prog", &[]);
+    config.limits.memory_budget_bytes = CEILING;
+    config.limits.drain_grace = DRAIN;
+    let session = spawn_session(config, Box::new(sink), &fx.runtime).expect("spawned");
+    seen.wait_state(SessionState::Running);
+    let pty = fx.host.pty(0);
+    let program = {
+        let pty = pty.clone();
+        std::thread::spawn(move || {
+            // Bounded: four megabytes of lines at most, less when the output ends.
+            for chunk in 0..64 {
+                let lines: String =
+                    (0..1024).map(|row| line(chunk * 1024 + row) + "\r\n").collect();
+                if !pty.emit(lines.as_bytes()) {
+                    break;
+                }
+            }
+        })
+    };
+    seen.wait_info("the ceiling", |info| info.memory_limited);
+    wait_until("the reader to pause", || session.stats().reader_paused);
+    let held = session.stats();
+    assert!(held.memory_bytes <= CEILING + CEILING_SLACK, "{held:?}");
+    assert!(seen.pressure_calls() >= 1);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(session.stats(), held, "bounded: nothing grows while the session waits");
+    assert_eq!(session.info().state, SessionState::Running);
+    // History is readable while the session is held.
+    assert_eq!(all_rows(&session)[0], line(0));
+
+    // The way out that exists today: end the session.
+    session.terminate(true).expect("accepted");
+    let exited = seen.wait_state(SessionState::Exited(ExitStatus::Signaled(9)));
+    assert!(exited.output_incomplete, "what was held back is not in the document");
+    program.join().expect("the program stopped when its output ended");
+    assert_eq!(all_rows(&session)[0], line(0), "what was parsed stays");
+    wait_until("the reader to end", || fx.runtime.stats().threads == 1);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1030,8 +1426,13 @@ fn a_refused_integrated_launch_is_followed_by_exactly_one_plain_spawn() {
     let (session, seen) = fx.start_with(fx.config("bash", &user_args), None);
     let running = seen.wait_state(SessionState::Running);
     // The session says which way it was started.
-    assert_eq!(running.launch, Some(LaunchPath::Plain(PlainReason::RefusedBySecuritySoftware)));
+    assert_eq!(running.launch, Some(LaunchPath::Plain(PlainReason::AccessDenied)));
     assert_eq!(running.failure, None);
+    assert_eq!(
+        PlainReason::ACCESS_DENIED_NOTICE,
+        "The system refused to start the shell with Console's integration (access denied; \
+         security software can cause this). Started without integration."
+    );
 
     let specs = fx.host.specs();
     assert_eq!(specs.len(), 2, "the integrated launch and one plain one, no third");
@@ -1065,15 +1466,15 @@ fn a_refusal_of_the_plain_spawn_too_fails_the_session_without_a_third_attempt() 
     fx.host.script([SpawnOutcome::Denied, SpawnOutcome::Denied]);
     let (_session, seen) = fx.start_with(fx.config("bash", &[]), None);
     let failed = seen.wait_state(SessionState::Failed);
-    assert_eq!(failed.failure, Some(FailureReason::RefusedBySecuritySoftware));
-    assert_eq!(failed.launch, Some(LaunchPath::Plain(PlainReason::RefusedBySecuritySoftware)));
+    assert_eq!(failed.failure, Some(FailureReason::AccessDenied));
+    assert_eq!(failed.launch, Some(LaunchPath::Plain(PlainReason::AccessDenied)));
     assert_eq!(fx.host.specs().len(), 2);
 
     // A plain launch that is refused has nothing to fall back to: one attempt.
     fx.host.script([SpawnOutcome::Denied]);
     let (_session, seen) = fx.start_with(fx.config("prog", &[]), None);
     let failed = seen.wait_state(SessionState::Failed);
-    assert_eq!(failed.failure, Some(FailureReason::RefusedBySecuritySoftware));
+    assert_eq!(failed.failure, Some(FailureReason::AccessDenied));
     assert_eq!(failed.launch, Some(LaunchPath::Plain(PlainReason::NotAvailable)));
     assert_eq!(fx.host.specs().len(), 3);
 }

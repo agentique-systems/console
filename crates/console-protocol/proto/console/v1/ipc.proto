@@ -48,6 +48,11 @@ message HelloAck {
   // Release channel this daemon serves (spec §6.7), e.g. "stable", "preview", "dev".
   string channel = 4;
   uint32 daemon_pid = 5;
+  // 16 random bytes chosen when this daemon process started. A client that reconnects and
+  // finds another value is talking to another daemon process: every session id, subscription,
+  // and sequence number it held is void, and its sessions are LOST (spec §6.2). A process id
+  // cannot say this, because the system reuses them. (C-1.5)
+  bytes daemon_instance_id = 6;
 }
 
 // ---------------------------------------------------------------------------
@@ -72,6 +77,10 @@ message Error {
   ErrorCode code = 1;
   // Human-readable detail. Never contains terminal output or secrets.
   string message = 2;
+  // Only with ERROR_CODE_INCOMPATIBLE_VERSION: what the daemon speaks, so that the client can
+  // say which side is older without parsing `message` (spec §6.7 "Version skew"). (C-1.5)
+  repeated ProtocolVersion daemon_supported = 3;
+  string daemon_version = 4;
 }
 
 // ---------------------------------------------------------------------------
@@ -181,6 +190,17 @@ message ClientFrame {
   // Chosen by the client, non-zero, unique per connection. The reply echoes it.
   uint64 request_id = 1;
   // Idempotency key for mutating requests: a 16-byte UUID, or empty (spec §6.5).
+  //
+  // Rule (C-1.5). It applies to `session_create`, `session_input`, and `session_terminate`;
+  // other requests ignore it. The daemon remembers the outcome of a request that carried a
+  // key (at least the 1,024 most recent keys, for at least 60 seconds each, across
+  // connections of the same daemon process). A request that repeats a remembered key is not
+  // carried out again: it gets the remembered reply (for `session_create`, the session that
+  // was created, as it is now; for `session_input`, the same `input_seq`). A repeated key on
+  // another kind of request, or with another session id, is ERROR_CODE_INVALID_REQUEST. A
+  // key of another length than 0 or 16 bytes is ERROR_CODE_INVALID_REQUEST. A client that
+  // retries after a lost connection therefore never starts a second shell and never types
+  // its input twice.
   bytes operation_id = 2;
 
   oneof body {

@@ -297,6 +297,9 @@ fn spawn_error(source: io::Error, spec: &SpawnSpec) -> PtyError {
         // The working directory was checked just before, so this is the program (or its
         // interpreter).
         io::ErrorKind::NotFound => PtyError::ProgramNotFound((&spec.program).into()),
+        // `EACCES` (the file is not executable, or a directory on its path cannot be
+        // searched) and `EPERM` (a security module refused).
+        io::ErrorKind::PermissionDenied => PtyError::AccessDenied((&spec.program).into()),
         io::ErrorKind::InvalidInput => {
             PtyError::InvalidArgument("a path, argument, or environment variable is not valid")
         }
@@ -487,6 +490,23 @@ impl Pty {
         }
     }
 
+    /// See `crate::Pty::process_count`: POSIX has no count of a process group's members.
+    pub(crate) fn process_count(&self) -> Result<Option<u32>, PtyError> {
+        let state = self.shared.state();
+        if state.pid_released {
+            return Ok(Some(0));
+        }
+        match rustix::process::test_kill_process_group(self.pid) {
+            // Somebody is there (the child itself until it is reaped, also as a zombie).
+            Ok(()) => Ok(None),
+            Err(Errno::SRCH) => Ok(Some(0)),
+            // macOS: a group that holds only zombies (see `signal_group`).
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            Err(Errno::PERM) => Ok(Some(0)),
+            Err(errno) => Err(PtyError::os("looking at the process group")(errno)),
+        }
+    }
+
     pub(crate) fn try_wait(&self) -> Result<Option<ExitStatus>, PtyError> {
         let mut state = self.shared.state();
         if state.status.is_none() {
@@ -659,6 +679,23 @@ mod tests {
         spec.env.clear();
         spec.args = vec!["a\0b".into()];
         assert!(matches!(check_spec(&spec), Err(PtyError::InvalidArgument(_))));
+    }
+
+    /// What `exec` refuses with `EACCES` or `EPERM` is typed (WP M1-17 follow-up).
+    #[test]
+    fn access_denied_from_exec_is_typed() {
+        let spec = SpawnSpec::new("/opt/tool/shell");
+        let denied = io::Error::from(io::ErrorKind::PermissionDenied);
+        match spawn_error(denied, &spec) {
+            PtyError::AccessDenied(program) => {
+                assert_eq!(program, std::path::PathBuf::from("/opt/tool/shell"));
+            }
+            other => panic!("{other:?}"),
+        }
+        let missing = io::Error::from(io::ErrorKind::NotFound);
+        assert!(matches!(spawn_error(missing, &spec), PtyError::ProgramNotFound(_)));
+        let other = io::Error::from(io::ErrorKind::OutOfMemory);
+        assert!(matches!(spawn_error(other, &spec), PtyError::Os { .. }));
     }
 
     #[test]

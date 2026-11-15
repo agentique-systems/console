@@ -305,6 +305,12 @@ impl PtyControl for FakeControl {
             };
         }
     }
+
+    /// The program while it runs, and whatever holds the terminal after it.
+    fn process_count(&self) -> Result<Option<u32>, PtyError> {
+        let state = self.0.state.lock().unwrap();
+        Ok(Some(u32::from(state.exit.is_none()) + u32::from(state.held)))
+    }
 }
 
 struct FakeReader {
@@ -371,7 +377,7 @@ impl Write for FakeWriter {
 pub enum SpawnOutcome {
     /// Starts a scripted pseudoterminal.
     Start(FakeOptions),
-    /// "Access is denied", as security software refuses a launch.
+    /// "Access denied": a file's permissions, or security software that refuses a launch.
     Denied,
     /// The program does not exist.
     NotFound,
@@ -431,10 +437,7 @@ impl PtyHost for FakeHost {
         let options = match state.script.pop_front().unwrap_or(SpawnOutcome::Start(self.default)) {
             SpawnOutcome::Start(options) => options,
             SpawnOutcome::Denied => {
-                return Err(PtyError::Os {
-                    op: "CreateProcessW",
-                    source: io::ErrorKind::PermissionDenied.into(),
-                });
+                return Err(PtyError::AccessDenied(PathBuf::from(&spec.program)));
             }
             SpawnOutcome::NotFound => {
                 return Err(PtyError::ProgramNotFound(PathBuf::from(&spec.program)));
@@ -606,6 +609,9 @@ struct SinkState {
     infos: Vec<SessionInfo>,
     events: Vec<EventKind>,
     engine_calls: u64,
+    /// What each `on_attach` call was given: the state, and the document's rows.
+    attached: Vec<(SessionInfo, Vec<String>)>,
+    pressure_calls: u64,
 }
 
 /// What a [`TestSink`] recorded, for the test's thread.
@@ -641,6 +647,16 @@ impl Recorder {
                 _ => None,
             })
             .collect()
+    }
+
+    /// What every `on_attach` call was given: the state, and the rows of the document.
+    pub fn attached(&self) -> Vec<(SessionInfo, Vec<String>)> {
+        self.state.0.lock().unwrap().attached.clone()
+    }
+
+    /// Number of `on_memory_pressure` calls so far.
+    pub fn pressure_calls(&self) -> u64 {
+        self.state.0.lock().unwrap().pressure_calls
     }
 
     /// Number of `on_engine` calls so far.
@@ -681,17 +697,23 @@ impl Recorder {
     }
 }
 
+/// Called from `on_memory_pressure` with the engine, what the document holds, and the ceiling.
+pub type PressureHook = Box<dyn FnMut(&mut dyn EngineAccess, usize, usize) + Send>;
+
 /// A sink that records everything, in the shared [`Log`] and in a [`Recorder`].
 pub struct TestSink {
     recorder: Recorder,
     log: Log,
     hook: Option<EngineHook>,
+    pressure: Option<PressureHook>,
 }
 
 impl TestSink {
     pub fn new(log: &Log) -> (TestSink, Recorder) {
         let recorder = Recorder::default();
-        (TestSink { recorder: recorder.clone(), log: log.clone(), hook: None }, recorder)
+        let sink =
+            TestSink { recorder: recorder.clone(), log: log.clone(), hook: None, pressure: None };
+        (sink, recorder)
     }
 
     /// Runs `hook` in every `on_engine` call, after the call was recorded.
@@ -699,6 +721,32 @@ impl TestSink {
         self.hook = Some(hook);
         self
     }
+
+    /// Runs `hook` when the session asks the sink to make room.
+    pub fn with_pressure_hook(mut self, hook: PressureHook) -> TestSink {
+        self.pressure = Some(hook);
+        self
+    }
+}
+
+/// The text of every row of every block of `engine`, in document order.
+pub fn rows_of(engine: &mut dyn EngineAccess) -> Vec<String> {
+    let cols = engine.size().0;
+    let blocks: Vec<_> = engine.document().blocks().map(|block| block.envelope.id).collect();
+    let mut rows = Vec::new();
+    for block in blocks {
+        let count = engine.row_count(block, cols).unwrap_or(0);
+        let mut first = 0;
+        while first < count {
+            let page = engine.rows(block, cols, first, 4096).unwrap_or_default();
+            if page.is_empty() {
+                break;
+            }
+            first += page.len() as u64;
+            rows.extend(page.into_iter().map(|row| row.text));
+        }
+    }
+    rows
 }
 
 impl SessionSink for TestSink {
@@ -719,6 +767,19 @@ impl SessionSink for TestSink {
         self.log.push(Entry::State { state: info.state, size: info.size });
         self.recorder.state.0.lock().unwrap().infos.push(info.clone());
         self.recorder.state.1.notify_all();
+    }
+
+    fn on_attach(&mut self, engine: &mut dyn EngineAccess, info: &SessionInfo, _: Timestamp) {
+        let rows = rows_of(engine);
+        self.recorder.state.0.lock().unwrap().attached.push((info.clone(), rows));
+        self.on_state(info);
+    }
+
+    fn on_memory_pressure(&mut self, engine: &mut dyn EngineAccess, used: usize, budget: usize) {
+        self.recorder.state.0.lock().unwrap().pressure_calls += 1;
+        if let Some(hook) = &mut self.pressure {
+            hook(engine, used, budget);
+        }
     }
 }
 
@@ -778,24 +839,7 @@ pub fn query<R: Send + 'static>(
 
 /// The text of every row of every block, in document order, at the engine's width.
 pub fn all_rows(session: &SessionHandle) -> Vec<String> {
-    query(session, |engine| {
-        let cols = engine.size().0;
-        let blocks: Vec<_> = engine.document().blocks().map(|block| block.envelope.id).collect();
-        let mut rows = Vec::new();
-        for block in blocks {
-            let count = engine.row_count(block, cols).unwrap_or(0);
-            let mut first = 0;
-            while first < count {
-                let page = engine.rows(block, cols, first, 4096).unwrap_or_default();
-                if page.is_empty() {
-                    break;
-                }
-                first += page.len() as u64;
-                rows.extend(page.into_iter().map(|row| row.text));
-            }
-        }
-        rows
-    })
+    query(session, rows_of)
 }
 
 /// Waits until some row of the session's document satisfies `wanted`.

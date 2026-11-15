@@ -38,12 +38,22 @@
 //! [`SessionStats`] counts how often each came out of its wait, and an idle session's
 //! counters stand still.
 //!
-//! One case leaves threads behind, and counts them
-//! ([`RuntimeStats::abandoned_threads`]): after a *forced* end, a process outside the
-//! session's containment (possible on POSIX: a process that left the process group) may
-//! keep the terminal open. After [`SessionLimits::drain_grace`] of silence the session ends
-//! without the end of its output; its reader keeps emptying the terminal until that process
-//! lets go, so that the process never blocks on a terminal nobody reads.
+//! One case leaves a thread behind, and counts it ([`RuntimeStats::abandoned_threads`]): the
+//! child is gone, and the terminal stays open and silent for [`SessionLimits::drain_grace`]
+//! because something else holds it. The session then ends without the end of its output, and
+//! its reader stays to keep the terminal empty, so that whatever holds it never blocks on a
+//! terminal nobody reads; the reader ends when the terminal closes.
+//!
+//! * After a **forced end**, the holder is a process outside the session's containment
+//!   (possible on POSIX: one that left the process group). `output_incomplete` is set.
+//! * After the **shell's own exit**, the holders are what the shell started and left behind
+//!   (on POSIX a background job; on Windows a console program that outlasts the close
+//!   event). They were told that the terminal is going, as `console_pty::Pty::terminate`
+//!   does, and are otherwise left alone: the session is `Exited` with the shell's status
+//!   ([`SessionInfo::terminal_held`]), what they write later is read and not shown, and the
+//!   reader keeps the session's pseudoterminal until the terminal closes, because giving it
+//!   up would end them (spec §4.5). Removing the session, or shutting the runtime down, does
+//!   not end them either.
 //!
 //! # Lifecycle (spec §6.2, §4.5)
 //!
@@ -52,7 +62,8 @@
 //! * `Creating` → `Running`: the program was started. → `Failed`: it was not, with a typed
 //!   [`FailureReason`].
 //! * `Running` → `Exited(status)`: the child has ended **and** its output has been read and
-//!   parsed to the end. The status is the one the pseudoterminal reported at the exit.
+//!   parsed to the end (or the terminal is held by others, see above). The status is the
+//!   one the pseudoterminal reported at the exit.
 //! * [`SessionHandle::terminate`] → `Terminating` → `Exited`: graceful end, then after
 //!   [`SessionLimits::terminate_grace`] the forced one; or the forced one at once.
 //! * `Running`/`Terminating` → `Lost`: reading the pseudoterminal failed while the program
@@ -60,6 +71,17 @@
 //!   cannot be served, and nothing is left running unseen.
 //! * Dropping every handle changes nothing. History stays readable through
 //!   [`SessionHandle::with_engine`] until [`SessionHandle::remove`].
+//!
+//! **Nothing else ends a session** (spec §4.5), in particular not a panic in foreign code:
+//!
+//! * A panic in a `with_engine` closure is caught on the worker, counted, and logged once
+//!   without content; [`SessionHandle::call`] reports it to its caller as
+//!   [`SessionError::EngineCallPanicked`]. The session is not touched.
+//! * A panic in the sink retires the sink: the session runs and parses on with no sink,
+//!   [`SessionInfo::sink_failed`] says so, and [`SessionHandle::attach_sink`] installs a new
+//!   one, which first gets a full resynchronisation ([`SessionSink::on_attach`]).
+//! * A sink must not block. Debug builds time every sink call and count those that take
+//!   longer than [`SINK_CALL_BUDGET`] ([`SessionStats::slow_sink_calls`]).
 //!
 //! # Ordered input and size (spec §6.3)
 //!
@@ -74,10 +96,11 @@
 //!
 //! The program is started with the launch line and variables of
 //! `console_shell::plan_injection`, unchanged; this module never builds or alters a shell
-//! command line. If the operating system refuses that launch ("access is denied", which is
-//! how security software refuses), the program is started exactly once more as the launch
-//! specification says, with nothing added, and [`SessionInfo::launch`] says so. A session
-//! inherits no `CONSOLE_…` variable from anywhere.
+//! command line. If the operating system answers that launch with "access denied" (a file's
+//! permissions can cause that, and so can security software), the program is started
+//! exactly once more as the launch specification says, with nothing added, and
+//! [`SessionInfo::launch`] says so ([`PlainReason::AccessDenied`]). A session inherits no
+//! `CONSOLE_…` variable from anywhere.
 //!
 //! An integrated session has a verified channel, and [`SessionInfo::verification`] says
 //! where it stands: `Pending` until the shell announces itself, then `Verified`.
@@ -104,10 +127,12 @@
 //! | Work of one parse turn | one engine `feed` of at most [`SessionLimits::parse_quantum_bytes`] work units (plus the overshoot `console_blocks::engine` documents), then one sink call |
 //! | Delay of a session's parsing by other sessions | at most `⌈(n + 1) / parse_permits⌉` parse turns of other sessions, `n` being the sessions that asked for a turn before it; with one flooding session and one permit: one turn |
 //! | Resize latency | [`SessionLimits::resize_debounce`] after the first request of a burst |
+//! | The document: blocks, their histories, the engine's buffers | [`SessionLimits::memory_budget_bytes`] plus what one check interval of output adds (at most 1 MiB of input). At the ceiling the sink is asked to evict ([`SessionSink::on_memory_pressure`]); if that is not enough the session stops parsing, the reader stops at its budget, the program blocks, and [`SessionInfo::memory_limited`] says so, until an eviction makes room. |
 //!
-//! The document itself (blocks and their histories) grows with the session; holding the
-//! session's memory budget is done by whoever drives [`EngineAccess::memory`] and
-//! [`EngineAccess::evict`] (spec §5.6).
+//! **What the ceiling cannot do:** only closed blocks can be evicted. One open block that
+//! outgrows the ceiling (a single command that prints more than the ceiling holds) stops the
+//! session until it is ended or the ceiling is raised, because the engine has no operation
+//! that trims or spills the history of an open block (requested by WP M1-17).
 //!
 //! # Logging (spec §13)
 //!
@@ -131,9 +156,9 @@ pub use console_blocks::engine::VerificationLoss;
 pub use console_shell::{IntegrationLevel, ShellKind};
 
 pub use engine::EngineAccess;
-pub use handle::SessionHandle;
+pub use handle::{EngineReply, SessionHandle};
 pub use launch::LoginEnvSource;
-pub use pty::{NativePty, PtyControl, PtyHost, SpawnedPty, refused_by_os};
+pub use pty::{NativePty, PtyControl, PtyHost, SpawnedPty, is_access_denied};
 pub use runtime::{RuntimeOptions, RuntimeStats, SessionRuntime, spawn_session};
 pub use types::{
     ClientId, FailureReason, InputSeq, LaunchPath, PlainReason, SessionConfig, SessionCwd,
@@ -143,4 +168,4 @@ pub use verify::{
     IntegratedLaunch, SessionVerification, SessionVerifier, ShellAuth, ShellVerifier,
     VerifierFactory,
 };
-pub use worker::{EngineCall, READ_CHUNK};
+pub use worker::{EngineCall, READ_CHUNK, SINK_CALL_BUDGET};

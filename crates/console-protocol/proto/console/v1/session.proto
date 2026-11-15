@@ -81,6 +81,57 @@ message TerminalModes {
   bool alt_screen = 10;
 }
 
+// Where a session's verified channel stands (spec §5.4 rule 2, ADR-008 Amendment B). (C-1.5)
+enum SessionVerification {
+  SESSION_VERIFICATION_UNSPECIFIED = 0;
+  // Started without shell integration: nothing it reports can be verified.
+  SESSION_VERIFICATION_UNAVAILABLE = 1;
+  // Started with integration; the shell has not announced itself yet.
+  SESSION_VERIFICATION_PENDING = 2;
+  // The shell announced itself: its markers are verified.
+  SESSION_VERIFICATION_VERIFIED = 3;
+  // The verified shell has exited. Nothing was wrong: what it reported keeps its label.
+  SESSION_VERIFICATION_ENDED = 4;
+  // Verification was lost; `verification_lost_reason` says why. The session carries on.
+  SESSION_VERIFICATION_LOST = 5;
+}
+
+// Why a session runs without shell integration. (C-1.5)
+enum SessionPlainReason {
+  // It runs with integration, or has not been started.
+  SESSION_PLAIN_REASON_UNSPECIFIED = 0;
+  // There is no integration for this program or these arguments.
+  SESSION_PLAIN_REASON_NOT_AVAILABLE = 1;
+  // The integration could not be prepared (its files could not be written, or there was no
+  // random source for the session's secret).
+  SESSION_PLAIN_REASON_NOT_PREPARED = 2;
+  // The system refused the integrated launch with "access denied" (security software can
+  // cause this), and the program was started once more exactly as the launch spec says. A
+  // surface MUST say so (ADR-008 Amendment B).
+  SESSION_PLAIN_REASON_ACCESS_DENIED = 3;
+  // The request asked for no integration (`disable_shell_integration`).
+  SESSION_PLAIN_REASON_DISABLED = 4;
+}
+
+// Why a session is FAILED (spec §6.2). Never carries text from the launch spec. (C-1.5)
+enum SessionFailureReason {
+  SESSION_FAILURE_REASON_UNSPECIFIED = 0;
+  SESSION_FAILURE_REASON_UNSUPPORTED_ENVIRONMENT = 1;
+  SESSION_FAILURE_REASON_PROGRAM_NOT_ABSOLUTE = 2;
+  SESSION_FAILURE_REASON_PROGRAM_NOT_FOUND = 3;
+  SESSION_FAILURE_REASON_CWD_NOT_FOUND = 4;
+  SESSION_FAILURE_REASON_BATCH_SCRIPT = 5;
+  SESSION_FAILURE_REASON_INVALID_ARGUMENT = 6;
+  SESSION_FAILURE_REASON_INVALID_ENVIRONMENT = 7;
+  SESSION_FAILURE_REASON_PTY_UNAVAILABLE = 8;
+  // The system refused to start the program: access denied.
+  SESSION_FAILURE_REASON_ACCESS_DENIED = 9;
+  SESSION_FAILURE_REASON_SPAWN_FAILED = 10;
+  SESSION_FAILURE_REASON_ENGINE_UNAVAILABLE = 11;
+  // The daemon is at its session limit.
+  SESSION_FAILURE_REASON_LIMIT_REACHED = 12;
+}
+
 message SessionInfo {
   bytes session_id = 1;
   bytes surface_id = 2;
@@ -95,9 +146,25 @@ message SessionInfo {
   string title = 9;
   // Last reported working directory, in the session's own environment.
   EnvPath cwd = 10;
-  // True while verified shell integration is active (ADR-008).
+  // True exactly while `verification` is VERIFIED (ADR-008).
   bool integrated = 11;
   TerminalModes modes = 12;
+  // (C-1.5) A client that subscribes late or reconnects learns from these what the document
+  // stream told the others while it was away (ADR-021, amendment on losing verification).
+  SessionVerification verification = 13;
+  // Set while `verification` is LOST. REVOKED here means "the integration did not start".
+  VerificationLostReason verification_lost_reason = 14;
+  // Set when the session runs, or ran, without shell integration.
+  SessionPlainReason plain_reason = 15;
+  // Set while the state is FAILED.
+  SessionFailureReason failure_reason = 16;
+  // Some output was dropped or could not be parsed completely; the history has a gap.
+  bool output_incomplete = 17;
+  // The shell has exited, but a program it started still holds the terminal (state EXITED).
+  bool terminal_held = 18;
+  // The session is at its memory ceiling and is not reading its program's output until
+  // history is trimmed (spec §5.6).
+  bool memory_limited = 19;
 }
 
 message SessionCreateRequest {
@@ -213,6 +280,11 @@ message BlockInfo {
   // in this block's row space at the subscriber's width. A snapshot and every `block_changed`
   // carry it, so a client never has to keep a cursor across a state replacement. (C-1.2)
   Cursor cursor = 13;
+  // Plain text for a client that does not know `kind` or `schema_version` (spec §8.2): such a
+  // client renders an error block with this text and never fails. Absent for the kinds whose
+  // content is their rows. No control characters except newline and tab; at most 4,096 bytes,
+  // cut on a character boundary (the full text is a later, separate fetch). (C-1.5)
+  optional string fallback_text = 14;
 }
 
 // A cell colour. An absent Color means the theme default.
@@ -292,8 +364,9 @@ message DocumentSubscribeRequest {
 // has every page in order; a missing, repeated, or out-of-order page, or more blocks than
 // `total_blocks`, is a protocol error (resubscribe). Pages of any other request id are not
 // part of this response. The daemon may restart a snapshot under the same request id (page 0
-// again) when the document changed too much while paging; the client then discards the pages
-// it held. `cols` of 0 in a request is refused with INVALID_REQUEST; widths above 1,000 are
+// again) — when the document changed too much while paging, when the subscriber fell behind
+// the delta log before it had caught up, or when its width changed while paging; the client
+// then discards the pages it held. `cols` of 0 in a request is refused with INVALID_REQUEST; widths above 1,000 are
 // clamped to 1,000. (C-1.4)
 message DocumentSubscribeResponse {
   // True when the delta log no longer reaches back to `last_seq` (or the client asked for
@@ -321,6 +394,12 @@ message DocumentSetWindowRequest {
 // The values in effect after the daemon applied its limits: a window larger than the daemon
 // allows is clamped, and `cols` is clamped to the supported range (0 is refused with
 // INVALID_REQUEST; widths above 1,000 are clamped to 1,000). (C-1.4)
+//
+// An absent or empty `window` is a valid answer: the request named no block the daemon holds
+// (a reversed range, or blocks that are gone), and no block's rows are pushed until the next
+// request. `cols` is the width the daemon will lay closed blocks out for; it may take effect
+// a moment after this reply (the daemon debounces width changes), and row counts announced
+// before the daemon's re-announcement are for the previous width. (C-1.4, clarified 2026-11-15)
 message DocumentSetWindowResponse {
   ViewportWindow window = 1;
   uint32 cols = 2;
@@ -372,6 +451,16 @@ message RowsDelta {
   // The width in columns the rows are laid out for; 0 means the PTY width (the active block).
   // A client whose layout width for this block differs discards the rows and fetches at its
   // own width instead of storing them. (C-1.4)
+  //
+  // The width speaks for the whole block as the patch leaves it, not only for the rows
+  // listed: a patch on the revision the client holds (`base_revision` is that revision) says
+  // that the rows the client keeps below `first_row` are laid out for `cols` too. This is how
+  // a block that closes while the subscriber's width equals the PTY width keeps its rows: the
+  // delta that closes it carries `block_changed` and one such patch with the subscriber's
+  // width (often with no rows at all, `first_row == row_count`), and the rows the client held
+  // with width 0 are from then on rows at that width. When the widths differ, the closing
+  // delta carries a patch that stands alone at the subscriber's width instead. A block that
+  // closes with no `rows` op in the same delta keeps nothing. (C-1.4, clarified 2026-11-15)
   uint32 cols = 8;
 }
 
@@ -420,6 +509,10 @@ enum VerificationLostReason {
   VERIFICATION_LOST_REASON_CONFLICTING_HELLO = 1;
   // The announcement under the bootstrap token was malformed or from an outdated script.
   VERIFICATION_LOST_REASON_INVALID_HELLO = 2;
+  // The shell never announced itself, within the start-up deadline or before it exited.
+  // Nothing was ever verified, so no label changes: this value appears in `SessionInfo` only,
+  // never in a `verification_lost` op. (C-1.5)
+  VERIFICATION_LOST_REASON_REVOKED = 3;
 }
 
 message VerificationLost {

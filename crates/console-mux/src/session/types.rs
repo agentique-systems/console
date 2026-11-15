@@ -54,9 +54,11 @@ pub struct SessionLimits {
     pub min_size: (u16, u16),
     /// How long a graceful end may take before the forced one follows (spec §4.5: 5 s).
     pub terminate_grace: Duration,
-    /// How long the output of a session whose processes were ended by force may stay silent
-    /// without ending before the session is closed without it. Reachable only when a foreign
-    /// process still holds the terminal. Default 5 s.
+    /// How long the terminal of a session whose child has exited may stay silent without
+    /// closing before the session ends without the end of its output. Reached only when
+    /// something else still holds the terminal: after a forced end, a process outside the
+    /// session's containment; after the shell's own exit, what the shell started and left
+    /// behind ([`SessionInfo::terminal_held`]). Default 5 s.
     pub drain_grace: Duration,
     /// Most `with_engine` calls that may wait for the worker. Default 1024.
     pub max_engine_calls: usize,
@@ -75,6 +77,18 @@ pub struct SessionLimits {
     /// the time: the channel's secret never left the shell, and the start-up token was
     /// spent by the shell's hello. Default 250 ms.
     pub exit_settle: Duration,
+    /// The ceiling of what a session's document may hold in memory: its blocks' histories,
+    /// the document itself, and the engine's buffers (`EngineAccess::memory`). When it is
+    /// reached, the sink is asked to make room ([`SessionSink::on_memory_pressure`]); if
+    /// that does not bring the session below it, the session **stops parsing**, the reader
+    /// stops at its budget, and the program blocks on its next write (spec §6.4), until
+    /// room is made (an eviction through `with_engine`). [`SessionInfo::memory_limited`]
+    /// says so. Memory never grows past the ceiling by more than one check interval of
+    /// output (at most 1 MiB of input).
+    ///
+    /// This is the last line of defence, not the retention policy: the 32 MB of spec §5.6
+    /// is where a policy starts to move history to disk. Default 256 MiB.
+    pub memory_budget_bytes: usize,
 }
 
 impl Default for SessionLimits {
@@ -91,6 +105,7 @@ impl Default for SessionLimits {
             max_engine_calls: 1024,
             hello_timeout: Duration::from_secs(60),
             exit_settle: Duration::from_millis(250),
+            memory_budget_bytes: 256 * 1024 * 1024,
         }
     }
 }
@@ -167,11 +182,11 @@ pub enum FailureReason {
     /// The platform's pseudoterminal is not available (on Windows: the pinned ConPTY pair is
     /// not installed).
     PtyUnavailable,
-    /// The operating system refused to create the process ("access is denied"), which is how
-    /// security software refuses a launch (ADR-008 Amendment B). When the refused launch was
-    /// an integrated one, the single plain attempt was refused too; see
+    /// The operating system refused to start the program: access denied. The file's
+    /// permissions can be the cause, and so can security software. When the refused launch
+    /// was an integrated one, the single plain attempt was refused too; see
     /// [`SessionInfo::launch`].
-    RefusedBySecuritySoftware,
+    AccessDenied,
     /// Creating the pseudoterminal or the process failed in another way.
     SpawnFailed,
     /// The session's engine could not be created.
@@ -189,8 +204,9 @@ impl fmt::Display for FailureReason {
             FailureReason::InvalidArgument => "an argument cannot be passed to the program",
             FailureReason::InvalidEnvironment => "an environment override is invalid",
             FailureReason::PtyUnavailable => "no pseudoterminal is available",
-            FailureReason::RefusedBySecuritySoftware => {
-                "the operating system refused to start the program (access is denied)"
+            FailureReason::AccessDenied => {
+                "the system refused to start the program (access denied; security software can \
+                 cause this)"
             }
             FailureReason::SpawnFailed => "the program could not be started",
             FailureReason::EngineUnavailable => "the terminal engine could not be created",
@@ -215,10 +231,17 @@ pub enum PlainReason {
     /// The integration could not be prepared: no random source for the session's secret, or
     /// the integration files could not be written below the integration directory.
     NotPrepared,
-    /// The integrated launch was refused by the operating system ("access is denied"), and
-    /// the program was then started once more without integration (ADR-008 Amendment B). The
-    /// surface must say so.
-    RefusedBySecuritySoftware,
+    /// The integrated launch was refused with "access denied", and the program was then
+    /// started once more without integration (ADR-008 Amendment B). The surface must say so
+    /// ([`PlainReason::ACCESS_DENIED_NOTICE`]).
+    AccessDenied,
+}
+
+impl PlainReason {
+    /// What a surface shows for [`PlainReason::AccessDenied`].
+    pub const ACCESS_DENIED_NOTICE: &'static str = "The system refused to start the shell with \
+        Console's integration (access denied; security software can cause this). Started \
+        without integration.";
 }
 
 /// A working directory as a shell reported it, in that shell's own path syntax (`C:\src` for
@@ -273,9 +296,25 @@ pub struct SessionInfo {
     /// "verification lost" ([`SessionVerification::Lost`], with the reason; for the two
     /// hello reasons the label is withdrawn from the whole session).
     pub verification: SessionVerification,
-    /// The session ended without the end of its output: the pseudoterminal failed, or a
-    /// foreign process kept the terminal open after a forced end.
+    /// The session ended without the end of its output: the pseudoterminal failed, a foreign
+    /// process kept the terminal open after a forced end, or output was given up at a
+    /// shutdown or at the memory ceiling.
     pub output_incomplete: bool,
+    /// The shell has exited, and processes it started still hold the terminal. The session is
+    /// `Exited` with the shell's status; those processes are left alone, and what they write
+    /// now is read (so that they never block) and not shown.
+    pub terminal_held: bool,
+    /// How many processes the session's containment still held when the session gave up its
+    /// pseudoterminal, where the platform can count them (`console_pty::Pty::process_count`).
+    /// `Some(0)` after an end that took everything; `None` while the session runs, and where
+    /// nothing can be counted.
+    pub processes_at_end: Option<u32>,
+    /// The session's document is at its memory ceiling and nothing could be evicted: output
+    /// is held back ([`SessionLimits::memory_budget_bytes`]).
+    pub memory_limited: bool,
+    /// The session's sink panicked. The session runs on, and nobody is told what it does
+    /// until a new sink is attached ([`SessionHandle::attach_sink`](super::SessionHandle::attach_sink)).
+    pub sink_failed: bool,
 }
 
 impl fmt::Debug for SessionInfo {
@@ -294,6 +333,10 @@ impl fmt::Debug for SessionInfo {
             .field("modes", &self.modes)
             .field("verification", &self.verification)
             .field("output_incomplete", &self.output_incomplete)
+            .field("terminal_held", &self.terminal_held)
+            .field("processes_at_end", &self.processes_at_end)
+            .field("memory_limited", &self.memory_limited)
+            .field("sink_failed", &self.sink_failed)
             .finish()
     }
 }
@@ -333,6 +376,14 @@ pub struct SessionStats {
     pub reply_queued_bytes: usize,
     /// Reply bytes written to the PTY (answers to queries such as `CSI 6n`).
     pub reply_bytes_written: u64,
+    /// What the session's document held in memory when it was last measured
+    /// ([`SessionLimits::memory_budget_bytes`]).
+    pub memory_bytes: usize,
+    /// `with_engine` calls that panicked. The session carried on.
+    pub engine_call_panics: u64,
+    /// Sink calls that took longer than [`SINK_CALL_BUDGET`](super::SINK_CALL_BUDGET).
+    /// Counted in debug builds only: a sink must not block.
+    pub slow_sink_calls: u64,
     /// How often the worker thread came out of its wait.
     pub worker_wakeups: u64,
     /// How often a read from the PTY returned.
@@ -392,6 +443,13 @@ pub enum SessionError {
     /// The session was removed, or its runtime shut down.
     #[error("the session was removed")]
     Removed,
+    /// The closure of an engine call panicked on the session's worker thread. The session
+    /// carries on; the call has no result.
+    #[error("the engine call panicked")]
+    EngineCallPanicked,
+    /// The engine call has not run within the time the caller waited for it.
+    #[error("the engine call has not finished yet")]
+    Timeout,
 }
 
 /// Everything a session tells the outside, in order, from its worker thread.
@@ -417,5 +475,24 @@ pub trait SessionSink: Send + 'static {
     /// The time [`next_deadline`](Self::next_deadline) named has come.
     fn on_deadline(&mut self, engine: &mut dyn EngineAccess, now: Timestamp) {
         let _ = (engine, now);
+    }
+
+    /// This sink has just been attached to a session that is already running
+    /// ([`SessionHandle::attach_sink`](super::SessionHandle::attach_sink)): the full
+    /// resynchronisation. Nothing that happened before reaches it as events, so whatever it
+    /// keeps (a publisher's view of the document) is rebuilt here, from `engine` and `info`.
+    /// The default reports the state.
+    fn on_attach(&mut self, engine: &mut dyn EngineAccess, info: &SessionInfo, now: Timestamp) {
+        let _ = (engine, now);
+        self.on_state(info);
+    }
+
+    /// The session's document holds `used` bytes, more than its ceiling of `budget`
+    /// ([`SessionLimits::memory_budget_bytes`]). This is the retention policy's turn: evict
+    /// closed blocks through `engine` (and tell whoever must know). If the session is still
+    /// over the ceiling afterwards, it stops parsing until room is made. The default evicts
+    /// nothing.
+    fn on_memory_pressure(&mut self, engine: &mut dyn EngineAccess, used: usize, budget: usize) {
+        let _ = (engine, used, budget);
     }
 }

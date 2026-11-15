@@ -39,9 +39,24 @@
 //! of that plan (spec §5.6, §14.3 Spike B). Row snapshots are kept per block revision and
 //! row range. Header content is kept for closed blocks while **everything it was derived
 //! from** is equal: trust, lifecycle, command metadata, the execution environment; not the
-//! revision, because a block's trust changes without it (contract C-1.3). A running block's
-//! content is derived on every frame (its running time is content). The caches hold the
-//! blocks of the last plan and nothing else. [`SessionViewStats`] has the counters.
+//! revision, because a block's trust changes without it (contract C-1.3). The label itself
+//! is compared on every frame, block by block, which is the stricter of the two ways
+//! `DocumentView::trust_epoch` allows: the epoch is not part of the key, and nothing else
+//! the view keeps is derived from a label. A running block's content is derived on every
+//! frame (its running time is content). The caches hold the blocks of the last plan and
+//! nothing else. [`SessionViewStats`] has the counters.
+//!
+//! # Trust (spec §5.2, §13.1; contract C-1.3)
+//!
+//! Every command header shows the label the model holds for its block at that frame. When
+//! the daemon reports that the session lost its verified channel, the model withdraws every
+//! "verified" in place; the next frame shows the badge on every header on screen, and a
+//! status line says what happened and why ([`verification_lost_text`]) for as long as the
+//! model says so (`DocumentView::verification_lost`). That is what this view's conversation
+//! with the daemon was told: after a reconnect that is answered with a snapshot the labels
+//! arrive already withdrawn and the model no longer has the reason. The lasting fact and
+//! its reason are part of the session's info, which the owner of the view has; showing it
+//! then is the owner's.
 //!
 //! # What a header offers (spec §4.6)
 //!
@@ -69,14 +84,24 @@
 //! While the alt screen is shown (spec §5.7) the list is not drawn and does not scroll; it
 //! comes back at the position it had.
 //!
-//! Input returns to the newest output: bytes sent to the session while the pane is scrolled
-//! up (a key, a paste) jump to the bottom and follow again.
+//! The user's input returns to the newest output: what the user typed or pasted while the
+//! pane is scrolled up (a key that produced bytes, committed text, a paste) jumps to the
+//! bottom and follows again. What the terminal sends by itself does not: a focus report
+//! (DECSET 1004) when the focus moves to a block header or the window loses the keyboard,
+//! and mouse reports, leave the pane where the user is reading.
 //!
 //! # Keyboard and mouse (spec §7.4, §5.7)
 //!
-//! [`default_key_bindings`] has the key contract. A key that types while a block header, an
-//! action or a control has the focus goes to the terminal, focus and key; Enter and Space
-//! activate the focused control instead.
+//! [`default_key_bindings`] has the key contract. While a block header, an action or a
+//! control has the focus:
+//!
+//! * **a key that types text** (a printable key, alone or with Shift) and **a paste** move
+//!   the focus to the terminal and are delivered there;
+//! * **Enter and Space** activate the focused control;
+//! * **every other key does nothing**, unless it is bound: a chord with Control, Alt or the
+//!   platform key, a modified Enter, Backspace, Delete, the arrows, the function keys. In
+//!   particular Control+C on a focused header does not interrupt the shell. (Text typed
+//!   with AltGr or Option counts as a chord there; in the terminal it types.)
 //!
 //! **Mouse modes apply on the alt screen only.** The input element reports cells relative to
 //! the pane, which is the program's screen there. In the block list the screen starts under
@@ -132,7 +157,7 @@ pub use cache::{rows_id, tail_rows_id};
 pub use chrome::{
     ALT_SCREEN_LABEL, JUMP_LABEL, LIST_LABEL, ROWS_LABEL, TERMINAL_LABEL, alt_screen_id,
     block_notes, chrome_id, jump_id, notes_id, preedit_id, root_id, status_id, sync_text,
-    terminal_id,
+    terminal_id, trust_status_id, verification_lost_text,
 };
 pub use convert::PLACEHOLDER_MARK;
 pub use frame::{FrameBlock, FrameRecord, FrameRows};

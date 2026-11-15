@@ -22,16 +22,33 @@ console-platform.workspace = true
 console-pty.workspace = true
 console-shell.workspace = true
 
+# Test fixture of the session tests (WP M1-17): a program that puts off the graceful end for a
+# fixed, short time and then ends by itself. It is never shipped; packaging copies binaries by
+# name.
+[[bin]]
+name = "mux-session-fixture"
+path = "src/session/fixture.rs"
+test = false
+doc = false
+
+# --- WP M1-17 dev-dependencies: begin (every entry is a workspace dependency) -----------------
 [dev-dependencies]
 # Test payloads of the verified channel carry base64url text.
 base64.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
-# Process CPU time for the idle test (spec M-07): std has no portable clock for it, and this
-# crate may not contain OS-specific code. Test-only; contract change request in the report.
-cpu-time = "1.0"
+# --- WP M1-17 dev-dependencies: end (entries placed below stay in the same table) -------------
 
 # --- WP M1-18 (document publisher) appends below this line ------------------------------------
+# Full table headers, so that these entries mean the same wherever the lines above end.
+
+# Encoded sizes of the wire messages, for byte budgets and backlog accounting.
+[dependencies.prost]
+workspace = true
+
+# The client-side document model is the oracle of the publisher's tests.
+[dev-dependencies.console-render]
+workspace = true
 
 [lints]
 workspace = true

@@ -32,6 +32,14 @@ use rustix::process::{
 
 use super::{EXIT_CODE_UNKNOWN, Identity, StartTime, identify};
 
+/// See [`super::cpu_time`].
+pub(super) fn cpu_time() -> io::Result<Duration> {
+    let time = rustix::time::clock_gettime(rustix::time::ClockId::ProcessCPUTime);
+    let seconds = u64::try_from(time.tv_sec).unwrap_or(0);
+    let nanos = u32::try_from(time.tv_nsec).unwrap_or(0);
+    Ok(Duration::new(seconds, nanos))
+}
+
 /// How often a process without a `pidfd` is looked at while waiting for it.
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 

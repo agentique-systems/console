@@ -13,8 +13,10 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::System::Console::{COORD, HPCON, SetConsoleCtrlHandler};
 use windows::Win32::System::JobObjects::{
-    CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
+    CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
+    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+    TerminateJobObject,
 };
 use windows::Win32::System::Pipes::{CreatePipe, PeekNamedPipe};
 use windows::Win32::System::Threading::{
@@ -458,6 +460,26 @@ impl ConptySession {
             .map_err(ConptyError::os("TerminateJobObject"))
     }
 
+    /// Number of processes that are running in the session's Job Object right now: the
+    /// child and everything it started that has not left the job (spec §6.6 "Containment").
+    /// Zero once all of them have ended. The console host is not in the job.
+    pub fn active_processes(&self) -> Result<u32, ConptyError> {
+        let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        // SAFETY: the job handle is owned by `self` and open; the pointer and the length
+        // describe `accounting`, which is the structure this information class fills.
+        unsafe {
+            QueryInformationJobObject(
+                Some(HANDLE(self.job.as_raw_handle())),
+                JobObjectBasicAccountingInformation,
+                (&raw mut accounting).cast::<c_void>(),
+                size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                None,
+            )
+        }
+        .map_err(ConptyError::os("QueryInformationJobObject"))?;
+        Ok(accounting.ActiveProcesses)
+    }
+
     /// Returns the child's exit code if it has exited, without blocking.
     pub fn try_wait(&self) -> Result<Option<u32>, ConptyError> {
         self.wait_millis(0)
@@ -781,8 +803,6 @@ fn start_child(
 
 #[cfg(test)]
 mod tests {
-    use windows::Win32::System::JobObjects::QueryInformationJobObject;
-
     use super::*;
 
     /// Spec §6.6: the per-session job must end everything in it when its last handle closes,

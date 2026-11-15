@@ -40,7 +40,7 @@ windows = { workspace = true, features = [
 ] }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["fs", "net", "process"] }
+rustix = { workspace = true, features = ["fs", "net", "process", "time"] }
 
 [dev-dependencies]
 tempfile.workspace = true

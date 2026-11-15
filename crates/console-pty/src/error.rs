@@ -26,6 +26,14 @@ pub enum PtyError {
     #[error("working directory not found: {0}")]
     CwdNotFound(PathBuf),
 
+    /// The operating system refused to start the program: "access is denied"
+    /// (`ERROR_ACCESS_DENIED` from `CreateProcessW` on Windows; `EACCES` or `EPERM` from
+    /// `exec` elsewhere). The file's permissions can be the cause (it is not executable, or a
+    /// directory on its path cannot be searched), and so can security software that refuses
+    /// the launch; the error cannot tell them apart. Nothing was started.
+    #[error("access denied when starting {0}")]
+    AccessDenied(PathBuf),
+
     /// The program is a batch script (`.bat`, `.cmd`). Windows runs those through `cmd.exe`,
     /// whose command-line rules make the standard argument quoting unsafe. Start `cmd.exe`
     /// with the arguments `/d /c <script> <arguments…>` instead: for `cmd.exe` the adapter

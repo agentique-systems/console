@@ -178,7 +178,11 @@ pub(super) fn lost_reason(reason: i32) -> VerificationLostReason {
             VerificationLostReason::ConflictingHello
         }
         Ok(pb::VerificationLostReason::InvalidHello) => VerificationLostReason::InvalidHello,
-        Ok(pb::VerificationLostReason::Unspecified) | Err(_) => VerificationLostReason::Unspecified,
+        // `Revoked` is never sent in a `verification_lost` op (contract C-1.5: nothing was
+        // ever verified, so there is nothing to withdraw). A daemon that sends it anyway is
+        // treated like one that gives no reason: the labels are withdrawn all the same.
+        Ok(pb::VerificationLostReason::Unspecified | pb::VerificationLostReason::Revoked)
+        | Err(_) => VerificationLostReason::Unspecified,
     }
 }
 

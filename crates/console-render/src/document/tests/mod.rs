@@ -93,6 +93,7 @@ pub(super) fn info(n: u64, rows: u64) -> pb::BlockInfo {
         row_count: rows,
         command: None,
         cursor: None,
+        fallback_text: None,
     }
 }
 

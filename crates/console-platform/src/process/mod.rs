@@ -134,6 +134,19 @@ pub fn is_alive(pid: u32) -> bool {
     validate(pid).is_ok_and(imp::is_alive)
 }
 
+/// The processor time the calling process has used since it started, on all its threads
+/// together, in user and kernel mode (spec §2.4 M-07: an idle session costs nothing, which
+/// a test can only show by measuring).
+///
+/// * **Windows:** `GetProcessTimes`, kernel plus user time. The system accounts in clock
+///   ticks (15.6 ms by default), so short bursts can read as zero.
+/// * **Linux, macOS:** `clock_gettime(CLOCK_PROCESS_CPUTIME_ID)`.
+///
+/// The value never decreases. Take two readings and subtract.
+pub fn cpu_time() -> io::Result<Duration> {
+    imp::cpu_time()
+}
+
 /// One pinned process (spec §6.7): the answers keep referring to the process that had the ID
 /// when the handle was opened, even after that process has exited and its ID has been given
 /// to another one. See the [module documentation](self) for how each platform pins.
@@ -305,6 +318,30 @@ mod tests {
                 assert_eq!(identify(handle, look) == Identity::Same, proven, "{handle:?} {look:?}");
             }
         }
+    }
+
+    /// Processor time grows when the process computes and stands still while it sleeps.
+    #[test]
+    fn cpu_time_counts_work_and_not_waiting() {
+        let start = cpu_time().expect("readable");
+        // Bounded work: a fixed number of steps, far more than one clock tick's worth.
+        let mut sum = 0u64;
+        let mut steps = 0u64;
+        while cpu_time().expect("readable") - start < Duration::from_millis(50) {
+            for value in 0..200_000u64 {
+                sum = sum.wrapping_mul(31).wrapping_add(std::hint::black_box(value));
+            }
+            steps += 1;
+            assert!(steps < 20_000, "the clock does not advance");
+        }
+        std::hint::black_box(sum);
+        let worked = cpu_time().expect("readable");
+        assert!(worked - start >= Duration::from_millis(50));
+        assert!(worked >= start, "monotonic");
+        // The whole process is measured, and other tests of this binary may run on other
+        // threads; so only the reading itself is checked here, not that sleeping is free.
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(cpu_time().expect("readable") >= worked);
     }
 
     #[test]

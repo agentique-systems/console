@@ -34,6 +34,9 @@ pub enum HandshakeError {
     /// The acknowledgement carried no negotiated version.
     #[error("daemon acknowledgement is missing the negotiated version")]
     MissingVersion,
+    /// The acknowledgement's daemon instance id is neither absent nor 16 bytes long.
+    #[error("daemon acknowledgement carries an instance id of {0} bytes")]
+    BadInstanceId(usize),
 }
 
 impl From<HandshakeError> for RemoteError {
@@ -45,6 +48,26 @@ impl From<HandshakeError> for RemoteError {
         RemoteError::new(code, e.to_string())
     }
 }
+
+/// Daemon side: the error a refused `Hello` is answered with. When the two sides have no
+/// protocol major in common it carries what the daemon speaks (contract C-1.5), so that the
+/// client can say which side is older.
+#[must_use]
+pub fn refusal(
+    error: &HandshakeError,
+    daemon_supported: &[ProtocolVersion],
+    daemon_version: &str,
+) -> RemoteError {
+    match error {
+        HandshakeError::Incompatible(_) => {
+            RemoteError::incompatible_version(error.to_string(), daemon_supported, daemon_version)
+        }
+        _ => RemoteError::invalid_request(error.to_string()),
+    }
+}
+
+/// The length of [`pb::HelloAck::daemon_instance_id`] (contract C-1.5).
+pub const DAEMON_INSTANCE_ID_LEN: usize = 16;
 
 /// A `Hello` the daemon has validated.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,6 +135,9 @@ pub fn accept_hello(
 }
 
 /// Builds the daemon's acknowledgement for an accepted `Hello`.
+///
+/// `daemon_instance_id` is left empty here: the daemon sets it to the 16 random bytes it chose
+/// when its process started (contract C-1.5). An empty id means "a daemon that does not say".
 #[must_use]
 pub fn hello_ack(
     accepted: &AcceptedHello,
@@ -126,6 +152,7 @@ pub fn hello_ack(
         capabilities: capabilities.iter().map(|c| (*c).to_owned()).collect(),
         channel: channel.as_str().to_owned(),
         daemon_pid,
+        daemon_instance_id: Vec::new(),
     }
 }
 
@@ -138,6 +165,10 @@ pub fn check_ack(
     check_strings("capabilities", &ack.capabilities)?;
     if ack.daemon_version.len() > MAX_HANDSHAKE_STRING_LEN {
         return Err(HandshakeError::FieldTooLarge("daemon_version"));
+    }
+    let id_len = ack.daemon_instance_id.len();
+    if id_len != 0 && id_len != DAEMON_INSTANCE_ID_LEN {
+        return Err(HandshakeError::BadInstanceId(id_len));
     }
     let acknowledged: ProtocolVersion =
         ack.negotiated.map(Into::into).ok_or(HandshakeError::MissingVersion)?;
@@ -257,5 +288,43 @@ mod tests {
     fn client_rejects_an_ack_without_a_version() {
         let ack = pb::HelloAck::default();
         assert_eq!(check_ack(&ack, CLIENT_SUPPORTED), Err(HandshakeError::MissingVersion));
+    }
+
+    fn current_ack() -> pb::HelloAck {
+        let hello = hello(pb::ClientKind::Gui, "0.1.0", CLIENT_SUPPORTED, &[]);
+        let accepted = accept_hello(&hello, DAEMON_SUPPORTED).unwrap();
+        hello_ack(&accepted, "0.1.0", &[], &Channel::dev(), 1)
+    }
+
+    #[test]
+    fn an_instance_id_is_absent_or_sixteen_bytes() {
+        // Contract C-1.5. A daemon that does not say (an older one) is accepted.
+        let mut ack = current_ack();
+        assert!(ack.daemon_instance_id.is_empty());
+        assert_eq!(check_ack(&ack, CLIENT_SUPPORTED), Ok(CURRENT));
+
+        ack.daemon_instance_id = vec![7; DAEMON_INSTANCE_ID_LEN];
+        assert_eq!(check_ack(&ack, CLIENT_SUPPORTED), Ok(CURRENT));
+
+        for len in [1, 15, 17, 4096] {
+            ack.daemon_instance_id = vec![7; len];
+            assert_eq!(check_ack(&ack, CLIENT_SUPPORTED), Err(HandshakeError::BadInstanceId(len)));
+        }
+    }
+
+    #[test]
+    fn a_refusal_for_incompatible_majors_says_what_the_daemon_speaks() {
+        let hello = hello(pb::ClientKind::Gui, "9.0.0", &[v(9, 0)], &[]);
+        let error = accept_hello(&hello, DAEMON_SUPPORTED).unwrap_err();
+        let refused = refusal(&error, DAEMON_SUPPORTED, "0.1.0");
+        assert_eq!(refused.code, pb::ErrorCode::IncompatibleVersion);
+        let daemon = refused.daemon.expect("the daemon's versions");
+        assert_eq!(daemon.supported, DAEMON_SUPPORTED);
+        assert_eq!(daemon.version, "0.1.0");
+
+        // Any other refusal says nothing about versions.
+        let other = refusal(&HandshakeError::UnknownClientKind(0), DAEMON_SUPPORTED, "0.1.0");
+        assert_eq!(other.code, pb::ErrorCode::InvalidRequest);
+        assert_eq!(other.daemon, None);
     }
 }

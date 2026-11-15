@@ -58,9 +58,65 @@ pub fn detect_shell(program: &str) -> ShellKind {
     }
 }
 
+/// Whether the process that is started for `program` is the shell that runs the injected
+/// script **and** states that same process id in its hello: the cases in which the session
+/// host may call [`SessionAuth::expect_pid`](crate::SessionAuth::expect_pid) with the id of
+/// the process it started (ADR-008 Amendment B).
+///
+/// Like [`detect_shell`], this looks only at the text. The path's own syntax says what kind
+/// of host starts it, so no knowledge of the running operating system is needed:
+///
+/// * Windows PowerShell (`powershell.exe`) is the process that is started: `true`.
+/// * bash, zsh, and fish are bound when `program` is a POSIX absolute path (it starts with
+///   `/`): the shell is then started directly on a POSIX pseudoterminal (Linux, macOS, and
+///   inside WSL2 by the session host). With a Windows path the program is Git for Windows'
+///   or MSYS2's, which is a launcher or reports an MSYS2 process id: `false`.
+/// * `pwsh` may be a launcher (installed as a .NET tool) on every host: `false`. `cmd.exe`
+///   and unknown programs say no hello at all: `false`.
+///
+/// `false` is always safe: the hello is then accepted on the token alone.
+pub fn hello_pid_is_started_process(shell: ShellKind, program: &str) -> bool {
+    match shell {
+        ShellKind::WindowsPowerShell => true,
+        ShellKind::Bash | ShellKind::Zsh | ShellKind::Fish => program.starts_with('/'),
+        ShellKind::Pwsh | ShellKind::Cmd | ShellKind::Unknown => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_hello_is_bound_only_where_the_started_process_is_the_shell() {
+        let bound = |program: &str| hello_pid_is_started_process(detect_shell(program), program);
+        for program in [
+            r"C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe",
+            "/bin/bash",
+            "/usr/bin/zsh",
+            "/opt/homebrew/bin/fish",
+        ] {
+            assert!(bound(program), "{program}");
+        }
+        for program in [
+            // A launcher, and the shell behind it states an MSYS2 process id.
+            r"C:\Program Files\Git\bin\bash.exe",
+            "C:/Program Files/Git/usr/bin/bash.exe",
+            r"C:\msys64\usr\bin\zsh.exe",
+            r"C:\msys64\usr\bin\fish.exe",
+            // May be a launcher on every host.
+            r"C:\Program Files\PowerShell\7\pwsh.exe",
+            "/usr/bin/pwsh",
+            // No hello at all.
+            r"C:\Windows\System32\cmd.exe",
+            "/bin/sh",
+            r"C:\Windows\System32\bash.exe",
+            // Not a path the shell could be started by directly.
+            "bash",
+        ] {
+            assert!(!bound(program), "{program}");
+        }
+    }
 
     #[test]
     fn windows_paths_with_and_without_exe() {
