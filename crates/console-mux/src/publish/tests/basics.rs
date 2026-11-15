@@ -833,3 +833,100 @@ fn the_window_response_says_what_is_in_effect_after_clamping() {
     let wire = super::super::PublishError::InvalidCols.to_remote();
     assert_eq!(wire.code, pb::ErrorCode::InvalidRequest);
 }
+
+#[test]
+fn the_cursor_is_taken_from_one_block_before_it_is_given_to_another_delta_by_delta() {
+    // One op per delta: the changes of one engine call are split over several sequence
+    // numbers. After each of them at most one block has been told it holds the cursor.
+    let limits = PublisherLimits { max_ops_per_delta: 1, ..PublisherLimits::default() };
+    let mut stage = Stage::new(40, 8, limits);
+    let id = super::SubscriberId(1);
+    let first = stage.source.open(BlockKind::GenericOutput, None);
+    stage.source.print(first, &["one"]);
+    stage.source.cursor_at(first, 0, 3);
+    stage.publish();
+    let request = stage.subscribe_request(0, 40, 8);
+    stage
+        .publisher
+        .subscribe(&mut stage.source, id, 1, &request, stage.now, &mut stage.out)
+        .unwrap();
+    stage.out.clear();
+
+    // In one call: two new blocks get output, the cursor goes to the second of them, and
+    // the block that had it is named last.
+    let second = stage.source.open(BlockKind::GenericOutput, None);
+    let third = stage.source.open(BlockKind::GenericOutput, None);
+    stage.source.print(second, &["two"]);
+    stage.source.print(third, &["three"]);
+    stage.source.print(first, &["one more"]);
+    stage.source.cursor_at(third, 0, 5);
+    stage.publish();
+    let sent = deltas_for(&stage.out, id);
+    assert!(sent.len() >= 3, "{} deltas", sent.len());
+    // What the subscriber has been told so far: the snapshot gave the cursor to the first.
+    let mut holders: Vec<Vec<u8>> = vec![first.to_bytes().to_vec()];
+    for delta in sent {
+        for op in ops(delta) {
+            let (block, holds) = match op {
+                Op::BlockOpened(opened) => {
+                    let info = opened.block.as_ref().expect("the block");
+                    (info.block_id.clone(), info.cursor.is_some())
+                }
+                Op::BlockChanged(info) => (info.block_id.clone(), info.cursor.is_some()),
+                Op::Rows(rows) => (rows.block_id.clone(), rows.cursor.is_some()),
+                _ => continue,
+            };
+            holders.retain(|holder| *holder != block);
+            if holds {
+                holders.push(block);
+            }
+        }
+        assert!(holders.len() <= 1, "two blocks hold the cursor after delta {}", delta.seq);
+        if delta.seq == stage.publisher.seq() {
+            assert_eq!(holders, [third.to_bytes().to_vec()]);
+        }
+    }
+    // The first op of the call is the one that takes the cursor from the first block.
+    let Op::Rows(rows) = ops(deltas_for(&stage.out, id)[0])[0] else { panic!("rows first") };
+    assert_eq!((rows.block_id.as_slice(), rows.cursor.is_some()), (&first.to_bytes()[..], false));
+}
+
+#[test]
+fn a_closed_block_is_never_published_with_the_cursor() {
+    // A synchronized update is open, so the announced cursor stands; the block that holds
+    // it closes. Its own ops say that it lost the cursor, and nothing sent later (the
+    // result of a re-layout that was waiting) claims it again.
+    let limits = PublisherLimits {
+        width_change_debounce: std::time::Duration::ZERO,
+        ..PublisherLimits::default()
+    };
+    let mut stage = Stage::new(40, 8, limits);
+    let mut client = Client::new(1, stage.document(), 20);
+    let block = stage.source.open(BlockKind::GenericOutput, None);
+    stage.source.print(block, &[&"0123456789".repeat(6)]);
+    stage.source.cursor_at(block, 1, 20);
+    stage.run(&mut [&mut client]);
+    assert_eq!(client.view.cursor_block(), Some(block));
+
+    stage.source.sync = true;
+    stage.source.close(block);
+    // The fake drops its cursor when the block closes; the engine's can stay where it was
+    // until the update ends. Either way the publisher does not read it now.
+    stage.source.cursor_at(block, 1, 20);
+    client.set_cols(31);
+    client.frame(&mut stage.publisher, &mut stage.source, stage.now, &mut stage.out);
+    stage.publish();
+    stage.publisher.tick(&mut stage.source, stage.now, &mut stage.out);
+    for delta in deltas_for(&stage.out, client.id) {
+        for op in ops(delta) {
+            if let Op::BlockChanged(info) = op {
+                assert!(info.cursor.is_none(), "a closed block with the cursor: {info:?}");
+            }
+        }
+    }
+    stage.source.sync = false;
+    stage.source.cursor = None;
+    stage.run(&mut [&mut client]);
+    stage.assert_converged(&mut client);
+    assert_eq!(client.view.cursor_block(), None);
+}

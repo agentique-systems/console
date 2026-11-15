@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 36ceca4f7b72036890ff9ef740ab4e3a22cde8c1c83b7ce43622d9072e226eae # shrinks to limits = PublisherLimits { delta_log_len: 1, delta_log_bytes: 1048576, max_subscribers: 64, max_window_blocks: 1, max_rows_per_delta: 1, max_delta_bytes: 200, max_ops_per_delta: 1, max_fetch_rows: 1, max_fetch_bytes: 200, max_pending_bytes_per_subscriber: 600, max_deferred_fetches: 16, snapshot_page_blocks: 2, snapshot_page_bytes: 200, width_change_debounce: 0ns, private_work_interval: 20ms }, steps = [Feed(b"a"), Feed(b"a"), Feed(b"\x1b]133;A\x07$ \x1b]133;B\x07make\r\n\x1b]133;C\x07"), Check, Feed(b"wrap-wrap-wrap-wrap-wrap-wrap-wrap-wrap-wrap-"), Feed(b"\x1b[?2026h"), SetCols(0, 31), Frame(0), Feed(b"\x1b]7711;5ec2e7;!\x1b\\"), Tick(0)], skip_empty = false, through_access = false

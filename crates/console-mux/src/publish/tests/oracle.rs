@@ -113,37 +113,59 @@ fn step() -> impl Strategy<Value = Step> {
     ]
 }
 
-/// Limits that put the edges within reach of a short session, or the defaults.
-fn limits() -> impl Strategy<Value = PublisherLimits> {
-    prop_oneof![
-        Just(PublisherLimits::default()),
-        (
-            (1usize..12, 1u32..6, 1u32..9, 1usize..5),
-            (1u32..12, 1u32..4, prop_oneof![Just(600usize), Just(4_000), Just(1 << 20)]),
-            (prop_oneof![Just(200usize), Just(4_096), Just(65_536)], 0u64..150),
-        )
-            .prop_map(
-                |((log, window, rows, ops), (fetch, page, pending), (bytes, debounce))| {
-                    PublisherLimits {
-                        delta_log_len: log,
-                        max_window_blocks: window,
-                        max_rows_per_delta: rows,
-                        max_ops_per_delta: ops,
-                        max_fetch_rows: fetch,
-                        snapshot_page_blocks: page,
-                        max_pending_bytes_per_subscriber: pending,
-                        max_delta_bytes: bytes,
-                        max_fetch_bytes: bytes,
-                        snapshot_page_bytes: bytes,
-                        width_change_debounce: Duration::from_millis(debounce),
-                        ..PublisherLimits::default()
-                    }
-                }
-            ),
-    ]
+/// One limit: its smallest value, a small one, or the default. The extremes carry weight: a
+/// fault that needs two or three limits at their smallest at once (a window of one block,
+/// one op per delta, no debounce) must be within reach of a few hundred cases.
+fn limit<T: Clone + std::fmt::Debug + 'static>(
+    smallest: T,
+    small: impl Strategy<Value = T> + 'static,
+    default: T,
+) -> BoxedStrategy<T> {
+    prop_oneof![3 => Just(smallest), 2 => small, 2 => Just(default)].boxed()
 }
 
-/// How the worker of a session drives the publisher.
+/// Limits that put the edges within reach of a short session: every limit at its smallest
+/// (as a failing case once shrank to), the defaults, or each limit drawn by itself.
+fn limits() -> impl Strategy<Value = PublisherLimits> {
+    let default = PublisherLimits::default();
+    let drawn = (
+        (
+            limit(1usize, 2usize..12, default.delta_log_len),
+            limit(1u32, 2u32..6, default.max_window_blocks),
+            limit(1u32, 2u32..9, default.max_rows_per_delta),
+            limit(1usize, 2usize..5, default.max_ops_per_delta),
+        ),
+        (
+            limit(1u32, 2u32..12, default.max_fetch_rows),
+            limit(1u32, 2u32..4, default.snapshot_page_blocks),
+            limit(600usize, Just(4_000usize), default.max_pending_bytes_per_subscriber),
+            limit(200usize, Just(4_096usize), default.max_delta_bytes),
+        ),
+        (limit(0u64, 1u64..150, 100), limit(0u64, 1u64..40, 20)),
+    )
+        .prop_map(
+            move |((log, window, rows, ops), (fetch, page, pending, bytes), (debounce, pace))| {
+                PublisherLimits {
+                    delta_log_len: log,
+                    max_window_blocks: window,
+                    max_rows_per_delta: rows,
+                    max_ops_per_delta: ops,
+                    max_fetch_rows: fetch,
+                    snapshot_page_blocks: page,
+                    max_pending_bytes_per_subscriber: pending,
+                    max_delta_bytes: bytes,
+                    max_fetch_bytes: bytes,
+                    snapshot_page_bytes: bytes,
+                    width_change_debounce: Duration::from_millis(debounce),
+                    private_work_interval: Duration::from_millis(pace),
+                    ..default
+                }
+            },
+        );
+    prop_oneof![2 => Just(default), 2 => Just(smallest_limits()), 6 => drawn]
+}
+
+// How the worker of a session drives the publisher.
 #[derive(Debug, Clone, Copy, Default)]
 struct Driver {
     /// As the session runtime does: no call to the publisher after an engine call that
@@ -378,4 +400,51 @@ fn a_scripted_session_with_every_kind_of_event_converges() {
         Step::Check,
     ];
     run(PublisherLimits::default(), steps, Driver { skip_empty: true, through_access: true });
+}
+
+/// The limits a failing case of the property shrank to: one record in the log, a window of
+/// one block, one row and one op per delta, pages of two blocks, no debounce.
+fn smallest_limits() -> PublisherLimits {
+    PublisherLimits {
+        delta_log_len: 1,
+        max_window_blocks: 1,
+        max_rows_per_delta: 1,
+        max_delta_bytes: 200,
+        max_ops_per_delta: 1,
+        max_fetch_rows: 1,
+        max_fetch_bytes: 200,
+        max_pending_bytes_per_subscriber: 600,
+        snapshot_page_blocks: 2,
+        snapshot_page_bytes: 200,
+        width_change_debounce: Duration::ZERO,
+        ..PublisherLimits::default()
+    }
+}
+
+#[test]
+fn a_block_that_closes_during_a_synchronized_update_does_not_keep_the_cursor() {
+    // Found by the property on `main`. A command runs; a synchronized update starts; the
+    // verifier gives up, which ends the command and closes its blocks while the update is
+    // still open. The block that held the cursor is closed now, and no block holds it.
+    let feed = |text: String| Step::Feed(Bytes(text.into_bytes()));
+    let steps = vec![
+        feed("a".into()),
+        feed("a".into()),
+        feed([o("A"), "$ ".into(), o("B"), "make\r\n".into(), o("C")].concat()),
+        Step::Check,
+        feed("wrap-".repeat(9)),
+        feed("\x1b[?2026h".into()),
+        Step::SetCols(0, 31),
+        Step::Frame(0),
+        feed(v("!")),
+        Step::Tick(0),
+    ];
+    for driver in [
+        Driver::default(),
+        Driver { skip_empty: true, through_access: false },
+        Driver { skip_empty: true, through_access: true },
+    ] {
+        run(smallest_limits(), steps.clone(), driver);
+        run(PublisherLimits::default(), steps.clone(), driver);
+    }
 }

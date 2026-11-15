@@ -409,8 +409,11 @@ impl Publisher {
         cols: u16,
         id: BlockId,
     ) -> Option<pb::BlockInfo> {
-        let (_, row_count, revision, _) = self.space(source, cols, id)?;
-        let cursor = self.cursor.as_ref().filter(|(holder, _)| *holder == id).map(|(_, c)| *c);
+        let (_, row_count, revision, open) = self.space(source, cols, id)?;
+        // Only an open block holds the cursor. Metadata of closed blocks can wait to be sent
+        // (the results of a re-layout do): it must never claim the cursor.
+        let holder = self.cursor.as_ref().filter(|(holder, _)| open && *holder == id);
+        let cursor = holder.map(|(_, cursor)| *cursor);
         let facts = self.scratch.facts.get(&id)?.as_ref()?;
         let mut info = wire::block_info(facts, revision, row_count, cursor);
         if self.lost.is_some() {
@@ -757,6 +760,18 @@ impl Publisher {
                         batch.change(block);
                     }
                 }
+                // And it gets it first: when the changes of this call are split over several
+                // deltas, no delta leaves two blocks with the cursor. The block was there
+                // before the call, so its op depends on no other op of the call.
+                if let Some(at) = old.and_then(|old| batch.index.get(&old)).copied()
+                    && let Some(slot) = batch
+                        .slots
+                        .iter()
+                        .position(|slot| matches!(slot, Slot::Block(b) if *b == at))
+                {
+                    let slot = batch.slots.remove(slot);
+                    batch.slots.insert(0, slot);
+                }
             }
         }
 
@@ -771,6 +786,14 @@ impl Publisher {
             };
             let closed = closed_revision(source_revision);
             let open_now = !lifecycle.is_closed();
+            if !open_now && self.cursor.as_ref().is_some_and(|(holder, _)| *holder == change.block)
+            {
+                // A closed block does not hold the cursor, whatever the screen says next:
+                // during a synchronized update the announced cursor stands, and it must not
+                // stand on a block that has closed. The ops built for this block below
+                // say so.
+                self.cursor = None;
+            }
             if change.opened {
                 change.revision = closed;
                 if open_now {
