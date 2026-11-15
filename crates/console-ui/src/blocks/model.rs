@@ -217,7 +217,7 @@ pub struct HeaderContent {
     /// The row count, shown while the output is collapsed.
     pub rows: Option<String>,
     /// The actions offered, in focus order. An action that needs the command text is not
-    /// offered when there is none, or when it was cut ([`header_content_for`]).
+    /// offered when there is none, or when it was cut ([`CommandHeaderModel::command_truncated`]).
     pub actions: Vec<BlockAction>,
     /// The accessible label of the header; see [`accessible_label`].
     pub label: String,

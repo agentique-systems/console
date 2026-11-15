@@ -10,7 +10,7 @@ use gpui::{Div, Role, Stateful, div, prelude::*};
 
 use super::header::{element_id, untrusted_text};
 use super::status::StatusIcon;
-use super::text::{DisplayCommand, MAX_LABEL_BYTES, bound_bytes, display_command, single_line};
+use super::text::{DisplayCommand, MAX_LABEL_BYTES, bound_bytes, display_body, single_line};
 use super::theme::BlockTheme;
 
 /// Columns of a kind id an error block shows.
@@ -47,9 +47,10 @@ pub struct ErrorContent {
 /// Decides what the error block for an unknown `kind_id` shows (spec §8.2).
 ///
 /// The kind id is one bounded line and the fallback text is bounded in lines, columns and
-/// bytes; hidden characters in either are made visible, as in [`display_command`], and no
-/// more of either is read than is shown. An empty kind id or fallback text is shown as
-/// nothing.
+/// bytes; hidden characters in either are made visible, and no more of either is read than
+/// is shown. The fallback text is the block's body ([`display_body`]): a joiner inside a
+/// character (`👩‍💻`) is drawn as itself there. An empty kind id or fallback text is shown
+/// as nothing.
 ///
 /// The work is bounded but not free. A caller that renders often computes the content once
 /// per block revision and draws it with [`error_block_from`].
@@ -63,7 +64,7 @@ pub fn error_content(kind_id: &str, fallback_text: &str) -> ErrorContent {
     };
     let label = bound_bytes(label, MAX_LABEL_BYTES);
 
-    let text = display_command(fallback_text, ERROR_TEXT_MAX_LINES, ERROR_TEXT_MAX_COLS);
+    let text = display_body(fallback_text, ERROR_TEXT_MAX_LINES, ERROR_TEXT_MAX_COLS);
     let spoken_text = (!text.is_empty()).then(|| {
         let mut lines = text.lines.clone();
         lines.extend(text.hidden_lines_note());

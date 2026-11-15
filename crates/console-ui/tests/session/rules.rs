@@ -855,6 +855,51 @@ fn window_answers_reach_the_model_in_their_place(cx: &mut TestAppContext) {
     assert_eq!(stats.ignored_window_responses, 0, "every answer matched its request");
     assert_eq!(stats.rejected_messages, 0);
     assert_eq!(t.frame().blocks.last().map(|block| block.id), Some(bid(300)));
+
+    // The answers were applied, not dropped: the last one, handed over a second time, is
+    // one the model already has, and is counted as such.
+    let last = t
+        .sent()
+        .into_iter()
+        .rev()
+        .find_map(|request| match request {
+            SessionRequest::Document(Request::SetWindow(window)) => Some(window),
+            _ => None,
+        })
+        .expect("a window request");
+    let answer = t.daemon.window(&last);
+    t.view(|view, _, cx| view.receive_window(&last, &answer, cx));
+    let stats = t.session.read_with(&t.cx, |view, _| view.document().stats());
+    assert_eq!(stats.ignored_window_responses, 1, "a second answer to an answered request");
+    assert_eq!(stats.rejected_messages, 0);
+}
+
+/// Window answers change what the model does: a daemon that grants a narrower width than
+/// the view asked for has its width adopted (contract C-1.4).
+#[gpui::test]
+fn a_narrower_width_in_a_window_answer_is_adopted(cx: &mut TestAppContext) {
+    let mut t = Fixture::open_with(cx, history(300), options(), PANE, Answers::None);
+    let snapshot = t.daemon.snapshot();
+    t.deliver(snapshot);
+    let asked = t.session.read_with(&t.cx, |view, _| view.document().cols());
+    // Scroll far away so that the view asks for another window; nothing answers yet.
+    let from = t.sent().len();
+    t.view(|view, _, cx| view.scroll_to_top(cx));
+    let request = t
+        .outbox
+        .since(from)
+        .into_iter()
+        .find_map(|request| match request {
+            SessionRequest::Document(Request::SetWindow(window)) => Some(window),
+            _ => None,
+        })
+        .expect("a window request");
+    assert_eq!(request.cols, asked);
+    let narrower = asked - 10;
+    let answer = pb::DocumentSetWindowResponse { window: request.window.clone(), cols: narrower };
+    t.view(|view, _, cx| view.receive_window(&request, &answer, cx));
+    let cols = t.session.read_with(&t.cx, |view, _| view.document().cols());
+    assert_eq!(cols, narrower, "the daemon's width is the width now");
 }
 
 /// Contract C-1.5, spec §8.2, §13.2: a block of a kind this build does not render shows its
@@ -876,6 +921,13 @@ fn an_unknown_kind_shows_its_fallback_text_without_hidden_controls(cx: &mut Test
     t.deliver(message);
     let error = shown(&t.frame(), bid(1)).error.clone().unwrap();
     assert_eq!(error.text.lines, ["Q4"]);
+    // A joiner inside a character is drawn as itself in the error block's body; a zero-width
+    // space beside it is not.
+    let joined = "\u{1F469}\u{200D}\u{1F4BB} on call\u{200B}!";
+    let message = t.daemon.change(bid(1), |info| info.fallback_text = Some(joined.to_owned()));
+    t.deliver(message);
+    let error = shown(&t.frame(), bid(1)).error.clone().unwrap();
+    assert_eq!(error.text.lines, ["\u{1F469}\u{200D}\u{1F4BB} on call!"]);
     let message = t.daemon.change(bid(1), |info| info.fallback_text = None);
     t.deliver(message);
     assert!(shown(&t.frame(), bid(1)).error.clone().unwrap().text.is_empty());
@@ -936,6 +988,16 @@ fn a_model_that_gives_up_asks_its_owner_for_a_reset_once(cx: &mut TestAppContext
         .iter()
         .any(|request| matches!(request, SessionRequest::Document(Request::Subscribe(_))));
     assert!(subscribed, "{:?}", t.outbox.since(sent));
+
+    // In step again, then a second failure: the owner is asked again.
+    let snapshot = t.daemon.snapshot();
+    t.deliver(snapshot);
+    assert_eq!(t.session.read_with(&t.cx, |view, _| view.document().sync_state()), SyncState::Live);
+    refused(&mut t);
+    refused(&mut t);
+    let failed = t.session.read_with(&t.cx, |view, _| view.document().failure().cloned());
+    assert!(failed.is_some(), "the model gave up again");
+    assert_eq!(events.borrow().len(), 2, "a new failure asks again");
 }
 
 /// The collapse toggle goes through the model's choice (`set_collapsed`): a closed block
@@ -959,6 +1021,51 @@ fn the_toggle_collapses_a_collapsible_block_under_the_limit(cx: &mut TestAppCont
     t.cx.simulate_click(toggle.center(), Modifiers::none());
     t.settle();
     assert_eq!(shown(&t.frame(), bid(1)).hidden_rows, None, "expanded again");
+}
+
+/// The user's collapse choice stays with the block through a delta that changes it and
+/// through a snapshot (`DocumentView::set_collapsed`), and so does the choice to expand a
+/// block the automatic rule collapses.
+#[gpui::test]
+fn a_collapse_choice_survives_a_delta_and_a_snapshot(cx: &mut TestAppContext) {
+    let rows = |rows: u64| {
+        move |info: &mut pb::BlockInfo| {
+            info.row_count = rows;
+            info.line_count = rows;
+        }
+    };
+    // Block 1 is under the automatic limit (20), block 2 above it.
+    let daemon = Daemon::with(vec![
+        Block::command(1, "make", &[]).with(rows(10)),
+        Block::command(2, "make test", &[]).with(rows(30)),
+    ]);
+    let mut t = Fixture::open(cx, daemon);
+    t.view(|view, _, cx| view.scroll_to_top(cx));
+    let click_toggle = |t: &mut Fixture, block| {
+        let toggle = t.bounds(action_id(block, BlockAction::ToggleCollapse)).unwrap();
+        t.cx.simulate_click(toggle.center(), Modifiers::none());
+        t.settle();
+    };
+    click_toggle(&mut t, bid(1));
+    click_toggle(&mut t, bid(2));
+    let hidden = |t: &mut Fixture| {
+        t.view(|view, _, cx| view.scroll_to_top(cx));
+        let frame = t.frame();
+        [shown(&frame, bid(1)).hidden_rows, shown(&frame, bid(2)).hidden_rows]
+    };
+    assert_eq!(hidden(&mut t), [Some(4), None], "collapsed and expanded by the user");
+
+    // A delta changes both blocks (a new revision each).
+    let message = t.daemon.change(bid(1), |info| info.updated_ms += 1);
+    t.deliver(message);
+    let message = t.daemon.change(bid(2), |info| info.updated_ms += 1);
+    t.deliver(message);
+    assert_eq!(hidden(&mut t), [Some(4), None], "after a delta");
+
+    // A snapshot replaces the document's metadata.
+    let snapshot = t.daemon.snapshot();
+    t.deliver(snapshot);
+    assert_eq!(hidden(&mut t), [Some(4), None], "after a snapshot");
 }
 
 // --- first height estimates lose nothing --------------------------------------------
