@@ -1014,9 +1014,11 @@ impl Publisher {
     ///   [`tick`](Self::tick); deltas assigned meanwhile follow the last page.
     ///
     /// A snapshot that cannot be finished (the deltas after it are no longer in the log, a
-    /// block of it was removed, the width changed) starts over under the same request id,
-    /// from page 0 (contract C-1.4). So does the stream of a subscriber that fell behind the
-    /// log before it had caught up.
+    /// block it had not sent yet was removed) starts over under the same request id, from
+    /// page 0 (contract C-1.4), at most twice in a row before a held snapshot sees it
+    /// through. So does the stream of a subscriber that fell behind the log before it had
+    /// caught up. The module documentation ("Subscribing") lists every reason and the
+    /// progress guarantee.
     ///
     /// The window is clamped as [`set_window`](Self::set_window) describes. `cols` 0 is
     /// refused (`INVALID_REQUEST`); a width above 1,000 columns is served at 1,000. A

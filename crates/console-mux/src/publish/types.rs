@@ -253,7 +253,7 @@ pub struct PublisherStats {
     pub snapshots: u64,
     /// Snapshots started because a subscriber's stream could not be continued: it fell
     /// behind the delta log, a block it had not been sent yet was removed while it was
-    /// paging, or its width changed.
+    /// paging, or the document had to be read again (a resync).
     pub snapshot_restarts: u64,
     /// Snapshots that copied the document's block list when they started (held snapshots).
     pub held_snapshots: u64,

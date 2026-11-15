@@ -39,6 +39,20 @@
 //!   included), then [`Publisher::tick`]. No call blocks, and no call's work grows with the
 //!   number of blocks in the document.
 //!
+//! # What the publisher assumes of the engine
+//!
+//! **An engine call that reports no event has changed nothing the publisher reads**: the
+//! block list, every block's metadata and row count, the rows of open blocks, the cursor
+//! (no event names it; a move or a change of its visibility comes with a row hint for the
+//! block that holds it), and the alt screen. The exception is a synchronized update, whose
+//! changes the engine reports with the hints at its end, and which the publisher holds back
+//! anyway. The session runtime relies on this when it skips the publisher after an event-less
+//! call. It holds by the engine's implementation (`console-blocks`, `engine/inner.rs`), not
+//! by its documented contract; the real-engine test rig checks it on every engine call of
+//! the oracle sessions (a full read of the document before and after each call without an
+//! event; about 1,900 such calls per run of the coverage test), and the M1-18 report asks
+//! for the sentence in the engine's contract.
+//!
 //! # Sequence numbers (spec §6.5 "Streams carry per-document sequence numbers")
 //!
 //! `seq` counts the changes of the **document**, from 1, and every subscriber is sent every
@@ -174,9 +188,10 @@
 //! blocks that were open are announced as they are now) and spread over the sequence
 //! numbers up to the current one. So a client sees at most three first pages per subscribe
 //! request from what the document does (it gives up after 32), and at least one page per
-//! call that finds it not slow. A held copy costs the metadata of every block (about
-//! 200 bytes each, measured in `tests/progress.rs`) plus 16 bytes per block for its ids,
-//! until the subscriber is up to date; at most [`PublisherLimits::max_held_snapshots`]
+//! call that finds it not slow once it has a place. A held copy costs the metadata of every
+//! block and 16 bytes per block for its ids, about 380 bytes per block in all (3.8 MB for
+//! 10,000 blocks, measured in `tests/progress.rs`), until the subscriber is up to date; at
+//! most [`PublisherLimits::max_held_snapshots`]
 //! subscribers hold one at a time, and a further one waits for a place, sent nothing,
 //! until a holder is up to date, gone, or out of patience (reason 3). Not covered: a
 //! resync (reason 4), and a subscriber that stops draining while holding a place others
@@ -212,7 +227,10 @@
 //!   ([`PublisherLimits::snapshot_page_blocks`] entries, [`PublisherLimits::max_delta_bytes`]
 //!   plus one entry); and, during a snapshot, the metadata of the blocks that are open (the
 //!   engine's nesting bound, a few dozen). None of it depends on the document or on how
-//!   much the session has printed.
+//!   much the session has printed, with one exception: a held snapshot (see "Subscribing")
+//!   copies the metadata of every block, for at most
+//!   [`PublisherLimits::max_held_snapshots`] subscribers at a time and only until each is
+//!   up to date.
 //! * **The delta log**: [`PublisherLimits::delta_log_len`] records and
 //!   [`PublisherLimits::delta_log_bytes`] (32 bytes per changed block; one record may exceed
 //!   the byte bound alone).
