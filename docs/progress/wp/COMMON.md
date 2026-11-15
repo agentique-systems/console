@@ -100,6 +100,17 @@ The human works and plays on this PC while agents run. Therefore:
   552e733 of the M1-06 branch or anything shaped like it (PowerShell with `-NoProfile` plus an
   inline text that loads profile files or creates a nested PowerShell object). ADR-008
   Amendment B.
+- **Never override the machine's PowerShell execution policy** (lead, 2026-11-15). No
+  `-ExecutionPolicy`/`-ep`, no `Set-ExecutionPolicy`, no `-EncodedCommand` in anything you
+  write; the hygiene rule `policy-override` enforces it. **Your own shell runs with an inherited
+  process-scope policy of `Bypass`** (the agent harness sets `PSExecutionPolicyPreference`), so
+  a PowerShell your test starts inherits it and passes where the person's own terminal might
+  not. A test or tool that starts PowerShell to prove something about the machine or the
+  product removes `PSExecutionPolicyPreference` from the child's environment, so it runs under
+  the machine's real policy (here: `RemoteSigned` for the current user), and prints `SKIP` with
+  PowerShell's message when the policy refuses. A test that deliberately measures behaviour
+  under a *stricter* policy (`Restricted`, `AllSigned`) may pass that switch, with a comment
+  saying so, as an explicit hygiene allow-list entry.
 - **Never generate synthetic load.** No busy-loop processes, stress tools, or "background load"
   to provoke a flaky test: the machine is shared with a person and with every other agent's
   builds and timing-sensitive tests (18 leaked busy loops held 11 of 12 cores for 90 minutes
