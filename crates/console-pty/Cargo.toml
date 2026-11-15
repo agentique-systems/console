@@ -24,6 +24,20 @@ path = "src/bin/pty_fixture.rs"
 test = false
 doc = false
 
+# Test fixture of the ConPTY fidelity suite (spec §5.8, §19.2 Spike E part 1): runs a script
+# of console writes, code-page and input-mode changes, and reports what it reads. Never shipped.
+[[bin]]
+name = "fidelity-fixture"
+path = "src/bin/fidelity_fixture/main.rs"
+test = false
+doc = false
+
+# The ConPTY fidelity suite (spec §5.8, §19.2 Spike E part 1): what arrives intact and in order
+# through the pinned and the in-box ConPTY. Evidence: docs/progress/spikes/E1.md.
+[[test]]
+name = "fidelity"
+path = "tests/fidelity/main.rs"
+
 [dependencies]
 console-domain.workspace = true
 thiserror.workspace = true
