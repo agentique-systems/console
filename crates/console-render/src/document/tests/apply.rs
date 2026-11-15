@@ -354,6 +354,86 @@ fn the_alt_screen_is_beside_the_block_list() {
     assert_eq!(view.block_count(), 1);
 }
 
+/// WP M1-16 request 2: the UI keys what it derives from the alt screen by this revision
+/// instead of counting messages.
+#[test]
+fn the_alt_screen_revision_moves_exactly_when_something_visible_changes() {
+    let mut view = subscribed(0, vec![active(1, 3)]);
+    // A screen of `rows` rows of `cols` columns with the cursor in column `cursor`.
+    let alt = |cols: u32, rows: u32, first_row: u32, changed: Vec<pb::Row>, cursor: u32| {
+        pb::AltScreenDelta {
+            active: true,
+            cols,
+            rows,
+            first_row,
+            changed_rows: changed,
+            cursor: Some(pb::Cursor { col: cursor, row: 0, shape: 0, visible: true }),
+        }
+    };
+    // Applies a delta of `ops`; returns the revision of the alt screen, if there is one.
+    let step = |view: &mut DocumentView, ops: Vec<pb::DocumentOp>| {
+        let seq = view.last_seq() + 1;
+        view.apply_delta(&delta(seq, ops)).unwrap();
+        view.alt_screen().map(|alt| alt.revision)
+    };
+    let patch = |alt: pb::AltScreenDelta| vec![op(Wire::AltScreen(alt))];
+
+    let entered = step(&mut view, patch(alt(100, 4, 1, vec![row("top")], 0))).unwrap();
+    // A row changes.
+    let drawn = step(&mut view, patch(alt(100, 4, 2, vec![row("htop")], 0))).unwrap();
+    assert!(drawn > entered);
+    // The same row is written again with the same content: nothing to see.
+    assert_eq!(step(&mut view, patch(alt(100, 4, 2, vec![row("htop")], 0))), Some(drawn));
+    assert_eq!(step(&mut view, patch(alt(100, 4, 0, vec![], 0))), Some(drawn));
+    // A delta that does not touch the alt screen, and messages that are not applied.
+    assert_eq!(step(&mut view, vec![rows_op(1, 2, 3, rows_of(1, 3..4), 4)]), Some(drawn));
+    assert_eq!(
+        step(&mut view, vec![op(Wire::BlockRemoved(bid(9).to_bytes().to_vec()))]),
+        Some(drawn)
+    );
+    let duplicate = delta(1, patch(alt(100, 4, 0, vec![row("old")], 9)));
+    assert_eq!(view.apply_delta(&duplicate), Ok(DeltaOutcome::Duplicate));
+    assert_eq!(view.alt_screen().unwrap().revision, drawn);
+    // The cursor moves.
+    let moved = step(&mut view, patch(alt(100, 4, 0, vec![], 5))).unwrap();
+    assert!(moved > drawn);
+    // The cursor is hidden: the screen without a cursor is another screen.
+    let hidden = pb::AltScreenDelta { cursor: None, ..alt(100, 4, 0, vec![], 5) };
+    let uncursored = step(&mut view, patch(hidden)).unwrap();
+    assert!(uncursored > moved);
+    // The size changes: more rows, then more columns.
+    let taller = step(&mut view, patch(alt(100, 6, 0, vec![], 5))).unwrap();
+    let wider = step(&mut view, patch(alt(120, 6, 0, vec![], 5))).unwrap();
+    assert!(taller > uncursored && wider > taller);
+    // Two changes in one delta are one new state.
+    let both = [alt(120, 6, 0, vec![row("a")], 5), alt(120, 6, 1, vec![row("b")], 5)];
+    let twice = step(&mut view, both.into_iter().map(|alt| op(Wire::AltScreen(alt))).collect());
+    assert!(twice.unwrap() > wider);
+
+    // A snapshot of the screen the view has keeps the revision …
+    let mut full = alt(120, 6, 0, vec![row("a"), row("b")], 5);
+    full.changed_rows.resize(6, pb::Row::default());
+    let with_screen = |seq: u64, alt: &pb::AltScreenDelta| pb::DocumentSubscribeResponse {
+        alt_screen: Some(alt.clone()),
+        ..snapshot(seq, vec![active(1, 4)])
+    };
+    let seq = view.last_seq();
+    view.apply_subscribe(&with_screen(seq, &full)).unwrap();
+    assert_eq!(view.alt_screen().map(|alt| alt.revision), twice);
+    // … and one of another screen does not.
+    full.changed_rows[3] = row("c");
+    view.apply_subscribe(&with_screen(seq, &full)).unwrap();
+    let replaced = view.alt_screen().unwrap().revision;
+    assert!(replaced > twice.unwrap());
+
+    // Left and entered again, even as the very same screen: a revision above every one
+    // before, so nothing kept for the screen that was left is taken for this one.
+    assert_eq!(step(&mut view, patch(pb::AltScreenDelta::default())), None);
+    let again = step(&mut view, patch(full)).unwrap();
+    assert!(again > replaced);
+    view.validate().unwrap();
+}
+
 #[test]
 fn scroll_to_top_anchors_a_block_that_has_a_viewport_of_content_below() {
     let blocks = (0..10).map(|n| info(n, 10)).collect();

@@ -4,11 +4,17 @@
 mod apply;
 mod bounds;
 mod cache;
+mod chrome;
+mod closing;
+mod collapse;
+mod fallback;
 mod fetching;
 mod frames;
 mod props;
 mod sequence;
 mod trust;
+mod widths;
+mod window;
 
 use std::time::Duration;
 
@@ -162,6 +168,17 @@ pub(super) fn rows_from(
     }))
 }
 
+/// `op`, a `rows` op, laid out for a width of `cols` columns: what the daemon sends for a
+/// closed block (contract C-1.4). The other builders make rows at the PTY's width (`cols`
+/// 0), which is the active block's.
+pub(super) fn at_cols(cols: u32, mut op: pb::DocumentOp) -> pb::DocumentOp {
+    match &mut op.op {
+        Some(Wire::Rows(rows)) => rows.cols = cols,
+        other => panic!("not a rows op: {other:?}"),
+    }
+    op
+}
+
 /// A `rows` op that takes block `n` from `revision - 1` to `revision`.
 pub(super) fn rows_op(
     n: u64,
@@ -243,6 +260,22 @@ pub(super) fn subscribed(seq: u64, blocks: Vec<pb::BlockInfo>) -> DocumentView {
     let mut view = view();
     view.apply_subscribe(&snapshot(seq, blocks)).unwrap();
     view
+}
+
+/// The window requests among a frame's requests, whole.
+pub(super) fn window_requests(requests: &[Request]) -> Vec<pb::DocumentSetWindowRequest> {
+    requests
+        .iter()
+        .filter_map(|request| match request {
+            Request::SetWindow(set) => Some(set.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The response of a daemon that gives a window request what it asks for.
+pub(super) fn granted(request: &pb::DocumentSetWindowRequest) -> pb::DocumentSetWindowResponse {
+    pb::DocumentSetWindowResponse { window: request.window.clone(), cols: request.cols }
 }
 
 /// The row requests among a frame's requests.
@@ -349,6 +382,17 @@ pub(super) fn frames_between(
 
 // ---- the test UI's layout -----------------------------------------------------------------
 
+/// The test UI's estimate of the chrome of a block it has not laid out yet
+/// (`set_default_chrome`): `seed` units, more for a command, for a block it shows as an error
+/// block, and for a collapsed block. With `seed == 0` a plain output block has none.
+pub(super) fn test_chrome(seed: u64) -> impl Fn(&BlockView, bool) -> u64 + Send + Sync + 'static {
+    move |block, collapsed| {
+        seed + 5 * u64::from(block.command.is_some())
+            + 3 * u64::from(block.kind.is_none())
+            + 2 * u64::from(collapsed)
+    }
+}
+
 /// The height the test UI gives a block when it lays it out: the rows the view shows for it
 /// (all of them, or the previews and one row for the hidden rows) plus [`CHROME`].
 pub(super) fn ui_height(view: &DocumentView, id: BlockId) -> u64 {
@@ -437,6 +481,26 @@ pub(super) struct Daemon {
     stamp: u64,
     /// The session lost its verified channel: no block is verified, now or later (C-1.3).
     pub lost: bool,
+    /// The most blocks the daemon gives a window; a larger one is clamped (C-1.4).
+    pub window_limit: Option<u32>,
+    /// How often the daemon starts each snapshot over after its first page (C-1.4).
+    pub restarts: u32,
+    /// Deltas that announced every closed block again for another width.
+    pub announcements: u32,
+    /// A width a window request asked for that has not taken effect yet.
+    pub pending_cols: Option<u32>,
+}
+
+/// The `cols` of a `rows` op in the daemon's log that carries lines of a closed block: the
+/// subscriber's width and the rows at that width are filled in when the delta is sent.
+const AT_SUBSCRIBER_WIDTH: u32 = u32::MAX;
+
+/// The rows a closed block's `lines` have below [`NARROW`] columns: two per line.
+fn doubled_rows(lines: &[pb::Row]) -> Vec<pb::Row> {
+    lines
+        .iter()
+        .flat_map(|line| [row(&format!("{}/a", line.text)), row(&format!("{}/b", line.text))])
+        .collect()
 }
 
 impl Default for Daemon {
@@ -452,6 +516,10 @@ impl Default for Daemon {
             next_block: 0,
             stamp: 0,
             lost: false,
+            window_limit: None,
+            restarts: 0,
+            announcements: 0,
+            pending_cols: None,
         }
     }
 }
@@ -472,17 +540,46 @@ impl Daemon {
         self.log.push(delta(self.seq, ops));
     }
 
-    /// Delta `seq` as the subscriber gets it now: row counts at its width.
+    /// Delta `seq` as the subscriber gets it now: row counts at its width, and the rows of
+    /// closed blocks laid out for it and stamped with it (contract C-1.4).
     pub fn delta(&self, seq: u64) -> pb::DocumentDelta {
         let mut delta = self.log[seq as usize - 1].clone();
         for op in &mut delta.ops {
             match &mut op.op {
                 Some(Wire::BlockOpened(pb::BlockOpened { block: Some(info), .. }))
                 | Some(Wire::BlockChanged(info)) => *info = at_width(info, self.cols),
+                Some(Wire::Rows(rows)) if rows.cols == AT_SUBSCRIBER_WIDTH => {
+                    // The rows of a block that closed. At a width that lays the closed
+                    // block out as the open one was: a patch on the revision the
+                    // subscriber's rows are of, with the subscriber's width. At a width
+                    // that lays it out anew: a patch that stands alone.
+                    rows.cols = self.cols;
+                    if self.cols < NARROW {
+                        rows.base_revision = rows.revision;
+                        rows.first_row *= 2;
+                        rows.row_count *= 2;
+                        rows.rows = doubled_rows(&rows.rows);
+                    }
+                }
                 _ => {}
             }
         }
         delta
+    }
+
+    /// Announces every closed block again: the same revisions, the row counts of the
+    /// subscriber's width. What the daemon does when a subscriber's width changes, and on a
+    /// replay for a subscriber whose counts are for another width (contract C-1.4).
+    fn announce_closed(&mut self) {
+        self.flush();
+        let closed = self
+            .blocks
+            .iter()
+            .filter(|block| block.info.lifecycle != pb::BlockLifecycle::Active as i32)
+            .map(|block| changed(block.info.clone()));
+        self.pending.extend(closed);
+        self.announcements += 1;
+        self.flush();
     }
 
     fn pick(&self, selector: usize) -> Option<usize> {
@@ -583,13 +680,82 @@ impl Daemon {
 
     /// Finishes a block: metadata only.
     pub fn finish(&mut self, block: usize) {
+        self.finish_pushing(block, 0, false);
+    }
+
+    /// Finishes a block as the publisher does (`console_mux::publish`, contract C-1.4).
+    ///
+    /// One delta says one thing about a block's rows: what this delta already said of them
+    /// for the open block (PTY-width patches of [`Daemon::write`]) is taken back, and the
+    /// closing says it instead, for the closed block's layout.
+    ///
+    /// - `push == 0`: the block is outside the subscriber's window. `block_changed` alone.
+    /// - `push >= 1`: `block_changed` and one `rows` op, before it (`rows_first`) or after,
+    ///   that covers the block from the first row this delta changed, and at least the last
+    ///   `push - 1` lines (`push == 1`, nothing else changed: no row at all). What the op
+    ///   looks like depends on the subscriber's width when the delta is sent
+    ///   ([`Daemon::delta`]): while the closed block is laid out as the open one was, a
+    ///   patch on the revision the subscriber's rows are of; otherwise a patch that stands
+    ///   alone.
+    ///
+    /// Finishing a block that is closed already changes its metadata and pushes nothing: its
+    /// rows are what they were.
+    pub fn finish_pushing(&mut self, block: usize, push: usize, rows_first: bool) {
         let Some(at) = self.pick(block) else { return };
+        let id = self.blocks[at].info.block_id.clone();
+        let was_active = self.blocks[at].info.lifecycle == pb::BlockLifecycle::Active as i32;
+        // What this delta said of the open block's rows: the revision they built on, and
+        // the first row they changed.
+        let mut earlier: Option<(u64, u64)> = None;
+        let mut claimed = false;
+        if was_active {
+            self.pending.retain(|op| match &op.op {
+                Some(Wire::Rows(rows)) if rows.block_id == id => {
+                    let (base, first) = earlier.unwrap_or((rows.base_revision, rows.first_row));
+                    earlier = Some((base, first.min(rows.first_row)));
+                    claimed |= rows.cursor.is_some();
+                    false
+                }
+                _ => true,
+            });
+        }
+        if claimed {
+            // An op taken back claimed the cursor for this block, which took it from the
+            // block that had it. The publisher tells a block that loses the cursor with an
+            // op without it: every other block is announced as it is, without the cursor.
+            let others: Vec<pb::DocumentOp> = self
+                .blocks
+                .iter()
+                .filter(|other| other.info.block_id != id)
+                .map(|other| changed(other.info.clone()))
+                .collect();
+            self.pending.extend(others);
+        }
         let block = &mut self.blocks[at];
+        let held = block.info.revision;
         block.info.lifecycle = pb::BlockLifecycle::Finished as i32;
         block.info.revision += 1;
         block.info.updated_ms += 1;
         block.info.cursor = None;
-        self.pending.push(changed(block.info.clone()));
+        let announcement = changed(block.info.clone());
+        let lines = block.rows.len();
+        let (base, changed_from) = earlier.unwrap_or((held, lines as u64));
+        let first = (changed_from as usize).min(lines.saturating_sub(push.saturating_sub(1)));
+        let rows = op(Wire::Rows(pb::RowsDelta {
+            block_id: id,
+            revision: block.info.revision,
+            first_row: first as u64,
+            rows: block.rows[first..].to_vec(),
+            row_count: lines as u64,
+            cursor: None,
+            base_revision: base,
+            cols: AT_SUBSCRIBER_WIDTH,
+        }));
+        match (was_active && push > 0, rows_first) {
+            (false, _) => self.pending.push(announcement),
+            (true, true) => self.pending.extend([rows, announcement]),
+            (true, false) => self.pending.extend([announcement, rows]),
+        }
     }
 
     pub fn remove(&mut self, block: usize) {
@@ -621,6 +787,7 @@ impl Daemon {
                 rows,
                 grid: vec![RowData::default(); rows as usize],
                 cursor: None,
+                revision: 0,
             }),
         };
         for (slot, row) in alt.grid.iter_mut().skip(first as usize).zip(&written) {
@@ -692,18 +859,37 @@ impl Daemon {
 
     /// Answers a subscribe request and takes note of the subscriber's width: a replay when
     /// the log reaches back to `last_seq` and no snapshot was asked for, otherwise a snapshot
-    /// in pages of `per_page` blocks. Returns the responses and the sequence number after
-    /// which the delta stream continues.
+    /// in pages of `per_page` blocks, started over [`Daemon::restarts`] times after its
+    /// first page. Returns the responses and the sequence number after which the delta
+    /// stream continues.
+    ///
+    /// A replay is followed by an announcement of every closed block only when the
+    /// subscriber's counts are not for the width it subscribes with (`layout_cols`,
+    /// contract C-1.4).
     pub fn subscribe(
         &mut self,
         request: &pb::DocumentSubscribeRequest,
         per_page: usize,
     ) -> (Vec<pb::DocumentSubscribeResponse>, u64) {
+        // A new subscription has its width at once; a width change under way is void.
         self.cols = request.cols;
+        self.pending_cols = None;
         let reachable = request.last_seq >= self.floor && request.last_seq <= self.seq;
         if reachable && !request.force_snapshot {
+            if request.layout_cols != request.cols {
+                self.announce_closed();
+            }
             return (vec![replay(request.last_seq)], request.last_seq);
         }
+        (self.snapshot_pages(per_page), self.seq)
+    }
+
+    /// The document as a snapshot for the subscriber's width, in pages of `per_page` blocks,
+    /// started over [`Daemon::restarts`] times after its first page. What a subscribe
+    /// request is answered with when it is not replayed, and what the publisher sends a live
+    /// subscriber after an internal inconsistency (a resync, under the id of the original
+    /// request, contract C-1.4); the deltas after [`Daemon::seq`] follow it.
+    pub fn snapshot_pages(&self, per_page: usize) -> Vec<pb::DocumentSubscribeResponse> {
         let infos: Vec<pb::BlockInfo> =
             self.blocks.iter().map(|b| at_width(&b.info, self.cols)).collect();
         let total = infos.len() as u64;
@@ -719,7 +905,56 @@ impl Daemon {
             last.more = false;
             last.alt_screen = self.alt_screen_in_full();
         }
-        (pages, self.seq)
+        // Started over: the first page again, with `more` set as on a page that is not the
+        // last, then the whole snapshot.
+        let first =
+            pb::DocumentSubscribeResponse { more: true, alt_screen: None, ..pages[0].clone() };
+        let mut responses = vec![first; self.restarts as usize];
+        responses.append(&mut pages);
+        responses
+    }
+
+    /// Answers a window request (contract C-1.4) as the publisher does.
+    ///
+    /// The window in effect: a tail cut to [`Daemon::window_limit`] blocks; a range cut to
+    /// its last `window_limit` blocks; the empty window for a range that names a block the
+    /// document does not hold or whose ends are reversed.
+    ///
+    /// The width: the response confirms it at once, but it takes effect later, with
+    /// [`Daemon::settle`] (the daemon debounces width changes). Until then the subscriber's
+    /// deltas are for the width it had.
+    pub fn set_window(
+        &mut self,
+        request: &pb::DocumentSetWindowRequest,
+    ) -> pb::DocumentSetWindowResponse {
+        let mut window = request.window.clone().unwrap_or_default();
+        if window.follow_tail {
+            window.tail_blocks = window.tail_blocks.min(self.window_limit.unwrap_or(u32::MAX));
+        } else {
+            let position = |id: &Vec<u8>| self.blocks.iter().position(|b| &b.info.block_id == id);
+            window = match (position(&window.first_block), position(&window.last_block)) {
+                (Some(first), Some(last)) if first <= last => {
+                    let most = self.window_limit.map_or(usize::MAX, |limit| limit.max(1) as usize);
+                    let first = first.max((last + 1).saturating_sub(most));
+                    pb::ViewportWindow {
+                        first_block: self.blocks[first].info.block_id.clone(),
+                        ..window
+                    }
+                }
+                _ => pb::ViewportWindow::default(),
+            };
+        }
+        self.pending_cols = (request.cols != self.cols).then_some(request.cols);
+        pb::DocumentSetWindowResponse { window: Some(window), cols: request.cols }
+    }
+
+    /// The debounce is over: a width a window request asked for takes effect, and every
+    /// closed block is announced again with its row count at that width.
+    pub fn settle(&mut self) {
+        if let Some(cols) = self.pending_cols.take() {
+            self.cols = cols;
+            self.announce_closed();
+        }
     }
 
     /// The rows of `block` as a subscriber of `cols` columns sees them.
@@ -727,16 +962,22 @@ impl Daemon {
         if !doubled(&block.info, cols) {
             return block.rows.clone();
         }
-        block
-            .rows
-            .iter()
-            .flat_map(|line| [row(&format!("{}/a", line.text)), row(&format!("{}/b", line.text))])
-            .collect()
+        doubled_rows(&block.rows)
     }
 
     /// Answers a row request from the block's current state, at the request's width.
+    ///
+    /// As the publisher does (`console_mux::publish::Publisher::fetch_rows`), only at the
+    /// width the subscriber has, or, for an open block, at a width it asked for that has not
+    /// taken effect yet. A closed block's rows at such a width wait for [`Daemon::settle`]
+    /// there, and a fetch at a width the subscriber has not asked for is refused: this
+    /// daemon answers at once or not at all, so both fail (`None`), and the view asks again.
     pub fn rows(&self, request: &pb::BlockRowsRequest) -> Option<pb::BlockRowsResponse> {
         let block = self.blocks.iter().find(|b| b.info.block_id == request.block_id)?;
+        let closed = block.info.lifecycle != pb::BlockLifecycle::Active as i32;
+        if request.cols != self.cols && (closed || self.pending_cols != Some(request.cols)) {
+            return None;
+        }
         let rows = self.rows_at(block, request.cols);
         let count = rows.len() as u64;
         let first = request.first_row.min(count);
@@ -748,6 +989,53 @@ impl Daemon {
             rows: rows[first as usize..end.max(first) as usize].to_vec(),
         })
     }
+}
+
+/// Delivers every delta the daemon has produced after `sent`, in order.
+pub(super) fn deliver(view: &mut DocumentView, daemon: &Daemon, sent: &mut u64) {
+    while *sent < daemon.seq {
+        *sent += 1;
+        view.apply_delta(&daemon.delta(*sent)).expect("a correct daemon's delta");
+    }
+}
+
+/// Lets a view and the reference daemon talk until nothing is under way: runs a frame,
+/// answers every request of the frame, in order, and delivers the daemon's deltas, until a
+/// frame asks for nothing and no delta is left. `sent` is the last delta delivered.
+pub(super) fn converse(view: &mut DocumentView, daemon: &mut Daemon, sent: &mut u64) {
+    for _ in 0..32 {
+        let requests = view.frame(T0, 0).requests;
+        if requests.is_empty() && *sent == daemon.seq && daemon.pending_cols.is_none() {
+            return;
+        }
+        // A width asked for in an earlier round takes effect now, after what was sent
+        // meanwhile.
+        daemon.settle();
+        for request in requests {
+            match request {
+                Request::Subscribe(request) => {
+                    let (responses, resume) = daemon.subscribe(&request, 8);
+                    for response in &responses {
+                        view.apply_subscribe(response).expect("a correct daemon's response");
+                    }
+                    *sent = resume;
+                }
+                Request::SetWindow(request) => {
+                    let response = daemon.set_window(&request);
+                    view.apply_window_response(&request, &response)
+                        .expect("a correct daemon's window response");
+                }
+                Request::FetchRows(request) => match daemon.rows(&request) {
+                    Some(response) => {
+                        view.apply_rows(T0, &request, &response).expect("a correct daemon's rows");
+                    }
+                    None => view.fetch_failed(T0, &request),
+                },
+            }
+        }
+        deliver(view, daemon, sent);
+    }
+    panic!("the view and the daemon never came to rest");
 }
 
 /// Asserts that `view` shows exactly the daemon's document: the same blocks in the same
@@ -784,7 +1072,9 @@ pub(super) fn assert_matches(view: &DocumentView, daemon: &Daemon, exact_counts:
             assert_eq!(view.row(*id, beyond), None, "row {beyond} of {id} is past the end");
         }
     }
-    assert_eq!(view.alt_screen(), daemon.alt.as_ref(), "alt screen");
+    // The revision is the view's own count of what changed on its screen.
+    let screen = |alt: &AltScreenView| (alt.cols, alt.rows, alt.grid.clone(), alt.cursor);
+    assert_eq!(view.alt_screen().map(screen), daemon.alt.as_ref().map(screen), "alt screen");
 }
 
 /// The layout key the tests use for a width and a row height.
