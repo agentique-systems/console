@@ -3,12 +3,17 @@
 //! Hides the selected VT library (ADR-011) behind Console's own types so it can be
 //! replaced. UI crates never see VT-library internals (spec §12).
 //!
-//! The crate has two parts, both sans-I/O:
+//! The crate has three parts, all sans-I/O:
 //!
 //! * [`MarkerScanner`] splits a PTY byte stream into plain VT bytes and markers (OSC 133,
 //!   OSC 7, the Console-private OSC 7711, APC) at their exact byte positions (spec §5.3, §5.4).
-//! * [`VtScreen`] is one VT screen: an active block region or the alt-screen context of a
-//!   session (spec §5.5, §5.7). [`DefaultScreen`] is the backend chosen in ADR-011.
+//! * [`Emulator`] is the adapter a session host uses (spec v2.0 §5.2, §5.3, §7.4, §12.2): run
+//!   output as logical lines, clear markers, live-screen updates with changed rows, filtered
+//!   replies. It works the same over either library.
+//! * [`VtScreen`] is the seam to one emulator library: `alacritty_terminal`
+//!   ([`AlacrittyScreen`], feature `alacritty`, the default) or libghostty-vt through
+//!   Console's own binding (`GhosttyScreen`, feature `ghostty`; the library is built by
+//!   `cargo xtask vt`). [`DefaultScreen`] names the default.
 //!
 //! A session wires them together like this (the block controller of spec §5.3 decides which
 //! screen is active; that logic lives in `console-blocks`):

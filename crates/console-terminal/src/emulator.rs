@@ -120,6 +120,9 @@ enum Erase {
 enum ScanState {
     Ground,
     Escape,
+    /// After `ESC` and an intermediate byte: the next byte other than an intermediate ends the
+    /// sequence (`ESC ( [` designates a character set; the `[` does not start a CSI).
+    EscapeIntermediate,
     /// In a CSI sequence: its single numeric parameter so far, or `None` once the sequence
     /// cannot be ED 2 or ED 3 any more (a prefix, a second parameter, an intermediate).
     Csi(Option<u32>),
@@ -159,8 +162,10 @@ impl EraseScanner {
                 (_, ESC) => ScanState::Escape,
                 (_, CAN | SUB) => ScanState::Ground,
                 (ScanState::Escape, b'[') => ScanState::Csi(Some(0)),
-                (ScanState::Escape, 0x20..=0x2f) => ScanState::Escape,
-                (ScanState::Escape, _) => ScanState::Ground,
+                (ScanState::Escape | ScanState::EscapeIntermediate, 0x20..=0x2f) => {
+                    ScanState::EscapeIntermediate
+                }
+                (ScanState::Escape | ScanState::EscapeIntermediate, _) => ScanState::Ground,
                 (ScanState::Csi(param), b'0'..=b'9') => ScanState::Csi(param.and_then(|value| {
                     value.checked_mul(10).and_then(|v| v.checked_add(u32::from(byte - b'0')))
                 })),
@@ -464,5 +469,7 @@ mod tests {
         assert_eq!(scan_all(&[b"\x1b]0;x\x1b[2J"]), vec![(9, Erase::Display)]);
         // A parameter that overflows is not 2 or 3.
         assert!(scan_all(&[b"\x1b[4294967298J"]).is_empty());
+        // `[` after an intermediate ends an escape sequence; it does not start a CSI.
+        assert!(scan_all(&[b"\x1b([2J", b"\x1b (", b"[3J"]).is_empty());
     }
 }
