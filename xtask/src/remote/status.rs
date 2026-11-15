@@ -174,15 +174,21 @@ pub fn status(ctx: &Ctx) -> anyhow::Result<()> {
     println!("volumes: {}", volumes.len());
     for v in &volumes {
         let size = v.get("Size").and_then(Value::as_f64).unwrap_or(0.0);
-        monthly += size * GP3_GB_MONTH;
-        let attached = str_at(v, "/Attachments/0/InstanceId").unwrap_or("-");
+        let state = str_at(v, "/State").unwrap_or("?");
+        // Only an unattached volume is storage that outlives its instance; an attached one is
+        // deleted with it, and a deleting one is already going.
+        let cost = if state == "available" {
+            monthly += size * GP3_GB_MONTH;
+            format!("~${:.2}/month", size * GP3_GB_MONTH)
+        } else {
+            "-".to_string()
+        };
         println!(
-            "  {} {:<9} {:>4} GiB attached={} ~${:.2}/month",
+            "  {} {:<9} {:>4} GiB attached={} {cost}",
             str_at(v, "/VolumeId").unwrap_or("?"),
-            str_at(v, "/State").unwrap_or("?"),
+            state,
             size,
-            attached,
-            size * GP3_GB_MONTH
+            str_at(v, "/Attachments/0/InstanceId").unwrap_or("-"),
         );
     }
 
