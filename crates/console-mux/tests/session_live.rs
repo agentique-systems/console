@@ -681,7 +681,9 @@ fn a_shell_that_exits_while_its_background_job_holds_the_terminal_is_reported_ex
     if on_windows() {
         type_line(&session, &format!("start /b \"\" \"{job}\" stubborn 3000 6000"));
     } else {
-        type_line(&session, &format!("\"{job}\" stubborn 3000 6000 &"));
+        // In a subshell, so that it is no job of the interactive shell (which would ask
+        // before it exits while it has running jobs).
+        type_line(&session, &format!("(\"{job}\" stubborn 3000 6000 &)"));
     }
     wait_for_row(&session, "the job to be ready", |row| row.ends_with("ready"));
     let typed = Instant::now();
