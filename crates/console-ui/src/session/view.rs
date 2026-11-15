@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use console_domain::{BlockId, DocumentId, ExecEnv};
-use console_input::{MouseMode, TerminalModes};
+use console_input::TerminalModes;
 use console_protocol::pb;
 use console_render::LayoutKey;
 use console_render::document::{BlockView, DeltaOutcome, DocumentView};
@@ -27,8 +27,8 @@ use super::options::{SessionViewOptions, SessionViewStats};
 use super::transport::{SessionMessage, SessionRequest, SessionTransport};
 use crate::blocks::{BlockAction, BlockTheme};
 use crate::input::{
-    InputRequest, KEY_CONTEXT as TERMINAL_CONTEXT, PASSTHROUGH_CONTEXT, PasteRisk, TerminalInput,
-    TerminalInputHandler,
+    InputKind, InputRequest, KEY_CONTEXT as TERMINAL_CONTEXT, PASSTHROUGH_CONTEXT, PasteRisk,
+    TerminalInput, TerminalInputHandler,
 };
 use crate::terminal::{CellMetrics, GridCache, TerminalTheme, default_terminal_font};
 
@@ -128,10 +128,6 @@ pub(super) struct Shared {
     /// The last frame showed the newest output, or the alt screen: input changes nothing
     /// about where the pane is.
     pub(super) at_rest: Cell<bool>,
-    /// The session asked for focus reports (DECSET 1004).
-    focus_reports: Cell<bool>,
-    /// What the encoder sends for "focus gained" and "focus lost".
-    focus_report: [Vec<u8>; 2],
     sent: Cell<u64>,
     resizes: Cell<u64>,
     input_bytes: Cell<u64>,
@@ -177,31 +173,16 @@ impl Shared {
         self.flushing.set(false);
     }
 
-    /// True when `bytes` are a report of the terminal and not the user's input: a focus
-    /// report (DECSET 1004), with or without the releases of held mouse buttons that the
-    /// input element sends ahead of a "focus lost".
-    ///
-    /// `InputRequest::Send` does not say what made its bytes, so the kind is derived: a
-    /// send that ends with the encoder's own focus report, while focus reports are on, is
-    /// one. No key ends that way (no key is encoded as `CSI I` or `CSI O`, and typed or
-    /// pasted text arrives without the ESC). Mouse reports need no test of their own: they
-    /// are sent on the alt screen only, where the list does not scroll.
-    fn is_report(&self, bytes: &[u8]) -> bool {
-        self.focus_reports.get()
-            && self.focus_report.iter().any(|report| bytes.ends_with(report.as_slice()))
-    }
-
     /// Takes a request of the input element. Returns true when the view has to be drawn
     /// again.
     fn on_input(self: &Rc<Self>, request: InputRequest, cx: &App) -> bool {
         match request {
-            InputRequest::Send(bytes) => {
+            InputRequest::Send { kind, bytes } => {
                 // Bytes the user typed or pasted return a pane that is scrolled up to the
-                // newest output, with its next frame. A report the terminal sends by itself
-                // does not: the user did nothing to the session. (A pane that is at the
-                // bottom has nothing to do: the flag is not set, so that it cannot undo a
-                // scroll that comes later.)
-                let jumps = !self.at_rest.get() && !self.is_report(&bytes);
+                // newest output, with its next frame ([`returns_to_output`]). (A pane that
+                // is at the bottom has nothing to do: the flag is not set, so that it cannot
+                // undo a scroll that comes later.)
+                let jumps = !self.at_rest.get() && returns_to_output(kind);
                 self.send(SessionRequest::Input(bytes), cx);
                 if jumps {
                     self.typed.set(true);
@@ -315,25 +296,35 @@ pub struct SessionView {
     _subscriptions: [Subscription; 4],
 }
 
-/// True when a key press types text: a printable key, alone or with Shift. That is the one
-/// kind of key that goes from the block chrome to the terminal (spec §7.4).
-///
-/// Not text: a chord with Control, Alt, the platform key or Fn (`Ctrl+C` on a focused header
-/// must not interrupt the shell); a key that types nothing (Backspace, Delete, arrows,
-/// function keys); and Enter, Tab and Space, with or without Shift, which are control
-/// characters or activate the focused control.
-pub(super) fn types_text(keystroke: &Keystroke) -> bool {
-    let modifiers = &keystroke.modifiers;
-    if modifiers.control || modifiers.alt || modifiers.platform || modifiers.function {
-        return false;
+/// True when input of `kind` returns a pane that is scrolled up to the newest output (spec
+/// §7.2: typing returns to the bottom). What the user typed or pasted does: a key that
+/// produced bytes, committed text, a paste. What the terminal sends by itself does not: a
+/// focus report (DECSET 1004) when the focus moves to a block header or the window loses the
+/// keyboard. Nor does the mouse: a report names a cell of the screen the user is pointing
+/// at, which is on screen, and moving the list under the pointer would move the cell.
+pub(super) fn returns_to_output(kind: InputKind) -> bool {
+    match kind {
+        InputKind::Key | InputKind::Text | InputKind::Paste => true,
+        InputKind::Mouse | InputKind::Focus => false,
     }
+}
+
+/// True when a key press types text. That is the one kind of key that goes from the block
+/// chrome to the terminal (spec §7.4). `typing` is the terminal's own judgement
+/// ([`TerminalInput::types_text`]), by its host and settings: a printable key alone or with
+/// Shift, and text that AltGr (Windows) or a composing Option (macOS) produced.
+///
+/// Not text: a chord with Control, the platform key or Fn, or with Alt where Alt is Meta
+/// (`Ctrl+C` on a focused header must not interrupt the shell); a key that types nothing
+/// (Backspace, Delete, arrows, function keys); and Enter, Tab and Space, with or without
+/// Shift, which are control characters or activate the focused control.
+pub(super) fn types_text(keystroke: &Keystroke, typing: impl FnOnce(&Keystroke) -> bool) -> bool {
     if matches!(keystroke.key.as_str(), "enter" | "tab" | "space") {
         return false;
     }
     // The text the platform reports for the key, or, for an event that carries none, the
     // text GPUI derives from the key's name.
-    let typed = keystroke.clone().with_simulated_ime().key_char;
-    typed.is_some_and(|text| !text.is_empty() && !text.chars().any(char::is_control))
+    typing(&keystroke.clone().with_simulated_ime())
 }
 
 /// Whether `action` on a block goes to the transport (spec §4.6). `block` is the block as
@@ -367,13 +358,6 @@ impl SessionView {
             pending_paste: RefCell::new(None),
             typed: Cell::new(false),
             at_rest: Cell::new(true),
-            focus_reports: Cell::new(false),
-            focus_report: [true, false].map(|gained| {
-                let reporting = TerminalModes { focus_events: true, ..TerminalModes::default() };
-                let mut report = Vec::new();
-                console_input::encode_focus(gained, &reporting, &mut report);
-                report
-            }),
             sent: Cell::new(0),
             resizes: Cell::new(0),
             input_bytes: Cell::new(0),
@@ -389,6 +373,9 @@ impl SessionView {
             }
         });
         input.set_identity(terminal_id(document), TERMINAL_LABEL);
+        // The headers and controls are tab stops: so is the terminal, first in the order,
+        // so that Shift+Tab from the first header lands on it (spec §7.5).
+        input.set_tab_stop(true);
 
         let focus = input.focus_handle();
         let subscriptions = [
@@ -499,25 +486,13 @@ impl SessionView {
         cx.notify();
     }
 
-    /// Gives the input element the modes it encodes with (spec §5.7).
-    ///
-    /// **Outside the alt screen the mouse mode is withheld.** The input element reports
-    /// mouse cells relative to the pane, which is right on the alt screen, where the
-    /// program's screen is the pane. In the block list the program's screen starts under a
-    /// header, somewhere down a scrolled list: a click would be reported in a cell the
-    /// program did not draw. Wrong coordinates are worse than none, so until the input
-    /// element can be told where the screen is, the wheel scrolls the list there and clicks
-    /// are the view's.
+    /// Gives the input element the modes it encodes with (spec §5.7), as the daemon reported
+    /// them. Where the mouse reports is the frame's: the program's screen, which it gives
+    /// the input element as its grid every frame.
     fn sync_modes(&mut self) {
-        let effective = if self.doc.alt_screen().is_some() {
-            self.modes
-        } else {
-            TerminalModes { mouse: MouseMode::Off, ..self.modes }
-        };
-        if self.applied_modes != Some(effective) {
-            self.applied_modes = Some(effective);
-            self.input.set_modes(effective);
-            self.shared.focus_reports.set(effective.focus_events);
+        if self.applied_modes != Some(self.modes) {
+            self.applied_modes = Some(self.modes);
+            self.input.set_modes(self.modes);
         }
     }
 
@@ -819,7 +794,8 @@ impl SessionView {
     }
 
     /// A key that nothing in the view took, while the focus is on a block header, an action
-    /// or a control. When the key **types text** ([`types_text`]) the user is typing, and
+    /// or a control. When the key **types text** ([`types_text`]; AltGr and a composing
+    /// Option type) the user is typing, and
     /// typing belongs to the terminal (spec §7.4): the terminal gets the focus and the key.
     ///
     /// Every other key does nothing there: Enter and Space activate the focused control, and
@@ -827,7 +803,8 @@ impl SessionView {
     /// a session the user is not looking at the prompt of.
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let terminal = self.input.focus_handle();
-        if terminal.is_focused(window) || !types_text(&event.keystroke) {
+        let typing = |keystroke: &Keystroke| self.input.types_text(keystroke);
+        if terminal.is_focused(window) || !types_text(&event.keystroke, typing) {
             return;
         }
         window.focus(&terminal, cx);
@@ -914,9 +891,11 @@ impl Render for SessionView {
 
 #[cfg(test)]
 mod tests {
+    use console_input::OptionAsMeta;
     use gpui::accesskit::{Action, Node};
 
     use super::*;
+    use crate::input::{HostOs, InputOptions, InputState};
 
     #[test]
     fn the_view_is_a_group_named_as_the_list_of_blocks() {
@@ -973,9 +952,56 @@ mod tests {
         }
     }
 
+    /// `types_text` as a view on `host` with `options` decides it.
+    fn judged_on(host: HostOs, options: InputOptions) -> impl Fn(&Keystroke) -> bool {
+        let state = InputState::new(host, options);
+        move |keystroke| types_text(keystroke, |keystroke| state.types_text(keystroke))
+    }
+
+    fn with_text(keys: &'static str, text: &str) -> Keystroke {
+        let mut keystroke = Keystroke::parse(keys).expect("a keystroke");
+        keystroke.key_char = Some(text.to_owned());
+        keystroke
+    }
+
+    #[test]
+    fn only_user_input_returns_to_the_newest_output() {
+        assert!(returns_to_output(InputKind::Key));
+        assert!(returns_to_output(InputKind::Text));
+        assert!(returns_to_output(InputKind::Paste));
+        assert!(!returns_to_output(InputKind::Mouse), "the pointer's cell stays where it is");
+        assert!(!returns_to_output(InputKind::Focus), "the terminal's own report");
+    }
+
+    /// Text that AltGr (Windows) or a composing Option (macOS) produced is typing, from a
+    /// header as in the terminal (WP M1-22); Alt as Meta, Control, Command and Fn are chords.
+    #[test]
+    fn altgr_and_option_text_types_from_the_chrome() {
+        let windows = judged_on(HostOs::Windows, InputOptions::default());
+        assert!(windows(&with_text("ctrl-alt-q", "@")), "AltGr+Q on a German layout");
+        assert!(windows(&with_text("ctrl-alt-e", "€")));
+        assert!(!windows(&with_text("alt-b", "b")), "Alt is Meta on Windows");
+        assert!(!windows(&with_text("ctrl-alt-q", "\u{11}")), "a control character");
+        let no_altgr = InputOptions { altgr_is_text: false, ..InputOptions::default() };
+        assert!(!judged_on(HostOs::Windows, no_altgr)(&with_text("ctrl-alt-q", "@")));
+        // Control and Alt make AltGr on Windows only.
+        assert!(!judged_on(HostOs::Linux, InputOptions::default())(&with_text("ctrl-alt-q", "@")));
+
+        let composing =
+            InputOptions { option_as_meta: OptionAsMeta::None, ..InputOptions::default() };
+        let mac = judged_on(HostOs::MacOs, composing);
+        assert!(mac(&with_text("alt-b", "∫")), "Option+B composes");
+        assert!(mac(&with_text("alt-shift-2", "€")));
+        assert!(!mac(&with_text("cmd-v", "v")), "Command is a chord");
+        assert!(!mac(&with_text("ctrl-alt-b", "∫")), "Control is a chord");
+        // With Option as Meta (the default) Option+B is a chord.
+        assert!(!judged_on(HostOs::MacOs, InputOptions::default())(&with_text("alt-b", "∫")));
+    }
+
     #[test]
     fn only_keys_that_type_text_go_from_the_chrome_to_the_terminal() {
-        let types = |keys: &'static str| types_text(&Keystroke::parse(keys).expect("a keystroke"));
+        let judge = judged_on(HostOs::Windows, InputOptions::default());
+        let types = |keys: &'static str| judge(&Keystroke::parse(keys).expect("a keystroke"));
 
         // Printable keys, alone or with Shift.
         for keys in ["a", "z", "7", "/", "-", "shift-a", "shift-1", "é"] {
@@ -1015,20 +1041,14 @@ mod tests {
 
         // The platform's text for the key decides, when the event carries it: a control
         // character is not text, whatever the key is called.
-        let mut with_text = Keystroke::parse("x").unwrap();
-        with_text.key_char = Some("\u{3}".to_owned());
-        assert!(!types_text(&with_text));
-        with_text.key_char = Some("ß".to_owned());
-        assert!(types_text(&with_text));
+        assert!(!judge(&with_text("x", "\u{3}")));
+        assert!(judge(&with_text("x", "ß")));
 
-        // A chord stays a chord when the platform reports text for it (Option+B types "∫"
-        // on macOS, Control+Alt+Q types "@" on a German layout): from the chrome only an
-        // unmodified or shifted key is typing.
-        for (keys, text) in [("alt-b", "∫"), ("ctrl-alt-q", "@"), ("cmd-v", "v"), ("ctrl-c", "c")]
-        {
-            let mut chord = Keystroke::parse(keys).unwrap();
-            chord.key_char = Some(text.to_owned());
-            assert!(!types_text(&chord), "{keys} with the text {text:?}");
+        // A chord stays a chord when the platform reports text for it, unless the text is
+        // the work of AltGr or a composing Option
+        // (`altgr_and_option_text_types_from_the_chrome`).
+        for (keys, text) in [("alt-b", "∫"), ("cmd-v", "v"), ("ctrl-c", "c"), ("ctrl-q", "q")] {
+            assert!(!judge(&with_text(keys, text)), "{keys} with the text {text:?}");
         }
     }
 

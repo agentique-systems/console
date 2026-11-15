@@ -210,6 +210,8 @@ pub(super) fn status_line(
         .debug_selector(move || selector)
         .role(role)
         .aria_label(text.to_owned())
+        // Painted over the terminal: a click here is not the program's (spec §5.7).
+        .block_mouse_except_scroll()
         .w_full()
         .flex_none()
         .overflow_hidden()
@@ -242,6 +244,8 @@ pub(super) fn jump_button(
         .role(Role::Button)
         .aria_label(JUMP_LABEL)
         .tab_index(0)
+        // Painted over the terminal: its click is not the program's (spec §5.7).
+        .block_mouse_except_scroll()
         .flex_none()
         .px_2()
         .py_1()

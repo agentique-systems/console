@@ -44,7 +44,7 @@ use super::chrome::{
 };
 use super::convert::CursorLook;
 use super::element::{BuiltFrame, Piece};
-use super::geometry::{Parts, Shape, SizeStep, Units, offset, shows};
+use super::geometry::{Parts, Shape, SizeStep, Units, live_screen, offset, shows};
 use super::options::SessionViewStats;
 use super::transport::SessionRequest;
 use super::view::{BLINK_INTERVAL, MIN_WAKEUP_DELAY, PREMEASURE_PER_FRAME, SessionView, Wakeup};
@@ -244,6 +244,20 @@ struct CursorSpot {
     shown: bool,
 }
 
+/// The program's live screen as this frame shows it: the cell grid the terminal's mouse
+/// reports name (spec §5.7). The alt screen, or the last rows of the active block
+/// ([`live_screen`]).
+#[derive(Debug, Clone, Copy)]
+struct LiveScreen {
+    /// Top edge of the screen's first row, relative to the pane's top edge, in layout units;
+    /// negative when the screen starts above the pane.
+    top: i64,
+    cols: u16,
+    rows: u16,
+    /// The cursor's cell in the screen, when the screen has a cursor.
+    cursor: Option<(u16, u16)>,
+}
+
 /// A terminal region placed in the pane.
 struct PlacedGrid {
     element: AnyElement,
@@ -386,8 +400,8 @@ impl SessionView {
         })
     }
 
-    /// Applies a settled size: the model gets the width and row height, the input element
-    /// the grid, and the daemon one `Resize` (spec §5.5 item 6).
+    /// Applies a settled size: the model gets the width and row height, and the daemon one
+    /// `Resize` (spec §5.5 item 6). The input element gets its grid with every frame.
     fn apply_size(&mut self, pane: PaneSize, metrics: CellMetrics, units: Units, cx: &App) {
         let relayout = self.layout.is_none_or(|old| {
             (old.size.cols, old.size.row, old.size.metrics_key)
@@ -400,7 +414,6 @@ impl SessionView {
             self.probes = None;
         }
         self.layout = Some(Layout { size: pane, metrics, units });
-        self.input.set_grid(size(metrics.cell_width, metrics.line_height), pane.cols, pane.rows);
         if self.sent_size != Some((pane.cols, pane.rows)) {
             self.sent_size = Some((pane.cols, pane.rows));
             self.shared.send(SessionRequest::Resize { cols: pane.cols, rows: pane.rows }, cx);
@@ -574,6 +587,8 @@ impl SessionView {
         let mut reports: Vec<Report> = Vec::new();
         // The cursor, when its row is on screen.
         let mut cursor_at: Option<CursorSpot> = None;
+        // The program's screen, when a row of it is in the plan.
+        let mut screen: Option<LiveScreen> = None;
         let mut max_chrome = 0;
 
         let mut plan = self.doc.frame(now, overdraw);
@@ -617,6 +632,14 @@ impl SessionView {
                 cursor_at = placed.cursor;
                 self.record.alt_screen = Some(Arc::clone(&placed.snapshot));
                 rows_layer.push(placed.element);
+                screen = Some(LiveScreen {
+                    top: 0,
+                    cols: u16::try_from(alt.cols).unwrap_or(u16::MAX),
+                    rows: u16::try_from(alt.rows).unwrap_or(u16::MAX),
+                    cursor: alt.cursor.and_then(|cursor| {
+                        Some((u16::try_from(cursor.col).ok()?, u16::try_from(cursor.row).ok()?))
+                    }),
+                });
             }
         } else {
             // 3b. The blocks, top to bottom from where the plan puts the first one. A block
@@ -802,6 +825,26 @@ impl SessionView {
                             missing: placed.missing,
                         });
                         rows_layer.push(placed.element);
+                        // The block that holds the cursor ends with the program's screen.
+                        // A closed block, or one shown collapsed, has none.
+                        if let Some(cursor) = block.cursor
+                            && !block.lifecycle.is_closed()
+                            && visible.hidden.is_none()
+                            && let Some(live) =
+                                live_screen(block.row_count, cursor.row, layout.size.rows)
+                        {
+                            let rows_down = offset(live.start, visible.rows.start);
+                            let row_units = i64::try_from(row).unwrap_or(i64::MAX);
+                            screen = Some(LiveScreen {
+                                top: top.saturating_add(rows_down.saturating_mul(row_units)),
+                                cols: layout.size.cols,
+                                // At most the screen's rows (`live_screen`).
+                                rows: u16::try_from(live.end - live.start).unwrap_or(u16::MAX),
+                                cursor: u16::try_from(cursor.col)
+                                    .ok()
+                                    .zip(u16::try_from(cursor.row.saturating_sub(live.start)).ok()),
+                            });
+                        }
                     }
                 }
                 if let Some(hidden) = &visible.hidden {
@@ -927,12 +970,28 @@ impl SessionView {
         });
         built.pieces.append(&mut chrome);
 
+        // The mouse reports into the program's screen and nowhere else (spec §5.7): the alt
+        // screen, or the active block's screen down the list. Closed blocks, chrome, and the
+        // gap below the screen are the view's, in every mouse mode.
+        let cell = size(layout.metrics.cell_width, layout.metrics.line_height);
+        match screen {
+            Some(live) => {
+                self.input.set_grid(cell, live.cols, live.rows);
+                self.input.set_grid_origin(Some(point(px(0.), units.to_px(live.top))));
+            }
+            None => self.input.set_grid_origin(None),
+        }
+
         // The input method's window belongs to the cursor's cell; its preedit text is drawn
-        // there (spec §7.4).
-        let cursor_cell = cursor_at.and_then(|spot| {
-            let row = u16::try_from(u64::try_from(spot.top).ok()? / row).ok()?;
-            Some((spot.col, row))
-        });
+        // there (spec §7.4). The cell is counted from the screen's first cell, or from the
+        // pane's top-left corner when no screen is in the plan.
+        let cursor_cell = match screen {
+            Some(live) => live.cursor,
+            None => cursor_at.and_then(|spot| {
+                let row = u16::try_from(u64::try_from(spot.top).ok()? / row).ok()?;
+                Some((spot.col, row))
+            }),
+        };
         self.input.set_cursor_cell(cursor_cell);
         if let Some(composition) = self.input.composition() {
             let (col, top) = cursor_at.map_or((0, 0), |spot| (spot.col, spot.top));

@@ -61,9 +61,10 @@
 //! # What a header offers (spec §4.6)
 //!
 //! Only what the view can stand behind: no Copy command and no Rerun for a command whose
-//! text the model had to cut (it is not the command that ran; a note under the header says
-//! so, and such an action is dropped if it arrives all the same), and no collapse toggle in
-//! the header's actions for a block the model does not collapse.
+//! text the model had to cut (it is not the command that ran; the header's accessible label
+//! and a note under the header say so, and such an action is dropped if it arrives all the
+//! same), and no collapse toggle in the header's actions for a block the model does not
+//! collapse.
 //!
 //! # Size (spec §5.5 item 6)
 //!
@@ -85,29 +86,42 @@
 //! comes back at the position it had.
 //!
 //! The user's input returns to the newest output: what the user typed or pasted while the
-//! pane is scrolled up (a key that produced bytes, committed text, a paste) jumps to the
-//! bottom and follows again. What the terminal sends by itself does not: a focus report
-//! (DECSET 1004) when the focus moves to a block header or the window loses the keyboard,
-//! and mouse reports, leave the pane where the user is reading.
+//! pane is scrolled up (input of kind `Key`, `Text` or `Paste`,
+//! [`InputKind`](crate::input::InputKind)) jumps to the bottom and follows again. What the
+//! terminal sends by itself does not: a focus report (DECSET 1004) when the focus moves to a
+//! block header or the window loses the keyboard. Nor do mouse reports: they name a cell of
+//! the screen under the pointer, which the jump would move away.
 //!
 //! # Keyboard and mouse (spec §7.4, §5.7)
 //!
 //! [`default_key_bindings`] has the key contract. While a block header, an action or a
 //! control has the focus:
 //!
-//! * **a key that types text** (a printable key, alone or with Shift) and **a paste** move
-//!   the focus to the terminal and are delivered there;
+//! * **a key that types text** (a printable key, alone or with Shift, and the text of AltGr
+//!   on Windows or of a composing Option on macOS) and **a paste** move the focus to the
+//!   terminal and are delivered there;
 //! * **Enter and Space** activate the focused control;
-//! * **every other key does nothing**, unless it is bound: a chord with Control, Alt or the
-//!   platform key, a modified Enter, Backspace, Delete, the arrows, the function keys. In
-//!   particular Control+C on a focused header does not interrupt the shell. (Text typed
-//!   with AltGr or Option counts as a chord there; in the terminal it types.)
+//! * **every other key does nothing**, unless it is bound: a chord with Control, the platform
+//!   key, or Alt where Alt is Meta, a modified Enter, Backspace, Delete, the arrows, the
+//!   function keys. In particular Control+C on a focused header does not interrupt the shell.
 //!
-//! **Mouse modes apply on the alt screen only.** The input element reports cells relative to
-//! the pane, which is the program's screen there. In the block list the screen starts under
-//! a header, down a scrolled list, so a report would name the wrong cell; none is sent, the
-//! wheel scrolls the list, and clicks are the view's. (The input element needs an origin
-//! for its grid before this can change.)
+//! The terminal is a tab stop, first in the order: Tab and Shift+Tab walk the terminal, the
+//! headers with their actions, and the view's controls, and Shift+Tab from the first header
+//! lands on the terminal. In the terminal Tab is the session's key; F6 leaves it.
+//!
+//! **Mouse modes report into the program's screen, and only there** (spec §5.7). Every frame
+//! the view gives the input element the screen's cells: the alt screen, or in the block list
+//! the last rows of the block that holds the cursor (as many as the pane has rows, never
+//! starting below the cursor's row). Over those cells, with a mouse mode set and Shift not
+//! held, presses, motion and the wheel are the program's. Everywhere else (a closed block, a
+//! header, the gap below the screen, a status line or the "jump to bottom" button over the
+//! screen) they are the view's: a click is the view's, and **the wheel over a closed block
+//! scrolls the list**. A drag that started on the screen stays the program's when it leaves
+//! the screen: it is reported at the nearest cell, and its release too. When the screen
+//! leaves the plan under a held button, the drag reports nothing more and the release is
+//! reported at the last cell reported. The protocol does not say where the screen starts
+//! inside a running block; after a clear inside a running block, and until the screen
+//! fills again, the view takes it to start higher than it does (WP M1-22 report).
 //!
 //! # Idle (spec §2.4 M-07)
 //!

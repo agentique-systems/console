@@ -1804,3 +1804,134 @@ fn cost_of_a_key_press() {
         assert_eq!(total, PRESSES / 3 * bytes_per_round);
     }
 }
+
+// ---- WP M1-22: typing versus chords, and a grid anywhere ----------------------------------------
+
+/// `InputState::types_text`: the user's intent, by host and settings, whatever the keyboard
+/// mode encodes.
+#[test]
+fn types_text_tells_typing_from_chords() {
+    let with = |keys: &'static str, text: Option<&str>| {
+        let mut keystroke = Keystroke::parse(keys).expect("a keystroke");
+        keystroke.key_char = text.map(str::to_owned);
+        keystroke
+    };
+    let windows = InputState::new(HostOs::Windows, InputOptions::default());
+    assert!(windows.types_text(&with("a", Some("a"))));
+    assert!(windows.types_text(&with("shift-a", Some("A"))));
+    assert!(windows.types_text(&with("space", Some(" "))), "Space is text; the owner judges it");
+    assert!(windows.types_text(&with("ctrl-alt-q", Some("@"))), "AltGr");
+    assert!(!windows.types_text(&with("ctrl-alt-q", None)), "a chord without text");
+    assert!(!windows.types_text(&with("ctrl-c", Some("c"))));
+    assert!(!windows.types_text(&with("alt-b", Some("b"))), "Alt is Meta");
+    assert!(!windows.types_text(&with("win-e", Some("e"))));
+    assert!(!windows.types_text(&with("enter", Some("\r"))), "a control character");
+    assert!(!windows.types_text(&with("f5", None)));
+    // Under a mode that encodes every key, `a` is still typing.
+    let mut kitty = InputState::new(HostOs::Windows, InputOptions::default());
+    kitty.set_modes(TerminalModes { kitty_flags: 15, ..TerminalModes::default() });
+    assert!(kitty.types_text(&with("a", Some("a"))));
+    let no_altgr = InputOptions { altgr_is_text: false, ..InputOptions::default() };
+    assert!(!InputState::new(HostOs::Windows, no_altgr).types_text(&with("ctrl-alt-q", Some("@"))));
+    for host in [HostOs::MacOs, HostOs::Linux] {
+        let state = InputState::new(host, InputOptions::default());
+        assert!(!state.types_text(&with("ctrl-alt-q", Some("@"))), "{host:?}: no AltGr rule");
+        assert!(!state.types_text(&with("alt-b", Some("∫"))), "{host:?}: Option is Meta");
+    }
+    let composing = InputOptions { option_as_meta: OptionAsMeta::None, ..InputOptions::default() };
+    let mac = InputState::new(HostOs::MacOs, composing);
+    assert!(mac.types_text(&with("alt-b", Some("∫"))), "a composing Option types");
+    assert!(!mac.types_text(&with("cmd-b", Some("b"))));
+    assert!(!mac.types_text(&with("fn-b", Some("b"))));
+}
+
+/// The cell coordinates of every SGR report in `out`.
+fn reported_cells(out: &str) -> Vec<(u32, u32)> {
+    out.split("\x1b[<")
+        .filter(|report| !report.is_empty())
+        .map(|report| {
+            let body = report.trim_end_matches(['M', 'm']);
+            let numbers: Vec<u32> = body.split(';').map(|n| n.parse().expect("a number")).collect();
+            assert_eq!(numbers.len(), 3, "{report:?}");
+            (numbers[1], numbers[2])
+        })
+        .collect()
+}
+
+/// True when the 1-based `cell` is a cell of `grid`.
+fn names_a_cell_of(grid: &GridGeometry, (col, row): (u32, u32)) -> bool {
+    (1..=u32::from(grid.cols)).contains(&col) && (1..=u32::from(grid.rows)).contains(&row)
+}
+
+/// A grid anywhere relative to the element: its origin left of or above it, cells of any
+/// size, and sometimes no cells at all (a screen that is not in the element).
+fn any_grid() -> impl Strategy<Value = GridGeometry> {
+    (-2000f32..2000., -2000f32..2000., 1f32..40., 1f32..40., 0u16..300, 0u16..200).prop_map(
+        |(x, y, width, height, cols, rows)| GridGeometry {
+            origin: point(px(x), px(y)),
+            cell: size(px(width), px(height)),
+            cols,
+            rows,
+        },
+    )
+}
+
+fn any_position() -> impl Strategy<Value = Point<Pixels>> {
+    (-3000f32..3000., -3000f32..3000.).prop_map(|(x, y)| point(px(x), px(y)))
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(2000))]
+
+    /// WP M1-22: for an arbitrary origin, cell size and pointer, the reported cell is inside
+    /// the grid or nothing is reported; also when the grid moves or changes size during a
+    /// drag (a list that scrolls, a resize), or loses its cells (the release is then
+    /// reported at the last cell reported, a cell of the grid it was reported in).
+    #[test]
+    fn a_report_names_a_cell_of_the_grid_or_nothing_is_reported(
+        first in any_grid(),
+        second in any_grid(),
+        press in any_position(),
+        moves in prop::collection::vec(any_position(), 0..6),
+        release in any_position(),
+        wheel in any_position(),
+    ) {
+        let mut m = Mouse::new(MouseMode::AnyEvent, true);
+        let at = |grid: GridGeometry, position| PointerAt {
+            position,
+            modifiers: NO_MODS,
+            hovered: true,
+            grid,
+        };
+        let (_, out) = m.press(LEFT, at(first, press));
+        let over = first.cell_at(press);
+        prop_assert_eq!(!out.is_empty(), over.is_some(), "{:?}", out);
+        for cell in reported_cells(&out) {
+            prop_assert!(names_a_cell_of(&first, cell), "{:?} of {:?}", cell, first);
+            prop_assert_eq!(over.map(|(c, r)| (u32::from(c) + 1, u32::from(r) + 1)), Some(cell));
+        }
+        for position in moves {
+            let (_, out) = m.motion(at(second, position));
+            for cell in reported_cells(&out) {
+                prop_assert!(names_a_cell_of(&second, cell), "{:?} of {:?}", cell, second);
+            }
+        }
+        let (_, out) = m.release(LEFT, at(second, release));
+        let second_has_cells = second.cols > 0 && second.rows > 0;
+        for cell in reported_cells(&out) {
+            let in_grid = if second_has_cells {
+                names_a_cell_of(&second, cell)
+            } else {
+                names_a_cell_of(&first, cell)
+            };
+            prop_assert!(in_grid, "{:?}: {:?} then {:?}", cell, first, second);
+        }
+        let mut out = Vec::new();
+        m.state.scroll(ScrollDelta::Lines(point(0., 1.)), &at(second, wheel), &mut out);
+        let out = String::from_utf8_lossy(&out).into_owned();
+        prop_assert_eq!(!out.is_empty(), second.cell_at(wheel).is_some(), "{:?}", out);
+        for cell in reported_cells(&out) {
+            prop_assert!(names_a_cell_of(&second, cell), "{:?} of {:?}", cell, second);
+        }
+    }
+}
