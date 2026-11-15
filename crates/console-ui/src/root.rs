@@ -1,13 +1,34 @@
-//! The root view of the main window: the placeholder application shell (spec §4.1) and what
-//! the window knows about its daemon (spec §6.1, §7.1).
+//! The root view of the main window: the application shell (spec §4.1), what the window knows
+//! about its daemon (spec §6.1, §7.1), and the window's terminal session (spec §4.1, §4.5).
+//!
+//! # The terminal session
+//!
+//! When the window's connection has a shell ([`Connector::shell`](crate::daemon::Connector)),
+//! the connection worker creates a session (or attaches to the one the window showed, as
+//! long as the same daemon still has it) and the root view shows it in a
+//! [`SessionView`] in the content region. The root view is the pane's owner
+//! (`console_ui::session`, "What the owner does"): it creates the view with a
+//! [`DaemonTransport`](crate::daemon::DaemonTransport), installs the view's key bindings,
+//! asks the user about a paste that needs confirmation, and performs the block actions
+//! (a rerun is typed at the prompt and never submitted; a command is copied).
+//!
+//! The status bar shows the session's state, integration, flags, and input that was not
+//! typed ([`session_label`]); when the session is lost or has ended it offers to start a new
+//! one. Closing the window detaches and never ends the session (spec §4.5).
 
+use console_domain::DocumentId;
 use console_protocol::Channel;
 use gpui::{
-    App, Div, Entity, FontWeight, Role, SharedString, Stateful, Subscription, Window, div,
-    prelude::*, px, rgb,
+    App, ClipboardItem, Div, Entity, Focusable, FontWeight, Global, Role, SharedString, Stateful,
+    Subscription, Window, div, prelude::*, px, rgb,
 };
 
-use crate::daemon::{DaemonConnection, DaemonStatus, ToyState, toy_label};
+use crate::blocks::BlockAction;
+use crate::daemon::{
+    DaemonConnection, DaemonStatus, TerminalShown, ToyState, session_label, toy_label,
+};
+use crate::input::PasteRisk;
+use crate::session::{SessionView, SessionViewOptions, default_key_bindings};
 
 /// Stable identifiers of the shell elements.
 ///
@@ -32,7 +53,32 @@ pub mod a11y_id {
     pub const DAEMON_STATUS: &str = "console.status-bar.daemon";
     /// A warning about the daemon inside the status bar; present only while one applies.
     pub const DAEMON_WARNING: &str = "console.status-bar.warning";
+    /// The pane of the terminal session inside the content region; present once the window
+    /// has a session to show.
+    pub const SESSION: &str = "console.content.session";
+    /// The session's status inside the status bar: state, integration, flags.
+    pub const SESSION_STATUS: &str = "console.status-bar.session";
+    /// The button that starts a new session; present while the session is lost or ended.
+    pub const NEW_SESSION: &str = "console.status-bar.new-session";
+    /// The question about a paste that needs confirmation; present while one waits.
+    pub const PASTE_QUESTION: &str = "console.status-bar.paste";
+    /// The button that pastes the text in question.
+    pub const PASTE_CONFIRM: &str = "console.status-bar.paste.confirm";
+    /// The button that drops the text in question.
+    pub const PASTE_CANCEL: &str = "console.status-bar.paste.cancel";
 }
+
+/// The label of the button that starts a new session.
+pub const NEW_SESSION_LABEL: &str = "Start a new session";
+/// The label of the button that answers a paste question with yes.
+pub const PASTE_CONFIRM_LABEL: &str = "Paste";
+/// The label of the button that answers a paste question with no.
+pub const PASTE_CANCEL_LABEL: &str = "Do not paste";
+
+/// Marks an application whose session view key bindings are installed.
+struct SessionKeysBound;
+
+impl Global for SessionKeysBound {}
 
 /// Placeholder palette. Themes are a later milestone; these values only have to keep the
 /// text readable (contrast above 7:1 against the backgrounds).
@@ -61,6 +107,12 @@ pub struct ShellText {
     pub toy: String,
     /// The warning line, while a warning applies.
     pub warning: Option<&'static str>,
+    /// The session status line ([`session_label`]); `None` for a window without a session.
+    pub session: Option<String>,
+    /// Whether the "start a new session" button is shown.
+    pub offer_new_session: bool,
+    /// The question about a paste that waits for the user's answer.
+    pub paste_question: Option<String>,
 }
 
 impl ShellText {
@@ -73,7 +125,28 @@ impl ShellText {
         toy_live: bool,
         warning: Option<&'static str>,
     ) -> Self {
-        Self { status: status.label(), toy: toy_label(toy, toy_live), warning }
+        Self {
+            status: status.label(),
+            toy: toy_label(toy, toy_live),
+            warning,
+            session: None,
+            offer_new_session: false,
+            paste_question: None,
+        }
+    }
+}
+
+/// The question for a paste that needs the user's answer (spec §7.4, §13.2 "Paste").
+#[must_use]
+pub fn paste_question(text: &str, reason: PasteRisk) -> String {
+    match reason {
+        PasteRisk::MultiLine => {
+            let lines = text.lines().count().max(2);
+            format!(
+                "The paste has {lines} lines, and the shell would run each line as it arrives. \
+                 Paste it?"
+            )
+        }
     }
 }
 
@@ -86,10 +159,16 @@ pub struct RootView {
     channel: Channel,
     /// `None`: the window was started without a daemon connection.
     connection: Option<Entity<DaemonConnection>>,
+    /// The view of the session, and the document it shows.
+    session: Option<(DocumentId, Entity<SessionView>)>,
+    /// What the last block action did, when there is something to say.
+    notice: Option<String>,
     shown: ShellText,
     renders: u64,
     /// Redraws the window when the connection has something new to show.
     _connection_changed: Option<Subscription>,
+    /// Redraws the window when the session view changes (a paste question).
+    _session_changed: Option<Subscription>,
 }
 
 impl RootView {
@@ -105,12 +184,105 @@ impl RootView {
     ) -> Self {
         let connection_changed =
             connection.as_ref().map(|connection| cx.observe(connection, |_, _, cx| cx.notify()));
+        if connection.as_ref().is_some_and(|c| c.read(cx).terminal().is_some())
+            && !cx.has_global::<SessionKeysBound>()
+        {
+            // Scoped to the session view's key context; installed once per application.
+            cx.bind_keys(default_key_bindings());
+            cx.set_global(SessionKeysBound);
+        }
         Self {
             channel,
             connection,
+            session: None,
+            notice: None,
             shown: ShellText::default(),
             renders: 0,
             _connection_changed: connection_changed,
+            _session_changed: None,
+        }
+    }
+
+    /// The view of the window's terminal session, once it has one (spec §4.1).
+    #[must_use]
+    pub fn session_view(&self) -> Option<&Entity<SessionView>> {
+        self.session.as_ref().map(|(_, view)| view)
+    }
+
+    /// Shows the session the connection names, in a new view when it is another one than the
+    /// view shows. A session that is lost or starting names no new document: the last view
+    /// stays, with what it showed.
+    fn sync_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(connection) = self.connection.clone() else { return };
+        let Some(document) = connection.read(cx).terminal().and_then(TerminalShown::document)
+        else {
+            return;
+        };
+        if self.session.as_ref().is_some_and(|(shown, _)| *shown == document) {
+            return;
+        }
+        let transport = connection.read(cx).transport(document);
+        let options = SessionViewOptions::default();
+        let view =
+            cx.new(|cx| SessionView::new(document, Box::new(transport), options, window, cx));
+        connection.update(cx, |connection, cx| connection.attach_view(document, &view, cx));
+        self._session_changed = Some(cx.observe(&view, |_, _, cx| cx.notify()));
+        // The keyboard goes to the new terminal, inside this window only.
+        let focus = view.read(cx).focus_handle(cx);
+        window.defer(cx, move |window, cx| window.focus(&focus, cx));
+        self.session = Some((document, view));
+    }
+
+    /// Performs the block actions the session view sent (spec §4.6): a rerun types the
+    /// command at the prompt, as a paste, and never submits it; a copy writes the clipboard.
+    fn perform_actions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(connection) = self.connection.clone() else { return };
+        let actions = connection.update(cx, |connection, _| connection.take_actions());
+        for (document, block, action) in actions {
+            let Some((_, view)) = self.session.as_ref().filter(|(shown, _)| *shown == document)
+            else {
+                continue;
+            };
+            let command = view
+                .read(cx)
+                .document()
+                .block(block)
+                .and_then(|block| block.command.as_ref())
+                .and_then(|meta| meta.command.clone());
+            self.notice = match (action, command) {
+                (BlockAction::Rerun, Some(command)) => {
+                    let view = view.clone();
+                    window.defer(cx, move |window, cx| {
+                        view.update(cx, |view, cx| view.paste(&command, window, cx));
+                    });
+                    None
+                }
+                (BlockAction::CopyCommand, Some(command)) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(command));
+                    Some("command copied".to_owned())
+                }
+                (BlockAction::Rerun | BlockAction::CopyCommand, None) => {
+                    Some("the block has no command".to_owned())
+                }
+                (BlockAction::CopyOutput, _) => Some("copying output is not available yet".into()),
+                (BlockAction::Bookmark, _) => Some("bookmarks are not available yet".to_owned()),
+                (BlockAction::Export, _) => Some("export is not available yet".to_owned()),
+                (BlockAction::ToggleCollapse, _) => continue,
+            };
+        }
+    }
+
+    /// Starts a new session in place of one that is lost, could not be started, or has ended:
+    /// what the "start a new session" button does.
+    pub fn start_new_session(&mut self, cx: &mut Context<Self>) {
+        if let Some(connection) = &self.connection {
+            connection.update(cx, |connection, _| connection.start_new_session());
+        }
+    }
+
+    fn answer_paste(&mut self, paste: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((_, view)) = &self.session {
+            view.update(cx, |view, cx| view.confirm_paste(paste, window, cx));
         }
     }
 
@@ -159,25 +331,54 @@ impl RootView {
 
     /// The text this frame shows, from the connection as it is now.
     fn text(&self, cx: &App) -> ShellText {
-        match &self.connection {
-            Some(connection) => {
-                let connection = connection.read(cx);
-                ShellText::of(
-                    connection.status(),
-                    connection.toy(),
-                    connection.toy_is_live(),
-                    connection.warning(),
-                )
+        let Some(connection) = &self.connection else {
+            return ShellText::of(&DaemonStatus::Offline, None, false, None);
+        };
+        let connection = connection.read(cx);
+        let mut text = ShellText::of(
+            connection.status(),
+            connection.toy(),
+            connection.toy_is_live(),
+            connection.warning(),
+        );
+        if let Some(terminal) = connection.terminal() {
+            let mut terminal = terminal.clone();
+            terminal.refused_inputs = connection.refused_inputs();
+            let mut label = session_label(&terminal);
+            if let Some(notice) = &self.notice {
+                label.push_str("; ");
+                label.push_str(notice);
             }
-            None => ShellText::of(&DaemonStatus::Offline, None, false, None),
+            text.session = Some(label);
+            text.offer_new_session = terminal.offers_new_session();
         }
+        text.paste_question = self.session.as_ref().and_then(|(_, view)| {
+            view.read(cx).pending_paste().map(|paste| paste_question(&paste.text, paste.reason))
+        });
+        text
     }
 }
 
 impl Render for RootView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_session(window, cx);
+        self.perform_actions(window, cx);
         self.shown = self.text(cx);
         self.renders += 1;
+        let session = self.session.as_ref().map(|(_, view)| view.clone());
+        let new_session =
+            cx.listener(|root, _: &gpui::ClickEvent, _, cx| root.start_new_session(cx));
+        let paste = cx.listener(|root, _: &gpui::ClickEvent, window, cx| {
+            root.answer_paste(true, window, cx);
+        });
+        let no_paste = cx.listener(|root, _: &gpui::ClickEvent, window, cx| {
+            root.answer_paste(false, window, cx);
+        });
+        let actions = StatusActions {
+            new_session: Box::new(new_session),
+            paste: Box::new(paste),
+            no_paste: Box::new(no_paste),
+        };
         div()
             .size_full()
             .flex()
@@ -185,9 +386,69 @@ impl Render for RootView {
             .bg(rgb(color::SURFACE))
             .text_color(rgb(color::TEXT))
             .text_sm()
-            .child(div().flex().flex_1().min_h_0().child(sidebar()).child(content(&self.shown)))
-            .child(status_bar(&self.shown))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(sidebar())
+                    .child(content(&self.shown).children(session.map(session_pane))),
+            )
+            .child(status_bar(&self.shown, status_controls(&self.shown, actions)))
     }
+}
+
+/// A click handler of the status bar.
+type OnClick = Box<dyn Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static>;
+
+/// What the status bar's buttons do.
+struct StatusActions {
+    new_session: OnClick,
+    paste: OnClick,
+    no_paste: OnClick,
+}
+
+/// The pane of the terminal session: it takes the room the content region has left.
+fn session_pane(view: Entity<SessionView>) -> Stateful<Div> {
+    identified(a11y_id::SESSION).flex_1().min_h_0().relative().overflow_hidden().child(view)
+}
+
+/// A button of the status bar (spec §7.5): a tab stop with a role and a name, activated by
+/// a click, Enter or Space.
+fn status_button(id: &'static str, label: &'static str, on_click: OnClick) -> Stateful<Div> {
+    labelled(id, Role::Button, label)
+        .tab_index(0)
+        .flex_none()
+        .px_1()
+        .border_1()
+        .border_color(rgb(color::BORDER))
+        .rounded_sm()
+        .on_click(on_click)
+        .child(label)
+}
+
+/// The status bar's session part: the session status, the offer of a new session, the paste
+/// question with its two answers. They go before the daemon's status.
+fn status_controls(text: &ShellText, actions: StatusActions) -> Vec<Stateful<Div>> {
+    let mut controls = Vec::new();
+    if let Some(question) = &text.paste_question {
+        controls.push(text_node(a11y_id::PASTE_QUESTION, question.clone()).min_w_0().truncate());
+        controls.push(status_button(a11y_id::PASTE_CONFIRM, PASTE_CONFIRM_LABEL, actions.paste));
+        controls.push(status_button(a11y_id::PASTE_CANCEL, PASTE_CANCEL_LABEL, actions.no_paste));
+    }
+    if let Some(session) = &text.session {
+        controls.push(session_status(session.clone()));
+    }
+    if text.offer_new_session {
+        controls.push(status_button(a11y_id::NEW_SESSION, NEW_SESSION_LABEL, actions.new_session));
+    }
+    controls
+}
+
+/// The session status, as text (spec §7.5: no colour-only status). It is built from daemon
+/// data through bounded, sanitised text ([`session_label`]) and clipped to its box.
+fn session_status(text: String) -> Stateful<Div> {
+    text_node(a11y_id::SESSION_STATUS, text).flex_1().min_w_0().truncate()
 }
 
 /// An element with one stable name for GPUI, for assistive technology and for tests; see
@@ -250,25 +511,28 @@ fn sidebar_heading() -> Stateful<Div> {
         .child(TEXT)
 }
 
-/// The content region: the docked panes of the active view (spec §4.1). Until sessions exist
-/// it shows the daemon-owned toy resource.
+/// The content region: the docked panes of the active view (spec §4.1): the daemon-owned toy
+/// resource, and below it the terminal session, once the window has one.
 fn content(text: &ShellText) -> Stateful<Div> {
     labelled(a11y_id::CONTENT, Role::Main, "Content")
         .flex_1()
         .min_w_0()
         .p_2()
+        .flex()
+        .flex_col()
+        .gap_1()
         .child(toy_resource(text))
 }
 
 /// The toy resource: value and sequence number, as text (spec §6.5).
 fn toy_resource(text: &ShellText) -> Stateful<Div> {
-    text_node(a11y_id::TOY, text.toy.clone())
+    text_node(a11y_id::TOY, text.toy.clone()).flex_none()
 }
 
-/// The status bar across the bottom of the window (spec §4.1): a warning about the daemon, if
-/// one applies, and the connection status. The bar has the status role, whose content
-/// assistive technology treats as advisory information that changes.
-fn status_bar(text: &ShellText) -> Stateful<Div> {
+/// The status bar across the bottom of the window (spec §4.1): the session's `controls`, a
+/// warning about the daemon, if one applies, and the connection status. The bar has the status
+/// role, whose content assistive technology treats as advisory information that changes.
+fn status_bar(text: &ShellText, controls: Vec<Stateful<Div>>) -> Stateful<Div> {
     labelled(a11y_id::STATUS_BAR, Role::Status, "Status bar")
         .h(px(STATUS_BAR_HEIGHT))
         .flex_none()
@@ -281,6 +545,7 @@ fn status_bar(text: &ShellText) -> Stateful<Div> {
         .border_t_1()
         .border_color(rgb(color::BORDER))
         .overflow_hidden()
+        .children(controls)
         .children(text.warning.map(daemon_warning))
         .child(daemon_status(text))
 }
@@ -372,7 +637,7 @@ mod tests {
 
     #[test]
     fn status_bar_is_a_status_region() {
-        let bar = status_bar(&text(&DaemonStatus::Offline, None));
+        let bar = status_bar(&text(&DaemonStatus::Offline, None), Vec::new());
         assert_node(&bar, a11y_id::STATUS_BAR, Role::Status, "Status bar");
     }
 
@@ -454,7 +719,7 @@ mod tests {
         let mut status = daemon_status(&shown);
         assert_eq!(status.style().overflow.x, Some(Overflow::Hidden));
         assert_eq!(status.style().overflow.y, Some(Overflow::Hidden));
-        let mut bar = status_bar(&shown);
+        let mut bar = status_bar(&shown, Vec::new());
         assert_eq!(bar.style().overflow.x, Some(Overflow::Hidden));
         assert_eq!(bar.style().overflow.y, Some(Overflow::Hidden));
     }

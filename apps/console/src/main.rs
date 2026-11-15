@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 use anyhow::Context as _;
 use clap::Parser;
+use console_domain::{ExecEnv, LaunchSpec};
 use console_protocol::Channel;
 use console_ui::{AppOptions, DaemonLaunch, WindowPlacement};
 
@@ -76,7 +77,26 @@ fn main() -> anyhow::Result<()> {
         std::process::exit(code);
     }
     let options = AppOptions::from(Cli::parse());
+    if options.daemon != DaemonLaunch::Offline {
+        // The window's terminal runs the user's default profile's shell (spec §4.1, §10.5).
+        // Detection reads files and the registry only; it starts nothing.
+        console_ui::daemon::set_default_shell(default_shell(&console_platform::profiles::detect()));
+    }
     console_ui::run(options).context("Console could not start its window")
+}
+
+/// The launch spec of the detected default profile, when it names a program with an absolute
+/// path (spec §10.5: a host profile always does; a WSL profile names its distribution and its
+/// shell is read there, spec §6.8).
+fn default_shell(detection: &console_platform::profiles::Detection) -> Option<LaunchSpec> {
+    let id = detection.default_id.as_deref()?;
+    let profile = detection.profiles.iter().find(|profile| profile.id == id)?;
+    let launch = &profile.launch;
+    let usable = match launch.env {
+        ExecEnv::Host => std::path::Path::new(&launch.program).is_absolute(),
+        ExecEnv::Wsl { .. } => true,
+    };
+    usable.then(|| launch.clone())
 }
 
 #[cfg(test)]
@@ -209,6 +229,64 @@ mod tests {
         assert!(!summary.contains("--no-activate"));
         assert!(!summary.contains("--avoid-primary-display"));
         assert!(summary.contains("--no-daemon"));
+    }
+
+    fn profile(id: &str, launch: LaunchSpec) -> console_platform::profiles::DetectedProfile {
+        use console_platform::profiles::{DetectedProfile, ProfileSource, ShellFamily};
+        DetectedProfile {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            family: ShellFamily::Other,
+            source: ProfileSource::HostShell,
+            launch,
+            version: None,
+            hidden: false,
+            note: None,
+        }
+    }
+
+    fn launch(env: ExecEnv, program: &str) -> LaunchSpec {
+        LaunchSpec {
+            env,
+            program: program.to_owned(),
+            args: Vec::new(),
+            cwd: None,
+            env_overrides: Vec::new(),
+        }
+    }
+
+    /// The window's terminal runs the default profile's shell, by absolute path (spec §4.1).
+    #[test]
+    fn the_terminal_runs_the_default_profiles_shell() {
+        use console_platform::profiles::Detection;
+        let absolute = if cfg!(windows) { "C:\\Windows\\System32\\cmd.exe" } else { "/bin/sh" };
+        let detection = Detection {
+            profiles: vec![
+                profile("host:other", launch(ExecEnv::Host, "/usr/bin/other")),
+                profile("host:default", launch(ExecEnv::Host, absolute)),
+            ],
+            default_id: Some("host:default".to_owned()),
+            warnings: Vec::new(),
+        };
+        assert_eq!(default_shell(&detection), Some(launch(ExecEnv::Host, absolute)));
+
+        // No default, or a default without an absolute program: no shell, no session.
+        let none = Detection { default_id: None, ..detection.clone() };
+        assert_eq!(default_shell(&none), None);
+        let relative = Detection {
+            profiles: vec![profile("host:rel", launch(ExecEnv::Host, "cmd.exe"))],
+            default_id: Some("host:rel".to_owned()),
+            warnings: Vec::new(),
+        };
+        assert_eq!(default_shell(&relative), None);
+        // A WSL profile names its distribution; its shell is read there (spec §6.8).
+        let wsl = launch(ExecEnv::Wsl { distro: "Ubuntu".into() }, "");
+        let detection = Detection {
+            profiles: vec![profile("wsl:Ubuntu", wsl.clone())],
+            default_id: Some("wsl:Ubuntu".to_owned()),
+            warnings: Vec::new(),
+        };
+        assert_eq!(default_shell(&detection), Some(wsl));
     }
 
     /// Spec §6.7: an executable that may start the daemon runs the broker hook before
