@@ -32,12 +32,12 @@ nothing running.
 | WP | Title | Model | Depends | State |
 |---|---|---|---|---|
 | M0-01 | Salvage audit (read-only) | opus | — | **merged** (2a3e244): `docs/progress/salvage.md`, deletion order S1–S14 |
-| M0-02 | Contracts: domain, client and host protocols, codec benchmark | opus | — | DONE; independent review running |
+| M0-02 | Contracts: domain, client and host protocols, codec benchmark | opus | — | review 1: CHANGES_REQUIRED (host credit could block control; resume after daemon restart could re-run a handed-over run; validation gaps); fix round 1 running |
 | M0-03 | `cargo xtask remote`: EC2 build farm, images, guardrails | opus | — | dispatched |
-| M0-04 | Spike K: kernel loops, kernel channel, contract suite | opus | — | dispatched |
+| M0-04 | Spike K: kernel loops, kernel channel, contract suite | opus | — | round 1 PARTIAL: PowerShell 7 and 5.1 **Full** (via `PSConsoleHostReadLine`, 21/21 contract tests, Defender clean, M-05 p50 0.3–1 ms indicative); Git Bash **Prompt** (MSYS2 cannot open inherited handles; only named pipes). Round 2 running: close channel inheritance to child programs (rebind). Pending: Linux bash/zsh/fish/pwsh, EC2 Windows policies and configs; then independent review |
 | M0-05 | Spike V: emulator library | opus | — | round 1 PARTIAL: libghostty-vt 58/59 vs alacritty 55/59, far less memory, parser 9× faster, but output path 23 MiB/s (per-cell FFI). Lead: libghostty-vt provisionally, if bulk row read fixes the output path and Linux passes. Round 2 running (bulk read, XTVERSION). Then independent review of the FFI layer |
 | M0-06 | Spike E part 1: ConPTY fidelity | opus | — | **merged** (dbe9786), PARTIAL as planned: pinned ConPTY passes every §5.8 case; marker = `OSC n ; ASCII ST`; pending: kernel suite through both builds (after M0-04), EC2 in-box run |
-| M0-07 | Retire the WMI broker (S1) and `console-wsl-host` (S2); WMI hygiene rule | opus | M0-01 | DONE; independent review running |
+| M0-07 | Retire the WMI broker (S1) and `console-wsl-host` (S2); WMI hygiene rule | opus | M0-01 | review: APPROVE_WITH_FOLLOWUPS; fix round 1 running (lost `create()` coverage, Defender refusal must not read as job refusal, hygiene false negative/positives) |
 | M0-08 | Store skeleton: C-2.0 schema, output chunks, line index, crash safety | opus | M0-02, M0-07 | briefed |
 | M0-09 | Daemon and client core on C-2.0; retire v1 runtime (S7, S9, client S10) | opus | M0-02, M0-07, M0-03 | briefed |
 
@@ -58,6 +58,18 @@ session), daemon skeleton with autostart and detachment, pinned GPUI window, ben
 1. Spec §21 product decisions. Default: the spec's proposed answers; licence stays
    `MIT OR Apache-2.0` as in `Cargo.toml`; elevated profiles after the beta security review;
    minimum OS Windows 10 22H2, macOS 13, Linux glibc baseline set in M0.
+2. Spec clarifications where the spec is silent (default: adopt; recorded in ADRs): output line
+   indexes count 16 KiB segments that carry a "continues" flag (§7.4, bounded memory §10.3);
+   background and startup output are fetched by cell (§7.4); malformed requests are answered
+   `Unsupported` (§7.3 has no "invalid" code); insert, move, and submit carry no revision
+   (§7.3 "where they edit"); rows erased by ED 2 before scrolling off are not run output, a
+   "cleared here" marker is (§5.3).
+3. Spec changes from Spike K (need the human's approval; default meanwhile: proceed as proposed):
+   Git Bash and other MSYS2/Cygwin shells on Windows run at **Prompt** level (add to §13.6);
+   §4.3 gains `init` (host → shell) and an in-band hello marker so startup output ends at a
+   byte position, and `rebind` (fresh non-inheritable channel handles on Windows); the kernel
+   adds each run's text to the shell's history itself; type-ahead is counted in the start
+   marker; `Interrupted` is decided by the host.
 
 ## EC2 resources alive
 
