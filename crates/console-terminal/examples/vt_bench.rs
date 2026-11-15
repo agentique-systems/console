@@ -1,31 +1,34 @@
-//! Measurements for the VT-library comparison (ADR-011, spec §12.1, brief M0-03).
+//! Measurements for Spike V (spec §19.2): both emulator libraries through the same adapter API
+//! ([`Emulator`]), on the same inputs.
 //!
-//! Run it with `scripts/cargo-slot run -p console-terminal --example vt_bench` (add
-//! `--features ghostty` to include that backend). Optional argument: megabytes of plain ASCII
-//! to feed (default 64). The numbers go into `docs/progress/spikes/M0-03-vt.md` together with
-//! the build profile they were taken with.
+//! ```text
+//! pwsh scripts/cargo-slot.ps1 run -p console-terminal --features ghostty --example vt_bench [MiB]
+//! ```
 //!
-//! Heap numbers come from a counting global allocator, so they cover Rust allocations only.
-//! Process numbers (private bytes, working set) are read with PowerShell where it exists and
-//! cover everything, including memory a native library allocates itself.
+//! `MiB` is the size of the plain-text input (default 32); the SGR-heavy and the TUI inputs are
+//! half of it. Numbers depend on the build profile, which the output names; throughput taken on
+//! a shared desktop machine is indicative only.
+//!
+//! Memory is reported three ways, because the libraries allocate differently:
+//!
+//! * **Rust heap**: a counting global allocator. It sees everything `alacritty_terminal` and the
+//!   adapter allocate, and nothing libghostty-vt allocates (its own allocator).
+//! * **libghostty-vt pages**: what the library reports for its screens
+//!   (`GHOSTTY_TERMINAL_DATA_MEMORY_USAGE`).
+//! * **Process resident memory**: `/proc/self/status` (`VmRSS`) on Linux, the `tasklist`
+//!   working set on Windows; it covers every allocator.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::process::Command;
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use console_terminal::{Chunk, MarkerScanner, ScreenOptions, VtScreen};
+use console_terminal::{Emulator, OutputEvent, ScreenOptions, VtScreen};
 
-/// Counts live and peak heap bytes of the Rust allocator.
+/// Counts live heap bytes of the Rust allocator.
 struct Counting;
 
 static LIVE: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
-
-fn grew(bytes: usize) {
-    let live = LIVE.fetch_add(bytes, Ordering::Relaxed) + bytes;
-    PEAK.fetch_max(live, Ordering::Relaxed);
-}
 
 // SAFETY: every method forwards to `System` with the caller's arguments unchanged and only
 // adds bookkeeping, so the `GlobalAlloc` contract is upheld by `System`.
@@ -34,7 +37,7 @@ unsafe impl GlobalAlloc for Counting {
         // SAFETY: the caller upholds the contract of `GlobalAlloc::alloc`.
         let pointer = unsafe { System.alloc(layout) };
         if !pointer.is_null() {
-            grew(layout.size());
+            LIVE.fetch_add(layout.size(), Ordering::Relaxed);
         }
         pointer
     }
@@ -50,7 +53,7 @@ unsafe impl GlobalAlloc for Counting {
         let new_pointer = unsafe { System.realloc(pointer, layout, new_size) };
         if !new_pointer.is_null() {
             LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
-            grew(new_size);
+            LIVE.fetch_add(new_size, Ordering::Relaxed);
         }
         new_pointer
     }
@@ -59,46 +62,47 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
-fn live() -> usize {
+fn heap() -> usize {
     LIVE.load(Ordering::Relaxed)
 }
 
-/// `(working set, private bytes)` of this process, if PowerShell can be asked.
-fn process_memory() -> Option<(u64, u64)> {
-    let script = format!(
-        "$p = Get-Process -Id {}; \"$($p.WorkingSet64) $($p.PrivateMemorySize64)\"",
-        std::process::id()
-    );
-    let output =
-        Command::new("powershell").args(["-NoProfile", "-Command", &script]).output().ok()?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    let mut numbers = text.split_whitespace().map(str::parse::<u64>);
-    Some((numbers.next()?.ok()?, numbers.next()?.ok()?))
+/// Resident memory of this process in bytes, if the platform offers it without extra tools.
+fn resident() -> Option<u64> {
+    match std::env::consts::OS {
+        "linux" => {
+            let status = std::fs::read_to_string("/proc/self/status").ok()?;
+            let line = status.lines().find(|line| line.starts_with("VmRSS:"))?;
+            let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+            Some(kib * 1024)
+        }
+        "windows" => {
+            // `tasklist` ships with Windows; "Mem Usage" is the working set in KiB.
+            let system = std::env::var_os("SystemRoot")?;
+            let tool = std::path::Path::new(&system).join("System32").join("tasklist.exe");
+            let filter = format!("PID eq {}", std::process::id());
+            let output = std::process::Command::new(tool)
+                .args(["/FI", &filter, "/FO", "CSV", "/NH"])
+                .output()
+                .ok()?;
+            let text = String::from_utf8_lossy(&output.stdout);
+            let field = text.trim().rsplit("\",\"").next()?;
+            let digits: String = field.chars().filter(char::is_ascii_digit).collect();
+            Some(digits.parse::<u64>().ok()? * 1024)
+        }
+        _ => None,
+    }
 }
 
 fn mib(bytes: f64) -> f64 {
     bytes / (1024.0 * 1024.0)
 }
 
-fn report_memory(label: &str, heap_before: usize, process_before: Option<(u64, u64)>) {
-    let heap = live() as f64 - heap_before as f64;
-    print!("  {label}: rust heap {:+.2} MiB", mib(heap));
-    if let (Some((ws_before, private_before)), Some((ws, private))) =
-        (process_before, process_memory())
-    {
-        print!(
-            ", private bytes {:+.2} MiB, working set {:+.2} MiB",
-            mib(private as f64 - private_before as f64),
-            mib(ws as f64 - ws_before as f64)
-        );
-    } else {
-        print!(", process memory not available");
-    }
-    println!();
+fn kib(bytes: f64) -> f64 {
+    bytes / 1024.0
 }
 
 /// `megabytes` of 78 printable characters per line plus CR LF.
-fn ascii_lines(megabytes: usize) -> Vec<u8> {
+fn plain_lines(megabytes: usize) -> Vec<u8> {
     let target = megabytes * 1024 * 1024;
     let mut data = Vec::with_capacity(target + 80);
     let mut line = 0usize;
@@ -117,138 +121,230 @@ fn sgr_lines(megabytes: usize) -> Vec<u8> {
     let target = megabytes * 1024 * 1024;
     let mut data = Vec::with_capacity(target + 256);
     let mut line = 0usize;
+    let mut text = String::new();
     while data.len() < target {
+        text.clear();
         for word in 0..8 {
             let color = (line * 7 + word * 13) % 256;
-            let piece = match word % 4 {
-                0 => format!("\x1b[38;5;{color}mword{word}\x1b[0m "),
-                1 => format!("\x1b[1;3{}mbold{word}\x1b[22;39m ", color % 8),
-                2 => format!("\x1b[38;2;{color};{};90mrgb{word}\x1b[m ", 255 - color),
-                _ => format!("\x1b[4;48;5;{color}mline{word}\x1b[0m "),
+            // Writing to a String cannot fail.
+            let _ = match word % 4 {
+                0 => write!(text, "\x1b[38;5;{color}mword{word}\x1b[0m "),
+                1 => write!(text, "\x1b[1;3{}mbold{word}\x1b[22;39m ", color % 8),
+                2 => write!(text, "\x1b[38;2;{color};{};90mrgb{word}\x1b[m ", 255 - color),
+                _ => write!(text, "\x1b[4;48;5;{color}mline{word}\x1b[0m "),
             };
-            data.extend_from_slice(piece.as_bytes());
         }
-        data.extend_from_slice(b"\r\n");
+        text.push_str("\r\n");
+        data.extend_from_slice(text.as_bytes());
         line += 1;
     }
     data
 }
 
-/// Feeds `data` in 64 KiB pieces, harvesting after each, and returns megabytes per second.
-fn throughput<S: VtScreen>(data: &[u8]) -> Result<(f64, usize), String> {
-    let mut screen = S::new(80, 24, ScreenOptions::default()).map_err(|e| e.to_string())?;
-    let mut harvested = 0;
-    let start = Instant::now();
-    for piece in data.chunks(64 * 1024) {
-        let mut rest = piece;
-        while !rest.is_empty() {
-            let used = screen.feed(rest);
-            rest = &rest[used..];
-            harvested += screen.take_scrolled_rows().rows.len();
-            drop(screen.take_replies());
+/// Full-screen frames of a cursor-addressed program on the alternate screen (like `htop`):
+/// every row is positioned with CUP and drawn in a few colours; frames are bracketed by
+/// synchronized-output marks.
+fn tui_frames(megabytes: usize, cols: usize, rows: usize) -> Vec<u8> {
+    let target = megabytes * 1024 * 1024;
+    let mut data = b"\x1b[?1049h\x1b[?25l".to_vec();
+    let mut frame = 0usize;
+    let mut text = String::new();
+    while data.len() < target {
+        text.clear();
+        text.push_str("\x1b[?2026h");
+        for row in 0..rows {
+            let _ = write!(text, "\x1b[{};1H", row + 1);
+            let bar = (frame * 3 + row * 7) % (cols - 20);
+            let _ = write!(
+                text,
+                "\x1b[1;3{}m{:>4}\x1b[0m \x1b[42m{}\x1b[0m{} {:>5.1}%",
+                row % 8,
+                row * 17 + frame % 100,
+                " ".repeat(bar),
+                " ".repeat(cols - 20 - bar),
+                (frame + row) as f64 / 10.0 % 100.0
+            );
+            text.push_str("\x1b[K");
         }
+        text.push_str("\x1b[?2026l");
+        data.extend_from_slice(text.as_bytes());
+        frame += 1;
     }
-    let seconds = start.elapsed().as_secs_f64();
-    Ok((mib(data.len() as f64) / seconds, harvested))
+    data.extend_from_slice(b"\x1b[?25h\x1b[?1049l");
+    data
 }
 
-fn bench_backend<S: VtScreen>(name: &str, ascii: &[u8], sgr: &[u8]) -> Result<(), String> {
-    println!("backend: {name}");
-
-    // 1. Many lightweight instances (spec §12.1): 1,000 screens of 80x24.
-    let heap_before = live();
-    let process_before = process_memory();
+/// Feeds `data` in 64 KiB writes the way a session host does (feed, take output, take
+/// replies) and returns MiB/s and the number of output lines.
+fn throughput<S: VtScreen>(data: &[u8], cols: u16, rows: u16) -> Result<(f64, usize), String> {
+    let mut emulator: Emulator<S> =
+        Emulator::new(cols, rows, ScreenOptions::default()).map_err(|e| e.to_string())?;
+    let mut lines = 0;
     let start = Instant::now();
-    let mut screens = Vec::with_capacity(1000);
-    for _ in 0..1000 {
-        screens.push(S::new(80, 24, ScreenOptions::default()).map_err(|e| e.to_string())?);
-    }
-    let created = start.elapsed();
-    println!(
-        "  create 1,000 screens of 80x24: {:.2} ms total, {:.1} us each",
-        created.as_secs_f64() * 1e3,
-        created.as_secs_f64() * 1e6 / 1000.0
-    );
-    report_memory("1,000 idle screens", heap_before, process_before);
-    for screen in &mut screens {
-        screen.feed_all(b"$ echo hello\r\nhello\r\n");
-    }
-    report_memory("1,000 screens after two lines each", heap_before, process_before);
-    for screen in &mut screens {
-        for _ in 0..40 {
-            screen.feed_all(b"a line that scrolls off the top of the screen\r\n");
-        }
-        drop(screen.take_scrolled_rows());
-    }
-    report_memory("1,000 screens after 40 more lines each (scrolled)", heap_before, process_before);
-    drop(screens);
-    report_memory("after dropping them", heap_before, process_before);
-
-    // 2. Throughput.
-    let (speed, rows) = throughput::<S>(ascii)?;
-    println!(
-        "  plain ASCII lines, {:.0} MiB: {speed:.1} MiB/s ({rows} rows harvested)",
-        mib(ascii.len() as f64)
-    );
-    let (speed, rows) = throughput::<S>(sgr)?;
-    println!(
-        "  SGR-heavy lines, {:.0} MiB: {speed:.1} MiB/s ({rows} rows harvested)",
-        mib(sgr.len() as f64)
-    );
-
-    // 3. Memory growth of one screen after 100,000 lines with harvesting.
-    let mut screen = S::new(80, 24, ScreenOptions::default()).map_err(|e| e.to_string())?;
-    screen.feed_all(b"warm up\r\n");
-    let heap_before = live();
-    let process_before = process_memory();
-    let mut harvested = 0;
-    let mut line = String::new();
-    for index in 0..100_000 {
-        use std::fmt::Write as _;
-        line.clear();
-        // Writing to a String cannot fail.
-        let _ = write!(line, "line {index:06} of the sustained output test, 80 columns wide\r\n");
-        screen.feed_all(line.as_bytes());
-        if index % 64 == 63 {
-            harvested += screen.take_scrolled_rows().rows.len();
+    for write in data.chunks(64 * 1024) {
+        let mut rest = write;
+        while !rest.is_empty() {
+            let used = emulator.feed(rest);
+            rest = &rest[used..];
+            lines += emulator
+                .take_output()
+                .iter()
+                .filter(|event| matches!(event, OutputEvent::Line(_)))
+                .count();
+            drop(emulator.take_replies());
         }
     }
-    harvested += screen.take_scrolled_rows().rows.len();
-    println!("  100,000 lines through one screen: {harvested} rows harvested");
-    report_memory("growth after 100,000 lines", heap_before, process_before);
+    lines += emulator.finish_run().len();
+    let seconds = start.elapsed().as_secs_f64();
+    Ok((mib(data.len() as f64) / seconds, lines))
+}
+
+/// Mean time of a full screen update and of an update after one changed row.
+fn screen_update_cost<S: VtScreen>(cols: u16, rows: u16) -> Result<(f64, f64), String> {
+    let mut emulator: Emulator<S> =
+        Emulator::new(cols, rows, ScreenOptions::default()).map_err(|e| e.to_string())?;
+    let line = "x".repeat(usize::from(cols) - 1);
+    for row in 0..rows {
+        emulator.feed_all(format!("\x1b[{};1H\x1b[3{}m{line}", row + 1, row % 8).as_bytes());
+    }
+    const ROUNDS: u32 = 200;
+    let start = Instant::now();
+    for round in 0..ROUNDS {
+        emulator.resize(cols, rows + (round % 2) as u16);
+        drop(emulator.take_output());
+        drop(emulator.take_screen_update());
+    }
+    let full = start.elapsed().as_secs_f64() / f64::from(ROUNDS);
+    emulator.resize(cols, rows);
+    drop(emulator.take_screen_update());
+    let start = Instant::now();
+    for round in 0..ROUNDS {
+        let row = round % u32::from(rows) + 1;
+        emulator.feed_all(format!("\x1b[{row};1H{}", round % 10).as_bytes());
+        drop(emulator.take_screen_update());
+    }
+    let partial = start.elapsed().as_secs_f64() / f64::from(ROUNDS);
+    Ok((full, partial))
+}
+
+/// Memory of `count` idle emulators of one size.
+fn idle_memory<S: VtScreen>(
+    cols: u16,
+    rows: u16,
+    count: usize,
+    library: impl Fn(&Emulator<S>) -> Option<(u64, u64)>,
+) -> Result<(), String> {
+    let heap_before = heap();
+    let resident_before = resident();
+    let start = Instant::now();
+    let mut emulators = Vec::with_capacity(count);
+    for _ in 0..count {
+        let emulator: Emulator<S> =
+            Emulator::new(cols, rows, ScreenOptions::default()).map_err(|e| e.to_string())?;
+        emulators.push(emulator);
+    }
+    let created = start.elapsed().as_secs_f64();
+    let per = |bytes: f64| kib(bytes / count as f64);
+    let mut line = format!(
+        "  {count} idle {cols}x{rows}: create {:.1} us each; Rust heap {:.1} KiB each",
+        created * 1e6 / count as f64,
+        per(heap() as f64 - heap_before as f64)
+    );
+    if let Some((virtual_bytes, resident_bytes)) = library(&emulators[0]) {
+        let _ = write!(
+            line,
+            "; library pages {:.1} KiB virtual, {:.1} KiB resident each",
+            kib(virtual_bytes as f64),
+            kib(resident_bytes as f64)
+        );
+    }
+    if let (Some(before), Some(after)) = (resident_before, resident()) {
+        let _ =
+            write!(line, "; process resident {:.1} KiB each", per(after as f64 - before as f64));
+    }
+    println!("{line}");
+
+    // The same emulators after a short command each (output that scrolled off and was taken).
+    for emulator in &mut emulators {
+        for index in 0..u32::from(rows) * 2 {
+            emulator.feed_all(format!("line {index} of a short command's output\r\n").as_bytes());
+        }
+        drop(emulator.take_output());
+    }
+    let mut line = format!(
+        "  ... after {} lines each: Rust heap {:.1} KiB each",
+        u32::from(rows) * 2,
+        per(heap() as f64 - heap_before as f64)
+    );
+    if let Some((virtual_bytes, resident_bytes)) = library(&emulators[0]) {
+        let _ = write!(
+            line,
+            "; library pages {:.1} KiB virtual, {:.1} KiB resident each",
+            kib(virtual_bytes as f64),
+            kib(resident_bytes as f64)
+        );
+    }
+    if let (Some(before), Some(after)) = (resident_before, resident()) {
+        let _ =
+            write!(line, "; process resident {:.1} KiB each", per(after as f64 - before as f64));
+    }
+    println!("{line}");
+    Ok(())
+}
+
+fn bench<S: VtScreen>(
+    name: &str,
+    inputs: &[(&str, &[u8], u16, u16)],
+    library: impl Fn(&Emulator<S>) -> Option<(u64, u64)> + Copy,
+) -> Result<(), String> {
+    println!("library: {name}");
+    idle_memory::<S>(80, 24, 200, library)?;
+    idle_memory::<S>(200, 50, 200, library)?;
+    for (label, data, cols, rows) in inputs {
+        let (speed, lines) = throughput::<S>(data, *cols, *rows)?;
+        println!(
+            "  {label}, {:.0} MiB at {cols}x{rows}: {speed:.1} MiB/s ({lines} output lines)",
+            mib(data.len() as f64)
+        );
+    }
+    for (cols, rows) in [(80, 24), (200, 50)] {
+        let (full, partial) = screen_update_cost::<S>(cols, rows)?;
+        println!(
+            "  screen update {cols}x{rows}: full {:.1} us, one changed row {:.1} us",
+            full * 1e6,
+            partial * 1e6
+        );
+    }
     Ok(())
 }
 
 fn main() -> Result<(), String> {
-    let megabytes = std::env::args().nth(1).and_then(|arg| arg.parse().ok()).unwrap_or(64);
-    let profile = if cfg!(debug_assertions) { "debug assertions on" } else { "optimized" };
-    println!("vt_bench: {megabytes} MiB of plain ASCII, build with {profile}");
-
-    let ascii = ascii_lines(megabytes);
-    let sgr = sgr_lines((megabytes / 4).max(1));
-
-    // The marker scanner alone, which sits in front of every backend (spec §5.3).
-    for (label, data) in [("plain ASCII", &ascii), ("SGR-heavy", &sgr)] {
-        let mut scanner = MarkerScanner::default();
-        let start = Instant::now();
-        let mut vt_bytes = 0usize;
-        for piece in data.chunks(64 * 1024) {
-            for chunk in scanner.feed(piece) {
-                if let Chunk::Vt(bytes) = chunk {
-                    vt_bytes += bytes.len();
-                }
-            }
-        }
-        let seconds = start.elapsed().as_secs_f64();
-        println!(
-            "scanner alone, {label}: {:.0} MiB/s ({vt_bytes} VT bytes)",
-            mib(data.len() as f64) / seconds
-        );
-    }
+    let megabytes = std::env::args().nth(1).and_then(|arg| arg.parse().ok()).unwrap_or(32);
+    println!(
+        "vt_bench: debug assertions {}, {} {}",
+        if cfg!(debug_assertions) { "on" } else { "off" },
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    let plain = plain_lines(megabytes);
+    let sgr = sgr_lines((megabytes / 2).max(1));
+    let tui = tui_frames((megabytes / 2).max(1), 120, 40);
+    // The same plain text on the alternate screen: rows scroll off without becoming output, so
+    // this measures the library's parser and screen alone, without the output path.
+    let mut alt_plain = b"\x1b[?1049h".to_vec();
+    alt_plain.extend_from_slice(&plain);
+    let inputs: [(&str, &[u8], u16, u16); 4] = [
+        ("plain text lines", &plain, 80, 24),
+        ("SGR-heavy lines", &sgr, 80, 24),
+        ("cursor-addressed TUI frames", &tui, 120, 40),
+        ("plain text lines on the alternate screen (no output)", &alt_plain, 80, 24),
+    ];
 
     #[cfg(feature = "alacritty")]
-    bench_backend::<console_terminal::AlacrittyScreen>("alacritty_terminal 0.26.0", &ascii, &sgr)?;
+    bench::<console_terminal::AlacrittyScreen>("alacritty_terminal 0.26.0", &inputs, |_| None)?;
     #[cfg(feature = "ghostty")]
-    bench_backend::<console_terminal::GhosttyScreen>("libghostty-vt 1.0.1", &ascii, &sgr)?;
+    bench::<console_terminal::GhosttyScreen>("libghostty-vt 1.0.1", &inputs, |emulator| {
+        emulator.screen().library_memory().map(|m| (m.virtual_bytes, m.resident_bytes))
+    })?;
     Ok(())
 }

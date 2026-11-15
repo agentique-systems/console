@@ -197,6 +197,45 @@ fn cell_field<T: Default>(cell: ffi::Cell, data: i32) -> Option<T> {
     (result == ffi::SUCCESS).then_some(out)
 }
 
+/// The fields of a raw cell that every cell needs, read with one call.
+struct CellFields {
+    wide: i32,
+    tag: i32,
+    has_styling: bool,
+    codepoint: u32,
+}
+
+impl CellFields {
+    fn read(cell: ffi::Cell) -> Option<Self> {
+        let mut fields = CellFields { wide: 0, tag: 0, has_styling: false, codepoint: 0 };
+        let keys = [
+            ffi::cell_data::WIDE,
+            ffi::cell_data::CONTENT_TAG,
+            ffi::cell_data::HAS_STYLING,
+            ffi::cell_data::CODEPOINT,
+        ];
+        let mut values: [*mut c_void; 4] = [
+            (&raw mut fields.wide).cast(),
+            (&raw mut fields.tag).cast(),
+            (&raw mut fields.has_styling).cast(),
+            (&raw mut fields.codepoint).cast(),
+        ];
+        // SAFETY: `keys` and `values` both hold four entries; each value points to the output
+        // type screen.h documents for its key (`GhosttyCellWide`, `GhosttyCellContentTag`,
+        // `bool`, `uint32_t`), and all four outlive the call.
+        let result = unsafe {
+            ffi::ghostty_cell_get_multi(
+                cell,
+                keys.len(),
+                keys.as_ptr(),
+                values.as_mut_ptr(),
+                ptr::null_mut(),
+            )
+        };
+        (result == ffi::SUCCESS).then_some(fields)
+    }
+}
+
 /// Attributes that make a cell visible even when it holds a space.
 const VISIBLE_ATTRS: Attrs = Attrs::INVERSE
     .union(Attrs::UNDERLINE)
@@ -217,13 +256,14 @@ fn read_cell(source: &mut impl CellSource, marks: &mut Vec<char>) -> Option<Cell
         blank: true,
     };
     let Some(cell) = source.raw() else { return Some(blank) };
-    let wide = match cell_field::<i32>(cell, ffi::cell_data::WIDE) {
-        Some(ffi::wide::SPACER_TAIL | ffi::wide::SPACER_HEAD) => return None,
-        Some(ffi::wide::WIDE) => true,
+    let Some(fields) = CellFields::read(cell) else { return Some(blank) };
+    let wide = match fields.wide {
+        ffi::wide::SPACER_TAIL | ffi::wide::SPACER_HEAD => return None,
+        ffi::wide::WIDE => true,
         _ => false,
     };
-    let tag = cell_field::<i32>(cell, ffi::cell_data::CONTENT_TAG).unwrap_or(0);
-    let mut style = if cell_field::<bool>(cell, ffi::cell_data::HAS_STYLING).unwrap_or(false) {
+    let tag = fields.tag;
+    let mut style = if fields.has_styling {
         source.style().map(|style| convert_style(&style)).unwrap_or_default()
     } else {
         Style::default()
@@ -253,9 +293,9 @@ fn read_cell(source: &mut impl CellSource, marks: &mut Vec<char>) -> Option<Cell
             }
             ' '
         }
-        _ => match cell_field::<u32>(cell, ffi::cell_data::CODEPOINT) {
-            Some(0) | None => ' ',
-            Some(codepoint) => char::from_u32(codepoint).unwrap_or(char::REPLACEMENT_CHARACTER),
+        _ => match fields.codepoint {
+            0 => ' ',
+            codepoint => char::from_u32(codepoint).unwrap_or(char::REPLACEMENT_CHARACTER),
         },
     };
     let blank = base == ' '
@@ -811,5 +851,27 @@ mod tests {
         let screen = GhosttyScreen::new(80, 24, ScreenOptions::default()).unwrap();
         let memory = screen.library_memory().unwrap();
         assert!(memory.pages >= 1 && memory.resident_bytes > 0, "{memory:?}");
+    }
+
+    /// Spec §10.3: the library's scrollback is drained after every piece, so its pages do not
+    /// grow with sustained output (they live outside the Rust heap, which the counting
+    /// allocator tests in `tests/bounded.rs` measure).
+    #[test]
+    fn library_memory_stays_flat_under_sustained_output() {
+        let mut screen = GhosttyScreen::new(80, 24, ScreenOptions::default()).unwrap();
+        let line = b"\x1b[31ma line of sustained output\x1b[0m that scrolls off the top\r\n";
+        let mut feed = |count: usize| {
+            for _ in 0..count {
+                screen.feed_all(line);
+                drop(screen.take_scrolled_rows());
+            }
+            screen.library_memory().unwrap()
+        };
+        let warm = feed(1_000);
+        let after = feed(50_000);
+        assert!(
+            after.resident_bytes <= warm.resident_bytes && after.pages <= warm.pages,
+            "before {warm:?}, after {after:?}"
+        );
     }
 }

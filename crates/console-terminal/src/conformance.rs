@@ -492,8 +492,10 @@ pub(crate) fn reflow_keeps_rows_on_screen<S: VtScreen>() -> CaseResult {
     let out = s.take_output();
     ensure!(
         out.is_empty() && s.open_line().is_none(),
-        "narrowing output {:?} although 2 rows were blank",
-        shape_of(&out)
+        "narrowing moved rows off the screen although 2 rows were blank (output {:?}, line in \
+         progress {:?})",
+        shape_of(&out),
+        s.open_line().map(|line| line.text.clone())
     );
     ensure_eq!(
         shape(&rows_of(&s)),

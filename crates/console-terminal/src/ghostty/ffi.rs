@@ -318,6 +318,13 @@ unsafe extern "C" {
 
     // screen.h
     pub(crate) fn ghostty_cell_get(cell: Cell, data: i32, out: *mut c_void) -> GResult;
+    pub(crate) fn ghostty_cell_get_multi(
+        cell: Cell,
+        count: usize,
+        keys: *const i32,
+        values: *mut *mut c_void,
+        out_written: *mut usize,
+    ) -> GResult;
     pub(crate) fn ghostty_row_get(row: RowValue, data: i32, out: *mut c_void) -> GResult;
 
     // render.h
