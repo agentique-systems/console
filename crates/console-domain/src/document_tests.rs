@@ -1,0 +1,565 @@
+//! Tests for documents: cell operations, runs and their order of execution, immutability of
+//! finished runs, and replicas built from snapshots and deltas (spec §2.3, §3.6, §4.5, §7.4).
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use proptest::prelude::*;
+
+use super::*;
+use crate::run::RunOrigin;
+
+fn doc() -> Document {
+    Document::new(DocumentId::new(), SurfaceId::new())
+}
+
+fn cwd() -> Option<EnvPath> {
+    Some(EnvPath::Host(PathBuf::from("C:\\src")))
+}
+
+fn command(d: &Document, id: CellId) -> CommandCell {
+    match &d.cell(id).unwrap().kind {
+        CellKind::Command(c) => c.clone(),
+        other => panic!("not a command cell: {other:?}"),
+    }
+}
+
+/// Appends a command and starts its run as execution `n`.
+fn started(d: &mut Document, kernel: KernelSessionId, n: u64) -> (CellId, RunId) {
+    let (cell, run) = (CellId::new(), RunId::new());
+    d.append_command(cell, run, kernel, format!("echo {n}"), RunOrigin::User).unwrap();
+    d.start_run(run, n, Timestamp(10 * n), cwd(), true).unwrap();
+    (cell, run)
+}
+
+#[test]
+fn every_operation_is_one_delta_with_the_next_sequence_number() {
+    let mut d = doc();
+    let a = CellId::new();
+    let first = d.insert_cell(a, None, NewCell::Markdown("# Deploy".into())).unwrap();
+    assert_eq!(first.seq, 1);
+    let second = d.edit_cell(a, 1, "# Deploy staging".into()).unwrap();
+    assert_eq!(second.seq, 2);
+    assert_eq!(d.seq(), 2);
+    assert_eq!(d.cell(a).unwrap().revision, 2);
+}
+
+#[test]
+fn a_command_is_editable_until_its_first_run_then_edits_make_a_draft() {
+    // Spec §2.3, §3.6 "Edit and run": every run keeps the exact text it ran.
+    let mut d = doc();
+    let kernel = KernelSessionId::new();
+    let cell = CellId::new();
+    d.insert_cell(cell, None, NewCell::Command("cargo test".into())).unwrap();
+    d.edit_cell(cell, 1, "cargo test --all".into()).unwrap();
+    assert_eq!(command(&d, cell).text, "cargo test --all");
+    assert_eq!(command(&d, cell).draft, None);
+
+    let first = RunId::new();
+    d.run_cell(cell, 2, first, kernel, RunOrigin::User).unwrap();
+    d.edit_cell(cell, 3, "cargo test parser".into()).unwrap();
+    let c = command(&d, cell);
+    assert_eq!(
+        (c.text.as_str(), c.draft.as_deref()),
+        ("cargo test --all", Some("cargo test parser"))
+    );
+
+    let second = RunId::new();
+    d.run_cell(cell, 4, second, kernel, RunOrigin::User).unwrap();
+    let c = command(&d, cell);
+    assert_eq!(c.text, "cargo test parser");
+    assert_eq!(c.draft, None);
+    assert_eq!(c.runs, vec![first, second]);
+    assert_eq!(d.run(first).unwrap().submitted_text, "cargo test --all");
+    assert_eq!(d.run(second).unwrap().submitted_text, "cargo test parser");
+
+    // Editing back to the current text drops the draft.
+    d.edit_cell(cell, 5, "other".into()).unwrap();
+    d.edit_cell(cell, 6, "cargo test parser".into()).unwrap();
+    assert_eq!(command(&d, cell).draft, None);
+}
+
+#[test]
+fn a_stale_revision_is_rejected_and_changes_nothing() {
+    // Spec §7.3: edits carry a revision; a stale one is rejected.
+    let mut d = doc();
+    let cell = CellId::new();
+    d.insert_cell(cell, None, NewCell::Command("ls".into())).unwrap();
+    d.edit_cell(cell, 1, "ls -la".into()).unwrap();
+    let before = d.clone();
+    assert_eq!(
+        d.edit_cell(cell, 1, "dir".into()),
+        Err(DocumentError::StaleRevision { expected: 1, actual: 2 })
+    );
+    assert_eq!(
+        d.delete_cell(cell, 1),
+        Err(DocumentError::StaleRevision { expected: 1, actual: 2 })
+    );
+    assert_eq!(
+        d.run_cell(cell, 7, RunId::new(), KernelSessionId::new(), RunOrigin::User),
+        Err(DocumentError::StaleRevision { expected: 7, actual: 2 })
+    );
+    assert_eq!(d, before);
+}
+
+#[test]
+fn cells_insert_and_move_anywhere_without_touching_runs() {
+    let mut d = doc();
+    let kernel = KernelSessionId::new();
+    let (ran, run) = started(&mut d, kernel, 1);
+    let (a, b) = (CellId::new(), CellId::new());
+    d.insert_cell(a, None, NewCell::Markdown("intro".into())).unwrap();
+    d.insert_cell(b, Some(a), NewCell::Command("pwd".into())).unwrap();
+    let order: Vec<_> = d.cells().iter().map(|c| c.id).collect();
+    assert_eq!(order, vec![a, b, ran]);
+    let run_before = d.run(run).unwrap().clone();
+    let revision = d.cell(ran).unwrap().revision;
+    d.move_cell(ran, None).unwrap();
+    d.move_cell(a, Some(b)).unwrap();
+    let order: Vec<_> = d.cells().iter().map(|c| c.id).collect();
+    assert_eq!(order, vec![ran, b, a]);
+    assert_eq!(d.run(run), Some(&run_before), "moving never changes a run (spec §3.6)");
+    assert_eq!(d.cell(ran).unwrap().revision, revision);
+    assert!(d.move_cell(a, Some(a)).is_err());
+    let stranger = CellId::new();
+    assert_eq!(d.move_cell(a, Some(stranger)), Err(DocumentError::CellNotFound(stranger)));
+}
+
+#[test]
+fn output_and_system_cells_are_not_editable_and_markdown_does_not_run() {
+    let mut d = doc();
+    let kernel = KernelSessionId::new();
+    let (out, notice, md) = (CellId::new(), CellId::new(), CellId::new());
+    d.append_output_cell(out, kernel, Timestamp(1)).unwrap();
+    d.append_notice(notice, SystemNotice::KernelRestarted { kernel_session: kernel }).unwrap();
+    d.insert_cell(md, None, NewCell::Markdown("notes".into())).unwrap();
+    assert_eq!(d.edit_cell(out, 1, "x".into()), Err(DocumentError::WrongCellKind(out)));
+    assert_eq!(d.edit_cell(notice, 1, "x".into()), Err(DocumentError::WrongCellKind(notice)));
+    assert_eq!(
+        d.run_cell(md, 1, RunId::new(), kernel, RunOrigin::User),
+        Err(DocumentError::WrongCellKind(md))
+    );
+}
+
+#[test]
+fn a_cell_with_an_active_run_cannot_be_deleted() {
+    let mut d = doc();
+    let kernel = KernelSessionId::new();
+    let (cell, run) = started(&mut d, kernel, 1);
+    let revision = d.cell(cell).unwrap().revision;
+    assert_eq!(
+        d.delete_cell(cell, revision),
+        Err(DocumentError::WrongRunStatus { run, status: RunStatus::Running })
+    );
+    d.finish_run(run, RunStatus::Succeeded, Timestamp(20), cwd(), false).unwrap();
+    d.delete_cell(cell, revision).unwrap();
+    assert!(d.cell(cell).is_none());
+    assert!(d.run(run).is_none(), "the cell's runs go with it");
+}
+
+#[test]
+fn execution_numbers_increase_and_one_run_runs_at_a_time() {
+    // Spec §3.6: sequential per kernel session; numbers in the order runs started.
+    let mut d = doc();
+    let kernel = KernelSessionId::new();
+    let (_, first) = started(&mut d, kernel, 1);
+    let (cell, second) = (CellId::new(), RunId::new());
+    d.append_command(cell, second, kernel, "b".into(), RunOrigin::User).unwrap();
+    assert_eq!(
+        d.start_run(second, 2, Timestamp(30), cwd(), true),
+        Err(DocumentError::ExecutionOrder(second)),
+        "another run of this kernel session is running"
+    );
+    d.finish_run(first, RunStatus::from_exit_code(0), Timestamp(25), cwd(), false).unwrap();
+    assert_eq!(
+        d.start_run(second, 1, Timestamp(30), cwd(), true),
+        Err(DocumentError::ExecutionOrder(second))
+    );
+    d.start_run(second, 2, Timestamp(30), cwd(), true).unwrap();
+    // Another kernel session numbers its runs independently (a restart starts again at 1).
+    let restarted = KernelSessionId::new();
+    let (_, other) = started(&mut d, restarted, 1);
+    assert_eq!(d.run(other).unwrap().execution_number, Some(1));
+}
+
+#[test]
+fn a_finished_run_never_changes_except_by_losing_output() {
+    // Spec P-06 and §10.3.
+    let mut d = doc();
+    let kernel = KernelSessionId::new();
+    let (_, run) = started(&mut d, kernel, 1);
+    let size = OutputSize { lines: 3, bytes: 30, longest_line_cells: 12, first_line: 0 };
+    d.grow_output(OutputSource::Run(run), size).unwrap();
+    d.finish_run(run, RunStatus::Failed(101), Timestamp(40), cwd(), false).unwrap();
+    let finished = d.run(run).unwrap().clone();
+
+    assert!(d.finish_run(run, RunStatus::Succeeded, Timestamp(41), cwd(), false).is_err());
+    let grown = OutputSize { lines: 4, ..size };
+    assert_eq!(
+        d.grow_output(OutputSource::Run(run), grown),
+        Err(DocumentError::OutputChange(OutputSource::Run(run)))
+    );
+    assert_eq!(d.run(run), Some(&finished));
+
+    d.remove_output(OutputSource::Run(run), 2).unwrap();
+    assert_eq!(d.run(run).unwrap().output.first_line, 2);
+    assert!(d.remove_output(OutputSource::Run(run), 1).is_err(), "removed lines never return");
+    assert!(d.remove_output(OutputSource::Run(run), 4).is_err(), "past the last line");
+
+    // A replica refuses a delta that changes a finished run in any other way.
+    let mut replica = Document::from_snapshot(d.snapshot()).unwrap();
+    let tampered = Run { status: RunStatus::Succeeded, ..d.run(run).unwrap().clone() };
+    let delta = Delta {
+        document: d.id(),
+        seq: d.seq() + 1,
+        changes: vec![DocumentChange::RunUpdated(tampered)],
+    };
+    assert_eq!(replica.apply(&delta), Err(DocumentError::FinishedRun(run)));
+}
+
+#[test]
+fn a_run_that_never_started_ends_interrupted_or_is_withdrawn() {
+    // Spec §4.5 rule 3 and §3.6 "No hidden replay".
+    let mut d = doc();
+    let kernel = KernelSessionId::new();
+    let (cell, dispatched) = (CellId::new(), RunId::new());
+    d.append_command(cell, dispatched, kernel, "a".into(), RunOrigin::User).unwrap();
+    assert!(d.finish_run(dispatched, RunStatus::Succeeded, Timestamp(5), None, false).is_err());
+    d.finish_run(dispatched, RunStatus::Interrupted, Timestamp(5), None, false).unwrap();
+    assert!(d.run(dispatched).unwrap().never_started());
+
+    let queued = RunId::new();
+    let revision = d.cell(cell).unwrap().revision;
+    d.run_cell(cell, revision, queued, kernel, RunOrigin::User).unwrap();
+    d.remove_run(queued).unwrap();
+    assert!(d.run(queued).is_none());
+    assert_eq!(command(&d, cell).runs, vec![dispatched]);
+    assert_eq!(
+        d.remove_run(dispatched),
+        Err(DocumentError::WrongRunStatus { run: dispatched, status: RunStatus::Interrupted })
+    );
+}
+
+#[test]
+fn background_output_cells_grow_until_sealed() {
+    // Spec §4.5 rule 2: background output goes to an Output cell, one per burst.
+    let mut d = doc();
+    let kernel = KernelSessionId::new();
+    let cell = CellId::new();
+    d.append_output_cell(cell, kernel, Timestamp(7)).unwrap();
+    let size = OutputSize { lines: 1, bytes: 4, longest_line_cells: 4, first_line: 0 };
+    d.grow_output(OutputSource::Cell(cell), size).unwrap();
+    d.seal_output(cell).unwrap();
+    assert!(d.cell(cell).unwrap().output().unwrap().sealed);
+    assert!(d.grow_output(OutputSource::Cell(cell), OutputSize { lines: 2, ..size }).is_err());
+    assert!(d.seal_output(cell).is_err());
+    d.remove_output(OutputSource::Cell(cell), 1).unwrap();
+
+    // Startup output is a System cell that holds output the same way (spec §4.4 item 7).
+    let startup = CellId::new();
+    let held = OutputCell {
+        kernel_session: kernel,
+        started_at: Timestamp(1),
+        output: OutputSize::default(),
+        sealed: false,
+    };
+    d.append_notice(startup, SystemNotice::StartupOutput(held)).unwrap();
+    d.grow_output(OutputSource::Cell(startup), size).unwrap();
+    d.seal_output(startup).unwrap();
+}
+
+#[test]
+fn replicas_reject_gaps_and_foreign_deltas() {
+    let mut d = doc();
+    let mut replica = Document::from_snapshot(d.snapshot()).unwrap();
+    let one = d.insert_cell(CellId::new(), None, NewCell::Markdown("a".into())).unwrap();
+    let two = d.insert_cell(CellId::new(), None, NewCell::Markdown("b".into())).unwrap();
+    assert_eq!(replica.apply(&two), Err(DocumentError::OutOfSequence { expected: 1, got: 2 }));
+    let foreign = Delta { document: DocumentId::new(), ..one.clone() };
+    assert_eq!(replica.apply(&foreign), Err(DocumentError::WrongDocument));
+    replica.apply(&one).unwrap();
+    replica.apply(&two).unwrap();
+    assert_eq!(replica, d);
+}
+
+#[test]
+fn snapshots_with_inconsistent_runs_are_refused() {
+    let mut d = doc();
+    let kernel = KernelSessionId::new();
+    let (cell, run) = started(&mut d, kernel, 1);
+    let good = d.snapshot();
+    assert_eq!(Document::from_snapshot(good.clone()).as_ref(), Ok(&d));
+
+    let mut orphan = good.clone();
+    orphan.runs.push(Run::queued(RunId::new(), cell, kernel, "x".into(), RunOrigin::User).unwrap());
+    assert!(Document::from_snapshot(orphan).is_err(), "a run its cell does not list");
+
+    let mut missing = good.clone();
+    missing.runs.clear();
+    assert!(Document::from_snapshot(missing).is_err(), "a listed run that does not exist");
+
+    let mut twice = good.clone();
+    let (cell2, run2) = (CellId::new(), RunId::new());
+    twice.cells.push(Cell {
+        id: cell2,
+        kind: CellKind::Command(CommandCell { text: "y".into(), draft: None, runs: vec![run2] }),
+        revision: 1,
+    });
+    twice.runs.push(Run {
+        id: run2,
+        cell: cell2,
+        started_at: Some(Timestamp(99)),
+        ..d.run(run).unwrap().clone()
+    });
+    assert_eq!(
+        Document::from_snapshot(twice).map(|_| ()),
+        Err(DocumentError::ExecutionOrder(run2)),
+        "two runs of one kernel session with the same number, both running"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Property test: a model daemon drives a document with random operations. Every replica built
+// from any snapshot plus the later deltas equals the daemon's document (spec §7.4 kind 1), and
+// the rules of spec §3.6 and P-06 hold throughout.
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+enum Op {
+    InsertCommand(usize),
+    InsertMarkdown(usize),
+    Edit(usize),
+    Move(usize, usize),
+    Delete(usize),
+    Submit,
+    RunAgain(usize),
+    Start,
+    Grow(u8),
+    Finish(i32),
+    Prune(usize, u8),
+    Cancel,
+    Background,
+    Seal(usize),
+    Restart,
+    Snapshot,
+}
+
+fn any_op() -> impl Strategy<Value = Op> {
+    prop_oneof![
+        2 => (0usize..16).prop_map(Op::InsertCommand),
+        1 => (0usize..16).prop_map(Op::InsertMarkdown),
+        2 => (0usize..16).prop_map(Op::Edit),
+        1 => (0usize..16, 0usize..16).prop_map(|(a, b)| Op::Move(a, b)),
+        1 => (0usize..16).prop_map(Op::Delete),
+        3 => Just(Op::Submit),
+        2 => (0usize..16).prop_map(Op::RunAgain),
+        4 => Just(Op::Start),
+        3 => (1u8..5).prop_map(Op::Grow),
+        3 => (-2i32..3).prop_map(Op::Finish),
+        1 => (0usize..16, 0u8..4).prop_map(|(a, b)| Op::Prune(a, b)),
+        1 => Just(Op::Cancel),
+        1 => Just(Op::Background),
+        1 => (0usize..16).prop_map(Op::Seal),
+        1 => Just(Op::Restart),
+        2 => Just(Op::Snapshot),
+    ]
+}
+
+struct Model {
+    doc: Document,
+    kernel: KernelSessionId,
+    started: BTreeMap<KernelSessionId, u64>,
+    clock: u64,
+    deltas: Vec<Delta>,
+    snapshots: Vec<Snapshot>,
+    finished: BTreeMap<RunId, Run>,
+}
+
+impl Model {
+    fn pick_cell(&self, i: usize) -> Option<CellId> {
+        let cells = self.doc.cells();
+        (!cells.is_empty()).then(|| cells[i % cells.len()].id)
+    }
+
+    fn running(&self) -> Option<RunId> {
+        self.doc
+            .runs()
+            .find(|r| r.kernel_session == self.kernel && r.status == RunStatus::Running)
+            .map(|r| r.id)
+    }
+
+    fn oldest_queued(&self) -> Option<RunId> {
+        self.doc
+            .runs()
+            .find(|r| r.kernel_session == self.kernel && r.status == RunStatus::Queued)
+            .map(|r| r.id)
+    }
+
+    fn step(&mut self, op: Op) -> Option<Delta> {
+        self.clock += 1;
+        let at = Timestamp(self.clock);
+        let kernel = self.kernel;
+        let result = match op {
+            Op::InsertCommand(i) => {
+                let after = self.pick_cell_static(i);
+                self.doc.insert_cell(CellId::new(), after, NewCell::Command(format!("cmd {i}")))
+            }
+            Op::InsertMarkdown(i) => {
+                let after = self.pick_cell_static(i);
+                self.doc.insert_cell(CellId::new(), after, NewCell::Markdown(format!("note {i}")))
+            }
+            Op::Edit(i) => {
+                let cell = self.pick_cell(i)?;
+                let revision = self.doc.cell(cell)?.revision;
+                self.doc.edit_cell(cell, revision, format!("edited {i}"))
+            }
+            Op::Move(a, b) => {
+                let (cell, after) = (self.pick_cell(a)?, self.pick_cell(b));
+                self.doc.move_cell(cell, after.filter(|x| *x != cell))
+            }
+            Op::Delete(i) => {
+                let cell = self.pick_cell(i)?;
+                let revision = self.doc.cell(cell)?.revision;
+                self.doc.delete_cell(cell, revision)
+            }
+            Op::Submit => self.doc.append_command(
+                CellId::new(),
+                RunId::new(),
+                kernel,
+                "submitted".into(),
+                RunOrigin::User,
+            ),
+            Op::RunAgain(i) => {
+                let cell = self.pick_cell(i)?;
+                let revision = self.doc.cell(cell)?.revision;
+                self.doc.run_cell(cell, revision, RunId::new(), kernel, RunOrigin::Runbook)
+            }
+            Op::Start => {
+                if self.running().is_some() {
+                    return None;
+                }
+                let run = self.oldest_queued()?;
+                let n = self.started.get(&kernel).copied().unwrap_or(0) + 1;
+                let delta = self.doc.start_run(run, n, at, cwd(), true);
+                if delta.is_ok() {
+                    self.started.insert(kernel, n);
+                }
+                delta
+            }
+            Op::Grow(k) => {
+                let run = self.running()?;
+                let old = self.doc.run(run)?.output;
+                let size = OutputSize {
+                    lines: old.lines + u64::from(k),
+                    bytes: old.bytes + 10 * u64::from(k),
+                    longest_line_cells: old.longest_line_cells.max(u64::from(k) * 3),
+                    first_line: old.first_line,
+                };
+                self.doc.grow_output(OutputSource::Run(run), size)
+            }
+            Op::Finish(code) => {
+                let run = self.running()?;
+                self.doc.finish_run(run, RunStatus::from_exit_code(code), at, cwd(), code < 0)
+            }
+            Op::Prune(i, k) => {
+                let runs: Vec<Run> =
+                    self.doc.runs().filter(|r| r.status != RunStatus::Queued).cloned().collect();
+                let run = runs.get(i % runs.len().max(1))?;
+                let first = (run.output.first_line + u64::from(k)).min(run.output.lines);
+                self.doc.remove_output(OutputSource::Run(run.id), first)
+            }
+            Op::Cancel => {
+                let run = self.oldest_queued()?;
+                self.doc.remove_run(run)
+            }
+            Op::Background => self.doc.append_output_cell(CellId::new(), kernel, at),
+            Op::Seal(i) => {
+                let cell = self.pick_cell(i)?;
+                self.doc.seal_output(cell)
+            }
+            Op::Restart => {
+                // The old kernel ends: its running run is interrupted, its queue withdrawn
+                // (spec §4.5 rule 3, §3.6 "No hidden replay"), then the new one is announced.
+                if let Some(run) = self.running() {
+                    let delta =
+                        self.doc.finish_run(run, RunStatus::Interrupted, at, None, false).ok()?;
+                    self.deltas.push(delta);
+                }
+                while let Some(run) = self.oldest_queued() {
+                    let delta = self.doc.remove_run(run).ok()?;
+                    self.deltas.push(delta);
+                }
+                self.kernel = KernelSessionId::new();
+                let notice = SystemNotice::KernelRestarted { kernel_session: self.kernel };
+                self.doc.append_notice(CellId::new(), notice)
+            }
+            Op::Snapshot => {
+                self.snapshots.push(self.doc.snapshot());
+                return None;
+            }
+        };
+        result.ok()
+    }
+
+    fn pick_cell_static(&self, i: usize) -> Option<CellId> {
+        if i.is_multiple_of(3) { None } else { self.pick_cell(i) }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 128, ..ProptestConfig::default() })]
+
+    #[test]
+    fn replicas_converge_and_the_rules_hold(ops in proptest::collection::vec(any_op(), 1..120)) {
+        let mut model = Model {
+            doc: doc(),
+            kernel: KernelSessionId::new(),
+            started: BTreeMap::new(),
+            clock: 0,
+            deltas: Vec::new(),
+            snapshots: Vec::new(),
+            finished: BTreeMap::new(),
+        };
+        model.snapshots.push(model.doc.snapshot());
+        for op in ops {
+            let before = model.doc.clone();
+            match model.step(op.clone()) {
+                Some(delta) => model.deltas.push(delta),
+                None => {
+                    if !matches!(op, Op::Restart) {
+                        prop_assert_eq!(&model.doc, &before, "a refused operation changed the document");
+                    }
+                }
+            }
+            // P-06: once finished, a run changes only by losing output lines.
+            for run in model.doc.runs() {
+                if let Some(old) = model.finished.get(&run.id) {
+                    prop_assert!(old.output.only_removes(&run.output) || old.output == run.output);
+                    prop_assert_eq!(&Run { output: old.output, ..run.clone() }, old);
+                }
+            }
+            for run in model.doc.runs().filter(|r| r.is_finished()) {
+                model.finished.entry(run.id).or_insert_with(|| run.clone());
+            }
+            // §3.6: at most one running run per kernel session.
+            let mut running = std::collections::BTreeSet::new();
+            for run in model.doc.runs().filter(|r| r.status == RunStatus::Running) {
+                prop_assert!(running.insert(run.kernel_session));
+            }
+        }
+        // Sequence numbers are 1, 2, 3, … without gaps.
+        let seqs: Vec<u64> = model.deltas.iter().map(|d| d.seq).collect();
+        let expected: Vec<u64> = (1..=seqs.len() as u64).collect();
+        prop_assert_eq!(seqs, expected);
+        // Any snapshot plus the later deltas rebuilds the daemon's document.
+        for snapshot in &model.snapshots {
+            let k = snapshot.seq;
+            let mut replica = Document::from_snapshot(snapshot.clone()).unwrap();
+            for delta in model.deltas.iter().filter(|d| d.seq > k) {
+                replica.apply(delta).unwrap();
+            }
+            prop_assert_eq!(&replica, &model.doc);
+        }
+        prop_assert_eq!(Document::from_snapshot(model.doc.snapshot()).unwrap(), model.doc.clone());
+    }
+}

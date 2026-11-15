@@ -1,0 +1,629 @@
+// Messages shared by the client protocol (client <-> daemon, spec §7) and the host protocol
+// (daemon <-> session host, spec §6.3): handshake, errors, and the domain shapes of spec §2.
+//
+// Evolution rules (spec §7.2: same major = compatible; minor = additive only):
+//   * Never change or reuse a field number; removed fields are `reserved`.
+//   * New fields, enum values, and oneof arms bump the minor version.
+//   * Never move an existing field into a oneof.
+//   * Receivers ignore unknown fields. An unknown enum value or oneof arm in a message a
+//     receiver must act on makes the message invalid (it is never silently defaulted).
+//   * Entity IDs are 16-byte UUIDv7 values (spec §2.4). An empty `bytes` ID means "none".
+//   * Times are milliseconds since the Unix epoch, UTC.
+//
+// The handshake and error messages keep the field numbers of the earlier `console.v1`
+// protocol, so that either side of a version mismatch can still read the other's first frame
+// and report INCOMPATIBLE_VERSION.
+syntax = "proto3";
+
+package console.common.v1;
+
+// ---------------------------------------------------------------------------
+// Handshake (spec §7.2)
+// ---------------------------------------------------------------------------
+
+message ProtocolVersion {
+  uint32 major = 1;
+  uint32 minor = 2;
+}
+
+enum ClientKind {
+  CLIENT_KIND_UNSPECIFIED = 0;
+  CLIENT_KIND_GUI = 1;
+  CLIENT_KIND_CLI = 2;
+  CLIENT_KIND_CROP = 3;
+  // A session host on its connection to the daemon (spec §6.3).
+  CLIENT_KIND_HOST = 4;
+}
+
+// The first frame on every connection, from the client (or the session host).
+message Hello {
+  // One entry per protocol major the sender speaks, with the highest minor it knows.
+  repeated ProtocolVersion supported = 1;
+  ClientKind client_kind = 2;
+  string client_version = 3;
+  repeated string capabilities = 4;
+}
+
+// The daemon's answer when a common major exists; otherwise it answers with an Error
+// (ERROR_CODE_INCOMPATIBLE_VERSION) and closes the connection.
+message HelloAck {
+  // Highest common major, with the lower of both sides' minors for it.
+  ProtocolVersion negotiated = 1;
+  string daemon_version = 2;
+  repeated string capabilities = 3;
+  // The release channel this daemon serves (spec §6.8).
+  string channel = 4;
+  reserved 5;
+  // 16 random bytes chosen when the daemon process started (spec §7.2). A different value on
+  // reconnect means every sequence number the client holds is void.
+  bytes daemon_instance_id = 6;
+}
+
+// ---------------------------------------------------------------------------
+// Errors (spec §7.3, §7.5)
+// ---------------------------------------------------------------------------
+
+enum ErrorCode {
+  ERROR_CODE_UNSPECIFIED = 0;
+  // An edit carried a revision that is not the current one (spec §3.9, §7.3).
+  ERROR_CODE_STALE_REVISION = 1;
+  // An addressed entity does not exist.
+  ERROR_CODE_NOT_FOUND = 2;
+  // Refused by policy (spec §3.10 lifecycle rules, client kind not allowed).
+  ERROR_CODE_PERMISSION_DENIED = 3;
+  // A budget or limit would be exceeded (spec §10.3).
+  ERROR_CODE_QUOTA_EXCEEDED = 4;
+  // The request, a field, or a value is not supported by this daemon, or is malformed.
+  ERROR_CODE_UNSUPPORTED = 5;
+  ERROR_CODE_INTERNAL = 6;
+  reserved 7;
+  // No protocol major in common (handshake only).
+  ERROR_CODE_INCOMPATIBLE_VERSION = 8;
+  // The target's current state does not allow the request (spec §6.6, §3.6).
+  ERROR_CODE_BUSY = 9;
+}
+
+message Error {
+  ErrorCode code = 1;
+  // Human-readable detail. Never contains terminal output, command text, or secrets.
+  string message = 2;
+  // Only with ERROR_CODE_INCOMPATIBLE_VERSION: what the daemon speaks (spec §6.8).
+  repeated ProtocolVersion daemon_supported = 3;
+  string daemon_version = 4;
+}
+
+// ---------------------------------------------------------------------------
+// Execution environments, kernels, profiles (spec §2.1, §2.5, §4.2, §6.6)
+// ---------------------------------------------------------------------------
+
+// Empty `wsl_distro`: the host OS.
+message ExecEnv {
+  string wsl_distro = 1;
+}
+
+// A path tagged with its environment (spec §13.4). Empty `wsl_distro`: a host path (UTF-8).
+message EnvPath {
+  string wsl_distro = 1;
+  string path = 2;
+}
+
+enum KernelLevel {
+  KERNEL_LEVEL_UNSPECIFIED = 0;
+  KERNEL_LEVEL_FULL = 1;
+  KERNEL_LEVEL_PROMPT = 2;
+  KERNEL_LEVEL_RAW = 3;
+}
+
+message EnvVar {
+  string name = 1;
+  string value = 2;
+}
+
+message LaunchSpec {
+  ExecEnv env = 1;
+  string program = 2;
+  repeated string args = 3;
+  EnvPath cwd = 4;
+  repeated EnvVar env_overrides = 5;
+  KernelLevel level = 6;
+}
+
+message Profile {
+  bytes id = 1;
+  string name = 2;
+  LaunchSpec launch = 3;
+}
+
+message TerminalSize {
+  uint32 cols = 1;
+  uint32 rows = 2;
+}
+
+message KernelExit {
+  oneof exit {
+    int32 code = 1;
+    int32 signal = 2;
+    bool unknown = 3;
+  }
+}
+
+enum FailureReason {
+  FAILURE_REASON_UNSPECIFIED = 0;
+  FAILURE_REASON_PROGRAM_NOT_FOUND = 1;
+  FAILURE_REASON_WORKING_DIRECTORY_NOT_FOUND = 2;
+  FAILURE_REASON_ACCESS_DENIED = 3;
+  FAILURE_REASON_ENVIRONMENT_UNAVAILABLE = 4;
+  FAILURE_REASON_HOST_UNAVAILABLE = 5;
+  FAILURE_REASON_OTHER = 6;
+}
+
+enum LostReason {
+  LOST_REASON_UNSPECIFIED = 0;
+  LOST_REASON_HOST_LOST = 1;
+  LOST_REASON_WSL_STOPPED = 2;
+  LOST_REASON_SYSTEM_RESTART = 3;
+  LOST_REASON_ENGINE_STOPPED = 4;
+}
+
+enum KernelPhase {
+  KERNEL_PHASE_UNSPECIFIED = 0;
+  KERNEL_PHASE_STARTING = 1;
+  KERNEL_PHASE_IDLE = 2;
+  KERNEL_PHASE_BUSY = 3;
+  KERNEL_PHASE_ENDING = 4;
+  KERNEL_PHASE_ENDED = 5;
+  KERNEL_PHASE_FAILED = 6;
+  KERNEL_PHASE_LOST = 7;
+}
+
+// Spec §6.6. `run` with BUSY (required) and ENDING (optional); `exit` with ENDED; `failure`
+// with FAILED; `lost` with LOST.
+message KernelState {
+  KernelPhase phase = 1;
+  bytes run = 2;
+  KernelExit exit = 3;
+  FailureReason failure = 4;
+  LostReason lost = 5;
+}
+
+// What clients see of a kernel session (spec §7.3 "kernel session status").
+message KernelSessionInfo {
+  bytes id = 1;
+  bytes surface = 2;
+  LaunchSpec launch = 3;
+  // The level in effect (may be lower than `launch.level`, spec §4.2).
+  KernelLevel level = 4;
+  KernelState state = 5;
+  TerminalSize size = 6;
+  EnvPath cwd = 7;
+}
+
+// ---------------------------------------------------------------------------
+// Workspaces, views, layouts, surfaces (spec §2.1, §2.2, §3.9)
+// ---------------------------------------------------------------------------
+
+message Workspace {
+  bytes id = 1;
+  string name = 2;
+  repeated EnvPath roots = 3;
+  repeated bytes views = 4;
+  uint64 revision = 5;
+}
+
+enum Axis {
+  AXIS_UNSPECIFIED = 0;
+  AXIS_HORIZONTAL = 1;
+  AXIS_VERTICAL = 2;
+}
+
+message ScrollAnchor {
+  bytes cell = 1;
+  uint64 line = 2;
+}
+
+message Pane {
+  bytes id = 1;
+  bytes surface = 2;
+  // Absent: the top of the document.
+  ScrollAnchor scroll = 3;
+  bool follow = 4;
+  string draft = 5;
+}
+
+message SplitChild {
+  float weight = 1;
+  LayoutNode node = 2;
+}
+
+message Split {
+  Axis axis = 1;
+  repeated SplitChild children = 2;
+}
+
+// A layout tree in canonical form (see console_domain::workspace::layout).
+message LayoutNode {
+  oneof node {
+    Pane pane = 1;
+    Split split = 2;
+  }
+}
+
+message View {
+  bytes id = 1;
+  bytes workspace = 2;
+  string name = 3;
+  // Absent: a view with no panes.
+  LayoutNode layout = 4;
+  uint64 revision = 5;
+  // Set once the view is closed (archived, spec §3.10).
+  optional uint64 archived_at_ms = 6;
+}
+
+message Surface {
+  bytes id = 1;
+  string title = 2;
+  bytes document = 3;
+  bytes profile = 4;
+  // The kernel session most recently bound; empty before the first start.
+  bytes kernel = 5;
+  uint64 revision = 6;
+}
+
+// ---------------------------------------------------------------------------
+// Output (spec §7.4 kind 2, §10.3)
+// ---------------------------------------------------------------------------
+
+message OutputSize {
+  uint64 lines = 1;
+  uint64 bytes = 2;
+  uint64 longest_line_cells = 3;
+  // Lines below this index were removed (retention or clear).
+  uint64 first_line = 4;
+}
+
+// Where output lines are fetched from.
+message OutputSource {
+  oneof source {
+    bytes run = 1;
+    // An Output cell or a startup-output System cell.
+    bytes cell = 2;
+  }
+}
+
+// Absent: the theme default.
+message Color {
+  oneof color {
+    // 0..=255.
+    uint32 indexed = 1;
+    // 0x00RRGGBB.
+    fixed32 rgb = 2;
+  }
+}
+
+enum Underline {
+  UNDERLINE_NONE = 0;
+  UNDERLINE_SINGLE = 1;
+  UNDERLINE_DOUBLE = 2;
+  UNDERLINE_CURLY = 3;
+  UNDERLINE_DOTTED = 4;
+  UNDERLINE_DASHED = 5;
+}
+
+message Style {
+  Color fg = 1;
+  Color bg = 2;
+  Color underline_color = 3;
+  Underline underline = 4;
+  // Bits: 1 bold, 2 dim, 4 italic, 8 blink, 16 inverse, 32 hidden, 64 strikethrough,
+  // 128 overline.
+  uint32 flags = 5;
+}
+
+// The next `len` bytes of the text have `style` (absent: the default style).
+message StyleRun {
+  uint32 len = 1;
+  Style style = 2;
+}
+
+// An OSC 8 hyperlink on bytes [start, start + len) of the text.
+message Link {
+  uint32 start = 1;
+  uint32 len = 2;
+  string uri = 3;
+}
+
+// One segment of a logical output line.
+message Line {
+  string text = 1;
+  repeated StyleRun styles = 2;
+  repeated Link links = 3;
+  // Width in terminal cells.
+  uint32 cells = 4;
+  // The next line continues this one without a line break.
+  bool continues = 5;
+}
+
+// ---------------------------------------------------------------------------
+// Documents (spec §2.3, §2.5, §7.4 kind 1)
+// ---------------------------------------------------------------------------
+
+message CommandCell {
+  string text = 1;
+  optional string draft = 2;
+  repeated bytes runs = 3;
+}
+
+message MarkdownCell {
+  string source = 1;
+}
+
+message OutputCell {
+  bytes kernel_session = 1;
+  uint64 started_at_ms = 2;
+  OutputSize output = 3;
+  bool sealed = 4;
+}
+
+message SessionEnded {
+  bytes kernel_session = 1;
+  LostReason reason = 2;
+}
+
+message SystemCell {
+  oneof notice {
+    // The new kernel session ("Kernel restarted").
+    bytes kernel_restarted = 1;
+    SessionEnded session_ended = 2;
+    OutputCell startup_output = 3;
+  }
+}
+
+message Cell {
+  bytes id = 1;
+  uint64 revision = 2;
+  oneof kind {
+    CommandCell command = 10;
+    MarkdownCell markdown = 11;
+    OutputCell output = 12;
+    SystemCell system = 13;
+  }
+}
+
+enum RunOrigin {
+  RUN_ORIGIN_UNSPECIFIED = 0;
+  RUN_ORIGIN_USER = 1;
+  RUN_ORIGIN_RUNBOOK = 2;
+}
+
+enum RunStatus {
+  RUN_STATUS_UNSPECIFIED = 0;
+  RUN_STATUS_QUEUED = 1;
+  RUN_STATUS_RUNNING = 2;
+  RUN_STATUS_SUCCEEDED = 3;
+  // With a non-zero `exit_code`.
+  RUN_STATUS_FAILED = 4;
+  RUN_STATUS_INTERRUPTED = 5;
+  RUN_STATUS_UNKNOWN = 6;
+}
+
+message Run {
+  bytes id = 1;
+  bytes cell = 2;
+  bytes kernel_session = 3;
+  optional uint64 execution_number = 4;
+  string submitted_text = 5;
+  RunOrigin origin = 6;
+  bool verified = 7;
+  RunStatus status = 8;
+  // Only with RUN_STATUS_FAILED.
+  int32 exit_code = 9;
+  optional uint64 started_at_ms = 10;
+  optional uint64 ended_at_ms = 11;
+  EnvPath cwd_before = 12;
+  EnvPath cwd_after = 13;
+  OutputSize output = 14;
+  bool interactive = 15;
+}
+
+message CellInserted {
+  // Empty: at the start.
+  bytes after = 1;
+  Cell cell = 2;
+}
+
+message CellMoved {
+  bytes cell = 1;
+  // Empty: to the start.
+  bytes after = 2;
+}
+
+message DocumentChange {
+  oneof change {
+    CellInserted cell_inserted = 1;
+    Cell cell_updated = 2;
+    CellMoved cell_moved = 3;
+    bytes cell_deleted = 4;
+    Run run_updated = 5;
+    bytes run_removed = 6;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Live screens (spec §7.4 kind 3)
+// ---------------------------------------------------------------------------
+
+enum CursorShape {
+  CURSOR_SHAPE_UNSPECIFIED = 0;
+  CURSOR_SHAPE_BLOCK = 1;
+  CURSOR_SHAPE_UNDERLINE = 2;
+  CURSOR_SHAPE_BAR = 3;
+}
+
+message Cursor {
+  uint32 col = 1;
+  uint32 row = 2;
+  bool visible = 3;
+  CursorShape shape = 4;
+  bool blinking = 5;
+}
+
+enum MouseTracking {
+  MOUSE_TRACKING_UNSPECIFIED = 0;
+  MOUSE_TRACKING_OFF = 1;
+  MOUSE_TRACKING_PRESS = 2;
+  MOUSE_TRACKING_PRESS_RELEASE = 3;
+  MOUSE_TRACKING_DRAG = 4;
+  MOUSE_TRACKING_MOTION = 5;
+}
+
+message ScreenModes {
+  bool reverse_video = 1;
+  MouseTracking mouse = 2;
+  bool bracketed_paste = 3;
+}
+
+message ScreenRow {
+  uint32 index = 1;
+  string text = 2;
+  repeated StyleRun styles = 3;
+  repeated Link links = 4;
+  // The row continues on the next row (soft wrap).
+  bool wrapped = 5;
+}
+
+// A change to the live screen of `run`; see console_domain::screen::ScreenUpdate.
+message ScreenUpdate {
+  bytes run = 1;
+  bool reset = 2;
+  TerminalSize size = 3;
+  bool alternate = 4;
+  Cursor cursor = 5;
+  ScreenModes modes = 6;
+  // Present when changed.
+  optional string title = 7;
+  // Present when changed.
+  EnvPath cwd = 8;
+  repeated ScreenRow rows = 9;
+  bool more = 10;
+}
+
+// ---------------------------------------------------------------------------
+// Input (spec §4.6, §5.5)
+// ---------------------------------------------------------------------------
+
+enum NamedKey {
+  NAMED_KEY_UNSPECIFIED = 0;
+  NAMED_KEY_ESCAPE = 1;
+  NAMED_KEY_ENTER = 2;
+  NAMED_KEY_TAB = 3;
+  NAMED_KEY_BACKSPACE = 4;
+  NAMED_KEY_INSERT = 5;
+  NAMED_KEY_DELETE = 6;
+  NAMED_KEY_LEFT = 7;
+  NAMED_KEY_RIGHT = 8;
+  NAMED_KEY_UP = 9;
+  NAMED_KEY_DOWN = 10;
+  NAMED_KEY_PAGE_UP = 11;
+  NAMED_KEY_PAGE_DOWN = 12;
+  NAMED_KEY_HOME = 13;
+  NAMED_KEY_END = 14;
+  NAMED_KEY_CAPS_LOCK = 15;
+  NAMED_KEY_SCROLL_LOCK = 16;
+  NAMED_KEY_NUM_LOCK = 17;
+  NAMED_KEY_PRINT_SCREEN = 18;
+  NAMED_KEY_PAUSE = 19;
+  NAMED_KEY_MENU = 20;
+  NAMED_KEY_KEYPAD_0 = 21;
+  NAMED_KEY_KEYPAD_1 = 22;
+  NAMED_KEY_KEYPAD_2 = 23;
+  NAMED_KEY_KEYPAD_3 = 24;
+  NAMED_KEY_KEYPAD_4 = 25;
+  NAMED_KEY_KEYPAD_5 = 26;
+  NAMED_KEY_KEYPAD_6 = 27;
+  NAMED_KEY_KEYPAD_7 = 28;
+  NAMED_KEY_KEYPAD_8 = 29;
+  NAMED_KEY_KEYPAD_9 = 30;
+  NAMED_KEY_KEYPAD_DECIMAL = 31;
+  NAMED_KEY_KEYPAD_DIVIDE = 32;
+  NAMED_KEY_KEYPAD_MULTIPLY = 33;
+  NAMED_KEY_KEYPAD_SUBTRACT = 34;
+  NAMED_KEY_KEYPAD_ADD = 35;
+  NAMED_KEY_KEYPAD_ENTER = 36;
+  NAMED_KEY_KEYPAD_EQUAL = 37;
+  NAMED_KEY_KEYPAD_SEPARATOR = 38;
+  NAMED_KEY_KEYPAD_LEFT = 39;
+  NAMED_KEY_KEYPAD_RIGHT = 40;
+  NAMED_KEY_KEYPAD_UP = 41;
+  NAMED_KEY_KEYPAD_DOWN = 42;
+  NAMED_KEY_KEYPAD_PAGE_UP = 43;
+  NAMED_KEY_KEYPAD_PAGE_DOWN = 44;
+  NAMED_KEY_KEYPAD_HOME = 45;
+  NAMED_KEY_KEYPAD_END = 46;
+  NAMED_KEY_KEYPAD_INSERT = 47;
+  NAMED_KEY_KEYPAD_DELETE = 48;
+  NAMED_KEY_KEYPAD_BEGIN = 49;
+}
+
+enum KeyAction {
+  KEY_ACTION_UNSPECIFIED = 0;
+  KEY_ACTION_PRESS = 1;
+  KEY_ACTION_REPEAT = 2;
+  KEY_ACTION_RELEASE = 3;
+}
+
+message KeyEvent {
+  oneof key {
+    // A Unicode scalar value, never a control character.
+    uint32 char = 1;
+    NamedKey named = 2;
+    // 1..=35.
+    uint32 function = 3;
+  }
+  KeyAction action = 4;
+  // console_domain::input::Modifiers bits: 1 shift left, 2 shift right, 4 ctrl left,
+  // 8 ctrl right, 16 alt left, 32 alt right, 64 super left, 128 super right, 256 AltGr,
+  // 512 Caps Lock on, 1024 Num Lock on.
+  uint32 modifiers = 5;
+  string text = 6;
+  // USB HID usage ID, Keyboard/Keypad page.
+  optional uint32 physical = 7;
+}
+
+enum MouseButton {
+  MOUSE_BUTTON_UNSPECIFIED = 0;
+  MOUSE_BUTTON_LEFT = 1;
+  MOUSE_BUTTON_MIDDLE = 2;
+  MOUSE_BUTTON_RIGHT = 3;
+  MOUSE_BUTTON_WHEEL_UP = 4;
+  MOUSE_BUTTON_WHEEL_DOWN = 5;
+  MOUSE_BUTTON_WHEEL_LEFT = 6;
+  MOUSE_BUTTON_WHEEL_RIGHT = 7;
+  MOUSE_BUTTON_BACK = 8;
+  MOUSE_BUTTON_FORWARD = 9;
+}
+
+enum MouseAction {
+  MOUSE_ACTION_UNSPECIFIED = 0;
+  MOUSE_ACTION_PRESS = 1;
+  MOUSE_ACTION_RELEASE = 2;
+  MOUSE_ACTION_MOVE = 3;
+}
+
+message MouseEvent {
+  MouseAction action = 1;
+  // UNSPECIFIED only for a move with no button held.
+  MouseButton button = 2;
+  uint32 col = 3;
+  uint32 row = 4;
+  uint32 modifiers = 5;
+}
+
+message InputEvent {
+  oneof event {
+    KeyEvent key = 1;
+    string text = 2;
+    string paste = 3;
+    MouseEvent mouse = 4;
+    bool focus = 5;
+  }
+}

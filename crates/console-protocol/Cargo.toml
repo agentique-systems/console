@@ -1,6 +1,6 @@
 [package]
 name = "console-protocol"
-description = "Console client<->daemon IPC contract: protobuf schema, framing, version negotiation, endpoint naming (spec §6.5). No I/O, no GPUI."
+description = "Console wire protocols: client <-> daemon (spec §7) and daemon <-> session host (spec §6.3); protobuf schemas, framing, handshake, versions, conversions. No I/O, no GPUI."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,13 +13,20 @@ bytes.workspace = true
 console-domain.workspace = true
 prost.workspace = true
 thiserror.workspace = true
+uuid.workspace = true
 
 [build-dependencies]
 prost-build.workspace = true
 protox.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 proptest.workspace = true
+
+# Encode + decode + framing cost of the hot messages (spec D-07 against M-04).
+[[bench]]
+name = "codec"
+harness = false
 
 [lints]
 workspace = true

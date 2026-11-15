@@ -1,0 +1,459 @@
+// Client <-> daemon protocol (spec §7). Clients: the GUI, the CLI, CROP producers.
+//
+// Frames are length-prefixed (spec §7.2; console_protocol::FrameCodec, at most 1 MiB). The
+// first frame is a ClientMessage carrying `hello`; the daemon answers `hello_ack` or `error`.
+// Every later request gets exactly one answer with its `request_id`: the reply named next to
+// the request below, or `error` (spec §7.5). Stream messages carry `request_id` 0.
+//
+// Mutating requests (marked [op]) carry a 16-byte `operation_id`; the daemon applies a
+// repeated operation ID within 5 minutes at most once, across reconnects, and answers it again
+// with the first outcome (spec §7.5). Closing or losing a connection never ends a kernel
+// session (spec §3.10, §7.5).
+//
+// Evolution rules: see console/common/v1/common.proto.
+syntax = "proto3";
+
+package console.client.v1;
+
+import "console/common/v1/common.proto";
+
+message ClientMessage {
+  // Chosen by the client: non-zero, unique per connection.
+  uint64 request_id = 1;
+  // 16 bytes on [op] requests, empty on all others.
+  bytes operation_id = 2;
+
+  oneof body {
+    console.common.v1.Hello hello = 10;
+
+    // Queries (spec §7.3).
+    ListWorkspaces list_workspaces = 20;             // -> workspaces
+    ListViews list_views = 21;                       // -> views
+    ListSurfaces list_surfaces = 22;                 // -> surfaces
+    ListKernelSessions list_kernel_sessions = 23;    // -> kernel_sessions
+    ListProfiles list_profiles = 24;                 // -> profiles
+
+    // Workspace, view, and surface operations (spec §3.9, §3.10, §7.3).
+    CreateWorkspace create_workspace = 30;           // [op] -> workspace
+    RenameWorkspace rename_workspace = 31;           // [op] -> workspace
+    DeleteWorkspace delete_workspace = 32;           // [op] -> done
+    CreateView create_view = 33;                     // [op] -> view
+    RenameView rename_view = 34;                     // [op] -> view
+    CloseView close_view = 35;                       // [op] -> view
+    ApplyLayout apply_layout = 36;                   // [op] -> view
+    SetPaneState set_pane_state = 37;                // [op] -> view
+    CreateSurface create_surface = 38;               // [op] -> surface
+    RenameSurface rename_surface = 39;               // [op] -> surface
+    DeleteSurface delete_surface = 40;               // [op] -> done
+
+    // Document operations (spec §3.6, §3.10, §7.3).
+    InsertCell insert_cell = 50;                     // [op] -> cell
+    EditCell edit_cell = 51;                         // [op] -> cell
+    MoveCell move_cell = 52;                         // [op] -> done
+    DeleteCell delete_cell = 53;                     // [op] -> done
+    SubmitCommand submit_command = 54;               // [op] -> run
+    RunCell run_cell = 55;                           // [op] -> run
+    InterruptRun interrupt_run = 56;                 // [op] -> done
+    CancelRun cancel_run = 57;                       // [op] -> done
+    ClearOutput clear_output = 58;                   // [op] -> done
+
+    // Kernel operations (spec §3.10, §7.3, §7.6).
+    StartKernel start_kernel = 70;                   // [op] -> kernel_session
+    RestartKernel restart_kernel = 71;               // [op] -> kernel_session
+    EndKernel end_kernel = 72;                       // [op] -> done
+    Resize resize = 73;                              // [op] -> size
+
+    // Input (spec §4.6, §5.5).
+    Input input = 80;                                // [op] -> input_accepted
+
+    // Subscriptions (spec §7.4).
+    SubscribeDocument subscribe_document = 90;       // -> document_subscribed
+    UnsubscribeDocument unsubscribe_document = 91;   // -> done
+    SubscribeScreen subscribe_screen = 92;           // -> done
+    UnsubscribeScreen unsubscribe_screen = 93;       // -> done
+    SubscribeKernelSessions subscribe_kernel_sessions = 94;     // -> kernel_sessions
+    UnsubscribeKernelSessions unsubscribe_kernel_sessions = 95; // -> done
+
+    // Fetches (spec §7.4 kind 2).
+    FetchOutput fetch_output = 100;                  // -> output_lines
+  }
+}
+
+message ServerMessage {
+  // The request this answers; 0 for stream messages.
+  uint64 request_id = 1;
+
+  oneof body {
+    console.common.v1.Error error = 10;
+    console.common.v1.HelloAck hello_ack = 11;
+
+    // Replies.
+    Done done = 20;
+    Workspaces workspaces = 21;
+    Views views = 22;
+    Surfaces surfaces = 23;
+    KernelSessions kernel_sessions = 24;
+    Profiles profiles = 25;
+    console.common.v1.Workspace workspace = 26;
+    console.common.v1.View view = 27;
+    console.common.v1.Surface surface = 28;
+    console.common.v1.Cell cell = 29;
+    console.common.v1.Run run = 30;
+    console.common.v1.KernelSessionInfo kernel_session = 31;
+    console.common.v1.TerminalSize size = 32;
+    InputAccepted input_accepted = 33;
+    DocumentSubscribed document_subscribed = 34;
+    OutputLines output_lines = 35;
+
+    // Streams (request_id 0).
+    DocumentSnapshotPage snapshot_page = 100;
+    DocumentDelta delta = 101;
+    console.common.v1.ScreenUpdate screen = 102;
+    KernelSessionChanged kernel_session_changed = 103;
+    Unsubscribed unsubscribed = 104;
+  }
+}
+
+// The request succeeded and has nothing to return.
+message Done {}
+
+// ---------------------------------------------------------------------------
+// Queries
+// ---------------------------------------------------------------------------
+
+message ListWorkspaces {}
+
+message Workspaces {
+  repeated console.common.v1.Workspace workspaces = 1;
+}
+
+// The views of one workspace, closed (archived) ones included.
+message ListViews {
+  bytes workspace = 1;
+}
+
+message Views {
+  repeated console.common.v1.View views = 1;
+}
+
+message ListSurfaces {}
+
+message Surfaces {
+  repeated console.common.v1.Surface surfaces = 1;
+}
+
+// Every kernel session the daemon holds, detached ones included (spec §3.1 kernel manager).
+message ListKernelSessions {}
+
+message KernelSessions {
+  repeated console.common.v1.KernelSessionInfo kernel_sessions = 1;
+}
+
+message ListProfiles {}
+
+message Profiles {
+  repeated console.common.v1.Profile profiles = 1;
+}
+
+// ---------------------------------------------------------------------------
+// Workspaces, views, surfaces
+// ---------------------------------------------------------------------------
+
+message CreateWorkspace {
+  string name = 1;
+  repeated console.common.v1.EnvPath roots = 2;
+}
+
+message RenameWorkspace {
+  bytes workspace = 1;
+  uint64 expected_revision = 2;
+  string name = 3;
+}
+
+// Deletes the workspace and its views (spec §3.10 "Delete workspace"). `end_kernels` are the
+// kernels the user chose to end; each must be the live kernel of a surface shown only in this
+// workspace's views (PERMISSION_DENIED otherwise). Every other kernel keeps running.
+message DeleteWorkspace {
+  bytes workspace = 1;
+  uint64 expected_revision = 2;
+  repeated bytes end_kernels = 3;
+}
+
+// Appends a view to the workspace. Creating a view never starts a kernel.
+message CreateView {
+  bytes workspace = 1;
+  string name = 2;
+  console.common.v1.LayoutNode layout = 3;
+}
+
+message RenameView {
+  bytes view = 1;
+  uint64 expected_revision = 2;
+  string name = 3;
+}
+
+// Closes (archives) a view (spec §3.10 "Close view"); `end_kernels` as for DeleteWorkspace.
+message CloseView {
+  bytes view = 1;
+  uint64 expected_revision = 2;
+  repeated bytes end_kernels = 3;
+}
+
+// A layout transaction: replaces the view's layout (absent: no panes). The layout must be in
+// canonical form; a stale revision is STALE_REVISION (spec §3.9). Never starts, suspends, or
+// ends a kernel session.
+message ApplyLayout {
+  bytes view = 1;
+  uint64 expected_revision = 2;
+  console.common.v1.LayoutNode layout = 3;
+}
+
+// Records one pane's per-placement state (spec §2.1, §3.3). Last writer wins.
+message SetPaneState {
+  bytes view = 1;
+  bytes pane = 2;
+  console.common.v1.ScrollAnchor scroll = 3;
+  bool follow = 4;
+  string draft = 5;
+}
+
+// Creates a notebook surface and its empty document from a profile. Starts no kernel.
+message CreateSurface {
+  bytes profile = 1;
+  string title = 2;
+}
+
+message RenameSurface {
+  bytes surface = 1;
+  uint64 expected_revision = 2;
+  string title = 3;
+}
+
+// Deletes a surface with its document and history (spec §3.10 "Delete surface"). Its kernel
+// must have ended, or be named in `end_kernel` (BUSY otherwise).
+message DeleteSurface {
+  bytes surface = 1;
+  uint64 expected_revision = 2;
+  bytes end_kernel = 3;
+}
+
+// ---------------------------------------------------------------------------
+// Documents
+// ---------------------------------------------------------------------------
+
+// Inserts a command (no runs) or Markdown cell after `after` (empty: at the start).
+message InsertCell {
+  bytes document = 1;
+  bytes after = 2;
+  oneof content {
+    string command = 3;
+    string markdown = 4;
+  }
+}
+
+// A command cell's text before its first run, its draft afterwards; a Markdown source.
+message EditCell {
+  bytes document = 1;
+  bytes cell = 2;
+  uint64 expected_revision = 3;
+  string text = 4;
+}
+
+message MoveCell {
+  bytes document = 1;
+  bytes cell = 2;
+  bytes after = 3;
+}
+
+// BUSY while one of the cell's runs is queued or running.
+message DeleteCell {
+  bytes document = 1;
+  bytes cell = 2;
+  uint64 expected_revision = 3;
+}
+
+// Appends a command cell with `text` and queues its run on the surface's live kernel (BUSY when
+// it has none, or when it is a Raw-level kernel) (spec §3.3, §3.6).
+message SubmitCommand {
+  bytes document = 1;
+  string text = 2;
+}
+
+// Run again / edit and run (spec §3.6): queues a new run with the draft, or the text.
+message RunCell {
+  bytes document = 1;
+  bytes cell = 2;
+  uint64 expected_revision = 3;
+}
+
+// Interrupts a running run's foreground program (spec §3.10 "Interrupt").
+message InterruptRun {
+  bytes document = 1;
+  bytes run = 2;
+}
+
+// Withdraws a queued run (spec §3.6). BUSY once it was handed to the kernel.
+message CancelRun {
+  bytes document = 1;
+  bytes run = 2;
+}
+
+// Deletes output (spec §3.10 "Clear output").
+message ClearOutput {
+  oneof scope {
+    bytes run = 1;
+    bytes cell = 2;
+    bytes surface = 3;
+    bytes workspace = 4;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Kernels
+// ---------------------------------------------------------------------------
+
+// Starts a kernel session for a surface whose kernel is absent or has ended, from its profile
+// (first start, with optional `cwd` in the profile's environment) or as a restart of the
+// previous one (spec §10.4). BUSY when the surface has a live kernel.
+message StartKernel {
+  bytes surface = 1;
+  console.common.v1.TerminalSize size = 2;
+  console.common.v1.EnvPath cwd = 3;
+}
+
+// Ends the surface's live kernel, if any, and starts a new kernel session on the same surface
+// (spec §3.10 "Restart kernel"). The client confirmed first if a run was in progress.
+message RestartKernel {
+  bytes surface = 1;
+  console.common.v1.TerminalSize size = 2;
+}
+
+// Ends a kernel session: graceful, then forced (spec §3.10, §6.7).
+message EndKernel {
+  bytes kernel_session = 1;
+}
+
+// This client's size for a kernel session (spec §7.6). The daemon clamps it and applies it if
+// this client is the size authority; `claim_authority` makes it the authority. The reply is
+// the size in effect.
+message Resize {
+  bytes kernel_session = 1;
+  console.common.v1.TerminalSize size = 2;
+  bool claim_authority = 3;
+}
+
+// ---------------------------------------------------------------------------
+// Input
+// ---------------------------------------------------------------------------
+
+// An input event for the live run `run` (spec §4.6). BUSY when that run is not running: input
+// meant for one program never reaches another.
+message Input {
+  bytes run = 1;
+  console.common.v1.InputEvent event = 2;
+}
+
+// The position of the event in its kernel session's input order (spec §4.6).
+message InputAccepted {
+  uint64 seq = 1;
+}
+
+// ---------------------------------------------------------------------------
+// Subscriptions and fetches (spec §7.4)
+// ---------------------------------------------------------------------------
+
+// Subscribes to a document's metadata. With `resume_after` (the last sequence number applied,
+// from the same daemon instance), the daemon sends the later deltas if it still keeps them;
+// otherwise it sends a snapshot.
+message SubscribeDocument {
+  bytes document = 1;
+  optional uint64 resume_after = 2;
+}
+
+// With `snapshot`, DocumentSnapshotPage frames at sequence `seq` follow, then deltas from
+// `seq + 1`; without, deltas from `seq + 1` follow, where `seq` is `resume_after`.
+message DocumentSubscribed {
+  bool snapshot = 1;
+  uint64 seq = 2;
+}
+
+message UnsubscribeDocument {
+  bytes document = 1;
+}
+
+// Subscribes to the live screen of a running run (NOT_FOUND when it has none). A
+// ScreenUpdate with `reset` follows, then updates.
+message SubscribeScreen {
+  bytes run = 1;
+}
+
+message UnsubscribeScreen {
+  bytes run = 1;
+}
+
+// The reply lists every kernel session; KernelSessionChanged follows for each change.
+message SubscribeKernelSessions {}
+
+message UnsubscribeKernelSessions {}
+
+// Lines [first_line, first_line + max_lines) of an output stream, or fewer: the reply starts at
+// the first line still kept and is cut to fit a frame; it holds at least one line when any is
+// available from the requested position. Lines are immutable and may be cached forever under
+// (source, index) (spec §7.4).
+message FetchOutput {
+  console.common.v1.OutputSource source = 1;
+  uint64 first_line = 2;
+  uint32 max_lines = 3;
+}
+
+message OutputLines {
+  console.common.v1.OutputSource source = 1;
+  // The index of `lines[0]`.
+  uint64 first_line = 2;
+  repeated console.common.v1.Line lines = 3;
+  // The stream's size now.
+  console.common.v1.OutputSize size = 4;
+}
+
+// One page of a snapshot (spec §7.4 kind 1). Pages count from 0; the client concatenates
+// `cells` and `runs` of all pages and installs the snapshot when `more` is false.
+message DocumentSnapshotPage {
+  bytes document = 1;
+  bytes surface = 2;
+  uint64 seq = 3;
+  uint32 page = 4;
+  bool more = 5;
+  repeated console.common.v1.Cell cells = 6;
+  repeated console.common.v1.Run runs = 7;
+}
+
+// One document transaction (spec §7.4 kind 1): sequence numbers increase by exactly 1.
+message DocumentDelta {
+  bytes document = 1;
+  uint64 seq = 2;
+  repeated console.common.v1.DocumentChange changes = 3;
+}
+
+message KernelSessionChanged {
+  console.common.v1.KernelSessionInfo kernel_session = 1;
+}
+
+enum UnsubscribedReason {
+  UNSUBSCRIBED_REASON_UNSPECIFIED = 0;
+  // The document or surface was deleted.
+  UNSUBSCRIBED_REASON_DELETED = 1;
+  // The run finished: its output is now lines to fetch.
+  UNSUBSCRIBED_REASON_FINISHED = 2;
+  // The client fell behind its bounded queue (spec §6.5): subscribe again to resume.
+  UNSUBSCRIBED_REASON_OVERRUN = 3;
+}
+
+// The daemon ended a subscription.
+message Unsubscribed {
+  oneof target {
+    bytes document = 1;
+    bytes screen_run = 2;
+    bool kernel_sessions = 3;
+  }
+  UnsubscribedReason reason = 4;
+}

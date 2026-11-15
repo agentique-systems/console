@@ -1,0 +1,208 @@
+// Daemon <-> session host protocol (spec §6.3): a subset of the client protocol's messages
+// (shared through console.common.v1) plus credit-based flow control in both directions.
+//
+// Connection. The session host exposes one private endpoint (spec §6.3, §7.1); the daemon
+// connects to it, at the host's start and again after a daemon restart or upgrade (spec §6.8,
+// §10.4). The host speaks first with `hello` (client kind HOST); the daemon answers
+// `hello_ack` (its version, channel, and instance ID) or `error`. The host then sends `status`,
+// and the daemon answers with `ack` (what it has stored) and `credit`.
+//
+// Reliability. Host messages that change the daemon's record of the kernel session are
+// *reliable*: they carry `seq` 1, 2, 3, … for the host's whole lifetime, across daemon
+// connections. The daemon acknowledges `through_seq` only once everything up to it is
+// durable (spec §10.2: lines are acknowledged after they are flushed). The host keeps every
+// unacknowledged reliable message within its budget (spec §10.3: 8 MB) and, on a new
+// connection, resends those after the daemon's `ack`, in order. A receiver ignores a reliable
+// message it already has (seq <= last received) and treats a gap as a protocol error. All
+// other host messages carry `seq` 0.
+//
+// Flow control (spec §6.5). Each side grants the other credit in bytes with `credit`; grants
+// add up. Every message after the handshake counts its encoded length (frame header excluded)
+// against the receiver's credit, except `hello`, `hello_ack`, `error`, `status`, `credit`, and
+// `ack`. A host without credit stops reading the pseudoterminal (output lines are never
+// dropped) and keeps only the latest screen state; a daemon without credit holds its input.
+//
+// Evolution rules: see console/common/v1/common.proto. A daemon supports the current and the
+// previous host protocol major, so a new daemon reconnects to old hosts (spec §6.8).
+syntax = "proto3";
+
+package console.host.v1;
+
+import "console/common/v1/common.proto";
+
+// Every session host -> daemon frame.
+message HostMessage {
+  // 1, 2, 3, … on reliable messages; 0 on all others.
+  uint64 seq = 1;
+
+  oneof body {
+    console.common.v1.Hello hello = 10;
+    HostStatus status = 20;
+    Credit credit = 21;
+    // The live screen of the running run, while the daemon watches it (spec §7.4 kind 3).
+    console.common.v1.ScreenUpdate screen = 22;
+
+    // Reliable.
+    KernelHello kernel_hello = 30;
+    RunStarted run_started = 31;
+    RunFinished run_finished = 32;
+    OutputLines output = 33;
+    KernelExited kernel_exited = 34;
+    SpawnFailed spawn_failed = 35;
+  }
+}
+
+// Every daemon -> session host frame.
+message DaemonMessage {
+  reserved 1;
+
+  oneof body {
+    console.common.v1.Error error = 10;
+    console.common.v1.HelloAck hello_ack = 11;
+    Credit credit = 20;
+    Ack ack = 21;
+    Launch launch = 22;
+    SubmitRun submit_run = 23;
+    Input input = 24;
+    Resize resize = 25;
+    Interrupt interrupt = 26;
+    Terminate terminate = 27;
+    Kill kill = 28;
+    WatchScreen watch_screen = 29;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Connection state (spec §6.8, §10.4)
+// ---------------------------------------------------------------------------
+
+// What a (re)connecting daemon needs to resume (sent once, right after the handshake).
+message HostStatus {
+  // The kernel session this host serves; the host was given it when it was started.
+  bytes kernel_session = 1;
+  // The kernel was launched. A host that was not waits for `launch`.
+  bool launched = 2;
+  // The `seq` the host's next new reliable message will carry.
+  uint64 next_seq = 3;
+  console.common.v1.TerminalSize size = 4;
+}
+
+// Grants the receiver this many more bytes of credit.
+message Credit {
+  uint64 bytes = 1;
+}
+
+// Every reliable message up to `through_seq` is durable in the daemon's store.
+message Ack {
+  uint64 through_seq = 1;
+}
+
+// ---------------------------------------------------------------------------
+// Daemon -> host
+// ---------------------------------------------------------------------------
+
+// Starts the kernel (once per host). `raw_run` names the one run of a Raw-level kernel
+// (spec §6.6) and is empty otherwise.
+message Launch {
+  console.common.v1.LaunchSpec launch = 1;
+  console.common.v1.TerminalSize size = 2;
+  bytes raw_run = 3;
+}
+
+// Hands the next run to the kernel (spec §3.6: only when the kernel is idle).
+message SubmitRun {
+  bytes run = 1;
+  // Exactly the text to execute (spec P-05).
+  string text = 2;
+}
+
+// An input event for the running run, in the kernel session's input order (spec §4.6). The
+// host encodes it with the terminal's current modes (spec §5.5) and drops it when `run` is not
+// running any more.
+message Input {
+  bytes run = 1;
+  uint64 seq = 2;
+  console.common.v1.InputEvent event = 3;
+}
+
+// The terminal size in effect (spec §7.6).
+message Resize {
+  console.common.v1.TerminalSize size = 1;
+}
+
+// Interrupts the foreground program of `run` (spec §6.7); ignored when `run` is not running.
+message Interrupt {
+  bytes run = 1;
+}
+
+// Ends the kernel gracefully (spec §6.7).
+message Terminate {}
+
+// Ends the kernel forcibly (spec §6.7).
+message Kill {}
+
+// Starts (`watch`) or stops sending the live screen of `run`.
+message WatchScreen {
+  bytes run = 1;
+  bool watch = 2;
+}
+
+// ---------------------------------------------------------------------------
+// Host -> daemon (reliable)
+// ---------------------------------------------------------------------------
+
+// The kernel is ready (spec §6.6 `Hello`), at this level (spec §4.2; never RAW), in `cwd`.
+message KernelHello {
+  console.common.v1.KernelLevel level = 1;
+  console.common.v1.EnvPath cwd = 2;
+}
+
+// The run's start marker arrived (spec §4.3, §4.5).
+message RunStarted {
+  bytes run = 1;
+  uint64 at_ms = 2;
+  console.common.v1.EnvPath cwd = 3;
+}
+
+// The run ended (spec §4.5): SUCCEEDED or FAILED (with `exit_code`) from its end marker,
+// INTERRUPTED, or UNKNOWN. `interactive`: it used the alternate screen (spec §5.4).
+message RunFinished {
+  bytes run = 1;
+  uint64 at_ms = 2;
+  console.common.v1.RunStatus status = 3;
+  int32 exit_code = 4;
+  console.common.v1.EnvPath cwd = 5;
+  bool interactive = 6;
+}
+
+// The output stream lines belong to (spec §4.5): a run; the kernel's startup output (spec
+// §4.4 item 7); or a burst of background output, numbered from 1 per kernel session (spec
+// §4.5 rule 2: a new burst after 2 s of silence).
+message OutputStream {
+  oneof stream {
+    bytes run = 1;
+    bool startup = 2;
+    uint64 background_burst = 3;
+  }
+}
+
+// Lines appended to a stream, with the index of the first (spec §5.3). Line indexes make
+// resending idempotent.
+message OutputLines {
+  OutputStream stream = 1;
+  uint64 first_line = 2;
+  repeated console.common.v1.Line lines = 3;
+  // When the lines were produced.
+  uint64 at_ms = 4;
+}
+
+// The kernel process ended (spec §6.6 `Ended`).
+message KernelExited {
+  console.common.v1.KernelExit exit = 1;
+  uint64 at_ms = 2;
+}
+
+// The kernel could not be started (spec §6.6 `Failed`).
+message SpawnFailed {
+  console.common.v1.FailureReason reason = 1;
+}

@@ -1,0 +1,293 @@
+//! Workspaces, views, surfaces, and the ownership rules between them (spec §2.1, §2.2, §3.9,
+//! §3.10).
+//!
+//! The rules encoded here are normative (spec §2.2):
+//!
+//! * a view owns its layout, never the kernel sessions behind its surfaces;
+//! * a pane references exactly one surface; a surface may appear in several panes and views;
+//! * a surface owns its document and binds at most one live kernel session; a restart binds a
+//!   new kernel session to the same surface ([`Surface::bind_kernel`]);
+//! * a surface no pane references is *unplaced*, and its kernel session *detached*. Nothing here
+//!   ends a kernel session: placement is bookkeeping, and reference counts are never a reason to
+//!   end a process (spec P-03).
+
+pub mod layout;
+pub mod lifecycle;
+
+use std::collections::BTreeMap;
+
+use crate::env::EnvPath;
+use crate::ids::{DocumentId, KernelSessionId, PaneId, ProfileId, SurfaceId, ViewId, WorkspaceId};
+use crate::kernel::{KernelSession, is_valid_name};
+use crate::time::Timestamp;
+
+pub use layout::{
+    Axis, Edge, LayoutError, LayoutHistory, LayoutNode, Pane, Rect, ScrollAnchor, UNDO_STEPS,
+};
+
+/// A change to a workspace, view, or surface that was not applied. The entity is unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum EditError {
+    /// The caller's revision is not the current one: refresh and retry once (spec §3.9).
+    #[error("stale revision: expected {expected}, current is {actual}")]
+    StaleRevision {
+        /// Revision the caller based its change on.
+        expected: u64,
+        /// The current revision.
+        actual: u64,
+    },
+    /// A name is too long or contains control characters (spec §12.2).
+    #[error("invalid name")]
+    InvalidName,
+    /// The layout operation itself was invalid.
+    #[error(transparent)]
+    Layout(#[from] LayoutError),
+    /// The kernel session cannot be bound to this surface: it belongs to another surface, or
+    /// the surface's current kernel session is still live (spec §2.2, §6.6).
+    #[error("kernel session {0} cannot be bound to this surface")]
+    Binding(KernelSessionId),
+}
+
+fn check_revision(expected: u64, actual: u64) -> Result<(), EditError> {
+    if expected == actual { Ok(()) } else { Err(EditError::StaleRevision { expected, actual }) }
+}
+
+fn check_name(name: &str) -> Result<(), EditError> {
+    if is_valid_name(name) { Ok(()) } else { Err(EditError::InvalidName) }
+}
+
+/// A named context: optional root directories and an ordered list of views (spec §2.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Workspace {
+    /// Identity.
+    pub id: WorkspaceId,
+    /// Display name. Never a key (spec §2.4).
+    pub name: String,
+    /// Root directories; each may belong to a different execution environment (spec §13.4).
+    pub roots: Vec<EnvPath>,
+    /// Views, in sidebar order.
+    pub views: Vec<ViewId>,
+    /// Bumped by every committed change.
+    pub revision: u64,
+}
+
+impl Workspace {
+    /// A new workspace at revision 1 with no views.
+    pub fn new(id: WorkspaceId, name: String, roots: Vec<EnvPath>) -> Result<Self, EditError> {
+        check_name(&name)?;
+        Ok(Self { id, name, roots, views: Vec::new(), revision: 1 })
+    }
+
+    /// Renames the workspace at `expected_revision`.
+    pub fn rename(&mut self, expected_revision: u64, name: String) -> Result<(), EditError> {
+        check_revision(expected_revision, self.revision)?;
+        check_name(&name)?;
+        self.name = name;
+        self.revision += 1;
+        Ok(())
+    }
+
+    /// Appends a newly created view to the sidebar order.
+    pub fn add_view(&mut self, view: ViewId) {
+        if !self.views.contains(&view) {
+            self.views.push(view);
+            self.revision += 1;
+        }
+    }
+}
+
+/// A named, persistent arrangement: a layout tree of panes (spec §2.1). Selecting a view never
+/// starts a process.
+#[derive(Debug, Clone, PartialEq)]
+pub struct View {
+    /// Identity.
+    pub id: ViewId,
+    /// The workspace it belongs to.
+    pub workspace: WorkspaceId,
+    /// Display name.
+    pub name: String,
+    /// The layout; `None` when the view has no panes.
+    pub layout: Option<LayoutNode>,
+    /// Bumped by every committed change; the concurrency token of layout transactions
+    /// (spec §3.9).
+    pub revision: u64,
+    /// When the view was closed. A closed view is archived for 7 days *(tunable)* (spec §3.10).
+    pub archived_at: Option<Timestamp>,
+}
+
+impl View {
+    /// A new view at revision 1. The layout must be in canonical form.
+    pub fn new(
+        id: ViewId,
+        workspace: WorkspaceId,
+        name: String,
+        layout: Option<LayoutNode>,
+    ) -> Result<Self, EditError> {
+        check_name(&name)?;
+        if let Some(layout) = &layout {
+            layout.validate()?;
+        }
+        Ok(Self { id, workspace, name, layout, revision: 1, archived_at: None })
+    }
+
+    /// The view's panes in visual order.
+    #[must_use]
+    pub fn panes(&self) -> Vec<&Pane> {
+        self.layout.as_ref().map(LayoutNode::panes).unwrap_or_default()
+    }
+
+    /// Applies one layout transaction (spec §3.9): replaces the layout at `expected_revision`.
+    /// A stale revision is rejected; the new layout must be in canonical form. No layout
+    /// transaction starts, suspends, or ends a kernel session.
+    pub fn apply_layout(
+        &mut self,
+        expected_revision: u64,
+        layout: Option<LayoutNode>,
+    ) -> Result<(), EditError> {
+        self.edit_layout(expected_revision, |current| {
+            *current = layout;
+            Ok(())
+        })
+    }
+
+    /// Applies one layout transaction built by `edit` on a copy of the layout. If `edit` fails
+    /// or leaves the layout outside the canonical form, the view is unchanged.
+    pub fn edit_layout<T>(
+        &mut self,
+        expected_revision: u64,
+        edit: impl FnOnce(&mut Option<LayoutNode>) -> Result<T, LayoutError>,
+    ) -> Result<T, EditError> {
+        check_revision(expected_revision, self.revision)?;
+        let mut draft = self.layout.clone();
+        let value = edit(&mut draft)?;
+        if let Some(layout) = &draft {
+            layout.validate()?;
+        }
+        self.layout = draft;
+        self.revision += 1;
+        Ok(value)
+    }
+
+    /// Records a pane's per-placement state (spec §2.1 "Pane", §3.3): scroll anchor, follow
+    /// mode, and input draft. Not a layout transaction: it carries no expected revision (the
+    /// state is the pane's own, last writer wins) but bumps the revision like every change.
+    pub fn set_pane_state(
+        &mut self,
+        pane: PaneId,
+        scroll: Option<ScrollAnchor>,
+        follow: bool,
+        draft: String,
+    ) -> Result<(), EditError> {
+        let revision = self.revision;
+        self.edit_layout(revision, |layout| {
+            let slot = layout
+                .as_mut()
+                .and_then(|l| l.pane_mut(pane))
+                .ok_or(LayoutError::PaneNotFound(pane))?;
+            slot.scroll = scroll;
+            slot.follow = follow;
+            slot.draft = draft;
+            Ok(())
+        })
+    }
+
+    /// Renames the view at `expected_revision`.
+    pub fn rename(&mut self, expected_revision: u64, name: String) -> Result<(), EditError> {
+        check_revision(expected_revision, self.revision)?;
+        check_name(&name)?;
+        self.name = name;
+        self.revision += 1;
+        Ok(())
+    }
+
+    /// Closes (archives) the view at `expected_revision` (spec §3.10 "Close view"). The
+    /// kernel sessions behind its surfaces are not touched here: see [`lifecycle`].
+    pub fn archive(&mut self, expected_revision: u64, at: Timestamp) -> Result<(), EditError> {
+        check_revision(expected_revision, self.revision)?;
+        self.archived_at = Some(at);
+        self.revision += 1;
+        Ok(())
+    }
+}
+
+/// A persistent object with a stable identity that owns one document and binds at most one
+/// live kernel session (spec §2.1, §2.5). In v1 every surface is a notebook.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Surface {
+    /// Identity; kept across kernel restarts.
+    pub id: SurfaceId,
+    /// Display name.
+    pub title: String,
+    /// The document this surface owns.
+    pub document: DocumentId,
+    /// The profile it was created from.
+    pub profile: ProfileId,
+    /// The kernel session most recently bound to it: live, or final with its history kept
+    /// ("Kernel ended"); `None` before the first start. At most this one can be live.
+    pub kernel: Option<KernelSessionId>,
+    /// Bumped by every committed change.
+    pub revision: u64,
+}
+
+impl Surface {
+    /// A new surface at revision 1 with no kernel session.
+    pub fn new(
+        id: SurfaceId,
+        title: String,
+        document: DocumentId,
+        profile: ProfileId,
+    ) -> Result<Self, EditError> {
+        check_name(&title)?;
+        Ok(Self { id, title, document, profile, kernel: None, revision: 1 })
+    }
+
+    /// Renames the surface at `expected_revision`.
+    pub fn rename(&mut self, expected_revision: u64, title: String) -> Result<(), EditError> {
+        check_revision(expected_revision, self.revision)?;
+        check_name(&title)?;
+        self.title = title;
+        self.revision += 1;
+        Ok(())
+    }
+
+    /// Binds a newly started kernel session (spec §2.2, §6.6). `kernel` must be bound to this
+    /// surface and must not be the current one; `previous` is the current kernel session, which
+    /// must be final, so a surface never binds two live kernel sessions.
+    pub fn bind_kernel(
+        &mut self,
+        kernel: &KernelSession,
+        previous: Option<&KernelSession>,
+    ) -> Result<(), EditError> {
+        let refused = Err(EditError::Binding(kernel.id()));
+        if kernel.surface() != self.id || Some(kernel.id()) == self.kernel {
+            return refused;
+        }
+        match (self.kernel, previous) {
+            (None, None) => {}
+            (Some(current), Some(previous))
+                if previous.id() == current && previous.state().is_final() => {}
+            _ => return refused,
+        }
+        self.kernel = Some(kernel.id());
+        self.revision += 1;
+        Ok(())
+    }
+}
+
+/// Every placement of every surface across `views` (spec §2.2): a surface missing from the map
+/// is unplaced. Archived views place nothing.
+#[must_use]
+pub fn placements<'a>(
+    views: impl IntoIterator<Item = &'a View>,
+) -> BTreeMap<SurfaceId, Vec<(ViewId, PaneId)>> {
+    let mut map: BTreeMap<SurfaceId, Vec<(ViewId, PaneId)>> = BTreeMap::new();
+    for view in views.into_iter().filter(|v| v.archived_at.is_none()) {
+        for pane in view.panes() {
+            map.entry(pane.surface).or_default().push((view.id, pane.id));
+        }
+    }
+    map
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,263 @@
+//! Tests for the client protocol: one answer per request, operation IDs on mutating requests,
+//! versions, and document synchronization on the wire (spec §7.2, §7.4, §7.5).
+
+use console_domain::document::{Document, NewCell, Snapshot};
+use console_domain::ids::{CellId, DocumentId, KernelSessionId, RunId, SurfaceId};
+use console_domain::run::{RunOrigin, RunStatus};
+use console_domain::time::Timestamp;
+use prost::Message;
+
+use super::*;
+use crate::common::handshake::{accept_hello, hello};
+use crate::version::negotiate;
+
+fn every_request() -> Vec<Request> {
+    vec![
+        Request::Hello(Default::default()),
+        Request::ListWorkspaces(Default::default()),
+        Request::ListViews(Default::default()),
+        Request::ListSurfaces(Default::default()),
+        Request::ListKernelSessions(Default::default()),
+        Request::ListProfiles(Default::default()),
+        Request::CreateWorkspace(Default::default()),
+        Request::RenameWorkspace(Default::default()),
+        Request::DeleteWorkspace(Default::default()),
+        Request::CreateView(Default::default()),
+        Request::RenameView(Default::default()),
+        Request::CloseView(Default::default()),
+        Request::ApplyLayout(Default::default()),
+        Request::SetPaneState(Default::default()),
+        Request::CreateSurface(Default::default()),
+        Request::RenameSurface(Default::default()),
+        Request::DeleteSurface(Default::default()),
+        Request::InsertCell(Default::default()),
+        Request::EditCell(Default::default()),
+        Request::MoveCell(Default::default()),
+        Request::DeleteCell(Default::default()),
+        Request::SubmitCommand(Default::default()),
+        Request::RunCell(Default::default()),
+        Request::InterruptRun(Default::default()),
+        Request::CancelRun(Default::default()),
+        Request::ClearOutput(Default::default()),
+        Request::StartKernel(Default::default()),
+        Request::RestartKernel(Default::default()),
+        Request::EndKernel(Default::default()),
+        Request::Resize(Default::default()),
+        Request::Input(Default::default()),
+        Request::SubscribeDocument(Default::default()),
+        Request::UnsubscribeDocument(Default::default()),
+        Request::SubscribeScreen(Default::default()),
+        Request::UnsubscribeScreen(Default::default()),
+        Request::SubscribeKernelSessions(Default::default()),
+        Request::UnsubscribeKernelSessions(Default::default()),
+        Request::FetchOutput(Default::default()),
+    ]
+}
+
+fn every_answer() -> Vec<Answer> {
+    vec![
+        Answer::Error(Default::default()),
+        Answer::HelloAck(Default::default()),
+        Answer::Done(Default::default()),
+        Answer::Workspaces(Default::default()),
+        Answer::Views(Default::default()),
+        Answer::Surfaces(Default::default()),
+        Answer::KernelSessions(Default::default()),
+        Answer::Profiles(Default::default()),
+        Answer::Workspace(Default::default()),
+        Answer::View(Default::default()),
+        Answer::Surface(Default::default()),
+        Answer::Cell(Default::default()),
+        Answer::Run(Default::default()),
+        Answer::KernelSession(Default::default()),
+        Answer::Size(Default::default()),
+        Answer::InputAccepted(Default::default()),
+        Answer::DocumentSubscribed(Default::default()),
+        Answer::OutputLines(Default::default()),
+        Answer::SnapshotPage(Default::default()),
+        Answer::Delta(Default::default()),
+        Answer::Screen(Default::default()),
+        Answer::KernelSessionChanged(Default::default()),
+        Answer::Unsubscribed(Default::default()),
+    ]
+}
+
+#[test]
+fn every_request_has_exactly_one_kind_of_reply_or_an_error() {
+    // Spec §7.5: every request gets exactly one answer, a reply or a typed error.
+    let answers_list = every_answer();
+    for request in every_request() {
+        let valid: Vec<&Answer> = answers_list.iter().filter(|a| answers(&request, a)).collect();
+        match expected_reply(&request) {
+            None => assert!(matches!(request, Request::Hello(_))),
+            Some(reply) => {
+                assert_eq!(valid.len(), 2, "{request:?}: its reply and an error");
+                assert!(valid.iter().any(|a| matches!(a, Answer::Error(_))));
+                assert!(valid.iter().any(|a| reply_kind(a) == Some(reply)));
+            }
+        }
+    }
+    // Stream messages and the handshake are never replies.
+    for answer in &answers_list {
+        let stream = matches!(
+            answer,
+            Answer::SnapshotPage(_)
+                | Answer::Delta(_)
+                | Answer::Screen(_)
+                | Answer::KernelSessionChanged(_)
+                | Answer::Unsubscribed(_)
+        );
+        if stream || matches!(answer, Answer::HelloAck(_) | Answer::Error(_)) {
+            assert_eq!(reply_kind(answer), None);
+        }
+    }
+}
+
+#[test]
+fn mutating_requests_and_only_they_carry_an_operation_id() {
+    // Spec §7.5: mutating requests carry an operation ID.
+    let mutating: Vec<bool> = every_request().iter().map(is_mutating).collect();
+    assert_eq!(mutating.iter().filter(|m| **m).count(), 25);
+    assert!(is_mutating(&Request::Input(Default::default())), "typing twice must be impossible");
+    assert!(!is_mutating(&Request::FetchOutput(Default::default())));
+
+    let op = OperationId::new();
+    let message = |body: Request, op: Vec<u8>| pb::ClientMessage {
+        request_id: 7,
+        operation_id: op,
+        body: Some(body),
+    };
+    let insert = Request::InsertCell(Default::default());
+    assert_eq!(check_request(&message(insert.clone(), op.to_bytes().to_vec())), Ok(Some(op)));
+    let refused = check_request(&message(insert.clone(), Vec::new())).unwrap_err();
+    assert_eq!(refused.code, ErrorCode::Unsupported);
+    assert!(check_request(&message(insert, vec![1; 15])).is_err());
+    let fetch = Request::FetchOutput(Default::default());
+    assert_eq!(check_request(&message(fetch.clone(), Vec::new())), Ok(None));
+    assert!(check_request(&message(fetch, op.to_bytes().to_vec())).is_err());
+}
+
+#[test]
+fn malformed_envelopes_are_refused() {
+    let zero = pb::ClientMessage {
+        request_id: 0,
+        operation_id: Vec::new(),
+        body: Some(Request::ListProfiles(Default::default())),
+    };
+    assert!(check_request(&zero).is_err());
+    let empty = pb::ClientMessage { request_id: 1, operation_id: Vec::new(), body: None };
+    assert!(check_request(&empty).is_err());
+    let late_hello = pb::ClientMessage {
+        request_id: 1,
+        operation_id: Vec::new(),
+        body: Some(Request::Hello(Default::default())),
+    };
+    assert!(check_request(&late_hello).is_err());
+}
+
+#[test]
+fn client_and_daemon_of_this_build_agree_and_accept_their_kinds() {
+    assert_eq!(negotiate(CLIENT_SUPPORTED, DAEMON_SUPPORTED), Ok(CURRENT));
+    assert_eq!(CURRENT.major, 2);
+    for kind in ACCEPTED_KINDS {
+        assert!(
+            accept_hello(
+                &hello(*kind, "0.1.0", CLIENT_SUPPORTED, &[]),
+                DAEMON_SUPPORTED,
+                ACCEPTED_KINDS
+            )
+            .is_ok()
+        );
+    }
+    let host = hello(ClientKind::Host, "0.1.0", CLIENT_SUPPORTED, &[]);
+    assert!(accept_hello(&host, DAEMON_SUPPORTED, ACCEPTED_KINDS).is_err());
+    assert_eq!(IDEMPOTENCY_WINDOW.as_secs(), 300);
+}
+
+fn busy_document() -> (Document, Vec<Delta>) {
+    let mut doc = Document::new(DocumentId::new(), SurfaceId::new());
+    let kernel = KernelSessionId::new();
+    let mut deltas = Vec::new();
+    for i in 0..40u64 {
+        let (cell, run) = (CellId::new(), RunId::new());
+        deltas.push(
+            doc.append_command(
+                cell,
+                run,
+                kernel,
+                format!("echo {i} {}", "x".repeat(200)),
+                RunOrigin::User,
+            )
+            .unwrap(),
+        );
+        deltas.push(doc.start_run(run, i + 1, Timestamp(i * 10), None, true).unwrap());
+        deltas.push(
+            doc.finish_run(
+                run,
+                RunStatus::from_exit_code(i32::try_from(i % 3).unwrap()),
+                Timestamp(i * 10 + 5),
+                None,
+                false,
+            )
+            .unwrap(),
+        );
+        if i.is_multiple_of(4) {
+            deltas.push(
+                doc.insert_cell(CellId::new(), Some(cell), NewCell::Markdown(format!("note {i}")))
+                    .unwrap(),
+            );
+        }
+    }
+    (doc, deltas)
+}
+
+#[test]
+fn deltas_survive_the_wire_and_rebuild_the_document() {
+    // Spec §7.4 kind 1: a snapshot followed by ordered deltas.
+    let (doc, deltas) = busy_document();
+    let mut replica = Document::new(doc.id(), doc.surface());
+    for delta in &deltas {
+        let wire = pb::DocumentDelta::try_from(delta).unwrap();
+        let decoded = pb::DocumentDelta::decode(wire.encode_to_vec().as_slice()).unwrap();
+        let back = Delta::try_from(decoded).unwrap();
+        assert_eq!(&back, delta);
+        replica.apply(&back).unwrap();
+    }
+    assert_eq!(replica, doc);
+}
+
+#[test]
+fn snapshots_are_paged_and_reassembled() {
+    // Spec §7.4: "sent in pages"; spec §7.2: stream messages target 64 KiB.
+    let (doc, _) = busy_document();
+    let snapshot = doc.snapshot();
+    let pages = snapshot_pages(&snapshot, 4 * 1024).unwrap();
+    assert!(pages.len() > 3, "{} pages", pages.len());
+    for page in &pages[..pages.len() - 1] {
+        assert!(page.more);
+        assert!(page.encoded_len() <= 4 * 1024 + 1024, "page of {} bytes", page.encoded_len());
+    }
+    assert!(!pages.last().unwrap().more);
+
+    let mut assembler = SnapshotAssembler::new();
+    let mut result = None;
+    for page in pages.clone() {
+        result = assembler.push(page).unwrap();
+    }
+    let rebuilt: Snapshot = result.expect("complete after the last page");
+    assert_eq!(rebuilt, snapshot);
+    assert_eq!(Document::from_snapshot(rebuilt).unwrap(), doc);
+
+    // A missing or repeated page is refused.
+    let mut assembler = SnapshotAssembler::new();
+    assembler.push(pages[0].clone()).unwrap();
+    assert!(assembler.push(pages[2].clone()).is_err());
+    let mut assembler = SnapshotAssembler::new();
+    assert!(assembler.push(pages[1].clone()).is_err(), "must start at page 0");
+
+    // An empty document is one page.
+    let empty = Document::new(DocumentId::new(), SurfaceId::new()).snapshot();
+    let pages = snapshot_pages(&empty, 64 * 1024).unwrap();
+    assert_eq!(pages.len(), 1);
+    assert_eq!(SnapshotAssembler::new().push(pages[0].clone()).unwrap(), Some(empty));
+}

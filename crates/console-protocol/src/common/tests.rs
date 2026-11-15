@@ -1,0 +1,745 @@
+//! Tests for the shared protocol pieces: domain ↔ wire round trips and their validation, the
+//! handshake, typed errors, and frame limits (spec §2, §7.2, §7.3, §7.4).
+
+use std::path::PathBuf;
+
+use bytes::{BufMut, BytesMut};
+use console_domain::document::{
+    Cell, CellKind, CommandCell, DocumentChange, OutputCell, SystemNotice,
+};
+use console_domain::env::{EnvPath, ExecEnv};
+use console_domain::ids::{
+    CellId, DocumentId, KernelSessionId, PaneId, ProfileId, RunId, SurfaceId, ViewId, WorkspaceId,
+};
+use console_domain::input::{
+    InputEvent, Key, KeyAction, KeyEvent, Modifiers, MouseAction, MouseButton, MouseEvent, NamedKey,
+};
+use console_domain::kernel::{
+    FailureReason, KernelExit, KernelLevel, KernelSessionInfo, KernelState, LaunchSpec, LostReason,
+    Profile, TerminalSize,
+};
+use console_domain::output::{
+    Color, Link, LogicalLine, OutputSize, OutputSource, Style, StyleFlags, StyleRun, StyledText,
+    Underline,
+};
+use console_domain::run::{Run, RunOrigin, RunStatus};
+use console_domain::screen::{
+    Cursor, CursorShape, MouseTracking, ScreenModes, ScreenRow, ScreenUpdate,
+};
+use console_domain::time::Timestamp;
+use console_domain::workspace::{Edge, LayoutNode, Pane, ScrollAnchor, Surface, View, Workspace};
+use proptest::prelude::*;
+use prost::Message;
+
+use super::convert::{ConvertError, id, optional_id};
+use super::error::{ErrorCode, RemoteError};
+use super::handshake::{
+    ClientKind, DaemonInstanceId, HandshakeError, MAX_HANDSHAKE_LIST_LEN, accept_hello, check_ack,
+    hello, hello_ack, refusal,
+};
+use super::{MAX_FRAME_LEN, codec, pb};
+use crate::endpoint::Channel;
+use crate::frame::FrameError;
+use crate::version::ProtocolVersion;
+
+fn round_trip<D, W>(value: &D) -> D
+where
+    D: std::fmt::Debug + PartialEq,
+    for<'a> W: TryFrom<&'a D, Error = ConvertError>,
+    W: Message + Default + PartialEq + std::fmt::Debug,
+    D: TryFrom<W, Error = ConvertError>,
+{
+    let wire = W::try_from(value).expect("encodes");
+    // Through bytes, as on a connection.
+    let decoded = W::decode(wire.encode_to_vec().as_slice()).expect("decodes");
+    assert_eq!(decoded, wire);
+    D::try_from(decoded).expect("converts back")
+}
+
+fn launch() -> LaunchSpec {
+    LaunchSpec {
+        env: ExecEnv::Wsl { distro: "Ubuntu".into() },
+        program: "/bin/bash".into(),
+        args: vec!["-l".into()],
+        cwd: Some(EnvPath::Wsl { distro: "Ubuntu".into(), path: "/home/u".into() }),
+        env_overrides: vec![("LANG".into(), "C.UTF-8".into())],
+        level: KernelLevel::Full,
+    }
+}
+
+fn size() -> TerminalSize {
+    TerminalSize::new(120, 40).unwrap()
+}
+
+fn styled() -> StyledText {
+    let bold = Style {
+        fg: Color::Indexed(1),
+        bg: Color::Rgb(1, 2, 3),
+        flags: StyleFlags::BOLD,
+        ..Style::default()
+    };
+    let curly = Style {
+        underline: Underline::Curly,
+        underline_color: Color::Rgb(255, 0, 0),
+        ..Style::default()
+    };
+    StyledText::new(
+        "error: héllo https://x.dev".into(),
+        vec![StyleRun { len: 6, style: bold }, StyleRun { len: 7, style: curly }],
+        vec![Link { start: 14, len: 13, uri: "https://x.dev".into() }],
+    )
+    .unwrap()
+}
+
+#[test]
+fn ids_are_required_16_byte_uuid_v7_values() {
+    let run = RunId::new();
+    assert_eq!(id::<RunId>("run", &run.to_bytes()), Ok(run));
+    assert_eq!(id::<RunId>("run", &[]), Err(ConvertError::Missing("run")));
+    assert!(matches!(id::<RunId>("run", &[1; 15]), Err(ConvertError::BadId { field: "run", .. })));
+    assert!(
+        matches!(id::<RunId>("run", &[0; 16]), Err(ConvertError::BadId { .. })),
+        "not a UUIDv7"
+    );
+    assert_eq!(optional_id::<CellId>("after", &[]), Ok(None));
+}
+
+#[test]
+fn environments_paths_launch_specs_and_profiles_round_trip() {
+    assert_eq!(round_trip::<LaunchSpec, pb::LaunchSpec>(&launch()), launch());
+    let host = LaunchSpec {
+        env: ExecEnv::Host,
+        cwd: Some(EnvPath::Host(PathBuf::from("C:\\src"))),
+        level: KernelLevel::Prompt,
+        ..launch()
+    };
+    assert_eq!(round_trip::<LaunchSpec, pb::LaunchSpec>(&host), host);
+    let profile = Profile { id: ProfileId::new(), name: "Ubuntu (WSL)".into(), launch: launch() };
+    assert_eq!(round_trip::<Profile, pb::Profile>(&profile), profile);
+}
+
+#[test]
+fn launch_specs_are_validated_on_decode() {
+    let mut wire = pb::LaunchSpec::try_from(&launch()).unwrap();
+    wire.level = pb::KernelLevel::Unspecified as i32;
+    assert_eq!(LaunchSpec::try_from(wire.clone()), Err(ConvertError::UnknownEnum("level")));
+    wire.level = pb::KernelLevel::Full as i32;
+    wire.cwd = Some(pb::EnvPath { wsl_distro: String::new(), path: "C:\\src".into() });
+    assert!(
+        matches!(LaunchSpec::try_from(wire), Err(ConvertError::Invalid { .. })),
+        "a host cwd for a WSL kernel"
+    );
+}
+
+#[test]
+fn kernel_states_and_session_info_round_trip_and_reject_mixed_fields() {
+    let run = RunId::new();
+    for state in [
+        KernelState::Starting,
+        KernelState::Idle,
+        KernelState::Busy(run),
+        KernelState::Ending(Some(run)),
+        KernelState::Ending(None),
+        KernelState::Ended(KernelExit::Code(3)),
+        KernelState::Ended(KernelExit::Signal(9)),
+        KernelState::Ended(KernelExit::Unknown),
+        KernelState::Failed(FailureReason::AccessDenied),
+        KernelState::Lost(LostReason::WslStopped),
+    ] {
+        let wire = pb::KernelState::from(state);
+        assert_eq!(KernelState::try_from(wire), Ok(state));
+    }
+    let mut busy_without_run = pb::KernelState::from(KernelState::Busy(run));
+    busy_without_run.run.clear();
+    assert!(KernelState::try_from(busy_without_run).is_err());
+    let mut idle_with_run = pb::KernelState::from(KernelState::Idle);
+    idle_with_run.run = run.to_bytes().to_vec();
+    assert!(KernelState::try_from(idle_with_run).is_err());
+    let mut lost = pb::KernelState::from(KernelState::Lost(LostReason::HostLost));
+    lost.lost = 0;
+    assert_eq!(KernelState::try_from(lost), Err(ConvertError::UnknownEnum("lost")));
+
+    let info = KernelSessionInfo {
+        id: KernelSessionId::new(),
+        surface: SurfaceId::new(),
+        launch: launch(),
+        level: KernelLevel::Prompt,
+        state: KernelState::Busy(run),
+        size: size(),
+        cwd: Some(EnvPath::Wsl { distro: "Ubuntu".into(), path: "/tmp".into() }),
+    };
+    assert_eq!(round_trip::<KernelSessionInfo, pb::KernelSessionInfo>(&info), info);
+    assert!(TerminalSize::try_from(pb::TerminalSize { cols: 70_000, rows: 24 }).is_err());
+    assert!(TerminalSize::try_from(pb::TerminalSize { cols: 10, rows: 24 }).is_err());
+}
+
+#[test]
+fn workspaces_views_layouts_and_surfaces_round_trip() {
+    let ws = Workspace {
+        views: vec![ViewId::new(), ViewId::new()],
+        revision: 7,
+        ..Workspace::new(
+            WorkspaceId::new(),
+            "Backend".into(),
+            vec![EnvPath::Host(PathBuf::from("C:\\src"))],
+        )
+        .unwrap()
+    };
+    assert_eq!(round_trip::<Workspace, pb::Workspace>(&ws), ws);
+
+    let (a, b, c) =
+        (Pane::new(SurfaceId::new()), Pane::new(SurfaceId::new()), Pane::new(SurfaceId::new()));
+    let mut layout = LayoutNode::single(a.clone());
+    layout.split(a.id, Edge::Right, b.clone()).unwrap();
+    layout.split(b.id, Edge::Bottom, c).unwrap();
+    let anchored = layout.pane_mut(a.id).unwrap();
+    anchored.scroll = Some(ScrollAnchor { cell: CellId::new(), line: 4 });
+    anchored.draft = "git st".into();
+    anchored.follow = false;
+    let mut view = View::new(ViewId::new(), ws.id, "Development".into(), Some(layout)).unwrap();
+    view.revision = 12;
+    view.archived_at = Some(Timestamp(99));
+    let back =
+        View::try_from(pb::View::decode(pb::View::from(&view).encode_to_vec().as_slice()).unwrap())
+            .unwrap();
+    assert_eq!(back, view);
+    let empty = View::new(ViewId::new(), ws.id, "Empty".into(), None).unwrap();
+    assert_eq!(View::try_from(pb::View::from(&empty)).unwrap(), empty);
+
+    // A non-canonical layout is refused (spec §3.9).
+    let mut wire = pb::View::from(&empty);
+    wire.layout = Some(pb::LayoutNode {
+        node: Some(pb::layout_node::Node::Split(pb::Split {
+            axis: pb::Axis::Vertical as i32,
+            children: Vec::new(),
+        })),
+    });
+    assert!(View::try_from(wire).is_err());
+
+    let mut surface =
+        Surface::new(SurfaceId::new(), "API".into(), DocumentId::new(), ProfileId::new()).unwrap();
+    assert_eq!(Surface::try_from(pb::Surface::from(&surface)).unwrap(), surface);
+    surface.kernel = Some(KernelSessionId::new());
+    assert_eq!(Surface::try_from(pb::Surface::from(&surface)).unwrap(), surface);
+}
+
+#[test]
+fn cells_of_every_kind_and_changes_round_trip() {
+    let kernel = KernelSessionId::new();
+    let held = OutputCell {
+        kernel_session: kernel,
+        started_at: Timestamp(5),
+        output: OutputSize { lines: 3, bytes: 40, longest_line_cells: 20, first_line: 1 },
+        sealed: true,
+    };
+    let cells = [
+        CellKind::Command(CommandCell {
+            text: "cargo test".into(),
+            draft: Some("cargo test parser".into()),
+            runs: vec![RunId::new()],
+        }),
+        CellKind::Command(CommandCell::default()),
+        CellKind::Markdown { source: "## Deploy\n\nRun after the release.".into() },
+        CellKind::Output(held),
+        CellKind::System(SystemNotice::KernelRestarted { kernel_session: kernel }),
+        CellKind::System(SystemNotice::SessionEnded {
+            kernel_session: kernel,
+            reason: LostReason::SystemRestart,
+        }),
+        CellKind::System(SystemNotice::StartupOutput(held)),
+    ];
+    for kind in cells {
+        let cell = Cell { id: CellId::new(), kind, revision: 3 };
+        let wire = pb::Cell::from(&cell);
+        assert_eq!(
+            Cell::try_from(pb::Cell::decode(wire.encode_to_vec().as_slice()).unwrap()),
+            Ok(cell.clone())
+        );
+        for change in [
+            DocumentChange::CellInserted { after: Some(CellId::new()), cell: cell.clone() },
+            DocumentChange::CellInserted { after: None, cell: cell.clone() },
+            DocumentChange::CellUpdated(cell.clone()),
+        ] {
+            assert_eq!(round_trip::<DocumentChange, pb::DocumentChange>(&change), change);
+        }
+    }
+    for change in [
+        DocumentChange::CellMoved { cell: CellId::new(), after: None },
+        DocumentChange::CellDeleted(CellId::new()),
+        DocumentChange::RunRemoved(RunId::new()),
+        DocumentChange::RunUpdated(finished_run(RunStatus::Failed(101))),
+    ] {
+        assert_eq!(round_trip::<DocumentChange, pb::DocumentChange>(&change), change);
+    }
+    let invalid = pb::Cell {
+        revision: 0,
+        ..pb::Cell::from(&Cell {
+            id: CellId::new(),
+            kind: CellKind::Markdown { source: String::new() },
+            revision: 1,
+        })
+    };
+    assert!(Cell::try_from(invalid).is_err(), "revision 0");
+}
+
+fn finished_run(status: RunStatus) -> Run {
+    Run {
+        id: RunId::new(),
+        cell: CellId::new(),
+        kernel_session: KernelSessionId::new(),
+        execution_number: Some(4),
+        submitted_text: "cargo build --release".into(),
+        origin: RunOrigin::Runbook,
+        verified: true,
+        status,
+        started_at: Some(Timestamp(1_000)),
+        ended_at: Some(Timestamp(39_200)),
+        cwd_before: Some(EnvPath::Host(PathBuf::from("C:\\src\\api"))),
+        cwd_after: Some(EnvPath::Host(PathBuf::from("C:\\src\\api"))),
+        output: OutputSize { lines: 2, bytes: 80, longest_line_cells: 50, first_line: 0 },
+        interactive: false,
+    }
+}
+
+#[test]
+fn runs_round_trip_with_their_status_and_exit_code() {
+    for status in [
+        RunStatus::Succeeded,
+        RunStatus::Failed(101),
+        RunStatus::Failed(-1073741819),
+        RunStatus::Unknown,
+        RunStatus::Interrupted,
+    ] {
+        let run = finished_run(status);
+        assert_eq!(round_trip::<Run, pb::Run>(&run), run);
+    }
+    let queued = Run::queued(
+        RunId::new(),
+        CellId::new(),
+        KernelSessionId::new(),
+        String::new(),
+        RunOrigin::User,
+    )
+    .unwrap();
+    assert_eq!(round_trip::<Run, pb::Run>(&queued), queued);
+
+    let mut wire = pb::Run::try_from(&finished_run(RunStatus::Failed(2))).unwrap();
+    wire.exit_code = 0;
+    assert_eq!(
+        Run::try_from(wire.clone()),
+        Err(ConvertError::OutOfRange("exit_code")),
+        "FAILED needs a code"
+    );
+    wire.status = pb::RunStatus::Succeeded as i32;
+    wire.exit_code = 1;
+    assert_eq!(
+        Run::try_from(wire.clone()),
+        Err(ConvertError::OutOfRange("exit_code")),
+        "only FAILED has a code"
+    );
+    wire.exit_code = 0;
+    wire.ended_at_ms = None;
+    assert!(
+        matches!(Run::try_from(wire), Err(ConvertError::Invalid { .. })),
+        "a finished run has an end"
+    );
+}
+
+#[test]
+fn output_lines_sources_and_sizes_round_trip() {
+    let line = LogicalLine { text: styled(), cells: 26, continues: true };
+    assert_eq!(LogicalLine::try_from(pb::Line::from(&line)), Ok(line));
+    for source in [OutputSource::Run(RunId::new()), OutputSource::Cell(CellId::new())] {
+        assert_eq!(OutputSource::try_from(pb::OutputSource::from(source)), Ok(source));
+    }
+    let bad = pb::OutputSize { lines: 1, first_line: 2, ..Default::default() };
+    assert!(OutputSize::try_from(bad).is_err());
+    let mut wire = pb::Line::from(&LogicalLine { text: styled(), cells: 1, continues: false });
+    wire.text.push('\u{1b}');
+    assert!(LogicalLine::try_from(wire).is_err(), "no control characters reach a client");
+    let mut wire = pb::Line::from(&LogicalLine::default());
+    wire.text = "x".into();
+    wire.styles =
+        vec![pb::StyleRun { len: 1, style: Some(pb::Style { flags: 256, ..Default::default() }) }];
+    assert_eq!(LogicalLine::try_from(wire), Err(ConvertError::OutOfRange("flags")));
+}
+
+#[test]
+fn screen_updates_round_trip() {
+    let update = ScreenUpdate {
+        run: RunId::new(),
+        reset: true,
+        size: size(),
+        alternate: true,
+        cursor: Cursor { col: 4, row: 39, visible: true, shape: CursorShape::Bar, blinking: true },
+        modes: ScreenModes {
+            reverse_video: true,
+            mouse: MouseTracking::Motion,
+            bracketed_paste: true,
+        },
+        title: Some("vim notes.txt".into()),
+        cwd: Some(EnvPath::Host(PathBuf::from("/srv"))),
+        rows: vec![(0, ScreenRow { text: styled(), wrapped: true }), (39, ScreenRow::default())],
+        more: true,
+    };
+    assert_eq!(round_trip::<ScreenUpdate, pb::ScreenUpdate>(&update), update);
+    let plain = ScreenUpdate {
+        title: None,
+        cwd: None,
+        rows: Vec::new(),
+        reset: false,
+        more: false,
+        ..update
+    };
+    assert_eq!(round_trip::<ScreenUpdate, pb::ScreenUpdate>(&plain), plain);
+}
+
+fn input_event() -> impl Strategy<Value = InputEvent> {
+    let modifiers = (0u16..(1 << 11)).prop_map(|bits| Modifiers::from_bits(bits).unwrap());
+    let named = prop_oneof![
+        Just(NamedKey::Escape),
+        Just(NamedKey::Enter),
+        Just(NamedKey::KeypadEnter),
+        Just(NamedKey::KeypadBegin),
+        Just(NamedKey::PageDown),
+        Just(NamedKey::Menu),
+    ];
+    let key = prop_oneof![
+        any::<char>().prop_filter("printable", |c| !c.is_control()).prop_map(Key::Char),
+        named.prop_map(Key::Named),
+        (1u8..=35).prop_map(Key::Function),
+    ];
+    let action =
+        prop_oneof![Just(KeyAction::Press), Just(KeyAction::Repeat), Just(KeyAction::Release)];
+    let text = "[a-zA-Z0-9 äöüß@€日本]{0,4}";
+    let button = prop_oneof![
+        Just(MouseButton::Left),
+        Just(MouseButton::Right),
+        Just(MouseButton::WheelDown),
+        Just(MouseButton::Forward),
+    ];
+    prop_oneof![
+        (key, action, modifiers.clone(), text, proptest::option::of(any::<u16>())).prop_map(
+            |(key, action, modifiers, text, physical)| {
+                InputEvent::Key(KeyEvent { key, action, modifiers, text, physical })
+            }
+        ),
+        "[a-z日本]{1,8}".prop_map(InputEvent::Text),
+        ".{1,64}".prop_map(InputEvent::Paste),
+        (button, 0u16..1000, 0u16..500, modifiers).prop_map(|(button, col, row, modifiers)| {
+            InputEvent::Mouse(MouseEvent {
+                action: MouseAction::Press,
+                button: Some(button),
+                col,
+                row,
+                modifiers,
+            })
+        }),
+        (0u16..1000, 0u16..500).prop_map(|(col, row)| {
+            InputEvent::Mouse(MouseEvent {
+                action: MouseAction::Move,
+                button: None,
+                col,
+                row,
+                modifiers: Modifiers::empty(),
+            })
+        }),
+        any::<bool>().prop_map(InputEvent::Focus),
+    ]
+}
+
+proptest! {
+    /// Spec §5.5: every key, text, paste, mouse, and focus event survives the wire unchanged.
+    #[test]
+    fn input_events_round_trip(event in input_event()) {
+        let wire = pb::InputEvent::from(&event);
+        let decoded = pb::InputEvent::decode(wire.encode_to_vec().as_slice()).unwrap();
+        prop_assert_eq!(InputEvent::try_from(decoded), Ok(event));
+    }
+
+    /// Spec §7.4: styled text with any runs and links survives the wire unchanged.
+    #[test]
+    fn styled_lines_round_trip(
+        words in proptest::collection::vec("[a-zé日 ]{1,6}", 0..12),
+        colors in proptest::collection::vec((any::<u8>(), any::<u8>(), any::<u8>(), any::<u8>()), 0..12),
+        cells in any::<u32>(),
+        continues in any::<bool>(),
+    ) {
+        let text: String = words.concat();
+        let mut styles = Vec::new();
+        let mut links = Vec::new();
+        let mut offset = 0u32;
+        for (i, (word, (a, r, g, b))) in words.iter().zip(colors).enumerate() {
+            let len = u32::try_from(word.len()).unwrap();
+            let style = Style {
+                fg: if a.is_multiple_of(3) { Color::Indexed(a) } else { Color::Rgb(r, g, b) },
+                bg: if a.is_multiple_of(2) { Color::Default } else { Color::Rgb(b, g, r) },
+                flags: StyleFlags::from_bits(a),
+                ..Style::default()
+            };
+            styles.push(StyleRun { len, style });
+            if i.is_multiple_of(2) {
+                links.push(Link { start: offset, len, uri: format!("file:///tmp/{i}") });
+            }
+            offset += len;
+        }
+        let line = LogicalLine { text: StyledText::new(text, styles, links).unwrap(), cells, continues };
+        let wire = pb::Line::from(&line);
+        let decoded = pb::Line::decode(wire.encode_to_vec().as_slice()).unwrap();
+        prop_assert_eq!(LogicalLine::try_from(decoded), Ok(line));
+    }
+}
+
+#[test]
+fn invalid_input_events_are_refused() {
+    let mut wire = pb::InputEvent::from(&InputEvent::Focus(true));
+    wire.event = Some(pb::input_event::Event::Key(pb::KeyEvent {
+        key: Some(pb::key_event::Key::Char(0xD800)),
+        action: pb::KeyAction::Press as i32,
+        ..Default::default()
+    }));
+    assert_eq!(
+        InputEvent::try_from(wire.clone()),
+        Err(ConvertError::OutOfRange("char")),
+        "a surrogate is no char"
+    );
+    if let Some(pb::input_event::Event::Key(key)) = &mut wire.event {
+        key.key = Some(pb::key_event::Key::Char(u32::from('a')));
+        key.modifiers = 1 << 11;
+    }
+    assert_eq!(InputEvent::try_from(wire.clone()), Err(ConvertError::OutOfRange("modifiers")));
+    if let Some(pb::input_event::Event::Key(key)) = &mut wire.event {
+        key.modifiers = 0;
+        key.action = pb::KeyAction::Unspecified as i32;
+    }
+    assert_eq!(InputEvent::try_from(wire), Err(ConvertError::UnknownEnum("action")));
+    let press_without_button = pb::InputEvent {
+        event: Some(pb::input_event::Event::Mouse(pb::MouseEvent {
+            action: pb::MouseAction::Press as i32,
+            ..Default::default()
+        })),
+    };
+    assert!(matches!(
+        InputEvent::try_from(press_without_button),
+        Err(ConvertError::Invalid { .. })
+    ));
+    assert_eq!(
+        InputEvent::try_from(pb::InputEvent::default()),
+        Err(ConvertError::Missing("event"))
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Handshake and errors
+// ---------------------------------------------------------------------------------------------
+
+const fn v(major: u32, minor: u32) -> ProtocolVersion {
+    ProtocolVersion::new(major, minor)
+}
+
+#[test]
+fn a_handshake_negotiates_and_carries_the_daemon_instance_id() {
+    // Spec §7.2: major.minor, client kind, version, capabilities; daemon version, channel, and
+    // a random daemon instance ID.
+    let offer = hello(ClientKind::Gui, "0.1.0", &[v(2, 3)], &["future.feature"]);
+    let accepted = accept_hello(&offer, &[v(2, 1)], &[ClientKind::Gui, ClientKind::Cli]).unwrap();
+    assert_eq!(accepted.negotiated, v(2, 1), "same major: the lower minor");
+    assert_eq!(accepted.client_kind, ClientKind::Gui);
+    let instance = DaemonInstanceId::new();
+    assert_ne!(DaemonInstanceId::new(), instance, "random per daemon process");
+    let ack = hello_ack(&accepted, "0.2.0", &[], &Channel::dev(), instance);
+    let checked = check_ack(&ack, &[v(2, 3)]).unwrap();
+    assert_eq!(checked.negotiated, v(2, 1));
+    assert_eq!(checked.instance, instance);
+    assert_eq!(checked.channel, Channel::dev());
+    assert_eq!(checked.daemon_version, "0.2.0");
+}
+
+#[test]
+fn different_majors_are_incompatible_and_the_refusal_says_what_the_daemon_speaks() {
+    let offer = hello(ClientKind::Cli, "9.0.0", &[v(9, 0)], &[]);
+    let err = accept_hello(&offer, &[v(2, 0)], &[ClientKind::Cli]).unwrap_err();
+    assert!(matches!(err, HandshakeError::Incompatible(_)));
+    let refused = refusal(&err, &[v(2, 0)], "0.2.0");
+    assert_eq!(refused.code, ErrorCode::IncompatibleVersion);
+    let wire = pb::Error::from(refused.clone());
+    let back = RemoteError::from(pb::Error::decode(wire.encode_to_vec().as_slice()).unwrap());
+    assert_eq!(back, refused);
+    assert_eq!(back.daemon.unwrap().supported, vec![v(2, 0)]);
+}
+
+#[test]
+fn a_kind_the_endpoint_does_not_serve_is_refused() {
+    // A session host may not speak the client protocol, and a GUI not the host protocol.
+    let offer = hello(ClientKind::Host, "0.1.0", &[v(1, 0)], &[]);
+    let err = accept_hello(&offer, &[v(1, 0)], &[ClientKind::Gui]).unwrap_err();
+    assert_eq!(err, HandshakeError::KindNotAccepted(pb::ClientKind::Host as i32));
+    assert_eq!(refusal(&err, &[v(1, 0)], "x").code, ErrorCode::PermissionDenied);
+    let mut unknown = hello(ClientKind::Gui, "0.1.0", &[v(1, 0)], &[]);
+    unknown.client_kind = 99;
+    assert!(accept_hello(&unknown, &[v(1, 0)], &[ClientKind::Gui]).is_err());
+}
+
+#[test]
+fn handshake_limits_and_bad_acknowledgements_are_refused() {
+    let many = vec!["c"; MAX_HANDSHAKE_LIST_LEN + 1];
+    let offer = hello(ClientKind::Gui, "0.1.0", &[v(2, 0)], &many);
+    assert_eq!(
+        accept_hello(&offer, &[v(2, 0)], &[ClientKind::Gui]),
+        Err(HandshakeError::FieldTooLarge("capabilities"))
+    );
+
+    let accepted = accept_hello(
+        &hello(ClientKind::Gui, "0.1.0", &[v(2, 0)], &[]),
+        &[v(2, 0)],
+        &[ClientKind::Gui],
+    )
+    .unwrap();
+    let good = hello_ack(&accepted, "0.1.0", &[], &Channel::stable(), DaemonInstanceId::new());
+    let mut ack = good.clone();
+    ack.daemon_instance_id.clear();
+    assert_eq!(
+        check_ack(&ack, &[v(2, 0)]),
+        Err(HandshakeError::BadInstanceId(0)),
+        "the instance id is required"
+    );
+    let mut ack = good.clone();
+    ack.channel = "Not A Channel".into();
+    assert!(matches!(check_ack(&ack, &[v(2, 0)]), Err(HandshakeError::BadChannel(_))));
+    assert_eq!(check_ack(&good, &[v(3, 0)]), Err(HandshakeError::UnofferedVersion(v(2, 0))));
+    let mut ack = good;
+    ack.negotiated = None;
+    assert_eq!(check_ack(&ack, &[v(2, 0)]), Err(HandshakeError::MissingVersion));
+}
+
+#[test]
+fn the_handshake_frame_layout_matches_the_earlier_protocol() {
+    // Either side of a mismatch with the `console.v1` protocol can read the other's first frame
+    // and report INCOMPATIBLE_VERSION (common.proto header).
+    let new_hello = crate::client::pb::ClientMessage {
+        request_id: 1,
+        operation_id: Vec::new(),
+        body: Some(crate::client::pb::client_message::Body::Hello(hello(
+            ClientKind::Gui,
+            "0.2.0",
+            &[v(2, 0)],
+            &[],
+        ))),
+    };
+    let old = crate::pb::ClientFrame::decode(new_hello.encode_to_vec().as_slice()).unwrap();
+    let Some(crate::pb::client_frame::Body::Hello(old_hello)) = old.body else {
+        panic!("not read as a hello")
+    };
+    assert_eq!(old_hello.supported, vec![crate::pb::ProtocolVersion { major: 2, minor: 0 }]);
+
+    let old_refusal = crate::pb::ServerFrame {
+        request_id: 1,
+        body: Some(crate::pb::server_frame::Body::Error(
+            crate::error::RemoteError::incompatible_version("no common major", &[v(1, 0)], "0.1.0")
+                .into(),
+        )),
+    };
+    let new =
+        crate::client::pb::ServerMessage::decode(old_refusal.encode_to_vec().as_slice()).unwrap();
+    let Some(crate::client::pb::server_message::Body::Error(error)) = new.body else {
+        panic!("not read as an error")
+    };
+    let error = RemoteError::from(error);
+    assert_eq!(error.code, ErrorCode::IncompatibleVersion);
+    assert_eq!(error.daemon.unwrap().supported, vec![v(1, 0)]);
+}
+
+#[test]
+fn errors_round_trip_and_unknown_codes_are_internal() {
+    for code in [
+        ErrorCode::StaleRevision,
+        ErrorCode::NotFound,
+        ErrorCode::PermissionDenied,
+        ErrorCode::QuotaExceeded,
+        ErrorCode::Unsupported,
+        ErrorCode::IncompatibleVersion,
+        ErrorCode::Busy,
+        ErrorCode::Internal,
+    ] {
+        let error = RemoteError::new(code, "detail");
+        assert_eq!(RemoteError::from(pb::Error::from(error.clone())), error);
+    }
+    let future = pb::Error { code: 4242, message: "new".into(), ..Default::default() };
+    assert_eq!(RemoteError::from(future).code, ErrorCode::Internal);
+    // The numbers are part of the wire contract.
+    assert_eq!(pb::ErrorCode::StaleRevision as i32, 1);
+    assert_eq!(pb::ErrorCode::IncompatibleVersion as i32, 8);
+    assert_eq!(pb::ErrorCode::Busy as i32, 9);
+}
+
+#[test]
+fn domain_failures_map_to_the_spec_error_codes() {
+    use console_domain::document::DocumentError;
+    use console_domain::kernel::KernelError;
+    use console_domain::workspace::EditError;
+    use console_domain::workspace::lifecycle::LifecycleError;
+    let k = KernelSessionId::new();
+    let cases: Vec<(RemoteError, ErrorCode)> = vec![
+        (DocumentError::StaleRevision { expected: 1, actual: 2 }.into(), ErrorCode::StaleRevision),
+        (DocumentError::CellNotFound(CellId::new()).into(), ErrorCode::NotFound),
+        (
+            DocumentError::WrongRunStatus { run: RunId::new(), status: RunStatus::Running }.into(),
+            ErrorCode::Busy,
+        ),
+        (DocumentError::FinishedRun(RunId::new()).into(), ErrorCode::Busy),
+        (KernelError::WrongState(KernelState::Starting).into(), ErrorCode::Busy),
+        (KernelError::InvalidSize.into(), ErrorCode::Unsupported),
+        (EditError::StaleRevision { expected: 1, actual: 2 }.into(), ErrorCode::StaleRevision),
+        (
+            EditError::Layout(console_domain::workspace::LayoutError::PaneNotFound(PaneId::new()))
+                .into(),
+            ErrorCode::NotFound,
+        ),
+        (LifecycleError::NotEndable(k).into(), ErrorCode::PermissionDenied),
+        (LifecycleError::KernelLive(k).into(), ErrorCode::Busy),
+        (ConvertError::Missing("run").into(), ErrorCode::Unsupported),
+    ];
+    for (error, code) in cases {
+        assert_eq!(error.code, code, "{error}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Frame limits (spec §7.2)
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn frames_are_limited_to_one_mebibyte() {
+    let codec = codec();
+    assert_eq!(codec.max_frame_len(), MAX_FRAME_LEN);
+    assert_eq!(MAX_FRAME_LEN, 1 << 20);
+
+    // Oversized on encode: refused, nothing written.
+    let huge = pb::Line { text: "x".repeat(MAX_FRAME_LEN), ..Default::default() };
+    let mut buf = BytesMut::new();
+    assert!(matches!(codec.encode(&huge, &mut buf), Err(FrameError::TooLarge { .. })));
+    assert!(buf.is_empty());
+
+    // Oversized on decode: refused from the header alone.
+    let mut buf = BytesMut::new();
+    buf.put_u32(u32::try_from(MAX_FRAME_LEN + 1).unwrap());
+    assert!(matches!(codec.decode::<pb::Line>(&mut buf), Err(FrameError::TooLarge { .. })));
+
+    // Truncated: waits for more bytes, then decodes.
+    let line = pb::Line { text: "hello".into(), cells: 5, ..Default::default() };
+    let mut full = BytesMut::new();
+    codec.encode(&line, &mut full).unwrap();
+    let mut partial = BytesMut::from(&full[..full.len() - 1]);
+    assert_eq!(codec.decode::<pb::Line>(&mut partial), Ok(None));
+    partial.extend_from_slice(&full[full.len() - 1..]);
+    assert_eq!(codec.decode::<pb::Line>(&mut partial), Ok(Some(line)));
+
+    // Zero-length: a valid frame holding the empty message.
+    let mut zero = BytesMut::from(&[0u8, 0, 0, 0][..]);
+    assert_eq!(codec.decode::<pb::Line>(&mut zero), Ok(Some(pb::Line::default())));
+    assert!(zero.is_empty());
+
+    // Garbage payload: a decode error, not a panic.
+    let mut garbage = BytesMut::from(&[0u8, 0, 0, 2, 0x12, 0x7F][..]);
+    assert!(matches!(codec.decode::<pb::Line>(&mut garbage), Err(FrameError::Decode(_))));
+}
