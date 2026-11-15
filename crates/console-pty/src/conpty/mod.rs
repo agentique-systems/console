@@ -22,3 +22,5 @@ mod session;
 pub use api::{ConptyApi, ConptyBuild};
 pub use error::ConptyError;
 pub use session::{ConptySession, InputWriter, KILL_EXIT_CODE, OutputReader, SpawnConfig};
+
+pub(crate) use session::anonymous_pipe;

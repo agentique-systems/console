@@ -16,7 +16,7 @@
 
 use std::ffi::OsStr;
 use std::io;
-use std::os::fd::{BorrowedFd, OwnedFd};
+use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
@@ -31,6 +31,7 @@ use rustix::pty::OpenptFlags;
 use rustix::termios::Winsize;
 
 use crate::error::PtyError;
+use crate::inherit::InheritedPipe;
 use crate::pty::{PtyBackend, PtySize, SpawnSpec};
 
 /// The byte the Ctrl-C key sends (spec §6.6 "Interrupt": Ctrl-C byte via PTY).
@@ -70,9 +71,12 @@ pub(crate) fn is_degraded(backend: &PtyBackend) -> bool {
 pub(crate) fn spawn(
     backend: &PtyBackend,
     spec: &SpawnSpec,
+    inherited: &[InheritedPipe],
 ) -> Result<(Pty, Reader, Writer), PtyError> {
     let PtyBackend::Posix = backend;
     check_spec(spec)?;
+    // Collected before the fork: the child only reads this list.
+    let keep: Vec<libc::c_int> = inherited.iter().map(|pipe| pipe.end.as_raw_fd()).collect();
 
     let master = open_master()?;
     rustix::pty::grantpt(&master).map_err(PtyError::os("grantpt"))?;
@@ -104,11 +108,11 @@ pub(crate) fn spawn(
     if let Some(cwd) = &spec.cwd {
         command.current_dir(cwd);
     }
-    // SAFETY: `become_session_leader` runs between fork and exec, where only
-    // async-signal-safe functions may be called. It calls `signal`, `setsid`, and `ioctl`
+    // SAFETY: the closure runs between fork and exec, where only async-signal-safe functions
+    // may be called. `become_session_leader` calls `signal`, `setsid`, `fcntl`, and `ioctl`
     // (on macOS also `open` and `close`) and nothing else: no allocation, no locks, no
-    // panics.
-    unsafe { command.pre_exec(become_session_leader) };
+    // panics. `keep` was allocated before the fork and is only read.
+    unsafe { command.pre_exec(move || become_session_leader(&keep)) };
 
     let child = command.spawn().map_err(|source| spawn_error(source, spec))?;
     // `command` holds this process's copies of the terminal side. They must go: while any
@@ -222,10 +226,20 @@ fn winsize(size: PtySize) -> Winsize {
 /// input, output, and error. Makes the child the leader of a new session (and so of a new
 /// process group) whose controlling terminal is the pty (spec §6.6 containment).
 ///
-/// Only async-signal-safe functions are called here: `signal`, `setsid`, `ioctl`, the calls
-/// of [`close_inherited_descriptors`], and on macOS `open` and `close`.
-fn become_session_leader() -> io::Result<()> {
+/// The descriptors in `keep` (the pipe ends of `Pty::spawn_inheriting`) are the only ones above
+/// 2 that survive the `exec`.
+///
+/// Only async-signal-safe functions are called here: `signal`, `setsid`, `ioctl`, `fcntl`, the
+/// calls of [`close_inherited_descriptors`], and on macOS `open` and `close`.
+fn become_session_leader(keep: &[libc::c_int]) -> io::Result<()> {
     close_inherited_descriptors();
+    for &fd in keep {
+        // SAFETY: F_SETFD only changes the descriptor flags of an open descriptor; clearing
+        // them removes close-on-exec. `fd` is open: the parent holds it until after the spawn.
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+    }
     for signal in RESET_SIGNALS {
         // SAFETY: `signal` is async-signal-safe; `SIG_DFL` is a valid disposition for every
         // signal in the list. The result is ignored: the call cannot fail for these signals.

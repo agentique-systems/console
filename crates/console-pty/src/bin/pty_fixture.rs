@@ -16,6 +16,9 @@
 //! | `echo-input` | print `<<READY>>`, read raw input up to `<<END>>`, report it (`IN`), exit 0 |
 //! | `watch [--stubborn] [--spawn-child]` | print `<<SIZE CxR>>` and `<<READY>>`; then report resizes (`<<SIZE CxR>>`), interrupts (`<<INTERRUPT>>`), and a hang-up (`<<HANGUP>>`, exit 3); `q` on the input prints `<<QUIT>>` and exits 0 |
 //! | `tty` | POSIX only: report the session, process group, controlling terminal, and UTF-8 mode |
+//! | `inherited NAME…` | report for each NAME (a handle or descriptor number) whether it is an open pipe in this process: one byte each, 1 or 0 (`INH`) |
+//! | `pipe-read NAME` | read the inherited pipe NAME to its end and report what arrived (`PIPE`), then exit 0 |
+//! | `pipe-write NAME HEX` | write the hex-decoded bytes to the inherited pipe NAME, close it, print `<<WROTE>>`, then sleep until ended |
 //!
 //! `--stubborn` makes the program survive a graceful end: it ignores `SIGHUP`, and on Windows
 //! never returns from its `CTRL_CLOSE_EVENT` handler. `--spawn-child` starts a grandchild
@@ -58,8 +61,51 @@ fn run() -> i32 {
         "echo-input" => echo_input(),
         "watch" => watch(rest),
         "tty" => tty(),
+        "inherited" => inherited(rest),
+        "pipe-read" => pipe_read(rest),
+        "pipe-write" => pipe_write(rest),
         _ => EXIT_USAGE,
     }
+}
+
+fn inherited(names: &[String]) -> i32 {
+    let Some(out) = sys::Out::open() else { return EXIT_TERMINAL };
+    let Some(open) = names.iter().map(|name| sys::is_open_pipe(name)).collect::<Option<Vec<_>>>()
+    else {
+        return EXIT_USAGE;
+    };
+    let bytes: Vec<u8> = open.into_iter().map(u8::from).collect();
+    if report(&out, "INH", &bytes) { 0 } else { EXIT_TERMINAL }
+}
+
+fn pipe_read(args: &[String]) -> i32 {
+    use std::io::Read;
+    let Some(out) = sys::Out::open() else { return EXIT_TERMINAL };
+    let Some(mut pipe) = args.first().and_then(|name| sys::take_pipe(name)) else {
+        return EXIT_USAGE;
+    };
+    let mut received = Vec::new();
+    if pipe.read_to_end(&mut received).is_err() {
+        return EXIT_TERMINAL;
+    }
+    if report(&out, "PIPE", &received) { 0 } else { EXIT_TERMINAL }
+}
+
+fn pipe_write(args: &[String]) -> i32 {
+    use std::io::Write;
+    let [name, bytes] = args else { return EXIT_USAGE };
+    let (Some(mut pipe), Some(bytes)) = (sys::take_pipe(name), decode_hex(bytes)) else {
+        return EXIT_USAGE;
+    };
+    let Some(out) = sys::Out::open() else { return EXIT_TERMINAL };
+    if pipe.write_all(&bytes).is_err() {
+        return EXIT_TERMINAL;
+    }
+    drop(pipe);
+    if !line(&out, "<<WROTE>>") {
+        return EXIT_TERMINAL;
+    }
+    sleep_forever()
 }
 
 struct Options {
@@ -447,6 +493,28 @@ mod sys {
         }
     }
 
+    /// Whether descriptor `name` is an open pipe here; `None` if `name` is not a number.
+    pub(crate) fn is_open_pipe(name: &str) -> Option<bool> {
+        let fd: libc::c_int = name.parse().ok()?;
+        // SAFETY: all-zero bytes are a valid `stat`.
+        let mut info: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `fstat` fails for a descriptor that is not open; `info` is valid for writes.
+        let open = unsafe { libc::fstat(fd, &raw mut info) } == 0;
+        Some(open && (info.st_mode & libc::S_IFMT) == libc::S_IFIFO)
+    }
+
+    /// Takes ownership of the inherited descriptor `name`, if it is an open pipe.
+    pub(crate) fn take_pipe(name: &str) -> Option<std::fs::File> {
+        use std::os::fd::FromRawFd;
+        if !is_open_pipe(name)? {
+            return None;
+        }
+        let fd: libc::c_int = name.parse().ok()?;
+        // SAFETY: the descriptor is open, was inherited for this program, and nothing else in
+        // this process uses it.
+        Some(unsafe { std::fs::File::from_raw_fd(fd) })
+    }
+
     /// The descriptors from 3 to 255 that are open in this process.
     pub(crate) fn open_descriptors() -> Vec<u8> {
         // SAFETY: F_GETFD reads the flags of a descriptor and fails for one that is not open.
@@ -663,6 +731,36 @@ mod sys {
         // Handled: Ctrl-C does not end the process; after a close event Windows terminates it
         // as soon as the handler returns.
         true.into()
+    }
+
+    /// Whether handle `name` (a decimal handle value) is an open pipe here; `None` if `name`
+    /// is not a number.
+    pub(crate) fn is_open_pipe(name: &str) -> Option<bool> {
+        use windows::Win32::Foundation::GetHandleInformation;
+        use windows::Win32::System::Pipes::GetNamedPipeInfo;
+        let value: usize = name.parse().ok()?;
+        let handle = HANDLE(value as *mut core::ffi::c_void);
+        let mut flags = 0u32;
+        // SAFETY: an arbitrary value is allowed: the call fails for one that is not an open
+        // handle in this process. `flags` is a valid out-pointer.
+        if unsafe { GetHandleInformation(handle, &mut flags) }.is_err() {
+            return Some(false);
+        }
+        // Succeeds for both ends of an anonymous pipe (their access rights suffice) and fails
+        // for every other kind of handle. SAFETY: the handle is open (checked just above);
+        // every out-pointer is optional and omitted.
+        Some(unsafe { GetNamedPipeInfo(handle, None, None, None, None) }.is_ok())
+    }
+
+    /// Takes ownership of the inherited handle `name`, if it is an open pipe.
+    pub(crate) fn take_pipe(name: &str) -> Option<File> {
+        if !is_open_pipe(name)? {
+            return None;
+        }
+        let value: usize = name.parse().ok()?;
+        // SAFETY: the handle is open, was inherited for this program, and nothing else in
+        // this process uses it.
+        Some(unsafe { File::from_raw_handle(value as *mut core::ffi::c_void) })
     }
 
     /// `stubborn`: never return from the handler of the close event. `report`: print a marker

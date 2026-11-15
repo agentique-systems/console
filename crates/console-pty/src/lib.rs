@@ -3,7 +3,9 @@
 //! One API for every platform (spec §5.3 "PTY sources by platform", §11.1 rule 3):
 //!
 //! * [`Pty::spawn`] starts a program in a new pseudoterminal and returns the session with its
-//!   blocking [`PtyReader`] and [`PtyWriter`].
+//!   blocking [`PtyReader`] and [`PtyWriter`]. [`Pty::spawn_inheriting`] also hands the child
+//!   ends of [`anonymous_pipe`]s as [`InheritedPipe`]s: the transport of the kernel channel
+//!   (spec §4.3).
 //! * [`Pty`] exposes exactly the operations the domain has (spec §6.6): `resize`,
 //!   `interrupt`, `terminate`, `kill`, `try_wait`, and `wait`. Exit statuses are
 //!   `console_domain::ExitStatus`.
@@ -25,6 +27,8 @@ pub mod conpty;
 
 #[cfg(any(unix, windows))]
 mod error;
+#[cfg(any(unix, windows))]
+mod inherit;
 #[cfg(windows)]
 mod noise;
 #[cfg(any(unix, windows))]
@@ -36,5 +40,7 @@ mod win;
 
 #[cfg(any(unix, windows))]
 pub use error::PtyError;
+#[cfg(any(unix, windows))]
+pub use inherit::{InheritedPipe, anonymous_pipe};
 #[cfg(any(unix, windows))]
 pub use pty::{Pty, PtyBackend, PtyReader, PtySize, PtyWriter, SpawnSpec};

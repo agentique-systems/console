@@ -18,6 +18,7 @@ mod pinned;
 #[path = "../shared/proctable.rs"]
 mod proctable;
 
+mod inherit;
 mod suite;
 #[cfg(unix)]
 mod unix_only;
