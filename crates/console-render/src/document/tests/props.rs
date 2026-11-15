@@ -978,13 +978,17 @@ fn hostile_rows() -> BoxedStrategy<Vec<pb::Row>> {
 }
 
 fn hostile_cursor() -> BoxedStrategy<Option<pb::Cursor>> {
-    let strategy =
-        {
-            proptest::option::of(
-                (any::<u32>(), hostile_count(), -1i32..5)
-                    .prop_map(|(col, row, shape)| pb::Cursor { col, row, shape, visible: true }),
-            )
-        };
+    let strategy = {
+        proptest::option::of((any::<u32>(), hostile_count(), -1i32..5).prop_map(
+            |(col, row, shape)| pb::Cursor {
+                col,
+                row,
+                shape,
+                visible: true,
+                screen_first_row: None,
+            },
+        ))
+    };
     strategy.boxed()
 }
 

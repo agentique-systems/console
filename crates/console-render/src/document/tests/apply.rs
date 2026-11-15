@@ -282,8 +282,13 @@ fn rows_replace_grow_and_shrink() {
 #[test]
 fn the_cursor_comes_with_rows_and_with_block_metadata() {
     // A snapshot names the block that holds the cursor (contract C-1.2).
-    let at =
-        |col, row| pb::Cursor { col, row, shape: pb::CursorShape::Underline as i32, visible: true };
+    let at = |col, row| pb::Cursor {
+        col,
+        row,
+        shape: pb::CursorShape::Underline as i32,
+        visible: true,
+        screen_first_row: None,
+    };
     let data = |col, row| CursorData { col, row, shape: CursorShapeData::Underline, visible: true };
     let mut view = subscribed(0, vec![pb::BlockInfo { cursor: Some(at(0, 0)), ..active(1, 2) }]);
     assert_eq!(view.cursor(bid(1)), Some(data(0, 0)));
@@ -321,7 +326,13 @@ fn the_alt_screen_is_beside_the_block_list() {
             rows,
             first_row,
             changed_rows: changed,
-            cursor: Some(pb::Cursor { col: 1, row: 2, shape: 0, visible: false }),
+            cursor: Some(pb::Cursor {
+                col: 1,
+                row: 2,
+                shape: 0,
+                visible: false,
+                screen_first_row: None,
+            }),
         }))
     };
     let height = view.index().total_height();
@@ -367,7 +378,13 @@ fn the_alt_screen_revision_moves_exactly_when_something_visible_changes() {
             rows,
             first_row,
             changed_rows: changed,
-            cursor: Some(pb::Cursor { col: cursor, row: 0, shape: 0, visible: true }),
+            cursor: Some(pb::Cursor {
+                col: cursor,
+                row: 0,
+                shape: 0,
+                visible: true,
+                screen_first_row: None,
+            }),
         }
     };
     // Applies a delta of `ops`; returns the revision of the alt screen, if there is one.
@@ -824,7 +841,7 @@ fn a_block_this_build_cannot_read_is_kept_as_an_error_block() {
 
 #[test]
 fn a_block_that_gains_the_cursor_takes_it_from_the_others() {
-    let at = |col| pb::Cursor { col, row: 0, shape: 0, visible: true };
+    let at = |col| pb::Cursor { col, row: 0, shape: 0, visible: true, screen_first_row: None };
     let with_cursor = |n, col| pb::BlockInfo { cursor: Some(at(col)), ..active(n, 2) };
     // A snapshot that names two blocks: the later claim wins.
     let mut view = subscribed(0, vec![with_cursor(1, 1), active(2, 2), with_cursor(3, 3)]);

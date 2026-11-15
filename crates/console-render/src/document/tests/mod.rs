@@ -640,6 +640,7 @@ impl Daemon {
             row: new as u64,
             shape: pb::CursorShape::Bar as i32,
             visible: true,
+            screen_first_row: None,
         });
         let rows = op(Wire::Rows(pb::RowsDelta {
             block_id: block.info.block_id.clone(),
@@ -793,7 +794,13 @@ impl Daemon {
         for (slot, row) in alt.grid.iter_mut().skip(first as usize).zip(&written) {
             *slot = data(row);
         }
-        let cursor = pb::Cursor { col: first, row: u64::from(first), shape: 0, visible: true };
+        let cursor = pb::Cursor {
+            col: first,
+            row: u64::from(first),
+            shape: 0,
+            visible: true,
+            screen_first_row: None,
+        };
         alt.cursor = Some(wire::cursor(&cursor));
         self.pending.push(op(Wire::AltScreen(pb::AltScreenDelta {
             active: true,
@@ -853,6 +860,7 @@ impl Daemon {
                 row: c.row,
                 shape: 0,
                 visible: c.visible,
+                screen_first_row: None,
             }),
         })
     }

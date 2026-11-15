@@ -223,7 +223,9 @@ fn a_patch_for_the_views_width_does_not_make_a_closed_block_of_an_active_one() {
 /// the view holds, and at a new one.
 #[test]
 fn the_cursor_of_a_rows_op_is_taken_whether_or_not_its_rows_are_kept() {
-    let cursor = |col: u32| Some(pb::Cursor { col, row: 5, shape: 0, visible: true });
+    let cursor = |col: u32| {
+        Some(pb::Cursor { col, row: 5, shape: 0, visible: true, screen_first_row: None })
+    };
     let with_cursor = |mut op: pb::DocumentOp, col: Option<u32>| {
         if let Some(Wire::Rows(rows)) = &mut op.op {
             rows.cursor = col.and_then(cursor);

@@ -61,7 +61,7 @@ fn losing_verification_withdraws_every_label_and_touches_nothing_else() {
         exit_unknown: false,
     });
     blocks[3] = unverified(info(4, 4));
-    let cursor = pb::Cursor { col: 1, row: 3, shape: 0, visible: true };
+    let cursor = pb::Cursor { col: 1, row: 3, shape: 0, visible: true, screen_first_row: None };
     blocks.push(pb::BlockInfo { cursor: Some(cursor), ..active(12, 4) });
     let sizes: Vec<(u64, u64)> = (1..=12).map(|n| (n, 4)).collect();
     let mut view = subscribed(3, blocks);

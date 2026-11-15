@@ -157,7 +157,13 @@ fn a_snapshot_says_whether_an_alt_screen_is_active() {
     // A snapshot with one, on its last page only.
     let mut last = page(9, 1, 2, vec![info(2, 1)], false);
     last.alt_screen = Some(pb::AltScreenDelta {
-        cursor: Some(pb::Cursor { col: 2, row: 1, shape: 0, visible: true }),
+        cursor: Some(pb::Cursor {
+            col: 2,
+            row: 1,
+            shape: 0,
+            visible: true,
+            screen_first_row: None,
+        }),
         ..alt(2, 0, vec![row("htop"), row("q: quit")])
     });
     view.apply_subscribe(&page(9, 0, 2, vec![info(1, 1)], true)).unwrap();

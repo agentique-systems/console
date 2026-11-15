@@ -127,6 +127,7 @@ fn rows_delta_from(rng: &mut SplitMix64, rows: usize) -> pb::RowsDelta {
             row: first_row + rows as u64,
             shape: pb::CursorShape::Bar as i32,
             visible: true,
+            screen_first_row: None,
         }),
         // `base_revision` (contract C-1.2) is left at its default, which is not encoded, so
         // the payloads stay byte-identical to the stored baselines. Set it when baselines are

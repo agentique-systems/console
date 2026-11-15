@@ -424,5 +424,11 @@ impl Daemon {
 
 /// A cursor at `(col, row)` of a block's row space: a visible block cursor.
 pub fn cursor(col: u32, row: u64) -> pb::Cursor {
-    pb::Cursor { col, row, shape: pb::CursorShape::Block as i32, visible: true }
+    pb::Cursor {
+        col,
+        row,
+        shape: pb::CursorShape::Block as i32,
+        visible: true,
+        screen_first_row: None,
+    }
 }

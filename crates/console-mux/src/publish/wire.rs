@@ -135,7 +135,13 @@ pub fn cursor(row: u64, state: &CursorState) -> pb::Cursor {
         CursorShape::Bar => pb::CursorShape::Bar,
         CursorShape::Underline => pb::CursorShape::Underline,
     };
-    pb::Cursor { col: u32::from(state.col), row, shape: shape as i32, visible: state.visible }
+    pb::Cursor {
+        col: u32::from(state.col),
+        row,
+        shape: shape as i32,
+        visible: state.visible,
+        screen_first_row: None,
+    }
 }
 
 fn command(meta: &CommandMeta) -> pb::CommandMeta {

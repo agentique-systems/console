@@ -329,6 +329,12 @@ message Cursor {
   uint64 row = 2;
   CursorShape shape = 3;
   bool visible = 4;
+  // The row, in the same row space as `row`, at which the live screen of this block begins:
+  // rows from here on are the terminal's visible grid, rows before it are this block's
+  // history. A client maps a mouse position to a terminal cell with it (spec §5.7, §7.4).
+  // Absent when the daemon cannot say; a client then reports no mouse events outside the alt
+  // screen. Never greater than `row`. (C-1.6)
+  optional uint64 screen_first_row = 5;
 }
 
 // The part of a document a client wants full content for (spec §6.5). Blocks outside the
