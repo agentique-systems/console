@@ -286,6 +286,7 @@ impl Session {
             let verified = verified_blocks(&self.view);
             let discarded = self.view.stats().discarded_row_deltas;
             let kept = self.rows_a_closing_patch_keeps(&delta);
+            let evicted = self.view.stats().evicted_chunks;
             let alt_ops =
                 delta.ops.iter().filter(|op| matches!(op.op, Some(Wire::AltScreen(_)))).count();
             let outcome = self.watching_alt(alt_ops, |session| {
@@ -304,9 +305,14 @@ impl Session {
                     }
                     // A block that closes at the view's width with a patch on the revision
                     // the view holds keeps the rows the patch does not replace: no frame
-                    // shows a finished command blank.
+                    // shows a finished command blank. (Unless the row cache's budget made
+                    // room by evicting chunks while the delta was applied: rows that are
+                    // not on screen may be evicted at any time, and are fetched again.)
+                    let room_made = self.view.stats().evicted_chunks != evicted;
                     for (id, revision, rows) in &kept {
-                        if self.view.block(*id).is_some_and(|b| b.revision == *revision) {
+                        if !room_made
+                            && self.view.block(*id).is_some_and(|b| b.revision == *revision)
+                        {
                             for row in rows {
                                 assert!(self.view.row(*id, *row).is_some(), "row {row} of {id}");
                             }
@@ -863,6 +869,9 @@ fn the_session_generator_reaches_every_recovery_path() {
     assert!(sessions.chosen >= 10, "{sessions:?}");
     // And the stale layout: rows pushed for the width before a resize.
     assert!(sessions.stale_pushes >= 3, "{sessions:?}");
+    // And blocks that close at the view's width with a patch on the revision it holds, and
+    // keep rows it held for the active block (the clarified rule on `RowsDelta.cols`).
+    assert!(sessions.kept_at_close >= 3, "{sessions:?}");
 }
 
 // ---- hostile messages (test 5) ----------------------------------------------------------
@@ -1920,6 +1929,8 @@ fn the_hostile_generator_reaches_the_code_behind_the_checks() {
     assert!(total.restarts >= 15, "{total:?}");
     assert!(total.window_responses >= 60, "{total:?}");
     assert!(total.chosen >= 100, "{total:?}");
+    // Contract C-1.5: hostile fallback texts were held, within their bounds.
+    assert!(total.fallback_texts >= 1_000, "{total:?}");
 }
 
 #[test]

@@ -482,23 +482,30 @@ impl DocumentView {
     /// the view holds closed blocks and the count of **every** one of them is for that
     /// width, and 0 otherwise. O(1).
     ///
-    /// The count of a closed block is for the view's width when
+    /// The claim is conservative: it is never made for counts the view cannot know to be for
+    /// its width. The count of a closed block is for a width when
     ///
-    /// - it arrived (in a snapshot, a `block_opened`, a `block_changed`) while the daemon
-    ///   was laying this subscriber's blocks out at that width: after the subscribe response
-    ///   or the window response that carried it, and before any that carried another;
+    /// - it arrived (in a snapshot, a `block_opened`, a `block_changed`) while the view
+    ///   **knew** the width the daemon lays this subscriber's closed blocks out at. That is
+    ///   the width of a subscribe request, from the daemon's first answer to it (a replay or
+    ///   the first page of a snapshot: the daemon takes a subscription's width at once) until
+    ///   the view sends a window request with another width. The daemon confirms such a
+    ///   width at once but applies it after a debounce (about 100 ms), and nothing on the
+    ///   wire says when: a block that closes in between is announced with the old width's
+    ///   count. So from that request on, counts that arrive are for no width the view knows,
+    ///   until the next subscribe request is answered. A window response changes nothing
+    ///   here, and neither does a width set with [`set_layout`](Self::set_layout) and
+    ///   changed back before a frame sent it;
     /// - or it came with rows for that width: a `rows` op with that `cols`, or a row
     ///   response to a request of this view at that width.
     ///
-    /// So after [`set_layout`](Self::set_layout) changed the width every count is the old
-    /// width's and this is 0, until the daemon has announced each closed block again (a
-    /// `block_changed` after the window response for the new width) or its rows were
-    /// fetched; a block the daemon closes at another width than the view's is counted for
-    /// that width. Going back to the earlier width before any of that makes the counts
-    /// valid again. [`connection_reset`](Self::connection_reset) changes nothing here: the
-    /// counts are kept across a reconnect, which is what lets the daemon answer with a
-    /// replay that announces no closed block again. A view without a width (`cols == 0`)
-    /// says 0.
+    /// So after a width change this is 0 until every closed block's rows were fetched at
+    /// the new width, or the view subscribed again at it and the daemon announced every
+    /// closed block (it does when the request's `layout_cols` is 0). Going back to the
+    /// earlier width before a frame sent the new one makes the counts valid again.
+    /// [`connection_reset`](Self::connection_reset) changes no count: the counts are kept
+    /// across a reconnect, which is what lets the daemon answer with a replay that
+    /// announces no closed block again. A view without a width (`cols == 0`) says 0.
     #[must_use]
     pub fn layout_cols(&self) -> u32 {
         if self.cols != 0 && self.blocks.counted_for(self.cols) { self.cols } else { 0 }
@@ -859,8 +866,9 @@ impl DocumentView {
     ///   Rows and measured heights of blocks whose revision, row count, and kind of layout
     ///   (active or closed) did not change are kept, and so are the user's collapse choices
     ///   and the measured chrome of every block that stays. The row counts are taken to be
-    ///   for the width of the subscribe request the snapshot answers
-    ///   ([`layout_cols`](Self::layout_cols)). While the document is
+    ///   for the width of the subscribe request the snapshot answers, unless the view has
+    ///   sent another width since; then, and for a snapshot the view did not ask for, for no
+    ///   known width ([`layout_cols`](Self::layout_cols)). While the document is
     ///   sticky-unverified ([`verification_lost`](Self::verification_lost)) the snapshot's
     ///   `Verified` labels are stored as `Unverified`, unless it is the daemon's first answer
     ///   after a [`connection_reset`](Self::connection_reset): that one is taken as sent. A
@@ -1136,9 +1144,18 @@ impl DocumentView {
     /// and asks for no snapshot. The op still brings the block to its revision (with its
     /// row count, the other width's, until the rows are fetched), the block's rows are
     /// dropped, and the next frame asks for them at the view's width. Such an op at the
-    /// revision the view already holds changes nothing. A block that changes between
-    /// active and closed loses the rows the view holds unless the delta brings rows for its
-    /// new width.
+    /// revision the view already holds changes nothing but the cursor, which is taken from
+    /// every `rows` op whether or not its rows are kept.
+    ///
+    /// **The width of a patch speaks for the whole block as the patch leaves it** (the
+    /// comment on `RowsDelta.cols`, clarified 2026-11-15): a patch on the revision the view
+    /// holds (`base_revision` is that revision) keeps the rows below its `first_row`, and
+    /// they are from then on rows at the patch's width. So a block that closes while the
+    /// view's width is the PTY's keeps its rows: the delta that closes it carries
+    /// `block_changed` and one such patch at the view's width, often with no row at all. A
+    /// block that changes between active and closed keeps the rows the view holds only when
+    /// a `rows` op of the same delta was stored for it; with no `rows` op, or only ones for
+    /// another width, it keeps nothing.
     ///
     /// `verification_lost` (contract C-1.3) is applied in place, with the rest of its delta
     /// or not at all: every block the view holds is `Unverified` when this returns, and the

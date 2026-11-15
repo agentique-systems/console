@@ -31,6 +31,7 @@
 //! frame(&mut self, now, overdraw: u64) -> FramePlan<'_>
 //! next_wakeup(&self) -> Option<Duration>            // when to draw a frame without input
 //! sync_state(&self) -> SyncState    // Live | Subscribing | AwaitingSnapshot | Failed
+//! failure(&self) -> Option<&ViewError>              // Some while Failed: resubscribe
 //! set_layout(&mut self, cols, row_height, key)      set_viewport_height(&mut self, height)
 //! set_default_chrome(&mut self, estimate: impl Fn(&BlockView, collapsed: bool) -> u64)
 //! set_measured(&mut self, block, revision, height) -> bool
@@ -41,7 +42,7 @@
 //! // reading
 //! block(id) / block_at(index) -> Option<&BlockView>     block_count() -> usize
 //! row(block, row) -> Option<&RowData>                   cursor(block) -> Option<CursorData>
-//! cursor_block() -> Option<BlockId>
+//! cursor_block() -> Option<BlockId>                     fallback_text(block) -> Option<&str>
 //! hidden_rows(block) -> Option<Range<u64>>              alt_screen() -> Option<&AltScreenView>
 //! collapsible(block) -> bool                            collapse_choice(block) -> Option<bool>
 //! index() -> &HeightIndex    viewport() -> &Viewport    viewport_mut() -> &mut Viewport
@@ -143,8 +144,17 @@
 //!   depend on it for correctness: pages that do not form one complete, consistent snapshot
 //!   are refused whole.
 //! - On a new connection it calls `connection_reset` before anything else; the next frame
-//!   then subscribes from `last_seq`. The same call makes a view that gave up
-//!   ([`SyncState::Failed`]) try again.
+//!   then subscribes from `last_seq`.
+//! - **When the view gives up** ([`SyncState::Failed`]: a second refused message within 64
+//!   deltas, or more than [`MAX_SNAPSHOT_RESTARTS`] restarts of one snapshot), it asks for
+//!   nothing and takes no subscribe response, for good: the view does not leave that state
+//!   by itself. The transport sees it in [`DocumentView::failure`] (O(1); `Some` with the
+//!   refusal) after any `apply_*` call, and makes the view resubscribe: it calls
+//!   `connection_reset` (best on a new connection, since the daemon it has sent what the
+//!   view could not take), and the next frame sends a subscribe request with
+//!   `force_snapshot`. It should not do that in a tight loop: a daemon that keeps sending
+//!   what the view refuses costs a snapshot per reset, so back off between attempts, and
+//!   show the failure meanwhile (see `sync_state`).
 //! - Owns every timeout. The view has no clock of its own: a subscribe response that never
 //!   comes leaves it in `Subscribing` or [`SyncState::AwaitingSnapshot`] until the transport
 //!   gives up on the request and calls `connection_reset`.
@@ -183,38 +193,67 @@
 //!     snapshot. The op's revision and row count are taken (when the revision is new; the
 //!     count is then the other width's, an estimate), the block's rows are dropped, and the
 //!     frame asks for them at the view's width like any missing row. An op for another
-//!     width at the revision the view holds is no news and changes nothing.
+//!     width at the revision the view holds is no news about the rows and leaves them.
+//!   - **The cursor** of a `rows` op is taken whether or not its rows are kept: at the
+//!     revision the view holds and at a new one alike.
+//!   - **The width speaks for the whole block** (the comment on `RowsDelta.cols`, clarified
+//!     2026-11-15). A patch on the revision the view holds (`base_revision` is that
+//!     revision) keeps the rows below its `first_row`, and from then on they are rows at
+//!     the patch's width. This is how a block that closes while the view's width is the
+//!     PTY's keeps its rows: the delta that closes it carries `block_changed` and one such
+//!     patch at the view's width, from the first changed row on and often with no row at
+//!     all (`first_row == row_count`); the rows held at the PTY's width become the closed
+//!     block's rows. When the widths differ, the closing delta carries a patch that stands
+//!     alone at the view's width, which replaces the rows as any patch that stands alone
+//!     does. A patch on a revision the view does not hold drops what it holds first; the
+//!     rest is fetched.
 //!   - **Which lifecycle counts.** A `rows` op is judged against the lifecycle its block has
 //!     **when the whole delta has been applied**, wherever in the delta the op stands
 //!     (deltas are atomic: no other state of the block is ever shown). So in the delta that
 //!     closes a block, the block is a closed block for all of that delta's `rows` ops,
-//!     before and after the `block_changed`: its last PTY-width rows (`cols` 0) are not
-//!     stored, and rows for the view's width are. A daemon that sends
-//!     `block_changed(finished)` and the wrapped rows in one delta, in either order, leaves
-//!     no frame in which the block is blank.
-//!   - A block that changes between active and closed without rows for its new width in
-//!     the same delta (or by a snapshot) loses its rows: nothing says the PTY had the
-//!     view's width.
+//!     before and after the `block_changed`: PTY-width rows (`cols` 0) are not stored, and
+//!     rows for the view's width are. A closing delta in either order leaves no frame in
+//!     which the block is blank.
+//!   - A block that changes between active and closed keeps the rows the view holds only
+//!     when a `rows` op of the same delta was stored for it. With no `rows` op (the block
+//!     is outside the daemon's window), or only ones for another width, or by a snapshot,
+//!     it keeps nothing: nothing says the PTY had the view's width.
 //!   - A new width drops every row ([`DocumentView::set_layout`]); a row response is stored
 //!     only when its request was made at the view's width. So rows laid out for the width
 //!     before a resize are never shown, whichever way they arrive.
-//! - **Row counts and widths (contract C-1.4, `layout_cols`).** The count of a closed block
-//!   is for the width the daemon laid this subscriber's blocks out at when it sent the
-//!   count, which the view knows from the responses to its own requests; or for the view's
-//!   width when it came with rows for it. [`DocumentView::layout_cols`] is the view's width
-//!   when every closed block's count is for it, and 0 otherwise; a subscribe request
-//!   carries it, so that a daemon answering with a replay announces closed blocks again
-//!   only when it must. After a width change the counts are stale until the daemon has
-//!   announced each closed block again or its rows were fetched.
+//! - **Row counts and widths (contract C-1.4, `layout_cols`).** [`DocumentView::layout_cols`]
+//!   is the view's width when every closed block's count is known to be for it, and 0
+//!   otherwise; a subscribe request carries it, so that a daemon answering with a replay
+//!   announces closed blocks again only when it must. The claim is conservative. A count is
+//!   known to be for a width when it came with rows for that width, or when it arrived
+//!   while the view knew the daemon's width for this subscriber: the width of a subscribe
+//!   request, from the daemon's first answer to it (the daemon takes a subscription's
+//!   width at once) until the view sends a window request with another width. The daemon
+//!   confirms a new width at once and applies it after a debounce, and nothing on the wire
+//!   says when; so a window response is not that point, and counts that arrive after such
+//!   a request are for no known width until the view subscribes again. After a width
+//!   change `layout_cols` is therefore 0 until every closed block's rows were fetched at
+//!   the new width, or a subscribe request at it was answered and the daemon announced the
+//!   closed blocks (a reconnect sends `layout_cols` 0, so it does).
 //! - **Limits of the daemon (contract C-1.4).** The view asks for at most [`MAX_COLS`]
 //!   columns. A window response names the window and the width in effect; when they are
 //!   not what was asked for they become the view's own, and the view does not ask for more
-//!   again on that connection ([`DocumentView::apply_window_response`]).
+//!   again on that connection ([`DocumentView::apply_window_response`]). An absent or empty
+//!   window in effect is a valid answer (the request named no block the daemon holds): the
+//!   width is taken, the request is settled, no block's rows are pushed until the next
+//!   window request, and the view fetches what it shows and asks again when it wants a
+//!   window of other blocks.
+//! - **Fallback text (contract C-1.5, spec §8.2).** [`DocumentView::fallback_text`] and
+//!   [`VisibleRows::fallback_text`], beside [`BlockView`] (not in it: `console-ui` builds
+//!   `BlockView` literals). Every `block_opened`, `block_changed`, and snapshot replaces it;
+//!   absent means none. At most [`MAX_FALLBACK_TEXT_BYTES`], cut on a character boundary,
+//!   without control characters except newline and tab, within the strings budget;
+//!   [`Truncated::fallback_text`] says when it is not what was sent.
 //! - **Snapshot restarts (contract C-1.4).** Page 0 while pages are pending starts the
 //!   snapshot over: the pages held are dropped. More than [`MAX_SNAPSHOT_RESTARTS`] for one
 //!   subscribe request are refused ([`ViewError::SnapshotRestarts`]).
 //! - **Memory (spec §5.6).** Block metadata is kept for every block, up to
-//!   [`ViewLimits::max_blocks`] (334 bytes per block as measured, index entry included). Its
+//!   [`ViewLimits::max_blocks`] (355 bytes per block as measured, index entry included). Its
 //!   strings are capped per block ([`MAX_KIND_ID_BYTES`], [`MAX_COMMAND_BYTES`],
 //!   [`MAX_PATH_BYTES`]) and together ([`ViewLimits::block_string_bytes`]); what is cut or
 //!   dropped is flagged in [`BlockView::truncated`]. A row holds at most [`MAX_ROW_BYTES`].

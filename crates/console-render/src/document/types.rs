@@ -83,13 +83,14 @@ pub struct ViewLimits {
     /// Rows of the tail preview of a collapsed block.
     pub collapse_tail_rows: u64,
     /// Most blocks a document may have. A snapshot announcing more, and a delta opening
-    /// more, is refused. Block metadata is kept for every block: 334 bytes each as measured
-    /// (index entry included), so about 84 MiB at the default of 262,144 blocks.
+    /// more, is refused. Block metadata is kept for every block: 355 bytes each as measured
+    /// (index entry included), so about 89 MiB at the default of 262,144 blocks.
     pub max_blocks: usize,
     /// Most bytes all blocks together may hold in strings (kind ids, command text, working
     /// directories, fallback texts) and command metadata. A block that would take the total
     /// past this keeps its identity and counts but loses its command text, working
-    /// directory, and fallback text, and is marked [`Truncated`]. Kind ids (at most [`MAX_KIND_ID_BYTES`] each) are always kept.
+    /// directory, and fallback text, and is marked [`Truncated`]. Kind ids (at most
+    /// [`MAX_KIND_ID_BYTES`] each) are always kept.
     pub block_string_bytes: usize,
 }
 

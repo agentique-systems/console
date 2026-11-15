@@ -707,15 +707,29 @@ impl Daemon {
         // What this delta said of the open block's rows: the revision they built on, and
         // the first row they changed.
         let mut earlier: Option<(u64, u64)> = None;
+        let mut claimed = false;
         if was_active {
             self.pending.retain(|op| match &op.op {
                 Some(Wire::Rows(rows)) if rows.block_id == id => {
                     let (base, first) = earlier.unwrap_or((rows.base_revision, rows.first_row));
                     earlier = Some((base, first.min(rows.first_row)));
+                    claimed |= rows.cursor.is_some();
                     false
                 }
                 _ => true,
             });
+        }
+        if claimed {
+            // An op taken back claimed the cursor for this block, which took it from the
+            // block that had it. The publisher tells a block that loses the cursor with an
+            // op without it: every other block is announced as it is, without the cursor.
+            let others: Vec<pb::DocumentOp> = self
+                .blocks
+                .iter()
+                .filter(|other| other.info.block_id != id)
+                .map(|other| changed(other.info.clone()))
+                .collect();
+            self.pending.extend(others);
         }
         let block = &mut self.blocks[at];
         let held = block.info.revision;

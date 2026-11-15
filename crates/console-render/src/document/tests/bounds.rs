@@ -448,7 +448,7 @@ fn the_default_limits_suit_a_gui_client() {
     let limits = ViewLimits::default();
     assert_eq!(limits.max_blocks, 262_144);
     assert_eq!(limits.block_string_bytes, 32 * 1024 * 1024);
-    // 334 bytes per block (measured in `tests/document_cost.rs`): about 84 MiB of block
-    // metadata at the limit, plus the strings budget.
-    assert!(limits.max_blocks * 334 < 96 * 1024 * 1024);
+    // 355 bytes per block (measured in `tests/document_cost.rs`; the fallback text added
+    // 21): about 89 MiB of block metadata at the limit, plus the strings budget.
+    assert!(limits.max_blocks * 355 < 96 * 1024 * 1024);
 }
