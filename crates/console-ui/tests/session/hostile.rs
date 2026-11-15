@@ -20,7 +20,7 @@ use proptest::strategy::ValueTree;
 use proptest::test_runner::TestRunner;
 
 use super::fake::{Block, Daemon, STARTED_MS, bid, cursor, row};
-use super::{Answers, Fixture, PANE, options};
+use super::{Answers, Fixture, PANE, limits, options};
 
 /// Text a program, a remote host, or a faulty peer may send.
 fn hostile(index: usize) -> String {
@@ -590,11 +590,11 @@ fn check(t: &mut Fixture) {
                 assert_eq!(offers(BlockAction::CopyCommand), has_text);
                 assert_eq!(offers(BlockAction::Rerun), has_text);
             }
-            // The collapse toggle is there exactly where it does something: where the model
-            // says the block is collapsible (closed, with more rows than the previews), or
-            // shows it collapsed.
-            let collapses =
-                t.session.read_with(&t.cx, |view, _| view.document().collapsible(block.id));
+            // The collapse toggle is there exactly where it does something (spec §4.6): the
+            // block is shown collapsed, or it is closed and has more rows than the head and
+            // the tail preview show. Stated here on its own, not asked of the model.
+            let previews = limits().collapse_head_rows + limits().collapse_tail_rows;
+            let collapses = model.lifecycle.is_closed() && model.row_count > previews;
             assert_eq!(
                 offers(BlockAction::ToggleCollapse),
                 block.hidden_rows.is_some() || collapses,

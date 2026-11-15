@@ -11,10 +11,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use console_blocks::engine::EngineEvent;
-use console_domain::{BlockId, BlockLifecycle, DocumentId, ExecEnv, Timestamp};
+use console_domain::{BlockId, BlockLifecycle, DocumentId, ExecEnv, TerminalSessionId, Timestamp};
 use console_mux::publish::{AccessSource, Outbound, Publisher, PublisherLimits, SubscriberId};
 use console_mux::session::{EngineAccess, SessionHandle, SessionInfo, SessionSink};
 use console_protocol::{RemoteError, pb};
@@ -41,6 +42,12 @@ pub struct DocCore {
     out: Vec<Outbound>,
     /// Blocks evicted at the memory ceiling, for diagnostics (spec §5.6).
     evicted: u64,
+    /// Added to every sequence number the publisher assigns: the last number of every
+    /// publisher this one replaced. A replaced publisher counts from 1 again, and a client
+    /// must never meet a number twice (spec §6.5 "Reliability"): with the offset the numbers
+    /// of a document only ever grow, and a client that resumes from before the replacement
+    /// gets a snapshot.
+    base: u64,
 }
 
 impl std::fmt::Debug for DocCore {
@@ -64,7 +71,13 @@ impl DocCore {
             routes: BTreeMap::new(),
             out: Vec::new(),
             evicted: 0,
+            base: 0,
         }
+    }
+
+    /// The last sequence number this document has assigned, offset included.
+    pub fn seq(&self) -> u64 {
+        self.base + self.publisher.seq()
     }
 
     /// Blocks evicted at the memory ceiling so far.
@@ -95,12 +108,14 @@ impl DocCore {
         self.deliver();
     }
 
-    /// A new, empty publisher; every subscriber is disconnected.
+    /// A new, empty publisher; every subscriber is disconnected and gets a snapshot when it
+    /// subscribes again. Sequence numbers go on from where the old publisher stopped.
     fn reset(&mut self, why: &'static str) {
         for outlet in std::mem::take(&mut self.routes).into_values() {
             outlet.kick(why);
         }
         self.out.clear();
+        self.base += self.publisher.seq();
         self.publisher = Publisher::new(self.document, self.limits);
     }
 
@@ -128,14 +143,21 @@ impl DocCore {
     /// publisher how full each queue is now.
     fn deliver(&mut self) {
         let mut touched = BTreeSet::new();
+        let base = self.base;
         for message in self.out.drain(..) {
             let subscriber = message.subscriber();
             let Some(outlet) = self.routes.get(&subscriber) else { continue };
             match message {
-                Outbound::Reply { request_id, body, .. } => {
+                Outbound::Reply { request_id, mut body, .. } => {
+                    if let pb::server_frame::Body::DocumentSubscribe(page) = &mut body {
+                        page.resume_seq += base;
+                    }
                     outlet.reply(pb::ServerFrame { request_id, body: Some(body) });
                 }
-                Outbound::Stream { body, .. } => {
+                Outbound::Stream { mut body, .. } => {
+                    if let pb::server_frame::Body::DocumentDelta(delta) = &mut body {
+                        delta.seq += base;
+                    }
                     outlet.stream(pb::ServerFrame { request_id: 0, body: Some(body) });
                 }
             }
@@ -224,25 +246,76 @@ fn lock(core: &Mutex<DocCore>) -> MutexGuard<'_, DocCore> {
 }
 
 /// The sink of one session: drives its publisher and reports its state to the hub.
+///
+/// A sink that panics is dropped by the session runtime, and the session runs on without
+/// one (`console_mux::session`, "Nothing else ends a session"). This sink notices that in its
+/// destructor (it is dropped in the middle of a call) and tells the hub, which attaches a new
+/// one (`Sessions::apply_events`): the hub keeps hearing the session's state, and the
+/// publisher is rebuilt ([`SessionSink::on_attach`]).
 pub struct DocSink {
+    session: TerminalSessionId,
     core: Arc<Mutex<DocCore>>,
     events: Arc<EventQueue>,
+    /// Set while a call runs; still set when the sink is dropped by a panic of the call.
+    busy: bool,
+    /// Test seam: the next `on_engine` panics while this is set.
+    #[cfg(test)]
+    pub(crate) fault: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Test seam: `on_attach` panics while this is set.
+    #[cfg(test)]
+    pub(crate) attach_fault: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl DocSink {
-    /// The sink of a session whose document `core` publishes; its state goes to `events`.
-    pub fn new(core: Arc<Mutex<DocCore>>, events: Arc<EventQueue>) -> DocSink {
-        DocSink { core, events }
+    /// The sink of `session`, whose document `core` publishes; its state goes to `events`.
+    pub fn new(
+        session: TerminalSessionId,
+        core: Arc<Mutex<DocCore>>,
+        events: Arc<EventQueue>,
+    ) -> DocSink {
+        DocSink {
+            session,
+            core,
+            events,
+            busy: false,
+            #[cfg(test)]
+            fault: None,
+            #[cfg(test)]
+            attach_fault: None,
+        }
+    }
+
+    /// Runs one call with the panic marker set.
+    fn call<R>(&mut self, call: impl FnOnce(&mut Self) -> R) -> R {
+        self.busy = true;
+        let value = call(self);
+        self.busy = false;
+        value
+    }
+}
+
+impl Drop for DocSink {
+    fn drop(&mut self) {
+        if self.busy {
+            // Dropped while a call ran: the call panicked and the runtime retired this sink.
+            self.events.sink_lost(self.session);
+        }
     }
 }
 
 impl SessionSink for DocSink {
     fn on_engine(&mut self, engine: &mut dyn EngineAccess, events: &[EngineEvent], at: Timestamp) {
-        lock(&self.core).engine_events(engine, events, at);
+        self.call(|sink| {
+            #[cfg(test)]
+            if sink.fault.as_ref().is_some_and(|fault| fault.swap(false, Ordering::SeqCst)) {
+                panic!("test fault in the sink");
+            }
+            lock(&sink.core).engine_events(engine, events, at);
+        });
     }
 
     fn on_state(&mut self, info: &SessionInfo) {
-        self.events.push(info);
+        self.call(|sink| sink.events.push(info));
     }
 
     fn next_deadline(&self) -> Option<Timestamp> {
@@ -250,20 +323,47 @@ impl SessionSink for DocSink {
     }
 
     fn on_deadline(&mut self, engine: &mut dyn EngineAccess, at: Timestamp) {
-        lock(&self.core).tick(engine, at);
+        self.call(|sink| lock(&sink.core).tick(engine, at));
     }
 
     fn on_attach(&mut self, engine: &mut dyn EngineAccess, info: &SessionInfo, at: Timestamp) {
-        let mut core = lock(&self.core);
-        // What the old sink's publisher told its subscribers is unknown: they start again.
-        core.reset("the session's document was resynchronised");
-        core.engine_events(engine, &[], at);
-        drop(core);
-        self.on_state(info);
+        self.call(|sink| {
+            #[cfg(test)]
+            if sink.attach_fault.as_ref().is_some_and(|fault| fault.load(Ordering::SeqCst)) {
+                panic!("test fault in on_attach");
+            }
+            let mut core = lock(&sink.core);
+            // What the subscribers were told before is unknown: they start again.
+            core.reset("the session's document was resynchronised");
+            core.engine_events(engine, &[], at);
+            drop(core);
+            sink.events.push(info);
+        });
     }
 
     fn on_memory_pressure(&mut self, engine: &mut dyn EngineAccess, used: usize, budget: usize) {
-        lock(&self.core).evict(engine, used, budget);
+        self.call(|sink| lock(&sink.core).evict(engine, used, budget));
+    }
+}
+
+/// The sink of a session whose document was given up: it only passes the session's state on,
+/// which cannot fail, so that the hub keeps hearing the session (its end, the live count).
+pub struct StateSink {
+    events: Arc<EventQueue>,
+}
+
+impl StateSink {
+    /// A sink that reports state to `events`, and nothing else.
+    pub fn new(events: Arc<EventQueue>) -> StateSink {
+        StateSink { events }
+    }
+}
+
+impl SessionSink for StateSink {
+    fn on_engine(&mut self, _: &mut dyn EngineAccess, _: &[EngineEvent], _: Timestamp) {}
+
+    fn on_state(&mut self, info: &SessionInfo) {
+        self.events.push(info);
     }
 }
 
@@ -280,23 +380,98 @@ pub enum DocRequest {
     Unsubscribe,
 }
 
-/// Answers a request with an error when the engine call that carries it is dropped without
-/// having run (the session was removed or its runtime shut down): every request gets one
-/// answer.
+/// Who answers a document request that travels to a session's worker as an engine call:
+/// every request gets exactly one answer, whatever the worker does with the call and when.
+///
+/// * The call runs: it answers ([`CallState::run`]).
+/// * The call is dropped without having run (the session was removed, its worker failed,
+///   the runtime shut down) after the hub armed it: the call's destructor answers
+///   `NOT_FOUND` ([`CallState::dropped`]).
+/// * It is dropped before the hub armed it (refused by `with_engine`, or dropped by the
+///   worker between being queued and being armed): the hub answers ([`CallState::arm`]).
+///
+/// One atomic decides which side answers; there is no window in between.
+#[derive(Debug, Default)]
+pub struct CallState(AtomicU8);
+
+const PENDING: u8 = 0;
+const ARMED: u8 = 1;
+const RAN: u8 = 2;
+const DROPPED: u8 = 3;
+
+/// What the hub learns when it arms a queued call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Armed {
+    /// The call is queued and will answer, whether it runs or is dropped.
+    Yes,
+    /// The call has run already and has answered.
+    Ran,
+    /// The call was dropped before it was armed: the hub answers.
+    Dropped,
+}
+
+impl CallState {
+    /// The call runs (it answers itself).
+    pub fn run(&self) {
+        self.0.store(RAN, Ordering::SeqCst);
+    }
+
+    /// The call is dropped without having run. `true` when the dropping side must answer.
+    ///
+    /// Every step is one compare-exchange, so the hub's [`arm`](Self::arm) can only happen
+    /// entirely before or entirely after it: before, the state is `ARMED` and the destructor
+    /// answers; after, the state is `DROPPED` and the hub learns [`Armed::Dropped`].
+    pub fn dropped(&self) -> bool {
+        match self.0.compare_exchange(PENDING, DROPPED, Ordering::SeqCst, Ordering::SeqCst) {
+            // Not armed yet: the hub will find `DROPPED` and answer.
+            Ok(_) => false,
+            // Armed: only this side changes an armed state, so this exchange succeeds.
+            Err(ARMED) => {
+                self.0.compare_exchange(ARMED, DROPPED, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+            }
+            // It ran (and answered), or was dropped already.
+            Err(_) => false,
+        }
+    }
+
+    /// The hub has queued the call.
+    pub fn arm(&self) -> Armed {
+        match self.0.compare_exchange(PENDING, ARMED, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => Armed::Yes,
+            Err(RAN) => Armed::Ran,
+            Err(_) => Armed::Dropped,
+        }
+    }
+}
+
+/// Carried by the engine call of one document request; see [`CallState`].
 struct Ticket {
     outlet: Arc<Outlet>,
     request_id: u64,
-    /// Set by the hub once the call is queued; a call that could not be queued is answered
-    /// by the hub itself.
-    armed: Arc<std::sync::atomic::AtomicBool>,
+    state: Arc<CallState>,
     ran: bool,
+    /// The call ran to its end, and so has answered.
+    answered: bool,
+}
+
+impl Ticket {
+    /// The call ran to its end and answered.
+    fn answered(&mut self) {
+        self.answered = true;
+    }
 }
 
 impl Drop for Ticket {
     fn drop(&mut self) {
-        use std::sync::atomic::Ordering;
-        if !self.ran && self.armed.load(Ordering::SeqCst) {
-            let error = RemoteError::not_found("the session was removed");
+        if !self.ran {
+            if self.state.dropped() {
+                let error = RemoteError::not_found("the session was removed");
+                self.outlet.reply(error_frame(self.request_id, error));
+            }
+        } else if !self.answered {
+            // The call panicked on the worker (the runtime catches it; the session carries
+            // on): the request still gets its one answer.
+            let error = RemoteError::internal("the request failed in the daemon");
             self.outlet.reply(error_frame(self.request_id, error));
         }
         self.outlet.call_done();
@@ -309,6 +484,9 @@ impl Drop for Ticket {
 pub struct DocPort {
     handle: SessionHandle,
     core: Arc<Mutex<DocCore>>,
+    /// Set when the session's document is given up (its sink failed again and again): its
+    /// requests are refused from then on.
+    failed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl std::fmt::Debug for DocPort {
@@ -320,7 +498,7 @@ impl std::fmt::Debug for DocPort {
 impl DocPort {
     /// The port of the session behind `handle`, whose document `core` publishes.
     pub fn new(handle: SessionHandle, core: Arc<Mutex<DocCore>>) -> DocPort {
-        DocPort { handle, core }
+        DocPort { handle, core, failed: Arc::default() }
     }
 
     /// Hands a client's document request to the session's worker. The reply, and what the
@@ -332,27 +510,44 @@ impl DocPort {
         request_id: u64,
         request: DocRequest,
     ) -> Result<(), RemoteError> {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        if self.failed.load(Ordering::SeqCst) {
+            return Err(RemoteError::internal("the document of this session is unavailable"));
+        }
         outlet.call_started();
-        let armed = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(CallState::default());
         let mut ticket = Ticket {
             outlet: Arc::clone(outlet),
             request_id,
-            armed: Arc::clone(&armed),
+            state: Arc::clone(&state),
             ran: false,
+            answered: false,
         };
         let core = Arc::clone(&self.core);
         let queued = self.handle.with_engine(Box::new(move |engine| {
             ticket.ran = true;
+            ticket.state.run();
             lock(&core).serve(engine, &ticket.outlet, request_id, request);
+            ticket.answered();
         }));
         match queued {
-            Ok(()) => {
-                armed.store(true, Ordering::SeqCst);
-                Ok(())
-            }
+            Ok(()) => match state.arm() {
+                Armed::Yes | Armed::Ran => Ok(()),
+                // The worker dropped the call before it was armed (it failed, or the
+                // session was removed meanwhile): nobody else answers.
+                Armed::Dropped => Err(RemoteError::not_found("the session was removed")),
+            },
             Err(error) => Err(super::session_error(&error)),
         }
+    }
+
+    /// The core this port reaches, for a sink that is attached anew.
+    pub fn core(&self) -> Arc<Mutex<DocCore>> {
+        Arc::clone(&self.core)
+    }
+
+    /// Gives the document up: its requests are refused from now on.
+    pub fn fail(&self) {
+        self.failed.store(true, Ordering::SeqCst);
     }
 
     /// Ends the subscription of `conn` without an answer (its connection is gone).
@@ -392,7 +587,9 @@ impl DocCore {
         let at = now();
         let mut refused: Option<console_mux::publish::PublishError> = None;
         match request {
-            DocRequest::Subscribe(request) => {
+            DocRequest::Subscribe(mut request) => {
+                // Numbers from before a publisher was replaced cannot be replayed.
+                request.last_seq = request.last_seq.saturating_sub(self.base);
                 let new = !self.routes.contains_key(&subscriber);
                 self.routes.insert(subscriber, Arc::clone(outlet));
                 self.run(engine, |core, engine| {
@@ -458,7 +655,7 @@ impl DocCore {
 mod tests {
     use console_blocks::engine::RejectAll;
     use console_blocks::{BlockHistory, EngineConfig, SessionEngine};
-    use console_domain::{BlockKind, TerminalSessionId};
+    use console_domain::BlockKind;
     use console_terminal::DefaultScreen;
 
     use super::*;
@@ -497,8 +694,10 @@ mod tests {
     }
 
     fn outlet(conn: u64) -> (Arc<Outlet>, tokio::sync::mpsc::Receiver<crate::outlet::Queued>) {
-        let (outlet, receiver) =
-            Outlet::new(conn, OutletLimits { stream_frames: 4096, stream_bytes: 64 << 20 });
+        let (outlet, receiver) = Outlet::new(
+            conn,
+            OutletLimits { stream_frames: 4096, stream_bytes: 64 << 20, total_bytes: 64 << 20 },
+        );
         (Arc::new(outlet), receiver)
     }
 
@@ -536,7 +735,11 @@ mod tests {
         let events = feed(&mut engine, &commands(12));
         let core =
             Arc::new(Mutex::new(DocCore::new(document, ExecEnv::Host, PublisherLimits::default())));
-        let mut sink = DocSink::new(Arc::clone(&core), Arc::new(EventQueue::default()));
+        let mut sink = DocSink::new(
+            TerminalSessionId::new(),
+            Arc::clone(&core),
+            Arc::new(EventQueue::default()),
+        );
         sink.on_engine(&mut engine, &events, Timestamp(2));
         let (client, mut receiver) = outlet(5);
         lock(&core).serve(&mut engine, &client, 1, subscribe(document));
@@ -602,7 +805,11 @@ mod tests {
         let events = feed(&mut engine, &commands(2));
         let core =
             Arc::new(Mutex::new(DocCore::new(document, ExecEnv::Host, PublisherLimits::default())));
-        let mut sink = DocSink::new(Arc::clone(&core), Arc::new(EventQueue::default()));
+        let mut sink = DocSink::new(
+            TerminalSessionId::new(),
+            Arc::clone(&core),
+            Arc::new(EventQueue::default()),
+        );
         sink.on_engine(&mut engine, &events, Timestamp(2));
         let (client, _receiver) = outlet(5);
         lock(&core).serve(&mut engine, &client, 1, subscribe(document));
@@ -645,5 +852,180 @@ mod tests {
         let invalid = pb::ErrorCode::InvalidRequest as i32;
         assert_eq!(codes, [(7, invalid), (8, invalid)]);
         assert_eq!(lock(&core).subscribers(), 0, "a refused subscription leaves no route");
+    }
+
+    /// Every interleaving of "the hub arms the call" with "the worker runs it" or "the worker
+    /// drops it" leaves exactly one side to answer (review finding 1: a worker that drops the
+    /// call between queueing and arming).
+    #[test]
+    fn exactly_one_side_answers_a_document_request() {
+        // Armed, then run: the call answers.
+        let state = CallState::default();
+        assert_eq!(state.arm(), Armed::Yes);
+        state.run();
+        assert!(!state.dropped());
+        // Armed, then dropped: the destructor answers.
+        let state = CallState::default();
+        assert_eq!(state.arm(), Armed::Yes);
+        assert!(state.dropped());
+        // Dropped before it was armed: the hub answers, the destructor does not.
+        let state = CallState::default();
+        assert!(!state.dropped());
+        assert_eq!(state.arm(), Armed::Dropped);
+        // Run before it was armed: the call answered.
+        let state = CallState::default();
+        state.run();
+        assert_eq!(state.arm(), Armed::Ran);
+    }
+
+    /// The same through the real types: a ticket whose call is dropped before the hub arms
+    /// it sends nothing; the hub's answer is the only one.
+    #[test]
+    fn a_call_dropped_before_it_is_armed_is_answered_once() {
+        let (client, mut receiver) = outlet(5);
+        client.call_started();
+        let state = Arc::new(CallState::default());
+        let ticket = Ticket {
+            outlet: Arc::clone(&client),
+            request_id: 9,
+            state: Arc::clone(&state),
+            ran: false,
+            answered: false,
+        };
+        drop(ticket);
+        assert!(frames(&mut receiver).is_empty(), "the dropped call did not answer");
+        assert_eq!(state.arm(), Armed::Dropped, "so the hub answers");
+        assert_eq!(client.pending_calls(), 0);
+
+        client.call_started();
+        let state = Arc::new(CallState::default());
+        let ticket = Ticket {
+            outlet: Arc::clone(&client),
+            request_id: 10,
+            state: Arc::clone(&state),
+            ran: false,
+            answered: false,
+        };
+        assert_eq!(state.arm(), Armed::Yes);
+        drop(ticket);
+        let answered: Vec<u64> =
+            frames(&mut receiver).iter().map(|frame| frame.request_id).collect();
+        assert_eq!(answered, [10], "an armed call that is dropped answers itself");
+    }
+
+    /// A replaced publisher's numbers continue the old ones: a client never meets a number
+    /// twice, and one that resumes from before the replacement gets a snapshot.
+    #[test]
+    fn sequence_numbers_keep_growing_across_a_reset() {
+        let document = DocumentId::new();
+        let mut engine = engine(document);
+        let events = feed(&mut engine, &commands(3));
+        let core =
+            Arc::new(Mutex::new(DocCore::new(document, ExecEnv::Host, PublisherLimits::default())));
+        let mut sink = DocSink::new(
+            TerminalSessionId::new(),
+            Arc::clone(&core),
+            Arc::new(EventQueue::default()),
+        );
+        sink.on_engine(&mut engine, &events, Timestamp(2));
+        let events = feed(&mut engine, b"more\r\n");
+        sink.on_engine(&mut engine, &events, Timestamp(3));
+        let before = lock(&core).seq();
+        assert!(before > 0);
+        let (old, _old_receiver) = outlet(4);
+        lock(&core).serve(&mut engine, &old, 1, subscribe(document));
+        lock(&core).reset("test");
+        assert!(old.was_kicked(), "subscribers of the old publisher start again");
+
+        let (client, mut receiver) = outlet(5);
+        let mut resume = subscribe(document);
+        if let DocRequest::Subscribe(request) = &mut resume {
+            request.last_seq = before;
+        }
+        lock(&core).serve(&mut engine, &client, 2, resume);
+        let events = feed(&mut engine, b"after\r\n");
+        sink.on_engine(&mut engine, &events, Timestamp(4));
+        let mut snapshot = None;
+        let mut seqs = Vec::new();
+        for frame in frames(&mut receiver) {
+            match frame.body {
+                Some(pb::server_frame::Body::DocumentSubscribe(page)) => {
+                    snapshot = Some((page.snapshot, page.resume_seq));
+                }
+                Some(pb::server_frame::Body::DocumentDelta(delta)) => seqs.push(delta.seq),
+                _ => {}
+            }
+        }
+        let (is_snapshot, resume_seq) = snapshot.expect("a subscribe reply");
+        assert!(is_snapshot, "numbers from before the reset cannot be replayed");
+        assert!(resume_seq >= before);
+        assert!(seqs.iter().all(|seq| *seq > before), "{seqs:?} after {before}");
+    }
+
+    /// Review round 2, finding 1: the hub arming and the worker dropping the call at the
+    /// same moment. Each side is one compare-exchange, so only the two orders exist; both
+    /// leave exactly one side to answer. A barrier releases both threads together, many
+    /// times, so that both orders (and the closest overlaps) occur.
+    #[test]
+    fn arming_and_dropping_at_the_same_moment_leave_exactly_one_answer() {
+        use std::sync::Barrier;
+        let rounds = 20_000;
+        let (mut hub_answered, mut drop_answered) = (0, 0);
+        for _ in 0..rounds {
+            let state = Arc::new(CallState::default());
+            let barrier = Arc::new(Barrier::new(2));
+            let worker = {
+                let (state, barrier) = (Arc::clone(&state), Arc::clone(&barrier));
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    state.dropped()
+                })
+            };
+            barrier.wait();
+            let armed = state.arm();
+            let destructor_answers = worker.join().expect("no panic");
+            let hub_answers = armed == Armed::Dropped;
+            assert_ne!(armed, Armed::Ran, "the call never ran");
+            assert!(
+                hub_answers != destructor_answers,
+                "exactly one answer: hub {hub_answers}, destructor {destructor_answers}"
+            );
+            hub_answered += usize::from(hub_answers);
+            drop_answered += usize::from(destructor_answers);
+        }
+        eprintln!(
+            "of {rounds} races the hub answered {hub_answered}, the destructor {drop_answered}"
+        );
+    }
+
+    /// Review round 2, finding 3: a call that panics on the worker still answers.
+    #[test]
+    fn a_call_that_panics_answers_internal() {
+        let (client, mut receiver) = outlet(5);
+        client.call_started();
+        let state = Arc::new(CallState::default());
+        let mut ticket = Ticket {
+            outlet: Arc::clone(&client),
+            request_id: 11,
+            state: Arc::clone(&state),
+            ran: false,
+            answered: false,
+        };
+        assert_eq!(state.arm(), Armed::Yes);
+        let call = move || {
+            ticket.ran = true;
+            ticket.state.run();
+            panic!("a defect while serving");
+        };
+        assert!(catch_unwind(AssertUnwindSafe(call)).is_err());
+        let answers: Vec<(u64, i32)> = frames(&mut receiver)
+            .into_iter()
+            .map(|frame| match frame.body {
+                Some(pb::server_frame::Body::Error(error)) => (frame.request_id, error.code),
+                other => panic!("expected an error, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(answers, [(11, pb::ErrorCode::Internal as i32)]);
+        assert_eq!(client.pending_calls(), 0);
     }
 }

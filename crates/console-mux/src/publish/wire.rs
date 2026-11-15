@@ -185,6 +185,23 @@ pub(super) fn block_info(
     }
 }
 
+/// Bytes a `BlockInfo` takes in memory: the struct and every buffer it owns (block ids,
+/// kind, command text up to [`MAX_COMMAND_BYTES`], working directory). For the byte budget of
+/// held snapshots (spec §13.1).
+#[must_use]
+pub(super) fn info_bytes(info: &pb::BlockInfo) -> usize {
+    let command = info.command.as_ref().map_or(0, |meta| {
+        meta.command.as_ref().map_or(0, String::capacity)
+            + meta.cwd.as_ref().map_or(0, |cwd| cwd.wsl_distro.capacity() + cwd.path.capacity())
+    });
+    std::mem::size_of::<pb::BlockInfo>()
+        + info.block_id.capacity()
+        + info.parent_id.capacity()
+        + info.kind.capacity()
+        + info.fallback_text.as_ref().map_or(0, String::capacity)
+        + command
+}
+
 /// Encoded size of a message as an op of a delta or an entry of a page.
 pub(super) fn op_bytes(message: &impl Message) -> usize {
     message.encoded_len() + 8

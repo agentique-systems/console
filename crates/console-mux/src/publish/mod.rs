@@ -15,7 +15,8 @@
 //! * After a `feed`, `resize`, `tick`, or `session_ended` of the engine:
 //!   [`Publisher::on_engine_events`] with that call's events, before any other call to the
 //!   publisher. A call that produced no event may be left out (the session runtime does):
-//!   it has changed nothing the publisher reads.
+//!   it has changed nothing the publisher reads (an assumption about the engine: see
+//!   "What the publisher assumes of the engine").
 //! * After `SessionEngine::evict`: [`Publisher::on_blocks_removed`] with the removed ids.
 //! * For a client's `DocumentSubscribe`, `DocumentSetWindow`, `BlockRows`, and
 //!   `DocumentUnsubscribe` requests (and when its connection ends):
@@ -37,6 +38,20 @@
 //! * Sleep until [`Publisher::next_deadline`] (read it again after every call, `set_backlog`
 //!   included), then [`Publisher::tick`]. No call blocks, and no call's work grows with the
 //!   number of blocks in the document.
+//!
+//! # What the publisher assumes of the engine
+//!
+//! **An engine call that reports no event has changed nothing the publisher reads**: the
+//! block list, every block's metadata and row count, the rows of open blocks, the cursor
+//! (no event names it; a move or a change of its visibility comes with a row hint for the
+//! block that holds it), and the alt screen. The exception is a synchronized update, whose
+//! changes the engine reports with the hints at its end, and which the publisher holds back
+//! anyway. The session runtime relies on this when it skips the publisher after an event-less
+//! call. It holds by the engine's implementation (`console-blocks`, `engine/inner.rs`), not
+//! by its documented contract; the real-engine test rig checks it on every engine call of
+//! the oracle sessions (a full read of the document before and after each call without an
+//! event; about 1,900 such calls per run of the coverage test), and the M1-18 report asks
+//! for the sentence in the engine's contract.
 //!
 //! # Sequence numbers (spec §6.5 "Streams carry per-document sequence numbers")
 //!
@@ -84,11 +99,16 @@
 //!   subscriber's width is not the PTY's, its rows are laid out anew.
 //! * **Rows** for the blocks inside its window, from the engine's change hints (ADR-022
 //!   "Change hints"). A `rows` op patches from the first changed row to the end of the
-//!   block. When that is more than a delta may carry
-//!   ([`PublisherLimits::max_rows_per_delta`], [`PublisherLimits::max_delta_bytes`]), the
-//!   **last** rows that fit are sent with `base_revision == revision`: a patch that stands
-//!   alone (C-1.4), so the client drops the rows it held (they are of another revision) and
-//!   fetches the others when it shows them. Rows are never split over several deltas.
+//!   block, on the revision the client holds, whenever those rows fit what the delta may
+//!   still carry ([`PublisherLimits::max_rows_per_delta`] rows, 512 by default, and
+//!   [`PublisherLimits::max_delta_bytes`]): at the default limits a command that ends with
+//!   a screenful of new rows is one such patch, and the client keeps the block. When they
+//!   do not fit, two ops: a patch without rows on the held revision that cuts the block at
+//!   the first changed row (the client keeps the rows above it), then the **last** rows
+//!   that fit as a patch on the new revision; the client fetches the rows between when it
+//!   shows them. A client that holds no rows of the block's current layout is sent the
+//!   last rows as a patch that stands alone (`base_revision == revision`, C-1.4). Rows are
+//!   never split over several deltas.
 //! * **Every `rows` op says which width its rows are laid out for** (`RowsDelta.cols`,
 //!   C-1.4): 0 for an open block, whose rows are at the PTY width whatever the client's
 //!   width is; the subscriber's width for a closed block. A client can be at another width
@@ -136,14 +156,75 @@
 //! over several calls: the few blocks that are open are copied when it starts, closed blocks
 //! cannot change, and the deltas assigned meanwhile are sent after the last page. The alt
 //! screen on the last page is the one of that moment; it is replaced whole, and later deltas
-//! send it again.
+//! send it again. A block removed after it was sent, and a width that takes effect while the
+//! snapshot is paged, do not disturb it: the removal follows as a delta, and the blocks are
+//! laid out for the new width after the last page.
 //!
-//! **A snapshot starts over** under the same request id, from page 0 (C-1.4), when it cannot
-//! be finished: the deltas after it are no longer in the log, a block of it was removed, or
-//! the subscriber's width changed. The same is the way out for a subscriber that falls
-//! behind the log before it has caught up after subscribing, and for every subscriber when
-//! the document turns out not to hold what the publisher was told (blocks were removed
-//! without [`Publisher::on_blocks_removed`]).
+//! **A snapshot starts over** under the same request id, from page 0 (C-1.4, in the words of
+//! the comment on `DocumentSubscribeResponse`), when it cannot be finished:
+//!
+//! 1. "the deltas after it left the delta log before its last page was sent or before the
+//!    subscriber caught up with them" (a held snapshot works them out from the document
+//!    instead, see below);
+//! 2. "a block it had not sent yet was removed" (for a held snapshot: one it had not read
+//!    yet);
+//! 3. "the daemon's resources for holding a snapshot were reclaimed from a subscriber that
+//!    took nothing for a while": a held snapshot's subscriber took nothing for
+//!    [`PublisherLimits::held_snapshot_patience`] while another one waited for a place, or
+//!    it lost its place while it was being sent deltas worked out from the document;
+//! 4. "after an internal inconsistency" (a **resync**): every subscriber, live ones
+//!    included, gets a new snapshot under the id of its subscribe request when a call finds
+//!    that the document does not hold what the publisher was told: its block count differs
+//!    from the count the events and [`Publisher::on_blocks_removed`] add up to (blocks were
+//!    removed without a report), an event names a block the document does not hold, or a
+//!    block is open that no event opened. [`Publisher::on_engine_events`],
+//!    [`Publisher::on_blocks_removed`], [`Publisher::subscribe`], [`Publisher::set_window`],
+//!    and [`Publisher::tick`] check it. It is the answer to a caller's mistake and never
+//!    happens while the session worker keeps its duties ([`PublisherStats::resyncs`] counts
+//!    it; the tests require 0).
+//!
+//! A width that takes effect while a snapshot is paged does not start it over.
+//!
+//! **Progress guarantee** ("a subscriber that keeps reading sees at most three first pages
+//! per request from what the document does"). Reasons 1 and 2 start a subscription's
+//! snapshot over at most `LAZY_SNAPSHOTS` (2) times in a row; the next snapshot is
+//! **held**: it reads the document ahead of its pages, oldest block first, at most
+//! `COPY_PER_CALL` (4,096) blocks per call (the work of one call stays bounded), and keeps
+//! the metadata until it is sent and the ids of every block until the subscriber is up to
+//! date. Once it has read every block, nothing the document does can make it start over.
+//! If the log has lost the deltas after it by then, they are worked out from the document
+//! (blocks it was told of and that are gone are removed, blocks after the last one it was
+//! told of are new, blocks that were open are announced as they are now) and spread over
+//! the sequence numbers up to the current one; no replay starts below that number, since
+//! up to it the numbers do not mean the same state to every subscriber. The guarantee
+//! holds when the held snapshot reads a block before it is removed: retention removes the
+//! oldest blocks, which the copy reads first, so it holds unless more blocks are removed
+//! between two calls than the copy has read ahead. **It does not hold** when the held
+//! copies' byte budget ([`PublisherLimits::max_held_bytes`], 32 MiB for all subscribers
+//! together, measured as the `BlockInfo`s in memory plus 16 bytes per id) is full: the copy
+//! then pauses, the rest of the snapshot is read page by page from the document, and a
+//! removal of a block it has not read yet starts it over again. At the bounds of command
+//! text (64 KiB) and working directory (4 KiB) a block takes about 69 KiB and the budget
+//! about 470 blocks; a block without a command about 530 bytes (measured in
+//! `tests/progress.rs`), and the budget about 60,000 such blocks. At most
+//! [`PublisherLimits::max_held_snapshots`] subscribers hold a copy at a time, and a held
+//! snapshot starts only while the budget has room; a further subscriber waits for a place,
+//! sent nothing, until a holder is up to date, gone, or out of patience (reason 3). Also
+//! not covered: a resync (reason 4).
+//!
+//! **What the budget covers, exactly.** The read-ahead of all held snapshots stops once
+//! their bytes reach [`PublisherLimits::max_held_bytes`], so it passes the budget by at most
+//! one block's metadata (69 KiB at the bounds) and the spare capacity of its lists (they
+//! grow by doubling: at most as much again as the ids and entries they hold). A held
+//! snapshot reads ahead once per call, also when it starts over within that call: at most
+//! `COPY_PER_CALL` blocks per call and subscriber. Beyond the budget, each holder keeps,
+//! until its subscriber is up to date, the ids of every block it was told of since the
+//! snapshot started: 16 bytes per block of the snapshot (also those paged from the live
+//! document after the read-ahead paused), 32 per block opened while it catches up (listed,
+//! and counted as open), and about 24 per block it was told was removed; each up to twice
+//! that with spare capacity. For a snapshot of the client's limit of 262,144 blocks that is
+//! at most 8 MiB per holder, and there are at most
+//! [`PublisherLimits::max_held_snapshots`] holders.
 //!
 //! # Windows and widths
 //!
@@ -175,7 +256,11 @@
 //!   ([`PublisherLimits::snapshot_page_blocks`] entries, [`PublisherLimits::max_delta_bytes`]
 //!   plus one entry); and, during a snapshot, the metadata of the blocks that are open (the
 //!   engine's nesting bound, a few dozen). None of it depends on the document or on how
-//!   much the session has printed.
+//!   much the session has printed, with one exception: held snapshots (see "Subscribing")
+//!   copy block metadata and ids, within [`PublisherLimits::max_held_bytes`] for all
+//!   subscribers together and only until each subscriber is up to date; what passes the
+//!   budget (one block, spare capacity, and up to 32 bytes per block of ids per holder) is
+//!   stated exactly in "Subscribing".
 //! * **The delta log**: [`PublisherLimits::delta_log_len`] records and
 //!   [`PublisherLimits::delta_log_bytes`] (32 bytes per changed block; one record may exceed
 //!   the byte bound alone).

@@ -25,6 +25,9 @@ use common::{Raw, Received, STEP, TestDaemon};
 /// Printed by the shells and searched for in the daemon's log, which must not contain it.
 const SECRET: &str = "m123-SeCrEt-0f-the-terminal";
 
+/// A variable set only in the test daemon's own environment.
+const MARKER_NAME: &str = "M123_DAEMON_ONLY_MARKER";
+
 fn cmd_exe() -> Option<PathBuf> {
     let root = std::env::var_os("SystemRoot")?;
     let cmd = Path::new(&root).join("System32").join("cmd.exe");
@@ -258,7 +261,13 @@ fn wait_ready(client: &mut Client) {
 #[test]
 fn cmd_runs_a_typed_command_and_exits_with_its_code() {
     let Some(cmd) = cmd_exe() else { return skip("no cmd.exe on this machine") };
-    let daemon = TestDaemon::start("s-cmd");
+    // A harmless variable only the daemon's own environment has (`CONSOLE_*` would be
+    // stripped by design, which proves nothing).
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    let marker = format!("m123marker{}x{nanos}", std::process::id());
+    let daemon = TestDaemon::start_with_env("s-cmd", &[(MARKER_NAME, &marker)]);
     let home = tempfile::tempdir().expect("home");
     let mut client = Client::connect(&daemon);
     client.watch();
@@ -277,13 +286,14 @@ fn cmd_runs_a_typed_command_and_exits_with_its_code() {
         view.rows.values().flatten().filter(|row| row.contains(SECRET)).count() >= 2
     });
     // The daemon's own environment does not reach a session (Windows: the login
-    // environment is rebuilt from the registry, spec §6.6).
-    client.type_text(&session, "echo m123-policy-[%PSExecutionPolicyPreference%]\r");
-    client.until("the policy line", |view| view.saw("m123-policy-["));
-    client.until("the policy line's output", |view| {
-        view.rows.values().flatten().filter(|row| row.contains("m123-policy-[")).count() >= 2
-    });
-    assert!(!client.view.saw("m123-policy-[Bypass]"), "{}", client.view.text());
+    // environment is rebuilt from the registry, spec §6.6): a variable that only the daemon
+    // has stays unexpanded, while one the launch spec sets (`HOME`) is expanded, which shows
+    // that the line did expand variables.
+    let home_text = home.path().to_string_lossy().into_owned();
+    client.type_text(&session, &format!("echo m123-env-[%{MARKER_NAME}%]-[%HOME%]\r"));
+    client.until("the expanded line", |view| view.saw(&format!("]-[{home_text}]")));
+    assert!(!client.view.saw(&marker), "the daemon's environment reached the session");
+    assert!(client.view.saw(&format!("m123-env-[%{MARKER_NAME}%]-[{home_text}]")));
 
     client.type_text(&session, "exit 7\r");
     client.until("the exit", |view| view.state(&session) == Some(pb::SessionState::Exited));
@@ -296,7 +306,7 @@ fn cmd_runs_a_typed_command_and_exits_with_its_code() {
     let log = daemon.log();
     assert!(log.contains("session state"), "{log}");
     assert!(!log.contains(SECRET), "terminal output reached the daemon's log");
-    assert!(!log.contains("m123-policy"), "input reached the daemon's log");
+    assert!(!log.contains("m123-env"), "input reached the daemon's log");
 }
 
 /// Git Bash with shell integration: the prompt block, the command block with its exit code,

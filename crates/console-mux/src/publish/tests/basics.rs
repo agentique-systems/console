@@ -181,8 +181,9 @@ fn a_window_larger_than_the_limit_is_clamped_to_its_last_blocks() {
     assert_eq!(op_names(&sent), ["changed", "changed", "rows", "rows"]);
     stage.out.clear();
 
-    // A range over all four blocks keeps its last two; a reversed range and a range that
-    // names a block the document does not hold select nothing.
+    // A range over all four blocks keeps its last two; a reversed range selects nothing. An
+    // end the document does not hold is resolved: the range keeps its other end and reaches
+    // two blocks from it, and with neither end it is the newest two blocks.
     let mut window = |first: console_domain::BlockId, last: console_domain::BlockId| {
         let request = pb::DocumentSetWindowRequest {
             document_id: stage.document().to_bytes().to_vec(),
@@ -209,7 +210,12 @@ fn a_window_larger_than_the_limit_is_clamped_to_its_last_blocks() {
     assert_eq!(window(blocks[0], blocks[3]), ["changed", "changed", "rows", "rows"]);
     assert_eq!(window(blocks[0], blocks[1]), ["rows", "rows", "changed", "changed"]);
     assert_eq!(window(blocks[3], blocks[0]), ["changed"; 4]);
-    assert_eq!(window(blocks[0], console_domain::BlockId::new()), ["changed"; 4]);
+    let unknown = console_domain::BlockId::new;
+    assert_eq!(window(blocks[0], unknown()), ["rows", "rows", "changed", "changed"]);
+    assert_eq!(window(blocks[1], unknown()), ["changed", "rows", "rows", "changed"]);
+    assert_eq!(window(unknown(), blocks[2]), ["changed", "rows", "rows", "changed"]);
+    assert_eq!(window(unknown(), blocks[0]), ["rows", "changed", "changed", "changed"]);
+    assert_eq!(window(unknown(), unknown()), ["changed", "changed", "rows", "rows"]);
 }
 
 #[test]
@@ -591,7 +597,7 @@ fn a_removal_that_was_not_reported_ends_in_a_snapshot_for_everyone() {
 // ---- row patches -----------------------------------------------------------------------
 
 #[test]
-fn a_small_change_patches_and_a_large_one_sends_the_last_rows_to_stand_alone() {
+fn a_small_change_patches_and_a_large_one_keeps_the_held_rows_and_sends_the_last_ones() {
     let limits = PublisherLimits { max_rows_per_delta: 4, ..PublisherLimits::default() };
     let mut stage = Stage::new(40, 8, limits);
     let mut client = Client::new(1, stage.document(), 40);
@@ -613,20 +619,25 @@ fn a_small_change_patches_and_a_large_one_sends_the_last_rows_to_stand_alone() {
     stage.settle(&mut [&mut client]);
     assert_eq!(texts(&client, block, 4), ["one", "two", "three", "four"], "nothing was dropped");
 
-    // Ten more: more than a delta carries. The last four stand alone; the client drops the
-    // rows it had and fetches the ones it shows.
+    // Ten more: more than a delta carries. A patch without rows cuts the block at the
+    // first changed row (the client keeps the four rows above it), and the last four rows
+    // follow on the new revision; the client fetches the rows between.
     let lines: Vec<String> = (5..15).map(|n| format!("line {n}")).collect();
     stage.source.print(block, &lines.iter().map(String::as_str).collect::<Vec<_>>());
     stage.publish();
     let sent = deltas_for(&stage.out, client.id);
     assert_eq!(sent.len(), 1, "rows are never split over several deltas");
-    let Op::Rows(rows) = ops(sent[0])[0] else { panic!() };
-    assert!(rows.revision > revision);
+    let [Op::Rows(cut), Op::Rows(rows)] = ops(sent[0])[..] else { panic!("{sent:?}") };
+    assert_eq!(
+        (cut.base_revision, cut.first_row, cut.rows.len(), cut.row_count),
+        (revision, 4, 0, 4)
+    );
+    assert!(rows.revision > revision && cut.revision == rows.revision);
     assert_eq!(rows.base_revision, rows.revision);
     assert_eq!((rows.first_row, rows.rows.len(), rows.row_count), (10, 4, 14));
     client.take(&mut stage.publisher, &mut stage.out);
     client.deliver(&mut stage.publisher, usize::MAX);
-    assert_eq!(texts(&client, block, 4)[0], "<none>", "the rows of the older revision are gone");
+    assert_eq!(texts(&client, block, 4), ["one", "two", "three", "four"], "the held rows stay");
     assert_eq!(texts(&client, block, 14)[13], "line 14");
     stage.settle(&mut [&mut client]);
     stage.assert_converged(&mut client);
@@ -708,7 +719,7 @@ fn rows_laid_out_for_the_old_width_never_stay_with_a_client_that_resized() {
     // so a client that kept them would show the block wrapped at 31 for good.
     client.take(&mut stage.publisher, &mut stage.out);
     client.deliver(&mut stage.publisher, usize::MAX);
-    assert_eq!(client.discarded_rows, 1);
+    assert_eq!(client.discarded_rows(), 1);
     assert_eq!(texts(&client, block, 2), ["<none>", "<none>"]);
     stage.settle(&mut [&mut client]);
     stage.assert_converged(&mut client);
@@ -726,7 +737,7 @@ fn rows_laid_out_for_the_old_width_never_stay_with_a_client_that_resized() {
     assert_eq!((rows.cols, rows.rows.len()), (55, 2));
     client.take(&mut stage.publisher, &mut stage.out);
     client.deliver(&mut stage.publisher, usize::MAX);
-    assert_eq!(client.discarded_rows, 1);
+    assert_eq!(client.discarded_rows(), 1);
     assert_eq!(texts(&client, next, 2), [&line[..55], &line[55..]]);
     assert!(client.fetches.is_empty(), "no row request was needed");
     stage.settle(&mut [&mut client]);
@@ -819,12 +830,19 @@ fn the_window_response_says_what_is_in_effect_after_clamping() {
     // A range within the limit; one beyond it keeps its last three blocks.
     assert_eq!(ask(Some(range(blocks[1], blocks[2])), 40), Ok((range(blocks[1], blocks[2]), 40)));
     assert_eq!(ask(Some(range(blocks[0], blocks[5])), 40), Ok((range(blocks[3], blocks[5]), 40)));
-    // Ranges that select nothing: reversed, with a block the document does not hold, absent.
+    // Ranges that select nothing: reversed, absent.
     let nothing = pb::ViewportWindow::default();
     assert_eq!(ask(Some(range(blocks[4], blocks[1])), 40), Ok((nothing.clone(), 40)));
-    let unknown = console_domain::BlockId::new();
-    assert_eq!(ask(Some(range(blocks[0], unknown)), 40), Ok((nothing.clone(), 40)));
     assert_eq!(ask(None, 40), Ok((nothing, 40)));
+    // An end the document does not hold (it was removed) is resolved, and the response says
+    // to what: the range keeps its other end and reaches three blocks from it; with neither
+    // end it is the newest three blocks.
+    let unknown = console_domain::BlockId::new;
+    assert_eq!(ask(Some(range(blocks[0], unknown())), 40), Ok((range(blocks[0], blocks[2]), 40)));
+    assert_eq!(ask(Some(range(blocks[4], unknown())), 40), Ok((range(blocks[4], blocks[5]), 40)));
+    assert_eq!(ask(Some(range(unknown(), blocks[4])), 40), Ok((range(blocks[2], blocks[4]), 40)));
+    assert_eq!(ask(Some(range(unknown(), blocks[1])), 40), Ok((range(blocks[0], blocks[1]), 40)));
+    assert_eq!(ask(Some(range(unknown(), unknown())), 40), Ok((range(blocks[3], blocks[5]), 40)));
     // The width: above 1,000 it is clamped, and 0 is refused.
     assert_eq!(ask(Some(tail(1)), 5_000), Ok((tail(1), 1_000)));
     assert_eq!(ask(Some(tail(1)), 1), Ok((tail(1), 1)));
@@ -832,4 +850,101 @@ fn the_window_response_says_what_is_in_effect_after_clamping() {
     assert_eq!(refused, Err(super::super::PublishError::InvalidCols));
     let wire = super::super::PublishError::InvalidCols.to_remote();
     assert_eq!(wire.code, pb::ErrorCode::InvalidRequest);
+}
+
+#[test]
+fn the_cursor_is_taken_from_one_block_before_it_is_given_to_another_delta_by_delta() {
+    // One op per delta: the changes of one engine call are split over several sequence
+    // numbers. After each of them at most one block has been told it holds the cursor.
+    let limits = PublisherLimits { max_ops_per_delta: 1, ..PublisherLimits::default() };
+    let mut stage = Stage::new(40, 8, limits);
+    let id = super::SubscriberId(1);
+    let first = stage.source.open(BlockKind::GenericOutput, None);
+    stage.source.print(first, &["one"]);
+    stage.source.cursor_at(first, 0, 3);
+    stage.publish();
+    let request = stage.subscribe_request(0, 40, 8);
+    stage
+        .publisher
+        .subscribe(&mut stage.source, id, 1, &request, stage.now, &mut stage.out)
+        .unwrap();
+    stage.out.clear();
+
+    // In one call: two new blocks get output, the cursor goes to the second of them, and
+    // the block that had it is named last.
+    let second = stage.source.open(BlockKind::GenericOutput, None);
+    let third = stage.source.open(BlockKind::GenericOutput, None);
+    stage.source.print(second, &["two"]);
+    stage.source.print(third, &["three"]);
+    stage.source.print(first, &["one more"]);
+    stage.source.cursor_at(third, 0, 5);
+    stage.publish();
+    let sent = deltas_for(&stage.out, id);
+    assert!(sent.len() >= 3, "{} deltas", sent.len());
+    // What the subscriber has been told so far: the snapshot gave the cursor to the first.
+    let mut holders: Vec<Vec<u8>> = vec![first.to_bytes().to_vec()];
+    for delta in sent {
+        for op in ops(delta) {
+            let (block, holds) = match op {
+                Op::BlockOpened(opened) => {
+                    let info = opened.block.as_ref().expect("the block");
+                    (info.block_id.clone(), info.cursor.is_some())
+                }
+                Op::BlockChanged(info) => (info.block_id.clone(), info.cursor.is_some()),
+                Op::Rows(rows) => (rows.block_id.clone(), rows.cursor.is_some()),
+                _ => continue,
+            };
+            holders.retain(|holder| *holder != block);
+            if holds {
+                holders.push(block);
+            }
+        }
+        assert!(holders.len() <= 1, "two blocks hold the cursor after delta {}", delta.seq);
+        if delta.seq == stage.publisher.seq() {
+            assert_eq!(holders, [third.to_bytes().to_vec()]);
+        }
+    }
+    // The first op of the call is the one that takes the cursor from the first block.
+    let Op::Rows(rows) = ops(deltas_for(&stage.out, id)[0])[0] else { panic!("rows first") };
+    assert_eq!((rows.block_id.as_slice(), rows.cursor.is_some()), (&first.to_bytes()[..], false));
+}
+
+#[test]
+fn a_closed_block_is_never_published_with_the_cursor() {
+    // A synchronized update is open, so the announced cursor stands; the block that holds
+    // it closes. Its own ops say that it lost the cursor, and nothing sent later (the
+    // result of a re-layout that was waiting) claims it again.
+    let limits = PublisherLimits {
+        width_change_debounce: std::time::Duration::ZERO,
+        ..PublisherLimits::default()
+    };
+    let mut stage = Stage::new(40, 8, limits);
+    let mut client = Client::new(1, stage.document(), 20);
+    let block = stage.source.open(BlockKind::GenericOutput, None);
+    stage.source.print(block, &[&"0123456789".repeat(6)]);
+    stage.source.cursor_at(block, 1, 20);
+    stage.run(&mut [&mut client]);
+    assert_eq!(client.view.cursor_block(), Some(block));
+
+    stage.source.sync = true;
+    stage.source.close(block);
+    // The fake drops its cursor when the block closes; the engine's can stay where it was
+    // until the update ends. Either way the publisher does not read it now.
+    stage.source.cursor_at(block, 1, 20);
+    client.set_cols(31);
+    client.frame(&mut stage.publisher, &mut stage.source, stage.now, &mut stage.out);
+    stage.publish();
+    stage.publisher.tick(&mut stage.source, stage.now, &mut stage.out);
+    for delta in deltas_for(&stage.out, client.id) {
+        for op in ops(delta) {
+            if let Op::BlockChanged(info) = op {
+                assert!(info.cursor.is_none(), "a closed block with the cursor: {info:?}");
+            }
+        }
+    }
+    stage.source.sync = false;
+    stage.source.cursor = None;
+    stage.run(&mut [&mut client]);
+    stage.assert_converged(&mut client);
+    assert_eq!(client.view.cursor_block(), None);
 }

@@ -133,6 +133,27 @@ pub fn display_command(text: &str, max_lines: usize, max_cols: usize) -> Display
     display_counted(text, max_lines, max_cols).0
 }
 
+/// [`display_command`] for the body of a box that has its own title and frame, such as the
+/// fallback text of an error block (spec §8.2): the same bounds and marks, except that a
+/// zero-width joiner or non-joiner (U+200D, U+200C) **inside** a grapheme cluster is shown
+/// as itself, so that `👩‍💻` is one emoji and joined scripts are written as they are. There
+/// it cannot make text pass for what Console asserts (a trust label, a header field). A
+/// joiner that stands alone, and every other hidden character, is still marked. Command
+/// text in a header keeps [`display_command`].
+#[must_use]
+pub fn display_body(text: &str, max_lines: usize, max_cols: usize) -> DisplayCommand {
+    display_with(text, max_lines, max_cols, Joiners::Keep).0
+}
+
+/// What a joiner inside a grapheme cluster becomes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Joiners {
+    /// A visible mark, like any other hidden character.
+    Mark,
+    /// Itself: the cluster is drawn as the joiner makes it.
+    Keep,
+}
+
 /// How much of its input a call looked at. Read by the tests, which pin the bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(not(test), allow(dead_code))]
@@ -145,6 +166,16 @@ struct Work {
 
 /// [`display_command`], and how much of the text it read.
 fn display_counted(text: &str, max_lines: usize, max_cols: usize) -> (DisplayCommand, Work) {
+    display_with(text, max_lines, max_cols, Joiners::Mark)
+}
+
+/// [`display_command`] or [`display_body`], as `joiners` says, and how much it read.
+fn display_with(
+    text: &str,
+    max_lines: usize,
+    max_cols: usize,
+    joiners: Joiners,
+) -> (DisplayCommand, Work) {
     let window = prefix(text, MAX_TEXT_SCAN_BYTES);
     let unread_rest = window.len() < text.len();
     // Line feeds at the end of the text are not lines of their own. With unread text behind
@@ -165,7 +196,7 @@ fn display_counted(text: &str, max_lines: usize, max_cols: usize) -> (DisplayCom
         }
         // The last line of a window that is not the whole text goes on behind the window.
         let goes_on = unread_rest && lines.peek().is_none();
-        let fitted = fit_start(line, max_cols, Tabs::Expand, goes_on);
+        let fitted = fit_start(line, max_cols, Tabs::Expand, joiners, goes_on);
         work.clusters += fitted.clusters;
         shown.clipped |= fitted.cut;
         shown.lines.push(fitted.text);
@@ -205,7 +236,7 @@ pub fn display_cwd(path: &EnvPath, max_cols: usize) -> String {
 /// characters, line feeds and tabs become visible marks, and a line that is too long keeps
 /// its start and ends with [`TRUNCATION_MARK`].
 pub(crate) fn single_line(text: &str, max_cols: usize) -> String {
-    fit_start(text, max_cols, Tabs::Mark, false).text
+    fit_start(text, max_cols, Tabs::Mark, Joiners::Mark, false).text
 }
 
 /// `text`, or its start with [`TRUNCATION_MARK`] when it is larger than `max_bytes`. For
@@ -337,14 +368,14 @@ impl Pieces for Vec<(String, usize)> {
 ///
 /// Segmentation stops at the first piece that does not fit, and at most
 /// [`MAX_LINE_SCAN_BYTES`] of the line are read.
-fn fit_start(line: &str, max_cols: usize, tabs: Tabs, goes_on: bool) -> Fitted {
+fn fit_start(line: &str, max_cols: usize, tabs: Tabs, joiners: Joiners, goes_on: bool) -> Fitted {
     let window = prefix(line, MAX_LINE_SCAN_BYTES);
     let unread = window.len() < line.len();
     let mut builder = LineBuilder::new(max_cols);
     let mut clusters = 0;
     for cluster in window.graphemes(true) {
         clusters += 1;
-        if !push_cluster(&mut builder, cluster, tabs) {
+        if !push_cluster(&mut builder, cluster, tabs, joiners) {
             break;
         }
     }
@@ -369,7 +400,7 @@ fn fit_end(line: &str, max_cols: usize, starts_before: bool) -> Fitted {
     let mut pieces: Vec<(String, usize)> = Vec::new();
     'line: for cluster in window.graphemes(true).rev() {
         clusters += 1;
-        push_cluster(&mut pieces, cluster, Tabs::Mark);
+        push_cluster(&mut pieces, cluster, Tabs::Mark, Joiners::Mark);
         for (text, piece_cols) in pieces.drain(..).rev() {
             let (next_cols, next_bytes) = (cols.saturating_add(piece_cols), bytes + text.len());
             if next_cols > max_cols || next_bytes > MAX_LINE_BYTES {
@@ -404,7 +435,7 @@ fn fit_end(line: &str, max_cols: usize, starts_before: bool) -> Fitted {
 ///   one character without width is such a character, whatever it is.
 /// * The other code points stay together, up to [`MAX_CLUSTER_CODE_POINTS`] of them; if more
 ///   were dropped, [`CLUSTER_CUT_MARK`] follows.
-fn push_cluster(out: &mut impl Pieces, cluster: &str, tabs: Tabs) -> bool {
+fn push_cluster(out: &mut impl Pieces, cluster: &str, tabs: Tabs, joiners: Joiners) -> bool {
     let mut chars = cluster.chars();
     let Some(first) = chars.next() else { return true };
     if chars.as_str().is_empty() {
@@ -428,7 +459,8 @@ fn push_cluster(out: &mut impl Pieces, cluster: &str, tabs: Tabs) -> bool {
     let mut previous = None;
     for c in cluster.chars() {
         let kept_selector = is_emoji_selector(c) && previous.is_some_and(is_emoji_base);
-        if is_hidden(c) || (is_variation_selector(c) && !kept_selector) {
+        let kept_joiner = joiners == Joiners::Keep && matches!(c, '\u{200C}' | '\u{200D}');
+        if (is_hidden(c) && !kept_joiner) || (is_variation_selector(c) && !kept_selector) {
             if !(push_plain(out, &mut plain) && push_mark(out, c)) {
                 return false;
             }
@@ -691,6 +723,22 @@ mod tests {
             let shown = lines(&format!("a{control}b"), 1, 80);
             assert_eq!(shown, [format!("a⟨U+{:04X}⟩b", u32::from(control))]);
             assert!(!shown[0].contains(control), "U+{:04X} is still there", u32::from(control));
+        }
+    }
+
+    /// A box's body draws a joiner inside a character as itself; everything else hidden is
+    /// marked as in command text, and command text keeps marking joiners.
+    #[test]
+    fn a_body_keeps_joiners_inside_a_character() {
+        let body = |text: &str| display_body(text, 3, 80).lines;
+        assert_eq!(body("👩\u{200D}💻 at work"), ["👩\u{200D}💻 at work"]);
+        assert_eq!(body("a\u{200C}b"), ["a\u{200C}b"]);
+        assert_eq!(lines("👩\u{200D}💻", 1, 80), ["👩⟨U+200D⟩💻"], "command text marks it");
+        // A joiner that stands alone has nothing to join: marked.
+        assert_eq!(body("\u{200D}x"), ["⟨U+200D⟩x"]);
+        // Every other hidden character is marked in a body too.
+        for c in ['\u{200B}', '\u{200E}', '\u{200F}', '\u{202E}', '\u{2066}', '\u{FEFF}'] {
+            assert_eq!(body(&format!("a{c}b")), [format!("a⟨U+{:04X}⟩b", u32::from(c))]);
         }
     }
 

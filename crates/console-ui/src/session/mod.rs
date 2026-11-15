@@ -28,15 +28,15 @@
 //!    The answer to a window request (`Request::SetWindow`, contract C-1.4) goes, with its
 //!    request and in the same place in that order, to [`SessionView::receive_window`]. The
 //!    transport owns every timeout (see `console_render::document`).
-//! 7. Subscribe to [`SessionViewEvent`]: on [`SessionViewEvent::ResetConnection`] the
-//!    document model has given up; reset the connection after a back-off and hand the view
-//!    [`SessionMessage::ConnectionReset`] (spec §6.5 "Reliability").
 //! 4. Install [`default_key_bindings`], or bind the actions of this module to other keys;
 //!    turn passthrough on and off with [`SessionView::set_passthrough`].
 //! 5. Show the question for [`SessionView::pending_paste`] and answer it with
 //!    [`SessionView::confirm_paste`].
 //! 6. Perform the [`BlockAction`](crate::blocks::BlockAction)s that arrive as
 //!    [`SessionRequest::Action`]. The view applies only `ToggleCollapse`, on its model.
+//! 7. Subscribe to [`SessionViewEvent`]: on [`SessionViewEvent::ResetConnection`] the
+//!    document model has given up; reset the connection after a back-off and hand the view
+//!    [`SessionMessage::ConnectionReset`] (spec §6.5 "Reliability").
 //!
 //! # What a frame costs
 //!
