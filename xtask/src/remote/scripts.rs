@@ -28,14 +28,20 @@
 //! - **Linux:** the image has a user `runner` without sudo rights; the job runs
 //!   `sudo -u runner -H env … cargo …`.
 //! - **Windows:** the image has a standard local user `console-runner` (member of `Users` only,
-//!   created with a random password that is never stored or shown). The job registers a
-//!   scheduled task for that user with logon type S4U (no password) and run level `Limited`,
-//!   which gives an ordinary Medium-integrity token with the user's own profile, and starts it.
-//!   The SYSTEM part of the job writes the task's script, follows its log file, and uploads the
-//!   results afterwards. With `--as-system` the same script runs as a child process instead.
-//!   No WMI, no token manipulation: Task Scheduler is the standard way for a service to start a
-//!   program as another user. A later work package can give the same user an auto-logon
-//!   desktop session for GUI tests.
+//!   granted "Log on as a batch job"). For each run the SYSTEM part of the job generates a
+//!   random password on the instance, sets it on the account, registers the slot's scheduled
+//!   task for that user with that password and run level `Limited` ("run whether the user is
+//!   logged on or not"), and starts it: an ordinary Medium-integrity batch logon with the
+//!   user's own profile. The password exists only in that process's memory and in Task
+//!   Scheduler's credential store; it is never printed, logged, or sent anywhere. A
+//!   machine-wide mutex keeps a concurrent run from changing it between another run's
+//!   registration and its logon. (S4U tasks, which need no password, are refused with "Access
+//!   is denied" when SYSTEM registers them for another user, with or without the batch right.)
+//!   The SYSTEM part then follows the task's log file and uploads the results. With
+//!   `--as-system` the same script runs as a child process instead. No WMI, no token
+//!   manipulation: Task Scheduler is the standard way for a service to start a program as
+//!   another user. A later work package can give the same user an auto-logon desktop session
+//!   for GUI tests (it then sets a password of its own).
 //!
 //! Every job log starts with the identity it runs under (`id`, `whoami /user /groups`).
 //! Compilations go through `sccache`, whose server runs the compiler: the user's runs and
@@ -528,13 +534,29 @@ try {
     $null = $process.Handle
     $running = { -not $process.HasExited }
   } else {
-    Write-Output '== running as console-runner (standard user, scheduled task, S4U logon)'
+    Write-Output '== running as console-runner (standard user, scheduled task, run level Limited)'
     $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NonInteractive -File $taskScript"
-    $principal = New-ScheduledTaskPrincipal -UserId 'console-runner' -LogonType S4U -RunLevel Limited
     $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes $timeoutMinutes) -MultipleInstances IgnoreNew
-    Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Settings $settings -Force | Out-Null
-    Start-ScheduledTask -TaskName $taskName
     $running = { (Get-ScheduledTask -TaskName $taskName).State -eq 'Running' }
+    # One run at a time from a new password to its task's logon (see the module documentation).
+    $mutex = New-Object System.Threading.Mutex($false, 'Global\console-runner-logon')
+    try { $null = $mutex.WaitOne() } catch [System.Threading.AbandonedMutexException] { }
+    try {
+      $bytes = New-Object byte[] 24
+      $rng = New-Object System.Security.Cryptography.RNGCryptoServiceProvider
+      $rng.GetBytes($bytes)
+      $rng.Dispose()
+      $password = [Convert]::ToBase64String($bytes) + 'aA1!'
+      Set-LocalUser -Name 'console-runner' -Password (ConvertTo-SecureString -String $password -AsPlainText -Force)
+      Register-ScheduledTask -TaskName $taskName -Action $action -Settings $settings -User 'console-runner' -Password $password -RunLevel Limited -Force | Out-Null
+      Remove-Variable -Name password, bytes
+      Start-ScheduledTask -TaskName $taskName
+      $deadline = (Get-Date).AddSeconds(60)
+      while (-not (& $running) -and -not (Test-Path "$out\exit-code") -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+    } finally {
+      $mutex.ReleaseMutex()
+      $mutex.Dispose()
+    }
   }
   $started = Get-Date
   while ($true) {
@@ -782,7 +804,7 @@ Invoke-Native "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswher
 Invoke-Native 'rustup' @('target', 'list', '--installed')
 Write-Output '== standard user console-runner (no administrator rights)'
 if (-not (Get-LocalUser -Name 'console-runner' -ErrorAction SilentlyContinue)) {
-  # A random password that is never stored or shown: runs use S4U tasks, which need none.
+  # A random password that is never stored or shown; every run sets a new one (see the job).
   $bytes = New-Object byte[] 24
   $rng = New-Object System.Security.Cryptography.RNGCryptoServiceProvider
   $rng.GetBytes($bytes)
@@ -798,11 +820,35 @@ if ($admins -contains "$env:COMPUTERNAME\console-runner") { throw 'console-runne
 New-Item -ItemType Directory -Force -Path 'C:\r' | Out-Null
 Invoke-Native 'icacls.exe' @('C:\r', '/grant', 'console-runner:(OI)(CI)M')
 Invoke-Native 'icacls.exe' @('C:\rust', '/grant', 'console-runner:(OI)(CI)M')
-Write-Output '== console-runner check (scheduled task, S4U logon, run level Limited)'
+Write-Output '== console-runner: Log on as a batch job (needed by tasks that run whether or not the user is logged on)'
+$sid = (Get-LocalUser -Name 'console-runner').SID.Value
+Invoke-Native 'secedit.exe' @('/export', '/cfg', 'C:\console\rights.inf', '/areas', 'USER_RIGHTS')
+$rights = @(Get-Content -Path 'C:\console\rights.inf')
+if (-not ($rights -match "^SeBatchLogonRight .*\*$sid")) {
+  if ($rights -match '^SeBatchLogonRight ') {
+    $rights = $rights -replace '^(SeBatchLogonRight .*)$', "`$1,*$sid"
+  } else {
+    $rights = $rights -replace '^\[Privilege Rights\]$', "[Privilege Rights]`r`nSeBatchLogonRight = *$sid"
+  }
+  Set-Content -Path 'C:\console\rights.inf' -Value $rights -Encoding Unicode
+  Invoke-Native 'secedit.exe' @('/configure', '/db', 'C:\console\rights.sdb', '/cfg', 'C:\console\rights.inf', '/areas', 'USER_RIGHTS')
+  Invoke-Native 'secedit.exe' @('/export', '/cfg', 'C:\console\rights.inf', '/areas', 'USER_RIGHTS')
+}
+$line = "$(@(Get-Content -Path 'C:\console\rights.inf') -match '^SeBatchLogonRight ')"
+Write-Output $line
+if (-not $line.Contains("*$sid")) { throw 'console-runner did not get the batch logon right' }
+Remove-Item -Force -Path 'C:\console\rights.inf', 'C:\console\rights.sdb' -ErrorAction SilentlyContinue
+Write-Output '== console-runner check (password task, run level Limited: what every run does)'
 Set-Content -Path 'C:\r\check.ps1' -Encoding ASCII -Value 'whoami.exe /user /groups | Out-File -FilePath C:\r\check.txt -Encoding ascii; "profile: $env:USERPROFILE" | Out-File -FilePath C:\r\check.txt -Append -Encoding ascii'
 $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-NonInteractive -File C:\r\check.ps1'
-$principal = New-ScheduledTaskPrincipal -UserId 'console-runner' -LogonType S4U -RunLevel Limited
-Register-ScheduledTask -TaskName 'console-run-check' -Action $action -Principal $principal -Force | Out-Null
+$bytes = New-Object byte[] 24
+$rng = New-Object System.Security.Cryptography.RNGCryptoServiceProvider
+$rng.GetBytes($bytes)
+$rng.Dispose()
+$password = [Convert]::ToBase64String($bytes) + 'aA1!'
+Set-LocalUser -Name 'console-runner' -Password (ConvertTo-SecureString -String $password -AsPlainText -Force)
+Register-ScheduledTask -TaskName 'console-run-check' -Action $action -User 'console-runner' -Password $password -RunLevel Limited -Force | Out-Null
+Remove-Variable -Name password, bytes
 Start-ScheduledTask -TaskName 'console-run-check'
 $deadline = (Get-Date).AddMinutes(5)
 while (-not (Test-Path 'C:\r\check.txt') -or (Get-ScheduledTask -TaskName 'console-run-check').State -eq 'Running') {
@@ -990,7 +1036,17 @@ mod tests {
         assert!(script.contains("$work = 'C:\\r\\s1'"));
         assert!(script.contains("$out = 'C:\\r\\out-r1'"));
         assert!(script.contains("$asSystem = $false\n"));
-        assert!(script.contains("-UserId 'console-runner' -LogonType S4U -RunLevel Limited"));
+        assert!(
+            script.contains("-User 'console-runner' -Password $password -RunLevel Limited -Force")
+        );
+        assert!(script.contains("Remove-Variable -Name password, bytes"));
+        assert!(
+            script.contains(
+                "New-Object System.Threading.Mutex($false, 'Global\\console-runner-logon')"
+            )
+        );
+        // The password is made on the instance: no value travels in the script.
+        assert!(script.contains("$password = [Convert]::ToBase64String($bytes) + 'aA1!'"));
         assert!(script.contains("New-TimeSpan -Minutes $timeoutMinutes"));
         assert!(script.contains("$timeoutMinutes = 45\n"));
         assert!(script.contains("$cargoArgs = @('nextest', 'run', '-p', 'console-domain')"));
@@ -1041,6 +1097,8 @@ mod tests {
         assert!(windows.contains("EC2Launch.exe\" @('reset', '-c')"));
         assert!(windows.contains("New-LocalUser -Name 'console-runner'"));
         assert!(windows.contains("throw 'console-runner must not be an administrator'"));
+        assert!(windows.contains("SeBatchLogonRight = *$sid"));
+        assert!(windows.contains("throw 'console-runner does not run at Medium integrity'"));
         let linux = bake(Os::LinuxArm64, &toolchain());
         assert!(linux.contains("gcc-x86-64-linux-gnu"));
         assert!(

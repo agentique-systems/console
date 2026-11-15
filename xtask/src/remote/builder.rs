@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, bail};
 use serde_json::{Value, json};
 
-use super::aws::{ArgFile, ErrorKind, array_at, str_at, tag};
+use super::aws::{ArgFile, AwsError, ErrorKind, array_at, str_at, tag};
 use super::prices::{self, Offer};
 use super::setup::Infra;
 use super::tags::{self, Tags};
@@ -368,7 +368,7 @@ pub fn follow(
     let mut streams = LogStreams::new(command_id, &builder.id);
     let mut last_state_check = Instant::now();
     loop {
-        streams.poll(ctx, log)?;
+        streams.poll_tolerant(ctx, log)?;
         let invocation = match ctx.aws.json([
             "ssm",
             "get-command-invocation",
@@ -481,13 +481,33 @@ impl LogStreams {
         Ok(printed)
     }
 
+    /// [`LogStreams::poll`], but a failed poll only warns: the output is fetched again from the
+    /// same position next time, and the command's status decides the outcome. An expired SSO
+    /// session still stops everything.
+    fn poll_tolerant(&mut self, ctx: &Ctx, log: &mut dyn std::io::Write) -> anyhow::Result<usize> {
+        match self.poll(ctx, log) {
+            Ok(printed) => Ok(printed),
+            Err(error)
+                if error
+                    .downcast_ref::<AwsError>()
+                    .is_some_and(|e| e.kind == ErrorKind::ExpiredToken) =>
+            {
+                Err(error)
+            }
+            Err(error) => {
+                eprintln!("warning: fetching the command output failed (will retry): {error:#}");
+                Ok(0)
+            }
+        }
+    }
+
     /// Polls until the output has stopped arriving (CloudWatch lags the command's end).
     fn drain(&mut self, ctx: &Ctx, log: &mut dyn std::io::Write) -> anyhow::Result<()> {
         let started = Instant::now();
         let mut quiet = 0;
         while quiet < 2 && started.elapsed() < Duration::from_secs(60) {
             std::thread::sleep(Duration::from_secs(4));
-            if self.poll(ctx, log)? == 0 && !self.streams.is_empty() {
+            if self.poll_tolerant(ctx, log)? == 0 && !self.streams.is_empty() {
                 quiet += 1;
             } else {
                 quiet = 0;

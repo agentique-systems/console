@@ -68,11 +68,15 @@ cargo xtask remote run --os windows --gpui -- build -p console
   interruption) is retried once on a new instance.
 - **Standard user.** SSM runs scripts as root or SYSTEM; the cargo command does not. Linux runs it
   as `runner` (no sudo rights) through `sudo -u runner -H`; Windows runs it as the local standard
-  user `console-runner` (member of `Users` only) through a scheduled task with S4U logon and run
-  level `Limited`: an ordinary Medium-integrity token and its own profile. The account's
-  password is random, set once in the image, and never stored or shown. Every run log starts
-  with the identity (`id`, `whoami /user /groups`). `--as-system` runs as root/SYSTEM and is for
-  image or setup steps only.
+  user `console-runner` (member of `Users` only, granted "Log on as a batch job") through a
+  scheduled task with run level `Limited`: an ordinary Medium-integrity batch logon with its own
+  profile (`C:\Users\console-runner`). For each run the job generates a random password on the
+  builder, sets it, registers the task with it, and starts it; the password exists only in that
+  process and in Task Scheduler's credential store, and a machine-wide mutex serialises this
+  between concurrent runs. (Password-less S4U tasks are refused with "Access is denied" when
+  SYSTEM registers them for another user.) Every run log starts with the identity (`id`,
+  `whoami /user /groups`). `--as-system` runs as root/SYSTEM and is for image or setup steps
+  only.
 - **Caching.** `sccache` with the bucket's `cache/<os>/` prefix. A slot's working directory has
   the same path in every run, so cache keys that contain paths still hit.
 - **JUnit.** If the checkout's `.config/nextest.toml` has no `junit` setting, the job adds

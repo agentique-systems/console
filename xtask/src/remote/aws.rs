@@ -80,6 +80,9 @@ impl Aws {
             .args(&args)
             .env("AWS_PAGER", "")
             .env("AWS_CLI_AUTO_PROMPT", "off")
+            // The CLI is a Python program: without UTF-8 mode it encodes its output in the
+            // console code page on Windows and fails on any other character (log events).
+            .env("PYTHONUTF8", "1")
             .stdin(Stdio::null())
             .output()
             .map_err(|error| AwsError {
