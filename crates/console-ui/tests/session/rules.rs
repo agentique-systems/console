@@ -334,9 +334,10 @@ fn collapsing_is_offered_only_where_the_model_collapses(cx: &mut TestAppContext)
 
 // --- the mouse (spec §5.7) -------------------------------------------------------------------------
 
-/// The mouse reaches the program on the alt screen, and nowhere else today: in the block list
-/// the screen's first row is not known (STATUS F-63), so not even the rows of the block that
-/// holds the cursor are reported into.
+/// The mouse reaches the program on the alt screen, and in the block list only where the
+/// daemon says the program's screen begins (contract C-1.6). A daemon that does not say (an
+/// older one: no `Cursor.screen_first_row`) leaves the block list without a screen, so not
+/// even the rows of the block that holds the cursor are reported into.
 #[gpui::test]
 fn mouse_modes_report_on_the_alt_screen_and_not_in_the_block_list(cx: &mut TestAppContext) {
     let mut daemon = history(40);
@@ -437,6 +438,139 @@ type Point = gpui::Point<gpui::Pixels>;
 
 fn any_event() -> TerminalModes {
     TerminalModes { mouse: MouseMode::AnyEvent, mouse_sgr: true, ..TerminalModes::default() }
+}
+
+/// A cursor at `(col, row)` of a block whose live screen begins at block row `first`.
+fn on_screen(col: u32, row: u64, first: u64) -> pb::Cursor {
+    pb::Cursor { screen_first_row: Some(first), ..cursor(col, row) }
+}
+
+/// A left click at `at`; returns what it sent the program.
+fn click(t: &mut Fixture, at: Point) -> Vec<u8> {
+    let sent = t.sent().len();
+    t.cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+    t.cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+    t.settle();
+    t.input_since(sent)
+}
+
+/// A left click on cell `col` of block row `row`; returns what it sent the program.
+fn click_row(t: &mut Fixture, block: console_domain::BlockId, row: u64, col: f32) -> Vec<u8> {
+    let at = block_cell(t, block, row, col);
+    click(t, at)
+}
+
+/// The SGR report of a left press and release at the screen's 1-based cell `(col, row)`.
+fn sgr_click(col: u16, row: u16) -> Vec<u8> {
+    format!("\x1b[<0;{col};{row}M\x1b[<0;{col};{row}m").into_bytes()
+}
+
+/// Contract C-1.6, with a block shorter than the screen that has history: three rows of
+/// history, then the program's screen, whose blank rows at the bottom the daemon does not
+/// send. The screen's rows report in the program's cells; the history above it, the gap below
+/// it, and the closed blocks are the view's. A cursor without the first row (an older
+/// daemon's) takes the screen away again.
+#[gpui::test]
+fn mouse_modes_report_into_the_running_blocks_screen_where_the_daemon_says(
+    cx: &mut TestAppContext,
+) {
+    let mut daemon = history(40);
+    let rows = ["h0", "h1", "h2", "fzf> ab", "  one", "> two"];
+    daemon.blocks.push(Block::new(41, BlockKind::TerminalOutput, &rows).with(|info| {
+        info.lifecycle = pb::BlockLifecycle::Active as i32;
+        info.cursor = Some(on_screen(7, 3, 3));
+    }));
+    let mut t = Fixture::open(cx, daemon);
+    t.deliver(SessionMessage::Modes(any_event()));
+    let (running, closed) = (bid(41), bid(40));
+
+    assert_eq!(click_row(&mut t, running, 3, 2.), sgr_click(3, 1), "the screen's top row");
+    assert_eq!(click_row(&mut t, running, 5, 0.), sgr_click(1, 3));
+    assert_eq!(click_row(&mut t, running, 2, 2.), b"", "history above the screen");
+    assert_eq!(click_row(&mut t, running, 6, 2.), b"", "below the block's last row");
+    assert_eq!(click_row(&mut t, closed, 4, 2.), b"", "a closed block");
+
+    // The program writes on; a daemon that does not say where the screen begins (an older
+    // one) leaves no screen in the block list.
+    let message = t.daemon.append(running, &["  three"], Some(cursor(0, 6)));
+    t.deliver(message);
+    assert_eq!(click_row(&mut t, running, 3, 2.), b"", "no first row, no screen");
+    assert_eq!(click_row(&mut t, running, 6, 0.), b"");
+    // It says again: the screen scrolled by one row.
+    let message = t.daemon.append(running, &["  four"], Some(on_screen(0, 7, 4)));
+    t.deliver(message);
+    assert_eq!(click_row(&mut t, running, 4, 1.), sgr_click(2, 1));
+    assert_eq!(click_row(&mut t, running, 3, 1.), b"", "now history");
+}
+
+/// Contract C-1.6 after `clear`: the daemon keeps the block's history and the screen begins
+/// below it with the prompt, on the block's last row. Counting the screen back from the
+/// block's end (an estimate) would name rows of the history; the daemon's first row does not.
+#[gpui::test]
+fn after_a_clear_the_screen_begins_where_the_daemon_says(cx: &mut TestAppContext) {
+    let mut t = Fixture::open(cx, history(3));
+    let metrics = t.metrics();
+    let screen_rows = u64::from(grid_size_for(PANE, &metrics).1);
+    // A running program that filled the screen: 100 rows, the screen the last of them.
+    let full = 100;
+    let message = t.daemon.open(Block::generated(41, full).with(|info| {
+        info.lifecycle = pb::BlockLifecycle::Active as i32;
+        info.cursor = Some(on_screen(0, full - 1, full - screen_rows));
+    }));
+    t.deliver(message);
+    t.deliver(SessionMessage::Modes(any_event()));
+    let running = bid(41);
+    assert_eq!(click_row(&mut t, running, full - screen_rows, 0.), sgr_click(1, 1));
+    let bottom = u16::try_from(screen_rows).expect("a pane's rows fit u16");
+    assert_eq!(click_row(&mut t, running, full - 1, 3.), sgr_click(4, bottom));
+
+    // `clear`: the history stays, the screen's rows are dropped, the prompt is on the first
+    // row of a new screen.
+    let history_rows = full - screen_rows;
+    let message = t.daemon.change(running, |info| {
+        info.row_count = history_rows + 1;
+        info.line_count = history_rows + 1;
+        info.cursor = Some(on_screen(2, history_rows, history_rows));
+    });
+    t.deliver(message);
+    t.view(|view, _, cx| view.scroll_to_bottom(cx));
+    assert_eq!(click_row(&mut t, running, history_rows, 1.), sgr_click(2, 1));
+    assert_eq!(click_row(&mut t, running, history_rows - 1, 1.), b"", "the history");
+}
+
+/// Contract C-1.6 during a resize: the pane gets shorter before the daemon has resized its
+/// screen. While the cursor is not within the pane's rows of the first row the facts
+/// disagree and nothing is reported; once the daemon says where the smaller screen begins,
+/// reports resume in its cells.
+#[gpui::test]
+fn during_a_resize_the_mouse_waits_for_the_daemons_first_row(cx: &mut TestAppContext) {
+    let mut daemon = history(5);
+    let rows: Vec<String> = (0..20).map(|n| format!("row {n}")).collect();
+    let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
+    daemon.blocks.push(Block::new(41, BlockKind::TerminalOutput, &rows).with(|info| {
+        info.lifecycle = pb::BlockLifecycle::Active as i32;
+        info.cursor = Some(on_screen(0, 19, 10));
+    }));
+    let mut t = Fixture::open(cx, daemon);
+    t.deliver(SessionMessage::Modes(any_event()));
+    let running = bid(41);
+    assert_eq!(click_row(&mut t, running, 10, 0.), sgr_click(1, 1));
+    assert_eq!(click_row(&mut t, running, 19, 0.), sgr_click(1, 10));
+
+    // The pane shrinks to five rows; the daemon has not caught up.
+    let metrics = t.metrics();
+    let small = size(PANE.width, metrics.line_height * 5.5);
+    assert_eq!(grid_size_for(small, &metrics).1, 5);
+    t.resize(small);
+    assert_eq!(t.resizes().last().map(|size| size.1), Some(5));
+    assert_eq!(click_row(&mut t, running, 19, 0.), b"", "the cursor is off the pane's screen");
+    assert_eq!(click_row(&mut t, running, 16, 0.), b"");
+
+    // The daemon resized its screen: five rows left its top for the history.
+    let message = t.daemon.change(running, |info| info.cursor = Some(on_screen(0, 19, 15)));
+    t.deliver(message);
+    assert_eq!(click_row(&mut t, running, 15, 2.), sgr_click(3, 1));
+    assert_eq!(click_row(&mut t, running, 19, 2.), sgr_click(3, 5));
 }
 
 // --- focus order (spec §7.5) ------------------------------------------------------------------------
