@@ -31,8 +31,8 @@
 
 use std::future::{Future, poll_fn};
 use std::pin::pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Poll;
 use std::time::Instant;
 
@@ -44,7 +44,7 @@ use super::link::{
     ConnectError, Connected, Connector, Link, LinkError, LinkEvent, LinkEvents, LinkFuture,
 };
 use super::status::{DaemonStatus, INSIDE_JOB_WARNING};
-use super::terminal::{Command, Terminal, TerminalShown, ToView};
+use super::terminal::{Command, Control, Terminal, TerminalShown, ToView};
 use super::toy::{Applied, ToyEvent, ToyState, apply_toy_event};
 use super::watch;
 use crate::session::SessionRequest;
@@ -94,6 +94,15 @@ pub(crate) struct Channels {
     pub to_view: async_channel::Sender<ToView>,
     /// Bytes of input in the command queue; the worker takes off what it takes out.
     pub queued_input: Arc<AtomicUsize>,
+    /// The window's control requests, taken on every turn of the loop.
+    pub control: Arc<Mutex<Control>>,
+}
+
+impl Channels {
+    /// The control requests the window made since the last look.
+    fn take_control(&self) -> Vec<Command> {
+        self.control.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
 }
 
 /// How one connection ended.
@@ -229,6 +238,11 @@ impl Connection<'_> {
         let mut resize: Option<LinkFuture<'static, Result<(), LinkError>>> = None;
         let mut commands_first = false;
         loop {
+            if let Some(terminal) = self.terminal.as_deref_mut() {
+                for command in self.channels.take_control() {
+                    terminal.on_command(command, link.as_ref());
+                }
+            }
             if let Some(end) = self.carry_out(link.as_ref(), &mut create, &mut resize).await {
                 return match end {
                     // A reset the view asked for counts as a connection that did not last:

@@ -51,6 +51,7 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use console_domain::LaunchSpec;
 use console_protocol::Channel;
 use gpui::{
     App, AppContext as _, Bounds, DisplayId, TitlebarOptions, WindowBounds, WindowHandle,
@@ -115,6 +116,10 @@ pub struct AppOptions {
     /// stores goes under this directory. `None`: the per-user locations of the channel
     /// (spec §10.1). Tests always set it.
     pub data_dir: Option<PathBuf>,
+    /// The program of the window's terminal session: the user's default profile's shell, with
+    /// an absolute path (spec §4.1, §10.5). `None`: the window starts no session. Only [`run`]
+    /// acts on it. `apps/console` sets it from the profile detection of `console-platform`.
+    pub shell: Option<LaunchSpec>,
 }
 
 impl Default for AppOptions {
@@ -127,6 +132,7 @@ impl Default for AppOptions {
             placement: WindowPlacement::Default,
             daemon: DaemonLaunch::Offline,
             data_dir: None,
+            shell: None,
         }
     }
 }
@@ -194,7 +200,8 @@ fn client_connector(options: &AppOptions) -> Option<ClientConnector> {
         DaemonLaunch::ConnectOnly => DaemonStart::Never,
         DaemonLaunch::Offline => return None,
     };
-    Some(ClientConnector::new(options.channel.clone(), start))
+    let connector = ClientConnector::new(options.channel.clone(), start);
+    Some(connector.with_shell(options.shell.clone()))
 }
 
 /// The first display that is not the primary one, if there is one.

@@ -74,6 +74,42 @@ pub(crate) enum Command {
     NewSession,
     /// The view of `epoch` gave up (its document model refused twice): connect again.
     Resync { epoch: u64 },
+    /// Look at the [`Control`] requests. Carries nothing: a full queue may drop it, and the
+    /// worker looks at them on every turn of its loop anyway.
+    Wake,
+}
+
+/// The window's rare control requests, which must not be lost to a full command queue: they
+/// are kept here, one of each kind, and the worker takes them on every turn of its loop
+/// ([`Command::Wake`] only makes that turn come sooner).
+#[derive(Debug, Default)]
+pub(crate) struct Control {
+    new_session: bool,
+    resync: Option<u64>,
+}
+
+impl Control {
+    /// Asks for a new session.
+    pub(crate) fn new_session(&mut self) {
+        self.new_session = true;
+    }
+
+    /// Asks for a new connection for the view of `epoch`.
+    pub(crate) fn resync(&mut self, epoch: u64) {
+        self.resync = Some(epoch);
+    }
+
+    /// The requests, as commands, in a fixed order; none are left.
+    pub(crate) fn take(&mut self) -> Vec<Command> {
+        let mut commands = Vec::new();
+        if std::mem::take(&mut self.new_session) {
+            commands.push(Command::NewSession);
+        }
+        if let Some(epoch) = self.resync.take() {
+            commands.push(Command::Resync { epoch });
+        }
+        commands
+    }
 }
 
 /// What the worker hands the window for its session view, in order.
@@ -201,8 +237,10 @@ pub(crate) struct Terminal {
     /// The size of the resize under way.
     resizing: Option<(u16, u16)>,
     refused: u64,
-    /// Counts the resets of the view.
+    /// Counts the attachments of the session; the view's requests carry it.
     epoch: u64,
+    /// The epoch at which the current session was attached for the first time.
+    first_epoch: u64,
     connected: bool,
     /// The session list arrived on the current connection.
     listed: bool,
@@ -229,6 +267,7 @@ impl Terminal {
             resizing: None,
             refused: 0,
             epoch: 0,
+            first_epoch: 0,
             connected: false,
             listed: false,
             attached: false,
@@ -326,6 +365,9 @@ impl Terminal {
         self.attached = true;
         self.phase = SessionPhase::Attached;
         self.epoch += 1;
+        if !reset {
+            self.first_epoch = self.epoch;
+        }
         self.step.to_view.push(ToView::Reset { epoch: self.epoch, reset });
         self.send_inputs(link);
         self.resize_if_needed();
@@ -491,13 +533,26 @@ impl Terminal {
                 }
             }
             Command::NewSession => self.new_session(),
+            Command::Wake => {}
             Command::Resync { epoch } => {
-                if epoch == self.epoch && self.attached {
+                if self.current_epoch(epoch) && self.attached {
                     self.end("the session view could not follow the daemon".to_owned());
                     self.step.back_off = true;
                 }
             }
         }
+    }
+
+    /// Whether a request of the view stamped with `epoch` belongs to the current connection.
+    ///
+    /// It does when it carries the current epoch. It does too while the session is still on
+    /// its first attachment and the stamp is older than that: the view of a new session may
+    /// be made before the window has learnt the new epoch (the projection that names the
+    /// session and the reset that carries the epoch travel on two queues, in either order).
+    /// Its document did not exist before, so no request for it can be of a connection that
+    /// is gone. After a reconnect only the current epoch counts.
+    fn current_epoch(&self, epoch: u64) -> bool {
+        epoch == self.epoch || (self.epoch == self.first_epoch && epoch < self.first_epoch)
     }
 
     fn document_request(
@@ -507,7 +562,7 @@ impl Terminal {
         request: &Request,
         link: &dyn Link,
     ) {
-        if !(self.connected && self.attached && epoch == self.epoch)
+        if !(self.connected && self.attached && self.current_epoch(epoch))
             || self.document() != Some(document)
         {
             tracing::debug!("a request of a connection that is gone was not sent");
@@ -707,7 +762,8 @@ pub fn session_label(shown: &TerminalShown) -> String {
         }
     }
     if shown.refused_inputs > 0 {
-        parts.push(format!("{} inputs not typed", shown.refused_inputs));
+        let noun = if shown.refused_inputs == 1 { "input" } else { "inputs" };
+        parts.push(format!("{} {noun} not typed", shown.refused_inputs));
     }
     parts.join("; ")
 }

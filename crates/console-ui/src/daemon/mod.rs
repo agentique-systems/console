@@ -69,7 +69,7 @@ pub use backoff::{
     INCOMPATIBLE_RETRY_DELAY, RECONNECT_DELAY_CAP, RECONNECT_DELAY_STEP, STABLE_CONNECTION,
     reconnect_delay,
 };
-pub use client::{ClientConnector, DaemonStart, default_shell, set_default_shell};
+pub use client::{ClientConnector, DaemonStart};
 pub use connection::{DaemonConnection, VIEW_QUEUE};
 pub use link::{
     ConnectError, Connected, Connector, DaemonIdentity, Link, LinkError, LinkEvent, LinkEvents,
