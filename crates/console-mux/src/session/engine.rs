@@ -44,6 +44,10 @@ pub trait EngineAccess {
     fn size(&self) -> (u16, u16);
     /// Memory held, for the session budget (spec §5.6).
     fn memory(&self) -> EngineMemory;
+    /// Logical lines of a block's history (spec §5.6: "a block's height before its content is
+    /// fetched is estimated from line counts"). `None` when the block has no history: it is
+    /// not in the document, or nothing of it has left the screen yet.
+    fn line_count(&self, block: BlockId) -> Option<u64>;
     /// Removes a closed block, its descendants, and their histories (spec §5.6 budgets).
     fn evict(&mut self, block: BlockId) -> Result<Vec<BlockEntry>, DocumentError>;
 }
@@ -101,7 +105,53 @@ impl<V: VtScreen, S: RowStore + Default> EngineAccess for SessionEngine<V, S> {
         SessionEngine::memory(self)
     }
 
+    fn line_count(&self, block: BlockId) -> Option<u64> {
+        SessionEngine::store(self, block).map(RowStore::line_count)
+    }
+
     fn evict(&mut self, block: BlockId) -> Result<Vec<BlockEntry>, DocumentError> {
         SessionEngine::evict(self, block)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use console_blocks::EngineConfig;
+    use console_blocks::engine::RejectAll;
+    use console_domain::{DocumentId, TerminalSessionId, Timestamp};
+
+    use super::*;
+
+    /// `line_count` is the history's line count of the block, as the engine's own accessor
+    /// gives it, and `None` for a block that has none (spec §5.6).
+    #[test]
+    fn line_count_reports_the_history_of_a_block() {
+        let config = EngineConfig { cols: 20, rows: 5, ..EngineConfig::default() };
+        let mut engine = Engine::new(
+            TerminalSessionId::new(),
+            DocumentId::new(),
+            config,
+            Box::new(RejectAll),
+            BlockId::new,
+        )
+        .expect("an engine");
+        let (mut events, mut replies) = (Vec::new(), Vec::new());
+        let output: String = (0..40).map(|n| format!("line {n}\r\n")).collect();
+        let mut fed = 0;
+        while fed < output.len() {
+            fed += engine.feed(&output.as_bytes()[fed..], Timestamp(1), &mut events, &mut replies);
+        }
+        let blocks: Vec<BlockId> =
+            engine.document().blocks().map(|entry| entry.envelope.id).collect();
+        assert!(!blocks.is_empty());
+
+        let access: &dyn EngineAccess = &engine;
+        let counts: Vec<Option<u64>> = blocks.iter().map(|id| access.line_count(*id)).collect();
+        let direct: Vec<Option<u64>> =
+            blocks.iter().map(|id| engine.store(*id).map(RowStore::line_count)).collect();
+        assert_eq!(counts, direct);
+        // Forty lines on a screen of five rows: most of them are history by now.
+        assert!(counts.iter().flatten().any(|lines| *lines >= 30), "{counts:?}");
+        assert_eq!(access.line_count(BlockId::new()), None);
     }
 }

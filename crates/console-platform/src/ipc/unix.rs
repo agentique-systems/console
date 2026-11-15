@@ -45,6 +45,29 @@ const SUN_PATH_LEN: usize = 104;
 /// Either end of a connected socket.
 pub(super) type Stream = UnixStream;
 
+/// See [`super::AbortHandle`]: a duplicate of the socket's descriptor.
+#[derive(Debug)]
+pub(super) struct AbortHandle {
+    socket: StdUnixStream,
+}
+
+impl AbortHandle {
+    pub(super) fn of(stream: &Stream) -> io::Result<AbortHandle> {
+        use std::os::fd::AsFd;
+
+        // The duplicate shares the socket (and its non-blocking flag, which is never changed
+        // through it) with the runtime's descriptor.
+        let descriptor = stream.as_fd().try_clone_to_owned()?;
+        Ok(AbortHandle { socket: StdUnixStream::from(descriptor) })
+    }
+
+    pub(super) fn abort(&self) {
+        // Shutting the socket down ends reads and writes on every descriptor of it, whatever
+        // the peer does. An error means that it is disconnected already.
+        let _ = self.socket.shutdown(Shutdown::Both);
+    }
+}
+
 // ---------------------------------------------------------------------------------------
 // Identity
 // ---------------------------------------------------------------------------------------
