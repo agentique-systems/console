@@ -261,14 +261,46 @@ pub(super) fn window_message(window: Window) -> pb::ViewportWindow {
     }
 }
 
-/// Reads a cursor.
+/// Reads a cursor. A `screen_first_row` past `row` contradicts it and is dropped (contract
+/// C-1.6); the cursor is kept. The caller counts what is dropped ([`dropped_first_rows`]).
 pub(super) fn cursor(cursor: &pb::Cursor) -> CursorData {
     let shape = match pb::CursorShape::try_from(cursor.shape) {
         Ok(pb::CursorShape::Bar) => CursorShapeData::Bar,
         Ok(pb::CursorShape::Underline) => CursorShapeData::Underline,
         Ok(pb::CursorShape::Block) | Err(_) => CursorShapeData::Block,
     };
-    CursorData { col: cursor.col, row: cursor.row, shape, visible: cursor.visible }
+    CursorData {
+        col: cursor.col,
+        row: cursor.row,
+        shape,
+        visible: cursor.visible,
+        screen_first_row: cursor.screen_first_row.filter(|first| *first <= cursor.row),
+    }
+}
+
+/// True when [`cursor`] drops the cursor's `screen_first_row`.
+fn first_row_dropped(cursor: Option<&pb::Cursor>) -> bool {
+    cursor.is_some_and(|cursor| cursor.screen_first_row.is_some_and(|first| first > cursor.row))
+}
+
+/// How many of `blocks`' cursors and of the alt screen's cursor have a `screen_first_row`
+/// that [`cursor`] drops: a snapshot page.
+pub(super) fn dropped_in_page(blocks: &[pb::BlockInfo], alt: Option<&pb::AltScreenDelta>) -> u64 {
+    let blocks = blocks.iter().filter(|info| first_row_dropped(info.cursor.as_ref())).count();
+    blocks as u64 + u64::from(first_row_dropped(alt.and_then(|alt| alt.cursor.as_ref())))
+}
+
+/// How many cursors of a delta's ops have a `screen_first_row` that [`cursor`] drops.
+pub(super) fn dropped_first_rows(delta: &pb::DocumentDelta) -> u64 {
+    use pb::document_op::Op as Wire;
+    let cursors = delta.ops.iter().filter_map(|op| match op.op.as_ref()? {
+        Wire::BlockOpened(opened) => opened.block.as_ref()?.cursor.as_ref(),
+        Wire::BlockChanged(info) => info.cursor.as_ref(),
+        Wire::Rows(rows) => rows.cursor.as_ref(),
+        Wire::AltScreen(alt) => alt.cursor.as_ref(),
+        Wire::BlockRemoved(_) | Wire::VerificationLost(_) | Wire::ScrollBlockToTop(_) => None,
+    });
+    cursors.filter(|cursor| first_row_dropped(Some(cursor))).count() as u64
 }
 
 /// A validated change to the alt screen.

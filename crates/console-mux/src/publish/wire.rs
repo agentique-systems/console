@@ -127,9 +127,11 @@ impl SizedRow {
     }
 }
 
-/// A cursor at `row` of its row space.
+/// A cursor at `row` of its row space, whose live screen begins at `screen_first_row` of the
+/// same row space (contract C-1.6, spec §5.7, §7.4). A first row past `row` contradicts the
+/// cursor and is left out: the client then reports no mouse events outside the alt screen.
 #[must_use]
-pub fn cursor(row: u64, state: &CursorState) -> pb::Cursor {
+pub fn cursor(row: u64, screen_first_row: Option<u64>, state: &CursorState) -> pb::Cursor {
     let shape = match state.shape {
         CursorShape::Block => pb::CursorShape::Block,
         CursorShape::Bar => pb::CursorShape::Bar,
@@ -140,7 +142,7 @@ pub fn cursor(row: u64, state: &CursorState) -> pb::Cursor {
         row,
         shape: shape as i32,
         visible: state.visible,
-        screen_first_row: None,
+        screen_first_row: screen_first_row.filter(|first| *first <= row),
     }
 }
 

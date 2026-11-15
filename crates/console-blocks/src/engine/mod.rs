@@ -332,6 +332,8 @@
 
 mod inner;
 mod marker;
+#[cfg(test)]
+mod origin;
 mod watch;
 
 use std::time::Duration;
@@ -783,6 +785,19 @@ impl<V: VtScreen, S: RowStore + Default> SessionEngine<V, S> {
     /// while no region owns the screen.
     pub fn cursor(&mut self) -> Option<(BlockId, u64, CursorState)> {
         self.inner.cursor()
+    }
+
+    /// The row of the cursor's block, at the PTY width, at which the live screen begins
+    /// (spec §5.7, §7.4; contract C-1.6 `Cursor.screen_first_row`): the region's origin
+    /// (ADR-022). The block's rows are its history followed by the screen's rows from the
+    /// top, so screen row `k` is this row plus `k`, and the cursor's row in
+    /// [`cursor`](Self::cursor) is this row plus the screen cursor's row: never less than
+    /// this row. It counts the history only, so blank rows at the bottom of the screen, a
+    /// clear (ED 2 keeps the history, ED 3 empties it), a resize (the history is laid out at
+    /// the new width), and a block shorter than the screen all give the exact row. `None`
+    /// exactly when [`cursor`](Self::cursor) is.
+    pub fn screen_first_row(&mut self) -> Option<u64> {
+        self.inner.screen_first_row()
     }
 
     /// The rows of the alt screen while it is active (spec §5.7).

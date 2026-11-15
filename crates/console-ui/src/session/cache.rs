@@ -523,7 +523,13 @@ mod tests {
     #[test]
     fn a_cursor_change_copies_the_rows_and_keeps_the_revision() {
         let a = row("a");
-        let cursor = CursorData { col: 0, row: 0, shape: CursorShapeData::Block, visible: true };
+        let cursor = CursorData {
+            col: 0,
+            row: 0,
+            shape: CursorShapeData::Block,
+            visible: true,
+            screen_first_row: None,
+        };
         let loaded = [(0, &a)];
         let with = |look| Region { cursor: Some(cursor), look, ..region(1, 0..1, &loaded) };
         let mut slot = GridSlot::new("rows");

@@ -28,6 +28,10 @@ pub trait EngineAccess {
     fn row_count(&mut self, block: BlockId, cols: u16) -> Option<u64>;
     /// The cursor of the region that owns the screen.
     fn cursor(&mut self) -> Option<(BlockId, u64, CursorState)>;
+    /// The row of the cursor's block, at the PTY width, at which the live screen begins
+    /// (spec §5.7, §7.4; ADR-022's region origin). `None` exactly when
+    /// [`cursor`](Self::cursor) is.
+    fn screen_first_row(&mut self) -> Option<u64>;
     /// The rows of the alt screen while it is active (spec §5.7).
     fn alt_screen_rows(&self) -> Option<Vec<Row>>;
     /// The cursor of the alt screen while it is active.
@@ -71,6 +75,10 @@ impl<V: VtScreen, S: RowStore + Default> EngineAccess for SessionEngine<V, S> {
 
     fn cursor(&mut self) -> Option<(BlockId, u64, CursorState)> {
         SessionEngine::cursor(self)
+    }
+
+    fn screen_first_row(&mut self) -> Option<u64> {
+        SessionEngine::screen_first_row(self)
     }
 
     fn alt_screen_rows(&self) -> Option<Vec<Row>> {

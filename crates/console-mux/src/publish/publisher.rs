@@ -491,7 +491,9 @@ impl Publisher {
                 source.alt_screen().map(|alt| AltWire {
                     cols: alt.cols,
                     rows: alt.rows.iter().take(MAX_ALT_SCREEN_ROWS).map(SizedRow::new).collect(),
-                    cursor: alt.cursor.map(|cursor| wire::cursor(u64::from(cursor.row), &cursor)),
+                    cursor: alt
+                        .cursor
+                        .map(|cursor| wire::cursor(u64::from(cursor.row), None, &cursor)),
                 })
             })
             .as_ref()
@@ -542,7 +544,11 @@ impl Publisher {
 
     fn read_cursor(&mut self, source: &mut dyn DocumentSource) -> Option<CursorPub> {
         self.stats.source_calls += 1;
-        source.cursor().map(|(block, row, state)| (block, wire::cursor(row, &state)))
+        // An open block is laid out at the PTY width for every subscriber, so the row and the
+        // screen's first row are in each subscriber's row space as the source gives them.
+        source.cursor().map(|cursor| {
+            (cursor.block, wire::cursor(cursor.row, cursor.screen_first_row, &cursor.state))
+        })
     }
 
     /// The block before `id` in document order.
@@ -1608,27 +1614,44 @@ impl Publisher {
     /// call), whether or not the subscriber is slow, and only while the held copies of all
     /// subscribers hold less than [`PublisherLimits::max_held_bytes`] (they pass it by at
     /// most one block). `false`: a block not read yet was removed.
+    ///
+    /// The stop rule is the measured [`Subscriber::held_bytes`], not the estimate
+    /// [`read_blocks`](Self::read_blocks) keeps while it reads: that estimate counts each
+    /// block as a new `BlockInfo` and a new id, but a block that fills a spare slot of the
+    /// read-ahead (freed by a page sent) or of the id list was counted already, as spare
+    /// capacity. So it reads again until the measured bytes reach the budget.
     fn copy_ahead(&mut self, source: &mut dyn DocumentSource, sub: &mut Subscriber) -> bool {
-        let in_use = self.held_in_use() + sub.held_bytes();
-        let room = self.limits.max_held_bytes.saturating_sub(in_use);
+        let others = self.held_in_use();
+        let room = |sub: &Subscriber, limit: usize| limit.saturating_sub(others + sub.held_bytes());
+        let first_room = room(sub, self.limits.max_held_bytes);
         let Phase::Paging(paging) = &mut sub.phase else { return true };
         // Once per call and subscriber, also when the snapshot started over in this call.
-        if paging.held.is_none() || room == 0 || paging.read == paging.total {
+        if paging.held.is_none() || first_room == 0 || paging.read == paging.total {
             return true;
         }
         if sub.copied_in == self.calls {
             return true;
         }
         sub.copied_in = self.calls;
-        let Some(blocks) = self.read_blocks(source, paging, COPY_PER_CALL, usize::MAX, room) else {
-            return false;
-        };
-        self.stats.blocks_copied += blocks.len() as u64;
-        if let Some(held) = &mut paging.held {
-            for info in blocks {
-                held.ahead_bytes += wire::info_bytes(&info);
-                held.ahead.push_back(info);
+        let mut left = COPY_PER_CALL;
+        let mut space = first_room;
+        while left > 0 && space > 0 {
+            let Phase::Paging(paging) = &mut sub.phase else { return true };
+            let Some(blocks) = self.read_blocks(source, paging, left, usize::MAX, space) else {
+                return false;
+            };
+            if blocks.is_empty() {
+                break;
             }
+            left -= blocks.len();
+            self.stats.blocks_copied += blocks.len() as u64;
+            if let Some(held) = &mut paging.held {
+                for info in blocks {
+                    held.ahead_bytes += wire::info_bytes(&info);
+                    held.ahead.push_back(info);
+                }
+            }
+            space = room(sub, self.limits.max_held_bytes);
         }
         true
     }

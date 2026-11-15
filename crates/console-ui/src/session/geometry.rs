@@ -181,8 +181,10 @@ pub fn offset(a: u64, b: u64) -> i64 {
 /// screen's rows only down to its last non-blank row below the cursor, so blank rows at the
 /// bottom of a scrolled screen (after a clear, an erase below the cursor, a menu that closed)
 /// and history rows of a block shorter than the screen look the same as screen rows. An
-/// estimate would report rows the program did not draw; the first row has to come from the
-/// daemon (STATUS F-63).
+/// estimate would report rows the program did not draw; the first row comes from the daemon
+/// (`Cursor.screen_first_row`, contract C-1.6; STATUS F-63). While a resize is under way the
+/// PTY and the pane can differ in height: a cursor that is not within `screen_rows` of the
+/// first row gives `None`, and the mouse reports nothing until the two agree again.
 #[must_use]
 pub fn live_screen(
     row_count: u64,

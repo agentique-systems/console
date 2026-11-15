@@ -289,7 +289,13 @@ fn the_cursor_comes_with_rows_and_with_block_metadata() {
         visible: true,
         screen_first_row: None,
     };
-    let data = |col, row| CursorData { col, row, shape: CursorShapeData::Underline, visible: true };
+    let data = |col, row| CursorData {
+        col,
+        row,
+        shape: CursorShapeData::Underline,
+        visible: true,
+        screen_first_row: None,
+    };
     let mut view = subscribed(0, vec![pb::BlockInfo { cursor: Some(at(0, 0)), ..active(1, 2) }]);
     assert_eq!(view.cursor(bid(1)), Some(data(0, 0)));
 
@@ -314,6 +320,66 @@ fn the_cursor_comes_with_rows_and_with_block_metadata() {
     let finished = pb::BlockInfo { revision: 4, ..info(1, 2) };
     view.apply_delta(&delta(3, vec![changed(finished)])).unwrap();
     assert_eq!(view.cursor(bid(1)), None);
+    assert_eq!(view.stats().dropped_screen_first_rows, 0);
+}
+
+#[test]
+fn the_screen_first_row_is_kept_up_to_the_cursors_row_and_dropped_past_it() {
+    // Contract C-1.6: where the live screen begins, never past the cursor's row. A value past
+    // it is dropped and counted; the cursor stays. Absent (an older daemon) is absent.
+    let at = |row, first| pb::Cursor {
+        col: 2,
+        row,
+        shape: pb::CursorShape::Block as i32,
+        visible: true,
+        screen_first_row: first,
+    };
+    let first_row = |view: &DocumentView| view.cursor(bid(1)).map(|c| (c.row, c.screen_first_row));
+    let dropped = |view: &DocumentView| view.stats().dropped_screen_first_rows;
+
+    // In a snapshot page.
+    let view = subscribed(0, vec![pb::BlockInfo { cursor: Some(at(5, Some(3))), ..active(1, 8) }]);
+    assert_eq!((first_row(&view), dropped(&view)), (Some((5, Some(3))), 0));
+    let mut view =
+        subscribed(0, vec![pb::BlockInfo { cursor: Some(at(5, Some(6))), ..active(1, 8) }]);
+    assert_eq!((first_row(&view), dropped(&view)), (Some((5, None)), 1));
+    assert!(view.is_live(), "nothing is refused for it");
+
+    // In a `rows` op: equal to the row is kept (a screen whose cursor is on its top row).
+    let rows = |revision, cursor| {
+        op(Wire::Rows(pb::RowsDelta {
+            block_id: bid(1).to_bytes().to_vec(),
+            revision,
+            first_row: 7,
+            rows: vec![row("$ ls")],
+            row_count: 8,
+            cursor: Some(cursor),
+            base_revision: revision - 1,
+            cols: 0,
+        }))
+    };
+    view.apply_delta(&delta(1, vec![rows(2, at(7, Some(7)))])).unwrap();
+    assert_eq!((first_row(&view), dropped(&view)), (Some((7, Some(7))), 1));
+    view.apply_delta(&delta(2, vec![rows(3, at(7, Some(u64::MAX)))])).unwrap();
+    assert_eq!((first_row(&view), dropped(&view)), (Some((7, None)), 2));
+    view.apply_delta(&delta(3, vec![rows(4, at(7, None))])).unwrap();
+    assert_eq!((first_row(&view), dropped(&view)), (Some((7, None)), 2));
+    view.apply_delta(&delta(4, vec![rows(5, at(7, Some(0)))])).unwrap();
+    assert_eq!((first_row(&view), dropped(&view)), (Some((7, Some(0))), 2));
+
+    // In `block_changed` and `block_opened`.
+    let moved = pb::BlockInfo { revision: 6, cursor: Some(at(6, Some(9))), ..active(1, 8) };
+    view.apply_delta(&delta(5, vec![changed(moved)])).unwrap();
+    assert_eq!((first_row(&view), dropped(&view)), (Some((6, None)), 3));
+    let opened = op(Wire::BlockOpened(pb::BlockOpened {
+        block: Some(pb::BlockInfo { cursor: Some(at(1, Some(2))), ..active(2, 3) }),
+        after_block: bid(1).to_bytes().to_vec(),
+    }));
+    view.apply_delta(&delta(6, vec![opened])).unwrap();
+    let cursor = view.cursor(bid(2)).map(|c| (c.row, c.screen_first_row));
+    assert_eq!((cursor, dropped(&view)), (Some((1, None)), 4));
+    assert!(view.is_live());
+    view.validate().unwrap();
 }
 
 #[test]

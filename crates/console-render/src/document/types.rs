@@ -183,6 +183,13 @@ pub struct CursorData {
     pub shape: CursorShapeData,
     /// False while the program hides the cursor.
     pub visible: bool,
+    /// The row, in the same row space as `row`, at which the program's live screen begins
+    /// in this block (contract C-1.6, spec §5.7, §7.4): rows from here on are the
+    /// terminal's grid, rows before it the block's history. `None` when the daemon did not
+    /// say (an older daemon) or said something past `row`, which the view drops and counts
+    /// ([`ViewStats::dropped_screen_first_rows`]); the cursor is kept either way. Never
+    /// greater than `row`.
+    pub screen_first_row: Option<u64>,
 }
 
 /// Why the session lost its verified channel (wire `VerificationLostReason`, contract C-1.3;
@@ -576,6 +583,9 @@ pub struct ViewStats {
     /// one per block of a `block_opened`, a `block_changed`, or an installed snapshot that
     /// claimed it. A correct daemon never causes one (contract C-1.3).
     pub trust_clamped: u64,
+    /// `Cursor.screen_first_row` values dropped because they were past the cursor's row
+    /// (contract C-1.6): the cursor was kept without them. A correct daemon never causes one.
+    pub dropped_screen_first_rows: u64,
     /// Row chunks evicted to stay within [`ViewLimits::row_cache_bytes`].
     pub evicted_chunks: u64,
     /// Frames whose visible rows alone were larger than [`ViewLimits::row_cache_bytes`]:

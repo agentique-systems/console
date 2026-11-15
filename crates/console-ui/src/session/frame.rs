@@ -258,16 +258,15 @@ struct LiveScreen {
     cursor: Option<(u16, u16)>,
 }
 
-/// **The hook for mouse reports outside the alt screen** (STATUS F-63): the block row at
-/// which the program's live screen starts inside `block`, as the daemon knows it.
+/// **Where mouse reports outside the alt screen begin** (STATUS F-63, contract C-1.6): the
+/// block row at which the program's live screen starts inside `block`, as the daemon says it
+/// (`Cursor.screen_first_row`, validated by the model: never past the cursor's row).
 ///
-/// Always `None` today: the protocol's cursor does not carry the row, and the view cannot
-/// derive it ([`live_screen`]). Without it the block list has no screen for the mouse, and a
-/// mouse mode reports nothing outside the alt screen. When `CursorData` carries the row
-/// (contract change F-63), return it here; everything after this call is in place.
+/// `None` when the block holds no cursor or the daemon did not say (an older daemon): the
+/// view cannot derive it ([`live_screen`]), so the block list then has no screen for the
+/// mouse, and a mouse mode reports nothing outside the alt screen.
 fn screen_first_row(block: &BlockView) -> Option<u64> {
-    let _ = block;
-    None
+    block.cursor.and_then(|cursor| cursor.screen_first_row)
 }
 
 /// A terminal region placed in the pane.
@@ -963,8 +962,8 @@ impl SessionView {
         built.pieces.append(&mut chrome);
 
         // The mouse reports into the program's screen and nowhere else (spec §5.7): the alt
-        // screen, or the active block's screen down the list once its first row is known
-        // (`screen_first_row`; not yet). Closed blocks, chrome, and the gap below the screen
+        // screen, or the active block's screen down the list when the daemon says where it
+        // begins (`screen_first_row`). Closed blocks, chrome, and the gap below the screen
         // are the view's, in every mouse mode.
         let cell = size(layout.metrics.cell_width, layout.metrics.line_height);
         match screen {

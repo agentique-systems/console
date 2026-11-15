@@ -42,6 +42,32 @@ pub struct BlockFacts {
     pub command: Option<CommandMeta>,
 }
 
+/// The cursor of the block that owns the screen, as a [`DocumentSource`] reports it (spec
+/// §5.7, §7.4; contract C-1.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceCursor {
+    /// The block that holds it: the region that owns the screen.
+    pub block: BlockId,
+    /// Its row in that block, at the PTY width.
+    pub row: u64,
+    /// The row of the block, at the PTY width, at which the live screen begins (ADR-022's
+    /// region origin; `Cursor.screen_first_row`). `None` when the source cannot say.
+    pub screen_first_row: Option<u64>,
+    /// Its state on the screen.
+    pub state: CursorState,
+}
+
+impl SourceCursor {
+    /// An engine's cursor (`cursor`) and the first row of its live screen
+    /// (`screen_first_row`), read in the same call.
+    fn read(
+        cursor: Option<(BlockId, u64, CursorState)>,
+        screen_first_row: Option<u64>,
+    ) -> Option<Self> {
+        cursor.map(|(block, row, state)| Self { block, row, screen_first_row, state })
+    }
+}
+
 /// The alt screen while it is active (spec §5.7).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AltScreenFacts {
@@ -88,9 +114,10 @@ pub trait DocumentSource {
     /// Number of rows [`rows`](Self::rows) can return for the block at `cols`.
     fn row_count(&mut self, id: BlockId, cols: u16) -> Option<u64>;
 
-    /// The cursor: its block, its row in that block at the PTY width, and its state. `None`
-    /// while the alt screen is shown and while no block owns the screen.
-    fn cursor(&mut self) -> Option<(BlockId, u64, CursorState)>;
+    /// The cursor: its block, its row in that block at the PTY width, where that block's live
+    /// screen begins, and its state. `None` while the alt screen is shown and while no block
+    /// owns the screen.
+    fn cursor(&mut self) -> Option<SourceCursor>;
 
     /// The alt screen, while it is active.
     fn alt_screen(&self) -> Option<AltScreenFacts>;
@@ -192,8 +219,9 @@ impl<V: VtScreen, S: RowStore + Default> DocumentSource for EngineSource<'_, V, 
         self.engine.row_count(id, cols)
     }
 
-    fn cursor(&mut self) -> Option<(BlockId, u64, CursorState)> {
-        self.engine.cursor()
+    fn cursor(&mut self) -> Option<SourceCursor> {
+        let first = self.engine.screen_first_row();
+        SourceCursor::read(self.engine.cursor(), first)
     }
 
     fn alt_screen(&self) -> Option<AltScreenFacts> {
@@ -276,8 +304,9 @@ impl DocumentSource for AccessSource<'_> {
         self.engine.row_count(id, cols)
     }
 
-    fn cursor(&mut self) -> Option<(BlockId, u64, CursorState)> {
-        self.engine.cursor()
+    fn cursor(&mut self) -> Option<SourceCursor> {
+        let first = self.engine.screen_first_row();
+        SourceCursor::read(self.engine.cursor(), first)
     }
 
     fn alt_screen(&self) -> Option<AltScreenFacts> {

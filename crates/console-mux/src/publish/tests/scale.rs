@@ -5,10 +5,10 @@ use std::cell::Cell;
 
 use console_domain::{BlockId, BlockKind, BlockLifecycle};
 use console_protocol::pb;
-use console_terminal::{CursorState, Row};
+use console_terminal::Row;
 
 use super::{PublisherLimits, Rig, Stage, SubscriberId, o};
-use crate::publish::{AltScreenFacts, BlockFacts, DocumentSource, EngineSource};
+use crate::publish::{AltScreenFacts, BlockFacts, DocumentSource, EngineSource, SourceCursor};
 
 /// What the measured part of a session cost.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -292,7 +292,7 @@ impl DocumentSource for Counting<'_> {
         self.source.row_count(id, cols)
     }
 
-    fn cursor(&mut self) -> Option<(BlockId, u64, CursorState)> {
+    fn cursor(&mut self) -> Option<SourceCursor> {
         self.call();
         self.source.cursor()
     }

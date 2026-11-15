@@ -282,7 +282,9 @@ mod types;
 pub mod wire;
 
 pub use publisher::Publisher;
-pub use source::{AccessSource, AltScreenFacts, BlockFacts, DocumentSource, EngineSource};
+pub use source::{
+    AccessSource, AltScreenFacts, BlockFacts, DocumentSource, EngineSource, SourceCursor,
+};
 pub use types::{
     Outbound, PublishError, PublisherLimits, PublisherMemory, PublisherStats, SubscriberId,
 };
