@@ -151,7 +151,8 @@ fn label(word: &str) -> Option<Trust> {
 
 // ---------------------------------------------------------------------------------------
 // Recordings: the documents of the four cmd rows of run `48f6f076` (pinned ConPTY, cmd
-// 10.0.19041.4355; `docs/progress/spikes/spike-a.md`, "Failed rows"), verbatim. That run's
+// 10.0.19041.4355; `docs/progress/spikes/spike-a.md` at commit 76e0c91, "Failed rows"),
+// verbatim. That run's
 // dump did not print the cursor; the tests say where they put it.
 // ---------------------------------------------------------------------------------------
 
