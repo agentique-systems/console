@@ -110,18 +110,25 @@
 //! lands on the terminal. In the terminal Tab is the session's key; F6 leaves it.
 //!
 //! **Mouse modes report into the program's screen, and only there** (spec §5.7). Every frame
-//! the view gives the input element the screen's cells: the alt screen, or in the block list
-//! the last rows of the block that holds the cursor (as many as the pane has rows, never
-//! starting below the cursor's row). Over those cells, with a mouse mode set and Shift not
-//! held, presses, motion and the wheel are the program's. Everywhere else (a closed block, a
-//! header, the gap below the screen, a status line or the "jump to bottom" button over the
-//! screen) they are the view's: a click is the view's, and **the wheel over a closed block
-//! scrolls the list**. A drag that started on the screen stays the program's when it leaves
-//! the screen: it is reported at the nearest cell, and its release too. When the screen
-//! leaves the plan under a held button, the drag reports nothing more and the release is
-//! reported at the last cell reported. The protocol does not say where the screen starts
-//! inside a running block; after a clear inside a running block, and until the screen
-//! fills again, the view takes it to start higher than it does (WP M1-22 report).
+//! the view gives the input element the screen's cells. Over those cells, with a mouse mode
+//! set and Shift not held, presses, motion and the wheel are the program's. Everywhere else
+//! (a closed block, a header, the gap below the screen, a status line or the "jump to
+//! bottom" button over the screen) they are the view's: a click is the view's, and **the
+//! wheel over a closed block scrolls the list**. A drag that started on the screen stays the
+//! program's when it leaves the screen: it is reported at the nearest cell, and its release
+//! too. When the screen leaves the plan under a held button, the drag and its release report
+//! nothing more.
+//!
+//! **Today the screen is the alt screen only.** In the block list the program's screen is
+//! the last rows of the block that holds the cursor, but how many the view cannot tell: the
+//! daemon counts a running block's rows only down to the last non-blank row below the cursor,
+//! so blank rows at the bottom of a scrolled screen (after a clear, an erase below the
+//! cursor, a completion menu that closed) and the history rows of a block shorter than the
+//! screen are indistinguishable from screen rows. Any estimate would hand programs (ssh,
+//! nested shells, REPLs, fzf) rows they did not draw; wrong coordinates are worse than none.
+//! So outside the alt screen a mouse mode reports nothing, clicks are the view's and the
+//! wheel scrolls the list, until the document model carries the screen's first row (STATUS
+//! F-63, the hook `screen_first_row` in `frame.rs`); the rest is in place.
 //!
 //! # Idle (spec §2.4 M-07)
 //!

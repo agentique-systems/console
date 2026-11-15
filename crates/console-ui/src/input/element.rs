@@ -519,7 +519,18 @@ impl TerminalInput {
     /// called no mouse event is reported.
     pub fn set_grid(&mut self, cell: Size<Pixels>, cols: u16, rows: u16) {
         let origin = self.shared.placement.get().origin;
-        self.shared.placement.set(Placement { cell, cols, rows, origin });
+        self.place(Placement { cell, cols, rows, origin });
+    }
+
+    /// Stores the grid, and tells the state how many cells it has now (none while it is not
+    /// in the element).
+    fn place(&mut self, placement: Placement) {
+        self.shared.placement.set(placement);
+        let (cols, rows) = match placement.origin {
+            Some(_) => (placement.cols, placement.rows),
+            None => (0, 0),
+        };
+        self.shared.state.borrow_mut().set_grid_cells(cols, rows);
     }
 
     /// Sets where the cell grid is inside the element (spec §5.7): the top-left corner of
@@ -539,15 +550,18 @@ impl TerminalInput {
     /// * **A drag that leaves the grid** stays the application's: the button was claimed by
     ///   its press, and its drag and release are reported at the cell of the grid nearest
     ///   to the pointer, wherever the pointer is.
-    /// * **A grid that goes away under a held button** (`None`, or no cells): the drag
-    ///   reports nothing more, and the release is reported at the cell of the last report.
+    /// * **A grid that changes size under a held button** (a resize): the drag is followed
+    ///   in the new grid's cells, and a release the program is owed without a position of
+    ///   its own (on a focus loss) is clamped to the new grid.
+    /// * **A grid that goes away under a held button** (`None`, or no cells): the drag and
+    ///   its release report nothing more. The program sees no release for that press.
     ///
     /// The owner sets the origin whenever the grid moves, for example in every frame of a
     /// list that scrolls. The cell an event names is computed when the event arrives, with
     /// the origin then in effect.
     pub fn set_grid_origin(&mut self, origin: Option<Point<Pixels>>) {
         let placement = self.shared.placement.get();
-        self.shared.placement.set(Placement { origin, ..placement });
+        self.place(Placement { origin, ..placement });
     }
 
     /// Sets the cell of the text cursor, where the input method places its candidate window.

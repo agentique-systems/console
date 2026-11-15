@@ -502,4 +502,90 @@ mod tests {
         let block = BlockId::new();
         assert_eq!(notes_id(block), format!("console.block.{block}.notes"));
     }
+
+    /// A terminal with a mouse mode, a status line over its top rows and the "jump to
+    /// bottom" button over a lower corner, as the view paints them.
+    struct Covered {
+        input: crate::input::TerminalInput,
+        jumps: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl gpui::Render for Covered {
+        fn render(
+            &mut self,
+            _window: &mut Window,
+            _cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            let theme = BlockTheme::dark();
+            let jumps = self.jumps.clone();
+            div()
+                .size_full()
+                .relative()
+                .child(self.input.element(div().w(px(400.)).h(px(300.))))
+                .child(div().absolute().top_0().left_0().w(px(400.)).child(status_line(
+                    "t.status",
+                    "Reconnecting",
+                    StatusKind::Waiting,
+                    &theme,
+                )))
+                .child(div().absolute().left(px(250.)).top(px(250.)).child(jump_button(
+                    "t.jump",
+                    &theme,
+                    move |_, _| jumps.set(jumps.get() + 1),
+                )))
+        }
+    }
+
+    /// WP M1-22: a control painted over the terminal keeps its click from the program, and
+    /// the cells beside it are still the program's.
+    #[gpui::test]
+    fn the_status_line_and_the_jump_button_keep_their_clicks_from_the_program(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use console_input::{MouseMode, TerminalModes};
+
+        use crate::input::{HostOs, InputRequest, TerminalInput};
+
+        let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let jumps = std::rc::Rc::new(std::cell::Cell::new(0));
+        let window = cx.add_window({
+            let (sent, jumps) = (sent.clone(), jumps.clone());
+            move |_, cx| {
+                let mut input =
+                    TerminalInput::for_host(cx, HostOs::Windows, move |request, _, _| {
+                        if let InputRequest::Send { bytes, .. } = request {
+                            sent.borrow_mut().push(bytes);
+                        }
+                    });
+                let mouse = MouseMode::ButtonEvent;
+                input.set_modes(TerminalModes {
+                    mouse,
+                    mouse_sgr: true,
+                    ..TerminalModes::default()
+                });
+                input.set_grid(gpui::size(px(10.), px(20.)), 40, 15);
+                Covered { input, jumps }
+            }
+        });
+        let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+        let status = cx.debug_bounds("t.status").expect("the status line is painted");
+        let jump = cx.debug_bounds("t.jump").expect("the button is painted");
+        let none = gpui::Modifiers::none();
+
+        for target in [status.center(), jump.center()] {
+            cx.simulate_mouse_down(target, gpui::MouseButton::Left, none);
+            cx.simulate_mouse_up(target, gpui::MouseButton::Left, none);
+        }
+        cx.run_until_parked();
+        assert_eq!(*sent.borrow(), Vec::<Vec<u8>>::new(), "no report under a control");
+        assert_eq!(jumps.get(), 1, "the button got its click");
+
+        // Beside them, the cells are the program's.
+        let free = gpui::point(px(105.), status.bottom() + px(30.));
+        cx.simulate_mouse_down(free, gpui::MouseButton::Left, none);
+        cx.run_until_parked();
+        assert_eq!(sent.borrow().len(), 1, "a report beside the controls");
+    }
 }

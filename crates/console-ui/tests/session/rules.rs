@@ -334,32 +334,46 @@ fn collapsing_is_offered_only_where_the_model_collapses(cx: &mut TestAppContext)
 
 // --- the mouse (spec §5.7) -------------------------------------------------------------------------
 
+/// The mouse reaches the program on the alt screen, and nowhere else today: in the block list
+/// the screen's first row is not known (STATUS F-63), so not even the rows of the block that
+/// holds the cursor are reported into.
 #[gpui::test]
-fn mouse_modes_reach_the_program_only_on_the_alt_screen(cx: &mut TestAppContext) {
-    let mut t = Fixture::open(cx, history(40));
+fn mouse_modes_report_on_the_alt_screen_and_not_in_the_block_list(cx: &mut TestAppContext) {
+    let mut daemon = history(40);
+    daemon.blocks.push(Block::new(41, BlockKind::Prompt, &["one", "two", "$ "]).with(|info| {
+        info.lifecycle = pb::BlockLifecycle::Active as i32;
+        info.cursor = Some(cursor(2, 2));
+    }));
+    let mut t = Fixture::open(cx, daemon);
     let metrics = t.metrics();
     let cell = |col: f32, row: f32| {
         point(metrics.cell_width * (col + 0.5), metrics.line_height * (row + 0.5))
     };
     let none = Modifiers::none();
-    let mouse =
-        TerminalModes { mouse: MouseMode::AnyEvent, mouse_sgr: true, ..TerminalModes::default() };
+    let mouse = any_event();
 
-    // A program sets a mouse mode on the primary screen. The pane shows only closed blocks
-    // (no block holds the cursor, so no screen is on it): nothing of it is the program's, a
-    // click is the view's, and the wheel scrolls the list. (A screen in the block list:
-    // `mouse_modes_reach_the_live_screen_in_the_block_list`.)
+    // A program sets a mouse mode on the primary screen. Nothing of the block list is the
+    // program's, not even the rows of the running block with the cursor: a click is the
+    // view's, and the wheel scrolls the list.
     t.deliver(SessionMessage::Modes(mouse));
     let sent = t.sent().len();
+    for row in 0..3 {
+        let at = block_cell(&mut t, bid(41), row, 2.);
+        t.cx.simulate_mouse_down(at, MouseButton::Left, none);
+        t.cx.simulate_mouse_up(at, MouseButton::Left, none);
+        t.cx.simulate_mouse_move(at, None::<MouseButton>, none);
+    }
     t.cx.simulate_mouse_down(cell(2., 3.), MouseButton::Left, none);
     t.cx.simulate_mouse_up(cell(2., 3.), MouseButton::Left, none);
     t.cx.simulate_mouse_move(cell(4., 4.), None::<MouseButton>, none);
     t.settle();
     let terminal = t.session.read_with(&t.cx, |view, cx| view.focus_handle(cx));
     assert!(t.cx.update(|window, _| terminal.is_focused(window)), "the click focused the terminal");
-    t.wheel_at(cell(5., 5.), 100.);
-    assert!(!t.following(), "the wheel scrolled the list");
-    assert_eq!(t.input_since(sent), b"", "no mouse report over closed blocks");
+    let at = block_cell(&mut t, bid(41), 1, 5.);
+    t.wheel_at(at, 100.);
+    assert!(!t.following(), "the wheel over the running block scrolled the list");
+    assert_eq!(t.input_since(sent), b"", "no mouse report in the block list");
+    t.view(|view, _, cx| view.scroll_to_bottom(cx));
 
     // On the alt screen the program's screen is the pane: reports, in its cells.
     let message = t.daemon.alt_screen(80, 24, &["less"], Some(cursor(0, 0)));
@@ -374,7 +388,7 @@ fn mouse_modes_reach_the_program_only_on_the_alt_screen(cx: &mut TestAppContext)
     let report = t.input_since(sent);
     assert!(report.starts_with(b"\x1b[<64;6;6M"), "{:?}", String::from_utf8_lossy(&report));
 
-    // Back on the primary screen of closed blocks, with the mode still set: nothing again.
+    // Back on the primary screen, with the mode still set: nothing again.
     let message = t.daemon.alt_screen_off();
     t.deliver(message);
     let sent = t.sent().len();
@@ -405,130 +419,6 @@ type Point = gpui::Point<gpui::Pixels>;
 
 fn any_event() -> TerminalModes {
     TerminalModes { mouse: MouseMode::AnyEvent, mouse_sgr: true, ..TerminalModes::default() }
-}
-
-/// WP M1-22: in the block list a mouse mode reports into the program's screen, the rows of
-/// the block that holds the cursor, and nowhere else: not over a closed block, not in the gap
-/// below the screen. A drag that leaves the screen is followed at its nearest cell.
-#[gpui::test]
-fn mouse_modes_reach_the_live_screen_in_the_block_list(cx: &mut TestAppContext) {
-    let prompt = Block::new(2, BlockKind::Prompt, &["one", "two", "$ "]).with(|info| {
-        info.lifecycle = pb::BlockLifecycle::Active as i32;
-        info.cursor = Some(cursor(2, 2));
-    });
-    let daemon = Daemon::with(vec![Block::command(1, "ls", &["a.txt", "b.txt"]), prompt]);
-    let mut t = Fixture::open(cx, daemon);
-    t.deliver(SessionMessage::Modes(any_event()));
-    let none = Modifiers::none();
-    let line = t.metrics().line_height;
-
-    // The prompt is the whole screen (three rows, the screen has not scrolled): its row 1 is
-    // the screen's row 1.
-    let sent = t.sent().len();
-    let at = block_cell(&mut t, bid(2), 1, 4.);
-    t.cx.simulate_mouse_down(at, MouseButton::Left, none);
-    t.cx.simulate_mouse_up(at, MouseButton::Left, none);
-    t.settle();
-    assert_eq!(t.input_since(sent), b"\x1b[<0;5;2M\x1b[<0;5;2m");
-    // Motion without a button, in cells of the screen.
-    let sent = t.sent().len();
-    let at = block_cell(&mut t, bid(2), 0, 0.);
-    t.cx.simulate_mouse_move(at, None::<MouseButton>, none);
-    t.settle();
-    assert_eq!(t.input_since(sent), b"\x1b[<35;1;1M");
-    // The wheel over the screen is the program's.
-    let sent = t.sent().len();
-    let at = block_cell(&mut t, bid(2), 2, 7.);
-    t.wheel_at(at, 3. * f32::from(line));
-    let report = t.input_since(sent);
-    assert!(report.starts_with(b"\x1b[<64;8;3M"), "{:?}", String::from_utf8_lossy(&report));
-
-    // A closed block, its header, and the gap below the screen are the view's.
-    let sent = t.sent().len();
-    let closed = block_cell(&mut t, bid(1), 1, 2.);
-    let header = t.bounds(header_id(bid(1))).expect("the header is painted").center();
-    let gap = block_cell(&mut t, bid(2), 2, 2.) + point(px(0.), line * 2.);
-    for position in [closed, header, gap] {
-        t.cx.simulate_mouse_down(position, MouseButton::Left, none);
-        t.cx.simulate_mouse_up(position, MouseButton::Left, none);
-        t.cx.simulate_mouse_move(position, None::<MouseButton>, none);
-        t.wheel_at(position, 10.);
-    }
-    t.settle();
-    assert_eq!(t.input_since(sent), b"", "nothing outside the screen's cells");
-    // Shift leaves the screen to the view as well.
-    let at = block_cell(&mut t, bid(2), 1, 4.);
-    t.cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::shift());
-    t.cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::shift());
-    t.settle();
-    assert_eq!(t.input_since(sent), b"");
-
-    // A drag from the screen up over the closed block is followed at the screen's nearest
-    // cell, and released there.
-    let sent = t.sent().len();
-    let from = block_cell(&mut t, bid(2), 2, 1.);
-    t.cx.simulate_mouse_down(from, MouseButton::Left, none);
-    t.cx.simulate_mouse_move(closed, MouseButton::Left, none);
-    t.cx.simulate_mouse_up(closed, MouseButton::Left, none);
-    t.settle();
-    assert_eq!(t.input_since(sent), b"\x1b[<0;2;3M\x1b[<32;3;1M\x1b[<0;3;1m");
-}
-
-/// WP M1-22: a screen taller than the pane shows, the list scrolled so that only part of the
-/// screen is on it, and a resize: the cells follow the screen. A mouse report does not
-/// return the pane to the newest output.
-#[gpui::test]
-fn mouse_cells_follow_a_scrolled_and_resized_screen(cx: &mut TestAppContext) {
-    let mut daemon = history(10);
-    daemon.blocks.push(Block::generated(41, 100).with(|info| {
-        info.lifecycle = pb::BlockLifecycle::Active as i32;
-        info.cursor = Some(cursor(3, 99));
-    }));
-    let mut t = Fixture::open(cx, daemon);
-    t.deliver(SessionMessage::Modes(any_event()));
-    let none = Modifiers::none();
-    let click = |t: &mut Fixture, row: u64, col: f32| {
-        let sent = t.sent().len();
-        let at = block_cell(t, bid(41), row, col);
-        t.cx.simulate_mouse_down(at, MouseButton::Left, none);
-        t.cx.simulate_mouse_up(at, MouseButton::Left, none);
-        t.settle();
-        String::from_utf8(t.input_since(sent)).unwrap()
-    };
-    let (_, rows) = t.frame().size.expect("a settled size");
-    let first = 100 - u64::from(rows);
-
-    // Following: the screen is the last `rows` rows, the cursor's row its last.
-    assert_eq!(click(&mut t, 99, 3.), format!("\x1b[<0;4;{rows}M\x1b[<0;4;{rows}m"));
-    assert_eq!(click(&mut t, first, 0.), "\x1b[<0;1;1M\x1b[<0;1;1m");
-    // The row above the screen is a row of the block's history: the view's.
-    assert_eq!(click(&mut t, first - 1, 0.), "");
-
-    // Scrolled up by three rows: the screen's last rows are below the pane. A row in the
-    // middle still names its own cell, and the click leaves the pane where it is.
-    t.view(|view, _, cx| view.scroll_rows(-3, cx));
-    assert!(!t.following());
-    let middle = first + 10;
-    assert_eq!(click(&mut t, middle, 5.), "\x1b[<0;6;11M\x1b[<0;6;11m");
-    assert!(!t.following(), "a mouse report is not typing");
-
-    // A smaller pane is a smaller screen: its last rows, counted anew.
-    t.view(|view, _, cx| view.scroll_to_bottom(cx));
-    t.resize(size(PANE.width, PANE.height / 2.));
-    let (_, smaller) = t.frame().size.expect("a settled size");
-    assert!(smaller < rows);
-    assert_eq!(click(&mut t, 99, 0.), format!("\x1b[<0;1;{smaller}M\x1b[<0;1;{smaller}m"));
-    let first = 100 - u64::from(smaller);
-    assert_eq!(click(&mut t, first, 0.), "\x1b[<0;1;1M\x1b[<0;1;1m");
-
-    // Scrolled away from the screen altogether: the wheel scrolls the list.
-    t.view(|view, _, cx| view.scroll_to_top(cx));
-    let sent = t.sent().len();
-    t.wheel(-40.);
-    t.cx.simulate_mouse_down(point(px(10.), px(10.)), MouseButton::Left, none);
-    t.cx.simulate_mouse_up(point(px(10.), px(10.)), MouseButton::Left, none);
-    t.settle();
-    assert_eq!(t.input_since(sent), b"");
 }
 
 // --- focus order (spec §7.5) ------------------------------------------------------------------------

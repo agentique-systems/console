@@ -100,6 +100,9 @@ pub struct InputState {
     pressed_during_claim: ClaimedButtons,
     /// The cell of the last mouse report, for one motion report per cell.
     last_cell: Option<(u16, u16)>,
+    /// The size of the grid now, in cells, when the owner said ([`Self::set_grid_cells`]):
+    /// a report at [`Self::last_cell`] is clamped to it. `(0, 0)`: no grid.
+    grid_cells: Option<(u16, u16)>,
     wheel: WheelRemainder,
 }
 
@@ -122,6 +125,7 @@ impl InputState {
             buttons_overlapped: false,
             pressed_during_claim: ClaimedButtons::default(),
             last_cell: None,
+            grid_cells: None,
             wheel: WheelRemainder::default(),
         };
         state.set_modes(TerminalModes::default());
@@ -453,7 +457,7 @@ impl InputState {
             self.dead_key_pending = false;
             self.text_routed = [None; TEXT_ROUTED_SLOTS];
             // The release of a held button will not arrive here: the application gets it now.
-            let (cell, modifiers) = (self.last_cell, self.held);
+            let (cell, modifiers) = (self.last_cell_in_grid(), self.held);
             for button in self.claimed.iter() {
                 self.release_claimed(button, cell, &modifiers, out);
             }
@@ -530,10 +534,10 @@ impl InputState {
     /// cell nearest to the pointer; the release of any other button is the owner's and is
     /// never reported.
     ///
-    /// A grid that has lost its cells since the press (the owner took it out of the element:
-    /// the screen scrolled away or ended under a held button) has no nearest cell. The
-    /// release is then reported at the cell of the last report, so that the application is
-    /// not left with a button pressed.
+    /// A grid without cells has no nearest cell. The release is then reported at the cell of
+    /// the last report, clamped to the grid the owner last described
+    /// ([`Self::set_grid_cells`]); when that grid has no cells either (the owner took it out
+    /// of the element: the screen went away under a held button), nothing is reported.
     ///
     /// When this release completes a click that began during a claim, the claimed buttons this
     /// host never names in move events are released to the application as well (rule 2 above).
@@ -545,7 +549,7 @@ impl InputState {
         out: &mut Vec<u8>,
     ) -> Disposition {
         let button_id = button_from_gpui(button);
-        let cell = at.grid.nearest_cell(at.position).or(self.last_cell);
+        let cell = at.grid.nearest_cell(at.position).or_else(|| self.last_cell_in_grid());
         let was_claimed = self.claimed.remove(button_id);
         let clicked_during_claim = self.pressed_during_claim.remove(button_id);
         if was_claimed && let Some(cell) = cell {
@@ -588,7 +592,7 @@ impl InputState {
         let host = self.host;
         let believable = host.tracks_buttons_held_together() || !self.buttons_overlapped;
         if pressed_button.is_none() && believable {
-            let cell = at.grid.nearest_cell(at.position).or(self.last_cell);
+            let cell = at.grid.nearest_cell(at.position).or_else(|| self.last_cell_in_grid());
             for button in self.claimed.iter().filter(|b| host.names_in_moves(*b)) {
                 self.release_claimed(button, cell, &at.modifiers, out);
                 concluded_a_claim = true;
@@ -605,8 +609,8 @@ impl InputState {
             (true, false) => at.grid.cell_at(at.position),
         };
         let Some(cell) = cell else {
-            // A drag over a grid that has lost its cells keeps the cell of its last report:
-            // the release is reported there (see `mouse_up`).
+            // A drag over a grid that has lost its cells keeps the cell of its last report,
+            // for its release (see `mouse_up`).
             if !dragging {
                 self.last_cell = None;
             }
@@ -621,6 +625,26 @@ impl InputState {
             encode_mouse(&event, &self.modes, out);
         }
         Disposition::Handled
+    }
+
+    /// Tells the state the size of the grid now, in cells (spec §5.7); `0` in either
+    /// direction: there is no grid. A report that has no pointer position of its own (a
+    /// release after the grid lost its cells, the releases on a focus loss) is made at the
+    /// cell of the last report, clamped to this size, and not at all without a grid. Until
+    /// this is called the cell of the last report is used as it is.
+    pub fn set_grid_cells(&mut self, cols: u16, rows: u16) {
+        self.grid_cells = Some((cols, rows));
+    }
+
+    /// The cell of the last report inside the grid the owner last described: clamped to it,
+    /// or `None` when that grid has no cells.
+    fn last_cell_in_grid(&self) -> Option<(u16, u16)> {
+        let (col, row) = self.last_cell?;
+        match self.grid_cells {
+            None => Some((col, row)),
+            Some((0, _) | (_, 0)) => None,
+            Some((cols, rows)) => Some((col.min(cols - 1), row.min(rows - 1))),
+        }
     }
 
     /// With no claim left, what happened during the last one no longer matters.

@@ -1910,6 +1910,8 @@ proptest! {
             prop_assert!(names_a_cell_of(&first, cell), "{:?} of {:?}", cell, first);
             prop_assert_eq!(over.map(|(c, r)| (u32::from(c) + 1, u32::from(r) + 1)), Some(cell));
         }
+        // The owner describes the grid it moves to, as the element does.
+        m.state.set_grid_cells(second.cols, second.rows);
         for position in moves {
             let (_, out) = m.motion(at(second, position));
             for cell in reported_cells(&out) {
@@ -1917,14 +1919,23 @@ proptest! {
             }
         }
         let (_, out) = m.release(LEFT, at(second, release));
-        let second_has_cells = second.cols > 0 && second.rows > 0;
         for cell in reported_cells(&out) {
-            let in_grid = if second_has_cells {
-                names_a_cell_of(&second, cell)
-            } else {
-                names_a_cell_of(&first, cell)
-            };
-            prop_assert!(in_grid, "{:?}: {:?} then {:?}", cell, first, second);
+            prop_assert!(names_a_cell_of(&second, cell), "{:?}: {:?} then {:?}", cell, first, second);
+        }
+        // A press that was reported is released, unless no grid is left to name a cell of.
+        let second_has_cells = second.cols > 0 && second.rows > 0;
+        if over.is_some() {
+            prop_assert_eq!(!out.is_empty(), second_has_cells, "{:?}", out);
+        }
+        // The release on a focus loss after another press: clamped to the grid as well.
+        let (_, out) = m.press(LEFT, at(second, release));
+        m.state.set_grid_cells(first.cols, first.rows);
+        let mut lost = Vec::new();
+        m.state.focus_changed(true, &mut lost);
+        m.state.focus_changed(false, &mut lost);
+        let lost = String::from_utf8_lossy(&lost).into_owned();
+        for cell in reported_cells(&lost) {
+            prop_assert!(names_a_cell_of(&first, cell), "{:?} after {:?}", cell, out);
         }
         let mut out = Vec::new();
         m.state.scroll(ScrollDelta::Lines(point(0., 1.)), &at(second, wheel), &mut out);

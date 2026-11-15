@@ -172,25 +172,26 @@ pub fn offset(a: u64, b: u64) -> i64 {
 }
 
 /// The rows of the active block that are the program's live screen in the block list (spec
-/// §5.7): `first .. row_count`, at most `screen_rows` of them, starting at or above the
-/// cursor's row. `None` when the block has no row.
+/// §5.7), given the block row of the screen's first row as the daemon knows it: `first ..`
+/// the block's end, at most `screen_rows` of them. `None` when that is no row, or when the
+/// facts disagree (the cursor is not on the screen).
 ///
-/// The daemon keeps an active block as its history followed by the live screen, which ends
-/// with the block (`console_blocks` row storage), so the screen is the block's **last** rows.
-/// How many of them are the screen the protocol does not say (contract C-1.5 has no "first
-/// screen row"); the view takes the last `screen_rows` rows of the block, and never a first
-/// row past the cursor's. That is exact while the screen has not scrolled (the block is no
-/// taller than the screen), once the screen is full, and for a program that draws below the
-/// cursor down to the last row (`fzf --height`). It is too high after the screen was cleared
-/// inside a running block and before it filled again: the screen then starts lower than
-/// assumed (WP M1-22 report, contract change request).
+/// The daemon keeps an active block as its history followed by the live screen, so the
+/// screen is the block's last rows. How many, the view cannot tell: the engine counts the
+/// screen's rows only down to its last non-blank row below the cursor, so blank rows at the
+/// bottom of a scrolled screen (after a clear, an erase below the cursor, a menu that closed)
+/// and history rows of a block shorter than the screen look the same as screen rows. An
+/// estimate would report rows the program did not draw; the first row has to come from the
+/// daemon (STATUS F-63).
 #[must_use]
-pub fn live_screen(row_count: u64, cursor_row: u64, screen_rows: u16) -> Option<Range<u64>> {
-    if row_count == 0 || screen_rows == 0 {
-        return None;
-    }
-    let first = row_count.saturating_sub(u64::from(screen_rows)).min(cursor_row);
-    Some(first..row_count.min(first.saturating_add(u64::from(screen_rows))))
+pub fn live_screen(
+    row_count: u64,
+    first: u64,
+    cursor_row: u64,
+    screen_rows: u16,
+) -> Option<Range<u64>> {
+    let end = row_count.min(first.saturating_add(u64::from(screen_rows)));
+    (first < end && (first..end).contains(&cursor_row)).then_some(first..end)
 }
 
 /// What a frame does about the size it sees ([`SizeSettle::observe`]).
@@ -271,20 +272,21 @@ mod tests {
     }
 
     #[test]
-    fn the_live_screen_is_the_last_rows_of_the_active_block() {
-        // A block no taller than the screen is all screen.
-        assert_eq!(live_screen(3, 2, 24), Some(0..3));
-        assert_eq!(live_screen(24, 23, 24), Some(0..24));
-        // A full screen that scrolled: its last 24 rows.
-        assert_eq!(live_screen(1000, 999, 24), Some(976..1000));
-        // A program that drew below the cursor down to the last row (`fzf --height`).
-        assert_eq!(live_screen(1000, 985, 24), Some(976..1000));
-        // The first row is never past the cursor's, whatever the counts say, and the screen
-        // is never taller than the screen.
-        assert_eq!(live_screen(1000, 10, 24), Some(10..34));
-        // Nothing to report into.
-        assert_eq!(live_screen(0, 0, 24), None);
-        assert_eq!(live_screen(5, 4, 0), None);
+    fn the_live_screen_starts_where_the_daemon_says() {
+        // A fresh screen; a full one; one cleared inside the block (blank rows below the
+        // cursor are not in the block); a block shorter than the screen with history.
+        assert_eq!(live_screen(3, 0, 2, 24), Some(0..3));
+        assert_eq!(live_screen(1000, 976, 999, 24), Some(976..1000));
+        assert_eq!(live_screen(1000, 998, 998, 24), Some(998..1000));
+        assert_eq!(live_screen(5, 3, 4, 24), Some(3..5));
+        // Never taller than the screen.
+        assert_eq!(live_screen(1000, 10, 20, 24), Some(10..34));
+        // Facts that disagree: no screen, so no report.
+        assert_eq!(live_screen(1000, 976, 975, 24), None, "the cursor above the screen");
+        assert_eq!(live_screen(1000, 10, 40, 24), None, "the cursor below the screen");
+        assert_eq!(live_screen(5, 5, 5, 24), None, "a first row past the block");
+        assert_eq!(live_screen(0, 0, 0, 24), None);
+        assert_eq!(live_screen(5, 0, 4, 0), None);
     }
 
     #[test]

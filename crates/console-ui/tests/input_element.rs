@@ -838,13 +838,41 @@ fn a_drag_follows_the_grid_through_a_resize_and_its_loss(cx: &mut TestAppContext
     t.owner(|owner, _, _| owner.input.set_grid(size(px(10.), px(20.)), 10, 3));
     t.cx.simulate_mouse_move(point(px(850.), cell_from(origin, 0, 4).y), MouseButton::Left, none);
     assert_eq!(t.sent(), "\x1b[<32;10;3M", "the nearest cell of the new grid");
-    // The grid goes away: the drag reports nothing more, the release is not lost.
+    // The grid goes away: the drag and its release report nothing more, and the release is
+    // still not the owner's (it never saw the press).
     t.owner(|owner, _, _| owner.input.set_grid_origin(None));
     t.cx.simulate_mouse_move(cell(1, 1), MouseButton::Left, none);
     assert_eq!(t.take(), []);
     t.cx.simulate_mouse_up(cell(1, 1), MouseButton::Left, none);
-    assert_eq!(t.sent(), "\x1b[<0;10;3m", "released at the last cell reported");
+    assert_eq!(t.take(), [], "no cell to name: no report");
     assert_eq!(t.owner(|owner, _, _| (owner.clicks.get(), owner.ups.get())), (0, 0));
+}
+
+/// A release the program is owed without a position of its own (the terminal loses the
+/// focus under a held button) is clamped to the grid as it is now, after a shrink.
+#[gpui::test]
+fn a_release_after_a_shrink_names_a_cell_of_the_new_grid(cx: &mut TestAppContext) {
+    let mut t = Fixture::focused(cx, WIN, mouse(MouseMode::ButtonEvent));
+    let none = Modifiers::none();
+    let origin = point(px(30.), px(100.));
+    t.small_grid_at(Some(origin));
+    t.cx.simulate_mouse_down(cell_from(origin, 19, 4), MouseButton::Left, none);
+    assert_eq!(t.sent(), "\x1b[<0;20;5M");
+    // The screen shrinks to 10 × 3 under the held button; then the focus goes.
+    t.owner(|owner, _, _| owner.input.set_grid(size(px(10.), px(20.)), 10, 3));
+    t.cx.update(|window, cx| window.blur(cx));
+    t.draw();
+    assert_eq!(t.take(), [send(InputKind::Focus, b"\x1b[<0;10;3m")], "clamped to the new grid");
+
+    // Without a grid at all, the same release names no cell and is not sent.
+    t.focus();
+    t.take();
+    t.cx.simulate_mouse_down(cell_from(origin, 4, 1), MouseButton::Left, none);
+    assert_eq!(t.sent(), "\x1b[<0;5;2M");
+    t.owner(|owner, _, _| owner.input.set_grid_origin(None));
+    t.cx.update(|window, cx| window.blur(cx));
+    t.draw();
+    assert_eq!(t.take(), []);
 }
 
 // ---- input kinds (WP M1-22) ----------------------------------------------------------------------
