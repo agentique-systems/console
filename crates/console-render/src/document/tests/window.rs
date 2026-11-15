@@ -90,9 +90,52 @@ fn a_clamped_block_range_becomes_the_views_own() {
     // A scroll by a row stays inside it; one by many blocks moves it, within the limit.
     view.scroll_by(ROW as i64);
     assert_eq!(idle_windows(&mut view, 3), vec![]);
+    // A range the view moves to is asked for in full: a range can come back smaller for
+    // blocks the daemon no longer holds, so a cut range is no proof of the daemon's limit.
     view.scroll_by(20 * 5 * ROW as i64);
     let request = window_of(&mut view);
+    assert_eq!(request.window, Some(range(62, 80)));
+    // Cut again: the view asks once more, for what fits six blocks, and is quiet then.
+    let response = pb::DocumentSetWindowResponse { window: Some(range(62, 67)), cols: COLS };
+    view.apply_window_response(&request, &response).unwrap();
+    let request = window_of(&mut view);
     assert_eq!(request.window, Some(range(69, 73)));
+    view.apply_window_response(&request, &granted(&request)).unwrap();
+    assert_eq!(idle_windows(&mut view, 50), vec![]);
+}
+
+/// The daemon resolves a range to the blocks it holds: a range whose end block it removed
+/// comes back smaller, and the removal may reach the view after the response. That is not
+/// the daemon's limit: the next range the view moves to is asked for in full.
+#[test]
+fn a_range_cut_by_a_removal_does_not_bound_the_next_window() {
+    let mut view = hundred(8);
+    view.scroll_to_offset(50 * 5 * ROW);
+    let request = window_of(&mut view);
+    assert_eq!(request.window, Some(range(42, 59)));
+    // Block 59 is gone at the daemon; its removal is still on the way.
+    let response = pb::DocumentSetWindowResponse { window: Some(range(42, 58)), cols: COLS };
+    view.apply_window_response(&request, &response).unwrap();
+    assert_eq!(view.subscribe_request().window, Some(range(42, 58)));
+    // It covers what is on screen: nothing is asked again, and the removal changes nothing.
+    assert_eq!(idle_windows(&mut view, 20), vec![]);
+    view.apply_delta(&delta(1, vec![removed(59)])).unwrap();
+    assert_eq!(idle_windows(&mut view, 20), vec![]);
+
+    // Twenty blocks further on, the view asks for the whole window it wants: the visible
+    // blocks (71 and 72 now that 59 is gone) and eight on each side, 18 blocks, not 17.
+    view.scroll_by(20 * 5 * ROW as i64);
+    let request = window_of(&mut view);
+    assert_eq!(request.window, Some(range(63, 80)));
+    view.apply_window_response(&request, &granted(&request)).unwrap();
+    assert_eq!(idle_windows(&mut view, 20), vec![]);
+
+    // So is a window back at the range that was cut, once the view no longer wants that
+    // very range: here the one it wants now that block 59 is gone.
+    view.scroll_by(-20 * 5 * ROW as i64);
+    let request = window_of(&mut view);
+    assert_eq!(request.window, Some(range(42, 60)));
+    view.validate().unwrap();
 }
 
 #[test]
@@ -439,6 +482,65 @@ fn a_daemon_that_starts_over_for_ever_is_given_up_on() {
     assert_eq!(request.last_seq, 3);
     view.apply_subscribe(&snapshot(40, vec![info(7, 1)])).unwrap();
     assert_eq!((view.sync_state(), order(&view)), (SyncState::Live, vec![bid(7)]));
+}
+
+/// The comment on `DocumentSubscribeResponse` (clarified 2026-11-15): after an internal
+/// inconsistency the daemon may send a subscriber that has gone live a new snapshot, page 0
+/// under the id of the original subscribe request. The view takes it as any snapshot on the
+/// same connection, and it is not a restart of the snapshot the view installed before.
+#[test]
+fn a_live_view_takes_a_resync_snapshot_like_any_snapshot() {
+    let verified =
+        |n: u64, rows: u64| pb::BlockInfo { trust: pb::Trust::Verified as i32, ..info(n, rows) };
+    let mut view = subscribed(3, vec![verified(1, 20), info(2, 1)]);
+    view.apply_delta(&delta(4, vec![opened(info(3, 2), Some(2))])).unwrap();
+    assert!(view.set_collapsed(bid(1), Some(true)));
+    view.apply_delta(&delta(5, vec![lost(1)])).unwrap();
+    assert_eq!(view.sync_state(), SyncState::Live);
+    let (restarts, epoch) = (view.stats().snapshot_restarts, view.trust_epoch());
+
+    // Page 0 of the new snapshot. Nothing shows before its last page, and the view stays
+    // live meanwhile (the daemon sends no delta between the pages).
+    view.apply_subscribe(&page(9, 0, 3, vec![verified(1, 20)], true)).unwrap();
+    assert_eq!(view.stats().snapshot_restarts, restarts, "not a restart of the first one");
+    assert_eq!((order(&view), view.last_seq()), (vec![bid(1), bid(2), bid(3)], 5));
+    assert_eq!(view.sync_state(), SyncState::Live);
+    assert_eq!(idle(&mut view, 3).iter().filter(|r| matches!(r, Request::Subscribe(_))).count(), 0);
+    // Started over while paging: that is a restart, of this snapshot.
+    view.apply_subscribe(&page(9, 0, 3, vec![verified(1, 20)], true)).unwrap();
+    assert_eq!(view.stats().snapshot_restarts, restarts + 1);
+    view.apply_subscribe(&page(9, 1, 3, vec![info(3, 2), verified(4, 1)], false)).unwrap();
+
+    // It replaces the state, as any snapshot does.
+    assert_eq!(order(&view), vec![bid(1), bid(3), bid(4)]);
+    assert_eq!((view.last_seq(), view.sync_state()), (9, SyncState::Live));
+    assert_eq!(view.stats().rejected_messages, 0);
+    // On the same connection that lost verification: clamped, and still lost. (`info`
+    // claims `Verified` too: all three blocks of the snapshot are clamped.)
+    assert!(view.verification_lost().is_some());
+    for n in [1, 3, 4] {
+        assert_eq!(view.block(bid(n)).unwrap().trust, Trust::Unverified, "block {n}");
+    }
+    assert_eq!(view.stats().trust_clamped, 3);
+    // Block 2 left: the trust epoch moves.
+    assert_ne!(view.trust_epoch(), epoch);
+    // The user's choice stays with the block.
+    assert_eq!(view.collapse_choice(bid(1)), Some(true));
+    assert!(view.hidden_rows(bid(1)).is_some());
+    // The stream goes on after it.
+    assert_eq!(view.apply_delta(&delta(10, vec![removed(4)])), Ok(DeltaOutcome::Applied));
+    view.validate().unwrap();
+
+    // Each resync has the bound of a snapshot of its own: the count starts from zero.
+    for n in 0..=u64::from(MAX_SNAPSHOT_RESTARTS) {
+        view.apply_subscribe(&page(20, 0, 2, vec![info(n, 1)], true)).unwrap();
+    }
+    view.apply_subscribe(&page(20, 1, 2, vec![info(50, 1)], false)).unwrap();
+    assert_eq!((view.last_seq(), view.sync_state()), (20, SyncState::Live));
+    let refused = (0..=u64::from(MAX_SNAPSHOT_RESTARTS) + 1)
+        .map(|n| view.apply_subscribe(&page(30, 0, 2, vec![info(n, 1)], true)))
+        .find(Result::is_err);
+    assert_eq!(refused, Some(Err(ViewError::SnapshotRestarts { limit: MAX_SNAPSHOT_RESTARTS })));
 }
 
 #[test]

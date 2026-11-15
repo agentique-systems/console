@@ -237,8 +237,12 @@
 //!   closed blocks (a reconnect sends `layout_cols` 0, so it does).
 //! - **Limits of the daemon (contract C-1.4).** The view asks for at most [`MAX_COLS`]
 //!   columns. A window response names the window and the width in effect; when they are
-//!   not what was asked for they become the view's own, and the view does not ask for more
-//!   again on that connection ([`DocumentView::apply_window_response`]). An absent or empty
+//!   not what was asked for they become the view's own and the refused window is not asked
+//!   for again ([`DocumentView::apply_window_response`]). A width or a tail that was cut is
+//!   the daemon's limit, and no more is asked for on that connection. A block range that
+//!   comes back shorter may be the daemon's limit or blocks it no longer holds: the view
+//!   asks for what fits it only while it still wants that range, and for a range it moves
+//!   to in full. An absent or empty
 //!   window in effect is a valid answer (the request named no block the daemon holds): the
 //!   width is taken, the request is settled, no block's rows are pushed until the next
 //!   window request, and the view fetches what it shows and asks again when it wants a
@@ -251,7 +255,10 @@
 //!   [`Truncated::fallback_text`] says when it is not what was sent.
 //! - **Snapshot restarts (contract C-1.4).** Page 0 while pages are pending starts the
 //!   snapshot over: the pages held are dropped. More than [`MAX_SNAPSHOT_RESTARTS`] for one
-//!   subscribe request are refused ([`ViewError::SnapshotRestarts`]).
+//!   snapshot are refused ([`ViewError::SnapshotRestarts`]). A page 0 that reaches a live
+//!   view (a **resync** the daemon sends after an internal inconsistency, under the original
+//!   request id) begins a new snapshot, taken as any snapshot on the same connection; it is
+//!   not a restart, and its own restarts count from zero.
 //! - **Memory (spec §5.6).** Block metadata is kept for every block, up to
 //!   [`ViewLimits::max_blocks`] (355 bytes per block as measured, index entry included). Its
 //!   strings are capped per block ([`MAX_KIND_ID_BYTES`], [`MAX_COMMAND_BYTES`],

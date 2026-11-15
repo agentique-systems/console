@@ -369,8 +369,19 @@ pub struct DocumentView {
     /// The window requests made on this connection that have no response yet, oldest first,
     /// each with its width: at most `MAX_WINDOWS_IN_FLIGHT`.
     windows_in_flight: VecDeque<(Window, u32)>,
-    /// The most blocks the daemon was seen to give a window on this connection.
+    /// The most blocks the daemon gives a window on this connection, as a tail it cut shows
+    /// (a tail is cut for the daemon's limit only). Every window asked for is sized by it.
     window_cap: Option<u32>,
+    /// The last block range the view asked for in full that the daemon cut, and how many
+    /// blocks it gave. A range is not cut for the daemon's limit only: the daemon resolves
+    /// a range to the blocks it holds, and a block that is gone there may not be gone here
+    /// yet. So this does not bound the windows the view moves to: it sizes only the windows
+    /// asked for while the view still wants that range, and how near the edge of the window
+    /// in effect the visible blocks may come before it moves. A grant of more blocks drops
+    /// it.
+    range_cut: Option<(Window, u32)>,
+    /// The window last asked for sized by `range_cut`, not in full.
+    capped_ask: Option<Window>,
     /// The window the view asked for last that the daemon answered with another one. It is
     /// not asked for again on this connection.
     cut_window: Option<Window>,
@@ -443,6 +454,8 @@ impl DocumentView {
             window_dirty: false,
             windows_in_flight: VecDeque::new(),
             window_cap: None,
+            range_cut: None,
+            capped_ask: None,
             cut_window: None,
             alt_screen: None,
             alt_revision: 0,
@@ -830,6 +843,8 @@ impl DocumentView {
         self.subscribe_cols = None;
         self.windows_in_flight.clear();
         self.window_cap = None;
+        self.range_cut = None;
+        self.capped_ask = None;
         self.cut_window = None;
         self.cols_cap = None;
         self.adopt_cols(effective_cols(self.asked_cols, None));
@@ -862,6 +877,16 @@ impl DocumentView {
     ///   restarts for one subscribe request the next one is refused with
     ///   [`ViewError::SnapshotRestarts`] like any malformed response, so a daemon that
     ///   restarts for ever ends in [`SyncState::Failed`] after two rounds.
+    ///
+    ///   **A resync** (contract C-1.4, the comment on `DocumentSubscribeResponse` clarified
+    ///   2026-11-15): after an internal inconsistency the daemon may send a view that is
+    ///   live a new snapshot, page 0 under the id of the original subscribe request. It is
+    ///   taken as any snapshot on the same connection: the view stays live and shows what it
+    ///   has until the last page, which replaces the state (labels clamped while the
+    ///   document is sticky-unverified, the user's collapse choices kept). It is not a
+    ///   restart: the count of restarts is per snapshot being collected, and starts from
+    ///   zero whenever a snapshot is installed or a replay taken, so a resync's own
+    ///   restarts have the bound above to themselves.
     ///
     ///   Rows and measured heights of blocks whose revision, row count, and kind of layout
     ///   (active or closed) did not change are kept, and so are the user's collapse choices
@@ -1928,10 +1953,14 @@ impl DocumentView {
     /// - **A clamped window** (the window differs from the request's): when the view still
     ///   has the window it asked for, the one in effect becomes its own (it is what
     ///   [`subscribe_request`](Self::subscribe_request) names from then on). The view does
-    ///   not ask for the refused window again, and when the response shows how many blocks
-    ///   the daemon gives (fewer tail blocks than asked for, or a shorter block range) it
-    ///   asks for no more than that from then on, with a smaller margin. So a daemon that
-    ///   clamps is asked once, not once per frame.
+    ///   not ask for the refused window again. Fewer tail blocks than asked for are the
+    ///   daemon's limit: the view asks for no more than that from then on, with a smaller
+    ///   margin. A shorter block range is not proof of a limit (the daemon resolves a range
+    ///   to the blocks it holds, and a removal may reach the view after the response): the
+    ///   view asks for what fits that many blocks only while it still wants the range that
+    ///   was cut, and asks for a range it moves to in full; a grant of more blocks forgets
+    ///   the cut. So a daemon that clamps is asked once or twice per window, not once per
+    ///   frame.
     ///
     /// - **No window** (absent, or the empty one): a valid answer. The request named no
     ///   block the daemon holds (a block was removed meanwhile, or the range was reversed),
@@ -2000,14 +2029,6 @@ impl DocumentView {
             self.cut_window = Some(asked);
             return Ok(());
         };
-        if given == asked {
-            if self.cut_window == Some(asked) {
-                // The daemon gives it now.
-                self.cut_window = None;
-            }
-            return Ok(());
-        }
-        self.cut_window = Some(asked);
         let blocks = |window: Window| match window {
             Window::Tail(blocks) => Some(blocks),
             Window::Range(first, last) => {
@@ -2015,10 +2036,38 @@ impl DocumentView {
                 u32::try_from(last.checked_sub(first)?.saturating_add(1)).ok()
             }
         };
+        if given == asked {
+            if self.cut_window == Some(asked) {
+                // The daemon gives it now.
+                self.cut_window = None;
+            }
+            // More blocks than a range that was cut had: whatever made that one smaller
+            // (the daemon's limit, or blocks it no longer held), it bounds nothing now.
+            if let (Some((_, cut)), Some(got)) = (self.range_cut, blocks(given))
+                && got > cut
+            {
+                self.range_cut = None;
+            }
+            return Ok(());
+        }
+        self.cut_window = Some(asked);
         if let (Some(wanted), Some(got)) = (blocks(asked), blocks(given))
             && got < wanted
         {
-            self.window_cap = Some(got.max(1));
+            let got = got.max(1);
+            match asked {
+                // A tail is cut for the daemon's limit only.
+                Window::Tail(_) => self.window_cap = Some(got),
+                // A range that was itself sized by the cut of another: that cut stands, with
+                // the smaller count.
+                Window::Range(..) if self.capped_ask == Some(asked) => {
+                    if let Some((_, cut)) = &mut self.range_cut {
+                        *cut = got;
+                    }
+                }
+                // A range asked for in full (see `range_cut`).
+                Window::Range(..) => self.range_cut = Some((asked, got)),
+            }
         }
         if self.window == asked {
             self.window = given;
@@ -2323,18 +2372,30 @@ impl DocumentView {
     /// row does not move it.
     ///
     /// What the daemon was seen to give bounds what is asked for
-    /// ([`apply_window_response`](Self::apply_window_response)): no more blocks than a
-    /// clamped window had (the margin shrinks to fit), and never again the window the
-    /// daemon last answered with another one.
+    /// ([`apply_window_response`](Self::apply_window_response)): no more blocks than a tail
+    /// it cut had (the margin shrinks to fit), never again the window the daemon last
+    /// answered with another one, and, while the view still wants a range the daemon cut,
+    /// no more blocks than it gave for that range. A range the view moves to is asked for in
+    /// full.
     fn update_window(&mut self, visible: &VisibleRange) {
         let len = self.index.len();
         let wanted = match (visible.first(), visible.last()) {
             (Some(first), Some(last)) if !self.viewport.follow_output => {
-                let room = self
-                    .window_cap
-                    .map_or(usize::MAX, |cap| (cap as usize).saturating_sub(last - first + 1) / 2);
-                let margin = self.limits.margin_blocks.min(room);
-                let half = margin / 2;
+                // The margin that fits `cap` blocks around the visible ones.
+                let fits = |cap: Option<u32>| {
+                    let room = cap.map_or(usize::MAX, |cap| {
+                        (cap as usize).saturating_sub(last - first + 1) / 2
+                    });
+                    self.limits.margin_blocks.min(room)
+                };
+                // In full: within the limit a tail showed. Tight: within a range cut too.
+                let full = fits(self.window_cap);
+                let cut = self.range_cut.map(|(_, blocks)| blocks);
+                let tight = fits(match (self.window_cap, cut) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                });
+                let half = tight / 2;
                 let covered = match self.window {
                     Window::Range(from, to) => {
                         match (self.index.index_of(from), self.index.index_of(to)) {
@@ -2350,8 +2411,22 @@ impl DocumentView {
                 if covered {
                     None
                 } else {
-                    subscription_window(&self.index, visible, margin)
-                        .map(|(from, to)| Window::Range(from, to))
+                    // A window the view moves to is asked for in full. While the view still
+                    // wants the range the daemon cut, it asks for what fits the blocks the
+                    // daemon gave instead.
+                    let range = |margin| {
+                        subscription_window(&self.index, visible, margin)
+                            .map(|(from, to)| Window::Range(from, to))
+                    };
+                    let wanted = range(full);
+                    match self.range_cut {
+                        Some((cut, _)) if wanted == Some(cut) => {
+                            let capped = range(tight);
+                            self.capped_ask = capped;
+                            capped
+                        }
+                        _ => wanted,
+                    }
                 }
             }
             (first, _) => {

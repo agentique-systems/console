@@ -77,7 +77,7 @@ fn act() -> impl Strategy<Value = Act> {
             |(block, rewrite, grow, announce, cursor)| Act::Write { block, rewrite, grow, announce, cursor }
         ),
         3 => (0usize..8, 0usize..9).prop_map(|(block, rows)| Act::Reflow { block, rows }),
-        4 => (0usize..8, 0usize..4, any::<bool>())
+        6 => (0usize..8, 0usize..4, any::<bool>())
             .prop_map(|(block, push, rows_first)| Act::Finish { block, push, rows_first }),
         3 => (0usize..8).prop_map(|block| Act::Remove { block }),
         3 => (0usize..8).prop_map(|block| Act::ScrollToTop { block }),
@@ -140,6 +140,9 @@ enum Step {
     Chrome(u64),
     /// The daemon's debounce is over: a width the view asked for takes effect.
     Settle,
+    /// After an internal inconsistency the daemon sends a live subscriber a new snapshot,
+    /// under the id of its original subscribe request (contract C-1.4, a resync).
+    Resync,
 }
 
 fn step() -> impl Strategy<Value = Step> {
@@ -162,6 +165,7 @@ fn step() -> impl Strategy<Value = Step> {
             .prop_map(|(block, choice)| Step::Collapse { block, choice }),
         1 => (0u64..40).prop_map(Step::Chrome),
         4 => Just(Step::Settle),
+        1 => Just(Step::Resync),
     ]
 }
 
@@ -210,6 +214,8 @@ struct Session {
     stale_pushes: u32,
     /// Blocks that closed and kept rows the view held for them while they were active.
     kept_at_close: u32,
+    /// Snapshots a live view took from a resync.
+    resyncs: u32,
 }
 
 /// The alt screen without its revision.
@@ -509,6 +515,31 @@ impl Session {
             }
             Step::Chrome(seed) => self.view.set_default_chrome(test_chrome(*seed)),
             Step::Settle => self.daemon.settle(),
+            Step::Resync => {
+                if self.view.is_live() {
+                    let pages = self.daemon.snapshot_pages(self.per_page);
+                    let order_before = order(&self.view);
+                    let restarts = self.view.stats().snapshot_restarts;
+                    for (number, response) in pages.iter().enumerate() {
+                        let last = number + 1 == pages.len();
+                        self.watching_alt(usize::from(last), |session| {
+                            session
+                                .view
+                                .apply_subscribe(response)
+                                .expect("a correct daemon's resync is accepted");
+                        });
+                        // Live all along, and nothing of it shows before its last page.
+                        assert_eq!(self.view.sync_state(), SyncState::Live);
+                        assert!(last || order(&self.view) == order_before);
+                    }
+                    // Its first page is not a restart; its own restarts are.
+                    let counted = self.view.stats().snapshot_restarts - restarts;
+                    assert_eq!(counted, u64::from(self.daemon.restarts));
+                    assert_eq!(self.view.last_seq(), self.daemon.seq);
+                    self.sent = self.daemon.seq;
+                    self.resyncs += 1;
+                }
+            }
         }
         self.view.validate().unwrap();
         assert_heights_fresh(&self.view);
@@ -602,6 +633,8 @@ struct Reached {
     kept_at_close: u64,
     /// Fallback texts held, summed over a run's messages.
     fallback_texts: u64,
+    /// Snapshots a live view took from a resync.
+    resyncs: u64,
 }
 
 /// What a session is played with, besides its steps.
@@ -682,6 +715,7 @@ fn converge(steps: &[Step], setup: Setup) -> Result<Reached, TestCaseError> {
         chosen: 0,
         stale_pushes: 0,
         kept_at_close: 0,
+        resyncs: 0,
     };
     for step in steps {
         session.run(step);
@@ -775,6 +809,7 @@ fn converge(steps: &[Step], setup: Setup) -> Result<Reached, TestCaseError> {
         stale_pushes: u64::from(session.stale_pushes),
         kept_at_close: u64::from(session.kept_at_close),
         fallback_texts: 0,
+        resyncs: u64::from(session.resyncs),
     })
 }
 
@@ -828,6 +863,7 @@ fn the_session_generator_reaches_every_recovery_path() {
         sessions.chosen += u64::from(reached.chosen > 0);
         sessions.stale_pushes += u64::from(reached.stale_pushes > 0);
         sessions.kept_at_close += u64::from(reached.kept_at_close > 0);
+        sessions.resyncs += u64::from(reached.resyncs > 0);
         sessions.snapshots += u64::from(reached.snapshots > 0);
         sessions.gaps += u64::from(reached.gaps > 0);
         sessions.duplicates += u64::from(reached.duplicates > 0);
@@ -872,6 +908,8 @@ fn the_session_generator_reaches_every_recovery_path() {
     // And blocks that close at the view's width with a patch on the revision it holds, and
     // keep rows it held for the active block (the clarified rule on `RowsDelta.cols`).
     assert!(sessions.kept_at_close >= 3, "{sessions:?}");
+    // And live views that take a resync snapshot from the daemon.
+    assert!(sessions.resyncs >= 10, "{sessions:?}");
 }
 
 // ---- hostile messages (test 5) ----------------------------------------------------------

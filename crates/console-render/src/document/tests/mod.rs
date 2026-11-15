@@ -881,6 +881,15 @@ impl Daemon {
             }
             return (vec![replay(request.last_seq)], request.last_seq);
         }
+        (self.snapshot_pages(per_page), self.seq)
+    }
+
+    /// The document as a snapshot for the subscriber's width, in pages of `per_page` blocks,
+    /// started over [`Daemon::restarts`] times after its first page. What a subscribe
+    /// request is answered with when it is not replayed, and what the publisher sends a live
+    /// subscriber after an internal inconsistency (a resync, under the id of the original
+    /// request, contract C-1.4); the deltas after [`Daemon::seq`] follow it.
+    pub fn snapshot_pages(&self, per_page: usize) -> Vec<pb::DocumentSubscribeResponse> {
         let infos: Vec<pb::BlockInfo> =
             self.blocks.iter().map(|b| at_width(&b.info, self.cols)).collect();
         let total = infos.len() as u64;
@@ -902,7 +911,7 @@ impl Daemon {
             pb::DocumentSubscribeResponse { more: true, alt_screen: None, ..pages[0].clone() };
         let mut responses = vec![first; self.restarts as usize];
         responses.append(&mut pages);
-        (responses, self.seq)
+        responses
     }
 
     /// Answers a window request (contract C-1.4) as the publisher does.
