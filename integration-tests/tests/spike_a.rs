@@ -143,7 +143,7 @@ const CASES: &[Case] = &[
     },
     Case {
         name: "f_background",
-        what: "Background output arriving at the next prompt: present once, not in the finished block that started it, in a prompt or between-commands block (§5.3, §5.5 item 5).",
+        what: "Background output arriving at the next prompt: present once, not in the finished block that started it, in a prompt or between-commands block (prompt level: the open command's region), and the next command's output starts with its own (prompt level: after what arrived while the shell waited, kept in place, and the echo) (§5.3, §5.5 item 5, ADR-021 §2).",
         run: cases::f_background,
         needs: Needs::Nothing,
         limit: LIMIT,
@@ -152,7 +152,7 @@ const CASES: &[Case] = &[
     },
     Case {
         name: "g_nested",
-        what: "A nested shell (PowerShell: bash; bash: pwsh; cmd: Windows PowerShell) printing open-channel prompt markers: the outer command stays one finished block, only one outer prompt follows, inner blocks nest below it and are unverified (§5.4 rules 2-3, ADR-021 §1).",
+        what: "A nested shell (PowerShell: bash; bash: pwsh; cmd: Windows PowerShell) printing open-channel prompt markers: the outer command stays one finished block, only one outer prompt follows (prompt level: with the command block its input start opened, active, empty, with the cursor in its region), inner blocks nest below it and are unverified (§5.4 rules 2-3, ADR-021 §1-2).",
         run: nested,
         needs: Needs::Inner(cases::nested_inner),
         limit: LONG,

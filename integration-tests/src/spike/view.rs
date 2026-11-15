@@ -253,7 +253,7 @@ impl DocView {
     /// `max_rows` rows of each.
     pub fn dump(&self, max_rows: usize) -> String {
         let mut text = String::new();
-        let _ = writeln!(
+        let _ = write!(
             text,
             "segmentation: {:?} depth {} alt_screen {}; size {}x{}; revision {}",
             self.seg.phase,
@@ -263,6 +263,12 @@ impl DocView {
             self.size.1,
             self.revision
         );
+        match self.cursor_block.and_then(|block| self.position(block)) {
+            Some(position) => {
+                let _ = writeln!(text, "; cursor #{position}");
+            }
+            None => text.push('\n'),
+        }
         for (index, block) in self.blocks.iter().enumerate() {
             let parent = block
                 .parent

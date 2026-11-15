@@ -4,6 +4,7 @@
 use console_blocks::SegPhase;
 use console_domain::{BlockId, BlockKind, BlockLifecycle, ExitInfo, Trust};
 use console_integration_tests::spike::fixture::Live;
+use console_integration_tests::spike::judge;
 use console_integration_tests::spike::shells::{Machine, Shell};
 use console_integration_tests::spike::view::{BlockView, DocView};
 
@@ -31,16 +32,7 @@ impl Dialect {
     }
 }
 
-/// What the session can report (spec §5.4 table; ADR-021 §2 for prompt level).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Level {
-    /// Prompt, input, output, end, command line, exit code, all on the verified channel.
-    Full,
-    /// cmd: prompt boundaries and cwd, unverified; command blocks open at the input start.
-    Prompt,
-    /// No integration.
-    Plain,
-}
+pub use console_integration_tests::spike::judge::Level;
 
 /// A command that was typed and has ended.
 pub struct Ran {
@@ -214,32 +206,11 @@ impl Ctx {
     }
 
     /// The trimmed, non-blank rows of a command's output, without the echo of the typed line
-    /// that a prompt-level shell's output region holds (ADR-021 consequences).
+    /// that a prompt-level shell's output region holds (ADR-021 consequences;
+    /// [`judge::output`]).
     pub fn output(&self, doc: &DocView, id: BlockId, typed: &[&str]) -> Vec<String> {
-        let mut rows = Vec::new();
-        for block in doc.descendants(id) {
-            for row in &block.rows {
-                let text = row.text.trim();
-                if text.is_empty() {
-                    continue;
-                }
-                if self.level == Level::Prompt && echo_of(text, typed) {
-                    continue;
-                }
-                rows.push(text.to_owned());
-            }
-        }
-        rows
+        judge::output(doc, id, typed, self.level)
     }
-}
-
-/// Whether `row` is the echo of one of the typed lines (cmd shows them in the output, after
-/// the prompt or after `More?`).
-fn echo_of(row: &str, typed: &[&str]) -> bool {
-    typed.iter().any(|line| {
-        let line = line.trim();
-        !line.is_empty() && (row == line || row.ends_with(line) || row.starts_with("More?"))
-    })
 }
 
 /// Every block whose trimmed row equals `text`, with the count.
