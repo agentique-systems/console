@@ -8,7 +8,8 @@ build is pending; the default build compiles for `aarch64-apple-darwin`.
 
 Lead decision (2026-11-15): libghostty-vt accepted provisionally, on two conditions: (a) the
 output path stops being the M-08 bottleneck, (b) the suite passes on Linux through EC2.
-Status of (a) at the end of "Throughput"; (b) pending.
+Round 2 (bulk read) met (a) for plain text; round 3 built the three styled-path steps the lead
+asked for (end of "Throughput"). (b) pending.
 
 ## Result
 
@@ -20,10 +21,10 @@ suite of 59 cases on Windows MSVC.
 | Conformance (59 cases, same suite) | **55** | **58** |
 | Grapheme clustering (§5.7 requirement) | no: a ZWJ family emoji takes 6 cells | yes: 2 cells |
 | Idle 80×24 instance: process resident / commit | +101 KiB / 2,143 KiB Rust heap | +17 KiB / 1,552 KiB reserved, 0.3 KiB Rust heap |
-| After a 48-line command, 80×24: process resident | +2,033 KiB | +172 KiB |
+| After a 48-line command, 80×24: process resident | +2,033 KiB | +171–172 KiB |
 | Parser and screen alone (plain text, alternate screen) | 75–111 MiB/s | 756–961 MiB/s |
-| Whole emulator stage, plain text 80×24 (optimized package) | 23–44 MiB/s | 109–110 MiB/s |
-| Whole emulator stage, SGR-heavy text (optimized package) | 34–51 MiB/s | 47–52 MiB/s |
+| Whole emulator stage, plain text 80×24 (optimized package, round 3) | 45–46 MiB/s | 126–129 MiB/s |
+| Whole emulator stage, SGR-heavy text (optimized package, round 3) | 50–54 MiB/s | 58–59 MiB/s |
 | `cargo deny check licenses` | ok | ok (`--all-features`) |
 | Extra toolchain | none | Zig 0.17.1 (399 MB), one 213 s library build per target |
 
@@ -38,9 +39,9 @@ output-path cost, and follow-ups below.
 | `cargo xtask vt` | `xtask/src/vt.rs` | Downloads into `%LOCALAPPDATA%\console-dev\vt` (`$XDG_CACHE_HOME`/`$HOME/.cache` elsewhere), verifies SHA-256 before extracting, runs `zig build -Demit-lib-vt -Doptimize=ReleaseFast --system <deps>` (Zig fetches nothing), installs `lib/`, `include/`, and a stamp. `--target`, `--print-dir`, `--zig-only` |
 | Bootstrap | `xtask/src/bootstrap.rs` | Item `zig 0.17.1 (libghostty-vt)`: present, or downloaded and verified |
 | Link step | `crates/console-terminal/build.rs` | Feature `ghostty` only: links the stamped library; never downloads. Missing library: fails with "Run `cargo xtask vt --target <t>` once" |
-| Binding | `src/ghostty/ffi.rs` | Hand-written from the pinned headers: 28 functions and the structs. Tests check every struct size and field offset, every enum value, and the style-flag bits against the linked library's type manifest (`ghostty_type_json`) |
+| Binding | `src/ghostty/ffi.rs` | Hand-written from the pinned headers: 29 functions and the structs. Tests check every struct size and field offset, every enum value, and the style-flag bits against the linked library's type manifest (`ghostty_type_json`) |
 | Cell layout | `src/ghostty/layout.rs` | Reads the packed `GhosttyCell` layout from the manifest at run time and refuses one it does not understand; a test pins the 1.0.1 layout so a moved pin fails loudly |
-| Backend | `src/ghostty/mod.rs` | `VtScreen` over the C ABI. Rows are read in bulk: one render-state update captures the screen and, with an overscan request, the scrolled-off rows; each row is one array of packed cells decoded in Rust. Only styles (once per id per row) and multi-codepoint clusters need extra calls. Scrollback is read in batches within one `feed` call and always before a sequence that can change it. XTVERSION answers `Console 0.1.0` |
+| Backend | `src/ghostty/mod.rs` | `VtScreen` over the C ABI. Rows are read in bulk: one render-state update captures the screen and, with an overscan request, the scrolled-off rows; each row is one array of packed cells decoded in Rust. Only styles and multi-codepoint clusters need extra calls; a style is read once per page and id within one update (the page is a grid reference's `node`, looked up only on a cache miss), and a row's fields come from one `ghostty_render_state_row_get_multi` call. Scrollback is read in batches within one `feed` call and always before a sequence that can change it. XTVERSION answers `Console 0.1.0` |
 | Adapter | `src/emulator.rs` | `Emulator<S>`: feed in order (in slices of up to 64 KiB, split only around ED 2/ED 3); output as logical lines with style runs; `Cleared` markers for ED 2/ED 3 on the primary screen; `finish_run` (screen rows out, screen cleared, modes kept); screen updates with changed rows, held during DEC 2026; bounded feeding and line length |
 | Reply filter | `src/replies.rs` | Allow-list of reply shapes (CPR, DSR, DA1/2/3, DECRQM, kitty flags, numeric size reports, XTVERSION). Drops every OSC reply, DECRQSS, XTGETTCAP, ENQ answerback |
 | Suite | `src/conformance.rs` | 59 cases through the adapter, run for both libraries; property tests |
@@ -90,10 +91,12 @@ Property tests (300 random VT streams each unless noted): any split gives the sa
 output, and replies (both libraries); marker-scanner transparency (600, alacritty);
 libghostty-vt incremental row conversion equals a full re-read; the bulk decoding equals
 `ghostty_cell_get` field by field for every visible cell; scrollback rows read in bulk equal the
-same rows read cell by cell. Further libghostty-vt tests: a 10,000-row reflow (beyond the overscan
+same rows read cell by cell, and so do the visible rows. Further libghostty-vt tests: styled
+output whose scrollback spans two or more pages in one update reads the same in bulk (styles
+cached across rows) as cell by cell; a 10,000-row reflow (beyond the overscan
 limit) keeps every row in order; rows waiting in the library survive RIS, ED 2, ED 3, and screen
 switches within one feed call; XTVERSION. `windows nextest -p console-terminal --features
-ghostty`: 192 passed, 0 failed. The direct dependents (`console-blocks`, `console-mux`,
+ghostty`: 193 passed, 0 failed. The direct dependents (`console-blocks`, `console-mux`,
 `consoled`), which use the unchanged `VtScreen` API: clippy clean, 588 tests passed (one earlier
 run had one failure, `console-mux` `concurrent_clients_are_written_whole_and_in_sequence_order`;
 it passed four times alone and in the full rerun; it uses none of the code changed here).
@@ -122,8 +125,8 @@ profiles are the same as in the first measurement; the diagnostic line (the back
 |---|---|---|
 | Idle 80×24: Rust heap / process resident | 2,142.6 KiB / +101 KiB | 0.3 KiB / +16.6–17.8 KiB |
 | Idle 200×50: Rust heap / process resident | 2,523.7 KiB / +489–491 KiB | 0.3 KiB / +12.0–12.6 KiB |
-| After 48 lines (80×24): Rust heap / resident | 4,048.8 KiB / +2,033 KiB | 1.7 KiB / +171.6–172.4 KiB |
-| After 100 lines (200×50): Rust heap / resident | 7,242.4 KiB / +3,629–5,341 KiB | 3.1 KiB / +634.5–639.1 KiB |
+| After 48 lines (80×24): Rust heap / resident | 4,048.8 KiB / +2,033 KiB | 1.8 KiB / +171.1–172.3 KiB |
+| After 100 lines (200×50): Rust heap / resident | 7,242.4 KiB / +5,340 KiB | 3.2 KiB / +635.2–637.6 KiB |
 | Library's own report (pages, both screens) | — | 1,552 KiB reserved, 388 KiB "resident" (counts whole pages) |
 | Flat under sustained output | yes (`tests/bounded.rs`) | yes: pages unchanged after 50,000 more lines |
 
@@ -141,19 +144,21 @@ off for that package) and `--config 'profile.dev.package."*".opt-level=3'`, 32 M
 `--release`. libghostty-vt itself is always Zig `ReleaseFast`. Pairs are two runs; the
 machine's load changed between runs (see the alacritty spread).
 
-| Input | Profile | `alacritty_terminal` first / final | libghostty-vt first / final |
+| Input | Profile | `alacritty_terminal` first / round 2 / round 3 | libghostty-vt first / round 2 / round 3 |
 |---|---|---|---|
-| Plain text, 80×24, output taken | dev | 4.9 / 5.4, 5.6 | 5.2 / 30.9, 30.7 |
-| SGR-heavy lines | dev | 5.3 / 7.2, 7.0 | 6.4 / 15.7, 15.8 |
-| TUI frames, 120×40, alternate screen | dev | 11.1 / 13.2, 13.4 | 76.6 / 125.1, 125.4 |
-| Plain text, 80×24, output taken | optimized | 34.0, 42.2 / 23.1, 35.2 | 23.4, 23.4 / **109.7, 108.8** |
-| SGR-heavy lines | optimized | 41.1, 42.2 / 34.4, 50.3 | 27.0, 29.6 / **47.4, 51.7** |
-| TUI frames | optimized | 74.8, 80.8 / 64.3, 87.2 | 175.5, 177.6 / 188.7, 219.4 |
-| Plain text on the alternate screen (parser and screen only) | optimized | 94.4, 107.9 / 74.5, 102.9 | 915.7, 935.5 / 830.8, 756.1 |
-| Diagnostic: plain text, backend alone | optimized | — / 41.5, 44.4 | — / 112.6, 109.0 |
+| Plain text, 80×24, output taken | dev | 4.9 / 5.4, 5.6 / 5.4, 5.5 | 5.2 / 30.9, 30.7 / 34.7, 33.6 |
+| SGR-heavy lines | dev | 5.3 / 7.2, 7.0 / 7.0, 6.3 | 6.4 / 15.7, 15.8 / 15.0, 14.9 |
+| TUI frames, 120×40, alternate screen | dev | 11.1 / 13.2, 13.4 / 12.9, 12.5 | 76.6 / 125.1, 125.4 / 123.2, 126.6 |
+| Plain text, 80×24, output taken | optimized | 34.0, 42.2 / 23.1, 35.2 / 45.5, 46.1 | 23.4, 23.4 / 109.7, 108.8 / **126.3, 127.7** |
+| SGR-heavy lines | optimized | 41.1, 42.2 / 34.4, 50.3 / 53.6, 53.8 | 27.0, 29.6 / 47.4, 51.7 / **57.9, 57.7** |
+| TUI frames | optimized | 74.8, 80.8 / 64.3, 87.2 / 91.9, 93.0 | 175.5, 177.6 / 188.7, 219.4 / 228.2, 231.1 |
+| Plain text on the alternate screen (parser and screen only) | optimized | 94.4, 107.9 / 74.5, 102.9 / 109.3, 107.5 | 915.7, 935.5 / 830.8, 756.1 / 984.1, 992.0 |
+| Diagnostic: plain text, backend alone | optimized | — / 41.5, 44.4 / 49.5, 49.2 | — / 112.6, 109.0 / 131.5, 126.9 |
 
 The dev-profile "first" numbers are one run (the alternate-screen input did not exist yet).
-Dev profile, final code, alternate screen: alacritty 11.7, 11.4; libghostty-vt 891.4, 907.5 MiB/s.
+Dev profile, alternate screen: alacritty 11.7, 11.4 (round 2), 11.3, 11.5 (round 3);
+libghostty-vt 891.4, 907.5 (round 2), 955.1, 964.0 (round 3) MiB/s. `alacritty_terminal`'s code
+did not change in round 3, yet its numbers rose 12–30 %: the machine was quieter.
 
 How libghostty-vt's plain-text number moved, optimized package, two runs per step (all changes
 are in Console's code; inputs unchanged):
@@ -165,29 +170,42 @@ are in Console's code; inputs unchanged):
 | Batched harvest; adapter feeds 64 KiB slices; overscan only as needed | 38.4, 38.5 | 36.0, 39.9 | 172 KiB |
 | One-pass row conversion; one-row lines moved, not copied | 41.2, 50.6 | 40.6, 42.2 | 172 KiB |
 | Runs of narrow one-codepoint cells appended at once | 91.0, 83.4 | 54.4, 53.1 | 172 KiB |
-| Characters appended in place; masks hoisted; ASCII shortcut (final) | 109.7, 108.8 | 47.4, 51.7 | 172 KiB |
+| Characters appended in place; masks hoisted; ASCII shortcut (round 2) | 109.7, 108.8 | 47.4, 51.7 | 172 KiB |
+| Styles cached across rows of a page; one call per row; scratch reused (round 3) | 126.3, 127.7 | 57.9, 57.7 | 171–172 KiB |
+
+Because the machine's load moved between those runs, round 3 was also measured as an
+interleaved A/B in one session (round-2 code, round-3 code, round-2, round-3; only
+`src/ghostty/` differs):
+
+| Code | Plain | SGR-heavy | TUI | `alacritty_terminal` plain in the same run |
+|---|---|---|---|---|
+| Round 2 (0028fba) | 118.9, 130.0 | 53.8, 58.5 | 219.7, 233.6 | 42.3, 44.2 |
+| Round 3 (9659cac) | 128.7, 127.6 | 57.9, 59.0 | 235.7, 227.9 | 45.6, 46.2 |
+
+The three styled-path steps change the numbers by a few percent at most, inside the spread of
+the runs. Most of the standalone round-2 → round-3 gain was the quieter machine. In the dev
+profile the cross-row cache costs slightly more than it saves for SGR-heavy text (15.7/15.8 →
+15.0/14.9). The later failure-path change (d7c55e6) touches only the error path.
 
 Where the time goes, from a timed run of the bulk path before the fast paths (plain text,
 637 ms in all): the library's render-state updates 17 ms, `vt_write` 56 ms, Console's row
-conversion 499 ms. The fast paths cut the conversion. What remains per row: five calls to read
-the row (iterator, position, row value, wrap flag, cell array), the row's two allocations, and for
-styled text one style lookup per distinct style per row (populate the row's cells, select the
-column, read the style), which is why SGR-heavy text stays near 50 MiB/s.
+conversion 499 ms. The fast paths cut the conversion. After round 3 a row costs three calls
+(next row, one multi-field read, the wrap flag) plus its two output allocations; styled text adds
+a page lookup and a style read only on a cache miss. The A/B shows that the per-row calls and
+style reads were not what bounds SGR-heavy text in this build; that remaining cost was not
+located further (no profiler on this machine, and further timing was out of this round's scope).
 
-**Condition (a), measured:** the emulator stage for plain text runs at 109–110 MiB/s in the
-optimized-package profile, about twice M-08's 50 MB/s and below the ~150 MiB/s the lead named as
-comfortable; for SGR-heavy text it runs at 47–52 MiB/s, at M-08 itself. Not met for styled
-output. Next steps, not built: cache styles across rows of one page (the render state's row
-identity tells which rows share a page), read row metadata with `ghostty_render_state_row_get_multi`,
-and reuse row buffers. A release build (LTO, one codegen unit) was not allowed here and would
-change all numbers.
+**Condition (a), measured:** in the optimized-package profile the emulator stage runs plain text
+at 126–129 MiB/s (about 2.5× M-08's 50 MB/s, about 2.8× `alacritty_terminal` in the same runs) and
+SGR-heavy text at 58–59 MiB/s (just above M-08, 1.1× `alacritty_terminal`). A release build (LTO, one
+codegen unit) was not allowed here and would change all numbers.
 
-### Live screen updates (spec §7.4 kind 3), optimized package, final code
+### Live screen updates (spec §7.4 kind 3), optimized package, round 3
 
 | | `alacritty_terminal` | libghostty-vt |
 |---|---|---|
-| 80×24: full / one changed row | 32.6–48.1 µs / 22.1–29.0 µs | 16.8–23.2 µs / 4.9–9.0 µs |
-| 200×50: full / one changed row | 135.5–152.0 µs / 107.3–147.4 µs | 50.6–61.1 µs / 11.4–12.5 µs |
+| 80×24: full / one changed row | 28.2–30.3 µs / 20.8–21.5 µs | 15.9–16.2 µs / 5.0 µs |
+| 200×50: full / one changed row | 113.9–116.7 µs / 102.3–102.8 µs | 46.6–46.8 µs / 11.4–11.9 µs |
 
 libghostty-vt's render state reports changed rows, so an update converts only those; the
 `alacritty_terminal` backend reads every row (its damage tracking is not used).
@@ -228,6 +246,10 @@ libghostty-vt 1.0.1 through its C ABI:
   or ED 3; the adapter recognizes those two sequences itself (`EraseScanner`).
 - It answers DECRQSS and reports colours the program set; the reply filter drops both.
 - Grapheme clustering (mode 2027) is off by default; Console makes it the reset default.
+- Style ids are page-local. The render-state row id contains the page internally, but the
+  header declares its contents opaque, so Console identifies a row's page by the `node` of a
+  grid reference (documented as "the internal storage page that holds the cell"), compared for
+  equality only and only within one update.
 - The handle is a raw pointer, so the backend is not `Send`; the headers describe use from
   another thread under a lock, so `Send` could be asserted after review.
 - No defect found by this suite, the property tests, or the bounded-memory test.
@@ -264,12 +286,13 @@ Why: it meets §5.7's grapheme-clustering requirement; more of the suite passes 
 no library defect found; memory per instance is an order of magnitude lower; its parser is about
 9× faster and its dirty rows make live-screen updates cheap; the build is one pinned, verified,
 offline step, and the licence gate passes. With the bulk read its plain-text output path is
-already 2.5–4.7× faster than `alacritty_terminal`'s in the same build.
+about 2.8× faster than `alacritty_terminal`'s in the same runs, and its styled-text path is on
+par (1.1×).
 
-Open before M1 relies on it: styled output at about 50 MiB/s (condition (a) above); Linux
-evidence (condition (b)); a Zig toolchain and a 3.5-minute library build per target and machine
-(CI needs the Zig pin or a prebuilt library via `CONSOLE_VT_LIB_DIR`); `unsafe` blocks in
-one module (40 in production code, each with its SAFETY comment), under independent review.
+Open before M1 relies on it: styled output just above M-08 (58–59 MiB/s, condition (a) above);
+Linux evidence (condition (b)); a Zig toolchain and a 3.5-minute library build per target and
+machine (CI needs the Zig pin or a prebuilt library via `CONSOLE_VT_LIB_DIR`); `unsafe` blocks in
+one module (38 in production code, each with its SAFETY comment), under independent review.
 
 If Linux shows a blocker, the fallback stays `alacritty_terminal` (D-03), which still builds and
 passes 55 of 59 behind the same adapter.
