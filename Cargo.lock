@@ -1131,6 +1131,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "console-kernel"
+version = "0.1.0"
+dependencies = [
+ "console-domain",
+ "console-pty",
+ "getrandom 0.4.3",
+ "proptest",
+ "subtle",
+ "tempfile",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
 name = "console-mux"
 version = "0.1.0"
 dependencies = [

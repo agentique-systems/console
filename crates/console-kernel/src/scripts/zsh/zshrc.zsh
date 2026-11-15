@@ -1,0 +1,129 @@
+# Console kernel for zsh, file 3 of 4: $ZDOTDIR/.zshrc (interactive shells). Loads the user's
+# .zshrc, then installs the kernel loop. Written for Console. Licence: MIT OR Apache-2.0.
+#
+# zsh has no hook that runs at the top level, so the loop drives zsh's own line reader: the
+# zle-line-init widget, which runs when zsh starts reading a command line, waits for the next
+# Run on the channel, puts its text into the buffer and accepts it. zsh then executes the line
+# exactly as a typed one (global scope, aliases, history expansion and history). Keys are
+# never read from the terminal for it. preexec writes the start marker; the last precmd
+# function writes the end marker with the status. The prompt is kept empty. Ctrl-C ends the
+# command; zsh goes back to its read loop, and the widget waits for the next Run.
+
+__ck_chain .zshrc
+
+if [[ -n $__ck_hello_token ]]; then
+  # One line to the host.
+  __ck_send() {
+    print -r -u $__ck_out -- "$1"
+  }
+
+  # REPLY: $1 as a text field, with the bytes percent-encoded that the framing needs encoded.
+  __ck_enc() {
+    local s=$1
+    s=${s//\%/%25}
+    s=${s// /%20}
+    s=${s//$'\n'/%0A}
+    s=${s//$'\r'/%0D}
+    s=${s//$'\t'/%09}
+    REPLY="=$s"
+  }
+
+  # REPLY: the text of the text field $1 (every %XX as its byte).
+  __ck_dec() {
+    setopt localoptions extendedglob nomultibyte
+    local s=${1#=}
+    REPLY=${s//(#b)%([[:xdigit:]](#c2))/${(#):-0x$match[1]}}
+  }
+
+  # Keeps the prompt empty and this function the last of the precmd functions, then ends the
+  # run in progress (or says hello the first time).
+  __ck_precmd() {
+    local s=$?
+    __ck_user_ps1=$PS1 __ck_user_rps1=${RPS1-}
+    PS1='' PS2='' RPS1='' RPROMPT=''
+    if [[ ${precmd_functions[-1]-} != __ck_precmd ]]; then
+      precmd_functions=(${precmd_functions:#__ck_precmd} __ck_precmd)
+    fi
+    if [[ -n $__ck_running ]]; then
+      __ck_running=
+      print -rn -- $'\e]7711;E;'"$__ck_run_id;$__ck_run_token;$s"$'\e\\'
+      __ck_enc "$PWD"
+      __ck_send "finished $__ck_run_id $s $REPLY"
+    elif [[ -z $__ck_said_hello ]]; then
+      __ck_said_hello=1
+      if [[ -n $__ck_user_zdotdir_set || $__ck_user_zdotdir != $HOME ]]; then
+        export ZDOTDIR=$__ck_user_zdotdir
+      else
+        unset ZDOTDIR
+      fi
+      __ck_enc "$ZSH_VERSION"
+      __ck_send "hello k0 zsh $REPLY full add-history,render-prompt"
+      print -rn -- $'\e]7711;H;'"$__ck_hello_token"$'\e\\'
+    fi
+  }
+
+  # The kernel loop's read step.
+  __ck_line_init() {
+    local line
+    local -a f
+    __ck_enc "$PWD"
+    __ck_send "ready $REPLY"
+    while IFS= read -r -u $__ck_in line; do
+      f=(${(s: :)line})
+      case ${f[1]-} in
+        run)
+          [[ ${f[2]-} =~ '^[0-9a-f-]{36}$' && ${f[3]-} =~ '^[0-9a-f]{32}$' && ${f[4]-} == =* ]] || continue
+          __ck_run_id=$f[2] __ck_run_token=$f[3]
+          __ck_dec "$f[4]"
+          BUFFER=$REPLY
+          CURSOR=$#BUFFER
+          __ck_pending=1
+          zle .accept-line
+          return
+          ;;
+        add-history)
+          __ck_dec "${f[2]-=}"
+          print -s -- "$REPLY"
+          ;;
+        render-prompt)
+          __ck_enc "${(%)__ck_user_ps1}"
+          __ck_send "prompt ${f[2]-0} $REPLY"
+          ;;
+        complete)
+          __ck_enc ''
+          __ck_send "completions ${f[2]-0} $REPLY"
+          ;;
+        is-complete)
+          __ck_send "completeness ${f[2]-0} unknown"
+          ;;
+      esac
+    done
+    # The channel has ended: the host is gone.
+    exit 0
+  }
+
+  # Spec 4.4 item 4: drops the terminal input nobody read, counts its bytes, and writes the
+  # start marker.
+  __ck_preexec() {
+    [[ -n $__ck_pending ]] || return 0
+    __ck_pending=
+    setopt localoptions nomultibyte
+    local junk n=0
+    while read -r -s -t 0 -k 1 junk; do
+      (( n += ${#junk} ))
+    done
+    __ck_running=1
+    print -rn -- $'\e]7711;S;'"$__ck_run_id;$__ck_run_token;$n"$'\e\\'
+  }
+
+  autoload -Uz add-zsh-hook
+  add-zsh-hook precmd __ck_precmd
+  add-zsh-hook preexec __ck_preexec
+  zle -N zle-line-init __ck_line_init
+  unsetopt PROMPT_SP PROMPT_CR 2>/dev/null
+  PROMPT_EOL_MARK=''
+  unset zle_bracketed_paste
+  __ck_running=
+  __ck_said_hello=
+  __ck_pending=
+fi

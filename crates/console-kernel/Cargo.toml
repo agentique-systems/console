@@ -1,0 +1,23 @@
+[package]
+name = "console-kernel"
+description = "Kernel integration: kernel channel messages, in-band run markers, tokens, and bootstrap plans with the integration script of each shell (spec §4.3, §4.4)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+console-domain.workspace = true
+getrandom.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+console-pty.workspace = true
+proptest.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true
