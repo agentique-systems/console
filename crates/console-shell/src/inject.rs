@@ -77,7 +77,8 @@ pub struct InjectionRequest<'a> {
     /// which the caller writes [`InjectionPlan::files`]: a per-user directory that carries
     /// [`INTEGRATION_VERSION`](crate::INTEGRATION_VERSION) in its path (ADR-008 decision 5).
     /// Required for every shell: with a relative or non-UTF-8 directory the plan is
-    /// [`IntegrationLevel::None`] (see [`plan_injection`]).
+    /// [`IntegrationLevel::None`] (see [`plan_injection`], also for `\…`, which Windows
+    /// resolves against the current drive).
     pub integration_dir: &'a Path,
 }
 
@@ -163,16 +164,19 @@ impl fmt::Debug for InjectionPlan {
 /// The plan is [`IntegrationLevel::None`] — program and arguments exactly as requested, no
 /// environment, no files — for an unknown shell, for arguments that are not known to leave
 /// the shell interactive (`-c`, a script file, `-Command`, `-File`, …), and for an
-/// `integration_dir` that is not an absolute UTF-8 path.
+/// `integration_dir` that is not a rooted UTF-8 path (below).
 ///
 /// **A relative or non-UTF-8 `integration_dir` is refused for every shell**, PowerShell and
 /// cmd included, although their plans write no file or only an optional one: the directory
 /// is a precondition of the request ([`InjectionRequest::integration_dir`]), and a caller that
 /// passes another one gets one answer for every shell, `IntegrationLevel::None`, instead of
 /// a plan whose files it cannot place. The directory is never resolved against a current
-/// directory: this function reads no process state. "Absolute" is judged by the text (`/…`,
-/// `\…`, `X:\…`, `X:/…`), so a POSIX directory planned on Windows for WSL2 is absolute;
-/// `""`, `scripts`, `./scripts`, `~/scripts`, `C:` and `C:scripts` are not.
+/// directory: this function reads no process state. What is accepted is judged by the text:
+/// a rooted path, `/…`, `\…`, `X:\…` or `X:/…`, so a POSIX directory planned on Windows for
+/// WSL2 is accepted; `""`, `scripts`, `./scripts`, `~/scripts`, `C:` and `C:scripts` are not.
+/// On Windows `\…` is rooted but **not absolute**: it is drive-relative, and names a directory
+/// on the current drive of whichever process opens it (`\\server\share\…`, a UNC path, is
+/// absolute). A Windows caller passes a drive-qualified or UNC directory.
 ///
 /// The request's environment must already be free of reserved variables: see
 /// [`is_reserved_env`] for what the session host strips and sets, and
@@ -193,10 +197,11 @@ pub fn plan_injection(req: &InjectionRequest<'_>) -> InjectionPlan {
     planned.unwrap_or_else(|| InjectionPlan::unchanged(req))
 }
 
-/// The integration directory as text, if it is absolute and UTF-8.
+/// The integration directory as text, if it is rooted and UTF-8.
 ///
-/// "Absolute" is judged by the text, not by the host's rules: the directory may belong to
-/// another environment (a POSIX path planned on Windows for WSL2).
+/// "Rooted" is judged by the text, not by the host's rules: the directory may belong to
+/// another environment (a POSIX path planned on Windows for WSL2). On Windows a rooted `\…`
+/// is drive-relative, not absolute (see [`plan_injection`]).
 fn integration_dir<'a>(req: &InjectionRequest<'a>) -> Option<&'a str> {
     let dir = req.integration_dir.to_str()?;
     let bytes = dir.as_bytes();

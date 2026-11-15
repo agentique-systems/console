@@ -3199,6 +3199,63 @@ fn views(engine: &mut Engine) -> Views {
     }
 }
 
+/// What a resize to another size cannot change unannounced (STATUS F-62, F-65): a new width
+/// changes how every open block is read, which the worker announces itself; every block's
+/// entry, the alt-screen context, and the rows of every block that was closed before the call,
+/// laid out at one fixed width, stay as they were (spec §5.3: closed blocks are final).
+#[derive(Debug, Clone, PartialEq)]
+struct Fixed {
+    blocks: Vec<BlockEntry>,
+    alt_screen: Option<AltScreen>,
+    alt_screen_bytes: u64,
+    closed: Vec<(BlockId, Option<u64>, Option<Vec<Row>>)>,
+}
+
+/// [`Fixed`] with the rows of the blocks in `closed` read `cols` wide.
+fn fixed(engine: &mut Engine, cols: u16, closed: &[BlockId]) -> Fixed {
+    Fixed {
+        blocks: engine.document().blocks().cloned().collect(),
+        alt_screen: engine.document().alt_screen(),
+        alt_screen_bytes: engine.document().alt_screen_bytes(),
+        closed: closed
+            .iter()
+            .map(|&id| (id, engine.row_count(id, cols), engine.rows(id, cols, 0, u32::MAX)))
+            .collect(),
+    }
+}
+
+/// The checks of a resize that changed the size (STATUS F-65): the closed blocks are the same
+/// at the old width whatever the call appended; with no event at all, nothing of [`Fixed`]
+/// changed; and on the alt screen, whose rows a client reads at the new size, the call says so
+/// with `AltScreenRowsChanged`.
+fn check_resize(
+    engine: &mut Engine,
+    before: &Fixed,
+    old_cols: u16,
+    sync_before: bool,
+    events: &[EngineEvent],
+) -> Result<(), TestCaseError> {
+    let closed: Vec<BlockId> = before.closed.iter().map(|(id, ..)| *id).collect();
+    let after = fixed(engine, old_cols, &closed);
+    prop_assert_eq!(&after.closed, &before.closed, "a resize changed a closed block's rows");
+    for entry in before.blocks.iter().filter(|entry| entry.envelope.lifecycle.is_closed()) {
+        let now = after.blocks.iter().find(|now| now.envelope.id == entry.envelope.id);
+        prop_assert_eq!(now, Some(entry), "a resize changed a closed block's entry");
+    }
+    if sync_before || engine.modes().synchronized_update {
+        return Ok(());
+    }
+    if events.is_empty() {
+        prop_assert_eq!(&after, before, "a resize appended no event but changed the document");
+    }
+    if engine.alt_screen_rows().is_some() {
+        let hinted =
+            events.iter().any(|event| matches!(event.kind, EventKind::AltScreenRowsChanged { .. }));
+        prop_assert!(hinted, "a resize on the alt screen without an alt-screen hint: {:?}", events);
+    }
+    Ok(())
+}
+
 /// Position and visibility of a cursor: what "a cursor move or visibility change" is about.
 fn place(cursor: &CursorState) -> (u16, u16, bool) {
     (cursor.row, cursor.col, cursor.visible)
@@ -3355,12 +3412,23 @@ proptest! {
                     let before = views(&mut rig.engine);
                     let sync = rig.engine.modes().synchronized_update;
                     let size = rig.engine.size();
+                    let closed: Vec<BlockId> = before
+                        .blocks
+                        .iter()
+                        .filter(|entry| entry.envelope.lifecycle.is_closed())
+                        .map(|entry| entry.envelope.id)
+                        .collect();
+                    let fixed_before = fixed(&mut rig.engine, size.0, &closed);
                     rig.engine.resize(*cols, *rows, now, &mut events);
-                    // A new width changes how every block is read; the worker announces that
-                    // to subscribers itself ("How the worker drives it"). The same size must
-                    // change nothing unannounced.
-                    let compare = rig.engine.size() == size;
-                    check_call(&mut rig.engine, &before, sync, &events, "resize", compare)?;
+                    // A new width changes how every open block is read; the worker announces
+                    // that to subscribers itself ("How the worker drives it"), so the whole
+                    // view is compared only when the size stayed; otherwise what a new size
+                    // cannot change is ([`check_resize`]).
+                    let resized = rig.engine.size() != size;
+                    check_call(&mut rig.engine, &before, sync, &events, "resize", !resized)?;
+                    if resized {
+                        check_resize(&mut rig.engine, &fixed_before, size.0, sync, &events)?;
+                    }
                     events.clear();
                 }
             }
