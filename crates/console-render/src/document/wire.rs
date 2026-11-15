@@ -182,6 +182,44 @@ pub(super) fn lost_reason(reason: i32) -> VerificationLostReason {
     }
 }
 
+/// A subscription window (spec §6.5), as the view keeps it and as the wire carries it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Window {
+    /// The newest `n` blocks.
+    Tail(u32),
+    /// A fixed block range, inclusive.
+    Range(BlockId, BlockId),
+}
+
+/// Reads a window. Only an id that is not an id is an error.
+pub(super) fn window(window: &pb::ViewportWindow) -> Result<Window, ViewError> {
+    if window.follow_tail {
+        return Ok(Window::Tail(window.tail_blocks));
+    }
+    Ok(Window::Range(
+        block_id("window.first_block", &window.first_block)?,
+        block_id("window.last_block", &window.last_block)?,
+    ))
+}
+
+/// Writes a window.
+pub(super) fn window_message(window: Window) -> pb::ViewportWindow {
+    match window {
+        Window::Tail(blocks) => pb::ViewportWindow {
+            first_block: Vec::new(),
+            last_block: Vec::new(),
+            follow_tail: true,
+            tail_blocks: blocks,
+        },
+        Window::Range(first, last) => pb::ViewportWindow {
+            first_block: first.to_bytes().to_vec(),
+            last_block: last.to_bytes().to_vec(),
+            follow_tail: false,
+            tail_blocks: 0,
+        },
+    }
+}
+
 /// Reads a cursor.
 pub(super) fn cursor(cursor: &pb::Cursor) -> CursorData {
     let shape = match pb::CursorShape::try_from(cursor.shape) {

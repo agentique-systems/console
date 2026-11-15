@@ -118,20 +118,28 @@ fn a_gap_is_detected_and_nothing_of_the_delta_is_applied() {
 #[test]
 fn a_replay_after_a_gap_converges_to_the_full_stream() {
     let mut daemon = history();
-    let full = applied(&daemon, 10);
     for lost in 1..=9u64 {
         let mut view = applied(&daemon, lost - 1);
         // Delta `lost` never arrives; the one after it reveals the gap.
         let outcome = view.apply_delta(&daemon.delta(lost + 1));
         assert_eq!(outcome, Ok(DeltaOutcome::Gap { expected: lost, got: lost + 1 }));
         let request = subscribe_of(&mut view);
+        // The view says which width its counts are for: its own when it holds a closed
+        // block, none when it holds none. Only then does the daemon announce the closed
+        // blocks again after the replay, in one more delta (contract C-1.4).
+        let closed = order(&view).iter().any(|id| view.block(*id).unwrap().lifecycle.is_closed());
+        assert_eq!(request.layout_cols, if closed { COLS } else { 0 });
+        let (seq_before, announced_before) = (daemon.seq, daemon.announcements);
         let (responses, resume) = daemon.subscribe(&request, 2);
         assert_eq!((responses.len(), responses[0].snapshot, resume), (1, false, lost - 1));
+        assert_eq!(daemon.announcements - announced_before, u32::from(!closed));
+        assert_eq!(daemon.seq - seq_before, u64::from(!closed));
         view.apply_subscribe(&responses[0]).unwrap();
         assert!(view.is_live());
         for seq in resume + 1..=daemon.seq {
             assert_eq!(view.apply_delta(&daemon.delta(seq)), Ok(DeltaOutcome::Applied));
         }
+        let full = applied(&daemon, daemon.seq);
         assert_same(&view, &full);
         assert_matches(&view, &daemon, true);
         assert_eq!(view.alt_screen(), full.alt_screen());

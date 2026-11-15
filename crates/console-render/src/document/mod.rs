@@ -3,7 +3,7 @@
 //!
 //! A [`DocumentView`] is the "subscription coordinator → presentation models" stage of the
 //! rendering pipeline (spec §7.2). It applies the daemon's subscribe responses and delta
-//! stream (`session.proto`, contract C-1.3), keeps the metadata of every block and a bounded
+//! stream (`session.proto`, contract C-1.4), keeps the metadata of every block and a bounded
 //! cache of rows near the viewport, drives the [`HeightIndex`](crate::HeightIndex) and the
 //! [`Viewport`](crate::Viewport), and says what to ask the daemon for. It performs no I/O and
 //! knows nothing about GPUI: the UI paints the [`FramePlan`] it is handed, and the transport
@@ -23,6 +23,8 @@
 //! apply_delta(&mut self, &pb::DocumentDelta) -> Result<DeltaOutcome, ViewError>
 //! apply_rows(&mut self, now, &pb::BlockRowsRequest, &pb::BlockRowsResponse) -> Result<(), ViewError>
 //! fetch_failed(&mut self, now, &pb::BlockRowsRequest)
+//! apply_window_response(&mut self, &pb::DocumentSetWindowRequest, &pb::DocumentSetWindowResponse)
+//!     -> Result<(), ViewError>
 //! connection_reset(&mut self)
 //!
 //! // from the UI
@@ -30,8 +32,9 @@
 //! next_wakeup(&self) -> Option<Duration>            // when to draw a frame without input
 //! sync_state(&self) -> SyncState    // Live | Subscribing | AwaitingSnapshot | Failed
 //! set_layout(&mut self, cols, row_height, key)      set_viewport_height(&mut self, height)
+//! set_default_chrome(&mut self, estimate: impl Fn(&BlockView, collapsed: bool) -> u64)
 //! set_measured(&mut self, block, revision, height) -> bool
-//! set_expanded(&mut self, block, expanded) -> bool
+//! set_collapsed(&mut self, block, Option<bool>) -> bool   set_expanded(&mut self, block, bool) -> bool
 //! scroll_by(&mut self, delta: i64)   scroll_to_offset(&mut self, top)   scroll_to_end(&mut self)
 //! restore_viewport(&mut self, anchor: ScrollAnchor, follow_output: bool)
 //!
@@ -40,8 +43,10 @@
 //! row(block, row) -> Option<&RowData>                   cursor(block) -> Option<CursorData>
 //! cursor_block() -> Option<BlockId>
 //! hidden_rows(block) -> Option<Range<u64>>              alt_screen() -> Option<&AltScreenView>
+//! collapsible(block) -> bool                            collapse_choice(block) -> Option<bool>
 //! index() -> &HeightIndex    viewport() -> &Viewport    viewport_mut() -> &mut Viewport
 //! last_seq() -> u64   is_live() -> bool   subscribe_request() -> pb::DocumentSubscribeRequest
+//! cols() -> u32       layout_cols() -> u32
 //! verification_lost() -> Option<VerificationLostReason>    trust_epoch() -> u64
 //! stats() -> ViewStats   memory() -> MemoryReport   block_visits() -> u64
 //! row_cache_bytes() -> usize   inflight_fetches() -> usize
@@ -67,7 +72,7 @@
 //! for request in &plan.requests {
 //!     match request {
 //!         Request::Subscribe(_message) => { /* send; response → apply_subscribe */ }
-//!         Request::SetWindow(_message) => { /* send */ }
+//!         Request::SetWindow(_message) => { /* send; response → apply_window_response */ }
 //!         Request::FetchRows(_message) => { /* send; response → apply_rows */ }
 //!     }
 //! }
@@ -81,13 +86,19 @@
 //!
 //! # What the UI does each frame
 //!
+//! 0. Once, and again whenever the font or the theme changes: give the view an estimate for
+//!    the chrome of blocks it has not laid out yet, with
+//!    [`DocumentView::set_default_chrome`]. A header is then on screen in the same frame as
+//!    its block, and a block that is a header and nothing else has a height at all.
 //! 1. Apply everything that arrived since the last frame: `apply_subscribe`, `apply_delta`,
-//!    `apply_rows`, in the order it arrived.
+//!    `apply_rows`, `apply_window_response`, in the order it arrived.
 //! 2. Apply the user's input: `scroll_by`, `set_layout`, `set_viewport_height`,
-//!    `set_expanded`.
+//!    `set_collapsed`.
 //! 3. Call [`DocumentView::frame`] once. Hand [`FramePlan::requests`] to the transport. Paint
-//!    [`FramePlan::alt_screen`] when it is `Some`, otherwise the blocks of
-//!    [`FramePlan::visible`] at `top - top_offset`, with the rows in `loaded`.
+//!    [`FramePlan::alt_screen`] when it is `Some` (what was derived from it is current while
+//!    [`AltScreenView::revision`] stands), otherwise the blocks of [`FramePlan::visible`] at
+//!    `top - top_offset`, with the rows in `loaded`. Offer the collapse action where
+//!    [`VisibleRows::collapsible`] is true.
 //! 4. Report the height of every block it laid out whose `measured` is false with
 //!    [`DocumentView::set_measured`].
 //! 5. Arm **one** timer for [`DocumentView::next_wakeup`] (cancel it when that is `None`).
@@ -114,8 +125,10 @@
 //!
 //! # What the transport does
 //!
-//! - Sends every [`Request`] once, in order. [`Request::Subscribe`] and
-//!   [`Request::FetchRows`] have responses; `SetWindow`'s carries nothing.
+//! - Sends every [`Request`] once, in order. Each has a response.
+//! - Hands a `DocumentSetWindowResponse` to `apply_window_response` **together with its
+//!   request**, in its place among the deltas: the row counts that follow it are for the
+//!   width it names.
 //! - Hands a `BlockRowsResponse` to `apply_rows` **together with its request**, and calls
 //!   `fetch_failed` when a fetch gets an error or no reply: a fetch that is never settled
 //!   holds one of the [`ViewLimits::max_inflight_fetches`] slots. Each request is settled
@@ -153,9 +166,52 @@
 //!   id makes a message malformed.
 //! - **Rows and revisions (spec §7.2 "revision keys").** The rows the view holds for a block
 //!   are always of the block's current revision. A `rows` op patches them when they are of
-//!   its `base_revision` and drops them first when they are not. A delta that raises a
-//!   block's revision without bringing its rows there (a `block_changed` alone: reflow,
-//!   compaction when the block finishes) drops the block's rows; they are fetched again.
+//!   its `base_revision` and drops them first when they are not. A patch that **stands
+//!   alone** (`base_revision == revision`, contract C-1.4) applies whatever revision the
+//!   view holds and replaces the block's rows from its `first_row` to the end: the rows it
+//!   lists are stored, the rows after them are dropped, the rows before it stay when they
+//!   are of that revision. (So an op that stands alone and only moves the cursor names
+//!   `first_row == row_count`.) A delta that raises a block's revision without bringing its
+//!   rows there (a `block_changed` alone) drops the block's rows; they are fetched again.
+//! - **Rows and widths (spec §5.5 item 6, §6.3; contract C-1.4).** A block is laid out at
+//!   one width: a **closed** block (finished or interrupted) at the view's,
+//!   [`DocumentView::cols`]; the **active** block at the PTY's, which the wire calls 0. The
+//!   rows the view holds for a block are always for that width:
+//!   - A `rows` op is stored only when its `cols` is the block's layout width. Otherwise its
+//!     rows are discarded and counted ([`ViewStats::discarded_row_deltas`]): no error, no
+//!     snapshot. The op's revision and row count are taken (when the revision is new; the
+//!     count is then the other width's, an estimate), the block's rows are dropped, and the
+//!     frame asks for them at the view's width like any missing row. An op for another
+//!     width at the revision the view holds is no news and changes nothing.
+//!   - **Which lifecycle counts.** A `rows` op is judged against the lifecycle its block has
+//!     **when the whole delta has been applied**, wherever in the delta the op stands
+//!     (deltas are atomic: no other state of the block is ever shown). So in the delta that
+//!     closes a block, the block is a closed block for all of that delta's `rows` ops,
+//!     before and after the `block_changed`: its last PTY-width rows (`cols` 0) are not
+//!     stored, and rows for the view's width are. A daemon that sends
+//!     `block_changed(finished)` and the wrapped rows in one delta, in either order, leaves
+//!     no frame in which the block is blank.
+//!   - A block that changes between active and closed without rows for its new width in
+//!     the same delta (or by a snapshot) loses its rows: nothing says the PTY had the
+//!     view's width.
+//!   - A new width drops every row ([`DocumentView::set_layout`]); a row response is stored
+//!     only when its request was made at the view's width. So rows laid out for the width
+//!     before a resize are never shown, whichever way they arrive.
+//! - **Row counts and widths (contract C-1.4, `layout_cols`).** The count of a closed block
+//!   is for the width the daemon laid this subscriber's blocks out at when it sent the
+//!   count, which the view knows from the responses to its own requests; or for the view's
+//!   width when it came with rows for it. [`DocumentView::layout_cols`] is the view's width
+//!   when every closed block's count is for it, and 0 otherwise; a subscribe request
+//!   carries it, so that a daemon answering with a replay announces closed blocks again
+//!   only when it must. After a width change the counts are stale until the daemon has
+//!   announced each closed block again or its rows were fetched.
+//! - **Limits of the daemon (contract C-1.4).** The view asks for at most [`MAX_COLS`]
+//!   columns. A window response names the window and the width in effect; when they are
+//!   not what was asked for they become the view's own, and the view does not ask for more
+//!   again on that connection ([`DocumentView::apply_window_response`]).
+//! - **Snapshot restarts (contract C-1.4).** Page 0 while pages are pending starts the
+//!   snapshot over: the pages held are dropped. More than [`MAX_SNAPSHOT_RESTARTS`] for one
+//!   subscribe request are refused ([`ViewError::SnapshotRestarts`]).
 //! - **Memory (spec §5.6).** Block metadata is kept for every block, up to
 //!   [`ViewLimits::max_blocks`] (334 bytes per block as measured, index entry included). Its
 //!   strings are capped per block ([`MAX_KIND_ID_BYTES`], [`MAX_COMMAND_BYTES`],
@@ -181,16 +237,25 @@
 //!   count, the way it is shown, the width, or the layout key changes. What the layout added
 //!   to the rows (header, padding) is remembered per block and is part of every later
 //!   estimate, so a block that grows keeps its place between a delta and the next layout.
+//!   Until a block is measured for the first time that part is the UI's estimate
+//!   ([`DocumentView::set_default_chrome`]), or nothing when the UI gave none. Whatever
+//!   height replaces another, the content at the viewport's top edge and above it stays
+//!   where it is.
 //! - **Cursor.** At most one block holds the cursor: the newest claim wins.
-//! - **Auto-collapse (spec §4.6).** A closed block with more rows than
+//! - **Collapse (spec §4.6).** A closed block with more rows than
 //!   [`ViewLimits::collapse_limit_rows`] is shown as a head preview, one row for the hidden
-//!   rows, and a tail preview, until it is expanded.
+//!   rows, and a tail preview. The user's choice overrides the rule in both directions and
+//!   stays with the block through deltas and snapshots ([`DocumentView::set_collapsed`]):
+//!   any closed block with more rows than the previews show can be collapsed
+//!   ([`DocumentView::collapsible`], [`VisibleRows::collapsible`]). Rows are requested for
+//!   what is shown.
 //! - **Clear (spec §5.5 item 4).** `scroll_block_to_top` goes to
 //!   [`Viewport::scroll_block_to_top`](crate::Viewport::scroll_block_to_top): the block is at
 //!   the top edge; when less than a viewport of content follows it, the viewport keeps
 //!   following and the space below is blank.
 //! - **Alt screen (spec §5.7).** Kept beside the block list; never in the height index. A
-//!   snapshot carries it in full.
+//!   snapshot carries it in full. [`AltScreenView::revision`] rises exactly when its size,
+//!   a row, or the cursor changes.
 //! - **Faulty peers.** No message can make the view panic or hold more than the limits
 //!   above: see [`ViewError`], [`ViewStats`], and [`MemoryReport`]. And none can show a block
 //!   as verified in a document whose session lost its verified channel: see below.
@@ -280,9 +345,10 @@ mod wire;
 
 pub use types::{
     AltScreenView, BlockView, ColorData, CursorData, CursorShapeData, DeltaOutcome,
-    FETCH_RETRY_BASE, FETCH_RETRY_MAX, FramePlan, MAX_ALT_SCREEN_ROWS, MAX_COMMAND_BYTES,
-    MAX_KIND_ID_BYTES, MAX_PATH_BYTES, MAX_ROW_BYTES, MemoryReport, Request, RowData, RunData,
-    SyncState, Truncated, VerificationLostReason, ViewError, ViewLimits, ViewStats, VisibleRows,
+    FETCH_RETRY_BASE, FETCH_RETRY_MAX, FramePlan, MAX_ALT_SCREEN_ROWS, MAX_COLS, MAX_COMMAND_BYTES,
+    MAX_KIND_ID_BYTES, MAX_PATH_BYTES, MAX_ROW_BYTES, MAX_SNAPSHOT_RESTARTS, MemoryReport, Request,
+    RowData, RunData, SyncState, Truncated, VerificationLostReason, ViewError, ViewLimits,
+    ViewStats, VisibleRows,
 };
 pub use view::DocumentView;
 

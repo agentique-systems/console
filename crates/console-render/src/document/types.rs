@@ -37,6 +37,15 @@ pub const MAX_ALT_SCREEN_ROWS: u32 = 1024;
 pub const FETCH_RETRY_BASE: Duration = Duration::from_millis(500);
 /// The longest such wait.
 pub const FETCH_RETRY_MAX: Duration = Duration::from_secs(30);
+/// The widest layout the view asks for, in columns. The daemon clamps a wider request to
+/// this width (contract C-1.4: "widths above 1,000 are clamped to 1,000"), so a view that
+/// asked for more would believe its rows were laid out for a width they are not.
+/// [`DocumentView::cols`](super::DocumentView::cols) is never above it.
+pub const MAX_COLS: u32 = 1_000;
+/// How often a daemon may start a snapshot over (page 0 again while pages are pending,
+/// contract C-1.4) before the view refuses the response with
+/// [`ViewError::SnapshotRestarts`]. Counted per subscribe request.
+pub const MAX_SNAPSHOT_RESTARTS: u32 = 8;
 
 /// Tunable bounds of one [`DocumentView`](super::DocumentView) (spec §5.6 "Budgets").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,8 +64,8 @@ pub struct ViewLimits {
     /// Most `BlockRowsRequest`s awaiting their response at any time.
     pub max_inflight_fetches: usize,
     /// A closed block with more rows than this is shown collapsed to a head and a tail
-    /// preview (spec §4.6: 5,000, tunable) unless it was expanded with
-    /// [`DocumentView::set_expanded`](super::DocumentView::set_expanded).
+    /// preview (spec §4.6: 5,000, tunable) unless the user chose otherwise with
+    /// [`DocumentView::set_collapsed`](super::DocumentView::set_collapsed).
     pub collapse_limit_rows: u64,
     /// Rows of the head preview of a collapsed block.
     pub collapse_head_rows: u64,
@@ -216,7 +225,10 @@ pub struct BlockView {
     pub revision: u64,
     /// Number of logical lines.
     pub line_count: u64,
-    /// Number of rows at this view's width.
+    /// Number of rows: at the PTY's width for the active block, at this view's width for a
+    /// closed one. After a width change a closed block's count is the old width's until the
+    /// daemon has sent the new one or the block's rows were fetched
+    /// ([`DocumentView::layout_cols`](super::DocumentView::layout_cols)).
     pub row_count: u64,
     /// Execution metadata; only command blocks have it. The command text is at most
     /// [`MAX_COMMAND_BYTES`], the working directory at most [`MAX_PATH_BYTES`].
@@ -280,8 +292,11 @@ pub enum Request {
     /// Subscribe, or subscribe again after a reconnect, a gap, or a refused message. The
     /// answer goes to [`DocumentView::apply_subscribe`](super::DocumentView::apply_subscribe).
     Subscribe(pb::DocumentSubscribeRequest),
-    /// Move the subscription window (spec §6.5 "Scrolling moves the window"). The answer
-    /// carries nothing.
+    /// Move the subscription window, or tell the daemon a new width (spec §6.5 "Scrolling
+    /// moves the window"). The answer carries the window and the width in effect (contract
+    /// C-1.4) and goes to
+    /// [`DocumentView::apply_window_response`](super::DocumentView::apply_window_response)
+    /// together with this request, in its place among the deltas.
     SetWindow(pb::DocumentSetWindowRequest),
     /// Fetch rows. The answer goes to
     /// [`DocumentView::apply_rows`](super::DocumentView::apply_rows) together with this
@@ -316,6 +331,11 @@ pub struct VisibleRows<'a> {
     /// `Some` when the block is shown collapsed (spec §4.6): the rows hidden between the
     /// head and the tail preview. They take one row of height.
     pub hidden: Option<Range<u64>>,
+    /// True when collapsing does something for this block (spec §4.6): it is closed and has
+    /// more rows than the two previews show. Offer the collapse action only then; `hidden`
+    /// says which way it goes. The same as
+    /// [`DocumentView::collapsible`](super::DocumentView::collapsible).
+    pub collapsible: bool,
     /// The rows of `rows` and `tail_rows` that are in memory, ascending by row number. The
     /// others have been requested and arrive in a later frame.
     pub loaded: Vec<(u64, &'a RowData)>,
@@ -334,6 +354,12 @@ pub struct AltScreenView {
     pub grid: Vec<RowData>,
     /// The cursor, when the daemon reported one.
     pub cursor: Option<CursorData>,
+    /// Rises whenever something of the screen that can be seen changes: its size, a row, or
+    /// the cursor. It stands while messages change nothing (a row written again with the
+    /// same content, a snapshot of the same screen), and it never repeats within one view:
+    /// a screen entered later starts above every value an earlier one had. A UI keys what
+    /// it derives from the screen by this value.
+    pub revision: u64,
 }
 
 impl AltScreenView {
@@ -469,6 +495,13 @@ pub enum ViewError {
     /// pages do not add up to the announced number of blocks.
     #[error("snapshot pages are out of order, inconsistent, or incomplete")]
     SnapshotPageMismatch,
+    /// The daemon started a snapshot over more than [`MAX_SNAPSHOT_RESTARTS`] times for one
+    /// subscribe request (contract C-1.4 allows a restart, not an endless one).
+    #[error("the snapshot was started over more than {limit} times")]
+    SnapshotRestarts {
+        /// The limit.
+        limit: u32,
+    },
     /// A replay would start after the last delta the view applied.
     #[error("replay resumes at {got}, after the requested {asked}")]
     ResumeAhead {
@@ -493,13 +526,21 @@ pub struct ViewStats {
     pub duplicate_deltas: u64,
     /// Deltas that arrived after a gap.
     pub gaps: u64,
-    /// Messages refused with a [`ViewError`].
+    /// Messages refused with a [`ViewError`]: deltas, subscribe responses, row responses,
+    /// and window responses.
     pub rejected_messages: u64,
     /// Row responses dropped: not asked for, for another width, or for another revision.
     pub discarded_fetches: u64,
     /// Row fetches that brought no row: failed, refused, for another revision, or empty. The
     /// chunk is asked for again only after a wait or a change (see [`FETCH_RETRY_BASE`]).
     pub fruitless_fetches: u64,
+    /// `rows` ops whose rows were not stored because they were laid out for another width
+    /// than the view lays the block out at (contract C-1.4, `RowsDelta.cols`). The rows are
+    /// fetched instead. Expected now and then: while the daemon has not yet been told a new
+    /// width, and for the PTY-width rows of a block in the delta that closes it.
+    pub discarded_row_deltas: u64,
+    /// Snapshots the daemon started over while pages were pending (contract C-1.4).
+    pub snapshot_restarts: u64,
     /// Replay responses ignored because the view had asked for a snapshot.
     pub ignored_replays: u64,
     /// Subscribe responses ignored because the view had given up ([`SyncState::Failed`]).
