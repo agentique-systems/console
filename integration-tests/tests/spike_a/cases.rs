@@ -807,7 +807,15 @@ pub fn k_resize(ctx: &mut Ctx) -> Step {
             "{cols}x{rows} at {} bytes (command running: {still})",
             stats.bytes_read - start
         ));
-        ctx.check(still, || format!("the output had ended before the resize to {cols}x{rows}"));
+        let seg = open_now.seg;
+        let now_prompts = open_now.prompts();
+        ctx.check(still, || {
+            format!(
+                "at the resize to {cols}x{rows} ({} bytes read) the document did not show the \
+                 command running: segmentation {seg:?}, {now_prompts} prompts (before: {prompts})",
+                stats.bytes_read - start
+            )
+        });
     }
     ctx.note("resizes", landed.join(", "));
     let level = ctx.level;
@@ -893,7 +901,11 @@ pub fn p_policy(ctx: &mut Ctx) -> Step {
     let ran = ctx.run(probe)?;
     let output = ctx.output(&ran.doc, ran.id, &[probe]);
     ctx.check(output == ["[policy-env:]"], || {
-        format!("PSExecutionPolicyPreference in the session: {output:?}")
+        format!(
+            "the probe of PSExecutionPolicyPreference printed {output:?} in its output block, \
+             expected [\"[policy-env:]\"] (the session's environment itself is checked by name \
+             in every row)"
+        )
     });
     Ok(())
 }
