@@ -1,18 +1,22 @@
-//! Starting the daemon the way a launcher does, and killing a client process (WP M0-06
-//! required tests 5 and 8; spec §4.5 invariant, §6.7 "Start and discovery").
+//! Starting the daemon the way a launcher does (spec §6.8 "Start and discovery"), and killing
+//! a client process, which changes nothing in the daemon (spec §4.5 invariant).
 //!
-//! `console_client`'s autostart calls `spawn_detached`, and every executable that does must
-//! call `broker_helper_main` first thing in `main`. A libtest `main` cannot, so this test
-//! binary has its own (`harness = false`) and implements the small part of the harness
-//! command line that `cargo test` and `cargo-nextest` rely on: `--list --format terse` and
+//! This test binary has its own `main` (`harness = false`), which also plays the client
+//! process that one test kills, and implements the small part of the harness command line
+//! that `cargo test` and `cargo-nextest` rely on: `--list --format terse` and
 //! `--exact <name>`.
 //!
-//! **A daemon started here is really detached.** cargo and nextest run tests inside job
-//! objects, so on Windows the daemon is started through the broker and survives the test
-//! process. Each test therefore stops its daemon by request on every exit path (a guard does
-//! it when an assertion fails), then proves through the instance lock that it is gone. As a
-//! second net the daemons get `--idle-exit-secs`, so one that could not be reached would
-//! still leave by itself shortly after the test's connections are gone.
+//! **A daemon started here is really detached** (`console_client`'s autostart calls
+//! `spawn_detached`) and survives the test process. Each test therefore stops its daemon by
+//! request on every exit path (a guard does it when an assertion fails), then proves through
+//! the instance lock that it is gone. As a second net the daemons get `--idle-exit-secs`, so
+//! one that could not be reached would still leave by itself shortly after the test's
+//! connections are gone.
+//!
+//! **Inside a job that forbids breakaway** (cargo runs every test in a kill-on-close job
+//! without breakaway on Windows) the start is refused with `SpawnError::BreakawayRefused`
+//! (spec §6.8: the daemon is "never inside a job the GUI or its launcher could close"). The
+//! autostart tests then check that nothing was started and print a visible `SKIP:`.
 //!
 //! **No process is ever killed by PID or by name** (COMMON.md: "Never act on a process you did
 //! not start"). A detached daemon is not a child of the test. It is never killed: it is asked
@@ -36,6 +40,7 @@ use console_domain::ResourceId;
 use console_platform::dirs::Dirs;
 use console_platform::instance::InstanceLock;
 use console_platform::process::{EXIT_CODE_UNKNOWN, ProcessHandle};
+use console_platform::spawn::SpawnError;
 use console_protocol::Channel;
 
 mod common;
@@ -67,10 +72,6 @@ const TESTS: &[Test] = &[
 ];
 
 fn main() {
-    // What every Console launcher does first (spec §6.7; WP M0-02).
-    if let Some(code) = console_platform::spawn::broker_helper_main() {
-        std::process::exit(code);
-    }
     if let Ok(role) = std::env::var(ROLE_ENV) {
         std::process::exit(match role.as_str() {
             "subscriber" => subscriber(),
@@ -144,9 +145,42 @@ fn autostart_options(channel: &Channel, root: &Path) -> ClientOptions {
         data_dir: Some(root.to_path_buf()),
         daemon_args: vec!["--idle-exit-secs".into(), SAFETY_IDLE_EXIT_SECS.into()],
     };
-    // Starting through the Windows broker can take seconds on a busy machine.
+    // Starting a daemon can take seconds on a busy machine.
     options.connect_timeout = Duration::from_secs(60);
     options
+}
+
+/// Whether a daemon start was refused because a job of this process forbids breakaway
+/// (Windows, spec §6.8).
+fn is_breakaway_refused(error: &ClientError) -> bool {
+    matches!(error, ClientError::Spawn(SpawnError::BreakawayRefused { .. }))
+}
+
+/// For a start refused with `SpawnError::BreakawayRefused`: nothing may have been started (no
+/// daemon serves the channel, its instance lock is free, and no daemon logged that it
+/// listens). The rest of `test` needs a test process outside such a job and is a visible
+/// `SKIP:`.
+fn skip_refused(test: &str, error: &ClientError, channel: &Channel, root: &Path) {
+    let absent = Client::connect(&common::options(channel));
+    assert!(matches!(absent, Err(ClientError::NotRunning)), "a refused start: {absent:?}");
+    assert!(lock_is_free(channel, root), "a refused start left the instance lock held");
+    let log = read_log(root, channel);
+    assert_eq!(count_lines(&log, consoled::log_message::LISTENING), 0, "{log}");
+    println!(
+        "SKIP: {test}: {error}; a job of this test process forbids breakaway, so a detached \
+         daemon can only be started from a test process outside such a job (spec §6.8)"
+    );
+}
+
+/// Whether `method` is one of a detached start (spec §6.8).
+fn is_detached(method: SpawnMethod) -> bool {
+    matches!(
+        method,
+        SpawnMethod::Breakaway
+            | SpawnMethod::NotInJob
+            | SpawnMethod::Setsid
+            | SpawnMethod::SystemdRun
+    )
 }
 
 /// Whether no daemon holds the channel's instance lock (spec §6.7 "Single instance").
@@ -241,7 +275,7 @@ fn read_log(root: &Path, channel: &Channel) -> String {
         .unwrap_or_default()
 }
 
-// --- 5. Autostart (spec §6.7) ----------------------------------------------------------------
+// --- 5. Autostart (spec §6.8) ----------------------------------------------------------------
 
 fn autostart_starts_one_detached_daemon() {
     let channel = unique_channel("auto");
@@ -254,13 +288,20 @@ fn autostart_starts_one_detached_daemon() {
     assert!(lock_is_free(&channel, dir.path()));
 
     let mut daemon = Detached::new(&channel, dir.path());
-    let client = Client::connect(&options).expect("connect with autostart");
+    let client = match Client::connect(&options) {
+        Ok(client) => client,
+        Err(error) if is_breakaway_refused(&error) => {
+            skip_refused("autostart_starts_one_detached_daemon", &error, &channel, dir.path());
+            return;
+        }
+        Err(error) => panic!("connect with autostart: {error:?}"),
+    };
     let spawned = client.spawned().expect("this connect started the daemon");
     println!("autostart: daemon pid {} started with method {}", spawned.pid, spawned.method);
-    assert_ne!(
-        spawned.method,
-        SpawnMethod::InsideJob,
-        "the daemon must be detached from the launcher's job (spec §6.7)"
+    assert!(
+        is_detached(spawned.method),
+        "the daemon must be detached from the launcher (spec §6.8): {}",
+        spawned.method
     );
     // The whole truth about the process this client started, whatever the timing was: it
     // either is the daemon that serves, or it is a daemon that found the channel taken and
@@ -326,12 +367,22 @@ fn eight_racing_clients_end_with_exactly_one_daemon() {
             })
         })
         .collect();
-    let clients: Vec<Client> = threads
+    let results: Vec<Result<Client, ClientError>> = threads
         .into_iter()
-        .map(|thread| {
-            thread.join().expect("a client thread panicked").expect("connect with autostart")
-        })
+        .map(|thread| thread.join().expect("a client thread panicked"))
         .collect();
+    let refused = |result: &Result<Client, ClientError>| {
+        result.as_ref().err().is_some_and(is_breakaway_refused)
+    };
+    if let Some(Err(error)) = results.iter().find(|result| refused(result)) {
+        // Every client runs in this process, so every one of them is in the same jobs.
+        assert!(results.iter().all(refused), "only some of the racing clients were refused");
+        let test = "eight_racing_clients_end_with_exactly_one_daemon";
+        skip_refused(test, error, &channel, dir.path());
+        return;
+    }
+    let clients: Vec<Client> =
+        results.into_iter().map(|result| result.expect("connect with autostart")).collect();
 
     // Eight working clients, all on the same daemon process.
     let pid = clients[0].daemon().pid;
@@ -349,7 +400,7 @@ fn eight_racing_clients_end_with_exactly_one_daemon() {
     // PIDs in the log, not counted.
     let started: Vec<_> = clients.iter().filter_map(Client::spawned).collect();
     assert!(!started.is_empty(), "somebody must have started the daemon");
-    assert!(started.iter().all(|spawned| spawned.method != SpawnMethod::InsideJob), "{started:?}");
+    assert!(started.iter().all(|spawned| is_detached(spawned.method)), "{started:?}");
     let known_losers: BTreeSet<u32> =
         started.iter().map(|spawned| spawned.pid).filter(|started| *started != pid).collect();
     let gave_up = || {

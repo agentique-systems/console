@@ -28,8 +28,8 @@ use console_protocol::{Channel, pb};
 use pb::client_frame::Body as Request;
 
 use crate::harness::{
-    AUTOSTART_CONNECT_TIMEOUT, DaemonHarness, SAFETY_IDLE_EXIT_SECS, STEP, helper_program,
-    sweep_leftovers, wait_until,
+    AUTOSTART_CONNECT_TIMEOUT, DaemonHarness, SAFETY_IDLE_EXIT_SECS, STEP, breakaway_refused,
+    helper_program, sweep_leftovers, wait_until,
 };
 use crate::os;
 use crate::raw::{RawClient, encode_frames};
@@ -52,7 +52,9 @@ pub enum Step {
     /// test put the process into a job object, or line several processes up, first.
     Gate,
     /// Connect and shake hands, starting the daemon if the script allows it. Reports
-    /// `connected daemon_pid=<pid> spawned=<pid|none> method=<method|none> ms=<n>`.
+    /// `connected daemon_pid=<pid> spawned=<pid|none> method=<method|none> ms=<n>`, or
+    /// `refused <error>` before the step fails when the start was refused because a job of
+    /// the helper forbids breakaway (spec §6.8).
     Connect,
     /// Create a toy resource that ticks by itself every `tick_ms` milliseconds (0: only on
     /// request) and make it the current one. Reports `created toy=<id>`.
@@ -661,7 +663,13 @@ impl State {
             }
             Step::Connect => {
                 let begun = Instant::now();
-                let client = Client::connect(&self.options).context("connect")?;
+                let client = Client::connect(&self.options).map_err(anyhow::Error::from);
+                if let Err(error) = &client
+                    && breakaway_refused(error)
+                {
+                    say("refused", &format!("{error}").replace(['\r', '\n'], " "));
+                }
+                let client = client.context("connect")?;
                 let ms = begun.elapsed().as_millis();
                 let (spawned, method) = client.spawned().map_or_else(
                     || ("none".to_owned(), "none".to_owned()),
@@ -866,7 +874,8 @@ impl State {
 /// `it-client leak <data-dir>`: plays a test process that is killed before it could stop the
 /// daemon it autostarted. It creates a harness of its own in the caller's directory, connects
 /// (which starts the daemon, detached), reports `leaked channel=<name> daemon_pid=<pid>`, and
-/// then waits to be killed.
+/// then waits to be killed. When the start is refused because a job of this process forbids
+/// breakaway (spec §6.8), it reports `refused <error>` instead and exits.
 ///
 /// The data directory belongs to the caller, which removes it: this process dies without
 /// tidying up, by design. The daemon it leaves behind holds no resource and runs with the
@@ -890,6 +899,10 @@ fn leak(data_dir: Option<&String>) -> i32 {
     };
     match run() {
         Ok(()) => 0,
+        Err(error) if breakaway_refused(&error) => {
+            say("refused", &error.root_cause().to_string().replace(['\r', '\n'], " "));
+            EXIT_VIOLATION
+        }
         Err(error) => {
             eprintln!("it-client: leak failed: {error:#}");
             say("violation", &format!("step=leak {error:#}").replace(['\r', '\n'], " "));
@@ -898,8 +911,7 @@ fn leak(data_dir: Option<&String>) -> i32 {
     }
 }
 
-/// The whole of `main` of the helper client executable, after `broker_helper_main`.
-/// Returns the process exit code.
+/// The whole of `main` of the helper client executable. Returns the process exit code.
 #[must_use]
 pub fn helper_main() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -985,10 +997,10 @@ mod tests {
     #[test]
     fn report_lines_are_parsed() {
         let line =
-            Line::parse("@@ connected daemon_pid=12 spawned=none method=broker ms=3").unwrap();
+            Line::parse("@@ connected daemon_pid=12 spawned=none method=breakaway ms=3").unwrap();
         assert_eq!(line.kind, "connected");
         assert_eq!(line.num("daemon_pid").unwrap(), 12);
-        assert_eq!(line.field("method"), Some("broker"));
+        assert_eq!(line.field("method"), Some("breakaway"));
         assert_eq!(line.field("spawned"), Some("none"));
         assert!(line.num("spawned").is_err());
         assert_eq!(

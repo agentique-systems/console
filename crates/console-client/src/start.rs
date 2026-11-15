@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use console_platform::dirs::Dirs;
 use console_platform::ipc::{IpcError, blocking};
-use console_platform::spawn::{DetachedCommand, SpawnMethod, Spawned, spawn_detached};
+use console_platform::spawn::{DetachedCommand, Spawned, spawn_detached};
 use console_protocol::Channel;
 
 use crate::client::Client;
@@ -70,14 +70,7 @@ fn start_daemon(
         log_file: dirs.logs.join(DAEMON_STDIO_LOG),
     };
     let spawned = spawn_detached(&command)?;
-    if spawned.method == SpawnMethod::InsideJob {
-        tracing::warn!(
-            pid = spawned.pid,
-            "the daemon could not leave this process's job object and will end with it"
-        );
-    } else {
-        tracing::info!(pid = spawned.pid, method = %spawned.method, %channel, "started the daemon");
-    }
+    tracing::info!(pid = spawned.pid, method = %spawned.method, %channel, "started the daemon");
     Ok(spawned)
 }
 
@@ -94,6 +87,9 @@ impl Client {
     /// is there, then performs the handshake (spec §6.5, §6.7).
     ///
     /// * [`ClientError::NotRunning`] — no daemon, and [`Autostart::Never`]. Returned at once.
+    /// * [`ClientError::Spawn`] — no daemon, and starting one detached failed; on Windows
+    ///   `SpawnError::BreakawayRefused` when a job of this process forbids breakaway (spec
+    ///   §6.8). Returned at once.
     /// * [`ClientError::ConnectTimeout`] — the daemon did not become reachable in
     ///   [`ClientOptions::connect_timeout`].
     /// * [`ClientError::Remote`] — the daemon refused the handshake, for example with
