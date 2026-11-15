@@ -3371,3 +3371,28 @@ proptest! {
         check_call(&mut rig.engine, &before, sync, &events, "session_ended", true)?;
     }
 }
+
+/// ADR-021 §2 with the bytes of cmd's first prompt (banner, then `CMD_PROMPT`): the input start
+/// closes the prompt and opens the command, and the shell waits for input with the cursor in
+/// that command's output region, where cmd echoes what is typed. This is what a client sees as
+/// "a prompt-level shell is ready" (WP M1-27 follow-up: `console-mux` live tests).
+#[test]
+fn a_prompt_level_shell_waits_for_input_in_its_open_command_s_region() {
+    let mut rig = Rig::new(120, 30);
+    let cwd = "C:\\Users\\x\\work";
+    rig.feed(format!(
+        "\x1b[?25l\x1b[2J\x1b[m\x1b[HMicrosoft Windows [Version 10.0.19045]\r\n\x1b[?25h\r\n\
+         \x1b]133;D;aid=cmd\x1b\\\x1b]133;A;aid=cmd\x1b\\\x1b]9;9;{cwd}\x1b\\{cwd}>\
+         \x1b]133;B;aid=cmd;level=prompt\x1b\\"
+    ));
+    assert_eq!(rig.kinds(), [GenericOutput, Prompt, Command, TerminalOutput]);
+    let region = rig.entry(id(4)).envelope.clone();
+    assert_eq!((region.parent, region.lifecycle), (Some(id(3)), BlockLifecycle::Active));
+    assert_eq!(rig.entry(id(3)).envelope.lifecycle, BlockLifecycle::Active);
+    assert_eq!(rig.entry(id(2)).envelope.lifecycle, BlockLifecycle::Finished);
+    assert_eq!(rig.engine.cursor().map(|(block, ..)| block), Some(id(4)));
+    // The console host moves the cursor and the user types: still that region.
+    rig.feed("\x1b[?25l\x1b[3;19H\x1b[?25hdir");
+    assert_eq!(rig.engine.cursor().map(|(block, ..)| block), Some(id(4)));
+    assert_eq!(rig.kinds(), [GenericOutput, Prompt, Command, TerminalOutput]);
+}
