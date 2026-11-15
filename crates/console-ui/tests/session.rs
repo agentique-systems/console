@@ -26,7 +26,9 @@ mod rules;
 #[path = "session/scale.rs"]
 mod scale;
 
+use std::cell::Cell;
 use std::collections::VecDeque;
+use std::rc::Rc;
 use std::time::Duration;
 
 use console_domain::{BlockId, Timestamp};
@@ -40,8 +42,8 @@ use console_ui::terminal::{CellMetrics, default_terminal_font, region_text};
 use fake::{Daemon, Outbox, STARTED_MS};
 use gpui::{
     Bounds, Context, Entity, Focusable, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke,
-    Modifiers, Pixels, Render, ScrollDelta, ScrollEvent, Size, TestAppContext, VisualTestContext,
-    Window, WindowHandle, div, point, prelude::*, px,
+    Modifiers, MouseButton, Pixels, Render, ScrollDelta, ScrollEvent, Size, TestAppContext,
+    VisualTestContext, Window, WindowHandle, div, point, prelude::*, px,
 };
 
 /// The pane most tests use, in logical pixels.
@@ -81,6 +83,9 @@ struct Host {
     /// Sizes the pane takes in the next draws, one per draw, as while a window border is
     /// dragged: every frame sees another size.
     drag: VecDeque<Size<Pixels>>,
+    /// Left-button presses, moves with the left button held, and releases that reached the
+    /// pane's owner: events the terminal did not keep for the program (a selection drag).
+    pointer: Rc<Cell<[usize; 3]>>,
 }
 
 impl Render for Host {
@@ -88,8 +93,30 @@ impl Render for Host {
         if let Some(next) = self.drag.pop_front() {
             self.pane = next;
         }
+        let count = |pointer: &Rc<Cell<[usize; 3]>>, index: usize| {
+            let pointer = Rc::clone(pointer);
+            move || {
+                let mut seen = pointer.get();
+                seen[index] += 1;
+                pointer.set(seen);
+            }
+        };
+        let (down, moved, up) =
+            (count(&self.pointer, 0), count(&self.pointer, 1), count(&self.pointer, 2));
         div().size_full().child(
-            div().w(self.pane.width).h(self.pane.height).flex_none().children(self.session.clone()),
+            div()
+                .id("pane")
+                .w(self.pane.width)
+                .h(self.pane.height)
+                .flex_none()
+                .on_mouse_down(MouseButton::Left, move |_, _, _| down())
+                .on_mouse_move(move |event, _, _| {
+                    if event.pressed_button == Some(MouseButton::Left) {
+                        moved();
+                    }
+                })
+                .on_mouse_up(MouseButton::Left, move |_, _, _| up())
+                .children(self.session.clone()),
         )
     }
 }
@@ -136,7 +163,7 @@ impl Fixture {
         let host = cx.add_window(move |window, cx| {
             let session =
                 cx.new(|cx| SessionView::new(document, Box::new(transport), options, window, cx));
-            Host { session: Some(session), pane, drag: VecDeque::new() }
+            Host { session: Some(session), pane, drag: VecDeque::new(), pointer: Rc::default() }
         });
         let mut cx = VisualTestContext::from_window(host.into(), cx);
         cx.update(|window, cx| {

@@ -1885,8 +1885,8 @@ proptest! {
 
     /// WP M1-22: for an arbitrary origin, cell size and pointer, the reported cell is inside
     /// the grid or nothing is reported; also when the grid moves or changes size during a
-    /// drag (a list that scrolls, a resize), or loses its cells (the release is then
-    /// reported at the last cell reported, a cell of the grid it was reported in).
+    /// drag (a list that scrolls, a resize), or loses its cells (the release is then not
+    /// reported at all). A release on a focus loss is clamped to the grid as it is then.
     #[test]
     fn a_report_names_a_cell_of_the_grid_or_nothing_is_reported(
         first in any_grid(),

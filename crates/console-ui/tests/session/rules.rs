@@ -375,6 +375,24 @@ fn mouse_modes_report_on_the_alt_screen_and_not_in_the_block_list(cx: &mut TestA
     assert_eq!(t.input_since(sent), b"", "no mouse report in the block list");
     t.view(|view, _, cx| view.scroll_to_bottom(cx));
 
+    // A selection drag over the running block's rows is the view's, every part of it: the
+    // terminal keeps nothing of it for the program (no dead clicks outside the alt screen).
+    let pointer = t.host.read_with(&t.cx, |host, _| Rc::clone(&host.pointer)).unwrap();
+    let before = pointer.get();
+    let sent = t.sent().len();
+    let (from, to) = (block_cell(&mut t, bid(41), 0, 0.), block_cell(&mut t, bid(41), 2, 4.));
+    t.cx.simulate_mouse_down(from, MouseButton::Left, none);
+    t.cx.simulate_mouse_move(to, MouseButton::Left, none);
+    t.cx.simulate_mouse_up(to, MouseButton::Left, none);
+    t.settle();
+    let after = pointer.get();
+    assert_eq!(
+        [after[0] - before[0], after[1] - before[1], after[2] - before[2]],
+        [1, 1, 1],
+        "the press, the drag and the release reached the view"
+    );
+    assert_eq!(t.input_since(sent), b"", "and nothing of it the program");
+
     // On the alt screen the program's screen is the pane: reports, in its cells.
     let message = t.daemon.alt_screen(80, 24, &["less"], Some(cursor(0, 0)));
     t.deliver(message);
@@ -755,7 +773,12 @@ fn a_transport_may_answer_from_inside_send(cx: &mut TestAppContext) {
             *slot.borrow_mut() = Some(cx.weak_entity());
             SessionView::new(document, Box::new(transport), options(), window, cx)
         });
-        Host { session: Some(session), pane: PANE, drag: Default::default() }
+        Host {
+            session: Some(session),
+            pane: PANE,
+            drag: Default::default(),
+            pointer: Default::default(),
+        }
     });
     let mut cx = VisualTestContext::from_window(host.into(), cx);
     cx.update(|window, cx| {
