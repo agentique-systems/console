@@ -55,6 +55,13 @@ pub struct PublisherLimits {
     /// the others: `1 / private_work_interval` empty deltas and log records per second,
     /// whatever it does.
     pub private_work_interval: Duration,
+    /// Most subscribers that hold a copy of the document's block list at a time: a *held*
+    /// snapshot, which a subscription gets when two of its snapshots had to start over
+    /// because of what the document did (see "Subscribing" in the
+    /// [module documentation](super)). It is the one thing the publisher holds whose size
+    /// grows with the document. With 0 no snapshot is ever held, and a subscriber that
+    /// cannot keep up with a document that keeps changing may never finish one.
+    pub max_held_snapshots: usize,
 }
 
 impl Default for PublisherLimits {
@@ -75,6 +82,7 @@ impl Default for PublisherLimits {
             snapshot_page_bytes: STREAM_FRAME_TARGET_LEN,
             width_change_debounce: Duration::from_millis(100),
             private_work_interval: Duration::from_millis(20),
+            max_held_snapshots: 4,
         }
     }
 }
@@ -239,8 +247,18 @@ pub struct PublisherStats {
     /// Snapshots started: on subscribe, and again whenever one could not be continued.
     pub snapshots: u64,
     /// Snapshots started because a subscriber's stream could not be continued: it fell
-    /// behind the delta log, a block was removed while it was paging, or its width changed.
+    /// behind the delta log, a block it had not been sent yet was removed while it was
+    /// paging, or its width changed.
     pub snapshot_restarts: u64,
+    /// Snapshots that copied the document's block list when they started (held snapshots).
+    pub held_snapshots: u64,
+    /// Times the deltas a subscriber had missed were worked out from the document, after a
+    /// held snapshot, because the delta log no longer held them.
+    pub diffs: u64,
+    /// Steps [`Publisher::on_blocks_removed`](super::Publisher::on_blocks_removed) took: one
+    /// per id it was given, one per dirty mark it looked at, and one per `block_removed` op
+    /// it put into a delta. Linear in the ids given, for a fixed set of subscribers.
+    pub removal_steps: u64,
     /// Snapshot pages produced.
     pub pages: u64,
     /// Replays started.

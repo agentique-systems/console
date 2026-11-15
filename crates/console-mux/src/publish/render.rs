@@ -79,6 +79,22 @@ impl Publisher {
         out: &mut Vec<Outbound>,
     ) {
         let record = self.log.get(seq).map(<[LogOp]>::to_vec).unwrap_or_default();
+        self.send_record(source, id, sub, seq, record, fresh, out);
+    }
+
+    /// Builds and sends the delta of `seq` for one subscriber from `record`: the log's
+    /// record of `seq`, or the part of a subscriber's plan that stands in for it.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn send_record(
+        &mut self,
+        source: &mut dyn DocumentSource,
+        id: SubscriberId,
+        sub: &mut Subscriber,
+        seq: u64,
+        record: Vec<LogOp>,
+        fresh: Option<&Batch>,
+        out: &mut Vec<Outbound>,
+    ) {
         let mut draft = Draft {
             ops: Vec::with_capacity(record.len()),
             rows_left: self.limits.max_rows_per_delta,
@@ -102,7 +118,8 @@ impl Publisher {
                     }
                 }
                 LogOp::Removed(block) => {
-                    sub.dirty.remove(block);
+                    // The subscriber's mark for the block, if it had one, went when the
+                    // block was removed (`on_blocks_removed`, one pass for all of them).
                     draft.push(Op::BlockRemoved(block.to_bytes().to_vec()), 24);
                 }
                 LogOp::Alt => {

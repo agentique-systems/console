@@ -1,6 +1,8 @@
 //! What the publisher holds for one subscriber. Every part is bounded by
 //! [`PublisherLimits`](super::PublisherLimits) and by the number of blocks that are open; none
-//! grows with the document or with the session's output.
+//! grows with the document or with the session's output, with one exception: a *held*
+//! snapshot ([`Pages::Held`]) is a copy of the document's block list, which at most
+//! [`PublisherLimits::max_held_snapshots`] subscribers have at a time.
 
 use std::collections::{HashMap, VecDeque};
 use std::mem::size_of;
@@ -8,6 +10,7 @@ use std::mem::size_of;
 use console_domain::{BlockId, Timestamp};
 use console_protocol::pb;
 
+use super::log::LogOp;
 use super::types::PublisherLimits;
 
 /// The part of the document a subscriber wants content for (spec §6.5 "Viewport
@@ -17,8 +20,9 @@ pub(super) enum Window {
     /// The newest `n` blocks.
     Tail(u32),
     /// The blocks from `first` to `last` in document order, both included, after clamping.
-    /// When either is no longer in the document the range selects nothing.
-    /// `blocks` is how many blocks it covered when it was set; removals only make it fewer.
+    /// `blocks` is how many blocks it covered when it was set, and the most it ever covers:
+    /// when an end is removed, the range keeps its other end and that size (see
+    /// `Publisher::range_bounds`).
     Range { first: BlockId, last: BlockId, blocks: u32 },
     /// No block.
     Empty,
@@ -40,17 +44,78 @@ pub(super) struct PendingWidth {
 pub(super) struct Paging {
     /// The sequence number the snapshot describes.
     pub resume_seq: u64,
+    /// The width its closed blocks are laid out for: the subscriber's when it started. A
+    /// width that takes effect while it is paged does not start it over; the blocks are
+    /// laid out for the new width after its last page.
+    pub cols: u16,
     /// Number of blocks of the snapshot: the document's length at `resume_seq`.
     pub total: usize,
-    /// Position of the next block to send.
-    pub next: usize,
+    /// Blocks sent so far.
+    pub sent: usize,
     /// Number of the next page.
     pub page: u32,
-    /// The blocks that were open at `resume_seq`, as they were then. Closed blocks do not
-    /// change, so they are read when their page is built.
-    pub captured: HashMap<BlockId, pb::BlockInfo>,
-    /// Bytes of `captured`.
-    pub captured_bytes: usize,
+    /// Where the pages come from.
+    pub blocks: Pages,
+}
+
+/// Where the pages of a snapshot come from.
+#[derive(Debug)]
+pub(super) enum Pages {
+    /// From the document, page by page. Only the blocks that were open at the snapshot's
+    /// sequence number were copied (`captured`, as they were then); closed blocks do not
+    /// change and are read when their page is built. It costs next to nothing to hold, and it
+    /// stands for as long as no block that is still to be sent is removed and the deltas
+    /// since stay in the log.
+    Lazy {
+        captured: HashMap<BlockId, pb::BlockInfo>,
+        /// Bytes of `captured`.
+        captured_bytes: usize,
+        /// The next block to send and the last block of the snapshot. Positions shift when
+        /// blocks are removed; these two say where the rest of the snapshot is now, and by
+        /// their distance whether all of it is still there.
+        next: Option<BlockId>,
+        last: Option<BlockId>,
+    },
+    /// From a copy of every block's metadata, made when the snapshot started. Nothing the
+    /// document does afterwards can make it start over.
+    Held {
+        /// The metadata not sent yet, in order.
+        infos: VecDeque<pb::BlockInfo>,
+        /// Bytes of `infos`.
+        bytes: usize,
+        listed: Listed,
+    },
+}
+
+/// The blocks a subscriber was told of at one sequence number: by a held snapshot, or by a
+/// [`Plan`] since. With them the changes since can be read off the document when the delta
+/// log no longer holds them: a block that is listed and gone was removed, a block that is
+/// there and not listed is new, and only a block that was open can have changed.
+#[derive(Debug, Default)]
+pub(super) struct Listed {
+    /// Every block, in document order.
+    pub ids: Vec<BlockId>,
+    /// Those that were open.
+    pub open: Vec<BlockId>,
+    /// Verification had been withdrawn by then (contract C-1.3).
+    pub lost: bool,
+}
+
+impl Listed {
+    fn bytes(&self) -> usize {
+        (self.ids.capacity() + self.open.capacity()) * size_of::<BlockId>()
+    }
+}
+
+/// What stands in for the records the delta log no longer holds, for one subscriber whose
+/// state is known ([`Listed`]): the changes from that state to the document at `upto`, worked
+/// out from the document. Like records of the log, they say what changed and not how.
+#[derive(Debug)]
+pub(super) struct Plan {
+    /// The changes not sent yet. They are spread over the sequence numbers up to `upto`.
+    pub ops: VecDeque<LogOp>,
+    /// The sequence number they lead to.
+    pub upto: u64,
 }
 
 /// Where a subscriber stands.
@@ -58,6 +123,9 @@ pub(super) struct Paging {
 pub(super) enum Phase {
     /// It is being sent a snapshot; deltas wait in the log.
     Paging(Paging),
+    /// It is owed a held snapshot and as many subscribers as may hold one do. It is sent
+    /// nothing until one of them has caught up or is gone.
+    Waiting,
     /// It reads the delta log from `sent_seq`.
     Following,
 }
@@ -91,11 +159,18 @@ pub(super) struct DeferredFetch {
 #[derive(Debug, Default)]
 pub(super) struct DirtyMarks {
     marks: Vec<(BlockId, u64)>,
+    /// Marks looked at so far: what the list has cost, for tests that count work.
+    visits: u64,
 }
 
 impl DirtyMarks {
     pub(super) fn len(&self) -> usize {
         self.marks.len()
+    }
+
+    /// Marks looked at since the list was made.
+    pub(super) fn visits(&self) -> u64 {
+        self.visits
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -109,6 +184,7 @@ impl DirtyMarks {
     /// Notes that rows of `block` from `first` on were not sent. The list holds at most
     /// `most` marks: when it is full the mark is dropped, and the client fetches instead.
     pub(super) fn mark(&mut self, block: BlockId, first: u64, most: usize) {
+        self.visits += self.marks.len() as u64;
         if let Some((_, lowest)) = self.marks.iter_mut().find(|(marked, _)| *marked == block) {
             *lowest = (*lowest).min(first);
         } else if self.marks.len() < most {
@@ -121,11 +197,13 @@ impl DirtyMarks {
     }
 
     pub(super) fn remove(&mut self, block: BlockId) {
+        self.visits += self.marks.len() as u64;
         self.marks.retain(|(marked, _)| *marked != block);
     }
 
     /// Keeps the marks `keep` accepts, and no more room than `most` marks need.
     pub(super) fn prune(&mut self, most: usize, mut keep: impl FnMut(BlockId) -> bool) {
+        self.visits += self.marks.len() as u64;
         self.marks.retain(|(block, _)| keep(*block));
         self.marks.shrink_to(most);
     }
@@ -182,7 +260,18 @@ pub(super) struct Subscriber {
     pub sweep_ready: Vec<pb::BlockInfo>,
     pub sweep_ready_bytes: usize,
     pub deferred: VecDeque<DeferredFetch>,
+    /// Snapshots of this subscription that started over because of what the document did,
+    /// since it was last up to date. After [`LAZY_SNAPSHOTS`] of them the next one is held.
+    pub restarts: u32,
+    /// The blocks its held snapshot listed, kept until it has caught up.
+    pub listed: Option<Listed>,
+    /// The deltas after `sent_seq` that are built from a plan and not from the log.
+    pub plan: Option<Plan>,
 }
+
+/// How often a snapshot that is read from the document page by page may start over because
+/// of what the document did, before the next one copies the block list first.
+pub(super) const LAZY_SNAPSHOTS: u32 = 2;
 
 impl Subscriber {
     pub(super) fn new(request_id: u64, requested_cols: u32, cols: u16, window: Window) -> Self {
@@ -205,7 +294,16 @@ impl Subscriber {
             sweep_ready: Vec::new(),
             sweep_ready_bytes: 0,
             deferred: VecDeque::new(),
+            restarts: 0,
+            listed: None,
+            plan: None,
         }
+    }
+
+    /// It holds a copy of the document's block list, or the ids of one.
+    pub(super) fn holds_snapshot(&self) -> bool {
+        self.listed.is_some()
+            || matches!(&self.phase, Phase::Paging(Paging { blocks: Pages::Held { .. }, .. }))
     }
 
     /// The publisher's estimate of the transport's queue for this subscriber.
@@ -256,15 +354,22 @@ impl Subscriber {
     /// Bytes held for this subscriber.
     pub(super) fn bytes(&self) -> usize {
         let paging = match &self.phase {
-            Phase::Paging(paging) => {
-                paging.captured_bytes
-                    + paging.captured.capacity()
-                        * (size_of::<BlockId>() + size_of::<pb::BlockInfo>())
+            Phase::Paging(Paging {
+                blocks: Pages::Lazy { captured, captured_bytes, .. }, ..
+            }) => {
+                captured_bytes
+                    + captured.capacity() * (size_of::<BlockId>() + size_of::<pb::BlockInfo>())
             }
-            Phase::Following => 0,
+            Phase::Paging(Paging { blocks: Pages::Held { infos, bytes, listed }, .. }) => {
+                bytes + infos.capacity() * size_of::<pb::BlockInfo>() + listed.bytes()
+            }
+            Phase::Following | Phase::Waiting => 0,
         };
+        let plan = self.plan.as_ref().map_or(0, |plan| plan.ops.capacity() * size_of::<LogOp>());
         size_of::<Self>()
             + paging
+            + self.listed.as_ref().map_or(0, Listed::bytes)
+            + plan
             + self.dirty.bytes()
             + self.sweep_ready.capacity() * size_of::<pb::BlockInfo>()
             + self.sweep_ready_bytes

@@ -165,7 +165,7 @@ fn limits() -> impl Strategy<Value = PublisherLimits> {
     prop_oneof![2 => Just(default), 2 => Just(smallest_limits()), 6 => drawn]
 }
 
-// How the worker of a session drives the publisher.
+/// How the worker of a session drives the publisher.
 #[derive(Debug, Clone, Copy, Default)]
 struct Driver {
     /// As the session runtime does: no call to the publisher after an engine call that

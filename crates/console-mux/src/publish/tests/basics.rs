@@ -181,8 +181,9 @@ fn a_window_larger_than_the_limit_is_clamped_to_its_last_blocks() {
     assert_eq!(op_names(&sent), ["changed", "changed", "rows", "rows"]);
     stage.out.clear();
 
-    // A range over all four blocks keeps its last two; a reversed range and a range that
-    // names a block the document does not hold select nothing.
+    // A range over all four blocks keeps its last two; a reversed range selects nothing. An
+    // end the document does not hold is resolved: the range keeps its other end and reaches
+    // two blocks from it, and with neither end it is the newest two blocks.
     let mut window = |first: console_domain::BlockId, last: console_domain::BlockId| {
         let request = pb::DocumentSetWindowRequest {
             document_id: stage.document().to_bytes().to_vec(),
@@ -209,7 +210,12 @@ fn a_window_larger_than_the_limit_is_clamped_to_its_last_blocks() {
     assert_eq!(window(blocks[0], blocks[3]), ["changed", "changed", "rows", "rows"]);
     assert_eq!(window(blocks[0], blocks[1]), ["rows", "rows", "changed", "changed"]);
     assert_eq!(window(blocks[3], blocks[0]), ["changed"; 4]);
-    assert_eq!(window(blocks[0], console_domain::BlockId::new()), ["changed"; 4]);
+    let unknown = console_domain::BlockId::new;
+    assert_eq!(window(blocks[0], unknown()), ["rows", "rows", "changed", "changed"]);
+    assert_eq!(window(blocks[1], unknown()), ["changed", "rows", "rows", "changed"]);
+    assert_eq!(window(unknown(), blocks[2]), ["changed", "rows", "rows", "changed"]);
+    assert_eq!(window(unknown(), blocks[0]), ["rows", "changed", "changed", "changed"]);
+    assert_eq!(window(unknown(), unknown()), ["changed", "changed", "rows", "rows"]);
 }
 
 #[test]
@@ -819,12 +825,19 @@ fn the_window_response_says_what_is_in_effect_after_clamping() {
     // A range within the limit; one beyond it keeps its last three blocks.
     assert_eq!(ask(Some(range(blocks[1], blocks[2])), 40), Ok((range(blocks[1], blocks[2]), 40)));
     assert_eq!(ask(Some(range(blocks[0], blocks[5])), 40), Ok((range(blocks[3], blocks[5]), 40)));
-    // Ranges that select nothing: reversed, with a block the document does not hold, absent.
+    // Ranges that select nothing: reversed, absent.
     let nothing = pb::ViewportWindow::default();
     assert_eq!(ask(Some(range(blocks[4], blocks[1])), 40), Ok((nothing.clone(), 40)));
-    let unknown = console_domain::BlockId::new();
-    assert_eq!(ask(Some(range(blocks[0], unknown)), 40), Ok((nothing.clone(), 40)));
     assert_eq!(ask(None, 40), Ok((nothing, 40)));
+    // An end the document does not hold (it was removed) is resolved, and the response says
+    // to what: the range keeps its other end and reaches three blocks from it; with neither
+    // end it is the newest three blocks.
+    let unknown = console_domain::BlockId::new;
+    assert_eq!(ask(Some(range(blocks[0], unknown())), 40), Ok((range(blocks[0], blocks[2]), 40)));
+    assert_eq!(ask(Some(range(blocks[4], unknown())), 40), Ok((range(blocks[4], blocks[5]), 40)));
+    assert_eq!(ask(Some(range(unknown(), blocks[4])), 40), Ok((range(blocks[2], blocks[4]), 40)));
+    assert_eq!(ask(Some(range(unknown(), blocks[1])), 40), Ok((range(blocks[0], blocks[1]), 40)));
+    assert_eq!(ask(Some(range(unknown(), unknown())), 40), Ok((range(blocks[3], blocks[5]), 40)));
     // The width: above 1,000 it is clamped, and 0 is refused.
     assert_eq!(ask(Some(tail(1)), 5_000), Ok((tail(1), 1_000)));
     assert_eq!(ask(Some(tail(1)), 1), Ok((tail(1), 1)));
