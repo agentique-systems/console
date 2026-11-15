@@ -16,6 +16,12 @@
 //! `CREATE_NO_WINDOW`: a benchmark started from a process without a console (an IDE, a
 //! scheduled task) must not flash a console window on the desktop of the person using the
 //! machine.
+//!
+//! **The machine's execution policy.** The Windows query starts PowerShell without a policy
+//! switch, and `ChildSpec` drops a process-scope policy inherited from whatever started the
+//! benchmark: the query runs under the policy configured for the user and the machine
+//! (STATUS F-53). What PowerShell refuses or cannot do is printed as `SKIP: <reason>`; the
+//! facts concerned stay unknown and the run continues.
 
 use std::io::Read;
 use std::path::Path;
@@ -144,6 +150,15 @@ impl MachineInfo {
 #[cfg(any(windows, test))]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// Where a PowerShell that was started with a policy switch keeps that policy for its
+/// children: the process scope, which wins over the policy configured for the user and the
+/// machine. No child of this module inherits it (see the module documentation).
+const PROCESS_SCOPE_POLICY: &str = "PSExecutionPolicyPreference";
+
+/// At most this many refusals of one query are printed.
+#[cfg(any(windows, test))]
+const MAX_REPORTED_ERRORS: usize = 5;
+
 /// One external query, described before it becomes a process. The only place in this module
 /// that builds a [`Command`], so that no child can be started without the window rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,11 +183,12 @@ impl ChildSpec {
         }
     }
 
-    /// The command for this query: no stdin, stdout captured, stderr discarded, and on
-    /// Windows the creation flags of the spec.
+    /// The command for this query: no stdin, stdout captured, stderr discarded, no inherited
+    /// process-scope execution policy, and on Windows the creation flags of the spec.
     fn command(&self) -> Command {
         let mut command = Command::new(&self.program);
         command.args(&self.args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        command.env_remove(PROCESS_SCOPE_POLICY);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -239,8 +255,20 @@ impl MachineInfo {
 /// [`COMMAND_TIMEOUT`]. The child is killed on timeout, so a hanging tool cannot hang a
 /// benchmark run. On Windows the child has no console window (see `ChildSpec`).
 fn run_command(program: &str, args: &[&str]) -> Option<String> {
-    let mut child = ChildSpec::new(program, args).command().spawn().ok()?;
-    let mut stdout = child.stdout.take()?;
+    try_command(program, args).ok()
+}
+
+/// [`run_command`], with the reason when there is no output: the program could not be started
+/// (it is missing, or the machine refused it), did not finish in time, or reported a failure.
+fn try_command(program: &str, args: &[&str]) -> Result<String, String> {
+    let spawned = ChildSpec::new(program, args).command().spawn();
+    let mut child = spawned.map_err(|error| format!("{program} could not be started: {error}"))?;
+    let Some(mut stdout) = child.stdout.take() else {
+        // `ChildSpec::command` always pipes stdout; stop the child rather than leave it.
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("{program} has no output pipe"));
+    };
     // Read on a helper thread so a child that fills the pipe cannot deadlock the wait below.
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -259,17 +287,22 @@ fn run_command(program: &str, args: &[&str]) -> Option<String> {
             Ok(None) | Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return None;
+                return Err(format!(
+                    "{program} did not finish within {} s and was stopped",
+                    COMMAND_TIMEOUT.as_secs()
+                ));
             }
         }
     };
     if !status.success() {
-        return None;
+        return Err(format!("{program} ended with {status}"));
     }
     // The child has exited, so its end of the pipe is closed and the reader finishes at
     // once. The bound only guards against a grandchild that inherited the pipe and lives on.
-    let bytes = rx.recv_timeout(READER_GRACE).ok()?;
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+    let bytes = rx
+        .recv_timeout(READER_GRACE)
+        .map_err(|_| format!("the output of {program} could not be read"))?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// `(HEAD commit, working tree dirty)` of the repository containing `dir`, the directory of
@@ -303,6 +336,10 @@ fn non_empty(s: &str) -> Option<String> {
 /// PowerShell 5.1 ships with every supported Windows version. Each line is one statement and
 /// the script uses single quotes only, so it can be joined with `;` and survives
 /// command-line quoting unchanged. `{PID}` is replaced before use.
+///
+/// The query is an inline command, which every execution policy allows. A policy can still
+/// refuse to load a module that a line needs (Defender's cmdlets are a script module); that
+/// line then yields nothing, and the last line prints what PowerShell said as `error=` lines.
 #[cfg(windows)]
 const WINDOWS_QUERY: &str = "\
 $ErrorActionPreference = 'SilentlyContinue'
@@ -322,6 +359,7 @@ $pr = Get-Process -Id {PID}
 'display_hz=' + $vc.CurrentRefreshRate
 'realtime_av=' + $mp.RealTimeProtectionEnabled
 'process_priority=' + $pr.PriorityClass
+foreach ($e in $Error) { 'error=' + ($e.ToString() -replace '\\s+', ' ') }
 exit 0
 ";
 
@@ -332,20 +370,39 @@ fn os_facts(_logical_cores: u32) -> OsFacts {
         .lines()
         .collect::<Vec<_>>()
         .join("; ");
-    run_command(
-        "powershell.exe",
-        &[
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            &script,
-        ],
-    )
-    .map(|out| parse_windows_report(&out))
-    .unwrap_or_default()
+    // No policy switch: the query runs under the machine's execution policy (STATUS F-53).
+    // What is refused is reported and skipped, never retried another way.
+    let args = ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script.as_str()];
+    match try_command("powershell.exe", &args) {
+        Ok(report) => {
+            for error in parse_windows_errors(&report) {
+                eprintln!("SKIP: a Windows machine fact was not collected: {error}");
+            }
+            parse_windows_report(&report)
+        }
+        Err(reason) => {
+            eprintln!("SKIP: the Windows machine facts were not collected: {reason}");
+            OsFacts::default()
+        }
+    }
+}
+
+/// What PowerShell could not do while it ran the Windows query: the values of the `error=`
+/// lines, each once, at most [`MAX_REPORTED_ERRORS`].
+#[cfg(any(windows, test))]
+fn parse_windows_errors(report: &str) -> Vec<String> {
+    let mut errors: Vec<String> = Vec::new();
+    let reported = report
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .filter(|(key, _)| key.trim() == "error")
+        .filter_map(|(_, message)| non_empty(message));
+    for message in reported {
+        if errors.len() < MAX_REPORTED_ERRORS && !errors.contains(&message) {
+            errors.push(message);
+        }
+    }
+    errors
 }
 
 /// Parses the `key=value` lines printed by the Windows query. Missing or empty values stay
@@ -579,6 +636,36 @@ mod tests {
         assert!(product.contains("command.creation_flags(self.creation_flags);"));
     }
 
+    /// STATUS F-53: a PowerShell that was itself started with a policy switch (the tool that
+    /// runs a build often is) hands that policy to its children in the environment. No query
+    /// of this module inherits it, and nothing else about the environment changes.
+    #[test]
+    fn no_child_process_inherits_a_process_scope_policy() {
+        for spec in
+            [ChildSpec::new("powershell.exe", &["-Command", "1"]), ChildSpec::new("git", &[])]
+        {
+            let command = spec.command();
+            let changes: Vec<_> = command
+                .get_envs()
+                .map(|(name, value)| (name.to_string_lossy().into_owned(), value.is_some()))
+                .collect();
+            assert_eq!(changes, [("PSExecutionPolicyPreference".to_owned(), false)], "{spec:?}");
+        }
+    }
+
+    /// A query that cannot run says why, so that the caller can print `SKIP: <reason>`.
+    #[test]
+    fn a_command_that_cannot_run_says_why() {
+        let missing = try_command("console-bench-no-such-program", &[]).unwrap_err();
+        assert!(
+            missing.starts_with("console-bench-no-such-program could not be started: "),
+            "{missing}"
+        );
+        let failed = try_command("git", &["console-bench-no-such-subcommand"]).unwrap_err();
+        assert!(failed.starts_with("git ended with "), "{failed}");
+        assert!(try_command("git", &["--version"]).unwrap().starts_with("git version"));
+    }
+
     /// The effect of the flag, asked from inside a real child: it has no console window, or
     /// at most an invisible one. Nothing is opened to test this: without the flag the child
     /// would share this test's console, not create one.
@@ -723,6 +810,29 @@ mod tests {
                 cpu_load_percent: Some(17),
             }
         );
+    }
+
+    /// What a policy refuses inside the query is listed for the `SKIP` lines, once each.
+    #[test]
+    fn windows_report_errors_are_listed_once_each() {
+        let refused = "File C:\\Windows\\system32\\WindowsPowerShell\\v1.0\\Modules\\Defender\\Defender.psd1 \
+                       cannot be loaded because running scripts is disabled on this system. For \
+                       more information, see about_Execution_Policies at \
+                       https:/go.microsoft.com/fwlink/?LinkID=135170.";
+        let report = format!(
+            "os=Microsoft Windows 10 Home\r\nrealtime_av=\r\nerror={refused}\r\n\
+             error=Access is denied. \r\nerror={refused}\r\nerror=\r\nerror =a=b\r\n"
+        );
+        // A message keeps its own `=`; a repeated and an empty message are dropped.
+        assert_eq!(parse_windows_errors(&report), [refused, "Access is denied.", "a=b"]);
+        // The facts that were collected are still read.
+        let facts = parse_windows_report(&report);
+        assert_eq!(facts.os.as_deref(), Some("Microsoft Windows 10 Home"));
+        assert_eq!(facts.realtime_av, None);
+
+        assert_eq!(parse_windows_errors("os=x\ncpu_model=y\n"), Vec::<String>::new());
+        let many: String = (0..9).map(|n| format!("error=e{n}\n")).collect();
+        assert_eq!(parse_windows_errors(&many), ["e0", "e1", "e2", "e3", "e4"]);
     }
 
     #[test]

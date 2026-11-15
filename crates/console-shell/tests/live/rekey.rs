@@ -26,10 +26,10 @@ use console_shell::{
 
 use crate::flow::osc_texts;
 use crate::harness::{
-    Home, Options, Osc, STEP_TIMEOUT, Shell, Target, announced_nonces, briefs, find, git_bash,
-    oscs_7711, replay, serial,
+    Home, Options, Osc, START_TIMEOUT, STEP_TIMEOUT, Shell, Target, announced_nonces, briefs, find,
+    git_bash, oscs_7711, replay, serial,
 };
-use crate::powershell::{host_profile_path, profile_path};
+use crate::powershell::{host_profile_path, policy_refusal, profile_path, skipped_for_policy};
 
 /// The nonce a forger announces. Not a secret: it is written in the forger's own file.
 const FORGED: &str = "f0e1d2c3b4a5968778695a4b3c2d1e0f";
@@ -148,9 +148,14 @@ fn forged_hello(pid: u32) -> AuthOutcome {
     })
 }
 
-const POWERSHELL_ARGS: &[&str] = &["-NoLogo", "-ExecutionPolicy", "RemoteSigned"];
+/// The user's arguments for PowerShell. No policy switch: the profile runs under the machine's
+/// own policy, and the harness removes the process-scope policy that the tool running the
+/// tests passes down (COMMON.md).
+const POWERSHELL_ARGS: &[&str] = &["-NoLogo"];
 
-/// Starts PowerShell with a profile that runs the forger with `arguments`.
+/// Starts PowerShell with a profile that runs the forger with `arguments`. Returns `None`
+/// (after printing why) when the shell is missing, or when the machine's policy refused the
+/// profile: then there is no forger, and nothing else is tried.
 fn powershell_with_forger(target: Target, arguments: &str) -> Option<(Shell, std::path::PathBuf)> {
     let home = Home::new();
     let home_path = home.path().to_path_buf();
@@ -160,7 +165,18 @@ fn powershell_with_forger(target: Target, arguments: &str) -> Option<(Shell, std
         &format!("& cmd.exe /d /c (Join-Path $env:USERPROFILE 'forger.cmd') {arguments}\n"),
     );
     let options = Options { args: POWERSHELL_ARGS, ..Options::default() };
-    Some((Shell::start(target, home, &options)?, home_path))
+    let shell = Shell::start(target, home, &options)?;
+    // PowerShell runs the profile before the injected text: by the time the genuine hello is
+    // there, a refusal of the profile is there too.
+    shell.cap.wait_until(shell.left(START_TIMEOUT), |bytes| {
+        let hello = find(bytes, b";H;pwsh;").or_else(|| find(bytes, b";H;powershell;"));
+        (hello.is_some() || policy_refusal(bytes).is_some()).then_some(())
+    });
+    if skipped_for_policy(&shell, "the forger it starts") {
+        shell.finish();
+        return None;
+    }
+    Some((shell, home_path))
 }
 
 /// Types a command in a session that has no verified markers any more and waits until its
@@ -646,10 +662,12 @@ fn the_manual_install_in_a_profile_plus_injection_reports_once(target: Target) {
     let ran = shell.run(line);
     let state = answer(&ran.output_text()).unwrap_or_default();
     if !state.starts_with("manual-loaded") {
+        let said = policy_refusal(&shell.cap.snapshot());
         eprintln!(
             "SKIP: {target:?}: the execution policy of this machine does not load profile \
              scripts, so the manual install did not run before the injected text. The policy \
-             was not overridden."
+             was not overridden. PowerShell said: {}",
+            said.as_deref().unwrap_or("(nothing about the profile)")
         );
         shell.finish();
         return;
@@ -693,6 +711,10 @@ fn powershell_restates_its_level_when_psreadline_is_loaded_later(target: Target)
 
     let boot = shell.boot();
     assert_eq!(briefs(&boot), ["H", "W", "P", "I"]);
+    if skipped_for_policy(&shell, "the profile that takes PSReadLine out") {
+        shell.finish();
+        return;
+    }
     let VerifiedMarker::Hello { pid, level, .. } = boot[0].marker.clone() else {
         panic!("first marker is {:?}", boot[0].marker);
     };
