@@ -1,6 +1,6 @@
 //! [`DocumentView`]: the state machine that turns the daemon's messages into frames.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::time::Duration;
 
@@ -26,6 +26,10 @@ const MAX_STRIKES: u8 = 2;
 /// again. Two refusals with fewer applied deltas between them end in `Failed`, so a peer that
 /// keeps sending unreadable messages costs at most one snapshot per this many deltas.
 const REFUSAL_WINDOW_DELTAS: u32 = 64;
+
+/// Most window requests remembered while their responses are under way. When more are
+/// unanswered the oldest is forgotten, and its response, should it still come, is ignored.
+const MAX_WINDOWS_IN_FLIGHT: usize = 16;
 
 /// Where the subscription stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -348,6 +352,9 @@ pub struct DocumentView {
     window: Window,
     /// `window` or `cols` changed since they were last sent.
     window_dirty: bool,
+    /// The window requests made on this connection that have no response yet, oldest first,
+    /// each with its width: at most `MAX_WINDOWS_IN_FLIGHT`.
+    windows_in_flight: VecDeque<(Window, u32)>,
     /// The most blocks the daemon was seen to give a window on this connection.
     window_cap: Option<u32>,
     /// The window the view asked for last that the daemon answered with another one. It is
@@ -420,6 +427,7 @@ impl DocumentView {
             restarts: 0,
             window: Window::Tail(tail_blocks(0, limits.margin_blocks)),
             window_dirty: false,
+            windows_in_flight: VecDeque::new(),
             window_cap: None,
             cut_window: None,
             alt_screen: None,
@@ -766,6 +774,7 @@ impl DocumentView {
         self.link = Link::NeedSubscribe;
         self.daemon_cols = 0;
         self.subscribe_cols = None;
+        self.windows_in_flight.clear();
         self.window_cap = None;
         self.cut_window = None;
         self.cols_cap = None;
@@ -1816,6 +1825,12 @@ impl DocumentView {
     /// nothing, except that the daemon's width is unknown from then on. What was learned
     /// is forgotten with [`connection_reset`](Self::connection_reset).
     ///
+    /// **Ignored**, and counted in [`ViewStats::ignored_window_responses`], when the request
+    /// is not one this view made on this connection and still awaits the answer to: a
+    /// response that arrives after [`connection_reset`](Self::connection_reset), a second
+    /// answer, an answer to a request older than one already answered (responses come in
+    /// the order of their requests), or to one of more than 16 left unanswered.
+    ///
     /// Refused with an error, and nothing is adopted, when the request is for another
     /// document or a window holds an id that is not an id. A refusal is counted and has no
     /// other consequence: the view stays in step.
@@ -1839,6 +1854,17 @@ impl DocumentView {
         }
         let asked = request.window.as_ref().map(wire::window).transpose()?;
         let given = response.window.as_ref().map(wire::window).transpose()?;
+        // The request must be one the view made on this connection and has no answer to.
+        let awaited = asked.and_then(|asked| {
+            self.windows_in_flight.iter().position(|sent| *sent == (asked, request.cols))
+        });
+        let (Some(asked), Some(awaited)) = (asked, awaited) else {
+            self.stats.ignored_window_responses += 1;
+            return Ok(());
+        };
+        // Responses come in the order of their requests: what was asked before this one has
+        // been answered or will not be.
+        self.windows_in_flight.drain(..=awaited);
 
         self.daemon_cols = response.cols;
         if response.cols != 0 && response.cols != request.cols && request.cols == self.cols {
@@ -1848,7 +1874,7 @@ impl DocumentView {
             self.adopt_cols(response.cols.min(MAX_COLS));
         }
 
-        let (Some(asked), Some(given)) = (asked, given) else { return Ok(()) };
+        let Some(given) = given else { return Ok(()) };
         if given == asked {
             if self.cut_window == Some(asked) {
                 // The daemon gives it now.
@@ -2058,6 +2084,10 @@ impl DocumentView {
                 self.window_dirty = false;
             }
             Link::Live if self.window_dirty => {
+                if self.windows_in_flight.len() >= MAX_WINDOWS_IN_FLIGHT {
+                    self.windows_in_flight.pop_front();
+                }
+                self.windows_in_flight.push_back((self.window, self.cols));
                 requests.push(Request::SetWindow(pb::DocumentSetWindowRequest {
                     document_id: self.document.to_bytes().to_vec(),
                     window: Some(wire::window_message(self.window)),
@@ -2354,6 +2384,9 @@ impl DocumentView {
             return Err(format!("alt screen revision {} was never given out", alt.revision));
         }
         self.blocks.validate_widths()?;
+        if self.windows_in_flight.len() > MAX_WINDOWS_IN_FLIGHT {
+            return Err(format!("{} window requests in flight", self.windows_in_flight.len()));
+        }
         if self.cols > MAX_COLS {
             return Err(format!("{} columns in effect, {} asked for", self.cols, self.asked_cols));
         }

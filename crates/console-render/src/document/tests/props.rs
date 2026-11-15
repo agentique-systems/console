@@ -1669,8 +1669,11 @@ fn play(messages: Vec<Hostile>) -> Result<Reached, TestCaseError> {
                         window: view.subscribe_request().window,
                         cols: view.cols(),
                     }
+                } else if pick == 0 {
+                    // Out of order: the answer to the newest request.
+                    asked_windows.pop().expect("a request was made")
                 } else {
-                    asked_windows.swap_remove(pick % asked_windows.len())
+                    asked_windows.remove(0)
                 };
                 let well_formed = window.as_ref().is_none_or(|window| wire::window(window).is_ok());
                 let response = pb::DocumentSetWindowResponse {
@@ -1678,12 +1681,19 @@ fn play(messages: Vec<Hostile>) -> Result<Reached, TestCaseError> {
                     cols: cols.unwrap_or(request.cols),
                 };
                 let before = (view.last_seq(), order(&view), view.sync_state());
+                let own = (view.cols(), view.subscribe_request().window);
+                let ignored = view.stats().ignored_window_responses;
                 let result = view.apply_window_response(&request, &response);
                 // Whatever it says, a window response changes no block and loses no step.
                 prop_assert_eq!((view.last_seq(), order(&view), view.sync_state()), before);
                 prop_assert_eq!(result.is_ok(), well_formed);
                 prop_assert!(view.cols() <= MAX_COLS);
-                reached.window_responses += u64::from(result.is_ok());
+                // One that is refused or ignored changes nothing at all.
+                let taken = result.is_ok() && view.stats().ignored_window_responses == ignored;
+                if !taken {
+                    prop_assert_eq!((view.cols(), view.subscribe_request().window), own);
+                }
+                reached.window_responses += u64::from(taken);
             }
             Hostile::Collapse { block, choice } => {
                 let id = bid(block);
@@ -1826,7 +1836,7 @@ fn the_hostile_generator_reaches_the_code_behind_the_checks() {
     assert!(total.pushes_stored >= 100, "{total:?}");
     assert!(total.discarded_row_deltas >= 50, "{total:?}");
     assert!(total.restarts >= 15, "{total:?}");
-    assert!(total.window_responses >= 200, "{total:?}");
+    assert!(total.window_responses >= 60, "{total:?}");
     assert!(total.chosen >= 100, "{total:?}");
 }
 

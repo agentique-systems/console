@@ -541,6 +541,9 @@ pub struct ViewStats {
     pub discarded_row_deltas: u64,
     /// Snapshots the daemon started over while pages were pending (contract C-1.4).
     pub snapshot_restarts: u64,
+    /// Window responses ignored because their request was not one the view was awaiting an
+    /// answer to on this connection.
+    pub ignored_window_responses: u64,
     /// Replay responses ignored because the view had asked for a snapshot.
     pub ignored_replays: u64,
     /// Subscribe responses ignored because the view had given up ([`SyncState::Failed`]).

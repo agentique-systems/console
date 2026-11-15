@@ -128,7 +128,8 @@
 //! - Sends every [`Request`] once, in order. Each has a response.
 //! - Hands a `DocumentSetWindowResponse` to `apply_window_response` **together with its
 //!   request**, in its place among the deltas: the row counts that follow it are for the
-//!   width it names.
+//!   width it names. Never after `connection_reset`: what a response of the old connection
+//!   says of the daemon's width and limits is not true of the new one.
 //! - Hands a `BlockRowsResponse` to `apply_rows` **together with its request**, and calls
 //!   `fetch_failed` when a fetch gets an error or no reply: a fetch that is never settled
 //!   holds one of the [`ViewLimits::max_inflight_fetches`] slots. Each request is settled

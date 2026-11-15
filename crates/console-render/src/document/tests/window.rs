@@ -201,6 +201,46 @@ fn a_response_to_a_width_the_view_has_left_is_not_adopted() {
 }
 
 #[test]
+fn a_response_to_a_request_the_view_does_not_await_is_ignored() {
+    let mut view = hundred(2);
+    view.set_layout(120, ROW, key_for(120, ROW));
+    let request = window_of(&mut view);
+    let clamped = pb::DocumentSetWindowResponse { window: Some(tail(1)), cols: 100 };
+
+    // The connection is replaced: what the old one's daemon answered says nothing about
+    // the new one's width or limits.
+    view.connection_reset();
+    subscribe_of(&mut view);
+    view.apply_subscribe(&replay(0)).unwrap();
+    assert_eq!(view.apply_window_response(&request, &clamped), Ok(()));
+    assert_eq!(view.stats().ignored_window_responses, 1);
+    assert_eq!((view.cols(), view.subscribe_request().window), (120, request.window.clone()));
+
+    // A request the view never made, and a second answer to one that was answered.
+    let made_up = pb::DocumentSetWindowRequest { cols: 77, ..request.clone() };
+    assert_eq!(view.apply_window_response(&made_up, &clamped), Ok(()));
+    view.scroll_to_offset(50 * 5 * ROW);
+    let request = window_of(&mut view);
+    view.apply_window_response(&request, &granted(&request)).unwrap();
+    assert_eq!(view.apply_window_response(&request, &clamped), Ok(()));
+    assert_eq!(view.stats().ignored_window_responses, 3);
+    assert_eq!((view.cols(), view.subscribe_request().window), (120, request.window));
+    assert_eq!(view.stats().rejected_messages, 0);
+
+    // Responses come in the order of their requests: the answer to a later request settles
+    // the earlier ones, whose answers were lost.
+    view.scroll_to_offset(20 * 5 * ROW);
+    let lost = window_of(&mut view);
+    view.scroll_to_offset(70 * 5 * ROW);
+    let later = window_of(&mut view);
+    view.apply_window_response(&later, &granted(&later)).unwrap();
+    assert_eq!(view.apply_window_response(&lost, &clamped), Ok(()));
+    assert_eq!(view.stats().ignored_window_responses, 4);
+    assert_eq!(view.cols(), 120);
+    view.validate().unwrap();
+}
+
+#[test]
 fn the_view_asks_for_no_more_columns_than_the_contract_allows() {
     let mut view = DocumentView::new(doc(), 5_000, ROW, KEY, limits());
     assert_eq!(view.cols(), MAX_COLS);
