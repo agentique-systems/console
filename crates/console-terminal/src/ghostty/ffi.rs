@@ -68,6 +68,8 @@ pub(crate) struct Point {
     pub value: PointValue,
 }
 
+/// `GHOSTTY_POINT_TAG_ACTIVE`.
+pub(crate) const POINT_TAG_ACTIVE: i32 = 0;
 /// `GHOSTTY_POINT_TAG_HISTORY`.
 pub(crate) const POINT_TAG_HISTORY: i32 = 3;
 
@@ -377,6 +379,13 @@ unsafe extern "C" {
         data: i32,
         out: *mut c_void,
     ) -> GResult;
+    pub(crate) fn ghostty_render_state_row_get_multi(
+        iterator: RowIterator,
+        count: usize,
+        keys: *const i32,
+        values: *mut *mut c_void,
+        out_written: *mut usize,
+    ) -> GResult;
     pub(crate) fn ghostty_render_state_row_set(
         iterator: RowIterator,
         option: i32,
@@ -541,6 +550,7 @@ mod tests {
         let values: &[(&str, &str, i64)] = &[
             ("GhosttyResult", "SUCCESS", SUCCESS.into()),
             ("GhosttyResult", "OUT_OF_SPACE", OUT_OF_SPACE.into()),
+            ("GhosttyPointTag", "ACTIVE", POINT_TAG_ACTIVE.into()),
             ("GhosttyPointTag", "HISTORY", POINT_TAG_HISTORY.into()),
             ("GhosttyStyleColorTag", "PALETTE", STYLE_COLOR_PALETTE.into()),
             ("GhosttyStyleColorTag", "RGB", STYLE_COLOR_RGB.into()),

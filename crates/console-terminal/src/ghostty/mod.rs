@@ -32,6 +32,7 @@ mod ffi;
 mod layout;
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::{CStr, c_void};
 use std::fmt;
 use std::mem;
@@ -155,6 +156,11 @@ struct Render {
     stale: Vec<bool>,
     /// The terminal has not changed since `cache` was brought up to date.
     fresh: bool,
+    /// Buffers reused for every row an update converts.
+    scratch: Scratch,
+    /// Tests: the most pages one update's style cache has seen.
+    #[cfg(test)]
+    max_pages: usize,
 }
 
 impl Drop for Render {
@@ -250,25 +256,63 @@ trait CellExtras {
     fn style(&mut self, x: u16) -> Option<ffi::Style>;
     /// Appends the grapheme cluster of the cell in column `x` (base codepoint first) to `out`.
     fn graphemes(&mut self, x: u16, out: &mut Vec<char>);
+    /// An identity of the page that holds the row, for caching styles across rows, or `None`
+    /// when styles may only be cached within the row.
+    fn page(&mut self) -> Option<usize>;
 }
 
-/// The styles of one row by id, each read once. Style ids belong to the page that holds the
-/// row, so they are stable within one row.
+/// Styles by id, each read from the library at most once per render-state update.
+///
+/// A style id names a style within the page that holds the row. Within one row the id alone is
+/// the key; across rows the key is the page and the id. A row's page is the `node` of a grid
+/// reference to it, which grid_ref.h documents as "the internal storage page that holds the
+/// cell"; it is only compared for equality, and only while the terminal does not change: the
+/// cache is cleared at every update.
 #[derive(Default)]
-struct RowStyles(Vec<(u16, Style)>);
+struct StyleCache {
+    row: Vec<(u16, Style)>,
+    pages: HashMap<(usize, u16), Style>,
+}
 
-impl RowStyles {
+impl StyleCache {
+    fn start_row(&mut self) {
+        self.row.clear();
+    }
+
+    fn clear(&mut self) {
+        self.row.clear();
+        self.pages.clear();
+    }
+
     fn get(&mut self, id: u16, x: u16, extras: &mut impl CellExtras) -> Style {
         if id == 0 {
             return Style::default();
         }
-        if let Some((_, style)) = self.0.iter().find(|(known, _)| *known == id) {
-            return *style;
+        if let Some(&(_, style)) = self.row.iter().find(|(known, _)| *known == id) {
+            return style;
         }
-        let style = extras.style(x).map(|style| convert_style(&style)).unwrap_or_default();
-        self.0.push((id, style));
+        let page = extras.page();
+        let style = match page.and_then(|page| self.pages.get(&(page, id))) {
+            Some(style) => *style,
+            None => {
+                let style = extras.style(x).map(|style| convert_style(&style)).unwrap_or_default();
+                if let Some(page) = page {
+                    self.pages.insert((page, id), style);
+                }
+                style
+            }
+        };
+        self.row.push((id, style));
         style
     }
+}
+
+/// Buffers reused for every converted row: the style cache and the cluster buffer. A row's own
+/// text and runs are allocated per row, because the rows are handed out.
+#[derive(Default)]
+struct Scratch {
+    styles: StyleCache,
+    marks: Vec<char>,
 }
 
 /// Converts one library row from its packed cells.
@@ -277,9 +321,11 @@ fn convert_row(
     raws: &[ffi::Cell],
     wrapped: bool,
     extras: &mut impl CellExtras,
+    scratch: &mut Scratch,
 ) -> Row {
     let raws = &raws[..raws.len().min(usize::from(MAX_COLS))];
-    let mut styles = RowStyles::default();
+    let Scratch { styles, marks } = scratch;
+    styles.start_row();
     // Trailing cells that show nothing are not part of the row, unless it is soft-wrapped.
     let end = if wrapped {
         raws.len()
@@ -306,7 +352,6 @@ fn convert_row(
         end
     };
     let mut out = RowBuilder::new(wrapped, end);
-    let mut marks: Vec<char> = Vec::new();
     let probe = layout.plain_probe();
     let codepoint = |value: u32| match value {
         0 => ' ',
@@ -352,7 +397,7 @@ fn convert_row(
         let base = match cell.content {
             Content::Codepoint(value) => codepoint(value),
             Content::Grapheme(first) => {
-                extras.graphemes(x, &mut marks);
+                extras.graphemes(x, marks);
                 if marks.is_empty() { codepoint(first) } else { marks.remove(0) }
             }
             Content::BgPalette(index) => {
@@ -364,17 +409,22 @@ fn convert_row(
                 ' '
             }
         };
-        out.push(base, &marks, wide, style);
+        out.push(base, marks, wide, style);
     }
     out.finish()
 }
 
-/// Styles and clusters of the row a render-state row iterator is on.
+/// Styles, clusters, and the page of the row a render-state row iterator is on.
 struct RenderExtras {
     iterator: ffi::RowIterator,
     cells: ffi::RowCells,
     /// `cells` has been populated for the current row.
     populated: bool,
+    term: ffi::Terminal,
+    /// The row as a grid point: tag and row (`GHOSTTY_POINT_TAG_*`).
+    point: (i32, u32),
+    /// The page, once looked up.
+    page: Option<Option<usize>>,
 }
 
 impl RenderExtras {
@@ -451,18 +501,34 @@ impl CellExtras for RenderExtras {
         let written = if large.is_empty() { &bytes[..] } else { &large[..] };
         out.extend(String::from_utf8_lossy(&written[..buffer.len.min(written.len())]).chars());
     }
+
+    fn page(&mut self) -> Option<usize> {
+        *self.page.get_or_insert_with(|| {
+            let mut grid = ffi::GridRef::default();
+            let point = ffi::Point::new(self.point.0, 0, self.point.1);
+            // SAFETY: `term` is live and has not changed since the render-state update this
+            // row comes from; `grid` is a valid output.
+            let ok = unsafe { ffi::ghostty_terminal_grid_ref(self.term, point, &raw mut grid) };
+            // The page pointer is only compared, never dereferenced.
+            (ok == ffi::SUCCESS && !grid.node.is_null()).then_some(grid.node as usize)
+        })
+    }
 }
 
-/// Styles and clusters of one scrollback row, through grid references.
+/// Styles and clusters of one row read cell by cell through grid references: scrollback beyond
+/// the overscan limit, and the reference the tests compare the bulk reads with. Styles are
+/// cached within the row only.
 struct GridExtras {
     term: ffi::Terminal,
+    /// `GHOSTTY_POINT_TAG_HISTORY` or `GHOSTTY_POINT_TAG_ACTIVE`.
+    tag: i32,
     y: u32,
 }
 
 impl GridExtras {
     fn grid_ref(&self, x: u16) -> Option<ffi::GridRef> {
         let mut grid = ffi::GridRef::default();
-        let point = ffi::Point::new(ffi::POINT_TAG_HISTORY, x, self.y);
+        let point = ffi::Point::new(self.tag, x, self.y);
         // SAFETY: `term` is live and `grid` is a valid output; the reference is used only
         // before the terminal changes again.
         let ok = unsafe { ffi::ghostty_terminal_grid_ref(self.term, point, &raw mut grid) };
@@ -529,38 +595,73 @@ impl CellExtras for GridExtras {
             );
         }
     }
+
+    fn page(&mut self) -> Option<usize> {
+        None
+    }
 }
 
-/// Reads the row a render-state row iterator is on.
-fn read_render_row(iterator: ffi::RowIterator, cells: ffi::RowCells, layout: &CellLayout) -> Row {
-    let mut raw: ffi::RowValue = 0;
-    let mut wrapped = false;
-    // SAFETY: `iterator` is on a row of an up-to-date render state; `raw` is a `GhosttyRow`.
+/// What one call reads about the row a render-state row iterator is on.
+struct RowFields {
+    viewport_y: i32,
+    dirty: bool,
+    raw: ffi::RowValue,
+    view: ffi::CellsView,
+}
+
+/// Reads the fields of the row a render-state row iterator is on with one call
+/// (`ghostty_render_state_row_get_multi`), or `None` if the library refuses.
+fn row_fields(iterator: ffi::RowIterator) -> Option<RowFields> {
+    let mut fields =
+        RowFields { viewport_y: 0, dirty: true, raw: 0, view: ffi::CellsView::default() };
+    let keys = [
+        ffi::row_data::VIEWPORT_Y,
+        ffi::row_data::DIRTY,
+        ffi::row_data::RAW,
+        ffi::row_data::CELLS_RAW,
+    ];
+    let mut values: [*mut c_void; 4] = [
+        (&raw mut fields.viewport_y).cast(),
+        (&raw mut fields.dirty).cast(),
+        (&raw mut fields.raw).cast(),
+        (&raw mut fields.view).cast(),
+    ];
+    // SAFETY: `iterator` is on a row of an up-to-date render state. `keys` and `values` both
+    // hold four entries, and each value points to the output type render.h documents for its
+    // key (`int32_t`, `bool`, `GhosttyRow`, `GhosttyCellsView`); all outlive the call.
     let result = unsafe {
-        ffi::ghostty_render_state_row_get(iterator, ffi::row_data::RAW, (&raw mut raw).cast())
-    };
-    if result == ffi::SUCCESS {
-        // SAFETY: `raw` came from the library; `wrapped` is the `bool` WRAP writes.
-        unsafe { ffi::ghostty_row_get(raw, ffi::ROW_DATA_WRAP, (&raw mut wrapped).cast()) };
-    }
-    let mut view = ffi::CellsView::default();
-    // SAFETY: as above; `view` is a `GhosttyCellsView`.
-    let result = unsafe {
-        ffi::ghostty_render_state_row_get(
+        ffi::ghostty_render_state_row_get_multi(
             iterator,
-            ffi::row_data::CELLS_RAW,
-            (&raw mut view).cast(),
+            keys.len(),
+            keys.as_ptr(),
+            values.as_mut_ptr(),
+            ptr::null_mut(),
         )
     };
-    let raws: &[ffi::Cell] = if result == ffi::SUCCESS && !view.ptr.is_null() {
+    (result == ffi::SUCCESS).then_some(fields)
+}
+
+/// Converts the row a render-state row iterator is on, from the fields [`row_fields`] read.
+fn read_render_row(
+    extras: &mut RenderExtras,
+    fields: &RowFields,
+    layout: &CellLayout,
+    scratch: &mut Scratch,
+) -> Row {
+    let mut wrapped = false;
+    // SAFETY: `fields.raw` came from the library for this row; `wrapped` is the `bool` WRAP
+    // writes.
+    unsafe { ffi::ghostty_row_get(fields.raw, ffi::ROW_DATA_WRAP, (&raw mut wrapped).cast()) };
+    let view = fields.view;
+    let raws: &[ffi::Cell] = if view.ptr.is_null() {
+        &[]
+    } else {
         // SAFETY: the view borrows `view.len` cells owned by the render state, which stay valid
         // until the render state is updated. The slice is used only inside this function, and
         // nothing here updates the render state (`RenderExtras` reads it).
         unsafe { std::slice::from_raw_parts(view.ptr, view.len) }
-    } else {
-        &[]
     };
-    convert_row(layout, raws, wrapped, &mut RenderExtras { iterator, cells, populated: false })
+    convert_row(layout, raws, wrapped, extras, scratch)
 }
 
 impl GhosttyScreen {
@@ -603,7 +704,7 @@ impl GhosttyScreen {
         let mut captured = Vec::new();
         // `count.min(OVERSCAN_ROWS)` fits a `u16`.
         self.set_overscan(count.min(usize::from(OVERSCAN_ROWS)) as u16);
-        self.update_render(Some(&mut captured), false);
+        self.update_render(Some((&mut captured, count)), false);
         self.set_overscan(0);
         let older = count.saturating_sub(captured.len());
         self.scrolled.reserve(count);
@@ -643,9 +744,21 @@ impl GhosttyScreen {
     /// Scrollback row `y` (0 is the oldest), read cell by cell.
     fn history_row(&self, y: usize) -> Row {
         // The scrollback budget keeps the row count far below `u32::MAX`.
-        let mut extras = GridExtras { term: self.term, y: y as u32 };
+        self.row_per_cell(ffi::POINT_TAG_HISTORY, y as u32)
+    }
+
+    /// A row read cell by cell through grid references, with styles cached within the row
+    /// only.
+    fn row_per_cell(&self, tag: i32, y: u32) -> Row {
+        let mut extras = GridExtras { term: self.term, tag, y };
         let (cells, wrapped) = extras.row(self.cols);
-        convert_row(self.layout, &cells, wrapped, &mut extras)
+        convert_row(self.layout, &cells, wrapped, &mut extras, &mut Scratch::default())
+    }
+
+    /// The visible rows read cell by cell (for tests that compare them with the bulk read).
+    #[cfg(test)]
+    fn visible_rows_per_cell(&self) -> Vec<Row> {
+        (0..self.rows).map(|y| self.row_per_cell(ffi::POINT_TAG_ACTIVE, u32::from(y))).collect()
     }
 
     fn take_library_replies(&mut self) -> Vec<u8> {
@@ -657,9 +770,10 @@ impl GhosttyScreen {
     }
 
     /// Updates the render state from the terminal. Scrollback rows it captured above the
-    /// screen are appended to `history`; visible rows the library marks changed are converted
-    /// when `convert` is set and otherwise remembered as stale.
-    fn update_render(&self, mut history: Option<&mut Vec<Row>>, convert: bool) {
+    /// screen are appended to `history`, given with the number of scrollback rows the terminal
+    /// holds; visible rows the library marks changed are converted when `convert` is set and
+    /// otherwise remembered as stale.
+    fn update_render(&self, mut history: Option<(&mut Vec<Row>, usize)>, convert: bool) {
         let mut guard = self.render.borrow_mut();
         let render = &mut *guard;
         let rows = usize::from(self.rows);
@@ -689,52 +803,62 @@ impl GhosttyScreen {
             )
         };
         full |= dirty == ffi::RENDER_STATE_DIRTY_FULL;
+        // Pages may have changed since the last update.
+        render.scratch.styles.clear();
+        let (iterator, cells, term) = (render.rows, render.cells, self.term);
+        let extras = move |point: (i32, u32)| RenderExtras {
+            iterator,
+            cells,
+            populated: false,
+            term,
+            point,
+            page: None,
+        };
         // SAFETY: the iterator was populated from the state's last update.
-        while unsafe { ffi::ghostty_render_state_row_iterator_next(render.rows) } {
-            let mut viewport_y: i32 = 0;
-            // SAFETY: the iterator is on a row; `viewport_y` is the `int32_t` VIEWPORT_Y writes.
-            unsafe {
-                ffi::ghostty_render_state_row_get(
-                    render.rows,
-                    ffi::row_data::VIEWPORT_Y,
-                    (&raw mut viewport_y).cast(),
-                )
-            };
-            let Ok(y) = usize::try_from(viewport_y) else {
-                // Above the screen: a scrollback row captured by the overscan request.
-                if let Some(history) = history.as_deref_mut() {
-                    history.push(read_render_row(render.rows, render.cells, self.layout));
+        while unsafe { ffi::ghostty_render_state_row_iterator_next(iterator) } {
+            let Some(fields) = row_fields(iterator) else { continue };
+            let Ok(y) = usize::try_from(fields.viewport_y) else {
+                // Above the screen: a scrollback row captured by the overscan request. Row -1
+                // is the newest of the `count` scrollback rows.
+                if let Some((history, count)) = history.as_mut() {
+                    let history_y = (*count as i64 + i64::from(fields.viewport_y)).max(0);
+                    // The scrollback budget keeps the row count far below `u32::MAX`.
+                    let mut extras = extras((ffi::POINT_TAG_HISTORY, history_y as u32));
+                    let row =
+                        read_render_row(&mut extras, &fields, self.layout, &mut render.scratch);
+                    history.push(row);
                 }
                 continue;
             };
             if y >= rows {
                 continue;
             }
-            let mut row_dirty = true;
-            // SAFETY: the iterator is on a row; `row_dirty` is the `bool` DIRTY writes.
-            unsafe {
-                ffi::ghostty_render_state_row_get(
-                    render.rows,
-                    ffi::row_data::DIRTY,
-                    (&raw mut row_dirty).cast(),
-                )
-            };
+            let row_dirty = fields.dirty;
             if row_dirty || full {
                 render.stale[y] = true;
                 let clean = false;
                 // SAFETY: the iterator is on a row; the value is the `bool` DIRTY takes.
                 unsafe {
                     ffi::ghostty_render_state_row_set(
-                        render.rows,
+                        iterator,
                         ffi::ROW_OPT_DIRTY,
                         (&raw const clean).cast(),
                     )
                 };
             }
             if convert && render.stale[y] {
-                render.cache[y] = read_render_row(render.rows, render.cells, self.layout);
+                // `y` is below the screen height, a `u16`.
+                let mut extras = extras((ffi::POINT_TAG_ACTIVE, y as u32));
+                render.cache[y] =
+                    read_render_row(&mut extras, &fields, self.layout, &mut render.scratch);
                 render.stale[y] = false;
             }
+        }
+        #[cfg(test)]
+        {
+            let pages: std::collections::HashSet<usize> =
+                render.scratch.styles.pages.keys().map(|(page, _)| *page).collect();
+            render.max_pages = render.max_pages.max(pages.len());
         }
         let clean = ffi::RENDER_STATE_DIRTY_FALSE;
         // SAFETY: the state is live; the value is a `GhosttyRenderStateDirty`.
@@ -795,6 +919,9 @@ fn create_render() -> Option<Render> {
         cache: Vec::new(),
         stale: Vec::new(),
         fresh: false,
+        scratch: Scratch::default(),
+        #[cfg(test)]
+        max_pages: 0,
     };
     // SAFETY: each `_new` call writes one handle into a valid field; a failed call leaves it
     // null, which `Render::drop` passes to the matching free function.
@@ -1207,8 +1334,10 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig { cases: 300, ..ProptestConfig::default() })]
 
-        /// The packed-cell decoding agrees with the library field by field, and scrolled rows
-        /// read in bulk equal the same rows read cell by cell, for any stream.
+        /// The packed-cell decoding agrees with the library field by field, and rows read in
+        /// bulk (styles cached across rows of a page, row fields read with one call, buffers
+        /// reused) equal the same rows read cell by cell with styles read per row, both the
+        /// scrolled rows and the visible ones, for any stream.
         #[test]
         fn bulk_reads_equal_per_cell_reads(
             data in crate::conformance::vt_stream(),
@@ -1218,7 +1347,36 @@ mod tests {
             let mut screen = GhosttyScreen::new(cols, rows, ScreenOptions::default()).unwrap();
             screen.check_bulk = true;
             screen.feed_all(&data);
+            let visible: Vec<Row> = (0..rows).map(|row| screen.row(row)).collect();
+            prop_assert_eq!(visible, screen.visible_rows_per_cell());
             check_cells_against_the_library(&screen)?;
         }
+    }
+
+    /// Styled output whose scrollback spans several pages in one update: rows read with styles
+    /// cached across rows equal rows read cell by cell, for the scrolled rows and the screen.
+    #[test]
+    fn styles_cached_across_rows_match_per_cell_reads() {
+        let mut text = String::new();
+        for line in 0..6000usize {
+            for word in 0..8usize {
+                let color = (line * 7 + word * 13) % 256;
+                text.push_str(&match word % 4 {
+                    0 => format!("\x1b[38;5;{color}mword{word}\x1b[0m "),
+                    1 => format!("\x1b[1;3{}mbold{word}\x1b[22;39m ", color % 8),
+                    2 => format!("\x1b[38;2;{color};{};90mrgb{word}\x1b[m ", 255 - color),
+                    _ => format!("\x1b[4;48;5;{color}mline{word}\x1b[0m "),
+                });
+            }
+            text.push_str("\r\n");
+        }
+        let mut screen = GhosttyScreen::new(80, 24, ScreenOptions::default()).unwrap();
+        screen.check_bulk = true;
+        screen.feed_all(text.as_bytes());
+        assert_eq!(screen.take_scrolled_rows().rows.len(), 6000 - 23);
+        let visible: Vec<Row> = (0..24).map(|row| screen.row(row)).collect();
+        assert_eq!(visible, screen.visible_rows_per_cell());
+        let pages = screen.render.borrow().max_pages;
+        assert!(pages >= 2, "one update's styles came from {pages} page(s); the test needs more");
     }
 }
