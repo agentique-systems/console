@@ -1,8 +1,11 @@
 //! The oracle: a `console_render::document::DocumentView` behind a queue that stands for its
-//! connection. Everything the publisher sends is applied in order; the view must take all of
-//! it and end up with the source's state.
+//! connection. Plain plumbing: every request the view makes goes to the publisher as the
+//! view made it, and everything the publisher sends is handed to the view as it was sent,
+//! in wire order (window responses included). The view must take all of it and end up with
+//! the source's state. The wrapper adds observations, never filters: the cursor claims of
+//! the stream, and the ordering of row responses.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 use console_domain::{BlockId, DocumentId, Timestamp, Trust};
@@ -38,23 +41,22 @@ pub(super) struct Client {
     /// Every delta that arrived, applied or not.
     pub deltas: Vec<pb::DocumentDelta>,
     pub pages: u32,
+    /// Snapshots it was sent the first page of: one per subscribe request that was answered
+    /// with a snapshot, and one more for each time the publisher started one over.
+    pub snapshots: u32,
     /// Row responses in the order they arrived, with the block's revision in the view then.
     pub responses: Vec<(pb::BlockRowsRequest, pb::BlockRowsResponse, Option<u64>)>,
     pub errors: u32,
-    /// What contract C-1.4 asks of a client and `DocumentView` does not do yet (it sends
-    /// `layout_cols: 0` and ignores `RowsDelta.cols`); this wrapper does it for the view.
-    ///
-    /// The width the view's row counts of closed blocks are for: the width its last snapshot
-    /// was asked at, as long as it has not been resized since; 0 when that is not known.
-    layout_cols: u32,
-    /// The width of the last subscribe request.
-    asked_cols: u32,
-    /// The view was resized since that request was sent.
-    resized: bool,
-    /// `rows` ops discarded because they were laid out for another width than the view's.
-    pub discarded_rows: u32,
+    /// Window requests awaiting their response, by request id.
+    windows: HashMap<u64, pb::DocumentSetWindowRequest>,
     /// The last `DocumentSetWindowResponse`.
     pub window_in_effect: Option<pb::DocumentSetWindowResponse>,
+    /// The blocks that hold the cursor by what the stream said in so many words: an op with
+    /// a cursor claims it, an op without one gives it up. Never more than one after a delta
+    /// (contract C-1.2): the view would hide a second claim ("newest claim wins").
+    cursors: HashSet<Vec<u8>>,
+    /// The same for the snapshot that is being received.
+    snapshot_cursors: HashSet<Vec<u8>>,
 }
 
 fn body_bytes(body: &Body) -> usize {
@@ -97,13 +99,13 @@ impl Client {
             applied: Vec::new(),
             deltas: Vec::new(),
             pages: 0,
+            snapshots: 0,
             responses: Vec::new(),
             errors: 0,
-            layout_cols: 0,
-            asked_cols: 0,
-            resized: false,
-            discarded_rows: 0,
+            windows: HashMap::new(),
             window_in_effect: None,
+            cursors: HashSet::new(),
+            snapshot_cursors: HashSet::new(),
         }
     }
 
@@ -114,18 +116,18 @@ impl Client {
         self.id = SubscriberId(id);
         self.queue.clear();
         self.fetches.clear();
+        self.windows.clear();
         self.view.connection_reset();
         self.stalled = false;
     }
 
     pub(super) fn set_cols(&mut self, cols: u32) {
-        if cols != self.view.cols() {
-            // Its row counts are for the old width until the publisher has re-announced
-            // them, and it cannot tell when that is done.
-            self.layout_cols = 0;
-            self.resized = true;
-        }
         self.view.set_layout(cols, 1, LayoutKey { width_cols: cols, metrics: 1 });
+    }
+
+    /// `rows` ops the view discarded because they were laid out for another width.
+    pub(super) fn discarded_rows(&self) -> u64 {
+        self.view.stats().discarded_row_deltas
     }
 
     pub(super) fn queued_bytes(&self) -> usize {
@@ -162,20 +164,15 @@ impl Client {
             let id = self.next_request;
             match request {
                 Request::Subscribe(request) => {
-                    let request = pb::DocumentSubscribeRequest {
-                        layout_cols: self.layout_cols,
-                        ..request.clone()
-                    };
-                    self.asked_cols = request.cols;
-                    self.resized = false;
                     publisher
-                        .subscribe(source, self.id, id, &request, now, out)
+                        .subscribe(source, self.id, id, request, now, out)
                         .expect("the view's subscribe request is valid");
                 }
                 Request::SetWindow(request) => {
                     publisher
                         .set_window(source, self.id, id, request, now, out)
                         .expect("the view's window request is valid");
+                    self.windows.insert(id, request.clone());
                 }
                 Request::FetchRows(request) => {
                     match publisher.fetch_rows(source, self.id, id, request, now, out) {
@@ -194,6 +191,117 @@ impl Client {
         requests.len()
     }
 
+    /// What one `BlockInfo` says about the cursor. A block that is not active never holds it.
+    fn note_info(cursors: &mut HashSet<Vec<u8>>, info: &pb::BlockInfo) {
+        if info.cursor.is_some() {
+            assert_eq!(
+                info.lifecycle,
+                pb::BlockLifecycle::Active as i32,
+                "a closed block is published with the cursor"
+            );
+            cursors.insert(info.block_id.clone());
+        } else {
+            cursors.remove(&info.block_id);
+        }
+    }
+
+    /// Follows the cursor through the ops of one delta. When everything has been applied,
+    /// exactly the block that holds the cursor has claimed it and not given it up: every
+    /// block that lost it got an op that says so (`assert_converged` checks it). The view
+    /// alone would not show a claim that was never withdrawn: its newest claim wins.
+    fn note_cursors<'a>(&mut self, ops: impl Iterator<Item = &'a pb::document_op::Op>) {
+        use pb::document_op::Op;
+        for op in ops {
+            match op {
+                Op::BlockOpened(opened) => {
+                    if let Some(info) = &opened.block {
+                        Self::note_info(&mut self.cursors, info);
+                    }
+                }
+                Op::BlockChanged(info) => Self::note_info(&mut self.cursors, info),
+                Op::Rows(rows) if rows.cursor.is_some() => {
+                    self.cursors.insert(rows.block_id.clone());
+                }
+                Op::Rows(rows) => {
+                    self.cursors.remove(&rows.block_id);
+                }
+                Op::BlockRemoved(block) => {
+                    self.cursors.remove(block);
+                }
+                Op::AltScreen(_) | Op::ScrollBlockToTop(_) | Op::VerificationLost(_) => {}
+            }
+        }
+    }
+
+    /// What a publisher owes a client of contract C-1.4 in the `rows` ops of a delta,
+    /// asserted on the delta as it was sent, before the view applies it (the view filters
+    /// nothing here; it does its own discarding):
+    ///
+    /// * a `rows` op is laid out for the width the block has **after the whole delta**: `cols`
+    ///   0 (the PTY's) while it is active, the subscriber's width once it is closed. So a
+    ///   block that closes arrives with rows for the subscriber, never PTY-width rows the
+    ///   client would have to drop: it is never blank for a frame;
+    /// * rows of a closed block carry no cursor;
+    /// * an op without rows names `first_row == row_count`: it cannot be read as replacing
+    ///   rows;
+    /// * rows laid out for one width are never the only op that announces a revision: a
+    ///   client at another width discards them and is still told.
+    fn check_rows(&self, delta: &pb::DocumentDelta) {
+        use pb::document_op::Op;
+        let active = pb::BlockLifecycle::Active as i32;
+        // Closed or not, and at which revision, by what this delta says of a block.
+        let mut said: HashMap<&[u8], (bool, u64)> = HashMap::new();
+        for op in delta.ops.iter().filter_map(|op| op.op.as_ref()) {
+            let info = match op {
+                Op::BlockOpened(opened) => opened.block.as_ref(),
+                Op::BlockChanged(info) => Some(info),
+                _ => None,
+            };
+            if let Some(info) = info {
+                said.insert(&info.block_id, (info.lifecycle != active, info.revision));
+            }
+        }
+        for op in delta.ops.iter().filter_map(|op| op.op.as_ref()) {
+            let Op::Rows(rows) = op else { continue };
+            assert!(
+                !rows.rows.is_empty() || rows.first_row == rows.row_count,
+                "delta {}: an op without rows that names rows {}..{}",
+                delta.seq,
+                rows.first_row,
+                rows.row_count
+            );
+            let held = BlockId::from_bytes(&rows.block_id).ok().and_then(|id| self.view.block(id));
+            let before = held.map(|block| (block.lifecycle.is_closed(), block.revision));
+            let Some((closed, _)) = said.get(rows.block_id.as_slice()).copied().or(before) else {
+                // A block the client does not hold: the view counts the op and goes on.
+                continue;
+            };
+            assert_eq!(
+                rows.cols != 0,
+                closed,
+                "delta {}: rows laid out for width {} for a block that is {} after the delta",
+                delta.seq,
+                rows.cols,
+                if closed { "closed" } else { "active" }
+            );
+            if !closed {
+                continue;
+            }
+            assert!(
+                rows.cursor.is_none(),
+                "delta {}: rows of a closed block with the cursor",
+                delta.seq
+            );
+            let known = before.is_some_and(|(_, revision)| revision == rows.revision)
+                || said.get(rows.block_id.as_slice()).is_some_and(|said| said.1 == rows.revision);
+            assert!(
+                known,
+                "delta {}: rows for one width are the only op that announces a revision",
+                delta.seq
+            );
+        }
+    }
+
     /// Applies up to `most` queued messages in order. Panics on anything the view refuses.
     pub(super) fn deliver(&mut self, publisher: &mut Publisher, most: usize) -> usize {
         let mut applied = 0;
@@ -207,34 +315,43 @@ impl Client {
     }
 
     fn apply(&mut self, message: Outbound) {
+        if std::env::var_os("PUBLISH_TRACE").is_some() {
+            // For a failing case: what the client is sent, in order.
+            eprintln!("{:?} <- {}", self.id, trace(&message));
+        }
         match message {
             Outbound::Stream { body: Body::DocumentDelta(delta), .. } => {
-                // Rows laid out for another width than the view's are discarded (contract
-                // C-1.4, `RowsDelta.cols`; 0 is the PTY width, which is every client's
-                // width for an open block): the view fetches at its own width instead.
-                let own = u32::from(effective_cols(self.view.cols()));
-                let mut checked = delta.clone();
-                checked.ops.retain(|op| match &op.op {
-                    Some(pb::document_op::Op::Rows(rows)) => rows.cols == 0 || rows.cols == own,
-                    _ => true,
-                });
-                self.discarded_rows += (delta.ops.len() - checked.ops.len()) as u32;
+                self.check_rows(&delta);
                 // Every delta is the next one and is applied: never refused, no gap, no
                 // duplicate.
-                match self.view.apply_delta(&checked) {
+                match self.view.apply_delta(&delta) {
                     Ok(DeltaOutcome::Applied) => self.applied.push(delta.seq),
                     other => panic!("delta {} of {:?}: {other:?}", delta.seq, self.id),
                 }
+                // A `rows` op's cursor counts whether or not the view keeps its rows.
+                self.note_cursors(delta.ops.iter().filter_map(|op| op.op.as_ref()));
                 self.deltas.push(delta);
             }
             Outbound::Reply { body: Body::DocumentSubscribe(page), .. } => {
                 self.pages += 1;
-                self.view.apply_subscribe(&page).expect("a subscribe response the view accepts");
-                if page.snapshot && !page.more {
-                    // Every row count it holds is now for the width it asked at, unless it
-                    // was resized meanwhile: then it cannot tell.
-                    self.layout_cols = if self.resized { 0 } else { self.asked_cols };
+                if page.snapshot && page.page == 0 {
+                    self.snapshots += 1;
                 }
+                if page.snapshot && page.page == 0 {
+                    self.snapshot_cursors.clear();
+                }
+                for info in &page.blocks {
+                    Self::note_info(&mut self.snapshot_cursors, info);
+                }
+                if page.snapshot && !page.more {
+                    self.cursors = std::mem::take(&mut self.snapshot_cursors);
+                    assert!(
+                        self.cursors.len() <= 1,
+                        "a snapshot with {} cursors",
+                        self.cursors.len()
+                    );
+                }
+                self.view.apply_subscribe(&page).expect("a subscribe response the view accepts");
             }
             Outbound::Reply { request_id, body: Body::BlockRows(rows), .. } => {
                 if let Some(request) = self.fetches.remove(&request_id) {
@@ -258,7 +375,14 @@ impl Client {
                     self.view.fetch_failed(self.clock, &request);
                 }
             }
-            Outbound::Reply { body: Body::DocumentSetWindow(response), .. } => {
+            Outbound::Reply { request_id, body: Body::DocumentSetWindow(response), .. } => {
+                // A test may send a window request for the client itself; the view did not
+                // make it and is not told of the answer.
+                if let Some(request) = self.windows.remove(&request_id) {
+                    self.view
+                        .apply_window_response(&request, &response)
+                        .expect("a window response the view accepts");
+                }
                 self.window_in_effect = Some(response);
             }
             other => panic!("unexpected message {other:?}"),
@@ -397,6 +521,11 @@ pub(super) fn assert_converged(client: &Client, source: &mut dyn DocumentSource,
         assert_eq!(view.row(id, row_count), None, "{at}: a row past the end");
     }
     assert_eq!(view.cursor_block(), cursor.map(|(holder, ..)| holder), "{who:?}: cursor block");
+    // And by what the stream said in so many words: no block that lost the cursor was left
+    // claiming it (contract C-1.2), whether or not the view would show that.
+    let claimed: Vec<&Vec<u8>> = client.cursors.iter().collect();
+    let holder = cursor.map(|(holder, ..)| holder.to_bytes().to_vec());
+    assert_eq!(claimed, holder.iter().collect::<Vec<_>>(), "{who:?}: blocks that claim the cursor");
     match (view.alt_screen(), source.alt_screen()) {
         (None, None) => {}
         (Some(held), Some(alt)) => {
@@ -430,5 +559,76 @@ pub(super) fn assert_visible_rows_loaded(client: &mut Client) {
             block.rows,
             block.tail_rows
         );
+    }
+}
+
+/// One line for a message: what it is, which blocks it names (the last two bytes of each
+/// id), their revisions, row counts, and whether they carry the cursor. No content.
+fn trace(message: &Outbound) -> String {
+    use pb::document_op::Op;
+    let id = |bytes: &[u8]| {
+        bytes.iter().rev().take(2).rev().map(|byte| format!("{byte:02x}")).collect::<String>()
+    };
+    let info = |info: &pb::BlockInfo| {
+        format!(
+            "{}(rev {} rows {} life {}{})",
+            id(&info.block_id),
+            info.revision,
+            info.row_count,
+            info.lifecycle,
+            if info.cursor.is_some() { " CURSOR" } else { "" }
+        )
+    };
+    match message.body() {
+        Body::DocumentDelta(delta) => {
+            let ops: Vec<String> = delta
+                .ops
+                .iter()
+                .filter_map(|op| op.op.as_ref())
+                .map(|op| match op {
+                    Op::BlockOpened(opened) => {
+                        format!("opened {}", opened.block.as_ref().map(info).unwrap_or_default())
+                    }
+                    Op::BlockChanged(changed) => format!("changed {}", info(changed)),
+                    Op::BlockRemoved(block) => format!("removed {}", id(block)),
+                    Op::Rows(rows) => format!(
+                        "rows {}(base {} rev {} first {} +{} of {} cols {}{})",
+                        id(&rows.block_id),
+                        rows.base_revision,
+                        rows.revision,
+                        rows.first_row,
+                        rows.rows.len(),
+                        rows.row_count,
+                        rows.cols,
+                        if rows.cursor.is_some() { " CURSOR" } else { "" }
+                    ),
+                    Op::AltScreen(alt) => {
+                        format!("alt(active {} +{})", alt.active, alt.changed_rows.len())
+                    }
+                    Op::ScrollBlockToTop(block) => format!("scroll {}", id(block)),
+                    Op::VerificationLost(_) => "lost".to_owned(),
+                })
+                .collect();
+            format!("delta {}: {}", delta.seq, ops.join(", "))
+        }
+        Body::DocumentSubscribe(page) => format!(
+            "page {} of snapshot {} resume {} more {}: {}",
+            page.page,
+            page.snapshot,
+            page.resume_seq,
+            page.more,
+            page.blocks.iter().map(info).collect::<Vec<_>>().join(", ")
+        ),
+        Body::BlockRows(rows) => {
+            format!(
+                "rows response rev {} +{} of {}",
+                rows.revision,
+                rows.rows.len(),
+                rows.row_count
+            )
+        }
+        Body::DocumentSetWindow(_) => "window response".to_owned(),
+        Body::Error(error) => format!("error {}", error.code),
+        _ => "other".to_owned(),
     }
 }

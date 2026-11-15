@@ -55,6 +55,26 @@ pub struct PublisherLimits {
     /// the others: `1 / private_work_interval` empty deltas and log records per second,
     /// whatever it does.
     pub private_work_interval: Duration,
+    /// Most subscribers that hold a copy of the document's block list at a time: a *held*
+    /// snapshot, which a subscription gets when two of its snapshots had to start over
+    /// because of what the document did (see "Subscribing" in the
+    /// [module documentation](super)). It is the one thing the publisher holds whose size
+    /// grows with the document, within [`max_held_bytes`](Self::max_held_bytes). With 0
+    /// no snapshot is ever held, and a subscriber that cannot keep up with a document that
+    /// keeps changing may never finish one.
+    pub max_held_snapshots: usize,
+    /// Most bytes all held snapshots together may hold: the metadata they have read ahead
+    /// of their pages (inline and heap bytes of each `BlockInfo`) and 16 bytes per block for
+    /// the ids of what their subscribers were told. A held snapshot starts only while the
+    /// copies hold less, and reads ahead only while they do; the rest of it is read from
+    /// the document page by page, as any snapshot is. What may pass it (one block, spare
+    /// capacity, the ids of blocks paged from the live document) is stated exactly in the
+    /// module documentation ("Subscribing").
+    pub max_held_bytes: usize,
+    /// How long a subscriber may hold such a copy without taking a page or a delta before a
+    /// subscriber that waits for a place may have it. A connection that has stopped draining
+    /// then waits in turn, and gets a new snapshot when it drains again.
+    pub held_snapshot_patience: Duration,
 }
 
 impl Default for PublisherLimits {
@@ -75,6 +95,9 @@ impl Default for PublisherLimits {
             snapshot_page_bytes: STREAM_FRAME_TARGET_LEN,
             width_change_debounce: Duration::from_millis(100),
             private_work_interval: Duration::from_millis(20),
+            max_held_snapshots: 4,
+            max_held_bytes: 32 * 1024 * 1024,
+            held_snapshot_patience: Duration::from_secs(5),
         }
     }
 }
@@ -239,8 +262,24 @@ pub struct PublisherStats {
     /// Snapshots started: on subscribe, and again whenever one could not be continued.
     pub snapshots: u64,
     /// Snapshots started because a subscriber's stream could not be continued: it fell
-    /// behind the delta log, a block was removed while it was paging, or its width changed.
+    /// behind the delta log, a block it had not been sent yet was removed while it was
+    /// paging, or the document had to be read again (a resync).
     pub snapshot_restarts: u64,
+    /// Held snapshots started: snapshots that read the document's block list ahead of
+    /// their pages.
+    pub held_snapshots: u64,
+    /// Blocks held snapshots read ahead of their pages.
+    pub blocks_copied: u64,
+    /// Times a subscriber that held a copy of the block list and took nothing lost its
+    /// place to one that waited.
+    pub places_taken: u64,
+    /// Times the deltas a subscriber had missed were worked out from the document, after a
+    /// held snapshot, because the delta log no longer held them.
+    pub diffs: u64,
+    /// Steps [`Publisher::on_blocks_removed`](super::Publisher::on_blocks_removed) took: one
+    /// per id it was given, one per dirty mark it looked at, and one per `block_removed` op
+    /// it put into a delta. Linear in the ids given, for a fixed set of subscribers.
+    pub removal_steps: u64,
     /// Snapshot pages produced.
     pub pages: u64,
     /// Replays started.
