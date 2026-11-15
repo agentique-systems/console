@@ -25,6 +25,8 @@
 //! zone (spec §13.1) and can connect, or bind a free name.
 //!
 //! * [`Listener`], [`Connection`], [`connect`] — the Tokio transport used by the daemon.
+//! * [`AbortHandle`] — ends a connection from outside the tasks that serve it, without
+//!   waiting for a peer that neither reads nor closes.
 //! * [`FrameReader`], [`FrameWriter`] — length-prefixed protobuf frames over any async stream,
 //!   driven by `console-protocol`'s sans-I/O [`FrameCodec`](console_protocol::FrameCodec).
 //! * [`blocking`] — the same client side without Tokio types, for the GUI and the CLI.
@@ -212,6 +214,52 @@ impl Connection {
     pub fn peer_pid(&self) -> Option<u32> {
         self.peer_pid
     }
+
+    /// A handle with which the connection can be ended from elsewhere: see [`AbortHandle`].
+    ///
+    /// # Errors
+    ///
+    /// The operating system could not give the handle a reference of its own to the
+    /// connection (out of handles or descriptors).
+    pub fn abort_handle(&self) -> io::Result<AbortHandle> {
+        Ok(AbortHandle { inner: sys::AbortHandle::of(&self.inner)? })
+    }
+}
+
+/// Ends a [`Connection`] without waiting for its peer (spec §6.4: a client that does not
+/// read must not hold anything of the daemon's).
+///
+/// Dropping a `Connection` is a *graceful* close: bytes that were already handed to the
+/// transport are still delivered. On Windows that means the pipe handle stays open for as
+/// long as a write is in flight, which is until the peer reads or closes; a peer that does
+/// neither keeps the handle (and the write's buffer) for good. [`abort`](Self::abort) is the
+/// way out: it cancels every read and write in flight on the connection, so that nothing
+/// keeps it open, and what was not delivered yet is given up. Use it for a peer that is
+/// being disconnected because it does not keep up, never for a normal close.
+///
+/// The handle owns a reference of its own to the connection (a duplicated handle on Windows,
+/// a duplicated descriptor on Linux and macOS): it can never act on anything else, also after
+/// the `Connection` is gone and the system has reused its handle value. For the same reason
+/// **the connection stays open while an unused handle exists**: the peer reads the end of
+/// the stream only when the `Connection` *and* its `AbortHandle`s are dropped (or one was
+/// used). Drop the handle with the connection.
+#[derive(Debug)]
+pub struct AbortHandle {
+    inner: sys::AbortHandle,
+}
+
+impl AbortHandle {
+    /// Cancels the reads and writes in flight on the connection and releases this handle's
+    /// reference to it. Reads and writes on the [`Connection`] fail from here on (a read may
+    /// also report the end of the stream). Calling it again does nothing. It never blocks.
+    ///
+    /// Call it when the tasks that use the connection have stopped, or are about to: a
+    /// write that is started afterwards is not covered. On Windows the handle of the
+    /// `Connection` itself is closed by the runtime's I/O driver when it has processed the
+    /// cancellation, so the runtime must run once more.
+    pub fn abort(&self) {
+        self.inner.abort();
+    }
 }
 
 impl AsyncRead for Connection {
@@ -281,6 +329,83 @@ mod tests {
         assert!(me.same_user(&again));
         assert!(!me.same_user(&other));
         assert!(!other.same_user(&me));
+    }
+
+    /// STATUS F-46: a connection whose peer neither reads nor closes is released by its
+    /// abort handle. Without it the transport keeps the connection open for as long as a
+    /// write is in flight (on Windows: for good), although the `Connection` was dropped.
+    #[tokio::test]
+    async fn an_aborted_connection_is_released_although_its_peer_never_reads() {
+        use std::io::Write as _;
+        use tokio::io::AsyncWriteExt as _;
+
+        let step = Duration::from_secs(20);
+        let channel = unique_channel("abort");
+        let mut listener = Listener::bind(&channel).unwrap();
+        // The peer: connected, and it never reads.
+        let mut peer = blocking::connect(&channel).unwrap();
+        let mut server = timeout(step, listener.accept()).await.unwrap().unwrap();
+        let abort = server.abort_handle().unwrap();
+
+        // Write until the transport takes no more: its buffers are full, and on Windows a
+        // write is in flight that can only complete when the peer reads.
+        let chunk = vec![0x5a_u8; 64 * 1024];
+        let mut taken = 0_usize;
+        while let Ok(written) = timeout(Duration::from_millis(500), server.write(&chunk)).await {
+            taken += written.expect("the peer is connected");
+            assert!(taken < 256 << 20, "the transport took {taken} bytes without a reader");
+        }
+        assert!(taken > 0);
+
+        // Dropping the connection is a graceful close: what was taken is still owed to the
+        // peer, so the connection is still open from the peer's side.
+        drop(server);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        peer.write_all(&[1]).expect("before the abort the connection is still open");
+
+        abort.abort();
+        abort.abort(); // A second call does nothing.
+
+        // The peer meets the end of the connection without having read a byte. (The
+        // runtime has to run once to see the cancellation, hence the sleeps.)
+        let deadline = tokio::time::Instant::now() + step;
+        while peer.write_all(&[2]).is_ok() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the connection is still open {step:?} after the abort"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// An abort handle that is never used does not disturb the connection, and the peer
+    /// reads the end of the stream once the connection and the handle are both gone.
+    #[tokio::test]
+    async fn an_unused_abort_handle_leaves_the_connection_alone() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let step = Duration::from_secs(20);
+        let channel = unique_channel("noabort");
+        let mut listener = Listener::bind(&channel).unwrap();
+        let client = connect(&channel).await.unwrap();
+        let mut server = timeout(step, listener.accept()).await.unwrap().unwrap();
+        let abort = server.abort_handle().unwrap();
+
+        let ping = pb::ServerFrame {
+            request_id: 7,
+            body: Some(pb::server_frame::Body::Ping(pb::PingResponse { nonce: 9 })),
+        };
+        let mut writer = FrameWriter::new(&mut server, FrameCodec::new());
+        writer.write(&ping).await.unwrap();
+        server.flush().await.unwrap();
+        let mut reader = FrameReader::new(client, FrameCodec::new());
+        let got = timeout(step, reader.read::<pb::ServerFrame>()).await.unwrap().unwrap();
+        assert_eq!(got, Some(ping));
+
+        drop(server);
+        drop(abort);
+        let end = timeout(step, reader.read::<pb::ServerFrame>()).await.unwrap();
+        assert!(matches!(end, Ok(None)), "expected the end of the stream, got {end:?}");
     }
 
     /// Spec §13.2 "peer identity check": a peer that fails it is closed without a

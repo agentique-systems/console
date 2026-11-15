@@ -7,6 +7,9 @@
 //! arguments, and variables of `console_shell::plan_injection` unchanged; the fallback uses
 //! the program and arguments of the launch specification unchanged. There is no third form.
 //!
+//! A session that was created without shell integration (`StartOptions::shell_integration`
+//! off) takes the second form at once: nothing is planned, and nothing is written.
+//!
 //! # The fallback (ADR-008 Amendment B)
 //!
 //! When the operating system answers the integrated launch with "access denied", the program
@@ -76,6 +79,9 @@ pub(crate) struct LaunchDeps<'a> {
     pub login_env: &'a dyn LoginEnvSource,
     pub verifier: &'a dyn VerifierFactory,
     pub console_version: &'a str,
+    /// `false`: start the program plainly, without planning an integration
+    /// ([`StartOptions::shell_integration`](super::StartOptions::shell_integration)).
+    pub shell_integration: bool,
 }
 
 /// A started program.
@@ -257,6 +263,11 @@ pub(crate) fn launch(
             Err(error) => Err(LaunchFailure { reason: failure_reason(&error), path: Some(path) }),
         }
     };
+
+    if !deps.shell_integration {
+        // Asked for by whoever created the session: no token, no file, no other launch line.
+        return spawn_plain(PlainReason::Disabled);
+    }
 
     // The plan: what to start instead, and what to put into the environment and on disk.
     let Ok(token) = BootstrapToken::generate() else {
@@ -462,6 +473,88 @@ mod tests {
             assert!(!good.exists() && !outside.exists(), "{}", bad.display());
         }
         assert!(write_plan_files(Path::new("relative"), &[]).is_err());
+    }
+
+    /// A host that starts nothing and remembers what it was asked to start.
+    #[derive(Default)]
+    struct RecordingHost(std::sync::Mutex<Vec<SpawnSpec>>);
+
+    impl PtyHost for RecordingHost {
+        fn spawn(&self, spec: &SpawnSpec) -> Result<SpawnedPty, PtyError> {
+            self.0.lock().unwrap().push(spec.clone());
+            Err(PtyError::ProgramNotFound(PathBuf::from(&spec.program)))
+        }
+    }
+
+    struct NoVerifier;
+
+    impl VerifierFactory for NoVerifier {
+        fn verifier(&self, _: IntegratedLaunch) -> Box<dyn SessionVerifier> {
+            panic!("no integrated launch can succeed with this host");
+        }
+    }
+
+    struct Login(EnvBlock);
+
+    impl LoginEnvSource for Login {
+        fn current(&self) -> Result<EnvBlock, EnvError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    /// A session created without shell integration is started exactly as its launch
+    /// specification says: one spawn, the program and arguments unchanged, no start-up
+    /// token, and no integration file (spec §5.4 "Injection": off per session).
+    #[test]
+    fn a_session_without_shell_integration_is_started_plainly_and_nothing_is_written() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let integration_dir = root.path().join("integration");
+        // A program that has an integration: with it, the plan would start something else.
+        let program = root.path().join("bin").join("bash").to_string_lossy().into_owned();
+        let config = SessionConfig {
+            id: TerminalSessionId::new(),
+            document: console_domain::DocumentId::new(),
+            launch: console_domain::LaunchSpec {
+                env: ExecEnv::Host,
+                program: program.clone(),
+                args: vec!["-l".to_owned()],
+                cwd: Some(EnvPath::Host(root.path().to_path_buf())),
+                env_overrides: Vec::new(),
+            },
+            size: (80, 24),
+            integration_dir: integration_dir.clone(),
+            limits: crate::session::SessionLimits::default(),
+            engine: console_blocks::EngineConfig::default(),
+        };
+        let login = Login(block(NameCase::NATIVE, &[("PATH", "/bin")]));
+
+        let attempt = |shell_integration: bool| {
+            let host = RecordingHost::default();
+            let deps = LaunchDeps {
+                pty: &host,
+                login_env: &login,
+                verifier: &NoVerifier,
+                console_version: "9.9",
+                shell_integration,
+            };
+            let failure = launch(&config, (80, 24), &deps).err().expect("the host starts nothing");
+            (failure, host.0.into_inner().unwrap())
+        };
+
+        let (failure, specs) = attempt(false);
+        assert_eq!(failure.path, Some(LaunchPath::Plain(PlainReason::Disabled)));
+        assert_eq!(failure.reason, FailureReason::ProgramNotFound);
+        assert_eq!(specs.len(), 1, "exactly one spawn");
+        assert_eq!(specs[0].program, OsString::from(&program));
+        assert_eq!(specs[0].args, [OsString::from("-l")]);
+        assert!(specs[0].env.iter().all(|(name, _)| name != TOKEN_ENV), "no start-up token");
+        assert!(!integration_dir.exists(), "no integration file was written");
+
+        // The same request with integration plans one: that is what the option turns off.
+        let (failure, specs) = attempt(true);
+        assert_eq!(failure.path, Some(LaunchPath::Integrated(IntegrationLevel::Full)));
+        assert_eq!(specs.len(), 1);
+        assert!(specs[0].env.iter().any(|(name, _)| name == TOKEN_ENV));
     }
 
     #[test]

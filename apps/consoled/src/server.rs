@@ -5,6 +5,7 @@
 //! deadline that the hub publishes, re-armed whenever the hub changes it, so an idle daemon
 //! has one timer and wakes once (spec §2.4 M-07: daemon timer wakeups ≤ 1 Hz).
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use console_platform::ipc::Listener;
@@ -27,6 +28,20 @@ async fn sleep_until_deadline(deadline: Option<Instant>) {
     }
 }
 
+/// Starts the pump: the session states that the session workers report reach the hub
+/// through it, on the runtime thread; no worker ever takes the hub's lock. It sleeps until a
+/// worker reports something (spec §2.4 M-07: nothing polls).
+pub fn spawn_pump(hub: &SharedHub) -> tokio::task::JoinHandle<()> {
+    let events = lock(hub).sessions().events();
+    let hub = Arc::clone(hub);
+    tokio::spawn(async move {
+        loop {
+            events.wait().await;
+            lock(&hub).session_events();
+        }
+    })
+}
+
 /// Serves `listener` until the daemon stops, and returns why it stopped.
 ///
 /// On the way out the endpoint is closed first, so no new client can arrive; then every
@@ -45,6 +60,7 @@ pub async fn serve(
     let HubSignals { mut idle_deadline, mut stop } = signals;
     let limits = lock(&hub).limits().clone();
     let mut connections = JoinSet::new();
+    let pump = spawn_pump(&hub);
     // Created once and kept across iterations: a request that arrives while another branch
     // is being handled must not be lost.
     let mut control = control.stop_requested();
@@ -62,10 +78,19 @@ pub async fn serve(
                     // Registered before the task first runs, so the idle exit sees it.
                     match ConnSlot::open(&hub) {
                         Some(slot) => {
-                            connections.spawn(serve_connection(connection, slot, peer_pid, stop.clone()));
+                            // Without it a kicked peer that never reads keeps its handle
+                            // until it reads or closes (F-46); the connection still works.
+                            let abort = match connection.abort_handle() {
+                                Ok(abort) => Some(abort),
+                                Err(error) => {
+                                    tracing::warn!(error = %sanitized(&error), "no abort handle for a connection");
+                                    None
+                                }
+                            };
+                            connections.spawn(serve_connection(connection, slot, peer_pid, abort, stop.clone()));
                         }
                         None => {
-                            tracing::warn!(peer_pid, "connection refused: the limit is reached");
+                            tracing::warn!(peer_pid, "{}", crate::log_message::CONNECTION_REFUSED);
                             connections.spawn(refuse_connection(connection, limits.clone()));
                         }
                     }
@@ -115,6 +140,8 @@ pub async fn serve(
         tracing::warn!("some connections did not close in time; dropping them");
     }
     connections.shutdown().await;
+    pump.abort();
+    let _ = pump.await;
     reason
 }
 
@@ -178,9 +205,14 @@ mod tests {
         idle_exit: Option<Duration>,
         mut control: Box<dyn ControlEvents>,
     ) -> (SharedHub, JoinHandle<StopReason>) {
-        let identity =
-            Identity { version: "0.0.0".into(), channel: channel.clone(), pid: std::process::id() };
-        let (hub, signals) = Hub::new(identity, limits, idle_exit);
+        let identity = Identity {
+            version: "0.0.0".into(),
+            channel: channel.clone(),
+            pid: std::process::id(),
+            instance_id: [1; 16],
+        };
+        let (hub, signals) =
+            Hub::new(identity, limits, idle_exit, crate::sessions::test_sessions());
         let hub = Arc::new(Mutex::new(hub));
         let listener = Listener::bind(channel).expect("bind");
         let serving = Arc::clone(&hub);
@@ -368,9 +400,14 @@ mod tests {
     #[tokio::test]
     async fn a_blocking_stop_callback_is_released_only_when_the_shutdown_has_finished() {
         let channel = unique_channel("bridge");
-        let identity =
-            Identity { version: "0.0.0".into(), channel: channel.clone(), pid: std::process::id() };
-        let (hub, signals) = Hub::new(identity, Limits::default(), None);
+        let identity = Identity {
+            version: "0.0.0".into(),
+            channel: channel.clone(),
+            pid: std::process::id(),
+            instance_id: [1; 16],
+        };
+        let (hub, signals) =
+            Hub::new(identity, Limits::default(), None, crate::sessions::test_sessions());
         let hub = Arc::new(Mutex::new(hub));
         let listener = Listener::bind(&channel).expect("bind");
         let (sink, mut events) = crate::control::bridge();

@@ -99,8 +99,10 @@
 //! command line. If the operating system answers that launch with "access denied" (a file's
 //! permissions can cause that, and so can security software), the program is started
 //! exactly once more as the launch specification says, with nothing added, and
-//! [`SessionInfo::launch`] says so ([`PlainReason::AccessDenied`]). A session inherits no
-//! `CONSOLE_…` variable from anywhere.
+//! [`SessionInfo::launch`] says so ([`PlainReason::AccessDenied`]). A session that is created
+//! with [`StartOptions::shell_integration`] off ([`spawn_session_with`]) is started plainly
+//! from the start ([`PlainReason::Disabled`]). A session inherits no `CONSOLE_…` variable
+//! from anywhere.
 //!
 //! An integrated session has a verified channel, and [`SessionInfo::verification`] says
 //! where it stands: `Pending` until the shell announces itself, then `Verified`.
@@ -159,10 +161,12 @@ pub use engine::EngineAccess;
 pub use handle::{EngineReply, SessionHandle};
 pub use launch::LoginEnvSource;
 pub use pty::{NativePty, PtyControl, PtyHost, SpawnedPty, is_access_denied};
-pub use runtime::{RuntimeOptions, RuntimeStats, SessionRuntime, spawn_session};
+pub use runtime::{
+    RuntimeOptions, RuntimeStats, SessionRuntime, spawn_session, spawn_session_with,
+};
 pub use types::{
     ClientId, FailureReason, InputSeq, LaunchPath, PlainReason, SessionConfig, SessionCwd,
-    SessionError, SessionInfo, SessionLimits, SessionSink, SessionStats,
+    SessionError, SessionInfo, SessionLimits, SessionSink, SessionStats, StartOptions,
 };
 pub use verify::{
     IntegratedLaunch, SessionVerification, SessionVerifier, ShellAuth, ShellVerifier,
