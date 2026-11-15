@@ -517,6 +517,7 @@ mod tests {
             now: Timestamp(20_000),
             collapsed: false,
             total_rows: 40,
+            command_truncated: false,
         }
     }
 

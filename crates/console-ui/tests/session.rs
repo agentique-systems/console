@@ -132,6 +132,14 @@ enum Answers {
     None,
 }
 
+/// One answer of the scripted daemon.
+enum Answer {
+    /// A message for `SessionView::receive`.
+    Message(SessionMessage),
+    /// The answer to a window request, with the request.
+    Window(pb::DocumentSetWindowRequest, pb::DocumentSetWindowResponse),
+}
+
 /// A session view in a headless window, its transport, and the scripted daemon.
 struct Fixture {
     cx: VisualTestContext,
@@ -195,18 +203,41 @@ impl Fixture {
                     SessionRequest::Document(Request::FetchRows(fetch)) => Some(fetch.clone()),
                     _ => None,
                 };
-                match (self.answers, fetch) {
-                    (Answers::None, Some(fetch)) | (Answers::HoldRows, Some(fetch)) => {
+                match (self.answers, fetch, &request) {
+                    (Answers::None, Some(fetch), _) | (Answers::HoldRows, Some(fetch), _) => {
                         self.held.push(fetch);
                     }
-                    (Answers::None, None) => {}
-                    (Answers::All | Answers::HoldRows, _) => {
-                        answers.extend(self.daemon.answer(&request));
+                    (Answers::None, None, _) => {}
+                    (_, _, SessionRequest::Document(Request::SetWindow(window))) => {
+                        let response = self.daemon.window(window);
+                        answers.push(Answer::Window(window.clone(), response));
+                    }
+                    (Answers::All | Answers::HoldRows, _, _) => {
+                        answers.extend(self.daemon.answer(&request).map(Answer::Message));
                     }
                 }
             }
-            self.receive_all(answers);
+            self.answer_all(answers);
         }
+    }
+
+    /// Hands answers to the view in order, as one batch. A window answer goes to
+    /// `SessionView::receive_window` (the transport seam has no message for it yet).
+    fn answer_all(&mut self, answers: Vec<Answer>) {
+        if answers.is_empty() {
+            return;
+        }
+        let session = self.session.clone();
+        self.cx.update(|_, cx| {
+            for answer in answers {
+                session.update(cx, |view, cx| match answer {
+                    Answer::Message(message) => view.receive(message, cx),
+                    Answer::Window(request, response) => {
+                        view.receive_window(&request, &response, cx);
+                    }
+                });
+            }
+        });
     }
 
     /// Hands messages to the view in order, as one batch: what arrives between two frames is

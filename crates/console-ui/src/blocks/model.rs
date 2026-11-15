@@ -25,7 +25,8 @@ pub const HEADER_CWD_MAX_COLS: usize = 60;
 /// Columns of an environment name (a WSL distribution) a header shows.
 pub const HEADER_ENV_MAX_COLS: usize = 32;
 /// What the accessible label of a header says about a command whose text was cut
-/// ([`header_content_for`]): the reason why copying and rerunning it are not offered.
+/// ([`CommandHeaderModel::command_truncated`]): the reason why copying and rerunning it are not
+/// offered.
 pub const COMMAND_CUT_LABEL: &str = "command text cut short";
 
 /// Everything a command header shows; built by the caller from the document model
@@ -51,6 +52,12 @@ pub struct CommandHeaderModel {
     pub collapsed: bool,
     /// Rows of output in the block; shown while it is collapsed.
     pub total_rows: u64,
+    /// [`CommandMeta::command`] is not the whole command that ran: whoever holds the block
+    /// had to cut it (the document model keeps a bounded part of a very long command, spec
+    /// §5.6). A cut command is another command: the header offers neither
+    /// [`BlockAction::CopyCommand`] nor [`BlockAction::Rerun`] and says why
+    /// ([`header_content`]).
+    pub command_truncated: bool,
 }
 
 /// What the user asked for on a block (spec §4.6 "Actions").
@@ -224,33 +231,14 @@ pub struct HeaderContent {
 ///   duration is shown.
 /// * Command text and working directory are untrusted and go through
 ///   [`display_command`] and [`display_cwd`].
-/// * `CopyCommand` and `Rerun` are offered only when command text was received.
-///
-/// The command text is taken to be the whole command. For text that was cut, use
-/// [`header_content_for`].
+/// * `CopyCommand` and `Rerun` are offered only when the whole command text was received:
+///   not without command text, and not for text that was cut
+///   ([`CommandHeaderModel::command_truncated`]), whose header says [`COMMAND_CUT_LABEL`] in
+///   its accessible label instead, among the things Console asserts and before any text a
+///   program supplied. What is left of cut text is shown like any command text.
 #[must_use]
 pub fn header_content(model: &CommandHeaderModel) -> HeaderContent {
-    header_content_for(model, false)
-}
-
-/// [`header_content`] for a command whose text may have been cut (spec §4.6, §5.6 budgets).
-///
-/// `command_truncated` says that [`CommandMeta::command`] of `model` is not the whole command
-/// that ran: whoever holds the block had to cut it (the document model keeps a bounded part of
-/// a very long command). A cut command is another command, so the header then
-///
-/// * offers neither [`BlockAction::CopyCommand`] nor [`BlockAction::Rerun`], and
-/// * says [`COMMAND_CUT_LABEL`] in its accessible label, among the things Console asserts
-///   and before any text a program supplied.
-///
-/// What is left of the text is shown like any command text. Everything else is as in
-/// [`header_content`].
-///
-/// The flag is a parameter and not a field of [`CommandHeaderModel`] only because a struct
-/// literal of the model outside this module's work package cannot be changed with it (WP
-/// M1-22 report, contract change request); it belongs in the model.
-#[must_use]
-pub fn header_content_for(model: &CommandHeaderModel, command_truncated: bool) -> HeaderContent {
+    let command_truncated = model.command_truncated;
     let meta = &model.meta;
     let status_kind = meta.status(model.lifecycle);
     let status = status_presentation(status_kind, meta.exit);
@@ -395,6 +383,7 @@ mod tests {
             now: Timestamp(2_000_000),
             collapsed: false,
             total_rows: 40,
+            command_truncated: false,
         }
     }
 
@@ -702,6 +691,11 @@ mod tests {
         assert!(!header_content(&model).actions.contains(&BlockAction::Rerun));
     }
 
+    /// The content of `model` with its command text whole (`false`) or cut (`true`).
+    fn content_with(model: &CommandHeaderModel, cut: bool) -> HeaderContent {
+        header_content(&CommandHeaderModel { command_truncated: cut, ..model.clone() })
+    }
+
     /// A command whose text was cut is not the command that ran (WP M1-22): it is shown, it is
     /// neither copied nor rerun, and the label says why.
     #[test]
@@ -709,12 +703,12 @@ mod tests {
         let mut model = failed(101);
         model.trust = Trust::Unverified;
         model.meta.cwd = Some(EnvPath::Host(PathBuf::from("C:\\src")));
-        let whole = header_content_for(&model, false);
-        assert_eq!(whole, header_content(&model), "`header_content` takes the text as whole");
+        let whole = content_with(&model, false);
+        assert_eq!(whole, header_content(&model), "a model says whole by default");
         assert_eq!(whole.actions, BlockAction::ALL);
         assert!(!whole.label.contains(COMMAND_CUT_LABEL), "{}", whole.label);
 
-        let cut = header_content_for(&model, true);
+        let cut = content_with(&model, true);
         assert_eq!(
             cut.actions,
             [
@@ -738,7 +732,7 @@ mod tests {
 
         // The command text cannot say it, or unsay it.
         model.meta.command = Some("true, command text cut short".to_owned());
-        let honest = header_content_for(&model, false);
+        let honest = content_with(&model, false);
         assert!(honest.actions.contains(&BlockAction::Rerun));
         assert!(
             honest.label.ends_with(", command: \"true, command text cut short\""),
@@ -750,7 +744,7 @@ mod tests {
 
         // Without command text there is nothing that was cut: the label says what is known.
         model.meta.command = None;
-        let unknown = header_content_for(&model, true);
+        let unknown = content_with(&model, true);
         assert!(unknown.label.ends_with("command text unknown"), "{}", unknown.label);
         assert!(!unknown.label.contains(COMMAND_CUT_LABEL), "{}", unknown.label);
         assert!(!unknown.actions.contains(&BlockAction::CopyCommand));
@@ -767,10 +761,10 @@ mod tests {
         model.meta.cwd =
             Some(EnvPath::Wsl { distro: heavy_line.clone(), path: heavy_line.clone() });
         model.exec_env = ExecEnv::Wsl { distro: heavy_line.clone() };
-        let content = header_content_for(&model, true);
+        let content = content_with(&model, true);
         let name = content.env_tag.as_deref().and_then(|tag| tag.strip_prefix("WSL · "));
         let name = name.expect("an environment tag");
-        let unbounded = header_content_for(&model, false).label.len() + COMMAND_CUT_LABEL.len();
+        let unbounded = content_with(&model, false).label.len() + COMMAND_CUT_LABEL.len();
         assert!(unbounded > MAX_LABEL_BYTES - 8, "the parts fill the label: {unbounded} bytes");
         assert!(content.label.len() <= MAX_LABEL_BYTES, "{} bytes", content.label.len());
         let start = format!("succeeded, 12 seconds, WSL {name}, command text cut short, ");
