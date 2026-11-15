@@ -14,12 +14,15 @@
 //!   out:** the job uploads them to the bucket; `run` downloads them to `target/remote/<run>/`.
 //!   No SSH, no inbound ports, no key pairs, IMDSv2 only.
 //! - **Builders:** spot first, on-demand only when spot capacity is missing ([`builder`]).
-//!   Linux builders serve one run and are terminated after it; Windows builders are reused and
-//!   shared through S3 leases ([`lease`]). Every builder destroys itself: shutdown behaviour
-//!   `terminate`, a lifetime timer, and an idle check ([`scripts::user_data`]).
-//! - **Money:** before any launch the budget is read (cached for an hour) and a launch is refused
-//!   at 80 % of the limit ([`budget`]). `sweep` removes everything billable except the bucket,
-//!   the current image per OS, and the free IAM, security-group, and log-group resources.
+//!   Linux builders, image bakes, and `--as-system` runs get a builder of their own that is
+//!   terminated afterwards; other Windows runs share warm builders through S3 leases
+//!   ([`lease`]). Every builder destroys itself: shutdown behaviour `terminate` and a guard that
+//!   survives reboots and powers off at the instance's `ExpiresAt` tag or when idle
+//!   ([`scripts`], "Self-destruct"). The user's command runs as a standard user.
+//! - **Money:** a launch is refused beyond `max_builders` running builders (default 6), when the
+//!   budget cannot be read (cached for an hour), or at 80 % of its limit ([`budget`]). `sweep`
+//!   removes everything billable except the bucket, the current image per OS, and the free IAM,
+//!   security-group, and log-group resources; `sweep --all` needs nothing from S3.
 //!
 //! Every resource is tagged `Project=console`, `Owner=console-orchestrator`, `Purpose`, and
 //! `ExpiresAt` ([`tags`]); destructive actions act only on resources that carry the project
