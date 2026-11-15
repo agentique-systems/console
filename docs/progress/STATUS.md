@@ -75,8 +75,10 @@ Status: `todo` → `running` → `review` → `merged` (or `blocked`). One row p
 | M1-19 | crate-implementer | `console-render`: apply `verification_lost` (C-1.3) in the client document model — in place, sticky, with a trust epoch for the UI | **merged** (98f62ce, follow-ups c06e3f7) | removed | APPROVE_WITH_FOLLOWUPS (167 tests re-run): with a correct daemon no sequence re-verifies a block; follow-ups: epoch must move whenever verification is lost, disarm the clamp lift on a replay; gate (167 tests) + both cross checks + hygiene passed on main, GUI crates compile; follow-up round merged (170 tests): gate (170 tests) + both cross checks + hygiene passed on main, GUI crates compile |
 | M1-20 | crate-implementer | `console-render`: contract C-1.4 in the client model (`RowsDelta.cols`, `layout_cols`, snapshot restart, window reply) and three session-view requests (default chrome, alt-screen revision, user collapse) | review | worktree-agent-a56e4c943da3f1a3d | worker: DONE (219 tests; rows kept only at the block's layout width; restart bound 32; `apply_window_response`; default chrome; user collapse); review pending |
 | M1-21 | test-hardener | Spike A harness: real shells through the session runtime, asserted on the block document; both ConPTY builds (Spike E part 1); result matrix | running | worktree | |
+| M1-22 | ui-implementer | `console-ui`: input kinds, mouse in the block list (grid origin), tab stop, cut-command header; Part B: session view on the new document API (after M1-20) | running | worktree | |
 | M1-23 | crate-implementer | `consoled`: sessions and documents behind the protocol (runtime + publisher per session, idempotency, instance id, shutdown, abort handle) | running | worktree | |
 | M1-24 | crate-implementer | `console-client`: session and document API (multi-frame replies, input without waiting, one ordered stream, idempotency keys) | running | worktree | |
+| M1-25 | crate-implementer | Remove `-ExecutionPolicy Bypass` from three tracked files; hygiene rule forbidding policy overrides (F-53) | running | worktree | |
 
 ## Contract log
 
