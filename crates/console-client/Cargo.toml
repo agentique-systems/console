@@ -11,10 +11,17 @@ publish.workspace = true
 console-domain.workspace = true
 console-platform.workspace = true
 console-protocol.workspace = true
+# `Message::encoded_len`, for the byte bound of the ordered stream. Already in the tree through
+# console-protocol.
+prost.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+# Idempotency keys are UUIDv7 values, like every id (spec §3.3). Already in the tree through
+# console-domain.
+uuid.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 # The unit tests play the daemon in-process, and the daemon side of the endpoint is async.
 tokio = { workspace = true, features = ["rt", "time", "sync", "io-util"] }
 tempfile.workspace = true

@@ -65,13 +65,29 @@
 
 mod client;
 mod error;
+#[cfg(test)]
+mod fake;
 mod options;
+mod queue;
+mod route;
+mod session;
 mod start;
+mod stream;
+#[cfg(test)]
+mod tests;
 
 pub use client::{
     Client, ClientEvent, DaemonInfo, DisconnectReason, EVENT_QUEUE_CAPACITY, EventReceiver,
 };
 pub use console_platform::spawn::{SpawnMethod, Spawned};
+pub use console_protocol::error::DaemonVersions;
 pub use error::ClientError;
 pub use options::{Autostart, ClientOptions, default_daemon_program};
+pub use route::ClientStats;
+pub use session::{MAX_SESSIONS, NewSession, OperationId, SessionInfo, SessionSize, Wire};
 pub use start::{DAEMON_PROGRAM_NAME, DAEMON_STDIO_LOG};
+pub use stream::{
+    Failure, InputReplies, InputReply, MAX_DELTA_OPS, MAX_OUTSTANDING_INPUTS, MAX_PAGE_BLOCKS,
+    MAX_STREAM_REQUESTS, OrderedStream, STREAM_QUEUE_BYTES, STREAM_QUEUE_ITEMS, StreamEnd,
+    StreamItem, StreamRequests,
+};
