@@ -76,6 +76,8 @@ pub struct InjectionRequest<'a> {
     /// Absolute directory, in the path syntax of the environment the shell runs in, below
     /// which the caller writes [`InjectionPlan::files`]: a per-user directory that carries
     /// [`INTEGRATION_VERSION`](crate::INTEGRATION_VERSION) in its path (ADR-008 decision 5).
+    /// Required for every shell: with a relative or non-UTF-8 directory the plan is
+    /// [`IntegrationLevel::None`] (see [`plan_injection`]).
     pub integration_dir: &'a Path,
 }
 
@@ -163,16 +165,29 @@ impl fmt::Debug for InjectionPlan {
 /// the shell interactive (`-c`, a script file, `-Command`, `-File`, …), and for an
 /// `integration_dir` that is not an absolute UTF-8 path.
 ///
+/// **A relative or non-UTF-8 `integration_dir` is refused for every shell**, PowerShell and
+/// cmd included, although their plans write no file or only an optional one: the directory
+/// is a precondition of the request ([`InjectionRequest::integration_dir`]), and a caller that
+/// passes another one gets one answer for every shell, `IntegrationLevel::None`, instead of
+/// a plan whose files it cannot place. The directory is never resolved against a current
+/// directory: this function reads no process state. "Absolute" is judged by the text (`/…`,
+/// `\…`, `X:\…`, `X:/…`), so a POSIX directory planned on Windows for WSL2 is absolute;
+/// `""`, `scripts`, `./scripts`, `~/scripts`, `C:` and `C:scripts` are not.
+///
 /// The request's environment must already be free of reserved variables: see
 /// [`is_reserved_env`] for what the session host strips and sets, and
 /// [`InjectionPlan::env`] for what a plan adds.
 pub fn plan_injection(req: &InjectionRequest<'_>) -> InjectionPlan {
+    // Refused before the shell is looked at, so that the answer is the same for every shell.
+    let Some(dir) = integration_dir(req) else {
+        return InjectionPlan::unchanged(req);
+    };
     let planned = match req.shell {
-        ShellKind::Bash => bash(req),
-        ShellKind::Zsh => zsh(req),
-        ShellKind::Fish => fish(req),
+        ShellKind::Bash => bash(req, dir),
+        ShellKind::Zsh => zsh(req, dir),
+        ShellKind::Fish => fish(req, dir),
         ShellKind::Pwsh | ShellKind::WindowsPowerShell => powershell(req),
-        ShellKind::Cmd => Some(cmd(req)),
+        ShellKind::Cmd => Some(cmd(req, dir)),
         ShellKind::Unknown => None,
     };
     planned.unwrap_or_else(|| InjectionPlan::unchanged(req))
@@ -244,8 +259,7 @@ fn interactive_login_args(args: &[String], long_interactive: bool) -> Option<(bo
     Some((login, rest))
 }
 
-fn bash(req: &InjectionRequest<'_>) -> Option<InjectionPlan> {
-    let dir = integration_dir(req)?;
+fn bash(req: &InjectionRequest<'_>, dir: &str) -> Option<InjectionPlan> {
     // On Windows a bare `bash` can resolve to `System32\bash.exe`, the WSL launcher, which
     // must never get bash's options. `detect_shell` can tell only when it sees the directory,
     // so a Windows session (its integration directory is a Windows path) needs the resolved
@@ -272,8 +286,7 @@ fn bash(req: &InjectionRequest<'_>) -> Option<InjectionPlan> {
     })
 }
 
-fn zsh(req: &InjectionRequest<'_>) -> Option<InjectionPlan> {
-    let dir = integration_dir(req)?;
+fn zsh(req: &InjectionRequest<'_>, dir: &str) -> Option<InjectionPlan> {
     // zsh reads its startup files from ZDOTDIR for login and non-login shells alike, so the
     // arguments stay as they are.
     interactive_login_args(req.args, true)?;
@@ -298,8 +311,7 @@ fn zsh(req: &InjectionRequest<'_>) -> Option<InjectionPlan> {
 /// What `XDG_DATA_DIRS` means when it is unset or empty (XDG Base Directory Specification).
 const XDG_DATA_DIRS_DEFAULT: &str = "/usr/local/share:/usr/share";
 
-fn fish(req: &InjectionRequest<'_>) -> Option<InjectionPlan> {
-    let dir = integration_dir(req)?;
+fn fish(req: &InjectionRequest<'_>, dir: &str) -> Option<InjectionPlan> {
     if dir.contains(':') {
         // XDG_DATA_DIRS is a colon-separated list; such a directory cannot be named in it.
         return None;
@@ -405,7 +417,7 @@ fn powershell(req: &InjectionRequest<'_>) -> Option<InjectionPlan> {
     })
 }
 
-fn cmd(req: &InjectionRequest<'_>) -> InjectionPlan {
+fn cmd(req: &InjectionRequest<'_>, dir: &str) -> InjectionPlan {
     let mut plan = InjectionPlan::unchanged(req);
     plan.level = IntegrationLevel::Partial;
     // cmd has no script that could take a token out of the environment and say hello, so it
@@ -420,7 +432,7 @@ fn cmd(req: &InjectionRequest<'_>) -> InjectionPlan {
     };
     let prompt = scripts::CMD_PROMPT.replace("$P$G$e]133;B", &format!("{text}$e]133;B"));
     plan.env.push(("PROMPT".to_owned(), prompt));
-    if let (true, Some(dir)) = (plan.args.is_empty(), integration_dir(req)) {
+    if plan.args.is_empty() {
         // Spec §6.6: the console code page is UTF-8, and a ConPTY session starts in the OEM
         // code page. cmd has no startup file; `/K` runs one command and stays interactive.
         // The command is a batch file and not `chcp 65001>nul` itself, because the PTY
@@ -691,18 +703,36 @@ mod tests {
         }
     }
 
+    /// A relative integration directory is refused for every shell, the same way (Spike A
+    /// finding 4: PowerShell used to get a plan whose files the runtime could not place).
     #[test]
     fn a_relative_or_non_utf8_integration_dir_means_no_injection() {
-        for dir in ["", "scripts", "./scripts", "C:scripts", "C:", "~/scripts"] {
+        for dir in ["", "scripts", "./scripts", ".\\scripts", "C:scripts", "C:", "~/scripts"] {
             for shell in [ShellKind::Bash, ShellKind::Zsh, ShellKind::Fish] {
                 assert_unchanged(&plan(shell, "shell", &["-i"], &[], dir), "shell", &["-i"]);
+            }
+            // PowerShell and cmd too, although their plans need no file (PowerShell) or only
+            // an optional one (cmd's start-up batch file): no token, no `PROMPT`, no switch.
+            for (shell, program, args) in [
+                (ShellKind::Pwsh, "pwsh.exe", &[][..]),
+                (ShellKind::Pwsh, "pwsh.exe", &["-NoLogo"][..]),
+                (ShellKind::WindowsPowerShell, "powershell.exe", &[][..]),
+                (ShellKind::Cmd, "cmd.exe", &[][..]),
+                (ShellKind::Cmd, "cmd.exe", &["/Q"][..]),
+            ] {
+                let refused = plan(shell, program, args, &[("PROMPT", "$P$G")], dir);
+                assert_unchanged(&refused, program, args);
+                assert_nonce_only_in_env(&refused);
             }
         }
         // fish cannot have a colon in an XDG_DATA_DIRS entry.
         assert_unchanged(&plan(ShellKind::Fish, "fish", &[], &[], "C:/x"), "fish", &[]);
-        // PowerShell and cmd need no directory at all.
-        assert_eq!(plan(ShellKind::Pwsh, "pwsh", &[], &[], "").level, IntegrationLevel::Full);
-        assert_eq!(plan(ShellKind::Cmd, "cmd", &[], &[], "").level, IntegrationLevel::Partial);
+        // The same shells with an absolute directory, in either syntax, are planned.
+        for dir in [WIN_DIR, "C:/Users/x/console", POSIX_DIR, r"\\server\share\console"] {
+            assert_eq!(plan(ShellKind::Pwsh, "pwsh", &[], &[], dir).level, IntegrationLevel::Full);
+            let cmd = plan(ShellKind::Cmd, "cmd", &[], &[], dir);
+            assert_eq!(cmd.level, IntegrationLevel::Partial, "{dir}");
+        }
     }
 
     #[test]
@@ -882,12 +912,9 @@ mod tests {
         assert_eq!(plan1.level, IntegrationLevel::Partial);
         assert_nonce_only_in_env(&plan1);
 
-        // Without a usable directory there is no batch file: markers only.
-        let plan3 = plan(ShellKind::Cmd, program, &[], &[], "");
-        assert_eq!(plan3.args, strings(&[]));
-        assert_eq!(plan3.files, Vec::new());
-        assert_eq!(plan3.env, pairs(&[("PROMPT", scripts::CMD_PROMPT)]));
-        assert_eq!(plan3.level, IntegrationLevel::Partial);
+        // Without a usable directory there is no plan at all, not even the markers (see
+        // `a_relative_or_non_utf8_integration_dir_means_no_injection`).
+        assert_unchanged(&plan(ShellKind::Cmd, program, &[], &[], ""), program, &[]);
 
         // The user's arguments are kept as they are.
         let plan2 = plan(ShellKind::Cmd, program, &["/D", "/K", "echo hi"], &[], WIN_DIR);

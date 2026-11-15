@@ -18,7 +18,7 @@ use console_shell::{IntegrationLevel, ShellKind, VerifiedMarker, remote_install_
 use crate::flow::{osc_texts, squeeze};
 use crate::harness::{
     Home, Options, START_TIMEOUT, STEP_TIMEOUT, Shell, Target, briefs, find, find_all, git_bash,
-    oscs_7711, scan_osc, serial, verified,
+    oscs_7711, printable, scan_osc, serial, verified,
 };
 
 /// The directory of the current user's profiles below the home directory.
@@ -603,6 +603,107 @@ fn open_channel_without_a_nonce(target: Target) {
     shell.finish();
 }
 for_powershells!(open_channel_without_a_nonce, crate::powershell::open_channel_without_a_nonce);
+
+/// ED 2 and ED 3: what a terminal recognises as a clear (the script writes cursor home, ED 2,
+/// ED 3; the console host passes the two erases on and may fold the cursor move into its own).
+const ED2: &[u8] = b"\x1b[2J";
+const ED3: &[u8] = b"\x1b[3J";
+
+/// Where the last clear in `bytes` ends: the end of the last ED 3 that has an ED 2 before it.
+fn last_clear(bytes: &[u8]) -> Option<usize> {
+    let ed3 = *find_all(bytes, ED3).last()?;
+    find(&bytes[..ed3], ED2).map(|_| ed3 + ED3.len())
+}
+
+/// A profile that defines its own `Clear-Host`, as some users do: it leaves a trace in a file
+/// and prints a line.
+const USER_CLEAR_HOST: &str = "function Clear-Host { Add-Content -LiteralPath (Join-Path $env:USERPROFILE 'user-clear.txt') -Value 'ran'; 'user-' + 'clear-ran' }\n";
+
+/// Spec §5.5 item 4, Scenario M, Spike A finding 2: `Clear-Host` and `cls` typed at the prompt
+/// reach the terminal as a clear it recognises (ED 2 and ED 3), so that the session can scroll
+/// the next prompt to the top.
+///
+/// PowerShell clears through the console API (`SetBufferContents` over the whole buffer).
+/// The pseudoconsole turns that into `ESC [ 3 J` only for a client whose image is `pwsh.exe`
+/// or `powershell.exe` (the console host's shim for microsoft/terminal#3126); any other
+/// PowerShell 7 (on this machine a .NET tool: `dotnet.exe`) reaches the terminal as a repaint
+/// of blank rows. The test prints what PowerShell's own `Clear-Host` sent, then checks the
+/// wrapper: the clear sequence comes after PowerShell's own bytes, nothing visible follows it
+/// before the command ends, and the command still succeeds.
+fn clear_host_reaches_the_terminal_as_a_clear(target: Target) {
+    let _serial = serial();
+    let Some(mut shell) = Shell::start(target, Home::new(), &Options::default()) else { return };
+    shell.boot();
+
+    // The evidence for the report: the image of the PowerShell process, and the bytes of
+    // PowerShell's own Clear-Host (kept by the script, run without the wrapper).
+    let image = shell.run(
+        "'<' + '<' + [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName + '>' + '>'",
+    );
+    let image = between_marks(&image.output).unwrap_or_default();
+    let own = shell.run("& $global:__ConsoleShell.ClearHost");
+    assert_eq!(own.exit(), Some(0));
+    let shown: String = printable(&own.output).chars().take(160).collect();
+    eprintln!(
+        "MEASURE [{target:?}] PowerShell's own Clear-Host from {image}: {} bytes, ED 2 at {:?}, \
+         ED 3 at {:?}, starts {shown}",
+        own.output.len(),
+        find(&own.output, b"\x1b[2J"),
+        find(&own.output, b"\x1b[3J"),
+    );
+
+    for line in ["Clear-Host", "cls"] {
+        let ran = shell.run(line);
+        assert_eq!(ran.exit(), Some(0), "{line}");
+        let end = last_clear(&ran.output).unwrap_or_else(|| {
+            panic!("{target:?}: {line} sent no clear:\n{}", printable(&ran.output))
+        });
+        // Nothing visible after the clear before the command ends: the session treats the
+        // command as a clear at the prompt only then (ADR-021 §3).
+        let after = plain_text(&ran.output[end..]);
+        assert!(after.trim().is_empty(), "{target:?}: {line} drew after the clear: {after:?}");
+        let tail: String =
+            printable(&ran.output[end.saturating_sub(40)..]).chars().take(200).collect();
+        eprintln!(
+            "MEASURE [{target:?}] {line} with the integration: {} bytes, the clear ends at byte \
+             {end}; its last bytes: {tail}",
+            ran.output.len(),
+        );
+    }
+    // Other commands do not clear.
+    let ran = shell.run("echo ('con'+'sole-hi')");
+    assert_eq!(last_clear(&ran.output), None);
+    shell.finish();
+
+    // A user's own Clear-Host from a profile keeps running, and is followed by the clear.
+    let home = Home::new();
+    let home_path = home.path().to_path_buf();
+    home.write(&profile_path(target), USER_CLEAR_HOST);
+    let options = Options { args: &["-NoLogo"], ..Options::default() };
+    let Some(mut shell) = Shell::start(target, home, &options) else { return };
+    shell.boot();
+    if skipped_for_policy(&shell, "a user's own Clear-Host") {
+        shell.finish();
+        return;
+    }
+    for (count, line) in ["Clear-Host", "cls"].into_iter().enumerate() {
+        let ran = shell.run(line);
+        assert_eq!(ran.exit(), Some(0), "{line}");
+        let text = ran.output_text();
+        assert!(
+            text.contains("user-clear-ran"),
+            "{target:?}: the user's {line} did not run: {text}"
+        );
+        assert!(last_clear(&ran.output).is_some(), "{target:?}: {line} sent no clear: {text}");
+        let traces = std::fs::read_to_string(home_path.join("user-clear.txt")).unwrap_or_default();
+        assert_eq!(traces.lines().count(), count + 1, "the user's function ran once per call");
+    }
+    shell.finish();
+}
+for_powershells!(
+    clear_host_reaches_the_terminal_as_a_clear,
+    crate::powershell::clear_host_reaches_the_terminal_as_a_clear
+);
 
 /// The exit code of `E` (spec §5.4 table: "derived from `$?`/`$LASTEXITCODE`"; rule 6: none
 /// is invented). `$LASTEXITCODE` keeps the code of the last native program for ever, so it

@@ -211,6 +211,18 @@
 //! [`EventKind::Bell`] are coalesced: at most one per block per call, so their number
 //! depends on how the stream is cut into calls.
 //!
+//! **A call that appends no event changed nothing [`document`](SessionEngine::document),
+//! [`rows`](SessionEngine::rows), [`row_count`](SessionEngine::row_count),
+//! [`cursor`](SessionEngine::cursor) or [`alt_screen_rows`](SessionEngine::alt_screen_rows)
+//! show, except inside a synchronized update; a cursor move or visibility change comes with a
+//! row hint** (STATUS F-62). "A call" is any of `feed`, `resize`, `tick` and `session_ended`;
+//! diagnostics count as events. "Inside a synchronized update" means that the update was open
+//! when the call began or is still open when it returns: its row hints wait (see below), the
+//! other events do not. A row hint is `RowsChanged` for the block that owns the primary grid
+//! and `AltScreenRowsChanged` while the alt screen is shown. So a subscriber may skip reading
+//! the engine after a call that returned no event, and the session runtime does; the property
+//! test `a_call_without_events_changes_nothing_a_client_can_read` checks it on arbitrary input.
+//!
 //! **What `RowsChanged` guarantees.** Its range is in rows at the PTY width. A client that
 //! holds the rows of a block at the PTY width and, at every
 //! `RowsChanged { block, first_row, row_count }`, replaces its rows from `first_row` on with

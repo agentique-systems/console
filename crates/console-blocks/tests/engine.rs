@@ -9,8 +9,8 @@ use console_blocks::engine::{
     MarkerVerifier, SessionEngine, Verification, VerificationLoss, VerifiedEvent, VerifiedMarker,
 };
 use console_blocks::{
-    BlockEntry, BlockHistory, CommandRecord, IgnoreReason, MarkerKind, MarkerTag, RowStore,
-    SegAction, SegDiagnostic, SegInput, SegLimits, SegPhase, Segmenter, ShellMarker,
+    AltScreen, BlockEntry, BlockHistory, CommandRecord, IgnoreReason, MarkerKind, MarkerTag,
+    RowStore, SegAction, SegDiagnostic, SegInput, SegLimits, SegPhase, Segmenter, ShellMarker,
     SimpleRowStore,
 };
 use console_domain::{
@@ -2159,9 +2159,11 @@ fn a_nested_shell_gets_its_own_screens_under_the_outer_command() {
 #[test]
 fn a_prompt_level_shell_gets_command_blocks_with_exit_unknown() {
     // cmd.exe: its `PROMPT` string sends `D`, `A`, the cwd, the prompt text, and a `B` that
-    // declares the shell prompt-level with `pl=1` (ADR-021 §2). It never sends `C`.
+    // declares the shell prompt-level with `level=prompt` (ADR-021 §2, ADR-008 Amendment A).
+    // It never sends `C`.
     let prompt = |cwd: &str| {
-        [o("D"), o("A"), format!("\x1b]9;9;{cwd}\x1b\\"), format!("{cwd}>"), o("B;pl=1")].concat()
+        [o("D"), o("A"), format!("\x1b]9;9;{cwd}\x1b\\"), format!("{cwd}>"), o("B;level=prompt")]
+            .concat()
     };
     let mut rig = Rig::new(40, 6);
     rig.feed([prompt("C:\\"), "dir\r\n a.txt\r\n\r\n".into(), prompt("C:\\")].concat());
@@ -2175,6 +2177,38 @@ fn a_prompt_level_shell_gets_command_blocks_with_exit_unknown() {
     let cwd = command.cwd.expect("the cwd");
     assert_eq!((cwd.value.as_str(), cwd.trust), ("C:\\", Trust::Unverified));
     assert_eq!(rig.entry(id(5)).envelope.lifecycle, BlockLifecycle::Active);
+}
+
+/// Spike A finding 1: the bytes cmd.exe writes for `console-shell`'s `CMD_PROMPT`
+/// (`$e]133;D;aid$Qcmd$e\$e]133;A;aid$Qcmd$e\$e]9;9;$P$e\$P$G$e]133;B;aid$Qcmd;level$Qprompt$e\`,
+/// ADR-008 Amendment A) give command blocks. The undocumented `pl=1` gives none any more.
+#[test]
+fn the_cmd_prompt_of_adr_008_gives_command_blocks() {
+    let prompt = |cwd: &str, level: &str| {
+        format!(
+            "\x1b]133;D;aid=cmd\x1b\\\x1b]133;A;aid=cmd\x1b\\\x1b]9;9;{cwd}\x1b\\{cwd}>\
+             \x1b]133;B;aid=cmd;{level}\x1b\\"
+        )
+    };
+    let mut rig = Rig::new(40, 6);
+    rig.feed(
+        prompt("C:\\w", "level=prompt") + "echo x\r\nx\r\n\r\n" + &prompt("C:\\w", "level=prompt"),
+    );
+    assert_eq!(rig.kinds(), [Prompt, Command, TerminalOutput, Prompt, Command, TerminalOutput]);
+    assert_eq!(rig.texts(id(3)), ["echo x", "x", ""]);
+    let command = rig.entry(id(2)).command.clone().expect("command metadata");
+    assert_eq!(
+        command.exit.map(|exit| (exit.value, exit.trust)),
+        Some((ExitInfo::Unknown, Trust::Unverified))
+    );
+    assert_eq!(rig.entry(id(2)).envelope.trust, Trust::Unverified);
+    assert_eq!(desyncs(&rig.events), []);
+
+    // The spelling before the fix declares nothing: the shell context stays at its input,
+    // and the command lands in the prompt block (the defect Spike A found, now for `pl=1`).
+    let mut rig = Rig::new(40, 6);
+    rig.feed(prompt("C:\\w", "pl=1") + "echo x\r\nx\r\n\r\n" + &prompt("C:\\w", "pl=1"));
+    assert!(!rig.kinds().contains(&Command), "{:?}", rig.kinds());
 }
 
 #[test]
@@ -3092,5 +3126,248 @@ proptest! {
                 prop_assert_eq!(&rig.all_rows(*block), rows, "a closed block's rows changed");
             }
         }
+    }
+}
+
+// ---- F-62: a call without events changes nothing a client can read ----------------------
+
+/// The case the F-62 property found: on the alt screen, a marker right after a cut-off UTF-8
+/// character. The scanner's stand-in for the marker ends the character, the screen shows
+/// U+FFFD, and the call must say so with an alt-screen row hint.
+#[test]
+fn a_marker_that_ends_a_cut_off_character_on_the_alt_screen_comes_with_a_hint() {
+    for step in [1, 64 * 1024] {
+        let mut rest: &[u8] = b"\xc3\x1b]9;9;C:\\x\x1b\\";
+        let config = EngineConfig { max_bytes_per_step: step, ..config(20, 6) };
+        let mut rig = Rig::with_config(config);
+        rig.feed("\x1b[?1049h");
+        rig.take();
+        let mut hinted = false;
+        while !rest.is_empty() {
+            let before = rig.engine.alt_screen_rows();
+            let used = rig.engine.feed(rest, T0, &mut rig.events, &mut rig.replies);
+            rest = &rest[used..];
+            let events = rig.take();
+            if rig.engine.alt_screen_rows() != before {
+                assert!(
+                    events
+                        .iter()
+                        .any(|kind| matches!(kind, EventKind::AltScreenRowsChanged { .. })),
+                    "step {step}: the alt screen changed without a hint: {events:?}"
+                );
+                hinted = true;
+            }
+        }
+        assert!(hinted, "step {step}: the screen shows the replacement character");
+        let rows = rig.engine.alt_screen_rows().expect("the alt screen");
+        assert_eq!(rows[0].text, "\u{fffd}");
+    }
+}
+
+/// What a client reads of an engine (STATUS F-62): the document, every block's rows and row
+/// count at the PTY width, the cursor, the alt screen's rows; and the alt screen's cursor, for
+/// the second half of the rule.
+#[derive(Debug, Clone, PartialEq)]
+struct Views {
+    blocks: Vec<BlockEntry>,
+    alt_screen: Option<AltScreen>,
+    alt_screen_bytes: u64,
+    rows: Vec<(Option<u64>, Option<Vec<Row>>)>,
+    cursor: Option<(BlockId, u64, CursorState)>,
+    alt_rows: Option<Vec<Row>>,
+    alt_cursor: Option<CursorState>,
+}
+
+fn views(engine: &mut Engine) -> Views {
+    let cols = engine.size().0;
+    let blocks: Vec<BlockEntry> = engine.document().blocks().cloned().collect();
+    let rows = blocks
+        .iter()
+        .map(|entry| {
+            let id = entry.envelope.id;
+            (engine.row_count(id, cols), engine.rows(id, cols, 0, u32::MAX))
+        })
+        .collect();
+    Views {
+        alt_screen: engine.document().alt_screen(),
+        alt_screen_bytes: engine.document().alt_screen_bytes(),
+        blocks,
+        rows,
+        cursor: engine.cursor(),
+        alt_rows: engine.alt_screen_rows(),
+        alt_cursor: engine.alt_screen_cursor(),
+    }
+}
+
+/// Position and visibility of a cursor: what "a cursor move or visibility change" is about.
+fn place(cursor: &CursorState) -> (u16, u16, bool) {
+    (cursor.row, cursor.col, cursor.visible)
+}
+
+/// One public call of the engine.
+#[derive(Debug, Clone)]
+enum Call {
+    Feed(Vec<u8>),
+    /// Time passes by this many milliseconds, then `tick`.
+    Tick(u64),
+    Resize(u16, u16),
+}
+
+/// Bytes that move the cursor, show or hide it, or change its shape, and nothing else.
+fn cursor_fragment() -> BoxedStrategy<Vec<u8>> {
+    one_of(&[
+        "\x1b[C",
+        "\x1b[2D",
+        "\x1b[A",
+        "\x1b[3;5H",
+        "\x1b[H",
+        "\r",
+        "\x08",
+        "\x1b7",
+        "\x1b8",
+        "\x1b[s",
+        "\x1b[u",
+        "\x1b[?25l",
+        "\x1b[?25h",
+        "\x1b[5 q",
+        "\x1b[2 q",
+        "\x1b[0 q",
+        "\x1b[?12h",
+        "\x1b[?12l",
+        "\x1b[?2026h",
+        "\x1b[?2026l",
+    ])
+}
+
+fn engine_calls() -> impl Strategy<Value = Vec<Call>> {
+    proptest::collection::vec(
+        prop_oneof![
+            8 => any_stream(6).prop_map(Call::Feed),
+            4 => proptest::collection::vec(cursor_fragment(), 1..4)
+                .prop_map(|parts| Call::Feed(parts.concat())),
+            2 => (0u64..2_000).prop_map(Call::Tick),
+            1 => (2u16..30, 1u16..8).prop_map(|(cols, rows)| Call::Resize(cols, rows)),
+        ],
+        0..40,
+    )
+}
+
+/// Checks STATUS F-62 for one call: `before` and `sync_before` were read before it, `events`
+/// is what it appended.
+fn check_call(
+    engine: &mut Engine,
+    before: &Views,
+    sync_before: bool,
+    events: &[EngineEvent],
+    call: &str,
+    compare: bool,
+) -> Result<(), TestCaseError> {
+    prop_assert_eq!(desyncs(events), []);
+    let after = views(engine);
+    let inside_sync = sync_before || engine.modes().synchronized_update;
+    if inside_sync {
+        return Ok(());
+    }
+    if events.is_empty() && compare {
+        prop_assert_eq!(
+            &after,
+            before,
+            "{} appended no event but changed what a client reads",
+            call
+        );
+    }
+    // A cursor move or visibility change comes with a row hint.
+    if let (Some(old), Some(new)) = (&before.cursor, &after.cursor)
+        && (old.0, old.1, place(&old.2)) != (new.0, new.1, place(&new.2))
+    {
+        let hinted = events.iter().any(
+            |event| matches!(event.kind, EventKind::RowsChanged { block, .. } if block == new.0),
+        );
+        prop_assert!(
+            hinted,
+            "{}: the cursor moved {:?} -> {:?} without a row hint",
+            call,
+            old,
+            new
+        );
+    }
+    if let (Some(old), Some(new)) = (&before.alt_cursor, &after.alt_cursor)
+        && place(old) != place(new)
+    {
+        let hinted =
+            events.iter().any(|event| matches!(event.kind, EventKind::AltScreenRowsChanged { .. }));
+        prop_assert!(
+            hinted,
+            "{}: the alt-screen cursor moved {:?} -> {:?} without a hint",
+            call,
+            old,
+            new
+        );
+    }
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 2000, ..ProptestConfig::default() })]
+
+    /// STATUS F-62, the engine contract the publisher relies on ("# Events" in the `engine`
+    /// documentation): a call that appends no event changed nothing a client can read, except
+    /// inside a synchronized update, and a cursor move or visibility change comes with a row
+    /// hint. Every `feed` call is checked on its own, as the session worker makes them.
+    #[test]
+    fn a_call_without_events_changes_nothing_a_client_can_read(
+        calls in engine_calls(),
+        step in prop_oneof![Just(64 * 1024usize), 1usize..64],
+    ) {
+        let config = EngineConfig {
+            max_bytes_per_step: step,
+            idle_timeout: Duration::from_millis(1_000),
+            ..config(20, 6)
+        };
+        let mut rig = Rig::with_config(config);
+        let mut now = T0;
+        let (mut events, mut replies) = (Vec::new(), Vec::new());
+        for call in &calls {
+            match call {
+                Call::Feed(bytes) => {
+                    let mut rest: &[u8] = bytes;
+                    loop {
+                        let before = views(&mut rig.engine);
+                        let sync = rig.engine.modes().synchronized_update;
+                        let used = rig.engine.feed(rest, now, &mut events, &mut replies);
+                        check_call(&mut rig.engine, &before, sync, &events, "feed", true)?;
+                        events.clear();
+                        rest = &rest[used..];
+                        if rest.is_empty() || used == 0 {
+                            break;
+                        }
+                    }
+                }
+                Call::Tick(ms) => {
+                    now = Timestamp(now.0 + ms);
+                    let before = views(&mut rig.engine);
+                    let sync = rig.engine.modes().synchronized_update;
+                    rig.engine.tick(now, &mut events);
+                    check_call(&mut rig.engine, &before, sync, &events, "tick", true)?;
+                    events.clear();
+                }
+                Call::Resize(cols, rows) => {
+                    let before = views(&mut rig.engine);
+                    let sync = rig.engine.modes().synchronized_update;
+                    let size = rig.engine.size();
+                    rig.engine.resize(*cols, *rows, now, &mut events);
+                    // A new width changes how every block is read; the worker announces that
+                    // to subscribers itself ("How the worker drives it"). The same size must
+                    // change nothing unannounced.
+                    let compare = rig.engine.size() == size;
+                    check_call(&mut rig.engine, &before, sync, &events, "resize", compare)?;
+                    events.clear();
+                }
+            }
+        }
+        let before = views(&mut rig.engine);
+        let sync = rig.engine.modes().synchronized_update;
+        rig.engine.session_ended(now, &mut events);
+        check_call(&mut rig.engine, &before, sync, &events, "session_ended", true)?;
     }
 }
