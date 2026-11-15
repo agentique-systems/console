@@ -189,7 +189,11 @@ async fn a_one_mebibyte_frame_crosses_the_transport_intact() {
             let text = String::from_utf8(request.operation_id).unwrap();
             let reply = pb::ServerFrame {
                 request_id: request.request_id,
-                body: Some(pb::server_frame::Body::Error(pb::Error { code: 0, message: text })),
+                body: Some(pb::server_frame::Body::Error(pb::Error {
+                    code: 0,
+                    message: text,
+                    ..Default::default()
+                })),
             };
             writer.write(&reply).await.unwrap();
             assert_eq!(reader.read::<pb::ClientFrame>().await.unwrap(), None);
@@ -203,6 +207,7 @@ async fn a_one_mebibyte_frame_crosses_the_transport_intact() {
         body: Some(pb::server_frame::Body::Error(pb::Error {
             code: 0,
             message: String::from_utf8(payload).unwrap(),
+            ..Default::default()
         })),
     };
 

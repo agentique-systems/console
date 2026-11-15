@@ -669,6 +669,7 @@ fn hostile_info() -> BoxedStrategy<pb::BlockInfo> {
                         row_count: rows,
                         command,
                         cursor,
+                        fallback_text: None,
                     }
                 },
             )

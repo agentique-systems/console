@@ -258,6 +258,7 @@ mod tests {
             body: Some(pb::server_frame::Body::Error(pb::Error {
                 code: 0,
                 message: "y".repeat(1024 * 1024),
+                ..Default::default()
             })),
         };
         let bytes = wire(&[big.clone(), pong(4, 4)]);
@@ -289,6 +290,7 @@ mod tests {
             body: Some(pb::server_frame::Body::Error(pb::Error {
                 code: 0,
                 message: "x".repeat(200),
+                ..Default::default()
             })),
         };
         let mut writer = FrameWriter::new(Vec::new(), FrameCodec::with_max_frame_len(64));
