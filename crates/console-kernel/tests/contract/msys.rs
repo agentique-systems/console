@@ -11,7 +11,6 @@ use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
-use console_kernel::ShellKind;
 use console_pty::{InheritedPipe, Pty, PtySize, SpawnSpec, anonymous_pipe};
 
 use crate::harness::{Shell, backend, printable, visible, windows};
@@ -22,7 +21,7 @@ fn git_bash_and_inherited_handles() {
         eprintln!("SKIP: Windows only");
         return;
     }
-    let Some(shell) = Shell::find(ShellKind::Bash) else { return };
+    let Some(shell) = Shell::git_bash() else { return };
     let Some(backend) = backend() else { return };
     let fixture = std::env::current_exe()
         .ok()
@@ -37,13 +36,15 @@ fn git_bash_and_inherited_handles() {
     ];
     let (from, to) = (inherited[0].child_name(), inherited[1].child_name());
     let probe = match &fixture {
-        Some(path) => format!("'{}' inherited {from} {to}", path.display().to_string().replace('\\', "/")),
+        Some(path) => {
+            format!("'{}' inherited {from} {to}", path.display().to_string().replace('\\', "/"))
+        }
         None => "echo no-fixture".to_owned(),
     };
     let script = format!(
         "echo \"fds:$(ls /proc/self/fd | tr '\\n' ' ')\"; \
          if IFS= read -r -t 2 line <&{from}; then echo \"fd-read:$line\"; else echo fd-read:failed; fi; \
-         {probe}; echo probe-done"
+         {probe}; echo \"probe-exit:$?\"; echo probe-done"
     );
     let env: Vec<(OsString, OsString)> = std::env::vars_os()
         .filter(|(name, _)| !name.eq_ignore_ascii_case("PSExecutionPolicyPreference"))
@@ -56,7 +57,8 @@ fn git_bash_and_inherited_handles() {
         size: PtySize::new(200, 40),
     };
     to_shell.write_all(b"hello-from-host\n").expect("write");
-    let (pty, mut reader, _writer) = Pty::spawn_inheriting(&backend, &spec, inherited).expect("spawn");
+    let (pty, mut reader, _writer) =
+        Pty::spawn_inheriting(&backend, &spec, inherited).expect("spawn");
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut out = Vec::new();
     let mut buf = [0u8; 4096];
@@ -80,8 +82,21 @@ fn git_bash_and_inherited_handles() {
     eprintln!("Git Bash with inherited handles {from},{to}:\n{text}");
     assert!(text.contains("probe-done"), "{}", printable(&out));
     // The observation this WP records (K.md): the handle is not a descriptor in bash.
-    assert!(text.contains("fd-read:failed"), "bash read the inherited handle as a descriptor: {text}");
+    assert!(
+        text.contains("fd-read:failed"),
+        "bash read the inherited handle as a descriptor: {text}"
+    );
+    // A native program bash starts does inherit both handles (the fixture reports one byte
+    // per handle, 01 for an open pipe). Only a current fixture knows `inherited`; one built
+    // from another checkout exits with its usage code 64, and then there is nothing to check.
+    if text.contains("INH:") {
+        assert!(text.contains("INH:0101"), "{text}");
+    } else if fixture.is_some() {
+        eprintln!("NOTE: the pty-fixture.exe in this target directory predates `inherited`");
+    }
     if fixture.is_none() {
-        eprintln!("NOTE: pty-fixture.exe is not built in this target directory: no native-child probe");
+        eprintln!(
+            "NOTE: pty-fixture.exe is not built in this target directory: no native-child probe"
+        );
     }
 }

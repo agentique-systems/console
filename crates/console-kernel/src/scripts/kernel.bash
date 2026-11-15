@@ -22,32 +22,23 @@ if \builtin shopt -q expand_aliases; then __ck_aliases=1; else __ck_aliases=; fi
 \builtin shopt -u expand_aliases
 
 __ck_channel=${CONSOLE_KERNEL_CHANNEL-}
-__ck_relay=${CONSOLE_KERNEL_RELAY-}
 __ck_login=${CONSOLE_KERNEL_LOGIN-}
-\builtin unset CONSOLE_KERNEL_CHANNEL CONSOLE_KERNEL_RELAY CONSOLE_KERNEL_LOGIN
+\builtin unset CONSOLE_KERNEL_CHANNEL CONSOLE_KERNEL_LOGIN
 
 __ck_hello_token=
 if [[ $__ck_channel =~ ^([0-9]+),([0-9]+)$ ]]; then
   __ck_from=${BASH_REMATCH[1]} __ck_to=${BASH_REMATCH[2]}
-  if [[ -n $__ck_relay ]]; then
-    # Windows (MSYS2): the inherited handles are not descriptors here. A native helper
-    # inherits them from this shell and relays them over its standard streams.
-    \builtin coproc __CK_RELAY { \builtin exec "$__ck_relay" "$__ck_from" "$__ck_to"; }
-    \builtin exec 62<&"${__CK_RELAY[0]}" 63>&"${__CK_RELAY[1]}"
-    \builtin disown "$__CK_RELAY_PID" 2>/dev/null
-  else
-    # Through two fresh descriptors: the inherited numbers may themselves be 62 or 63.
-    \builtin exec {__ck_a}<&"$__ck_from" {__ck_b}>&"$__ck_to"
+  # Through two fresh descriptors: the inherited numbers may themselves be 62 or 63.
+  if \builtin exec {__ck_a}<&"$__ck_from" {__ck_b}>&"$__ck_to"; then
     \builtin exec {__ck_from}<&- {__ck_to}>&-
     \builtin exec 62<&"$__ck_a" 63>&"$__ck_b"
     \builtin exec {__ck_a}<&- {__ck_b}>&-
-    \builtin unset __ck_a __ck_b
-  fi
-  if IFS= \builtin read -r -u 62 __ck_line && [[ $__ck_line =~ ^init\ ([0-9a-f]{32})$ ]]; then
-    __ck_hello_token=${BASH_REMATCH[1]}
-  fi
+    if IFS= \builtin read -r -u 62 __ck_line && [[ $__ck_line =~ ^init\ ([0-9a-f]{32})$ ]]; then
+      __ck_hello_token=${BASH_REMATCH[1]}
+    fi
+  fi 2>/dev/null
 fi
-\builtin unset __ck_channel __ck_relay __ck_from __ck_to __ck_line
+\builtin unset __ck_channel __ck_from __ck_to __ck_a __ck_b __ck_line
 
 # Loads the user's startup files as bash would for this kind of shell, with the channel closed.
 __ck_startup() {

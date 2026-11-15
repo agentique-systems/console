@@ -40,13 +40,6 @@
     $init = $reader.ReadLine()
     if ($init -cnotmatch '^init [0-9a-f]{32}$') { return }
 
-    # Spec 5.8 item 4: the console code page is UTF-8 for input and output. Setting the
-    # encodings also tells .NET, which PowerShell reads and writes through.
-    try {
-        [Console]::InputEncoding = $utf8
-        [Console]::OutputEncoding = $utf8
-    } catch { }
-
     $shell = 'powershell'
     if ($PSVersionTable.PSVersion.Major -ge 6) { $shell = 'pwsh' }
     $k = @{
@@ -63,6 +56,18 @@
         Version    = $PSVersionTable.PSVersion.ToString()
         UserPrompt = $function:prompt
         OurPrompt  = $null
+    }
+
+    # Spec 5.8 item 4: the console's input and output code pages are UTF-8. The page belongs to
+    # the console, only a process attached to it can set it, and a program that switches it
+    # leaves it switched, so this runs now and again before every run. Setting the encodings
+    # also tells .NET, through which PowerShell reads and writes.
+    $k.Utf8Pages = {
+        $st = $global:__ConsoleKernel
+        try {
+            [Console]::InputEncoding = $st.Utf8
+            [Console]::OutputEncoding = $st.Utf8
+        } catch { }
     }
 
     # One line to the host.
@@ -160,6 +165,8 @@
                     }
                 } catch { }
                 try { [Console]::TreatControlCAsInput = $false } catch { }
+                # A run may have switched the console code page and left it so (chcp).
+                & $st.Utf8Pages
                 $variable = $ExecutionContext.SessionState.PSVariable.Get('global:LASTEXITCODE')
                 $before = $null
                 if ($variable) { $before = $variable.Value }
@@ -209,6 +216,7 @@
     }
 
     $global:__ConsoleKernel = $k
+    & $k.Utf8Pages
 
     function global:prompt {
         $ok = $?

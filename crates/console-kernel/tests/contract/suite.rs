@@ -349,12 +349,32 @@ pub fn programs_the_shell_starts_and_the_channel(shell: &Shell, backend: &PtyBac
         shell.kind,
         since.elapsed()
     );
-    let known_gap = windows() && matches!(shell.kind, ShellKind::Pwsh | ShellKind::WindowsPowerShell);
+    let known_gap =
+        windows() && matches!(shell.kind, ShellKind::Pwsh | ShellKind::WindowsPowerShell);
     if known_gap {
         assert!(!ended, "the known gap is gone: update K.md and this test");
     } else {
         assert!(ended, "a program the shell started still holds the channel");
     }
+}
+
+/// Spec §5.8 item 4: every run on Windows starts with the console's code pages at UTF-8
+/// (65001), also after a run that switched them (a ConPTY session starts on the OEM page, and a
+/// program that switches it leaves it switched, `docs/progress/spikes/E1.md` §4). Seen through
+/// a program that writes UTF-8 bytes, which the console decodes with its output code page.
+pub fn code_page_is_utf8_in_every_run(shell: &Shell, backend: &PtyBackend) {
+    if !windows() {
+        eprintln!("SKIP: console code pages exist on Windows only");
+        return;
+    }
+    let mut kernel = hermetic(shell, backend);
+    std::fs::write(kernel.work.join("ck-utf8.txt"), "ck-\u{e9}-\u{2713}-\u{65e5}\n").expect("file");
+    let show = "cmd.exe /d /c type ck-utf8.txt";
+    assert_contains(&kernel.run(show), "ck-\u{e9}-\u{2713}-\u{65e5}");
+    let switched = kernel.run("chcp.com 437");
+    assert_contains(&switched, "437");
+    assert_contains(&kernel.run(show), "ck-\u{e9}-\u{2713}-\u{65e5}");
+    assert_contains(&kernel.run("chcp.com"), "65001");
 }
 
 /// Spec §4.3 messages `is-complete` and `render-prompt` (P1): answered where the kernel says

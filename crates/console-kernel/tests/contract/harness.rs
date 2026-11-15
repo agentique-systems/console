@@ -52,8 +52,17 @@ pub struct Shell {
 }
 
 impl Shell {
-    /// Finds `kind` on this machine, or prints a visible skip reason and returns `None`.
+    /// Finds `kind` with a Full-level kernel on this machine, or prints a visible skip reason
+    /// and returns `None`.
     pub fn find(kind: ShellKind) -> Option<Shell> {
+        let thread = std::thread::current();
+        let test = thread.name().unwrap_or("?");
+        if windows() && matches!(kind, ShellKind::Bash | ShellKind::Zsh | ShellKind::Fish) {
+            // Git Bash (MSYS2) cannot use the channel's inherited handles: see
+            // `msys::git_bash_and_inherited_handles` and K.md. It runs at Prompt level.
+            eprintln!("SKIP {test}: {} on Windows (MSYS2) has no Full-level kernel", kind.name());
+            return None;
+        }
         let found = match kind {
             ShellKind::WindowsPowerShell if windows() => {
                 let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
@@ -62,23 +71,25 @@ impl Shell {
                 path.is_file().then_some(path)
             }
             ShellKind::WindowsPowerShell => None,
-            ShellKind::Bash if windows() => {
-                let git = PathBuf::from("C:\\Program Files\\Git\\bin\\bash.exe");
-                git.is_file().then_some(git)
-            }
             other => on_path(other.name()),
         };
         match found {
             Some(program) => Some(Shell { kind, program }),
             None => {
-                let thread = std::thread::current();
-                eprintln!(
-                    "SKIP {}: {} is not installed on this machine",
-                    thread.name().unwrap_or("?"),
-                    kind.name()
-                );
+                eprintln!("SKIP {test}: {} is not installed on this machine", kind.name());
                 None
             }
+        }
+    }
+
+    /// Git Bash on Windows, if installed (for the MSYS2 evidence test only).
+    pub fn git_bash() -> Option<Shell> {
+        let program = PathBuf::from("C:\\Program Files\\Git\\bin\\bash.exe");
+        if windows() && program.is_file() {
+            Some(Shell { kind: ShellKind::Bash, program })
+        } else {
+            eprintln!("SKIP: Git Bash is not installed on this machine");
+            None
         }
     }
 }
@@ -338,7 +349,6 @@ impl Kernel {
             channel: &names,
             integration_dir: integration.path(),
             windows: windows(),
-            relay: None,
         })
         .expect("a bootstrap plan");
         for file in &plan.files {
@@ -545,7 +555,32 @@ impl Drop for Kernel {
     }
 }
 
-/// Reads the terminal to its end on a thread, answering `CSI 6 n`.
+/// The two queries the console host itself waits on, and the fixed replies the harness gives
+/// in place of an emulator (`docs/progress/spikes/E1.md` §3): the cursor position (`CSI 6 n`;
+/// unanswered, a console call blocks for about half a second) and primary device attributes
+/// (`CSI c`, sent at creation; unanswered, the console host swallows the program's own first
+/// DA1 reply).
+const QUERIES: [(&[u8], &[u8]); 2] = [(b"\x1b[6n", b"\x1b[1;1R"), (b"\x1b[c", b"\x1b[?1;2c")];
+
+/// The replies to the queries in `bytes` that end after `new_from` (the bytes before it were
+/// seen before), in order.
+fn replies(bytes: &[u8], new_from: usize) -> Vec<&'static [u8]> {
+    let mut found: Vec<(usize, &'static [u8])> = Vec::new();
+    for (query, reply) in QUERIES {
+        let mut at = 0;
+        while let Some(offset) = find(&bytes[at..], query) {
+            if at + offset + query.len() > new_from {
+                found.push((at + offset, reply));
+            }
+            at += offset + query.len();
+        }
+    }
+    found.sort_by_key(|(at, _)| *at);
+    found.into_iter().map(|(_, reply)| reply).collect()
+}
+
+/// Reads the terminal to its end on a thread, answering the queries of [`QUERIES`], also those
+/// in the start-up sequence the reader hands out separately.
 fn capture_screen(
     mut reader: PtyReader,
     screen: Arc<Shared<Screen>>,
@@ -556,6 +591,7 @@ fn capture_screen(
         let mut answered = 0usize;
         loop {
             let n = reader.read(&mut buf).unwrap_or(0);
+            let mut to_answer = replies(&reader.take_startup_noise(), 0);
             let mut state = screen.lock();
             if n == 0 {
                 state.ended = true;
@@ -563,14 +599,16 @@ fn capture_screen(
                 return;
             }
             state.bytes.extend_from_slice(&buf[..n]);
+            // A query cut across two reads is found once: the window reaches back far enough
+            // for the longest query, and only queries that end in the new bytes count.
             let from = answered.saturating_sub(3);
-            let requests = count(&state.bytes[from..], b"\x1b[6n");
+            to_answer.extend(replies(&state.bytes[from..], answered - from));
             answered = state.bytes.len();
             drop(state);
             screen.changed.notify_all();
-            for _ in 0..requests {
+            for reply in to_answer {
                 if let Ok(mut input) = input.lock() {
-                    let _ = input.write_all(b"\x1b[1;1R").and_then(|()| input.flush());
+                    let _ = input.write_all(reply).and_then(|()| input.flush());
                 }
             }
         }
@@ -591,10 +629,6 @@ fn capture_lines(pipe: std::io::PipeReader, lines: Arc<Shared<Lines>>) {
         lines.lock().ended = true;
         lines.changed.notify_all();
     });
-}
-
-fn count(haystack: &[u8], needle: &[u8]) -> usize {
-    haystack.windows(needle.len()).filter(|window| *window == needle).count()
 }
 
 /// Every OSC 7711 at or after `from`: `(start, end, marker or None if it is not one)`. An

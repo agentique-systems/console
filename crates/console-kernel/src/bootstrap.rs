@@ -56,12 +56,10 @@ pub struct BootstrapRequest<'a> {
     pub channel: &'a ChannelNames,
     /// The Console-owned, versioned integration directory the plan's files go into.
     pub integration_dir: &'a Path,
-    /// Whether the session runs on a Windows host (the plan for bash differs there).
+    /// Whether the session runs on a Windows host. POSIX shells there are MSYS2 or Cygwin
+    /// builds (Git Bash), which give a program started by a native parent no descriptor for an
+    /// inherited handle other than the standard three: they have no plan (Prompt level, K.md).
     pub windows: bool,
-    /// Windows only: the helper that relays the inherited handles for bash (MSYS2 and Cygwin
-    /// do not expose inherited handles as descriptors). Without it, bash on Windows has no
-    /// plan.
-    pub relay: Option<&'a Path>,
 }
 
 /// One file to write into the integration directory before the shell starts.
@@ -100,6 +98,10 @@ pub fn plan(request: &BootstrapRequest<'_>) -> Result<BootstrapPlan, KernelError
         return Err(KernelError::UnsupportedEnvironment);
     }
     let shell = ShellKind::detect(&request.spec.program).ok_or(KernelError::UnsupportedShell)?;
+    let posix = matches!(shell, ShellKind::Bash | ShellKind::Zsh | ShellKind::Fish);
+    if posix && request.windows {
+        return Err(KernelError::UnsupportedShell);
+    }
     let mut env: Vec<(String, String)> = request
         .base_env
         .iter()
@@ -122,10 +124,6 @@ pub fn plan(request: &BootstrapRequest<'_>) -> Result<BootstrapPlan, KernelError
         ShellKind::Bash => {
             if bash_user_args(&request.spec.args)? {
                 env.push(("CONSOLE_KERNEL_LOGIN".into(), "1".into()));
-            }
-            if request.windows {
-                let relay = request.relay.ok_or(KernelError::UnsupportedShell)?;
-                env.push(("CONSOLE_KERNEL_RELAY".into(), relay.display().to_string()));
             }
             files.push(PlanFile { relative_path: "kernel.bash".into(), contents: BASH.into() });
             let rcfile = dir.join("kernel.bash").display().to_string();
@@ -253,7 +251,6 @@ mod tests {
         spec: &LaunchSpec,
         base: &[(String, String)],
         windows: bool,
-        relay: Option<&Path>,
     ) -> Result<BootstrapPlan, KernelError> {
         let channel = ChannelNames { from_host: "612".into(), to_host: "616".into() };
         let dir = PathBuf::from("/data/console/integration/0.1.0");
@@ -263,7 +260,6 @@ mod tests {
             channel: &channel,
             integration_dir: &dir,
             windows,
-            relay,
         })
     }
 
@@ -274,7 +270,7 @@ mod tests {
     #[test]
     fn powershell_gets_the_inline_kernel_and_keeps_its_profiles() {
         for program in ["C:\\Program Files\\PowerShell\\7\\pwsh.exe", "powershell.exe"] {
-            let plan = plan_for(&spec(program, &[]), &[], true, None).expect("plan");
+            let plan = plan_for(&spec(program, &[]), &[], true).expect("plan");
             let n = plan.args.len();
             assert_eq!(plan.args[..n - 1], ["-NoLogo", "-NoExit", "-Command"]);
             assert_eq!(plan.args[n - 1], powershell_text());
@@ -315,34 +311,39 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    plan_for(&spec(program, args), &[], false, None),
+                    plan_for(&spec(program, args), &[], false),
                     Err(KernelError::UnsupportedArgument(_))
                 ),
                 "{program} {args:?}"
             );
         }
-        let plan = plan_for(&spec("pwsh", &["-NoProfile", "-NoLogo"]), &[], false, None)
+        let plan = plan_for(&spec("pwsh", &["-NoProfile", "-NoLogo"]), &[], false)
             .expect("switches are kept");
         assert_eq!(plan.args[..3], ["-NoProfile", "-NoLogo", "-NoExit"]);
     }
 
     #[test]
     fn bash_reads_the_kernel_file_and_a_login_shell_loads_its_files_itself() {
-        let plan = plan_for(&spec("/bin/bash", &["-l"]), &[], false, None).expect("plan");
+        let plan = plan_for(&spec("/bin/bash", &["-l"]), &[], false).expect("plan");
         assert_eq!(plan.args[0], "--rcfile");
         assert!(plan.args[1].ends_with("kernel.bash"));
         assert_eq!(plan.args[2], "-i");
         assert_eq!(value(&plan, "CONSOLE_KERNEL_LOGIN"), Some("1"));
         assert_eq!(plan.files[0].relative_path, "kernel.bash");
-        // On Windows bash needs the relay, and there is no plan without it.
-        assert!(matches!(
-            plan_for(&spec("C:\\Program Files\\Git\\bin\\bash.exe", &[]), &[], true, None),
-            Err(KernelError::UnsupportedShell)
-        ));
-        let relay = PathBuf::from("C:\\Console\\console-relay.exe");
-        let plan =
-            plan_for(&spec("C:\\Git\\bin\\bash.exe", &[]), &[], true, Some(&relay)).expect("plan");
-        assert_eq!(value(&plan, "CONSOLE_KERNEL_RELAY"), Some("C:\\Console\\console-relay.exe"));
+        // On a Windows host the POSIX shells are MSYS2 or Cygwin builds: no Full-level plan.
+        for program in [
+            "C:\\Program Files\\Git\\bin\\bash.exe",
+            "C:\\msys64\\usr\\bin\\zsh.exe",
+            "C:\\msys64\\usr\\bin\\fish.exe",
+        ] {
+            assert!(
+                matches!(
+                    plan_for(&spec(program, &[]), &[], true),
+                    Err(KernelError::UnsupportedShell)
+                ),
+                "{program}"
+            );
+        }
     }
 
     #[test]
@@ -352,7 +353,7 @@ mod tests {
             ("XDG_DATA_DIRS".to_owned(), "/usr/share".to_owned()),
             ("CONSOLE_KERNEL_CHANNEL".to_owned(), "1,2".to_owned()),
         ];
-        let zsh = plan_for(&spec("/usr/bin/zsh", &[]), &base, false, None).expect("plan");
+        let zsh = plan_for(&spec("/usr/bin/zsh", &[]), &base, false).expect("plan");
         assert_eq!(value(&zsh, "CONSOLE_KERNEL_ZDOTDIR"), Some("/home/u/.config/zsh"));
         assert!(value(&zsh, "ZDOTDIR").expect("set").ends_with("zsh"));
         assert_eq!(zsh.files.len(), 4);
@@ -363,7 +364,7 @@ mod tests {
         );
         assert_eq!(value(&zsh, CHANNEL_VARIABLE), Some("612,616"));
 
-        let fish = plan_for(&spec("/usr/bin/fish", &["-l"]), &base, false, None).expect("plan");
+        let fish = plan_for(&spec("/usr/bin/fish", &["-l"]), &base, false).expect("plan");
         let dirs = value(&fish, "XDG_DATA_DIRS").expect("set");
         assert!(dirs.ends_with("fish-data:/usr/share"), "{dirs}");
         assert_eq!(value(&fish, "CONSOLE_KERNEL_XDG_DATA_DIRS"), Some("/usr/share"));
@@ -373,15 +374,12 @@ mod tests {
     #[test]
     fn other_programs_and_wsl_have_no_plan() {
         assert!(matches!(
-            plan_for(&spec("C:\\Windows\\System32\\cmd.exe", &[]), &[], true, None),
+            plan_for(&spec("C:\\Windows\\System32\\cmd.exe", &[]), &[], true),
             Err(KernelError::UnsupportedShell)
         ));
         let mut wsl = spec("/bin/bash", &[]);
         wsl.env = ExecEnv::Wsl { distro: "Ubuntu".into() };
-        assert!(matches!(
-            plan_for(&wsl, &[], true, None),
-            Err(KernelError::UnsupportedEnvironment)
-        ));
+        assert!(matches!(plan_for(&wsl, &[], true), Err(KernelError::UnsupportedEnvironment)));
     }
 
     #[test]
