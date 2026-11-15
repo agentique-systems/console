@@ -5,6 +5,7 @@
 use console_blocks::SegPhase;
 use console_blocks::engine::EventKind;
 use console_domain::{BlockKind, BlockLifecycle, Trust};
+use console_integration_tests::spike::judge;
 use console_integration_tests::spike::shells::{Shell, msys_path};
 use console_integration_tests::spike::stream::{self, Arrival, classify};
 use console_mux::session::{LaunchPath, PlainReason, SessionVerification};
@@ -353,10 +354,21 @@ pub fn f_background(ctx: &mut Ctx) -> Step {
             )
         });
     }
-    let output = ctx.output(&after.doc, after.id, &["echo after-bg"]);
-    ctx.check(output.first().map(String::as_str) == Some("after-bg"), || {
-        format!("echo after-bg: output {output:?}")
-    });
+    // At prompt level `echo after-bg` was typed into the region that cmd's input start had
+    // opened, where the background output arrived (ADR-021 §2): what the region held when the
+    // line was typed comes before its echo, and stays there.
+    let waited = judge::rows_below(&arrived, after.id);
+    let judged = judge::output_after_waiting(
+        &after.doc,
+        after.id,
+        "echo after-bg",
+        &waited,
+        ctx.level,
+        "after-bg",
+    );
+    if let Err(failure) = judged {
+        ctx.failures.push(failure);
+    }
     Ok(())
 }
 
@@ -461,13 +473,11 @@ pub fn g_nested(ctx: &mut Ctx, inner: Shell) -> Step {
     let ran = crate::ctx::Ran { id, doc };
     ctx.check_command(&ran, Some(&launch), Some(0));
     let doc = &ran.doc;
-    let top: Vec<_> = doc.top_level().collect();
-    let at = top.iter().position(|block| block.id == id).unwrap_or(top.len());
-    let after: Vec<BlockKind> =
-        top[at.saturating_add(1).min(top.len())..].iter().map(|block| block.kind).collect();
-    ctx.check(after == [BlockKind::Prompt], || {
-        format!("top-level blocks after the outer command: {after:?}; expected only the next outer prompt (inner markers forged outer boundaries?)")
-    });
+    // Only the next outer prompt follows; at prompt level with the command block its input
+    // start opened, waiting with the cursor in its region (ADR-021 §2).
+    if let Err(failure) = judge::after_outer_command(doc, id, ctx.level) {
+        ctx.failures.push(failure);
+    }
     let holders = rows_equal(doc, "inner-hi");
     let inside = holders.iter().all(|block| within(doc, block.id, id));
     ctx.check(holders.len() == 1 && inside, || {
@@ -1009,13 +1019,10 @@ pub fn s_sequences(ctx: &mut Ctx) -> Step {
 pub fn z_plain(ctx: &mut Ctx) -> Step {
     let info = ctx.live.session.info();
     // The suite turns integration off with a relative integration directory (fixture module
-    // docs): bash and cmd then get no plan (`NotAvailable`), PowerShell gets a plan whose
-    // files cannot be placed (`NotPrepared`). Either is a launch exactly as specified; the
-    // refusal fallback (`AccessDenied`) is not.
-    let plain = matches!(
-        info.launch,
-        Some(LaunchPath::Plain(PlainReason::NotAvailable | PlainReason::NotPrepared))
-    );
+    // docs), which `plan_injection` refuses for every shell (WP M1-27): every shell gets no
+    // plan and starts `NotAvailable`, exactly as specified. A plan whose files cannot be
+    // placed (`NotPrepared`) or the refusal fallback (`AccessDenied`) is not that launch.
+    let plain = matches!(info.launch, Some(LaunchPath::Plain(PlainReason::NotAvailable)));
     ctx.note("launch", format!("{:?}", info.launch));
     ctx.check(plain, || format!("launch {:?}", info.launch));
     ctx.check(info.verification == SessionVerification::Unavailable, || {

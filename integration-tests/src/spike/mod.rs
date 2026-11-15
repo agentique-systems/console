@@ -8,6 +8,8 @@
 //!   pseudoterminal, event-driven waits under one time limit, and the proof that nothing the
 //!   suite started is left alive.
 //! * [`view`] — [`view::DocView`]: a copy of the block document that a test can assert on.
+//! * [`judge`] — the judgements that depend on the shell's integration level (the
+//!   prompt-level shape of ADR-021 §2), tested on documents recorded by earlier runs.
 //! * [`stream`] — the raw byte stream: where an escape sequence arrived relative to the text
 //!   around it, and a printable form that never shows a secret of the verified channel.
 //! * [`report`] — one result file per row, and the result document made from them.
@@ -34,6 +36,9 @@
 //! [`OPT_IN_ENV`]`=1` every row prints `SKIP:` and passes, and nothing is started or written.
 
 pub mod fixture;
+pub mod judge;
+#[cfg(test)]
+mod recorded;
 pub mod report;
 pub mod runner;
 pub mod shells;
