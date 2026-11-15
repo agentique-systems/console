@@ -1,7 +1,7 @@
 //! `cargo xtask hygiene`: repository and architecture rules, checked mechanically
 //! (spec §11.4 "Repository hygiene", §11.1 rule 4, §12 dependency direction, §21 item 3).
 //!
-//! Eight rules, each in its own function so it can be tested on in-memory data:
+//! Nine rules, each in its own function so it can be tested on in-memory data:
 //!
 //! | Rule id | What it enforces |
 //! |---|---|
@@ -13,6 +13,7 @@
 //! | `os-cfg` | OS-specific `cfg` only in the adapter crates |
 //! | `dep-direction` | the crate dependency direction of spec §12 |
 //! | `unfinished` | no `todo!`, untagged `unimplemented!`, or unjustified `#[ignore]` |
+//! | `policy-override` | no PowerShell execution-policy override in source and script files |
 //!
 //! Only files tracked by Git (the index) are checked; `git add` a new file to include it.
 //! File contents are read from the working tree, because that is what the build embeds and
@@ -32,6 +33,7 @@ mod lex;
 mod markers;
 mod oscfg;
 mod paths;
+mod policy;
 mod text;
 
 /// Arguments for `cargo xtask hygiene`.
@@ -89,11 +91,13 @@ pub(crate) enum Rule {
     DepDirection,
     /// Rule 8: no unfinished markers.
     Unfinished,
+    /// Rule 9: no execution-policy override (STATUS F-53).
+    PolicyOverride,
 }
 
 impl Rule {
     /// Every rule, for iteration.
-    pub(crate) const ALL: [Rule; 8] = [
+    pub(crate) const ALL: [Rule; 9] = [
         Rule::Symlink,
         Rule::CaseCollision,
         Rule::WindowsName,
@@ -102,6 +106,7 @@ impl Rule {
         Rule::OsCfg,
         Rule::DepDirection,
         Rule::Unfinished,
+        Rule::PolicyOverride,
     ];
 
     /// The short name printed in `path:line: rule: detail`.
@@ -115,6 +120,7 @@ impl Rule {
             Rule::OsCfg => "os-cfg",
             Rule::DepDirection => "dep-direction",
             Rule::Unfinished => "unfinished",
+            Rule::PolicyOverride => "policy-override",
         }
     }
 
@@ -151,6 +157,13 @@ impl Rule {
             Rule::Unfinished => {
                 "finish the code; a skipped test needs a `// STATUS: <reason>` comment on or above \
                  `#[ignore]`; a work-package stub is `unimplemented!(\"WP <id>\")`"
+            }
+            Rule::PolicyOverride => {
+                "start PowerShell without a policy switch and without an encoded command: the \
+                 script runs under the machine's execution policy, and a tool or test prints \
+                 `SKIP: <reason>` when the policy refuses it (STATUS F-53); spell a cmdlet's \
+                 encoding parameter out; a place that must hold a switch as data needs an entry \
+                 in POLICY_ALLOW (xtask/src/hygiene/policy.rs)"
             }
         }
     }
@@ -294,7 +307,7 @@ pub(crate) fn check_repo(root: &Path) -> anyhow::Result<Report> {
     Ok(Report { files: files.len(), findings })
 }
 
-/// Rules 1–6 and 8: everything that needs only the tracked paths and the file contents.
+/// Rules 1–6, 8, and 9: everything that needs only the tracked paths and the file contents.
 pub(crate) fn check_tree(root: &Path, files: &[TrackedFile]) -> Vec<Violation> {
     let paths: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();
     let mut found = paths::symlinks(files);
@@ -309,7 +322,7 @@ pub(crate) fn check_tree(root: &Path, files: &[TrackedFile]) -> Vec<Violation> {
     found
 }
 
-/// The content rules (5, 6, 8) for one tracked file.
+/// The content rules (5, 6, 8, 9) for one tracked file.
 fn check_file(root: &Path, path: &str) -> Vec<Violation> {
     let full = root.join(path);
     let is_rust = path.ends_with(".rs");
@@ -317,7 +330,8 @@ fn check_file(root: &Path, path: &str) -> Vec<Violation> {
     let mut head = [0u8; 2];
     let head_len = fs::File::open(&full).and_then(|mut file| file.read(&mut head)).unwrap_or(0);
     let needs_lf = text::needs_lf(path, &head[..head_len]);
-    if !(is_rust || is_manifest || needs_lf) {
+    let has_launch_lines = policy::in_scope(path, &head[..head_len]);
+    if !(is_rust || is_manifest || needs_lf || has_launch_lines) {
         return Vec::new();
     }
     // A tracked file can be absent from the working tree (deleted but not yet committed).
@@ -326,11 +340,16 @@ fn check_file(root: &Path, path: &str) -> Vec<Violation> {
     if needs_lf {
         found.extend(text::carriage_returns(path, &bytes));
     }
-    if is_rust || is_manifest {
+    if is_rust || is_manifest || has_launch_lines {
         let source = String::from_utf8_lossy(&bytes);
-        found.extend(oscfg::check(path, &source));
+        if is_rust || is_manifest {
+            found.extend(oscfg::check(path, &source));
+        }
         if is_rust {
             found.extend(markers::check(path, &source));
+        }
+        if has_launch_lines {
+            found.extend(policy::check(path, &source));
         }
     }
     found
@@ -470,6 +489,39 @@ mod tests {
                 "shell/console.zsh:2: line-endings: carriage return in a script that must use LF line endings",
                 "warning: crates/console-pty/src/lib.rs:4: unfinished: stub: unimplemented!(\"WP M0-04\")",
                 "warning: crates/console-ui/src/lib.rs:1: os-cfg: cfg(target_os = \"linux\") (allowed for GPUI glue only, ADR-016)",
+            ]
+        );
+    }
+
+    /// Rule 9 (WP M1-25): source and script files are read, documents and the machine owner's
+    /// configuration are not.
+    #[test]
+    fn policy_overrides_are_found_in_code_and_scripts_only() {
+        let launch = b"pwsh -NoProfile -ExecutionPolicy Bypass -File x.ps1\n";
+        let (dir, files) = fixture(&[
+            (".gitattributes", GITATTRIBUTES.as_bytes()),
+            ("scripts/build.ps1", launch),
+            ("scripts/run", b"#!/usr/bin/env bash\nexec pwsh -ep Bypass -File run.ps1\n"),
+            ("scripts/data", launch),
+            ("tools/hooks.json", b"{ \"args\": [\"-NoProfile\", \"-EncodedCommand\", \"AAAA\"] }\n"),
+            ("crates/console-wsl/tests/system.rs", b"/// Not `-ExecutionPolicy Bypass`.\nfn f() {\n    run(&[\n        \"-NoLogo\",\n        \"-ex\",\n        \"Bypass\",\n    ]);\n}\n"),
+            ("crates/console-wsl/src/lib.rs", b"//! Runs under the machine's policy; never `Set-ExecutionPolicy`.\n"),
+            // Documents may discuss the switch.
+            ("docs/decisions/ADR-008.md", launch),
+            ("docs/notes.txt", launch),
+            // The machine owner's configuration is not the repository's code.
+            (".claude/settings.json", b"{ \"args\": [\"-NoProfile\", \"-ExecutionPolicy\", \"Bypass\"] }\n"),
+            (".claude/hooks/guard.ps1", b"Set-ExecutionPolicy -Scope Process Bypass\n"),
+            // The rule's own source and tests spell what they look for.
+            ("xtask/src/hygiene/policy.rs", b"const P: &str = \"-ExecutionPolicy\";\n"),
+        ]);
+        assert_eq!(
+            rendered(&check_tree(dir.path(), &files)),
+            [
+                "crates/console-wsl/tests/system.rs:5: policy-override: execution-policy override `-ex Bypass`",
+                "scripts/build.ps1:1: policy-override: execution-policy override `-ExecutionPolicy`",
+                "scripts/run:2: policy-override: execution-policy override `-ep`",
+                "tools/hooks.json:1: policy-override: encoded PowerShell command `-EncodedCommand`",
             ]
         );
     }
