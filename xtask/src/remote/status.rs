@@ -405,6 +405,7 @@ mod tests {
             launched_at: launched,
             expires_at: None,
             memory_gib: 32,
+            image: "ami-1".into(),
         }
     }
 

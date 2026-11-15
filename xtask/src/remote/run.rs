@@ -212,7 +212,7 @@ fn acquire(
     if os.reuses_builders() && allow_reuse {
         let floor = prices::memory_floor_gib(os, args.gpui, 0);
         let running = builder::list(ctx, "running")?;
-        for candidate in builder::warm(&running, os, floor, clock::now(), ttl) {
+        for candidate in builder::warm(&running, os, &image.id, floor, clock::now(), ttl) {
             if let Some(held) =
                 lease::acquire(store, &candidate.id, os.slots(), run_id, clock::now(), ttl)?
             {

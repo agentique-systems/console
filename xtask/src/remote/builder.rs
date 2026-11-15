@@ -45,6 +45,8 @@ pub struct Builder {
     pub expires_at: Option<u64>,
     /// `ConsoleMemGiB` tag.
     pub memory_gib: u64,
+    /// The image it was launched from.
+    pub image: String,
 }
 
 /// Parses the instances of `describe-instances` output.
@@ -65,6 +67,7 @@ pub fn parse_instances(value: &Value) -> Vec<Builder> {
                 launched_at: str_at(i, "/LaunchTime").and_then(clock::parse_utc).unwrap_or(0),
                 expires_at: tag(i, "ExpiresAt").and_then(clock::parse_utc),
                 memory_gib: tag(i, tags::MEMORY_KEY).and_then(|m| m.parse().ok()).unwrap_or(0),
+                image: str_at(i, "/ImageId").unwrap_or("").to_string(),
             })
         })
         .collect()
@@ -82,11 +85,13 @@ pub fn list(ctx: &Ctx, states: &str) -> anyhow::Result<Vec<Builder>> {
     Ok(parse_instances(&value))
 }
 
-/// Running builders of `os` that may take a run: not an image bake, enough memory, and at least
+/// Running builders of `os` that may take a run: launched from the current `image` (so a new
+/// image takes effect at once), not an image bake, enough memory, and at least
 /// `min_remaining` seconds before their lifetime ends. Newest first.
 pub fn warm(
     builders: &[Builder],
     os: Os,
+    image: &str,
     floor_gib: u64,
     now: u64,
     min_remaining: u64,
@@ -94,7 +99,7 @@ pub fn warm(
     let mut warm: Vec<Builder> = builders
         .iter()
         .filter(|b| b.state == "running" && b.os == Some(os) && b.purpose != "ami")
-        .filter(|b| b.memory_gib >= floor_gib)
+        .filter(|b| b.image == image && b.memory_gib >= floor_gib)
         .filter(|b| b.expires_at.is_some_and(|e| e >= now + min_remaining))
         .cloned()
         .collect();
@@ -236,6 +241,7 @@ pub fn launch(ctx: &Ctx, infra: &Infra, launch: &Launch<'_>) -> anyhow::Result<B
                     launched_at: clock::now(),
                     expires_at: Some(clock::now() + u64::from(launch.lifetime_minutes) * 60),
                     memory_gib: offer.memory_gib,
+                    image: launch.image.id.clone(),
                 });
             }
             Err(Some(error)) if error.kind == ErrorKind::Capacity => {
@@ -649,22 +655,28 @@ mod tests {
             launched_at: launched,
             expires_at: Some(expires),
             memory_gib: gib,
+            image: "ami-current".into(),
         }
     }
 
     #[test]
-    fn warm_builders_must_match_the_os_floor_and_remaining_lifetime() {
+    fn warm_builders_must_match_the_os_image_floor_and_remaining_lifetime() {
+        let mut outdated = builder("outdated", Os::Windows, "builder", 60, 20_000, 32);
+        outdated.image = "ami-older".into();
         let all = vec![
             builder("old", Os::Windows, "builder", 10, 20_000, 16),
             builder("new", Os::Windows, "M1-02", 20, 20_000, 32),
             builder("bake", Os::Windows, "ami", 30, 20_000, 32),
             builder("linux", Os::LinuxArm64, "builder", 40, 20_000, 32),
             builder("dying", Os::Windows, "builder", 50, 1_000, 32),
+            outdated,
         ];
         let ids = |list: Vec<Builder>| list.into_iter().map(|b| b.id).collect::<Vec<_>>();
-        assert_eq!(ids(warm(&all, Os::Windows, 16, 0, 3600)), ["new", "old"]);
-        assert_eq!(ids(warm(&all, Os::Windows, 32, 0, 3600)), ["new"]);
-        assert!(warm(&all, Os::Windows, 16, 17_000, 3600).is_empty());
+        let image = "ami-current";
+        assert_eq!(ids(warm(&all, Os::Windows, image, 16, 0, 3600)), ["new", "old"]);
+        assert_eq!(ids(warm(&all, Os::Windows, image, 32, 0, 3600)), ["new"]);
+        assert!(warm(&all, Os::Windows, image, 16, 17_000, 3600).is_empty());
+        assert_eq!(ids(warm(&all, Os::Windows, "ami-older", 16, 0, 3600)), ["outdated"]);
     }
 
     #[test]
