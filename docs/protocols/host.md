@@ -19,9 +19,9 @@ flow control in both directions. Same framing and frame limit (1 MiB) as the cli
 3. The host sends `status` (`host::HostStatus`): its kernel session ID, whether the kernel was
    launched, the next reliable sequence number, the terminal size, **the run handed to the
    kernel and not yet finished** (started or not), and **the last input sequence number
-   applied**. Then it grants its initial `credit`.
-4. The daemon sends `ack` (everything its store holds) and its initial `credit`. A fresh host
-   then gets `launch`.
+   applied**. Then it opens its input window with `credit`.
+4. The daemon sends `ack` (everything its store holds) and opens its output window with
+   `credit`. A fresh host then gets `launch`.
 
 ## Messages
 
@@ -63,6 +63,8 @@ idempotent.
 Daemon → host commands are not resent by the protocol. The rules that make a restarted daemon
 safe:
 
+- The daemon **commits a queued run to its store before it sends `submit_run`** for it, so a
+  daemon crash never loses a run the kernel may execute.
 - The daemon sends no `submit_run` before it has received every reliable message below
   `status.next_seq`, so it knows which runs started and finished meanwhile.
 - `submit_run` for the run the host handed over last is **ignored**: a daemon may repeat it
@@ -72,25 +74,45 @@ safe:
 - Input sequence numbers **continue from `status.last_input_seq`** (spec §4.6, one monotonic
   order per kernel session); the host ignores a number that is not above the last applied, so
   no event is typed twice (`host::InputSequence`).
+- After a (re)connection the host sends **no `screen` until it receives `watch_screen`**
+  (`host::ScreenWatch`).
+
+## Program-controlled text
+
+Working directories (the shell's, OSC 7) and titles (OSC 0/2) come from the programs in the
+session and are untrusted; a POSIX directory name may even hold a newline. Before encoding a
+reliable message or a screen update the host **drops a path that fails validation** (it becomes
+unknown) and **sanitizes a title** (control characters removed, at most 1,024 characters,
+`limits::sanitize_title`). `From<&HostEvent>` and `From<&ScreenUpdate>` do this, so the daemon
+never has to refuse a reliable message, and a program cannot wedge its session.
 
 ## Flow control
 
-Credit bounds data, never control.
+Credit bounds data, never control, and is a **bounded window** per connection.
 
-- **Counted:** `output` and `screen` against the credit the daemon grants the host; `input`
-  against the credit the host grants the daemon. A message counts its encoded length (frame
+- **Counted:** `output` and `screen` against the window the daemon grants the host; `input`
+  against the window the host grants the daemon. A message counts its encoded length (frame
   header excluded).
 - **Exempt:** everything else — `launch`, `submit_run`, `resize`, `interrupt`, `terminate`,
   `kill`, `watch_screen`, `credit`, `ack`, `hello`, `hello_ack`, `error`, `status`, and the
   reliable run events. An interrupt or kill therefore reaches a program that reads no input.
-- Credit starts at zero on **every connection**. The host grants its initial window right
-  after `status`, the daemon right after its `ack`. Every grant is at least 1 MiB
-  (`host::MIN_CREDIT_GRANT`, the frame limit), so the next data message always fits once a
-  grant arrives.
-- A grant never waits for a message from the peer: the daemon grants as soon as it has
-  flushed what it holds (at most 1 MB unflushed per kernel session, spec §10.3), the host as
-  soon as it has written input to the pseudoterminal. A reliable control message still waits
-  for the reliable messages before it (their order matters), and those wait only for such
-  grants, so nothing the daemon needs to make progress can starve.
+- **Window.** The first `credit` on a connection opens the window, at least the frame limit
+  (`host::MIN_WINDOW`, 1 MiB): the daemon opens 1 MB for output and screens (its §10.3 budget
+  of unflushed output per kernel session, `DAEMON_UNFLUSHED_BUDGET`), the host 1 MiB for input
+  (`HOST_INPUT_WINDOW`: the most unwritten input it holds). The host opens its window right
+  after `status`, the daemon right after its `ack`.
+- **Returns.** Every later `credit` returns exactly the bytes the receiver has consumed since
+  (flushed to the store, resp. written to the pseudoterminal), promptly and in any size. A
+  grant that would raise the sender's credit above the window, or data beyond it, is a
+  protocol error (`host::Credit`, `host::Window`).
+- **Bounded and live.** Outstanding credit never exceeds the window, so the receiver never
+  holds more than its budget; and a blocked sender always gets its whole window back, which
+  fits any frame, so it never stalls forever (property test
+  `credit_stays_within_its_window_and_never_stalls`: random message sizes up to a frame,
+  random consumption, reconnects).
+- **Reconnect.** Credit starts at zero on every connection; a receiver opens a new window only
+  once it holds nothing from an earlier connection.
 - A host without credit stops reading the pseudoterminal (output is never dropped) and keeps
-  only the latest screen state; a daemon without credit holds its input.
+  only the latest screen state; a daemon without credit holds its input. A reliable control
+  message still waits for the reliable messages before it (their order matters), which wait
+  only for credit the daemon returns as it flushes.

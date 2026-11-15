@@ -144,7 +144,7 @@ fn cases() -> Vec<(&'static str, Encode, Decode)> {
                 lines: lines.clone(),
                 at: Timestamp(1),
             };
-            let body = host::pb::host_message::Body::try_from(&event).unwrap();
+            let body = host::pb::host_message::Body::from(&event);
             frame(&host::pb::HostMessage { seq: 5, body: Some(body) }, dst);
         })
     };
@@ -172,12 +172,12 @@ fn cases() -> Vec<(&'static str, Encode, Decode)> {
     let screen_host: Encode = {
         let screen = screen.clone();
         Box::new(move |dst| {
-            let body = host::pb::host_message::Body::Screen((&screen).try_into().unwrap());
+            let body = host::pb::host_message::Body::Screen((&screen).into());
             frame(&host::pb::HostMessage { seq: 0, body: Some(body) }, dst);
         })
     };
     let screen_client: Encode = Box::new(move |dst| {
-        let body = client::pb::server_message::Body::Screen((&screen).try_into().unwrap());
+        let body = client::pb::server_message::Body::Screen((&screen).into());
         frame(&client::pb::ServerMessage { request_id: 0, body: Some(body) }, dst);
     });
 

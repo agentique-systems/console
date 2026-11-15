@@ -34,6 +34,7 @@ message ClientMessage {
     ListSurfaces list_surfaces = 22;                 // -> surfaces
     ListKernelSessions list_kernel_sessions = 23;    // -> kernel_sessions
     ListProfiles list_profiles = 24;                 // -> profiles
+    GetPaneDraft get_pane_draft = 25;                // -> pane_draft
 
     // Workspace, view, and surface operations (spec §3.9, §3.10, §7.3).
     CreateWorkspace create_workspace = 30;           // [op] -> workspace
@@ -112,6 +113,7 @@ message ServerMessage {
     OutputLines output_lines = 35;
     DaemonStatusReply daemon_status = 36;
     DaemonStopping daemon_stopping = 37;
+    PaneDraft pane_draft = 38;
 
     // Streams (request_id 0).
     DocumentSnapshotPage snapshot_page = 100;
@@ -239,15 +241,29 @@ message ApplyLayout {
   console.common.v1.LayoutNode layout = 3;
 }
 
-// Records one pane's per-placement state (spec §2.1, §3.3). Last writer wins. Pane state is
-// outside the view's revision: this never makes a layout transaction stale, and a layout
-// transaction keeps the state of every pane whose ID and surface survive.
+// Records one pane's per-placement state (spec §2.1, §3.3, §8.2): scroll anchor and follow
+// mode, and, when `draft` is present, its input draft (a separate record per pane, up to
+// 256 KiB). Last writer wins. Pane state is outside the view's revision: this never makes a
+// layout transaction stale. A layout transaction keeps the scroll anchor and follow mode of
+// every pane whose ID and surface survive, and deletes the draft of every pane that is removed
+// or shows another surface.
 message SetPaneState {
   bytes view = 1;
   bytes pane = 2;
   console.common.v1.ScrollAnchor scroll = 3;
   bool follow = 4;
-  string draft = 5;
+  optional string draft = 5;
+}
+
+// Reads one pane's input draft (spec §3.3).
+message GetPaneDraft {
+  bytes view = 1;
+  bytes pane = 2;
+}
+
+// Empty when the pane has no draft.
+message PaneDraft {
+  string draft = 1;
 }
 
 // Creates a notebook surface and its empty document from a profile. Starts no kernel.
@@ -381,7 +397,11 @@ message Resize {
 
 // An input event for the live run `run` (spec §4.6). BUSY when that run is not running: input
 // meant for one program never reaches another. A paste larger than a frame is sent as several
-// `paste` parts in order; the daemon forwards them consecutively.
+// `paste` parts in order. The daemon keeps one paste open per kernel session
+// (console_domain::input::PasteOrder): while it is open, other input to the session is BUSY; a
+// part that does not continue it (another client, `first` while open, a later part while none
+// is open) is UNSUPPORTED; when the pasting client disconnects or the run ends, the daemon
+// sends the ending part itself.
 message Input {
   bytes run = 1;
   console.common.v1.InputEvent event = 2;

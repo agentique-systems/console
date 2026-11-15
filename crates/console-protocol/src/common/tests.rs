@@ -195,7 +195,6 @@ fn workspaces_views_layouts_and_surfaces_round_trip() {
     layout.split(b.id, Edge::Bottom, c).unwrap();
     let anchored = layout.pane_mut(a.id).unwrap();
     anchored.scroll = Some(ScrollAnchor { cell: CellId::new(), line: 4 });
-    anchored.draft = "git st".into();
     anchored.follow = false;
     let mut view = View::new(ViewId::new(), ws.id, "Development".into(), Some(layout)).unwrap();
     view.revision = 12;
@@ -383,7 +382,11 @@ fn screen_updates_round_trip() {
         rows: vec![(0, ScreenRow { text: styled(), wrapped: true }), (39, ScreenRow::default())],
         more: true,
     };
-    assert_eq!(round_trip::<ScreenUpdate, pb::ScreenUpdate>(&update), update);
+    let through = |u: &ScreenUpdate| {
+        let wire = pb::ScreenUpdate::from(u);
+        ScreenUpdate::try_from(pb::ScreenUpdate::decode(wire.encode_to_vec().as_slice()).unwrap())
+    };
+    assert_eq!(through(&update), Ok(update.clone()));
     let plain = ScreenUpdate {
         title: None,
         cwd: None,
@@ -392,7 +395,7 @@ fn screen_updates_round_trip() {
         more: false,
         ..update
     };
-    assert_eq!(round_trip::<ScreenUpdate, pb::ScreenUpdate>(&plain), plain);
+    assert_eq!(through(&plain), Ok(plain));
 }
 
 fn input_event() -> impl Strategy<Value = InputEvent> {
@@ -585,11 +588,26 @@ fn screen_updates_are_validated_when_decoded() {
         rows: Vec::new(),
         more: false,
     };
-    let wire = |update: &ScreenUpdate| pb::ScreenUpdate::try_from(update).unwrap();
-    let long_title = ScreenUpdate { title: Some("t".repeat(1025)), ..base.clone() };
-    assert!(ScreenUpdate::try_from(wire(&long_title)).is_err());
-    let control_title = ScreenUpdate { title: Some("a\u{7}b".into()), ..base.clone() };
-    assert!(ScreenUpdate::try_from(wire(&control_title)).is_err());
+    let wire = |update: &ScreenUpdate| pb::ScreenUpdate::from(update);
+    // A receiver refuses what a careless sender put on the wire...
+    let titled = |title: String| pb::ScreenUpdate { title: Some(title), ..wire(&base) };
+    assert!(ScreenUpdate::try_from(titled("t".repeat(1025))).is_err());
+    assert!(ScreenUpdate::try_from(titled("a\u{7}b".into())).is_err());
+    let bad_cwd = pb::ScreenUpdate {
+        cwd: Some(pb::EnvPath { wsl_distro: String::new(), path: "a\nb".into() }),
+        ..wire(&base)
+    };
+    assert!(ScreenUpdate::try_from(bad_cwd).is_err());
+    // ...while the encoder sanitizes the program's title and drops its invalid path, so what a
+    // producer sends always decodes.
+    let long_title = ScreenUpdate {
+        title: Some("t".repeat(1025)),
+        cwd: Some(EnvPath::Host(PathBuf::from("a\nb"))),
+        ..base.clone()
+    };
+    let sent = ScreenUpdate::try_from(wire(&long_title)).unwrap();
+    assert_eq!(sent.title.map(|t| t.chars().count()), Some(1024));
+    assert_eq!(sent.cwd, None);
     let far_row = ScreenUpdate { rows: vec![(40, ScreenRow::default())], ..base.clone() };
     assert!(ScreenUpdate::try_from(wire(&far_row)).is_err());
     let far_cursor =
@@ -638,7 +656,7 @@ fn the_largest_records_fit_one_frame() {
     // Spec §7.2: every message fits one frame. Each record type at its bounds, in the message
     // that carries it, stays below 1 MiB.
     use console_domain::limits::{
-        MAX_CELL_TEXT_BYTES, MAX_DRAFT_BYTES, MAX_LAUNCH_BYTES, MAX_PANES_PER_VIEW, MAX_PATH_BYTES,
+        MAX_CELL_TEXT_BYTES, MAX_LAUNCH_BYTES, MAX_PANES_PER_VIEW, MAX_PATH_BYTES,
         MAX_RUNS_PER_CELL, MAX_TITLE_CHARS, MAX_VIEWS_PER_WORKSPACE, MAX_WORKSPACE_ROOTS,
     };
     let frame = |len: usize| assert!(len + 64 < MAX_FRAME_LEN, "{len} bytes");
@@ -656,21 +674,35 @@ fn the_largest_records_fit_one_frame() {
     }
     frame(pb::Workspace::try_from(&ws).unwrap().encoded_len());
 
-    let mut layout = LayoutNode::single(Pane {
-        draft: "d".repeat(MAX_DRAFT_BYTES),
-        ..Pane::new(SurfaceId::new())
-    });
-    for _ in 1..MAX_PANES_PER_VIEW {
-        let target = layout.panes()[0].id;
-        let pane = Pane {
-            draft: "d".repeat(MAX_DRAFT_BYTES),
-            scroll: Some(ScrollAnchor { cell: CellId::new(), line: u64::MAX }),
-            ..Pane::new(SurfaceId::new())
-        };
-        layout.split(target, Edge::Bottom, pane).unwrap();
-    }
+    // Views carry no drafts: the largest view is far below a frame (about 25 KiB).
+    let share = 1.0 / MAX_PANES_PER_VIEW as f32;
+    let row = (0..MAX_PANES_PER_VIEW)
+        .map(|_| {
+            let pane = Pane {
+                scroll: Some(ScrollAnchor { cell: CellId::new(), line: u64::MAX }),
+                follow: false,
+                ..Pane::new(SurfaceId::new())
+            };
+            (share, LayoutNode::single(pane))
+        })
+        .collect();
+    let layout =
+        LayoutNode::Split { axis: console_domain::workspace::Axis::Horizontal, children: row };
     let view = View::new(ViewId::new(), ws.id, name.clone(), Some(layout)).unwrap();
-    frame(pb::View::from(&view).encoded_len());
+    let view_len = pb::View::from(&view).encoded_len();
+    frame(view_len);
+    assert!(view_len < crate::common::STREAM_TARGET_LEN, "{view_len} bytes");
+    // A pane's draft is its own record, as large as a command, in its own message.
+    let draft = "d".repeat(MAX_CELL_TEXT_BYTES);
+    frame(crate::client::pb::PaneDraft { draft: draft.clone() }.encoded_len());
+    let save = crate::client::pb::SetPaneState {
+        view: view.id.to_bytes().to_vec(),
+        pane: PaneId::new().to_bytes().to_vec(),
+        scroll: Some(pb::ScrollAnchor { cell: CellId::new().to_bytes().to_vec(), line: u64::MAX }),
+        follow: true,
+        draft: Some(draft),
+    };
+    frame(save.encoded_len());
 
     let mut launch = launch();
     launch.env = ExecEnv::Host;
@@ -905,6 +937,10 @@ fn domain_failures_map_to_the_spec_error_codes() {
         (LifecycleError::NotEndable(k).into(), ErrorCode::PermissionDenied),
         (LifecycleError::KernelLive(k).into(), ErrorCode::Busy),
         (ConvertError::Missing("run").into(), ErrorCode::Unsupported),
+        (console_domain::input::PasteRefusal::PasteOpen.into(), ErrorCode::Busy),
+        (console_domain::input::PasteRefusal::OutOfOrder.into(), ErrorCode::Unsupported),
+        (EditError::Limit("bytes in the draft").into(), ErrorCode::QuotaExceeded),
+        (DocumentError::TooManyRuns(CellId::new()).into(), ErrorCode::QuotaExceeded),
     ];
     for (error, code) in cases {
         assert_eq!(error.code, code, "{error}");

@@ -16,8 +16,8 @@ use console_domain::time::Timestamp;
 use crate::common::MAX_FRAME_LEN;
 use crate::common::convert::{
     ConvertError, WireId, failure_from_wire, failure_to_wire, id, kernel_level_from_wire,
-    kernel_level_to_wire, optional_id, optional_id_bytes, optional_path, run_status_from_wire,
-    run_status_to_wire,
+    kernel_level_to_wire, optional_id, optional_id_bytes, optional_path, reported_path,
+    run_status_from_wire, run_status_to_wire,
 };
 use crate::common::error::{ErrorCode, RemoteError};
 use crate::common::handshake::ClientKind;
@@ -47,16 +47,20 @@ pub const ACCEPTED_KINDS: &[ClientKind] = &[ClientKind::Host];
 /// the pseudoterminal: 8 MB *(tunable)* (spec §10.3).
 pub const HOST_UNACKED_BUDGET: u64 = 8 * 1024 * 1024;
 
-/// Most bytes of a kernel session's output the daemon holds before flushing them, and so the
-/// most credit it grants a host at once: 1 MB *(tunable)* (spec §10.3).
+/// Most bytes of a kernel session's output the daemon holds before flushing them: 1 MB
+/// *(tunable)* (spec §10.3). The window the daemon opens for its host's `output` and `screen`.
 pub const DAEMON_UNFLUSHED_BUDGET: u64 = 1024 * 1024;
 
-/// The smallest credit grant: the frame limit, so the next data message always fits once a grant
-/// arrives (spec §6.5: credit never deadlocks a connection).
-pub const MIN_CREDIT_GRANT: u64 = MAX_FRAME_LEN as u64;
+/// Most bytes of input a session host holds before writing them to the pseudoterminal: 1 MiB
+/// *(tunable)*. The window the host opens for the daemon's `input`.
+pub const HOST_INPUT_WINDOW: u64 = MAX_FRAME_LEN as u64;
 
-// The daemon's largest grant is a valid grant.
-const _: () = assert!(DAEMON_UNFLUSHED_BUDGET >= MIN_CREDIT_GRANT);
+/// The smallest window: the frame limit, so a sender that gets its whole window back can always
+/// send its next message (spec §6.5: credit never deadlocks a connection).
+pub const MIN_WINDOW: u64 = MAX_FRAME_LEN as u64;
+
+// Both windows fit any frame.
+const _: () = assert!(DAEMON_UNFLUSHED_BUDGET >= MIN_WINDOW && HOST_INPUT_WINDOW >= MIN_WINDOW);
 
 /// True for the host messages that carry a reliable sequence number.
 #[must_use]
@@ -154,42 +158,81 @@ impl ReliableReceiver {
     }
 }
 
-/// A credit grant smaller than [`MIN_CREDIT_GRANT`]: a protocol error.
+/// A violation of the credit window: a protocol error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("credit grant of {0} bytes is below the frame limit")]
-pub struct SmallGrant(pub u64);
+pub enum CreditError {
+    /// The window opened is smaller than [`MIN_WINDOW`].
+    #[error("credit window of {0} bytes is below the frame limit")]
+    SmallWindow(u64),
+    /// A returned grant would raise the sender's credit above the window.
+    #[error("credit grant of {grant} bytes exceeds the window of {window} bytes")]
+    Overflow {
+        /// The window.
+        window: u64,
+        /// The grant.
+        grant: u64,
+    },
+    /// The sender sent more data than the window allows.
+    #[error("{len} bytes of data with {held} of {window} bytes held")]
+    Overrun {
+        /// The window.
+        window: u64,
+        /// Bytes the receiver holds unconsumed.
+        held: u64,
+        /// The length of the message received.
+        len: u64,
+    },
+}
 
-/// Credit one side holds for sending data to the other, in bytes (spec §6.3, §6.5). Grants add
-/// up; a data message is sent only while its length fits. Credit belongs to one connection:
-/// every connection starts from [`Credit::new`].
+/// The sender's credit on one connection (spec §6.3, §6.5): the first grant opens the window,
+/// later grants return consumed bytes. A data message is sent only while its length fits; the
+/// sender's credit never exceeds the window. Every connection starts from [`Credit::new`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Credit {
+    window: u64,
     available: u64,
 }
 
 impl Credit {
-    /// No credit.
+    /// No window yet.
     #[must_use]
     pub const fn new() -> Self {
-        Self { available: 0 }
+        Self { window: 0, available: 0 }
     }
 
-    /// Bytes that may still be sent.
+    /// The window; 0 until the receiver opened it.
+    #[must_use]
+    pub const fn window(&self) -> u64 {
+        self.window
+    }
+
+    /// Bytes that may be sent now.
     #[must_use]
     pub const fn available(&self) -> u64 {
         self.available
     }
 
-    /// Adds a grant from the receiver; a grant below [`MIN_CREDIT_GRANT`] is refused.
-    pub fn grant(&mut self, bytes: u64) -> Result<(), SmallGrant> {
-        if bytes < MIN_CREDIT_GRANT {
-            return Err(SmallGrant(bytes));
+    /// Applies a `credit` message: the first opens the window (at least [`MIN_WINDOW`]), later
+    /// ones return bytes, never beyond the window.
+    pub fn receive(&mut self, grant: u64) -> Result<(), CreditError> {
+        if self.window == 0 {
+            if grant < MIN_WINDOW {
+                return Err(CreditError::SmallWindow(grant));
+            }
+            self.window = grant;
+            self.available = grant;
+            return Ok(());
         }
-        self.available = self.available.saturating_add(bytes);
-        Ok(())
+        match self.available.checked_add(grant).filter(|total| *total <= self.window) {
+            Some(total) => {
+                self.available = total;
+                Ok(())
+            }
+            None => Err(CreditError::Overflow { window: self.window, grant }),
+        }
     }
 
-    /// Spends `len` bytes if they fit; returns whether the message may be sent.
+    /// Spends `len` bytes if they fit; returns whether the data message may be sent.
     pub fn try_spend(&mut self, len: u64) -> bool {
         match self.available.checked_sub(len) {
             Some(left) => {
@@ -198,6 +241,82 @@ impl Credit {
             }
             None => false,
         }
+    }
+}
+
+/// The receiver's side of a credit window on one connection: what it holds unconsumed, and the
+/// bytes to return as it consumes them (spec §6.5, §10.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Window {
+    window: u64,
+    held: u64,
+}
+
+impl Window {
+    /// Opens a window of `window` bytes (at least [`MIN_WINDOW`]); send the returned grant as
+    /// the connection's first `credit`. Open it only once nothing from an earlier connection is
+    /// held any more.
+    pub fn open(window: u64) -> Result<(Self, u64), CreditError> {
+        if window < MIN_WINDOW {
+            return Err(CreditError::SmallWindow(window));
+        }
+        Ok((Self { window, held: 0 }, window))
+    }
+
+    /// Bytes received and not yet consumed; never more than the window.
+    #[must_use]
+    pub const fn held(&self) -> u64 {
+        self.held
+    }
+
+    /// A data message of `len` bytes arrived. More than the window allows is a protocol error.
+    pub fn received(&mut self, len: u64) -> Result<(), CreditError> {
+        match self.held.checked_add(len).filter(|total| *total <= self.window) {
+            Some(total) => {
+                self.held = total;
+                Ok(())
+            }
+            None => Err(CreditError::Overrun { window: self.window, held: self.held, len }),
+        }
+    }
+
+    /// `len` bytes were consumed (flushed to the store, written to the pseudoterminal). Returns
+    /// the grant to send back promptly: exactly the bytes consumed.
+    pub fn consumed(&mut self, len: u64) -> u64 {
+        let len = len.min(self.held);
+        self.held -= len;
+        len
+    }
+}
+
+/// The session host's record of the live screen the daemon watches on this connection. After a
+/// (re)connection nothing is watched: the host sends no `screen` until `watch_screen`
+/// (spec §6.8, §7.4 kind 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ScreenWatch {
+    run: Option<RunId>,
+}
+
+impl ScreenWatch {
+    /// A new connection: nothing watched.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { run: None }
+    }
+
+    /// Applies a `watch_screen`.
+    pub fn watch(&mut self, run: RunId, watch: bool) {
+        if watch {
+            self.run = Some(run);
+        } else if self.run == Some(run) {
+            self.run = None;
+        }
+    }
+
+    /// Whether the host may send `screen` updates for `run`.
+    #[must_use]
+    pub fn may_send(&self, run: RunId) -> bool {
+        self.run == Some(run)
     }
 }
 
@@ -470,25 +589,21 @@ pub enum HostCommand {
     },
 }
 
-fn path_to_wire(
-    path: Option<&EnvPath>,
-) -> Result<Option<crate::common::pb::EnvPath>, ConvertError> {
-    path.map(TryInto::try_into).transpose()
-}
-
-impl TryFrom<&HostEvent> for HostBody {
-    type Error = ConvertError;
-
-    fn try_from(event: &HostEvent) -> Result<Self, ConvertError> {
-        Ok(match event {
+/// Encodes a reliable event as the session host sends it. A working directory comes from the
+/// shell (a POSIX directory name may hold a newline): one that fails validation is dropped and
+/// becomes unknown, so the daemon never refuses a reliable message because of what a program
+/// did. Lines are valid by construction ([`LogicalLine`]).
+impl From<&HostEvent> for HostBody {
+    fn from(event: &HostEvent) -> Self {
+        match event {
             HostEvent::KernelHello { level, cwd } => HostBody::KernelHello(pb::KernelHello {
                 level: kernel_level_to_wire(*level),
-                cwd: path_to_wire(cwd.as_ref())?,
+                cwd: reported_path(cwd.as_ref()),
             }),
             HostEvent::RunStarted { run, at, cwd } => HostBody::RunStarted(pb::RunStarted {
                 run: run.to_wire(),
                 at_ms: at.0,
-                cwd: path_to_wire(cwd.as_ref())?,
+                cwd: reported_path(cwd.as_ref()),
             }),
             HostEvent::RunFinished { run, at, status, cwd, interactive } => {
                 let (status, exit_code) = run_status_to_wire(*status);
@@ -497,7 +612,7 @@ impl TryFrom<&HostEvent> for HostBody {
                     at_ms: at.0,
                     status,
                     exit_code,
-                    cwd: path_to_wire(cwd.as_ref())?,
+                    cwd: reported_path(cwd.as_ref()),
                     interactive: *interactive,
                 })
             }
@@ -521,7 +636,7 @@ impl TryFrom<&HostEvent> for HostBody {
             HostEvent::SpawnFailed(reason) => {
                 HostBody::SpawnFailed(pb::SpawnFailed { reason: failure_to_wire(*reason) })
             }
-        })
+        }
     }
 }
 

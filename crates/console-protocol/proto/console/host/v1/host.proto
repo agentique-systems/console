@@ -17,9 +17,12 @@
 // other host messages carry `seq` 0. The daemon's store persists the acknowledged
 // `through_seq` atomically with the data it covers.
 //
-// Resume. `status` names the run the kernel is executing (handed over, started or not) and the
-// last input sequence number applied. The daemon sends no `submit_run` before it has received
-// every reliable message below `status.next_seq`. A `submit_run` for the run the host handed
+// Resume. The daemon commits a queued run to its store before it sends `submit_run` for it, so
+// a daemon crash never loses a run the kernel may execute. `status` names the run the kernel is
+// executing (handed over, started or not) and the last input sequence number applied. The
+// daemon sends no `submit_run` before it has received every reliable message below
+// `status.next_seq`. After a (re)connection the host sends no `screen` until it receives
+// `watch_screen`. A `submit_run` for the run the host handed
 // over last is ignored, so the daemon may repeat it after a reconnect without a second
 // execution (spec §3.6 "No hidden replay"); a `submit_run` for another run while one is in
 // progress is a protocol error. Input sequence numbers continue from `last_input_seq` (spec
@@ -28,14 +31,24 @@
 // Flow control (spec §6.5). Credit bounds data, never control. Only `output` and `screen`
 // count against the credit the daemon grants the host, and only `input` against the credit the
 // host grants the daemon; every other message is exempt. A message counts its encoded length
-// (frame header excluded). Credit starts at zero on every connection: the host grants its
-// initial window right after `status`, the daemon right after its `ack`. Every grant is at least
-// the frame limit (1 MiB), so the next data message always fits once a grant arrives, and a
-// grant never waits for a message from the peer: the daemon grants as soon as it has flushed
-// what it holds, the host as soon as it has written input to the pseudoterminal. A host without
-// credit stops reading the pseudoterminal (output lines are never dropped) and keeps only the
-// latest screen state; a daemon without credit holds its input. A reliable control message
-// still waits for the reliable messages before it (order), which wait only for such grants.
+// (frame header excluded). Credit is a window, per connection: the first `credit` on a
+// connection opens it (at least the frame limit, 1 MiB: the daemon grants 1 MB, its §10.3
+// budget of unflushed output per kernel session; the host grants 1 MiB of unwritten input), and
+// every later `credit` returns exactly the bytes the receiver has consumed since (flushed to
+// the store, resp. written to the pseudoterminal), promptly and in any size. Outstanding credit
+// therefore never exceeds the window, and a blocked sender always gets the whole window back,
+// which fits any frame. A receiver opens a new window only once it holds nothing from an
+// earlier connection. The host opens its window right after `status`, the daemon right after
+// its `ack`. A host without credit stops reading the pseudoterminal (output lines are never
+// dropped) and keeps only the latest screen state; a daemon without credit holds its input. A
+// reliable control message still waits for the reliable messages before it (order), which
+// wait only for credit the daemon returns as it flushes.
+//
+// Program-controlled text. Paths and titles come from the programs in the session (OSC 7,
+// OSC 0/2, the shell's cwd) and are untrusted. Before encoding a reliable message or a screen
+// update, the host drops any path that fails validation (it becomes unknown) and sanitizes a
+// title (control characters removed, at most 1,024 characters), so the daemon never has to
+// refuse a reliable message because of what a program printed.
 //
 // Evolution rules: see console/common/v1/common.proto. A daemon supports the current and the
 // previous host protocol major, so a new daemon reconnects to old hosts (spec §6.8).
@@ -106,7 +119,7 @@ message HostStatus {
   uint64 last_input_seq = 6;
 }
 
-// Grants the receiver this many more bytes of credit; at least 1 MiB (the frame limit).
+// The first on a connection opens the window (at least 1 MiB); later ones return consumed bytes.
 message Credit {
   uint64 bytes = 1;
 }

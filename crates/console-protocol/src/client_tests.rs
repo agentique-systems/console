@@ -19,6 +19,7 @@ fn every_request() -> Vec<Request> {
         Request::ListSurfaces(Default::default()),
         Request::ListKernelSessions(Default::default()),
         Request::ListProfiles(Default::default()),
+        Request::GetPaneDraft(Default::default()),
         Request::CreateWorkspace(Default::default()),
         Request::RenameWorkspace(Default::default()),
         Request::DeleteWorkspace(Default::default()),
@@ -78,6 +79,7 @@ fn every_answer() -> Vec<Answer> {
         Answer::OutputLines(Default::default()),
         Answer::DaemonStatus(Default::default()),
         Answer::DaemonStopping(Default::default()),
+        Answer::PaneDraft(Default::default()),
         Answer::SnapshotPage(Default::default()),
         Answer::Delta(Default::default()),
         Answer::Screen(Default::default()),
@@ -192,8 +194,11 @@ fn daemon_control_and_pane_state_have_their_replies() {
         expected_reply(&Request::StopDaemon(Default::default())),
         Some(Reply::DaemonStopping)
     );
-    // Pane state is outside the view's revision: its reply carries no view.
+    // Pane state is outside the view's revision: its reply carries no view. The draft is a
+    // separate record, read on its own.
     assert_eq!(expected_reply(&Request::SetPaneState(Default::default())), Some(Reply::Done));
+    assert_eq!(expected_reply(&Request::GetPaneDraft(Default::default())), Some(Reply::PaneDraft));
+    assert!(!is_mutating(&Request::GetPaneDraft(Default::default())));
     // The kernel-session list streams after the reply, one session per frame.
     assert_eq!(
         expected_reply(&Request::SubscribeKernelSessions(Default::default())),

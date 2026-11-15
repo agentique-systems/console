@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use crate::env::{EnvPath, PathError};
 use crate::ids::{DocumentId, KernelSessionId, PaneId, ProfileId, SurfaceId, ViewId, WorkspaceId};
 use crate::kernel::{KernelSession, is_valid_name};
-use crate::limits::{MAX_VIEWS_PER_WORKSPACE, MAX_WORKSPACE_ROOTS};
+use crate::limits::{MAX_CELL_TEXT_BYTES, MAX_VIEWS_PER_WORKSPACE, MAX_WORKSPACE_ROOTS};
 use crate::time::Timestamp;
 
 pub use layout::{
@@ -46,6 +46,9 @@ pub enum EditError {
     /// A bound of [`crate::limits`] would be exceeded.
     #[error("too many {0}")]
     Limit(&'static str),
+    /// A pane draft contains NUL.
+    #[error("the draft contains NUL")]
+    InvalidDraft,
     /// The layout operation itself was invalid.
     #[error(transparent)]
     Layout(#[from] LayoutError),
@@ -169,18 +172,23 @@ impl View {
 
     /// Applies one layout transaction (spec §3.9): replaces the layout at `expected_revision`.
     /// A stale revision is rejected; the new layout must be in canonical form. A pane whose ID
-    /// and surface survive keeps its current state; the given state applies to new panes and to
-    /// panes whose surface was replaced. No layout transaction starts, suspends, or ends a
-    /// kernel session.
+    /// and surface survive keeps its current scroll anchor and follow mode; the given state
+    /// applies to new panes and to panes whose surface was replaced. No layout transaction
+    /// starts, suspends, or ends a kernel session.
+    ///
+    /// Returns the panes whose state does not survive ([`dropped_pane_state`]): their draft
+    /// records are deleted with the transaction.
     pub fn apply_layout(
         &mut self,
         expected_revision: u64,
         layout: Option<LayoutNode>,
-    ) -> Result<(), EditError> {
+    ) -> Result<Vec<PaneId>, EditError> {
+        let dropped = dropped_pane_state(self.layout.as_ref(), layout.as_ref());
         self.edit_layout(expected_revision, |current| {
             *current = layout;
             Ok(())
-        })
+        })?;
+        Ok(dropped)
     }
 
     /// Applies one layout transaction built by `edit` on a copy of the layout. If `edit` fails
@@ -204,27 +212,23 @@ impl View {
         Ok(value)
     }
 
-    /// Records a pane's per-placement state (spec §2.1 "Pane", §3.3): scroll anchor, follow
-    /// mode, and input draft. Not a layout transaction: it carries no revision and leaves the
-    /// view's revision alone, so saving a draft never makes a layout transaction stale. Last
-    /// writer wins.
+    /// Records a pane's scroll anchor and follow mode (spec §2.1 "Pane", §8.2). Not a layout
+    /// transaction: it carries no revision and leaves the view's revision alone, so saving pane
+    /// state never makes a layout transaction stale. Last writer wins. The pane's input draft is
+    /// a separate record ([`validate_draft`]).
     pub fn set_pane_state(
         &mut self,
         pane: PaneId,
         scroll: Option<ScrollAnchor>,
         follow: bool,
-        draft: String,
     ) -> Result<(), EditError> {
         let slot = self
             .layout
             .as_mut()
             .and_then(|l| l.pane_mut(pane))
             .ok_or(EditError::Layout(LayoutError::PaneNotFound(pane)))?;
-        let state = Pane { scroll, follow, draft, ..slot.clone() };
-        if !state.has_valid_draft() {
-            return Err(EditError::Limit("bytes in the pane draft"));
-        }
-        *slot = state;
+        slot.scroll = scroll;
+        slot.follow = follow;
         Ok(())
     }
 
@@ -317,9 +321,36 @@ fn keep_pane_state(current: &LayoutNode, next: &mut LayoutNode) {
         if let Some(slot) = next.pane_mut(pane.id).filter(|slot| slot.surface == pane.surface) {
             slot.scroll = pane.scroll;
             slot.follow = pane.follow;
-            slot.draft.clone_from(&pane.draft);
         }
     }
+}
+
+/// The panes of `current` whose per-placement state does not survive `next`: removed, or now
+/// showing another surface (a draft or scroll anchor belongs to the surface it was made for).
+#[must_use]
+pub fn dropped_pane_state(current: Option<&LayoutNode>, next: Option<&LayoutNode>) -> Vec<PaneId> {
+    let Some(current) = current else { return Vec::new() };
+    current
+        .panes()
+        .into_iter()
+        .filter(|pane| {
+            next.and_then(|n| n.pane(pane.id)).is_none_or(|kept| kept.surface != pane.surface)
+        })
+        .map(|pane| pane.id)
+        .collect()
+}
+
+/// Checks a pane's input draft (spec §3.3): a separate record per pane, at most
+/// [`MAX_CELL_TEXT_BYTES`] (a draft may be as large as a command), without NUL. One draft fits
+/// one frame.
+pub fn validate_draft(draft: &str) -> Result<(), EditError> {
+    if draft.len() > MAX_CELL_TEXT_BYTES {
+        return Err(EditError::Limit("bytes in the draft"));
+    }
+    if draft.contains('\0') {
+        return Err(EditError::InvalidDraft);
+    }
+    Ok(())
 }
 
 /// Every placement of every surface across `views` (spec §2.2): a surface missing from the map

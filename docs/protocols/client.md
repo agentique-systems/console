@@ -14,9 +14,10 @@ version **2.0**.
   (`common::STREAM_TARGET_LEN`) and are split by their producers.
 - Client → daemon frames are `ClientMessage`, daemon → client frames are `ServerMessage`.
 - **Every answer and stream message fits one frame.** Lists are paged, and every record is
-  bounded (`console_domain::limits`) so that the largest one fits: cell text 256 KiB and at
-  most 4,096 runs per cell, pane drafts 16 KiB and at most 32 panes per view, 16 roots and 256
-  views per workspace, paths 32 KiB, launch specs 128 KiB, line segments 16 KiB.
+  bounded (`console_domain::limits`) so that the largest one fits: cell text and draft
+  256 KiB each and at most 10,000 runs per cell, at most 256 panes per view nested at most 24
+  splits deep (a view is then about 25 KiB), pane drafts 256 KiB each in their own record, 16
+  roots and 256 views per workspace, paths 32 KiB, launch specs 128 KiB, line segments 16 KiB.
 
 ## Handshake
 
@@ -39,7 +40,7 @@ carry none (`client::check_request`, `client::expected_reply`).
 
 | Family (spec §7.3) | Requests |
 |---|---|
-| Queries | `list_workspaces`, `list_views`, `list_surfaces`, `list_kernel_sessions`, `list_profiles` (paged) |
+| Queries | `list_workspaces`, `list_views`, `list_surfaces`, `list_kernel_sessions`, `list_profiles` (paged), `get_pane_draft` |
 | Workspace and layout | `create/rename/delete_workspace`, `create/rename/close_view`, `apply_layout`, `set_pane_state`, `create/rename/delete_surface` |
 | Document | `insert_cell`, `edit_cell`, `move_cell`, `delete_cell`, `submit_command`, `run_cell`, `interrupt_run`, `cancel_run`, `clear_output` |
 | Kernel | `start_kernel`, `restart_kernel`, `end_kernel`, `resize` (with `claim_authority`) |
@@ -56,9 +57,16 @@ when items remain (`client::take_page`).
 **Revisions.** Edits carry the revision they were based on: a cell's revision for document
 edits, the view's for layout transactions (`apply_layout` replaces the whole tree, in
 canonical form), the workspace's or surface's for renames and deletes. A stale one is
-`STALE_REVISION`. **Pane state** (scroll anchor, follow mode, draft) is outside the view's
-revision: `set_pane_state` (last writer wins, reply `done`) never makes a layout transaction
-stale, and a layout transaction keeps the state of every pane whose ID and surface survive.
+`STALE_REVISION`. **Pane state** is outside the view's revision: `set_pane_state` (last
+writer wins, reply `done`) records the scroll anchor and follow mode and, when given, the
+pane's input draft, and never makes a layout transaction stale. Views carry only scroll
+anchors and follow modes; a pane's draft is a separate record of up to 256 KiB, read with
+`get_pane_draft`. A layout transaction keeps the scroll anchor and follow mode of every pane
+whose ID and surface survive and deletes the draft of every pane that is removed or shows
+another surface.
+
+**Runs per cell.** A command cell lists at most 10,000 runs; running a full cell again is
+answered `QUOTA_EXCEEDED` (spec §3.6 sets no maximum; the bound keeps a cell within a frame).
 
 **Lifecycle rules** (spec §3.10): `close_view` and `delete_workspace` end only the kernels
 listed in `end_kernels`, and only those of surfaces shown nowhere else (`PERMISSION_DENIED`
@@ -72,9 +80,13 @@ end, and the daemon then ends them and exits. The daemon never ends a kernel wit
 explicit choice.
 
 **Paste.** A paste larger than one frame is sent as several `paste` parts in order, the first
-with `first`, the last with `last` (a paste that fits is one part with both). The daemon
-forwards the parts consecutively; the session host sanitizes them as one text and writes one
-bracketed-paste start and end around the whole paste (spec §4.6, §12.2).
+with `first`, the last with `last` (a paste that fits is one part with both). The daemon keeps
+one paste open per kernel session (`console_domain::input::PasteOrder`): while it is open,
+other input to the session is answered `BUSY`; a part that does not continue it (another
+client, `first` while open, a later part while none is open) is answered `UNSUPPORTED`; when
+the pasting client disconnects or the run ends, the daemon sends the empty `last` part itself.
+The session host sanitizes the parts as one text and writes one bracketed-paste start and end
+around the whole paste (spec §4.6, §12.2).
 
 ## Errors
 

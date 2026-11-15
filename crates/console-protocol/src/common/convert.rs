@@ -24,6 +24,7 @@ use console_domain::kernel::{
     FailureReason, KernelExit, KernelLevel, KernelSessionInfo, KernelState, LaunchSpec, LostReason,
     Profile, TerminalSize,
 };
+use console_domain::limits::sanitize_title;
 use console_domain::output::{
     Color, Link, LogicalLine, OutputSize, OutputSource, Style, StyleFlags, StyleRun, StyledText,
     Underline,
@@ -632,7 +633,6 @@ impl From<&Pane> for pb::Pane {
             surface: pane.surface.to_wire(),
             scroll: pane.scroll.map(|a| pb::ScrollAnchor { cell: a.cell.to_wire(), line: a.line }),
             follow: pane.follow,
-            draft: pane.draft.clone(),
         }
     }
 }
@@ -650,7 +650,6 @@ impl TryFrom<pb::Pane> for Pane {
             surface: id("surface", &pane.surface)?,
             scroll,
             follow: pane.follow,
-            draft: pane.draft,
         })
     }
 }
@@ -1132,12 +1131,20 @@ impl TryFrom<pb::DocumentChange> for DocumentChange {
 // Live screens
 // ---------------------------------------------------------------------------------------------
 
-impl TryFrom<&ScreenUpdate> for pb::ScreenUpdate {
-    type Error = ConvertError;
+/// The wire form of a path a program reported, or `None` (unknown) when it fails
+/// [`EnvPath::validate`]: program-controlled text never makes a message undecodable.
+#[must_use]
+pub fn reported_path(path: Option<&EnvPath>) -> Option<pb::EnvPath> {
+    path.filter(|p| p.validate().is_ok()).and_then(|p| pb::EnvPath::try_from(p).ok())
+}
 
-    fn try_from(update: &ScreenUpdate) -> Result<Self> {
+/// Encodes a screen update as its producer sends it. The title and working directory come from
+/// the program (OSC 0/2, OSC 7): the title is sanitized ([`sanitize_title`]) and an invalid path
+/// is dropped, so the update always decodes.
+impl From<&ScreenUpdate> for pb::ScreenUpdate {
+    fn from(update: &ScreenUpdate) -> Self {
         let cursor = update.cursor;
-        Ok(pb::ScreenUpdate {
+        pb::ScreenUpdate {
             run: update.run.to_wire(),
             reset: update.reset,
             size: Some(update.size.into()),
@@ -1154,8 +1161,8 @@ impl TryFrom<&ScreenUpdate> for pb::ScreenUpdate {
                 mouse: mouse_tracking_to_wire(update.modes.mouse),
                 bracketed_paste: update.modes.bracketed_paste,
             }),
-            title: update.title.clone(),
-            cwd: path_to_wire(update.cwd.as_ref())?,
+            title: update.title.as_deref().map(sanitize_title),
+            cwd: reported_path(update.cwd.as_ref()),
             rows: update
                 .rows
                 .iter()
@@ -1171,7 +1178,7 @@ impl TryFrom<&ScreenUpdate> for pb::ScreenUpdate {
                 })
                 .collect(),
             more: update.more,
-        })
+        }
     }
 }
 

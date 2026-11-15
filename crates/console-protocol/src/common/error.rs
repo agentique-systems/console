@@ -6,6 +6,7 @@
 //! does not support the request as sent.
 
 use console_domain::document::DocumentError;
+use console_domain::input::PasteRefusal;
 use console_domain::kernel::KernelError;
 use console_domain::workspace::lifecycle::LifecycleError;
 use console_domain::workspace::{EditError, LayoutError};
@@ -209,11 +210,23 @@ impl From<EditError> for RemoteError {
         let code = match &e {
             EditError::StaleRevision { .. } => ErrorCode::StaleRevision,
             EditError::Layout(LayoutError::PaneNotFound(_)) => ErrorCode::NotFound,
-            EditError::InvalidName | EditError::InvalidPath(_) | EditError::Layout(_) => {
-                ErrorCode::Unsupported
-            }
+            EditError::InvalidName
+            | EditError::InvalidPath(_)
+            | EditError::InvalidDraft
+            | EditError::Layout(_) => ErrorCode::Unsupported,
             EditError::Limit(_) => ErrorCode::QuotaExceeded,
             EditError::Binding(_) => ErrorCode::Busy,
+        };
+        RemoteError::new(code, e.to_string())
+    }
+}
+
+/// A paste keeps other input waiting (`BUSY`); a part out of order is `UNSUPPORTED`.
+impl From<PasteRefusal> for RemoteError {
+    fn from(e: PasteRefusal) -> Self {
+        let code = match e {
+            PasteRefusal::PasteOpen => ErrorCode::Busy,
+            PasteRefusal::OutOfOrder => ErrorCode::Unsupported,
         };
         RemoteError::new(code, e.to_string())
     }

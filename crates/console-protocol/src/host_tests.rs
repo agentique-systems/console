@@ -60,7 +60,7 @@ fn events() -> Vec<HostEvent> {
 #[test]
 fn host_events_round_trip_and_are_the_reliable_messages() {
     for (seq, event) in (1u64..).zip(events()) {
-        let body = HostBody::try_from(&event).unwrap();
+        let body = HostBody::from(&event);
         assert!(is_reliable(&body));
         let message = reliable(seq, body);
         assert_eq!(check_host_message(&message), Ok(()));
@@ -71,7 +71,7 @@ fn host_events_round_trip_and_are_the_reliable_messages() {
 
 #[test]
 fn reliable_messages_carry_a_sequence_number_and_others_do_not() {
-    let event = HostBody::try_from(&HostEvent::SpawnFailed(FailureReason::Other)).unwrap();
+    let event = HostBody::from(&HostEvent::SpawnFailed(FailureReason::Other));
     assert!(check_host_message(&reliable(0, event.clone())).is_err());
     let credit = HostBody::Credit(pb::Credit { bytes: 1 });
     assert!(!is_reliable(&credit));
@@ -128,28 +128,250 @@ fn a_restarted_daemon_resumes_after_what_it_stored() {
 }
 
 #[test]
-fn credit_is_granted_in_bytes_and_spent_by_data() {
-    // Spec §6.3, §6.5: credit-based flow control; out of credit, the sender holds data back.
-    let mut credit = Credit::new();
-    assert!(!credit.try_spend(1), "credit starts at zero on every connection");
-    credit.grant(DAEMON_UNFLUSHED_BUDGET).unwrap();
+fn credit_is_a_window_opened_once_and_returned_as_consumed() {
+    // Spec §6.5, §10.3: outstanding credit never exceeds the window.
+    let mut sender = Credit::new();
+    assert!(!sender.try_spend(1), "no credit before the window opens");
+    assert_eq!(sender.receive(64 * 1024), Err(CreditError::SmallWindow(64 * 1024)));
+    let (mut receiver, initial) = Window::open(DAEMON_UNFLUSHED_BUDGET).unwrap();
+    assert_eq!(initial, DAEMON_UNFLUSHED_BUDGET);
+    sender.receive(initial).unwrap();
+    assert_eq!(sender.window(), DAEMON_UNFLUSHED_BUDGET);
+
     let batch = 64 * 1024;
     let mut sent = 0;
-    while credit.try_spend(batch) {
+    while sender.try_spend(batch) {
+        receiver.received(batch).unwrap();
         sent += batch;
     }
     assert_eq!(sent, DAEMON_UNFLUSHED_BUDGET);
-    assert_eq!(credit.available(), 0);
-    // Every grant is at least the frame limit, so the next data message always fits.
-    assert_eq!(credit.grant(batch), Err(SmallGrant(batch)));
-    assert_eq!(credit.available(), 0);
-    credit.grant(MIN_CREDIT_GRANT).unwrap();
-    let largest_frame = u64::try_from(crate::common::MAX_FRAME_LEN).unwrap();
-    assert!(credit.try_spend(largest_frame));
-    credit.grant(u64::MAX).unwrap();
-    credit.grant(u64::MAX).unwrap();
-    assert_eq!(credit.available(), u64::MAX, "grants saturate");
+    assert_eq!(
+        receiver.received(1),
+        Err(CreditError::Overrun { window: DAEMON_UNFLUSHED_BUDGET, held: sent, len: 1 })
+    );
+
+    // The receiver returns exactly what it consumed, in any size.
+    let grant = receiver.consumed(100);
+    assert_eq!(grant, 100);
+    sender.receive(grant).unwrap();
+    assert!(sender.try_spend(100) && !sender.try_spend(1));
+    receiver.received(100).unwrap();
+    // Consuming everything returns the whole window, never more.
+    let all = receiver.consumed(u64::MAX);
+    assert_eq!(all, DAEMON_UNFLUSHED_BUDGET, "only what it held");
+    sender.receive(all).unwrap();
+    assert_eq!(sender.available(), DAEMON_UNFLUSHED_BUDGET);
+    // A grant beyond the window is a protocol error.
+    assert!(matches!(sender.receive(1), Err(CreditError::Overflow { .. })));
+    assert_eq!(
+        Window::open(MIN_WINDOW - 1).map(|_| ()),
+        Err(CreditError::SmallWindow(MIN_WINDOW - 1))
+    );
+    assert_eq!(HOST_INPUT_WINDOW, MIN_WINDOW);
     assert_eq!(HOST_UNACKED_BUDGET, 8 * 1024 * 1024);
+}
+
+#[derive(Debug, Clone)]
+enum Step {
+    Send,
+    DeliverData,
+    DeliverGrant,
+    Consume(u64),
+    Reconnect,
+}
+
+fn step() -> impl proptest::strategy::Strategy<Value = Step> {
+    use proptest::prelude::*;
+    prop_oneof![
+        4 => Just(Step::Send),
+        3 => Just(Step::DeliverData),
+        3 => Just(Step::DeliverGrant),
+        3 => (0u64..=MIN_WINDOW).prop_map(Step::Consume),
+        1 => Just(Step::Reconnect),
+    ]
+}
+
+/// One direction of a connection: a sender with messages to send, data and grants in flight,
+/// and a receiver that consumes at its own pace.
+struct Link {
+    window: u64,
+    pending: std::collections::VecDeque<u64>,
+    sender: Credit,
+    receiver: Window,
+    data: std::collections::VecDeque<u64>,
+    grants: std::collections::VecDeque<u64>,
+    delivered: usize,
+}
+
+impl Link {
+    fn new(window: u64, messages: Vec<u64>) -> Self {
+        let (receiver, initial) = Window::open(window).unwrap();
+        Self {
+            window,
+            pending: messages.into(),
+            sender: Credit::new(),
+            receiver,
+            data: std::collections::VecDeque::new(),
+            grants: std::collections::VecDeque::from([initial]),
+            delivered: 0,
+        }
+    }
+
+    fn apply(&mut self, step: &Step) {
+        match step {
+            Step::Send => {
+                if let Some(&len) = self.pending.front()
+                    && self.sender.try_spend(len)
+                {
+                    self.pending.pop_front();
+                    self.data.push_back(len);
+                }
+            }
+            Step::DeliverData => {
+                if let Some(len) = self.data.pop_front() {
+                    self.receiver.received(len).unwrap();
+                    self.delivered += 1;
+                }
+            }
+            Step::DeliverGrant => {
+                if let Some(grant) = self.grants.pop_front() {
+                    self.sender.receive(grant).unwrap();
+                }
+            }
+            Step::Consume(len) => {
+                let grant = self.receiver.consumed(*len);
+                if grant > 0 {
+                    self.grants.push_back(grant);
+                }
+            }
+            Step::Reconnect => {
+                // In-flight data is resent on the new connection (reliable messages); grants
+                // in flight are lost; the receiver consumes what it still holds before it opens
+                // a new window; the sender starts without credit.
+                for len in self.data.drain(..).rev() {
+                    self.pending.push_front(len);
+                }
+                self.grants.clear();
+                self.receiver.consumed(u64::MAX);
+                let (receiver, initial) = Window::open(self.window).unwrap();
+                self.receiver = receiver;
+                self.grants.push_back(initial);
+                self.sender = Credit::new();
+            }
+        }
+    }
+
+    /// Credit is conserved: what the sender may send, what is in flight, what the receiver
+    /// holds, and what is being returned add up to the window, once it is open.
+    fn check(&self) -> Result<(), proptest::test_runner::TestCaseError> {
+        proptest::prop_assert!(self.receiver.held() <= self.window);
+        proptest::prop_assert!(self.sender.available() <= self.window);
+        let total = self.sender.available()
+            + self.data.iter().sum::<u64>()
+            + self.receiver.held()
+            + self.grants.iter().sum::<u64>();
+        proptest::prop_assert_eq!(total, self.window);
+        Ok(())
+    }
+}
+
+proptest::proptest! {
+    /// Spec §6.5, §10.3: under any interleaving of sends, deliveries, consumption at any pace,
+    /// and reconnects, outstanding credit never exceeds the window; and once the receiver keeps
+    /// consuming, every message, up to a whole frame, is sent: the sender never stalls forever.
+    #[test]
+    fn credit_stays_within_its_window_and_never_stalls(
+        large_window in proptest::prelude::any::<bool>(),
+        messages in proptest::collection::vec(1u64..=MIN_WINDOW, 1..24),
+        steps in proptest::collection::vec(step(), 0..200),
+    ) {
+        let window = if large_window { 3 * MIN_WINDOW } else { MIN_WINDOW };
+        let count = messages.len();
+        let mut link = Link::new(window, messages);
+        for step in &steps {
+            link.apply(step);
+            link.check()?;
+        }
+        // From here on the receiver keeps up; a bounded number of rounds must finish the job.
+        for _ in 0..4 * count + 4 {
+            for step in [Step::DeliverGrant, Step::Send, Step::DeliverData, Step::Consume(u64::MAX)] {
+                link.apply(&step);
+                link.apply(&Step::DeliverGrant);
+                link.check()?;
+            }
+        }
+        proptest::prop_assert!(link.pending.is_empty() && link.data.is_empty(), "the sender stalled");
+        proptest::prop_assert!(link.delivered >= count);
+    }
+}
+
+#[test]
+fn after_a_reconnection_no_screen_until_watched() {
+    // Spec §6.8: a new daemon asks for the screens it relays.
+    let (a, b) = (RunId::new(), RunId::new());
+    let mut watch = ScreenWatch::new();
+    assert!(!watch.may_send(a));
+    watch.watch(a, true);
+    assert!(watch.may_send(a) && !watch.may_send(b));
+    watch.watch(b, false);
+    assert!(watch.may_send(a), "stopping another run's screen changes nothing");
+    watch.watch(a, false);
+    assert!(!watch.may_send(a));
+    watch.watch(a, true);
+    let reconnected = ScreenWatch::new();
+    assert!(!reconnected.may_send(a));
+}
+
+#[test]
+fn program_controlled_text_never_wedges_a_session() {
+    // A POSIX directory name may hold a newline, and a title may be anything: the host drops or
+    // sanitizes them, so the daemon never refuses a reliable message or a screen update.
+    let run = RunId::new();
+    let odd = Some(EnvPath::Host(PathBuf::from("/tmp/a\nb")));
+    for event in [
+        HostEvent::KernelHello { level: KernelLevel::Full, cwd: odd.clone() },
+        HostEvent::RunStarted { run, at: Timestamp(1), cwd: odd.clone() },
+        HostEvent::RunFinished {
+            run,
+            at: Timestamp(2),
+            status: RunStatus::Succeeded,
+            cwd: odd.clone(),
+            interactive: false,
+        },
+    ] {
+        let message = reliable(1, HostBody::from(&event));
+        let decoded = pb::HostMessage::decode(message.encode_to_vec().as_slice()).unwrap();
+        let back = HostEvent::try_from(decoded.body.unwrap()).expect("decodes");
+        let cwd = match back {
+            HostEvent::KernelHello { cwd, .. }
+            | HostEvent::RunStarted { cwd, .. }
+            | HostEvent::RunFinished { cwd, .. } => cwd,
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(cwd, None, "the invalid path became unknown");
+    }
+
+    let update = console_domain::screen::ScreenUpdate {
+        run,
+        reset: true,
+        size: TerminalSize::new(80, 24).unwrap(),
+        alternate: false,
+        cursor: console_domain::screen::Cursor::default(),
+        modes: console_domain::screen::ScreenModes::default(),
+        title: Some(format!("evil\u{1b}]52;c;AAAA\u{7}{}", "t".repeat(2_000))),
+        cwd: odd,
+        rows: Vec::new(),
+        more: false,
+    };
+    let body = HostBody::Screen((&update).into());
+    let message = pb::HostMessage { seq: 0, body: Some(body) };
+    let decoded = pb::HostMessage::decode(message.encode_to_vec().as_slice()).unwrap();
+    let Some(HostBody::Screen(screen)) = decoded.body else { panic!("not a screen update") };
+    let back = console_domain::screen::ScreenUpdate::try_from(screen).expect("decodes");
+    let title = back.title.unwrap();
+    assert_eq!(title.chars().count(), console_domain::limits::MAX_TITLE_CHARS);
+    assert!(title.starts_with("evil]52;c;AAAA"));
+    assert_eq!(back.cwd, None);
 }
 
 #[test]
@@ -173,11 +395,11 @@ fn credit_bounds_data_and_never_blocks_control() {
         assert!(!daemon_message_uses_credit(&control), "{control:?}");
     }
     // Host to daemon: only output and screen count; run events and status never wait for it.
-    let output = HostBody::try_from(&events()[2]).unwrap();
+    let output = HostBody::from(&events()[2]);
     assert!(host_message_uses_credit(&output));
     assert!(host_message_uses_credit(&HostBody::Screen(Default::default())));
     for (i, event) in events().iter().enumerate().filter(|(i, _)| ![2, 3, 4].contains(i)) {
-        let body = HostBody::try_from(event).unwrap();
+        let body = HostBody::from(event);
         assert!(!host_message_uses_credit(&body), "event {i}");
     }
     for control in [

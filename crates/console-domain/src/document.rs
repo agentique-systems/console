@@ -425,11 +425,20 @@ impl Document {
         let broken = DocumentError::Inconsistent("a cell and its runs disagree");
         let mut document = Document::new(snapshot.document, snapshot.surface);
         document.seq = snapshot.seq;
-        let mut positions: BTreeMap<CellId, usize> = BTreeMap::new();
-        for (at, cell) in snapshot.cells.iter().enumerate() {
+        let mut cells = BTreeSet::new();
+        // Which cell lists each run: a run listed twice, or by no cell, is inconsistent.
+        let mut listed: BTreeMap<RunId, CellId> = BTreeMap::new();
+        for cell in &snapshot.cells {
             cell.validate()?;
-            if positions.insert(cell.id, at).is_some() {
+            if !cells.insert(cell.id) {
                 return Err(DocumentError::DuplicateCell(cell.id));
+            }
+            if let CellKind::Command(command) = &cell.kind {
+                for run in &command.runs {
+                    if listed.insert(*run, cell.id).is_some() {
+                        return Err(broken);
+                    }
+                }
             }
         }
         document.cells = snapshot.cells;
@@ -437,10 +446,7 @@ impl Document {
         let mut running = BTreeSet::new();
         for run in snapshot.runs {
             run.validate().map_err(|error| DocumentError::InvalidRun { run: run.id, error })?;
-            let listed = positions.get(&run.cell).is_some_and(|&at| {
-                matches!(&document.cells[at].kind, CellKind::Command(c) if c.runs.contains(&run.id))
-            });
-            if !listed {
+            if listed.get(&run.id) != Some(&run.cell) {
                 return Err(broken);
             }
             if let Some(n) = run.execution_number
@@ -455,15 +461,8 @@ impl Document {
                 return Err(DocumentError::DuplicateRun(old.id));
             }
         }
-        for cell in &document.cells {
-            if let CellKind::Command(command) = &cell.kind
-                && command
-                    .runs
-                    .iter()
-                    .any(|r| document.runs.get(r).is_none_or(|run| run.cell != cell.id))
-            {
-                return Err(broken);
-            }
+        if document.runs.len() != listed.len() {
+            return Err(broken);
         }
         Ok(document)
     }

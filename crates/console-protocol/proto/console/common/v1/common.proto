@@ -221,13 +221,14 @@ message ScrollAnchor {
   uint64 line = 2;
 }
 
+// A pane's input draft is a separate record (client `get_pane_draft`, `set_pane_state`).
 message Pane {
   bytes id = 1;
   bytes surface = 2;
   // Absent: the top of the document.
   ScrollAnchor scroll = 3;
   bool follow = 4;
-  string draft = 5;
+  reserved 5;
 }
 
 message SplitChild {

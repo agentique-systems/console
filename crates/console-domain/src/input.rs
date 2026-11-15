@@ -5,6 +5,7 @@
 //! keys (legacy, application cursor and keypad, modifyOtherKeys, kitty keyboard protocol,
 //! win32-input-mode), mouse reports, focus reports, and bracketed paste (spec §5.5, D-05).
 
+use crate::ids::RunId;
 use crate::limits::{MAX_TERMINAL_COLS, MAX_TERMINAL_ROWS, has_control_chars};
 
 /// Longest text a single key event may produce, in bytes *(tunable)*: a key produces a few
@@ -329,6 +330,101 @@ impl InputEvent {
     }
 }
 
+/// Why the daemon refuses an input event because of paste ordering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum PasteRefusal {
+    /// A paste is open on this kernel session: other input waits until it ends (`BUSY`).
+    #[error("a paste is in progress on this kernel session")]
+    PasteOpen,
+    /// A paste part that does not continue the open paste: from another client or run, `first`
+    /// while a paste is open, or a later part while none is (`UNSUPPORTED`).
+    #[error("this paste part does not continue the open paste")]
+    OutOfOrder,
+}
+
+/// The daemon's paste order for one kernel session (spec §4.6, §12.2): the parts of a paste
+/// stay consecutive in the input order.
+///
+/// At most one paste is open. While it is open, any other input to the session is refused with
+/// [`PasteRefusal::PasteOpen`]; a part that does not continue it is refused with
+/// [`PasteRefusal::OutOfOrder`]. When the pasting client goes away or the run ends, the daemon
+/// sends the ending part itself ([`PasteOrder::client_gone`], [`PasteOrder::run_ended`]), so the
+/// session host always writes the bracketed-paste end. `C` identifies a client connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PasteOrder<C> {
+    open: Option<(C, RunId)>,
+}
+
+impl<C> Default for PasteOrder<C> {
+    fn default() -> Self {
+        Self { open: None }
+    }
+}
+
+impl<C: Copy + Eq> PasteOrder<C> {
+    /// No paste open.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { open: None }
+    }
+
+    /// The open paste: its client and run.
+    #[must_use]
+    pub fn open(&self) -> Option<(C, RunId)> {
+        self.open
+    }
+
+    /// Decides on an input event from `client` for `run`: forward it (`Ok`) or refuse it.
+    pub fn admit(&mut self, client: C, run: RunId, event: &InputEvent) -> Result<(), PasteRefusal> {
+        let part = match event {
+            InputEvent::Paste(part) => part,
+            _ if self.open.is_some() => return Err(PasteRefusal::PasteOpen),
+            _ => return Ok(()),
+        };
+        match self.open {
+            None if part.first => {
+                if !part.last {
+                    self.open = Some((client, run));
+                }
+                Ok(())
+            }
+            Some(open) if open == (client, run) && !part.first => {
+                if part.last {
+                    self.open = None;
+                }
+                Ok(())
+            }
+            _ => Err(PasteRefusal::OutOfOrder),
+        }
+    }
+
+    /// The client went away: if it had a paste open, the ending part to send for it.
+    pub fn client_gone(&mut self, client: C) -> Option<(RunId, InputEvent)> {
+        match self.open {
+            Some((owner, run)) if owner == client => {
+                self.open = None;
+                Some((run, Self::ending()))
+            }
+            _ => None,
+        }
+    }
+
+    /// The run ended: if a paste was open for it, the ending part to send for it.
+    pub fn run_ended(&mut self, run: RunId) -> Option<(RunId, InputEvent)> {
+        match self.open {
+            Some((_, open)) if open == run => {
+                self.open = None;
+                Some((run, Self::ending()))
+            }
+            _ => None,
+        }
+    }
+
+    fn ending() -> InputEvent {
+        InputEvent::Paste(PastePart { text: String::new(), first: false, last: true })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -411,5 +507,55 @@ mod tests {
         let far = MouseEvent { col: MAX_TERMINAL_COLS, ..click };
         assert_eq!(InputEvent::Mouse(far).validate(), Err(InputError::BadMouse));
         assert_eq!(InputEvent::Focus(true).validate(), Ok(()));
+    }
+
+    fn paste(text: &str, first: bool, last: bool) -> InputEvent {
+        InputEvent::Paste(PastePart { text: text.into(), first, last })
+    }
+
+    #[test]
+    fn a_paste_in_parts_stays_together() {
+        let run = RunId::new();
+        let mut order = PasteOrder::<u32>::new();
+        let key = InputEvent::Focus(true);
+        assert_eq!(order.admit(1, run, &key), Ok(()), "no paste open");
+        assert_eq!(order.admit(1, run, &paste("a", true, false)), Ok(()));
+        assert_eq!(order.open(), Some((1, run)));
+        // Other input waits, from any client.
+        assert_eq!(order.admit(2, run, &key), Err(PasteRefusal::PasteOpen));
+        assert_eq!(order.admit(1, run, &key), Err(PasteRefusal::PasteOpen));
+        // Parts that do not continue the open paste.
+        assert_eq!(order.admit(2, run, &paste("x", false, false)), Err(PasteRefusal::OutOfOrder));
+        assert_eq!(order.admit(1, run, &paste("x", true, false)), Err(PasteRefusal::OutOfOrder));
+        assert_eq!(
+            order.admit(1, RunId::new(), &paste("x", false, false)),
+            Err(PasteRefusal::OutOfOrder)
+        );
+        assert_eq!(order.admit(1, run, &paste("b", false, false)), Ok(()));
+        assert_eq!(order.admit(1, run, &paste("c", false, true)), Ok(()));
+        assert_eq!(order.open(), None);
+        assert_eq!(order.admit(2, run, &key), Ok(()));
+        // A later part with no paste open, and a whole paste in one part.
+        assert_eq!(order.admit(1, run, &paste("x", false, true)), Err(PasteRefusal::OutOfOrder));
+        assert_eq!(order.admit(1, run, &paste("whole", true, true)), Ok(()));
+        assert_eq!(order.open(), None);
+    }
+
+    #[test]
+    fn the_daemon_ends_an_abandoned_paste() {
+        let run = RunId::new();
+        let mut order = PasteOrder::<u32>::new();
+        order.admit(1, run, &paste("a", true, false)).unwrap();
+        assert_eq!(order.client_gone(2), None, "another client");
+        let (to, ending) = order.client_gone(1).unwrap();
+        assert_eq!(to, run);
+        assert_eq!(ending, paste("", false, true));
+        assert_eq!(ending.validate(), Ok(()));
+        assert_eq!(order.open(), None);
+
+        order.admit(3, run, &paste("a", true, false)).unwrap();
+        assert_eq!(order.run_ended(RunId::new()), None, "another run");
+        assert_eq!(order.run_ended(run), Some((run, paste("", false, true))));
+        assert_eq!(order.admit(4, run, &InputEvent::Focus(false)), Ok(()));
     }
 }

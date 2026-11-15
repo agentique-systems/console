@@ -80,24 +80,27 @@ fn a_failed_or_non_canonical_layout_leaves_the_view_untouched() {
 
 #[test]
 fn pane_state_is_per_placement_and_persisted_with_the_view() {
-    // Spec §2.1 "Pane", §3.3: scroll anchor, follow mode, and input draft belong to the pane.
+    // Spec §2.1 "Pane", §8.2: scroll anchor and follow mode belong to the pane.
     let surface = SurfaceId::new();
     let mut view = view_with(&[surface, surface]);
     let panes: Vec<PaneId> = view.panes().iter().map(|p| p.id).collect();
     let anchor = ScrollAnchor { cell: crate::ids::CellId::new(), line: 12 };
-    view.set_pane_state(panes[0], Some(anchor), false, "cargo b".into()).unwrap();
-    assert_eq!(view.panes()[0].scroll, Some(anchor));
-    assert_eq!(view.panes()[0].draft, "cargo b");
+    view.set_pane_state(panes[0], Some(anchor), false).unwrap();
+    assert_eq!((view.panes()[0].scroll, view.panes()[0].follow), (Some(anchor), false));
     assert!(
-        view.panes()[1].follow && view.panes()[1].draft.is_empty(),
+        view.panes()[1].follow && view.panes()[1].scroll.is_none(),
         "the other placement is untouched"
     );
-    assert!(view.set_pane_state(PaneId::new(), None, true, String::new()).is_err());
-    let too_long = "x".repeat(crate::limits::MAX_DRAFT_BYTES + 1);
-    assert_eq!(
-        view.set_pane_state(panes[0], None, true, too_long),
-        Err(EditError::Limit("bytes in the pane draft"))
-    );
+    assert!(view.set_pane_state(PaneId::new(), None, true).is_err());
+}
+
+#[test]
+fn a_pane_draft_is_a_separate_record_as_large_as_a_command() {
+    // Spec §3.3: the draft is per pane and persisted; it may hold a whole command.
+    let largest = "x".repeat(crate::limits::MAX_CELL_TEXT_BYTES);
+    assert_eq!(validate_draft(&largest), Ok(()));
+    assert_eq!(validate_draft(&format!("{largest}x")), Err(EditError::Limit("bytes in the draft")));
+    assert_eq!(validate_draft("a\0b"), Err(EditError::InvalidDraft));
 }
 
 #[test]
@@ -105,7 +108,7 @@ fn saving_pane_state_never_makes_a_layout_transaction_stale() {
     let mut view = view_with(&[SurfaceId::new(), SurfaceId::new()]);
     let based_on = view.revision;
     let pane = view.panes()[0].id;
-    view.set_pane_state(pane, None, false, "git sta".into()).unwrap();
+    view.set_pane_state(pane, None, false).unwrap();
     assert_eq!(view.revision, based_on, "pane state is outside the layout revision");
     let other = view.panes()[1].id;
     view.edit_layout(based_on, |l| l.as_mut().unwrap().remove(other).map(|_| ())).unwrap();
@@ -114,43 +117,53 @@ fn saving_pane_state_never_makes_a_layout_transaction_stale() {
 #[test]
 fn a_layout_transaction_keeps_the_state_of_surviving_panes() {
     let (s1, s2, s3) = (SurfaceId::new(), SurfaceId::new(), SurfaceId::new());
-    let mut view = view_with(&[s1, s2]);
-    let (a, b) = (view.panes()[0].id, view.panes()[1].id);
-    view.set_pane_state(a, None, false, "cargo t".into()).unwrap();
-    view.set_pane_state(b, None, false, "ls".into()).unwrap();
+    let mut view = view_with(&[s1, s2, s1]);
+    let (a, b, c) = (view.panes()[0].id, view.panes()[1].id, view.panes()[2].id);
+    let anchor = ScrollAnchor { cell: crate::ids::CellId::new(), line: 3 };
+    view.set_pane_state(a, Some(anchor), false).unwrap();
+    view.set_pane_state(b, Some(anchor), false).unwrap();
 
-    // A client sends a layout built from its older copy: blank drafts, follow on, the second
-    // pane replaced by another surface, and a new pane.
+    // A client sends a layout built from its older copy: no anchors, follow on, the second
+    // pane replaced by another surface, the third removed, and a new pane.
     let mut sent = view.layout.clone().unwrap();
     for id in [a, b] {
         let slot = sent.pane_mut(id).unwrap();
-        slot.draft.clear();
+        slot.scroll = None;
         slot.follow = true;
     }
     sent.pane_mut(b).unwrap().surface = s3;
-    let fresh = Pane { draft: "new".into(), ..Pane::new(s1) };
+    sent.remove(c).unwrap();
+    let fresh = Pane { follow: false, ..Pane::new(s1) };
     sent.split(a, Edge::Bottom, fresh.clone()).unwrap();
-    view.apply_layout(view.revision, Some(sent)).unwrap();
+    let dropped = view.apply_layout(view.revision, Some(sent)).unwrap();
 
     let state = |id| view.layout.as_ref().unwrap().pane(id).unwrap().clone();
     assert_eq!(
-        (state(a).draft.as_str(), state(a).follow),
-        ("cargo t", false),
+        (state(a).scroll, state(a).follow),
+        (Some(anchor), false),
         "ID and surface survived"
     );
     assert_eq!(
-        (state(b).draft.as_str(), state(b).follow),
-        ("", true),
+        (state(b).scroll, state(b).follow),
+        (None, true),
         "surface replaced: the state given"
     );
-    assert_eq!(state(fresh.id).draft, "new");
+    assert!(!state(fresh.id).follow);
+    // The daemon deletes the drafts of panes whose state did not survive.
+    assert_eq!(dropped, vec![b, c]);
+    assert_eq!(
+        dropped_pane_state(view.layout.as_ref(), None),
+        view.panes().iter().map(|p| p.id).collect::<Vec<_>>()
+    );
 }
 
 #[test]
 fn views_and_workspaces_are_bounded() {
-    let surfaces: Vec<SurfaceId> =
-        (0..crate::limits::MAX_PANES_PER_VIEW).map(|_| SurfaceId::new()).collect();
-    let mut view = view_with(&surfaces);
+    let n = crate::limits::MAX_PANES_PER_VIEW;
+    let share = 1.0 / n as f32;
+    let row = (0..n).map(|_| (share, LayoutNode::single(Pane::new(SurfaceId::new())))).collect();
+    let wide = LayoutNode::Split { axis: Axis::Horizontal, children: row };
+    let mut view = View::new(ViewId::new(), WorkspaceId::new(), "wide".into(), Some(wide)).unwrap();
     let first = view.panes()[0].id;
     let err = view.edit_layout(view.revision, |l| {
         l.as_mut().unwrap().split(first, Edge::Right, Pane::new(SurfaceId::new()))

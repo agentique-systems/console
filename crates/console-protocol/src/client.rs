@@ -92,6 +92,7 @@ pub enum Reply {
     OutputLines,
     DaemonStatus,
     DaemonStopping,
+    PaneDraft,
 }
 
 /// The reply a request gets when it succeeds; `None` for `hello`, which is answered by the
@@ -105,6 +106,7 @@ pub fn expected_reply(request: &Request) -> Option<Reply> {
         Request::ListSurfaces(_) => Reply::Surfaces,
         Request::ListKernelSessions(_) => Reply::KernelSessions,
         Request::ListProfiles(_) => Reply::Profiles,
+        Request::GetPaneDraft(_) => Reply::PaneDraft,
         Request::CreateWorkspace(_) | Request::RenameWorkspace(_) => Reply::Workspace,
         Request::CreateView(_)
         | Request::RenameView(_)
@@ -160,6 +162,7 @@ pub fn reply_kind(answer: &Answer) -> Option<Reply> {
         Answer::OutputLines(_) => Reply::OutputLines,
         Answer::DaemonStatus(_) => Reply::DaemonStatus,
         Answer::DaemonStopping(_) => Reply::DaemonStopping,
+        Answer::PaneDraft(_) => Reply::PaneDraft,
         Answer::Error(_)
         | Answer::HelloAck(_)
         | Answer::SnapshotPage(_)
@@ -189,6 +192,7 @@ pub fn is_mutating(request: &Request) -> bool {
             | Request::ListSurfaces(_)
             | Request::ListKernelSessions(_)
             | Request::ListProfiles(_)
+            | Request::GetPaneDraft(_)
             | Request::SubscribeDocument(_)
             | Request::UnsubscribeDocument(_)
             | Request::SubscribeScreen(_)

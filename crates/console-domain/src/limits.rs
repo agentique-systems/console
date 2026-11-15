@@ -35,17 +35,19 @@ pub const MAX_LINK_URI_BYTES: usize = 8 * 1024;
 /// every document metadata record so that it fits one frame (spec §7.2).
 pub const MAX_CELL_TEXT_BYTES: usize = 256 * 1024;
 
-/// Most runs a command cell lists *(tunable)*. With [`MAX_CELL_TEXT_BYTES`] it keeps a cell
-/// within one frame (spec §7.2); running a full cell again is refused.
-pub const MAX_RUNS_PER_CELL: usize = 4096;
-
-/// Largest persisted input-editor draft of a pane, in bytes *(tunable)*. With
-/// [`MAX_PANES_PER_VIEW`] it keeps a view within one frame (spec §7.2).
-pub const MAX_DRAFT_BYTES: usize = 16 * 1024;
+/// Most runs a command cell lists *(tunable; spec §3.6 sets no maximum)*. With
+/// [`MAX_CELL_TEXT_BYTES`] for its text and draft it keeps a cell within one frame (spec §7.2);
+/// running a full cell again is refused with `QUOTA_EXCEEDED`.
+pub const MAX_RUNS_PER_CELL: usize = 10_000;
 
 /// Most panes in one view *(tunable)*. Panes are at least 20 × 4 cells (spec §3.9), so this is
-/// more than a screen holds.
-pub const MAX_PANES_PER_VIEW: usize = 32;
+/// more than a screen holds; a view of this many panes is about 25 KiB, under the 64 KiB stream
+/// target (spec §7.2). Pane drafts are separate records (up to [`MAX_CELL_TEXT_BYTES`] each).
+pub const MAX_PANES_PER_VIEW: usize = 256;
+
+/// Deepest nesting of splits in a layout tree *(tunable)*. Each tree level is three protobuf
+/// message levels, and decoders refuse nesting beyond 100 levels.
+pub const MAX_LAYOUT_DEPTH: usize = 24;
 
 /// Most views in one workspace *(tunable)*.
 pub const MAX_VIEWS_PER_WORKSPACE: usize = 256;
@@ -87,6 +89,13 @@ pub fn has_control_chars(text: &str) -> bool {
     text.chars().any(char::is_control)
 }
 
+/// A title a program set (OSC 0/2), made safe to display and send (spec §5.6 "sanitized, at
+/// most 1,024 characters", §12.2): control characters removed, cut to [`MAX_TITLE_CHARS`].
+#[must_use]
+pub fn sanitize_title(title: &str) -> String {
+    title.chars().filter(|c| !c.is_control()).take(MAX_TITLE_CHARS).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -97,6 +106,13 @@ mod tests {
         assert_eq!(MAX_MARKER_PAYLOAD_BYTES, 4096);
         assert_eq!(MAX_OSC_BYTES, 1 << 20);
         assert_eq!((MIN_TERMINAL_COLS, MIN_TERMINAL_ROWS), (20, 4));
+    }
+
+    #[test]
+    fn titles_are_sanitized() {
+        assert_eq!(sanitize_title("vim\u{7} notes\u{1b}[2J"), "vim notes[2J");
+        let long = "é".repeat(MAX_TITLE_CHARS + 10);
+        assert_eq!(sanitize_title(&long).chars().count(), MAX_TITLE_CHARS);
     }
 
     #[test]

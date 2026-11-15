@@ -12,13 +12,14 @@
 //! 2. no child of a split is a split with the same axis (nested same-axis splits are flattened);
 //! 3. the weights of a split are finite, positive, and sum to 1;
 //! 4. pane IDs are unique within the tree. (A *surface* may appear in several panes, §2.2.)
-//! 5. every pane's input draft is at most [`MAX_DRAFT_BYTES`] and has no NUL;
-//! 6. the tree has at most [`MAX_PANES_PER_VIEW`] panes, so a view fits one frame.
+//! 5. the tree has at most [`MAX_PANES_PER_VIEW`] panes and nests splits at most
+//!    [`MAX_LAYOUT_DEPTH`] deep, so a view fits one frame and decodes within protobuf's nesting
+//!    limit.
 
 use std::collections::{BTreeSet, VecDeque};
 
 use crate::ids::{CellId, PaneId, SurfaceId};
-use crate::limits::{MAX_DRAFT_BYTES, MAX_PANES_PER_VIEW};
+use crate::limits::{MAX_LAYOUT_DEPTH, MAX_PANES_PER_VIEW};
 
 /// Tolerance for weight sums.
 const WEIGHT_EPSILON: f32 = 1e-3;
@@ -73,8 +74,9 @@ pub struct ScrollAnchor {
 
 /// A leaf of a layout tree: one placement of one surface (spec §2.1 "Pane").
 ///
-/// A pane is not a process. It holds only per-placement state: scroll anchor, follow mode, and
-/// input draft (spec §2.1, §3.3, §8.2).
+/// A pane is not a process. It holds only per-placement state: scroll anchor and follow mode
+/// here, and an input draft kept as a separate record per pane, because a draft may be as large
+/// as a command (spec §2.1, §3.3, §8.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pane {
     /// Identity of this placement.
@@ -85,21 +87,13 @@ pub struct Pane {
     pub scroll: Option<ScrollAnchor>,
     /// The pane follows new output (spec §8.2 "Follow mode").
     pub follow: bool,
-    /// The input editor's draft, persisted with the pane (spec §3.3).
-    pub draft: String,
 }
 
 impl Pane {
-    /// A new pane showing `surface`, following output, with an empty draft.
+    /// A new pane showing `surface`, at the top of its document, following output.
     #[must_use]
     pub fn new(surface: SurfaceId) -> Self {
-        Self { id: PaneId::new(), surface, scroll: None, follow: true, draft: String::new() }
-    }
-
-    /// True when the draft is within [`MAX_DRAFT_BYTES`] and has no NUL.
-    #[must_use]
-    pub fn has_valid_draft(&self) -> bool {
-        self.draft.len() <= MAX_DRAFT_BYTES && !self.draft.contains('\0')
+        Self { id: PaneId::new(), surface, scroll: None, follow: true }
     }
 }
 
@@ -221,7 +215,7 @@ impl LayoutNode {
     /// Checks the canonical form (see the module docs).
     pub fn validate(&self) -> Result<(), LayoutError> {
         let mut seen = BTreeSet::new();
-        self.validate_node(None, &mut seen)?;
+        self.validate_node(None, 0, &mut seen)?;
         if seen.len() > MAX_PANES_PER_VIEW {
             return Err(LayoutError::Invalid("too many panes"));
         }
@@ -231,13 +225,11 @@ impl LayoutNode {
     fn validate_node(
         &self,
         parent_axis: Option<Axis>,
+        depth: usize,
         seen: &mut BTreeSet<PaneId>,
     ) -> Result<(), LayoutError> {
         match self {
             LayoutNode::Leaf(pane) => {
-                if !pane.has_valid_draft() {
-                    return Err(LayoutError::Invalid("pane draft is too long or has NUL"));
-                }
                 if seen.insert(pane.id) {
                     Ok(())
                 } else {
@@ -245,6 +237,9 @@ impl LayoutNode {
                 }
             }
             LayoutNode::Split { axis, children } => {
+                if depth >= MAX_LAYOUT_DEPTH {
+                    return Err(LayoutError::Invalid("splits nested too deeply"));
+                }
                 if children.len() < 2 {
                     return Err(LayoutError::Invalid("split with fewer than two children"));
                 }
@@ -258,7 +253,9 @@ impl LayoutNode {
                 if (total - 1.0).abs() > WEIGHT_EPSILON {
                     return Err(LayoutError::Invalid("weights do not sum to 1"));
                 }
-                children.iter().try_for_each(|(_, child)| child.validate_node(Some(*axis), seen))
+                children
+                    .iter()
+                    .try_for_each(|(_, child)| child.validate_node(Some(*axis), depth + 1, seen))
             }
         }
     }

@@ -236,22 +236,37 @@ fn pane_state_is_editable_in_place() {
     let other = SurfaceId::new();
     let slot = layout.pane_mut(a.id).unwrap();
     slot.follow = false;
-    slot.draft = "git sta".into();
     // Spec §3.9 "replace": only the reference changes; the former surface stays intact.
     slot.surface = other;
     assert!(!layout.pane(a.id).unwrap().follow);
-    assert_eq!(layout.pane(a.id).unwrap().draft, "git sta");
     assert!(layout.contains_surface(other));
     assert!(!layout.contains_surface(a.surface));
 }
 
 #[test]
-fn a_pane_draft_is_bounded() {
-    let mut p = pane();
-    p.draft = "x".repeat(MAX_DRAFT_BYTES + 1);
-    assert!(LayoutNode::single(p.clone()).validate().is_err());
-    p.draft = "a\0b".into();
-    assert!(LayoutNode::single(p).validate().is_err());
+fn a_layout_is_bounded_in_panes_and_depth() {
+    // A view fits one frame and decodes within protobuf's nesting limit (spec §7.2).
+    let first = pane();
+    let mut deep = LayoutNode::single(first.clone());
+    let mut target = first.id;
+    let mut edges = [Edge::Right, Edge::Bottom].into_iter().cycle();
+    let mut depth = 0;
+    while deep.validate().is_ok() {
+        let next = pane();
+        deep.split(target, edges.next().unwrap(), next.clone()).unwrap();
+        target = next.id;
+        depth += 1;
+    }
+    assert_eq!(depth, MAX_LAYOUT_DEPTH + 1, "alternating splits nest one level each");
+    assert_eq!(deep.validate(), Err(LayoutError::Invalid("splits nested too deeply")));
+
+    let share = 1.0 / MAX_PANES_PER_VIEW as f32;
+    let row = (0..MAX_PANES_PER_VIEW).map(|_| (share, LayoutNode::single(pane()))).collect();
+    let mut wide = LayoutNode::Split { axis: Axis::Horizontal, children: row };
+    assert_eq!(wide.validate(), Ok(()));
+    let target = wide.panes()[0].id;
+    wide.split(target, Edge::Right, pane()).unwrap();
+    assert_eq!(wide.validate(), Err(LayoutError::Invalid("too many panes")));
 }
 
 #[test]
