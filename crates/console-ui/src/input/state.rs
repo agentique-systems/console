@@ -13,8 +13,10 @@ use console_input::{
 };
 use gpui::{KeyDownEvent, KeyUpEvent, Keystroke, ModifiersChangedEvent, ScrollDelta};
 
-use super::host::{HostOs, is_control};
-use super::keys::{InputOptions, key_event_from_gpui, key_event_reusing, modifier_key_events};
+use super::host::{HostOs, is_control, is_printable};
+use super::keys::{
+    InputOptions, is_alt_gr, key_event_from_gpui, key_event_reusing, modifier_key_events,
+};
 use super::mouse::{
     ClaimedButtons, PointerAt, WheelRemainder, button_from_gpui, mouse_event_from_gpui,
 };
@@ -246,7 +248,7 @@ impl InputState {
         let flags = self.modes.kitty_flags;
         let text_cannot_travel =
             flags & kitty_flags::REPORT_ALL_KEYS != 0 && flags & kitty_flags::REPORT_TEXT == 0;
-        let composing_option = key.modifiers.alt && self.modes.option_as_meta == OptionAsMeta::None;
+        let composing_option = key.modifiers.alt && self.option_composes();
         let text_from_a_modifier = key.text.is_some() && (key.alt_gr || composing_option);
         if delivers && text_from_a_modifier && text_cannot_travel {
             self.remember_text_routed(keystroke);
@@ -266,6 +268,43 @@ impl InputState {
         }
         self.forget_text_routed(keystroke);
         Disposition::Handled
+    }
+
+    /// True when Alt (Option) held with a character key composes a character instead of
+    /// acting as Meta: the user's Option-as-Meta setting names no Option key. GPUI does not
+    /// report which Option key is held, so a setting that names one side makes both Meta, as
+    /// in the encoder.
+    fn option_composes(&self) -> bool {
+        self.modes.option_as_meta == OptionAsMeta::None
+    }
+
+    /// True when a press of `keystroke` **types text**: the platform reports printable text
+    /// for it, and what is held with it is at most Shift or a character-producing modifier
+    /// (spec §7.4). False for a chord and for a key that types nothing.
+    ///
+    /// * AltGr on Windows (Control and Alt with a produced character, unless
+    ///   [`InputOptions::altgr_is_text`] is off) types: `AltGr+Q` is `@` on a German layout.
+    /// * Alt or Option types when the Option-as-Meta setting names no Option key
+    ///   (`Option+B` is `∫` on macOS); otherwise it is Meta, and the key is a chord.
+    /// * Control, the platform key (Windows, Command, Super) and Fn make a chord, whatever
+    ///   text the platform reports for it.
+    ///
+    /// It asks about the user's intent, not about the encoding: under a keyboard mode that
+    /// reports every key as an escape sequence, `a` still types text. An owner uses it to
+    /// tell typing from commands for keys that arrive outside the terminal (a key pressed
+    /// on a block header). Space, Enter and Tab are the owner's to judge: Space is text
+    /// here, Enter and Tab are not (their text is a control character).
+    #[must_use]
+    pub fn types_text(&self, keystroke: &Keystroke) -> bool {
+        let text = keystroke.key_char.as_deref();
+        let held = &keystroke.modifiers;
+        if !is_printable(text) || held.platform || held.function {
+            return false;
+        }
+        if is_alt_gr(held, text, self.host, &self.options) {
+            return true;
+        }
+        !held.control && (!held.alt || self.option_composes())
     }
 
     /// A key went up. Reported only where the keyboard mode reports releases, and never for a
@@ -491,6 +530,11 @@ impl InputState {
     /// cell nearest to the pointer; the release of any other button is the owner's and is
     /// never reported.
     ///
+    /// A grid that has lost its cells since the press (the owner took it out of the element:
+    /// the screen scrolled away or ended under a held button) has no nearest cell. The
+    /// release is then reported at the cell of the last report, so that the application is
+    /// not left with a button pressed.
+    ///
     /// When this release completes a click that began during a claim, the claimed buttons this
     /// host never names in move events are released to the application as well (rule 2 above).
     /// Those bytes can accompany an event that is otherwise the owner's.
@@ -501,7 +545,7 @@ impl InputState {
         out: &mut Vec<u8>,
     ) -> Disposition {
         let button_id = button_from_gpui(button);
-        let cell = at.grid.nearest_cell(at.position);
+        let cell = at.grid.nearest_cell(at.position).or(self.last_cell);
         let was_claimed = self.claimed.remove(button_id);
         let clicked_during_claim = self.pressed_during_claim.remove(button_id);
         if was_claimed && let Some(cell) = cell {
@@ -516,7 +560,7 @@ impl InputState {
             if clicked_during_claim {
                 let host = self.host;
                 for unseen in self.claimed.iter().filter(|b| !host.names_in_moves(*b)) {
-                    self.release_claimed(unseen, cell.or(self.last_cell), &at.modifiers, out);
+                    self.release_claimed(unseen, cell, &at.modifiers, out);
                 }
             }
         }
@@ -561,7 +605,11 @@ impl InputState {
             (true, false) => at.grid.cell_at(at.position),
         };
         let Some(cell) = cell else {
-            self.last_cell = None;
+            // A drag over a grid that has lost its cells keeps the cell of its last report:
+            // the release is reported there (see `mouse_up`).
+            if !dragging {
+                self.last_cell = None;
+            }
             let claimed = dragging || concluded_a_claim;
             return if claimed { Disposition::Handled } else { Disposition::Unhandled };
         };
