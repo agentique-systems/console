@@ -100,11 +100,8 @@ impl SessionTransport for DaemonTransport {
                 }
             }
             request => {
-                let command = Command::View {
-                    document: self.document,
-                    epoch: self.ui.epoch.get(),
-                    request,
-                };
+                let command =
+                    Command::View { document: self.document, epoch: self.ui.epoch.get(), request };
                 if let Err(error) = self.commands.try_send(command)
                     && error.is_full()
                 {

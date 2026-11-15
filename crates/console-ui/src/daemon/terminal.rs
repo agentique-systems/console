@@ -31,9 +31,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use console_client::{
-    Failure, InputReply, NewSession, OperationId, SessionInfo, StreamItem, Wire,
-};
+use console_client::{Failure, InputReply, NewSession, OperationId, SessionInfo, StreamItem, Wire};
 use console_domain::{DocumentId, ExitStatus, LaunchSpec, ResourceId, SessionState};
 use console_input::{MouseMode, TerminalModes};
 use console_protocol::pb;
@@ -81,9 +79,15 @@ pub(crate) enum Command {
 /// What the worker hands the window for its session view, in order.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ToView {
-    /// The session is attached on a new connection: reset the view; its requests from now on
-    /// carry `epoch`.
-    Reset { epoch: u64 },
+    /// The session is attached on a connection: the view's requests from now on carry
+    /// `epoch`. With `reset`, the session was shown before (this is a new connection for it):
+    /// the view is reset and subscribes again. Without, the session is new and so will be its
+    /// view, which is not reset (a view of another session is left as it is).
+    ///
+    /// A request the view queued just before a reset is handed over after it and may carry
+    /// the new epoch; it is then sent on the new connection once. That is harmless: the model
+    /// ignores an answer it does not wait for, and asks again for rows it does not get.
+    Reset { epoch: u64, reset: bool },
     /// A message for the view of `document`.
     Message { document: DocumentId, message: SessionMessage },
     /// The answer to a window request of the view of `document`, with its request.
@@ -159,6 +163,10 @@ pub(crate) struct Step {
     pub resize: Option<(ResourceId, u16, u16)>,
     /// End the connection and connect again, for this reason.
     pub end: Option<String>,
+    /// The end is the view's request for a reset: connect again on the backoff schedule even
+    /// when the connection lasted (a daemon that keeps sending what the view refuses must not
+    /// cost a reconnect in a tight loop).
+    pub back_off: bool,
 }
 
 /// One input part, kept until the daemon has answered it.
@@ -312,12 +320,13 @@ impl Terminal {
         self.input_bytes = 0;
     }
 
-    /// The session is attached on this connection: reset the view, send what waited.
-    fn attach(&mut self, link: &dyn Link) {
+    /// The session is attached on this connection: a new epoch for the view's requests (and
+    /// a reset of the view when it showed the session before, `reset`), then what waited.
+    fn attach(&mut self, link: &dyn Link, reset: bool) {
         self.attached = true;
         self.phase = SessionPhase::Attached;
         self.epoch += 1;
-        self.step.to_view.push(ToView::Reset { epoch: self.epoch });
+        self.step.to_view.push(ToView::Reset { epoch: self.epoch, reset });
         self.send_inputs(link);
         self.resize_if_needed();
     }
@@ -325,12 +334,8 @@ impl Terminal {
     fn start_create(&mut self) {
         let key = *self.create_key.get_or_insert_with(OperationId::fresh);
         let (cols, rows) = self.size.unwrap_or(INITIAL_SIZE);
-        let request = NewSession {
-            launch: self.shell.clone(),
-            cols,
-            rows,
-            disable_shell_integration: false,
-        };
+        let request =
+            NewSession { launch: self.shell.clone(), cols, rows, disable_shell_integration: false };
         self.creating = true;
         self.step.create = Some((key, request));
     }
@@ -387,7 +392,7 @@ impl Terminal {
                 match list.into_iter().find(|info| info.session == id) {
                     Some(info) => {
                         self.set_info(info);
-                        self.attach(link);
+                        self.attach(link, true);
                     }
                     None => self.lose(),
                 }
@@ -439,7 +444,7 @@ impl Terminal {
                 let info = self.early.remove(&info.session).unwrap_or(info);
                 self.early.clear();
                 self.session = Some(info);
-                self.attach(link);
+                self.attach(link, false);
                 self.send_modes();
             }
             Err(error @ (LinkError::Refused(_) | LinkError::NotFound)) => {
@@ -489,6 +494,7 @@ impl Terminal {
             Command::Resync { epoch } => {
                 if epoch == self.epoch && self.attached {
                     self.end("the session view could not follow the daemon".to_owned());
+                    self.step.back_off = true;
                 }
             }
         }
@@ -751,7 +757,9 @@ fn integration_text(info: &SessionInfo) -> Option<String> {
     use pb::VerificationLostReason as LostReason;
     let text = match info.verification {
         Wire::Known(Verification::Verified) => "shell integration verified",
-        Wire::Known(Verification::Pending) => "shell integration unverified (waiting for the shell)",
+        Wire::Known(Verification::Pending) => {
+            "shell integration unverified (waiting for the shell)"
+        }
         Wire::Known(Verification::Ended) => "shell integration ended with the shell",
         Wire::Known(Verification::Lost) => match info.verification_lost_reason {
             Wire::Known(LostReason::Revoked) => "shell integration did not start",

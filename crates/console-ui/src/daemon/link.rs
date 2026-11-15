@@ -123,8 +123,12 @@ pub trait Link: Send + Sync {
     ///
     /// [`LinkError::Backlog`] when the connection takes no more input until replies have been
     /// taken; nothing was sent. Anything else: the connection is of no further use.
-    fn send_input(&self, key: OperationId, session: ResourceId, bytes: &[u8])
-    -> Result<(), LinkError>;
+    fn send_input(
+        &self,
+        key: OperationId,
+        session: ResourceId,
+        bytes: &[u8],
+    ) -> Result<(), LinkError>;
 }
 
 /// The event half of a connection.

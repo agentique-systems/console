@@ -1042,6 +1042,7 @@ dependencies = [
  "anyhow",
  "clap",
  "console-client",
+ "console-domain",
  "console-platform",
  "console-protocol",
  "console-ui",

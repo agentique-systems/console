@@ -38,12 +38,15 @@
 //! # Attaching another view to the same connection
 //!
 //! The worker owns the [`Link`]; nothing else talks to the daemon. A view that needs more of
-//! the daemon (a terminal session, a document) extends three places, in this order: a request
-//! and an event in [`Link`] and [`LinkEvent`], the worker's loop, and the projection the
-//! worker publishes, which [`DaemonConnection`] hands to its observers. Requests that a view
-//! sends while the connection is up (input, resize) need a queue from the entity to the
-//! worker; the worker then waits for "the next event or the next command", still without
-//! polling.
+//! the daemon extends three places, in this order: a request and an event in [`Link`] and
+//! [`LinkEvent`], the worker's loop, and the projection the worker publishes, which
+//! [`DaemonConnection`] hands to its observers. The terminal session is the example: its
+//! requests come from the view through [`DaemonTransport`] and a bounded command queue; the
+//! worker waits for "the next event, the next command, or the end of a request under way",
+//! without polling; the view's messages go back through one ordered queue, which
+//! [`DaemonConnection`] hands to the view (`SessionView::receive`, window answers to
+//! `SessionView::receive_window`), and the view's `SessionViewEvent::ResetConnection` comes
+//! back to the worker as a reconnect on the backoff schedule.
 //!
 //! Nothing in this module is platform-specific.
 
@@ -81,5 +84,7 @@ pub use terminal::{
     SessionPhase, TerminalShown, input_modes, session_label,
 };
 pub use toy::{Applied, ToyEvent, ToyState, apply_toy_event};
-pub use transport::{COMMAND_QUEUE, DaemonTransport, INPUT_SLOTS, PENDING_ACTIONS, QUEUED_INPUT_BYTES};
+pub use transport::{
+    COMMAND_QUEUE, DaemonTransport, INPUT_SLOTS, PENDING_ACTIONS, QUEUED_INPUT_BYTES,
+};
 pub use worker::TOY_TICK_INTERVAL_MS;

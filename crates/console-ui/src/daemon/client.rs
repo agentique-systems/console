@@ -880,6 +880,53 @@ mod tests {
         assert_eq!(seqs, (1..=20).collect::<Vec<u64>>());
     }
 
+    // --- the session side ----------------------------------------------------------------------
+
+    #[test]
+    fn stream_ends_are_said_in_words() {
+        assert_eq!(
+            stream_end_text(&StreamEnd::Lagged),
+            "the session stream fell behind and was closed"
+        );
+        assert_eq!(stream_end_text(&StreamEnd::Replaced), "the session stream was replaced");
+        assert_eq!(
+            stream_end_text(&StreamEnd::Disconnected(DisconnectReason::Remote)),
+            "the daemon closed the connection"
+        );
+        assert_eq!(
+            stream_end_text(&StreamEnd::Disconnected(DisconnectReason::Error("x".into()))),
+            "x"
+        );
+    }
+
+    #[test]
+    fn a_typed_refusal_is_told_apart_from_a_lost_connection() {
+        let refused = ClientError::Remote(RemoteError::internal("at the session limit"));
+        assert!(
+            matches!(session_error(refused), LinkError::Refused(text) if text.contains("limit"))
+        );
+        assert!(matches!(session_error(ClientError::Disconnected), LinkError::Failed(_)));
+        assert!(matches!(session_error(ClientError::StreamClosed), LinkError::Failed(_)));
+        let timeout = ClientError::Timeout(Duration::from_secs(30));
+        assert!(matches!(session_error(timeout), LinkError::Failed(_)), "repeated with its key");
+    }
+
+    #[test]
+    fn the_shell_of_a_connector_is_the_default_unless_given() {
+        let connector = ClientConnector::new(unused_channel(), DaemonStart::Never);
+        assert_eq!(connector.shell(), default_shell());
+        let shell = LaunchSpec {
+            env: console_domain::ExecEnv::Host,
+            program: "C:\\Windows\\System32\\cmd.exe".to_owned(),
+            args: Vec::new(),
+            cwd: None,
+            env_overrides: Vec::new(),
+        };
+        let connector = connector.with_shell(Some(shell.clone()));
+        assert_eq!(connector.shell(), Some(shell));
+        assert_eq!(connector.with_shell(None).shell(), None);
+    }
+
     // --- answers and errors ---------------------------------------------------------------------
 
     #[test]

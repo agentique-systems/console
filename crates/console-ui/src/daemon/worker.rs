@@ -231,7 +231,10 @@ impl Connection<'_> {
         loop {
             if let Some(end) = self.carry_out(link.as_ref(), &mut create, &mut resize).await {
                 return match end {
-                    Some(reason) => failed(reason),
+                    // A reset the view asked for counts as a connection that did not last:
+                    // the next attempt waits on the backoff schedule.
+                    Some((error, true)) => SessionEnd::Failed { error, connected_at: None },
+                    Some((reason, false)) => failed(reason),
                     None => SessionEnd::WindowClosed,
                 };
             }
@@ -247,7 +250,9 @@ impl Connection<'_> {
             )
             .await;
             match wake {
-                Wake::Event(LinkEvent::Toy { resource, seq, value }) if resource == toy.resource => {
+                Wake::Event(LinkEvent::Toy { resource, seq, value })
+                    if resource == toy.resource =>
+                {
                     match apply_toy_event(&mut toy, &ToyEvent::Changed { seq, value }) {
                         Applied::Ok => {
                             self.shown.toy = Some(toy);
@@ -307,13 +312,13 @@ impl Connection<'_> {
 
     /// Carries out what the terminal decided: messages for the window (in order), a create
     /// request, a resize, the end of the connection. `Some(None)`: the window is gone;
-    /// `Some(Some(reason))`: end the connection.
+    /// `Some(Some((reason, back_off)))`: end the connection.
     async fn carry_out(
         &mut self,
         link: &dyn Link,
         create: &mut Option<LinkFuture<'static, Result<SessionInfo, LinkError>>>,
         resize: &mut Option<LinkFuture<'static, Result<(), LinkError>>>,
-    ) -> Option<Option<String>> {
+    ) -> Option<Option<(String, bool)>> {
         let terminal = self.terminal.as_deref_mut()?;
         let step = terminal.take_step();
         let shown = terminal.shown();
@@ -335,7 +340,7 @@ impl Connection<'_> {
                 return Some(None);
             }
         }
-        step.end.map(Some)
+        step.end.map(|reason| Some((reason, step.back_off)))
     }
 }
 

@@ -58,7 +58,7 @@ pub(crate) struct UiShared {
     /// Bytes of input in the command queue.
     pub(crate) queued_input: Arc<AtomicUsize>,
     /// Wakes the entity, which tells its observers.
-    wake: async_channel::Sender<()>,
+    pub(crate) wake: async_channel::Sender<()>,
 }
 
 impl UiShared {
@@ -81,7 +81,7 @@ struct AttachedView {
 /// `cx.new`.
 pub struct DaemonConnection {
     shown: Projection,
-    ui: Rc<UiShared>,
+    pub(crate) ui: Rc<UiShared>,
     commands: async_channel::Sender<Command>,
     view: Option<AttachedView>,
     /// The connection worker. Dropping the task stops it and closes the connection.
@@ -106,8 +106,11 @@ impl DaemonConnection {
         let (to_view, messages) = async_channel::bounded(VIEW_QUEUE);
         let (wake, wakes) = async_channel::bounded(1);
         let queued_input = Arc::new(AtomicUsize::new(0));
-        let channels =
-            Channels { commands: command_receiver, to_view, queued_input: Arc::clone(&queued_input) };
+        let channels = Channels {
+            commands: command_receiver,
+            to_view,
+            queued_input: Arc::clone(&queued_input),
+        };
         let executor = cx.background_executor().clone();
         let worker = cx.background_spawn(worker::run(connector, executor, sender, channels));
         let updates = cx.spawn(async move |this, cx| {
@@ -184,10 +187,10 @@ impl DaemonConnection {
                 .and_then(|attached| attached.view.upgrade())
         };
         match message {
-            ToView::Reset { epoch } => {
+            ToView::Reset { epoch, reset } => {
                 self.ui.epoch.set(epoch);
-                if let Some(view) = self.view.as_ref().and_then(|attached| attached.view.upgrade())
-                {
+                let attached = self.view.as_ref().and_then(|attached| attached.view.upgrade());
+                if let (true, Some(view)) = (reset, attached) {
                     view.update(cx, |view, cx| view.receive(SessionMessage::ConnectionReset, cx));
                 }
             }
@@ -213,7 +216,12 @@ impl DaemonConnection {
 
     /// Makes `view`, which shows `document`, the one the worker's messages go to. Its
     /// requests for a new connection (`SessionViewEvent::ResetConnection`) reach the worker.
-    pub fn attach_view(&mut self, document: DocumentId, view: &Entity<SessionView>, cx: &mut Context<Self>) {
+    pub fn attach_view(
+        &mut self,
+        document: DocumentId,
+        view: &Entity<SessionView>,
+        cx: &mut Context<Self>,
+    ) {
         let events = cx.subscribe(view, |this, _, event, _| match event {
             SessionViewEvent::ResetConnection { reason } => {
                 tracing::debug!(%reason, "the session view asks for a new connection");

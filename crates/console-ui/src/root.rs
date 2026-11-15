@@ -19,7 +19,7 @@
 use console_domain::DocumentId;
 use console_protocol::Channel;
 use gpui::{
-    App, ClipboardItem, Div, Entity, FontWeight, Global, Role, SharedString, Stateful,
+    App, ClipboardItem, Div, Entity, Focusable, FontWeight, Global, Role, SharedString, Stateful,
     Subscription, Window, div, prelude::*, px, rgb,
 };
 
@@ -272,7 +272,9 @@ impl RootView {
         }
     }
 
-    fn new_session(&mut self, cx: &mut Context<Self>) {
+    /// Starts a new session in place of one that is lost, could not be started, or has ended:
+    /// what the "start a new session" button does.
+    pub fn start_new_session(&mut self, cx: &mut Context<Self>) {
         if let Some(connection) = &self.connection {
             connection.update(cx, |connection, _| connection.start_new_session());
         }
@@ -364,7 +366,8 @@ impl Render for RootView {
         self.shown = self.text(cx);
         self.renders += 1;
         let session = self.session.as_ref().map(|(_, view)| view.clone());
-        let new_session = cx.listener(|root, _: &gpui::ClickEvent, _, cx| root.new_session(cx));
+        let new_session =
+            cx.listener(|root, _: &gpui::ClickEvent, _, cx| root.start_new_session(cx));
         let paste = cx.listener(|root, _: &gpui::ClickEvent, window, cx| {
             root.answer_paste(true, window, cx);
         });
@@ -634,7 +637,7 @@ mod tests {
 
     #[test]
     fn status_bar_is_a_status_region() {
-        let bar = status_bar(&text(&DaemonStatus::Offline, None));
+        let bar = status_bar(&text(&DaemonStatus::Offline, None), Vec::new());
         assert_node(&bar, a11y_id::STATUS_BAR, Role::Status, "Status bar");
     }
 
@@ -716,7 +719,7 @@ mod tests {
         let mut status = daemon_status(&shown);
         assert_eq!(status.style().overflow.x, Some(Overflow::Hidden));
         assert_eq!(status.style().overflow.y, Some(Overflow::Hidden));
-        let mut bar = status_bar(&shown);
+        let mut bar = status_bar(&shown, Vec::new());
         assert_eq!(bar.style().overflow.x, Some(Overflow::Hidden));
         assert_eq!(bar.style().overflow.y, Some(Overflow::Hidden));
     }

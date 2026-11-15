@@ -18,11 +18,13 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use console_domain::ResourceId;
+use console_client::{NewSession, OperationId, SessionInfo};
+use console_domain::{DocumentId, ResourceId};
+use console_render::document::Request;
 use console_ui::daemon::{
-    ConnectError, Connector, DaemonIdentity, INCOMPATIBLE_RETRY_DELAY, INSIDE_JOB_WARNING, Link,
-    LinkError, LinkEvent, LinkFuture, RECONNECT_DELAY_CAP, STABLE_CONNECTION, TOY_TICK_INTERVAL_MS,
-    ToyEvent, ToyState, reconnect_delay,
+    ConnectError, Connected, Connector, DaemonIdentity, INCOMPATIBLE_RETRY_DELAY,
+    INSIDE_JOB_WARNING, Link, LinkError, LinkEvent, LinkEvents, LinkFuture, RECONNECT_DELAY_CAP,
+    STABLE_CONNECTION, TOY_TICK_INTERVAL_MS, ToyEvent, ToyState, reconnect_delay,
 };
 use console_ui::{AppOptions, DaemonStatus, RootView, ShellText, a11y_id, open_main_window};
 use gpui::{Bounds, Pixels, TestAppContext, VisualTestContext, WindowHandle, px, size};
@@ -239,7 +241,7 @@ impl FakeDaemon {
 struct FakeConnector(FakeDaemon);
 
 impl Connector for FakeConnector {
-    fn connect(&mut self) -> LinkFuture<'_, Result<Box<dyn Link>, ConnectError>> {
+    fn connect(&mut self) -> LinkFuture<'_, Result<Connected, ConnectError>> {
         Box::pin(async move {
             let (mode, gate) = {
                 let mut inner = self.0.lock();
@@ -261,10 +263,27 @@ impl Connector for FakeConnector {
                 version: inner.version.clone(),
                 pid: inner.pid,
                 dies_with_launcher: inner.dies_with_launcher,
+                instance: None,
             };
             drop(inner);
-            Ok(Box::new(FakeLink { fake: self.0.clone(), id, daemon, events: receiver })
-                as Box<dyn Link>)
+            Ok(Connected {
+                link: Box::new(FakeLink { fake: self.0.clone(), id, daemon }),
+                events: Box::new(FakeEvents(receiver)),
+            })
+        })
+    }
+}
+
+/// The event half of a fake connection.
+struct FakeEvents(async_channel::Receiver<LinkEvent>);
+
+impl LinkEvents for FakeEvents {
+    fn next_event(&mut self) -> LinkFuture<'_, LinkEvent> {
+        Box::pin(async move {
+            match self.0.recv().await {
+                Ok(event) => event,
+                Err(_) => LinkEvent::Closed("the fake dropped the connection".to_owned()),
+            }
         })
     }
 }
@@ -279,7 +298,12 @@ struct FakeLink {
     fake: FakeDaemon,
     id: u64,
     daemon: DaemonIdentity,
-    events: async_channel::Receiver<LinkEvent>,
+}
+
+/// This fake serves the toy resource only: the windows of this file have no shell, so the
+/// worker never asks for a session (`src/daemon/tests.rs` has the fake that serves them).
+fn no_sessions<T>() -> Result<T, LinkError> {
+    Err(LinkError::Failed("the toy fake serves no sessions".to_owned()))
 }
 
 impl FakeLink {
@@ -306,7 +330,7 @@ impl Link for FakeLink {
         self.daemon.clone()
     }
 
-    fn toy_list(&mut self) -> LinkFuture<'_, Result<Vec<ToyState>, LinkError>> {
+    fn toy_list(&self) -> LinkFuture<'_, Result<Vec<ToyState>, LinkError>> {
         Box::pin(async move {
             self.request(Call::List).await?;
             let inner = self.fake.lock();
@@ -318,10 +342,7 @@ impl Link for FakeLink {
         })
     }
 
-    fn toy_create(
-        &mut self,
-        tick_interval_ms: u32,
-    ) -> LinkFuture<'_, Result<ResourceId, LinkError>> {
+    fn toy_create(&self, tick_interval_ms: u32) -> LinkFuture<'_, Result<ResourceId, LinkError>> {
         Box::pin(async move {
             self.request(Call::Create { tick_interval_ms }).await?;
             let mut inner = self.fake.lock();
@@ -332,7 +353,7 @@ impl Link for FakeLink {
     }
 
     fn toy_subscribe(
-        &mut self,
+        &self,
         resource: ResourceId,
         last_seq: u64,
     ) -> LinkFuture<'_, Result<ToyEvent, LinkError>> {
@@ -354,13 +375,37 @@ impl Link for FakeLink {
         })
     }
 
-    fn next_event(&mut self) -> LinkFuture<'_, LinkEvent> {
-        Box::pin(async move {
-            match self.events.recv().await {
-                Ok(event) => event,
-                Err(_) => LinkEvent::Closed("the fake dropped the connection".to_owned()),
-            }
-        })
+    fn session_create(
+        &self,
+        _: OperationId,
+        _: NewSession,
+    ) -> LinkFuture<'static, Result<SessionInfo, LinkError>> {
+        Box::pin(async { no_sessions() })
+    }
+
+    fn session_resize(
+        &self,
+        _: ResourceId,
+        _: u16,
+        _: u16,
+    ) -> LinkFuture<'static, Result<(), LinkError>> {
+        Box::pin(async { no_sessions() })
+    }
+
+    fn session_subscribe(&self) -> Result<(), LinkError> {
+        no_sessions()
+    }
+
+    fn document(&self, _: &Request) -> Result<(), LinkError> {
+        no_sessions()
+    }
+
+    fn document_unsubscribe(&self, _: DocumentId) -> Result<(), LinkError> {
+        no_sessions()
+    }
+
+    fn send_input(&self, _: OperationId, _: ResourceId, _: &[u8]) -> Result<(), LinkError> {
+        no_sessions()
     }
 }
 
@@ -437,6 +482,7 @@ fn a_connected_window_shows_the_daemon_and_follows_its_resource(cx: &mut TestApp
             status: CONNECTED.to_owned(),
             toy: "Toy resource: value 5, sequence 5".to_owned(),
             warning: None,
+            ..ShellText::default()
         }
     );
     let status = window.read_with(&cx, |root, cx| root.daemon_status(cx)).unwrap();
@@ -582,6 +628,7 @@ fn a_lost_connection_is_resumed_by_replay(cx: &mut TestAppContext) {
             status: format!("Daemon: disconnected, reconnecting (attempt 2): {NOBODY}"),
             toy: "Toy resource: value 8, sequence 8 (last known)".to_owned(),
             warning: None,
+            ..ShellText::default()
         }
     );
     assert_eq!(daemon.connects(), 2, "the first connection and one immediate retry");
@@ -602,6 +649,7 @@ fn a_lost_connection_is_resumed_by_replay(cx: &mut TestAppContext) {
             status: CONNECTED.to_owned(),
             toy: "Toy resource: value 10, sequence 10".to_owned(),
             warning: None,
+            ..ShellText::default()
         }
     );
     assert_eq!(
@@ -677,6 +725,7 @@ fn an_old_value_is_not_shown_as_live_before_the_subscription_is_answered(cx: &mu
             status: CONNECTED.to_owned(),
             toy: "Toy resource: value 8, sequence 8 (last known)".to_owned(),
             warning: None,
+            ..ShellText::default()
         }
     );
     assert_eq!(daemon.calls().last(), Some(&Call::Subscribe { resource: toy, last_seq: 8 }));
@@ -983,6 +1032,7 @@ fn a_slow_connect_leaves_the_window_responsive(cx: &mut TestAppContext) {
             status: "Daemon: connecting".to_owned(),
             toy: "Toy resource: none".to_owned(),
             warning: None,
+            ..ShellText::default()
         }
     );
     assert_eq!(daemon.calls(), [Call::Connect]);
