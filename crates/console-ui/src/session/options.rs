@@ -116,6 +116,10 @@ pub struct SessionViewStats {
     pub cache_bytes: usize,
     /// Timers armed for the document model's `next_wakeup`.
     pub wakeups_armed: u64,
+    /// Steps spent remembering blocks for a first height estimate: one per block remembered,
+    /// plus one per remembered block looked at when a full list is tidied. O(1) amortised
+    /// per block, however long nothing drains the list (a hidden pane).
+    pub premeasure_queue_steps: u64,
 }
 
 impl SessionViewStats {

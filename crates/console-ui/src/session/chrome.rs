@@ -6,7 +6,7 @@
 //! text: none of them is recognisable by colour alone (spec §7.5).
 
 use console_domain::{BlockId, DocumentId};
-use console_render::document::{BlockView, SyncState};
+use console_render::document::{BlockView, SyncState, VerificationLostReason};
 use gpui::{
     AnyElement, App, Div, ElementId, Pixels, Role, SharedString, Size, Stateful, Window, div,
     prelude::*, px,
@@ -54,6 +54,12 @@ pub fn terminal_id(document: DocumentId) -> String {
 #[must_use]
 pub fn status_id(document: DocumentId) -> String {
     format!("console.session.{document}.status")
+}
+
+/// The id of the line that says the session lost its verified channel.
+#[must_use]
+pub fn trust_status_id(document: DocumentId) -> String {
+    format!("console.session.{document}.trust")
 }
 
 /// The id of the "jump to bottom" control of `document`.
@@ -139,14 +145,63 @@ pub fn block_notes(block: &BlockView) -> Vec<&'static str> {
     notes
 }
 
-/// The status line: a mark and the text of [`sync_text`], over the last good content. A
-/// failure is an alert; everything else a status. It offers nothing to click: reconnecting
-/// is the connection worker's job.
-pub(super) fn status_line(id: &str, text: &str, failed: bool, theme: &BlockTheme) -> Stateful<Div> {
-    let (role, mark, color) = if failed {
-        (Role::Alert, "✗", theme.error_text)
-    } else {
-        (Role::Status, "…", theme.muted_text)
+/// What a status line is about; it decides the role, the mark and the colours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StatusKind {
+    /// The view is catching up with the daemon ([`sync_text`]).
+    Waiting,
+    /// The view gave up ([`sync_text`]): an alert.
+    Failed,
+    /// The session lost its verified channel ([`verification_lost_text`]).
+    Unverified,
+}
+
+/// What the status line says when the daemon reported that the session's verified channel
+/// can no longer be trusted (contract C-1.3; spec §5.2 "Provenance is visible", §13.1): that
+/// nothing of this session is verified any more, and why. Every command header carries the
+/// "unverified" badge besides; this line says what happened to all of them at once.
+///
+/// It is shown for as long as the document model says so
+/// (`DocumentView::verification_lost`), which is what this view's conversation with the
+/// daemon was told. After a reconnect that is answered with a snapshot the model no longer
+/// has the reason (the labels arrive already withdrawn): the lasting fact and its reason
+/// are part of the session's info, which the owner of the view has and shows.
+#[must_use]
+pub fn verification_lost_text(reason: VerificationLostReason) -> &'static str {
+    match reason {
+        VerificationLostReason::ConflictingHello => {
+            "This session is no longer verified: a second program announced itself as its \
+             shell. Its commands are shown as unverified."
+        }
+        VerificationLostReason::InvalidHello => {
+            "This session is no longer verified: its shell sent an announcement Console does \
+             not accept. Its commands are shown as unverified."
+        }
+        VerificationLostReason::Unspecified => {
+            "This session is no longer verified. Its commands are shown as unverified."
+        }
+    }
+}
+
+/// A status line: a mark and a text, over the last good content. A failure is an alert;
+/// everything else a status. It offers nothing to click: reconnecting is the connection
+/// worker's job.
+pub(super) fn status_line(
+    id: &str,
+    text: &str,
+    kind: StatusKind,
+    theme: &BlockTheme,
+) -> Stateful<Div> {
+    let (role, mark, color, background, border) = match kind {
+        StatusKind::Waiting => {
+            (Role::Status, "…", theme.muted_text, theme.background, theme.border)
+        }
+        StatusKind::Failed => {
+            (Role::Alert, "✗", theme.error_text, theme.error_background, theme.error_text)
+        }
+        StatusKind::Unverified => {
+            (Role::Status, "⚠", theme.badge_text, theme.badge_background, theme.badge_text)
+        }
     };
     let selector = id.to_owned();
     div()
@@ -162,9 +217,9 @@ pub(super) fn status_line(id: &str, text: &str, failed: bool, theme: &BlockTheme
         .gap_1()
         .px_2()
         .py_1()
-        .bg(if failed { theme.error_background } else { theme.background })
+        .bg(background)
         .border_b_1()
-        .border_color(if failed { theme.error_text } else { theme.border })
+        .border_color(border)
         .text_xs()
         .text_color(color)
         .child(div().flex_none().child(mark))
@@ -347,7 +402,8 @@ mod tests {
     #[test]
     fn the_status_line_is_a_named_status_and_a_failure_is_an_alert() {
         let theme = BlockTheme::dark();
-        let (id, node) = node_of(&status_line("s.status", "Loading the session…", false, &theme));
+        let (id, node) =
+            node_of(&status_line("s.status", "Loading the session…", StatusKind::Waiting, &theme));
         assert_eq!(id, element_id("s.status"));
         assert_eq!(node.role(), Role::Status);
         assert_eq!(node.label(), Some("Loading the session…"));
@@ -355,9 +411,43 @@ mod tests {
         assert!(!node.supports_action(Action::Click), "nothing to click");
         assert!(!node.supports_action(Action::Focus), "not a tab stop");
 
-        let (_, node) = node_of(&status_line("s.status", "stopped", true, &theme));
+        let (_, node) = node_of(&status_line("s.status", "stopped", StatusKind::Failed, &theme));
         assert_eq!(node.role(), Role::Alert);
         assert_eq!(node.label(), Some("stopped"));
+    }
+
+    #[test]
+    fn a_lost_verified_channel_is_said_in_words_with_its_reason() {
+        let texts = [
+            VerificationLostReason::Unspecified,
+            VerificationLostReason::ConflictingHello,
+            VerificationLostReason::InvalidHello,
+        ]
+        .map(verification_lost_text);
+        for text in texts {
+            assert!(text.starts_with("This session is no longer verified"), "{text}");
+            assert!(text.ends_with("Its commands are shown as unverified."), "{text}");
+            assert!(text.chars().count() <= LINE_MAX_COLS && !text.contains('\n'));
+        }
+        // Each reason has its own sentence.
+        assert!(texts[1].contains("a second program announced itself as its shell"));
+        assert!(texts[2].contains("an announcement Console does not accept"));
+        assert_ne!(texts[0], texts[1]);
+
+        // The line is a named status, and not a tab stop.
+        let theme = BlockTheme::dark();
+        let (id, node) = node_of(&status_line("s.trust", texts[1], StatusKind::Unverified, &theme));
+        assert_eq!(id, element_id("s.trust"));
+        assert_eq!(node.role(), Role::Status);
+        assert_eq!(node.label(), Some(texts[1]));
+        assert!(!node.supports_action(Action::Focus) && !node.supports_action(Action::Click));
+        // Its colours are the pair of the "unverified" badge, which the chrome's theme tests
+        // hold to the contrast rule.
+        for theme in [BlockTheme::dark(), BlockTheme::light(), BlockTheme::high_contrast()] {
+            assert!(theme.text_pairs().iter().any(|(_, text, background)| {
+                (*text, *background) == (theme.badge_text, theme.badge_background)
+            }));
+        }
     }
 
     #[test]

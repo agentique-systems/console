@@ -205,6 +205,10 @@ tests, so `a_block_first_seen_at_the_top_edge_gets_its_header_above_the_pane` an
    removes the two actions from the built `HeaderContent` and drops the action if it arrives.
 7. **Contract C-1.2: `BlockInfo.fallback_text`** (spec §8.2). Without it an error block shows
    the kind id only.
+8. **`console_ui::input`: a kind on `InputRequest::Send`** (`Key`, `Text`, `Paste`, `Mouse`,
+   `Focus`). The view must tell the user's input from the terminal's own reports (only the
+   former returns a scrolled pane to the bottom). *Workaround:* a send that ends with the
+   encoder's focus report, while focus reports are on, is taken for one (§10).
 
 ## 6. Open design points
 
@@ -352,3 +356,45 @@ Seeded defects of this round (one at a time): trust not compared; the size confi
 under the cap; Copy command and Rerun offered for a cut command; the same forwarded; mouse
 modes on the primary screen; the toggle always offered; typing does not jump; the blink of
 an off-screen cursor. All eight failed tests at once.
+
+## 10. Follow-up round after the second review (on `main` with `verification_lost` in place)
+
+1. **A focus report is not typing.** `InputRequest::Send` does not say what made its bytes,
+   so the view derives it: a send that ends with the encoder's own focus report
+   (`console_input::encode_focus`), while the session has focus reports on, is a report and
+   does not return the pane to the bottom. Mouse reports need no test of their own: they
+   are sent on the alt screen only. Requested from `console_ui::input`: a kind on
+   `InputRequest::Send` (`Key`, `Text`, `Paste`, `Mouse`, `Focus`), so that the kind is
+   stated instead of derived.
+2. **From the chrome, only text is typing** (`view::types_text`): a printable key, alone or
+   with Shift, and a paste go to the terminal with the focus. Chords with Control, Alt or
+   the platform key, a modified Enter, and keys that type nothing do nothing there.
+   Text typed with AltGr or Option counts as a chord there.
+3. **Trust, in place.** The trust tests assert the in-place path: no request goes out, no
+   revision changes, the view stays live, and the frame after the delta shows "unverified".
+   A status line (`trust_status_id`, a status node named by its text) gives the reason from
+   `DocumentView::verification_lost` while the model has it; after a reconnect answered with
+   a snapshot the lasting reason is the session's info, which the wiring package supplies.
+   `trust_epoch` is not added to the reuse key: the label itself is compared for every
+   block on screen at every frame, which is stricter, and nothing else is derived from a
+   label.
+4. **Remembering blocks costs O(1) amortised.** A full list is tidied at most once per
+   `max_blocks / 2` ids and otherwise drops its oldest id;
+   `SessionViewStats::premeasure_queue_steps` counts the work, and a test holds it to three
+   steps per id in the worst case (a full document whose blocks keep changing).
+
+Expectation changed in this round:
+
+| Test | Was | Is | Why |
+|---|---|---|---|
+| `rules::typing_on_a_block_header_goes_to_the_terminal` | `up` and `ctrl-c` on a header were sent to the session (`ESC [ A`, `0x03`) and moved the focus | they send nothing and leave the focus; a shifted letter and a paste are delivered | lead's decision: from the chrome only text is typing; Control+C on a header must not interrupt the shell |
+| `rules::verification_lost_downgrades_every_header_on_screen` | passed by either path (forced snapshot or in place) | asserts the in-place path: no request, same revisions, live, reason in the status line | `main` applies the op in place |
+
+Seeded defects of this round: a focus report counted as typing; chords forwarded from the
+chrome; keys without text forwarded; the list tidied on every push. The second and the
+fourth passed all tests at first; a unit case with platform-reported text for chords and a
+worst-case phase in the cost test were added, and all four fail now.
+
+Deviations that stand: plain End is the shell's key (Shift+End and typing return to the
+bottom; differs from §7.2's wording); no mouse reports outside the alt screen; F6 leaves the
+terminal for the block chrome.
