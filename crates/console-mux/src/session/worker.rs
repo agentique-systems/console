@@ -22,7 +22,7 @@ use super::launch::{LaunchDeps, launch};
 use super::pty::{PtyControl, SpawnedPty};
 use super::runtime::{RuntimeInner, ThreadGuard};
 use super::types::{
-    FailureReason, SessionConfig, SessionCwd, SessionInfo, SessionLimits, SessionSink,
+    FailureReason, SessionConfig, SessionCwd, SessionInfo, SessionLimits, SessionSink, StartOptions,
 };
 use super::verify::{SessionVerification, VerifierSlot};
 
@@ -418,6 +418,7 @@ pub(crate) fn run(
     shared: Arc<Shared>,
     runtime: Arc<RuntimeInner>,
     config: SessionConfig,
+    options: StartOptions,
     sink: Box<dyn SessionSink>,
 ) {
     let size = shared.info().size;
@@ -491,7 +492,7 @@ pub(crate) fn run(
         stale_engine_deadline: None,
         stale_sink_deadline: None,
     };
-    worker.start(&config);
+    worker.start(&config, options);
     drop(config);
     worker.serve();
 }
@@ -569,13 +570,14 @@ impl Worker {
 
     /// `Creating` → `Running` or `Failed` (spec §6.2): starts the program and the session's
     /// other threads.
-    fn start(&mut self, config: &SessionConfig) {
+    fn start(&mut self, config: &SessionConfig, options: StartOptions) {
         let runtime = Arc::clone(&self.runtime);
         let deps = LaunchDeps {
             pty: runtime.pty.as_ref(),
             login_env: runtime.login_env.as_ref(),
             verifier: runtime.verifier.as_ref(),
             console_version: &runtime.console_version,
+            shell_integration: options.shell_integration,
         };
         let failure = match launch(config, self.size, &deps) {
             Ok(launched) => {
