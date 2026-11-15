@@ -391,6 +391,17 @@ fn the_generated_sessions_reach_every_path() {
 proptest! {
     #![proptest_config(ProptestConfig { cases: super::cases(1500), ..ProptestConfig::default() })]
 
+    /// 1,500 sessions by default (times `PUBLISH_TEST_SCALE`), after the saved seeds.
+    ///
+    /// The views are judged on what they are told as well as on where they end: a stream
+    /// that claims the cursor for a closed block, or leaves a claim standing, fails at once
+    /// (`Client::note_cursors`). Comparing end states alone let 17,000 sessions pass a
+    /// publisher that announced a closed block with the cursor whenever a block closed
+    /// during a synchronized update: the end of the update withdrew the claim, and only a
+    /// re-layout result built in between and sent after the withdrawal left a difference
+    /// at the end (a block closing and a width change taking effect within one update, and a
+    /// re-layout still unsent when it ends). Following the claims finds the fault in about
+    /// 30 cases.
     #[test]
     fn every_view_accepts_everything_and_converges_to_the_engine(
         limits in limits(),
@@ -474,9 +485,20 @@ fn smallest_limits() -> PublisherLimits {
 
 #[test]
 fn a_block_that_closes_during_a_synchronized_update_does_not_keep_the_cursor() {
-    // Found by the property on `main`. A command runs; a synchronized update starts; the
-    // verifier gives up, which ends the command and closes its blocks while the update is
-    // still open. The block that held the cursor is closed now, and no block holds it.
+    // Found by the property on `main` (seed in `proptest-regressions`). A command runs; a
+    // synchronized update starts; client 0 changes its width (no debounce); the verifier
+    // gives up, which ends the command and closes its blocks while the update is still open.
+    // What `main` sent client 0, traced:
+    //   delta 9:  rows (cols 20) + block_changed(finished) of the command block, both with
+    //             the cursor: the announced cursor stood (synchronized update) on a block
+    //             that had closed.
+    //   tick:     the width takes effect; the re-layout reads the block's metadata, cursor
+    //             included, and keeps it until it fills a delta.
+    //   delta 11: the update ends, the cursor is read again (none): block_changed without it.
+    //   delta 12: the re-layout result from the tick: block_changed with the cursor again.
+    // The view ended with the cursor on a closed block; the engine has none. Fixed by: the
+    // announced cursor goes when its block closes, and only an open block's metadata
+    // carries it, so nothing built earlier and sent later can claim it.
     let feed = |text: String| Step::Feed(Bytes(text.into_bytes()));
     let steps = vec![
         feed("a".into()),
@@ -498,5 +520,29 @@ fn a_block_that_closes_during_a_synchronized_update_does_not_keep_the_cursor() {
     ] {
         run(smallest_limits(), steps.clone(), driver);
         run(PublisherLimits::default(), steps.clone(), driver);
+    }
+}
+
+#[test]
+fn a_block_that_closes_while_the_cursor_stands_is_announced_without_it() {
+    // The first half of the fault above, with the default limits: the shortest case the
+    // property finds against `main` once the test client follows every claim of the cursor
+    // (after 29 cases). The command block holds the cursor; a synchronized update starts; the
+    // next prompt closes the command block while the update is open. The delta that closes
+    // it must not say that it holds the cursor (on `main` it did, and only the end of the
+    // update withdrew it).
+    let feed = |text: String| Step::Feed(Bytes(text.into_bytes()));
+    let command = [o("A"), "$ ".into(), o("B"), "make\r\n".into(), o("C")].concat();
+    let steps = vec![
+        feed("0".into()),
+        feed(command.clone()),
+        Step::Frame(0),
+        feed("\x1b[?2026h".into()),
+        feed(command),
+    ];
+    let hold = Driver { skip_empty: true, through_access: true, hold: true };
+    for driver in [Driver::default(), hold] {
+        run(PublisherLimits::default(), steps.clone(), driver);
+        run(smallest_limits(), steps.clone(), driver);
     }
 }
