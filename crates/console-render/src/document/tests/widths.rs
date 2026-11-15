@@ -101,37 +101,6 @@ fn the_active_blocks_rows_are_the_ptys() {
     assert_eq!(view.sync_state(), SyncState::Live);
 }
 
-/// "The active block" at the moment a delta closes it: a `rows` op is judged against the
-/// lifecycle its block has when the whole delta has been applied. In the closing delta the
-/// block is therefore a closed block for every `rows` op, before or after the
-/// `block_changed`.
-#[test]
-fn in_the_delta_that_closes_a_block_its_rows_are_judged_as_a_closed_blocks() {
-    for rows_first in [false, true] {
-        let mut view = two_blocks();
-        // The last output at the PTY's width (revision 2), the block finished and laid out
-        // for the view's 80 columns (revision 3, five rows), and those rows in a patch that
-        // stands alone.
-        let last_output = rows_op(2, 2, 2, rows_of(2, 2..3), 3);
-        let finished = changed(pb::BlockInfo { revision: 3, ..info(2, 5) });
-        let pushed = at_cols(COLS, rows_from(2, 3, 3, 0, rows_of(7, 0..5), 5));
-        let ops = if rows_first {
-            vec![last_output, pushed, finished]
-        } else {
-            vec![last_output, finished, pushed]
-        };
-        apply(&mut view, ops);
-        assert!(view.block(bid(2)).unwrap().lifecycle.is_closed());
-        // The PTY-width rows are not kept (counted), the rows at the view's width are: no
-        // row of the block is missing, so no frame shows it blank.
-        assert_eq!(view.stats().discarded_row_deltas, 1, "rows first: {rows_first}");
-        assert_eq!(texts(&view, 2, 0..5), ["b7r0", "b7r1", "b7r2", "b7r3", "b7r4"]);
-        let plan = view.frame(T0, 0);
-        assert_eq!(plan.visible[1].loaded.len(), 5);
-        assert!(plan.requests.is_empty(), "{:?}", plan.requests);
-    }
-}
-
 /// The lifecycle a delta leaves a block with is the one its last `block_changed` states,
 /// unless that op is skipped as outdated. Rows that were stored for a lifecycle the block
 /// did not end up with are not kept.
@@ -376,41 +345,13 @@ fn counts_of_a_snapshot_are_for_the_width_it_was_asked_with() {
 }
 
 #[test]
-fn after_a_width_change_the_counts_are_stale_until_the_daemon_announced_them_again() {
-    let (mut daemon, mut view, mut sent) = counted();
-    view.set_layout(40, ROW, key_for(40, ROW));
-    assert_eq!(view.layout_cols(), 0, "the counts are 80 columns' counts");
-    assert_eq!(view.subscribe_request().layout_cols, 0);
-    // Back to 80 before anything else happened: they are valid again.
-    view.set_layout(80, ROW, key_for(80, ROW));
-    assert_eq!(view.layout_cols(), 80);
-
-    // To 40 for good. The frame tells the daemon; its answer alone changes no count.
-    view.set_layout(40, ROW, key_for(40, ROW));
-    let requests = view.frame(T0, 0).requests;
-    let windows = window_requests(&requests);
-    let [window] = windows.as_slice() else { panic!("expected one window request") };
-    assert_eq!(window.cols, 40);
-    let response = daemon.set_window(window);
-    view.apply_window_response(window, &response).unwrap();
-    assert_eq!(view.layout_cols(), 0);
-    // The daemon announces every closed block again, with the counts of 40 columns.
-    assert_eq!(daemon.announcements, 1);
-    deliver(&mut view, &daemon, &mut sent);
-    assert_eq!(view.layout_cols(), 40);
-    assert_eq!(view.block(order(&view)[0]).unwrap().row_count, 6);
-    for request in fetches(&requests) {
-        view.apply_rows(T0, &request, &daemon.rows(&request).unwrap()).unwrap();
-    }
-    converse(&mut view, &mut daemon, &mut sent);
-    assert_matches(&view, &daemon, true);
-}
-
-#[test]
 fn fetching_every_closed_blocks_rows_makes_the_counts_valid_too() {
     let (mut daemon, mut view, _) = counted();
     view.set_layout(40, ROW, key_for(40, ROW));
-    // Only the rows are answered: the window response and the announcement are under way.
+    // The daemon has the new width (a closed block's rows at a width wait until it has),
+    // and only the rows are answered: the window response and the announcement are under
+    // way.
+    daemon.cols = 40;
     let mut asked = 0;
     for _ in 0..8 {
         let requests = fetches(&view.frame(T0, 0).requests);
@@ -430,33 +371,6 @@ fn fetching_every_closed_blocks_rows_makes_the_counts_valid_too() {
         (view.block(ids[0]).unwrap().row_count, view.block(ids[1]).unwrap().row_count),
         (6, 8)
     );
-    daemon.cols = 40;
-    assert_matches(&view, &daemon, true);
-}
-
-/// Found by the convergence property. The daemon says a count once per width change it
-/// sees: a count that arrives for a width the view has left for a moment is that width's
-/// count all the same, and must be there when the view is back.
-#[test]
-fn counts_announced_for_a_width_the_view_left_for_a_moment_are_kept() {
-    let (mut daemon, mut view, mut sent) = counted();
-    let first = order(&view)[0];
-    view.set_layout(40, ROW, key_for(40, ROW));
-    let requests = view.frame(T0, 0).requests;
-    let window = window_requests(&requests).remove(0);
-    let response = daemon.set_window(&window);
-    view.apply_window_response(&window, &response).unwrap();
-    // The pane is 80 columns wide again before the announcement arrives, and no frame
-    // runs: the daemon is not told.
-    view.set_layout(80, ROW, key_for(80, ROW));
-    deliver(&mut view, &daemon, &mut sent);
-    assert_eq!(view.block(first).unwrap().row_count, 6, "the count of 40 columns");
-    assert_eq!(view.layout_cols(), 0, "not the counts of the 80 columns the view has now");
-    // Back at 40. The daemon never saw the view leave: it announces nothing again.
-    view.set_layout(40, ROW, key_for(40, ROW));
-    assert_eq!(view.layout_cols(), 40);
-    converse(&mut view, &mut daemon, &mut sent);
-    assert_eq!(daemon.announcements, 1);
     assert_matches(&view, &daemon, true);
 }
 
@@ -506,31 +420,6 @@ fn a_reconnect_with_stale_counts_says_so_and_gets_them_announced() {
     assert_matches(&view, &daemon, true);
 }
 
-/// The daemon may answer a subscribe request and later start a snapshot under the same
-/// request (contract C-1.4: the subscriber fell behind the delta log, or its width changed
-/// while paging). Its counts are for the width the daemon has for the subscriber then,
-/// which the view knows from its window responses, not for the subscribe request's.
-#[test]
-fn a_snapshot_the_daemon_starts_later_is_counted_for_the_width_in_effect() {
-    let (mut daemon, mut view, _) = counted();
-    view.set_layout(40, ROW, key_for(40, ROW));
-    let requests = view.frame(T0, 0).requests;
-    let window = window_requests(&requests).remove(0);
-    let response = daemon.set_window(&window);
-    view.apply_window_response(&window, &response).unwrap();
-    assert_eq!(view.layout_cols(), 0);
-    // Instead of the deltas that announce the closed blocks, the daemon sends the document
-    // as it is for 40 columns, in two pages, started over once.
-    let blocks: Vec<pb::BlockInfo> = daemon.blocks.iter().map(|b| at_width(&b.info, 40)).collect();
-    let first = page(daemon.seq, 0, 3, blocks[..1].to_vec(), true);
-    view.apply_subscribe(&first).unwrap();
-    view.apply_subscribe(&first).unwrap();
-    view.apply_subscribe(&page(daemon.seq, 1, 3, blocks[1..].to_vec(), false)).unwrap();
-    assert_eq!(view.layout_cols(), 40);
-    assert_matches(&view, &daemon, true);
-    view.validate().unwrap();
-}
-
 #[test]
 fn a_block_closed_at_the_daemons_old_width_is_counted_for_that_width() {
     let (mut daemon, mut view, mut sent) = counted();
@@ -546,4 +435,140 @@ fn a_block_closed_at_the_daemons_old_width_is_counted_for_that_width() {
     assert_eq!(view.layout_cols(), 0);
     view.set_layout(80, ROW, key_for(80, ROW));
     assert_eq!(view.layout_cols(), 80, "every count, the new block's too, is for 80");
+}
+
+/// After a width change the counts are the old width's. The daemon confirms the new width
+/// at once and applies it later (it debounces), and nothing on the wire says when: so what
+/// it announces afterwards is not taken for the new width's count. Only rows are (a count
+/// that comes with rows is for their width), and a new subscription.
+#[test]
+fn after_a_width_change_announced_counts_are_not_taken_for_the_new_width() {
+    let (mut daemon, mut view, mut sent) = counted();
+    view.set_layout(40, ROW, key_for(40, ROW));
+    assert_eq!(view.layout_cols(), 0, "the counts are 80 columns' counts");
+    assert_eq!(view.subscribe_request().layout_cols, 0);
+    // Back to 80 before a frame told the daemon anything: they are valid again.
+    view.set_layout(80, ROW, key_for(80, ROW));
+    assert_eq!(view.layout_cols(), 80);
+
+    // To 40 for good. The frame tells the daemon, which confirms the width.
+    view.set_layout(40, ROW, key_for(40, ROW));
+    let requests = view.frame(T0, 0).requests;
+    let windows = window_requests(&requests);
+    let [window] = windows.as_slice() else { panic!("expected one window request") };
+    assert_eq!(window.cols, 40);
+    let response = daemon.set_window(window);
+    assert_eq!(response.cols, 40);
+    view.apply_window_response(window, &response).unwrap();
+    assert_eq!(view.layout_cols(), 0);
+
+    // Before the daemon applies the width, the active block finishes: it is announced
+    // with the count of 80 columns (2 rows), after the response that said 40.
+    daemon.finish(2);
+    daemon.flush();
+    deliver(&mut view, &daemon, &mut sent);
+    let closed = order(&view)[2];
+    assert_eq!(view.block(closed).unwrap().row_count, 2);
+    // A view that took the response's word would now say that every count is for 40
+    // columns once the other two blocks have been announced again. It says nothing of
+    // the kind, and a reconnect in this state asks for every count.
+    assert_eq!(view.layout_cols(), 0);
+    daemon.settle();
+    assert_eq!(daemon.announcements, 1);
+    deliver(&mut view, &daemon, &mut sent);
+    assert_eq!(view.block(closed).unwrap().row_count, 4, "the count of 40 columns");
+    assert_eq!(view.layout_cols(), 0, "right now, but not known to be");
+    view.connection_reset();
+    let request = subscribe_of(&mut view);
+    assert_eq!((request.cols, request.layout_cols), (40, 0));
+
+    // The daemon announces every closed block for the subscription's width, which holds
+    // from its first answer on: now the counts are known to be for 40 columns.
+    let (responses, resume) = daemon.subscribe(&request, 8);
+    assert!(!responses[0].snapshot);
+    view.apply_subscribe(&responses[0]).unwrap();
+    sent = resume;
+    assert_eq!(daemon.announcements, 2);
+    deliver(&mut view, &daemon, &mut sent);
+    assert_eq!(view.layout_cols(), 40);
+    converse(&mut view, &mut daemon, &mut sent);
+    assert_matches(&view, &daemon, true);
+    assert_eq!(view.layout_cols(), 40);
+}
+
+/// The same when the window responses never reach the view: it never depended on them.
+#[test]
+fn counts_are_not_claimed_for_a_new_width_without_a_window_response_either() {
+    let (mut daemon, mut view, mut sent) = counted();
+    view.set_layout(40, ROW, key_for(40, ROW));
+    let requests = view.frame(T0, 0).requests;
+    let window = window_requests(&requests).remove(0);
+    daemon.set_window(&window);
+    daemon.finish(2);
+    daemon.flush();
+    daemon.settle();
+    deliver(&mut view, &daemon, &mut sent);
+    assert_eq!(view.layout_cols(), 0);
+    assert_eq!(view.subscribe_request().layout_cols, 0);
+}
+
+/// Found by the convergence property. The daemon says a count once per width change it
+/// sees: a count that arrives for a width the view has left for a moment is taken, value
+/// and all, and is right when the view is back, though the view does not claim so.
+#[test]
+fn counts_announced_for_a_width_the_view_left_for_a_moment_are_kept() {
+    let (mut daemon, mut view, mut sent) = counted();
+    let first = order(&view)[0];
+    view.set_layout(40, ROW, key_for(40, ROW));
+    let requests = view.frame(T0, 0).requests;
+    let window = window_requests(&requests).remove(0);
+    let response = daemon.set_window(&window);
+    view.apply_window_response(&window, &response).unwrap();
+    daemon.settle();
+    // The pane is 80 columns wide again before the announcement arrives, and no frame
+    // runs: the daemon is not told.
+    view.set_layout(80, ROW, key_for(80, ROW));
+    deliver(&mut view, &daemon, &mut sent);
+    assert_eq!(view.block(first).unwrap().row_count, 6, "the count of 40 columns");
+    assert_eq!(view.layout_cols(), 0, "not the counts of the 80 columns the view has now");
+    // Back at 40. The daemon never saw the view leave: it announces nothing again.
+    view.set_layout(40, ROW, key_for(40, ROW));
+    converse(&mut view, &mut daemon, &mut sent);
+    assert_eq!(daemon.announcements, 1);
+    assert_matches(&view, &daemon, true);
+}
+
+/// The daemon may answer a subscribe request and later start a snapshot under the same
+/// request (contract C-1.4: the subscriber fell behind the delta log, or its width changed
+/// while paging). Its counts are for the subscription's width as long as the view has asked
+/// for no other; after that the view cannot know which width the snapshot was made for.
+#[test]
+fn a_snapshot_the_daemon_starts_later_is_counted_for_the_width_the_view_knows() {
+    let (daemon, mut view, _) = counted();
+    let blocks = |cols: u32| -> Vec<pb::BlockInfo> {
+        daemon.blocks.iter().map(|block| at_width(&block.info, cols)).collect()
+    };
+    // No width change since the subscription: a snapshot in two pages, started over once.
+    let first = page(daemon.seq, 0, 3, blocks(80)[..1].to_vec(), true);
+    view.apply_subscribe(&first).unwrap();
+    view.apply_subscribe(&first).unwrap();
+    view.apply_subscribe(&page(daemon.seq, 1, 3, blocks(80)[1..].to_vec(), false)).unwrap();
+    assert_eq!(view.layout_cols(), 80);
+
+    // The view asks for 40 columns; then such a snapshot arrives. It may be the document
+    // at 80 columns or at 40.
+    view.set_layout(40, ROW, key_for(40, ROW));
+    assert_eq!(window_requests(&view.frame(T0, 0).requests).len(), 1);
+    view.apply_subscribe(&snapshot(daemon.seq, blocks(40))).unwrap();
+    assert_eq!(view.layout_cols(), 0);
+    view.set_layout(80, ROW, key_for(80, ROW));
+    assert_eq!(view.layout_cols(), 0);
+    view.validate().unwrap();
+}
+
+/// A snapshot the view did not ask for at all says nothing about a width.
+#[test]
+fn a_response_the_view_did_not_ask_for_is_counted_for_no_width() {
+    let view = subscribed(0, vec![info(1, 4)]);
+    assert_eq!(view.layout_cols(), 0);
 }

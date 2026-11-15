@@ -50,6 +50,7 @@ fn info(n: u64, kind: BlockKind, lifecycle: pb::BlockLifecycle, rows: u64) -> pb
             ..Default::default()
         }),
         cursor: None,
+        fallback_text: None,
     }
 }
 

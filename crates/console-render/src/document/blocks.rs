@@ -24,6 +24,10 @@ use super::types::BlockView;
 #[derive(Debug)]
 pub(super) struct BlockState {
     pub view: BlockView,
+    /// The block's fallback text (contract C-1.5, spec §8.2), bounded and sanitised by
+    /// `wire::fallback_text`. It is part of the blocks' strings budget: replace it with
+    /// [`BlockTable::set_view`] only.
+    pub fallback: Option<Box<str>>,
     /// The user's choice of how the block is shown (spec §4.6): `Some(true)` collapsed,
     /// `Some(false)` expanded, `None` the automatic rule.
     pub collapse: Option<bool>,
@@ -44,15 +48,30 @@ impl BlockState {
     /// A block the user has not touched and the UI has not measured, whose row count is for
     /// a width of `counted` columns (0: unknown, or the PTY's).
     pub(super) fn new(view: BlockView, counted: u32) -> Self {
-        Self { view, collapse: None, chrome: 0, chrome_measured: false, counted }
+        Self { view, fallback: None, collapse: None, chrome: 0, chrome_measured: false, counted }
+    }
+
+    /// The width in columns the block's row count is for; 0 when unknown or the PTY's.
+    pub(super) fn counted(&self) -> u32 {
+        self.counted
+    }
+
+    /// Heap bytes the block's strings hold: its metadata's and its fallback text.
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.view.heap_bytes() + self.fallback.as_deref().map_or(0, str::len)
     }
 }
 
-/// Makes `view` fit a strings budget of which `used` bytes are taken: when it does not fit,
-/// its command text and working directory are dropped and flagged. Returns the bytes the
-/// view holds afterwards.
-pub(super) fn fit(view: &mut BlockView, used: usize, budget: usize) -> usize {
-    let bytes = view.heap_bytes();
+/// Makes `view` and its fallback text fit a strings budget of which `used` bytes are taken:
+/// when they do not fit, the command text, the working directory, and the fallback text are
+/// dropped and flagged. Returns the bytes the two hold afterwards.
+pub(super) fn fit(
+    view: &mut BlockView,
+    fallback: &mut Option<Box<str>>,
+    used: usize,
+    budget: usize,
+) -> usize {
+    let bytes = view.heap_bytes() + fallback.as_deref().map_or(0, str::len);
     if used.saturating_add(bytes) <= budget {
         return bytes;
     }
@@ -60,6 +79,7 @@ pub(super) fn fit(view: &mut BlockView, used: usize, budget: usize) -> usize {
         view.truncated.command |= meta.command.take().is_some();
         view.truncated.cwd |= meta.cwd.take().is_some();
     }
+    view.truncated.fallback_text |= fallback.take().is_some();
     view.heap_bytes()
 }
 
@@ -161,24 +181,32 @@ impl BlockTable {
         self.map.get(&id)
     }
 
-    /// Mutable access for changes that leave the block's strings and its lifecycle alone
-    /// (revision, counts, cursor, the user's collapse choice, chrome). Metadata is replaced
+    /// Mutable access for changes that leave the block's strings (its fallback text
+    /// included) and its lifecycle alone (revision, counts, cursor, the user's collapse
+    /// choice, chrome). Metadata is replaced
     /// with [`Self::set_view`]: the lifecycle is part of the per-width counts.
     pub(super) fn get_mut(&mut self, id: BlockId) -> Option<&mut BlockState> {
         self.visit();
         self.map.get_mut(&id)
     }
 
-    /// Replaces a block's metadata, within the strings budget; its row count is for a width
-    /// of `counted` columns. Returns false when the block is not in the table.
-    pub(super) fn set_view(&mut self, mut view: BlockView, counted: u32) -> bool {
+    /// Replaces a block's metadata and fallback text, within the strings budget; its row
+    /// count is for a width of `counted` columns. Returns false when the block is not in the
+    /// table.
+    pub(super) fn set_view(
+        &mut self,
+        mut view: BlockView,
+        mut fallback: Option<Box<str>>,
+        counted: u32,
+    ) -> bool {
         self.visit();
         let Some(state) = self.map.get_mut(&view.id) else { return false };
-        let others = self.heap_bytes - state.view.heap_bytes();
-        self.heap_bytes = others + fit(&mut view, others, self.budget);
+        let others = self.heap_bytes - state.heap_bytes();
+        self.heap_bytes = others + fit(&mut view, &mut fallback, others, self.budget);
         let before = (state.view.lifecycle.is_closed(), state.counted);
         let after = (view.lifecycle.is_closed(), counted);
         state.view = view;
+        state.fallback = fallback;
         state.counted = counted;
         self.uncount(before.0, before.1);
         self.count(after.0, after.1);
@@ -202,10 +230,10 @@ impl BlockTable {
     pub(super) fn insert(&mut self, mut state: BlockState) {
         self.visit();
         if let Some(old) = self.map.remove(&state.view.id) {
-            self.heap_bytes -= old.view.heap_bytes();
+            self.heap_bytes -= old.heap_bytes();
             self.uncount(old.view.lifecycle.is_closed(), old.counted);
         }
-        self.heap_bytes += fit(&mut state.view, self.heap_bytes, self.budget);
+        self.heap_bytes += fit(&mut state.view, &mut state.fallback, self.heap_bytes, self.budget);
         self.count(state.view.lifecycle.is_closed(), state.counted);
         self.map.insert(state.view.id, state);
     }
@@ -213,7 +241,7 @@ impl BlockTable {
     pub(super) fn remove(&mut self, id: BlockId) -> Option<BlockState> {
         self.visit();
         let state = self.map.remove(&id)?;
-        self.heap_bytes -= state.view.heap_bytes();
+        self.heap_bytes -= state.heap_bytes();
         self.uncount(state.view.lifecycle.is_closed(), state.counted);
         Some(state)
     }
@@ -261,7 +289,7 @@ impl BlockTable {
     /// The byte count recomputed from the blocks; for tests.
     #[cfg(test)]
     pub(super) fn recount(&self) -> usize {
-        self.map.values().map(|state| state.view.heap_bytes()).sum()
+        self.map.values().map(BlockState::heap_bytes).sum()
     }
 
     /// Checks the per-width counts against the blocks; for tests.

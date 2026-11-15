@@ -347,9 +347,9 @@ mod wire;
 pub use types::{
     AltScreenView, BlockView, ColorData, CursorData, CursorShapeData, DeltaOutcome,
     FETCH_RETRY_BASE, FETCH_RETRY_MAX, FramePlan, MAX_ALT_SCREEN_ROWS, MAX_COLS, MAX_COMMAND_BYTES,
-    MAX_KIND_ID_BYTES, MAX_PATH_BYTES, MAX_ROW_BYTES, MAX_SNAPSHOT_RESTARTS, MemoryReport, Request,
-    RowData, RunData, SyncState, Truncated, VerificationLostReason, ViewError, ViewLimits,
-    ViewStats, VisibleRows,
+    MAX_FALLBACK_TEXT_BYTES, MAX_KIND_ID_BYTES, MAX_PATH_BYTES, MAX_ROW_BYTES,
+    MAX_SNAPSHOT_RESTARTS, MemoryReport, Request, RowData, RunData, SyncState, Truncated,
+    VerificationLostReason, ViewError, ViewLimits, ViewStats, VisibleRows,
 };
 pub use view::DocumentView;
 

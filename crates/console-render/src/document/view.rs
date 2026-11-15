@@ -65,6 +65,8 @@ struct PendingSnapshot {
     /// The page that must come next.
     next_page: u32,
     blocks: Vec<BlockView>,
+    /// The fallback text of each block of `blocks`, in the same order.
+    fallbacks: Vec<Option<Box<str>>>,
     seen: HashSet<BlockId>,
     /// Bytes of `blocks`.
     bytes: usize,
@@ -104,9 +106,10 @@ struct Damped {
 enum Op {
     Open {
         view: BlockView,
+        fallback: Option<Box<str>>,
         after: Option<BlockId>,
     },
-    Change(BlockView),
+    Change(BlockView, Option<Box<str>>),
     Remove(BlockId),
     Rows {
         block: BlockId,
@@ -152,8 +155,16 @@ struct Pass {
     /// lifecycle: true for closed. This is the lifecycle the block has when the delta has
     /// been applied, and the one its `rows` ops are judged against (contract C-1.4).
     closes: HashMap<BlockId, bool>,
-    /// The blocks whose rows this delta stored, with the width they are laid out for.
+    /// The blocks a `rows` op of this delta was applied to, with the op's width: the width
+    /// the rows the view holds for the block are laid out for, as the op left them. The
+    /// width of a patch speaks for the whole block, also for the rows it does not list.
     stored: HashMap<BlockId, u32>,
+    /// Whether each block a `block_changed` of this delta was applied to was closed before
+    /// the delta.
+    was_closed: HashMap<BlockId, bool>,
+    /// The blocks a `block_changed` of this delta gave another row count at the revision
+    /// they had: the same content laid out anew.
+    reflowed: HashSet<BlockId>,
 }
 
 /// The width a block is laid out at (contract C-1.4): the view's for a closed block, the
@@ -321,10 +332,13 @@ pub struct DocumentView {
     /// The width a window response gave in place of a wider one that was asked for. A wider
     /// width is not asked for again on this connection.
     cols_cap: Option<u32>,
-    /// The width the daemon lays closed blocks out at for this subscriber, as its responses
-    /// so far say: the width of the subscribe request it answered, then the width of every
-    /// window response. 0 while unknown. The row counts of closed blocks that arrive are for
-    /// this width.
+    /// The width the daemon lays closed blocks out at for this subscriber, when the view
+    /// knows it; 0 when it does not. It is the width of the subscribe request the daemon
+    /// answered, from the first answer on and for as long as the view has asked for no
+    /// other width on this connection. A window request with another width makes it
+    /// unknown until the next subscribe request is answered: the daemon applies a new width
+    /// some time after it has confirmed it (it debounces), and nothing on the wire says
+    /// when. The row counts of closed blocks that arrive are for this width.
     daemon_cols: u32,
     /// The width of the subscribe request that has no answer yet.
     subscribe_cols: Option<u32>,
@@ -565,6 +579,39 @@ impl DocumentView {
     #[must_use]
     pub fn row(&self, block: BlockId, row: u64) -> Option<&RowData> {
         self.cache.get(block, row)
+    }
+
+    /// The fallback text of a block (contract C-1.5, spec §8.2): plain text for a client
+    /// that does not know the block's kind or schema version, to show in the error block.
+    /// `None` when the daemon sent none (the kinds whose content is their rows), and for an
+    /// unknown block.
+    ///
+    /// It is the daemon's text within the contract's bounds whatever the daemon sent: at
+    /// most [`MAX_FALLBACK_TEXT_BYTES`](super::MAX_FALLBACK_TEXT_BYTES) bytes, cut on a
+    /// character boundary, and without control characters other than newline and tab;
+    /// [`Truncated::fallback_text`](super::Truncated::fallback_text) says when that changed
+    /// it, or when the strings budget left no room for it. It follows the wire: every
+    /// `block_changed` and every snapshot replaces it, and one without the field takes it
+    /// away. It lives beside [`BlockView`], not in it, because `console-ui` builds
+    /// `BlockView` values field by field; [`VisibleRows::fallback_text`] carries it for
+    /// the blocks of a frame. It changes with the block's revision or without, like the
+    /// rest of the metadata: a UI that keeps content derived from it compares the text.
+    #[must_use]
+    pub fn fallback_text(&self, block: BlockId) -> Option<&str> {
+        self.blocks.get(block)?.fallback.as_deref()
+    }
+
+    /// `Some` while the view has given up ([`SyncState::Failed`]), with the refusal that
+    /// made it: it asks for nothing and takes no subscribe response. The transport ends
+    /// this with [`connection_reset`](Self::connection_reset), on the connection it has or
+    /// on a new one; the next [`frame`](Self::frame) then subscribes again. Unlike
+    /// [`sync_state`](Self::sync_state) this copies nothing. O(1).
+    #[must_use]
+    pub fn failure(&self) -> Option<&ViewError> {
+        match &self.link {
+            Link::Failed(reason) => Some(reason),
+            Link::NeedSubscribe | Link::Awaiting | Link::Live => None,
+        }
     }
 
     /// The cursor of a block, when it holds one. At most one block does: when the daemon
@@ -842,15 +889,11 @@ impl DocumentView {
         }
         // The first answer to a subscribe request: the daemon has taken the request, and
         // from here on in the stream it lays this subscriber's closed blocks out at the
-        // request's width, until a window response names another. Further pages, and a
+        // request's width, until the view asks for another one. Further pages, and a
         // snapshot the daemon starts (over) later under the same request, change nothing
-        // about that: a width the view asked for meanwhile is known from its window
-        // response. (A response the view did not ask for, while it knows no width of the
-        // daemon's, is taken to be for the width the view has.)
+        // about that. A response the view did not ask for says nothing about a width.
         if let Some(cols) = self.subscribe_cols.take() {
             self.daemon_cols = cols;
-        } else if self.daemon_cols == 0 {
-            self.daemon_cols = self.cols;
         }
         if !response.snapshot {
             // A replay continues the conversation the view was in: its labels stand, and so
@@ -896,6 +939,7 @@ impl DocumentView {
                 total_blocks: response.total_blocks,
                 next_page: 0,
                 blocks: Vec::new(),
+                fallbacks: Vec::new(),
                 seen: HashSet::new(),
                 bytes: 0,
                 strings: 0,
@@ -918,16 +962,18 @@ impl DocumentView {
         }
         pending.blocks.reserve(response.blocks.len());
         for info in &response.blocks {
-            let mut view = wire::block_view(info)?;
+            let (mut view, mut fallback) = wire::block(info)?;
             if !pending.seen.insert(view.id) {
                 return Err(ViewError::DuplicateBlock(view.id));
             }
             // The same strings budget as the block table's: what is cut here is what the
             // table would cut when the snapshot is installed.
-            let strings = blocks::fit(&mut view, pending.strings, self.limits.block_string_bytes);
+            let budget = self.limits.block_string_bytes;
+            let strings = blocks::fit(&mut view, &mut fallback, pending.strings, budget);
             pending.strings += strings;
-            pending.bytes += size_of::<BlockView>() + strings;
+            pending.bytes += size_of::<BlockView>() + size_of::<Option<Box<str>>>() + strings;
             pending.blocks.push(view);
+            pending.fallbacks.push(fallback);
         }
         if response.more {
             pending.next_page =
@@ -987,7 +1033,7 @@ impl DocumentView {
         let mut relabelled = lifted;
         let mut kept = 0;
 
-        for mut view in snapshot.blocks {
+        for (mut view, fallback) in snapshot.blocks.into_iter().zip(snapshot.fallbacks) {
             clamp_trust(self.lost, &mut self.stats, &mut view);
             let id = view.id;
             let old = old_blocks.get(&id);
@@ -1006,6 +1052,7 @@ impl DocumentView {
             let holds_cursor = view.cursor.is_some();
             // The snapshot's counts are for the width of the request it answers.
             let mut state = BlockState::new(view, if closed { self.daemon_cols } else { 0 });
+            state.fallback = fallback;
             if let Some(old) = old {
                 state.collapse = old.collapse;
                 state.chrome = old.chrome;
@@ -1124,7 +1171,7 @@ impl DocumentView {
         // judged against that one, wherever in the delta they stand.
         for op in &ops {
             match op {
-                Op::Open { view, .. } | Op::Change(view) => {
+                Op::Open { view, .. } | Op::Change(view, _) => {
                     pass.closes.insert(view.id, view.lifecycle.is_closed());
                 }
                 Op::Remove(id) => {
@@ -1139,6 +1186,23 @@ impl DocumentView {
         // Rows that this delta did not bring to the block's new revision are stale.
         for (&id, &rows_revision) in &pass.held {
             if self.blocks.get(id).is_some_and(|state| state.view.revision != rows_revision) {
+                self.cache.drop_block(id);
+            }
+        }
+        // A block that changed between active and closed is laid out at another width
+        // (the PTY's, the view's). The rows the view holds stay only when a `rows` op of
+        // this delta said that they are for the new one (contract C-1.4: a patch's width
+        // speaks for the whole block as the patch leaves it); without one nothing is kept.
+        // The same holds for a block that a `block_changed` gave another row count at the
+        // revision it had.
+        for (&id, &was_closed) in &pass.was_closed {
+            if !pass.stored.contains_key(&id)
+                && (pass.reflowed.contains(&id)
+                    || self
+                        .blocks
+                        .get(id)
+                        .is_some_and(|state| state.view.lifecycle.is_closed() != was_closed))
+            {
                 self.cache.drop_block(id);
             }
         }
@@ -1177,7 +1241,7 @@ impl DocumentView {
                 Some(Wire::BlockOpened(opened)) => {
                     let info =
                         opened.block.as_ref().ok_or(ViewError::Missing("block_opened.block"))?;
-                    let view = wire::block_view(info)?;
+                    let (view, fallback) = wire::block(info)?;
                     let after = wire::opt_block_id("after_block", &opened.after_block)?;
                     if exists(&overlay, view.id) {
                         return Err(ViewError::DuplicateBlock(view.id));
@@ -1192,9 +1256,12 @@ impl DocumentView {
                         return Err(ViewError::TooManyBlocks { limit: self.limits.max_blocks });
                     }
                     overlay.insert(view.id, true);
-                    Op::Open { view, after }
+                    Op::Open { view, fallback, after }
                 }
-                Some(Wire::BlockChanged(info)) => Op::Change(wire::block_view(info)?),
+                Some(Wire::BlockChanged(info)) => {
+                    let (view, fallback) = wire::block(info)?;
+                    Op::Change(view, fallback)
+                }
                 Some(Wire::BlockRemoved(id)) => {
                     let id = wire::block_id("block_removed", id)?;
                     if exists(&overlay, id) {
@@ -1258,7 +1325,7 @@ impl DocumentView {
                     pass.lost = true;
                 }
             },
-            Op::Open { mut view, after } => {
+            Op::Open { mut view, fallback, after } => {
                 clamp_trust(self.lost, &mut self.stats, &mut view);
                 let id = view.id;
                 // `plan` checked that `after` exists and that `id` does not.
@@ -1266,6 +1333,7 @@ impl DocumentView {
                 let holds_cursor = view.cursor.is_some();
                 let counted = if view.lifecycle.is_closed() { self.daemon_cols } else { 0 };
                 let mut state = BlockState::new(view, counted);
+                state.fallback = fallback;
                 refresh_chrome(self.default_chrome.as_ref(), &self.limits, &mut state);
                 let estimate = estimate(&self.limits, &state);
                 if self.index.insert(at, id, state.view.revision, estimate).is_ok() {
@@ -1277,7 +1345,7 @@ impl DocumentView {
                     self.stats.unknown_block_ops += 1;
                 }
             }
-            Op::Change(mut view) => {
+            Op::Change(mut view, fallback) => {
                 let id = view.id;
                 let Some(state) = self.blocks.get(id) else {
                     self.stats.unknown_block_ops += 1;
@@ -1293,20 +1361,32 @@ impl DocumentView {
                 let was_collapsed = Shown::of(&self.limits, state).is_collapsed();
                 let same_revision = view.revision == state.view.revision;
                 let closed = view.lifecycle.is_closed();
-                // Between the active block and a closed one the layout width changes.
-                let flipped = closed != state.view.lifecycle.is_closed();
-                // The count is for the width the daemon lays this subscriber's closed
-                // blocks out at, whether or not that is the view's width now: the daemon
-                // has said it, and will not say it again when the view comes back to that
-                // width without the daemon having seen it leave.
-                let counted = if closed { self.daemon_cols } else { 0 };
+                // Between the active block and a closed one the layout width changes: what
+                // that means for the rows the view holds is decided when the whole delta
+                // has been applied.
+                pass.was_closed.entry(id).or_insert(state.view.lifecycle.is_closed());
                 let reflowed = same_revision && view.row_count != state.view.row_count;
-                if reflowed || (flipped && !pass.stored.contains_key(&id)) {
-                    // The same content laid out anew (another width): every row moved.
-                    self.cache.drop_block(id);
+                // The count is for the width the daemon lays this subscriber's closed
+                // blocks out at, when the view knows it (0: it does not), whether or not
+                // that is the view's width now: the daemon has said it, and will not say
+                // it again when the view comes back to that width without the daemon
+                // having seen it leave. A count that is the one the view holds for its own
+                // width at this revision (it came with rows for that width) is that
+                // width's count still.
+                let own = self.cols != 0 && state.counted() == self.cols;
+                let counted = match closed {
+                    false => 0,
+                    true if same_revision && !reflowed && own => self.cols,
+                    true => self.daemon_cols,
+                };
+                if reflowed {
+                    // The same content laid out anew (another width): every row moved,
+                    // unless a `rows` op of this delta says what the block's rows are.
+                    pass.reflowed.insert(id);
                 }
                 self.cache.truncate(id, view.row_count);
-                self.blocks.set_view(view, counted);
+                // The fallback text is the op's: absent means the block has none.
+                self.blocks.set_view(view, fallback, counted);
                 let Some(state) = self.blocks.get_mut(id) else { return };
                 let recollapsed = was_collapsed != Shown::of(&self.limits, state).is_collapsed();
                 let unmeasure = same_revision && (reflowed || recollapsed);
@@ -1326,6 +1406,8 @@ impl DocumentView {
                 self.cache.drop_block(id);
                 held.remove(&id);
                 pass.stored.remove(&id);
+                pass.was_closed.remove(&id);
+                pass.reflowed.remove(&id);
                 self.cursor_claimed(id, false);
             }
             Op::Rows {
@@ -1357,8 +1439,11 @@ impl DocumentView {
                     self.stats.discarded_row_deltas += 1;
                     if same_revision {
                         // The same content, laid out for a width the view does not use:
-                        // nothing in it is news. What the view holds for its own width
-                        // stands, rows and row count.
+                        // nothing in it is news about the rows. What the view holds for
+                        // its own width stands, rows and row count. The cursor is not a
+                        // matter of rows: it is taken as from any `rows` op.
+                        state.view.cursor = cursor;
+                        self.cursor_claimed(block, cursor.is_some());
                         return;
                     }
                     // A new revision, known only through this op. The rows are not kept, and
@@ -1368,13 +1453,14 @@ impl DocumentView {
                     self.cache.drop_block(block);
                     pass.stored.remove(&block);
                 } else {
-                    // The rows the view holds are of the revision `held` has, and for the
-                    // width of the lifecycle the block has now unless this delta already
-                    // replaced them. The patch applies to rows of `base_revision` at its own
-                    // width only (contract C-1.2); others are dropped first.
+                    // The rows the view holds are of the revision `held` has. A patch on
+                    // that revision keeps the rows it does not replace, and its width
+                    // speaks for them too (contract C-1.4): rows the view held for the
+                    // active block, at the PTY's width, are the closed block's rows at
+                    // the view's width when the patch that comes with the closing says
+                    // so. Rows of another revision are dropped first (contract C-1.2).
                     let rows_revision = *held.entry(block).or_insert(state.view.revision);
-                    let other_width = closed_now != closed && !pass.stored.contains_key(&block);
-                    if rows_revision != base_revision || other_width {
+                    if rows_revision != base_revision {
                         self.cache.drop_block(block);
                     }
                     // A patch that stands alone (`base_revision == revision`) replaces the
@@ -1812,9 +1898,10 @@ impl DocumentView {
     /// the daemon applied its limits). Hand it over in its place among the deltas, as it
     /// arrived.
     ///
-    /// - **The daemon's width.** From this response on in the stream the daemon lays this
-    ///   subscriber's closed blocks out at the response's `cols`: the row counts that
-    ///   arrive afterwards are for that width ([`layout_cols`](Self::layout_cols)).
+    /// - **The daemon's width.** The response's `cols` is the width the daemon *will* lay
+    ///   closed blocks out for: it debounces a width change, and the reply comes first. So
+    ///   the response says nothing about the row counts that follow it, and
+    ///   [`layout_cols`](Self::layout_cols) does not depend on it.
     /// - **A clamped width** (`cols` differs from the request's, and the view still asks for
     ///   the request's): the width in effect becomes the view's own, [`cols`](Self::cols).
     ///   Rows are requested and laid out for it, cached rows and measured heights are void
@@ -1829,9 +1916,14 @@ impl DocumentView {
     ///   asks for no more than that from then on, with a smaller margin. So a daemon that
     ///   clamps is asked once, not once per frame.
     ///
-    /// A response that says nothing (an older daemon's: no window, `cols` 0) changes
-    /// nothing, except that the daemon's width is unknown from then on. What was learned
-    /// is forgotten with [`connection_reset`](Self::connection_reset).
+    /// - **No window** (absent, or the empty one): a valid answer. The request named no
+    ///   block the daemon holds (a block was removed meanwhile, or the range was reversed),
+    ///   and no block's rows are pushed until the next request. The width is taken as
+    ///   above; the view keeps the window it wants, shows what it fetches, and asks again
+    ///   when it wants a window of other blocks, which it does as soon as the removal has
+    ///   reached it. A `cols` of 0 (an older daemon's response) changes no width.
+    ///
+    /// What was learned is forgotten with [`connection_reset`](Self::connection_reset).
     ///
     /// **Ignored**, and counted in [`ViewStats::ignored_window_responses`], when the request
     /// is not one this view made on this connection and still awaits the answer to: a
@@ -1860,8 +1952,11 @@ impl DocumentView {
         if wire::document_id(&request.document_id)? != self.document {
             return Err(ViewError::WrongDocument);
         }
-        let asked = request.window.as_ref().map(wire::window).transpose()?;
-        let given = response.window.as_ref().map(wire::window).transpose()?;
+        let asked = request.window.as_ref().map(wire::window).transpose()?.flatten();
+        // An absent or empty window in effect is a valid answer (contract C-1.4): the request
+        // named no block the daemon holds, and no block's rows are pushed until the next
+        // request.
+        let given = response.window.as_ref().map(wire::window).transpose()?.flatten();
         // The request must be one the view made on this connection and has no answer to.
         let awaited = asked.and_then(|asked| {
             self.windows_in_flight.iter().position(|sent| *sent == (asked, request.cols))
@@ -1874,7 +1969,6 @@ impl DocumentView {
         // been answered or will not be.
         self.windows_in_flight.drain(..=awaited);
 
-        self.daemon_cols = response.cols;
         if response.cols != 0 && response.cols != request.cols && request.cols == self.cols {
             if response.cols < request.cols {
                 self.cols_cap = Some(response.cols);
@@ -1882,7 +1976,13 @@ impl DocumentView {
             self.adopt_cols(response.cols.min(MAX_COLS));
         }
 
-        let Some(given) = given else { return Ok(()) };
+        let Some(given) = given else {
+            // No window is in effect. The view keeps the one it wants (it is what a new
+            // subscription asks for) and does not ask for it again: the rows it shows are
+            // fetched, and a window that names other blocks is asked for when it wants one.
+            self.cut_window = Some(asked);
+            return Ok(());
+        };
         if given == asked {
             if self.cut_window == Some(asked) {
                 // The daemon gives it now.
@@ -2095,6 +2195,12 @@ impl DocumentView {
                 if self.windows_in_flight.len() >= MAX_WINDOWS_IN_FLIGHT {
                     self.windows_in_flight.pop_front();
                 }
+                if self.cols != self.daemon_cols {
+                    // The daemon will lay closed blocks out for another width, from a
+                    // moment the view cannot know: the counts that arrive from now on are
+                    // for a width it does not know.
+                    self.daemon_cols = 0;
+                }
                 self.windows_in_flight.push_back((self.window, self.cols));
                 requests.push(Request::SetWindow(pb::DocumentSetWindowRequest {
                     document_id: self.document.to_bytes().to_vec(),
@@ -2171,6 +2277,7 @@ impl DocumentView {
                 tail_rows,
                 hidden,
                 collapsible,
+                fallback_text: state.fallback.as_deref(),
                 loaded,
             });
         }

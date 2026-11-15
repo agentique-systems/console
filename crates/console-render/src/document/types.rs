@@ -19,6 +19,10 @@ pub const MAX_COMMAND_BYTES: usize = 64 * 1024;
 /// dropped, not cut (a cut path names another directory), and the block is marked
 /// [`Truncated::cwd`].
 pub const MAX_PATH_BYTES: usize = 4096;
+/// Longest fallback text kept for a block, in bytes (contract C-1.5: "at most 4,096 bytes").
+/// A longer one is cut on a character boundary and the block is marked
+/// [`Truncated::fallback_text`].
+pub const MAX_FALLBACK_TEXT_BYTES: usize = 4096;
 /// Most bytes one row may hold: its text plus 20 bytes per style run. A row with more is
 /// refused, in a block and on the alt screen alike.
 ///
@@ -83,9 +87,9 @@ pub struct ViewLimits {
     /// (index entry included), so about 84 MiB at the default of 262,144 blocks.
     pub max_blocks: usize,
     /// Most bytes all blocks together may hold in strings (kind ids, command text, working
-    /// directories) and command metadata. A block that would take the total past this keeps
-    /// its identity and counts but loses its command text and working directory, and is
-    /// marked [`Truncated`]. Kind ids (at most [`MAX_KIND_ID_BYTES`] each) are always kept.
+    /// directories, fallback texts) and command metadata. A block that would take the total
+    /// past this keeps its identity and counts but loses its command text, working
+    /// directory, and fallback text, and is marked [`Truncated`]. Kind ids (at most [`MAX_KIND_ID_BYTES`] each) are always kept.
     pub block_string_bytes: usize,
 }
 
@@ -263,13 +267,18 @@ pub struct Truncated {
     /// The working directory was longer than [`MAX_PATH_BYTES`], or the strings budget was
     /// exhausted: it was dropped.
     pub cwd: bool,
+    /// The fallback text ([`DocumentView::fallback_text`](super::DocumentView::fallback_text))
+    /// is not what the daemon sent: it was longer than [`MAX_FALLBACK_TEXT_BYTES`] and was
+    /// cut, it held control characters that were taken out, or it was dropped because the
+    /// strings budget was exhausted.
+    pub fallback_text: bool,
 }
 
 impl Truncated {
     /// True when any string was cut or dropped.
     #[must_use]
     pub fn any(self) -> bool {
-        self.kind || self.command || self.cwd
+        self.kind || self.command || self.cwd || self.fallback_text
     }
 }
 
@@ -343,6 +352,10 @@ pub struct VisibleRows<'a> {
     /// says which way it goes. The same as
     /// [`DocumentView::collapsible`](super::DocumentView::collapsible).
     pub collapsible: bool,
+    /// The block's fallback text (contract C-1.5, spec §8.2), when the daemon sent one: what
+    /// to show in the error block of a kind this build does not render. The same as
+    /// [`DocumentView::fallback_text`](super::DocumentView::fallback_text).
+    pub fallback_text: Option<&'a str>,
     /// The rows of `rows` and `tail_rows` that are in memory, ascending by row number. The
     /// others have been requested and arrive in a later frame.
     pub loaded: Vec<(u64, &'a RowData)>,
@@ -577,7 +590,7 @@ pub struct MemoryReport {
     pub blocks: usize,
     /// Bytes of block metadata: a fixed part per block plus `block_string_bytes`.
     pub block_metadata_bytes: usize,
-    /// Bytes of the blocks' strings and command metadata. At most
+    /// Bytes of the blocks' strings (fallback texts included) and command metadata. At most
     /// [`ViewLimits::block_string_bytes`] plus, per block, a kind id and the fixed part of
     /// its command metadata, which are kept past the budget.
     pub block_string_bytes: usize,

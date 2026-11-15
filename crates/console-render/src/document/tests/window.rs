@@ -285,6 +285,60 @@ fn a_window_response_that_cannot_be_read_changes_nothing() {
     view.validate().unwrap();
 }
 
+// ---- no window in effect (contract C-1.4, clarified) -----------------------------------
+
+#[test]
+fn an_empty_window_in_effect_is_a_valid_answer() {
+    // What the publisher answers a range whose blocks are gone, or whose ends are reversed.
+    for empty in [Some(pb::ViewportWindow::default()), None] {
+        let mut view = hundred(8);
+        view.scroll_to_offset(50 * 5 * ROW);
+        view.set_layout(120, ROW, key_for(120, ROW));
+        let request = window_of(&mut view);
+        assert_eq!((request.window.clone(), request.cols), (Some(range(42, 59)), 120));
+        // No window, and the width cut to 100 columns.
+        let response = pb::DocumentSetWindowResponse { window: empty, cols: 100 };
+        assert_eq!(view.apply_window_response(&request, &response), Ok(()));
+        assert_eq!(view.stats().rejected_messages, 0);
+        // The width is taken, the request is settled, and the view goes on: it keeps the
+        // window it wants, fetches the rows it shows, and does not ask again.
+        assert_eq!(view.cols(), 100);
+        assert_eq!(view.subscribe_request().window, Some(range(42, 59)));
+        let requests = view.frame(T0, 0).requests;
+        assert_eq!(window_requests(&requests), vec![]);
+        assert!(fetches(&requests).iter().all(|fetch| fetch.cols == 100));
+        assert!(!fetches(&requests).is_empty());
+        assert_eq!(idle_windows(&mut view, 20), vec![]);
+        // A second answer to the request finds none awaiting one.
+        assert_eq!(view.apply_window_response(&request, &response), Ok(()));
+        assert_eq!(view.stats().ignored_window_responses, 1);
+
+        // The removal that emptied the window reaches the view: its window names a block
+        // that is gone, and it asks for the one it wants now: the visible blocks (50 and
+        // 51) and eight on each side, which reaches back to block 41 now that 42 is gone.
+        view.apply_delta(&delta(1, vec![removed(42)])).unwrap();
+        let request = window_of(&mut view);
+        assert_eq!(request.window, Some(range(41, 59)));
+        view.apply_window_response(&request, &granted(&request)).unwrap();
+        assert_eq!(idle_windows(&mut view, 20), vec![]);
+        view.validate().unwrap();
+    }
+}
+
+#[test]
+fn a_window_that_names_half_a_range_is_still_refused() {
+    let mut view = hundred(8);
+    view.scroll_to_offset(50 * 5 * ROW);
+    let request = window_of(&mut view);
+    let half = pb::ViewportWindow { last_block: Vec::new(), ..range(42, 59) };
+    let response = pb::DocumentSetWindowResponse { window: Some(half), cols: COLS };
+    let refused = view.apply_window_response(&request, &response);
+    assert!(matches!(refused, Err(ViewError::BadId { field: "window.last_block", .. })));
+    // The request still awaits its answer.
+    view.apply_window_response(&request, &granted(&request)).unwrap();
+    assert_eq!(view.stats().ignored_window_responses, 0);
+}
+
 // ---- snapshots that are started over (required test 3) ---------------------------------
 
 /// A view that holds block 1 and has asked to subscribe again on a new connection.
@@ -366,6 +420,7 @@ fn a_daemon_that_starts_over_for_ever_is_given_up_on() {
         }
     }
     let reason = ViewError::SnapshotRestarts { limit: MAX_SNAPSHOT_RESTARTS };
+    assert_eq!(view.failure(), Some(&reason));
     assert_eq!(view.sync_state(), SyncState::Failed { reason });
     // It has stopped: no request, and no further page is looked at.
     assert_eq!(idle(&mut view, 5), vec![]);
@@ -375,6 +430,15 @@ fn a_daemon_that_starts_over_for_ever_is_given_up_on() {
     assert_eq!(view.stats().snapshot_restarts, restarts);
     assert_eq!(view.memory().pending_snapshot_blocks, 0);
     view.validate().unwrap();
+
+    // What the transport does about it: `failure()` says that the view has given up;
+    // `connection_reset` makes it subscribe again, on the same connection or a new one.
+    view.connection_reset();
+    assert_eq!(view.failure(), None);
+    let request = subscribe_of(&mut view);
+    assert_eq!(request.last_seq, 3);
+    view.apply_subscribe(&snapshot(40, vec![info(7, 1)])).unwrap();
+    assert_eq!((view.sync_state(), order(&view)), (SyncState::Live, vec![bid(7)]));
 }
 
 #[test]

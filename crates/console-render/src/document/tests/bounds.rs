@@ -13,6 +13,7 @@ pub(super) fn block_bytes_bound() -> usize {
         + size_of::<console_domain::CommandMeta>()
         + MAX_COMMAND_BYTES
         + 2 * MAX_PATH_BYTES
+        + MAX_FALLBACK_TEXT_BYTES
 }
 
 /// The most bytes an alt screen of `rows` rows can hold.
@@ -41,7 +42,10 @@ fn oversized_strings_are_cut_or_dropped_and_the_block_says_so() {
 
     let view = subscribed(0, vec![long, fine]);
     let block = view.block(bid(1)).unwrap();
-    assert_eq!(block.truncated, Truncated { kind: true, command: true, cwd: true });
+    assert_eq!(
+        block.truncated,
+        Truncated { kind: true, command: true, cwd: true, fallback_text: false }
+    );
     assert!(block.truncated.any() && !block.unreadable);
     assert_eq!(block.kind, None);
     assert_eq!(block.kind_id, "漢".repeat(42), "126 bytes: the last whole character that fits");
@@ -418,7 +422,7 @@ fn block_strings_together_stay_within_their_budget() {
         let block = view.block(bid(n)).unwrap();
         assert_eq!(
             block.truncated,
-            Truncated { kind: false, command: true, cwd: true },
+            Truncated { kind: false, command: true, cwd: true, fallback_text: false },
             "block {n}"
         );
         let meta = block.command.as_deref().unwrap();

@@ -37,8 +37,10 @@ enum Act {
         block: usize,
         rows: usize,
     },
-    /// The block finishes; its last `push` lines are pushed at the subscriber's width,
-    /// before or after the `block_changed` (contract C-1.4).
+    /// The block finishes, as the publisher closes a block (contract C-1.4): `push == 0`
+    /// with `block_changed` alone, otherwise with one `rows` op for the closed block's
+    /// layout, before or after the `block_changed`, that re-sends its last `push - 1` lines
+    /// (`push == 1`: none) and whatever else the delta changed.
     Finish {
         block: usize,
         push: usize,
@@ -136,6 +138,8 @@ enum Step {
     Collapse { block: usize, choice: Option<bool> },
     /// The UI's estimate of the chrome of blocks it has not measured changes.
     Chrome(u64),
+    /// The daemon's debounce is over: a width the view asked for takes effect.
+    Settle,
 }
 
 fn step() -> impl Strategy<Value = Step> {
@@ -157,6 +161,7 @@ fn step() -> impl Strategy<Value = Step> {
         )
             .prop_map(|(block, choice)| Step::Collapse { block, choice }),
         1 => (0u64..40).prop_map(Step::Chrome),
+        4 => Just(Step::Settle),
     ]
 }
 
@@ -203,6 +208,8 @@ struct Session {
     /// Rows of closed blocks that arrived laid out for a width the view had left (it was
     /// resized and the daemon not yet told).
     stale_pushes: u32,
+    /// Blocks that closed and kept rows the view held for them while they were active.
+    kept_at_close: u32,
 }
 
 /// The alt screen without its revision.
@@ -211,6 +218,38 @@ fn screen(alt: &AltScreenView) -> (u32, u32, Vec<RowData>, Option<CursorData>) {
 }
 
 impl Session {
+    /// For every `rows` op of `delta` that patches the revision the view holds of a block,
+    /// at the width the block will be laid out at and with a `block_changed` for the block
+    /// in the same delta: the block, the op's revision, and the rows below the patch that
+    /// the view has in memory now.
+    fn rows_a_closing_patch_keeps(
+        &self,
+        delta: &pb::DocumentDelta,
+    ) -> Vec<(BlockId, u64, Vec<u64>)> {
+        let closes = |id: &Vec<u8>| {
+            delta.ops.iter().any(|op| {
+                matches!(&op.op, Some(Wire::BlockChanged(info))
+                    if &info.block_id == id && info.lifecycle != pb::BlockLifecycle::Active as i32)
+            })
+        };
+        let mut kept = Vec::new();
+        for op in &delta.ops {
+            let Some(Wire::Rows(rows)) = &op.op else { continue };
+            let id = BlockId::from_bytes(&rows.block_id).expect("a block id");
+            let Some(block) = self.view.block(id) else { continue };
+            if rows.cols == self.view.cols()
+                && rows.cols != 0
+                && rows.base_revision == block.revision
+                && rows.base_revision != rows.revision
+                && closes(&rows.block_id)
+            {
+                let held = (0..rows.first_row).filter(|row| self.view.row(id, *row).is_some());
+                kept.push((id, rows.revision, held.collect()));
+            }
+        }
+        kept
+    }
+
     /// Applies one message with `apply` and checks the alt screen's revision against what
     /// the message did to the screen. `alt_ops` is the number of alt-screen states the
     /// message carries: with none the revision stands; with one it moves exactly when the
@@ -246,6 +285,7 @@ impl Session {
             let before = self.view.last_seq();
             let verified = verified_blocks(&self.view);
             let discarded = self.view.stats().discarded_row_deltas;
+            let kept = self.rows_a_closing_patch_keeps(&delta);
             let alt_ops =
                 delta.ops.iter().filter(|op| matches!(op.op, Some(Wire::AltScreen(_)))).count();
             let outcome = self.watching_alt(alt_ops, |session| {
@@ -261,6 +301,17 @@ impl Session {
                         .count();
                     if pushes > 0 && self.view.stats().discarded_row_deltas == discarded {
                         self.pushes_stored += 1;
+                    }
+                    // A block that closes at the view's width with a patch on the revision
+                    // the view holds keeps the rows the patch does not replace: no frame
+                    // shows a finished command blank.
+                    for (id, revision, rows) in &kept {
+                        if self.view.block(*id).is_some_and(|b| b.revision == *revision) {
+                            for row in rows {
+                                assert!(self.view.row(*id, *row).is_some(), "row {row} of {id}");
+                            }
+                            self.kept_at_close += u32::from(!rows.is_empty());
+                        }
                     }
                     let cols = self.view.cols();
                     let stale = delta
@@ -451,6 +502,7 @@ impl Session {
                 }
             }
             Step::Chrome(seed) => self.view.set_default_chrome(test_chrome(*seed)),
+            Step::Settle => self.daemon.settle(),
         }
         self.view.validate().unwrap();
         assert_heights_fresh(&self.view);
@@ -540,6 +592,10 @@ struct Reached {
     window_responses: u64,
     /// Rows of closed blocks that arrived laid out for a width the view had left.
     stale_pushes: u64,
+    /// Blocks that closed and kept rows the view held for them while they were active.
+    kept_at_close: u64,
+    /// Fallback texts held, summed over a run's messages.
+    fallback_texts: u64,
 }
 
 /// What a session is played with, besides its steps.
@@ -619,6 +675,7 @@ fn converge(steps: &[Step], setup: Setup) -> Result<Reached, TestCaseError> {
         cut_windows: 0,
         chosen: 0,
         stale_pushes: 0,
+        kept_at_close: 0,
     };
     for step in steps {
         session.run(step);
@@ -638,6 +695,7 @@ fn converge(steps: &[Step], setup: Setup) -> Result<Reached, TestCaseError> {
         session.deliver(usize::MAX);
         session.run(&Step::LateRows);
         session.frame(0, false);
+        session.daemon.settle();
     }
     session.deliver(usize::MAX);
     prop_assert!(session.view.is_live());
@@ -709,6 +767,8 @@ fn converge(steps: &[Step], setup: Setup) -> Result<Reached, TestCaseError> {
         chosen: u64::from(session.chosen),
         window_responses: 0,
         stale_pushes: u64::from(session.stale_pushes),
+        kept_at_close: u64::from(session.kept_at_close),
+        fallback_texts: 0,
     })
 }
 
@@ -761,6 +821,7 @@ fn the_session_generator_reaches_every_recovery_path() {
         sessions.cut_windows += u64::from(reached.cut_windows > 0);
         sessions.chosen += u64::from(reached.chosen > 0);
         sessions.stale_pushes += u64::from(reached.stale_pushes > 0);
+        sessions.kept_at_close += u64::from(reached.kept_at_close > 0);
         sessions.snapshots += u64::from(reached.snapshots > 0);
         sessions.gaps += u64::from(reached.gaps > 0);
         sessions.duplicates += u64::from(reached.duplicates > 0);
@@ -917,11 +978,21 @@ fn hostile_info() -> BoxedStrategy<pb::BlockInfo> {
                 ],
             ),
             (lifecycle, 0u64..5, hostile_count(), hostile_count(), command, hostile_cursor()),
+            // A fallback text (contract C-1.5): mostly none, sometimes long, sometimes with
+            // characters the contract forbids.
+            proptest::option::weighted(
+                0.3,
+                prop_oneof![
+                    3 => hostile_text(MAX_FALLBACK_TEXT_BYTES),
+                    1 => "[a-z\\x00\\x1b\\n\\t\\u{7f}\\u{9b}漢]{0,40}",
+                ],
+            ),
         )
             .prop_map(
                 |(
                     (block_id, parent_id, kind, trust),
                     (lifecycle, revision, lines, rows, command, cursor),
+                    fallback_text,
                 )| {
                     pb::BlockInfo {
                         block_id,
@@ -937,7 +1008,7 @@ fn hostile_info() -> BoxedStrategy<pb::BlockInfo> {
                         row_count: rows,
                         command,
                         cursor,
-                        fallback_text: None,
+                        fallback_text,
                     }
                 },
             )
@@ -1711,6 +1782,15 @@ fn play(messages: Vec<Hostile>) -> Result<Reached, TestCaseError> {
         assert_heights_fresh(&view);
         check_bounds(&view, budget)?;
 
+        // A fallback text is within the contract's bounds whatever was sent (C-1.5).
+        for id in order(&view) {
+            if let Some(text) = view.fallback_text(id) {
+                prop_assert!(text.len() <= MAX_FALLBACK_TEXT_BYTES);
+                prop_assert!(text.chars().all(|c| !c.is_control() || c == '\n' || c == '\t'));
+                reached.fallback_texts += 1;
+            }
+        }
+
         // The user's choice stays with a block through every message that keeps the block,
         // and decides how it is shown, whatever the daemon says of the block.
         choices.retain(|id, _| view.block(*id).is_some());
@@ -1813,6 +1893,7 @@ fn the_hostile_generator_reaches_the_code_behind_the_checks() {
         total.restarts += reached.restarts;
         total.chosen += reached.chosen;
         total.window_responses += reached.window_responses;
+        total.fallback_texts += reached.fallback_texts;
     }
     eprintln!("over 200 hostile runs: {total:?}");
     assert!(total.applied_deltas >= 500, "{total:?}");
