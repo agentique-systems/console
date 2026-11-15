@@ -704,7 +704,11 @@ impl GhosttyScreen {
         let mut captured = Vec::new();
         // `count.min(OVERSCAN_ROWS)` fits a `u16`.
         self.set_overscan(count.min(usize::from(OVERSCAN_ROWS)) as u16);
-        self.update_render(Some((&mut captured, count)), false);
+        if !self.update_render(Some((&mut captured, count)), false) {
+            // A row could not be read in bulk: read the whole batch cell by cell, so that no
+            // row is lost or repeated.
+            captured.clear();
+        }
         self.set_overscan(0);
         let older = count.saturating_sub(captured.len());
         self.scrolled.reserve(count);
@@ -772,8 +776,9 @@ impl GhosttyScreen {
     /// Updates the render state from the terminal. Scrollback rows it captured above the
     /// screen are appended to `history`, given with the number of scrollback rows the terminal
     /// holds; visible rows the library marks changed are converted when `convert` is set and
-    /// otherwise remembered as stale.
-    fn update_render(&self, mut history: Option<(&mut Vec<Row>, usize)>, convert: bool) {
+    /// otherwise remembered as stale. Returns whether every row could be read; if not, the
+    /// visible rows are converted in full next time.
+    fn update_render(&self, mut history: Option<(&mut Vec<Row>, usize)>, convert: bool) -> bool {
         let mut guard = self.render.borrow_mut();
         let render = &mut *guard;
         let rows = usize::from(self.rows);
@@ -791,8 +796,9 @@ impl GhosttyScreen {
                 ) == ffi::SUCCESS
         };
         if !ready {
-            return;
+            return false;
         }
+        let mut complete = true;
         let mut dirty = ffi::RENDER_STATE_DIRTY_FULL;
         // SAFETY: the state is live; `dirty` is a `GhosttyRenderStateDirty`.
         unsafe {
@@ -816,7 +822,10 @@ impl GhosttyScreen {
         };
         // SAFETY: the iterator was populated from the state's last update.
         while unsafe { ffi::ghostty_render_state_row_iterator_next(iterator) } {
-            let Some(fields) = row_fields(iterator) else { continue };
+            let Some(fields) = row_fields(iterator) else {
+                complete = false;
+                continue;
+            };
             let Ok(y) = usize::try_from(fields.viewport_y) else {
                 // Above the screen: a scrollback row captured by the overscan request. Row -1
                 // is the newest of the `count` scrollback rows.
@@ -869,9 +878,12 @@ impl GhosttyScreen {
                 (&raw const clean).cast(),
             )
         };
-        if convert {
+        if !complete {
+            render.cache.clear();
+        } else if convert {
             render.fresh = true;
         }
+        complete
     }
 
     /// Brings the converted visible rows up to date.
