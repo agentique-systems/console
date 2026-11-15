@@ -17,6 +17,7 @@ default-members = [
   "crates/console-shell",
   "crates/console-terminal",
   "crates/console-wsl",
+  "crates/console-wsl-host",
   "crates/console-store",
   "xtask",
   "benchmarks",
