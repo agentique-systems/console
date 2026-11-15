@@ -141,10 +141,18 @@ fn limits() -> impl Strategy<Value = PublisherLimits> {
             limit(600usize, Just(4_000usize), default.max_pending_bytes_per_subscriber),
             limit(200usize, Just(4_096usize), default.max_delta_bytes),
         ),
-        (limit(0u64, 1u64..150, 100), limit(0u64, 1u64..40, 20)),
+        (
+            limit(0u64, 1u64..150, 100),
+            limit(0u64, 1u64..40, 20),
+            limit(1usize, 2usize..4, default.max_held_snapshots),
+        ),
     )
         .prop_map(
-            move |((log, window, rows, ops), (fetch, page, pending, bytes), (debounce, pace))| {
+            move |(
+                (log, window, rows, ops),
+                (fetch, page, pending, bytes),
+                (debounce, pace, held),
+            )| {
                 PublisherLimits {
                     delta_log_len: log,
                     max_window_blocks: window,
@@ -158,6 +166,7 @@ fn limits() -> impl Strategy<Value = PublisherLimits> {
                     snapshot_page_bytes: bytes,
                     width_change_debounce: Duration::from_millis(debounce),
                     private_work_interval: Duration::from_millis(pace),
+                    max_held_snapshots: held,
                     ..default
                 }
             },
@@ -173,12 +182,37 @@ struct Driver {
     skip_empty: bool,
     /// The publisher reads through the runtime's `EngineAccess`.
     through_access: bool,
+    /// Every snapshot is a held one from the first: the copy of the block list, the wait
+    /// for a place among the held snapshots, and the deltas worked out from the document
+    /// when the log has lost them are what these sessions are about.
+    hold: bool,
+}
+
+/// How the worker drives the publisher, drawn: one session in four holds its snapshots.
+fn driver() -> impl Strategy<Value = Driver> {
+    (any::<bool>(), any::<bool>(), proptest::bool::weighted(0.25))
+        .prop_map(|(skip_empty, through_access, hold)| Driver { skip_empty, through_access, hold })
 }
 
 fn run(limits: PublisherLimits, steps: Vec<Step>, driver: Driver) -> Reached {
+    // A held snapshot that takes more than a call to page, while the document changes, ends
+    // behind a short log, and the deltas since are worked out from the document.
+    let limits = if driver.hold {
+        PublisherLimits {
+            delta_log_len: limits.delta_log_len.min(2),
+            snapshot_page_blocks: limits.snapshot_page_blocks.min(2),
+            ..limits
+        }
+    } else {
+        limits
+    };
     let mut rig = Rig::new(31, 6, limits);
     rig.skip_empty = driver.skip_empty;
     rig.through_access = driver.through_access;
+    if driver.hold {
+        rig.publisher.lazy_snapshots = 0;
+        rig.publisher.pages_per_call = 1;
+    }
     let view_limits = ViewLimits { fetch_chunk_rows: 5, margin_blocks: 2, ..ViewLimits::default() };
     let mut clients: Vec<Client> = [20u32, 31, 47]
         .into_iter()
@@ -301,10 +335,10 @@ fn the_generated_sessions_reach_every_path() {
     let mut runner = TestRunner::new_with_rng(config, rng);
     let total =
         std::cell::RefCell::new((crate::publish::PublisherStats::default(), 0u64, 0u64, 0u64));
-    let strategy = (limits(), proptest::collection::vec(step(), 1..90));
+    let strategy = (limits(), proptest::collection::vec(step(), 1..90), driver());
     runner
-        .run(&strategy, |(limits, steps)| {
-            let reached = run(limits, steps, Driver::default());
+        .run(&strategy, |(limits, steps, driver)| {
+            let reached = run(limits, steps, driver);
             let mut total = total.borrow_mut();
             let (sum, stats) = (&mut total.0, reached.stats);
             sum.seqs += stats.seqs;
@@ -313,6 +347,8 @@ fn the_generated_sessions_reach_every_path() {
             sum.coalesced += stats.coalesced;
             sum.snapshots += stats.snapshots;
             sum.snapshot_restarts += stats.snapshot_restarts;
+            sum.held_snapshots += stats.held_snapshots;
+            sum.diffs += stats.diffs;
             sum.pages += stats.pages;
             sum.replays += stats.replays;
             sum.relayouts += stats.relayouts;
@@ -330,7 +366,8 @@ fn the_generated_sessions_reach_every_path() {
     assert!(stats.rows > 10_000, "{stats:?}");
     assert!(stats.replays > 50 && stats.snapshots > 300, "{stats:?}");
     assert!(stats.pages > stats.snapshots, "paged snapshots: {stats:?}");
-    assert!(stats.snapshot_restarts > 10, "{stats:?}");
+    assert!(stats.snapshot_restarts > 3, "{stats:?}");
+    assert!(stats.held_snapshots > 50 && stats.diffs > 5, "{stats:?}");
     assert!(stats.coalesced > 50, "{stats:?}");
     assert!(stats.idle_seqs > 50, "{stats:?}");
     assert!(stats.relayouts > 50, "{stats:?}");
@@ -346,10 +383,9 @@ proptest! {
     fn every_view_accepts_everything_and_converges_to_the_engine(
         limits in limits(),
         steps in proptest::collection::vec(step(), 1..90),
-        skip_empty in any::<bool>(),
-        through_access in any::<bool>(),
+        driver in driver(),
     ) {
-        run(limits, steps, Driver { skip_empty, through_access });
+        run(limits, steps, driver);
     }
 }
 
@@ -360,10 +396,9 @@ proptest! {
     #[test]
     fn long_sessions_converge(
         steps in proptest::collection::vec(step(), 150..400),
-        skip_empty in any::<bool>(),
-        through_access in any::<bool>(),
+        driver in driver(),
     ) {
-        run(PublisherLimits::default(), steps, Driver { skip_empty, through_access });
+        run(PublisherLimits::default(), steps, driver);
     }
 }
 
@@ -399,7 +434,11 @@ fn a_scripted_session_with_every_kind_of_event_converges() {
         Step::Scroll(2, -30),
         Step::Check,
     ];
-    run(PublisherLimits::default(), steps, Driver { skip_empty: true, through_access: true });
+    for hold in [false, true] {
+        let driver = Driver { skip_empty: true, through_access: true, hold };
+        run(PublisherLimits::default(), steps.clone(), driver);
+        run(smallest_limits(), steps.clone(), driver);
+    }
 }
 
 /// The limits a failing case of the property shrank to: one record in the log, a window of
@@ -441,8 +480,9 @@ fn a_block_that_closes_during_a_synchronized_update_does_not_keep_the_cursor() {
     ];
     for driver in [
         Driver::default(),
-        Driver { skip_empty: true, through_access: false },
-        Driver { skip_empty: true, through_access: true },
+        Driver { skip_empty: true, through_access: false, hold: false },
+        Driver { skip_empty: true, through_access: true, hold: false },
+        Driver { skip_empty: false, through_access: false, hold: true },
     ] {
         run(smallest_limits(), steps.clone(), driver);
         run(PublisherLimits::default(), steps.clone(), driver);

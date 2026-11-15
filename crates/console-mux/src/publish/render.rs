@@ -352,7 +352,13 @@ impl Publisher {
         }
         let from = if relaid { 0 } else { change.rows_from.unwrap_or(row_count).min(row_count) };
         let base = if relaid && raised { None } else { change.base };
-        let has_rows = row_count > 0 || rows_changed || relaid;
+        // A block that closes always comes with a `rows` op in the same delta, even one
+        // without rows: the op's width speaks for the whole block as the patch leaves it
+        // (contract C-1.4, `RowsDelta.cols`), and a block that closes without one keeps no
+        // rows on the client. The op and the block's `block_changed` come from one record,
+        // so no limit puts them into different deltas.
+        let closing = change.was_open && !layout.open;
+        let has_rows = row_count > 0 || rows_changed || relaid || closing;
         let in_window = draft.holds(source, block);
         if in_window && !draft.slow {
             if has_rows {
