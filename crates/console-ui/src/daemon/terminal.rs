@@ -410,10 +410,10 @@ impl Terminal {
         match &self.session {
             Some(known) if known.session == info.session => self.set_info(info),
             Some(_) => {}
-            None if self.creating => {
-                if self.early.len() < EARLY_EVENTS || self.early.contains_key(&info.session) {
-                    self.early.insert(info.session, info);
-                }
+            None if self.creating
+                && (self.early.len() < EARLY_EVENTS || self.early.contains_key(&info.session)) =>
+            {
+                self.early.insert(info.session, info);
             }
             None => {}
         }

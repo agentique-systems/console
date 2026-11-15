@@ -1157,7 +1157,8 @@ fn the_status_line_names_every_state_integration_and_flag() {
     use pb::SessionPlainReason as Plain;
     use pb::SessionVerification as V;
     use pb::VerificationLostReason as Lost;
-    let cases: Vec<(fn(&mut SessionInfo), &str)> = vec![
+    type Change = fn(&mut SessionInfo);
+    let cases: Vec<(Change, &str)> = vec![
         (
             |i| i.verification = Wire::Known(V::Verified),
             "Session: running; shell integration verified",
