@@ -37,7 +37,7 @@ nothing running.
 | M0-04 | Spike K: kernel loops, kernel channel, contract suite | opus | — | round 1 PARTIAL: PowerShell 7 and 5.1 **Full** (via `PSConsoleHostReadLine`, 21/21 contract tests, Defender clean, M-05 p50 0.3–1 ms indicative); Git Bash **Prompt** (MSYS2 cannot open inherited handles; only named pipes). Round 2 running: close channel inheritance to child programs (rebind). Pending: Linux bash/zsh/fish/pwsh, EC2 Windows policies and configs; then independent review |
 | M0-05 | Spike V: emulator library | opus | — | round 1 PARTIAL: libghostty-vt 58/59 vs alacritty 55/59, far less memory, parser 9× faster, but output path 23 MiB/s (per-cell FFI). Lead: libghostty-vt provisionally, if bulk row read fixes the output path and Linux passes. Round 2 running (bulk read, XTVERSION). Then independent review of the FFI layer |
 | M0-06 | Spike E part 1: ConPTY fidelity | opus | — | **merged** (dbe9786), PARTIAL as planned: pinned ConPTY passes every §5.8 case; marker = `OSC n ; ASCII ST`; pending: kernel suite through both builds (after M0-04), EC2 in-box run |
-| M0-07 | Retire the WMI broker (S1) and `console-wsl-host` (S2); WMI hygiene rule | opus | M0-01 | review: APPROVE_WITH_FOLLOWUPS; fix round 1 running (lost `create()` coverage, Defender refusal must not read as job refusal, hygiene false negative/positives) |
+| M0-07 | Retire the WMI broker (S1) and `console-wsl-host` (S2); WMI hygiene rule | opus | M0-01 | **merged** (ac7d784) after review APPROVE_WITH_FOLLOWUPS and fix round 1; follow-ups folded into M0-09 |
 | M0-08 | Store skeleton: C-2.0 schema, output chunks, line index, crash safety | opus | M0-02, M0-07 | briefed |
 | M0-09 | Daemon and client core on C-2.0; retire v1 runtime (S7, S9, client S10) | opus | M0-02, M0-07, M0-03 | briefed |
 
@@ -86,4 +86,6 @@ Spot choice 2026-11-15: Linux arm64 c7g.4xlarge $0.0685/h; Windows m6i.2xlarge $
 
 ## Gates on main
 
-Not yet run under spec v2.0.
+| Commit | Where | Result |
+|---|---|---|
+| ac7d784 (M0-06 + M0-07) | Windows 10 local (slot) | fmt ok; hygiene 0 violations; clippy `-D warnings` ok for console-pty, -platform, -client, consoled, integration-tests, xtask; nextest 1148/1148 passed (job cases print visible SKIPs inside cargo's job) |
