@@ -77,9 +77,13 @@ impl Ctx {
         self.facts.push((format!("note.{key}"), value.into()));
     }
 
-    /// A fact for the document's tables.
+    /// A fact for the document's tables; a later value for the same key replaces the earlier.
     pub fn fact(&mut self, key: &str, value: impl Into<String>) {
-        self.facts.push((key.to_owned(), value.into()));
+        let value = value.into();
+        match self.facts.iter_mut().find(|(name, _)| name == key) {
+            Some(fact) => fact.1 = value,
+            None => self.facts.push((key.to_owned(), value)),
+        }
     }
 
     /// The trust the shell's boundaries and fields must carry (spec §5.4 rule 2).

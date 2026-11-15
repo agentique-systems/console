@@ -933,33 +933,56 @@ fn marker(index: usize) -> (String, String) {
 }
 
 /// One write with every family between its two pieces of text; judged on the raw bytes.
+///
+/// The transport is measured in a session **without** integration, so that the measurement
+/// does not depend on segmentation working for the shell (a cmd or in-box row whose
+/// integration fails is still measured). The texts around each sequence are produced by the
+/// program (`[[` + `a` + `:`), so the echo of the typed line never contains them.
 pub fn s_sequences(ctx: &mut Ctx) -> Step {
+    ctx.fact("seq", "1");
+    for (key, ..) in FAMILIES {
+        ctx.fact(key, "not measured (the probe did not run to its end)");
+    }
     let mut posix = String::new();
+    let mut args = String::new();
     let mut powershell = String::new();
     for (index, (_, _, sequence, _)) in FAMILIES.iter().enumerate() {
-        let (before, after) = marker(index);
+        let letter = char::from(b'a' + index as u8);
         let octal =
             sequence.replace('\x1b', "\\033").replace('\x07', "\\007").replace("C:\\", "C:\\\\");
-        posix.push_str(&format!("{before}{octal}{after}"));
+        posix.push_str(&format!("[[%s:{octal}:%s]]"));
+        args.push_str(&format!(" {letter} {letter}"));
         let ps = sequence.replace('\x1b', "${e}").replace('\x07', "${b}");
-        powershell.push_str(&format!("{before}{ps}{after}"));
+        powershell.push_str(&format!("[[$('{letter}'):{ps}:$('{letter}')]]"));
     }
     let line = match ctx.dialect {
-        Dialect::Posix | Dialect::Fish => format!("printf '{posix}\\n'"),
+        Dialect::Posix | Dialect::Fish => format!("printf '{posix}\\n'{args}"),
         Dialect::PowerShell => {
             format!("$e=[char]27; $b=[char]7; [Console]::Write(\"{powershell}`n\")")
         }
         Dialect::Cmd => {
             let printf = ctx.machine.tool("printf").ok_or("printf is not installed")?;
-            format!("\"{printf}\" \"{posix}\\n\"")
+            format!("\"{printf}\" \"{posix}\\n\"{args}")
         }
     };
+    ctx.live
+        .wait_doc("the shell's first output", true, |doc| {
+            (!doc.rows_where(|row| !row.trim().is_empty()).is_empty()).then_some(())
+        })
+        .map_err(timeout)?;
     let from = ctx.live.stream().len();
-    let ran = ctx.run(&line)?;
-    ctx.check_command(&ran, None, None);
+    ctx.live.type_line(&line).map_err(timeout)?;
+    let (_, last_after) = marker(FAMILIES.len() - 1);
+    // One write: when the text after the last sequence has arrived, everything before it has.
+    ctx.live
+        .wait_doc("the probe's output", false, |_| {
+            let stream = ctx.live.stream();
+            let window = &stream[from.min(stream.len())..];
+            stream::find(window, last_after.as_bytes(), 0).map(drop)
+        })
+        .map_err(timeout)?;
     let stream = ctx.live.stream();
     let window = &stream[from.min(stream.len())..];
-    ctx.fact("seq", "1");
     let exact_required = ctx.build != "inbox";
     for (index, (key, name, sequence, critical)) in FAMILIES.iter().enumerate() {
         let (before, after) = marker(index);

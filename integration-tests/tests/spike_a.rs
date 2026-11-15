@@ -228,12 +228,12 @@ const CASES: &[Case] = &[
     },
     Case {
         name: "s_sequences",
-        what: "Spike E part 1: OSC 133, OSC 7, OSC 9;9, OSC 7711, DEC 2026, OSC 52, kitty keyboard query, each written between two texts in one write and judged on the raw bytes. Fails if a marker family (the first four) is not exact on a non-degraded build.",
+        what: "Spike E part 1, in a session without integration (transport only): OSC 133, OSC 7, OSC 9;9, OSC 7711, DEC 2026, OSC 52, kitty keyboard query, each written between two program-made texts in one write and judged on the raw bytes. Fails if a marker family (the first four) is not exact on a non-degraded build; on the in-box build the outcome is recorded (ADR-015: degraded by design).",
         run: cases::s_sequences,
         needs: Needs::PrintfForCmd,
         limit: LIMIT,
         applies: all,
-        integrated: true,
+        integrated: false,
     },
     Case {
         name: "z_plain",
