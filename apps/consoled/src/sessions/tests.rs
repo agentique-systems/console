@@ -1,11 +1,17 @@
 //! A scripted pseudoterminal for the hub-level tests: no process is ever started.
 //!
 //! [`EchoPty`] behaves like a terminal with a trivial shell behind it: input is echoed, a
-//! carriage return is echoed as a line break, and three lines are commands:
+//! carriage return is echoed as a line break, and some lines are commands:
 //!
 //! * `exit` ends the "shell" with code 0;
 //! * `flood <n>` prints `n` numbered lines;
-//! * `secret` prints a fixed secret string (for the log test).
+//! * `blocks <n>` prints `n` commands with (unverified) OSC 133 marks: `n` closed blocks;
+//! * `secret` prints a fixed secret string;
+//! * `esc` sets the title, reports a working directory, and turns bracketed paste on;
+//! * `hold`: from now on the terminal stays open after the "shell" has ended, as if a
+//!   process outside the session held it, until [`EchoPty::release_all`];
+//! * `stall`: from now on the terminal takes no input, until the "shell" ends or
+//!   [`EchoPty::release_all`].
 //!
 //! `terminate` ends it with code 0 and `kill` with code 1, at once.
 
@@ -34,6 +40,9 @@ struct State {
     line: Vec<u8>,
     exit: Option<ExitStatus>,
     size: Option<PtySize>,
+    held: bool,
+    stalled: bool,
+    released: bool,
 }
 
 #[derive(Debug, Default)]
@@ -70,7 +79,7 @@ impl Read for EchoReader {
                 }
                 return Ok(n);
             }
-            if state.exit.is_some() {
+            if state.exit.is_some() && (!state.held || state.released) {
                 return Ok(0);
             }
             state = self.0.changed.wait(state).unwrap_or_else(PoisonError::into_inner);
@@ -83,6 +92,9 @@ struct EchoWriter(Arc<Shared>);
 impl Write for EchoWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let mut state = self.0.state();
+        while state.stalled && !state.released && state.exit.is_none() {
+            state = self.0.changed.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
         if state.exit.is_some() {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
@@ -95,6 +107,23 @@ impl Write for EchoWriter {
                     exit = true;
                 } else if line == "secret" {
                     state.out.extend(format!("{SECRET}\r\n").as_bytes());
+                } else if line == "hold" {
+                    state.held = true;
+                } else if line == "stall" {
+                    state.stalled = true;
+                } else if line == "esc" {
+                    state
+                        .out
+                        .extend(b"\x1b]0;m123 title\x07\x1b]7;file://host/c/m123\x07\x1b[?2004h");
+                } else if let Some(n) = line.strip_prefix("blocks ") {
+                    let n: usize = n.parse().unwrap_or(0);
+                    for i in 0..n {
+                        state.out.extend(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+                        state
+                            .out
+                            .extend(format!("cmd {i}\r\n\x1b]133;C\x07out {i}\r\n").as_bytes());
+                        state.out.extend(b"\x1b]133;D;0\x07");
+                    }
                 } else if let Some(n) = line.strip_prefix("flood ") {
                     let n: usize = n.parse().unwrap_or(0);
                     for i in 0..n {
@@ -179,6 +208,7 @@ impl PtyControl for EchoControl {
 pub(crate) struct EchoPty {
     next_pid: AtomicU32,
     spawned: AtomicU32,
+    terminals: Mutex<Vec<Arc<Shared>>>,
 }
 
 impl EchoPty {
@@ -186,12 +216,22 @@ impl EchoPty {
     pub(crate) fn spawned(&self) -> u32 {
         self.spawned.load(Ordering::SeqCst)
     }
+
+    /// Lets every held terminal close and every stalled one take input again.
+    pub(crate) fn release_all(&self) {
+        let terminals = self.terminals.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        for shared in terminals {
+            shared.state().released = true;
+            shared.changed.notify_all();
+        }
+    }
 }
 
 impl PtyHost for EchoPty {
     fn spawn(&self, _spec: &SpawnSpec) -> Result<SpawnedPty, PtyError> {
         self.spawned.fetch_add(1, Ordering::SeqCst);
         let shared = Arc::new(Shared::default());
+        self.terminals.lock().unwrap_or_else(PoisonError::into_inner).push(Arc::clone(&shared));
         let pid = 50_000 + self.next_pid.fetch_add(1, Ordering::SeqCst);
         Ok(SpawnedPty {
             control: Arc::new(EchoControl { shared: Arc::clone(&shared), pid }),

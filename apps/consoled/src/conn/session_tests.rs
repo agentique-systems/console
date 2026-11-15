@@ -65,7 +65,13 @@ impl SessionRig {
         self.pump.abort();
         let runtime = lock(&self.rig.hub).sessions().runtime();
         tokio::task::spawn_blocking(move || {
-            crate::sessions::Sessions::finish(&runtime, std::time::Instant::now());
+            let now = std::time::Instant::now();
+            let joined = crate::sessions::Sessions::finish(
+                std::sync::Arc::clone(&runtime),
+                now,
+                now + Duration::from_secs(20),
+            );
+            assert!(joined);
             let stats = runtime.stats();
             assert_eq!((stats.sessions, stats.threads), (0, 0), "{stats:?}");
         })
@@ -676,4 +682,351 @@ async fn an_incompatible_hello_says_what_the_daemon_speaks() {
         error.daemon_supported,
         DAEMON_SUPPORTED.iter().copied().map(pb::ProtocolVersion::from).collect::<Vec<_>>()
     );
+}
+
+// --- review round 1 -------------------------------------------------------------------------
+
+use std::sync::atomic::AtomicBool;
+
+use crate::sessions::tests::EchoPty;
+
+/// A rig over the scripted terminal, with the host at hand.
+fn echo_rig(limits: Limits, settings: SessionSettings) -> (SessionRig, Arc<EchoPty>) {
+    let (sessions, pty) = echo_sessions(settings);
+    (SessionRig::with(limits, sessions), pty)
+}
+
+impl Wire {
+    async fn create_session(&mut self, seen: &mut Seen) -> pb::SessionInfo {
+        let created = self.create(seen).await;
+        let id = created.session_id.clone();
+        self.until(seen, "the session to run", |seen| {
+            seen.events
+                .iter()
+                .any(|event| event.session_id == id && state(event) == pb::SessionState::Running)
+        })
+        .await;
+        created
+    }
+
+    async fn status(&mut self, seen: &mut Seen) -> pb::DaemonStatusResponse {
+        match self.ask(seen, Request::DaemonStatus(pb::DaemonStatusRequest {})).await {
+            Reply::DaemonStatus(status) => status,
+            other => panic!("unexpected reply {other:?}"),
+        }
+    }
+
+    async fn list(&mut self, seen: &mut Seen) -> Vec<pb::SessionInfo> {
+        match self.ask(seen, Request::SessionList(pb::SessionListRequest {})).await {
+            Reply::SessionList(list) => list.sessions,
+            other => panic!("unexpected reply {other:?}"),
+        }
+    }
+
+    async fn resize(
+        &mut self,
+        seen: &mut Seen,
+        session: &[u8],
+        cols: u32,
+        rows: u32,
+    ) -> (u32, u32) {
+        let request = pb::SessionResizeRequest { session_id: session.to_vec(), cols, rows };
+        match self.ask(seen, Request::SessionResize(request)).await {
+            Reply::SessionResize(size) => (size.cols, size.rows),
+            other => panic!("unexpected reply {other:?}"),
+        }
+    }
+}
+
+fn ended(seen: &Seen, session: &[u8]) -> Option<pb::SessionInfo> {
+    seen.events
+        .iter()
+        .rev()
+        .find(|event| event.session_id == session && state(event) == pb::SessionState::Exited)
+        .cloned()
+}
+
+/// Review finding 2: a sink that panics is replaced; the hub keeps hearing the session (its
+/// end, the live count), and a stop without force is not refused for good.
+#[tokio::test]
+async fn a_sink_that_panics_is_replaced_and_the_hub_keeps_hearing_the_session() {
+    let (mut sessions, _pty) = echo_sessions(test_settings());
+    let fault = Arc::new(AtomicBool::new(false));
+    sessions.sink_fault = Some(Arc::clone(&fault));
+    let rig = SessionRig::with(Limits::default(), sessions);
+    let (mut watcher, _task) = rig.rig.client().await;
+    let mut seen = Seen::default();
+    watcher.watch(&mut seen).await;
+    let created = watcher.create_session(&mut seen).await;
+    let (mut reader, reader_task) = rig.rig.client().await;
+    let mut read = Seen::default();
+    reader.subscribe_document(&mut read, &created.document_id, 0).await;
+
+    fault.store(true, std::sync::atomic::Ordering::SeqCst);
+    watcher.input(&mut seen, &created.session_id, "boom\r").await;
+    // The subscriber starts again: its connection ends, it subscribes anew and gets a
+    // snapshot.
+    tokio::time::timeout(STEP, reader_task)
+        .await
+        .expect("the subscriber was reset")
+        .expect("no panic");
+    let id = TerminalSessionId::from_bytes(&created.session_id).unwrap();
+    let handle = sessions_handle(&rig, id);
+    let deadline = std::time::Instant::now() + STEP;
+    while handle.info().sink_failed {
+        assert!(std::time::Instant::now() < deadline, "no new sink was attached");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (mut again, _task) = rig.rig.client().await;
+    let mut read = Seen::default();
+    let (snapshot, _) = again.subscribe_document(&mut read, &created.document_id, 0).await;
+    assert!(snapshot);
+    watcher.input(&mut seen, &created.session_id, "after the fault\r").await;
+    again.until(&mut read, "rows from the new sink", |read| read.saw_text("after the fault")).await;
+
+    // The hub still hears the session: its end, and so the live count.
+    watcher.input(&mut seen, &created.session_id, "exit\r").await;
+    let session = created.session_id.clone();
+    watcher.until(&mut seen, "the exit", |seen| ended(seen, &session).is_some()).await;
+    assert_eq!(watcher.status(&mut seen).await.live_resource_count, 0);
+    let stop =
+        watcher.ask(&mut seen, Request::DaemonStop(pb::DaemonStopRequest { force: false })).await;
+    assert_eq!(stop, Reply::DaemonStop(pb::DaemonStopResponse {}));
+    rig.finish().await;
+}
+
+fn sessions_handle(rig: &SessionRig, id: TerminalSessionId) -> console_mux::session::SessionHandle {
+    rig.handle(id)
+}
+
+/// Review finding 3: the whole shutdown stays inside its budget although a terminal is held
+/// by something outside the session.
+#[tokio::test]
+async fn the_shutdown_is_bounded_when_a_terminal_is_held() {
+    // The production settings: the drain grace is what the budget leaves.
+    let settings = SessionSettings::new(std::env::temp_dir().join("consoled-test-unused"));
+    let (rig, pty) = echo_rig(Limits::default(), settings);
+    let (mut wire, _task) = rig.rig.client().await;
+    let mut seen = Seen::default();
+    wire.watch(&mut seen).await;
+    let created = wire.create_session(&mut seen).await;
+    wire.subscribe_document(&mut seen, &created.document_id, 0).await;
+    wire.input(&mut seen, &created.session_id, "hold\r").await;
+    wire.until(&mut seen, "the hold", |seen| seen.saw_text("hold")).await;
+    let asked = std::time::Instant::now();
+    lock(&rig.rig.hub).request_stop(crate::hub::StopReason::Requested);
+    rig.pump.abort();
+    let runtime = lock(&rig.rig.hub).sessions().runtime();
+    let (joined, took) = tokio::task::spawn_blocking(move || {
+        let joined = crate::sessions::Sessions::finish(
+            runtime,
+            asked + crate::SESSION_STOP_GRACE,
+            asked + crate::sessions::SHUTDOWN_BUDGET,
+        );
+        (joined, asked.elapsed())
+    })
+    .await
+    .expect("finished");
+    eprintln!("shutdown with a held terminal: {took:?}, every thread joined: {joined}");
+    assert!(took <= crate::sessions::SHUTDOWN_BUDGET + Duration::from_millis(300), "{took:?}");
+    assert!(took < Duration::from_secs(5), "inside Windows' CLOSE_GRACE: {took:?}");
+    pty.release_all();
+}
+
+/// The brief: a full input queue is `QUOTA_EXCEEDED`, never a silent drop.
+#[tokio::test]
+async fn a_full_input_queue_is_quota_exceeded() {
+    let mut settings = test_settings();
+    settings.limits.input_queue_bytes = 64;
+    let (rig, pty) = echo_rig(Limits::default(), settings);
+    let (mut wire, _task) = rig.rig.client().await;
+    let mut seen = Seen::default();
+    wire.watch(&mut seen).await;
+    let created = wire.create_session(&mut seen).await;
+    wire.subscribe_document(&mut seen, &created.document_id, 0).await;
+    wire.input(&mut seen, &created.session_id, "stall\r").await;
+    wire.until(&mut seen, "the stall", |seen| seen.saw_text("stall")).await;
+    let forty = "y".repeat(40);
+    let first = wire.input(&mut seen, &created.session_id, &forty).await;
+    assert_eq!(first, Reply::SessionInput(pb::SessionInputResponse { input_seq: 2 }));
+    let full = wire.input(&mut seen, &created.session_id, &forty).await;
+    assert_eq!(code(&full), pb::ErrorCode::QuotaExceeded);
+    pty.release_all();
+    // Nothing was dropped: the next input after the queue drained gets the next number.
+    let deadline = std::time::Instant::now() + STEP;
+    let next = loop {
+        match wire.input(&mut seen, &created.session_id, "z").await {
+            Reply::SessionInput(response) => break response.input_seq,
+            _ => assert!(std::time::Instant::now() < deadline, "the queue never drained"),
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(next, 3, "the refused input took no number");
+    rig.finish().await;
+}
+
+/// The brief: ended sessions are kept up to the limit, the oldest removed first; requests
+/// for a removed session are `NOT_FOUND`; a forced terminate ends at once.
+#[tokio::test]
+async fn ended_sessions_are_retained_up_to_the_limit_and_then_not_found() {
+    let mut settings = test_settings();
+    settings.max_ended = 1;
+    let (rig, _pty) = echo_rig(Limits::default(), settings);
+    let (mut wire, _task) = rig.rig.client().await;
+    let mut seen = Seen::default();
+    wire.watch(&mut seen).await;
+    let first = wire.create_session(&mut seen).await;
+    let second = wire.create_session(&mut seen).await;
+    // Forced: the scripted terminal's kill ends it with code 1.
+    let force = |session: &[u8]| {
+        Request::SessionTerminate(pb::SessionTerminateRequest {
+            session_id: session.to_vec(),
+            force: true,
+        })
+    };
+    let terminated = wire.ask(&mut seen, force(&first.session_id)).await;
+    assert!(matches!(terminated, Reply::SessionTerminate(_)), "{terminated:?}");
+    let id = first.session_id.clone();
+    wire.until(&mut seen, "the forced end", |seen| ended(seen, &id).is_some()).await;
+    let exit = ended(&seen, &first.session_id).unwrap().exit;
+    assert_eq!(exit, Some(pb::ExitStatus { status: Some(pb::exit_status::Status::Code(1)) }));
+    assert_eq!(wire.list(&mut seen).await.len(), 2, "one ended session is kept");
+
+    wire.input(&mut seen, &second.session_id, "exit\r").await;
+    let id = second.session_id.clone();
+    wire.until(&mut seen, "the second exit", |seen| ended(seen, &id).is_some()).await;
+    let list = wire.list(&mut seen).await;
+    assert_eq!(list.len(), 1, "the oldest ended session was removed");
+    assert_eq!(list[0].session_id, second.session_id);
+
+    let rows = pb::BlockRowsRequest {
+        document_id: first.document_id.clone(),
+        block_id: console_domain::BlockId::new().to_bytes().to_vec(),
+        first_row: 0,
+        max_rows: 1,
+        cols: 80,
+    };
+    assert_eq!(code(&wire.ask(&mut seen, Request::BlockRows(rows)).await), pb::ErrorCode::NotFound);
+    assert_eq!(code(&wire.input(&mut seen, &first.session_id, "x").await), pb::ErrorCode::NotFound);
+    rig.finish().await;
+}
+
+/// The brief: `SessionEvent` on title, working directory, and mode changes.
+#[tokio::test]
+async fn title_cwd_and_mode_changes_are_session_events() {
+    let (rig, _pty) = echo_rig(Limits::default(), test_settings());
+    let (mut wire, _task) = rig.rig.client().await;
+    let mut seen = Seen::default();
+    wire.watch(&mut seen).await;
+    let created = wire.create_session(&mut seen).await;
+    wire.input(&mut seen, &created.session_id, "esc\r").await;
+    wire.until(&mut seen, "the title", |seen| {
+        seen.events.iter().any(|event| event.title == "m123 title")
+    })
+    .await;
+    wire.until(&mut seen, "bracketed paste", |seen| {
+        seen.events
+            .iter()
+            .any(|event| event.modes.as_ref().is_some_and(|modes| modes.bracketed_paste))
+    })
+    .await;
+    wire.until(&mut seen, "the working directory", |seen| {
+        seen.events
+            .iter()
+            .any(|event| event.cwd.as_ref().is_some_and(|cwd| cwd.path.contains("m123")))
+    })
+    .await;
+    rig.finish().await;
+}
+
+/// Spec §6.3: only the size authority (the client that typed last) resizes; another client
+/// is answered with the size in effect, unchanged.
+#[tokio::test]
+async fn only_the_size_authority_resizes() {
+    let (rig, _pty) = echo_rig(Limits::default(), test_settings());
+    let (mut typist, _task) = rig.rig.client().await;
+    let (mut other, _other_task) = rig.rig.client().await;
+    let mut seen = Seen::default();
+    typist.watch(&mut seen).await;
+    let created = typist.create_session(&mut seen).await;
+    typist.input(&mut seen, &created.session_id, "x").await;
+    let mut other_seen = Seen::default();
+    assert_eq!(other.resize(&mut other_seen, &created.session_id, 100, 40).await, (80, 24));
+    assert_eq!(typist.resize(&mut seen, &created.session_id, 100, 40).await, (100, 40));
+    rig.finish().await;
+}
+
+/// Review finding 5: one byte budget per client across documents. Three documents send
+/// their snapshots to one client that does not read: what the daemon holds for it stays
+/// within `Limits::max_client_bytes`.
+#[tokio::test]
+async fn three_snapshots_to_one_slow_client_stay_within_its_budget() {
+    let limits = Limits {
+        outbound_queue_bytes: 256 * 1024,
+        reply_pause_bytes: 128 * 1024,
+        ..Limits::default()
+    };
+    let (rig, _pty) = echo_rig(limits.clone(), test_settings());
+    let (mut good, _task) = rig.rig.client().await;
+    let mut seen = Seen::default();
+    good.watch(&mut seen).await;
+    let mut documents = Vec::new();
+    for _ in 0..3 {
+        let created = good.create_session(&mut seen).await;
+        good.input(&mut seen, &created.session_id, "blocks 3000\r").await;
+        let handle = rig.handle(TerminalSessionId::from_bytes(&created.session_id).unwrap());
+        let deadline = std::time::Instant::now() + STEP * 3;
+        loop {
+            let reply = handle.call(|engine| engine.document().len()).unwrap();
+            let blocks = reply.wait(STEP).unwrap();
+            if blocks >= 6000 {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "only {blocks} blocks");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        documents.push(created.document_id);
+    }
+
+    let (mut slow, slow_task) = rig.rig.accept(4 * 1024);
+    slow.hello().await;
+    for document in &documents {
+        let request = pb::DocumentSubscribeRequest {
+            document_id: document.clone(),
+            window: Some(pb::ViewportWindow {
+                follow_tail: true,
+                tail_blocks: 16,
+                ..Default::default()
+            }),
+            cols: 80,
+            ..Default::default()
+        };
+        slow.send(Request::DocumentSubscribe(request)).await;
+    }
+    let outlet = {
+        let deadline = std::time::Instant::now() + STEP;
+        loop {
+            if let Some(outlet) = lock(&rig.rig.hub).outlet(2) {
+                break outlet;
+            }
+            assert!(std::time::Instant::now() < deadline, "the slow client never joined");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    // The snapshots page while the client does not read: the daemon holds back or
+    // disconnects it, and never holds more than the budget.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !outlet.was_kicked() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let peak = outlet.peak_bytes();
+    eprintln!(
+        "three snapshots to a slow client: peak {peak} bytes, kicked {}",
+        outlet.was_kicked()
+    );
+    assert!(peak <= limits.max_client_bytes(), "{peak} > {}", limits.max_client_bytes());
+    assert!(peak > limits.max_client_bytes() / 4, "the snapshots did fill the queue: {peak}");
+    drop(slow);
+    let _ = tokio::time::timeout(STEP, slow_task).await;
+    rig.finish().await;
 }

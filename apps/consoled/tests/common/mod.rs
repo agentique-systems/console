@@ -142,6 +142,20 @@ impl TestDaemon {
         (daemon, client)
     }
 
+    /// Like [`TestDaemon::start`], with these variables added to the daemon's own environment.
+    pub fn start_with_env(tag: &str, vars: &[(&str, &str)]) -> TestDaemon {
+        let channel = unique_channel(tag);
+        let dir = tempfile::tempdir().expect("temporary data directory");
+        let mut command = daemon_command(&channel, dir.path(), 600);
+        for (name, value) in vars {
+            command.env(name, value);
+        }
+        let child = command.spawn().expect("start consoled");
+        let mut daemon = TestDaemon { child, channel, dir };
+        daemon.wait_ready();
+        daemon
+    }
+
     /// Starts a daemon with `--foreground`, its standard error going to [`stderr_path`], and
     /// waits until it serves.
     pub fn start_foreground(tag: &str) -> TestDaemon {

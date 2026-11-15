@@ -10,6 +10,7 @@
 use std::collections::VecDeque;
 use std::sync::{Mutex, PoisonError};
 
+use console_domain::TerminalSessionId;
 use console_mux::session::SessionInfo;
 use tokio::sync::Notify;
 
@@ -17,6 +18,8 @@ use tokio::sync::Notify;
 #[derive(Debug, Default)]
 pub struct EventQueue {
     queue: Mutex<VecDeque<SessionInfo>>,
+    /// Sessions whose sink was lost; at most one entry per sink that panicked.
+    lost: Mutex<Vec<TerminalSessionId>>,
     wake: Notify,
 }
 
@@ -38,6 +41,17 @@ impl EventQueue {
         }
         drop(queue);
         self.wake.notify_one();
+    }
+
+    /// A session's sink panicked and was retired by the runtime: the hub attaches a new one.
+    pub fn sink_lost(&self, session: TerminalSessionId) {
+        self.lost.lock().unwrap_or_else(PoisonError::into_inner).push(session);
+        self.wake.notify_one();
+    }
+
+    /// Takes the sessions whose sink was lost.
+    pub fn take_lost(&self) -> Vec<TerminalSessionId> {
+        std::mem::take(&mut *self.lost.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// Takes everything queued, in order.

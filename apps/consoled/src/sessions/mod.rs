@@ -77,12 +77,24 @@ pub struct SessionSettings {
     pub max_ended: usize,
 }
 
+/// The whole shutdown has to fit into the 5 s that Windows gives a console process to close
+/// (`CLOSE_GRACE`); this is what is planned of it, with half a second to spare: the graceful
+/// end ([`crate::SESSION_STOP_GRACE`]), then the forced end and the wait for terminals that
+/// something else holds ([`SHUTDOWN_DRAIN`]).
+pub const SHUTDOWN_BUDGET: Duration = Duration::from_millis(4500);
+
+/// How long a session waits for the output of a terminal to end after its child has ended,
+/// when something else holds the terminal (`SessionLimits::drain_grace`). The runtime waits
+/// this long after a forced end too, so it is what is left of [`SHUTDOWN_BUDGET`] after the
+/// graceful end.
+pub const SHUTDOWN_DRAIN: Duration = Duration::from_millis(1500);
+
 impl SessionSettings {
     /// The defaults, with the integration files below `integration_dir`.
     pub fn new(integration_dir: PathBuf) -> SessionSettings {
         SessionSettings {
             integration_dir,
-            limits: SessionLimits::default(),
+            limits: SessionLimits { drain_grace: SHUTDOWN_DRAIN, ..SessionLimits::default() },
             engine: EngineConfig::default(),
             publisher: PublisherLimits::default(),
             max_live: 64,
@@ -130,6 +142,9 @@ pub struct Sessions {
     ops: OperationLog,
     /// Connections that follow `SessionEvent`s.
     watchers: BTreeSet<u64>,
+    /// Test seam: handed to every sink created from now on (`DocSink::fault`).
+    #[cfg(test)]
+    pub(crate) sink_fault: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl std::fmt::Debug for Sessions {
@@ -184,6 +199,8 @@ impl Sessions {
             events: Arc::new(EventQueue::default()),
             ops: OperationLog::default(),
             watchers: BTreeSet::new(),
+            #[cfg(test)]
+            sink_fault: None,
         }
     }
 
@@ -257,10 +274,11 @@ impl Sessions {
     /// starts the session; the reply is its state, `CREATING`.
     pub fn create(
         &mut self,
+        conn: u64,
         key: &[u8],
         request: &pb::SessionCreateRequest,
     ) -> Result<pb::SessionInfo, RemoteError> {
-        let fresh = match self.ops.check(key, OpKind::Create, None)? {
+        let fresh = match self.ops.check(conn, key, OpKind::Create, None)? {
             Check::Repeat(Outcome::Created(id)) => return Ok(Self::wire(self.record(id)?)),
             Check::Repeat(_) => return Err(RemoteError::internal("operation log inconsistent")),
             Check::NoKey => None,
@@ -312,7 +330,12 @@ impl Sessions {
             launch.env.clone(),
             self.settings.publisher,
         )));
-        let sink = DocSink::new(Arc::clone(&core), Arc::clone(&self.events));
+        #[allow(unused_mut)] // set only in tests
+        let mut sink = DocSink::new(id, Arc::clone(&core), Arc::clone(&self.events));
+        #[cfg(test)]
+        {
+            sink.fault = self.sink_fault.clone();
+        }
         let options = StartOptions { shell_integration: !request.disable_shell_integration };
         let handle = spawn_session_with(config, options, Box::new(sink), &self.runtime)
             .map_err(|error| session_error(&error))?;
@@ -321,7 +344,7 @@ impl Sessions {
         self.records.insert(id, Record { handle, port, launch, info });
         self.documents.insert(document, id);
         if let Some(key) = fresh {
-            self.ops.remember(key, OpKind::Create, None, Outcome::Created(id));
+            self.ops.remember(conn, key, OpKind::Create, None, Outcome::Created(id));
         }
         self.record(id).map(Self::wire)
     }
@@ -335,7 +358,7 @@ impl Sessions {
         request: &pb::SessionInputRequest,
     ) -> Result<u64, RemoteError> {
         let id = session_id(&request.session_id)?;
-        let fresh = match self.ops.check(key, OpKind::Input, Some(id))? {
+        let fresh = match self.ops.check(conn, key, OpKind::Input, Some(id))? {
             Check::Repeat(Outcome::Input(seq)) => return Ok(seq),
             Check::Repeat(_) => return Err(RemoteError::internal("operation log inconsistent")),
             Check::NoKey => None,
@@ -348,7 +371,7 @@ impl Sessions {
             .map_err(|error| session_error(&error))?
             .0;
         if let Some(key) = fresh {
-            self.ops.remember(key, OpKind::Input, Some(id), Outcome::Input(seq));
+            self.ops.remember(conn, key, OpKind::Input, Some(id), Outcome::Input(seq));
         }
         Ok(seq)
     }
@@ -380,11 +403,12 @@ impl Sessions {
     /// once. A session that has ended already is not an error.
     pub fn terminate(
         &mut self,
+        conn: u64,
         key: &[u8],
         request: &pb::SessionTerminateRequest,
     ) -> Result<(), RemoteError> {
         let id = session_id(&request.session_id)?;
-        let fresh = match self.ops.check(key, OpKind::Terminate, Some(id))? {
+        let fresh = match self.ops.check(conn, key, OpKind::Terminate, Some(id))? {
             Check::Repeat(_) => return Ok(()),
             Check::NoKey => None,
             Check::New(key) => Some(key),
@@ -396,7 +420,7 @@ impl Sessions {
         }
         tracing::info!(session = %id, force = request.force, "termination requested");
         if let Some(key) = fresh {
-            self.ops.remember(key, OpKind::Terminate, Some(id), Outcome::Terminated);
+            self.ops.remember(conn, key, OpKind::Terminate, Some(id), Outcome::Terminated);
         }
         Ok(())
     }
@@ -457,6 +481,9 @@ impl Sessions {
     /// removes the oldest ended sessions beyond [`SessionSettings::max_ended`]. `send`
     /// queues a stream frame for a connection.
     pub fn apply_events(&mut self, mut send: impl FnMut(u64, pb::ServerFrame)) {
+        for id in self.events.take_lost() {
+            self.reattach(id);
+        }
         for info in self.events.take() {
             let Some(record) = self.records.get_mut(&info.id) else { continue };
             if record.info.state != info.state {
@@ -492,6 +519,27 @@ impl Sessions {
         }
     }
 
+    /// A session's sink panicked and was retired by the runtime (`DocSink`): a new one is
+    /// attached over the same document, with a new publisher (its subscribers start again
+    /// with a snapshot), so that the hub hears the session's state again.
+    fn reattach(&mut self, id: TerminalSessionId) {
+        let Some(record) = self.records.get(&id) else { return };
+        #[allow(unused_mut)] // set only in tests
+        let mut sink = DocSink::new(id, record.port.core(), Arc::clone(&self.events));
+        #[cfg(test)]
+        {
+            sink.fault = self.sink_fault.clone();
+        }
+        match record.handle.attach_sink(Box::new(sink)) {
+            Ok(()) => {
+                tracing::warn!(session = %id, "the session's sink failed; a new one was attached")
+            }
+            Err(error) => {
+                tracing::debug!(session = %id, %error, "no new sink: the session is gone")
+            }
+        }
+    }
+
     /// The daemon stops: every session that may still have a process is asked to end
     /// gracefully (spec §4.5, §6.6). [`finish`](Self::finish) forces what is left.
     pub fn terminate_all(&self) {
@@ -502,22 +550,49 @@ impl Sessions {
         }
     }
 
-    /// Waits until every session has ended or `deadline` has passed, then ends what is left
-    /// by force and joins every session thread (spec §6.1: the processes end with the
-    /// daemon). Blocks: call it after the runtime has stopped serving.
-    pub fn finish(runtime: &SessionRuntime, deadline: Instant) {
+    /// Ends the sessions when the daemon stops (spec §4.5, §6.1, §6.6). Blocks: call it after
+    /// the runtime has stopped serving.
+    ///
+    /// Waits until every session has ended gracefully or `forced_at` has passed; then ends
+    /// what is left by force and joins every session thread (`SessionRuntime::shutdown`).
+    /// That can take [`SHUTDOWN_DRAIN`] more where something outside a session holds its
+    /// terminal; whatever happens, this returns by `end_by`. `true` when every session thread
+    /// was joined; `false` when `end_by` came first (the threads that are left only wait for
+    /// a terminal that something else holds, and end with the process).
+    pub fn finish(runtime: Arc<SessionRuntime>, forced_at: Instant, end_by: Instant) -> bool {
         let running = || {
             runtime.sessions().iter().filter(|session| !session.info().state.is_terminal()).count()
         };
         // Short, and only during the shutdown: the runtime has no wait of its own.
-        while running() > 0 && Instant::now() < deadline {
+        while running() > 0 && Instant::now() < forced_at {
             std::thread::sleep(Duration::from_millis(20));
         }
         let left = running();
         if left > 0 {
             tracing::warn!(sessions = left, "sessions did not end in time; ending them by force");
         }
-        runtime.shutdown();
+        let (done, finished) = std::sync::mpsc::channel();
+        let shutting = Arc::clone(&runtime);
+        let spawned =
+            std::thread::Builder::new().name("session-shutdown".to_owned()).spawn(move || {
+                shutting.shutdown();
+                let _ = done.send(());
+            });
+        if spawned.is_err() {
+            // No thread to spare: the shutdown runs here, bounded by the drain grace.
+            runtime.shutdown();
+            return true;
+        }
+        let left = end_by.saturating_duration_since(Instant::now());
+        match finished.recv_timeout(left) {
+            Ok(()) => true,
+            Err(_) => {
+                tracing::warn!(
+                    "the session shutdown did not finish within its budget; exiting anyway"
+                );
+                false
+            }
+        }
     }
 }
 

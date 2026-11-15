@@ -59,6 +59,10 @@ pub struct OutletLimits {
     pub stream_frames: usize,
     /// Bytes the queue may hold together with a new stream frame.
     pub stream_bytes: usize,
+    /// Bytes the queue may hold with any frame, a reply included: one budget per client,
+    /// whichever session workers and documents fill it. A reply that would pass it means
+    /// that the client does not read; it is disconnected.
+    pub total_bytes: usize,
 }
 
 /// The queue of one client. See the module documentation.
@@ -185,17 +189,15 @@ impl Outlet {
         let bytes = frame.encoded_len();
         let guard = locked(&self.sender);
         let Some(sender) = guard.as_ref() else { return false };
-        if stream {
-            let frames = sender.max_capacity() - sender.capacity();
-            let queued = self.queued_bytes();
-            if frames >= self.limits.stream_frames
-                || queued.saturating_add(bytes) > self.limits.stream_bytes
-            {
-                // `kick` takes the lock itself.
-                drop(guard);
-                self.kick(SLOW_CLIENT);
-                return false;
-            }
+        let queued = self.queued_bytes();
+        let over_stream = stream
+            && (sender.max_capacity() - sender.capacity() >= self.limits.stream_frames
+                || queued.saturating_add(bytes) > self.limits.stream_bytes);
+        if over_stream || queued.saturating_add(bytes) > self.limits.total_bytes {
+            // `kick` takes the lock itself.
+            drop(guard);
+            self.kick(SLOW_CLIENT);
+            return false;
         }
         // Counted before the writer can take the frame, so the count never goes below zero.
         let now = self.queued_bytes.fetch_add(bytes, Ordering::SeqCst) + bytes;
@@ -317,8 +319,10 @@ mod tests {
 
     #[test]
     fn stream_frames_kick_at_the_frame_limit_and_replies_still_fit() {
-        let (outlet, mut receiver) =
-            Outlet::new(1, OutletLimits { stream_frames: 3, stream_bytes: usize::MAX });
+        let (outlet, mut receiver) = Outlet::new(
+            1,
+            OutletLimits { stream_frames: 3, stream_bytes: usize::MAX, total_bytes: usize::MAX },
+        );
         for _ in 0..3 {
             assert!(outlet.stream(delta(4)));
         }
@@ -336,8 +340,10 @@ mod tests {
     #[test]
     fn stream_frames_kick_at_the_byte_limit() {
         let one = delta(1000).encoded_len();
-        let (outlet, mut receiver) =
-            Outlet::new(1, OutletLimits { stream_frames: 100, stream_bytes: 3 * one });
+        let (outlet, mut receiver) = Outlet::new(
+            1,
+            OutletLimits { stream_frames: 100, stream_bytes: 3 * one, total_bytes: usize::MAX },
+        );
         for _ in 0..3 {
             assert!(outlet.stream(delta(1000)));
         }
@@ -351,8 +357,10 @@ mod tests {
 
     #[test]
     fn a_reply_without_room_kicks_and_a_closed_writer_is_not_a_slow_client() {
-        let (outlet, _receiver) =
-            Outlet::new(1, OutletLimits { stream_frames: 0, stream_bytes: 0 });
+        let (outlet, _receiver) = Outlet::new(
+            1,
+            OutletLimits { stream_frames: 0, stream_bytes: 0, total_bytes: usize::MAX },
+        );
         for n in 0..REPLY_HEADROOM as u64 {
             assert!(outlet.reply(ping(n + 1)));
         }
@@ -360,7 +368,7 @@ mod tests {
         assert!(outlet.was_kicked());
 
         let (outlet, receiver) =
-            Outlet::new(2, OutletLimits { stream_frames: 9, stream_bytes: 99 });
+            Outlet::new(2, OutletLimits { stream_frames: 9, stream_bytes: 99, total_bytes: 999 });
         drop(receiver);
         assert!(!outlet.reply(ping(1)), "the writer is gone");
         assert!(outlet.is_closed());
@@ -370,7 +378,7 @@ mod tests {
     #[tokio::test]
     async fn a_kick_wakes_the_connection_task_also_when_it_came_first() {
         let (outlet, _receiver) =
-            Outlet::new(1, OutletLimits { stream_frames: 1, stream_bytes: 9 });
+            Outlet::new(1, OutletLimits { stream_frames: 1, stream_bytes: 9, total_bytes: 99 });
         outlet.kick("test");
         tokio::time::timeout(std::time::Duration::from_secs(5), outlet.kicked())
             .await
@@ -382,5 +390,23 @@ mod tests {
             outlet.call_done();
         }
         assert_eq!(outlet.pending_calls(), 0);
+    }
+
+    /// Review finding 5: replies count against the client's one byte budget too.
+    #[test]
+    fn replies_that_pass_the_byte_budget_kick() {
+        let reply = |len| pb::ServerFrame { request_id: 5, ..delta(len) };
+        let one = reply(1000).encoded_len();
+        let (outlet, _receiver) = Outlet::new(
+            1,
+            OutletLimits { stream_frames: 100, stream_bytes: one, total_bytes: 3 * one },
+        );
+        for _ in 0..3 {
+            assert!(outlet.reply(reply(1000)));
+        }
+        assert!(!outlet.was_kicked());
+        assert!(!outlet.reply(reply(1)), "past the budget");
+        assert!(outlet.was_kicked());
+        assert_eq!(outlet.peak_bytes(), 3 * one);
     }
 }

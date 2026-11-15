@@ -58,8 +58,11 @@
 //! A stop (a forced `DaemonStop`, a control event; the idle exit only happens without live
 //! sessions) asks every session to end gracefully at once. When the daemon has stopped
 //! serving, what has not ended within [`SESSION_STOP_GRACE`] of the request is ended by
-//! force, and every session thread is joined, all within the 5 s that Windows gives a
-//! console process to close.
+//! force, and every session thread is joined. The whole of it is bounded by
+//! [`sessions::SHUTDOWN_BUDGET`] (4.5 s from the request), inside the 5 s that Windows gives
+//! a console process to close: a terminal that something outside a session holds is waited
+//! for at most [`sessions::SHUTDOWN_DRAIN`], and a thread that is still blocked on one when
+//! the budget is spent ends with the process.
 //!
 //! # Modules
 //!
@@ -390,13 +393,23 @@ fn serve_channel(
     if let Some(hub) = shared {
         // The sessions end with the daemon (spec §6.1): gracefully if they do so within the
         // grace, by force otherwise; no process and no session thread is left.
-        let (sessions, asked) = {
+        let (session_runtime, asked) = {
             let hub = hub::lock(&hub);
             (hub.sessions().runtime(), hub.stop_requested_at())
         };
-        let deadline = asked.unwrap_or_else(std::time::Instant::now) + SESSION_STOP_GRACE;
-        Sessions::finish(&sessions, deadline);
-        let stats = sessions.stats();
+        let asked = asked.unwrap_or_else(std::time::Instant::now);
+        let joined = Sessions::finish(
+            std::sync::Arc::clone(&session_runtime),
+            asked + SESSION_STOP_GRACE,
+            asked + sessions::SHUTDOWN_BUDGET,
+        );
+        let stats = session_runtime.stats();
+        if !joined {
+            tracing::warn!(
+                threads = stats.threads,
+                "session threads are left; they end with the process"
+            );
+        }
         tracing::info!(
             threads = stats.threads,
             abandoned = stats.abandoned_threads,
