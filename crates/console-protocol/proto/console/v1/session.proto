@@ -394,6 +394,12 @@ message DocumentSetWindowRequest {
 // The values in effect after the daemon applied its limits: a window larger than the daemon
 // allows is clamped, and `cols` is clamped to the supported range (0 is refused with
 // INVALID_REQUEST; widths above 1,000 are clamped to 1,000). (C-1.4)
+//
+// An absent or empty `window` is a valid answer: the request named no block the daemon holds
+// (a reversed range, or blocks that are gone), and no block's rows are pushed until the next
+// request. `cols` is the width the daemon will lay closed blocks out for; it may take effect
+// a moment after this reply (the daemon debounces width changes), and row counts announced
+// before the daemon's re-announcement are for the previous width. (C-1.4, clarified 2026-11-15)
 message DocumentSetWindowResponse {
   ViewportWindow window = 1;
   uint32 cols = 2;
@@ -445,6 +451,16 @@ message RowsDelta {
   // The width in columns the rows are laid out for; 0 means the PTY width (the active block).
   // A client whose layout width for this block differs discards the rows and fetches at its
   // own width instead of storing them. (C-1.4)
+  //
+  // The width speaks for the whole block as the patch leaves it, not only for the rows
+  // listed: a patch on the revision the client holds (`base_revision` is that revision) says
+  // that the rows the client keeps below `first_row` are laid out for `cols` too. This is how
+  // a block that closes while the subscriber's width equals the PTY width keeps its rows: the
+  // delta that closes it carries `block_changed` and one such patch with the subscriber's
+  // width (often with no rows at all, `first_row == row_count`), and the rows the client held
+  // with width 0 are from then on rows at that width. When the widths differ, the closing
+  // delta carries a patch that stands alone at the subscriber's width instead. A block that
+  // closes with no `rows` op in the same delta keeps nothing. (C-1.4, clarified 2026-11-15)
   uint32 cols = 8;
 }
 
