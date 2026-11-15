@@ -377,7 +377,11 @@ message DocumentSubscribeRequest {
 // clarified 2026-11-15)
 message DocumentSubscribeResponse {
   // True when the delta log no longer reaches back to `last_seq` (or the client asked for
-  // it): `blocks` is then the complete block list and the client replaces its state.
+  // it): `blocks` is then the complete block list and the client replaces its state. The
+  // daemon may also answer with a snapshot when the log still holds `last_seq` but the deltas
+  // up to some later number were rebuilt from the document for another subscriber and are not
+  // the same for every subscriber; a client cannot tell the difference and need not.
+  // (clarified 2026-11-15)
   bool snapshot = 1;
   uint64 resume_seq = 2;
   repeated BlockInfo blocks = 3;
