@@ -52,7 +52,10 @@ use console_mux::session::{
 use console_protocol::{RemoteError, pb};
 use console_terminal::Modes;
 
-pub use doc::{DocCore, DocPort, DocRequest, DocSink};
+pub use doc::{DocCore, DocPort, DocRequest, DocSink, StateSink};
+
+/// How often a session's failed sink is replaced before its document is given up.
+pub const MAX_REATTACH: u32 = 3;
 pub use events::EventQueue;
 pub use ops::{Check, OpKind, OperationLog, Outcome};
 pub use wire::session_info;
@@ -79,22 +82,18 @@ pub struct SessionSettings {
 
 /// The whole shutdown has to fit into the 5 s that Windows gives a console process to close
 /// (`CLOSE_GRACE`); this is what is planned of it, with half a second to spare: the graceful
-/// end ([`crate::SESSION_STOP_GRACE`]), then the forced end and the wait for terminals that
-/// something else holds ([`SHUTDOWN_DRAIN`]).
+/// end ([`crate::SESSION_STOP_GRACE`]), then the forced end and at most the rest of the
+/// budget for terminals that something else holds ([`Sessions::finish`]).
 pub const SHUTDOWN_BUDGET: Duration = Duration::from_millis(4500);
 
-/// How long a session waits for the output of a terminal to end after its child has ended,
-/// when something else holds the terminal (`SessionLimits::drain_grace`). The runtime waits
-/// this long after a forced end too, so it is what is left of [`SHUTDOWN_BUDGET`] after the
-/// graceful end.
-pub const SHUTDOWN_DRAIN: Duration = Duration::from_millis(1500);
-
 impl SessionSettings {
-    /// The defaults, with the integration files below `integration_dir`.
+    /// The defaults, with the integration files below `integration_dir`. A shell that exits
+    /// by itself keeps the runtime's drain grace (5 s): output of a background job can
+    /// legitimately trail; only the shutdown waits less ([`Sessions::finish`]).
     pub fn new(integration_dir: PathBuf) -> SessionSettings {
         SessionSettings {
             integration_dir,
-            limits: SessionLimits { drain_grace: SHUTDOWN_DRAIN, ..SessionLimits::default() },
+            limits: SessionLimits::default(),
             engine: EngineConfig::default(),
             publisher: PublisherLimits::default(),
             max_live: 64,
@@ -128,6 +127,8 @@ struct Record {
     /// repeated create report, so that a client never sees a state older than one it was
     /// sent (events that are still queued are newer).
     info: SessionInfo,
+    /// How often a new sink was attached because the last one panicked.
+    reattached: u32,
 }
 
 /// The sessions of one daemon. See the module documentation.
@@ -145,6 +146,9 @@ pub struct Sessions {
     /// Test seam: handed to every sink created from now on (`DocSink::fault`).
     #[cfg(test)]
     pub(crate) sink_fault: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Test seam: handed to every sink created from now on (`DocSink::attach_fault`).
+    #[cfg(test)]
+    pub(crate) attach_fault: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl std::fmt::Debug for Sessions {
@@ -201,6 +205,8 @@ impl Sessions {
             watchers: BTreeSet::new(),
             #[cfg(test)]
             sink_fault: None,
+            #[cfg(test)]
+            attach_fault: None,
         }
     }
 
@@ -335,13 +341,14 @@ impl Sessions {
         #[cfg(test)]
         {
             sink.fault = self.sink_fault.clone();
+            sink.attach_fault = self.attach_fault.clone();
         }
         let options = StartOptions { shell_integration: !request.disable_shell_integration };
         let handle = spawn_session_with(config, options, Box::new(sink), &self.runtime)
             .map_err(|error| session_error(&error))?;
         let port = DocPort::new(handle.clone(), core);
         tracing::info!(session = %id, %document, integration = options.shell_integration, "session requested");
-        self.records.insert(id, Record { handle, port, launch, info });
+        self.records.insert(id, Record { handle, port, launch, info, reattached: 0 });
         self.documents.insert(document, id);
         if let Some(key) = fresh {
             self.ops.remember(conn, key, OpKind::Create, None, Outcome::Created(id));
@@ -522,13 +529,33 @@ impl Sessions {
     /// A session's sink panicked and was retired by the runtime (`DocSink`): a new one is
     /// attached over the same document, with a new publisher (its subscribers start again
     /// with a snapshot), so that the hub hears the session's state again.
+    ///
+    /// At most [`MAX_REATTACH`] times per session: a sink that keeps failing (its
+    /// resynchronisation too) would otherwise disconnect every subscriber again and again.
+    /// After that the document is given up (its requests are refused with `INTERNAL`), and a
+    /// sink that only reports the session's state ([`StateSink`], which cannot fail) keeps
+    /// the hub informed: the live count, the end, a stop without force.
     fn reattach(&mut self, id: TerminalSessionId) {
-        let Some(record) = self.records.get(&id) else { return };
+        let Some(record) = self.records.get_mut(&id) else { return };
+        record.reattached += 1;
+        if record.reattached > MAX_REATTACH {
+            record.port.fail();
+            let sink = StateSink::new(Arc::clone(&self.events));
+            if record.handle.attach_sink(Box::new(sink)).is_ok() {
+                tracing::error!(
+                    session = %id,
+                    attempts = MAX_REATTACH,
+                    "the session's sink keeps failing; its document is given up, its state is still reported"
+                );
+            }
+            return;
+        }
         #[allow(unused_mut)] // set only in tests
         let mut sink = DocSink::new(id, record.port.core(), Arc::clone(&self.events));
         #[cfg(test)]
         {
             sink.fault = self.sink_fault.clone();
+            sink.attach_fault = self.attach_fault.clone();
         }
         match record.handle.attach_sink(Box::new(sink)) {
             Ok(()) => {
@@ -554,11 +581,14 @@ impl Sessions {
     /// the runtime has stopped serving.
     ///
     /// Waits until every session has ended gracefully or `forced_at` has passed; then ends
-    /// what is left by force and joins every session thread (`SessionRuntime::shutdown`).
-    /// That can take [`SHUTDOWN_DRAIN`] more where something outside a session holds its
-    /// terminal; whatever happens, this returns by `end_by`. `true` when every session thread
-    /// was joined; `false` when `end_by` came first (the threads that are left only wait for
-    /// a terminal that something else holds, and end with the process).
+    /// what is left by force and joins every session thread (`SessionRuntime::shutdown`, on a
+    /// thread of its own). Where something outside a session holds its terminal, the runtime
+    /// would wait the session's whole drain grace (5 s) for the end of the output; this waits
+    /// only until `end_by`, which is the short wait of the shutdown path. Whatever happens,
+    /// this returns by `end_by`. `true` when every session thread was joined; `false` when
+    /// `end_by` came first: the processes of the sessions are ended already (forced end), and
+    /// the threads that are left only wait for a terminal that something else holds; they end
+    /// with the process.
     pub fn finish(runtime: Arc<SessionRuntime>, forced_at: Instant, end_by: Instant) -> bool {
         let running = || {
             runtime.sessions().iter().filter(|session| !session.info().state.is_terminal()).count()
@@ -579,9 +609,18 @@ impl Sessions {
                 let _ = done.send(());
             });
         if spawned.is_err() {
-            // No thread to spare: the shutdown runs here, bounded by the drain grace.
-            runtime.shutdown();
-            return true;
+            // No thread to spare, and `shutdown` could outlast the budget here. Every session
+            // is ended by force instead (that does not block), and what is left is waited for
+            // until `end_by` only: a session's processes are gone with its forced end, and
+            // its threads end with the process (on Windows the Job Objects close with it).
+            tracing::warn!("no thread for the session shutdown; ending the sessions by force");
+            for session in runtime.sessions() {
+                let _ = session.terminate(true);
+            }
+            while running() > 0 && Instant::now() < end_by {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            return false;
         }
         let left = end_by.saturating_duration_since(Instant::now());
         match finished.recv_timeout(left) {

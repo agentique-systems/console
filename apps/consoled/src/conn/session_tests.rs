@@ -795,6 +795,60 @@ async fn a_sink_that_panics_is_replaced_and_the_hub_keeps_hearing_the_session() 
     rig.finish().await;
 }
 
+/// Review round 2, finding 2: a sink whose resynchronisation panics too is replaced at most
+/// `MAX_REATTACH` times; then the document is given up (`INTERNAL`), and the session's state
+/// is still reported: its end, the live count, a stop without force.
+#[tokio::test]
+async fn a_sink_that_keeps_failing_is_given_up_and_the_state_still_reported() {
+    let (mut sessions, _pty) = echo_sessions(test_settings());
+    let fault = Arc::new(AtomicBool::new(false));
+    sessions.sink_fault = Some(Arc::clone(&fault));
+    sessions.attach_fault = Some(Arc::new(AtomicBool::new(true)));
+    let rig = SessionRig::with(Limits::default(), sessions);
+    let (mut watcher, _task) = rig.rig.client().await;
+    let mut seen = Seen::default();
+    watcher.watch(&mut seen).await;
+    let created = watcher.create_session(&mut seen).await;
+
+    fault.store(true, std::sync::atomic::Ordering::SeqCst);
+    watcher.input(&mut seen, &created.session_id, "boom\r").await;
+    let id = TerminalSessionId::from_bytes(&created.session_id).unwrap();
+    let handle = sessions_handle(&rig, id);
+    // The panics stop: the state-only sink is attached after the last attempt.
+    let deadline = std::time::Instant::now() + STEP;
+    let subscribe = || {
+        Request::DocumentSubscribe(pb::DocumentSubscribeRequest {
+            document_id: created.document_id.clone(),
+            cols: 80,
+            ..Default::default()
+        })
+    };
+    loop {
+        let reply = watcher.ask(&mut seen, subscribe()).await;
+        if matches!(&reply, Reply::Error(error) if error.code == pb::ErrorCode::Internal as i32) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "the document was not given up: {reply:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let deadline = std::time::Instant::now() + STEP;
+    while handle.info().sink_failed {
+        assert!(std::time::Instant::now() < deadline, "no sink is attached");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!handle.info().sink_failed, "the state-only sink does not fail");
+
+    watcher.input(&mut seen, &created.session_id, "exit\r").await;
+    let session = created.session_id.clone();
+    watcher.until(&mut seen, "the exit", |seen| ended(seen, &session).is_some()).await;
+    assert_eq!(watcher.status(&mut seen).await.live_resource_count, 0);
+    let stop =
+        watcher.ask(&mut seen, Request::DaemonStop(pb::DaemonStopRequest { force: false })).await;
+    assert_eq!(stop, Reply::DaemonStop(pb::DaemonStopResponse {}));
+    rig.finish().await;
+}
+
 fn sessions_handle(rig: &SessionRig, id: TerminalSessionId) -> console_mux::session::SessionHandle {
     rig.handle(id)
 }

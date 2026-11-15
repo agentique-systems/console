@@ -61,8 +61,8 @@
 //! force, and every session thread is joined. The whole of it is bounded by
 //! [`sessions::SHUTDOWN_BUDGET`] (4.5 s from the request), inside the 5 s that Windows gives
 //! a console process to close: a terminal that something outside a session holds is waited
-//! for at most [`sessions::SHUTDOWN_DRAIN`], and a thread that is still blocked on one when
-//! the budget is spent ends with the process.
+//! for only as long as the budget lasts, and a thread that is still blocked on one then ends
+//! with the process (the session's own processes are gone with its forced end).
 //!
 //! # Modules
 //!

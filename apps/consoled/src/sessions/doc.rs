@@ -261,6 +261,9 @@ pub struct DocSink {
     /// Test seam: the next `on_engine` panics while this is set.
     #[cfg(test)]
     pub(crate) fault: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Test seam: `on_attach` panics while this is set.
+    #[cfg(test)]
+    pub(crate) attach_fault: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl DocSink {
@@ -277,6 +280,8 @@ impl DocSink {
             busy: false,
             #[cfg(test)]
             fault: None,
+            #[cfg(test)]
+            attach_fault: None,
         }
     }
 
@@ -323,6 +328,10 @@ impl SessionSink for DocSink {
 
     fn on_attach(&mut self, engine: &mut dyn EngineAccess, info: &SessionInfo, at: Timestamp) {
         self.call(|sink| {
+            #[cfg(test)]
+            if sink.attach_fault.as_ref().is_some_and(|fault| fault.load(Ordering::SeqCst)) {
+                panic!("test fault in on_attach");
+            }
             let mut core = lock(&sink.core);
             // What the subscribers were told before is unknown: they start again.
             core.reset("the session's document was resynchronised");
@@ -334,6 +343,27 @@ impl SessionSink for DocSink {
 
     fn on_memory_pressure(&mut self, engine: &mut dyn EngineAccess, used: usize, budget: usize) {
         self.call(|sink| lock(&sink.core).evict(engine, used, budget));
+    }
+}
+
+/// The sink of a session whose document was given up: it only passes the session's state on,
+/// which cannot fail, so that the hub keeps hearing the session (its end, the live count).
+pub struct StateSink {
+    events: Arc<EventQueue>,
+}
+
+impl StateSink {
+    /// A sink that reports state to `events`, and nothing else.
+    pub fn new(events: Arc<EventQueue>) -> StateSink {
+        StateSink { events }
+    }
+}
+
+impl SessionSink for StateSink {
+    fn on_engine(&mut self, _: &mut dyn EngineAccess, _: &[EngineEvent], _: Timestamp) {}
+
+    fn on_state(&mut self, info: &SessionInfo) {
+        self.events.push(info);
     }
 }
 
@@ -387,14 +417,20 @@ impl CallState {
     }
 
     /// The call is dropped without having run. `true` when the dropping side must answer.
+    ///
+    /// Every step is one compare-exchange, so the hub's [`arm`](Self::arm) can only happen
+    /// entirely before or entirely after it: before, the state is `ARMED` and the destructor
+    /// answers; after, the state is `DROPPED` and the hub learns [`Armed::Dropped`].
     pub fn dropped(&self) -> bool {
-        match self.0.compare_exchange(ARMED, DROPPED, Ordering::SeqCst, Ordering::SeqCst) {
-            Ok(_) => true,
-            Err(RAN) => false,
-            Err(_) => {
-                self.0.store(DROPPED, Ordering::SeqCst);
-                false
+        match self.0.compare_exchange(PENDING, DROPPED, Ordering::SeqCst, Ordering::SeqCst) {
+            // Not armed yet: the hub will find `DROPPED` and answer.
+            Ok(_) => false,
+            // Armed: only this side changes an armed state, so this exchange succeeds.
+            Err(ARMED) => {
+                self.0.compare_exchange(ARMED, DROPPED, Ordering::SeqCst, Ordering::SeqCst).is_ok()
             }
+            // It ran (and answered), or was dropped already.
+            Err(_) => false,
         }
     }
 
@@ -414,12 +450,28 @@ struct Ticket {
     request_id: u64,
     state: Arc<CallState>,
     ran: bool,
+    /// The call ran to its end, and so has answered.
+    answered: bool,
+}
+
+impl Ticket {
+    /// The call ran to its end and answered.
+    fn answered(&mut self) {
+        self.answered = true;
+    }
 }
 
 impl Drop for Ticket {
     fn drop(&mut self) {
-        if !self.ran && self.state.dropped() {
-            let error = RemoteError::not_found("the session was removed");
+        if !self.ran {
+            if self.state.dropped() {
+                let error = RemoteError::not_found("the session was removed");
+                self.outlet.reply(error_frame(self.request_id, error));
+            }
+        } else if !self.answered {
+            // The call panicked on the worker (the runtime catches it; the session carries
+            // on): the request still gets its one answer.
+            let error = RemoteError::internal("the request failed in the daemon");
             self.outlet.reply(error_frame(self.request_id, error));
         }
         self.outlet.call_done();
@@ -432,6 +484,9 @@ impl Drop for Ticket {
 pub struct DocPort {
     handle: SessionHandle,
     core: Arc<Mutex<DocCore>>,
+    /// Set when the session's document is given up (its sink failed again and again): its
+    /// requests are refused from then on.
+    failed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl std::fmt::Debug for DocPort {
@@ -443,7 +498,7 @@ impl std::fmt::Debug for DocPort {
 impl DocPort {
     /// The port of the session behind `handle`, whose document `core` publishes.
     pub fn new(handle: SessionHandle, core: Arc<Mutex<DocCore>>) -> DocPort {
-        DocPort { handle, core }
+        DocPort { handle, core, failed: Arc::default() }
     }
 
     /// Hands a client's document request to the session's worker. The reply, and what the
@@ -455,6 +510,9 @@ impl DocPort {
         request_id: u64,
         request: DocRequest,
     ) -> Result<(), RemoteError> {
+        if self.failed.load(Ordering::SeqCst) {
+            return Err(RemoteError::internal("the document of this session is unavailable"));
+        }
         outlet.call_started();
         let state = Arc::new(CallState::default());
         let mut ticket = Ticket {
@@ -462,12 +520,14 @@ impl DocPort {
             request_id,
             state: Arc::clone(&state),
             ran: false,
+            answered: false,
         };
         let core = Arc::clone(&self.core);
         let queued = self.handle.with_engine(Box::new(move |engine| {
             ticket.ran = true;
             ticket.state.run();
             lock(&core).serve(engine, &ticket.outlet, request_id, request);
+            ticket.answered();
         }));
         match queued {
             Ok(()) => match state.arm() {
@@ -483,6 +543,11 @@ impl DocPort {
     /// The core this port reaches, for a sink that is attached anew.
     pub fn core(&self) -> Arc<Mutex<DocCore>> {
         Arc::clone(&self.core)
+    }
+
+    /// Gives the document up: its requests are refused from now on.
+    pub fn fail(&self) {
+        self.failed.store(true, Ordering::SeqCst);
     }
 
     /// Ends the subscription of `conn` without an answer (its connection is gone).
@@ -825,6 +890,7 @@ mod tests {
             request_id: 9,
             state: Arc::clone(&state),
             ran: false,
+            answered: false,
         };
         drop(ticket);
         assert!(frames(&mut receiver).is_empty(), "the dropped call did not answer");
@@ -838,6 +904,7 @@ mod tests {
             request_id: 10,
             state: Arc::clone(&state),
             ran: false,
+            answered: false,
         };
         assert_eq!(state.arm(), Armed::Yes);
         drop(ticket);
@@ -893,5 +960,72 @@ mod tests {
         assert!(is_snapshot, "numbers from before the reset cannot be replayed");
         assert!(resume_seq >= before);
         assert!(seqs.iter().all(|seq| *seq > before), "{seqs:?} after {before}");
+    }
+
+    /// Review round 2, finding 1: the hub arming and the worker dropping the call at the
+    /// same moment. Each side is one compare-exchange, so only the two orders exist; both
+    /// leave exactly one side to answer. A barrier releases both threads together, many
+    /// times, so that both orders (and the closest overlaps) occur.
+    #[test]
+    fn arming_and_dropping_at_the_same_moment_leave_exactly_one_answer() {
+        use std::sync::Barrier;
+        let rounds = 20_000;
+        let (mut hub_answered, mut drop_answered) = (0, 0);
+        for _ in 0..rounds {
+            let state = Arc::new(CallState::default());
+            let barrier = Arc::new(Barrier::new(2));
+            let worker = {
+                let (state, barrier) = (Arc::clone(&state), Arc::clone(&barrier));
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    state.dropped()
+                })
+            };
+            barrier.wait();
+            let armed = state.arm();
+            let destructor_answers = worker.join().expect("no panic");
+            let hub_answers = armed == Armed::Dropped;
+            assert_ne!(armed, Armed::Ran, "the call never ran");
+            assert!(
+                hub_answers != destructor_answers,
+                "exactly one answer: hub {hub_answers}, destructor {destructor_answers}"
+            );
+            hub_answered += usize::from(hub_answers);
+            drop_answered += usize::from(destructor_answers);
+        }
+        eprintln!(
+            "of {rounds} races the hub answered {hub_answered}, the destructor {drop_answered}"
+        );
+    }
+
+    /// Review round 2, finding 3: a call that panics on the worker still answers.
+    #[test]
+    fn a_call_that_panics_answers_internal() {
+        let (client, mut receiver) = outlet(5);
+        client.call_started();
+        let state = Arc::new(CallState::default());
+        let mut ticket = Ticket {
+            outlet: Arc::clone(&client),
+            request_id: 11,
+            state: Arc::clone(&state),
+            ran: false,
+            answered: false,
+        };
+        assert_eq!(state.arm(), Armed::Yes);
+        let call = move || {
+            ticket.ran = true;
+            ticket.state.run();
+            panic!("a defect while serving");
+        };
+        assert!(catch_unwind(AssertUnwindSafe(call)).is_err());
+        let answers: Vec<(u64, i32)> = frames(&mut receiver)
+            .into_iter()
+            .map(|frame| match frame.body {
+                Some(pb::server_frame::Body::Error(error)) => (frame.request_id, error.code),
+                other => panic!("expected an error, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(answers, [(11, pb::ErrorCode::Internal as i32)]);
+        assert_eq!(client.pending_calls(), 0);
     }
 }
