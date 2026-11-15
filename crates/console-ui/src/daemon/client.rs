@@ -8,12 +8,18 @@
 //! * a **connect** and every **request** run on a short-lived helper thread
 //!   ([`run_blocking`]); the future completes when the thread hands its result over. A window
 //!   makes a few requests per connection, so a thread per call costs nothing that matters.
-//! * the **events** of a connection are read by one thread per connection ([`pump`]), which
-//!   blocks in the client's receiver and forwards what the worker needs into a bounded queue.
+//! * the **events** of a connection are read by three threads per connection, each blocking
+//!   in one receiver of the client and forwarding into one bounded queue: the toy events
+//!   ([`pump`]), the ordered stream ([`stream_pump`]) and the input replies ([`input_pump`]).
+//!   The ordered stream has one reader, so its items keep the order of the wire.
+//! * **stream requests and input** (`StreamRequests`, `Client::send_input`) do not wait for
+//!   an answer: they return when the request is written, which the transport does at once
+//!   unless the daemon has stopped reading (then the connection ends within the client's
+//!   write limit). They are called on the worker's task.
 //!
-//! When the worker drops a link, its `Client` is dropped: the connection closes, the client's
-//! receiver yields `Disconnected`, and the pump thread ends. Nothing here ever stops the
-//! daemon or ends one of its resources (spec §4.5).
+//! When the worker drops a connection, its `Client` is dropped: the connection closes, the
+//! client's receivers end, and the pump threads end. Nothing here ever stops the daemon or ends
+//! one of its sessions or resources (spec §4.5).
 //!
 //! Starting the daemon is rationed ([`AutostartBudget`]) and never done for a window that is
 //! gone; see [`ClientConnector`].
@@ -21,29 +27,52 @@
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Instant;
 
 use console_client::{
-    Autostart, Client, ClientError, ClientEvent, ClientOptions, DisconnectReason, SpawnMethod,
+    Autostart, Client, ClientError, ClientEvent, ClientOptions, DisconnectReason, InputReplies,
+    NewSession, OperationId, OrderedStream, SessionInfo, SpawnMethod, StreamEnd, StreamRequests,
     default_daemon_program,
 };
-use console_domain::ResourceId;
+use console_domain::{DocumentId, LaunchSpec, ResourceId};
 use console_protocol::version::CLIENT_SUPPORTED;
 use console_protocol::{Channel, HandshakeError, ProtocolVersion, pb};
+use console_render::document::Request;
 use pb::server_frame::Body as Reply;
 
 use super::autostart::{AutostartBudget, START_WAIT};
 use super::link::{
-    ConnectError, Connector, DaemonIdentity, Link, LinkError, LinkEvent, LinkFuture,
+    ConnectError, Connected, Connector, DaemonIdentity, Link, LinkError, LinkEvent, LinkEvents,
+    LinkFuture,
 };
 use super::toy::{ToyEvent, ToyState};
 
 /// Events of one connection that may wait for the worker. When the queue is full the pump
-/// thread waits, the client's own buffer (4,096 events) fills, and the client closes the
+/// threads wait, the client's own buffers (4,096 items each) fill, and the client ends the
 /// receiver: the worker then reconnects and resumes by sequence number or snapshot (spec §6.5
 /// "Reliability") instead of holding an unbounded backlog.
 const EVENT_QUEUE: usize = 256;
+
+/// The shell a [`ClientConnector`] made with [`ClientConnector::new`] starts sessions with;
+/// see [`set_default_shell`].
+static DEFAULT_SHELL: Mutex<Option<LaunchSpec>> = Mutex::new(None);
+
+/// Sets the shell every [`ClientConnector`] made afterwards with [`ClientConnector::new`]
+/// starts its terminal session with: the user's default profile's shell, with an absolute
+/// path (spec §4.1, §10.5). `apps/console` calls it before `console_ui::run`, from the
+/// profile detection of `console-platform`, which this crate does not depend on.
+///
+/// Interim: `AppOptions` has no field for it yet (contract change request of WP M1-26).
+pub fn set_default_shell(shell: Option<LaunchSpec>) {
+    *DEFAULT_SHELL.lock().unwrap_or_else(PoisonError::into_inner) = shell;
+}
+
+/// The shell set with [`set_default_shell`], if any.
+#[must_use]
+pub fn default_shell() -> Option<LaunchSpec> {
+    DEFAULT_SHELL.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
 
 /// Whether a [`ClientConnector`] may start the daemon (spec §6.7 "Start and discovery").
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,13 +111,30 @@ pub struct ClientConnector {
     /// The process ID of a daemon this connector started and could not detach from the
     /// launcher's job. Remembered so that the warning survives a reconnect to that daemon.
     inside_job_pid: Option<u32>,
+    /// The shell of the window's terminal session; see [`Connector::shell`].
+    shell: Option<LaunchSpec>,
 }
 
 impl ClientConnector {
-    /// A connector for the daemon of `channel`.
+    /// A connector for the daemon of `channel`. Its window starts a terminal session with the
+    /// shell set by [`set_default_shell`], if one was set.
     #[must_use]
     pub fn new(channel: Channel, start: DaemonStart) -> Self {
-        Self { channel, start, budget: AutostartBudget::default(), inside_job_pid: None }
+        Self {
+            channel,
+            start,
+            budget: AutostartBudget::default(),
+            inside_job_pid: None,
+            shell: default_shell(),
+        }
+    }
+
+    /// The same connector with `shell` as the program of its window's terminal session
+    /// (`None`: no session, the toy resource only).
+    #[must_use]
+    pub fn with_shell(mut self, shell: Option<LaunchSpec>) -> Self {
+        self.shell = shell;
+        self
     }
 
     /// Whether this connector may start the daemon; see [`DaemonStart`].
@@ -122,7 +168,11 @@ impl ClientConnector {
 }
 
 impl Connector for ClientConnector {
-    fn connect(&mut self) -> LinkFuture<'_, Result<Box<dyn Link>, ConnectError>> {
+    fn shell(&self) -> Option<LaunchSpec> {
+        self.shell.clone()
+    }
+
+    fn connect(&mut self) -> LinkFuture<'_, Result<Connected, ConnectError>> {
         Box::pin(async move {
             let now = Instant::now();
             let existing = self.options();
@@ -150,13 +200,13 @@ impl Connector for ClientConnector {
                 self.budget.started(now, error);
             }
             match opened.result {
-                Ok((mut link, started_inside_job)) => {
+                Ok((mut link, events, started_inside_job)) => {
                     self.budget.connected();
                     if started_inside_job {
                         self.inside_job_pid = Some(link.daemon.pid);
                     }
                     link.daemon.dies_with_launcher = self.inside_job_pid == Some(link.daemon.pid);
-                    Ok(Box::new(link) as Box<dyn Link>)
+                    Ok(Connected { link: Box::new(link), events: Box::new(events) })
                 }
                 Err(OpenError::Client(ClientError::NotRunning)) if refused.is_some() => {
                     let why = refused.unwrap_or_default();
@@ -198,8 +248,9 @@ impl std::fmt::Display for OpenError {
 
 /// What one run of [`ClientLink::open`] did.
 struct Opened {
-    /// The link, and whether this call started the serving daemon inside the launcher's job.
-    result: Result<(ClientLink, bool), OpenError>,
+    /// The two halves of the connection, and whether this call started the serving daemon
+    /// inside the launcher's job.
+    result: Result<(ClientLink, ClientEvents, bool), OpenError>,
     /// Whether the step that starts the daemon ran. It counts against the budget whether or
     /// not it led to a connection.
     start_attempted: bool,
@@ -227,10 +278,16 @@ fn connect_in_steps<C>(
     }
 }
 
-/// One connection made by [`ClientConnector`].
+/// The request half of one connection made by [`ClientConnector`].
 struct ClientLink {
     client: Client,
     daemon: DaemonIdentity,
+    /// The sending half of the connection's ordered stream, opened before anything else.
+    stream: StreamRequests,
+}
+
+/// The event half of one connection made by [`ClientConnector`].
+struct ClientEvents {
     events: async_channel::Receiver<LinkEvent>,
 }
 
@@ -259,9 +316,10 @@ impl ClientLink {
         Opened { result, start_attempted }
     }
 
-    /// Wraps a connected client and starts its event pump. The second value says whether the
-    /// connect call started the serving daemon inside the launcher's job.
-    fn attach(client: Client) -> Result<(Self, bool), OpenError> {
+    /// Wraps a connected client, opens its ordered stream and starts the event pumps. The
+    /// last value says whether the connect call started the serving daemon inside the
+    /// launcher's job.
+    fn attach(client: Client) -> Result<(Self, ClientEvents, bool), OpenError> {
         let info = client.daemon();
         // Several clients may start the daemon at once; all but one of the started processes
         // exit. The warning is about the process that serves.
@@ -272,21 +330,31 @@ impl ClientLink {
             version: info.version.clone(),
             pid: info.pid,
             dies_with_launcher: false,
+            instance: info.instance_id,
         };
 
-        // The receiver exists before any subscription, so no event can be missed.
+        // The receivers exist before any subscription, so nothing can be missed.
         let source = client.events();
+        let (stream, ordered) = client.open_stream();
+        let replies = client.input_replies();
         let (sender, events) = async_channel::bounded(EVENT_QUEUE);
-        std::thread::Builder::new()
-            .name("console-ui-events".to_owned())
-            .spawn(move || pump(&source, &sender))
-            .map_err(|error| OpenError::Other(format!("cannot start the event thread: {error}")))?;
-        Ok((Self { client, daemon, events }, started_inside_job))
+        let spawn = |name: &str, work: Box<dyn FnOnce() + Send>| {
+            std::thread::Builder::new().name(name.to_owned()).spawn(work).map(drop).map_err(
+                |error| OpenError::Other(format!("cannot start the thread {name}: {error}")),
+            )
+        };
+        let toy_sink = sender.clone();
+        spawn("console-ui-events", Box::new(move || pump(&source, &toy_sink)))?;
+        let stream_sink = sender.clone();
+        spawn("console-ui-stream", Box::new(move || stream_pump(&ordered, &stream_sink)))?;
+        spawn("console-ui-input", Box::new(move || input_pump(&replies, &sender)))?;
+        Ok((Self { client, daemon, stream }, ClientEvents { events }, started_inside_job))
     }
 
-    /// Runs one request of the client on a helper thread.
+    /// Runs one request of the client on a helper thread; `error` sorts its failure.
     fn request<T, F>(
         &self,
+        error: fn(ClientError) -> LinkError,
         work: F,
     ) -> impl Future<Output = Result<T, LinkError>> + Send + use<T, F>
     where
@@ -294,7 +362,7 @@ impl ClientLink {
         F: FnOnce(&Client) -> Result<T, ClientError> + Send + 'static,
     {
         let client = self.client.clone();
-        let reply = run_blocking("console-ui-request", move || work(&client).map_err(link_error));
+        let reply = run_blocking("console-ui-request", move || work(&client).map_err(error));
         async move { reply.await.map_err(LinkError::Failed)? }
     }
 }
@@ -304,35 +372,124 @@ impl Link for ClientLink {
         self.daemon.clone()
     }
 
-    fn toy_list(&mut self) -> LinkFuture<'_, Result<Vec<ToyState>, LinkError>> {
-        let listed = self.request(|client| client.toy_list());
+    fn toy_list(&self) -> LinkFuture<'_, Result<Vec<ToyState>, LinkError>> {
+        let listed = self.request(link_error, |client| client.toy_list());
         Box::pin(async move { listed.await?.iter().map(listed_toy).collect::<Result<Vec<_>, _>>() })
     }
 
-    fn toy_create(
-        &mut self,
-        tick_interval_ms: u32,
-    ) -> LinkFuture<'_, Result<ResourceId, LinkError>> {
-        Box::pin(self.request(move |client| client.toy_create(tick_interval_ms)))
+    fn toy_create(&self, tick_interval_ms: u32) -> LinkFuture<'_, Result<ResourceId, LinkError>> {
+        Box::pin(self.request(link_error, move |client| client.toy_create(tick_interval_ms)))
     }
 
     fn toy_subscribe(
-        &mut self,
+        &self,
         resource: ResourceId,
         last_seq: u64,
     ) -> LinkFuture<'_, Result<ToyEvent, LinkError>> {
-        let answer = self.request(move |client| client.toy_subscribe(resource, last_seq));
+        let answer =
+            self.request(link_error, move |client| client.toy_subscribe(resource, last_seq));
         Box::pin(async move { Ok(subscription_answer(&answer.await?)) })
     }
 
+    fn session_create(
+        &self,
+        key: OperationId,
+        request: NewSession,
+    ) -> LinkFuture<'static, Result<SessionInfo, LinkError>> {
+        Box::pin(self.request(session_error, move |client| client.session_create(key, &request)))
+    }
+
+    fn session_resize(
+        &self,
+        session: ResourceId,
+        cols: u16,
+        rows: u16,
+    ) -> LinkFuture<'static, Result<(), LinkError>> {
+        let resized = self.request(session_error, move |client| {
+            client.session_resize(session, cols, rows).map(drop)
+        });
+        Box::pin(resized)
+    }
+
+    fn session_subscribe(&self) -> Result<(), LinkError> {
+        self.stream.session_subscribe().map_err(session_error)
+    }
+
+    fn document(&self, request: &Request) -> Result<(), LinkError> {
+        let sent = match request {
+            Request::Subscribe(request) => self.stream.document_subscribe(request.clone()),
+            Request::SetWindow(request) => self.stream.document_set_window(request.clone()),
+            Request::FetchRows(request) => self.stream.block_rows(request.clone()),
+        };
+        sent.map_err(session_error)
+    }
+
+    fn document_unsubscribe(&self, document: DocumentId) -> Result<(), LinkError> {
+        self.stream.document_unsubscribe(document).map_err(session_error)
+    }
+
+    fn send_input(
+        &self,
+        key: OperationId,
+        session: ResourceId,
+        bytes: &[u8],
+    ) -> Result<(), LinkError> {
+        self.client.send_input(key, session, bytes).map_err(|error| match error {
+            ClientError::InputBacklog { .. } => LinkError::Backlog,
+            other => session_error(other),
+        })
+    }
+}
+
+impl LinkEvents for ClientEvents {
     fn next_event(&mut self) -> LinkFuture<'_, LinkEvent> {
         Box::pin(async move {
             match self.events.recv().await {
                 Ok(event) => event,
-                // The pump always sends `Closed` before it ends; this is the pump itself gone.
-                Err(_) => LinkEvent::Closed("the event thread ended".to_owned()),
+                // The pumps send `Closed` before they end; this is the pumps themselves gone.
+                Err(_) => LinkEvent::Closed("the event threads ended".to_owned()),
             }
         })
+    }
+}
+
+/// Reads the connection's ordered stream until it ends and forwards every item, in order.
+/// Blocks in the receiver: no polling. The end of the stream (it lagged, or the connection
+/// ended) is forwarded as [`LinkEvent::Closed`]: the worker connects again and resubscribes
+/// (spec §6.5 "Reliability").
+fn stream_pump(source: &OrderedStream, sink: &async_channel::Sender<LinkEvent>) {
+    loop {
+        let (event, last) = match source.recv() {
+            Ok(item) => (LinkEvent::Stream(item), false),
+            Err(end) => (LinkEvent::Closed(stream_end_text(&end)), true),
+        };
+        // Waits while the worker's queue is full; fails once the worker is gone.
+        if sink.send_blocking(event).is_err() || last {
+            return;
+        }
+    }
+}
+
+/// Why an ordered stream ended, as the status line says it.
+fn stream_end_text(end: &StreamEnd) -> String {
+    match end {
+        StreamEnd::Lagged => "the session stream fell behind and was closed".to_owned(),
+        StreamEnd::Replaced => "the session stream was replaced".to_owned(),
+        StreamEnd::Disconnected(DisconnectReason::Remote) => {
+            "the daemon closed the connection".to_owned()
+        }
+        StreamEnd::Disconnected(DisconnectReason::Local) => "the connection was closed".to_owned(),
+        StreamEnd::Disconnected(DisconnectReason::Error(error)) => error.clone(),
+    }
+}
+
+/// Reads the replies to the inputs of one connection and forwards them. Ends with the
+/// connection; the other pumps say why it ended.
+fn input_pump(source: &InputReplies, sink: &async_channel::Sender<LinkEvent>) {
+    while let Ok(reply) = source.recv() {
+        if sink.send_blocking(LinkEvent::Input(reply)).is_err() {
+            return;
+        }
     }
 }
 
@@ -461,6 +618,18 @@ fn link_error(error: ClientError) -> LinkError {
     match &error {
         ClientError::Remote(remote) if remote.code == pb::ErrorCode::NotFound => {
             LinkError::NotFound
+        }
+        _ => LinkError::Failed(error.to_string()),
+    }
+}
+
+/// Why a session or stream request failed: a typed refusal of the daemon (the connection is
+/// fine, and the same request would be refused again) or anything else (the connection is
+/// of no further use; the worker connects again and repeats keyed requests with their keys).
+fn session_error(error: ClientError) -> LinkError {
+    match &error {
+        ClientError::Remote(_) | ClientError::InvalidArgument(_) => {
+            LinkError::Refused(error.to_string())
         }
         _ => LinkError::Failed(error.to_string()),
     }
@@ -704,6 +873,7 @@ mod tests {
             match event {
                 LinkEvent::Toy { seq, .. } => seqs.push(seq),
                 LinkEvent::Closed(_) => break,
+                other => panic!("the toy pump forwards no {other:?}"),
             }
         }
         pump_thread.join().expect("the pump does not panic");

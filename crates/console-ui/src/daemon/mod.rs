@@ -1,8 +1,15 @@
 //! The GUI as a client of the daemon (spec §6.1, §6.5, §6.7, §7.1).
 //!
 //! A window is a *projection* of daemon state. This module keeps that projection current: it
-//! connects (starting the daemon if it is absent), follows one daemon-owned toy resource, and
-//! after losing the connection reconnects by itself and resumes without a gap.
+//! connects (starting the daemon if it is absent), follows one daemon-owned toy resource and
+//! the window's terminal session, and after losing the connection reconnects by itself and
+//! resumes without a gap.
+//!
+//! | Session part | What it is |
+//! |---|---|
+//! | [`DaemonTransport`] | the session view's transport: a bounded queue to the worker; the overflow rule |
+//! | `terminal.rs` | the worker's state of the session: create or attach, input keys and resend, size, lost |
+//! | [`TerminalShown`], [`session_label`] | what the window shows about the session, as text |
 //!
 //! | Part | What it is |
 //! |---|---|
@@ -46,7 +53,11 @@ mod client;
 mod connection;
 mod link;
 mod status;
+mod terminal;
+#[cfg(test)]
+mod tests;
 mod toy;
+mod transport;
 mod watch;
 mod worker;
 
@@ -55,12 +66,20 @@ pub use backoff::{
     INCOMPATIBLE_RETRY_DELAY, RECONNECT_DELAY_CAP, RECONNECT_DELAY_STEP, STABLE_CONNECTION,
     reconnect_delay,
 };
-pub use client::{ClientConnector, DaemonStart};
-pub use connection::DaemonConnection;
-pub use link::{ConnectError, Connector, DaemonIdentity, Link, LinkError, LinkEvent, LinkFuture};
+pub use client::{ClientConnector, DaemonStart, default_shell, set_default_shell};
+pub use connection::{DaemonConnection, VIEW_QUEUE};
+pub use link::{
+    ConnectError, Connected, Connector, DaemonIdentity, Link, LinkError, LinkEvent, LinkEvents,
+    LinkFuture,
+};
 pub use status::{
     DETAIL_MAX_COLS, DaemonStatus, ERROR_MAX_COLS, INSIDE_JOB_WARNING, VERSION_MAX_COLS,
     display_line, toy_label,
 };
+pub use terminal::{
+    ACCESS_DENIED_NOTICE, INITIAL_SIZE, INPUT_CHUNK, MAX_PENDING_INPUT_BYTES, MAX_PENDING_INPUTS,
+    SessionPhase, TerminalShown, input_modes, session_label,
+};
 pub use toy::{Applied, ToyEvent, ToyState, apply_toy_event};
+pub use transport::{COMMAND_QUEUE, DaemonTransport, INPUT_SLOTS, PENDING_ACTIONS, QUEUED_INPUT_BYTES};
 pub use worker::TOY_TICK_INTERVAL_MS;
