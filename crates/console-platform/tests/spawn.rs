@@ -1,12 +1,16 @@
-//! Process tests for `console_platform::spawn` (spec §6.7 detachment; §14.3 Spike C job case;
-//! §19 risk "Windows job-object teardown").
+//! Process tests for `console_platform::spawn` (spec §6.8 "Start and discovery"; §19.2 Spike H
+//! "verify detachment from kill-on-close jobs"; §20 risk "Daemon killed by launcher job
+//! teardown on Windows").
 //!
 //! Three processes take part: the test (the launcher's parent), a **launcher** that calls
-//! `spawn_detached_with`, and the **daemon** it starts. All three are this test binary; see
-//! `proc/mod.rs`. On Windows the broker adds a fourth, short-lived one: the broker helper.
+//! `spawn_detached`, and the **daemon** it starts. All three are this test binary; see
+//! `proc/mod.rs`.
 //!
 //! The job tests build their own job objects, so they do not depend on whether the test runner
-//! put this process in a job (cargo-nextest does; see `job_probe`).
+//! put this process in a job (cargo does: kill-on-close, no breakaway; see `job_probe`). A test
+//! that needs a launcher outside every job prints a visible `SKIP:` when a job of this process
+//! forbids breakaway: nothing started from here can leave that job, and spec §6.8 forbids
+//! starting the daemon inside it.
 
 use std::ffi::OsString;
 use std::io::{Read, Write};
@@ -14,9 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use console_platform::spawn::{
-    BrokerHelper, DetachedCommand, SpawnError, broker_helper_main, spawn_detached_with,
-};
+use console_platform::spawn::{DetachedCommand, SpawnError, spawn_detached};
 
 mod proc;
 
@@ -27,10 +29,8 @@ const LOG_ENV: &str = "CONSOLE_PLATFORM_TEST_LOG";
 const DIR_ENV: &str = "CONSOLE_PLATFORM_TEST_DIR";
 const STAY_ENV: &str = "CONSOLE_PLATFORM_TEST_STAY";
 const WAIT_ENV: &str = "CONSOLE_PLATFORM_TEST_WAIT";
-/// Which broker helper the launcher uses: unset for the real one, `none`, `broken`, or
-/// `copy` for the copy of this binary at [`HELPER_PATH_ENV`].
-const HELPER_ENV: &str = "CONSOLE_PLATFORM_TEST_HELPER";
-const HELPER_PATH_ENV: &str = "CONSOLE_PLATFORM_TEST_HELPER_PATH";
+/// Replaces the daemon program the launcher starts.
+const PROGRAM_ENV: &str = "CONSOLE_PLATFORM_TEST_PROGRAM";
 const INHERIT_ENV: &str = "CONSOLE_PLATFORM_TEST_INHERIT";
 const MARK_ENV: &str = "CONSOLE_PLATFORM_TEST_MARK";
 
@@ -42,10 +42,6 @@ const TRICKY_ARGS: [&str; 6] =
 /// Entry point of the helper processes. A normal test run passes straight through.
 #[test]
 fn helper_entry() {
-    // Windows broker helper: recognised by its token argument, whatever the environment says.
-    if let Some(code) = broker_helper_main() {
-        std::process::exit(code);
-    }
     let Some(role) = proc::role() else { return };
     let code = match role.as_str() {
         "launcher" => launcher(),
@@ -62,10 +58,6 @@ fn helper_entry() {
 
 fn this_exe() -> PathBuf {
     std::env::current_exe().expect("current_exe")
-}
-
-fn helper() -> BrokerHelper {
-    BrokerHelper { program: this_exe(), args: proc::helper_args() }
 }
 
 /// A command that starts this binary as the daemon role, logging to `log`.
@@ -92,9 +84,24 @@ fn has_console() -> bool {
     std::fs::File::open("/dev/tty").is_ok()
 }
 
+/// Whether this test process is in a job object (Windows). Only then can a launcher started
+/// from here be refused.
+fn in_a_job() -> bool {
+    #[cfg(windows)]
+    {
+        proc::win::current_job_limits().is_some()
+    }
+    #[cfg(unix)]
+    {
+        false
+    }
+}
+
 // --- helper roles ----------------------------------------------------------------------------
 
-/// Calls `spawn_detached_with` and reports the result on standard output.
+/// Calls `spawn_detached` and reports the result on standard output: `spawned …`, `refused …`
+/// for [`SpawnError::BreakawayRefused`], `start-error os=<code> …` for [`SpawnError::Start`],
+/// or `error …`.
 fn launcher() -> i32 {
     if std::env::var_os(WAIT_ENV).is_some() {
         // The parent first puts this process into its job objects.
@@ -102,33 +109,26 @@ fn launcher() -> i32 {
         std::io::stdin().read_line(&mut go).expect("read go");
     }
     let log = PathBuf::from(std::env::var_os(LOG_ENV).expect("log path"));
-    let helper = match std::env::var(HELPER_ENV).as_deref() {
-        Ok("none") => None,
-        // An executable that never calls `broker_helper_main`: the broker starts it, and it
-        // exits without doing anything.
-        Ok("broken") => Some(BrokerHelper {
-            program: PathBuf::from(std::env::var_os("ComSpec").expect("ComSpec")),
-            args: vec!["/d".into(), "/c".into(), "rem".into()],
-        }),
-        // A helper whose path has spaces and whose arguments have spaces and quotes. The
-        // extra argument is a test filter that matches nothing.
-        Ok("copy") => {
-            let mut args = proc::helper_args();
-            args.push(r#"say "hi" twice"#.into());
-            Some(BrokerHelper {
-                program: PathBuf::from(std::env::var_os(HELPER_PATH_ENV).expect("helper path")),
-                args,
-            })
-        }
-        _ => Some(helper()),
-    };
-    match spawn_detached_with(&daemon_command(&log), helper.as_ref()) {
+    let mut cmd = daemon_command(&log);
+    if let Some(program) = std::env::var_os(PROGRAM_ENV) {
+        cmd.program = program.into();
+    }
+    match spawn_detached(&cmd) {
         Ok(spawned) => println!(
             "{}spawned pid={} method={:?} console={}",
             proc::MARK,
             spawned.pid,
             spawned.method,
             u8::from(has_console())
+        ),
+        Err(error @ SpawnError::BreakawayRefused { .. }) => {
+            println!("{}refused {error}", proc::MARK);
+        }
+        Err(SpawnError::Start { program, source }) => println!(
+            "{}start-error os={} {}: {source}",
+            proc::MARK,
+            source.raw_os_error().unwrap_or(-1),
+            program.display()
         ),
         Err(error) => println!("{}error {error}", proc::MARK),
     }
@@ -192,9 +192,13 @@ fn parse_report(line: &str) -> Report {
     }
 }
 
-/// Spec §6.7: the daemon outlives its launcher, is not attached to the launcher's console,
-/// reads from the null device, and writes standard output and standard error to its log.
-/// Brief tests 5 and 7; test 8 (own session) on Linux and macOS.
+/// Spec §6.8: the daemon outlives its launcher, is not attached to the launcher's console,
+/// reads from the null device, and writes standard output and standard error to its log; on
+/// Linux and macOS it leads its own session.
+///
+/// When a job of this test process forbids breakaway, the launcher is refused instead
+/// (`SpawnError::BreakawayRefused`): then nothing may have run, and the rest is a visible
+/// `SKIP:`.
 #[test]
 fn detached_child_outlives_launcher_and_logs_to_file() {
     let test_start = std::time::SystemTime::now();
@@ -216,6 +220,19 @@ fn detached_child_outlives_launcher_and_logs_to_file() {
     let stderr = Lines::spawn(launcher.0.stderr.take().unwrap());
 
     let line = stdout.next_marked("", Duration::from_secs(60)).expect("launcher report");
+    if line.starts_with("refused") {
+        assert!(in_a_job(), "a launcher outside every job was refused: {line}");
+        let status = launcher.wait_timeout(Duration::from_secs(30)).expect("launcher exits");
+        assert!(status.success(), "launcher status {status}");
+        let ran = proc::wait_for_marked_line(&log, "daemon", Duration::from_secs(2));
+        assert_eq!(ran, None, "a refused start ran the daemon");
+        println!(
+            "SKIP: detached_child_outlives_launcher_and_logs_to_file: the launcher reported \
+             `{line}`; a job of this test process forbids breakaway, so the detached start can \
+             only be shown from a test process outside such a job"
+        );
+        return;
+    }
     assert!(line.starts_with("spawned"), "launcher failed: {line}");
     let report = parse_report(&line);
     // The ID comes from the launcher's output: pinned and verified before it may be killed.
@@ -225,8 +242,8 @@ fn detached_child_outlives_launcher_and_logs_to_file() {
     let status = launcher.wait_timeout(Duration::from_secs(30)).expect("launcher exits");
     assert!(status.success(), "launcher status {status}");
 
-    // Brief test 7: the launcher's pipe ends reach end-of-file while the daemon is alive, so
-    // the daemon holds no copy of them.
+    // The launcher's pipe ends reach end-of-file while the daemon is alive, so the daemon holds
+    // no copy of them.
     assert!(stdout.wait_eof(Duration::from_secs(10)), "daemon holds the launcher's stdout");
     assert!(stderr.wait_eof(Duration::from_secs(10)), "daemon holds the launcher's stderr");
     assert!(proc::is_alive(report.pid), "daemon died with its launcher");
@@ -252,7 +269,7 @@ fn detached_child_outlives_launcher_and_logs_to_file() {
         // Detached for real: outside every job, and in the launcher's own logon session
         // (the `Local\` namespace of the instance lock is per session).
         assert!(
-            ["NotInJob", "Breakaway", "Broker"].contains(&report.method.as_str()),
+            ["NotInJob", "Breakaway"].contains(&report.method.as_str()),
             "unexpected method {}",
             report.method
         );
@@ -264,7 +281,7 @@ fn detached_child_outlives_launcher_and_logs_to_file() {
     {
         let _ = report.launcher_has_console;
         assert!(["Setsid", "SystemdRun"].contains(&report.method.as_str()), "{}", report.method);
-        // Brief test 8: the child leads its own session.
+        // The child leads its own session.
         assert_eq!(field(&described, "leader"), Some("1"), "{described}");
     }
 
@@ -284,7 +301,7 @@ fn missing_program_is_an_error() {
         program: dir.path().join("no-such-program.exe"),
         ..daemon_command(&dir.path().join("daemon.log"))
     };
-    let error = spawn_detached_with(&cmd, Some(&helper())).unwrap_err();
+    let error = spawn_detached(&cmd).unwrap_err();
     assert!(matches!(error, SpawnError::Start { .. }), "{error:?}");
 }
 
@@ -292,7 +309,7 @@ fn missing_program_is_an_error() {
 fn missing_log_directory_is_an_error() {
     let dir = tempfile::tempdir().unwrap();
     let cmd = daemon_command(&dir.path().join("no-such-dir").join("daemon.log"));
-    let error = spawn_detached_with(&cmd, Some(&helper())).unwrap_err();
+    let error = spawn_detached(&cmd).unwrap_err();
     assert!(matches!(error, SpawnError::LogFile { .. }), "{error:?}");
 }
 
@@ -303,11 +320,11 @@ fn relative_program_is_rejected() {
         program: "consoled".into(),
         ..daemon_command(&dir.path().join("daemon.log"))
     };
-    let error = spawn_detached_with(&cmd, None).unwrap_err();
+    let error = spawn_detached(&cmd).unwrap_err();
     assert!(matches!(error, SpawnError::InvalidCommand(_)), "{error:?}");
 }
 
-// --- Windows job cases (spec §14.3 Spike C) ----------------------------------------------------
+// --- Windows job cases (spec §19.2 Spike H) ----------------------------------------------------
 
 /// Reports what the test runner's own job allows. Always passes; run with `--no-capture`.
 #[cfg(windows)]
@@ -330,22 +347,30 @@ fn job_probe() {
     }
 }
 
-/// One Spike C job case.
+/// What the launcher of a job case must report.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Expect {
+    /// The daemon was started with this `SpawnMethod` and survives the closing of the jobs.
+    Detached(&'static str),
+    /// The start was refused with `SpawnError::BreakawayRefused`, and nothing ran.
+    Refused,
+    /// The launcher starts a directory as its program, and the start fails with
+    /// `SpawnError::Start` carrying this OS error.
+    StartError(i32),
+}
+
+/// One job case.
 #[cfg(windows)]
 struct JobCase {
     /// Kill-on-close jobs to put the launcher in, outermost first; `true` allows breakaway.
     jobs: &'static [bool],
-    /// The broker helper the launcher uses: `""` for the real one, `"none"`, `"broken"`, or
-    /// `"copy"`.
-    helper: &'static str,
-    /// The `SpawnMethod` the launcher must report.
-    method: &'static str,
-    /// Whether the daemon must survive the closing of the jobs.
-    survives: bool,
+    /// What the launcher must report.
+    expect: Expect,
 }
 
 /// Runs a job case: a launcher inside kill-on-close jobs spawns the daemon, the jobs are
-/// closed, and the daemon is checked afterwards.
+/// closed, and the outcome is checked.
 #[cfg(windows)]
 fn run_job_case(dir: &Path, case: &JobCase) -> Result<(), String> {
     use proc::win::Job;
@@ -360,16 +385,8 @@ fn run_job_case(dir: &Path, case: &JobCase) -> Result<(), String> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    if !case.helper.is_empty() {
-        command.env(HELPER_ENV, case.helper);
-    }
-    if case.helper == "copy" {
-        // A path with spaces and parentheses; quotes cannot occur in a Windows path.
-        let helper_dir = dir.join("helper dir (1)");
-        let helper = helper_dir.join("console helper.exe");
-        std::fs::create_dir(&helper_dir).map_err(|e| format!("create helper dir: {e}"))?;
-        std::fs::copy(this_exe(), &helper).map_err(|e| format!("copy helper: {e}"))?;
-        command.env(HELPER_PATH_ENV, &helper);
+    if let Expect::StartError(_) = case.expect {
+        command.env(PROGRAM_ENV, dir);
     }
     let mut launcher = ChildGuard(command.spawn().map_err(|e| format!("spawn launcher: {e}"))?);
     let stdout = Lines::spawn(launcher.0.stdout.take().unwrap());
@@ -390,15 +407,55 @@ fn run_job_case(dir: &Path, case: &JobCase) -> Result<(), String> {
     let line = stdout
         .next_marked("", Duration::from_secs(60))
         .ok_or_else(|| "the launcher did not report".to_owned())?;
-    if !line.starts_with("spawned") {
-        return Err(format!("launcher failed: {line}"));
-    }
+    println!("job case {:?}: the launcher reported `{line}`", case.jobs);
+    let method = match case.expect {
+        Expect::Detached(method) if line.starts_with("spawned") => method,
+        Expect::Refused if line.starts_with("refused") => {
+            // No process of this program but the launcher is in the test's jobs: a process
+            // created to try the breakaway was ended before it ran. (The launcher's console
+            // host may be in them as well.)
+            let launcher_pid = launcher.0.id();
+            let daemons = |job: &Job| -> Vec<u32> {
+                let others = job.process_ids().into_iter().filter(|&pid| pid != launcher_pid);
+                others.filter(|&pid| proc::win::runs(pid, &this_exe())).collect()
+            };
+            for (depth, job) in jobs.iter().enumerate() {
+                if !proc::wait_until(Duration::from_secs(10), || daemons(job).is_empty()) {
+                    return Err(format!(
+                        "job {depth} still holds processes of this program besides the \
+                         launcher after the refusal: {:?}",
+                        daemons(job)
+                    ));
+                }
+            }
+            if let Some(daemon) = proc::wait_for_marked_line(&log, "daemon", Duration::from_secs(2))
+            {
+                return Err(format!("a refused start ran the daemon: {daemon}"));
+            }
+            // Closing the jobs kills the launcher, which proves that it was inside.
+            drop(jobs);
+            if launcher.wait_timeout(Duration::from_secs(10)).is_none() {
+                return Err("closing the jobs did not kill the launcher".to_owned());
+            }
+            return Ok(());
+        }
+        Expect::StartError(code) if line.starts_with("start-error") => {
+            if field(&line, "os") != Some(code.to_string().as_str()) {
+                return Err(format!("expected OS error {code}, got `{line}`"));
+            }
+            drop(jobs);
+            if launcher.wait_timeout(Duration::from_secs(10)).is_none() {
+                return Err("closing the jobs did not kill the launcher".to_owned());
+            }
+            return Ok(());
+        }
+        expect => return Err(format!("expected {expect:?}, got `{line}`")),
+    };
     let report = parse_report(&line);
     // The ID comes from the launcher's output: pinned and verified before it may be killed.
     let _daemon = PidGuard::pin(report.pid, &this_exe(), test_start)?;
-    println!("job case {:?}: the launcher reported method {}", case.jobs, report.method);
-    if report.method != case.method {
-        return Err(format!("expected method {}, got {}", case.method, report.method));
+    if report.method != method {
+        return Err(format!("expected method {method}, got {}", report.method));
     }
     if !proc::is_alive(report.pid) {
         return Err("the daemon is not running after the spawn".to_owned());
@@ -413,66 +470,78 @@ fn run_job_case(dir: &Path, case: &JobCase) -> Result<(), String> {
         return Err("closing the job did not kill the launcher".to_owned());
     }
 
-    if case.survives {
-        std::thread::sleep(Duration::from_millis(500));
-        if !proc::is_alive(report.pid) {
-            return Err("the daemon died when the launcher's job was closed".to_owned());
-        }
-        if proc::win::in_any_job(report.pid) != Some(false) {
-            return Err("the daemon is still a member of a job".to_owned());
-        }
-        // Brief test 7 again, for the methods where the launcher itself creates the daemon:
-        // the launcher is dead, so its pipe ends only stay open if the daemon inherited them.
-        if !stdout.wait_eof(Duration::from_secs(10)) {
-            return Err("the daemon holds a copy of the launcher's stdout pipe".to_owned());
-        }
-        let described = proc::wait_for_marked_line(&log, "daemon", Duration::from_secs(30))
-            .ok_or_else(|| "the daemon wrote nothing to its log".to_owned())?;
-        if field(&described, "pid") != Some(report.pid.to_string().as_str())
-            || field(&described, "console") != Some("0")
-            || field(&described, "mark") != Some("from-cmd")
-        {
-            return Err(format!("unexpected daemon description: {described}"));
-        }
-        std::thread::sleep(Duration::from_millis(300));
-        if !proc::is_alive(report.pid) {
-            return Err("the daemon exited early".to_owned());
-        }
-    } else if !proc::wait_until(Duration::from_secs(10), || !proc::is_alive(report.pid)) {
-        return Err("the daemon was expected to die with the job, but it is alive".to_owned());
+    std::thread::sleep(Duration::from_millis(500));
+    if !proc::is_alive(report.pid) {
+        return Err("the daemon died when the launcher's job was closed".to_owned());
+    }
+    if proc::win::in_any_job(report.pid) != Some(false) {
+        return Err("the daemon is still a member of a job".to_owned());
+    }
+    // The launcher is dead, so its pipe ends only stay open if the daemon inherited them.
+    if !stdout.wait_eof(Duration::from_secs(10)) {
+        return Err("the daemon holds a copy of the launcher's stdout pipe".to_owned());
+    }
+    let described = proc::wait_for_marked_line(&log, "daemon", Duration::from_secs(30))
+        .ok_or_else(|| "the daemon wrote nothing to its log".to_owned())?;
+    if field(&described, "pid") != Some(report.pid.to_string().as_str())
+        || field(&described, "console") != Some("0")
+        || field(&described, "mark") != Some("from-cmd")
+    {
+        return Err(format!("unexpected daemon description: {described}"));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    if !proc::is_alive(report.pid) {
+        return Err("the daemon exited early".to_owned());
     }
     Ok(())
 }
 
 #[cfg(windows)]
 const CASE_BREAKAWAY_ALLOWED: JobCase =
-    JobCase { jobs: &[true], helper: "", method: "Breakaway", survives: true };
+    JobCase { jobs: &[true], expect: Expect::Detached("Breakaway") };
 
-/// Brief test 6, first half (Spike C): a launcher in a kill-on-close job **without**
-/// breakaway spawns the daemon; the job is closed; the daemon is alive and reports `Broker`.
+/// Spec §6.8: a launcher in a kill-on-close job **without** breakaway is refused with
+/// `SpawnError::BreakawayRefused`; no daemon runs inside the job, and none outside it.
 #[cfg(windows)]
 #[test]
-fn daemon_survives_kill_on_close_job_without_breakaway_through_the_broker() {
+fn a_launcher_in_a_job_without_breakaway_is_refused_and_nothing_runs() {
     let dir = tempfile::tempdir().unwrap();
-    let case = JobCase { jobs: &[false], helper: "", method: "Broker", survives: true };
+    let case = JobCase { jobs: &[false], expect: Expect::Refused };
     run_job_case(dir.path(), &case).unwrap();
 }
 
-/// Brief test 6, second half: a job that allows breakaway yields `Breakaway`.
+/// Spec §12.3: a refusal that does not come from a job is reported as it is, never as a job's.
+/// A launcher in a kill-on-close job that allows breakaway starts a directory as its program;
+/// the OS answers `ERROR_ACCESS_DENIED`, which must arrive as `SpawnError::Start` with that
+/// error, not as `SpawnError::BreakawayRefused`.
+#[cfg(windows)]
+#[test]
+fn access_denied_under_a_job_that_allows_breakaway_is_a_start_error() {
+    use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+
+    let dir = tempfile::tempdir().unwrap();
+    let denied = ERROR_ACCESS_DENIED.0.cast_signed();
+    let case = JobCase { jobs: &[true], expect: Expect::StartError(denied) };
+    run_job_case(dir.path(), &case).unwrap();
+}
+
+/// A job that allows breakaway yields `Breakaway`, and the daemon survives the closing of
+/// the job.
 ///
 /// Breakaway only leaves *every* job when every job in the chain allows it, so this case must
-/// start from a process that is in no job. When the test runner has put this process in a job
-/// (cargo-nextest does), the case runs in a driver process that the code under test has
-/// detached from that job.
+/// start from a process that is in no job. When the test runner has put this process in a job,
+/// the case runs in a driver process that the code under test detaches from that job; when a
+/// job of this process forbids breakaway (cargo's), that is refused too, and the case is a
+/// visible `SKIP:`.
 #[cfg(windows)]
 #[test]
 fn daemon_breaks_away_from_a_job_that_allows_it() {
     let test_start = std::time::SystemTime::now();
     let dir = tempfile::tempdir().unwrap();
-    if proc::win::current_job_limits().is_none() {
+    let Some(flags) = proc::win::current_job_limits() else {
         run_job_case(dir.path(), &CASE_BREAKAWAY_ALLOWED).unwrap();
         return;
-    }
+    };
 
     let log = dir.path().join("scenario.log");
     let cmd = DetachedCommand {
@@ -482,7 +551,19 @@ fn daemon_breaks_away_from_a_job_that_allows_it() {
         cwd: None,
         log_file: log.clone(),
     };
-    let driver = spawn_detached_with(&cmd, Some(&helper())).unwrap();
+    let driver = match spawn_detached(&cmd) {
+        Ok(driver) => driver,
+        Err(error @ SpawnError::BreakawayRefused { .. }) => {
+            println!(
+                "SKIP: daemon_breaks_away_from_a_job_that_allows_it: a job around this test \
+                 process forbids breakaway (the immediate job has limit flags {flags:#x}; an \
+                 outer one, such as cargo's, can forbid it), so no launcher started from here \
+                 can be outside every job ({error})"
+            );
+            return;
+        }
+        Err(error) => panic!("cannot start the driver: {error:?}"),
+    };
     let _driver = PidGuard::pin(driver.pid, &this_exe(), test_start).expect("the driver");
     println!("breakaway case: the driver left the test runner's job by {:?}", driver.method);
     let result = proc::wait_for_marked_line(&log, "scenario", Duration::from_secs(90));
@@ -514,56 +595,11 @@ fn scenario() -> i32 {
 
 /// Nested jobs: the inner job allows breakaway, the outer one does not. `CreateProcess` with
 /// `CREATE_BREAKAWAY_FROM_JOB` succeeds but leaves the child in the outer job ("Nested Jobs",
-/// Microsoft Learn). The spawn must notice and use the broker instead.
+/// Microsoft Learn). The spawn must notice before the child runs, end it, and refuse.
 #[cfg(windows)]
 #[test]
-fn partial_breakaway_from_nested_jobs_falls_back_to_the_broker() {
+fn partial_breakaway_from_nested_jobs_is_refused_and_nothing_runs() {
     let dir = tempfile::tempdir().unwrap();
-    let case = JobCase { jobs: &[false, true], helper: "", method: "Broker", survives: true };
+    let case = JobCase { jobs: &[false, true], expect: Expect::Refused };
     run_job_case(dir.path(), &case).unwrap();
-}
-
-/// Without a broker helper the spawn cannot leave a job that forbids breakaway. It must say so
-/// (`InsideJob`) instead of pretending: the daemon then dies with the job.
-#[cfg(windows)]
-#[test]
-fn without_a_broker_the_spawn_reports_inside_job() {
-    let dir = tempfile::tempdir().unwrap();
-    let case = JobCase { jobs: &[false], helper: "none", method: "InsideJob", survives: false };
-    run_job_case(dir.path(), &case).unwrap();
-}
-
-/// "If no broker works, start inside the job and return `InsideJob`": here the broker starts a
-/// helper that does nothing. The launcher must notice, fall back, and say so; exactly one
-/// daemon runs.
-#[cfg(windows)]
-#[test]
-fn a_failing_broker_falls_back_to_inside_job() {
-    let dir = tempfile::tempdir().unwrap();
-    let case = JobCase { jobs: &[false], helper: "broken", method: "InsideJob", survives: false };
-    run_job_case(dir.path(), &case).unwrap();
-    let log = std::fs::read_to_string(dir.path().join("daemon.log")).unwrap_or_default();
-    let daemons = log.lines().filter(|line| line.contains("@@ daemon ")).count();
-    assert!(daemons <= 1, "more than one daemon was started:\n{log}");
-}
-
-/// The broker's command line survives a helper path with spaces and helper arguments with
-/// spaces and quotes, end to end: WMI starts the right executable, and it finds its token.
-#[cfg(windows)]
-#[test]
-fn broker_helper_path_and_arguments_may_contain_spaces_and_quotes() {
-    let dir = tempfile::tempdir().unwrap();
-    let case = JobCase { jobs: &[false], helper: "copy", method: "Broker", survives: true };
-    run_job_case(dir.path(), &case).unwrap();
-}
-
-/// A broker helper that WMI's command line cannot carry is rejected before anything starts.
-#[test]
-fn broker_helper_with_control_characters_is_rejected() {
-    let dir = tempfile::tempdir().unwrap();
-    let log = dir.path().join("daemon.log");
-    let bad = BrokerHelper { program: this_exe(), args: vec!["line\nbreak".into()] };
-    let error = spawn_detached_with(&daemon_command(&log), Some(&bad)).unwrap_err();
-    assert!(matches!(error, SpawnError::InvalidCommand(_)), "{error:?}");
-    assert!(!log.exists(), "something was started");
 }

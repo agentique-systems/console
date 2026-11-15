@@ -18,17 +18,12 @@ pub enum Autostart {
     Never,
     /// Start the daemon, detached, when none serves the channel.
     ///
-    /// **Every executable that connects with this variant must begin `main` with the broker
-    /// hook**, because starting the daemon from inside a job object needs it on Windows:
+    /// On Windows a caller inside a job object that forbids breakaway cannot start a daemon
+    /// that outlives the job: the connect fails with [`ClientError::Spawn`] holding
+    /// `console_platform::spawn::SpawnError::BreakawayRefused`, and nothing is started (spec
+    /// §6.8).
     ///
-    /// ```no_run
-    /// if let Some(code) = console_platform::spawn::broker_helper_main() {
-    ///     std::process::exit(code);
-    /// }
-    /// ```
-    ///
-    /// Without it the daemon may be started inside the launcher's job and die with it; see
-    /// [`Client::spawned`](crate::Client::spawned).
+    /// [`ClientError::Spawn`]: crate::ClientError::Spawn
     IfAbsent {
         /// The daemon executable, as an absolute path. See [`default_daemon_program`].
         daemon_program: PathBuf,
