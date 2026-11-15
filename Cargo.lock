@@ -1121,6 +1121,7 @@ dependencies = [
  "console-platform",
  "console-protocol",
  "console-pty",
+ "console-shell",
  "consoled",
  "rustix",
  "tempfile",

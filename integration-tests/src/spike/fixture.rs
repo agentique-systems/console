@@ -41,7 +41,10 @@ use console_platform::procenv::{EnvBlock, EnvError};
 use console_platform::process::ProcessHandle;
 use console_pty::{PtyBackend, PtyError, SpawnSpec};
 
+use console_shell::TOKEN_ENV;
+
 use super::shells::Found;
+use super::stream;
 use super::view::{self, DocView};
 use crate::os;
 
@@ -180,6 +183,9 @@ struct TapState {
     refused: Vec<String>,
     /// Environments of the spawns: variable names only, never a value.
     env_names: Vec<Vec<String>>,
+    /// The start-up tokens the spawns carried (ADR-008), kept only to be taken out of the
+    /// stream before anything reads it ([`Live::stream`]). Never printed or logged.
+    tokens: Vec<Vec<u8>>,
 }
 
 /// The pseudoterminal host of the suite: the platform's, with a tee on the output and a note
@@ -199,7 +205,18 @@ impl PtyHost for Tap {
     fn spawn(&self, spec: &SpawnSpec) -> Result<SpawnedPty, PtyError> {
         let names: Vec<String> =
             spec.env.iter().map(|(name, _)| name.to_string_lossy().into_owned()).collect();
-        lock(&self.state).env_names.push(names);
+        let tokens: Vec<Vec<u8>> = spec
+            .env
+            .iter()
+            .filter(|(name, _)| name.to_string_lossy().eq_ignore_ascii_case(TOKEN_ENV))
+            .map(|(_, value)| value.to_string_lossy().into_owned().into_bytes())
+            .filter(|token| !token.is_empty())
+            .collect();
+        {
+            let mut state = lock(&self.state);
+            state.env_names.push(names);
+            state.tokens.extend(tokens);
+        }
         let stamp = os::Stamp::now();
         let spawned = match self.pty.spawn(spec) {
             Ok(spawned) => spawned,
@@ -597,9 +614,18 @@ impl Live {
         lock(&self.log).events.clone()
     }
 
-    /// Every raw byte the session read so far (transport noise excluded).
+    /// Every raw byte the session read so far (transport noise excluded), with the value of
+    /// every start-up token the session's spawns carried replaced by `<secret>`, wherever it
+    /// occurs: also where no hello in the stream would reveal it to [`stream::redact`].
+    ///
+    /// [`stream::redact`]: super::stream::redact
     pub fn stream(&self) -> Vec<u8> {
-        lock(&self.tap.tee).clone()
+        let tokens = lock(&self.tap.state).tokens.clone();
+        let mut bytes = lock(&self.tap.tee).clone();
+        for token in &tokens {
+            bytes = stream::replace_all(&bytes, token, b"<secret>");
+        }
+        bytes
     }
 
     /// Whether some spawn of this session had any of `names` in its environment (names only;

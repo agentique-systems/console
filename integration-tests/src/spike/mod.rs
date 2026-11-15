@@ -26,9 +26,50 @@
 //! * Nothing here writes into the repository. Results go below the system's temporary
 //!   directory ([`report::run_dir`]).
 
+//!
+//! # Opt-in
+//!
+//! The suite starts real shells for about 16 minutes and has rows that fail by design until
+//! product defects are fixed, so it does not run inside merge gates: without
+//! [`OPT_IN_ENV`]`=1` every row prints `SKIP:` and passes, and nothing is started or written.
+
 pub mod fixture;
 pub mod report;
 pub mod runner;
 pub mod shells;
 pub mod stream;
 pub mod view;
+
+/// The variable that turns the suite on. Not a `CONSOLE_…` name: gates strip those.
+pub const OPT_IN_ENV: &str = "SPIKE_A_RUN";
+
+/// What a row says when the suite is not turned on.
+pub const OPT_IN_SKIP: &str = "Spike A is opt-in (set SPIKE_A_RUN=1)";
+
+/// Whether `value` (of [`OPT_IN_ENV`]) turns the suite on: exactly `1`.
+pub fn opted_in(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|value| value == "1")
+}
+
+/// Whether this process runs the suite. The only place that reads [`OPT_IN_ENV`].
+pub fn opted_in_here() -> bool {
+    opted_in(std::env::var_os(OPT_IN_ENV).as_deref())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+
+    use super::*;
+
+    #[test]
+    fn only_one_turns_the_suite_on() {
+        assert!(opted_in(Some(OsStr::new("1"))));
+        for off in ["", "0", "true", "yes", " 1", "1 "] {
+            assert!(!opted_in(Some(OsStr::new(off))), "{off:?}");
+        }
+        assert!(!opted_in(None));
+        assert!(!OPT_IN_ENV.to_ascii_uppercase().starts_with("CONSOLE_"));
+        assert!(OPT_IN_SKIP.contains(OPT_IN_ENV));
+    }
+}

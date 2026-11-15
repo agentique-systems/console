@@ -9,6 +9,11 @@
 //! the result document below the temporary directory (`console-spike-a/<run>/spike-a.md`;
 //! `console-spike-a/latest.txt` names the latest). The suite never writes into the repository.
 //!
+//! **Opt-in.** Without `SPIKE_A_RUN=1` every row prints `SKIP: Spike A is opt-in` and passes
+//! (`console_integration_tests::spike::opted_in_here`). Run it with
+//! `SPIKE_A_RUN=1 scripts/cargo-slot nextest run -p console-integration-tests --test spike_a
+//! --no-fail-fast --test-threads 2` (about 16 minutes).
+//!
 //! Rules the suite keeps (COMMON.md, "The machine is in use by a person"):
 //!
 //! * Every shell is started by the session runtime in a pseudoterminal (no window), in a

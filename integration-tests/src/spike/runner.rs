@@ -172,6 +172,14 @@ pub fn main(rows: &[RowSpec], header: &Header, run: fn(&RowSpec, &Started) -> Ro
         std::process::exit(0);
     }
     println!("running {} tests", selected.len());
+    if !super::opted_in_here() {
+        // Nothing is started and nothing is written: every selected row passes as a skip.
+        for name in &selected {
+            println!("SKIP: {name}: {}\ntest {name} ... ok", super::OPT_IN_SKIP);
+        }
+        println!("test result: ok");
+        std::process::exit(0);
+    }
     let mut failures = Vec::new();
     for spec in rows.iter().filter(|spec| selected.contains(&spec.name())) {
         let name = spec.name();

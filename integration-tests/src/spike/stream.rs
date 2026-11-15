@@ -178,6 +178,23 @@ fn secrets(bytes: &[u8]) -> Vec<&[u8]> {
     found
 }
 
+/// `bytes` with every occurrence of `needle` replaced by `with`. An empty needle changes
+/// nothing.
+pub fn replace_all(bytes: &[u8], needle: &[u8], with: &[u8]) -> Vec<u8> {
+    if needle.is_empty() {
+        return bytes.to_vec();
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while let Some(found) = find(bytes, needle, at) {
+        out.extend_from_slice(&bytes[at..found]);
+        out.extend_from_slice(with);
+        at = found + needle.len();
+    }
+    out.extend_from_slice(&bytes[at..]);
+    out
+}
+
 /// `bytes` with the secrets of the verified channel replaced by `<secret>`, wherever they
 /// occur: the start-up token and the session nonce are never shown (STATUS F-41).
 pub fn redact(bytes: &[u8]) -> Vec<u8> {
@@ -372,5 +389,13 @@ mod tests {
             }
         }
         assert_eq!(printable(b"a\xffb\r\n"), "a\\xffb\\r\\n");
+        // A token printed where no hello reveals it is found only by its known value, which
+        // the fixture takes out of the stream with `replace_all` before anything reads it.
+        let bare = format!("a mangled hello \\{token}\\ and {token} again");
+        let cleaned = replace_all(bare.as_bytes(), token.as_bytes(), b"<secret>");
+        let shown = printable(&cleaned);
+        assert!(!shown.contains(&token[..8]), "{shown}");
+        assert_eq!(replace_all(b"abc", b"", b"x"), b"abc");
+        assert_eq!(replace_all(b"xaxa", b"a", b"<>"), b"x<>x<>");
     }
 }

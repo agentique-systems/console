@@ -5,8 +5,19 @@ Windows 10 22H2 build 19045, 12 cores, machine in use; rows run 2 at a time). Th
 `s_sequences` rows were measured once more after that run (run `f35c2b42`), when the case moved
 to a session without integration so that the transport is measured even where integration
 fails; their row files were merged into run `4626bb2f` and the document re-rendered from all
-rows. Reproduce: `pwsh scripts/cargo-slot.ps1 nextest run -p console-integration-tests --test
-spike_a --no-fail-fast --test-threads 2`.
+rows.
+
+**Run it.** The suite is opt-in (merge gates skip it: every row prints `SKIP: Spike A is
+opt-in (set SPIKE_A_RUN=1)` and passes). About 16 minutes; the output document is named at the
+end (`%TEMP%\console-spike-a\latest.txt`). Keep `--test-threads 2`: the suite itself runs at
+most 2 sessions at a time, but with more test threads the waiting processes count against
+nextest's 120 s limit per test.
+
+- PowerShell: `$env:SPIKE_A_RUN = '1'; pwsh scripts/cargo-slot.ps1 nextest run -p
+  console-integration-tests --test spike_a --no-fail-fast --test-threads 2; Remove-Item
+  Env:SPIKE_A_RUN`
+- Git Bash: `SPIKE_A_RUN=1 scripts/cargo-slot nextest run -p console-integration-tests --test
+  spike_a --no-fail-fast --test-threads 2`
 
 ## Verdict for Windows
 

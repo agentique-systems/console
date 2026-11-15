@@ -18,6 +18,8 @@ console-mux.workspace = true
 console-platform.workspace = true
 console-protocol.workspace = true
 console-pty.workspace = true
+# Spike A: the name of the start-up token's variable, to keep its value out of all evidence.
+console-shell.workspace = true
 # The daemon's library: exit codes, the fixed log messages, and the log file name. The daemon
 # *binary* is not built by this dependency; see `harness::consoled_program`.
 consoled.workspace = true
