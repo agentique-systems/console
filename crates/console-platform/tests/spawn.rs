@@ -29,6 +29,8 @@ const LOG_ENV: &str = "CONSOLE_PLATFORM_TEST_LOG";
 const DIR_ENV: &str = "CONSOLE_PLATFORM_TEST_DIR";
 const STAY_ENV: &str = "CONSOLE_PLATFORM_TEST_STAY";
 const WAIT_ENV: &str = "CONSOLE_PLATFORM_TEST_WAIT";
+/// Replaces the daemon program the launcher starts.
+const PROGRAM_ENV: &str = "CONSOLE_PLATFORM_TEST_PROGRAM";
 const INHERIT_ENV: &str = "CONSOLE_PLATFORM_TEST_INHERIT";
 const MARK_ENV: &str = "CONSOLE_PLATFORM_TEST_MARK";
 
@@ -98,7 +100,8 @@ fn in_a_job() -> bool {
 // --- helper roles ----------------------------------------------------------------------------
 
 /// Calls `spawn_detached` and reports the result on standard output: `spawned …`, `refused …`
-/// for [`SpawnError::BreakawayRefused`], or `error …`.
+/// for [`SpawnError::BreakawayRefused`], `start-error os=<code> …` for [`SpawnError::Start`],
+/// or `error …`.
 fn launcher() -> i32 {
     if std::env::var_os(WAIT_ENV).is_some() {
         // The parent first puts this process into its job objects.
@@ -106,7 +109,11 @@ fn launcher() -> i32 {
         std::io::stdin().read_line(&mut go).expect("read go");
     }
     let log = PathBuf::from(std::env::var_os(LOG_ENV).expect("log path"));
-    match spawn_detached(&daemon_command(&log)) {
+    let mut cmd = daemon_command(&log);
+    if let Some(program) = std::env::var_os(PROGRAM_ENV) {
+        cmd.program = program.into();
+    }
+    match spawn_detached(&cmd) {
         Ok(spawned) => println!(
             "{}spawned pid={} method={:?} console={}",
             proc::MARK,
@@ -117,6 +124,12 @@ fn launcher() -> i32 {
         Err(error @ SpawnError::BreakawayRefused { .. }) => {
             println!("{}refused {error}", proc::MARK);
         }
+        Err(SpawnError::Start { program, source }) => println!(
+            "{}start-error os={} {}: {source}",
+            proc::MARK,
+            source.raw_os_error().unwrap_or(-1),
+            program.display()
+        ),
         Err(error) => println!("{}error {error}", proc::MARK),
     }
     std::io::stdout().flush().expect("flush");
@@ -342,6 +355,9 @@ enum Expect {
     Detached(&'static str),
     /// The start was refused with `SpawnError::BreakawayRefused`, and nothing ran.
     Refused,
+    /// The launcher starts a directory as its program, and the start fails with
+    /// `SpawnError::Start` carrying this OS error.
+    StartError(i32),
 }
 
 /// One job case.
@@ -369,6 +385,9 @@ fn run_job_case(dir: &Path, case: &JobCase) -> Result<(), String> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    if let Expect::StartError(_) = case.expect {
+        command.env(PROGRAM_ENV, dir);
+    }
     let mut launcher = ChildGuard(command.spawn().map_err(|e| format!("spawn launcher: {e}"))?);
     let stdout = Lines::spawn(launcher.0.stdout.take().unwrap());
 
@@ -414,6 +433,16 @@ fn run_job_case(dir: &Path, case: &JobCase) -> Result<(), String> {
                 return Err(format!("a refused start ran the daemon: {daemon}"));
             }
             // Closing the jobs kills the launcher, which proves that it was inside.
+            drop(jobs);
+            if launcher.wait_timeout(Duration::from_secs(10)).is_none() {
+                return Err("closing the jobs did not kill the launcher".to_owned());
+            }
+            return Ok(());
+        }
+        Expect::StartError(code) if line.starts_with("start-error") => {
+            if field(&line, "os") != Some(code.to_string().as_str()) {
+                return Err(format!("expected OS error {code}, got `{line}`"));
+            }
             drop(jobs);
             if launcher.wait_timeout(Duration::from_secs(10)).is_none() {
                 return Err("closing the jobs did not kill the launcher".to_owned());
@@ -478,6 +507,21 @@ const CASE_BREAKAWAY_ALLOWED: JobCase =
 fn a_launcher_in_a_job_without_breakaway_is_refused_and_nothing_runs() {
     let dir = tempfile::tempdir().unwrap();
     let case = JobCase { jobs: &[false], expect: Expect::Refused };
+    run_job_case(dir.path(), &case).unwrap();
+}
+
+/// Spec §12.3: a refusal that does not come from a job is reported as it is, never as a job's.
+/// A launcher in a kill-on-close job that allows breakaway starts a directory as its program;
+/// the OS answers `ERROR_ACCESS_DENIED`, which must arrive as `SpawnError::Start` with that
+/// error, not as `SpawnError::BreakawayRefused`.
+#[cfg(windows)]
+#[test]
+fn access_denied_under_a_job_that_allows_breakaway_is_a_start_error() {
+    use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+
+    let dir = tempfile::tempdir().unwrap();
+    let denied = ERROR_ACCESS_DENIED.0.cast_signed();
+    let case = JobCase { jobs: &[true], expect: Expect::StartError(denied) };
     run_job_case(dir.path(), &case).unwrap();
 }
 

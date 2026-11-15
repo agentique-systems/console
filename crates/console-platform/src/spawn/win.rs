@@ -25,7 +25,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::PathBuf;
 
-use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, HANDLE, HANDLE_FLAG_INHERIT};
+use windows::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT};
 use windows::Win32::Foundation::{MAX_PATH, SetHandleInformation};
 use windows::Win32::System::JobObjects::{
     IsProcessInJob, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
@@ -266,6 +266,10 @@ impl Drop for AttributeListGuard {
 
 /// Calls `CreateProcessW` with the spec §6.8 flags, plus `CREATE_SUSPENDED`. The new process
 /// inherits exactly the two handles in `stdio`.
+///
+/// `breakaway` adds `CREATE_BREAKAWAY_FROM_JOB`. Every start passes `true` (the spec §6.8 flag
+/// set); `false` leaves the process in this process's jobs, where it can run under any test
+/// runner, which is how the unit tests check what a created process receives.
 fn create(plan: &Plan, stdio: &Stdio, breakaway: bool) -> Result<Suspended, io::Error> {
     let handles = [HANDLE(stdio.nul.as_raw_handle()), HANDLE(stdio.log.as_raw_handle())];
 
@@ -362,13 +366,13 @@ fn in_any_job(process: HANDLE) -> io::Result<bool> {
     Ok(result.as_bool())
 }
 
-/// Whether the job this process is immediately in lets its children break away. `false` when
-/// that cannot be read.
-fn immediate_job_allows_breakaway() -> bool {
+/// Whether the job this process is immediately in lets its children break away. Only
+/// meaningful while this process is in a job.
+fn immediate_job_allows_breakaway() -> io::Result<bool> {
     let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
     // SAFETY: no job handle means the job of the calling process (its immediate job when jobs
     // are nested); `info` is writable for the size passed.
-    let read = unsafe {
+    unsafe {
         QueryInformationJobObject(
             None,
             JobObjectExtendedLimitInformation,
@@ -376,15 +380,29 @@ fn immediate_job_allows_breakaway() -> bool {
             size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
             None,
         )
-    };
+    }
+    .map_err(io_error)?;
     let breakaway = JOB_OBJECT_LIMIT_BREAKAWAY_OK.0 | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK.0;
-    read.is_ok() && info.BasicLimitInformation.LimitFlags.0 & breakaway != 0
+    Ok(info.BasicLimitInformation.LimitFlags.0 & breakaway != 0)
 }
 
 /// Starts `plan` outside every job this process is in, or starts nothing (spec §6.8: "never
 /// inside a job the GUI or its launcher could close").
+///
+/// A refusal by a job is known before anything is attempted, or seen on a suspended process
+/// that never runs. Every error of an attempt itself, `ERROR_ACCESS_DENIED` included, is
+/// [`SpawnError::Start`] with the OS error, so a refusal by security software is never
+/// mistaken for a job's (spec §12.3).
 fn start(plan: &Plan) -> Result<Spawned, SpawnError> {
-    let start_error = |source| SpawnError::Start { program: plan.program_path(), source };
+    let program = plan.program_path();
+    let start_error = |source: io::Error| {
+        tracing::warn!(program = %program.display(), error = %source, "cannot start a detached process");
+        SpawnError::Start { program: program.clone(), source }
+    };
+    let refused = |outer_job: bool| {
+        tracing::debug!(outer_job, "a job of this process forbids breakaway; nothing runs");
+        SpawnError::BreakawayRefused { program: program.clone() }
+    };
     let run = |created: Suspended, method: SpawnMethod| {
         let pid = created.pid;
         created.resume().map_err(start_error)?;
@@ -397,31 +415,20 @@ fn start(plan: &Plan) -> Result<Spawned, SpawnError> {
         let created = create(plan, &stdio, true).map_err(start_error)?;
         return run(created, SpawnMethod::NotInJob);
     }
-
-    // In a job. Try to break away, but do not let the process run before we know where it is.
-    let outer_job_refused = match create(plan, &stdio, true) {
-        Ok(created) => {
-            // On an error here, dropping `created` terminates the suspended process.
-            if !in_any_job(created.process()).map_err(start_error)? {
-                return run(created, SpawnMethod::Breakaway);
-            }
-            // It left the inner job(s), but an outer job does not permit breakaway. It has not
-            // run; dropping `created` terminates it.
-            drop(created);
-            true
-        }
-        // The immediate job does not permit breakaway. When it does, the refusal came from
-        // elsewhere (security software, the file's permissions) and is reported as it is.
-        Err(error)
-            if error.raw_os_error() == Some(ERROR_ACCESS_DENIED.0.cast_signed())
-                && !immediate_job_allows_breakaway() =>
-        {
-            false
-        }
-        Err(error) => return Err(start_error(error)),
-    };
-    tracing::debug!(outer_job_refused, "a job of this process forbids breakaway; nothing runs");
-    Err(SpawnError::BreakawayRefused { program: plan.program_path() })
+    // In a job. If that job forbids breakaway, an attempt could only fail.
+    if !immediate_job_allows_breakaway().map_err(start_error)? {
+        return Err(refused(false));
+    }
+    // Break away, but do not let the process run before we know where it is.
+    let created = create(plan, &stdio, true).map_err(start_error)?;
+    // On an error here, dropping `created` terminates the suspended process.
+    if !in_any_job(created.process()).map_err(start_error)? {
+        return run(created, SpawnMethod::Breakaway);
+    }
+    // It left the inner job(s), but an outer job does not permit breakaway. It has not run;
+    // dropping `created` terminates it.
+    drop(created);
+    Err(refused(true))
 }
 
 #[cfg(test)]
@@ -518,12 +525,83 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(500));
                 assert_eq!(std::fs::read_to_string(&log).unwrap_or_default(), "");
                 println!(
-                    "SKIP: a job of this test process forbids breakaway, so the start was \
-                     refused and nothing ran; the half where the process runs needs a test \
-                     process outside such a job"
+                    "SKIP: a_start_runs_outside_every_job_or_nothing_runs: a job of this test \
+                     process forbids breakaway, so the start was refused and nothing ran; the \
+                     half where the process runs needs a test process outside such a job"
                 );
             }
             Err(error) => panic!("unexpected error: {error:?}"),
+        }
+    }
+
+    /// What `create` hands the new process, shown by running it: the command line, the
+    /// environment block (an inherited variable and an override), standard output and standard
+    /// error into the log, standard input from `NUL`, and no inheritable handle outside the
+    /// handle list. Without breakaway the process stays in this process's jobs, so it runs
+    /// under any test runner; it exits by itself at once.
+    #[test]
+    fn a_created_process_gets_its_command_line_environment_and_standard_io_only() {
+        use windows::Win32::Foundation::ERROR_BROKEN_PIPE;
+        use windows::Win32::System::Pipes::PeekNamedPipe;
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("out.log");
+        let system = std::env::var_os("SystemRoot").expect("SystemRoot");
+        let script = "echo args-arrived& echo override=%CONSOLE_PLATFORM_CREATE_TEST%& \
+                      echo root=%SystemRoot%& echo to-stderr 1>&2& set /p line=& \
+                      if errorlevel 1 echo stdin-eof";
+        let cmd = DetachedCommand {
+            program: Path::new(&system).join("System32").join("cmd.exe"),
+            args: vec!["/d".into(), "/c".into(), script.into()],
+            env: vec![("CONSOLE_PLATFORM_CREATE_TEST".into(), "from-override".into())],
+            cwd: None,
+            log_file: log.clone(),
+        };
+        let plan = Plan::new(&cmd).unwrap();
+        let stdio = Stdio::open(&plan).unwrap();
+
+        // An inheritable handle that is not in the handle list: the write end of a pipe.
+        let (reader, writer) = std::io::pipe().unwrap();
+        // SAFETY: the handle is open and owned by `writer`.
+        unsafe {
+            SetHandleInformation(
+                HANDLE(writer.as_raw_handle()),
+                HANDLE_FLAG_INHERIT.0,
+                HANDLE_FLAG_INHERIT,
+            )
+        }
+        .unwrap();
+
+        let created = create(&plan, &stdio, false).unwrap();
+        // The process exists (suspended). Once this end is closed the pipe has no writer left,
+        // unless the process inherited one.
+        drop(writer);
+        let mut available = 0u32;
+        // SAFETY: `reader` is an open pipe handle; no buffer is passed, and `available` is a
+        // valid out-pointer.
+        let peek = unsafe {
+            PeekNamedPipe(
+                HANDLE(reader.as_raw_handle()),
+                None,
+                0,
+                None,
+                Some(&raw mut available),
+                None,
+            )
+        };
+        let error = peek.expect_err("the process inherited a handle outside its handle list");
+        assert_eq!(io_error(error).raw_os_error(), Some(ERROR_BROKEN_PIPE.0.cast_signed()));
+        created.resume().unwrap();
+
+        assert!(
+            wait_for_text(&log, "stdin-eof"),
+            "{}",
+            std::fs::read_to_string(&log).unwrap_or_default()
+        );
+        let text = std::fs::read_to_string(&log).unwrap();
+        let root = format!("root={}", system.to_string_lossy());
+        for line in ["args-arrived", "override=from-override", root.as_str(), "to-stderr"] {
+            assert!(text.lines().any(|seen| seen.trim() == line), "{line:?} not in:\n{text}");
         }
     }
 

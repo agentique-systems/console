@@ -1,5 +1,5 @@
-//! Starting the daemon the way a launcher does, and killing a client process (WP M0-06
-//! required tests 5 and 8; spec §4.5 invariant, §6.8 "Start and discovery").
+//! Starting the daemon the way a launcher does (spec §6.8 "Start and discovery"), and killing
+//! a client process, which changes nothing in the daemon (spec §4.5 invariant).
 //!
 //! This test binary has its own `main` (`harness = false`), which also plays the client
 //! process that one test kills, and implements the small part of the harness command line
