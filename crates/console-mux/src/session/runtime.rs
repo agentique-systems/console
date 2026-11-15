@@ -69,9 +69,12 @@ pub struct RuntimeStats {
     pub sessions: usize,
     /// Session threads alive right now (workers, readers, writers, waiters).
     pub threads: usize,
-    /// Reader or writer threads that were left blocked on a terminal a foreign process
-    /// holds (see [`SessionLimits::drain_grace`](super::SessionLimits::drain_grace)). They
-    /// are included in `threads` until they end.
+    /// Reader or writer threads that were left on a terminal which something else still
+    /// holds (see [`SessionLimits::drain_grace`](super::SessionLimits::drain_grace)): after a
+    /// forced end, or after a shell exited and left processes behind. They end when the
+    /// terminal closes, are included in `threads` until then, and are never joined, also not
+    /// by [`SessionRuntime::shutdown`]: the processes that hold the terminal are not the
+    /// runtime's to end.
     pub abandoned_threads: usize,
     /// Sessions waiting for a parse turn right now.
     pub waiting_for_turn: usize,
@@ -265,6 +268,7 @@ pub fn spawn_session(
         (limits.parse_quantum_bytes, "parse_quantum_bytes is zero"),
         (limits.output_budget_bytes, "output_budget_bytes is zero"),
         (limits.max_engine_calls, "max_engine_calls is zero"),
+        (limits.memory_budget_bytes, "memory_budget_bytes is zero"),
     ] {
         if limit == 0 {
             return Err(SessionError::InvalidConfig(name));
@@ -285,6 +289,10 @@ pub fn spawn_session(
         modes: Modes::default(),
         verification: SessionVerification::Unavailable,
         output_incomplete: false,
+        terminal_held: false,
+        processes_at_end: None,
+        memory_limited: false,
+        sink_failed: false,
     };
     let shared = Arc::new(Shared::new(info, limits));
 

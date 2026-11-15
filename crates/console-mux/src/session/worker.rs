@@ -4,6 +4,7 @@
 
 use std::collections::VecDeque;
 use std::io::Read;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -29,6 +30,15 @@ use super::verify::{SessionVerification, VerifierSlot};
 /// [`SessionLimits::output_budget_bytes`] by at most this much.
 pub const READ_CHUNK: usize = 32 * 1024;
 
+/// How long one call into a [`SessionSink`] may take before a debug build reports it (a
+/// warning without content, and [`SessionStats::slow_sink_calls`](super::SessionStats)): a
+/// sink must not block, because the worker holds its parse turn while the sink runs.
+pub const SINK_CALL_BUDGET: Duration = Duration::from_millis(100);
+
+/// Most output the engine parses between two looks at the document's memory
+/// ([`SessionLimits::memory_budget_bytes`]).
+const MEMORY_CHECK_BYTES: u64 = 1024 * 1024;
+
 /// A closure that the session's worker thread runs with the engine
 /// ([`SessionHandle::with_engine`](super::SessionHandle::with_engine)).
 pub type EngineCall = Box<dyn FnOnce(&mut dyn EngineAccess) + Send>;
@@ -42,6 +52,9 @@ pub(crate) enum ReadEnd {
     Error,
     /// The terminal did not close after a forced end; the session ends without it.
     Abandoned,
+    /// The shell has exited and what it started still holds the terminal; the session ends,
+    /// those processes are left alone.
+    Held,
 }
 
 /// A resize that waits for its debounce to pass (spec §6.3).
@@ -61,6 +74,8 @@ pub(crate) struct Inbox {
     pub resize: Option<PendingResize>,
     /// A terminate request: `true` asks for the forced end.
     pub terminate: Option<bool>,
+    /// A sink to put in the place of the session's sink.
+    pub new_sink: Option<Box<dyn SessionSink>>,
     pub remove: bool,
     pub shutdown: bool,
     /// The worker is gone: every request is refused.
@@ -71,8 +86,13 @@ pub(crate) struct Inbox {
     pub unparsed: usize,
     pub read_end: Option<ReadEnd>,
     pub reader_paused: bool,
-    /// The reader throws away what it reads (shutdown, or an abandoned terminal).
+    /// The reader throws away what it reads (shutdown, or a terminal that outlives its
+    /// session).
     pub discard: bool,
+    /// The pseudoterminal of a session that ended while something else held its terminal:
+    /// the reader lets go of it when the terminal closes, and not before, because giving up
+    /// a pseudoterminal ends what is left in its containment.
+    pub held_pty: Option<Arc<dyn PtyControl>>,
     // From the waiter.
     pub exit: Option<ExitStatus>,
     // From the writer: replies were written, or the terminal takes no input any more.
@@ -85,6 +105,9 @@ pub(crate) struct Inbox {
     pub parse_turns: u64,
     pub work_units: u64,
     pub max_turn_work: u64,
+    pub memory_bytes: usize,
+    pub engine_call_panics: u64,
+    pub slow_sink_calls: u64,
     pub worker_wakeups: u64,
     pub reader_wakeups: u64,
 }
@@ -100,6 +123,9 @@ pub(crate) struct Shared {
     pub resume: Condvar,
     pub info: Mutex<SessionInfo>,
     pub input: InputQueue,
+    /// The session's pseudoterminal while it holds one, for questions a handle may ask
+    /// without the worker (how many processes there are).
+    pub pty: Mutex<Option<Arc<dyn PtyControl>>>,
 }
 
 impl Shared {
@@ -112,17 +138,22 @@ impl Shared {
             resume: Condvar::new(),
             info: Mutex::new(info),
             input: InputQueue::new(limits.input_queue_bytes, limits.reply_queue_bytes),
+            pty: Mutex::new(None),
         }
     }
 
-    // Every critical section of both locks leaves its data consistent (plain assignments and
-    // queue operations), so a lock poisoned by a panicking sink is still usable.
+    // Every critical section of these locks leaves its data consistent (plain assignments
+    // and queue operations), so a lock poisoned by a panic is still usable.
     pub(crate) fn inbox(&self) -> MutexGuard<'_, Inbox> {
         self.inbox.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(crate) fn info(&self) -> MutexGuard<'_, SessionInfo> {
         self.info.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn pty(&self) -> MutexGuard<'_, Option<Arc<dyn PtyControl>>> {
+        self.pty.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Unparsed output at which a paused reader reads again.
@@ -140,7 +171,8 @@ fn now_ts() -> Timestamp {
 /// The PTY reader thread: reads until the end of the output and hands every byte to the
 /// worker, in order. It stops reading while the session's unparsed output is at its budget
 /// (spec §6.4: the program then blocks on its next write) and never drops a byte, except
-/// when the session has been told to end without its output.
+/// when the session has ended without the end of its output: then it keeps the terminal
+/// empty, so that whatever still writes to it never blocks.
 fn run_reader(shared: &Shared, mut reader: Box<dyn Read + Send>) {
     let budget = shared.limits.output_budget_bytes;
     let mut buf = vec![0u8; READ_CHUNK];
@@ -179,8 +211,15 @@ fn run_reader(shared: &Shared, mut reader: Box<dyn Read + Send>) {
             }
         }
     };
-    shared.inbox().read_end = Some(end);
+    let held = {
+        let mut inbox = shared.inbox();
+        inbox.read_end = Some(end);
+        inbox.held_pty.take()
+    };
     shared.wake.notify_one();
+    // The terminal has closed: nothing holds it any more, so the pseudoterminal of a session
+    // that ended earlier can go now. (Outside the lock: giving it up is an OS call.)
+    drop(held);
 }
 
 /// The thread that waits for the child: blocked in the operating system until the child
@@ -201,6 +240,75 @@ fn run_waiter(shared: &Shared, pty: &dyn PtyControl) {
     shared.wake.notify_one();
 }
 
+/// A sink that hears nothing: what a session has after its sink panicked.
+struct NoSink;
+
+impl SessionSink for NoSink {
+    fn on_engine(&mut self, _: &mut dyn EngineAccess, _: &[EngineEvent], _: Timestamp) {}
+
+    fn on_state(&mut self, _: &SessionInfo) {}
+}
+
+/// The session's sink, with what protects the session from it: a panic in the sink is
+/// caught and the sink is retired (spec §4.5: nothing but an explicit request ends a
+/// session), and in debug builds a call that outlasts [`SINK_CALL_BUDGET`] is counted.
+struct GuardedSink {
+    sink: Box<dyn SessionSink>,
+    /// The sink panicked and was replaced by [`NoSink`].
+    failed: bool,
+    slow_calls: u64,
+}
+
+impl GuardedSink {
+    fn new(sink: Box<dyn SessionSink>) -> GuardedSink {
+        GuardedSink { sink, failed: false, slow_calls: 0 }
+    }
+
+    /// Runs `call` with the sink. `None` if the sink panicked, now or earlier.
+    fn call<R>(
+        &mut self,
+        name: &'static str,
+        call: impl FnOnce(&mut dyn SessionSink) -> R,
+    ) -> Option<R> {
+        if self.failed {
+            return None;
+        }
+        let started = cfg!(debug_assertions).then(Instant::now);
+        // The sink is the caller's code. Whatever state it leaves behind after a panic is
+        // never looked at again: it is dropped right here.
+        let outcome = catch_unwind(AssertUnwindSafe(|| call(self.sink.as_mut())));
+        if let Some(took) = started.map(|started| started.elapsed())
+            && took > SINK_CALL_BUDGET
+        {
+            self.slow_calls += 1;
+            tracing::warn!(call = name, ?took, budget = ?SINK_CALL_BUDGET, "a sink call blocked");
+        }
+        match outcome {
+            Ok(value) => Some(value),
+            Err(_) => {
+                self.replace(Box::new(NoSink));
+                self.failed = true;
+                None
+            }
+        }
+    }
+
+    /// Puts `sink` in the place of the current one, whose destructor may panic as well.
+    fn replace(&mut self, sink: Box<dyn SessionSink>) {
+        let old = std::mem::replace(&mut self.sink, sink);
+        if catch_unwind(AssertUnwindSafe(move || drop(old))).is_err() {
+            tracing::error!("a sink panicked while it was dropped");
+        }
+        self.failed = false;
+    }
+
+    /// Drops the sink where its destructor cannot unwind the thread that owns the session.
+    fn retire(&mut self) {
+        self.replace(Box::new(NoSink));
+        self.failed = true;
+    }
+}
+
 /// What one pass of the worker has to do, decided under the inbox lock.
 #[derive(Default)]
 struct Work {
@@ -209,10 +317,11 @@ struct Work {
     terminate: Option<bool>,
     exit: Option<ExitStatus>,
     kill_due: bool,
-    abandon_due: bool,
+    silence_due: bool,
     hello_due: bool,
     settle_due: bool,
     resize: Option<(u16, u16)>,
+    new_sink: Option<Box<dyn SessionSink>>,
     calls: VecDeque<EngineCall>,
     tick_due: bool,
     sink_due: bool,
@@ -227,10 +336,11 @@ impl Work {
             || self.terminate.is_some()
             || self.exit.is_some()
             || self.kill_due
-            || self.abandon_due
+            || self.silence_due
             || self.hello_due
             || self.settle_due
             || self.resize.is_some()
+            || self.new_sink.is_some()
             || !self.calls.is_empty()
             || self.tick_due
             || self.sink_due
@@ -245,7 +355,7 @@ struct Worker {
     runtime: Arc<RuntimeInner>,
     engine: Engine,
     verifier: VerifierSlot,
-    sink: Box<dyn SessionSink>,
+    sink: GuardedSink,
     state: SessionState,
     size: (u16, u16),
     /// The pseudoterminal while the session holds one.
@@ -275,13 +385,27 @@ struct Worker {
     killed: bool,
     /// When the graceful end is followed by the forced one.
     kill_at: Option<Instant>,
-    /// When a terminal that stays silent after a forced end is given up.
-    abandon_at: Option<Instant>,
-    /// The output has ended and the engine has been told.
+    /// When the terminal of a child that has exited has been silent for too long to wait for
+    /// its end any more ([`SessionLimits::drain_grace`]).
+    silence_at: Option<Instant>,
+    /// The output has ended (or was given up) and the engine has been told.
     stream_ended: bool,
-    reader_abandoned: bool,
+    /// The reader is still on a terminal that something else holds: it is not joined.
+    reader_left: bool,
+    /// The session ended while what the shell started holds the terminal: the reader gets
+    /// the pseudoterminal and lets go of it when the terminal closes.
+    terminal_held: bool,
     shutting_down: bool,
     info_changed: bool,
+    /// The document is over its memory ceiling: nothing is parsed until room is made.
+    memory_blocked: bool,
+    /// [`Self::parsed`] at the last look at the document's memory.
+    memory_checked_at: u64,
+    /// The deadlines of the engine and of the sink as they were after this thread last
+    /// called into them: they change at no other time, so the wait can use them without
+    /// calling out while it holds the inbox lock.
+    engine_deadline: Option<Timestamp>,
+    sink_deadline: Option<Timestamp>,
     /// Deadlines that did not move after their work was done: ignored until they change, so
     /// that a defect elsewhere cannot make this thread spin.
     stale_engine_deadline: Option<Timestamp>,
@@ -311,19 +435,19 @@ pub(crate) fn run(
         Box::new(verifier.clone()),
         BlockId::new,
     );
+    let mut sink = GuardedSink::new(sink);
     let engine = match engine {
         Ok(engine) => engine,
         Err(error) => {
             // No engine, no document: there is nothing this thread could serve.
             tracing::error!(session = %config.id, error = %error, "engine creation failed");
-            let mut sink = sink;
             let info = {
                 let mut info = shared.info();
                 info.state = SessionState::Failed;
                 info.failure = Some(FailureReason::EngineUnavailable);
                 info.clone()
             };
-            sink.on_state(&info);
+            sink.call("on_state", |sink| sink.on_state(&info));
             shared.input.close();
             shared.inbox().removed = true;
             runtime.worker_done(shared.id);
@@ -354,11 +478,16 @@ pub(crate) fn run(
         hangup_sent: false,
         killed: false,
         kill_at: None,
-        abandon_at: None,
+        silence_at: None,
         stream_ended: false,
-        reader_abandoned: false,
+        reader_left: false,
+        terminal_held: false,
         shutting_down: false,
         info_changed: false,
+        memory_blocked: false,
+        memory_checked_at: 0,
+        engine_deadline: None,
+        sink_deadline: None,
         stale_engine_deadline: None,
         stale_sink_deadline: None,
     };
@@ -386,11 +515,56 @@ impl Worker {
         }
     }
 
+    /// Runs `call` with the sink and the engine, and keeps what follows from it current: the
+    /// sink's deadline, its failure, and the count of calls that blocked.
+    fn with_sink(
+        &mut self,
+        name: &'static str,
+        call: impl FnOnce(&mut dyn SessionSink, &mut Engine),
+    ) {
+        let engine = &mut self.engine;
+        self.sink.call(name, |sink| call(sink, engine));
+        // Reading the deadline is a call into the sink like any other.
+        self.sink_deadline = self.sink.call("next_deadline", |sink| sink.next_deadline()).flatten();
+        if self.sink.failed {
+            self.sink_failed();
+        }
+        if self.sink.slow_calls > 0 {
+            self.shared.inbox().slow_sink_calls = self.sink.slow_calls;
+        }
+    }
+
+    /// The sink panicked: the session runs on without one (spec §4.5), and says so.
+    fn sink_failed(&mut self) {
+        let mut info = self.shared.info();
+        if info.sink_failed {
+            return;
+        }
+        info.sink_failed = true;
+        drop(info);
+        tracing::error!(
+            session = %self.id(),
+            "the session's sink panicked; the session runs on without a sink until one is attached"
+        );
+    }
+
     /// Tells the sink the session's current state.
     fn publish(&mut self) {
         self.info_changed = false;
         let info = self.shared.info().clone();
-        self.sink.on_state(&info);
+        self.with_sink("on_state", |sink, _| sink.on_state(&info));
+    }
+
+    /// Puts a new sink in the place of the session's sink and gives it the whole picture.
+    fn attach_sink(&mut self, sink: Box<dyn SessionSink>) {
+        self.sink.replace(sink);
+        self.stale_sink_deadline = None;
+        self.shared.info().sink_failed = false;
+        self.info_changed = false;
+        tracing::info!(session = %self.id(), "a sink was attached");
+        let info = self.shared.info().clone();
+        let now = now_ts();
+        self.with_sink("on_attach", |sink, engine| sink.on_attach(engine, &info, now));
     }
 
     /// `Creating` → `Running` or `Failed` (spec §6.2): starts the program and the session's
@@ -480,6 +654,7 @@ impl Worker {
         })();
         match started {
             Ok(()) => {
+                *self.shared.pty() = Some(Arc::clone(&control));
                 self.pty = Some(control);
                 Ok(pid)
             }
@@ -501,25 +676,21 @@ impl Worker {
         }
     }
 
-    /// The engine's deadline, unless it is one that did not move after its tick.
-    fn engine_deadline(&self) -> Option<Timestamp> {
-        self.engine.next_deadline().filter(|at| Some(*at) != self.stale_engine_deadline)
-    }
-
-    /// The sink's deadline, unless it is one that did not move after it was served.
-    fn sink_deadline(&self) -> Option<Timestamp> {
-        self.sink.next_deadline().filter(|at| Some(*at) != self.stale_sink_deadline)
-    }
-
     /// Blocks until there is something to do and says what. Nothing here polls: without a
-    /// deadline the wait has no timeout, and with one it ends at the deadline (M-07).
+    /// deadline the wait has no timeout, and with one it ends at the deadline (M-07). Nothing
+    /// here calls out of this module while the inbox is locked.
     fn wait(&mut self) -> Work {
+        let engine_deadline =
+            self.engine_deadline.filter(|at| Some(*at) != self.stale_engine_deadline);
+        let sink_deadline = self.sink_deadline.filter(|at| Some(*at) != self.stale_sink_deadline);
         let shared = Arc::clone(&self.shared);
         let mut inbox = shared.inbox();
         loop {
             let now = Instant::now();
             let now_wall = now_ts();
             let has_output = self.pending_at < self.pending.len() || !inbox.output.is_empty();
+            // What cannot be parsed counts as silence: the session must still be able to end.
+            let quiet = !has_output || self.memory_blocked;
             inbox.writer_event = false;
             let work = Work {
                 shutdown: inbox.shutdown && !self.shutting_down,
@@ -527,7 +698,7 @@ impl Worker {
                 terminate: inbox.terminate.take(),
                 exit: inbox.exit.take(),
                 kill_due: self.kill_at.is_some_and(|at| at <= now),
-                abandon_due: !has_output && self.abandon_at.is_some_and(|at| at <= now),
+                silence_due: quiet && self.silence_at.is_some_and(|at| at <= now),
                 hello_due: self.hello_due.is_some_and(|at| at <= now),
                 settle_due: self.settle_at.is_some_and(|at| at <= now),
                 resize: match inbox.resize {
@@ -537,12 +708,14 @@ impl Worker {
                     }
                     _ => None,
                 },
+                new_sink: inbox.new_sink.take(),
                 calls: std::mem::take(&mut inbox.calls),
-                tick_due: self.engine_deadline().is_some_and(|at| at <= now_wall),
-                sink_due: self.sink_deadline().is_some_and(|at| at <= now_wall),
+                tick_due: engine_deadline.is_some_and(|at| at <= now_wall),
+                sink_due: sink_deadline.is_some_and(|at| at <= now_wall),
                 // A reply is never dropped: while more of them wait than the session allows,
-                // parsing waits for the program to read its input.
-                parse: has_output && !shared.input.replies_over_limit(),
+                // parsing waits for the program to read its input. And nothing is parsed
+                // into a document that is at its memory ceiling.
+                parse: has_output && !self.memory_blocked && !shared.input.replies_over_limit(),
                 stream_end: match inbox.read_end {
                     Some(end) if !has_output && !self.stream_ended => Some(end),
                     _ => None,
@@ -556,11 +729,11 @@ impl Worker {
             let timeout = [
                 inbox.resize.map(|pending| until(pending.due)),
                 self.kill_at.map(until),
-                self.abandon_at.map(until),
+                self.silence_at.filter(|_| quiet).map(until),
                 self.hello_due.map(until),
                 self.settle_at.map(until),
-                self.engine_deadline().map(until_wall),
-                self.sink_deadline().map(until_wall),
+                engine_deadline.map(until_wall),
+                sink_deadline.map(until_wall),
             ]
             .into_iter()
             .flatten()
@@ -593,6 +766,9 @@ impl Worker {
                 }
                 self.begin_shutdown();
             }
+            if let Some(sink) = work.new_sink {
+                self.attach_sink(sink);
+            }
             if let Some(status) = work.exit {
                 self.child_exited(status);
             }
@@ -618,8 +794,9 @@ impl Worker {
             if let Some(size) = work.resize {
                 self.resize(size);
             }
+            let called = !work.calls.is_empty();
             for call in work.calls {
-                call(&mut self.engine);
+                self.engine_call(call);
             }
             if work.tick_due {
                 self.tick();
@@ -627,11 +804,15 @@ impl Worker {
             if work.sink_due {
                 self.sink_deadline_passed();
             }
+            if self.memory_blocked && (called || work.sink_due) {
+                // Room may have been made (an eviction).
+                self.check_memory();
+            }
             if work.parse {
                 self.parse_turn();
             }
-            if work.abandon_due {
-                self.abandon_output();
+            if work.silence_due {
+                self.end_without_the_end_of_the_output();
             } else if let Some(end) = work.stream_end {
                 self.stream_end(end);
             }
@@ -642,6 +823,23 @@ impl Worker {
             if self.shutting_down && self.state.is_terminal() {
                 return;
             }
+        }
+    }
+
+    /// Runs one `with_engine` call. A panic in it is the caller's defect, not a reason to end
+    /// anything (spec §4.5): it is caught, counted, and logged without content, and the
+    /// session carries on.
+    fn engine_call(&mut self, call: EngineCall) {
+        let engine = &mut self.engine;
+        if catch_unwind(AssertUnwindSafe(move || call(engine))).is_err() {
+            self.shared.inbox().engine_call_panics += 1;
+            tracing::error!(session = %self.id(), "an engine call panicked; the session carries on");
+        }
+        self.engine_deadline = self.engine.next_deadline();
+        // The call may have changed what the sink waits for (a publisher shared with it).
+        self.sink_deadline = self.sink.call("next_deadline", |sink| sink.next_deadline()).flatten();
+        if self.sink.failed {
+            self.sink_failed();
         }
     }
 
@@ -663,6 +861,7 @@ impl Worker {
 
     /// Passes the engine events of this step to the sink and keeps the snapshot current.
     fn deliver(&mut self, now: Timestamp) {
+        self.engine_deadline = self.engine.next_deadline();
         if self.events.is_empty() {
             return;
         }
@@ -711,7 +910,10 @@ impl Worker {
             }
             self.info_changed |= *info != before;
         }
-        self.sink.on_engine(&mut self.engine, &self.events, now);
+        let events = std::mem::take(&mut self.events);
+        self.with_sink("on_engine", |sink, engine| sink.on_engine(engine, &events, now));
+        // The buffer is kept for the next step.
+        self.events = events;
         self.events.clear();
     }
 
@@ -790,7 +992,48 @@ impl Worker {
         self.deliver(now);
         self.revoke_if_reached();
         if used > 0 {
-            self.arm_abandon();
+            self.arm_silence();
+        }
+        let interval = MEMORY_CHECK_BYTES.min(self.shared.limits.memory_budget_bytes as u64 / 16);
+        if self.parsed - self.memory_checked_at >= interval.max(1) {
+            self.check_memory();
+        }
+    }
+
+    /// Holds the session's memory ceiling ([`SessionLimits::memory_budget_bytes`], spec §5.6,
+    /// M-08, ADR-022): measures what the document holds, gives the retention policy (the
+    /// sink) its turn when that is too much, and stops parsing if it still is. A document
+    /// can only shrink by evicting closed blocks; what an open block holds cannot be trimmed
+    /// (the engine has no operation for it), so a single command that prints more than the
+    /// ceiling stops here until the session is ended or the ceiling is raised.
+    fn check_memory(&mut self) {
+        self.memory_checked_at = self.parsed;
+        let budget = self.shared.limits.memory_budget_bytes;
+        let measure = |engine: &Engine| {
+            let memory = engine.memory();
+            memory.document_bytes + memory.store_bytes + memory.transient_bytes
+        };
+        let mut used = measure(&self.engine);
+        if used > budget {
+            self.with_sink("on_memory_pressure", |sink, engine| {
+                sink.on_memory_pressure(engine, used, budget);
+            });
+            used = measure(&self.engine);
+        }
+        self.shared.inbox().memory_bytes = used;
+        let blocked = used > budget;
+        if blocked != self.memory_blocked {
+            self.memory_blocked = blocked;
+            self.shared.info().memory_limited = blocked;
+            self.info_changed = true;
+            if blocked {
+                tracing::warn!(
+                    session = %self.id(), used, budget,
+                    "the session's document is at its memory ceiling; output is held back"
+                );
+            } else {
+                tracing::info!(session = %self.id(), used, budget, "below the memory ceiling again");
+            }
         }
     }
 
@@ -801,15 +1044,17 @@ impl Worker {
         self.engine.tick(now, &mut self.events);
         self.collect_replies(now);
         self.deliver(now);
-        if due.is_some() && self.engine.next_deadline() == due {
+        self.engine_deadline = self.engine.next_deadline();
+        if due.is_some() && self.engine_deadline == due {
             self.stale_engine_deadline = due;
         }
     }
 
     fn sink_deadline_passed(&mut self) {
-        let due = self.sink.next_deadline();
-        self.sink.on_deadline(&mut self.engine, now_ts());
-        if due.is_some() && self.sink.next_deadline() == due {
+        let due = self.sink_deadline;
+        let now = now_ts();
+        self.with_sink("on_deadline", |sink, engine| sink.on_deadline(engine, now));
+        if due.is_some() && self.sink_deadline == due {
             self.stale_sink_deadline = due;
         }
     }
@@ -840,7 +1085,9 @@ impl Worker {
 
     /// The child has ended. Its output has not: on Windows the stream ends only when the
     /// pseudoconsole is closed, so that is asked for now; the session becomes `Exited` when
-    /// the reader has reached the end (spec §6.2, `console_pty::Pty::terminate`).
+    /// the reader has reached the end (spec §6.2, `console_pty::Pty::terminate`), or when the
+    /// terminal has stayed silent for [`SessionLimits::drain_grace`] because something else
+    /// holds it.
     fn child_exited(&mut self, status: ExitStatus) {
         tracing::info!(session = %self.id(), ?status, "child exited");
         self.child_exit = Some(status);
@@ -852,7 +1099,7 @@ impl Worker {
         // The shell's last bytes may still be on their way: the verified channel ends when
         // the output ends, or after the settle time if something keeps the terminal open.
         self.settle_at = Some(Instant::now() + self.shared.limits.exit_settle);
-        self.arm_abandon();
+        self.arm_silence();
     }
 
     /// Tells the verifier that the shell is gone, once everything that was read while its
@@ -900,45 +1147,80 @@ impl Worker {
                 tracing::warn!(session = %self.id(), %error, "closing the terminal failed");
             }
         }
-        self.arm_abandon();
+        self.arm_silence();
     }
 
-    /// (Re)starts the wait for the end of the output after a forced end. Only a terminal that
-    /// stays silent for the whole grace is given up, never one that is still being read.
-    fn arm_abandon(&mut self) {
-        if self.killed && self.child_exit.is_some() && !self.stream_ended {
-            self.abandon_at = Some(Instant::now() + self.shared.limits.drain_grace);
+    /// (Re)starts the wait for the end of the output of a child that has exited. Only a
+    /// terminal that stays silent for the whole grace is given up, never one that is still
+    /// being read.
+    fn arm_silence(&mut self) {
+        if self.child_exit.is_some() && !self.stream_ended {
+            self.silence_at = Some(Instant::now() + self.shared.limits.drain_grace);
         }
     }
 
-    /// The session's processes were ended by force, the child is gone, and the terminal has
-    /// still not closed: a process outside the session's containment holds it. The session
-    /// ends without the end of its output; the reader keeps emptying the terminal so that the
-    /// foreign process never blocks on it.
-    fn abandon_output(&mut self) {
-        self.abandon_at = None;
+    /// The child is gone and the terminal has stayed open and silent for the grace: something
+    /// else holds it. The session ends without the end of its output; the reader keeps
+    /// emptying the terminal so that whatever holds it never blocks.
+    ///
+    /// * After a **forced end** the holder is a process outside the session's containment.
+    ///   The session's own processes are gone, and so is its pseudoterminal.
+    /// * After the **shell's own exit** (or a graceful end that the shell obeyed) the holders
+    ///   are what the shell started and left behind. They were told that the terminal is
+    ///   going (the hang-up of `Pty::terminate`) and are otherwise left alone: the session is
+    ///   `Exited` with the shell's status, and its pseudoterminal is kept, by the reader,
+    ///   until the terminal closes, because giving it up would end them (spec §4.5).
+    fn end_without_the_end_of_the_output(&mut self) {
+        self.silence_at = None;
         if self.stream_ended {
             return;
         }
-        tracing::warn!(
-            session = %self.id(),
-            "the terminal stayed open after a forced end; ending the session without it"
-        );
-        self.shared.inbox().discard = true;
+        let dropped = {
+            let mut inbox = self.shared.inbox();
+            inbox.discard = true;
+            let dropped = inbox.unparsed > 0;
+            inbox.output.clear();
+            inbox.unparsed = 0;
+            dropped
+        };
         self.shared.resume.notify_all();
-        self.reader_abandoned = true;
-        self.stream_end(ReadEnd::Abandoned);
+        self.pending.clear();
+        self.pending_at = 0;
+        self.reader_left = true;
+        if dropped {
+            // Output that could not be parsed (the memory ceiling) is given up with it.
+            self.shared.info().output_incomplete = true;
+        }
+        if self.killed {
+            tracing::warn!(
+                session = %self.id(),
+                "the terminal stayed open after a forced end; ending the session without it"
+            );
+            self.stream_end(ReadEnd::Abandoned);
+        } else {
+            tracing::info!(
+                session = %self.id(),
+                "the shell has exited and what it started holds the terminal; the session ends"
+            );
+            self.terminal_held = true;
+            self.stream_end(ReadEnd::Held);
+        }
     }
 
     /// The output has ended and all of it has been parsed: the engine closes its blocks
     /// (`session_ended`), and the document is final.
     fn stream_end(&mut self, end: ReadEnd) {
         self.stream_ended = true;
-        self.abandon_at = None;
-        if end != ReadEnd::Eof {
-            self.shared.info().output_incomplete = true;
-            self.info_changed = true;
+        self.silence_at = None;
+        {
+            let mut info = self.shared.info();
+            match end {
+                ReadEnd::Eof => {}
+                ReadEnd::Error | ReadEnd::Abandoned => info.output_incomplete = true,
+                ReadEnd::Held => info.terminal_held = true,
+            }
         }
+        self.info_changed = true;
         // Nothing more will arrive: the verified channel ends here at the latest.
         self.settle_at = None;
         self.revoke_at = None;
@@ -959,7 +1241,7 @@ impl Worker {
     }
 
     /// `Exited` when both are true: the child has ended and its output has been read and
-    /// parsed to the end (spec §6.2).
+    /// parsed to the end, or given up (spec §6.2).
     fn finish_if_over(&mut self) {
         if let (true, Some(status), true) =
             (self.stream_ended, self.child_exit, self.state.is_live())
@@ -973,6 +1255,7 @@ impl Worker {
     /// what is left of the session's processes is ended first.
     fn close_pty(&mut self, kill: bool) {
         let writing = self.shared.input.close();
+        *self.shared.pty() = None;
         let pty = self.pty.take();
         if kill && let Some(pty) = &pty {
             let _ = pty.kill();
@@ -982,22 +1265,38 @@ impl Worker {
         if let Some(waiter) = self.waiter.take() {
             let _ = waiter.join();
         }
-        // The last reference: the pseudoterminal goes away after its reader has reached the
-        // end (`console_pty::Pty` "keep the `Pty` until its reader has returned `Ok(0)`").
-        drop(pty);
-        // A thread that is blocked on a terminal which a foreign process holds ends when that
-        // process lets go: it is counted, never joined. That is the reader of an abandoned
-        // terminal, and its writer if it was inside a write (otherwise it has seen the close).
+        // What the session's containment still holds, for the record: zero after an end
+        // that took everything.
+        let left = pty.as_ref().and_then(|pty| pty.process_count().ok().flatten());
+        if self.terminal_held {
+            // The reader lets go of the pseudoterminal when the terminal closes; if it has
+            // closed meanwhile, there is nobody left to keep it for.
+            let mut inbox = self.shared.inbox();
+            if inbox.read_end.is_none() {
+                inbox.held_pty = pty;
+            }
+        } else {
+            // The last reference: the pseudoterminal goes away after its reader has reached
+            // the end (`console_pty::Pty` "keep the `Pty` until its reader has returned
+            // `Ok(0)`"), or after everything in it was ended by force.
+            drop(pty);
+        }
+        // A thread that is on a terminal which something else holds ends when that lets go:
+        // it is counted, never joined. That is the reader, and the writer if it was inside a
+        // write (otherwise it has seen the close).
         let threads = [(self.reader.take(), true), (self.writer.take(), writing)];
         for (thread, may_be_blocked) in threads {
             let Some(thread) = thread else { continue };
-            if !(self.reader_abandoned && may_be_blocked) {
+            if !(self.reader_left && may_be_blocked) {
                 let _ = thread.join();
             } else if !thread.is_finished() {
                 self.runtime.thread_abandoned();
             }
         }
-        self.shared.info().pid = None;
+        let mut info = self.shared.info();
+        info.pid = None;
+        info.processes_at_end = left;
+        drop(info);
         self.info_changed = true;
     }
 
@@ -1027,11 +1326,18 @@ impl Worker {
 }
 
 impl Drop for Worker {
-    /// The end of the worker thread, also when the sink panicked: nothing of the session may
-    /// stay behind, and every later request is refused.
+    /// The end of the worker thread. On the regular paths (removal, shutdown) the session
+    /// has no pseudoterminal any more. Panics in a sink or in an engine call never get here:
+    /// they are caught where they happen and the session carries on. What is left is a
+    /// defect in this module or in the engine that unwinds the thread itself; then the
+    /// session cannot be served any more, and its processes are not left running unseen
+    /// (`console_pty::Pty`: dropping is the forced end for error paths).
     fn drop(&mut self) {
+        // The sink's destructor is foreign code and must not unwind out of this one.
+        self.sink.retire();
         if let Some(pty) = self.pty.take() {
-            // Only reached by a panic: the regular paths give the pseudoterminal up first.
+            tracing::error!(session = %self.shared.id, "the session worker failed; ending the session");
+            *self.shared.pty() = None;
             self.shared.inbox().discard = true;
             self.shared.resume.notify_all();
             let _ = pty.kill();
@@ -1046,6 +1352,7 @@ impl Drop for Worker {
             let mut inbox = self.shared.inbox();
             inbox.removed = true;
             inbox.calls.clear();
+            inbox.new_sink = None;
         }
         self.runtime.worker_done(self.shared.id);
     }

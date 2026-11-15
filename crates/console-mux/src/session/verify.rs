@@ -22,7 +22,7 @@ use console_blocks::engine::{
 use console_domain::TerminalSessionId;
 use console_shell::{
     AuthOutcome, BootstrapToken, IntegrationLevel, MarkerError, PoisonReason, SessionAuth,
-    ShellKind,
+    ShellKind, hello_pid_is_started_process,
 };
 
 /// Where a session's verified channel stands (spec §5.4 rule 2, ADR-008 Amendment B).
@@ -98,6 +98,8 @@ pub struct IntegratedLaunch {
     pub pid: u32,
     /// Which shell the program is, by its name.
     pub shell: ShellKind,
+    /// The program as the launch specification names it (an absolute path).
+    pub program: String,
     /// What the injection plan said the shell can report.
     pub level: IntegrationLevel,
 }
@@ -119,25 +121,12 @@ pub trait VerifierFactory: Send + Sync + 'static {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ShellAuth;
 
-/// Whether the process a session starts for `shell` is the shell itself, reporting the same
-/// process id in its hello (the rule of [`SessionAuth::expect_pid`]): Windows PowerShell,
-/// and the POSIX shells where they are started directly on a POSIX pseudoterminal. Not Git
-/// for Windows' `bash.exe` (a launcher, and the shell reports an MSYS2 id), and not `pwsh`,
-/// which may be a launcher.
-fn hello_is_bound_to_the_started_process(shell: ShellKind) -> bool {
-    match shell {
-        ShellKind::WindowsPowerShell => true,
-        // A fact about the host that the tests of this module must be able to see on every
-        // platform, hence a run-time question.
-        ShellKind::Bash | ShellKind::Zsh | ShellKind::Fish => std::env::consts::FAMILY == "unix",
-        ShellKind::Pwsh | ShellKind::Cmd | ShellKind::Unknown => false,
-    }
-}
-
 impl VerifierFactory for ShellAuth {
     fn verifier(&self, launch: IntegratedLaunch) -> Box<dyn SessionVerifier> {
         let auth = SessionAuth::new(launch.token);
-        let auth = if hello_is_bound_to_the_started_process(launch.shell) {
+        // Where the started process is the shell itself, its hello must state that process
+        // (`console_shell` knows where that is).
+        let auth = if hello_pid_is_started_process(launch.shell, &launch.program) {
             auth.expect_pid(launch.pid)
         } else {
             auth
@@ -316,11 +305,18 @@ mod tests {
     const OTHER: &str = "00112233445566778899aabbccddeeff";
 
     fn verifier(shell: ShellKind, pid: u32) -> Box<dyn SessionVerifier> {
+        // A path of the kind each shell is started by where its hello is bound.
+        let program = match shell {
+            ShellKind::Bash => "/bin/bash",
+            ShellKind::Pwsh => "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
+            _ => "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+        };
         ShellAuth.verifier(IntegratedLaunch {
             session: TerminalSessionId::new(),
             token: BootstrapToken::from_hex(TOKEN).expect("valid"),
             pid,
             shell,
+            program: program.to_owned(),
             level: IntegrationLevel::Full,
         })
     }
@@ -473,13 +469,11 @@ mod tests {
         let mut unbound = verifier(ShellKind::Pwsh, 4242);
         event(unbound.as_mut(), &hello(TOKEN, 1, "full", NONCE), "1");
 
-        // bash is the started process on a POSIX host, and behind a launcher on Windows.
-        let posix = std::env::consts::FAMILY == "unix";
-        assert_eq!(hello_is_bound_to_the_started_process(ShellKind::Bash), posix);
-        assert_eq!(hello_is_bound_to_the_started_process(ShellKind::Zsh), posix);
-        assert_eq!(hello_is_bound_to_the_started_process(ShellKind::Fish), posix);
-        assert!(!hello_is_bound_to_the_started_process(ShellKind::Cmd));
-        assert!(!hello_is_bound_to_the_started_process(ShellKind::Unknown));
+        // bash by a POSIX path is the started process; `console_shell` decides, and has
+        // the cases in its own tests.
+        let mut posix = verifier(ShellKind::Bash, 4242);
+        let invalid = VerificationLoss::InvalidHello;
+        assert_eq!(posix.verify(&hello(TOKEN, 1, "full", NONCE)), Verification::Poisoned(invalid));
     }
 
     #[test]

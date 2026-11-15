@@ -321,6 +321,21 @@ impl Pty {
         self.inner.kill()
     }
 
+    /// How many processes the session's containment holds right now (spec §6.6), where the
+    /// platform can count them.
+    ///
+    /// * **Windows:** `Some(n)`, the number of processes running in the session's Job Object:
+    ///   the child and everything it started that has not left the job. `Some(0)` when all of
+    ///   them have ended. The console host is not counted.
+    /// * **Linux, macOS:** a process group cannot be counted. `Some(0)` when the session's
+    ///   process group has no member left, `None` when it has (their number is unknown; the
+    ///   child itself is a member until this `Pty` is dropped, also after it has exited).
+    ///   Processes that left the group (a shell's background jobs under job control) are not
+    ///   seen.
+    pub fn process_count(&self) -> Result<Option<u32>, PtyError> {
+        self.inner.process_count()
+    }
+
     /// Returns how the child ended if it has, without blocking (spec §6.2 `Exited(status)`).
     ///
     /// | Platform | The child… | Status |

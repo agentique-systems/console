@@ -115,7 +115,7 @@ mod scripts;
 mod token;
 
 pub use auth::{AuthOutcome, AuthState, PoisonReason, SessionAuth};
-pub use detect::{ShellKind, detect_shell};
+pub use detect::{ShellKind, detect_shell, hello_pid_is_started_process};
 pub use inject::{
     InjectionPlan, InjectionRequest, IntegrationLevel, REKEY_SOURCE_ENV, TOKEN_ENV,
     is_reserved_env, plan_injection,
