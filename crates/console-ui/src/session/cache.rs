@@ -14,7 +14,7 @@ use gpui::SharedString;
 
 use super::convert::{CursorLook, grid_cursor, grid_row, placeholder_row};
 use crate::blocks::{
-    BlockAction, CommandHeaderModel, ErrorContent, HeaderContent, error_content, header_content,
+    BlockAction, CommandHeaderModel, ErrorContent, HeaderContent, error_content, header_content_for,
 };
 use crate::terminal::{GridCache, GridRow, GridSnapshot};
 
@@ -206,7 +206,8 @@ pub(super) struct CommandChrome {
     pub content: Arc<HeaderContent>,
     /// The model the content was derived from.
     model: CommandHeaderModel,
-    /// The model's command text was cut: Copy command and Rerun are not offered.
+    /// The model's command text was cut: the header offers neither Copy command nor Rerun
+    /// and says so ([`header_content_for`]).
     cut: bool,
     /// The collapse toggle is offered.
     collapsible: bool,
@@ -214,8 +215,9 @@ pub(super) struct CommandChrome {
 
 impl CommandChrome {
     /// Derives the content of the header of `block` (spec §4.6). The actions are what the
-    /// view can stand behind: a command that was cut is not the command that ran, so it is
-    /// neither copied nor rerun; a toggle that would change nothing is not there.
+    /// view can stand behind: a command that was cut is not the command that ran, so the
+    /// header neither copies nor reruns it and says so ([`header_content_for`]); a toggle
+    /// that would change nothing is not there.
     fn derive(block: &BlockView, context: &HeaderContext<'_>) -> Self {
         let model = CommandHeaderModel {
             block: block.id,
@@ -229,12 +231,10 @@ impl CommandChrome {
             total_rows: context.total_rows,
         };
         let (cut, collapsible) = (block.truncated.command, context.collapsible);
-        let mut content = header_content(&model);
-        content.actions.retain(|action| match action {
-            BlockAction::CopyCommand | BlockAction::Rerun => !cut,
-            BlockAction::ToggleCollapse => collapsible,
-            BlockAction::CopyOutput | BlockAction::Bookmark | BlockAction::Export => true,
-        });
+        let mut content = header_content_for(&model, cut);
+        if !collapsible {
+            content.actions.retain(|action| *action != BlockAction::ToggleCollapse);
+        }
         Self { content: Arc::new(content), model, cut, collapsible }
     }
 
@@ -414,6 +414,7 @@ mod tests {
     use console_render::document::{CursorShapeData, Truncated};
 
     use super::*;
+    use crate::blocks::COMMAND_CUT_LABEL;
     use crate::terminal::CursorShape;
 
     const LOOK: CursorLook = CursorLook { focused: true, blink_on: true };
@@ -724,6 +725,8 @@ mod tests {
         assert_eq!(offered(&block, &collapsible), BlockAction::ALL);
 
         // A command that was cut is not the command that ran: no copy, no rerun.
+        let whole_label = command_chrome(&mut None, &block, &context()).0.label.clone();
+        assert!(!whole_label.contains(COMMAND_CUT_LABEL), "{whole_label}");
         block.truncated.command = true;
         assert_eq!(
             offered(&block, &collapsible),
@@ -734,6 +737,9 @@ mod tests {
                 BlockAction::Export
             ]
         );
+        // The header says so in its accessible label (WP M1-22).
+        let (cut, _) = command_chrome(&mut None, &block, &context());
+        assert!(cut.label.contains(COMMAND_CUT_LABEL), "{}", cut.label);
     }
 
     #[test]

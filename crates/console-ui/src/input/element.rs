@@ -29,13 +29,46 @@ pub const DEFAULT_ID: &str = "console.terminal-input";
 /// Accessible name of a [`TerminalInput`] that was not given its own (spec §7.5).
 pub const DEFAULT_LABEL: &str = "Terminal input";
 
+/// What made the bytes of an [`InputRequest::Send`] (spec §7.4, §5.7).
+///
+/// The bytes go to the session unchanged whatever their kind. The kind is for the owner's own
+/// rules: only what the user typed or pasted returns a pane that is scrolled up to the newest
+/// output, for example, and a report the terminal sends by itself does not.
+///
+/// The kind names the **cause** of the send. One send has one kind, also where its bytes are
+/// of two sorts: see [`InputKind::Focus`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InputKind {
+    /// A key the key encoder encoded: a press, a repeat or a release with its modifiers
+    /// (Enter, an arrow, Control+C, every key under a keyboard mode that reports keys as
+    /// escape sequences), and the modifier keys themselves under the kitty keyboard protocol.
+    Key,
+    /// Text the platform committed: a typed character, the result of a dead-key sequence, an
+    /// input method's commit. UTF-8 without control characters; never bracketed.
+    Text,
+    /// A paste: sanitised, line breaks as CR, in bracketed-paste markers when mode 2004 is
+    /// set (spec §13.2 "Paste").
+    Paste,
+    /// Mouse reports: a press, a release, motion, or the steps of one wheel event, in the
+    /// cells of the grid. Without SGR coordinates the bytes are not UTF-8.
+    Mouse,
+    /// What the terminal sends by itself because the keyboard focus changed: the focus
+    /// report of mode 1004 (`CSI I`, `CSI O`), and ahead of a "focus lost" the release of
+    /// every mouse button the application still holds. The user typed nothing.
+    Focus,
+}
+
 /// What the element asks its owner to do (spec §7.4). The owner sends bytes to the daemon; the
 /// element never talks to a session itself (spec §7.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputRequest {
-    /// Write these bytes to the session's input. Mouse reports without SGR coordinates are not
-    /// UTF-8; send the bytes unchanged.
-    Send(Vec<u8>),
+    /// Write `bytes` to the session's input, unchanged.
+    Send {
+        /// What made the bytes.
+        kind: InputKind,
+        /// The bytes. Mouse reports without SGR coordinates are not UTF-8.
+        bytes: Vec<u8>,
+    },
     /// Ask the user before pasting `text`; then call [`TerminalInput::paste`] with this very
     /// `text` and `confirmed`. Nothing has been sent, and nothing is remembered: the element
     /// cannot check that a confirmed paste is the one it asked about, so the owner must pass
@@ -58,6 +91,18 @@ type RequestFn = dyn Fn(InputRequest, &mut Window, &mut App);
 /// is handed over as it is, so that it is not held twice.
 const KEEP_SCRATCH_UP_TO: usize = 4096;
 
+/// The cell grid as the owner describes it: its cells, and where they are in the element.
+#[derive(Debug, Clone, Copy)]
+struct Placement {
+    /// Size of one cell.
+    cell: Size<Pixels>,
+    cols: u16,
+    rows: u16,
+    /// The top-left corner of cell (0, 0), relative to the element's top-left corner; `None`
+    /// when no part of the grid is in the element.
+    origin: Option<Point<Pixels>>,
+}
+
 /// State shared by the element's listeners, the input handler, and the owner's handle.
 struct Shared {
     state: RefCell<InputState>,
@@ -65,9 +110,12 @@ struct Shared {
     /// sends nothing allocates nothing, and an event that sends allocates only the `Vec` the
     /// owner receives.
     scratch: RefCell<Vec<u8>>,
-    /// The cell grid. The owner sets cell size and counts; paint sets the origin.
-    grid: Cell<GridGeometry>,
-    /// The cell the input method's candidate window is placed at.
+    /// The cell grid, set by the owner.
+    placement: Cell<Placement>,
+    /// Where the element was painted, in window coordinates. Paint sets it.
+    element_origin: Cell<Point<Pixels>>,
+    /// The cell the input method's candidate window is placed at, counted from the grid's
+    /// cell (0, 0).
     cursor_cell: Cell<Option<(u16, u16)>>,
     on_request: Box<RequestFn>,
     /// Focus-in and focus-out listeners of the window the element is painted in.
@@ -77,10 +125,12 @@ struct Shared {
 }
 
 impl Shared {
-    /// Runs `f` on the state, then sends whatever it appended. No borrow is held while the
-    /// owner's callback runs, so the callback may call back into [`TerminalInput`].
+    /// Runs `f` on the state, then sends whatever it appended as bytes of `kind`. No borrow
+    /// is held while the owner's callback runs, so the callback may call back into
+    /// [`TerminalInput`].
     fn run<R>(
         &self,
+        kind: InputKind,
         window: &mut Window,
         cx: &mut App,
         f: impl FnOnce(&mut InputState, &mut Vec<u8>) -> R,
@@ -100,9 +150,9 @@ impl Shared {
             (result, bytes)
         };
         if let Some(bytes) = bytes {
-            // Length only: input is never logged (spec §13.2 "Logs").
-            tracing::trace!(bytes = bytes.len(), "terminal input");
-            (self.on_request)(InputRequest::Send(bytes), window, cx);
+            // Length and kind only: input is never logged (spec §13.2 "Logs").
+            tracing::trace!(bytes = bytes.len(), ?kind, "terminal input");
+            (self.on_request)(InputRequest::Send { kind, bytes }, window, cx);
         }
         result
     }
@@ -124,11 +174,12 @@ impl Shared {
                 _ => {}
             }
         }
-        let (disposition, composition_ended) = self.run(window, cx, |state, out| {
-            let was_composing = state.composition().is_some();
-            let disposition = state.key_down(event, out);
-            (disposition, was_composing && state.composition().is_none())
-        });
+        let (disposition, composition_ended) =
+            self.run(InputKind::Key, window, cx, |state, out| {
+                let was_composing = state.composition().is_some();
+                let disposition = state.key_down(event, out);
+                (disposition, was_composing && state.composition().is_none())
+            });
         if composition_ended {
             window.refresh();
         }
@@ -155,13 +206,17 @@ impl Shared {
     }
 
     fn key_up(&self, event: &KeyUpEvent, window: &mut Window, cx: &mut App) {
-        if self.run(window, cx, |state, out| state.key_up(event, out)) == Disposition::Handled {
+        let disposition =
+            self.run(InputKind::Key, window, cx, |state, out| state.key_up(event, out));
+        if disposition == Disposition::Handled {
             cx.stop_propagation();
         }
     }
 
     fn paste(&self, text: &str, confirmed: bool, window: &mut Window, cx: &mut App) {
-        match self.run(window, cx, |state, out| state.paste(text, confirmed, out)) {
+        let outcome =
+            self.run(InputKind::Paste, window, cx, |state, out| state.paste(text, confirmed, out));
+        match outcome {
             PasteOutcome::NeedsConfirmation(reason) => {
                 let request = InputRequest::ConfirmPaste { text: text.to_owned(), reason };
                 (self.on_request)(request, window, cx);
@@ -178,7 +233,7 @@ impl Shared {
     }
 
     fn commit_text(&self, text: &str, window: &mut Window, cx: &mut App) {
-        let was_composing = self.run(window, cx, |state, out| {
+        let was_composing = self.run(InputKind::Text, window, cx, |state, out| {
             let was_composing = state.composition().is_some();
             state.commit_text(text, out);
             was_composing
@@ -190,7 +245,7 @@ impl Shared {
 
     fn focus_changed(&self, focused: bool, window: &mut Window, cx: &mut App) {
         let (modifiers, caps_lock) = (window.modifiers(), window.capslock().on);
-        let redraw = self.run(window, cx, |state, out| {
+        let redraw = self.run(InputKind::Focus, window, cx, |state, out| {
             let was_composing = state.composition().is_some();
             if focused && !state.is_focused() {
                 // Keys pressed and locks toggled while another element had the focus.
@@ -241,7 +296,7 @@ impl Shared {
         });
     }
 
-    /// Paint-phase work of the overlay: records where the grid is and registers the input
+    /// Paint-phase work of the overlay: records where the element is and registers the input
     /// handler and the mouse listeners for this frame.
     fn paint(
         self: &Rc<Self>,
@@ -251,9 +306,7 @@ impl Shared {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let mut grid = self.grid.get();
-        grid.origin = bounds.origin;
-        self.grid.set(grid);
+        self.element_origin.set(bounds.origin);
 
         self.watch_focus(focus, window, cx);
         window.handle_input(focus, TerminalInputHandler { shared: Rc::clone(self) }, cx);
@@ -267,8 +320,9 @@ impl Shared {
                     return;
                 }
                 let at = shared.pointer_at(event.position, event.modifiers, &hitbox, window);
-                let disposition =
-                    shared.run(window, cx, |state, out| state.mouse_down(event.button, &at, out));
+                let disposition = shared.run(InputKind::Mouse, window, cx, |state, out| {
+                    state.mouse_down(event.button, &at, out)
+                });
                 if disposition == Disposition::Handled {
                     // The element's own click-to-focus listener is behind this one.
                     window.focus(&focus, cx);
@@ -283,8 +337,9 @@ impl Shared {
                     return;
                 }
                 let at = shared.pointer_at(event.position, event.modifiers, &hitbox, window);
-                let disposition =
-                    shared.run(window, cx, |state, out| state.mouse_up(event.button, &at, out));
+                let disposition = shared.run(InputKind::Mouse, window, cx, |state, out| {
+                    state.mouse_up(event.button, &at, out)
+                });
                 if disposition == Disposition::Handled {
                     cx.stop_propagation();
                 }
@@ -297,8 +352,9 @@ impl Shared {
                     return;
                 }
                 let at = shared.pointer_at(event.position, event.modifiers, &hitbox, window);
-                let disposition = shared
-                    .run(window, cx, |state, out| state.mouse_move(event.pressed_button, &at, out));
+                let disposition = shared.run(InputKind::Mouse, window, cx, |state, out| {
+                    state.mouse_move(event.pressed_button, &at, out)
+                });
                 if disposition == Disposition::Handled {
                     cx.stop_propagation();
                 }
@@ -311,8 +367,9 @@ impl Shared {
                     return;
                 }
                 let at = shared.pointer_at(event.position, event.modifiers, &hitbox, window);
-                let disposition =
-                    shared.run(window, cx, |state, out| state.scroll(event.delta, &at, out));
+                let disposition = shared.run(InputKind::Mouse, window, cx, |state, out| {
+                    state.scroll(event.delta, &at, out)
+                });
                 if disposition == Disposition::Handled {
                     cx.stop_propagation();
                 }
@@ -320,8 +377,19 @@ impl Shared {
         });
     }
 
-    /// The pointer of a mouse event: where it is, and whether it is over this element with
-    /// nothing on top.
+    /// The cell grid in window coordinates. A grid that is not in the element
+    /// ([`TerminalInput::set_grid_origin`] with `None`) has no cells: no position is over it.
+    fn grid(&self) -> GridGeometry {
+        let Placement { cell, cols, rows, origin } = self.placement.get();
+        let element = self.element_origin.get();
+        match origin {
+            Some(offset) => GridGeometry { origin: element + offset, cell, cols, rows },
+            None => GridGeometry { origin: element, cell, cols: 0, rows: 0 },
+        }
+    }
+
+    /// The pointer of a mouse event: where it is, whether it is over this element with
+    /// nothing in front that blocks the mouse, and where the grid is.
     fn pointer_at(
         &self,
         position: Point<Pixels>,
@@ -333,19 +401,20 @@ impl Shared {
             position,
             modifiers,
             hovered: hitbox.is_hovered_at(position, window),
-            grid: self.grid.get(),
+            grid: self.grid(),
         }
     }
 
-    /// Window bounds of the cell the input method's candidate window belongs to.
+    /// Window bounds of the cell the input method's candidate window belongs to: counted
+    /// from the grid's cell (0, 0), or from the element's top-left corner while the grid is
+    /// not in the element.
     fn cursor_bounds(&self) -> Bounds<Pixels> {
-        let grid = self.grid.get();
+        let Placement { cell, origin, .. } = self.placement.get();
+        let start = self.element_origin.get() + origin.unwrap_or_default();
         let (column, row) = self.cursor_cell.get().unwrap_or((0, 0));
-        let origin = point(
-            grid.origin.x + grid.cell.width * f32::from(column),
-            grid.origin.y + grid.cell.height * f32::from(row),
-        );
-        Bounds::new(origin, grid.cell)
+        let origin =
+            point(start.x + cell.width * f32::from(column), start.y + cell.height * f32::from(row));
+        Bounds::new(origin, cell)
     }
 }
 
@@ -394,13 +463,18 @@ impl TerminalInput {
         host: HostOs,
         on_request: impl Fn(InputRequest, &mut Window, &mut App) + 'static,
     ) -> Self {
-        let grid =
-            GridGeometry { origin: Point::default(), cell: size(px(0.), px(0.)), cols: 0, rows: 0 };
+        let placement = Placement {
+            cell: size(px(0.), px(0.)),
+            cols: 0,
+            rows: 0,
+            origin: Some(Point::default()),
+        };
         Self {
             shared: Rc::new(Shared {
                 state: RefCell::new(InputState::new(host, InputOptions::default())),
                 scratch: RefCell::new(Vec::new()),
-                grid: Cell::new(grid),
+                placement: Cell::new(placement),
+                element_origin: Cell::new(Point::default()),
                 cursor_cell: Cell::new(None),
                 on_request: Box::new(on_request),
                 focus_subscriptions: RefCell::new(None),
@@ -438,17 +512,84 @@ impl TerminalInput {
         self.shared.state.borrow_mut().set_modes(modes);
     }
 
-    /// Sets the cell size and the size of the grid in cells, for mouse reports (spec §5.7).
-    /// Cell (0, 0) is at the top-left corner of the child passed to
-    /// [`TerminalInput::element`]. Until this is called no mouse event is reported.
+    /// Sets the cell size and the size of the grid in cells, for mouse reports (spec §5.7):
+    /// the size of the program's screen, which need not be the element's. Cell (0, 0) is
+    /// where [`set_grid_origin`](Self::set_grid_origin) puts it; without that call it is at
+    /// the top-left corner of the child passed to [`TerminalInput::element`]. Until this is
+    /// called no mouse event is reported.
     pub fn set_grid(&mut self, cell: Size<Pixels>, cols: u16, rows: u16) {
-        let origin = self.shared.grid.get().origin;
-        self.shared.grid.set(GridGeometry { origin, cell, cols, rows });
+        let origin = self.shared.placement.get().origin;
+        self.place(Placement { cell, cols, rows, origin });
+    }
+
+    /// Stores the grid, and tells the state how many cells it has now (none while it is not
+    /// in the element).
+    fn place(&mut self, placement: Placement) {
+        self.shared.placement.set(placement);
+        let (cols, rows) = match placement.origin {
+            Some(_) => (placement.cols, placement.rows),
+            None => (0, 0),
+        };
+        self.shared.state.borrow_mut().set_grid_cells(cols, rows);
+    }
+
+    /// Sets where the cell grid is inside the element (spec §5.7): the top-left corner of
+    /// cell (0, 0), relative to the top-left corner of the child passed to
+    /// [`TerminalInput::element`]. `None` says that no part of the grid is in the element:
+    /// the pointer is then over no cell, wherever it is.
+    ///
+    /// The element can be larger than the grid (a pane that shows a program's screen under
+    /// other content), and the grid can reach out of the element (a screen that is partly
+    /// scrolled away: its origin is then above or left of the element). The rule for every
+    /// mouse event is the same:
+    ///
+    /// * **Over the grid** means: over the element with nothing in front that blocks the
+    ///   mouse, and inside the rectangle of the grid's cells. A press, a wheel step, or
+    ///   motion without a button is offered to the application only there. Everywhere else
+    ///   in the element it is the owner's, in every mouse mode.
+    /// * **A drag that leaves the grid** stays the application's: the button was claimed by
+    ///   its press, and its drag and release are reported at the cell of the grid nearest
+    ///   to the pointer, wherever the pointer is.
+    /// * **A grid that changes size under a held button** (a resize): the drag is followed
+    ///   in the new grid's cells, and a release the program is owed without a position of
+    ///   its own (on a focus loss) is clamped to the new grid.
+    /// * **A grid that goes away under a held button** (`None`, or no cells): the drag and
+    ///   its release report nothing more. The program sees no release for that press.
+    ///
+    /// The owner sets the origin whenever the grid moves, for example in every frame of a
+    /// list that scrolls. The cell an event names is computed when the event arrives, with
+    /// the origin then in effect.
+    pub fn set_grid_origin(&mut self, origin: Option<Point<Pixels>>) {
+        let placement = self.shared.placement.get();
+        self.place(Placement { origin, ..placement });
     }
 
     /// Sets the cell of the text cursor, where the input method places its candidate window.
+    /// It is counted from the grid's cell (0, 0) ([`set_grid_origin`](Self::set_grid_origin)),
+    /// in cells of the size given to [`set_grid`](Self::set_grid); while the grid is not in
+    /// the element, from the element's top-left corner.
     pub fn set_cursor_cell(&mut self, cell: Option<(u16, u16)>) {
         self.shared.cursor_cell.set(cell);
+    }
+
+    /// Makes the element a tab stop, or takes it out of the tab order (spec §7.5 "a logical
+    /// focus order"). It is none until this is called. An owner whose other controls are tab
+    /// stops calls it with `true`: `Window::focus_prev` from the control after the terminal
+    /// then lands on the terminal instead of wrapping around to the last control.
+    ///
+    /// GPUI reads the flag from the focus handle the element tracks, so it takes effect with
+    /// the next render. The terminal itself never moves the focus on Tab: a Tab that no key
+    /// binding takes is the session's key.
+    pub fn set_tab_stop(&mut self, tab_stop: bool) {
+        self.focus = self.focus.clone().tab_stop(tab_stop);
+    }
+
+    /// True when a press of `keystroke` types text and is not a chord
+    /// ([`InputState::types_text`]), by the rules of this terminal's host and settings. For
+    /// an owner that receives keys outside the terminal and hands it those that are typing.
+    #[must_use]
+    pub fn types_text(&self, keystroke: &gpui::Keystroke) -> bool {
+        self.shared.state.borrow().types_text(keystroke)
     }
 
     /// Records whether passthrough is active for this pane (spec §7.4 priority 2).
@@ -519,7 +660,8 @@ impl TerminalInput {
 
     /// Wraps `child` (the grid) with key, text, mouse, and focus handling.
     ///
-    /// The result is as large as `child`, whose top-left corner is cell (0, 0). It is a
+    /// The result is as large as `child`. Cell (0, 0) is at its top-left corner unless
+    /// [`set_grid_origin`](Self::set_grid_origin) says otherwise. It is a
     /// focusable accessibility node with the `Group` role and the name given to
     /// [`TerminalInput::set_identity`]; the grid inside keeps its own `Terminal` node.
     ///
@@ -575,7 +717,9 @@ impl TerminalInput {
             .on_modifiers_changed({
                 let shared = Rc::clone(&self.shared);
                 move |event: &ModifiersChangedEvent, window, cx| {
-                    shared.run(window, cx, |state, out| state.modifiers_changed(event, out));
+                    shared.run(InputKind::Key, window, cx, |state, out| {
+                        state.modifiers_changed(event, out);
+                    });
                 }
             })
             .child(child)
@@ -655,7 +799,10 @@ impl InputHandler for TerminalInputHandler {
     /// macOS commits the preedit string, as AppKit's `unmarkText` contract says; the other
     /// hosts discard it. See [`InputState::unmark_composition`].
     fn unmark_text(&mut self, window: &mut Window, cx: &mut App) {
-        if self.shared.run(window, cx, |state, out| state.unmark_composition(out)) {
+        let unmarked = self
+            .shared
+            .run(InputKind::Text, window, cx, |state, out| state.unmark_composition(out));
+        if unmarked {
             window.refresh();
         }
     }

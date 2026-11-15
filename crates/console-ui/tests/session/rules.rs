@@ -18,8 +18,8 @@ use console_ui::session::{
 };
 use console_ui::terminal::grid_size_for;
 use gpui::{
-    AsyncApp, Focusable, Modifiers, MouseButton, TestAppContext, VisualTestContext, WeakEntity,
-    point, prelude::*, px, size,
+    AsyncApp, Focusable, Keystroke, Modifiers, MouseButton, TestAppContext, VisualTestContext,
+    WeakEntity, point, prelude::*, px, size,
 };
 
 use super::fake::{Block, Daemon, bid, cursor};
@@ -334,31 +334,46 @@ fn collapsing_is_offered_only_where_the_model_collapses(cx: &mut TestAppContext)
 
 // --- the mouse (spec §5.7) -------------------------------------------------------------------------
 
+/// The mouse reaches the program on the alt screen, and nowhere else today: in the block list
+/// the screen's first row is not known (STATUS F-63), so not even the rows of the block that
+/// holds the cursor are reported into.
 #[gpui::test]
-fn mouse_modes_reach_the_program_only_on_the_alt_screen(cx: &mut TestAppContext) {
-    let mut t = Fixture::open(cx, history(40));
+fn mouse_modes_report_on_the_alt_screen_and_not_in_the_block_list(cx: &mut TestAppContext) {
+    let mut daemon = history(40);
+    daemon.blocks.push(Block::new(41, BlockKind::Prompt, &["one", "two", "$ "]).with(|info| {
+        info.lifecycle = pb::BlockLifecycle::Active as i32;
+        info.cursor = Some(cursor(2, 2));
+    }));
+    let mut t = Fixture::open(cx, daemon);
     let metrics = t.metrics();
     let cell = |col: f32, row: f32| {
         point(metrics.cell_width * (col + 0.5), metrics.line_height * (row + 0.5))
     };
     let none = Modifiers::none();
-    let mouse =
-        TerminalModes { mouse: MouseMode::AnyEvent, mouse_sgr: true, ..TerminalModes::default() };
+    let mouse = any_event();
 
-    // A program sets a mouse mode on the primary screen. The view cannot tell it which cell
-    // of its screen was clicked (the screen starts somewhere down a scrolled list), so it
-    // reports nothing: a click is the view's, and the wheel scrolls the list.
+    // A program sets a mouse mode on the primary screen. Nothing of the block list is the
+    // program's, not even the rows of the running block with the cursor: a click is the
+    // view's, and the wheel scrolls the list.
     t.deliver(SessionMessage::Modes(mouse));
     let sent = t.sent().len();
+    for row in 0..3 {
+        let at = block_cell(&mut t, bid(41), row, 2.);
+        t.cx.simulate_mouse_down(at, MouseButton::Left, none);
+        t.cx.simulate_mouse_up(at, MouseButton::Left, none);
+        t.cx.simulate_mouse_move(at, None::<MouseButton>, none);
+    }
     t.cx.simulate_mouse_down(cell(2., 3.), MouseButton::Left, none);
     t.cx.simulate_mouse_up(cell(2., 3.), MouseButton::Left, none);
     t.cx.simulate_mouse_move(cell(4., 4.), None::<MouseButton>, none);
     t.settle();
     let terminal = t.session.read_with(&t.cx, |view, cx| view.focus_handle(cx));
     assert!(t.cx.update(|window, _| terminal.is_focused(window)), "the click focused the terminal");
-    t.wheel_at(cell(5., 5.), 100.);
-    assert!(!t.following(), "the wheel scrolled the list");
-    assert_eq!(t.input_since(sent), b"", "no mouse report with pane-relative cells");
+    let at = block_cell(&mut t, bid(41), 1, 5.);
+    t.wheel_at(at, 100.);
+    assert!(!t.following(), "the wheel over the running block scrolled the list");
+    assert_eq!(t.input_since(sent), b"", "no mouse report in the block list");
+    t.view(|view, _, cx| view.scroll_to_bottom(cx));
 
     // On the alt screen the program's screen is the pane: reports, in its cells.
     let message = t.daemon.alt_screen(80, 24, &["less"], Some(cursor(0, 0)));
@@ -386,6 +401,82 @@ fn mouse_modes_reach_the_program_only_on_the_alt_screen(cx: &mut TestAppContext)
     let sent = t.sent().len();
     t.view(|view, window, cx| view.paste("a\nb", window, cx));
     assert_eq!(t.input_since(sent), b"\x1b[200~a\rb\x1b[201~");
+}
+
+/// Where the rows of `block` were drawn in the last frame: the middle of cell `col` of block
+/// row `row`, in window coordinates (the pane is at the window's origin).
+#[track_caller]
+fn block_cell(t: &mut Fixture, block: console_domain::BlockId, row: u64, col: f32) -> Point {
+    let metrics = t.metrics();
+    let frame = t.frame();
+    let rows = shown(&frame, block).rows.clone().expect("the block's rows are on screen");
+    assert!(row >= rows.first_row, "row {row} is above the rows drawn ({})", rows.first_row);
+    let y = rows.top + metrics.line_height * ((row - rows.first_row) as f32 + 0.5);
+    point(metrics.cell_width * (col + 0.5), y)
+}
+
+type Point = gpui::Point<gpui::Pixels>;
+
+fn any_event() -> TerminalModes {
+    TerminalModes { mouse: MouseMode::AnyEvent, mouse_sgr: true, ..TerminalModes::default() }
+}
+
+// --- focus order (spec §7.5) ------------------------------------------------------------------------
+
+/// WP M1-22: the terminal is a tab stop, first in the order. Tab and Shift+Tab walk the
+/// headers and their actions in visual order and come back to the terminal; Shift+Tab from
+/// the first header lands on the terminal, not on the last control.
+#[gpui::test]
+fn tab_and_shift_tab_walk_the_headers_and_the_terminal(cx: &mut TestAppContext) {
+    let daemon = Daemon::with(vec![
+        Block::command(1, "make", &["ok"]),
+        Block::command(2, "make test", &["ok"]),
+    ]);
+    let mut t = Fixture::open(cx, daemon);
+    t.focus();
+    let terminal = t.session.read_with(&t.cx, |view, cx| view.focus_handle(cx));
+    let focused = |t: &mut Fixture| t.cx.update(|window, cx| window.focused(cx));
+
+    // F6: the first header. Shift+Tab: back to the terminal.
+    t.keys("f6");
+    let first_header = focused(&mut t).expect("a header has the focus");
+    assert_ne!(first_header, terminal);
+    t.keys("shift-tab");
+    assert_eq!(focused(&mut t), Some(terminal.clone()), "Shift+Tab does not wrap past it");
+
+    // Forward from the first header, every stop once, and then the terminal again.
+    t.keys("f6");
+    let mut forward = vec![first_header.clone()];
+    for _ in 0..64 {
+        t.keys("tab");
+        let now = focused(&mut t).expect("something has the focus");
+        if now == terminal {
+            break;
+        }
+        assert!(!forward.contains(&now), "a stop came twice");
+        forward.push(now);
+    }
+    assert_eq!(focused(&mut t), Some(terminal.clone()), "Tab from the last stop: the terminal");
+    // Two headers with five actions each.
+    assert_eq!(forward.len(), 12, "{forward:?}");
+    // In the terminal, Tab is the session's key.
+    let sent = t.sent().len();
+    t.keys("tab");
+    assert_eq!(t.input_since(sent), b"\t");
+    assert_eq!(focused(&mut t), Some(terminal.clone()));
+
+    // Backward: the same stops in the reverse order, from the last.
+    t.cx.update(|window, cx| window.focus(forward.last().unwrap(), cx));
+    t.settle();
+    let mut backward = vec![focused(&mut t).unwrap()];
+    for _ in 1..forward.len() {
+        t.keys("shift-tab");
+        backward.push(focused(&mut t).unwrap());
+    }
+    backward.reverse();
+    assert_eq!(backward, forward);
+    t.keys("shift-tab");
+    assert_eq!(focused(&mut t), Some(terminal));
 }
 
 // --- passthrough (spec §7.4 priority 2) -------------------------------------------------------------
@@ -486,6 +577,38 @@ fn typing_on_a_block_header_goes_to_the_terminal(cx: &mut TestAppContext) {
     t.view(|view, window, cx| view.paste("echo pasted", window, cx));
     assert_eq!(t.input_since(sent), b"echo pasted");
     assert_eq!(focused(&mut t), Some(terminal));
+}
+
+/// WP M1-22: text that AltGr produced is typing, also on a header: the terminal gets the
+/// focus and the character, once. Control+Alt without text stays a chord.
+#[gpui::test]
+fn altgr_text_on_a_block_header_goes_to_the_terminal(cx: &mut TestAppContext) {
+    let mut t = Fixture::open(cx, Daemon::with(vec![Block::command(1, "make", &["ok"])]));
+    t.focus();
+    let terminal = t.session.read_with(&t.cx, |view, cx| view.focus_handle(cx));
+    let focused = |t: &mut Fixture| t.cx.update(|window, cx| window.focused(cx));
+    // A key as the Windows backend delivers it: the key-down, then its text unless stopped.
+    let press = |t: &mut Fixture, keystroke: Keystroke| {
+        t.cx.update(|window, cx| window.dispatch_keystroke(keystroke, cx));
+        t.settle();
+    };
+    let mut alt_gr_q = Keystroke::parse("ctrl-alt-q").unwrap();
+    alt_gr_q.key_char = Some("@".to_owned());
+
+    t.keys("f6");
+    let header = focused(&mut t).expect("the header has the focus");
+    assert_ne!(header, terminal);
+    let sent = t.sent().len();
+    press(&mut t, alt_gr_q.clone());
+    assert_eq!(t.input_since(sent), b"@", "AltGr+Q types `@` on a German layout");
+    assert_eq!(focused(&mut t), Some(terminal.clone()));
+
+    // Control+Alt+Q without text: a chord, which a header keeps from the session.
+    t.keys("f6");
+    let sent = t.sent().len();
+    press(&mut t, Keystroke::parse("ctrl-alt-q").unwrap());
+    assert_eq!(t.outbox.since(sent), []);
+    assert_eq!(focused(&mut t), Some(header));
 }
 
 #[gpui::test]
