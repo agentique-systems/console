@@ -14,7 +14,7 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context, bail};
 
-use crate::hygiene;
+use crate::{hygiene, vt};
 
 /// Arguments for `cargo xtask bootstrap`.
 #[derive(clap::Args)]
@@ -101,6 +101,14 @@ trait Host {
 
     /// Runs a command that installs something, with its output shown. True on success.
     fn install(&mut self, program: &str, args: &[&str]) -> bool;
+
+    /// State of the pinned Zig toolchain that builds libghostty-vt (spec §5.7, §13.5); with
+    /// `install`, a missing one is downloaded, verified, and extracted into the developer
+    /// cache first. It is not a program on `PATH`, so it is checked here and not with `probe`.
+    fn zig(&mut self, install: bool) -> State {
+        let _ = install;
+        State::Skipped("not checked on this host".into())
+    }
 }
 
 /// The real machine.
@@ -128,6 +136,18 @@ impl Host for RealHost {
 
     fn install(&mut self, program: &str, args: &[&str]) -> bool {
         self.command(program, args).status().is_ok_and(|status| status.success())
+    }
+
+    fn zig(&mut self, install: bool) -> State {
+        let result = if install { vt::install_zig().map(Some) } else { vt::zig_status() };
+        match result {
+            Ok(Some(exe)) => State::Present(exe.display().to_string()),
+            Ok(None) => State::Missing {
+                problem: "not in the developer cache".into(),
+                fix: Some(words(&["cargo", "xtask", "bootstrap"])),
+            },
+            Err(error) => State::Missing { problem: format!("{error:#}"), fix: None },
+        }
     }
 }
 
@@ -357,6 +377,8 @@ fn bootstrap(
             items = survey(host, pin);
         }
     }
+    items
+        .push(Item::new(format!("zig {} (libghostty-vt)", vt::ZIG_VERSION), host.zig(!check_only)));
 
     writeln!(out, "bootstrap: prerequisites")?;
     for item in &items {

@@ -7,6 +7,7 @@ mod bootstrap;
 mod ci;
 mod conpty;
 mod hygiene;
+mod vt;
 
 #[derive(Parser)]
 #[command(name = "xtask", about = "Console build automation (spec §11.4)")]
@@ -25,6 +26,8 @@ enum Command {
     Conpty(conpty::Args),
     /// Repository hygiene checks (spec §11.4, §11.1 rule 4, §12 dependency direction).
     Hygiene(hygiene::Args),
+    /// Build the pinned libghostty-vt static library with the pinned Zig (spec §5.7).
+    Vt(vt::Args),
 }
 
 fn main() -> anyhow::Result<()> {
@@ -33,5 +36,6 @@ fn main() -> anyhow::Result<()> {
         Command::Ci(args) => ci::run(args),
         Command::Conpty(args) => conpty::run(args),
         Command::Hygiene(args) => hygiene::run(args),
+        Command::Vt(args) => vt::run(args),
     }
 }
