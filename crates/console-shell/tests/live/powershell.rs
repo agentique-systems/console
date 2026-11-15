@@ -66,10 +66,123 @@ const PROFILE_STATE: &str = "'<' + '<' + (pthing) + '|' + $ProfileScoped + '|' +
 /// What [`PROFILE_STATE`] prints when both profiles were loaded as PowerShell loads them.
 const PROFILE_STATE_EXPECTED: &str = "thing-from-profile|scoped-variable|profile-ran|saw-profile-ran|Get-ProfileThing|profile.ps1|Microsoft.PowerShell_profile.ps1";
 
-/// Prints the process-scope execution policy, which is where `-ExecutionPolicy` puts it.
+/// Prints the process-scope execution policy, which is where a policy switch puts it.
 /// `Get-ExecutionPolicy` would load a module, and under `Restricted` PowerShell 7 asks its
 /// publisher question for that module too.
 const POLICY: &str = "'policy=' + $env:PSExecutionPolicyPreference + '.'";
+
+/// What PowerShell said when the execution policy of this machine refused a script file (a
+/// profile) in `bytes`, a session's output: the message on one line, or `None` when nothing was
+/// refused.
+///
+/// The tests start PowerShell under the machine's real policy: no policy switch, and the
+/// harness removes the process-scope policy that the tool running the tests passes down
+/// (`Home::env`). A refusal is the machine owner's answer; a test that needs the profile then
+/// prints `SKIP` with this message and tries nothing else (COMMON.md, STATUS F-53). It is known
+/// by the help topic or the link that PowerShell names in each of its policy messages,
+/// translated or not, wherever the console width broke the text.
+pub fn policy_refusal(bytes: &[u8]) -> Option<String> {
+    let squeezed = squeeze(bytes);
+    if !(squeezed.contains("about_Execution_Policies") || squeezed.contains("LinkID=135170")) {
+        return None;
+    }
+    let text = plain_text(bytes).split_whitespace().collect::<Vec<_>>().join(" ");
+    let end = ["135170.", "135170", "about_Execution_Policies"]
+        .iter()
+        .find_map(|mark| text.find(mark).map(|at| at + mark.len()))
+        .unwrap_or(text.len());
+    let start = text[..end]
+        .rfind("File ")
+        .unwrap_or_else(|| text[..end].char_indices().rev().nth(300).map_or(0, |(at, _)| at));
+    Some(text[start..end].chars().take(400).collect())
+}
+
+/// `bytes` as text without escape sequences: each sequence and each control character becomes
+/// a blank.
+fn plain_text(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            match chars.next() {
+                // CSI: up to the final byte.
+                Some('[') => {
+                    for c in chars.by_ref() {
+                        if ('\u{40}'..='\u{7e}').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                // OSC: up to BEL or ST.
+                Some(']') => {
+                    while let Some(c) = chars.next() {
+                        if c == '\u{7}' || (c == '\u{1b}' && chars.next_if_eq(&'\\').is_some()) {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            out.push(' ');
+        } else if c.is_control() {
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The skip path of the tests below, without a machine that refuses: a refusal is read from
+/// the output as the console host draws it, and nothing else counts as one.
+#[test]
+fn a_policy_refusal_is_read_from_the_output() {
+    // Windows PowerShell 5.1 under `Restricted`, red, broken at the console width, with the
+    // markers of the injected text after it.
+    let restricted = b"\x1b[91m. : File C:\\Users\\u\\AppData\\Local\\Temp\\cs-live-1\\Documents\\WindowsPowerShell\\profile.ps1 \
+cannot be loaded because running scripts is disabled on this system. For more information, see about_Execution_Pol\r\n\
+icies at https:/go.microsoft.com/fwlink/?LinkID=135170.\r\nAt line:1 char:3\x1b[m\r\n\x1b]7711;abc;H;powershell;1;2;full\x07PS> ";
+    let said = policy_refusal(restricted).expect("a refusal");
+    assert!(
+        said.starts_with(
+            "File C:\\Users\\u\\AppData\\Local\\Temp\\cs-live-1\\Documents\\WindowsPowerShell\\\
+             profile.ps1 cannot be loaded because running scripts is disabled on this system."
+        ),
+        "{said}"
+    );
+    assert!(said.ends_with("LinkID=135170."), "{said}");
+    assert!(!said.contains('\u{1b}') && !said.contains('\n') && said.chars().count() <= 400);
+
+    // PowerShell 7 under `AllSigned`.
+    let unsigned = b"File C:\\t\\profile.ps1 cannot be loaded. The file C:\\t\\profile.ps1 is not \
+digitally signed. You cannot run this script on the current system. For more information about \
+running scripts and setting execution policy, see about_Execution_Policies at \
+https://go.microsoft.com/fwlink/?LinkID=135170.\r\n";
+    assert!(policy_refusal(unsigned).is_some_and(|said| said.contains("not digitally signed")));
+
+    // Not refusals.
+    for output in [
+        &b""[..],
+        b"TESTPROMPT> ",
+        b"Exception calling \"Parse\" with \"1\" argument(s): \"Input string was not in a correct format.\"",
+        b"profile-boom\r\nAt C:\\t\\profile.ps1:4 char:1",
+    ] {
+        assert_eq!(policy_refusal(output), None, "{}", String::from_utf8_lossy(output));
+    }
+}
+
+/// Prints the `SKIP` line of a test that needs its profile to run, when the machine's policy
+/// refused it. True when the test must stop (the caller then finishes the shell).
+pub fn skipped_for_policy(shell: &Shell, what: &str) -> bool {
+    let Some(said) = policy_refusal(&shell.cap.snapshot()) else { return false };
+    eprintln!(
+        "SKIP: {:?}: the execution policy of this machine refused the profile, so {what} was \
+         not exercised. The policy was not overridden. PowerShell said: {said}",
+        shell.target
+    );
+    true
+}
 
 /// The profiles that ran, in order.
 fn loads(home_path: &std::path::Path) -> Vec<String> {
@@ -117,13 +230,20 @@ fn profile_state_without_console(target: Target) -> Option<String> {
     let home = Home::new();
     home.write(&profile_path(target), PROFILE);
     home.write(&host_profile_path(target), HOST_PROFILE);
-    let options = Options {
-        args: &["-NoLogo", "-ExecutionPolicy", "RemoteSigned"],
-        no_injection: true,
-        ..Options::default()
-    };
+    let options = Options { args: &["-NoLogo"], no_injection: true, ..Options::default() };
     let mut shell = Shell::start(target, home, &options)?;
-    // No markers here: the profile's prompt text says that the shell is ready.
+    // No markers here: the profile's prompt text says that the shell is ready, unless the
+    // machine's policy refused the profile.
+    let profiled = shell.cap.wait_until(shell.left(START_TIMEOUT), |bytes| {
+        if find(bytes, b"TESTPROMPT> ").is_some() {
+            return Some(true);
+        }
+        policy_refusal(bytes).map(|_| false)
+    });
+    if profiled == Some(false) && skipped_for_policy(&shell, "loading the profiles") {
+        shell.finish();
+        return None;
+    }
     let ready = shell.wait_text("TESTPROMPT> ", 0, START_TIMEOUT);
     shell.type_line(PROFILE_STATE);
     let answered = shell.wait_text(">>", ready, STEP_TIMEOUT);
@@ -146,15 +266,23 @@ fn profiles_load_once_and_leave_what_powershell_leaves(target: Target) {
     let home_path = home.path().to_path_buf();
     home.write(&profile_path(target), PROFILE);
     home.write(&host_profile_path(target), HOST_PROFILE);
-    // The user's own arguments: local scripts may run. Console adds no policy to them, and
-    // no profile switch.
-    let options =
-        Options { args: &["-NoLogo", "-ExecutionPolicy", "RemoteSigned"], ..Options::default() };
+    // The user's own arguments, under the machine's policy. Console adds no policy to them,
+    // and no profile switch.
+    let options = Options { args: &["-NoLogo"], ..Options::default() };
     let Some(mut shell) = Shell::start(target, home, &options) else { return };
     assert!(!shell.plan.args.contains(&"-NoProfile".to_owned()), "{:?}", shell.plan);
+    assert!(
+        !shell.plan.args.iter().any(|arg| arg.to_ascii_lowercase().contains("executionpolicy")),
+        "{:?}",
+        shell.plan
+    );
 
     let boot = shell.boot();
     assert_eq!(briefs(&boot), ["H", "W", "P", "I"]);
+    if skipped_for_policy(&shell, "loading the profiles under Console") {
+        shell.finish();
+        return;
+    }
     assert_eq!(loads(&home_path), ["all-hosts", "current-host"], "each profile once, in order");
 
     // A fact of this order, pinned: while a profile runs, the bootstrap token is in the
@@ -206,12 +334,15 @@ fn a_failing_profile_fails_as_in_powershell(target: Target) {
          $global:StepC = 'c'\n",
     );
     home.write(&host_profile_path(target), "$global:StepD = 'd'\n");
-    let options =
-        Options { args: &["-NoLogo", "-ExecutionPolicy", "RemoteSigned"], ..Options::default() };
+    let options = Options { args: &["-NoLogo"], ..Options::default() };
     let Some(mut shell) = Shell::start(target, home, &options) else { return };
 
     let boot = shell.boot();
     assert_eq!(briefs(&boot), ["H", "W", "P", "I"], "the integration is active all the same");
+    if skipped_for_policy(&shell, "a failing profile") {
+        shell.finish();
+        return;
+    }
     let start_up = squeeze(&shell.cap.snapshot()[..boot[0].start]);
     assert!(start_up.contains("profile-boom"), "the exception is shown: {start_up}");
     assert!(start_up.contains("not-a-number") || start_up.contains("Parse"), "{start_up}");
@@ -242,6 +373,10 @@ fn integrates_under_restricted_policy(target: Target) {
     let home = Home::new();
     let home_path = home.path().to_path_buf();
     home.write(&profile_path(target), PROFILE);
+    // The one policy switch of these tests, and an explicit hygiene allow-list entry
+    // (`xtask/src/hygiene/policy.rs`): it stands for a user who asked for the *strictest*
+    // policy, which loosens nothing on this machine (COMMON.md). Spec §5.4 requires injection
+    // to work there without changing it.
     let options = Options { args: &["-ExecutionPolicy", "Restricted"], ..Options::default() };
     let Some(mut shell) = Shell::start(target, home, &options) else { return };
 
@@ -275,7 +410,7 @@ fn integrates_under_restricted_policy(target: Target) {
         panic!("first marker is {:?}", boot[0].marker);
     };
     eprintln!(
-        "MEASURE [{target:?}] under -ExecutionPolicy Restricted: hello level {level:?}, \
+        "MEASURE [{target:?}] under the Restricted policy: hello level {level:?}, \
          {answered} publisher question(s) from PowerShell"
     );
     if target == Target::WindowsPowerShell {
@@ -326,8 +461,7 @@ fn no_profile_is_respected(target: Target) {
     let home = Home::new();
     let home_path = home.path().to_path_buf();
     home.write(&profile_path(target), PROFILE);
-    let options =
-        Options { args: &["-NoProfile", "-ExecutionPolicy", "RemoteSigned"], ..Options::default() };
+    let options = Options { args: &["-NoProfile"], ..Options::default() };
     let Some(mut shell) = Shell::start(target, home, &options) else { return };
     assert_eq!(briefs(&shell.boot()), ["H", "W", "P", "I"]);
     assert_eq!(shell.run("echo ('con'+'sole-hi')").exit(), Some(0));

@@ -159,11 +159,14 @@ impl Rule {
                  `#[ignore]`; a work-package stub is `unimplemented!(\"WP <id>\")`"
             }
             Rule::PolicyOverride => {
-                "start PowerShell without a policy switch and without an encoded command: the \
-                 script runs under the machine's execution policy, and a tool or test prints \
-                 `SKIP: <reason>` when the policy refuses it (STATUS F-53); spell a cmdlet's \
-                 encoding parameter out; a place that must hold a switch as data needs an entry \
-                 in POLICY_ALLOW (xtask/src/hygiene/policy.rs)"
+                "start PowerShell without a policy switch, without an encoded command, and \
+                 without setting PSExecutionPolicyPreference: the script runs under the \
+                 machine's execution policy, and a tool or test removes an inherited \
+                 PSExecutionPolicyPreference and prints `SKIP: <reason>` when the policy refuses \
+                 it (STATUS F-53, COMMON.md); spell a cmdlet's encoding parameter out; a line \
+                 that must hold a switch as data, or a test under a stricter policy, needs a \
+                 line entry with its reason in POLICY_ALLOW (xtask/src/hygiene/policy.rs); \
+                 remove an entry with the line it names"
             }
         }
     }
@@ -416,7 +419,9 @@ fn cargo_metadata_with(root: &Path, feature_args: &[&str]) -> anyhow::Result<ser
 mod tests {
     use super::*;
 
-    const GITATTRIBUTES: &str = "* text=auto eol=lf\n*.sh text eol=lf\n*.bash text eol=lf\n*.zsh text eol=lf\n*.fish text eol=lf\n";
+    /// A `.gitattributes` that keeps every fixture's scripts LF. Shared with the rules' own
+    /// test modules (`policy`).
+    pub(super) const GITATTRIBUTES: &str = "* text=auto eol=lf\n*.sh text eol=lf\n*.bash text eol=lf\n*.zsh text eol=lf\n*.fish text eol=lf\n";
 
     fn tracked(path: &str) -> TrackedFile {
         TrackedFile { mode: "100644".to_string(), path: path.to_string() }
@@ -424,7 +429,7 @@ mod tests {
 
     /// Writes `files` below a fresh temporary directory and returns it with the matching
     /// tracked-file list. Only names that are valid on every platform are created.
-    fn fixture(files: &[(&str, &[u8])]) -> (tempfile::TempDir, Vec<TrackedFile>) {
+    pub(super) fn fixture(files: &[(&str, &[u8])]) -> (tempfile::TempDir, Vec<TrackedFile>) {
         let dir = tempfile::tempdir().expect("create a temporary directory");
         for (path, content) in files {
             let full = dir.path().join(path);
@@ -436,7 +441,8 @@ mod tests {
         (dir, tracked)
     }
 
-    fn rendered(found: &[Violation]) -> Vec<String> {
+    /// The findings as printed, sorted.
+    pub(super) fn rendered(found: &[Violation]) -> Vec<String> {
         let mut lines: Vec<String> = found
             .iter()
             .map(|v| match v.severity {
@@ -489,39 +495,6 @@ mod tests {
                 "shell/console.zsh:2: line-endings: carriage return in a script that must use LF line endings",
                 "warning: crates/console-pty/src/lib.rs:4: unfinished: stub: unimplemented!(\"WP M0-04\")",
                 "warning: crates/console-ui/src/lib.rs:1: os-cfg: cfg(target_os = \"linux\") (allowed for GPUI glue only, ADR-016)",
-            ]
-        );
-    }
-
-    /// Rule 9 (WP M1-25): source and script files are read, documents and the machine owner's
-    /// configuration are not.
-    #[test]
-    fn policy_overrides_are_found_in_code_and_scripts_only() {
-        let launch = b"pwsh -NoProfile -ExecutionPolicy Bypass -File x.ps1\n";
-        let (dir, files) = fixture(&[
-            (".gitattributes", GITATTRIBUTES.as_bytes()),
-            ("scripts/build.ps1", launch),
-            ("scripts/run", b"#!/usr/bin/env bash\nexec pwsh -ep Bypass -File run.ps1\n"),
-            ("scripts/data", launch),
-            ("tools/hooks.json", b"{ \"args\": [\"-NoProfile\", \"-EncodedCommand\", \"AAAA\"] }\n"),
-            ("crates/console-wsl/tests/system.rs", b"/// Not `-ExecutionPolicy Bypass`.\nfn f() {\n    run(&[\n        \"-NoLogo\",\n        \"-ex\",\n        \"Bypass\",\n    ]);\n}\n"),
-            ("crates/console-wsl/src/lib.rs", b"//! Runs under the machine's policy; never `Set-ExecutionPolicy`.\n"),
-            // Documents may discuss the switch.
-            ("docs/decisions/ADR-008.md", launch),
-            ("docs/notes.txt", launch),
-            // The machine owner's configuration is not the repository's code.
-            (".claude/settings.json", b"{ \"args\": [\"-NoProfile\", \"-ExecutionPolicy\", \"Bypass\"] }\n"),
-            (".claude/hooks/guard.ps1", b"Set-ExecutionPolicy -Scope Process Bypass\n"),
-            // The rule's own source and tests spell what they look for.
-            ("xtask/src/hygiene/policy.rs", b"const P: &str = \"-ExecutionPolicy\";\n"),
-        ]);
-        assert_eq!(
-            rendered(&check_tree(dir.path(), &files)),
-            [
-                "crates/console-wsl/tests/system.rs:5: policy-override: execution-policy override `-ex Bypass`",
-                "scripts/build.ps1:1: policy-override: execution-policy override `-ExecutionPolicy`",
-                "scripts/run:2: policy-override: execution-policy override `-ep`",
-                "tools/hooks.json:1: policy-override: encoded PowerShell command `-EncodedCommand`",
             ]
         );
     }

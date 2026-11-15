@@ -1,11 +1,11 @@
 //! Rule 9: nothing in the repository overrides PowerShell's execution policy (STATUS F-53;
 //! ADR-008 Amendment B "the product never passes a policy switch"; `docs/progress/wp/COMMON.md`
-//! "Never tune anything against the machine's security software").
+//! "Never override the machine's PowerShell execution policy").
 //!
 //! The execution policy belongs to the owner of the machine. A tool or a test that needs a
 //! script runs it under that policy and prints `SKIP: <reason>` when the policy refuses; it
-//! never starts PowerShell with a switch that sets another policy, and never hides the script
-//! in an encoded command line.
+//! never starts PowerShell with a switch that sets another policy, never sets the process-scope
+//! policy through the environment, and never hides the script in an encoded command line.
 //!
 //! # What is read
 //!
@@ -27,20 +27,29 @@
 //! | its alias, with one `-` | `-ep` |
 //! | an abbreviation of it (`ex` … `executionpolic`) followed by `Bypass`, `Unrestricted`, `RemoteSigned`, `AllSigned`, or `Restricted` | `-ex Bypass`, `"-exec", "RemoteSigned"` |
 //! | the cmdlet that sets a policy | `Set-ExecutionPolicy` |
+//! | the process-scope variable set to one of those policy names | `$env:PSExecutionPolicyPreference = 'Bypass'`, `.env("PSExecutionPolicyPreference", "Bypass")` |
 //! | the encoded-command parameter, with `-`, `--`, or `/` in front | `-EncodedCommand` |
 //! | its usual abbreviation, with one `-` | `-enc` |
 //!
 //! A pattern must be a whole word: `Get-ExecutionPolicy`, `-Encoding`, `-encode`, `step-ep`,
 //! and `find -exec rm` are not findings. `-enc` is also how a script could abbreviate a
-//! cmdlet's `-Encoding`; spell that parameter out.
+//! cmdlet's `-Encoding`; spell that parameter out. Removing or reading
+//! `PSExecutionPolicyPreference` is legal and wanted: a harness removes an inherited override
+//! from its child's environment that way (`env_remove`, `Remove-Item Env:…`, `= $null`).
+//!
+//! # Where an override may stay
+//!
+//! Only in [`POLICY_ALLOW`]: an exact path, and in it the exact lines (each known by a text the
+//! line contains), each entry with its reason. Everything else is an error, and so is an entry
+//! line that no longer holds an override (remove the entry with the line).
 //!
 //! # What is NOT found, and stays a review matter
 //!
 //! - the shortest encoded-command spellings `-e` and `-ec`, and an abbreviated policy switch
 //!   whose value is on another line of a script or is not a literal policy name (`set -e` and
 //!   `set -ex` are everywhere in shell scripts);
-//! - the environment variable `PSExecutionPolicyPreference` (naming it is how a harness removes
-//!   an inherited override, which is wanted);
+//! - the process-scope variable set to a value that is not a literal policy name (a variable,
+//!   a constant, `format!`);
 //! - a switch built at run time (`format!`, concatenation, a variable).
 
 use super::lex::{self, Lexed};
@@ -58,71 +67,46 @@ pub(crate) const SCANNED_EXTENSIONS: &[&str] = &[
 /// documentation).
 pub(crate) const OWNER_CONFIGURATION: &str = ".claude/";
 
-/// What hygiene does with the findings in a listed path.
+/// One entry of [`POLICY_ALLOW`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Allowance {
-    /// The rule's own source and tests, which must spell what they look for: not reported.
-    Own,
-    /// Hygiene cannot tell a switch that is data from one that is passed to a process: listed
-    /// as one warning per file, with this reason, for the reviewer and the lead.
-    Review(&'static str),
+pub(crate) struct Allowed {
+    /// The repository-relative path of one file, compared exactly.
+    pub path: &'static str,
+    /// The lines of that file that may hold an override, each known by a text that the line
+    /// contains (compared exactly, letter case included). Empty only for the rule's own source,
+    /// which must spell every pattern it looks for.
+    pub lines: &'static [&'static str],
+    /// Why these lines may hold an override.
+    pub reason: &'static str,
 }
 
-/// The only paths that may spell an override. An entry that ends in `/` is a directory prefix;
-/// any other entry is one file. Remove an entry together with the last switch in its file.
-pub(crate) const POLICY_ALLOW: &[(&str, Allowance)] = &[
-    // The rule's own source and tests: the patterns, and fixtures that contain them.
-    ("xtask/src/hygiene/", Allowance::Own),
-    ("xtask/src/hygiene.rs", Allowance::Own),
-    // Product code that reads the launch arguments a *user* configured, to decide whether a
-    // session can be integrated. Its unit tests feed it these spellings as data and assert that
-    // Console adds none (ADR-008 Amendment B).
-    (
-        "crates/console-shell/src/inject.rs",
-        Allowance::Review(
-            "data for the classifier of a user's launch arguments; Console must never add one \
-             (ADR-008 Amendment B)",
-        ),
-    ),
-    // Not in the brief of WP M1-25 and outside its paths; reported there for the lead to decide.
-    // These tests start a real PowerShell with a policy switch standing in for a user's own
-    // argument.
-    (
-        "crates/console-shell/tests/live/powershell.rs",
-        Allowance::Review(
-            "live tests start PowerShell with a policy switch as the user's argument; pending \
-             the lead's decision (WP M1-25 report)",
-        ),
-    ),
-    (
-        "crates/console-shell/tests/live/rekey.rs",
-        Allowance::Review(
-            "live tests start PowerShell with a policy switch as the user's argument; pending \
-             the lead's decision (WP M1-25 report)",
-        ),
-    ),
-    // A real override that WP M1-25 could not remove: `scripts/` is the lead's.
-    (
-        "scripts/cargo-slot",
-        Allowance::Review(
-            "the Git Bash wrapper still overrides the machine's policy; contract change \
-             requested (WP M1-25 report)",
-        ),
-    ),
+/// The only places that may spell an override (see the module documentation).
+pub(crate) const POLICY_ALLOW: &[Allowed] = &[
+    Allowed {
+        path: "xtask/src/hygiene/policy.rs",
+        lines: &[],
+        reason: "the rule itself: the patterns it looks for and the fixtures of its unit tests",
+    },
+    Allowed {
+        path: "crates/console-shell/src/inject.rs",
+        lines: &[
+            r#"&["-EncodedCommand", "RwBlAHQALQBEAGEAdABlAA=="]"#,
+            r#"&["-NoLogo", "-ExecutionPolicy"]"#,
+            r#"&["-ExecutionPolicy", "Restricted"]"#,
+            r#"&["-ex", "Bypass", "-NoLogo"]"#,
+            r#"&["-ep", "RemoteSigned"]"#,
+        ],
+        reason: "unit-test data: launch arguments a user may have configured, given to the \
+                 classifier, which must keep them and add none (ADR-008 Amendment B)",
+    },
+    Allowed {
+        path: "crates/console-shell/tests/live/powershell.rs",
+        lines: &[r#"args: &["-ExecutionPolicy", "Restricted"]"#],
+        reason: "measures injection under the strictest policy (spec §5.4: it must work under \
+                 the default policy without changing it); a stricter policy loosens nothing \
+                 (COMMON.md)",
+    },
 ];
-
-/// The allowance that `table` (in the form of [`POLICY_ALLOW`]) grants to a repository-relative
-/// path, if any.
-fn allowance_in(table: &[(&str, Allowance)], path: &str) -> Option<Allowance> {
-    table
-        .iter()
-        .find(
-            |(entry, _)| {
-                if entry.ends_with('/') { path.starts_with(entry) } else { path == *entry }
-            },
-        )
-        .map(|&(_, allowance)| allowance)
-}
 
 /// True when the rule reads `path`: a source or script file outside [`OWNER_CONFIGURATION`].
 /// `first_bytes` are the first bytes of the file (a `#!` line makes any file a script).
@@ -142,13 +126,18 @@ const POLICY_PARAMETER: &str = "executionpolicy";
 const POLICY_ALIAS: &str = "ep";
 /// The cmdlet that sets a policy, lower case.
 const POLICY_CMDLET: &str = "set-executionpolicy";
+/// The environment variable that holds the process-scope policy, lower case. PowerShell started
+/// with a policy switch sets it for its children; anything else that sets it overrides the
+/// machine's policy for every PowerShell started below.
+const POLICY_VARIABLE: &str = "psexecutionpolicypreference";
 /// The encoded-command parameter, lower case.
 const ENCODED_PARAMETER: &str = "encodedcommand";
 /// The usual abbreviation of [`ENCODED_PARAMETER`].
 const ENCODED_ABBREVIATION: &str = "enc";
-/// The policies a switch can set, lower case. An abbreviated policy parameter counts only when
-/// one of these follows it. `Default` and `Undefined` are left out: they set no policy of
-/// their own, and `default` is a common word after other tools' options.
+/// The policies a switch can set, lower case. An abbreviated policy parameter and the
+/// process-scope variable count only when one of these follows them. `Default` and `Undefined`
+/// are left out: they set no policy of their own, and `default` is a common word after other
+/// tools' options.
 const POLICY_NAMES: &[&str] =
     &["bypass", "unrestricted", "remotesigned", "allsigned", "restricted"];
 
@@ -157,6 +146,8 @@ const POLICY_NAMES: &[&str] =
 pub(crate) enum Kind {
     /// A switch or cmdlet that sets an execution policy.
     Policy,
+    /// The process-scope policy variable set to a policy.
+    Environment,
     /// A command line that carries its script encoded.
     Encoded,
 }
@@ -168,7 +159,8 @@ pub(crate) struct Hit {
     pub offset: usize,
     /// What it is.
     pub kind: Kind,
-    /// The switch as written; for an abbreviation, with the policy name that follows it.
+    /// The switch as written; for an abbreviation or the variable, with the policy name that
+    /// follows it.
     pub text: String,
 }
 
@@ -176,6 +168,9 @@ impl Hit {
     fn detail(&self) -> String {
         match self.kind {
             Kind::Policy => format!("execution-policy override `{}`", self.text),
+            Kind::Environment => {
+                format!("execution-policy override through the environment `{}`", self.text)
+            }
             Kind::Encoded => format!("encoded PowerShell command `{}`", self.text),
         }
     }
@@ -206,20 +201,30 @@ fn word_end(lower: &[u8], from: usize) -> usize {
     from + lower[from..].iter().take_while(|&&byte| is_word(byte)).count()
 }
 
-/// The policy name that is the next word after `from` on the same line, as a byte range.
-/// Blanks, quotes, and the separators between a parameter and its value (`:`, `=`, a comma
-/// between two arguments of a list) may come first.
-fn policy_name_after(lower: &str, from: usize) -> Option<(usize, usize)> {
+/// The policy name that is the next word after `from`, as a byte range, when only bytes for
+/// which `separator` holds come first.
+fn policy_name_after(
+    lower: &str,
+    from: usize,
+    separator: impl Fn(u8) -> bool,
+) -> Option<(usize, usize)> {
     let bytes = lower.as_bytes();
-    let skipped = bytes[from..]
-        .iter()
-        .take_while(|&&byte| {
-            matches!(byte, b' ' | b'\t' | b'"' | b'\'' | b'`' | b'\\' | b':' | b'=' | b',')
-        })
-        .count();
-    let start = from + skipped;
+    let start = from + bytes[from..].iter().take_while(|&&byte| separator(byte)).count();
     let end = word_end(bytes, start);
     POLICY_NAMES.contains(&&lower[start..end]).then_some((start, end))
+}
+
+/// What may stand between a switch and its value on one line: blanks, quotes, and the
+/// separators between a parameter and its value (`:`, `=`, a comma between two arguments).
+fn same_line_separator(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'"' | b'\'' | b'`' | b'\\' | b':' | b'=' | b',')
+}
+
+/// What may stand between the variable's name and its value: the same, and line breaks (an
+/// argument list that rustfmt puts one per line). A bracket, an operator, a semicolon, or a
+/// comment ends the search: `env_remove("…")` and a list of names set nothing.
+fn assignment_separator(byte: u8) -> bool {
+    same_line_separator(byte) || matches!(byte, b'\r' | b'\n')
 }
 
 /// The override that the parameter at `at` is, if it is one. `prefix` is the length of the
@@ -239,34 +244,55 @@ fn switch_at(text: &str, lower: &str, at: usize, prefix: usize) -> Option<Hit> {
     // PowerShell accepts any unambiguous prefix of a parameter name; `ex` is the shortest one
     // of the policy parameter. Alone it is too common elsewhere (`find -exec`, `set -ex`).
     if name.len() >= 2 && POLICY_PARAMETER.starts_with(name) {
-        let (start, end) = policy_name_after(lower, name_end)?;
+        let (start, end) = policy_name_after(lower, name_end, same_line_separator)?;
         let text = format!("{} {}", written(), &text[start..end]);
         return Some(Hit { offset: at, kind: Kind::Policy, text });
     }
     None
 }
 
+/// The process-scope variable at `at` of the scanned text, if it is set to a policy name there.
+/// The value is looked for in `source` (the same offsets): for Rust the scanned text holds only
+/// the literals, and what stands between two literals decides whether they are a name and its
+/// value.
+fn variable_at(scanned: &str, lower: &str, source: &str, at: usize) -> Option<Hit> {
+    let end = at + POLICY_VARIABLE.len();
+    if !lower[at..].starts_with(POLICY_VARIABLE) || word_end(lower.as_bytes(), end) != end {
+        return None;
+    }
+    let source_lower = source.to_ascii_lowercase();
+    let (start, value_end) = policy_name_after(&source_lower, end, assignment_separator)?;
+    let text = format!("{} {}", &scanned[at..end], &source[start..value_end]);
+    Some(Hit { offset: at, kind: Kind::Environment, text })
+}
+
 /// Finds every override in `text` (see the module documentation for the patterns).
 pub(crate) fn find_overrides(text: &str) -> Vec<Hit> {
+    find_in(text, text)
+}
+
+/// Finds every override in `scanned`, a view of `source` with the same byte offsets.
+fn find_in(scanned: &str, source: &str) -> Vec<Hit> {
     // ASCII lower case keeps every byte offset.
-    let lower = text.to_ascii_lowercase();
+    let lower = scanned.to_ascii_lowercase();
     let bytes = lower.as_bytes();
     let mut hits = Vec::new();
     for (at, &byte) in bytes.iter().enumerate() {
         let hit = match byte {
             b'-' if starts_word(bytes, at) => {
                 let dashes = if bytes.get(at + 1) == Some(&b'-') { 2 } else { 1 };
-                switch_at(text, &lower, at, dashes)
+                switch_at(scanned, &lower, at, dashes)
             }
-            b'/' if starts_slash_switch(bytes, at) => switch_at(text, &lower, at, 1),
+            b'/' if starts_slash_switch(bytes, at) => switch_at(scanned, &lower, at, 1),
             b's' if starts_word(bytes, at) && lower[at..].starts_with(POLICY_CMDLET) => {
                 let end = at + POLICY_CMDLET.len();
                 (word_end(bytes, end) == end).then(|| Hit {
                     offset: at,
                     kind: Kind::Policy,
-                    text: text[at..end].to_owned(),
+                    text: scanned[at..end].to_owned(),
                 })
             }
+            b'p' if starts_word(bytes, at) => variable_at(scanned, &lower, source, at),
             _ => None,
         };
         hits.extend(hit);
@@ -279,54 +305,54 @@ pub(crate) fn check(path: &str, src: &str) -> Vec<Violation> {
     check_with(POLICY_ALLOW, path, src)
 }
 
-fn check_with(table: &[(&str, Allowance)], path: &str, src: &str) -> Vec<Violation> {
-    let allowance = allowance_in(table, path);
-    if allowance == Some(Allowance::Own) {
+fn check_with(table: &[Allowed], path: &str, src: &str) -> Vec<Violation> {
+    let entry = table.iter().find(|entry| entry.path == path);
+    if entry.is_some_and(|entry| entry.lines.is_empty()) {
         return Vec::new();
     }
     let is_rust = text::extension(path).is_some_and(|ext| ext.eq_ignore_ascii_case("rs"));
     let hits = if is_rust {
-        find_overrides(&Lexed::new(src).literals_joined())
+        find_in(&Lexed::new(src).literals_joined(), src)
     } else {
         find_overrides(src)
     };
-    let Some(first) = hits.first() else { return Vec::new() };
-    match allowance {
-        Some(Allowance::Review(reason)) => {
-            let lines: Vec<String> =
-                hits.iter().map(|hit| lex::line_of(src, hit.offset).to_string()).collect();
-            let detail =
-                format!("{} switch(es) on line(s) {}: {reason}", hits.len(), lines.join(", "));
-            let line = lex::line_of(src, first.offset);
-            vec![Violation::warning(Rule::PolicyOverride, path, line, detail)]
+    let allowed_lines = entry.map_or(&[][..], |entry| entry.lines);
+    let mut used = vec![false; allowed_lines.len()];
+    let mut found = Vec::new();
+    for hit in &hits {
+        let line = lex::line_of(src, hit.offset);
+        let line_text = src.lines().nth(line - 1).unwrap_or_default();
+        match allowed_lines.iter().position(|pattern| line_text.contains(pattern)) {
+            Some(index) => used[index] = true,
+            None => found.push(Violation::error(Rule::PolicyOverride, path, line, hit.detail())),
         }
-        _ => hits
-            .iter()
-            .map(|hit| {
-                let line = lex::line_of(src, hit.offset);
-                Violation::error(Rule::PolicyOverride, path, line, hit.detail())
-            })
-            .collect(),
     }
+    for (pattern, used) in allowed_lines.iter().zip(used) {
+        if !used {
+            let line = src.find(pattern).map_or(1, |at| lex::line_of(src, at));
+            let detail = format!(
+                "the POLICY_ALLOW line `{pattern}` holds no override in this file: remove the entry"
+            );
+            found.push(Violation::error(Rule::PolicyOverride, path, line, detail));
+        }
+    }
+    found
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hygiene::Severity;
+    use crate::hygiene::check_tree;
+    use crate::hygiene::tests::{GITATTRIBUTES, fixture, rendered};
 
     /// The switches found in `text`, as written.
     fn found(text: &str) -> Vec<String> {
         find_overrides(text).into_iter().map(|hit| hit.text).collect()
     }
 
-    fn rendered(violations: &[Violation]) -> Vec<String> {
-        violations.iter().map(ToString::to_string).collect()
-    }
-
-    /// The allowance that the real [`POLICY_ALLOW`] grants to `path`.
-    fn allowance_of(path: &str) -> Option<Allowance> {
-        allowance_in(POLICY_ALLOW, path)
+    /// What [`check`] reports for a Rust file.
+    fn in_rust(src: &str) -> Vec<String> {
+        rendered(&check("crates/x/src/a.rs", src))
     }
 
     #[test]
@@ -360,13 +386,19 @@ mod tests {
 
     #[test]
     fn kinds_and_offsets_are_reported() {
-        let text = "one\npwsh -ep Bypass\npwsh -enc AAAA\n";
+        let text =
+            "one\npwsh -ep Bypass\npwsh -enc AAAA\n$env:PSExecutionPolicyPreference='Bypass'\n";
         let hits = find_overrides(text);
-        assert_eq!(hits.len(), 2);
+        assert_eq!(hits.len(), 3);
         assert_eq!((hits[0].kind, lex::line_of(text, hits[0].offset)), (Kind::Policy, 2));
         assert_eq!((hits[1].kind, lex::line_of(text, hits[1].offset)), (Kind::Encoded, 3));
+        assert_eq!((hits[2].kind, lex::line_of(text, hits[2].offset)), (Kind::Environment, 4));
         assert_eq!(hits[0].detail(), "execution-policy override `-ep`");
         assert_eq!(hits[1].detail(), "encoded PowerShell command `-enc`");
+        assert_eq!(
+            hits[2].detail(),
+            "execution-policy override through the environment `PSExecutionPolicyPreference Bypass`"
+        );
     }
 
     #[test]
@@ -384,6 +416,8 @@ mod tests {
             "-ENC AAAA",
             "-Enc AAAA",
             "-EX BYPASS",
+            "$ENV:PSEXECUTIONPOLICYPREFERENCE = 'BYPASS'",
+            "$env:psexecutionpolicypreference='remotesigned'",
         ] {
             assert_eq!(find_overrides(text).len(), 1, "{text}");
         }
@@ -459,8 +493,94 @@ mod tests {
             "set -e",
             "sh -ec 'true'",
             "let x = a - ep;",
+            "MyPSExecutionPolicyPreference=Bypass",
+            "PSExecutionPolicyPreferences=Bypass",
         ] {
             assert_eq!(found(text), Vec::<String>::new(), "{text}");
+        }
+    }
+
+    /// COMMON.md: the process-scope policy set through the environment is an override like the
+    /// switch, in every shell and configuration format.
+    #[test]
+    fn setting_the_process_scope_variable_is_found() {
+        for (text, expected) in [
+            ("$env:PSExecutionPolicyPreference = 'Bypass'", "PSExecutionPolicyPreference Bypass"),
+            (
+                "$Env:PSExecutionPolicyPreference=\"RemoteSigned\"",
+                "PSExecutionPolicyPreference RemoteSigned",
+            ),
+            ("set PSExecutionPolicyPreference=Bypass", "PSExecutionPolicyPreference Bypass"),
+            (
+                "set \"PSExecutionPolicyPreference=Unrestricted\"",
+                "PSExecutionPolicyPreference Unrestricted",
+            ),
+            ("export PSExecutionPolicyPreference=Bypass", "PSExecutionPolicyPreference Bypass"),
+            (
+                "PSExecutionPolicyPreference=Bypass pwsh -File x.ps1",
+                "PSExecutionPolicyPreference Bypass",
+            ),
+            (
+                "[Environment]::SetEnvironmentVariable('PSExecutionPolicyPreference', 'Bypass', 'Process')",
+                "PSExecutionPolicyPreference Bypass",
+            ),
+            (
+                "Set-Item Env:PSExecutionPolicyPreference Bypass",
+                "PSExecutionPolicyPreference Bypass",
+            ),
+            (
+                "env:\n  PSExecutionPolicyPreference: AllSigned\n",
+                "PSExecutionPolicyPreference AllSigned",
+            ),
+            (
+                "{ \"PSExecutionPolicyPreference\": \"Bypass\" }",
+                "PSExecutionPolicyPreference Bypass",
+            ),
+            (
+                "PSExecutionPolicyPreference = \"Restricted\"",
+                "PSExecutionPolicyPreference Restricted",
+            ),
+        ] {
+            assert_eq!(found(text), [expected], "{text}");
+        }
+        // In Rust: an `env` call and an environment map, also one argument per line.
+        let expected = ["crates/x/src/a.rs:1: policy-override: execution-policy override through \
+                         the environment `PSExecutionPolicyPreference Bypass`"];
+        assert_eq!(in_rust("cmd.env(\"PSExecutionPolicyPreference\", \"Bypass\");\n"), expected);
+        assert_eq!(
+            in_rust("let env = [(\"PSExecutionPolicyPreference\", \"Bypass\")];\n"),
+            expected
+        );
+        assert_eq!(
+            in_rust("cmd.env(\n    \"PSExecutionPolicyPreference\",\n    \"Bypass\",\n);\n"),
+            ["crates/x/src/a.rs:2: policy-override: execution-policy override through the \
+              environment `PSExecutionPolicyPreference Bypass`"]
+        );
+    }
+
+    /// Removing an inherited override, or reading it, is what a harness must do: legal.
+    #[test]
+    fn removing_or_reading_the_process_scope_variable_is_legal() {
+        for text in [
+            "Remove-Item Env:PSExecutionPolicyPreference -ErrorAction SilentlyContinue",
+            "$env:PSExecutionPolicyPreference = $null",
+            "set PSExecutionPolicyPreference=",
+            "unset PSExecutionPolicyPreference",
+            "env -u PSExecutionPolicyPreference pwsh -File x.ps1",
+            "'policy=' + $env:PSExecutionPolicyPreference + '.'",
+            "PSExecutionPolicyPreference=Undefined",
+            "PSExecutionPolicyPreference=Default",
+        ] {
+            assert_eq!(found(text), Vec::<String>::new(), "{text}");
+        }
+        for src in [
+            "command.env_remove(\"PSExecutionPolicyPreference\");\ncommand.arg(\"Bypass\");\n",
+            "const P: &str = \"PSExecutionPolicyPreference\";\nconst Q: &str = \"Bypass\";\n",
+            "for name in [\n    \"PSExecutionPolicyPreference\",\n    // Inherited.\n    \"Bypass\",\n] {}\n",
+            "for name in [\"PSExecutionPolicyPreference\", \"PSModulePath\"] {}\n",
+            "/// Never set PSExecutionPolicyPreference = Bypass.\nfn f() {}\n",
+        ] {
+            assert_eq!(in_rust(src), Vec::<String>::new(), "{src}");
         }
     }
 
@@ -529,8 +649,8 @@ mod tests {
             rendered(&check("scripts/setup.ps1", script)),
             [
                 "scripts/setup.ps1:2: policy-override: execution-policy override `Set-ExecutionPolicy`",
-                "scripts/setup.ps1:4: policy-override: execution-policy override `-ExecutionPolicy`",
                 "scripts/setup.ps1:4: policy-override: encoded PowerShell command `-EncodedCommand`",
+                "scripts/setup.ps1:4: policy-override: execution-policy override `-ExecutionPolicy`",
             ]
         );
         assert!(check("scripts/setup.ps1", "pwsh -NoProfile -File x.ps1\n").is_empty());
@@ -568,76 +688,127 @@ mod tests {
         // rustfmt puts one argument per line; the abbreviation and its value are still a pair.
         let src = "const A: &[&str] = &[\n    \"-ex\", // policy\n    \"Bypass\",\n];\n";
         assert_eq!(
-            rendered(&check("crates/x/src/a.rs", src)),
+            in_rust(src),
             ["crates/x/src/a.rs:2: policy-override: execution-policy override `-ex Bypass`"]
         );
         // A script in a raw string is read line by line, like a script file.
         let src = "const S: &str = r#\"\nset -ex\ndefault=1\npwsh -enc $x\n\"#;\n";
         assert_eq!(
-            rendered(&check("crates/x/src/a.rs", src)),
+            in_rust(src),
             ["crates/x/src/a.rs:4: policy-override: encoded PowerShell command `-enc`"]
         );
     }
 
-    const TABLE: &[(&str, Allowance)] = &[
-        ("tools/rule/", Allowance::Own),
-        ("tools/rule.rs", Allowance::Own),
-        ("scripts/wrapper", Allowance::Review("pending")),
+    const TABLE: &[Allowed] = &[
+        Allowed { path: "tools/rule.rs", lines: &[], reason: "the rule" },
+        Allowed {
+            path: "scripts/strict.ps1",
+            lines: &["-ExecutionPolicy Restricted", "pwsh -enc $data"],
+            reason: "stricter",
+        },
     ];
 
     #[test]
-    fn the_allow_list_matches_directories_by_prefix_and_files_exactly() {
-        assert_eq!(allowance_in(TABLE, "tools/rule/policy.rs"), Some(Allowance::Own));
-        assert_eq!(allowance_in(TABLE, "tools/rule.rs"), Some(Allowance::Own));
-        assert_eq!(allowance_in(TABLE, "scripts/wrapper"), Some(Allowance::Review("pending")));
-        // A file entry does not cover its neighbours.
-        assert_eq!(allowance_in(TABLE, "scripts/wrapper.ps1"), None);
-        assert_eq!(allowance_in(TABLE, "tools/rule.rs.bak"), None);
-        assert_eq!(allowance_in(TABLE, "tools/rules/x.rs"), None);
-        assert_eq!(allowance_in(TABLE, "other/tools/rule/x.rs"), None);
-    }
-
-    #[test]
-    fn allow_listed_paths_are_silent_or_listed_for_review() {
-        let script = "pwsh -ExecutionPolicy Bypass -File a.ps1\n\npwsh -enc $x\n";
-        assert_eq!(check_with(TABLE, "tools/rule/fixture.ps1", script), Vec::new());
-        assert_eq!(check_with(TABLE, "scripts/other", script).len(), 2);
-
-        let listed = check_with(TABLE, "scripts/wrapper", script);
+    fn the_allow_list_matches_exact_paths_and_exact_lines() {
+        let script = "pwsh -ExecutionPolicy Bypass -File a.ps1\n\
+                      pwsh -ExecutionPolicy Restricted -File a.ps1\n\
+                      pwsh -enc $data\n";
+        // A whole-file entry: the rule's own source is silent.
+        assert_eq!(check_with(TABLE, "tools/rule.rs", "x(\"-ExecutionPolicy\")"), Vec::new());
+        // A line entry allows its lines and nothing else in the file.
         assert_eq!(
-            rendered(&listed),
-            ["scripts/wrapper:1: policy-override: 2 switch(es) on line(s) 1, 3: pending"]
+            rendered(&check_with(TABLE, "scripts/strict.ps1", script)),
+            ["scripts/strict.ps1:1: policy-override: execution-policy override `-ExecutionPolicy`"]
         );
-        assert_eq!(listed[0].severity, Severity::Warning);
-        // Nothing to review: nothing is listed.
-        assert_eq!(check_with(TABLE, "scripts/wrapper", "exec pwsh -File a.ps1\n"), Vec::new());
+        // Paths are exact: no prefix, no neighbour, no other directory.
+        for path in ["scripts/strict.ps1.bak", "other/scripts/strict.ps1", "tools/rule.rs/x.ps1"] {
+            assert_eq!(check_with(TABLE, path, script).len(), 3, "{path}");
+        }
+        assert_eq!(check_with(TABLE, "tools/rule.rs.ps1", script).len(), 3);
+        // Every finding is an error: there is no warning tier.
+        assert!(
+            check_with(TABLE, "scripts/other.ps1", script)
+                .iter()
+                .all(|v| v.severity == crate::hygiene::Severity::Error)
+        );
     }
 
     #[test]
-    fn the_rule_allows_its_own_source_and_nothing_else_silently() {
-        assert_eq!(allowance_of("xtask/src/hygiene/policy.rs"), Some(Allowance::Own));
-        assert_eq!(allowance_of("xtask/src/hygiene.rs"), Some(Allowance::Own));
-        let own: Vec<&str> = POLICY_ALLOW
-            .iter()
-            .filter(|(_, allowance)| *allowance == Allowance::Own)
-            .map(|(entry, _)| *entry)
-            .collect();
-        assert_eq!(own, ["xtask/src/hygiene/", "xtask/src/hygiene.rs"]);
-        // The three places of WP M1-25 are under the rule, like every other path.
+    fn an_allow_list_line_without_an_override_is_reported() {
+        let script =
+            "pwsh -ExecutionPolicy Restricted -File a.ps1\n# the encoded line was removed\n";
+        assert_eq!(
+            rendered(&check_with(TABLE, "scripts/strict.ps1", script)),
+            [
+                "scripts/strict.ps1:1: policy-override: the POLICY_ALLOW line `pwsh -enc $data` holds \
+              no override in this file: remove the entry"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_real_allow_list_is_exact_and_explained() {
+        for entry in POLICY_ALLOW {
+            assert!(!entry.reason.trim().is_empty(), "{} needs a reason", entry.path);
+            assert!(!entry.path.ends_with('/') && !entry.path.contains('*'), "{}", entry.path);
+            assert!(entry.lines.iter().all(|line| !line.trim().is_empty()), "{}", entry.path);
+        }
+        // Only the rule's own source is allowed as a whole file.
+        let whole: Vec<&str> =
+            POLICY_ALLOW.iter().filter(|e| e.lines.is_empty()).map(|e| e.path).collect();
+        assert_eq!(whole, ["xtask/src/hygiene/policy.rs"]);
+        // The places of WP M1-25 and every other path are under the rule.
         for path in [
             "benchmarks/src/machine.rs",
             "crates/console-ui/tests/blocks_demo.rs",
             "crates/console-wsl/tests/system.rs",
+            "crates/console-shell/tests/live/rekey.rs",
             "scripts/cargo-slot.ps1",
-            "xtask/src/ci.rs",
+            "xtask/src/hygiene.rs",
+            "xtask/src/hygiene/lex.rs",
         ] {
-            assert_eq!(allowance_of(path), None, "{path}");
             assert_eq!(check(path, "x(\"-ExecutionPolicy\", \"Bypass\")").len(), 1, "{path}");
         }
-        for (entry, allowance) in POLICY_ALLOW {
-            if let Allowance::Review(reason) = allowance {
-                assert!(!reason.trim().is_empty(), "{entry} needs a reason");
-            }
-        }
+        // An allowed file is allowed only on its lines.
+        let other_line = "x(\"-ExecutionPolicy\", \"Bypass\")\n";
+        let inject = check("crates/console-shell/src/inject.rs", other_line);
+        assert!(inject.iter().any(|v| v.detail == "execution-policy override `-ExecutionPolicy`"));
+    }
+
+    /// Rule 9 over a tree: source and script files are read, documents and the machine owner's
+    /// configuration are not, and only the rule's own source is silent.
+    #[test]
+    fn policy_overrides_are_found_in_code_and_scripts_only() {
+        let launch = b"pwsh -NoProfile -ExecutionPolicy Bypass -File x.ps1\n";
+        let (dir, files) = fixture(&[
+            (".gitattributes", GITATTRIBUTES.as_bytes()),
+            ("scripts/build.ps1", launch),
+            ("scripts/run", b"#!/usr/bin/env bash\nexec pwsh -ep Bypass -File run.ps1\n"),
+            ("scripts/data", launch),
+            ("scripts/env.ps1", b"# setup\n$env:PSExecutionPolicyPreference = 'Bypass'\n"),
+            ("tools/hooks.json", b"{ \"args\": [\"-NoProfile\", \"-EncodedCommand\", \"AAAA\"] }\n"),
+            ("crates/console-wsl/tests/system.rs", b"/// Not `-ExecutionPolicy Bypass`.\nfn f() {\n    run(&[\n        \"-NoLogo\",\n        \"-ex\",\n        \"Bypass\",\n    ]);\n}\n"),
+            ("crates/console-wsl/src/lib.rs", b"//! Runs under the machine's policy; never `Set-ExecutionPolicy`.\nfn f(c: &mut C) { c.env_remove(\"PSExecutionPolicyPreference\"); }\n"),
+            // Documents may discuss the switch.
+            ("docs/decisions/ADR-008.md", launch),
+            ("docs/notes.txt", launch),
+            // The machine owner's configuration is not the repository's code.
+            (".claude/settings.json", b"{ \"args\": [\"-NoProfile\", \"-ExecutionPolicy\", \"Bypass\"] }\n"),
+            (".claude/hooks/guard.ps1", b"Set-ExecutionPolicy -Scope Process Bypass\n"),
+            // The rule's own source spells what it looks for; its neighbours do not.
+            ("xtask/src/hygiene/policy.rs", b"const P: &str = \"-ExecutionPolicy\";\n"),
+            ("xtask/src/hygiene/lex.rs", b"const P: &str = \"-ExecutionPolicy\";\n"),
+        ]);
+        assert_eq!(
+            rendered(&check_tree(dir.path(), &files)),
+            [
+                "crates/console-wsl/tests/system.rs:5: policy-override: execution-policy override `-ex Bypass`",
+                "scripts/build.ps1:1: policy-override: execution-policy override `-ExecutionPolicy`",
+                "scripts/env.ps1:2: policy-override: execution-policy override through the environment `PSExecutionPolicyPreference Bypass`",
+                "scripts/run:2: policy-override: execution-policy override `-ep`",
+                "tools/hooks.json:1: policy-override: encoded PowerShell command `-EncodedCommand`",
+                "xtask/src/hygiene/lex.rs:1: policy-override: execution-policy override `-ExecutionPolicy`",
+            ]
+        );
     }
 }
