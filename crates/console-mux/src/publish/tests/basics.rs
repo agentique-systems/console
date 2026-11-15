@@ -697,23 +697,38 @@ fn rows_laid_out_for_the_old_width_never_stay_with_a_client_that_resized() {
     stage.source.close(block);
     stage.publish();
     let sent: Vec<_> = deltas_for(&stage.out, client.id).into_iter().cloned().collect();
-    // No rows are sent for it: the client could not tell which width they are for, and the
-    // row count is the same at both.
-    assert_eq!(op_names(&sent), ["changed"]);
+    // Its rows are sent, laid out for the width the publisher knows, and they say so
+    // (contract C-1.4). The block's metadata is in the same delta.
+    assert_eq!(op_names(&sent), ["rows", "changed"]);
+    let Op::Rows(rows) = ops(&sent[0])[0] else { panic!() };
+    assert_eq!((rows.cols, rows.rows.len(), rows.row_count), (31, 2, 2));
+    assert_eq!(rows.rows[0].text, &line[..31]);
+    // The client is 55 columns wide by now. It discards rows laid out for 31 and fetches at
+    // its own width. Nothing else would tell it: the row count is the same at both widths,
+    // so a client that kept them would show the block wrapped at 31 for good.
     client.take(&mut stage.publisher, &mut stage.out);
     client.deliver(&mut stage.publisher, usize::MAX);
+    assert_eq!(client.discarded_rows, 1);
+    assert_eq!(texts(&client, block, 2), ["<none>", "<none>"]);
     stage.settle(&mut [&mut client]);
     stage.assert_converged(&mut client);
     assert_eq!(texts(&client, block, 2), [&line[..55], &line[55..]]);
 
-    // A block whose lines do not wrap is sent with its rows: any other width gives the same
-    // rows or another row count.
+    // Once its width has taken effect, a block that closes arrives with its rows, wrapped
+    // lines included, and the client keeps them: a finished command is never blank.
     let next = stage.source.open(BlockKind::GenericOutput, None);
-    stage.source.print(next, &["short", "lines"]);
+    stage.source.print(next, &[&line]);
     stage.source.close(next);
     stage.publish();
     let sent: Vec<_> = deltas_for(&stage.out, client.id).into_iter().cloned().collect();
     assert_eq!(op_names(&sent), ["opened", "rows"]);
+    let Op::Rows(rows) = ops(&sent[0])[1] else { panic!() };
+    assert_eq!((rows.cols, rows.rows.len()), (55, 2));
+    client.take(&mut stage.publisher, &mut stage.out);
+    client.deliver(&mut stage.publisher, usize::MAX);
+    assert_eq!(client.discarded_rows, 1);
+    assert_eq!(texts(&client, next, 2), [&line[..55], &line[55..]]);
+    assert!(client.fetches.is_empty(), "no row request was needed");
     stage.settle(&mut [&mut client]);
     stage.assert_converged(&mut client);
 }
@@ -743,4 +758,78 @@ fn a_client_that_resumes_in_the_middle_of_an_alt_screen_gets_all_of_it_again() {
     stage.settle(&mut [&mut client]);
     assert_eq!(stage.publisher.stats().replays, 1);
     stage.assert_converged(&mut client);
+}
+
+// ---- contract C-1.4: what is in effect ----------------------------------------------------
+
+#[test]
+fn the_window_response_says_what_is_in_effect_after_clamping() {
+    let limits = PublisherLimits { max_window_blocks: 3, ..PublisherLimits::default() };
+    let mut stage = Stage::new(40, 8, limits);
+    let blocks: Vec<_> =
+        (0..6).map(|_| stage.source.seed(BlockKind::GenericOutput, &["x"], true)).collect();
+    stage.publish();
+    let id = super::SubscriberId(1);
+    let request = stage.subscribe_request(0, 40, 2);
+    stage
+        .publisher
+        .subscribe(&mut stage.source, id, 1, &request, stage.now, &mut stage.out)
+        .unwrap();
+    let mut ask = |window: Option<pb::ViewportWindow>, cols: u32| {
+        let request = pb::DocumentSetWindowRequest {
+            document_id: stage.document().to_bytes().to_vec(),
+            window,
+            cols,
+        };
+        stage.out.clear();
+        stage.publisher.set_window(
+            &mut stage.source,
+            id,
+            2,
+            &request,
+            stage.now,
+            &mut stage.out,
+        )?;
+        let reply = stage.out.iter().find_map(|message| match message {
+            super::Outbound::Reply {
+                request_id: 2,
+                body: pb::server_frame::Body::DocumentSetWindow(response),
+                ..
+            } => Some(response.clone()),
+            _ => None,
+        });
+        let reply = reply.expect("the response");
+        Ok((reply.window.expect("the window in effect"), reply.cols))
+    };
+    let range =
+        |first: console_domain::BlockId, last: console_domain::BlockId| pb::ViewportWindow {
+            first_block: first.to_bytes().to_vec(),
+            last_block: last.to_bytes().to_vec(),
+            ..Default::default()
+        };
+    let tail = |blocks: u32| pb::ViewportWindow {
+        follow_tail: true,
+        tail_blocks: blocks,
+        ..Default::default()
+    };
+
+    // A tail within the limit, and one beyond it.
+    assert_eq!(ask(Some(tail(2)), 40), Ok((tail(2), 40)));
+    assert_eq!(ask(Some(tail(u32::MAX)), 40), Ok((tail(3), 40)));
+    // A range within the limit; one beyond it keeps its last three blocks.
+    assert_eq!(ask(Some(range(blocks[1], blocks[2])), 40), Ok((range(blocks[1], blocks[2]), 40)));
+    assert_eq!(ask(Some(range(blocks[0], blocks[5])), 40), Ok((range(blocks[3], blocks[5]), 40)));
+    // Ranges that select nothing: reversed, with a block the document does not hold, absent.
+    let nothing = pb::ViewportWindow::default();
+    assert_eq!(ask(Some(range(blocks[4], blocks[1])), 40), Ok((nothing.clone(), 40)));
+    let unknown = console_domain::BlockId::new();
+    assert_eq!(ask(Some(range(blocks[0], unknown)), 40), Ok((nothing.clone(), 40)));
+    assert_eq!(ask(None, 40), Ok((nothing, 40)));
+    // The width: above 1,000 it is clamped, and 0 is refused.
+    assert_eq!(ask(Some(tail(1)), 5_000), Ok((tail(1), 1_000)));
+    assert_eq!(ask(Some(tail(1)), 1), Ok((tail(1), 1)));
+    let refused = ask(Some(tail(1)), 0);
+    assert_eq!(refused, Err(super::super::PublishError::InvalidCols));
+    let wire = super::super::PublishError::InvalidCols.to_remote();
+    assert_eq!(wire.code, pb::ErrorCode::InvalidRequest);
 }

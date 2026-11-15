@@ -1,11 +1,12 @@
 //! Coalescing for slow subscribers (spec §6.4; required test 5 of WP M1-18).
 
-use console_domain::BlockKind;
+use console_domain::{BlockId, BlockKind};
 use console_protocol::pb;
 use console_protocol::pb::document_op::Op;
 
 use super::client::Client;
 use super::{PublisherLimits, Stage, deltas_for, op_names, ops};
+use crate::publish::sub::{DIRTY_MARK_BYTES, DirtyMarks, Subscriber};
 
 /// What a delta holds, without ids: sequence number, op names, and for each `rows` op its
 /// first row, number of rows, and row count.
@@ -139,26 +140,62 @@ fn a_slow_subscriber_does_not_change_what_another_one_is_sent() {
 
 #[test]
 fn memory_for_a_slow_subscriber_does_not_grow_with_the_output() {
-    let bound = 16 * 1024;
-    let mut held = Vec::new();
+    // The bound, exactly: what every subscriber holds, plus one mark per block of twice its
+    // window and eight more. The client asks for the newest 32 blocks. Marks of blocks that
+    // left the window are dropped when the list is full, and the list is sized once.
+    let marks = 2 * 32 + 8;
+    let bound = size_of::<Subscriber>() + marks * DIRTY_MARK_BYTES;
+    assert_eq!(DIRTY_MARK_BYTES, 24);
+    println!("bound: {bound} bytes, of which {} fixed", size_of::<Subscriber>());
+    assert!(bound <= 2 * 1024 + 512, "{bound} bytes");
     for steps in [100, 1_000, 4_000] {
         let (_, stage, _fast, slow) = session_of(steps, true, 5);
         let memory = stage.publisher.memory();
         let slow = slow.expect("the slow client");
         assert!(slow.queue.len() >= steps, "it was sent every sequence number");
-        assert!(
-            memory.largest_subscriber_bytes <= bound,
-            "{} bytes for one subscriber after {steps} bursts",
-            memory.largest_subscriber_bytes
-        );
+        let held = stage.publisher.subscriber(slow.id).expect("subscribed");
+        assert!(held.dirty.len() <= marks, "{} marks after {steps} bursts", held.dirty.len());
+        // Forty times the output and forty times the blocks: the same bytes, to the byte.
+        assert_eq!(memory.largest_subscriber_bytes, bound, "after {steps} bursts");
+        assert_eq!(held.bytes(), bound);
         assert!(memory.log_entries <= stage.publisher.limits().delta_log_len);
         assert!(memory.log_bytes <= stage.publisher.limits().delta_log_bytes + 64 * 1024);
-        held.push((memory.largest_subscriber_bytes, memory.log_bytes));
     }
-    // Four times the output and four times the blocks, and no more memory than the table of
-    // dirty marks takes for one window (its capacity varies by a step of the hash table).
-    assert!(held[2].0 <= held[1].0 + 1024, "{held:?}");
-    assert!(held[2].0 <= 6 * 1024, "{held:?}");
+}
+
+#[test]
+fn the_dirty_marks_take_the_room_of_their_window_whatever_came_and_went() {
+    // The list of marks by itself, with every order of marking, pruning, and removing: its
+    // memory is the room for `most` marks and nothing else.
+    for most in [1usize, 4, 72, 1024] {
+        let mut marks = DirtyMarks::default();
+        assert_eq!(marks.bytes(), 0);
+        let blocks: Vec<BlockId> = (0..3 * most).map(|_| BlockId::new()).collect();
+        for round in 0..5 {
+            for (at, block) in blocks.iter().enumerate() {
+                if marks.len() >= most {
+                    // Half of them have left the window.
+                    let mut keep = false;
+                    marks.prune(most, |_| {
+                        keep = !keep;
+                        keep
+                    });
+                }
+                marks.mark(*block, (at + round) as u64, most);
+                if at % 7 == 0 {
+                    marks.remove(*block);
+                }
+                assert!(marks.len() <= most);
+                assert_eq!(marks.bytes(), most * DIRTY_MARK_BYTES, "{most} marks, round {round}");
+            }
+        }
+        // A mark keeps the lowest row it was given.
+        let mut marks = DirtyMarks::default();
+        marks.mark(blocks[0], 9, most);
+        marks.mark(blocks[0], 4, most);
+        marks.mark(blocks[0], 6, most);
+        assert_eq!(marks.iter().collect::<Vec<_>>(), [(blocks[0], 4)]);
+    }
 }
 
 #[test]

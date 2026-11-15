@@ -8,7 +8,7 @@ use console_protocol::pb::document_op::Op;
 use super::log::LogOp;
 use super::publisher::{Batch, Change, Publisher, Tail};
 use super::source::DocumentSource;
-use super::sub::{Subscriber, Window};
+use super::sub::Subscriber;
 use super::types::{Outbound, SubscriberId};
 use super::wire::{self, SizedRow};
 
@@ -19,8 +19,8 @@ struct Draft {
     bytes_left: usize,
     /// The subscriber is slow: no row payloads (spec §6.4).
     slow: bool,
-    /// Order numbers of the subscriber's window, inclusive.
-    window: Option<(u64, u64)>,
+    /// Positions of the subscriber's window, both included.
+    window: Option<(usize, usize)>,
 }
 
 impl Draft {
@@ -29,15 +29,42 @@ impl Draft {
         self.ops.push(pb::DocumentOp { op: Some(op) });
     }
 
-    fn contains(&self, ordinal: Option<&u64>) -> bool {
-        match (self.window, ordinal) {
-            (Some((first, last)), Some(ordinal)) => (first..=last).contains(ordinal),
+    /// Whether `block` is inside the subscriber's window.
+    fn holds(&self, source: &dyn DocumentSource, block: BlockId) -> bool {
+        match (self.window, source.position_of(block)) {
+            (Some((first, last)), Some(position)) => (first..=last).contains(&position),
             _ => false,
         }
     }
 }
 
+/// A block's rows as one subscriber is sent them.
+#[derive(Debug, Clone, Copy)]
+struct Layout {
+    block: BlockId,
+    /// The width the rows are read at: the PTY's for an open block, the subscriber's for a
+    /// closed one.
+    cols: u16,
+    /// What `RowsDelta.cols` says (contract C-1.4): 0 for the PTY width, else `cols`. A
+    /// client whose width for the block is another one discards the rows.
+    stamp: u32,
+    row_count: u64,
+    revision: u64,
+    open: bool,
+}
+
 impl Publisher {
+    fn layout(
+        &mut self,
+        source: &mut dyn DocumentSource,
+        sub: &Subscriber,
+        block: BlockId,
+    ) -> Option<Layout> {
+        let (cols, row_count, revision, open) = self.space(source, sub.cols, block)?;
+        let stamp = if open { 0 } else { u32::from(cols) };
+        Some(Layout { block, cols, stamp, row_count, revision, open })
+    }
+
     /// Builds and sends the delta of `seq` for one subscriber. `fresh` holds the changes of
     /// the call that produced `seq`, when this is that call: only then can rows be patched,
     /// because only then are the change hints about the rows the subscriber holds. A record
@@ -75,7 +102,7 @@ impl Publisher {
                     }
                 }
                 LogOp::Removed(block) => {
-                    sub.dirty.remove(&block);
+                    sub.dirty.remove(block);
                     draft.push(Op::BlockRemoved(block.to_bytes().to_vec()), 24);
                 }
                 LogOp::Alt => {
@@ -83,7 +110,7 @@ impl Publisher {
                     self.alt_screen(source, sub, &mut draft, true, rows_changed);
                 }
                 LogOp::ScrollTop(block) => {
-                    if self.order.contains_key(&block) {
+                    if source.position_of(block).is_some() {
                         draft.push(Op::ScrollBlockToTop(block.to_bytes().to_vec()), 24);
                     }
                 }
@@ -116,21 +143,22 @@ impl Publisher {
 
     fn rows_op(
         &self,
-        block: BlockId,
+        layout: &Layout,
         (base_revision, revision): (u64, u64),
         first_row: u64,
         rows: Vec<pb::Row>,
         row_count: u64,
     ) -> Op {
-        let cursor = self.cursor.as_ref().filter(|(holder, _)| *holder == block).map(|(_, c)| *c);
+        let holder = self.cursor.as_ref().filter(|(holder, _)| *holder == layout.block);
         Op::Rows(pb::RowsDelta {
-            block_id: block.to_bytes().to_vec(),
+            block_id: layout.block.to_bytes().to_vec(),
             revision,
             first_row,
             rows,
             row_count,
-            cursor,
+            cursor: holder.map(|(_, cursor)| *cursor),
             base_revision,
+            cols: layout.stamp,
         })
     }
 
@@ -140,11 +168,10 @@ impl Publisher {
         &mut self,
         source: &mut dyn DocumentSource,
         draft: &mut Draft,
-        block: BlockId,
-        cols: u16,
-        row_count: u64,
+        layout: &Layout,
         start: u64,
     ) -> (u64, Vec<pb::Row>) {
+        let (block, cols, row_count) = (layout.block, layout.cols, layout.row_count);
         let most = u64::from(self.limits.max_rows_per_delta);
         // The rows wanted: from `start`, but no more than the delta may still carry.
         let start = start.max(row_count.saturating_sub(u64::from(draft.rows_left).min(most)));
@@ -196,64 +223,61 @@ impl Publisher {
         (start + skip as u64, rows.iter().map(|row| row.row.clone()).collect())
     }
 
-    /// The `rows` ops that bring a subscriber's rows of a block to `revision`.
+    /// The `rows` ops that bring a subscriber's rows of a block to its revision.
     ///
     /// * `base` is the revision the rows it holds are of, when they are laid out as the block
     ///   is now; `from` is the first row that changed. If every row from `from` on fits, they
     ///   are one patch on `base`.
     /// * Otherwise the last rows that fit are sent with `base_revision == revision`: a patch
-    ///   that stands alone. The client's rows are of another revision, so it drops them, as
-    ///   the contract says, and fetches what it shows.
+    ///   that stands alone (contract C-1.4). The client's rows are of another revision, so it
+    ///   drops them and fetches what it shows.
     /// * If the revision could not be raised (the block changed more often than the counter
     ///   allows without output), dropping is said in rows: the block shrinks to `from` rows
     ///   and grows again.
-    #[allow(clippy::too_many_arguments)]
     fn push_rows(
         &mut self,
         source: &mut dyn DocumentSource,
         draft: &mut Draft,
-        block: BlockId,
-        cols: u16,
-        row_count: u64,
-        revision: u64,
+        layout: &Layout,
         base: Option<u64>,
         from: u64,
     ) {
+        let (row_count, revision) = (layout.row_count, layout.revision);
         let from = from.min(row_count);
         let wanted = if base.is_some() { from } else { 0 };
-        let (start, rows) = self.take_rows(source, draft, block, cols, row_count, wanted);
+        let (start, rows) = self.take_rows(source, draft, layout, wanted);
         let bytes = rows.len() * 8 + 48;
         match base {
             Some(base) if start == from => {
-                draft.push(self.rows_op(block, (base, revision), start, rows, row_count), bytes);
+                draft.push(self.rows_op(layout, (base, revision), start, rows, row_count), bytes);
             }
             Some(base) if base == revision => {
-                draft.push(self.rows_op(block, (revision, revision), from, Vec::new(), from), 48);
-                draft
-                    .push(self.rows_op(block, (revision, revision), start, rows, row_count), bytes);
+                let alone = (revision, revision);
+                draft.push(self.rows_op(layout, alone, from, Vec::new(), from), 48);
+                draft.push(self.rows_op(layout, alone, start, rows, row_count), bytes);
             }
             _ => {
-                draft
-                    .push(self.rows_op(block, (revision, revision), start, rows, row_count), bytes);
+                let alone = (revision, revision);
+                draft.push(self.rows_op(layout, alone, start, rows, row_count), bytes);
             }
         }
     }
 
     /// Notes that the subscriber was not sent rows of a block in its window, from row `from`
-    /// on. Marks of blocks that have left the window are dropped as the table fills, so it
-    /// holds at most about twice the window.
-    fn mark_dirty(&self, sub: &mut Subscriber, draft: &Draft, block: BlockId, from: u64) {
-        let most = self.limits.max_window_blocks as usize;
-        sub.mark_dirty(block, from, most);
-        let roomy = match sub.window {
-            Window::Tail(blocks) => (2 * blocks as usize + 8).min(most),
-            Window::Range { .. } | Window::Empty => most,
-        };
-        if sub.dirty.len() > roomy {
-            sub.dirty.retain(|block, _| draft.contains(self.order.get(block)));
-            // The table's memory follows the window, not the number of blocks that passed.
-            sub.dirty.shrink_to(roomy);
+    /// on. When the list is full, the marks of blocks that have left the window go first.
+    fn mark_dirty(
+        &self,
+        source: &dyn DocumentSource,
+        sub: &mut Subscriber,
+        draft: &Draft,
+        block: BlockId,
+        from: u64,
+    ) {
+        let most = sub.dirty_capacity(self.limits.max_window_blocks as usize);
+        if sub.dirty.len() >= most {
+            sub.dirty.prune(most, |marked| draft.holds(source, marked));
         }
+        sub.dirty.mark(block, from, most);
     }
 
     /// A block that is new to the subscriber.
@@ -267,10 +291,7 @@ impl Publisher {
     ) {
         // A block that was removed since is not announced; its removal follows in the log.
         let Some(info) = self.info(source, sub.cols, block) else { return };
-        let Some((cols, row_count, revision, open)) = self.space(source, sub.cols, block) else {
-            return;
-        };
-        let pushable = self.pushable(source, block, open, row_count);
+        let Some(layout) = self.layout(source, sub, block) else { return };
         let after = self.before(source, block);
         let bytes = wire::op_bytes(&info) + 24;
         draft.push(
@@ -280,13 +301,13 @@ impl Publisher {
             }),
             bytes,
         );
-        if row_count == 0 || !pushable || !draft.contains(self.order.get(&block)) {
+        if layout.row_count == 0 || !draft.holds(source, block) {
             return;
         }
         if fresh && !draft.slow {
-            self.push_rows(source, draft, block, cols, row_count, revision, None, 0);
+            self.push_rows(source, draft, &layout, None, 0);
         } else {
-            self.mark_dirty(sub, draft, block, 0);
+            self.mark_dirty(source, sub, draft, block, 0);
         }
     }
 
@@ -299,15 +320,14 @@ impl Publisher {
         change: &Change,
     ) {
         let block = change.block;
-        let Some((cols, row_count, revision, open)) = self.space(source, sub.cols, block) else {
-            return;
-        };
+        let Some(layout) = self.layout(source, sub, block) else { return };
+        let (row_count, revision) = (layout.row_count, layout.revision);
         let pty = self.pty_cols();
         let raised = change.base != Some(revision);
         let rows_changed = change.rows_from.is_some();
         // The block closed and the subscriber's width is not the PTY's: its rows are laid
         // out anew (spec §5.5 item 6).
-        let relaid = change.was_open && !open && sub.cols != pty;
+        let relaid = change.was_open && !layout.open && sub.cols != pty;
         if !(raised || rows_changed || relaid) {
             // The cursor came or went.
             self.push_changed(source, sub, draft, block);
@@ -316,28 +336,29 @@ impl Publisher {
         let from = if relaid { 0 } else { change.rows_from.unwrap_or(row_count).min(row_count) };
         let base = if relaid && raised { None } else { change.base };
         let has_rows = row_count > 0 || rows_changed || relaid;
-        // Rows in the subscriber's own row space are sent, or left with it, only when the
-        // client cannot mistake their layout: see `pushable`.
-        let in_window =
-            draft.contains(self.order.get(&block)) && self.pushable(source, block, open, row_count);
+        let in_window = draft.holds(source, block);
         if in_window && !draft.slow {
             if has_rows {
-                self.push_rows(source, draft, block, cols, row_count, revision, base, from);
+                self.push_rows(source, draft, &layout, base, from);
             }
-            if change.meta || !has_rows {
+            // Rows laid out for the subscriber's width can be discarded by a client that is
+            // at another width by now (contract C-1.4, `RowsDelta.cols`): they are never the
+            // only op that announces a revision.
+            if change.meta || !has_rows || (!layout.open && raised) {
                 self.push_changed(source, sub, draft, block);
             }
             return;
         }
         if !raised {
             // Nothing in a `block_changed` of the same revision makes a client drop rows.
-            draft.push(self.rows_op(block, (revision, revision), from, Vec::new(), from), 48);
+            let alone = (revision, revision);
+            draft.push(self.rows_op(&layout, alone, from, Vec::new(), from), 48);
         }
         self.push_changed(source, sub, draft, block);
         if in_window {
             // Slow: the rows follow when its queue has drained (spec §6.4).
             self.stats.coalesced += 1;
-            self.mark_dirty(sub, draft, block, from);
+            self.mark_dirty(source, sub, draft, block, from);
         }
     }
 
@@ -353,21 +374,17 @@ impl Publisher {
         revision: u64,
         forced: bool,
     ) {
-        let Some((_, row_count, current, open)) = self.space(source, sub.cols, block) else {
-            return;
-        };
-        if current != revision {
+        let Some(layout) = self.layout(source, sub, block) else { return };
+        if layout.revision != revision {
             return;
         }
         if forced {
-            draft.push(self.rows_op(block, (current, current), 0, Vec::new(), 0), 48);
+            let alone = (revision, revision);
+            draft.push(self.rows_op(&layout, alone, 0, Vec::new(), 0), 48);
         }
         self.push_changed(source, sub, draft, block);
-        if row_count > 0
-            && draft.contains(self.order.get(&block))
-            && self.pushable(source, block, open, row_count)
-        {
-            self.mark_dirty(sub, draft, block, 0);
+        if layout.row_count > 0 && draft.holds(source, block) {
+            self.mark_dirty(source, sub, draft, block, 0);
         }
     }
 
@@ -449,52 +466,49 @@ impl Publisher {
         sub: &mut Subscriber,
         draft: &mut Draft,
     ) {
-        for info in sub.sweep_ready.drain(..) {
-            let bytes = wire::op_bytes(&info);
-            draft.push(Op::BlockChanged(info), bytes);
+        if sub.sweep.is_none() || sub.page_full(&self.limits) {
+            for info in sub.sweep_ready.drain(..) {
+                let bytes = wire::op_bytes(&info);
+                draft.push(Op::BlockChanged(info), bytes);
+            }
+            sub.sweep_ready_bytes = 0;
+            if sub.sweep.is_none() {
+                sub.sweep_ready = Vec::new();
+            }
         }
-        sub.sweep_ready_bytes = 0;
 
         // During a synchronized update rows are in the middle of a change (spec §5.5 item 7).
         if self.in_sync() {
             return;
         }
         if !sub.dirty.is_empty() {
-            let mut dirty: Vec<(u64, BlockId, u64)> = sub
+            let mut dirty: Vec<(usize, BlockId, u64)> = sub
                 .dirty
                 .iter()
-                .map(|(block, from)| (self.order.get(block).copied().unwrap_or(0), *block, *from))
+                .map(|(block, from)| (source.position_of(block).unwrap_or(0), block, from))
                 .collect();
             // The newest blocks first: they are the ones a client that follows output shows.
             dirty.sort_unstable_by(|a, b| b.cmp(a));
-            for (ordinal, block, from) in dirty {
+            for (_, block, from) in dirty {
                 if draft.rows_left == 0 || draft.bytes_left == 0 {
                     break;
                 }
-                let space = self.space(source, sub.cols, block);
-                let space = space.filter(|(_, row_count, _, open)| {
-                    draft.contains(Some(&ordinal))
-                        && self.pushable(source, block, *open, *row_count)
-                });
-                let Some((cols, row_count, revision, _)) = space else {
-                    // Gone, no longer in the window, or closed with lines that wrap: the
-                    // client fetches those rows at its own width.
-                    sub.dirty.remove(&block);
+                let layout = self.layout(source, sub, block);
+                let Some(layout) = layout.filter(|_| draft.holds(source, block)) else {
+                    // Gone, or no longer in the window.
+                    sub.dirty.remove(block);
                     continue;
                 };
-                let from = from.min(row_count);
-                let (start, rows) = self.take_rows(source, draft, block, cols, row_count, from);
-                if rows.is_empty() && start < row_count {
-                    continue;
-                }
+                let row_count = layout.row_count;
+                let (start, rows) = self.take_rows(source, draft, &layout, from.min(row_count));
                 if !rows.is_empty() {
                     // The client's rows are of this revision or it holds none: a plain
                     // patch of the latest state (spec §6.4).
                     let bytes = rows.len() * 8 + 48;
-                    let op = self.rows_op(block, (revision, revision), start, rows, row_count);
-                    draft.push(op, bytes);
+                    let alone = (layout.revision, layout.revision);
+                    draft.push(self.rows_op(&layout, alone, start, rows, row_count), bytes);
                 }
-                sub.dirty.remove(&block);
+                sub.dirty.remove(block);
             }
         }
 

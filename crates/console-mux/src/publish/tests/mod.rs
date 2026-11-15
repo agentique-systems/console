@@ -9,7 +9,9 @@ mod basics;
 mod fetch;
 mod hostile;
 mod oracle;
+mod pacing;
 mod scale;
+mod seam;
 mod slow;
 mod subscribe;
 mod trust;
@@ -27,7 +29,9 @@ use console_terminal::AlacrittyScreen;
 
 use self::client::{Client, assert_converged, assert_visible_rows_loaded};
 use self::fake::FakeSource;
-use super::{DocumentSource, EngineSource, Outbound, Publisher, PublisherLimits, SubscriberId};
+use super::{
+    AccessSource, DocumentSource, EngineSource, Outbound, Publisher, PublisherLimits, SubscriberId,
+};
 
 type Engine = SessionEngine<AlacrittyScreen, BlockHistory>;
 
@@ -85,8 +89,13 @@ struct Rig {
     publisher: Publisher,
     now: Timestamp,
     out: Vec<Outbound>,
-    /// The engine reported that verification was lost.
+    /// The engine reported that verification was lost for a reason that withdraws labels.
     lost: bool,
+    /// As the session runtime does: the publisher is not called after an engine call that
+    /// produced no event.
+    skip_empty: bool,
+    /// The publisher reads through the runtime's `EngineAccess` instead of the engine.
+    through_access: bool,
 }
 
 impl Rig {
@@ -103,6 +112,8 @@ impl Rig {
             now: Timestamp(1_000),
             out: Vec::new(),
             lost: false,
+            skip_empty: false,
+            through_access: false,
         }
     }
 
@@ -110,12 +121,30 @@ impl Rig {
         self.publisher.document()
     }
 
+    /// Runs `f` with the publisher and its source, as one call of the worker.
+    fn with<R>(
+        &mut self,
+        f: impl FnOnce(&mut Publisher, &mut dyn DocumentSource, &mut Timestamp, &mut Vec<Outbound>) -> R,
+    ) -> R {
+        if self.through_access {
+            let mut source = AccessSource::new(&mut self.engine, &self.env);
+            f(&mut self.publisher, &mut source, &mut self.now, &mut self.out)
+        } else {
+            let mut source = EngineSource::new(&mut self.engine, &self.env);
+            f(&mut self.publisher, &mut source, &mut self.now, &mut self.out)
+        }
+    }
+
     fn publish(&mut self, events: &[EngineEvent]) {
         self.lost |= events.iter().any(|event| {
             matches!(event.kind, EventKind::VerificationLost { reason } if reason.withdraws_labels())
         });
-        let mut source = EngineSource::new(&mut self.engine, &self.env);
-        self.publisher.on_engine_events(&mut source, events, self.now, &mut self.out);
+        if self.skip_empty && events.is_empty() {
+            return;
+        }
+        self.with(|publisher, source, now, out| {
+            publisher.on_engine_events(source, events, *now, out);
+        });
     }
 
     /// Feeds PTY output; the publisher hears of every engine call.
@@ -155,22 +184,88 @@ impl Rig {
         let Some(block) = block else { return false };
         let Ok(removed) = self.engine.evict(block) else { return false };
         let ids: Vec<BlockId> = removed.iter().map(|entry| entry.envelope.id).collect();
-        let mut source = EngineSource::new(&mut self.engine, &self.env);
-        self.publisher.on_blocks_removed(&mut source, &ids, self.now, &mut self.out);
+        self.with(|publisher, source, now, out| {
+            publisher.on_blocks_removed(source, &ids, *now, out);
+        });
         true
     }
 
     /// Runs publisher and clients until nothing is in flight and nothing is due. Stalled
     /// clients keep their queues.
     fn settle(&mut self, clients: &mut [&mut Client]) {
-        let mut source = EngineSource::new(&mut self.engine, &self.env);
-        settle(&mut self.publisher, &mut source, clients, &mut self.now, &mut self.out);
+        self.with(|publisher, source, now, out| settle(publisher, source, clients, now, out));
     }
 
     fn assert_converged(&mut self, client: &mut Client) {
-        let mut source = EngineSource::new(&mut self.engine, &self.env);
-        assert_converged(client, &mut source, self.lost);
+        let lost = self.lost;
+        self.with(|_, source, _, _| assert_converged(client, source, lost));
         assert_visible_rows_loaded(client);
+    }
+}
+
+/// What a property needs of a publisher and its source, scripted ([`Stage`]) or real
+/// ([`Rig`]), so that it runs against both.
+trait Bed {
+    fn document(&self) -> DocumentId;
+    /// Runs `f` with the publisher, its source, the time, and the messages not yet routed.
+    fn with<R>(
+        &mut self,
+        f: impl FnOnce(&mut Publisher, &mut dyn DocumentSource, &mut Timestamp, &mut Vec<Outbound>) -> R,
+    ) -> R;
+    /// `lines` lines of output to the block that is open, published as one engine call.
+    fn output(&mut self, lines: usize);
+    /// The open block closes and another opens.
+    fn next_block(&mut self);
+    /// The PTY is resized.
+    fn resize_pty(&mut self, cols: u16);
+    /// A synchronized update starts or ends.
+    fn synchronize(&mut self, on: bool);
+    /// The blocks of the document, in order.
+    fn blocks(&mut self) -> Vec<BlockId>;
+    /// Rows the source has handed out so far, where it counts them.
+    fn rows_read(&self) -> u64 {
+        0
+    }
+    fn check(&mut self, client: &mut Client);
+}
+
+impl Bed for Rig {
+    fn document(&self) -> DocumentId {
+        Rig::document(self)
+    }
+
+    fn with<R>(
+        &mut self,
+        f: impl FnOnce(&mut Publisher, &mut dyn DocumentSource, &mut Timestamp, &mut Vec<Outbound>) -> R,
+    ) -> R {
+        Rig::with(self, f)
+    }
+
+    fn output(&mut self, lines: usize) {
+        self.feed("a line of real output\r\n".repeat(lines));
+    }
+
+    fn next_block(&mut self) {
+        self.feed([o("D;0"), o("A"), "$ ".into(), o("B"), "next\r\n".into(), o("C")].concat());
+    }
+
+    fn resize_pty(&mut self, cols: u16) {
+        self.resize(cols, 6);
+    }
+
+    fn synchronize(&mut self, on: bool) {
+        self.feed(if on { "\x1b[?2026h" } else { "\x1b[?2026l" });
+    }
+
+    fn blocks(&mut self) -> Vec<BlockId> {
+        self.engine.document().blocks().map(|entry| entry.envelope.id).collect()
+    }
+
+    fn check(&mut self, client: &mut Client) {
+        // A synchronized update that is still open ends.
+        self.engine_tick();
+        self.settle(&mut [&mut *client]);
+        self.assert_converged(client);
     }
 }
 
@@ -215,6 +310,8 @@ struct Stage {
     publisher: Publisher,
     now: Timestamp,
     out: Vec<Outbound>,
+    /// Row hints the engine would hold back during a synchronized update.
+    held: Vec<EngineEvent>,
 }
 
 impl Stage {
@@ -224,6 +321,7 @@ impl Stage {
             publisher: Publisher::new(DocumentId::new(), limits),
             now: Timestamp(1_000),
             out: Vec::new(),
+            held: Vec::new(),
         }
     }
 
@@ -268,7 +366,89 @@ impl Stage {
             }),
             cols,
             force_snapshot: false,
+            layout_cols: 0,
         }
+    }
+
+    /// Publishes what the source did, as the engine reports it: during a synchronized update
+    /// the row hints are held back until it ends.
+    fn publish_as_engine(&mut self) {
+        let events = self.source.take();
+        let events = if self.source.sync {
+            let (rows, other): (Vec<_>, Vec<_>) = events
+                .into_iter()
+                .partition(|event| matches!(event.kind, EventKind::RowsChanged { .. }));
+            self.held.extend(rows);
+            other
+        } else {
+            let mut all = std::mem::take(&mut self.held);
+            all.extend(events);
+            all
+        };
+        self.publisher.on_engine_events(&mut self.source, &events, self.now, &mut self.out);
+    }
+
+    /// The block that takes output: the newest one, opened if it is closed.
+    fn open_block(&mut self) -> BlockId {
+        match self.source.blocks.last() {
+            Some(block) if !block.facts.lifecycle.is_closed() => block.facts.id,
+            _ => self.source.open(console_domain::BlockKind::GenericOutput, None),
+        }
+    }
+}
+
+impl Bed for Stage {
+    fn document(&self) -> DocumentId {
+        Stage::document(self)
+    }
+
+    fn with<R>(
+        &mut self,
+        f: impl FnOnce(&mut Publisher, &mut dyn DocumentSource, &mut Timestamp, &mut Vec<Outbound>) -> R,
+    ) -> R {
+        f(&mut self.publisher, &mut self.source, &mut self.now, &mut self.out)
+    }
+
+    fn output(&mut self, lines: usize) {
+        let block = self.open_block();
+        let lines: Vec<String> = (0..lines).map(|n| format!("scripted output {n}")).collect();
+        self.source.print(block, &lines.iter().map(String::as_str).collect::<Vec<_>>());
+        self.publish_as_engine();
+    }
+
+    fn next_block(&mut self) {
+        let block = self.open_block();
+        // A block that closes during a synchronized update reports its rows first.
+        let mut events = std::mem::take(&mut self.held);
+        events.extend(self.source.take());
+        self.publisher.on_engine_events(&mut self.source, &events, self.now, &mut self.out);
+        self.source.close(block);
+        self.source.open(console_domain::BlockKind::GenericOutput, None);
+        self.publish_as_engine();
+    }
+
+    fn resize_pty(&mut self, cols: u16) {
+        self.source.resize(cols, 8);
+        self.publish_as_engine();
+    }
+
+    fn synchronize(&mut self, on: bool) {
+        self.source.sync = on;
+        self.publish_as_engine();
+    }
+
+    fn blocks(&mut self) -> Vec<BlockId> {
+        self.source.ids()
+    }
+
+    fn rows_read(&self) -> u64 {
+        self.source.rows_read.get()
+    }
+
+    fn check(&mut self, client: &mut Client) {
+        self.synchronize(false);
+        self.settle(&mut [&mut *client]);
+        self.assert_converged(client);
     }
 }
 

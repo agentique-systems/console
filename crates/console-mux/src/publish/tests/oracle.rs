@@ -143,8 +143,20 @@ fn limits() -> impl Strategy<Value = PublisherLimits> {
     ]
 }
 
-fn run(limits: PublisherLimits, steps: Vec<Step>) -> Reached {
+/// How the worker of a session drives the publisher.
+#[derive(Debug, Clone, Copy, Default)]
+struct Driver {
+    /// As the session runtime does: no call to the publisher after an engine call that
+    /// produced no event.
+    skip_empty: bool,
+    /// The publisher reads through the runtime's `EngineAccess`.
+    through_access: bool,
+}
+
+fn run(limits: PublisherLimits, steps: Vec<Step>, driver: Driver) -> Reached {
     let mut rig = Rig::new(31, 6, limits);
+    rig.skip_empty = driver.skip_empty;
+    rig.through_access = driver.through_access;
     let view_limits = ViewLimits { fetch_chunk_rows: 5, margin_blocks: 2, ..ViewLimits::default() };
     let mut clients: Vec<Client> = [20u32, 31, 47]
         .into_iter()
@@ -161,6 +173,20 @@ fn run(limits: PublisherLimits, steps: Vec<Step>) -> Reached {
         for client in clients.iter_mut().filter(|client| !client.stalled) {
             rig.assert_converged(client);
         }
+        // A block's revision is a fact of the document: every client that is up to date
+        // holds the same one, whatever its width and window.
+        let live: Vec<&Client> = clients.iter().filter(|client| !client.stalled).collect();
+        if let Some((first, others)) = live.split_first() {
+            for position in 0..first.view.block_count() {
+                let revision =
+                    first.view.block_at(position).map(|block| (block.id, block.revision));
+                for other in others {
+                    let held =
+                        other.view.block_at(position).map(|block| (block.id, block.revision));
+                    assert_eq!(held, revision, "block {position}: revisions differ");
+                }
+            }
+        }
     }
 
     for step in steps {
@@ -171,21 +197,22 @@ fn run(limits: PublisherLimits, steps: Vec<Step>) -> Reached {
             Step::Evict => {
                 rig.evict_first();
             }
-            Step::Tick(ms) => {
-                rig.now = Timestamp(rig.now.0 + u64::from(ms));
-                let mut source = super::EngineSource::new(&mut rig.engine, &rig.env);
-                rig.publisher.tick(&mut source, rig.now, &mut rig.out);
-            }
+            Step::Tick(ms) => rig.with(|publisher, source, now, out| {
+                *now = Timestamp(now.0 + u64::from(ms));
+                publisher.tick(source, *now, out);
+            }),
             Step::Deliver(who, most) => {
                 clients[who].take(&mut rig.publisher, &mut rig.out);
                 clients[who].deliver(&mut rig.publisher, most);
             }
             Step::Frame(who) => {
-                let mut source = super::EngineSource::new(&mut rig.engine, &rig.env);
-                clients[who].take(&mut rig.publisher, &mut rig.out);
-                if !clients[who].stalled {
-                    clients[who].frame(&mut rig.publisher, &mut source, rig.now, &mut rig.out);
-                }
+                let client = &mut clients[who];
+                rig.with(|publisher, source, now, out| {
+                    client.take(publisher, out);
+                    if !client.stalled {
+                        client.frame(publisher, source, *now, out);
+                    }
+                });
             }
             Step::Scroll(who, delta) => clients[who].view.scroll_by(i64::from(delta)),
             Step::ScrollToEnd(who) => clients[who].view.scroll_to_end(),
@@ -255,7 +282,7 @@ fn the_generated_sessions_reach_every_path() {
     let strategy = (limits(), proptest::collection::vec(step(), 1..90));
     runner
         .run(&strategy, |(limits, steps)| {
-            let reached = run(limits, steps);
+            let reached = run(limits, steps, Driver::default());
             let mut total = total.borrow_mut();
             let (sum, stats) = (&mut total.0, reached.stats);
             sum.seqs += stats.seqs;
@@ -297,8 +324,10 @@ proptest! {
     fn every_view_accepts_everything_and_converges_to_the_engine(
         limits in limits(),
         steps in proptest::collection::vec(step(), 1..90),
+        skip_empty in any::<bool>(),
+        through_access in any::<bool>(),
     ) {
-        run(limits, steps);
+        run(limits, steps, Driver { skip_empty, through_access });
     }
 }
 
@@ -307,8 +336,12 @@ proptest! {
 
     /// Longer sessions with the default limits: more blocks, more rows per block.
     #[test]
-    fn long_sessions_converge(steps in proptest::collection::vec(step(), 150..400)) {
-        run(PublisherLimits::default(), steps);
+    fn long_sessions_converge(
+        steps in proptest::collection::vec(step(), 150..400),
+        skip_empty in any::<bool>(),
+        through_access in any::<bool>(),
+    ) {
+        run(PublisherLimits::default(), steps, Driver { skip_empty, through_access });
     }
 }
 
@@ -344,5 +377,5 @@ fn a_scripted_session_with_every_kind_of_event_converges() {
         Step::Scroll(2, -30),
         Step::Check,
     ];
-    run(PublisherLimits::default(), steps);
+    run(PublisherLimits::default(), steps, Driver { skip_empty: true, through_access: true });
 }

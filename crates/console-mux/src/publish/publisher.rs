@@ -145,9 +145,12 @@ pub struct Publisher {
     /// PTY size and synchronized-update state of the source when the current call began.
     pty: (u16, u16),
     in_sync: bool,
-    /// Every block's order number: larger means later in the document.
-    pub(super) order: HashMap<BlockId, u64>,
-    next_ordinal: u64,
+    /// Number of blocks the document must hold by what the publisher was told: the blocks it
+    /// found, plus those opened, minus those reported as removed. Another number means
+    /// blocks were removed without a report.
+    blocks: usize,
+    /// When a sequence number was last assigned for subscribers' own work.
+    last_private: Option<Timestamp>,
     pub(super) open: HashMap<BlockId, OpenRec>,
     pub(super) cursor: Option<CursorPub>,
     /// Verification was withdrawn from the document (contract C-1.3): the wire reason.
@@ -196,8 +199,8 @@ impl Publisher {
             synced: false,
             pty: (0, 0),
             in_sync: false,
-            order: HashMap::new(),
-            next_ordinal: 0,
+            blocks: 0,
+            last_private: None,
             open: HashMap::new(),
             cursor: None,
             lost: None,
@@ -239,13 +242,12 @@ impl Publisher {
         self.stats
     }
 
-    /// Memory held (spec §13.1). Everything but [`PublisherMemory::index_bytes`] is bounded
-    /// by the limits whatever the document holds and whatever clients ask for.
+    /// Memory held (spec §13.1): bounded by the limits and by the number of blocks that are
+    /// open, whatever the document holds and whatever clients ask for.
     #[must_use]
     pub fn memory(&self) -> PublisherMemory {
         let per_subscriber = self.subs.values().map(Subscriber::bytes);
         PublisherMemory {
-            index_bytes: self.order.capacity() * (size_of::<BlockId>() + 2 * size_of::<u64>()),
             open_bytes: self.open.capacity()
                 * (size_of::<BlockId>() + size_of::<OpenRec>() + size_of::<u64>()),
             log_entries: self.log.len(),
@@ -268,15 +270,37 @@ impl Publisher {
         }
     }
 
-    /// Ends a subscription. Row requests of the subscriber that were still waiting get no
-    /// reply.
-    pub fn unsubscribe(&mut self, subscriber: SubscriberId) {
-        self.subs.remove(&subscriber);
+    /// Ends a subscription. Row requests of the subscriber that were still waiting are
+    /// answered with an error frame each ([`PublishError::NotSubscribed`]), so that no
+    /// request is left without an answer; on a connection that is gone the caller drops
+    /// them.
+    pub fn unsubscribe(&mut self, subscriber: SubscriberId, out: &mut Vec<Outbound>) {
+        if let Some(sub) = self.subs.remove(&subscriber) {
+            for fetch in sub.deferred {
+                out.push(PublishError::NotSubscribed.reply(subscriber, fetch.request_id));
+            }
+        }
     }
 
-    /// When [`tick`](Self::tick) has work, if ever: a width change that is due, or work for a
-    /// subscriber that can take it now (the time of the last call, which means "at once").
-    /// It changes with every call, [`set_backlog`](Self::set_backlog) included.
+    /// The earliest time a sequence number may be assigned for subscribers' own work (the
+    /// rows a slow subscriber was not sent, the results of a re-layout, the rest of an alt
+    /// screen): [`PublisherLimits::private_work_interval`] after the last one. Such a number
+    /// costs every other subscriber an empty delta and the delta log a record, so they are
+    /// paced whatever a single subscriber does.
+    fn private_due(&self) -> Timestamp {
+        match self.last_private {
+            // A clock that went back does not hold the work up.
+            Some(last) if last <= self.now => {
+                deadline(last, self.limits.private_work_interval).max(self.now)
+            }
+            _ => self.now,
+        }
+    }
+
+    /// When [`tick`](Self::tick) has work, if ever: a width change that is due, work for a
+    /// subscriber that can take it now (the time of the last call, which means "at once"),
+    /// or the next sequence number for subscribers' own work. It changes with every call,
+    /// [`set_backlog`](Self::set_backlog) included.
     #[must_use]
     pub fn next_deadline(&self) -> Option<Timestamp> {
         let head = self.log.head();
@@ -290,12 +314,15 @@ impl Publisher {
             if sub.slow(limit) {
                 continue;
             }
+            // Pages of a snapshot, deltas for a subscriber behind the log, and the next
+            // blocks of a re-layout: work that assigns no sequence number.
             let bulk = !sub.following()
                 || sub.sent_seq < head
-                || sub.wants_private(self.in_sync)
-                || (sub.sweep.is_some() && sub.sweep_ready.is_empty());
+                || (sub.sweep.is_some() && !sub.page_full(&self.limits));
             if bulk {
                 earliest(self.now);
+            } else if sub.wants_private(self.in_sync, &self.limits) {
+                earliest(self.private_due());
             }
         }
         due
@@ -310,7 +337,7 @@ impl Publisher {
         self.in_sync = source.synchronized_update();
         if !self.synced {
             self.synced = true;
-            self.build_index(source);
+            self.find_open(source);
         }
     }
 
@@ -375,30 +402,6 @@ impl Publisher {
         }
     }
 
-    /// Whether rows of a block may be sent to a subscriber unasked, or left with it when the
-    /// block closes.
-    ///
-    /// An open block always: its rows are at the PTY width whatever the client's width is. A
-    /// closed block is laid out for the subscriber's width, and a client can be at another
-    /// width than the publisher knows: it has resized, and its request has not arrived or has
-    /// not stood for the debounce interval yet. It would take rows laid out for the old
-    /// width as rows at its new one, and nothing tells it otherwise if the row count is the
-    /// same at both widths. So such rows are sent only when **no line of the block wraps** at
-    /// the subscriber's width (the block has as many rows as lines). Then at any other width
-    /// either no line wraps and the rows are the same, or a line wraps and the row count is
-    /// larger, which the client is told and which makes it drop the rows. Blocks with
-    /// wrapped lines get `block_changed`, and the client fetches their rows with its width
-    /// in the request.
-    pub(super) fn pushable(
-        &mut self,
-        source: &dyn DocumentSource,
-        id: BlockId,
-        open: bool,
-        row_count: u64,
-    ) -> bool {
-        open || self.facts(source, id).is_some_and(|facts| facts.line_count == row_count)
-    }
-
     /// The `BlockInfo` of a block for a subscriber `cols` wide.
     pub(super) fn info(
         &mut self,
@@ -434,18 +437,16 @@ impl Publisher {
             .as_ref()
     }
 
-    // ---- the block order ---------------------------------------------------------------
+    // ---- the block list -----------------------------------------------------------------
 
-    /// Gives every block an order number and finds the open ones. O(blocks): done once, and
-    /// again only when the document turns out not to match the index.
-    fn build_index(&mut self, source: &mut dyn DocumentSource) {
-        self.order.clear();
+    /// Finds the blocks that are open and counts the blocks. O(blocks): done once, and again
+    /// only when the document turns out not to hold what the publisher was told.
+    fn find_open(&mut self, source: &mut dyn DocumentSource) {
         self.open.clear();
+        self.blocks = source.block_count();
         let pty = source.pty_size().0;
-        for position in 0..source.block_count() {
+        for position in 0..self.blocks {
             let Some(id) = source.block_id_at(position) else { break };
-            self.order.insert(id, self.next_ordinal);
-            self.next_ordinal += 1;
             if source.block_lifecycle(id).is_some_and(|lifecycle| !lifecycle.is_closed()) {
                 let revision = closed_revision(source.block(id).map_or(0, |facts| facts.revision));
                 let row_count = source.row_count(id, pty).unwrap_or(0);
@@ -453,27 +454,27 @@ impl Publisher {
             }
         }
         self.cursor = self.read_cursor(source);
-        if !self.order.is_empty() {
+        if self.blocks > 0 {
             // The document was not empty at sequence number 0: nothing can be replayed.
             self.log.reset();
         }
     }
 
-    /// The document does not match the index: the caller removed blocks without saying so.
-    /// Everything is read again and every subscriber gets a snapshot.
+    /// The document does not hold what the publisher was told: the caller removed blocks
+    /// without saying so. Everything is read again and every subscriber gets a snapshot.
     fn resync(&mut self, source: &mut dyn DocumentSource) {
-        tracing::warn!(blocks = source.block_count(), "document publisher index rebuilt");
+        tracing::warn!(
+            blocks = source.block_count(),
+            "document publisher reads its document again"
+        );
         self.stats.resyncs += 1;
-        self.build_index(source);
-        if self.order.is_empty() {
+        self.find_open(source);
+        if self.blocks == 0 {
             self.log.reset();
         }
         self.scratch = Scratch::default();
         for id in self.sub_ids() {
             let Some(mut sub) = self.subs.remove(&id) else { continue };
-            if let Window::Range { first_id, last_id, .. } = sub.window {
-                sub.window = self.range_window(source, first_id, last_id);
-            }
             self.start_snapshot(source, &mut sub);
             self.subs.insert(id, sub);
         }
@@ -484,70 +485,35 @@ impl Publisher {
         source.cursor().map(|(block, row, state)| (block, wire::cursor(row, &state)))
     }
 
-    fn ordinal_at(&self, source: &dyn DocumentSource, position: usize) -> Option<u64> {
-        self.order.get(&source.block_id_at(position)?).copied()
-    }
-
-    /// The first position whose block has an order number of at least `ordinal`; the number
-    /// of blocks when there is none. Looks from the end first, so that a block near the end
-    /// costs O(log of its distance from the end).
-    pub(super) fn lower_bound(&self, source: &dyn DocumentSource, ordinal: u64) -> usize {
-        let len = source.block_count();
-        // Gallop back from the end to a position whose block is before `ordinal`.
-        let (mut low, mut high, mut step) = (0, len, 1);
-        while step <= len {
-            let position = len - step;
-            match self.ordinal_at(source, position) {
-                Some(at) if at >= ordinal => high = position,
-                _ => {
-                    low = position + 1;
-                    break;
-                }
-            }
-            step = step.saturating_mul(2);
-        }
-        while low < high {
-            let middle = low + (high - low) / 2;
-            match self.ordinal_at(source, middle) {
-                Some(at) if at >= ordinal => high = middle,
-                _ => low = middle + 1,
-            }
-        }
-        low
-    }
-
-    pub(super) fn position_of(&self, source: &dyn DocumentSource, id: BlockId) -> Option<usize> {
-        let position = self.lower_bound(source, *self.order.get(&id)?);
-        (source.block_id_at(position) == Some(id)).then_some(position)
-    }
-
     /// The block before `id` in document order.
     pub(super) fn before(&mut self, source: &dyn DocumentSource, id: BlockId) -> Option<BlockId> {
         if let Some(before) = self.scratch.before.get(&id) {
             return *before;
         }
-        let before = self
-            .position_of(source, id)
+        let before = source
+            .position_of(id)
             .and_then(|position| position.checked_sub(1))
             .and_then(|position| source.block_id_at(position));
         self.scratch.before.insert(id, before);
         before
     }
 
-    /// The order numbers a window covers right now, both inclusive.
+    /// The positions a window covers right now, both included. Positions are read for one
+    /// call and never kept: they shift when blocks are removed.
     pub(super) fn window_bounds(
         &self,
         source: &dyn DocumentSource,
         window: Window,
-    ) -> Option<(u64, u64)> {
+    ) -> Option<(usize, usize)> {
         match window {
             Window::Empty | Window::Tail(0) => None,
             Window::Tail(blocks) => {
                 let len = source.block_count();
-                let first = len.saturating_sub(blocks as usize);
-                Some((self.ordinal_at(source, first)?, u64::MAX))
+                (len > 0).then(|| (len.saturating_sub(blocks as usize), len - 1))
             }
-            Window::Range { first, last, .. } => Some((first, last)),
+            Window::Range { first, last, .. } => {
+                Some((source.position_of(first)?, source.position_of(last)?))
+            }
         }
     }
 
@@ -555,9 +521,7 @@ impl Publisher {
     /// [`PublisherLimits::max_window_blocks`] blocks. A range that names a block the document
     /// does not hold, or that is reversed, selects nothing.
     fn range_window(&self, source: &dyn DocumentSource, first: BlockId, last: BlockId) -> Window {
-        let (Some(from), Some(to)) =
-            (self.position_of(source, first), self.position_of(source, last))
-        else {
+        let (Some(from), Some(to)) = (source.position_of(first), source.position_of(last)) else {
             return Window::Empty;
         };
         let most = self.limits.max_window_blocks as usize;
@@ -565,14 +529,10 @@ impl Publisher {
             return Window::Empty;
         }
         let from = from.max((to + 1).saturating_sub(most));
-        match (self.ordinal_at(source, from), self.ordinal_at(source, to)) {
-            (Some(first_ordinal), Some(last_ordinal)) => Window::Range {
-                first: first_ordinal,
-                last: last_ordinal,
-                first_id: first,
-                last_id: last,
-            },
-            _ => Window::Empty,
+        match source.block_id_at(from) {
+            // At most `max_window_blocks`, a `u32`.
+            Some(first) => Window::Range { first, last, blocks: (to + 1 - from) as u32 },
+            None => Window::Empty,
         }
     }
 
@@ -591,6 +551,21 @@ impl Publisher {
             (Some(first), Some(last)) => self.range_window(source, first, last),
             _ => Window::Empty,
         })
+    }
+
+    /// A window as it is in effect, in wire form (contract C-1.4).
+    fn window_in_effect(window: Window) -> pb::ViewportWindow {
+        match window {
+            Window::Tail(blocks) => {
+                pb::ViewportWindow { follow_tail: true, tail_blocks: blocks, ..Default::default() }
+            }
+            Window::Range { first, last, .. } => pb::ViewportWindow {
+                first_block: first.to_bytes().to_vec(),
+                last_block: last.to_bytes().to_vec(),
+                ..Default::default()
+            },
+            Window::Empty => pb::ViewportWindow::default(),
+        }
     }
 
     fn check_document(&self, document_id: &[u8]) -> Result<(), PublishError> {
@@ -639,9 +614,12 @@ impl Publisher {
     // ---- engine events -----------------------------------------------------------------
 
     /// The engine events of one `feed`, `resize`, `tick`, or `session_ended` call, in order
-    /// (ADR-022 "Duties of the session worker"). Call it after every such call, also when
-    /// the call produced no event (the cursor can change without one), and before any other
-    /// call to the publisher: the events describe changes the source already shows.
+    /// (ADR-022 "Duties of the session worker"). Call it after such a call and before any
+    /// other call to the publisher: the events describe changes the source already shows.
+    /// After an engine call that produced no event it may be left out, as the session
+    /// runtime does: such a call changes nothing the publisher reads (a cursor that moved or
+    /// was hidden comes with a row hint; during a synchronized update the cursor stands).
+    /// Calling it with no events is harmless: it costs one read of the cursor.
     ///
     /// Assigns the next sequence numbers, records what changed in the delta log, and appends
     /// one `DocumentDelta` per sequence number for every subscriber that is up to date. The
@@ -662,7 +640,7 @@ impl Publisher {
         }
         self.begin(source, now);
         let batch = self.merge(source, events);
-        if batch.inconsistent || self.order.len() != source.block_count() {
+        if batch.inconsistent || self.blocks != source.block_count() {
             self.resync(source);
         } else {
             self.publish(source, &batch, out);
@@ -681,14 +659,18 @@ impl Publisher {
         out: &mut Vec<Outbound>,
     ) {
         self.begin(source, now);
-        let mut ops = Vec::new();
+        let mut ops: Vec<LogOp> = Vec::new();
         for id in removed {
-            if self.order.remove(id).is_some() {
+            // A block that is still in the document was not removed; one named twice was
+            // removed once.
+            let listed = ops.contains(&LogOp::Removed(*id));
+            if source.position_of(*id).is_none() && !listed {
                 self.open.remove(id);
                 ops.push(LogOp::Removed(*id));
             }
         }
-        if self.order.len() != source.block_count() {
+        self.blocks = self.blocks.saturating_sub(ops.len());
+        if self.blocks != source.block_count() {
             self.resync(source);
         } else if !ops.is_empty() {
             for chunk in ops.chunks(self.limits.max_ops_per_delta.max(1)) {
@@ -698,7 +680,7 @@ impl Publisher {
             for id in self.sub_ids() {
                 let Some(mut sub) = self.subs.remove(&id) else { continue };
                 for block in removed {
-                    sub.dirty.remove(block);
+                    sub.dirty.remove(*block);
                 }
                 if !sub.following() {
                     // Its pages count on the positions of the blocks.
@@ -723,13 +705,8 @@ impl Publisher {
         for event in events {
             match &event.kind {
                 EventKind::BlockOpened { id, .. } => {
-                    if self.order.contains_key(id) {
-                        batch.change(*id).meta = true;
-                    } else {
-                        self.order.insert(*id, self.next_ordinal);
-                        self.next_ordinal += 1;
-                        batch.change(*id).opened = true;
-                    }
+                    self.blocks += 1;
+                    batch.change(*id).opened = true;
                 }
                 EventKind::BlockMetaChanged { id } | EventKind::BlockClosed { id, .. } => {
                     batch.change(*id).meta = true;
@@ -776,7 +753,7 @@ impl Publisher {
                 self.cursor = cursor;
                 // The block that lost the cursor gets an op that says so.
                 for block in [old, new].into_iter().flatten() {
-                    if self.order.contains_key(&block) {
+                    if source.position_of(block).is_some() {
                         batch.change(block);
                     }
                 }
@@ -920,18 +897,25 @@ impl Publisher {
     /// * **Replay** when `last_seq` is not 0, not after the current sequence number, still
     ///   within the delta log, and `force_snapshot` is not set: one response with
     ///   `snapshot = false` and `resume_seq = last_seq`, then the deltas after it, each built
-    ///   from the log's record and the document as it is now. Closed blocks are then laid
-    ///   out again for the subscriber's width, since the request does not say which width
-    ///   its row counts are for.
+    ///   from the log's record and the document as it is now. If `layout_cols` is not
+    ///   `cols`, the row counts the client retains are for another width (or it retains
+    ///   none, 0): closed blocks are then laid out again for the subscriber's width, as
+    ///   after a width change (contract C-1.4).
     /// * **Snapshot** otherwise: pages of at most
     ///   [`PublisherLimits::snapshot_page_blocks`] blocks and about
     ///   [`PublisherLimits::snapshot_page_bytes`], all describing the document at one
     ///   sequence number. The first pages are appended here, the rest by
     ///   [`tick`](Self::tick); deltas assigned meanwhile follow the last page.
     ///
+    /// A snapshot that cannot be finished (the deltas after it are no longer in the log, a
+    /// block of it was removed, the width changed) starts over under the same request id,
+    /// from page 0 (contract C-1.4). So does the stream of a subscriber that fell behind the
+    /// log before it had caught up.
+    ///
     /// The window is clamped as [`set_window`](Self::set_window) describes. `cols` 0 is
-    /// refused; a width above 1,000 columns is served at 1,000. A subscriber that is
-    /// subscribed already is subscribed anew, and its waiting row requests are refused.
+    /// refused (`INVALID_REQUEST`); a width above 1,000 columns is served at 1,000. A
+    /// subscriber that is subscribed already is subscribed anew, and its waiting row requests
+    /// are refused.
     pub fn subscribe(
         &mut self,
         source: &mut dyn DocumentSource,
@@ -947,7 +931,7 @@ impl Publisher {
             return Err(PublishError::TooManySubscribers { limit: self.limits.max_subscribers });
         }
         self.begin(source, now);
-        if self.order.len() != source.block_count() {
+        if self.blocks != source.block_count() {
             self.resync(source);
         }
         let window = self.window(source, request.window.as_ref())?;
@@ -967,7 +951,11 @@ impl Publisher {
             // The records since `last` say whether the alt screen started or ended, but not
             // which of its rows this client was sent before: it gets the whole screen again.
             sub.alt_resend = true;
-            sub.sweep = Some(Sweep { next: 0, old_cols: None });
+            // The width the client's row counts of closed blocks are for; 0: it has none.
+            let layout = width(request.layout_cols).ok();
+            if layout != Some(cols) {
+                sub.sweep = Some(Sweep { last: None, old_cols: layout });
+            }
             let response = pb::DocumentSubscribeResponse {
                 snapshot: false,
                 resume_seq: last,
@@ -994,15 +982,17 @@ impl Publisher {
     ///   outside, so from now on the blocks inside get `rows` and the others
     ///   `block_changed`.
     /// * A window of more than [`PublisherLimits::max_window_blocks`] blocks is clamped to
-    ///   its **last** blocks, the ones nearest the live end. `DocumentSetWindowResponse` has
-    ///   no field to say so; the client sees it in the data: the blocks cut off get
-    ///   `block_changed` instead of `rows`. A range that names a block the document does not
-    ///   hold (it was removed), or whose ends are reversed, selects nothing until the next
-    ///   request.
-    /// * A new width takes effect when it has stood for
+    ///   its **last** blocks, the ones nearest the live end. A range that names a block the
+    ///   document does not hold (it was removed), or whose ends are reversed, selects nothing
+    ///   until the next request. The response carries the window in effect (contract C-1.4):
+    ///   the clamped tail count, the first and last block of the clamped range, or an empty
+    ///   window.
+    /// * `cols` 0 is refused (`INVALID_REQUEST`); a width above 1,000 is clamped, and the
+    ///   response says so. A new width takes effect when it has stood for
     ///   [`PublisherLimits::width_change_debounce`]; then closed blocks are laid out for it,
-    ///   a bounded number per [`tick`](Self::tick), and every block whose row count changed
-    ///   gets a `block_changed`. Until then row requests at the new width wait.
+    ///   newest first and a bounded number per [`tick`](Self::tick), and every block whose
+    ///   row count changed gets a `block_changed`. Until then row requests at the new width
+    ///   wait.
     pub fn set_window(
         &mut self,
         source: &mut dyn DocumentSource,
@@ -1018,7 +1008,7 @@ impl Publisher {
             return Err(PublishError::NotSubscribed);
         }
         self.begin(source, now);
-        if self.order.len() != source.block_count() {
+        if self.blocks != source.block_count() {
             self.resync(source);
         }
         let window = self.window(source, request.window.as_ref())?;
@@ -1026,14 +1016,19 @@ impl Publisher {
             return Err(PublishError::NotSubscribed);
         };
         sub.window = window;
+        sub.dirty.prune(sub.dirty_capacity(self.limits.max_window_blocks as usize), |_| true);
         sub.pending_width = (request.cols != sub.requested_cols).then(|| PendingWidth {
             requested: request.cols,
             cols,
             due: deadline(now, self.limits.width_change_debounce),
         });
-        let response = pb::DocumentSetWindowResponse {};
+        let response = pb::DocumentSetWindowResponse {
+            window: Some(Self::window_in_effect(window)),
+            cols: u32::from(cols),
+        };
+        let bytes = wire::op_bytes(&response);
         let body = pb::server_frame::Body::DocumentSetWindow(response);
-        self.send_reply(subscriber, &mut sub, request_id, body, 8, out);
+        self.send_reply(subscriber, &mut sub, request_id, body, bytes, out);
         self.subs.insert(subscriber, sub);
         self.after_call(source, out);
         Ok(())
@@ -1168,6 +1163,11 @@ impl Publisher {
     /// part of a re-layout, and the rows a subscriber was not sent while it was slow. Each
     /// call does a bounded amount for each subscriber; call it when
     /// [`next_deadline`](Self::next_deadline) has passed.
+    ///
+    /// Work that concerns single subscribers needs a sequence number when no change of the
+    /// document carries it, and every other subscriber then gets an empty delta. At most one
+    /// such number is assigned per [`PublisherLimits::private_work_interval`], for all
+    /// subscribers together, whatever any of them does.
     pub fn tick(
         &mut self,
         source: &mut dyn DocumentSource,
@@ -1175,7 +1175,7 @@ impl Publisher {
         out: &mut Vec<Outbound>,
     ) {
         self.begin(source, now);
-        if self.order.len() != source.block_count() {
+        if self.blocks != source.block_count() {
             self.resync(source);
         }
         let limit = self.limits.max_pending_bytes_per_subscriber;
@@ -1193,14 +1193,15 @@ impl Publisher {
             }
             if sub.live(self.log.head()) && !sub.slow(limit) {
                 self.sweep(source, &mut sub);
-                private |= sub.wants_private(self.in_sync);
+                private |= sub.wants_private(self.in_sync, &self.limits);
             }
             self.subs.insert(id, sub);
         }
-        if private {
+        if private && self.private_due() <= now {
             // A sequence number of its own for work that concerns single subscribers; the
             // others get an empty delta, since no subscriber may see a gap.
             self.stats.idle_seqs += 1;
+            self.last_private = Some(now);
             let seq = self.push_record(Vec::new());
             self.deliver(source, seq, None, out);
         }
@@ -1221,37 +1222,43 @@ impl Publisher {
             // The row counts the client holds are for `old`, unless a re-layout was under
             // way: then they are for more than one width.
             let known = sub.sweep.is_none() && sub.sweep_ready.is_empty();
-            sub.sweep = Some(Sweep { next: 0, old_cols: known.then_some(old) });
+            sub.sweep = Some(Sweep { last: None, old_cols: known.then_some(old) });
             sub.sweep_ready.clear();
             sub.sweep_ready_bytes = 0;
             // Rows of closed blocks are numbered anew.
-            for lowest in sub.dirty.values_mut() {
-                *lowest = 0;
-            }
+            sub.dirty.reset_rows();
         } else {
             self.stats.snapshot_restarts += 1;
             self.start_snapshot(source, sub);
         }
     }
 
-    /// Examines the next closed blocks of a re-layout and keeps a `BlockInfo` for each whose
-    /// row count the subscriber has to learn. At most one page waits at a time.
+    /// Examines the next closed blocks of a re-layout, from the newest block to the oldest,
+    /// and keeps a `BlockInfo` for each whose row count the subscriber has to learn: at most
+    /// [`PublisherLimits::snapshot_page_blocks`] blocks per call, and none while the results
+    /// that wait fill a delta. The results are sent when they fill a delta or the re-layout
+    /// is over, so it takes as few sequence numbers as its size allows.
     fn sweep(&mut self, source: &mut dyn DocumentSource, sub: &mut Subscriber) {
         let Some(mut sweep) = sub.sweep else { return };
-        if !sub.sweep_ready.is_empty() {
-            return;
-        }
-        let len = source.block_count();
-        let mut position = self.lower_bound(source, sweep.next);
+        // The blocks before this position are still to examine.
+        let mut position = match sweep.last.map(|last| source.position_of(last)) {
+            None => source.block_count(),
+            Some(Some(position)) => position,
+            Some(None) => {
+                // The block examined last was removed: where the sweep stood is unknown.
+                sweep.last = None;
+                source.block_count()
+            }
+        };
         let mut examined = 0;
-        while position < len
+        while position > 0
             && examined < self.limits.snapshot_page_blocks.max(1)
-            && sub.sweep_ready_bytes < self.limits.snapshot_page_bytes
+            && !sub.page_full(&self.limits)
         {
-            let Some(id) = source.block_id_at(position) else { break };
-            position += 1;
+            position -= 1;
             examined += 1;
-            sweep.next = self.order.get(&id).map_or(sweep.next, |ordinal| ordinal + 1);
+            let Some(id) = source.block_id_at(position) else { break };
+            sweep.last = Some(id);
             // An open block is laid out at the PTY width, and gets its count when it closes.
             if !source.block_lifecycle(id).is_some_and(|lifecycle| lifecycle.is_closed()) {
                 continue;
@@ -1268,7 +1275,7 @@ impl Publisher {
                 sub.sweep_ready.push(info);
             }
         }
-        sub.sweep = (position < len).then_some(sweep);
+        sub.sweep = (position > 0).then_some(sweep);
     }
 
     // ---- snapshots and catching up -------------------------------------------------------

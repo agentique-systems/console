@@ -311,10 +311,68 @@ fn subscribers_are_limited_and_a_second_subscribe_replaces_the_first() {
         &mut stage.out,
     );
     assert_eq!(third, Err(super::super::PublishError::TooManySubscribers { limit: 2 }));
-    stage.publisher.unsubscribe(SubscriberId(1));
+    stage.publisher.unsubscribe(SubscriberId(1), &mut stage.out);
     stage
         .publisher
         .subscribe(&mut stage.source, SubscriberId(3), 1, &request, stage.now, &mut stage.out)
         .unwrap();
     assert_eq!(stage.publisher.subscriber_count(), 2);
+}
+
+#[test]
+fn a_replay_announces_closed_blocks_again_only_when_the_row_counts_are_for_another_width() {
+    let mut stage = Stage::new(40, 8, PublisherLimits::default());
+    let long = "0123456789".repeat(10);
+    let wrapped = stage.source.seed(BlockKind::GenericOutput, &[&long], true);
+    let _short = stage.source.seed(BlockKind::GenericOutput, &["short"], true);
+    let open = stage.source.open(BlockKind::GenericOutput, None);
+    stage.publish();
+    stage.source.print(open, &["output"]);
+    stage.publish();
+    let last_seq = stage.publisher.seq();
+    stage.source.print(open, &["more output"]);
+    stage.publish();
+
+    // Resumes at 25 columns; what `layout_cols` says decides what follows the replay.
+    let mut resume = |id: u64, layout_cols: u32| {
+        let id = SubscriberId(id);
+        let request = pb::DocumentSubscribeRequest {
+            layout_cols,
+            ..stage.subscribe_request(last_seq, 25, 0)
+        };
+        stage.out.clear();
+        stage
+            .publisher
+            .subscribe(&mut stage.source, id, 1, &request, stage.now, &mut stage.out)
+            .unwrap();
+        let mut announced = Vec::new();
+        for round in 0.. {
+            assert!(round < 1_000);
+            for delta in deltas_for(&stage.out, id) {
+                for op in delta.ops.iter().filter_map(|op| op.op.as_ref()) {
+                    if let pb::document_op::Op::BlockChanged(info) = op {
+                        announced.push((info.block_id.clone(), info.row_count));
+                    }
+                }
+            }
+            stage.out.clear();
+            stage.publisher.set_backlog(id, 0);
+            let Some(due) = stage.publisher.next_deadline() else { break };
+            stage.now = console_domain::Timestamp(stage.now.0.max(due.0));
+            stage.publisher.tick(&mut stage.source, stage.now, &mut stage.out);
+        }
+        stage.publisher.unsubscribe(id, &mut stage.out);
+        announced
+    };
+    let (open, wrapped) = (open.to_bytes().to_vec(), wrapped.to_bytes().to_vec());
+    // Its row counts are for this width: the replay tells it what changed, and no more.
+    assert_eq!(resume(1, 25), [(open.clone(), 2)]);
+    // They are for 50 columns: the block whose count differs at 25 is announced, the block
+    // that has one row at both widths is not.
+    assert_eq!(resume(2, 50), [(open.clone(), 2), (wrapped.clone(), 4)]);
+    // It retains none (0): every closed block with rows is announced, the newest first.
+    let all = resume(3, 0);
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[0], (open, 2));
+    assert_eq!(all[2], (wrapped, 4));
 }

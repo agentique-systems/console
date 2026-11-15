@@ -40,14 +40,21 @@ pub struct PublisherLimits {
     /// up, a width change taking effect, a synchronized update ending). A further one is
     /// refused.
     pub max_deferred_fetches: usize,
-    /// Most blocks on one snapshot page, and the most blocks one `tick` examines for one
-    /// subscriber's re-layout.
+    /// Most blocks on one snapshot page; the most blocks one `tick` examines for one
+    /// subscriber's re-layout; and the most blocks one delta announces as re-laid-out.
     pub snapshot_page_blocks: u32,
     /// Target size of one snapshot page in bytes; a page holds at least one block.
     pub snapshot_page_bytes: usize,
     /// How long a subscriber's new width must stand before closed blocks are laid out for it
     /// (STATUS F-39: a new width rebuilds a store index in O(lines)).
     pub width_change_debounce: Duration,
+    /// Shortest time between two sequence numbers that are assigned only to carry
+    /// subscribers' own work (rows a slow subscriber was not sent, the results of a
+    /// re-layout, the rest of an alt screen). Such a number costs every other subscriber an
+    /// empty delta and the delta log a record, so this bounds what one subscriber can cost
+    /// the others: `1 / private_work_interval` empty deltas and log records per second,
+    /// whatever it does.
+    pub private_work_interval: Duration,
 }
 
 impl Default for PublisherLimits {
@@ -67,6 +74,7 @@ impl Default for PublisherLimits {
             snapshot_page_blocks: 512,
             snapshot_page_bytes: STREAM_FRAME_TARGET_LEN,
             width_change_debounce: Duration::from_millis(100),
+            private_work_interval: Duration::from_millis(20),
         }
     }
 }
@@ -197,9 +205,6 @@ impl PublishError {
 /// bound). See "Bounds" in the [module documentation](super).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PublisherMemory {
-    /// The block order index: one entry per block of the document, shared by all
-    /// subscribers. It is the only part that grows with the document.
-    pub index_bytes: usize,
     /// Records of the blocks that are open.
     pub open_bytes: usize,
     /// Sequence numbers the delta log holds; at most [`PublisherLimits::delta_log_len`].

@@ -3,15 +3,15 @@
 
 use std::collections::HashMap;
 
-use console_domain::{BlockId, BlockKind};
+use console_domain::{BlockId, BlockKind, Timestamp};
 use console_protocol::pb;
 use console_protocol::pb::document_op::Op;
 use console_protocol::pb::server_frame::Body;
 use proptest::prelude::*;
 
 use super::client::expected_row;
-use super::fake::wrap;
-use super::{DocumentSource, Outbound, PublisherLimits, Stage, SubscriberId};
+
+use super::{Bed, Outbound, PublisherLimits, Rig, Stage, SubscriberId, o};
 use crate::publish::PublishError;
 
 const SUB: SubscriberId = SubscriberId(1);
@@ -207,16 +207,46 @@ fn a_waiting_request_for_a_block_that_goes_away_gets_an_error_frame() {
     assert_eq!(error, Some(pb::ErrorCode::NotFound as i32));
 }
 
+#[test]
+fn unsubscribing_answers_the_requests_that_were_waiting() {
+    let (mut stage, closed, _open) = stage(PublisherLimits::default());
+    let window = pb::DocumentSetWindowRequest {
+        document_id: stage.document().to_bytes().to_vec(),
+        window: None,
+        cols: 33,
+    };
+    stage
+        .publisher
+        .set_window(&mut stage.source, SUB, 2, &window, stage.now, &mut stage.out)
+        .unwrap();
+    let ask = request(&stage, closed, 0, 10, 33);
+    assert_eq!(fetch(&mut stage, 3, &ask), Ok(None));
+    assert_eq!(fetch(&mut stage, 4, &ask), Ok(None));
+    stage.out.clear();
+    stage.publisher.unsubscribe(SUB, &mut stage.out);
+    let answered: Vec<(u64, i32)> = stage
+        .out
+        .iter()
+        .filter_map(|message| match message {
+            Outbound::Reply { request_id, body: Body::Error(error), .. } => {
+                Some((*request_id, error.code))
+            }
+            _ => None,
+        })
+        .collect();
+    let code = pb::ErrorCode::InvalidRequest as i32;
+    assert_eq!(answered, [(3, code), (4, code)], "no request is left without an answer");
+    assert_eq!(stage.publisher.subscriber_count(), 0);
+}
+
 /// What one step of the interleaving property does.
 #[derive(Debug, Clone)]
 enum Step {
     /// Output to the open block.
     Print(u8),
-    /// The open block is redrawn from one of its lines on.
-    Rewrite(u8),
-    /// A row request for the open block or the closed one.
+    /// A row request for the newest block or the oldest one.
     Fetch {
-        open: bool,
+        newest: bool,
         first_row: u8,
         max_rows: u8,
     },
@@ -233,10 +263,9 @@ enum Step {
 
 fn step() -> impl Strategy<Value = Step> {
     prop_oneof![
-        4 => (1u8..4).prop_map(Step::Print),
-        1 => (0u8..6).prop_map(Step::Rewrite),
+        5 => (1u8..4).prop_map(Step::Print),
         5 => (any::<bool>(), 0u8..12, 0u8..8)
-            .prop_map(|(open, first_row, max_rows)| Step::Fetch { open, first_row, max_rows }),
+            .prop_map(|(newest, first_row, max_rows)| Step::Fetch { newest, first_row, max_rows }),
         2 => any::<bool>().prop_map(Step::Sync),
         1 => Just(Step::Next),
         1 => (10u8..60).prop_map(Step::Resize),
@@ -245,88 +274,84 @@ fn step() -> impl Strategy<Value = Step> {
     ]
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig { cases: super::cases(400), ..ProptestConfig::default() })]
+/// The ordering rule of contract C-1.2, checked on the order of `out`: a client that applies
+/// the stream in order finds each block at exactly the revision of every row response when
+/// the response arrives, and the rows are those of that revision.
+fn ordered<B: Bed>(bed: &mut B, steps: Vec<Step>, tail_blocks: u32) -> Result<(), TestCaseError> {
+    const COLS: u16 = 20;
+    let document = bed.document().to_bytes().to_vec();
+    // The revision of each block as the stream has told it so far.
+    let mut told: HashMap<Vec<u8>, u64> = HashMap::new();
+    let mut asked: HashMap<u64, pb::BlockRowsRequest> = HashMap::new();
+    let mut next_id = 10;
+    let mut last_seq = 0;
+    let mut subscribed = false;
 
-    /// The ordering rule of contract C-1.2, checked on the order of `out`: a client that
-    /// applies the stream in order finds each block at exactly the revision of every row
-    /// response when the response arrives, and the rows are those of that revision.
-    #[test]
-    fn every_row_response_stands_between_the_deltas_of_its_revision(
-        steps in proptest::collection::vec(step(), 1..60),
-        in_window in any::<bool>(),
-    ) {
-        let (mut stage, closed, mut open) = stage(PublisherLimits::default());
-        if in_window {
-            let window = pb::DocumentSetWindowRequest {
-                document_id: stage.document().to_bytes().to_vec(),
-                window: Some(pb::ViewportWindow { follow_tail: true, tail_blocks: 4, ..Default::default() }),
-                cols: 20,
-            };
-            stage.publisher.set_window(&mut stage.source, SUB, 2, &window, stage.now, &mut stage.out).unwrap();
-        }
-        // The revision of each block as the stream has told it so far.
-        let mut told: HashMap<Vec<u8>, u64> = HashMap::new();
-        for id in [closed, open] {
-            let facts = stage.source.block(id).unwrap();
-            told.insert(id.to_bytes().to_vec(), facts.revision << 20);
-        }
-        let mut asked: HashMap<u64, pb::BlockRowsRequest> = HashMap::new();
-        let mut held = Vec::new();
-        let mut next_id = 10;
-        let mut last_seq = stage.publisher.seq();
-        stage.out.clear();
-        for step in steps {
-            match step {
-                Step::Print(lines) => {
-                    let lines: Vec<String> = (0..lines).map(|n| format!("printed {next_id} {n}")).collect();
-                    stage.source.print(open, &lines.iter().map(String::as_str).collect::<Vec<_>>());
-                }
-                Step::Rewrite(from) => {
-                    let from = usize::from(from).min(stage.source.get(open).lines.len());
-                    stage.source.rewrite(open, from, &["rewritten", "tail"]);
-                }
-                Step::Fetch { open: of_open, first_row, max_rows } => {
-                    next_id += 1;
-                    let block = if of_open { open } else { closed };
-                    let ask = request(&stage, block, u64::from(first_row), u32::from(max_rows), 20);
-                    if stage.publisher.fetch_rows(&mut stage.source, SUB, next_id, &ask, stage.now, &mut stage.out).is_ok() {
-                        asked.insert(next_id, ask);
-                    }
-                }
-                Step::Sync(on) => stage.source.sync = on,
-                Step::Next => {
-                    // A block that closes during a synchronized update reports its rows
-                    // first.
-                    held.extend(stage.source.take());
-                    let events = std::mem::take(&mut held);
-                    stage.publisher.on_engine_events(&mut stage.source, &events, stage.now, &mut stage.out);
-                    stage.source.close(open);
-                    open = stage.source.open(BlockKind::GenericOutput, None);
-                }
-                Step::Resize(cols) => stage.source.resize(u16::from(cols), 8),
-                Step::Backlog(slow) => {
-                    stage.publisher.set_backlog(SUB, if slow { usize::MAX / 2 } else { 0 });
-                }
-                Step::Tick => stage.publisher.tick(&mut stage.source, stage.now, &mut stage.out),
-            }
-            // The engine holds its row hints back during a synchronized update.
-            let events = stage.source.take();
-            if stage.source.sync {
-                let (rows, other): (Vec<_>, Vec<_>) = events.into_iter().partition(|event| {
-                    matches!(event.kind, console_blocks::engine::EventKind::RowsChanged { .. })
+    let subscribe = pb::DocumentSubscribeRequest {
+        document_id: document.clone(),
+        window: Some(pb::ViewportWindow { follow_tail: true, tail_blocks, ..Default::default() }),
+        cols: u32::from(COLS),
+        ..Default::default()
+    };
+    bed.with(|publisher, source, now, out| {
+        publisher.subscribe(source, SUB, 1, &subscribe, *now, out)
+    })
+    .expect("a valid request");
+
+    for step in steps.into_iter().map(Some).chain([None]) {
+        let blocks = bed.blocks();
+        match step {
+            Some(Step::Print(lines)) => bed.output(usize::from(lines)),
+            Some(Step::Fetch { newest, first_row, max_rows }) => {
+                next_id += 1;
+                let block = if newest { blocks.last() } else { blocks.first() };
+                let ask = pb::BlockRowsRequest {
+                    document_id: document.clone(),
+                    block_id: block.map(|block| block.to_bytes().to_vec()).unwrap_or_default(),
+                    first_row: u64::from(first_row),
+                    max_rows: u32::from(max_rows),
+                    cols: u32::from(COLS),
+                };
+                let accepted = bed.with(|publisher, source, now, out| {
+                    publisher.fetch_rows(source, SUB, next_id, &ask, *now, out).is_ok()
                 });
-                held.extend(rows);
-                stage.publisher.on_engine_events(&mut stage.source, &other, stage.now, &mut stage.out);
-            } else {
-                held.extend(events);
-                let events = std::mem::take(&mut held);
-                stage.publisher.on_engine_events(&mut stage.source, &events, stage.now, &mut stage.out);
+                if accepted {
+                    asked.insert(next_id, ask);
+                }
             }
+            Some(Step::Sync(on)) => bed.synchronize(on),
+            Some(Step::Next) => bed.next_block(),
+            Some(Step::Resize(cols)) => bed.resize_pty(u16::from(cols)),
+            Some(Step::Backlog(slow)) => bed.with(|publisher, _, _, _| {
+                publisher.set_backlog(SUB, if slow { usize::MAX / 2 } else { 0 });
+            }),
+            Some(Step::Tick) => {
+                bed.with(|publisher, source, now, out| publisher.tick(source, *now, out))
+            }
+            // At the end: whatever still waits is answered once the update has ended.
+            None => {
+                bed.synchronize(false);
+                bed.with(|publisher, source, now, out| {
+                    publisher.set_backlog(SUB, 0);
+                    *now = Timestamp(now.0 + 10_000);
+                    publisher.tick(source, *now, out);
+                });
+            }
+        }
 
-            for message in stage.out.drain(..) {
+        let result: Result<(), TestCaseError> = bed.with(|_, source, _, out| {
+            for message in out.drain(..) {
                 match message {
+                    Outbound::Reply { body: Body::DocumentSubscribe(page), .. } => {
+                        prop_assert!(page.snapshot && !page.more, "one page");
+                        last_seq = page.resume_seq;
+                        subscribed = true;
+                        for info in &page.blocks {
+                            told.insert(info.block_id.clone(), info.revision);
+                        }
+                    }
                     Outbound::Stream { body: Body::DocumentDelta(delta), .. } => {
+                        prop_assert!(subscribed);
                         prop_assert_eq!(delta.seq, last_seq + 1);
                         last_seq = delta.seq;
                         for op in delta.ops.iter().filter_map(|op| op.op.as_ref()) {
@@ -351,21 +376,20 @@ proptest! {
                         // The rows of that revision: the source has not changed since the
                         // call that answered.
                         let id = BlockId::from_bytes(&ask.block_id).unwrap();
-                        let block = stage.source.get(id);
+                        let closed = source.block_lifecycle(id).unwrap().is_closed();
                         // Rows of an open block are not shown during a synchronized update.
-                        prop_assert!(!stage.source.sync || block.facts.lifecycle.is_closed());
-                        let cols = if block.facts.lifecycle.is_closed() { 20 } else { stage.source.pty.0 };
-                        let all = wrap(&block.lines, cols);
-                        prop_assert_eq!(rows.row_count, all.len() as u64);
-                        let expected: Vec<_> = all
+                        prop_assert!(closed || !source.synchronized_update());
+                        let cols = if closed { COLS } else { source.pty_size().0 };
+                        prop_assert_eq!(Some(rows.row_count), source.row_count(id, cols));
+                        let expected: Vec<String> = source
+                            .rows(id, cols, ask.first_row, ask.max_rows)
+                            .unwrap()
                             .iter()
-                            .skip(ask.first_row as usize)
-                            .take(ask.max_rows as usize)
-                            .map(expected_row)
+                            .map(|row| expected_row(row).text)
                             .collect();
-                        let got: Vec<_> = rows.rows.iter().map(|row| row.text.clone()).collect();
-                        let want: Vec<_> = expected.iter().map(|row| row.text.clone()).collect();
-                        prop_assert_eq!(got, want);
+                        let got: Vec<String> =
+                            rows.rows.iter().map(|row| row.text.clone()).collect();
+                        prop_assert_eq!(got, expected);
                     }
                     Outbound::Reply { request_id, body: Body::Error(_), .. } => {
                         asked.remove(&request_id);
@@ -373,14 +397,46 @@ proptest! {
                     _ => {}
                 }
             }
-        }
-        // Whatever still waits is answered once the update has ended.
-        stage.source.sync = false;
-        stage.publisher.set_backlog(SUB, 0);
-        let events = std::mem::take(&mut held);
-        stage.publisher.on_engine_events(&mut stage.source, &events, stage.now, &mut stage.out);
-        stage.publisher.tick(&mut stage.source, stage.now, &mut stage.out);
-        let late = stage.out.iter().filter(|m| matches!(m.body(), Body::BlockRows(_) | Body::Error(_))).count();
-        prop_assert_eq!(late, asked.len(), "every request is answered exactly once");
+            Ok(())
+        });
+        result?;
+    }
+    prop_assert!(asked.is_empty(), "{} requests were never answered", asked.len());
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: super::cases(400), ..ProptestConfig::default() })]
+
+    #[test]
+    fn every_row_response_stands_between_the_deltas_of_its_revision(
+        steps in proptest::collection::vec(step(), 1..60),
+        in_window in any::<bool>(),
+    ) {
+        let mut stage = Stage::new(40, 8, PublisherLimits::default());
+        let lines: Vec<String> = (0..30).map(|n| format!("closed line {n}")).collect();
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        stage.source.seed(BlockKind::GenericOutput, &lines, true);
+        let open = stage.source.open(BlockKind::GenericOutput, None);
+        stage.source.print(open, &["open line 0"]);
+        stage.publish();
+        ordered(&mut stage, steps, if in_window { 4 } else { 0 })?;
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: super::cases(150), ..ProptestConfig::default() })]
+
+    /// The same against the real engine, whose synchronized updates hold back its own hints.
+    #[test]
+    fn every_row_response_of_the_real_engine_stands_between_the_deltas_of_its_revision(
+        steps in proptest::collection::vec(step(), 1..60),
+        in_window in any::<bool>(),
+    ) {
+        let mut rig = Rig::new(40, 6, PublisherLimits::default());
+        rig.feed([o("A"), "$ ".into(), o("B"), "first\r\n".into(), o("C")].concat());
+        rig.feed("a line that is longer than twenty columns\r\n".repeat(9));
+        rig.feed([o("D;0"), o("A"), "$ ".into(), o("B"), "second\r\n".into(), o("C")].concat());
+        ordered(&mut rig, steps, if in_window { 4 } else { 0 })?;
     }
 }

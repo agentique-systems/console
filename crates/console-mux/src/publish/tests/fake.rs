@@ -297,6 +297,11 @@ impl DocumentSource for FakeSource {
         self.blocks.get(position).map(|block| block.facts.id)
     }
 
+    fn position_of(&self, id: BlockId) -> Option<usize> {
+        self.calls.set(self.calls.get() + 1);
+        self.index.get(&id).copied()
+    }
+
     fn block_lifecycle(&self, id: BlockId) -> Option<BlockLifecycle> {
         self.calls.set(self.calls.get() + 1);
         self.index.get(&id).map(|at| self.blocks[*at].facts.lifecycle)

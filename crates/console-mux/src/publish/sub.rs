@@ -8,15 +8,18 @@ use std::mem::size_of;
 use console_domain::{BlockId, Timestamp};
 use console_protocol::pb;
 
+use super::types::PublisherLimits;
+
 /// The part of the document a subscriber wants content for (spec §6.5 "Viewport
-/// subscriptions"), in terms of the publisher's block order.
+/// subscriptions").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Window {
     /// The newest `n` blocks.
     Tail(u32),
-    /// The blocks whose order numbers lie in `first..=last`. The ids are those the range was
-    /// made from, for the rare case that the order numbers have to be assigned anew.
-    Range { first: u64, last: u64, first_id: BlockId, last_id: BlockId },
+    /// The blocks from `first` to `last` in document order, both included, after clamping.
+    /// When either is no longer in the document the range selects nothing.
+    /// `blocks` is how many blocks it covered when it was set; removals only make it fewer.
+    Range { first: BlockId, last: BlockId, blocks: u32 },
     /// No block.
     Empty,
 }
@@ -59,11 +62,13 @@ pub(super) enum Phase {
     Following,
 }
 
-/// Closed blocks are being laid out again for the subscriber's width.
+/// Closed blocks are being laid out again for the subscriber's width, from the newest block
+/// to the oldest: the newest are the ones on screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Sweep {
-    /// Order number of the next block to examine.
-    pub next: u64,
+    /// The block examined last; `None` before the first. Positions shift when blocks are
+    /// removed, an id does not; if this block is removed the sweep starts over.
+    pub last: Option<BlockId>,
     /// The width the subscriber's row counts are for, when it is known: blocks whose row
     /// count is the same at both widths need no message.
     pub old_cols: Option<u16>,
@@ -79,6 +84,71 @@ pub(super) struct DeferredFetch {
     /// As the client stated it.
     pub cols: u32,
 }
+
+/// The blocks in a subscriber's window whose rows it was not sent, each with the lowest such
+/// row. A plain list: its memory is the number of marks it was sized for, whatever came and
+/// went (a hash table's capacity depends on its history).
+#[derive(Debug, Default)]
+pub(super) struct DirtyMarks {
+    marks: Vec<(BlockId, u64)>,
+}
+
+impl DirtyMarks {
+    pub(super) fn len(&self) -> usize {
+        self.marks.len()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.marks.is_empty()
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = (BlockId, u64)> + '_ {
+        self.marks.iter().copied()
+    }
+
+    /// Notes that rows of `block` from `first` on were not sent. The list holds at most
+    /// `most` marks: when it is full the mark is dropped, and the client fetches instead.
+    pub(super) fn mark(&mut self, block: BlockId, first: u64, most: usize) {
+        if let Some((_, lowest)) = self.marks.iter_mut().find(|(marked, _)| *marked == block) {
+            *lowest = (*lowest).min(first);
+        } else if self.marks.len() < most {
+            if self.marks.len() == self.marks.capacity() {
+                // Exactly the room for `most` marks, once.
+                self.marks.reserve_exact(most - self.marks.len());
+            }
+            self.marks.push((block, first));
+        }
+    }
+
+    pub(super) fn remove(&mut self, block: BlockId) {
+        self.marks.retain(|(marked, _)| *marked != block);
+    }
+
+    /// Keeps the marks `keep` accepts, and no more room than `most` marks need.
+    pub(super) fn prune(&mut self, most: usize, mut keep: impl FnMut(BlockId) -> bool) {
+        self.marks.retain(|(block, _)| keep(*block));
+        self.marks.shrink_to(most);
+    }
+
+    /// Every row of every marked block has to be sent again.
+    pub(super) fn reset_rows(&mut self) {
+        for (_, lowest) in &mut self.marks {
+            *lowest = 0;
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.marks = Vec::new();
+    }
+
+    /// Bytes held: [`DIRTY_MARK_BYTES`] per mark the list has room for.
+    pub(super) fn bytes(&self) -> usize {
+        self.marks.capacity() * DIRTY_MARK_BYTES
+    }
+}
+
+/// Bytes of one dirty mark.
+pub(super) const DIRTY_MARK_BYTES: usize = size_of::<(BlockId, u64)>();
 
 #[derive(Debug)]
 pub(super) struct Subscriber {
@@ -97,8 +167,7 @@ pub(super) struct Subscriber {
     pub reported_backlog: usize,
     /// Bytes handed out since that report.
     pub unreported: usize,
-    /// Blocks in its window whose rows it was not sent, with the lowest such row.
-    pub dirty: HashMap<BlockId, u64>,
+    pub dirty: DirtyMarks,
     /// The size of the alt screen it was told about; `None` when it was told there is none.
     pub alt_known: Option<(u16, u16)>,
     /// The next alt-screen row to send, and how many are still to send.
@@ -109,7 +178,7 @@ pub(super) struct Subscriber {
     /// of an earlier one (a screen larger than a delta is sent over several).
     pub alt_resend: bool,
     pub sweep: Option<Sweep>,
-    /// Re-layout results not sent yet: at most one page.
+    /// Re-layout results not sent yet: at most one delta's worth.
     pub sweep_ready: Vec<pb::BlockInfo>,
     pub sweep_ready_bytes: usize,
     pub deferred: VecDeque<DeferredFetch>,
@@ -127,7 +196,7 @@ impl Subscriber {
             sent_seq: 0,
             reported_backlog: 0,
             unreported: 0,
-            dirty: HashMap::new(),
+            dirty: DirtyMarks::default(),
             alt_known: None,
             alt_next: 0,
             alt_remaining: 0,
@@ -158,21 +227,30 @@ impl Subscriber {
         self.following() && self.sent_seq == head
     }
 
-    /// It has work of its own that a delta can carry now. Rows wait while a synchronized
-    /// update is open (`in_sync`).
-    pub(super) fn wants_private(&self, in_sync: bool) -> bool {
-        !self.sweep_ready.is_empty()
-            || (!in_sync && (!self.dirty.is_empty() || self.alt_remaining > 0 || self.alt_resend))
+    /// The re-layout results that wait fill a delta: no more blocks are examined until they
+    /// are sent.
+    pub(super) fn page_full(&self, limits: &PublisherLimits) -> bool {
+        self.sweep_ready.len() >= limits.snapshot_page_blocks.max(1) as usize
+            || self.sweep_ready_bytes >= limits.max_delta_bytes
     }
 
-    /// Notes that rows of `block` from `first` on were not sent. `cap` bounds the table: when
-    /// it is full the mark is dropped, and the client fetches the rows instead.
-    pub(super) fn mark_dirty(&mut self, block: BlockId, first: u64, cap: usize) {
-        if let Some(lowest) = self.dirty.get_mut(&block) {
-            *lowest = (*lowest).min(first);
-        } else if self.dirty.len() < cap {
-            self.dirty.insert(block, first);
-        }
+    /// It has work of its own that a delta can carry now. Rows wait while a synchronized
+    /// update is open (`in_sync`). Re-layout results count when they fill a delta or are the
+    /// last ones, so that a re-layout takes as few sequence numbers as it can.
+    pub(super) fn wants_private(&self, in_sync: bool, limits: &PublisherLimits) -> bool {
+        let page = !self.sweep_ready.is_empty() && (self.sweep.is_none() || self.page_full(limits));
+        page || (!in_sync && (!self.dirty.is_empty() || self.alt_remaining > 0 || self.alt_resend))
+    }
+
+    /// The most dirty marks kept for this subscriber's window: twice its blocks and eight
+    /// more (marks of blocks that left the window are dropped when the list is full), and
+    /// never more than `max_window_blocks`.
+    pub(super) fn dirty_capacity(&self, max_window_blocks: usize) -> usize {
+        let blocks = match self.window {
+            Window::Tail(blocks) | Window::Range { blocks, .. } => blocks as usize,
+            Window::Empty => 0,
+        };
+        (2 * blocks + 8).min(max_window_blocks)
     }
 
     /// Bytes held for this subscriber.
@@ -187,7 +265,7 @@ impl Subscriber {
         };
         size_of::<Self>()
             + paging
-            + self.dirty.capacity() * (size_of::<BlockId>() + size_of::<u64>() + 8)
+            + self.dirty.bytes()
             + self.sweep_ready.capacity() * size_of::<pb::BlockInfo>()
             + self.sweep_ready_bytes
             + self.deferred.capacity() * size_of::<DeferredFetch>()

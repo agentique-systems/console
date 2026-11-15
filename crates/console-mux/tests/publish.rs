@@ -87,6 +87,7 @@ fn a_session_reaches_a_subscriber_as_a_snapshot_deltas_and_rows_on_request() {
         }),
         cols: 40,
         force_snapshot: false,
+        layout_cols: 0,
     };
     {
         let mut source = EngineSource::new(&mut session.engine, &session.env);
@@ -193,6 +194,6 @@ fn a_session_reaches_a_subscriber_as_a_snapshot_deltas_and_rows_on_request() {
     assert_eq!(closed.lifecycle, pb::BlockLifecycle::Finished as i32);
     assert_eq!((closed.row_count, closed.line_count), (2, 2));
     assert!(closed.cursor.is_none());
-    session.publisher.unsubscribe(CLIENT);
+    session.publisher.unsubscribe(CLIENT, &mut session.out);
     assert_eq!(session.publisher.subscriber_count(), 0);
 }

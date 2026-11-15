@@ -41,6 +41,20 @@ pub(super) struct Client {
     /// Row responses in the order they arrived, with the block's revision in the view then.
     pub responses: Vec<(pb::BlockRowsRequest, pb::BlockRowsResponse, Option<u64>)>,
     pub errors: u32,
+    /// What contract C-1.4 asks of a client and `DocumentView` does not do yet (it sends
+    /// `layout_cols: 0` and ignores `RowsDelta.cols`); this wrapper does it for the view.
+    ///
+    /// The width the view's row counts of closed blocks are for: the width its last snapshot
+    /// was asked at, as long as it has not been resized since; 0 when that is not known.
+    layout_cols: u32,
+    /// The width of the last subscribe request.
+    asked_cols: u32,
+    /// The view was resized since that request was sent.
+    resized: bool,
+    /// `rows` ops discarded because they were laid out for another width than the view's.
+    pub discarded_rows: u32,
+    /// The last `DocumentSetWindowResponse`.
+    pub window_in_effect: Option<pb::DocumentSetWindowResponse>,
 }
 
 fn body_bytes(body: &Body) -> usize {
@@ -85,12 +99,18 @@ impl Client {
             pages: 0,
             responses: Vec::new(),
             errors: 0,
+            layout_cols: 0,
+            asked_cols: 0,
+            resized: false,
+            discarded_rows: 0,
+            window_in_effect: None,
         }
     }
 
     /// A new connection: what was in flight is gone, and the publisher sees a new subscriber.
     pub(super) fn reconnect(&mut self, publisher: &mut Publisher, id: u64) {
-        publisher.unsubscribe(self.id);
+        // The connection is gone: nobody reads the answers to what was waiting.
+        publisher.unsubscribe(self.id, &mut Vec::new());
         self.id = SubscriberId(id);
         self.queue.clear();
         self.fetches.clear();
@@ -99,6 +119,12 @@ impl Client {
     }
 
     pub(super) fn set_cols(&mut self, cols: u32) {
+        if cols != self.view.cols() {
+            // Its row counts are for the old width until the publisher has re-announced
+            // them, and it cannot tell when that is done.
+            self.layout_cols = 0;
+            self.resized = true;
+        }
         self.view.set_layout(cols, 1, LayoutKey { width_cols: cols, metrics: 1 });
     }
 
@@ -136,8 +162,14 @@ impl Client {
             let id = self.next_request;
             match request {
                 Request::Subscribe(request) => {
+                    let request = pb::DocumentSubscribeRequest {
+                        layout_cols: self.layout_cols,
+                        ..request.clone()
+                    };
+                    self.asked_cols = request.cols;
+                    self.resized = false;
                     publisher
-                        .subscribe(source, self.id, id, request, now, out)
+                        .subscribe(source, self.id, id, &request, now, out)
                         .expect("the view's subscribe request is valid");
                 }
                 Request::SetWindow(request) => {
@@ -177,9 +209,19 @@ impl Client {
     fn apply(&mut self, message: Outbound) {
         match message {
             Outbound::Stream { body: Body::DocumentDelta(delta), .. } => {
+                // Rows laid out for another width than the view's are discarded (contract
+                // C-1.4, `RowsDelta.cols`; 0 is the PTY width, which is every client's
+                // width for an open block): the view fetches at its own width instead.
+                let own = u32::from(effective_cols(self.view.cols()));
+                let mut checked = delta.clone();
+                checked.ops.retain(|op| match &op.op {
+                    Some(pb::document_op::Op::Rows(rows)) => rows.cols == 0 || rows.cols == own,
+                    _ => true,
+                });
+                self.discarded_rows += (delta.ops.len() - checked.ops.len()) as u32;
                 // Every delta is the next one and is applied: never refused, no gap, no
                 // duplicate.
-                match self.view.apply_delta(&delta) {
+                match self.view.apply_delta(&checked) {
                     Ok(DeltaOutcome::Applied) => self.applied.push(delta.seq),
                     other => panic!("delta {} of {:?}: {other:?}", delta.seq, self.id),
                 }
@@ -188,6 +230,11 @@ impl Client {
             Outbound::Reply { body: Body::DocumentSubscribe(page), .. } => {
                 self.pages += 1;
                 self.view.apply_subscribe(&page).expect("a subscribe response the view accepts");
+                if page.snapshot && !page.more {
+                    // Every row count it holds is now for the width it asked at, unless it
+                    // was resized meanwhile: then it cannot tell.
+                    self.layout_cols = if self.resized { 0 } else { self.asked_cols };
+                }
             }
             Outbound::Reply { request_id, body: Body::BlockRows(rows), .. } => {
                 if let Some(request) = self.fetches.remove(&request_id) {
@@ -211,7 +258,9 @@ impl Client {
                     self.view.fetch_failed(self.clock, &request);
                 }
             }
-            Outbound::Reply { body: Body::DocumentSetWindow(_), .. } => {}
+            Outbound::Reply { body: Body::DocumentSetWindow(response), .. } => {
+                self.window_in_effect = Some(response);
+            }
             other => panic!("unexpected message {other:?}"),
         }
         assert!(

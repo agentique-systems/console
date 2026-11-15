@@ -1,28 +1,34 @@
-//! Document publishing to subscribers (spec §5.6, §6.3, §6.4, §6.5; protocol contracts C-1.2
-//! and C-1.3 in `session.proto`). Work package M1-18.
+//! Document publishing to subscribers (spec §5.6, §6.3, §6.4, §6.5; protocol contracts
+//! C-1.2, C-1.3, and C-1.4 in `session.proto`). Work package M1-18.
 //!
 //! A [`Publisher`] turns what one session's engine knows (its block document, rows per
 //! block, change hints, the alt screen, the cursor) into what each subscribed client is
 //! told. It is sans-I/O and single-threaded: the session worker calls it with a
-//! [`DocumentSource`] (the engine, through [`EngineSource`]) and moves the [`Outbound`]
-//! messages it appends to the clients' connections. Nothing here logs content.
+//! [`DocumentSource`] and moves the [`Outbound`] messages it appends to the clients'
+//! connections. Nothing here logs content.
 //!
 //! # How the session worker drives it
 //!
-//! * After **every** `feed`, `resize`, `tick`, and `session_ended` of the engine:
-//!   [`Publisher::on_engine_events`] with that call's events, before anything else.
+//! * The source is the engine: [`AccessSource`] over the `&mut dyn EngineAccess` that
+//!   `SessionSink::on_engine` and `SessionHandle::with_engine` hand out, or [`EngineSource`]
+//!   over a `SessionEngine` itself.
+//! * After a `feed`, `resize`, `tick`, or `session_ended` of the engine:
+//!   [`Publisher::on_engine_events`] with that call's events, before any other call to the
+//!   publisher. A call that produced no event may be left out (the session runtime does):
+//!   it has changed nothing the publisher reads.
 //! * After `SessionEngine::evict`: [`Publisher::on_blocks_removed`] with the removed ids.
 //! * For a client's `DocumentSubscribe`, `DocumentSetWindow`, `BlockRows`, and
 //!   `DocumentUnsubscribe` requests (and when its connection ends):
 //!   [`Publisher::subscribe`], [`set_window`](Publisher::set_window),
 //!   [`fetch_rows`](Publisher::fetch_rows), [`unsubscribe`](Publisher::unsubscribe). An
 //!   `Err` is answered with [`PublishError::reply`]; `DocumentUnsubscribeResponse` is the
-//!   caller's to send.
+//!   caller's to send. Every row request gets exactly one answer: at once, by a later call
+//!   when it had to wait, or as an error frame when its subscription ends first.
 //! * Every [`Outbound`] goes to its subscriber's connection **in the order of `out`**: a
 //!   [`Outbound::Reply`] as a frame with that request id, a [`Outbound::Stream`] with request
-//!   id 0. Snapshot pages are replies to the subscribe request, and the publisher may start a
-//!   new snapshot under that id at any time (see "Snapshots"): the id stays routable for as
-//!   long as the subscription lasts.
+//!   id 0. Snapshot pages are replies to the subscribe request, and a snapshot may start
+//!   over under that id (see "Subscribing"): the id stays routable for as long as the
+//!   subscription lasts.
 //! * After queueing the messages of a call, and whenever a connection's queue has drained:
 //!   [`Publisher::set_backlog`] with the queue's size in bytes. Without these reports the
 //!   publisher counts everything it handed out as still queued and treats the subscriber as
@@ -43,8 +49,17 @@
 //! The price is that a delta can be empty for a subscriber: one call of the engine gets one
 //! number (more when it changes more than [`PublisherLimits::max_ops_per_delta`] blocks),
 //! and work that concerns one subscriber only (the rows it was not sent while it was slow, a
-//! re-layout for its new width) rides on the next number, or on one assigned for it by
-//! [`Publisher::tick`]; the other subscribers then get a delta without ops, about 26 bytes.
+//! re-layout for its new width, the rest of a large alt screen) rides on the next number, or
+//! on one assigned for it by [`Publisher::tick`]; the other subscribers then get a delta
+//! without ops, about 26 bytes, and the delta log an empty record.
+//!
+//! **What one subscriber can cost the others is bounded.** Numbers of that second kind are
+//! assigned at most once per [`PublisherLimits::private_work_interval`] (20 ms: 50 a
+//! second), for all subscribers together and whatever any of them does: change its width
+//! with every request, subscribe again and again, stay slow. A re-layout announces up to a
+//! full delta of blocks per number ([`PublisherLimits::snapshot_page_blocks`] blocks or
+//! [`PublisherLimits::max_delta_bytes`]) and waits until it has that many or is over, so it
+//! takes as few numbers as its size allows; snapshot pages and replays take none.
 //!
 //! # Revisions
 //!
@@ -57,8 +72,9 @@
 //! * for an **open** block, a number between that of its current engine revision and the
 //!   next, raised with every change that is announced.
 //!
-//! Revisions never go back, and "every revision change of a block reaches every subscriber"
-//! (C-1.2) holds because a revision exists only once it has been announced.
+//! Revisions never go back, are the same for every subscriber, and "every revision change of
+//! a block reaches every subscriber" (C-1.2) holds because a revision exists only once it has
+//! been announced.
 //!
 //! # What a subscriber is sent
 //!
@@ -71,24 +87,24 @@
 //!   block. When that is more than a delta may carry
 //!   ([`PublisherLimits::max_rows_per_delta`], [`PublisherLimits::max_delta_bytes`]), the
 //!   **last** rows that fit are sent with `base_revision == revision`: a patch that stands
-//!   alone, so the client drops the rows it held (they are of another revision) and fetches
-//!   the others when it shows them. Rows are never split over several deltas.
-//! * **Rows of closed blocks only when no line wraps.** An open block's rows are at the PTY
-//!   width whatever the client's width is, so they can always be sent. A closed block is
-//!   laid out for the subscriber's width, and the client may be at another width than the
-//!   publisher knows (it has resized; its request is on its way or inside the debounce
-//!   interval). `RowsDelta` does not say which width its rows are for, so the client would
-//!   keep rows of the old layout, and nothing corrects them when the row count happens to be
-//!   the same at both widths. Rows of a closed block are therefore sent unasked, or left
-//!   with the client when the block closes, only if the block has as many rows as lines:
-//!   then another width gives the same rows or a different row count, which the client is
-//!   told. A closed block with wrapped lines gets `block_changed`, and the client fetches its
-//!   rows, with its width in the request.
+//!   alone (C-1.4), so the client drops the rows it held (they are of another revision) and
+//!   fetches the others when it shows them. Rows are never split over several deltas.
+//! * **Every `rows` op says which width its rows are laid out for** (`RowsDelta.cols`,
+//!   C-1.4): 0 for an open block, whose rows are at the PTY width whatever the client's
+//!   width is; the subscriber's width for a closed block. A client can be at another width
+//!   than the publisher knows (it has resized; its request is on its way or inside the
+//!   debounce interval): it discards rows stamped with another width than its own and
+//!   fetches, with its width in the request. So a block that closes arrives with its rows,
+//!   wrapped lines included, and is never blank for a frame; and rows of an old layout never
+//!   stay with a client, even when the row count is the same at both widths. Rows laid out
+//!   for the subscriber's width are never the only op that announces a revision: the
+//!   block's `block_changed` is in the same delta, so a client that discards them is still
+//!   told.
 //! * **`block_changed`** instead, for blocks outside its window: the client drops the rows
 //!   of the older revision and fetches again when it needs them.
 //! * **The cursor** on exactly one block: every `BlockInfo` and `RowsDelta` of the block that
 //!   holds it carries it, and a block that loses it gets an op without it. The cursor is
-//!   read after every engine call, since it can move without an event.
+//!   read with every call, since no event names it.
 //! * **The alt screen** (spec §5.7): in full when it starts or changes, `active = false` when
 //!   it ends, at PTY size. A screen larger than a delta may carry is sent in parts, in turn.
 //! * **`scroll_block_to_top`** as the engine reports it.
@@ -111,19 +127,32 @@
 //! *now* (only the record that announced a block's current revision carries it), and rows
 //! follow for the blocks in the window. A replay conveys the alt screen too: its records say
 //! when it started or ended, and since they do not say which of its rows the client was sent
-//! before, the screen is sent again in full while it is shown. After a replay every closed
-//! block with rows gets a `block_changed` with its row count at the subscriber's width (a
-//! bounded number per `tick`): the request does not say which width the client's row counts
-//! are for. A **snapshot** describes the document at one
-//! sequence number although it is sent in pages over several calls: the few blocks that are
-//! open are copied when it starts, closed blocks cannot change, and the deltas assigned
-//! meanwhile are sent after the last page. The alt screen on the last page is the one of that
-//! moment; it is replaced whole, and later deltas send it again.
+//! before, the screen is sent again in full while it is shown. If the request's
+//! `layout_cols` is not its `cols` (C-1.4), the client's row counts of closed blocks are for
+//! another width, or it retains none: the blocks are then laid out again as after a width
+//! change, and those whose count differs are announced.
 //!
-//! **Snapshots are also the way out** when a subscriber's stream cannot be continued: it
-//! fell behind the delta log, a block was removed or its width changed while it was paging,
-//! or the document did not match the publisher's index. The publisher then sends a new
-//! snapshot, from page 0, as further replies to the subscribe request.
+//! A **snapshot** describes the document at one sequence number although it is sent in pages
+//! over several calls: the few blocks that are open are copied when it starts, closed blocks
+//! cannot change, and the deltas assigned meanwhile are sent after the last page. The alt
+//! screen on the last page is the one of that moment; it is replaced whole, and later deltas
+//! send it again.
+//!
+//! **A snapshot starts over** under the same request id, from page 0 (C-1.4), when it cannot
+//! be finished: the deltas after it are no longer in the log, a block of it was removed, or
+//! the subscriber's width changed. The same is the way out for a subscriber that falls
+//! behind the log before it has caught up after subscribing, and for every subscriber when
+//! the document turns out not to hold what the publisher was told (blocks were removed
+//! without [`Publisher::on_blocks_removed`]).
+//!
+//! # Windows and widths
+//!
+//! See [`Publisher::set_window`]. A window is the newest blocks or a range of blocks; whether
+//! a block is inside is decided from its position when a delta is built (positions are never
+//! kept: they shift when blocks are removed). The response says what is in effect after
+//! clamping (C-1.4). A new width takes effect after
+//! [`PublisherLimits::width_change_debounce`]; then closed blocks are laid out for it, from
+//! the newest to the oldest, and the blocks whose row count changed are announced.
 //!
 //! # Slow subscribers (spec §6.4)
 //!
@@ -131,27 +160,30 @@
 //! still gets every sequence number, with block metadata and without row payloads: its
 //! blocks in the window are marked dirty from the lowest row it was not sent. Snapshot
 //! pages, replay, and re-layout wait. When the backlog is reported below the limit, the next
-//! delta carries the latest rows of each dirty block, one `rows` op per block. No message
-//! is ever queued inside the publisher, so one subscriber cannot delay another.
+//! delta carries the latest rows of each dirty block, one `rows` op per block, the newest
+//! block first. No message is ever queued inside the publisher, so one subscriber cannot
+//! delay another.
 //!
 //! # Bounds (spec §13.1)
 //!
-//! * **Per subscriber** ([`PublisherMemory::largest_subscriber_bytes`]): a fixed part; one
-//!   dirty mark per block in the window (at most
-//!   [`PublisherLimits::max_window_blocks`]); at most
-//!   [`PublisherLimits::max_deferred_fetches`] waiting row requests; one page of re-layout
-//!   results ([`PublisherLimits::snapshot_page_blocks`] entries,
-//!   [`PublisherLimits::snapshot_page_bytes`] plus one entry); and, during a snapshot, the
-//!   metadata of the blocks that are open (the engine's nesting bound, a few dozen).
+//! * **Per subscriber** ([`PublisherMemory::largest_subscriber_bytes`]), exactly: a fixed
+//!   part of a few hundred bytes; 24 bytes per dirty mark, with room for
+//!   `min(2 × window + 8, max_window_blocks)` marks once the first is made (72 marks, 1,728
+//!   bytes, for a client that follows the newest 32 blocks; 24,576 bytes at the limit of
+//!   1,024 blocks); at most [`PublisherLimits::max_deferred_fetches`] waiting row requests;
+//!   while a re-layout runs, its results for one delta
+//!   ([`PublisherLimits::snapshot_page_blocks`] entries, [`PublisherLimits::max_delta_bytes`]
+//!   plus one entry); and, during a snapshot, the metadata of the blocks that are open (the
+//!   engine's nesting bound, a few dozen). None of it depends on the document or on how
+//!   much the session has printed.
 //! * **The delta log**: [`PublisherLimits::delta_log_len`] records and
 //!   [`PublisherLimits::delta_log_bytes`] (32 bytes per changed block; one record may exceed
 //!   the byte bound alone).
 //! * **Per call**: the rows and block metadata read during one call are kept until the next
 //!   call starts: at most [`PublisherLimits::max_rows_per_delta`] rows per changed block and
 //!   width, one page of blocks, and the alt screen.
-//! * **Per document**: the block order, one entry of about 32 bytes per block, shared by
-//!   all subscribers ([`PublisherMemory::index_bytes`]). It is there because the document
-//!   does not say where a block is; see the work package report.
+//! * **Per document**: nothing. The publisher holds a record per block that is open and a
+//!   count of the blocks; positions come from the document.
 //! * **Every message**: a row holds at most [`wire::MAX_ROW_BYTES`]; a row response at most
 //!   [`PublisherLimits::max_fetch_rows`] rows; a page at most
 //!   [`PublisherLimits::snapshot_page_blocks`] blocks.
@@ -165,7 +197,7 @@ mod types;
 pub mod wire;
 
 pub use publisher::Publisher;
-pub use source::{AltScreenFacts, BlockFacts, DocumentSource, EngineSource};
+pub use source::{AccessSource, AltScreenFacts, BlockFacts, DocumentSource, EngineSource};
 pub use types::{
     Outbound, PublishError, PublisherLimits, PublisherMemory, PublisherStats, SubscriberId,
 };

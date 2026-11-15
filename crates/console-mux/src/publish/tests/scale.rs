@@ -1,10 +1,14 @@
 //! Work per engine call does not depend on the size of the document and is bounded per
 //! subscriber (required test 10 of WP M1-18). Operations are counted, not timed.
 
-use console_domain::{BlockId, BlockKind};
-use console_protocol::pb;
+use std::cell::Cell;
 
-use super::{PublisherLimits, Stage, SubscriberId};
+use console_domain::{BlockId, BlockKind, BlockLifecycle};
+use console_protocol::pb;
+use console_terminal::{CursorState, Row};
+
+use super::{PublisherLimits, Rig, Stage, SubscriberId, o};
+use crate::publish::{AltScreenFacts, BlockFacts, DocumentSource, EngineSource};
 
 /// What the measured part of a session cost.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,10 +179,10 @@ fn work_per_engine_call_does_not_depend_on_the_number_of_closed_blocks() {
     assert!(large_cost.rows_read <= 60 * 2 + 21 * 24 + 8 * 512 + 8 * 20 + 64, "{large_cost:?}");
     assert!(large_cost.ops <= 84 * 8 * 4, "{large_cost:?}");
 
-    // Memory: an index entry per block; nothing per subscriber grows with the document.
+    // Memory: nothing grows with the document, for the publisher or for a subscriber.
     let (small_memory, large_memory) =
         (small.stage.publisher.memory(), large.stage.publisher.memory());
-    assert!(large_memory.index_bytes <= 100_002 * 80, "{large_memory:?}");
+    assert!(large_memory.open_bytes <= 4 * 1024, "{large_memory:?}");
     assert_eq!(small_memory.largest_subscriber_bytes, large_memory.largest_subscriber_bytes);
     assert!(large_memory.largest_subscriber_bytes <= 4 * 1024, "{large_memory:?}");
     assert!(large_memory.log_bytes <= 64 * 1024, "{large_memory:?}");
@@ -234,4 +238,157 @@ fn a_request_far_back_in_a_large_document_costs_a_logarithm() {
     let cost = stage.source.calls.get() - calls;
     assert!(cost <= 120, "{cost} source calls for a window and a fetch");
     assert_eq!(stage.out.len(), 2);
+}
+
+// ---- the real engine --------------------------------------------------------------------
+
+/// Counts the reads of a source.
+struct Counting<'a> {
+    source: &'a mut dyn DocumentSource,
+    calls: &'a Cell<u64>,
+    rows: &'a Cell<u64>,
+}
+
+impl Counting<'_> {
+    fn call(&self) {
+        self.calls.set(self.calls.get() + 1);
+    }
+}
+
+impl DocumentSource for Counting<'_> {
+    fn block_count(&self) -> usize {
+        self.source.block_count()
+    }
+
+    fn block_id_at(&self, position: usize) -> Option<BlockId> {
+        self.call();
+        self.source.block_id_at(position)
+    }
+
+    fn position_of(&self, id: BlockId) -> Option<usize> {
+        self.call();
+        self.source.position_of(id)
+    }
+
+    fn block_lifecycle(&self, id: BlockId) -> Option<BlockLifecycle> {
+        self.call();
+        self.source.block_lifecycle(id)
+    }
+
+    fn block(&self, id: BlockId) -> Option<BlockFacts> {
+        self.call();
+        self.source.block(id)
+    }
+
+    fn rows(&mut self, id: BlockId, cols: u16, first: u64, max: u32) -> Option<Vec<Row>> {
+        self.call();
+        let rows = self.source.rows(id, cols, first, max);
+        self.rows.set(self.rows.get() + rows.as_ref().map_or(0, Vec::len) as u64);
+        rows
+    }
+
+    fn row_count(&mut self, id: BlockId, cols: u16) -> Option<u64> {
+        self.call();
+        self.source.row_count(id, cols)
+    }
+
+    fn cursor(&mut self) -> Option<(BlockId, u64, CursorState)> {
+        self.call();
+        self.source.cursor()
+    }
+
+    fn alt_screen(&self) -> Option<AltScreenFacts> {
+        self.call();
+        self.source.alt_screen()
+    }
+
+    fn pty_size(&self) -> (u16, u16) {
+        self.source.pty_size()
+    }
+
+    fn synchronized_update(&self) -> bool {
+        self.source.synchronized_update()
+    }
+}
+
+/// A real session of `commands` finished commands and one that runs, with four subscribers
+/// that have their snapshots; then the same thirty-odd engine calls, with every read of the
+/// engine counted.
+fn real_session_cost(commands: usize) -> (u64, u64, u64) {
+    let mut rig = Rig::new(60, 10, PublisherLimits::default());
+    let command = [o("A"), "$ ".into(), o("B"), "make\r\n".into(), o("C")].concat();
+    for n in 0..commands {
+        rig.feed(&command);
+        rig.feed(format!("output of command {n}\r\n"));
+        rig.feed(o("D;0"));
+    }
+    rig.feed(&command);
+    let subscribers: Vec<SubscriberId> = (1..=4).map(SubscriberId).collect();
+    for (at, id) in subscribers.iter().enumerate() {
+        let request = pb::DocumentSubscribeRequest {
+            document_id: rig.document().to_bytes().to_vec(),
+            window: Some(pb::ViewportWindow {
+                follow_tail: true,
+                tail_blocks: 2 + at as u32,
+                ..Default::default()
+            }),
+            cols: 30 + 15 * at as u32,
+            ..Default::default()
+        };
+        rig.with(|publisher, source, now, out| {
+            publisher.subscribe(source, *id, 1, &request, *now, out)
+        })
+        .expect("a valid request");
+    }
+    let drain = |rig: &mut Rig| {
+        rig.out.clear();
+        for id in &subscribers {
+            rig.publisher.set_backlog(*id, 0);
+        }
+    };
+    while let Some(due) = rig.publisher.next_deadline() {
+        rig.now = console_domain::Timestamp(rig.now.0.max(due.0));
+        rig.with(|publisher, source, now, out| publisher.tick(source, *now, out));
+        drain(&mut rig);
+    }
+    assert_eq!(rig.publisher.stats().snapshot_restarts, 0);
+
+    let (calls, rows) = (Cell::new(0), Cell::new(0));
+    let seq = rig.publisher.seq();
+    let feed = |rig: &mut Rig, bytes: &str| {
+        let mut rest = bytes.as_bytes();
+        let (mut events, mut replies) = (Vec::new(), Vec::new());
+        while !rest.is_empty() {
+            let used = rig.engine.feed(rest, rig.now, &mut events, &mut replies);
+            rest = &rest[used..];
+            let mut engine = EngineSource::new(&mut rig.engine, &rig.env);
+            let mut source = Counting { source: &mut engine, calls: &calls, rows: &rows };
+            rig.publisher.on_engine_events(&mut source, &events, rig.now, &mut rig.out);
+            events.clear();
+        }
+        drain(rig);
+    };
+    for line in 0..20 {
+        feed(&mut rig, &format!("   Compiling crate-{line} v0.1.0\r\n"));
+    }
+    feed(&mut rig, &o("D;0"));
+    feed(&mut rig, &command);
+    feed(&mut rig, "\x1b[?1049h\x1b[Hfull screen\r\nprogram");
+    feed(&mut rig, "\x1b[2;1Hsecond frame");
+    feed(&mut rig, "\x1b[?1049l");
+    feed(&mut rig, "back\r\n");
+    (calls.get(), rows.get(), rig.publisher.seq() - seq)
+}
+
+#[test]
+fn with_the_real_engine_work_per_call_does_not_depend_on_the_history_either() {
+    let small = real_session_cost(50);
+    let large = real_session_cost(4_000);
+    // Eighty times the blocks (12,000 of them): the same reads, the same rows, the same
+    // sequence numbers.
+    assert_eq!(small, large);
+    let (calls, rows, numbers) = large;
+    assert!(numbers >= 26, "{numbers} sequence numbers");
+    assert!(calls <= numbers * 40, "{calls} reads for {numbers} engine calls");
+    assert!(rows <= 600, "{rows} rows read");
 }
