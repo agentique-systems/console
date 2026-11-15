@@ -14,7 +14,7 @@ use gpui::SharedString;
 
 use super::convert::{CursorLook, grid_cursor, grid_row, placeholder_row};
 use crate::blocks::{
-    BlockAction, CommandHeaderModel, ErrorContent, HeaderContent, error_content, header_content_for,
+    BlockAction, CommandHeaderModel, ErrorContent, HeaderContent, error_content, header_content,
 };
 use crate::terminal::{GridCache, GridRow, GridSnapshot};
 
@@ -194,8 +194,8 @@ pub(super) struct HeaderContext<'a> {
     pub collapsed: bool,
     /// The rows of the output.
     pub total_rows: u64,
-    /// Whether collapsing does anything for this block: the model collapses only closed
-    /// blocks above its limit. An action that does nothing is not offered.
+    /// Whether collapsing does anything for this block (`VisibleRows::collapsible`, or the
+    /// block is shown collapsed). An action that does nothing is not offered.
     pub collapsible: bool,
 }
 
@@ -206,9 +206,6 @@ pub(super) struct CommandChrome {
     pub content: Arc<HeaderContent>,
     /// The model the content was derived from.
     model: CommandHeaderModel,
-    /// The model's command text was cut: the header offers neither Copy command nor Rerun
-    /// and says so ([`header_content_for`]).
-    cut: bool,
     /// The collapse toggle is offered.
     collapsible: bool,
 }
@@ -216,8 +213,9 @@ pub(super) struct CommandChrome {
 impl CommandChrome {
     /// Derives the content of the header of `block` (spec §4.6). The actions are what the
     /// view can stand behind: a command that was cut is not the command that ran, so the
-    /// header neither copies nor reruns it and says so ([`header_content_for`]); a toggle
-    /// that would change nothing is not there.
+    /// header neither copies nor reruns it and says so
+    /// ([`CommandHeaderModel::command_truncated`]); a toggle that would change nothing is
+    /// not there.
     fn derive(block: &BlockView, context: &HeaderContext<'_>) -> Self {
         let model = CommandHeaderModel {
             block: block.id,
@@ -229,13 +227,14 @@ impl CommandChrome {
             now: Timestamp(context.wall_clock),
             collapsed: context.collapsed,
             total_rows: context.total_rows,
+            command_truncated: block.truncated.command,
         };
-        let (cut, collapsible) = (block.truncated.command, context.collapsible);
-        let mut content = header_content_for(&model, cut);
+        let collapsible = context.collapsible;
+        let mut content = header_content(&model);
         if !collapsible {
             content.actions.retain(|action| *action != BlockAction::ToggleCollapse);
         }
-        Self { content: Arc::new(content), model, cut, collapsible }
+        Self { content: Arc::new(content), model, collapsible }
     }
 
     /// True when deriving the content again would give the same content: every input but
@@ -255,6 +254,7 @@ impl CommandChrome {
             now: _,
             collapsed,
             total_rows,
+            command_truncated,
         } = &self.model;
         let same_meta = match block.command.as_deref() {
             Some(current) => meta == current,
@@ -267,7 +267,7 @@ impl CommandChrome {
             && exec_env == context.exec_env
             && *collapsed == context.collapsed
             && *total_rows == context.total_rows
-            && self.cut == block.truncated.command
+            && *command_truncated == block.truncated.command
             && self.collapsible == context.collapsible
     }
 
@@ -288,12 +288,14 @@ impl CommandChrome {
 pub(super) enum ChromeContent {
     /// A command header.
     Command(CommandChrome),
-    /// An error block, and the kind id it was derived from.
+    /// An error block, and the kind id and fallback text it was derived from.
     Error {
         /// What the error block draws and announces.
         content: Arc<ErrorContent>,
         /// The kind id of the block when the content was derived.
         kind_id: String,
+        /// The fallback text as the model held it when the content was derived.
+        fallback: Option<String>,
     },
 }
 
@@ -302,8 +304,9 @@ impl ChromeContent {
     fn bytes(&self) -> usize {
         match self {
             Self::Command(chrome) => chrome.bytes(),
-            Self::Error { content, kind_id } => {
+            Self::Error { content, kind_id, fallback } => {
                 kind_id.len()
+                    + fallback.as_ref().map_or(0, String::len)
                     + content.title.len()
                     + content.label.len()
                     + content.text.lines.iter().map(String::len).sum::<usize>()
@@ -337,23 +340,60 @@ pub(super) fn command_chrome(
 }
 
 /// The content of the error block shown for `block`, and whether it was kept from an earlier
-/// frame. Its one input is the kind id: the protocol carries no fallback text for a block
-/// (contract C-1.2).
+/// frame. Its inputs are the kind id and the block's fallback text as the model holds it
+/// (`DocumentView::fallback_text`, contract C-1.5, spec §8.2), compared on every frame: the
+/// text can change without the revision.
+///
+/// The fallback text is the producer's: before it is shown, [`visible_fallback_text`]
+/// removes what would reorder or hide text (spec §13.2).
 pub(super) fn error_chrome(
     kept: &mut Option<ChromeContent>,
     block: &BlockView,
+    fallback_text: Option<&str>,
 ) -> (Arc<ErrorContent>, bool) {
-    if let Some(ChromeContent::Error { content, kind_id }) = kept
+    if let Some(ChromeContent::Error { content, kind_id, fallback }) = kept
         && *kind_id == block.kind_id
+        && fallback.as_deref() == fallback_text
     {
         return (Arc::clone(content), true);
     }
-    let content = Arc::new(error_content(&block.kind_id, ""));
+    let shown = fallback_text.map(visible_fallback_text).unwrap_or_default();
+    let content = Arc::new(error_content(&block.kind_id, &shown));
     *kept = Some(ChromeContent::Error {
         content: Arc::clone(&content),
         kind_id: block.kind_id.to_string(),
+        fallback: fallback_text.map(str::to_owned),
     });
     (content, false)
+}
+
+/// True for a character that changes the order or the visibility of other text without
+/// being seen itself: the bidirectional embeddings, overrides and isolates (U+202A–U+202E,
+/// U+2066–U+2069) and marks (U+200E, U+200F, U+061C); invisible separators and operators
+/// (U+200B, U+2060–U+2064, U+FEFF, U+180E, U+00AD); and control characters other than line
+/// feed and tab. Zero-width joiners (U+200C, U+200D) stay: scripts and emoji need them.
+fn is_hidden_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{061C}'
+            | '\u{200B}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{FEFF}'
+            | '\u{180E}'
+            | '\u{00AD}'
+    ) || (c.is_control() && c != '\n' && c != '\t')
+}
+
+/// A block's fallback text as the error block shows it (spec §13.2, §8.2): the producer's
+/// text without [`is_hidden_control`] characters, so that what is shown is what the text
+/// says, in the order it says it. The chrome then bounds it and makes what is left of hidden
+/// characters visible.
+pub(super) fn visible_fallback_text(text: &str) -> String {
+    text.chars().filter(|c| !is_hidden_control(*c)).collect()
 }
 
 /// Everything kept for one block on screen.
@@ -538,6 +578,7 @@ mod tests {
         cache.content = Some(ChromeContent::Error {
             content: Arc::new(error_content("k", "")),
             kind_id: "k".to_owned(),
+            fallback: None,
         });
 
         cache.bring_to(3, 1);
@@ -748,19 +789,60 @@ mod tests {
         block.kind = None;
         block.kind_id = Cow::Borrowed("console.chart");
         let mut kept = None;
-        let (first, reused) = error_chrome(&mut kept, &block);
+        let (first, reused) = error_chrome(&mut kept, &block, None);
         assert!(!reused);
         assert_eq!(first.title, "Unsupported content · console.chart");
-        let (second, reused) = error_chrome(&mut kept, &block);
+        assert!(first.text.is_empty() && first.spoken_text.is_none());
+        let (second, reused) = error_chrome(&mut kept, &block, None);
         assert!(reused && Arc::ptr_eq(&first, &second));
 
         block.kind_id = Cow::Borrowed("console.plot");
-        let (third, reused) = error_chrome(&mut kept, &block);
+        let (third, reused) = error_chrome(&mut kept, &block, None);
         assert!(!reused);
         assert_eq!(third.title, "Unsupported content · console.plot");
         // A header kept for the block is not an error block.
         command_chrome(&mut kept, &block, &context());
-        assert!(!error_chrome(&mut kept, &block).1);
+        assert!(!error_chrome(&mut kept, &block, None).1);
+    }
+
+    /// Contract C-1.5, spec §8.2: the error block shows the block's fallback text, follows it
+    /// when it changes without the revision, and shows nothing that reorders or hides text
+    /// (spec §13.2).
+    #[test]
+    fn an_error_block_shows_the_fallback_text_without_hidden_controls() {
+        let mut block = command_block();
+        block.kind = None;
+        block.kind_id = Cow::Borrowed("console.chart");
+        let mut kept = None;
+        let (shown, reused) = error_chrome(&mut kept, &block, Some("Revenue: 12\nCost: 7"));
+        assert!(!reused);
+        assert_eq!(shown.text.lines, ["Revenue: 12", "Cost: 7"]);
+        assert_eq!(shown.spoken_text.as_deref(), Some("Revenue: 12\nCost: 7"));
+        let (again, reused) = error_chrome(&mut kept, &block, Some("Revenue: 12\nCost: 7"));
+        assert!(reused && Arc::ptr_eq(&shown, &again));
+        let (changed, reused) = error_chrome(&mut kept, &block, Some("Revenue: 13"));
+        assert!(!reused, "the text changed without the revision");
+        assert_eq!(changed.text.lines, ["Revenue: 13"]);
+        let (gone, _) = error_chrome(&mut kept, &block, None);
+        assert!(gone.text.is_empty());
+
+        // Bidi overrides and isolates, marks, invisible separators and controls are taken
+        // out before the text is shown: "txt.exe" stays "txt.exe", nothing hides.
+        let hostile = "invoice\u{202E}exe.txt\u{202C} a\u{2066}b\u{2069}c \u{200B}\u{2060}\u{FEFF}\
+                       x\u{200E}\u{200F}\u{061C}y\u{00AD}z\u{1B}[31m\u{7}\u{85}";
+        let (clean, _) = error_chrome(&mut kept, &block, Some(hostile));
+        assert_eq!(clean.text.lines, ["invoiceexe.txt abc xyz[31m"]);
+        // Joiners stay: they belong to the text.
+        assert_eq!(
+            visible_fallback_text("👩\u{200D}💻 a\u{200C}b\tc"),
+            "👩\u{200D}💻 a\u{200C}b\tc"
+        );
+        for c in ['\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}'] {
+            assert_eq!(visible_fallback_text(&format!("a{c}b")), "ab", "{c:?}");
+        }
+        for c in ['\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}'] {
+            assert_eq!(visible_fallback_text(&format!("a{c}b")), "ab", "{c:?}");
+        }
     }
 
     #[test]

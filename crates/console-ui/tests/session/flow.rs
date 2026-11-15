@@ -97,6 +97,7 @@ fn a_scripted_session_shows_what_the_model_says(cx: &mut TestAppContext) {
         now: Timestamp(STARTED_MS + 5_000),
         collapsed: false,
         total_rows: 3,
+        command_truncated: false,
     };
     let header = shown(&frame, bid(2)).header.clone().expect("a command has a header");
     assert_eq!(*header, without_toggle(header_content(&finished)));
@@ -115,6 +116,7 @@ fn a_scripted_session_shows_what_the_model_says(cx: &mut TestAppContext) {
         lifecycle: BlockLifecycle::Active,
         trust: Trust::Unverified,
         total_rows: 2,
+        command_truncated: false,
         ..finished.clone()
     };
     let header = shown(&frame, bid(4)).header.clone().expect("a command has a header");
