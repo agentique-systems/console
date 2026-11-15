@@ -597,7 +597,7 @@ fn a_removal_that_was_not_reported_ends_in_a_snapshot_for_everyone() {
 // ---- row patches -----------------------------------------------------------------------
 
 #[test]
-fn a_small_change_patches_and_a_large_one_sends_the_last_rows_to_stand_alone() {
+fn a_small_change_patches_and_a_large_one_keeps_the_held_rows_and_sends_the_last_ones() {
     let limits = PublisherLimits { max_rows_per_delta: 4, ..PublisherLimits::default() };
     let mut stage = Stage::new(40, 8, limits);
     let mut client = Client::new(1, stage.document(), 40);
@@ -619,20 +619,25 @@ fn a_small_change_patches_and_a_large_one_sends_the_last_rows_to_stand_alone() {
     stage.settle(&mut [&mut client]);
     assert_eq!(texts(&client, block, 4), ["one", "two", "three", "four"], "nothing was dropped");
 
-    // Ten more: more than a delta carries. The last four stand alone; the client drops the
-    // rows it had and fetches the ones it shows.
+    // Ten more: more than a delta carries. A patch without rows cuts the block at the
+    // first changed row (the client keeps the four rows above it), and the last four rows
+    // follow on the new revision; the client fetches the rows between.
     let lines: Vec<String> = (5..15).map(|n| format!("line {n}")).collect();
     stage.source.print(block, &lines.iter().map(String::as_str).collect::<Vec<_>>());
     stage.publish();
     let sent = deltas_for(&stage.out, client.id);
     assert_eq!(sent.len(), 1, "rows are never split over several deltas");
-    let Op::Rows(rows) = ops(sent[0])[0] else { panic!() };
-    assert!(rows.revision > revision);
+    let [Op::Rows(cut), Op::Rows(rows)] = ops(sent[0])[..] else { panic!("{sent:?}") };
+    assert_eq!(
+        (cut.base_revision, cut.first_row, cut.rows.len(), cut.row_count),
+        (revision, 4, 0, 4)
+    );
+    assert!(rows.revision > revision && cut.revision == rows.revision);
     assert_eq!(rows.base_revision, rows.revision);
     assert_eq!((rows.first_row, rows.rows.len(), rows.row_count), (10, 4, 14));
     client.take(&mut stage.publisher, &mut stage.out);
     client.deliver(&mut stage.publisher, usize::MAX);
-    assert_eq!(texts(&client, block, 4)[0], "<none>", "the rows of the older revision are gone");
+    assert_eq!(texts(&client, block, 4), ["one", "two", "three", "four"], "the held rows stay");
     assert_eq!(texts(&client, block, 14)[13], "line 14");
     stage.settle(&mut [&mut client]);
     stage.assert_converged(&mut client);
@@ -714,7 +719,7 @@ fn rows_laid_out_for_the_old_width_never_stay_with_a_client_that_resized() {
     // so a client that kept them would show the block wrapped at 31 for good.
     client.take(&mut stage.publisher, &mut stage.out);
     client.deliver(&mut stage.publisher, usize::MAX);
-    assert_eq!(client.discarded_rows, 1);
+    assert_eq!(client.discarded_rows(), 1);
     assert_eq!(texts(&client, block, 2), ["<none>", "<none>"]);
     stage.settle(&mut [&mut client]);
     stage.assert_converged(&mut client);
@@ -732,7 +737,7 @@ fn rows_laid_out_for_the_old_width_never_stay_with_a_client_that_resized() {
     assert_eq!((rows.cols, rows.rows.len()), (55, 2));
     client.take(&mut stage.publisher, &mut stage.out);
     client.deliver(&mut stage.publisher, usize::MAX);
-    assert_eq!(client.discarded_rows, 1);
+    assert_eq!(client.discarded_rows(), 1);
     assert_eq!(texts(&client, next, 2), [&line[..55], &line[55..]]);
     assert!(client.fetches.is_empty(), "no row request was needed");
     stage.settle(&mut [&mut client]);

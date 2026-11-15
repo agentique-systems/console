@@ -99,11 +99,16 @@
 //!   subscriber's width is not the PTY's, its rows are laid out anew.
 //! * **Rows** for the blocks inside its window, from the engine's change hints (ADR-022
 //!   "Change hints"). A `rows` op patches from the first changed row to the end of the
-//!   block. When that is more than a delta may carry
-//!   ([`PublisherLimits::max_rows_per_delta`], [`PublisherLimits::max_delta_bytes`]), the
-//!   **last** rows that fit are sent with `base_revision == revision`: a patch that stands
-//!   alone (C-1.4), so the client drops the rows it held (they are of another revision) and
-//!   fetches the others when it shows them. Rows are never split over several deltas.
+//!   block, on the revision the client holds, whenever those rows fit what the delta may
+//!   still carry ([`PublisherLimits::max_rows_per_delta`] rows, 512 by default, and
+//!   [`PublisherLimits::max_delta_bytes`]): at the default limits a command that ends with
+//!   a screenful of new rows is one such patch, and the client keeps the block. When they
+//!   do not fit, two ops: a patch without rows on the held revision that cuts the block at
+//!   the first changed row (the client keeps the rows above it), then the **last** rows
+//!   that fit as a patch on the new revision; the client fetches the rows between when it
+//!   shows them. A client that holds no rows of the block's current layout is sent the
+//!   last rows as a patch that stands alone (`base_revision == revision`, C-1.4). Rows are
+//!   never split over several deltas.
 //! * **Every `rows` op says which width its rows are laid out for** (`RowsDelta.cols`,
 //!   C-1.4): 0 for an open block, whose rows are at the PTY width whatever the client's
 //!   width is; the subscriber's width for a closed block. A client can be at another width

@@ -248,14 +248,19 @@ impl Publisher {
     /// The `rows` ops that bring a subscriber's rows of a block to its revision.
     ///
     /// * `base` is the revision the rows it holds are of, when they are laid out as the block
-    ///   is now; `from` is the first row that changed. If every row from `from` on fits, they
-    ///   are one patch on `base`.
-    /// * Otherwise the last rows that fit are sent with `base_revision == revision`: a patch
-    ///   that stands alone (contract C-1.4). The client's rows are of another revision, so it
-    ///   drops them and fetches what it shows.
-    /// * If the revision could not be raised (the block changed more often than the counter
-    ///   allows without output), dropping is said in rows: the block shrinks to `from` rows
-    ///   and grows again.
+    ///   is now; `from` is the first row that changed. If every row from `from` on fits what
+    ///   the delta may still carry ([`PublisherLimits::max_rows_per_delta`],
+    ///   [`PublisherLimits::max_delta_bytes`]), they are one patch on `base`.
+    /// * Otherwise two ops: a patch on `base` without rows that cuts the block at `from` (the
+    ///   client keeps the rows above it, at the new revision), then the last rows that fit as
+    ///   a patch on the new revision; the client fetches the rows between when it shows them.
+    ///   With `base == revision` (the revision could not be raised) the same two ops say it.
+    /// * Without a `base` (the client holds no rows of this layout) the last rows that fit
+    ///   stand alone (`base_revision == revision`, contract C-1.4): the client drops what it
+    ///   held.
+    ///
+    /// [`PublisherLimits::max_rows_per_delta`]: super::PublisherLimits::max_rows_per_delta
+    /// [`PublisherLimits::max_delta_bytes`]: super::PublisherLimits::max_delta_bytes
     fn push_rows(
         &mut self,
         source: &mut dyn DocumentSource,
@@ -269,17 +274,16 @@ impl Publisher {
         let wanted = if base.is_some() { from } else { 0 };
         let (start, rows) = self.take_rows(source, draft, layout, wanted);
         let bytes = rows.len() * 8 + 48;
+        let alone = (revision, revision);
         match base {
             Some(base) if start == from => {
                 draft.push(self.rows_op(layout, (base, revision), start, rows, row_count), bytes);
             }
-            Some(base) if base == revision => {
-                let alone = (revision, revision);
-                draft.push(self.rows_op(layout, alone, from, Vec::new(), from), 48);
+            Some(base) => {
+                draft.push(self.rows_op(layout, (base, revision), from, Vec::new(), from), 48);
                 draft.push(self.rows_op(layout, alone, start, rows, row_count), bytes);
             }
-            _ => {
-                let alone = (revision, revision);
+            None => {
                 draft.push(self.rows_op(layout, alone, start, rows, row_count), bytes);
             }
         }

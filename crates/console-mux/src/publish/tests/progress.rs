@@ -513,9 +513,14 @@ fn a_block_that_closes_at_the_pty_width_gets_one_patch_on_the_published_revision
         closing_delta(PublisherLimits::default(), 40, &["two", "more"], false),
         [(false, 40, 3, 2, 5)]
     );
-    // More changed rows than a delta may carry: the last ones that fit stand alone, still in
-    // the delta that closes the block. The client drops the others and fetches them.
-    assert_eq!(closing_delta(tight, 40, &["two", "more"], false), [(true, 40, 4, 1, 5)]);
+    // More changed rows than a delta may carry, still in the delta that closes the block: a
+    // patch without rows cuts the block at the first changed row (the client keeps the rows
+    // above it), and the last rows that fit follow on the new revision. The client fetches
+    // the row between.
+    assert_eq!(
+        closing_delta(tight, 40, &["two", "more"], false),
+        [(false, 40, 3, 0, 3), (true, 40, 4, 1, 5)]
+    );
 }
 
 #[test]
@@ -876,8 +881,8 @@ fn a_command_that_ends_with_thirty_new_rows_is_patched_on_the_published_revision
         }
     }
     assert!(patches > 0);
-    let before = client.discarded_rows;
+    let before = client.discarded_rows();
     rig.settle(&mut [&mut client]);
     rig.assert_converged(&mut client);
-    assert_eq!(client.discarded_rows, before);
+    assert_eq!(client.discarded_rows(), before);
 }
