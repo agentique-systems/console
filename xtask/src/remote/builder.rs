@@ -1,0 +1,681 @@
+//! Builders: launching (spot first), finding warm ones, waiting for SSM, sending a script, and
+//! following its output; terminating only instances tagged `Project=console`.
+//!
+//! A launch always sets: shutdown behaviour `terminate`; IMDSv2 required; a gp3 root volume
+//! deleted on termination and no other volume; the `console-builder` security group (no
+//! inbound rules) in a default subnet; the builder instance profile; no key pair; user data
+//! that arms the lifetime timer and the idle check; and tags on the instance, its volume, its
+//! network interface, and (for spot) its spot request.
+
+use std::io::Write as _;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, bail};
+use serde_json::{Value, json};
+
+use super::aws::{ArgFile, ErrorKind, array_at, str_at, tag};
+use super::prices::{self, Offer};
+use super::setup::Infra;
+use super::tags::{self, Tags};
+use super::{Ctx, LOG_GROUP, Os, ami, budget, clock, scripts};
+
+/// Spot offers tried before falling back to on-demand.
+const SPOT_ATTEMPTS: usize = 3;
+
+/// A running (or recently running) project instance.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Builder {
+    /// Instance ID.
+    pub id: String,
+    /// Instance state name.
+    pub state: String,
+    /// Instance type.
+    pub itype: String,
+    /// Availability zone.
+    pub zone: String,
+    /// Spot (true) or on-demand.
+    pub spot: bool,
+    /// `ConsoleOs` tag.
+    pub os: Option<Os>,
+    /// `Purpose` tag.
+    pub purpose: String,
+    /// Launch time.
+    pub launched_at: u64,
+    /// `ExpiresAt` tag.
+    pub expires_at: Option<u64>,
+    /// `ConsoleMemGiB` tag.
+    pub memory_gib: u64,
+}
+
+/// Parses the instances of `describe-instances` output.
+pub fn parse_instances(value: &Value) -> Vec<Builder> {
+    array_at(value, "/Reservations")
+        .iter()
+        .flat_map(|r| array_at(r, "/Instances"))
+        .filter(|i| tags::is_project(i))
+        .filter_map(|i| {
+            Some(Builder {
+                id: str_at(i, "/InstanceId")?.to_string(),
+                state: str_at(i, "/State/Name").unwrap_or("").to_string(),
+                itype: str_at(i, "/InstanceType").unwrap_or("").to_string(),
+                zone: str_at(i, "/Placement/AvailabilityZone").unwrap_or("").to_string(),
+                spot: str_at(i, "/InstanceLifecycle") == Some("spot"),
+                os: tag(i, tags::OS_KEY).and_then(Os::from_name),
+                purpose: tag(i, "Purpose").unwrap_or("").to_string(),
+                launched_at: str_at(i, "/LaunchTime").and_then(clock::parse_utc).unwrap_or(0),
+                expires_at: tag(i, "ExpiresAt").and_then(clock::parse_utc),
+                memory_gib: tag(i, tags::MEMORY_KEY).and_then(|m| m.parse().ok()).unwrap_or(0),
+            })
+        })
+        .collect()
+}
+
+/// Project instances in any of `states` (for example `pending,running`).
+pub fn list(ctx: &Ctx, states: &str) -> anyhow::Result<Vec<Builder>> {
+    let value = ctx.aws.json([
+        "ec2",
+        "describe-instances",
+        "--filters",
+        &format!("Name=tag:Project,Values={}", tags::PROJECT),
+        &format!("Name=instance-state-name,Values={states}"),
+    ])?;
+    Ok(parse_instances(&value))
+}
+
+/// Running builders of `os` that may take a run: not an image bake, enough memory, and at least
+/// `min_remaining` seconds before their lifetime ends. Newest first.
+pub fn warm(
+    builders: &[Builder],
+    os: Os,
+    floor_gib: u64,
+    now: u64,
+    min_remaining: u64,
+) -> Vec<Builder> {
+    let mut warm: Vec<Builder> = builders
+        .iter()
+        .filter(|b| b.state == "running" && b.os == Some(os) && b.purpose != "ami")
+        .filter(|b| b.memory_gib >= floor_gib)
+        .filter(|b| b.expires_at.is_some_and(|e| e >= now + min_remaining))
+        .cloned()
+        .collect();
+    warm.sort_by_key(|b| std::cmp::Reverse(b.launched_at));
+    warm
+}
+
+/// What to launch.
+pub struct Launch<'a> {
+    /// OS of the builder.
+    pub os: Os,
+    /// Apply the Windows GPUI memory floor.
+    pub gpui: bool,
+    /// Image to boot.
+    pub image: &'a ami::Image,
+    /// `Purpose` tag.
+    pub purpose: &'a str,
+    /// Lifetime in minutes (the shutdown timer and `ExpiresAt`).
+    pub lifetime_minutes: u32,
+}
+
+/// The `RunInstances` request for one offer.
+pub fn run_instances_request(
+    launch: &Launch<'_>,
+    offer: &Offer,
+    subnet: &str,
+    security_group: &str,
+    instance_profile: &str,
+    spot: bool,
+    now: u64,
+) -> Value {
+    let expires = now + u64::from(launch.lifetime_minutes) * 60;
+    let tags = Tags::new(launch.purpose, Some(expires))
+        .with(tags::OS_KEY, launch.os.name())
+        .with(tags::MEMORY_KEY, &offer.memory_gib.to_string());
+    let mut resources = vec!["instance", "volume", "network-interface"];
+    if spot {
+        resources.push("spot-instances-request");
+    }
+    let mut request = json!({
+        "ImageId": launch.image.id,
+        "InstanceType": offer.itype,
+        "MinCount": 1,
+        "MaxCount": 1,
+        "SubnetId": subnet,
+        "SecurityGroupIds": [security_group],
+        "IamInstanceProfile": {"Name": instance_profile},
+        "InstanceInitiatedShutdownBehavior": "terminate",
+        "MetadataOptions": {"HttpTokens": "required", "HttpEndpoint": "enabled",
+                            "HttpPutResponseHopLimit": 1},
+        "BlockDeviceMappings": [{
+            "DeviceName": launch.image.root_device,
+            "Ebs": {"VolumeSize": launch.os.volume_gib(), "VolumeType": "gp3",
+                    "DeleteOnTermination": true},
+        }],
+        "TagSpecifications": tags.specifications(&resources),
+    });
+    if spot {
+        request["InstanceMarketOptions"] = json!({
+            "MarketType": "spot",
+            "SpotOptions": {"SpotInstanceType": "one-time",
+                            "InstanceInterruptionBehavior": "terminate"},
+        });
+    }
+    request
+}
+
+/// Launches one builder: budget guard, instance choice, spot on up to [`SPOT_ATTEMPTS`] offers,
+/// then on-demand on the best offer.
+pub fn launch(ctx: &Ctx, infra: &Infra, launch: &Launch<'_>) -> anyhow::Result<Builder> {
+    budget::guard(ctx)?;
+    let rows = prices::table(ctx, launch.os, launch.gpui, &infra.zones())?;
+    let offers = prices::eligible(&rows);
+    let Some(best) = offers.first() else {
+        bail!("no eligible instance type for {}", launch.os.name());
+    };
+    let user_data = ArgFile::new(&scripts::user_data(launch.os, launch.lifetime_minutes))?;
+    let mut attempts: Vec<(&Offer, bool)> =
+        offers.iter().take(SPOT_ATTEMPTS).map(|o| (o, true)).collect();
+    attempts.push((best, false));
+    let mut last_error = None;
+    for (offer, spot) in attempts {
+        let subnet = infra.subnet(&offer.zone).context("no subnet for the offer's zone")?;
+        let request = run_instances_request(
+            launch,
+            offer,
+            subnet,
+            &infra.security_group,
+            &ctx.role_name(),
+            spot,
+            clock::now(),
+        );
+        let request = ArgFile::new(&request.to_string())?;
+        let market = if spot { "spot" } else { "on-demand" };
+        println!(
+            "launch: {} {} in {} ({market}, spot price ${:.4}/h)",
+            launch.os.name(),
+            offer.itype,
+            offer.zone,
+            offer.price
+        );
+        // The instance profile can take a few seconds to become usable after `setup`.
+        let mut result = Err(None);
+        for _ in 0..6 {
+            match ctx.aws.json([
+                "ec2",
+                "run-instances",
+                "--cli-input-json",
+                &request.uri(),
+                "--user-data",
+                &user_data.uri(),
+            ]) {
+                Ok(value) => {
+                    result = Ok(value);
+                    break;
+                }
+                Err(error) if error.detail.contains("Invalid IAM Instance Profile") => {
+                    result = Err(Some(error));
+                    std::thread::sleep(Duration::from_secs(10));
+                }
+                Err(error) => {
+                    result = Err(Some(error));
+                    break;
+                }
+            }
+        }
+        match result {
+            Ok(value) => {
+                let id = str_at(&value, "/Instances/0/InstanceId").context("no InstanceId")?;
+                println!("launch: {id}");
+                return Ok(Builder {
+                    id: id.to_string(),
+                    state: "pending".into(),
+                    itype: offer.itype.clone(),
+                    zone: offer.zone.clone(),
+                    spot,
+                    os: Some(launch.os),
+                    purpose: launch.purpose.to_string(),
+                    launched_at: clock::now(),
+                    expires_at: Some(clock::now() + u64::from(launch.lifetime_minutes) * 60),
+                    memory_gib: offer.memory_gib,
+                });
+            }
+            Err(Some(error)) if error.kind == ErrorKind::Capacity => {
+                println!("launch: no capacity: {error}");
+                last_error = Some(error);
+            }
+            Err(Some(error)) => return Err(error.into()),
+            Err(None) => bail!("run-instances was not attempted"),
+        }
+    }
+    Err(last_error.map_or_else(|| anyhow::anyhow!("no launch attempt"), anyhow::Error::from))
+}
+
+/// The state of one project instance (`None` when it is not a project instance).
+pub fn state(ctx: &Ctx, id: &str) -> anyhow::Result<Option<(String, String)>> {
+    let value = ctx.aws.json(["ec2", "describe-instances", "--instance-ids", id])?;
+    let instance = array_at(&value, "/Reservations")
+        .iter()
+        .flat_map(|r| array_at(r, "/Instances"))
+        .find(|i| tags::is_project(i));
+    Ok(instance.map(|i| {
+        let name = str_at(i, "/State/Name").unwrap_or("").to_string();
+        let reason = str_at(i, "/StateReason/Message").unwrap_or("").to_string();
+        (name, reason)
+    }))
+}
+
+/// Waits until SSM reports the instance online; returns the time waited.
+pub fn wait_online(ctx: &Ctx, id: &str, timeout: Duration) -> anyhow::Result<Duration> {
+    let started = Instant::now();
+    let filter = format!("Key=InstanceIds,Values={id}");
+    loop {
+        let info = ctx.aws.json(["ssm", "describe-instance-information", "--filters", &filter])?;
+        if str_at(&info, "/InstanceInformationList/0/PingStatus") == Some("Online") {
+            return Ok(started.elapsed());
+        }
+        if let Some((state, reason)) = state(ctx, id)?
+            && !matches!(state.as_str(), "pending" | "running")
+        {
+            bail!("{id} is {state} before SSM came online ({reason})");
+        }
+        if started.elapsed() > timeout {
+            bail!("{id}: SSM not online after {} s", timeout.as_secs());
+        }
+        std::thread::sleep(Duration::from_secs(10));
+    }
+}
+
+/// Terminates project instances. Each ID is checked for `Project=console` first.
+pub fn terminate(ctx: &Ctx, ids: &[String]) -> anyhow::Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let mut args = vec!["ec2", "describe-instances", "--instance-ids"];
+    args.extend(ids.iter().map(String::as_str));
+    let known: Vec<String> =
+        parse_instances(&ctx.aws.json(args)?).into_iter().map(|b| b.id).collect();
+    for id in ids {
+        if !known.contains(id) {
+            bail!("{id} does not carry Project={}; not terminating it", tags::PROJECT);
+        }
+    }
+    let mut args = vec!["ec2", "terminate-instances", "--instance-ids"];
+    args.extend(ids.iter().map(String::as_str));
+    ctx.aws.json(args)?;
+    Ok(())
+}
+
+/// Sends `script` through SSM; returns the command ID.
+pub fn send(
+    ctx: &Ctx,
+    builder: &Builder,
+    os: Os,
+    script: &str,
+    timeout_secs: u64,
+    comment: &str,
+) -> anyhow::Result<String> {
+    let parameters = json!({
+        "commands": script.lines().collect::<Vec<_>>(),
+        "executionTimeout": [timeout_secs.to_string()],
+    });
+    let parameters = ArgFile::new(&parameters.to_string())?;
+    let output = format!("CloudWatchOutputEnabled=true,CloudWatchLogGroupName={LOG_GROUP}");
+    let value = ctx.aws.json([
+        "ssm",
+        "send-command",
+        "--instance-ids",
+        &builder.id,
+        "--document-name",
+        os.ssm_document(),
+        "--parameters",
+        &parameters.uri(),
+        "--timeout-seconds",
+        "600",
+        "--cloud-watch-output-config",
+        &output,
+        "--comment",
+        comment,
+    ])?;
+    Ok(str_at(&value, "/Command/CommandId").context("no CommandId")?.to_string())
+}
+
+/// How a command ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// The command ran to an end: its SSM status and exit code.
+    Finished {
+        /// SSM status (`Success`, `Failed`, `TimedOut`, `Cancelled`).
+        status: String,
+        /// The script's exit code (-1 when it did not run).
+        code: i32,
+    },
+    /// The builder went away (spot interruption, idle shutdown race, or termination).
+    Lost(String),
+}
+
+/// SSM invocation statuses after which nothing changes.
+fn terminal(status: &str) -> bool {
+    matches!(status, "Success" | "Failed" | "TimedOut" | "Cancelled")
+}
+
+/// Follows a command: prints its output as it arrives (and writes it to `log`), and returns
+/// when it ends or the builder goes away.
+pub fn follow(
+    ctx: &Ctx,
+    builder: &Builder,
+    command_id: &str,
+    log: &mut dyn std::io::Write,
+) -> anyhow::Result<Outcome> {
+    let mut streams = LogStreams::new(command_id, &builder.id);
+    let mut last_state_check = Instant::now();
+    loop {
+        streams.poll(ctx, log)?;
+        let invocation = match ctx.aws.json([
+            "ssm",
+            "get-command-invocation",
+            "--command-id",
+            command_id,
+            "--instance-id",
+            &builder.id,
+        ]) {
+            Ok(value) => value,
+            Err(error) if error.kind == ErrorKind::NotFound => Value::Null,
+            Err(error) => return Err(error.into()),
+        };
+        let status = str_at(&invocation, "/Status").unwrap_or("Pending").to_string();
+        if terminal(&status) {
+            streams.drain(ctx, log)?;
+            let details = str_at(&invocation, "/StatusDetails").unwrap_or("");
+            let code = invocation.get("ResponseCode").and_then(Value::as_i64).unwrap_or(-1);
+            if status != "Success" && code == -1 {
+                if let Some((state, reason)) = state(ctx, &builder.id)?
+                    && state != "running"
+                {
+                    return Ok(Outcome::Lost(format!("{state}: {reason}")));
+                }
+                if matches!(details, "Undeliverable" | "Terminated" | "DeliveryTimedOut") {
+                    return Ok(Outcome::Lost(details.to_string()));
+                }
+            }
+            let code = i32::try_from(code).unwrap_or(-1);
+            return Ok(Outcome::Finished { status, code });
+        }
+        if last_state_check.elapsed() > Duration::from_secs(30) {
+            last_state_check = Instant::now();
+            if let Some((state, reason)) = state(ctx, &builder.id)?
+                && state != "running"
+            {
+                streams.drain(ctx, log)?;
+                return Ok(Outcome::Lost(format!("{state}: {reason}")));
+            }
+        }
+        std::thread::sleep(Duration::from_secs(4));
+    }
+}
+
+/// The CloudWatch log streams of one command invocation (stdout and stderr).
+struct LogStreams {
+    prefix: String,
+    streams: Vec<(String, Option<String>)>,
+}
+
+impl LogStreams {
+    fn new(command_id: &str, instance: &str) -> LogStreams {
+        LogStreams { prefix: format!("{command_id}/{instance}/"), streams: Vec::new() }
+    }
+
+    /// Prints the events that arrived since the last poll.
+    fn poll(&mut self, ctx: &Ctx, log: &mut dyn std::io::Write) -> anyhow::Result<usize> {
+        let found = ctx.aws.json([
+            "logs",
+            "describe-log-streams",
+            "--log-group-name",
+            LOG_GROUP,
+            "--log-stream-name-prefix",
+            &self.prefix,
+        ])?;
+        for stream in array_at(&found, "/logStreams") {
+            if let Some(name) = str_at(stream, "/logStreamName")
+                && !self.streams.iter().any(|(known, _)| known == name)
+            {
+                self.streams.push((name.to_string(), None));
+            }
+        }
+        let mut printed = 0;
+        for (name, token) in &mut self.streams {
+            loop {
+                let mut args = vec![
+                    "logs",
+                    "get-log-events",
+                    "--log-group-name",
+                    LOG_GROUP,
+                    "--log-stream-name",
+                    name.as_str(),
+                    "--start-from-head",
+                ];
+                if let Some(token) = token.as_deref() {
+                    args.extend(["--next-token", token]);
+                }
+                let page = ctx.aws.json(args)?;
+                let events = array_at(&page, "/events");
+                let mut out = std::io::stdout().lock();
+                for event in events {
+                    let message = str_at(event, "/message").unwrap_or("");
+                    let line = if message.ends_with('\n') {
+                        message.to_string()
+                    } else {
+                        format!("{message}\n")
+                    };
+                    out.write_all(line.as_bytes())?;
+                    log.write_all(line.as_bytes())?;
+                }
+                out.flush()?;
+                printed += events.len();
+                let next = str_at(&page, "/nextForwardToken").map(str::to_string);
+                let done = events.is_empty() || next == *token;
+                *token = next;
+                if done {
+                    break;
+                }
+            }
+        }
+        Ok(printed)
+    }
+
+    /// Polls until the output has stopped arriving (CloudWatch lags the command's end).
+    fn drain(&mut self, ctx: &Ctx, log: &mut dyn std::io::Write) -> anyhow::Result<()> {
+        let started = Instant::now();
+        let mut quiet = 0;
+        while quiet < 2 && started.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_secs(4));
+            if self.poll(ctx, log)? == 0 && !self.streams.is_empty() {
+                quiet += 1;
+            } else {
+                quiet = 0;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Arguments for `cargo xtask remote launch`.
+#[derive(clap::Args, Debug)]
+pub struct LaunchArgs {
+    /// OS of the builder.
+    #[arg(long, value_enum)]
+    os: Os,
+    /// Apply the Windows GPUI memory floor (32 GiB).
+    #[arg(long)]
+    gpui: bool,
+    /// Lifetime in minutes: the builder powers itself off (and is terminated) by then.
+    #[arg(long, default_value_t = scripts::MAX_LIFETIME_MINUTES,
+          value_parser = clap::value_parser!(u32).range(i64::from(scripts::MIN_LIFETIME_MINUTES)..=i64::from(scripts::MAX_LIFETIME_MINUTES)))]
+    lifetime: u32,
+    /// `Purpose` tag (a work-package ID); default `builder`.
+    #[arg(long, value_name = "WP")]
+    wp: Option<String>,
+    /// Wait until SSM reports the builder online and print the boot-to-ready time.
+    #[arg(long)]
+    wait: bool,
+}
+
+/// Runs `cargo xtask remote launch`: an idle builder, kept only by its own timers (and
+/// terminated by `sweep`, which treats a builder without a lease as idle).
+pub fn launch_command(ctx: &Ctx, args: LaunchArgs) -> anyhow::Result<()> {
+    let purpose = args.wp.as_deref().unwrap_or("builder");
+    if !tags::valid_purpose(purpose) {
+        bail!("--wp: letters, digits, and '-' only");
+    }
+    let infra = Infra::lookup(ctx)?;
+    let image = ami::current(ctx, args.os)?.with_context(|| {
+        format!("no image for {0}; run `cargo xtask remote ami build --os {0}`", args.os.name())
+    })?;
+    let launch_spec = Launch {
+        os: args.os,
+        gpui: args.gpui,
+        image: &image,
+        purpose,
+        lifetime_minutes: args.lifetime,
+    };
+    let started = Instant::now();
+    let builder = launch(ctx, &infra, &launch_spec)?;
+    println!(
+        "launched {} ({}, {}), self-destructs by {}",
+        builder.id,
+        builder.itype,
+        if builder.spot { "spot" } else { "on-demand" },
+        builder.expires_at.map(clock::format_utc).unwrap_or_default()
+    );
+    if args.wait {
+        wait_online(ctx, &builder.id, Duration::from_secs(20 * 60))?;
+        println!("ready: SSM online {} s after the launch request", started.elapsed().as_secs());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn image() -> ami::Image {
+        ami::Image {
+            id: "ami-1".into(),
+            name: "console-linux-arm64-x".into(),
+            os: Some(Os::LinuxArm64),
+            created_at: 0,
+            state: "available".into(),
+            root_device: "/dev/sda1".into(),
+            snapshots: vec![],
+        }
+    }
+
+    fn offer() -> Offer {
+        Offer {
+            itype: "c7g.4xlarge".into(),
+            zone: "z-a".into(),
+            price: 0.07,
+            vcpus: 16,
+            memory_gib: 32,
+        }
+    }
+
+    #[test]
+    fn launches_terminate_on_shutdown_require_imdsv2_and_tag_everything() {
+        let image = image();
+        let launch = Launch {
+            os: Os::LinuxArm64,
+            gpui: false,
+            image: &image,
+            purpose: "M0-03",
+            lifetime_minutes: 10,
+        };
+        let request = run_instances_request(&launch, &offer(), "subnet-1", "sg-1", "role", true, 0);
+        assert_eq!(request["InstanceInitiatedShutdownBehavior"], "terminate");
+        assert_eq!(request["MetadataOptions"]["HttpTokens"], "required");
+        assert_eq!(request["SecurityGroupIds"], json!(["sg-1"]));
+        assert!(request.get("KeyName").is_none());
+        let disks = request["BlockDeviceMappings"].as_array().unwrap();
+        assert_eq!(disks.len(), 1);
+        assert_eq!(disks[0]["Ebs"]["DeleteOnTermination"], true);
+        assert_eq!(disks[0]["Ebs"]["VolumeType"], "gp3");
+        assert_eq!(request["InstanceMarketOptions"]["MarketType"], "spot");
+        let specs = request["TagSpecifications"].as_array().unwrap();
+        let types: Vec<&str> = specs.iter().map(|s| s["ResourceType"].as_str().unwrap()).collect();
+        assert_eq!(types, ["instance", "volume", "network-interface", "spot-instances-request"]);
+        let tags = specs[0]["Tags"].to_string();
+        for needle in [
+            r#"{"Key":"Project","Value":"console"}"#,
+            r#"{"Key":"Owner","Value":"console-orchestrator"}"#,
+            r#"{"Key":"Purpose","Value":"M0-03"}"#,
+            r#"{"Key":"ExpiresAt","Value":"1970-01-01T00:10:00Z"}"#,
+            r#"{"Key":"ConsoleOs","Value":"linux-arm64"}"#,
+            r#"{"Key":"ConsoleMemGiB","Value":"32"}"#,
+        ] {
+            assert!(tags.contains(needle), "{needle} in {tags}");
+        }
+        let on_demand = run_instances_request(&launch, &offer(), "s", "g", "r", false, 0);
+        assert!(on_demand.get("InstanceMarketOptions").is_none());
+        assert_eq!(on_demand["TagSpecifications"].as_array().unwrap().len(), 3);
+    }
+
+    fn builder(id: &str, os: Os, purpose: &str, launched: u64, expires: u64, gib: u64) -> Builder {
+        Builder {
+            id: id.into(),
+            state: "running".into(),
+            itype: "c6i.2xlarge".into(),
+            zone: "z".into(),
+            spot: true,
+            os: Some(os),
+            purpose: purpose.into(),
+            launched_at: launched,
+            expires_at: Some(expires),
+            memory_gib: gib,
+        }
+    }
+
+    #[test]
+    fn warm_builders_must_match_the_os_floor_and_remaining_lifetime() {
+        let all = vec![
+            builder("old", Os::Windows, "builder", 10, 20_000, 16),
+            builder("new", Os::Windows, "M1-02", 20, 20_000, 32),
+            builder("bake", Os::Windows, "ami", 30, 20_000, 32),
+            builder("linux", Os::LinuxArm64, "builder", 40, 20_000, 32),
+            builder("dying", Os::Windows, "builder", 50, 1_000, 32),
+        ];
+        let ids = |list: Vec<Builder>| list.into_iter().map(|b| b.id).collect::<Vec<_>>();
+        assert_eq!(ids(warm(&all, Os::Windows, 16, 0, 3600)), ["new", "old"]);
+        assert_eq!(ids(warm(&all, Os::Windows, 32, 0, 3600)), ["new"]);
+        assert!(warm(&all, Os::Windows, 16, 17_000, 3600).is_empty());
+    }
+
+    #[test]
+    fn only_project_instances_are_parsed() {
+        let value = json!({"Reservations": [{"Instances": [
+            {"InstanceId": "i-ours", "State": {"Name": "running"}, "InstanceType": "c7g.4xlarge",
+             "Placement": {"AvailabilityZone": "z-a"}, "InstanceLifecycle": "spot",
+             "LaunchTime": "2026-11-15T19:04:05+00:00",
+             "Tags": [{"Key": "Project", "Value": "console"},
+                      {"Key": "ConsoleOs", "Value": "linux-arm64"},
+                      {"Key": "ExpiresAt", "Value": "2026-11-15T22:04:05Z"},
+                      {"Key": "ConsoleMemGiB", "Value": "32"}]},
+            {"InstanceId": "i-theirs", "State": {"Name": "running"}, "Tags": []}
+        ]}]});
+        let parsed = parse_instances(&value);
+        assert_eq!(parsed.len(), 1);
+        let b = &parsed[0];
+        assert_eq!(
+            (b.id.as_str(), b.spot, b.os, b.memory_gib),
+            ("i-ours", true, Some(Os::LinuxArm64), 32)
+        );
+        assert_eq!(b.expires_at, Some(b.launched_at + 3 * 3600));
+    }
+
+    #[test]
+    fn only_final_ssm_statuses_end_the_wait() {
+        for status in ["Success", "Failed", "TimedOut", "Cancelled"] {
+            assert!(terminal(status));
+        }
+        for status in ["Pending", "InProgress", "Delayed", "Cancelling"] {
+            assert!(!terminal(status));
+        }
+    }
+}
