@@ -65,6 +65,8 @@ impl From<Cli> for AppOptions {
             placement,
             daemon,
             data_dir: cli.data_dir,
+            // Detected in `main`, not a flag.
+            shell: None,
         }
     }
 }
@@ -76,11 +78,11 @@ fn main() -> anyhow::Result<()> {
     if let Some(code) = console_platform::spawn::broker_helper_main() {
         std::process::exit(code);
     }
-    let options = AppOptions::from(Cli::parse());
+    let mut options = AppOptions::from(Cli::parse());
     if options.daemon != DaemonLaunch::Offline {
         // The window's terminal runs the user's default profile's shell (spec §4.1, §10.5).
         // Detection reads files and the registry only; it starts nothing.
-        console_ui::daemon::set_default_shell(default_shell(&console_platform::profiles::detect()));
+        options.shell = default_shell(&console_platform::profiles::detect());
     }
     console_ui::run(options).context("Console could not start its window")
 }
@@ -158,6 +160,7 @@ mod tests {
                 placement: WindowPlacement::Default,
                 daemon: DaemonLaunch::Autostart,
                 data_dir: None,
+                shell: None,
             }
         );
         assert_eq!(AppOptions::default().daemon, DaemonLaunch::Offline);

@@ -23,15 +23,15 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use console_domain::{BlockId, DocumentId};
 use gpui::{AppContext as _, Context, Entity, Subscription, Task, WeakEntity};
 
 use super::link::Connector;
 use super::status::DaemonStatus;
-use super::terminal::{Command, TerminalShown, ToView};
+use super::terminal::{Command, Control, TerminalShown, ToView};
 use super::toy::ToyState;
 use super::transport::{COMMAND_QUEUE, DaemonTransport};
 use super::watch;
@@ -83,6 +83,8 @@ pub struct DaemonConnection {
     shown: Projection,
     pub(crate) ui: Rc<UiShared>,
     commands: async_channel::Sender<Command>,
+    /// Control requests that must not be lost to a full queue; see [Control].
+    control: Arc<Mutex<Control>>,
     view: Option<AttachedView>,
     /// The connection worker. Dropping the task stops it and closes the connection.
     _worker: Task<()>,
@@ -106,10 +108,12 @@ impl DaemonConnection {
         let (to_view, messages) = async_channel::bounded(VIEW_QUEUE);
         let (wake, wakes) = async_channel::bounded(1);
         let queued_input = Arc::new(AtomicUsize::new(0));
+        let control = Arc::new(Mutex::new(Control::default()));
         let channels = Channels {
             commands: command_receiver,
             to_view,
             queued_input: Arc::clone(&queued_input),
+            control: Arc::clone(&control),
         };
         let executor = cx.background_executor().clone();
         let worker = cx.background_spawn(worker::run(connector, executor, sender, channels));
@@ -162,6 +166,7 @@ impl DaemonConnection {
             shown,
             ui,
             commands,
+            control,
             view: None,
             _worker: worker,
             _updates: updates,
@@ -226,7 +231,7 @@ impl DaemonConnection {
             SessionViewEvent::ResetConnection { reason } => {
                 tracing::debug!(%reason, "the session view asks for a new connection");
                 let epoch = this.ui.epoch.get();
-                let _ = this.commands.try_send(Command::Resync { epoch });
+                this.control(|control| control.resync(epoch));
             }
         });
         self.view = Some(AttachedView { document, view: view.downgrade(), _events: events });
@@ -236,8 +241,15 @@ impl DaemonConnection {
     /// ended ([`TerminalShown::offers_new_session`]). Anything else is ignored.
     pub fn start_new_session(&mut self) {
         if self.terminal().is_some_and(TerminalShown::offers_new_session) {
-            let _ = self.commands.try_send(Command::NewSession);
+            self.control(Control::new_session);
         }
+    }
+
+    /// Records a control request and wakes the worker. A full queue loses the wake-up, not
+    /// the request: the worker takes the requests on every turn of its loop.
+    fn control(&self, request: impl FnOnce(&mut Control)) {
+        request(&mut self.control.lock().unwrap_or_else(PoisonError::into_inner));
+        let _ = self.commands.try_send(Command::Wake);
     }
 
     /// The block actions the session view sent since the last call, in order, with the

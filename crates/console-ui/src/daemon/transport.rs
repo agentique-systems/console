@@ -7,9 +7,10 @@
 //! # The overflow rule
 //!
 //! The queue holds [`COMMAND_QUEUE`] commands. **Input may fill only [`INPUT_SLOTS`] of them,
-//! and only [`QUEUED_INPUT_BYTES`] bytes** (one input of any size is taken into an empty
-//! queue); the rest is kept for the requests of the document model, of which the model has
-//! only a bounded number under way (one subscription, its row fetches and window requests).
+//! and only [`QUEUED_INPUT_BYTES`] bytes**, an input counting with all its parts of
+//! [`INPUT_CHUNK`] bytes (a paste is taken whole or refused whole); the rest is kept for the
+//! requests of the document model, of which the model has only a bounded number under way
+//! (one subscription, its row fetches and window requests).
 //! Input beyond that is **refused, visibly**: it is not sent, the window's refusal count rises
 //! and the status line says how many inputs were not typed. Input is never dropped without
 //! that, and input that was taken is never reordered. A document request that finds no room
@@ -26,7 +27,7 @@ use std::sync::atomic::Ordering;
 use console_domain::DocumentId;
 
 use super::connection::UiShared;
-use super::terminal::Command;
+use super::terminal::{Command, INPUT_CHUNK};
 use crate::session::{SessionRequest, SessionTransport};
 
 /// Commands the queue from the window to the connection worker holds *(tunable)*.
@@ -36,8 +37,7 @@ pub const COMMAND_QUEUE: usize = 512;
 /// requests of the document model.
 pub const INPUT_SLOTS: usize = 448;
 
-/// Bytes of input the queue holds *(tunable)*. A larger input is taken into a queue that
-/// holds no input.
+/// Bytes of input the queue holds *(tunable)*: also the largest paste that is typed.
 pub const QUEUED_INPUT_BYTES: usize = 8 * 1024 * 1024;
 
 /// Block actions waiting for the window *(tunable)*; one click is one action.
@@ -57,30 +57,40 @@ impl DaemonTransport {
         self.ui.wake();
     }
 
+    /// Takes one input whole or refuses it whole: it is cut into parts of at most
+    /// [`INPUT_CHUNK`] bytes, and all parts must fit the input slots and bytes that are left.
+    /// A paste larger than the budget is never typed in part.
     fn send_input(&self, bytes: Vec<u8>) {
         let len = bytes.len();
+        let parts = len.div_ceil(INPUT_CHUNK).max(1);
         let queued = self.ui.queued_input.load(Ordering::SeqCst);
-        let full = self.commands.len() >= INPUT_SLOTS
-            || (queued > 0 && queued.saturating_add(len) > QUEUED_INPUT_BYTES);
-        if full {
+        let fits = self.commands.len().saturating_add(parts) <= INPUT_SLOTS
+            && queued.saturating_add(len) <= QUEUED_INPUT_BYTES;
+        if !fits {
             tracing::debug!(bytes = len, "input refused: the queue to the daemon is full");
             self.refuse_input();
             return;
         }
-        self.ui.queued_input.fetch_add(len, Ordering::SeqCst);
-        let command = Command::View {
-            document: self.document,
-            epoch: self.ui.epoch.get(),
-            request: SessionRequest::Input(bytes),
+        let epoch = self.ui.epoch.get();
+        let chunks: Vec<Vec<u8>> = if bytes.len() <= INPUT_CHUNK {
+            vec![bytes]
+        } else {
+            bytes.chunks(INPUT_CHUNK).map(<[u8]>::to_vec).collect()
         };
-        if let Err(error) = self.commands.try_send(command) {
-            let _ = self.ui.queued_input.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
-                Some(left.saturating_sub(len))
-            });
-            if error.is_full() {
-                self.refuse_input();
+        for part in chunks {
+            let part_len = part.len();
+            self.ui.queued_input.fetch_add(part_len, Ordering::SeqCst);
+            let request = SessionRequest::Input(part);
+            let command = Command::View { document: self.document, epoch, request };
+            // The room was checked above and only the worker takes from the queue meanwhile,
+            // so this fails only when the window is closing (the worker is gone).
+            if self.commands.try_send(command).is_err() {
+                let _ =
+                    self.ui.queued_input.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                        Some(left.saturating_sub(part_len))
+                    });
+                return;
             }
-            // Closed: the window is closing; nobody is left to tell.
         }
     }
 }

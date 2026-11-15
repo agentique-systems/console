@@ -845,8 +845,6 @@ fn requests_of_a_connection_that_is_gone_are_not_sent() {
         document_id: info.document.unwrap().to_bytes().to_vec(),
         ..Default::default()
     });
-    // Epoch 0 is older than the reset of the attach (epoch 1).
-    terminal.on_command(view_command(&info, 0, SessionRequest::Document(fetch.clone())), &link);
     // Another document.
     let other = Command::View {
         document: DocumentId::new(),
@@ -858,6 +856,79 @@ fn requests_of_a_connection_that_is_gone_are_not_sent() {
     terminal.on_disconnected();
     terminal.on_command(view_command(&info, 1, SessionRequest::Document(fetch.clone())), &link);
     assert!(link.calls().is_empty(), "{:?}", link.calls());
+
+    // Attached again (epoch 2): requests stamped before the reset are of the old connection.
+    terminal.on_connected(&DaemonIdentity {
+        version: String::new(),
+        pid: 1,
+        dies_with_launcher: false,
+        instance: Some([1; 16]),
+    });
+    terminal.on_stream(StreamItem::Sessions(vec![info.clone()]), &link);
+    terminal.take_step();
+    for stale in [0, 1] {
+        terminal
+            .on_command(view_command(&info, stale, SessionRequest::Document(fetch.clone())), &link);
+    }
+    assert!(link.calls().is_empty(), "{:?}", link.calls());
+    terminal.on_command(view_command(&info, 2, SessionRequest::Document(fetch.clone())), &link);
+    assert_eq!(link.calls(), [Call::Document(fetch)]);
+}
+
+/// Review finding 1: the view of a new session may be made before or after the window learns
+/// the session's epoch (two queues, either order). Its first subscribe is sent either way.
+#[test]
+fn the_first_subscribe_of_a_new_view_is_sent_whichever_queue_comes_first() {
+    for stamp in [0, 1] {
+        let link = Recorder::new();
+        let info = session_info(80, 24);
+        let mut terminal = attached(&link, &info, 1);
+        let subscribe = Request::Subscribe(pb::DocumentSubscribeRequest {
+            document_id: info.document.unwrap().to_bytes().to_vec(),
+            ..Default::default()
+        });
+        // `stamp` 0: the view was made before the reset of epoch 1 reached the window.
+        terminal.on_command(
+            view_command(&info, stamp, SessionRequest::Document(subscribe.clone())),
+            &link,
+        );
+        assert_eq!(link.calls(), [Call::Document(subscribe)], "stamp {stamp}");
+    }
+    // A second session: its view may still carry the first session's epoch.
+    let link = Recorder::new();
+    let first = session_info(80, 24);
+    let mut terminal = attached(&link, &first, 1);
+    terminal.on_stream(
+        StreamItem::Session(Box::new(SessionInfo {
+            state: Wire::Known(pb::SessionState::Exited),
+            ..first.clone()
+        })),
+        &link,
+    );
+    terminal.on_command(Command::NewSession, &link);
+    assert!(terminal.take_step().create.is_some());
+    let second = session_info(80, 24);
+    terminal.on_created(Ok(second.clone()), &link);
+    terminal.take_step();
+    let subscribe = Request::Subscribe(pb::DocumentSubscribeRequest {
+        document_id: second.document.unwrap().to_bytes().to_vec(),
+        ..Default::default()
+    });
+    terminal
+        .on_command(view_command(&second, 1, SessionRequest::Document(subscribe.clone())), &link);
+    assert_eq!(link.calls(), [Call::Document(subscribe)]);
+}
+
+/// Review finding 4: control requests are kept when the queue is full, and taken once.
+#[test]
+fn control_requests_survive_a_full_queue() {
+    let mut control = super::terminal::Control::default();
+    control.new_session();
+    control.resync(3);
+    control.new_session();
+    let taken = control.take();
+    assert!(matches!(taken.as_slice(), [Command::NewSession, Command::Resync { epoch: 3 }]));
+    assert!(control.take().is_empty(), "each is taken once");
 }
 
 #[test]
@@ -958,7 +1029,7 @@ fn input_the_daemon_refuses_is_counted_and_a_timeout_reconnects() {
         &link,
     );
     assert_eq!(terminal.shown().refused_inputs, 1);
-    assert!(session_label(&terminal.shown()).ends_with("1 inputs not typed"));
+    assert!(session_label(&terminal.shown()).ends_with("1 input not typed"));
     terminal.on_input_reply(
         InputReply {
             key: keys[1],
@@ -1122,14 +1193,37 @@ fn input_beyond_the_queue_bound_is_refused_visibly_and_never_dropped_silently() 
     }
     assert_eq!(ui.queued_input.load(Ordering::SeqCst), INPUT_SLOTS, "bytes are accounted");
 
-    // Too many bytes: refused while input waits, taken into an empty queue whatever its size.
+    // One paste counts with all its parts: larger than the byte budget, it is refused whole,
+    // even by an empty queue.
     while receiver.try_recv().is_ok() {}
     ui.queued_input.store(0, Ordering::SeqCst);
     transport.send(SessionRequest::Input(vec![0; QUEUED_INPUT_BYTES + 1]));
-    assert_eq!(receiver.len(), 1, "one large input fits an empty queue");
-    transport.send(SessionRequest::Input(vec![1]));
-    assert_eq!(receiver.len(), 1);
+    assert_eq!(receiver.len(), 0, "nothing of a paste over the budget is typed");
     assert_eq!(ui.refused.get(), 11);
+    // Exactly the budget: taken, in parts of at most `INPUT_CHUNK`, in order.
+    let paste: Vec<u8> = (0..QUEUED_INPUT_BYTES).map(|n| (n % 251) as u8).collect();
+    transport.send(SessionRequest::Input(paste.clone()));
+    assert_eq!(receiver.len(), QUEUED_INPUT_BYTES / INPUT_CHUNK);
+    assert_eq!(ui.queued_input.load(Ordering::SeqCst), QUEUED_INPUT_BYTES);
+    // The budget is used up: one more byte is refused.
+    transport.send(SessionRequest::Input(vec![1]));
+    assert_eq!(ui.refused.get(), 12);
+    let mut taken = Vec::new();
+    while let Ok(Command::View { request: SessionRequest::Input(part), .. }) = receiver.try_recv() {
+        assert!(part.len() <= INPUT_CHUNK);
+        taken.extend(part);
+    }
+    assert_eq!(taken, paste);
+    // The slots bind too: a paste of nine parts does not fit eight free slots.
+    ui.queued_input.store(0, Ordering::SeqCst);
+    for _ in 0..INPUT_SLOTS - 8 {
+        transport.send(SessionRequest::Input(vec![2]));
+    }
+    transport.send(SessionRequest::Input(vec![3; INPUT_CHUNK * 8 + 1]));
+    assert_eq!(receiver.len(), INPUT_SLOTS - 8);
+    assert_eq!(ui.refused.get(), 13);
+    transport.send(SessionRequest::Input(vec![3; INPUT_CHUNK * 8]));
+    assert_eq!(receiver.len(), INPUT_SLOTS, "eight parts fit eight slots");
 
     // Actions go to the window, not to the daemon; dropping the transport unsubscribes.
     while receiver.try_recv().is_ok() {}
@@ -1268,6 +1362,9 @@ fn the_window_creates_a_session_shows_it_and_subscribes(cx: &mut TestAppContext)
     assert!(cx.debug_bounds(a11y_id::SESSION).is_some(), "the pane is painted");
     assert!(cx.debug_bounds(a11y_id::SESSION_STATUS).is_some());
     assert_eq!(cx.debug_bounds(a11y_id::NEW_SESSION), None);
+    // Review finding 2: the toy is followed but not drawn above the terminal.
+    assert_eq!(cx.debug_bounds(a11y_id::TOY), None);
+    assert_eq!(shown(window, &cx).toy, "Toy resource: value 0, sequence 0");
 }
 
 /// Required: ordered delivery to the view.
@@ -1393,7 +1490,7 @@ fn a_new_daemon_shows_the_session_as_lost_and_offers_a_new_one(cx: &mut TestAppC
     cx.simulate_keystrokes("x");
     cx.run_until_parked();
     assert!(
-        session_text(window, &cx).ends_with("1 inputs not typed"),
+        session_text(window, &cx).ends_with("1 input not typed"),
         "{}",
         session_text(window, &cx)
     );
@@ -1406,6 +1503,34 @@ fn a_new_daemon_shows_the_session_as_lost_and_offers_a_new_one(cx: &mut TestAppC
     assert_ne!(new_document, old_document);
     let shown_document = view(window, &cx).read_with(&cx, |view, _| view.document().document());
     assert_eq!(shown_document, new_document, "the window shows the new session");
+    assert!(!shown(window, &cx).offer_new_session);
+}
+
+/// Review finding 4: "start a new session" is not lost to a full queue.
+#[gpui::test]
+fn a_new_session_asked_for_while_the_queue_is_full_is_started(cx: &mut TestAppContext) {
+    let daemon = FakeDaemon::new();
+    let (window, mut cx) = open(cx, &daemon);
+    let document = daemon.session().document.unwrap();
+    daemon.restart();
+    cx.run_until_parked();
+    assert!(shown(window, &cx).offer_new_session);
+
+    // The daemon goes away; while the worker waits to connect, nothing drains the queue.
+    daemon.lock().accept = false;
+    daemon.close_links("the daemon closed the connection");
+    cx.run_until_parked();
+    let connection = window.read_with(&cx, |root, _| root.connection().cloned()).unwrap().unwrap();
+    let mut transport = connection.read_with(&cx, |connection, _| connection.transport(document));
+    for _ in 0..COMMAND_QUEUE {
+        transport.send(SessionRequest::Resize { cols: 90, rows: 20 });
+    }
+    window.update(&mut cx, |root, _, cx| root.start_new_session(cx)).unwrap();
+    drop(transport);
+
+    daemon.lock().accept = true;
+    pass(&cx, RECONNECT_DELAY_CAP);
+    assert_eq!(daemon.creates().len(), 2, "the request was kept and carried out");
     assert!(!shown(window, &cx).offer_new_session);
 }
 
@@ -1519,4 +1644,19 @@ fn a_rerun_types_the_command_without_submitting_it(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let typed: Vec<u8> = daemon.inputs().into_iter().flat_map(|(_, bytes)| bytes).collect();
     assert_eq!(typed, b"make test", "typed as it is, without a line end");
+
+    // Copying says so, and the notice goes away by itself (review finding 5).
+    connection.update(&mut cx, |connection, _| {
+        connection.ui.actions.borrow_mut().push_back((document, id, BlockAction::CopyCommand));
+        connection.ui.wake();
+    });
+    cx.run_until_parked();
+    assert!(
+        session_text(window, &cx).ends_with("; command copied"),
+        "{}",
+        session_text(window, &cx)
+    );
+    assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(), Some("make test"));
+    pass(&cx, crate::root::NOTICE_TIME);
+    assert!(!session_text(window, &cx).contains("copied"), "{}", session_text(window, &cx));
 }

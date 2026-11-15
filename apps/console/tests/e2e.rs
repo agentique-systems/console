@@ -4,10 +4,11 @@
 //! Real `consoled.exe`, real `console.exe`, a real window, read from outside through UI
 //! Automation:
 //!
-//! 1. a daemon is running; the window connects and shows its version, its PID and a ticking
-//!    toy resource;
+//! 1. a daemon is running; the window connects, shows its version and its PID, and follows a
+//!    ticking toy resource it created (read from the daemon: a window with a terminal session
+//!    does not draw the toy, WP M1-26);
 //! 2. the daemon is asked to stop (a `DaemonStop` request); the window shows that it lost the
-//!    connection, starts a new daemon by itself, and shows that one and a ticking resource;
+//!    connection, starts a new daemon by itself, shows that one, and creates a resource there;
 //! 3. the window is closed; the daemon it started is still alive and its resource still ticks;
 //! 4. that daemon is asked to stop, and nothing of this run is left.
 //!
@@ -255,10 +256,6 @@ mod real {
             at_ms: u64,
             text: String,
         },
-        Toy {
-            at_ms: u64,
-            text: String,
-        },
         Foreground,
         Closed,
         Error(String),
@@ -277,7 +274,6 @@ mod real {
                 primary_display: text(4) != "primary_display=False",
             },
             "STATUS" => Line::Status { at_ms: at(1), text: text(2) },
-            "TOY" => Line::Toy { at_ms: at(1), text: text(2) },
             "FOREGROUND" => Line::Foreground,
             "CLOSED" => Line::Closed,
             "ERROR" => Line::Error(text(1)),
@@ -372,32 +368,25 @@ mod real {
         status.rsplit_once("PID ")?.1.trim_end_matches(')').parse().ok()
     }
 
-    /// `S` in `Toy resource: value V, sequence S`, only while the value is live.
-    fn live_sequence(toy: &str) -> Option<u64> {
-        if toy.ends_with("(last known)") {
-            return None;
-        }
-        toy.rsplit_once("sequence ")?.1.parse().ok()
-    }
-
-    /// Waits until the toy resource has been seen live at three sequence numbers, each one
-    /// more than the one before. Returns the first live sequence number that was seen at all
-    /// and the last one: the value is followed event by event, not a picture of an old one.
-    fn wait_for_ticks(probe: &mut Probe, what: &str) -> (u64, u64) {
+    /// Waits until the daemon has exactly one toy resource (the window's) and it has ticked
+    /// twice more since the first look. Read from the daemon through `control`: a window with
+    /// a terminal session follows the toy but does not draw it (WP M1-26). Returns the first
+    /// and the last sequence number seen.
+    fn wait_for_ticks(control: &Client, what: &str) -> (u64, u64) {
+        let deadline = Instant::now() + STEP;
         let mut first: Option<u64> = None;
-        let mut run: Vec<u64> = Vec::new();
-        probe.wait(what, |line| {
-            let Line::Toy { text, .. } = line else { return None };
-            let sequence = live_sequence(text)?;
-            let first = *first.get_or_insert(sequence);
-            match run.last() {
-                Some(last) if sequence == last + 1 => run.push(sequence),
-                Some(last) if sequence == *last => {}
-                // The first value, or a run that was broken: start counting here.
-                _ => run = vec![sequence],
+        loop {
+            if let Ok(list) = control.toy_list()
+                && let [toy] = list.as_slice()
+            {
+                let first = *first.get_or_insert(toy.last_seq);
+                if toy.last_seq >= first + 2 {
+                    return (first, toy.last_seq);
+                }
             }
-            (run.len() >= 3).then_some((first, sequence))
-        })
+            assert!(Instant::now() < deadline, "no {what} within {STEP:?}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
     // --- the helpers above, without a window -------------------------------------------------
@@ -436,10 +425,8 @@ mod real {
             parse("STATUS\t1700000000123\tDaemon: connecting"),
             Line::Status { at_ms: 1_700_000_000_123, text: "Daemon: connecting".to_owned() }
         );
-        assert_eq!(
-            parse("TOY\t5\tToy resource: none"),
-            Line::Toy { at_ms: 5, text: "Toy resource: none".to_owned() }
-        );
+        // A window with a terminal session draws no toy line; the run reads the daemon.
+        assert_eq!(parse("TOY\t5\tToy resource: none"), Line::Other);
         assert_eq!(parse("FOREGROUND\t5"), Line::Foreground);
         assert_eq!(parse("CLOSED\t5"), Line::Closed);
         assert_eq!(parse("ERROR\tno window"), Line::Error("no window".to_owned()));
@@ -451,9 +438,6 @@ mod real {
     fn status_and_toy_texts_are_read() {
         assert_eq!(pid_in("Daemon: connected (version 0.1.0, PID 4242)"), Some(4242));
         assert_eq!(pid_in("Daemon: connecting"), None);
-        assert_eq!(live_sequence("Toy resource: value 7, sequence 9"), Some(9));
-        assert_eq!(live_sequence("Toy resource: value 7, sequence 9 (last known)"), None);
-        assert_eq!(live_sequence("Toy resource: none"), None);
     }
 
     pub(super) fn run() {
@@ -569,7 +553,7 @@ mod real {
             _ => None,
         });
         assert_eq!(pid_in(&status), Some(first_pid), "{status}");
-        let first_ticks = wait_for_ticks(&mut probe, "ticking toy resource");
+        let first_ticks = wait_for_ticks(&control, "ticking toy resource");
 
         // --- 2. the daemon is stopped by request; the window recovers by itself ---------------
         let stop_sent = unix_ms();
@@ -596,17 +580,10 @@ mod real {
         });
         let second_pid = pid_in(&back).expect("the status names the new daemon's PID");
         assert_ne!(second_pid, first_pid, "a new daemon process serves the channel");
-        // The new daemon has a new resource, and the window follows it live from its start:
-        // the value of the old resource is never shown as if it were the new one's.
-        let second_ticks = wait_for_ticks(&mut probe, "ticking toy resource after the restart");
-        assert!(
-            second_ticks.0 <= 1,
-            "the first live value after the restart is the new resource's: {second_ticks:?}\n{}",
-            probe.said()
-        );
-
-        // The daemon the window started is the one that serves the channel.
+        // The daemon the window started is the one that serves the channel, and the window
+        // created a new resource there, which ticks.
         let control = connect_within(&channel, STEP).expect("the second daemon answers");
+        let second_ticks = wait_for_ticks(&control, "ticking toy resource after the restart");
         assert_eq!(control.daemon().pid, second_pid);
 
         // --- 3. the window closes; the daemon and its resource carry on (spec §4.5) -----------

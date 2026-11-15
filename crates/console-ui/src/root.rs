@@ -16,11 +16,13 @@
 //! typed ([`session_label`]); when the session is lost or has ended it offers to start a new
 //! one. Closing the window detaches and never ends the session (spec §4.5).
 
+use std::time::Duration;
+
 use console_domain::DocumentId;
 use console_protocol::Channel;
 use gpui::{
     App, ClipboardItem, Div, Entity, Focusable, FontWeight, Global, Role, SharedString, Stateful,
-    Subscription, Window, div, prelude::*, px, rgb,
+    Subscription, Task, Window, div, prelude::*, px, rgb,
 };
 
 use crate::blocks::BlockAction;
@@ -67,6 +69,9 @@ pub mod a11y_id {
     /// The button that drops the text in question.
     pub const PASTE_CANCEL: &str = "console.status-bar.paste.cancel";
 }
+
+/// How long the notice of a block action stays in the status line *(tunable)*.
+pub const NOTICE_TIME: Duration = Duration::from_secs(4);
 
 /// The label of the button that starts a new session.
 pub const NEW_SESSION_LABEL: &str = "Start a new session";
@@ -161,8 +166,10 @@ pub struct RootView {
     connection: Option<Entity<DaemonConnection>>,
     /// The view of the session, and the document it shows.
     session: Option<(DocumentId, Entity<SessionView>)>,
-    /// What the last block action did, when there is something to say.
+    /// What the last block action did, when there is something to say; it clears itself.
     notice: Option<String>,
+    /// Clears [`notice`](Self::notice) after [`NOTICE_TIME`]; dropping it cancels that.
+    notice_timer: Option<Task<()>>,
     shown: ShellText,
     renders: u64,
     /// Redraws the window when the connection has something new to show.
@@ -196,6 +203,7 @@ impl RootView {
             connection,
             session: None,
             notice: None,
+            notice_timer: None,
             shown: ShellText::default(),
             renders: 0,
             _connection_changed: connection_changed,
@@ -249,7 +257,7 @@ impl RootView {
                 .block(block)
                 .and_then(|block| block.command.as_ref())
                 .and_then(|meta| meta.command.clone());
-            self.notice = match (action, command) {
+            let notice = match (action, command) {
                 (BlockAction::Rerun, Some(command)) => {
                     let view = view.clone();
                     window.defer(cx, move |window, cx| {
@@ -269,7 +277,23 @@ impl RootView {
                 (BlockAction::Export, _) => Some("export is not available yet".to_owned()),
                 (BlockAction::ToggleCollapse, _) => continue,
             };
+            self.show_notice(notice, cx);
         }
+    }
+
+    /// Shows `notice` in the status line for [`NOTICE_TIME`]; `None` clears the notice.
+    fn show_notice(&mut self, notice: Option<String>, cx: &mut Context<Self>) {
+        self.notice_timer = notice.is_some().then(|| {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(NOTICE_TIME).await;
+                let _ = this.update(cx, |root, cx| {
+                    root.notice = None;
+                    root.notice_timer = None;
+                    cx.notify();
+                });
+            })
+        });
+        self.notice = notice;
     }
 
     /// Starts a new session in place of one that is lost, could not be started, or has ended:
@@ -511,9 +535,11 @@ fn sidebar_heading() -> Stateful<Div> {
         .child(TEXT)
 }
 
-/// The content region: the docked panes of the active view (spec §4.1): the daemon-owned toy
-/// resource, and below it the terminal session, once the window has one.
+/// The content region: the docked panes of the active view (spec §4.1). A window with a
+/// terminal session shows the session there; a window without one shows the daemon-owned toy
+/// resource instead. (The toy is followed either way: [`ShellText::toy`] has its text.)
 fn content(text: &ShellText) -> Stateful<Div> {
+    let toy = text.session.is_none().then(|| toy_resource(text));
     labelled(a11y_id::CONTENT, Role::Main, "Content")
         .flex_1()
         .min_w_0()
@@ -521,7 +547,7 @@ fn content(text: &ShellText) -> Stateful<Div> {
         .flex()
         .flex_col()
         .gap_1()
-        .child(toy_resource(text))
+        .children(toy)
 }
 
 /// The toy resource: value and sequence number, as text (spec §6.5).

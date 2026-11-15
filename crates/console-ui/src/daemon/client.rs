@@ -27,7 +27,7 @@
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, mpsc};
 use std::time::Instant;
 
 use console_client::{
@@ -53,26 +53,6 @@ use super::toy::{ToyEvent, ToyState};
 /// receiver: the worker then reconnects and resumes by sequence number or snapshot (spec §6.5
 /// "Reliability") instead of holding an unbounded backlog.
 const EVENT_QUEUE: usize = 256;
-
-/// The shell a [`ClientConnector`] made with [`ClientConnector::new`] starts sessions with;
-/// see [`set_default_shell`].
-static DEFAULT_SHELL: Mutex<Option<LaunchSpec>> = Mutex::new(None);
-
-/// Sets the shell every [`ClientConnector`] made afterwards with [`ClientConnector::new`]
-/// starts its terminal session with: the user's default profile's shell, with an absolute
-/// path (spec §4.1, §10.5). `apps/console` calls it before `console_ui::run`, from the
-/// profile detection of `console-platform`, which this crate does not depend on.
-///
-/// Interim: `AppOptions` has no field for it yet (contract change request of WP M1-26).
-pub fn set_default_shell(shell: Option<LaunchSpec>) {
-    *DEFAULT_SHELL.lock().unwrap_or_else(PoisonError::into_inner) = shell;
-}
-
-/// The shell set with [`set_default_shell`], if any.
-#[must_use]
-pub fn default_shell() -> Option<LaunchSpec> {
-    DEFAULT_SHELL.lock().unwrap_or_else(PoisonError::into_inner).clone()
-}
 
 /// Whether a [`ClientConnector`] may start the daemon (spec §6.7 "Start and discovery").
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,8 +96,8 @@ pub struct ClientConnector {
 }
 
 impl ClientConnector {
-    /// A connector for the daemon of `channel`. Its window starts a terminal session with the
-    /// shell set by [`set_default_shell`], if one was set.
+    /// A connector for the daemon of `channel`. Its window starts no terminal session until
+    /// it is given a shell ([`with_shell`](Self::with_shell)).
     #[must_use]
     pub fn new(channel: Channel, start: DaemonStart) -> Self {
         Self {
@@ -125,7 +105,7 @@ impl ClientConnector {
             start,
             budget: AutostartBudget::default(),
             inside_job_pid: None,
-            shell: default_shell(),
+            shell: None,
         }
     }
 
@@ -912,9 +892,9 @@ mod tests {
     }
 
     #[test]
-    fn the_shell_of_a_connector_is_the_default_unless_given() {
+    fn a_connector_has_a_shell_only_when_given_one() {
         let connector = ClientConnector::new(unused_channel(), DaemonStart::Never);
-        assert_eq!(connector.shell(), default_shell());
+        assert_eq!(connector.shell(), None);
         let shell = LaunchSpec {
             env: console_domain::ExecEnv::Host,
             program: "C:\\Windows\\System32\\cmd.exe".to_owned(),
