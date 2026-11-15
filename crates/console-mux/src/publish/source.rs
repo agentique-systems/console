@@ -224,10 +224,8 @@ impl<V: VtScreen, S: RowStore + Default> DocumentSource for EngineSource<'_, V, 
 /// }
 /// ```
 ///
-/// **One fact is missing.** `EngineAccess` gives no access to a block's history, so
-/// [`BlockFacts::line_count`] is reported as 0 for every block: clients then estimate
-/// heights from row counts alone, which are exact. Everything else is as with
-/// [`EngineSource`]. The work package report asks for the accessor.
+/// Everything is as with [`EngineSource`]: [`BlockFacts::line_count`] comes from
+/// [`EngineAccess::line_count`], 0 for a block without history.
 pub struct AccessSource<'a> {
     engine: &'a mut dyn EngineAccess,
     env: &'a ExecEnv,
@@ -266,8 +264,8 @@ impl DocumentSource for AccessSource<'_> {
     }
 
     fn block(&self, id: BlockId) -> Option<BlockFacts> {
-        // `EngineAccess` has no way to a block's history yet.
-        facts(self.engine.document(), self.env, id, 0)
+        let line_count = self.engine.line_count(id).unwrap_or(0);
+        facts(self.engine.document(), self.env, id, line_count)
     }
 
     fn rows(&mut self, id: BlockId, cols: u16, first: u64, max: u32) -> Option<Vec<Row>> {
@@ -297,5 +295,49 @@ impl DocumentSource for AccessSource<'_> {
 
     fn synchronized_update(&self) -> bool {
         self.engine.modes().synchronized_update
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use console_blocks::BlockHistory;
+    use console_blocks::EngineConfig;
+    use console_blocks::engine::RejectAll;
+    use console_domain::{DocumentId, TerminalSessionId};
+    use console_terminal::DefaultScreen;
+
+    use super::*;
+
+    /// `AccessSource` reports the line counts of block histories as `EngineSource` does
+    /// (spec §5.6: heights are estimated from line counts before content is fetched).
+    #[test]
+    fn access_source_reports_line_counts_like_the_engine_source() {
+        let config = EngineConfig { cols: 20, rows: 5, ..EngineConfig::default() };
+        let mut engine: SessionEngine<DefaultScreen, BlockHistory> = SessionEngine::new(
+            TerminalSessionId::new(),
+            DocumentId::new(),
+            config,
+            Box::new(RejectAll),
+            BlockId::new,
+        )
+        .expect("an engine");
+        let (mut events, mut replies) = (Vec::new(), Vec::new());
+        let output: String = (0..40).map(|n| format!("line {n}\r\n")).collect();
+        let mut fed = 0;
+        while fed < output.len() {
+            fed += engine.feed(&output.as_bytes()[fed..], Timestamp(1), &mut events, &mut replies);
+        }
+        let env = ExecEnv::Host;
+        let ids: Vec<BlockId> = engine.document().blocks().map(|entry| entry.envelope.id).collect();
+        let direct: Vec<u64> = {
+            let source = EngineSource::new(&mut engine, &env);
+            ids.iter().map(|id| source.block(*id).expect("a block").line_count).collect()
+        };
+        let access: &mut dyn EngineAccess = &mut engine;
+        let source = AccessSource::new(access, &env);
+        let through_access: Vec<u64> =
+            ids.iter().map(|id| source.block(*id).expect("a block").line_count).collect();
+        assert_eq!(through_access, direct);
+        assert!(direct.iter().any(|lines| *lines >= 30), "{direct:?}");
     }
 }

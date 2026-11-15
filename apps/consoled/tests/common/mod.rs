@@ -85,6 +85,9 @@ pub fn daemon_command(channel: &Channel, root: &Path, idle_exit_secs: u64) -> Co
         .arg("--idle-exit-secs")
         .arg(idle_exit_secs.to_string())
         .args(["--log-level", "debug"])
+        // The agent harness runs with a process-scope PowerShell execution policy; a daemon
+        // under test must not hand it to anything it starts (COMMON.md, 2026-11-15).
+        .env_remove("PSExecutionPolicyPreference")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

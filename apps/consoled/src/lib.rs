@@ -1,9 +1,21 @@
 //! `consoled`: the per-user daemon that owns sessions (spec §6.1, §6.7).
 //!
-//! This milestone's daemon owns no terminal sessions yet. It is the process skeleton around
-//! them: one instance per user per release channel, an authenticated IPC endpoint with the
-//! protocol handshake, daemon-owned toy resources that clients subscribe to and resume after
-//! reconnecting, status, stop, and idle exit.
+//! One instance per user per release channel, an authenticated IPC endpoint with the
+//! protocol handshake, terminal sessions and their block documents ([`sessions`], protocol
+//! contract C-1.5), the toy resource of M0, status, stop, and idle exit.
+//!
+//! # Threads (spec §6.4)
+//!
+//! * One Tokio runtime thread (current-thread): the accept loop, two tasks per connection
+//!   (reader, writer), the session-event pump, and the [`hub`] behind a mutex that is never
+//!   held across an `.await`. Nothing on it blocks, and no engine or publisher call is made
+//!   under the hub's lock.
+//! * Per session, the threads of `console_mux::session` (worker, reader, writer, waiter). The
+//!   worker owns the session's engine and its document publisher; document requests reach
+//!   the publisher as engine calls. Workers reach clients through their [`outlet`]s and the
+//!   hub through a queue the pump drains; they never take the hub's lock.
+//! * The shutdown's one blocking call, `SessionRuntime::shutdown`, runs after the runtime
+//!   has stopped serving.
 //!
 //! # Command line
 //!
@@ -33,27 +45,27 @@
 //! [`exit_code::ALREADY_RUNNING`] and one `info` line in the log, so launchers that race to
 //! start the daemon need no coordination of their own.
 //!
-//! # Known limit: what `max_connections` does not bound on Windows
+//! # A client that neither reads nor closes (STATUS F-46)
 //!
-//! When the daemon disconnects a client that does not keep up with its event stream, and that
-//! client never reads and never closes its end, the daemon's pipe handle for it stays open:
-//! the transport does not cancel a write that is pending, and the handle lives until that
-//! write completes, which is when the client reads or closes. The connection itself is gone
-//! from the daemon's books at once (its slot, queue, and subscriptions are freed), so
-//! [`hub::Limits::max_connections`] bounds the connections that are *served*, not such
-//! leftover handles. A client would have to hold every one of them open deliberately; all are
-//! released when it closes or exits.
+//! When the daemon disconnects a client that does not keep up, or cannot write what is
+//! queued for a closing connection within the flush timeout, the connection task ends the
+//! transport with its `console_platform::ipc::AbortHandle`: the write in flight is cancelled
+//! and the pipe handle is released at once, whatever the peer does. So
+//! [`hub::Limits::max_connections`] bounds every handle the daemon holds for clients.
 //!
-//! This is fixed when `console_platform::ipc::Connection::abort_handle()` exists (requested
-//! in the WP M0-06 report): the connection task will keep that handle and abort the
-//! connection when the hub disconnects the client. The abort handle has to be a shared,
-//! owned value that keeps the connection's identity alive; it must never be a raw handle
-//! value, which the operating system could have reused for something else by the time it is
-//! used.
+//! # Shutdown (spec §4.5, §6.6)
+//!
+//! A stop (a forced `DaemonStop`, a control event; the idle exit only happens without live
+//! sessions) asks every session to end gracefully at once. When the daemon has stopped
+//! serving, what has not ended within [`SESSION_STOP_GRACE`] of the request is ended by
+//! force, and every session thread is joined, all within the 5 s that Windows gives a
+//! console process to close.
 //!
 //! # Modules
 //!
 //! * [`hub`] — the daemon's state: clients, resources, idle and stop conditions. No I/O.
+//! * [`sessions`] — terminal sessions, their documents, and idempotency keys.
+//! * [`outlet`] — one client's bounded outbound queue, shared with the session workers.
 //! * [`toy`] — the toy resource's bounded event log. Pure.
 //! * [`conn`] — one client connection: handshake, request loop, bounded outbound queue.
 //! * [`server`] — the accept loop, the idle timer, and shutdown.
@@ -77,13 +89,21 @@ pub mod conn;
 pub mod control;
 pub mod hub;
 pub mod logging;
+pub mod outlet;
 pub mod server;
+pub mod sessions;
 pub mod toy;
+
+/// How long after a stop request the daemon waits for its sessions to end gracefully before
+/// it ends them by force (spec §4.5 allows 5 s per session; the whole shutdown must fit into
+/// the 5 s Windows gives a console process to close, `CLOSE_GRACE`).
+pub const SESSION_STOP_GRACE: Duration = Duration::from_millis(2500);
 
 use console_platform::control::{CLOSE_GRACE, ControlHandler};
 use control::{ControlEvents, StopSink};
-use hub::{Hub, Identity, Limits, StopReason};
+use hub::{Hub, Identity, Limits, SharedHub, StopReason};
 use logging::LogHandle;
+use sessions::{SessionSettings, Sessions};
 
 /// The daemon's process exit codes. They are part of its interface: launchers and tests rely
 /// on them.
@@ -122,6 +142,12 @@ pub mod log_message {
     ///
     /// [`ENDPOINT_IN_USE`]: super::exit_code::ENDPOINT_IN_USE
     pub const ENDPOINT_IN_USE: &str = "the channel's endpoint is held by another process; exiting";
+    /// Logged at `warn` when a connection is refused because the daemon serves
+    /// `Limits::max_connections` connections already.
+    pub const CONNECTION_REFUSED: &str = "connection refused: the limit is reached";
+    /// The `why` of the `warn` line logged when a client is disconnected because it does not
+    /// keep up with its stream (spec §6.4).
+    pub const SLOW_CLIENT: &str = crate::outlet::SLOW_CLIENT;
 }
 
 const AFTER_HELP: &str = "\
@@ -325,19 +351,21 @@ fn serve_channel(
         .build()
         .context("cannot start the async runtime")?;
 
+    let identity = Identity::of_this_process(env!("CARGO_PKG_VERSION").to_owned(), channel.clone())
+        .context("no random source for the daemon's instance id")?;
+    let settings = SessionSettings::new(dirs.integration_dir(console_shell::INTEGRATION_VERSION));
+    let mut shared: Option<SharedHub> = None;
     let reason: Option<StopReason> = runtime.block_on(async {
         let listener = match Listener::bind(channel) {
             Ok(listener) => listener,
             Err(IpcError::AddrInUse) => return Ok(None),
             Err(error) => return Err(anyhow::Error::new(error).context("cannot bind the endpoint")),
         };
-        let identity = Identity {
-            version: env!("CARGO_PKG_VERSION").to_owned(),
-            channel: channel.clone(),
-            pid,
-        };
         let idle_exit = (cli.idle_exit_secs > 0).then(|| Duration::from_secs(cli.idle_exit_secs));
-        let (hub, signals) = Hub::new(identity, Limits::default(), idle_exit);
+        let sessions = Sessions::native(settings);
+        let (hub, signals) = Hub::new(identity, Limits::default(), idle_exit, sessions);
+        let hub = Arc::new(Mutex::new(hub));
+        shared = Some(Arc::clone(&hub));
         tracing::info!(
             %channel,
             pid,
@@ -349,7 +377,7 @@ fn serve_channel(
             "{}",
             log_message::LISTENING
         );
-        Ok(Some(server::serve(listener, Arc::new(Mutex::new(hub)), signals, control).await))
+        Ok(Some(server::serve(listener, hub, signals, control).await))
     })?;
 
     let Some(reason) = reason else {
@@ -359,6 +387,22 @@ fn serve_channel(
     // Closes every connection and the endpoint before the lock is released, so a daemon that
     // starts next finds the channel either taken or completely free.
     drop(runtime);
+    if let Some(hub) = shared {
+        // The sessions end with the daemon (spec §6.1): gracefully if they do so within the
+        // grace, by force otherwise; no process and no session thread is left.
+        let (sessions, asked) = {
+            let hub = hub::lock(&hub);
+            (hub.sessions().runtime(), hub.stop_requested_at())
+        };
+        let deadline = asked.unwrap_or_else(std::time::Instant::now) + SESSION_STOP_GRACE;
+        Sessions::finish(&sessions, deadline);
+        let stats = sessions.stats();
+        tracing::info!(
+            threads = stats.threads,
+            abandoned = stats.abandoned_threads,
+            "sessions ended"
+        );
+    }
     tracing::info!(%channel, pid, ?reason, "{}", log_message::STOPPED);
     drop(lock);
     Ok(exit_code::OK)

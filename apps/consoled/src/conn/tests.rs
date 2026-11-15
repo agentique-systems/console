@@ -14,28 +14,41 @@ use super::*;
 use crate::hub::{Hub, HubSignals};
 
 /// A daemon without a transport: the hub and what the serving loop would watch.
-struct Rig {
-    hub: SharedHub,
-    signals: HubSignals,
+pub(super) struct Rig {
+    pub(super) hub: SharedHub,
+    pub(super) signals: HubSignals,
 }
 
+/// The identity of the test daemons.
+pub(super) const INSTANCE: [u8; 16] = [0x5a; 16];
+
 impl Rig {
-    fn new(limits: Limits) -> Rig {
-        let identity = Identity { version: "1.2.3".into(), channel: Channel::dev(), pid: 777 };
-        let (hub, signals) = Hub::new(identity, limits, None);
+    pub(super) fn new(limits: Limits) -> Rig {
+        Rig::with_sessions(limits, crate::sessions::test_sessions())
+    }
+
+    pub(super) fn with_sessions(limits: Limits, sessions: crate::sessions::Sessions) -> Rig {
+        let identity = Identity {
+            version: "1.2.3".into(),
+            channel: Channel::dev(),
+            pid: 777,
+            instance_id: INSTANCE,
+        };
+        let (hub, signals) = Hub::new(identity, limits, None, sessions);
         Rig { hub: Arc::new(Mutex::new(hub)), signals }
     }
 
     /// Accepts one in-memory connection whose pipe holds `pipe_len` bytes per direction.
-    fn accept(&self, pipe_len: usize) -> (Wire, JoinHandle<()>) {
+    pub(super) fn accept(&self, pipe_len: usize) -> (Wire, JoinHandle<()>) {
         let (client, server) = tokio::io::duplex(pipe_len);
         let slot = ConnSlot::open(&self.hub).expect("below the connection limit");
-        let task = tokio::spawn(serve_connection(server, slot, None, self.signals.stop.clone()));
+        let task =
+            tokio::spawn(serve_connection(server, slot, None, None, self.signals.stop.clone()));
         (Wire::new(client), task)
     }
 
     /// Accepts a connection and completes the handshake on it.
-    async fn client(&self) -> (Wire, JoinHandle<()>) {
+    pub(super) async fn client(&self) -> (Wire, JoinHandle<()>) {
         let (mut wire, task) = self.accept(64 * 1024);
         wire.hello().await;
         (wire, task)
@@ -51,30 +64,30 @@ impl Rig {
 }
 
 /// The client's end of an in-memory connection.
-struct Wire {
-    reader: FrameReader<ReadHalf<DuplexStream>>,
-    writer: WriteHalf<DuplexStream>,
-    next_request: u64,
+pub(super) struct Wire {
+    pub(super) reader: FrameReader<ReadHalf<DuplexStream>>,
+    pub(super) writer: WriteHalf<DuplexStream>,
+    pub(super) next_request: u64,
 }
 
 impl Wire {
-    fn new(stream: DuplexStream) -> Wire {
+    pub(super) fn new(stream: DuplexStream) -> Wire {
         let (read_half, writer) = tokio::io::split(stream);
         Wire { reader: FrameReader::new(read_half, FrameCodec::new()), writer, next_request: 1 }
     }
 
     /// Writes arbitrary bytes.
-    async fn raw(&mut self, bytes: &[u8]) {
+    pub(super) async fn raw(&mut self, bytes: &[u8]) {
         self.writer.write_all(bytes).await.expect("write bytes");
     }
 
-    async fn send_frame(&mut self, frame: &pb::ClientFrame) {
+    pub(super) async fn send_frame(&mut self, frame: &pb::ClientFrame) {
         let mut bytes = BytesMut::new();
         FrameCodec::new().encode(frame, &mut bytes).expect("encode");
         self.raw(&bytes).await;
     }
 
-    async fn send(&mut self, body: Request) -> u64 {
+    pub(super) async fn send(&mut self, body: Request) -> u64 {
         let request_id = self.next_request;
         self.next_request += 1;
         let frame = pb::ClientFrame { request_id, operation_id: Vec::new(), body: Some(body) };
@@ -83,18 +96,18 @@ impl Wire {
     }
 
     /// The next frame; `None` at a clean end of stream.
-    async fn recv(&mut self) -> Option<pb::ServerFrame> {
+    pub(super) async fn recv(&mut self) -> Option<pb::ServerFrame> {
         self.reader.read::<pb::ServerFrame>().await.expect("read frame")
     }
 
-    async fn call(&mut self, body: Request) -> Reply {
+    pub(super) async fn call(&mut self, body: Request) -> Reply {
         let request_id = self.send(body).await;
         let frame = self.recv().await.expect("a reply, not the end of the stream");
         assert_eq!(frame.request_id, request_id, "the reply echoes the request ID");
         frame.body.expect("a reply has a body")
     }
 
-    async fn hello(&mut self) -> pb::HelloAck {
+    pub(super) async fn hello(&mut self) -> pb::HelloAck {
         let hello = hello(pb::ClientKind::Cli, "0.0.1", CLIENT_SUPPORTED, &[]);
         match self.call(Request::Hello(hello)).await {
             Reply::HelloAck(ack) => ack,
@@ -166,7 +179,8 @@ async fn handshake_acknowledges_version_channel_and_pid() {
     assert_eq!(ack.channel, "dev");
     assert_eq!(ack.daemon_pid, 777);
     assert_eq!(ack.daemon_version, "1.2.3");
-    assert_eq!(ack.capabilities, [capability::TOY]);
+    assert_eq!(ack.capabilities, [capability::TOY, capability::SESSIONS]);
+    assert_eq!(ack.daemon_instance_id, INSTANCE);
     assert_eq!(wire.call(ping(5)).await, pong(5));
     assert_eq!(rig.clients(), 1);
 }

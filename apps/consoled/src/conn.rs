@@ -40,13 +40,14 @@ use std::time::Duration;
 
 use bytes::BytesMut;
 use console_domain::ResourceId;
-use console_protocol::handshake::{accept_hello, hello_ack};
+use console_platform::ipc::AbortHandle;
+use console_protocol::handshake::{accept_hello, hello_ack, refusal};
 use console_protocol::version::DAEMON_SUPPORTED;
 use console_protocol::{AcceptedHello, FrameCodec, FrameError, RemoteError, capability, pb};
 use pb::client_frame::Body as Request;
 use pb::server_frame::Body as Reply;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout, timeout_at};
 
@@ -54,9 +55,16 @@ use crate::hub::{
     ClientLink, ConnId, Identity, Limits, Next, SharedHub, StopReason, error_frame, lock,
 };
 use crate::logging::sanitized;
+use crate::outlet::{Outlet, Queued};
 
 /// Capabilities this daemon announces in `HelloAck`.
-const CAPABILITIES: &[&str] = &[capability::TOY];
+pub const CAPABILITIES: &[&str] = &[capability::TOY, capability::SESSIONS];
+
+/// A publisher that holds back a slow client's rows is told once the client's queue holds at
+/// most this many bytes: half of the publisher's own slow mark (spec §6.4).
+fn drain_mark() -> usize {
+    console_mux::publish::PublisherLimits::default().max_pending_bytes_per_subscriber / 2
+}
 
 /// Smallest amount of free buffer space offered to one transport read.
 const READ_CHUNK: usize = 8 * 1024;
@@ -300,19 +308,22 @@ where
     };
     match accept_hello(&hello, DAEMON_SUPPORTED) {
         Ok(accepted) => {
-            let ack = hello_ack(
+            let mut ack = hello_ack(
                 &accepted,
                 &identity.version,
                 CAPABILITIES,
                 &identity.channel,
                 identity.pid,
             );
+            ack.daemon_instance_id = identity.instance_id.to_vec();
             let frame = pb::ServerFrame { request_id, body: Some(Reply::HelloAck(ack)) };
             outbound.write_within(&frame, limits.flush_timeout).await.then_some(accepted)
         }
         Err(error) => {
             tracing::debug!(conn, error = %sanitized(&error), "closing: the Hello was refused");
-            let refusal = error_frame(request_id, RemoteError::from(error));
+            // C-1.5: an incompatible version says what this daemon speaks.
+            let refusal =
+                error_frame(request_id, refusal(&error, DAEMON_SUPPORTED, &identity.version));
             outbound.write_within(&refusal, limits.flush_timeout).await;
             None
         }
@@ -325,14 +336,16 @@ where
 /// the queue or a write fails.
 async fn write_frames<W: AsyncWrite + Unpin>(
     mut outbound: Outbound<W>,
-    mut frames: mpsc::Receiver<pb::ServerFrame>,
-    drained: Arc<Notify>,
+    mut frames: mpsc::Receiver<Queued>,
+    outlet: Arc<Outlet>,
     conn: ConnId,
 ) {
+    let drain_mark = drain_mark();
     while let Some(first) = frames.recv().await {
         let mut next = Some(first);
-        while let Some(frame) = next {
-            if let Err(error) = outbound.push(&frame) {
+        while let Some(queued) = next {
+            outlet.taken(queued.bytes);
+            if let Err(error) = outbound.push(&queued.frame) {
                 // Only a message larger than the frame limit; the daemon builds none.
                 tracing::error!(conn, error = %sanitized(&error), "closing: a frame cannot be encoded");
                 return;
@@ -341,7 +354,7 @@ async fn write_frames<W: AsyncWrite + Unpin>(
                 if outbound.pending() < WRITE_BATCH_BYTES { frames.try_recv().ok() } else { None };
         }
         let written = outbound.flush().await;
-        drained.notify_one();
+        outlet.written(drain_mark);
         match written {
             Ok(()) => {}
             Err(error) if is_disconnect(error.kind()) => return,
@@ -389,10 +402,15 @@ fn start_ticker(hub: &SharedHub, toy: ResourceId, period: Duration) {
 
 /// Serves one accepted connection until it ends. Never panics on anything a peer sends, and
 /// never affects another connection or a resource (spec §4.5 invariant).
+///
+/// `abort` ends the transport at once when the client is disconnected for not keeping up, or
+/// when what is queued for it cannot be written within the flush timeout: a peer that neither
+/// reads nor closes then keeps nothing of the daemon's (STATUS F-46).
 pub async fn serve_connection<S>(
     stream: S,
     slot: ConnSlot,
     peer_pid: Option<u32>,
+    abort: Option<AbortHandle>,
     mut stop: watch::Receiver<Option<StopReason>>,
 ) where
     S: AsyncRead + AsyncWrite + Send + 'static,
@@ -421,10 +439,9 @@ pub async fn serve_connection<S>(
         "client connected"
     );
 
-    let ClientLink { frames, kicked } = lock(&hub).client_joined(conn);
-    let drained = Arc::new(Notify::new());
+    let ClientLink { frames, outlet } = lock(&hub).client_joined(conn);
     let mut writer_task =
-        WriterTask(tokio::spawn(write_frames(outbound, frames, Arc::clone(&drained), conn)));
+        WriterTask(tokio::spawn(write_frames(outbound, frames, Arc::clone(&outlet), conn)));
 
     /// How the request loop ended.
     enum End {
@@ -436,28 +453,30 @@ pub async fn serve_connection<S>(
         WriterDone,
     }
 
-    // Whether requests are being held back until the writer has caught up.
+    // Whether requests are being held back until the writer has caught up, or until the
+    // requests that wait on session workers were answered.
     let mut paused = false;
     let end = loop {
-        // One lock at a time: the guard is gone before anything is awaited.
-        let backlog = lock(&hub).backlog(conn);
-        match backlog {
-            // No longer a client: the hub disconnected it.
-            None => break End::Abort,
-            Some(backlog) if paused => {
-                if backlog <= limits.reply_resume_mark() {
-                    paused = false;
-                    inbound.restart_stall_clock();
-                }
+        // The outlet is shared with the session workers; no hub lock is needed to look.
+        let Some(frames) = outlet.backlog() else {
+            // No longer a client: the hub or a session worker disconnected it.
+            break End::Abort;
+        };
+        let (bytes, calls) = (outlet.queued_bytes(), outlet.pending_calls());
+        if paused {
+            if limits.may_resume(frames, bytes, calls) {
+                paused = false;
+                inbound.restart_stall_clock();
             }
-            Some(backlog) => paused = backlog >= limits.reply_pause_mark(),
+        } else {
+            paused = limits.should_pause(frames, bytes, calls);
         }
         tokio::select! {
-            () = kicked.notified() => break End::Abort,
+            () = outlet.kicked() => break End::Abort,
             () = stopping(&mut stop) => break End::Flush,
             _ = &mut writer_task.0 => break End::WriterDone,
             // Held back: the next thing to wait for is the writer making room.
-            () = drained.notified(), if paused => {}
+            () = outlet.drained(), if paused => {}
             next = inbound.next(limits.frame_stall_timeout), if !paused => match next {
                 Ok(Some(frame)) => {
                     let next = lock(&hub).handle(conn, frame);
@@ -482,6 +501,12 @@ pub async fn serve_connection<S>(
         }
     };
 
+    // Ends the transport without waiting for the peer: its writes in flight are cancelled.
+    let abort_transport = || {
+        if let Some(abort) = &abort {
+            abort.abort();
+        }
+    };
     match end {
         End::WriterDone => {}
         End::Flush => {
@@ -490,16 +515,21 @@ pub async fn serve_connection<S>(
             if timeout(limits.flush_timeout, &mut writer_task.0).await.is_err() {
                 writer_task.0.abort();
                 let _ = (&mut writer_task.0).await;
+                abort_transport();
             }
         }
         End::Abort => {
             writer_task.0.abort();
             // Wait for the cancellation, so the transport is closed before the books say so.
             let _ = (&mut writer_task.0).await;
+            if outlet.was_kicked() {
+                abort_transport();
+            }
         }
     }
     tracing::info!(conn, "client disconnected");
     drop(slot);
+    drop(abort);
 }
 
 /// Refuses a connection that arrived while the daemon is at its connection limit.
@@ -518,3 +548,6 @@ where
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod session_tests;
