@@ -159,6 +159,22 @@ pub struct SessionConfig {
     pub engine: EngineConfig,
 }
 
+/// How a session is started, beyond what its [`SessionConfig`] says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StartOptions {
+    /// Start the program with shell integration when there is one for it (spec §5.4
+    /// "Injection"); the default. Without it the program is started exactly as the launch
+    /// specification says ([`PlainReason::Disabled`]): no start-up token is made, no
+    /// integration file is written, and the session has no verified channel.
+    pub shell_integration: bool,
+}
+
+impl Default for StartOptions {
+    fn default() -> Self {
+        StartOptions { shell_integration: true }
+    }
+}
+
 /// Why a session is `Failed` (spec §6.2). No variant carries text from the launch
 /// specification or the environment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -235,6 +251,10 @@ pub enum PlainReason {
     /// started once more without integration (ADR-008 Amendment B). The surface must say so
     /// ([`PlainReason::ACCESS_DENIED_NOTICE`]).
     AccessDenied,
+    /// Whoever created the session asked for no integration
+    /// ([`StartOptions::shell_integration`]; spec §5.4: injection is on by default and can be
+    /// turned off per session). Nothing was planned, written, or tried.
+    Disabled,
 }
 
 impl PlainReason {

@@ -40,7 +40,7 @@ fn handshake_reports_the_negotiated_version_channel_and_pid() {
     assert_eq!(client.daemon().channel, daemon.channel);
     assert_eq!(client.daemon().pid, daemon.pid());
     assert_eq!(client.daemon().version, env!("CARGO_PKG_VERSION"));
-    assert_eq!(client.daemon().capabilities, [capability::TOY]);
+    assert_eq!(client.daemon().capabilities, [capability::TOY, capability::SESSIONS]);
     assert_eq!(client.spawned(), None, "nothing was started by this connect");
 
     // The same on the wire.
@@ -49,6 +49,10 @@ fn handshake_reports_the_negotiated_version_channel_and_pid() {
     assert_eq!(ack.negotiated, Some(CURRENT.into()));
     assert_eq!(ack.channel, daemon.channel.as_str());
     assert_eq!(ack.daemon_pid, daemon.pid());
+    // C-1.5: 16 random bytes per process: the same on every connection of this process.
+    assert_eq!(ack.daemon_instance_id.len(), 16);
+    let mut again = Raw::connect(&daemon.channel);
+    assert_eq!(again.handshake().daemon_instance_id, ack.daemon_instance_id);
 }
 
 // --- 2. Refused handshakes -------------------------------------------------------------------
@@ -146,11 +150,15 @@ fn garbage_and_oversized_frames_close_only_their_own_connection() {
 }
 
 #[test]
-fn requests_this_daemon_does_not_serve_are_answered_with_typed_errors() {
+fn requests_for_what_the_daemon_does_not_hold_are_answered_with_typed_errors() {
     let daemon = TestDaemon::start("unsup");
     let client = daemon.client();
-    let sessions = client.request(Request::SessionList(pb::SessionListRequest::default()));
-    assert_eq!(remote_code(sessions), pb::ErrorCode::Unsupported);
+    // A session request that names nothing the daemon holds.
+    let input = pb::SessionInputRequest {
+        session_id: console_domain::ResourceId::new().to_bytes().to_vec(),
+        data: b"x".to_vec(),
+    };
+    assert_eq!(remote_code(client.request(Request::SessionInput(input))), pb::ErrorCode::NotFound);
     let missing = console_domain::ResourceId::new();
     assert_eq!(remote_code(client.toy_bump(missing)), pb::ErrorCode::NotFound);
     assert_eq!(remote_code(client.toy_subscribe(missing, 0)), pb::ErrorCode::NotFound);

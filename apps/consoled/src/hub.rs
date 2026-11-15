@@ -1,9 +1,11 @@
-//! The daemon's state: clients, toy resources, and the idle and stop conditions (spec §6.1,
-//! §6.5, §6.7).
+//! The daemon's state: clients, terminal sessions, toy resources, and the idle and stop
+//! conditions (spec §6.1–§6.5, §6.7).
 //!
 //! One [`Hub`] exists per daemon, behind a mutex that is never held across an `.await`. All of
 //! its methods are synchronous and do no I/O: a reply or stream event is *queued* on the
-//! client's bounded outbound queue and written by that client's connection task.
+//! client's bounded [`Outlet`] and written by that client's connection task. Sessions are
+//! [`Sessions`]: the hub only ever queues work for a session's own threads; no engine or
+//! publisher call is made under the hub's lock, and no session thread ever takes it.
 //!
 //! What the hub guarantees:
 //!
@@ -31,10 +33,12 @@ use console_domain::ResourceId;
 use console_protocol::{Channel, RemoteError, pb};
 use pb::client_frame::Body as Request;
 use pb::server_frame::Body as Reply;
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
+use crate::outlet::{Outlet, OutletLimits, Queued};
+use crate::sessions::{DocRequest, Sessions};
 use crate::toy::{Event, EventLog, Resume};
 
 /// Identifies one accepted connection for the lifetime of the daemon. Never reused.
@@ -74,9 +78,18 @@ pub struct Limits {
     /// Frames queued per client before a further *stream event* disconnects it as too slow.
     /// Replies are held back earlier instead; see [`Limits::reply_pause_mark`].
     pub outbound_queue_frames: usize,
+    /// Bytes queued per client beyond which a further *stream event* disconnects it as too
+    /// slow (spec §6.4). With [`reply_pause_bytes`](Self::reply_pause_bytes) and
+    /// [`max_pending_calls`](Self::max_pending_calls) this bounds what a client that does not
+    /// read can make the daemon hold.
+    pub outbound_queue_bytes: usize,
+    /// Bytes queued for a client at which its connection stops reading requests, until the
+    /// queue is down to a quarter of it.
+    pub reply_pause_bytes: usize,
+    /// Requests of one client that may wait on session workers for their replies (document
+    /// requests); the connection reads no further request until one is answered.
+    pub max_pending_calls: usize,
     /// Connections served at the same time; further ones are refused with `QUOTA_EXCEEDED`.
-    /// On Windows this does not bound the pipe handles of disconnected clients that never
-    /// read and never close; see the crate documentation ("Known limit").
     pub max_connections: usize,
     /// Events each toy resource retains for replay.
     pub toy_log_capacity: usize,
@@ -97,6 +110,9 @@ impl Default for Limits {
             // Larger than `toy_log_capacity`, so a full replay plus its reply always fits
             // into an empty queue.
             outbound_queue_frames: 2048,
+            outbound_queue_bytes: 4 * 1024 * 1024,
+            reply_pause_bytes: 2 * 1024 * 1024,
+            max_pending_calls: 32,
             max_connections: 256,
             toy_log_capacity: 1024,
             max_toys: 64,
@@ -106,12 +122,33 @@ impl Default for Limits {
     }
 }
 
-/// Queue slots kept free for replies beyond [`Limits::outbound_queue_frames`]. Stream events
-/// never use them, so a reply always finds room: the connection task handles one request at a
-/// time and stops reading requests long before the queue is that full.
-const REPLY_HEADROOM: usize = 16;
-
 impl Limits {
+    /// The sizes at which a stream frame disconnects a client.
+    #[must_use]
+    pub fn outlet(&self) -> OutletLimits {
+        OutletLimits {
+            stream_frames: self.outbound_queue_frames,
+            stream_bytes: self.outbound_queue_bytes,
+        }
+    }
+
+    /// Whether a connection whose queue holds `frames` frames and `bytes` bytes, with
+    /// `calls` requests waiting on session workers, stops reading requests (spec §6.4).
+    #[must_use]
+    pub fn should_pause(&self, frames: usize, bytes: usize, calls: usize) -> bool {
+        frames >= self.reply_pause_mark()
+            || bytes >= self.reply_pause_bytes
+            || calls >= self.max_pending_calls
+    }
+
+    /// Whether a paused connection reads requests again.
+    #[must_use]
+    pub fn may_resume(&self, frames: usize, bytes: usize, calls: usize) -> bool {
+        frames <= self.reply_resume_mark()
+            && bytes <= self.reply_pause_bytes / 4
+            && calls < self.max_pending_calls
+    }
+
     /// Queue length at which a connection stops reading further requests (spec §6.4
     /// "bounded input and output queues"): half the queue. The client is not disconnected;
     /// its requests simply wait in the transport until it has read some replies.
@@ -136,6 +173,25 @@ pub struct Identity {
     pub channel: Channel,
     /// Its process ID.
     pub pid: u32,
+    /// 16 random bytes chosen when the process started (`HelloAck.daemon_instance_id`,
+    /// contract C-1.5): a client that finds another value is talking to another process.
+    pub instance_id: [u8; 16],
+}
+
+impl Identity {
+    /// The identity of this process: `instance_id` from the system's random source.
+    ///
+    /// # Errors
+    ///
+    /// The system has no random source.
+    pub fn of_this_process(
+        version: String,
+        channel: Channel,
+    ) -> Result<Identity, getrandom::Error> {
+        let mut instance_id = [0; 16];
+        getrandom::fill(&mut instance_id)?;
+        Ok(Identity { version, channel, pid: std::process::id(), instance_id })
+    }
 }
 
 /// What the connection task does after the hub handled a request.
@@ -154,20 +210,13 @@ pub enum Next {
     Close,
 }
 
-/// The receiving side of one client's outbound queue.
+/// The connection task's side of one client's outbound queue.
 #[derive(Debug)]
 pub struct ClientLink {
     /// Frames to write to the client, in order.
-    pub frames: mpsc::Receiver<pb::ServerFrame>,
-    /// Notified when the hub disconnects the client because it cannot keep up.
-    pub kicked: Arc<Notify>,
-}
-
-/// The hub's side of one client that completed the handshake.
-#[derive(Debug)]
-struct Client {
-    frames: mpsc::Sender<pb::ServerFrame>,
-    kicked: Arc<Notify>,
+    pub frames: mpsc::Receiver<Queued>,
+    /// The queue itself: its backlog, its wake-ups, and whether the client was kicked.
+    pub outlet: Arc<Outlet>,
 }
 
 /// A daemon-owned counter with its event log and the clients that follow it.
@@ -219,7 +268,10 @@ pub struct Hub {
     /// Connections that were accepted and are not closed yet, with or without a handshake. A
     /// connection that is still shaking hands keeps the daemon from exiting idle.
     connections: BTreeSet<ConnId>,
-    clients: HashMap<ConnId, Client>,
+    clients: HashMap<ConnId, Arc<Outlet>>,
+    sessions: Sessions,
+    /// When the stop was requested, for the shutdown's grace (spec §4.5, §6.6).
+    stop_requested_at: Option<std::time::Instant>,
     toys: BTreeMap<ResourceId, Toy>,
     /// How many self-tick timer tasks exist right now.
     live_tickers: Arc<AtomicUsize>,
@@ -258,11 +310,13 @@ fn toy_event(toy: ResourceId, event: Event) -> pb::ServerFrame {
 }
 
 impl Hub {
-    /// A hub with no clients and no resources. The idle deadline starts running at once.
+    /// A hub with no clients and no resources, serving `sessions`. The idle deadline starts
+    /// running at once.
     pub fn new(
         identity: Identity,
         limits: Limits,
         idle_exit: Option<Duration>,
+        sessions: Sessions,
     ) -> (Hub, HubSignals) {
         let (idle_deadline, idle_rx) = watch::channel(None);
         let (stop, stop_rx) = watch::channel(None);
@@ -274,6 +328,8 @@ impl Hub {
             next_conn: 1,
             connections: BTreeSet::new(),
             clients: HashMap::new(),
+            sessions,
+            stop_requested_at: None,
             toys: BTreeMap::new(),
             live_tickers: Arc::new(AtomicUsize::new(0)),
             idle_deadline,
@@ -309,9 +365,35 @@ impl Hub {
         self.connections.len()
     }
 
-    /// Live resources (toy resources, until sessions exist).
+    /// Live resources: sessions that may still have a process, and toy resources.
     pub fn resource_count(&self) -> usize {
-        self.toys.len()
+        self.toys.len() + self.sessions.live_count()
+    }
+
+    /// The daemon's sessions.
+    pub fn sessions(&self) -> &Sessions {
+        &self.sessions
+    }
+
+    /// When the stop was requested, once it was.
+    pub fn stop_requested_at(&self) -> Option<std::time::Instant> {
+        self.stop_requested_at
+    }
+
+    /// The outbound queue of a client, while it is one.
+    pub fn outlet(&self, conn: ConnId) -> Option<Arc<Outlet>> {
+        self.clients.get(&conn).cloned()
+    }
+
+    /// Passes on the session states the workers reported (the pump task calls it when the
+    /// queue has entries): `SessionEvent`s to the watchers, the idle condition, retention.
+    pub fn session_events(&mut self) {
+        let mut frames = Vec::new();
+        self.sessions.apply_events(|conn, frame| frames.push((conn, frame)));
+        for (conn, frame) in frames {
+            self.send_stream(conn, frame);
+        }
+        self.update_idle();
     }
 
     // --- connections ---------------------------------------------------------------------
@@ -332,24 +414,26 @@ impl Hub {
     /// The connection completed the handshake: it is a client from now on and gets an
     /// outbound queue.
     pub fn client_joined(&mut self, conn: ConnId) -> ClientLink {
-        let capacity = self.limits.outbound_queue_frames.saturating_add(REPLY_HEADROOM);
-        let (frames, receiver) = mpsc::channel(capacity);
-        let kicked = Arc::new(Notify::new());
-        self.clients.insert(conn, Client { frames, kicked: Arc::clone(&kicked) });
-        ClientLink { frames: receiver, kicked }
+        let (outlet, frames) = Outlet::new(conn, self.limits.outlet());
+        let outlet = Arc::new(outlet);
+        self.clients.insert(conn, Arc::clone(&outlet));
+        ClientLink { frames, outlet }
     }
 
     /// How many frames are queued for a client and not yet taken by its writer. `None` when
     /// the connection is not a client (any more).
     pub fn backlog(&self, conn: ConnId) -> Option<usize> {
-        let frames = &self.clients.get(&conn)?.frames;
-        Some(frames.max_capacity() - frames.capacity())
+        self.clients.get(&conn)?.backlog()
     }
 
     /// Closes the client's outbound queue: what is queued can still be written, nothing new is
-    /// added, and its subscriptions end. Resources are not touched (spec §4.5 invariant).
+    /// added, and its subscriptions end (documents, session events, toys; waiting row
+    /// requests are dropped). Resources are not touched (spec §4.5 invariant).
     pub fn client_left(&mut self, conn: ConnId) {
-        self.clients.remove(&conn);
+        if let Some(outlet) = self.clients.remove(&conn) {
+            outlet.close();
+            self.sessions.client_left(&outlet);
+        }
         for toy in self.toys.values_mut() {
             toy.subscribers.remove(&conn);
         }
@@ -363,41 +447,26 @@ impl Hub {
         self.update_idle();
     }
 
-    /// Disconnects a client: it does not keep up with its event stream, or its writer is gone.
-    fn kick(&mut self, conn: ConnId, why: &'static str) {
-        if let Some(client) = self.clients.get(&conn) {
-            client.kicked.notify_one();
-            tracing::warn!(conn, why, "client disconnected");
-        }
-        self.client_left(conn);
-    }
-
     /// Queues the reply to a request. Never blocks and never disconnects a client for sending
     /// requests quickly: the connection task stops reading requests at
     /// [`Limits::reply_pause_mark`], and replies may use the slots that stream events may not,
     /// so there is room for the replies to the requests that were already read.
     fn send_reply(&mut self, conn: ConnId, frame: pb::ServerFrame) {
-        let Some(client) = self.clients.get(&conn) else { return };
-        match client.frames.try_send(frame) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Closed(_)) => self.kick(conn, "its writer has ended"),
-            // Only reachable if a caller handled requests without honouring the pause mark.
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                self.kick(conn, "no room for a reply: requests were not held back");
-            }
+        let Some(outlet) = self.clients.get(&conn) else { return };
+        if !outlet.reply(frame) && outlet.is_closed() {
+            self.client_left(conn);
         }
     }
 
     /// Queues a stream event. Never blocks: a client whose queue already holds
-    /// [`Limits::outbound_queue_frames`] frames is not keeping up and is disconnected. It
-    /// reconnects and resumes by sequence number (spec §6.5 "Reliability"); nobody else waits.
+    /// [`Limits::outbound_queue_frames`] frames or [`Limits::outbound_queue_bytes`] bytes is
+    /// not keeping up and is disconnected ([`Outlet::stream`]). It reconnects and resumes by
+    /// sequence number (spec §6.5 "Reliability"); nobody else waits.
     fn send_stream(&mut self, conn: ConnId, frame: pb::ServerFrame) {
-        let Some(backlog) = self.backlog(conn) else { return };
-        if backlog >= self.limits.outbound_queue_frames {
-            self.kick(conn, "it does not keep up with its event stream");
-            return;
+        let Some(outlet) = self.clients.get(&conn) else { return };
+        if !outlet.stream(frame) && outlet.is_closed() {
+            self.client_left(conn);
         }
-        self.send_reply(conn, frame);
     }
 
     /// Queues an error that answers no request, for example for a frame that could not be
@@ -409,7 +478,7 @@ impl Hub {
     // --- idle and stop -------------------------------------------------------------------
 
     fn is_idle(&self) -> bool {
-        self.connections.is_empty() && self.toys.is_empty()
+        self.connections.is_empty() && self.toys.is_empty() && self.sessions.live_count() == 0
     }
 
     /// Arms the idle deadline when the daemon becomes idle and disarms it on activity
@@ -444,9 +513,11 @@ impl Hub {
         }
     }
 
-    /// Stops the daemon. The first reason wins. The self-tick timers end at once.
+    /// Stops the daemon. The first reason wins. The self-tick timers end at once, and every
+    /// session is asked to end gracefully (spec §4.5, §6.6); what has not ended when the
+    /// daemon has stopped serving is ended by force ([`Sessions::finish`]).
     pub fn request_stop(&mut self, reason: StopReason) {
-        self.stop.send_if_modified(|current| {
+        let first = self.stop.send_if_modified(|current| {
             if current.is_none() {
                 *current = Some(reason);
                 true
@@ -454,6 +525,10 @@ impl Hub {
                 false
             }
         });
+        if first {
+            self.stop_requested_at = Some(std::time::Instant::now());
+            self.sessions.terminate_all();
+        }
         for toy in self.toys.values_mut() {
             toy.stop_ticker();
         }
@@ -665,9 +740,61 @@ impl Hub {
                 tracing::info!(resource = %id, "toy resource destroyed");
                 (Reply::ToyDestroy(pb::ToyDestroyResponse {}), Next::Continue)
             }),
-            // Sessions and documents: valid requests that this daemon does not serve yet. It
-            // does not announce their capability either.
-            _ => Err(RemoteError::unsupported("this daemon does not serve that request yet")),
+            Request::SessionCreate(create) => {
+                let created = self.sessions.create(&frame.operation_id, &create);
+                self.update_idle();
+                created.map(|session| {
+                    let body =
+                        Reply::SessionCreate(pb::SessionCreateResponse { session: Some(session) });
+                    (body, Next::Continue)
+                })
+            }
+            Request::SessionList(_) => {
+                let sessions = self.sessions.list();
+                Ok((Reply::SessionList(pb::SessionListResponse { sessions }), Next::Continue))
+            }
+            Request::SessionInput(input) => {
+                self.sessions.input(conn, &frame.operation_id, &input).map(|input_seq| {
+                    (Reply::SessionInput(pb::SessionInputResponse { input_seq }), Next::Continue)
+                })
+            }
+            Request::SessionResize(resize) => {
+                self.sessions.resize(conn, &resize).map(|(cols, rows)| {
+                    (Reply::SessionResize(pb::SessionResizeResponse { cols, rows }), Next::Continue)
+                })
+            }
+            Request::SessionTerminate(terminate) => {
+                self.sessions.terminate(&frame.operation_id, &terminate).map(|()| {
+                    (Reply::SessionTerminate(pb::SessionTerminateResponse {}), Next::Continue)
+                })
+            }
+            Request::SessionSubscribe(_) => {
+                let sessions = self.sessions.watch(conn);
+                Ok((
+                    Reply::SessionSubscribe(pb::SessionSubscribeResponse { sessions }),
+                    Next::Continue,
+                ))
+            }
+            Request::DocumentSubscribe(request) => {
+                let document = request.document_id.clone();
+                return self.document(conn, request_id, &document, DocRequest::Subscribe(request));
+            }
+            Request::DocumentSetWindow(request) => {
+                let document = request.document_id.clone();
+                return self.document(conn, request_id, &document, DocRequest::SetWindow(request));
+            }
+            Request::BlockRows(request) => {
+                let document = request.document_id.clone();
+                return self.document(conn, request_id, &document, DocRequest::Rows(request));
+            }
+            Request::DocumentUnsubscribe(request) => {
+                return self.document(
+                    conn,
+                    request_id,
+                    &request.document_id,
+                    DocRequest::Unsubscribe,
+                );
+            }
         };
 
         match outcome {
@@ -682,6 +809,23 @@ impl Hub {
         }
     }
 
+    /// A document request: handed to the session's worker, which answers it (in the
+    /// publisher's order, contract C-1.2). Only a request that cannot be handed over is
+    /// answered here.
+    fn document(
+        &mut self,
+        conn: ConnId,
+        request_id: u64,
+        document: &[u8],
+        request: DocRequest,
+    ) -> Next {
+        let Some(outlet) = self.outlet(conn) else { return Next::Continue };
+        if let Err(error) = self.sessions.document(&outlet, request_id, document, request) {
+            self.send_reply(conn, error_frame(request_id, error));
+        }
+        Next::Continue
+    }
+
     fn status(&self) -> Reply {
         let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
         Reply::DaemonStatus(pb::DaemonStatusResponse {
@@ -694,10 +838,10 @@ impl Hub {
         })
     }
 
-    /// `DaemonStop`: refused while live resources exist unless forced, because stopping the
-    /// daemon ends them (spec §4.5, §6.7).
+    /// `DaemonStop`: refused while live resources (running sessions, toys) exist unless
+    /// forced, because stopping the daemon ends them (spec §4.5, §6.7).
     fn daemon_stop(&mut self, stop: &pb::DaemonStopRequest) -> Result<(Reply, Next), RemoteError> {
-        let live = self.toys.len();
+        let live = self.resource_count();
         if live > 0 && !stop.force {
             return Err(RemoteError::permission_denied(format!(
                 "{live} live resource(s) would end with the daemon; repeat with force to stop anyway"
@@ -714,11 +858,16 @@ mod tests {
     use super::*;
 
     fn identity() -> Identity {
-        Identity { version: "9.9.9".into(), channel: Channel::dev(), pid: 4242 }
+        Identity {
+            version: "9.9.9".into(),
+            channel: Channel::dev(),
+            pid: 4242,
+            instance_id: [7; 16],
+        }
     }
 
     fn hub_with(limits: Limits, idle_exit: Option<Duration>) -> (Hub, HubSignals) {
-        Hub::new(identity(), limits, idle_exit)
+        Hub::new(identity(), limits, idle_exit, crate::sessions::test_sessions())
     }
 
     fn hub() -> (Hub, HubSignals) {
@@ -760,7 +909,7 @@ mod tests {
             let frame = pb::ClientFrame { request_id, operation_id: Vec::new(), body: Some(body) };
             let next = hub.handle(self.conn, frame);
             loop {
-                let frame = self.link.frames.try_recv().expect("a reply is queued");
+                let frame = self.link.frames.try_recv().expect("a reply is queued").frame;
                 if frame.request_id == 0 {
                     self.seen.push(stream_event(frame));
                     continue;
@@ -819,8 +968,8 @@ mod tests {
         /// Every stream event queued so far, as `(seq, value)`.
         fn events(&mut self) -> Vec<(u64, u64)> {
             let mut events = std::mem::take(&mut self.seen);
-            while let Ok(frame) = self.link.frames.try_recv() {
-                events.push(stream_event(frame));
+            while let Ok(queued) = self.link.frames.try_recv() {
+                events.push(stream_event(queued.frame));
             }
             events
         }
@@ -960,7 +1109,7 @@ mod tests {
         assert_eq!(fast.status(&mut hub).client_count, 1);
         let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
         let notified = runtime.block_on(async {
-            tokio::time::timeout(Duration::from_secs(5), slow.link.kicked.notified()).await
+            tokio::time::timeout(Duration::from_secs(5), slow.link.outlet.kicked()).await
         });
         assert!(notified.is_ok(), "the connection task of a disconnected client must be notified");
     }
@@ -1075,14 +1224,14 @@ mod tests {
         let ping = Some(Request::Ping(pb::PingRequest { nonce: 1 }));
         let zero = pb::ClientFrame { request_id: 0, operation_id: Vec::new(), body: ping };
         assert_eq!(hub.handle(peer.conn, zero), Next::Close);
-        let reply = peer.link.frames.try_recv().unwrap();
+        let reply = peer.link.frames.try_recv().unwrap().frame;
         assert!(
             matches!(reply.body, Some(Reply::Error(e)) if e.code == pb::ErrorCode::InvalidRequest as i32)
         );
 
         let empty = pb::ClientFrame { request_id: 9, operation_id: Vec::new(), body: None };
         assert_eq!(hub.handle(peer.conn, empty), Next::Close);
-        let reply = peer.link.frames.try_recv().unwrap();
+        let reply = peer.link.frames.try_recv().unwrap().frame;
         assert_eq!(reply.request_id, 9);
         assert!(
             matches!(reply.body, Some(Reply::Error(e)) if e.code == pb::ErrorCode::InvalidRequest as i32)
@@ -1090,7 +1239,7 @@ mod tests {
     }
 
     #[test]
-    fn a_second_hello_and_unserved_requests_are_errors_that_keep_the_connection() {
+    fn a_second_hello_is_an_error_that_keeps_the_connection() {
         let (mut hub, _signals) = hub();
         let mut peer = Peer::join(&mut hub);
         let (next, reply) = peer.call(&mut hub, Request::Hello(pb::Hello::default()));
@@ -1100,7 +1249,7 @@ mod tests {
         let (next, reply) =
             peer.call(&mut hub, Request::SessionList(pb::SessionListRequest::default()));
         assert_eq!(next, Next::Continue);
-        assert!(matches!(reply, Reply::Error(e) if e.code == pb::ErrorCode::Unsupported as i32));
+        assert_eq!(reply, Reply::SessionList(pb::SessionListResponse { sessions: Vec::new() }));
     }
 
     #[test]
@@ -1155,8 +1304,8 @@ mod tests {
 
         // What was queued stays in order for its writer: the events, then the reply.
         let mut queued = Vec::new();
-        while let Ok(frame) = slow.link.frames.try_recv() {
-            queued.push(frame.request_id);
+        while let Ok(item) = slow.link.frames.try_recv() {
+            queued.push(item.frame.request_id);
         }
         assert_eq!(queued, [0, 0, 0, 0, 0, 0, 0, 0, 77]);
     }
@@ -1178,7 +1327,7 @@ mod tests {
         }
         assert_eq!(hub.backlog(conn), Some(pause));
         for expected in 1..=pause as u64 {
-            assert_eq!(link.frames.try_recv().unwrap().request_id, expected, "in order");
+            assert_eq!(link.frames.try_recv().unwrap().frame.request_id, expected, "in order");
         }
         assert_eq!(hub.backlog(conn), Some(0));
         hub.connection_closed(conn);
