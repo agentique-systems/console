@@ -8,10 +8,7 @@
 use crate::env::EnvPath;
 use crate::ids::{BlockId, DocumentId, TerminalSessionId};
 
-/// Milliseconds since the Unix epoch, UTC. The domain crate never reads a clock; callers
-/// supply timestamps.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-pub struct Timestamp(pub u64);
+pub use crate::time::Timestamp;
 
 /// The block kinds Console v1 knows (spec §5.2). Kinds travel as stable string IDs so that
 /// a newer producer never breaks an older reader: an unknown ID is rendered as an
