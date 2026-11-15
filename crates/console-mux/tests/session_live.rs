@@ -278,17 +278,45 @@ fn prompts(session: &SessionHandle) -> usize {
     block_kinds(session).iter().filter(|kind| **kind == BlockKind::Prompt).count()
 }
 
-/// Waits until the shell waits for input: with integration, the cursor is in a prompt block;
-/// without, the shell has printed something.
+/// Waits until the shell waits for input. Without integration: the shell has printed
+/// something. With full integration (bash, PowerShell): the cursor is in a prompt block.
+///
+/// With prompt-level integration (cmd, ADR-021 §2 and ADR-008 Amendment A: `B` carries
+/// `level=prompt` and no `C` ever follows) the input start closes the prompt block and opens
+/// the command block at once, so the shell waits for input with the cursor in that command's
+/// output region (a `TerminalOutput` block whose parent is the open `Command`), and the
+/// command block follows the prompt block directly. The typed line is echoed there. The same
+/// shape holds while that command runs, so for cmd this tells "ready" only at the first
+/// prompt, which is where these tests ask for it.
 fn wait_ready(session: &SessionHandle, integrated: bool) {
     wait_until("the shell to be ready", || {
         if integrated {
             query(session, |engine| {
                 let cursor = engine.cursor().map(|(block, ..)| block);
-                cursor
-                    .and_then(|block| engine.document().get(block))
-                    .map(|block| block.envelope.kind)
-            }) == Some(BlockKind::Prompt)
+                let doc = engine.document();
+                let Some(cursor) = cursor.and_then(|block| doc.get(block)) else {
+                    return false;
+                };
+                if cursor.envelope.kind == BlockKind::Prompt {
+                    return true;
+                }
+                // Prompt-level: the cursor's region belongs to an open command that directly
+                // follows a prompt among the top-level blocks.
+                let Some(command) = cursor.envelope.parent.and_then(|id| doc.get(id)) else {
+                    return false;
+                };
+                let top: Vec<_> =
+                    doc.blocks().filter(|block| block.envelope.parent.is_none()).collect();
+                let at = top.iter().position(|block| block.envelope.id == command.envelope.id);
+                cursor.envelope.kind == BlockKind::TerminalOutput
+                    && command.envelope.kind == BlockKind::Command
+                    && !command.envelope.lifecycle.is_closed()
+                    && at.is_some_and(|at| {
+                        at + 1 == top.len()
+                            && at > 0
+                            && top[at - 1].envelope.kind == BlockKind::Prompt
+                    })
+            })
         } else {
             all_rows(session).iter().any(|row| !row.trim().is_empty())
         }
