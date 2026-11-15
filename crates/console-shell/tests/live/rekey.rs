@@ -661,19 +661,14 @@ fn the_manual_install_in_a_profile_plus_injection_reports_once(target: Target) {
     let line = "'<' + '<' + $ManualInstall + '|' + [Console]::OutputEncoding.CodePage + '>' + '>'";
     let ran = shell.run(line);
     let state = answer(&ran.output_text()).unwrap_or_default();
-    if !state.starts_with("manual-loaded") {
-        let said = policy_refusal(&shell.cap.snapshot());
-        eprintln!(
-            "SKIP: {target:?}: the execution policy of this machine does not load profile \
-             scripts, so the manual install did not run before the injected text. The policy \
-             was not overridden. PowerShell said: {}",
-            said.as_deref().unwrap_or("(nothing about the profile)")
-        );
+    // Only a refusal by the machine's policy is a skip. A profile that PowerShell did not
+    // refuse and that still did not load the manual install is a broken install: it fails.
+    if skipped_for_policy(&shell, "the manual install in the profile") {
         shell.finish();
         return;
     }
     // The hooks of the manual copy now belong to a session Console started: UTF-8 (spec §6.6).
-    assert_eq!(state, "manual-loaded|65001");
+    assert_eq!(state, "manual-loaded|65001", "{target:?}: the profile ran:\n{}", shell.dump());
     // Each boundary once: the exact run of markers, and nothing on another channel.
     assert_eq!(ran.names(), [format!("X({line})").as_str(), "E(0)", "W", "P"]);
     let ran = shell.run("cmd /c exit 7");

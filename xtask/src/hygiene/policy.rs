@@ -40,8 +40,11 @@
 //! # Where an override may stay
 //!
 //! Only in [`POLICY_ALLOW`]: an exact path, and in it the exact lines (each known by a text the
-//! line contains), each entry with its reason. Everything else is an error, and so is an entry
-//! line that no longer holds an override (remove the entry with the line).
+//! line contains), each entry with its reason. The rule's own source instead marks the regions
+//! that spell its patterns ([`Scope::Marked`]). Everything else is an error, and so is a stale
+//! entry: a listed line or a marked region that no longer holds an override, and an entry whose
+//! file is no longer tracked, no longer in the working tree, or no longer read by this rule
+//! (remove or update the entry with the line or the file).
 //!
 //! # What is NOT found, and stays a review matter
 //!
@@ -51,6 +54,10 @@
 //! - the process-scope variable set to a value that is not a literal policy name (a variable,
 //!   a constant, `format!`);
 //! - a switch built at run time (`format!`, concatenation, a variable).
+
+use std::fs;
+use std::io::Read as _;
+use std::path::Path;
 
 use super::lex::{self, Lexed};
 use super::{Rule, Violation, text};
@@ -67,46 +74,68 @@ pub(crate) const SCANNED_EXTENSIONS: &[&str] = &[
 /// documentation).
 pub(crate) const OWNER_CONFIGURATION: &str = ".claude/";
 
+/// Where in its file an entry of [`POLICY_ALLOW`] allows an override.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Scope {
+    /// The lines that contain one of these texts (compared exactly, letter case included).
+    /// Each text must name a line that holds an override.
+    Lines(&'static [&'static str]),
+    /// The lines from a line that contains [`REGION_START`] to the next line that contains
+    /// [`REGION_END`]. Each region must hold an override, and the file must have one. Only for
+    /// the rule's own source, which must spell the patterns it looks for.
+    Marked,
+}
+
 /// One entry of [`POLICY_ALLOW`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Allowed {
     /// The repository-relative path of one file, compared exactly.
     pub path: &'static str,
-    /// The lines of that file that may hold an override, each known by a text that the line
-    /// contains (compared exactly, letter case included). Empty only for the rule's own source,
-    /// which must spell every pattern it looks for.
-    pub lines: &'static [&'static str],
-    /// Why these lines may hold an override.
+    /// Where in that file an override may stand.
+    pub scope: Scope,
+    /// Why it may stand there.
     pub reason: &'static str,
 }
 
+/// This file, where findings about [`POLICY_ALLOW`] itself are reported.
+const POLICY_SOURCE: &str = "xtask/src/hygiene/policy.rs";
+
+/// The text of the comment line that opens a marked region (built here so that this line is
+/// not a marker itself).
+pub(crate) const REGION_START: &str = concat!("policy-override", ": allowed from here");
+/// The text of the comment line that closes a marked region.
+pub(crate) const REGION_END: &str = concat!("policy-override", ": allowed up to here");
+
+// policy-override: allowed from here (the allow-list names the lines it allows)
 /// The only places that may spell an override (see the module documentation).
 pub(crate) const POLICY_ALLOW: &[Allowed] = &[
     Allowed {
-        path: "xtask/src/hygiene/policy.rs",
-        lines: &[],
-        reason: "the rule itself: the patterns it looks for and the fixtures of its unit tests",
+        path: POLICY_SOURCE,
+        scope: Scope::Marked,
+        reason: "the rule itself: the patterns it looks for, this list, and the fixtures of its \
+                 unit tests, each in a marked region",
     },
     Allowed {
         path: "crates/console-shell/src/inject.rs",
-        lines: &[
+        scope: Scope::Lines(&[
             r#"&["-EncodedCommand", "RwBlAHQALQBEAGEAdABlAA=="]"#,
             r#"&["-NoLogo", "-ExecutionPolicy"]"#,
             r#"&["-ExecutionPolicy", "Restricted"]"#,
             r#"&["-ex", "Bypass", "-NoLogo"]"#,
             r#"&["-ep", "RemoteSigned"]"#,
-        ],
+        ]),
         reason: "unit-test data: launch arguments a user may have configured, given to the \
                  classifier, which must keep them and add none (ADR-008 Amendment B)",
     },
     Allowed {
         path: "crates/console-shell/tests/live/powershell.rs",
-        lines: &[r#"args: &["-ExecutionPolicy", "Restricted"]"#],
+        scope: Scope::Lines(&[r#"args: &["-ExecutionPolicy", "Restricted"]"#]),
         reason: "measures injection under the strictest policy (spec §5.4: it must work under \
                  the default policy without changing it); a stricter policy loosens nothing \
                  (COMMON.md)",
     },
 ];
+// policy-override: allowed up to here
 
 /// True when the rule reads `path`: a source or script file outside [`OWNER_CONFIGURATION`].
 /// `first_bytes` are the first bytes of the file (a `#!` line makes any file a script).
@@ -120,6 +149,7 @@ pub(crate) fn in_scope(path: &str, first_bytes: &[u8]) -> bool {
     listed || first_bytes.starts_with(b"#!")
 }
 
+// policy-override: allowed from here (the patterns)
 /// The policy parameter of `powershell.exe` and `pwsh`, lower case.
 const POLICY_PARAMETER: &str = "executionpolicy";
 /// The alias of [`POLICY_PARAMETER`].
@@ -140,6 +170,10 @@ const ENCODED_ABBREVIATION: &str = "enc";
 /// tools' options.
 const POLICY_NAMES: &[&str] =
     &["bypass", "unrestricted", "remotesigned", "allsigned", "restricted"];
+/// The named parameter that carries a value to `Set-Item` and `New-Item`, lower case. Any
+/// prefix of it from two letters on counts (`-v` alone is ambiguous with `-Verbose`).
+const VALUE_PARAMETER: &str = "value";
+// policy-override: allowed up to here
 
 /// What a finding is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -241,6 +275,13 @@ fn switch_at(text: &str, lower: &str, at: usize, prefix: usize) -> Option<Hit> {
     if name == ENCODED_PARAMETER || (single_dash && name == ENCODED_ABBREVIATION) {
         return Some(Hit { offset: at, kind: Kind::Encoded, text: written() });
     }
+    // PowerShell also takes the alias after `--` and `/`. Spelled so, it is too common in
+    // other tools' options and in paths, so it counts when a policy name follows.
+    if name == POLICY_ALIAS {
+        let (start, end) = policy_name_after(lower, name_end, same_line_separator)?;
+        let text = format!("{} {}", written(), &text[start..end]);
+        return Some(Hit { offset: at, kind: Kind::Policy, text });
+    }
     // PowerShell accepts any unambiguous prefix of a parameter name; `ex` is the shortest one
     // of the policy parameter. Alone it is too common elsewhere (`find -exec`, `set -ex`).
     if name.len() >= 2 && POLICY_PARAMETER.starts_with(name) {
@@ -261,9 +302,44 @@ fn variable_at(scanned: &str, lower: &str, source: &str, at: usize) -> Option<Hi
         return None;
     }
     let source_lower = source.to_ascii_lowercase();
-    let (start, value_end) = policy_name_after(&source_lower, end, assignment_separator)?;
+    // `${env:Name}`: the brace closes the name.
+    let after = end + usize::from(source_lower.as_bytes().get(end) == Some(&b'}'));
+    let value = policy_name_after(&source_lower, after, assignment_separator)
+        .or_else(|| value_parameter_after(&source_lower, after))
+        .or_else(|| {
+            // `Set-Item -Value Bypass -Path Env:Name`: on the PowerShell `Env:` drive, a
+            // `-Value` with a policy name anywhere on the line sets the variable.
+            lower[..at].ends_with("env:").then(|| value_parameter_on_line(&source_lower, at))?
+        });
+    let (start, value_end) = value?;
     let text = format!("{} {}", &scanned[at..end], &source[start..value_end]);
     Some(Hit { offset: at, kind: Kind::Environment, text })
+}
+
+/// The policy name passed as `-Value <name>` right after `from` (only separators between).
+fn value_parameter_after(lower: &str, from: usize) -> Option<(usize, usize)> {
+    let bytes = lower.as_bytes();
+    let dash = from + bytes[from..].iter().take_while(|&&byte| assignment_separator(byte)).count();
+    value_parameter_at(lower, dash)
+}
+
+/// The policy name passed as `-Value <name>` at `dash`, if a value parameter starts there.
+fn value_parameter_at(lower: &str, dash: usize) -> Option<(usize, usize)> {
+    let bytes = lower.as_bytes();
+    if bytes.get(dash) != Some(&b'-') || !starts_word(bytes, dash) {
+        return None;
+    }
+    let end = word_end(bytes, dash + 1);
+    let name = &lower[dash + 1..end];
+    (name.len() >= 2 && VALUE_PARAMETER.starts_with(name))
+        .then(|| policy_name_after(lower, end, same_line_separator))?
+}
+
+/// The policy name passed as `-Value <name>` anywhere on the line that holds `at`.
+fn value_parameter_on_line(lower: &str, at: usize) -> Option<(usize, usize)> {
+    let line_start = lower[..at].rfind('\n').map_or(0, |newline| newline + 1);
+    let line_end = lower[at..].find('\n').map_or(lower.len(), |newline| at + newline);
+    (line_start..line_end).find_map(|dash| value_parameter_at(lower, dash))
 }
 
 /// Finds every override in `text` (see the module documentation for the patterns).
@@ -306,39 +382,141 @@ pub(crate) fn check(path: &str, src: &str) -> Vec<Violation> {
 }
 
 fn check_with(table: &[Allowed], path: &str, src: &str) -> Vec<Violation> {
-    let entry = table.iter().find(|entry| entry.path == path);
-    if entry.is_some_and(|entry| entry.lines.is_empty()) {
-        return Vec::new();
-    }
+    let error =
+        |line: usize, detail: String| Violation::error(Rule::PolicyOverride, path, line, detail);
     let is_rust = text::extension(path).is_some_and(|ext| ext.eq_ignore_ascii_case("rs"));
     let hits = if is_rust {
         find_in(&Lexed::new(src).literals_joined(), src)
     } else {
         find_overrides(src)
     };
-    let allowed_lines = entry.map_or(&[][..], |entry| entry.lines);
-    let mut used = vec![false; allowed_lines.len()];
     let mut found = Vec::new();
-    for hit in &hits {
-        let line = lex::line_of(src, hit.offset);
-        let line_text = src.lines().nth(line - 1).unwrap_or_default();
-        match allowed_lines.iter().position(|pattern| line_text.contains(pattern)) {
-            Some(index) => used[index] = true,
-            None => found.push(Violation::error(Rule::PolicyOverride, path, line, hit.detail())),
+    // Where overrides may stand, each with a description for a stale entry: (first line, last
+    // line, what).
+    let mut allowed: Vec<(usize, usize, String)> = Vec::new();
+    match table.iter().find(|entry| entry.path == path).map(|entry| entry.scope) {
+        None => {}
+        Some(Scope::Lines(patterns)) => {
+            for pattern in patterns {
+                let lines: Vec<usize> = src
+                    .lines()
+                    .enumerate()
+                    .filter(|(_, text)| text.contains(pattern))
+                    .map(|(index, _)| index + 1)
+                    .collect();
+                if lines.is_empty() {
+                    let detail = format!(
+                        "the POLICY_ALLOW line `{pattern}` is not in this file: remove the entry"
+                    );
+                    found.push(error(1, detail));
+                }
+                for line in lines {
+                    allowed.push((line, line, format!("the POLICY_ALLOW line `{pattern}`")));
+                }
+            }
+        }
+        Some(Scope::Marked) => {
+            let Regions { regions, broken } = marked_regions(src);
+            if regions.is_empty() && broken.is_empty() {
+                found.push(error(
+                    1,
+                    "POLICY_ALLOW marks regions in this file, and it has none: \
+                                     mark them or remove the entry"
+                        .to_owned(),
+                ));
+            }
+            found.extend(broken.into_iter().map(|(line, detail)| error(line, detail)));
+            for (first, last) in regions {
+                allowed.push((first, last, format!("the marked region from line {first}")));
+            }
         }
     }
-    for (pattern, used) in allowed_lines.iter().zip(used) {
+    let mut used = vec![false; allowed.len()];
+    for hit in &hits {
+        let line = lex::line_of(src, hit.offset);
+        match allowed.iter().position(|(first, last, _)| (*first..=*last).contains(&line)) {
+            Some(index) => used[index] = true,
+            None => found.push(error(line, hit.detail())),
+        }
+    }
+    for ((first, _, what), used) in allowed.into_iter().zip(used) {
         if !used {
-            let line = src.find(pattern).map_or(1, |at| lex::line_of(src, at));
-            let detail = format!(
-                "the POLICY_ALLOW line `{pattern}` holds no override in this file: remove the entry"
-            );
-            found.push(Violation::error(Rule::PolicyOverride, path, line, detail));
+            found.push(error(first, format!("{what} holds no override: remove the entry")));
         }
     }
     found
 }
 
+/// The marked regions of a file, and its markers that do not pair up.
+struct Regions {
+    /// `(first line, last line)` of each region, markers included.
+    regions: Vec<(usize, usize)>,
+    /// `(line, detail)` of each marker that does not pair up.
+    broken: Vec<(usize, String)>,
+}
+
+/// The marked regions of `src` (see [`Scope::Marked`]).
+fn marked_regions(src: &str) -> Regions {
+    let mut regions = Vec::new();
+    let mut broken = Vec::new();
+    let mut open: Option<usize> = None;
+    for (index, text) in src.lines().enumerate() {
+        let line = index + 1;
+        if text.contains(REGION_START) {
+            if let Some(first) = open {
+                broken.push((
+                    line,
+                    format!("a marked region starts inside the one from line {first}"),
+                ));
+            }
+            open = Some(line);
+        } else if text.contains(REGION_END) {
+            match open.take() {
+                Some(first) => regions.push((first, line)),
+                None => broken.push((line, "a marked region ends that never started".to_owned())),
+            }
+        }
+    }
+    if let Some(first) = open {
+        broken.push((first, "a marked region starts here and never ends".to_owned()));
+    }
+    Regions { regions, broken }
+}
+
+/// Rule 9 over the tracked list: every entry of [`POLICY_ALLOW`] names a tracked file that is in
+/// the working tree and that this rule reads, so that no entry outlives a deleted or renamed
+/// file. Reported at [`POLICY_SOURCE`].
+pub(crate) fn check_allow_list(root: &Path, tracked: &[&str]) -> Vec<Violation> {
+    check_allow_list_with(POLICY_ALLOW, root, tracked)
+}
+
+fn check_allow_list_with(table: &[Allowed], root: &Path, tracked: &[&str]) -> Vec<Violation> {
+    let mut found = Vec::new();
+    for entry in table {
+        let full = root.join(entry.path);
+        let mut head = [0u8; 2];
+        let head_len = fs::File::open(&full).and_then(|mut file| file.read(&mut head)).unwrap_or(0);
+        let problem = if !tracked.contains(&entry.path) {
+            Some("is not tracked")
+        } else if !full.is_file() {
+            Some("is not in the working tree")
+        } else if !in_scope(entry.path, &head[..head_len]) {
+            Some("is not a file this rule reads")
+        } else {
+            None
+        };
+        if let Some(problem) = problem {
+            let detail = format!(
+                "POLICY_ALLOW names `{}`, which {problem}: remove or update the entry",
+                entry.path
+            );
+            found.push(Violation::error(Rule::PolicyOverride, POLICY_SOURCE, 1, detail));
+        }
+    }
+    found
+}
+
+// policy-override: allowed from here (the unit tests spell every pattern)
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -456,9 +634,16 @@ mod tests {
         assert_eq!(found(r#""/EncodedCommand", "AAAA""#), ["/EncodedCommand"]);
         assert_eq!(found("pwsh --encodedcommand AAAA"), ["--encodedcommand"]);
         assert_eq!(found("powershell /ex Bypass"), ["/ex Bypass"]);
+        // The alias after `--` or `/` counts with a policy name behind it (WP M1-25 review).
+        assert_eq!(found("powershell /ep Bypass -File x.ps1"), ["/ep Bypass"]);
+        assert_eq!(found("pwsh --ep Bypass"), ["--ep Bypass"]);
+        assert_eq!(found("pwsh /EP:RemoteSigned"), ["/EP RemoteSigned"]);
+        assert_eq!(found(r#"["--ep", "Unrestricted"]"#), ["--ep Unrestricted"]);
         // The short names are too short to tell from a path or another tool's long option.
         for text in [
             "tool --ep 3",
+            "tool --ep default",
+            "cd /ep bypassed",
             "tool --enc aes",
             "cd /ep",
             "cd /enc",
@@ -540,6 +725,24 @@ mod tests {
                 "PSExecutionPolicyPreference = \"Restricted\"",
                 "PSExecutionPolicyPreference Restricted",
             ),
+            // WP M1-25 review: the braced variable and the named parameters of the `Env:` drive.
+            ("${env:PSExecutionPolicyPreference} = 'Bypass'", "PSExecutionPolicyPreference Bypass"),
+            (
+                "Set-Item -Path Env:PSExecutionPolicyPreference -Value Bypass",
+                "PSExecutionPolicyPreference Bypass",
+            ),
+            (
+                "Set-Item -Path Env:\\PSExecutionPolicyPreference -Value:'RemoteSigned'",
+                "PSExecutionPolicyPreference RemoteSigned",
+            ),
+            (
+                "New-Item -Path Env:PSExecutionPolicyPreference -Va Unrestricted -Force",
+                "PSExecutionPolicyPreference Unrestricted",
+            ),
+            (
+                "Set-Item -Value Bypass -Path Env:PSExecutionPolicyPreference",
+                "PSExecutionPolicyPreference Bypass",
+            ),
         ] {
             assert_eq!(found(text), [expected], "{text}");
         }
@@ -570,6 +773,11 @@ mod tests {
             "'policy=' + $env:PSExecutionPolicyPreference + '.'",
             "PSExecutionPolicyPreference=Undefined",
             "PSExecutionPolicyPreference=Default",
+            "${env:PSExecutionPolicyPreference} = $null",
+            "Remove-Item -Path Env:PSExecutionPolicyPreference -Verbose",
+            "Set-Item -Path Env:PSExecutionPolicyPreference -Value $null",
+            "Set-Item -Path Env:PSExecutionPolicyPreference -V Bypass",
+            "Get-Item -Path Env:PSExecutionPolicyPreference -ErrorAction Ignore",
         ] {
             assert_eq!(found(text), Vec::<String>::new(), "{text}");
         }
@@ -699,11 +907,21 @@ mod tests {
         );
     }
 
+    /// The lines `body` framed by the markers of a region.
+    fn marked(body: &str) -> String {
+        format!("// {REGION_START} (fixture)\n{body}// {REGION_END}\n")
+    }
+
     const TABLE: &[Allowed] = &[
-        Allowed { path: "tools/rule.rs", lines: &[], reason: "the rule" },
+        Allowed { path: "tools/rule.rs", scope: Scope::Marked, reason: "the rule" },
         Allowed {
             path: "scripts/strict.ps1",
-            lines: &["-ExecutionPolicy Restricted", "pwsh -enc $data"],
+            scope: Scope::Lines(&["-ExecutionPolicy Restricted", "pwsh -enc $data"]),
+            reason: "stricter",
+        },
+        Allowed {
+            path: "crates/x/src/strict.rs",
+            scope: Scope::Lines(&["// keep: strict"]),
             reason: "stricter",
         },
     ];
@@ -713,8 +931,6 @@ mod tests {
         let script = "pwsh -ExecutionPolicy Bypass -File a.ps1\n\
                       pwsh -ExecutionPolicy Restricted -File a.ps1\n\
                       pwsh -enc $data\n";
-        // A whole-file entry: the rule's own source is silent.
-        assert_eq!(check_with(TABLE, "tools/rule.rs", "x(\"-ExecutionPolicy\")"), Vec::new());
         // A line entry allows its lines and nothing else in the file.
         assert_eq!(
             rendered(&check_with(TABLE, "scripts/strict.ps1", script)),
@@ -734,16 +950,110 @@ mod tests {
     }
 
     #[test]
-    fn an_allow_list_line_without_an_override_is_reported() {
+    fn a_stale_allow_list_line_is_reported() {
+        // The line is gone.
         let script =
             "pwsh -ExecutionPolicy Restricted -File a.ps1\n# the encoded line was removed\n";
         assert_eq!(
             rendered(&check_with(TABLE, "scripts/strict.ps1", script)),
+            ["scripts/strict.ps1:1: policy-override: the POLICY_ALLOW line `pwsh -enc $data` is \
+                 not in this file: remove the entry"]
+        );
+        // The line is there and holds no override any more.
+        assert_eq!(
+            rendered(&check_with(TABLE, "crates/x/src/strict.rs", "fn f() {}\n// keep: strict\n")),
+            ["crates/x/src/strict.rs:2: policy-override: the POLICY_ALLOW line `// keep: strict` \
+                 holds no override: remove the entry"]
+        );
+    }
+
+    /// WP M1-25 review: the rule's own source is allowed only in its marked regions.
+    #[test]
+    fn a_marked_file_is_allowed_only_inside_its_regions() {
+        let inside = "const P: &str = \"-ExecutionPolicy\";\n";
+        let src = format!("fn f() {{}}\n{}{}", marked(inside), marked(inside));
+        assert_eq!(check_with(TABLE, "tools/rule.rs", &src), Vec::new());
+
+        // An override outside the regions is an error like anywhere else.
+        let src = format!("{}const Q: &str = \"-ep\";\n", marked(inside));
+        assert_eq!(
+            rendered(&check_with(TABLE, "tools/rule.rs", &src)),
+            ["tools/rule.rs:4: policy-override: execution-policy override `-ep`"]
+        );
+
+        // A region without an override, and a file without regions, are stale.
+        let src = format!("{}{}", marked(inside), marked("fn g() {}\n"));
+        assert_eq!(
+            rendered(&check_with(TABLE, "tools/rule.rs", &src)),
+            ["tools/rule.rs:4: policy-override: the marked region from line 4 holds no \
+                 override: remove the entry"]
+        );
+        assert_eq!(
+            rendered(&check_with(TABLE, "tools/rule.rs", "fn f() {}\n")),
+            ["tools/rule.rs:1: policy-override: POLICY_ALLOW marks regions in this file, and it \
+                 has none: mark them or remove the entry"]
+        );
+
+        // Markers that do not pair up are errors, and allow nothing.
+        let unterminated = format!("// {REGION_START}\n{inside}");
+        assert_eq!(
+            rendered(&check_with(TABLE, "tools/rule.rs", &unterminated)),
             [
-                "scripts/strict.ps1:1: policy-override: the POLICY_ALLOW line `pwsh -enc $data` holds \
-              no override in this file: remove the entry"
+                "tools/rule.rs:1: policy-override: a marked region starts here and never ends",
+                "tools/rule.rs:2: policy-override: execution-policy override `-ExecutionPolicy`",
             ]
         );
+        let stray_end = format!("{inside}// {REGION_END}\n");
+        assert_eq!(
+            rendered(&check_with(TABLE, "tools/rule.rs", &stray_end)),
+            [
+                "tools/rule.rs:1: policy-override: execution-policy override `-ExecutionPolicy`",
+                "tools/rule.rs:2: policy-override: a marked region ends that never started",
+            ]
+        );
+        let nested = format!("// {REGION_START}\n{}", marked(inside));
+        assert!(
+            rendered(&check_with(TABLE, "tools/rule.rs", &nested)).contains(
+                &"tools/rule.rs:2: policy-override: a marked region starts inside the \
+                            one from line 1"
+                    .to_owned()
+            )
+        );
+        // A marker only counts in its own file's entry: elsewhere it allows nothing.
+        assert_eq!(check_with(TABLE, "crates/x/src/other.rs", &marked(inside)).len(), 1);
+    }
+
+    /// WP M1-25 review: an entry for a deleted, renamed, or unread file is an error.
+    #[test]
+    fn an_allow_list_entry_for_a_missing_file_is_reported() {
+        let table: &[Allowed] = &[
+            Allowed { path: "tools/rule.rs", scope: Scope::Marked, reason: "kept" },
+            Allowed { path: "scripts/renamed.ps1", scope: Scope::Lines(&["x"]), reason: "gone" },
+            Allowed { path: "scripts/deleted.ps1", scope: Scope::Lines(&["x"]), reason: "gone" },
+            Allowed { path: "docs/notes.md", scope: Scope::Lines(&["x"]), reason: "unread" },
+        ];
+        let (dir, _) = fixture(&[
+            ("tools/rule.rs", b"fn f() {}\n"),
+            ("scripts/renamed2.ps1", b"x\n"),
+            ("docs/notes.md", b"x\n"),
+        ]);
+        // `deleted.ps1` is still in the index but no longer in the working tree.
+        let tracked = ["tools/rule.rs", "scripts/deleted.ps1", "docs/notes.md"];
+        assert_eq!(
+            rendered(&check_allow_list_with(table, dir.path(), &tracked)),
+            [
+                "xtask/src/hygiene/policy.rs:1: policy-override: POLICY_ALLOW names \
+                 `docs/notes.md`, which is not a file this rule reads: remove or update the entry",
+                "xtask/src/hygiene/policy.rs:1: policy-override: POLICY_ALLOW names \
+                 `scripts/deleted.ps1`, which is not in the working tree: remove or update the entry",
+                "xtask/src/hygiene/policy.rs:1: policy-override: POLICY_ALLOW names \
+                 `scripts/renamed.ps1`, which is not tracked: remove or update the entry",
+            ]
+        );
+        // The real list names files of this repository.
+        let root = crate::hygiene::workspace_root();
+        let tracked: Vec<&str> = POLICY_ALLOW.iter().map(|entry| entry.path).collect();
+        assert_eq!(check_allow_list(&root, &tracked), Vec::new());
     }
 
     #[test]
@@ -751,12 +1061,18 @@ mod tests {
         for entry in POLICY_ALLOW {
             assert!(!entry.reason.trim().is_empty(), "{} needs a reason", entry.path);
             assert!(!entry.path.ends_with('/') && !entry.path.contains('*'), "{}", entry.path);
-            assert!(entry.lines.iter().all(|line| !line.trim().is_empty()), "{}", entry.path);
+            if let Scope::Lines(lines) = entry.scope {
+                assert!(!lines.is_empty(), "{}", entry.path);
+                assert!(lines.iter().all(|line| !line.trim().is_empty()), "{}", entry.path);
+            }
         }
-        // Only the rule's own source is allowed as a whole file.
-        let whole: Vec<&str> =
-            POLICY_ALLOW.iter().filter(|e| e.lines.is_empty()).map(|e| e.path).collect();
-        assert_eq!(whole, ["xtask/src/hygiene/policy.rs"]);
+        // Only the rule's own source marks regions.
+        let marked: Vec<&str> = POLICY_ALLOW
+            .iter()
+            .filter(|entry| entry.scope == Scope::Marked)
+            .map(|entry| entry.path)
+            .collect();
+        assert_eq!(marked, [POLICY_SOURCE]);
         // The places of WP M1-25 and every other path are under the rule.
         for path in [
             "benchmarks/src/machine.rs",
@@ -769,17 +1085,24 @@ mod tests {
         ] {
             assert_eq!(check(path, "x(\"-ExecutionPolicy\", \"Bypass\")").len(), 1, "{path}");
         }
-        // An allowed file is allowed only on its lines.
+        // An allowed file is allowed only on its lines, and the rule's own source only in its
+        // regions.
         let other_line = "x(\"-ExecutionPolicy\", \"Bypass\")\n";
-        let inject = check("crates/console-shell/src/inject.rs", other_line);
-        assert!(inject.iter().any(|v| v.detail == "execution-policy override `-ExecutionPolicy`"));
+        for path in ["crates/console-shell/src/inject.rs", POLICY_SOURCE] {
+            let found = check(path, other_line);
+            assert!(
+                found.iter().any(|v| v.detail == "execution-policy override `-ExecutionPolicy`"),
+                "{path}: {found:?}"
+            );
+        }
     }
 
     /// Rule 9 over a tree: source and script files are read, documents and the machine owner's
-    /// configuration are not, and only the rule's own source is silent.
+    /// configuration are not, and only the marked regions of the rule's own source are silent.
     #[test]
     fn policy_overrides_are_found_in_code_and_scripts_only() {
         let launch = b"pwsh -NoProfile -ExecutionPolicy Bypass -File x.ps1\n";
+        let own = marked("const P: &str = \"-ExecutionPolicy\";\n");
         let (dir, files) = fixture(&[
             (".gitattributes", GITATTRIBUTES.as_bytes()),
             ("scripts/build.ps1", launch),
@@ -795,8 +1118,8 @@ mod tests {
             // The machine owner's configuration is not the repository's code.
             (".claude/settings.json", b"{ \"args\": [\"-NoProfile\", \"-ExecutionPolicy\", \"Bypass\"] }\n"),
             (".claude/hooks/guard.ps1", b"Set-ExecutionPolicy -Scope Process Bypass\n"),
-            // The rule's own source spells what it looks for; its neighbours do not.
-            ("xtask/src/hygiene/policy.rs", b"const P: &str = \"-ExecutionPolicy\";\n"),
+            // The rule's own source spells what it looks for, in a region; its neighbours do not.
+            (POLICY_SOURCE, own.as_bytes()),
             ("xtask/src/hygiene/lex.rs", b"const P: &str = \"-ExecutionPolicy\";\n"),
         ]);
         assert_eq!(
@@ -812,3 +1135,4 @@ mod tests {
         );
     }
 }
+// policy-override: allowed up to here

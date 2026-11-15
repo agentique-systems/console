@@ -303,6 +303,8 @@ pub(crate) fn workspace_root() -> PathBuf {
 pub(crate) fn check_repo(root: &Path) -> anyhow::Result<Report> {
     let files = tracked_files(root)?;
     let mut findings = check_tree(root, &files);
+    let paths: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();
+    findings.extend(policy::check_allow_list(root, &paths));
     let graph = deps::Graph::from_metadata(&cargo_metadata(root)?)?;
     let manifest_text = |path: &str| fs::read_to_string(root.join(path)).ok();
     findings.extend(deps::check(&graph, deps::RULES, &manifest_text));
