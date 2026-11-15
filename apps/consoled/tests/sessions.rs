@@ -269,6 +269,8 @@ fn cmd_runs_a_typed_command_and_exits_with_its_code() {
     });
     client.subscribe(&created.document_id, 0);
     wait_ready(&mut client);
+    // cmd's integration is its prompt (partial, unverified): the prompt is a block.
+    client.until("a prompt block", |view| view.kinds().iter().any(|kind| kind == "console.prompt"));
 
     client.type_text(&session, &format!("echo {SECRET}\r"));
     client.until("the echo's output", |view| {
