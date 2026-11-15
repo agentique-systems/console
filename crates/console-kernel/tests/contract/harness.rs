@@ -268,6 +268,11 @@ pub struct Kernel {
     pub tokens: Vec<Token>,
     /// The session's starting directory.
     pub work: PathBuf,
+    /// The session's home directory (hermetic sessions: a temporary one).
+    home: PathBuf,
+    /// The names of the channel's pipe ends in the shell: the inherited pair (from host, to
+    /// host) and, on Windows, the pair `rebind` moved the kernel to.
+    pub channel_names: Vec<String>,
     _dirs: Vec<tempfile::TempDir>,
 }
 
@@ -410,7 +415,10 @@ impl Kernel {
         let screen = Shared::new(Screen::default());
         capture_screen(reader, Arc::clone(&screen), Arc::clone(&input));
         let lines = Shared::new(Lines::default());
-        capture_lines(from_shell, Arc::clone(&lines));
+        // Windows: the first channel carries `hello` and `ready` and nothing else (k0 rebind);
+        // its reader stops after them, which closes the host's end of that pipe.
+        let rebind = windows() && shell.relay.is_none();
+        capture_lines(from_shell, Arc::clone(&lines), rebind.then_some(2));
 
         let init = Token::generate().expect("token");
         let mut kernel = Kernel {
@@ -425,6 +433,8 @@ impl Kernel {
             hello_end: 0,
             tokens: vec![init.clone()],
             work: work_dir.path().to_path_buf(),
+            home: home.clone(),
+            channel_names: vec![names.from_host.clone(), names.to_host.clone()],
             _dirs: vec![home_dir, work_dir, integration],
         };
         kernel.send(&HostMessage::Init { token: init.clone() });
@@ -436,6 +446,7 @@ impl Kernel {
             "{hello:?}"
         );
         kernel.hello = hello;
+        let new_writer = rebind.then(|| kernel.rebind());
         let (at, end, _) = kernel
             .find_marker(
                 0,
@@ -445,27 +456,82 @@ impl Kernel {
             .unwrap_or_else(|| panic!("no hello marker. Terminal: {}", kernel.dump()));
         kernel.startup = kernel.screen.lock().bytes[..at].to_vec();
         kernel.hello_end = end;
-        match kernel.next_message(TIMEOUT) {
-            Some(ShellMessage::Ready { .. }) => {}
-            other => panic!("expected ready, got {other:?}"),
+        // `ready` (first channel) and, after a rebind, `rebound` (new channel): the two travel
+        // on different pipes, so in either order.
+        let (mut ready, mut rebound) = (false, new_writer.is_none());
+        while !(ready && rebound) {
+            match kernel.next_message(TIMEOUT) {
+                Some(ShellMessage::Ready { .. }) if !ready => ready = true,
+                Some(ShellMessage::Rebound) if !rebound => rebound = true,
+                other => panic!("expected ready and rebound, got {other:?}"),
+            }
+        }
+        if let Some(writer) = new_writer {
+            // From now on the new channel; the host's end of the first one closes.
+            *kernel.to_shell.lock().expect("lock") = Some(writer);
         }
         kernel
     }
 
-    /// Writes one message to the shell.
-    pub fn send(&self, message: &HostMessage) {
+    /// k0 `rebind` (Windows): a second pair of pipes; the shell's ends handed to the kernel's
+    /// process not inheritable; `rebind` on the first channel. Returns the host's write end of
+    /// the new channel, to be used once `rebound` has come.
+    fn rebind(&mut self) -> std::io::PipeWriter {
+        let ShellMessage::Hello { pid: Some(pid), .. } = self.hello else {
+            panic!("a Windows kernel says its process id in hello: {:?}", self.hello)
+        };
+        eprintln!("kernel process {pid}; process started by the host {}", self.pty.pid());
+        let (from_host_read, to_shell) = console_pty::anonymous_pipe().expect("pipe");
+        let (from_shell, to_host_write) = console_pty::anonymous_pipe().expect("pipe");
+        let from_host = self
+            .pty
+            .hand_over(pid, InheritedPipe::reader(from_host_read).expect("pipe end"))
+            .expect("hand the read end over");
+        let to_host = self
+            .pty
+            .hand_over(pid, InheritedPipe::writer(to_host_write).expect("pipe end"))
+            .expect("hand the write end over");
+        capture_lines(from_shell, Arc::clone(&self.lines), None);
+        self.channel_names.extend([from_host.clone(), to_host.clone()]);
+        self.send(&HostMessage::Rebind { from_host, to_host });
+        to_shell
+    }
+
+    /// The session's home directory (in a hermetic session, the temporary one the test's
+    /// startup files are in).
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
+    /// Writes one message to the shell, or returns the error writing it gave (a broken pipe
+    /// when no reader is left).
+    pub fn try_send(&self, message: &HostMessage) -> std::io::Result<()> {
         let mut guard = self.to_shell.lock().expect("lock");
         let pipe = guard.as_mut().expect("the channel is open");
-        pipe.write_all(message.encode().as_bytes()).expect("write the channel");
-        pipe.flush().expect("flush");
+        pipe.write_all(message.encode().as_bytes())?;
+        pipe.flush()
+    }
+
+    /// Writes one message to the shell.
+    pub fn send(&self, message: &HostMessage) {
+        self.try_send(message).expect("write the channel");
     }
 
     /// The next message from the shell, decoded, or `None` on timeout or the end of the
     /// channel. A line that does not decode fails the test.
     pub fn next_message(&self, timeout: Duration) -> Option<ShellMessage> {
-        let (mut lines, _) = self.lines.wait_until(timeout, |l| !l.queue.is_empty() || l.ended);
-        let (_, line) = lines.queue.pop_front()?;
-        Some(ShellMessage::decode(&line).unwrap_or_else(|e| panic!("bad message {line:?}: {e}")))
+        loop {
+            let (mut lines, _) = self.lines.wait_until(timeout, |l| !l.queue.is_empty() || l.ended);
+            let (_, line) = lines.queue.pop_front()?;
+            match ShellMessage::decode(&line) {
+                Ok(message) => return Some(message),
+                // k0: a receiver ignores messages it does not know.
+                Err(console_kernel::MessageError::Unknown) => {
+                    eprintln!("ignored an unknown message on the channel");
+                }
+                Err(error) => panic!("bad message {line:?}: {error}"),
+            }
+        }
     }
 
     /// Waits for the end of the channel (the shell closed its write end).
@@ -656,19 +722,26 @@ fn capture_screen(
     });
 }
 
-/// Reads the channel line by line on a thread.
-fn capture_lines(pipe: std::io::PipeReader, lines: Arc<Shared<Lines>>) {
+/// Reads the channel line by line on a thread. With a `limit`, the thread stops after that
+/// many lines and closes its end of the pipe (the first channel after a rebind); without one,
+/// it reads to the end and marks the channel ended.
+fn capture_lines(pipe: std::io::PipeReader, lines: Arc<Shared<Lines>>, limit: Option<usize>) {
     std::thread::spawn(move || {
         let reader = BufReader::new(pipe);
-        for line in reader.lines() {
+        for (count, line) in reader.lines().enumerate() {
             let Ok(line) = line else { break };
             let mut state = lines.lock();
             state.queue.push_back((Instant::now(), line));
             drop(state);
             lines.changed.notify_all();
+            if limit == Some(count + 1) {
+                return;
+            }
         }
-        lines.lock().ended = true;
-        lines.changed.notify_all();
+        if limit.is_none() {
+            lines.lock().ended = true;
+            lines.changed.notify_all();
+        }
     });
 }
 

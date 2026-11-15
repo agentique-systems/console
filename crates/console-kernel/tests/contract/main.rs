@@ -8,6 +8,7 @@
 mod dialect;
 mod harness;
 mod msys;
+mod probe;
 mod suite;
 
 /// Instantiates every test of the suite for the shell that `$find` finds.
@@ -40,6 +41,7 @@ macro_rules! contract {
                 nothing_secret_in_environments_or_command_lines,
                 a_marker_with_a_wrong_token_is_no_boundary,
                 programs_the_shell_starts_and_the_channel,
+                programs_cannot_reach_the_channel,
                 code_page_is_utf8_in_every_run,
                 optional_requests,
                 real_configuration_starts,

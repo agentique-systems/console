@@ -2,6 +2,7 @@
 //! tests for every shell. Each function takes the shell found on this machine and the
 //! pseudoterminal backend; `main.rs` instantiates them per shell.
 
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use console_kernel::{Completeness, HostMessage, ShellKind, ShellMessage};
@@ -338,14 +339,12 @@ pub fn a_marker_with_a_wrong_token_is_no_boundary(shell: &Shell, backend: &PtyBa
 }
 
 /// Spec §4.3 ("only the shell process that inherited it can use it"): a program the shell
-/// starts does not hold the channel. Seen from the outside: when the shell exits while such a
-/// program still runs, the host's end of the channel ends at once.
+/// starts does not hold the channel. Seen from the host's end: when the shell exits while such
+/// a program still runs, the pipe from the shell ends at once (no other writer), and writing to
+/// the pipe to the shell fails (no other reader). On Windows this holds because of k0 `rebind`.
 ///
-/// **Known gap, PowerShell on Windows** (K.md): .NET starts every process with handle
-/// inheritance, and the channel handles are inheritable in PowerShell (they were inherited),
-/// so programs PowerShell starts inherit them. The test asserts that observed behaviour for
-/// PowerShell on Windows, so that a fix (or a change in .NET) is seen, and the requirement for
-/// every other shell.
+/// Not for the test relay (Git Bash): there the MSYS2 process that started the relay keeps the
+/// channel, which the test observes and reports.
 pub fn programs_the_shell_starts_and_the_channel(shell: &Shell, backend: &PtyBackend) {
     let dialect = Dialect(shell.kind);
     let mut kernel = hermetic(shell, backend);
@@ -354,19 +353,134 @@ pub fn programs_the_shell_starts_and_the_channel(shell: &Shell, backend: &PtyBac
     kernel.pty.wait(TIMEOUT).expect("wait").expect("the shell exited");
     let since = Instant::now();
     let ended = kernel.channel_ended(Duration::from_secs(5));
+    let no_reader = kernel.try_send(&HostMessage::RenderPrompt { req: 1 }).is_err();
     eprintln!(
-        "{:?}: channel ended {ended} within {:?} of the shell's exit, while a child runs",
+        "{:?}: while a program the shell started runs, after the shell's exit: the pipe from the \
+         shell ended {ended} ({:?}); writing to the shell failed {no_reader}",
         shell.kind,
         since.elapsed()
     );
-    // On Windows the inherited handles stay inheritable in the shell, and .NET (PowerShell) and
-    // MSYS2 (Git Bash with the test relay) start every program with handle inheritance.
-    let known_gap = windows();
-    if known_gap {
-        assert!(!ended, "the known gap is gone: update K.md and this test");
-    } else {
-        assert!(ended, "a program the shell started still holds the channel");
+    if shell.relay.is_some() {
+        assert!(!ended, "the test relay's MSYS2 parent no longer holds the channel: update K.md");
+        return;
     }
+    assert!(ended, "a program the shell started holds the pipe from the shell");
+    assert!(no_reader, "a program the shell started holds the pipe to the shell");
+}
+
+/// k0 `rebind` (Windows, spec §4.3): neither a program started by a run nor one started by the
+/// user's profile (before hello, while the channel's inherited handles were inheritable) can
+/// read or write the channel. The probe (this test binary, `probe.rs`) looks at every number the
+/// channel had in the shell, and reports `absent`, `dead`, or `live` for each.
+///
+/// * **Windows (PowerShell):** the inherited numbers and the two `rebind` gave. A program a run
+///   starts holds none of them; the profile's program holds the inherited ones, but their pipes
+///   are dead.
+/// * **bash:** the inherited numbers and 62/63, where the kernel keeps the channel: none held
+///   by either program (startup files and runs execute with the channel closed). **zsh:** the
+///   inherited numbers (the kernel's own copies are close-on-exec at numbers the test does not
+///   know). **fish:** expected known gap until the `begin … end` wrapping is verified (K.md):
+///   fish cannot make the inherited descriptors close-on-exec, so both programs reach them.
+///   POSIX: pending (EC2).
+pub fn programs_cannot_reach_the_channel(shell: &Shell, backend: &PtyBackend) {
+    if shell.relay.is_some() {
+        eprintln!("SKIP: the test relay is not a product path");
+        return;
+    }
+    let powershell = matches!(shell.kind, ShellKind::Pwsh | ShellKind::WindowsPowerShell);
+    let exe = std::env::current_exe().expect("this test binary").display().to_string();
+    let args = "--exact probe::channel_probe --nocapture --test-threads 1";
+    let kind = shell.kind;
+    let setup = |home: &Path| {
+        let go = home.join("ck-probe-go.txt").display().to_string();
+        let (path, text) = match kind {
+            ShellKind::Pwsh | ShellKind::WindowsPowerShell => (
+                crate::harness::powershell_profile(kind, home),
+                format!(
+                    "$env:CK_PROBE = 'profile;' + $env:CONSOLE_KERNEL_CHANNEL + ';{go}'\n\
+                     Start-Process -NoNewWindow -FilePath '{exe}' -ArgumentList '--exact','probe::channel_probe','--nocapture','--test-threads','1'\n\
+                     Remove-Item Env:CK_PROBE\n"
+                ),
+            ),
+            ShellKind::Fish => (
+                home.join(".config/fish/config.fish"),
+                format!("env CK_PROBE='profile;;{go}' '{exe}' {args} &\n"),
+            ),
+            ShellKind::Zsh => {
+                (home.join(".zshrc"), format!("CK_PROBE='profile;;{go}' '{exe}' {args} &\n"))
+            }
+            ShellKind::Bash => {
+                (home.join(".bashrc"), format!("CK_PROBE='profile;;{go}' '{exe}' {args} &\n"))
+            }
+        };
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+        std::fs::write(path, text).expect("startup file");
+    };
+    let mut kernel =
+        Kernel::start(shell, backend, &Options { setup: &setup, ..Options::default() });
+    let mut names = kernel.channel_names.clone();
+    if shell.kind == ShellKind::Bash {
+        names.extend(["62".to_owned(), "63".to_owned()]);
+    }
+    // The Windows profile probe knows the inherited names (it read the variable); the others
+    // learn all of them from the go file.
+    let go_names = if powershell { names[2..].join(",") } else { names.join(",") };
+    if powershell {
+        assert_eq!(names.len(), 4, "inherited and rebound names: {names:?}");
+    }
+    let go = kernel.home().join("ck-probe-go.txt");
+    std::fs::write(&go, format!("{go_names}\n")).expect("go file");
+    let deadline = Instant::now() + TIMEOUT;
+    let profile_line = loop {
+        let text = visible(&kernel.bytes());
+        if let Some(at) = text.find("CKPROBE profile") {
+            break text[at..].lines().next().unwrap_or_default().to_owned();
+        }
+        assert!(Instant::now() < deadline, "no report from the profile's probe: {}", kernel.dump());
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let all = names.join(",");
+    let run = kernel.run(&match shell.kind {
+        ShellKind::Pwsh | ShellKind::WindowsPowerShell => {
+            format!("$env:CK_PROBE = 'run;{all}'; & '{exe}' {args}; Remove-Item Env:CK_PROBE")
+        }
+        ShellKind::Fish => format!("env CK_PROBE='run;{all}' '{exe}' {args}"),
+        ShellKind::Bash | ShellKind::Zsh => format!("CK_PROBE='run;{all}' '{exe}' {args}"),
+    });
+    // libtest prints its own `test probe::channel_probe ... ` in front of the report.
+    let run_text = run.text();
+    let run_line = run_text
+        .find("CKPROBE run")
+        .and_then(|at| run_text[at..].lines().next())
+        .unwrap_or_else(|| panic!("no report from the run's probe: {run_text}"))
+        .to_owned();
+    eprintln!("{:?} channel names {names:?}\n  {profile_line}\n  {run_line}", shell.kind);
+    let states = |line: &str, label: &str| -> Vec<String> {
+        line.trim()
+            .strip_prefix(&format!("CKPROBE {label} "))
+            .unwrap_or_else(|| panic!("{line}"))
+            .split(' ')
+            .map(str::to_owned)
+            .collect()
+    };
+    let (profile, run) = (states(&profile_line, "profile"), states(&run_line, "run"));
+    match shell.kind {
+        ShellKind::Pwsh | ShellKind::WindowsPowerShell => {
+            assert_eq!(profile, ["dead", "dead", "absent", "absent"]);
+            assert_eq!(run, ["absent"; 4]);
+        }
+        ShellKind::Fish => {
+            // Known gap (K.md), pinned so that a fix is seen.
+            assert_eq!(&profile[..2], ["live", "live"]);
+            assert_eq!(&run[..2], ["live", "live"]);
+        }
+        ShellKind::Bash | ShellKind::Zsh => {
+            assert!(profile.iter().all(|s| s == "absent"), "{profile:?}");
+            assert!(run.iter().all(|s| s == "absent"), "{run:?}");
+        }
+    }
+    // The channel still works.
+    assert_eq!(kernel.run(&Dialect(shell.kind).echo("ck-after-probes")).exit, Some(0));
 }
 
 /// Spec §5.8 item 4: every run on Windows starts with the console's code pages at UTF-8

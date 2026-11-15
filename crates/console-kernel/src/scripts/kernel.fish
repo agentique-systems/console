@@ -55,7 +55,7 @@ end
 function __ck_prompt --on-event fish_prompt
     if test -z "$__ck_said_hello"
         set -g __ck_said_hello 1
-        __ck_send "hello k0 fish "(__ck_enc $version)" full complete,add-history"
+        __ck_send "hello k0 fish "(__ck_enc $version)" full complete,add-history $fish_pid"
         printf '\e]7711;H;%s\e\\' $__ck_hello_token
     end
     __ck_send "ready "(__ck_enc $PWD)

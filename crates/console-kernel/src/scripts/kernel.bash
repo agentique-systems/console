@@ -236,7 +236,7 @@ __ck_next() {
     __ck_keep_loop
     __ck_said_hello=1
     __ck_enc "$BASH_VERSION"
-    __ck_send "hello k0 bash $__ck_e full complete,add-history,render-prompt"
+    __ck_send "hello k0 bash $__ck_e full complete,add-history,render-prompt $$"
     builtin printf '\033]7711;H;%s\033\\' "$__ck_hello_token"
   fi
   __ck_enc "$PWD"

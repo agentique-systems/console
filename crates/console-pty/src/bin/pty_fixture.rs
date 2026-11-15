@@ -19,6 +19,7 @@
 //! | `inherited NAME…` | report for each NAME (a handle or descriptor number) whether it is an open pipe in this process: one byte each, 1 or 0 (`INH`) |
 //! | `pipe-read NAME` | read the inherited pipe NAME to its end and report what arrived (`PIPE`), then exit 0 |
 //! | `pipe-write NAME HEX` | write the hex-decoded bytes to the inherited pipe NAME, close it, print `<<WROTE>>`, then sleep until ended |
+//! | `await-pipe` | print `<<AWAIT>>`, read a pipe end's name from the terminal (up to CR), report whether that handle is inheritable (`<<INHERIT 0>>` or `<<INHERIT 1>>`, Windows), then read the pipe to its end and report it (`PIPE`) |
 //! | `relay FROM TO` | copy the inherited pipe FROM to standard output and standard input to the inherited pipe TO, until either ends (a test stand-in for shells that cannot open inherited handles themselves) |
 //!
 //! `--stubborn` makes the program survive a graceful end: it ignores `SIGHUP`, and on Windows
@@ -66,8 +67,39 @@ fn run() -> i32 {
         "pipe-read" => pipe_read(rest),
         "pipe-write" => pipe_write(rest),
         "relay" => relay(rest),
+        "await-pipe" => await_pipe(),
         _ => EXIT_USAGE,
     }
+}
+
+fn await_pipe() -> i32 {
+    use std::io::Read;
+    let Some(out) = sys::Out::open() else { return EXIT_TERMINAL };
+    let Some(mut input) = sys::Input::raw() else { return EXIT_TERMINAL };
+    if !line(&out, "<<AWAIT>>") {
+        return EXIT_TERMINAL;
+    }
+    let mut typed = Vec::new();
+    while !typed.contains(&b'\r') {
+        if !input.read(&mut typed) {
+            return EXIT_TERMINAL;
+        }
+    }
+    let name =
+        String::from_utf8_lossy(&typed[..typed.iter().position(|&b| b == b'\r').unwrap_or(0)])
+            .trim()
+            .to_owned();
+    if let Some(inheritable) = sys::inheritable(&name)
+        && !line(&out, &format!("<<INHERIT {}>>", u8::from(inheritable)))
+    {
+        return EXIT_TERMINAL;
+    }
+    let Ok(mut pipe) = console_pty::InheritedPipe::claim(&name) else { return EXIT_USAGE };
+    let mut received = Vec::new();
+    if pipe.read_to_end(&mut received).is_err() {
+        return EXIT_TERMINAL;
+    }
+    if report(&out, "PIPE", &received) { 0 } else { EXIT_TERMINAL }
 }
 
 fn relay(args: &[String]) -> i32 {
@@ -538,6 +570,12 @@ mod sys {
         Some(open && (info.st_mode & libc::S_IFMT) == libc::S_IFIFO)
     }
 
+    /// Descriptors have no inheritance flag of their own here (close-on-exec is the parent's
+    /// business): nothing to report.
+    pub(crate) fn inheritable(_name: &str) -> Option<bool> {
+        None
+    }
+
     /// Ignores `SIGINT` from now on.
     pub(crate) fn ignore_interrupts() -> bool {
         // SAFETY: SIG_IGN is a valid disposition for SIGINT.
@@ -791,6 +829,18 @@ mod sys {
         // for every other kind of handle. SAFETY: the handle is open (checked just above);
         // every out-pointer is optional and omitted.
         Some(unsafe { GetNamedPipeInfo(handle, None, None, None, None) }.is_ok())
+    }
+
+    /// Whether handle `name` is open and inheritable here; `None` if it is not an open handle.
+    pub(crate) fn inheritable(name: &str) -> Option<bool> {
+        use windows::Win32::Foundation::{GetHandleInformation, HANDLE_FLAG_INHERIT};
+        let value: usize = name.parse().ok()?;
+        let mut flags = 0u32;
+        // SAFETY: any value may be asked about; the call fails for one that is not an open
+        // handle. `flags` is a valid out-pointer.
+        unsafe { GetHandleInformation(HANDLE(value as *mut core::ffi::c_void), &mut flags) }
+            .ok()?;
+        Some(flags & HANDLE_FLAG_INHERIT.0 != 0)
     }
 
     /// Ignores Ctrl-C from now on (the process's "ignore Ctrl-C" attribute).

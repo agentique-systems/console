@@ -57,7 +57,7 @@ if [[ -n $__ck_hello_token ]]; then
         unset ZDOTDIR
       fi
       __ck_enc "$ZSH_VERSION"
-      __ck_send "hello k0 zsh $REPLY full add-history,render-prompt"
+      __ck_send "hello k0 zsh $REPLY full add-history,render-prompt $$"
       print -rn -- $'\e]7711;H;'"$__ck_hello_token"$'\e\\'
     fi
   }

@@ -91,6 +91,13 @@ pub enum ConptyError {
     #[error("the pseudoconsole is closed")]
     Closed,
 
+    /// The process is not in the session's Job Object (`ConptySession::hand_over`).
+    #[error("process {pid} is not in this session's job")]
+    NotInSession {
+        /// The process id that was named.
+        pid: u32,
+    },
+
     /// The helper thread that runs `ClosePseudoConsole` could not be started.
     #[error("cannot start the ConPTY close thread: {0}")]
     Thread(#[source] std::io::Error),

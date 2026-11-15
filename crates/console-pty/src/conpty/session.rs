@@ -11,9 +11,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
-    HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS,
+    SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::System::Console::{COORD, HPCON, SetConsoleCtrlHandler};
+use windows::Win32::System::JobObjects::IsProcessInJob;
 use windows::Win32::System::JobObjects::{
     CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
@@ -29,6 +31,10 @@ use windows::Win32::System::Threading::{
     STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, UpdateProcThreadAttribute,
     WaitForSingleObject,
 };
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcess, PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::core::BOOL;
 use windows::core::{PCWSTR, PWSTR};
 
 use super::api::{CloseFn, ConptyApi, wide_nul};
@@ -490,6 +496,58 @@ impl ConptySession {
         // SAFETY: the job handle is owned by `self` and open.
         unsafe { TerminateJobObject(HANDLE(self.job.as_raw_handle()), KILL_EXIT_CODE) }
             .map_err(ConptyError::os("TerminateJobObject"))
+    }
+
+    /// Duplicates `handle` into the running process `pid` of this session, **not inheritable**,
+    /// and returns its value there. `pid` is the child or any process in the session's Job
+    /// Object; membership is checked on the opened process itself (`IsProcessInJob`), so a
+    /// process id that was reused by a process outside the job is refused
+    /// ([`ConptyError::NotInSession`]). The caller keeps its own copy of `handle`.
+    pub fn hand_over(&self, pid: u32, handle: BorrowedHandle<'_>) -> Result<usize, ConptyError> {
+        // The child itself: its handle is at hand (and it is in the job by construction).
+        let opened;
+        let target = if pid == self.pid {
+            HANDLE(self.process.as_raw_handle())
+        } else {
+            // SAFETY: no preconditions; a returned handle is open and owned by nobody else.
+            let raw = unsafe {
+                OpenProcess(PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+            }
+            .map_err(|_| ConptyError::NotInSession { pid })?;
+            // SAFETY: OpenProcess succeeded, so the handle is open and owned by nobody else.
+            opened = unsafe { OwnedHandle::from_raw_handle(raw.0) };
+            let mut member = BOOL(0);
+            // SAFETY: both handles are open; `member` is a valid out-pointer.
+            unsafe {
+                IsProcessInJob(
+                    HANDLE(opened.as_raw_handle()),
+                    Some(HANDLE(self.job.as_raw_handle())),
+                    &mut member,
+                )
+            }
+            .map_err(ConptyError::os("IsProcessInJob"))?;
+            if !member.as_bool() {
+                return Err(ConptyError::NotInSession { pid });
+            }
+            HANDLE(opened.as_raw_handle())
+        };
+        let mut duplicate = HANDLE::default();
+        // SAFETY: the source handle is open in this process, the target process handle is open
+        // with PROCESS_DUP_HANDLE, and `duplicate` is a valid out-pointer. `false`: the copy is
+        // not inheritable.
+        unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
+                HANDLE(handle.as_raw_handle()),
+                target,
+                &mut duplicate,
+                0,
+                false,
+                DUPLICATE_SAME_ACCESS,
+            )
+        }
+        .map_err(ConptyError::os("DuplicateHandle"))?;
+        Ok(duplicate.0 as usize)
     }
 
     /// Number of processes that are running in the session's Job Object right now: the

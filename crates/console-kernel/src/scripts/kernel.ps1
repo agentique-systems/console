@@ -139,7 +139,7 @@
         }
         if (-not $st.Hello) {
             $st.Hello = $true
-            & $st.Send ('hello k0 ' + $st.Shell + ' ' + (& $st.Enc $st.Version) + ' full complete,is-complete,add-history,render-prompt')
+            & $st.Send ('hello k0 ' + $st.Shell + ' ' + (& $st.Enc $st.Version) + ' full complete,is-complete,add-history,render-prompt ' + $PID)
             return ($st.Esc + ']7711;H;' + $st.HelloToken + $st.Esc + '\')
         }
         return ($st.Esc + ']7711;I' + $st.Esc + '\')
@@ -173,6 +173,24 @@
                 $st.Run = @{ Id = $f[1]; Token = $f[2]; ExitBefore = $before }
                 [Console]::Write($st.Esc + ']7711;S;' + $f[1] + ';' + $f[2] + ';' + $discarded + $st.Esc + '\')
                 return $text
+            } elseif ($f[0] -ceq 'rebind' -and $f.Count -ge 3 -and $f[1] -cmatch '^[0-9]+$' -and $f[2] -cmatch '^[0-9]+$') {
+                # The host has placed the ends of two new pipes into this process, not
+                # inheritable. Move to them, say so on the new channel, and close the inherited
+                # handles: the old streams own them, so disposing them closes them. From now on
+                # no program this shell starts can inherit the channel.
+                try {
+                    $newIn = [System.IO.Pipes.AnonymousPipeClientStream]::new([System.IO.Pipes.PipeDirection]::In, $f[1])
+                    $newOut = [System.IO.Pipes.AnonymousPipeClientStream]::new([System.IO.Pipes.PipeDirection]::Out, $f[2])
+                } catch { continue }
+                $oldReader = $st.Reader
+                $oldWriter = $st.Writer
+                $st.Reader = [System.IO.StreamReader]::new($newIn, $st.Utf8)
+                $st.Writer = [System.IO.StreamWriter]::new($newOut, $st.Utf8)
+                $st.Writer.AutoFlush = $true
+                $st.Writer.NewLine = [string][char]10
+                & $st.Send 'rebound'
+                $oldReader.Dispose()
+                $oldWriter.Dispose()
             } elseif ($f[0] -ceq 'complete' -and $f.Count -ge 4) {
                 $reply = 'completions ' + $f[1] + ' ='
                 try {

@@ -463,6 +463,10 @@ impl Pty {
         Ok(())
     }
 
+    pub(crate) fn hand_over(&self, _pid: u32, _pipe: InheritedPipe) -> Result<String, PtyError> {
+        Err(PtyError::Unsupported("handing a pipe end to a running process"))
+    }
+
     pub(crate) fn interrupt(&self) -> Result<(), PtyError> {
         loop {
             match rustix::io::write(&*self.master, &[CTRL_C]) {

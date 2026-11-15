@@ -112,6 +112,51 @@ fn i03_only_the_listed_ends_are_inherited() {
     drop((listed_write, other_read, other_write));
 }
 
+/// `hand_over` (k0 `rebind`): a pipe end given to the running child arrives **not inheritable**,
+/// under the name returned, and works; the caller's copy is closed (the child sees the end of
+/// the pipe when the writer closes). POSIX: unsupported, and says so.
+#[test]
+fn i05_a_pipe_end_handed_to_the_running_child_is_not_inheritable() {
+    let Some(backend) = backend() else { return };
+    let session = start_inheriting(&backend, &["await-pipe"], Vec::new());
+    session.out.expect("<<AWAIT>>");
+    let (read, mut write) = anonymous_pipe().expect("pipe");
+    let handed =
+        session.pty.hand_over(session.pty.pid(), InheritedPipe::reader(read).expect("end"));
+    if cfg!(unix) {
+        assert!(matches!(handed, Err(console_pty::PtyError::Unsupported(_))), "{handed:?}");
+        session.pty.kill().expect("kill");
+        return;
+    }
+    let name = handed.expect("hand over");
+    let mut input = session.input;
+    input.write_all(format!("{name}\r").as_bytes()).expect("type the name");
+    session.out.expect("<<INHERIT 0>>");
+    write.write_all(b"after the start").expect("write");
+    drop(write);
+    assert_eq!(session.out.report("PIPE"), b"after the start", "{}", session.out.dump());
+    assert_eq!(session.pty.wait(TIMEOUT).expect("wait"), Some(ExitStatus::Code(0)));
+}
+
+/// `hand_over` names only processes of the session: this test process is not one of them.
+#[test]
+fn i06_hand_over_refuses_a_process_outside_the_session() {
+    let Some(backend) = backend() else { return };
+    let session = start_inheriting(&backend, &["idle"], Vec::new());
+    let (read, _write) = anonymous_pipe().expect("pipe");
+    let handed =
+        session.pty.hand_over(std::process::id(), InheritedPipe::reader(read).expect("end"));
+    if cfg!(unix) {
+        assert!(matches!(handed, Err(console_pty::PtyError::Unsupported(_))), "{handed:?}");
+    } else {
+        assert!(
+            matches!(handed, Err(console_pty::PtyError::NotInSession { pid }) if pid == std::process::id()),
+            "{handed:?}"
+        );
+    }
+    session.pty.kill().expect("kill");
+}
+
 /// A child that inherited pipe ends is contained like any other (spec §6.7): `kill` ends it,
 /// and with it its copy of the pipe, so the parent's end sees the end of the pipe.
 #[test]

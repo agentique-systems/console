@@ -291,6 +291,25 @@ impl Pty {
         self.inner.pid()
     }
 
+    /// Hands a pipe end to the running process `pid` of this session as a **non-inheritable**
+    /// handle, and returns the name under which that process finds it
+    /// ([`InheritedPipe::claim`]). The caller's copy is closed. This is how the kernel channel
+    /// is moved off the handles the shell inherited (k0 `rebind`, `docs/progress/spikes/K.md`):
+    /// an inherited handle stays inheritable in the shell, and the programs it starts would
+    /// inherit it.
+    ///
+    /// * **Windows:** `DuplicateHandle` into the process, with inheritance off. `pid` must be a
+    ///   process in the session's Job Object: the child itself, or a process it started (a
+    ///   launcher such as a .NET tool shim starts the real shell); membership is checked on the
+    ///   opened process (`IsProcessInJob`), so a reused process id cannot name another process.
+    ///   Otherwise [`PtyError::NotInSession`].
+    /// * **Linux, macOS:** [`PtyError::Unsupported`]: a descriptor cannot be placed into a
+    ///   running process this way; POSIX kernels close their channel descriptors for every
+    ///   program they start instead.
+    pub fn hand_over(&self, pid: u32, pipe: InheritedPipe) -> Result<String, PtyError> {
+        self.inner.hand_over(pid, pipe)
+    }
+
     /// The terminal size last set by [`spawn`](Self::spawn) or [`resize`](Self::resize).
     pub fn size(&self) -> PtySize {
         self.inner.size()

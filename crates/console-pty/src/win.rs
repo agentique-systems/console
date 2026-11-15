@@ -169,6 +169,15 @@ impl Pty {
         Ok(())
     }
 
+    pub(crate) fn hand_over(&self, pid: u32, pipe: InheritedPipe) -> Result<String, PtyError> {
+        match self.session.hand_over(pid, pipe.end.as_handle()) {
+            Ok(value) => Ok(value.to_string()),
+            Err(ConptyError::NotInSession { pid }) => Err(PtyError::NotInSession { pid }),
+            Err(other) => Err(other.into()),
+        }
+        // `pipe` is dropped here: the caller's copy closes.
+    }
+
     pub(crate) fn interrupt(&self) -> Result<(), PtyError> {
         if self.session.is_closed() {
             return Err(PtyError::Closed);

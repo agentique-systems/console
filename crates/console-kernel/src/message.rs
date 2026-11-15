@@ -8,12 +8,14 @@
 //! | Direction | Line | Spec §4.3 |
 //! |---|---|---|
 //! | host → shell | `init TOKEN` | — (see [`HostMessage::Init`]) |
+//! | host → shell | `rebind FROM TO` | — (see [`HostMessage::Rebind`]; Windows) |
 //! | host → shell | `run RUN_ID TOKEN =TEXT` | `Run { run_id, token, text }` |
 //! | host → shell | `complete REQ =BEFORE =AFTER` | `Complete { req, text, cursor }` |
 //! | host → shell | `is-complete REQ =TEXT` | `IsComplete { req, text }` |
 //! | host → shell | `add-history =TEXT` | `AddHistory { text }` |
 //! | host → shell | `render-prompt REQ` | `RenderPrompt { req }` |
-//! | shell → host | `hello k0 SHELL =VERSION LEVEL CAPS` | `Hello { shell, version, level, capabilities }` |
+//! | shell → host | `hello k0 SHELL =VERSION LEVEL CAPS PID` | `Hello { shell, version, level, capabilities }` |
+//! | shell → host | `rebound` | — (on the new channel; see [`ShellMessage::Rebound`]) |
 //! | shell → host | `ready =CWD` | `Ready { cwd, env_delta }` |
 //! | shell → host | `finished RUN_ID EXIT =CWD` | `Finished { run_id, exit, cwd, env_delta }` |
 //! | shell → host | `completions REQ =REPLACED =ITEM…` | `Completions` |
@@ -23,7 +25,18 @@
 //! `RUN_ID` is the run's UUID in hyphenated form, `TOKEN` 32 lower-case hex digits, `REQ` a
 //! decimal request number chosen by the host, `EXIT` a decimal exit status or `-` when the
 //! shell cannot report one, `CAPS` a comma-separated list of the optional requests the kernel
-//! answers (`complete`, `is-complete`, `add-history`, `render-prompt`) or `-`.
+//! answers (`complete`, `is-complete`, `add-history`, `render-prompt`) or `-`, `PID` the
+//! shell's own process id, `FROM` and `TO` the names of pipe ends (decimal handle numbers).
+//!
+//! **Rebind (Windows).** The handles a shell inherited stay inheritable in it, and PowerShell
+//! (.NET) starts every program with handle inheritance, so every program the shell or its
+//! profile starts would hold the channel. So right after `hello` the host creates a second pair
+//! of pipes, gives the shell its ends of them **not inheritable** (`console_pty::Pty::hand_over`,
+//! into the process `PID` names, which must be in the session), and sends `rebind` on the first
+//! channel. The kernel opens the new ends, answers `rebound` on the new channel, and closes the
+//! inherited handles. The host sends nothing else until `rebound`, then closes its ends of the
+//! first pipes: whatever still holds an inherited handle holds a dead pipe. POSIX kernels never
+//! get `rebind`: they close their channel descriptors for every program they start.
 
 use uuid::Uuid;
 
@@ -48,6 +61,14 @@ pub enum HostMessage {
     Init {
         /// Token of the hello marker.
         token: Token,
+    },
+    /// Windows: move to a new pair of pipes whose ends the host has just placed into the shell
+    /// process as non-inheritable handles (see the module documentation).
+    Rebind {
+        /// Name of the new read end of the pipe the host writes into.
+        from_host: String,
+        /// Name of the new write end of the pipe the host reads from.
+        to_host: String,
     },
     /// Execute `text` as the user typed it (spec §4.4).
     Run {
@@ -124,7 +145,12 @@ pub enum ShellMessage {
         level: Level,
         /// The optional requests the kernel answers.
         capabilities: Vec<String>,
+        /// The shell's own process id (a launcher may stand between it and the process the
+        /// host started); the target of `rebind` on Windows.
+        pid: Option<u32>,
     },
+    /// The kernel has moved to the pipes `rebind` named; sent on the new channel.
+    Rebound,
     /// Idle and waiting for the next `run` (spec §4.3).
     Ready {
         /// Working directory in the shell's own path syntax.
@@ -170,6 +196,7 @@ impl HostMessage {
     pub fn encode(&self) -> String {
         let mut line = match self {
             HostMessage::Init { token } => format!("init {}", token.to_hex()),
+            HostMessage::Rebind { from_host, to_host } => format!("rebind {from_host} {to_host}"),
             HostMessage::Run { run_id, token, text } => {
                 format!("run {} {} {}", run_id.as_hyphenated(), token.to_hex(), text_field(text))
             }
@@ -191,6 +218,7 @@ impl HostMessage {
         let mut fields = Fields::new(line)?;
         let message = match fields.word()? {
             "init" => HostMessage::Init { token: fields.token()? },
+            "rebind" => HostMessage::Rebind { from_host: fields.name()?, to_host: fields.name()? },
             "run" => HostMessage::Run {
                 run_id: fields.run_id()?,
                 token: fields.token()?,
@@ -216,15 +244,21 @@ impl ShellMessage {
     /// The message as one line, LF included (what the integration scripts write).
     pub fn encode(&self) -> String {
         let mut line = match self {
-            ShellMessage::Hello { protocol, shell, version, level, capabilities } => {
+            ShellMessage::Hello { protocol, shell, version, level, capabilities, pid } => {
                 let level = match level {
                     Level::Full => "full",
                     Level::Prompt => "prompt",
                 };
                 let caps =
                     if capabilities.is_empty() { "-".into() } else { capabilities.join(",") };
-                format!("hello {protocol} {shell} {} {level} {caps}", text_field(version))
+                let mut line =
+                    format!("hello {protocol} {shell} {} {level} {caps}", text_field(version));
+                if let Some(pid) = pid {
+                    line.push_str(&format!(" {pid}"));
+                }
+                line
             }
+            ShellMessage::Rebound => "rebound".to_owned(),
             ShellMessage::Ready { cwd } => format!("ready {}", text_field(cwd)),
             ShellMessage::Finished { run_id, exit, cwd } => {
                 let exit = exit.map_or_else(|| "-".to_owned(), |code| code.to_string());
@@ -270,8 +304,13 @@ impl ShellMessage {
                     "-" => Vec::new(),
                     caps => caps.split(',').map(str::to_owned).collect(),
                 };
-                ShellMessage::Hello { protocol, shell, version, level, capabilities }
+                let pid = match fields.rest.next() {
+                    None => None,
+                    Some(word) => Some(word.parse().map_err(|_| MessageError::BadField)?),
+                };
+                ShellMessage::Hello { protocol, shell, version, level, capabilities, pid }
             }
+            "rebound" => ShellMessage::Rebound,
             "ready" => ShellMessage::Ready { cwd: fields.text()? },
             "finished" => ShellMessage::Finished {
                 run_id: fields.run_id()?,
@@ -343,6 +382,16 @@ impl<'a> Fields<'a> {
         self.word()?.parse().map_err(|_| MessageError::BadField)
     }
 
+    /// The name of a pipe end: a decimal number.
+    fn name(&mut self) -> Result<String, MessageError> {
+        let word = self.word()?;
+        if word.bytes().all(|b| b.is_ascii_digit()) && word.len() <= 20 {
+            Ok(word.to_owned())
+        } else {
+            Err(MessageError::BadField)
+        }
+    }
+
     fn token(&mut self) -> Result<Token, MessageError> {
         Token::from_hex(self.word()?).ok_or(MessageError::BadField)
     }
@@ -383,21 +432,36 @@ mod tests {
         );
         assert_eq!(HostMessage::Init { token }.encode(), "init 0123456789abcdef0123456789abcdef\n");
         assert_eq!(HostMessage::RenderPrompt { req: 3 }.encode(), "render-prompt 3\n");
+        let rebind = HostMessage::Rebind { from_host: "1248".into(), to_host: "1252".into() };
+        assert_eq!(rebind.encode(), "rebind 1248 1252\n");
+        assert!(matches!(
+            HostMessage::decode("rebind 1248 1252"),
+            Ok(HostMessage::Rebind { from_host, to_host }) if from_host == "1248" && to_host == "1252"
+        ));
+        assert!(HostMessage::decode("rebind 12x 4").is_err(), "names are decimal numbers");
     }
 
     #[test]
     fn shell_messages_decode_from_what_scripts_write() {
         // Minimal encodings, as the scripts produce them.
         assert_eq!(
-            ShellMessage::decode("hello k0 bash =5.2.15(1)-release full complete,add-history\n"),
+            ShellMessage::decode(
+                "hello k0 bash =5.2.15(1)-release full complete,add-history 4242\n"
+            ),
             Ok(ShellMessage::Hello {
                 protocol: "k0".into(),
                 shell: "bash".into(),
                 version: "5.2.15(1)-release".into(),
                 level: Level::Full,
                 capabilities: vec!["complete".into(), "add-history".into()],
+                pid: Some(4242),
             })
         );
+        assert!(matches!(
+            ShellMessage::decode("hello k0 fish =3.7 full -"),
+            Ok(ShellMessage::Hello { pid: None, .. })
+        ));
+        assert_eq!(ShellMessage::decode("rebound"), Ok(ShellMessage::Rebound));
         assert_eq!(
             ShellMessage::decode("ready =C:\\Program%20Files"),
             Ok(ShellMessage::Ready { cwd: "C:\\Program Files".into() })

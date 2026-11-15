@@ -88,6 +88,53 @@ impl InheritedPipe {
         Ok(InheritedPipe { end: moved })
     }
 
+    /// In the child: takes ownership of the pipe end its parent passed under `name` (a
+    /// [`child_name`](Self::child_name), or a name `Pty::hand_over` returned). Fails unless
+    /// `name` is a number that names an open pipe end in this process; nothing else is taken.
+    pub fn claim(name: &str) -> io::Result<std::fs::File> {
+        let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "not an open pipe end");
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::FromRawHandle;
+            use windows::Win32::Foundation::{GetHandleInformation, HANDLE};
+            use windows::Win32::System::Pipes::GetNamedPipeInfo;
+            let value: usize = name.parse().map_err(|_| invalid())?;
+            let handle = HANDLE(value as *mut core::ffi::c_void);
+            let mut flags = 0u32;
+            // SAFETY: any value may be asked about: the call fails for one that is not an open
+            // handle of this process. `flags` is a valid out-pointer.
+            unsafe { GetHandleInformation(handle, &mut flags) }.map_err(|_| invalid())?;
+            // Succeeds for both ends of an anonymous pipe and for no other kind of handle.
+            // SAFETY: the handle is open (checked above); the out-pointers are omitted.
+            unsafe { GetNamedPipeInfo(handle, None, None, None, None) }.map_err(|_| invalid())?;
+            // SAFETY: the handle is an open pipe end that was passed to this process for its
+            // own use; from here on the returned file owns it.
+            Ok(unsafe { std::fs::File::from_raw_handle(handle.0) })
+        }
+        #[cfg(unix)]
+        {
+            use std::os::fd::{BorrowedFd, FromRawFd};
+            let fd: std::os::fd::RawFd = name.parse().map_err(|_| invalid())?;
+            if fd < 0 {
+                return Err(invalid());
+            }
+            // SAFETY: `fcntl(F_GETFD)` validates the number without side effects; only an open
+            // descriptor is borrowed, and only for `fstat`.
+            if unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1 {
+                return Err(invalid());
+            }
+            // SAFETY: the descriptor is open (checked just above) for the duration of the call.
+            let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+            let stat = rustix::fs::fstat(borrowed)?;
+            if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::Fifo {
+                return Err(invalid());
+            }
+            // SAFETY: an open pipe descriptor passed to this process for its own use; from
+            // here on the returned file owns it.
+            Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+        }
+    }
+
     /// How the child refers to this end: the decimal number of the handle (Windows) or of the
     /// file descriptor (POSIX). The child receives it under the same number. It is not a
     /// secret (spec §4.3: "Its handle number may appear in the environment").
