@@ -49,6 +49,9 @@ pub struct Shell {
     pub kind: ShellKind,
     /// Absolute path of the program.
     pub program: PathBuf,
+    /// Test only: a native relay (console-pty's `pty-fixture relay`) that carries the channel
+    /// for a shell that cannot open inherited handles itself (Git Bash). Not a product path.
+    pub relay: Option<PathBuf>,
 }
 
 impl Shell {
@@ -74,7 +77,7 @@ impl Shell {
             other => on_path(other.name()),
         };
         match found {
-            Some(program) => Some(Shell { kind, program }),
+            Some(program) => Some(Shell { kind, program, relay: None }),
             None => {
                 eprintln!("SKIP {test}: {} is not installed on this machine", kind.name());
                 None
@@ -82,16 +85,46 @@ impl Shell {
         }
     }
 
-    /// Git Bash on Windows, if installed (for the MSYS2 evidence test only).
+    /// Git Bash on Windows, if installed.
     pub fn git_bash() -> Option<Shell> {
         let program = PathBuf::from("C:\\Program Files\\Git\\bin\\bash.exe");
         if windows() && program.is_file() {
-            Some(Shell { kind: ShellKind::Bash, program })
+            Some(Shell { kind: ShellKind::Bash, program, relay: None })
         } else {
             eprintln!("SKIP: Git Bash is not installed on this machine");
             None
         }
     }
+
+    /// Test only: Git Bash running `kernel.bash` with the channel carried by the test relay,
+    /// which exercises the bash kernel's own logic on this machine (bash 5.2, MSYS2). Needs a
+    /// `pty-fixture.exe` that knows `relay`, named by `CK_TEST_RELAY_FIXTURE` (the build
+    /// directory is shared by several checkouts, so a copy is the dependable way).
+    pub fn git_bash_through_test_relay() -> Option<Shell> {
+        let mut shell = Shell::git_bash()?;
+        let fixture = std::env::var_os("CK_TEST_RELAY_FIXTURE")
+            .map(PathBuf::from)
+            .filter(|path| path.is_file());
+        let Some(fixture) = fixture else {
+            eprintln!("SKIP: CK_TEST_RELAY_FIXTURE does not name a pty-fixture.exe");
+            return None;
+        };
+        shell.relay = Some(fixture);
+        Some(shell)
+    }
+}
+
+/// The test-only rcfile for [`Shell::git_bash_through_test_relay`]: starts the relay as a
+/// coprocess, hands its descriptors to `kernel.bash` as the channel, and loads it.
+fn relay_rcfile(kernel_bash: &Path) -> String {
+    format!(
+        "coproc __CK_TEST_RELAY {{ exec \"$CK_TEST_RELAY\" relay \"${{CONSOLE_KERNEL_CHANNEL%,*}}\" \"${{CONSOLE_KERNEL_CHANNEL#*,}}\"; }}\n\
+         disown \"$__CK_TEST_RELAY_PID\"\n\
+         unset CK_TEST_RELAY\n\
+         CONSOLE_KERNEL_CHANNEL=\"${{__CK_TEST_RELAY[0]}},${{__CK_TEST_RELAY[1]}}\"\n\
+         source '{}'\n",
+        kernel_bash.display().to_string().replace('\\', "/")
+    )
 }
 
 /// The first `name` (with `.exe` on Windows) on `PATH`.
@@ -343,14 +376,22 @@ impl Kernel {
             env_overrides: Vec::new(),
         };
         let base = environment((options.home == Home::Hermetic).then_some(home.as_path()));
-        let plan = plan(&BootstrapRequest {
+        let mut plan = plan(&BootstrapRequest {
             spec: &spec,
             base_env: &base,
             channel: &names,
             integration_dir: integration.path(),
-            windows: windows(),
+            // The test relay stands in for descriptors: bash then gets its POSIX plan.
+            windows: windows() && shell.relay.is_none(),
         })
         .expect("a bootstrap plan");
+        if let Some(relay) = &shell.relay {
+            let wrapper = integration.path().join("test-relay.bash");
+            std::fs::write(&wrapper, relay_rcfile(&integration.path().join("kernel.bash")))
+                .expect("wrapper");
+            plan.args[1] = wrapper.display().to_string();
+            plan.env.push(("CK_TEST_RELAY".into(), relay.display().to_string()));
+        }
         for file in &plan.files {
             let path = integration.path().join(&file.relative_path);
             std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");

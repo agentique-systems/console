@@ -19,6 +19,7 @@
 //! | `inherited NAME…` | report for each NAME (a handle or descriptor number) whether it is an open pipe in this process: one byte each, 1 or 0 (`INH`) |
 //! | `pipe-read NAME` | read the inherited pipe NAME to its end and report what arrived (`PIPE`), then exit 0 |
 //! | `pipe-write NAME HEX` | write the hex-decoded bytes to the inherited pipe NAME, close it, print `<<WROTE>>`, then sleep until ended |
+//! | `relay FROM TO` | copy the inherited pipe FROM to standard output and standard input to the inherited pipe TO, until either ends (a test stand-in for shells that cannot open inherited handles themselves) |
 //!
 //! `--stubborn` makes the program survive a graceful end: it ignores `SIGHUP`, and on Windows
 //! never returns from its `CTRL_CLOSE_EVENT` handler. `--spawn-child` starts a grandchild
@@ -64,8 +65,42 @@ fn run() -> i32 {
         "inherited" => inherited(rest),
         "pipe-read" => pipe_read(rest),
         "pipe-write" => pipe_write(rest),
+        "relay" => relay(rest),
         _ => EXIT_USAGE,
     }
+}
+
+fn relay(args: &[String]) -> i32 {
+    use std::io::{Read, Write};
+    let [from, to] = args else { return EXIT_USAGE };
+    let (Some(mut from), Some(mut to)) = (sys::take_pipe(from), sys::take_pipe(to)) else {
+        return EXIT_USAGE;
+    };
+    // The relay shares the terminal with the shell it serves: Ctrl-C meant for a run must not
+    // end it.
+    if !sys::ignore_interrupts() {
+        return EXIT_TERMINAL;
+    }
+    let outbound = std::thread::spawn(move || {
+        let mut stdout = std::io::stdout().lock();
+        let mut buf = [0u8; 8192];
+        while let Ok(n) = from.read(&mut buf) {
+            if n == 0 || stdout.write_all(&buf[..n]).and_then(|()| stdout.flush()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut stdin = std::io::stdin().lock();
+    let mut buf = [0u8; 8192];
+    while let Ok(n) = stdin.read(&mut buf) {
+        if n == 0 || to.write_all(&buf[..n]).is_err() {
+            break;
+        }
+    }
+    drop(to);
+    // The other direction ends when the host closes its end.
+    let _ = outbound.join();
+    0
 }
 
 fn inherited(names: &[String]) -> i32 {
@@ -503,6 +538,12 @@ mod sys {
         Some(open && (info.st_mode & libc::S_IFMT) == libc::S_IFIFO)
     }
 
+    /// Ignores `SIGINT` from now on.
+    pub(crate) fn ignore_interrupts() -> bool {
+        // SAFETY: SIG_IGN is a valid disposition for SIGINT.
+        unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) != libc::SIG_ERR }
+    }
+
     /// Takes ownership of the inherited descriptor `name`, if it is an open pipe.
     pub(crate) fn take_pipe(name: &str) -> Option<std::fs::File> {
         use std::os::fd::FromRawFd;
@@ -750,6 +791,12 @@ mod sys {
         // for every other kind of handle. SAFETY: the handle is open (checked just above);
         // every out-pointer is optional and omitted.
         Some(unsafe { GetNamedPipeInfo(handle, None, None, None, None) }.is_ok())
+    }
+
+    /// Ignores Ctrl-C from now on (the process's "ignore Ctrl-C" attribute).
+    pub(crate) fn ignore_interrupts() -> bool {
+        // SAFETY: a null handler with `add = true` only sets that attribute of this process.
+        unsafe { SetConsoleCtrlHandler(None, true) }.is_ok()
     }
 
     /// Takes ownership of the inherited handle `name`, if it is an open pipe.

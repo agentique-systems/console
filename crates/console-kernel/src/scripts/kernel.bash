@@ -16,6 +16,10 @@
 # while the user's startup files and every run execute (bash saves them aside with
 # close-on-exec and restores them afterwards), so no program the shell starts inherits them.
 # Everything defined here starts with __ck_.
+#
+# Two bash rules this file depends on: only a command named `exec` keeps its redirections
+# (`builtin exec` does not), and `builtin local x=$y` splits $y into words (plain `local`
+# would not), so every such assignment is quoted.
 
 # Aliases are expanded when a function is defined: off while this file defines functions.
 if \builtin shopt -q expand_aliases; then __ck_aliases=1; else __ck_aliases=; fi
@@ -28,15 +32,16 @@ __ck_login=${CONSOLE_KERNEL_LOGIN-}
 __ck_hello_token=
 if [[ $__ck_channel =~ ^([0-9]+),([0-9]+)$ ]]; then
   __ck_from=${BASH_REMATCH[1]} __ck_to=${BASH_REMATCH[2]}
-  # Through two fresh descriptors: the inherited numbers may themselves be 62 or 63.
-  if \builtin exec {__ck_a}<&"$__ck_from" {__ck_b}>&"$__ck_to"; then
-    \builtin exec {__ck_from}<&- {__ck_to}>&-
-    \builtin exec 62<&"$__ck_a" 63>&"$__ck_b"
-    \builtin exec {__ck_a}<&- {__ck_b}>&-
+  # Through two fresh descriptors: the inherited numbers may themselves be 62 or 63. The
+  # command is `exec` itself, not `builtin exec`: only then do its redirections stay.
+  if \exec {__ck_a}<&"$__ck_from" {__ck_b}>&"$__ck_to"; then
+    \exec {__ck_from}<&- {__ck_to}>&-
+    \exec 62<&"$__ck_a" 63>&"$__ck_b"
+    \exec {__ck_a}<&- {__ck_b}>&-
     if IFS= \builtin read -r -u 62 __ck_line && [[ $__ck_line =~ ^init\ ([0-9a-f]{32})$ ]]; then
       __ck_hello_token=${BASH_REMATCH[1]}
     fi
-  fi 2>/dev/null
+  fi
 fi
 \builtin unset __ck_channel __ck_from __ck_to __ck_a __ck_b __ck_line
 
@@ -58,7 +63,7 @@ __ck_startup() {
 
 if [[ -z $__ck_hello_token ]]; then
   # No channel: an ordinary interactive bash. Console runs the session at another level.
-  \builtin exec 62<&- 63>&- 2>/dev/null
+  \exec 62<&- 63>&- 2>/dev/null
   \builtin unset __ck_hello_token
   if [[ -n $__ck_aliases ]]; then \builtin shopt -s expand_aliases; fi
   \builtin unset __ck_aliases
@@ -75,7 +80,7 @@ __ck_send() {
 # Sets __ck_e to $1 as a text field: '=' and $1 with the bytes percent-encoded that the
 # channel's framing needs encoded.
 __ck_enc() {
-  builtin local s=$1
+  builtin local s="$1"
   s=${s//[%]/%25}
   s=${s// /%20}
   s=${s//$'\n'/%0A}
@@ -87,7 +92,7 @@ __ck_enc() {
 # Sets __ck_d to the text of the text field $1. The host encodes every byte outside the
 # unreserved set, so the field has no backslash of its own: each %XX becomes \xHH for printf.
 __ck_dec() {
-  builtin local s=${1#=} x='\x'
+  builtin local s="${1#=}" x='\x'
   builtin printf -v __ck_d '%b' "${s//[%]/"$x"}"
 }
 
@@ -136,7 +141,7 @@ __ck_keep_loop() {
 # Ends the run in progress with status $1: the user's prompt hooks (their output belongs to
 # the run, as it would appear before the next prompt), then the end marker.
 __ck_finish() {
-  builtin local status=$1
+  builtin local status="$1"
   __ck_running=
   __ck_user_hooks "$status"
   __ck_keep_loop
@@ -147,7 +152,7 @@ __ck_finish() {
 
 # Spec 4.8: completion through bash's own completion system, as readline would ask it.
 __ck_complete() {
-  builtin local req=$1 before after words cword cur spec func i
+  builtin local req="$1" before after words cword cur spec func i
   __ck_dec "$2"; before=$__ck_d
   __ck_dec "$3"; after=$__ck_d
   IFS=$' \t\n' builtin read -r -a words <<<"$before"
@@ -186,7 +191,7 @@ __ck_complete() {
 # Adds $1 to the history list as a typed line would be, honouring ignorespace.
 __ck_history() {
   [[ -o history ]] || builtin return 0
-  builtin local control=:${HISTCONTROL-}:
+  builtin local control=":${HISTCONTROL-}:"
   if [[ $1 == [[:space:]]* && ( $control == *:ignorespace:* || $control == *:ignoreboth:* ) ]]; then
     builtin return 0
   fi
@@ -221,7 +226,7 @@ __ck_begin() {
 # first time, then serves the host's requests until a Run comes, and returns 0 with its text
 # in __ck_text. When the channel ends, the host is gone: the shell exits.
 __ck_next() {
-  builtin local status=$1 line
+  builtin local status="$1" line
   builtin local -a f
   builtin unset __ck_failed
   if [[ -n $__ck_running ]]; then

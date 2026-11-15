@@ -10,16 +10,16 @@ mod harness;
 mod msys;
 mod suite;
 
-/// Instantiates every test of the suite for one shell.
+/// Instantiates every test of the suite for the shell that `$find` finds.
 macro_rules! contract {
-    ($module:ident, $kind:expr) => {
+    ($module:ident, $find:expr) => {
         mod $module {
             use crate::harness::{Shell, backend};
             use crate::suite;
 
             fn under_test() -> Option<(Shell, console_pty::PtyBackend)> {
-                let shell = Shell::find($kind)?;
-                Some((shell, backend()?))
+                let shell: Option<Shell> = $find;
+                Some((shell?, backend()?))
             }
 
             contract!(@tests
@@ -59,8 +59,11 @@ macro_rules! contract {
     };
 }
 
-contract!(pwsh, console_kernel::ShellKind::Pwsh);
-contract!(powershell, console_kernel::ShellKind::WindowsPowerShell);
-contract!(bash, console_kernel::ShellKind::Bash);
-contract!(zsh, console_kernel::ShellKind::Zsh);
-contract!(fish, console_kernel::ShellKind::Fish);
+contract!(pwsh, Shell::find(console_kernel::ShellKind::Pwsh));
+contract!(powershell, Shell::find(console_kernel::ShellKind::WindowsPowerShell));
+contract!(bash, Shell::find(console_kernel::ShellKind::Bash));
+contract!(zsh, Shell::find(console_kernel::ShellKind::Zsh));
+contract!(fish, Shell::find(console_kernel::ShellKind::Fish));
+// Test only: `kernel.bash` on Git Bash, with the channel carried by a relay (not a product
+// path; Git Bash itself runs at Prompt level). Evidence for the bash kernel's logic.
+contract!(msys_bash_test_relay, Shell::git_bash_through_test_relay());

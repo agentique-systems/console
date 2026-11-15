@@ -92,7 +92,7 @@ impl Dialect {
 
     /// Prints the environment variable `name` as a child process sees it.
     pub fn print_env_in_child(self, name: &str) -> String {
-        if windows() {
+        if windows() && self.powershell() {
             format!("cmd.exe /d /c echo env=%{name}%")
         } else {
             format!("sh -c 'echo env=${name}'")
