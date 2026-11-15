@@ -271,17 +271,13 @@ mod tests {
     fn powershell_gets_the_inline_kernel_and_keeps_its_profiles() {
         for program in ["C:\\Program Files\\PowerShell\\7\\pwsh.exe", "powershell.exe"] {
             let plan = plan_for(&spec(program, &[]), &[], true).expect("plan");
+            // Exactly these switches (spec §4.4 item 9 and COMMON): nothing about the execution
+            // policy, no encoded command, and the profiles load (no -NoProfile).
             let n = plan.args.len();
             assert_eq!(plan.args[..n - 1], ["-NoLogo", "-NoExit", "-Command"]);
             assert_eq!(plan.args[n - 1], powershell_text());
             assert!(plan.files.is_empty());
             assert_eq!(value(&plan, CHANNEL_VARIABLE), Some("612,616"));
-            // Spec §4.4 item 9 and COMMON: no policy switch, no encoded command, no -NoProfile.
-            for arg in &plan.args[..n - 1] {
-                let lower = arg.to_ascii_lowercase();
-                assert!(!lower.contains("policy") && !lower.starts_with("-enc"), "{arg}");
-                assert_ne!(lower, "-noprofile");
-            }
         }
     }
 
@@ -303,7 +299,7 @@ mod tests {
         for (program, args) in [
             ("pwsh", &["-Command", "Get-Date"][..]),
             ("pwsh", &["-File", "x.ps1"][..]),
-            ("powershell.exe", &["-EncodedCommand", "AAAA"][..]),
+            ("powershell.exe", &["-c", "Get-Date"][..]),
             ("/bin/bash", &["-c", "ls"][..]),
             ("/bin/bash", &["script.sh"][..]),
             ("/usr/bin/zsh", &["-c", "ls"][..]),
