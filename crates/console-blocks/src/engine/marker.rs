@@ -6,7 +6,7 @@
 //! | Sequence | Meaning | Trust |
 //! |---|---|---|
 //! | OSC 133 `A`, `N` | prompt start | unverified |
-//! | OSC 133 `B`, `I` | input start; with the option `pl=1` a prompt-level shell (ADR-021 §2) | unverified |
+//! | OSC 133 `B`, `I` | input start; with the option `level=prompt` a prompt-level shell (ADR-021 §2, ADR-008 Amendment A) | unverified |
 //! | OSC 133 `C` | output start | unverified |
 //! | OSC 133 `D[;code][;err=code]` | command end | unverified |
 //! | OSC 7 `file://host/path` | working directory | unverified |
@@ -155,14 +155,19 @@ fn option<'a>(params: &'a str, key: &str) -> Option<&'a str> {
     })
 }
 
+/// The option of an input start that declares a prompt-level shell (ADR-021 §2): ADR-008
+/// Amendment A gives cmd.exe's markers `aid=cmd` and `level=prompt`, and `console-shell`'s
+/// cmd `PROMPT` sends exactly that. No other spelling is accepted.
+const PROMPT_LEVEL: (&str, &str) = ("level", "prompt");
+
 /// Maps an OSC 133 marker to a segmentation marker. `None` for kinds segmentation has no use
 /// for (`L`, `P`, and unknown letters).
 pub(crate) fn open_marker(kind: Osc133Kind, params: &str) -> Option<ShellMarker> {
     let kind = match kind {
         Osc133Kind::PromptStart | Osc133Kind::Other('N') => MarkerKind::PromptStart,
-        Osc133Kind::InputStart | Osc133Kind::Other('I') => {
-            MarkerKind::InputStart { prompt_level: option(params, "pl") == Some("1") }
-        }
+        Osc133Kind::InputStart | Osc133Kind::Other('I') => MarkerKind::InputStart {
+            prompt_level: option(params, PROMPT_LEVEL.0) == Some(PROMPT_LEVEL.1),
+        },
         Osc133Kind::OutputStart => MarkerKind::OutputStart,
         Osc133Kind::CommandEnd => {
             // `err=` takes precedence over the positional code.
@@ -322,9 +327,29 @@ mod tests {
             Some((MarkerKind::InputStart { prompt_level: false }, None))
         );
         assert_eq!(
-            marker(Osc133Kind::InputStart, "pl=1;aid="),
+            marker(Osc133Kind::InputStart, "level=prompt;aid="),
             Some((MarkerKind::InputStart { prompt_level: true }, None))
         );
+        for (params, aid) in [
+            ("aid=cmd;level=prompt", Some("cmd")),
+            ("level=prompt;aid=cmd", Some("cmd")),
+            ("level=prompt", None),
+        ] {
+            assert_eq!(
+                marker(Osc133Kind::InputStart, params),
+                Some((MarkerKind::InputStart { prompt_level: true }, aid.map(str::to_owned))),
+                "{params:?}"
+            );
+        }
+        // Other spellings, the undocumented `pl=1` among them, declare nothing (ADR-008
+        // Amendment A is the contract).
+        for params in ["pl=1", "aid=cmd;pl=1", "level=Prompt", "level=", "level", "xlevel=prompt"] {
+            assert_eq!(
+                open_marker(Osc133Kind::InputStart, params).map(|m| m.kind),
+                Some(MarkerKind::InputStart { prompt_level: false }),
+                "{params:?}"
+            );
+        }
         assert_eq!(marker(Osc133Kind::OutputStart, ""), Some((MarkerKind::OutputStart, None)));
         for (params, exit) in [
             ("", None),
