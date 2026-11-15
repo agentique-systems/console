@@ -1,5 +1,9 @@
 //! Property tests (brief tests 4 and 5): reconnect delta correctness (spec §14.1) and
-//! robustness against malformed and hostile messages.
+//! robustness against malformed and hostile messages. Both speak contract C-1.4: rows carry
+//! the width they are laid out for, a replay announces closed blocks again only when
+//! `layout_cols` says the view's counts are for another width, snapshots are started over,
+//! window requests are answered (and clamped), and the UI collapses blocks and changes its
+//! estimate of block chrome.
 
 use std::collections::HashMap;
 
@@ -33,8 +37,14 @@ enum Act {
         block: usize,
         rows: usize,
     },
+    /// The block finishes, as the publisher closes a block (contract C-1.4): `push == 0`
+    /// with `block_changed` alone, otherwise with one `rows` op for the closed block's
+    /// layout, before or after the `block_changed`, that re-sends its last `push - 1` lines
+    /// (`push == 1`: none) and whatever else the delta changed.
     Finish {
         block: usize,
+        push: usize,
+        rows_first: bool,
     },
     Remove {
         block: usize,
@@ -67,7 +77,8 @@ fn act() -> impl Strategy<Value = Act> {
             |(block, rewrite, grow, announce, cursor)| Act::Write { block, rewrite, grow, announce, cursor }
         ),
         3 => (0usize..8, 0usize..9).prop_map(|(block, rows)| Act::Reflow { block, rows }),
-        3 => (0usize..8).prop_map(|block| Act::Finish { block }),
+        6 => (0usize..8, 0usize..4, any::<bool>())
+            .prop_map(|(block, push, rows_first)| Act::Finish { block, push, rows_first }),
         3 => (0usize..8).prop_map(|block| Act::Remove { block }),
         3 => (0usize..8).prop_map(|block| Act::ScrollToTop { block }),
         3 => (0u32..4, 0u32..4, 0u32..4)
@@ -88,7 +99,7 @@ fn perform(daemon: &mut Daemon, act: &Act) {
             daemon.write(block, rewrite, grow, announce, cursor);
         }
         Act::Reflow { block, rows } => daemon.reflow(block, rows),
-        Act::Finish { block } => daemon.finish(block),
+        Act::Finish { block, push, rows_first } => daemon.finish_pushing(block, push, rows_first),
         Act::Remove { block } => daemon.remove(block),
         Act::ScrollToTop { block } => daemon.scroll_to_top(block),
         Act::AltScreen { rows, first, changed } => daemon.alt_screen(rows, first, changed),
@@ -120,8 +131,18 @@ enum Step {
     LateRows,
     /// The pane becomes narrow or wide, with a small or a large font.
     Layout { narrow: bool, tall: bool },
-    /// The user expands or collapses a block.
+    /// The user expands a block or returns it to the automatic rule (`set_expanded`).
     Expand { block: usize, expanded: bool },
+    /// The user collapses or expands a block, or returns it to the automatic rule
+    /// (`set_collapsed`).
+    Collapse { block: usize, choice: Option<bool> },
+    /// The UI's estimate of the chrome of blocks it has not measured changes.
+    Chrome(u64),
+    /// The daemon's debounce is over: a width the view asked for takes effect.
+    Settle,
+    /// After an internal inconsistency the daemon sends a live subscriber a new snapshot,
+    /// under the id of its original subscribe request (contract C-1.4, a resync).
+    Resync,
 }
 
 fn step() -> impl Strategy<Value = Step> {
@@ -135,8 +156,16 @@ fn step() -> impl Strategy<Value = Step> {
         10 => (-60i16..60, proptest::bool::weighted(0.3), any::<bool>())
             .prop_map(|(scroll, hold, measure)| Step::Frame { scroll, hold, measure }),
         4 => Just(Step::LateRows),
-        2 => (any::<bool>(), any::<bool>()).prop_map(|(narrow, tall)| Step::Layout { narrow, tall }),
+        3 => (any::<bool>(), any::<bool>()).prop_map(|(narrow, tall)| Step::Layout { narrow, tall }),
         1 => (0usize..8, any::<bool>()).prop_map(|(block, expanded)| Step::Expand { block, expanded }),
+        5 => (
+            0usize..8,
+            prop_oneof![3 => Just(Some(true)), 2 => Just(Some(false)), 1 => Just(None)],
+        )
+            .prop_map(|(block, choice)| Step::Collapse { block, choice }),
+        1 => (0u64..40).prop_map(Step::Chrome),
+        4 => Just(Step::Settle),
+        1 => Just(Step::Resync),
     ]
 }
 
@@ -166,9 +195,92 @@ struct Session {
     losses: u32,
     /// Labels those deltas withdrew from blocks the view held.
     withdrawn: u32,
+    /// What the user chose for each block (`set_collapsed`, `set_expanded`).
+    choices: HashMap<BlockId, Option<bool>>,
+    /// The highest revision an alt screen of the view had.
+    alt_high: u64,
+    /// Deltas with rows of a closed block that the view stored.
+    pushes_stored: u32,
+    /// Replays after which the daemon announced nothing, because the view's counts were
+    /// for the width it subscribed with.
+    quiet_replays: u32,
+    /// Window requests the daemon cut.
+    cut_windows: u32,
+    /// Steps after which a block was shown against the automatic rule: collapsed below the
+    /// limit or expanded above it.
+    chosen: u32,
+    /// Rows of closed blocks that arrived laid out for a width the view had left (it was
+    /// resized and the daemon not yet told).
+    stale_pushes: u32,
+    /// Blocks that closed and kept rows the view held for them while they were active.
+    kept_at_close: u32,
+    /// Snapshots a live view took from a resync.
+    resyncs: u32,
+}
+
+/// The alt screen without its revision.
+fn screen(alt: &AltScreenView) -> (u32, u32, Vec<RowData>, Option<CursorData>) {
+    (alt.cols, alt.rows, alt.grid.clone(), alt.cursor)
 }
 
 impl Session {
+    /// For every `rows` op of `delta` that patches the revision the view holds of a block,
+    /// at the width the block will be laid out at and with a `block_changed` for the block
+    /// in the same delta: the block, the op's revision, and the rows below the patch that
+    /// the view has in memory now.
+    fn rows_a_closing_patch_keeps(
+        &self,
+        delta: &pb::DocumentDelta,
+    ) -> Vec<(BlockId, u64, Vec<u64>)> {
+        let closes = |id: &Vec<u8>| {
+            delta.ops.iter().any(|op| {
+                matches!(&op.op, Some(Wire::BlockChanged(info))
+                    if &info.block_id == id && info.lifecycle != pb::BlockLifecycle::Active as i32)
+            })
+        };
+        let mut kept = Vec::new();
+        for op in &delta.ops {
+            let Some(Wire::Rows(rows)) = &op.op else { continue };
+            let id = BlockId::from_bytes(&rows.block_id).expect("a block id");
+            let Some(block) = self.view.block(id) else { continue };
+            if rows.cols == self.view.cols()
+                && rows.cols != 0
+                && rows.base_revision == block.revision
+                && rows.base_revision != rows.revision
+                && closes(&rows.block_id)
+            {
+                let held = (0..rows.first_row).filter(|row| self.view.row(id, *row).is_some());
+                kept.push((id, rows.revision, held.collect()));
+            }
+        }
+        kept
+    }
+
+    /// Applies one message with `apply` and checks the alt screen's revision against what
+    /// the message did to the screen. `alt_ops` is the number of alt-screen states the
+    /// message carries: with none the revision stands; with one it moves exactly when the
+    /// screen is another; with more the screen may have changed and changed back.
+    fn watching_alt<R>(&mut self, alt_ops: usize, apply: impl FnOnce(&mut Self) -> R) -> R {
+        let before = self.view.alt_screen().cloned();
+        let result = apply(self);
+        if let Some(after) = self.view.alt_screen() {
+            match &before {
+                Some(before) => {
+                    let same = screen(before) == screen(after);
+                    assert!(after.revision >= before.revision);
+                    assert!(same || after.revision > before.revision, "a change went unseen");
+                    if alt_ops == 0 || (alt_ops == 1 && same) {
+                        assert_eq!(after.revision, before.revision, "nothing visible changed");
+                    }
+                }
+                // A screen entered now is above every revision seen before.
+                None => assert!(after.revision > self.alt_high),
+            }
+            self.alt_high = self.alt_high.max(after.revision);
+        }
+        result
+    }
+
     fn deliver(&mut self, count: usize) {
         for _ in 0..count {
             if self.sent >= self.daemon.seq {
@@ -178,11 +290,50 @@ impl Session {
             let delta = self.daemon.delta(self.sent);
             let before = self.view.last_seq();
             let verified = verified_blocks(&self.view);
-            let outcome =
-                self.view.apply_delta(&delta).expect("a correct daemon's delta is accepted");
+            let discarded = self.view.stats().discarded_row_deltas;
+            let kept = self.rows_a_closing_patch_keeps(&delta);
+            let evicted = self.view.stats().evicted_chunks;
+            let alt_ops =
+                delta.ops.iter().filter(|op| matches!(op.op, Some(Wire::AltScreen(_)))).count();
+            let outcome = self.watching_alt(alt_ops, |session| {
+                session.view.apply_delta(&delta).expect("a correct daemon's delta is accepted")
+            });
             match outcome {
                 DeltaOutcome::Applied => {
                     assert_eq!((before + 1, self.view.last_seq()), (delta.seq, delta.seq));
+                    let pushes = delta
+                        .ops
+                        .iter()
+                        .filter(|op| matches!(&op.op, Some(Wire::Rows(rows)) if rows.cols != 0))
+                        .count();
+                    if pushes > 0 && self.view.stats().discarded_row_deltas == discarded {
+                        self.pushes_stored += 1;
+                    }
+                    // A block that closes at the view's width with a patch on the revision
+                    // the view holds keeps the rows the patch does not replace: no frame
+                    // shows a finished command blank. (Unless the row cache's budget made
+                    // room by evicting chunks while the delta was applied: rows that are
+                    // not on screen may be evicted at any time, and are fetched again.)
+                    let room_made = self.view.stats().evicted_chunks != evicted;
+                    for (id, revision, rows) in &kept {
+                        if !room_made
+                            && self.view.block(*id).is_some_and(|b| b.revision == *revision)
+                        {
+                            for row in rows {
+                                assert!(self.view.row(*id, *row).is_some(), "row {row} of {id}");
+                            }
+                            self.kept_at_close += u32::from(!rows.is_empty());
+                        }
+                    }
+                    let cols = self.view.cols();
+                    let stale = delta
+                        .ops
+                        .iter()
+                        .filter(|op| {
+                            matches!(&op.op, Some(Wire::Rows(rows)) if ![0, cols].contains(&rows.cols))
+                        })
+                        .count();
+                    self.stale_pushes += stale as u32;
                     if carries_loss(&delta) {
                         // In place: every label is gone with this delta, and no snapshot
                         // is needed for it.
@@ -206,12 +357,26 @@ impl Session {
 
     fn subscribe(&mut self, request: &pb::DocumentSubscribeRequest) {
         assert!(!request.force_snapshot, "a correct daemon is never refused");
+        // What the view says of its counts is true: 0, or its width.
+        assert!([0, request.cols].contains(&request.layout_cols));
+        let announced = self.daemon.announcements;
         let (responses, resume) = self.daemon.subscribe(request, self.per_page);
         if responses[0].snapshot {
             self.snapshots += 1;
+        } else if self.daemon.announcements == announced && request.layout_cols != 0 {
+            self.quiet_replays += 1;
         }
-        for response in &responses {
-            self.view.apply_subscribe(response).expect("a correct daemon's response is accepted");
+        let order_before = order(&self.view);
+        for (number, response) in responses.iter().enumerate() {
+            let last = number + 1 == responses.len();
+            self.watching_alt(usize::from(last), |session| {
+                session
+                    .view
+                    .apply_subscribe(response)
+                    .expect("a correct daemon's response is accepted");
+            });
+            // Nothing of a snapshot shows before its last page, restarts included.
+            assert!(last || order(&self.view) == order_before);
         }
         assert_eq!(self.view.sync_state(), SyncState::Live);
         self.sent = resume;
@@ -242,13 +407,35 @@ impl Session {
                 (shown.rows.end - shown.rows.start) + (shown.tail_rows.end - shown.tail_rows.start);
             shown.loaded.len() as u64 == wanted
         });
+        let shapes: Vec<_> = plan
+            .visible
+            .iter()
+            .map(|shown| (shown.block.id, shown.hidden.clone(), shown.collapsible))
+            .collect();
+        for shown in &plan.visible {
+            // Rows are planned, and so requested, for what is shown: the previews only.
+            if let Some(hidden) = &shown.hidden {
+                assert!(shown.rows.end <= hidden.start && shown.tail_rows.start >= hidden.end);
+            }
+        }
         let requests = plan.requests;
+        for (id, hidden, collapsible) in shapes {
+            assert_eq!(self.view.hidden_rows(id), hidden);
+            assert_eq!(self.view.collapsible(id), collapsible);
+        }
         let cap = self.view.limits().max_inflight_fetches;
         assert!(self.view.inflight_fetches() <= cap);
         for request in &requests {
             match request {
                 Request::Subscribe(request) => self.subscribe(request),
-                Request::SetWindow(window) => self.daemon.cols = window.cols,
+                Request::SetWindow(window) => {
+                    assert_eq!(window.cols, self.view.cols());
+                    let response = self.daemon.set_window(window);
+                    self.cut_windows += u32::from(response.window != window.window);
+                    self.view
+                        .apply_window_response(window, &response)
+                        .expect("a correct daemon's window response is accepted");
+                }
                 Request::FetchRows(fetch) => {
                     // The daemon answers from its state now, whenever the answer arrives.
                     let response = self.daemon.rows(fetch);
@@ -312,16 +499,81 @@ impl Session {
                 if !self.daemon.blocks.is_empty() {
                     let at = block % self.daemon.blocks.len();
                     let id = BlockId::from_bytes(&self.daemon.blocks[at].info.block_id).unwrap();
-                    self.view.set_expanded(id, *expanded);
+                    if self.view.set_expanded(id, *expanded) {
+                        self.choices.insert(id, expanded.then_some(false));
+                    }
+                }
+            }
+            Step::Collapse { block, choice } => {
+                if !self.daemon.blocks.is_empty() {
+                    let at = block % self.daemon.blocks.len();
+                    let id = BlockId::from_bytes(&self.daemon.blocks[at].info.block_id).unwrap();
+                    if self.view.set_collapsed(id, *choice) {
+                        self.choices.insert(id, *choice);
+                    }
+                }
+            }
+            Step::Chrome(seed) => self.view.set_default_chrome(test_chrome(*seed)),
+            Step::Settle => self.daemon.settle(),
+            Step::Resync => {
+                if self.view.is_live() {
+                    let pages = self.daemon.snapshot_pages(self.per_page);
+                    let order_before = order(&self.view);
+                    let restarts = self.view.stats().snapshot_restarts;
+                    for (number, response) in pages.iter().enumerate() {
+                        let last = number + 1 == pages.len();
+                        self.watching_alt(usize::from(last), |session| {
+                            session
+                                .view
+                                .apply_subscribe(response)
+                                .expect("a correct daemon's resync is accepted");
+                        });
+                        // Live all along, and nothing of it shows before its last page.
+                        assert_eq!(self.view.sync_state(), SyncState::Live);
+                        assert!(last || order(&self.view) == order_before);
+                    }
+                    // Its first page is not a restart; its own restarts are.
+                    let counted = self.view.stats().snapshot_restarts - restarts;
+                    assert_eq!(counted, u64::from(self.daemon.restarts));
+                    assert_eq!(self.view.last_seq(), self.daemon.seq);
+                    self.sent = self.daemon.seq;
+                    self.resyncs += 1;
                 }
             }
         }
         self.view.validate().unwrap();
         assert_heights_fresh(&self.view);
+        // The user's choice stays with a block for as long as the view holds it, through
+        // every delta and snapshot, and decides how the block is shown. (The daemon never
+        // uses an id twice, so a block that left does not come back.)
+        self.choices.retain(|id, _| self.view.block(*id).is_some());
+        assert_shown_as_chosen(&self.view, &self.choices);
+        let limit = self.view.limits().collapse_limit_rows;
+        let against_the_rule = self.choices.keys().any(|id| {
+            let automatic = self.view.block(*id).is_some_and(|block| block.row_count > limit);
+            self.view.collapsible(*id) && self.view.hidden_rows(*id).is_some() != automatic
+        });
+        self.chosen += u32::from(against_the_rule);
         // The view learns of a loss from the daemon only, and a correct daemon reports no
         // block as verified afterwards: nothing is ever clamped.
         assert!(self.daemon.lost || self.view.verification_lost().is_none());
         assert_eq!(self.view.stats().trust_clamped, 0);
+    }
+}
+
+/// Asserts that every block is shown as the user chose (`choices`; no entry is the automatic
+/// rule): collapsed exactly when collapsing is wanted and does something.
+fn assert_shown_as_chosen(view: &DocumentView, choices: &HashMap<BlockId, Option<bool>>) {
+    let limits = *view.limits();
+    for id in order(view) {
+        let block = view.block(id).expect("an indexed block");
+        let choice = choices.get(&id).copied().flatten();
+        assert_eq!(view.collapse_choice(id), choice, "the choice for {id}");
+        let hides = block.row_count > limits.collapse_head_rows + limits.collapse_tail_rows;
+        let collapsible = block.lifecycle.is_closed() && hides;
+        assert_eq!(view.collapsible(id), collapsible, "collapsible {id}");
+        let wanted = choice.unwrap_or(block.row_count > limits.collapse_limit_rows);
+        assert_eq!(view.hidden_rows(id).is_some(), wanted && collapsible, "block {id}");
     }
 }
 
@@ -360,22 +612,90 @@ struct Reached {
     restored: u64,
     /// Blocks seen as verified: at the end of a session, or summed over a run's messages.
     verified: u64,
+    /// `rows` ops not stored because they were laid out for another width.
+    discarded_row_deltas: u64,
+    /// Deltas with rows of a closed block that were stored (sessions), or `rows` ops for a
+    /// width other than the PTY's that were (hostile runs).
+    pushes_stored: u64,
+    /// Replays that announced no closed block again.
+    quiet_replays: u64,
+    /// Snapshots started over.
+    restarts: u64,
+    /// Window requests answered with another window.
+    cut_windows: u64,
+    /// Blocks shown collapsed by the user's choice below the limit, or expanded above it.
+    chosen: u64,
+    /// Window responses the view took.
+    window_responses: u64,
+    /// Rows of closed blocks that arrived laid out for a width the view had left.
+    stale_pushes: u64,
+    /// Blocks that closed and kept rows the view held for them while they were active.
+    kept_at_close: u64,
+    /// Fallback texts held, summed over a run's messages.
+    fallback_texts: u64,
+    /// Snapshots a live view took from a resync.
+    resyncs: u64,
+}
+
+/// What a session is played with, besides its steps.
+#[derive(Debug, Clone, Copy)]
+struct Setup {
+    /// Blocks per snapshot page.
+    per_page: usize,
+    /// A row cache smaller than the rows on screen.
+    small_cache: bool,
+    end_with_reconnect: bool,
+    /// How often the daemon starts each snapshot over.
+    restarts: u32,
+    /// The most blocks the daemon gives a window.
+    window_limit: Option<u32>,
+    /// The UI's first estimate of block chrome, when it has one from the start.
+    chrome: Option<u64>,
+}
+
+fn setup() -> impl Strategy<Value = Setup> {
+    (
+        1usize..5,
+        any::<bool>(),
+        any::<bool>(),
+        prop_oneof![2 => Just(0u32), 1 => 1u32..4],
+        proptest::option::of(1u32..6),
+        proptest::option::of(0u64..40),
+    )
+        .prop_map(
+            |(per_page, small_cache, end_with_reconnect, restarts, window_limit, chrome)| Setup {
+                per_page,
+                small_cache,
+                end_with_reconnect,
+                restarts,
+                window_limit,
+                chrome,
+            },
+        )
 }
 
 /// Plays `steps`, lets everything arrive, and checks that the view shows the daemon's
 /// document.
-fn converge(
-    steps: &[Step],
-    per_page: usize,
-    small_cache: bool,
-    end_with_reconnect: bool,
-) -> Result<Reached, TestCaseError> {
-    // The small cache is smaller than the rows on screen, which are kept nonetheless.
+fn converge(steps: &[Step], setup: Setup) -> Result<Reached, TestCaseError> {
+    let Setup { per_page, small_cache, end_with_reconnect, restarts, window_limit, chrome } = setup;
+    // The small cache is smaller than the rows on screen, which are kept nonetheless. The
+    // collapse limit is low enough for the sessions' blocks to pass it.
     let row_cache_bytes = if small_cache { 600 } else { 1 << 20 };
-    let limits = ViewLimits { row_cache_bytes, fetch_chunk_rows: 4, ..limits() };
+    let limits = ViewLimits {
+        row_cache_bytes,
+        fetch_chunk_rows: 4,
+        collapse_limit_rows: 9,
+        collapse_head_rows: 1,
+        collapse_tail_rows: 1,
+        ..limits()
+    };
+    let mut view = view_with(limits);
+    if let Some(seed) = chrome {
+        view.set_default_chrome(test_chrome(seed));
+    }
     let mut session = Session {
-        daemon: Daemon::default(),
-        view: view_with(limits),
+        daemon: Daemon { restarts, window_limit, ..Daemon::default() },
+        view,
         sent: 0,
         per_page,
         snapshots: 0,
@@ -387,6 +707,15 @@ fn converge(
         complete: false,
         losses: 0,
         withdrawn: 0,
+        choices: HashMap::new(),
+        alt_high: 0,
+        pushes_stored: 0,
+        quiet_replays: 0,
+        cut_windows: 0,
+        chosen: 0,
+        stale_pushes: 0,
+        kept_at_close: 0,
+        resyncs: 0,
     };
     for step in steps {
         session.run(step);
@@ -400,18 +729,25 @@ fn converge(
     } else {
         session.run(&Step::Produce(vec![Act::UnknownOp]));
     }
-    for _ in 0..3 {
+    // A frame may tell the daemon a new width, and the daemon then announces the closed
+    // blocks again: go on until nothing is under way.
+    for _ in 0..4 {
         session.deliver(usize::MAX);
         session.run(&Step::LateRows);
         session.frame(0, false);
+        session.daemon.settle();
     }
+    session.deliver(usize::MAX);
     prop_assert!(session.view.is_live());
-    assert_matches(&session.view, &session.daemon, !session.resized);
+    // Every row count is the one of the view's width, without a snapshot, whatever widths
+    // the view went through and however it reconnected: the daemon announced the closed
+    // blocks again whenever the view's `layout_cols` said its counts were for another
+    // width, and only then (contract C-1.4).
+    assert_matches(&session.view, &session.daemon, true);
     let measured_blocks =
         session.view.index().iter_from(0).filter(|block| block.measured).count() as u64;
 
-    // After a width change the daemon sends row counts for the new width only as the view
-    // fetches rows or with a snapshot: take one, and every count must be right.
+    // A snapshot after a width change brings the same counts.
     if session.resized {
         session.run(&Step::Produce(vec![Act::UnknownOp]));
         session.run(&Step::Prune);
@@ -463,6 +799,17 @@ fn converge(
         clamped: stats.trust_clamped,
         restored: 0,
         verified: verified_blocks(&session.view) as u64,
+        discarded_row_deltas: stats.discarded_row_deltas,
+        pushes_stored: u64::from(session.pushes_stored),
+        quiet_replays: u64::from(session.quiet_replays),
+        restarts: stats.snapshot_restarts,
+        cut_windows: u64::from(session.cut_windows),
+        chosen: u64::from(session.chosen),
+        window_responses: 0,
+        stale_pushes: u64::from(session.stale_pushes),
+        kept_at_close: u64::from(session.kept_at_close),
+        fallback_texts: 0,
+        resyncs: u64::from(session.resyncs),
     })
 }
 
@@ -474,14 +821,19 @@ proptest! {
     /// the same blocks in the same order with the same metadata, and no row that differs
     /// from the daemon's. On the way the UI measures blocks and changes the width and the
     /// font; no measured height outlives the layout it was measured for.
+    ///
+    /// Contract C-1.4 on the way: rows pushed for a closed block are stored only at the
+    /// view's width (the reference daemon lays a closed block out differently below 60
+    /// columns, so a row of the wrong width is a row that differs); the daemon announces
+    /// closed blocks again only when the view's `layout_cols` asks for it, and every row
+    /// count is right in the end all the same; snapshots are started over; windows are
+    /// cut; the user collapses and expands blocks; the chrome estimate changes.
     #[test]
     fn any_delivery_converges_to_the_daemons_document(
         steps in proptest::collection::vec(step(), 1..60),
-        per_page in 1usize..5,
-        small_cache in any::<bool>(),
-        end_with_reconnect in any::<bool>(),
+        setup in setup(),
     ) {
-        let reached = converge(&steps, per_page, small_cache, end_with_reconnect)?;
+        let reached = converge(&steps, setup)?;
         prop_assert_eq!(reached.refused_messages, 0, "a correct daemon is never refused");
         prop_assert_eq!(reached.clamped, 0, "a correct daemon's labels are never clamped");
     }
@@ -499,11 +851,19 @@ fn samples<S: Strategy>(strategy: S, cases: usize) -> Vec<S::Value> {
 /// by replay and by snapshot, fetch rows, evict them, measure blocks, and change the width.
 #[test]
 fn the_session_generator_reaches_every_recovery_path() {
-    let strategy =
-        (proptest::collection::vec(step(), 1..60), 1usize..5, any::<bool>(), any::<bool>());
+    let strategy = (proptest::collection::vec(step(), 1..60), setup());
     let mut sessions = Reached::default();
-    for (steps, per_page, small_cache, end_with_reconnect) in samples(strategy, 200) {
-        let reached = converge(&steps, per_page, small_cache, end_with_reconnect).unwrap();
+    for (steps, setup) in samples(strategy, 200) {
+        let reached = converge(&steps, setup).unwrap();
+        sessions.discarded_row_deltas += u64::from(reached.discarded_row_deltas > 0);
+        sessions.pushes_stored += u64::from(reached.pushes_stored > 0);
+        sessions.quiet_replays += u64::from(reached.quiet_replays > 0);
+        sessions.restarts += u64::from(reached.restarts > 0);
+        sessions.cut_windows += u64::from(reached.cut_windows > 0);
+        sessions.chosen += u64::from(reached.chosen > 0);
+        sessions.stale_pushes += u64::from(reached.stale_pushes > 0);
+        sessions.kept_at_close += u64::from(reached.kept_at_close > 0);
+        sessions.resyncs += u64::from(reached.resyncs > 0);
         sessions.snapshots += u64::from(reached.snapshots > 0);
         sessions.gaps += u64::from(reached.gaps > 0);
         sessions.duplicates += u64::from(reached.duplicates > 0);
@@ -534,6 +894,22 @@ fn the_session_generator_reaches_every_recovery_path() {
     assert!(sessions.losses >= 20, "{sessions:?}");
     assert!(sessions.withdrawn >= 10, "{sessions:?}");
     assert!(sessions.verified >= 20, "{sessions:?}");
+    // Contract C-1.4: rows of closed blocks are pushed and stored, or discarded for their
+    // width; views reconnect with counts the daemon need not announce again; snapshots are
+    // started over; windows are cut; the user shows blocks against the automatic rule.
+    assert!(sessions.pushes_stored >= 15, "{sessions:?}");
+    assert!(sessions.discarded_row_deltas >= 5, "{sessions:?}");
+    assert!(sessions.quiet_replays >= 20, "{sessions:?}");
+    assert!(sessions.restarts >= 15, "{sessions:?}");
+    assert!(sessions.cut_windows >= 15, "{sessions:?}");
+    assert!(sessions.chosen >= 10, "{sessions:?}");
+    // And the stale layout: rows pushed for the width before a resize.
+    assert!(sessions.stale_pushes >= 3, "{sessions:?}");
+    // And blocks that close at the view's width with a patch on the revision it holds, and
+    // keep rows it held for the active block (the clarified rule on `RowsDelta.cols`).
+    assert!(sessions.kept_at_close >= 3, "{sessions:?}");
+    // And live views that take a resync snapshot from the daemon.
+    assert!(sessions.resyncs >= 10, "{sessions:?}");
 }
 
 // ---- hostile messages (test 5) ----------------------------------------------------------
@@ -649,11 +1025,21 @@ fn hostile_info() -> BoxedStrategy<pb::BlockInfo> {
                 ],
             ),
             (lifecycle, 0u64..5, hostile_count(), hostile_count(), command, hostile_cursor()),
+            // A fallback text (contract C-1.5): mostly none, sometimes long, sometimes with
+            // characters the contract forbids.
+            proptest::option::weighted(
+                0.3,
+                prop_oneof![
+                    3 => hostile_text(MAX_FALLBACK_TEXT_BYTES),
+                    1 => "[a-z\\x00\\x1b\\n\\t\\u{7f}\\u{9b}漢]{0,40}",
+                ],
+            ),
         )
             .prop_map(
                 |(
                     (block_id, parent_id, kind, trust),
                     (lifecycle, revision, lines, rows, command, cursor),
+                    fallback_text,
                 )| {
                     pb::BlockInfo {
                         block_id,
@@ -669,7 +1055,7 @@ fn hostile_info() -> BoxedStrategy<pb::BlockInfo> {
                         row_count: rows,
                         command,
                         cursor,
-                        fallback_text: None,
+                        fallback_text,
                     }
                 },
             )
@@ -724,9 +1110,11 @@ fn hostile_op() -> BoxedStrategy<pb::DocumentOp> {
                 hostile_count(),
                 hostile_rows(),
                 hostile_count(),
-                hostile_cursor()
+                hostile_cursor(),
+                // The PTY's width, the view's, or any other (contract C-1.4).
+                prop_oneof![4 => Just(0u32), 4 => Just(VIEW_COLS), 1 => 0u32..200, 1 => any::<u32>()],
             )
-                .prop_map(|(block_id, (base_revision, revision), first_row, rows, row_count, cursor)| {
+                .prop_map(|(block_id, (base_revision, revision), first_row, rows, row_count, cursor, cols)| {
                     Wire::Rows(pb::RowsDelta {
                         block_id,
                         revision,
@@ -735,13 +1123,31 @@ fn hostile_op() -> BoxedStrategy<pb::DocumentOp> {
                         row_count,
                         cursor,
                         base_revision,
-                        cols: 0,
+                        cols,
                     })
                 }),
             6 => hostile_alt_screen().prop_map(Wire::AltScreen),
             3 => hostile_id().prop_map(Wire::ScrollBlockToTop),
         ];
         proptest::option::weighted(0.95, wire).prop_map(|op| pb::DocumentOp { op })
+    };
+    strategy.boxed()
+}
+
+/// Stands for the view's own width in a generated `RowsDelta.cols`; filled in when the delta
+/// is played.
+const VIEW_COLS: u32 = u32::MAX;
+
+/// A window as a hostile daemon reports it.
+fn hostile_window() -> BoxedStrategy<pb::ViewportWindow> {
+    let strategy = {
+        (any::<bool>(), prop_oneof![6 => 0u32..12, 1 => any::<u32>()], hostile_id(), hostile_id())
+            .prop_map(|(follow_tail, tail_blocks, first_block, last_block)| pb::ViewportWindow {
+                first_block,
+                last_block,
+                follow_tail,
+                tail_blocks,
+            })
     };
     strategy.boxed()
 }
@@ -816,6 +1222,21 @@ enum Hostile {
     },
     Reset,
     End,
+    /// A window response (contract C-1.4) to window request `pick` of those the view made,
+    /// or to a made-up request. `window == None` and `cols == None` grant what was asked.
+    Window {
+        pick: usize,
+        made_up: bool,
+        window: Option<pb::ViewportWindow>,
+        cols: Option<u32>,
+    },
+    /// The user's choice for a block.
+    Collapse {
+        block: u64,
+        choice: Option<bool>,
+    },
+    /// The UI's estimate of block chrome.
+    Chrome(u64),
 }
 
 fn hostile() -> BoxedStrategy<Hostile> {
@@ -844,7 +1265,18 @@ fn hostile() -> BoxedStrategy<Hostile> {
                 .prop_map(|(overdraw, scroll, answer, measure, blocks, wait, wake)| {
                     Hostile::Frame { overdraw, scroll, answer, measure, blocks, wait, wake }
                 }),
-            1 => (0u32..200, 0u64..30).prop_map(|(cols, row_height)| Hostile::Layout { cols, row_height }),
+            1 => (prop_oneof![8 => 0u32..200, 1 => 900u32..1_200], 0u64..30)
+                .prop_map(|(cols, row_height)| Hostile::Layout { cols, row_height }),
+            3 => (
+                0usize..4,
+                proptest::bool::weighted(0.2),
+                proptest::option::weighted(0.6, hostile_window()),
+                proptest::option::weighted(0.5, prop_oneof![1 => Just(0u32), 6 => 1u32..200, 1 => any::<u32>()]),
+            )
+                .prop_map(|(pick, made_up, window, cols)| Hostile::Window { pick, made_up, window, cols }),
+            2 => (0u64..6, proptest::option::of(any::<bool>()))
+                .prop_map(|(block, choice)| Hostile::Collapse { block, choice }),
+            1 => (0u64..60).prop_map(Hostile::Chrome),
             1 => (0u64..500).prop_map(Hostile::Height),
             1 => (0u64..6, any::<bool>()).prop_map(|(block, expanded)| Hostile::Expand { block, expanded }),
             1 => (0u64..6, 0u64..5, hostile_count())
@@ -930,6 +1362,9 @@ fn repair_ops(view: &DocumentView, ops: &mut [pb::DocumentOp]) {
             }
             Wire::Rows(rows) => {
                 let id = repaired_id(&mut rows.block_id);
+                if rows.cols == VIEW_COLS {
+                    rows.cols = view.cols();
+                }
                 rows.rows.retain(|row| wire::row_bytes(row) <= MAX_ROW_BYTES);
                 if rows.first_row.checked_add(rows.rows.len() as u64).is_none() {
                     rows.first_row = 0;
@@ -1020,8 +1455,10 @@ fn play(messages: Vec<Hostile>) -> Result<Reached, TestCaseError> {
     };
     let mut view = view_with(limits);
     let mut now = T0;
-    let mut cols = COLS;
     let mut asked: Vec<pb::BlockRowsRequest> = Vec::new();
+    let mut asked_windows: Vec<pb::DocumentSetWindowRequest> = Vec::new();
+    // What the user chose for the blocks the view holds.
+    let mut choices: HashMap<BlockId, Option<bool>> = HashMap::new();
     let mut reached = Reached::default();
     // What the view must hold about trust, worked out from the messages alone. `sticky`:
     // a delta carrying `verification_lost` was applied and no snapshot has ended it.
@@ -1045,9 +1482,38 @@ fn play(messages: Vec<Hostile>) -> Result<Reached, TestCaseError> {
                 }
                 let before = (view.last_seq(), order(&view));
                 let unknown_before = view.stats().unknown_ops;
+                let discarded = view.stats().discarded_row_deltas;
+                let alt_before = view.alt_screen().cloned();
                 let result = view.apply_delta(&delta);
+                // The alt screen's revision moves when the screen is another one, and stands
+                // when no message touched it.
+                if let (Some(before), Some(after)) = (&alt_before, view.alt_screen()) {
+                    let touched = result == Ok(DeltaOutcome::Applied)
+                        && delta.ops.iter().any(|op| matches!(op.op, Some(Wire::AltScreen(_))));
+                    prop_assert!(after.revision >= before.revision);
+                    prop_assert!(touched || after.revision == before.revision);
+                    prop_assert!(
+                        screen(before) == screen(after) || after.revision > before.revision
+                    );
+                }
                 if result == Ok(DeltaOutcome::Applied) {
                     reached.applied_deltas += 1;
+                    // A removed block takes the user's choice with it, also when the same
+                    // delta opens the id again.
+                    for op in &delta.ops {
+                        if let Some(Wire::BlockRemoved(id)) = &op.op
+                            && let Ok(id) = BlockId::from_bytes(id)
+                        {
+                            choices.remove(&id);
+                        }
+                    }
+                    let pushed = delta
+                        .ops
+                        .iter()
+                        .filter(|op| matches!(&op.op, Some(Wire::Rows(rows)) if rows.cols != 0))
+                        .count() as u64;
+                    let dropped = view.stats().discarded_row_deltas - discarded;
+                    reached.pushes_stored += pushed.saturating_sub(dropped);
                     // The op is one this build knows: only ops without a body are unknown.
                     let unknown = delta.ops.iter().filter(|op| op.op.is_none()).count() as u64;
                     prop_assert_eq!(view.stats().unknown_ops - unknown_before, unknown);
@@ -1078,10 +1544,33 @@ fn play(messages: Vec<Hostile>) -> Result<Reached, TestCaseError> {
                 alt_screen,
             } => {
                 let resume_seq = resume.unwrap_or(view.last_seq());
-                let response = if repair && snapshot {
-                    repaired_snapshot(resume_seq, blocks, limits.max_blocks, alt_screen)
+                // A repaired snapshot comes whole in one page, as its first page only (the
+                // rest never comes: whatever page 0 follows is a restart, contract C-1.4), or
+                // in two pages.
+                let (first, response) = if repair && snapshot {
+                    let whole =
+                        repaired_snapshot(resume_seq, blocks, limits.max_blocks, alt_screen);
+                    let half = whole.blocks.len() / 2;
+                    let head = pb::DocumentSubscribeResponse {
+                        blocks: whole.blocks[..half].to_vec(),
+                        more: true,
+                        alt_screen: None,
+                        ..whole.clone()
+                    };
+                    match page {
+                        0 => (None, whole),
+                        1 => (None, head),
+                        _ => {
+                            let tail = pb::DocumentSubscribeResponse {
+                                blocks: whole.blocks[half..].to_vec(),
+                                page: 1,
+                                ..whole
+                            };
+                            (Some(head), tail)
+                        }
+                    }
                 } else {
-                    pb::DocumentSubscribeResponse {
+                    let raw = pb::DocumentSubscribeResponse {
                         snapshot,
                         resume_seq,
                         blocks,
@@ -1089,7 +1578,8 @@ fn play(messages: Vec<Hostile>) -> Result<Reached, TestCaseError> {
                         alt_screen,
                         page,
                         total_blocks,
-                    }
+                    };
+                    (None, raw)
                 };
                 let before = (view.last_seq(), order(&view));
                 let was_failed = matches!(view.sync_state(), SyncState::Failed { .. });
@@ -1097,11 +1587,30 @@ fn play(messages: Vec<Hostile>) -> Result<Reached, TestCaseError> {
                 if !response.snapshot && !was_failed {
                     armed = false;
                 }
-                match view.apply_subscribe(&response) {
-                    Err(_) => {
+                let pending_before = view.memory().pending_snapshot_blocks;
+                let outcome = match &first {
+                    Some(first) => {
+                        view.apply_subscribe(first).and_then(|()| view.apply_subscribe(&response))
+                    }
+                    None => view.apply_subscribe(&response),
+                };
+                // A first page replaces the pages held; it never adds to them.
+                if response.snapshot && response.page == 0 && response.more && outcome.is_ok() {
+                    let held = view.memory().pending_snapshot_blocks;
+                    prop_assert!(held <= response.blocks.len().max(pending_before));
+                    prop_assert!(was_failed || held == response.blocks.len());
+                }
+                match outcome {
+                    Err(error) => {
                         prop_assert_eq!((view.last_seq(), order(&view)), before);
                         prop_assert!(!view.is_live() && !was_failed);
-                        prop_assert!(!(repair && snapshot), "a well-formed snapshot was refused");
+                        // A well-formed snapshot is refused only as one restart too many.
+                        let restarted = matches!(error, ViewError::SnapshotRestarts { .. });
+                        prop_assert!(
+                            !(repair && snapshot) || restarted,
+                            "a well-formed snapshot was refused: {}",
+                            error
+                        );
                     }
                     // A view that gave up takes nothing until it is reset.
                     Ok(()) if was_failed => {
@@ -1128,7 +1637,7 @@ fn play(messages: Vec<Hostile>) -> Result<Reached, TestCaseError> {
                         block_id: bid(pick as u64 % 6).to_bytes().to_vec(),
                         first_row: first_row.unwrap_or(0),
                         max_rows: 4,
-                        cols,
+                        cols: view.cols(),
                     }
                 } else {
                     asked.swap_remove(pick % asked.len())
@@ -1184,6 +1693,7 @@ fn play(messages: Vec<Hostile>) -> Result<Reached, TestCaseError> {
                     Some(due) if wake => now.max(due),
                     _ => now + ms(wait),
                 };
+                let cols = view.cols();
                 let plan = view.frame(now, overdraw);
                 let top_offset = plan.top_offset;
                 let shown: Vec<BlockId> = plan.visible.iter().map(|shown| shown.block.id).collect();
@@ -1193,6 +1703,12 @@ fn play(messages: Vec<Hostile>) -> Result<Reached, TestCaseError> {
                     top = Some(shown.top);
                     prop_assert!(shown.rows.end <= shown.block.row_count);
                     prop_assert!(shown.tail_rows.end <= shown.block.row_count);
+                    // Rows are planned for what is shown: of a collapsed block the previews.
+                    if let Some(hidden) = &shown.hidden {
+                        prop_assert!(shown.collapsible);
+                        prop_assert!(shown.rows.end <= hidden.start);
+                        prop_assert!(shown.tail_rows.start >= hidden.end);
+                    }
                     for (number, row) in &shown.loaded {
                         prop_assert!(
                             shown.rows.contains(number) || shown.tail_rows.contains(number)
@@ -1205,6 +1721,10 @@ fn play(messages: Vec<Hostile>) -> Result<Reached, TestCaseError> {
                     |f: &pb::BlockRowsRequest| (1..=4).contains(&f.max_rows) && f.cols == cols;
                 prop_assert!(fetched.iter().all(sane));
                 asked.extend(fetched);
+                let windows = window_requests(&plan.requests);
+                prop_assert!(windows.len() <= 1 && windows.iter().all(|w| w.cols == cols));
+                asked_windows.extend(windows);
+                asked_windows.truncate(8);
                 let subscribe = plan.requests.iter().find_map(|request| match request {
                     Request::Subscribe(request) => Some(request.clone()),
                     _ => None,
@@ -1233,13 +1753,15 @@ fn play(messages: Vec<Hostile>) -> Result<Reached, TestCaseError> {
                     reached.measured_blocks += shown.len() as u64;
                 }
             }
-            Hostile::Layout { cols: new_cols, row_height } => {
-                cols = new_cols;
+            Hostile::Layout { cols, row_height } => {
                 view.set_layout(cols, row_height, key_for(cols, row_height));
+                prop_assert!(view.cols() <= MAX_COLS);
             }
             Hostile::Height(height) => view.set_viewport_height(height * ROW),
             Hostile::Expand { block, expanded } => {
-                view.set_expanded(bid(block), expanded);
+                if view.set_expanded(bid(block), expanded) {
+                    choices.insert(bid(block), expanded.then_some(false));
+                }
             }
             Hostile::Measure { block, revision, height } => {
                 // Accepted only for the block's revision; then it is what the UI measured,
@@ -1255,15 +1777,80 @@ fn play(messages: Vec<Hostile>) -> Result<Reached, TestCaseError> {
             Hostile::Reset => {
                 view.connection_reset();
                 asked.clear();
+                asked_windows.clear();
                 armed = sticky;
             }
             Hostile::End => view.scroll_to_end(),
+            Hostile::Window { pick, made_up, window, cols } => {
+                let request = if made_up || asked_windows.is_empty() {
+                    pb::DocumentSetWindowRequest {
+                        document_id: doc().to_bytes().to_vec(),
+                        window: view.subscribe_request().window,
+                        cols: view.cols(),
+                    }
+                } else if pick == 0 {
+                    // Out of order: the answer to the newest request.
+                    asked_windows.pop().expect("a request was made")
+                } else {
+                    asked_windows.remove(0)
+                };
+                let well_formed = window.as_ref().is_none_or(|window| wire::window(window).is_ok());
+                let response = pb::DocumentSetWindowResponse {
+                    window: window.or_else(|| request.window.clone()),
+                    cols: cols.unwrap_or(request.cols),
+                };
+                let before = (view.last_seq(), order(&view), view.sync_state());
+                let own = (view.cols(), view.subscribe_request().window);
+                let ignored = view.stats().ignored_window_responses;
+                let result = view.apply_window_response(&request, &response);
+                // Whatever it says, a window response changes no block and loses no step.
+                prop_assert_eq!((view.last_seq(), order(&view), view.sync_state()), before);
+                prop_assert_eq!(result.is_ok(), well_formed);
+                prop_assert!(view.cols() <= MAX_COLS);
+                // One that is refused or ignored changes nothing at all.
+                let taken = result.is_ok() && view.stats().ignored_window_responses == ignored;
+                if !taken {
+                    prop_assert_eq!((view.cols(), view.subscribe_request().window), own);
+                }
+                reached.window_responses += u64::from(taken);
+            }
+            Hostile::Collapse { block, choice } => {
+                let id = bid(block);
+                prop_assert_eq!(view.set_collapsed(id, choice), view.block(id).is_some());
+                if view.block(id).is_some() {
+                    choices.insert(id, choice);
+                }
+            }
+            Hostile::Chrome(seed) => view.set_default_chrome(test_chrome(seed)),
         }
         if let Err(broken) = view.validate() {
             return Err(TestCaseError::fail(broken));
         }
         assert_heights_fresh(&view);
         check_bounds(&view, budget)?;
+
+        // A fallback text is within the contract's bounds whatever was sent (C-1.5).
+        for id in order(&view) {
+            if let Some(text) = view.fallback_text(id) {
+                prop_assert!(text.len() <= MAX_FALLBACK_TEXT_BYTES);
+                prop_assert!(text.chars().all(|c| !c.is_control() || c == '\n' || c == '\t'));
+                reached.fallback_texts += 1;
+            }
+        }
+
+        // The user's choice stays with a block through every message that keeps the block,
+        // and decides how it is shown, whatever the daemon says of the block.
+        choices.retain(|id, _| view.block(*id).is_some());
+        assert_shown_as_chosen(&view, &choices);
+        reached.chosen += order(&view)
+            .into_iter()
+            .filter(|id| {
+                let automatic = view
+                    .block(*id)
+                    .is_some_and(|block| block.row_count > limits.collapse_limit_rows);
+                view.collapsible(*id) && view.hidden_rows(*id).is_some() != automatic
+            })
+            .count() as u64;
 
         // Trust (contract C-1.3). Only a snapshot that is the first answer after a reset
         // ends the sticky state; until then no block is verified, whatever was sent.
@@ -1299,6 +1886,8 @@ fn play(messages: Vec<Hostile>) -> Result<Reached, TestCaseError> {
     reached.refused_messages = stats.rejected_messages;
     reached.over_budget_frames = stats.frames_over_budget;
     reached.clamped = stats.trust_clamped;
+    reached.discarded_row_deltas = stats.discarded_row_deltas;
+    reached.restarts = stats.snapshot_restarts;
     Ok(reached)
 }
 
@@ -1346,6 +1935,12 @@ fn the_hostile_generator_reaches_the_code_behind_the_checks() {
         total.clamped += reached.clamped;
         total.restored += reached.restored;
         total.verified += reached.verified;
+        total.discarded_row_deltas += reached.discarded_row_deltas;
+        total.pushes_stored += reached.pushes_stored;
+        total.restarts += reached.restarts;
+        total.chosen += reached.chosen;
+        total.window_responses += reached.window_responses;
+        total.fallback_texts += reached.fallback_texts;
     }
     eprintln!("over 200 hostile runs: {total:?}");
     assert!(total.applied_deltas >= 500, "{total:?}");
@@ -1364,6 +1959,16 @@ fn the_hostile_generator_reaches_the_code_behind_the_checks() {
     assert!(total.clamped >= 50, "{total:?}");
     assert!(total.restored >= 20, "{total:?}");
     assert!(total.verified >= 500, "{total:?}");
+    // Contract C-1.4: rows for the view's width are stored and rows for another are not;
+    // snapshots are started over; window responses are taken; blocks are shown against the
+    // automatic rule.
+    assert!(total.pushes_stored >= 100, "{total:?}");
+    assert!(total.discarded_row_deltas >= 50, "{total:?}");
+    assert!(total.restarts >= 15, "{total:?}");
+    assert!(total.window_responses >= 60, "{total:?}");
+    assert!(total.chosen >= 100, "{total:?}");
+    // Contract C-1.5: hostile fallback texts were held, within their bounds.
+    assert!(total.fallback_texts >= 1_000, "{total:?}");
 }
 
 #[test]

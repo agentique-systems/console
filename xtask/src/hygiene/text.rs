@@ -13,7 +13,8 @@ pub(crate) fn is_script_path(path: &str) -> bool {
     extension(path).is_some_and(|ext| SCRIPT_EXTENSIONS.contains(&ext))
 }
 
-fn extension(path: &str) -> Option<&str> {
+/// The text after the last dot of the file name, if the name has a dot.
+pub(crate) fn extension(path: &str) -> Option<&str> {
     let name = path.rsplit('/').next().unwrap_or(path);
     name.rsplit_once('.').map(|(_, ext)| ext)
 }

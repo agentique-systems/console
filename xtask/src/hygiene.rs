@@ -1,7 +1,7 @@
 //! `cargo xtask hygiene`: repository and architecture rules, checked mechanically
 //! (spec §11.4 "Repository hygiene", §11.1 rule 4, §12 dependency direction, §21 item 3).
 //!
-//! Eight rules, each in its own function so it can be tested on in-memory data:
+//! Nine rules, each in its own function so it can be tested on in-memory data:
 //!
 //! | Rule id | What it enforces |
 //! |---|---|
@@ -13,6 +13,7 @@
 //! | `os-cfg` | OS-specific `cfg` only in the adapter crates |
 //! | `dep-direction` | the crate dependency direction of spec §12 |
 //! | `unfinished` | no `todo!`, untagged `unimplemented!`, or unjustified `#[ignore]` |
+//! | `policy-override` | no PowerShell execution-policy override in source and script files |
 //!
 //! Only files tracked by Git (the index) are checked; `git add` a new file to include it.
 //! File contents are read from the working tree, because that is what the build embeds and
@@ -32,6 +33,7 @@ mod lex;
 mod markers;
 mod oscfg;
 mod paths;
+mod policy;
 mod text;
 
 /// Arguments for `cargo xtask hygiene`.
@@ -89,11 +91,13 @@ pub(crate) enum Rule {
     DepDirection,
     /// Rule 8: no unfinished markers.
     Unfinished,
+    /// Rule 9: no execution-policy override (STATUS F-53).
+    PolicyOverride,
 }
 
 impl Rule {
     /// Every rule, for iteration.
-    pub(crate) const ALL: [Rule; 8] = [
+    pub(crate) const ALL: [Rule; 9] = [
         Rule::Symlink,
         Rule::CaseCollision,
         Rule::WindowsName,
@@ -102,6 +106,7 @@ impl Rule {
         Rule::OsCfg,
         Rule::DepDirection,
         Rule::Unfinished,
+        Rule::PolicyOverride,
     ];
 
     /// The short name printed in `path:line: rule: detail`.
@@ -115,6 +120,7 @@ impl Rule {
             Rule::OsCfg => "os-cfg",
             Rule::DepDirection => "dep-direction",
             Rule::Unfinished => "unfinished",
+            Rule::PolicyOverride => "policy-override",
         }
     }
 
@@ -151,6 +157,16 @@ impl Rule {
             Rule::Unfinished => {
                 "finish the code; a skipped test needs a `// STATUS: <reason>` comment on or above \
                  `#[ignore]`; a work-package stub is `unimplemented!(\"WP <id>\")`"
+            }
+            Rule::PolicyOverride => {
+                "start PowerShell without a policy switch, without an encoded command, and \
+                 without setting PSExecutionPolicyPreference: the script runs under the \
+                 machine's execution policy, and a tool or test removes an inherited \
+                 PSExecutionPolicyPreference and prints `SKIP: <reason>` when the policy refuses \
+                 it (STATUS F-53, COMMON.md); spell a cmdlet's encoding parameter out; a line \
+                 that must hold a switch as data, or a test under a stricter policy, needs a \
+                 line entry with its reason in POLICY_ALLOW (xtask/src/hygiene/policy.rs); \
+                 remove an entry with the line it names"
             }
         }
     }
@@ -287,6 +303,8 @@ pub(crate) fn workspace_root() -> PathBuf {
 pub(crate) fn check_repo(root: &Path) -> anyhow::Result<Report> {
     let files = tracked_files(root)?;
     let mut findings = check_tree(root, &files);
+    let paths: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();
+    findings.extend(policy::check_allow_list(root, &paths));
     let graph = deps::Graph::from_metadata(&cargo_metadata(root)?)?;
     let manifest_text = |path: &str| fs::read_to_string(root.join(path)).ok();
     findings.extend(deps::check(&graph, deps::RULES, &manifest_text));
@@ -294,7 +312,7 @@ pub(crate) fn check_repo(root: &Path) -> anyhow::Result<Report> {
     Ok(Report { files: files.len(), findings })
 }
 
-/// Rules 1–6 and 8: everything that needs only the tracked paths and the file contents.
+/// Rules 1–6, 8, and 9: everything that needs only the tracked paths and the file contents.
 pub(crate) fn check_tree(root: &Path, files: &[TrackedFile]) -> Vec<Violation> {
     let paths: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();
     let mut found = paths::symlinks(files);
@@ -309,7 +327,7 @@ pub(crate) fn check_tree(root: &Path, files: &[TrackedFile]) -> Vec<Violation> {
     found
 }
 
-/// The content rules (5, 6, 8) for one tracked file.
+/// The content rules (5, 6, 8, 9) for one tracked file.
 fn check_file(root: &Path, path: &str) -> Vec<Violation> {
     let full = root.join(path);
     let is_rust = path.ends_with(".rs");
@@ -317,7 +335,8 @@ fn check_file(root: &Path, path: &str) -> Vec<Violation> {
     let mut head = [0u8; 2];
     let head_len = fs::File::open(&full).and_then(|mut file| file.read(&mut head)).unwrap_or(0);
     let needs_lf = text::needs_lf(path, &head[..head_len]);
-    if !(is_rust || is_manifest || needs_lf) {
+    let has_launch_lines = policy::in_scope(path, &head[..head_len]);
+    if !(is_rust || is_manifest || needs_lf || has_launch_lines) {
         return Vec::new();
     }
     // A tracked file can be absent from the working tree (deleted but not yet committed).
@@ -326,11 +345,16 @@ fn check_file(root: &Path, path: &str) -> Vec<Violation> {
     if needs_lf {
         found.extend(text::carriage_returns(path, &bytes));
     }
-    if is_rust || is_manifest {
+    if is_rust || is_manifest || has_launch_lines {
         let source = String::from_utf8_lossy(&bytes);
-        found.extend(oscfg::check(path, &source));
+        if is_rust || is_manifest {
+            found.extend(oscfg::check(path, &source));
+        }
         if is_rust {
             found.extend(markers::check(path, &source));
+        }
+        if has_launch_lines {
+            found.extend(policy::check(path, &source));
         }
     }
     found
@@ -397,7 +421,9 @@ fn cargo_metadata_with(root: &Path, feature_args: &[&str]) -> anyhow::Result<ser
 mod tests {
     use super::*;
 
-    const GITATTRIBUTES: &str = "* text=auto eol=lf\n*.sh text eol=lf\n*.bash text eol=lf\n*.zsh text eol=lf\n*.fish text eol=lf\n";
+    /// A `.gitattributes` that keeps every fixture's scripts LF. Shared with the rules' own
+    /// test modules (`policy`).
+    pub(super) const GITATTRIBUTES: &str = "* text=auto eol=lf\n*.sh text eol=lf\n*.bash text eol=lf\n*.zsh text eol=lf\n*.fish text eol=lf\n";
 
     fn tracked(path: &str) -> TrackedFile {
         TrackedFile { mode: "100644".to_string(), path: path.to_string() }
@@ -405,7 +431,7 @@ mod tests {
 
     /// Writes `files` below a fresh temporary directory and returns it with the matching
     /// tracked-file list. Only names that are valid on every platform are created.
-    fn fixture(files: &[(&str, &[u8])]) -> (tempfile::TempDir, Vec<TrackedFile>) {
+    pub(super) fn fixture(files: &[(&str, &[u8])]) -> (tempfile::TempDir, Vec<TrackedFile>) {
         let dir = tempfile::tempdir().expect("create a temporary directory");
         for (path, content) in files {
             let full = dir.path().join(path);
@@ -417,7 +443,8 @@ mod tests {
         (dir, tracked)
     }
 
-    fn rendered(found: &[Violation]) -> Vec<String> {
+    /// The findings as printed, sorted.
+    pub(super) fn rendered(found: &[Violation]) -> Vec<String> {
         let mut lines: Vec<String> = found
             .iter()
             .map(|v| match v.severity {

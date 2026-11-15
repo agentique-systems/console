@@ -20,6 +20,9 @@
 //!   `CONSOLE_BLOCKS_DEMO_DISPLAY=N` picks the N-th display; if that is the primary display,
 //!   or there is no second display, the run is skipped and says so.
 //! * Nothing is captured: the probe reads the UI Automation tree of this process's own window.
+//! * The probe script runs under the execution policy of the machine, with no policy switch.
+//!   If the policy refuses the script, or PowerShell may not start, the run prints `SKIP` with
+//!   the reason and tries nothing else (STATUS F-53).
 //! * The window is closed as soon as the tree was read, or after 40 seconds at the latest.
 //!
 //! Without the variable the test prints `SKIP` and passes; the demo view itself is still
@@ -304,7 +307,7 @@ mod real_window {
 mod real_window {
     use std::cell::RefCell;
     use std::os::windows::process::CommandExt as _;
-    use std::path::Path;
+    use std::path::PathBuf;
     use std::process::{Command, Stdio};
     use std::rc::Rc;
     use std::time::{Duration, Instant};
@@ -391,7 +394,39 @@ if ($null -eq $window) {
         /// The run could not be done without disturbing the user, and why.
         Skipped(String),
         /// The lines the probe wrote, or why it wrote none.
-        Probed(Result<Vec<String>, String>),
+        Probed(Result<Vec<String>, ProbeError>),
+    }
+
+    /// Why the probe wrote no lines.
+    #[derive(Debug)]
+    enum ProbeError {
+        /// The machine did not let the probe script run: its execution policy refused the
+        /// file, or PowerShell was not allowed to start. The owner's answer, not a failure of
+        /// the demo; nothing else is tried.
+        Refused(String),
+        /// Anything else: the check failed.
+        Failed(String),
+    }
+
+    /// Where a PowerShell that was started with a policy switch keeps that policy for its
+    /// children (the process scope). The tool that runs the tests is often such a PowerShell;
+    /// a probe that inherited the variable would run under that tool's policy, not the
+    /// machine's.
+    const PROCESS_SCOPE_POLICY: &str = "PSExecutionPolicyPreference";
+
+    /// The reason, when PowerShell did not run the script file because the execution policy of
+    /// the machine refused it: what PowerShell wrote, on one line.
+    ///
+    /// A refusal is known by the help topic and the link that PowerShell names in each of its
+    /// policy messages, translated or not, wherever the console width breaks the text.
+    /// Anything else that PowerShell reports is not a refusal and stays a failure.
+    fn policy_refusal(said: &str) -> Option<String> {
+        let unbroken: String = said.chars().filter(|c| !c.is_whitespace()).collect();
+        if !(unbroken.contains("about_Execution_Policies") || unbroken.contains("LinkID=135170")) {
+            return None;
+        }
+        let message = said.split_whitespace().collect::<Vec<_>>().join(" ");
+        Some(message.chars().take(400).collect())
     }
 
     /// The display to open the window on: never the primary one. `requested` is an index into
@@ -437,49 +472,90 @@ if ($null -eq $window) {
         }
     }
 
+    /// The files of one probe run, in the temporary directory and named after this process.
+    struct ProbeFiles {
+        /// The probe script.
+        script: PathBuf,
+        /// What the probe read.
+        out: PathBuf,
+        /// What PowerShell said when it could not run the script.
+        errors: PathBuf,
+    }
+
     /// Runs the probe script against this process and returns the lines it wrote.
-    fn probe(count: usize) -> Result<Vec<String>, String> {
+    fn probe(count: usize) -> Result<Vec<String>, ProbeError> {
         let pid = std::process::id();
         let dir = std::env::temp_dir();
-        let script = dir.join(format!("console-blocks-demo-{pid}.ps1"));
-        let out = dir.join(format!("console-blocks-demo-{pid}.txt"));
-        let result = run_probe(&script, &out, pid, count);
+        let files = ProbeFiles {
+            script: dir.join(format!("console-blocks-demo-{pid}.ps1")),
+            out: dir.join(format!("console-blocks-demo-{pid}.txt")),
+            errors: dir.join(format!("console-blocks-demo-{pid}.err")),
+        };
+        let result = run_probe(&files, pid, count);
         // Best effort: the files are small and named after this process.
-        let _ = std::fs::remove_file(&script);
-        let _ = std::fs::remove_file(&out);
+        let _ = std::fs::remove_file(&files.script);
+        let _ = std::fs::remove_file(&files.out);
+        let _ = std::fs::remove_file(&files.errors);
         result
     }
 
-    fn run_probe(script: &Path, out: &Path, pid: u32, count: usize) -> Result<Vec<String>, String> {
-        std::fs::write(script, PROBE_SCRIPT).map_err(|error| format!("write script: {error}"))?;
-        let mut child = Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
-            .arg(script)
+    fn run_probe(files: &ProbeFiles, pid: u32, count: usize) -> Result<Vec<String>, ProbeError> {
+        let failed =
+            |what: &str, error: std::io::Error| ProbeError::Failed(format!("{what}: {error}"));
+        std::fs::write(&files.script, PROBE_SCRIPT)
+            .map_err(|error| failed("write script", error))?;
+        let errors = std::fs::File::create(&files.errors)
+            .map_err(|error| failed("create the error file", error))?;
+        let output = errors.try_clone().map_err(|error| failed("share the error file", error))?;
+        // No policy switch, and no policy inherited from the tool that runs the test: the
+        // script file runs under the execution policy of the machine (STATUS F-53). What
+        // PowerShell says about a refusal (on either stream; the probe itself prints nothing)
+        // goes to a file, so that it can be told from a failure of the probe.
+        let spawned = Command::new("powershell.exe")
+            .env_remove(PROCESS_SCOPE_POLICY)
+            .args(["-NoProfile", "-NonInteractive", "-File"])
+            .arg(&files.script)
             .args(["-ProcessId", &pid.to_string(), "-Title", super::WINDOW_TITLE])
             .args(["-Count", &count.to_string(), "-Out"])
-            .arg(out)
+            .arg(&files.out)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(Stdio::from(output))
+            .stderr(Stdio::from(errors))
             .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|error| format!("start powershell.exe: {error}"))?;
+            .spawn();
+        let mut child = match spawned {
+            Ok(child) => child,
+            // Security software answers a refused start with "Access is denied".
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                return Err(ProbeError::Refused(format!(
+                    "powershell.exe was not started: {error}"
+                )));
+            }
+            Err(error) => return Err(failed("start powershell.exe", error)),
+        };
 
         let started = Instant::now();
         let status = loop {
-            match child.try_wait().map_err(|error| format!("wait for the probe: {error}"))? {
+            match child.try_wait().map_err(|error| failed("wait for the probe", error))? {
                 Some(status) => break status,
                 None if started.elapsed() > PROBE_DEADLINE => {
                     // Stop what was started (CLAUDE.md): the probe must not outlive the test.
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err("the probe did not finish in time".to_owned());
+                    return Err(ProbeError::Failed("the probe did not finish in time".to_owned()));
                 }
                 None => std::thread::sleep(Duration::from_millis(100)),
             }
         };
-        let text = std::fs::read_to_string(out)
-            .map_err(|error| format!("the probe ({status}) wrote no result: {error}"))?;
+        if !status.success() {
+            // The file is in the console's code page; the marks of a refusal are ASCII.
+            let said = std::fs::read(&files.errors).unwrap_or_default();
+            if let Some(reason) = policy_refusal(&String::from_utf8_lossy(&said)) {
+                return Err(ProbeError::Refused(reason));
+            }
+        }
+        let text = std::fs::read_to_string(&files.out)
+            .map_err(|error| failed(&format!("the probe ({status}) wrote no result"), error))?;
         Ok(text.lines().map(str::to_owned).collect())
     }
 
@@ -506,7 +582,7 @@ if ($null -eq $window) {
             };
             let options = window_options(display, cx);
             if let Err(error) = cx.open_window(options, |_, cx| cx.new(|_| DemoView::new())) {
-                let reason = format!("cannot open a window: {error}");
+                let reason = ProbeError::Failed(format!("cannot open a window: {error}"));
                 *sink.borrow_mut() = Some(Outcome::Probed(Err(reason)));
                 cx.quit();
                 return;
@@ -526,7 +602,12 @@ if ($null -eq $window) {
             Some(Outcome::Skipped(reason)) => {
                 eprintln!("SKIP: no window was opened: {reason}");
             }
-            Some(Outcome::Probed(Err(error))) => panic!("the probe failed: {error}"),
+            Some(Outcome::Probed(Err(ProbeError::Refused(reason)))) => {
+                eprintln!("SKIP: the machine did not let the probe script run: {reason}");
+            }
+            Some(Outcome::Probed(Err(ProbeError::Failed(error)))) => {
+                panic!("the probe failed: {error}")
+            }
             Some(Outcome::Probed(Ok(lines))) => {
                 for line in &lines {
                     println!("UIA {line}");
@@ -597,6 +678,39 @@ if ($null -eq $window) {
         assert!(choose_display(Some(0), &[7], Some(7)).is_err());
         assert!(choose_display::<u32>(None, &[], None).is_err());
         assert!(choose_display(Some(5), &[7, 9], Some(7)).is_err());
+    }
+
+    /// STATUS F-53: a script that the machine's execution policy refuses is a `SKIP` with
+    /// PowerShell's own words; a probe that ran and failed stays a failure.
+    #[test]
+    fn a_refused_probe_script_is_told_from_a_failed_probe() {
+        // Windows PowerShell 5.1 under `Restricted`, as it breaks the text at the console width.
+        let restricted = "File C:\\Temp\\console-blocks-demo-1.ps1 cannot be loaded because running scripts \
+                          is disabled on this\r\nsystem. For more information, see \
+                          about_Execution_Pol\r\nicies at https:/go.microsoft.com/fwlink/?LinkID=135170.\r\n    \
+                          + FullyQualifiedErrorId : UnauthorizedAccess\r\n";
+        let reason = policy_refusal(restricted).expect("a refusal");
+        assert!(
+            reason.starts_with(
+                "File C:\\Temp\\console-blocks-demo-1.ps1 cannot be loaded because running scripts \
+                 is disabled on this system."
+            ),
+            "{reason}"
+        );
+        assert!(!reason.contains('\n') && reason.chars().count() <= 400);
+        let unsigned = "File C:\\Temp\\p.ps1 cannot be loaded. The file C:\\Temp\\p.ps1 is not digitally \
+                        signed. See about_Execution_Policies at \
+                        https://go.microsoft.com/fwlink/?LinkID=135170.";
+        assert!(policy_refusal(unsigned).is_some());
+
+        // The probe's own failures are not refusals.
+        for failure in [
+            "",
+            "Exception calling \"FindAll\" with \"2\" argument(s): \"Access is denied.\"",
+            "Add-Type : Cannot add type. Compilation errors occurred.",
+        ] {
+            assert_eq!(policy_refusal(failure), None, "{failure}");
+        }
     }
 
     #[test]

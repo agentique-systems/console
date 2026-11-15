@@ -88,11 +88,7 @@ pub(crate) fn key_event_reusing(
         .as_deref()
         .filter(|text| kind != KeyEventKind::Release && is_printable(Some(text)));
 
-    let alt_gr = host == HostOs::Windows
-        && options.altgr_is_text
-        && modifiers.ctrl
-        && modifiers.alt
-        && text.and_then(|t| t.chars().next()).is_some_and(|c| c > ' ');
+    let alt_gr = is_alt_gr(held, text, host, options);
     if alt_gr {
         modifiers.ctrl = false;
         modifiers.alt = false;
@@ -122,6 +118,23 @@ pub(crate) fn key_event_reusing(
     event.alt_side = AltSide::Unknown;
     event.base_layout_key = base_layout_key;
     Some(event)
+}
+
+/// True when `held` with the printable `text` the platform reports for the key is the AltGr key
+/// (spec §7.4 "Windows"): Control and Alt together, on Windows, with a character above U+0020,
+/// unless the user turned [`InputOptions::altgr_is_text`] off. GPUI reports no AltGr state, so
+/// the produced character is the evidence.
+pub(crate) fn is_alt_gr(
+    held: &gpui::Modifiers,
+    text: Option<&str>,
+    host: HostOs,
+    options: &InputOptions,
+) -> bool {
+    host == HostOs::Windows
+        && options.altgr_is_text
+        && held.control
+        && held.alt
+        && text.and_then(|t| t.chars().next()).is_some_and(|c| c > ' ')
 }
 
 /// The modifier state of a GPUI event as the encoder takes it. GPUI's `function` (the macOS

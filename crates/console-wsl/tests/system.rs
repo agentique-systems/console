@@ -876,6 +876,100 @@ fn posix_quoting_is_read_back_by_a_real_shell() -> Result<()> {
     Ok(())
 }
 
+/// Where a PowerShell that was started with a policy switch keeps that policy for its children
+/// (the process scope). The tool that runs the tests is often such a PowerShell; a test that
+/// inherited the variable would run its script under that tool's policy, not the machine's.
+const PROCESS_SCOPE_POLICY: &str = "PSExecutionPolicyPreference";
+
+/// The reason, when PowerShell did not run a script file because the execution policy of the
+/// machine refused it: what PowerShell wrote, on one line.
+///
+/// A refusal is known by the help topic and the link that PowerShell names in each of its
+/// policy messages ("running scripts is disabled on this system", "is not digitally signed"),
+/// translated or not, wherever the console width breaks the text. Anything else that makes
+/// PowerShell fail is not a refusal and stays a test failure.
+fn policy_refusal(code: Option<i32>, said: &str) -> Option<String> {
+    if code == Some(0) {
+        return None;
+    }
+    let unbroken: String = said.chars().filter(|c| !c.is_whitespace()).collect();
+    if !(unbroken.contains("about_Execution_Policies") || unbroken.contains("LinkID=135170")) {
+        return None;
+    }
+    let message = said.split_whitespace().collect::<Vec<_>>().join(" ");
+    Some(message.chars().take(400).collect())
+}
+
+/// The reason, when a program could not be started because the machine refused it (security
+/// software answers a refused start with "Access is denied"). A program that is not installed
+/// is not a refusal.
+fn start_refusal(error: &anyhow::Error) -> Option<String> {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .filter(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
+        .map(ToString::to_string)
+}
+
+/// The skip path of the test below, without a machine that refuses (STATUS F-53).
+#[test]
+fn a_policy_refusal_is_told_from_a_script_that_fails() {
+    // Windows PowerShell 5.1 under `Restricted`, as it breaks the text at the console width.
+    let restricted = "File C:\\Users\\u\\AppData\\Local\\Temp\\.tmpX\\quote.ps1 cannot be loaded because running \
+                      scripts is disabled on this\r\nsystem. For more information, see \
+                      about_Execution_Policies at https:/go.microsoft.com/fwlink/?LinkID=135170.\r\n    \
+                      + CategoryInfo          : SecurityError: (:) [], ParentContainsErrorRecordException\r\n    \
+                      + FullyQualifiedErrorId : UnauthorizedAccess\r\n";
+    let reason = policy_refusal(Some(1), restricted).expect("a refusal");
+    assert!(
+        reason.starts_with(
+            "File C:\\Users\\u\\AppData\\Local\\Temp\\.tmpX\\quote.ps1 cannot be loaded because \
+             running scripts is disabled on this system. For more information"
+        ),
+        "{reason}"
+    );
+    assert!(!reason.contains('\n') && reason.chars().count() <= 400);
+
+    // PowerShell 7 under `AllSigned`.
+    let unsigned = "File C:\\t\\quote.ps1 cannot be loaded. The file C:\\t\\quote.ps1 is not digitally \
+                    signed. You cannot run this script on the current system. For more information \
+                    about running scripts and setting execution policy, see about_Execution_Policies \
+                    at https://go.microsoft.com/fwlink/?LinkID=135170.";
+    assert!(policy_refusal(Some(1), unsigned).is_some());
+
+    // A translated message, with the topic and the link broken by the console width.
+    let translated = "Die Datei \"C:\\t\\quote.ps1\" kann nicht geladen werden, da die Ausf\u{fc}hrung von \
+                      Skripts auf diesem System deaktiviert ist. Weitere Informationen finden Sie unter \
+                      \"about_Execution_Pol\r\nicies\" (https:/go.microsoft.com/fwlink/?LinkID=135\r\n170).";
+    assert!(policy_refusal(Some(1), translated).is_some());
+    assert!(policy_refusal(None, translated).is_some());
+
+    // Not refusals: the script ran and failed, or ran and passed.
+    let parse_error = "At C:\\t\\quote.ps1:3 char:22\r\n+ [Console]::Out.Write('abc)\r\n\
+                       The string is missing the terminator: '.\r\n    \
+                       + FullyQualifiedErrorId : TerminatorExpectedAtEndOfString\r\n";
+    assert_eq!(policy_refusal(Some(1), parse_error), None);
+    assert_eq!(policy_refusal(Some(1), ""), None);
+    assert_eq!(policy_refusal(Some(1), "Access is denied."), None);
+    assert_eq!(policy_refusal(Some(0), restricted), None);
+}
+
+#[test]
+fn a_refused_start_is_told_from_a_missing_program() {
+    let with_kind = |kind: std::io::ErrorKind| {
+        anyhow::Error::new(std::io::Error::from(kind)).context("spawning \"pwsh\"")
+    };
+    assert!(start_refusal(&with_kind(std::io::ErrorKind::PermissionDenied)).is_some());
+    assert_eq!(start_refusal(&with_kind(std::io::ErrorKind::NotFound)), None);
+    assert_eq!(start_refusal(&anyhow::anyhow!("did not finish and was killed")), None);
+
+    // A program that is not installed, asked for through the helper the tests use.
+    let missing = run(Command::new("console-wsl-no-such-shell"), None)
+        .err()
+        .expect("a program that does not exist cannot be started");
+    assert_eq!(start_refusal(&missing), None, "{missing:#}");
+}
+
 #[test]
 fn powershell_quoting_is_read_back_by_powershell() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -893,29 +987,40 @@ fn powershell_quoting_is_read_back_by_powershell() -> Result<()> {
 
     let mut ran = 0;
     for shell in ["pwsh", "powershell"] {
+        // No policy switch, and no policy inherited from the tool that runs the tests: the
+        // script file runs under the execution policy of the machine (STATUS F-53).
         let mut command = Command::new(shell);
-        command.args([
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-        ]);
+        command.env_remove(PROCESS_SCOPE_POLICY);
+        command.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-File"]);
         command.arg(&file);
         let finished = match run(command, None) {
             Ok(finished) => finished,
             Err(error) => {
+                if let Some(reason) = start_refusal(&error) {
+                    println!(
+                        "SKIP: the machine refused to start {shell}: {reason}; PowerShell \
+                         quoting was read back by {ran} shell(s)"
+                    );
+                    return Ok(());
+                }
                 println!("SKIP: {shell} could not be started: {error:#}");
                 continue;
             }
         };
-        assert_eq!(
-            finished.code,
-            Some(0),
-            "{shell}: {}",
-            String::from_utf8_lossy(&finished.stderr)
-        );
+        let stderr = String::from_utf8_lossy(&finished.stderr);
+        // A script that was refused printed nothing of its own: whatever is on either stream
+        // is PowerShell's.
+        let said = format!("{stderr}\n{}", String::from_utf8_lossy(&finished.stdout));
+        if let Some(reason) = policy_refusal(finished.code, &said) {
+            // The machine owner's policy is the answer. Nothing else is tried: no other
+            // switch, no other shell, no other way to hand the script over.
+            println!(
+                "SKIP: the execution policy of this machine refused the script under {shell}: \
+                 {reason}; PowerShell quoting was read back by {ran} shell(s)"
+            );
+            return Ok(());
+        }
+        assert_eq!(finished.code, Some(0), "{shell}: {stderr}");
         let read_back: Vec<String> =
             String::from_utf8(finished.stdout)?.split_terminator('\0').map(str::to_owned).collect();
         assert_eq!(read_back, HOSTILE_PATHS, "{shell}");

@@ -87,9 +87,10 @@ pub use header::{
     generic_output_header,
 };
 pub use model::{
-    BlockAction, CommandHeaderModel, HEADER_COMMAND_MAX_COLS, HEADER_COMMAND_MAX_LINES,
-    HEADER_CWD_MAX_COLS, HEADER_ENV_MAX_COLS, HeaderContent, HeaderPart, RunningClock,
-    accessible_label, action_id, header_content, header_id, part_id,
+    BlockAction, COMMAND_CUT_LABEL, CommandHeaderModel, HEADER_COMMAND_MAX_COLS,
+    HEADER_COMMAND_MAX_LINES, HEADER_CWD_MAX_COLS, HEADER_ENV_MAX_COLS, HeaderContent, HeaderPart,
+    RunningClock, accessible_label, action_id, header_content, header_content_for, header_id,
+    part_id,
 };
 pub use status::{
     ColorRole, RUNNING_STEPS, StatusIcon, StatusPresentation, format_duration, format_rows,
