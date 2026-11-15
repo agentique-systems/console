@@ -822,21 +822,23 @@ Invoke-Native 'icacls.exe' @('C:\r', '/grant', 'console-runner:(OI)(CI)M')
 Invoke-Native 'icacls.exe' @('C:\rust', '/grant', 'console-runner:(OI)(CI)M')
 Write-Output '== console-runner: Log on as a batch job (needed by tasks that run whether or not the user is logged on)'
 $sid = (Get-LocalUser -Name 'console-runner').SID.Value
-Invoke-Native 'secedit.exe' @('/export', '/cfg', 'C:\console\rights.inf', '/areas', 'USER_RIGHTS')
+# secedit lists a local account by name or as *SID, depending on whether it resolves the SID.
+function Test-BatchRight([string]$Line) { $Line.Contains("*$sid") -or ($Line -match '[= ,]console-runner(,|$)') }
+Invoke-Native 'secedit.exe' @('/export', '/cfg', 'C:\console\rights.inf', '/areas', 'USER_RIGHTS') | Out-Null
 $rights = @(Get-Content -Path 'C:\console\rights.inf')
-if (-not ($rights -match "^SeBatchLogonRight .*\*$sid")) {
+if (-not (Test-BatchRight "$($rights -match '^SeBatchLogonRight ')")) {
   if ($rights -match '^SeBatchLogonRight ') {
     $rights = $rights -replace '^(SeBatchLogonRight .*)$', "`$1,*$sid"
   } else {
     $rights = $rights -replace '^\[Privilege Rights\]$', "[Privilege Rights]`r`nSeBatchLogonRight = *$sid"
   }
   Set-Content -Path 'C:\console\rights.inf' -Value $rights -Encoding Unicode
-  Invoke-Native 'secedit.exe' @('/configure', '/db', 'C:\console\rights.sdb', '/cfg', 'C:\console\rights.inf', '/areas', 'USER_RIGHTS')
-  Invoke-Native 'secedit.exe' @('/export', '/cfg', 'C:\console\rights.inf', '/areas', 'USER_RIGHTS')
+  Invoke-Native 'secedit.exe' @('/configure', '/db', 'C:\console\rights.sdb', '/cfg', 'C:\console\rights.inf', '/areas', 'USER_RIGHTS') | Out-Null
+  Invoke-Native 'secedit.exe' @('/export', '/cfg', 'C:\console\rights.inf', '/areas', 'USER_RIGHTS') | Out-Null
 }
 $line = "$(@(Get-Content -Path 'C:\console\rights.inf') -match '^SeBatchLogonRight ')"
 Write-Output $line
-if (-not $line.Contains("*$sid")) { throw 'console-runner did not get the batch logon right' }
+if (-not (Test-BatchRight $line)) { throw 'console-runner did not get the batch logon right' }
 Remove-Item -Force -Path 'C:\console\rights.inf', 'C:\console\rights.sdb' -ErrorAction SilentlyContinue
 Write-Output '== console-runner check (password task, run level Limited: what every run does)'
 Set-Content -Path 'C:\r\check.ps1' -Encoding ASCII -Value 'whoami.exe /user /groups | Out-File -FilePath C:\r\check.txt -Encoding ascii; "profile: $env:USERPROFILE" | Out-File -FilePath C:\r\check.txt -Append -Encoding ascii'
