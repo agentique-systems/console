@@ -483,6 +483,9 @@ fn a_full_input_queue_refuses_with_a_typed_error_and_drops_nothing() {
     // A refusal took no sequence number.
     assert_eq!(session.input(A, vec![b'e'; 64]).expect("room again"), InputSeq(4));
     assert_eq!(pty.wait_written(124).len(), 124);
+    // The writer counts an input after its write call returned, so the bytes can be visible a
+    // moment before the count: wait for the count, as the test above does.
+    wait_until("the last input to be counted", || session.stats().inputs_written == 4);
     let stats = session.stats();
     assert_eq!((stats.inputs_accepted, stats.inputs_written), (4, 4));
 }
