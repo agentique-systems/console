@@ -41,18 +41,23 @@
 //! # WMI process creation
 //!
 //! Spec §6.8: "Console MUST NOT use process-creation techniques commonly associated with
-//! malware (for example WMI `Win32_Process.Create`)"; §12.3. Letter case is ignored, and each
-//! word must stand alone (`Win32_Processor`, `Win32_ProcessStartup`, `CreateProcessW`, and
-//! `File::create_new` are other words):
+//! malware (for example WMI `Win32_Process.Create`)"; §12.3. Each word must stand alone
+//! (`Win32_Processor`, `Win32_ProcessStartup`, `CreateProcessW`, and `File::create_new` are
+//! other words), and the method `Create` counts only where something calls it:
 //!
 //! | Pattern | Example |
 //! |---|---|
-//! | the class `Win32_Process` with the word `Create` at most 8 lines before or after it | `Invoke-CimMethod -ClassName Win32_Process -MethodName Create`, `$p = [wmiclass]'Win32_Process'` and then `$p.Create($line)`, `BSTR::from("Win32_Process")` near `BSTR::from("Create")` |
-//! | `wmic` with `create` later on the same line | `wmic process call create "cmd.exe"` |
+//! | the class `Win32_Process`, any letter case, with a call of `Create` at most 8 lines before or after it | `Invoke-CimMethod -ClassName Win32_Process -MethodName Create`, `$p = [wmiclass]'Win32_Process'` and then `$p.Create($line)`, `BSTR::from("Win32_Process")` near `BSTR::from("Create")`, `wmic path win32_process call create` |
+//! | `wmic`, any letter case, followed within 8 lines by `call create` | `wmic process call create "cmd.exe"`, `Command::new("wmic")` and on the next line `.args(["process", "call", "create", …])` |
 //!
-//! Reading process information through WMI (`Get-CimInstance Win32_Process`) is not a finding.
-//! A finding is reported under the rule id `policy-override` and may stay only where an
-//! override may stay (next section): test data that asserts that the rule finds it.
+//! A call of `Create` is `.Create` (this letter case: `.create(true)` is Rust's
+//! `OpenOptions`), `Create` quoted on its own (`"Create"`, `'create'`), `Create` after
+//! `-MethodName` or `-Name`, or `create` after `call`; between a parameter or `call` and the
+//! name may stand blanks, line breaks, quotes, `:`, `=`, and `,`. Reading process information
+//! (`Get-CimInstance Win32_Process`) is not a finding, nor is the word `create` in other
+//! places near it (`File::create(…)`, `# create a report`). A finding is reported under the
+//! rule id `policy-override` and may stay only where an override may stay (next section):
+//! test data that asserts that the rule finds it.
 //!
 //! # Where an override may stay
 //!
@@ -71,8 +76,9 @@
 //! - the process-scope variable set to a value that is not a literal policy name (a variable,
 //!   a constant, `format!`);
 //! - a switch built at run time (`format!`, concatenation, a variable);
-//! - a WMI class or method name built at run time, the class and `Create` more than 8 lines
-//!   apart, and process creation through other WMI classes or other COM objects.
+//! - a WMI class or method name built at run time, the class and the call more than 8 lines
+//!   apart, a method call spelled `.create` or `.CREATE`, and process creation through other
+//!   WMI classes or other COM objects.
 
 use std::fs;
 use std::io::Read as _;
@@ -196,12 +202,20 @@ const VALUE_PARAMETER: &str = "value";
 const WMI_PROCESS_CLASS: &str = "win32_process";
 /// That method, lower case.
 const WMI_CREATE_METHOD: &str = "create";
+/// That method as a method call spells it (`$p.Create(…)`), letter case kept: Rust's
+/// `OpenOptions::create` is another method.
+const WMI_CREATE_CALL: &str = "Create";
+/// The PowerShell parameters that name the method to run, lower case.
+const WMI_METHOD_PARAMETERS: &[&str] = &["-methodname", "-name"];
 /// The WMI command-line tool, lower case.
 const WMI_TOOL: &str = "wmic";
+/// The word before the method in the tool's command line (`wmic process call create`).
+const WMI_TOOL_VERB: &str = "call";
 // policy-override: allowed up to here
 
-/// How many lines before or after [`WMI_PROCESS_CLASS`] a [`WMI_CREATE_METHOD`] makes it one
-/// call: a class object is often taken on one line and its method called a few lines later.
+/// How many lines before or after the class name (or `wmic`) a call of the method makes them
+/// one call: a class object is often taken on one line and its method called a few lines
+/// later, and a Rust argument list puts the tool and its arguments on separate lines.
 const WMI_LINE_WINDOW: usize = 8;
 
 /// What a finding is.
@@ -412,41 +426,74 @@ fn find_in(scanned: &str, source: &str) -> Vec<Hit> {
     hits
 }
 
+/// What may stand between a parameter or verb and the value it introduces: blanks, line
+/// breaks, quotes, and the separators `:`, `=`, and `,` (one argument per line in Rust).
+fn wmi_separator(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b':' | b'=' | b',')
+}
+
+/// The word that ends right before `at` once separators are skipped, `-` counting as part of
+/// a word (`-MethodName`).
+fn word_before(lower: &str, at: usize) -> &str {
+    let bytes = lower.as_bytes();
+    let end = at - bytes[..at].iter().rev().take_while(|&&byte| wmi_separator(byte)).count();
+    let start = end
+        - bytes[..end]
+            .iter()
+            .rev()
+            .take_while(|&&byte| lex::is_ident_byte(byte) || byte == b'-')
+            .count();
+    &lower[start..end]
+}
+
 /// Finds every WMI process creation in `scanned`, a view of `source` with the same byte
 /// offsets (see the module documentation for the patterns). One hit per class name or `wmic`
-/// that has a `create` near it.
+/// that has a call of the method near it.
 fn find_wmi_process_creation(scanned: &str, source: &str) -> Vec<Hit> {
     // ASCII lower case keeps every byte offset.
     let lower = scanned.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let method_len = WMI_CREATE_METHOD.len();
     let classes: Vec<usize> = lex::find_words(&lower, WMI_PROCESS_CLASS).collect();
-    // Where the method name stands: (offset, line). Only needed near a class name.
-    let methods: Vec<(usize, usize)> = if classes.is_empty() {
-        Vec::new()
-    } else {
-        lex::find_words(&lower, WMI_CREATE_METHOD)
-            .map(|at| (at, lex::line_of(source, at)))
-            .collect()
+    let tools: Vec<usize> = lex::find_words(&lower, WMI_TOOL).collect();
+    if classes.is_empty() && tools.is_empty() {
+        return Vec::new();
+    }
+    // The method name where something calls it: (offset, line, after the tool's verb).
+    let calls: Vec<(usize, usize, bool)> = lex::find_words(&lower, WMI_CREATE_METHOD)
+        .filter_map(|at| {
+            let before = at.checked_sub(1).map(|index| bytes[index]);
+            let after = bytes.get(at + method_len).copied();
+            // `$p.Create(…)`, `p.Create "…"`.
+            let method_call =
+                before == Some(b'.') && &scanned[at..at + method_len] == WMI_CREATE_CALL;
+            // `"Create"`, `'Create'`: the method's name as a string.
+            let quoted = matches!(before, Some(b'"' | b'\'')) && after == before;
+            let word = word_before(&lower, at);
+            // `-MethodName Create`, `-Name 'Create'`.
+            let parameter = WMI_METHOD_PARAMETERS.contains(&word);
+            let verb = word == WMI_TOOL_VERB;
+            (method_call || quoted || parameter || verb)
+                .then(|| (at, lex::line_of(source, at), verb))
+        })
+        .collect();
+    let near = |at: usize, tool: bool| {
+        let line = lex::line_of(source, at);
+        calls.iter().find(|&&(call, call_line, verb)| {
+            call_line.abs_diff(line) <= WMI_LINE_WINDOW && (!tool || (verb && call > at))
+        })
     };
     // The words are ASCII, so these are the bytes of the text as written.
     let written = |at: usize, len: usize| &scanned[at..at + len];
-    let method_len = WMI_CREATE_METHOD.len();
     let mut hits = Vec::new();
-    for at in classes {
-        let line = lex::line_of(source, at);
-        if let Some(&(method_at, _)) =
-            methods.iter().find(|(_, method_line)| method_line.abs_diff(line) <= WMI_LINE_WINDOW)
-        {
-            let class = written(at, WMI_PROCESS_CLASS.len());
-            let text = format!("{class} … {}", written(method_at, method_len));
-            hits.push(Hit { offset: at, kind: Kind::WmiProcess, text });
-        }
-    }
-    for at in lex::find_words(&lower, WMI_TOOL) {
-        let line_end = lower[at..].find('\n').map_or(lower.len(), |newline| at + newline);
-        if let Some(method_at) = lex::find_words(&lower[at..line_end], WMI_CREATE_METHOD).next() {
-            let tool = written(at, WMI_TOOL.len());
-            let text = format!("{tool} … {}", written(at + method_at, method_len));
-            hits.push(Hit { offset: at, kind: Kind::WmiProcess, text });
+    for (words, word_len, tool) in
+        [(classes, WMI_PROCESS_CLASS.len(), false), (tools, WMI_TOOL.len(), true)]
+    {
+        for at in words {
+            if let Some(&(call, _, _)) = near(at, tool) {
+                let text = format!("{} … {}", written(at, word_len), written(call, method_len));
+                hits.push(Hit { offset: at, kind: Kind::WmiProcess, text });
+            }
         }
     }
     hits
@@ -1268,18 +1315,30 @@ mod tests {
                 "Win32_Process … Create",
             ),
             ("c.Win32_Process.Create(CommandLine=\"x\")", "Win32_Process … Create"),
+            (
+                "Invoke-CimMethod -ClassName Win32_Process -MethodName:'Create' -Arguments $a",
+                "Win32_Process … Create",
+            ),
             ("wmic process call create \"cmd.exe /c x\"", "wmic … create"),
             ("WMIC /node:host PROCESS CALL CREATE x", "WMIC … CREATE"),
         ] {
             assert_eq!(wmi(text), [expected], "{text}");
         }
+        // The tool with the class: both name the call.
+        assert_eq!(
+            wmi("wmic path win32_process call create \"cmd.exe\""),
+            ["win32_process … create", "wmic … create"]
+        );
         // The method may come first, and up to eight lines away; nine lines is too far.
         assert_eq!(
             wmi("$m = 'Create'\nInvoke-CimMethod -ClassName Win32_Process -MethodName $m").len(),
             1
         );
-        assert_eq!(wmi(&format!("Win32_Process{}Create", "\n".repeat(8))).len(), 1);
-        assert_eq!(wmi(&format!("Win32_Process{}Create", "\n".repeat(9))), Vec::<String>::new());
+        assert_eq!(wmi(&format!("Win32_Process{}$p.Create(1)", "\n".repeat(8))).len(), 1);
+        let far = format!("Win32_Process{}$p.Create(1)", "\n".repeat(9));
+        assert_eq!(wmi(&far), Vec::<String>::new());
+        let far = format!("wmic process{}call create x", "\n".repeat(9));
+        assert_eq!(wmi(&far), Vec::<String>::new());
     }
 
     /// Reading process information through WMI, and words that only contain the patterns, are
@@ -1294,7 +1353,14 @@ mod tests {
             "let f = File::create_new(path); // Win32_Process",
             "wmic cpu get name",
             "wmic process list brief\n# create a report",
+            "wmic process list brief\n$report.Create()",
             "mywmic call create",
+            // The word `create` near a query, where nothing asks WMI to run it.
+            "Get-CimInstance Win32_Process | Select-Object CommandLine\nlet f = File::create(&p)?;",
+            "Get-CimInstance Win32_Process\nlet o = OpenOptions::new().create(true).open(p);",
+            "Get-CimInstance Win32_Process\n# create a report from the list",
+            "Get-CimInstance Win32_Process\n$f = [IO.File]::Create($path)",
+            "Get-CimInstance Win32_Process\nNew-Item -Name report.txt # then create it",
         ] {
             assert_eq!(wmi(text), Vec::<String>::new(), "{text}");
         }
@@ -1318,6 +1384,22 @@ mod tests {
         let code =
             "fn f(w: &Wmi) {\n    w.exec_class_method::<Win32_Process, _>(\"Create\", p);\n}\n";
         assert_eq!(in_rust(code).len(), 1);
+        // The tool on one line, its arguments on the next.
+        let tool = "fn f() {\n    Command::new(\"wmic\")\n        \
+                    .args([\"process\", \"call\", \"create\", \"notepad.exe\"])\n        \
+                    .spawn();\n}\n";
+        assert_eq!(
+            in_rust(tool),
+            [format!(
+                "crates/x/src/a.rs:2: policy-override: WMI process creation `wmic … create`: \
+                 {WMI_DETAIL}"
+            )]
+        );
+        // A query next to Rust's own `create` methods is not a call of the WMI method.
+        let query = "fn f() {\n    let q = \"Get-CimInstance Win32_Process\";\n    \
+                     let f = File::create(&path)?;\n    \
+                     let o = OpenOptions::new().create(true);\n}\n";
+        assert_eq!(in_rust(query), Vec::<String>::new());
     }
 
     /// WMI process creation is found in scripts of every kind, and may stand only where an
