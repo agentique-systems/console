@@ -816,6 +816,54 @@ fn held_snapshots_stay_within_their_byte_budget_with_metadata_at_its_bounds() {
 }
 
 #[test]
+fn a_held_copy_reads_ahead_until_its_measured_bytes_reach_the_budget() {
+    use console_domain::CommandMeta;
+    // The budget counts the spare slots of the read-ahead (freed by the pages sent) and of the
+    // id list as they are. Filling them must not count them a second time: the copy would stop
+    // short of the budget, and a second subscriber would get a place in a budget that is full.
+    // Whatever the budget, after a call the copy has read everything or holds the budget.
+    for budget in [40 * 1024, 300 * 1024 + 17, 700 * 1024 + 4099, 1024 * 1024 - 1] {
+        let limits = PublisherLimits {
+            snapshot_page_blocks: 3,
+            max_pending_bytes_per_subscriber: 32 * 1024,
+            max_held_bytes: budget,
+            ..PublisherLimits::default()
+        };
+        let mut stage = Stage::new(40, 8, limits);
+        stage.publisher.lazy_snapshots = 0;
+        for n in 0..1_000 {
+            let id = stage.source.seed(BlockKind::Command, &[&format!("block {n}")], true);
+            let at = stage.source.ids().iter().position(|block| *block == id).expect("seeded");
+            stage.source.blocks[at].facts.command = Some(CommandMeta {
+                command: Some("x".repeat(1_000 + n % 7)),
+                ..CommandMeta::default()
+            });
+        }
+        stage.source.open(BlockKind::GenericOutput, None);
+        stage.publish();
+        let id = SubscriberId(1);
+        subscribe(&mut stage, id, 40, 4);
+        assert!(!pages_for(&stage.out, id).is_empty(), "pages free slots of the read-ahead");
+        stage.publisher.set_backlog(id, usize::MAX);
+        for call in 0..3 {
+            stage.publisher.tick(&mut stage.source, stage.now, &mut stage.out);
+            let sub = stage.publisher.subscriber(id).expect("subscribed");
+            let Phase::Paging(paging) = &sub.phase else { panic!("{:?}", sub.phase) };
+            assert!(paging.read < paging.total, "the document is larger than {budget}");
+            assert!(
+                sub.held_bytes() >= budget,
+                "call {call}: {} bytes held, budget {budget}",
+                sub.held_bytes()
+            );
+        }
+        // A second subscriber waits for room.
+        subscribe(&mut stage, SubscriberId(2), 40, 4);
+        let phase = stage.publisher.subscriber(SubscriberId(2)).map(|sub| &sub.phase);
+        assert!(matches!(phase, Some(Phase::Waiting)), "{phase:?}");
+    }
+}
+
+#[test]
 fn a_held_snapshot_reads_ahead_a_bounded_number_of_blocks_per_call() {
     const BLOCKS: usize = 20_000;
     let mut stage = Stage::new(40, 8, PublisherLimits::default());
