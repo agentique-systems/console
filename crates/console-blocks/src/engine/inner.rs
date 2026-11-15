@@ -950,6 +950,11 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
         {
             self.mark_rows(owner, cx);
         }
+        if self.alt() {
+            // Also for bytes that are not counted: the scanner's stand-in for a marker can end
+            // a cut-off character on the alt screen, which then shows U+FFFD (STATUS F-62).
+            self.pending_alt = true;
+        }
         let unowned = self.owner.is_none() && !self.alt();
         if unowned {
             // No region owns the grid, so the grid is blank. Rows that scroll off before the
