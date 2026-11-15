@@ -97,7 +97,7 @@ pub use status::{
 };
 pub use text::{
     CLUSTER_CUT_MARK, DisplayCommand, MAX_CLUSTER_CODE_POINTS, MAX_LABEL_BYTES, MAX_LINE_BYTES,
-    MAX_LINE_SCAN_BYTES, MAX_TEXT_SCAN_BYTES, TAB_WIDTH, TRUNCATION_MARK, display_command,
-    display_cwd,
+    MAX_LINE_SCAN_BYTES, MAX_TEXT_SCAN_BYTES, TAB_WIDTH, TRUNCATION_MARK, display_body,
+    display_command, display_cwd,
 };
 pub use theme::{BlockTheme, contrast_ratio, relative_luminance};
