@@ -17,7 +17,7 @@ fn volume_mib() -> usize {
     std::env::var("CONSOLE_FIDELITY_VOLUME_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(50)
 }
 
-const SEED: u64 = 0x5eed_e1;
+const SEED: u64 = 0x005e_ede1;
 
 /// `out` with every `CR CR LF` turned into `CR LF`, and how many there were. The console adds a
 /// CR in front of an LF that starts a write (recorded in ADR-015); the stream never contains
