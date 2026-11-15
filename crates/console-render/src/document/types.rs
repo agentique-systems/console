@@ -44,8 +44,15 @@ pub const FETCH_RETRY_MAX: Duration = Duration::from_secs(30);
 pub const MAX_COLS: u32 = 1_000;
 /// How often a daemon may start a snapshot over (page 0 again while pages are pending,
 /// contract C-1.4) before the view refuses the response with
-/// [`ViewError::SnapshotRestarts`]. Counted per subscribe request.
-pub const MAX_SNAPSHOT_RESTARTS: u32 = 8;
+/// [`ViewError::SnapshotRestarts`]. Counted per subscribe request, and from zero again once
+/// a snapshot was installed.
+///
+/// A daemon starts over when the document changed too much while it was paging, when the
+/// subscriber fell behind the delta log, or when the subscriber's width changed: each a rare
+/// event in the time a snapshot takes. This many in a row mean that the snapshot is not
+/// converging; the bound is on the work a daemon can ask for, since what the view holds is
+/// one snapshot's pages at most whatever the number.
+pub const MAX_SNAPSHOT_RESTARTS: u32 = 32;
 
 /// Tunable bounds of one [`DocumentView`](super::DocumentView) (spec §5.6 "Budgets").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

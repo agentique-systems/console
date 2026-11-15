@@ -326,7 +326,7 @@ pub struct DocumentView {
     /// window response. 0 while unknown. The row counts of closed blocks that arrive are for
     /// this width.
     daemon_cols: u32,
-    /// The width of the subscribe request under way.
+    /// The width of the subscribe request that has no answer yet.
     subscribe_cols: Option<u32>,
     limits: ViewLimits,
     index: HeightIndex,
@@ -840,10 +840,18 @@ impl DocumentView {
             self.stats.ignored_while_failed += 1;
             return Ok(());
         }
-        // The daemon has taken the subscribe request: from here on in the stream it lays
-        // this subscriber's closed blocks out at the request's width. (A response the view
-        // did not ask for is taken to be for the width the view has.)
-        self.daemon_cols = self.subscribe_cols.unwrap_or(self.cols);
+        // The first answer to a subscribe request: the daemon has taken the request, and
+        // from here on in the stream it lays this subscriber's closed blocks out at the
+        // request's width, until a window response names another. Further pages, and a
+        // snapshot the daemon starts (over) later under the same request, change nothing
+        // about that: a width the view asked for meanwhile is known from its window
+        // response. (A response the view did not ask for, while it knows no width of the
+        // daemon's, is taken to be for the width the view has.)
+        if let Some(cols) = self.subscribe_cols.take() {
+            self.daemon_cols = cols;
+        } else if self.daemon_cols == 0 {
+            self.daemon_cols = self.cols;
+        }
         if !response.snapshot {
             // A replay continues the conversation the view was in: its labels stand, and so
             // does their loss. Only a snapshot that answers first after a reset may lift it;

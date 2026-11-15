@@ -506,6 +506,31 @@ fn a_reconnect_with_stale_counts_says_so_and_gets_them_announced() {
     assert_matches(&view, &daemon, true);
 }
 
+/// The daemon may answer a subscribe request and later start a snapshot under the same
+/// request (contract C-1.4: the subscriber fell behind the delta log, or its width changed
+/// while paging). Its counts are for the width the daemon has for the subscriber then,
+/// which the view knows from its window responses, not for the subscribe request's.
+#[test]
+fn a_snapshot_the_daemon_starts_later_is_counted_for_the_width_in_effect() {
+    let (mut daemon, mut view, _) = counted();
+    view.set_layout(40, ROW, key_for(40, ROW));
+    let requests = view.frame(T0, 0).requests;
+    let window = window_requests(&requests).remove(0);
+    let response = daemon.set_window(&window);
+    view.apply_window_response(&window, &response).unwrap();
+    assert_eq!(view.layout_cols(), 0);
+    // Instead of the deltas that announce the closed blocks, the daemon sends the document
+    // as it is for 40 columns, in two pages, started over once.
+    let blocks: Vec<pb::BlockInfo> = daemon.blocks.iter().map(|b| at_width(&b.info, 40)).collect();
+    let first = page(daemon.seq, 0, 3, blocks[..1].to_vec(), true);
+    view.apply_subscribe(&first).unwrap();
+    view.apply_subscribe(&first).unwrap();
+    view.apply_subscribe(&page(daemon.seq, 1, 3, blocks[1..].to_vec(), false)).unwrap();
+    assert_eq!(view.layout_cols(), 40);
+    assert_matches(&view, &daemon, true);
+    view.validate().unwrap();
+}
+
 #[test]
 fn a_block_closed_at_the_daemons_old_width_is_counted_for_that_width() {
     let (mut daemon, mut view, mut sent) = counted();
