@@ -11,8 +11,7 @@ use std::ptr;
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_SUCCESS, HANDLE, HLOCAL, LocalFree};
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-    GetNamedSecurityInfoW, GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT, SE_KERNEL_OBJECT,
-    SetNamedSecurityInfoW,
+    GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
 };
 use windows::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
@@ -20,7 +19,7 @@ use windows::Win32::Security::{
     GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, GetTokenInformation,
     OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
     SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER,
-    TokenIntegrityLevel, TokenUser,
+    TokenUser,
 };
 use windows::Win32::Storage::FileSystem::CreateDirectoryW;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -48,11 +47,11 @@ pub(crate) fn wide(text: &OsStr) -> Vec<u16> {
     text.encode_wide().chain(std::iter::once(0)).collect()
 }
 
-/// A SID read from the current process's token: the user, or the integrity level.
+/// The SID of the user, read from the current process's token.
 pub(crate) struct UserSid {
-    /// A `TOKEN_USER` or `TOKEN_MANDATORY_LABEL` structure followed by the SID it points to.
-    /// Both start with a `SID_AND_ATTRIBUTES`. `u64` elements give the buffer the pointer
-    /// alignment the structure needs.
+    /// A `TOKEN_USER` structure followed by the SID it points to. It starts with a
+    /// `SID_AND_ATTRIBUTES`. `u64` elements give the buffer the pointer alignment the structure
+    /// needs.
     buffer: Vec<u64>,
 }
 
@@ -60,11 +59,6 @@ impl UserSid {
     /// The SID of the user the current process runs as.
     pub(crate) fn current() -> io::Result<Self> {
         Self::from_token(TokenUser)
-    }
-
-    /// The SID of the current process's mandatory integrity level (`S-1-16-…`).
-    pub(crate) fn integrity_level() -> io::Result<Self> {
-        Self::from_token(TokenIntegrityLevel)
     }
 
     fn from_token(class: TOKEN_INFORMATION_CLASS) -> io::Result<Self> {
@@ -126,13 +120,6 @@ impl SecurityDescriptor {
         Self::from_sddl(&format!("O:{sid}D:P(A;{ace_flags};{rights};;;{sid})"))
     }
 
-    /// Like [`Self::user_only`] for a kernel object, plus a mandatory label at integrity level
-    /// `level` (a SID string, `S-1-16-…`) with no-write-up and no-read-up: a process of the
-    /// same user at a lower integrity level can neither change nor read the object.
-    pub(crate) fn user_only_labelled(sid: &str, level: &str) -> io::Result<Self> {
-        Self::from_sddl(&format!("O:{sid}D:P(A;;GA;;;{sid})S:(ML;;NWNR;;;{level})"))
-    }
-
     fn from_sddl(sddl: &str) -> io::Result<Self> {
         let sddl = wide(OsStr::new(sddl));
         let mut descriptor = PSECURITY_DESCRIPTOR::default();
@@ -166,32 +153,6 @@ impl Drop for SecurityDescriptor {
         // `self`.
         unsafe { LocalFree(Some(HLOCAL(self.0.0))) };
     }
-}
-
-/// Whether the kernel object behind `handle` (opened with `READ_CONTROL`) is owned by `user`.
-pub(crate) fn kernel_object_owned_by(handle: HANDLE, user: &UserSid) -> io::Result<bool> {
-    let mut owner = PSID::default();
-    let mut descriptor = PSECURITY_DESCRIPTOR::default();
-    // SAFETY: `handle` is an open handle and the out-pointers are valid.
-    let status = unsafe {
-        GetSecurityInfo(
-            handle,
-            SE_KERNEL_OBJECT,
-            OWNER_SECURITY_INFORMATION,
-            Some(&mut owner),
-            None,
-            None,
-            None,
-            Some(&mut descriptor),
-        )
-    };
-    if status != ERROR_SUCCESS {
-        return Err(io::Error::from_raw_os_error(status.0.cast_signed()));
-    }
-    // `owner` points into `descriptor`; keep it alive until the comparison is done.
-    let _descriptor = LocalGuard(descriptor);
-    // SAFETY: both SIDs are valid: `owner` points into `descriptor`, the other into `user`.
-    Ok(!owner.is_invalid() && unsafe { EqualSid(owner, user.as_psid()) }.is_ok())
 }
 
 /// Creates `path` with an owner-only DACL, or tightens the DACL of an existing directory.
