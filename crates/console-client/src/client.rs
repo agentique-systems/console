@@ -559,11 +559,8 @@ impl Client {
     ///
     /// When several clients start the daemon at the same moment, all but one of the started
     /// processes exit at once; the process described here may be one of those. Which process
-    /// serves is [`Client::daemon`]. A [`SpawnMethod::InsideJob`] result means the daemon
-    /// could not be detached from this process's job object and will die with it: the caller
-    /// should warn the user.
-    ///
-    /// [`SpawnMethod::InsideJob`]: console_platform::spawn::SpawnMethod::InsideJob
+    /// serves is [`Client::daemon`]. A daemon that could not be detached is never started:
+    /// the connect fails with [`ClientError::Spawn`] instead.
     #[must_use]
     pub fn spawned(&self) -> Option<Spawned> {
         self.inner.spawned

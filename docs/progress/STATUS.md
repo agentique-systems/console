@@ -24,19 +24,29 @@ nothing running.
 
 | Version | Contents | State |
 |---|---|---|
-| C-2.0 | domain (§2), client protocol (§7), host protocol (§6.3) | being written (M0-02) |
+| **C-2.0** | `console-domain` (§2), `console-protocol::{common, client}` (client protocol 2.0, §7), `console-protocol::host` (host protocol 1.0, §6.3); overviews `docs/protocols/{client,host}.md` | **declared** at cf05ad7 after three review rounds |
 | K-0 | kernel channel messages (§4.3) | being written (M0-04, Spike K) |
 
 ## Work
 
 | WP | Title | Model | Depends | State |
 |---|---|---|---|---|
-| M0-01 | Salvage audit (read-only) | opus | — | dispatched |
-| M0-02 | Contracts: domain, client and host protocols, codec benchmark | opus | — | dispatched |
-| M0-03 | `cargo xtask remote`: EC2 build farm, images, guardrails | opus | — | dispatched |
-| M0-04 | Spike K: kernel loops, kernel channel, contract suite | opus | — | dispatched |
-| M0-05 | Spike V: emulator library | opus | — | dispatched |
-| M0-06 | Spike E part 1: ConPTY fidelity | opus | — | dispatched |
+| M0-01 | Salvage audit (read-only) | opus | — | **merged** (2a3e244): `docs/progress/salvage.md`, deletion order S1–S14 |
+| M0-02 | Contracts: domain, client and host protocols, codec benchmark | opus | — | **merged** (cf05ad7) after three review rounds (final APPROVE_WITH_FOLLOWUPS, follow-ups applied); 257 tests; codec: key event ≈0.5 µs, 50-row screen ≈100 µs, 64 KiB lines ≈0.45 ms per hop (indicative) |
+| M0-03 | `cargo xtask remote`: EC2 build farm, images, guardrails | opus | — | DONE (≈$0.80, 17 spot instances, ≈2.5 instance-h): runs as standard user (Win Medium, `console-runner`; Linux `runner`), sccache warm, spot retry, self-destruct, sweep verified zero; independent review running |
+| M0-04 | Spike K: kernel loops, kernel channel, contract suite | opus | — | round 1 PARTIAL: PowerShell 7 and 5.1 **Full** (via `PSConsoleHostReadLine`, 21/21 contract tests, Defender clean, M-05 p50 0.3–1 ms indicative); Git Bash **Prompt** (MSYS2 cannot open inherited handles; only named pipes). Round 2 PARTIAL: `rebind` closes channel inheritance on Windows (probes: run-started programs hold nothing; profile-started ones hold dead handles; tests fail with rebind off; Defender clean). Waiting for EC2: Linux bash/zsh/fish/pwsh, Windows Restricted/AllSigned, oh-my-posh/PSReadLine configs; then independent review |
+| M0-05 | Spike V: emulator library | opus | — | libghostty-vt 58/59 vs alacritty 55/59; after bulk row read: plain text 23 → 109 MiB/s (alacritty 23–35 same runs), SGR-heavy ~50 MiB/s, 172 KiB vs 2 MiB per instance. Round 3 (style cache, row multi-get, buffer reuse): plain 127 MiB/s (≈2.8× alacritty), SGR-heavy 58 MiB/s (1.1×); gains within noise by A/B. Decision libghostty-vt, pending Linux. Waiting for EC2: Linux suite, `perf` of the styled path; then independent FFI review, then remove alacritty |
+| M0-06 | Spike E part 1: ConPTY fidelity | opus | — | **merged** (dbe9786), PARTIAL as planned: pinned ConPTY passes every §5.8 case; marker = `OSC n ; ASCII ST`; pending: kernel suite through both builds (after M0-04), EC2 in-box run |
+| M0-07 | Retire the WMI broker (S1) and `console-wsl-host` (S2); WMI hygiene rule | opus | M0-01 | **merged** (ac7d784) after review APPROVE_WITH_FOLLOWUPS and fix round 1; follow-ups folded into M0-09 |
+| M0-08 | Store skeleton: C-2.0 schema, output chunks, line index, crash safety | opus | M0-02, M0-07 | dispatched |
+| M0-09 | Daemon and client core on C-2.0; retire v1 runtime (S7, S9, client S10) | opus | M0-02, M0-07, M0-03 | briefed |
+
+Facts for every brief:
+- Agent shells on the local PC run **elevated** (High integrity); SSM runs as SYSTEM on EC2.
+  Evidence about jobs, DACLs, peer checks, and detachment counts only when run as a standard
+  user (§12.4). M0-03 adds standard-user execution on builders.
+- Agent worktrees are created from `origin/main` (`bb02d37`, the v1 briefs): every new agent
+  first fast-forwards its branch to local `main`.
 
 Next (not yet briefed): workspace layout per §14 and retirements (after M0-01), store skeleton
 (after M0-02), Spike H (after M0-02, M0-03), Spike I (after the Windows image and a desktop
@@ -48,11 +58,27 @@ session), daemon skeleton with autostart and detachment, pinned GPUI window, ben
 1. Spec §21 product decisions. Default: the spec's proposed answers; licence stays
    `MIT OR Apache-2.0` as in `Cargo.toml`; elevated profiles after the beta security review;
    minimum OS Windows 10 22H2, macOS 13, Linux glibc baseline set in M0.
+2. Spec clarifications where the spec is silent (default: adopt; recorded in ADRs): output line
+   indexes count 16 KiB segments that carry a "continues" flag (§7.4, bounded memory §10.3);
+   background and startup output are fetched by cell (§7.4); malformed requests are answered
+   `Unsupported` (§7.3 has no "invalid" code); insert, move, and submit carry no revision
+   (§7.3 "where they edit"); rows erased by ED 2 before scrolling off are not run output, a
+   "cleared here" marker is (§5.3).
+3. Spec changes from Spike K (need the human's approval; default meanwhile: proceed as proposed):
+   Git Bash and other MSYS2/Cygwin shells on Windows run at **Prompt** level (add to §13.6);
+   §4.3 gains `init` (host → shell) and an in-band hello marker so startup output ends at a
+   byte position, and `rebind` (fresh non-inheritable channel handles on Windows); the kernel
+   adds each run's text to the shell's history itself; type-ahead is counted in the start
+   marker; `Interrupted` is decided by the host.
 
 ## EC2 resources alive
 
-None (checked all regions 2026-11-15 17:45 UTC: no instances, volumes, snapshots, images,
-Elastic IPs, NAT gateways, spot requests, or buckets).
+eu-north-1, checked 2026-11-15 after M0-03: **0 instances, 0 open spot requests**; one root
+volume of a terminated bake instance in AWS-side `deleting`. Kept between sessions: builder
+images `console-linux-arm64-20261115-184722` (11 GiB, ≈$0.57/mo) and
+`console-windows-20261115-192325` (32 GiB, ≈$1.59/mo), the project bucket, IAM role and
+instance profile, security group (no inbound), log group (7 days), and a default VPC that
+setup created because the region had none (free).
 
 ## Cost
 
@@ -64,4 +90,6 @@ Spot choice 2026-11-15: Linux arm64 c7g.4xlarge $0.0685/h; Windows m6i.2xlarge $
 
 ## Gates on main
 
-Not yet run under spec v2.0.
+| Commit | Where | Result |
+|---|---|---|
+| ac7d784 (M0-06 + M0-07) | Windows 10 local (slot) | fmt ok; hygiene 0 violations; clippy `-D warnings` ok for console-pty, -platform, -client, consoled, integration-tests, xtask; nextest 1148/1148 passed (job cases print visible SKIPs inside cargo's job) |

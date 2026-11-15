@@ -1175,11 +1175,13 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "console-domain",
+ "criterion 0.7.0",
  "proptest",
  "prost",
  "prost-build",
  "protox",
  "thiserror 2.0.21",
+ "uuid",
 ]
 
 [[package]]
@@ -1277,13 +1279,6 @@ dependencies = [
  "sha2 0.11.1",
  "tempfile",
  "thiserror 2.0.21",
-]
-
-[[package]]
-name = "console-wsl-host"
-version = "0.1.0"
-dependencies = [
- "console-wsl",
 ]
 
 [[package]]

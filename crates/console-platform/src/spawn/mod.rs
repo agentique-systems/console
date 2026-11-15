@@ -1,14 +1,12 @@
-//! Detached daemon start (spec §6.7 "Start and discovery").
+//! Detached daemon start (spec §6.8 "Start and discovery").
 //!
-//! "The daemon MUST be detached from the launching GUI on every platform, with standard I/O
-//! redirected to its log":
+//! "The daemon is detached from whoever started it":
 //!
-//! * **Windows:** `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB`, and
-//!   never inside a job that the launcher could close. When the launcher's job forbids
-//!   breakaway, the process is started through a broker that is outside the job: WMI
-//!   `Win32_Process.Create` starts a short-lived *broker helper*, which then starts the real
-//!   process with the requested standard I/O, environment, and working directory. See
-//!   [`broker_helper_main`].
+//! * **Windows:** `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB`,
+//!   "never inside a job the GUI or its launcher could close". When a job of the launcher
+//!   forbids breakaway, nothing is started and the start fails with
+//!   [`SpawnError::BreakawayRefused`]. Console never starts a process through WMI or any other
+//!   broker outside the job (spec §6.8, §12.3).
 //! * **Linux:** its own session (`setsid`), in a transient systemd user scope
 //!   (`systemd-run --user --scope`) when a systemd user manager is available, so that teardown
 //!   of the desktop environment's app scope does not kill it.
@@ -22,20 +20,13 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 
-#[cfg(windows)]
-mod broker;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
 mod win;
 
-/// Set once [`broker_helper_main`] has run in this process and found that it is not a helper.
-/// Only then may [`spawn_detached`] start this executable as the broker helper.
-static HELPER_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
-
-/// What to start, detached (spec §6.7).
+/// What to start, detached (spec §6.8).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetachedCommand {
     /// The executable. Must be an absolute path: the spawned process does not share the
@@ -53,7 +44,7 @@ pub struct DetachedCommand {
     pub log_file: PathBuf,
 }
 
-/// How the process was detached from its launcher (spec §6.7).
+/// How the process was detached from its launcher (spec §6.8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SpawnMethod {
     /// Windows: the launcher is in a job that allows breakaway; the process was created with
@@ -61,11 +52,9 @@ pub enum SpawnMethod {
     Breakaway,
     /// Windows: the launcher is in no job; the process was created directly.
     NotInJob,
-    /// Windows: the launcher's job forbids breakaway; the process was started by a broker
-    /// outside the job (WMI `Win32_Process.Create`).
-    Broker,
-    /// Windows: the process could not escape. It runs in a job of the launcher and dies when
-    /// that job is closed or terminated. The caller should warn the user.
+    /// Windows: a process that runs in a job of its launcher and dies when that job is
+    /// closed. [`spawn_detached`] never reports it: a start that cannot leave such a job fails
+    /// with [`SpawnError::BreakawayRefused`] instead.
     InsideJob,
     /// Linux and macOS: the process leads its own session (`setsid`).
     Setsid,
@@ -78,7 +67,6 @@ impl fmt::Display for SpawnMethod {
         f.write_str(match self {
             Self::Breakaway => "breakaway",
             Self::NotInJob => "not-in-job",
-            Self::Broker => "broker",
             Self::InsideJob => "inside-job",
             Self::Setsid => "setsid",
             Self::SystemdRun => "systemd-run",
@@ -89,24 +77,10 @@ impl fmt::Display for SpawnMethod {
 /// A process started by [`spawn_detached`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Spawned {
-    /// The process ID of the detached process itself (not of a broker or helper).
+    /// The process ID of the detached process.
     pub pid: u32,
     /// How it was detached.
     pub method: SpawnMethod,
-}
-
-/// The executable that the Windows broker starts outside the launcher's job. It must call
-/// [`broker_helper_main`] before doing anything else.
-///
-/// Program and arguments travel through WMI as one command line, so they must be valid Unicode
-/// without control characters; anything else is rejected as [`SpawnError::InvalidCommand`].
-/// Spaces and quotes are fine.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BrokerHelper {
-    /// Absolute path of the helper executable.
-    pub program: PathBuf,
-    /// Arguments placed before the helper token. Usually empty.
-    pub args: Vec<OsString>,
 }
 
 /// Why nothing was started.
@@ -137,69 +111,41 @@ pub enum SpawnError {
         #[source]
         source: io::Error,
     },
+    /// Windows: this process is inside a job object that forbids breakaway, here or further
+    /// out, so the program could only run inside that job and would die when the job is
+    /// closed (spec §6.8: "never inside a job the GUI or its launcher could close"). Nothing
+    /// was started: a process created to try the breakaway was ended before it ran.
+    #[error(
+        "cannot start {program} detached: this process is inside a job object that forbids \
+         breakaway, and the program would end when that job is closed"
+    )]
+    BreakawayRefused {
+        /// The program.
+        program: PathBuf,
+    },
 }
 
-/// Starts `cmd` detached from this process (spec §6.7).
+/// Starts `cmd` detached from this process (spec §6.8).
 ///
-/// On Windows, a launcher inside a job that forbids breakaway needs the broker helper. This
-/// function uses the current executable as the helper, but only if the executable has called
-/// [`broker_helper_main`] at startup. Without that it cannot leave such a job, starts the
-/// process inside it, and reports [`SpawnMethod::InsideJob`].
+/// The result always says which method was used. On Windows a launcher inside a job that
+/// forbids breakaway gets [`SpawnError::BreakawayRefused`], never a process that dies with the
+/// job.
 pub fn spawn_detached(cmd: &DetachedCommand) -> Result<Spawned, SpawnError> {
-    let helper = if HELPER_HOOK_INSTALLED.load(Ordering::Relaxed) {
-        std::env::current_exe().ok().map(|program| BrokerHelper { program, args: Vec::new() })
-    } else {
-        None
-    };
-    spawn_detached_with(cmd, helper.as_ref())
-}
-
-/// Like [`spawn_detached`], with an explicit broker helper for Windows (`None`: no broker).
-/// The helper is ignored on other platforms.
-///
-/// The result always says which method was used; a failed escape is never silent
-/// ([`SpawnMethod::InsideJob`], plus a `tracing` warning with the reason).
-pub fn spawn_detached_with(
-    cmd: &DetachedCommand,
-    helper: Option<&BrokerHelper>,
-) -> Result<Spawned, SpawnError> {
     validate(cmd)?;
-    if let Some(helper) = helper {
-        validate_helper(helper)?;
-    }
     #[cfg(windows)]
     {
-        win::spawn(cmd, helper)
+        win::spawn(cmd)
     }
     #[cfg(unix)]
     {
-        let _ = helper;
         unix::spawn(cmd)
     }
 }
 
-/// The broker helper hook. Call it first thing in `main` of every executable that calls
-/// [`spawn_detached`] (and of every executable named in a [`BrokerHelper`]):
-///
-/// ```no_run
-/// if let Some(code) = console_platform::spawn::broker_helper_main() {
-///     std::process::exit(code);
-/// }
-/// ```
-///
-/// Returns `Some(exit_code)` when this process was started by the Windows broker to start a
-/// detached process on behalf of a launcher that cannot leave its job; the work is done by
-/// the time the function returns, and the process must exit. Returns `None` in a normal run,
-/// and always on Linux and macOS.
-///
-/// A helper run is recognised by an argument that starts with `console-detach-helper:`.
+/// Always `None`: no process is ever started as a helper of a detached start, so the caller
+/// carries on with its own `main`.
 #[must_use]
 pub fn broker_helper_main() -> Option<i32> {
-    #[cfg(windows)]
-    if let Some(code) = broker::helper_main() {
-        return Some(code);
-    }
-    HELPER_HOOK_INSTALLED.store(true, Ordering::Relaxed);
     None
 }
 
@@ -227,22 +173,6 @@ fn validate(cmd: &DetachedCommand) -> Result<(), SpawnError> {
                 "an environment variable value contains a NUL character",
             ));
         }
-    }
-    Ok(())
-}
-
-/// Rejects a broker helper whose command line WMI could truncate or misread: a NUL or another
-/// control character (a line break ends the command line early), or text that is not Unicode.
-fn validate_helper(helper: &BrokerHelper) -> Result<(), SpawnError> {
-    if !helper.program.is_absolute() {
-        return Err(SpawnError::InvalidCommand("the broker helper must be an absolute path"));
-    }
-    let clean =
-        |text: &OsStr| text.to_str().is_some_and(|text| !text.chars().any(char::is_control));
-    if !clean(helper.program.as_os_str()) || !helper.args.iter().all(|arg| clean(arg)) {
-        return Err(SpawnError::InvalidCommand(
-            "the broker helper's path or arguments contain control characters or are not Unicode",
-        ));
     }
     Ok(())
 }
@@ -285,37 +215,10 @@ mod tests {
     }
 
     #[test]
-    fn broker_helpers_are_validated() {
-        let exe = std::env::current_exe().unwrap();
-        let helper = |args: &[&str]| BrokerHelper {
-            program: exe.clone(),
-            args: args.iter().map(Into::into).collect(),
-        };
-        // Spaces, quotes, backslashes, and non-ASCII text are all expressible.
-        assert!(validate_helper(&helper(&["two words", "say \"hi\"", "back\\", "ünï"])).is_ok());
-        for bad in ["a\0b", "line\nbreak", "carriage\rreturn", "tab\tstop", "bell\u{7}", "\u{7f}"] {
-            let result = validate_helper(&helper(&["ok", bad]));
-            assert!(matches!(result, Err(SpawnError::InvalidCommand(_))), "{bad:?}");
-        }
-        let relative = BrokerHelper { program: "helper.exe".into(), args: Vec::new() };
-        assert!(matches!(validate_helper(&relative), Err(SpawnError::InvalidCommand(_))));
-        let mut path = exe.clone().into_os_string();
-        path.push("\n");
-        let broken = BrokerHelper { program: path.into(), args: Vec::new() };
-        assert!(matches!(validate_helper(&broken), Err(SpawnError::InvalidCommand(_))));
-
-        // And `spawn_detached_with` applies the check before it starts anything.
-        let bad = helper(&["line\nbreak"]);
-        let result = spawn_detached_with(&command(), Some(&bad));
-        assert!(matches!(result, Err(SpawnError::InvalidCommand(_))));
-    }
-
-    #[test]
     fn methods_have_distinct_names() {
         let all = [
             SpawnMethod::Breakaway,
             SpawnMethod::NotInJob,
-            SpawnMethod::Broker,
             SpawnMethod::InsideJob,
             SpawnMethod::Setsid,
             SpawnMethod::SystemdRun,
@@ -323,5 +226,14 @@ mod tests {
         let names: std::collections::BTreeSet<String> =
             all.iter().map(ToString::to_string).collect();
         assert_eq!(names.len(), all.len());
+    }
+
+    /// Spec §6.8: the refusal names the program and says why, so a caller can surface it.
+    #[test]
+    fn a_refused_breakaway_says_what_and_why() {
+        let error = SpawnError::BreakawayRefused { program: command().program };
+        let text = error.to_string();
+        assert!(text.contains(&command().program.display().to_string()), "{text}");
+        assert!(text.contains("forbids breakaway"), "{text}");
     }
 }

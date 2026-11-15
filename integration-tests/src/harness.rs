@@ -5,11 +5,12 @@
 //!
 //! * A daemon the harness starts **directly** is a child of the test. The harness keeps its
 //!   `Child` handle and kills and reaps the process through it on every exit path (`Drop`).
-//! * A daemon a client **autostarts** is detached (spec §6.7): cargo and nextest run tests in
-//!   job objects, so on Windows it is started through the broker, is not a child of anything
-//!   here, and survives the test process. The harness stops it by request, `DaemonStop
-//!   { force }` over its own unique channel, on every exit path, and then requires the
-//!   channel's instance lock to be free. It is never killed by process ID or by name.
+//! * A daemon a client **autostarts** is detached (spec §6.8): it is not a child of anything
+//!   here and survives the test process. (On Windows a client inside a job that forbids
+//!   breakaway, as cargo's is, is refused with `SpawnError::BreakawayRefused` and starts
+//!   nothing; the scenarios say so with a visible `SKIP:`.) The harness stops it by request,
+//!   `DaemonStop { force }` over its own unique channel, on every exit path, and then requires
+//!   the channel's instance lock to be free. It is never killed by process ID or by name.
 //!   Second net: it runs with a short `--idle-exit-secs`. Third net, for the daemon that
 //!   holds a live resource and therefore never becomes idle: a marker file per channel that
 //!   the next run (and `it-client sweep`) uses to ask a leftover daemon to stop. A marker is
@@ -33,6 +34,7 @@ use console_client::{Autostart, Client, ClientError, ClientOptions, DAEMON_STDIO
 use console_platform::dirs::Dirs;
 use console_platform::instance::InstanceLock;
 use console_platform::process::{EXIT_CODE_UNKNOWN, ProcessHandle};
+use console_platform::spawn::SpawnError;
 use console_protocol::{Channel, pb};
 
 use crate::os::{self, ProcStats, Stamp};
@@ -131,6 +133,18 @@ pub fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) -> boo
 pub fn eventually(what: &str, condition: impl FnMut() -> bool) -> anyhow::Result<()> {
     ensure!(wait_until(STEP, condition), "timed out after {STEP:?} waiting until {what}");
     Ok(())
+}
+
+/// Whether `error` (from [`DaemonHarness::client`], or a `ClientError` turned into one) is a
+/// daemon start refused because a job of this process forbids breakaway: on Windows the daemon
+/// is "never inside a job the GUI or its launcher could close" (spec §6.8), so nothing was
+/// started.
+#[must_use]
+pub fn breakaway_refused(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<ClientError>(),
+        Some(ClientError::Spawn(SpawnError::BreakawayRefused { .. }))
+    )
 }
 
 // --- leftovers ---------------------------------------------------------------------------------
@@ -553,14 +567,14 @@ impl DaemonHarness {
                     "debug".into(),
                 ],
             };
-            // Starting through the Windows broker can take seconds on a busy machine.
+            // Starting a daemon can take seconds on a busy machine.
             options.connect_timeout = AUTOSTART_CONNECT_TIMEOUT;
         }
         options
     }
 
-    /// A client connection in the test process. In an autostart harness the test executable
-    /// must have called `broker_helper_main` first ([`crate::runner::main`] does).
+    /// A client connection in the test process. In an autostart harness it may start the
+    /// daemon; [`breakaway_refused`] tells when that start was refused.
     pub fn client(&self, kind: pb::ClientKind) -> anyhow::Result<Client> {
         Client::connect(&self.options(kind)).with_context(|| {
             format!("connect to the daemon on {}\n{}", self.channel, self.log_tail())
