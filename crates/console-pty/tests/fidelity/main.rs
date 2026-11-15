@@ -23,4 +23,9 @@ mod probe;
 #[path = "../shared/proctable.rs"]
 mod proctable;
 
+mod codepage;
+mod input;
 mod markers;
+mod noise;
+mod sequences;
+mod volume;

@@ -11,7 +11,9 @@ pub struct Stream {
     pub data: Vec<u8>,
     /// Lengths of the console writes; they add up to `data.len()`.
     pub writes: Vec<usize>,
-    /// Where each marker is in `data`, as `start..end`, in stream order.
+    /// Where each marker is in `data`, as `start..end`, in stream order. Read by the test
+    /// that checks the stream, not by the fixture that writes it.
+    #[allow(dead_code)]
     pub markers: Vec<std::ops::Range<usize>>,
 }
 

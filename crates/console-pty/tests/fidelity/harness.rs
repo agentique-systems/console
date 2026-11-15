@@ -165,7 +165,14 @@ pub struct Run {
     pub session: ConptySession,
     pub input: InputWriter,
     pub cap: Capture,
-    _script: tempfile::TempPath,
+    _script: Option<tempfile::TempPath>,
+}
+
+impl Run {
+    /// A session of some other program, captured like a fixture run.
+    pub fn from_parts(session: ConptySession, reader: OutputReader, input: InputWriter) -> Run {
+        Run { session, input, cap: Capture::start(reader), _script: None }
+    }
 }
 
 /// Starts the fixture with `script` in a `cols` x `rows` session.
@@ -175,7 +182,7 @@ pub fn spawn(api: &ConptyApi, script: &Script, cols: u16, rows: u16) -> Run {
     cfg.args = vec![arg.into()];
     (cfg.cols, cfg.rows) = (cols, rows);
     let (session, reader, input) = ConptySession::spawn(api, &cfg).expect("spawn the fixture");
-    Run { session, input, cap: Capture::start(reader), _script: script }
+    Run { session, input, cap: Capture::start(reader), _script: Some(script) }
 }
 
 struct Shared {
@@ -274,6 +281,20 @@ impl Capture {
                 brief(&self.snapshot(), 3000)
             )
         })
+    }
+
+    /// Waits until the console host has closed the output pipe.
+    pub fn wait_eof(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.shared.state.lock().unwrap();
+        while !state.eof {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            state = self.shared.changed.wait_timeout(state, deadline - now).unwrap().0;
+        }
+        true
     }
 
     /// Waits until no byte has arrived for `quiet` (or `max` has passed, or the stream ended).

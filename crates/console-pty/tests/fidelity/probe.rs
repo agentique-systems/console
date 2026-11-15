@@ -328,8 +328,3 @@ pub fn timing(seen: &Observation) -> String {
         _ => String::new(),
     }
 }
-
-/// `printable` without the backticks a table cell cannot hold.
-pub fn cell_bytes(bytes: &[u8], max: usize) -> String {
-    format!("`{}`", brief(bytes, max))
-}

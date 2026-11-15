@@ -196,6 +196,7 @@ fn positions(which: Which, api: &ConptyApi) {
         }
     }
     record(which, "markers-positions", &format!("{tables}\n{details}"));
+    crate::harness::assert_no_hosts_left();
     check(which, "marker positions", &summary);
 }
 both_builds!(positions_by_form, super::positions);
@@ -261,6 +262,7 @@ fn cut_points(which: Which, api: &ConptyApi) {
         }
     }
     record(which, "markers-cuts", &format!("{text}\n{details}"));
+    crate::harness::assert_no_hosts_left();
     check(which, "marker cut points", &summary);
 }
 both_builds!(cut_points_by_form, super::cut_points);

@@ -27,6 +27,30 @@ fn is_cut(label: &str) -> bool {
         || label.contains("split with a resize")
 }
 
+/// Whether `outcome` is the recorded finding for the sequence case `label` (`<id>, <write
+/// pattern>`) on `which`.
+pub fn sequence_expected(which: Which, label: &str, outcome: &Outcome) -> bool {
+    match which {
+        // Every sequence, in every write pattern, byte-exact and in place.
+        Which::Pinned => *outcome == Outcome::Intact,
+        Which::Inbox => {
+            let intact = matches!(outcome, Outcome::Intact | Outcome::IntactAround(_));
+            if label.starts_with("kgp-") {
+                // APC is not parsed: the introducer is swallowed and the payload printed.
+                !intact
+            } else if label.starts_with("osc0-title") || label.starts_with("osc2-title") {
+                // Titles are re-emitted by the host's renderer as `OSC 0 ; title BEL`.
+                *outcome != Outcome::Intact
+            } else if label.contains(", one write") {
+                // Written with the text before it, a sequence overtakes that text.
+                *outcome != Outcome::Intact
+            } else {
+                true
+            }
+        }
+    }
+}
+
 /// Whether `outcome` is the recorded finding for the marker case `label` on `which`.
 pub fn marker_expected(which: Which, label: &str, outcome: &Outcome) -> bool {
     match which {

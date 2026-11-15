@@ -14,6 +14,7 @@
 //! | `s:MS` | sleep |
 //! | `ocp:N`, `icp:N` | `SetConsoleOutputCP`, `SetConsoleCP` |
 //! | `in:cooked`, `in:raw`, `in:vt` | console input mode: line editing and echo; raw; raw with `ENABLE_VIRTUAL_TERMINAL_INPUT` |
+//! | `vt:0`, `vt:1` | clear or set `ENABLE_VIRTUAL_TERMINAL_PROCESSING` on the output |
 //! | `rf` | from now on, report every `ReadFile` of the console input as `<<RF hex>>` |
 //! | `rk` | from now on, report every console input record as `<<KEY …>>` or `<<EV …>>` |
 //! | `info` | report console modes, code pages, and window size |
@@ -52,11 +53,12 @@ mod fixture {
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::Console::{
         CONSOLE_MODE, CONSOLE_SCREEN_BUFFER_INFO, COORD, ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT,
-        ENABLE_PROCESSED_INPUT, ENABLE_VIRTUAL_TERMINAL_INPUT, FOCUS_EVENT, GetConsoleCP,
-        GetConsoleMode, GetConsoleOutputCP, GetConsoleScreenBufferInfo, GetStdHandle, INPUT_RECORD,
-        KEY_EVENT, MENU_EVENT, MOUSE_EVENT, ReadConsoleInputW, STD_HANDLE, STD_INPUT_HANDLE,
-        STD_OUTPUT_HANDLE, SetConsoleCP, SetConsoleCursorPosition, SetConsoleMode,
-        SetConsoleOutputCP, SetConsoleTitleW, WINDOW_BUFFER_SIZE_EVENT, WriteConsoleW,
+        ENABLE_PROCESSED_INPUT, ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+        FOCUS_EVENT, GetConsoleCP, GetConsoleMode, GetConsoleOutputCP, GetConsoleScreenBufferInfo,
+        GetStdHandle, INPUT_RECORD, KEY_EVENT, MENU_EVENT, MOUSE_EVENT, ReadConsoleInputW,
+        STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCP, SetConsoleCursorPosition,
+        SetConsoleMode, SetConsoleOutputCP, SetConsoleTitleW, WINDOW_BUFFER_SIZE_EVENT,
+        WriteConsoleW,
     };
     use windows::core::PCWSTR;
 
@@ -273,6 +275,13 @@ mod fixture {
                 ok(unsafe { SetConsoleCP(page) }.is_ok())
             }
             "in" => ok(input.is_some_and(|input| set_input_mode(input, arg))),
+            "vt" => {
+                let mode = console_mode(output).ok_or(EXIT_CONSOLE)?;
+                let vt = ENABLE_VIRTUAL_TERMINAL_PROCESSING.0;
+                let mode = if arg == "1" { mode | vt } else { mode & !vt };
+                // SAFETY: `output` is the open console output handle.
+                ok(unsafe { SetConsoleMode(output, CONSOLE_MODE(mode)) }.is_ok())
+            }
             "rf" => {
                 report_reads(input.ok_or(EXIT_CONSOLE)?, output);
                 Ok(())
