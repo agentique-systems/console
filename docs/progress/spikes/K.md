@@ -4,7 +4,8 @@ Spec: §3.3, §4.1–§4.10, §5.2–§5.3, §5.8 item 4, §6.7, §12.1–§12.3
 F-003/F-004/F-010/F-041, §19.1 D-02, §19.2 Spike K, §20 · Work package M0-04 · Code:
 `crates/console-kernel` (messages, markers, tokens, bootstrap plans, scripts in
 `src/scripts/`), suite `crates/console-kernel/tests/contract/`; inherited pipe ends in
-`crates/console-pty` (`Pty::spawn_inheriting`, contract tests `tests/contract/inherit.rs`).
+`crates/console-pty` (`Pty::spawn_inheriting`, `Pty::hand_over`, `InheritedPipe::claim`; contract
+tests `tests/contract/inherit.rs`).
 
 **Status: Windows part done; Linux part pending** (bash, zsh, fish, pwsh on Linux need EC2
 through `cargo xtask remote`, not yet announced). Everything marked "pending" below has not run.
@@ -13,8 +14,8 @@ through `cargo xtask remote`, not yet announced). Everything marked "pending" be
 
 | Shell (this PC) | Level | Mechanism | Contract suite | M-05 submit → running (30 runs) |
 |---|---|---|---|---|
-| PowerShell 7.5.13 (.NET tool; PSReadLine 2.3.6) | **Full** | `-NoLogo -NoExit -Command <inline kernel>`; the kernel replaces `PSConsoleHostReadLine` and `prompt` | 21 tests: 20 run and pass, 2 of them pinning known gaps (below); `exec` n/a | p50 0.31–0.40 ms, p95 0.44–0.74 ms (two runs) |
-| Windows PowerShell 5.1.19041 (PSReadLine 2.0.0) | **Full** | same text | same as PowerShell 7 | p50 0.73–0.97 ms, p95 0.85–1.21 ms (two runs) |
+| PowerShell 7.5.13 (.NET tool; PSReadLine 2.3.6) | **Full** | `-NoLogo -NoExit -Command <inline kernel>`; the kernel replaces `PSConsoleHostReadLine` and `prompt` | 22 tests: 21 run and pass, 1 of them pinning a known gap (PSReadLine history); `exec` n/a | p50 0.31–0.40 ms, p95 0.44–0.74 ms (three runs) |
+| Windows PowerShell 5.1.19041 (PSReadLine 2.0.0) | **Full** | same text | same as PowerShell 7 | p50 0.73–0.97 ms, p95 0.85–1.21 ms (three runs) |
 | Git Bash 5.2.15 (MSYS2) | **Prompt** | none: MSYS2 cannot open the channel (below) | Full-level suite skipped; `kernel.bash` exercised through a test-only relay: 20 of 21 pass (below) | p50 21.8 ms, p95 23.0 ms through the test relay (two extra MSYS2 pipe crossings; not representative of bash) |
 | bash, zsh, fish, pwsh on Linux | pending | `--rcfile` loop (bash), `ZDOTDIR` chain + `zle-line-init` (zsh), `vendor_conf.d` + `fish_prompt` event (fish), PowerShell text (pwsh) | pending (EC2) | pending |
 | cmd.exe | Prompt (by spec; out of scope) | — | — | — |
@@ -41,8 +42,8 @@ written).
 ## Contract suite (spec §15.1, §4.4 items 1–9)
 
 One suite (`tests/contract/suite.rs`), instantiated per shell; a missing shell or backend prints
-`SKIP` and passes. Windows result: `cargo nextest run -p console-kernel` → 151 tests, 151 passed
-(24 unit tests; PowerShell 7 and 5.1 each 21 contract tests with real sessions; the MSYS2
+`SKIP` and passes. Windows result: `cargo nextest run -p console-kernel -p console-pty` → 360
+tests, 360 passed (PowerShell 7 and 5.1 each 22 contract tests with real sessions; the MSYS2
 evidence test; bash, zsh, fish and the test-relay instance skip on Windows by default).
 
 **bash through the test relay** (column 5): to exercise `kernel.bash` before Linux is
@@ -70,7 +71,8 @@ numbers include the relay's hop; it is evidence that the bash loop's logic works
 | multi_line_commands | §15.1 | pass | pass | pass |
 | nothing_secret_in_environments_or_command_lines | §4.4.8 | pass | pass | pass |
 | a_marker_with_a_wrong_token_is_no_boundary | §4.3 | pass | pass | pass |
-| programs_the_shell_starts_and_the_channel | §4.3 | gap pinned | gap pinned | gap seen (relay artefact) |
+| programs_the_shell_starts_and_the_channel: after the shell exits, its end of the pipe from it ends and writing to it fails while a program it started runs | §4.3 | pass (rebind) | pass (rebind) | gap seen (relay artefact) |
+| programs_cannot_reach_the_channel: probe of every handle number the channel had, from a program a run starts and from one the profile started | §4.3 | pass | pass | n/a |
 | code_page_is_utf8_in_every_run (`chcp 437` in one run; UTF-8 intact in the next) | §5.8.4 | pass | pass | n/a |
 | optional_requests (`is-complete`, `render-prompt`) | §4.3, F-041 | pass | pass | pass (`${PS1@P}`) |
 | real_configuration_starts | §4.4.9 | pass | pass | pass |
@@ -95,7 +97,9 @@ misses the deadline** (PowerShell loads its completion machinery on first use).
   §2.1). Here it ran under the machine's `RemoteSigned` only.
 * **Channel:** two anonymous pipe handles inherited through `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`;
   their numbers in `CONSOLE_KERNEL_CHANNEL`, which the text removes from the environment first;
-  opened with `[System.IO.Pipes.AnonymousPipeClientStream]`.
+  opened with `[System.IO.Pipes.AnonymousPipeClientStream]`. Right after `hello` the kernel moves
+  to a second pair of pipes the host placed into its process **not inheritable** (k0 `rebind`,
+  below) and disposes the first streams, which closes the inherited handles.
 * **Loop:** PowerShell's own console-host input loop calls the function
   `PSConsoleHostReadLine` for each command line (the hook PSReadLine uses). The kernel defines it
   to serve the channel and return the text of the next `Run`; PowerShell then executes that text
@@ -146,8 +150,8 @@ misses the deadline** (PowerShell loads its completion machinery on first use).
   bash talks to any other process only through MSYS2 pipes, which MSYS2 implements as Windows
   **named** pipes. Spec §4.3 forbids a named endpoint, so Git Bash runs at Prompt level (like
   cmd.exe). The same holds for zsh and fish built for MSYS2/Cygwin. The plan refuses POSIX shells
-  on a Windows host. (Alternative for the lead: accept the relay; it adds one process per session
-  and a single-instance named pipe that MSYS2 creates and connects at once.)
+  on a Windows host. (The relay alternative was rejected by the lead: MSYS2 pipes are named
+  pipes, spec §4.3. Accepted: Prompt level; a §13.6 entry is proposed to the product owner.)
 
 ### zsh and fish: written, pending (EC2)
 
@@ -163,6 +167,20 @@ misses the deadline** (PowerShell loads its completion machinery on first use).
   event waits for the next `Run`, puts it on the command line and executes it; `fish_preexec` and
   `fish_postexec` write the markers. Expected gaps: fish cannot make the inherited descriptors
   close-on-exec, and its `read` has no timeout, so type-ahead is not discarded.
+* **fish and the channel (lead's question, answered from fish's documented semantics, not run
+  here):** fish has no `exec` redirections and no way to set close-on-exec, so the inherited
+  descriptors stay open in fish and every program it starts inherits them. A redirection on a
+  block, `begin; …; end N<&- M>&-` with the literal numbers, closes them for every command of the
+  block, external programs included (fish applies a block's redirections to its commands' I/O,
+  and the descriptors stay open in fish itself for the kernel's own reads). Costs, to verify on
+  EC2: the command line becomes the wrapped text, so fish's history records the wrapper unless
+  the kernel replaces the entry; `set -l` in the run becomes local to the block (typed at a
+  prompt it is local to the top level); a `return`/`break` behaves as inside a block. Contract
+  tests that decide it: `programs_cannot_reach_the_channel` (POSIX branch: a program started by a
+  run and one started by `config.fish` probe the inherited numbers; today the test pins `live`
+  for fish as the known gap) and `programs_the_shell_starts_and_the_channel` (the host's end).
+  If the wrapping works without visible cost, fish stays Full; otherwise fish's gap is listed
+  like Windows' was, or fish runs at Prompt level.
 
 ## The kernel channel contract (k0)
 
@@ -170,6 +188,17 @@ misses the deadline** (PowerShell loads its completion machinery on first use).
   (`console_pty::anonymous_pipe`: `CreatePipe` / `pipe2`), the shell's ends inherited and nothing
   else (`Pty::spawn_inheriting`); never a named endpoint. Their numbers in
   `CONSOLE_KERNEL_CHANNEL=<from host>,<to host>`.
+* **Rebind (Windows, part of k0):** an inherited handle stays inheritable in the shell, and .NET
+  starts every program with handle inheritance, so without this every program the shell or its
+  profile starts would hold the channel. Sequence: the kernel sends `hello … PID` and `ready` on
+  the first channel (nothing else ever goes there); the host creates a second pair of pipes and
+  hands the shell's ends to process `PID` **not inheritable** (`Pty::hand_over`: `DuplicateHandle`
+  into a process it opens only if `IsProcessInJob` says it is in the session's Job Object), then
+  sends `rebind <from> <to>` and **nothing else** until the kernel answers `rebound` on the new
+  channel; the kernel disposes the first streams (closing the inherited handles); the host closes
+  its ends of the first pipes. Whatever still holds an inherited handle (a program a profile
+  started, a launcher) holds a dead pipe. POSIX kernels never get `rebind` (they close the
+  descriptors for every program instead).
 * **Framing:** one message per line, LF-terminated, at most 1 MiB *(tunable)*; first word names the
   message, fields separated by one space; later versions only append fields (receivers ignore
   extra fields and unknown messages).
@@ -180,9 +209,9 @@ misses the deadline** (PowerShell loads its completion machinery on first use).
   JSON would need a parser in bash, and length-prefixed raw text would need byte-exact reads that
   bash 3/zsh/fish do not share. The leading `=` keeps a field non-empty for shells that split on
   runs of spaces.
-* **Messages:** see `crates/console-kernel/src/message.rs` (host → shell `init`, `run`,
-  `complete`, `is-complete`, `add-history`, `render-prompt`; shell → host `hello`, `ready`,
-  `finished`, `completions`, `completeness`, `prompt`).
+* **Messages:** see `crates/console-kernel/src/message.rs` (host → shell `init`, `rebind`, `run`,
+  `complete`, `is-complete`, `add-history`, `render-prompt`; shell → host `hello` (with the
+  kernel's process id), `rebound`, `ready`, `finished`, `completions`, `completeness`, `prompt`).
 * **Markers:** `ESC ] 7711 ; H;TOKEN ESC \` (hello), `… S;RUN_ID;TOKEN;DISCARDED …` (start),
   `… E;RUN_ID;TOKEN;EXIT …` (end); printable ASCII, about 100 bytes, each written with one write
   of its own (E1 rank 1; BEL accepted by a scanner). 7711 is the number ADR-008 chose and checked
@@ -196,23 +225,34 @@ misses the deadline** (PowerShell loads its completion machinery on first use).
 1. **Full level works for both PowerShells on Windows** through PowerShell's own input loop,
    under the machine's execution policy and Defender, with profiles loading normally. D-02 holds
    for PowerShell.
-2. **Known gap — the channel is inherited by programs a Windows shell starts.** The handles are
-   inheritable in the shell (inherited handles keep the flag), and .NET's `Process.Start` and
-   MSYS2 start every program with handle inheritance. Seen: the host's end of the channel stays
-   open while a program the shell started runs. PowerShell cannot clear the flag without P/Invoke.
-   Impact: such a program could read a `Run` (and its token) or write messages, if it looked for
-   the handle; it does not learn the numbers (the variable is gone) but can probe them. Every
-   same-user process can already duplicate the shell's handles, so this widens nothing beyond the
-   same user. Proposed fix (session engine): after `hello`, the host duplicates both handles into
-   the shell **non-inheritable** (`DuplicateHandle` into the shell process, which it created) and
-   sends `rebind <in> <out>`; the kernel opens the new handles and closes the inherited ones. On
-   POSIX bash closes the descriptors for every run (no gap; pending verification).
+2. **The channel was inherited by programs a Windows shell starts; k0 `rebind` closes that.**
+   The handles stay inheritable in the shell (inherited handles keep the flag), and .NET's
+   `Process.Start` (and MSYS2) start every program with handle inheritance; PowerShell cannot
+   clear the flag without P/Invoke. Before the rebind (round 1, and with the rebind disabled as a
+   negative check) the host's end of the pipe from the shell stayed open, and writing to the
+   shell succeeded, while a program the shell started ran. With the rebind (both PowerShells):
+   * `programs_the_shell_starts_and_the_channel`: after `exit`, while a `ping` the shell started
+     still runs, the host's pipe from the shell ends within 12–16 µs and writing to the shell
+     fails (no other reader or writer).
+   * `programs_cannot_reach_the_channel`: a probe started by the profile (before `hello`, while
+     the handles were inheritable) reports `dead dead absent absent` for the inherited and the
+     new handle numbers (it holds the inherited ends, but their pipes have no other end); a probe
+     started by a run reports `absent` for all four.
+   * Both tests fail without the rebind. No Defender detection.
+   * **The kernel is not always the process the host started:** with PowerShell installed as a
+     .NET tool, the host starts a launcher and the shell is its child (measured: started 12376,
+     kernel 32360). Hence `hello` carries the kernel's process id and `Pty::hand_over` accepts any
+     process of the session's Job Object, checked on the opened process (`IsProcessInJob`), so a
+     reused process id cannot name an outside process. Windows PowerShell runs in the started
+     process.
 3. **Known gap — PSReadLine's history** (its file, read by other terminals' up-arrow) gets neither
    the runs nor `add-history`: PSReadLine creates its history only inside its own `ReadLine`,
    which the kernel replaces, and `AddToHistory`/`GetHistoryItems` throw until then. Engine
-   history (`Get-History`) has every run. Follow-up: the kernel appends to
+   history (`Get-History`) has every run. Follow-up (M1, lead's decision): the kernel appends to
    `(Get-PSReadLineOption).HistorySavePath` itself, with PSReadLine's file format and its file
-   mutex (to be read from PSReadLine's source, BSD-2-Clause).
+   mutex (to be read from PSReadLine's source, BSD-2-Clause), tested only on EC2 or with a
+   test-local `HistorySavePath`. No test on this PC touches the machine user's history file: every
+   session that runs a command is hermetic, and the real-configuration session runs none.
 4. **The first completion misses the 150 ms deadline** (0.6–1.3 s); later ones take 17–33 ms.
    Follow-up: the host sends one warm-up `complete` after `hello`.
 5. **UTF-8 code page (spec §5.8 item 4) is the kernel's job**, not the session host's: only a
@@ -271,10 +311,11 @@ misses the deadline** (PowerShell loads its completion machinery on first use).
 
 ## Not covered here
 
-Linux (bash, zsh, fish, pwsh) and macOS; representative user configurations (prompt themes, heavy
-rc files, `set -o vi`, PSReadLine options, custom completions: EC2 only); `Restricted` and
-`AllSigned` execution policies (no policy switch may be used on this PC); the in-box ConPTY;
-Windows 11; ARM64.
+Linux (bash, zsh, fish, pwsh) and macOS, including the POSIX branch of
+`programs_cannot_reach_the_channel` (written, compile-checked); on an EC2 Windows builder:
+`Restricted` and `AllSigned` execution policies (no policy switch may be used on this PC),
+representative configurations (oh-my-posh and other prompt themes, PSReadLine options, heavy
+profiles, custom completions), and the in-box ConPTY; Windows 11; ARM64.
 
 ## Proposed decision
 
@@ -285,8 +326,12 @@ Windows 11; ARM64.
   mechanisms above, **decision pending EC2 evidence**.
 * **Kernel protocol ADR (K-0):** the channel, framing, text-field encoding, messages, markers
   (OSC 7711, ST), and tokens exactly as in "The kernel channel contract (k0)", plus the `init`
-  message and the hello marker.
-* **Accept the two Windows gaps for M1 with their follow-ups** (rebind for handle inheritance;
-  PSReadLine history file), and the warm-up completion.
+  message and the hello marker, **and the Windows `rebind`** (hello carries the kernel's process
+  id; the host hands the new ends over not inheritable to a process of the session's job, sends
+  nothing but `rebind` until `rebound`, then closes the first pipes).
+* **Accept the PSReadLine history gap for M1** with its follow-up (EC2 or test-local history
+  file only), and the warm-up completion.
+* **fish:** decide between the `begin … end N<&- M>&-` wrapping, a listed gap, and Prompt level
+  on the EC2 evidence of the two channel tests.
 * **Code page 65001 is set by the kernel loop before every run** (Full level); the session
   engine decides the Prompt/Raw mechanism.
