@@ -161,11 +161,12 @@ fn the_wait_doubles_with_every_fruitless_fetch_up_to_a_cap() {
 
 #[test]
 fn nothing_visible_missing_means_no_wake_up() {
-    // The rows arrive another way while the view waits.
+    // The rows arrive another way while the view waits: pushed by the daemon, laid out for
+    // the view's width as a closed block's rows are (contract C-1.4).
     let (mut view, request) = asked();
     view.fetch_failed(ms(100), &request);
     assert!(view.next_wakeup().is_some());
-    let rows = rows_from(1, 1, 1, 0, rows_of(1, 0..8), 8);
+    let rows = at_cols(COLS, rows_from(1, 1, 1, 0, rows_of(1, 0..8), 8));
     view.apply_delta(&delta(1, vec![rows])).unwrap();
     assert_eq!(view.next_wakeup(), None);
     assert!(frames_between(&mut view, ms(100), ms(2_000)).is_empty());

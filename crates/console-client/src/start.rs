@@ -150,135 +150,18 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::mpsc::RecvTimeoutError;
 
-    use console_platform::ipc::{Connection, FrameReader, Listener};
-    use console_protocol::handshake::{accept_hello, hello_ack};
-    use console_protocol::version::DAEMON_SUPPORTED;
-    use console_protocol::{FrameCodec, HandshakeError, ProtocolVersion, RemoteError, pb};
+    use console_platform::ipc::Listener;
+    use console_protocol::{HandshakeError, ProtocolVersion, RemoteError, pb};
     use pb::client_frame::Body as Request;
     use pb::server_frame::Body as Reply;
-    use tokio::io::AsyncWriteExt;
 
     use super::*;
     use crate::client::Tunables;
+    use crate::fake::{
+        Act, FakeDaemon, STEP, Script, ack, after_handshake, connect_with, error, follow, frame,
+        options, unique_channel,
+    };
     use crate::{ClientEvent, DisconnectReason, EVENT_QUEUE_CAPACITY};
-
-    /// Generous: the machine may be busy building.
-    const STEP: Duration = Duration::from_secs(20);
-
-    fn unique_channel(tag: &str) -> Channel {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        Channel::new(format!("t-cl-{tag}-{}-{n}", std::process::id())).expect("valid channel")
-    }
-
-    fn options(channel: &Channel) -> ClientOptions {
-        ClientOptions::new(channel.clone(), pb::ClientKind::Cli)
-    }
-
-    /// What the scripted daemon does with one request.
-    enum Act {
-        /// Write these frames, in order.
-        Send(Vec<pb::ServerFrame>),
-        /// Write these bytes as they are.
-        Raw(Vec<u8>),
-        /// Close the connection.
-        Close,
-        /// Keep the connection open and never answer.
-        Silence,
-    }
-
-    type Script = Arc<dyn Fn(&pb::ClientFrame) -> Act + Send + Sync>;
-
-    /// An in-process stand-in for the daemon that follows a script. It lives on its own
-    /// thread, because the client under test blocks the test's thread.
-    struct FakeDaemon {
-        stop: Option<tokio::sync::oneshot::Sender<()>>,
-        thread: Option<std::thread::JoinHandle<()>>,
-    }
-
-    impl FakeDaemon {
-        fn start(channel: &Channel, script: Script) -> FakeDaemon {
-            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-            let (ready, bound) = std::sync::mpsc::channel();
-            let channel = channel.clone();
-            let thread = std::thread::spawn(move || {
-                let runtime =
-                    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-                runtime.block_on(async move {
-                    let mut listener = Listener::bind(&channel).expect("bind");
-                    ready.send(()).unwrap();
-                    tokio::spawn(async move {
-                        while let Ok(connection) = listener.accept().await {
-                            tokio::spawn(follow(connection, Arc::clone(&script)));
-                        }
-                    });
-                    let _ = stopped.await;
-                });
-            });
-            bound.recv_timeout(STEP).expect("the fake daemon did not bind");
-            FakeDaemon { stop: Some(stop), thread: Some(thread) }
-        }
-    }
-
-    impl Drop for FakeDaemon {
-        fn drop(&mut self) {
-            drop(self.stop.take());
-            if let Some(thread) = self.thread.take() {
-                let _ = thread.join();
-            }
-        }
-    }
-
-    /// The wire form of one frame.
-    fn encode(frame: &pb::ServerFrame) -> Vec<u8> {
-        let mut writer = blocking::FrameWriter::new(Vec::new(), FrameCodec::new());
-        writer.write(frame).expect("encode");
-        writer.get_ref().clone()
-    }
-
-    async fn follow(connection: Connection, script: Script) {
-        let (read_half, mut write_half) = tokio::io::split(connection);
-        let mut reader = FrameReader::new(read_half, FrameCodec::new());
-        while let Ok(Some(frame)) = reader.read::<pb::ClientFrame>().await {
-            let bytes = match script(&frame) {
-                Act::Send(frames) => frames.iter().flat_map(encode).collect(),
-                Act::Raw(bytes) => bytes,
-                Act::Close => return,
-                Act::Silence => std::future::pending().await,
-            };
-            if write_half.write_all(&bytes).await.is_err() {
-                return;
-            }
-        }
-    }
-
-    fn frame(request_id: u64, body: Reply) -> pb::ServerFrame {
-        pb::ServerFrame { request_id, body: Some(body) }
-    }
-
-    fn error(request_id: u64, error: RemoteError) -> Act {
-        Act::Send(vec![frame(request_id, Reply::Error(error.into()))])
-    }
-
-    /// The acknowledgement a real daemon for `channel` would send.
-    fn ack(request: &pb::ClientFrame, channel: &Channel) -> pb::ServerFrame {
-        let Some(Request::Hello(hello)) = &request.body else { panic!("expected a Hello") };
-        let accepted = accept_hello(hello, DAEMON_SUPPORTED).expect("an acceptable Hello");
-        let ack = hello_ack(&accepted, "7.7.7", &["toy.v1"], channel, 4321);
-        frame(request.request_id, Reply::HelloAck(ack))
-    }
-
-    /// A script that shakes hands like a daemon for `channel` and leaves the rest to `rest`.
-    fn after_handshake(
-        channel: &Channel,
-        rest: impl Fn(&pb::ClientFrame) -> Act + Send + Sync + 'static,
-    ) -> Script {
-        let channel = channel.clone();
-        Arc::new(move |request| match &request.body {
-            Some(Request::Hello(_)) => Act::Send(vec![ack(request, &channel)]),
-            _ => rest(request),
-        })
-    }
 
     fn toy_event(seq: u64) -> pb::ServerFrame {
         frame(0, Reply::ToyEvent(pb::ToyEvent { resource_id: Vec::new(), seq, value: seq * 10 }))
@@ -322,13 +205,6 @@ mod tests {
                 _ => Act::Close,
             }),
         )
-    }
-
-    /// Connects with short time limits, so the tests of the limits do not take minutes.
-    fn connect_with(channel: &Channel, tunables: Tunables) -> Client {
-        let stream = blocking::connect(channel).expect("connect");
-        Client::establish_with(stream, &options(channel), Instant::now() + STEP, None, tunables)
-            .expect("handshake")
     }
 
     #[test]

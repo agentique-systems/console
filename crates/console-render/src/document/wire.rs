@@ -12,8 +12,8 @@ use console_protocol::pb;
 
 use super::types::{
     BlockView, ColorData, CursorData, CursorShapeData, MAX_ALT_SCREEN_ROWS, MAX_COMMAND_BYTES,
-    MAX_KIND_ID_BYTES, MAX_PATH_BYTES, MAX_ROW_BYTES, RowData, RunData, Truncated,
-    VerificationLostReason, ViewError,
+    MAX_FALLBACK_TEXT_BYTES, MAX_KIND_ID_BYTES, MAX_PATH_BYTES, MAX_ROW_BYTES, RowData, RunData,
+    Truncated, VerificationLostReason, ViewError,
 };
 
 /// Reads a document id.
@@ -48,6 +48,23 @@ fn clip(text: &str, max: usize) -> (&str, bool) {
     (&text[..end], true)
 }
 
+/// Reads a block's fallback text (contract C-1.5, spec §8.2): `None` when the daemon sent
+/// none. The contract allows 4,096 bytes and no control characters except newline and tab;
+/// a text that does not keep to it is made to: cut to [`MAX_FALLBACK_TEXT_BYTES`] on a
+/// character boundary (before anything else, so that an oversized text costs no more than
+/// the limit), and every other control character is taken out. Returns the text and whether
+/// it is not what was sent.
+pub(super) fn fallback_text(info: &pb::BlockInfo) -> (Option<Box<str>>, bool) {
+    let Some(text) = info.fallback_text.as_deref() else { return (None, false) };
+    let (text, cut) = clip(text, MAX_FALLBACK_TEXT_BYTES);
+    let allowed = |c: char| !c.is_control() || c == '\n' || c == '\t';
+    if text.chars().all(allowed) {
+        return (Some(text.into()), cut);
+    }
+    let clean: String = text.chars().filter(|c| allowed(*c)).collect();
+    (Some(clean.into_boxed_str()), true)
+}
+
 /// Reads a `BlockInfo`. Only an id that is not an id is an error: without it the view
 /// cannot tell which block is meant.
 ///
@@ -59,7 +76,22 @@ fn clip(text: &str, max: usize) -> (&str, bool) {
 ///   marks the block `unreadable`: it is shown as an Error block, with lifecycle
 ///   `Interrupted` and without the contradictory exit status;
 /// - strings over their limits are cut or dropped and flagged in `truncated`.
+///
+/// The fallback text is not part of the `BlockView` (see [`block`]); only its flag is.
+#[cfg(test)]
 pub(super) fn block_view(info: &pb::BlockInfo) -> Result<BlockView, ViewError> {
+    block(info).map(|(view, _)| view)
+}
+
+/// Reads a `BlockInfo` and its fallback text ([`fallback_text`]).
+pub(super) fn block(info: &pb::BlockInfo) -> Result<(BlockView, Option<Box<str>>), ViewError> {
+    let (fallback, changed) = fallback_text(info);
+    let mut view = metadata(info)?;
+    view.truncated.fallback_text = changed;
+    Ok((view, fallback))
+}
+
+fn metadata(info: &pb::BlockInfo) -> Result<BlockView, ViewError> {
     let mut truncated = Truncated::default();
     let mut unreadable = false;
     let lifecycle = lifecycle_from_wire(info.lifecycle).unwrap_or_else(|_| {
@@ -183,6 +215,49 @@ pub(super) fn lost_reason(reason: i32) -> VerificationLostReason {
         // treated like one that gives no reason: the labels are withdrawn all the same.
         Ok(pb::VerificationLostReason::Unspecified | pb::VerificationLostReason::Revoked)
         | Err(_) => VerificationLostReason::Unspecified,
+    }
+}
+
+/// A subscription window (spec §6.5), as the view keeps it and as the wire carries it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Window {
+    /// The newest `n` blocks.
+    Tail(u32),
+    /// A fixed block range, inclusive.
+    Range(BlockId, BlockId),
+}
+
+/// Reads a window. `None` for the empty window: no tail and no block named (the default
+/// message), which a daemon answers when a request names no block it holds (contract C-1.4).
+/// Only an id that is not an id is an error.
+pub(super) fn window(window: &pb::ViewportWindow) -> Result<Option<Window>, ViewError> {
+    if window.follow_tail {
+        return Ok(Some(Window::Tail(window.tail_blocks)));
+    }
+    if window.first_block.is_empty() && window.last_block.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Window::Range(
+        block_id("window.first_block", &window.first_block)?,
+        block_id("window.last_block", &window.last_block)?,
+    )))
+}
+
+/// Writes a window.
+pub(super) fn window_message(window: Window) -> pb::ViewportWindow {
+    match window {
+        Window::Tail(blocks) => pb::ViewportWindow {
+            first_block: Vec::new(),
+            last_block: Vec::new(),
+            follow_tail: true,
+            tail_blocks: blocks,
+        },
+        Window::Range(first, last) => pb::ViewportWindow {
+            first_block: first.to_bytes().to_vec(),
+            last_block: last.to_bytes().to_vec(),
+            follow_tail: false,
+            tail_blocks: 0,
+        },
     }
 }
 

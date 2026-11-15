@@ -13,8 +13,10 @@ use console_input::{
 };
 use gpui::{KeyDownEvent, KeyUpEvent, Keystroke, ModifiersChangedEvent, ScrollDelta};
 
-use super::host::{HostOs, is_control};
-use super::keys::{InputOptions, key_event_from_gpui, key_event_reusing, modifier_key_events};
+use super::host::{HostOs, is_control, is_printable};
+use super::keys::{
+    InputOptions, is_alt_gr, key_event_from_gpui, key_event_reusing, modifier_key_events,
+};
 use super::mouse::{
     ClaimedButtons, PointerAt, WheelRemainder, button_from_gpui, mouse_event_from_gpui,
 };
@@ -98,6 +100,9 @@ pub struct InputState {
     pressed_during_claim: ClaimedButtons,
     /// The cell of the last mouse report, for one motion report per cell.
     last_cell: Option<(u16, u16)>,
+    /// The size of the grid now, in cells, when the owner said ([`Self::set_grid_cells`]):
+    /// a report at [`Self::last_cell`] is clamped to it. `(0, 0)`: no grid.
+    grid_cells: Option<(u16, u16)>,
     wheel: WheelRemainder,
 }
 
@@ -120,6 +125,7 @@ impl InputState {
             buttons_overlapped: false,
             pressed_during_claim: ClaimedButtons::default(),
             last_cell: None,
+            grid_cells: None,
             wheel: WheelRemainder::default(),
         };
         state.set_modes(TerminalModes::default());
@@ -246,7 +252,7 @@ impl InputState {
         let flags = self.modes.kitty_flags;
         let text_cannot_travel =
             flags & kitty_flags::REPORT_ALL_KEYS != 0 && flags & kitty_flags::REPORT_TEXT == 0;
-        let composing_option = key.modifiers.alt && self.modes.option_as_meta == OptionAsMeta::None;
+        let composing_option = key.modifiers.alt && self.option_composes();
         let text_from_a_modifier = key.text.is_some() && (key.alt_gr || composing_option);
         if delivers && text_from_a_modifier && text_cannot_travel {
             self.remember_text_routed(keystroke);
@@ -266,6 +272,43 @@ impl InputState {
         }
         self.forget_text_routed(keystroke);
         Disposition::Handled
+    }
+
+    /// True when Alt (Option) held with a character key composes a character instead of
+    /// acting as Meta: the user's Option-as-Meta setting names no Option key. GPUI does not
+    /// report which Option key is held, so a setting that names one side makes both Meta, as
+    /// in the encoder.
+    fn option_composes(&self) -> bool {
+        self.modes.option_as_meta == OptionAsMeta::None
+    }
+
+    /// True when a press of `keystroke` **types text**: the platform reports printable text
+    /// for it, and what is held with it is at most Shift or a character-producing modifier
+    /// (spec §7.4). False for a chord and for a key that types nothing.
+    ///
+    /// * AltGr on Windows (Control and Alt with a produced character, unless
+    ///   [`InputOptions::altgr_is_text`] is off) types: `AltGr+Q` is `@` on a German layout.
+    /// * Alt or Option types when the Option-as-Meta setting names no Option key
+    ///   (`Option+B` is `∫` on macOS); otherwise it is Meta, and the key is a chord.
+    /// * Control, the platform key (Windows, Command, Super) and Fn make a chord, whatever
+    ///   text the platform reports for it.
+    ///
+    /// It asks about the user's intent, not about the encoding: under a keyboard mode that
+    /// reports every key as an escape sequence, `a` still types text. An owner uses it to
+    /// tell typing from commands for keys that arrive outside the terminal (a key pressed
+    /// on a block header). Space, Enter and Tab are the owner's to judge: Space is text
+    /// here, Enter and Tab are not (their text is a control character).
+    #[must_use]
+    pub fn types_text(&self, keystroke: &Keystroke) -> bool {
+        let text = keystroke.key_char.as_deref();
+        let held = &keystroke.modifiers;
+        if !is_printable(text) || held.platform || held.function {
+            return false;
+        }
+        if is_alt_gr(held, text, self.host, &self.options) {
+            return true;
+        }
+        !held.control && (!held.alt || self.option_composes())
     }
 
     /// A key went up. Reported only where the keyboard mode reports releases, and never for a
@@ -414,7 +457,7 @@ impl InputState {
             self.dead_key_pending = false;
             self.text_routed = [None; TEXT_ROUTED_SLOTS];
             // The release of a held button will not arrive here: the application gets it now.
-            let (cell, modifiers) = (self.last_cell, self.held);
+            let (cell, modifiers) = (self.last_cell_in_grid(), self.held);
             for button in self.claimed.iter() {
                 self.release_claimed(button, cell, &modifiers, out);
             }
@@ -491,6 +534,11 @@ impl InputState {
     /// cell nearest to the pointer; the release of any other button is the owner's and is
     /// never reported.
     ///
+    /// A grid without cells has no nearest cell. The release is then reported at the cell of
+    /// the last report, clamped to the grid the owner last described
+    /// ([`Self::set_grid_cells`]); when that grid has no cells either (the owner took it out
+    /// of the element: the screen went away under a held button), nothing is reported.
+    ///
     /// When this release completes a click that began during a claim, the claimed buttons this
     /// host never names in move events are released to the application as well (rule 2 above).
     /// Those bytes can accompany an event that is otherwise the owner's.
@@ -501,7 +549,7 @@ impl InputState {
         out: &mut Vec<u8>,
     ) -> Disposition {
         let button_id = button_from_gpui(button);
-        let cell = at.grid.nearest_cell(at.position);
+        let cell = at.grid.nearest_cell(at.position).or_else(|| self.last_cell_in_grid());
         let was_claimed = self.claimed.remove(button_id);
         let clicked_during_claim = self.pressed_during_claim.remove(button_id);
         if was_claimed && let Some(cell) = cell {
@@ -516,7 +564,7 @@ impl InputState {
             if clicked_during_claim {
                 let host = self.host;
                 for unseen in self.claimed.iter().filter(|b| !host.names_in_moves(*b)) {
-                    self.release_claimed(unseen, cell.or(self.last_cell), &at.modifiers, out);
+                    self.release_claimed(unseen, cell, &at.modifiers, out);
                 }
             }
         }
@@ -544,7 +592,7 @@ impl InputState {
         let host = self.host;
         let believable = host.tracks_buttons_held_together() || !self.buttons_overlapped;
         if pressed_button.is_none() && believable {
-            let cell = at.grid.nearest_cell(at.position).or(self.last_cell);
+            let cell = at.grid.nearest_cell(at.position).or_else(|| self.last_cell_in_grid());
             for button in self.claimed.iter().filter(|b| host.names_in_moves(*b)) {
                 self.release_claimed(button, cell, &at.modifiers, out);
                 concluded_a_claim = true;
@@ -561,7 +609,11 @@ impl InputState {
             (true, false) => at.grid.cell_at(at.position),
         };
         let Some(cell) = cell else {
-            self.last_cell = None;
+            // A drag over a grid that has lost its cells keeps the cell of its last report,
+            // for its release (see `mouse_up`).
+            if !dragging {
+                self.last_cell = None;
+            }
             let claimed = dragging || concluded_a_claim;
             return if claimed { Disposition::Handled } else { Disposition::Unhandled };
         };
@@ -573,6 +625,26 @@ impl InputState {
             encode_mouse(&event, &self.modes, out);
         }
         Disposition::Handled
+    }
+
+    /// Tells the state the size of the grid now, in cells (spec §5.7); `0` in either
+    /// direction: there is no grid. A report that has no pointer position of its own (a
+    /// release after the grid lost its cells, the releases on a focus loss) is made at the
+    /// cell of the last report, clamped to this size, and not at all without a grid. Until
+    /// this is called the cell of the last report is used as it is.
+    pub fn set_grid_cells(&mut self, cols: u16, rows: u16) {
+        self.grid_cells = Some((cols, rows));
+    }
+
+    /// The cell of the last report inside the grid the owner last described: clamped to it,
+    /// or `None` when that grid has no cells.
+    fn last_cell_in_grid(&self) -> Option<(u16, u16)> {
+        let (col, row) = self.last_cell?;
+        match self.grid_cells {
+            None => Some((col, row)),
+            Some((0, _) | (_, 0)) => None,
+            Some((cols, rows)) => Some((col.min(cols - 1), row.min(rows - 1))),
+        }
     }
 
     /// With no claim left, what happened during the last one no longer matters.

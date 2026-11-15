@@ -42,7 +42,7 @@ use std::rc::Rc;
 
 use console_input::{MouseMode, TerminalModes};
 use console_ui::input::{
-    DEFAULT_ID, DEFAULT_LABEL, HostOs, InputRequest, PasteRisk, TerminalInput,
+    DEFAULT_ID, DEFAULT_LABEL, HostOs, InputKind, InputRequest, PasteRisk, TerminalInput,
 };
 use gpui::{
     App, ClipboardEntry, ClipboardItem, Element, ElementId, FocusHandle, InputHandler, KeyBinding,
@@ -208,7 +208,7 @@ impl Fixture {
         let mut bytes = Vec::new();
         for request in self.take() {
             match request {
-                InputRequest::Send(chunk) => {
+                InputRequest::Send { bytes: chunk, .. } => {
                     assert!(!chunk.is_empty(), "an empty send");
                     bytes.extend(chunk);
                 }
@@ -217,6 +217,11 @@ impl Fixture {
         }
         String::from_utf8(bytes).expect("these tests send UTF-8 only")
     }
+}
+
+/// The request that sends `bytes` of `kind`.
+fn send(kind: InputKind, bytes: impl AsRef<[u8]>) -> InputRequest {
+    InputRequest::Send { kind, bytes: bytes.as_ref().to_vec() }
 }
 
 fn keystroke(key: &str, key_char: Option<&str>) -> Keystroke {
@@ -245,7 +250,7 @@ const NO_BUTTON: Option<MouseButton> = None;
 fn a_plain_character_is_sent_exactly_once(cx: &mut TestAppContext) {
     let mut t = Fixture::focused(cx, WIN, TerminalModes::default());
     t.press(keystroke("a", Some("a")));
-    assert_eq!(t.take(), [InputRequest::Send(b"a".to_vec())], "one request, one byte");
+    assert_eq!(t.take(), [send(InputKind::Text, b"a")], "one request, one byte");
 
     // The whole pipeline of the test platform: `simulate_keystrokes` fills in the text.
     t.cx.simulate_keystrokes("l s space - l shift-a enter");
@@ -260,7 +265,7 @@ fn a_key_that_the_keyboard_mode_encodes_is_sent_exactly_once(cx: &mut TestAppCon
     t.press(keystroke("a", Some("a")));
     assert_eq!(
         t.take(),
-        [InputRequest::Send(b"\x1b[97u".to_vec())],
+        [send(InputKind::Key, b"\x1b[97u")],
         "the key-down was stopped, so its text never reached the input handler"
     );
     t.cx.simulate_event(KeyUpEvent { keystroke: keystroke("a", None) });
@@ -269,7 +274,7 @@ fn a_key_that_the_keyboard_mode_encodes_is_sent_exactly_once(cx: &mut TestAppCon
     // The modes follow the session: back to legacy, the same key is plain text again.
     t.set_modes(TerminalModes::default());
     t.press(keystroke("a", Some("a")));
-    assert_eq!(t.take(), [InputRequest::Send(b"a".to_vec())]);
+    assert_eq!(t.take(), [send(InputKind::Text, b"a")]);
     t.set_modes(TerminalModes { app_cursor: true, ..TerminalModes::default() });
     t.cx.simulate_keystrokes("up");
     assert_eq!(t.sent(), "\x1bOA");
@@ -297,22 +302,22 @@ fn altgr_types_its_character_once(cx: &mut TestAppContext) {
     alt_gr_q.modifiers.control = true;
     alt_gr_q.modifiers.alt = true;
     t.press(alt_gr_q.clone());
-    assert_eq!(t.take(), [InputRequest::Send(b"@".to_vec())]);
+    assert_eq!(t.take(), [send(InputKind::Text, b"@")]);
     // STATUS F-14: also when the application asked for every key as an escape sequence
     // without asking for the text.
     t.set_modes(kitty(8));
     t.press(alt_gr_q.clone());
-    assert_eq!(t.take(), [InputRequest::Send(b"@".to_vec())]);
+    assert_eq!(t.take(), [send(InputKind::Text, b"@")]);
     t.set_modes(kitty(8 | 16));
     t.press(alt_gr_q);
-    assert_eq!(t.take(), [InputRequest::Send(b"\x1b[113;;64u".to_vec())]);
+    assert_eq!(t.take(), [send(InputKind::Key, b"\x1b[113;;64u")]);
     // Control+Alt+Q on a layout without AltGr is a chord.
     let mut chord = keystroke("q", None);
     chord.modifiers.control = true;
     chord.modifiers.alt = true;
     t.set_modes(TerminalModes::default());
     t.press(chord);
-    assert_eq!(t.take(), [InputRequest::Send(b"\x1b\x11".to_vec())]);
+    assert_eq!(t.take(), [send(InputKind::Key, b"\x1b\x11")]);
 }
 
 #[gpui::test]
@@ -325,7 +330,7 @@ fn a_windows_dead_key_sequence_sends_the_composed_character_once(cx: &mut TestAp
         assert_eq!(t.take(), [], "the dead key alone sends nothing");
         // The base letter: `key_char` is already the composed character.
         t.press(keystroke("e", Some("é")));
-        assert_eq!(t.take(), [InputRequest::Send("é".as_bytes().to_vec())]);
+        assert_eq!(t.take(), [send(InputKind::Text, "é")]);
         t.cx.simulate_event(KeyUpEvent { keystroke: keystroke("e", None) });
         assert_eq!(t.take(), [], "no release for a key that was text");
     }
@@ -366,7 +371,7 @@ fn an_ime_composition_sends_only_the_committed_text(cx: &mut TestAppContext) {
             assert_eq!(t.preedit().as_deref(), Some("かん"));
 
             t.ime(|h, window, cx| h.replace_text_in_range(None, "漢", window, cx));
-            assert_eq!(t.take(), [InputRequest::Send("漢".as_bytes().to_vec())], "{host:?}");
+            assert_eq!(t.take(), [send(InputKind::Text, "漢")], "{host:?}");
             assert_eq!(t.preedit(), None);
             assert_eq!(t.ime(|h, window, cx| h.marked_text_range(window, cx)), None);
             // Keys are keys again.
@@ -387,7 +392,7 @@ fn a_commit_through_the_registered_handler_ends_the_composition(cx: &mut TestApp
     assert_eq!(t.take(), []);
     assert_eq!(t.preedit().as_deref(), Some("´"));
     t.press(keystroke("eacute", Some("é")));
-    assert_eq!(t.take(), [InputRequest::Send("é".as_bytes().to_vec())]);
+    assert_eq!(t.take(), [send(InputKind::Text, "é")]);
     assert_eq!(t.preedit(), None);
 }
 
@@ -426,7 +431,7 @@ fn unmarking_commits_the_preedit_on_macos(cx: &mut TestAppContext) {
     let mut t = Fixture::focused(cx, HostOs::MacOs, TerminalModes::default());
     t.ime(|h, window, cx| h.replace_and_mark_text_in_range(None, "にほん", None, window, cx));
     t.ime(|h, window, cx| h.unmark_text(window, cx));
-    assert_eq!(t.take(), [InputRequest::Send("にほん".as_bytes().to_vec())]);
+    assert_eq!(t.take(), [send(InputKind::Text, "にほん")]);
     assert_eq!(t.preedit(), None);
     t.ime(|h, window, cx| h.unmark_text(window, cx));
     assert_eq!(t.take(), [], "nothing marked, nothing sent");
@@ -501,7 +506,7 @@ fn paste_from_the_clipboard(cx: &mut TestAppContext) {
 
     t.cx.write_to_clipboard(ClipboardItem::new_string("ls -la".to_owned()));
     t.owner(|owner, window, cx| owner.input.paste_clipboard(window, cx));
-    assert_eq!(t.take(), [InputRequest::Send(b"ls -la".to_vec())]);
+    assert_eq!(t.take(), [send(InputKind::Paste, b"ls -la")]);
 
     // Bracketed paste follows mode 2004.
     t.set_modes(TerminalModes { bracketed_paste: true, ..TerminalModes::default() });
@@ -534,7 +539,7 @@ fn a_multi_line_paste_asks_first_and_sends_nothing_until_confirmed(cx: &mut Test
     );
     // The user agrees.
     t.owner(|owner, window, cx| owner.input.paste(text, true, window, cx));
-    assert_eq!(t.take(), [InputRequest::Send(b"echo one\recho two\r".to_vec())]);
+    assert_eq!(t.take(), [send(InputKind::Paste, b"echo one\recho two\r")]);
     // The user declines: the owner simply does not call `paste` again. Nothing is pending.
     t.cx.simulate_keystrokes("a");
     assert_eq!(t.sent(), "a");
@@ -563,10 +568,7 @@ fn a_large_paste_arrives_complete(cx: &mut TestAppContext) {
     assert_eq!(sent.len(), text.len() + 12, "the payload and the two markers");
     assert_eq!(sent, format!("\x1b[200~{}\x1b[201~", text.replace('\n', "\r")));
     t.cx.simulate_keystrokes("a up");
-    assert_eq!(
-        t.take(),
-        [InputRequest::Send(b"a".to_vec()), InputRequest::Send(b"\x1b[A".to_vec())]
-    );
+    assert_eq!(t.take(), [send(InputKind::Text, b"a"), send(InputKind::Key, b"\x1b[A")]);
 }
 
 #[gpui::test]
@@ -574,7 +576,7 @@ fn the_keyboards_copy_and_paste_keys(cx: &mut TestAppContext) {
     let mut t = Fixture::focused(cx, HostOs::Linux, TerminalModes::default());
     t.cx.write_to_clipboard(ClipboardItem::new_string("pasted".to_owned()));
     t.key_down_only(keystroke("paste", None), false);
-    assert_eq!(t.take(), [InputRequest::Send(b"pasted".to_vec())]);
+    assert_eq!(t.take(), [send(InputKind::Paste, b"pasted")]);
     t.key_down_only(keystroke("copy", None), false);
     assert_eq!(t.take(), [InputRequest::CopySelection]);
     // A platform-initiated paste arrives through the input handler.
@@ -698,6 +700,280 @@ fn motion_is_reported_once_per_cell(cx: &mut TestAppContext) {
     assert_eq!(t.sent(), "\x1b[<35;9;3M");
 }
 
+// ---- the grid's origin (WP M1-22) --------------------------------------------------------------
+
+/// The middle of cell `(column, row)` of a grid of 10 × 20 cells whose cell (0, 0) is at
+/// `origin` inside the element at (100, 50).
+fn cell_from(origin: Point<Pixels>, column: u16, row: u16) -> Point<Pixels> {
+    point(
+        px(105.) + origin.x + px(10. * f32::from(column)),
+        px(60.) + origin.y + px(20. * f32::from(row)),
+    )
+}
+
+impl Fixture {
+    /// A click with the left button at `position`.
+    fn click(&mut self, position: Point<Pixels>, modifiers: Modifiers) {
+        self.cx.simulate_mouse_down(position, MouseButton::Left, modifiers);
+        self.cx.simulate_mouse_up(position, MouseButton::Left, modifiers);
+    }
+
+    /// Gives the terminal a grid of 20 × 5 cells of 10 × 20 pixels at `origin`.
+    fn small_grid_at(&mut self, origin: Option<Point<Pixels>>) {
+        self.owner(|owner, _, _| {
+            owner.input.set_grid(size(px(10.), px(20.)), 20, 5);
+            owner.input.set_grid_origin(origin);
+        });
+    }
+}
+
+#[gpui::test]
+fn mouse_cells_count_from_the_grid_origin(cx: &mut TestAppContext) {
+    let mut t = Fixture::open(cx, WIN, mouse(MouseMode::AnyEvent));
+    let none = Modifiers::none();
+    // At the element's corner, inside it, and at a fraction of a pixel near its far corner
+    // (the grid ends 3 pixels above the element's bottom edge).
+    for origin in [point(px(0.), px(0.)), point(px(30.), px(100.)), point(px(555.5), px(377.))] {
+        t.small_grid_at(Some(origin));
+        t.click(cell_from(origin, 0, 0), none);
+        t.click(cell_from(origin, 19, 4), none);
+        t.click(cell_from(origin, 7, 2), none);
+        assert_eq!(
+            t.sent(),
+            "\x1b[<0;1;1M\x1b[<0;1;1m\x1b[<0;20;5M\x1b[<0;20;5m\x1b[<0;8;3M\x1b[<0;8;3m",
+            "origin {origin:?}"
+        );
+        // The grid's edges: the last fraction of a pixel inside is a cell; the first
+        // outside, though still in the element, is not, and the owner gets it.
+        let inside = [
+            cell_from(origin, 19, 0) + point(px(4.9), px(0.)),
+            cell_from(origin, 0, 4) + point(px(0.), px(9.9)),
+            cell_from(origin, 0, 0) - point(px(5.), px(10.)),
+        ];
+        for position in inside {
+            t.click(position, none);
+        }
+        assert_eq!(
+            t.sent(),
+            "\x1b[<0;20;1M\x1b[<0;20;1m\x1b[<0;1;5M\x1b[<0;1;5m\x1b[<0;1;1M\x1b[<0;1;1m",
+            "origin {origin:?}"
+        );
+        let clicks = t.owner(|owner, _, _| owner.clicks.get());
+        let outside = [
+            cell_from(origin, 19, 0) + point(px(5.1), px(0.)),
+            cell_from(origin, 0, 4) + point(px(0.), px(10.1)),
+            cell_from(origin, 0, 0) - point(px(0.), px(10.1)),
+            cell_from(origin, 0, 0) - point(px(5.1), px(0.)),
+        ];
+        let in_element = |p: Point<Pixels>| {
+            p.x >= px(100.) && p.x < px(900.) && p.y >= px(50.) && p.y < px(530.)
+        };
+        let owners = outside.iter().filter(|p| in_element(**p)).count();
+        for position in outside {
+            t.click(position, none);
+            t.cx.simulate_mouse_move(position, NO_BUTTON, none);
+            t.cx.simulate_event(scroll(position, 1., none));
+        }
+        assert_eq!(t.take(), [], "no report outside the grid, origin {origin:?}");
+        assert_eq!(t.owner(|owner, _, _| owner.clicks.get()), clicks + owners);
+    }
+}
+
+/// A grid whose first rows are above the element (a screen partly scrolled out of a list):
+/// the rows in the element name their own cells; the rows above it are not the element's.
+#[gpui::test]
+fn a_grid_that_starts_above_the_element_keeps_its_rows(cx: &mut TestAppContext) {
+    let mut t = Fixture::open(cx, WIN, mouse(MouseMode::ButtonEvent));
+    let none = Modifiers::none();
+    // Three and a half rows above the element's top edge.
+    let origin = point(px(0.), px(-70.));
+    t.small_grid_at(Some(origin));
+    t.click(cell_from(origin, 2, 4), none);
+    assert_eq!(t.sent(), "\x1b[<0;3;5M\x1b[<0;3;5m");
+    // Row 3 is half in the element: its lower half is.
+    t.click(cell_from(origin, 2, 3) + point(px(0.), px(5.)), none);
+    assert_eq!(t.sent(), "\x1b[<0;3;4M\x1b[<0;3;4m");
+    // Rows 0 to 2, and the upper half of row 3, are outside the element.
+    for position in [cell_from(origin, 2, 1), cell_from(origin, 2, 3) - point(px(0.), px(5.))] {
+        t.click(position, none);
+    }
+    assert_eq!(t.take(), []);
+}
+
+/// No grid in the element (`None`): nothing is reported in any mode, and the owner gets
+/// every event.
+#[gpui::test]
+fn without_a_grid_the_mouse_is_the_owners(cx: &mut TestAppContext) {
+    let mut t = Fixture::open(cx, WIN, mouse(MouseMode::AnyEvent));
+    let none = Modifiers::none();
+    t.owner(|owner, _, _| owner.input.set_grid_origin(None));
+    t.click(cell(2, 3), none);
+    t.cx.simulate_mouse_move(cell(4, 4), NO_BUTTON, none);
+    t.cx.simulate_event(scroll(cell(4, 4), 1., none));
+    assert_eq!(t.take(), []);
+    assert_eq!(t.owner(|owner, _, _| (owner.clicks.get(), owner.scrolls.get())), (1, 1));
+    // Back in the element at its corner: reported again.
+    t.owner(|owner, _, _| owner.input.set_grid_origin(Some(Point::default())));
+    t.click(cell(2, 3), none);
+    assert_eq!(t.sent(), "\x1b[<0;3;4M\x1b[<0;3;4m");
+}
+
+/// A drag that leaves the grid is followed at its nearest cell; a grid that changes size
+/// under the held button (a resize) is followed in its new cells; a grid that goes away
+/// (the screen scrolled out of the list) reports nothing more, and the release is reported
+/// at the last cell reported.
+#[gpui::test]
+fn a_drag_follows_the_grid_through_a_resize_and_its_loss(cx: &mut TestAppContext) {
+    let mut t = Fixture::open(cx, WIN, mouse(MouseMode::ButtonEvent));
+    let none = Modifiers::none();
+    let origin = point(px(30.), px(100.));
+    t.small_grid_at(Some(origin));
+    t.cx.simulate_mouse_down(cell_from(origin, 2, 2), MouseButton::Left, none);
+    assert_eq!(t.sent(), "\x1b[<0;3;3M");
+    // Out of the grid to the right, and above the element.
+    t.cx.simulate_mouse_move(point(px(850.), cell_from(origin, 0, 2).y), MouseButton::Left, none);
+    t.cx.simulate_mouse_move(point(px(140.), px(20.)), MouseButton::Left, none);
+    assert_eq!(t.sent(), "\x1b[<32;20;3M\x1b[<32;2;1M");
+    // A resize under the held button: 10 × 3 cells.
+    t.owner(|owner, _, _| owner.input.set_grid(size(px(10.), px(20.)), 10, 3));
+    t.cx.simulate_mouse_move(point(px(850.), cell_from(origin, 0, 4).y), MouseButton::Left, none);
+    assert_eq!(t.sent(), "\x1b[<32;10;3M", "the nearest cell of the new grid");
+    // The grid goes away: the drag and its release report nothing more, and the release is
+    // still not the owner's (it never saw the press).
+    t.owner(|owner, _, _| owner.input.set_grid_origin(None));
+    t.cx.simulate_mouse_move(cell(1, 1), MouseButton::Left, none);
+    assert_eq!(t.take(), []);
+    t.cx.simulate_mouse_up(cell(1, 1), MouseButton::Left, none);
+    assert_eq!(t.take(), [], "no cell to name: no report");
+    assert_eq!(t.owner(|owner, _, _| (owner.clicks.get(), owner.ups.get())), (0, 0));
+}
+
+/// A release the program is owed without a position of its own (the terminal loses the
+/// focus under a held button) is clamped to the grid as it is now, after a shrink.
+#[gpui::test]
+fn a_release_after_a_shrink_names_a_cell_of_the_new_grid(cx: &mut TestAppContext) {
+    let mut t = Fixture::focused(cx, WIN, mouse(MouseMode::ButtonEvent));
+    let none = Modifiers::none();
+    let origin = point(px(30.), px(100.));
+    t.small_grid_at(Some(origin));
+    t.cx.simulate_mouse_down(cell_from(origin, 19, 4), MouseButton::Left, none);
+    assert_eq!(t.sent(), "\x1b[<0;20;5M");
+    // The screen shrinks to 10 × 3 under the held button; then the focus goes.
+    t.owner(|owner, _, _| owner.input.set_grid(size(px(10.), px(20.)), 10, 3));
+    t.cx.update(|window, cx| window.blur(cx));
+    t.draw();
+    assert_eq!(t.take(), [send(InputKind::Focus, b"\x1b[<0;10;3m")], "clamped to the new grid");
+
+    // Without a grid at all, the same release names no cell and is not sent.
+    t.focus();
+    t.take();
+    t.cx.simulate_mouse_down(cell_from(origin, 4, 1), MouseButton::Left, none);
+    assert_eq!(t.sent(), "\x1b[<0;5;2M");
+    t.owner(|owner, _, _| owner.input.set_grid_origin(None));
+    t.cx.update(|window, cx| window.blur(cx));
+    t.draw();
+    assert_eq!(t.take(), []);
+}
+
+// ---- input kinds (WP M1-22) ----------------------------------------------------------------------
+
+/// Every send says what made it: a key, committed text, a paste, the mouse, or the
+/// terminal's own report of a focus change. The bytes are as before.
+#[gpui::test]
+fn every_send_says_what_made_it(cx: &mut TestAppContext) {
+    let modes = TerminalModes {
+        focus_events: true,
+        mouse: MouseMode::ButtonEvent,
+        mouse_sgr: true,
+        ..TerminalModes::default()
+    };
+    let mut t = Fixture::open(cx, WIN, modes);
+    t.focus();
+    assert_eq!(t.take(), [send(InputKind::Focus, b"\x1b[I")]);
+    t.cx.simulate_keystrokes("up ctrl-c");
+    assert_eq!(t.take(), [send(InputKind::Key, b"\x1b[A"), send(InputKind::Key, b"\x03")]);
+    t.press(keystroke("a", Some("a")));
+    assert_eq!(t.take(), [send(InputKind::Text, b"a")], "a typed character is text");
+    t.ime(|h, window, cx| h.replace_text_in_range(None, "漢字", window, cx));
+    assert_eq!(t.take(), [send(InputKind::Text, "漢字")], "an input method's commit");
+    t.owner(|owner, window, cx| owner.input.paste("ls", false, window, cx));
+    assert_eq!(t.take(), [send(InputKind::Paste, b"ls")]);
+    t.cx.simulate_mouse_down(cell(1, 1), MouseButton::Left, Modifiers::none());
+    t.cx.simulate_mouse_move(cell(2, 1), MouseButton::Left, Modifiers::none());
+    assert_eq!(
+        t.take(),
+        [send(InputKind::Mouse, b"\x1b[<0;2;2M"), send(InputKind::Mouse, b"\x1b[<32;3;2M")]
+    );
+    t.cx.simulate_event(scroll(cell(2, 1), 1., Modifiers::none()));
+    assert_eq!(t.take(), [send(InputKind::Mouse, b"\x1b[<64;3;2M")]);
+    // The focus goes while the button is held: the release the terminal owes the program
+    // and the focus report are one send of the focus change.
+    t.cx.update(|window, cx| window.blur(cx));
+    t.draw();
+    let requests = t.take();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    let InputRequest::Send { kind, bytes } = &requests[0] else { panic!("{requests:?}") };
+    assert_eq!(*kind, InputKind::Focus);
+    assert!(bytes.ends_with(b"\x1b[O") && bytes.starts_with(b"\x1b[<0;3;2m"), "{bytes:?}");
+}
+
+// ---- tab stop (WP M1-22) -------------------------------------------------------------------------
+
+/// A terminal followed by two controls of the owner that are tab stops.
+struct Stops {
+    input: TerminalInput,
+    controls: [FocusHandle; 2],
+}
+
+impl Render for Stops {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().child(self.input.element(div().w(px(100.)).h(px(40.)))).children(
+            self.controls.iter().enumerate().map(|(index, focus)| {
+                div().id(("control", index)).track_focus(focus).w(px(40.)).h(px(20.))
+            }),
+        )
+    }
+}
+
+#[gpui::test]
+fn the_terminal_is_a_tab_stop_when_the_owner_says_so(cx: &mut TestAppContext) {
+    for tab_stop in [false, true] {
+        let window = cx.add_window(|_, cx| {
+            let mut input = TerminalInput::for_host(cx, WIN, |_, _, _| {});
+            input.set_tab_stop(tab_stop);
+            Stops { input, controls: [(); 2].map(|()| cx.focus_handle().tab_stop(true)) }
+        });
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        // The tab order is the order of the last frame.
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+        let (terminal, controls) = window
+            .read_with(&cx, |stops, _| (stops.input.focus_handle(), stops.controls.clone()))
+            .unwrap();
+        let step = |cx: &mut VisualTestContext, from: &FocusHandle, forward: bool| {
+            cx.update(|window, cx| {
+                window.focus(from, cx);
+                if forward {
+                    window.focus_next(cx)
+                } else {
+                    window.focus_prev(cx)
+                }
+                window.focused(cx)
+            })
+        };
+        let before_first = step(&mut cx, &controls[0], false);
+        let after_last = step(&mut cx, &controls[1], true);
+        if tab_stop {
+            assert_eq!(before_first, Some(terminal.clone()), "Shift+Tab lands on the terminal");
+            assert_eq!(after_last, Some(terminal.clone()), "Tab from the last control");
+            assert_eq!(step(&mut cx, &terminal, true), Some(controls[0].clone()));
+        } else {
+            assert_eq!(before_first, Some(controls[1].clone()), "it wraps past the terminal");
+            assert_eq!(after_last, Some(controls[0].clone()));
+        }
+    }
+}
+
 // ---- focus -------------------------------------------------------------------------------------
 
 fn focus_events() -> TerminalModes {
@@ -711,7 +987,7 @@ fn focus_is_reported_exactly_once_per_change(cx: &mut TestAppContext) {
     assert_eq!(t.take(), [], "an active window with the focus elsewhere");
 
     t.focus();
-    assert_eq!(t.take(), [InputRequest::Send(b"\x1b[I".to_vec())], "one focus-in");
+    assert_eq!(t.take(), [send(InputKind::Focus, b"\x1b[I")], "one focus-in");
     // More frames, more keys: no more reports.
     t.draw();
     t.draw();
@@ -721,18 +997,18 @@ fn focus_is_reported_exactly_once_per_change(cx: &mut TestAppContext) {
     t.cx.update(|window, cx| window.blur(cx));
     t.draw();
     t.draw();
-    assert_eq!(t.take(), [InputRequest::Send(b"\x1b[O".to_vec())], "one focus-out");
+    assert_eq!(t.take(), [send(InputKind::Focus, b"\x1b[O")], "one focus-out");
 
     // The window is deactivated and activated again while the terminal has the focus.
     t.focus();
     assert_eq!(t.sent(), "\x1b[I");
     t.cx.deactivate_window();
     t.draw();
-    assert_eq!(t.take(), [InputRequest::Send(b"\x1b[O".to_vec())], "the window lost the focus");
+    assert_eq!(t.take(), [send(InputKind::Focus, b"\x1b[O")], "the window lost the focus");
     t.cx.update(|window, _| window.activate_window());
     t.draw();
     t.draw();
-    assert_eq!(t.take(), [InputRequest::Send(b"\x1b[I".to_vec())]);
+    assert_eq!(t.take(), [send(InputKind::Focus, b"\x1b[I")]);
 }
 
 #[gpui::test]
@@ -787,11 +1063,11 @@ fn a_terminal_that_appears_focused_reports_focus_once(cx: &mut TestAppContext) {
     for _ in 0..3 {
         t.draw();
     }
-    assert_eq!(*log.borrow(), [InputRequest::Send(b"\x1b[I".to_vec())]);
+    assert_eq!(*log.borrow(), [send(InputKind::Focus, b"\x1b[I")]);
     // And the change after that is reported as usual.
     t.cx.update(|window, cx| window.blur(cx));
     t.draw();
-    assert_eq!(log.borrow().last(), Some(&InputRequest::Send(b"\x1b[O".to_vec())));
+    assert_eq!(log.borrow().last(), Some(&send(InputKind::Focus, b"\x1b[O")));
     assert_eq!(log.borrow().len(), 2);
 }
 
