@@ -448,10 +448,11 @@ pub(super) fn expected_row(row: &Row) -> RowData {
     }
 }
 
-fn expected_cursor(row: u64, state: &CursorState) -> CursorData {
+fn expected_cursor(row: u64, screen_first_row: Option<u64>, state: &CursorState) -> CursorData {
     CursorData {
         col: u32::from(state.col),
         row,
+        screen_first_row,
         shape: match state.shape {
             CursorShape::Block => CursorShapeData::Block,
             CursorShape::Bar => CursorShapeData::Bar,
@@ -504,10 +505,10 @@ pub(super) fn assert_converged(client: &Client, source: &mut dyn DocumentSource,
             assert_eq!(block.line_count, facts.line_count, "{at}");
             assert_eq!(block.updated_at, facts.updated_at, "{at}");
         }
-        let holds = cursor.filter(|(holder, ..)| *holder == id);
+        let holds = cursor.filter(|cursor| cursor.block == id);
         assert_eq!(
             block.cursor,
-            holds.map(|(_, row, state)| expected_cursor(row, &state)),
+            holds.map(|cursor| expected_cursor(cursor.row, cursor.screen_first_row, &cursor.state)),
             "{at}: cursor"
         );
         // No row in memory is stale, on screen or not.
@@ -520,11 +521,11 @@ pub(super) fn assert_converged(client: &Client, source: &mut dyn DocumentSource,
         }
         assert_eq!(view.row(id, row_count), None, "{at}: a row past the end");
     }
-    assert_eq!(view.cursor_block(), cursor.map(|(holder, ..)| holder), "{who:?}: cursor block");
+    assert_eq!(view.cursor_block(), cursor.map(|cursor| cursor.block), "{who:?}: cursor block");
     // And by what the stream said in so many words: no block that lost the cursor was left
     // claiming it (contract C-1.2), whether or not the view would show that.
     let claimed: Vec<&Vec<u8>> = client.cursors.iter().collect();
-    let holder = cursor.map(|(holder, ..)| holder.to_bytes().to_vec());
+    let holder = cursor.map(|cursor| cursor.block.to_bytes().to_vec());
     assert_eq!(claimed, holder.iter().collect::<Vec<_>>(), "{who:?}: blocks that claim the cursor");
     match (view.alt_screen(), source.alt_screen()) {
         (None, None) => {}
@@ -532,7 +533,8 @@ pub(super) fn assert_converged(client: &Client, source: &mut dyn DocumentSource,
             assert_eq!((held.cols, held.rows), (u32::from(alt.cols), alt.rows.len() as u32));
             let expected: Vec<RowData> = alt.rows.iter().map(expected_row).collect();
             assert_eq!(held.grid, expected, "{who:?}: alt screen rows");
-            let cursor = alt.cursor.map(|state| expected_cursor(u64::from(state.row), &state));
+            let cursor =
+                alt.cursor.map(|state| expected_cursor(u64::from(state.row), None, &state));
             assert_eq!(held.cursor, cursor, "{who:?}: alt screen cursor");
         }
         (held, alt) => {

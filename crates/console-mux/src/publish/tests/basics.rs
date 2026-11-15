@@ -909,6 +909,106 @@ fn the_cursor_is_taken_from_one_block_before_it_is_given_to_another_delta_by_del
     assert_eq!((rows.block_id.as_slice(), rows.cursor.is_some()), (&first.to_bytes()[..], false));
 }
 
+/// Every cursor in what was sent to `subscriber`, in order: its block, row, and first row of
+/// the live screen. Snapshot pages and deltas.
+fn cursors_sent(
+    out: &[super::Outbound],
+    subscriber: super::SubscriberId,
+) -> Vec<(Vec<u8>, u64, Option<u64>)> {
+    let of = |block: &[u8], cursor: Option<&pb::Cursor>| {
+        cursor.map(|cursor| (block.to_vec(), cursor.row, cursor.screen_first_row))
+    };
+    let mut cursors = Vec::new();
+    for page in super::pages_for(out, subscriber) {
+        cursors
+            .extend(page.blocks.iter().filter_map(|info| of(&info.block_id, info.cursor.as_ref())));
+    }
+    for delta in deltas_for(out, subscriber) {
+        for op in ops(delta) {
+            cursors.extend(match op {
+                Op::BlockOpened(opened) => {
+                    opened.block.as_ref().and_then(|info| of(&info.block_id, info.cursor.as_ref()))
+                }
+                Op::BlockChanged(info) => of(&info.block_id, info.cursor.as_ref()),
+                Op::Rows(rows) => of(&rows.block_id, rows.cursor.as_ref()),
+                _ => None,
+            });
+        }
+    }
+    cursors
+}
+
+#[test]
+fn every_cursor_sent_says_where_the_live_screen_begins() {
+    // Contract C-1.6: snapshot pages, `rows` ops, and block metadata carry the row at which
+    // the cursor's block's live screen begins, at the PTY width like the row, and never past
+    // the row. A source that says something past it, or nothing, sends nothing.
+    let mut stage = Stage::new(40, 8, PublisherLimits::default());
+    let mut client = Client::new(1, stage.document(), 20);
+    let block = stage.source.open(BlockKind::GenericOutput, None);
+    let lines: Vec<String> = (0..12).map(|n| format!("line {n}")).collect();
+    stage.source.print(block, &lines.iter().map(String::as_str).collect::<Vec<_>>());
+    // The cursor on the last row of a full screen of 8: it begins at row 4.
+    stage.source.cursor_at(block, 11, 0);
+    stage.publish();
+    let bytes = block.to_bytes().to_vec();
+
+    // The snapshot page.
+    let id = super::SubscriberId(2);
+    let request = stage.subscribe_request(0, 20, 8);
+    stage
+        .publisher
+        .subscribe(&mut stage.source, id, 1, &request, stage.now, &mut stage.out)
+        .unwrap();
+    assert_eq!(cursors_sent(&stage.out, id), [(bytes.clone(), 11, Some(4))]);
+    stage.run(&mut [&mut client]);
+    stage.assert_converged(&mut client);
+    let view = client.view.cursor(block).map(|cursor| (cursor.row, cursor.screen_first_row));
+    assert_eq!(view, Some((11, Some(4))), "a client at another width gets PTY-width rows");
+
+    // A `rows` op: output scrolls the screen down by two rows.
+    stage.source.print(block, &["line 12", "line 13"]);
+    stage.source.cursor_at(block, 13, 2);
+    stage.publish();
+    assert_eq!(cursors_sent(&stage.out, id), [(bytes.clone(), 13, Some(6))]);
+    stage.run(&mut [&mut client]);
+
+    // Only the first row moves (a clear erased the screen under the cursor and kept the
+    // history): announced, as the cursor is.
+    let set_first = |stage: &mut Stage, first: Option<u64>| {
+        stage.source.cursor.as_mut().expect("a cursor").screen_first_row = first;
+    };
+    set_first(&mut stage, Some(13));
+    stage.publish();
+    assert_eq!(cursors_sent(&stage.out, id), [(bytes.clone(), 13, Some(13))]);
+    stage.run(&mut [&mut client]);
+    stage.assert_converged(&mut client);
+
+    // Block metadata: a new block opens with the cursor.
+    let next = stage.source.open(BlockKind::GenericOutput, None);
+    stage.source.print(next, &["$ "]);
+    stage.source.cursor_at(next, 0, 2);
+    stage.publish();
+    let sent = cursors_sent(&stage.out, id);
+    let next_bytes = next.to_bytes().to_vec();
+    assert!(sent.contains(&(next_bytes.clone(), 0, Some(0))), "{sent:?}");
+    assert!(sent.iter().all(|(_, row, first)| first.is_some_and(|first| first <= *row)));
+    stage.run(&mut [&mut client]);
+    stage.assert_converged(&mut client);
+
+    // A first row past the cursor's row is never sent; nor is one the source cannot give.
+    set_first(&mut stage, Some(1));
+    stage.publish();
+    assert_eq!(cursors_sent(&stage.out, id), [(next_bytes.clone(), 0, None)]);
+    stage.run(&mut [&mut client]);
+    set_first(&mut stage, None);
+    stage.publish();
+    assert_eq!(cursors_sent(&stage.out, id), [], "nothing changed for the subscriber");
+    stage.run(&mut [&mut client]);
+    stage.assert_converged(&mut client);
+    assert_eq!(client.view.cursor(next).map(|cursor| cursor.screen_first_row), Some(None));
+}
+
 #[test]
 fn a_closed_block_is_never_published_with_the_cursor() {
     // A synchronized update is open, so the announced cursor stands; the block that holds

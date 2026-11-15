@@ -491,7 +491,9 @@ impl Publisher {
                 source.alt_screen().map(|alt| AltWire {
                     cols: alt.cols,
                     rows: alt.rows.iter().take(MAX_ALT_SCREEN_ROWS).map(SizedRow::new).collect(),
-                    cursor: alt.cursor.map(|cursor| wire::cursor(u64::from(cursor.row), &cursor)),
+                    cursor: alt
+                        .cursor
+                        .map(|cursor| wire::cursor(u64::from(cursor.row), None, &cursor)),
                 })
             })
             .as_ref()
@@ -542,7 +544,11 @@ impl Publisher {
 
     fn read_cursor(&mut self, source: &mut dyn DocumentSource) -> Option<CursorPub> {
         self.stats.source_calls += 1;
-        source.cursor().map(|(block, row, state)| (block, wire::cursor(row, &state)))
+        // An open block is laid out at the PTY width for every subscriber, so the row and the
+        // screen's first row are in each subscriber's row space as the source gives them.
+        source.cursor().map(|cursor| {
+            (cursor.block, wire::cursor(cursor.row, cursor.screen_first_row, &cursor.state))
+        })
     }
 
     /// The block before `id` in document order.

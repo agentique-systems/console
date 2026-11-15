@@ -1008,6 +1008,9 @@ impl DocumentView {
             pending.blocks.push(view);
             pending.fallbacks.push(fallback);
         }
+        // The alt screen comes with the last page only.
+        let alt = response.alt_screen.as_ref().filter(|_| !response.more);
+        self.stats.dropped_screen_first_rows += wire::dropped_in_page(&response.blocks, alt);
         if response.more {
             pending.next_page =
                 pending.next_page.checked_add(1).ok_or(ViewError::SnapshotPageMismatch)?;
@@ -1207,6 +1210,7 @@ impl DocumentView {
             return Ok(DeltaOutcome::Gap { expected, got: delta.seq });
         }
         let ops = self.plan(delta).map_err(|error| self.refuse(error))?;
+        self.stats.dropped_screen_first_rows += wire::dropped_first_rows(delta);
 
         let mut pass = Pass::default();
         // The lifecycle each block has when the delta has been applied: its `rows` ops are

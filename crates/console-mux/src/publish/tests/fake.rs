@@ -8,7 +8,7 @@ use console_blocks::engine::{EngineEvent, EventKind, VerificationLoss};
 use console_domain::{BlockId, BlockKind, BlockLifecycle, CommandMeta, ExitInfo, Timestamp, Trust};
 use console_terminal::{CursorShape, CursorState, Row, Style, StyleRun};
 
-use crate::publish::{AltScreenFacts, BlockFacts, DocumentSource};
+use crate::publish::{AltScreenFacts, BlockFacts, DocumentSource, SourceCursor};
 
 pub(super) fn plain_row(text: &str, wrapped: bool) -> Row {
     let cells = text.chars().count() as u16;
@@ -62,7 +62,7 @@ pub(super) struct FakeSource {
     pub blocks: Vec<FakeBlock>,
     index: HashMap<BlockId, usize>,
     pub pty: (u16, u16),
-    pub cursor: Option<(BlockId, u64, CursorState)>,
+    pub cursor: Option<SourceCursor>,
     pub alt: Option<AltScreenFacts>,
     pub sync: bool,
     /// Events since the last [`take`](Self::take).
@@ -193,7 +193,7 @@ impl FakeSource {
             command.ended_at = Some(now);
         }
         self.touch(id);
-        if self.cursor.is_some_and(|(holder, ..)| holder == id) {
+        if self.cursor.is_some_and(|cursor| cursor.block == id) {
             self.cursor = None;
         }
         self.emit(EventKind::BlockClosed { id, lifecycle: BlockLifecycle::Finished });
@@ -236,15 +236,20 @@ impl FakeSource {
             .collect();
     }
 
+    /// Puts the cursor on block row `row` of `id`, at the bottom of a screen as tall as the
+    /// PTY (or on the block's row `row` of a screen that begins at the block's first row).
     pub(super) fn cursor_at(&mut self, id: BlockId, row: u64, col: u16) {
+        let on_screen = row.min(u64::from(self.pty.1.saturating_sub(1)));
         let state = CursorState {
-            row: 0,
+            // At most the PTY's height, which fits `u16`.
+            row: u16::try_from(on_screen).unwrap_or(u16::MAX),
             col,
             visible: true,
             shape: CursorShape::Bar,
             ..Default::default()
         };
-        self.cursor = Some((id, row, state));
+        let screen_first_row = Some(row - on_screen);
+        self.cursor = Some(SourceCursor { block: id, row, screen_first_row, state });
     }
 
     pub(super) fn enter_alt(&mut self, lines: &[&str]) {
@@ -337,7 +342,7 @@ impl DocumentSource for FakeSource {
         Some(row_count(&block.lines, cols))
     }
 
-    fn cursor(&mut self) -> Option<(BlockId, u64, CursorState)> {
+    fn cursor(&mut self) -> Option<SourceCursor> {
         self.calls.set(self.calls.get() + 1);
         self.cursor
     }

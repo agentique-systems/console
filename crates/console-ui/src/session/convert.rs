@@ -232,7 +232,13 @@ mod tests {
 
     #[test]
     fn the_cursor_is_placed_in_the_snapshot_that_holds_its_row() {
-        let cursor = CursorData { col: 3, row: 12, shape: CursorShapeData::Bar, visible: true };
+        let cursor = CursorData {
+            col: 3,
+            row: 12,
+            shape: CursorShapeData::Bar,
+            visible: true,
+            screen_first_row: None,
+        };
         let focused = CursorLook { focused: true, blink_on: true };
 
         let placed = grid_cursor(cursor, 10, 5, focused).expect("row 12 is the third of five");
@@ -251,8 +257,13 @@ mod tests {
 
     #[test]
     fn focus_and_blink_change_the_shape_and_visibility_only() {
-        let cursor =
-            CursorData { col: 0, row: 0, shape: CursorShapeData::Underline, visible: true };
+        let cursor = CursorData {
+            col: 0,
+            row: 0,
+            shape: CursorShapeData::Underline,
+            visible: true,
+            screen_first_row: None,
+        };
         let look = |focused, blink_on| {
             grid_cursor(cursor, 0, 1, CursorLook { focused, blink_on }).expect("on row 0")
         };

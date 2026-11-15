@@ -348,13 +348,30 @@ impl<V: VtScreen, S: RowStore + Default> Inner<V, S> {
         Some(out)
     }
 
-    pub(crate) fn cursor(&mut self) -> Option<(BlockId, u64, CursorState)> {
+    /// The row of the owner's rows, at the PTY width, at which the primary grid's top row
+    /// is: the region's origin (ADR-022). The owner's rows are its history followed by the
+    /// grid's rows from the top, so its history ends there and grid row `k` is this row plus
+    /// `k`, whatever the grid holds below the cursor. `None` exactly when
+    /// [`cursor`](Self::cursor) is.
+    pub(crate) fn screen_first_row(&mut self) -> Option<u64> {
         let owner = self.owner?;
         if self.clean_pending || self.screen_alt {
             return None;
         }
+        Some(self.history_rows(owner, self.cols))
+    }
+
+    pub(crate) fn cursor(&mut self) -> Option<(BlockId, u64, CursorState)> {
+        let first = self.screen_first_row()?;
+        let owner = self.owner?;
         let cursor = self.screen.cursor();
-        Some((owner, self.history_rows(owner, self.cols) + u64::from(cursor.row), cursor))
+        Some((owner, first + u64::from(cursor.row), cursor))
+    }
+
+    /// The VT screen, for tests that compare the engine's rows with it.
+    #[cfg(test)]
+    pub(crate) fn screen(&self) -> &V {
+        &self.screen
     }
 
     pub(crate) fn alt_rows(&self) -> Option<Vec<Row>> {
