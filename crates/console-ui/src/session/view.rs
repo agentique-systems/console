@@ -2,7 +2,7 @@
 //! user do to it. What a frame draws is built in `frame.rs`.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -11,11 +11,11 @@ use console_domain::{BlockId, DocumentId, ExecEnv};
 use console_input::TerminalModes;
 use console_protocol::pb;
 use console_render::LayoutKey;
-use console_render::document::{BlockView, DeltaOutcome, DocumentView};
+use console_render::document::{BlockView, DocumentView, ViewError};
 use gpui::{
-    App, Context, Div, ElementId, EntityId, FocusHandle, Focusable, Font, InputHandler,
-    IntoElement, KeyBinding, KeyDownEvent, Keystroke, Pixels, Render, Role, ScrollEvent, Stateful,
-    Subscription, Task, Window, actions, div, prelude::*,
+    App, Context, Div, ElementId, EntityId, EventEmitter, FocusHandle, Focusable, Font,
+    InputHandler, IntoElement, KeyBinding, KeyDownEvent, Keystroke, Pixels, Render, Role,
+    ScrollEvent, Stateful, Subscription, Task, Window, actions, div, prelude::*,
 };
 
 use super::cache::{BlockCache, GridSlot};
@@ -220,9 +220,25 @@ pub(super) const BLINK_INTERVAL: Duration = Duration::from_millis(500);
 /// ("draw a frame now"); the floor keeps a model that goes on saying so from spinning.
 pub(super) const MIN_WAKEUP_DELAY: Duration = Duration::from_millis(50);
 
-/// The most blocks whose first height estimate is filled in per frame (see
-/// [`SessionView::receive`]).
-pub(super) const PREMEASURE_PER_FRAME: usize = 4096;
+/// What a [`SessionView`] asks of its owner beyond the transport (spec §6.5 "Reliability").
+/// Subscribe with `cx.subscribe(&view, ..)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionViewEvent {
+    /// The document model gave up (`DocumentView::failure`): it shows what it had and asks
+    /// the daemon for nothing more. The owner resets the connection (after its back-off, on
+    /// the connection it has or a new one) and hands the view
+    /// [`SessionMessage::ConnectionReset`]; the view then subscribes again. Emitted once per
+    /// failure.
+    ///
+    /// This is the place of a `SessionRequest` for the reset that the transport seam does
+    /// not have yet (WP M1-22 report, contract change request).
+    ResetConnection {
+        /// The refusal that made the model give up.
+        reason: ViewError,
+    },
+}
+
+impl EventEmitter<SessionViewEvent> for SessionView {}
 
 /// The view of one session's block document (spec §4.6, §5.5, §5.7, §7.2, §7.4, §7.5): block
 /// headers, output rows, the active block with its cursor, the alt screen while a
@@ -261,18 +277,12 @@ pub struct SessionView {
     pub(super) blocks: HashMap<BlockId, BlockCache>,
     /// The alt screen's snapshot.
     pub(super) alt: GridSlot,
-    /// Counts the messages that may have changed the alt screen.
-    pub(super) alt_epoch: u64,
     /// The revision of the last snapshot built.
     pub(super) next_snapshot: u64,
-    /// Blocks that arrived and have not been given a first height estimate.
-    pub(super) premeasure: VecDeque<BlockId>,
-    /// Ids queued since the full list was last tidied; see [`Self::queue_premeasure`].
-    queued_since_tidy: usize,
-    /// The same, for the pages of a snapshot that is still arriving.
-    snapshot_blocks: Vec<BlockId>,
     /// The view was in step with the daemon at least once.
     pub(super) was_live: bool,
+    /// The owner was asked for a new connection for the model's current failure.
+    reset_asked: bool,
     pub(super) frame_no: u64,
     /// The tallest chrome of the last frame, in layout units.
     pub(super) max_chrome: u64,
@@ -424,12 +434,9 @@ impl SessionView {
             probes: None,
             blocks: HashMap::new(),
             alt: GridSlot::new(alt_screen_id(document)),
-            alt_epoch: 0,
             next_snapshot: 0,
-            premeasure: VecDeque::new(),
-            queued_since_tidy: 0,
-            snapshot_blocks: Vec::new(),
             was_live: false,
+            reset_asked: false,
             frame_no: 0,
             max_chrome: 0,
             frame_streak: 0,
@@ -468,8 +475,16 @@ impl SessionView {
     pub fn receive(&mut self, message: SessionMessage, cx: &mut Context<Self>) {
         let now = self.now(cx);
         match message {
-            SessionMessage::Subscribed(response) => self.receive_subscribed(&response),
-            SessionMessage::Delta(delta) => self.receive_delta(&delta),
+            SessionMessage::Subscribed(response) => {
+                if let Err(error) = self.doc.apply_subscribe(&response) {
+                    tracing::debug!(%error, "a subscribe response was refused");
+                }
+            }
+            SessionMessage::Delta(delta) => {
+                if let Err(error) = self.doc.apply_delta(&delta) {
+                    tracing::debug!(%error, "a delta was refused");
+                }
+            }
             SessionMessage::Rows { request, response } => {
                 if let Err(error) = self.doc.apply_rows(now, &request, &response) {
                     tracing::debug!(%error, "a row response was refused");
@@ -477,13 +492,50 @@ impl SessionView {
             }
             SessionMessage::RowsFailed(request) => self.doc.fetch_failed(now, &request),
             SessionMessage::Modes(modes) => self.modes = modes,
-            SessionMessage::ConnectionReset => {
-                self.doc.connection_reset();
-                self.snapshot_blocks.clear();
-            }
+            SessionMessage::ConnectionReset => self.doc.connection_reset(),
         }
         self.sync_modes();
+        self.note_failure(cx);
         cx.notify();
+    }
+
+    /// Takes the daemon's answer to a window request the view made
+    /// ([`Request::SetWindow`](console_render::document::Request::SetWindow)), together with
+    /// that request, **in its place among the other messages** (contract C-1.4): the window
+    /// and the width in effect.
+    ///
+    /// This is the place of a `SessionMessage::Window` that the transport seam does not have
+    /// yet (WP M1-22 report, contract change request); until it has, the owner calls this
+    /// where it would hand that message to [`receive`](Self::receive). A response the model
+    /// refuses changes nothing.
+    pub fn receive_window(
+        &mut self,
+        request: &pb::DocumentSetWindowRequest,
+        response: &pb::DocumentSetWindowResponse,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(error) = self.doc.apply_window_response(request, response) {
+            tracing::debug!(%error, "a window response was refused");
+        }
+        self.note_failure(cx);
+        cx.notify();
+    }
+
+    /// Asks the owner for a new connection once the document model has given up
+    /// (`DocumentView::failure`, spec §6.5 "Reliability"): one
+    /// [`SessionViewEvent::ResetConnection`] per failure. The owner answers with
+    /// [`SessionMessage::ConnectionReset`] (after its back-off), which ends the failure; a
+    /// later failure asks again.
+    fn note_failure(&mut self, cx: &mut Context<Self>) {
+        match self.doc.failure() {
+            Some(reason) if !self.reset_asked => {
+                self.reset_asked = true;
+                tracing::debug!(%reason, "the document model gave up; asking for a reset");
+                cx.emit(SessionViewEvent::ResetConnection { reason: reason.clone() });
+            }
+            Some(_) => {}
+            None => self.reset_asked = false,
+        }
     }
 
     /// Gives the input element the modes it encodes with (spec §5.7), as the daemon reported
@@ -493,104 +545,6 @@ impl SessionView {
         if self.applied_modes != Some(self.modes) {
             self.applied_modes = Some(self.modes);
             self.input.set_modes(self.modes);
-        }
-    }
-
-    /// Remembers blocks that need a first height estimate (see `frame.rs`, `premeasure`).
-    ///
-    /// The list holds at most [`ViewLimits::max_blocks`](console_render::ViewLimits) ids,
-    /// and queueing an id costs O(1) amortised, also when the list is full and nothing
-    /// drains it (a hidden pane):
-    ///
-    /// * a full list is tidied (ids of blocks that are gone and repeated ids are taken out)
-    ///   at most once per `max_blocks / 2` ids queued, so the pass over the list is paid for
-    ///   by the ids that came since the last one: at most three steps per id;
-    /// * a list that is full again before that drops its **oldest** id for each new one.
-    ///   That takes a list in which more than half the ids are of different blocks that
-    ///   still exist.
-    ///
-    /// A dropped id loses little: a block with rows gets its estimate when it is first
-    /// planned, and only the row-less header of a block that old stays without one until
-    /// its block changes.
-    /// [`SessionViewStats::premeasure_queue_steps`] counts the work.
-    fn queue_premeasure(&mut self, blocks: impl IntoIterator<Item = BlockId>) {
-        let limit = self.doc.limits().max_blocks.max(1);
-        for block in blocks {
-            if self.premeasure.len() >= limit {
-                if self.queued_since_tidy >= limit.div_ceil(2) {
-                    self.queued_since_tidy = 0;
-                    self.stats.premeasure_queue_steps += self.premeasure.len() as u64;
-                    let mut seen = HashSet::with_capacity(self.premeasure.len());
-                    self.premeasure
-                        .retain(|queued| self.doc.block(*queued).is_some() && seen.insert(*queued));
-                }
-                if self.premeasure.len() >= limit {
-                    self.premeasure.pop_front();
-                }
-            }
-            self.premeasure.push_back(block);
-            self.queued_since_tidy += 1;
-            self.stats.premeasure_queue_steps += 1;
-        }
-    }
-
-    fn receive_subscribed(&mut self, response: &pb::DocumentSubscribeResponse) {
-        // A snapshot may replace the alt screen.
-        self.alt_epoch = self.alt_epoch.wrapping_add(1);
-        if response.snapshot {
-            if response.page == 0 {
-                self.snapshot_blocks.clear();
-            }
-            // A block without rows has no height until it has chrome, and a block without
-            // height is never laid out: remember it, so that its header gets an estimate.
-            // A snapshot of more blocks than the limit is refused whole by the model, so
-            // nothing of a snapshot that is installed is cut off here.
-            let room = self.doc.limits().max_blocks.saturating_sub(self.snapshot_blocks.len());
-            self.snapshot_blocks.extend(
-                response
-                    .blocks
-                    .iter()
-                    .filter(|info| info.row_count == 0)
-                    .filter_map(|info| BlockId::from_bytes(&info.block_id).ok())
-                    .take(room),
-            );
-        }
-        match self.doc.apply_subscribe(response) {
-            Ok(()) if response.snapshot && !response.more => {
-                let blocks = std::mem::take(&mut self.snapshot_blocks);
-                self.queue_premeasure(blocks);
-            }
-            Ok(()) => {}
-            Err(error) => {
-                self.snapshot_blocks.clear();
-                tracing::debug!(%error, "a subscribe response was refused");
-            }
-        }
-    }
-
-    fn receive_delta(&mut self, delta: &pb::DocumentDelta) {
-        use pb::document_op::Op;
-
-        self.alt_epoch = self.alt_epoch.wrapping_add(1);
-        match self.doc.apply_delta(delta) {
-            Ok(DeltaOutcome::Applied) => {
-                // Blocks that were opened or changed get their first height estimate before
-                // the next frame, so that a new header does not push the newest output out
-                // of a pane that follows it.
-                let blocks: Vec<BlockId> = delta
-                    .ops
-                    .iter()
-                    .filter_map(|op| match &op.op {
-                        Some(Op::BlockOpened(opened)) => opened.block.as_ref(),
-                        Some(Op::BlockChanged(info)) => Some(info),
-                        _ => None,
-                    })
-                    .filter_map(|info| BlockId::from_bytes(&info.block_id).ok())
-                    .collect();
-                self.queue_premeasure(blocks);
-            }
-            Ok(DeltaOutcome::Duplicate | DeltaOutcome::Gap { .. }) => {}
-            Err(error) => tracing::debug!(%error, "a delta was refused"),
         }
     }
 
@@ -779,9 +733,16 @@ impl SessionView {
                         .filter(|shown| shown.parent == Some(block))
                         .map(|shown| shown.id),
                 );
+                // Shown collapsed: expand. Shown whole: collapse what collapsing does
+                // something for (`DocumentView::collapsible`); the user's choice stays with
+                // the block through deltas and snapshots.
                 let collapsed = targets.iter().any(|id| self.doc.hidden_rows(*id).is_some());
                 for id in targets {
-                    self.doc.set_expanded(id, collapsed);
+                    if collapsed {
+                        self.doc.set_collapsed(id, Some(false));
+                    } else if self.doc.collapsible(id) {
+                        self.doc.set_collapsed(id, Some(true));
+                    }
                 }
                 cx.notify();
             }

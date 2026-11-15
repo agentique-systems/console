@@ -27,8 +27,8 @@ use std::time::Duration;
 use console_domain::{
     BlockId, BlockKind, BlockLifecycle, CommandMeta, ExecEnv, ExitInfo, Timestamp, Trust,
 };
-use console_render::document::{BlockView, RowData, SyncState, ViewLimits, VisibleRows};
-use console_render::{LayoutKey, collapsed_rows};
+use console_render::LayoutKey;
+use console_render::document::{BlockView, RowData, SyncState, VisibleRows};
 use gpui::{
     AnyElement, App, AvailableSpace, Bounds, Context, Pixels, SharedString, Size, Window, div,
     point, prelude::*, px, size,
@@ -47,7 +47,7 @@ use super::element::{BuiltFrame, Piece};
 use super::geometry::{Parts, Shape, SizeStep, Units, live_screen, offset, shows};
 use super::options::SessionViewStats;
 use super::transport::SessionRequest;
-use super::view::{BLINK_INTERVAL, MIN_WAKEUP_DELAY, PREMEASURE_PER_FRAME, SessionView, Wakeup};
+use super::view::{BLINK_INTERVAL, MIN_WAKEUP_DELAY, SessionView, Wakeup};
 use crate::blocks::{
     BlockAction, CommandHeaderModel, ErrorContent, HeaderContent, collapsed_notice, command_header,
     command_header_from, error_block, error_block_from,
@@ -344,18 +344,18 @@ impl GridContext<'_> {
     }
 }
 
-/// True when the model shows `block` collapsed unless the user expanded it (spec §4.6): a
-/// closed block above the limit, with rows left to hide. Only for such a block does the
-/// collapse toggle do anything.
-fn model_collapses(block: &BlockView, limits: &ViewLimits) -> bool {
-    block.lifecycle.is_closed()
-        && collapsed_rows(
-            block.row_count,
-            limits.collapse_limit_rows,
-            limits.collapse_head_rows,
-            limits.collapse_tail_rows,
-        )
-        .is_some_and(|(head, tail)| head.end < tail.start)
+/// The chrome a block that was never laid out is given (`DocumentView::set_default_chrome`):
+/// the height of what is not a row, by the kind of its chrome, from the probes. A collapsed
+/// block's notice is taller than the one row the model gives it.
+fn default_chrome(probes: Probes, row: u64, block: &BlockView, collapsed: bool) -> u64 {
+    let chrome = match chrome_kind(block) {
+        ChromeKind::None => 0,
+        ChromeKind::Line => probes.generic,
+        ChromeKind::Command => probes.header,
+        ChromeKind::Error => probes.error,
+    };
+    let notice = if collapsed { probes.notice.saturating_sub(row) } else { 0 };
+    chrome.saturating_add(notice)
 }
 
 /// Rows of a block that are in memory, with their row numbers, ascending.
@@ -463,6 +463,7 @@ impl SessionView {
             now: Timestamp(0),
             collapsed: false,
             total_rows: 0,
+            command_truncated: false,
         };
         let mut measure = |element: AnyElement| {
             let mut element =
@@ -479,36 +480,14 @@ impl SessionView {
             generic: units.ceil(GENERIC_LINE_HEIGHT).max(1),
         };
         self.probes = Some(probes);
+        // Every block that was never laid out is estimated with its chrome, from the message
+        // that brings it: a header-only block has a height, is planned, and is measured, and
+        // a new header does not appear one frame after its block. Once per probe change.
+        let row = layout.size.row;
+        self.doc.set_default_chrome(move |block, collapsed| {
+            default_chrome(probes, row, block, collapsed)
+        });
         probes
-    }
-
-    /// Gives blocks that arrived since the last frame their first height estimate.
-    ///
-    /// The model estimates a block that was never laid out as its rows alone. A header-only
-    /// block (a command whose output is a block of its own, a command without output) then
-    /// has no height, is never part of a plan, and would never be laid out; and a new block
-    /// with rows would grow by its header one frame after it appeared. So a block that has
-    /// a header and no chrome in the model yet is given the height of an ordinary header.
-    /// Returns true when blocks are left for the next frame.
-    fn premeasure(&mut self, probes: Probes, parts: Parts) -> bool {
-        let from = self.premeasure.len().saturating_sub(PREMEASURE_PER_FRAME);
-        // The newest blocks first: they are the ones a pane that follows output shows.
-        for block in self.premeasure.drain(from..) {
-            let Some(view) = self.doc.block(block) else { continue };
-            let default = match chrome_kind(view) {
-                ChromeKind::Command => probes.header,
-                ChromeKind::Error => probes.error,
-                ChromeKind::None | ChromeKind::Line => continue,
-            };
-            let shape = Shape { row_count: view.row_count, hidden: self.doc.hidden_rows(block) };
-            let revision = view.revision;
-            if let Some((height, false)) = self.doc.index().height_of(block)
-                && shape.header_in(height, parts) == 0
-            {
-                self.doc.set_measured(block, revision, shape.height(default, parts));
-            }
-        }
-        !self.premeasure.is_empty()
     }
 
     /// Builds the frame for a pane of `bounds`. Called once per draw, from the element's
@@ -564,10 +543,8 @@ impl SessionView {
             // newest, where the echo will be (spec §7.2).
             self.doc.scroll_to_end();
         }
-        let limits = *self.doc.limits();
         let probes = self.probes(layout, bounds.size, window, cx);
         let parts = Parts { row, notice: probes.notice };
-        wants.progress |= self.premeasure(probes, parts);
 
         let now = self.now(cx);
         let wall_clock = self.wall_clock(now);
@@ -622,7 +599,8 @@ impl SessionView {
             let cols =
                 u16::try_from(alt.cols).unwrap_or(u16::MAX).min(layout.size.cols.saturating_add(1));
             let region = Region {
-                revision: self.alt_epoch,
+                // What is derived from the screen is keyed by its own revision.
+                revision: alt.revision,
                 epoch: grids.epoch,
                 rows: 0..shown,
                 loaded: &loaded,
@@ -737,8 +715,7 @@ impl SessionView {
                                 wall_clock,
                                 collapsed: shown.hidden.is_some(),
                                 total_rows: shown.block.row_count,
-                                collapsible: shown.hidden.is_some()
-                                    || model_collapses(shown.block, &limits),
+                                collapsible: shown.hidden.is_some() || shown.collapsible,
                             };
                             let (content, kept) =
                                 command_chrome(&mut cache.content, block, &context);
@@ -756,7 +733,8 @@ impl SessionView {
                             );
                         }
                         ChromeKind::Error => {
-                            let (content, kept) = error_chrome(&mut cache.content, block);
+                            let (content, kept) =
+                                error_chrome(&mut cache.content, block, visible.fallback_text);
                             self.stats.count_content(kept);
                             chrome_body = Some(
                                 error_block_from(block.id, &content, &self.block_theme)

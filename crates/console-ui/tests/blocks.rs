@@ -172,6 +172,7 @@ fn finished() -> CommandHeaderModel {
         now: Timestamp(STARTED_MS + 60_000),
         collapsed: false,
         total_rows: 40,
+        command_truncated: false,
     }
 }
 
