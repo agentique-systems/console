@@ -31,12 +31,20 @@ nothing running.
 
 | WP | Title | Model | Depends | State |
 |---|---|---|---|---|
-| M0-01 | Salvage audit (read-only) | opus | — | dispatched |
+| M0-01 | Salvage audit (read-only) | opus | — | **merged** (2a3e244): `docs/progress/salvage.md`, deletion order S1–S14 |
 | M0-02 | Contracts: domain, client and host protocols, codec benchmark | opus | — | dispatched |
 | M0-03 | `cargo xtask remote`: EC2 build farm, images, guardrails | opus | — | dispatched |
 | M0-04 | Spike K: kernel loops, kernel channel, contract suite | opus | — | dispatched |
 | M0-05 | Spike V: emulator library | opus | — | dispatched |
-| M0-06 | Spike E part 1: ConPTY fidelity | opus | — | dispatched |
+| M0-06 | Spike E part 1: ConPTY fidelity | opus | — | dispatched; marker ranking relayed to K |
+| M0-07 | Retire the WMI broker (S1) and `console-wsl-host` (S2); WMI hygiene rule | opus | M0-01 | dispatched |
+
+Facts for every brief:
+- Agent shells on the local PC run **elevated** (High integrity); SSM runs as SYSTEM on EC2.
+  Evidence about jobs, DACLs, peer checks, and detachment counts only when run as a standard
+  user (§12.4). M0-03 adds standard-user execution on builders.
+- Agent worktrees are created from `origin/main` (`bb02d37`, the v1 briefs): every new agent
+  first fast-forwards its branch to local `main`.
 
 Next (not yet briefed): workspace layout per §14 and retirements (after M0-01), store skeleton
 (after M0-02), Spike H (after M0-02, M0-03), Spike I (after the Windows image and a desktop
