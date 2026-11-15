@@ -32,10 +32,10 @@ nothing running.
 | WP | Title | Model | Depends | State |
 |---|---|---|---|---|
 | M0-01 | Salvage audit (read-only) | opus | — | **merged** (2a3e244): `docs/progress/salvage.md`, deletion order S1–S14 |
-| M0-02 | Contracts: domain, client and host protocols, codec benchmark | opus | — | review 1: CHANGES_REQUIRED (host credit could block control; resume after daemon restart could re-run a handed-over run; validation gaps); fix round 1 running |
-| M0-03 | `cargo xtask remote`: EC2 build farm, images, guardrails | opus | — | dispatched |
-| M0-04 | Spike K: kernel loops, kernel channel, contract suite | opus | — | round 1 PARTIAL: PowerShell 7 and 5.1 **Full** (via `PSConsoleHostReadLine`, 21/21 contract tests, Defender clean, M-05 p50 0.3–1 ms indicative); Git Bash **Prompt** (MSYS2 cannot open inherited handles; only named pipes). Round 2 running: close channel inheritance to child programs (rebind). Pending: Linux bash/zsh/fish/pwsh, EC2 Windows policies and configs; then independent review |
-| M0-05 | Spike V: emulator library | opus | — | round 1 PARTIAL: libghostty-vt 58/59 vs alacritty 55/59, far less memory, parser 9× faster, but output path 23 MiB/s (per-cell FFI). Lead: libghostty-vt provisionally, if bulk row read fixes the output path and Linux passes. Round 2 running (bulk read, XTVERSION). Then independent review of the FFI layer |
+| M0-02 | Contracts: domain, client and host protocols, codec benchmark | opus | — | review 1 CHANGES_REQUIRED → fix round 1 (all 10 fixed) → re-review CHANGES_REQUIRED (credit must be a bounded window; crash-safe submit; program text must not wedge a session; paste ordering; drafts out of the view) → fix round 2 running |
+| M0-03 | `cargo xtask remote`: EC2 build farm, images, guardrails | opus | — | DONE (≈$0.80, 17 spot instances, ≈2.5 instance-h): runs as standard user (Win Medium, `console-runner`; Linux `runner`), sccache warm, spot retry, self-destruct, sweep verified zero; independent review running |
+| M0-04 | Spike K: kernel loops, kernel channel, contract suite | opus | — | round 1 PARTIAL: PowerShell 7 and 5.1 **Full** (via `PSConsoleHostReadLine`, 21/21 contract tests, Defender clean, M-05 p50 0.3–1 ms indicative); Git Bash **Prompt** (MSYS2 cannot open inherited handles; only named pipes). Round 2 PARTIAL: `rebind` closes channel inheritance on Windows (probes: run-started programs hold nothing; profile-started ones hold dead handles; tests fail with rebind off; Defender clean). Waiting for EC2: Linux bash/zsh/fish/pwsh, Windows Restricted/AllSigned, oh-my-posh/PSReadLine configs; then independent review |
+| M0-05 | Spike V: emulator library | opus | — | libghostty-vt 58/59 vs alacritty 55/59; after bulk row read: plain text 23 → 109 MiB/s (alacritty 23–35 same runs), SGR-heavy ~50 MiB/s, 172 KiB vs 2 MiB per instance. Decision libghostty-vt, pending Linux. Round 3 running (three styled-path steps). Then EC2 Linux, independent FFI review, then remove alacritty |
 | M0-06 | Spike E part 1: ConPTY fidelity | opus | — | **merged** (dbe9786), PARTIAL as planned: pinned ConPTY passes every §5.8 case; marker = `OSC n ; ASCII ST`; pending: kernel suite through both builds (after M0-04), EC2 in-box run |
 | M0-07 | Retire the WMI broker (S1) and `console-wsl-host` (S2); WMI hygiene rule | opus | M0-01 | **merged** (ac7d784) after review APPROVE_WITH_FOLLOWUPS and fix round 1; follow-ups folded into M0-09 |
 | M0-08 | Store skeleton: C-2.0 schema, output chunks, line index, crash safety | opus | M0-02, M0-07 | briefed |
@@ -73,8 +73,12 @@ session), daemon skeleton with autostart and detachment, pinned GPUI window, ben
 
 ## EC2 resources alive
 
-None (checked all regions 2026-11-15 17:45 UTC: no instances, volumes, snapshots, images,
-Elastic IPs, NAT gateways, spot requests, or buckets).
+eu-north-1, checked 2026-11-15 after M0-03: **0 instances, 0 open spot requests**; one root
+volume of a terminated bake instance in AWS-side `deleting`. Kept between sessions: builder
+images `console-linux-arm64-20261115-184722` (11 GiB, ≈$0.57/mo) and
+`console-windows-20261115-192325` (32 GiB, ≈$1.59/mo), the project bucket, IAM role and
+instance profile, security group (no inbound), log group (7 days), and a default VPC that
+setup created because the region had none (free).
 
 ## Cost
 
