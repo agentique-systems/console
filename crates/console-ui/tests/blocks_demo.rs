@@ -81,6 +81,7 @@ fn demo_models() -> Vec<CommandHeaderModel> {
         now: Timestamp(start + 12_400),
         collapsed: false,
         total_rows: 40,
+        command_truncated: false,
     };
 
     let mut running = base(1, Some("cargo build --workspace"));

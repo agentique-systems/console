@@ -394,8 +394,15 @@ impl Daemon {
         }
     }
 
+    /// The answer to a window request (contract C-1.4): this daemon grants the window and
+    /// the width asked for.
+    pub fn window(&self, request: &pb::DocumentSetWindowRequest) -> pb::DocumentSetWindowResponse {
+        pb::DocumentSetWindowResponse { window: request.window.clone(), cols: request.cols }
+    }
+
     /// The answer to a request, if it has one: a snapshot (or "nothing missed") for a
-    /// subscribe request, rows for a row request.
+    /// subscribe request, rows for a row request. A window request is answered by
+    /// [`Daemon::window`].
     pub fn answer(&self, request: &SessionRequest) -> Option<SessionMessage> {
         match request {
             SessionRequest::Document(Request::Subscribe(subscribe)) => {

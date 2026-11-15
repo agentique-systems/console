@@ -9,10 +9,17 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+# Spike A (`src/spike`, `tests/spike_a.rs`): the block document, the session runtime, and the
+# pseudoterminal backends (pinned and in-box ConPTY).
+console-blocks.workspace = true
 console-client.workspace = true
 console-domain.workspace = true
+console-mux.workspace = true
 console-platform.workspace = true
 console-protocol.workspace = true
+console-pty.workspace = true
+# Spike A: the name of the start-up token's variable, to keep its value out of all evidence.
+console-shell.workspace = true
 # The daemon's library: exit codes, the fixed log messages, and the log file name. The daemon
 # *binary* is not built by this dependency; see `harness::consoled_program`.
 consoled.workspace = true
@@ -46,6 +53,13 @@ path = "src/bin/it_client.rs"
 # `broker_helper_main` first; a libtest `main` cannot do that.
 [[test]]
 name = "scenarios"
+harness = false
+
+# Spike A (spec §14.3, WP M1-21): one test per (ConPTY build, shell, case), made at run time
+# from the shells this machine has, each with its own hard time limit; a libtest `main`
+# cannot list tests it does not know at compile time.
+[[test]]
+name = "spike_a"
 harness = false
 
 [lints]

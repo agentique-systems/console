@@ -22,9 +22,6 @@ use proptest::test_runner::TestRunner;
 use super::fake::{Block, Daemon, STARTED_MS, bid, cursor, row};
 use super::{Answers, Fixture, PANE, options};
 
-/// The collapse limit of the tests ([`super::limits`]).
-const COLLAPSE_LIMIT: u64 = 20;
-
 /// Text a program, a remote host, or a faulty peer may send.
 fn hostile(index: usize) -> String {
     match index % 16 {
@@ -593,8 +590,11 @@ fn check(t: &mut Fixture) {
                 assert_eq!(offers(BlockAction::CopyCommand), has_text);
                 assert_eq!(offers(BlockAction::Rerun), has_text);
             }
-            // The collapse toggle is there exactly where it does something.
-            let collapses = model.lifecycle.is_closed() && model.row_count > COLLAPSE_LIMIT;
+            // The collapse toggle is there exactly where it does something: where the model
+            // says the block is collapsible (closed, with more rows than the previews), or
+            // shows it collapsed.
+            let collapses =
+                t.session.read_with(&t.cx, |view, _| view.document().collapsible(block.id));
             assert_eq!(
                 offers(BlockAction::ToggleCollapse),
                 block.hidden_rows.is_some() || collapses,

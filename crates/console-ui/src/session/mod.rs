@@ -25,7 +25,12 @@
 //!    ([`SessionMessage`]): subscribe responses, deltas, each row response with its request,
 //!    [`SessionMessage::RowsFailed`] for a row request that got an error or no answer, the
 //!    session's modes, and [`SessionMessage::ConnectionReset`] first on every new connection.
-//!    The transport owns every timeout (see `console_render::document`).
+//!    The answer to a window request (`Request::SetWindow`, contract C-1.4) goes, with its
+//!    request and in the same place in that order, to [`SessionView::receive_window`]. The
+//!    transport owns every timeout (see `console_render::document`).
+//! 7. Subscribe to [`SessionViewEvent`]: on [`SessionViewEvent::ResetConnection`] the
+//!    document model has given up; reset the connection after a back-off and hand the view
+//!    [`SessionMessage::ConnectionReset`] (spec §6.5 "Reliability").
 //! 4. Install [`default_key_bindings`], or bind the actions of this module to other keys;
 //!    turn passthrough on and off with [`SessionView::set_passthrough`].
 //! 5. Show the question for [`SessionView::pending_paste`] and answer it with
@@ -63,8 +68,20 @@
 //! Only what the view can stand behind: no Copy command and no Rerun for a command whose
 //! text the model had to cut (it is not the command that ran; the header's accessible label
 //! and a note under the header say so, and such an action is dropped if it arrives all the
-//! same), and no collapse toggle in the header's actions for a block the model does not
-//! collapse.
+//! same), and no collapse toggle for a block collapsing does nothing for
+//! (`DocumentView::collapsible`). The toggle is the user's choice on the model
+//! (`DocumentView::set_collapsed`), which stays with the block through deltas and snapshots.
+//!
+//! A block of a kind this build does not render is an error block with the kind id and the
+//! producer's fallback text (contract C-1.5, spec §8.2), without bidirectional formatting
+//! and other invisible characters (spec §13.2).
+//!
+//! # Heights
+//!
+//! Every block that was never laid out is estimated with chrome of its kind
+//! (`DocumentView::set_default_chrome`, given once per layout from heights measured on
+//! probe elements): a header-only block has a height from the message that brings it, and
+//! is planned and measured like any other.
 //!
 //! # Size (spec §5.5 item 6)
 //!
@@ -187,5 +204,5 @@ pub use transport::{SessionMessage, SessionRequest, SessionTransport};
 pub use view::{
     ALT_SCREEN_CONTEXT, FocusBlocks, FocusNext, FocusPrevious, FocusTerminal, KEY_CONTEXT,
     PendingPaste, ScrollPageDown, ScrollPageUp, ScrollToBottom, ScrollToTop, SessionView,
-    default_key_bindings,
+    SessionViewEvent, default_key_bindings,
 };

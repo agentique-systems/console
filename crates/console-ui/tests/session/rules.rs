@@ -11,10 +11,10 @@ use console_domain::BlockKind;
 use console_input::{MouseMode, TerminalModes};
 use console_protocol::pb;
 use console_render::document::{Request, SyncState, VerificationLostReason, ViewLimits};
-use console_ui::blocks::{BlockAction, HeaderPart, action_id, header_id, part_id};
+use console_ui::blocks::{BlockAction, HeaderPart, action_id, error_block_id, header_id, part_id};
 use console_ui::session::{
-    SessionMessage, SessionRequest, SessionTransport, SessionView, SessionViewOptions,
-    default_key_bindings, notes_id, trust_status_id, verification_lost_text,
+    SessionMessage, SessionRequest, SessionTransport, SessionView, SessionViewEvent,
+    SessionViewOptions, default_key_bindings, notes_id, trust_status_id, verification_lost_text,
 };
 use console_ui::terminal::grid_size_for;
 use gpui::{
@@ -835,7 +835,133 @@ fn a_transport_may_answer_from_inside_send(cx: &mut TestAppContext) {
     );
 }
 
-// --- first height estimates are bounded and lose nothing --------------------------------------------
+// --- the document model's API (contract C-1.4, C-1.5; WP M1-22 Part B) ----------------------------
+
+/// Window answers reach the model in their place among the other messages: none is ignored
+/// or refused, and the list scrolls through a document larger than the window.
+#[gpui::test]
+fn window_answers_reach_the_model_in_their_place(cx: &mut TestAppContext) {
+    let mut t = Fixture::open(cx, history(300));
+    t.view(|view, _, cx| view.scroll_to_top(cx));
+    t.view(|view, _, cx| view.scroll_pages(40, cx));
+    t.view(|view, _, cx| view.scroll_to_bottom(cx));
+    let windows = t
+        .sent()
+        .iter()
+        .filter(|request| matches!(request, SessionRequest::Document(Request::SetWindow(_))))
+        .count();
+    assert!(windows > 0, "the view moved its window");
+    let stats = t.session.read_with(&t.cx, |view, _| view.document().stats());
+    assert_eq!(stats.ignored_window_responses, 0, "every answer matched its request");
+    assert_eq!(stats.rejected_messages, 0);
+    assert_eq!(t.frame().blocks.last().map(|block| block.id), Some(bid(300)));
+}
+
+/// Contract C-1.5, spec §8.2, §13.2: a block of a kind this build does not render shows its
+/// fallback text in the error block, without what would reorder or hide text, and follows
+/// the text when it changes.
+#[gpui::test]
+fn an_unknown_kind_shows_its_fallback_text_without_hidden_controls(cx: &mut TestAppContext) {
+    let text = "Q3 \u{202E}gnp.exe\u{202C} up 4%\u{2066}!\u{2069}\nsee \u{200B}report";
+    let chart = Block::of_kind(1, "console.chart", &[])
+        .with(|info| info.fallback_text = Some(text.to_owned()));
+    let mut t = Fixture::open(cx, Daemon::with(vec![chart, Block::command(2, "ls", &["a"])]));
+    let error = shown(&t.frame(), bid(1)).error.clone().expect("an error block");
+    assert_eq!(error.title, "Unsupported content · console.chart");
+    assert_eq!(error.text.lines, ["Q3 gnp.exe up 4%!", "see report"]);
+    assert_eq!(error.spoken_text.as_deref(), Some("Q3 gnp.exe up 4%!\nsee report"));
+    assert!(t.bounds(error_block_id(bid(1))).is_some(), "the error block is painted");
+
+    let message = t.daemon.change(bid(1), |info| info.fallback_text = Some("Q4".to_owned()));
+    t.deliver(message);
+    let error = shown(&t.frame(), bid(1)).error.clone().unwrap();
+    assert_eq!(error.text.lines, ["Q4"]);
+    let message = t.daemon.change(bid(1), |info| info.fallback_text = None);
+    t.deliver(message);
+    assert!(shown(&t.frame(), bid(1)).error.clone().unwrap().text.is_empty());
+}
+
+/// Spec §6.5 "Reliability": when the document model gives up, the view asks its owner for a
+/// new connection, once per failure; the reset ends the failure and the view subscribes
+/// again.
+#[gpui::test]
+fn a_model_that_gives_up_asks_its_owner_for_a_reset_once(cx: &mut TestAppContext) {
+    let mut t = Fixture::open_with(cx, history(3), options(), PANE, Answers::None);
+    let snapshot = t.daemon.snapshot();
+    t.deliver(snapshot);
+    assert_eq!(t.session.read_with(&t.cx, |view, _| view.document().sync_state()), SyncState::Live);
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let session = t.session.clone();
+    t.cx.update(|_, cx| {
+        let events = Rc::clone(&events);
+        cx.subscribe(&session, move |_, event: &SessionViewEvent, _| {
+            events.borrow_mut().push(event.clone());
+        })
+        .detach();
+    });
+    // The next delta in sequence names a block with an id that is not an id: refused, and
+    // refused again before 64 deltas were applied.
+    let refused = |t: &mut Fixture| {
+        let seq = t.session.read_with(&t.cx, |view, _| view.document().last_seq()) + 1;
+        let SessionMessage::Delta(mut delta) = t.daemon.append(bid(3), &["x"], None) else {
+            unreachable!("an append is a delta")
+        };
+        delta.seq = seq;
+        if let Some(pb::document_op::Op::Rows(rows)) = &mut delta.ops[0].op {
+            rows.block_id = vec![1, 2, 3];
+        }
+        t.deliver(SessionMessage::Delta(delta));
+    };
+    refused(&mut t);
+    assert!(events.borrow().is_empty(), "one refusal: the model asks for a snapshot itself");
+    refused(&mut t);
+    let failed = t.session.read_with(&t.cx, |view, _| view.document().failure().cloned());
+    assert!(failed.is_some(), "the model gave up");
+    assert_eq!(
+        *events.borrow(),
+        [SessionViewEvent::ResetConnection { reason: failed.unwrap() }],
+        "the owner is asked once"
+    );
+    refused(&mut t);
+    t.settle();
+    assert_eq!(events.borrow().len(), 1, "and not again for the same failure");
+
+    // The owner resets: the failure ends and the view subscribes again.
+    let sent = t.sent().len();
+    t.deliver(SessionMessage::ConnectionReset);
+    assert!(t.session.read_with(&t.cx, |view, _| view.document().failure().is_none()));
+    let subscribed = t
+        .outbox
+        .since(sent)
+        .iter()
+        .any(|request| matches!(request, SessionRequest::Document(Request::Subscribe(_))));
+    assert!(subscribed, "{:?}", t.outbox.since(sent));
+}
+
+/// The collapse toggle goes through the model's choice (`set_collapsed`): a closed block
+/// that is collapsible but under the automatic limit can be collapsed, and expanded again.
+#[gpui::test]
+fn the_toggle_collapses_a_collapsible_block_under_the_limit(cx: &mut TestAppContext) {
+    // Ten rows: more than the previews (3 + 3), fewer than the limit (20).
+    let daemon = Daemon::with(vec![Block::command(1, "make", &[]).with(|info| {
+        info.row_count = 10;
+        info.line_count = 10;
+    })]);
+    let mut t = Fixture::open(cx, daemon);
+    assert_eq!(shown(&t.frame(), bid(1)).hidden_rows, None, "shown whole");
+    let header = shown(&t.frame(), bid(1)).header.clone().unwrap();
+    assert!(header.actions.contains(&BlockAction::ToggleCollapse), "collapsible: offered");
+    let toggle = t.bounds(action_id(bid(1), BlockAction::ToggleCollapse)).unwrap();
+    t.cx.simulate_click(toggle.center(), Modifiers::none());
+    t.settle();
+    assert_eq!(shown(&t.frame(), bid(1)).hidden_rows, Some(4), "collapsed by the user");
+    let toggle = t.bounds(action_id(bid(1), BlockAction::ToggleCollapse)).unwrap();
+    t.cx.simulate_click(toggle.center(), Modifiers::none());
+    t.settle();
+    assert_eq!(shown(&t.frame(), bid(1)).hidden_rows, None, "expanded again");
+}
+
+// --- first height estimates lose nothing --------------------------------------------
 
 #[gpui::test]
 fn headers_of_blocks_that_arrive_while_the_pane_is_hidden_are_not_lost(cx: &mut TestAppContext) {
@@ -867,57 +993,6 @@ fn headers_of_blocks_that_arrive_while_the_pane_is_hidden_are_not_lost(cx: &mut 
     for n in 101..=103 {
         assert!(t.bounds(header_id(bid(n))).is_some(), "the header of block {n}");
     }
-}
-
-#[gpui::test]
-fn remembering_blocks_behind_a_hidden_pane_costs_a_constant_per_block(cx: &mut TestAppContext) {
-    // The list of blocks that wait for an estimate is full for as long as the pane is
-    // hidden. Each new block must still cost a constant amount of work, not a pass over the
-    // list (64 here; 262,144 by default).
-    let limits = ViewLimits { max_blocks: 64, ..limits() };
-    let options = SessionViewOptions { limits, ..options() };
-    let mut t = Fixture::open_with(cx, Daemon::new(), options, size(px(0.), px(0.)), Answers::All);
-
-    // One command stays from the start; a thousand come and go behind it. The list fills
-    // with ids of blocks that are gone.
-    let message = t.daemon.open(Block::command(1, "make", &[]));
-    t.deliver(message);
-    let churn = 1_000;
-    for n in 0..churn {
-        let message = t.daemon.open(Block::command(1_000 + n, "true", &[]));
-        t.receive(message);
-        let message = t.daemon.remove(bid(1_000 + n));
-        t.receive(message);
-    }
-    t.settle();
-    let steps = t.stats().premeasure_queue_steps;
-    let queued = churn + 1;
-    assert!(steps >= queued, "every block was remembered: {steps} steps");
-    assert!(steps <= 3 * queued, "{steps} steps for {queued} blocks: not a constant per block");
-
-    // The worst case: the document is full, every block is remembered, and the blocks keep
-    // changing. Tidying the list finds almost nothing to take out, so it must not run for
-    // every id.
-    for n in 2..=64 {
-        let message = t.daemon.open(Block::command(n, "make", &[]));
-        t.receive(message);
-    }
-    let changes = 2_000;
-    for round in 0..changes {
-        let message = t.daemon.change(bid(1 + round % 64), |info| info.updated_ms += 1);
-        t.receive(message);
-    }
-    t.settle();
-    let steps = t.stats().premeasure_queue_steps;
-    let queued = queued + 63 + changes;
-    assert!(steps <= 3 * queued, "{steps} steps for {queued} blocks: not a constant per block");
-
-    // And the command that stayed was not pushed out by those that came and went: its
-    // header is there when the pane is, at the top of the document.
-    t.resize(PANE);
-    t.view(|view, _, cx| view.scroll_to_top(cx));
-    assert_eq!(t.frame().blocks[0].id, bid(1));
-    assert!(t.bounds(header_id(bid(1))).is_some());
 }
 
 // --- what a view leaves behind (spec §4.5, §2.4 M-07) -----------------------------------------------
