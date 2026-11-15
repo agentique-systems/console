@@ -408,6 +408,8 @@ Register-ScheduledTask -TaskName 'console-idle' -Action $action -Trigger $trigge
 "##;
 
 const LINUX_JOB: &str = r##"set -uo pipefail
+# One output stream: SSM logs stdout and stderr separately, which would reorder lines.
+exec 2>&1
 export HOME=/root
 export PATH=/opt/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 run=@RUN@
@@ -633,6 +635,8 @@ exit $code
 "##;
 
 const LINUX_BAKE: &str = r##"set -euo pipefail
+# One output stream: SSM logs stdout and stderr separately, which would reorder lines.
+exec 2>&1
 export DEBIAN_FRONTEND=noninteractive
 dl=/var/console/dl
 mkdir -p /var/console/active "$dl"
@@ -1071,7 +1075,7 @@ mod tests {
         for script in scripts {
             let lower = script.to_ascii_lowercase();
             assert!(!lower.contains("executionpolicy"));
-            assert!(!lower.contains("-encodedcommand"));
+            assert!(!lower.contains("encodedcommand"));
             assert!(!lower.contains("frombase64"));
         }
     }
