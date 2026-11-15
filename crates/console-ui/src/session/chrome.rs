@@ -583,9 +583,11 @@ mod tests {
         assert_eq!(jumps.get(), 1, "the button got its click");
 
         // Beside them, the cells are the program's.
-        let free = gpui::point(px(105.), status.bottom() + px(30.));
+        // Cell (10, 14): below the status line, left of the button.
+        let free = gpui::point(px(105.), px(290.));
+        assert!(status.bottom() < free.y && !jump.contains(&free));
         cx.simulate_mouse_down(free, gpui::MouseButton::Left, none);
         cx.run_until_parked();
-        assert_eq!(sent.borrow().len(), 1, "a report beside the controls");
+        assert_eq!(*sent.borrow(), [b"\x1b[<0;11;15M".to_vec()], "a report beside the controls");
     }
 }
