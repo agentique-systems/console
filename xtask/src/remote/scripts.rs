@@ -670,7 +670,7 @@ try {
       Write-Output "== task $taskName unregistered"
     }
   }
-  & aws s3 cp $out "s3://$bucket/results/$run/" --recursive --no-follow-symlinks --only-show-errors 2>&1 | ForEach-Object { "$_" }
+  & aws s3 cp $out "s3://$bucket/results/$run/" --recursive --no-follow-symlinks --only-show-errors 2>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { "$_" } }
   if ($LASTEXITCODE -ne 0) { Write-Output 'warning: uploading the results failed' }
   Remove-Tree $out
   Remove-Tree $work
@@ -707,7 +707,7 @@ $log.AutoFlush = $true
 function Invoke-Logged([string]$File, [string[]]$Arguments) {
   $ErrorActionPreference = 'Continue'
   $global:LASTEXITCODE = 1
-  & $File @Arguments 2>&1 | ForEach-Object { $log.WriteLine("$_") }
+  & $File @Arguments 2>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { $log.WriteLine($_.Exception.Message) } else { $log.WriteLine("$_") } }
   $LASTEXITCODE
 }
 function Invoke-Step([string]$File, [string[]]$Arguments) {
@@ -755,7 +755,7 @@ try {
   Set-Location -Path 'C:\'
   Copy-Results 'nextest' 'junit.xml'
   Copy-Results 'criterion' '*.json'
-  & sccache --show-stats 2>&1 | ForEach-Object { "$_" } | Set-Content -Path "$out\sccache.txt" -Encoding ASCII
+  & sccache --show-stats 2>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { "$_" } } | Set-Content -Path "$out\sccache.txt" -Encoding ASCII
   $log.Close()
   Set-Content -Path "$out\exit-code" -Value $code -Encoding ASCII
 }
@@ -848,7 +848,7 @@ Set-Content -Path 'C:\console\last-activity' -Value 'bake'
 function Invoke-Native([string]$File, [string[]]$Arguments) {
   $ErrorActionPreference = 'Continue'
   $global:LASTEXITCODE = 1
-  & $File @Arguments 2>&1 | ForEach-Object { "$_" }
+  & $File @Arguments 2>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { "$_" } }
   if ($LASTEXITCODE -ne 0) { throw "$File exited with $LASTEXITCODE" }
 }
 function Get-Pinned([string]$Url, [string]$Sha256, [string]$File) {
@@ -1350,6 +1350,13 @@ mod tests {
         assert!(script.contains("& cmd.exe /d /c rmdir /s /q $Path"));
         assert!(!script.contains("Remove-Item -Recurse"), "Remove-Item can follow junctions");
         assert!(script.contains("if ($code -eq 3010) {"));
+        // A merged stderr line is printed as its text, never as a raw error record (an empty one
+        // would print as "System.Management.Automation.RemoteException").
+        let bake = bake(Os::Windows, &toolchain());
+        for text in [&script, &bake] {
+            assert!(!text.contains("ForEach-Object { \"$_\" }"));
+            assert!(!text.contains("ForEach-Object { $log.WriteLine(\"$_\") }"));
+        }
         // Results are collected by the user's own task, not by SYSTEM.
         let body = script.split("$body = @'\n").nth(1).unwrap().split("\n'@\n").next().unwrap();
         assert!(body.contains("Copy-Results 'nextest' 'junit.xml'"));
