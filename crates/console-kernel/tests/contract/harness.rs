@@ -1,0 +1,685 @@
+//! The kernel contract harness: a real shell in a real pseudoterminal (`console_pty`), with
+//! its kernel channel, driven the way a session host drives it.
+//!
+//! * The shell is started from its bootstrap plan (`console_kernel::plan`) with the two pipe
+//!   ends inherited, and `init` is written at once.
+//! * A reader thread keeps everything the terminal writes and answers the console host's
+//!   cursor-position requests (`CSI 6 n`), as the session host's emulator does (the pinned
+//!   ConPTY waits for the answer, `docs/progress/archive-v1/spikes/M1-06-shells.md` §3.1).
+//! * A second thread keeps every line the shell writes to the channel.
+//! * Markers are found in the terminal stream by a scanner in this file (the production
+//!   scanner belongs to `console-terminal`). A marker counts only with the token the harness
+//!   issued for it.
+//!
+//! Sessions are hermetic by default: `HOME` (and on Windows `USERPROFILE`, `APPDATA`,
+//! `LOCALAPPDATA`) point into a temporary directory, so profiles, rc files, and history files
+//! are the test's own and no file of the machine's user is read or written. Every shell is
+//! ended through its `Pty` (Job Object on Windows, process group elsewhere); `Drop` kills it.
+
+use std::collections::VecDeque;
+use std::ffi::OsString;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use console_domain::{ExecEnv, LaunchSpec};
+use console_kernel::marker::{INTRODUCER, Marker};
+use console_kernel::{
+    BootstrapPlan, BootstrapRequest, ChannelNames, HostMessage, Level, ShellKind, ShellMessage,
+    Token, plan,
+};
+use console_pty::{InheritedPipe, Pty, PtyBackend, PtyReader, PtySize, PtyWriter, SpawnSpec};
+use uuid::Uuid;
+
+/// Bound for a shell to start and say hello (a cold PowerShell on a busy machine is slow).
+pub const START_TIMEOUT: Duration = Duration::from_secs(90);
+/// Bound for anything that should take milliseconds.
+pub const TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Whether this process runs on Windows (a run-time check: this crate has no `cfg` of an OS).
+pub fn windows() -> bool {
+    std::env::consts::OS == "windows"
+}
+
+/// A shell under test, found on this machine.
+#[derive(Debug, Clone)]
+pub struct Shell {
+    /// Which shell.
+    pub kind: ShellKind,
+    /// Absolute path of the program.
+    pub program: PathBuf,
+}
+
+impl Shell {
+    /// Finds `kind` on this machine, or prints a visible skip reason and returns `None`.
+    pub fn find(kind: ShellKind) -> Option<Shell> {
+        let found = match kind {
+            ShellKind::WindowsPowerShell if windows() => {
+                let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+                let path =
+                    Path::new(&root).join("System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+                path.is_file().then_some(path)
+            }
+            ShellKind::WindowsPowerShell => None,
+            ShellKind::Bash if windows() => {
+                let git = PathBuf::from("C:\\Program Files\\Git\\bin\\bash.exe");
+                git.is_file().then_some(git)
+            }
+            other => on_path(other.name()),
+        };
+        match found {
+            Some(program) => Some(Shell { kind, program }),
+            None => {
+                let thread = std::thread::current();
+                eprintln!(
+                    "SKIP {}: {} is not installed on this machine",
+                    thread.name().unwrap_or("?"),
+                    kind.name()
+                );
+                None
+            }
+        }
+    }
+}
+
+/// The first `name` (with `.exe` on Windows) on `PATH`.
+fn on_path(name: &str) -> Option<PathBuf> {
+    let file = if windows() { format!("{name}.exe") } else { name.to_owned() };
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join(&file))
+        .find(|candidate| candidate.is_file())
+}
+
+/// The pseudoterminal backend: the pinned ConPTY on Windows (skipped with a reason when it is
+/// not installed), the POSIX pty elsewhere.
+pub fn backend() -> Option<PtyBackend> {
+    match PtyBackend::native_default() {
+        Ok(backend) => Some(backend),
+        Err(error) => {
+            let thread = std::thread::current();
+            eprintln!("SKIP {}: {error}", thread.name().unwrap_or("?"));
+            None
+        }
+    }
+}
+
+/// How a session's environment is made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Home {
+    /// A fresh temporary home: the test's own profiles and history.
+    Hermetic,
+    /// The machine user's real configuration, read as it is. Only for a session in which no
+    /// command runs (so that no history file is written).
+    Real,
+}
+
+/// What everything the terminal wrote is kept in.
+#[derive(Default)]
+struct Screen {
+    bytes: Vec<u8>,
+    ended: bool,
+}
+
+/// Everything the shell wrote to the channel, as `(when, line)`.
+#[derive(Default)]
+struct Lines {
+    queue: VecDeque<(Instant, String)>,
+    ended: bool,
+}
+
+struct Shared<T> {
+    state: Mutex<T>,
+    changed: Condvar,
+}
+
+impl<T> Shared<T> {
+    fn new(value: T) -> Arc<Shared<T>> {
+        Arc::new(Shared { state: Mutex::new(value), changed: Condvar::new() })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, T> {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Waits until `ready` holds, up to `timeout`; returns the guard and whether it held.
+    fn wait_until(
+        &self,
+        timeout: Duration,
+        mut ready: impl FnMut(&T) -> bool,
+    ) -> (MutexGuard<'_, T>, bool) {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.lock();
+        loop {
+            if ready(&state) {
+                return (state, true);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return (state, false);
+            }
+            state = self
+                .changed
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
+/// A run that has started: its start marker has been seen.
+#[derive(Debug, Clone)]
+pub struct Started {
+    /// The run's id.
+    pub run_id: Uuid,
+    /// The run's token (kept to check that it never leaks).
+    pub token: Token,
+    /// Offset in the terminal stream right after the start marker.
+    pub output_from: usize,
+    /// Bytes of type-ahead the kernel discarded before the run.
+    pub discarded: u64,
+    /// From writing `run` to the channel to seeing the start marker (spec M-05).
+    pub submit_to_running: Duration,
+}
+
+/// A finished run.
+#[derive(Debug, Clone)]
+pub struct Finished {
+    /// The run as it started.
+    pub started: Started,
+    /// The bytes between the start and the end marker.
+    pub output: Vec<u8>,
+    /// The exit status in the end marker.
+    pub exit: Option<i32>,
+    /// The `finished` message's working directory.
+    pub cwd: String,
+    /// Offset right after the end marker.
+    pub output_to: usize,
+}
+
+impl Finished {
+    /// The run's output without VT sequences and carriage returns.
+    pub fn text(&self) -> String {
+        visible(&self.output)
+    }
+}
+
+/// One shell session under test.
+pub struct Kernel {
+    /// The plan it was started from.
+    pub plan: BootstrapPlan,
+    /// The session's process, pseudoterminal, and containment.
+    pub pty: Pty,
+    input: Arc<Mutex<PtyWriter>>,
+    screen: Arc<Shared<Screen>>,
+    lines: Arc<Shared<Lines>>,
+    to_shell: Mutex<Option<std::io::PipeWriter>>,
+    /// The hello message.
+    pub hello: ShellMessage,
+    /// Terminal bytes before the hello marker: the start-up output.
+    pub startup: Vec<u8>,
+    /// Offset right after the hello marker.
+    pub hello_end: usize,
+    /// Every token issued so far (init and runs).
+    pub tokens: Vec<Token>,
+    /// The session's starting directory.
+    pub work: PathBuf,
+    _dirs: Vec<tempfile::TempDir>,
+}
+
+/// Options for starting a kernel.
+pub struct Options<'a> {
+    /// Real or hermetic home.
+    pub home: Home,
+    /// Writes the test's own startup files into the hermetic home before the start.
+    pub setup: &'a dyn Fn(&Path),
+    /// Extra arguments of the launch spec.
+    pub args: Vec<String>,
+}
+
+impl Default for Options<'_> {
+    fn default() -> Self {
+        Options { home: Home::Hermetic, setup: &|_| {}, args: Vec::new() }
+    }
+}
+
+/// Where each PowerShell looks for its current-user, current-host profile under `home`.
+pub fn powershell_profile(kind: ShellKind, home: &Path) -> PathBuf {
+    match kind {
+        ShellKind::WindowsPowerShell => {
+            home.join("Documents\\WindowsPowerShell\\Microsoft.PowerShell_profile.ps1")
+        }
+        _ if windows() => home.join("Documents\\PowerShell\\Microsoft.PowerShell_profile.ps1"),
+        _ => home.join(".config/powershell/Microsoft.PowerShell_profile.ps1"),
+    }
+}
+
+/// The environment of a session (spec §6.7): this process's environment without Console's
+/// own variables, without the agent's process-scope execution policy (so that PowerShell runs
+/// under the machine's real policy, COMMON "execution policy"), without PowerShell's module
+/// path (each PowerShell computes its own), and with a hermetic home where asked.
+fn environment(home: Option<&Path>) -> Vec<(String, String)> {
+    let dropped = |name: &str| {
+        let upper = name.to_ascii_uppercase();
+        upper.starts_with("CONSOLE_")
+            || matches!(
+                upper.as_str(),
+                "PSEXECUTIONPOLICYPREFERENCE"
+                    | "PSMODULEPATH"
+                    | "HISTFILE"
+                    | "PROMPT_COMMAND"
+                    | "BASH_ENV"
+                    | "ENV"
+                    | "ZDOTDIR"
+                    | "TERM"
+                    | "COLORTERM"
+                    | "TERM_PROGRAM"
+            )
+            || (home.is_some()
+                && matches!(upper.as_str(), "HOME" | "USERPROFILE" | "APPDATA" | "LOCALAPPDATA"))
+    };
+    let mut env: Vec<(String, String)> =
+        std::env::vars().filter(|(name, _)| !dropped(name)).collect();
+    env.push(("TERM".into(), "xterm-256color".into()));
+    env.push(("COLORTERM".into(), "truecolor".into()));
+    env.push(("TERM_PROGRAM".into(), "Console".into()));
+    // No update check over the network from a test shell.
+    env.push(("POWERSHELL_UPDATECHECK".into(), "Off".into()));
+    env.push(("POWERSHELL_TELEMETRY_OPTOUT".into(), "1".into()));
+    if let Some(home) = home {
+        let text = |path: PathBuf| path.display().to_string();
+        env.push(("HOME".into(), text(home.to_path_buf())));
+        env.push(("HISTFILE".into(), text(home.join(".bash_history"))));
+        if windows() {
+            env.push(("USERPROFILE".into(), text(home.to_path_buf())));
+            env.push(("APPDATA".into(), text(home.join("AppData\\Roaming"))));
+            env.push(("LOCALAPPDATA".into(), text(home.join("AppData\\Local"))));
+        }
+    }
+    env
+}
+
+impl Kernel {
+    /// Starts `shell` with its kernel and waits for the hello marker and the first `ready`.
+    /// Panics (fails the test) if the kernel does not come up, with what the terminal showed.
+    pub fn start(shell: &Shell, backend: &PtyBackend, options: &Options<'_>) -> Kernel {
+        let home_dir = tempfile::Builder::new().prefix("ck-home-").tempdir().expect("home");
+        let work_dir = tempfile::Builder::new().prefix("ck-work-").tempdir().expect("work");
+        let integration = tempfile::Builder::new().prefix("ck-int-").tempdir().expect("dir");
+        let home = home_dir.path().to_path_buf();
+        if windows() {
+            for sub in ["AppData\\Roaming", "AppData\\Local", "Documents"] {
+                std::fs::create_dir_all(home.join(sub)).expect("home layout");
+            }
+        }
+        (options.setup)(&home);
+
+        let (from_host_read, to_shell) = console_pty::anonymous_pipe().expect("pipe");
+        let (from_shell, to_host_write) = console_pty::anonymous_pipe().expect("pipe");
+        let inherited = vec![
+            InheritedPipe::reader(from_host_read).expect("inheritable"),
+            InheritedPipe::writer(to_host_write).expect("inheritable"),
+        ];
+        let names = ChannelNames {
+            from_host: inherited[0].child_name(),
+            to_host: inherited[1].child_name(),
+        };
+        let spec = LaunchSpec {
+            env: ExecEnv::Host,
+            program: shell.program.display().to_string(),
+            args: options.args.clone(),
+            cwd: None,
+            env_overrides: Vec::new(),
+        };
+        let base = environment((options.home == Home::Hermetic).then_some(home.as_path()));
+        let plan = plan(&BootstrapRequest {
+            spec: &spec,
+            base_env: &base,
+            channel: &names,
+            integration_dir: integration.path(),
+            windows: windows(),
+            relay: None,
+        })
+        .expect("a bootstrap plan");
+        for file in &plan.files {
+            let path = integration.path().join(&file.relative_path);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+            std::fs::write(&path, &file.contents).expect("write plan file");
+        }
+        let spawn = SpawnSpec {
+            program: OsString::from(&plan.program),
+            args: plan.args.iter().map(OsString::from).collect(),
+            cwd: Some(work_dir.path().to_path_buf()),
+            env: plan.env.iter().map(|(k, v)| (OsString::from(k), OsString::from(v))).collect(),
+            size: PtySize::new(120, 40),
+        };
+        let (pty, reader, writer) =
+            Pty::spawn_inheriting(backend, &spawn, inherited).expect("spawn the shell");
+        let input = Arc::new(Mutex::new(writer));
+        let screen = Shared::new(Screen::default());
+        capture_screen(reader, Arc::clone(&screen), Arc::clone(&input));
+        let lines = Shared::new(Lines::default());
+        capture_lines(from_shell, Arc::clone(&lines));
+
+        let init = Token::generate().expect("token");
+        let mut kernel = Kernel {
+            plan,
+            pty,
+            input,
+            screen,
+            lines,
+            to_shell: Mutex::new(Some(to_shell)),
+            hello: ShellMessage::Ready { cwd: String::new() },
+            startup: Vec::new(),
+            hello_end: 0,
+            tokens: vec![init.clone()],
+            work: work_dir.path().to_path_buf(),
+            _dirs: vec![home_dir, work_dir, integration],
+        };
+        kernel.send(&HostMessage::Init { token: init.clone() });
+        let hello = kernel.next_message(START_TIMEOUT).unwrap_or_else(|| {
+            panic!("no hello from {:?}. Terminal: {}", shell.kind, kernel.dump())
+        });
+        assert!(
+            matches!(&hello, ShellMessage::Hello { level: Level::Full, protocol, .. } if protocol == "k0"),
+            "{hello:?}"
+        );
+        kernel.hello = hello;
+        let (at, end, _) = kernel
+            .find_marker(
+                0,
+                START_TIMEOUT,
+                |marker| matches!(marker, Marker::Hello { token } if token.matches(&init)),
+            )
+            .unwrap_or_else(|| panic!("no hello marker. Terminal: {}", kernel.dump()));
+        kernel.startup = kernel.screen.lock().bytes[..at].to_vec();
+        kernel.hello_end = end;
+        match kernel.next_message(TIMEOUT) {
+            Some(ShellMessage::Ready { .. }) => {}
+            other => panic!("expected ready, got {other:?}"),
+        }
+        kernel
+    }
+
+    /// Writes one message to the shell.
+    pub fn send(&self, message: &HostMessage) {
+        let mut guard = self.to_shell.lock().expect("lock");
+        let pipe = guard.as_mut().expect("the channel is open");
+        pipe.write_all(message.encode().as_bytes()).expect("write the channel");
+        pipe.flush().expect("flush");
+    }
+
+    /// The next message from the shell, decoded, or `None` on timeout or the end of the
+    /// channel. A line that does not decode fails the test.
+    pub fn next_message(&self, timeout: Duration) -> Option<ShellMessage> {
+        let (mut lines, _) = self.lines.wait_until(timeout, |l| !l.queue.is_empty() || l.ended);
+        let (_, line) = lines.queue.pop_front()?;
+        Some(ShellMessage::decode(&line).unwrap_or_else(|e| panic!("bad message {line:?}: {e}")))
+    }
+
+    /// Waits for the end of the channel (the shell closed its write end).
+    pub fn channel_ended(&self, timeout: Duration) -> bool {
+        self.lines.wait_until(timeout, |l| l.ended).1
+    }
+
+    /// Everything the terminal wrote so far.
+    pub fn bytes(&self) -> Vec<u8> {
+        self.screen.lock().bytes.clone()
+    }
+
+    /// Writes raw bytes to the terminal's input, as keys typed into a live cell.
+    pub fn type_keys(&self, bytes: &[u8]) {
+        let mut input = self.input.lock().expect("lock");
+        input.write_all(bytes).expect("write the terminal");
+        input.flush().expect("flush");
+    }
+
+    /// Finds the first marker for which `wanted` holds at or after `from`. Returns its start,
+    /// the offset right after it, and the marker. Other OSC 7711 sequences are skipped: they
+    /// are not boundaries.
+    pub fn find_marker(
+        &self,
+        from: usize,
+        timeout: Duration,
+        mut wanted: impl FnMut(&Marker) -> bool,
+    ) -> Option<(usize, usize, Marker)> {
+        let mut found = None;
+        let (guard, ok) = self.screen.wait_until(timeout, |screen| {
+            for (at, end, marker) in scan(&screen.bytes, from) {
+                if let Some(marker) = marker
+                    && wanted(&marker)
+                {
+                    found = Some((at, end, marker));
+                    return true;
+                }
+            }
+            screen.ended
+        });
+        drop(guard);
+        if ok { found } else { None }
+    }
+
+    /// Submits `text` and waits until the run has started.
+    pub fn start_run(&mut self, text: &str) -> Started {
+        self.start_run_for(|_| text.to_owned())
+    }
+
+    /// Submits the text `text_for` makes from the run's id, and waits until the run has
+    /// started.
+    pub fn start_run_for(&mut self, text_for: impl FnOnce(Uuid) -> String) -> Started {
+        let run_id = Uuid::now_v7();
+        let text = &text_for(run_id);
+        let token = Token::generate().expect("token");
+        self.tokens.push(token.clone());
+        let from = self.screen.lock().bytes.len();
+        let sent = Instant::now();
+        self.send(&HostMessage::Run { run_id, token: token.clone(), text: text.to_owned() });
+        let (_, end, marker) = self
+            .find_marker(from, TIMEOUT, |marker| {
+                matches!(marker, Marker::Start { run_id: id, token: t, .. } if *id == run_id && t.matches(&token))
+            })
+            .unwrap_or_else(|| panic!("run {text:?} did not start. Terminal: {}", self.dump()));
+        let submit_to_running = sent.elapsed();
+        let Marker::Start { discarded, .. } = marker else { unreachable!("matched above") };
+        Started { run_id, token, output_from: end, discarded, submit_to_running }
+    }
+
+    /// Waits for the end marker of `started` (and the `finished` and `ready` messages).
+    pub fn finish_run(&mut self, started: Started, timeout: Duration) -> Finished {
+        let (at, end, marker) = self
+            .find_marker(started.output_from, timeout, |marker| {
+                matches!(marker, Marker::End { run_id, token, .. } if *run_id == started.run_id && token.matches(&started.token))
+            })
+            .unwrap_or_else(|| panic!("the run did not end. Terminal: {}", self.dump()));
+        let Marker::End { exit, .. } = marker else { unreachable!("matched above") };
+        let output = self.screen.lock().bytes[started.output_from..at].to_vec();
+        let cwd = match self.next_message(TIMEOUT) {
+            Some(ShellMessage::Finished { run_id, exit: reported, cwd }) => {
+                assert_eq!(run_id, started.run_id);
+                assert_eq!(reported, exit, "finished and the end marker agree");
+                cwd
+            }
+            Some(other) => panic!("expected finished, got {other:?}"),
+            None => panic!("no finished message. Terminal: {}", self.dump()),
+        };
+        match self.next_message(TIMEOUT) {
+            Some(ShellMessage::Ready { .. }) => {}
+            other => panic!("expected ready, got {other:?}"),
+        }
+        Finished { started, output, exit, cwd, output_to: end }
+    }
+
+    /// Runs `text` to its end.
+    pub fn run(&mut self, text: &str) -> Finished {
+        let started = self.start_run(text);
+        self.finish_run(started, TIMEOUT)
+    }
+
+    /// Sends a request and returns the first reply.
+    pub fn request(&self, message: &HostMessage) -> (ShellMessage, Duration) {
+        let sent = Instant::now();
+        self.send(message);
+        let reply = self.next_message(TIMEOUT).expect("a reply");
+        (reply, sent.elapsed())
+    }
+
+    /// The last 3000 bytes of the terminal, readable, for failure messages.
+    pub fn dump(&self) -> String {
+        let bytes = self.bytes();
+        printable(&bytes[bytes.len().saturating_sub(3000)..])
+    }
+}
+
+impl Drop for Kernel {
+    fn drop(&mut self) {
+        let _ = self.pty.kill();
+        let _ = self.pty.wait(TIMEOUT);
+        let _ = self.pty.terminate();
+        let ended = self.screen.wait_until(TIMEOUT, |screen| screen.ended).1;
+        if !ended {
+            eprintln!("the terminal output did not end within {TIMEOUT:?}");
+        }
+        if let Ok(Some(count)) = self.pty.process_count() {
+            assert_eq!(count, 0, "a process of the session was left running");
+        }
+    }
+}
+
+/// Reads the terminal to its end on a thread, answering `CSI 6 n`.
+fn capture_screen(
+    mut reader: PtyReader,
+    screen: Arc<Shared<Screen>>,
+    input: Arc<Mutex<PtyWriter>>,
+) {
+    std::thread::spawn(move || {
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut answered = 0usize;
+        loop {
+            let n = reader.read(&mut buf).unwrap_or(0);
+            let mut state = screen.lock();
+            if n == 0 {
+                state.ended = true;
+                screen.changed.notify_all();
+                return;
+            }
+            state.bytes.extend_from_slice(&buf[..n]);
+            let from = answered.saturating_sub(3);
+            let requests = count(&state.bytes[from..], b"\x1b[6n");
+            answered = state.bytes.len();
+            drop(state);
+            screen.changed.notify_all();
+            for _ in 0..requests {
+                if let Ok(mut input) = input.lock() {
+                    let _ = input.write_all(b"\x1b[1;1R").and_then(|()| input.flush());
+                }
+            }
+        }
+    });
+}
+
+/// Reads the channel line by line on a thread.
+fn capture_lines(pipe: std::io::PipeReader, lines: Arc<Shared<Lines>>) {
+    std::thread::spawn(move || {
+        let reader = BufReader::new(pipe);
+        for line in reader.lines() {
+            let Ok(line) = line else { break };
+            let mut state = lines.lock();
+            state.queue.push_back((Instant::now(), line));
+            drop(state);
+            lines.changed.notify_all();
+        }
+        lines.lock().ended = true;
+        lines.changed.notify_all();
+    });
+}
+
+fn count(haystack: &[u8], needle: &[u8]) -> usize {
+    haystack.windows(needle.len()).filter(|window| *window == needle).count()
+}
+
+/// Every OSC 7711 at or after `from`: `(start, end, marker or None if it is not one)`. An
+/// unterminated one at the end of the bytes is left for later.
+pub fn scan(bytes: &[u8], from: usize) -> Vec<(usize, usize, Option<Marker>)> {
+    let mut found = Vec::new();
+    let mut at = from;
+    while let Some(offset) = find(&bytes[at.min(bytes.len())..], INTRODUCER) {
+        let start = at + offset;
+        let payload_from = start + INTRODUCER.len();
+        let rest = &bytes[payload_from..];
+        let st = find(rest, b"\x1b\\").map(|n| (n, 2));
+        let bel = rest.iter().position(|&b| b == 0x07).map(|n| (n, 1));
+        let Some((len, terminator)) = [st, bel].into_iter().flatten().min_by_key(|(n, _)| *n)
+        else {
+            break;
+        };
+        let end = payload_from + len + terminator;
+        let marker = Marker::parse_payload(&rest[..len]).ok();
+        found.push((start, end, marker));
+        at = end;
+    }
+    found
+}
+
+/// Position of the first `needle` in `haystack`.
+pub fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|window| window == needle)
+}
+
+/// Text without VT sequences (CSI, OSC, other escapes) and without carriage returns.
+pub fn visible(bytes: &[u8]) -> String {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            0x1b if bytes.get(i + 1) == Some(&b'[') => {
+                i += 2;
+                while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                    i += 1;
+                }
+                i += 1;
+            }
+            0x1b if matches!(bytes.get(i + 1), Some(b']' | b'P' | b'_' | b'^')) => {
+                i += 2;
+                while i < bytes.len() {
+                    if bytes[i] == 0x07 {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'\\') {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            0x1b => i += 2,
+            b'\r' => i += 1,
+            byte => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Bytes for humans: `\e` for ESC, `\a` for BEL, `\r`, `\n`, `\xNN`.
+pub fn printable(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for chunk in bytes.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            match c {
+                '\x1b' => out.push_str("\\e"),
+                '\x07' => out.push_str("\\a"),
+                '\r' => out.push_str("\\r"),
+                '\n' => out.push_str("\\n"),
+                c if c.is_control() => out.push_str(&format!("\\x{:02x}", c as u32)),
+                c => out.push(c),
+            }
+        }
+        for byte in chunk.invalid() {
+            out.push_str(&format!("\\x{byte:02x}"));
+        }
+    }
+    out
+}

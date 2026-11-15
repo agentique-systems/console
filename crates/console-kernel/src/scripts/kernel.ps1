@@ -12,6 +12,10 @@
 # calls prompt, which returns the end marker as the prompt text: the console host writes it
 # right after the run's output, and the shell's own prompt is never drawn.
 #
+# History: the input loop adds every run to PowerShell's own history (Get-History). PSReadLine's
+# history (its file, which other terminals read) is not updated: PSReadLine builds its history
+# only inside its own ReadLine, which never runs here, and its AddToHistory then fails.
+#
 # Rules for this file (checked by tests): ASCII only, no double-quote character, comments only
 # on lines of their own (they are removed before the text goes on the command line). It
 # defines one global variable (__ConsoleKernel) and two global functions (prompt and
@@ -99,17 +103,6 @@
         $task.Result
     }
 
-    # Adds a line to PSReadLine's history (its file and its list), as PSReadLine does for a
-    # line typed at its prompt. PowerShell's own history gets the line from the input loop.
-    $k.AddReadLineHistory = {
-        param([string]$Text)
-        try {
-            if ('Microsoft.PowerShell.PSConsoleReadLine' -as [type]) {
-                [Microsoft.PowerShell.PSConsoleReadLine]::AddToHistory($Text)
-            }
-        } catch { }
-    }
-
     # Ends the run in progress, if any, and returns the marker to write: the end marker, the
     # hello marker the first time, else a marker that is no boundary (the console host
     # replaces an empty prompt with its own text, so the prompt is never empty).
@@ -171,7 +164,6 @@
                 $before = $null
                 if ($variable) { $before = $variable.Value }
                 $st.Run = @{ Id = $f[1]; Token = $f[2]; ExitBefore = $before }
-                & $st.AddReadLineHistory $text
                 [Console]::Write($st.Esc + ']7711;S;' + $f[1] + ';' + $f[2] + ';' + $discarded + $st.Esc + '\')
                 return $text
             } elseif ($f[0] -ceq 'complete' -and $f.Count -ge 4) {
@@ -202,7 +194,6 @@
                 & $st.Send ('completeness ' + $f[1] + ' ' + $state)
             } elseif ($f[0] -ceq 'add-history' -and $f.Count -ge 2) {
                 $text = & $st.Dec $f[1]
-                & $st.AddReadLineHistory $text
                 try {
                     $now = Get-Date
                     Add-History -InputObject ([pscustomobject]@{ CommandLine = $text; ExecutionStatus = 'Completed'; StartExecutionTime = $now; EndExecutionTime = $now })
