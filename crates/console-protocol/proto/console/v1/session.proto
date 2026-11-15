@@ -279,6 +279,10 @@ message DocumentSubscribeRequest {
   // Answer with a snapshot even if the delta log reaches back to `last_seq`. A client sets
   // this after it refused a delta, so the same delta is not replayed to it again. (C-1.2)
   bool force_snapshot = 5;
+  // The width the client's retained row counts of closed blocks were laid out for; 0 when it
+  // retains none. On a replay the daemon re-announces closed blocks only if this differs from
+  // `cols`. (C-1.4)
+  uint32 layout_cols = 6;
 }
 
 // Followed by DocumentDelta stream frames with seq > resume_seq.
@@ -287,7 +291,10 @@ message DocumentSubscribeRequest {
 // 0, 1, 2, … and `more` set on all but the last. A client installs a snapshot only when it
 // has every page in order; a missing, repeated, or out-of-order page, or more blocks than
 // `total_blocks`, is a protocol error (resubscribe). Pages of any other request id are not
-// part of this response.
+// part of this response. The daemon may restart a snapshot under the same request id (page 0
+// again) when the document changed too much while paging; the client then discards the pages
+// it held. `cols` of 0 in a request is refused with INVALID_REQUEST; widths above 1,000 are
+// clamped to 1,000. (C-1.4)
 message DocumentSubscribeResponse {
   // True when the delta log no longer reaches back to `last_seq` (or the client asked for
   // it): `blocks` is then the complete block list and the client replaces its state.
@@ -311,7 +318,13 @@ message DocumentSetWindowRequest {
   uint32 cols = 3;
 }
 
-message DocumentSetWindowResponse {}
+// The values in effect after the daemon applied its limits: a window larger than the daemon
+// allows is clamped, and `cols` is clamped to the supported range (0 is refused with
+// INVALID_REQUEST; widths above 1,000 are clamped to 1,000). (C-1.4)
+message DocumentSetWindowResponse {
+  ViewportWindow window = 1;
+  uint32 cols = 2;
+}
 
 message DocumentUnsubscribeRequest {
   bytes document_id = 1;
@@ -353,7 +366,13 @@ message RowsDelta {
   Cursor cursor = 6;
   // The block revision this patch applies to. A client whose rows of the block are from
   // another revision drops them (and fetches again) instead of patching them. (C-1.2)
+  // `base_revision == revision` marks a patch that stands alone: it does not depend on rows
+  // the client holds, and replaces them from `first_row` to the end of the block. (C-1.4)
   uint64 base_revision = 7;
+  // The width in columns the rows are laid out for; 0 means the PTY width (the active block).
+  // A client whose layout width for this block differs discards the rows and fetches at its
+  // own width instead of storing them. (C-1.4)
+  uint32 cols = 8;
 }
 
 message BlockOpened {

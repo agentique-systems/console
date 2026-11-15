@@ -296,6 +296,7 @@ fn the_cursor_comes_with_rows_and_with_block_metadata() {
         row_count: 2,
         cursor: Some(at(3, 1)),
         base_revision: 1,
+        cols: 0,
     }));
     view.apply_delta(&delta(1, vec![with_cursor])).unwrap();
     assert_eq!(view.cursor(bid(1)), Some(data(3, 1)));
@@ -759,6 +760,7 @@ fn a_block_that_gains_the_cursor_takes_it_from_the_others() {
         row_count: 2,
         cursor: Some(at(5)),
         base_revision: 1,
+        cols: 0,
     }));
     view.apply_delta(&delta(1, vec![rows])).unwrap();
     assert_eq!(view.cursor_block(), Some(bid(2)));

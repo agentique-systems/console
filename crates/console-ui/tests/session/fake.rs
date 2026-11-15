@@ -257,6 +257,7 @@ impl Daemon {
                 row_count: block.info.row_count,
                 cursor: block.info.cursor,
                 base_revision: block.info.revision,
+                cols: 0,
             })));
         }
         self.blocks.push(block);
@@ -288,6 +289,7 @@ impl Daemon {
             row_count: block.info.row_count,
             cursor,
             base_revision,
+            cols: 0,
         }));
         self.delta(vec![rows_op])
     }

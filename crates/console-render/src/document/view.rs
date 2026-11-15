@@ -602,6 +602,9 @@ impl DocumentView {
             window: Some(self.window_message()),
             cols: self.cols,
             force_snapshot: self.force_snapshot,
+            // Contract C-1.4, interim: 0 says "no retained layout", so a replay re-announces
+            // closed blocks, as before. A follow-up sends the width the retained counts are for.
+            layout_cols: 0,
         }
     }
 

@@ -734,6 +734,7 @@ fn hostile_op() -> BoxedStrategy<pb::DocumentOp> {
                         row_count,
                         cursor,
                         base_revision,
+                        cols: 0,
                     })
                 }),
             6 => hostile_alt_screen().prop_map(Wire::AltScreen),

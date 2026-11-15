@@ -1,7 +1,7 @@
 # Console — STATUS (blackboard; only the lead writes this file)
 
 Updated: 2026-11-14 · Milestone: **M0 Foundations** · Plan: `docs/progress/PLAN-M0.md`
-Spec: `docs/spec/Console_Specification_v1.2.md` · Contract version: **C-1.3**
+Spec: `docs/spec/Console_Specification_v1.2.md` · Contract version: **C-1.4**
 
 ## Resume here (lead)
 
@@ -85,6 +85,7 @@ Status: `todo` → `running` → `review` → `merged` (or `blocked`). One row p
 | C-1.1 | 2026-11-14 | Additive: `console_protocol::STREAM_FRAME_TARGET_LEN` (64 KiB); `console_blocks::rows::{RowStore, SimpleRowStore}` (seam between the session engine and block history; rows are `console_terminal::Row`); workspace table gains the VT, unicode, `libc`, `base64`, `getrandom`, `subtle` crates; `criterion` pinned to 0.7. |
 | C-1.2 | 2026-11-14 | Additive. `session.proto`: `BlockInfo.cursor`, `RowsDelta.base_revision`, `DocumentSubscribeRequest.force_snapshot`, `DocumentSubscribeResponse.{alt_screen, page, total_blocks}`; documented rules: paged snapshots are installed only complete and in order; a `BlockRowsResponse` is ordered after every delta that brought the block to its `revision` and before any later change; every revision change reaches every subscriber. `console_blocks::rows::RowStore::seal()` (default no-op). Origin: M1-10 and M1-13 requests, confirmed by review. |
 | C-1.3 | 2026-11-14 | Additive. `session.proto`: `DocumentOp.verification_lost` (`VerificationLost { reason }`): every block reported as verified is unverified from that delta on (ADR-021 amendment; ADR-008 Amendment B). Interim in `console-render`: the op is refused (`ViewError::Unsupported`), which forces a snapshot carrying the downgraded labels; applied in place by a follow-up. Workspace: `console-mux` crate skeleton; `consoled` and `async-channel` in the dependency table. |
+| C-1.4 | 2026-11-15 | Additive. `session.proto`: `RowsDelta.cols` (the width rows are laid out for; lets the publisher push wrapped rows of a closed block), `DocumentSubscribeRequest.layout_cols` (so a replay need not re-announce every closed block), `DocumentSetWindowResponse { window, cols }` (values in effect after clamping); documented: `base_revision == revision` stands alone, a snapshot may restart under its request id, `cols` 0 is refused and widths above 1,000 are clamped. `console_blocks::Document::position_of`. Interim in `console-render`: `layout_cols` is sent as 0 and `RowsDelta.cols` is not yet checked (follow-up). Gate: 1,000 tests across protocol, render, mux, benchmarks, and the GUI crates; daemon, client, and integration tests compile. |
 
 ## Gate results
 

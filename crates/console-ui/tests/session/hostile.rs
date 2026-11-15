@@ -209,6 +209,7 @@ fn malformed(which: usize, daemon: &Daemon) -> SessionMessage {
             row_count: 1,
             cursor: None,
             base_revision: 8,
+            cols: 0,
         })
     };
     match which % 8 {
