@@ -97,6 +97,12 @@ struct Rig {
     skip_empty: bool,
     /// The publisher reads through the runtime's `EngineAccess` instead of the engine.
     through_access: bool,
+    /// Every engine call is checked against what the publisher assumes of a call without
+    /// events ([`Rig::engine_call`]). The check reads the whole document twice per call: a
+    /// test that builds a long history turns it off for that part.
+    check_quiet_calls: bool,
+    /// Engine calls without an event that the check has seen.
+    quiet_calls: u64,
 }
 
 impl Rig {
@@ -115,6 +121,8 @@ impl Rig {
             lost: false,
             skip_empty: false,
             through_access: false,
+            check_quiet_calls: true,
+            quiet_calls: 0,
         }
     }
 
@@ -178,10 +186,11 @@ impl Rig {
     /// "What the publisher assumes of the engine"): a call that reports no event has changed
     /// nothing the publisher reads, unless a synchronized update is open.
     fn engine_call<R>(&mut self, call: impl FnOnce(&mut Engine, &mut Vec<EngineEvent>) -> R) -> R {
-        let before = self.reads();
+        let before = self.check_quiet_calls.then(|| self.reads());
         let mut events = Vec::new();
         let result = call(&mut self.engine, &mut events);
-        if events.is_empty() {
+        if let Some(before) = before.filter(|_| events.is_empty()) {
+            self.quiet_calls += 1;
             let after = self.reads();
             assert!(
                 before.0 || after.0 || before.1 == after.1,

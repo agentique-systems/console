@@ -312,6 +312,7 @@ fn run(limits: PublisherLimits, steps: Vec<Step>, driver: Driver) -> Reached {
         lost: rig.lost,
         row_responses: clients.iter().map(|client| client.responses.len() as u64).sum(),
         errors: clients.iter().map(|client| u64::from(client.errors)).sum(),
+        quiet_calls: rig.quiet_calls,
     }
 }
 
@@ -321,6 +322,8 @@ struct Reached {
     lost: bool,
     row_responses: u64,
     errors: u64,
+    /// Engine calls without an event, each checked against the publisher's assumption.
+    quiet_calls: u64,
 }
 
 /// The generated sessions are only worth their name if they reach the publisher's paths. A
@@ -333,8 +336,13 @@ fn the_generated_sessions_reach_every_path() {
     let config = Config { cases: 300, failure_persistence: None, ..Config::default() };
     let rng = TestRng::deterministic_rng(RngAlgorithm::ChaCha);
     let mut runner = TestRunner::new_with_rng(config, rng);
-    let total =
-        std::cell::RefCell::new((crate::publish::PublisherStats::default(), 0u64, 0u64, 0u64));
+    let total = std::cell::RefCell::new((
+        crate::publish::PublisherStats::default(),
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+    ));
     let strategy = (limits(), proptest::collection::vec(step(), 1..90), driver());
     runner
         .run(&strategy, |(limits, steps, driver)| {
@@ -357,11 +365,13 @@ fn the_generated_sessions_reach_every_path() {
             total.1 += u64::from(reached.lost);
             total.2 += reached.row_responses;
             total.3 += reached.errors;
+            total.4 += reached.quiet_calls;
             Ok(())
         })
         .expect("every session converges");
-    let (stats, lost, row_responses, errors) = *total.borrow();
+    let (stats, lost, row_responses, errors, quiet_calls) = *total.borrow();
     println!("{stats:?} lost {lost} row responses {row_responses} errors {errors}");
+    println!("quiet engine calls {quiet_calls}");
     assert!(stats.seqs > 3_000, "{stats:?}");
     assert!(stats.rows > 10_000, "{stats:?}");
     assert!(stats.replays > 50 && stats.snapshots > 300, "{stats:?}");
@@ -374,6 +384,8 @@ fn the_generated_sessions_reach_every_path() {
     assert!(stats.fetches > 500 && row_responses > 500, "{stats:?}");
     assert!(stats.deferred_fetches > 20, "{stats:?}");
     assert!(lost > 5, "verification lost in {lost} sessions");
+    // Engine calls without an event were held to the publisher's assumption about them.
+    assert!(quiet_calls > 1_000, "{quiet_calls} engine calls without an event");
 }
 
 proptest! {

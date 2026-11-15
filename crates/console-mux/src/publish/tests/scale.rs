@@ -316,6 +316,8 @@ impl DocumentSource for Counting<'_> {
 /// engine counted.
 fn real_session_cost(commands: usize) -> (u64, u64, u64) {
     let mut rig = Rig::new(60, 10, PublisherLimits::default());
+    // The check of event-less calls reads the whole history with every call: not for this.
+    rig.check_quiet_calls = false;
     let command = [o("A"), "$ ".into(), o("B"), "make\r\n".into(), o("C")].concat();
     for n in 0..commands {
         rig.feed(&command);
