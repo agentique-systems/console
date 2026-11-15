@@ -26,8 +26,8 @@ use std::time::{Duration, Instant};
 use console_domain::{BlockKind, EnvPath, ExitInfo, ExitStatus, SessionState, Trust};
 use console_mux::session::{
     ClientId, IntegrationLevel, LaunchPath, NativePty, PlainReason, PtyHost, READ_CHUNK,
-    RuntimeOptions, SessionConfig, SessionHandle, SessionRuntime, SessionVerification, ShellAuth,
-    SpawnedPty, VerificationLoss, spawn_session,
+    RuntimeOptions, SessionConfig, SessionError, SessionHandle, SessionInfo, SessionRuntime,
+    SessionVerification, ShellAuth, SpawnedPty, VerificationLoss, spawn_session,
 };
 use console_platform::procenv::EnvBlock;
 use console_pty::{PtyError, SpawnSpec};
@@ -229,42 +229,6 @@ impl Live {
         token.map(|(_, token)| token.clone()).expect("the child was started with a token")
     }
 
-    /// Whether process `pid` exists and is the program `image`, asked from a short-lived
-    /// session of its own (`tasklist` or `ps`: read-only, windowless, ended by itself).
-    fn process_exists(&self, pid: u32, image: &str) -> bool {
-        let (program, args): (PathBuf, Vec<String>) = if on_windows() {
-            let filter = format!("PID eq {pid}");
-            let args = ["/FI", filter.as_str(), "/FO", "CSV", "/NH"];
-            (system32().join("tasklist.exe"), args.map(str::to_owned).to_vec())
-        } else {
-            let args = ["-p", &pid.to_string(), "-o", "pid=,comm="];
-            (PathBuf::from("/bin/ps"), args.map(str::to_owned).to_vec())
-        };
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let (session, seen) = self.start(&program.to_string_lossy(), &args);
-        assert_eq!(seen.infos()[0].failure, None, "the process lister could not be started");
-        seen.wait_state_where("the process lister to end", |state| state.is_terminal());
-        let rows = all_rows(&session);
-        session.remove().expect("exited");
-        let image = image.to_ascii_lowercase();
-        rows.iter().map(|row| row.to_ascii_lowercase()).any(|row| {
-            let listed = if on_windows() {
-                row.contains(&format!("\"{pid}\""))
-            } else {
-                row.split_whitespace().next() == Some(pid.to_string().as_str())
-            };
-            // A process id is reused; the same id for another program is not our process.
-            listed && row.contains(&image)
-        })
-    }
-
-    /// Waits until the process is gone (its handles close a moment after its exit).
-    fn wait_gone(&self, pid: u32, image: &str) {
-        wait_until(&format!("process {pid} ({image}) to be gone"), || {
-            !self.process_exists(pid, image)
-        });
-    }
-
     /// Ends every session, checks the thread account, and removes the home directory.
     fn finish(self) {
         self.runtime.shutdown();
@@ -283,6 +247,23 @@ impl Live {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
+}
+
+/// What a session's containment must hold once the session has ended by an end that takes
+/// everything: nothing. Where the platform counts (Windows, the Job Object) that is a zero;
+/// elsewhere an empty process group, or no answer.
+fn assert_nothing_left(info: &SessionInfo) {
+    if on_windows() {
+        assert_eq!(info.processes_at_end, Some(0), "{info:?}");
+    } else {
+        assert!(matches!(info.processes_at_end, Some(0) | None), "{info:?}");
+    }
+}
+
+/// The session test fixture of this package, built with the tests: a bounded program that
+/// puts off the graceful end (see `src/session/fixture.rs`).
+fn fixture_program() -> String {
+    env!("CARGO_BIN_EXE_mux-session-fixture").to_owned()
 }
 
 fn type_line(session: &SessionHandle, line: &str) {
@@ -602,9 +583,9 @@ fn a_graceful_end_closes_the_shell_and_leaves_no_process() {
     let shell = plain_shell().expect("checked by the sentinel test");
     let (session, seen) = fx.start(&shell, &[]);
     wait_ready(&session, on_windows());
-    let pid = session.info().pid.expect("running");
-    let image = if on_windows() { "cmd.exe" } else { "sh" };
-    assert!(fx.process_exists(pid, image), "the shell runs");
+    if on_windows() {
+        assert_eq!(session.process_count(), Some(1), "the shell, in its job");
+    }
 
     let asked = Instant::now();
     session.terminate(false).expect("accepted");
@@ -614,10 +595,9 @@ fn a_graceful_end_closes_the_shell_and_leaves_no_process() {
     assert_eq!(exited.state, SessionState::Exited(ExitStatus::Signaled(1)));
     assert_eq!(seen.states()[..2], [SessionState::Running, SessionState::Terminating]);
     assert!(asked.elapsed() < Duration::from_secs(5), "the grace was not needed");
-    fx.wait_gone(pid, image);
-    // Only the worker of the exited session is left (the listers' workers end by themselves).
-    wait_until("the threads of the process listers to end", || fx.runtime.stats().threads == 1);
-    assert_eq!(fx.runtime.stats().sessions, 1);
+    assert_nothing_left(&exited);
+    assert_eq!(session.process_count(), None);
+    assert_eq!(fx.runtime.stats().threads, 1, "only the worker of the exited session");
     fx.finish();
 }
 
@@ -631,26 +611,14 @@ fn a_forced_end_takes_the_shell_and_what_it_started() {
     let (session, seen) = fx.start(&bash, &[]);
     assert_eq!(session.info().launch, Some(LaunchPath::Integrated(IntegrationLevel::Full)));
     wait_ready(&session, true);
-    // The shell says which processes these are; nothing is looked up by name.
-    type_line(
-        &session,
-        if on_windows() {
-            "sleep 20 & echo \"pids:$(cat /proc/$$/winpid):$(cat /proc/$!/winpid):\""
-        } else {
-            "sleep 20 & echo \"pids:$$:$!:\""
-        },
-    );
-    let row = wait_for("the process ids", || {
-        all_rows(&session)
-            .into_iter()
-            .find(|row| row.starts_with("pids:") && row.ends_with(':') && !row.contains('$'))
-    });
-    let pids: Vec<u32> = row.split(':').filter_map(|field| field.parse().ok()).collect();
-    assert_eq!(pids.len(), 2, "{row}");
-    let (shell_pid, child_pid) = (pids[0], pids[1]);
-    let started = session.info().pid.expect("running");
-    assert!(fx.process_exists(shell_pid, "bash"), "the shell runs");
-    assert!(fx.process_exists(child_pid, "sleep"), "its child runs");
+    let before = session.process_count();
+    type_line(&session, "sleep 20 & echo started:$?:");
+    wait_for_row(&session, "the child to be started", |row| row == "started:0:");
+    if on_windows() {
+        // The session's job holds the launcher, the shell, and now the child.
+        let with_child = session.process_count().expect("Windows counts the job");
+        assert!(with_child >= 3 && Some(with_child) > before, "{before:?} -> {with_child}");
+    }
 
     let asked = Instant::now();
     session.terminate(true).expect("accepted");
@@ -658,39 +626,105 @@ fn a_forced_end_takes_the_shell_and_what_it_started() {
     eprintln!("forced end took {:?} (indicative)", asked.elapsed());
     assert_eq!(exited.state, SessionState::Exited(ExitStatus::Signaled(9)));
     assert!(!exited.output_incomplete, "the output was read to its end");
-    for (pid, image) in [(started, "bash"), (shell_pid, "bash"), (child_pid, "sleep")] {
-        fx.wait_gone(pid, image);
-    }
+    assert_nothing_left(&exited);
     fx.finish();
 }
 
-/// Required test 6: a shell that was told to ignore the hang-up does not outlast the grace.
-/// Which step ended it cannot be seen from outside a real pseudoterminal (the scripted one
-/// proves the forced step); what is asserted is the bound and that nothing is left.
+/// Required test 6, the forced step proven with a real process: a program that puts off the
+/// graceful end for three seconds (and would then obey it, and would exit by itself after
+/// eight in any case) is ended by force when the grace of one second is over.
 #[test]
-fn a_shell_that_ignores_the_hang_up_does_not_outlast_the_grace() {
+fn a_program_that_puts_off_the_graceful_end_is_forced_after_the_grace() {
     const GRACE: Duration = Duration::from_secs(1);
+    const HOLD: Duration = Duration::from_secs(3);
     let Some(fx) = live() else { return };
-    let Some(bash) = bash() else { return skip("bash is not installed") };
-    let mut config = fx.config(&bash, &[]);
+    let mut config = fx.config(&fixture_program(), &["stubborn", "3000", "8000"]);
     config.limits.terminate_grace = GRACE;
     let (session, seen) = fx.start_with(config, None);
-    wait_ready(&session, true);
-    type_line(&session, "trap '' HUP");
-    wait_command(&session, "trap '' HUP");
-    wait_ready(&session, true);
-    let pid = session.info().pid.expect("running");
+    let running = session.info();
+    assert_eq!(running.state, SessionState::Running, "{running:?}");
+    assert_eq!(running.launch, Some(LaunchPath::Plain(PlainReason::NotAvailable)));
+    wait_for_row(&session, "the program to be ready", |row| row == "ready");
 
     let asked = Instant::now();
     session.terminate(false).expect("accepted");
+    seen.wait_state(SessionState::Terminating);
     let exited = seen.wait_state_where("the end", |state| state.is_terminal());
     let took = asked.elapsed();
-    eprintln!("ended {:?} after the request as {:?} (indicative)", took, exited.state);
-    assert!(matches!(exited.state, SessionState::Exited(ExitStatus::Signaled(1 | 9))));
-    // Windows itself ends a process stuck in its close handler after five seconds; the
-    // session's own bound is the grace, and it is the one that held.
-    assert!(took < GRACE + Duration::from_secs(3), "{took:?}");
-    fx.wait_gone(pid, "bash");
+    eprintln!(
+        "forced {took:?} after the graceful request (grace {GRACE:?}, the program holds {HOLD:?})"
+    );
+    // By force (it would have been `Code(1)` at three seconds, had it been left to obey),
+    // not before the grace, and well before the program would have gone by itself.
+    assert_eq!(exited.state, SessionState::Exited(ExitStatus::Signaled(9)));
+    assert!(took >= GRACE, "{took:?}");
+    assert!(took < HOLD, "{took:?}");
+    assert_nothing_left(&exited);
+    fx.finish();
+}
+
+/// Spec §4.5 with a real process (written for unix, where a background job keeps the terminal
+/// open; the same rule holds on Windows for a console program that outlasts its shell): the
+/// shell exits while something it started still holds the terminal. The session reports the
+/// shell's exit and leaves that process alone; it ends by itself (it is the bounded fixture).
+#[test]
+fn a_shell_that_exits_while_its_background_job_holds_the_terminal_is_reported_exited() {
+    const DRAIN: Duration = Duration::from_millis(500);
+    let Some(fx) = live() else { return };
+    let shell = plain_shell().expect("checked by the sentinel test");
+    let mut config = fx.config(&shell, &[]);
+    config.limits.drain_grace = DRAIN;
+    let (session, seen) = fx.start_with(config, None);
+    wait_ready(&session, on_windows());
+    // A job that holds the terminal for three seconds after the hang-up, six at most.
+    let job = fixture_program();
+    if on_windows() {
+        type_line(&session, &format!("start /b \"\" \"{job}\" stubborn 3000 6000"));
+    } else {
+        type_line(&session, &format!("\"{job}\" stubborn 3000 6000 &"));
+    }
+    wait_for_row(&session, "the job to be ready", |row| row.ends_with("ready"));
+    let typed = Instant::now();
+    type_line(&session, "exit");
+    let exited = seen.wait_state_where("the end", |state| state.is_terminal());
+    let took = typed.elapsed();
+    eprintln!("exited {took:?} after `exit` with a job on the terminal: {:?}", exited.state);
+    // The shell's own exit, with its status, once the terminal had been silent for the
+    // grace; long before the job lets go of the terminal.
+    assert_eq!(exited.state, SessionState::Exited(ExitStatus::Code(0)));
+    assert!(exited.terminal_held, "{exited:?}");
+    assert!(took >= DRAIN && took < Duration::from_secs(3), "{took:?}");
+    assert_eq!(seen.states(), [SessionState::Running, SessionState::Exited(ExitStatus::Code(0))]);
+    if on_windows() {
+        assert_eq!(exited.processes_at_end, Some(1), "the job was counted, not ended");
+    }
+    // The reader stays on the terminal until the job has gone, by itself.
+    assert_eq!(fx.runtime.stats().abandoned_threads, 1);
+    wait_until("the job to end and the terminal to close", || fx.runtime.stats().threads == 1);
+    assert!(typed.elapsed() >= Duration::from_secs(2), "the job was left to end by itself");
+    fx.finish();
+}
+
+/// Decision of the review (spec §4.5), with a real shell: a panic in an engine call is the
+/// caller's defect and nothing else. The shell does not notice.
+#[test]
+fn a_panicking_engine_call_does_not_disturb_a_real_shell() {
+    let Some(fx) = live() else { return };
+    let shell = plain_shell().expect("checked by the sentinel test");
+    let (session, seen) = fx.start(&shell, &[]);
+    wait_ready(&session, on_windows());
+    let reply = session
+        .call(|_| -> u32 { panic!("scripted call failure (expected by the test)") })
+        .expect("queued");
+    assert!(matches!(reply.wait(PATIENCE), Err(SessionError::EngineCallPanicked)));
+    wait_until("the panic to be counted", || session.stats().engine_call_panics == 1);
+    assert_eq!(session.info().state, SessionState::Running);
+
+    type_line(&session, "echo still here");
+    wait_for_row(&session, "the output", |row| row == "still here");
+    type_line(&session, "exit");
+    seen.wait_state(SessionState::Exited(ExitStatus::Code(0)));
+    assert_eq!(seen.states(), [SessionState::Running, SessionState::Exited(ExitStatus::Code(0))]);
     fx.finish();
 }
 
@@ -834,9 +868,9 @@ fn an_idle_shell_uses_no_processor_time() {
     });
 
     let counters = (session.stats(), fx.runtime.stats());
-    let cpu = cpu_time::ProcessTime::now();
+    let cpu = console_platform::process::cpu_time().expect("readable");
     std::thread::sleep(WINDOW);
-    let used = cpu.elapsed();
+    let used = console_platform::process::cpu_time().expect("readable") - cpu;
     assert_eq!((session.stats(), fx.runtime.stats()), counters, "a thread woke up");
     eprintln!("process CPU time over {WINDOW:?} with one idle session: {used:?}");
     // One percent of one processor would be 30 ms.
@@ -851,27 +885,30 @@ fn an_idle_shell_uses_no_processor_time() {
 fn shutdown_ends_shells_whose_handles_were_dropped() {
     let Some(fx) = live() else { return };
     let shell = plain_shell().expect("checked by the sentinel test");
-    let image = if on_windows() { "cmd.exe" } else { "sh" };
-    let mut pids = Vec::new();
+    let mut ids = Vec::new();
     for _ in 0..2 {
         let (session, _seen) = fx.start(&shell, &[]);
         wait_ready(&session, on_windows());
-        pids.push((session.id(), session.info().pid.expect("running")));
+        ids.push(session.id());
     }
     // No handle is left. The sessions run on.
     std::thread::sleep(Duration::from_millis(300));
-    for (id, pid) in &pids {
-        let session = fx.runtime.session(*id).expect("still registered");
+    let again: Vec<SessionHandle> =
+        ids.iter().map(|id| fx.runtime.session(*id).expect("still registered")).collect();
+    for session in &again {
         assert_eq!(session.info().state, SessionState::Running);
-        assert!(fx.process_exists(*pid, image));
+        if on_windows() {
+            assert_eq!(session.process_count(), Some(1));
+        }
     }
-    // A second runtime outlives the first, to look at the process table afterwards.
-    let observer = live().expect("the pseudoterminal was available a moment ago");
+    fx.runtime.shutdown();
+    for session in &again {
+        let ended = session.info();
+        assert_eq!(ended.state, SessionState::Exited(ExitStatus::Signaled(9)));
+        assert_nothing_left(&ended);
+        assert_eq!(session.process_count(), None);
+    }
     fx.finish();
-    for (_, pid) in pids {
-        observer.wait_gone(pid, image);
-    }
-    observer.finish();
 }
 
 /// What the recording sink and the session report never contains what was typed or printed.

@@ -32,6 +32,7 @@ const SIGKILL: i32 = 9;
 const E_FILE_NOT_FOUND: i32 = 0x8007_0002_u32 as i32;
 const E_PATH_NOT_FOUND: i32 = 0x8007_0003_u32 as i32;
 const E_DIRECTORY: i32 = 0x8007_010B_u32 as i32;
+const E_ACCESS_DENIED: i32 = 0x8007_0005_u32 as i32;
 
 pub(crate) fn native_default() -> Result<PtyBackend, PtyError> {
     let Some(files) = pin::for_host() else {
@@ -128,6 +129,7 @@ fn spawn_error(error: ConptyError, spec: &SpawnSpec) -> PtyError {
                 PtyError::ProgramNotFound(PathBuf::from(&spec.program))
             }
             E_DIRECTORY => PtyError::CwdNotFound(spec.cwd.clone().unwrap_or_default()),
+            E_ACCESS_DENIED => PtyError::AccessDenied(PathBuf::from(&spec.program)),
             _ => error.into(),
         },
         _ => error.into(),
@@ -189,6 +191,10 @@ impl Pty {
     pub(crate) fn kill(&self) -> Result<(), PtyError> {
         // No bookkeeping: the job's exit code says by itself that this happened.
         Ok(self.session.kill()?)
+    }
+
+    pub(crate) fn process_count(&self) -> Result<Option<u32>, PtyError> {
+        Ok(Some(self.session.active_processes()?))
     }
 
     pub(crate) fn try_wait(&self) -> Result<Option<ExitStatus>, PtyError> {
@@ -314,6 +320,33 @@ mod tests {
         assert!(message.contains("cargo xtask conpty"), "{message}");
         assert!(message.contains(&empty.path().display().to_string()), "{message}");
         assert!(matches!(pinned_from(&[]), Err(PtyError::BackendUnavailable(_))));
+    }
+
+    /// What `CreateProcessW` refuses with "access is denied" is typed, so that the session
+    /// layer does not have to read an error text (WP M1-17 follow-up).
+    #[test]
+    fn access_denied_from_process_creation_is_typed() {
+        use windows::core::{Error, HRESULT};
+        let spec = SpawnSpec::new("C:\\somewhere\\shell.exe");
+        let failed = |op: &'static str, code: i32| ConptyError::Os {
+            op,
+            source: Error::from_hresult(HRESULT(code)),
+        };
+        match spawn_error(failed("CreateProcessW", E_ACCESS_DENIED), &spec) {
+            PtyError::AccessDenied(program) => assert_eq!(program, PathBuf::from(&spec.program)),
+            other => panic!("{other:?}"),
+        }
+        // Only for the creation of the process, and only for that code.
+        for other in [
+            failed("CreatePipe", E_ACCESS_DENIED),
+            failed("CreateProcessW", 0x8007_00C1_u32 as i32),
+        ] {
+            assert!(!matches!(spawn_error(other, &spec), PtyError::AccessDenied(_)));
+        }
+        assert!(matches!(
+            spawn_error(failed("CreateProcessW", E_FILE_NOT_FOUND), &spec),
+            PtyError::ProgramNotFound(_)
+        ));
     }
 
     #[test]

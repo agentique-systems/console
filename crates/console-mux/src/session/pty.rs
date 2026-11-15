@@ -53,6 +53,10 @@ pub trait PtyControl: Send + Sync + 'static {
     fn kill(&self) -> Result<(), PtyError>;
     /// Blocks up to `timeout` for the child to end; `None` if it is still running.
     fn wait(&self, timeout: Duration) -> Result<Option<ExitStatus>, PtyError>;
+    /// How many processes the session's containment holds right now, where the platform can
+    /// count them (`console_pty::Pty::process_count`): the Job Object's processes on
+    /// Windows; elsewhere `Some(0)` for an empty process group and `None` otherwise.
+    fn process_count(&self) -> Result<Option<u32>, PtyError>;
 }
 
 impl PtyControl for Pty {
@@ -74,6 +78,10 @@ impl PtyControl for Pty {
 
     fn wait(&self, timeout: Duration) -> Result<Option<ExitStatus>, PtyError> {
         Pty::wait(self, timeout)
+    }
+
+    fn process_count(&self) -> Result<Option<u32>, PtyError> {
+        Pty::process_count(self)
     }
 }
 
@@ -125,33 +133,12 @@ impl Read for NoiseFree {
     }
 }
 
-/// How the text of a ConPTY error starts when process creation failed (`console_pty` shows
-/// `"<call> failed: <OS error>"`).
-const CREATE_PROCESS_FAILED: &str = "CreateProcessW failed";
-
-/// The Win32 error "access is denied" as the HRESULT that ends the text of that error.
-const ACCESS_DENIED_HRESULT: &str = "(0x80070005)";
-
-/// Whether a spawn failed because the operating system refused to create the process:
-/// "access is denied" (`ERROR_ACCESS_DENIED` on Windows, `EACCES`/`EPERM` elsewhere). That is
-/// how security software refuses a launch line it does not like (ADR-008 Amendment B).
-///
-/// `console_pty` has no typed variant for it yet (contract change request of WP M1-17), so
-/// this looks at the error's sources: an [`io::Error`] of kind `PermissionDenied`, or, for
-/// the ConPTY error whose type this crate cannot name, the failing call and the HRESULT in
-/// its text, neither of which depends on the system language.
-pub fn refused_by_os(error: &PtyError) -> bool {
-    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
-    while let Some(current) = source {
-        if let Some(io) = current.downcast_ref::<io::Error>()
-            && io.kind() == io::ErrorKind::PermissionDenied
-        {
-            return true;
-        }
-        source = current.source();
-    }
-    let text = error.to_string();
-    text.starts_with(CREATE_PROCESS_FAILED) && text.ends_with(ACCESS_DENIED_HRESULT)
+/// Whether a spawn failed because the operating system refused to start the program with
+/// "access is denied" (`console_pty::PtyError::AccessDenied`). A file's permissions can be
+/// the cause, and so can security software that refuses a launch line (ADR-008
+/// Amendment B); the error cannot tell them apart, and the session does not guess.
+pub fn is_access_denied(error: &PtyError) -> bool {
+    matches!(error, PtyError::AccessDenied(_))
 }
 
 #[cfg(test)]
@@ -159,44 +146,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_access_denied_io_error_is_a_refusal() {
-        let denied = PtyError::Os {
-            op: "CreateProcessW",
-            source: io::Error::from(io::ErrorKind::PermissionDenied),
-        };
-        assert!(refused_by_os(&denied));
-    }
-
-    #[test]
-    fn other_spawn_errors_are_not_refusals() {
+    fn only_the_typed_error_is_access_denied() {
+        assert!(is_access_denied(&PtyError::AccessDenied("C:\\tools\\shell.exe".into())));
         for error in [
             PtyError::ProgramNotFound("C:\\nowhere\\x.exe".into()),
             PtyError::CwdNotFound("C:\\nowhere".into()),
             PtyError::Closed,
             PtyError::InvalidSize { cols: 0, rows: 0 },
-            PtyError::BackendUnavailable("not installed".into()),
-            PtyError::Os { op: "openpt", source: io::Error::from(io::ErrorKind::NotFound) },
-            // Access denied while loading the library is not a refused launch line.
-            PtyError::BackendUnavailable(format!("cannot load x: denied {ACCESS_DENIED_HRESULT}")),
-            // Another failure of process creation.
-            PtyError::Os { op: "CreateProcessW", source: io::Error::other("(0x800700C1)") },
+            // Never by what an error's text says, and not for other operations.
+            PtyError::BackendUnavailable("cannot load x: Access is denied. (0x80070005)".into()),
+            PtyError::Os { op: "openpt", source: io::ErrorKind::PermissionDenied.into() },
         ] {
-            assert!(!refused_by_os(&error), "{error}");
+            assert!(!is_access_denied(&error), "{error}");
         }
-    }
-
-    #[test]
-    fn the_text_of_a_conpty_refusal_is_recognised() {
-        // `PtyError::Os` shows "<op> failed: <source>", which is the shape of the ConPTY error
-        // this crate cannot construct ("CreateProcessW failed: Access is denied. (0x80070005)").
-        let conpty_shaped = PtyError::Os {
-            op: "CreateProcessW",
-            source: io::Error::other(format!("Access is denied. {ACCESS_DENIED_HRESULT}")),
-        };
-        assert_eq!(
-            conpty_shaped.to_string(),
-            "CreateProcessW failed: Access is denied. (0x80070005)"
-        );
-        assert!(refused_by_os(&conpty_shaped));
     }
 }

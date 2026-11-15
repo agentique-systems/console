@@ -7,6 +7,13 @@
 //! arguments, and variables of `console_shell::plan_injection` unchanged; the fallback uses
 //! the program and arguments of the launch specification unchanged. There is no third form.
 //!
+//! # The fallback (ADR-008 Amendment B)
+//!
+//! When the operating system answers the integrated launch with "access denied", the program
+//! is started exactly once more, plainly. Nothing else is tried, and the session says which
+//! way it was started. Access denied has more than one cause (a file's permissions, security
+//! software that refuses the launch line); the session names what happened, not who did it.
+//!
 //! # The environment of a session (spec §6.6)
 //!
 //! The rule is `console_shell`'s ("What the caller must do", item 1): **a session inherits no
@@ -46,7 +53,7 @@ use console_shell::{
     plan_injection,
 };
 
-use super::pty::{PtyHost, SpawnedPty, refused_by_os};
+use super::pty::{PtyHost, SpawnedPty, is_access_denied};
 use super::types::{FailureReason, LaunchPath, PlainReason, SessionConfig};
 use super::verify::{IntegratedLaunch, SessionVerifier, VerifierFactory};
 
@@ -184,10 +191,8 @@ pub(crate) fn write_plan_files(dir: &Path, files: &[(PathBuf, Vec<u8>)]) -> Resu
 
 /// Maps a spawn error to the session's failure reason (spec §6.2 "typed reasons").
 pub(crate) fn failure_reason(error: &PtyError) -> FailureReason {
-    if refused_by_os(error) {
-        return FailureReason::RefusedBySecuritySoftware;
-    }
     match error {
+        PtyError::AccessDenied(_) => FailureReason::AccessDenied,
         PtyError::BackendUnavailable(_) => FailureReason::PtyUnavailable,
         PtyError::ProgramNotAbsolute(_) => FailureReason::ProgramNotAbsolute,
         PtyError::ProgramNotFound(_) => FailureReason::ProgramNotFound,
@@ -308,20 +313,21 @@ pub(crate) fn launch(
                     token,
                     pid: pty.control.pid(),
                     shell,
+                    program: spec.program.clone(),
                     level,
                 })
             });
             Ok(Launched { pty, path: LaunchPath::Integrated(level), verifier })
         }
-        Err(error) if refused_by_os(&error) => {
+        Err(error) if is_access_denied(&error) => {
             // ADR-008 Amendment B: stop at the first refusal, try no variant of the
             // integrated launch, and start the program once as the user asked for it.
             tracing::warn!(
                 session = %config.id,
-                "the integrated launch was refused (access is denied); starting once without \
+                "the integrated launch was refused (access denied); starting once without \
                  shell integration"
             );
-            spawn_plain(PlainReason::RefusedBySecuritySoftware)
+            spawn_plain(PlainReason::AccessDenied)
         }
         Err(error) => Err(LaunchFailure {
             reason: failure_reason(&error),
@@ -461,9 +467,11 @@ mod tests {
     #[test]
     fn spawn_errors_map_to_typed_reasons() {
         use std::io;
-        let denied = PtyError::Os { op: "x", source: io::ErrorKind::PermissionDenied.into() };
+        let denied = PtyError::AccessDenied("x".into());
+        let not_a_launch = PtyError::Os { op: "x", source: io::ErrorKind::PermissionDenied.into() };
         for (error, reason) in [
-            (denied, FailureReason::RefusedBySecuritySoftware),
+            (denied, FailureReason::AccessDenied),
+            (not_a_launch, FailureReason::SpawnFailed),
             (PtyError::ProgramNotFound("x".into()), FailureReason::ProgramNotFound),
             (PtyError::ProgramNotAbsolute("x".into()), FailureReason::ProgramNotAbsolute),
             (PtyError::CwdNotFound("x".into()), FailureReason::CwdNotFound),
