@@ -156,18 +156,17 @@ fn header_element(
 
     let other_actions =
         content.actions.iter().filter(|action| **action != BlockAction::ToggleCollapse);
+    // The collapse toggle stands before the command text. Like every other action it is
+    // drawn, and is a tab stop, only when the content offers it.
+    let toggle = content.actions.contains(&BlockAction::ToggleCollapse).then(|| {
+        action_button(block, BlockAction::ToggleCollapse, content.collapsed, theme, on_action)
+    });
     let top =
         div()
             .flex()
             .items_start()
             .gap_2()
-            .child(action_button(
-                block,
-                BlockAction::ToggleCollapse,
-                content.collapsed,
-                theme,
-                on_action,
-            ))
+            .children(toggle)
             .child(command_part(block, &content.command, theme))
             .child(div().flex_none().flex().gap_1().children(
                 other_actions.map(|action| {
