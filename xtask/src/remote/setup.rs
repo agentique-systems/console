@@ -7,7 +7,7 @@
 //! | security group `console-builder` | in the default VPC, **no inbound rules** (any found are removed) |
 //! | bucket `console-build-<account>-<region>` | public access blocked, default encryption, non-TLS access denied, lifecycle: `bundles/`, `results/`, `leases/` 3 days, `cache/` 14 days |
 //! | log group `/console/remote` | 7-day retention |
-//! | IAM role and instance profile `console-builder-<region>` | `AmazonSSMManagedInstanceCore`, read `bundles/` and `cache/`, write `results/` and `cache/`, write to the log group |
+//! | IAM role and instance profile `console-builder-<region>` | the policy `console-builder-ssm-<region>` (SSM agent: Run Command only, [`agent_policy`]), read `bundles/` and `cache/`, write `results/` and `cache/`, write to the log group |
 //!
 //! No NAT gateway, load balancer, Elastic IP, VPC endpoint, key pair, or inbound rule is ever
 //! created. A resource with one of these names that does not carry `Project=console` is not
@@ -18,10 +18,12 @@ use serde_json::{Value, json};
 
 use super::aws::{ArgFile, ErrorKind, array_at, str_at};
 use super::tags::{self, Tags};
-use super::{Ctx, LOG_GROUP, SECURITY_GROUP};
+use super::{Ctx, LOG_GROUP, SECURITY_GROUP, clock};
 
-/// The managed policy that lets SSM manage the instance.
-const SSM_POLICY: &str = "policy/AmazonSSMManagedInstanceCore";
+/// The AWS-managed SSM policy, which grants more than the builders need (parameters,
+/// associations, inventory, Session Manager). `setup` detaches it where an older setup attached
+/// it; [`agent_policy`] replaces it.
+const MANAGED_SSM_POLICY: &str = "policy/AmazonSSMManagedInstanceCore";
 
 /// The inline policy of the builder role.
 const INLINE_POLICY: &str = "console-builder-access";
@@ -91,7 +93,7 @@ pub fn default_zones(ctx: &Ctx) -> anyhow::Result<Vec<String>> {
         .collect())
 }
 
-fn find_default_vpc(ctx: &Ctx) -> anyhow::Result<Option<String>> {
+pub(super) fn find_default_vpc(ctx: &Ctx) -> anyhow::Result<Option<String>> {
     let vpcs =
         ctx.aws.json(["ec2", "describe-vpcs", "--filters", "Name=is-default,Values=true"])?;
     Ok(str_at(&vpcs, "/Vpcs/0/VpcId").map(str::to_string))
@@ -115,7 +117,7 @@ fn default_subnets(ctx: &Ctx, vpc: &str) -> anyhow::Result<Vec<(String, String)>
     Ok(list)
 }
 
-fn find_security_group(ctx: &Ctx, vpc: &str) -> anyhow::Result<Option<Value>> {
+pub(super) fn find_security_group(ctx: &Ctx, vpc: &str) -> anyhow::Result<Option<Value>> {
     let groups = ctx.aws.json([
         "ec2",
         "describe-security-groups",
@@ -494,6 +496,116 @@ pub fn access_policy(partition: &str, region: &str, account: &str, bucket: &str)
     })
 }
 
+/// The customer-managed policy of the SSM agent on a builder: only what Run Command needs.
+///
+/// | Action | Why |
+/// |---|---|
+/// | `ssm:UpdateInstanceInformation` (instances of this account and region) | the agent registers the instance and reports it online; `remote run` waits for that |
+/// | `ec2messages:GetEndpoint`, `GetMessages` | the agent fetches Run Command messages from the message delivery service |
+/// | `ec2messages:AcknowledgeMessage`, `DeleteMessage`, `FailMessage` | the agent confirms, removes, or rejects a delivered message |
+/// | `ec2messages:SendReply` | the agent reports the command's status and exit code |
+/// | `ssmmessages:CreateControlChannel`, `OpenControlChannel` | current agents take commands over the message gateway's control channel |
+///
+/// Not granted, unlike `AmazonSSMManagedInstanceCore`: parameters (`ssm:GetParameter(s)`),
+/// documents, associations, inventory, patching, and data channels (interactive Session
+/// Manager shells). The `ec2messages` and `ssmmessages` actions support no resource scoping.
+pub fn agent_policy(partition: &str, region: &str, account: &str) -> Value {
+    json!({
+        "Version": "2012-10-17",
+        "Statement": [
+            {"Sid": "ReportInstanceOnline", "Effect": "Allow",
+             "Action": "ssm:UpdateInstanceInformation",
+             "Resource": format!("arn:{partition}:ec2:{region}:{account}:instance/*")},
+            {"Sid": "ReceiveRunCommand", "Effect": "Allow",
+             "Action": ["ec2messages:AcknowledgeMessage", "ec2messages:DeleteMessage",
+                        "ec2messages:FailMessage", "ec2messages:GetEndpoint",
+                        "ec2messages:GetMessages", "ec2messages:SendReply"],
+             "Resource": "*"},
+            {"Sid": "AgentControlChannel", "Effect": "Allow",
+             "Action": ["ssmmessages:CreateControlChannel", "ssmmessages:OpenControlChannel"],
+             "Resource": "*"},
+        ],
+    })
+}
+
+/// Creates or updates the customer-managed agent policy; returns its ARN.
+fn ensure_agent_policy(ctx: &Ctx, report: &mut Report, tags: &Tags) -> anyhow::Result<String> {
+    let arn = ctx.agent_policy_arn();
+    let name = arn.rsplit('/').next().unwrap_or(&arn).to_string();
+    let desired = agent_policy(&ctx.partition, &ctx.region, &ctx.account);
+    let what = format!("IAM policy {name} (SSM agent: Run Command only)");
+    let found = match ctx.aws.json(["iam", "get-policy", "--policy-arn", &arn]) {
+        Ok(found) => found,
+        Err(error) if error.kind == ErrorKind::NotFound => {
+            ctx.aws.json([
+                "iam",
+                "create-policy",
+                "--policy-name",
+                &name,
+                "--description",
+                "Console build farm: the SSM agent may take Run Command messages, nothing else",
+                "--policy-document",
+                &desired.to_string(),
+                "--tags",
+                &tags.list().to_string(),
+            ])?;
+            report.changed("created", &what);
+            return Ok(arn);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if !tags::is_project(&ctx.aws.json(["iam", "list-policy-tags", "--policy-arn", &arn])?) {
+        bail!("IAM policy {name} exists without Project=console; not touching it");
+    }
+    let version = str_at(&found, "/Policy/DefaultVersionId").context("DefaultVersionId")?;
+    let current = ctx.aws.json([
+        "iam",
+        "get-policy-version",
+        "--policy-arn",
+        &arn,
+        "--version-id",
+        version,
+    ])?;
+    let document = match current.pointer("/PolicyVersion/Document") {
+        Some(Value::String(text)) => serde_json::from_str(text).ok(),
+        other => other.cloned(),
+    };
+    if document.as_ref() == Some(&desired) {
+        report.ok(&what);
+        return Ok(arn);
+    }
+    // IAM keeps at most five versions: drop the oldest non-default one first.
+    let versions = ctx.aws.json(["iam", "list-policy-versions", "--policy-arn", &arn])?;
+    let versions = array_at(&versions, "/Versions");
+    if versions.len() >= 5
+        && let Some(oldest) = versions
+            .iter()
+            .filter(|v| v.get("IsDefaultVersion").and_then(Value::as_bool) != Some(true))
+            .min_by_key(|v| str_at(v, "/CreateDate").and_then(clock::parse_utc).unwrap_or(0))
+            .and_then(|v| str_at(v, "/VersionId"))
+    {
+        ctx.aws.json([
+            "iam",
+            "delete-policy-version",
+            "--policy-arn",
+            &arn,
+            "--version-id",
+            oldest,
+        ])?;
+    }
+    ctx.aws.json([
+        "iam",
+        "create-policy-version",
+        "--policy-arn",
+        &arn,
+        "--policy-document",
+        &desired.to_string(),
+        "--set-as-default",
+    ])?;
+    report.changed("updated", &what);
+    Ok(arn)
+}
+
 fn ensure_role(ctx: &Ctx, report: &mut Report, tags: &Tags) -> anyhow::Result<()> {
     let role = ctx.role_name();
     let trust = trust_policy();
@@ -535,13 +647,15 @@ fn ensure_role(ctx: &Ctx, report: &mut Report, tags: &Tags) -> anyhow::Result<()
         }
     }
 
-    let ssm_arn = format!("arn:{}:iam::aws:{SSM_POLICY}", ctx.partition);
+    let agent_arn = ensure_agent_policy(ctx, report, tags)?;
     let attached = ctx.aws.json(["iam", "list-attached-role-policies", "--role-name", &role])?;
-    let has_ssm = array_at(&attached, "/AttachedPolicies")
+    let attached: Vec<&str> = array_at(&attached, "/AttachedPolicies")
         .iter()
-        .any(|p| str_at(p, "/PolicyArn") == Some(ssm_arn.as_str()));
-    if has_ssm {
-        report.ok(&format!("IAM role {role}: AmazonSSMManagedInstanceCore"));
+        .filter_map(|p| str_at(p, "/PolicyArn"))
+        .collect();
+    let agent_name = agent_arn.rsplit('/').next().unwrap_or(&agent_arn);
+    if attached.contains(&agent_arn.as_str()) {
+        report.ok(&format!("IAM role {role}: {agent_name}"));
     } else {
         ctx.aws.json([
             "iam",
@@ -549,9 +663,22 @@ fn ensure_role(ctx: &Ctx, report: &mut Report, tags: &Tags) -> anyhow::Result<()
             "--role-name",
             &role,
             "--policy-arn",
-            &ssm_arn,
+            &agent_arn,
         ])?;
-        report.changed("updated", &format!("IAM role {role}: AmazonSSMManagedInstanceCore"));
+        report.changed("updated", &format!("IAM role {role}: attached {agent_name}"));
+    }
+    let managed = format!("arn:{}:iam::aws:{MANAGED_SSM_POLICY}", ctx.partition);
+    if attached.contains(&managed.as_str()) {
+        ctx.aws.json([
+            "iam",
+            "detach-role-policy",
+            "--role-name",
+            &role,
+            "--policy-arn",
+            &managed,
+        ])?;
+        report
+            .changed("updated", &format!("IAM role {role}: detached AmazonSSMManagedInstanceCore"));
     }
 
     let desired = access_policy(&ctx.partition, &ctx.region, &ctx.account, &ctx.bucket());
@@ -692,5 +819,45 @@ mod tests {
         assert!(!all.contains("\"s3:*\""));
         assert!(!all.contains("leases"), "builders cannot touch leases");
         assert!(all.contains("log-group:/console/remote:*"));
+    }
+
+    #[test]
+    fn the_agent_may_take_run_commands_and_nothing_else() {
+        let policy = agent_policy("aws", "eu-north-1", "123456789012");
+        let mut actions: Vec<String> = Vec::new();
+        for statement in policy["Statement"].as_array().unwrap() {
+            assert_eq!(statement["Effect"], "Allow");
+            match &statement["Action"] {
+                Value::String(action) => actions.push(action.clone()),
+                Value::Array(list) => {
+                    actions.extend(list.iter().map(|a| a.as_str().unwrap().to_string()))
+                }
+                other => panic!("unexpected action {other}"),
+            }
+        }
+        actions.sort();
+        assert_eq!(
+            actions,
+            [
+                "ec2messages:AcknowledgeMessage",
+                "ec2messages:DeleteMessage",
+                "ec2messages:FailMessage",
+                "ec2messages:GetEndpoint",
+                "ec2messages:GetMessages",
+                "ec2messages:SendReply",
+                "ssm:UpdateInstanceInformation",
+                "ssmmessages:CreateControlChannel",
+                "ssmmessages:OpenControlChannel",
+            ]
+        );
+        let text = policy.to_string();
+        assert!(!text.contains("GetParameter") && !text.contains("DataChannel"));
+        assert!(
+            !text.contains("ssm:*") && !text.contains("secretsmanager") && !text.contains("kms")
+        );
+        assert_eq!(
+            policy["Statement"][0]["Resource"],
+            "arn:aws:ec2:eu-north-1:123456789012:instance/*"
+        );
     }
 }

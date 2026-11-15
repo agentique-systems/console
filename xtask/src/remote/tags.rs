@@ -21,6 +21,10 @@ pub const OS_KEY: &str = "ConsoleOs";
 /// The tag that records a builder's memory in GiB (a reused builder must meet a run's floor).
 pub const MEMORY_KEY: &str = "ConsoleMemGiB";
 
+/// The tag that marks a builder other runs may share (`yes`): a warm Windows builder. Linux
+/// builders, image bakes, and builders of `--as-system` runs carry `no` and serve one run.
+pub const REUSE_KEY: &str = "ConsoleReuse";
+
 /// An ordered list of tags.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tags(Vec<(String, String)>);

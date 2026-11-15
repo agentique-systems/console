@@ -199,6 +199,8 @@ pub struct Ctx {
     pub region: String,
     /// The `console-build-farm` budget (or the name configured in `remote.toml`).
     pub budget: String,
+    /// The most Console builders that may run at once (`max_builders` in `remote.toml`).
+    pub max_builders: u32,
     /// `.console-dev/` of the main checkout: configuration and the budget cache.
     pub dev_dir: PathBuf,
     /// The checkout this command runs in: its `HEAD` is what `run` sends.
@@ -223,6 +225,7 @@ impl Ctx {
             partition,
             region: settings.region,
             budget: settings.budget,
+            max_builders: settings.max_builders,
             dev_dir: settings.dev_dir,
             root,
         })
@@ -237,6 +240,15 @@ impl Ctx {
     /// region so that the role's bucket grant cannot be overwritten from another region).
     pub fn role_name(&self) -> String {
         format!("console-builder-{}", self.region)
+    }
+
+    /// The customer-managed policy that lets the SSM agent on a builder take commands (it
+    /// replaces `AmazonSSMManagedInstanceCore`; see [`setup::agent_policy`]).
+    pub fn agent_policy_arn(&self) -> String {
+        format!(
+            "arn:{}:iam::{}:policy/console-builder-ssm-{}",
+            self.partition, self.account, self.region
+        )
     }
 }
 

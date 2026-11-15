@@ -6,8 +6,9 @@
 //! Only committed code travels: with uncommitted changes the run is refused unless
 //! `--allow-dirty` (which still sends only `HEAD`). If the builder disappears during the run
 //! (spot interruption), the run is retried once on a new instance; builds are idempotent.
-//! Linux builders are terminated after their run; Windows builders stay warm until their idle
-//! check or lifetime ends them.
+//! Linux builders, and the builder of an `--as-system` run, serve one run and are terminated
+//! after it; other Windows builders stay warm until their idle check or lifetime ends them.
+//! The process exits with cargo's true status, read from the job's `exit-code` result file.
 
 use std::collections::hash_map::RandomState;
 use std::ffi::OsStr;
@@ -127,10 +128,14 @@ pub fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         let (builder, held, ready) =
             acquire(ctx, &infra, &image, &args, &purpose, &run_id, &store, ttl, attempt == 1)?;
         let outcome = execute(ctx, &args, &builder, &held, &run_id, timeout_secs, &mut log);
-        if let Err(error) = lease::release(&store, &held) {
+        // The lease goes back only when the command is known to be over; otherwise it expires
+        // by itself, so no other run can take the slot while the command may still run.
+        if outcome.as_ref().is_ok_and(|(o, _)| o.releases_lease())
+            && let Err(error) = lease::release(&store, &held)
+        {
             eprintln!("warning: releasing the lease on {} failed: {error:#}", builder.id);
         }
-        if !args.os.reuses_builders() {
+        if exclusive(&args) {
             match builder::terminate(ctx, std::slice::from_ref(&builder.id)) {
                 Ok(()) => println!("builder: terminated {}", builder.id),
                 Err(error) => eprintln!(
@@ -150,6 +155,9 @@ pub fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 println!("builder {} lost ({reason}); retrying once on a new instance", builder.id);
             }
             Outcome::Lost(reason) => bail!("builder {} lost again ({reason})", builder.id),
+            Outcome::Abandoned(reason) => {
+                bail!("run abandoned on {} ({reason}); its lease expires by itself", builder.id)
+            }
         }
     }
     let Some((status, code, builder, ready, command_secs)) = result else {
@@ -166,6 +174,7 @@ pub fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         OsStr::new("--only-show-errors"),
     ];
     ctx.aws.json(download)?;
+    let code = true_code(fs::read_to_string(dir.join("exit-code")).ok().as_deref(), code);
     let builder_line = match ready {
         Some(ready) => format!(
             "{} {} {} launched, SSM ready {} s after the launch request",
@@ -191,8 +200,25 @@ pub fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     print!("{summary}");
     fs::write(dir.join("summary.txt"), &summary)?;
     log.flush()?;
-    // -1: SSM reports that the script did not run to an exit code (for example a timeout).
-    Ok(if code == -1 { 1 } else { code })
+    Ok(code)
+}
+
+/// The run's exit code: the job's `exit-code` result file (it holds cargo's true status, which
+/// SSM may only see remapped: 194 and 3010 would make SSM reboot the builder), else SSM's
+/// response code; -1 (the script did not run to an end, for example a timeout) becomes 1.
+fn true_code(exit_code_file: Option<&str>, ssm_code: i32) -> i32 {
+    match exit_code_file.and_then(|text| text.trim().parse::<i32>().ok()) {
+        Some(code) => code,
+        None if ssm_code == -1 => 1,
+        None => ssm_code,
+    }
+}
+
+/// A builder that serves this run alone and is terminated after it: every Linux builder, and
+/// the builder of an `--as-system` run (its tools become writable by the standard user, so a
+/// SYSTEM run must not share a builder with user runs).
+fn exclusive(args: &Args) -> bool {
+    !args.os.reuses_builders() || args.as_system
 }
 
 /// A builder with a held lease; `Some(boot-to-ready)` when it was launched for this run.
@@ -209,7 +235,7 @@ fn acquire(
     allow_reuse: bool,
 ) -> anyhow::Result<(Builder, Lease, Option<Duration>)> {
     let os = args.os;
-    if os.reuses_builders() && allow_reuse {
+    if !exclusive(args) && allow_reuse {
         let floor = prices::memory_floor_gib(os, args.gpui, 0);
         let running = builder::list(ctx, "running")?;
         for candidate in builder::warm(&running, os, &image.id, floor, clock::now(), ttl) {
@@ -230,6 +256,7 @@ fn acquire(
         image,
         purpose,
         lifetime_minutes: scripts::MAX_LIFETIME_MINUTES,
+        reusable: !exclusive(args),
     };
     let requested = Instant::now();
     let new = builder::launch(ctx, infra, &launch)?;
@@ -351,6 +378,24 @@ mod tests {
         assert!(
             Cli::try_parse_from(["run", "--os", "windows", "--timeout", "500", "--", "x"]).is_err()
         );
+    }
+
+    #[test]
+    fn the_exit_code_file_wins_over_the_remapped_ssm_code() {
+        assert_eq!(true_code(Some("194\n"), 1), 194);
+        assert_eq!(true_code(Some("3010\r\n"), 1), 3010);
+        assert_eq!(true_code(Some("0"), 0), 0);
+        assert_eq!(true_code(None, 101), 101);
+        assert_eq!(true_code(Some("garbage"), 2), 2);
+        assert_eq!(true_code(None, -1), 1, "a script that did not end is a failure");
+    }
+
+    #[test]
+    fn linux_and_as_system_runs_get_an_exclusive_builder() {
+        let parse = |argv: &[&str]| Cli::try_parse_from(argv).unwrap().args;
+        assert!(exclusive(&parse(&["run", "--os", "linux-arm64", "--", "check"])));
+        assert!(exclusive(&parse(&["run", "--os", "windows", "--as-system", "--", "check"])));
+        assert!(!exclusive(&parse(&["run", "--os", "windows", "--", "check"])));
     }
 
     #[test]

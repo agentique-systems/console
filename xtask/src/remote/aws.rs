@@ -120,6 +120,12 @@ impl Aws {
     }
 }
 
+/// True when `error` is (or wraps) an expired SSO session: the one failure that must stop
+/// everything instead of being retried or tolerated.
+pub fn is_expired(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<AwsError>().is_some_and(|e| e.kind == ErrorKind::ExpiredToken)
+}
+
 /// Classifies a failure from the CLI's standard error.
 ///
 /// API errors carry their code as `An error occurred (<Code>)`; SSO problems are reported by

@@ -10,10 +10,10 @@ use std::time::{Duration, Instant};
 use anyhow::bail;
 use serde_json::Value;
 
-use super::aws::{ErrorKind, array_at, str_at};
+use super::aws::{AwsError, ErrorKind, array_at, is_expired, str_at};
 use super::builder::{self, Builder};
 use super::lease::{self, S3Store};
-use super::{Ctx, LOG_GROUP, ami, clock, tags};
+use super::{Ctx, LOG_GROUP, SECURITY_GROUP, ami, clock, setup, tags};
 
 /// Approximate list prices, USD (us-east-1; other regions differ by a few percent).
 const GP3_GB_MONTH: f64 = 0.08;
@@ -144,7 +144,7 @@ pub fn status(ctx: &Ctx) -> anyhow::Result<()> {
     let mut hourly = 0.0;
     println!("instances: {}", instances.len());
     for b in &instances {
-        let runs = lease::holders(&store, &b.id, now)?;
+        let runs = Holders::read(&store, &b.id, now)?.describe();
         let price = if b.spot && b.state == "running" { spot_price(ctx, b) } else { None };
         if b.state == "running" {
             hourly += price.unwrap_or(0.0) + PUBLIC_IPV4_HOUR;
@@ -164,7 +164,7 @@ pub fn status(ctx: &Ctx) -> anyhow::Result<()> {
             b.purpose,
             clock::age(now.saturating_sub(b.launched_at)),
             b.expires_at.map(clock::format_utc).unwrap_or_else(|| "?".into()),
-            if runs.is_empty() { "idle".to_string() } else { runs.join(",") },
+            runs,
             cost
         );
     }
@@ -257,6 +257,7 @@ pub fn status(ctx: &Ctx) -> anyhow::Result<()> {
         println!("log group {LOG_GROUP}: {:.1} MiB stored", bytes / 1024.0 / 1024.0);
     }
 
+    infrastructure(ctx)?;
     let counts = counts(ctx)?;
     println!("estimated: ~${hourly:.3}/h for running instances, ~${monthly:.2}/month for storage");
     println!(
@@ -266,19 +267,108 @@ pub fn status(ctx: &Ctx) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Which builders `sweep` terminates: all with `--all`, else those without a live lease that
-/// are older than the setup grace period.
-pub fn doomed(builders: &[(Builder, Vec<String>)], all: bool, now: u64) -> Vec<String> {
+/// Prints the free resources `setup` maintains: the default VPC, the security group, the IAM
+/// role with its policies, the instance profile, and the agent policy. `missing` means
+/// `remote setup` has not run (or something removed the resource).
+fn infrastructure(ctx: &Ctx) -> anyhow::Result<()> {
+    let found = |result: Result<Value, AwsError>| -> anyhow::Result<Option<Value>> {
+        match result {
+            Ok(value) => Ok(Some(value)),
+            Err(error) if error.kind == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    };
+    println!("infrastructure (no running cost):");
+    let vpc = setup::find_default_vpc(ctx)?;
+    println!("  default VPC: {}", vpc.as_deref().unwrap_or("missing"));
+    let group = match &vpc {
+        Some(vpc) => setup::find_security_group(ctx, vpc)?,
+        None => None,
+    };
+    match group {
+        Some(group) => println!(
+            "  security group {SECURITY_GROUP}: {}, {} inbound rule(s)",
+            str_at(&group, "/GroupId").unwrap_or("?"),
+            array_at(&group, "/IpPermissions").len()
+        ),
+        None => println!("  security group {SECURITY_GROUP}: missing"),
+    }
+    let role = ctx.role_name();
+    if found(ctx.aws.json(["iam", "get-role", "--role-name", &role]))?.is_some() {
+        let attached =
+            ctx.aws.json(["iam", "list-attached-role-policies", "--role-name", &role])?;
+        let inline = ctx.aws.json(["iam", "list-role-policies", "--role-name", &role])?;
+        let mut names: Vec<String> = array_at(&attached, "/AttachedPolicies")
+            .iter()
+            .filter_map(|p| str_at(p, "/PolicyName").map(str::to_string))
+            .collect();
+        names.extend(
+            array_at(&inline, "/PolicyNames")
+                .iter()
+                .filter_map(|p| p.as_str().map(|n| format!("{n} (inline)"))),
+        );
+        println!("  IAM role {role}: policies {}", names.join(", "));
+    } else {
+        println!("  IAM role {role}: missing");
+    }
+    let profile = ctx.aws.json(["iam", "get-instance-profile", "--instance-profile-name", &role]);
+    let profile = if found(profile)?.is_some() { "present" } else { "missing" };
+    println!("  instance profile {role}: {profile}");
+    let policy = ctx.agent_policy_arn();
+    let policy_found = found(ctx.aws.json(["iam", "get-policy", "--policy-arn", &policy]))?;
+    let policy_name = policy.rsplit('/').next().unwrap_or(&policy);
+    let policy_state = if policy_found.is_some() { "present" } else { "missing" };
+    println!("  IAM policy {policy_name}: {policy_state}");
+    Ok(())
+}
+
+/// What is known about the runs holding a builder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Holders {
+    /// The runs with an unexpired lease (none: idle).
+    Known(Vec<String>),
+    /// The leases could not be read (the error); the builder counts as busy.
+    Unknown(String),
+    /// Not read: the kill switch terminates every builder and needs nothing from S3.
+    Skipped,
+}
+
+impl Holders {
+    /// Reads the leases of `instance`; a failed read is `Unknown`, except an expired SSO
+    /// session, which stops everything.
+    fn read(store: &S3Store<'_>, instance: &str, now: u64) -> anyhow::Result<Holders> {
+        match lease::holders(store, instance, now) {
+            Ok(runs) => Ok(Holders::Known(runs)),
+            Err(error) if is_expired(&error) => Err(error),
+            Err(error) => Ok(Holders::Unknown(format!("{error:#}"))),
+        }
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            Holders::Known(runs) if runs.is_empty() => "idle".to_string(),
+            Holders::Known(runs) => runs.join(","),
+            Holders::Unknown(_) => "unknown".to_string(),
+            Holders::Skipped => "not read".to_string(),
+        }
+    }
+}
+
+/// Which builders `sweep` terminates: all with `--all`, else those known to hold no lease that
+/// are older than the setup grace period (a builder whose leases cannot be read is kept).
+pub fn doomed(builders: &[(Builder, Holders)], all: bool, now: u64) -> Vec<String> {
     builders
         .iter()
-        .filter(|(b, runs)| {
-            all || (runs.is_empty() && now.saturating_sub(b.launched_at) >= IDLE_GRACE_SECS)
+        .filter(|(b, holders)| {
+            let idle = matches!(holders, Holders::Known(runs) if runs.is_empty());
+            all || (idle && now.saturating_sub(b.launched_at) >= IDLE_GRACE_SECS)
         })
         .map(|(b, _)| b.id.clone())
         .collect()
 }
 
-/// Runs `cargo xtask remote sweep`.
+/// Runs `cargo xtask remote sweep`. With `--all` (the kill switch) it reads nothing from S3:
+/// every builder is terminated whatever its leases say.
 pub fn sweep(ctx: &Ctx, args: SweepArgs) -> anyhow::Result<()> {
     let now = clock::now();
     let store = S3Store::new(&ctx.aws, ctx.bucket());
@@ -286,15 +376,16 @@ pub fn sweep(ctx: &Ctx, args: SweepArgs) -> anyhow::Result<()> {
 
     let mut builders = Vec::new();
     for b in builder::list(ctx, "pending,running,stopping,stopped")? {
-        let runs = lease::holders(&store, &b.id, now)?;
-        builders.push((b, runs));
+        let holders = if args.all { Holders::Skipped } else { Holders::read(&store, &b.id, now)? };
+        builders.push((b, holders));
     }
     let doomed = doomed(&builders, args.all, now);
-    for (b, runs) in &builders {
+    for (b, holders) in &builders {
+        let runs = holders.describe();
         if doomed.contains(&b.id) {
-            println!("{would}terminate {} ({}, {}, runs: {runs:?})", b.id, b.itype, b.purpose);
+            println!("{would}terminate {} ({}, {}, runs: {runs})", b.id, b.itype, b.purpose);
         } else {
-            println!("keep {} ({}, busy with {runs:?} or launched under 5 min ago)", b.id, b.itype);
+            println!("keep {} ({}, runs: {runs}, or launched under 5 min ago)", b.id, b.itype);
         }
     }
     if !args.dry_run {
@@ -412,18 +503,30 @@ mod tests {
             expires_at: None,
             memory_gib: 32,
             image: "ami-1".into(),
+            reusable: false,
         }
     }
 
     #[test]
-    fn sweep_spares_busy_and_just_launched_builders_unless_all() {
+    fn sweep_spares_busy_unknown_and_just_launched_builders_unless_all() {
         let now = 10_000;
         let builders = vec![
-            (b("idle", now - 600), vec![]),
-            (b("busy", now - 600), vec!["run-1".to_string()]),
-            (b("booting", now - 60), vec![]),
+            (b("idle", now - 600), Holders::Known(vec![])),
+            (b("busy", now - 600), Holders::Known(vec!["run-1".to_string()])),
+            (b("booting", now - 60), Holders::Known(vec![])),
+            (b("unreadable", now - 600), Holders::Unknown("S3 unreachable".into())),
         ];
         assert_eq!(doomed(&builders, false, now), ["idle"]);
-        assert_eq!(doomed(&builders, true, now), ["idle", "busy", "booting"]);
+        assert_eq!(doomed(&builders, true, now), ["idle", "busy", "booting", "unreadable"]);
+    }
+
+    #[test]
+    fn the_kill_switch_needs_no_lease_information() {
+        let now = 10_000;
+        let builders = vec![(b("a", now), Holders::Skipped), (b("b", now - 600), Holders::Skipped)];
+        assert_eq!(doomed(&builders, true, now), ["a", "b"]);
+        assert!(doomed(&builders, false, now).is_empty(), "skipped never counts as idle");
+        assert_eq!(Holders::Unknown("x".into()).describe(), "unknown");
+        assert_eq!(Holders::Known(vec![]).describe(), "idle");
     }
 }

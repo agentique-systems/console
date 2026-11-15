@@ -1,11 +1,17 @@
 //! Builders: launching (spot first), finding warm ones, waiting for SSM, sending a script, and
 //! following its output; terminating only instances tagged `Project=console`.
 //!
-//! A launch always sets: shutdown behaviour `terminate`; IMDSv2 required; a gp3 root volume
-//! deleted on termination and no other volume; the `console-builder` security group (no
-//! inbound rules) in a default subnet; the builder instance profile; no key pair; user data
-//! that arms the lifetime timer and the idle check; and tags on the instance, its volume, its
-//! network interface, and (for spot) its spot request.
+//! A launch first checks the builder limit (`max_builders`, default 6) and the budget. It
+//! always sets: shutdown behaviour `terminate`; IMDSv2 required, with instance tags readable
+//! from metadata; a gp3 root volume deleted on termination and no other volume; the
+//! `console-builder` security group (no inbound rules) in a default subnet; the builder
+//! instance profile; no key pair; user data that installs the guard (lifetime and idle check,
+//! [`scripts`]); and tags on the instance, its volume, its network interface, and (for spot)
+//! its spot request.
+//!
+//! [`follow`] survives transient AWS errors. When it cannot reach AWS for
+//! [`FOLLOW_GIVE_UP`] in a row, it cancels the command and reports the run abandoned; the
+//! run's lease is then left to expire, because the command may still be running.
 
 use std::io::Write as _;
 use std::time::{Duration, Instant};
@@ -13,7 +19,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, bail};
 use serde_json::{Value, json};
 
-use super::aws::{ArgFile, AwsError, ErrorKind, array_at, str_at, tag};
+use super::aws::{ArgFile, ErrorKind, array_at, str_at, tag};
 use super::prices::{self, Offer};
 use super::setup::Infra;
 use super::tags::{self, Tags};
@@ -47,6 +53,8 @@ pub struct Builder {
     pub memory_gib: u64,
     /// The image it was launched from.
     pub image: String,
+    /// `ConsoleReuse=yes`: other runs may share it.
+    pub reusable: bool,
 }
 
 /// Parses the instances of `describe-instances` output.
@@ -68,6 +76,7 @@ pub fn parse_instances(value: &Value) -> Vec<Builder> {
                 expires_at: tag(i, "ExpiresAt").and_then(clock::parse_utc),
                 memory_gib: tag(i, tags::MEMORY_KEY).and_then(|m| m.parse().ok()).unwrap_or(0),
                 image: str_at(i, "/ImageId").unwrap_or("").to_string(),
+                reusable: tag(i, tags::REUSE_KEY) == Some("yes"),
             })
         })
         .collect()
@@ -85,9 +94,9 @@ pub fn list(ctx: &Ctx, states: &str) -> anyhow::Result<Vec<Builder>> {
     Ok(parse_instances(&value))
 }
 
-/// Running builders of `os` that may take a run: launched from the current `image` (so a new
-/// image takes effect at once), not an image bake, enough memory, and at least
-/// `min_remaining` seconds before their lifetime ends. Newest first.
+/// Running builders of `os` that may take a run: marked shareable (`ConsoleReuse=yes`),
+/// launched from the current `image` (so a new image takes effect at once), not an image bake,
+/// enough memory, and at least `min_remaining` seconds before their lifetime ends. Newest first.
 pub fn warm(
     builders: &[Builder],
     os: Os,
@@ -98,7 +107,7 @@ pub fn warm(
 ) -> Vec<Builder> {
     let mut warm: Vec<Builder> = builders
         .iter()
-        .filter(|b| b.state == "running" && b.os == Some(os) && b.purpose != "ami")
+        .filter(|b| b.state == "running" && b.os == Some(os) && b.reusable && b.purpose != "ami")
         .filter(|b| b.image == image && b.memory_gib >= floor_gib)
         .filter(|b| b.expires_at.is_some_and(|e| e >= now + min_remaining))
         .cloned()
@@ -117,8 +126,22 @@ pub struct Launch<'a> {
     pub image: &'a ami::Image,
     /// `Purpose` tag.
     pub purpose: &'a str,
-    /// Lifetime in minutes (the shutdown timer and `ExpiresAt`).
+    /// Lifetime in minutes (`ExpiresAt`, which the builder's guard enforces).
     pub lifetime_minutes: u32,
+    /// Other runs may share it (`ConsoleReuse=yes`).
+    pub reusable: bool,
+}
+
+/// `Ok` when one more builder may start next to `running` live ones.
+pub fn check_capacity(running: usize, max_builders: u32) -> Result<(), String> {
+    if running >= max_builders as usize {
+        return Err(format!(
+            "{running} Console builders are already running (the limit is {max_builders}, \
+             `max_builders` in .console-dev/remote.toml); wait for one to finish or run \
+             `cargo xtask remote sweep`"
+        ));
+    }
+    Ok(())
 }
 
 /// The `RunInstances` request for one offer.
@@ -134,7 +157,8 @@ pub fn run_instances_request(
     let expires = now + u64::from(launch.lifetime_minutes) * 60;
     let tags = Tags::new(launch.purpose, Some(expires))
         .with(tags::OS_KEY, launch.os.name())
-        .with(tags::MEMORY_KEY, &offer.memory_gib.to_string());
+        .with(tags::MEMORY_KEY, &offer.memory_gib.to_string())
+        .with(tags::REUSE_KEY, if launch.reusable { "yes" } else { "no" });
     let mut resources = vec!["instance", "volume", "network-interface"];
     if spot {
         resources.push("spot-instances-request");
@@ -148,8 +172,9 @@ pub fn run_instances_request(
         "SecurityGroupIds": [security_group],
         "IamInstanceProfile": {"Name": instance_profile},
         "InstanceInitiatedShutdownBehavior": "terminate",
+        // Tags in instance metadata: the guard reads its deadline from `ExpiresAt`.
         "MetadataOptions": {"HttpTokens": "required", "HttpEndpoint": "enabled",
-                            "HttpPutResponseHopLimit": 1},
+                            "HttpPutResponseHopLimit": 1, "InstanceMetadataTags": "enabled"},
         "BlockDeviceMappings": [{
             "DeviceName": launch.image.root_device,
             "Ebs": {"VolumeSize": launch.os.volume_gib(), "VolumeType": "gp3",
@@ -167,16 +192,18 @@ pub fn run_instances_request(
     request
 }
 
-/// Launches one builder: budget guard, instance choice, spot on up to [`SPOT_ATTEMPTS`] offers,
-/// then on-demand on the best offer.
+/// Launches one builder: builder limit, budget guard, instance choice, spot on up to
+/// [`SPOT_ATTEMPTS`] offers, then on-demand on the best offer.
 pub fn launch(ctx: &Ctx, infra: &Infra, launch: &Launch<'_>) -> anyhow::Result<Builder> {
+    let running = list(ctx, "pending,running")?.len();
+    check_capacity(running, ctx.max_builders).map_err(anyhow::Error::msg)?;
     budget::guard(ctx)?;
     let rows = prices::table(ctx, launch.os, launch.gpui, &infra.zones())?;
     let offers = prices::eligible(&rows);
     let Some(best) = offers.first() else {
         bail!("no eligible instance type for {}", launch.os.name());
     };
-    let user_data = ArgFile::new(&scripts::user_data(launch.os, launch.lifetime_minutes))?;
+    let user_data = ArgFile::new(&scripts::user_data(launch.os))?;
     let mut attempts: Vec<(&Offer, bool)> =
         offers.iter().take(SPOT_ATTEMPTS).map(|o| (o, true)).collect();
     attempts.push((best, false));
@@ -242,6 +269,7 @@ pub fn launch(ctx: &Ctx, infra: &Infra, launch: &Launch<'_>) -> anyhow::Result<B
                     expires_at: Some(clock::now() + u64::from(launch.lifetime_minutes) * 60),
                     memory_gib: offer.memory_gib,
                     image: launch.image.id.clone(),
+                    reusable: launch.reusable,
                 });
             }
             Err(Some(error)) if error.kind == ErrorKind::Capacity => {
@@ -356,15 +384,52 @@ pub enum Outcome {
     },
     /// The builder went away (spot interruption, idle shutdown race, or termination).
     Lost(String),
+    /// AWS could not be reached for [`FOLLOW_GIVE_UP`]: the command was cancelled as far as
+    /// that was possible and may still be running, so its lease must be left to expire.
+    Abandoned(String),
 }
+
+impl Outcome {
+    /// Whether the run may give its lease back: not when the command may still be running.
+    pub fn releases_lease(&self) -> bool {
+        !matches!(self, Outcome::Abandoned(_))
+    }
+}
+
+/// `follow` gives up after this long without one successful AWS call.
+pub const FOLLOW_GIVE_UP: Duration = Duration::from_secs(5 * 60);
 
 /// SSM invocation statuses after which nothing changes.
 fn terminal(status: &str) -> bool {
     matches!(status, "Success" | "Failed" | "TimedOut" | "Cancelled")
 }
 
+/// An expired session is passed up; any other failure is transient: warned about, `None`.
+fn tolerate<T>(result: anyhow::Result<T>, what: &str) -> anyhow::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if super::aws::is_expired(&error) => Err(error),
+        Err(error) => {
+            eprintln!("warning: {what} failed (will retry): {error:#}");
+            Ok(None)
+        }
+    }
+}
+
+/// The SSM invocation (`Null` while SSM does not know it yet).
+fn invocation(ctx: &Ctx, command_id: &str, instance: &str) -> anyhow::Result<Value> {
+    let args =
+        ["ssm", "get-command-invocation", "--command-id", command_id, "--instance-id", instance];
+    match ctx.aws.json(args) {
+        Ok(value) => Ok(value),
+        Err(error) if error.kind == ErrorKind::NotFound => Ok(Value::Null),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Follows a command: prints its output as it arrives (and writes it to `log`), and returns
-/// when it ends or the builder goes away.
+/// when it ends, when the builder goes away, or when AWS has been unreachable for
+/// [`FOLLOW_GIVE_UP`] (then it cancels the command first).
 pub fn follow(
     ctx: &Ctx,
     builder: &Builder,
@@ -373,46 +438,63 @@ pub fn follow(
 ) -> anyhow::Result<Outcome> {
     let mut streams = LogStreams::new(command_id, &builder.id);
     let mut last_state_check = Instant::now();
+    let mut last_ok = Instant::now();
     loop {
-        streams.poll_tolerant(ctx, log)?;
-        let invocation = match ctx.aws.json([
-            "ssm",
-            "get-command-invocation",
-            "--command-id",
-            command_id,
-            "--instance-id",
-            &builder.id,
-        ]) {
-            Ok(value) => value,
-            Err(error) if error.kind == ErrorKind::NotFound => Value::Null,
-            Err(error) => return Err(error.into()),
-        };
-        let status = str_at(&invocation, "/Status").unwrap_or("Pending").to_string();
-        if terminal(&status) {
-            streams.drain(ctx, log)?;
-            let details = str_at(&invocation, "/StatusDetails").unwrap_or("");
-            let code = invocation.get("ResponseCode").and_then(Value::as_i64).unwrap_or(-1);
-            if status != "Success" && code == -1 {
-                if let Some((state, reason)) = state(ctx, &builder.id)?
-                    && state != "running"
-                {
-                    return Ok(Outcome::Lost(format!("{state}: {reason}")));
+        if streams.poll_tolerant(ctx, log)?.is_some() {
+            last_ok = Instant::now();
+        }
+        let current = tolerate(invocation(ctx, command_id, &builder.id), "reading the command")?;
+        if let Some(current) = current {
+            last_ok = Instant::now();
+            let status = str_at(&current, "/Status").unwrap_or("Pending").to_string();
+            if terminal(&status) {
+                streams.drain(ctx, log)?;
+                let details = str_at(&current, "/StatusDetails").unwrap_or("");
+                let code = current.get("ResponseCode").and_then(Value::as_i64).unwrap_or(-1);
+                if status != "Success" && code == -1 {
+                    let now = tolerate(state(ctx, &builder.id), "reading the builder")?.flatten();
+                    if let Some((state, reason)) = now
+                        && state != "running"
+                    {
+                        return Ok(Outcome::Lost(format!("{state}: {reason}")));
+                    }
+                    if matches!(details, "Undeliverable" | "Terminated" | "DeliveryTimedOut") {
+                        return Ok(Outcome::Lost(details.to_string()));
+                    }
                 }
-                if matches!(details, "Undeliverable" | "Terminated" | "DeliveryTimedOut") {
-                    return Ok(Outcome::Lost(details.to_string()));
-                }
+                let code = i32::try_from(code).unwrap_or(-1);
+                return Ok(Outcome::Finished { status, code });
             }
-            let code = i32::try_from(code).unwrap_or(-1);
-            return Ok(Outcome::Finished { status, code });
         }
         if last_state_check.elapsed() > Duration::from_secs(30) {
             last_state_check = Instant::now();
-            if let Some((state, reason)) = state(ctx, &builder.id)?
-                && state != "running"
-            {
-                streams.drain(ctx, log)?;
-                return Ok(Outcome::Lost(format!("{state}: {reason}")));
+            if let Some(now) = tolerate(state(ctx, &builder.id), "reading the builder")? {
+                last_ok = Instant::now();
+                if let Some((state, reason)) = now
+                    && state != "running"
+                {
+                    streams.drain(ctx, log)?;
+                    return Ok(Outcome::Lost(format!("{state}: {reason}")));
+                }
             }
+        }
+        if last_ok.elapsed() >= FOLLOW_GIVE_UP {
+            let cancelled = ctx.aws.json([
+                "ssm",
+                "cancel-command",
+                "--command-id",
+                command_id,
+                "--instance-ids",
+                &builder.id,
+            ]);
+            let note = match cancelled {
+                Ok(_) => "cancelled the command",
+                Err(_) => "could not cancel the command either",
+            };
+            return Ok(Outcome::Abandoned(format!(
+                "no AWS call succeeded for {} minutes; {note}",
+                FOLLOW_GIVE_UP.as_secs() / 60
+            )));
         }
         std::thread::sleep(Duration::from_secs(4));
     }
@@ -487,24 +569,15 @@ impl LogStreams {
         Ok(printed)
     }
 
-    /// [`LogStreams::poll`], but a failed poll only warns: the output is fetched again from the
-    /// same position next time, and the command's status decides the outcome. An expired SSO
-    /// session still stops everything.
-    fn poll_tolerant(&mut self, ctx: &Ctx, log: &mut dyn std::io::Write) -> anyhow::Result<usize> {
-        match self.poll(ctx, log) {
-            Ok(printed) => Ok(printed),
-            Err(error)
-                if error
-                    .downcast_ref::<AwsError>()
-                    .is_some_and(|e| e.kind == ErrorKind::ExpiredToken) =>
-            {
-                Err(error)
-            }
-            Err(error) => {
-                eprintln!("warning: fetching the command output failed (will retry): {error:#}");
-                Ok(0)
-            }
-        }
+    /// [`LogStreams::poll`], but a failed poll only warns (`None`): the output is fetched again
+    /// from the same position next time, and the command's status decides the outcome. An
+    /// expired SSO session still stops everything.
+    fn poll_tolerant(
+        &mut self,
+        ctx: &Ctx,
+        log: &mut dyn std::io::Write,
+    ) -> anyhow::Result<Option<usize>> {
+        tolerate(self.poll(ctx, log), "fetching the command output")
     }
 
     /// Polls until the output has stopped arriving (CloudWatch lags the command's end).
@@ -513,7 +586,7 @@ impl LogStreams {
         let mut quiet = 0;
         while quiet < 2 && started.elapsed() < Duration::from_secs(60) {
             std::thread::sleep(Duration::from_secs(4));
-            if self.poll_tolerant(ctx, log)? == 0 && !self.streams.is_empty() {
+            if self.poll_tolerant(ctx, log)? == Some(0) && !self.streams.is_empty() {
                 quiet += 1;
             } else {
                 quiet = 0;
@@ -561,6 +634,8 @@ pub fn launch_command(ctx: &Ctx, args: LaunchArgs) -> anyhow::Result<()> {
         image: &image,
         purpose,
         lifetime_minutes: args.lifetime,
+        // A pre-warmed Windows builder is there to be shared.
+        reusable: args.os.reuses_builders(),
     };
     let started = Instant::now();
     let builder = launch(ctx, &infra, &launch_spec)?;
@@ -604,19 +679,25 @@ mod tests {
         }
     }
 
+    fn launch_spec(image: &ami::Image, reusable: bool) -> Launch<'_> {
+        Launch {
+            os: Os::LinuxArm64,
+            gpui: false,
+            image,
+            purpose: "M0-03",
+            lifetime_minutes: 10,
+            reusable,
+        }
+    }
+
     #[test]
     fn launches_terminate_on_shutdown_require_imdsv2_and_tag_everything() {
         let image = image();
-        let launch = Launch {
-            os: Os::LinuxArm64,
-            gpui: false,
-            image: &image,
-            purpose: "M0-03",
-            lifetime_minutes: 10,
-        };
+        let launch = launch_spec(&image, false);
         let request = run_instances_request(&launch, &offer(), "subnet-1", "sg-1", "role", true, 0);
         assert_eq!(request["InstanceInitiatedShutdownBehavior"], "terminate");
         assert_eq!(request["MetadataOptions"]["HttpTokens"], "required");
+        assert_eq!(request["MetadataOptions"]["InstanceMetadataTags"], "enabled");
         assert_eq!(request["SecurityGroupIds"], json!(["sg-1"]));
         assert!(request.get("KeyName").is_none());
         let disks = request["BlockDeviceMappings"].as_array().unwrap();
@@ -635,12 +716,27 @@ mod tests {
             r#"{"Key":"ExpiresAt","Value":"1970-01-01T00:10:00Z"}"#,
             r#"{"Key":"ConsoleOs","Value":"linux-arm64"}"#,
             r#"{"Key":"ConsoleMemGiB","Value":"32"}"#,
+            r#"{"Key":"ConsoleReuse","Value":"no"}"#,
         ] {
             assert!(tags.contains(needle), "{needle} in {tags}");
         }
         let on_demand = run_instances_request(&launch, &offer(), "s", "g", "r", false, 0);
         assert!(on_demand.get("InstanceMarketOptions").is_none());
         assert_eq!(on_demand["TagSpecifications"].as_array().unwrap().len(), 3);
+        let shared =
+            run_instances_request(&launch_spec(&image, true), &offer(), "s", "g", "r", false, 0);
+        assert!(shared["TagSpecifications"][0]["Tags"].to_string().contains(r#""Value":"yes""#));
+    }
+
+    #[test]
+    fn launches_stop_at_the_builder_limit() {
+        assert!(check_capacity(0, 6).is_ok());
+        assert!(check_capacity(5, 6).is_ok());
+        let refused = check_capacity(6, 6).unwrap_err();
+        assert!(refused.contains("6 Console builders are already running"), "{refused}");
+        assert!(refused.contains("max_builders"), "{refused}");
+        assert!(check_capacity(9, 6).is_err());
+        assert!(check_capacity(1, 1).is_err());
     }
 
     fn builder(id: &str, os: Os, purpose: &str, launched: u64, expires: u64, gib: u64) -> Builder {
@@ -656,13 +752,16 @@ mod tests {
             expires_at: Some(expires),
             memory_gib: gib,
             image: "ami-current".into(),
+            reusable: true,
         }
     }
 
     #[test]
-    fn warm_builders_must_match_the_os_image_floor_and_remaining_lifetime() {
+    fn warm_builders_must_be_shareable_and_match_the_os_image_floor_and_lifetime() {
         let mut outdated = builder("outdated", Os::Windows, "builder", 60, 20_000, 32);
         outdated.image = "ami-older".into();
+        let mut exclusive = builder("exclusive", Os::Windows, "builder", 70, 20_000, 32);
+        exclusive.reusable = false;
         let all = vec![
             builder("old", Os::Windows, "builder", 10, 20_000, 16),
             builder("new", Os::Windows, "M1-02", 20, 20_000, 32),
@@ -670,6 +769,7 @@ mod tests {
             builder("linux", Os::LinuxArm64, "builder", 40, 20_000, 32),
             builder("dying", Os::Windows, "builder", 50, 1_000, 32),
             outdated,
+            exclusive,
         ];
         let ids = |list: Vec<Builder>| list.into_iter().map(|b| b.id).collect::<Vec<_>>();
         let image = "ami-current";
@@ -684,19 +784,20 @@ mod tests {
         let value = json!({"Reservations": [{"Instances": [
             {"InstanceId": "i-ours", "State": {"Name": "running"}, "InstanceType": "c7g.4xlarge",
              "Placement": {"AvailabilityZone": "z-a"}, "InstanceLifecycle": "spot",
-             "LaunchTime": "2026-11-15T19:04:05+00:00",
+             "LaunchTime": "2026-11-15T19:04:05+00:00", "ImageId": "ami-1",
              "Tags": [{"Key": "Project", "Value": "console"},
                       {"Key": "ConsoleOs", "Value": "linux-arm64"},
                       {"Key": "ExpiresAt", "Value": "2026-11-15T22:04:05Z"},
-                      {"Key": "ConsoleMemGiB", "Value": "32"}]},
+                      {"Key": "ConsoleMemGiB", "Value": "32"},
+                      {"Key": "ConsoleReuse", "Value": "yes"}]},
             {"InstanceId": "i-theirs", "State": {"Name": "running"}, "Tags": []}
         ]}]});
         let parsed = parse_instances(&value);
         assert_eq!(parsed.len(), 1);
         let b = &parsed[0];
         assert_eq!(
-            (b.id.as_str(), b.spot, b.os, b.memory_gib),
-            ("i-ours", true, Some(Os::LinuxArm64), 32)
+            (b.id.as_str(), b.spot, b.os, b.memory_gib, b.reusable, b.image.as_str()),
+            ("i-ours", true, Some(Os::LinuxArm64), 32, true, "ami-1")
         );
         assert_eq!(b.expires_at, Some(b.launched_at + 3 * 3600));
     }
@@ -709,5 +810,23 @@ mod tests {
         for status in ["Pending", "InProgress", "Delayed", "Cancelling"] {
             assert!(!terminal(status));
         }
+    }
+
+    #[test]
+    fn transient_failures_are_tolerated_but_an_expired_session_stops_everything() {
+        let failure = |kind| -> anyhow::Result<u32> {
+            Err(super::super::aws::AwsError { kind, detail: "x".into() }.into())
+        };
+        assert_eq!(tolerate(Ok(7), "x").unwrap(), Some(7));
+        assert_eq!(tolerate(failure(ErrorKind::Other), "x").unwrap(), None);
+        assert_eq!(tolerate(failure(ErrorKind::Capacity), "x").unwrap(), None);
+        assert!(tolerate(failure(ErrorKind::ExpiredToken), "x").is_err());
+    }
+
+    #[test]
+    fn an_abandoned_command_keeps_its_lease() {
+        assert!(Outcome::Finished { status: "Success".into(), code: 0 }.releases_lease());
+        assert!(Outcome::Lost("terminated".into()).releases_lease());
+        assert!(!Outcome::Abandoned("no AWS".into()).releases_lease());
     }
 }

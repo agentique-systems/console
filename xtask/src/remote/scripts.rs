@@ -46,6 +46,26 @@
 //! Every job log starts with the identity it runs under (`id`, `whoami /user /groups`).
 //! Compilations go through `sccache`, whose server runs the compiler: the user's runs and
 //! `--as-system` runs use different server ports, so a SYSTEM server never compiles user code.
+//! The privileged part of a job never follows links in directories the user's command could
+//! write: results are copied as regular files only (Windows: by the user's own task), uploads
+//! use `--no-follow-symlinks`, and trees are deleted with `rm -rf` / `rmdir /s` (neither
+//! follows links).
+//!
+//! # Self-destruct
+//!
+//! Every builder's shutdown behaviour is `terminate`, and its user data installs a guard that
+//! survives reboots: an enabled systemd timer (Linux) or a SYSTEM scheduled task with a startup
+//! trigger and an unlimited one-minute repetition (Windows). Every minute the guard powers the
+//! instance off when
+//!
+//! - the instance's `ExpiresAt` tag (read from instance metadata, so the deadline is absolute,
+//!   set at launch, and never stale in an image) has passed; if the tag cannot be read, the
+//!   deadline is [`MAX_LIFETIME_MINUTES`] after boot; or
+//! - [`IDLE_MINUTES`] have passed since the last command ended (or since boot) and no command
+//!   is running: a running command is a marker younger than [`MAX_JOB_MINUTES`].
+//!
+//! SSM restarts an instance whose script exits with 194 (Linux) or 3010 (Windows); jobs report
+//! those statuses to SSM as 1 and keep the true status in their `exit-code` result file.
 
 use anyhow::{Context as _, bail};
 
@@ -59,6 +79,13 @@ pub const MAX_LIFETIME_MINUTES: u32 = 180;
 
 /// The smallest lifetime `remote launch` accepts (for testing the self-destruct).
 pub const MIN_LIFETIME_MINUTES: u32 = 10;
+
+/// The longest command timeout (`remote run --timeout`, the image bake).
+pub const MAX_TIMEOUT_MINUTES: u32 = 150;
+
+/// A running-command marker older than this was left by a killed job and no longer keeps a
+/// builder awake: the longest command timeout plus the lease margin.
+pub const MAX_JOB_MINUTES: u32 = MAX_TIMEOUT_MINUTES + 15;
 
 /// The Rust toolchain of `rust-toolchain.toml`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -201,14 +228,15 @@ fn fill(template: &str, values: &[(&str, String)]) -> String {
     out
 }
 
-/// User data: arms the lifetime timer and installs the idle check. With the instance's
-/// shutdown behaviour `terminate`, either one terminates the instance.
-pub fn user_data(os: Os, lifetime_minutes: u32) -> String {
+/// User data: installs the guard (see "Self-destruct" in the module documentation). It holds
+/// no instance-specific value, so an image baked from a builder carries a guard that is correct
+/// for every instance launched from it.
+pub fn user_data(os: Os) -> String {
     let values = [
-        ("LIFETIME_MIN", lifetime_minutes.to_string()),
-        ("LIFETIME_SECS", (u64::from(lifetime_minutes) * 60).to_string()),
+        ("FALLBACK_MIN", MAX_LIFETIME_MINUTES.to_string()),
         ("IDLE_MIN", IDLE_MINUTES.to_string()),
         ("IDLE_SECS", (IDLE_MINUTES * 60).to_string()),
+        ("MAX_JOB_MIN", MAX_JOB_MINUTES.to_string()),
     ];
     fill(if os.is_windows() { WINDOWS_USER_DATA } else { LINUX_USER_DATA }, &values)
 }
@@ -369,47 +397,93 @@ fn wrap_bash(name: &str, script: &str) -> String {
 }
 
 const LINUX_USER_DATA: &str = r##"#!/bin/bash
-# Console builder self-destruct. The instance's shutdown behaviour is "terminate", so a power-off
-# ends it: after @LIFETIME_MIN@ minutes at the latest, or after @IDLE_MIN@ minutes without a
-# running command.
-shutdown -h +@LIFETIME_MIN@ 'console builder: maximum lifetime reached'
+# Console builder guard. The instance's shutdown behaviour is "terminate", so a power-off ends
+# it. An enabled systemd timer (it survives reboots) runs the guard every minute.
 mkdir -p /var/console/active
-cat > /usr/local/sbin/console-idle <<'CONSOLE_IDLE_EOF'
+cat > /usr/local/sbin/console-guard <<'CONSOLE_GUARD_EOF'
 #!/bin/bash
-# Powers off after @IDLE_MIN@ minutes without a running command (a file in /var/console/active).
-if [ -n "$(ls -A /var/console/active 2>/dev/null)" ]; then exit 0; fi
+# Console builder guard, every minute (console-guard.timer).
+# 1. Lifetime: power off at this instance's ExpiresAt tag (instance metadata); when the tag
+#    cannot be read, @FALLBACK_MIN@ minutes after boot.
+# 2. Idle: power off after @IDLE_MIN@ minutes without a running command. A running command is a
+#    file in /var/console/active younger than @MAX_JOB_MIN@ minutes (older ones were left by
+#    killed jobs).
 now=$(date +%s)
 boot=$(( now - $(cut -d. -f1 /proc/uptime) ))
+deadline=$(( boot + @FALLBACK_MIN@ * 60 ))
+token=$(curl -sf -m 5 -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' \
+  http://169.254.169.254/latest/api/token)
+expires=$(curl -sf -m 5 -H "X-aws-ec2-metadata-token: $token" \
+  http://169.254.169.254/latest/meta-data/tags/instance/ExpiresAt)
+if [[ $expires =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]; then
+  deadline=$(date -d "$expires" +%s)
+fi
+if [ "$now" -ge "$deadline" ]; then shutdown -h now 'console builder: lifetime reached'; exit 0; fi
+if [ -n "$(find /var/console/active -type f -mmin -@MAX_JOB_MIN@ 2>/dev/null)" ]; then exit 0; fi
 last=$(stat -c %Y /var/console/last-activity 2>/dev/null || echo 0)
 if [ "$last" -lt "$boot" ]; then last=$boot; fi
 if [ $(( now - last )) -ge @IDLE_SECS@ ]; then shutdown -h now 'console builder: idle'; fi
-CONSOLE_IDLE_EOF
-chmod 0755 /usr/local/sbin/console-idle
-systemd-run --unit=console-idle --on-active=60 --on-unit-active=60 /usr/local/sbin/console-idle
+CONSOLE_GUARD_EOF
+chmod 0755 /usr/local/sbin/console-guard
+cat > /etc/systemd/system/console-guard.service <<'CONSOLE_UNIT_EOF'
+[Unit]
+Description=Console builder guard (lifetime and idle)
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/console-guard
+CONSOLE_UNIT_EOF
+cat > /etc/systemd/system/console-guard.timer <<'CONSOLE_UNIT_EOF'
+[Unit]
+Description=Console builder guard, every minute
+[Timer]
+OnBootSec=60
+OnUnitActiveSec=60
+AccuracySec=5
+[Install]
+WantedBy=timers.target
+CONSOLE_UNIT_EOF
+systemctl daemon-reload
+systemctl enable --now console-guard.timer
 "##;
 
 const WINDOWS_USER_DATA: &str = r##"<powershell>
-# Console builder self-destruct. The instance's shutdown behaviour is "terminate", so a shutdown
-# ends it: after @LIFETIME_MIN@ minutes at the latest, or after @IDLE_MIN@ minutes without a
-# running command.
-& shutdown.exe /s /t @LIFETIME_SECS@ /c 'console builder: maximum lifetime reached'
+# Console builder guard. The instance's shutdown behaviour is "terminate", so a shutdown ends
+# it. A SYSTEM scheduled task (it survives reboots) runs the guard at startup and every minute.
 New-Item -ItemType Directory -Force -Path 'C:\console\active' | Out-Null
-$idle = @'
-# Shuts down after @IDLE_MIN@ minutes without a running command (a file in C:\console\active).
-$active = @(Get-ChildItem -Path 'C:\console\active' -File -ErrorAction SilentlyContinue)
-if ($active.Count -gt 0) { exit 0 }
-$last = (Get-Date).AddMilliseconds(-[double][Environment]::TickCount)
+$guard = @'
+# Console builder guard (task console-guard: at startup and every minute, as SYSTEM).
+# 1. Lifetime: shut down at this instance's ExpiresAt tag (instance metadata); when the tag
+#    cannot be read, @FALLBACK_MIN@ minutes after boot.
+# 2. Idle: shut down after @IDLE_MIN@ minutes without a running command. A running command is a
+#    file in C:\console\active younger than @MAX_JOB_MIN@ minutes (older ones were left by
+#    killed jobs).
+$now = (Get-Date).ToUniversalTime()
+$boot = $now.AddMilliseconds(-[double][Environment]::TickCount)
+$deadline = $boot.AddMinutes(@FALLBACK_MIN@)
+try {
+  $token = Invoke-RestMethod -UseBasicParsing -TimeoutSec 5 -Method Put -Uri 'http://169.254.169.254/latest/api/token' -Headers @{ 'X-aws-ec2-metadata-token-ttl-seconds' = '60' }
+  $expires = Invoke-RestMethod -UseBasicParsing -TimeoutSec 5 -Uri 'http://169.254.169.254/latest/meta-data/tags/instance/ExpiresAt' -Headers @{ 'X-aws-ec2-metadata-token' = "$token" }
+  if ("$expires" -match '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$') {
+    $styles = [Globalization.DateTimeStyles]'AssumeUniversal, AdjustToUniversal'
+    $deadline = [DateTime]::ParseExact("$expires", "yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture, $styles)
+  }
+} catch { }
+if ($now -ge $deadline) { & shutdown.exe /s /f /t 0 /c 'console builder: lifetime reached'; exit 0 }
+$busy = @(Get-ChildItem -Path 'C:\console\active' -File -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTimeUtc -gt $now.AddMinutes(-@MAX_JOB_MIN@) })
+if ($busy.Count -gt 0) { exit 0 }
+$last = $boot
 $marker = Get-Item -Path 'C:\console\last-activity' -ErrorAction SilentlyContinue
-if ($marker -and $marker.LastWriteTime -gt $last) { $last = $marker.LastWriteTime }
-if (((Get-Date) - $last).TotalSeconds -ge @IDLE_SECS@) {
-  & shutdown.exe /a
-  & shutdown.exe /s /t 0 /c 'console builder: idle'
-}
+if ($marker -and $marker.LastWriteTimeUtc -gt $last) { $last = $marker.LastWriteTimeUtc }
+if (($now - $last).TotalSeconds -ge @IDLE_SECS@) { & shutdown.exe /s /f /t 0 /c 'console builder: idle' }
 '@
-Set-Content -Path 'C:\console\idle.ps1' -Value $idle -Encoding ASCII
-$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-NonInteractive -File C:\console\idle.ps1'
-$trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1) -RepetitionDuration (New-TimeSpan -Hours 4)
-Register-ScheduledTask -TaskName 'console-idle' -Action $action -Trigger $trigger -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
+Set-Content -Path 'C:\console\guard.ps1' -Value $guard -Encoding ASCII
+$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-NonInteractive -File C:\console\guard.ps1'
+# A repetition without a duration repeats indefinitely; the startup trigger reuses it.
+$every = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1)
+$startup = New-ScheduledTaskTrigger -AtStartup
+$startup.Repetition = $every.Repetition
+$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 5) -MultipleInstances IgnoreNew -StartWhenAvailable
+Register-ScheduledTask -TaskName 'console-guard' -Action $action -Trigger @($every, $startup) -Settings $settings -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
 </powershell>
 "##;
 
@@ -428,23 +502,29 @@ build_env=(env RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH="$PATH"
   CARGO_TERM_COLOR=never CARGO_INCREMENTAL=0 RUSTC_WRAPPER=sccache
   SCCACHE_BUCKET=@BUCKET@ SCCACHE_REGION=@REGION@ SCCACHE_S3_KEY_PREFIX=@CACHE_PREFIX@
   SCCACHE_S3_USE_SSL=true SCCACHE_SERVER_PORT=@SCCACHE_PORT@)
+# The user's arguments, one single-quoted word each; they are never parsed by a shell again.
+cargo_args=(@CARGO_ARGS@)
 code=1
 mkdir -p /var/console/active "$out"
 touch "/var/console/active/$run" /var/console/last-activity
 finish() {
+  local status=$?
   echo "$code" > "$out/exit-code"
   "${as_user[@]}" "${build_env[@]}" sccache --show-stats > "$out/sccache.txt" 2>&1
+  # Regular files only: links in the build's target directory are not followed.
   if [ -d "$work/target/nextest" ]; then
-    (cd "$work/target" && find nextest -name junit.xml -exec cp --parents {} "$out/" \;)
+    (cd "$work/target" && find nextest -type f -name junit.xml -exec cp -P --parents {} "$out/" \;)
   fi
   if [ -d "$work/target/criterion" ]; then
-    (cd "$work/target" && find criterion -name '*.json' -exec cp --parents {} "$out/" \;)
+    (cd "$work/target" && find criterion -type f -name '*.json' -exec cp -P --parents {} "$out/" \;)
   fi
-  aws s3 cp "$out" "s3://$bucket/results/$run/" --recursive --only-show-errors \
+  aws s3 cp "$out" "s3://$bucket/results/$run/" --recursive --no-follow-symlinks --only-show-errors \
     || echo "warning: uploading the results failed"
   cd /
   rm -rf "$out" "$work" "/var/console/active/$run"
   touch /var/console/last-activity
+  # SSM reboots the instance when a script exits with 194; the true status is in exit-code.
+  if [ "$status" -eq 194 ]; then echo "note: exit status 194 is reported to SSM as 1"; exit 1; fi
 }
 trap finish EXIT
 echo "== identity"
@@ -464,16 +544,17 @@ if ! grep -qs junit .config/nextest.toml; then
     >> .config/nextest.toml
 fi
 if [ "${#as_user[@]}" -gt 0 ]; then chown -R runner:runner "$work" || exit; fi
-echo "== cargo @CARGO_ARGS@"
+echo "== cargo ${cargo_args[*]}"
 started=$(date +%s)
-"${as_user[@]}" "${build_env[@]}" cargo @CARGO_ARGS@ 2>&1 | tee "$out/cargo.log"
+"${as_user[@]}" "${build_env[@]}" cargo "${cargo_args[@]}" 2>&1 | tee "$out/cargo.log"
 code=${PIPESTATUS[0]}
 echo "== cargo exited with $code after $(( $(date +%s) - started )) s"
 exit "$code"
 "##;
 
 /// The SYSTEM part of a Windows job: markers, a clean slot, the user's scheduled task (or a
-/// child process with `--as-system`), the log stream, the results, and the cleanup.
+/// child process with `--as-system`), the log stream, the upload, and the cleanup, which also
+/// unregisters the task and so drops its stored password.
 const WINDOWS_JOB: &str = r##"$ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false } catch { }
@@ -491,15 +572,9 @@ $log = Join-Path $out 'job.log'
 $body = @'
 @BODY@
 '@
-function Copy-Results([string]$Sub, [string]$Filter) {
-  $target = Join-Path $work 'target'
-  $dir = Join-Path $target $Sub
-  if (-not (Test-Path $dir)) { return }
-  Get-ChildItem -Path $dir -Recurse -File -Filter $Filter | ForEach-Object {
-    $dest = Join-Path $out $_.FullName.Substring($target.Length + 1)
-    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dest) | Out-Null
-    Copy-Item -Path $_.FullName -Destination $dest
-  }
+function Remove-Tree([string]$Path) {
+  # cmd's rmdir deletes junctions and symbolic links without following them.
+  if (Test-Path -LiteralPath $Path) { & cmd.exe /d /c rmdir /s /q $Path }
 }
 $position = 0
 function Show-Log([bool]$All) {
@@ -524,8 +599,10 @@ New-Item -ItemType Directory -Force -Path 'C:\console\active' | Out-Null
 New-Item -ItemType File -Force -Path "C:\console\active\$run" | Out-Null
 Set-Content -Path 'C:\console\last-activity' -Value $run
 $code = 1
+$process = $null
 try {
-  foreach ($dir in @($work, $out)) { if (Test-Path $dir) { Remove-Item -Recurse -Force -Path $dir } }
+  Remove-Tree $work
+  Remove-Tree $out
   New-Item -ItemType Directory -Force -Path $out | Out-Null
   Set-Content -Path $taskScript -Value $body -Encoding UTF8
   if ($asSystem) {
@@ -579,19 +656,35 @@ try {
   Write-Output "error: $_"
 } finally {
   $ErrorActionPreference = 'Continue'
-  Copy-Results 'nextest' 'junit.xml'
-  Copy-Results 'criterion' '*.json'
-  & aws s3 cp $out "s3://$bucket/results/$run/" --recursive --only-show-errors 2>&1 | ForEach-Object { "$_" }
+  if ($asSystem) {
+    if ($process -and -not $process.HasExited) { $process.Kill() }
+  } else {
+    # The task, and with it the stored password, goes with the run.
+    if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) {
+      Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+      Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
+    }
+    if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) {
+      Write-Output "warning: task $taskName is still registered"
+    } else {
+      Write-Output "== task $taskName unregistered"
+    }
+  }
+  & aws s3 cp $out "s3://$bucket/results/$run/" --recursive --no-follow-symlinks --only-show-errors 2>&1 | ForEach-Object { "$_" }
   if ($LASTEXITCODE -ne 0) { Write-Output 'warning: uploading the results failed' }
-  Remove-Item -Recurse -Force -Path $out, $work, $taskScript, "C:\console\active\$run" -ErrorAction SilentlyContinue
+  Remove-Tree $out
+  Remove-Tree $work
+  Remove-Item -Force -Path $taskScript, "C:\console\active\$run" -ErrorAction SilentlyContinue
   Set-Content -Path 'C:\console\last-activity' -Value $run
 }
+# SSM restarts the instance when a script exits with 3010; the true status is in exit-code.
+if ($code -eq 3010) { Write-Output 'note: exit status 3010 is reported to SSM as 1'; exit 1 }
 exit $code
 "##;
 
 /// The part of a Windows job that runs as `console-runner` (or as SYSTEM with `--as-system`):
-/// identity, fetch, clone, cargo. It writes everything to `job.log` and its status to
-/// `exit-code`, last, which tells the SYSTEM part that it is done.
+/// identity, fetch, clone, cargo, and copying the results. It writes everything to `job.log`
+/// and its status to `exit-code`, last, which tells the SYSTEM part that it is done.
 const WINDOWS_JOB_BODY: &str = r##"$ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $env:RUSTUP_HOME = 'C:\rust\rustup'
@@ -621,6 +714,16 @@ function Invoke-Step([string]$File, [string[]]$Arguments) {
   $status = Invoke-Logged $File $Arguments
   if ($status -ne 0) { throw "$File exited with $status" }
 }
+function Copy-Results([string]$Sub, [string]$Filter) {
+  $target = Join-Path $work 'target'
+  $dir = Join-Path $target $Sub
+  if (-not (Test-Path $dir)) { return }
+  Get-ChildItem -Path $dir -Recurse -File -Filter $Filter | ForEach-Object {
+    $dest = Join-Path $out $_.FullName.Substring($target.Length + 1)
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dest) | Out-Null
+    Copy-Item -Path $_.FullName -Destination $dest
+  }
+}
 $code = 1
 try {
   $log.WriteLine('== identity')
@@ -639,6 +742,7 @@ try {
     New-Item -ItemType Directory -Force -Path (Join-Path $work '.config') | Out-Null
     Add-Content -Path $config -Encoding ASCII -Value "`n[profile.default.junit]`npath = `"junit.xml`"`n`n[profile.ci.junit]`npath = `"junit.xml`""
   }
+  # The user's arguments, one single-quoted string each; never evaluated as code.
   $cargoArgs = @CARGO_ARGS@
   $log.WriteLine("== cargo $($cargoArgs -join ' ')")
   $started = Get-Date
@@ -649,6 +753,8 @@ try {
 } finally {
   $ErrorActionPreference = 'Continue'
   Set-Location -Path 'C:\'
+  Copy-Results 'nextest' 'junit.xml'
+  Copy-Results 'criterion' '*.json'
   & sccache --show-stats 2>&1 | ForEach-Object { "$_" } | Set-Content -Path "$out\sccache.txt" -Encoding ASCII
   $log.Close()
   Set-Content -Path "$out\exit-code" -Value $code -Encoding ASCII
@@ -659,6 +765,8 @@ exit $code
 const LINUX_BAKE: &str = r##"set -euo pipefail
 # One output stream: SSM logs stdout and stderr separately, which would reorder lines.
 exec 2>&1
+# SSM can be online before cloud-init has run the user data (the guard) and released apt.
+cloud-init status --wait > /dev/null || echo "warning: cloud-init reported errors"
 export DEBIAN_FRONTEND=noninteractive
 dl=/var/console/dl
 mkdir -p /var/console/active "$dl"
@@ -715,6 +823,9 @@ zsh --version
 fish --version
 @CROSS_GCC@ --version
 rustup target list --installed
+echo "== guard (installed by the user data; enabled, so it runs on every boot)"
+systemctl is-enabled console-guard.timer
+systemctl list-timers console-guard.timer --no-pager
 echo "== user runner (no sudo rights); owns the toolchain so that its builds can use it"
 id runner > /dev/null 2>&1 || useradd --create-home --shell /bin/bash runner
 chown -R runner:runner /opt/rustup /opt/cargo
@@ -802,6 +913,18 @@ Invoke-Native 'pwsh' @('--version')
 Invoke-Native 'C:\Program Files\Git\bin\bash.exe' @('--version')
 Invoke-Native "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" @('-products', '*', '-property', 'installationVersion')
 Invoke-Native 'rustup' @('target', 'list', '--installed')
+Write-Output '== guard (installed by the user data; runs at startup and every minute)'
+$deadline = (Get-Date).AddMinutes(10)
+while (-not (Get-ScheduledTask -TaskName 'console-guard' -ErrorAction SilentlyContinue)) {
+  if ((Get-Date) -gt $deadline) { throw 'the user data did not install the guard task' }
+  Start-Sleep -Seconds 5
+}
+$guardTask = Get-ScheduledTask -TaskName 'console-guard'
+foreach ($trigger in $guardTask.Triggers) {
+  $duration = $trigger.Repetition.Duration
+  if (-not $duration) { $duration = 'indefinitely' }
+  Write-Output ('{0}: every {1}, for {2}' -f $trigger.CimClass.CimClassName, $trigger.Repetition.Interval, $duration)
+}
 Write-Output '== standard user console-runner (no administrator rights)'
 if (-not (Get-LocalUser -Name 'console-runner' -ErrorAction SilentlyContinue)) {
   # A random password that is never stored or shown; every run sets a new one (see the job).
@@ -954,54 +1077,206 @@ mod tests {
     }
 
     #[test]
-    fn user_data_arms_both_timers() {
-        let linux = user_data(Os::LinuxArm64, 10);
+    fn user_data_installs_a_guard_that_survives_reboots_and_holds_no_instance_value() {
+        let linux = user_data(Os::LinuxArm64);
         assert!(linux.starts_with("#!/bin/bash\n"));
-        assert!(linux.contains("shutdown -h +10 "));
+        assert!(linux.contains("systemctl enable --now console-guard.timer"));
+        assert!(linux.contains("/etc/systemd/system/console-guard.timer"));
+        assert!(linux.contains("latest/meta-data/tags/instance/ExpiresAt"));
+        assert!(linux.contains("deadline=$(( boot + 180 * 60 ))"));
         assert!(linux.contains("-ge 1200 ]"));
-        assert!(linux.contains("systemd-run --unit=console-idle"));
+        assert!(linux.contains("find /var/console/active -type f -mmin -165"));
+        assert!(!linux.contains("shutdown -h +"), "no in-memory timer");
         no_placeholder_left(&linux);
 
-        let windows = user_data(Os::Windows, 180);
+        let windows = user_data(Os::Windows);
         assert!(windows.starts_with("<powershell>\n") && windows.ends_with("</powershell>\n"));
-        assert!(windows.contains("shutdown.exe /s /t 10800 "));
+        assert!(windows.contains("$startup = New-ScheduledTaskTrigger -AtStartup"));
+        assert!(windows.contains("$startup.Repetition = $every.Repetition"));
+        assert!(!windows.contains("RepetitionDuration"), "the repetition has no end");
+        assert!(windows.contains("-Trigger @($every, $startup)"));
+        assert!(windows.contains("latest/meta-data/tags/instance/ExpiresAt"));
+        assert!(windows.contains("$deadline = $boot.AddMinutes(180)"));
         assert!(windows.contains("-ge 1200)"));
-        assert!(windows.contains("Register-ScheduledTask -TaskName 'console-idle'"));
+        assert!(windows.contains("$now.AddMinutes(-165)"));
+        assert!(!windows.contains("/t 10800"), "no in-memory timer");
         no_placeholder_left(&windows);
+
+        // Nothing depends on the launch, so an image baked from a builder carries a correct guard.
+        assert_eq!(user_data(Os::LinuxArm64), linux);
+        assert!(!linux.contains("2026") && !windows.contains("2026"));
     }
 
-    fn linux_job(as_system: bool) -> String {
-        let cargo = args(&["nextest", "run", "-E", "test(it's)"]);
+    /// Arguments that would break or inject into a shell or PowerShell if quoted carelessly.
+    const NASTY: &[&str] = &[
+        "nextest",
+        "run",
+        "-E",
+        "test(it's)",
+        "with space",
+        "$(touch /tmp/console-injected)",
+        "`touch /tmp/console-injected`",
+        "$HOME ${PATH} $env:Path",
+        "a\"b",
+        "'",
+        "''",
+        "--config",
+        "build.rustflags=[\"-Dwarnings\"]",
+        "back\\slash;semi|pipe&amp>redir",
+        "x\u{2019}y\u{2018}z",
+    ];
+
+    fn linux_job_with(cargo: &[&str], as_system: bool) -> String {
         job(&Job {
             os: Os::LinuxArm64,
             run_id: "20261115-190405-ab12",
             bucket: "console-build-1-eu-north-1",
             region: "eu-north-1",
             slot: 0,
-            cargo_args: &cargo,
+            cargo_args: &args(cargo),
             as_system,
             timeout_minutes: 60,
         })
     }
 
+    fn linux_job(as_system: bool) -> String {
+        linux_job_with(&["nextest", "run", "-E", "test(it's)"], as_system)
+    }
+
     fn windows_job(as_system: bool, cargo: &[&str]) -> String {
-        let cargo = args(cargo);
         job(&Job {
             os: Os::Windows,
             run_id: "r1",
             bucket: "b",
             region: "eu-north-1",
             slot: 1,
-            cargo_args: &cargo,
+            cargo_args: &args(cargo),
             as_system,
             timeout_minutes: 45,
         })
+    }
+
+    /// The words of a line of single-quoted shell words (`'a' 'b'\''c'`).
+    fn parse_sh_words(line: &str) -> Vec<String> {
+        let mut words = Vec::new();
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                ' ' => {}
+                '\'' => {
+                    let mut word = String::new();
+                    loop {
+                        match chars.next() {
+                            Some('\'') => {
+                                // `'\''` continues the word with a literal quote.
+                                if chars.peek() == Some(&'\\') {
+                                    chars.next();
+                                    assert_eq!(chars.next(), Some('\''));
+                                    assert_eq!(chars.next(), Some('\''));
+                                    word.push('\'');
+                                } else {
+                                    break;
+                                }
+                            }
+                            Some(other) => word.push(other),
+                            None => panic!("unterminated word in {line}"),
+                        }
+                    }
+                    words.push(word);
+                }
+                other => panic!("unquoted character {other:?} in {line}"),
+            }
+        }
+        words
+    }
+
+    /// The strings of a PowerShell array literal of single-quoted strings (`@('a', 'b''c')`).
+    fn parse_ps_array(text: &str) -> Vec<String> {
+        let quote = |c: char| matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}');
+        let inner = text.strip_prefix("@(").and_then(|t| t.strip_suffix(')')).unwrap();
+        let mut items = Vec::new();
+        let mut chars = inner.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == ',' || c == ' ' {
+                continue;
+            }
+            assert!(quote(c), "unquoted character {c:?} in {text}");
+            let mut item = String::new();
+            loop {
+                let c = chars.next().unwrap();
+                if quote(c) {
+                    if chars.peek() == Some(&c) {
+                        chars.next();
+                        item.push(c);
+                    } else {
+                        break;
+                    }
+                } else {
+                    item.push(c);
+                }
+            }
+            items.push(item);
+        }
+        items
     }
 
     #[test]
     fn fill_substitutes_once_and_never_rescans_values() {
         let text = fill("a @X@ b @Y@ @Z@ c@d @(e)", &[("X", "@Y@".into()), ("Y", "y".into())]);
         assert_eq!(text, "a @Y@ b y @Z@ c@d @(e)");
+    }
+
+    #[test]
+    fn linux_cargo_arguments_appear_once_as_quoted_words_of_an_array() {
+        let script = linux_job_with(NASTY, false);
+        let lines: Vec<&str> = script.lines().filter(|l| l.starts_with("cargo_args=(")).collect();
+        assert_eq!(lines.len(), 1);
+        let inner = lines[0].strip_prefix("cargo_args=(").unwrap().strip_suffix(')').unwrap();
+        assert_eq!(parse_sh_words(inner), NASTY);
+        // The arguments are only ever expanded from the array, never pasted into other code.
+        assert!(script.contains("\necho \"== cargo ${cargo_args[*]}\"\n"));
+        assert!(script.contains(" cargo \"${cargo_args[@]}\" 2>&1 | tee"));
+        // Distinctive arguments only: a lone quote naturally occurs elsewhere in the script.
+        let special =
+            |a: &&&str| a.len() >= 4 && a.chars().any(|c| !c.is_ascii_alphanumeric() && c != '-');
+        let outside = script.replace(lines[0], "");
+        for arg in NASTY.iter().filter(special) {
+            assert!(!outside.contains(arg), "{arg} appears outside the array");
+        }
+    }
+
+    /// Bash for running script fragments: Git Bash at its fixed place on Windows (never a PATH
+    /// lookup, which could start WSL), `/bin/bash` elsewhere.
+    fn real_bash() -> Option<std::path::PathBuf> {
+        let path = if std::env::consts::OS == "windows" {
+            std::path::PathBuf::from(r"C:\Program Files\Git\bin\bash.exe")
+        } else {
+            std::path::PathBuf::from("/bin/bash")
+        };
+        path.is_file().then_some(path)
+    }
+
+    #[test]
+    fn bash_evaluates_the_quoted_arguments_to_exactly_the_given_words() {
+        let Some(bash) = real_bash() else {
+            eprintln!("SKIP: no bash at the fixed location (Git Bash on Windows, /bin/bash)");
+            return;
+        };
+        let script = linux_job_with(NASTY, false);
+        let array = script.lines().find(|l| l.starts_with("cargo_args=(")).unwrap();
+        let echo = script.lines().find(|l| l.starts_with("echo \"== cargo ")).unwrap();
+        let fragment = format!("{array}\n{echo}\nprintf '[%s]\\n' \"${{cargo_args[@]}}\"\n");
+        let output = std::process::Command::new(&bash)
+            .args(["--norc", "--noprofile", "-c", &fragment])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        let mut expected = format!("== cargo {}\n", NASTY.join(" "));
+        for arg in NASTY {
+            expected.push_str(&format!("[{arg}]\n"));
+        }
+        assert_eq!(text, expected, "bash ran or changed something it must not");
     }
 
     #[test]
@@ -1012,15 +1287,15 @@ mod tests {
         assert!(script.ends_with("exec bash /var/console/job-20261115-190405-ab12.sh\n"));
         assert_eq!(script.matches("\nCONSOLE_SCRIPT_EOF\n").count(), 1);
         assert!(script.contains("\nas_user=(sudo -u runner -H)\n"));
-        assert!(script.contains(
-            "\n\"${as_user[@]}\" \"${build_env[@]}\" cargo 'nextest' 'run' '-E' 'test(it'\\''s)' 2>&1 | tee"
-        ));
+        assert!(script.contains("\ncargo_args=('nextest' 'run' '-E' 'test(it'\\''s)')\n"));
         assert!(script.contains("\n\"${as_user[@]}\" id\n"));
         assert!(script.contains("chown -R runner:runner \"$work\""));
         assert!(script.contains("work='/var/console/s0'"));
         assert!(script.contains("SCCACHE_S3_KEY_PREFIX='cache/linux-arm64/'"));
         assert!(script.contains("SCCACHE_SERVER_PORT=4226"));
-        assert!(script.contains("results/$run/"));
+        assert!(script.contains("--recursive --no-follow-symlinks"));
+        assert!(script.contains("find nextest -type f -name junit.xml -exec cp -P --parents"));
+        assert!(script.contains("if [ \"$status\" -eq 194 ]; then"));
         assert!(script.contains("trap finish EXIT"));
     }
 
@@ -1032,7 +1307,7 @@ mod tests {
     }
 
     #[test]
-    fn the_windows_job_starts_a_limited_s4u_task_for_the_standard_user() {
+    fn the_windows_job_starts_a_limited_password_task_for_the_standard_user() {
         let script = windows_job(false, &["nextest", "run", "-p", "console-domain"]);
         no_placeholder_left(&script);
         assert!(script.contains("$work = 'C:\\r\\s1'"));
@@ -1063,10 +1338,48 @@ mod tests {
     }
 
     #[test]
+    fn the_windows_job_unregisters_its_task_and_never_follows_links() {
+        let script = windows_job(false, &["check"]);
+        // The wrapper's finally block is the last one in the script.
+        let cleanup = script.rsplit("} finally {\n  $ErrorActionPreference = 'Continue'").next();
+        let cleanup = cleanup.expect("the outer finally block");
+        assert!(cleanup.contains("Stop-ScheduledTask -TaskName $taskName"));
+        assert!(cleanup.contains("Unregister-ScheduledTask -TaskName $taskName -Confirm:$false"));
+        assert!(cleanup.contains("Write-Output \"== task $taskName unregistered\""));
+        assert!(cleanup.contains("--recursive --no-follow-symlinks"));
+        assert!(script.contains("& cmd.exe /d /c rmdir /s /q $Path"));
+        assert!(!script.contains("Remove-Item -Recurse"), "Remove-Item can follow junctions");
+        assert!(script.contains("if ($code -eq 3010) {"));
+        // Results are collected by the user's own task, not by SYSTEM.
+        let body = script.split("$body = @'\n").nth(1).unwrap().split("\n'@\n").next().unwrap();
+        assert!(body.contains("Copy-Results 'nextest' 'junit.xml'"));
+        let wrapper = script.replace(body, "");
+        assert!(!wrapper.contains("Copy-Results"));
+    }
+
+    #[test]
     fn the_windows_job_runs_as_system_only_with_as_system() {
         let script = windows_job(true, &["check"]);
         assert!(script.contains("$asSystem = $true\n"));
         assert!(script.contains("$env:SCCACHE_SERVER_PORT = '4227'"));
+    }
+
+    #[test]
+    fn windows_cargo_arguments_appear_once_as_single_quoted_strings() {
+        // Double quotes are refused on Windows (check_args); every other argument travels.
+        let nasty: Vec<&str> = NASTY.iter().copied().filter(|a| !a.contains('"')).collect();
+        assert!(check_args(Os::Windows, &args(&nasty)).is_ok());
+        assert!(
+            check_args(Os::Windows, &args(&["--config", "build.rustflags=[\"-Dwarnings\"]"]))
+                .is_err()
+        );
+        let script = windows_job(false, &nasty);
+        let line = script.lines().find(|l| l.starts_with("  $cargoArgs = ")).unwrap();
+        let array = line.trim_start().strip_prefix("$cargoArgs = ").unwrap();
+        assert_eq!(parse_ps_array(array), nasty);
+        assert_eq!(script.matches("$cargoArgs = @(").count(), 1);
+        assert!(script.contains("$log.WriteLine(\"== cargo $($cargoArgs -join ' ')\")"));
+        assert!(script.contains("$code = Invoke-Logged 'cargo' $cargoArgs"));
     }
 
     #[test]
@@ -1117,7 +1430,7 @@ mod tests {
         let cargo = args(&["check"]);
         let mut scripts = vec![];
         for os in Os::ALL {
-            scripts.push(user_data(os, 30));
+            scripts.push(user_data(os));
             scripts.push(bake(os, &toolchain()));
             for as_system in [false, true] {
                 scripts.push(job(&Job {

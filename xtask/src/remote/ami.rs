@@ -210,15 +210,21 @@ fn build(ctx: &Ctx, os: Os) -> anyhow::Result<()> {
         image: &base,
         purpose: "ami",
         lifetime_minutes: scripts::MAX_LIFETIME_MINUTES,
+        reusable: false,
     };
     let bake_instance = builder::launch(ctx, &infra, &launch)?;
     let store = S3Store::new(&ctx.aws, ctx.bucket());
     let run_id = format!("bake-{}", clock::compact(clock::now()));
     let ttl = BAKE_TIMEOUT_MINUTES * 60 + 3600;
-    let held = lease::acquire(&store, &bake_instance.id, 1, &run_id, clock::now(), ttl)?;
-    let result = bake_on(ctx, os, &toolchain, &bake_instance, started);
-    if let Some(held) = held
-        && let Err(error) = lease::release(&store, &held)
+    // The lease tells `sweep` that the bake instance is busy; without it, do not bake at all.
+    let held = lease::acquire(&store, &bake_instance.id, 1, &run_id, clock::now(), ttl);
+    let result = match &held {
+        Ok(Some(_)) => bake_on(ctx, os, &toolchain, &bake_instance, started),
+        Ok(None) => Err(anyhow::anyhow!("the new bake instance has no free lease slot")),
+        Err(error) => Err(anyhow::anyhow!("cannot take the bake lease: {error:#}")),
+    };
+    if let Ok(Some(held)) = &held
+        && let Err(error) = lease::release(&store, held)
     {
         eprintln!("warning: releasing the bake lease failed: {error:#}");
     }
@@ -254,6 +260,7 @@ fn bake_on(
         Outcome::Finished { status, code } if status == "Success" && code == 0 => {}
         Outcome::Finished { status, code } => bail!("bake failed: {status}, exit code {code}"),
         Outcome::Lost(reason) => bail!("bake instance lost: {reason}"),
+        Outcome::Abandoned(reason) => bail!("bake abandoned: {reason}"),
     }
     println!("bake: tools installed after {} min", started.elapsed().as_secs() / 60);
 
