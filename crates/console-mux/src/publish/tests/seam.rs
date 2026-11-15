@@ -20,7 +20,7 @@ fn session() -> Rig {
 }
 
 #[test]
-fn the_runtime_s_engine_access_gives_the_publisher_everything_but_the_line_count() {
+fn the_runtime_s_engine_access_gives_the_publisher_everything_the_engine_says() {
     let mut rig = session();
     let ids: Vec<BlockId> = rig.engine.document().blocks().map(|entry| entry.envelope.id).collect();
     assert!(ids.len() >= 5);
@@ -47,10 +47,8 @@ fn the_runtime_s_engine_access_gives_the_publisher_everything_but_the_line_count
             assert_eq!(source.block_id_at(at), Some(*id));
             assert_eq!(source.position_of(*id), Some(at));
             assert_eq!(source.block_lifecycle(*id), Some(facts[at].lifecycle));
-            let mut expected = facts[at].clone();
-            // The one fact `EngineAccess` cannot give.
-            expected.line_count = 0;
-            assert_eq!(source.block(*id), Some(expected));
+            // Line counts included, since `EngineAccess::line_count` exists (WP M1-23).
+            assert_eq!(source.block(*id), Some(facts[at].clone()));
             assert_eq!(source.rows(*id, 17, 1, 9), rows[at]);
             assert_eq!(source.row_count(*id, 17), counts[at]);
         }
