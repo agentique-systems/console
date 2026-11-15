@@ -231,6 +231,15 @@ WHEN NEW.run IS NOT OLD.run
   OR (OLD.sealed = 1 AND NEW.lines <> OLD.lines)
 BEGIN SELECT RAISE(ABORT, 'an output stream changed in a way it never may'); END;
 
+-- A chunk row only ever describes more of its file: a rewritten open chunk extends it, so its
+-- first line and identity never change and its line count never goes down (spec §10.2).
+CREATE TRIGGER output_chunks_update BEFORE UPDATE ON output_chunks
+WHEN NEW.lines < OLD.lines
+  OR NEW.first_line <> OLD.first_line
+  OR NEW.stream <> OLD.stream
+  OR NEW.seq <> OLD.seq
+BEGIN SELECT RAISE(ABORT, 'an output chunk changed in a way it never may'); END;
+
 -- A draft is deleted once no view, open or closed, holds its pane (`orphaned_panes`).
 CREATE TRIGGER view_panes_drafts AFTER DELETE ON view_panes
 WHEN NOT EXISTS (SELECT 1 FROM view_panes WHERE pane = OLD.pane)

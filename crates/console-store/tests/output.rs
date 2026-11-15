@@ -12,7 +12,7 @@ use console_domain::ids::{CellId, RunId};
 use console_domain::output::{LogicalLine, OutputSource};
 use console_domain::run::{RunOrigin, RunStatus};
 use console_domain::time::Timestamp;
-use console_store::output::WRITER_BUDGET;
+use console_store::output::{FLUSH_BYTES, MAX_CHUNK_FILE_BYTES, WRITER_BUDGET};
 use console_store::{Store, StoreError};
 
 #[test]
@@ -63,6 +63,85 @@ fn lines_round_trip_by_range_across_chunk_boundaries_and_a_reopen() -> Result<()
     let beyond = store.read_lines(source, end + 10..end + 20)?;
     assert_eq!((beyond.first, beyond.lines.len()), (end, 0));
     assert_eq!(store.document(nb.surface.document)?, nb.document);
+    Ok(())
+}
+
+/// `yes ''`: an empty line has no record byte but takes an offset entry, and every size
+/// decision counts it, so chunks close and no chunk file outgrows what the reader accepts.
+#[test]
+fn two_million_blank_lines_keep_every_chunk_within_the_limit_and_read_back() -> Result<()> {
+    const TOTAL: u64 = 2_000_000;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("store");
+    let mut store = Store::open(&root)?;
+    let mut nb = notebook(&mut store);
+    let run = start_run(&mut store, &mut nb, "yes ''");
+    let source = OutputSource::Run(run);
+    let mut writer = store.output_writer(source)?;
+    let blank = LogicalLine::default();
+    let mut publishes = 0u32;
+    while writer.next_line() < TOTAL {
+        // First a trickle flushed every "second" (the open chunk is rewritten), then a flood
+        // flushed at 256 KB (spec §10.2), in host-message-sized batches.
+        let trickle = publishes < 100;
+        let batch: u64 = if trickle { 500 } else { 4_096 };
+        let next = writer.next_line();
+        let count = batch.min(TOTAL - next);
+        writer.append(next, &vec![blank.clone(); count as usize])?;
+        if trickle || writer.pending_bytes() >= FLUSH_BYTES || writer.next_line() == TOTAL {
+            assert!(writer.pending_bytes() >= 4 * writer.pending_lines(), "blank lines count");
+            let mut txn = store.begin()?;
+            let size = txn.publish(&mut writer)?;
+            let grown = nb.document.grow_output(source, size)?;
+            txn.apply_delta(&grown)?;
+            txn.commit()?;
+            publishes += 1;
+        }
+    }
+    drop(store);
+
+    let chunks = common::files_under(&root.join("output"));
+    let largest = chunks.iter().map(|c| std::fs::metadata(c).unwrap().len()).max().unwrap_or(0);
+    assert!(largest <= MAX_CHUNK_FILE_BYTES, "a chunk file of {largest} bytes");
+    assert!(chunks.len() >= 20, "{} chunk files for {publishes} publishes", chunks.len());
+    assert_chunk_files_match_rows(&root);
+
+    let store = Store::open(&root)?;
+    let size = store.output_size(source)?;
+    assert_eq!((size.lines, size.bytes, size.longest_line_cells), (TOTAL, 0, 0));
+    let mut read = 0;
+    for start in (0..TOTAL).step_by(250_000) {
+        let range = store.read_lines(source, start..start + 250_000)?;
+        assert_eq!(range.first, start);
+        assert!(range.lines.iter().all(|line| *line == blank));
+        read += range.lines.len() as u64;
+    }
+    assert_eq!(read, TOTAL, "every acknowledged line reads back");
+    Ok(())
+}
+
+/// The schema refuses a chunk row that would describe less of its file, or another part of
+/// the stream: a rewrite of an open chunk only ever extends it.
+#[test]
+fn a_chunk_row_never_shrinks_or_moves() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("store");
+    let mut store = Store::open(&root)?;
+    let mut nb = notebook(&mut store);
+    let run = start_run(&mut store, &mut nb, "ls");
+    publish_lines(&mut store, &mut nb, OutputSource::Run(run), 0, 0..10);
+    drop(store);
+
+    let conn = common::connection(&root);
+    for change in [
+        "UPDATE output_chunks SET lines = lines - 1",
+        "UPDATE output_chunks SET first_line = first_line + 1",
+        "UPDATE output_chunks SET seq = seq + 1",
+    ] {
+        let err = conn.execute(change, []).unwrap_err();
+        assert!(err.to_string().contains("an output chunk changed"), "{change}: {err}");
+    }
+    assert_eq!(conn.execute("UPDATE output_chunks SET lines = lines + 5", [])?, 1, "growth");
     Ok(())
 }
 

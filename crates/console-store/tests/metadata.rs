@@ -39,6 +39,36 @@ fn commit_delta(store: &mut Store, delta: &Delta) {
     txn.commit().unwrap();
 }
 
+/// A failed operation leaves nothing behind, even when part of it was valid, and the
+/// transaction goes on with the operations that succeeded (`Txn` savepoints).
+#[test]
+fn a_delta_that_fails_halfway_stores_nothing_and_the_transaction_goes_on() -> Result<()> {
+    let (_dir, root, mut store) = open();
+    let nb = notebook(&mut store);
+    let kernel = nb.kernel.id();
+    let mut ahead = nb.document.clone();
+    let valid = ahead.insert_cell(CellId::new(), None, NewCell::Markdown("half".into()))?;
+    let mut changes = valid.changes.clone();
+    changes.push(DocumentChange::CellDeleted(CellId::new()));
+    let half_valid = Delta { document: nb.surface.document, seq: valid.seq, changes };
+
+    let mut txn = store.begin()?;
+    txn.set_acked_seq(kernel, 3)?;
+    let err = txn.apply_delta(&half_valid).unwrap_err();
+    assert!(matches!(err, StoreError::NotFound { what: "cell", .. }), "{err:?}");
+    txn.set_acked_seq(kernel, 4)?;
+    txn.commit()?;
+    drop(store);
+
+    let mut store = Store::open(&root)?;
+    assert_eq!(store.document(nb.surface.document)?, nb.document, "nothing of the delta");
+    assert_eq!(store.acked_seq(kernel)?, 4, "the operations around it are committed");
+    // The valid part alone still applies at the same sequence number.
+    commit_delta(&mut store, &valid);
+    assert_eq!(store.document(nb.surface.document)?, ahead);
+    Ok(())
+}
+
 /// C-2.0 host protocol: the daemon commits a queued run before it sends `submit_run`, so a
 /// daemon that dies right after finds the run, and never loses one the kernel may execute.
 #[test]
@@ -233,6 +263,7 @@ fn drafts_live_while_any_view_open_or_closed_holds_their_pane() -> Result<()> {
     let Layout { mut workspace, mut views, .. } = layout(&mut store);
     let pane = views[0].panes()[0].clone();
     let draft = "git commit -m \"wip\"\n".repeat(1000);
+    // Refused operations are undone and leave the transaction usable (`Txn` savepoints).
     let mut txn = store.begin()?;
     txn.set_pane_draft(pane.id, &draft)?;
     let err = txn.set_pane_draft(PaneId::new(), "x").unwrap_err();
@@ -421,8 +452,13 @@ fn the_acknowledged_sequence_never_goes_down() -> Result<()> {
     assert_eq!(store.acked_seq(kernel)?, 41);
     let mut txn = store.begin()?;
     constraint(txn.set_acked_seq(kernel, 40).unwrap_err());
+    drop(txn);
+    assert_eq!(store.acked_seq(kernel)?, 41);
+    let mut txn = store.begin()?;
     let err = txn.set_acked_seq(KernelSessionId::new(), 1).unwrap_err();
     assert!(matches!(err, StoreError::NotFound { .. }), "{err:?}");
+    drop(txn);
+    assert_eq!(store.acked_seq(kernel)?, 41);
     Ok(())
 }
 

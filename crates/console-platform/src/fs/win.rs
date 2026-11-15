@@ -126,10 +126,21 @@ pub(super) fn rename_replace(from: &Path, to: &Path) -> io::Result<()> {
     .map_err(win_err)
 }
 
-pub(super) fn sync_parent_dir(_path: &Path) -> io::Result<()> {
-    // NTFS journals directory updates, and MOVEFILE_WRITE_THROUGH returns only after the rename
-    // has reached the disk, so there is nothing further to flush.
-    Ok(())
+/// Makes a finished rename to `path` durable by flushing the renamed file itself.
+///
+/// The documentation of `MoveFileExW` (learn.microsoft.com, "MoveFileExW function") says of
+/// `MOVEFILE_WRITE_THROUGH`: "The function does not return until the file is actually moved on
+/// the disk. Setting this value guarantees that a move performed as a copy and delete
+/// operation is flushed to disk before the function returns." The explicit guarantee covers
+/// only a move done as copy and delete (another volume); for a rename on the same volume, which
+/// is all `publish_atomic` does, it says nothing clear. So the renamed file is flushed after
+/// the rename: `FlushFileBuffers` "writes all the buffered information for a specified file to
+/// the device" (learn.microsoft.com, "FlushFileBuffers function"), and needs a handle with
+/// `GENERIC_WRITE`, hence the reopen for writing. The only stronger flush Windows documents,
+/// a handle to the whole volume, requires administrative privileges.
+pub(super) fn sync_renamed(path: &Path) -> io::Result<()> {
+    let file = std::fs::OpenOptions::new().write(true).open(long_path(path)?)?;
+    sync_file(&file)
 }
 
 /// The identity of this process, read once from its access token.

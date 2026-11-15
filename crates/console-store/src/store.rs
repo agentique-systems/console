@@ -100,6 +100,8 @@ pub enum Failpoint {
     BeforeCommit,
     /// `Txn::commit`: committed, the files of deleted output are still there.
     AfterCommit,
+    /// A `Txn` operation failed and rolling back its savepoint fails too.
+    UndoFails,
 }
 
 /// The failpoint a test armed, if any; in other builds it never fires.

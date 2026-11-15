@@ -32,10 +32,15 @@ use super::crc::Crc32;
 pub(crate) const MAGIC: [u8; 8] = *b"CNSLOUT\x01";
 const HEADER_LEN: usize = 24;
 const TRAILER_LEN: usize = 4;
+/// Bytes of a chunk file that do not depend on its lines: header and checksum.
+pub(crate) const FIXED_LEN: usize = HEADER_LEN + TRAILER_LEN;
+/// Bytes of the offset table per line.
+const OFFSET_LEN: usize = 4;
 
-/// Largest chunk file the reader accepts. A chunk holds at most the writer's budget of
-/// unflushed lines plus an open chunk (spec §10.3: about 1.1 MiB), so anything larger is not a
-/// file this store wrote, and reading it would allocate without bound.
+/// Largest chunk file the reader accepts. A chunk file holds at most an open chunk (smaller
+/// than `OPEN_CHUNK_BYTES`) and the writer's budget of unflushed lines, both measured as the
+/// file bytes they take (spec §10.3: about 1.1 MiB), so anything larger is not a file this
+/// store wrote, and reading it would allocate without bound.
 pub(crate) const MAX_FILE_LEN: u64 = 4 * 1024 * 1024;
 
 /// Encoded lines, back to back, with the end offset of each.
@@ -65,8 +70,15 @@ impl Records {
         self.ends.len()
     }
 
-    /// Encoded size in bytes.
-    pub(crate) fn byte_len(&self) -> usize {
+    /// Bytes these lines take in a chunk file: their records and their entries in the offset
+    /// table. An empty line encodes to no record byte but still takes its offset entry, so
+    /// every size decision uses this, never the records alone.
+    pub(crate) fn file_bytes(&self) -> usize {
+        self.bytes.len() + OFFSET_LEN * self.ends.len()
+    }
+
+    /// Bytes of the records alone.
+    fn record_bytes(&self) -> usize {
         self.bytes.len()
     }
 
@@ -109,7 +121,7 @@ impl<W: Write> Checksummed<W> {
 pub(crate) fn write(out: impl Write, first_line: u64, parts: &[&Records]) -> io::Result<u64> {
     let too_large = || io::Error::new(io::ErrorKind::InvalidInput, "chunk too large");
     let lines: usize = parts.iter().map(|p| p.lines()).sum();
-    let records: usize = parts.iter().map(|p| p.byte_len()).sum();
+    let records: usize = parts.iter().map(|p| p.record_bytes()).sum();
     let mut out = Checksummed { inner: io::BufWriter::new(out), crc: Crc32::new(), written: 0 };
     out.put(&MAGIC)?;
     out.put(&first_line.to_le_bytes())?;
@@ -277,6 +289,17 @@ mod tests {
     }
 
     #[test]
+    fn file_bytes_predict_the_file_length_even_for_empty_lines() {
+        let blank = records(&vec![line("", false); 1000]);
+        assert_eq!(blank.record_bytes(), 0, "an empty line has no record byte");
+        assert_eq!(blank.file_bytes(), 4000, "but each takes its offset entry");
+        let mixed = records(&[line("a", false), styled(), line("", true)]);
+        let file = encoded(3, &[&blank, &mixed]);
+        assert_eq!(file.len(), FIXED_LEN + blank.file_bytes() + mixed.file_bytes());
+        assert_eq!(Chunk::parse(file).unwrap().line(999).unwrap(), line("", false));
+    }
+
+    #[test]
     fn every_damage_is_detected() {
         let file = encoded(7, &[&records(&[line("alpha", false), styled()])]);
         assert!(Chunk::parse(file.clone()).is_ok());
@@ -312,11 +335,11 @@ mod tests {
     #[test]
     fn truncate_drops_trailing_lines() {
         let mut r = records(&[line("a", false), line("bb", false), line("ccc", false)]);
-        let before = r.byte_len();
+        let before = r.file_bytes();
         r.truncate(1);
         assert_eq!(r, records(&[line("a", false)]));
-        assert!(r.byte_len() < before);
+        assert!(r.file_bytes() < before);
         r.truncate(0);
-        assert!(r.is_empty() && r.byte_len() == 0);
+        assert!(r.is_empty() && r.file_bytes() == 0);
     }
 }

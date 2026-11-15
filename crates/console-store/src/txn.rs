@@ -7,6 +7,19 @@
 //! acknowledged `through_seq` that covers them. Dropping a `Txn` without
 //! [`commit`](Txn::commit) rolls it back.
 //!
+//! # A failed operation leaves nothing behind
+//!
+//! Each public operation runs inside its own SQLite savepoint. If it fails, for any reason (a
+//! stale revision, a refused constraint halfway through a delta, an I/O error), everything it
+//! wrote is rolled back to the savepoint and the chunk files it scheduled for removal are
+//! forgotten, so the transaction holds exactly the operations that succeeded and may go on or
+//! commit. If even the rollback to the savepoint fails (SQLite may have abandoned the whole
+//! transaction after an I/O error), the transaction is marked failed: every later operation
+//! and [`commit`](Txn::commit) are refused with [`StoreError::TxnFailed`], and dropping it
+//! rolls everything back. A chunk file that a failed [`publish`](Txn::publish) already put in
+//! place is left as a crash would leave it (see [`crate::output`]): an orphan, or a rewritten
+//! open chunk whose row still describes a prefix of it.
+//!
 //! # Ordering against files (spec §10.2)
 //!
 //! * Chunk files are published during [`Txn::publish`], before the rows that reference them
@@ -59,6 +72,8 @@ pub struct Txn<'s> {
     failpoints: Failpoints,
     staged: Vec<(&'s mut OutputWriter, Staged)>,
     removals: Vec<PathBuf>,
+    /// An operation failed and could not be undone: nothing may be committed.
+    failed: bool,
 }
 
 impl std::fmt::Debug for Txn<'_> {
@@ -66,6 +81,7 @@ impl std::fmt::Debug for Txn<'_> {
         f.debug_struct("Txn")
             .field("staged", &self.staged.len())
             .field("removals", &self.removals.len())
+            .field("failed", &self.failed)
             .finish_non_exhaustive()
     }
 }
@@ -77,16 +93,60 @@ fn sql_int(what: &'static str, value: u64) -> Result<i64, StoreError> {
 
 impl<'s> Txn<'s> {
     pub(crate) fn new(tx: Transaction<'s>, paths: &'s Paths, failpoints: Failpoints) -> Self {
-        Txn { tx, paths, failpoints, staged: Vec::new(), removals: Vec::new() }
+        Txn { tx, paths, failpoints, staged: Vec::new(), removals: Vec::new(), failed: false }
+    }
+
+    /// Runs one public operation inside a savepoint (module documentation): on success the
+    /// savepoint is released into the transaction; on error everything the operation did is
+    /// undone and the error is returned.
+    fn atomically<T>(
+        &mut self,
+        op: impl FnOnce(&mut Self) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        const SAVEPOINT: &str = "SAVEPOINT store_op";
+        if self.failed {
+            return Err(StoreError::TxnFailed);
+        }
+        self.tx.execute_batch(SAVEPOINT)?;
+        let removals = self.removals.len();
+        let staged = self.staged.len();
+        match op(self) {
+            Ok(value) => match self.tx.execute_batch("RELEASE store_op") {
+                Ok(()) => Ok(value),
+                Err(err) => {
+                    self.failed = true;
+                    Err(err.into())
+                }
+            },
+            Err(err) => {
+                self.removals.truncate(removals);
+                debug_assert_eq!(self.staged.len(), staged, "a failed publish stages nothing");
+                let undone =
+                    self.failpoints.check(Failpoint::UndoFails).map_err(drop).and_then(|()| {
+                        self.tx
+                            .execute_batch("ROLLBACK TO store_op; RELEASE store_op")
+                            .map_err(drop)
+                    });
+                if undone.is_err() {
+                    self.failed = true;
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Commits: the rows become durable (`synchronous = FULL`), the writers that published
     /// in this transaction take their lines as durable, and then the chunk files of deleted
     /// output are removed.
     ///
-    /// On error nothing was committed (the writers are unchanged), except when the error
-    /// comes from a test failpoint placed after the commit.
+    /// Refused with [`StoreError::TxnFailed`] if an operation failed and could not be undone
+    /// (module documentation); the transaction is then rolled back. On error nothing was
+    /// committed (the writers are unchanged), except when the error comes from a test
+    /// failpoint placed after the commit.
     pub fn commit(self) -> Result<Committed, StoreError> {
+        if self.failed {
+            return Err(StoreError::TxnFailed);
+        }
         let Txn { tx, failpoints, staged, removals, .. } = self;
         failpoints.check(Failpoint::BeforeCommit)?;
         tx.commit()?;
@@ -148,6 +208,10 @@ impl<'s> Txn<'s> {
     /// Stores a profile, replacing the one with the same ID (spec §10.6: profiles are
     /// detected again on demand). Checked with [`Profile::validate`].
     pub fn put_profile(&mut self, profile: &Profile) -> Result<(), StoreError> {
+        self.atomically(|txn| txn.put_profile_op(profile))
+    }
+
+    fn put_profile_op(&mut self, profile: &Profile) -> Result<(), StoreError> {
         profile.validate().map_err(|err| StoreError::invalid("profile", err))?;
         let body = encode::<_, pb::Profile>("profile", profile)?;
         self.tx
@@ -162,6 +226,10 @@ impl<'s> Txn<'s> {
     /// Deletes a profile. Refused with [`StoreError::Constraint`] while a surface was created
     /// from it. Returns whether it existed.
     pub fn delete_profile(&mut self, id: ProfileId) -> Result<bool, StoreError> {
+        self.atomically(|txn| txn.delete_profile_op(id))
+    }
+
+    fn delete_profile_op(&mut self, id: ProfileId) -> Result<bool, StoreError> {
         let deleted = self
             .tx
             .prepare_cached("DELETE FROM profiles WHERE id = ?1")?
@@ -176,6 +244,10 @@ impl<'s> Txn<'s> {
     /// Stores a new workspace. Its views are added with [`Txn::insert_view`], so
     /// `workspace.views` must be empty.
     pub fn insert_workspace(&mut self, workspace: &Workspace) -> Result<(), StoreError> {
+        self.atomically(|txn| txn.insert_workspace_op(workspace))
+    }
+
+    fn insert_workspace_op(&mut self, workspace: &Workspace) -> Result<(), StoreError> {
         workspace.validate().map_err(|err| StoreError::invalid("workspace", err))?;
         if !workspace.views.is_empty() {
             return Err(StoreError::invalid("workspace", "views are added with insert_view"));
@@ -195,6 +267,14 @@ impl<'s> Txn<'s> {
     /// [`StoreError::Stale`]. `workspace.views` must list exactly the workspace's stored
     /// views; their order becomes the sidebar order.
     pub fn update_workspace(
+        &mut self,
+        workspace: &Workspace,
+        expected_revision: u64,
+    ) -> Result<(), StoreError> {
+        self.atomically(|txn| txn.update_workspace_op(workspace, expected_revision))
+    }
+
+    fn update_workspace_op(
         &mut self,
         workspace: &Workspace,
         expected_revision: u64,
@@ -235,6 +315,14 @@ impl<'s> Txn<'s> {
         id: WorkspaceId,
         expected_revision: u64,
     ) -> Result<(), StoreError> {
+        self.atomically(|txn| txn.delete_workspace_op(id, expected_revision))
+    }
+
+    fn delete_workspace_op(
+        &mut self,
+        id: WorkspaceId,
+        expected_revision: u64,
+    ) -> Result<(), StoreError> {
         self.check_revision("workspaces", "workspace", id.to_bytes(), id, expected_revision)?;
         self.tx.prepare_cached("DELETE FROM workspaces WHERE id = ?1")?.execute([id.to_bytes()])?;
         Ok(())
@@ -243,6 +331,10 @@ impl<'s> Txn<'s> {
     /// Stores a new view at the end of its workspace's sidebar order, with its panes. Every
     /// pane must show a stored surface.
     pub fn insert_view(&mut self, view: &View) -> Result<(), StoreError> {
+        self.atomically(|txn| txn.insert_view_op(view))
+    }
+
+    fn insert_view_op(&mut self, view: &View) -> Result<(), StoreError> {
         check_view(view)?;
         let workspace = view.workspace.to_bytes();
         self.tx
@@ -265,6 +357,10 @@ impl<'s> Txn<'s> {
     /// and their drafts too once no view holds them (`workspace::orphaned_panes`). Pane state
     /// is written as `view` holds it.
     pub fn update_view(&mut self, view: &View, expected_revision: u64) -> Result<(), StoreError> {
+        self.atomically(|txn| txn.update_view_op(view, expected_revision))
+    }
+
+    fn update_view_op(&mut self, view: &View, expected_revision: u64) -> Result<(), StoreError> {
         check_view(view)?;
         let key = view.id.to_bytes();
         self.check_revision("views", "view", key, view.id, expected_revision)?;
@@ -326,6 +422,10 @@ impl<'s> Txn<'s> {
     /// transaction: no revision is checked or changed, last writer wins (C-2.0
     /// `set_pane_state`). The pane must be in `view`, showing `pane.surface`.
     pub fn set_pane_state(&mut self, view: ViewId, pane: &Pane) -> Result<(), StoreError> {
+        self.atomically(|txn| txn.set_pane_state_op(view, pane))
+    }
+
+    fn set_pane_state_op(&mut self, view: ViewId, pane: &Pane) -> Result<(), StoreError> {
         let (cell, line) = scroll_columns(pane)?;
         let updated = self
             .tx
@@ -350,6 +450,10 @@ impl<'s> Txn<'s> {
     /// Deletes a view at `expected_revision` with its panes; drafts of panes that no other
     /// view holds go with them (spec §3.10: an archived view is deleted after 7 days).
     pub fn delete_view(&mut self, id: ViewId, expected_revision: u64) -> Result<(), StoreError> {
+        self.atomically(|txn| txn.delete_view_op(id, expected_revision))
+    }
+
+    fn delete_view_op(&mut self, id: ViewId, expected_revision: u64) -> Result<(), StoreError> {
         self.check_revision("views", "view", id.to_bytes(), id, expected_revision)?;
         self.tx.prepare_cached("DELETE FROM views WHERE id = ?1")?.execute([id.to_bytes()])?;
         Ok(())
@@ -358,6 +462,10 @@ impl<'s> Txn<'s> {
     /// Stores a pane's input draft (spec §3.3), a record of its own of up to 256 KiB; an
     /// empty draft deletes it. The pane must be in some view, open or closed.
     pub fn set_pane_draft(&mut self, pane: PaneId, draft: &str) -> Result<(), StoreError> {
+        self.atomically(|txn| txn.set_pane_draft_op(pane, draft))
+    }
+
+    fn set_pane_draft_op(&mut self, pane: PaneId, draft: &str) -> Result<(), StoreError> {
         validate_draft(draft).map_err(|err| StoreError::invalid("draft", err))?;
         let held = self
             .tx
@@ -391,6 +499,10 @@ impl<'s> Txn<'s> {
     /// Its profile must be stored; a bound kernel session must be stored in this transaction
     /// too, for this surface.
     pub fn insert_surface(&mut self, surface: &Surface) -> Result<(), StoreError> {
+        self.atomically(|txn| txn.insert_surface_op(surface))
+    }
+
+    fn insert_surface_op(&mut self, surface: &Surface) -> Result<(), StoreError> {
         check_name("surface", &surface.title)?;
         self.tx
             .prepare_cached(
@@ -414,6 +526,14 @@ impl<'s> Txn<'s> {
     /// Stores a changed surface at `expected_revision`: a rename, or a newly bound kernel
     /// session (spec §2.2, §6.6). Its document and profile never change.
     pub fn update_surface(
+        &mut self,
+        surface: &Surface,
+        expected_revision: u64,
+    ) -> Result<(), StoreError> {
+        self.atomically(|txn| txn.update_surface_op(surface, expected_revision))
+    }
+
+    fn update_surface_op(
         &mut self,
         surface: &Surface,
         expected_revision: u64,
@@ -451,6 +571,14 @@ impl<'s> Txn<'s> {
         id: SurfaceId,
         expected_revision: u64,
     ) -> Result<(), StoreError> {
+        self.atomically(|txn| txn.delete_surface_op(id, expected_revision))
+    }
+
+    fn delete_surface_op(
+        &mut self,
+        id: SurfaceId,
+        expected_revision: u64,
+    ) -> Result<(), StoreError> {
         let key = id.to_bytes();
         self.check_revision("surfaces", "surface", key, id, expected_revision)?;
         let document: [u8; 16] = self
@@ -475,6 +603,10 @@ impl<'s> Txn<'s> {
         &mut self,
         record: &KernelSessionRecord,
     ) -> Result<(), StoreError> {
+        self.atomically(|txn| txn.insert_kernel_session_op(record))
+    }
+
+    fn insert_kernel_session_op(&mut self, record: &KernelSessionRecord) -> Result<(), StoreError> {
         let body = kernel_body(record)?;
         self.tx
             .prepare_cached(
@@ -500,6 +632,10 @@ impl<'s> Txn<'s> {
         &mut self,
         record: &KernelSessionRecord,
     ) -> Result<(), StoreError> {
+        self.atomically(|txn| txn.update_kernel_session_op(record))
+    }
+
+    fn update_kernel_session_op(&mut self, record: &KernelSessionRecord) -> Result<(), StoreError> {
         let body = kernel_body(record)?;
         let updated = self
             .tx
@@ -530,6 +666,14 @@ impl<'s> Txn<'s> {
         kernel: KernelSessionId,
         through_seq: u64,
     ) -> Result<(), StoreError> {
+        self.atomically(|txn| txn.set_acked_seq_op(kernel, through_seq))
+    }
+
+    fn set_acked_seq_op(
+        &mut self,
+        kernel: KernelSessionId,
+        through_seq: u64,
+    ) -> Result<(), StoreError> {
         let updated = self
             .tx
             .prepare_cached("UPDATE kernel_sessions SET acked_seq = ?2 WHERE id = ?1")?
@@ -552,6 +696,10 @@ impl<'s> Txn<'s> {
     /// before it hands the run to a kernel never loses a run the kernel may execute (C-2.0
     /// host protocol). Output sizes in the delta are ignored: the output streams hold them.
     pub fn apply_delta(&mut self, delta: &Delta) -> Result<(), StoreError> {
+        self.atomically(|txn| txn.apply_delta_op(delta))
+    }
+
+    fn apply_delta_op(&mut self, delta: &Delta) -> Result<(), StoreError> {
         let document = delta.document.to_bytes();
         let stored: u64 = self
             .tx
@@ -800,6 +948,10 @@ impl<'s> Txn<'s> {
     /// cell is unsealed, and with [`StoreError::StaleWriter`] if another writer published to
     /// the stream since this one was created.
     pub fn publish(&mut self, writer: &'s mut OutputWriter) -> Result<OutputSize, StoreError> {
+        self.atomically(move |txn| txn.publish_op(writer))
+    }
+
+    fn publish_op(&mut self, writer: &'s mut OutputWriter) -> Result<OutputSize, StoreError> {
         let staged = output::publish(
             &self.tx,
             &self.paths.output,
@@ -822,6 +974,14 @@ impl<'s> Txn<'s> {
     /// it now, their files after the commit (spec §10.5: in the same operation). Returns the
     /// new size.
     pub fn remove_output(
+        &mut self,
+        source: OutputSource,
+        first_line: u64,
+    ) -> Result<OutputSize, StoreError> {
+        self.atomically(|txn| txn.remove_output_op(source, first_line))
+    }
+
+    fn remove_output_op(
         &mut self,
         source: OutputSource,
         first_line: u64,

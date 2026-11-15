@@ -183,6 +183,39 @@ fn deleting_without_a_crash_removes_the_files_in_the_same_operation() {
 }
 
 #[test]
+fn a_failed_delta_forgets_the_files_it_scheduled_for_removal() {
+    let (_dir, root, mut store, nb, command, _background) = with_output();
+    let revision = nb.document.cell(command).unwrap().revision;
+    let mut deleted = nb.document.clone().delete_cell(command, revision).unwrap();
+    // The deletion schedules the run's two chunk files; the next change fails.
+    deleted.changes.push(DocumentChange::CellDeleted(CellId::new()));
+    let mut txn = store.begin().unwrap();
+    let err = txn.apply_delta(&deleted).unwrap_err();
+    assert!(matches!(err, StoreError::NotFound { .. }), "{err:?}");
+    let committed = txn.commit().unwrap();
+    assert_eq!((committed.files_removed, committed.leftover), (0, 0));
+    assert_eq!(chunk_files(&root), 3, "no file of rows that still exist is removed");
+    assert_eq!(store.document(nb.surface.document).unwrap(), nb.document);
+    drop(store);
+    assert_chunk_files_match_rows(&root);
+}
+
+#[test]
+fn a_failure_that_cannot_be_undone_makes_the_transaction_refuse_to_commit() {
+    let (_dir, _root, mut store, nb, _command, _background) = with_output();
+    let kernel = nb.kernel.id();
+    store.arm(Some(Failpoint::UndoFails));
+    let mut txn = store.begin().unwrap();
+    txn.set_acked_seq(kernel, 5).unwrap();
+    let err = txn.set_acked_seq(console_domain::ids::KernelSessionId::new(), 1).unwrap_err();
+    assert!(matches!(err, StoreError::NotFound { .. }), "{err:?}");
+    assert!(matches!(txn.set_acked_seq(kernel, 6), Err(StoreError::TxnFailed)));
+    assert!(matches!(txn.commit(), Err(StoreError::TxnFailed)));
+    store.arm(None);
+    assert_eq!(store.acked_seq(kernel).unwrap(), 0, "nothing was committed");
+}
+
+#[test]
 fn a_stale_delta_is_refused_before_anything_is_written() {
     let (_dir, _root, mut store, nb, command, _background) = with_output();
     let stale = Delta {

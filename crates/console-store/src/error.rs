@@ -155,6 +155,12 @@ pub enum StoreError {
         reason: Corruption,
     },
 
+    /// An operation of this transaction failed and its changes could not be undone, so the
+    /// transaction refuses further operations and its commit. Drop it, which rolls it back,
+    /// and start again.
+    #[error("the transaction failed and cannot be used or committed")]
+    TxnFailed,
+
     /// The caller's revision (or a document delta's sequence number) is not the stored one
     /// (spec §3.9, §7.3 `StaleRevision`). Nothing was written.
     #[error("stale revision: expected {expected}, stored {actual}")]

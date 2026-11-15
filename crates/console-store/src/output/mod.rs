@@ -18,15 +18,17 @@
 //! them to disk and records them, in this order, inside the caller's transaction:
 //!
 //! 1. write a complete chunk file to `output/tmp/`;
-//! 2. publish it atomically under its final name (flush, rename, and on Linux flush the
-//!    directory; `console_platform::fs::publish_atomic`);
+//! 2. publish it atomically under its final name (flush, rename, flush the rename;
+//!    `console_platform::fs::publish_atomic`). A shard directory is created with
+//!    `create_private_dir_all`, which on POSIX flushes its parent, so its entry is durable
+//!    before any chunk inside it is referenced;
 //! 3. upsert the chunk's row and the stream's size;
 //! 4. the caller adds whatever else must be atomic with these lines (the acknowledged
 //!    `through_seq`, the document change) and commits.
 //!
 //! The writer takes the published lines as durable only once the transaction commits. The
-//! last chunk of a stream stays *open* while its records are smaller than
-//! [`OPEN_CHUNK_BYTES`]: the next publish rewrites it whole, with the new lines appended, under
+//! last chunk of a stream stays *open* while its file is smaller than [`OPEN_CHUNK_BYTES`]:
+//! the next publish of the same writer rewrites it whole, with the new lines appended, under
 //! the same name. A rewrite only ever extends the file, so at every instant every row
 //! describes a prefix of its file:
 //!
@@ -40,8 +42,10 @@
 //! A row without its file is never produced. Deleting output runs the other way round: rows
 //! first, committed, then files ([`Txn::commit`](crate::Txn::commit)).
 //!
-//! Chunks are bounded: a writer holds at most [`WRITER_BUDGET`] of unflushed lines (spec
-//! §10.3: 1 MB per kernel session), so a publish writes at most that plus an open chunk.
+//! Chunks are bounded: a writer holds at most [`WRITER_BUDGET`] of unflushed lines, so a
+//! publish writes at most that plus an open chunk, which always fits
+//! [`MAX_CHUNK_FILE_BYTES`]. Every size decision (budget, flush policy, open chunk) counts the
+//! bytes a line takes in the file, offset entry included, so blank lines count too.
 
 pub(crate) mod chunk;
 mod crc;
@@ -67,18 +71,35 @@ use crate::migrate::unix_millis;
 use crate::store::{Failpoint, Failpoints};
 use chunk::{Chunk, MAX_FILE_LEN, Records};
 
-/// A chunk whose records are smaller than this stays open: the next publish rewrites it with
-/// the new lines appended instead of starting a new file *(tunable)*. It bounds both the number
-/// of files of a slowly printing stream and the bytes rewritten per publish.
+/// A chunk file smaller than this stays open: the next publish rewrites it with the new lines
+/// appended instead of starting a new file *(tunable)*. It bounds both the number of files of
+/// a slowly printing stream and the bytes rewritten per publish.
 pub const OPEN_CHUNK_BYTES: usize = 64 * 1024;
 
-/// Most encoded bytes of unflushed lines one writer holds: the daemon's budget per kernel
-/// session (spec §10.3 "1 MB"), the window it grants a session host for output.
-pub const WRITER_BUDGET: u64 = DAEMON_UNFLUSHED_BUDGET;
+/// Most unflushed lines one writer holds, in the bytes they will take in a chunk file (their
+/// records and offset entries).
+///
+/// The daemon's real bound per kernel session is the credit window it grants the session host
+/// for output (spec §10.3 "1 MB", `DAEMON_UNFLUSHED_BUDGET`): it holds no more unflushed
+/// output messages than that. A line takes at most twice as many bytes in a chunk file as in
+/// an output message (a record plus a 4-byte offset entry against the record plus at least a
+/// tag and a length byte; the worst case is an empty line, 4 bytes against 2), so a daemon that
+/// honours its window never reaches this budget. It is a backstop against a caller that does
+/// not.
+pub const WRITER_BUDGET: u64 = 2 * DAEMON_UNFLUSHED_BUDGET;
 
 /// Flush when this many bytes are unflushed (spec §10.2 "256 KB", *tunable*). The policy is the
 /// caller's: [`OutputWriter::pending_bytes`] gives what it needs.
 pub const FLUSH_BYTES: u64 = 256 * 1024;
+
+/// Largest chunk file this store writes or reads: an open chunk plus a writer's whole budget
+/// fit in it, so no publish can produce a file the reader refuses.
+pub const MAX_CHUNK_FILE_BYTES: u64 = MAX_FILE_LEN;
+
+const _: () = assert!(
+    (OPEN_CHUNK_BYTES + chunk::FIXED_LEN) as u64 + WRITER_BUDGET <= MAX_CHUNK_FILE_BYTES,
+    "a chunk file must always fit the reader's limit"
+);
 
 /// Flush at least this often while lines are unflushed (spec §10.2 "every 1 s", *tunable*).
 pub const FLUSH_INTERVAL: Duration = Duration::from_secs(1);
@@ -140,8 +161,9 @@ impl Staged {
 /// is refused with [`StoreError::StaleWriter`]. Dropping a writer drops its unpublished lines,
 /// which were never acknowledged (spec §6.3: the session host resends them).
 ///
-/// It holds at most [`WRITER_BUDGET`] bytes of unflushed lines plus an open chunk of less
-/// than [`OPEN_CHUNK_BYTES`].
+/// It holds at most [`WRITER_BUDGET`] bytes of unflushed lines plus the lines of an open chunk
+/// file smaller than [`OPEN_CHUNK_BYTES`], both measured as the bytes they take in a chunk
+/// file.
 #[derive(Debug)]
 pub struct OutputWriter {
     source: OutputSource,
@@ -173,10 +195,11 @@ impl OutputWriter {
         self.durable
     }
 
-    /// Encoded bytes of the lines not yet published, for the flush policy.
+    /// Bytes the lines not yet published will take in a chunk file (records and offset
+    /// entries, so blank lines count too), for the flush policy.
     #[must_use]
     pub fn pending_bytes(&self) -> u64 {
-        self.pending.records.byte_len() as u64
+        self.pending.records.file_bytes() as u64
     }
 
     /// Number of lines not yet published.
@@ -205,11 +228,11 @@ impl OutputWriter {
             return Ok(0);
         };
         let held = self.pending.records.lines();
-        let held_bytes = self.pending.records.byte_len();
+        let held_bytes = self.pending.records.file_bytes();
         for line in new {
             self.pending.records.push(line);
         }
-        if self.pending.records.byte_len() as u64 > WRITER_BUDGET {
+        if self.pending.records.file_bytes() as u64 > WRITER_BUDGET {
             self.pending.records.truncate(held);
             return Err(StoreError::WriterFull {
                 pending: held_bytes as u64,
@@ -464,7 +487,12 @@ pub(crate) fn publish(
     let parts: Vec<&Records> =
         open.map(|o| &o.records).into_iter().chain(std::iter::once(&pending.records)).collect();
     let lines_in_chunk: usize = parts.iter().map(|p| p.lines()).sum();
-    let records_len: usize = parts.iter().map(|p| p.byte_len()).sum();
+    // An open chunk file is smaller than OPEN_CHUNK_BYTES and the pending lines are within the
+    // budget, so this holds by construction (the constant assertion above).
+    let expected_len = chunk::FIXED_LEN + parts.iter().map(|p| p.file_bytes()).sum::<usize>();
+    if expected_len as u64 > MAX_CHUNK_FILE_BYTES {
+        return Err(StoreError::invalid("output chunk", "larger than a chunk file may be"));
+    }
 
     let path = chunk_path(output, source, seq);
     if let Some(shard) = path.parent() {
@@ -501,7 +529,9 @@ pub(crate) fn publish(
         next_seq
     ])?;
 
-    let still_open = (records_len < OPEN_CHUNK_BYTES).then(|| OpenChunk {
+    // The decision counts the whole file, offset table and fixed bytes included: a stream of
+    // blank lines closes its chunks too.
+    let still_open = (file_len < OPEN_CHUNK_BYTES as u64).then(|| OpenChunk {
         seq,
         first_line,
         records: match open {

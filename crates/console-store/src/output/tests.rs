@@ -174,6 +174,29 @@ impl Harness {
         }
     }
 
+    /// Publishes the selected writers and an acknowledgement into a transaction that is then
+    /// dropped, without a commit and without a crash: the store keeps nothing of it, the
+    /// writers keep their pending lines, and a rewritten open chunk on disk now holds lines
+    /// its row does not describe. The same writers publish again later.
+    fn abandon(&mut self, mask: u8) {
+        let before: Vec<u64> = self.writers.iter().map(OutputWriter::next_line).collect();
+        let kernel = self.notebook.kernel.id();
+        let store = self.store.as_mut().unwrap();
+        let mut txn = store.begin().unwrap();
+        for (stream, writer) in self.writers.iter_mut().enumerate() {
+            if mask & (1 << stream) != 0 {
+                txn.publish(writer).unwrap();
+            }
+        }
+        txn.set_acked_seq(kernel, self.model.acked + 1).unwrap();
+        drop(txn);
+        for (stream, next) in before.iter().enumerate() {
+            assert_eq!(self.writers[stream].next_line(), *next, "pending lines are kept");
+            assert_eq!(self.writers[stream].durable().lines, self.model.committed[stream]);
+        }
+        self.check_all();
+    }
+
     fn remove(&mut self, stream: usize, first: u64) {
         let first = first.min(self.model.committed[stream]);
         let source = self.source(stream);
@@ -213,6 +236,7 @@ impl Harness {
 enum Op {
     Append { stream: usize, count: u64 },
     Publish { mask: u8, fail: Option<Failpoint> },
+    Abandon { mask: u8 },
     DropWriter { stream: usize },
     Crash,
     Read { stream: usize, start: u64, len: u64 },
@@ -235,6 +259,7 @@ fn op() -> impl Strategy<Value = Op> {
         8 => (stream.clone(), prop_oneof![3 => 1u64..30, 1 => 200u64..900])
             .prop_map(|(stream, count)| Op::Append { stream, count }),
         6 => (1u8..8, failpoint()).prop_map(|(mask, fail)| Op::Publish { mask, fail }),
+        2 => (1u8..8).prop_map(|mask| Op::Abandon { mask }),
         1 => stream.clone().prop_map(|stream| Op::DropWriter { stream }),
         1 => Just(Op::Crash),
         3 => (stream.clone(), 0u64..1500, 1u64..400)
@@ -246,9 +271,9 @@ fn op() -> impl Strategy<Value = Op> {
 proptest! {
     #![proptest_config(ProptestConfig { cases: 24, ..ProptestConfig::default() })]
 
-    /// Random interleavings of appends, publishes (some stopped by a failpoint), dropped
-    /// writers, crashes, reads, and removals never leave a row without its chunk, and the
-    /// store always holds exactly the committed lines.
+    /// Random interleavings of appends, publishes (some stopped by a failpoint, some rolled
+    /// back without a crash), dropped writers, crashes, reads, and removals never leave a row
+    /// without its chunk, and the store always holds exactly the committed lines.
     #[test]
     fn crashes_anywhere_in_the_write_path_keep_the_store_consistent(
         ops in proptest::collection::vec(op(), 1..40)
@@ -258,6 +283,7 @@ proptest! {
             match op {
                 Op::Append { stream, count } => h.append(stream, count),
                 Op::Publish { mask, fail } => h.publish(mask, fail),
+                Op::Abandon { mask } => h.abandon(mask),
                 Op::DropWriter { stream } => {
                     let source = h.source(stream);
                     h.writers[stream] = h.store().output_writer(source).unwrap();
@@ -297,6 +323,47 @@ fn a_rewritten_open_chunk_published_before_a_crash_keeps_its_row_valid() {
     assert!(h.chunk(0, 1).is_file());
     h.check_all();
     h.check_read(0, 8, 5);
+}
+
+#[test]
+fn a_rolled_back_publish_is_published_again_by_the_same_writer() {
+    let mut h = harness_with_open_chunk();
+    h.append(0, 5);
+    h.abandon(1);
+    // The open chunk on disk holds 15 lines; its row still says 10.
+    let on_disk = chunk::Chunk::parse(std::fs::read(h.chunk(0, 0)).unwrap()).unwrap();
+    assert_eq!(on_disk.lines(), 15);
+    assert_eq!(h.store().output_size(h.source(0)).unwrap().lines, 10);
+    // The same writer still holds lines 10..15, appends more, and rewrites the chunk again.
+    h.append(0, 3);
+    h.publish(1, None);
+    assert_eq!(h.model.committed[0], 18);
+    assert!(!h.chunk(0, 1).exists(), "the open chunk was rewritten, not replaced");
+    h.check_all();
+    h.crash();
+}
+
+/// The bound behind `WRITER_BUDGET`: a line takes at most twice as many bytes in a chunk
+/// file as in the output message that carried it (a length-delimited `Line` field).
+#[test]
+fn a_line_takes_at_most_twice_its_message_bytes_in_a_chunk_file() {
+    use prost::Message as _;
+    let message_bytes = |l: &LogicalLine| {
+        let len = console_protocol::common::pb::Line::from(l).encoded_len();
+        1 + prost::length_delimiter_len(len) + len
+    };
+    let mut lines: Vec<LogicalLine> = (0..300).map(|i| line(1, i)).collect();
+    lines.push(LogicalLine::default());
+    lines.push(LogicalLine { continues: true, ..LogicalLine::default() });
+    for l in &lines {
+        let mut records = chunk::Records::default();
+        records.push(l);
+        assert!(records.file_bytes() <= 2 * message_bytes(l), "{l:?}");
+    }
+    let blank = LogicalLine::default();
+    let mut records = chunk::Records::default();
+    records.push(&blank);
+    assert_eq!((records.file_bytes(), message_bytes(&blank)), (4, 2), "the worst case");
 }
 
 #[test]

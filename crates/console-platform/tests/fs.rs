@@ -91,6 +91,32 @@ fn publish_creates_a_destination_that_did_not_exist() -> TestResult {
     Ok(())
 }
 
+/// The flush after the rename (`FlushFileBuffers` of the renamed file on Windows, `fsync` of
+/// the parent on unix) reopens the destination: it must work for every replacement, below a
+/// root longer than `MAX_PATH`, and leave the file private.
+#[test]
+fn publish_flushes_each_replacement_and_keeps_working() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let mut root = dir.path().to_path_buf();
+    while root.as_os_str().len() <= 280 {
+        root.push("a-directory-name-of-forty-characters-xx");
+    }
+    create_private_dir_all(&root)?;
+    let dest = root.join("chunk.bin");
+    for version in 0..20u8 {
+        let temp = root.join(format!("chunk.{version}.tmp"));
+        drop(create_private_file(&temp)?);
+        fs::write(long_path_safe(&temp)?, vec![version; 1000 + usize::from(version)])?;
+        publish_atomic(&temp, &dest)?;
+        let now = fs::read(long_path_safe(&dest)?)?;
+        assert!(now.len() == 1000 + usize::from(version) && now.iter().all(|b| *b == version));
+        assert!(!long_path_safe(&temp)?.exists());
+        assert!(is_private(&dest)?, "the flush must not change the permissions");
+    }
+    assert_eq!(names_in(&long_path_safe(&root)?), ["chunk.bin"]);
+    Ok(())
+}
+
 #[test]
 fn publish_of_a_missing_temp_file_fails_and_leaves_the_destination_alone() -> TestResult {
     let dir = tempfile::tempdir()?;

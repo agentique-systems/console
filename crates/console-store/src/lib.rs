@@ -40,6 +40,32 @@
 //! that never change, output that only grows and is only removed from the front, and no
 //! surface deleted while its kernel session is live.
 //!
+//! # Using the store from the daemon
+//!
+//! * **Queued runs first.** Commit the delta that queues a run before sending `submit_run`
+//!   for it (C-2.0 host protocol), so a daemon that dies never loses a run the kernel may
+//!   execute.
+//! * **Lines before the finish.** Publish a run's pending lines before (or in the same
+//!   transaction ahead of) the delta that finishes the run: [`Txn::publish`] refuses a stream
+//!   whose run is no longer running ([`StoreError::OutputClosed`]), and lines still in the
+//!   writer then are lost. The same holds for an output cell and the delta that seals it.
+//! * **Every writer before the acknowledgement.** Before [`Txn::set_acked_seq`] acknowledges
+//!   `through_seq`, publish, in the same transaction, every writer of that kernel session that
+//!   holds lines carried by messages up to `through_seq`: the run's stream and any background
+//!   or startup output cell. Add the document's `grow_output` deltas there too.
+//! * **One writer per stream**, created once the run or cell is stored; after a restart,
+//!   create new writers and acknowledge what [`Store::acked_seq`] says is stored.
+//! * **Memory.** The real bound per kernel session is the credit window the daemon grants the
+//!   session host for output (`DAEMON_UNFLUSHED_BUDGET`, spec §10.3 "1 MB"): the daemon holds
+//!   no more unflushed output than that, so a writer holds at most twice that in the bytes its
+//!   lines take in a chunk file ([`output::WRITER_BUDGET`] is that bound, as a backstop). Each
+//!   writer also keeps its open chunk in memory, smaller than [`output::OPEN_CHUNK_BYTES`].
+//! * **Flush policy.** Publish when [`OutputWriter::pending_bytes`] reaches
+//!   [`output::FLUSH_BYTES`] or [`output::FLUSH_INTERVAL`] has passed with lines pending
+//!   (spec §10.2); return the output credit once the transaction has committed.
+//! * **Errors.** A failed operation of a [`Txn`] is undone and the transaction stays usable;
+//!   see [`Txn`] for the one case in which it must be dropped instead.
+//!
 //! # Layout under the store root
 //!
 //! ```text

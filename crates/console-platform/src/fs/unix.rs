@@ -58,6 +58,11 @@ pub(super) fn sync_parent_dir(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Makes a finished rename to `path` durable: the new name lives in the parent directory.
+pub(super) fn sync_renamed(path: &Path) -> io::Result<()> {
+    sync_parent_dir(path)
+}
+
 pub(super) fn create_private_dir(path: &Path) -> io::Result<()> {
     DirBuilder::new().mode(0o700).create(path)?;
     // The mode given to mkdir is filtered by the umask, which can only remove bits. Setting it
