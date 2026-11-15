@@ -338,6 +338,29 @@ impl RowBuilder {
         self.sealed = !marks.is_empty();
     }
 
+    /// Appends clusters that are one `char` and one cell each, all in `style`: `fill` appends
+    /// the chars to the row's text and returns how many it appended.
+    #[cfg(feature = "ghostty")]
+    pub(crate) fn push_plain(&mut self, style: Style, fill: impl FnOnce(&mut String) -> u16) {
+        let start = self.row.text.len();
+        let cells = fill(&mut self.row.text);
+        if cells == 0 {
+            return;
+        }
+        // A row holds at most `u16::MAX` cells of a few bytes each, so offsets fit `u32`.
+        let len = (self.row.text.len() - start) as u32;
+        match self.row.runs.last_mut() {
+            Some(run) if !self.sealed && run.style == style && !run.wide => {
+                run.len += len;
+                run.cells += cells;
+            }
+            _ => {
+                self.row.runs.push(StyleRun { start: start as u32, len, cells, wide: false, style })
+            }
+        }
+        self.sealed = false;
+    }
+
     pub(crate) fn finish(self) -> Row {
         self.row
     }

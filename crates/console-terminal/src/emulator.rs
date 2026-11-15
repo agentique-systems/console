@@ -25,12 +25,15 @@ use std::mem;
 use crate::replies::filter_replies;
 use crate::screen::{
     CursorState, MAX_PENDING_ROWS, Modes, Row, ScreenError, ScreenOptions, StyleRun, VtScreen,
-    next_piece,
 };
 
 /// Longest logical line, in bytes of text, that [`Emulator`] outputs as one [`OutputLine`]. A
 /// longer line is output in parts, each but the last with [`OutputLine::continues`] set.
 pub const MAX_LINE_BYTES: usize = 64 * 1024;
+
+/// Largest slice of input handed to the library in one call. Larger slices let a library
+/// batch its own work; output is still bounded by [`MAX_PENDING_ROWS`].
+const FEED_CHUNK: usize = 64 * 1024;
 
 const ESC: u8 = 0x1b;
 const CAN: u8 = 0x18;
@@ -134,7 +137,7 @@ enum ScanState {
 /// whether `J` ends a CSI sequence: `ESC` starts an escape sequence from any state (also inside
 /// strings), `[` after it starts a CSI, CAN and SUB cancel, other C0 controls inside a CSI are
 /// executed without ending it. Nothing else of the stream is interpreted.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 struct EraseScanner {
     state: ScanState,
 }
@@ -144,10 +147,12 @@ impl EraseScanner {
         Self { state: ScanState::Ground }
     }
 
-    /// Scans `bytes` up to and including the final byte of the first ED 2 or ED 3 and returns
-    /// how many bytes it scanned and which erase ends there, or all of `bytes` and `None`.
-    fn scan(&mut self, bytes: &[u8]) -> (usize, Option<Erase>) {
+    /// Scans `bytes` up to and including the final byte of the first ED 2 or ED 3. Returns how
+    /// many bytes it scanned and, if it stopped at an erase, which one and where in `bytes` its
+    /// `ESC` is (0 when the sequence began in an earlier call).
+    fn scan(&mut self, bytes: &[u8]) -> (usize, Option<(Erase, usize)>) {
         let mut index = 0;
+        let mut start = 0;
         while index < bytes.len() {
             if self.state == ScanState::Ground {
                 // In the ground state only ESC matters (CAN and SUB keep it).
@@ -157,6 +162,9 @@ impl EraseScanner {
                 }
             }
             let byte = bytes[index];
+            if byte == ESC {
+                start = index;
+            }
             index += 1;
             self.state = match (self.state, byte) {
                 (_, ESC) => ScanState::Escape,
@@ -176,8 +184,8 @@ impl EraseScanner {
                         Some(3) => Some(Erase::Scrollback),
                         _ => None,
                     };
-                    if erase.is_some() {
-                        return (index, erase);
+                    if let Some(erase) = erase {
+                        return (index, Some((erase, start)));
                     }
                     continue;
                 }
@@ -241,12 +249,29 @@ impl<S: VtScreen> Emulator<S> {
                 break;
             }
             let rest = &bytes[consumed..];
-            let piece = next_piece(rest);
+            let chunk = &rest[..rest.len().min(FEED_CHUNK)];
+            let before = self.erase;
+            let (scanned, erase) = self.erase.scan(chunk);
+            let plain = erase.map_or(scanned, |(_, start)| start);
+            // Everything before an erase goes to the library in one call; the library may stop
+            // early when enough output waits.
+            if plain > 0 {
+                let used = self.screen.feed(&chunk[..plain]);
+                self.collect(None);
+                if used < plain {
+                    // Scan only what the library consumed, so the scanner stays in step with it.
+                    self.erase = before;
+                    let _ = self.erase.scan(&chunk[..used]);
+                    consumed += used;
+                    continue;
+                }
+            }
             // An erase is fed on its own, so that its marker lands exactly between the rows
             // that left the screen before it and those that leave after it.
-            let (scanned, erase) = self.erase.scan(&rest[..piece]);
-            self.screen.feed_all(&rest[..scanned]);
-            self.collect(erase);
+            if let Some((erase, start)) = erase {
+                self.screen.feed_all(&chunk[start..scanned]);
+                self.collect(Some(erase));
+            }
             consumed += scanned;
         }
         consumed
@@ -411,6 +436,12 @@ impl<S: VtScreen> Emulator<S> {
     fn push_row(&mut self, row: Row) {
         self.pending_rows += 1;
         let wrapped = row.wrapped;
+        if self.open.is_none() && !wrapped {
+            // A line of one row: its text and runs move into the output as they are.
+            let line = OutputLine { text: row.text, runs: row.runs, continues: false };
+            self.events.push(OutputEvent::Line(line));
+            return;
+        }
         let line = self.open.get_or_insert_with(OutputLine::default);
         line.append(row);
         // A line is complete at its last row; a longer one than the limit is output in parts.
@@ -436,10 +467,11 @@ mod tests {
             let mut at = 0;
             while at < part.len() {
                 let (used, erase) = scanner.scan(&part[at..]);
-                at += used;
-                if let Some(erase) = erase {
-                    found.push((offset + at, erase));
+                if let Some((erase, start)) = erase {
+                    found.push((offset + at + used, erase));
+                    assert!(start < used, "the sequence starts inside the scanned bytes");
                 }
+                at += used;
             }
             offset += part.len();
         }

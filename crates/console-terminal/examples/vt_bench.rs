@@ -199,6 +199,26 @@ fn throughput<S: VtScreen>(data: &[u8], cols: u16, rows: u16) -> Result<(f64, us
     Ok((mib(data.len() as f64) / seconds, lines))
 }
 
+/// Diagnostic: the same input through the library backend alone (`VtScreen::feed` and
+/// `take_scrolled_rows`, rows converted but not joined into output lines), in MiB/s.
+fn backend_throughput<S: VtScreen>(data: &[u8], cols: u16, rows: u16) -> Result<f64, String> {
+    let mut screen = S::new(cols, rows, ScreenOptions::default()).map_err(|e| e.to_string())?;
+    let mut scrolled = 0usize;
+    let start = Instant::now();
+    for write in data.chunks(64 * 1024) {
+        let mut rest = write;
+        while !rest.is_empty() {
+            let used = screen.feed(rest);
+            rest = &rest[used..];
+            scrolled += screen.take_scrolled_rows().rows.len();
+            drop(screen.take_replies());
+        }
+    }
+    let seconds = start.elapsed().as_secs_f64();
+    std::hint::black_box(scrolled);
+    Ok(mib(data.len() as f64) / seconds)
+}
+
 /// Mean time of a full screen update and of an update after one changed row.
 fn screen_update_cost<S: VtScreen>(cols: u16, rows: u16) -> Result<(f64, f64), String> {
     let mut emulator: Emulator<S> =
@@ -307,6 +327,11 @@ fn bench<S: VtScreen>(
             mib(data.len() as f64)
         );
     }
+    let (label, data, cols, rows) = inputs[0];
+    println!(
+        "  diagnostic: {label} through the library backend alone (no output lines): {:.1} MiB/s",
+        backend_throughput::<S>(data, cols, rows)?
+    );
     for (cols, rows) in [(80, 24), (200, 50)] {
         let (full, partial) = screen_update_cost::<S>(cols, rows)?;
         println!(

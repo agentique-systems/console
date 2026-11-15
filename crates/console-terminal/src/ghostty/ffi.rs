@@ -3,11 +3,11 @@
 //! Written by hand from the headers of the pinned release (`include/ghostty/vt/*.h`, installed
 //! by `cargo xtask vt` next to the library), and limited to what [`super::GhosttyScreen`] calls.
 //! Names follow the C names without the `ghostty_`/`GHOSTTY_` prefix. Every C enum is an `int`
-//! (`GHOSTTY_ENUM_TYPED` is `: int` or plain C, whose enums are `int` on every target of spec
-//! §13.5); the layouts of the structs are checked by tests against the sizes the headers
-//! document.
+//! (`GHOSTTY_ENUM_TYPED`). The test at the end checks every struct layout and enum value
+//! declared here against the type manifest of the linked library (`ghostty_type_json`), so a
+//! change in the pinned headers fails the build's tests instead of corrupting memory.
 
-use std::ffi::c_void;
+use std::ffi::{c_char, c_void};
 
 /// `GhosttyResult`.
 pub(crate) type GResult = i32;
@@ -24,12 +24,12 @@ pub(crate) type RenderState = *mut c_void;
 pub(crate) type RowIterator = *mut c_void;
 /// `GhosttyRenderStateRowCells`: opaque handle.
 pub(crate) type RowCells = *mut c_void;
-/// `GhosttyCell`: packed cell value, read only through [`ghostty_cell_get`].
+/// `GhosttyCell`: a packed value, decoded by [`super::layout::CellLayout`].
 pub(crate) type Cell = u64;
 /// `GhosttyRow`: opaque row value, read only through [`ghostty_row_get`].
 pub(crate) type RowValue = u64;
 
-/// `GhosttyGridRef` (frozen layout, 16 bytes on 64-bit targets).
+/// `GhosttyGridRef` (frozen layout).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct GridRef {
@@ -73,16 +73,14 @@ pub(crate) const POINT_TAG_HISTORY: i32 = 3;
 
 impl Point {
     pub(crate) fn new(tag: i32, x: u16, y: u32) -> Self {
-        Self { tag, value: PointValue { padding: [0; 2] } }.with(x, y)
-    }
-
-    fn with(mut self, x: u16, y: u32) -> Self {
-        self.value.coordinate = PointCoordinate { x, y };
-        self
+        let mut value = PointValue { padding: [0; 2] };
+        value.coordinate = PointCoordinate { x, y };
+        Self { tag, value }
     }
 }
 
-/// `GhosttyColorRgb`.
+/// `GhosttyColorRgb` (tests read RGB backgrounds with it to check the bulk decoding).
+#[cfg(test)]
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(crate) struct ColorRgb {
@@ -93,7 +91,7 @@ pub(crate) struct ColorRgb {
 
 /// `GhosttyStyleColor`: a tag byte and a union of a palette index or an RGB triple.
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct StyleColor {
     pub tag: u8,
     pub value: [u8; 3],
@@ -106,7 +104,7 @@ pub(crate) const STYLE_COLOR_RGB: u8 = 2;
 
 /// `GhosttyStyle`.
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Style {
     pub fg_color: StyleColor,
     pub bg_color: StyleColor,
@@ -153,6 +151,36 @@ pub(crate) struct Buffer {
     pub len: usize,
 }
 
+/// `GhosttyString`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct GString {
+    pub ptr: *const u8,
+    pub len: usize,
+}
+
+/// `GhosttyCellsView`: a borrowed run of packed cells.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct CellsView {
+    pub ptr: *const Cell,
+    pub len: usize,
+}
+
+impl Default for CellsView {
+    fn default() -> Self {
+        Self { ptr: std::ptr::null(), len: 0 }
+    }
+}
+
+/// `GhosttyRenderStateOverscan`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Overscan {
+    pub above: u16,
+    pub below: u16,
+}
+
 /// `GhosttyTerminalMemoryUsage` (a sized struct: `size` must be set by the caller).
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]
@@ -177,10 +205,14 @@ pub(crate) struct MemoryUsage {
 pub(crate) type WritePtyFn =
     unsafe extern "C" fn(terminal: Terminal, userdata: *mut c_void, data: *const u8, len: usize);
 
+/// `GhosttyTerminalXtversionFn`.
+pub(crate) type XtversionFn = extern "C" fn(terminal: Terminal, userdata: *mut c_void) -> GString;
+
 /// `GhosttyTerminalOption` values.
 pub(crate) mod opt {
     pub(crate) const USERDATA: i32 = 1;
     pub(crate) const WRITE_PTY: i32 = 2;
+    pub(crate) const XTVERSION: i32 = 5;
     pub(crate) const SCROLLBACK_MAX_BYTES: i32 = 28;
     pub(crate) const TITLE_REPORT: i32 = 33;
     pub(crate) const MODE_DEFAULT: i32 = 34;
@@ -205,7 +237,8 @@ pub(crate) mod data {
 /// `GHOSTTY_TERMINAL_SCREEN_ALTERNATE` (`GhosttyTerminalScreen`).
 pub(crate) const SCREEN_ALTERNATE: i32 = 1;
 
-/// `GhosttyCellData` values.
+/// `GhosttyCellData` values, used by tests to check the bulk decoding against the library.
+#[cfg(test)]
 pub(crate) mod cell_data {
     pub(crate) const CODEPOINT: i32 = 1;
     pub(crate) const CONTENT_TAG: i32 = 2;
@@ -213,20 +246,6 @@ pub(crate) mod cell_data {
     pub(crate) const HAS_STYLING: i32 = 5;
     pub(crate) const COLOR_PALETTE: i32 = 10;
     pub(crate) const COLOR_RGB: i32 = 11;
-}
-
-/// `GhosttyCellContentTag` values.
-pub(crate) mod content {
-    pub(crate) const GRAPHEME: i32 = 1;
-    pub(crate) const BG_COLOR_PALETTE: i32 = 2;
-    pub(crate) const BG_COLOR_RGB: i32 = 3;
-}
-
-/// `GhosttyCellWide` values.
-pub(crate) mod wide {
-    pub(crate) const WIDE: i32 = 1;
-    pub(crate) const SPACER_TAIL: i32 = 2;
-    pub(crate) const SPACER_HEAD: i32 = 3;
 }
 
 /// `GHOSTTY_ROW_DATA_WRAP` (`GhosttyRowData`).
@@ -240,8 +259,13 @@ pub(crate) mod render_data {
     pub(crate) const CURSOR_BLINKING: i32 = 12;
 }
 
-/// `GHOSTTY_RENDER_STATE_OPT_DIRTY` and the `GhosttyRenderStateDirty` values.
-pub(crate) const RENDER_STATE_OPT_DIRTY: i32 = 1;
+/// `GhosttyRenderStateOption` values.
+pub(crate) mod render_opt {
+    pub(crate) const DIRTY: i32 = 1;
+    pub(crate) const OVERSCAN: i32 = 2;
+}
+
+/// `GhosttyRenderStateDirty` values.
 pub(crate) const RENDER_STATE_DIRTY_FALSE: i32 = 0;
 pub(crate) const RENDER_STATE_DIRTY_FULL: i32 = 2;
 
@@ -250,6 +274,8 @@ pub(crate) mod row_data {
     pub(crate) const DIRTY: i32 = 1;
     pub(crate) const RAW: i32 = 2;
     pub(crate) const CELLS: i32 = 3;
+    pub(crate) const CELLS_RAW: i32 = 5;
+    pub(crate) const VIEWPORT_Y: i32 = 6;
 }
 
 /// `GHOSTTY_RENDER_STATE_ROW_OPT_DIRTY` (`GhosttyRenderStateRowOption`).
@@ -257,7 +283,6 @@ pub(crate) const ROW_OPT_DIRTY: i32 = 1;
 
 /// `GhosttyRenderStateRowCellsData` values.
 pub(crate) mod cells_data {
-    pub(crate) const RAW: i32 = 1;
     pub(crate) const STYLE: i32 = 2;
     pub(crate) const GRAPHEMES_UTF8: i32 = 9;
 }
@@ -268,11 +293,14 @@ pub(crate) mod cursor_style {
     pub(crate) const UNDERLINE: i32 = 2;
 }
 
-// SAFETY (for every declaration below): each signature is copied from the pinned header
-// named in the comment, with C types mapped as follows: `GhosttyResult` and enums -> `i32`,
-// handles -> `*mut c_void`, `uint16_t`/`uint32_t`/`size_t`/`bool` -> `u16`/`u32`/`usize`/
-// `bool`, `const void*` -> `*const c_void`, `void*` -> `*mut c_void`.
+// Each declaration is copied from the pinned header named in the comment, with C types mapped
+// as follows: `GhosttyResult` and enums -> `i32`, handles -> `*mut c_void`, `uint16_t`,
+// `uint32_t`, `size_t`, `bool` -> `u16`, `u32`, `usize`, `bool`, `const void*` ->
+// `*const c_void`, `void*` -> `*mut c_void`, structs by value -> the `#[repr(C)]` types above.
 unsafe extern "C" {
+    // types.h
+    pub(crate) fn ghostty_type_json() -> *const c_char;
+
     // terminal.h
     pub(crate) fn ghostty_terminal_new(
         allocator: *const c_void,
@@ -316,15 +344,9 @@ unsafe extern "C" {
         out_style: *mut Style,
     ) -> GResult;
 
-    // screen.h
+    // screen.h (`ghostty_cell_get` only checks the bulk decoding in tests)
+    #[cfg(test)]
     pub(crate) fn ghostty_cell_get(cell: Cell, data: i32, out: *mut c_void) -> GResult;
-    pub(crate) fn ghostty_cell_get_multi(
-        cell: Cell,
-        count: usize,
-        keys: *const i32,
-        values: *mut *mut c_void,
-        out_written: *mut usize,
-    ) -> GResult;
     pub(crate) fn ghostty_row_get(row: RowValue, data: i32, out: *mut c_void) -> GResult;
 
     // render.h
@@ -364,7 +386,7 @@ unsafe extern "C" {
         allocator: *const c_void,
         cells: *mut RowCells,
     ) -> GResult;
-    pub(crate) fn ghostty_render_state_row_cells_next(cells: RowCells) -> bool;
+    pub(crate) fn ghostty_render_state_row_cells_select(cells: RowCells, x: u16) -> GResult;
     pub(crate) fn ghostty_render_state_row_cells_get(
         cells: RowCells,
         data: i32,
@@ -375,29 +397,236 @@ unsafe extern "C" {
 
 #[cfg(test)]
 mod tests {
-    use std::mem::{align_of, size_of};
+    use std::mem::{offset_of, size_of};
+
+    use serde_json::Value;
 
     use super::*;
 
-    /// Sizes and alignments the headers state or imply for 64-bit targets.
+    fn manifest() -> Value {
+        serde_json::from_str(&crate::ghostty::manifest_json()).expect("the manifest is JSON")
+    }
+
+    /// Every struct declared above has the size and field offsets of the linked library.
     #[test]
-    fn layouts_match_the_headers() {
-        // grid_ref.h: "It is 16 bytes on 64-bit targets".
-        assert_eq!(size_of::<GridRef>(), 16);
-        // point.h: a 4-byte tag, then a union padded to two uint64_t.
-        assert_eq!(size_of::<PointValue>(), 16);
-        assert_eq!(size_of::<Point>(), 24);
-        assert_eq!(align_of::<Point>(), 8);
-        // style.h: three 4-byte colours, then two uint16_t.
-        assert_eq!(size_of::<StyleColor>(), 4);
-        assert_eq!(align_of::<StyleColor>(), 1);
-        assert_eq!(size_of::<Style>(), 16);
-        assert_eq!(size_of::<ColorRgb>(), 3);
-        // terminal.h: GhosttyTerminalModeConfig is a uint16_t and a bool.
-        assert_eq!(size_of::<ModeConfig>(), 4);
-        // types.h: GhosttyBuffer is a pointer and two size_t.
-        assert_eq!(size_of::<Buffer>(), 24);
-        // terminal.h: size_t, bool, then twelve uint64_t.
-        assert_eq!(size_of::<MemoryUsage>(), 8 + 8 + 12 * 8);
+    fn struct_layouts_match_the_manifest() {
+        let manifest = manifest();
+        let types = &manifest["types"];
+        let check = |name: &str, size: usize, fields: &[(&str, usize)]| {
+            let ty = &types[name];
+            assert_eq!(ty["size"].as_u64(), Some(size as u64), "size of {name}");
+            let declared = ty["fields"].as_object().expect(name);
+            assert_eq!(declared.len(), fields.len(), "number of fields of {name}");
+            for (field, offset) in fields {
+                assert_eq!(
+                    declared[*field]["offset"].as_u64(),
+                    Some(*offset as u64),
+                    "offset of {name}.{field}"
+                );
+            }
+        };
+        check(
+            "GhosttyGridRef",
+            size_of::<GridRef>(),
+            &[
+                ("node", offset_of!(GridRef, node)),
+                ("x", offset_of!(GridRef, x)),
+                ("y", offset_of!(GridRef, y)),
+            ],
+        );
+        check(
+            "GhosttyPointCoordinate",
+            size_of::<PointCoordinate>(),
+            &[("x", offset_of!(PointCoordinate, x)), ("y", offset_of!(PointCoordinate, y))],
+        );
+        check(
+            "GhosttyPoint",
+            size_of::<Point>(),
+            &[("tag", offset_of!(Point, tag)), ("value", offset_of!(Point, value))],
+        );
+        assert_eq!(
+            types["GhosttyPointValue"]["size"].as_u64(),
+            Some(size_of::<PointValue>() as u64)
+        );
+        check(
+            "GhosttyColorRgb",
+            size_of::<ColorRgb>(),
+            &[
+                ("r", offset_of!(ColorRgb, r)),
+                ("g", offset_of!(ColorRgb, g)),
+                ("b", offset_of!(ColorRgb, b)),
+            ],
+        );
+        check(
+            "GhosttyStyleColor",
+            size_of::<StyleColor>(),
+            &[("tag", offset_of!(StyleColor, tag)), ("value", offset_of!(StyleColor, value))],
+        );
+        check(
+            "GhosttyStyle",
+            size_of::<Style>(),
+            &[
+                ("fg_color", offset_of!(Style, fg_color)),
+                ("bg_color", offset_of!(Style, bg_color)),
+                ("underline_color", offset_of!(Style, underline_color)),
+                ("flags", offset_of!(Style, flags)),
+                ("reserved", offset_of!(Style, reserved)),
+            ],
+        );
+        check(
+            "GhosttyTerminalModeConfig",
+            size_of::<ModeConfig>(),
+            &[("mode", offset_of!(ModeConfig, mode)), ("value", offset_of!(ModeConfig, value))],
+        );
+        check(
+            "GhosttyBuffer",
+            size_of::<Buffer>(),
+            &[
+                ("ptr", offset_of!(Buffer, ptr)),
+                ("cap", offset_of!(Buffer, cap)),
+                ("len", offset_of!(Buffer, len)),
+            ],
+        );
+        check(
+            "GhosttyString",
+            size_of::<GString>(),
+            &[("ptr", offset_of!(GString, ptr)), ("len", offset_of!(GString, len))],
+        );
+        check(
+            "GhosttyCellsView",
+            size_of::<CellsView>(),
+            &[("ptr", offset_of!(CellsView, ptr)), ("len", offset_of!(CellsView, len))],
+        );
+        check(
+            "GhosttyRenderStateOverscan",
+            size_of::<Overscan>(),
+            &[("above", offset_of!(Overscan, above)), ("below", offset_of!(Overscan, below))],
+        );
+        check(
+            "GhosttyTerminalMemoryUsage",
+            size_of::<MemoryUsage>(),
+            &[
+                ("size", offset_of!(MemoryUsage, size)),
+                ("compression_supported", offset_of!(MemoryUsage, compression_supported)),
+                ("primary_pages", offset_of!(MemoryUsage, primary_pages)),
+                ("primary_virtual_bytes", offset_of!(MemoryUsage, primary_virtual_bytes)),
+                ("primary_resident_bytes", offset_of!(MemoryUsage, primary_resident_bytes)),
+                ("primary_compressed_pages", offset_of!(MemoryUsage, primary_compressed_pages)),
+                ("primary_compressed_bytes", offset_of!(MemoryUsage, primary_compressed_bytes)),
+                ("primary_image_bytes", offset_of!(MemoryUsage, primary_image_bytes)),
+                ("alternate_pages", offset_of!(MemoryUsage, alternate_pages)),
+                ("alternate_virtual_bytes", offset_of!(MemoryUsage, alternate_virtual_bytes)),
+                ("alternate_resident_bytes", offset_of!(MemoryUsage, alternate_resident_bytes)),
+                ("alternate_compressed_pages", offset_of!(MemoryUsage, alternate_compressed_pages)),
+                ("alternate_compressed_bytes", offset_of!(MemoryUsage, alternate_compressed_bytes)),
+                ("alternate_image_bytes", offset_of!(MemoryUsage, alternate_image_bytes)),
+            ],
+        );
+        for (name, size) in [("GhosttyCell", 8), ("GhosttyRow", 8), ("GhosttyMode", 2)] {
+            assert_eq!(types[name]["size"].as_u64(), Some(size), "size of {name}");
+        }
+        // Every C enum is an `int`.
+        for name in
+            ["GhosttyResult", "GhosttyTerminalOption", "GhosttyTerminalData", "GhosttyCellData"]
+        {
+            assert_eq!(types[name]["underlying"].as_str(), Some("i32"), "{name}");
+        }
+    }
+
+    /// Every enum value declared above is the library's.
+    #[test]
+    fn enum_values_match_the_manifest() {
+        let manifest = manifest();
+        let types = &manifest["types"];
+        let values: &[(&str, &str, i64)] = &[
+            ("GhosttyResult", "SUCCESS", SUCCESS.into()),
+            ("GhosttyResult", "OUT_OF_SPACE", OUT_OF_SPACE.into()),
+            ("GhosttyPointTag", "HISTORY", POINT_TAG_HISTORY.into()),
+            ("GhosttyStyleColorTag", "PALETTE", STYLE_COLOR_PALETTE.into()),
+            ("GhosttyStyleColorTag", "RGB", STYLE_COLOR_RGB.into()),
+            ("GhosttySgrUnderline", "SINGLE", underline::SINGLE.into()),
+            ("GhosttySgrUnderline", "DOUBLE", underline::DOUBLE.into()),
+            ("GhosttySgrUnderline", "CURLY", underline::CURLY.into()),
+            ("GhosttySgrUnderline", "DOTTED", underline::DOTTED.into()),
+            ("GhosttySgrUnderline", "DASHED", underline::DASHED.into()),
+            ("GhosttyTerminalOption", "USERDATA", opt::USERDATA.into()),
+            ("GhosttyTerminalOption", "WRITE_PTY", opt::WRITE_PTY.into()),
+            ("GhosttyTerminalOption", "XTVERSION", opt::XTVERSION.into()),
+            ("GhosttyTerminalOption", "SCROLLBACK_MAX_BYTES", opt::SCROLLBACK_MAX_BYTES.into()),
+            ("GhosttyTerminalOption", "TITLE_REPORT", opt::TITLE_REPORT.into()),
+            ("GhosttyTerminalOption", "MODE_DEFAULT", opt::MODE_DEFAULT.into()),
+            ("GhosttyTerminalOption", "MODE", opt::MODE.into()),
+            ("GhosttyTerminalOption", "RESIZE_PULL_SCROLLBACK", opt::RESIZE_PULL_SCROLLBACK.into()),
+            ("GhosttyTerminalData", "CURSOR_X", data::CURSOR_X.into()),
+            ("GhosttyTerminalData", "CURSOR_Y", data::CURSOR_Y.into()),
+            ("GhosttyTerminalData", "CURSOR_PENDING_WRAP", data::CURSOR_PENDING_WRAP.into()),
+            ("GhosttyTerminalData", "ACTIVE_SCREEN", data::ACTIVE_SCREEN.into()),
+            ("GhosttyTerminalData", "CURSOR_VISIBLE", data::CURSOR_VISIBLE.into()),
+            ("GhosttyTerminalData", "KITTY_KEYBOARD_FLAGS", data::KITTY_KEYBOARD_FLAGS.into()),
+            ("GhosttyTerminalData", "MOUSE_TRACKING", data::MOUSE_TRACKING.into()),
+            ("GhosttyTerminalData", "SCROLLBACK_ROWS", data::SCROLLBACK_ROWS.into()),
+            ("GhosttyTerminalData", "MODE", data::MODE.into()),
+            ("GhosttyTerminalData", "MEMORY_USAGE", data::MEMORY_USAGE.into()),
+            ("GhosttyTerminalScreen", "ALTERNATE", SCREEN_ALTERNATE.into()),
+            ("GhosttyCellData", "CODEPOINT", cell_data::CODEPOINT.into()),
+            ("GhosttyCellData", "CONTENT_TAG", cell_data::CONTENT_TAG.into()),
+            ("GhosttyCellData", "WIDE", cell_data::WIDE.into()),
+            ("GhosttyCellData", "HAS_STYLING", cell_data::HAS_STYLING.into()),
+            ("GhosttyCellData", "COLOR_PALETTE", cell_data::COLOR_PALETTE.into()),
+            ("GhosttyCellData", "COLOR_RGB", cell_data::COLOR_RGB.into()),
+            ("GhosttyRowData", "WRAP", ROW_DATA_WRAP.into()),
+            ("GhosttyRenderStateData", "DIRTY", render_data::DIRTY.into()),
+            ("GhosttyRenderStateData", "ROW_ITERATOR", render_data::ROW_ITERATOR.into()),
+            (
+                "GhosttyRenderStateData",
+                "CURSOR_VISUAL_STYLE",
+                render_data::CURSOR_VISUAL_STYLE.into(),
+            ),
+            ("GhosttyRenderStateData", "CURSOR_BLINKING", render_data::CURSOR_BLINKING.into()),
+            ("GhosttyRenderStateOption", "DIRTY", render_opt::DIRTY.into()),
+            ("GhosttyRenderStateOption", "OVERSCAN", render_opt::OVERSCAN.into()),
+            ("GhosttyRenderStateDirty", "FALSE", RENDER_STATE_DIRTY_FALSE.into()),
+            ("GhosttyRenderStateDirty", "FULL", RENDER_STATE_DIRTY_FULL.into()),
+            ("GhosttyRenderStateRowData", "DIRTY", row_data::DIRTY.into()),
+            ("GhosttyRenderStateRowData", "RAW", row_data::RAW.into()),
+            ("GhosttyRenderStateRowData", "CELLS", row_data::CELLS.into()),
+            ("GhosttyRenderStateRowData", "CELLS_RAW", row_data::CELLS_RAW.into()),
+            ("GhosttyRenderStateRowData", "VIEWPORT_Y", row_data::VIEWPORT_Y.into()),
+            ("GhosttyRenderStateRowOption", "DIRTY", ROW_OPT_DIRTY.into()),
+            ("GhosttyRenderStateRowCellsData", "STYLE", cells_data::STYLE.into()),
+            ("GhosttyRenderStateRowCellsData", "GRAPHEMES_UTF8", cells_data::GRAPHEMES_UTF8.into()),
+            ("GhosttyCursorStyle", "BAR", cursor_style::BAR.into()),
+            ("GhosttyCursorStyle", "UNDERLINE", cursor_style::UNDERLINE.into()),
+        ];
+        for (ty, name, value) in values {
+            assert_eq!(types[*ty]["values"][*name].as_i64(), Some(*value), "{ty}::{name}");
+        }
+    }
+
+    /// The style flag bits and the underline field are the library's.
+    #[test]
+    fn style_flags_match_the_manifest() {
+        let manifest = manifest();
+        let bits = &manifest["types"]["GhosttyStyleFlags"]["bits"];
+        let bit = |name: &str| (bits[name]["lsb"].as_u64(), bits[name]["width"].as_u64());
+        for (name, flag) in [
+            ("bold", style_flag::BOLD),
+            ("italic", style_flag::ITALIC),
+            ("faint", style_flag::FAINT),
+            ("inverse", style_flag::INVERSE),
+            ("invisible", style_flag::INVISIBLE),
+            ("strikethrough", style_flag::STRIKETHROUGH),
+        ] {
+            assert_eq!(bit(name), (Some(u64::from(flag.trailing_zeros())), Some(1)), "{name}");
+        }
+        assert_eq!(
+            bit("underline"),
+            (
+                Some(u64::from(style_flag::UNDERLINE_SHIFT)),
+                Some(u64::from(
+                    (style_flag::UNDERLINE_MASK >> style_flag::UNDERLINE_SHIFT).count_ones()
+                ))
+            )
+        );
     }
 }
