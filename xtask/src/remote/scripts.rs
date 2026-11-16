@@ -909,6 +909,9 @@ id runner > /dev/null 2>&1 || useradd --create-home --shell /bin/bash runner
 chown -R runner:runner /opt/rustup /opt/cargo
 id runner
 echo "== root's PATH (jobs, guard): no directory that runner can write or create"
+# Positive control: runner owns /opt/cargo/bin, so the same test must find it writable.
+sudo -u runner test -w /opt/cargo/bin || { echo "the check does not detect runner's access"; exit 1; }
+echo "control: /opt/cargo/bin is writable by runner (as intended) and detected"
 for dir in $(echo '@ROOT_PATH@' | tr ':' ' '); do
   probe=$dir
   while [ ! -e "$probe" ]; do probe=$(dirname "$probe"); done
@@ -1095,6 +1098,9 @@ function Test-Writable([string]$Path) {
   }
   return $false
 }
+# Positive control: C:\rust is meant to be writable by console-runner, so the check must say so.
+if (-not (Test-Writable $cargoBin)) { throw "the writability check does not detect console-runner's access to $cargoBin" }
+Write-Output "control: $cargoBin is writable by console-runner (as intended) and detected"
 $unsafe = @()
 $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine') -split ';' | Where-Object { $_.Trim() }
 foreach ($entry in @($machinePath) + @('C:\console', 'C:\console\tasks', 'C:\r')) {
@@ -1567,6 +1573,8 @@ mod tests {
             "foreach ($entry in @($machinePath) + @('C:\\console', 'C:\\console\\tasks', 'C:\\r'))"
         ));
         assert!(windows.contains("throw ('writable by console-runner or its groups: '"));
+        // The check proves it can see a writable directory before it trusts a clean result.
+        assert!(windows.contains("if (-not (Test-Writable $cargoBin)) { throw"));
         for bare in [
             "Invoke-Native 'icacls.exe'",
             "Invoke-Native 'tar.exe'",
@@ -1580,6 +1588,7 @@ mod tests {
             linux.contains(&format!("for dir in $(echo '{LINUX_ROOT_PATH}' | tr ':' ' '); do"))
         );
         assert!(linux.contains("sudo -u runner test -w \"$probe\""));
+        assert!(linux.contains("sudo -u runner test -w /opt/cargo/bin || {"));
     }
 
     #[test]
