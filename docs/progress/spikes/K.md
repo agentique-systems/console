@@ -520,7 +520,7 @@ directory.
 ## Linux round results
 
 **Linux arm64** (EC2 run `20261116-191403-22c4` at `8f533eb`, `nextest run -p console-kernel -p
-console-pty`, builder opt-in): **269 of 269 pass**: 33 contract tests for each of bash, zsh,
+console-pty`, builder opt-in; repeated at `44acdb1`, run `20261116-193314-a98d`, same result): **269 of 269 pass**: 33 contract tests for each of bash, zsh,
 fish and pwsh (each with real sessions; a test that does not apply to a shell prints `SKIP`),
 the fish injection probe, the unit tests, and the whole console-pty suite (with the corrected
 `c10_spawn_errors_are_typed`: a non-executable script is `AccessDenied`, as the error contract
