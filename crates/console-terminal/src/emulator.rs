@@ -23,7 +23,7 @@
 
 use std::mem;
 
-use crate::parse::{CAN, Csi, ESC, Follower, Step};
+use crate::parse::{CAN, ESC, Follower, ParserDialect, Step};
 use crate::replies::filter_replies;
 use crate::screen::{
     CursorState, MAX_PENDING_BYTES, MAX_PENDING_ROWS, Modes, MouseEncoding, MouseTracking, Row,
@@ -43,12 +43,14 @@ const FEED_CHUNK: usize = 64 * 1024;
 /// both libraries know).
 const LEAVE_ALT_SCREEN: &[u8] = b"\x1b[?1049l";
 
-/// Clears the primary screen for the next run. First it resets what an erase depends on, none
-/// of which §5.3 lists among the state that persists: protection (DECSCA 1 then 0, so that ED
-/// no longer spares cells protected with SPA), origin mode, the left and right margins (DECLRMM
-/// off), and the scroll region. Then it homes the cursor and erases from there (ED 0, which
-/// moves nothing into a scrollback).
-const CLEAR_SCREEN: &[u8] = b"\x1b[1\"q\x1b[0\"q\x1b[?6l\x1b[?69l\x1b[r\x1b[H\x1b[J";
+/// Clears the primary screen for the next run. First it resets what an erase or the next run's
+/// text depends on, none of which §5.3 lists among the state that persists: protection (DECSCA
+/// 1 then 0, so that ED no longer spares cells protected with SPA), origin mode, the left and
+/// right margins (DECLRMM off), the scroll region, and the active display (DECSASD 0: with the
+/// status line active, libghostty-vt discards printed text). Then it homes the cursor and erases
+/// from there (ED 0, which moves nothing into a scrollback). The pen persists (§5.3), so cells an
+/// erase leaves keep the pen's background colour.
+const CLEAR_SCREEN: &[u8] = b"\x1b[1\"q\x1b[0\"q\x1b[?6l\x1b[?69l\x1b[r\x1b[0$}\x1b[H\x1b[J";
 
 /// One logical line of run output (spec §7.4 kind 2): the text of one or more screen rows that
 /// were joined at their soft wraps.
@@ -185,15 +187,17 @@ enum Erase {
 /// Libraries do not report these, so the adapter follows the library's parser state
 /// (`parse.rs`): escape sequences start anywhere, CAN and SUB cancel, C0 controls inside a
 /// control sequence are executed without ending it, and 8-bit C1 controls act inside sequences
-/// when the library honours them ([`VtScreen::EIGHT_BIT_CONTROLS`]).
+/// when the library honours them, and `CSI … J` is read with the library's parameter rules
+/// ([`VtScreen::PARSER`]).
 #[derive(Debug, Clone, Copy)]
 struct EraseScanner {
     parse: Follower,
+    dialect: ParserDialect,
 }
 
 impl EraseScanner {
-    fn new(eight_bit_controls: bool) -> Self {
-        Self { parse: Follower::new(eight_bit_controls) }
+    fn new(dialect: ParserDialect) -> Self {
+        Self { parse: Follower::new(dialect), dialect }
     }
 
     /// Scans `bytes` up to and including the final byte of the first ED 2 or ED 3. Returns how
@@ -215,8 +219,12 @@ impl EraseScanner {
             index += 1;
             match self.parse.step(byte) {
                 Step::Started => start = index - 1,
-                Step::Csi(Csi { last: b'J', marker: None, param: Some(param @ (2 | 3)) }) => {
-                    let erase = if param == 2 { Erase::Display } else { Erase::Scrollback };
+                Step::Csi(csi) => {
+                    let erase = match csi.erase_display(self.dialect) {
+                        Some(2) => Erase::Display,
+                        Some(3) => Erase::Scrollback,
+                        _ => continue,
+                    };
                     return (index, Some((erase, start)));
                 }
                 _ => {}
@@ -259,7 +267,7 @@ impl<S: VtScreen> Emulator<S> {
     pub fn new(cols: u16, rows: u16, options: ScreenOptions) -> Result<Self, ScreenError> {
         Ok(Self {
             screen: S::new(cols, rows, options)?,
-            erase: EraseScanner::new(S::EIGHT_BIT_CONTROLS),
+            erase: EraseScanner::new(S::PARSER),
             open: None,
             events: Vec::new(),
             pending_rows: 0,
@@ -307,9 +315,13 @@ impl<S: VtScreen> Emulator<S> {
                 }
             }
             // An erase is fed on its own, so that its marker lands exactly between the rows
-            // that left the screen before it and those that leave after it.
+            // that left the screen before it and those that leave after it. Its final byte goes
+            // alone: control characters inside the sequence (a line feed) act before the erase,
+            // and the rows they scroll are output, not dropped with the erased ones.
             if let Some((erase, start)) = erase {
-                self.screen.feed_all(&chunk[start..scanned]);
+                self.screen.feed_all(&chunk[start..scanned - 1]);
+                self.collect(None);
+                self.screen.feed_all(&chunk[scanned - 1..scanned]);
                 self.collect(Some(erase));
             }
             consumed += scanned;
@@ -371,7 +383,7 @@ impl<S: VtScreen> Emulator<S> {
         }
         let output = self.take_output();
         self.clear_screen();
-        self.erase = EraseScanner::new(S::EIGHT_BIT_CONTROLS);
+        self.erase = EraseScanner::new(S::PARSER);
         drop(self.screen.take_scrolled_rows());
         let raw = self.screen.take_replies();
         filter_replies(&raw, &mut self.replies);
@@ -492,8 +504,10 @@ impl<S: VtScreen> Emulator<S> {
     /// Moves what the library produced for the last piece into the output and the replies.
     fn collect(&mut self, erase: Option<Erase>) {
         let scrolled = self.screen.take_scrolled_rows();
-        // The alternate screen has no output, so an erase there marks nothing.
-        let marked = erase.is_some() && !self.screen.modes().alt_screen;
+        // An erase the library did by itself (DECCOLM) is marked like ED 2. The alternate
+        // screen has no output, so an erase there marks nothing.
+        let erased = self.screen.take_display_erased();
+        let marked = (erase.is_some() || erased) && !self.screen.modes().alt_screen;
         // Rows a library moves into its scrollback because of ED 2 were erased, not scrolled.
         if !(marked && erase == Some(Erase::Display)) {
             for row in scrolled.rows {
@@ -576,11 +590,11 @@ mod tests {
     use super::*;
 
     fn scan_all(parts: &[&[u8]]) -> Vec<(usize, Erase)> {
-        scan_all_with(true, parts)
+        scan_all_with(ParserDialect::Ghostty, parts)
     }
 
-    fn scan_all_with(eight_bit_controls: bool, parts: &[&[u8]]) -> Vec<(usize, Erase)> {
-        let mut scanner = EraseScanner::new(eight_bit_controls);
+    fn scan_all_with(dialect: ParserDialect, parts: &[&[u8]]) -> Vec<(usize, Erase)> {
+        let mut scanner = EraseScanner::new(dialect);
         let mut found = Vec::new();
         let mut offset = 0;
         for part in parts {
@@ -600,7 +614,7 @@ mod tests {
 
     #[test]
     fn erases_are_found_at_their_final_byte() {
-        let stream = b"a\x1b[2Jb\x1b[3Jc\x1b[J\x1b[1J\x1b[?2J\x1b[2;3J\x1b[02J";
+        let stream = b"a\x1b[2Jb\x1b[3Jc\x1b[J\x1b[1J\x1b[>2J\x1b[2;3J\x1b[02J";
         let expected =
             vec![(5, Erase::Display), (10, Erase::Scrollback), (stream.len(), Erase::Display)];
         assert_eq!(scan_all(&[stream]), expected);
@@ -608,11 +622,18 @@ mod tests {
             let (a, b) = stream.split_at(cut);
             assert_eq!(scan_all(&[a, b]), expected, "cut at {cut}");
         }
+        // The dialects' parameter rules: libghostty-vt reads `CSI ? Ps J` and one parameter;
+        // vte reads the first parameter and no `?`.
+        let rules = b"\x1b[3;J\x1b[?2J\x1b[3;5J\x1b[2:J";
+        let ghostty = vec![(5, Erase::Scrollback), (10, Erase::Display)];
+        let vte = vec![(5, Erase::Scrollback), (16, Erase::Scrollback), (21, Erase::Display)];
+        assert_eq!(scan_all_with(ParserDialect::Ghostty, &[rules]), ghostty);
+        assert_eq!(scan_all_with(ParserDialect::Vte, &[rules]), vte);
     }
 
     #[test]
     fn cancelled_or_interrupted_sequences_are_not_erases() {
-        assert!(scan_all(&[b"\x1b[2\x18J\x1b[3\x1aJ\x1b[2 J\x1b[>2J"]).is_empty());
+        assert!(scan_all(&[b"\x1b[2\x18J\x1b[3\x1aJ\x1b[2 J\x1b[>2J\x1b[;3J"]).is_empty());
         // C0 controls inside a CSI are executed and do not end it.
         assert_eq!(scan_all(&[b"\x1b[2\nJ"]), vec![(5, Erase::Display)]);
         // ESC restarts: the first CSI is abandoned.
@@ -635,7 +656,7 @@ mod tests {
             assert_eq!(scan_all(&[a, b]), expected, "cut at {cut}");
         }
         // A library that ignores 8-bit controls sees none of these erases.
-        assert!(scan_all_with(false, &[stream]).is_empty());
+        assert!(scan_all_with(ParserDialect::Vte, &[stream]).is_empty());
     }
 
     fn run(start: u32, text: &str, cells: u16, wide: bool) -> StyleRun {
@@ -697,6 +718,8 @@ mod tests {
 
     #[cfg(any(feature = "alacritty", feature = "ghostty"))]
     impl VtScreen for NoErase {
+        const PARSER: ParserDialect = <crate::DefaultScreen as VtScreen>::PARSER;
+
         fn new(cols: u16, rows: u16, options: ScreenOptions) -> Result<Self, ScreenError> {
             Ok(Self(crate::DefaultScreen::new(cols, rows, options)?))
         }

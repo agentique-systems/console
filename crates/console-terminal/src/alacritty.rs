@@ -41,6 +41,7 @@ use alacritty_terminal::vte::ansi::{
 };
 use unicode_width::UnicodeWidthChar;
 
+use crate::parse::{Follower, ParserDialect, text_start};
 use crate::screen::{
     Attrs, Color, CursorShape, CursorState, MAX_PENDING_BYTES, MAX_PENDING_ROWS, Modes,
     MouseEncoding, MouseTracking, Row, RowBuilder, ScreenError, ScreenOptions, Scrolled, Style,
@@ -255,6 +256,8 @@ struct Ext {
     sync: bool,
     /// X10 mouse mode (DECSET 9), which the library does not know.
     x10_mouse: bool,
+    /// DECCOLM cleared the primary screen since the last `take_display_erased`.
+    display_erased: bool,
     kitty_keyboard: bool,
     /// Depth of the kitty keyboard stack of the primary and of the alternate screen.
     keyboard_depth: [u16; 2],
@@ -658,6 +661,11 @@ impl Handler for Proxy<'_> {
                 harvest(self.term, &mut self.ext.scrolled);
                 Handler::set_private_mode(&mut *self.term, mode);
             }
+            PrivateMode::Named(NamedPrivateMode::ColumnMode) => {
+                // DECCOLM: the library clears the screen (it does not resize).
+                self.ext.display_erased |= !self.alt_screen();
+                Handler::set_private_mode(&mut *self.term, mode);
+            }
             mode => {
                 if matches!(
                     mode,
@@ -684,6 +692,10 @@ impl Handler for Proxy<'_> {
                 }
             }
             PrivateMode::Unknown(1048) => Handler::restore_cursor_position(&mut *self.term),
+            PrivateMode::Named(NamedPrivateMode::ColumnMode) => {
+                self.ext.display_erased |= !self.alt_screen();
+                Handler::unset_private_mode(&mut *self.term, mode);
+            }
             mode => Handler::unset_private_mode(&mut *self.term, mode),
         }
     }
@@ -738,6 +750,8 @@ pub struct AlacrittyScreen {
     parser: Processor<NoSyncBuffer>,
     guard: OscGuard,
     carry: Utf8Carry,
+    /// The parser state, followed to split a piece after the sequence it starts with.
+    parse: Follower,
     ext: Ext,
 }
 
@@ -754,7 +768,7 @@ impl fmt::Debug for AlacrittyScreen {
 impl AlacrittyScreen {
     /// Processes one piece of input completely and harvests the rows it scrolled off.
     fn feed_piece(&mut self, mut bytes: &[u8]) {
-        let Self { term, parser, guard, carry, ext } = self;
+        let Self { term, parser, guard, carry, ext, .. } = self;
         let mut parse = |piece: &[u8]| {
             guard.filter(piece, |slice| {
                 let mut proxy = Proxy { term: &mut *term, ext: &mut *ext };
@@ -786,6 +800,8 @@ impl AlacrittyScreen {
 }
 
 impl VtScreen for AlacrittyScreen {
+    const PARSER: ParserDialect = ParserDialect::Vte;
+
     fn new(cols: u16, rows: u16, options: ScreenOptions) -> Result<Self, ScreenError> {
         let replies = Replies::default();
         let config = Config {
@@ -801,12 +817,14 @@ impl VtScreen for AlacrittyScreen {
             parser: Processor::new(),
             guard: OscGuard::default(),
             carry: Utf8Carry::default(),
+            parse: Follower::new(Self::PARSER),
             ext: Ext {
                 replies,
                 scrolled: Pending::default(),
                 cleared: false,
                 sync: false,
                 x10_mouse: false,
+                display_erased: false,
                 kitty_keyboard: options.kitty_keyboard,
                 keyboard_depth: [0, 0],
             },
@@ -819,9 +837,21 @@ impl VtScreen for AlacrittyScreen {
             if consumed > 0 && self.ext.scrolled.full() {
                 break;
             }
-            let piece = next_piece(&bytes[consumed..]);
-            self.feed_piece(&bytes[consumed..consumed + piece]);
-            consumed += piece;
+            let piece = &bytes[consumed..consumed + next_piece(&bytes[consumed..])];
+            // The sequence a piece starts with goes first, so that the erase of a DECCOLM is
+            // marked before the text after it.
+            let split = text_start(&mut self.parse, piece);
+            if split > 0 {
+                self.feed_piece(&piece[..split]);
+                if self.ext.display_erased {
+                    consumed += split;
+                    break;
+                }
+            }
+            if split < piece.len() {
+                self.feed_piece(&piece[split..]);
+            }
+            consumed += piece.len();
         }
         consumed
     }
@@ -906,6 +936,10 @@ impl VtScreen for AlacrittyScreen {
 
     fn end_synchronized_update(&mut self) {
         self.ext.sync = false;
+    }
+
+    fn take_display_erased(&mut self) -> bool {
+        mem::take(&mut self.ext.display_erased)
     }
 }
 

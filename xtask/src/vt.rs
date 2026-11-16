@@ -74,6 +74,13 @@ pub struct Args {
     /// of the cache and unpacked there, without root rights.
     #[arg(long)]
     profile_sgr: bool,
+    /// Linux, last: run the `console-terminal` unit tests these filters select (feature
+    /// `ghostty`, filters separated by spaces) under Valgrind's memcheck with libghostty-vt's own
+    /// suppressions, once as they are and once with the resize changes of the Linux round
+    /// turned off (`CONSOLE_VT_TEST_ROUND4_RESIZE`). Valgrind comes from the system's apt
+    /// sources, as for `--profile-sgr`.
+    #[arg(long, value_name = "TEST FILTERS")]
+    memcheck: Option<String>,
 }
 
 /// Runs `cargo xtask vt`.
@@ -116,7 +123,70 @@ pub fn run(args: Args) -> anyhow::Result<()> {
             failed.push("profile of the SGR-heavy input".to_owned());
         }
     }
+    if let Some(filters) = &args.memcheck {
+        eprintln!("vt: == memcheck: {filters}");
+        if let Err(error) = memcheck(&root, filters) {
+            eprintln!("vt: memcheck: FAILED: {error:#}");
+            failed.push("memcheck".to_owned());
+        }
+    }
     ensure!(failed.is_empty(), "failed: {}", failed.join("; "));
+    Ok(())
+}
+
+/// The environment variable that turns off the Linux round's resize changes in
+/// `console-terminal`'s tests (`ghostty::ROUND4_RESIZE`).
+const ROUND4_RESIZE: &str = "CONSOLE_VT_TEST_ROUND4_RESIZE";
+
+/// Runs the selected `console-terminal` unit tests under memcheck (see `Args::memcheck`).
+fn memcheck(root: &Path, filters: &str) -> anyhow::Result<()> {
+    ensure!(cfg!(target_os = "linux"), "--memcheck runs on Linux only");
+    let out = cargo()
+        .args(["test", "-p", "console-terminal", "--features", "ghostty", "--lib", "--no-run"])
+        .output()
+        .context("cannot run cargo")?;
+    let messages = String::from_utf8_lossy(&out.stderr);
+    eprint!("{messages}");
+    ensure!(out.status.success(), "building the tests failed ({})", out.status);
+    let exe = messages
+        .lines()
+        .filter_map(|line| line.split_once("Executable unittests src/lib.rs ("))
+        .find_map(|(_, rest)| rest.strip_suffix(')'))
+        .map(|path| workspace_root().join(path))
+        .context("cargo did not name the test executable")?;
+
+    let work = Staging(pin::vt_root(root).join(format!("memcheck-{}", std::process::id())));
+    let _ = fs::remove_dir_all(&work.0);
+    fs::create_dir_all(&work.0).with_context(|| format!("cannot create {}", work.0.display()))?;
+    let unpacked = unpack_packages(&work.0, &["valgrind"])?;
+    let suppressions = pin::vt_root(root).join("src").join(pin::SOURCE.root).join("valgrind.supp");
+    let mut clean = true;
+    for (label, round4) in [("as built", false), ("with the round-4 resize behaviour", true)] {
+        eprintln!("vt: == memcheck, {label}");
+        let mut valgrind = Command::new(unpacked.join("usr").join("bin").join("valgrind"));
+        valgrind.env("VALGRIND_LIB", unpacked.join("usr").join("libexec").join("valgrind"));
+        valgrind.args([
+            "--tool=memcheck",
+            "--error-exitcode=99",
+            "--leak-check=no",
+            "--track-origins=yes",
+            "--num-callers=40",
+        ]);
+        if suppressions.is_file() {
+            valgrind.arg(format!("--suppressions={}", suppressions.display()));
+        }
+        valgrind.arg(&exe).args(filters.split_whitespace());
+        valgrind.args(["--test-threads=1", "--nocapture"]);
+        if round4 {
+            valgrind.env(ROUND4_RESIZE, "1");
+        } else {
+            valgrind.env_remove(ROUND4_RESIZE);
+        }
+        let status = valgrind.status().context("cannot run valgrind")?;
+        eprintln!("vt: memcheck, {label}: {status}");
+        clean &= status.success();
+    }
+    ensure!(clean, "memcheck reported errors or a test failed (see above)");
     Ok(())
 }
 
@@ -809,9 +879,12 @@ mod tests {
         .unwrap();
         assert_eq!(cli.args.target, ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"]);
         assert_eq!(cli.args.then, ["clippy -p console-terminal -- -D warnings", "--version"]);
-        assert!(cli.args.bench && !cli.args.profile_sgr);
+        assert!(cli.args.bench && !cli.args.profile_sgr && cli.args.memcheck.is_none());
         let words: Vec<&str> = cli.args.then[0].split_whitespace().collect();
         assert_eq!(words, ["clippy", "-p", "console-terminal", "--", "-D", "warnings"]);
+        let cli =
+            <Cli as clap::Parser>::try_parse_from(["vt", "--memcheck", "round_trip x::y"]).unwrap();
+        assert_eq!(cli.args.memcheck.as_deref(), Some("round_trip x::y"));
     }
 
     #[test]

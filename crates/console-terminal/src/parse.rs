@@ -12,8 +12,32 @@
 //! * Inside an escape sequence, a control sequence, a DCS header, or an SOS/PM/APC string, an
 //!   8-bit C1 control acts like its 7-bit form: 0x9B starts a control sequence, 0x90 a DCS, 0x9D
 //!   an OSC, 0x98/0x9E/0x9F an SOS/PM/APC string, and the others end the sequence. Inside OSC
-//!   and DCS data they are payload. `alacritty_terminal`'s parser (vte 0.15) ignores 8-bit
-//!   controls everywhere, so following them is a switch ([`Follower::new`]).
+//!   and DCS data they are payload.
+//!
+//! `alacritty_terminal`'s parser (vte 0.15) differs in two ways that matter here, so the
+//! follower takes the library's [`ParserDialect`]: it ignores 8-bit controls everywhere, and it
+//! reads parameters differently (see [`Csi::erase_display`]).
+
+/// Whose escape-sequence parser a library uses, so that the emulator adapter finds the erases
+/// exactly as the library reads them ([`crate::VtScreen::PARSER`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ParserDialect {
+    /// libghostty-vt 1.0.1: the DEC state table with 8-bit C1 controls acting inside
+    /// sequences and SOS/PM/APC strings; `CSI … J` takes exactly one parameter (a trailing `;`
+    /// adds none), no `:` separator, and an optional `?` (selective erase).
+    Ghostty,
+    /// vte 0.15 (`alacritty_terminal`): 8-bit controls ignored; `CSI … J` takes the first
+    /// parameter and ignores the rest; `CSI ? … J` is not an erase.
+    Vte,
+}
+
+impl ParserDialect {
+    /// Whether 8-bit C1 controls act inside sequences and strings.
+    pub fn eight_bit_controls(self) -> bool {
+        self == Self::Ghostty
+    }
+}
 
 pub(crate) const ESC: u8 = 0x1b;
 pub(crate) const CAN: u8 = 0x18;
@@ -32,12 +56,8 @@ enum State {
     Escape,
     /// After `ESC` and an intermediate byte (`ESC ( [` designates a character set).
     EscapeIntermediate,
-    /// A control sequence: its private marker and single numeric parameter so far.
-    Csi {
-        marker: Option<u8>,
-        param: Option<u32>,
-        started: bool,
-    },
+    /// A control sequence, as far as it was read.
+    Csi(Csi),
     /// A DCS before its final byte.
     DcsHeader {
         intermediate: bool,
@@ -51,16 +71,145 @@ enum State {
     String,
 }
 
-/// A control sequence that ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A control sequence: what the libraries' dispatch rules need of it. While the sequence is
+/// open, `last` is 0 and `count` does not include the parameter being read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct Csi {
     /// The final byte.
     pub(crate) last: u8,
     /// The private marker (`<`, `=`, `>`, `?`) the parameters started with, if any.
     pub(crate) marker: Option<u8>,
-    /// The only parameter when the sequence had one plain number and no intermediate (no
-    /// number is 0), else `None`.
-    pub(crate) param: Option<u32>,
+    /// The digits before the first `;` or `:`, saturating at `u16::MAX` as both libraries do.
+    pub(crate) first: u16,
+    /// Parameters as libghostty-vt counts them: every separator ends one, and digits after the
+    /// last separator make one more.
+    pub(crate) count: u8,
+    /// A `:` separator came.
+    pub(crate) colon: bool,
+    /// An intermediate byte (0x20–0x2F) came.
+    pub(crate) intermediate: bool,
+    /// Both parsers drop the sequence: a marker after the start, or a parameter byte after an
+    /// intermediate.
+    pub(crate) ignored: bool,
+    /// A separator came.
+    separated: bool,
+    /// The parameter being read, saturating.
+    value: u16,
+    /// Mode 40 came among the parameters so far.
+    forty: bool,
+    /// Mode 3 came before any 40, or after one (DECCOLM, see [`Csi::deccolm_runs`]).
+    three_before_forty: bool,
+    three_after_forty: bool,
+    /// Digits came since the last separator (or the start).
+    digits: bool,
+    /// A parameter, marker, or intermediate byte came.
+    started: bool,
+}
+
+impl Csi {
+    /// The `Ps` of the erase in display this sequence is when `dialect` reads it (`CSI Ps J`,
+    /// with libghostty-vt also `CSI ? Ps J`), or `None` when it is no erase.
+    pub(crate) fn erase_display(&self, dialect: ParserDialect) -> Option<u16> {
+        if self.last != b'J' || self.ignored || self.intermediate {
+            return None;
+        }
+        match dialect {
+            ParserDialect::Ghostty => {
+                if self.colon || !matches!(self.marker, None | Some(b'?')) {
+                    return None;
+                }
+                match self.count {
+                    0 => Some(0),
+                    1 => Some(self.first),
+                    _ => None,
+                }
+            }
+            ParserDialect::Vte => self.marker.is_none().then_some(self.first),
+        }
+    }
+
+    /// A private mode set, reset, or restore (`CSI ? Pm h`, `l`, `r`) that both parsers carry
+    /// out.
+    #[cfg(feature = "ghostty")]
+    pub(crate) fn private_mode(&self) -> bool {
+        self.marker == Some(b'?')
+            && matches!(self.last, b'h' | b'l' | b'r')
+            && !self.ignored
+            && !self.intermediate
+    }
+
+    /// Whether this private mode sequence makes libghostty-vt carry out DECCOLM, which resizes
+    /// and erases the screen: mode 3 among the parameters while mode 40 allows it. Modes are
+    /// set in parameter order; `allowed_before` and `allowed_after` are mode 40 before and after
+    /// the sequence (after a restore, mode 40 has its restored value).
+    #[cfg(feature = "ghostty")]
+    pub(crate) fn deccolm_runs(&self, allowed_before: bool, allowed_after: bool) -> bool {
+        if !self.private_mode() {
+            return false;
+        }
+        let after_forty = match self.last {
+            b'h' => true,
+            b'l' => false,
+            _ => allowed_after,
+        };
+        (self.three_before_forty && allowed_before) || (self.three_after_forty && after_forty)
+    }
+
+    /// Ends the parameter being read: notes modes 3 and 40.
+    #[inline]
+    fn end_parameter(&mut self) {
+        match self.value {
+            40 => self.forty = true,
+            3 if self.forty => self.three_after_forty = true,
+            3 => self.three_before_forty = true,
+            _ => {}
+        }
+        self.value = 0;
+    }
+
+    /// Takes one byte of an open sequence; returns the finished sequence at its final byte.
+    #[inline]
+    fn take(&mut self, byte: u8) -> Option<Csi> {
+        match byte {
+            b'0'..=b'9' => {
+                self.ignored |= self.intermediate;
+                let digit = u16::from(byte - b'0');
+                if !self.separated {
+                    self.first = self.first.saturating_mul(10).saturating_add(digit);
+                }
+                self.value = self.value.saturating_mul(10).saturating_add(digit);
+                self.digits = true;
+            }
+            b';' | b':' => {
+                self.ignored |= self.intermediate;
+                self.end_parameter();
+                self.count = self.count.saturating_add(1);
+                self.colon |= byte == b':';
+                self.separated = true;
+                self.digits = false;
+            }
+            0x3c..=0x3f => {
+                if self.started {
+                    self.ignored = true;
+                } else {
+                    self.marker = Some(byte);
+                }
+            }
+            0x20..=0x2f => self.intermediate = true,
+            0x40..=0x7e => {
+                self.last = byte;
+                if self.digits {
+                    self.end_parameter();
+                    self.count = self.count.saturating_add(1);
+                }
+                return Some(*self);
+            }
+            // C0 controls are executed; DEL and other high bytes are ignored.
+            _ => return None,
+        }
+        self.started = true;
+        None
+    }
 }
 
 /// What one byte did.
@@ -84,14 +233,12 @@ pub(crate) struct Follower {
 }
 
 impl Follower {
-    /// A follower in the ground state. `c1`: the library acts on 8-bit C1 controls inside
-    /// sequences and strings.
-    pub(crate) fn new(c1: bool) -> Self {
-        Self { state: State::Ground, c1 }
+    /// A follower in the ground state for a library with `dialect`.
+    pub(crate) fn new(dialect: ParserDialect) -> Self {
+        Self { state: State::Ground, c1: dialect.eight_bit_controls() }
     }
 
     /// In the ground state: the next byte is text or a C0 control unless it is `ESC`.
-    #[cfg(any(test, feature = "ghostty"))]
     #[inline]
     pub(crate) fn at_ground(&self) -> bool {
         self.state == State::Ground
@@ -133,7 +280,7 @@ impl Follower {
             }
             _ if self.c1 && is_c1(byte) => {
                 self.state = match byte {
-                    0x9b => State::Csi { marker: None, param: Some(0), started: false },
+                    0x9b => State::Csi(Csi::default()),
                     0x90 => State::DcsHeader { intermediate: false, params: false },
                     0x9d => State::Payload { osc: true },
                     0x98 | 0x9e | 0x9f => State::String,
@@ -147,7 +294,7 @@ impl Follower {
             State::String => Step::None,
             State::Escape => match byte {
                 b'[' => {
-                    self.state = State::Csi { marker: None, param: Some(0), started: false };
+                    self.state = State::Csi(Csi::default());
                     Step::None
                 }
                 b']' => {
@@ -178,27 +325,13 @@ impl Follower {
                 }
                 Step::None
             }
-            State::Csi { marker, param, started } => {
-                let (marker, param) = match byte {
-                    b'0'..=b'9' => (
-                        marker,
-                        param.and_then(|value| {
-                            value.checked_mul(10)?.checked_add(u32::from(byte - b'0'))
-                        }),
-                    ),
-                    0x3c..=0x3f if !started => (Some(byte), param),
-                    0x40..=0x7e => {
-                        self.state = State::Ground;
-                        return Step::Csi(Csi { last: byte, marker, param });
-                    }
-                    // Another parameter, a sub-parameter, a late marker, an intermediate.
-                    0x20..=0x3f => (marker, None),
-                    // C0 controls are executed; DEL and other high bytes are ignored.
-                    _ => return Step::None,
-                };
-                self.state = State::Csi { marker, param, started: true };
-                Step::None
-            }
+            State::Csi(ref mut csi) => match csi.take(byte) {
+                Some(done) => {
+                    self.state = State::Ground;
+                    Step::Csi(done)
+                }
+                None => Step::None,
+            },
             State::DcsHeader { intermediate, params } => {
                 self.state = match byte {
                     0x40..=0x7e => State::Payload { osc: false },
@@ -215,12 +348,28 @@ impl Follower {
     }
 }
 
+/// Where the text after the escape sequence a piece starts with begins: the first byte at which
+/// `parse` is back in the ground state (and that is not `ESC`), or the end of the piece.
+#[cfg(any(test, feature = "alacritty"))]
+pub(crate) fn text_start(parse: &mut Follower, piece: &[u8]) -> usize {
+    for (index, &byte) in piece.iter().enumerate() {
+        if parse.at_ground() && byte != ESC {
+            return index;
+        }
+        parse.step(byte);
+    }
+    piece.len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn steps(c1: bool, bytes: &[u8]) -> Vec<(usize, Step)> {
-        let mut follower = Follower::new(c1);
+    const GHOSTTY: ParserDialect = ParserDialect::Ghostty;
+    const VTE: ParserDialect = ParserDialect::Vte;
+
+    fn steps(dialect: ParserDialect, bytes: &[u8]) -> Vec<(usize, Step)> {
+        let mut follower = Follower::new(dialect);
         bytes
             .iter()
             .enumerate()
@@ -229,55 +378,100 @@ mod tests {
             .collect()
     }
 
-    fn csi(last: u8, marker: Option<u8>, param: Option<u32>) -> Step {
-        Step::Csi(Csi { last, marker, param })
+    /// Index of the final byte, final byte, marker, and the erase libghostty-vt and vte read.
+    type Found = (usize, u8, Option<u8>, Option<u16>, Option<u16>);
+
+    /// The control sequences in `bytes`.
+    fn sequences(bytes: &[u8]) -> Vec<Found> {
+        let mut found = Vec::new();
+        for (dialect, column) in [(GHOSTTY, 0), (VTE, 1)] {
+            for (index, step) in steps(dialect, bytes) {
+                if let Step::Csi(csi) = step {
+                    let erase = csi.erase_display(dialect);
+                    if column == 0 {
+                        found.push((index, csi.last, csi.marker, erase, None));
+                    } else if let Some(entry) = found.iter_mut().find(|entry| entry.0 == index) {
+                        entry.4 = erase;
+                    }
+                }
+            }
+        }
+        found
     }
 
     #[test]
     fn control_sequences_are_followed() {
         assert_eq!(
-            steps(true, b"a\x1b[2Jb\x1b[?1049h\x1b[1;2r\x1b[02J\x1bc"),
+            steps(GHOSTTY, b"a\x1b[2Jb\x1b[?1049h\x1bc")
+                .into_iter()
+                .map(|(index, step)| match step {
+                    Step::Csi(csi) => (index, Some((csi.last, csi.marker))),
+                    _ => (index, None),
+                })
+                .collect::<Vec<_>>(),
             vec![
-                (1, Step::Started),
-                (4, csi(b'J', None, Some(2))),
-                (6, Step::Started),
-                (13, csi(b'h', Some(b'?'), Some(1049))),
-                (14, Step::Started),
-                (19, csi(b'r', None, None)),
-                (20, Step::Started),
-                (24, csi(b'J', None, Some(2))),
-                (25, Step::Started),
-                (26, Step::Esc(b'c')),
+                (1, None),
+                (4, Some((b'J', None))),
+                (6, None),
+                (13, Some((b'h', Some(b'?')))),
+                (14, None),
+                (15, None)
             ]
         );
-        // A late marker or an intermediate leaves no single parameter; CAN cancels.
-        assert_eq!(steps(true, b"\x1b[2?J")[1], (4, csi(b'J', None, None)));
-        assert_eq!(steps(true, b"\x1b[2 J")[1], (4, csi(b'J', None, None)));
-        assert_eq!(steps(true, b"\x1b[2\x18J"), vec![(0, Step::Started)]);
-        assert_eq!(steps(true, b"\x1b[4294967298J")[1].1, csi(b'J', None, None));
+        assert_eq!(steps(GHOSTTY, b"\x1b[2\x18J"), vec![(0, Step::Started)], "CAN cancels");
+        assert_eq!(steps(GHOSTTY, b"\x1bc")[1], (1, Step::Esc(b'c')));
+    }
+
+    /// The parameter rules of the two libraries (libghostty-vt `Parser.zig` and `stream.zig`;
+    /// vte `lib.rs` and `ansi.rs`).
+    #[test]
+    fn erases_follow_each_librarys_parameter_rules() {
+        for (bytes, ghostty, vte) in [
+            (&b"\x1b[J"[..], Some(0), Some(0)),
+            (b"\x1b[2J", Some(2), Some(2)),
+            (b"\x1b[02J", Some(2), Some(2)),
+            (b"\x1b[3;J", Some(3), Some(3)),
+            (b"\x1b[2;J", Some(2), Some(2)),
+            (b"\x1b[;2J", None, Some(0)),
+            (b"\x1b[3;5J", None, Some(3)),
+            (b"\x1b[2:5J", None, Some(2)),
+            (b"\x1b[?2J", Some(2), None),
+            (b"\x1b[?3J", Some(3), None),
+            (b"\x1b[>2J", None, None),
+            (b"\x1b[2?J", None, None),
+            (b"\x1b[2 J", None, None),
+            (b"\x1b[ 2J", None, None),
+            (b"\x1b[2\n\nJ", Some(2), Some(2)),
+            (b"\x1b[4294967298J", Some(u16::MAX), Some(u16::MAX)),
+        ] {
+            let found = sequences(bytes);
+            assert_eq!(found.len(), 1, "{bytes:?}");
+            assert_eq!((found[0].3, found[0].4), (ghostty, vte), "{bytes:?}");
+        }
     }
 
     #[test]
     fn eight_bit_controls_act_only_inside_sequences() {
         // ESC 0x9B starts a control sequence; so does 0x9B inside one.
-        assert_eq!(steps(true, b"\x1b\x9b3J")[2], (3, csi(b'J', None, Some(3))));
-        assert_eq!(steps(true, b"\x1b[1\x9b2J")[2], (5, csi(b'J', None, Some(2))));
+        assert_eq!(sequences(b"\x1b\x9b3J"), vec![(3, b'J', None, Some(3), None)]);
+        // vte ignores the 0x9B and reads `CSI 12 J`.
+        assert_eq!(sequences(b"\x1b[1\x9b2J"), vec![(5, b'J', None, Some(2), Some(12))]);
         // Inside an APC string 0x9B ends it and starts a control sequence.
-        assert_eq!(steps(true, b"\x1b_G\x9b2J")[2], (5, csi(b'J', None, Some(2))));
+        assert_eq!(sequences(b"\x1b_G\x9b2J"), vec![(5, b'J', None, Some(2), None)]);
         // In the ground state and inside OSC or DCS data they are data.
-        assert!(steps(true, b"\x9b2J").is_empty());
-        assert_eq!(steps(true, b"\x1b]0;\x9b2J"), vec![(0, Step::Started)]);
-        assert_eq!(steps(true, b"\x1bPq\x9b2J"), vec![(0, Step::Started)]);
+        assert!(sequences(b"\x9b2J").is_empty());
+        assert!(sequences(b"\x1b]0;\x9b2J").is_empty());
+        assert!(sequences(b"\x1bPq\x9b2J").is_empty());
         // A DCS header still honours them.
-        assert_eq!(steps(true, b"\x1bP1\x9b2J")[2], (5, csi(b'J', None, Some(2))));
-        // Without the switch they are ignored everywhere.
-        assert_eq!(steps(false, b"\x1b\x9b3J"), vec![(0, Step::Started), (2, Step::Esc(b'3'))]);
-        assert_eq!(steps(false, b"\x1b_G\x9b2J"), vec![(0, Step::Started)]);
+        assert_eq!(sequences(b"\x1bP1\x9b2J"), vec![(5, b'J', None, Some(2), None)]);
+        // Without them (vte) these are other sequences or text.
+        assert_eq!(steps(VTE, b"\x1b\x9b3J"), vec![(0, Step::Started), (2, Step::Esc(b'3'))]);
+        assert_eq!(steps(VTE, b"\x1b_G\x9b2J"), vec![(0, Step::Started)]);
     }
 
     #[test]
     fn strings_end_at_their_terminators() {
-        let mut follower = Follower::new(true);
+        let mut follower = Follower::new(GHOSTTY);
         for &byte in b"\x1b]0;title\x07" {
             follower.step(byte);
         }
@@ -288,5 +482,15 @@ mod tests {
         assert!(!follower.at_ground() && follower.passive(), "BEL does not end DCS data");
         follower.step(CAN);
         assert!(follower.at_ground());
+    }
+
+    #[test]
+    fn the_text_after_a_sequence_starts_where_the_parser_is_back_in_ground() {
+        let start = |piece: &[u8]| text_start(&mut Follower::new(GHOSTTY), piece);
+        assert_eq!(start(b"\x1b[?3htext"), 5);
+        assert_eq!(start(b"\x1b[?3h"), 5);
+        assert_eq!(start(b"\x1b[?3"), 4);
+        assert_eq!(start(b"text"), 0);
+        assert_eq!(start(b"\x1b]0;t\x07x"), 6);
     }
 }

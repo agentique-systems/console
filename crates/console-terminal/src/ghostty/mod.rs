@@ -47,7 +47,7 @@ use std::mem;
 use std::ptr;
 
 use self::layout::{CellLayout, Content, Width};
-use crate::parse::{ESC, Follower, Step, is_c1};
+use crate::parse::{Csi, ESC, Follower, ParserDialect, Step, is_c1};
 use crate::screen::{
     Attrs, Color, CursorShape, CursorState, MAX_COLS, MAX_PENDING_BYTES, MAX_PENDING_ROWS, Modes,
     MouseEncoding, MouseTracking, Row, RowBuilder, ScreenError, ScreenOptions, Scrolled, Style,
@@ -75,26 +75,37 @@ const HARVEST_BATCH: usize = 1024;
 /// piece holds at most one `ESC`, at its start (`next_piece`), so once the parser is back in
 /// the ground state the rest of the piece is text.
 ///
-/// For such a piece, returns how many of its bytes come before that text, so that the text is
+/// For such a piece, returns where the text after the sequence starts, so that the text is
 /// written after the backend has acted on the sequence (a DECCOLM's text must not be printed at
 /// the width the backend is about to undo).
-fn may_change_scrollback(parse: &mut Follower, piece: &[u8]) -> Option<usize> {
+fn may_change_scrollback(parse: &mut Follower, piece: &[u8]) -> Option<Hazard> {
     let mut hazard = false;
+    let mut modes = None;
     for (index, &byte) in piece.iter().enumerate() {
         if parse.at_ground() && byte != ESC {
-            return hazard.then_some(index);
+            return hazard.then_some(Hazard { text_start: index, modes });
         }
         hazard |= !parse.at_ground() && is_c1(byte);
         hazard |= match parse.step(byte) {
             Step::Esc(last) => last == b'c',
             Step::Csi(csi) => {
+                modes = csi.private_mode().then_some(csi);
                 matches!(csi.last, b'J' | b'h' | b'l')
                     || (csi.last == b'r' && csi.marker == Some(b'?'))
             }
             Step::None | Step::Started => false,
         };
     }
-    hazard.then_some(piece.len())
+    hazard.then_some(Hazard { text_start: piece.len(), modes })
+}
+
+/// A piece that may change the scrollback, the active screen, or the size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Hazard {
+    /// Where the text after the sequence starts.
+    text_start: usize,
+    /// The sequence, if it sets, resets, or restores private modes: it may be DECCOLM.
+    modes: Option<Csi>,
 }
 
 /// Kitty graphics image storage in the library, in bytes: none, which turns the protocol off in
@@ -244,10 +255,22 @@ pub struct GhosttyScreen {
     /// Tests: read every scrolled row cell by cell as well and require the same result.
     #[cfg(test)]
     check_bulk: bool,
+    /// The library erased the primary screen by itself (DECCOLM) since the last
+    /// `take_display_erased`.
+    display_erased: bool,
     /// Tests: start a new render state after the library is resized (always on outside tests).
     #[cfg(test)]
     fresh_render_on_resize: bool,
+    /// Tests: write a piece whole, as round 4 did (`ROUND4_RESIZE`).
+    #[cfg(test)]
+    round4_resize: bool,
 }
+
+/// Tests: an environment variable that turns off what the Linux round changed around resizes
+/// (the new render state after a resize, writing a sequence before its text), to replay the
+/// round-4 behaviour under Valgrind (`cargo xtask vt --memcheck`).
+#[cfg(test)]
+pub(crate) const ROUND4_RESIZE: &str = "CONSOLE_VT_TEST_ROUND4_RESIZE";
 
 impl fmt::Debug for GhosttyScreen {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1039,13 +1062,16 @@ impl GhosttyScreen {
             layout,
             cols,
             rows,
-            parse: Follower::new(Self::EIGHT_BIT_CONTROLS),
+            parse: Follower::new(Self::PARSER),
             scrolled: Vec::new(),
             scrolled_bytes: 0,
+            display_erased: false,
             #[cfg(test)]
             check_bulk: false,
             #[cfg(test)]
-            fresh_render_on_resize: true,
+            fresh_render_on_resize: std::env::var_os(ROUND4_RESIZE).is_none(),
+            #[cfg(test)]
+            round4_resize: std::env::var_os(ROUND4_RESIZE).is_some(),
         };
         let userdata = screen.sink;
         let write_pty: ffi::WritePtyFn = on_write_pty;
@@ -1088,7 +1114,7 @@ impl GhosttyScreen {
 }
 
 impl VtScreen for GhosttyScreen {
-    const EIGHT_BIT_CONTROLS: bool = true;
+    const PARSER: ParserDialect = ParserDialect::Ghostty;
 
     fn new(cols: u16, rows: u16, _options: ScreenOptions) -> Result<Self, ScreenError> {
         Self::create(cols, rows, ptr::null())
@@ -1112,10 +1138,23 @@ impl VtScreen for GhosttyScreen {
             if hazard.is_some() && waiting > 0 {
                 self.harvest();
             }
-            let (sequence, text) = piece.split_at(hazard.unwrap_or(0));
+            #[cfg(test)]
+            let hazard = hazard.map(|hazard| Hazard {
+                text_start: if self.round4_resize { piece.len() } else { hazard.text_start },
+                ..hazard
+            });
+            let (sequence, text) = piece.split_at(hazard.map_or(0, |hazard| hazard.text_start));
+            let modes = hazard.and_then(|hazard| hazard.modes);
+            let allowed_before = modes.is_some() && self.mode(40);
             self.write(sequence);
             if hazard.is_some() {
                 self.keep_size();
+            }
+            if modes.is_some_and(|csi| csi.deccolm_runs(allowed_before, self.mode(40))) {
+                // The caller marks the erase before the text that follows it.
+                self.display_erased = true;
+                consumed += sequence.len();
+                break;
             }
             self.write(text);
             consumed += piece.len();
@@ -1242,6 +1281,10 @@ impl VtScreen for GhosttyScreen {
         self.set(ffi::opt::MODE, &config);
         self.changed();
     }
+
+    fn take_display_erased(&mut self) -> bool {
+        mem::take(&mut self.display_erased)
+    }
 }
 
 #[cfg(test)]
@@ -1266,13 +1309,45 @@ mod tests {
 
     /// Whether each piece, fed in order, may change the scrollback.
     fn hazards(pieces: &[&[u8]]) -> Vec<bool> {
-        let mut parse = Follower::new(true);
+        let mut parse = Follower::new(ParserDialect::Ghostty);
         pieces.iter().map(|piece| may_change_scrollback(&mut parse, piece).is_some()).collect()
+    }
+
+    /// DECCOLM is recognized from the followed parameters, whichever write they came in.
+    #[test]
+    fn deccolm_runs_only_where_mode_40_allows_it() {
+        let runs = |parts: &[&[u8]], before: bool, after: bool| {
+            let mut parse = Follower::new(ParserDialect::Ghostty);
+            let csi = parts
+                .iter()
+                .flat_map(|part| part.iter())
+                .find_map(|&byte| match parse.step(byte) {
+                    Step::Csi(csi) => Some(csi),
+                    _ => None,
+                })
+                .unwrap();
+            csi.deccolm_runs(before, after)
+        };
+        assert!(runs(&[b"\x1b[?3h"], true, true));
+        assert!(runs(&[b"\x1b[?3l"], true, true));
+        assert!(runs(&[b"\x1b[?", b"3h"], true, true), "split across writes");
+        assert!(!runs(&[b"\x1b[?3h"], false, false));
+        assert!(runs(&[b"\x1b[?40;3h"], false, true), "40 set before 3");
+        assert!(!runs(&[b"\x1b[?3;40h"], false, true), "40 set after 3");
+        assert!(!runs(&[b"\x1b[?40;3l"], true, false), "40 reset before 3");
+        assert!(runs(&[b"\x1b[?40;3r"], false, true), "40 restored, then 3");
+        assert!(runs(&[b"\x1b\x9b?6;3h"], true, true), "8-bit introducer");
+        assert!(!runs(&[b"\x1b[?30h"], true, true));
+        assert!(!runs(&[b"\x1b[?1049h"], true, true));
+        assert!(!runs(&[b"\x1b[3h"], true, true), "not a private mode");
     }
 
     #[test]
     fn the_text_after_a_sequence_that_changes_the_size_is_written_after_it() {
-        let end = |piece: &[u8]| may_change_scrollback(&mut Follower::new(true), piece);
+        let end = |piece: &[u8]| {
+            may_change_scrollback(&mut Follower::new(ParserDialect::Ghostty), piece)
+                .map(|hazard| hazard.text_start)
+        };
         assert_eq!(end(b"\x1b[?3htext"), Some(5));
         assert_eq!(end(b"\x1b[?3h"), Some(5));
         assert_eq!(end(b"\x1b[?3"), None, "no final byte yet: the next piece decides");

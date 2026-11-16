@@ -59,6 +59,7 @@ pub use crate::alacritty::AlacrittyScreen;
 pub use crate::emulator::{Emulator, MAX_LINE_BYTES, OutputEvent, OutputLine, ScreenUpdate};
 #[cfg(feature = "ghostty")]
 pub use crate::ghostty::{GhosttyScreen, LibraryMemory};
+pub use crate::parse::ParserDialect;
 pub use crate::scanner::{
     CONSOLE_OSC, Chunk, Feed, Marker, MarkerScanner, MarkerSource, Osc133Kind, SCAN_OVERHEAD,
     ScanLimits, Tail,

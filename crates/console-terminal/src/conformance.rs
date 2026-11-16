@@ -10,6 +10,7 @@
 use proptest::prelude::*;
 
 use crate::emulator::{Emulator, MAX_LINE_BYTES, OutputEvent, OutputLine};
+use crate::parse::ParserDialect;
 use crate::screen::{
     Attrs, Color, CursorShape, FEED_PIECE, MAX_COLS, MAX_PENDING_ROWS, MAX_ROWS, MIN_COLS,
     MIN_ROWS, Modes, MouseEncoding, MouseTracking, Row, ScreenOptions, Style, StyleRun, VtScreen,
@@ -1252,7 +1253,11 @@ pub(crate) fn eight_bit_erases_are_recorded<S: VtScreen>() -> CaseResult {
     ensure_eq!(output(&mut s), strings(&["l0", "l1"]), "output before the erase");
     s.feed_all(b"\x1b\x9b2J");
     let erased = texts(&s).iter().all(String::is_empty);
-    ensure_eq!(erased, S::EIGHT_BIT_CONTROLS, "the library erases exactly when it says so");
+    ensure_eq!(
+        erased,
+        S::PARSER.eight_bit_controls(),
+        "the library erases exactly when it says so"
+    );
     let expected: &[&str] = if erased { &["<cleared>"] } else { &[] };
     ensure_eq!(output(&mut s), strings(expected), "a clear marker exactly when it erased");
 
@@ -1260,8 +1265,67 @@ pub(crate) fn eight_bit_erases_are_recorded<S: VtScreen>() -> CaseResult {
     let mut s = screen::<S>(10, 3)?;
     s.feed_all(b"l0\r\nl1\r\nl2\r\nl3\r\n\x1b[1\x9b3Jx");
     let expected: &[&str] =
-        if S::EIGHT_BIT_CONTROLS { &["l0", "l1", "<cleared>"] } else { &["l0", "l1"] };
+        if S::PARSER.eight_bit_controls() { &["l0", "l1", "<cleared>"] } else { &["l0", "l1"] };
     ensure_eq!(output(&mut s), strings(expected), "ED 3 after the rows that left before it");
+    Ok(())
+}
+
+/// Spec §5.3, §4.5 rule 1: a run that leaves the status line active (DECSASD 1, after which
+/// libghostty-vt discards printed text) does not blank the runs after it.
+pub(crate) fn finish_run_returns_to_the_main_display<S: VtScreen>() -> CaseResult {
+    let mut s = fed::<S>(10, 3, "out\x1b[1$}")?;
+    ensure_eq!(shape_of(&s.finish_run()), strings(&["out"]), "output of the run");
+    s.feed_all(b"next");
+    ensure_eq!(shape_of(&s.finish_run()), strings(&["next"]), "output of the next run");
+    Ok(())
+}
+
+/// Spec §5.3: control characters inside an erase sequence (`ESC [ 2 LF LF J`) act before the
+/// erase. The rows they scroll off are output, then the marker.
+pub(crate) fn controls_inside_an_erase_keep_their_rows<S: VtScreen>() -> CaseResult {
+    let mut s = fed::<S>(10, 3, "l0\r\nl1\r\nl2")?;
+    ensure!(s.take_output().is_empty(), "nothing left the screen yet");
+    s.feed_all(b"\x1b[2\n\nJ");
+    ensure_eq!(output(&mut s), strings(&["l0", "l1", "<cleared>"]), "rows, then the marker");
+    ensure_eq!(texts(&s), strings(&["", "", ""]), "the screen is erased");
+    Ok(())
+}
+
+/// Spec §5.3: a clear marker is recorded exactly for the erases the library performs, read with
+/// its own parameter rules (`CSI 2;J`, `CSI ?2J`, `CSI 2;5J`, `CSI 2:J`, ...).
+pub(crate) fn erase_markers_follow_the_librarys_parameter_rules<S: VtScreen>() -> CaseResult {
+    for sequence in ["\x1b[2;J", "\x1b[?2J", "\x1b[2;5J", "\x1b[;2J", "\x1b[2:J", "\x1b[02J"] {
+        let mut s = fed::<S>(10, 3, "l0\r\nl1\r\nl2")?;
+        drop(s.take_output());
+        s.feed_all(sequence.as_bytes());
+        let erased = texts(&s).iter().all(String::is_empty);
+        let expected: &[&str] = if erased { &["<cleared>"] } else { &[] };
+        ensure_eq!(output(&mut s), strings(expected), "{sequence:?} (erased: {erased})");
+    }
+    // ED 3 leaves the screen alone; the marker follows the library's rule.
+    for (sequence, ghostty, vte) in
+        [("\x1b[3;J", true, true), ("\x1b[?3J", true, false), ("\x1b[3;5J", false, true)]
+    {
+        let mut s = fed::<S>(10, 3, "l0")?;
+        s.feed_all(sequence.as_bytes());
+        let marked = if S::PARSER == ParserDialect::Ghostty { ghostty } else { vte };
+        let expected: &[&str] = if marked { &["<cleared>"] } else { &[] };
+        ensure_eq!(output(&mut s), strings(expected), "{sequence:?}");
+    }
+    Ok(())
+}
+
+/// Spec §5.3: the erase DECCOLM performs (`CSI ? 3 h` with mode 40 set) is marked like ED 2,
+/// after the rows that left before it and before the rows of the text after it.
+pub(crate) fn deccolm_erase_is_marked<S: VtScreen>() -> CaseResult {
+    let mut s = fed::<S>(10, 3, "l0\r\nl1\r\nl2\r\nl3\r\n")?;
+    ensure_eq!(output(&mut s), strings(&["l0", "l1"]), "output before DECCOLM");
+    s.feed_all(b"\x1b[?40h\x1b[?3hm0\r\nm1\r\nm2\r\nm3\r\n");
+    ensure_eq!(
+        output(&mut s),
+        strings(&["<cleared>", "m0", "m1"]),
+        "the marker, then the rows after it"
+    );
     Ok(())
 }
 
@@ -1657,6 +1721,10 @@ fn vt_fragment() -> impl Strategy<Value = Vec<u8>> {
             b"\x1b[?1049s", b"\x1b[?1049r", b"\x1b[?47;6r", b"\x1b[?3;6;40r", b"\x1bV", b"\x1bW",
             b"\x1b[1\"q", b"\x1b[0\"q", b"\x1b[?2J", b"\x1b[?6h", b"\x1b[2;5r", b"\x1b[3;8s",
             b"\x1b[?40h\x1b[?3h", b"\x1b[?40h\x1b[?3l",
+            // The status line (DECSASD), erases with control characters and the libraries'
+            // parameter rules.
+            b"\x1b[1$}", b"\x1b[0$}", b"\x1b[2\n\nJ", b"\x1b[3;J", b"\x1b[2;J", b"\x1b[?3J",
+            b"\x1b[2:J", b"\x1b[3;5J", b"\x1b[;2J",
         ])
         .prop_map(<[u8]>::to_vec),
         2 => proptest::collection::vec(any::<u8>(), 0..8),
@@ -1904,7 +1972,11 @@ macro_rules! with_cases {
             finish_run_clears_protected_cells,
             finish_run_resets_origin_mode,
             finish_run_leaves_the_alternate_screen,
+            finish_run_returns_to_the_main_display,
             eight_bit_erases_are_recorded,
+            controls_inside_an_erase_keep_their_rows,
+            erase_markers_follow_the_librarys_parameter_rules,
+            deccolm_erase_is_marked,
             program_cannot_change_the_size,
             long_lines_are_output_in_parts,
             long_rows_are_output_in_parts,

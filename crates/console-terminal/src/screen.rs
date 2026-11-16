@@ -6,6 +6,8 @@
 
 use std::fmt;
 
+use crate::parse::ParserDialect;
+
 /// Smallest supported screen width in cells. Smaller requests are raised to this value.
 pub const MIN_COLS: u16 = 2;
 
@@ -408,11 +410,10 @@ pub struct Scrolled {
 ///   answers a query with text the program could set, in particular not title reports
 ///   (`CSI 21 t`, `CSI 20 t`) and not clipboard reads (spec §13.2).
 pub trait VtScreen {
-    /// Whether the library acts on an 8-bit C1 control (0x80–0x9F) inside an escape sequence,
-    /// a control sequence, or a control string, as the DEC parser does (0x9B starts a control
-    /// sequence). In the ground state both libraries decode UTF-8, and such bytes are text.
-    /// The emulator adapter follows this when it looks for erases.
-    const EIGHT_BIT_CONTROLS: bool = false;
+    /// Whose escape-sequence parser the library uses: whether 8-bit C1 controls act inside
+    /// sequences, and how `CSI … J` reads its parameters. The emulator adapter follows it when
+    /// it looks for erases, so that it marks exactly the erases the library performs.
+    const PARSER: ParserDialect;
 
     /// Creates a blank screen with the cursor at the top left.
     fn new(cols: u16, rows: u16, options: ScreenOptions) -> Result<Self, ScreenError>
@@ -442,7 +443,9 @@ pub trait VtScreen {
     /// # Ok::<(), console_terminal::ScreenError>(())
     /// ```
     ///
-    /// A call with non-empty input always consumes at least one piece.
+    /// It also returns right after a sequence with which the library erased the primary screen
+    /// by itself ([`take_display_erased`](VtScreen::take_display_erased)). A call with non-empty
+    /// input always consumes something.
     ///
     /// **Bound.** With that loop, at most `MAX_PENDING_ROWS - 1` rows plus the rows of one
     /// piece are ever waiting. One piece scrolls at most [`FEED_PIECE`] rows with its text,
@@ -489,4 +492,11 @@ pub trait VtScreen {
 
     /// Ends an open synchronized update, for the daemon's 150 ms timeout (spec §5.5 item 7).
     fn end_synchronized_update(&mut self);
+
+    /// Takes whether the library erased the primary screen as part of another operation since
+    /// the last call: DECCOLM (`CSI ? 3 h`/`l` where the library carries it out). `feed` returns
+    /// right after such a sequence, so that the caller can mark the erase at its position.
+    fn take_display_erased(&mut self) -> bool {
+        false
+    }
 }
