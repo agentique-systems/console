@@ -385,6 +385,17 @@ __ck_next() {
         else
           __ck_pre="__ck_status $__ck_last; "
         fi
+        # The run's status is kept by a last line of the kernel's own, so that the eval itself
+        # ends with 0: under errexit a non-zero status of the eval would end the shell even
+        # when the failing command was one errexit ignores (`! true`), which typed at a prompt
+        # does not. A real failure still ends the shell under errexit, as typed. (Not after a
+        # text that ends in a backslash, which would join the line to it.)
+        if [[ $__ck_text == *\\ ]]; then
+          __ck_post=
+        else
+          __ck_post=$'\n''__ck_rc=$?'
+        fi
+        __ck_rc=
         builtin return 0
         ;;
       complete)
@@ -428,6 +439,7 @@ __ck_last=0
 __ck_hook_status=0
 __ck_finish_status=0
 __ck_pre=
+__ck_post=
 __ck_user_flags=$-
 __ck_user_pc=()
 # The loop, PROMPT_COMMAND's first entry. It runs only while descriptor 63 is open: so it does
@@ -444,11 +456,12 @@ __ck_user_pc=()
 #    own re-entry guard (__bp_inside_preexec) is set while the kernel takes the trap.
 # 3. __ck_next: the end marker, hello, then the host's requests until a Run.
 # 4. The run, channel closed: the user's SIGINT disposition and DEBUG trap, then the text with
-#    the previous status as $? (__ck_pre; see __ck_next). Its eval is a piece of PROMPT_COMMAND of its own (bash-preexec
+#    the previous status as $? (__ck_pre) and a last line that keeps its status (__ck_post,
+#    __ck_rc; see __ck_next). Its eval is a piece of PROMPT_COMMAND of its own (bash-preexec
 #    ignores a command that equals a piece of PROMPT_COMMAND).
 # The status a Ctrl-C left is taken first (__ck_s): the loop's own commands would reset $?.
 # An outer loop restarts the inner one when a run's `break` leaves it.
-__ck_loop=$'__ck_s=$?; if { : >&63; } 2>/dev/null; then while :; do\nwhile { __ck_guard "${__ck_s:-$?}"; builtin unset __ck_s; __ck_t=$(builtin trap -p DEBUG); builtin trap - DEBUG; __ck_guard_debug; } 62<&- 63>&-\n{ if __ck_hooks_due; then __bp_inside_preexec=1; __ck_int_user; for __ck_entry in "${__ck_user_pc[@]}"; do __ck_status "$__ck_hook_status"; builtin eval -- "$__ck_entry"; done; __ck_int_kernel; __ck_t=$(builtin trap -p DEBUG); builtin trap - DEBUG; __ck_guard_debug; __ck_keep_loop; fi; } 62<&- 63>&-\n__ck_next; do\n{ __ck_int_user; __ck_debug_on && builtin eval -- "$__ck_pre$__ck_text"; } 62<&- 63>&-\ndone\ndone; fi'
+__ck_loop=$'__ck_s=$?; if { : >&63; } 2>/dev/null; then while :; do\nwhile { __ck_guard "${__ck_rc:-${__ck_s:-$?}}"; builtin unset __ck_s __ck_rc; __ck_t=$(builtin trap -p DEBUG); builtin trap - DEBUG; __ck_guard_debug; } 62<&- 63>&-\n{ if __ck_hooks_due; then __bp_inside_preexec=1; __ck_int_user; for __ck_entry in "${__ck_user_pc[@]}"; do __ck_status "$__ck_hook_status"; builtin eval -- "$__ck_entry"; done; __ck_int_kernel; __ck_t=$(builtin trap -p DEBUG); builtin trap - DEBUG; __ck_guard_debug; __ck_keep_loop; fi; } 62<&- 63>&-\n__ck_next; do\n{ __ck_int_user; __ck_debug_on && builtin eval -- "$__ck_pre$__ck_text$__ck_post"; } 62<&- 63>&-\ndone\ndone; fi'
 __ck_keep_loop
 
 if [[ -n $__ck_aliases ]]; then \builtin shopt -s expand_aliases; fi

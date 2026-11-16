@@ -628,8 +628,13 @@ output.** Further, on the builder:
    "Round 5 results".
 2. **bash `set -e`:** the kernel gave a run the previous status as `$?` by running a command
    that returns it; under errexit a non-zero status ended the shell. Under errexit (and for
-   empty text, item 9) the kernel no longer does that. Test: `set -e`, `! true` (status 1,
-   ignored by errexit), then a run works.
+   empty text, item 9) the kernel no longer does that. The test then found a second cause: the
+   `eval` that runs the text is judged by errexit by its own status, so any non-zero run ended
+   the shell, also `! true`, which errexit ignores when typed. The text now gets a last line of
+   the kernel's own that keeps its status (`__ck_rc=$?`), so the `eval` ends with 0; a real
+   failure (`false`) still ends the shell under errexit, as typed. Remaining difference: under
+   errexit, text that does not parse ends the shell (the `eval` returns 2). Test: `set -e`,
+   `! true` (status 1), then a run works.
 3. **zsh `HIST_VERIFY`** (oh-my-zsh sets it): with it, a run with a history expansion (`!!`)
    went back into the line editor instead of running. `zle-line-finish` (which runs after the
    line is accepted and before zsh expands it) turns it off, and the first `precmd` function
@@ -676,7 +681,7 @@ output.** Further, on the builder:
   function ends that request without a reply (the host sees `ready`); `PS0` is never shown;
   `HISTCONTROL=ignoredups`/`erasedups` and `HISTIGNORE` are not applied (`ignorespace` is);
   `break 2` in a run would leave the loop; under `set -e` a run does not see the previous run's
-  status as `$?` (setting it would end the shell); bash runs `PROMPT_COMMAND` with `interactive` cleared
+  status as `$?` (setting it would end the shell), and text that does not parse ends the shell; bash runs `PROMPT_COMMAND` with `interactive` cleared
   internally (no "There are stopped jobs" warning on `exit`); when bash prints job notifications
   ("[1]+ Done") inside the loop was not observed (no test; EC2).
 * **zsh:** incomplete text ends with exit 1; no `complete` (item 11); ZLE's display of the
