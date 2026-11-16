@@ -10,6 +10,7 @@ mod harness;
 mod msys;
 mod probe;
 mod suite;
+mod tools;
 
 /// Instantiates every test of the suite for the shell that `$find` finds.
 macro_rules! contract {
@@ -48,6 +49,12 @@ macro_rules! contract {
                 the_loop_survives_runs_that_replace_its_parts,
                 user_traps_and_the_channel,
                 text_round_trips_exactly,
+                user_hook_output_belongs_to_the_run,
+                a_run_that_sets_the_prompt,
+                bash_preexec_sees_each_run,
+                prompt_frameworks,
+                heavy_and_strict_bash_configuration,
+                execution_policies,
                 optional_requests,
                 real_configuration_starts,
                 m05_submit_to_running

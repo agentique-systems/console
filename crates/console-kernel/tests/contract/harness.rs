@@ -53,6 +53,8 @@ pub struct Shell {
     /// Test only: a native relay (console-pty's `pty-fixture relay`) that carries the channel
     /// for a shell that cannot open inherited handles itself (Git Bash). Not a product path.
     pub relay: Option<PathBuf>,
+    /// Variables this shell needs in its environment (a PowerShell the test installed).
+    pub env: Vec<(String, String)>,
 }
 
 impl Shell {
@@ -75,10 +77,22 @@ impl Shell {
                 path.is_file().then_some(path)
             }
             ShellKind::WindowsPowerShell => None,
+            // A disposable builder without PowerShell gets the pinned release (crate::tools).
+            ShellKind::Pwsh if !windows() => {
+                on_path("pwsh").or_else(|| crate::tools::builder().then(crate::tools::pwsh)?)
+            }
             other => on_path(other.name()),
         };
+        let mut env = Vec::new();
+        if kind == ShellKind::Pwsh && !windows() && !crate::tools::has_icu() {
+            // .NET needs ICU for culture data; without it PowerShell does not start.
+            eprintln!(
+                "note: no libicu on this machine; PowerShell runs with invariant globalization"
+            );
+            env.push(("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT".into(), "1".into()));
+        }
         match found {
-            Some(program) => Some(Shell { kind, program, relay: None }),
+            Some(program) => Some(Shell { kind, program, relay: None, env }),
             None => {
                 eprintln!("SKIP {test}: {} is not installed on this machine", kind.name());
                 None
@@ -90,7 +104,7 @@ impl Shell {
     pub fn git_bash() -> Option<Shell> {
         let program = PathBuf::from("C:\\Program Files\\Git\\bin\\bash.exe");
         if windows() && program.is_file() {
-            Some(Shell { kind: ShellKind::Bash, program, relay: None })
+            Some(Shell { kind: ShellKind::Bash, program, relay: None, env: Vec::new() })
         } else {
             eprintln!("SKIP: Git Bash is not installed on this machine");
             None
@@ -100,11 +114,20 @@ impl Shell {
     /// Test only: Git Bash running `kernel.bash` with the channel carried by the test relay,
     /// which exercises the bash kernel's own logic on this machine (bash 5.2, MSYS2). Needs a
     /// `pty-fixture.exe` that knows `relay`, named by `CK_TEST_RELAY_FIXTURE` (the build
-    /// directory is shared by several checkouts, so a copy is the dependable way).
+    /// directory is shared by several checkouts, so a copy is the dependable way), or `auto`
+    /// for the one next to this test's build directory (a builder of its own: built when
+    /// console-pty is among the packages under test).
     pub fn git_bash_through_test_relay() -> Option<Shell> {
         let mut shell = Shell::git_bash()?;
         let fixture = std::env::var_os("CK_TEST_RELAY_FIXTURE")
-            .map(PathBuf::from)
+            .and_then(|name| {
+                if name == "auto" {
+                    let exe = std::env::current_exe().ok()?;
+                    Some(exe.parent()?.parent()?.join("pty-fixture.exe"))
+                } else {
+                    Some(PathBuf::from(name))
+                }
+            })
             .filter(|path| path.is_file());
         let Some(fixture) = fixture else {
             eprintln!("SKIP: CK_TEST_RELAY_FIXTURE does not name a pty-fixture.exe");
@@ -137,9 +160,15 @@ fn on_path(name: &str) -> Option<PathBuf> {
 }
 
 /// The pseudoterminal backend: the pinned ConPTY on Windows (skipped with a reason when it is
-/// not installed), the POSIX pty elsewhere.
+/// not installed), the POSIX pty elsewhere. `CK_CONPTY=inbox` chooses the ConPTY that ships
+/// with Windows instead (an EC2 builder has no pinned build; spec §11.2 fallback).
 pub fn backend() -> Option<PtyBackend> {
-    match PtyBackend::native_default() {
+    let chosen = if std::env::var_os("CK_CONPTY").is_some_and(|v| v == "inbox") {
+        PtyBackend::os_builtin()
+    } else {
+        PtyBackend::native_default()
+    };
+    match chosen {
         Ok(backend) => Some(backend),
         Err(error) => {
             let thread = std::thread::current();
@@ -285,11 +314,13 @@ pub struct Options<'a> {
     pub setup: &'a dyn Fn(&Path),
     /// Extra arguments of the launch spec.
     pub args: Vec<String>,
+    /// Extra variables for the session's environment.
+    pub env: Vec<(String, String)>,
 }
 
 impl Default for Options<'_> {
     fn default() -> Self {
-        Options { home: Home::Hermetic, setup: &|_| {}, args: Vec::new() }
+        Options { home: Home::Hermetic, setup: &|_| {}, args: Vec::new(), env: Vec::new() }
     }
 }
 
@@ -326,7 +357,12 @@ fn environment(home: Option<&Path>) -> Vec<(String, String)> {
                     | "TERM_PROGRAM"
             )
             || (home.is_some()
-                && matches!(upper.as_str(), "HOME" | "USERPROFILE" | "APPDATA" | "LOCALAPPDATA"))
+                && (matches!(upper.as_str(), "HOME" | "USERPROFILE" | "APPDATA" | "LOCALAPPDATA")
+                    || upper.starts_with("XDG_CONFIG")
+                    || matches!(
+                        upper.as_str(),
+                        "XDG_DATA_HOME" | "XDG_CACHE_HOME" | "XDG_STATE_HOME"
+                    )))
     };
     let mut env: Vec<(String, String)> =
         std::env::vars().filter(|(name, _)| !dropped(name)).collect();
@@ -382,7 +418,9 @@ impl Kernel {
             env_overrides: Vec::new(),
             level: KernelLevel::Full,
         };
-        let base = environment((options.home == Home::Hermetic).then_some(home.as_path()));
+        let mut base = environment((options.home == Home::Hermetic).then_some(home.as_path()));
+        base.extend(shell.env.iter().cloned());
+        base.extend(options.env.iter().cloned());
         let mut plan = plan(&BootstrapRequest {
             spec: &spec,
             base_env: &base,

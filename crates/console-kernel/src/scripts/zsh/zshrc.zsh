@@ -46,6 +46,14 @@ if [[ -n $__ck_hello_token ]]; then
     if [[ ${precmd_functions[-1]-} != __ck_precmd ]]; then
       precmd_functions=(${precmd_functions:#__ck_precmd} __ck_precmd)
     fi
+    # The start marker comes before the user's preexec output: this function first.
+    if [[ ${preexec_functions[1]-} != __ck_preexec ]]; then
+      preexec_functions=(__ck_preexec ${preexec_functions:#__ck_preexec})
+    fi
+    # A run may define its own zle-line-init (a framework reloaded): the loop takes it back.
+    if [[ ${widgets[zle-line-init]-} != user:__ck_line_init ]]; then
+      zle -N zle-line-init __ck_line_init
+    fi
     if [[ -n $__ck_pending ]]; then
       # A run zsh accepted but never started (Ctrl-C between the two, or a line with nothing
       # to run): its start marker now; it ends below like any other.
@@ -74,7 +82,10 @@ if [[ -n $__ck_hello_token ]]; then
 
   # The kernel loop's read step.
   __ck_line_init() {
-    setopt localoptions noallexport
+    # SIGINT is ignored while the kernel waits and works here (restored when the widget
+    # returns): a late Ctrl-C must not cut it off between taking a Run and accepting it.
+    setopt localoptions noallexport localtraps
+    trap '' INT
     local line
     local -a f
     if [[ -n $PREBUFFER && -n $__ck_pending ]]; then
@@ -151,9 +162,9 @@ if [[ -n $__ck_hello_token ]]; then
     print -rn -- $'\e]7711;S;'"$__ck_run_id;$__ck_run_token;$n"$'\e\\'
   }
 
-  autoload -Uz add-zsh-hook
-  add-zsh-hook precmd __ck_precmd
-  add-zsh-hook preexec __ck_preexec
+  zmodload zsh/zleparameter 2>/dev/null
+  precmd_functions=(${precmd_functions:#__ck_precmd} __ck_precmd)
+  preexec_functions=(__ck_preexec ${preexec_functions:#__ck_preexec})
   zle -N zle-line-init __ck_line_init
   unsetopt PROMPT_SP PROMPT_CR 2>/dev/null
   PROMPT_EOL_MARK=''

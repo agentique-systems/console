@@ -138,6 +138,18 @@ pub fn type_ahead_is_discarded_and_counted(shell: &Shell, backend: &PtyBackend) 
         "ck_typed"
     };
     let next = kernel.run(&dialect.print_var(var));
+    if shell.kind == ShellKind::Fish {
+        // Known gap (K.md): fish's `read` has no timeout, so its kernel cannot drain the
+        // terminal before a run. Pinned so that a fix is seen; the kernel must go on working.
+        eprintln!(
+            "fish type-ahead (known gap): discarded {}, next run {:?}",
+            next.started.discarded,
+            next.text()
+        );
+        assert_eq!(next.started.discarded, 0);
+        assert_contains(&kernel.run(&dialect.echo("ck-after")), "ck-after");
+        return;
+    }
     assert_contains(&next, "unset");
     assert!(
         next.started.discarded >= (typed.len() as u64) - 1,
@@ -766,4 +778,333 @@ pub fn m05_submit_to_running(shell: &Shell, backend: &PtyBackend) {
         at(0.95),
         samples[samples.len() - 1]
     );
+}
+
+/// Starts `shell` with `files` (paths relative to the hermetic home, and their text) written
+/// into its home first.
+fn with_files(shell: &Shell, backend: &PtyBackend, files: &[(String, String)]) -> Kernel {
+    let setup = |home: &Path| {
+        for (relative, text) in files {
+            let path = home.join(relative);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+            std::fs::write(path, text).expect("startup file");
+        }
+    };
+    Kernel::start(shell, backend, &Options { setup: &setup, ..Options::default() })
+}
+
+/// What the terminal shows between the end of `first` and the start of `second`, without VT
+/// sequences: nothing, when the kernel draws no prompt and the hooks' output stays in runs.
+fn between(kernel: &Kernel, first: &Finished, second: &Finished) -> String {
+    let all = kernel.bytes();
+    visible(&all[first.output_to..second.started.output_from])
+}
+
+/// The prompt the kernel renders for `render-prompt`, if it can.
+fn rendered_prompt(kernel: &Kernel) -> Option<String> {
+    let ShellMessage::Hello { capabilities, .. } = kernel.hello.clone() else { unreachable!() };
+    if !capabilities.iter().any(|c| c == "render-prompt") {
+        return None;
+    }
+    let (reply, _) = kernel.request(&HostMessage::RenderPrompt { req: 41 });
+    let ShellMessage::Prompt { req: 41, text } = reply else { panic!("{reply:?}") };
+    Some(text)
+}
+
+/// Review items 5 and 7: what the user's own hooks print around a run (bash
+/// `PROMPT_COMMAND`, zsh `preexec`/`precmd`, fish `fish_preexec`/`fish_postexec`) lands
+/// between the run's markers, in order, and nothing shows between runs.
+pub fn user_hook_output_belongs_to_the_run(shell: &Shell, backend: &PtyBackend) {
+    let (file, text, before) = match shell.kind {
+        ShellKind::Bash => {
+            (".bashrc", "ck_pc() { echo ck-hook-after; }\nPROMPT_COMMAND=ck_pc\n", false)
+        }
+        ShellKind::Zsh => (
+            ".zshrc",
+            "ck_pre() { echo ck-hook-before; }\nck_post() { echo ck-hook-after; }\n\
+             preexec_functions+=(ck_pre)\nprecmd_functions+=(ck_post)\n",
+            true,
+        ),
+        ShellKind::Fish => (
+            ".config/fish/config.fish",
+            "function ck_pre --on-event fish_preexec; echo ck-hook-before; end\n\
+             function ck_post --on-event fish_postexec; echo ck-hook-after; end\n",
+            true,
+        ),
+        ShellKind::Pwsh | ShellKind::WindowsPowerShell => {
+            eprintln!("SKIP: PowerShell has no prompt hooks of its own");
+            return;
+        }
+    };
+    let dialect = Dialect(shell.kind);
+    let mut kernel = with_files(shell, backend, &[(file.into(), text.into())]);
+    let first = kernel.run(&dialect.echo("ck-body"));
+    let second = kernel.run(&dialect.echo("ck-body-2"));
+    for run in [&first, &second] {
+        let text = run.text();
+        let body = text.find("ck-body").unwrap_or_else(|| panic!("{text:?}"));
+        let after = text.find("ck-hook-after").unwrap_or_else(|| panic!("no after-hook: {text:?}"));
+        assert!(body < after, "{text:?}");
+        if before {
+            let pre =
+                text.find("ck-hook-before").unwrap_or_else(|| panic!("no before-hook: {text:?}"));
+            assert!(pre < body, "{text:?}");
+        }
+    }
+    let gap = between(&kernel, &first, &second);
+    assert!(gap.trim().is_empty(), "visible between runs: {gap:?}");
+}
+
+/// Review item 6: a run that sets the prompt (a theme's init does) never makes the prompt
+/// appear between later runs; `render-prompt` gives the new one.
+pub fn a_run_that_sets_the_prompt(shell: &Shell, backend: &PtyBackend) {
+    let dialect = Dialect(shell.kind);
+    let set = match shell.kind {
+        ShellKind::Pwsh | ShellKind::WindowsPowerShell => {
+            "function global:prompt { 'CKRUNPROMPT> ' }"
+        }
+        ShellKind::Bash => "PS1='CKRUNPROMPT$ '",
+        ShellKind::Zsh => "PS1='CKRUNPROMPT%# '",
+        ShellKind::Fish => "function fish_prompt; echo -n 'CKRUNPROMPT> '; end",
+    };
+    let mut kernel = hermetic(shell, backend);
+    kernel.run(set);
+    let first = kernel.run(&dialect.echo("ck-a"));
+    let second = kernel.run(&dialect.echo("ck-b"));
+    let all = kernel.bytes();
+    let later = visible(&all[first.started.output_from..]);
+    assert!(!later.contains("CKRUNPROMPT"), "the run's prompt was drawn: {}", kernel.dump());
+    assert_contains(&second, "ck-b");
+    if let Some(prompt) = rendered_prompt(&kernel) {
+        assert!(prompt.contains("CKRUNPROMPT"), "{prompt:?}");
+    }
+}
+
+/// Review item 1: bash-preexec (0.7.0, pinned) sees every run's text in `preexec` and its
+/// status in `precmd`, and a run sees the previous run's `$?`. Builder only (download).
+pub fn bash_preexec_sees_each_run(shell: &Shell, backend: &PtyBackend) {
+    if shell.kind != ShellKind::Bash {
+        eprintln!("SKIP: bash-preexec is for bash");
+        return;
+    }
+    let Some(script) = crate::tools::bash_preexec() else { return };
+    let rc = format!(
+        "source '{}'\npreexec() {{ echo \"ck-preexec:[$1]\"; }}\nprecmd() {{ echo \"ck-precmd:$?\"; }}\n",
+        script.display()
+    );
+    let mut kernel = with_files(shell, backend, &[(".bashrc".into(), rc)]);
+    let one = kernel.run("echo ck-one");
+    assert_contains(&one, "ck-preexec:[echo ck-one]");
+    assert_contains(&one, "ck-precmd:0");
+    let failed = kernel.run("false");
+    assert_eq!(failed.exit, Some(1));
+    assert_contains(&failed, "ck-preexec:[false]");
+    assert_contains(&failed, "ck-precmd:1");
+    let status = kernel.run("echo \"ck-status:$?\"");
+    assert_contains(&status, "ck-status:1");
+    assert_contains(&status, "ck-preexec:[echo \"ck-status:$?\"]");
+    let gap = between(&kernel, &failed, &status);
+    assert!(gap.trim().is_empty(), "visible between runs: {gap:?}");
+}
+
+/// Spec §19.2 Spike K, representative configurations: a prompt framework in the test's own
+/// home, as most users have one: starship (bash, fish, PowerShell on Linux), oh-my-zsh with its
+/// default theme and the git plugin (zsh), oh-my-posh with PSReadLine options (PowerShell on
+/// Windows). Runs, statuses, nothing visible between runs, the framework's prompt from
+/// `render-prompt`, completion. Builder only (downloads).
+pub fn prompt_frameworks(shell: &Shell, backend: &PtyBackend) {
+    let dialect = Dialect(shell.kind);
+    let powershell = matches!(shell.kind, ShellKind::Pwsh | ShellKind::WindowsPowerShell);
+    let (files, symbol): (Vec<(String, String)>, &str) = match shell.kind {
+        ShellKind::Bash => {
+            let Some(starship) = crate::tools::starship() else { return };
+            (
+                vec![(
+                    ".bashrc".into(),
+                    format!("eval \"$('{}' init bash)\"\n", starship.display()),
+                )],
+                "\u{276f}",
+            )
+        }
+        ShellKind::Fish => {
+            let Some(starship) = crate::tools::starship() else { return };
+            (
+                vec![(
+                    ".config/fish/config.fish".into(),
+                    format!("'{}' init fish | source\n", starship.display()),
+                )],
+                "\u{276f}",
+            )
+        }
+        ShellKind::Zsh => {
+            let Some(omz) = crate::tools::oh_my_zsh() else { return };
+            (
+                vec![(
+                    ".zshrc".into(),
+                    format!(
+                        "export ZSH='{}'\nZSH_THEME=robbyrussell\nplugins=(git)\nDISABLE_AUTO_UPDATE=true\n\
+                         zstyle ':omz:update' mode disabled\nsource \"$ZSH/oh-my-zsh.sh\"\n",
+                        omz.display()
+                    ),
+                )],
+                "\u{279c}",
+            )
+        }
+        ShellKind::Pwsh if !windows() => {
+            let Some(starship) = crate::tools::starship() else { return };
+            (
+                vec![(
+                    ".config/powershell/Microsoft.PowerShell_profile.ps1".into(),
+                    format!(
+                        "Invoke-Expression (& '{}' init powershell --print-full-init | Out-String)\n",
+                        starship.display()
+                    ),
+                )],
+                "\u{276f}",
+            )
+        }
+        _ => {
+            let Some(posh) = crate::tools::oh_my_posh() else { return };
+            let init = if shell.kind == ShellKind::Pwsh { "pwsh" } else { "powershell" };
+            let profile = crate::harness::powershell_profile(shell.kind, Path::new(""));
+            (
+                vec![(
+                    profile.display().to_string(),
+                    format!(
+                        "& '{}' init {init} | Invoke-Expression\n\
+                         Set-PSReadLineOption -EditMode Vi -BellStyle None\n\
+                         try {{ Set-PSReadLineOption -PredictionSource History }} catch {{ }}\n\
+                         Set-PSReadLineKeyHandler -Key Tab -Function MenuComplete\n",
+                        posh.display()
+                    ),
+                )],
+                "",
+            )
+        }
+    };
+    let mut kernel = with_files(shell, backend, &files);
+    eprintln!("{:?} start-up output: {:?}", shell.kind, visible(&kernel.startup));
+    let first = kernel.run(&dialect.echo("ck-framework"));
+    assert_contains(&first, "ck-framework");
+    assert_eq!(first.exit, Some(0));
+    let failing = kernel.run(&dialect.native_exit(3));
+    assert_eq!(failing.exit, Some(3), "{}", printable(&failing.output));
+    let third = kernel.run(&dialect.echo("ck-framework-2"));
+    assert_contains(&third, "ck-framework-2");
+    for (a, b) in [(&first, &failing), (&failing, &third)] {
+        let gap = between(&kernel, a, b);
+        assert!(gap.trim().is_empty(), "visible between runs: {gap:?}");
+    }
+    let prompt = rendered_prompt(&kernel);
+    eprintln!("{:?} framework prompt: {prompt:?}", shell.kind);
+    if let Some(prompt) = prompt {
+        assert!(!visible(prompt.as_bytes()).trim().is_empty(), "empty prompt");
+        assert!(prompt.contains(symbol), "{prompt:?}");
+    }
+    if powershell || matches!(shell.kind, ShellKind::Bash | ShellKind::Fish) {
+        let (prefix, full) = dialect.command_prefix();
+        let (reply, took) = kernel.request(&HostMessage::Complete {
+            req: 61,
+            before: prefix.into(),
+            after: String::new(),
+        });
+        let ShellMessage::Completions { items, .. } = reply else { panic!("{reply:?}") };
+        eprintln!("{:?} completion with the framework: {took:?}", shell.kind);
+        assert!(items.iter().any(|item| item == full), "{full} not in {items:?}");
+    }
+}
+
+/// Spec §19.2 Spike K, representative configurations: a heavy, strict bash configuration
+/// (Ubuntu's skeleton `.bashrc`, bash-completion, 300 aliases and functions, `set -o vi`,
+/// `HISTCONTROL=ignoreboth`, `histchars` unset, and `set -u` last). Review item 2: an unbound
+/// variable in a run ends only that run.
+pub fn heavy_and_strict_bash_configuration(shell: &Shell, backend: &PtyBackend) {
+    if shell.kind != ShellKind::Bash {
+        eprintln!("SKIP: a bash configuration");
+        return;
+    }
+    let mut rc = String::new();
+    if let Ok(skeleton) = std::fs::read_to_string("/etc/skel/.bashrc") {
+        rc.push_str(&skeleton);
+        rc.push('\n');
+    }
+    rc.push_str(
+        "if [ -f /usr/share/bash-completion/bash_completion ]; then . /usr/share/bash-completion/bash_completion; fi\n",
+    );
+    for i in 0..150 {
+        rc.push_str(&format!(
+            "alias ck-alias-{i}='echo alias-{i}'\nck_fn_{i}() {{ echo fn-{i}; }}\n"
+        ));
+    }
+    rc.push_str("set -o vi\nshopt -s histappend checkwinsize\nHISTCONTROL=ignoreboth\nunset histchars\nset -u\n");
+    let started = Instant::now();
+    let mut kernel = with_files(shell, backend, &[(".bashrc".into(), rc)]);
+    eprintln!("heavy .bashrc: hello after {:?}", started.elapsed());
+    assert_contains(&kernel.run("echo ck-heavy"), "ck-heavy");
+    assert_contains(&kernel.run("ck-alias-149"), "alias-149");
+    let unbound = kernel.run("echo \"$ck_not_set_anywhere\"");
+    assert!(
+        matches!(unbound.exit, Some(code) if code != 0),
+        "{:?} {}",
+        unbound.exit,
+        unbound.text()
+    );
+    assert!(unbound.text().contains("unbound variable"), "{}", unbound.text());
+    assert_contains(&kernel.run("echo ck-after-unbound"), "ck-after-unbound");
+    assert_eq!(kernel.run("false").exit, Some(1));
+    assert_contains(&kernel.run("echo \"ck-status:$?\""), "ck-status:1");
+    let (reply, _) = kernel.request(&HostMessage::Complete {
+        req: 71,
+        before: "ech".into(),
+        after: String::new(),
+    });
+    let ShellMessage::Completions { items, .. } = reply else { panic!("{reply:?}") };
+    assert!(items.iter().any(|item| item == "echo"), "{items:?}");
+    assert!(
+        kernel
+            .run("echo $- | grep -q u && echo ck-nounset-kept")
+            .text()
+            .contains("ck-nounset-kept")
+    );
+}
+
+/// Spec §4.4 item 9, §19.2 Spike K: both PowerShells start the kernel and run under the
+/// strictest execution policies, `Restricted` and `AllSigned`, with an unsigned profile that
+/// the policy refuses. Builder only: the test gives its own PowerShell a stricter process-scope
+/// policy, which COMMON.md forbids on the human's machine; the builder is disposable.
+pub fn execution_policies(shell: &Shell, backend: &PtyBackend) {
+    if !matches!(shell.kind, ShellKind::Pwsh | ShellKind::WindowsPowerShell) || !windows() {
+        eprintln!("SKIP: execution policies apply to PowerShell on Windows");
+        return;
+    }
+    if !crate::tools::builder() {
+        eprintln!("SKIP: a stricter policy is set only on a builder (CK_REMOTE_BUILDER=1)");
+        return;
+    }
+    let dialect = Dialect(shell.kind);
+    let policies: [(&str, Vec<(String, String)>); 2] = [
+        ("Restricted", vec![("PSExecutionPolicyPreference".into(), "Restricted".into())]),
+        ("AllSigned", vec![("PSExecutionPolicyPreference".into(), "AllSigned".into())]),
+    ];
+    for (policy, env) in policies {
+        let setup = |home: &Path| dialect.write_startup_file(home);
+        let mut kernel =
+            Kernel::start(shell, backend, &Options { setup: &setup, env, ..Options::default() });
+        let startup = visible(&kernel.startup);
+        eprintln!("{:?} under {policy}: start-up output {startup:?}", shell.kind);
+        assert!(!startup.contains("ck-startup-output"), "the profile ran under {policy}");
+        assert_contains(&kernel.run("Get-ExecutionPolicy"), policy);
+        assert_contains(&kernel.run("Write-Output 'ck-policy-ok'"), "ck-policy-ok");
+        assert_eq!(kernel.run(&dialect.native_exit(3)).exit, Some(3));
+        let (reply, _) =
+            kernel.request(&HostMessage::IsComplete { req: 81, text: "if (1) {".into() });
+        assert_eq!(reply, ShellMessage::Completeness { req: 81, state: Completeness::Incomplete });
+        let (reply, _) = kernel.request(&HostMessage::Complete {
+            req: 82,
+            before: "Get-ChildI".into(),
+            after: String::new(),
+        });
+        let ShellMessage::Completions { items, .. } = reply else { panic!("{reply:?}") };
+        assert!(items.iter().any(|item| item == "Get-ChildItem"), "{items:?}");
+    }
 }

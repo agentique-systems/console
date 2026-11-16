@@ -132,17 +132,35 @@ __ck_user_hooks() {
   done
 }
 
-# Keeps PROMPT_COMMAND the loop: a run that set it (a prompt theme's init) gave the user's
-# hook, which is kept with the others.
+# PROMPT_COMMAND is the loop first, then the user's entries. bash never reaches the entries
+# (the loop does not return; the kernel runs them itself, __ck_hooks), but user code sees them
+# and may change them, as typed commands and prompt frameworks do (bash-preexec rebuilds
+# PROMPT_COMMAND from its first prompt; starship keeps the old value and evaluates it from its
+# own hook, where the loop's text does nothing: it runs only at the top level). This takes
+# PROMPT_COMMAND as user code left it: its entries without the loop's text become
+# __ck_user_pc, and PROMPT_COMMAND is put back in that form (an array stays an array).
 __ck_keep_loop() {
+  builtin local -a now kept
+  builtin local entry
   if [[ $(builtin declare -p PROMPT_COMMAND 2>/dev/null) == 'declare -a'* ]]; then
-    if [[ ${PROMPT_COMMAND[0]-} != "$__ck_loop" || ${#PROMPT_COMMAND[@]} -ne 1 ]]; then
-      __ck_user_pc=("${PROMPT_COMMAND[@]}")
-      builtin unset PROMPT_COMMAND
-      PROMPT_COMMAND=$__ck_loop
-    fi
-  elif [[ ${PROMPT_COMMAND-} != "$__ck_loop" ]]; then
-    if [[ -n ${PROMPT_COMMAND-} ]]; then __ck_user_pc=("$PROMPT_COMMAND"); fi
+    now=("${PROMPT_COMMAND[@]}")
+  elif [[ -n ${PROMPT_COMMAND+x} ]]; then
+    now=("$PROMPT_COMMAND")
+  fi
+  kept=()
+  for entry in "${now[@]}"; do
+    entry=${entry//"$__ck_loop"/}
+    # What was joined to the loop with a separator starts with it now.
+    while [[ $entry == [[:space:]\;]* ]]; do entry=${entry:1}; done
+    if [[ -n $entry ]]; then kept+=("$entry"); fi
+  done
+  __ck_user_pc=("${kept[@]}")
+  builtin unset PROMPT_COMMAND
+  if (( ${#now[@]} > 1 )); then
+    PROMPT_COMMAND=("$__ck_loop" "${kept[@]}")
+  elif (( ${#kept[@]} == 1 )); then
+    PROMPT_COMMAND=$__ck_loop$'\n'${kept[0]}
+  else
     PROMPT_COMMAND=$__ck_loop
   fi
 }
@@ -158,17 +176,21 @@ __ck_keep_loop() {
 # and what the function does to it is undone on return. So it is read and removed only at the
 # top level (in the loop) or in a function entered without it (after a callee set it).
 
-# Gives the user's code the user's SIGINT disposition.
+# Gives the user's code the user's SIGINT disposition, and the user's allexport and nounset,
+# which the kernel turns off for its own code (__ck_next).
 __ck_int_user() {
   if [[ -n $__ck_user_int ]]; then builtin eval -- "$__ck_user_int"; else builtin trap - INT; fi
+  if [[ $__ck_user_flags == *a* ]]; then builtin set -a; fi
+  if [[ $__ck_user_flags == *u* ]]; then builtin set -u; fi
   __ck_in_user=1
 }
 
-# Back to the kernel's code: keeps the disposition the user's code left as the user's, and
-# ignores SIGINT.
+# Back to the kernel's code (only ever inside __ck_next, whose `local -` restores the options):
+# keeps the disposition the user's code left as the user's, and ignores SIGINT.
 __ck_int_kernel() {
   if [[ -n $__ck_in_user ]]; then __ck_user_int=$(builtin trap -p INT); fi
   builtin trap '' INT
+  builtin set +a +u
   __ck_in_user=
 }
 
@@ -189,6 +211,7 @@ __ck_guard() {
 # user's SIGINT disposition. A hook may set a DEBUG trap (bash-preexec installs its own from its
 # first prompt): it is taken as the user's and removed before any command of the kernel runs.
 __ck_hooks() {
+  __ck_keep_loop
   {
     __ck_int_user
     __ck_user_hooks "$1"
@@ -198,6 +221,7 @@ __ck_hooks() {
   } 62<&- 63>&-
   if [[ -n $__ck_t ]]; then __ck_user_debug=$__ck_t; fi
   __ck_t=
+  __ck_keep_loop
 }
 
 # Ends the run in progress with status $1: the user's prompt hooks (their output belongs to
@@ -210,7 +234,6 @@ __ck_finish() {
     __ck_finish_status=$1
     __ck_hooks "$1"
   fi
-  __ck_keep_loop
   builtin printf '\033]7711;E;%s;%s;%s\033\\' "$__ck_run_id" "$__ck_run_token" "$__ck_finish_status"
   if [[ -z $__ck_reported ]]; then
     __ck_reported=1
@@ -240,7 +263,8 @@ __ck_completions() {
       for i in 1 2; do
         COMP_WORDS=("${words[@]}") COMP_CWORD=$cword COMP_LINE=$before$after COMP_POINT=${#before}
         COMPREPLY=()
-        "$func" "${words[0]}" "$__ck_cur" "${words[cword-1]}" >/dev/null 2>&1
+        # Through eval: an expansion error in the function (nounset) ends only the eval.
+        builtin eval -- '"$func" "${words[0]}" "$__ck_cur" "${words[cword-1]}"' >/dev/null 2>&1
         # 124: a default completer has just loaded the real one; ask again.
         (( $? == 124 )) || builtin break
       done
@@ -266,9 +290,11 @@ __ck_complete() {
 }
 
 # Sets __ck_rendered to the user's prompt (P1). Called with the channel closed: prompt
-# expansion runs the user's command substitutions.
+# expansion runs the user's command substitutions. Through eval: an expansion error (nounset)
+# ends only the eval, where in the kernel's own code it would end the whole loop.
 __ck_render() {
-  __ck_rendered=${PS1@P}
+  __ck_rendered=
+  builtin eval -- '__ck_rendered=${PS1@P}'
 }
 
 # Adds $1 to the history list as a typed line would be, honouring ignorespace.
@@ -284,9 +310,10 @@ __ck_history() {
 # Prepares the run of $__ck_text: history expansion as for a typed line, history, type-ahead,
 # start marker.
 __ck_begin() {
-  builtin local expanded
+  builtin local expanded hc=${histchars-'!^#'}
   __ck_echo=
-  if [[ -o histexpand && ( $__ck_text == *"${histchars:0:1}"* || $__ck_text == "${histchars:1:1}"* ) ]]; then
+  # history -p (a command substitution) only when the text has a history character.
+  if [[ -o histexpand && -n $hc && ( $__ck_text == *"${hc:0:1}"* || ( -n ${hc:1:1} && $__ck_text == "${hc:1:1}"* ) ) ]]; then
     if expanded=$(builtin history -p -- "$__ck_text" 2>/dev/null); then
       if [[ $expanded != "$__ck_text" ]]; then __ck_echo=1; fi
       __ck_text=$expanded
@@ -312,11 +339,14 @@ __ck_begin() {
 #
 # `set -a` (allexport) is off in here: a token assigned under it would be exported to every
 # program the run starts (spec 4.4 item 8). The variables are also unexported explicitly, in
-# case a run exported them.
+# case a run exported them. `set -u` (nounset) is off too: an expansion error in the kernel's
+# own code would end the loop (bash would then read the terminal). Calls into user code get
+# the user's options back (__ck_int_user).
 __ck_next() {
+  __ck_user_flags=$-
   builtin local - line
   builtin local -a f
-  builtin set +a
+  builtin set +a +u
   builtin unset __ck_failed
   if [[ -n $__ck_running ]]; then
     __ck_finish "$__ck_last"
@@ -383,6 +413,7 @@ __ck_said_hello=
 __ck_in_user=
 __ck_t=
 __ck_last=0
+__ck_user_flags=$-
 __ck_user_pc=()
 # The loop. A run executes in a group with the channel closed: its DEBUG trap, its commands,
 # and every program it starts see no channel descriptor. The guard comes first after a run, at
@@ -390,7 +421,7 @@ __ck_user_pc=()
 # still fires for its commands): the run's status, SIGINT ignored again (the user's
 # disposition kept), the DEBUG trap taken and removed. An outer loop restarts the inner one
 # when a run's `break` leaves it.
-__ck_loop=$'while :; do\nwhile { __ck_last=$?; if [[ -n $__ck_in_user ]]; then __ck_user_int=$(builtin trap -p INT); fi; builtin trap \'\' INT; __ck_in_user=; __ck_t=$(builtin trap -p DEBUG); builtin trap - DEBUG; __ck_guard; } 62<&- 63>&-; __ck_next; do\n{ __ck_int_user; __ck_debug_on; builtin eval -- "$__ck_text"; } 62<&- 63>&-\ndone\ndone'
+__ck_loop=$'if [[ -z ${FUNCNAME[0]-} ]]; then while :; do\nwhile { __ck_last=$?; if [[ -n $__ck_in_user ]]; then __ck_user_int=$(builtin trap -p INT); fi; builtin trap \'\' INT; __ck_in_user=; __ck_t=$(builtin trap -p DEBUG); builtin trap - DEBUG; __ck_guard; } 62<&- 63>&-; __ck_next; do\n{ __ck_int_user; __ck_debug_on && builtin eval -- "__ck_status $__ck_last; $__ck_text"; } 62<&- 63>&-\ndone\ndone; fi'
 __ck_keep_loop
 
 if [[ -n $__ck_aliases ]]; then \builtin shopt -s expand_aliases; fi
