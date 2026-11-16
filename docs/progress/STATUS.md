@@ -56,6 +56,7 @@ nothing running.
 | M0-08 | Store skeleton: C-2.0 schema, output chunks, line index, crash safety | opus | M0-02, M0-07 | PARTIAL (Linux pending): schema v1 with DB-enforced invariants, CRC'd chunks, 110 tests, kill test 80 kills clean, 100k lines written in 219 ms (debug). Review: CHANGES_REQUIRED (blank lines grew one chunk without bound until unreadable; a failed op could still commit); fix round 1 (encoded-size accounting, 2 M blank-line test, savepoints per op, chunk-row trigger) → re-review APPROVE_WITH_FOLLOWUPS → round 2 (Windows publish through one handle: flush, `FileRenameInfoEx` POSIX replace, flush). **Merged** (1112ac1); store 119, platform 317, mux 191 tests. Pending: Linux run. Contract request: `KernelSession::restore` (C-2.1 candidate) |
 | M0-09 | Daemon and client core on C-2.0; retire v1 runtime (S7, S9, client S10) | opus | M0-02, M0-07, M0-03 | dispatched 2026-11-16 |
 | M0-10 | Spike H: session hosts (`console-session`, `apps/console-host`) | opus | M0-02, M0-03, M0-05 | briefed; waits for M0-05 merge |
+| M0-11 | `console-platform` on Linux: first runtime evidence | opus | M0-03 | dispatched |
 
 Facts for every brief:
 - Agent shells on the local PC run **elevated** (High integrity); SSM runs as SYSTEM on EC2.
@@ -115,3 +116,4 @@ Spot choice 2026-11-15: Linux arm64 c7g.4xlarge $0.0685/h; Windows m6i.2xlarge $
 | Commit | Where | Result |
 |---|---|---|
 | ac7d784 (M0-06 + M0-07) | Windows 10 local (slot) | fmt ok; hygiene 0 violations; clippy `-D warnings` ok for console-pty, -platform, -client, consoled, integration-tests, xtask; nextest 1148/1148 passed (job cases print visible SKIPs inside cargo's job) |
+| 22ac9fe (after M0-02, M0-03, M0-08) | **Linux arm64, EC2 — first Linux run ever** | nextest default members: 2,444/2,511 passed, 67 failed. Clean: domain, protocol, store, terminal, xtask. Failing: v1 daemon/client/integration tests (54, being rewritten by M0-09), console-platform (9) + benchmarks (1) → M0-11, console-pty c10 → Spike K, retiring console-mux (2)/console-shell (2), deferred console-wsl (1). Common cause in sampled cases: tests put runtime dirs directly under `/tmp` (the check correctly refuses a world-writable parent). GPUI crates need Linux system libraries on the image (fontconfig etc.) — image follow-up |

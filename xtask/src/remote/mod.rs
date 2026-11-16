@@ -210,9 +210,22 @@ pub struct Ctx {
     pub root: PathBuf,
 }
 
+/// The git checkout that contains the current directory, so that a copy of this binary run from
+/// any worktree sends that worktree's `HEAD`; `None` outside a checkout.
+fn checkout_root() -> Option<PathBuf> {
+    let out =
+        std::process::Command::new("git").args(["rev-parse", "--show-toplevel"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let top = String::from_utf8(out.stdout).ok()?;
+    let top = top.trim();
+    (!top.is_empty()).then(|| PathBuf::from(top))
+}
+
 impl Ctx {
     fn new(profile: Option<String>, region: Option<String>) -> anyhow::Result<Ctx> {
-        let root = crate::hygiene::workspace_root();
+        let root = checkout_root().unwrap_or_else(crate::hygiene::workspace_root);
         let settings = config::load(&root, profile, region)?;
         let cli = aws::find_cli().context(
             "AWS CLI v2 not found: put `aws` on PATH or set CONSOLE_AWS_CLI to its full path",
