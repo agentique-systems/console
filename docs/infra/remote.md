@@ -61,18 +61,24 @@ cargo xtask remote run --os windows --gpui -- build -p console
 - **Builders destroy themselves.** Shutdown behaviour `terminate`, and a guard installed by the
   user data that survives reboots (an enabled systemd timer on Linux; a SYSTEM scheduled task
   with a startup trigger and an unlimited one-minute repetition on Windows). Every minute it
-  powers the builder off when its `ExpiresAt` tag (read from instance metadata: an absolute
-  deadline set at launch, default 3 hours; 3 hours after boot if the tag cannot be read) has
-  passed, or after 20 minutes without a running command. A running-command marker older than
-  165 minutes (the longest timeout plus margin) was left by a killed job and is ignored. Jobs
-  report exit statuses 194 (Linux) and 3010 (Windows) to SSM as 1, because SSM would reboot the
-  builder; the true status travels in `exit-code`.
+  powers the builder off when its deadline has passed: the `ExpiresAt` tag (read from instance
+  metadata: an absolute deadline set at launch, default 3 hours), but never later than 3 hours
+  after boot, because the tag comes from the launching PC's clock. It also powers off after 20
+  minutes without a running command. A running-command marker older than 165 minutes (the
+  longest timeout plus margin) was left by a killed job and is ignored. A command stops at its
+  timeout (Linux: `timeout`; Windows: the task's time limit); SSM's own limit is 5 minutes
+  longer, so the job's cleanup always runs. Jobs report exit statuses 194 (Linux) and 3010
+  (Windows) to SSM as 1, because SSM would reboot the builder; the true status travels in
+  `exit-code`.
 - **Sharing.** Linux builders, image bakes, and the builders of `--as-system` runs serve one run
   and are terminated after it (`ConsoleReuse=no`). Windows builders are reused: a run takes a
   lease (`leases/<instance>/<slot>` in the bucket, S3 conditional writes) on one of two
   working-directory slots of a warm builder that runs the current image and has enough memory
-  and lifetime left, or launches a new one. At most `max_builders` (default 6) builders run at
-  once; a launch beyond that is refused.
+  and lifetime left, or launches a new one. At most `max_builders` (default 6) builders exist
+  at once (pending, running, stopping, or stopped); a launch beyond that is refused. Launches
+  are serialised through a single-slot lease in the bucket (`leases/launch-lock/0`), held from
+  the count until the new instance shows in it, so two launches cannot both pass the limit; a
+  lock left by a crashed process frees itself after 10 minutes (a launch waits up to 3).
 - **Spot first.** The cheapest spot price per vCPU that meets the memory floor (Linux: 2 GiB per
   vCPU; Windows: 16 GiB, 32 GiB with `--gpui`); up to three spot offers, then on-demand. Never
   GPU, bare metal, Mac hosts, or more than 64 vCPUs. A run whose builder disappears (spot
@@ -96,9 +102,21 @@ cargo xtask remote run --os windows --gpui -- build -p console
 - **Arguments.** Cargo arguments reach the builder as single-quoted words of a bash array or a
   PowerShell array and are never evaluated as code. On Windows an argument may not contain a
   double quote; no argument may contain a line break.
-- **Links.** The privileged part of a job never follows links the user's command could have
-  made: results are copied as regular files, uploads use `--no-follow-symlinks`, and trees are
-  deleted with `rm -rf` or `rmdir /s` (neither follows links).
+- **What the user's builds cannot touch.** Builds write only to their toolchain (`/opt/cargo`,
+  `C:\rust`), their run's directories, and their profile; nothing root or SYSTEM runs or finds
+  by name is among them. Root's part of a Linux job and the guard use a fixed system PATH
+  (`/opt/cargo/bin` is only in the build's PATH). The SYSTEM part of a Windows job, the guard,
+  and the bake call every program by its full path under a fixed system `Path`, and
+  `C:\rust\cargo\bin` is never on the machine Path. `C:\console` (guard, task scripts,
+  markers) and `C:\r` have no inherited permissions (SYSTEM and Administrators full control,
+  Users read and execute); each run grants `console-runner` Modify on its own slot and output
+  directories only. Each image bake fails if any directory on root's PATH or the Windows
+  machine Path, or `C:\console` or `C:\r`, is writable by the runner or a group in its token.
+- **Links.** The build's results (JUnit, benchmark JSON) are collected and uploaded by the
+  user's own process. Linux root uploads only its own output directory (log, status, cache
+  statistics); Windows SYSTEM reads only the run's `job.log` and `exit-code`, and only as
+  plain files, not reparse points. Uploads use `--no-follow-symlinks`, and trees are deleted
+  with `rm -rf` or `rmdir /s` (neither follows links).
 - **Caching.** `sccache` with the bucket's `cache/<os>/` prefix. A slot's working directory has
   the same path in every run, so cache keys that contain paths still hit.
 - **JUnit.** If the checkout's `.config/nextest.toml` has no `junit` setting, the job adds
