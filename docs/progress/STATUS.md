@@ -56,7 +56,13 @@ nothing running.
 | M0-08 | Store skeleton: C-2.0 schema, output chunks, line index, crash safety | opus | M0-02, M0-07 | PARTIAL (Linux pending): schema v1 with DB-enforced invariants, CRC'd chunks, 110 tests, kill test 80 kills clean, 100k lines written in 219 ms (debug). Review: CHANGES_REQUIRED (blank lines grew one chunk without bound until unreadable; a failed op could still commit); fix round 1 (encoded-size accounting, 2 M blank-line test, savepoints per op, chunk-row trigger) → re-review APPROVE_WITH_FOLLOWUPS → round 2 (Windows publish through one handle: flush, `FileRenameInfoEx` POSIX replace, flush). **Merged** (1112ac1); store 119, platform 317, mux 191 tests. Pending: Linux run. Contract request: `KernelSession::restore` (C-2.1 candidate) |
 | M0-09 | Daemon and client core on C-2.0; retire v1 runtime (S7, S9, client S10) | opus | M0-02, M0-07, M0-03 | dispatched 2026-11-16 |
 | M0-10 | Spike H: session hosts (`console-session`, `apps/console-host`) | opus | M0-02, M0-03, M0-05 | briefed; waits for M0-05 merge |
-| M0-11 | `console-platform` on Linux: first runtime evidence | opus | M0-03 | dispatched |
+| M0-11 | `console-platform` on Linux: first runtime evidence | opus | M0-03 | **merged** (fec5b56): cause was group-writable test roots (builder umask 002), not `/tmp`; tests use `0700` roots, no check changed, stricter assertions, new real second-user peer test (root run); arm64 cpuinfo model. Linux 444/444. Windows EC2: 2 procenv tests fail under batch logon (no USERPROFILE in `HKCU\Volatile Environment`) — pre-existing, follow-up below |
+
+Follow-ups queued (not yet briefed): procenv identity variables (USERPROFILE, APPDATA,
+LOCALAPPDATA, USERNAME, USERDOMAIN) from system sources so non-interactive logons work; M0-03
+review follow-ups (SYSTEM reads of runner files, launch-lock expiry, bake owner checks);
+GPUI's Linux system libraries in the Linux image; stop rust-analyzer building agent worktrees
+(asked the human).
 
 Facts for every brief:
 - Agent shells on the local PC run **elevated** (High integrity); SSM runs as SYSTEM on EC2.
@@ -65,6 +71,10 @@ Facts for every brief:
 - For the M1 daemon (from the M0-08 review): publish a run's pending lines before the delta
   that finishes it; publish every writer of a kernel session before `set_acked_seq`; commit a
   queued run before `submit_run`; keep one `PasteOrder` per kernel session.
+- The shared `%LOCALAPPDATA%\console-dev\bin\xtask.exe` sent the main checkout's HEAD from any
+  worktree until 533182c (2026-11-16 19:34); runs before that from worktrees are suspect.
+  Rebuild and swap it (rename the old file, it may be running) after any change to
+  `xtask/src/remote`.
 - Agent worktrees are created from `origin/main` (`bb02d37`, the v1 briefs): every new agent
   first fast-forwards its branch to local `main`.
 
