@@ -3,15 +3,19 @@
 use std::ffi::{OsString, c_void};
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{
+    DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS,
+    SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
 use windows::Win32::System::Console::{COORD, HPCON, SetConsoleCtrlHandler};
+use windows::Win32::System::JobObjects::IsProcessInJob;
 use windows::Win32::System::JobObjects::{
     CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
@@ -22,10 +26,15 @@ use windows::Win32::System::Pipes::{CreatePipe, PeekNamedPipe};
 use windows::Win32::System::Threading::{
     CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
     EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
-    LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
-    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW,
-    STARTUPINFOW, UpdateProcThreadAttribute, WaitForSingleObject,
+    LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    PROC_THREAD_ATTRIBUTE_JOB_LIST, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, UpdateProcThreadAttribute,
+    WaitForSingleObject,
 };
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcess, PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::core::BOOL;
 use windows::core::{PCWSTR, PWSTR};
 
 use super::api::{CloseFn, ConptyApi, wide_nul};
@@ -292,6 +301,27 @@ impl ConptySession {
         api: &ConptyApi,
         cfg: &SpawnConfig,
     ) -> Result<(ConptySession, OutputReader, InputWriter), ConptyError> {
+        Self::spawn_inheriting(api, cfg, &[])
+    }
+
+    /// [`spawn`](Self::spawn), and the child inherits the handles in `inherited`, and no
+    /// other handle of the caller (spec §4.3 kernel channel).
+    ///
+    /// The handles are passed with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`: each is made
+    /// inheritable only for the duration of `CreateProcessW` and made non-inheritable again
+    /// right after, so that the caller keeps no inheritable handle. The child receives each
+    /// under the same handle value. The caller's copies stay open; close them once the child
+    /// has been created.
+    ///
+    /// **Concurrency:** while `CreateProcessW` runs, another thread of the caller that starts a
+    /// process with handle inheritance and *without* a handle list would let that process
+    /// inherit these handles too. Processes are started here with a handle list; a caller that
+    /// starts other processes concurrently must do the same.
+    pub fn spawn_inheriting(
+        api: &ConptyApi,
+        cfg: &SpawnConfig,
+        inherited: &[BorrowedHandle<'_>],
+    ) -> Result<(ConptySession, OutputReader, InputWriter), ConptyError> {
         let size = coord(cfg.cols, cfg.rows)?;
         if !cfg.program.is_absolute() {
             return Err(ConptyError::NotAbsolute {
@@ -331,7 +361,15 @@ impl ConptySession {
         drop(input_read);
         drop(output_write);
 
-        let child = start_child(hpc, &job, &program, &mut command, cwd.as_deref(), env.as_deref());
+        let child = start_child(
+            hpc,
+            &job,
+            &program,
+            &mut command,
+            cwd.as_deref(),
+            env.as_deref(),
+            inherited,
+        );
         let (process, pid) = match child {
             Ok(child) => child,
             Err(e) => {
@@ -458,6 +496,58 @@ impl ConptySession {
         // SAFETY: the job handle is owned by `self` and open.
         unsafe { TerminateJobObject(HANDLE(self.job.as_raw_handle()), KILL_EXIT_CODE) }
             .map_err(ConptyError::os("TerminateJobObject"))
+    }
+
+    /// Duplicates `handle` into the running process `pid` of this session, **not inheritable**,
+    /// and returns its value there. `pid` is the child or any process in the session's Job
+    /// Object; membership is checked on the opened process itself (`IsProcessInJob`), so a
+    /// process id that was reused by a process outside the job is refused
+    /// ([`ConptyError::NotInSession`]). The caller keeps its own copy of `handle`.
+    pub fn hand_over(&self, pid: u32, handle: BorrowedHandle<'_>) -> Result<usize, ConptyError> {
+        // The child itself: its handle is at hand (and it is in the job by construction).
+        let opened;
+        let target = if pid == self.pid {
+            HANDLE(self.process.as_raw_handle())
+        } else {
+            // SAFETY: no preconditions; a returned handle is open and owned by nobody else.
+            let raw = unsafe {
+                OpenProcess(PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+            }
+            .map_err(|_| ConptyError::NotInSession { pid })?;
+            // SAFETY: OpenProcess succeeded, so the handle is open and owned by nobody else.
+            opened = unsafe { OwnedHandle::from_raw_handle(raw.0) };
+            let mut member = BOOL(0);
+            // SAFETY: both handles are open; `member` is a valid out-pointer.
+            unsafe {
+                IsProcessInJob(
+                    HANDLE(opened.as_raw_handle()),
+                    Some(HANDLE(self.job.as_raw_handle())),
+                    &mut member,
+                )
+            }
+            .map_err(ConptyError::os("IsProcessInJob"))?;
+            if !member.as_bool() {
+                return Err(ConptyError::NotInSession { pid });
+            }
+            HANDLE(opened.as_raw_handle())
+        };
+        let mut duplicate = HANDLE::default();
+        // SAFETY: the source handle is open in this process, the target process handle is open
+        // with PROCESS_DUP_HANDLE, and `duplicate` is a valid out-pointer. `false`: the copy is
+        // not inheritable.
+        unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
+                HANDLE(handle.as_raw_handle()),
+                target,
+                &mut duplicate,
+                0,
+                false,
+                DUPLICATE_SAME_ACCESS,
+            )
+        }
+        .map_err(ConptyError::os("DuplicateHandle"))?;
+        Ok(duplicate.0 as usize)
     }
 
     /// Number of processes that are running in the session's Job Object right now: the
@@ -626,6 +716,20 @@ fn coord(cols: u16, rows: u16) -> Result<COORD, ConptyError> {
     }
 }
 
+/// An anonymous pipe for a handle a child inherits (`crate::anonymous_pipe`): `(read end,
+/// write end)`, neither inheritable.
+pub(crate) fn anonymous_pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
+    let mut read = HANDLE::default();
+    let mut write = HANDLE::default();
+    // SAFETY: both out-pointers are valid for the duration of the call. No security
+    // attributes: neither handle is inheritable.
+    if unsafe { CreatePipe(&mut read, &mut write, None, 0) }.is_err() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: CreatePipe succeeded, so both handles are open and owned by nobody else.
+    Ok(unsafe { (OwnedHandle::from_raw_handle(read.0), OwnedHandle::from_raw_handle(write.0)) })
+}
+
 /// Creates an anonymous pipe and returns `(read end, write end)`. Neither end is inheritable.
 ///
 /// The buffer size is the system default: 4 KiB, 64 KiB, and 1 MiB output pipes gave the same
@@ -726,7 +830,44 @@ impl Drop for AttributeList {
     }
 }
 
-/// Starts the child attached to `hpc` and inside `job`. Returns its process handle and id.
+/// Makes the handles in `handles` inheritable for as long as it lives, and non-inheritable
+/// again when dropped (also when process creation fails).
+struct InheritableWhileAlive<'a> {
+    handles: &'a [HANDLE],
+}
+
+impl<'a> InheritableWhileAlive<'a> {
+    fn new(handles: &'a [HANDLE]) -> Result<InheritableWhileAlive<'a>, ConptyError> {
+        for (done, &handle) in handles.iter().enumerate() {
+            // SAFETY: the handle is open (borrowed from the caller for the whole spawn); only
+            // its inherit flag changes.
+            let set =
+                unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT) };
+            if let Err(source) = set {
+                // Undo what was done so far.
+                drop(InheritableWhileAlive { handles: &handles[..done] });
+                return Err(ConptyError::Os { op: "SetHandleInformation", source });
+            }
+        }
+        Ok(InheritableWhileAlive { handles })
+    }
+}
+
+impl Drop for InheritableWhileAlive<'_> {
+    fn drop(&mut self) {
+        for &handle in self.handles {
+            // SAFETY: as in `new`; clearing the flag cannot affect anything but inheritance.
+            let cleared =
+                unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0)) };
+            if let Err(error) = cleared {
+                tracing::warn!(%error, "conpty: an inherited handle stays inheritable");
+            }
+        }
+    }
+}
+
+/// Starts the child attached to `hpc` and inside `job`, inheriting exactly the handles in
+/// `inherited`. Returns its process handle and id.
 fn start_child(
     hpc: HPCON,
     job: &OwnedHandle,
@@ -734,11 +875,16 @@ fn start_child(
     command: &mut [u16],
     cwd: Option<&[u16]>,
     env: Option<&[u16]>,
+    inherited: &[BorrowedHandle<'_>],
 ) -> Result<(OwnedHandle, u32), ConptyError> {
     let jobs = [HANDLE(job.as_raw_handle())];
-    let mut attributes = AttributeList::new(2)?;
+    let handles: Vec<HANDLE> =
+        inherited.iter().map(|handle| HANDLE(handle.as_raw_handle())).collect();
+    let inherit = !handles.is_empty();
+    let mut attributes = AttributeList::new(if inherit { 3 } else { 2 })?;
     // SAFETY: for PSEUDOCONSOLE the value is the HPCON itself, passed as the pointer; for
-    // JOB_LIST it is an array of job handles. `jobs` outlives `attributes` (declared first).
+    // JOB_LIST it is an array of job handles; for HANDLE_LIST an array of handles. `jobs` and
+    // `handles` outlive `attributes` (declared first).
     unsafe {
         attributes.set(
             PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
@@ -750,7 +896,16 @@ fn start_child(
             jobs.as_ptr().cast::<c_void>(),
             size_of_val(&jobs),
         )?;
+        if inherit {
+            attributes.set(
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                handles.as_ptr().cast::<c_void>(),
+                size_of_val(handles.as_slice()),
+            )?;
+        }
     }
+    // A handle in the list must be inheritable while the process is created, and only then.
+    let _inheritable = InheritableWhileAlive::new(&handles)?;
 
     let mut startup = STARTUPINFOEXW::default();
     startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
@@ -773,14 +928,16 @@ fn start_child(
     // mutable as CreateProcessW requires; the environment block is double-NUL-terminated
     // UTF-16 (CREATE_UNICODE_ENVIRONMENT); `startup` is a STARTUPINFOEXW with a matching `cb`
     // (EXTENDED_STARTUPINFO_PRESENT) whose attribute list is alive; `info` is a valid
-    // out-pointer. No handles are inherited.
+    // out-pointer. Handles are inherited only when a handle list restricts them to `inherited`;
+    // the standard handles are null (STARTF_USESTDHANDLES), so the child takes them from the
+    // pseudoconsole either way.
     unsafe {
         CreateProcessW(
             PCWSTR(program.as_ptr()),
             Some(PWSTR(command.as_mut_ptr())),
             None,
             None,
-            false,
+            inherit,
             EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
             env.map(|block| block.as_ptr().cast::<c_void>()),
             cwd.map_or(PCWSTR::null(), |dir| PCWSTR(dir.as_ptr())),

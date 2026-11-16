@@ -1,0 +1,222 @@
+# Console kernel for zsh, file 3 of 4: $ZDOTDIR/.zshrc (interactive shells). Loads the user's
+# .zshrc, then installs the kernel loop. Written for Console. Licence: MIT OR Apache-2.0.
+#
+# zsh has no hook that runs at the top level, so the loop drives zsh's own line reader: the
+# zle-line-init widget, which runs when zsh starts reading a command line, waits for the next
+# Run on the channel, puts its text into the buffer and accepts it. zsh then executes the line
+# exactly as a typed one (global scope, aliases, history expansion and history). Keys are
+# never read from the terminal for it. The widget writes the start marker just before it
+# accepts the line (ZLE's display of that line is the first output of the run); the last
+# precmd function writes the end marker with the status. The prompt is kept empty. Ctrl-C ends
+# the command; zsh goes back to its read loop, and the widget waits for the next Run.
+
+__ck_chain .zshrc
+
+if [[ -n $__ck_hello_token ]]; then
+  # One line to the host.
+  __ck_send() {
+    print -r -u $__ck_out -- "$1"
+  }
+
+  # REPLY: $1 as a text field, with the bytes percent-encoded that the framing needs encoded.
+  __ck_enc() {
+    local s=$1
+    s=${s//\%/%25}
+    s=${s// /%20}
+    s=${s//$'\n'/%0A}
+    s=${s//$'\r'/%0D}
+    s=${s//$'\t'/%09}
+    REPLY="=$s"
+  }
+
+  # REPLY: the text of the text field $1 (every %XX as its byte).
+  __ck_dec() {
+    setopt localoptions extendedglob nomultibyte
+    local s=${1#=}
+    REPLY=${s//(#b)%([[:xdigit:]](#c2))/${(#):-0x$match[1]}}
+  }
+
+  # Keeps the prompt empty and this function the last of the precmd functions, then ends the
+  # run in progress (or says hello the first time).
+  __ck_precmd() {
+    local s=$?
+    # A token assigned under allexport would be exported to every program (spec 4.4 item 8).
+    setopt localoptions noallexport
+    # The user's prompt is kept for render-prompt; the kernel's own (an empty escape, told
+    # apart from a prompt the user set to '') is never taken for it.
+    if [[ $PS1 != '%{%}' ]]; then __ck_user_ps1=$PS1; fi
+    if [[ ${RPS1-} != '%{%}' ]]; then __ck_user_rps1=${RPS1-}; fi
+    PS1='%{%}' PS2='' RPS1='%{%}' RPROMPT='%{%}'
+    if [[ ${precmd_functions[-1]-} != __ck_precmd ]]; then
+      precmd_functions=(${precmd_functions:#__ck_precmd} __ck_precmd)
+    fi
+    # The output marker comes before the user's preexec output: this function first.
+    if [[ ${preexec_functions[1]-} != __ck_preexec ]]; then
+      preexec_functions=(__ck_preexec ${preexec_functions:#__ck_preexec})
+    fi
+    # A run may define its own zle-line-init (a framework reloaded): the loop takes it back,
+    # and zle-line-finish too (the user's is still called, from the kernel's).
+    if [[ ${widgets[zle-line-init]-} != user:__ck_line_init ]]; then
+      zle -N zle-line-init __ck_line_init
+    fi
+    __ck_take_line_finish
+    if [[ -n $__ck_running ]]; then
+      # The end marker first, the state last: Ctrl-C half-way leaves the run to the next call.
+      print -rn -- $'\e]7711;E;'"$__ck_run_id;$__ck_run_token;$s"$'\e\\'
+      __ck_enc "$PWD"
+      __ck_send "finished $__ck_run_id $s $REPLY"
+      __ck_running=
+    elif [[ -z $__ck_said_hello ]]; then
+      __ck_said_hello=1
+      if [[ -n $__ck_user_zdotdir_set || $__ck_user_zdotdir != $HOME ]]; then
+        export ZDOTDIR=$__ck_user_zdotdir
+      else
+        unset ZDOTDIR
+      fi
+      __ck_enc "$ZSH_VERSION"
+      __ck_send "hello k0 zsh $REPLY full add-history,render-prompt $$"
+      print -rn -- $'\e]7711;H;'"$__ck_hello_token"$'\e\\'
+    fi
+  }
+
+  # The kernel loop's read step. A Run's start marker is written here, before ZLE draws the
+  # accepted line: ZLE always displays the line it accepts (there is no way to keep it from
+  # drawing it), so that display belongs to the run, as the first bytes of its output, and
+  # nothing is left between runs. Type-ahead is dropped and counted just before (spec 4.4
+  # item 4). The run ends in the last precmd function.
+  __ck_line_init() {
+    # SIGINT is ignored while the kernel waits and works here (restored when the widget
+    # returns): a late Ctrl-C must not cut it off between taking a Run and accepting it.
+    setopt localoptions noallexport localtraps
+    trap '' INT
+    local line junk n
+    local -a f
+    if [[ -n $__ck_running ]]; then
+      # A run is still in progress, yet zsh asks for a line: its text was incomplete (an open
+      # block, quote, or here-document). precmd ends every run that ran, so nothing else
+      # brings zsh back here first. zsh would append the next run to it: end that run here,
+      # status 1, and throw the buffer away (send-break returns to a new command line, which
+      # runs this widget again).
+      print -rn -- $'\e]7711;O;'"$__ck_run_id;$__ck_run_token"$'\e\\'
+      print -r -- 'zsh: incomplete input'
+      print -rn -- $'\e]7711;E;'"$__ck_run_id;$__ck_run_token;1"$'\e\\'
+      __ck_enc "$PWD"
+      __ck_send "finished $__ck_run_id 1 $REPLY"
+      __ck_running=
+      zle .send-break
+      return
+    fi
+    __ck_enc "$PWD"
+    __ck_send "ready $REPLY"
+    while IFS= read -r -u $__ck_in line; do
+      f=(${(s: :)line})
+      case ${f[1]-} in
+        run)
+          [[ ${f[2]-} =~ '^[0-9a-f-]{36}$' && ${f[3]-} =~ '^[0-9a-f]{32}$' && ${f[4]-} == '='* ]] || continue
+          __ck_run_id=$f[2] __ck_run_token=$f[3]
+          typeset +x __ck_run_id __ck_run_token
+          __ck_dec "$f[4]"
+          if [[ $REPLY != *[^[:space:]]* ]]; then
+            # Empty text: zsh would run nothing and call no hook. The run ends here, status 0.
+            print -rn -- $'\e]7711;S;'"$__ck_run_id;$__ck_run_token;0"$'\e\\'
+            print -rn -- $'\e]7711;E;'"$__ck_run_id;$__ck_run_token;0"$'\e\\'
+            __ck_enc "$PWD"
+            __ck_send "finished $__ck_run_id 0 $REPLY"
+            __ck_send "ready $REPLY"
+            continue
+          fi
+          BUFFER=$REPLY
+          CURSOR=$#BUFFER
+          # ZLE may already hold typed keys in its own buffer (a select on the terminal does
+          # not see those), and it would run them after this line: `read -k` takes them from
+          # ZLE. PENDING (ZLE's count of bytes waiting) guards it, because `read -t 0 -k` costs
+          # about 10 ms inside ZLE when nothing waits.
+          n=0
+          () {
+            setopt localoptions nomultibyte
+            while (( PENDING > 0 )) && read -r -s -k 1 junk; do
+              (( n += ${#junk} ))
+            done
+          }
+          __ck_running=1
+          print -rn -- $'\e]7711;S;'"$__ck_run_id;$__ck_run_token;$n"$'\e\\'
+          zle .accept-line
+          return
+          ;;
+        add-history)
+          __ck_dec "${f[2]-=}"
+          print -s -- "$REPLY"
+          ;;
+        render-prompt)
+          __ck_enc "${(%)__ck_user_ps1}"
+          __ck_send "prompt ${f[2]-0} $REPLY"
+          ;;
+        complete)
+          __ck_enc ''
+          __ck_send "completions ${f[2]-0} $REPLY"
+          ;;
+        is-complete)
+          __ck_send "completeness ${f[2]-0} unknown"
+          ;;
+      esac
+    done
+    # The channel has ended: the host is gone.
+    exit 0
+  }
+
+  # The run's own output starts here, after ZLE's display of the accepted line (k0 output
+  # marker; the host shows that display as the command, not as output).
+  __ck_preexec() {
+    [[ $__ck_running == 1 ]] || return 0
+    __ck_running=2
+    print -rn -- $'\e]7711;O;'"$__ck_run_id;$__ck_run_token"$'\e\\'
+  }
+
+  # HIST_VERIFY (oh-my-zsh sets it) would put a run with a history expansion (`!!`) back into
+  # the line editor instead of running it. It is off from the moment the line is accepted
+  # (zle-line-finish runs before zsh expands the line) to the next prompt, where the first
+  # precmd function puts the user's setting back. Neither function uses localoptions, so the
+  # change stays (the kernel's other functions restore every option they change).
+  __ck_line_finish() {
+    # The user's widget may itself call this one (a framework that was loaded again, or
+    # add-zle-hook-widget, wraps the widget it found, which was this one): once per call.
+    (( ${__ck_in_finish:-0} )) && return 0
+    local __ck_in_finish=1
+    if [[ -n $__ck_running && -o histverify ]]; then
+      __ck_histverify=1
+      unsetopt histverify
+    fi
+    if [[ -n $__ck_user_line_finish ]]; then
+      zle "$__ck_user_line_finish" -- "$@"
+    fi
+  }
+  __ck_histverify_back() {
+    if [[ -n $__ck_histverify ]]; then
+      __ck_histverify=
+      setopt histverify
+    fi
+  }
+  # Makes zle-line-finish the kernel's, keeping a user's widget of that name to call.
+  __ck_take_line_finish() {
+    local current=${widgets[zle-line-finish]-}
+    [[ $current == user:__ck_line_finish ]] && return 0
+    __ck_user_line_finish=
+    if [[ -n $current ]]; then
+      zle -A zle-line-finish __ck_user_zle_line_finish
+      __ck_user_line_finish=__ck_user_zle_line_finish
+    fi
+    zle -N zle-line-finish __ck_line_finish
+  }
+
+  zmodload zsh/zleparameter 2>/dev/null
+  precmd_functions=(__ck_histverify_back ${precmd_functions:#(__ck_precmd|__ck_histverify_back)} __ck_precmd)
+  preexec_functions=(__ck_preexec ${preexec_functions:#__ck_preexec})
+  zle -N zle-line-init __ck_line_init
+  __ck_histverify=
+  __ck_take_line_finish
+  unsetopt PROMPT_SP PROMPT_CR 2>/dev/null
+  PROMPT_EOL_MARK=''
+  unset zle_bracketed_paste
+  __ck_running=
+  __ck_said_hello=
+fi

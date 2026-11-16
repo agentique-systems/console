@@ -63,6 +63,18 @@ pub enum PtyError {
     #[error("the pseudoterminal is closed")]
     Closed,
 
+    /// The process is not one of this session's (`Pty::hand_over`): it is not in the
+    /// session's containment, or it no longer runs.
+    #[error("process {pid} is not part of this session")]
+    NotInSession {
+        /// The process id that was named.
+        pid: u32,
+    },
+
+    /// The operation does not exist on this platform.
+    #[error("not supported on this platform: {0}")]
+    Unsupported(&'static str),
+
     /// An OS call failed.
     #[error("{op} failed: {source}")]
     Os {

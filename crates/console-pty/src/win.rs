@@ -2,6 +2,7 @@
 //! per-session Job Object (spec §6.6 "Windows native", §11.2, ADR-015).
 
 use std::io::{self, Read, Write};
+use std::os::windows::io::{AsHandle, BorrowedHandle};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -14,6 +15,7 @@ use crate::conpty::{
     SpawnConfig,
 };
 use crate::error::PtyError;
+use crate::inherit::InheritedPipe;
 use crate::noise::NoiseFilter;
 use crate::pin;
 use crate::pty::{PtyBackend, PtySize, SpawnSpec};
@@ -89,6 +91,7 @@ pub(crate) fn is_degraded(backend: &PtyBackend) -> bool {
 pub(crate) fn spawn(
     backend: &PtyBackend,
     spec: &SpawnSpec,
+    inherited: &[InheritedPipe],
 ) -> Result<(Pty, Reader, Writer), PtyError> {
     let PtyBackend::Conpty(api) = backend;
     let cfg = SpawnConfig {
@@ -99,8 +102,10 @@ pub(crate) fn spawn(
         cols: spec.size.cols,
         rows: spec.size.rows,
     };
-    let (session, output, input) =
-        ConptySession::spawn(api, &cfg).map_err(|error| spawn_error(error, spec))?;
+    let handles: Vec<BorrowedHandle<'_>> =
+        inherited.iter().map(|pipe| pipe.end.as_handle()).collect();
+    let (session, output, input) = ConptySession::spawn_inheriting(api, &cfg, &handles)
+        .map_err(|error| spawn_error(error, spec))?;
     Ok((
         Pty {
             session,
@@ -162,6 +167,15 @@ impl Pty {
         self.session.resize(size.cols, size.rows)?;
         *current = size;
         Ok(())
+    }
+
+    pub(crate) fn hand_over(&self, pid: u32, pipe: InheritedPipe) -> Result<String, PtyError> {
+        match self.session.hand_over(pid, pipe.end.as_handle()) {
+            Ok(value) => Ok(value.to_string()),
+            Err(ConptyError::NotInSession { pid }) => Err(PtyError::NotInSession { pid }),
+            Err(other) => Err(other.into()),
+        }
+        // `pipe` is dropped here: the caller's copy closes.
     }
 
     pub(crate) fn interrupt(&self) -> Result<(), PtyError> {

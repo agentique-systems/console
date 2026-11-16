@@ -9,6 +9,7 @@ use std::time::Duration;
 use console_domain::ExitStatus;
 
 use crate::error::PtyError;
+use crate::inherit::InheritedPipe;
 #[cfg(unix)]
 use crate::unix as sys;
 #[cfg(windows)]
@@ -230,6 +231,35 @@ impl Pty {
         backend: &PtyBackend,
         spec: &SpawnSpec,
     ) -> Result<(Pty, PtyReader, PtyWriter), PtyError> {
+        Self::spawn_inheriting(backend, spec, Vec::new())
+    }
+
+    /// [`spawn`](Self::spawn), and the child also inherits the pipe ends in `inherited`, each
+    /// under its [`InheritedPipe::child_name`], and nothing else of the caller's (spec §4.3:
+    /// the kernel channel is "passed to it as an inherited handle … never a named,
+    /// discoverable endpoint").
+    ///
+    /// * **Windows:** `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, together with the pseudoconsole and
+    ///   the session's Job Object; the handles are inheritable only while the process is
+    ///   created.
+    /// * **Linux, macOS:** every descriptor above 2 is marked close-on-exec in the child, then
+    ///   exactly these are cleared again.
+    ///
+    /// The caller's copies are closed when this returns, whether or not the spawn succeeded:
+    /// the child then holds the only copies of those ends (the caller keeps the other ends).
+    ///
+    /// **Process creation must be serialised in the caller.** On Windows the ends are
+    /// inheritable for the duration of this call; a process that another thread of the caller
+    /// creates at the same moment with handle inheritance and without a handle list (Rust's
+    /// `std::process::Command` does exactly that) inherits them too. The session host starts
+    /// processes from one thread only. On POSIX the ends keep close-on-exec in the caller, so a
+    /// concurrent `exec` elsewhere does not see them (a concurrent `fork` copies them until its
+    /// `exec`).
+    pub fn spawn_inheriting(
+        backend: &PtyBackend,
+        spec: &SpawnSpec,
+        inherited: Vec<InheritedPipe>,
+    ) -> Result<(Pty, PtyReader, PtyWriter), PtyError> {
         spec.size.validate()?;
         let program = Path::new(&spec.program);
         if !program.is_absolute() {
@@ -250,7 +280,10 @@ impl Pty {
         if missing {
             return Err(PtyError::ProgramNotFound(program.to_path_buf()));
         }
-        let (pty, reader, writer) = sys::spawn(backend, spec)?;
+        let (pty, reader, writer) = sys::spawn(backend, spec, &inherited)?;
+        // The child has its own copies now; ours must go, so that the pipes see their ends
+        // when the child closes its copies.
+        drop(inherited);
         tracing::debug!(
             pid = pty.pid(),
             cols = spec.size.cols,
@@ -264,6 +297,25 @@ impl Pty {
     /// Process id of the child (on POSIX also the id of its session and process group).
     pub fn pid(&self) -> u32 {
         self.inner.pid()
+    }
+
+    /// Hands a pipe end to the running process `pid` of this session as a **non-inheritable**
+    /// handle, and returns the name under which that process finds it
+    /// ([`InheritedPipe::claim`]). The caller's copy is closed. This is how the kernel channel
+    /// is moved off the handles the shell inherited (k0 `rebind`, `docs/progress/spikes/K.md`):
+    /// an inherited handle stays inheritable in the shell, and the programs it starts would
+    /// inherit it.
+    ///
+    /// * **Windows:** `DuplicateHandle` into the process, with inheritance off. `pid` must be a
+    ///   process in the session's Job Object: the child itself, or a process it started (a
+    ///   launcher such as a .NET tool shim starts the real shell); membership is checked on the
+    ///   opened process (`IsProcessInJob`), so a reused process id cannot name another process.
+    ///   Otherwise [`PtyError::NotInSession`].
+    /// * **Linux, macOS:** [`PtyError::Unsupported`]: a descriptor cannot be placed into a
+    ///   running process this way; POSIX kernels close their channel descriptors for every
+    ///   program they start instead.
+    pub fn hand_over(&self, pid: u32, pipe: InheritedPipe) -> Result<String, PtyError> {
+        self.inner.hand_over(pid, pipe)
     }
 
     /// The terminal size last set by [`spawn`](Self::spawn) or [`resize`](Self::resize).

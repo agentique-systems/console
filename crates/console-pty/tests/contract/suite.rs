@@ -558,15 +558,13 @@ fn c10_spawn_errors_are_typed() {
         assert!(matches!(&error, PtyError::BatchScript(path) if *path == script), "{error:?}");
         assert!(error.to_string().contains("cmd.exe"), "{error}");
     } else {
+        // `exec` refuses it with EACCES, which the error contract types as `AccessDenied`
+        // (`PtyError::AccessDenied`, `unix::spawn_error`).
         let script = dir.path().join("run.sh");
         std::fs::write(&script, "#!/bin/sh\necho SCRIPT-RAN\n").expect("write the script");
-        bad.program = script.into_os_string();
+        bad.program = script.clone().into_os_string();
         let error = failure(&bad);
-        assert!(
-            matches!(&error, PtyError::Os { source, .. }
-                if source.kind() == std::io::ErrorKind::PermissionDenied),
-            "{error:?}"
-        );
+        assert!(matches!(&error, PtyError::AccessDenied(path) if *path == script), "{error:?}");
     }
 
     // None of the failures left anything running, and the backend still works afterwards.
