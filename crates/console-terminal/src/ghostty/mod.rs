@@ -13,15 +13,24 @@
 //!   XTVERSION is answered as Console.
 //! * **Rows are read in bulk.** The library's render state copies the screen, and, with an
 //!   overscan request, the scrollback rows directly above it. Each row is read as one array of
-//!   packed cells (`GHOSTTY_RENDER_STATE_ROW_DATA_CELLS_RAW`) and decoded in Rust; only cells
-//!   with a style or a multi-codepoint cluster need another call (styles are cached per id
-//!   within a row).
+//!   packed cells (`GHOSTTY_RENDER_STATE_ROW_DATA_CELLS_RAW`) and decoded in Rust. A style takes
+//!   one more call per style id and row (a style id is only valid within its page, so nothing is
+//!   cached across rows); a cluster of several codepoints takes one more call per cell.
 //! * **Scrolled rows.** The library has no call that hands out rows as they scroll off. Within
-//!   one `feed` call the backend reads the scrollback rows in batches through the render state,
-//!   always before a sequence that could change the scrollback and before the call returns,
-//!   then erases the library's scrollback by setting its byte limit to zero and back.
-//!   Scrollback beyond the overscan limit (only a very large reflow or repeat produces that much
-//!   at once) is read cell by cell through grid references, oldest first.
+//!   one `feed` call the backend reads the scrollback rows in batches of at most
+//!   [`HARVEST_BATCH`] through the render state, always before a sequence that could change the
+//!   scrollback, the active screen, or the size, and before the call returns; then it erases the
+//!   library's scrollback by setting its byte limit to zero and back. To find those sequences it
+//!   follows the library's parser state (`parse.rs`): RIS, any `CSI … J`, any `CSI … h`/`l`, a
+//!   restore of private modes (`CSI ? … r`), and any 8-bit C1 control inside a sequence or a
+//!   string. Scrollback beyond the overscan limit (only a very large reflow or repeat produces
+//!   that much at once) is read cell by cell through grid references, oldest first. Because
+//!   rows are read in batches, the rows of one batch can come on top of
+//!   [`MAX_PENDING_BYTES`](crate::MAX_PENDING_BYTES).
+//! * **Size.** The size belongs to the pane (spec §7.6). When a program changes it (DECCOLM:
+//!   `CSI ? 3 h` with mode 40 set), the backend reads the rows that moved and puts it back.
+//! * **Kitty graphics** are handled by Console itself (spec §5.6, §9.4): the library stores no
+//!   image and buffers no APC payload.
 //! * **Visible rows** are converted only when the render state marks them changed.
 //! * **ED 3** is not reported by the library, so [`Scrolled::cleared`] is never set; the
 //!   emulator adapter recognizes erases itself.
@@ -32,17 +41,17 @@ mod ffi;
 mod layout;
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::ffi::{CStr, c_void};
 use std::fmt;
 use std::mem;
 use std::ptr;
 
 use self::layout::{CellLayout, Content, Width};
+use crate::parse::{ESC, Follower, Step, is_c1};
 use crate::screen::{
-    Attrs, Color, CursorShape, CursorState, MAX_COLS, MAX_PENDING_ROWS, Modes, MouseEncoding,
-    MouseTracking, Row, RowBuilder, ScreenError, ScreenOptions, Scrolled, Style, VtScreen,
-    clamp_size, next_piece,
+    Attrs, Color, CursorShape, CursorState, MAX_COLS, MAX_PENDING_BYTES, MAX_PENDING_ROWS, Modes,
+    MouseEncoding, MouseTracking, Row, RowBuilder, ScreenError, ScreenOptions, Scrolled, Style,
+    VtScreen, clamp_size, next_piece,
 };
 
 /// Scrollback budget of the library. It only has to hold the rows that scroll off while one
@@ -58,22 +67,39 @@ const OVERSCAN_ROWS: u16 = 4096;
 /// row is read before `feed` returns.
 const HARVEST_BATCH: usize = 1024;
 
-/// Whether a piece of input starts with a sequence that can change the library's scrollback,
-/// so that waiting scrollback rows must be read before it: RIS, any erase (`CSI … J`), and any
-/// mode change (`CSI … h`/`l`, which includes the screen switches). A sequence that does not
-/// end inside the piece counts as one.
-fn may_change_scrollback(piece: &[u8]) -> bool {
-    match piece {
-        [0x1b, b'c', ..] => true,
-        [0x1b, b'[', rest @ ..] => {
-            match rest.iter().position(|byte| (0x40..=0x7e).contains(byte)) {
-                Some(end) => matches!(rest[end], b'J' | b'h' | b'l'),
-                None => true,
-            }
+/// Whether a piece of input may change the library's scrollback, active screen, or size, so
+/// that waiting scrollback rows must be read before it: RIS, any erase (`CSI … J`), any mode
+/// change (`CSI … h`/`l`, which includes the screen switches and DECCOLM), a restore of private
+/// modes (`CSI ? … r`), or an 8-bit C1 control while the parser is not in the ground state
+/// (`ESC 0x9B 3 J` is ED 3). `parse` follows the library's parser across pieces and calls. A
+/// piece holds at most one `ESC`, at its start (`next_piece`), so once the parser is back in
+/// the ground state the rest of the piece is text.
+fn may_change_scrollback(parse: &mut Follower, piece: &[u8]) -> bool {
+    let mut hazard = false;
+    for &byte in piece {
+        if parse.at_ground() && byte != ESC {
+            break;
         }
-        _ => false,
+        hazard |= !parse.at_ground() && is_c1(byte);
+        hazard |= match parse.step(byte) {
+            Step::Esc(last) => last == b'c',
+            Step::Csi(csi) => {
+                matches!(csi.last, b'J' | b'h' | b'l')
+                    || (csi.last == b'r' && csi.marker == Some(b'?'))
+            }
+            Step::None | Step::Started => false,
+        };
     }
+    hazard
 }
+
+/// Kitty graphics image storage in the library, in bytes: none, which turns the protocol off in
+/// the library (Console handles it, spec §5.6).
+const KITTY_IMAGE_STORAGE: u64 = 0;
+
+/// Bytes of an APC payload the library buffers: none, so that an image sent to the terminal
+/// costs the library no memory (spec §10.3).
+const APC_MAX_BYTES: usize = 0;
 
 /// Cell size passed to the library on resize. Console has no pixel geometry in the session
 /// host, and pixel size reports are off.
@@ -107,8 +133,9 @@ pub(crate) fn manifest_json() -> String {
     unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned()
 }
 
-/// State the library's callbacks write into. Boxed so that its address stays fixed while the
-/// screen moves; the terminal holds that address as its userdata.
+/// State the library's callbacks write into. It lives on the heap behind a raw pointer
+/// (`Box::into_raw`), so its address stays fixed while the screen moves; the terminal holds
+/// that address as its userdata.
 #[derive(Default)]
 struct Sink {
     replies: Vec<u8>,
@@ -158,9 +185,28 @@ struct Render {
     fresh: bool,
     /// Buffers reused for every row an update converts.
     scratch: Scratch,
-    /// Tests: the most pages one update's style cache has seen.
+    /// Tests: the row read (counted over updates from now) that fails as if the library had
+    /// refused it, to exercise the fallback to per-cell reads.
     #[cfg(test)]
-    max_pages: usize,
+    fail_row: Option<usize>,
+}
+
+impl Render {
+    /// Tests: whether the next row read fails (see `fail_row`).
+    #[cfg(test)]
+    fn fail_this_row(&mut self) -> bool {
+        match self.fail_row {
+            Some(0) => {
+                self.fail_row = None;
+                true
+            }
+            Some(rows) => {
+                self.fail_row = Some(rows - 1);
+                false
+            }
+            None => false,
+        }
+    }
 }
 
 impl Drop for Render {
@@ -178,12 +224,19 @@ impl Drop for Render {
 /// A [`VtScreen`] backed by libghostty-vt 1.0.1 (spec §5.7). Not `Send`.
 pub struct GhosttyScreen {
     term: ffi::Terminal,
-    sink: Box<Sink>,
+    /// The callbacks' state. It comes from `Box::into_raw` before its address is handed to the
+    /// library and is freed after the terminal, so nothing moves or frees it while the library
+    /// holds the address.
+    sink: *mut Sink,
     render: RefCell<Render>,
     layout: &'static CellLayout,
     cols: u16,
     rows: u16,
+    /// The library's parser state, followed to find sequences that change the scrollback.
+    parse: Follower,
     scrolled: Vec<Row>,
+    /// Bytes of `scrolled` ([`Row::output_bytes`]).
+    scrolled_bytes: usize,
     /// Tests: read every scrolled row cell by cell as well and require the same result.
     #[cfg(test)]
     check_bulk: bool,
@@ -201,9 +254,14 @@ impl fmt::Debug for GhosttyScreen {
 impl Drop for GhosttyScreen {
     fn drop(&mut self) {
         // SAFETY: `term` was created by `ghostty_terminal_new` and is freed exactly once. The
-        // render state only copies from the terminal during updates and holds no reference
-        // into it, so the order of the two frees does not matter.
-        unsafe { ffi::ghostty_terminal_free(self.term) };
+        // render state, freed afterwards with the fields, holds pins on pages of this terminal
+        // but dereferences them only during an update, and none follows. The sink came from
+        // `Box::into_raw` and is freed exactly once, after the terminal, the only other holder
+        // of its address.
+        unsafe {
+            ffi::ghostty_terminal_free(self.term);
+            drop(Box::from_raw(self.sink));
+        }
     }
 }
 
@@ -256,32 +314,18 @@ trait CellExtras {
     fn style(&mut self, x: u16) -> Option<ffi::Style>;
     /// Appends the grapheme cluster of the cell in column `x` (base codepoint first) to `out`.
     fn graphemes(&mut self, x: u16, out: &mut Vec<char>);
-    /// An identity of the page that holds the row, for caching styles across rows, or `None`
-    /// when styles may only be cached within the row.
-    fn page(&mut self) -> Option<usize>;
 }
 
-/// Styles by id, each read from the library at most once per render-state update.
-///
-/// A style id names a style within the page that holds the row. Within one row the id alone is
-/// the key; across rows the key is the page and the id. A row's page is the `node` of a grid
-/// reference to it, which grid_ref.h documents as "the internal storage page that holds the
-/// cell"; it is only compared for equality, and only while the terminal does not change: the
-/// cache is cleared at every update.
+/// Styles of one row by id, each read from the library at most once. A style id names a style
+/// within the page that holds the row, so the cache starts empty for every row.
 #[derive(Default)]
 struct StyleCache {
     row: Vec<(u16, Style)>,
-    pages: HashMap<(usize, u16), Style>,
 }
 
 impl StyleCache {
     fn start_row(&mut self) {
         self.row.clear();
-    }
-
-    fn clear(&mut self) {
-        self.row.clear();
-        self.pages.clear();
     }
 
     fn get(&mut self, id: u16, x: u16, extras: &mut impl CellExtras) -> Style {
@@ -291,17 +335,7 @@ impl StyleCache {
         if let Some(&(_, style)) = self.row.iter().find(|(known, _)| *known == id) {
             return style;
         }
-        let page = extras.page();
-        let style = match page.and_then(|page| self.pages.get(&(page, id))) {
-            Some(style) => *style,
-            None => {
-                let style = extras.style(x).map(|style| convert_style(&style)).unwrap_or_default();
-                if let Some(page) = page {
-                    self.pages.insert((page, id), style);
-                }
-                style
-            }
-        };
+        let style = extras.style(x).map(|style| convert_style(&style)).unwrap_or_default();
         self.row.push((id, style));
         style
     }
@@ -414,17 +448,12 @@ fn convert_row(
     out.finish()
 }
 
-/// Styles, clusters, and the page of the row a render-state row iterator is on.
+/// Styles and clusters of the row a render-state row iterator is on.
 struct RenderExtras {
     iterator: ffi::RowIterator,
     cells: ffi::RowCells,
     /// `cells` has been populated for the current row.
     populated: bool,
-    term: ffi::Terminal,
-    /// The row as a grid point: tag and row (`GHOSTTY_POINT_TAG_*`).
-    point: (i32, u32),
-    /// The page, once looked up.
-    page: Option<Option<usize>>,
 }
 
 impl RenderExtras {
@@ -500,18 +529,6 @@ impl CellExtras for RenderExtras {
         }
         let written = if large.is_empty() { &bytes[..] } else { &large[..] };
         out.extend(String::from_utf8_lossy(&written[..buffer.len.min(written.len())]).chars());
-    }
-
-    fn page(&mut self) -> Option<usize> {
-        *self.page.get_or_insert_with(|| {
-            let mut grid = ffi::GridRef::default();
-            let point = ffi::Point::new(self.point.0, 0, self.point.1);
-            // SAFETY: `term` is live and has not changed since the render-state update this
-            // row comes from; `grid` is a valid output.
-            let ok = unsafe { ffi::ghostty_terminal_grid_ref(self.term, point, &raw mut grid) };
-            // The page pointer is only compared, never dereferenced.
-            (ok == ffi::SUCCESS && !grid.node.is_null()).then_some(grid.node as usize)
-        })
     }
 }
 
@@ -595,10 +612,6 @@ impl CellExtras for GridExtras {
             );
         }
     }
-
-    fn page(&mut self) -> Option<usize> {
-        None
-    }
 }
 
 /// What one call reads about the row a render-state row iterator is on.
@@ -674,12 +687,15 @@ impl GhosttyScreen {
     }
 
     fn set<T>(&mut self, option: i32, value: &T) -> bool {
+        self.set_option(option, value) == ffi::SUCCESS
+    }
+
+    fn set_option<T>(&mut self, option: i32, value: &T) -> ffi::GResult {
         // SAFETY: `term` is live and `value` points to the input type the header documents
         // for `option` (callers follow `GhosttyTerminalOption` in terminal.h).
-        let result = unsafe {
+        unsafe {
             ffi::ghostty_terminal_set(self.term, option, ptr::from_ref(value).cast::<c_void>())
-        };
-        result == ffi::SUCCESS
+        }
     }
 
     fn mode(&self, value: u16) -> bool {
@@ -701,10 +717,12 @@ impl GhosttyScreen {
         // The newest rows come from one render-state update that captures them above the
         // screen, which also records which visible rows changed. Older ones, if any, are read
         // cell by cell.
+        // The library's width, which differs from `self.cols` after a program changed it.
+        let cols = self.get(ffi::data::COLS).unwrap_or(self.cols);
         let mut captured = Vec::new();
         // `count.min(OVERSCAN_ROWS)` fits a `u16`.
         self.set_overscan(count.min(usize::from(OVERSCAN_ROWS)) as u16);
-        if !self.update_render(Some((&mut captured, count)), false) {
+        if !self.update_render(Some(&mut captured), false) {
             // A row could not be read in bulk: read the whole batch cell by cell, so that no
             // row is lost or repeated.
             captured.clear();
@@ -713,16 +731,18 @@ impl GhosttyScreen {
         let older = count.saturating_sub(captured.len());
         self.scrolled.reserve(count);
         for y in 0..older {
-            let row = self.history_row(y);
+            let row = self.history_row(y, cols);
+            self.scrolled_bytes += row.output_bytes();
             self.scrolled.push(row);
         }
         #[cfg(test)]
         if self.check_bulk {
             let start = self.scrolled.len();
-            let reference: Vec<Row> = (older..count).map(|y| self.history_row(y)).collect();
+            let reference: Vec<Row> = (older..count).map(|y| self.history_row(y, cols)).collect();
             assert_eq!(captured, reference, "bulk and per-cell scrollback rows differ");
             assert_eq!(self.scrolled.len(), start);
         }
+        self.scrolled_bytes += captured.iter().map(Row::output_bytes).sum::<usize>();
         self.scrolled.append(&mut captured);
         // A byte limit of zero erases the retained history; then scrollback is enabled again.
         self.set(ffi::opt::SCROLLBACK_MAX_BYTES, &0usize);
@@ -745,28 +765,62 @@ impl GhosttyScreen {
         };
     }
 
-    /// Scrollback row `y` (0 is the oldest), read cell by cell.
-    fn history_row(&self, y: usize) -> Row {
+    /// Scrollback row `y` (0 is the oldest) of a library `cols` wide, read cell by cell.
+    fn history_row(&self, y: usize, cols: u16) -> Row {
         // The scrollback budget keeps the row count far below `u32::MAX`.
-        self.row_per_cell(ffi::POINT_TAG_HISTORY, y as u32)
+        self.row_per_cell(ffi::POINT_TAG_HISTORY, y as u32, cols)
     }
 
-    /// A row read cell by cell through grid references, with styles cached within the row
-    /// only.
-    fn row_per_cell(&self, tag: i32, y: u32) -> Row {
+    /// A row of a library `cols` wide read cell by cell through grid references.
+    fn row_per_cell(&self, tag: i32, y: u32, cols: u16) -> Row {
         let mut extras = GridExtras { term: self.term, tag, y };
-        let (cells, wrapped) = extras.row(self.cols);
+        let (cells, wrapped) = extras.row(cols);
         convert_row(self.layout, &cells, wrapped, &mut extras, &mut Scratch::default())
     }
 
     /// The visible rows read cell by cell (for tests that compare them with the bulk read).
     #[cfg(test)]
     fn visible_rows_per_cell(&self) -> Vec<Row> {
-        (0..self.rows).map(|y| self.row_per_cell(ffi::POINT_TAG_ACTIVE, u32::from(y))).collect()
+        (0..self.rows)
+            .map(|y| self.row_per_cell(ffi::POINT_TAG_ACTIVE, u32::from(y), self.cols))
+            .collect()
     }
 
     fn take_library_replies(&mut self) -> Vec<u8> {
-        mem::take(&mut self.sink.replies)
+        // SAFETY: the sink is live until `drop`. The library writes to it only during calls this
+        // screen makes, and none runs while `&mut self` is held here.
+        let sink = unsafe { &mut *self.sink };
+        mem::take(&mut sink.replies)
+    }
+
+    /// Puts the library back to this screen's size if a program changed it (DECCOLM), after
+    /// reading the rows the change moved into the scrollback (spec §7.6: the size belongs to
+    /// the pane).
+    fn keep_size(&mut self) {
+        let cols = self.get(ffi::data::COLS).unwrap_or(self.cols);
+        let rows = self.get(ffi::data::ROWS).unwrap_or(self.rows);
+        if (cols, rows) != (self.cols, self.rows) {
+            self.harvest();
+            self.resize_library();
+        }
+    }
+
+    /// Resizes the library to `self.cols` by `self.rows` and reads the rows that moved into the
+    /// scrollback. Returns whether the library accepted the size.
+    fn resize_library(&mut self) -> bool {
+        // SAFETY: `term` is live; the sizes are within the library's limits (`clamp_size`).
+        let result = unsafe {
+            ffi::ghostty_terminal_resize(
+                self.term,
+                self.cols,
+                self.rows,
+                CELL_PIXELS.0,
+                CELL_PIXELS.1,
+            )
+        };
+        self.harvest();
+        self.changed();
+        result == ffi::SUCCESS
     }
 
     fn changed(&mut self) {
@@ -774,11 +828,10 @@ impl GhosttyScreen {
     }
 
     /// Updates the render state from the terminal. Scrollback rows it captured above the
-    /// screen are appended to `history`, given with the number of scrollback rows the terminal
-    /// holds; visible rows the library marks changed are converted when `convert` is set and
-    /// otherwise remembered as stale. Returns whether every row could be read; if not, the
-    /// visible rows are converted in full next time.
-    fn update_render(&self, mut history: Option<(&mut Vec<Row>, usize)>, convert: bool) -> bool {
+    /// screen are appended to `history`; visible rows the library marks changed are converted
+    /// when `convert` is set and otherwise remembered as stale. Returns whether every row could
+    /// be read; if not, the visible rows are converted in full next time.
+    fn update_render(&self, mut history: Option<&mut Vec<Row>>, convert: bool) -> bool {
         let mut guard = self.render.borrow_mut();
         let render = &mut *guard;
         let rows = usize::from(self.rows);
@@ -809,32 +862,23 @@ impl GhosttyScreen {
             )
         };
         full |= dirty == ffi::RENDER_STATE_DIRTY_FULL;
-        // Pages may have changed since the last update.
-        render.scratch.styles.clear();
-        let (iterator, cells, term) = (render.rows, render.cells, self.term);
-        let extras = move |point: (i32, u32)| RenderExtras {
-            iterator,
-            cells,
-            populated: false,
-            term,
-            point,
-            page: None,
-        };
+        let (iterator, cells) = (render.rows, render.cells);
+        let extras = move || RenderExtras { iterator, cells, populated: false };
         // SAFETY: the iterator was populated from the state's last update.
         while unsafe { ffi::ghostty_render_state_row_iterator_next(iterator) } {
-            let Some(fields) = row_fields(iterator) else {
+            let fields = row_fields(iterator);
+            #[cfg(test)]
+            let fields = fields.filter(|_| !render.fail_this_row());
+            let Some(fields) = fields else {
                 complete = false;
                 continue;
             };
             let Ok(y) = usize::try_from(fields.viewport_y) else {
-                // Above the screen: a scrollback row captured by the overscan request. Row -1
-                // is the newest of the `count` scrollback rows.
-                if let Some((history, count)) = history.as_mut() {
-                    let history_y = (*count as i64 + i64::from(fields.viewport_y)).max(0);
-                    // The scrollback budget keeps the row count far below `u32::MAX`.
-                    let mut extras = extras((ffi::POINT_TAG_HISTORY, history_y as u32));
+                // Above the screen: a scrollback row captured by the overscan request, oldest
+                // first.
+                if let Some(history) = history.as_mut() {
                     let row =
-                        read_render_row(&mut extras, &fields, self.layout, &mut render.scratch);
+                        read_render_row(&mut extras(), &fields, self.layout, &mut render.scratch);
                     history.push(row);
                 }
                 continue;
@@ -856,18 +900,10 @@ impl GhosttyScreen {
                 };
             }
             if convert && render.stale[y] {
-                // `y` is below the screen height, a `u16`.
-                let mut extras = extras((ffi::POINT_TAG_ACTIVE, y as u32));
                 render.cache[y] =
-                    read_render_row(&mut extras, &fields, self.layout, &mut render.scratch);
+                    read_render_row(&mut extras(), &fields, self.layout, &mut render.scratch);
                 render.stale[y] = false;
             }
-        }
-        #[cfg(test)]
-        {
-            let pages: std::collections::HashSet<usize> =
-                render.scratch.styles.pages.keys().map(|(page, _)| *page).collect();
-            render.max_pages = render.max_pages.max(pages.len());
         }
         let clean = ffi::RENDER_STATE_DIRTY_FALSE;
         // SAFETY: the state is live; the value is a `GhosttyRenderStateDirty`.
@@ -933,7 +969,7 @@ fn create_render() -> Option<Render> {
         fresh: false,
         scratch: Scratch::default(),
         #[cfg(test)]
-        max_pages: 0,
+        fail_row: None,
     };
     // SAFETY: each `_new` call writes one handle into a valid field; a failed call leaves it
     // null, which `Render::drop` passes to the matching free function.
@@ -947,36 +983,41 @@ fn create_render() -> Option<Render> {
     ok.then_some(render)
 }
 
-impl VtScreen for GhosttyScreen {
-    fn new(cols: u16, rows: u16, _options: ScreenOptions) -> Result<Self, ScreenError> {
+impl GhosttyScreen {
+    /// A screen whose terminal allocates through `allocator` (null: the library's default),
+    /// configured as the module documentation describes.
+    fn create(cols: u16, rows: u16, allocator: *const c_void) -> Result<Self, ScreenError> {
         let (cols, rows) = clamp_size(cols, rows);
         let fail = |reason: &str| ScreenError::Backend { cols, rows, reason: reason.to_owned() };
         let layout = CellLayout::linked().map_err(|error| fail(&error))?;
         let render = create_render().ok_or_else(|| fail("render state allocation failed"))?;
         let mut term: ffi::Terminal = ptr::null_mut();
-        // SAFETY: `term` is a valid output; NULL selects the library's default allocator.
-        let result = unsafe { ffi::ghostty_terminal_new(ptr::null(), &raw mut term, cols, rows) };
+        // SAFETY: `term` is a valid output. `allocator` is null, which selects the library's
+        // default, or (tests) a `GhosttyAllocator` that outlives the terminal.
+        let result = unsafe { ffi::ghostty_terminal_new(allocator, &raw mut term, cols, rows) };
         if result != ffi::SUCCESS || term.is_null() {
             return Err(fail(&format!("ghostty_terminal_new returned {result}")));
         }
         let mut screen = Self {
             term,
-            sink: Box::default(),
+            sink: Box::into_raw(Box::default()),
             render: RefCell::new(render),
             layout,
             cols,
             rows,
+            parse: Follower::new(Self::EIGHT_BIT_CONTROLS),
             scrolled: Vec::new(),
+            scrolled_bytes: 0,
             #[cfg(test)]
             check_bulk: false,
         };
-        let userdata: *mut Sink = &raw mut *screen.sink;
+        let userdata = screen.sink;
         let write_pty: ffi::WritePtyFn = on_write_pty;
         let xtversion: ffi::XtversionFn = on_xtversion;
-        // SAFETY: the userdata is the boxed sink, which lives as long as the terminal (the
-        // terminal is freed in `Drop::drop`, before the fields drop). The callbacks have the
-        // signatures of `GhosttyTerminalWritePtyFn` and `GhosttyTerminalXtversionFn`; data and
-        // function pointers are passed by value, as the option table in terminal.h says.
+        // SAFETY: the userdata is the sink, which stays at its address until it is freed after
+        // the terminal (`Drop::drop`). The callbacks have the signatures of
+        // `GhosttyTerminalWritePtyFn` and `GhosttyTerminalXtversionFn`; data and function
+        // pointers are passed by value, as the option table in terminal.h says.
         let configured = unsafe {
             ffi::ghostty_terminal_set(term, ffi::opt::USERDATA, userdata.cast::<c_void>())
                 == ffi::SUCCESS
@@ -995,11 +1036,26 @@ impl VtScreen for GhosttyScreen {
             // Spec §5.7: grapheme clustering. The library starts with mode 2027 off (legacy
             // per-codepoint widths); Console makes it the default, which RIS restores.
             && screen.set(ffi::opt::MODE_DEFAULT, &ffi::ModeConfig { mode: 2027, value: true })
-            && screen.set(ffi::opt::SCROLLBACK_MAX_BYTES, &SCROLLBACK_BYTES);
+            && screen.set(ffi::opt::SCROLLBACK_MAX_BYTES, &SCROLLBACK_BYTES)
+            // Spec §5.6: no kitty graphics in the library (a build without them has nothing to
+            // turn off), and no APC payload buffered.
+            && matches!(
+                screen.set_option(ffi::opt::KITTY_IMAGE_STORAGE_LIMIT, &KITTY_IMAGE_STORAGE),
+                ffi::SUCCESS | ffi::UNSUPPORTED
+            )
+            && screen.set(ffi::opt::APC_MAX_BYTES, &APC_MAX_BYTES);
         if !configured {
             return Err(fail("terminal configuration failed"));
         }
         Ok(screen)
+    }
+}
+
+impl VtScreen for GhosttyScreen {
+    const EIGHT_BIT_CONTROLS: bool = true;
+
+    fn new(cols: u16, rows: u16, _options: ScreenOptions) -> Result<Self, ScreenError> {
+        Self::create(cols, rows, ptr::null())
     }
 
     fn feed(&mut self, bytes: &[u8]) -> usize {
@@ -1007,19 +1063,34 @@ impl VtScreen for GhosttyScreen {
         // Scrollback rows written but not read yet.
         let mut waiting = 0;
         while consumed < bytes.len() {
-            if consumed > 0 && self.scrolled.len() + waiting >= MAX_PENDING_ROWS {
+            if consumed > 0
+                && (self.scrolled.len() + waiting >= MAX_PENDING_ROWS
+                    || self.scrolled_bytes >= MAX_PENDING_BYTES)
+            {
                 break;
             }
             // Every escape sequence starts a piece, so waiting rows are read before a sequence
-            // that could clear the scrollback or switch screens.
+            // that could clear the scrollback, switch screens, or change the size.
             let piece = &bytes[consumed..consumed + next_piece(&bytes[consumed..])];
-            if waiting > 0 && may_change_scrollback(piece) {
+            let hazard = may_change_scrollback(&mut self.parse, piece);
+            if hazard && waiting > 0 {
                 self.harvest();
             }
             // SAFETY: `term` is live and the slice is valid for its length. The callbacks that
-            // may run during the call write only into `self.sink`, which is not borrowed here.
+            // may run during the call write only into the sink, to which no reference exists
+            // during the call.
             unsafe { ffi::ghostty_terminal_vt_write(self.term, piece.as_ptr(), piece.len()) };
             consumed += piece.len();
+            // Tests: the followed parser state is the library's. After an ASCII byte the
+            // library is not inside a UTF-8 sequence, so its ground state is the parser's.
+            #[cfg(test)]
+            if piece.last().is_some_and(u8::is_ascii) {
+                let ground = self.get(ffi::data::VT_GROUND).unwrap_or(false);
+                assert_eq!(self.parse.at_ground(), ground, "parser state after {piece:?}");
+            }
+            if hazard {
+                self.keep_size();
+            }
             waiting = self.get(ffi::data::SCROLLBACK_ROWS).unwrap_or(0);
             if waiting >= HARVEST_BATCH {
                 self.harvest();
@@ -1034,17 +1105,11 @@ impl VtScreen for GhosttyScreen {
     }
 
     fn resize(&mut self, cols: u16, rows: u16) {
-        let (cols, rows) = clamp_size(cols, rows);
-        // SAFETY: `term` is live; the sizes are within the library's limits.
-        let result = unsafe {
-            ffi::ghostty_terminal_resize(self.term, cols, rows, CELL_PIXELS.0, CELL_PIXELS.1)
-        };
-        if result == ffi::SUCCESS {
-            self.cols = cols;
-            self.rows = rows;
+        let previous = (self.cols, self.rows);
+        (self.cols, self.rows) = clamp_size(cols, rows);
+        if !self.resize_library() {
+            (self.cols, self.rows) = previous;
         }
-        self.harvest();
-        self.changed();
     }
 
     fn size(&self) -> (u16, u16) {
@@ -1129,6 +1194,7 @@ impl VtScreen for GhosttyScreen {
     }
 
     fn take_scrolled_rows(&mut self) -> Scrolled {
+        self.scrolled_bytes = 0;
         Scrolled { cleared: false, rows: mem::take(&mut self.scrolled) }
     }
 
@@ -1145,6 +1211,9 @@ impl VtScreen for GhosttyScreen {
 
 #[cfg(test)]
 mod tests {
+    use std::alloc::Layout;
+    use std::cell::Cell;
+
     use proptest::prelude::*;
 
     use super::*;
@@ -1160,6 +1229,12 @@ mod tests {
         assert_eq!(moved.take_replies(), b"\x1b[0n");
     }
 
+    /// Whether each piece, fed in order, may change the scrollback.
+    fn hazards(pieces: &[&[u8]]) -> Vec<bool> {
+        let mut parse = Follower::new(true);
+        pieces.iter().map(|piece| may_change_scrollback(&mut parse, piece)).collect()
+    }
+
     #[test]
     fn sequences_that_can_change_the_scrollback_are_recognized() {
         for piece in [
@@ -1169,30 +1244,183 @@ mod tests {
             b"\x1b[?1049h",
             b"\x1b[?47l",
             b"\x1b[4h",
-            b"\x1b[",
-            b"\x1b[1;2",
+            b"\x1b[?40h",
+            b"\x1b[?1049;3r",
+            // 8-bit controls inside a sequence or string.
+            b"\x1b\x9b3J",
+            b"\x1b[1\x9b2J",
+            b"\x1b\x9b?1049h",
+            b"\x1b_Gq\x9b3J",
+            b"\x1b]0;\x9b\x07",
         ] {
-            assert!(may_change_scrollback(piece), "{piece:?}");
+            assert_eq!(hazards(&[piece]), [true], "{piece:?}");
         }
-        for piece in [&b"text"[..], b"\x1b[31mred", b"\x1b[2;3H", b"\x1b]0;t\x07", b"\x1b7", b""] {
-            assert!(!may_change_scrollback(piece), "{piece:?}");
+        for piece in [
+            &b"text"[..],
+            b"\x1b[31mred",
+            b"\x1b[2;3H",
+            b"\x1b]0;t\x07",
+            b"\x1b7",
+            b"",
+            b"\x1b[2;5r",
+            b"\x1b[?1049s",
+            // At ground, bytes 0x80-0x9F are UTF-8 data.
+            b"\x9b3J",
+            b"\x1b[m caf\xc3\xa9 \xe2\x80\x94 \xe2\x9b\x84",
+        ] {
+            assert_eq!(hazards(&[piece]), [false], "{piece:?}");
         }
+        // The final byte decides, whichever piece or call it comes in.
+        assert_eq!(hazards(&[b"\x1b[", b"3J"]), [false, true]);
+        assert_eq!(hazards(&[b"\x1b[?1049", b"h text"]), [false, true]);
+        assert_eq!(hazards(&[b"\x1b", b"\x9b2J"]), [false, true]);
+        assert_eq!(hazards(&[b"\x1b]0;", b"x\x07 text \x9b"]), [false, false]);
     }
 
     /// Rows waiting in the library's scrollback within one feed call are read before a
-    /// sequence that could change the scrollback.
+    /// sequence that could change the scrollback, also one introduced by an 8-bit control or a
+    /// restore of saved modes; no row is lost or stranded on the inactive screen.
     #[test]
     fn waiting_rows_survive_scrollback_changes() {
-        let lines: String = (0..10).map(|line| format!("l{line}\r\n")).collect();
+        let lines: Vec<u8> = (0..10).flat_map(|line| format!("l{line}\r\n").into_bytes()).collect();
         let expected: Vec<String> = (0..8).map(|line| format!("l{line}")).collect();
-        for change in ["\x1b[3J", "\x1bc", "\x1b[2J", "\x1b[?1049h", "\x1b[?1049h\x1b[?1049l"] {
+        // Saves mode 1049 as set, so that restoring it switches to the alternate screen.
+        let saved: &[u8] = b"\x1b[?1049h\x1b[?1049s\x1b[?1049l";
+        for (before, change) in [
+            (&b""[..], &b"\x1b[3J"[..]),
+            (b"", b"\x1bc"),
+            (b"", b"\x1b[2J"),
+            (b"", b"\x1b[?1049h"),
+            (b"", b"\x1b[?1049h\x1b[?1049l"),
+            (b"", b"\x1b\x9b3J"),
+            (b"", b"\x1b\x9b?1049h"),
+            (b"", b"\x1b[1\x9b?1049h"),
+            (saved, b"\x1b[?1049r"),
+        ] {
             let mut screen = GhosttyScreen::new(10, 3, ScreenOptions::default()).unwrap();
             screen.check_bulk = true;
-            screen.feed_all(format!("{lines}{change}").as_bytes());
+            screen.feed_all(&[before, &lines, change].concat());
             let texts: Vec<String> =
                 screen.take_scrolled_rows().rows.into_iter().map(|row| row.text).collect();
-            assert!(texts.len() >= 8 && texts[..8] == expected, "{change:?}: {texts:?}");
+            assert_eq!(texts, expected, "{:?}", String::from_utf8_lossy(change));
         }
+    }
+
+    /// A row the render state does not hand out makes the backend read that batch cell by cell
+    /// and convert the visible rows in full next time: no row is lost or repeated.
+    #[test]
+    fn a_failed_bulk_read_falls_back_to_per_cell_reads() {
+        let text: String =
+            (0..40).map(|line| format!("\x1b[3{}mline {line}\x1b[m\r\n", line % 8)).collect();
+        let mut reference = GhosttyScreen::new(20, 5, ScreenOptions::default()).unwrap();
+        reference.feed_all(text.as_bytes());
+        let rows = reference.take_scrolled_rows().rows;
+        let visible: Vec<Row> = (0..5).map(|row| reference.row(row)).collect();
+        assert_eq!(rows.len(), 36);
+        // One update reads the 36 scrollback rows, then the 5 visible ones.
+        for fail in [0, 1, 20, 35, 36, 40] {
+            let mut screen = GhosttyScreen::new(20, 5, ScreenOptions::default()).unwrap();
+            screen.render.get_mut().fail_row = Some(fail);
+            screen.feed_all(text.as_bytes());
+            assert_eq!(screen.render.get_mut().fail_row, None, "row {fail} failed");
+            assert_eq!(screen.take_scrolled_rows().rows, rows, "row {fail} failed");
+            assert_eq!((0..5).map(|row| screen.row(row)).collect::<Vec<_>>(), visible);
+        }
+    }
+
+    /// Live and peak bytes the library allocated through [`counting_allocator`].
+    #[derive(Default)]
+    struct Counter {
+        live: Cell<usize>,
+        peak: Cell<usize>,
+    }
+
+    unsafe extern "C" fn counting_alloc(
+        ctx: *mut c_void,
+        len: usize,
+        alignment: u8,
+        _ret: usize,
+    ) -> *mut c_void {
+        // SAFETY: `ctx` is the test's `Counter`, which outlives the terminal.
+        let counter = unsafe { &*ctx.cast::<Counter>() };
+        let Ok(layout) = Layout::from_size_align(len.max(1), 1 << alignment) else {
+            return ptr::null_mut();
+        };
+        // SAFETY: the layout has a non-zero size.
+        let memory = unsafe { std::alloc::alloc(layout) };
+        if !memory.is_null() {
+            counter.live.set(counter.live.get() + len);
+            counter.peak.set(counter.peak.get().max(counter.live.get()));
+        }
+        memory.cast()
+    }
+
+    unsafe extern "C" fn counting_free(
+        ctx: *mut c_void,
+        memory: *mut c_void,
+        len: usize,
+        alignment: u8,
+        _ret: usize,
+    ) {
+        // SAFETY: as in `counting_alloc`.
+        let counter = unsafe { &*ctx.cast::<Counter>() };
+        counter.live.set(counter.live.get() - len);
+        // SAFETY: allocator.h: `memory` came from `counting_alloc`, and the library passes the
+        // length and alignment it allocated with, so this is the layout used there.
+        unsafe {
+            std::alloc::dealloc(
+                memory.cast(),
+                Layout::from_size_align_unchecked(len.max(1), 1 << alignment),
+            );
+        };
+    }
+
+    /// Spec §5.6, §10.3: the library buffers no APC payload and stores no image, so a large
+    /// kitty graphics command does not grow its memory. A terminal with the library's defaults,
+    /// measured the same way, shows that the measurement sees such a buffer.
+    #[test]
+    fn a_large_apc_payload_does_not_grow_the_library() {
+        let payload = [&b"\x1b_Ga=T,f=100;"[..], &vec![b'A'; 4 << 20], b"\x1b\\after"].concat();
+        let counter = Counter::default();
+        let vtable = ffi::AllocatorVtable {
+            alloc: counting_alloc,
+            resize: None,
+            remap: None,
+            free: counting_free,
+            reserved: [ptr::null_mut(); 4],
+        };
+        let allocator = ffi::Allocator {
+            ctx: ptr::from_ref(&counter).cast_mut().cast(),
+            vtable: &raw const vtable,
+        };
+        let allocator: *const c_void = ptr::from_ref(&allocator).cast();
+        let grown = |feed: &mut dyn FnMut()| {
+            counter.peak.set(counter.live.get());
+            let before = counter.live.get();
+            feed();
+            counter.peak.get() - before
+        };
+
+        let mut screen = GhosttyScreen::create(80, 24, allocator).unwrap();
+        screen.feed_all(b"warm up\r\n");
+        let console = grown(&mut || screen.feed_all(&payload));
+        assert_eq!(screen.row(1).text, "after");
+        drop(screen);
+        assert!(console < 64 << 10, "the library allocated {console} bytes for the payload");
+
+        let mut term: ffi::Terminal = ptr::null_mut();
+        // SAFETY: `term` is a valid output; the allocator, its vtable, and its counter outlive
+        // the terminal, which is freed below.
+        let created = unsafe { ffi::ghostty_terminal_new(allocator, &raw mut term, 80, 24) };
+        assert_eq!(created, ffi::SUCCESS);
+        let defaults = grown(&mut || {
+            // SAFETY: `term` is live; the payload is valid for its length. No callback is set.
+            unsafe { ffi::ghostty_terminal_vt_write(term, payload.as_ptr(), payload.len()) };
+        });
+        // SAFETY: `term` was created above and is freed once.
+        unsafe { ffi::ghostty_terminal_free(term) };
+        assert!(defaults >= 4 << 20, "with the library's defaults it allocated {defaults} bytes");
+        assert_eq!(counter.live.get(), 0, "everything the library allocated was freed");
     }
 
     #[test]
@@ -1347,9 +1575,8 @@ mod tests {
         #![proptest_config(ProptestConfig { cases: 300, ..ProptestConfig::default() })]
 
         /// The packed-cell decoding agrees with the library field by field, and rows read in
-        /// bulk (styles cached across rows of a page, row fields read with one call, buffers
-        /// reused) equal the same rows read cell by cell with styles read per row, both the
-        /// scrolled rows and the visible ones, for any stream.
+        /// bulk (row fields read with one call, buffers reused) equal the same rows read cell by
+        /// cell, both the scrolled rows and the visible ones, for any stream.
         #[test]
         fn bulk_reads_equal_per_cell_reads(
             data in crate::conformance::vt_stream(),
@@ -1365,10 +1592,10 @@ mod tests {
         }
     }
 
-    /// Styled output whose scrollback spans several pages in one update: rows read with styles
-    /// cached across rows equal rows read cell by cell, for the scrolled rows and the screen.
+    /// Styled output whose scrollback spans several pages in one update: rows read in bulk
+    /// equal rows read cell by cell, for the scrolled rows and the screen.
     #[test]
-    fn styles_cached_across_rows_match_per_cell_reads() {
+    fn styled_rows_across_pages_match_per_cell_reads() {
         let mut text = String::new();
         for line in 0..6000usize {
             for word in 0..8usize {
@@ -1388,7 +1615,5 @@ mod tests {
         assert_eq!(screen.take_scrolled_rows().rows.len(), 6000 - 23);
         let visible: Vec<Row> = (0..24).map(|row| screen.row(row)).collect();
         assert_eq!(visible, screen.visible_rows_per_cell());
-        let pages = screen.render.borrow().max_pages;
-        assert!(pages >= 2, "one update's styles came from {pages} page(s); the test needs more");
     }
 }

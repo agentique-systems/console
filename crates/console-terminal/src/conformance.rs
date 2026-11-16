@@ -12,7 +12,7 @@ use proptest::prelude::*;
 use crate::emulator::{Emulator, MAX_LINE_BYTES, OutputEvent, OutputLine};
 use crate::screen::{
     Attrs, Color, CursorShape, FEED_PIECE, MAX_COLS, MAX_PENDING_ROWS, MAX_ROWS, MIN_COLS,
-    MIN_ROWS, Modes, MouseEncoding, MouseTracking, Row, ScreenOptions, Style, VtScreen,
+    MIN_ROWS, Modes, MouseEncoding, MouseTracking, Row, ScreenOptions, Style, StyleRun, VtScreen,
 };
 
 pub(crate) type CaseResult = Result<(), String>;
@@ -1205,6 +1205,137 @@ pub(crate) fn finish_run_clears_and_keeps_modes<S: VtScreen>() -> CaseResult {
     Ok(())
 }
 
+/// Spec §5.3, §4.5 rule 1: cells the program protected (SPA/EPA, DECSCA) are cleared after the
+/// run like any other, so they never reach the next run's output.
+pub(crate) fn finish_run_clears_protected_cells<S: VtScreen>() -> CaseResult {
+    // DECSCA first: ED spares SPA-protected cells only while SPA was the last protection used.
+    let mut s = fed::<S>(10, 3, "\x1b[1\"qdec\x1b[0\"q\r\n\x1bVsecret\x1bW")?;
+    ensure_eq!(shape_of(&s.finish_run()), strings(&["dec", "secret"]), "output of the run");
+    ensure_eq!(s.hard_resets(), 0, "the clear needed a full reset");
+    ensure_eq!(texts(&s), strings(&["", "", ""]), "cleared screen");
+    s.feed_all(b"next");
+    ensure_eq!(shape_of(&s.finish_run()), strings(&["next"]), "output of the next run");
+    Ok(())
+}
+
+/// Spec §5.3, §4.5 rule 1: origin mode with a scroll region below the top row does not keep the
+/// rows above the region from being cleared after the run.
+pub(crate) fn finish_run_resets_origin_mode<S: VtScreen>() -> CaseResult {
+    let mut s = fed::<S>(10, 4, "top\r\n\x1b[2;4r\x1b[?6hin")?;
+    ensure_eq!(shape_of(&s.finish_run()), strings(&["top", "in"]), "output of the run");
+    ensure_eq!(s.hard_resets(), 0, "the clear needed a full reset");
+    ensure_eq!(texts(&s), strings(&["", "", "", ""]), "cleared screen");
+    ensure_eq!(pos(&s), (0, 0), "cursor home");
+    s.feed_all(b"next\r\n");
+    ensure_eq!(shape_of(&s.finish_run()), strings(&["next"]), "output of the next run");
+    Ok(())
+}
+
+/// Spec §5.3, §5.4: a run that ends on the alternate screen leaves it; its primary rows are
+/// output with it, nothing of the alternate screen is, and none of it reaches the next run.
+pub(crate) fn finish_run_leaves_the_alternate_screen<S: VtScreen>() -> CaseResult {
+    let mut s = fed::<S>(10, 3, "before\r\n\x1b[?1049hfull screen")?;
+    ensure!(s.modes().alt_screen, "the run is on the alternate screen");
+    ensure_eq!(shape_of(&s.finish_run()), strings(&["before"]), "output of the run");
+    ensure!(!s.modes().alt_screen, "back on the primary screen");
+    ensure_eq!(s.hard_resets(), 0, "the clear needed a full reset");
+    ensure_eq!(texts(&s), strings(&["", "", ""]), "cleared screen");
+    s.feed_all(b"next\r\n\x1b[?1049hx\x1b[?1049l");
+    ensure_eq!(shape_of(&s.finish_run()), strings(&["next"]), "output of the next run");
+    Ok(())
+}
+
+/// Spec §5.3: an erase introduced by an 8-bit control inside a sequence (`ESC 0x9B 2 J`) is
+/// recorded exactly when the library performs it, after the rows that left the screen before.
+pub(crate) fn eight_bit_erases_are_recorded<S: VtScreen>() -> CaseResult {
+    let mut s = fed::<S>(10, 3, "l0\r\nl1\r\nl2\r\nl3\r\n")?;
+    ensure_eq!(output(&mut s), strings(&["l0", "l1"]), "output before the erase");
+    s.feed_all(b"\x1b\x9b2J");
+    let erased = texts(&s).iter().all(String::is_empty);
+    ensure_eq!(erased, S::EIGHT_BIT_CONTROLS, "the library erases exactly when it says so");
+    let expected: &[&str] = if erased { &["<cleared>"] } else { &[] };
+    ensure_eq!(output(&mut s), strings(expected), "a clear marker exactly when it erased");
+
+    // 0x9B inside a control sequence starts a new one: ED 3.
+    let mut s = screen::<S>(10, 3)?;
+    s.feed_all(b"l0\r\nl1\r\nl2\r\nl3\r\n\x1b[1\x9b3Jx");
+    let expected: &[&str] =
+        if S::EIGHT_BIT_CONTROLS { &["l0", "l1", "<cleared>"] } else { &["l0", "l1"] };
+    ensure_eq!(output(&mut s), strings(expected), "ED 3 after the rows that left before it");
+    Ok(())
+}
+
+/// Spec §7.6: the size belongs to the pane. A program cannot change it (DECCOLM with mode 40
+/// set): the screen keeps its width, and text wraps at it.
+pub(crate) fn program_cannot_change_the_size<S: VtScreen>() -> CaseResult {
+    for switch in ["\x1b[?40h\x1b[?3h", "\x1b[?40h\x1b[?3l", "\x1b[?40h\x1b[?3h\x1b[?3;40r"] {
+        let mut s = fed::<S>(60, 4, &format!("before\r\n{switch}"))?;
+        ensure_eq!(s.size(), (60, 4), "{switch:?}: size");
+        s.feed_all(format!("\r{}", "x".repeat(100)).as_bytes());
+        let rows = rows_of(&s);
+        for row in &rows {
+            check_row(row, 60)?;
+        }
+        let wrapped = rows.iter().position(|row| row.wrapped).ok_or("no row wrapped")?;
+        ensure_eq!(rows[wrapped].text, "x".repeat(60), "{switch:?}: the row that wrapped");
+        ensure_eq!(rows[wrapped + 1].text, "x".repeat(40), "{switch:?}: the rest of the line");
+    }
+    Ok(())
+}
+
+/// Spec §10.3: a line of one row longer than `MAX_LINE_BYTES` (a wide screen of clusters) is
+/// output in parts too; the parts end at cluster boundaries and concatenate to the row.
+pub(crate) fn long_rows_are_output_in_parts<S: VtScreen>() -> CaseResult {
+    // 97 bytes per cell (3-byte marks), 32 marks: the most `alacritty_terminal` keeps.
+    let cell = format!("e{}", "\u{20d7}".repeat(32));
+    let row = cell.repeat(usize::from(MAX_COLS));
+    let mut s = screen::<S>(MAX_COLS, 2)?;
+    s.feed_all(format!("{row}\r\n\r\n").as_bytes());
+    let lines = lines_of(s.take_output());
+    ensure_eq!(lines.len(), 2, "parts of the row");
+    ensure!(lines[0].continues && !lines[1].continues, "the first part continues");
+    for line in &lines {
+        ensure!(line.text.len() <= MAX_LINE_BYTES, "a part of {} bytes", line.text.len());
+        ensure!(line.text.len() % cell.len() == 0, "a part ends inside a cluster");
+        check_runs(&line.text, &line.runs, "a part")?;
+    }
+    ensure!(lines[0].text.clone() + &lines[1].text == row, "the parts concatenate to the row");
+    ensure_eq!(lines[0].cells() + lines[1].cells(), usize::from(MAX_COLS), "cells of the parts");
+    Ok(())
+}
+
+/// Spec §10.3: the output waiting after one feed call stays within the session host's 8 MB
+/// budget even when every row is large: a repeat fills a row of 1,000 four-byte characters
+/// from ten bytes of input. No line is lost.
+pub(crate) fn pending_output_is_bounded_by_bytes<S: VtScreen>() -> CaseResult {
+    const LINES: usize = 3000;
+    const BUDGET: usize = 8 * 1024 * 1024;
+    let input = "\u{1d400}\x1b[999b\r\n".repeat(LINES);
+    let expected = "\u{1d400}".repeat(usize::from(MAX_COLS));
+    let mut s = screen::<S>(MAX_COLS, 24)?;
+    let mut rest = input.as_bytes();
+    let (mut calls, mut lines) = (0, 0);
+    while !rest.is_empty() {
+        let used = s.feed(rest);
+        ensure!(used > 0, "feed made no progress");
+        rest = &rest[used..];
+        calls += 1;
+        let taken = lines_of(s.take_output());
+        let bytes: usize = taken
+            .iter()
+            .map(|line| line.text.len() + line.runs.len() * std::mem::size_of::<StyleRun>())
+            .sum();
+        ensure!(bytes <= BUDGET, "{bytes} bytes of output waited after one feed call");
+        for line in &taken {
+            ensure!(line.text == expected, "line {lines} is {} bytes", line.text.len());
+            lines += 1;
+        }
+    }
+    ensure!(calls > 1, "the whole input was consumed in one call");
+    ensure_eq!(lines, LINES - 23, "lines that left the screen");
+    Ok(())
+}
+
 /// Spec §10.3: a logical line longer than `MAX_LINE_BYTES` is output in parts; the parts
 /// concatenate to the line.
 pub(crate) fn long_lines_are_output_in_parts<S: VtScreen>() -> CaseResult {
@@ -1218,7 +1349,7 @@ pub(crate) fn long_lines_are_output_in_parts<S: VtScreen>() -> CaseResult {
     ensure!(lines.len() >= 3, "{} parts", lines.len());
     ensure!(lines[..lines.len() - 1].iter().all(|line| line.continues), "parts continue");
     ensure!(!lines[lines.len() - 1].continues, "the last part ends the line");
-    ensure!(lines.iter().all(|line| line.text.len() < MAX_LINE_BYTES + 80), "parts are bounded");
+    ensure!(lines.iter().all(|line| line.text.len() <= MAX_LINE_BYTES), "parts are bounded");
     let joined: String = lines.iter().map(|line| line.text.as_str()).collect();
     ensure!(joined == text, "the parts concatenate to the line");
     Ok(())
@@ -1452,6 +1583,15 @@ fn observe<S: VtScreen>(cols: u16, rows: u16, parts: &[&[u8]]) -> Result<Observa
         }
     }
     output.extend(s.finish_run());
+    // Spec §4.5 rule 1: nothing of this stream can reach the next run.
+    ensure_eq!(s.hard_resets(), 0, "the clear after the run needed a full reset");
+    ensure!(!s.modes().alt_screen, "the alternate screen is shown after the run");
+    ensure_eq!(pos(&s), (0, 0), "cursor after the run");
+    let left = texts(&s);
+    ensure!(
+        left.iter().all(|row| row.bytes().all(|byte| byte == b' ')),
+        "left after the run: {left:?}"
+    );
     Ok(Observation { rows, output, cursor, modes: s.modes(), replies })
 }
 
@@ -1482,7 +1622,8 @@ fn vt_fragment() -> impl Strategy<Value = Vec<u8>> {
         });
     let mode = (
         prop::sample::select(vec![
-            1u16, 4, 6, 7, 9, 25, 47, 1000, 1002, 1003, 1004, 1006, 1047, 1048, 1049, 2004, 2026,
+            1u16, 3, 4, 6, 7, 9, 25, 40, 47, 69, 1000, 1002, 1003, 1004, 1006, 1047, 1048, 1049,
+            2004, 2026,
         ]),
         any::<bool>(),
     )
@@ -1508,6 +1649,16 @@ fn vt_fragment() -> impl Strategy<Value = Vec<u8>> {
         .prop_map(|sequence| sequence.as_bytes().to_vec()),
         2 => prop::sample::select(vec!["中", "é", "e\u{301}", "👨\u{200d}👩", "\u{fe0f}", "한", "ａ"])
             .prop_map(|text| text.as_bytes().to_vec()),
+        // 8-bit controls, mode save and restore, protection (SPA/EPA, DECSCA), origin mode and
+        // margins, DECCOLM.
+        3 => prop::sample::select(vec![
+            &b"\x9b"[..], b"\x90", b"\x9d", b"\x9f", b"\x9c", b"\x85", b"\x1b\x9b2J",
+            b"\x1b\x9b3J", b"\x1b[1\x9b2J", b"\x1b_G\x9b3J", b"\x1b\x9b?1049h",
+            b"\x1b[?1049s", b"\x1b[?1049r", b"\x1b[?47;6r", b"\x1b[?3;6;40r", b"\x1bV", b"\x1bW",
+            b"\x1b[1\"q", b"\x1b[0\"q", b"\x1b[?2J", b"\x1b[?6h", b"\x1b[2;5r", b"\x1b[3;8s",
+            b"\x1b[?40h\x1b[?3h", b"\x1b[?40h\x1b[?3l",
+        ])
+        .prop_map(<[u8]>::to_vec),
         2 => proptest::collection::vec(any::<u8>(), 0..8),
         1 => Just(b"\x1b".to_vec()),
         1 => Just(b"\x1b[".to_vec()),
@@ -1750,7 +1901,14 @@ macro_rules! with_cases {
             clear_scrollback_during_run,
             finish_run_outputs_the_screen,
             finish_run_clears_and_keeps_modes,
+            finish_run_clears_protected_cells,
+            finish_run_resets_origin_mode,
+            finish_run_leaves_the_alternate_screen,
+            eight_bit_erases_are_recorded,
+            program_cannot_change_the_size,
             long_lines_are_output_in_parts,
+            long_rows_are_output_in_parts,
+            pending_output_is_bounded_by_bytes,
             no_line_lost_in_100k_lines,
             no_reply_to_title_report,
             no_reply_to_clipboard_read,

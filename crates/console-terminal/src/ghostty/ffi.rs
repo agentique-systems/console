@@ -15,6 +15,8 @@ pub(crate) type GResult = i32;
 pub(crate) const SUCCESS: GResult = 0;
 /// `GHOSTTY_OUT_OF_SPACE`.
 pub(crate) const OUT_OF_SPACE: GResult = -3;
+/// `GHOSTTY_UNSUPPORTED`.
+pub(crate) const UNSUPPORTED: GResult = -8;
 
 /// `GhosttyTerminal`: opaque handle.
 pub(crate) type Terminal = *mut c_void;
@@ -68,7 +70,8 @@ pub(crate) struct Point {
     pub value: PointValue,
 }
 
-/// `GHOSTTY_POINT_TAG_ACTIVE`.
+/// `GHOSTTY_POINT_TAG_ACTIVE` (tests read visible rows cell by cell with it).
+#[cfg(test)]
 pub(crate) const POINT_TAG_ACTIVE: i32 = 0;
 /// `GHOSTTY_POINT_TAG_HISTORY`.
 pub(crate) const POINT_TAG_HISTORY: i32 = 3;
@@ -203,6 +206,28 @@ pub(crate) struct MemoryUsage {
     pub alternate_image_bytes: u64,
 }
 
+/// `GhosttyAllocatorVtable` (tests count the library's allocations with it).
+#[cfg(test)]
+#[repr(C)]
+pub(crate) struct AllocatorVtable {
+    pub alloc: unsafe extern "C" fn(*mut c_void, usize, u8, usize) -> *mut c_void,
+    pub resize:
+        Option<unsafe extern "C" fn(*mut c_void, *mut c_void, usize, u8, usize, usize) -> bool>,
+    pub remap: Option<
+        unsafe extern "C" fn(*mut c_void, *mut c_void, usize, u8, usize, usize) -> *mut c_void,
+    >,
+    pub free: unsafe extern "C" fn(*mut c_void, *mut c_void, usize, u8, usize),
+    pub reserved: [*mut c_void; 4],
+}
+
+/// `GhosttyAllocator`.
+#[cfg(test)]
+#[repr(C)]
+pub(crate) struct Allocator {
+    pub ctx: *mut c_void,
+    pub vtable: *const AllocatorVtable,
+}
+
 /// `GhosttyTerminalWritePtyFn`.
 pub(crate) type WritePtyFn =
     unsafe extern "C" fn(terminal: Terminal, userdata: *mut c_void, data: *const u8, len: usize);
@@ -215,6 +240,8 @@ pub(crate) mod opt {
     pub(crate) const USERDATA: i32 = 1;
     pub(crate) const WRITE_PTY: i32 = 2;
     pub(crate) const XTVERSION: i32 = 5;
+    pub(crate) const KITTY_IMAGE_STORAGE_LIMIT: i32 = 16;
+    pub(crate) const APC_MAX_BYTES: i32 = 20;
     pub(crate) const SCROLLBACK_MAX_BYTES: i32 = 28;
     pub(crate) const TITLE_REPORT: i32 = 33;
     pub(crate) const MODE_DEFAULT: i32 = 34;
@@ -224,6 +251,8 @@ pub(crate) mod opt {
 
 /// `GhosttyTerminalData` values.
 pub(crate) mod data {
+    pub(crate) const COLS: i32 = 1;
+    pub(crate) const ROWS: i32 = 2;
     pub(crate) const CURSOR_X: i32 = 3;
     pub(crate) const CURSOR_Y: i32 = 4;
     pub(crate) const CURSOR_PENDING_WRAP: i32 = 5;
@@ -233,6 +262,8 @@ pub(crate) mod data {
     pub(crate) const MOUSE_TRACKING: i32 = 11;
     pub(crate) const SCROLLBACK_ROWS: i32 = 15;
     pub(crate) const MODE: i32 = 37;
+    #[cfg(test)]
+    pub(crate) const VT_GROUND: i32 = 38;
     pub(crate) const MEMORY_USAGE: i32 = 42;
 }
 
@@ -531,6 +562,22 @@ mod tests {
                 ("alternate_image_bytes", offset_of!(MemoryUsage, alternate_image_bytes)),
             ],
         );
+        check(
+            "GhosttyAllocatorVtable",
+            size_of::<AllocatorVtable>(),
+            &[
+                ("alloc", offset_of!(AllocatorVtable, alloc)),
+                ("resize", offset_of!(AllocatorVtable, resize)),
+                ("remap", offset_of!(AllocatorVtable, remap)),
+                ("free", offset_of!(AllocatorVtable, free)),
+                ("reserved", offset_of!(AllocatorVtable, reserved)),
+            ],
+        );
+        check(
+            "GhosttyAllocator",
+            size_of::<Allocator>(),
+            &[("ctx", offset_of!(Allocator, ctx)), ("vtable", offset_of!(Allocator, vtable))],
+        );
         for (name, size) in [("GhosttyCell", 8), ("GhosttyRow", 8), ("GhosttyMode", 2)] {
             assert_eq!(types[name]["size"].as_u64(), Some(size), "size of {name}");
         }
@@ -550,6 +597,7 @@ mod tests {
         let values: &[(&str, &str, i64)] = &[
             ("GhosttyResult", "SUCCESS", SUCCESS.into()),
             ("GhosttyResult", "OUT_OF_SPACE", OUT_OF_SPACE.into()),
+            ("GhosttyResult", "UNSUPPORTED", UNSUPPORTED.into()),
             ("GhosttyPointTag", "ACTIVE", POINT_TAG_ACTIVE.into()),
             ("GhosttyPointTag", "HISTORY", POINT_TAG_HISTORY.into()),
             ("GhosttyStyleColorTag", "PALETTE", STYLE_COLOR_PALETTE.into()),
@@ -562,11 +610,19 @@ mod tests {
             ("GhosttyTerminalOption", "USERDATA", opt::USERDATA.into()),
             ("GhosttyTerminalOption", "WRITE_PTY", opt::WRITE_PTY.into()),
             ("GhosttyTerminalOption", "XTVERSION", opt::XTVERSION.into()),
+            (
+                "GhosttyTerminalOption",
+                "KITTY_IMAGE_STORAGE_LIMIT",
+                opt::KITTY_IMAGE_STORAGE_LIMIT.into(),
+            ),
+            ("GhosttyTerminalOption", "APC_MAX_BYTES", opt::APC_MAX_BYTES.into()),
             ("GhosttyTerminalOption", "SCROLLBACK_MAX_BYTES", opt::SCROLLBACK_MAX_BYTES.into()),
             ("GhosttyTerminalOption", "TITLE_REPORT", opt::TITLE_REPORT.into()),
             ("GhosttyTerminalOption", "MODE_DEFAULT", opt::MODE_DEFAULT.into()),
             ("GhosttyTerminalOption", "MODE", opt::MODE.into()),
             ("GhosttyTerminalOption", "RESIZE_PULL_SCROLLBACK", opt::RESIZE_PULL_SCROLLBACK.into()),
+            ("GhosttyTerminalData", "COLS", data::COLS.into()),
+            ("GhosttyTerminalData", "ROWS", data::ROWS.into()),
             ("GhosttyTerminalData", "CURSOR_X", data::CURSOR_X.into()),
             ("GhosttyTerminalData", "CURSOR_Y", data::CURSOR_Y.into()),
             ("GhosttyTerminalData", "CURSOR_PENDING_WRAP", data::CURSOR_PENDING_WRAP.into()),
@@ -576,6 +632,7 @@ mod tests {
             ("GhosttyTerminalData", "MOUSE_TRACKING", data::MOUSE_TRACKING.into()),
             ("GhosttyTerminalData", "SCROLLBACK_ROWS", data::SCROLLBACK_ROWS.into()),
             ("GhosttyTerminalData", "MODE", data::MODE.into()),
+            ("GhosttyTerminalData", "VT_GROUND", data::VT_GROUND.into()),
             ("GhosttyTerminalData", "MEMORY_USAGE", data::MEMORY_USAGE.into()),
             ("GhosttyTerminalScreen", "ALTERNATE", SCREEN_ALTERNATE.into()),
             ("GhosttyCellData", "CODEPOINT", cell_data::CODEPOINT.into()),

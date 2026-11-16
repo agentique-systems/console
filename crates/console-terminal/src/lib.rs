@@ -46,6 +46,7 @@ mod emulator;
 #[cfg(feature = "ghostty")]
 #[allow(unsafe_code, reason = "FFI binding to the libghostty-vt C ABI")]
 mod ghostty;
+mod parse;
 mod replies;
 mod scanner;
 mod screen;
@@ -63,9 +64,9 @@ pub use crate::scanner::{
     ScanLimits, Tail,
 };
 pub use crate::screen::{
-    Attrs, Color, CursorShape, CursorState, FEED_PIECE, MAX_COLS, MAX_PENDING_ROWS, MAX_ROWS,
-    MIN_COLS, MIN_ROWS, Modes, MouseEncoding, MouseTracking, Row, ScreenError, ScreenOptions,
-    Scrolled, Style, StyleRun, VtScreen,
+    Attrs, Color, CursorShape, CursorState, FEED_PIECE, MAX_COLS, MAX_PENDING_BYTES,
+    MAX_PENDING_ROWS, MAX_ROWS, MIN_COLS, MIN_ROWS, Modes, MouseEncoding, MouseTracking, Row,
+    ScreenError, ScreenOptions, Scrolled, Style, StyleRun, VtScreen,
 };
 
 /// The VT backend Console builds on (ADR-011).

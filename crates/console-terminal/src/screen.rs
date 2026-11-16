@@ -22,6 +22,12 @@ pub const MAX_ROWS: u16 = 500;
 /// input (spec §5.6, §6.4).
 pub const MAX_PENDING_ROWS: usize = 4096;
 
+/// Bytes of output (text and style runs of scrolled rows, see [`Row::output_bytes`]) waiting
+/// to be taken at which [`VtScreen::feed`] and the emulator adapter stop consuming input. The
+/// session host holds at most 8 MB of unacknowledged output (spec §10.3); this bound is a
+/// quarter of it, so that what one call adds beyond it still fits.
+pub const MAX_PENDING_BYTES: usize = 2 * 1024 * 1024;
+
 /// Largest piece of input that [`VtScreen::feed`] processes between two checks of
 /// [`MAX_PENDING_ROWS`]. A piece also ends before every `ESC`.
 pub const FEED_PIECE: usize = 1024;
@@ -300,6 +306,11 @@ impl Row {
             (&self.text[start..start + run.len as usize], run.style)
         })
     }
+
+    /// Bytes the row's output holds: its text and its style runs ([`MAX_PENDING_BYTES`]).
+    pub fn output_bytes(&self) -> usize {
+        self.text.len() + self.runs.len() * std::mem::size_of::<StyleRun>()
+    }
 }
 
 /// Builds a [`Row`] cluster by cluster and keeps the run rules documented on [`StyleRun`].
@@ -397,6 +408,12 @@ pub struct Scrolled {
 ///   answers a query with text the program could set, in particular not title reports
 ///   (`CSI 21 t`, `CSI 20 t`) and not clipboard reads (spec §13.2).
 pub trait VtScreen {
+    /// Whether the library acts on an 8-bit C1 control (0x80–0x9F) inside an escape sequence,
+    /// a control sequence, or a control string, as the DEC parser does (0x9B starts a control
+    /// sequence). In the ground state both libraries decode UTF-8, and such bytes are text.
+    /// The emulator adapter follows this when it looks for erases.
+    const EIGHT_BIT_CONTROLS: bool = false;
+
     /// Creates a blank screen with the cursor at the top left.
     fn new(cols: u16, rows: u16, options: ScreenOptions) -> Result<Self, ScreenError>
     where
@@ -406,8 +423,9 @@ pub trait VtScreen {
     ///
     /// The input is processed in pieces. A piece ends before the next `ESC` and is at most
     /// [`FEED_PIECE`] bytes long. Before every piece but the first, the call returns if
-    /// [`MAX_PENDING_ROWS`] or more scrolled rows are waiting. The caller then takes the rows
-    /// and the replies and calls again with the rest (spec §6.4):
+    /// [`MAX_PENDING_ROWS`] or more scrolled rows, or [`MAX_PENDING_BYTES`] or more bytes of
+    /// them, are waiting. The caller then takes the rows and the replies and calls again with
+    /// the rest (spec §6.4):
     ///
     /// ```
     /// # use console_terminal::{DefaultScreen, ScreenOptions, VtScreen};
@@ -430,7 +448,9 @@ pub trait VtScreen {
     /// piece are ever waiting. One piece scrolls at most [`FEED_PIECE`] rows with its text,
     /// plus what its one escape sequence can scroll: the screen height (`CSI n S`, ED 2) or
     /// `131,070 / cols + 1` rows (`CSI 65535 b` repeating a double-width character). Each row
-    /// holds at most `cols` cells.
+    /// holds at most `cols` cells. A backend may read rows from its library in batches; the
+    /// rows of one batch can then come on top of the byte bound (the libghostty-vt backend
+    /// documents its batch).
     #[must_use = "bytes that were not consumed must be fed again after taking the scrolled rows"]
     fn feed(&mut self, bytes: &[u8]) -> usize;
 

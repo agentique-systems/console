@@ -42,8 +42,9 @@ use alacritty_terminal::vte::ansi::{
 use unicode_width::UnicodeWidthChar;
 
 use crate::screen::{
-    Attrs, Color, CursorShape, CursorState, MAX_PENDING_ROWS, Modes, MouseEncoding, MouseTracking,
-    Row, RowBuilder, ScreenError, ScreenOptions, Scrolled, Style, VtScreen, clamp_size, next_piece,
+    Attrs, Color, CursorShape, CursorState, MAX_PENDING_BYTES, MAX_PENDING_ROWS, Modes,
+    MouseEncoding, MouseTracking, Row, RowBuilder, ScreenError, ScreenOptions, Scrolled, Style,
+    VtScreen, clamp_size, next_piece,
 };
 
 const ESC: u8 = 0x1b;
@@ -247,7 +248,7 @@ struct Utf8Carry {
 struct Ext {
     replies: Replies,
     /// Harvested rows that have not been taken yet.
-    scrolled: Vec<Row>,
+    scrolled: Pending,
     /// ED 3 arrived since the last harvest was taken.
     cleared: bool,
     /// A synchronized update is open.
@@ -260,12 +261,41 @@ struct Ext {
 }
 
 /// Moves the library's scrollback rows into `out`, oldest first.
-fn harvest(term: &mut Term<Replies>, out: &mut Vec<Row>) {
+/// Harvested rows that have not been taken yet, and the bytes they hold.
+#[derive(Default)]
+struct Pending {
+    rows: Vec<Row>,
+    bytes: usize,
+}
+
+impl Pending {
+    fn push(&mut self, row: Row) {
+        self.bytes += row.output_bytes();
+        self.rows.push(row);
+    }
+
+    fn clear(&mut self) {
+        self.rows.clear();
+        self.bytes = 0;
+    }
+
+    /// [`MAX_PENDING_ROWS`] rows or [`MAX_PENDING_BYTES`] bytes wait.
+    fn full(&self) -> bool {
+        self.rows.len() >= MAX_PENDING_ROWS || self.bytes >= MAX_PENDING_BYTES
+    }
+
+    fn take(&mut self) -> Vec<Row> {
+        self.bytes = 0;
+        mem::take(&mut self.rows)
+    }
+}
+
+fn harvest(term: &mut Term<Replies>, out: &mut Pending) {
     let history = term.grid().history_size();
     if history == 0 {
         return;
     }
-    out.reserve(history);
+    out.rows.reserve(history);
     let grid = term.grid();
     // History lines have negative indices; the oldest is the most negative. The count fits an
     // i32 because the library is capped at HISTORY_LIMIT (2^24) lines.
@@ -773,7 +803,7 @@ impl VtScreen for AlacrittyScreen {
             carry: Utf8Carry::default(),
             ext: Ext {
                 replies,
-                scrolled: Vec::new(),
+                scrolled: Pending::default(),
                 cleared: false,
                 sync: false,
                 x10_mouse: false,
@@ -786,7 +816,7 @@ impl VtScreen for AlacrittyScreen {
     fn feed(&mut self, bytes: &[u8]) -> usize {
         let mut consumed = 0;
         while consumed < bytes.len() {
-            if consumed > 0 && self.ext.scrolled.len() >= MAX_PENDING_ROWS {
+            if consumed > 0 && self.ext.scrolled.full() {
                 break;
             }
             let piece = next_piece(&bytes[consumed..]);
@@ -867,10 +897,7 @@ impl VtScreen for AlacrittyScreen {
     }
 
     fn take_scrolled_rows(&mut self) -> Scrolled {
-        Scrolled {
-            cleared: mem::take(&mut self.ext.cleared),
-            rows: mem::take(&mut self.ext.scrolled),
-        }
+        Scrolled { cleared: mem::take(&mut self.ext.cleared), rows: self.ext.scrolled.take() }
     }
 
     fn take_replies(&mut self) -> Vec<u8> {
