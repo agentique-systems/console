@@ -343,16 +343,42 @@ fn bench<S: VtScreen>(
     Ok(())
 }
 
+/// Profiling: only the SGR-heavy input on libghostty-vt, `rounds` times (`cargo xtask vt
+/// --profile-sgr` runs this under `perf` or callgrind).
+#[cfg(feature = "ghostty")]
+fn profile_sgr(sgr: &[u8], rounds: u32) -> Result<(), String> {
+    for _ in 0..rounds {
+        let (speed, lines) = throughput::<console_terminal::GhosttyScreen>(sgr, 80, 24)?;
+        println!("  SGR-heavy lines on libghostty-vt: {speed:.1} MiB/s ({lines} output lines)");
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "ghostty"))]
+fn profile_sgr(_sgr: &[u8], _rounds: u32) -> Result<(), String> {
+    Err("the SGR profile needs the `ghostty` feature".to_owned())
+}
+
+/// `vt_bench [MiB] [sgr [rounds]]`: every measurement with `MiB` of plain text (default 32) and
+/// half as much of the other inputs; with `sgr`, only the SGR-heavy input on libghostty-vt.
 fn main() -> Result<(), String> {
-    let megabytes = std::env::args().nth(1).and_then(|arg| arg.parse().ok()).unwrap_or(32);
+    let mut args = std::env::args().skip(1);
+    let megabytes = args.next().and_then(|arg| arg.parse().ok()).unwrap_or(32);
+    let only = args.next();
+    let rounds = args.next().and_then(|arg| arg.parse().ok()).unwrap_or(1);
     println!(
         "vt_bench: debug assertions {}, {} {}",
         if cfg!(debug_assertions) { "on" } else { "off" },
         std::env::consts::OS,
         std::env::consts::ARCH
     );
-    let plain = plain_lines(megabytes);
     let sgr = sgr_lines((megabytes / 2).max(1));
+    match only.as_deref() {
+        None => {}
+        Some("sgr") => return profile_sgr(&sgr, rounds),
+        Some(other) => return Err(format!("unknown selection {other:?} (only `sgr`)")),
+    }
+    let plain = plain_lines(megabytes);
     let tui = tui_frames((megabytes / 2).max(1), 120, 40);
     // The same plain text on the alternate screen: rows scroll off without becoming output, so
     // this measures the library's parser and screen alone, without the output path.

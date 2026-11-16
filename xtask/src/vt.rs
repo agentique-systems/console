@@ -16,7 +16,17 @@
 //! `$XDG_CACHE_HOME/console-dev`, else `$HOME/.cache/console-dev`. Nothing is written into
 //! the repository or a cargo target directory. `cargo build` links what this task installed
 //! and never downloads anything.
+//!
+//! A builder of `cargo xtask remote run` that serves one run starts with an empty cache, so the
+//! library must be built in the run that uses it. For that the task runs cargo commands after
+//! the build (`--then`), and the Spike V measurements (`--bench`, `--profile-sgr`):
+//!
+//! ```text
+//! cargo xtask vt --target aarch64-unknown-linux-gnu --target x86_64-unknown-linux-gnu \
+//!     --then "nextest run -p console-terminal --features ghostty" --bench --profile-sgr
+//! ```
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -37,37 +47,86 @@ pub(crate) use pin::ZIG_VERSION;
 /// Arguments for `cargo xtask vt`.
 #[derive(clap::Args)]
 pub struct Args {
-    /// Rust target triple to build the library for. Default: the host's (MSVC on Windows,
-    /// glibc on Linux).
+    /// Rust target triple to build the library for; repeat it for several. Default: the
+    /// host's (MSVC on Windows, glibc on Linux).
     #[arg(long)]
-    target: Option<String>,
+    target: Vec<String>,
     /// Print only the directory of the installed library on stdout (for scripts).
     #[arg(long)]
     print_dir: bool,
     /// Fetch and verify the pinned Zig toolchain only.
     #[arg(long)]
     zig_only: bool,
+    /// After the library is built, run `cargo` with these arguments: one string, split at
+    /// whitespace. Repeat it for several commands; they run in order, each even when an earlier
+    /// one failed, and the task fails if any failed.
+    #[arg(long, value_name = "CARGO ARGS", allow_hyphen_values = true)]
+    then: Vec<String>,
+    /// After the `--then` commands, run `vt_bench` with the inputs and profiles of
+    /// `docs/progress/spikes/V.md`: the dev profile once (16), the optimized-package profile
+    /// twice (32).
+    #[arg(long)]
+    bench: bool,
+    /// Linux, last: profile `vt_bench`'s SGR-heavy input on libghostty-vt in the
+    /// optimized-package profile and print where the time goes, with `perf` when the kernel
+    /// lets this user sample (`perf_event_paranoid` at most 2), else with Valgrind's callgrind.
+    /// The tool's packages are fetched from the system's apt sources into a working directory
+    /// of the cache and unpacked there, without root rights.
+    #[arg(long)]
+    profile_sgr: bool,
 }
 
 /// Runs `cargo xtask vt`.
 pub fn run(args: Args) -> anyhow::Result<()> {
     let root = cache_root()?;
-    let target = match args.target {
-        Some(target) => target,
-        None => host_target()?,
-    };
-    let zig_target = pin::zig_target(&target)
-        .with_context(|| format!("libghostty-vt has no pinned build for target {target}"))?;
-    let started = Instant::now();
+    let targets = if args.target.is_empty() { vec![host_target()?] } else { args.target };
+    for target in &targets {
+        pin::zig_target(target)
+            .with_context(|| format!("libghostty-vt has no pinned build for target {target}"))?;
+    }
     let zig = ensure_zig(&root)?;
     if args.zig_only {
         println!("Zig {} verified: {}", pin::ZIG_VERSION, zig.display());
         return Ok(());
     }
+    for target in &targets {
+        build_target(&root, &zig, target, args.print_dir)?;
+    }
 
-    let lib_dir = pin::lib_dir(&root, &target);
-    if installed(&lib_dir, &target) {
-        if args.print_dir {
+    // Everything below runs to its end, so that one failure does not hide the other results.
+    let mut failed = Vec::new();
+    for then in &args.then {
+        let mut command = cargo();
+        command.args(then.split_whitespace());
+        step(&mut failed, &format!("cargo {then}"), command);
+    }
+    if args.bench {
+        for (label, optimized, megabytes) in [
+            ("vt_bench, dev profile", false, "16"),
+            ("vt_bench, optimized package, run 1", true, "32"),
+            ("vt_bench, optimized package, run 2", true, "32"),
+        ] {
+            step(&mut failed, label, vt_bench(optimized, "run", &["--", megabytes]));
+        }
+    }
+    if args.profile_sgr {
+        eprintln!("vt: == profile of the SGR-heavy input");
+        if let Err(error) = profile_sgr(&root) {
+            eprintln!("vt: profile of the SGR-heavy input: FAILED: {error:#}");
+            failed.push("profile of the SGR-heavy input".to_owned());
+        }
+    }
+    ensure!(failed.is_empty(), "failed: {}", failed.join("; "));
+    Ok(())
+}
+
+/// Builds the library for `target` unless the pinned build is installed already.
+fn build_target(root: &Path, zig: &Path, target: &str, print_dir: bool) -> anyhow::Result<()> {
+    let zig_target = pin::zig_target(target)
+        .with_context(|| format!("libghostty-vt has no pinned build for target {target}"))?;
+    let lib_dir = pin::lib_dir(root, target);
+    if installed(&lib_dir, target) {
+        if print_dir {
             println!("{}", lib_dir.display());
         } else {
             println!(
@@ -79,15 +138,16 @@ pub fn run(args: Args) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let vt = pin::vt_root(&root);
+    let started = Instant::now();
+    let vt = pin::vt_root(root);
     let source = ensure_extracted(&vt, &pin::SOURCE, "src")?;
     let deps = ensure_extracted(&vt, &pin::DEPS, "deps")?;
     let fetched = started.elapsed();
     let build_started = Instant::now();
-    build(&zig, &source, &deps, &vt, &target, zig_target, &lib_dir)?;
+    build(zig, &source, &deps, &vt, target, zig_target, &lib_dir)?;
     let built = build_started.elapsed();
 
-    if args.print_dir {
+    if print_dir {
         println!("{}", lib_dir.display());
     } else {
         println!(
@@ -99,6 +159,259 @@ pub fn run(args: Args) -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+/// The workspace root (this crate's parent directory).
+fn workspace_root() -> PathBuf {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    manifest.parent().map_or_else(|| manifest.to_path_buf(), Path::to_path_buf)
+}
+
+/// The cargo that runs this task (`CARGO`), in the workspace root.
+fn cargo() -> Command {
+    let mut command = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    command.current_dir(workspace_root());
+    command
+}
+
+/// Runs one step, prints its outcome and time, and records it in `failed` if it failed.
+fn step(failed: &mut Vec<String>, label: &str, mut command: Command) {
+    eprintln!("vt: == {label}");
+    let started = Instant::now();
+    let seconds = || started.elapsed().as_secs_f64();
+    match command.status() {
+        Ok(status) if status.success() => eprintln!("vt: {label}: ok ({:.1} s)", seconds()),
+        Ok(status) => {
+            eprintln!("vt: {label}: FAILED ({status}, {:.1} s)", seconds());
+            failed.push(label.to_owned());
+        }
+        Err(error) => {
+            eprintln!("vt: {label}: FAILED to start: {error}");
+            failed.push(label.to_owned());
+        }
+    }
+}
+
+/// The optimized-package profile of the measurements in `docs/progress/spikes/V.md`: the dev
+/// profile with `console-terminal` and every dependency at opt-level 3, debug assertions and
+/// overflow checks off for `console-terminal` (not `--release`).
+const OPTIMIZED_PACKAGE: [&str; 4] = [
+    "profile.dev.package.console-terminal.opt-level=3",
+    "profile.dev.package.console-terminal.debug-assertions=false",
+    "profile.dev.package.console-terminal.overflow-checks=false",
+    "profile.dev.package.\"*\".opt-level=3",
+];
+
+/// `cargo <verb>` of the `vt_bench` example with both libraries, then `rest`.
+fn vt_bench(optimized: bool, verb: &str, rest: &[&str]) -> Command {
+    let mut command = cargo();
+    if optimized {
+        for config in OPTIMIZED_PACKAGE {
+            command.args(["--config", config]);
+        }
+    }
+    command.args([
+        verb,
+        "-p",
+        "console-terminal",
+        "--features",
+        "ghostty",
+        "--example",
+        "vt_bench",
+    ]);
+    command.args(rest);
+    command
+}
+
+/// Profiles `vt_bench`'s SGR-heavy input on libghostty-vt (see `Args::profile_sgr`).
+fn profile_sgr(root: &Path) -> anyhow::Result<()> {
+    ensure!(cfg!(target_os = "linux"), "--profile-sgr runs on Linux only");
+    let status = vt_bench(true, "build", &[]).status().context("cannot run cargo")?;
+    ensure!(status.success(), "building vt_bench failed ({status})");
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .map_or_else(|| workspace_root().join("target"), PathBuf::from);
+    let exe = target_dir.join("debug").join("examples").join("vt_bench");
+    ensure!(exe.is_file(), "{} was not built", exe.display());
+
+    let work = Staging(pin::vt_root(root).join(format!("profile-{}", std::process::id())));
+    let _ = fs::remove_dir_all(&work.0);
+    fs::create_dir_all(&work.0).with_context(|| format!("cannot create {}", work.0.display()))?;
+    let kernel = output(Command::new("uname").arg("-r"))?.trim().to_owned();
+    let paranoid = fs::read_to_string("/proc/sys/kernel/perf_event_paranoid")
+        .map(|text| text.trim().to_owned())
+        .unwrap_or_else(|_| "unknown".to_owned());
+    eprintln!("vt: kernel {kernel}, kernel.perf_event_paranoid {paranoid}");
+    if paranoid.parse::<i32>().is_ok_and(|level| level <= 2) {
+        match perf_profile(&work.0, &kernel, &exe) {
+            Ok(()) => return Ok(()),
+            Err(error) => eprintln!("vt: perf failed ({error:#}); using callgrind"),
+        }
+    } else {
+        eprintln!(
+            "vt: perf_event_paranoid {paranoid}: the kernel does not let this user sample with \
+             perf; using callgrind"
+        );
+    }
+    callgrind_profile(&work.0, &exe)
+}
+
+/// Samples `vt_bench <32 MiB> sgr <5 rounds>` with `perf` and prints the flat profile.
+fn perf_profile(work: &Path, kernel: &str, exe: &Path) -> anyhow::Result<()> {
+    let unpacked = unpack_packages(work, &[&format!("linux-tools-{kernel}")])?;
+    let perf = find_file(&unpacked, &|path| {
+        path.file_name().is_some_and(|name| name == "perf")
+            && path.parent().is_some_and(|dir| dir.to_string_lossy().contains("tools"))
+    })
+    .context("the packages hold no perf binary")?;
+    let libraries = library_path(&unpacked);
+    let data = work.join("perf.data");
+    let mut record = Command::new(&perf);
+    record.env("LD_LIBRARY_PATH", &libraries).args(["record", "-F", "1999", "-o"]);
+    record.arg(&data).arg("--").arg(exe).args(["32", "sgr", "5"]);
+    let status = record.status().context("cannot run perf")?;
+    ensure!(status.success(), "perf record failed ({status})");
+    for sort in ["dso", "dso,sym"] {
+        eprintln!("vt: == perf report --sort {sort}");
+        let mut report = Command::new(&perf);
+        report.env("LD_LIBRARY_PATH", &libraries).args(["report", "--stdio", "--no-children"]);
+        report.args(["--sort", sort, "--percent-limit", "0.5", "-i"]).arg(&data);
+        let status = report.status().context("cannot run perf report")?;
+        ensure!(status.success(), "perf report failed ({status})");
+    }
+    Ok(())
+}
+
+/// Runs `vt_bench <4 MiB> sgr <1 round>` under callgrind and prints the cost by function,
+/// exclusive and inclusive.
+fn callgrind_profile(work: &Path, exe: &Path) -> anyhow::Result<()> {
+    let unpacked = unpack_packages(work, &["valgrind"])?;
+    let bin = unpacked.join("usr").join("bin");
+    let data = work.join("callgrind.out");
+    let mut callgrind = Command::new(bin.join("valgrind"));
+    callgrind.env("VALGRIND_LIB", unpacked.join("usr").join("libexec").join("valgrind"));
+    callgrind.arg("--tool=callgrind").arg(format!("--callgrind-out-file={}", data.display()));
+    callgrind.arg(exe).args(["4", "sgr", "1"]);
+    let status = callgrind.status().context("cannot run valgrind")?;
+    ensure!(status.success(), "callgrind failed ({status})");
+    for inclusive in ["no", "yes"] {
+        eprintln!("vt: == callgrind_annotate --inclusive={inclusive}");
+        let mut annotate = Command::new(bin.join("callgrind_annotate"));
+        annotate.arg(format!("--inclusive={inclusive}")).arg("--threshold=98").arg(&data);
+        let status = annotate.status().context("cannot run callgrind_annotate")?;
+        ensure!(status.success(), "callgrind_annotate failed ({status})");
+    }
+    Ok(())
+}
+
+/// Fetches `packages` and the packages they need that are not installed, from the system's apt
+/// sources, without root rights (apt's state and cache live in `work`), and unpacks them into
+/// `<work>/root`, which it returns. Nothing is installed.
+fn unpack_packages(work: &Path, packages: &[&str]) -> anyhow::Result<PathBuf> {
+    let apt = work.join("apt");
+    for dir in ["state/lists/partial", "cache/archives/partial"] {
+        fs::create_dir_all(apt.join(dir))?;
+    }
+    let with_options = |program: &str| {
+        let mut command = Command::new(program);
+        for (key, value) in [
+            ("Dir::State", apt.join("state")),
+            ("Dir::State::status", PathBuf::from("/var/lib/dpkg/status")),
+            ("Dir::Cache", apt.join("cache")),
+        ] {
+            command.arg("-o").arg(format!("{key}={}", value.display()));
+        }
+        command.args(["-o", "Debug::NoLocking=1", "-q"]);
+        command
+    };
+    let mut update = with_options("apt-get");
+    update.arg("update");
+    let status = update.status().context("cannot run apt-get")?;
+    ensure!(status.success(), "apt-get update failed ({status})");
+
+    let mut depends = with_options("apt-cache");
+    depends.args(["depends", "--recurse", "--no-recommends", "--no-suggests"]);
+    depends.args(["--no-conflicts", "--no-breaks", "--no-replaces", "--no-enhances"]);
+    depends.args(packages);
+    let listing = output(&mut depends)?;
+    let names: BTreeSet<&str> =
+        listing.lines().filter(|line| !line.is_empty() && !line.starts_with([' ', '<'])).collect();
+    let missing: Vec<&str> = names.into_iter().filter(|name| !installed_package(name)).collect();
+    eprintln!("vt: fetching {} package(s): {}", missing.len(), missing.join(" "));
+    let debs = work.join("debs");
+    fs::create_dir_all(&debs)?;
+    let mut download = with_options("apt-get");
+    download.arg("download").args(&missing).current_dir(&debs);
+    let status = download.status().context("cannot run apt-get download")?;
+    ensure!(status.success(), "apt-get download failed ({status})");
+
+    let unpacked = work.join("root");
+    fs::create_dir_all(&unpacked)?;
+    for entry in fs::read_dir(&debs)? {
+        let deb = entry?.path();
+        if deb.extension().is_some_and(|extension| extension == "deb") {
+            let status = Command::new("dpkg-deb")
+                .arg("-x")
+                .arg(&deb)
+                .arg(&unpacked)
+                .status()
+                .context("cannot run dpkg-deb")?;
+            ensure!(status.success(), "unpacking {} failed ({status})", deb.display());
+        }
+    }
+    Ok(unpacked)
+}
+
+/// Whether dpkg has `name` installed.
+fn installed_package(name: &str) -> bool {
+    Command::new("dpkg-query")
+        .args(["-W", "-f=${db:Status-Status}", name])
+        .output()
+        .is_ok_and(|out| out.status.success() && out.stdout == b"installed")
+}
+
+/// The library directories of an unpacked package tree, for `LD_LIBRARY_PATH`.
+fn library_path(unpacked: &Path) -> String {
+    let triple = format!("{}-linux-gnu", std::env::consts::ARCH);
+    [
+        unpacked.join("usr").join("lib").join(&triple),
+        unpacked.join("lib").join(&triple),
+        unpacked.join("usr").join("lib"),
+    ]
+    .iter()
+    .map(|dir| dir.display().to_string())
+    .collect::<Vec<_>>()
+    .join(":")
+}
+
+/// The first regular file below `dir` that `wanted` accepts (symbolic links are not followed).
+fn find_file(dir: &Path, wanted: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
+    let mut entries: Vec<_> = fs::read_dir(dir).ok()?.filter_map(Result::ok).collect();
+    entries.sort_by_key(fs::DirEntry::path);
+    for entry in entries {
+        let path = entry.path();
+        let kind = entry.file_type().ok()?;
+        if kind.is_file() && wanted(&path) {
+            return Some(path);
+        }
+        if kind.is_dir()
+            && let Some(found) = find_file(&path, wanted)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Runs `command` and returns its standard output; fails if it fails.
+fn output(command: &mut Command) -> anyhow::Result<String> {
+    let out = command.output().with_context(|| format!("cannot run {command:?}"))?;
+    ensure!(
+        out.status.success(),
+        "{command:?} failed ({}): {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// Whether the pinned Zig toolchain is installed, and where its executable is.
@@ -471,6 +784,59 @@ mod tests {
         let error = extract_into(&archive, &target, pin::SOURCE.sha256).unwrap_err();
         assert!(error.to_string().contains("SHA-256 mismatch"), "{error}");
         assert!(!target.exists());
+    }
+
+    #[test]
+    fn then_commands_keep_their_hyphens_and_targets_repeat() {
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: Args,
+        }
+        let cli = <Cli as clap::Parser>::try_parse_from([
+            "vt",
+            "--target",
+            "aarch64-unknown-linux-gnu",
+            "--target",
+            "x86_64-unknown-linux-gnu",
+            "--then",
+            "clippy -p console-terminal -- -D warnings",
+            "--then",
+            "--version",
+            "--bench",
+        ])
+        .unwrap();
+        assert_eq!(cli.args.target, ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"]);
+        assert_eq!(cli.args.then, ["clippy -p console-terminal -- -D warnings", "--version"]);
+        assert!(cli.args.bench && !cli.args.profile_sgr);
+        let words: Vec<&str> = cli.args.then[0].split_whitespace().collect();
+        assert_eq!(words, ["clippy", "-p", "console-terminal", "--", "-D", "warnings"]);
+    }
+
+    #[test]
+    fn the_benchmark_profile_is_the_one_of_the_measurements() {
+        let command = vt_bench(true, "run", &["--", "32"]);
+        let args: Vec<String> =
+            command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        assert_eq!(args.iter().filter(|arg| *arg == "--config").count(), 4);
+        assert!(args.contains(&"profile.dev.package.\"*\".opt-level=3".to_owned()));
+        assert!(!args.iter().any(|arg| arg == "--release"));
+        assert_eq!(args[args.len() - 2..], ["--", "32"]);
+    }
+
+    #[test]
+    fn find_file_walks_the_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = dir.path().join("usr/lib/linux-aws-tools-6.8.0-1/");
+        fs::create_dir_all(&tools).unwrap();
+        fs::create_dir_all(dir.path().join("usr/bin")).unwrap();
+        fs::write(dir.path().join("usr/bin/perf"), b"wrapper").unwrap();
+        fs::write(tools.join("perf"), b"binary").unwrap();
+        let found = find_file(dir.path(), &|path| {
+            path.file_name().is_some_and(|name| name == "perf")
+                && path.parent().is_some_and(|dir| dir.to_string_lossy().contains("tools"))
+        });
+        assert_eq!(found, Some(tools.join("perf")));
     }
 
     #[test]
