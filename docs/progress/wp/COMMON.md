@@ -65,18 +65,26 @@ The local Windows PC is the human's working machine. These rules come from four 
 
 ## Building and testing
 
-- **Bootstrap period** (until the lead announces that `cargo xtask remote run` works): build and
-  test locally only through the build-slot wrapper, one build at a time machine-wide:
-  `pwsh scripts/cargo-slot.ps1 <cargo args>`. Never build the GPUI crates (`console-ui`,
-  `apps/console`) locally. Raw `cargo build|check|test|clippy|nextest|run|bench` is not allowed;
-  `cargo fmt`, `cargo metadata`, `cargo tree`, `cargo deny` are fine. Waiting for the slot is
-  normal; read and write code meanwhile.
-- **After the bootstrap period**: builds, tests, and benchmarks run through
-  `cargo xtask remote run --os <linux-arm64|linux-x64|windows> -- <cargo or xtask args>`. The
-  local PC is used only for what EC2 cannot do, and only as your brief says.
+- **Builds, tests, and benchmarks run on EC2** (since 2026-11-16) through the lead's build of
+  `cargo xtask`, run from your worktree:
+  `& "$env:LOCALAPPDATA\console-dev\bin\xtask.exe" remote run --os <linux-arm64|linux-x64|windows> [--gpui] --wp <WP-ID> -- <cargo args>`
+  It sends your worktree's **committed** `HEAD` (commit first), runs cargo on a builder as a
+  standard user, streams the log, downloads results to `target/remote/<run>/`, and exits with
+  cargo's status. Guide: `docs/infra/remote.md`. Batch what you need into few runs (each run
+  costs money and minutes); use `nextest run -p a -p b` rather than one run per crate. Use
+  `--gpui` for `console-ui` and `apps/console`. Never run `remote setup`, `remote ami`,
+  `remote sweep`, or `remote launch`: the lead does.
+- **Local builds** only for what EC2 cannot do and only when your brief says so (Windows 10's
+  in-box ConPTY, Microsoft Defender on the human's configuration, quick compile checks): through
+  `pwsh scripts/cargo-slot.ps1 <cargo args>`, one build machine-wide, never the GPUI crates,
+  never load tests. Raw `cargo build|check|test|clippy|nextest|run|bench` is not allowed;
+  `cargo fmt`, `cargo metadata`, `cargo tree`, `cargo deny` are fine. Do not build the
+  `xtask` crate locally to run `remote`; use the binary above.
+- Disk on this PC is tight (the build slot refuses below 15 GB free). Never create a `target/`
+  directory outside the build slot.
 - AWS: profile `agentique-lab`, region `eu-north-1`. Never create AWS resources except through
-  `cargo xtask remote` (the M0-03 worker is the only exception). If AWS says the SSO token has
-  expired, stop using AWS and report it; never try to log in.
+  `remote run`. If AWS says the SSO token has expired, stop using AWS and report it; never try
+  to log in.
 - Toolchain: Rust 1.97.1 pinned in `rust-toolchain.toml`, edition 2024. Do not change it.
 - Local shells: `pwsh` 7.5, Windows PowerShell 5.1, `cmd`, Git Bash
   (`C:\Program Files\Git\bin\bash.exe`). Not installed locally: zsh, fish, less, fzf. WSL2 is
@@ -86,12 +94,13 @@ The local Windows PC is the human's working machine. These rules come from four 
 
 1. `cargo fmt --all --check` passes.
 2. Clippy with `-D warnings` passes for your crates and their direct dependents, on Windows and
-   (once remote works) Linux.
-3. `cargo nextest run` passes for your crates and their direct dependents on Windows, and on
-   Linux for anything not Windows-specific (once remote works; until then say "pending").
-4. Compile checks pass for the spec §13.5 targets your crates can build for (locally:
-   `--target x86_64-unknown-linux-gnu` and `--target aarch64-apple-darwin` with `cargo check`;
-   if a C dependency prevents a cross check, quote the error line).
+   Linux (EC2).
+3. `cargo nextest run` passes for your crates and their direct dependents on Windows (EC2, plus
+   locally only where your brief needs Windows 10), and on Linux arm64 (EC2) for anything not
+   Windows-specific.
+4. Compile checks pass for the spec §13.5 targets your crates can build for (from the Linux
+   builder: `check --target x86_64-unknown-linux-gnu`; `--target aarch64-apple-darwin` where no C
+   dependency prevents it — quote the error line if one does).
 5. Every MUST in your spec sections has a test, or the report says why not yet.
 6. No new `todo!()`, `unimplemented!()`, or `#[ignore]`; no weakened or deleted assertions; no
    values tuned to make a test or benchmark pass.
