@@ -684,8 +684,12 @@ try {
   } else {
     Write-Output '== running as console-runner (standard user, scheduled task, run level Limited)'
     foreach ($dir in @($work, $out)) {
+      # The user owns the run's two directories (git refuses a repository the user does not
+      # own) and may change what is in them; nothing else.
       & "$system\icacls.exe" $dir /grant 'console-runner:(OI)(CI)M' | Out-Null
-      if ($LASTEXITCODE -ne 0) { throw "icacls $dir exited with $LASTEXITCODE" }
+      if ($LASTEXITCODE -ne 0) { throw "icacls /grant $dir exited with $LASTEXITCODE" }
+      & "$system\icacls.exe" $dir /setowner 'console-runner' | Out-Null
+      if ($LASTEXITCODE -ne 0) { throw "icacls /setowner $dir exited with $LASTEXITCODE" }
     }
     $action = New-ScheduledTaskAction -Execute $powershell -Argument "-NonInteractive -File $taskScript"
     $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes $timeoutMinutes) -MultipleInstances IgnoreNew
@@ -833,9 +837,17 @@ try {
   & sccache --show-stats 2>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { "$_" } } | Set-Content -Path "$out\sccache.txt" -Encoding ASCII
   Set-Content -Path "$out\exit-code" -Value $code -Encoding ASCII
   $log.WriteLine('== uploading the results')
-  $uploaded = Invoke-Logged $aws @('s3', 'cp', $out, "s3://$bucket/results/$run/", '--recursive', '--no-follow-symlinks', '--only-show-errors')
-  if ($uploaded -ne 0) { $log.WriteLine("warning: uploading the results failed ($uploaded)") }
+  # The log is closed first: the CLI cannot read a file that is still open for writing.
   $log.Close()
+  $global:LASTEXITCODE = 1
+  $uploadOutput = & $aws s3 cp $out "s3://$bucket/results/$run/" --recursive --no-follow-symlinks --only-show-errors 2>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { "$_" } }
+  $uploaded = $LASTEXITCODE
+  if ($uploaded -ne 0) {
+    $log = New-Object System.IO.StreamWriter("$out\job.log", $true, (New-Object System.Text.UTF8Encoding $false))
+    $uploadOutput | ForEach-Object { $log.WriteLine($_) }
+    $log.WriteLine("warning: uploading the results failed ($uploaded)")
+    $log.Close()
+  }
 }
 exit $code
 "##;
@@ -1533,7 +1545,12 @@ mod tests {
         // Results are collected and uploaded by the user's own task, not by SYSTEM.
         let body = script.split("$body = @'\n").nth(1).unwrap().split("\n'@\n").next().unwrap();
         assert!(body.contains("Copy-Results 'nextest' 'junit.xml'"));
-        assert!(body.contains("'--recursive', '--no-follow-symlinks'"));
+        assert!(body.contains("--recursive --no-follow-symlinks"));
+        // The log is closed before the upload reads it (the CLI cannot read an open file).
+        let close = body.find(
+            "  $log.Close()\n  $global:LASTEXITCODE = 1\n  $uploadOutput = & $aws s3 cp $out",
+        );
+        assert!(close.is_some(), "the log must be closed right before the upload");
         let wrapper = script.replace(body, "");
         assert!(!wrapper.contains("Copy-Results") && !wrapper.contains("s3"));
     }
@@ -1557,8 +1574,12 @@ mod tests {
         }
         // Task scripts live where only SYSTEM and Administrators can write.
         assert!(wrapper.contains("$taskScript = \"C:\\console\\tasks\\task-$slot.ps1\""));
-        // console-runner gets Modify on this run's two directories only.
-        assert!(wrapper.contains("foreach ($dir in @($work, $out)) {\n      & \"$system\\icacls.exe\" $dir /grant 'console-runner:(OI)(CI)M'"));
+        // console-runner owns and may modify this run's two directories, and nothing else.
+        assert!(
+            wrapper.contains("& \"$system\\icacls.exe\" $dir /grant 'console-runner:(OI)(CI)M'")
+        );
+        assert!(wrapper.contains("& \"$system\\icacls.exe\" $dir /setowner 'console-runner'"));
+        assert!(wrapper.contains("foreach ($dir in @($work, $out)) {"));
         // Files the user's task wrote are read only as plain files.
         assert!(wrapper.contains("if (-not (Test-PlainFile $log)) { return }"));
         assert!(wrapper.contains("if (Test-PlainFile $exitFile) {"));
