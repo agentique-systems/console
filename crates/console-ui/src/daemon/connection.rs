@@ -16,7 +16,7 @@
 //! * Dropping the entity (the window closes) drops the worker. The connection closes; the
 //!   daemon is not touched (spec §3.10).
 
-use gpui::{Context, Task};
+use gpui::{AppContext as _, Context, Task};
 
 use super::link::Connector;
 use super::status::DaemonStatus;
