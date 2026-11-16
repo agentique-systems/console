@@ -7,6 +7,7 @@ mod bootstrap;
 mod ci;
 mod conpty;
 mod hygiene;
+mod remote;
 mod vt;
 
 #[derive(Parser)]
@@ -26,6 +27,8 @@ enum Command {
     Conpty(conpty::Args),
     /// Repository hygiene checks (spec §11.4, §11.1 rule 4, §12 dependency direction).
     Hygiene(hygiene::Args),
+    /// Builds, tests, and benchmarks on disposable EC2 builders (spec §13.5; docs/infra/remote.md).
+    Remote(remote::Args),
     /// Build the pinned libghostty-vt static library with the pinned Zig (spec §5.7).
     Vt(vt::Args),
 }
@@ -36,6 +39,7 @@ fn main() -> anyhow::Result<()> {
         Command::Ci(args) => ci::run(args),
         Command::Conpty(args) => conpty::run(args),
         Command::Hygiene(args) => hygiene::run(args),
+        Command::Remote(args) => remote::run(args),
         Command::Vt(args) => vt::run(args),
     }
 }
