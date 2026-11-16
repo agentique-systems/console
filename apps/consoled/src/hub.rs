@@ -443,7 +443,7 @@ impl Hub {
     /// Carries out a mutating request at most once per operation ID (spec §7.5).
     fn answer_once(&mut self, conn: ConnId, id: OperationId, request: &Request) -> (Answer, Next) {
         match self.operations.check(conn, id, request) {
-            Ok(Check::Repeat(answer)) => (answer, Next::Continue),
+            Ok(Check::Repeat(answer)) => (*answer, Next::Continue),
             Ok(Check::New) => {
                 let (answer, next) = self.answer(request);
                 self.operations.remember(conn, id, request, &answer);

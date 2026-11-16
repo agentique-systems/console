@@ -168,8 +168,8 @@ impl Link for FakeLink {
 
 impl Drop for FakeLink {
     fn drop(&mut self) {
+        // Dropping the only receiver closes the channel: the fake sees the link as gone.
         self.fake.lock().links_dropped += 1;
-        self.ended.close();
     }
 }
 

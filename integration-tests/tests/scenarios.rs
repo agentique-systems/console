@@ -741,7 +741,10 @@ fn a_crashed_daemon_is_replaced_by_the_next_connect() -> anyhow::Result<()> {
         ensure!(second.daemon().instance != first_instance, "the new daemon has the old instance");
         let second_pid = daemon.serving_pid(&second)?;
         ensure!(second_pid != first_pid);
-        daemon.adopt_daemon(second_pid)?;
+        // Pinned (where its identity can be proven) so that `stop` sees it exit with 0.
+        if os::HAS_PROCESS_HANDLES {
+            daemon.adopt_daemon(second_pid)?;
+        }
         ensure!(client_count(&second)? == 1);
 
         // M-07 (indicative): reconnect to the running daemon, from connect to the first answer.

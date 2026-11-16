@@ -219,12 +219,10 @@ async fn a_first_frame_that_is_not_hello_is_refused_and_closed() {
 #[tokio::test(start_paused = true)]
 async fn a_client_kind_this_endpoint_does_not_serve_is_refused_and_closed() {
     let rig = Rig::new(Limits::default());
-    for kind in [ClientKind::Host] {
-        let (mut wire, _task) = rig.accept(4096);
-        let request_id =
-            wire.send(Request::Hello(hello(kind, "0.0.1", CLIENT_SUPPORTED, &[]))).await;
-        wire.expect_error_then_close(request_id, ErrorCode::PermissionDenied).await;
-    }
+    let (mut wire, _task) = rig.accept(4096);
+    let host = hello(ClientKind::Host, "0.0.1", CLIENT_SUPPORTED, &[]);
+    let request_id = wire.send(Request::Hello(host)).await;
+    wire.expect_error_then_close(request_id, ErrorCode::PermissionDenied).await;
     let (mut wire, _task) = rig.accept(4096);
     let mut nameless = hello(ClientKind::Cli, "0.0.1", CLIENT_SUPPORTED, &[]);
     nameless.client_kind = common_pb::ClientKind::Unspecified as i32;

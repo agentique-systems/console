@@ -68,7 +68,7 @@ pub enum Check {
     /// A new ID: carry the request out, then [`OperationLog::remember`] its answer.
     New,
     /// The ID was answered before: send this answer again and do nothing else.
-    Repeat(Answer),
+    Repeat(Box<Answer>),
 }
 
 /// What one connection holds of the log.
@@ -162,7 +162,7 @@ impl OperationLog {
         self.prune(Instant::now());
         if let Some(entry) = self.entries.get(&id) {
             return if entry.kind == std::mem::discriminant(request) {
-                Ok(Check::Repeat(entry.answer.clone()))
+                Ok(Check::Repeat(Box::new(entry.answer.clone())))
             } else {
                 Err(RemoteError::new(
                     ErrorCode::Unsupported,
@@ -243,12 +243,12 @@ mod tests {
         assert_eq!(log.check(1, id(1), &stop(false)).unwrap(), Check::New);
         log.remember(1, id(1), &stop(false), &refused());
         // The first answer was an error: a repeat gets the same error, it is not tried again.
-        assert_eq!(log.check(1, id(1), &stop(false)).unwrap(), Check::Repeat(refused()));
+        assert_eq!(log.check(1, id(1), &stop(false)).unwrap(), Check::Repeat(Box::new(refused())));
         // Across connections too: the client reconnected.
-        assert_eq!(log.check(2, id(1), &stop(false)).unwrap(), Check::Repeat(refused()));
+        assert_eq!(log.check(2, id(1), &stop(false)).unwrap(), Check::Repeat(Box::new(refused())));
         // A second `remember` under the same ID does not replace the first answer.
         log.remember(2, id(1), &stop(false), &stopping());
-        assert_eq!(log.check(2, id(1), &stop(false)).unwrap(), Check::Repeat(refused()));
+        assert_eq!(log.check(2, id(1), &stop(false)).unwrap(), Check::Repeat(Box::new(refused())));
         assert_eq!(log.len(), 1);
     }
 
@@ -259,7 +259,7 @@ mod tests {
         let error = log.check(1, id(1), &create_workspace()).unwrap_err();
         assert_eq!(error.code, ErrorCode::Unsupported);
         // The same kind with other arguments is the same operation: the first answer stands.
-        assert_eq!(log.check(1, id(1), &stop(false)).unwrap(), Check::Repeat(stopping()));
+        assert_eq!(log.check(1, id(1), &stop(false)).unwrap(), Check::Repeat(Box::new(stopping())));
     }
 
     #[tokio::test(start_paused = true)]
@@ -268,7 +268,7 @@ mod tests {
         assert_eq!(IDEMPOTENCY_WINDOW, Duration::from_secs(300), "spec §7.5: 5 minutes");
         log.remember(1, id(1), &stop(false), &stopping());
         tokio::time::advance(IDEMPOTENCY_WINDOW - Duration::from_millis(1)).await;
-        assert_eq!(log.check(1, id(1), &stop(false)).unwrap(), Check::Repeat(stopping()));
+        assert_eq!(log.check(1, id(1), &stop(false)).unwrap(), Check::Repeat(Box::new(stopping())));
         tokio::time::advance(Duration::from_millis(1)).await;
         assert_eq!(log.check(1, id(1), &stop(false)).unwrap(), Check::New);
         assert!(log.is_empty());
@@ -286,7 +286,10 @@ mod tests {
         let full = log.check(99, id(999_999), &stop(false)).unwrap_err();
         assert_eq!(full.code, ErrorCode::QuotaExceeded);
         // What is remembered is still answered.
-        assert_eq!(log.check(99, id(0), &stop(false)).unwrap(), Check::Repeat(stopping()));
+        assert_eq!(
+            log.check(99, id(0), &stop(false)).unwrap(),
+            Check::Repeat(Box::new(stopping()))
+        );
         // Once the window has passed, the old IDs make room.
         tokio::time::advance(IDEMPOTENCY_WINDOW).await;
         assert_eq!(log.check(99, id(999_999), &stop(false)).unwrap(), Check::New);
@@ -304,7 +307,7 @@ mod tests {
         assert_eq!(refused.code, ErrorCode::QuotaExceeded);
         // Another connection is not affected, and repeats still work, also from it.
         assert_eq!(log.check(8, id(999_999), &stop(false)).unwrap(), Check::New);
-        assert_eq!(log.check(8, id(5), &stop(false)).unwrap(), Check::Repeat(stopping()));
+        assert_eq!(log.check(8, id(5), &stop(false)).unwrap(), Check::Repeat(Box::new(stopping())));
     }
 
     #[test]
