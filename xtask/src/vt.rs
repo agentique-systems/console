@@ -281,8 +281,7 @@ fn perf_profile(work: &Path, kernel: &str, exe: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Runs `vt_bench <4 MiB> sgr <1 round>` under callgrind and prints the cost by function,
-/// exclusive and inclusive.
+/// Runs `vt_bench <4 MiB> sgr <1 round>` under callgrind and prints the cost by function.
 fn callgrind_profile(work: &Path, exe: &Path) -> anyhow::Result<()> {
     let unpacked = unpack_packages(work, &["valgrind"])?;
     let bin = unpacked.join("usr").join("bin");
@@ -290,16 +289,18 @@ fn callgrind_profile(work: &Path, exe: &Path) -> anyhow::Result<()> {
     let mut callgrind = Command::new(bin.join("valgrind"));
     callgrind.env("VALGRIND_LIB", unpacked.join("usr").join("libexec").join("valgrind"));
     callgrind.arg("--tool=callgrind").arg(format!("--callgrind-out-file={}", data.display()));
+    // Only what vt_bench times: feeding and taking the output, not making the input.
+    callgrind.arg("--toggle-collect=vt_bench::throughput*");
     callgrind.arg(exe).args(["4", "sgr", "1"]);
     let status = callgrind.status().context("cannot run valgrind")?;
     ensure!(status.success(), "callgrind failed ({status})");
-    for inclusive in ["no", "yes"] {
-        eprintln!("vt: == callgrind_annotate --inclusive={inclusive}");
-        let mut annotate = Command::new(bin.join("callgrind_annotate"));
-        annotate.arg(format!("--inclusive={inclusive}")).arg("--threshold=98").arg(&data);
-        let status = annotate.status().context("cannot run callgrind_annotate")?;
-        ensure!(status.success(), "callgrind_annotate failed ({status})");
-    }
+    // Exclusive cost per function; inclusive costs are not printed, because inlined code and
+    // recursion through the library's callbacks form cycles that make them meaningless.
+    eprintln!("vt: == callgrind_annotate (exclusive)");
+    let mut annotate = Command::new(bin.join("callgrind_annotate"));
+    annotate.args(["--inclusive=no", "--threshold=99", "--auto=no"]).arg(&data);
+    let status = annotate.status().context("cannot run callgrind_annotate")?;
+    ensure!(status.success(), "callgrind_annotate failed ({status})");
     Ok(())
 }
 

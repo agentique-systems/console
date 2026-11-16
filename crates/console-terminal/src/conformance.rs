@@ -1269,9 +1269,9 @@ pub(crate) fn eight_bit_erases_are_recorded<S: VtScreen>() -> CaseResult {
 /// set): the screen keeps its width, and text wraps at it.
 pub(crate) fn program_cannot_change_the_size<S: VtScreen>() -> CaseResult {
     for switch in ["\x1b[?40h\x1b[?3h", "\x1b[?40h\x1b[?3l", "\x1b[?40h\x1b[?3h\x1b[?3;40r"] {
-        let mut s = fed::<S>(60, 4, &format!("before\r\n{switch}"))?;
+        // The text comes in the same write as the switch.
+        let s = fed::<S>(60, 4, &format!("before\r\n{switch}\r{}", "x".repeat(100)))?;
         ensure_eq!(s.size(), (60, 4), "{switch:?}: size");
-        s.feed_all(format!("\r{}", "x".repeat(100)).as_bytes());
         let rows = rows_of(&s);
         for row in &rows {
             check_row(row, 60)?;
@@ -2024,6 +2024,31 @@ const GHOSTTY_GAPS: &[KnownGap] = &[(
 #[cfg(feature = "ghostty")]
 mod ghostty {
     with_cases!(library_tests!(crate::GhosttyScreen, super::GHOSTTY_GAPS));
+
+    /// The case the property test found on Linux arm64 (one terminal read a stale row after
+    /// DECCOLM went to 132 columns and back): the same stream twice gives the same observation.
+    #[test]
+    fn a_size_round_trip_reads_the_same_twice() {
+        let data: &[u8] = b"\n\x1b7\n\x1b]0;title\x07 a0a\r\n\x1b]2;t\x1b\\\x1b[? A\n\x1b[?25l\n\
+            \x1b[?10 Aa0 A0 AA0 A00 A\n\n0 aaAa  0  aA   aaa Ae\xcc\x810aaAA0 00A0 0 a0aAA\
+            \x1b[?40h\x1b[?3h  aA aA  0\x1b[? A";
+        for _ in 0..8 {
+            super::check_random_stream::<crate::GhosttyScreen>(2, 1, data, &[]).unwrap();
+        }
+    }
+
+    /// Found by the property test on Windows: text in the same write as DECCOLM was printed at
+    /// 132 columns before the backend put the size back, and differently when a split put the
+    /// text into the next write.
+    #[test]
+    fn text_after_deccolm_does_not_depend_on_the_split() {
+        let data: &[u8] = b"\n\r\n\x1b[?40h\x1b[?3h00a 0A0 AaAa A0 AAaa A0A0a00AAe\xcc\x81\n\t\n\
+            \x1b7\x1b[2J\n\x00\x1b[?25l\x1b[?10A\r\n\x1b[?1lA0  0  A000A aAA A a\x1b[?1000laAAa a0\
+            \x1b[?4lA0aaa 00  AAa\x1b[?10 A\n\n";
+        for cut in [14, 15, 20] {
+            super::check_random_stream::<crate::GhosttyScreen>(2, 1, data, &[cut]).unwrap();
+        }
+    }
 
     proptest! {
         #![proptest_config(ProptestConfig { cases: 300, ..ProptestConfig::default() })]

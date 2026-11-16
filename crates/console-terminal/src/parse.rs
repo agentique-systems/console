@@ -21,6 +21,7 @@ pub(crate) const SUB: u8 = 0x1a;
 const BEL: u8 = 0x07;
 
 /// Whether `byte` is an 8-bit C1 control.
+#[inline]
 pub(crate) fn is_c1(byte: u8) -> bool {
     (0x80..=0x9f).contains(&byte)
 }
@@ -91,12 +92,14 @@ impl Follower {
 
     /// In the ground state: the next byte is text or a C0 control unless it is `ESC`.
     #[cfg(any(test, feature = "ghostty"))]
+    #[inline]
     pub(crate) fn at_ground(&self) -> bool {
         self.state == State::Ground
     }
 
     /// Only `ESC`, CAN, SUB, and BEL can change what follows: text, or string payload in which
     /// 8-bit controls are data.
+    #[inline]
     pub(crate) fn passive(&self) -> bool {
         match self.state {
             State::Ground | State::Payload { .. } => true,
@@ -105,7 +108,9 @@ impl Follower {
         }
     }
 
-    /// Advances over one byte.
+    /// Advances over one byte. Called for every byte of a sequence from other modules, so it
+    /// is offered for inlining across codegen units.
+    #[inline]
     pub(crate) fn step(&mut self, byte: u8) -> Step {
         match byte {
             ESC => {

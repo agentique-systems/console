@@ -74,11 +74,15 @@ const HARVEST_BATCH: usize = 1024;
 /// (`ESC 0x9B 3 J` is ED 3). `parse` follows the library's parser across pieces and calls. A
 /// piece holds at most one `ESC`, at its start (`next_piece`), so once the parser is back in
 /// the ground state the rest of the piece is text.
-fn may_change_scrollback(parse: &mut Follower, piece: &[u8]) -> bool {
+///
+/// For such a piece, returns how many of its bytes come before that text, so that the text is
+/// written after the backend has acted on the sequence (a DECCOLM's text must not be printed at
+/// the width the backend is about to undo).
+fn may_change_scrollback(parse: &mut Follower, piece: &[u8]) -> Option<usize> {
     let mut hazard = false;
-    for &byte in piece {
+    for (index, &byte) in piece.iter().enumerate() {
         if parse.at_ground() && byte != ESC {
-            break;
+            return hazard.then_some(index);
         }
         hazard |= !parse.at_ground() && is_c1(byte);
         hazard |= match parse.step(byte) {
@@ -90,7 +94,7 @@ fn may_change_scrollback(parse: &mut Follower, piece: &[u8]) -> bool {
             Step::None | Step::Started => false,
         };
     }
-    hazard
+    hazard.then_some(piece.len())
 }
 
 /// Kitty graphics image storage in the library, in bytes: none, which turns the protocol off in
@@ -240,6 +244,9 @@ pub struct GhosttyScreen {
     /// Tests: read every scrolled row cell by cell as well and require the same result.
     #[cfg(test)]
     check_bulk: bool,
+    /// Tests: start a new render state after the library is resized (always on outside tests).
+    #[cfg(test)]
+    fresh_render_on_resize: bool,
 }
 
 impl fmt::Debug for GhosttyScreen {
@@ -786,6 +793,17 @@ impl GhosttyScreen {
             .collect()
     }
 
+    /// Hands `bytes` to the library's parser.
+    fn write(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        // SAFETY: `term` is live and the slice is valid for its length. The callbacks that may
+        // run during the call write only into the sink, to which no reference exists during the
+        // call.
+        unsafe { ffi::ghostty_terminal_vt_write(self.term, bytes.as_ptr(), bytes.len()) };
+    }
+
     fn take_library_replies(&mut self) -> Vec<u8> {
         // SAFETY: the sink is live until `drop`. The library writes to it only during calls this
         // screen makes, and none runs while `&mut self` is held here.
@@ -818,6 +836,21 @@ impl GhosttyScreen {
                 CELL_PIXELS.1,
             )
         };
+        // The render state decides what to copy again by comparing the terminal with its last
+        // update, so a round trip between two updates (DECCOLM to 132 columns and back, two
+        // quick resizes) can leave it with rows it copied before: seen on Linux arm64, where a
+        // row read empty in one terminal and correctly in another. A new render state copies
+        // everything at its first update.
+        #[cfg(test)]
+        let fresh = self.fresh_render_on_resize;
+        #[cfg(not(test))]
+        let fresh = true;
+        if fresh {
+            match create_render() {
+                Some(render) => *self.render.get_mut() = render,
+                None => self.render.get_mut().cache.clear(),
+            }
+        }
         self.harvest();
         self.changed();
         result == ffi::SUCCESS
@@ -1010,6 +1043,8 @@ impl GhosttyScreen {
             scrolled_bytes: 0,
             #[cfg(test)]
             check_bulk: false,
+            #[cfg(test)]
+            fresh_render_on_resize: true,
         };
         let userdata = screen.sink;
         let write_pty: ffi::WritePtyFn = on_write_pty;
@@ -1073,13 +1108,15 @@ impl VtScreen for GhosttyScreen {
             // that could clear the scrollback, switch screens, or change the size.
             let piece = &bytes[consumed..consumed + next_piece(&bytes[consumed..])];
             let hazard = may_change_scrollback(&mut self.parse, piece);
-            if hazard && waiting > 0 {
+            if hazard.is_some() && waiting > 0 {
                 self.harvest();
             }
-            // SAFETY: `term` is live and the slice is valid for its length. The callbacks that
-            // may run during the call write only into the sink, to which no reference exists
-            // during the call.
-            unsafe { ffi::ghostty_terminal_vt_write(self.term, piece.as_ptr(), piece.len()) };
+            let (sequence, text) = piece.split_at(hazard.unwrap_or(0));
+            self.write(sequence);
+            if hazard.is_some() {
+                self.keep_size();
+            }
+            self.write(text);
             consumed += piece.len();
             // Tests: the followed parser state is the library's. After an ASCII byte the
             // library is not inside a UTF-8 sequence, so its ground state is the parser's.
@@ -1087,9 +1124,6 @@ impl VtScreen for GhosttyScreen {
             if piece.last().is_some_and(u8::is_ascii) {
                 let ground = self.get(ffi::data::VT_GROUND).unwrap_or(false);
                 assert_eq!(self.parse.at_ground(), ground, "parser state after {piece:?}");
-            }
-            if hazard {
-                self.keep_size();
             }
             waiting = self.get(ffi::data::SCROLLBACK_ROWS).unwrap_or(0);
             if waiting >= HARVEST_BATCH {
@@ -1232,7 +1266,17 @@ mod tests {
     /// Whether each piece, fed in order, may change the scrollback.
     fn hazards(pieces: &[&[u8]]) -> Vec<bool> {
         let mut parse = Follower::new(true);
-        pieces.iter().map(|piece| may_change_scrollback(&mut parse, piece)).collect()
+        pieces.iter().map(|piece| may_change_scrollback(&mut parse, piece).is_some()).collect()
+    }
+
+    #[test]
+    fn the_text_after_a_sequence_that_changes_the_size_is_written_after_it() {
+        let end = |piece: &[u8]| may_change_scrollback(&mut Follower::new(true), piece);
+        assert_eq!(end(b"\x1b[?3htext"), Some(5));
+        assert_eq!(end(b"\x1b[?3h"), Some(5));
+        assert_eq!(end(b"\x1b[?3"), None, "no final byte yet: the next piece decides");
+        assert_eq!(end(b"\x1b\x9b?3hx"), Some(5));
+        assert_eq!(end(b"\x1b[31mtext"), None);
     }
 
     #[test]
@@ -1421,6 +1465,39 @@ mod tests {
         unsafe { ffi::ghostty_terminal_free(term) };
         assert!(defaults >= 4 << 20, "with the library's defaults it allocated {defaults} bytes");
         assert_eq!(counter.live.get(), 0, "everything the library allocated was freed");
+    }
+
+    /// Found on Linux arm64: after DECCOLM on a tiny screen (the library goes to 132 columns
+    /// and back between two render-state updates), every terminal shows the same rows, and they
+    /// equal a cell-by-cell read. Without a new render state after the resize, the test only
+    /// reports how many terminals read a stale row (it depends on the allocator).
+    #[test]
+    fn rows_after_a_size_round_trip_are_read_fresh() {
+        let data: &[u8] = b"\n\x1b7\n\x1b]0;title\x07 a0a\r\n\x1b]2;t\x1b\\\x1b[? A\n\x1b[?25l\n\
+            \x1b[?10 Aa0 A0 AA0 A00 A\n\n0 aaAa  0  aA   aaa Ae\xcc\x810aaAA0 00A0 0 a0aAA\
+            \x1b[?40h\x1b[?3h  aA aA  0\x1b[? A";
+        let mut library = None;
+        for fresh in [false, true] {
+            let mut stale = 0;
+            for terminal in 0..12 {
+                let mut screen = GhosttyScreen::new(2, 1, ScreenOptions::default()).unwrap();
+                screen.fresh_render_on_resize = fresh;
+                screen.feed_all(data);
+                drop(screen.take_scrolled_rows());
+                let rows = vec![screen.row(0)];
+                let direct = screen.visible_rows_per_cell();
+                let first = library.get_or_insert_with(|| direct.clone());
+                assert_eq!(&direct, first, "the library's own rows, terminal {terminal}");
+                if rows != direct {
+                    stale += 1;
+                    assert!(
+                        !fresh,
+                        "terminal {terminal} read {rows:?}, the library has {direct:?}"
+                    );
+                }
+            }
+            println!("new render state after a resize: {fresh}; stale reads: {stale} of 12");
+        }
     }
 
     #[test]
