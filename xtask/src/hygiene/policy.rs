@@ -135,7 +135,7 @@ pub(crate) const REGION_END: &str = concat!("policy-override", ": allowed up to 
 pub(crate) const POLICY_ALLOW: &[Allowed] = &[Allowed {
     path: POLICY_SOURCE,
     scope: Scope::Marked,
-    reason: "the rule itself: the patterns it looks for, this list, and the fixtures of its \
+    reason: "the rule itself: the patterns it looks for and the fixtures of its \
                  unit tests, each in a marked region",
 }];
 

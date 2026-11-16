@@ -517,7 +517,7 @@ mod tests {
             [
                 "crates/console-domain/Cargo.toml:1: dep-direction: console-domain must not depend on tokio \
                  (console-domain -> some-helper -> tokio): domain and protocol crates have no GPUI, no I/O \
-                 runtime, and no workspace crate above them",
+                 dependency, and no workspace crate above them (spec §14.2)",
                 "crates/console-protocol/Cargo.toml:1: dep-direction: console-protocol must not depend on tokio \
                  (console-protocol -> console-domain -> some-helper -> tokio): domain and protocol crates have \
                  no GPUI, no I/O dependency, and no workspace crate above them (spec §14.2)",
