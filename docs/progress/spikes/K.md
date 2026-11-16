@@ -7,11 +7,11 @@ F-003/F-004/F-010/F-041, §19.1 D-02, §19.2 Spike K, §20 · Work package M0-04
 `crates/console-pty` (`Pty::spawn_inheriting`, `Pty::hand_over`, `InheritedPipe::claim`; contract
 tests `tests/contract/inherit.rs`).
 
-**Status: Windows part done, review round 3 applied; Linux part pending** (bash, zsh, fish,
-pwsh on Linux need EC2 through `cargo xtask remote`, not yet announced). Everything marked
-"pending" below has not run. Round 3 (the review's blocker and items 2–11, and the switch to
-C-2.0 `RunId` and `KernelLevel`) is summarised in "Review round 3" below; the POSIX parts of it
-are written and wait for the Linux round.
+**Status: done for Windows 10 (this PC), Linux arm64 and Windows Server 2025 (EC2); macOS not
+run.** Round 3 (the review's blocker and items 2–11, C-2.0 `RunId` and `KernelLevel`) is in
+"Review round 3"; the Linux round (the re-review's POSIX items 1–10, and what the EC2 runs
+found) is in "Linux round (EC2)" and "Linux round results". The tables of rounds 1–3 below are
+this PC's; rows and sections marked "pending" there are answered in the Linux sections.
 
 ## Results per shell
 
@@ -20,11 +20,11 @@ are written and wait for the Linux round.
 | PowerShell 7.5.13 (.NET tool; PSReadLine 2.3.6) | **Full** | `-NoLogo -NoExit -Command <inline kernel>`; the kernel replaces `PSConsoleHostReadLine` and `prompt` | 27 tests (round 3: +5): all pass, 1 of them pinning a known gap (PSReadLine history); `exec` and bash's traps n/a | p50 0.31–0.40 ms, p95 0.44–0.74 ms (three runs, round 2) |
 | Windows PowerShell 5.1.19041 (PSReadLine 2.0.0) | **Full** | same text | same as PowerShell 7 | p50 0.73–0.97 ms, p95 0.85–1.21 ms (three runs, round 2) |
 | Git Bash 5.2.15 (MSYS2) | **Prompt** | none: MSYS2 cannot open the channel (below) | Full-level suite skipped; `kernel.bash` exercised through a test-only relay: 26 of 27 pass (below) | p50 21.8 ms, p95 23.0 ms through the test relay (two extra MSYS2 pipe crossings; not representative of bash) |
-| bash 5.2.21, Linux arm64 (EC2) | **Full** | `--rcfile` loop in `PROMPT_COMMAND` | see "Linux round results" | p50 1.7 ms, p95 2.0–2.3 ms |
-| zsh 5.9, Linux arm64 (EC2) | **Full** | `ZDOTDIR` chain + `zle-line-init`; output marker | see "Linux round results" | p50 0.55 ms with type-ahead read in `preexec` (run 2), 10.5 ms with `read -t 0 -k` in ZLE (fixed, see results) |
-| fish 3.7.0, Linux arm64 (EC2) | **Full**, with the descriptor gap | `vendor_conf.d` + `fish_prompt` event; hand-over through a key binding; output marker | see "Linux round results" | p50 1.2 ms, p95 1.4–1.5 ms |
-| PowerShell 7.6.9, Linux arm64 (EC2) | **Full**, with the profile-program gap | same text as Windows; channel reopened close-on-exec | see "Linux round results" | p50 0.5–0.6 ms, p95 1.1–3.6 ms |
-| PowerShell 7 and 5.1, Windows Server 2025 (EC2, in-box ConPTY) | Full (in-box ConPTY degraded) | same | see "Linux round results" | see results |
+| bash 5.2.21, Linux arm64 (EC2) | **Full** | `--rcfile` loop in `PROMPT_COMMAND` | see "Linux round results" | p50 1.74 ms, p95 1.91 ms |
+| zsh 5.9, Linux arm64 (EC2) | **Full** | `ZDOTDIR` chain + `zle-line-init`; output marker | see "Linux round results" | p50 0.28 ms, p95 0.33 ms |
+| fish 3.7.0, Linux arm64 (EC2) | **Full**, with the descriptor gap | `vendor_conf.d` + `fish_prompt` event; hand-over through a key binding; output marker | see "Linux round results" | p50 2.6 ms, p95 2.8 ms |
+| PowerShell 7.6.9, Linux arm64 (EC2) | **Full**, with the profile-program gap | same text as Windows; channel reopened close-on-exec | see "Linux round results" | p50 0.57 ms, p95 3.7 ms |
+| PowerShell 7 and 5.1, Windows Server 2025 (EC2, in-box ConPTY) | Full; the in-box ConPTY cannot place the output | same | 21 of 66 fail, all on output placement | p50 0.52 ms / 1.2 ms |
 | cmd.exe | Prompt (by spec; out of scope) | — | — | — |
 
 Conditions: Windows 10 Home 22H2 (build 19045), 12 cores, in use by a person and by other
@@ -73,7 +73,7 @@ run after a late Ctrl-C (review round 3, item 6).
 | directory_and_environment_persist (`dir é 日本`, env var seen by a child) | §4.1 | pass | pass | pass (after fix, finding 6) |
 | exit_statuses: 0; native 3 and 5; builtin failure 1, not a stale native code | §4.4.3 | pass | pass | pass |
 | type_ahead_is_discarded_and_counted | §4.4.4 | pass | pass | **fail**: typed text never ran, but only 1 of 15 bytes counted under MSYS2 |
-| interrupt_returns_to_the_loop_with_state_intact (shell builtin and a program) | §4.4.5 | pass (run ends 7–22 ms after Ctrl-C) | pass (6–14 ms) | pass (15 ms; exit 0 reported under MSYS2) |
+| interrupt_returns_to_the_loop_with_state_intact (shell builtin and a program) | §4.4.5 | pass (run ends 7–22 ms after Ctrl-C) | pass (6–14 ms) | pass (15 ms; exit 0 reported: the loop lost the status, fixed in the Linux round) |
 | exit_ends_the_session (`exit 7` → process exit 7, channel ends) | §4.4.6 | pass | pass | pass (status 7; end of channel not observable through the relay) |
 | exec_ends_the_session (`exec sh -c 'exit 5'`) | §4.4.6 | n/a | n/a | pass (status 5) |
 | completion_through_the_shells_system (`TabExpansion2`; bash programmable completion) | §4.8, F-010 | pass | pass | pass (`complete -F`; 40–44 ms incl. relay) |
@@ -147,10 +147,12 @@ misses the deadline** (PowerShell loads its completion machinery on first use).
   (startup files, runs, `PROMPT_COMMAND` entries, completion functions, prompt expansion, the
   DEBUG trap) executes with both closed (`62<&- 63>&-`: bash saves them close-on-exec and
   restores them afterwards), so no program the shell starts inherits them (round 3, item 2).
-* **Loop:** `PROMPT_COMMAND` holds a top-level loop: `while :; do while { <guard> } 62<&-
-  63>&-; __ck_next; do { __ck_int_user; __ck_debug_on; builtin eval -- "$__ck_text"; } 62<&-
-  63>&-; done; done`. The guard, at the top level, takes `$?`, ignores SIGINT again and takes
-  and removes the DEBUG trap. bash runs `PROMPT_COMMAND` at the top level, so the text runs in
+* **Loop:** `PROMPT_COMMAND` holds the loop first (then the user's entries, which bash never
+  reaches): the status first, then, at the top level only, `while :; do while { <guard> }
+  62<&- 63>&-; { <user hooks when due> } 62<&- 63>&-; __ck_next; do { __ck_int_user;
+  __ck_debug_on && builtin eval -- "__ck_status $__ck_last; $__ck_text"; } 62<&- 63>&-; done;
+  done`. The guard takes the status, ignores SIGINT again and takes and removes the DEBUG trap;
+  the hooks run at the top level, as bash runs them (Linux round, item 1). bash runs `PROMPT_COMMAND` at the top level, so the text runs in
   the global scope. On Ctrl-C in user code bash abandons the command, returns to its read loop,
   and runs `PROMPT_COMMAND` again: the loop is re-entered and ends the interrupted run first
   (`$?` is 130). SIGINT is ignored in the kernel's own code (round 3, item 6). Readline never
@@ -298,7 +300,7 @@ misses the deadline** (PowerShell loads its completion machinery on first use).
    so the channel was closed again at once), and `builtin local s=$1` splits `$1` into words
    (plain `local` does not), which cut every path with a space. Both are documented in the file.
 7. **Under MSYS2 a Ctrl-C reaches bash itself** (the Windows console has no POSIX foreground
-   process group): the run ends and the loop is re-entered as designed, but `$?` is 0, not 130.
+   process group): the run ends and the loop is re-entered as designed, but `$?` was 0, not 130 (the loop's own bug, not MSYS2: fixed in the Linux round).
    The host classifies the run as Interrupted because it sent the interrupt (§3.4), not from the
    status. Also under MSYS2 the type-ahead read counted 1 of 15 typed bytes (nothing ran). Both on
    a Prompt-level shell; the Linux behaviour is pending.
@@ -468,9 +470,13 @@ directory.
    fish from autoloading the user's `functions/fish_prompt.fish`.
 7. **zsh, `preexec` order:** the kernel's `preexec` function is kept first (it writes the
    output marker, below).
-8. **fish type-ahead:** pinned as a known gap (`discarded` is 0).
-9. **bash allexport:** the user's options are never changed at the top level; inside the
-   kernel's function only, and calls into user code from there get them back.
+8. **fish type-ahead:** asked to be pinned as a gap; it became necessary to fix it instead
+   (with the binding hand-over below, fish would otherwise run a typed line before the run):
+   the handler drains the terminal with GNU `dd iflag=nonblock` and counts it. Pinned as a gap
+   where GNU `dd` is missing (macOS).
+9. **bash allexport:** the user's options are never changed at the top level; the kernel turns
+   allexport and nounset off only inside its own function (`local -`), and its calls into user
+   code from there (completion, prompt expansion) get the user's options back.
 10. **PowerShell:** removing both `prompt` and `PSConsoleHostReadLine` in one run hangs the
     session (Known differences).
 
@@ -487,9 +493,20 @@ directory.
   `[[ ]]` (`'='*` now); `precmd` overwrote the saved user prompt with the kernel's own empty one.
 * **fish: a `commandline` change made in an event handler never reaches fish's line reader**
   (fish 3.7 records it for checks such as `commandline --is-valid`, which worked, but applies
-  it only around key bindings), so every run executed an empty line. Readline functions queued
-  from the handler do reach the reader: the kernel appends the text to fish's history (where a
-  run belongs; fish keeps one entry per text) and queues `history-search-backward execute`.
+  it only around key bindings), so every run executed an empty line. A probe of six ways
+  (`fishprobe.rs`) found one that works: a key binding. The handler writes the status query
+  `CSI 5 n`; the terminal's fixed answer `CSI 0 n` is bound to a function that sets the command
+  line and executes it. History recall did not work: fish 3.7 has no `history append`.
+* **fish:** `commandline -t` with an argument replaces the current token (the completion reply
+  had no token); fish draws the command line before running it, so fish also writes the output
+  marker. `add-history` is offered only from fish 4.
+* **bash:** after Ctrl-C the run reported status 0: the loop's own first commands reset `$?`
+  before the guard read it. Round 2 had put this down to MSYS2; it was the loop. The status is
+  now taken first (130 on Linux).
+* **zsh:** reading type-ahead with `read -t 0 -k` inside ZLE cost 10 ms per run (M-05 p50 10.5
+  ms); reading it only while ZLE's `PENDING` count is positive brought it to 0.28 ms. ZLE may
+  already hold typed keys in its own buffer, so a `select` on the terminal is not enough (it
+  counted 0 and ZLE would have run the typed line).
 * **PowerShell on POSIX:** the inherited descriptors are not close-on-exec, so every program
   PowerShell starts would hold the channel. The kernel opens the pipes again through
   `/dev/fd/N` (.NET opens files close-on-exec; `File.OpenHandle`, PowerShell 7.2+) and closes
@@ -540,6 +557,33 @@ failed `fish_interactive` and `zsh_interactive` (the old integration). None of t
 console-kernel; this WP changed no code they run (console-pty: an `unsafe fn` signature and
 documentation).
 
+**Windows Server 2025, in-box ConPTY** (EC2, standard user, runs at `2f3feb5`, `8f533eb`,
+`043a7dd`, `c8b147c`): the builder has no pinned ConPTY, so the suite ran through the in-box one
+(`CK_CONPTY=inbox`), which ADR-015 calls degraded. With the full parallel run 945/969 and 938/970
+passed; with three threads, the two PowerShell instances failed 21 of 66 (Windows PowerShell 5.1:
+7, PowerShell 7: 14), every failure the same: the markers and the exit status arrive, the run's
+text is not between them. The harness's diagnostic shows where it goes: `ck-policy-ok\r\n`
+arrived after its run's end marker; for other runs nothing came within 300 ms. That is ADR-015's
+in-box behaviour (markers overtake their text, or the text is lost); on this PC's pinned
+ConPTY the same tests pass. **The kernel works there; the in-box ConPTY cannot place its
+output.** Further, on the builder:
+
+* **Execution policies** (the test sets the process-scope policy for its own PowerShell, only
+  on the builder): Windows PowerShell 5.1 starts the kernel under `Restricted` and `AllSigned`
+  (the profile is refused, as it should be); PowerShell 7 under `Restricted`. Under `AllSigned`
+  PowerShell 7 stops at "Do you want to run software from this untrusted publisher?" for its
+  own PSReadLine format file, so the kernel never runs (**gap, pinned**; the host times out on
+  hello and falls back to Prompt level, where the user sees the question).
+* **oh-my-posh 31.9.1 with PSReadLine options** (vi mode, prediction source, menu completion)
+  in the test's profile: Windows PowerShell runs, its theme prompt comes back from
+  `render-prompt`; the first completion took **21 s** (oh-my-posh and a cold `TabExpansion2` on
+  a loaded builder; in another run more than 30 s): the warm-up completion (finding 4) matters
+  more with themes. PowerShell 7's framework test failed only on the in-box ordering.
+* M-05 through the in-box ConPTY: PowerShell 7 p50 0.52 ms, p95 0.76 ms; Windows PowerShell
+  p50 1.2 ms, p95 1.9 ms.
+* Git Bash through the test relay: as on this PC, except bash-preexec (MSYS2 reports no
+  terminal on standard output, so bash-preexec never runs preexec; skipped there).
+
 ## Known differences from typing at a prompt
 
 * **PowerShell:** a run that replaces `prompt` ends without an exit status once; the debugger's
@@ -565,8 +609,16 @@ documentation).
   `break 2` in a run would leave the loop; bash runs `PROMPT_COMMAND` with `interactive` cleared
   internally (no "There are stopped jobs" warning on `exit`); when bash prints job notifications
   ("[1]+ Done") inside the loop was not observed (no test; EC2).
-* **zsh:** incomplete text ends with exit 1; no `complete` (item 11). **fish:** incomplete text
-  ends with exit 1. Others pending.
+* **zsh:** incomplete text ends with exit 1; no `complete` (item 11); ZLE's display of the
+  command line lies between the start and the output marker (a host shows it as the command);
+  type-ahead that ZLE already read is dropped too.
+* **fish:** incomplete text ends with exit 1; no `add-history` before fish 4; the inherited
+  descriptors reach every program fish starts (gap, pinned); type-ahead is dropped only where
+  GNU `dd` exists (Linux), and a partly typed line is replaced by the run; the terminal must
+  answer `CSI 5 n`; fish's display of the command line lies between the start and the output
+  marker.
+* **PowerShell on Linux:** a program a profile starts keeps the channel's descriptors (no
+  rebind on POSIX; gap, pinned).
 
 ## Deviations from the spec text (proposed for the spec and the ADR)
 
@@ -586,23 +638,36 @@ documentation).
 6. ~~`run_id` is a plain UUID; `LaunchSpec` has no level.~~ Resolved in round 3 by C-2.0:
    `RunId` and `LaunchSpec::level` are used.
 7. **Interrupted** is decided by the host (it sent the interrupt), not by the exit status, which
-   differs per shell and platform (PowerShell 1 or `0xC000013A`, MSYS2 bash 0).
+   differs per shell and platform (PowerShell 1 or `0xC000013A`; POSIX shells 130; the MSYS2
+   "bash 0" of round 2 was the loop's own bug, fixed in the Linux round).
+8. **Output marker** (k0 addition): `ESC ] 7711 ; O;RUN_ID;TOKEN ESC \`, optional, between the
+   start and the end marker: the run's own output starts there; before it is the shell's
+   display of the accepted command line (zsh and fish draw it, and nothing can stop them). A
+   run without it has its output start at the start marker.
+9. **Host duties for fish:** the terminal emulator answers `CSI 5 n` with `CSI 0 n` (standard;
+   the run is handed to fish's reader through that answer).
 
 ## Not covered here
 
-Linux (bash, zsh, fish, pwsh) and macOS, including the POSIX branch of
-`programs_cannot_reach_the_channel` (written, compile-checked); on an EC2 Windows builder:
-`Restricted` and `AllSigned` execution policies (no policy switch may be used on this PC),
-representative configurations (oh-my-posh and other prompt themes, PSReadLine options, heavy
-profiles, custom completions), and the in-box ConPTY; Windows 11; ARM64.
+macOS (compile-checked only: clippy for `aarch64-apple-darwin` is clean); Linux x64 sessions
+(compile and clippy only); Windows 11 and the pinned ConPTY on an EC2 builder (not installed
+there); Windows on ARM64; WSL2; system startup files with a background program
+(`/etc/bash.bashrc`, needs root on a builder); fish's `begin … end N<&- M>&-` wrapping (the
+descriptor gap stays open); PowerShell 7 with PSReadLine's history file (finding 3).
 
 ## Proposed decision
 
 * **D-02 per shell:** PowerShell 7 and Windows PowerShell 5.1 run at **Full** level on Windows
-  through the `PSConsoleHostReadLine` kernel loop above. Git Bash (and any MSYS2/Cygwin shell on
-  Windows) runs at **Prompt** level: MSYS2 cannot open inherited handles and its only IPC is named
-  pipes. bash, zsh, fish (POSIX and WSL2) and pwsh on Linux/macOS: Full level proposed with the
-  mechanisms above, **decision pending EC2 evidence**.
+  through the `PSConsoleHostReadLine` kernel loop above (pinned ConPTY; through the in-box
+  ConPTY the kernel works but the output cannot be placed: the in-box fallback stays the
+  degraded mode ADR-015 describes). Git Bash (and any MSYS2/Cygwin shell on Windows) runs at
+  **Prompt** level: MSYS2 cannot open inherited handles and its only IPC is named pipes.
+  **bash and zsh on POSIX: Full** (Linux evidence above; every contract test passes, with zsh's
+  `complete` a listed gap). **pwsh on POSIX: Full**, with the listed gap that a program a
+  profile starts keeps the descriptors. **fish: Full with listed gaps** (descriptors reach its
+  programs; type-ahead needs GNU `dd`; no `add-history` before fish 4), or Prompt level if the
+  product owner does not accept the descriptor gap. macOS: the same per shell, to be confirmed
+  on a Mac builder.
 * **Kernel protocol ADR (K-0):** the channel, framing, text-field encoding, messages, markers
   (OSC 7711, ST), and tokens exactly as in "The kernel channel contract (k0)", plus the `init`
   message and the hello marker, **and the Windows `rebind`** (hello carries the kernel's process
@@ -610,7 +675,11 @@ profiles, custom completions), and the in-box ConPTY; Windows 11; ARM64.
   nothing but `rebind` until `rebound`, then closes the first pipes).
 * **Accept the PSReadLine history gap for M1** with its follow-up (EC2 or test-local history
   file only), and the warm-up completion.
-* **fish:** decide between the `begin … end N<&- M>&-` wrapping, a listed gap, and Prompt level
-  on the EC2 evidence of the two channel tests.
+* **k0 additions:** the output marker (deviation 8) and the host's duty to answer `CSI 5 n`
+  for fish (deviation 9).
+* **fish's descriptor gap:** both channel tests pin it (a program fish starts holds both pipes).
+  Next step, if Full is kept: try the `begin … end N<&- M>&-` wrapping on a builder.
+* **Execution policies:** document PowerShell 7 under `AllSigned` as a Prompt-level case (the
+  publisher question), and keep the hello timeout as the fallback trigger.
 * **Code page 65001 is set by the kernel loop before every run** (Full level); the session
   engine decides the Prompt/Raw mechanism.
