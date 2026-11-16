@@ -340,9 +340,30 @@ fn all(dirs: &Dirs) -> Vec<&PathBuf> {
     [&dirs.config, &dirs.data, &dirs.logs].into_iter().chain(&dirs.runtime).collect()
 }
 
+/// A temporary root for [`Dirs::under_root`]. On Linux and macOS it is private to the user, as
+/// the real parents of the runtime directory are (`$XDG_RUNTIME_DIR`, `/run/user/<uid>`):
+/// `<root>/run` is refused under a parent that others can write (ADR-019), and a plain
+/// `tempfile::tempdir()` is created `0777 & !umask`, group-writable under `umask 002`.
+fn private_root() -> tempfile::TempDir {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mode = std::fs::Permissions::from_mode(0o700);
+        let root = tempfile::Builder::new().permissions(mode).tempdir().unwrap();
+        let mode = std::fs::metadata(root.path()).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o700, "the umask removed owner bits");
+        root
+    }
+    #[cfg(not(unix))]
+    {
+        tempfile::tempdir().unwrap()
+    }
+}
+
 #[test]
 fn create_all_creates_private_directories() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_root();
     let dirs = Dirs::under_root(root.path(), &Channel::dev());
     dirs.create_all().unwrap();
     for dir in all(&dirs) {
@@ -359,7 +380,7 @@ fn create_all_creates_private_directories() {
 
 #[test]
 fn create_all_tightens_an_existing_directory() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_root();
     let dirs = Dirs::under_root(root.path(), &Channel::dev());
     // Created by something else, with whatever the parent directory hands down.
     std::fs::create_dir_all(&dirs.data).unwrap();
@@ -392,7 +413,7 @@ fn create_all_refuses_a_runtime_directory_that_is_not_private() {
     };
 
     // Wrong mode.
-    let root = tempfile::tempdir().unwrap();
+    let root = private_root();
     let dirs = Dirs::under_root(root.path(), &Channel::dev());
     let runtime = dirs.runtime.clone().expect("runtime directory");
     std::fs::create_dir(&runtime).unwrap();
@@ -404,19 +425,23 @@ fn create_all_refuses_a_runtime_directory_that_is_not_private() {
     );
     assert_eq!(mode(&runtime), 0o755, "the directory was repaired instead of refused");
 
-    // Right mode, but a parent that others can write: they could swap the directory.
+    // Right mode, but a parent that others can write: they could swap the directory. 0o775 is
+    // what `umask 002` makes, 0o1777 is `/tmp`.
     chmod(&runtime, 0o700);
-    chmod(root.path(), 0o777);
-    let error = dirs.create_all().unwrap_err();
-    assert!(
-        matches!(&error, DirsError::InsecureRuntimeDir { path } if path == root.path()),
-        "{error:?}"
-    );
+    for parent_mode in [0o777, 0o775, 0o757, 0o1777] {
+        chmod(root.path(), parent_mode);
+        let error = dirs.create_all().unwrap_err();
+        assert!(
+            matches!(&error, DirsError::InsecureRuntimeDir { path } if path == root.path()),
+            "{parent_mode:o}: {error:?}"
+        );
+        assert_eq!(mode(root.path()), parent_mode, "the parent was repaired instead of refused");
+    }
     chmod(root.path(), 0o700);
     dirs.create_all().unwrap();
 
     // A symlink to a private directory is not a private directory.
-    let root = tempfile::tempdir().unwrap();
+    let root = private_root();
     let dirs = Dirs::under_root(root.path(), &Channel::dev());
     let runtime = dirs.runtime.clone().expect("runtime directory");
     let elsewhere = root.path().join("elsewhere");
@@ -424,7 +449,10 @@ fn create_all_refuses_a_runtime_directory_that_is_not_private() {
     chmod(&elsewhere, 0o700);
     std::os::unix::fs::symlink(&elsewhere, &runtime).unwrap();
     let error = dirs.create_all().unwrap_err();
-    assert!(matches!(error, DirsError::InsecureRuntimeDir { .. }), "{error:?}");
+    assert!(
+        matches!(&error, DirsError::InsecureRuntimeDir { path } if *path == runtime),
+        "{error:?}"
+    );
 }
 
 #[cfg(unix)]

@@ -54,6 +54,27 @@ fn start_helper(role: &str, channel: &Channel, root: &Path) -> (ChildGuard, Stri
     (child, report)
 }
 
+/// A temporary root for [`Dirs::under_root`]. On Linux and macOS it is private to the user, as
+/// the real parents of the runtime directory are (`$XDG_RUNTIME_DIR`, `/run/user/<uid>`):
+/// `<root>/run` is refused under a parent that others can write (ADR-019), and a plain
+/// `tempfile::tempdir()` is created `0777 & !umask`, group-writable under `umask 002`.
+fn private_root() -> tempfile::TempDir {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mode = std::fs::Permissions::from_mode(0o700);
+        let root = tempfile::Builder::new().permissions(mode).tempdir().unwrap();
+        let mode = std::fs::metadata(root.path()).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o700, "the umask removed owner bits");
+        root
+    }
+    #[cfg(not(unix))]
+    {
+        tempfile::tempdir().unwrap()
+    }
+}
+
 /// Acquires the lock, allowing the system a moment to finish tearing down a process that has
 /// just ended.
 fn acquire_soon(channel: &Channel, dirs: &Dirs) -> Option<InstanceLock> {
@@ -69,7 +90,7 @@ fn acquire_soon(channel: &Channel, dirs: &Dirs) -> Option<InstanceLock> {
 /// exits, acquire succeeds.
 #[test]
 fn second_process_is_refused_until_the_holder_exits() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_root();
     let channel = proc::unique_channel();
     let dirs = Dirs::under_root(root.path(), &channel);
 
@@ -95,7 +116,7 @@ fn second_process_is_refused_until_the_holder_exits() {
 /// Brief tests 4 and 8: the lock is released when the holder is killed.
 #[test]
 fn lock_is_released_when_the_holder_is_killed() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_root();
     let channel = proc::unique_channel();
     let dirs = Dirs::under_root(root.path(), &channel);
 
@@ -117,7 +138,7 @@ fn lock_is_released_when_the_holder_is_killed() {
 /// by side).
 #[test]
 fn different_channels_do_not_conflict() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_root();
     let (first, second) = (proc::unique_channel(), proc::unique_channel());
     let first_lock = InstanceLock::acquire(&first, &Dirs::under_root(root.path(), &first));
     let second_lock = InstanceLock::acquire(&second, &Dirs::under_root(root.path(), &second));
@@ -129,7 +150,7 @@ fn different_channels_do_not_conflict() {
 /// it releases it.
 #[test]
 fn second_acquire_in_the_same_process_is_refused_until_drop() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_root();
     let channel = proc::unique_channel();
     let dirs = Dirs::under_root(root.path(), &channel);
 
@@ -225,7 +246,7 @@ fn channel_dev_slot_does_not_collide_with_the_build_wrappers_mutex() {
 fn unix_lock_is_a_private_file_in_the_runtime_directory() {
     use std::os::unix::fs::PermissionsExt;
 
-    let root = tempfile::tempdir().unwrap();
+    let root = private_root();
     let channel = proc::unique_channel();
     let dirs = Dirs::under_root(root.path(), &channel);
     let runtime = dirs.runtime.clone().expect("runtime directory");
@@ -250,9 +271,10 @@ fn unix_lock_is_a_private_file_in_the_runtime_directory() {
 fn unix_lock_refuses_a_runtime_directory_that_is_not_private() {
     use std::os::unix::fs::PermissionsExt;
 
+    use console_platform::dirs::DirsError;
     use console_platform::instance::InstanceError;
 
-    let root = tempfile::tempdir().unwrap();
+    let root = private_root();
     let channel = proc::unique_channel();
     let dirs = Dirs::under_root(root.path(), &channel);
     let runtime = dirs.runtime.clone().expect("runtime directory");
@@ -260,7 +282,13 @@ fn unix_lock_refuses_a_runtime_directory_that_is_not_private() {
     std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let error = InstanceLock::acquire(&channel, &dirs).unwrap_err();
-    assert!(matches!(error, InstanceError::RuntimeDir(_)), "{error:?}");
+    assert!(
+        matches!(
+            &error,
+            InstanceError::RuntimeDir(DirsError::InsecureRuntimeDir { path }) if *path == runtime
+        ),
+        "{error:?}"
+    );
     assert_eq!(std::fs::metadata(&runtime).unwrap().permissions().mode() & 0o777, 0o755);
     assert!(!runtime.join(format!("{channel}.lock")).exists());
 }

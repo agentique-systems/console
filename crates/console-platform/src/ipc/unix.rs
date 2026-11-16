@@ -513,6 +513,17 @@ mod tests {
         fs::symlink_metadata(path).unwrap().mode() & 0o777
     }
 
+    /// A temporary directory that only this user can use, the kind of parent a socket
+    /// directory has in real use (`$XDG_RUNTIME_DIR`, `/run/user/<uid>`). A plain
+    /// `tempfile::tempdir()` is created `0777 & !umask`: group-writable under `umask 002`
+    /// (Ubuntu's default for a user with a group of its own), and such a parent is refused.
+    fn private_root() -> tempfile::TempDir {
+        let root =
+            tempfile::Builder::new().permissions(Permissions::from_mode(0o700)).tempdir().unwrap();
+        assert_eq!(mode_of(root.path()), 0o700, "the umask removed owner bits");
+        root
+    }
+
     /// Resolves the socket directory for a made-up environment.
     fn resolve(macos: bool, vars: &[(&str, &str)], existing: &[&str]) -> Result<PathBuf, IpcError> {
         let env = |name: &str| {
@@ -608,7 +619,7 @@ mod tests {
 
     #[test]
     fn a_directory_with_wider_permissions_is_refused_and_never_repaired() {
-        let root = tempfile::tempdir().unwrap();
+        let root = private_root();
         let dir = root.path().join("console");
         ensure_private_dir(&dir, me().uid).unwrap();
         assert_eq!(mode_of(&dir), 0o700);
@@ -623,7 +634,7 @@ mod tests {
             ));
             assert!(matches!(
                 check_dir_for_connect(&dir, me().uid),
-                Err(IpcError::InsecureDirectory(_))
+                Err(IpcError::InsecureDirectory(refused)) if refused == dir
             ));
             assert_eq!(mode_of(&dir), mode, "the directory must be left as it was found");
         }
@@ -670,24 +681,36 @@ mod tests {
 
     #[test]
     fn a_directory_of_another_user_or_a_symlink_is_refused() {
-        let root = tempfile::tempdir().unwrap();
+        let root = private_root();
         let dir = root.path().join("console");
         ensure_private_dir(&dir, me().uid).unwrap();
 
         // Owned by somebody else, as far as the check can tell.
         let other = Identity::other_for_tests().uid;
-        assert!(matches!(check_private_dir(&dir, other), Err(IpcError::InsecureDirectory(_))));
-        assert!(matches!(check_dir_for_connect(&dir, other), Err(IpcError::InsecureDirectory(_))));
+        assert!(matches!(
+            check_private_dir(&dir, other),
+            Err(IpcError::InsecureDirectory(path)) if path == dir
+        ));
+        assert!(matches!(
+            check_dir_for_connect(&dir, other),
+            Err(IpcError::InsecureDirectory(path)) if path == dir
+        ));
 
         // A symlink to a perfectly private directory is still not the directory itself.
         let link = root.path().join("link");
         std::os::unix::fs::symlink(&dir, &link).unwrap();
-        assert!(matches!(ensure_private_dir(&link, me().uid), Err(IpcError::InsecureDirectory(_))));
+        assert!(matches!(
+            ensure_private_dir(&link, me().uid),
+            Err(IpcError::InsecureDirectory(path)) if path == link
+        ));
 
         // A regular file in the directory's place.
         let file = root.path().join("file");
         fs::write(&file, b"").unwrap();
-        assert!(matches!(ensure_private_dir(&file, me().uid), Err(IpcError::InsecureDirectory(_))));
+        assert!(matches!(
+            ensure_private_dir(&file, me().uid),
+            Err(IpcError::InsecureDirectory(path)) if path == file
+        ));
         assert_eq!(fs::read(&file).unwrap(), b"");
 
         // No directory at all: for a client that simply means no daemon.
@@ -810,5 +833,167 @@ mod tests {
             Err(IpcError::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists
         ));
         assert_eq!(fs::read(&path).unwrap(), b"keep");
+    }
+
+    // --- A real second user ----------------------------------------------------------------
+
+    /// Selects the role of [`peer_helper`].
+    const PEER_ROLE_ENV: &str = "CONSOLE_PLATFORM_PEER_ROLE";
+    /// The socket the helper connects to or listens on.
+    const PEER_PATH_ENV: &str = "CONSOLE_PLATFORM_PEER_PATH";
+    /// The user the helper runs as (`nobody` on Linux). A process can run as any UID; no
+    /// account is needed.
+    const OTHER_UID: u32 = 65_534;
+    /// Marks the helper's report among libtest's own output.
+    const PEER_MARK: &str = "@@ ";
+
+    /// This test binary, running [`peer_helper`] as [`OTHER_UID`]. Killed and reaped on drop,
+    /// so nothing outlives a failed test.
+    struct Helper(std::process::Child);
+
+    impl Helper {
+        fn start(role: &str, path: &Path) -> Helper {
+            use std::os::unix::process::CommandExt;
+
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "ipc::sys::tests::peer_helper", "--nocapture"])
+                .env(PEER_ROLE_ENV, role)
+                .env(PEER_PATH_ENV, path)
+                // With `uid` set, the standard library also drops the supplementary groups.
+                .gid(OTHER_UID)
+                .uid(OTHER_UID)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            Helper(child)
+        }
+
+        /// The helper's marked line, without the mark.
+        fn report(&mut self) -> String {
+            use std::io::BufRead;
+
+            let stdout = self.0.stdout.take().expect("the report is read once");
+            let (sender, receiver) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                for line in io::BufReader::new(stdout).lines().map_while(Result::ok) {
+                    if let Some(report) = line.strip_prefix(PEER_MARK) {
+                        let _ = sender.send(report.to_owned());
+                    }
+                }
+            });
+            receiver.recv_timeout(std::time::Duration::from_secs(60)).expect("the helper reports")
+        }
+    }
+
+    impl Drop for Helper {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// The other user's side of [`peers_of_another_user_are_refused_on_both_sides`]. A normal
+    /// test run passes straight through.
+    #[test]
+    fn peer_helper() {
+        let Ok(role) = std::env::var(PEER_ROLE_ENV) else { return };
+        let path = PathBuf::from(std::env::var_os(PEER_PATH_ENV).expect("socket path"));
+        let uid = me().uid;
+        let report = match role.as_str() {
+            // Connects and says what happened: refused by the file system, or closed by the
+            // listener before a single byte.
+            "client" => match StdUnixStream::connect(&path) {
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => "denied".to_owned(),
+                Err(e) => format!("error {e}"),
+                Ok(mut stream) => {
+                    stream.set_read_timeout(Some(std::time::Duration::from_secs(20))).unwrap();
+                    match stream.read(&mut [0u8; 1]) {
+                        Ok(0) => "closed".to_owned(),
+                        Ok(_) => "data".to_owned(),
+                        Err(e) => format!("error {e}"),
+                    }
+                }
+            },
+            // Listens until the parent closes standard input or kills it.
+            "server" => {
+                let runtime =
+                    tokio::runtime::Builder::new_current_thread().enable_io().build().unwrap();
+                let _entered = runtime.enter();
+                let _listener = Listener::bind_at(path, me()).unwrap();
+                println!("{PEER_MARK}uid={uid} listening");
+                io::stdout().flush().unwrap();
+                let _ = io::copy(&mut io::stdin(), &mut io::sink());
+                std::process::exit(0);
+            }
+            other => format!("error: unknown role {other}"),
+        };
+        println!("{PEER_MARK}uid={uid} {report}");
+        io::stdout().flush().unwrap();
+        std::process::exit(0);
+    }
+
+    /// Spec §7.1 "`SO_PEERCRED`; other UIDs rejected", §12.2 "IPC: peer identity check,
+    /// user-only access control", with a second user for real (§15.1 "peer rejection"):
+    ///
+    /// * a client of another user is kept away from the socket by its private directory, and
+    ///   where it does reach the socket, the listener closes the connection before a
+    ///   `Connection` exists for it, and keeps accepting;
+    /// * a server of another user is refused by the async and the blocking client.
+    ///
+    /// Starting a process as another user needs root, so the test does its work only when it
+    /// runs as root, on a disposable machine (`cargo xtask remote run --as-system`); run by
+    /// anyone else it prints `SKIP:` and passes.
+    #[tokio::test]
+    async fn peers_of_another_user_are_refused_on_both_sides() {
+        if !rustix::process::geteuid().is_root() {
+            println!(
+                "SKIP: peers_of_another_user_are_refused_on_both_sides: starting a peer as \
+                 another user needs root"
+            );
+            return;
+        }
+        let other = format!("uid={OTHER_UID}");
+        // The other user may enter the root, as everybody may enter `/run/user`.
+        let root =
+            tempfile::Builder::new().permissions(Permissions::from_mode(0o755)).tempdir().unwrap();
+
+        // Listener side, in a socket directory as `Listener::bind` makes it.
+        let dir = root.path().join("console");
+        ensure_private_dir(&dir, me().uid).unwrap();
+        let path = dir.join("c.sock");
+        let mut listener = Listener::bind_at(path.clone(), me()).unwrap();
+        let accept = tokio::spawn(async move { listener.accept().await.map(|(_, pid)| pid) });
+        let client = |path: PathBuf| {
+            tokio::task::spawn_blocking(move || Helper::start("client", &path).report())
+        };
+
+        assert_eq!(client(path.clone()).await.unwrap(), format!("{other} denied"));
+        // Past a directory and a socket that are open to everybody, the peer check is what
+        // stops the other user.
+        fs::set_permissions(&dir, Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&path, Permissions::from_mode(0o777)).unwrap();
+        for _ in 0..2 {
+            assert_eq!(client(path.clone()).await.unwrap(), format!("{other} closed"));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!accept.is_finished(), "accept returned a peer of another user");
+        // A peer of the listener's own user is still accepted.
+        let _same = connect_at(&path, me()).await.unwrap();
+        let wait = std::time::Duration::from_secs(20);
+        let pid = tokio::time::timeout(wait, accept).await.unwrap().unwrap().unwrap();
+        assert_eq!(pid, Some(std::process::id()));
+
+        // Client side: the other user serves a socket that this user can reach.
+        let dir = root.path().join("other");
+        fs::create_dir(&dir).unwrap();
+        std::os::unix::fs::chown(&dir, Some(OTHER_UID), Some(OTHER_UID)).unwrap();
+        let path = dir.join("c.sock");
+        let mut server = Helper::start("server", &path);
+        assert_eq!(server.report(), format!("{other} listening"));
+        let peer = UnixStream::connect(&path).await.unwrap().peer_cred().unwrap();
+        assert_eq!(peer.uid(), OTHER_UID, "the server runs as the other user");
+        assert!(matches!(connect_at(&path, me()).await, Err(IpcError::PeerRejected)));
+        assert!(matches!(connect_blocking_at(&path, me()), Err(IpcError::PeerRejected)));
     }
 }
