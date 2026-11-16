@@ -166,6 +166,10 @@ impl Dialect {
             ShellKind::Pwsh => {
                 format!("Start-Process -NoNewWindow -FilePath sleep -ArgumentList '{seconds}'")
             }
+            // Not a job of the shell: zsh and fish refuse a first `exit` while jobs run (as at
+            // a prompt), and the program is meant to outlive the shell.
+            ShellKind::Zsh => format!("sleep {seconds} >/dev/null &!"),
+            ShellKind::Fish => format!("sleep {seconds} >/dev/null & disown"),
             _ => format!("sleep {seconds} >/dev/null &"),
         }
     }
@@ -220,6 +224,8 @@ impl Dialect {
                 format!("Get-History -Count {n} | ForEach-Object {{ 'engine:' + $_.CommandLine }}")
             }
             ShellKind::Fish => format!("history --max {n}"),
+            // zsh's `history N` lists from event N on; `-N` lists the last N.
+            ShellKind::Zsh => format!("history -{}", n + 1),
             _ => format!("history {}", n + 1),
         }
     }

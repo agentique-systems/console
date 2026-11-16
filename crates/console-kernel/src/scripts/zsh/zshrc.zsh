@@ -5,9 +5,10 @@
 # zle-line-init widget, which runs when zsh starts reading a command line, waits for the next
 # Run on the channel, puts its text into the buffer and accepts it. zsh then executes the line
 # exactly as a typed one (global scope, aliases, history expansion and history). Keys are
-# never read from the terminal for it. preexec writes the start marker; the last precmd
-# function writes the end marker with the status. The prompt is kept empty. Ctrl-C ends the
-# command; zsh goes back to its read loop, and the widget waits for the next Run.
+# never read from the terminal for it. The widget writes the start marker just before it
+# accepts the line (ZLE's display of that line is the first output of the run); the last
+# precmd function writes the end marker with the status. The prompt is kept empty. Ctrl-C ends
+# the command; zsh goes back to its read loop, and the widget waits for the next Run.
 
 __ck_chain .zshrc
 
@@ -41,25 +42,17 @@ if [[ -n $__ck_hello_token ]]; then
     local s=$?
     # A token assigned under allexport would be exported to every program (spec 4.4 item 8).
     setopt localoptions noallexport
-    __ck_user_ps1=$PS1 __ck_user_rps1=${RPS1-}
-    PS1='' PS2='' RPS1='' RPROMPT=''
+    # The user's prompt is kept for render-prompt; the kernel's own (an empty escape, told
+    # apart from a prompt the user set to '') is never taken for it.
+    if [[ $PS1 != '%{%}' ]]; then __ck_user_ps1=$PS1; fi
+    if [[ ${RPS1-} != '%{%}' ]]; then __ck_user_rps1=${RPS1-}; fi
+    PS1='%{%}' PS2='' RPS1='%{%}' RPROMPT='%{%}'
     if [[ ${precmd_functions[-1]-} != __ck_precmd ]]; then
       precmd_functions=(${precmd_functions:#__ck_precmd} __ck_precmd)
-    fi
-    # The start marker comes before the user's preexec output: this function first.
-    if [[ ${preexec_functions[1]-} != __ck_preexec ]]; then
-      preexec_functions=(__ck_preexec ${preexec_functions:#__ck_preexec})
     fi
     # A run may define its own zle-line-init (a framework reloaded): the loop takes it back.
     if [[ ${widgets[zle-line-init]-} != user:__ck_line_init ]]; then
       zle -N zle-line-init __ck_line_init
-    fi
-    if [[ -n $__ck_pending ]]; then
-      # A run zsh accepted but never started (Ctrl-C between the two, or a line with nothing
-      # to run): its start marker now; it ends below like any other.
-      __ck_pending=
-      print -rn -- $'\e]7711;S;'"$__ck_run_id;$__ck_run_token;0"$'\e\\'
-      __ck_running=1
     fi
     if [[ -n $__ck_running ]]; then
       # The end marker first, the state last: Ctrl-C half-way leaves the run to the next call.
@@ -80,25 +73,28 @@ if [[ -n $__ck_hello_token ]]; then
     fi
   }
 
-  # The kernel loop's read step.
+  # The kernel loop's read step. A Run's start marker is written here, before ZLE draws the
+  # accepted line: ZLE always displays the line it accepts (there is no way to keep it from
+  # drawing it), so that display belongs to the run, as the first bytes of its output, and
+  # nothing is left between runs. Type-ahead is dropped and counted just before (spec 4.4
+  # item 4). The run ends in the last precmd function.
   __ck_line_init() {
     # SIGINT is ignored while the kernel waits and works here (restored when the widget
     # returns): a late Ctrl-C must not cut it off between taking a Run and accepting it.
     setopt localoptions noallexport localtraps
     trap '' INT
-    local line
+    local line junk n
     local -a f
-    if [[ -n $PREBUFFER && -n $__ck_pending ]]; then
-      # The last run's text was incomplete (an open block or quote): zsh accepted it into its
+    if [[ -n $PREBUFFER && -n $__ck_running ]]; then
+      # The run's text was incomplete (an open block or quote): zsh accepted it into its
       # continuation buffer instead of running it, and would append the next run to it. End
       # that run here, status 1, and throw the buffer away (send-break returns to a new
       # command line, which runs this widget again).
-      __ck_pending=
-      print -rn -- $'\e]7711;S;'"$__ck_run_id;$__ck_run_token;0"$'\e\\'
       print -r -- 'zsh: incomplete input'
       print -rn -- $'\e]7711;E;'"$__ck_run_id;$__ck_run_token;1"$'\e\\'
       __ck_enc "$PWD"
       __ck_send "finished $__ck_run_id 1 $REPLY"
+      __ck_running=
       zle .send-break
       return
     fi
@@ -123,7 +119,15 @@ if [[ -n $__ck_hello_token ]]; then
           fi
           BUFFER=$REPLY
           CURSOR=$#BUFFER
-          __ck_pending=1
+          n=0
+          () {
+            setopt localoptions nomultibyte
+            while read -r -s -t 0 -k 1 junk; do
+              (( n += ${#junk} ))
+            done
+          }
+          __ck_running=1
+          print -rn -- $'\e]7711;S;'"$__ck_run_id;$__ck_run_token;$n"$'\e\\'
           zle .accept-line
           return
           ;;
@@ -148,28 +152,12 @@ if [[ -n $__ck_hello_token ]]; then
     exit 0
   }
 
-  # Spec 4.4 item 4: drops the terminal input nobody read, counts its bytes, and writes the
-  # start marker.
-  __ck_preexec() {
-    [[ -n $__ck_pending ]] || return 0
-    __ck_pending=
-    setopt localoptions nomultibyte noallexport
-    local junk n=0
-    while read -r -s -t 0 -k 1 junk; do
-      (( n += ${#junk} ))
-    done
-    __ck_running=1
-    print -rn -- $'\e]7711;S;'"$__ck_run_id;$__ck_run_token;$n"$'\e\\'
-  }
-
   zmodload zsh/zleparameter 2>/dev/null
   precmd_functions=(${precmd_functions:#__ck_precmd} __ck_precmd)
-  preexec_functions=(__ck_preexec ${preexec_functions:#__ck_preexec})
   zle -N zle-line-init __ck_line_init
   unsetopt PROMPT_SP PROMPT_CR 2>/dev/null
   PROMPT_EOL_MARK=''
   unset zle_bracketed_paste
   __ck_running=
   __ck_said_hello=
-  __ck_pending=
 fi

@@ -798,7 +798,11 @@ pub fn m05_submit_to_running(shell: &Shell, backend: &PtyBackend) {
     eprintln!(
         "M-05 {:?} on {}: n={} p50={:?} p95={:?} max={:?}",
         shell.kind,
-        if windows() { "Windows (pinned ConPTY)" } else { std::env::consts::OS },
+        match (windows(), backend.is_degraded()) {
+            (true, true) => "Windows (in-box ConPTY)",
+            (true, false) => "Windows (pinned ConPTY)",
+            _ => std::env::consts::OS,
+        },
         samples.len(),
         at(0.5),
         at(0.95),
@@ -913,6 +917,13 @@ pub fn bash_preexec_sees_each_run(shell: &Shell, backend: &PtyBackend) {
         eprintln!("SKIP: bash-preexec is for bash");
         return;
     }
+    if shell.relay.is_some() {
+        // Seen on the EC2 Windows builder: precmd runs, preexec never does. bash-preexec skips
+        // preexec when standard output is not a terminal (`[[ ! -t 1 ]]`), which is what
+        // MSYS2 bash reports for the ConPTY there; Git Bash runs at Prompt level anyway.
+        eprintln!("SKIP: bash-preexec under MSYS2 (no terminal on standard output)");
+        return;
+    }
     let Some(script) = crate::tools::bash_preexec() else { return };
     let rc = format!(
         "source '{}'\npreexec() {{ echo \"ck-preexec:[$1]\"; }}\nprecmd() {{ echo \"ck-precmd:$?\"; }}\n",
@@ -941,6 +952,10 @@ pub fn bash_preexec_sees_each_run(shell: &Shell, backend: &PtyBackend) {
 pub fn prompt_frameworks(shell: &Shell, backend: &PtyBackend) {
     let dialect = Dialect(shell.kind);
     let powershell = matches!(shell.kind, ShellKind::Pwsh | ShellKind::WindowsPowerShell);
+    if windows() && !powershell {
+        eprintln!("SKIP: the pinned frameworks for POSIX shells are Linux builds");
+        return;
+    }
     let (files, symbol): (Vec<(String, String)>, &str) = match shell.kind {
         ShellKind::Bash => {
             let Some(starship) = crate::tools::starship() else { return };
@@ -1114,8 +1129,23 @@ pub fn execution_policies(shell: &Shell, backend: &PtyBackend) {
     ];
     for (policy, env) in policies {
         let setup = |home: &Path| dialect.write_startup_file(home);
-        let mut kernel =
-            Kernel::start(shell, backend, &Options { setup: &setup, env, ..Options::default() });
+        let options = Options { setup: &setup, env, ..Options::default() };
+        let mut kernel = match Kernel::try_start(shell, backend, &options, Duration::from_secs(60))
+        {
+            Ok(kernel) => kernel,
+            Err(terminal) if shell.kind == ShellKind::Pwsh && policy == "AllSigned" => {
+                // Known gap (K.md), seen on an EC2 builder: PowerShell 7 under AllSigned stops
+                // at start-up to ask whether to trust the publisher of its own PSReadLine format
+                // file (Microsoft, not in the user's trusted publishers), so the kernel never
+                // runs. Pinned so that a change is seen.
+                eprintln!("Pwsh under AllSigned (known gap): {terminal}");
+                assert!(terminal.contains("untrusted publisher"), "{terminal}");
+                continue;
+            }
+            Err(terminal) => {
+                panic!("no hello from {:?} under {policy}. Terminal: {terminal}", shell.kind)
+            }
+        };
         let startup = visible(&kernel.startup);
         eprintln!("{:?} under {policy}: start-up output {startup:?}", shell.kind);
         assert!(!startup.contains("ck-startup-output"), "the profile ran under {policy}");

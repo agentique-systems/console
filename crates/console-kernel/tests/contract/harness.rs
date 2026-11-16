@@ -389,6 +389,19 @@ impl Kernel {
     /// Starts `shell` with its kernel and waits for the hello marker and the first `ready`.
     /// Panics (fails the test) if the kernel does not come up, with what the terminal showed.
     pub fn start(shell: &Shell, backend: &PtyBackend, options: &Options<'_>) -> Kernel {
+        Kernel::try_start(shell, backend, options, START_TIMEOUT).unwrap_or_else(|terminal| {
+            panic!("no hello from {:?}. Terminal: {terminal}", shell.kind)
+        })
+    }
+
+    /// Like [`Kernel::start`], but when no `hello` comes within `hello_within` the session is
+    /// ended and what the terminal showed is returned instead.
+    pub fn try_start(
+        shell: &Shell,
+        backend: &PtyBackend,
+        options: &Options<'_>,
+        hello_within: Duration,
+    ) -> Result<Kernel, String> {
         let home_dir = tempfile::Builder::new().prefix("ck-home-").tempdir().expect("home");
         let work_dir = tempfile::Builder::new().prefix("ck-work-").tempdir().expect("work");
         let integration = tempfile::Builder::new().prefix("ck-int-").tempdir().expect("dir");
@@ -478,9 +491,9 @@ impl Kernel {
             _dirs: vec![home_dir, work_dir, integration],
         };
         kernel.send(&HostMessage::Init { token: init.clone() });
-        let hello = kernel.next_message(START_TIMEOUT).unwrap_or_else(|| {
-            panic!("no hello from {:?}. Terminal: {}", shell.kind, kernel.dump())
-        });
+        let Some(hello) = kernel.next_message(hello_within) else {
+            return Err(kernel.dump());
+        };
         assert!(
             matches!(&hello, ShellMessage::Hello { level: KernelLevel::Full, protocol, .. } if protocol == "k0"),
             "{hello:?}"
@@ -513,7 +526,7 @@ impl Kernel {
             // From now on the new channel; the host's end of the first one closes.
             *kernel.to_shell.lock().expect("lock") = Some(writer);
         }
-        kernel
+        Ok(kernel)
     }
 
     /// k0 `rebind` (Windows): a second pair of pipes; the shell's ends handed to the kernel's

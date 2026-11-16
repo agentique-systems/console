@@ -130,9 +130,17 @@ function __ck_prompt --on-event fish_prompt
                     __ck_send "ready "(__ck_enc $PWD)
                     continue
                 end
+                # fish takes a change of the command line made by `commandline` in an event
+                # handler only for checks like the one above: it applies such changes to its
+                # line reader only around key bindings. Readline functions queued here do reach
+                # the reader, so the text goes into fish's history (where a run belongs anyway;
+                # fish keeps one entry per text) and the reader recalls the newest entry and
+                # executes it, as a typed line.
+                commandline -r ''
+                builtin history append -- $text
                 set -g __ck_pending 1
                 functions -e __ck_sigint
-                commandline -f execute
+                commandline -f up-or-search execute
                 return
             case complete
                 set -l before (__ck_dec $f[3] | string collect --allow-empty)
