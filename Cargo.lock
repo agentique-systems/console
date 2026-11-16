@@ -1182,20 +1182,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "console-shell"
-version = "0.1.0"
-dependencies = [
- "base64 0.23.1",
- "console-pty",
- "getrandom 0.4.3",
- "proptest",
- "sha2 0.11.1",
- "subtle",
- "tempfile",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "console-store"
 version = "0.1.0"
 dependencies = [

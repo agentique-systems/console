@@ -52,10 +52,6 @@ pub enum SpawnMethod {
     Breakaway,
     /// Windows: the launcher is in no job; the process was created directly.
     NotInJob,
-    /// Windows: a process that runs in a job of its launcher and dies when that job is
-    /// closed. [`spawn_detached`] never reports it: a start that cannot leave such a job fails
-    /// with [`SpawnError::BreakawayRefused`] instead.
-    InsideJob,
     /// Linux and macOS: the process leads its own session (`setsid`).
     Setsid,
     /// Linux: its own session, inside a transient systemd user scope.
@@ -67,7 +63,6 @@ impl fmt::Display for SpawnMethod {
         f.write_str(match self {
             Self::Breakaway => "breakaway",
             Self::NotInJob => "not-in-job",
-            Self::InsideJob => "inside-job",
             Self::Setsid => "setsid",
             Self::SystemdRun => "systemd-run",
         })
@@ -142,13 +137,6 @@ pub fn spawn_detached(cmd: &DetachedCommand) -> Result<Spawned, SpawnError> {
     }
 }
 
-/// Always `None`: no process is ever started as a helper of a detached start, so the caller
-/// carries on with its own `main`.
-#[must_use]
-pub fn broker_helper_main() -> Option<i32> {
-    None
-}
-
 /// Rejects commands that no platform can run faithfully.
 fn validate(cmd: &DetachedCommand) -> Result<(), SpawnError> {
     let has_nul = |text: &OsStr| text.as_encoded_bytes().contains(&0);
@@ -219,7 +207,6 @@ mod tests {
         let all = [
             SpawnMethod::Breakaway,
             SpawnMethod::NotInJob,
-            SpawnMethod::InsideJob,
             SpawnMethod::Setsid,
             SpawnMethod::SystemdRun,
         ];

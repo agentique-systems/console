@@ -35,16 +35,17 @@ pub(crate) enum Scope {
 pub(crate) const OS_CFG_ALLOW: &[(&str, Scope)] = &[
     ("crates/console-platform/", Scope::Full),
     ("crates/console-pty/", Scope::Full),
+    // The WSL channel and installer crate still contains `cfg` for its Windows and Linux
+    // halves until the WSL adapter is rebuilt as `apps/console-wsl-agent` (M3); until then its
+    // `cfg` uses stay permitted, and this entry is removed together with the crate.
     ("crates/console-wsl/", Scope::Full),
-    ("apps/console-wsl-host/", Scope::Full),
+    ("apps/console-wsl-agent/", Scope::Full),
     ("xtask/", Scope::Full),
     ("benchmarks/", Scope::Full),
     ("crates/console-ui/", Scope::GuiGlue),
     ("apps/console/", Scope::GuiGlue),
-    // Test code only (the product code of these packages stays under the rule): live shell
-    // tests choose shells and process helpers per OS (WP M1-06), and the daemon integration
-    // harness needs job objects on Windows and signals on unix (WP M0-11).
-    ("crates/console-shell/tests/", Scope::Full),
+    // Test code only (the product code of this package stays under the rule): the daemon
+    // integration harness needs job objects on Windows and signals on unix.
     ("integration-tests/", Scope::Full),
 ];
 
@@ -458,12 +459,28 @@ rustix = "1"
         assert_eq!(scope_of("crates/console-platform/Cargo.toml"), Some(Scope::Full));
         assert_eq!(scope_of("xtask/src/bootstrap.rs"), Some(Scope::Full));
         assert_eq!(scope_of("apps/console/src/main.rs"), Some(Scope::GuiGlue));
+        assert_eq!(scope_of("apps/console-wsl-agent/src/main.rs"), Some(Scope::Full));
+        assert_eq!(scope_of("integration-tests/tests/scenarios.rs"), Some(Scope::Full));
+        assert_eq!(scope_of("benchmarks/src/lib.rs"), Some(Scope::Full));
+        // Retired crates and apps have no exception any more.
+        for retired in
+            ["crates/console-shell/tests/live/rekey.rs", "apps/console-wsl-host/src/main.rs"]
+        {
+            assert_eq!(scope_of(retired), None, "{retired}");
+            let found = check(
+                retired,
+                "#[cfg(windows)]
+fn f() {}
+",
+            );
+            assert_eq!(found.len(), 1, "{retired}: {found:#?}");
+        }
         // A sibling whose name merely starts the same is not covered.
         assert_eq!(scope_of("apps/consoled/src/main.rs"), None);
         assert_eq!(scope_of("crates/console-pty-extra/src/lib.rs"), None);
         assert_eq!(scope_of("crates/console-domain/src/lib.rs"), None);
         // The pure crates and the client get no exception either.
-        for name in ["console-blocks", "console-input", "console-render", "console-client"] {
+        for name in ["console-input", "console-render", "console-client", "console-kernel"] {
             assert_eq!(scope_of(&format!("crates/{name}/src/lib.rs")), None, "{name}");
         }
     }
