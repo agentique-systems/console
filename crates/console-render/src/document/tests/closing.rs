@@ -1,5 +1,5 @@
 //! The delta that closes a block (contract C-1.4, the comment on `RowsDelta.cols` as
-//! clarified 2026-11-15), in the shapes the publisher sends (`console_mux::publish`):
+//! clarified 2026-11-15), in the shapes the publisher sends:
 //!
 //! - the subscriber's width is the PTY's: `block_changed` and one patch **on the revision
 //!   the client holds**, stamped with the subscriber's width, from the first changed row on

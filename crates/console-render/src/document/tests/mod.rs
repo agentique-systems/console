@@ -684,7 +684,7 @@ impl Daemon {
         self.finish_pushing(block, 0, false);
     }
 
-    /// Finishes a block as the publisher does (`console_mux::publish`, contract C-1.4).
+    /// Finishes a block as the publisher does (contract C-1.4).
     ///
     /// One delta says one thing about a block's rows: what this delta already said of them
     /// for the open block (PTY-width patches of [`Daemon::write`]) is taken back, and the
@@ -975,7 +975,7 @@ impl Daemon {
 
     /// Answers a row request from the block's current state, at the request's width.
     ///
-    /// As the publisher does (`console_mux::publish::Publisher::fetch_rows`), only at the
+    /// As the publisher does, only at the
     /// width the subscriber has, or, for an open block, at a width it asked for that has not
     /// taken effect yet. A closed block's rows at such a width wait for [`Daemon::settle`]
     /// there, and a fetch at a width the subscriber has not asked for is refused: this

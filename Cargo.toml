@@ -13,7 +13,6 @@ default-members = [
   "crates/console-platform",
   "crates/console-pty",
   "crates/console-render",
-  "crates/console-shell",
   "crates/console-terminal",
   "crates/console-wsl",
   "crates/console-store",
@@ -42,7 +41,6 @@ console-protocol = { path = "crates/console-protocol" }
 console-platform = { path = "crates/console-platform" }
 console-pty = { path = "crates/console-pty" }
 console-render = { path = "crates/console-render" }
-console-shell = { path = "crates/console-shell" }
 console-terminal = { path = "crates/console-terminal" }
 console-store = { path = "crates/console-store" }
 console-ui = { path = "crates/console-ui" }

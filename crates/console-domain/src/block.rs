@@ -2,8 +2,8 @@
 //!
 //! A surface's content document is an ordered sequence of typed blocks. This module holds
 //! the types every component agrees on: kinds, the envelope, provenance, trust, lifecycle,
-//! and command metadata. Payload storage and the document itself live in `console-blocks`
-//! and `console-store`.
+//! and command metadata. Payload storage lives in `console-store`; the document itself lives in
+//! the surface that owns it.
 
 use crate::env::EnvPath;
 use crate::ids::{BlockId, DocumentId, TerminalSessionId};

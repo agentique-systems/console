@@ -30,10 +30,44 @@ pub(crate) enum DevDeps {
     Ignore,
 }
 
+/// Which workspace members a rule applies to.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Subjects {
+    /// Exactly these packages. Packages that do not exist yet are skipped.
+    Named(&'static [&'static str]),
+    /// Every workspace member except these.
+    AllExcept(&'static [&'static str]),
+}
+
+impl Subjects {
+    fn contains(self, node: &Node) -> bool {
+        if !node.workspace_member {
+            return false;
+        }
+        let name = normalized(&node.name);
+        match self {
+            Subjects::Named(names) => names.iter().any(|n| normalized(n) == name),
+            Subjects::AllExcept(names) => !names.iter().any(|n| normalized(n) == name),
+        }
+    }
+}
+
+/// How far a rule looks along the dependency edges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reach {
+    /// Direct and transitive dependencies.
+    Transitive,
+    /// Only the subject's own dependency declarations: for rules about who may name a library,
+    /// not about what the library's users pull in.
+    Direct,
+}
+
 /// One row of the dependency-direction table.
 pub(crate) struct DepRule {
-    /// Package names the rule applies to. Packages that do not exist yet are skipped.
-    pub subjects: &'static [&'static str],
+    /// The workspace members the rule applies to.
+    pub subjects: Subjects,
+    /// Whether only direct dependencies are checked.
+    pub reach: Reach,
     /// What the subjects must not reach.
     pub forbidden: &'static [Forbid],
     /// Whether the subject's dev-dependencies are followed.
@@ -56,26 +90,36 @@ const GPUI: Forbid = Forbid::Prefix("gpui");
 /// with [`DevDeps::Ignore`] and say why in `why`.
 pub(crate) const RULES: &[DepRule] = &[
     DepRule {
-        subjects: &["console-domain", "console-protocol"],
-        forbidden: &[GPUI, Forbid::Crate("tokio"), Forbid::WorkspaceExcept(&["console-domain"])],
+        subjects: Subjects::Named(&["console-domain", "console-protocol"]),
+        reach: Reach::Transitive,
+        forbidden: &[
+            GPUI,
+            Forbid::Crate("tokio"),
+            Forbid::Crate("mio"),
+            Forbid::Crate("smol"),
+            Forbid::Crate("async-std"),
+            Forbid::Crate("async-io"),
+            Forbid::Crate("socket2"),
+            Forbid::Crate("rusqlite"),
+            Forbid::WorkspaceExcept(&["console-domain"]),
+        ],
         dev_deps: DevDeps::Count,
-        why: "domain and protocol crates have no GPUI, no I/O runtime, and no workspace crate above them",
+        why: "domain and protocol crates have no GPUI, no I/O dependency, and no workspace crate above them (spec §14.2)",
     },
     DepRule {
-        subjects: &[
+        subjects: Subjects::Named(&[
             "console-platform",
             "console-pty",
             "console-wsl",
             "console-terminal",
-            "console-blocks",
             "console-store",
-            "console-mux",
-            "console-shell",
-            "console-integrations",
+            "console-kernel",
+            "console-session",
             "console-client",
             "consoled",
-            "console-wsl-host",
-        ],
+            "console-wsl-agent",
+        ]),
+        reach: Reach::Transitive,
         forbidden: &[GPUI],
         dev_deps: DevDeps::Count,
         why: "daemon-side crates never depend on GPUI",
@@ -83,24 +127,54 @@ pub(crate) const RULES: &[DepRule] = &[
     DepRule {
         // Pure crates: models and encoders that are tested without a window, a daemon, or a
         // runtime. `console-ui` may depend on `console-input` and `console-render`.
-        subjects: &["console-blocks", "console-input", "console-render"],
+        subjects: Subjects::Named(&["console-input", "console-render"]),
+        reach: Reach::Transitive,
         forbidden: &[GPUI, Forbid::Crate("tokio")],
         dev_deps: DevDeps::Count,
         why: "pure crates have no GPUI and no I/O runtime",
     },
     DepRule {
-        subjects: &["console-ui", "console-render", "console"],
+        subjects: Subjects::Named(&["console-ui", "console-render", "console"]),
+        reach: Reach::Transitive,
         forbidden: &[
             Forbid::Crate("console-pty"),
             Forbid::Crate("console-terminal"),
             Forbid::Crate("console-store"),
+            Forbid::Crate("console-session"),
+            Forbid::Crate("console-kernel"),
             Forbid::Crate("alacritty_terminal"),
             Forbid::Crate("vte"),
             Forbid::Prefix("ghostty-vt"),
             Forbid::Prefix("libghostty-vt"),
         ],
         dev_deps: DevDeps::Ignore,
-        why: "GUI crates never touch PTYs, the store, or VT-library internals",
+        why: "GUI crates never touch PTYs, the store, sessions, kernels, or VT-library internals (spec §14.2)",
+    },
+    DepRule {
+        subjects: Subjects::Named(&["consoled"]),
+        reach: Reach::Transitive,
+        forbidden: &[
+            Forbid::Crate("console-terminal"),
+            Forbid::Crate("console-pty"),
+            Forbid::Crate("console-session"),
+            Forbid::Crate("console-kernel"),
+        ],
+        dev_deps: DevDeps::Count,
+        why: "the daemon never parses terminal output and never owns a PTY, a session, or a kernel (spec §14.2, §5)",
+    },
+    DepRule {
+        // `console-terminal` is the only crate that names the emulator library (§5.7). Crates
+        // that depend on `console-terminal` do not name it, so only direct edges count.
+        subjects: Subjects::AllExcept(&["console-terminal"]),
+        reach: Reach::Direct,
+        forbidden: &[
+            Forbid::Crate("alacritty_terminal"),
+            Forbid::Crate("vte"),
+            Forbid::Prefix("ghostty-vt"),
+            Forbid::Prefix("libghostty-vt"),
+        ],
+        dev_deps: DevDeps::Count,
+        why: "only console-terminal may depend on the emulator libraries (spec §5.7, §14.2)",
     },
 ];
 
@@ -280,13 +354,13 @@ pub(crate) fn check(
 ) -> Vec<Violation> {
     let mut found = Vec::new();
     for rule in rules {
-        for subject in rule.subjects {
-            let Some((subject_id, subject_node)) = graph.nodes.iter().find(|(_, node)| {
-                node.workspace_member && normalized(&node.name) == normalized(subject)
-            }) else {
-                continue; // The crate does not exist yet.
-            };
+        for (subject_id, subject_node) in
+            graph.nodes.iter().filter(|(_, node)| rule.subjects.contains(node))
+        {
             for path in graph.paths_from(subject_id, rule.dev_deps).values() {
+                if rule.reach == Reach::Direct && path.len() != 2 {
+                    continue;
+                }
                 let names: Vec<&str> = path
                     .iter()
                     .filter_map(|id| graph.nodes.get(*id))
@@ -372,9 +446,11 @@ mod tests {
         "console-ui",
         "console",
         "consoled",
-        "console-blocks",
         "console-input",
         "console-render",
+        "console-kernel",
+        "console-session",
+        "benchmarks",
     ];
 
     /// The intended shape of the workspace (spec §12).
@@ -388,17 +464,7 @@ mod tests {
             ("alacritty_terminal", &["vte"]),
             ("console-store", &["console-domain", "rusqlite"]),
             ("console-client", &["console-domain", "console-protocol", "console-platform"]),
-            (
-                "consoled",
-                &[
-                    "console-platform",
-                    "console-pty",
-                    "console-terminal",
-                    "console-store",
-                    "console-blocks",
-                    "tokio",
-                ],
-            ),
+            ("consoled", &["console-platform", "console-protocol", "console-store", "tokio"]),
             (
                 "console-ui",
                 &[
@@ -412,9 +478,14 @@ mod tests {
             ),
             ("gpui", &["gpui_macros", "smol"]),
             ("console", &["console-ui", "console-client", "gpui"]),
-            ("console-blocks", &["console-domain", "thiserror"]),
             ("console-input", &["thiserror"]),
             ("console-render", &["console-domain", "thiserror"]),
+            ("console-kernel", &["console-domain", "thiserror"]),
+            (
+                "console-session",
+                &["console-domain", "console-pty", "console-terminal", "console-kernel"],
+            ),
+            ("benchmarks", &["console-terminal", "console-render"]),
         ]
     }
 
@@ -430,7 +501,7 @@ mod tests {
         edges.push(("some-helper", &["tokio"]));
         let found = run(&Graph::from_edges(MEMBERS, &edges));
         // The pure crates above console-domain are affected as well.
-        for subject in ["console-blocks", "console-render"] {
+        for subject in ["console-render"] {
             let expected =
                 format!("{subject} must not depend on tokio ({subject} -> console-domain");
             assert!(
@@ -446,10 +517,10 @@ mod tests {
             [
                 "crates/console-domain/Cargo.toml:1: dep-direction: console-domain must not depend on tokio \
                  (console-domain -> some-helper -> tokio): domain and protocol crates have no GPUI, no I/O \
-                 runtime, and no workspace crate above them",
+                 dependency, and no workspace crate above them (spec §14.2)",
                 "crates/console-protocol/Cargo.toml:1: dep-direction: console-protocol must not depend on tokio \
                  (console-protocol -> console-domain -> some-helper -> tokio): domain and protocol crates have \
-                 no GPUI, no I/O runtime, and no workspace crate above them",
+                 no GPUI, no I/O dependency, and no workspace crate above them (spec §14.2)",
             ]
         );
     }
@@ -485,9 +556,11 @@ mod tests {
             .into_iter()
             .filter(|v| v.starts_with("crates/console-protocol/"))
             .collect();
-        assert_eq!(found.len(), 2, "{found:#?}");
+        // GPUI itself, its macros, and the smol runtime it pulls in.
+        assert_eq!(found.len(), 3, "{found:#?}");
         assert!(found[0].contains("console-protocol must not depend on gpui "));
         assert!(found[1].contains("console-protocol must not depend on gpui_macros "));
+        assert!(found[2].contains("console-protocol must not depend on smol "));
     }
 
     #[test]
@@ -533,14 +606,12 @@ mod tests {
     #[test]
     fn pure_crates_must_not_depend_on_gpui_or_tokio() {
         let mut edges = healthy();
-        edges[14] = ("console-render", &["console-domain", "gpui"]);
-        edges[13] = ("console-input", &["thiserror", "tokio"]);
-        edges[12] = ("console-blocks", &["console-domain", "console-platform"]);
+        edges[13] = ("console-render", &["console-domain", "gpui"]);
+        edges[12] = ("console-input", &["thiserror", "tokio"]);
         let found = run(&Graph::from_edges(MEMBERS, &edges));
         for expected in [
             "console-render must not depend on gpui (console-render -> gpui): pure crates",
             "console-input must not depend on tokio (console-input -> tokio): pure crates",
-            "console-blocks must not depend on tokio (console-blocks -> console-platform -> tokio): pure",
         ] {
             assert!(
                 found.iter().any(|v| v.contains(expected)),
@@ -552,11 +623,92 @@ mod tests {
     }
 
     #[test]
+    fn domain_and_protocol_must_not_depend_on_io_libraries() {
+        for library in ["mio", "smol", "async-std", "async-io", "socket2", "rusqlite"] {
+            let mut edges = healthy();
+            let deps = ["console-domain", "prost", "bytes", library];
+            edges[1] = ("console-protocol", &deps);
+            let found: Vec<String> = run(&Graph::from_edges(MEMBERS, &edges))
+                .into_iter()
+                .filter(|v| v.starts_with("crates/console-protocol/"))
+                .collect();
+            assert_eq!(found.len(), 1, "{library}: {found:#?}");
+            assert!(
+                found[0].contains(&format!("console-protocol must not depend on {library} ")),
+                "{found:#?}"
+            );
+            assert!(found[0].contains("no I/O dependency"), "{found:#?}");
+        }
+    }
+
+    #[test]
+    fn the_daemon_must_not_reach_terminal_pty_session_or_kernel() {
+        for crate_name in ["console-terminal", "console-pty", "console-session", "console-kernel"] {
+            let mut edges = healthy();
+            let deps = ["console-platform", crate_name];
+            edges[8] = ("consoled", &deps);
+            let found: Vec<String> = run(&Graph::from_edges(MEMBERS, &edges))
+                .into_iter()
+                .filter(|v| v.contains("the daemon never parses terminal output"))
+                .collect();
+            assert!(
+                found.iter().any(|v| {
+                    v.starts_with("crates/consoled/")
+                        && v.contains(&format!("consoled must not depend on {crate_name} "))
+                }),
+                "{crate_name}: {found:#?}"
+            );
+        }
+        // Transitively and through a dev-dependency as well.
+        let mut edges = healthy();
+        edges[8] = ("consoled", &["console-platform", "console-store", "dev:console-session"]);
+        let found = run(&Graph::from_edges(MEMBERS, &edges));
+        assert!(
+            found.iter().any(|v| v.contains(
+                "consoled must not depend on console-pty (consoled -> console-session -> console-pty, a dev-dependency)"
+            )),
+            "{found:#?}"
+        );
+    }
+
+    #[test]
+    fn only_the_terminal_crate_may_name_the_emulator_libraries() {
+        for library in ["alacritty_terminal", "vte", "ghostty-vt", "libghostty-vt-sys"] {
+            let mut edges = healthy();
+            let deps = ["console-domain", library];
+            edges[13] = ("console-render", &deps);
+            let found = run(&Graph::from_edges(MEMBERS, &edges));
+            assert!(
+                found.iter().any(|v| v.starts_with("crates/console-render/")
+                    && v.contains(&format!("console-render must not depend on {library} "))
+                    && v.contains("only console-terminal may depend on the emulator libraries")),
+                "{library}: {found:#?}"
+            );
+        }
+        // A crate outside the product tables is covered too, through a dev-dependency.
+        let mut edges = healthy();
+        edges.push(("integration-tests", &["dev:vte"]));
+        let mut members = MEMBERS.to_vec();
+        members.push("integration-tests");
+        let found = run(&Graph::from_edges(&members, &edges));
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert!(found[0].contains("integration-tests must not depend on vte"), "{found:#?}");
+    }
+
+    #[test]
+    fn depending_on_the_terminal_crate_is_not_naming_the_emulator() {
+        // `benchmarks` and `console-session` reach alacritty_terminal only through
+        // console-terminal, which is the intended shape.
+        assert_eq!(run(&Graph::from_edges(MEMBERS, &healthy())), Vec::<String>::new());
+    }
+
+    #[test]
     fn names_compare_with_dashes_and_underscores_equal() {
         let edges: Vec<(&str, &[&str])> =
             vec![("console-ui", &["libghostty_vt_sys", "ghostty-vt"])];
         let found = run(&Graph::from_edges(&["console-ui"], &edges));
-        assert_eq!(found.len(), 2, "{found:#?}");
+        // Once for the GUI rule and once for the emulator-library rule.
+        assert_eq!(found.len(), 4, "{found:#?}");
     }
 
     #[test]
@@ -606,7 +758,8 @@ mod tests {
     /// The GUI rule alone, once ignoring and once counting dev-dependencies.
     fn gui_rule(dev_deps: DevDeps) -> [DepRule; 1] {
         [DepRule {
-            subjects: &["console-ui"],
+            subjects: Subjects::Named(&["console-ui"]),
+            reach: Reach::Transitive,
             forbidden: &[Forbid::Crate("console-pty")],
             dev_deps,
             why: "test rule",
@@ -619,7 +772,7 @@ mod tests {
         let mut edges = healthy();
         edges[6] = ("console-store", &["console-domain", "rusqlite", "dev:gpui"]);
         edges[1] = ("console-protocol", &["console-domain", "prost", "bytes", "dev:tokio"]);
-        edges[13] = ("console-input", &["thiserror", "dev:tokio"]);
+        edges[12] = ("console-input", &["thiserror", "dev:tokio"]);
         let found = run(&Graph::from_edges(MEMBERS, &edges));
         for expected in [
             "console-store must not depend on gpui (console-store -> gpui, a dev-dependency): daemon-side",
@@ -676,7 +829,8 @@ mod tests {
             "{found:#?}"
         );
         let ignoring = [DepRule {
-            subjects: &["console-domain"],
+            subjects: Subjects::Named(&["console-domain"]),
+            reach: Reach::Transitive,
             forbidden: &[Forbid::Crate("tokio")],
             dev_deps: DevDeps::Ignore,
             why: "test rule",
