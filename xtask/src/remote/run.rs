@@ -1,0 +1,427 @@
+//! `remote run --os <os> [--gpui] -- <cargo args>`: bundle `HEAD` → S3 → a builder (a warm
+//! Windows builder with a free slot, or a new one) → the job through SSM in a fresh clone →
+//! its output streamed to the terminal → results in `target/remote/<run>/` → the process exits
+//! with cargo's status.
+//!
+//! Only committed code travels: with uncommitted changes the run is refused unless
+//! `--allow-dirty` (which still sends only `HEAD`). If the builder disappears during the run
+//! (spot interruption), the run is retried once on a new instance; builds are idempotent.
+//! Linux builders, and the builder of an `--as-system` run, serve one run and are terminated
+//! after it; other Windows builders stay warm until their idle check or lifetime ends them.
+//! The process exits with cargo's true status, read from the job's `exit-code` result file.
+
+use std::collections::hash_map::RandomState;
+use std::ffi::OsStr;
+use std::fs;
+use std::hash::{BuildHasher, Hasher};
+use std::io::Write as _;
+use std::path::Path;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, bail};
+
+use super::ami;
+use super::builder::{self, Builder, Launch, Outcome};
+use super::lease::{self, Lease, S3Store};
+use super::prices;
+use super::scripts::{self, Job};
+use super::setup::Infra;
+use super::tags;
+use super::{Ctx, Os, clock};
+
+/// Arguments for `cargo xtask remote run`.
+#[derive(clap::Args, Debug)]
+pub struct Args {
+    /// OS of the builder.
+    #[arg(long, value_enum)]
+    os: Os,
+    /// Apply the Windows GPUI memory floor (32 GiB).
+    #[arg(long)]
+    gpui: bool,
+    /// Run as SYSTEM (Windows) or root (Linux) instead of the builder's standard user. Only for
+    /// image or setup steps; tests and builds run as the standard user.
+    #[arg(long)]
+    as_system: bool,
+    /// Run although the checkout has uncommitted changes (only `HEAD` is sent).
+    #[arg(long)]
+    allow_dirty: bool,
+    /// Command timeout in minutes.
+    #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u32).range(5..=150))]
+    timeout: u32,
+    /// `Purpose` tag for a newly launched builder (a work-package ID); default `builder`.
+    #[arg(long, value_name = "WP")]
+    wp: Option<String>,
+    /// Arguments of `cargo` on the builder, after `--`.
+    #[arg(last = true, required = true, value_name = "CARGO ARGS")]
+    cargo_args: Vec<String>,
+}
+
+/// A new run ID: UTC time plus 16 random bits, for example `20261115-190405-a1b2`.
+fn new_run_id() -> String {
+    let random = RandomState::new().build_hasher().finish() & 0xffff;
+    format!("{}-{random:04x}", clock::compact(clock::now()))
+}
+
+fn git(root: &Path, args: &[&str]) -> anyhow::Result<String> {
+    let output = Command::new("git").current_dir(root).args(args).output().context("git")?;
+    if !output.status.success() {
+        bail!("git {}: {}", args.join(" "), String::from_utf8_lossy(&output.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Runs `cargo xtask remote run`; returns the exit code for the process.
+pub fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
+    scripts::check_args(args.os, &args.cargo_args).map_err(anyhow::Error::msg)?;
+    let purpose = args.wp.clone().unwrap_or_else(|| "builder".to_string());
+    if !tags::valid_purpose(&purpose) {
+        bail!("--wp: letters, digits, and '-' only");
+    }
+    if !git(&ctx.root, &["status", "--porcelain"])?.trim().is_empty() {
+        if !args.allow_dirty {
+            bail!("the checkout has uncommitted changes; commit them, or pass --allow-dirty");
+        }
+        eprintln!("warning: uncommitted changes are not sent; the builder gets HEAD only");
+    }
+    let head = git(&ctx.root, &["rev-parse", "--short", "HEAD"])?.trim().to_string();
+    let run_id = new_run_id();
+    let dir = ctx.root.join("target").join("remote").join(&run_id);
+    fs::create_dir_all(&dir)?;
+    println!("run {run_id}: {} at {head}: cargo {}", args.os.name(), args.cargo_args.join(" "));
+
+    let infra = Infra::lookup(ctx)?;
+    let image = ami::current(ctx, args.os)?.with_context(|| {
+        format!("no image for {0}; run `cargo xtask remote ami build --os {0}`", args.os.name())
+    })?;
+
+    let bundle = dir.join("src.bundle");
+    let status = Command::new("git")
+        .current_dir(&ctx.root)
+        .args(["bundle", "create", "-q"])
+        .arg(&bundle)
+        .arg("HEAD")
+        .status()?;
+    if !status.success() {
+        bail!("git bundle create failed");
+    }
+    let size = fs::metadata(&bundle)?.len();
+    let key = format!("s3://{}/bundles/{run_id}.bundle", ctx.bucket());
+    let upload: [&OsStr; 5] = [
+        OsStr::new("s3"),
+        OsStr::new("cp"),
+        bundle.as_os_str(),
+        OsStr::new(&key),
+        OsStr::new("--only-show-errors"),
+    ];
+    ctx.aws.json(upload)?;
+    fs::remove_file(&bundle)?;
+    println!("run {run_id}: bundle of HEAD uploaded ({} KiB)", size / 1024);
+
+    let store = S3Store::new(&ctx.aws, ctx.bucket());
+    let mut log = fs::File::create(dir.join("log.txt"))?;
+    let timeout_secs = u64::from(args.timeout) * 60;
+    let ttl = timeout_secs + lease::TTL_MARGIN_SECS;
+    let started = Instant::now();
+    let mut result = None;
+    for attempt in 1..=2 {
+        let (builder, held, ready) =
+            acquire(ctx, &infra, &image, &args, &purpose, &run_id, &store, ttl, attempt == 1)?;
+        let outcome = execute(ctx, &args, &builder, &held, &run_id, timeout_secs, &mut log);
+        // The lease goes back only when the command is known to be over; otherwise it expires
+        // by itself, so no other run can take the slot while the command may still run.
+        if outcome.as_ref().is_ok_and(|(o, _)| o.releases_lease())
+            && let Err(error) = lease::release(&store, &held)
+        {
+            eprintln!("warning: releasing the lease on {} failed: {error:#}", builder.id);
+        }
+        if exclusive(&args) {
+            match builder::terminate(ctx, std::slice::from_ref(&builder.id)) {
+                Ok(()) => println!("builder: terminated {}", builder.id),
+                Err(error) => eprintln!(
+                    "warning: terminating {} failed: {error:#}; it powers itself off when idle, \
+                     or run `cargo xtask remote sweep`",
+                    builder.id
+                ),
+            }
+        }
+        let (outcome, command_secs) = outcome?;
+        match outcome {
+            Outcome::Finished { status, code } => {
+                result = Some((status, code, builder, ready, command_secs));
+                break;
+            }
+            Outcome::Lost(reason) if attempt == 1 => {
+                println!("builder {} lost ({reason}); retrying once on a new instance", builder.id);
+            }
+            Outcome::Lost(reason) => bail!("builder {} lost again ({reason})", builder.id),
+            Outcome::Abandoned(reason) => {
+                bail!("run abandoned on {} ({reason}); its lease expires by itself", builder.id)
+            }
+        }
+    }
+    let Some((status, code, builder, ready, command_secs)) = result else {
+        bail!("no attempt finished");
+    };
+
+    let results = format!("s3://{}/results/{run_id}/", ctx.bucket());
+    let download: [&OsStr; 6] = [
+        OsStr::new("s3"),
+        OsStr::new("cp"),
+        OsStr::new(&results),
+        dir.as_os_str(),
+        OsStr::new("--recursive"),
+        OsStr::new("--only-show-errors"),
+    ];
+    ctx.aws.json(download)?;
+    let code = true_code(fs::read_to_string(dir.join("exit-code")).ok().as_deref(), code);
+    let builder_line = match ready {
+        Some(ready) => format!(
+            "{} {} {} launched, SSM ready {} s after the launch request",
+            builder.id,
+            builder.itype,
+            if builder.spot { "spot" } else { "on-demand" },
+            ready.as_secs()
+        ),
+        None => format!("{} {} reused (warm)", builder.id, builder.itype),
+    };
+    let junit = dir.join("nextest").join("ci").join("junit.xml");
+    let junit_default = dir.join("nextest").join("default").join("junit.xml");
+    let junit = [junit, junit_default].into_iter().find(|p| p.is_file());
+    let summary = format!(
+        "run {run_id}: {status}, exit code {code}\n\
+         builder: {builder_line}\n\
+         command: {command_secs} s (whole run {} s)\n\
+         results: {}{}\n",
+        started.elapsed().as_secs(),
+        dir.display(),
+        junit.map(|p| format!("\njunit: {}", p.display())).unwrap_or_default()
+    );
+    print!("{summary}");
+    fs::write(dir.join("summary.txt"), &summary)?;
+    log.flush()?;
+    Ok(code)
+}
+
+/// The run's exit code: the job's `exit-code` result file (it holds cargo's true status, which
+/// SSM may only see remapped: 194 and 3010 would make SSM reboot the builder), else SSM's
+/// response code; -1 (the script did not run to an end, for example a timeout) becomes 1.
+fn true_code(exit_code_file: Option<&str>, ssm_code: i32) -> i32 {
+    match exit_code_file.and_then(|text| text.trim().parse::<i32>().ok()) {
+        Some(code) => code,
+        None if ssm_code == -1 => 1,
+        None => ssm_code,
+    }
+}
+
+/// SSM's execution timeout for a command timeout of `command_secs`: a few minutes longer, so
+/// the job's own cleanup (which unregisters the Windows task) runs after the command's limit
+/// (the Linux `timeout` wrapper, the Windows task's time limit) has stopped the command.
+fn ssm_timeout_secs(command_secs: u64) -> u64 {
+    command_secs + scripts::SSM_GRACE_SECS
+}
+
+/// A builder that serves this run alone and is terminated after it: every Linux builder, and
+/// the builder of an `--as-system` run (its tools become writable by the standard user, so a
+/// SYSTEM run must not share a builder with user runs).
+fn exclusive(args: &Args) -> bool {
+    !args.os.reuses_builders() || args.as_system
+}
+
+/// A builder with a held lease; `Some(boot-to-ready)` when it was launched for this run.
+#[allow(clippy::too_many_arguments)]
+fn acquire(
+    ctx: &Ctx,
+    infra: &Infra,
+    image: &ami::Image,
+    args: &Args,
+    purpose: &str,
+    run_id: &str,
+    store: &S3Store<'_>,
+    ttl: u64,
+    allow_reuse: bool,
+) -> anyhow::Result<(Builder, Lease, Option<Duration>)> {
+    let os = args.os;
+    if !exclusive(args) && allow_reuse {
+        let floor = prices::memory_floor_gib(os, args.gpui, 0);
+        let running = builder::list(ctx, "running")?;
+        for candidate in builder::warm(&running, os, &image.id, floor, clock::now(), ttl) {
+            if let Some(held) =
+                lease::acquire(store, &candidate.id, os.slots(), run_id, clock::now(), ttl)?
+            {
+                println!(
+                    "builder: reusing {} ({}), slot {}",
+                    candidate.id, candidate.itype, held.slot
+                );
+                return Ok((candidate, held, None));
+            }
+        }
+    }
+    let launch = Launch {
+        os,
+        gpui: args.gpui,
+        image,
+        purpose,
+        lifetime_minutes: scripts::MAX_LIFETIME_MINUTES,
+        reusable: !exclusive(args),
+    };
+    let requested = Instant::now();
+    let new = builder::launch(ctx, infra, &launch)?;
+    let held = match lease::acquire(store, &new.id, os.slots(), run_id, clock::now(), ttl) {
+        Ok(Some(held)) => held,
+        other => {
+            terminate_after_failure(ctx, &new.id);
+            bail!("no lease on the new builder {}: {other:?}", new.id);
+        }
+    };
+    match builder::wait_online(ctx, &new.id, Duration::from_secs(20 * 60)) {
+        Ok(_) => Ok((new, held, Some(requested.elapsed()))),
+        Err(error) => {
+            if let Err(release) = lease::release(store, &held) {
+                eprintln!("warning: releasing the lease on {} failed: {release:#}", new.id);
+            }
+            terminate_after_failure(ctx, &new.id);
+            Err(error)
+        }
+    }
+}
+
+/// Best-effort termination of a builder this run launched and cannot use.
+fn terminate_after_failure(ctx: &Ctx, id: &str) {
+    if let Err(error) = builder::terminate(ctx, &[id.to_string()]) {
+        eprintln!(
+            "warning: terminating {id} failed: {error:#}; it powers itself off when idle, or \
+             run `cargo xtask remote sweep`"
+        );
+    }
+}
+
+/// Sends the job and follows it; returns the outcome and the command's duration in seconds.
+fn execute(
+    ctx: &Ctx,
+    args: &Args,
+    builder: &Builder,
+    held: &Lease,
+    run_id: &str,
+    timeout_secs: u64,
+    log: &mut fs::File,
+) -> anyhow::Result<(Outcome, u64)> {
+    builder::wait_online(ctx, &builder.id, Duration::from_secs(5 * 60))?;
+    let bucket = ctx.bucket();
+    let script = scripts::job(&Job {
+        os: args.os,
+        run_id,
+        bucket: &bucket,
+        region: &ctx.region,
+        slot: held.slot,
+        cargo_args: &args.cargo_args,
+        as_system: args.as_system,
+        timeout_minutes: args.timeout,
+    });
+    let started = Instant::now();
+    let comment = format!("console remote run {run_id}");
+    let command =
+        builder::send(ctx, builder, args.os, &script, ssm_timeout_secs(timeout_secs), &comment)?;
+    let outcome = builder::follow(ctx, builder, &command, log)?;
+    Ok((outcome, started.elapsed().as_secs()))
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser as _;
+
+    use super::*;
+
+    #[derive(clap::Parser)]
+    struct Cli {
+        #[command(flatten)]
+        args: Args,
+    }
+
+    #[test]
+    fn cargo_arguments_come_after_the_separator_verbatim() {
+        let cli = Cli::try_parse_from([
+            "run",
+            "--os",
+            "linux-arm64",
+            "--",
+            "nextest",
+            "run",
+            "-p",
+            "console-domain",
+            "--no-fail-fast",
+        ])
+        .unwrap();
+        assert_eq!(cli.args.os, Os::LinuxArm64);
+        assert_eq!(
+            cli.args.cargo_args,
+            ["nextest", "run", "-p", "console-domain", "--no-fail-fast"]
+        );
+        assert_eq!(cli.args.timeout, 60);
+        assert!(!cli.args.as_system && !cli.args.allow_dirty && !cli.args.gpui);
+    }
+
+    #[test]
+    fn options_are_parsed_and_bounded() {
+        let cli = Cli::try_parse_from([
+            "run",
+            "--os",
+            "windows",
+            "--gpui",
+            "--as-system",
+            "--timeout",
+            "90",
+            "--wp",
+            "M1-02",
+            "--",
+            "check",
+        ])
+        .unwrap();
+        assert_eq!(cli.args.os, Os::Windows);
+        assert!(cli.args.gpui && cli.args.as_system);
+        assert_eq!(cli.args.timeout, 90);
+        assert_eq!(cli.args.wp.as_deref(), Some("M1-02"));
+        assert!(Cli::try_parse_from(["run", "--os", "windows"]).is_err(), "cargo args required");
+        assert!(Cli::try_parse_from(["run", "--os", "macos", "--", "check"]).is_err());
+        assert!(
+            Cli::try_parse_from(["run", "--os", "windows", "--timeout", "500", "--", "x"]).is_err()
+        );
+    }
+
+    #[test]
+    fn the_exit_code_file_wins_over_the_remapped_ssm_code() {
+        assert_eq!(true_code(Some("194\n"), 1), 194);
+        assert_eq!(true_code(Some("3010\r\n"), 1), 3010);
+        assert_eq!(true_code(Some("0"), 0), 0);
+        assert_eq!(true_code(None, 101), 101);
+        assert_eq!(true_code(Some("garbage"), 2), 2);
+        assert_eq!(true_code(None, -1), 1, "a script that did not end is a failure");
+    }
+
+    #[test]
+    fn ssm_waits_longer_than_the_command_and_the_lease_longer_than_ssm() {
+        for minutes in [5_u64, 60, 150] {
+            let command = minutes * 60;
+            assert_eq!(ssm_timeout_secs(command), command + 300);
+            assert!(command + lease::TTL_MARGIN_SECS > ssm_timeout_secs(command));
+        }
+    }
+
+    #[test]
+    fn linux_and_as_system_runs_get_an_exclusive_builder() {
+        let parse = |argv: &[&str]| Cli::try_parse_from(argv).unwrap().args;
+        assert!(exclusive(&parse(&["run", "--os", "linux-arm64", "--", "check"])));
+        assert!(exclusive(&parse(&["run", "--os", "windows", "--as-system", "--", "check"])));
+        assert!(!exclusive(&parse(&["run", "--os", "windows", "--", "check"])));
+    }
+
+    #[test]
+    fn run_ids_are_utc_time_then_four_hex_digits() {
+        let id = new_run_id();
+        let bytes = id.as_bytes();
+        assert_eq!(id.len(), "20261115-190405-a1b2".len(), "{id}");
+        assert_eq!((bytes[8], bytes[15]), (b'-', b'-'), "{id}");
+        assert!(id[..8].bytes().chain(id[9..15].bytes()).all(|b| b.is_ascii_digit()), "{id}");
+        assert!(id[16..].bytes().all(|b| b.is_ascii_hexdigit()), "{id}");
+    }
+}

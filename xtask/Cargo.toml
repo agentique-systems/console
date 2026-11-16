@@ -32,3 +32,7 @@ workspace = true
 
 [dependencies.toml]
 workspace = true
+
+# --- WP M0-03 (`cargo xtask remote`): temporary files for AWS CLI `file://` arguments ---------
+[dependencies.tempfile]
+workspace = true
