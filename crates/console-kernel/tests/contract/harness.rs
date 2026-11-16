@@ -683,6 +683,19 @@ impl Kernel {
             })
             .map_or(started.output_from, |(o_at, o_end, _)| if o_at < at { o_end } else { started.output_from });
         let output = self.screen.lock().bytes[from..at].to_vec();
+        if visible(&output).trim().is_empty()
+            && std::env::var_os("CK_CONPTY").is_some_and(|v| v == "inbox")
+        {
+            // Evidence for K.md: where a run's output goes when the in-box ConPTY has none
+            // between the markers.
+            std::thread::sleep(Duration::from_millis(300));
+            let after =
+                self.screen.lock().bytes[end..].iter().take(400).copied().collect::<Vec<u8>>();
+            eprintln!(
+                "in-box ConPTY: empty run; 300 ms after its end marker: {}",
+                printable(&after)
+            );
+        }
         // A `ready` before `finished` is a kernel that went idle again (Ctrl-C reached it while
         // it was idle): it says nothing about this run.
         let cwd = loop {
