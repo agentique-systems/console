@@ -468,14 +468,32 @@ fn parse_os_release_pretty_name(os_release: &str) -> Option<String> {
         .and_then(|v| non_empty(v.trim().trim_matches(|c| c == '"' || c == '\'')))
 }
 
-/// The first `model name` from `/proc/cpuinfo` (absent on some non-x86 kernels).
+/// The CPU model from `/proc/cpuinfo`: the first `model name` (x86, 32-bit Arm). The arm64
+/// kernel prints no model name, only the identification register fields of each core; then
+/// the first core's fields as the kernel reports them, e.g.
+/// `CPU implementer 0x41, part 0xd40, variant 0x1, revision 1` (an Arm Neoverse V1). They
+/// identify the core design, which is what a baseline is compared on.
 #[cfg(any(target_os = "linux", test))]
 fn parse_cpuinfo_model(cpuinfo: &str) -> Option<String> {
-    cpuinfo
-        .lines()
-        .filter_map(|line| line.split_once(':'))
-        .find(|(key, _)| key.trim() == "model name")
-        .and_then(|(_, value)| non_empty(value))
+    let first = |name: &str| {
+        cpuinfo
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(key, _)| key.trim() == name)
+            .and_then(|(_, value)| non_empty(value))
+    };
+    if let Some(model) = first("model name") {
+        return Some(model);
+    }
+    let implementer = first("CPU implementer")?;
+    let part = first("CPU part")?;
+    let mut model = format!("CPU implementer {implementer}, part {part}");
+    for (label, field) in [("variant", "CPU variant"), ("revision", "CPU revision")] {
+        if let Some(value) = first(field) {
+            model.push_str(&format!(", {label} {value}"));
+        }
+    }
+    Some(model)
 }
 
 /// `MemTotal` from `/proc/meminfo`, converted from kB to bytes.
@@ -869,6 +887,21 @@ mod tests {
             Some("Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz")
         );
         assert_eq!(parse_cpuinfo_model("processor\t: 0\nBogoMIPS\t: 50.00\n"), None);
+        // arm64 (an AWS Graviton3 core): no model name, the identification fields instead.
+        let arm64 = "processor\t: 0\nBogoMIPS\t: 2100.00\nFeatures\t: fp asimd evtstrm\n\
+                     CPU implementer\t: 0x41\nCPU architecture: 8\nCPU variant\t: 0x1\n\
+                     CPU part\t: 0xd40\nCPU revision\t: 1\n\n\
+                     processor\t: 1\nCPU implementer\t: 0x41\nCPU part\t: 0xd4f\n";
+        assert_eq!(
+            parse_cpuinfo_model(arm64).as_deref(),
+            Some("CPU implementer 0x41, part 0xd40, variant 0x1, revision 1")
+        );
+        let partial = "CPU implementer\t: 0x41\nCPU part\t: 0xd0c\n";
+        assert_eq!(
+            parse_cpuinfo_model(partial).as_deref(),
+            Some("CPU implementer 0x41, part 0xd0c")
+        );
+        assert_eq!(parse_cpuinfo_model("CPU implementer\t: 0x41\n"), None);
 
         let meminfo = "MemTotal:       16303428 kB\nMemFree:         1234 kB\n";
         assert_eq!(parse_meminfo_total_bytes(meminfo), Some(16_303_428 * 1024));
