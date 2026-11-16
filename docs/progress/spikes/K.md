@@ -20,7 +20,11 @@ are written and wait for the Linux round.
 | PowerShell 7.5.13 (.NET tool; PSReadLine 2.3.6) | **Full** | `-NoLogo -NoExit -Command <inline kernel>`; the kernel replaces `PSConsoleHostReadLine` and `prompt` | 27 tests (round 3: +5): all pass, 1 of them pinning a known gap (PSReadLine history); `exec` and bash's traps n/a | p50 0.31–0.40 ms, p95 0.44–0.74 ms (three runs, round 2) |
 | Windows PowerShell 5.1.19041 (PSReadLine 2.0.0) | **Full** | same text | same as PowerShell 7 | p50 0.73–0.97 ms, p95 0.85–1.21 ms (three runs, round 2) |
 | Git Bash 5.2.15 (MSYS2) | **Prompt** | none: MSYS2 cannot open the channel (below) | Full-level suite skipped; `kernel.bash` exercised through a test-only relay: 26 of 27 pass (below) | p50 21.8 ms, p95 23.0 ms through the test relay (two extra MSYS2 pipe crossings; not representative of bash) |
-| bash, zsh, fish, pwsh on Linux | pending | `--rcfile` loop (bash), `ZDOTDIR` chain + `zle-line-init` (zsh), `vendor_conf.d` + `fish_prompt` event (fish), PowerShell text (pwsh) | pending (EC2) | pending |
+| bash 5.2.21, Linux arm64 (EC2) | **Full** | `--rcfile` loop in `PROMPT_COMMAND` | see "Linux round results" | p50 1.7 ms, p95 2.0–2.3 ms |
+| zsh 5.9, Linux arm64 (EC2) | **Full** | `ZDOTDIR` chain + `zle-line-init`; output marker | see "Linux round results" | p50 0.55 ms with type-ahead read in `preexec` (run 2), 10.5 ms with `read -t 0 -k` in ZLE (fixed, see results) |
+| fish 3.7.0, Linux arm64 (EC2) | **Full**, with the descriptor gap | `vendor_conf.d` + `fish_prompt` event; hand-over through a key binding; output marker | see "Linux round results" | p50 1.2 ms, p95 1.4–1.5 ms |
+| PowerShell 7.6.9, Linux arm64 (EC2) | **Full**, with the profile-program gap | same text as Windows; channel reopened close-on-exec | see "Linux round results" | p50 0.5–0.6 ms, p95 1.1–3.6 ms |
+| PowerShell 7 and 5.1, Windows Server 2025 (EC2, in-box ConPTY) | Full (in-box ConPTY degraded) | same | see "Linux round results" | see results |
 | cmd.exe | Prompt (by spec; out of scope) | — | — | — |
 
 Conditions: Windows 10 Home 22H2 (build 19045), 12 cores, in use by a person and by other
@@ -495,6 +499,46 @@ directory.
   from this untrusted publisher?" for PSReadLine's own format file (Microsoft is not among the
   user's trusted publishers), so the kernel never runs. Windows PowerShell 5.1 starts under
   AllSigned and Restricted, and PowerShell 7 under Restricted. Pinned.
+
+## Linux round results
+
+**Linux arm64** (EC2 run `20261116-191403-22c4` at `8f533eb`, `nextest run -p console-kernel -p
+console-pty`, builder opt-in): **269 of 269 pass**: 33 contract tests for each of bash, zsh,
+fish and pwsh (each with real sessions; a test that does not apply to a shell prints `SKIP`),
+the fish injection probe, the unit tests, and the whole console-pty suite (with the corrected
+`c10_spawn_errors_are_typed`: a non-executable script is `AccessDenied`, as the error contract
+says; the test had expected the older `Os` form).
+
+| Contract test | bash 5.2 | zsh 5.9 | fish 3.7 | pwsh 7.6.9 |
+|---|---|---|---|---|
+| markers, definitions, directory/environment, exit statuses, history of runs, background output, multi-line, secrets (with `set -a`), wrong-token marker, code page (n/a), `exec`/`exit` end the session | pass | pass | pass | pass |
+| type_ahead_is_discarded_and_counted | pass | pass (`read -k` while `PENDING`) | pass (GNU `dd`; Linux only) | pass |
+| interrupt_returns_to_the_loop (exit after Ctrl-C) | pass (130, 5.6 ms) | pass (130, 0.8 ms) | pass (130, 1.3 ms) | pass (130 for `sleep`, 11 ms) |
+| interrupt_at_the_end_of_a_run (eight late Ctrl-Cs) | pass | pass | pass | pass |
+| incomplete_and_empty_text | pass (status 2) | pass (status 1) | pass (status 1) | pass (status 1) |
+| completion_through_the_shells_system (first, then later requests) | pass (37 ms, 4 ms) | **gap pinned** (no `complete`) | pass (297 ms, 21 ms) | pass (156 ms, 13 ms) |
+| history: `add-history` | pass | pass | **not offered** (fish 3 has no `history append`) | pass |
+| programs_the_shell_starts_and_the_channel | pass | pass | **gap pinned** (the program holds both pipes) | pass |
+| programs_cannot_reach_the_channel (profile probe / run probe) | absent / absent (also a hook and a completion function) | absent / absent (also a `precmd` hook) | **live / live, gap pinned** | **live / absent, gap pinned** (profile runs before the kernel) |
+| user_hook_output_belongs_to_the_run | pass | pass | pass | n/a |
+| a_run_that_sets_the_prompt | pass | pass | pass | pass |
+| user_traps_and_the_channel; bash_preexec_sees_each_run; heavy_and_strict_bash_configuration (hello after 197 ms) | pass | n/a | n/a | n/a |
+| prompt_frameworks (framework prompt from `render-prompt`; completion with it) | starship `❯`; 3.7 ms | oh-my-zsh robbyrussell `➜` | starship `❯`; 22 ms | starship `❯`; 113 ms |
+| M-05 submit → running, p50 / p95 (30 runs) | 1.74 / 1.91 ms | 0.28 / 0.33 ms | 2.56 / 2.76 ms | 0.57 / 3.71 ms |
+
+The fish probe (`fishprobe.rs`, same run): of six ways for a `fish_prompt` handler to make the
+reader run a line, only the key binding fed by the terminal's status answer ran it; queuing
+`execute` after `commandline -r`, and history recall (`history-search-backward`, `up-line`,
+with or without `history merge`), executed an empty line.
+
+**Dependents on Linux** (run `20261116-181604-cbc0` at `1746c07`): console-pty passed; consoled
+failed almost everywhere at start (console-platform refuses `/tmp/.tmp…` as "not a private
+directory of the current user", M0-11 is fixing it), console-mux `session_live` failed two tests
+(`a_forced_end_takes_the_shell_and_what_it_started`: "the output was read to its end";
+`two_clients_typing_at_once_never_interleave_inside_a_line`: timeout), console-shell `piped`
+failed `fish_interactive` and `zsh_interactive` (the old integration). None of them uses
+console-kernel; this WP changed no code they run (console-pty: an `unsafe fn` signature and
+documentation).
 
 ## Known differences from typing at a prompt
 
