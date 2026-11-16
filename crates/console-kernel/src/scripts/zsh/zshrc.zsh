@@ -124,11 +124,14 @@ if [[ -n $__ck_hello_token ]]; then
           fi
           BUFFER=$REPLY
           CURSOR=$#BUFFER
-          # zselect and sysread: `read -t 0 -k` inside ZLE costs about 10 ms.
+          # ZLE may already hold typed keys in its own buffer (a select on the terminal does
+          # not see those), and it would run them after this line: `read -k` takes them from
+          # ZLE. PENDING (ZLE's count of bytes waiting) guards it, because `read -t 0 -k` costs
+          # about 10 ms inside ZLE when nothing waits.
           n=0
           () {
             setopt localoptions nomultibyte
-            while zselect -t 0 -r 0 2>/dev/null && sysread -s 4096 -i 0 junk 2>/dev/null; do
+            while (( PENDING > 0 )) && read -r -s -k 1 junk; do
               (( n += ${#junk} ))
             done
           }
@@ -166,7 +169,7 @@ if [[ -n $__ck_hello_token ]]; then
     print -rn -- $'\e]7711;O;'"$__ck_run_id;$__ck_run_token"$'\e\\'
   }
 
-  zmodload zsh/zleparameter zsh/zselect zsh/system 2>/dev/null
+  zmodload zsh/zleparameter 2>/dev/null
   precmd_functions=(${precmd_functions:#__ck_precmd} __ck_precmd)
   preexec_functions=(__ck_preexec ${preexec_functions:#__ck_preexec})
   zle -N zle-line-init __ck_line_init

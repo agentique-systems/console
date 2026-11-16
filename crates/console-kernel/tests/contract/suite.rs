@@ -284,12 +284,21 @@ pub fn history(shell: &Shell, backend: &PtyBackend) {
     let mut kernel = hermetic(shell, backend);
     let ran = dialect.echo("ck-ran-entry");
     kernel.run(&ran);
+    let ShellMessage::Hello { capabilities, .. } = kernel.hello.clone() else { unreachable!() };
+    let can_add = capabilities.iter().any(|c| c == "add-history");
     let added = dialect.echo("ck-added-entry");
-    kernel.send(&HostMessage::AddHistory { text: added.clone() });
+    if can_add {
+        kernel.send(&HostMessage::AddHistory { text: added.clone() });
+    } else {
+        // fish 3 (K.md): no way to add an entry without running it; the kernel does not offer it.
+        eprintln!("{:?}: no `add-history` capability", shell.kind);
+    }
     let tail = kernel.run(&dialect.history_tail(2));
     let text = tail.text();
     assert!(text.contains(&ran), "{text}");
-    assert!(text.contains(&added), "{text}");
+    if can_add {
+        assert!(text.contains(&added), "{text}");
+    }
 }
 
 /// Known gap, PowerShell (K.md): PSReadLine's history, the file other terminals read, gets
@@ -397,6 +406,12 @@ pub fn programs_the_shell_starts_and_the_channel(shell: &Shell, backend: &PtyBac
     );
     if shell.relay.is_some() {
         assert!(!ended, "the test relay's MSYS2 parent no longer holds the channel: update K.md");
+        return;
+    }
+    if shell.kind == ShellKind::Fish {
+        // Known gap (K.md): fish cannot make the inherited descriptors close-on-exec, so the
+        // program holds both pipes. Pinned so that a fix is seen.
+        assert!(!ended && !no_reader, "fish's programs no longer hold the channel: update K.md");
         return;
     }
     assert!(ended, "a program the shell started holds the pipe from the shell");

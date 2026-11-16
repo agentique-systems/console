@@ -30,7 +30,6 @@ string match -qr '^init [0-9a-f]{32}$' -- "$__ck_line"; or exit 0
 set -g __ck_hello_token (string sub -s 6 -- $__ck_line)
 set -g __ck_running
 set -g __ck_said_hello
-set -g __ck_pending
 set -g __ck_last_status 0
 set -g __ck_discarded 0
 set -g __ck_quiet_src
@@ -79,24 +78,23 @@ function __ck_prompt --on-event fish_prompt
     # is removed before the run.
     function __ck_sigint --on-signal SIGINT
     end
-    if test -n "$__ck_pending"
-        # A run fish accepted but never started (Ctrl-C between the two, or a line fish would
-        # not run): its start marker now; it ends below with the status fish left.
-        set -g __ck_pending
-        printf '\e]7711;S;%s;%s;0\e\\' $__ck_run_id $__ck_run_token
-        set -g __ck_running 1
-        set -g __ck_last_status $s
-    end
     if test -n "$__ck_running"
+        # A run that fish never started (Ctrl-C before it, or a line fish would not run) ends
+        # with the status fish left; one that ran, with the status fish_postexec kept.
+        test "$__ck_running" = 2; or set -g __ck_last_status $s
         # The end marker first, the state last.
         printf '\e]7711;E;%s;%s;%s\e\\' $__ck_run_id $__ck_run_token $__ck_last_status
         __ck_send "finished $__ck_run_id $__ck_last_status "(__ck_enc $PWD)
         set -g __ck_running
+        set -e __ck_text
     end
     __ck_quiet_prompt
     if test -z "$__ck_said_hello"
         set -g __ck_said_hello 1
-        __ck_send "hello k0 fish "(__ck_enc $version)" full complete,add-history,render-prompt $fish_pid"
+        # fish 3 has no way to add an entry to its history without running it.
+        set -l caps complete,render-prompt
+        string match -qr '^[4-9]' -- $version; and set caps complete,add-history,render-prompt
+        __ck_send "hello k0 fish "(__ck_enc $version)" full $caps $fish_pid"
         printf '\e]7711;H;%s\e\\' $__ck_hello_token
     end
     __ck_send "ready "(__ck_enc $PWD)
@@ -146,20 +144,25 @@ function __ck_prompt --on-event fish_prompt
                     set -g __ck_discarded (command dd bs=65536 count=1 iflag=nonblock </dev/tty 2>/dev/null | command wc -c | string trim)
                 end
                 set -g __ck_text $text
-                set -g __ck_pending 1
+                # The run starts here for the host: fish draws the command line before it runs
+                # it, so that display belongs to the run; fish_preexec writes the output marker
+                # after it (k0, as for zsh).
+                set -g __ck_running 1
+                printf '\e]7711;S;%s;%s;%s\e\\' $__ck_run_id $__ck_run_token $__ck_discarded
                 __ck_bind
                 functions -e __ck_sigint
                 printf '\e[5n'
                 return
             case complete
                 set -l before (__ck_dec $f[3] | string collect --allow-empty)
-                set -l token (commandline -t -- $before 2>/dev/null; or string replace -r '.*\s' '' -- $before)
+                set -l token (string replace -r '^.*\s' '' -- $before | string collect --allow-empty)
                 set -l reply "completions $f[2] "(__ck_enc "$token")
                 for item in (complete -C -- $before)
                     set reply "$reply "(__ck_enc (string split -m 1 \t -- $item)[1])
                 end
                 __ck_send $reply
             case add-history
+                # Only announced from fish 4 on (see hello).
                 builtin history append -- (__ck_dec $f[2] | string collect --allow-empty) 2>/dev/null
             case is-complete
                 __ck_send "completeness $f[2] unknown"
@@ -189,12 +192,12 @@ function __ck_bind
     end
 end
 
+# The run's own output starts here, after fish's display of the command line (k0 output
+# marker).
 function __ck_preexec --on-event fish_preexec
-    test -n "$__ck_pending"; or return 0
-    set -g __ck_pending
-    set -g __ck_running 1
-    printf '\e]7711;S;%s;%s;%s\e\\' $__ck_run_id $__ck_run_token $__ck_discarded
-    set -g __ck_discarded 0
+    test "$__ck_running" = 1; or return 0
+    set -g __ck_running 2
+    printf '\e]7711;O;%s;%s\e\\' $__ck_run_id $__ck_run_token
 end
 
 # Only keeps the status: the run ends at the next prompt event (see __ck_prompt).

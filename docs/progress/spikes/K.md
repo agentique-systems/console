@@ -169,20 +169,32 @@ misses the deadline** (PowerShell loads its completion machinery on first use).
   on a Windows host. (The relay alternative was rejected by the lead: MSYS2 pipes are named
   pipes, spec §4.3. Accepted: Prompt level; a §13.6 entry is proposed to the product owner.)
 
-### zsh and fish: written, pending (EC2)
+### zsh and fish: run on Linux (EC2)
 
 * **zsh:** `ZDOTDIR=<dir>/zsh` with `.zshenv`, `.zprofile`, `.zshrc`, `.zlogin` that each load the
   user's file of the same name and keep `ZDOTDIR` on Console's directory until the first prompt.
   `.zshenv` opens the channel first, as close-on-exec descriptors (`zsh/system` `sysopen`). zsh has
-  no hook at the top level, so the loop drives ZLE: `zle-line-init` waits for the next `Run`, sets
-  `BUFFER` and accepts it; zsh then executes it as typed (history, history expansion, aliases,
-  global scope). `preexec` writes the start marker, the last `precmd` the end marker. Expected
-  difference (to verify): ZLE redraws the accepted buffer, so the command text appears between
-  runs.
-* **fish:** `vendor_conf.d` file through `XDG_DATA_DIRS` (restored at once); the `fish_prompt`
-  event waits for the next `Run`, puts it on the command line and executes it; `fish_preexec` and
-  `fish_postexec` write the markers. Expected gaps: fish cannot make the inherited descriptors
-  close-on-exec, and its `read` has no timeout, so type-ahead is not discarded.
+  no hook at the top level, so the loop drives ZLE: `zle-line-init` (SIGINT ignored while it
+  waits) takes the next `Run`, drops and counts type-ahead (`zselect`/`sysread`), writes the
+  start marker, sets `BUFFER` and accepts it; zsh then executes it as typed (history, history
+  expansion, aliases, global scope). ZLE always draws the line it accepts, so the kernel's first
+  `preexec` function writes the **output marker** (`O`, k0 addition) after that display; the last
+  `precmd` function writes the end marker. Incomplete text lands in zsh's continuation buffer
+  and is ended by the next `zle-line-init` (status 1); empty text is ended by the kernel. No
+  `complete` (recorded gap).
+* **fish:** `vendor_conf.d` file through `XDG_DATA_DIRS` (restored at once). The `fish_prompt`
+  event (SIGINT observed while it serves) ends the run that ran, keeps the user's prompt for
+  `render-prompt` and empties it, and waits for the next `Run`. fish applies a `commandline`
+  change made in an event handler only around key bindings (found on EC2: every run executed an
+  empty line, while `commandline --is-valid` saw the text), so the hand-over goes through a
+  binding: the handler drains type-ahead (GNU `dd iflag=nonblock`), stores the text, and writes
+  the standard status query `CSI 5 n`; the terminal's fixed answer `CSI 0 n` arrives as input,
+  and its binding puts the text on the command line and executes it (`fishprobe.rs` compared
+  this with queuing `execute`, history recall, and `up-line`: only the binding ran the command).
+  **Host duty:** the terminal emulator answers `CSI 5 n` (every terminal does; the harness
+  does). `fish_preexec` writes the start marker; `fish_postexec` keeps the status; the next
+  `fish_prompt` event writes the end marker (so every `fish_postexec` handler's output belongs
+  to the run). fish cannot make the inherited descriptors close-on-exec (next point).
 * **fish and the channel (lead's question, answered from fish's documented semantics, not run
   here):** fish has no `exec` redirections and no way to set close-on-exec, so the inherited
   descriptors stay open in fish and every program it starts inherits them. A redirection on a
