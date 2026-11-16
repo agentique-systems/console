@@ -32,6 +32,7 @@ set -g __ck_running
 set -g __ck_said_hello
 set -g __ck_pending
 set -g __ck_last_status 0
+set -g __ck_discarded 0
 set -g __ck_quiet_src
 
 function __ck_send
@@ -132,15 +133,23 @@ function __ck_prompt --on-event fish_prompt
                 end
                 # fish takes a change of the command line made by `commandline` in an event
                 # handler only for checks like the one above: it applies such changes to its
-                # line reader only around key bindings. Readline functions queued here do reach
-                # the reader, so the text goes into fish's history (where a run belongs anyway;
-                # fish keeps one entry per text) and the reader recalls the newest entry and
-                # executes it, as a typed line.
+                # line reader only around key bindings. So the text is handed over through one:
+                # the kernel asks the terminal for its status (CSI 5 n, a standard query every
+                # terminal answers); the fixed answer (CSI 0 n) arrives as input, and its
+                # binding (__ck_inject) puts the text on the command line and executes it.
                 commandline -r ''
-                builtin history append -- $text
+                # Type-ahead (spec 4.4 item 4) must go first: fish would read it before the
+                # answer, and run a typed line. fish's read has no timeout; GNU dd reads what
+                # the terminal holds without waiting (where it is missing, nothing is dropped).
+                set -g __ck_discarded 0
+                if command dd --version >/dev/null 2>&1
+                    set -g __ck_discarded (command dd bs=65536 count=1 iflag=nonblock </dev/tty 2>/dev/null | command wc -c | string trim)
+                end
+                set -g __ck_text $text
                 set -g __ck_pending 1
+                __ck_bind
                 functions -e __ck_sigint
-                commandline -f history-search-backward execute
+                printf '\e[5n'
                 return
             case complete
                 set -l before (__ck_dec $f[3] | string collect --allow-empty)
@@ -163,11 +172,29 @@ function __ck_prompt --on-event fish_prompt
     exit 0
 end
 
+# The binding for the terminal's status answer: the waiting Run's text becomes the command
+# line, which fish then executes as a typed line. An answer with no Run waiting does nothing.
+function __ck_inject
+    set -q __ck_text; or return 0
+    commandline -r -- $__ck_text
+    set -e __ck_text
+    commandline -f execute
+end
+
+# Binds the status answer in every mode, before each Run (a run may switch to vi key bindings,
+# which replaces the bindings).
+function __ck_bind
+    for mode in default insert visual replace replace_one
+        bind -M $mode \e\[0n __ck_inject
+    end
+end
+
 function __ck_preexec --on-event fish_preexec
     test -n "$__ck_pending"; or return 0
     set -g __ck_pending
     set -g __ck_running 1
-    printf '\e]7711;S;%s;%s;0\e\\' $__ck_run_id $__ck_run_token
+    printf '\e]7711;S;%s;%s;%s\e\\' $__ck_run_id $__ck_run_token $__ck_discarded
+    set -g __ck_discarded 0
 end
 
 # Only keeps the status: the run ends at the next prompt event (see __ck_prompt).

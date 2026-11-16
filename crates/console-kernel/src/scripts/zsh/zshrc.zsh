@@ -124,10 +124,11 @@ if [[ -n $__ck_hello_token ]]; then
           fi
           BUFFER=$REPLY
           CURSOR=$#BUFFER
+          # zselect and sysread: `read -t 0 -k` inside ZLE costs about 10 ms.
           n=0
           () {
             setopt localoptions nomultibyte
-            while read -r -s -t 0 -k 1 junk; do
+            while zselect -t 0 -r 0 2>/dev/null && sysread -s 4096 -i 0 junk 2>/dev/null; do
               (( n += ${#junk} ))
             done
           }
@@ -165,7 +166,7 @@ if [[ -n $__ck_hello_token ]]; then
     print -rn -- $'\e]7711;O;'"$__ck_run_id;$__ck_run_token"$'\e\\'
   }
 
-  zmodload zsh/zleparameter 2>/dev/null
+  zmodload zsh/zleparameter zsh/zselect zsh/system 2>/dev/null
   precmd_functions=(${precmd_functions:#__ck_precmd} __ck_precmd)
   preexec_functions=(__ck_preexec ${preexec_functions:#__ck_preexec})
   zle -N zle-line-init __ck_line_init

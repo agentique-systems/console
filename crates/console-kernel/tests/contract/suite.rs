@@ -138,9 +138,9 @@ pub fn type_ahead_is_discarded_and_counted(shell: &Shell, backend: &PtyBackend) 
         "ck_typed"
     };
     let next = kernel.run(&dialect.print_var(var));
-    if shell.kind == ShellKind::Fish {
-        // Known gap (K.md): fish's `read` has no timeout, so its kernel cannot drain the
-        // terminal before a run. Pinned so that a fix is seen; the kernel must go on working.
+    if shell.kind == ShellKind::Fish && std::env::consts::OS != "linux" {
+        // Known gap (K.md): fish's `read` has no timeout; the kernel drains the terminal with
+        // GNU dd, which only Linux has. Pinned so that a fix is seen; the kernel goes on.
         eprintln!(
             "fish type-ahead (known gap): discarded {}, next run {:?}",
             next.started.discarded,
@@ -181,6 +181,10 @@ pub fn interrupt_returns_to_the_loop_with_state_intact(shell: &Shell, backend: &
             run.exit
         );
         assert!(sent.elapsed() < Duration::from_secs(15), "the program ended on Ctrl-C");
+        // POSIX bash and zsh report a program that SIGINT ended as 128 + 2, as at a prompt.
+        if !windows() && matches!(shell.kind, ShellKind::Bash | ShellKind::Zsh) {
+            assert_eq!(run.exit, Some(130), "{long}");
+        }
     }
     assert_contains(&kernel.run(&dialect.print_var("ck_state")), "value=intact");
     assert_eq!(kernel.run(&dialect.echo("ck-alive")).exit, Some(0));

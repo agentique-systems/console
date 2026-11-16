@@ -740,12 +740,14 @@ impl Drop for Kernel {
     }
 }
 
-/// The two queries the console host itself waits on, and the fixed replies the harness gives
-/// in place of an emulator (`docs/progress/spikes/E1.md` §3): the cursor position (`CSI 6 n`;
-/// unanswered, a console call blocks for about half a second) and primary device attributes
-/// (`CSI c`, sent at creation; unanswered, the console host swallows the program's own first
-/// DA1 reply).
-const QUERIES: [(&[u8], &[u8]); 2] = [(b"\x1b[6n", b"\x1b[1;1R"), (b"\x1b[c", b"\x1b[?1;2c")];
+/// The queries the harness answers with fixed replies, in place of an emulator: the two the
+/// console host itself waits on (`docs/progress/spikes/E1.md` §3): the cursor position
+/// (`CSI 6 n`; unanswered, a console call blocks for about half a second) and primary device
+/// attributes (`CSI c`, sent at creation; unanswered, the console host swallows the program's
+/// own first DA1 reply); and the device status report (`CSI 5 n` → `CSI 0 n`, "terminal OK"),
+/// whose reply hands each run to fish's line reader (K.md, fish).
+const QUERIES: [(&[u8], &[u8]); 3] =
+    [(b"\x1b[6n", b"\x1b[1;1R"), (b"\x1b[c", b"\x1b[?1;2c"), (b"\x1b[5n", b"\x1b[0n")];
 
 /// The replies to the queries in `bytes` that end after `new_from` (the bytes before it were
 /// seen before), in order.
@@ -884,6 +886,9 @@ pub fn visible(bytes: &[u8]) -> String {
                     i += 1;
                 }
             }
+            // Character set designations (`ESC ( B`, which fish writes) and `ESC #` are three
+            // bytes long.
+            0x1b if matches!(bytes.get(i + 1), Some(b'(' | b')' | b'*' | b'+' | b'#')) => i += 3,
             0x1b => i += 2,
             b'\r' => i += 1,
             byte => {
