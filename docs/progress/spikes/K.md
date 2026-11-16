@@ -658,6 +658,22 @@ output.** Further, on the builder:
 9. **bash, empty text after a failed run** now reports 0. Test: `incomplete_and_empty_text`
    runs a failing command first, for every shell.
 
+## Round 5 results
+
+* **This PC (Windows 10, pinned ConPTY, Defender on), only the PowerShell contract tests**
+  (`pwsh scripts/cargo-slot.ps1 nextest run -p console-kernel --test contract --test-threads 3
+  -E 'test(/^pwsh::/) | test(/^powershell::/)'` at `242cff2`, 20:55:39 to 20:56:10): **66 of 66
+  pass** (PowerShell 7.5 and Windows PowerShell 5.1, 33 each). `Get-WinEvent -LogName
+  Microsoft-Windows-PowerShell/Operational` afterwards: **no 4104 event of any level** since
+  the start (before: 108 Warning events with the kernel text and 64 with the test's hashing
+  command in the six hours up to 20:54). `Get-MpThreatDetection`: nothing (ten hours). Nothing
+  of the run left running.
+* **Linux arm64** (EC2 run `20261116-200142-be97` at `7fbf5ab`, `nextest run -p console-kernel
+  -p console-pty`): **270 of 270 pass**, with the new tests (errexit, a hook replaying a saved
+  `PROMPT_COMMAND`, empty text after a failure, `!!` with oh-my-zsh and with starship). The
+  run before it (at `242cff2`) found the second errexit cause (round 5, item 2). M-05 p50 /
+  p95: bash 1.66 / 2.39 ms, zsh 0.29 / 0.35 ms, fish 3.2 / 3.3 ms, pwsh 0.74 / 3.8 ms.
+
 ## Known differences from typing at a prompt
 
 * **PowerShell:** a run that replaces `prompt` ends without an exit status once; the debugger's
