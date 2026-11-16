@@ -175,6 +175,12 @@ fn memcheck(root: &Path, filters: &str) -> anyhow::Result<()> {
         if suppressions.is_file() {
             valgrind.arg(format!("--suppressions={}", suppressions.display()));
         }
+        // memcheck needs the dynamic linker's symbols, which only glibc's debug information
+        // (the unpacked libc6-dbg) carries.
+        let debug = unpacked.join("usr").join("lib").join("debug");
+        if debug.is_dir() {
+            valgrind.arg(format!("--extra-debuginfo-path={}", debug.display()));
+        }
         valgrind.arg(&exe).args(filters.split_whitespace());
         valgrind.args(["--test-threads=1", "--nocapture"]);
         if round4 {
