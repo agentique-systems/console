@@ -610,19 +610,16 @@ impl State {
             }
             Step::Watch => {
                 let events = self.client()?.events();
-                loop {
-                    match events.recv() {
-                        Ok(ClientEvent::Disconnected(reason)) => {
-                            say("disconnected", &format!("reason={reason:?}"));
-                            break;
-                        }
-                        // No stream message is expected from a daemon this client did not
-                        // subscribe to anything at.
-                        Ok(ClientEvent::Stream(body)) => {
-                            bail!("an unexpected stream message {body:?}")
-                        }
-                        Err(_) => bail!("the event receiver fell behind and was closed"),
+                match events.recv() {
+                    Ok(ClientEvent::Disconnected(reason)) => {
+                        say("disconnected", &format!("reason={reason:?}"));
                     }
+                    // No stream message is expected from a daemon this client did not
+                    // subscribe to anything at.
+                    Ok(ClientEvent::Stream(body)) => {
+                        bail!("an unexpected stream message {body:?}")
+                    }
+                    Err(_) => bail!("the event receiver fell behind and was closed"),
                 }
             }
             Step::Flood => {
