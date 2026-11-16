@@ -1,7 +1,11 @@
 //! Builders: launching (spot first), finding warm ones, waiting for SSM, sending a script, and
 //! following its output; terminating only instances tagged `Project=console`.
 //!
-//! A launch first checks the builder limit (`max_builders`, default 6) and the budget. It
+//! Launches are serialised through a single-slot S3 lease (`leases/launch-lock/0`), held from
+//! counting the live builders (pending, running, stopping, stopped) until the new instance
+//! shows in that count, so two launches cannot both pass the limit. A lock left by a process
+//! that died frees itself after ten minutes; launches meanwhile wait up to three minutes, then
+//! fail. A launch first checks the builder limit (`max_builders`, default 6) and the budget. It
 //! always sets: shutdown behaviour `terminate`; IMDSv2 required, with instance tags readable
 //! from metadata; a gp3 root volume deleted on termination and no other volume; the
 //! `console-builder` security group (no inbound rules) in a default subnet; the builder
@@ -20,6 +24,7 @@ use anyhow::{Context as _, bail};
 use serde_json::{Value, json};
 
 use super::aws::{ArgFile, ErrorKind, array_at, str_at, tag};
+use super::lease::{self, S3Store};
 use super::prices::{self, Offer};
 use super::setup::Infra;
 use super::tags::{self, Tags};
@@ -192,10 +197,73 @@ pub fn run_instances_request(
     request
 }
 
-/// Launches one builder: builder limit, budget guard, instance choice, spot on up to
-/// [`SPOT_ATTEMPTS`] offers, then on-demand on the best offer.
+/// Instance states that count against the builder limit: everything that exists and may run.
+pub const CAP_STATES: &str = "pending,running,stopping,stopped";
+
+/// Launches are serialised through this single-slot lease (`leases/launch-lock/0`, the same
+/// S3 conditional writes as run leases), so two launches cannot both pass the builder limit.
+const LAUNCH_LOCK: &str = "launch-lock";
+
+/// A launch lock left by a process that died frees itself after this long.
+const LAUNCH_LOCK_TTL_SECS: u64 = 10 * 60;
+
+/// How long a launch waits for another launch to finish.
+const LAUNCH_LOCK_WAIT: Duration = Duration::from_secs(3 * 60);
+
+/// Takes the launch lock, waiting up to `wait` for another launch to finish.
+fn take_launch_lock(
+    store: &dyn lease::Store,
+    holder: &str,
+    wait: Duration,
+) -> anyhow::Result<lease::Lease> {
+    let started = Instant::now();
+    loop {
+        let now = clock::now();
+        if let Some(lock) =
+            lease::acquire(store, LAUNCH_LOCK, 1, holder, now, LAUNCH_LOCK_TTL_SECS)?
+        {
+            return Ok(lock);
+        }
+        if started.elapsed() >= wait {
+            bail!(
+                "another launch holds leases/{LAUNCH_LOCK}/0; try again (a lock left by a \
+                 process that died frees itself within {} minutes)",
+                LAUNCH_LOCK_TTL_SECS / 60
+            );
+        }
+        std::thread::sleep(Duration::from_secs(5));
+    }
+}
+
+/// Launches one builder under the launch lock: builder limit, budget guard, instance choice,
+/// spot on up to [`SPOT_ATTEMPTS`] offers, then on-demand on the best offer. The lock is given
+/// back once the new instance shows in the count the next launch makes.
 pub fn launch(ctx: &Ctx, infra: &Infra, launch: &Launch<'_>) -> anyhow::Result<Builder> {
-    let running = list(ctx, "pending,running")?.len();
+    let store = S3Store::new(&ctx.aws, ctx.bucket());
+    let holder = format!("launch-{}-{}", std::process::id(), clock::now());
+    let lock = take_launch_lock(&store, &holder, LAUNCH_LOCK_WAIT)?;
+    let result = launch_counted(ctx, infra, launch);
+    if let Ok(builder) = &result {
+        let started = Instant::now();
+        let counted = |list: anyhow::Result<Vec<Builder>>| {
+            list.is_ok_and(|list| list.iter().any(|b| b.id == builder.id))
+        };
+        while !counted(list(ctx, CAP_STATES)) {
+            if started.elapsed() > Duration::from_secs(60) {
+                eprintln!("warning: {} does not show in the builder count yet", builder.id);
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(3));
+        }
+    }
+    if let Err(error) = lease::release(&store, &lock) {
+        eprintln!("warning: releasing the launch lock failed (it expires by itself): {error:#}");
+    }
+    result
+}
+
+fn launch_counted(ctx: &Ctx, infra: &Infra, launch: &Launch<'_>) -> anyhow::Result<Builder> {
+    let running = list(ctx, CAP_STATES)?.len();
     check_capacity(running, ctx.max_builders).map_err(anyhow::Error::msg)?;
     budget::guard(ctx)?;
     let rows = prices::table(ctx, launch.os, launch.gpui, &infra.zones())?;
@@ -821,6 +889,22 @@ mod tests {
         assert_eq!(tolerate(failure(ErrorKind::Other), "x").unwrap(), None);
         assert_eq!(tolerate(failure(ErrorKind::Capacity), "x").unwrap(), None);
         assert!(tolerate(failure(ErrorKind::ExpiredToken), "x").is_err());
+    }
+
+    #[test]
+    fn two_launches_cannot_hold_the_launch_lock_at_once() {
+        let store = crate::remote::lease::tests::Fake::default();
+        let first = take_launch_lock(&store, "launch-a", Duration::ZERO).unwrap();
+        assert_eq!(first.key, "leases/launch-lock/0");
+        let second = take_launch_lock(&store, "launch-b", Duration::ZERO);
+        assert!(second.unwrap_err().to_string().contains("another launch holds"));
+        assert!(lease::release(&store, &first).unwrap());
+        assert!(take_launch_lock(&store, "launch-b", Duration::ZERO).is_ok());
+    }
+
+    #[test]
+    fn the_builder_limit_counts_every_state_that_can_run() {
+        assert_eq!(CAP_STATES, "pending,running,stopping,stopped");
     }
 
     #[test]

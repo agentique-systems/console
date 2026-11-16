@@ -215,7 +215,7 @@ impl Store for S3Store<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::cell::RefCell;
     use std::collections::BTreeMap;
 
@@ -223,7 +223,7 @@ mod tests {
 
     /// In-memory [`Store`] with S3's conditional semantics; ETags are a version counter.
     #[derive(Default)]
-    struct Fake {
+    pub(crate) struct Fake {
         objects: RefCell<BTreeMap<String, (String, String)>>,
         version: RefCell<u64>,
     }

@@ -13,6 +13,7 @@
 //! |---|---|---|
 //! | running-command markers | `/var/console/active/<run>` | `C:\console\active\<run>` |
 //! | last activity | `/var/console/last-activity` | `C:\console\last-activity` |
+//! | guard, task scripts | `/usr/local/sbin/console-guard` | `C:\console\guard.ps1`, `C:\console\tasks\` |
 //! | working directory of slot `k` | `/var/console/s<k>` | `C:\r\s<k>` |
 //! | Rust | `/opt/rustup`, `/opt/cargo` | `C:\rust\rustup`, `C:\rust\cargo` |
 //!
@@ -23,7 +24,8 @@
 //! # Who runs the command
 //!
 //! SSM runs every script as root (Linux) or SYSTEM (Windows). The user's cargo command does not
-//! run with those rights unless `--as-system` is given (meant for image and setup steps):
+//! run with those rights unless `--as-system` is given (meant for image and setup steps, on a
+//! builder of its own):
 //!
 //! - **Linux:** the image has a user `runner` without sudo rights; the job runs
 //!   `sudo -u runner -H env … cargo …`.
@@ -33,23 +35,42 @@
 //!   task for that user with that password and run level `Limited` ("run whether the user is
 //!   logged on or not"), and starts it: an ordinary Medium-integrity batch logon with the
 //!   user's own profile. The password exists only in that process's memory and in Task
-//!   Scheduler's credential store; it is never printed, logged, or sent anywhere. A
-//!   machine-wide mutex keeps a concurrent run from changing it between another run's
-//!   registration and its logon. (S4U tasks, which need no password, are refused with "Access
-//!   is denied" when SYSTEM registers them for another user, with or without the batch right.)
-//!   The SYSTEM part then follows the task's log file and uploads the results. With
-//!   `--as-system` the same script runs as a child process instead. No WMI, no token
-//!   manipulation: Task Scheduler is the standard way for a service to start a program as
-//!   another user. A later work package can give the same user an auto-logon desktop session
-//!   for GUI tests (it then sets a password of its own).
+//!   Scheduler's credential store; it is never printed, logged, or sent anywhere, and the task
+//!   is unregistered when the run ends. A machine-wide mutex keeps a concurrent run from
+//!   changing the password between another run's registration and its logon. (S4U tasks,
+//!   which need no password, are refused with "Access is denied" when SYSTEM registers them for
+//!   another user, with or without the batch right.) With `--as-system` the same script runs as
+//!   a child process instead. No WMI, no token manipulation: Task Scheduler is the standard way
+//!   for a service to start a program as another user. A later work package can give the same
+//!   user an auto-logon desktop session for GUI tests (it then sets a password of its own).
 //!
 //! Every job log starts with the identity it runs under (`id`, `whoami /user /groups`).
 //! Compilations go through `sccache`, whose server runs the compiler: the user's runs and
 //! `--as-system` runs use different server ports, so a SYSTEM server never compiles user code.
-//! The privileged part of a job never follows links in directories the user's command could
-//! write: results are copied as regular files only (Windows: by the user's own task), uploads
-//! use `--no-follow-symlinks`, and trees are deleted with `rm -rf` / `rmdir /s` (neither
-//! follows links).
+//!
+//! # What the user's builds cannot touch
+//!
+//! The user's builds write to their toolchain (`/opt/cargo`, `C:\rust`: `CARGO_HOME`), their
+//! run's directories, and their own profile. Nothing that root or SYSTEM runs or finds by name
+//! is among them:
+//!
+//! - Root's part of a Linux job and the guard use the fixed [`LINUX_ROOT_PATH`]; the
+//!   runner-owned `/opt/cargo/bin` is only in the PATH of the user's command.
+//! - The SYSTEM part of a Windows job, the guard, and the bake call every program by its full
+//!   path under `%SystemRoot%\System32` (or `Program Files`) and set a fixed system `Path`;
+//!   `C:\rust\cargo\bin` is never on the machine Path.
+//! - `C:\console` (guard, task scripts, markers) and `C:\r` have no inherited permissions:
+//!   SYSTEM and Administrators full control, Users read and execute. Each run grants
+//!   `console-runner` Modify on its own slot and output directories only.
+//! - Each image bake fails if any directory on root's PATH, or on the Windows machine Path, or
+//!   `C:\console`, `C:\console\tasks`, or `C:\r`, is writable by the runner or one of its
+//!   token's groups (a missing directory counts as writable when its nearest existing parent
+//!   is).
+//! - The build's results (JUnit, benchmark JSON) are collected and uploaded by the user's own
+//!   process. Root and SYSTEM upload nothing the user wrote: Linux root uploads only its own
+//!   output directory, Windows SYSTEM reads only `job.log` and `exit-code` of the run, and only
+//!   when they are plain files, not reparse points. Uploads use `--no-follow-symlinks`, and
+//!   trees are deleted with `rm -rf` / `rmdir /s` (neither follows links).
 //!
 //! # Self-destruct
 //!
@@ -58,13 +79,16 @@
 //! trigger and an unlimited one-minute repetition (Windows). Every minute the guard powers the
 //! instance off when
 //!
-//! - the instance's `ExpiresAt` tag (read from instance metadata, so the deadline is absolute,
-//!   set at launch, and never stale in an image) has passed; if the tag cannot be read, the
-//!   deadline is [`MAX_LIFETIME_MINUTES`] after boot; or
+//! - its deadline has passed: the instance's `ExpiresAt` tag (read from instance metadata, so
+//!   it is set at launch and never stale in an image), but never later than
+//!   [`MAX_LIFETIME_MINUTES`] after boot, because the tag comes from the launching PC's clock;
+//!   or
 //! - [`IDLE_MINUTES`] have passed since the last command ended (or since boot) and no command
 //!   is running: a running command is a marker younger than [`MAX_JOB_MINUTES`].
 //!
-//! SSM restarts an instance whose script exits with 194 (Linux) or 3010 (Windows); jobs report
+//! A command stops at its timeout (the Linux `timeout` wrapper, the Windows task's time
+//! limit); SSM's own limit is [`SSM_GRACE_SECS`] longer, so the job's cleanup always runs. SSM
+//! restarts an instance whose script exits with 194 (Linux) or 3010 (Windows); jobs report
 //! those statuses to SSM as 1 and keep the true status in their `exit-code` result file.
 
 use anyhow::{Context as _, bail};
@@ -86,6 +110,15 @@ pub const MAX_TIMEOUT_MINUTES: u32 = 150;
 /// A running-command marker older than this was left by a killed job and no longer keeps a
 /// builder awake: the longest command timeout plus the lease margin.
 pub const MAX_JOB_MINUTES: u32 = MAX_TIMEOUT_MINUTES + 15;
+
+/// SSM's execution timeout exceeds the command timeout by this much, so the job's own cleanup
+/// (unregistering the Windows task, uploading, deleting) always runs.
+pub const SSM_GRACE_SECS: u64 = 5 * 60;
+
+/// The PATH of root's part of a Linux job and of the guard: system directories only. The bake
+/// fails if `runner` can write to any of them; `/opt/cargo/bin` (owned by `runner`) is only in
+/// the PATH of the user's command.
+pub const LINUX_ROOT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 /// The Rust toolchain of `rust-toolchain.toml`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -237,6 +270,7 @@ pub fn user_data(os: Os) -> String {
         ("IDLE_MIN", IDLE_MINUTES.to_string()),
         ("IDLE_SECS", (IDLE_MINUTES * 60).to_string()),
         ("MAX_JOB_MIN", MAX_JOB_MINUTES.to_string()),
+        ("ROOT_PATH", LINUX_ROOT_PATH.to_string()),
     ];
     fill(if os.is_windows() { WINDOWS_USER_DATA } else { LINUX_USER_DATA }, &values)
 }
@@ -270,12 +304,12 @@ pub fn job(job: &Job<'_>) -> String {
     if job.os.is_windows() {
         let common = [
             ("RUN", ps_quote(job.run_id)),
-            ("BUCKET", ps_quote(job.bucket)),
             ("WORK", ps_quote(&format!(r"C:\r\s{}", job.slot))),
             ("OUT", ps_quote(&format!(r"C:\r\out-{}", job.run_id))),
         ];
         let mut body_values = common.to_vec();
         body_values.extend([
+            ("BUCKET", ps_quote(job.bucket)),
             ("REGION", ps_quote(job.region)),
             ("CACHE_PREFIX", ps_quote(&cache_prefix)),
             ("SCCACHE_PORT", ps_quote(sccache_port)),
@@ -300,6 +334,8 @@ pub fn job(job: &Job<'_>) -> String {
             ("SCCACHE_PORT", sccache_port.to_string()),
             ("WORK", sh_quote(&format!("/var/console/s{}", job.slot))),
             ("AS_USER", as_user.to_string()),
+            ("ROOT_PATH", LINUX_ROOT_PATH.to_string()),
+            ("TIMEOUT_SECS", (u64::from(job.timeout_minutes) * 60).to_string()),
             ("CARGO_ARGS", quoted.join(" ")),
         ];
         wrap_bash(&format!("job-{}", job.run_id), &fill(LINUX_JOB, &values))
@@ -377,6 +413,7 @@ pub fn bake(os: Os, toolchain: &Toolchain) -> String {
             };
             let quoted: Vec<String> = rustup.iter().map(|a| sh_quote(a)).collect();
             values.extend([
+                ("ROOT_PATH", LINUX_ROOT_PATH.to_string()),
                 ("CROSS_PACKAGES", cross_packages.to_string()),
                 ("CROSS_GCC", cross_gcc.to_string()),
                 ("CROSS_TARGET", cross_target.to_string()),
@@ -399,15 +436,18 @@ fn wrap_bash(name: &str, script: &str) -> String {
 const LINUX_USER_DATA: &str = r##"#!/bin/bash
 # Console builder guard. The instance's shutdown behaviour is "terminate", so a power-off ends
 # it. An enabled systemd timer (it survives reboots) runs the guard every minute.
+export PATH=@ROOT_PATH@
 mkdir -p /var/console/active
+chmod 0755 /var/console /var/console/active
 cat > /usr/local/sbin/console-guard <<'CONSOLE_GUARD_EOF'
 #!/bin/bash
-# Console builder guard, every minute (console-guard.timer).
-# 1. Lifetime: power off at this instance's ExpiresAt tag (instance metadata); when the tag
-#    cannot be read, @FALLBACK_MIN@ minutes after boot.
+# Console builder guard, every minute (console-guard.timer), as root, with system tools only.
+# 1. Lifetime: power off at this instance's ExpiresAt tag (instance metadata), but never later
+#    than @FALLBACK_MIN@ minutes after boot (the tag comes from the launching PC's clock).
 # 2. Idle: power off after @IDLE_MIN@ minutes without a running command. A running command is a
 #    file in /var/console/active younger than @MAX_JOB_MIN@ minutes (older ones were left by
 #    killed jobs).
+export PATH=@ROOT_PATH@
 now=$(date +%s)
 boot=$(( now - $(cut -d. -f1 /proc/uptime) ))
 deadline=$(( boot + @FALLBACK_MIN@ * 60 ))
@@ -416,7 +456,8 @@ token=$(curl -sf -m 5 -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' \
 expires=$(curl -sf -m 5 -H "X-aws-ec2-metadata-token: $token" \
   http://169.254.169.254/latest/meta-data/tags/instance/ExpiresAt)
 if [[ $expires =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]; then
-  deadline=$(date -d "$expires" +%s)
+  tagged=$(date -d "$expires" +%s)
+  if [ "$tagged" -lt "$deadline" ]; then deadline=$tagged; fi
 fi
 if [ "$now" -ge "$deadline" ]; then shutdown -h now 'console builder: lifetime reached'; exit 0; fi
 if [ -n "$(find /var/console/active -type f -mmin -@MAX_JOB_MIN@ 2>/dev/null)" ]; then exit 0; fi
@@ -449,14 +490,21 @@ systemctl enable --now console-guard.timer
 const WINDOWS_USER_DATA: &str = r##"<powershell>
 # Console builder guard. The instance's shutdown behaviour is "terminate", so a shutdown ends
 # it. A SYSTEM scheduled task (it survives reboots) runs the guard at startup and every minute.
-New-Item -ItemType Directory -Force -Path 'C:\console\active' | Out-Null
+# Every program is called by its full path: the user's builds must not be able to put one of
+# theirs in the way.
+$system = "$env:SystemRoot\System32"
+New-Item -ItemType Directory -Force -Path 'C:\console\active', 'C:\console\tasks' | Out-Null
+# What SYSTEM runs and reads lives here: only SYSTEM and Administrators may change it.
+# (A failure must not stop the guard's registration below; the image bake checks this ACL.)
+& "$system\icacls.exe" 'C:\console' /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
 $guard = @'
 # Console builder guard (task console-guard: at startup and every minute, as SYSTEM).
-# 1. Lifetime: shut down at this instance's ExpiresAt tag (instance metadata); when the tag
-#    cannot be read, @FALLBACK_MIN@ minutes after boot.
+# 1. Lifetime: shut down at this instance's ExpiresAt tag (instance metadata), but never later
+#    than @FALLBACK_MIN@ minutes after boot (the tag comes from the launching PC's clock).
 # 2. Idle: shut down after @IDLE_MIN@ minutes without a running command. A running command is a
 #    file in C:\console\active younger than @MAX_JOB_MIN@ minutes (older ones were left by
 #    killed jobs).
+$shutdown = "$env:SystemRoot\System32\shutdown.exe"
 $now = (Get-Date).ToUniversalTime()
 $boot = $now.AddMilliseconds(-[double][Environment]::TickCount)
 $deadline = $boot.AddMinutes(@FALLBACK_MIN@)
@@ -465,19 +513,20 @@ try {
   $expires = Invoke-RestMethod -UseBasicParsing -TimeoutSec 5 -Uri 'http://169.254.169.254/latest/meta-data/tags/instance/ExpiresAt' -Headers @{ 'X-aws-ec2-metadata-token' = "$token" }
   if ("$expires" -match '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$') {
     $styles = [Globalization.DateTimeStyles]'AssumeUniversal, AdjustToUniversal'
-    $deadline = [DateTime]::ParseExact("$expires", "yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture, $styles)
+    $tagged = [DateTime]::ParseExact("$expires", "yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture, $styles)
+    if ($tagged -lt $deadline) { $deadline = $tagged }
   }
 } catch { }
-if ($now -ge $deadline) { & shutdown.exe /s /f /t 0 /c 'console builder: lifetime reached'; exit 0 }
+if ($now -ge $deadline) { & $shutdown /s /f /t 0 /c 'console builder: lifetime reached'; exit 0 }
 $busy = @(Get-ChildItem -Path 'C:\console\active' -File -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTimeUtc -gt $now.AddMinutes(-@MAX_JOB_MIN@) })
 if ($busy.Count -gt 0) { exit 0 }
 $last = $boot
 $marker = Get-Item -Path 'C:\console\last-activity' -ErrorAction SilentlyContinue
 if ($marker -and $marker.LastWriteTimeUtc -gt $last) { $last = $marker.LastWriteTimeUtc }
-if (($now - $last).TotalSeconds -ge @IDLE_SECS@) { & shutdown.exe /s /f /t 0 /c 'console builder: idle' }
+if (($now - $last).TotalSeconds -ge @IDLE_SECS@) { & $shutdown /s /f /t 0 /c 'console builder: idle' }
 '@
 Set-Content -Path 'C:\console\guard.ps1' -Value $guard -Encoding ASCII
-$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-NonInteractive -File C:\console\guard.ps1'
+$action = New-ScheduledTaskAction -Execute "$system\WindowsPowerShell\v1.0\powershell.exe" -Argument '-NonInteractive -File C:\console\guard.ps1'
 # A repetition without a duration repeats indefinitely; the startup trigger reuses it.
 $every = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1)
 $startup = New-ScheduledTaskTrigger -AtStartup
@@ -491,19 +540,34 @@ const LINUX_JOB: &str = r##"set -uo pipefail
 # One output stream: SSM logs stdout and stderr separately, which would reorder lines.
 exec 2>&1
 export HOME=/root
-export PATH=/opt/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# Root's part uses system tools only; the runner-owned /opt/cargo/bin is only in build_env.
+export PATH=@ROOT_PATH@
 run=@RUN@
 bucket=@BUCKET@
 work=@WORK@
 out="/var/console/out-$run"
 # The user's command runs as `runner` (no sudo rights) unless --as-system: an empty prefix.
 as_user=(@AS_USER@)
-build_env=(env RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH="$PATH"
+build_env=(env RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin:@ROOT_PATH@
   CARGO_TERM_COLOR=never CARGO_INCREMENTAL=0 RUSTC_WRAPPER=sccache
   SCCACHE_BUCKET=@BUCKET@ SCCACHE_REGION=@REGION@ SCCACHE_S3_KEY_PREFIX=@CACHE_PREFIX@
   SCCACHE_S3_USE_SSL=true SCCACHE_SERVER_PORT=@SCCACHE_PORT@)
 # The user's arguments, one single-quoted word each; they are never parsed by a shell again.
 cargo_args=(@CARGO_ARGS@)
+# Build results are collected and uploaded by the user that made them, so root never follows
+# a link the build could have made. A fixed text: $1 is the work directory, $2 the destination.
+collect='cd "$1" 2>/dev/null || exit 0
+stage=$(mktemp -d) || exit 1
+if [ -d target/nextest ]; then
+  (cd target && find nextest -type f -name junit.xml -exec cp --parents {} "$stage/" \;)
+fi
+if [ -d target/criterion ]; then
+  (cd target && find criterion -type f -name "*.json" -exec cp --parents {} "$stage/" \;)
+fi
+aws s3 cp "$stage" "$2" --recursive --no-follow-symlinks --only-show-errors
+status=$?
+rm -rf "$stage"
+exit $status'
 code=1
 mkdir -p /var/console/active "$out"
 touch "/var/console/active/$run" /var/console/last-activity
@@ -511,13 +575,9 @@ finish() {
   local status=$?
   echo "$code" > "$out/exit-code"
   "${as_user[@]}" "${build_env[@]}" sccache --show-stats > "$out/sccache.txt" 2>&1
-  # Regular files only: links in the build's target directory are not followed.
-  if [ -d "$work/target/nextest" ]; then
-    (cd "$work/target" && find nextest -type f -name junit.xml -exec cp -P --parents {} "$out/" \;)
-  fi
-  if [ -d "$work/target/criterion" ]; then
-    (cd "$work/target" && find criterion -type f -name '*.json' -exec cp -P --parents {} "$out/" \;)
-  fi
+  "${as_user[@]}" "${build_env[@]}" bash -c "$collect" collect "$work" "s3://$bucket/results/$run/" \
+    || echo "warning: uploading the build results failed"
+  # Root's own files only: the log, the status, the cache statistics.
   aws s3 cp "$out" "s3://$bucket/results/$run/" --recursive --no-follow-symlinks --only-show-errors \
     || echo "warning: uploading the results failed"
   cd /
@@ -546,39 +606,50 @@ fi
 if [ "${#as_user[@]}" -gt 0 ]; then chown -R runner:runner "$work" || exit; fi
 echo "== cargo ${cargo_args[*]}"
 started=$(date +%s)
-"${as_user[@]}" "${build_env[@]}" cargo "${cargo_args[@]}" 2>&1 | tee "$out/cargo.log"
+# The command timeout; SSM's own limit is a few minutes longer, so finish always runs.
+"${as_user[@]}" "${build_env[@]}" timeout -k 60 @TIMEOUT_SECS@ cargo "${cargo_args[@]}" 2>&1 \
+  | tee "$out/cargo.log"
 code=${PIPESTATUS[0]}
 echo "== cargo exited with $code after $(( $(date +%s) - started )) s"
 exit "$code"
 "##;
 
 /// The SYSTEM part of a Windows job: markers, a clean slot, the user's scheduled task (or a
-/// child process with `--as-system`), the log stream, the upload, and the cleanup, which also
-/// unregisters the task and so drops its stored password.
+/// child process with `--as-system`), the log stream, and the cleanup, which also unregisters
+/// the task and so drops its stored password. It calls programs by full path only, gives
+/// `console-runner` Modify on this run's two directories only, and reads only `job.log` and
+/// `exit-code` from them, never through a reparse point.
 const WINDOWS_JOB: &str = r##"$ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false } catch { }
-$env:Path = 'C:\Program Files\Amazon\AWSCLIV2;' + $env:Path
+$system = "$env:SystemRoot\System32"
+$env:Path = "$system;$env:SystemRoot;$system\WindowsPowerShell\v1.0"
+$powershell = "$system\WindowsPowerShell\v1.0\powershell.exe"
 $run = @RUN@
-$bucket = @BUCKET@
 $work = @WORK@
 $out = @OUT@
 $slot = @SLOT@
 $asSystem = @AS_SYSTEM@
 $timeoutMinutes = @TIMEOUT_MIN@
-$taskScript = "C:\r\task-$slot.ps1"
+$taskScript = "C:\console\tasks\task-$slot.ps1"
 $taskName = "console-run-$slot"
 $log = Join-Path $out 'job.log'
+$exitFile = Join-Path $out 'exit-code'
 $body = @'
 @BODY@
 '@
 function Remove-Tree([string]$Path) {
   # cmd's rmdir deletes junctions and symbolic links without following them.
-  if (Test-Path -LiteralPath $Path) { & cmd.exe /d /c rmdir /s /q $Path }
+  if (Test-Path -LiteralPath $Path) { & "$system\cmd.exe" /d /c rmdir /s /q $Path }
+}
+function Test-PlainFile([string]$Path) {
+  # A file the user's task wrote, read only when it is a plain file, not a reparse point.
+  $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+  return ($item -and -not $item.PSIsContainer -and -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint))
 }
 $position = 0
 function Show-Log([bool]$All) {
-  if (-not (Test-Path $log)) { return }
+  if (-not (Test-PlainFile $log)) { return }
   $stream = New-Object System.IO.FileStream($log, 'Open', 'Read', 'ReadWrite')
   try {
     $length = $stream.Length
@@ -595,7 +666,7 @@ function Show-Log([bool]$All) {
     }
   } finally { $stream.Dispose() }
 }
-New-Item -ItemType Directory -Force -Path 'C:\console\active' | Out-Null
+New-Item -ItemType Directory -Force -Path 'C:\console\active', 'C:\console\tasks' | Out-Null
 New-Item -ItemType File -Force -Path "C:\console\active\$run" | Out-Null
 Set-Content -Path 'C:\console\last-activity' -Value $run
 $code = 1
@@ -603,16 +674,20 @@ $process = $null
 try {
   Remove-Tree $work
   Remove-Tree $out
-  New-Item -ItemType Directory -Force -Path $out | Out-Null
+  New-Item -ItemType Directory -Force -Path $work, $out | Out-Null
   Set-Content -Path $taskScript -Value $body -Encoding UTF8
   if ($asSystem) {
     Write-Output '== running as SYSTEM (--as-system)'
-    $process = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NonInteractive', '-File', $taskScript) -WindowStyle Hidden -PassThru
+    $process = Start-Process -FilePath $powershell -ArgumentList @('-NonInteractive', '-File', $taskScript) -WindowStyle Hidden -PassThru
     $null = $process.Handle
     $running = { -not $process.HasExited }
   } else {
     Write-Output '== running as console-runner (standard user, scheduled task, run level Limited)'
-    $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NonInteractive -File $taskScript"
+    foreach ($dir in @($work, $out)) {
+      & "$system\icacls.exe" $dir /grant 'console-runner:(OI)(CI)M' | Out-Null
+      if ($LASTEXITCODE -ne 0) { throw "icacls $dir exited with $LASTEXITCODE" }
+    }
+    $action = New-ScheduledTaskAction -Execute $powershell -Argument "-NonInteractive -File $taskScript"
     $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes $timeoutMinutes) -MultipleInstances IgnoreNew
     $running = { (Get-ScheduledTask -TaskName $taskName).State -eq 'Running' }
     # One run at a time from a new password to its task's logon (see the module documentation).
@@ -629,7 +704,7 @@ try {
       Remove-Variable -Name password, bytes
       Start-ScheduledTask -TaskName $taskName
       $deadline = (Get-Date).AddSeconds(60)
-      while (-not (& $running) -and -not (Test-Path "$out\exit-code") -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+      while (-not (& $running) -and -not (Test-Path $exitFile) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
     } finally {
       $mutex.ReleaseMutex()
       $mutex.Dispose()
@@ -637,12 +712,12 @@ try {
   }
   $started = Get-Date
   while ($true) {
-    $finished = (Test-Path "$out\exit-code") -and -not (& $running)
+    $finished = (Test-Path $exitFile) -and -not (& $running)
     Show-Log $false
     if ($finished) { break }
     if (-not (& $running) -and ((Get-Date) - $started).TotalSeconds -gt 60) {
       Show-Log $true
-      if (-not (Test-Path "$out\exit-code")) {
+      if (-not (Test-Path $exitFile)) {
         if ($asSystem) { $result = $process.ExitCode } else { $result = (Get-ScheduledTaskInfo -TaskName $taskName).LastTaskResult }
         Write-Output ("error: the job stopped without an exit code (result 0x{0:X8})" -f $result)
         break
@@ -651,7 +726,7 @@ try {
     Start-Sleep -Seconds 2
   }
   Show-Log $true
-  if (Test-Path "$out\exit-code") { $code = [int]((Get-Content -Path "$out\exit-code" -Raw).Trim()) }
+  if (Test-PlainFile $exitFile) { $code = [int]((Get-Content -LiteralPath $exitFile -Raw).Trim()) }
 } catch {
   Write-Output "error: $_"
 } finally {
@@ -670,8 +745,6 @@ try {
       Write-Output "== task $taskName unregistered"
     }
   }
-  & aws s3 cp $out "s3://$bucket/results/$run/" --recursive --no-follow-symlinks --only-show-errors 2>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { "$_" } }
-  if ($LASTEXITCODE -ne 0) { Write-Output 'warning: uploading the results failed' }
   Remove-Tree $out
   Remove-Tree $work
   Remove-Item -Force -Path $taskScript, "C:\console\active\$run" -ErrorAction SilentlyContinue
@@ -683,10 +756,12 @@ exit $code
 "##;
 
 /// The part of a Windows job that runs as `console-runner` (or as SYSTEM with `--as-system`):
-/// identity, fetch, clone, cargo, and copying the results. It writes everything to `job.log`
-/// and its status to `exit-code`, last, which tells the SYSTEM part that it is done.
+/// identity, fetch, clone, cargo, and collecting and uploading the results. It writes
+/// everything to `job.log`; its status goes to `exit-code`, which together with the task's
+/// end tells the SYSTEM part that it is done.
 const WINDOWS_JOB_BODY: &str = r##"$ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+$aws = 'C:\Program Files\Amazon\AWSCLIV2\aws.exe'
 $env:RUSTUP_HOME = 'C:\rust\rustup'
 $env:CARGO_HOME = 'C:\rust\cargo'
 $env:Path = 'C:\rust\cargo\bin;C:\Program Files\Git\cmd;C:\Program Files\Amazon\AWSCLIV2;' + $env:Path
@@ -727,10 +802,10 @@ function Copy-Results([string]$Sub, [string]$Filter) {
 $code = 1
 try {
   $log.WriteLine('== identity')
-  Invoke-Step 'whoami.exe' @('/user', '/groups')
+  Invoke-Step "$env:SystemRoot\System32\whoami.exe" @('/user', '/groups')
   $log.WriteLine("profile: $env:USERPROFILE")
   $log.WriteLine("== fetch $run")
-  Invoke-Step 'aws' @('s3', 'cp', "s3://$bucket/bundles/$run.bundle", "$out\src.bundle", '--only-show-errors')
+  Invoke-Step $aws @('s3', 'cp', "s3://$bucket/bundles/$run.bundle", "$out\src.bundle", '--only-show-errors')
   Invoke-Step 'git' @('init', '-q', $work)
   Invoke-Step 'git' @('-C', $work, '-c', 'core.autocrlf=false', 'fetch', '-q', "$out\src.bundle", 'HEAD')
   Invoke-Step 'git' @('-C', $work, '-c', 'core.autocrlf=false', '-c', 'advice.detachedHead=false', 'checkout', '-q', '--detach', 'FETCH_HEAD')
@@ -756,8 +831,11 @@ try {
   Copy-Results 'nextest' 'junit.xml'
   Copy-Results 'criterion' '*.json'
   & sccache --show-stats 2>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { "$_" } } | Set-Content -Path "$out\sccache.txt" -Encoding ASCII
-  $log.Close()
   Set-Content -Path "$out\exit-code" -Value $code -Encoding ASCII
+  $log.WriteLine('== uploading the results')
+  $uploaded = Invoke-Logged $aws @('s3', 'cp', $out, "s3://$bucket/results/$run/", '--recursive', '--no-follow-symlinks', '--only-show-errors')
+  if ($uploaded -ne 0) { $log.WriteLine("warning: uploading the results failed ($uploaded)") }
+  $log.Close()
 }
 exit $code
 "##;
@@ -830,6 +908,16 @@ echo "== user runner (no sudo rights); owns the toolchain so that its builds can
 id runner > /dev/null 2>&1 || useradd --create-home --shell /bin/bash runner
 chown -R runner:runner /opt/rustup /opt/cargo
 id runner
+echo "== root's PATH (jobs, guard): no directory that runner can write or create"
+for dir in $(echo '@ROOT_PATH@' | tr ':' ' '); do
+  probe=$dir
+  while [ ! -e "$probe" ]; do probe=$(dirname "$probe"); done
+  if [ "$(stat -L -c %U "$probe")" != root ] || sudo -u runner test -w "$probe"; then
+    echo "unsafe: runner can write $probe (on root's PATH as $dir)"
+    exit 1
+  fi
+  echo "ok: $dir ($probe: owner root, not writable by runner)"
+done
 apt-get clean
 rm -rf /var/lib/apt/lists/* "$dl"
 rm -f /var/console/active/bake
@@ -841,16 +929,30 @@ echo "== image ready"
 const WINDOWS_BAKE: &str = r##"$ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-$dl = 'C:\console\dl'
-New-Item -ItemType Directory -Force -Path 'C:\console\active', $dl, 'C:\rust\cargo\bin' | Out-Null
-New-Item -ItemType File -Force -Path 'C:\console\active\bake' | Out-Null
-Set-Content -Path 'C:\console\last-activity' -Value 'bake'
+# Every program is called by its full path; the machine Path is not changed.
+$system = "$env:SystemRoot\System32"
+$cargoBin = 'C:\rust\cargo\bin'
 function Invoke-Native([string]$File, [string[]]$Arguments) {
   $ErrorActionPreference = 'Continue'
   $global:LASTEXITCODE = 1
   & $File @Arguments 2>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { "$_" } }
   if ($LASTEXITCODE -ne 0) { throw "$File exited with $LASTEXITCODE" }
 }
+Write-Output '== guard (installed by the user data; runs at startup and every minute)'
+$deadline = (Get-Date).AddMinutes(10)
+while (-not (Get-ScheduledTask -TaskName 'console-guard' -ErrorAction SilentlyContinue)) {
+  if ((Get-Date) -gt $deadline) { throw 'the user data did not install the guard task' }
+  Start-Sleep -Seconds 5
+}
+foreach ($trigger in (Get-ScheduledTask -TaskName 'console-guard').Triggers) {
+  $duration = $trigger.Repetition.Duration
+  if (-not $duration) { $duration = 'indefinitely' }
+  Write-Output ('{0}: every {1}, for {2}' -f $trigger.CimClass.CimClassName, $trigger.Repetition.Interval, $duration)
+}
+$dl = 'C:\console\dl'
+New-Item -ItemType Directory -Force -Path 'C:\console\active', $dl, $cargoBin | Out-Null
+New-Item -ItemType File -Force -Path 'C:\console\active\bake' | Out-Null
+Set-Content -Path 'C:\console\last-activity' -Value 'bake'
 function Get-Pinned([string]$Url, [string]$Sha256, [string]$File) {
   Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile $File
   $actual = (Get-FileHash -Algorithm SHA256 -Path $File).Hash.ToLowerInvariant()
@@ -865,20 +967,20 @@ function Install-Package([string]$File, [string[]]$Arguments) {
 function Install-Tool([string]$Archive, [string]$Exe) {
   $dir = Join-Path $dl ([IO.Path]::GetFileNameWithoutExtension($Exe))
   New-Item -ItemType Directory -Force -Path $dir | Out-Null
-  Invoke-Native 'tar.exe' @('-xzf', $Archive, '-C', $dir)
+  Invoke-Native "$system\tar.exe" @('-xzf', $Archive, '-C', $dir)
   $file = Get-ChildItem -Path $dir -Recurse -File -Filter $Exe | Select-Object -First 1
   if (-not $file) { throw "$Exe not found in $Archive" }
-  Copy-Item -Path $file.FullName -Destination "C:\rust\cargo\bin\$Exe" -Force
+  Copy-Item -Path $file.FullName -Destination "$cargoBin\$Exe" -Force
 }
 Write-Output '== AWS CLI @AWS_VERSION@'
 Get-Pinned '@AWS_URL@' '@AWS_SHA@' "$dl\awscli.msi"
-Install-Package 'msiexec.exe' @('/i', "$dl\awscli.msi", '/qn', '/norestart')
+Install-Package "$system\msiexec.exe" @('/i', "$dl\awscli.msi", '/qn', '/norestart')
 Write-Output '== Git for Windows @GIT_VERSION@'
 Get-Pinned '@GIT_URL@' '@GIT_SHA@' "$dl\git.exe"
 Install-Package "$dl\git.exe" @('/VERYSILENT', '/NORESTART', '/NOCANCEL', '/SP-', '/SUPPRESSMSGBOXES')
 Write-Output '== PowerShell @PWSH_VERSION@'
 Get-Pinned '@PWSH_URL@' '@PWSH_SHA@' "$dl\pwsh.msi"
-Install-Package 'msiexec.exe' @('/i', "$dl\pwsh.msi", '/qn', '/norestart', 'ADD_PATH=1')
+Install-Package "$system\msiexec.exe" @('/i', "$dl\pwsh.msi", '/qn', '/norestart', 'ADD_PATH=1')
 Write-Output '== Visual Studio Build Tools @VS_VERSION@ (MSVC x64 and ARM64, Windows SDK)'
 Get-Pinned '@VS_URL@' '@VS_SHA@' "$dl\vs_buildtools.exe"
 Install-Package "$dl\vs_buildtools.exe" @VS_ARGS@
@@ -894,37 +996,18 @@ Get-Pinned '@DENY_URL@' '@DENY_SHA@' "$dl\deny.tar.gz"
 Install-Tool "$dl\deny.tar.gz" 'cargo-deny.exe'
 Get-Pinned '@SCCACHE_URL@' '@SCCACHE_SHA@' "$dl\sccache.tar.gz"
 Install-Tool "$dl\sccache.tar.gz" 'sccache.exe'
-[Environment]::SetEnvironmentVariable('RUSTUP_HOME', 'C:\rust\rustup', 'Machine')
-[Environment]::SetEnvironmentVariable('CARGO_HOME', 'C:\rust\cargo', 'Machine')
-$machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
-if (($machinePath -split ';') -notcontains 'C:\rust\cargo\bin') {
-  [Environment]::SetEnvironmentVariable('Path', "C:\rust\cargo\bin;$machinePath", 'Machine')
-}
 Write-Output '== versions'
-$env:Path = 'C:\rust\cargo\bin;C:\Program Files\Git\cmd;C:\Program Files\Amazon\AWSCLIV2;C:\Program Files\PowerShell\7;' + $env:Path
-Invoke-Native 'rustc' @('--version')
-Invoke-Native 'cargo' @('--version')
-Invoke-Native 'cargo' @('nextest', '--version')
-Invoke-Native 'cargo' @('deny', '--version')
-Invoke-Native 'sccache' @('--version')
-Invoke-Native 'aws' @('--version')
-Invoke-Native 'git' @('--version')
-Invoke-Native 'pwsh' @('--version')
+Invoke-Native "$cargoBin\rustc.exe" @('--version')
+Invoke-Native "$cargoBin\cargo.exe" @('--version')
+Invoke-Native "$cargoBin\cargo.exe" @('nextest', '--version')
+Invoke-Native "$cargoBin\cargo.exe" @('deny', '--version')
+Invoke-Native "$cargoBin\sccache.exe" @('--version')
+Invoke-Native 'C:\Program Files\Amazon\AWSCLIV2\aws.exe' @('--version')
+Invoke-Native 'C:\Program Files\Git\cmd\git.exe' @('--version')
+Invoke-Native 'C:\Program Files\PowerShell\7\pwsh.exe' @('--version')
 Invoke-Native 'C:\Program Files\Git\bin\bash.exe' @('--version')
 Invoke-Native "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" @('-products', '*', '-property', 'installationVersion')
-Invoke-Native 'rustup' @('target', 'list', '--installed')
-Write-Output '== guard (installed by the user data; runs at startup and every minute)'
-$deadline = (Get-Date).AddMinutes(10)
-while (-not (Get-ScheduledTask -TaskName 'console-guard' -ErrorAction SilentlyContinue)) {
-  if ((Get-Date) -gt $deadline) { throw 'the user data did not install the guard task' }
-  Start-Sleep -Seconds 5
-}
-$guardTask = Get-ScheduledTask -TaskName 'console-guard'
-foreach ($trigger in $guardTask.Triggers) {
-  $duration = $trigger.Repetition.Duration
-  if (-not $duration) { $duration = 'indefinitely' }
-  Write-Output ('{0}: every {1}, for {2}' -f $trigger.CimClass.CimClassName, $trigger.Repetition.Interval, $duration)
-}
+Invoke-Native "$cargoBin\rustup.exe" @('target', 'list', '--installed')
 Write-Output '== standard user console-runner (no administrator rights)'
 if (-not (Get-LocalUser -Name 'console-runner' -ErrorAction SilentlyContinue)) {
   # A random password that is never stored or shown; every run sets a new one (see the job).
@@ -940,14 +1023,17 @@ $users = @(Get-LocalGroupMember -Group 'Users' | ForEach-Object { $_.Name })
 if ($users -notcontains "$env:COMPUTERNAME\console-runner") { Add-LocalGroupMember -Group 'Users' -Member 'console-runner' }
 $admins = @(Get-LocalGroupMember -Group 'Administrators' | ForEach-Object { $_.Name })
 if ($admins -contains "$env:COMPUTERNAME\console-runner") { throw 'console-runner must not be an administrator' }
+# C:\r holds the runs' directories; each run grants console-runner Modify on its own two only.
 New-Item -ItemType Directory -Force -Path 'C:\r' | Out-Null
-Invoke-Native 'icacls.exe' @('C:\r', '/grant', 'console-runner:(OI)(CI)M')
-Invoke-Native 'icacls.exe' @('C:\rust', '/grant', 'console-runner:(OI)(CI)M')
+Invoke-Native "$system\icacls.exe" @('C:\r', '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', '*S-1-5-32-545:(OI)(CI)RX')
+# The toolchain and its caches (CARGO_HOME) belong to the user's builds; SYSTEM never runs them
+# from a builder a user's build has run on.
+Invoke-Native "$system\icacls.exe" @('C:\rust', '/grant', 'console-runner:(OI)(CI)M')
 Write-Output '== console-runner: Log on as a batch job (needed by tasks that run whether or not the user is logged on)'
 $sid = (Get-LocalUser -Name 'console-runner').SID.Value
 # secedit lists a local account by name or as *SID, depending on whether it resolves the SID.
 function Test-BatchRight([string]$Line) { $Line.Contains("*$sid") -or ($Line -match '[= ,]console-runner(,|$)') }
-Invoke-Native 'secedit.exe' @('/export', '/cfg', 'C:\console\rights.inf', '/areas', 'USER_RIGHTS') | Out-Null
+Invoke-Native "$system\secedit.exe" @('/export', '/cfg', 'C:\console\rights.inf', '/areas', 'USER_RIGHTS') | Out-Null
 $rights = @(Get-Content -Path 'C:\console\rights.inf')
 if (-not (Test-BatchRight "$($rights -match '^SeBatchLogonRight ')")) {
   if ($rights -match '^SeBatchLogonRight ') {
@@ -956,16 +1042,19 @@ if (-not (Test-BatchRight "$($rights -match '^SeBatchLogonRight ')")) {
     $rights = $rights -replace '^\[Privilege Rights\]$', "[Privilege Rights]`r`nSeBatchLogonRight = *$sid"
   }
   Set-Content -Path 'C:\console\rights.inf' -Value $rights -Encoding Unicode
-  Invoke-Native 'secedit.exe' @('/configure', '/db', 'C:\console\rights.sdb', '/cfg', 'C:\console\rights.inf', '/areas', 'USER_RIGHTS') | Out-Null
-  Invoke-Native 'secedit.exe' @('/export', '/cfg', 'C:\console\rights.inf', '/areas', 'USER_RIGHTS') | Out-Null
+  Invoke-Native "$system\secedit.exe" @('/configure', '/db', 'C:\console\rights.sdb', '/cfg', 'C:\console\rights.inf', '/areas', 'USER_RIGHTS') | Out-Null
+  Invoke-Native "$system\secedit.exe" @('/export', '/cfg', 'C:\console\rights.inf', '/areas', 'USER_RIGHTS') | Out-Null
 }
 $line = "$(@(Get-Content -Path 'C:\console\rights.inf') -match '^SeBatchLogonRight ')"
 Write-Output $line
 if (-not (Test-BatchRight $line)) { throw 'console-runner did not get the batch logon right' }
 Remove-Item -Force -Path 'C:\console\rights.inf', 'C:\console\rights.sdb' -ErrorAction SilentlyContinue
 Write-Output '== console-runner check (password task, run level Limited: what every run does)'
-Set-Content -Path 'C:\r\check.ps1' -Encoding ASCII -Value 'whoami.exe /user /groups | Out-File -FilePath C:\r\check.txt -Encoding ascii; "profile: $env:USERPROFILE" | Out-File -FilePath C:\r\check.txt -Append -Encoding ascii'
-$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-NonInteractive -File C:\r\check.ps1'
+$checkDir = 'C:\r\check'
+New-Item -ItemType Directory -Force -Path $checkDir | Out-Null
+Invoke-Native "$system\icacls.exe" @($checkDir, '/grant', 'console-runner:(OI)(CI)M') | Out-Null
+Set-Content -Path 'C:\console\tasks\check.ps1' -Encoding ASCII -Value '& "$env:SystemRoot\System32\whoami.exe" /user /groups | Out-File -FilePath C:\r\check\check.txt -Encoding ascii; "profile: $env:USERPROFILE" | Out-File -FilePath C:\r\check\check.txt -Append -Encoding ascii'
+$action = New-ScheduledTaskAction -Execute "$system\WindowsPowerShell\v1.0\powershell.exe" -Argument '-NonInteractive -File C:\console\tasks\check.ps1'
 $bytes = New-Object byte[] 24
 $rng = New-Object System.Security.Cryptography.RNGCryptoServiceProvider
 $rng.GetBytes($bytes)
@@ -976,20 +1065,47 @@ Register-ScheduledTask -TaskName 'console-run-check' -Action $action -User 'cons
 Remove-Variable -Name password, bytes
 Start-ScheduledTask -TaskName 'console-run-check'
 $deadline = (Get-Date).AddMinutes(5)
-while (-not (Test-Path 'C:\r\check.txt') -or (Get-ScheduledTask -TaskName 'console-run-check').State -eq 'Running') {
+while (-not (Test-Path "$checkDir\check.txt") -or (Get-ScheduledTask -TaskName 'console-run-check').State -eq 'Running') {
   if ((Get-Date) -gt $deadline) {
     throw ('the console-runner check did not finish; task result 0x{0:X8}' -f (Get-ScheduledTaskInfo -TaskName 'console-run-check').LastTaskResult)
   }
   Start-Sleep -Seconds 2
 }
-Get-Content -Path 'C:\r\check.txt'
-if (-not (Select-String -Path 'C:\r\check.txt' -Pattern 'Medium Mandatory Level' -SimpleMatch -Quiet)) { throw 'console-runner does not run at Medium integrity' }
-if (Select-String -Path 'C:\r\check.txt' -Pattern 'BUILTIN\Administrators' -SimpleMatch -Quiet) { throw 'console-runner has administrator rights' }
+Get-Content -Path "$checkDir\check.txt"
+if (-not (Select-String -Path "$checkDir\check.txt" -Pattern 'Medium Mandatory Level' -SimpleMatch -Quiet)) { throw 'console-runner does not run at Medium integrity' }
+if (Select-String -Path "$checkDir\check.txt" -Pattern 'BUILTIN\Administrators' -SimpleMatch -Quiet) { throw 'console-runner has administrator rights' }
 Unregister-ScheduledTask -TaskName 'console-run-check' -Confirm:$false
-Remove-Item -Force -Path 'C:\r\check.ps1', 'C:\r\check.txt'
+Invoke-Native "$system\cmd.exe" @('/d', '/c', 'rmdir', '/s', '/q', $checkDir)
+Remove-Item -Force -Path 'C:\console\tasks\check.ps1'
+Write-Output '== nothing SYSTEM runs or finds by name is writable by console-runner'
+# The SIDs in console-runner's batch-logon token: the user and its groups.
+$tokenSids = @($sid, 'S-1-1-0', 'S-1-5-32-545', 'S-1-5-3', 'S-1-5-4', 'S-1-5-11', 'S-1-5-15', 'S-1-5-113', 'S-1-2-0', 'S-1-2-1')
+# Create files, create folders, delete children, delete, change permissions, take ownership,
+# generic write, generic all.
+$writeMask = 0x2 -bor 0x4 -bor 0x40 -bor 0x10000 -bor 0x40000 -bor 0x80000 -bor 0x40000000 -bor 0x10000000
+function Test-Writable([string]$Path) {
+  # A missing directory is as dangerous as a writable one if the user could create it.
+  $probe = $Path
+  while (-not (Test-Path -LiteralPath $probe)) { $probe = Split-Path -Parent $probe; if (-not $probe) { return $true } }
+  foreach ($rule in (Get-Acl -LiteralPath $probe).Access) {
+    if ($rule.AccessControlType -ne 'Allow') { continue }
+    if ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) { continue }
+    try { $ruleSid = $rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } catch { continue }
+    if (($tokenSids -contains $ruleSid) -and (([int64]$rule.FileSystemRights) -band $writeMask)) { return $true }
+  }
+  return $false
+}
+$unsafe = @()
+$machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine') -split ';' | Where-Object { $_.Trim() }
+foreach ($entry in @($machinePath) + @('C:\console', 'C:\console\tasks', 'C:\r')) {
+  $dir = [Environment]::ExpandEnvironmentVariables($entry.Trim()).TrimEnd('\')
+  if (Test-Writable $dir) { $unsafe += $dir; Write-Output "unsafe: $dir" } else { Write-Output "ok: $dir" }
+}
+if (($machinePath | ForEach-Object { $_.Trim().TrimEnd('\') }) -contains $cargoBin) { $unsafe += "$cargoBin on the machine Path" }
+if ($unsafe.Count -gt 0) { throw ('writable by console-runner or its groups: ' + ($unsafe -join ', ')) }
 Write-Output '== EC2Launch reset (user data runs again on instances launched from the image)'
 Invoke-Native "$env:ProgramFiles\Amazon\EC2Launch\EC2Launch.exe" @('reset', '-c')
-Remove-Item -Recurse -Force -Path $dl
+Invoke-Native "$system\cmd.exe" @('/d', '/c', 'rmdir', '/s', '/q', $dl)
 Remove-Item -Force -Path 'C:\console\active\bake'
 Set-Content -Path 'C:\console\last-activity' -Value 'bake'
 Write-VolumeCache -DriveLetter C
@@ -1105,6 +1221,32 @@ mod tests {
         // Nothing depends on the launch, so an image baked from a builder carries a correct guard.
         assert_eq!(user_data(Os::LinuxArm64), linux);
         assert!(!linux.contains("2026") && !windows.contains("2026"));
+    }
+
+    #[test]
+    fn the_guard_deadline_is_the_earlier_of_the_tag_and_boot_plus_the_maximum_lifetime() {
+        let linux = user_data(Os::LinuxArm64);
+        assert!(linux.contains("deadline=$(( boot + 180 * 60 ))"));
+        assert!(linux.contains("if [ \"$tagged\" -lt \"$deadline\" ]; then deadline=$tagged; fi"));
+        let windows = user_data(Os::Windows);
+        assert!(windows.contains("$deadline = $boot.AddMinutes(180)"));
+        assert!(windows.contains("if ($tagged -lt $deadline) { $deadline = $tagged }"));
+    }
+
+    #[test]
+    fn the_guard_uses_system_programs_by_full_path_or_a_fixed_path() {
+        let linux = user_data(Os::LinuxArm64);
+        assert_eq!(linux.matches(&format!("export PATH={LINUX_ROOT_PATH}\n")).count(), 2);
+        assert!(!linux.contains("/opt/cargo"));
+        let windows = user_data(Os::Windows);
+        assert!(windows.contains("$shutdown = \"$env:SystemRoot\\System32\\shutdown.exe\""));
+        assert!(windows.contains("-Execute \"$system\\WindowsPowerShell\\v1.0\\powershell.exe\""));
+        assert!(windows.contains("& \"$system\\icacls.exe\" 'C:\\console' /inheritance:r"));
+        assert!(!windows.contains("& shutdown.exe") && !windows.contains("'powershell.exe'"));
+        // The guard is registered even if the lock-down fails.
+        let icacls = windows.find("icacls.exe\" 'C:\\console'").unwrap();
+        assert!(windows[icacls..].contains("Register-ScheduledTask -TaskName 'console-guard'"));
+        assert!(!windows.contains("throw"));
     }
 
     /// Arguments that would break or inject into a shell or PowerShell if quoted carelessly.
@@ -1235,7 +1377,7 @@ mod tests {
         assert_eq!(parse_sh_words(inner), NASTY);
         // The arguments are only ever expanded from the array, never pasted into other code.
         assert!(script.contains("\necho \"== cargo ${cargo_args[*]}\"\n"));
-        assert!(script.contains(" cargo \"${cargo_args[@]}\" 2>&1 | tee"));
+        assert!(script.contains(" cargo \"${cargo_args[@]}\" 2>&1 \\\n  | tee"));
         // Distinctive arguments only: a lone quote naturally occurs elsewhere in the script.
         let special =
             |a: &&&str| a.len() >= 4 && a.chars().any(|c| !c.is_ascii_alphanumeric() && c != '-');
@@ -1294,9 +1436,33 @@ mod tests {
         assert!(script.contains("SCCACHE_S3_KEY_PREFIX='cache/linux-arm64/'"));
         assert!(script.contains("SCCACHE_SERVER_PORT=4226"));
         assert!(script.contains("--recursive --no-follow-symlinks"));
-        assert!(script.contains("find nextest -type f -name junit.xml -exec cp -P --parents"));
         assert!(script.contains("if [ \"$status\" -eq 194 ]; then"));
         assert!(script.contains("trap finish EXIT"));
+        // The command timeout (60 minutes here); SSM's own limit is longer.
+        assert!(script.contains(" timeout -k 60 3600 cargo \"${cargo_args[@]}\""));
+    }
+
+    #[test]
+    fn root_never_runs_runner_owned_programs_or_follows_runner_made_links() {
+        let script = linux_job(false);
+        // Root's PATH is the fixed system PATH; /opt/cargo/bin appears only in build_env.
+        assert!(script.contains(&format!("\nexport PATH={LINUX_ROOT_PATH}\n")));
+        assert!(!LINUX_ROOT_PATH.contains("/opt"));
+        let code = script.lines().filter(|l| !l.trim_start().starts_with('#'));
+        assert_eq!(code.filter(|l| l.contains("/opt/cargo/bin")).count(), 1);
+        assert!(script.contains(&format!("build_env=(env RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin:{LINUX_ROOT_PATH}")));
+        // The build's results are collected and uploaded by the user that made them.
+        assert!(script.contains(
+            "\"${as_user[@]}\" \"${build_env[@]}\" bash -c \"$collect\" collect \"$work\""
+        ));
+        let collect = script.split("collect='").nth(1).unwrap().split("'\n").next().unwrap();
+        assert!(collect.contains("find nextest -type f -name junit.xml -exec cp --parents"));
+        assert!(collect.contains("aws s3 cp \"$stage\" \"$2\" --recursive --no-follow-symlinks"));
+        assert!(!collect.contains("@"), "the collect script holds no substituted value");
+        // Root itself uploads only its own output directory.
+        assert!(script.contains(
+            "aws s3 cp \"$out\" \"s3://$bucket/results/$run/\" --recursive --no-follow-symlinks"
+        ));
     }
 
     #[test]
@@ -1329,7 +1495,9 @@ mod tests {
         assert!(script.contains("$cargoArgs = @('nextest', 'run', '-p', 'console-domain')"));
         assert!(script.contains("$env:SCCACHE_S3_KEY_PREFIX = 'cache/windows/'"));
         assert!(script.contains("$env:SCCACHE_SERVER_PORT = '4226'"));
-        assert!(script.contains("Invoke-Step 'whoami.exe' @('/user', '/groups')"));
+        assert!(script.contains(
+            "Invoke-Step \"$env:SystemRoot\\System32\\whoami.exe\" @('/user', '/groups')"
+        ));
         assert!(script.trim_end().ends_with("exit $code"));
         // The body travels inside a single-quoted here-string: no line of it may end the string.
         let body = script.split("$body = @'\n").nth(1).unwrap().split("\n'@\n").next().unwrap();
@@ -1346,8 +1514,7 @@ mod tests {
         assert!(cleanup.contains("Stop-ScheduledTask -TaskName $taskName"));
         assert!(cleanup.contains("Unregister-ScheduledTask -TaskName $taskName -Confirm:$false"));
         assert!(cleanup.contains("Write-Output \"== task $taskName unregistered\""));
-        assert!(cleanup.contains("--recursive --no-follow-symlinks"));
-        assert!(script.contains("& cmd.exe /d /c rmdir /s /q $Path"));
+        assert!(script.contains("& \"$system\\cmd.exe\" /d /c rmdir /s /q $Path"));
         assert!(!script.contains("Remove-Item -Recurse"), "Remove-Item can follow junctions");
         assert!(script.contains("if ($code -eq 3010) {"));
         // A merged stderr line is printed as its text, never as a raw error record (an empty one
@@ -1357,11 +1524,62 @@ mod tests {
             assert!(!text.contains("ForEach-Object { \"$_\" }"));
             assert!(!text.contains("ForEach-Object { $log.WriteLine(\"$_\") }"));
         }
-        // Results are collected by the user's own task, not by SYSTEM.
+        // Results are collected and uploaded by the user's own task, not by SYSTEM.
         let body = script.split("$body = @'\n").nth(1).unwrap().split("\n'@\n").next().unwrap();
         assert!(body.contains("Copy-Results 'nextest' 'junit.xml'"));
+        assert!(body.contains("'--recursive', '--no-follow-symlinks'"));
         let wrapper = script.replace(body, "");
-        assert!(!wrapper.contains("Copy-Results"));
+        assert!(!wrapper.contains("Copy-Results") && !wrapper.contains("s3"));
+    }
+
+    #[test]
+    fn the_windows_system_part_calls_programs_by_full_path_and_limits_the_runner() {
+        let script = windows_job(false, &["check"]);
+        let body = script.split("$body = @'\n").nth(1).unwrap().split("\n'@\n").next().unwrap();
+        let wrapper = script.replace(body, "");
+        assert!(
+            wrapper.contains(
+                "$env:Path = \"$system;$env:SystemRoot;$system\\WindowsPowerShell\\v1.0\""
+            )
+        );
+        assert!(
+            wrapper.contains("$powershell = \"$system\\WindowsPowerShell\\v1.0\\powershell.exe\"")
+        );
+        assert!(wrapper.contains("-Execute $powershell"));
+        for bare in ["& cmd", "& aws", "& icacls", "'powershell.exe'", "& shutdown", "& sccache"] {
+            assert!(!wrapper.contains(bare), "bare call {bare} in the SYSTEM part");
+        }
+        // Task scripts live where only SYSTEM and Administrators can write.
+        assert!(wrapper.contains("$taskScript = \"C:\\console\\tasks\\task-$slot.ps1\""));
+        // console-runner gets Modify on this run's two directories only.
+        assert!(wrapper.contains("foreach ($dir in @($work, $out)) {\n      & \"$system\\icacls.exe\" $dir /grant 'console-runner:(OI)(CI)M'"));
+        // Files the user's task wrote are read only as plain files.
+        assert!(wrapper.contains("if (-not (Test-PlainFile $log)) { return }"));
+        assert!(wrapper.contains("if (Test-PlainFile $exitFile) {"));
+    }
+
+    #[test]
+    fn bakes_lock_down_what_system_and_root_use_and_check_it() {
+        let windows = bake(Os::Windows, &toolchain());
+        assert!(!windows.contains("SetEnvironmentVariable"), "the machine Path is not changed");
+        assert!(windows.contains("'C:\\r', '/inheritance:r', '/grant:r'"));
+        assert!(windows.contains(
+            "foreach ($entry in @($machinePath) + @('C:\\console', 'C:\\console\\tasks', 'C:\\r'))"
+        ));
+        assert!(windows.contains("throw ('writable by console-runner or its groups: '"));
+        for bare in [
+            "Invoke-Native 'icacls.exe'",
+            "Invoke-Native 'tar.exe'",
+            "Invoke-Native 'cargo'",
+            "'msiexec.exe'",
+        ] {
+            assert!(!windows.contains(bare), "bare call {bare} in the Windows bake");
+        }
+        let linux = bake(Os::LinuxArm64, &toolchain());
+        assert!(
+            linux.contains(&format!("for dir in $(echo '{LINUX_ROOT_PATH}' | tr ':' ' '); do"))
+        );
+        assert!(linux.contains("sudo -u runner test -w \"$probe\""));
     }
 
     #[test]

@@ -214,6 +214,13 @@ fn true_code(exit_code_file: Option<&str>, ssm_code: i32) -> i32 {
     }
 }
 
+/// SSM's execution timeout for a command timeout of `command_secs`: a few minutes longer, so
+/// the job's own cleanup (which unregisters the Windows task) runs after the command's limit
+/// (the Linux `timeout` wrapper, the Windows task's time limit) has stopped the command.
+fn ssm_timeout_secs(command_secs: u64) -> u64 {
+    command_secs + scripts::SSM_GRACE_SECS
+}
+
 /// A builder that serves this run alone and is terminated after it: every Linux builder, and
 /// the builder of an `--as-system` run (its tools become writable by the standard user, so a
 /// SYSTEM run must not share a builder with user runs).
@@ -313,7 +320,8 @@ fn execute(
     });
     let started = Instant::now();
     let comment = format!("console remote run {run_id}");
-    let command = builder::send(ctx, builder, args.os, &script, timeout_secs, &comment)?;
+    let command =
+        builder::send(ctx, builder, args.os, &script, ssm_timeout_secs(timeout_secs), &comment)?;
     let outcome = builder::follow(ctx, builder, &command, log)?;
     Ok((outcome, started.elapsed().as_secs()))
 }
@@ -388,6 +396,15 @@ mod tests {
         assert_eq!(true_code(None, 101), 101);
         assert_eq!(true_code(Some("garbage"), 2), 2);
         assert_eq!(true_code(None, -1), 1, "a script that did not end is a failure");
+    }
+
+    #[test]
+    fn ssm_waits_longer_than_the_command_and_the_lease_longer_than_ssm() {
+        for minutes in [5_u64, 60, 150] {
+            let command = minutes * 60;
+            assert_eq!(ssm_timeout_secs(command), command + 300);
+            assert!(command + lease::TTL_MARGIN_SECS > ssm_timeout_secs(command));
+        }
     }
 
     #[test]
