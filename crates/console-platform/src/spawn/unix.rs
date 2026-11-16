@@ -1,4 +1,4 @@
-//! Linux and macOS: detached process creation (spec §6.7).
+//! Linux and macOS: detached process creation (spec §6.8 "Start and discovery").
 //!
 //! The process leads its own session (`setsid`), so it has no controlling terminal and gets no
 //! `SIGHUP` when the launcher's terminal closes. Standard input is `/dev/null`; standard output
@@ -21,7 +21,7 @@ use std::process::{Child, Command};
 
 use super::{DetachedCommand, SpawnError, SpawnMethod, Spawned};
 
-/// Entry point for [`super::spawn_detached_with`].
+/// Entry point for [`super::spawn_detached`].
 pub(super) fn spawn(cmd: &DetachedCommand) -> Result<Spawned, SpawnError> {
     #[cfg(target_os = "linux")]
     if let Some(spawned) = systemd::try_spawn(cmd)? {
@@ -83,9 +83,9 @@ fn reap_in_background(mut child: Child) {
 
 #[cfg(target_os = "linux")]
 mod systemd {
-    //! `systemd-run --user --scope` (spec §6.7: "started as a transient systemd user unit when
-    //! systemd is available. Otherwise teardown of the desktop environment's app scope could
-    //! kill it").
+    //! `systemd-run --user --scope` (spec §6.8: "started as a transient systemd user unit when
+    //! systemd is available"), so that teardown of the desktop environment's app scope does not
+    //! kill it.
 
     use std::ffi::OsString;
     use std::path::Path;

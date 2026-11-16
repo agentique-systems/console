@@ -1,5 +1,5 @@
-//! Schema migration, backup, and restore (spec §10.2, §21 "Schema migration and
-//! backup/restore tests").
+//! Schema migration, backup, and restore (spec §10.2, §15.1 "Storage: ... migration from
+//! every released schema").
 //!
 //! This build has one released schema version, so the forward tests extend the released list
 //! with test-only versions 2 and 3. `every_released_version_migrates_to_the_same_schema` runs
@@ -119,7 +119,7 @@ fn assert_fixture_rows(conn: &Connection, version: u32) {
     }
 }
 
-// --- required test 5: forward from every prior version -----------------------------------
+// --- forward from every prior version (spec §10.2) -----------------------------------------
 
 #[test]
 fn every_prior_version_migrates_forward_with_its_data_and_a_backup() -> Result<()> {
@@ -168,7 +168,7 @@ fn every_prior_version_migrates_forward_with_its_data_and_a_backup() -> Result<(
             let name = backup.file_name().unwrap().to_str().unwrap();
             assert!(name.starts_with(&format!("console-v{start}-")), "{name}");
             assert!(name.ends_with("Z.db"), "{name}");
-            assert!(is_private(&backup)?, "backups are user-only (spec §10.4)");
+            assert!(is_private(&backup)?, "backups are user-only (spec §10.5)");
 
             let old = Connection::open(&backup)?;
             assert_eq!(user_version(&old), start);
@@ -200,7 +200,7 @@ fn every_released_version_migrates_to_the_same_schema_as_a_fresh_database() -> R
     Ok(())
 }
 
-/// Required tests 5 and 7 through the real store: a store written by this build is migrated
+/// Forward migration and restore through the real store: a store written by this build is migrated
 /// by a "newer build", this build then refuses it untouched, and restoring the backup brings
 /// back a store this build opens, with its blobs.
 #[test]
@@ -270,7 +270,7 @@ fn migrate_refuses_a_newer_database_without_writing_anything() -> Result<()> {
     Ok(())
 }
 
-// --- required test 6: a failing migration rolls back completely --------------------------
+// --- a failing migration rolls back completely (spec §10.2) ------------------------------
 
 #[test]
 fn a_failing_migration_rolls_back_everything_and_the_store_still_opens() -> Result<()> {

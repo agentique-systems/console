@@ -1,0 +1,624 @@
+//! Kernels, launch specs, profiles, and the kernel session lifecycle (spec §2.1, §2.5, §3.6,
+//! §4.2, §6.6).
+//!
+//! A [`KernelSession`] is the daemon's record of one running kernel. It enforces the rules of
+//! spec §3.6 and §6.6 that do not depend on any document:
+//!
+//! * execution is sequential: one run at a time, further submissions queue in order;
+//! * execution numbers count the runs that started in this kernel session, from 1;
+//! * a Raw-level kernel goes from `Starting` to a single permanent `Busy` run;
+//! * `Ended`, `Failed`, and `Lost` are final. A restart creates a new kernel session, with a new
+//!   [`KernelSessionId`], bound to the same surface ([`KernelSession::restart`]).
+//!
+//! ```text
+//! Starting ──fail──▶ Failed(reason)
+//!    └──Hello──▶ Idle ⇄ Busy(run) ── any number of runs, attach/detach
+//!                  ├── kernel exited ─────────────────▶ Ended(status)
+//!                  ├── end requested ─▶ Ending ───────▶ Ended(status)
+//!                  └── host or PTY lost ──────────────▶ Lost(reason)
+//! ```
+//!
+//! Attaching and detaching clients are deliberately not events: presentation never changes a
+//! kernel session (spec P-03, §3.10 invariant).
+
+use std::collections::VecDeque;
+
+use crate::env::{EnvPath, ExecEnv, PathError};
+use crate::ids::{KernelSessionId, ProfileId, RunId, SurfaceId};
+use crate::limits::{
+    MAX_LAUNCH_BYTES, MAX_TERMINAL_COLS, MAX_TERMINAL_ROWS, MAX_TITLE_CHARS, MIN_TERMINAL_COLS,
+    MIN_TERMINAL_ROWS, has_control_chars,
+};
+
+/// How a kernel integrates with Console (spec §4.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KernelLevel {
+    /// Cells are submitted over the kernel channel; boundaries and exit status are exact and
+    /// authenticated.
+    Full,
+    /// Cells are typed into the terminal; prompt boundaries are unverified.
+    Prompt,
+    /// The whole kernel session is one live cell; nothing is submitted.
+    Raw,
+}
+
+impl KernelLevel {
+    /// True when runs at this level have verified boundaries and exit status: they come from
+    /// markers carrying the run's single-use token (spec §4.9).
+    #[must_use]
+    pub fn verifies_runs(self) -> bool {
+        self == KernelLevel::Full
+    }
+
+    fn rank(self) -> u8 {
+        match self {
+            KernelLevel::Raw => 0,
+            KernelLevel::Prompt => 1,
+            KernelLevel::Full => 2,
+        }
+    }
+}
+
+/// What a kernel session is started with (spec §2.1 "Launch spec", §2.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchSpec {
+    /// Execution environment the kernel runs in.
+    pub env: ExecEnv,
+    /// Program to run, in the syntax of `env`.
+    pub program: String,
+    /// Arguments, not including the program name.
+    pub args: Vec<String>,
+    /// Initial working directory, in `env`'s syntax; `None` uses the environment's default.
+    pub cwd: Option<EnvPath>,
+    /// Environment variables set for the kernel, in order.
+    pub env_overrides: Vec<(String, String)>,
+    /// Integration level requested for the kernel (spec §4.2).
+    pub level: KernelLevel,
+}
+
+impl LaunchSpec {
+    /// Checks the spec: a program is named, no string carries NUL, variable names are
+    /// non-empty and contain no `=`, the environment and `cwd` are valid ([`EnvPath::validate`])
+    /// and `cwd` is a path of the launch environment (spec §13.4: paths never cross
+    /// environments silently), and everything together is at most [`MAX_LAUNCH_BYTES`].
+    pub fn validate(&self) -> Result<(), KernelError> {
+        let invalid = KernelError::InvalidLaunch;
+        if self.program.is_empty() {
+            return Err(invalid("program is empty"));
+        }
+        let cwd_len = self.cwd.as_ref().map_or(0, |cwd| match cwd {
+            EnvPath::Host(path) => path.as_os_str().len(),
+            EnvPath::Wsl { path, .. } => path.len(),
+        });
+        let total = self.program.len()
+            + self.args.iter().map(String::len).sum::<usize>()
+            + self.env_overrides.iter().map(|(n, v)| n.len() + v.len()).sum::<usize>()
+            + cwd_len;
+        if total > MAX_LAUNCH_BYTES {
+            return Err(invalid("launch spec is too large"));
+        }
+        let strings = std::iter::once(&self.program).chain(&self.args);
+        if strings
+            .chain(self.env_overrides.iter().flat_map(|(n, v)| [n, v]))
+            .any(|s| s.contains('\0'))
+        {
+            return Err(invalid("a string contains NUL"));
+        }
+        if self.env_overrides.iter().any(|(name, _)| name.is_empty() || name.contains('=')) {
+            return Err(invalid("environment variable name is empty or contains '='"));
+        }
+        self.env.validate().map_err(KernelError::InvalidPath)?;
+        if let Some(cwd) = &self.cwd {
+            check_native(cwd, &self.env)?;
+        }
+        Ok(())
+    }
+}
+
+fn check_native(path: &EnvPath, env: &ExecEnv) -> Result<(), KernelError> {
+    path.validate().map_err(KernelError::InvalidPath)?;
+    if path.is_native_to(env) { Ok(()) } else { Err(KernelError::ForeignPath) }
+}
+
+/// A named, reusable launch spec; surfaces are created from profiles (spec §2.1 "Profile").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Profile {
+    /// Stable identity.
+    pub id: ProfileId,
+    /// Display name. Never a key (spec §2.4).
+    pub name: String,
+    /// What a kernel session of this profile is started with.
+    pub launch: LaunchSpec,
+}
+
+impl Profile {
+    /// Checks the name (at most [`MAX_TITLE_CHARS`], no control characters) and the launch spec.
+    pub fn validate(&self) -> Result<(), KernelError> {
+        if !is_valid_name(&self.name) {
+            return Err(KernelError::InvalidLaunch("profile name is too long or has controls"));
+        }
+        self.launch.validate()
+    }
+}
+
+/// True for a display name Console accepts: at most [`MAX_TITLE_CHARS`] characters and no
+/// control characters (spec §12.2).
+#[must_use]
+pub fn is_valid_name(name: &str) -> bool {
+    name.chars().count() <= MAX_TITLE_CHARS && !has_control_chars(name)
+}
+
+/// A kernel session's terminal size: one size at a time (spec §3.5, §7.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TerminalSize {
+    cols: u16,
+    rows: u16,
+}
+
+impl TerminalSize {
+    /// A size within the bounds of [`crate::limits`]: at least 20 × 4 (spec §3.9) and at most
+    /// [`MAX_TERMINAL_COLS`] × [`MAX_TERMINAL_ROWS`].
+    pub fn new(cols: u16, rows: u16) -> Result<Self, KernelError> {
+        let cols_ok = (MIN_TERMINAL_COLS..=MAX_TERMINAL_COLS).contains(&cols);
+        let rows_ok = (MIN_TERMINAL_ROWS..=MAX_TERMINAL_ROWS).contains(&rows);
+        if cols_ok && rows_ok { Ok(Self { cols, rows }) } else { Err(KernelError::InvalidSize) }
+    }
+
+    /// A requested size clamped into the bounds (spec §7.6 "clamped to the minimum pane size").
+    #[must_use]
+    pub fn clamped(cols: u32, rows: u32) -> Self {
+        let clamp = |v: u32, min: u16, max: u16| -> u16 {
+            u16::try_from(v.clamp(u32::from(min), u32::from(max))).unwrap_or(max)
+        };
+        Self {
+            cols: clamp(cols, MIN_TERMINAL_COLS, MAX_TERMINAL_COLS),
+            rows: clamp(rows, MIN_TERMINAL_ROWS, MAX_TERMINAL_ROWS),
+        }
+    }
+
+    /// Width in columns.
+    #[must_use]
+    pub fn cols(self) -> u16 {
+        self.cols
+    }
+
+    /// Height in rows.
+    #[must_use]
+    pub fn rows(self) -> u16 {
+        self.rows
+    }
+}
+
+/// How a kernel process ended, as the operating system reported it (spec §6.6 `Ended(status)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KernelExit {
+    /// The process exited with this code.
+    Code(i32),
+    /// The process was ended by this POSIX signal.
+    Signal(i32),
+    /// The process ended but its status could not be collected.
+    Unknown,
+}
+
+/// Why a kernel session could not start (spec §6.6 `Failed(reason)`). Never carries text from
+/// the launch spec.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FailureReason {
+    /// The program does not exist in the execution environment.
+    ProgramNotFound,
+    /// The working directory does not exist in the execution environment.
+    WorkingDirectoryNotFound,
+    /// The system refused to start the program (spec §12.3: reported, never worked around).
+    AccessDenied,
+    /// The execution environment is not available, for example a WSL distribution that no
+    /// longer exists (spec §10.4).
+    EnvironmentUnavailable,
+    /// The session host could not be started (spec §6.3).
+    HostUnavailable,
+    /// Any other start failure.
+    Other,
+}
+
+/// Why a live kernel session was lost (spec §6.6 `Lost(reason)`, §6.8, §10.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LostReason {
+    /// The session host crashed or its pseudoterminal was lost (spec §6.8).
+    HostLost,
+    /// The WSL VM stopped ("Session ended — WSL stopped", spec §10.4).
+    WslStopped,
+    /// The machine restarted or the user logged out ("Session ended — system restart").
+    SystemRestart,
+    /// The daemon was lost without its hosts ("Session ended — engine stopped").
+    EngineStopped,
+}
+
+/// Lifecycle state of a kernel session (spec §6.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KernelState {
+    /// The session host is starting the kernel.
+    Starting,
+    /// The kernel waits for the next run.
+    Idle,
+    /// The kernel executes this run.
+    Busy(RunId),
+    /// An end was requested and is escalating (spec §6.7); the run that was executing, if any.
+    Ending(Option<RunId>),
+    /// The kernel process ended. Final.
+    Ended(KernelExit),
+    /// The kernel could not start. Final.
+    Failed(FailureReason),
+    /// The host or pseudoterminal was lost. Final.
+    Lost(LostReason),
+}
+
+impl KernelState {
+    /// True while a kernel process may be alive.
+    #[must_use]
+    pub fn is_live(self) -> bool {
+        matches!(self, Self::Starting | Self::Idle | Self::Busy(_) | Self::Ending(_))
+    }
+
+    /// True for the final states, which never change again (spec §6.6).
+    #[must_use]
+    pub fn is_final(self) -> bool {
+        !self.is_live()
+    }
+
+    /// The run the kernel is executing, if any.
+    #[must_use]
+    pub fn run(self) -> Option<RunId> {
+        match self {
+            Self::Busy(run) | Self::Ending(Some(run)) => Some(run),
+            _ => None,
+        }
+    }
+}
+
+/// A lifecycle event of a kernel session (spec §6.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KernelEvent {
+    /// The kernel is ready for its first run, at this level: the integration's `Hello` on the
+    /// kernel channel (Full), or its first prompt boundary (Prompt). The level may be lower than
+    /// requested when integration falls back (spec §4.2); a Raw kernel has no `Hello`.
+    Hello(KernelLevel),
+    /// The user asked to end the kernel (spec §3.10 "End kernel").
+    EndRequested,
+    /// The kernel process ended.
+    Exited(KernelExit),
+    /// The kernel could not be started. Valid until the kernel got going: before `Hello`, or
+    /// for a Raw-level kernel before its one run started.
+    SpawnFailed(FailureReason),
+    /// The host or pseudoterminal was lost.
+    Lost(LostReason),
+}
+
+/// What a kernel session left behind when it reached a final state.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Termination {
+    /// The run that was executing. It ends as `Interrupted` unless its end was observed
+    /// (spec §4.5 rule 3).
+    pub run_in_progress: Option<RunId>,
+    /// Queued runs that never started, in submission order. Nothing re-executes them
+    /// (spec §3.6 "No hidden replay").
+    pub never_started: Vec<RunId>,
+}
+
+/// A kernel session operation that is not valid now. The session is unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum KernelError {
+    /// The launch spec is not usable.
+    #[error("invalid launch spec: {0}")]
+    InvalidLaunch(&'static str),
+    /// A terminal size outside the bounds.
+    #[error("terminal size out of bounds")]
+    InvalidSize,
+    /// A path of another execution environment (spec §13.4).
+    #[error("path belongs to another execution environment")]
+    ForeignPath,
+    /// An invalid path or environment.
+    #[error(transparent)]
+    InvalidPath(PathError),
+    /// The operation is not valid in the kernel's current state.
+    #[error("not valid while the kernel is {0:?}")]
+    WrongState(KernelState),
+    /// The kernel's level does not allow the operation (spec §4.2).
+    #[error("not valid for a {0:?}-level kernel")]
+    WrongLevel(KernelLevel),
+    /// The run is already queued or executing.
+    #[error("run {0} was already submitted")]
+    AlreadySubmitted(RunId),
+    /// The run is not in the queue.
+    #[error("run {0} is not queued")]
+    NotQueued(RunId),
+    /// The run is not the one the kernel is executing.
+    #[error("run {0} is not executing")]
+    NotExecuting(RunId),
+    /// The run already reported its start.
+    #[error("run {0} has already started")]
+    AlreadyStarted(RunId),
+    /// A restart must use a new kernel session ID (spec §2.4).
+    #[error("a restarted kernel needs a new kernel session id")]
+    ReusedId,
+}
+
+/// The daemon's record of one kernel session (spec §2.1 "Kernel session", §6.6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KernelSession {
+    id: KernelSessionId,
+    surface: SurfaceId,
+    launch: LaunchSpec,
+    level: KernelLevel,
+    state: KernelState,
+    size: TerminalSize,
+    cwd: Option<EnvPath>,
+    runs_started: u64,
+    current_started: bool,
+    // The kernel got going: `Hello` arrived (Full, Prompt), or the one run started (Raw).
+    ready: bool,
+    queue: VecDeque<RunId>,
+}
+
+/// What clients see of a kernel session (spec §7.3 "kernel session status").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KernelSessionInfo {
+    /// Identity; never reused.
+    pub id: KernelSessionId,
+    /// The surface this kernel session is bound to. A kernel session never owns a document
+    /// (spec §2.2).
+    pub surface: SurfaceId,
+    /// What it was started with.
+    pub launch: LaunchSpec,
+    /// The level in effect: the requested one, or the one integration fell back to (§4.2).
+    pub level: KernelLevel,
+    /// Lifecycle state.
+    pub state: KernelState,
+    /// The terminal size (spec §7.6).
+    pub size: TerminalSize,
+    /// The last working directory the kernel reported (spec §10.4).
+    pub cwd: Option<EnvPath>,
+}
+
+impl KernelSession {
+    /// A new kernel session in `Starting`, bound to `surface`.
+    pub fn new(
+        id: KernelSessionId,
+        surface: SurfaceId,
+        launch: LaunchSpec,
+        size: TerminalSize,
+    ) -> Result<Self, KernelError> {
+        launch.validate()?;
+        Ok(Self {
+            id,
+            surface,
+            level: launch.level,
+            cwd: launch.cwd.clone(),
+            launch,
+            state: KernelState::Starting,
+            size,
+            runs_started: 0,
+            current_started: false,
+            ready: false,
+            queue: VecDeque::new(),
+        })
+    }
+
+    /// The kernel session that replaces this one on the same surface (spec §3.10 "Restart
+    /// kernel", §6.6, §10.4): a new ID, the same launch spec in the last reported working
+    /// directory and the same execution environment, execution numbers from 1 again. Valid
+    /// only once this session is final.
+    pub fn restart(&self, id: KernelSessionId) -> Result<KernelSession, KernelError> {
+        if self.state.is_live() {
+            return Err(KernelError::WrongState(self.state));
+        }
+        if id == self.id {
+            return Err(KernelError::ReusedId);
+        }
+        let mut launch = self.launch.clone();
+        if self.cwd.is_some() {
+            launch.cwd.clone_from(&self.cwd);
+        }
+        KernelSession::new(id, self.surface, launch, self.size)
+    }
+
+    /// Identity.
+    #[must_use]
+    pub fn id(&self) -> KernelSessionId {
+        self.id
+    }
+
+    /// The surface this kernel session is bound to.
+    #[must_use]
+    pub fn surface(&self) -> SurfaceId {
+        self.surface
+    }
+
+    /// What it was started with.
+    #[must_use]
+    pub fn launch(&self) -> &LaunchSpec {
+        &self.launch
+    }
+
+    /// The level in effect.
+    #[must_use]
+    pub fn level(&self) -> KernelLevel {
+        self.level
+    }
+
+    /// Lifecycle state.
+    #[must_use]
+    pub fn state(&self) -> KernelState {
+        self.state
+    }
+
+    /// The terminal size.
+    #[must_use]
+    pub fn size(&self) -> TerminalSize {
+        self.size
+    }
+
+    /// The last reported working directory.
+    #[must_use]
+    pub fn cwd(&self) -> Option<&EnvPath> {
+        self.cwd.as_ref()
+    }
+
+    /// How many runs have started; the last execution number handed out.
+    #[must_use]
+    pub fn runs_started(&self) -> u64 {
+        self.runs_started
+    }
+
+    /// Queued runs in the order they will execute.
+    pub fn queued(&self) -> impl Iterator<Item = RunId> + '_ {
+        self.queue.iter().copied()
+    }
+
+    /// What clients see of this kernel session.
+    #[must_use]
+    pub fn info(&self) -> KernelSessionInfo {
+        KernelSessionInfo {
+            id: self.id,
+            surface: self.surface,
+            launch: self.launch.clone(),
+            level: self.level,
+            state: self.state,
+            size: self.size,
+            cwd: self.cwd.clone(),
+        }
+    }
+
+    /// Queues a run (spec §3.6 "further submissions queue"). A Full- or Prompt-level kernel
+    /// accepts runs until it ends; a Raw-level kernel accepts exactly one, before it starts.
+    pub fn submit(&mut self, run: RunId) -> Result<(), KernelError> {
+        if self.queue.contains(&run) || self.state.run() == Some(run) {
+            return Err(KernelError::AlreadySubmitted(run));
+        }
+        let accepted = match self.level {
+            KernelLevel::Raw => self.state == KernelState::Starting && self.queue.is_empty(),
+            KernelLevel::Full | KernelLevel::Prompt => {
+                matches!(
+                    self.state,
+                    KernelState::Starting | KernelState::Idle | KernelState::Busy(_)
+                )
+            }
+        };
+        if !accepted {
+            return Err(KernelError::WrongState(self.state));
+        }
+        self.queue.push_back(run);
+        Ok(())
+    }
+
+    /// Removes a run from the queue before it is handed to the kernel.
+    pub fn cancel(&mut self, run: RunId) -> Result<(), KernelError> {
+        let index = self.queue.iter().position(|&r| r == run).ok_or(KernelError::NotQueued(run))?;
+        self.queue.remove(index);
+        Ok(())
+    }
+
+    /// Hands the next queued run to the kernel when it can take one: an idle Full- or
+    /// Prompt-level kernel, or a starting Raw-level kernel. The kernel is then `Busy` with it.
+    pub fn dispatch(&mut self) -> Option<RunId> {
+        let ready = match self.level {
+            KernelLevel::Raw => self.state == KernelState::Starting,
+            KernelLevel::Full | KernelLevel::Prompt => self.state == KernelState::Idle,
+        };
+        if !ready {
+            return None;
+        }
+        let run = self.queue.pop_front()?;
+        self.state = KernelState::Busy(run);
+        self.current_started = false;
+        Some(run)
+    }
+
+    /// The executing run reported its start; returns its execution number. Execution numbers
+    /// count the runs that started in this kernel session, from 1 (spec §3.6).
+    pub fn run_started(&mut self, run: RunId) -> Result<u64, KernelError> {
+        if self.state.run() != Some(run) {
+            return Err(KernelError::NotExecuting(run));
+        }
+        if self.current_started {
+            return Err(KernelError::AlreadyStarted(run));
+        }
+        self.current_started = true;
+        self.ready = true;
+        self.runs_started += 1;
+        Ok(self.runs_started)
+    }
+
+    /// The executing run ended; a Full- or Prompt-level kernel is idle again. A Raw-level run
+    /// is permanent: it ends only with the kernel (spec §6.6).
+    pub fn run_finished(&mut self, run: RunId) -> Result<(), KernelError> {
+        if self.level == KernelLevel::Raw {
+            return Err(KernelError::WrongLevel(KernelLevel::Raw));
+        }
+        self.state = match self.state {
+            KernelState::Busy(r) if r == run => KernelState::Idle,
+            KernelState::Ending(Some(r)) if r == run => KernelState::Ending(None),
+            _ => return Err(KernelError::NotExecuting(run)),
+        };
+        self.current_started = false;
+        Ok(())
+    }
+
+    /// Records the working directory the kernel reported (spec §10.4). It must be a path of
+    /// the kernel's execution environment (spec §13.4).
+    pub fn set_cwd(&mut self, cwd: EnvPath) -> Result<(), KernelError> {
+        check_native(&cwd, &self.launch.env)?;
+        self.cwd = Some(cwd);
+        Ok(())
+    }
+
+    /// Records the terminal size now in effect (spec §7.6).
+    pub fn resize(&mut self, size: TerminalSize) {
+        self.size = size;
+    }
+
+    /// Applies a lifecycle event. Returns what the session left behind when it reached a final
+    /// state. On error the session is unchanged.
+    pub fn apply(&mut self, event: KernelEvent) -> Result<Option<Termination>, KernelError> {
+        use KernelState as S;
+        let next = match (self.state, event) {
+            (S::Starting, KernelEvent::Hello(level)) => {
+                let allowed = self.level != KernelLevel::Raw
+                    && level != KernelLevel::Raw
+                    && level.rank() <= self.level.rank();
+                if !allowed {
+                    return Err(KernelError::WrongLevel(level));
+                }
+                self.level = level;
+                self.state = S::Idle;
+                self.ready = true;
+                return Ok(None);
+            }
+            (S::Starting | S::Idle, KernelEvent::EndRequested) => {
+                self.state = S::Ending(None);
+                return Ok(None);
+            }
+            (S::Busy(run), KernelEvent::EndRequested) => {
+                self.state = S::Ending(Some(run));
+                return Ok(None);
+            }
+            // The kernel never got going: a Full or Prompt kernel before `Hello`, a Raw kernel
+            // before its one run started, also when an end was requested meanwhile.
+            (state, KernelEvent::SpawnFailed(reason)) if state.is_live() && !self.ready => {
+                S::Failed(reason)
+            }
+            (state, KernelEvent::Exited(exit)) if state.is_live() => S::Ended(exit),
+            (state, KernelEvent::Lost(reason)) if state.is_live() => S::Lost(reason),
+            (state, _) => return Err(KernelError::WrongState(state)),
+        };
+        let termination = Termination {
+            run_in_progress: self.state.run(),
+            never_started: self.queue.drain(..).collect(),
+        };
+        self.state = next;
+        self.current_started = false;
+        Ok(Some(termination))
+    }
+}
+
+#[cfg(test)]
+#[path = "kernel_tests.rs"]
+mod tests;

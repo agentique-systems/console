@@ -6,8 +6,14 @@
 //! teardown of the client's whole job object; clients reconnect and resume without gaps; two
 //! clients agree; nothing leaks over many cycles.
 //!
-//! This target has its own `main` (`harness = false`): scenarios start the daemon the way a
-//! launcher does, and that needs `broker_helper_main` first (see `runner`).
+//! This target has its own `main` (`harness = false`, see `runner`).
+//!
+//! On Windows a client inside a job object that forbids breakaway cannot start a detached
+//! daemon: the start is refused with `SpawnError::BreakawayRefused` (spec §6.8: the daemon is
+//! "never inside a job the GUI or its launcher could close"). Cargo runs every test inside such
+//! a job, so there the parts of scenarios that need an autostarted daemon check that nothing
+//! was started and print a visible `SKIP:`; scenario 3 puts its launcher into such jobs on
+//! purpose and expects the refusal.
 //!
 //! **How every process is stopped** is stated on each scenario and in `harness`: a daemon or
 //! client the test starts directly is killed and reaped through its `Child` handle by a guard;
@@ -33,13 +39,13 @@ use console_client::{
 };
 use console_domain::ResourceId;
 use console_integration_tests::harness::{
-    AUTOSTART_CONNECT_TIMEOUT, DaemonHarness, SAFETY_IDLE_EXIT_SECS, STEP, consoled_program,
-    eventually, helper_program, sweep_leftovers, wait_until,
+    AUTOSTART_CONNECT_TIMEOUT, DaemonHarness, SAFETY_IDLE_EXIT_SECS, STEP, breakaway_refused,
+    consoled_program, eventually, helper_program, sweep_leftovers, wait_until,
 };
 use console_integration_tests::os::{self, OsError, ProcStats};
 use console_integration_tests::raw::{RawClient, Received};
 use console_integration_tests::runner::{self, Scenario};
-use console_integration_tests::script::{ClientScript, Line, Step};
+use console_integration_tests::script::{ClientProcess, ClientScript, Line, Step};
 use console_integration_tests::shadow::ToyShadow;
 use console_platform::dirs::Dirs;
 use console_platform::process::ProcessHandle;
@@ -62,12 +68,12 @@ const SCENARIOS: &[Scenario] = &[
         clients_that_exit_or_are_killed_change_nothing_in_the_daemon,
     ),
     (
-        "the_daemon_survives_the_teardown_of_its_launchers_job",
-        the_daemon_survives_the_teardown_of_its_launchers_job,
+        "a_launcher_in_a_job_without_breakaway_is_refused_and_starts_nothing",
+        a_launcher_in_a_job_without_breakaway_is_refused_and_starts_nothing,
     ),
     (
-        "the_daemon_survives_the_teardown_of_nested_jobs_around_its_launcher",
-        the_daemon_survives_the_teardown_of_nested_jobs_around_its_launcher,
+        "a_launcher_in_nested_jobs_without_breakaway_is_refused_and_starts_nothing",
+        a_launcher_in_nested_jobs_without_breakaway_is_refused_and_starts_nothing,
     ),
     (
         "the_daemon_survives_hangup_and_kill_of_its_launchers_process_group",
@@ -126,6 +132,15 @@ fn measure(text: &str) {
 /// Something that could not run on this machine. Never silent.
 fn skip(reason: &str) {
     println!("SKIP: {reason}");
+}
+
+/// The methods of a detached start (spec §6.8).
+const DETACHED: [SpawnMethod; 4] =
+    [SpawnMethod::Breakaway, SpawnMethod::NotInJob, SpawnMethod::Setsid, SpawnMethod::SystemdRun];
+
+/// Whether a start method, as a helper reports it, is one of [`DETACHED`].
+fn is_detached(method: &str) -> bool {
+    DETACHED.iter().any(|detached| detached.to_string() == method)
 }
 
 fn toy_info(client: &Client, toy: ResourceId) -> anyhow::Result<pb::ToyInfo> {
@@ -413,36 +428,35 @@ enum Teardown {
     ProcessGroup,
 }
 
-/// Spec §6.7: the daemon is "never inside a job that the GUI or its launcher could close.
-/// Otherwise a launcher that runs the GUI in a kill-on-close job (some IDEs, terminals, and
-/// test harnesses do) would take the daemon down with it"; §14.3 Spike C; §19 risk "Windows
-/// job-object teardown".
+/// Spec §6.8: the daemon is "never inside a job the GUI or its launcher could close"; "if
+/// breakaway is refused, the GUI starts the daemon through a per-user scheduled task
+/// registered by the installer", and never through WMI; §20 risk "Daemon killed by launcher
+/// job teardown on Windows".
 ///
 /// A launcher process is put into a job object the test creates (kill-on-close, **no**
-/// breakaway) before it does anything. Inside, it autostarts the daemon, creates a
-/// self-ticking resource, and follows it. Then the job is closed and everything in it dies.
-/// From outside: the daemon is alive, the resource has advanced, and a new client resumes
-/// right after the last sequence number the dead client reported.
+/// breakaway) before it does anything. Inside, it tries to autostart the daemon. The start
+/// is refused with `SpawnError::BreakawayRefused` and the launcher's connect fails; from
+/// outside, no daemon serves the channel, the instance lock is free, and no daemon logged
+/// that it listens. (The scheduled task needs the installer and is not part of this test.)
 ///
 /// Processes: the launcher is a child of the test (guard: `Child` handle) and the only
-/// process the test assigns to its job; the job is created and owned by the test. The daemon
-/// is detached: it is stopped by `DaemonStop { force }` over its own channel on every exit
-/// path, and the instance lock must be free afterwards. It holds a live resource, so its idle
-/// exit cannot be the second net here; the marker file and `it-client sweep` are.
-fn the_daemon_survives_the_teardown_of_its_launchers_job() -> anyhow::Result<()> {
+/// process the test assigns to its job; the job is created and owned by the test. The
+/// launcher ends by itself after its failed step; closing the job ends it otherwise.
+fn a_launcher_in_a_job_without_breakaway_is_refused_and_starts_nothing() -> anyhow::Result<()> {
     launcher_teardown(Teardown::Job)
 }
 
-/// The same with two of the test's jobs around the launcher, one nested in the other; the
-/// outer one is closed first. (Under cargo and nextest the launcher is in their jobs as
-/// well, so even the plain variant is nested in practice.)
-fn the_daemon_survives_the_teardown_of_nested_jobs_around_its_launcher() -> anyhow::Result<()> {
+/// The same with two of the test's jobs around the launcher, one nested in the other. (Under
+/// cargo and nextest the launcher is in their jobs as well, so even the plain variant is
+/// nested in practice.)
+fn a_launcher_in_nested_jobs_without_breakaway_is_refused_and_starts_nothing() -> anyhow::Result<()>
+{
     launcher_teardown(Teardown::NestedJobs)
 }
 
 /// The Unix counterpart: the launcher leads a process group of its own, and the end of its
 /// terminal session is played by `SIGHUP` followed by `SIGKILL` to that group. The daemon
-/// leads its own session (spec §6.7) and must not notice. Compile-checked on this machine.
+/// leads its own session (spec §6.8) and must not notice. Compile-checked on this machine.
 fn the_daemon_survives_hangup_and_kill_of_its_launchers_process_group() -> anyhow::Result<()> {
     launcher_teardown(Teardown::ProcessGroup)
 }
@@ -549,6 +563,9 @@ fn launcher_teardown(kind: Teardown) -> anyhow::Result<()> {
             );
         }
         launcher.go()?;
+        if !jobs.is_empty() {
+            return refused_inside_jobs(daemon, &mut launcher, jobs, kind);
+        }
 
         // The launcher's own bound for starting the daemon, and a little for reporting it.
         let connected =
@@ -556,10 +573,7 @@ fn launcher_teardown(kind: Teardown) -> anyhow::Result<()> {
         let daemon_pid = u32::try_from(connected.num("daemon_pid")?)?;
         let method = connected.field("method").unwrap_or("none").to_owned();
         ensure!(method != "none", "the launcher found a daemon instead of starting one");
-        ensure!(
-            method != SpawnMethod::InsideJob.to_string(),
-            "the daemon was started inside its launcher's job (spec §6.7)"
-        );
+        ensure!(is_detached(&method), "the daemon was not started detached: {method} (spec §6.8)");
         let toy = launcher.expect("created", STEP)?.toy()?;
 
         // Where a process's identity can be proven, the test takes a handle to the daemon and
@@ -568,13 +582,8 @@ fn launcher_teardown(kind: Teardown) -> anyhow::Result<()> {
         if os::HAS_PROCESS_HANDLES {
             daemon.adopt_daemon(daemon_pid)?;
             let process = daemon.adopted().context("the daemon was adopted")?;
-            for job in &jobs {
-                ensure!(!job.contains(process)?, "the daemon is a member of its launcher's job");
-            }
             let any = os::in_any_job(process)?;
-            if method == SpawnMethod::Broker.to_string() {
-                ensure!(!any, "a daemon started through the broker must be in no job at all");
-            }
+            ensure!(!any, "a detached daemon must be in no job at all");
             in_any_job = Some(any);
         }
 
@@ -585,18 +594,10 @@ fn launcher_teardown(kind: Teardown) -> anyhow::Result<()> {
         }
 
         // The teardown. The test never kills the launcher itself.
-        match kind {
-            Teardown::ProcessGroup => os::hang_up_and_kill_group(launcher.child())?,
-            Teardown::Job | Teardown::NestedJobs => {
-                // The outer job first: closing it terminates everything inside.
-                for job in jobs {
-                    job.close();
-                }
-            }
-        }
+        os::hang_up_and_kill_group(launcher.child())?;
         let status = launcher
             .wait_exit(STEP)
-            .context("the launcher survived the teardown of its job or process group")?;
+            .context("the launcher survived the teardown of its process group")?;
         // What it still reported before it died. Its output ends, so nothing that outlives it
         // holds its pipe.
         for line in launcher.rest(STEP).context("the launcher's output did not end")? {
@@ -655,6 +656,45 @@ fn launcher_teardown(kind: Teardown) -> anyhow::Result<()> {
         ensure!(logged_stop_by_request(&log, daemon_pid), "{log}");
         Ok(())
     })
+}
+
+/// The rest of scenario 3 for a launcher inside the test's job objects (no breakaway): its
+/// autostart is refused, its connect step fails, and nothing was started.
+fn refused_inside_jobs(
+    daemon: &DaemonHarness,
+    launcher: &mut ClientProcess,
+    jobs: Vec<os::Job>,
+    kind: Teardown,
+) -> anyhow::Result<()> {
+    let refused =
+        launcher.expect("refused", AUTOSTART_CONNECT_TIMEOUT + Duration::from_secs(10))?;
+    ensure!(refused.text.contains("forbids breakaway"), "unexpected refusal: {:?}", refused.text);
+    // The connect step failed after the report, and the launcher ended by itself.
+    let status =
+        launcher.wait_exit(STEP).context("the launcher did not end after its failed connect")?;
+    let rest = launcher.rest(STEP).context("the launcher's output did not end")?;
+    ensure!(
+        rest.len() == 1 && rest[0].kind == "violation" && rest[0].text.starts_with("step=connect"),
+        "the launcher went on after the refusal: {rest:?}"
+    );
+    for job in jobs {
+        job.close();
+    }
+
+    // From outside: nothing was started.
+    ensure!(
+        matches!(daemon.client_no_autostart(CLI), Err(ClientError::NotRunning)),
+        "a daemon serves the channel after a refused start"
+    );
+    ensure!(daemon.lock_is_free(), "the instance lock is held after a refused start");
+    let log = daemon.log();
+    ensure!(count_lines(&log, log_message::LISTENING) == 0, "a daemon was started:\n{log}");
+    measure(&format!(
+        "launcher-teardown {kind:?}: a launcher inside the test's kill-on-close job(s) without \
+         breakaway was refused ({}); it ended with {status}; no daemon was started",
+        refused.text
+    ));
+    Ok(())
 }
 
 // --- 4. Reconnect matrix ---------------------------------------------------------------------------
@@ -897,10 +937,26 @@ fn a_crashed_daemon_is_replaced_by_the_next_connect() -> anyhow::Result<()> {
         // The next connect with autostart brings up a new daemon on the same channel.
         daemon.enable_autostart(SAFETY_IDLE_EXIT_SECS)?;
         let begun = Instant::now();
-        let second = daemon.client(CLI)?;
+        let second = match daemon.client(CLI) {
+            Ok(second) => second,
+            Err(error) if breakaway_refused(&error) => {
+                ensure!(
+                    matches!(daemon.client_no_autostart(CLI), Err(ClientError::NotRunning)),
+                    "a refused start left a daemon serving the channel"
+                );
+                skip(&format!(
+                    "crash-restart: the restart by autostart needs a detached daemon, and a job \
+                     of this test process forbids breakaway ({}); the crash of the directly \
+                     started daemon was checked",
+                    error.root_cause()
+                ));
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
         let cold_start = begun.elapsed();
         let spawned = second.spawned().context("the connect did not start a daemon")?;
-        ensure!(spawned.method != SpawnMethod::InsideJob, "{spawned:?}");
+        ensure!(DETACHED.contains(&spawned.method), "{spawned:?}");
         let second_pid = second.daemon().pid;
         ensure!(second_pid != first_pid);
         ensure!(second.ping(2)? == 2);
@@ -1119,7 +1175,7 @@ const RACE_OFFSETS_MS: [i64; 10] = [-20, -12, -8, -4, -2, 0, 1, 2, 4, 8];
 /// The longest a client that arrives at the idle deadline may take to be connected. The
 /// slowest legitimate path is: the client starts a daemon that finds the old one still
 /// holding the instance lock and gives up, and starts another one 3 s later
-/// (`console_client`'s `RESTART_AFTER`), through the broker. That fits several times over.
+/// (`console_client`'s `RESTART_AFTER`). That fits several times over.
 /// The client's own timeout is 30 s (`AUTOSTART_CONNECT_TIMEOUT`), so a meeting that takes
 /// longer than this bound is reported as too slow, not as a hang.
 const MEETING_BOUND: Duration = Duration::from_secs(15);
@@ -1130,12 +1186,25 @@ const MEETING_BOUND: Duration = Duration::from_secs(15);
 /// Processes: every daemon here is autostarted and detached, with `--idle-exit-secs 1` and no
 /// resources, so each leaves by itself one second after its last client. The harness also
 /// stops the last one by request and requires the instance lock to be free.
-fn race_chain(chain: usize, rounds: usize) -> anyhow::Result<Vec<Race>> {
+///
+/// `None` when the first start was refused because a job of this test process forbids
+/// breakaway (spec §6.8); then no daemon serves the channel.
+fn race_chain(chain: usize, rounds: usize) -> anyhow::Result<Option<Vec<Race>>> {
     DaemonHarness::autostart_idle(&format!("race{chain}"), 1)?.run(|daemon| {
         let options = daemon.options(CLI);
         ensure!(options.connect_timeout > MEETING_BOUND);
         let mut races = Vec::new();
-        let mut client = Client::connect(&options).context("the first connect")?;
+        let mut client = match Client::connect(&options).map_err(anyhow::Error::from) {
+            Ok(client) => client,
+            Err(error) if breakaway_refused(&error) => {
+                ensure!(
+                    matches!(daemon.client_no_autostart(CLI), Err(ClientError::NotRunning)),
+                    "a refused start left a daemon serving the channel"
+                );
+                return Ok(None);
+            }
+            Err(error) => return Err(error.context("the first connect")),
+        };
         let mut pid = client.daemon().pid;
         for round in 0..rounds {
             drop(client);
@@ -1176,7 +1245,7 @@ fn race_chain(chain: usize, rounds: usize) -> anyhow::Result<Vec<Race>> {
             count_lines(&log, log_message::ENDPOINT_IN_USE) == 0,
             "a daemon found the endpoint of an exiting daemon held:\n{log}"
         );
-        Ok(races)
+        Ok(Some(races))
     })
 }
 
@@ -1214,15 +1283,31 @@ fn a_client_at_the_idle_deadline_is_served_or_restarts_the_daemon() -> anyhow::R
     let chains: Vec<_> =
         (0..CHAINS).map(|chain| std::thread::spawn(move || race_chain(chain, ROUNDS))).collect();
     let mut races = Vec::new();
+    let mut refused = 0;
     let mut failures = Vec::new();
     for (chain, thread) in chains.into_iter().enumerate() {
         match thread.join() {
-            Ok(Ok(chain_races)) => races.extend(chain_races),
+            Ok(Ok(Some(chain_races))) => races.extend(chain_races),
+            Ok(Ok(None)) => refused += 1,
             Ok(Err(error)) => failures.push(format!("chain {chain}: {error:#}")),
             Err(_) => failures.push(format!("chain {chain} panicked")),
         }
     }
     ensure!(failures.is_empty(), "{}", failures.join("\n"));
+    if refused > 0 {
+        // Every chain runs in this process, so every one of them is in the same jobs.
+        ensure!(refused == CHAINS, "only {refused} of {CHAINS} chains were refused");
+        skip(
+            "idle-exit: the race at the idle deadline needs autostarted, detached daemons, and \
+             a job of this test process forbids breakaway (spec §6.8); the idle exit itself \
+             was checked",
+        );
+        measure(&format!(
+            "idle-exit: exit code 0 after {} ms with --idle-exit-secs 1",
+            millis(idle_exit)
+        ));
+        return Ok(());
+    }
     ensure!(races.len() == CHAINS * ROUNDS);
 
     let longest = |restarted: bool| {
@@ -1297,7 +1382,21 @@ fn leave_a_daemon_behind_and_sweep(root: &Path) -> anyhow::Result<()> {
     // Bounded by the helper's own lifetime.
     let mut text = String::new();
     BufReader::new(stdout).read_line(&mut text).context("read the helper's report")?;
-    let report = Line::parse(text.trim_end())
+    let line = Line::parse(text.trim_end());
+    if let Some(refused) = line.as_ref().filter(|line| line.kind == "refused") {
+        ensure!(
+            refused.text.contains("forbids breakaway"),
+            "unexpected refusal: {:?}",
+            refused.text
+        );
+        skip(&format!(
+            "sweep: the helper could not leave a detached daemon behind: a job of this test \
+             process forbids breakaway, so its autostart was refused ({})",
+            refused.text
+        ));
+        return Ok(());
+    }
+    let report = line
         .filter(|line| line.kind == "leaked")
         .with_context(|| format!("the helper did not leave a daemon behind: {text:?}"))?;
     let channel: Channel = report.field("channel").context("channel")?.parse()?;

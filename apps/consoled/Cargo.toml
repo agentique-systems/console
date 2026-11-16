@@ -37,8 +37,8 @@ proptest.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
-# Tests that start the daemon the way a launcher does (`spawn_detached`) need a `main` that
-# calls `broker_helper_main` first, which a libtest `main` cannot do.
+# Tests that start the daemon the way a launcher does (`spawn_detached`). The binary has its own
+# `main`, which also plays the client process that one of the tests kills.
 [[test]]
 name = "launch"
 harness = false

@@ -1,4 +1,4 @@
-//! Opening SQLite connections the way the store needs them (spec §10.1 "Metadata DB").
+//! Opening SQLite connections the way the store needs them (spec §10.1 "Metadata": WAL).
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -22,11 +22,12 @@ pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 ///   mode the cheaper `NORMAL` keeps the database consistent but may lose the most recent
 ///   commits on power loss. That is not acceptable here: [`Store::delete_blob`] commits the
 ///   row deletion and then removes the file, so a deletion that un-happens after a power cut
-///   would leave a row pointing to a missing file, which is exactly what spec §10.1 forbids.
+///   would leave a row pointing to a missing file, which is exactly what spec §10.2 forbids.
 /// * `fullfsync = ON` — makes those flushes `F_FULLFSYNC` on macOS, where a plain `fsync` only
-///   hands the data to the drive (spec §10.1 file-semantics table). No effect elsewhere.
-/// * `foreign_keys = ON` — off by default in SQLite and set per connection. Later tables
-///   reference `blobs`, and those references must be enforced from the first schema on.
+///   hands the data to the drive. No effect elsewhere.
+/// * `foreign_keys = ON` — off by default in SQLite and set per connection. The schema's
+///   references (a pane to its surface, a run to its cell and kernel session, a chunk to its
+///   stream) are invariants the database enforces.
 /// * `busy_timeout = 2 s` — the only contention is at open, while a previous owner (an old
 ///   daemon during upgrade, a killed process) lets go. Two seconds covers that; longer would
 ///   only delay reporting a real conflict as [`StoreError::Busy`].
@@ -88,7 +89,7 @@ pub(crate) fn open_read_only(db: &Path) -> Result<Connection, StoreError> {
 }
 
 /// The form of `path` handed to SQLite: absolute, and `\\?\`-prefixed on Windows so that
-/// roots deeper than `MAX_PATH` work (spec §10.1). SQLite's Windows layer is not long-path
+/// roots deeper than `MAX_PATH` work (spec §13.4). SQLite's Windows layer is not long-path
 /// aware by itself. SQLite takes file names as UTF-8, so the path must be valid Unicode.
 pub(crate) fn sqlite_path(path: &Path) -> Result<PathBuf, StoreError> {
     let safe = long_path_safe(path)?;

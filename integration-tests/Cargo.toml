@@ -43,14 +43,13 @@ windows = { workspace = true, features = [
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["process"] }
 
-# A client in a process of its own, driven by a `ClientScript`. It may start the daemon, so
-# its `main` begins with `broker_helper_main` (spec §6.7).
+# A client in a process of its own, driven by a `ClientScript`. It may start the daemon.
 [[bin]]
 name = "it-client"
 path = "src/bin/it_client.rs"
 
-# The scenarios start the daemon the way a launcher does, which needs a `main` that calls
-# `broker_helper_main` first; a libtest `main` cannot do that.
+# The scenarios run under a `main` of their own (`runner`): it asks daemons that a killed
+# earlier run left behind to stop before the first scenario, and bounds every scenario.
 [[test]]
 name = "scenarios"
 harness = false

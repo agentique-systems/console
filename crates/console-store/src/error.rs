@@ -1,9 +1,13 @@
 //! Errors of the durable store (spec §10).
+//!
+//! No message carries terminal output, command text, or any other content of a cell or line
+//! (spec §12.2): they name entities by ID and constraints by name.
 
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use console_domain::output::OutputSource;
 use console_platform::fs::FsError;
 
 use crate::BlobId;
@@ -12,11 +16,21 @@ use crate::BlobId;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum StoreError {
-    /// SQLite reported an error.
+    /// SQLite reported an error other than a refused constraint.
     #[error("database error: {0}")]
-    Sqlite(#[from] rusqlite::Error),
+    Sqlite(rusqlite::Error),
 
-    /// An atomic publish, private create, or retried delete failed (spec §10.1).
+    /// The database refused a write: a foreign key, a uniqueness or check constraint, or one of
+    /// the schema's triggers (a revision that does not increase, a finished run that would
+    /// change, a second live kernel session for a surface, …). The transaction is unusable and
+    /// should be dropped, which rolls it back.
+    #[error("the database refused the change: {reason}")]
+    Constraint {
+        /// SQLite's message: the constraint or trigger, never a stored value.
+        reason: String,
+    },
+
+    /// An atomic publish, private create, or retried delete failed (spec §10.2).
     #[error(transparent)]
     Fs(#[from] FsError),
 
@@ -40,16 +54,16 @@ pub enum StoreError {
     },
 
     /// The store root is inside a WSL2 distribution. The store always lives on the host file
-    /// system and is never accessed over `\\wsl.localhost` (spec §10.1).
+    /// system and is never accessed over `\\wsl.localhost` (spec §13.4).
     #[error("the store cannot live inside a WSL distribution: {}", .path.display())]
     WslLocation {
         /// The rejected root.
         path: PathBuf,
     },
 
-    /// One of the store's own directories (`db/`, `blobs/`, `blobs/tmp/`, `backups/`) already
-    /// exists and is accessible to someone other than the current user. The store neither
-    /// repairs nor uses such a directory (spec §10.4); nothing was created inside it.
+    /// One of the store's own directories already exists and is accessible to someone other
+    /// than the current user. The store neither repairs nor uses such a directory (spec
+    /// §10.5); nothing was created inside it.
     #[error("{} already exists and is not private to the current user", .path.display())]
     NotPrivate {
         /// The directory that was refused.
@@ -123,9 +137,9 @@ pub enum StoreError {
         reason: String,
     },
 
-    /// A row exists but its file does not. The store never produces this state (spec §10.1);
-    /// it means something outside the store removed the file, or a backup was restored that
-    /// predates a deletion.
+    /// A blob row exists but its file does not. The store never produces this state (spec
+    /// §10.2); it means something outside the store removed the file, or a backup was
+    /// restored that predates a deletion.
     #[error("blob {id} is recorded but its file is missing")]
     BlobMissing {
         /// The affected blob.
@@ -141,10 +155,126 @@ pub enum StoreError {
         reason: Corruption,
     },
 
+    /// An operation of this transaction failed and its changes could not be undone, so the
+    /// transaction refuses further operations and its commit. Drop it, which rolls it back,
+    /// and start again.
+    #[error("the transaction failed and cannot be used or committed")]
+    TxnFailed,
+
+    /// The caller's revision (or a document delta's sequence number) is not the stored one
+    /// (spec §3.9, §7.3 `StaleRevision`). Nothing was written.
+    #[error("stale revision: expected {expected}, stored {actual}")]
+    Stale {
+        /// The revision the caller based its change on.
+        expected: u64,
+        /// The stored revision.
+        actual: u64,
+    },
+
+    /// The entity does not exist.
+    #[error("{what} {id} not found")]
+    NotFound {
+        /// The kind of entity.
+        what: &'static str,
+        /// Its ID.
+        id: String,
+    },
+
+    /// A value was refused before anything was written: it breaks a rule of the store or of
+    /// the domain that the database cannot check itself.
+    #[error("invalid {what}: {reason}")]
+    Invalid {
+        /// The kind of value.
+        what: &'static str,
+        /// What is wrong with it.
+        reason: String,
+    },
+
+    /// A stored record does not decode into a valid domain value. Something outside the store
+    /// changed the database.
+    #[error("stored {what} is corrupt: {reason}")]
+    Corrupt {
+        /// The kind of record.
+        what: &'static str,
+        /// What is wrong with it.
+        reason: String,
+    },
+
+    /// A chunk row exists but its file does not. The store never produces this state (spec
+    /// §10.2: "metadata never points to a missing chunk").
+    #[error("output chunk {seq} of {stream:?} is recorded but its file is missing")]
+    ChunkMissing {
+        /// The stream.
+        stream: OutputSource,
+        /// The chunk's number in the stream.
+        seq: u64,
+    },
+
+    /// A chunk file does not match its row or fails its checksum.
+    #[error("output chunk {seq} of {stream:?} is corrupt: {reason}")]
+    ChunkCorrupt {
+        /// The stream.
+        stream: OutputSource,
+        /// The chunk's number in the stream.
+        seq: u64,
+        /// What is wrong with it.
+        reason: &'static str,
+    },
+
+    /// Appending would make the writer hold more unflushed output than its budget (spec
+    /// §10.3: 1 MB per kernel session). Nothing was appended: publish first.
+    #[error("output writer holds {pending} unflushed bytes; the budget is {budget}")]
+    WriterFull {
+        /// Encoded bytes of the lines held now.
+        pending: u64,
+        /// The budget.
+        budget: u64,
+    },
+
+    /// Lines were offered with a gap before them: line indexes are contiguous (spec §7.4).
+    #[error("expected output line {expected}, got {got}")]
+    OutputGap {
+        /// The index of the next line.
+        expected: u64,
+        /// The index offered.
+        got: u64,
+    },
+
+    /// The stream takes no lines: its run is not running, or its output cell is sealed
+    /// (spec P-06, §7.4: "a finished run never gains lines").
+    #[error("output stream {stream:?} takes no lines")]
+    OutputClosed {
+        /// The stream.
+        stream: OutputSource,
+    },
+
+    /// Another writer published to this stream since this writer was created. Nothing was
+    /// written; create a new writer.
+    #[error("another writer published to {stream:?}")]
+    StaleWriter {
+        /// The stream.
+        stream: OutputSource,
+    },
+
     /// A test-only injected crash.
     #[cfg(test)]
     #[error("failpoint {0:?}")]
     Failpoint(crate::store::Failpoint),
+}
+
+/// SQLite's refusals of a constraint become [`StoreError::Constraint`]; everything else is
+/// [`StoreError::Sqlite`].
+impl From<rusqlite::Error> for StoreError {
+    fn from(err: rusqlite::Error) -> Self {
+        if err.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation) {
+            let reason = match &err {
+                rusqlite::Error::SqliteFailure(_, Some(message)) => message.clone(),
+                other => other.to_string(),
+            };
+            return StoreError::Constraint { reason };
+        }
+        StoreError::Sqlite(err)
+    }
 }
 
 /// How a blob file differs from what its row promises.
@@ -175,6 +305,18 @@ impl fmt::Display for Corruption {
 impl StoreError {
     pub(crate) fn io(op: &'static str, path: &Path, source: io::Error) -> Self {
         StoreError::Io { op, path: path.to_path_buf(), source }
+    }
+
+    pub(crate) fn not_found(what: &'static str, id: impl fmt::Display) -> Self {
+        StoreError::NotFound { what, id: id.to_string() }
+    }
+
+    pub(crate) fn invalid(what: &'static str, reason: impl fmt::Display) -> Self {
+        StoreError::Invalid { what, reason: reason.to_string() }
+    }
+
+    pub(crate) fn corrupt(what: &'static str, reason: impl fmt::Display) -> Self {
+        StoreError::Corrupt { what, reason: reason.to_string() }
     }
 
     /// Maps SQLite's "database is locked" answers to [`StoreError::Busy`] for `db`.

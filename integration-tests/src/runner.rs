@@ -1,10 +1,10 @@
-//! The `main` of a test executable whose scenarios may start the daemon (spec §6.7).
+//! The `main` of a test executable whose scenarios may start the daemon (spec §6.8).
 //!
-//! `console_client`'s autostart calls `spawn_detached`, and every executable that does must
-//! call `broker_helper_main` first thing in `main`. A libtest `main` cannot, so such a test
-//! target sets `harness = false` and calls [`main`], which implements the part of the libtest
-//! command line that `cargo test` and `cargo-nextest` rely on: `--list --format terse`,
-//! `--ignored`, name filters, and `--exact <name>`.
+//! Before the first scenario it asks daemons that a killed earlier run left behind to stop,
+//! and it says when a scenario runs longer than its bound. A libtest `main` does neither, so
+//! such a test target sets `harness = false` and calls [`main`], which implements the part of
+//! the libtest command line that `cargo test` and `cargo-nextest` rely on:
+//! `--list --format terse`, `--ignored`, name filters, and `--exact <name>`.
 
 use std::panic::{UnwindSafe, catch_unwind};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -70,14 +70,9 @@ fn select<'a>(names: &[&'a str], args: &[String]) -> Vec<&'a str> {
 
 /// Runs the scenarios the command line selects and exits. Never returns.
 ///
-/// First it does what every Console launcher does first (spec §6.7; WP M0-02): if this
-/// process was started as the broker helper, it does that job and exits. Before the first
-/// scenario it asks daemons that a killed earlier run left behind to stop
+/// Before the first scenario it asks daemons that a killed earlier run left behind to stop
 /// ([`sweep_leftovers`]).
 pub fn main(scenarios: &[Scenario]) -> ! {
-    if let Some(code) = console_platform::spawn::broker_helper_main() {
-        std::process::exit(code);
-    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let names: Vec<&str> = scenarios.iter().map(|(name, _)| *name).collect();
     let selected = select(&names, &args);
