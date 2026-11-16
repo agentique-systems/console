@@ -3,20 +3,25 @@
 Spec: `docs/spec/Console_Specification_v2.0.md`. Rules for workers: `docs/progress/wp/COMMON.md`.
 History of the earlier architecture (spec v1.2): `docs/progress/archive-v1/` (removed at M0 exit).
 
-## Paused 2026-11-15 ≈21:20 UTC (human's request) — resume here
+## Paused 2026-11-16 evening (human's request) — resume here
 
-Nothing is running: no agents, no local processes, no EC2 instances or spot requests in any
-region. Nothing new was started after the pause request. Next, in order:
-1. M0-03: re-review of fix round 1 (same reviewer), then merge; announce `cargo xtask remote`.
-2. M0-08: re-review of fix round 1 (same reviewer), then merge; Linux run on EC2.
-3. Spike K (M0-04): resume for Linux bash/zsh/fish/pwsh and EC2 Windows (Restricted/AllSigned,
-   oh-my-posh, PSReadLine options); switch to C-2.0 `RunId`/level; independent review; merge.
-4. Spike V (M0-05): resume for Linux and `perf` of the styled path; independent FFI review;
-   merge; remove `alacritty_terminal`.
-5. Spike E part 1 (M0-06) follow-ups: kernel suite through both ConPTY builds; EC2 in-box run.
-6. Dispatch M0-09 (daemon and client core). Brief Spike H, Spike I with an EC2 desktop session,
-   `cargo xtask ci` on EC2, benchmark harness, fresh-machine check; write the §19.1 ADRs.
-7. Put open questions 2 and 3 (spec clarifications and Spike K's spec changes) to the human.
+Nothing new started after the pause request; Spike V's final round (round 5) was allowed to
+finish, then EC2 was swept. Pace: the human asked about weekly Claude usage — prefer Sonnet for
+routine work, 2–3 agents at a time, small fix rounds without full re-review. Next, in order:
+1. Spike V (M0-05): lead check of round 5, merge; then a Sonnet WP to remove
+   `alacritty_terminal` (D-03 decided: libghostty-vt).
+2. Dispatch Spike H (M0-10, brief ready) once V is merged.
+3. Spike E part 1 follow-up: kernel contract suite through pinned and in-box ConPTY (needs this
+   PC for the pinned build; keep it small for memory).
+4. Infra follow-ups (one Sonnet WP): pinned ConPTY in the Windows image; a `remote run` mode
+   that runs `cargo-nextest` outside cargo's job; GPUI's Linux libraries in the Linux image;
+   procenv identity variables from system sources; M0-03 review follow-ups.
+5. Spike I (text input, IME) with an EC2 Windows desktop session; benchmark harness;
+   `cargo xtask ci` on EC2; fresh-machine check (M0 exit); write the §19.1 ADRs.
+6. Ask the human: open questions 2 and 3 (spec clarifications, Spike K's spec changes incl. Git
+   Bash at Prompt level and fish pending); rust-analyzer ignoring `.claude/worktrees`.
+
+## Paused 2026-11-15 ≈21:20 UTC (earlier pause; resolved)
 
 ## Milestone
 
