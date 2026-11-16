@@ -628,6 +628,40 @@ pub fn incomplete_and_empty_text(shell: &Shell, backend: &PtyBackend) {
         incomplete.exit,
         incomplete.text().trim()
     );
+    // Round 6: a trailing `&&` (POSIX shells; Windows PowerShell has no `&&`).
+    if !matches!(shell.kind, ShellKind::Pwsh | ShellKind::WindowsPowerShell) {
+        let and = kernel.run("echo ck-incomplete-and &&");
+        assert!(matches!(and.exit, Some(code) if code != 0), "{:?}: {}", and.exit, and.text());
+        assert!(!and.text().contains("ck-incomplete-and"), "it ran: {}", and.text());
+    }
+    // Round 6: an unterminated here-document (PowerShell: here-string; fish has none).
+    let heredoc = match shell.kind {
+        ShellKind::Pwsh | ShellKind::WindowsPowerShell => {
+            Some("Write-Output @'\nck-incomplete-heredoc")
+        }
+        ShellKind::Bash | ShellKind::Zsh => Some("cat <<CKEOF\nck-incomplete-heredoc"),
+        ShellKind::Fish => None,
+    };
+    if let Some(text) = heredoc {
+        let run = kernel.run(text);
+        eprintln!(
+            "{:?} unterminated here-document: exit {:?}, output {:?}",
+            shell.kind,
+            run.exit,
+            run.text().trim()
+        );
+        if shell.kind == ShellKind::Bash {
+            // bash's eval reads an unterminated here-document to the end of the text (with a
+            // warning) and runs it; typed at a prompt bash would wait for the delimiter (K.md).
+            // Nothing of the kernel's own may end up in it.
+            assert_eq!(run.exit, Some(0), "{}", run.text());
+            assert!(run.text().contains("ck-incomplete-heredoc"), "{}", run.text());
+            assert!(!run.text().contains("__ck"), "{}", run.text());
+        } else {
+            assert!(matches!(run.exit, Some(code) if code != 0), "{:?}: {}", run.exit, run.text());
+            assert!(!run.text().contains("ck-incomplete-heredoc"), "it ran: {}", run.text());
+        }
+    }
     for word in ["ck-after", "ck-again"] {
         let after = kernel.run(&dialect.echo(word));
         assert_eq!(after.exit, Some(0), "{}", printable(&after.output));
@@ -908,6 +942,19 @@ pub fn user_hook_output_belongs_to_the_run(shell: &Shell, backend: &PtyBackend) 
     }
     let gap = between(&kernel, &first, &second);
     assert!(gap.trim().is_empty(), "visible between runs: {gap:?}");
+    if shell.kind == ShellKind::Zsh {
+        // Round 6: a run hooks zle-line-finish through add-zle-hook-widget, whose dispatcher
+        // wraps the widget it found (the kernel's); the kernel's widget then calls the
+        // dispatcher, which calls the kernel's widget again. Once per call, and runs go on.
+        let hooked = kernel.run(
+            "autoload -Uz add-zle-hook-widget; ck_finish() { :; }; add-zle-hook-widget line-finish ck_finish",
+        );
+        assert_eq!(hooked.exit, Some(0), "{}", hooked.text());
+        for word in ["ck-after-hook-widget", "ck-again-hook-widget"] {
+            assert_contains(&kernel.run(&dialect.echo(word)), word);
+        }
+        assert_contains(&kernel.run("!!"), "ck-again-hook-widget");
+    }
 }
 
 /// Review item 6: a run that sets the prompt (a theme's init does) never makes the prompt

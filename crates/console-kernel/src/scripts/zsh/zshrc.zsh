@@ -91,11 +91,12 @@ if [[ -n $__ck_hello_token ]]; then
     trap '' INT
     local line junk n
     local -a f
-    if [[ -n $PREBUFFER && -n $__ck_running ]]; then
-      # The run's text was incomplete (an open block or quote): zsh accepted it into its
-      # continuation buffer instead of running it, and would append the next run to it. End
-      # that run here, status 1, and throw the buffer away (send-break returns to a new
-      # command line, which runs this widget again).
+    if [[ -n $__ck_running ]]; then
+      # A run is still in progress, yet zsh asks for a line: its text was incomplete (an open
+      # block, quote, or here-document). precmd ends every run that ran, so nothing else
+      # brings zsh back here first. zsh would append the next run to it: end that run here,
+      # status 1, and throw the buffer away (send-break returns to a new command line, which
+      # runs this widget again).
       print -rn -- $'\e]7711;O;'"$__ck_run_id;$__ck_run_token"$'\e\\'
       print -r -- 'zsh: incomplete input'
       print -rn -- $'\e]7711;E;'"$__ck_run_id;$__ck_run_token;1"$'\e\\'
@@ -177,6 +178,10 @@ if [[ -n $__ck_hello_token ]]; then
   # precmd function puts the user's setting back. Neither function uses localoptions, so the
   # change stays (the kernel's other functions restore every option they change).
   __ck_line_finish() {
+    # The user's widget may itself call this one (a framework that was loaded again, or
+    # add-zle-hook-widget, wraps the widget it found, which was this one): once per call.
+    (( ${__ck_in_finish:-0} )) && return 0
+    local __ck_in_finish=1
     if [[ -n $__ck_running && -o histverify ]]; then
       __ck_histverify=1
       unsetopt histverify

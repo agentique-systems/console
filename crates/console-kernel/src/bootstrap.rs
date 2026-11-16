@@ -316,41 +316,151 @@ mod tests {
         }
     }
 
-    /// The Windows text carries no POSIX code, and neither text uses a word that PowerShell's
-    /// script-block logging reports as suspicious (event 4104, level Warning: a subset of the
-    /// list in PowerShell's `ScriptBlock` source, the words such code could plausibly use).
+    /// Each platform's text has exactly one of the two channel sections (a mistyped section
+    /// marker would leave a section in both), the Windows text carries no POSIX code, and
+    /// neither text contains a word that PowerShell's script-block logging reports as suspicious
+    /// (event 4104, level Warning): PowerShell's whole list (`s_signatures` in its
+    /// `CompiledScriptBlock.cs`), compared as PowerShell does, ignoring case, anywhere in the text.
     #[test]
     fn each_platform_gets_its_own_text_without_suspicious_words() {
         let windows = powershell_text(true);
         let posix = powershell_text(false);
+        for text in [&windows, &posix] {
+            assert_eq!(text.matches("$in = ").count(), 1, "{text}");
+            assert_eq!(text.matches("$out = ").count(), 1, "{text}");
+        }
         assert!(!windows.contains("/dev/fd") && !windows.contains("FileStream"), "{windows}");
         assert!(posix.contains("/dev/fd"));
         for text in [&windows, &posix] {
-            for word in [
-                "IntPtr",
-                "DangerousGetHandle",
-                "SetHandleAsInvalid",
-                "Marshal",
-                "InteropServices",
-                "Add-Type",
-                "DllImport",
-                "kernel32",
-                "GetMethod",
-                "GetField",
-                "BindingFlags",
-                "NonPublic",
-                "Cryptography",
-                "MemoryStream",
-                "Base64String",
-                "CloseHandle",
-                "OpenProcess",
-                "GetProcAddress",
-                "LoadLibrary",
-            ] {
-                assert!(!text.contains(word), "{word}");
+            let text = text.to_ascii_lowercase();
+            for word in SUSPICIOUS {
+                assert!(!text.contains(&word.to_ascii_lowercase()), "{word}");
             }
         }
     }
+
+    /// PowerShell's list of suspicious script-block content (`CompiledScriptBlock.cs`).
+    const SUSPICIOUS: &[&str] = &[
+        "Add-Type",
+        "DllImport",
+        "DefineDynamicAssembly",
+        "DefineDynamicModule",
+        "DefineType",
+        "DefineConstructor",
+        "CreateType",
+        "DefineLiteral",
+        "DefineEnum",
+        "DefineField",
+        "ILGenerator",
+        "Emit",
+        "UnverifiableCodeAttribute",
+        "DefinePInvokeMethod",
+        "GetTypes",
+        "GetAssemblies",
+        "Methods",
+        "Properties",
+        "GetConstructor",
+        "GetConstructors",
+        "GetDefaultMembers",
+        "GetEvent",
+        "GetEvents",
+        "GetField",
+        "GetFields",
+        "GetInterface",
+        "GetInterfaceMap",
+        "GetInterfaces",
+        "GetMember",
+        "GetMembers",
+        "GetMethod",
+        "GetMethods",
+        "GetNestedType",
+        "GetNestedTypes",
+        "GetProperties",
+        "GetProperty",
+        "InvokeMember",
+        "MakeArrayType",
+        "MakeByRefType",
+        "MakeGenericType",
+        "MakePointerType",
+        "DeclaringMethod",
+        "DeclaringType",
+        "ReflectedType",
+        "TypeHandle",
+        "TypeInitializer",
+        "UnderlyingSystemType",
+        "InteropServices",
+        "Marshal",
+        "AllocHGlobal",
+        "PtrToStructure",
+        "StructureToPtr",
+        "FreeHGlobal",
+        "IntPtr",
+        "MemoryStream",
+        "DeflateStream",
+        "FromBase64String",
+        "EncodedCommand",
+        "Bypass",
+        "ToBase64String",
+        "ExpandString",
+        "GetPowerShell",
+        "OpenProcess",
+        "VirtualAlloc",
+        "VirtualFree",
+        "WriteProcessMemory",
+        "CreateUserThread",
+        "CloseHandle",
+        "GetDelegateForFunctionPointer",
+        "kernel32",
+        "CreateThread",
+        "memcpy",
+        "LoadLibrary",
+        "GetModuleHandle",
+        "GetProcAddress",
+        "VirtualProtect",
+        "FreeLibrary",
+        "ReadProcessMemory",
+        "CreateRemoteThread",
+        "AdjustTokenPrivileges",
+        "WriteByte",
+        "WriteInt32",
+        "OpenThreadToken",
+        "PtrToString",
+        "ZeroFreeGlobalAllocUnicode",
+        "OpenProcessToken",
+        "GetTokenInformation",
+        "SetThreadToken",
+        "ImpersonateLoggedOnUser",
+        "RevertToSelf",
+        "GetLogonSessionData",
+        "CreateProcessWithToken",
+        "DuplicateTokenEx",
+        "OpenWindowStation",
+        "OpenDesktop",
+        "MiniDumpWriteDump",
+        "AddSecurityPackage",
+        "EnumerateSecurityPackages",
+        "GetProcessHandle",
+        "DangerousGetHandle",
+        "CryptoServiceProvider",
+        "Cryptography",
+        "RijndaelManaged",
+        "SHA1Managed",
+        "CryptoStream",
+        "CreateEncryptor",
+        "CreateDecryptor",
+        "TransformFinalBlock",
+        "DeviceIoControl",
+        "SetInformationProcess",
+        "PasswordDeriveBytes",
+        "GetAsyncKeyState",
+        "GetKeyboardState",
+        "GetForegroundWindow",
+        "BindingFlags",
+        "NonPublic",
+        "ScriptBlockLogging",
+        "LogPipelineExecutionDetails",
+        "ProtectedEventLogging",
+    ];
 
     #[test]
     fn user_arguments_that_would_replace_the_loop_are_refused() {

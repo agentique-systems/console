@@ -674,6 +674,26 @@ output.** Further, on the builder:
   run before it (at `242cff2`) found the second errexit cause (round 5, item 2). M-05 p50 /
   p95: bash 1.66 / 2.39 ms, zsh 0.29 / 0.35 ms, fish 3.2 / 3.3 ms, pwsh 0.74 / 3.8 ms.
 
+## Round 6
+
+1. **bash, the status line:** the last line that keeps a run's status (`__ck_rc=$?`) completed
+   unfinished text (`echo a &&`, `make ||`, `ls |` ran their first part) and was swallowed by an
+   unterminated here-document. It is now added only under errexit, and not when the text (its
+   trailing blanks removed) ends in `&&`, `||`, `|`, `|&` or a backslash, or contains `<<`; such
+   text fails as incomplete (`eval`: syntax error, status 2) or runs as bash's `eval` runs it.
+   An unterminated here-document is not a syntax error for `eval`: bash reads it to the end of
+   the text (with a warning) and runs it (Known differences). Tests: `echo ck-incomplete-and &&`
+   and an unterminated here-document in `incomplete_and_empty_text`.
+2. **zsh, `zle-line-finish` recursion:** the kernel's widget calls a user widget that may itself
+   call the kernel's (`add-zle-hook-widget line-finish …` or a framework loaded again in a run
+   wraps the widget it finds). The kernel's widget now runs once per call. Test: a run that uses
+   `add-zle-hook-widget`, then runs and `!!`. Also: zsh's incomplete check is now "a run is
+   still in progress when zsh asks for a line", which also covers an unterminated here-document
+   (zsh may continue it without `PREBUFFER`).
+3. **The word-list test** uses PowerShell's whole list (119 words, compared ignoring case and
+   anywhere in the text, as PowerShell does) and asserts that each platform's text sets `$in`
+   and `$out` exactly once (a mistyped section marker would leave a section in both texts).
+
 ## Known differences from typing at a prompt
 
 * **PowerShell:** a run that replaces `prompt` ends without an exit status once; the debugger's
@@ -702,14 +722,21 @@ output.** Further, on the builder:
   ("[1]+ Done") inside the loop was not observed (no test; EC2).
 * **zsh:** incomplete text ends with exit 1; no `complete` (item 11); ZLE's display of the
   command line lies between the start and the output marker (a host shows it as the command);
-  type-ahead that ZLE already read is dropped too.
+  type-ahead that ZLE already read is dropped too; the first `precmd` function turns
+  `HIST_VERIFY` back on if it was on when the run was accepted, even if the run itself turned
+  it off.
 * **fish:** incomplete text ends with exit 1; no `add-history` before fish 4; the inherited
   descriptors reach every program fish starts (gap, pinned); type-ahead is dropped only where
   GNU `dd` exists (Linux), and a partly typed line is replaced by the run; the terminal must
   answer `CSI 5 n`; fish's display of the command line lies between the start and the output
   marker.
 * **PowerShell on Linux:** a program a profile starts keeps the channel's descriptors (no
-  rebind on POSIX; gap, pinned).
+  rebind on POSIX; gap, pinned). A number in `CONSOLE_KERNEL_CHANNEL` that is not a pipe of
+  the right direction makes the kernel give up (PowerShell then runs as an ordinary shell), and
+  the descriptor with that number is closed later, when .NET finalises the handle it wrapped;
+  only a wrong variable leads there (the host sets it).
+* **bash, here-documents:** an unterminated here-document runs (bash's `eval` reads it to the end
+  of the text, with a warning); typed at a prompt, bash would wait for the delimiter.
 
 ## Deviations from the spec text (proposed for the spec and the ADR)
 

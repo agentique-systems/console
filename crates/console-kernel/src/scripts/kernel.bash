@@ -385,15 +385,19 @@ __ck_next() {
         else
           __ck_pre="__ck_status $__ck_last; "
         fi
-        # The run's status is kept by a last line of the kernel's own, so that the eval itself
-        # ends with 0: under errexit a non-zero status of the eval would end the shell even
-        # when the failing command was one errexit ignores (`! true`), which typed at a prompt
-        # does not. A real failure still ends the shell under errexit, as typed. (Not after a
-        # text that ends in a backslash, which would join the line to it.)
-        if [[ $__ck_text == *\\ ]]; then
-          __ck_post=
-        else
-          __ck_post=$'\n''__ck_rc=$?'
+        # Under errexit the run's status is kept by a last line of the kernel's own, so that
+        # the eval itself ends with 0: errexit judges the eval by its status and would end the
+        # shell even when the failing command was one errexit ignores (`! true`), which typed
+        # at a prompt does not. A real failure still ends the shell, as typed. Only under
+        # errexit, and not after text that the line would complete or be swallowed by (a
+        # trailing `&&`, `||`, `|`, `|&` or backslash, or a here-document): such text is left
+        # to fail as incomplete, or to run as bash's eval runs it.
+        __ck_post=
+        if [[ $__ck_user_flags == *e* ]]; then
+          builtin local tail="${__ck_text%"${__ck_text##*[![:space:]]}"}"
+          if [[ $tail != *'&&' && $tail != *'|' && $tail != *'|&' && $tail != *\\ && $__ck_text != *'<<'* ]]; then
+            __ck_post=$'\n''__ck_rc=$?'
+          fi
         fi
         __ck_rc=
         builtin return 0
