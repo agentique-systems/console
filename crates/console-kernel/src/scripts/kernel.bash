@@ -122,32 +122,25 @@ __ck_discard() {
   done
 }
 
-# Runs the user's own PROMPT_COMMAND entries with $? set to the status of the run. Called
-# with the channel closed (`62<&- 63>&-`), like every call into the user's code.
-__ck_user_hooks() {
-  builtin local __ck_entry
-  for __ck_entry in "${__ck_user_pc[@]}"; do
-    __ck_status "$1"
-    builtin eval -- "$__ck_entry"
-  done
-}
-
 # PROMPT_COMMAND is the loop first, then the user's entries. bash never reaches the entries
-# (the loop does not return; the kernel runs them itself, __ck_hooks), but user code sees them
-# and may change them, as typed commands and prompt frameworks do (bash-preexec rebuilds
-# PROMPT_COMMAND from its first prompt; starship keeps the old value and evaluates it from its
-# own hook, where the loop's text does nothing: it runs only at the top level). This takes
-# PROMPT_COMMAND as user code left it: its entries without the loop's text become
-# __ck_user_pc, and PROMPT_COMMAND is put back in that form (an array stays an array).
+# (the loop does not return; it runs them itself, at the top level, see the loop), but user
+# code sees them and may change them, as typed commands and prompt frameworks do
+# (bash-preexec rebuilds PROMPT_COMMAND from its first prompt; starship keeps the old value
+# and evaluates it from its own hook, where the loop's text does nothing: it runs only at the
+# top level). This takes PROMPT_COMMAND as user code left it: its entries without the loop's
+# text become __ck_user_pc, and PROMPT_COMMAND is put back in that form (an array stays an
+# array). Called at the top level too, so with its own options (nothing exported, nounset off).
 __ck_keep_loop() {
+  builtin local -
+  builtin set +a +u
   builtin local -a now kept
   builtin local entry
+  now=() kept=()
   if [[ $(builtin declare -p PROMPT_COMMAND 2>/dev/null) == 'declare -a'* ]]; then
     now=("${PROMPT_COMMAND[@]}")
   elif [[ -n ${PROMPT_COMMAND+x} ]]; then
     now=("$PROMPT_COMMAND")
   fi
-  kept=()
   for entry in "${now[@]}"; do
     entry=${entry//"$__ck_loop"/}
     # What was joined to the loop with a separator starts with it now.
@@ -174,24 +167,35 @@ __ck_keep_loop() {
 #
 # bash scopes the DEBUG trap to functions: a function entered while it is set does not see it,
 # and what the function does to it is undone on return. So it is read and removed only at the
-# top level (in the loop) or in a function entered without it (after a callee set it).
+# top level (in the loop).
+#
+# Options. Inside __ck_next the kernel turns allexport and nounset off (`local -`); calls into
+# user code from there (completion, prompt expansion) get the user's back (__ck_opts_user).
+# At the top level (runs, hooks) the options are the user's own and are never changed.
 
-# Gives the user's code the user's SIGINT disposition, and the user's allexport and nounset,
-# which the kernel turns off for its own code (__ck_next).
+# Gives the user's code the user's SIGINT disposition.
 __ck_int_user() {
   if [[ -n $__ck_user_int ]]; then builtin eval -- "$__ck_user_int"; else builtin trap - INT; fi
-  if [[ $__ck_user_flags == *a* ]]; then builtin set -a; fi
-  if [[ $__ck_user_flags == *u* ]]; then builtin set -u; fi
   __ck_in_user=1
 }
 
-# Back to the kernel's code (only ever inside __ck_next, whose `local -` restores the options):
-# keeps the disposition the user's code left as the user's, and ignores SIGINT.
+# Back to the kernel's code: keeps the disposition the user's code left as the user's, and
+# ignores SIGINT.
 __ck_int_kernel() {
-  if [[ -n $__ck_in_user ]]; then __ck_user_int=$(builtin trap -p INT); fi
+  builtin local -
+  builtin set +a
+  if [[ -n ${__ck_in_user-} ]]; then __ck_user_int=$(builtin trap -p INT); fi
   builtin trap '' INT
-  builtin set +a +u
   __ck_in_user=
+}
+
+# Inside __ck_next only: the user's allexport and nounset for a call into user code, and back.
+__ck_opts_user() {
+  if [[ $__ck_user_flags == *a* ]]; then builtin set -a; fi
+  if [[ $__ck_user_flags == *u* ]]; then builtin set -u; fi
+}
+__ck_opts_kernel() {
+  builtin set +a +u
 }
 
 # Puts the user's DEBUG trap in place for a run (as the last thing before the run's text).
@@ -199,41 +203,44 @@ __ck_debug_on() {
   if [[ -n $__ck_user_debug ]]; then builtin eval -- "$__ck_user_debug"; fi
 }
 
-# Called in the loop right after the top-level part of the guard, which ignored SIGINT and
-# took the DEBUG trap into __ck_t: after a run, that trap is the user's (also when the run
-# removed it); otherwise only a trap that a hook or completion function set is.
+# The guard, first thing in the loop after a run (and after a `break` or Ctrl-C left it): the
+# run's status, SIGINT ignored again (the user's disposition kept).
 __ck_guard() {
+  builtin local -
+  builtin set +a +u
+  __ck_last=$1
+  __ck_int_kernel
+}
+
+# After the top level of the loop took the DEBUG trap into __ck_t and removed it: after a run,
+# that trap is the user's (also when the run removed it); otherwise only a trap that user code
+# set is (a hook: bash-preexec installs its own from its first prompt).
+__ck_guard_debug() {
+  builtin local -
+  builtin set +a +u
   if [[ $__ck_running == 1 || -n $__ck_t ]]; then __ck_user_debug=$__ck_t; fi
-  __ck_t=
+  builtin unset __ck_t __ck_entry __bp_inside_preexec
 }
 
-# Runs the user's PROMPT_COMMAND entries with $? set to $1, as user code: channel closed, the
-# user's SIGINT disposition. A hook may set a DEBUG trap (bash-preexec installs its own from its
-# first prompt): it is taken as the user's and removed before any command of the kernel runs.
-__ck_hooks() {
-  __ck_keep_loop
-  {
-    __ck_int_user
-    __ck_user_hooks "$1"
-    __ck_int_kernel
-    __ck_t=$(builtin trap -p DEBUG)
-    builtin trap - DEBUG
-  } 62<&- 63>&-
-  if [[ -n $__ck_t ]]; then __ck_user_debug=$__ck_t; fi
-  __ck_t=
-  __ck_keep_loop
-}
-
-# Ends the run in progress with status $1: the user's prompt hooks (their output belongs to
-# the run, as it would appear before the next prompt), then the end marker, then the run state.
-# A Ctrl-C in the hooks re-enters the loop, which comes back here: the hooks do not run again
-# and the end marker carries the run's status.
-__ck_finish() {
+# Whether the user's prompt hooks are due: after a run (once: a Ctrl-C in the hooks re-enters
+# the loop, which then goes on to the end marker), and before hello. Takes PROMPT_COMMAND's
+# entries as user code left them.
+__ck_hooks_due() {
+  builtin local -
+  builtin set +a +u
   if [[ $__ck_running == 1 ]]; then
     __ck_running=2
-    __ck_finish_status=$1
-    __ck_hooks "$1"
+    __ck_finish_status=$__ck_last
+  elif [[ -n $__ck_running || -n $__ck_said_hello ]]; then
+    builtin return 1
   fi
+  __ck_hook_status=$__ck_last
+  __ck_keep_loop
+}
+
+# Ends the run in progress (its prompt hooks have run, at the top level of the loop): the end
+# marker, then `finished`, then the run state.
+__ck_finish() {
   builtin printf '\033]7711;E;%s;%s;%s\033\\' "$__ck_run_id" "$__ck_run_token" "$__ck_finish_status"
   if [[ -z $__ck_reported ]]; then
     __ck_reported=1
@@ -279,7 +286,7 @@ __ck_complete() {
   builtin local req="$1" before after
   __ck_dec "$2"; before=$__ck_d
   __ck_dec "$3"; after=$__ck_d
-  { __ck_int_user; __ck_completions "$before" "$after"; __ck_int_kernel; } 62<&- 63>&-
+  { __ck_int_user; __ck_opts_user; __ck_completions "$before" "$after"; __ck_opts_kernel; __ck_int_kernel; } 62<&- 63>&-
   __ck_enc "$__ck_cur"
   builtin local reply="completions $req $__ck_e" item
   for item in "${COMPREPLY[@]}"; do
@@ -341,7 +348,7 @@ __ck_begin() {
 # program the run starts (spec 4.4 item 8). The variables are also unexported explicitly, in
 # case a run exported them. `set -u` (nounset) is off too: an expansion error in the kernel's
 # own code would end the loop (bash would then read the terminal). Calls into user code get
-# the user's options back (__ck_int_user).
+# the user's options back (__ck_opts_user).
 __ck_next() {
   __ck_user_flags=$-
   builtin local - line
@@ -349,10 +356,8 @@ __ck_next() {
   builtin set +a +u
   builtin unset __ck_failed
   if [[ -n $__ck_running ]]; then
-    __ck_finish "$__ck_last"
+    __ck_finish
   elif [[ -z $__ck_said_hello ]]; then
-    __ck_hooks "$__ck_last"
-    __ck_keep_loop
     __ck_said_hello=1
     __ck_enc "$BASH_VERSION"
     __ck_send "hello k0 bash $__ck_e full complete,add-history,render-prompt $$"
@@ -385,7 +390,7 @@ __ck_next() {
         builtin history -s -- "$__ck_d"
         ;;
       render-prompt)
-        { __ck_int_user; __ck_render; __ck_int_kernel; } 62<&- 63>&-
+        { __ck_int_user; __ck_opts_user; __ck_render; __ck_opts_kernel; __ck_int_kernel; } 62<&- 63>&-
         __ck_enc "$__ck_rendered"
         __ck_send "prompt ${f[1]-0} $__ck_e"
         ;;
@@ -411,17 +416,26 @@ __ck_running=
 __ck_reported=
 __ck_said_hello=
 __ck_in_user=
-__ck_t=
 __ck_last=0
+__ck_hook_status=0
+__ck_finish_status=0
 __ck_user_flags=$-
 __ck_user_pc=()
-# The loop. A run executes in a group with the channel closed: its DEBUG trap, its commands,
-# and every program it starts see no channel descriptor. The guard comes first after a run, at
-# the top level (for the DEBUG trap) and also with the channel closed (the run's DEBUG trap
-# still fires for its commands): the run's status, SIGINT ignored again (the user's
-# disposition kept), the DEBUG trap taken and removed. An outer loop restarts the inner one
-# when a run's `break` leaves it.
-__ck_loop=$'if [[ -z ${FUNCNAME[0]-} ]]; then while :; do\nwhile { __ck_last=$?; if [[ -n $__ck_in_user ]]; then __ck_user_int=$(builtin trap -p INT); fi; builtin trap \'\' INT; __ck_in_user=; __ck_t=$(builtin trap -p DEBUG); builtin trap - DEBUG; __ck_guard; } 62<&- 63>&-; __ck_next; do\n{ __ck_int_user; __ck_debug_on && builtin eval -- "__ck_status $__ck_last; $__ck_text"; } 62<&- 63>&-\ndone\ndone; fi'
+# The loop, PROMPT_COMMAND's first entry. bash runs it at the top level; evaluated anywhere
+# else (a framework that replays a saved PROMPT_COMMAND from a function) it does nothing.
+# 1. The guard, with the channel closed (the run's DEBUG trap still fires for its commands):
+#    the run's status, SIGINT ignored, the DEBUG trap taken and removed (at the top level).
+# 2. The user's prompt hooks when due, at the top level as bash runs them (bash-preexec, for
+#    one, turns its interactive mode on only when called from the top level), channel closed,
+#    the user's SIGINT disposition; a DEBUG trap a hook sets is taken and removed after them.
+#    bash-preexec counts any command after its last hook as the user's next command, so its
+#    own re-entry guard (__bp_inside_preexec) is set while the kernel takes the trap.
+# 3. __ck_next: the end marker, hello, then the host's requests until a Run.
+# 4. The run, channel closed: the user's SIGINT disposition and DEBUG trap, then the text with
+#    the previous status as $?. Its eval is a piece of PROMPT_COMMAND of its own (bash-preexec
+#    ignores a command that equals a piece of PROMPT_COMMAND).
+# An outer loop restarts the inner one when a run's `break` leaves it.
+__ck_loop=$'if [[ -z ${FUNCNAME[0]-} ]]; then while :; do\nwhile { __ck_guard "$?"; __ck_t=$(builtin trap -p DEBUG); builtin trap - DEBUG; __ck_guard_debug; } 62<&- 63>&-\n{ if __ck_hooks_due; then __bp_inside_preexec=1; __ck_int_user; for __ck_entry in "${__ck_user_pc[@]}"; do __ck_status "$__ck_hook_status"; builtin eval -- "$__ck_entry"; done; __ck_int_kernel; __ck_t=$(builtin trap -p DEBUG); builtin trap - DEBUG; __ck_guard_debug; __ck_keep_loop; fi; } 62<&- 63>&-\n__ck_next; do\n{ __ck_int_user; __ck_debug_on && builtin eval -- "__ck_status $__ck_last; $__ck_text"; } 62<&- 63>&-\ndone\ndone; fi'
 __ck_keep_loop
 
 if [[ -n $__ck_aliases ]]; then \builtin shopt -s expand_aliases; fi

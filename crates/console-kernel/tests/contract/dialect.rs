@@ -147,8 +147,9 @@ impl Dialect {
             ShellKind::Pwsh | ShellKind::WindowsPowerShell if windows() => format!(
                 "Start-Process -NoNewWindow -FilePath cmd.exe -ArgumentList '/d','/c','ping -n 2 127.0.0.1 >nul & echo {text}'"
             ),
+            // .NET joins the argument list with spaces and splits it again: one quoted string.
             ShellKind::Pwsh => format!(
-                "Start-Process -NoNewWindow -FilePath sh -ArgumentList '-c','sleep 1; echo {text}'"
+                "Start-Process -NoNewWindow -FilePath sh -ArgumentList '-c \"sleep 1; echo {text}\"'"
             ),
             ShellKind::Fish => format!("fish -c 'sleep 1; echo {text}' &"),
             _ => format!("(sleep 1; echo '{text}') &"),

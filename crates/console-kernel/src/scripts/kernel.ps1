@@ -40,8 +40,33 @@
     $parts = $names.Split(',')
     $utf8 = [System.Text.UTF8Encoding]::new($false)
     try {
-        $in = [System.IO.Pipes.AnonymousPipeClientStream]::new([System.IO.Pipes.PipeDirection]::In, $parts[0])
-        $out = [System.IO.Pipes.AnonymousPipeClientStream]::new([System.IO.Pipes.PipeDirection]::Out, $parts[1])
+        if ($PSVersionTable.PSVersion.Major -ge 6 -and -not $IsWindows) {
+            # POSIX: the inherited descriptors are not close-on-exec, so every program
+            # PowerShell starts would inherit them (there is no rebind on POSIX). .NET opens
+            # files close-on-exec: the pipes are opened again through /dev/fd, and the inherited
+            # descriptors are closed. (Programs a profile started still hold them: K.md.)
+            $pipes = @()
+            foreach ($n in 0, 1) {
+                $access = [System.IO.FileAccess]::Read
+                $direction = [System.IO.Pipes.PipeDirection]::In
+                if ($n -eq 1) {
+                    $access = [System.IO.FileAccess]::Write
+                    $direction = [System.IO.Pipes.PipeDirection]::Out
+                }
+                $file = [System.IO.File]::OpenHandle('/dev/fd/' + $parts[$n], [System.IO.FileMode]::Open, $access, [System.IO.FileShare]::ReadWrite)
+                $pipe = [Microsoft.Win32.SafeHandles.SafePipeHandle]::new($file.DangerousGetHandle(), $true)
+                $file.SetHandleAsInvalid()
+                $pipes += [System.IO.Pipes.AnonymousPipeClientStream]::new($direction, $pipe)
+            }
+            foreach ($n in 0, 1) {
+                [Microsoft.Win32.SafeHandles.SafeFileHandle]::new([IntPtr][int]$parts[$n], $true).Dispose()
+            }
+            $in = $pipes[0]
+            $out = $pipes[1]
+        } else {
+            $in = [System.IO.Pipes.AnonymousPipeClientStream]::new([System.IO.Pipes.PipeDirection]::In, $parts[0])
+            $out = [System.IO.Pipes.AnonymousPipeClientStream]::new([System.IO.Pipes.PipeDirection]::Out, $parts[1])
+        }
     } catch { return }
     $reader = [System.IO.StreamReader]::new($in, $utf8)
     $writer = [System.IO.StreamWriter]::new($out, $utf8)

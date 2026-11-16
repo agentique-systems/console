@@ -409,10 +409,19 @@ is. "Windows" means tested on this PC; "Linux round" means written now and teste
   nested prompt (`[DBG]:`) would read debugger commands from the next `Run`; PSReadLine features
   that act while typing (predictions, key handlers) do not apply (Console's editor replaces
   them); PSReadLine history gap (finding 3); incomplete text ends with exit 1 and the parser's
-  message (at a prompt PowerShell would wait for more lines).
+  message (at a prompt PowerShell would wait for more lines). **A run that removes both
+  `prompt` and `PSConsoleHostReadLine`** (for example `Remove-Item Function:\prompt,
+  Function:\PSConsoleHostReadLine`) leaves PowerShell with its built-in prompt and its
+  built-in line reader: no end marker comes, and PowerShell reads the terminal, so the session
+  hangs until the host interrupts or ends it. Each of the two puts the other back
+  (round 3, item 7), so removing one is survived; removing both in one run is not.
 * **bash:** `$_`, `$LINENO`, and `BASH_COMMAND` reflect the loop; a user DEBUG trap fires for the
   run's commands and for the loop's commands right after a run (with the channel closed), never
-  between runs (`bash-preexec` still sees the right command, from history); SIGINT is ignored
+  between runs. `bash-preexec` sees each run's text (from history) only because the run's
+  `eval` is a piece of `PROMPT_COMMAND` of its own: bash-preexec ignores a command that equals a
+  piece of `PROMPT_COMMAND` (split at `;` and line ends), and the round-3 loop's plain
+  `builtin eval -- "$__ck_text"` was one, so preexec never fired (review of round 3; fixed in
+  the Linux round, tested with bash-preexec 0.7.0); SIGINT is ignored
   between runs (Ctrl-C there does nothing, as in PowerShell), and a Ctrl-C during a completion
   function ends that request without a reply (the host sees `ready`); `PS0` is never shown;
   `HISTCONTROL=ignoredups`/`erasedups` and `HISTIGNORE` are not applied (`ignorespace` is);

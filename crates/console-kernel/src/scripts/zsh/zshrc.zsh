@@ -108,7 +108,7 @@ if [[ -n $__ck_hello_token ]]; then
       f=(${(s: :)line})
       case ${f[1]-} in
         run)
-          [[ ${f[2]-} =~ '^[0-9a-f-]{36}$' && ${f[3]-} =~ '^[0-9a-f]{32}$' && ${f[4]-} == =* ]] || continue
+          [[ ${f[2]-} =~ '^[0-9a-f-]{36}$' && ${f[3]-} =~ '^[0-9a-f]{32}$' && ${f[4]-} == '='* ]] || continue
           __ck_run_id=$f[2] __ck_run_token=$f[3]
           typeset +x __ck_run_id __ck_run_token
           __ck_dec "$f[4]"

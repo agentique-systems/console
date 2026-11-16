@@ -82,13 +82,13 @@ function __ck_prompt --on-event fish_prompt
         # A run fish accepted but never started (Ctrl-C between the two, or a line fish would
         # not run): its start marker now; it ends below with the status fish left.
         set -g __ck_pending
-        printf '\e]7711;S;%s;%s;0\e\' $__ck_run_id $__ck_run_token
+        printf '\e]7711;S;%s;%s;0\e\\' $__ck_run_id $__ck_run_token
         set -g __ck_running 1
         set -g __ck_last_status $s
     end
     if test -n "$__ck_running"
         # The end marker first, the state last.
-        printf '\e]7711;E;%s;%s;%s\e\' $__ck_run_id $__ck_run_token $__ck_last_status
+        printf '\e]7711;E;%s;%s;%s\e\\' $__ck_run_id $__ck_run_token $__ck_last_status
         __ck_send "finished $__ck_run_id $__ck_last_status "(__ck_enc $PWD)
         set -g __ck_running
     end
@@ -96,7 +96,7 @@ function __ck_prompt --on-event fish_prompt
     if test -z "$__ck_said_hello"
         set -g __ck_said_hello 1
         __ck_send "hello k0 fish "(__ck_enc $version)" full complete,add-history,render-prompt $fish_pid"
-        printf '\e]7711;H;%s\e\' $__ck_hello_token
+        printf '\e]7711;H;%s\e\\' $__ck_hello_token
     end
     __ck_send "ready "(__ck_enc $PWD)
     # Lines are bounded: the host never sends more than 1 MiB (k0).
@@ -123,9 +123,9 @@ function __ck_prompt --on-event fish_prompt
                     end
                 end
                 if test -n "$own"
-                    printf '\e]7711;S;%s;%s;0\e\' $__ck_run_id $__ck_run_token
+                    printf '\e]7711;S;%s;%s;0\e\\' $__ck_run_id $__ck_run_token
                     test "$own" = 1; and echo 'fish: incomplete input'
-                    printf '\e]7711;E;%s;%s;%s\e\' $__ck_run_id $__ck_run_token $own
+                    printf '\e]7711;E;%s;%s;%s\e\\' $__ck_run_id $__ck_run_token $own
                     __ck_send "finished $__ck_run_id $own "(__ck_enc $PWD)
                     __ck_send "ready "(__ck_enc $PWD)
                     continue
@@ -159,7 +159,7 @@ function __ck_preexec --on-event fish_preexec
     test -n "$__ck_pending"; or return 0
     set -g __ck_pending
     set -g __ck_running 1
-    printf '\e]7711;S;%s;%s;0\e\' $__ck_run_id $__ck_run_token
+    printf '\e]7711;S;%s;%s;0\e\\' $__ck_run_id $__ck_run_token
 end
 
 # Only keeps the status: the run ends at the next prompt event (see __ck_prompt).

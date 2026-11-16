@@ -227,6 +227,21 @@ pub fn completion_through_the_shells_system(shell: &Shell, backend: &PtyBackend)
     let dialect = Dialect(shell.kind);
     let mut kernel = hermetic(shell, backend);
     let (prefix, full) = dialect.command_prefix();
+    let ShellMessage::Hello { capabilities, .. } = kernel.hello.clone() else { unreachable!() };
+    if !capabilities.iter().any(|c| c == "complete") {
+        // Known gap (zsh, K.md): the kernel does not offer completion and answers with none.
+        let (reply, _) = kernel.request(&HostMessage::Complete {
+            req: 1,
+            before: prefix.into(),
+            after: String::new(),
+        });
+        assert_eq!(
+            reply,
+            ShellMessage::Completions { req: 1, replaced: String::new(), items: Vec::new() }
+        );
+        eprintln!("{:?}: no `complete` capability (known gap)", shell.kind);
+        return;
+    }
     let mut latencies = Vec::new();
     for req in 1..=3 {
         let (reply, took) = kernel.request(&HostMessage::Complete {
@@ -438,7 +453,7 @@ pub fn programs_cannot_reach_the_channel(shell: &Shell, backend: &PtyBackend) {
                     "CK_PROBE='profile;;{go}' '{exe}' {args} &\n\
                      ck_probe_hook() {{ if [[ -z $ck_probe_hook_done ]]; then ck_probe_hook_done=1; CK_PROBE='hook;;{go}' '{exe}' {args} & fi; }}\n\
                      PROMPT_COMMAND=ck_probe_hook\n\
-                     _ck_probe_complete() {{ CK_PROBE='completion;;{go}' '{exe}' {args} & COMPREPLY=(ck-x); }}\n\
+                     _ck_probe_complete() {{ CK_PROBE='completion;;{go}' '{exe}' {args} >/dev/tty 2>&1 & COMPREPLY=(ck-x); }}\n\
                      complete -F _ck_probe_complete ck-probecmd\n"
                 ),
             ),
@@ -452,10 +467,14 @@ pub fn programs_cannot_reach_the_channel(shell: &Shell, backend: &PtyBackend) {
     if shell.kind == ShellKind::Bash {
         names.extend(["62".to_owned(), "63".to_owned()]);
     }
-    // The Windows profile probe knows the inherited names (it read the variable); the others
-    // learn all of them from the go file.
-    let go_names = if powershell { names[2..].join(",") } else { names.join(",") };
-    if powershell {
+    // The PowerShell profile probe knows the inherited names (it read the variable); on
+    // Windows it learns the rebound ones from the go file, the other probes learn all of them.
+    let go_names = match (powershell, windows()) {
+        (true, true) => names[2..].join(","),
+        (true, false) => String::new(),
+        _ => names.join(","),
+    };
+    if powershell && windows() {
         assert_eq!(names.len(), 4, "inherited and rebound names: {names:?}");
     }
     let go = kernel.home().join("ck-probe-go.txt");
@@ -519,9 +538,16 @@ pub fn programs_cannot_reach_the_channel(shell: &Shell, backend: &PtyBackend) {
     };
     let (profile, run) = (states(&profile_line, "profile"), states(&run_line, "run"));
     match shell.kind {
-        ShellKind::Pwsh | ShellKind::WindowsPowerShell => {
+        ShellKind::Pwsh | ShellKind::WindowsPowerShell if windows() => {
             assert_eq!(profile, ["dead", "dead", "absent", "absent"]);
             assert_eq!(run, ["absent"; 4]);
+        }
+        ShellKind::Pwsh | ShellKind::WindowsPowerShell => {
+            // POSIX has no rebind: a program the profile started (before the kernel ran) keeps
+            // the inherited descriptors. Known gap (K.md), pinned so that a fix is seen. The
+            // kernel's own copies are close-on-exec, so a run's programs get nothing.
+            assert_eq!(profile, ["live", "live"]);
+            assert_eq!(run, ["absent", "absent"]);
         }
         ShellKind::Fish => {
             // Known gap (K.md), pinned so that a fix is seen.

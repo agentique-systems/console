@@ -43,7 +43,7 @@ fn channel_probe() {
             }
             std::thread::sleep(Duration::from_millis(50));
         };
-        names.extend(more.trim().split(',').map(str::to_owned));
+        names.extend(more.trim().split(',').filter(|n| !n.is_empty()).map(str::to_owned));
     }
     let states: Vec<&str> =
         names.iter().enumerate().map(|(i, name)| state(name, i % 2 == 0)).collect();
