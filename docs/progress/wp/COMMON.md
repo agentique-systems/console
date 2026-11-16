@@ -82,6 +82,10 @@ The local Windows PC is the human's working machine. These rules come from four 
   `xtask` crate locally to run `remote`; use the binary above.
 - Disk on this PC is tight (the build slot refuses below 15 GB free). Never create a `target/`
   directory outside the build slot.
+- Memory on this PC is tight (16 GB, shared with the human's games, browser, and editor; the
+  agent harness stops background commands when memory runs low). Reviewers do not run test
+  suites locally unless the lead asks; workers run locally only the tests their brief says need
+  Windows 10 or Defender, filtered to those tests, never a whole workspace.
 - AWS: profile `agentique-lab`, region `eu-north-1`. Never create AWS resources except through
   `remote run`. If AWS says the SSO token has expired, stop using AWS and report it; never try
   to log in.
