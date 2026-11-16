@@ -1,33 +1,39 @@
 # Spike V — the emulator library (spec §19.2, D-03)
 
-Date: 2026-11-15, round 4 on 2026-11-16 · WP M0-05 · Spec: §5 (all), §7.4, §10.3, §12.2, §13.5, §14.2, §14.3, §15.1.
-Machine: Windows 10 Home 22H2 (19045), 12 cores, 16 GB, MSVC host, Rust 1.97.1. Other agents
-were building on the same machine throughout: **every timing below is indicative only**.
-Linux arm64 and x86_64: **pending** (`cargo xtask remote` not announced yet). macOS: the Zig
-build is pending; the default build compiles for `aarch64-apple-darwin`.
+Date: 2026-11-15; round 4 and the Linux round on 2026-11-16 · WP M0-05 · Spec: §5 (all), §7.4,
+§10.3, §12.2, §13.5, §14.2, §14.3, §15.1.
+Machines: rounds 1–4 on a Windows 10 desktop (12 cores, 16 GB, MSVC, Rust 1.97.1) shared with
+other agents' builds, so those timings are indicative only. The Linux round ran on EC2 builders
+(`cargo xtask remote`): Linux arm64 (c7g.4xlarge, Graviton3, 16 vCPU) and Windows x64
+(c7i.2xlarge and c6i.2xlarge, 8 vCPU); see "Linux and EC2". Linux x86_64: the library is
+cross-built and `console-terminal` compile-checked, not run. macOS: not built (the default
+build compiles for `aarch64-apple-darwin`).
 
 Lead decision (2026-11-15): libghostty-vt accepted provisionally, on two conditions: (a) the
 output path stops being the M-08 bottleneck, (b) the suite passes on Linux through EC2.
 Round 2 (bulk read) met (a) for plain text; round 3 built the three styled-path steps the lead
 asked for (end of "Throughput"). Round 4 fixed the nine follow-ups of the independent FFI review
-(see "Round 4"). (b) pending.
+(see "Round 4"). (b) met: the suite passes on Linux arm64 and on EC2 Windows. (a) is met for
+plain text everywhere, but not for SGR-heavy text on the EC2 machines (38–46 MiB/s, on a par
+with `alacritty_terminal`); the profile says where that time goes (see "Linux and EC2").
 
 ## Result
 
 Both libraries run behind one adapter API (`console_terminal::Emulator`) and one conformance
-suite of 66 cases on Windows MSVC.
+suite of 66 cases, on Windows MSVC and on Linux arm64.
 
 | | `alacritty_terminal` 0.26.0 | libghostty-vt 1.0.1 (Console's own binding) |
 |---|---|---|
 | Conformance (66 cases, same suite) | **62** | **65** |
 | Grapheme clustering (§5.7 requirement) | no: a ZWJ family emoji takes 6 cells | yes: 2 cells |
 | Idle 80×24 instance: process resident / commit | +101 KiB / 2,143 KiB Rust heap | +17 KiB / 1,552 KiB reserved, 0.3 KiB Rust heap |
-| After a 48-line command, 80×24: process resident | +2,033 KiB | +171–172 KiB |
-| Parser and screen alone (plain text, alternate screen) | 75–111 MiB/s | 756–961 MiB/s |
-| Whole emulator stage, plain text 80×24 (optimized package, round 3) | 45–46 MiB/s | 126–129 MiB/s |
-| Whole emulator stage, SGR-heavy text (optimized package, round 3) | 50–54 MiB/s | 58–59 MiB/s |
+| After a 48-line command, 80×24: process resident (Windows working set / Linux VmRSS) | +2,033 KiB / +2,023 KiB | +172 KiB / +30 KiB |
+| Parser and screen alone (plain text, alternate screen), final code on EC2 | 90–114 MiB/s | 658–886 MiB/s |
+| Whole emulator stage, plain text 80×24 (optimized package), final code on EC2 | 40–49 MiB/s | 87–101 MiB/s |
+| Whole emulator stage, SGR-heavy text, final code on EC2 | 40–47 MiB/s | 38–46 MiB/s |
+| Whole emulator stage, plain / SGR-heavy, desktop, round 3 (before round 4's parser follow) | 45–46 / 54 MiB/s | 126–129 / 58–59 MiB/s |
 | `cargo deny check licenses` | ok | ok (`--all-features`) |
-| Extra toolchain | none | Zig 0.17.1 (399 MB), one 213 s library build per target |
+| Extra toolchain | none | Zig 0.17.1 (399 MB), one 3–7 minute library build per target |
 
 **Proposed decision: libghostty-vt**, through Console's own binding. Details, the remaining
 output-path cost, and follow-ups below.
@@ -37,7 +43,7 @@ output-path cost, and follow-ups below.
 | Part | Where | What it does |
 |---|---|---|
 | Pin | `crates/console-terminal/vt_pin.rs` | Versions, URLs, SHA-256 of Zig 0.17.1 (six hosts) and the libghostty-vt 1.0.1 source and deps tarballs; cache layout; the stamp text. Read by xtask and by `build.rs` |
-| `cargo xtask vt` | `xtask/src/vt.rs` | Downloads into `%LOCALAPPDATA%\console-dev\vt` (`$XDG_CACHE_HOME`/`$HOME/.cache` elsewhere), verifies SHA-256 before extracting, runs `zig build -Demit-lib-vt -Doptimize=ReleaseFast --system <deps>` (Zig fetches nothing), installs `lib/`, `include/`, and a stamp. `--target`, `--print-dir`, `--zig-only` |
+| `cargo xtask vt` | `xtask/src/vt.rs` | Downloads into `%LOCALAPPDATA%\console-dev\vt` (`$XDG_CACHE_HOME`/`$HOME/.cache` elsewhere), verifies SHA-256 before extracting, runs `zig build -Demit-lib-vt -Doptimize=ReleaseFast --system <deps>` (Zig fetches nothing), installs `lib/`, `include/`, and a stamp. `--target` (repeatable), `--print-dir`, `--zig-only`; for single-use builders `--then "<cargo args>"`, `--bench`, `--profile-sgr` (see "Linux and EC2") |
 | Bootstrap | `xtask/src/bootstrap.rs` | Item `zig 0.17.1 (libghostty-vt)`: present, or downloaded and verified |
 | Link step | `crates/console-terminal/build.rs` | Feature `ghostty` only: links the stamped library; never downloads. Missing library: fails with "Run `cargo xtask vt --target <t>` once" |
 | Binding | `src/ghostty/ffi.rs` | Hand-written from the pinned headers: 29 functions and the structs. Tests check every struct size and field offset, every enum value, and the style-flag bits against the linked library's type manifest (`ghostty_type_json`) |
@@ -150,8 +156,8 @@ the figures above. Process resident: Windows working set from `tasklist`.
 
 ### Throughput (spec M-08 needs ≥ 50 MB/s through the whole pipeline)
 
-Measured up to round 3; round 4 did not re-run `vt_bench` (not asked for, and no load is run on
-this machine without a reason). Round 4 removed the cross-row style cache, which the A/B below
+This section is the desktop, up to round 3; round 4 did not re-run `vt_bench` there. The final
+code's numbers on EC2 (Linux arm64, Windows x64) are in "Linux and EC2". Round 4 removed the cross-row style cache, which the A/B below
 showed to be worth nothing measurable, and added a parser follow for each piece that starts
 with `ESC` (text pieces return at the first byte).
 
@@ -305,6 +311,105 @@ test measures a terminal with the library's defaults as well (it buffers the pay
 | 8 | Test gaps | failure hook for the bulk-read fallback; exact equality; new fragments; blank screen after every run | as listed |
 | 9 | `Drop` SAFETY comment | says the render state holds page pins it does not dereference after the terminal is freed | — |
 
+## Linux and EC2 (2026-11-16)
+
+**How.** A Linux builder serves one run, so the library must be built in the run that tests
+it. `cargo xtask vt` gained four options (all in `xtask/src/vt.rs`): `--target` may repeat;
+`--then "<cargo args>"` runs cargo commands after the build (each runs even if one before
+failed; the task fails if any did); `--bench` runs `vt_bench` with the profiles of this report
+(dev once with 16, optimized package twice with 32); `--profile-sgr` profiles the SGR-heavy
+input on Linux. One run did everything for Linux:
+
+```text
+cargo xtask vt --target aarch64-unknown-linux-gnu --target x86_64-unknown-linux-gnu \
+  --then "clippy -p console-terminal -p xtask --all-features --all-targets -- -D warnings" \
+  --then "nextest run --no-fail-fast -p console-terminal -p console-blocks -p console-mux -p consoled -p xtask --features console-terminal/ghostty" \
+  --then "check -p console-terminal --features ghostty --all-targets --target x86_64-unknown-linux-gnu" \
+  --bench --profile-sgr
+```
+
+**Runs** (first line of each log: `run <id>: <os> at <sha>`). One earlier run sent main's `HEAD`
+(22ac9fe) because of the shared `xtask.exe` checkout bug; it stopped at "unrecognized subcommand
+'vt'" and is not used.
+
+| Run | OS, instance | Commit | Result |
+|---|---|---|---|
+| 20261116-180452-0b40 | Linux arm64, c7g.4xlarge | 72b5ded (round 4) | library 232 s (arm64), 233 s (x86_64, cross); clippy ok; one `console-terminal` property case failed (below); x86_64 check ok; bench; profile |
+| 20261116-180504-9971 | Windows, c7i.2xlarge | 72b5ded | library 191 s; `console-terminal` + `xtask`: 446 of 447 (xtask's `hygiene::tests::this_repository_passes_hygiene` timed out at 120 s on the builder); bench |
+| 20261116-183209-4bee | Linux arm64, c7g.4xlarge | a0a8998 (fixes below) | library 295 s / 298 s; clippy ok; `console-terminal` (all 219), `console-blocks`, `xtask`: no failure; x86_64 check ok; bench; profile |
+| 20261116-183209-1464 | Windows, c6i.2xlarge | a0a8998 | library 407 s (63 s extraction); `console-terminal`: 219 of 219; bench |
+| 20261116-184948-41db | Linux arm64, c7g.4xlarge | a0a8998 | the two regression tests below, 12 terminals each |
+
+Dependents on Linux arm64 (run 4bee): `console-blocks` and `xtask` pass. `console-mux` fails
+two live-shell tests in both Linux runs (`a_forced_end_takes_the_shell_and_what_it_started`:
+"the output was read to its end"; `two_clients_typing_at_once_never_interleave_inside_a_line`:
+timed out at 60 s). `consoled` fails 38 tests, all with "/tmp/.tmp… is not a private directory of
+the current user; refusing to use it" (its own temp-directory check on the builder). This WP
+changes neither crate; `console-terminal` changes for them are additions (`VtScreen::
+EIGHT_BIT_CONTROLS`, `MAX_PENDING_BYTES`, `Row::output_bytes`) and the byte bound.
+
+**Found and fixed in this round** (a0a8998):
+
+- Text written in the same piece as DECCOLM was printed at 132 columns before the backend put
+  the size back, so the result depended on how the stream was split (the property test found
+  it on Windows). The sequence is now written, the size kept, then the text. Regression test
+  `text_after_deccolm_does_not_depend_on_the_split` (fails without the fix).
+- On Linux arm64 one property case (2×1 screen, DECCOLM with text in the same write) gave two
+  different observations for the same input in one process. The text fix above removes the
+  132-column reflow involved; in addition the backend now starts a new render state after each
+  library resize, because the render state decides what to copy again by comparing with its
+  last update. In isolation (12 terminals, with and without the new render state, Windows and
+  Linux arm64) the case did not reproduce, so which change removed it is not shown; the case's
+  seed replays and passes on Linux. Regression tests `a_size_round_trip_reads_the_same_twice`,
+  `rows_after_a_size_round_trip_are_read_fresh`.
+- The one-line fix the profile pointed to: `Follower::step` and its helpers are `#[inline]`
+  (the dev profile's codegen units kept every byte of every escape sequence a function call).
+
+**Throughput, optimized package, MiB/s, two runs each** (same inputs as before):
+
+| Machine, commit | libghostty-vt plain / SGR / TUI / alt. screen | `alacritty_terminal` plain / SGR / TUI / alt. screen |
+|---|---|---|
+| Linux arm64 c7g.4xlarge, 72b5ded | 100.2, 100.7 / 38.2, 38.3 / 138.3, 138.8 / 663.0, 663.1 | 45.8, 45.2 / 40.3, 40.3 / 76.1, 75.1 / 97.3, 95.8 |
+| Linux arm64 c7g.4xlarge, a0a8998 | 88.0, 86.8 / 39.2, 40.8 / 161.4, 161.8 / 670.4, 658.2 | 41.6, 42.3 / 42.7, 42.7 / 79.3, 79.1 / 97.1, 97.2 |
+| Windows c7i.2xlarge, 72b5ded | 93.5, 100.5 / 45.3, 45.8 / 173.5, 164.9 / 882.4, 885.8 | 48.0, 48.7 / 46.5, 45.2 / 90.1, 86.0 / 113.7, 111.6 |
+| Windows c6i.2xlarge, a0a8998 | 88.0, 88.7 / 43.5, 43.5 / 160.4, 159.9 / 710.8, 721.5 | 40.5, 40.6 / 44.0, 44.0 / 79.9, 78.8 / 91.9, 90.1 |
+
+Dev profile (one run, 16 MiB plain): Linux a0a8998 libghostty-vt 14.8 / 4.6 / 16.3 / 103.1,
+`alacritty_terminal` 3.3 / 3.4 / 6.2 / 7.0. Screen updates, final code, Linux arm64: libghostty-vt
+80×24 full 23.4 µs, one row 6.3 µs, 200×50 69.9 / 16.0 µs; `alacritty_terminal` 27.5 / 22.6 µs,
+115.6 / 105.4 µs. Memory per instance on Linux (VmRSS, 200 instances): libghostty-vt +13–14 KiB
+idle, +30 KiB after 48 lines; `alacritty_terminal` +100 KiB idle, +2,023 KiB after 48 lines.
+
+The two Linux runs used the same instance type but different hosts: `alacritty_terminal`, whose
+code did not change, moved by −8 % (plain) and +6 % (SGR) between them, so differences of that
+size between the rows are not attributable to the code. Against the desktop's round-3 numbers
+the EC2 machines are slower per core, and round 4 added the parser follow (below).
+
+**Where the SGR-heavy time goes** (Linux arm64). `perf` cannot sample as the builder's user
+(`kernel.perf_event_paranoid` is 4 on the Ubuntu 7.0 AWS kernel, and runs do not get root), so
+`--profile-sgr` uses Valgrind's callgrind (fetched from the apt sources and unpacked without
+root): instructions, not time, for vt_bench's timed part only (2 MiB of SGR-heavy lines,
+libghostty-vt, optimized package), grouped by component from the exclusive costs:
+
+| Component | 72b5ded | a0a8998 |
+|---|---|---|
+| Library: parsing and terminal (`vt_write`, SGR, print, style set) | 178 M | 165 M (35.5 %) |
+| Console: parser follow, round 4 (adapter erase scan; backend scrollback check, with the feed loop it is inlined into) | 203 M | 135 M (29 %) |
+| Console: row conversion (styles, decode, runs) | 81 M | 79 M (17.0 %) |
+| Allocation and copies (libc, Rust) | 24 M | 25 M (5.3 %) |
+| Library: render state | 21 M | 21 M (4.5 %) |
+| Library: erasing the scrollback after each harvest | 10 M | 9 M (2.0 %) |
+| Console: splitting pieces (memchr) | 7 M | 8 M (1.7 %) |
+| Total of the timed part | 557 M | 465 M |
+
+Console's own code is about half of the instructions on SGR-heavy text. Its largest part is
+round 4's parser follow, which steps through every byte of every escape sequence twice (once in
+the adapter for ED 2/ED 3, once in the backend for the scrollback hazards), and SGR-heavy text is
+mostly escape sequences. Inlining cut that part by a third (17 % fewer instructions in all); the
+wall-clock SGR numbers moved by +3 to +6 %, within the host spread. Not done this round (no
+optimisation was asked for): one shared pass instead of two, and a fast path over parameter
+bytes. The row conversion is the next 17 %.
+
 ## Spec points (lead decisions, 2026-11-15)
 
 1. §5.3: rows ED 2 erases are not output; `Cleared` is recorded ("affects only the run's
@@ -316,7 +421,9 @@ test measures a terminal with the library's defaults as well (it buffers the pay
 
 ## Limits of this spike
 
-- Windows only. Linux arm64/x86_64 (EC2) pending; macOS Zig build pending.
+- macOS not built or run. Linux x86_64: library cross-built and compile-checked, not run.
+- Linux profile in instructions (callgrind), not time: `perf` is not available to the builder's
+  user.
 - vttest and esctest not run (they need a PTY harness).
 - Throughput and update costs were taken while other agents built on the machine; no release
   build (not allowed); pairs show the run-to-run spread.
@@ -333,15 +440,18 @@ test measures a terminal with the library's defaults as well (it buffers the pay
 **Use libghostty-vt 1.0.1 behind `console-terminal`, through Console's own binding, built by
 `cargo xtask vt`; remove `alacritty_terminal` once the lead confirms after Linux.**
 
-Why: it meets §5.7's grapheme-clustering requirement; more of the suite passes (65 vs 62) with
+Why: it meets §5.7's grapheme-clustering requirement; more of the suite passes (65 vs 62, on
+Windows and Linux arm64) with
 no library defect found; memory per instance is an order of magnitude lower; its parser is about
 9× faster and its dirty rows make live-screen updates cheap; the build is one pinned, verified,
 offline step, and the licence gate passes. With the bulk read its plain-text output path is
 about 2.8× faster than `alacritty_terminal`'s in the same runs, and its styled-text path is on
-par (1.1×).
+par (1.1× on the desktop; 0.92–1.0× on EC2 with round 4's parser follow).
 
-Open before M1 relies on it: styled output just above M-08 (58–59 MiB/s, condition (a) above);
-Linux evidence (condition (b)); a Zig toolchain and a 3.5-minute library build per target and
+Open before M1 relies on it: SGR-heavy output is below M-08 on the EC2 machines (38–46 MiB/s
+for the emulator stage alone), as it is for `alacritty_terminal` (40–47 MiB/s); the library is a
+third of that cost, Console's parser follow and row conversion about half (see "Linux and EC2"),
+so the fix is in Console's code whichever library is chosen; macOS; a Zig toolchain and a 3.5-minute library build per target and
 machine (CI needs the Zig pin or a prebuilt library via `CONSOLE_VT_LIB_DIR`); `unsafe` blocks in
 one module (38 in production code, each with its SAFETY comment), reviewed once
 (APPROVE_WITH_FOLLOWUPS, follow-ups done in round 4).

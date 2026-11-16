@@ -838,9 +838,10 @@ impl GhosttyScreen {
         };
         // The render state decides what to copy again by comparing the terminal with its last
         // update, so a round trip between two updates (DECCOLM to 132 columns and back, two
-        // quick resizes) can leave it with rows it copied before: seen on Linux arm64, where a
-        // row read empty in one terminal and correctly in another. A new render state copies
-        // everything at its first update.
+        // quick resizes) could leave it with rows it copied before. A property-test case on
+        // Linux arm64 read one row differently in two terminals after DECCOLM; it did not
+        // reproduce in isolation, so this is a precaution, not a proven fix. A new render state
+        // copies everything at its first update, and resizes are rare.
         #[cfg(test)]
         let fresh = self.fresh_render_on_resize;
         #[cfg(not(test))]
@@ -1467,10 +1468,11 @@ mod tests {
         assert_eq!(counter.live.get(), 0, "everything the library allocated was freed");
     }
 
-    /// Found on Linux arm64: after DECCOLM on a tiny screen (the library goes to 132 columns
-    /// and back between two render-state updates), every terminal shows the same rows, and they
-    /// equal a cell-by-cell read. Without a new render state after the resize, the test only
-    /// reports how many terminals read a stale row (it depends on the allocator).
+    /// The input of a property-test case that gave two results on Linux arm64: after DECCOLM on
+    /// a tiny screen (the library goes to 132 columns and back between two render-state
+    /// updates), every terminal shows the same rows, and they equal a cell-by-cell read. Without
+    /// a new render state after the resize the test only reports how many terminals read a stale
+    /// row (none, on Windows and on Linux arm64, when this test runs alone).
     #[test]
     fn rows_after_a_size_round_trip_are_read_fresh() {
         let data: &[u8] = b"\n\x1b7\n\x1b]0;title\x07 a0a\r\n\x1b]2;t\x1b\\\x1b[? A\n\x1b[?25l\n\
