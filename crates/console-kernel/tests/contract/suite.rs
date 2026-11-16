@@ -10,7 +10,7 @@ use console_pty::PtyBackend;
 
 use crate::dialect::Dialect;
 use crate::harness::{
-    Finished, Home, Kernel, Options, Shell, TIMEOUT, printable, visible, windows,
+    Finished, Home, Kernel, Options, START_TIMEOUT, Shell, TIMEOUT, printable, visible, windows,
 };
 
 fn hermetic(shell: &Shell, backend: &PtyBackend) -> Kernel {
@@ -1149,8 +1149,7 @@ pub fn execution_policies(shell: &Shell, backend: &PtyBackend) {
     for (policy, env) in policies {
         let setup = |home: &Path| dialect.write_startup_file(home);
         let options = Options { setup: &setup, env, ..Options::default() };
-        let mut kernel = match Kernel::try_start(shell, backend, &options, Duration::from_secs(60))
-        {
+        let mut kernel = match Kernel::try_start(shell, backend, &options, START_TIMEOUT) {
             Ok(kernel) => kernel,
             Err(terminal) if shell.kind == ShellKind::Pwsh && policy == "AllSigned" => {
                 // Known gap (K.md), seen on an EC2 builder: PowerShell 7 under AllSigned stops
