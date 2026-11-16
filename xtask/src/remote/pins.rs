@@ -1,0 +1,210 @@
+//! Every tool a builder image downloads, pinned by version and SHA-256.
+//!
+//! Sources of the hashes: the SHA-256 digests GitHub records for release assets (nextest,
+//! cargo-deny, sccache, PowerShell, Git for Windows), the `.sha256` files rustup publishes, the
+//! hash segment of Microsoft's fixed-version Build Tools download URL (verified by hashing the
+//! file), and, for the AWS CLI (which publishes no hashes), the hash of the file downloaded
+//! over TLS from `awscli.amazonaws.com`. A mismatch fails the image build.
+//!
+//! Operating-system packages (apt on Ubuntu) are verified by their archive signatures instead.
+
+use super::Os;
+
+/// One pinned download.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Download {
+    /// Tool name, for logs.
+    pub name: &'static str,
+    /// Version.
+    pub version: &'static str,
+    /// HTTPS URL.
+    pub url: &'static str,
+    /// Lowercase hex SHA-256 of the file.
+    pub sha256: &'static str,
+}
+
+/// The pinned downloads of one OS's image.
+#[derive(Clone, Copy, Debug)]
+pub struct Pins {
+    /// AWS CLI v2 (zip on Linux, MSI on Windows).
+    pub aws_cli: Download,
+    /// `rustup-init`.
+    pub rustup_init: Download,
+    /// `cargo-nextest` (tar.gz).
+    pub nextest: Download,
+    /// `cargo-deny` (tar.gz).
+    pub deny: Download,
+    /// `sccache` (tar.gz).
+    pub sccache: Download,
+    /// Windows only: Git for Windows, PowerShell 7, and the Visual Studio Build Tools
+    /// bootstrapper of a fixed version.
+    pub windows: Option<[Download; 3]>,
+}
+
+/// The pins for `os`.
+pub fn for_os(os: Os) -> Pins {
+    match os {
+        Os::LinuxArm64 => Pins {
+            aws_cli: Download {
+                name: "AWS CLI",
+                version: "2.40.3",
+                url: "https://awscli.amazonaws.com/awscli-exe-linux-aarch64-2.40.3.zip",
+                sha256: "4c5f080c6c294eb0da77734c4520f5b5089cf45a4ee757ca34ddf7f9e512e66a",
+            },
+            rustup_init: Download {
+                name: "rustup-init",
+                version: "1.29.3",
+                url: "https://static.rust-lang.org/rustup/archive/1.29.3/aarch64-unknown-linux-gnu/rustup-init",
+                sha256: "9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282",
+            },
+            nextest: Download {
+                name: "cargo-nextest",
+                version: "0.9.151",
+                url: "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.151/cargo-nextest-0.9.151-aarch64-unknown-linux-gnu.tar.gz",
+                sha256: "3e35e8f6913af92558ba09d7155f74e35dd1f0024ef3cd891637433ae4eacbdd",
+            },
+            deny: Download {
+                name: "cargo-deny",
+                version: "0.20.2",
+                url: "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-aarch64-unknown-linux-musl.tar.gz",
+                sha256: "995c82be0defc7a025cae49a2aa2644ce8245c9a3318fc4103907c6a285e8c7d",
+            },
+            sccache: Download {
+                name: "sccache",
+                version: "0.19.0",
+                url: "https://github.com/mozilla/sccache/releases/download/v0.19.0/sccache-v0.19.0-aarch64-unknown-linux-musl.tar.gz",
+                sha256: "3e47fc4a71b1ddd1b4294a0de9d34498922fdf41e3cd0bda5df3954e3d6deb9d",
+            },
+            windows: None,
+        },
+        Os::LinuxX64 => Pins {
+            aws_cli: Download {
+                name: "AWS CLI",
+                version: "2.40.3",
+                url: "https://awscli.amazonaws.com/awscli-exe-linux-x86_64-2.40.3.zip",
+                sha256: "4770c06c4ecfc8ba94b60d89e6c7018ab7ea2cf5341b1ef05f6f93c5d6e8b705",
+            },
+            rustup_init: Download {
+                name: "rustup-init",
+                version: "1.29.3",
+                url: "https://static.rust-lang.org/rustup/archive/1.29.3/x86_64-unknown-linux-gnu/rustup-init",
+                sha256: "b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55",
+            },
+            nextest: Download {
+                name: "cargo-nextest",
+                version: "0.9.151",
+                url: "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.151/cargo-nextest-0.9.151-x86_64-unknown-linux-gnu.tar.gz",
+                sha256: "1d4ce302b820c41f4b89c5fb9bce45f0f0c94882c1cf08fc360caf08be6e7df4",
+            },
+            deny: Download {
+                name: "cargo-deny",
+                version: "0.20.2",
+                url: "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz",
+                sha256: "9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f",
+            },
+            sccache: Download {
+                name: "sccache",
+                version: "0.19.0",
+                url: "https://github.com/mozilla/sccache/releases/download/v0.19.0/sccache-v0.19.0-x86_64-unknown-linux-musl.tar.gz",
+                sha256: "aa73c7270c997894038c0d8f0d297865f57569e1687883322bc431713d4bb9dd",
+            },
+            windows: None,
+        },
+        Os::Windows => Pins {
+            aws_cli: Download {
+                name: "AWS CLI",
+                version: "2.40.3",
+                url: "https://awscli.amazonaws.com/AWSCLIV2-2.40.3.msi",
+                sha256: "14238c3be84a2a74f7b7503631e104702ff863a2b1eadc7646524b995bdddff8",
+            },
+            rustup_init: Download {
+                name: "rustup-init",
+                version: "1.29.3",
+                url: "https://static.rust-lang.org/rustup/archive/1.29.3/x86_64-pc-windows-msvc/rustup-init.exe",
+                sha256: "38027d51d69a5d05493627a0634dbea52d6cd793c8f072d2373d3f4163eec7db",
+            },
+            nextest: Download {
+                name: "cargo-nextest",
+                version: "0.9.151",
+                url: "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.151/cargo-nextest-0.9.151-x86_64-pc-windows-msvc.tar.gz",
+                sha256: "e51bdb4b5883df48f335381b287378edb244318fac65ae0adaf6b9e69298246b",
+            },
+            deny: Download {
+                name: "cargo-deny",
+                version: "0.20.2",
+                url: "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-x86_64-pc-windows-msvc.tar.gz",
+                sha256: "975a22143262fd27476d19ee00c7af67978426e40e1dee94eed6bbade1cf87dc",
+            },
+            sccache: Download {
+                name: "sccache",
+                version: "0.19.0",
+                url: "https://github.com/mozilla/sccache/releases/download/v0.19.0/sccache-v0.19.0-x86_64-pc-windows-msvc.tar.gz",
+                sha256: "130e4f8eb672e76590e9993c2ab890c4763b88238577bb11d8062158c7698353",
+            },
+            windows: Some([
+                Download {
+                    name: "Git for Windows",
+                    version: "2.56.0.windows.4",
+                    url: "https://github.com/git-for-windows/git/releases/download/v2.56.0.windows.4/Git-2.56.0.4-64-bit.exe",
+                    sha256: "4961a4a8cc778d8b6e00a5819e5fe4d078b754555aff7aedc2d77a5d74c2de80",
+                },
+                Download {
+                    name: "PowerShell",
+                    version: "7.6.9",
+                    url: "https://github.com/PowerShell/PowerShell/releases/download/v7.6.9/PowerShell-7.6.9-win-x64.msi",
+                    sha256: "50d33c7494aaf82b987cfd4de3f232d04f91fdd4c0deeca8a669cced3e7cf8f9",
+                },
+                Download {
+                    name: "Visual Studio Build Tools",
+                    version: "17.14.44",
+                    url: "https://download.visualstudio.microsoft.com/download/pr/6bd63d7f-1818-4e03-a552-9feb11496c19/5dc747350fb0589f908915c7b5fa52ec22d22b37ae2e5f4964d83519667498b2/vs_BuildTools.exe",
+                    sha256: "5dc747350fb0589f908915c7b5fa52ec22d22b37ae2e5f4964d83519667498b2",
+                },
+            ]),
+        },
+    }
+}
+
+/// The Visual Studio Build Tools workloads of the Windows image: the MSVC x64 and ARM64
+/// compilers and a Windows 11 SDK (targets `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`).
+pub const VS_COMPONENTS: &[&str] = &[
+    "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+    "Microsoft.VisualStudio.Component.VC.Tools.ARM64",
+    "Microsoft.VisualStudio.Component.Windows11SDK.26100",
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn all(os: Os) -> Vec<Download> {
+        let p = for_os(os);
+        let mut list = vec![p.aws_cli, p.rustup_init, p.nextest, p.deny, p.sccache];
+        list.extend(p.windows.into_iter().flatten());
+        list
+    }
+
+    #[test]
+    fn every_download_is_https_and_pinned_by_a_full_sha256() {
+        for os in Os::ALL {
+            for d in all(os) {
+                assert!(d.url.starts_with("https://"), "{}", d.url);
+                assert_eq!(d.sha256.len(), 64, "{}", d.name);
+                assert!(d.sha256.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+                assert!(d.url.contains(d.version) || d.name == "Visual Studio Build Tools");
+            }
+        }
+    }
+
+    #[test]
+    fn each_os_gets_binaries_for_its_own_architecture() {
+        for d in all(Os::LinuxArm64) {
+            assert!(d.url.contains("aarch64"), "{}", d.url);
+        }
+        for d in all(Os::LinuxX64) {
+            assert!(d.url.contains("x86_64"), "{}", d.url);
+        }
+        assert!(for_os(Os::Windows).windows.is_some());
+        assert!(for_os(Os::LinuxArm64).windows.is_none());
+    }
+}
