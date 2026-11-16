@@ -694,6 +694,13 @@ output.** Further, on the builder:
    anywhere in the text, as PowerShell does) and asserts that each platform's text sets `$in`
    and `$out` exactly once (a mistyped section marker would leave a section in both texts).
 
+**Evidence:** Linux arm64, EC2 run `20261116-202400-1928` at `47bdab0`, `nextest run -p
+console-kernel -p console-pty`: **270 of 270 pass**. Unterminated here-document: bash runs it
+(exit 0, "here-document … delimited by end-of-file", the body, nothing of the kernel's); zsh
+exit 1 ("zsh: incomplete input"); pwsh exit 1 ("The string is missing the terminator: '@").
+`echo ck-incomplete-and &&` ends without running in bash, zsh and fish. No local test runs this
+round (the PC's memory); the PowerShell texts are checked by the unit test on the builder.
+
 ## Known differences from typing at a prompt
 
 * **PowerShell:** a run that replaces `prompt` ends without an exit status once; the debugger's
