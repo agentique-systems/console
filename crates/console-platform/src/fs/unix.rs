@@ -8,6 +8,8 @@ use std::os::unix::fs::{
 };
 use std::path::{Path, PathBuf};
 
+use super::{FsError, RetryPolicy, retry_transient};
+
 pub(super) fn is_transient_os(_err: &io::Error) -> bool {
     // Unix renames and unlinks do not fail because another process has the file open.
     // `EINTR` is handled by the platform-neutral check.
@@ -56,6 +58,20 @@ pub(super) fn sync_parent_dir(path: &Path) -> io::Result<()> {
         Err(err) if err == rustix::io::Errno::INVAL => Ok(()),
         Err(err) => Err(err.into()),
     }
+}
+
+/// Flushes `temp`, renames it over `dest`, and makes the rename durable by flushing the parent
+/// directory, where the new name lives (spec §10.2 "on Linux also `fsync` the directory").
+pub(super) fn publish(temp: &Path, dest: &Path, policy: &RetryPolicy) -> Result<(), FsError> {
+    retry_transient(policy, || {
+        let file = OpenOptions::new().write(true).open(temp)?;
+        sync_file(&file)
+    })
+    .map_err(|err| FsError::io("flush", temp, err))?;
+    retry_transient(policy, || rename_replace(temp, dest))
+        .map_err(|err| FsError::io("rename", dest, err))?;
+    retry_transient(policy, || sync_parent_dir(dest))
+        .map_err(|err| FsError::io("flush the rename of", dest, err))
 }
 
 pub(super) fn create_private_dir(path: &Path) -> io::Result<()> {

@@ -36,24 +36,12 @@ pub struct Migration {
 
 /// Every schema version this build knows, oldest first (spec §10.2).
 ///
-/// * v1 — `schema_meta` (one row per applied migration) and `blobs` (one row per published
-///   content-addressed file, spec §10.1).
+/// * v1 — the notebook store (`schema_v1.sql`): `schema_meta` (one row per applied migration),
+///   `blobs` (content-addressed assets), profiles, workspaces, views and their panes, pane
+///   drafts, surfaces, documents, cells, runs, kernel session records, and the output streams
+///   and chunk index of spec §10.1.
 pub const MIGRATIONS: &[Migration] =
-    &[Migration { version: 1, name: "schema_meta_and_blobs", sql: V1 }];
-
-const V1: &str = "
-CREATE TABLE schema_meta (
-    version       INTEGER PRIMARY KEY,
-    name          TEXT    NOT NULL,
-    applied_at_ms INTEGER NOT NULL
-) STRICT;
-
-CREATE TABLE blobs (
-    id            BLOB    NOT NULL PRIMARY KEY CHECK (length(id) = 32),
-    size          INTEGER NOT NULL CHECK (size >= 0),
-    created_at_ms INTEGER NOT NULL
-) STRICT, WITHOUT ROWID;
-";
+    &[Migration { version: 1, name: "notebook_store", sql: include_str!("schema_v1.sql") }];
 
 /// What [`migrate`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -260,7 +248,7 @@ fn write_backup(
 ) -> Result<(), StoreError> {
     let target = sqlite_path_text(temp)?;
     remove_file_retrying(temp)?;
-    // An empty user-only file (spec §10.4); `VACUUM INTO` fills it.
+    // An empty user-only file (spec §10.5); `VACUUM INTO` fills it.
     drop(create_private_file(temp)?);
     conn.execute("VACUUM INTO ?1", [target])?;
     verify_backup(temp, version)?;

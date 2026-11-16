@@ -1,6 +1,6 @@
 //! Measures `Store::put_blob` and `Store::get_blob` for a 256 KiB blob, the content flush
 //! size of spec §10.2: the median of 100 calls with distinct content, on the real file system
-//! with whatever antivirus is active (spec §10.1: gates run with Defender on).
+//! with whatever antivirus is active (spec §10.2: gates run with Defender on).
 //!
 //! ```text
 //! pwsh scripts/cargo-slot.ps1 run -p console-store --example put_time
