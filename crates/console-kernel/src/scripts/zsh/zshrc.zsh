@@ -50,6 +50,10 @@ if [[ -n $__ck_hello_token ]]; then
     if [[ ${precmd_functions[-1]-} != __ck_precmd ]]; then
       precmd_functions=(${precmd_functions:#__ck_precmd} __ck_precmd)
     fi
+    # The output marker comes before the user's preexec output: this function first.
+    if [[ ${preexec_functions[1]-} != __ck_preexec ]]; then
+      preexec_functions=(__ck_preexec ${preexec_functions:#__ck_preexec})
+    fi
     # A run may define its own zle-line-init (a framework reloaded): the loop takes it back.
     if [[ ${widgets[zle-line-init]-} != user:__ck_line_init ]]; then
       zle -N zle-line-init __ck_line_init
@@ -90,6 +94,7 @@ if [[ -n $__ck_hello_token ]]; then
       # continuation buffer instead of running it, and would append the next run to it. End
       # that run here, status 1, and throw the buffer away (send-break returns to a new
       # command line, which runs this widget again).
+      print -rn -- $'\e]7711;O;'"$__ck_run_id;$__ck_run_token"$'\e\\'
       print -r -- 'zsh: incomplete input'
       print -rn -- $'\e]7711;E;'"$__ck_run_id;$__ck_run_token;1"$'\e\\'
       __ck_enc "$PWD"
@@ -152,8 +157,17 @@ if [[ -n $__ck_hello_token ]]; then
     exit 0
   }
 
+  # The run's own output starts here, after ZLE's display of the accepted line (k0 output
+  # marker; the host shows that display as the command, not as output).
+  __ck_preexec() {
+    [[ $__ck_running == 1 ]] || return 0
+    __ck_running=2
+    print -rn -- $'\e]7711;O;'"$__ck_run_id;$__ck_run_token"$'\e\\'
+  }
+
   zmodload zsh/zleparameter 2>/dev/null
   precmd_functions=(${precmd_functions:#__ck_precmd} __ck_precmd)
+  preexec_functions=(__ck_preexec ${preexec_functions:#__ck_preexec})
   zle -N zle-line-init __ck_line_init
   unsetopt PROMPT_SP PROMPT_CR 2>/dev/null
   PROMPT_EOL_MARK=''

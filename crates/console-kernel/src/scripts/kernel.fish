@@ -140,7 +140,7 @@ function __ck_prompt --on-event fish_prompt
                 builtin history append -- $text
                 set -g __ck_pending 1
                 functions -e __ck_sigint
-                commandline -f up-or-search execute
+                commandline -f history-search-backward execute
                 return
             case complete
                 set -l before (__ck_dec $f[3] | string collect --allow-empty)

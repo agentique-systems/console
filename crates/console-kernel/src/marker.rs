@@ -11,6 +11,7 @@
 //! |---|---|---|
 //! | hello | `H;TOKEN` | once, when the kernel loop starts; everything before it is start-up output (§4.4 item 7). `TOKEN` is the one `init` carried |
 //! | start | `S;RUN_ID;TOKEN;DISCARDED` | right before the run's text executes; `DISCARDED` is the number of type-ahead bytes thrown away just before it (§4.4 item 4) |
+//! | output | `O;RUN_ID;TOKEN` | optional, between start and end: the run's own output starts here. What lies between the start marker and this one is the shell's display of the accepted command line, which zsh's line editor always draws (K.md); a host shows it as the command, not as output. A run without it has its output start at the start marker |
 //! | end | `E;RUN_ID;TOKEN;EXIT` | right after the run's execution; `EXIT` is the exit status as the shell reports it, empty when it cannot |
 //!
 //! A marker is a boundary only if its token is the one the host issued for it (single use);
@@ -56,6 +57,14 @@ pub enum Marker {
         /// Bytes of type-ahead discarded just before (§4.4 item 4).
         discarded: u64,
     },
+    /// Optional: the run's own output starts here; before it (after the start marker) is the
+    /// shell's display of the accepted command line.
+    Output {
+        /// The run's id.
+        run_id: RunId,
+        /// The run's token.
+        token: Token,
+    },
     /// The run's execution ended here.
     End {
         /// The run's id.
@@ -75,6 +84,7 @@ impl Marker {
             Marker::Start { run_id, token, discarded } => {
                 format!("S;{run_id};{};{discarded}", token.to_hex())
             }
+            Marker::Output { run_id, token } => format!("O;{run_id};{}", token.to_hex()),
             Marker::End { run_id, token, exit } => {
                 let exit = exit.map(|code| code.to_string()).unwrap_or_default();
                 format!("E;{run_id};{};{exit}", token.to_hex())
@@ -110,6 +120,7 @@ impl Marker {
                 token: token(run)?,
                 discarded: discarded.parse().map_err(|_| MessageError::BadField)?,
             }),
+            ["O", id, run, ..] => Ok(Marker::Output { run_id: run_id(id)?, token: token(run)? }),
             ["E", id, run, exit, ..] => Ok(Marker::End {
                 run_id: run_id(id)?,
                 token: token(run)?,
@@ -126,9 +137,10 @@ impl Marker {
     /// The token the marker carries.
     pub fn token(&self) -> &Token {
         match self {
-            Marker::Hello { token } | Marker::Start { token, .. } | Marker::End { token, .. } => {
-                token
-            }
+            Marker::Hello { token }
+            | Marker::Start { token, .. }
+            | Marker::Output { token, .. }
+            | Marker::End { token, .. } => token,
         }
     }
 }
@@ -153,6 +165,7 @@ mod tests {
         for marker in [
             Marker::Hello { token: token.clone() },
             Marker::Start { run_id: run_id(), token: token.clone(), discarded: 12 },
+            Marker::Output { run_id: run_id(), token: token.clone() },
             Marker::End { run_id: run_id(), token: token.clone(), exit: Some(-1_073_741_510) },
             Marker::End { run_id: run_id(), token: token.clone(), exit: None },
         ] {
@@ -185,6 +198,8 @@ mod tests {
             format!("H;{}", token.to_uppercase()),
             format!("S;{id};{token}"),
             format!("S;{id};{token};x"),
+            format!("O;{id}"),
+            format!("O;{id};short"),
             format!("E;{id};short;0"),
             format!("E;{};{token};0", &id[..35]),
             format!("X;{id};{token};0"),

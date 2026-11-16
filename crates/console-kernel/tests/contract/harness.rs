@@ -675,7 +675,14 @@ impl Kernel {
             })
             .unwrap_or_else(|| panic!("the run did not end. Terminal: {}", self.dump()));
         let Marker::End { exit, .. } = marker else { unreachable!("matched above") };
-        let output = self.screen.lock().bytes[started.output_from..at].to_vec();
+        // An output marker (zsh) ends the shell's display of the command line: the run's own
+        // output starts after it.
+        let from = self
+            .find_marker(started.output_from, Duration::ZERO, |marker| {
+                matches!(marker, Marker::Output { run_id, token } if *run_id == started.run_id && token.matches(&started.token))
+            })
+            .map_or(started.output_from, |(o_at, o_end, _)| if o_at < at { o_end } else { started.output_from });
+        let output = self.screen.lock().bytes[from..at].to_vec();
         // A `ready` before `finished` is a kernel that went idle again (Ctrl-C reached it while
         // it was idle): it says nothing about this run.
         let cwd = loop {
