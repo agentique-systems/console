@@ -624,7 +624,8 @@ mod tests {
     fn domain_and_protocol_must_not_depend_on_io_libraries() {
         for library in ["mio", "smol", "async-std", "async-io", "socket2", "rusqlite"] {
             let mut edges = healthy();
-            edges[1] = ("console-protocol", &["console-domain", "prost", "bytes", library]);
+            let deps = ["console-domain", "prost", "bytes", library];
+            edges[1] = ("console-protocol", &deps);
             let found: Vec<String> = run(&Graph::from_edges(MEMBERS, &edges))
                 .into_iter()
                 .filter(|v| v.starts_with("crates/console-protocol/"))
@@ -642,7 +643,8 @@ mod tests {
     fn the_daemon_must_not_reach_terminal_pty_session_or_kernel() {
         for crate_name in ["console-terminal", "console-pty", "console-session", "console-kernel"] {
             let mut edges = healthy();
-            edges[8] = ("consoled", &["console-platform", crate_name]);
+            let deps = ["console-platform", crate_name];
+            edges[8] = ("consoled", &deps);
             let found: Vec<String> = run(&Graph::from_edges(MEMBERS, &edges))
                 .into_iter()
                 .filter(|v| v.contains("the daemon never parses terminal output"))
@@ -671,7 +673,8 @@ mod tests {
     fn only_the_terminal_crate_may_name_the_emulator_libraries() {
         for library in ["alacritty_terminal", "vte", "ghostty-vt", "libghostty-vt-sys"] {
             let mut edges = healthy();
-            edges[13] = ("console-render", &["console-domain", library]);
+            let deps = ["console-domain", library];
+            edges[13] = ("console-render", &deps);
             let found = run(&Graph::from_edges(MEMBERS, &edges));
             assert!(
                 found.iter().any(|v| v.starts_with("crates/console-render/")
