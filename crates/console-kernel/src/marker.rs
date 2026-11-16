@@ -20,7 +20,9 @@
 //! The production scanner, which finds markers at their exact byte position in the
 //! pseudoterminal stream, belongs to `console-terminal` (§5.2); this module fixes the format.
 
-use uuid::Uuid;
+use std::str::FromStr;
+
+use console_domain::ids::RunId;
 
 use crate::error::MessageError;
 use crate::token::Token;
@@ -48,7 +50,7 @@ pub enum Marker {
     /// The run's execution starts here.
     Start {
         /// The run's id.
-        run_id: Uuid,
+        run_id: RunId,
         /// The run's token.
         token: Token,
         /// Bytes of type-ahead discarded just before (§4.4 item 4).
@@ -57,7 +59,7 @@ pub enum Marker {
     /// The run's execution ended here.
     End {
         /// The run's id.
-        run_id: Uuid,
+        run_id: RunId,
         /// The run's token.
         token: Token,
         /// Exit status as the shell reports it, if it can.
@@ -71,11 +73,11 @@ impl Marker {
         let payload = match self {
             Marker::Hello { token } => format!("H;{}", token.to_hex()),
             Marker::Start { run_id, token, discarded } => {
-                format!("S;{};{};{discarded}", run_id.as_hyphenated(), token.to_hex())
+                format!("S;{run_id};{};{discarded}", token.to_hex())
             }
             Marker::End { run_id, token, exit } => {
                 let exit = exit.map(|code| code.to_string()).unwrap_or_default();
-                format!("E;{};{};{exit}", run_id.as_hyphenated(), token.to_hex())
+                format!("E;{run_id};{};{exit}", token.to_hex())
             }
         };
         [INTRODUCER, payload.as_bytes(), TERMINATOR].concat()
@@ -99,7 +101,7 @@ impl Marker {
             if field.len() != 36 {
                 return Err(MessageError::BadField);
             }
-            Uuid::parse_str(field).map_err(|_| MessageError::BadField)
+            RunId::from_str(field).map_err(|_| MessageError::BadField)
         };
         match fields.as_slice() {
             ["H", hello] => Ok(Marker::Hello { token: token(hello)? }),
@@ -135,8 +137,8 @@ impl Marker {
 mod tests {
     use super::*;
 
-    fn run_id() -> Uuid {
-        Uuid::parse_str("01936f5a-7c4e-7d2b-9a1f-3c5e7a9b1d2f").expect("uuid")
+    fn run_id() -> RunId {
+        RunId::from_str("01936f5a-7c4e-7d2b-9a1f-3c5e7a9b1d2f").expect("run id")
     }
 
     fn payload(marker: &Marker) -> Vec<u8> {

@@ -7,16 +7,19 @@ F-003/F-004/F-010/F-041, §19.1 D-02, §19.2 Spike K, §20 · Work package M0-04
 `crates/console-pty` (`Pty::spawn_inheriting`, `Pty::hand_over`, `InheritedPipe::claim`; contract
 tests `tests/contract/inherit.rs`).
 
-**Status: Windows part done; Linux part pending** (bash, zsh, fish, pwsh on Linux need EC2
-through `cargo xtask remote`, not yet announced). Everything marked "pending" below has not run.
+**Status: Windows part done, review round 3 applied; Linux part pending** (bash, zsh, fish,
+pwsh on Linux need EC2 through `cargo xtask remote`, not yet announced). Everything marked
+"pending" below has not run. Round 3 (the review's blocker and items 2–11, and the switch to
+C-2.0 `RunId` and `KernelLevel`) is summarised in "Review round 3" below; the POSIX parts of it
+are written and wait for the Linux round.
 
 ## Results per shell
 
 | Shell (this PC) | Level | Mechanism | Contract suite | M-05 submit → running (30 runs) |
 |---|---|---|---|---|
-| PowerShell 7.5.13 (.NET tool; PSReadLine 2.3.6) | **Full** | `-NoLogo -NoExit -Command <inline kernel>`; the kernel replaces `PSConsoleHostReadLine` and `prompt` | 22 tests: 21 run and pass, 1 of them pinning a known gap (PSReadLine history); `exec` n/a | p50 0.31–0.40 ms, p95 0.44–0.74 ms (three runs) |
-| Windows PowerShell 5.1.19041 (PSReadLine 2.0.0) | **Full** | same text | same as PowerShell 7 | p50 0.73–0.97 ms, p95 0.85–1.21 ms (three runs) |
-| Git Bash 5.2.15 (MSYS2) | **Prompt** | none: MSYS2 cannot open the channel (below) | Full-level suite skipped; `kernel.bash` exercised through a test-only relay: 20 of 21 pass (below) | p50 21.8 ms, p95 23.0 ms through the test relay (two extra MSYS2 pipe crossings; not representative of bash) |
+| PowerShell 7.5.13 (.NET tool; PSReadLine 2.3.6) | **Full** | `-NoLogo -NoExit -Command <inline kernel>`; the kernel replaces `PSConsoleHostReadLine` and `prompt` | 27 tests (round 3: +5): all pass, 1 of them pinning a known gap (PSReadLine history); `exec` and bash's traps n/a | p50 0.31–0.40 ms, p95 0.44–0.74 ms (three runs, round 2) |
+| Windows PowerShell 5.1.19041 (PSReadLine 2.0.0) | **Full** | same text | same as PowerShell 7 | p50 0.73–0.97 ms, p95 0.85–1.21 ms (three runs, round 2) |
+| Git Bash 5.2.15 (MSYS2) | **Prompt** | none: MSYS2 cannot open the channel (below) | Full-level suite skipped; `kernel.bash` exercised through a test-only relay: 26 of 27 pass (below) | p50 21.8 ms, p95 23.0 ms through the test relay (two extra MSYS2 pipe crossings; not representative of bash) |
 | bash, zsh, fish, pwsh on Linux | pending | `--rcfile` loop (bash), `ZDOTDIR` chain + `zle-line-init` (zsh), `vendor_conf.d` + `fish_prompt` event (fish), PowerShell text (pwsh) | pending (EC2) | pending |
 | cmd.exe | Prompt (by spec; out of scope) | — | — | — |
 
@@ -42,16 +45,21 @@ written).
 ## Contract suite (spec §15.1, §4.4 items 1–9)
 
 One suite (`tests/contract/suite.rs`), instantiated per shell; a missing shell or backend prints
-`SKIP` and passes. Windows result: `cargo nextest run -p console-kernel -p console-pty` → 360
-tests, 360 passed (PowerShell 7 and 5.1 each 22 contract tests with real sessions; the MSYS2
-evidence test; bash, zsh, fish and the test-relay instance skip on Windows by default).
+`SKIP` and passes. Windows result, round 3: `cargo nextest run -p console-pty -p console-kernel
+-p console-mux -p consoled -p console-shell` with the test relay enabled → 933 tests: 930 passed;
+failed: the known MSYS2 type-ahead gap (relay) and an ASCII check of the scripts (two `…` in a
+comment, fixed, unit tests 28 of 28 pass after); timed out: `console-pty::fidelity
+volume::markers_in_volume::inbox` (Spike E's in-box ConPTY volume test, not changed here; alone
+it passes in 102 s of its 120 s, so the timeout was load from the parallel run). PowerShell 7 and
+5.1 each run 27 contract tests with real sessions; bash, zsh, fish skip on Windows.
 
 **bash through the test relay** (column 5): to exercise `kernel.bash` before Linux is
 available, the suite can run it on Git Bash with the channel carried by a test-only native relay
 (`pty-fixture relay`, started by bash as a coprocess; set `CK_TEST_RELAY_FIXTURE` to a copy of
 the fixture). This is **not a product path** (Git Bash is Prompt level, see below) and its
 numbers include the relay's hop; it is evidence that the bash loop's logic works on bash 5.2:
-20 of 21 pass. Running it found two bugs in `kernel.bash` (finding 6).
+26 of 27 pass. Running it found two bugs in `kernel.bash` (finding 6) and, in round 3, a lost
+run after a late Ctrl-C (review round 3, item 6).
 
 | Test | Spec | pwsh 7.5 | PS 5.1 | bash (test relay) |
 |---|---|---|---|---|
@@ -75,6 +83,11 @@ numbers include the relay's hop; it is evidence that the bash loop's logic works
 | programs_cannot_reach_the_channel: probe of every handle number the channel had, from a program a run starts and from one the profile started | §4.3 | pass | pass | n/a |
 | code_page_is_utf8_in_every_run (`chcp 437` in one run; UTF-8 intact in the next) | §5.8.4 | pass | pass | n/a |
 | optional_requests (`is-complete`, `render-prompt`) | §4.3, F-041 | pass | pass | pass (`${PS1@P}`) |
+| incomplete_and_empty_text (round 3) | §4.4.1 | pass (exit 1, `ParserError`) | pass | pass (exit 2, syntax error) |
+| interrupt_at_the_end_of_a_run (round 3) | §4.4.3, §4.4.5 | pass | pass | pass (after the SIGINT fix) |
+| the_loop_survives_runs_that_replace_its_parts (round 3) | review 7 | pass | pass | n/a |
+| user_traps_and_the_channel (round 3) | §4.3, review 2 | n/a | n/a | pass |
+| text_round_trips_exactly (round 3) | §4.3, review 9 | pass (via `add-history`) | pass | pass (CR dropped by MSYS2's parser, expected there) |
 | real_configuration_starts | §4.4.9 | pass | pass | pass |
 | m05_submit_to_running | M-05 | see table above | see table above | see table above |
 
@@ -126,15 +139,18 @@ misses the deadline** (PowerShell loads its completion machinery on first use).
 * **Start:** `bash --rcfile <dir>/kernel.bash -i` (login shells: `CONSOLE_KERNEL_LOGIN=1`, and
   the file loads `/etc/profile` and the first of `~/.bash_profile`, `~/.bash_login`, `~/.profile`,
   because bash ignores `--rcfile` for a login shell).
-* **Channel:** the inherited descriptors are moved to 62 and 63; the user's startup files and
-  every run execute with both closed (`… 62<&- 63>&-`: bash saves them close-on-exec and restores
-  them afterwards), so no program the shell starts inherits them.
-* **Loop:** `PROMPT_COMMAND` holds a top-level loop (`while :; do while __ck_next "$?"; do
-  builtin eval -- "$__ck_text" 62<&- 63>&-; done; done`). bash runs `PROMPT_COMMAND` at the top
-  level, so the text runs in the global scope. On Ctrl-C bash abandons the command, returns to its
-  read loop, and runs `PROMPT_COMMAND` again: the loop is re-entered and ends the interrupted run
-  first (`$?` is 130). Readline never runs; `PS1` is never drawn. A `break` in a run leaves only
-  the inner loop.
+* **Channel:** the inherited descriptors are moved to 62 and 63; every call into the user's code
+  (startup files, runs, `PROMPT_COMMAND` entries, completion functions, prompt expansion, the
+  DEBUG trap) executes with both closed (`62<&- 63>&-`: bash saves them close-on-exec and
+  restores them afterwards), so no program the shell starts inherits them (round 3, item 2).
+* **Loop:** `PROMPT_COMMAND` holds a top-level loop: `while :; do while { <guard> } 62<&-
+  63>&-; __ck_next; do { __ck_int_user; __ck_debug_on; builtin eval -- "$__ck_text"; } 62<&-
+  63>&-; done; done`. The guard, at the top level, takes `$?`, ignores SIGINT again and takes
+  and removes the DEBUG trap. bash runs `PROMPT_COMMAND` at the top level, so the text runs in
+  the global scope. On Ctrl-C in user code bash abandons the command, returns to its read loop,
+  and runs `PROMPT_COMMAND` again: the loop is re-entered and ends the interrupted run first
+  (`$?` is 130). SIGINT is ignored in the kernel's own code (round 3, item 6). Readline never
+  runs; `PS1` is never drawn. A `break` in a run leaves only the inner loop.
 * **History:** history expansion as for a typed line (`history -p`, the expanded line echoed as
   bash does; an expansion error is shown and nothing runs), then `history -s` (honouring
   `ignorespace`).
@@ -274,20 +290,137 @@ misses the deadline** (PowerShell loads its completion machinery on first use).
    `hello` on the channel arrives before the profile's last bytes have crossed ConPTY. Hence the
    `init` message and the hello marker (deviation below).
 
+## Review round 3
+
+The independent review asked for changes (one blocker). What was done, and where the evidence
+is. "Windows" means tested on this PC; "Linux round" means written now and tested on EC2.
+
+1. **Blocker — incomplete input (all shells).** Text the shell would not run at once now ends
+   as a run of its own and never waits for, or leaks into, the next run.
+   * PowerShell: the kernel parses the text first (`Parser::ParseInput`); if any error is
+     `IncompleteInput`, it writes the start marker, `ParserError: <message>`, and the end marker
+     with exit 1 itself, and never returns the text to the host loop. Empty or blank text ends
+     with exit 0 the same way. Windows: `incomplete_and_empty_text` passes on both PowerShells;
+     with the check removed it fails (the console host shows its `>> ` continuation prompt).
+   * bash: `eval` of incomplete text is a syntax error ("unexpected end of file", status 2); bash
+     never asks for a continuation line here. Confirmed on bash 5.2 and through the test relay.
+   * zsh: an accepted incomplete line goes into zsh's continuation buffer (`PREBUFFER`), not to
+     `preexec`. The next `zle-line-init` sees `PREBUFFER` non-empty with the run still pending,
+     writes both markers (exit 1, `zsh: incomplete input`), and discards the buffer with
+     `send-break`. Empty text: zsh would run nothing and call no hook, so the kernel ends the run
+     itself (exit 0). Linux round.
+   * fish: `commandline --is-valid` returns 2 for incomplete text (an open block or quote); the
+     kernel then ends the run itself (exit 1, `fish: incomplete input`) and clears the command
+     line. Empty text: exit 0, same way. Linux round.
+2. **bash: the channel closed for every call into user code** — runs (`{ builtin eval -- … ; }
+   62<&- 63>&-`), `PROMPT_COMMAND` entries, completion functions, `${PS1@P}`, and the user's
+   DEBUG trap. The DEBUG trap is now set only for runs; bash scopes it to functions (a function
+   entered while it is set does not see it, and what the function does to it is undone on
+   return; checked on bash 5.2), so the kernel reads and removes it at the top level of the loop,
+   or in a function entered without it after a hook set it (bash-preexec installs its trap from
+   its first prompt hook). The POSIX probe test now also starts probes from a `PROMPT_COMMAND`
+   hook (bash; `precmd` hook in zsh) and from a completion function (bash); all must report
+   `absent` (Linux round). Windows, through the test relay: the new `user_traps_and_the_channel`
+   (a DEBUG trap installed by a prompt hook fired only with descriptor 62/63 closed, and still
+   fires in runs; a run sees the user's own SIGINT disposition) passes.
+   **System startup files run before the kernel with the inherited descriptors open:**
+   `/etc/bash.bashrc` (bash built with `SYS_BASHRC`, as on Debian and Ubuntu, reads it before
+   any `--rcfile`), `/etc/zshenv` (`/etc/zsh/zshenv`), and, for fish, fish's own `config.fish`
+   and `vendor_conf.d` files that sort before `console-kernel.fish`. Meaning: a program such a
+   file starts in the background keeps the channel's descriptors for the session, so it could
+   read `init` (and with it the hello token) or later `run` messages, and the host would not see
+   the channel end when the shell exits. These files belong to the administrator, and the
+   common ones only set variables and functions. The Linux round checks the distribution's
+   files; a probe from a system file needs root on the EC2 builder.
+3. **allexport:** `local -; set +a` in bash's `__ck_next`, `setopt localoptions noallexport` in
+   zsh's hooks, and the kernel's variables unexported explicitly. The test
+   `nothing_secret_in_environments_or_command_lines` now turns on `set -a`/`setopt allexport`
+   before it checks (Linux round; through the relay on Windows: pass).
+4. **A user `-NoProfile` is refused** in the PowerShell plan (with an inline text that is the
+   shape Defender flagged, ADR-008 Amendment B); such a profile runs at Prompt level. Unit test.
+5. **`InheritedPipe::claim` is an `unsafe fn`** with a `# Safety` section (the caller guarantees
+   that the name came from the parent and that nothing else in the process owns it).
+6. **The end marker is never lost.** Every kernel writes the end marker (and `finished`) first
+   and clears the run state last. PowerShell: `PSConsoleHostReadLine` ends a run still open
+   (Ctrl-C between the run's end and `prompt`), and the percent-encoding works in chunks
+   (`[Uri]::EscapeDataString` and `UnescapeDataString` refuse long strings on .NET Framework,
+   that is Windows PowerShell 5.1: encoding in 8,192-character chunks that never split a
+   surrogate pair, decoding in 30,000-character chunks that never split `%XX` or a UTF-8
+   sequence; 200 KB round-trip, item 9). bash: Ctrl-C in the prompt hooks re-enters the loop, which goes on with
+   the end marker without running the hooks again. Windows: `interrupt_at_the_end_of_a_run`
+   (eight Ctrl-Cs from just before to just after a run's end, each followed by a check run)
+   passes on both PowerShells and through the relay.
+   **It found a lost run in bash:** a late Ctrl-C could hit after the kernel had read the next
+   `run` and before its start marker, so that run never started and never ended. Fix: SIGINT is
+   ignored in the kernel's own code, and the user's disposition (their `trap … INT`, or the
+   default) is in place for every call into user code. Negative check: without the fix, 1 of 3
+   test runs failed ("did not start"); with it, 10 of 10 passed. zsh and fish: an accepted run
+   that never started (Ctrl-C between the two, or a line the shell would not run) is ended by the
+   next `precmd`/`fish_prompt` with both markers (Linux round).
+7. **Loop integrity (PowerShell).** `prompt` checks `PSConsoleHostReadLine` and puts the
+   kernel's back, `PSConsoleHostReadLine` does the same for `prompt` (a theme's prompt is kept for
+   `render-prompt`), and both put back the kernel's state variable. Every cmdlet the kernel calls
+   is module-qualified (`Microsoft.PowerShell.Management\Set-Item`,
+   `Microsoft.PowerShell.Core\Add-History`), or replaced by .NET (`[DateTime]::Now`, no
+   `Where-Object`). Windows: `the_loop_survives_runs_that_replace_its_parts` (runs that remove
+   `PSConsoleHostReadLine`, remove `$global:__ConsoleKernel`, re-import PSReadLine, shadow
+   `Set-Item`/`Add-History`/`Where-Object` with functions and `Get-Date` with an alias, and set a
+   theme prompt; after each one a run works, and `add-history` and `is-complete` still work) passes
+   on both PowerShells.
+8. **Host rules for the start (k0), as the harness implements them:** accept only the first
+   `hello` (a second is ignored); hand over the new pipes only after the in-band hello marker
+   with the init token has arrived; time out if `rebound` does not come. **The window before the
+   rebind:** PowerShell runs the profiles before the kernel text, while `init` waits in the
+   inherited pipe and the inherited handles are inheritable. A program a profile starts can
+   therefore read `init` before the kernel does (the kernel then never says hello, and the host
+   times out and starts the session at a lower level), or write to the channel before the
+   rebind. After the rebind it holds only dead pipes (`programs_cannot_reach_the_channel`). The
+   POSIX kernels read `init` before any of the user's files (but see item 2 for system files).
+9. **k0 framing.** Both sides decode from bytes (a shell may send a path that is not UTF-8; it
+   arrives with U+FFFD for the bad bytes); both read lines through a bounded reader (host:
+   `LineReader`, a longer line is skipped and reported as `TooLong`; bash `read -n 1048577`;
+   fish `read --nchars 1048577`; PowerShell's `StreamReader.ReadLineAsync` has no bound, so the
+   kernel drops a longer line after reading it; zsh's `read` has no bound. Those two rely on the
+   host, the trusted side, never sending more than 1 MiB); `encode` refuses NUL and lines over
+   1 MiB.
+   `text_round_trips_exactly`: `%`, `+`, `%25`, quotes, backslash, CR, tab, non-ASCII and
+   astral characters, and 200 KB of text arrive byte for byte (SHA-256 of what the shell got),
+   NUL is refused before sending. Windows: pass on both PowerShells and through the relay, where
+   **MSYS2 bash's parser drops CR from command text** (the variable holding the text keeps it,
+   `igncr` is off): an MSYS2 trait; the test expects it there only. On Linux the test also cds
+   into a directory whose name is not UTF-8.
+10. **`Pty::spawn_inheriting`** documents the inheritance race: another thread that creates a
+    process with inheritance between the creation of the pipes and the spawn inherits them too;
+    the session host serialises process creation.
+11. **zsh `complete`: a recorded gap.** zsh's completion system runs only inside a completion
+    widget and lists its matches on the screen; capturing them needs a second pseudoterminal
+    (`zsh/zpty`, as zsh-capture-completion does). The zsh kernel does not announce `complete`; the
+    host uses its own path and command completion. **fish's prompt between runs: fixed.** The
+    kernel no longer defines an empty prompt in its `vendor_conf.d` file (which also stopped the
+    autoload of the user's `functions/fish_prompt.fish`); at the first `fish_prompt` event, before
+    fish draws anything, it keeps the user's prompt (from `config.fish`, the autoloaded file, or
+    fish's default) for `render-prompt`, which fish now announces, and then empties the prompt.
+12. **C-2.0:** run ids are `console_domain::ids::RunId`, the level is `LaunchSpec::level`
+    (`KernelLevel`); the bootstrap refuses to plan anything but `Full` (`NotFullLevel`).
+
 ## Known differences from typing at a prompt
 
 * **PowerShell:** a run that replaces `prompt` ends without an exit status once; the debugger's
-  nested prompt (`[DBG]:`) would read debugger commands from the next `Run`; Ctrl-C arriving in the
-  instant between a run's end and the kernel's idle state is not covered; PSReadLine features that
-  act while typing (predictions, key handlers) do not apply (Console's editor replaces them);
-  PSReadLine history gap (finding 3).
-* **bash:** `$_`, `$LINENO`, and `BASH_COMMAND` reflect the loop; a user DEBUG trap also fires
-  for the loop's own two commands per run (`bash-preexec` still sees the right command, from
-  history); `PS0` is never shown; `HISTCONTROL=ignoredups`/`erasedups` and `HISTIGNORE` are not
-  applied (`ignorespace` is); `break 2` in a run would leave the loop; bash runs `PROMPT_COMMAND`
-  with `interactive` cleared internally (no "There are stopped jobs" warning on `exit`); when bash
-  prints job notifications ("[1]+ Done") inside the loop was not observed (no test; EC2).
-* **zsh, fish:** pending.
+  nested prompt (`[DBG]:`) would read debugger commands from the next `Run`; PSReadLine features
+  that act while typing (predictions, key handlers) do not apply (Console's editor replaces
+  them); PSReadLine history gap (finding 3); incomplete text ends with exit 1 and the parser's
+  message (at a prompt PowerShell would wait for more lines).
+* **bash:** `$_`, `$LINENO`, and `BASH_COMMAND` reflect the loop; a user DEBUG trap fires for the
+  run's commands and for the loop's commands right after a run (with the channel closed), never
+  between runs (`bash-preexec` still sees the right command, from history); SIGINT is ignored
+  between runs (Ctrl-C there does nothing, as in PowerShell), and a Ctrl-C during a completion
+  function ends that request without a reply (the host sees `ready`); `PS0` is never shown;
+  `HISTCONTROL=ignoredups`/`erasedups` and `HISTIGNORE` are not applied (`ignorespace` is);
+  `break 2` in a run would leave the loop; bash runs `PROMPT_COMMAND` with `interactive` cleared
+  internally (no "There are stopped jobs" warning on `exit`); when bash prints job notifications
+  ("[1]+ Done") inside the loop was not observed (no test; EC2).
+* **zsh:** incomplete text ends with exit 1; no `complete` (item 11). **fish:** incomplete text
+  ends with exit 1. Others pending.
 
 ## Deviations from the spec text (proposed for the spec and the ADR)
 
@@ -304,8 +437,8 @@ misses the deadline** (PowerShell loads its completion machinery on first use).
    shell counts positions in its own units); `Completions` returns the replaced text, not a range.
 5. **`env_delta`** (`Ready`, `Finished`) is not in k0: no consumer is specified; a later minor
    version can append it as fields.
-6. **`run_id`** is the run's UUID (there is no `RunId` on `main` yet), and the bootstrap reads the
-   current `LaunchSpec`, which has no `level` field; the plan is for Full level.
+6. ~~`run_id` is a plain UUID; `LaunchSpec` has no level.~~ Resolved in round 3 by C-2.0:
+   `RunId` and `LaunchSpec::level` are used.
 7. **Interrupted** is decided by the host (it sent the interrupt), not by the exit status, which
    differs per shell and platform (PowerShell 1 or `0xC000013A`, MSYS2 bash 0).
 

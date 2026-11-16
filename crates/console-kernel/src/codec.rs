@@ -52,7 +52,21 @@ pub fn text_field(text: &str) -> String {
 
 /// Decodes a percent-encoded field (without its [`TEXT_PREFIX`]) into text.
 pub fn decode(field: &str) -> Result<String, MessageError> {
-    let bytes = field.as_bytes();
+    decode_bytes(field.as_bytes())
+}
+
+/// Decodes a text field given as bytes: it must start with [`TEXT_PREFIX`]; any byte may
+/// follow, raw or percent-encoded.
+pub fn decode_text_field_bytes(field: &[u8]) -> Result<String, MessageError> {
+    match field.split_first() {
+        Some((b'=', rest)) => decode_bytes(rest),
+        _ => Err(MessageError::NotText),
+    }
+}
+
+/// Decodes a percent-encoded field (without its [`TEXT_PREFIX`]) given as bytes; invalid UTF-8
+/// in the result is replaced.
+pub fn decode_bytes(bytes: &[u8]) -> Result<String, MessageError> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;
     while at < bytes.len() {

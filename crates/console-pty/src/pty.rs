@@ -247,6 +247,14 @@ impl Pty {
     ///
     /// The caller's copies are closed when this returns, whether or not the spawn succeeded:
     /// the child then holds the only copies of those ends (the caller keeps the other ends).
+    ///
+    /// **Process creation must be serialised in the caller.** On Windows the ends are
+    /// inheritable for the duration of this call; a process that another thread of the caller
+    /// creates at the same moment with handle inheritance and without a handle list (Rust's
+    /// `std::process::Command` does exactly that) inherits them too. The session host starts
+    /// processes from one thread only. On POSIX the ends keep close-on-exec in the caller, so a
+    /// concurrent `exec` elsewhere does not see them (a concurrent `fork` copies them until its
+    /// `exec`).
     pub fn spawn_inheriting(
         backend: &PtyBackend,
         spec: &SpawnSpec,

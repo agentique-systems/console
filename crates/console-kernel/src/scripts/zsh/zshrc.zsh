@@ -39,16 +39,26 @@ if [[ -n $__ck_hello_token ]]; then
   # run in progress (or says hello the first time).
   __ck_precmd() {
     local s=$?
+    # A token assigned under allexport would be exported to every program (spec 4.4 item 8).
+    setopt localoptions noallexport
     __ck_user_ps1=$PS1 __ck_user_rps1=${RPS1-}
     PS1='' PS2='' RPS1='' RPROMPT=''
     if [[ ${precmd_functions[-1]-} != __ck_precmd ]]; then
       precmd_functions=(${precmd_functions:#__ck_precmd} __ck_precmd)
     fi
+    if [[ -n $__ck_pending ]]; then
+      # A run zsh accepted but never started (Ctrl-C between the two, or a line with nothing
+      # to run): its start marker now; it ends below like any other.
+      __ck_pending=
+      print -rn -- $'\e]7711;S;'"$__ck_run_id;$__ck_run_token;0"$'\e\\'
+      __ck_running=1
+    fi
     if [[ -n $__ck_running ]]; then
-      __ck_running=
+      # The end marker first, the state last: Ctrl-C half-way leaves the run to the next call.
       print -rn -- $'\e]7711;E;'"$__ck_run_id;$__ck_run_token;$s"$'\e\\'
       __ck_enc "$PWD"
       __ck_send "finished $__ck_run_id $s $REPLY"
+      __ck_running=
     elif [[ -z $__ck_said_hello ]]; then
       __ck_said_hello=1
       if [[ -n $__ck_user_zdotdir_set || $__ck_user_zdotdir != $HOME ]]; then
@@ -64,8 +74,23 @@ if [[ -n $__ck_hello_token ]]; then
 
   # The kernel loop's read step.
   __ck_line_init() {
+    setopt localoptions noallexport
     local line
     local -a f
+    if [[ -n $PREBUFFER && -n $__ck_pending ]]; then
+      # The last run's text was incomplete (an open block or quote): zsh accepted it into its
+      # continuation buffer instead of running it, and would append the next run to it. End
+      # that run here, status 1, and throw the buffer away (send-break returns to a new
+      # command line, which runs this widget again).
+      __ck_pending=
+      print -rn -- $'\e]7711;S;'"$__ck_run_id;$__ck_run_token;0"$'\e\\'
+      print -r -- 'zsh: incomplete input'
+      print -rn -- $'\e]7711;E;'"$__ck_run_id;$__ck_run_token;1"$'\e\\'
+      __ck_enc "$PWD"
+      __ck_send "finished $__ck_run_id 1 $REPLY"
+      zle .send-break
+      return
+    fi
     __ck_enc "$PWD"
     __ck_send "ready $REPLY"
     while IFS= read -r -u $__ck_in line; do
@@ -74,7 +99,17 @@ if [[ -n $__ck_hello_token ]]; then
         run)
           [[ ${f[2]-} =~ '^[0-9a-f-]{36}$' && ${f[3]-} =~ '^[0-9a-f]{32}$' && ${f[4]-} == =* ]] || continue
           __ck_run_id=$f[2] __ck_run_token=$f[3]
+          typeset +x __ck_run_id __ck_run_token
           __ck_dec "$f[4]"
+          if [[ $REPLY != *[^[:space:]]* ]]; then
+            # Empty text: zsh would run nothing and call no hook. The run ends here, status 0.
+            print -rn -- $'\e]7711;S;'"$__ck_run_id;$__ck_run_token;0"$'\e\\'
+            print -rn -- $'\e]7711;E;'"$__ck_run_id;$__ck_run_token;0"$'\e\\'
+            __ck_enc "$PWD"
+            __ck_send "finished $__ck_run_id 0 $REPLY"
+            __ck_send "ready $REPLY"
+            continue
+          fi
           BUFFER=$REPLY
           CURSOR=$#BUFFER
           __ck_pending=1
@@ -107,7 +142,7 @@ if [[ -n $__ck_hello_token ]]; then
   __ck_preexec() {
     [[ -n $__ck_pending ]] || return 0
     __ck_pending=
-    setopt localoptions nomultibyte
+    setopt localoptions nomultibyte noallexport
     local junk n=0
     while read -r -s -t 0 -k 1 junk; do
       (( n += ${#junk} ))

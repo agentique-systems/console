@@ -309,6 +309,10 @@ pub fn multi_line_commands(shell: &Shell, backend: &PtyBackend) {
 pub fn nothing_secret_in_environments_or_command_lines(shell: &Shell, backend: &PtyBackend) {
     let dialect = Dialect(shell.kind);
     let mut kernel = hermetic(shell, backend);
+    // With "export every assignment" on, the kernel's own variables must still not be exported.
+    if let Some(on) = dialect.allexport_on() {
+        assert_eq!(kernel.run(on).exit, Some(0));
+    }
     kernel.run(&dialect.echo("ck-one"));
     let dump = kernel.run(&dialect.environment_dump());
     let text = dump.text();
@@ -406,12 +410,26 @@ pub fn programs_cannot_reach_the_channel(shell: &Shell, backend: &PtyBackend) {
                 home.join(".config/fish/config.fish"),
                 format!("env CK_PROBE='profile;;{go}' '{exe}' {args} &\n"),
             ),
-            ShellKind::Zsh => {
-                (home.join(".zshrc"), format!("CK_PROBE='profile;;{go}' '{exe}' {args} &\n"))
-            }
-            ShellKind::Bash => {
-                (home.join(".bashrc"), format!("CK_PROBE='profile;;{go}' '{exe}' {args} &\n"))
-            }
+            // zsh and bash also start a probe from a prompt hook (once) and, bash, from a
+            // completion function: user code the kernel calls between runs.
+            ShellKind::Zsh => (
+                home.join(".zshrc"),
+                format!(
+                    "CK_PROBE='profile;;{go}' '{exe}' {args} &\n\
+                     ck_probe_hook() {{ if [[ -z $ck_probe_hook_done ]]; then ck_probe_hook_done=1; CK_PROBE='hook;;{go}' '{exe}' {args} & fi }}\n\
+                     precmd_functions+=(ck_probe_hook)\n"
+                ),
+            ),
+            ShellKind::Bash => (
+                home.join(".bashrc"),
+                format!(
+                    "CK_PROBE='profile;;{go}' '{exe}' {args} &\n\
+                     ck_probe_hook() {{ if [[ -z $ck_probe_hook_done ]]; then ck_probe_hook_done=1; CK_PROBE='hook;;{go}' '{exe}' {args} & fi; }}\n\
+                     PROMPT_COMMAND=ck_probe_hook\n\
+                     _ck_probe_complete() {{ CK_PROBE='completion;;{go}' '{exe}' {args} & COMPREPLY=(ck-x); }}\n\
+                     complete -F _ck_probe_complete ck-probecmd\n"
+                ),
+            ),
         };
         std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
         std::fs::write(path, text).expect("startup file");
@@ -430,15 +448,39 @@ pub fn programs_cannot_reach_the_channel(shell: &Shell, backend: &PtyBackend) {
     }
     let go = kernel.home().join("ck-probe-go.txt");
     std::fs::write(&go, format!("{go_names}\n")).expect("go file");
-    let deadline = Instant::now() + TIMEOUT;
-    let profile_line = loop {
-        let text = visible(&kernel.bytes());
-        if let Some(at) = text.find("CKPROBE profile") {
-            break text[at..].lines().next().unwrap_or_default().to_owned();
+    let report = |kernel: &Kernel, label: &str| -> String {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let text = visible(&kernel.bytes());
+            if let Some(at) = text.find(&format!("CKPROBE {label}")) {
+                break text[at..].lines().next().unwrap_or_default().to_owned();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no report from the {label} probe: {}",
+                kernel.dump()
+            );
+            std::thread::sleep(Duration::from_millis(100));
         }
-        assert!(Instant::now() < deadline, "no report from the profile's probe: {}", kernel.dump());
-        std::thread::sleep(Duration::from_millis(100));
     };
+    let profile_line = report(&kernel, "profile");
+    // The prompt hook's probe (started before hello) and the completion function's probe.
+    let mut hook_lines = Vec::new();
+    if matches!(shell.kind, ShellKind::Bash | ShellKind::Zsh) {
+        hook_lines.push(report(&kernel, "hook"));
+    }
+    if shell.kind == ShellKind::Bash {
+        let (_, _) = kernel.request(&HostMessage::Complete {
+            req: 77,
+            before: "ck-probecmd x".into(),
+            after: String::new(),
+        });
+        hook_lines.push(report(&kernel, "completion"));
+    }
+    for line in &hook_lines {
+        let states: Vec<&str> = line.split(' ').skip(2).collect();
+        assert!(states.iter().all(|s| *s == "absent"), "{line}");
+    }
     let all = names.join(",");
     let run = kernel.run(&match shell.kind {
         ShellKind::Pwsh | ShellKind::WindowsPowerShell => {
@@ -500,6 +542,179 @@ pub fn code_page_is_utf8_in_every_run(shell: &Shell, backend: &PtyBackend) {
     assert_contains(&switched, "437");
     assert_contains(&kernel.run(show), "ck-\u{e9}-\u{2713}-\u{65e5}");
     assert_contains(&kernel.run("chcp.com"), "65001");
+}
+
+/// Spec §4.4 item 1 (review blocker, round 3): text the shell would not run at once ends as a
+/// run of its own and never leaks into the next one. Empty text ends with status 0; incomplete
+/// text (an open block) ends with a non-zero status, unexecuted, instead of leaving the shell
+/// waiting for a continuation line.
+pub fn incomplete_and_empty_text(shell: &Shell, backend: &PtyBackend) {
+    let dialect = Dialect(shell.kind);
+    let mut kernel = hermetic(shell, backend);
+    for empty in ["", "   ", "\n"] {
+        let run = kernel.run(empty);
+        assert_eq!(run.exit, Some(0), "empty text {empty:?}: {}", printable(&run.output));
+    }
+    let incomplete = kernel.run(&dialect.incomplete_text());
+    assert!(
+        matches!(incomplete.exit, Some(code) if code != 0),
+        "{:?}: {}",
+        incomplete.exit,
+        printable(&incomplete.output)
+    );
+    assert!(!incomplete.text().contains("ck-incomplete"), "it ran: {}", incomplete.text());
+    eprintln!(
+        "{:?} incomplete text: exit {:?}, output {:?}",
+        shell.kind,
+        incomplete.exit,
+        incomplete.text().trim()
+    );
+    for word in ["ck-after", "ck-again"] {
+        let after = kernel.run(&dialect.echo(word));
+        assert_eq!(after.exit, Some(0), "{}", printable(&after.output));
+        assert_contains(&after, word);
+        assert!(
+            !after.text().contains("ck-incomplete"),
+            "the incomplete text leaked: {}",
+            after.text()
+        );
+    }
+}
+
+/// Spec §4.4 items 3 and 5 (review item 6): Ctrl-C that arrives as a run ends, just before,
+/// during, or just after its end, never loses the end marker, and the kernel goes on.
+pub fn interrupt_at_the_end_of_a_run(shell: &Shell, backend: &PtyBackend) {
+    let dialect = Dialect(shell.kind);
+    let mut kernel = hermetic(shell, backend);
+    for i in 0..8u64 {
+        let started = kernel.start_run(&dialect.sleep_ms(300));
+        std::thread::sleep(Duration::from_millis(240 + 15 * i));
+        kernel.pty.interrupt().expect("Ctrl-C");
+        kernel.finish_run(started, Duration::from_secs(20));
+        let word = format!("ck-alive-{i}");
+        assert_contains(&kernel.run(&dialect.echo(&word)), &word);
+    }
+}
+
+/// Review item 7 (PowerShell): the loop puts itself back when a run removes or replaces its
+/// parts (its read step, its state variable, PSReadLine re-imported, the prompt), and it calls
+/// no cmdlet that a user's function or alias of the same name could replace.
+pub fn the_loop_survives_runs_that_replace_its_parts(shell: &Shell, backend: &PtyBackend) {
+    if !matches!(shell.kind, ShellKind::Pwsh | ShellKind::WindowsPowerShell) {
+        eprintln!("SKIP: the PowerShell kernel's own functions");
+        return;
+    }
+    let mut kernel = hermetic(shell, backend);
+    let replacements = [
+        "Remove-Item -Path Function:\\PSConsoleHostReadLine",
+        "Remove-Variable -Name __ConsoleKernel -Scope Global",
+        "Import-Module PSReadLine -Force",
+        "function global:Set-Item { throw 'shadowed' }; function global:Add-History { throw 'shadowed' }; \
+         function global:Where-Object { throw 'shadowed' }; Set-Alias -Name Get-Date -Value Get-Process -Scope Global; \
+         Remove-Item -Path Function:\\PSConsoleHostReadLine",
+        "function global:prompt { 'CKTHEME> ' }",
+    ];
+    for (i, text) in replacements.iter().enumerate() {
+        let run = kernel.run(text);
+        eprintln!("{:?} after {text:?}: exit {:?}", shell.kind, run.exit);
+        let word = format!("ck-alive-{i}");
+        assert_contains(&kernel.run(&format!("Write-Output '{word}'")), &word);
+    }
+    // With the shadowing functions still defined, add-history and is-complete work.
+    kernel.send(&HostMessage::AddHistory { text: "Write-Output ck-added-after".into() });
+    let tail = kernel.run("Get-History -Count 1 | ForEach-Object { 'engine:' + $_.CommandLine }");
+    assert_contains(&tail, "engine:Write-Output ck-added-after");
+    let (reply, _) = kernel.request(&HostMessage::IsComplete { req: 5, text: "if (1) {".into() });
+    assert_eq!(reply, ShellMessage::Completeness { req: 5, state: Completeness::Incomplete });
+}
+
+/// Review item 2 (bash): the user's DEBUG trap, also one a prompt hook installs the way
+/// bash-preexec does, fires only with the channel closed, and still fires in runs; runs see the
+/// user's own SIGINT disposition (the kernel ignores SIGINT only in its own code).
+pub fn user_traps_and_the_channel(shell: &Shell, backend: &PtyBackend) {
+    if shell.kind != ShellKind::Bash {
+        eprintln!("SKIP: bash's DEBUG trap and SIGINT handling");
+        return;
+    }
+    let setup = |home: &Path| {
+        std::fs::write(
+            home.join(".bashrc"),
+            "ck_dbg() { if { : >&63; } 2>/dev/null || { : <&62; } 2>/dev/null; then ck_dbg_open=$((ck_dbg_open+1)); else ck_dbg_closed=$((ck_dbg_closed+1)); fi; }\n\
+             ck_install() { trap ck_dbg DEBUG; }\n\
+             PROMPT_COMMAND=ck_install\n",
+        )
+        .expect(".bashrc");
+    };
+    let mut kernel =
+        Kernel::start(shell, backend, &Options { setup: &setup, ..Options::default() });
+    kernel.run("true");
+    assert_contains(&kernel.run("trap -p DEBUG"), "ck_dbg");
+    let counts = kernel.run("echo \"ck-dbg open=${ck_dbg_open:-0} closed=${ck_dbg_closed:-0}\"");
+    let text = counts.text();
+    assert!(text.contains("ck-dbg open=0 closed="), "{text}");
+    assert!(!text.contains("closed=0"), "the trap never fired in a run: {text}");
+    // No SIGINT disposition of the user's: a run sees none (not the kernel's "ignore").
+    let none = kernel.run("echo \"ck-int[$(trap -p INT)]\"");
+    assert_contains(&none, "ck-int[]");
+    kernel.run("trap 'echo ck-int-trap' INT");
+    kernel.run("true");
+    assert_contains(&kernel.run("trap -p INT"), "echo ck-int-trap");
+    kernel.run("trap - INT");
+    assert_contains(&kernel.run("echo \"ck-int[$(trap -p INT)]\""), "ck-int[]");
+}
+
+/// Review item 9 (k0 framing): text crosses the channel byte for byte, also `%`, `+`, quotes,
+/// a backslash, CR, tab, non-ASCII, and 200 KB of it; text with NUL cannot be sent. Shown by
+/// the SHA-256 of what the shell received (PowerShell: the text `add-history` stored; POSIX
+/// shells: the run's own text, as a here-document or a quoted word). On Linux, a directory name
+/// that is not UTF-8 travels in `finished` as bytes and arrives with the bad byte replaced.
+pub fn text_round_trips_exactly(shell: &Shell, backend: &PtyBackend) {
+    use sha2::{Digest, Sha256};
+    let dialect = Dialect(shell.kind);
+    let powershell = matches!(shell.kind, ShellKind::Pwsh | ShellKind::WindowsPowerShell);
+    let mut kernel = hermetic(shell, backend);
+    let special = "ck % + %25 \" ' \\ $x `n \u{e9} \u{65e5}\u{672c} \u{1f680} tab\tcr\rend";
+    let long: String =
+        (0..20_000).map(|i| if i % 7 == 0 { "\u{e9}\u{65e5}" } else { "abcdefghij" }).collect();
+    for payload in [special, long.as_str()] {
+        let (hashed, command) = if powershell {
+            kernel.send(&HostMessage::AddHistory { text: payload.to_owned() });
+            (
+                payload.to_owned(),
+                "$ckH = (Microsoft.PowerShell.Core\\Get-History -Count 1).CommandLine; \
+                 [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($ckH))).Replace('-','').ToLowerInvariant()"
+                    .to_owned(),
+            )
+        } else if shell.relay.is_some() {
+            // MSYS2's bash parser drops CR from command text (the variable holding the text
+            // keeps it; `igncr` is off): a trait of Git Bash, which runs at Prompt level.
+            (format!("{}\n", payload.replace('\r', "")), dialect.hash_of_literal(payload))
+        } else {
+            (format!("{payload}\n"), dialect.hash_of_literal(payload))
+        };
+        let expected: String =
+            Sha256::digest(hashed.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+        let run = kernel.run(&command);
+        assert!(
+            run.text().contains(&expected),
+            "{} bytes: expected {expected} in {:?}",
+            payload.len(),
+            run.text()
+        );
+    }
+    let nul = HostMessage::Run {
+        run_id: console_domain::ids::RunId::new(),
+        token: console_kernel::Token::generate().expect("token"),
+        text: "echo a\0b".into(),
+    };
+    let refused = kernel.try_send(&nul).expect_err("NUL is refused");
+    assert_eq!(refused.kind(), std::io::ErrorKind::InvalidInput);
+    assert_contains(&kernel.run(&dialect.echo("ck-after-nul")), "ck-after-nul");
+    if !windows() && matches!(shell.kind, ShellKind::Bash | ShellKind::Zsh) {
+        let run = kernel.run("mkdir $'ck-\\xe9' && cd $'ck-\\xe9'");
+        assert_eq!(run.exit, Some(0), "{}", printable(&run.output));
+        assert!(run.cwd.ends_with("ck-\u{fffd}"), "{:?}", run.cwd);
+    }
 }
 
 /// Spec §4.3 messages `is-complete` and `render-prompt` (P1): answered where the kernel says

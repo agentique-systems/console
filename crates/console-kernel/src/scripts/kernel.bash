@@ -8,14 +8,21 @@
 # The loop runs as PROMPT_COMMAND, which bash executes at the top level (not in a function)
 # before it would draw each prompt. It never returns while the channel is open: it waits for
 # the next Run and evaluates its text right there, so the text runs in the global scope with
-# the shell's normal parsing, exactly as a typed line would. Ctrl-C makes bash abandon the
-# command and go back to its read loop, which runs PROMPT_COMMAND again: the loop is re-entered
-# and ends the interrupted run first. Readline is never used and PS1 is never drawn.
+# the shell's normal parsing, exactly as a typed line would. Ctrl-C during the user's code makes
+# bash abandon the command and go back to its read loop, which runs PROMPT_COMMAND again: the
+# loop is re-entered and ends the interrupted run first. Between runs SIGINT is ignored (see
+# Traps). Readline is never used and PS1 is never drawn.
 #
 # The channel lives on descriptors 62 (from the host) and 63 (to the host). They are closed
-# while the user's startup files and every run execute (bash saves them aside with
-# close-on-exec and restores them afterwards), so no program the shell starts inherits them.
-# Everything defined here starts with __ck_.
+# (`62<&- 63>&-`; bash saves them aside with close-on-exec and restores them afterwards) for
+# every call into the user's code: the startup files, every run (a group, so that the user's
+# DEBUG trap, set only during runs, sees them closed too), PROMPT_COMMAND entries, completion
+# functions, and prompt expansion. So no program the shell starts inherits them. Startup files
+# bash reads before this one (a system bashrc such as /etc/bash.bashrc, when bash was built to
+# read one) run with the inherited descriptors open. Everything defined here starts with __ck_.
+#
+# Text that does not parse (an unfinished `if`, an open quote) is a syntax error for `eval`,
+# which ends the run with status 2: bash never waits for a continuation line here.
 #
 # Two bash rules this file depends on: only a command named `exec` keeps its redirections
 # (`builtin exec` does not), and `builtin local x=$y` splits $y into words (plain `local`
@@ -78,7 +85,8 @@ __ck_send() {
 }
 
 # Sets __ck_e to $1 as a text field: '=' and $1 with the bytes percent-encoded that the
-# channel's framing needs encoded.
+# channel's framing needs encoded (other bytes, also ones that are not UTF-8, go as they are;
+# the host decodes bytes).
 __ck_enc() {
   builtin local s="$1"
   s=${s//[%]/%25}
@@ -114,7 +122,8 @@ __ck_discard() {
   done
 }
 
-# Runs the user's own PROMPT_COMMAND entries with $? set to the status of the run.
+# Runs the user's own PROMPT_COMMAND entries with $? set to the status of the run. Called
+# with the channel closed (`62<&- 63>&-`), like every call into the user's code.
 __ck_user_hooks() {
   builtin local __ck_entry
   for __ck_entry in "${__ck_user_pc[@]}"; do
@@ -138,30 +147,90 @@ __ck_keep_loop() {
   fi
 }
 
-# Ends the run in progress with status $1: the user's prompt hooks (their output belongs to
-# the run, as it would appear before the next prompt), then the end marker.
-__ck_finish() {
-  builtin local status="$1"
-  __ck_running=
-  __ck_user_hooks "$status"
-  __ck_keep_loop
-  builtin printf '\033]7711;E;%s;%s;%s\033\\' "$__ck_run_id" "$__ck_run_token" "$status"
-  __ck_enc "$PWD"
-  __ck_send "finished $__ck_run_id $status $__ck_e"
+# Traps. The kernel's own code runs with SIGINT ignored and without the user's DEBUG trap; the
+# user's code runs with the user's own. So a Ctrl-C reaches only the user's code (a run, a
+# hook, a completion function), and a late one that arrives between runs is dropped instead of
+# cutting the kernel off between taking a Run and writing its start marker. The user's DEBUG
+# trap (bash-preexec and the like) is set only for runs, so that it never fires for a command
+# of the kernel while the channel is open.
+#
+# bash scopes the DEBUG trap to functions: a function entered while it is set does not see it,
+# and what the function does to it is undone on return. So it is read and removed only at the
+# top level (in the loop) or in a function entered without it (after a callee set it).
+
+# Gives the user's code the user's SIGINT disposition.
+__ck_int_user() {
+  if [[ -n $__ck_user_int ]]; then builtin eval -- "$__ck_user_int"; else builtin trap - INT; fi
+  __ck_in_user=1
 }
 
-# Spec 4.8: completion through bash's own completion system, as readline would ask it.
-__ck_complete() {
-  builtin local req="$1" before after words cword cur spec func i
-  __ck_dec "$2"; before=$__ck_d
-  __ck_dec "$3"; after=$__ck_d
+# Back to the kernel's code: keeps the disposition the user's code left as the user's, and
+# ignores SIGINT.
+__ck_int_kernel() {
+  if [[ -n $__ck_in_user ]]; then __ck_user_int=$(builtin trap -p INT); fi
+  builtin trap '' INT
+  __ck_in_user=
+}
+
+# Puts the user's DEBUG trap in place for a run (as the last thing before the run's text).
+__ck_debug_on() {
+  if [[ -n $__ck_user_debug ]]; then builtin eval -- "$__ck_user_debug"; fi
+}
+
+# Called in the loop right after the top-level part of the guard, which ignored SIGINT and
+# took the DEBUG trap into __ck_t: after a run, that trap is the user's (also when the run
+# removed it); otherwise only a trap that a hook or completion function set is.
+__ck_guard() {
+  if [[ $__ck_running == 1 || -n $__ck_t ]]; then __ck_user_debug=$__ck_t; fi
+  __ck_t=
+}
+
+# Runs the user's PROMPT_COMMAND entries with $? set to $1, as user code: channel closed, the
+# user's SIGINT disposition. A hook may set a DEBUG trap (bash-preexec installs its own from its
+# first prompt): it is taken as the user's and removed before any command of the kernel runs.
+__ck_hooks() {
+  {
+    __ck_int_user
+    __ck_user_hooks "$1"
+    __ck_int_kernel
+    __ck_t=$(builtin trap -p DEBUG)
+    builtin trap - DEBUG
+  } 62<&- 63>&-
+  if [[ -n $__ck_t ]]; then __ck_user_debug=$__ck_t; fi
+  __ck_t=
+}
+
+# Ends the run in progress with status $1: the user's prompt hooks (their output belongs to
+# the run, as it would appear before the next prompt), then the end marker, then the run state.
+# A Ctrl-C in the hooks re-enters the loop, which comes back here: the hooks do not run again
+# and the end marker carries the run's status.
+__ck_finish() {
+  if [[ $__ck_running == 1 ]]; then
+    __ck_running=2
+    __ck_finish_status=$1
+    __ck_hooks "$1"
+  fi
+  __ck_keep_loop
+  builtin printf '\033]7711;E;%s;%s;%s\033\\' "$__ck_run_id" "$__ck_run_token" "$__ck_finish_status"
+  if [[ -z $__ck_reported ]]; then
+    __ck_reported=1
+    __ck_enc "$PWD"
+    __ck_send "finished $__ck_run_id $__ck_finish_status $__ck_e"
+  fi
+  __ck_running=
+}
+
+# Sets COMPREPLY as readline would ask bash's completion system (spec 4.8). Called with the
+# channel closed: completion functions and the programs they start are the user's code.
+__ck_completions() {
+  builtin local before="$1" after="$2" words cword spec func i
   IFS=$' \t\n' builtin read -r -a words <<<"$before"
   if [[ -z $before || $before == *[[:space:]] ]]; then words+=(''); fi
   cword=$(( ${#words[@]} - 1 ))
-  cur=${words[cword]}
+  __ck_cur=${words[cword]}
   COMPREPLY=()
   if (( cword == 0 )); then
-    builtin mapfile -t COMPREPLY < <(builtin compgen -A alias -A builtin -A function -A keyword -A command -- "$cur" 2>/dev/null | LC_ALL=C command sort -u)
+    builtin mapfile -t COMPREPLY < <(builtin compgen -A alias -A builtin -A function -A keyword -A command -- "$__ck_cur" 2>/dev/null | LC_ALL=C command sort -u)
   else
     spec=$(builtin complete -p -- "${words[0]}" 2>/dev/null)
     if [[ -z $spec ]]; then spec=$(builtin complete -p -D 2>/dev/null); fi
@@ -171,21 +240,35 @@ __ck_complete() {
       for i in 1 2; do
         COMP_WORDS=("${words[@]}") COMP_CWORD=$cword COMP_LINE=$before$after COMP_POINT=${#before}
         COMPREPLY=()
-        "$func" "${words[0]}" "$cur" "${words[cword-1]}" >/dev/null 2>&1
+        "$func" "${words[0]}" "$__ck_cur" "${words[cword-1]}" >/dev/null 2>&1
         # 124: a default completer has just loaded the real one; ask again.
         (( $? == 124 )) || builtin break
       done
     else
-      builtin mapfile -t COMPREPLY < <(builtin compgen -f -- "$cur" 2>/dev/null)
+      builtin mapfile -t COMPREPLY < <(builtin compgen -f -- "$__ck_cur" 2>/dev/null)
     fi
   fi
-  __ck_enc "$cur"
+}
+
+# Spec 4.8: answers `complete`.
+__ck_complete() {
+  builtin local req="$1" before after
+  __ck_dec "$2"; before=$__ck_d
+  __ck_dec "$3"; after=$__ck_d
+  { __ck_int_user; __ck_completions "$before" "$after"; __ck_int_kernel; } 62<&- 63>&-
+  __ck_enc "$__ck_cur"
   builtin local reply="completions $req $__ck_e" item
   for item in "${COMPREPLY[@]}"; do
     __ck_enc "$item"
     reply+=" $__ck_e"
   done
   __ck_send "$reply"
+}
+
+# Sets __ck_rendered to the user's prompt (P1). Called with the channel closed: prompt
+# expansion runs the user's command substitutions.
+__ck_render() {
+  __ck_rendered=${PS1@P}
 }
 
 # Adds $1 to the history list as a typed line would be, honouring ignorespace.
@@ -217,22 +300,28 @@ __ck_begin() {
   if [[ -z ${__ck_failed-} ]]; then __ck_history "$__ck_text"; fi
   __ck_discard
   __ck_running=1
+  __ck_reported=
   builtin printf '\033]7711;S;%s;%s;%s\033\\' "$__ck_run_id" "$__ck_run_token" "$__ck_discarded"
   # bash shows a line it changed by history expansion before running it.
   if [[ -n $__ck_echo ]]; then builtin printf '%s\n' "$__ck_text"; fi
 }
 
-# The condition of the loop. Ends the run that just ran ($1 is its status), says hello the
-# first time, then serves the host's requests until a Run comes, and returns 0 with its text
-# in __ck_text. When the channel ends, the host is gone: the shell exits.
+# The condition of the loop. Ends the run that just ran (its status is in __ck_last), says
+# hello the first time, then serves the host's requests until a Run comes, and returns 0 with
+# its text in __ck_text. When the channel ends, the host is gone: the shell exits.
+#
+# `set -a` (allexport) is off in here: a token assigned under it would be exported to every
+# program the run starts (spec 4.4 item 8). The variables are also unexported explicitly, in
+# case a run exported them.
 __ck_next() {
-  builtin local status="$1" line
+  builtin local - line
   builtin local -a f
+  builtin set +a
   builtin unset __ck_failed
   if [[ -n $__ck_running ]]; then
-    __ck_finish "$status"
+    __ck_finish "$__ck_last"
   elif [[ -z $__ck_said_hello ]]; then
-    __ck_user_hooks "$status"
+    __ck_hooks "$__ck_last"
     __ck_keep_loop
     __ck_said_hello=1
     __ck_enc "$BASH_VERSION"
@@ -241,7 +330,9 @@ __ck_next() {
   fi
   __ck_enc "$PWD"
   __ck_send "ready $__ck_e"
-  while IFS= builtin read -r -u 62 line; do
+  # Lines are bounded: the host never sends more than 1 MiB (k0); a longer line is cut, and
+  # its rest is no known message.
+  while IFS= builtin read -r -n 1048577 -u 62 line; do
     IFS=' ' builtin read -r -a f <<<"$line"
     case ${f[0]-} in
       run)
@@ -249,6 +340,7 @@ __ck_next() {
         __ck_run_id=${f[1]} __ck_run_token=${f[2]}
         __ck_dec "${f[3]}"
         __ck_text=$__ck_d
+        builtin export -n __ck_run_id __ck_run_token __ck_text __ck_d __ck_e __ck_hello_token
         __ck_begin
         builtin return 0
         ;;
@@ -263,7 +355,8 @@ __ck_next() {
         builtin history -s -- "$__ck_d"
         ;;
       render-prompt)
-        __ck_enc "${PS1@P}"
+        { __ck_int_user; __ck_render; __ck_int_kernel; } 62<&- 63>&-
+        __ck_enc "$__ck_rendered"
         __ck_send "prompt ${f[1]-0} $__ck_e"
         ;;
     esac
@@ -271,15 +364,33 @@ __ck_next() {
   builtin exit 0
 }
 
-__ck_startup 62<&- 63>&-
+# The user's startup files, then their DEBUG trap and SIGINT disposition, if they set any: from
+# now on those are in place only for the user's code (see Traps).
+{
+  __ck_startup
+  __ck_user_debug=$(\builtin trap -p DEBUG)
+  \builtin trap - DEBUG
+  __ck_user_int=$(\builtin trap -p INT)
+  \builtin trap '' INT
+} 62<&- 63>&-
 \builtin unset -f __ck_startup
 \builtin unset __ck_login
+\builtin export -n __ck_hello_token
 
 __ck_running=
+__ck_reported=
 __ck_said_hello=
+__ck_in_user=
+__ck_t=
+__ck_last=0
 __ck_user_pc=()
-# The loop. An outer loop restarts the inner one when a run's `break` leaves it.
-__ck_loop=$'while :; do\nwhile __ck_next "$?"; do\nbuiltin eval -- "$__ck_text" 62<&- 63>&-\ndone\ndone'
+# The loop. A run executes in a group with the channel closed: its DEBUG trap, its commands,
+# and every program it starts see no channel descriptor. The guard comes first after a run, at
+# the top level (for the DEBUG trap) and also with the channel closed (the run's DEBUG trap
+# still fires for its commands): the run's status, SIGINT ignored again (the user's
+# disposition kept), the DEBUG trap taken and removed. An outer loop restarts the inner one
+# when a run's `break` leaves it.
+__ck_loop=$'while :; do\nwhile { __ck_last=$?; if [[ -n $__ck_in_user ]]; then __ck_user_int=$(builtin trap -p INT); fi; builtin trap \'\' INT; __ck_in_user=; __ck_t=$(builtin trap -p DEBUG); builtin trap - DEBUG; __ck_guard; } 62<&- 63>&-; __ck_next; do\n{ __ck_int_user; __ck_debug_on; builtin eval -- "$__ck_text"; } 62<&- 63>&-\ndone\ndone'
 __ck_keep_loop
 
 if [[ -n $__ck_aliases ]]; then \builtin shopt -s expand_aliases; fi

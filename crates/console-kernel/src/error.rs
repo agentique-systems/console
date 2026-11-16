@@ -22,6 +22,9 @@ pub enum MessageError {
     /// A `%` that is not followed by two hex digits.
     #[error("a percent escape is malformed")]
     BadEscape,
+    /// Text with a NUL character: no shell can hold it, so it cannot be sent.
+    #[error("the text contains a NUL character")]
+    Nul,
 }
 
 /// The kernel integration cannot be prepared.
@@ -41,4 +44,8 @@ pub enum KernelError {
     /// kernels are started by the WSL agent, spec §6.10).
     #[error("this bootstrap is for host sessions only")]
     UnsupportedEnvironment,
+    /// The launch spec asks for another level than Full (spec §4.2); this crate plans Full
+    /// kernels only.
+    #[error("the launch spec does not ask for a Full-level kernel")]
+    NotFullLevel,
 }

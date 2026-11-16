@@ -43,6 +43,11 @@ macro_rules! contract {
                 programs_the_shell_starts_and_the_channel,
                 programs_cannot_reach_the_channel,
                 code_page_is_utf8_in_every_run,
+                incomplete_and_empty_text,
+                interrupt_at_the_end_of_a_run,
+                the_loop_survives_runs_that_replace_its_parts,
+                user_traps_and_the_channel,
+                text_round_trips_exactly,
                 optional_requests,
                 real_configuration_starts,
                 m05_submit_to_running

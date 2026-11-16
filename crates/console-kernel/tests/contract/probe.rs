@@ -53,7 +53,9 @@ fn channel_probe() {
 /// What this process can do with pipe end `name`. A live read end could block a read, so the
 /// read runs on a thread and two seconds of silence count as live.
 fn state(name: &str, read_end: bool) -> &'static str {
-    let Ok(mut file) = InheritedPipe::claim(name) else { return "absent" };
+    // SAFETY: the probe is a fresh process that owns nothing but its standard streams; each
+    // name is claimed once, and a name that is not an open pipe end is refused.
+    let Ok(mut file) = (unsafe { InheritedPipe::claim(name) }) else { return "absent" };
     if read_end {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {

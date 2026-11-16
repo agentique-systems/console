@@ -236,6 +236,52 @@ impl Dialect {
         }
     }
 
+    /// Text the shell's parser finds incomplete (an open block); it would print
+    /// `ck-incomplete` if it ran.
+    pub fn incomplete_text(self) -> String {
+        match self.0 {
+            ShellKind::Pwsh | ShellKind::WindowsPowerShell => {
+                "foreach ($x in 1..2) { Write-Output ('ck-incomplete-' + $x)".into()
+            }
+            ShellKind::Fish => "begin; echo ck-incomplete".into(),
+            _ => "if true; then echo ck-incomplete".into(),
+        }
+    }
+
+    /// Sleeps `ms` milliseconds.
+    pub fn sleep_ms(self, ms: u32) -> String {
+        if self.powershell() {
+            format!("Start-Sleep -Milliseconds {ms}")
+        } else {
+            format!("sleep {}.{:03}", ms / 1000, ms % 1000)
+        }
+    }
+
+    /// Turns on the shell's "export every assignment" option, where it has one.
+    pub fn allexport_on(self) -> Option<&'static str> {
+        match self.0 {
+            ShellKind::Bash => Some("set -a"),
+            ShellKind::Zsh => Some("setopt allexport"),
+            _ => None,
+        }
+    }
+
+    /// A command that prints the SHA-256 (hex) of `payload` followed by a line feed, with the
+    /// payload given literally in the command text (POSIX shells), so that the hash proves the
+    /// text arrived byte for byte.
+    pub fn hash_of_literal(self, payload: &str) -> String {
+        let hash = "{ sha256sum 2>/dev/null || shasum -a 256; }";
+        match self.0 {
+            ShellKind::Fish => {
+                let quoted = payload.replace('\\', "\\\\").replace('\'', "\\'");
+                format!(
+                    "printf '%s\\n' '{quoted}' | begin; sha256sum 2>/dev/null; or shasum -a 256; end"
+                )
+            }
+            _ => format!("{hash} <<'CKEOF'\n{payload}\nCKEOF"),
+        }
+    }
+
     /// A command name prefix and a full name it completes to.
     pub fn command_prefix(self) -> (&'static str, &'static str) {
         if self.powershell() { ("Get-ChildIt", "Get-ChildItem") } else { ("ech", "echo") }
@@ -258,10 +304,20 @@ impl Dialect {
                 home.join(".zshrc"),
                 "echo ck-startup-output\nck-greet() { echo ck-greeting; }\nPS1='CKPROMPT%# '\n",
             ),
-            ShellKind::Fish => (
-                home.join(".config/fish/config.fish"),
-                "echo ck-startup-output\nfunction ck-greet; echo ck-greeting; end\n",
-            ),
+            ShellKind::Fish => {
+                // The prompt as most fish users have it: an autoloaded function file.
+                let functions = home.join(".config/fish/functions");
+                std::fs::create_dir_all(&functions).expect("dir");
+                std::fs::write(
+                    functions.join("fish_prompt.fish"),
+                    "function fish_prompt\n    echo -n 'CKPROMPT> '\nend\n",
+                )
+                .expect("prompt file");
+                (
+                    home.join(".config/fish/config.fish"),
+                    "echo ck-startup-output\nfunction ck-greet; echo ck-greeting; end\n",
+                )
+            }
         };
         std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
         std::fs::write(path, text).expect("startup file");

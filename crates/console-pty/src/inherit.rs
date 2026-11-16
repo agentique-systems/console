@@ -91,7 +91,14 @@ impl InheritedPipe {
     /// In the child: takes ownership of the pipe end its parent passed under `name` (a
     /// [`child_name`](Self::child_name), or a name `Pty::hand_over` returned). Fails unless
     /// `name` is a number that names an open pipe end in this process; nothing else is taken.
-    pub fn claim(name: &str) -> io::Result<std::fs::File> {
+    ///
+    /// # Safety
+    ///
+    /// The handle or descriptor `name` must be one this process may own: passed to it for its
+    /// own use, not owned by anything else in the process (a `File`, a socket, a runtime), and
+    /// claimed once. The returned file closes it when dropped; any other owner would then hold
+    /// a closed (and possibly reused) handle or descriptor.
+    pub unsafe fn claim(name: &str) -> io::Result<std::fs::File> {
         let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "not an open pipe end");
         #[cfg(windows)]
         {
@@ -107,8 +114,8 @@ impl InheritedPipe {
             // Succeeds for both ends of an anonymous pipe and for no other kind of handle.
             // SAFETY: the handle is open (checked above); the out-pointers are omitted.
             unsafe { GetNamedPipeInfo(handle, None, None, None, None) }.map_err(|_| invalid())?;
-            // SAFETY: the handle is an open pipe end that was passed to this process for its
-            // own use; from here on the returned file owns it.
+            // SAFETY: the handle is an open pipe end (checked above), and the caller guarantees
+            // that this process may own it (see `# Safety`); the returned file owns it.
             Ok(unsafe { std::fs::File::from_raw_handle(handle.0) })
         }
         #[cfg(unix)]
@@ -129,8 +136,8 @@ impl InheritedPipe {
             if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::Fifo {
                 return Err(invalid());
             }
-            // SAFETY: an open pipe descriptor passed to this process for its own use; from
-            // here on the returned file owns it.
+            // SAFETY: an open pipe descriptor (checked above), and the caller guarantees that
+            // this process may own it (see `# Safety`); the returned file owns it.
             Ok(unsafe { std::fs::File::from_raw_fd(fd) })
         }
     }

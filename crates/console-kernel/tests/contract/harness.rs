@@ -18,19 +18,20 @@
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use console_domain::{ExecEnv, LaunchSpec};
+use console_domain::env::ExecEnv;
+use console_domain::ids::RunId;
+use console_domain::kernel::{KernelLevel, LaunchSpec};
 use console_kernel::marker::{INTRODUCER, Marker};
 use console_kernel::{
-    BootstrapPlan, BootstrapRequest, ChannelNames, HostMessage, Level, ShellKind, ShellMessage,
-    Token, plan,
+    BootstrapPlan, BootstrapRequest, ChannelNames, HostMessage, LineReader, MessageError,
+    ShellKind, ShellMessage, Token, plan,
 };
 use console_pty::{InheritedPipe, Pty, PtyBackend, PtyReader, PtySize, PtyWriter, SpawnSpec};
-use uuid::Uuid;
 
 /// Bound for a shell to start and say hello (a cold PowerShell on a busy machine is slow).
 pub const START_TIMEOUT: Duration = Duration::from_secs(90);
@@ -168,7 +169,7 @@ struct Screen {
 /// Everything the shell wrote to the channel, as `(when, line)`.
 #[derive(Default)]
 struct Lines {
-    queue: VecDeque<(Instant, String)>,
+    queue: VecDeque<(Instant, Vec<u8>)>,
     ended: bool,
 }
 
@@ -215,7 +216,7 @@ impl<T> Shared<T> {
 #[derive(Debug, Clone)]
 pub struct Started {
     /// The run's id.
-    pub run_id: Uuid,
+    pub run_id: RunId,
     /// The run's token (kept to check that it never leaks).
     pub token: Token,
     /// Offset in the terminal stream right after the start marker.
@@ -379,6 +380,7 @@ impl Kernel {
             args: options.args.clone(),
             cwd: None,
             env_overrides: Vec::new(),
+            level: KernelLevel::Full,
         };
         let base = environment((options.home == Home::Hermetic).then_some(home.as_path()));
         let mut plan = plan(&BootstrapRequest {
@@ -442,11 +444,12 @@ impl Kernel {
             panic!("no hello from {:?}. Terminal: {}", shell.kind, kernel.dump())
         });
         assert!(
-            matches!(&hello, ShellMessage::Hello { level: Level::Full, protocol, .. } if protocol == "k0"),
+            matches!(&hello, ShellMessage::Hello { level: KernelLevel::Full, protocol, .. } if protocol == "k0"),
             "{hello:?}"
         );
         kernel.hello = hello;
-        let new_writer = rebind.then(|| kernel.rebind());
+        // The hand-over waits for the in-band hello marker with the init token: the `hello`
+        // message alone could come from anything that read the channel before the kernel did.
         let (at, end, _) = kernel
             .find_marker(
                 0,
@@ -456,8 +459,10 @@ impl Kernel {
             .unwrap_or_else(|| panic!("no hello marker. Terminal: {}", kernel.dump()));
         kernel.startup = kernel.screen.lock().bytes[..at].to_vec();
         kernel.hello_end = end;
+        let new_writer = rebind.then(|| kernel.rebind());
         // `ready` (first channel) and, after a rebind, `rebound` (new channel): the two travel
-        // on different pipes, so in either order.
+        // on different pipes, so in either order. No `rebound` within the timeout fails the
+        // start (a host would run the session at another level).
         let (mut ready, mut rebound) = (false, new_writer.is_none());
         while !(ready && rebound) {
             match kernel.next_message(TIMEOUT) {
@@ -508,7 +513,10 @@ impl Kernel {
     pub fn try_send(&self, message: &HostMessage) -> std::io::Result<()> {
         let mut guard = self.to_shell.lock().expect("lock");
         let pipe = guard.as_mut().expect("the channel is open");
-        pipe.write_all(message.encode().as_bytes())?;
+        let line = message
+            .encode()
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+        pipe.write_all(line.as_bytes())?;
         pipe.flush()
     }
 
@@ -518,18 +526,25 @@ impl Kernel {
     }
 
     /// The next message from the shell, decoded, or `None` on timeout or the end of the
-    /// channel. A line that does not decode fails the test.
+    /// channel. A line that does not decode fails the test. Unknown messages are skipped (k0),
+    /// and so is a second `hello`: a host accepts the first one only.
     pub fn next_message(&self, timeout: Duration) -> Option<ShellMessage> {
         loop {
             let (mut lines, _) = self.lines.wait_until(timeout, |l| !l.queue.is_empty() || l.ended);
             let (_, line) = lines.queue.pop_front()?;
-            match ShellMessage::decode(&line) {
+            drop(lines);
+            match ShellMessage::decode_bytes(&line) {
+                Ok(ShellMessage::Hello { .. })
+                    if matches!(self.hello, ShellMessage::Hello { .. }) =>
+                {
+                    eprintln!("ignored a second hello on the channel");
+                }
                 Ok(message) => return Some(message),
                 // k0: a receiver ignores messages it does not know.
-                Err(console_kernel::MessageError::Unknown) => {
+                Err(MessageError::Unknown) => {
                     eprintln!("ignored an unknown message on the channel");
                 }
-                Err(error) => panic!("bad message {line:?}: {error}"),
+                Err(error) => panic!("bad message {}: {error}", printable(&line)),
             }
         }
     }
@@ -583,8 +598,8 @@ impl Kernel {
 
     /// Submits the text `text_for` makes from the run's id, and waits until the run has
     /// started.
-    pub fn start_run_for(&mut self, text_for: impl FnOnce(Uuid) -> String) -> Started {
-        let run_id = Uuid::now_v7();
+    pub fn start_run_for(&mut self, text_for: impl FnOnce(RunId) -> String) -> Started {
+        let run_id = RunId::new();
         let text = &text_for(run_id);
         let token = Token::generate().expect("token");
         self.tokens.push(token.clone());
@@ -610,14 +625,19 @@ impl Kernel {
             .unwrap_or_else(|| panic!("the run did not end. Terminal: {}", self.dump()));
         let Marker::End { exit, .. } = marker else { unreachable!("matched above") };
         let output = self.screen.lock().bytes[started.output_from..at].to_vec();
-        let cwd = match self.next_message(TIMEOUT) {
-            Some(ShellMessage::Finished { run_id, exit: reported, cwd }) => {
-                assert_eq!(run_id, started.run_id);
-                assert_eq!(reported, exit, "finished and the end marker agree");
-                cwd
+        // A `ready` before `finished` is a kernel that went idle again (Ctrl-C reached it while
+        // it was idle): it says nothing about this run.
+        let cwd = loop {
+            match self.next_message(TIMEOUT) {
+                Some(ShellMessage::Finished { run_id, exit: reported, cwd }) => {
+                    assert_eq!(run_id, started.run_id);
+                    assert_eq!(reported, exit, "finished and the end marker agree");
+                    break cwd;
+                }
+                Some(ShellMessage::Ready { .. }) => {}
+                Some(other) => panic!("expected finished, got {other:?}"),
+                None => panic!("no finished message. Terminal: {}", self.dump()),
             }
-            Some(other) => panic!("expected finished, got {other:?}"),
-            None => panic!("no finished message. Terminal: {}", self.dump()),
         };
         match self.next_message(TIMEOUT) {
             Some(ShellMessage::Ready { .. }) => {}
@@ -722,19 +742,25 @@ fn capture_screen(
     });
 }
 
-/// Reads the channel line by line on a thread. With a `limit`, the thread stops after that
-/// many lines and closes its end of the pipe (the first channel after a rebind); without one,
-/// it reads to the end and marks the channel ended.
+/// Reads the channel line by line on a thread, with k0's bounded reader (bytes; a line longer
+/// than `MAX_LINE` is skipped). With a `limit`, the thread stops after that many lines and
+/// closes its end of the pipe (the first channel after a rebind); without one, it reads to the
+/// end and marks the channel ended.
 fn capture_lines(pipe: std::io::PipeReader, lines: Arc<Shared<Lines>>, limit: Option<usize>) {
     std::thread::spawn(move || {
-        let reader = BufReader::new(pipe);
-        for (count, line) in reader.lines().enumerate() {
-            let Ok(line) = line else { break };
+        let mut reader = LineReader::new(BufReader::new(pipe));
+        let mut count = 0;
+        while let Ok(Some(line)) = reader.next_line() {
+            let Ok(line) = line else {
+                eprintln!("skipped a line longer than the limit on the channel");
+                continue;
+            };
             let mut state = lines.lock();
             state.queue.push_back((Instant::now(), line));
             drop(state);
             lines.changed.notify_all();
-            if limit == Some(count + 1) {
+            count += 1;
+            if limit == Some(count) {
                 return;
             }
         }

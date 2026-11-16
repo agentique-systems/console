@@ -94,7 +94,11 @@ fn await_pipe() -> i32 {
     {
         return EXIT_TERMINAL;
     }
-    let Ok(mut pipe) = console_pty::InheritedPipe::claim(&name) else { return EXIT_USAGE };
+    // SAFETY: the test handed this handle over for this program's own use, and nothing else in
+    // this program owns it; it is claimed once.
+    let Ok(mut pipe) = (unsafe { console_pty::InheritedPipe::claim(&name) }) else {
+        return EXIT_USAGE;
+    };
     let mut received = Vec::new();
     if pipe.read_to_end(&mut received).is_err() {
         return EXIT_TERMINAL;

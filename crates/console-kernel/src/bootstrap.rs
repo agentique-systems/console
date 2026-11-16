@@ -19,7 +19,8 @@
 
 use std::path::Path;
 
-use console_domain::{ExecEnv, LaunchSpec};
+use console_domain::env::ExecEnv;
+use console_domain::kernel::{KernelLevel, LaunchSpec};
 
 use crate::error::KernelError;
 use crate::shell::ShellKind;
@@ -91,9 +92,13 @@ pub struct BootstrapPlan {
 /// Fails with [`KernelError::UnsupportedShell`] for a program that is not a shell with a
 /// Full-level kernel, [`KernelError::UnsupportedArgument`] when the launch spec's arguments
 /// would replace the loop (a command or script to run), and
-/// [`KernelError::UnsupportedEnvironment`] for WSL2 (the WSL agent starts those, spec §6.10).
-/// The caller then runs the session at another level (spec §4.2).
+/// [`KernelError::UnsupportedEnvironment`] for WSL2 (the WSL agent starts those, spec §6.10),
+/// and [`KernelError::NotFullLevel`] when the spec asks for another level. The caller then
+/// runs the session at another level (spec §4.2).
 pub fn plan(request: &BootstrapRequest<'_>) -> Result<BootstrapPlan, KernelError> {
+    if request.spec.level != KernelLevel::Full {
+        return Err(KernelError::NotFullLevel);
+    }
     if request.spec.env != ExecEnv::Host {
         return Err(KernelError::UnsupportedEnvironment);
     }
@@ -197,9 +202,13 @@ pub fn powershell_text() -> String {
 
 /// The user's PowerShell arguments that the bootstrap keeps: switches that change nothing about
 /// how commands are read. Anything that names a command or a script would replace the loop.
+///
+/// `-NoProfile` is refused too: `-NoProfile` together with an inline `-Command` text is the
+/// shape Microsoft Defender classified as malware on the development machine (ADR-008
+/// Amendment B), and Console never runs that shape. A profile that asks for no profiles runs at
+/// Prompt level, where nothing inline is passed.
 fn powershell_user_args(args: &[String]) -> Result<Vec<String>, KernelError> {
-    const KEPT: &[&str] =
-        &["-nologo", "-noprofile", "-noprofileloadtime", "-login", "-l", "-mta", "-sta"];
+    const KEPT: &[&str] = &["-nologo", "-noprofileloadtime", "-login", "-l", "-mta", "-sta"];
     args.iter()
         .map(|arg| {
             if KEPT.contains(&arg.to_ascii_lowercase().as_str()) {
@@ -244,6 +253,7 @@ mod tests {
             args: args.iter().map(|arg| (*arg).to_owned()).collect(),
             cwd: None,
             env_overrides: Vec::new(),
+            level: KernelLevel::Full,
         }
     }
 
@@ -313,9 +323,26 @@ mod tests {
                 "{program} {args:?}"
             );
         }
-        let plan = plan_for(&spec("pwsh", &["-NoProfile", "-NoLogo"]), &[], false)
-            .expect("switches are kept");
-        assert_eq!(plan.args[..3], ["-NoProfile", "-NoLogo", "-NoExit"]);
+        let plan =
+            plan_for(&spec("pwsh", &["-NoLogo", "-Mta"]), &[], false).expect("switches are kept");
+        assert_eq!(plan.args[..3], ["-NoLogo", "-Mta", "-NoExit"]);
+        // -NoProfile with the inline kernel text is a shape Console never runs (ADR-008
+        // Amendment B): such a profile runs at Prompt level.
+        for no_profile in ["-NoProfile", "-noprofile"] {
+            assert!(matches!(
+                plan_for(&spec("pwsh", &[no_profile]), &[], true),
+                Err(KernelError::UnsupportedArgument(arg)) if arg == no_profile
+            ));
+        }
+    }
+
+    #[test]
+    fn only_full_level_launch_specs_get_a_plan() {
+        for level in [KernelLevel::Prompt, KernelLevel::Raw] {
+            let mut prompt = spec("pwsh", &[]);
+            prompt.level = level;
+            assert!(matches!(plan_for(&prompt, &[], true), Err(KernelError::NotFullLevel)));
+        }
     }
 
     #[test]

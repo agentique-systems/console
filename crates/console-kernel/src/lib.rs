@@ -30,6 +30,6 @@ pub mod token;
 pub use bootstrap::{BootstrapPlan, BootstrapRequest, ChannelNames, PlanFile, plan};
 pub use error::{KernelError, MessageError};
 pub use marker::Marker;
-pub use message::{Completeness, HostMessage, Level, ShellMessage};
+pub use message::{Completeness, HostMessage, LineReader, ShellMessage};
 pub use shell::ShellKind;
 pub use token::Token;

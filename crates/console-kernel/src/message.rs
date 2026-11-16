@@ -3,7 +3,8 @@
 //! One message per line, ended by LF. The first word names the message; the fields follow,
 //! separated by one space. Text fields are encoded as [`crate::codec`] describes. A receiver
 //! ignores fields after the ones it knows (later minor versions only append fields) and
-//! ignores messages it does not know.
+//! ignores messages it does not know. A line is at most [`MAX_LINE`] bytes; a receiver reads
+//! with a bounded reader ([`LineReader`]) and skips a longer line.
 //!
 //! | Direction | Line | Spec §4.3 |
 //! |---|---|---|
@@ -22,25 +23,36 @@
 //! | shell → host | `completeness REQ STATE` | `Completeness` |
 //! | shell → host | `prompt REQ =TEXT` | `Prompt` |
 //!
-//! `RUN_ID` is the run's UUID in hyphenated form, `TOKEN` 32 lower-case hex digits, `REQ` a
+//! `RUN_ID` is the run's [`RunId`] in hyphenated form, `TOKEN` 32 lower-case hex digits, `REQ` a
 //! decimal request number chosen by the host, `EXIT` a decimal exit status or `-` when the
 //! shell cannot report one, `CAPS` a comma-separated list of the optional requests the kernel
 //! answers (`complete`, `is-complete`, `add-history`, `render-prompt`) or `-`, `PID` the
 //! shell's own process id, `FROM` and `TO` the names of pipe ends (decimal handle numbers).
 //!
+//! **Bytes.** Lines are decoded from bytes ([`ShellMessage::decode_bytes`]): every word must be
+//! ASCII, and a text field may carry any byte, raw or percent-encoded (a POSIX path need not be
+//! UTF-8). Its decoded bytes become text with invalid UTF-8 replaced (spec §10.3). Text that
+//! contains NUL cannot be sent (no shell can hold it), and [`HostMessage::encode`] refuses it.
+//!
 //! **Rebind (Windows).** The handles a shell inherited stay inheritable in it, and PowerShell
 //! (.NET) starts every program with handle inheritance, so every program the shell or its
-//! profile starts would hold the channel. So right after `hello` the host creates a second pair
-//! of pipes, gives the shell its ends of them **not inheritable** (`console_pty::Pty::hand_over`,
-//! into the process `PID` names, which must be in the session), and sends `rebind` on the first
-//! channel. The kernel opens the new ends, answers `rebound` on the new channel, and closes the
-//! inherited handles. The host sends nothing else until `rebound`, then closes its ends of the
-//! first pipes: whatever still holds an inherited handle holds a dead pipe. POSIX kernels never
-//! get `rebind`: they close their channel descriptors for every program they start.
+//! profile starts would hold the channel. So right after the hello marker the host creates a
+//! second pair of pipes, gives the shell its ends of them **not inheritable**
+//! (`console_pty::Pty::hand_over`, into the process `PID` names, which must be in the session),
+//! and sends `rebind` on the first channel. The kernel opens the new ends, answers `rebound` on
+//! the new channel, and closes the inherited handles. The host sends nothing else until
+//! `rebound`, then closes its ends of the first pipes: whatever still holds an inherited handle
+//! holds a dead pipe. The first channel carries `hello` and `ready` and nothing else. POSIX
+//! kernels never get `rebind`: they close their channel descriptors for every program they
+//! start.
 
-use uuid::Uuid;
+use std::io::{self, BufRead};
+use std::str::FromStr;
 
-use crate::codec::{decode_text_field, text_field};
+use console_domain::ids::RunId;
+use console_domain::kernel::KernelLevel;
+
+use crate::codec::{decode_text_field_bytes, text_field};
 use crate::error::MessageError;
 use crate::token::Token;
 
@@ -73,7 +85,7 @@ pub enum HostMessage {
     /// Execute `text` as the user typed it (spec §4.4).
     Run {
         /// The run's id.
-        run_id: Uuid,
+        run_id: RunId,
         /// Single-use token of this run's start and end markers.
         token: Token,
         /// The command text, exactly as submitted.
@@ -108,15 +120,6 @@ pub enum HostMessage {
     },
 }
 
-/// The level the integration reached, as `hello` reports it (spec §4.2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Level {
-    /// The kernel loop is installed.
-    Full,
-    /// Only prompt boundaries.
-    Prompt,
-}
-
 /// The answer to `is-complete`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Completeness {
@@ -142,7 +145,7 @@ pub enum ShellMessage {
         /// Shell version as the shell reports it.
         version: String,
         /// The level reached.
-        level: Level,
+        level: KernelLevel,
         /// The optional requests the kernel answers.
         capabilities: Vec<String>,
         /// The shell's own process id (a launcher may stand between it and the process the
@@ -159,7 +162,7 @@ pub enum ShellMessage {
     /// A run ended (spec §4.3; the in-band end marker is authoritative for the position).
     Finished {
         /// The run's id.
-        run_id: Uuid,
+        run_id: RunId,
         /// Exit status as the shell reports it, if it can.
         exit: Option<i32>,
         /// Working directory after the run.
@@ -191,30 +194,61 @@ pub enum ShellMessage {
     },
 }
 
+/// Checks a finished line: no NUL in any text, at most [`MAX_LINE`] bytes; adds the LF.
+fn finish_line(mut line: String, texts: &[&str]) -> Result<String, MessageError> {
+    if texts.iter().any(|text| text.contains('\0')) {
+        return Err(MessageError::Nul);
+    }
+    if line.len() > MAX_LINE {
+        return Err(MessageError::TooLong);
+    }
+    line.push('\n');
+    Ok(line)
+}
+
+fn level_word(level: KernelLevel) -> &'static str {
+    match level {
+        KernelLevel::Full => "full",
+        KernelLevel::Prompt => "prompt",
+        KernelLevel::Raw => "raw",
+    }
+}
+
 impl HostMessage {
-    /// The message as one line, LF included.
-    pub fn encode(&self) -> String {
-        let mut line = match self {
-            HostMessage::Init { token } => format!("init {}", token.to_hex()),
-            HostMessage::Rebind { from_host, to_host } => format!("rebind {from_host} {to_host}"),
-            HostMessage::Run { run_id, token, text } => {
-                format!("run {} {} {}", run_id.as_hyphenated(), token.to_hex(), text_field(text))
+    /// The message as one line, LF included. Fails for text with NUL
+    /// ([`MessageError::Nul`]) and for a line longer than [`MAX_LINE`]
+    /// ([`MessageError::TooLong`]): such a command cannot be submitted over the channel.
+    pub fn encode(&self) -> Result<String, MessageError> {
+        match self {
+            HostMessage::Init { token } => finish_line(format!("init {}", token.to_hex()), &[]),
+            HostMessage::Rebind { from_host, to_host } => {
+                finish_line(format!("rebind {from_host} {to_host}"), &[])
             }
-            HostMessage::Complete { req, before, after } => {
-                format!("complete {req} {} {}", text_field(before), text_field(after))
-            }
+            HostMessage::Run { run_id, token, text } => finish_line(
+                format!("run {run_id} {} {}", token.to_hex(), text_field(text)),
+                &[text],
+            ),
+            HostMessage::Complete { req, before, after } => finish_line(
+                format!("complete {req} {} {}", text_field(before), text_field(after)),
+                &[before, after],
+            ),
             HostMessage::IsComplete { req, text } => {
-                format!("is-complete {req} {}", text_field(text))
+                finish_line(format!("is-complete {req} {}", text_field(text)), &[text])
             }
-            HostMessage::AddHistory { text } => format!("add-history {}", text_field(text)),
-            HostMessage::RenderPrompt { req } => format!("render-prompt {req}"),
-        };
-        line.push('\n');
-        line
+            HostMessage::AddHistory { text } => {
+                finish_line(format!("add-history {}", text_field(text)), &[text])
+            }
+            HostMessage::RenderPrompt { req } => finish_line(format!("render-prompt {req}"), &[]),
+        }
     }
 
     /// Decodes one line (with or without its LF).
     pub fn decode(line: &str) -> Result<HostMessage, MessageError> {
+        Self::decode_bytes(line.as_bytes())
+    }
+
+    /// Decodes one line of bytes (with or without its LF).
+    pub fn decode_bytes(line: &[u8]) -> Result<HostMessage, MessageError> {
         let mut fields = Fields::new(line)?;
         let message = match fields.word()? {
             "init" => HostMessage::Init { token: fields.token()? },
@@ -241,28 +275,30 @@ impl HostMessage {
 }
 
 impl ShellMessage {
-    /// The message as one line, LF included (what the integration scripts write).
-    pub fn encode(&self) -> String {
-        let mut line = match self {
+    /// The message as one line, LF included (what the integration scripts write). Fails as
+    /// [`HostMessage::encode`] does.
+    pub fn encode(&self) -> Result<String, MessageError> {
+        match self {
             ShellMessage::Hello { protocol, shell, version, level, capabilities, pid } => {
-                let level = match level {
-                    Level::Full => "full",
-                    Level::Prompt => "prompt",
-                };
                 let caps =
                     if capabilities.is_empty() { "-".into() } else { capabilities.join(",") };
-                let mut line =
-                    format!("hello {protocol} {shell} {} {level} {caps}", text_field(version));
+                let mut line = format!(
+                    "hello {protocol} {shell} {} {} {caps}",
+                    text_field(version),
+                    level_word(*level)
+                );
                 if let Some(pid) = pid {
                     line.push_str(&format!(" {pid}"));
                 }
-                line
+                finish_line(line, &[version])
             }
-            ShellMessage::Rebound => "rebound".to_owned(),
-            ShellMessage::Ready { cwd } => format!("ready {}", text_field(cwd)),
+            ShellMessage::Rebound => finish_line("rebound".to_owned(), &[]),
+            ShellMessage::Ready { cwd } => {
+                finish_line(format!("ready {}", text_field(cwd)), &[cwd])
+            }
             ShellMessage::Finished { run_id, exit, cwd } => {
                 let exit = exit.map_or_else(|| "-".to_owned(), |code| code.to_string());
-                format!("finished {} {exit} {}", run_id.as_hyphenated(), text_field(cwd))
+                finish_line(format!("finished {run_id} {exit} {}", text_field(cwd)), &[cwd])
             }
             ShellMessage::Completions { req, replaced, items } => {
                 let mut line = format!("completions {req} {}", text_field(replaced));
@@ -270,7 +306,9 @@ impl ShellMessage {
                     line.push(' ');
                     line.push_str(&text_field(item));
                 }
-                line
+                let mut texts: Vec<&str> = items.iter().map(String::as_str).collect();
+                texts.push(replaced);
+                finish_line(line, &texts)
             }
             ShellMessage::Completeness { req, state } => {
                 let state = match state {
@@ -279,16 +317,22 @@ impl ShellMessage {
                     Completeness::Invalid => "invalid",
                     Completeness::Unknown => "unknown",
                 };
-                format!("completeness {req} {state}")
+                finish_line(format!("completeness {req} {state}"), &[])
             }
-            ShellMessage::Prompt { req, text } => format!("prompt {req} {}", text_field(text)),
-        };
-        line.push('\n');
-        line
+            ShellMessage::Prompt { req, text } => {
+                finish_line(format!("prompt {req} {}", text_field(text)), &[text])
+            }
+        }
     }
 
     /// Decodes one line (with or without its LF).
     pub fn decode(line: &str) -> Result<ShellMessage, MessageError> {
+        Self::decode_bytes(line.as_bytes())
+    }
+
+    /// Decodes one line of bytes (with or without its LF), as a host reads them: text fields
+    /// may carry bytes that are not UTF-8 (see the module documentation).
+    pub fn decode_bytes(line: &[u8]) -> Result<ShellMessage, MessageError> {
         let mut fields = Fields::new(line)?;
         let message = match fields.word()? {
             "hello" => {
@@ -296,15 +340,16 @@ impl ShellMessage {
                 let shell = fields.word()?.to_owned();
                 let version = fields.text()?;
                 let level = match fields.word()? {
-                    "full" => Level::Full,
-                    "prompt" => Level::Prompt,
+                    "full" => KernelLevel::Full,
+                    "prompt" => KernelLevel::Prompt,
+                    "raw" => KernelLevel::Raw,
                     _ => return Err(MessageError::BadField),
                 };
                 let capabilities = match fields.word()? {
                     "-" => Vec::new(),
                     caps => caps.split(',').map(str::to_owned).collect(),
                 };
-                let pid = match fields.rest.next() {
+                let pid = match fields.optional_word()? {
                     None => None,
                     Some(word) => Some(word.parse().map_err(|_| MessageError::BadField)?),
                 };
@@ -346,27 +391,88 @@ impl ShellMessage {
     }
 }
 
+/// Reads LF-terminated lines of at most [`MAX_LINE`] bytes from a byte stream: the bounded
+/// reader both sides of the channel use. A longer line is skipped up to its LF and reported as
+/// [`MessageError::TooLong`]; the reader never holds more than one line.
+#[derive(Debug)]
+pub struct LineReader<R> {
+    inner: R,
+}
+
+impl<R: BufRead> LineReader<R> {
+    /// Reads from `inner` (wrap a pipe in `std::io::BufReader`).
+    pub fn new(inner: R) -> LineReader<R> {
+        LineReader { inner }
+    }
+
+    /// The next line without its LF; `Ok(None)` at the end of the stream (a last line without
+    /// LF is still returned); `Ok(Some(Err(TooLong)))` for a line that was too long and has been
+    /// skipped.
+    pub fn next_line(&mut self) -> io::Result<Option<Result<Vec<u8>, MessageError>>> {
+        let mut line = Vec::new();
+        let mut too_long = false;
+        loop {
+            let available = self.inner.fill_buf()?;
+            if available.is_empty() {
+                return Ok(match (too_long, line.is_empty()) {
+                    (true, _) => Some(Err(MessageError::TooLong)),
+                    (false, true) => None,
+                    (false, false) => Some(Ok(line)),
+                });
+            }
+            let (chunk, found) = match available.iter().position(|&b| b == b'\n') {
+                Some(at) => (&available[..at], Some(at)),
+                None => (available, None),
+            };
+            if !too_long {
+                if line.len() + chunk.len() > MAX_LINE {
+                    too_long = true;
+                    line = Vec::new();
+                } else {
+                    line.extend_from_slice(chunk);
+                }
+            }
+            let used = found.map_or(available.len(), |at| at + 1);
+            self.inner.consume(used);
+            if found.is_some() {
+                return Ok(Some(if too_long { Err(MessageError::TooLong) } else { Ok(line) }));
+            }
+        }
+    }
+}
+
 /// The fields of one line.
 struct Fields<'a> {
-    rest: std::str::Split<'a, char>,
+    rest: std::slice::Split<'a, u8, fn(&u8) -> bool>,
+}
+
+fn is_space(byte: &u8) -> bool {
+    *byte == b' '
 }
 
 impl<'a> Fields<'a> {
-    fn new(line: &'a str) -> Result<Fields<'a>, MessageError> {
-        let line = line.strip_suffix('\n').unwrap_or(line);
+    fn new(line: &'a [u8]) -> Result<Fields<'a>, MessageError> {
+        let line = line.strip_suffix(b"\n").unwrap_or(line);
         // A shell that writes CR LF (none should) is tolerated.
-        let line = line.strip_suffix('\r').unwrap_or(line);
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
         if line.len() > MAX_LINE {
             return Err(MessageError::TooLong);
         }
-        Ok(Fields { rest: line.split(' ') })
+        Ok(Fields { rest: line.split(is_space as fn(&u8) -> bool) })
     }
 
     fn word(&mut self) -> Result<&'a str, MessageError> {
+        self.optional_word()?.ok_or(MessageError::MissingField)
+    }
+
+    fn optional_word(&mut self) -> Result<Option<&'a str>, MessageError> {
         match self.rest.next() {
-            Some(word) if !word.is_empty() => Ok(word),
+            None => Ok(None),
+            Some(word) if !word.is_empty() && word.is_ascii() => {
+                // ASCII, so this cannot fail.
+                std::str::from_utf8(word).map(Some).map_err(|_| MessageError::BadField)
+            }
             Some(_) => Err(MessageError::BadField),
-            None => Err(MessageError::MissingField),
         }
     }
 
@@ -375,7 +481,7 @@ impl<'a> Fields<'a> {
     }
 
     fn optional_text(&mut self) -> Result<Option<String>, MessageError> {
-        self.rest.next().map(decode_text_field).transpose()
+        self.rest.next().map(decode_text_field_bytes).transpose()
     }
 
     fn number(&mut self) -> Result<u64, MessageError> {
@@ -396,13 +502,13 @@ impl<'a> Fields<'a> {
         Token::from_hex(self.word()?).ok_or(MessageError::BadField)
     }
 
-    fn run_id(&mut self) -> Result<Uuid, MessageError> {
+    fn run_id(&mut self) -> Result<RunId, MessageError> {
         let word = self.word()?;
         // Only the hyphenated form (what markers carry too), not braces or URNs.
         if word.len() != 36 {
             return Err(MessageError::BadField);
         }
-        Uuid::parse_str(word).map_err(|_| MessageError::BadField)
+        RunId::from_str(word).map_err(|_| MessageError::BadField)
     }
 }
 
@@ -412,8 +518,8 @@ mod tests {
 
     use super::*;
 
-    fn run_id() -> Uuid {
-        Uuid::parse_str("01936f5a-7c4e-7d2b-9a1f-3c5e7a9b1d2f").expect("uuid")
+    fn run_id() -> RunId {
+        RunId::from_str("01936f5a-7c4e-7d2b-9a1f-3c5e7a9b1d2f").expect("run id")
     }
 
     #[test]
@@ -422,23 +528,43 @@ mod tests {
         let run =
             HostMessage::Run { run_id: run_id(), token: token.clone(), text: "ls -la".into() };
         assert_eq!(
-            run.encode(),
+            run.encode().unwrap(),
             "run 01936f5a-7c4e-7d2b-9a1f-3c5e7a9b1d2f 0123456789abcdef0123456789abcdef =ls%20-la\n"
         );
         assert_eq!(
             HostMessage::Complete { req: 7, before: "git ch".into(), after: String::new() }
-                .encode(),
+                .encode()
+                .unwrap(),
             "complete 7 =git%20ch =\n"
         );
-        assert_eq!(HostMessage::Init { token }.encode(), "init 0123456789abcdef0123456789abcdef\n");
-        assert_eq!(HostMessage::RenderPrompt { req: 3 }.encode(), "render-prompt 3\n");
+        assert_eq!(
+            HostMessage::Init { token }.encode().unwrap(),
+            "init 0123456789abcdef0123456789abcdef\n"
+        );
+        assert_eq!(HostMessage::RenderPrompt { req: 3 }.encode().unwrap(), "render-prompt 3\n");
         let rebind = HostMessage::Rebind { from_host: "1248".into(), to_host: "1252".into() };
-        assert_eq!(rebind.encode(), "rebind 1248 1252\n");
+        assert_eq!(rebind.encode().unwrap(), "rebind 1248 1252\n");
         assert!(matches!(
             HostMessage::decode("rebind 1248 1252"),
             Ok(HostMessage::Rebind { from_host, to_host }) if from_host == "1248" && to_host == "1252"
         ));
         assert!(HostMessage::decode("rebind 12x 4").is_err(), "names are decimal numbers");
+    }
+
+    #[test]
+    fn nul_and_over_long_text_cannot_be_sent() {
+        let token = Token::from_hex("0123456789abcdef0123456789abcdef").expect("token");
+        let nul = HostMessage::Run { run_id: run_id(), token: token.clone(), text: "a\0b".into() };
+        assert_eq!(nul.encode().unwrap_err(), MessageError::Nul);
+        assert_eq!(
+            HostMessage::AddHistory { text: "x\0".into() }.encode().unwrap_err(),
+            MessageError::Nul
+        );
+        let long = HostMessage::Run { run_id: run_id(), token, text: "a".repeat(MAX_LINE) };
+        assert_eq!(long.encode().unwrap_err(), MessageError::TooLong);
+        // Strict encoding triples non-ASCII-safe bytes: the limit is on the encoded line.
+        let near = HostMessage::AddHistory { text: " ".repeat(MAX_LINE / 3 - 10) };
+        assert!(near.encode().is_ok());
     }
 
     #[test]
@@ -452,7 +578,7 @@ mod tests {
                 protocol: "k0".into(),
                 shell: "bash".into(),
                 version: "5.2.15(1)-release".into(),
-                level: Level::Full,
+                level: KernelLevel::Full,
                 capabilities: vec!["complete".into(), "add-history".into()],
                 pid: Some(4242),
             })
@@ -493,6 +619,18 @@ mod tests {
     }
 
     #[test]
+    fn text_fields_may_carry_bytes_that_are_not_utf8() {
+        // bash in a directory whose name is Latin-1: the raw byte, unencoded.
+        let line = b"ready =/home/u/caf\xe9";
+        assert_eq!(
+            ShellMessage::decode_bytes(line),
+            Ok(ShellMessage::Ready { cwd: "/home/u/caf\u{fffd}".into() })
+        );
+        // Words must be ASCII.
+        assert_eq!(ShellMessage::decode_bytes(b"read\xff =/"), Err(MessageError::BadField));
+    }
+
+    #[test]
     fn later_fields_are_ignored_and_unknown_messages_are_errors() {
         assert_eq!(
             ShellMessage::decode("ready =/tmp extra-field-of-a-later-version"),
@@ -507,11 +645,25 @@ mod tests {
         assert_eq!(ShellMessage::decode(&long), Err(MessageError::TooLong));
     }
 
+    #[test]
+    fn the_line_reader_is_bounded_and_skips_over_long_lines() {
+        let mut input = Vec::new();
+        input.extend_from_slice(b"ready =/a\n");
+        input.extend_from_slice(&vec![b'x'; MAX_LINE + 5]);
+        input.extend_from_slice(b"\nrebound\nlast-without-lf");
+        let mut reader = LineReader::new(io::BufReader::with_capacity(4096, input.as_slice()));
+        assert_eq!(reader.next_line().unwrap(), Some(Ok(b"ready =/a".to_vec())));
+        assert_eq!(reader.next_line().unwrap(), Some(Err(MessageError::TooLong)));
+        assert_eq!(reader.next_line().unwrap(), Some(Ok(b"rebound".to_vec())));
+        assert_eq!(reader.next_line().unwrap(), Some(Ok(b"last-without-lf".to_vec())));
+        assert_eq!(reader.next_line().unwrap(), None);
+    }
+
     proptest! {
         #[test]
-        fn run_round_trips(text in "\\PC*", bytes in any::<[u8; 16]>()) {
+        fn run_round_trips(text in "[^\\x00]*", bytes in any::<[u8; 16]>()) {
             let token = Token::from_hex(&bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()).unwrap();
-            let line = HostMessage::Run { run_id: run_id(), token: token.clone(), text: text.clone() }.encode();
+            let line = HostMessage::Run { run_id: run_id(), token: token.clone(), text: text.clone() }.encode().unwrap();
             prop_assert!(line.is_ascii() && line.ends_with('\n') && line.matches('\n').count() == 1);
             match HostMessage::decode(&line).unwrap() {
                 HostMessage::Run { run_id: id, token: t, text: decoded } => {
@@ -524,21 +676,21 @@ mod tests {
         }
 
         #[test]
-        fn shell_messages_round_trip(cwd in "\\PC*", items in proptest::collection::vec("\\PC*", 0..5)) {
+        fn shell_messages_round_trip(cwd in "[^\\x00]*", items in proptest::collection::vec("[^\\x00]*", 0..5)) {
             for message in [
                 ShellMessage::Ready { cwd: cwd.clone() },
                 ShellMessage::Finished { run_id: run_id(), exit: Some(-3), cwd: cwd.clone() },
                 ShellMessage::Completions { req: 9, replaced: cwd.clone(), items: items.clone() },
                 ShellMessage::Prompt { req: 1, text: cwd.clone() },
             ] {
-                prop_assert_eq!(ShellMessage::decode(&message.encode()).unwrap(), message);
+                prop_assert_eq!(ShellMessage::decode(&message.encode().unwrap()).unwrap(), message);
             }
         }
 
         #[test]
-        fn decoding_arbitrary_lines_never_panics(line in "\\PC*") {
-            let _ = ShellMessage::decode(&line);
-            let _ = HostMessage::decode(&line);
+        fn decoding_arbitrary_bytes_never_panics(line in proptest::collection::vec(any::<u8>(), 0..200)) {
+            let _ = ShellMessage::decode_bytes(&line);
+            let _ = HostMessage::decode_bytes(&line);
         }
     }
 }
