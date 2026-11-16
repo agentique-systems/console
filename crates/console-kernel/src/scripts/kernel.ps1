@@ -27,7 +27,10 @@
 # only inside its own ReadLine, which never runs here, and its AddToHistory then fails.
 #
 # Rules for this file (checked by tests): ASCII only, no double-quote character, comments only
-# on lines of their own (they are removed before the text goes on the command line). It
+# on lines of their own (they are removed before the text goes on the command line), and none
+# of the words PowerShell's script-block logging reports as suspicious. Lines after a comment
+# line `# [windows]` or `# [posix]` go only into that platform's text, up to the next `# [...]`
+# line; `# [all]` ends such a section. It
 # defines one global variable (__ConsoleKernel) and two global functions (prompt and
 # PSConsoleHostReadLine). It never changes the execution policy, reads no file, and does not
 # load profiles. If anything is missing it returns, and PowerShell goes on as an ordinary
@@ -40,33 +43,20 @@
     $parts = $names.Split(',')
     $utf8 = [System.Text.UTF8Encoding]::new($false)
     try {
-        if ($PSVersionTable.PSVersion.Major -ge 6 -and -not $IsWindows) {
-            # POSIX: the inherited descriptors are not close-on-exec, so every program
-            # PowerShell starts would inherit them (there is no rebind on POSIX). .NET opens
-            # files close-on-exec: the pipes are opened again through /dev/fd, and the inherited
-            # descriptors are closed. (Programs a profile started still hold them: K.md.)
-            $pipes = @()
-            foreach ($n in 0, 1) {
-                $access = [System.IO.FileAccess]::Read
-                $direction = [System.IO.Pipes.PipeDirection]::In
-                if ($n -eq 1) {
-                    $access = [System.IO.FileAccess]::Write
-                    $direction = [System.IO.Pipes.PipeDirection]::Out
-                }
-                $file = [System.IO.File]::OpenHandle('/dev/fd/' + $parts[$n], [System.IO.FileMode]::Open, $access, [System.IO.FileShare]::ReadWrite)
-                $pipe = [Microsoft.Win32.SafeHandles.SafePipeHandle]::new($file.DangerousGetHandle(), $true)
-                $file.SetHandleAsInvalid()
-                $pipes += [System.IO.Pipes.AnonymousPipeClientStream]::new($direction, $pipe)
-            }
-            foreach ($n in 0, 1) {
-                [Microsoft.Win32.SafeHandles.SafeFileHandle]::new([IntPtr][int]$parts[$n], $true).Dispose()
-            }
-            $in = $pipes[0]
-            $out = $pipes[1]
-        } else {
-            $in = [System.IO.Pipes.AnonymousPipeClientStream]::new([System.IO.Pipes.PipeDirection]::In, $parts[0])
-            $out = [System.IO.Pipes.AnonymousPipeClientStream]::new([System.IO.Pipes.PipeDirection]::Out, $parts[1])
-        }
+        # [posix]
+        # POSIX: the inherited descriptors are not close-on-exec, so every program PowerShell
+        # starts would inherit them (there is no rebind on POSIX). .NET opens files
+        # close-on-exec: the pipes are opened again through /dev/fd, and the inherited
+        # descriptors are closed by disposing streams over them. (Programs a profile started
+        # still hold them: K.md.)
+        $in = [System.IO.FileStream]::new('/dev/fd/' + $parts[0], [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite, 1)
+        $out = [System.IO.FileStream]::new('/dev/fd/' + $parts[1], [System.IO.FileMode]::Open, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite, 1)
+        [System.IO.Pipes.AnonymousPipeClientStream]::new([System.IO.Pipes.PipeDirection]::In, $parts[0]).Dispose()
+        [System.IO.Pipes.AnonymousPipeClientStream]::new([System.IO.Pipes.PipeDirection]::Out, $parts[1]).Dispose()
+        # [windows]
+        $in = [System.IO.Pipes.AnonymousPipeClientStream]::new([System.IO.Pipes.PipeDirection]::In, $parts[0])
+        $out = [System.IO.Pipes.AnonymousPipeClientStream]::new([System.IO.Pipes.PipeDirection]::Out, $parts[1])
+        # [all]
     } catch { return }
     $reader = [System.IO.StreamReader]::new($in, $utf8)
     $writer = [System.IO.StreamWriter]::new($out, $utf8)

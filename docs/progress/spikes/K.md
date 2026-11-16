@@ -22,7 +22,7 @@ this PC's; rows and sections marked "pending" there are answered in the Linux se
 | Git Bash 5.2.15 (MSYS2) | **Prompt** | none: MSYS2 cannot open the channel (below) | Full-level suite skipped; `kernel.bash` exercised through a test-only relay: 26 of 27 pass (below) | p50 21.8 ms, p95 23.0 ms through the test relay (two extra MSYS2 pipe crossings; not representative of bash) |
 | bash 5.2.21, Linux arm64 (EC2) | **Full** | `--rcfile` loop in `PROMPT_COMMAND` | see "Linux round results" | p50 1.74 ms, p95 1.91 ms |
 | zsh 5.9, Linux arm64 (EC2) | **Full** | `ZDOTDIR` chain + `zle-line-init`; output marker | see "Linux round results" | p50 0.28 ms, p95 0.33 ms |
-| fish 3.7.0, Linux arm64 (EC2) | **Full**, with the descriptor gap | `vendor_conf.d` + `fish_prompt` event; hand-over through a key binding; output marker | see "Linux round results" | p50 2.6 ms, p95 2.8 ms |
+| fish 3.7.0, Linux arm64 (EC2) | **not adopted** (Prompt level until the descriptor gap closes) | `vendor_conf.d` + `fish_prompt` event; hand-over through a key binding; output marker | see "Linux round results" | p50 2.6 ms, p95 2.8 ms |
 | PowerShell 7.6.9, Linux arm64 (EC2) | **Full**, with the profile-program gap | same text as Windows; channel reopened close-on-exec | see "Linux round results" | p50 0.57 ms, p95 3.7 ms |
 | PowerShell 7 and 5.1, Windows Server 2025 (EC2, in-box ConPTY) | Full; the in-box ConPTY cannot place the output | same | 21 of 66 fail, all on output placement | p50 0.52 ms / 1.2 ms |
 | cmd.exe | Prompt (by spec; out of scope) | — | — | — |
@@ -253,6 +253,33 @@ misses the deadline** (PowerShell loads its completion machinery on first use).
   7770, 7777); not re-checked online in this WP.
 * **Tokens:** 128 bits from the OS random source, 32 lower-case hex digits, single use (one per
   run, one for hello), only over the channel; compared in constant time.
+* **Output marker** `… O;RUN_ID;TOKEN …` (Linux round): optional, between the start and the end
+  marker; zsh and fish write it. **Host rule:** only the first `O` after the start marker counts
+  (a later one is not a boundary, and is stripped like a marker with a wrong token); the run's
+  output starts after it, and what lies between the start marker and it is the shell's display
+  of the accepted command line, shown as the command. Without an `O` the output starts at the
+  start marker. The session engine implements this.
+* **The channel's end is not the shell's exit.** The host learns that the shell exited from the
+  process (the pseudoterminal's child), never from the channel ending: a program that the
+  user's own startup configuration started may keep the channel's descriptors open after the
+  shell has gone (pwsh on POSIX), and the channel may end while the shell still runs (a kernel
+  that was replaced).
+* **Who may hold the channel (K-0 principle).** Programs started by runs (and by the hooks and
+  completion functions the kernel calls) never inherit the channel: required, and tested for
+  every shell (`programs_cannot_reach_the_channel`, `programs_the_shell_starts_and_the_channel`).
+  Programs that the user's own startup configuration starts (a profile, an rc file, a system
+  startup file) are trusted like that configuration itself: it already runs as the user, before
+  the kernel exists, and could do anything the kernel does. A kernel that cannot keep the
+  channel from programs started by runs (fish today) is not adopted at Full level.
+* **Threat model.** The channel and its tokens protect against two things: programs the user
+  runs inheriting the channel by accident, and output (a file printed with `cat`, a program's
+  own escape sequences) forging run boundaries. They do **not** protect against hostile code
+  running as the same user: such code can open the shell's descriptors through
+  `/proc/<pid>/fd` (Linux) or duplicate its handles (`DuplicateHandle` with the user's own
+  rights on Windows), read the pipes, and write markers. Code that runs inside the shell
+  process (runs, prompt hooks, completion functions, a DEBUG trap) can read the current run's
+  token from the kernel's variables; a run's token is single use and dies with the run, which
+  limits what that code can forge to the run it is part of.
 
 ## Findings
 
@@ -584,6 +611,48 @@ output.** Further, on the builder:
 * Git Bash through the test relay: as on this PC, except bash-preexec (MSYS2 reports no
   terminal on standard output, so bash-preexec never runs preexec; skipped there).
 
+## Round 5 (review of the Linux round)
+
+1. **Blocker: the PowerShell text per platform.** The Linux round had put the POSIX branch
+   (`File.OpenHandle`, `DangerousGetHandle`, `SetHandleAsInvalid`, `[IntPtr]`) into the one
+   `-Command` text, so Windows carried it too, and PowerShell's script-block logging on this PC
+   recorded it as suspicious: 108 Warning events 4104 with the kernel text in six hours (52 of
+   them naming those three words; the other parts of the same long blocks, logged in pieces).
+   A further 64 came from a test's own hashing command (`[Security.Cryptography.SHA256]`).
+   Now `kernel.ps1` has platform sections (`# [windows]`, `# [posix]`, `# [all]`) and
+   `powershell_text(windows)` builds each platform's text without the other's. The POSIX branch
+   uses no handle APIs at all: a `FileStream` opened on `/dev/fd/N` (close-on-exec, as .NET opens
+   every file), and the inherited descriptor closed by disposing an `AnonymousPipeClientStream`
+   over its number. A unit test checks both texts for the words PowerShell reports (a subset of
+   its list), and the test hashes through a file and `Get-FileHash`. Evidence on this PC:
+   "Round 5 results".
+2. **bash `set -e`:** the kernel gave a run the previous status as `$?` by running a command
+   that returns it; under errexit a non-zero status ended the shell. Under errexit (and for
+   empty text, item 9) the kernel no longer does that. Test: `set -e`, `! true` (status 1,
+   ignored by errexit), then a run works.
+3. **zsh `HIST_VERIFY`** (oh-my-zsh sets it): with it, a run with a history expansion (`!!`)
+   went back into the line editor instead of running. `zle-line-finish` (which runs after the
+   line is accepted and before zsh expands it) turns it off, and the first `precmd` function
+   turns it back on; both without `localoptions` (the kernel's other functions restore every
+   option they change, which would undo it). A user's `zle-line-finish` is still called. Test:
+   `!!` in the prompt-framework test (bash and zsh).
+4. **fish:** `__ck_inject` (the binding that runs when fish reads the terminal's answer) writes
+   the start marker, so the host forwards no live input before fish has consumed the answer.
+   fish stays not adopted at Full (Proposed decision).
+5. **pwsh on Linux: Full**, gap documented; the K-0 principle and "the channel's end is not the
+   shell's exit" are in the k0 section.
+6. **Threat model:** in the k0 section.
+7. **Host rule for `O`:** in the k0 section.
+8. **bash, the loop evaluated by user code:** the loop's text now runs only while descriptor 63
+   is open, instead of only when `FUNCNAME` is empty. The channel is closed for all user code,
+   so a top-level hook that evaluates a saved `PROMPT_COMMAND` (`eval "$saved"`) gets nothing,
+   while bash's re-entry after a Ctrl-C runs it (bash restores the descriptors before; the
+   interrupt tests show it). A flag, as asked, cannot tell the two apart: the abort that leads to
+   a re-entry leaves any flag set. Test: a run that makes `PROMPT_COMMAND` evaluate its saved
+   value, then two runs.
+9. **bash, empty text after a failed run** now reports 0. Test: `incomplete_and_empty_text`
+   runs a failing command first, for every shell.
+
 ## Known differences from typing at a prompt
 
 * **PowerShell:** a run that replaces `prompt` ends without an exit status once; the debugger's
@@ -606,7 +675,8 @@ output.** Further, on the builder:
   between runs (Ctrl-C there does nothing, as in PowerShell), and a Ctrl-C during a completion
   function ends that request without a reply (the host sees `ready`); `PS0` is never shown;
   `HISTCONTROL=ignoredups`/`erasedups` and `HISTIGNORE` are not applied (`ignorespace` is);
-  `break 2` in a run would leave the loop; bash runs `PROMPT_COMMAND` with `interactive` cleared
+  `break 2` in a run would leave the loop; under `set -e` a run does not see the previous run's
+  status as `$?` (setting it would end the shell); bash runs `PROMPT_COMMAND` with `interactive` cleared
   internally (no "There are stopped jobs" warning on `exit`); when bash prints job notifications
   ("[1]+ Done") inside the loop was not observed (no test; EC2).
 * **zsh:** incomplete text ends with exit 1; no `complete` (item 11); ZLE's display of the
@@ -663,11 +733,12 @@ descriptor gap stays open); PowerShell 7 with PSReadLine's history file (finding
   degraded mode ADR-015 describes). Git Bash (and any MSYS2/Cygwin shell on Windows) runs at
   **Prompt** level: MSYS2 cannot open inherited handles and its only IPC is named pipes.
   **bash and zsh on POSIX: Full** (Linux evidence above; every contract test passes, with zsh's
-  `complete` a listed gap). **pwsh on POSIX: Full**, with the listed gap that a program a
-  profile starts keeps the descriptors. **fish: Full with listed gaps** (descriptors reach its
-  programs; type-ahead needs GNU `dd`; no `add-history` before fish 4), or Prompt level if the
-  product owner does not accept the descriptor gap. macOS: the same per shell, to be confirmed
-  on a Mac builder.
+  `complete` a listed gap). **pwsh on POSIX: Full** (lead's decision, round 5), with the
+  documented gap that programs started by the user's own profile keep the channel (trusted like
+  the profile; see the K-0 principle). **fish: not adopted at Full** (lead's decision, round 5):
+  programs started by runs reach the channel, which the K-0 principle forbids; fish runs at
+  Prompt level until that gap is closed. Its kernel stays in the tree with its tests. macOS:
+  the same per shell, to be confirmed on a Mac builder.
 * **Kernel protocol ADR (K-0):** the channel, framing, text-field encoding, messages, markers
   (OSC 7711, ST), and tokens exactly as in "The kernel channel contract (k0)", plus the `init`
   message and the hello marker, **and the Windows `rebind`** (hello carries the kernel's process
@@ -678,7 +749,10 @@ descriptor gap stays open); PowerShell 7 with PSReadLine's history file (finding
 * **k0 additions:** the output marker (deviation 8) and the host's duty to answer `CSI 5 n`
   for fish (deviation 9).
 * **fish's descriptor gap:** both channel tests pin it (a program fish starts holds both pipes).
-  Next step, if Full is kept: try the `begin … end N<&- M>&-` wrapping on a builder.
+  Next step to adopt fish: try the `begin … end N<&- M>&-` wrapping on a builder.
+* **K-0 additions from round 5:** the host rule for `O`, the channel's end not being the shell's
+  exit, the principle of who may hold the channel, and the threat model (all in "The kernel
+  channel contract (k0)").
 * **Execution policies:** document PowerShell 7 under `AllSigned` as a Prompt-level case (the
   publisher question), and keep the hello timeout as the fallback trigger.
 * **Code page 65001 is set by the kernel loop before every run** (Full level); the session

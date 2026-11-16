@@ -377,6 +377,14 @@ __ck_next() {
         __ck_text=$__ck_d
         builtin export -n __ck_run_id __ck_run_token __ck_text __ck_d __ck_e __ck_hello_token
         __ck_begin
+        # The previous run's status becomes the run's $?, as at a prompt; not under errexit
+        # (`set -e`: a non-zero status would end the shell), and not for empty text, which
+        # reports 0 as in the other kernels.
+        if [[ $__ck_user_flags == *e* || $__ck_text != *[^[:space:]]* ]]; then
+          __ck_pre=
+        else
+          __ck_pre="__ck_status $__ck_last; "
+        fi
         builtin return 0
         ;;
       complete)
@@ -419,10 +427,14 @@ __ck_in_user=
 __ck_last=0
 __ck_hook_status=0
 __ck_finish_status=0
+__ck_pre=
 __ck_user_flags=$-
 __ck_user_pc=()
-# The loop, PROMPT_COMMAND's first entry. bash runs it at the top level; evaluated anywhere
-# else (a framework that replays a saved PROMPT_COMMAND from a function) it does nothing.
+# The loop, PROMPT_COMMAND's first entry. It runs only while descriptor 63 is open: so it does
+# nothing when user code evaluates it (a framework that replays a saved PROMPT_COMMAND, from a
+# function or a top-level hook), because the channel is closed for all user code, but it does
+# run when bash re-enters it after a Ctrl-C (bash puts the descriptors back first). A flag
+# could not tell the two apart: an abort leaves any flag set.
 # 1. The guard, with the channel closed (the run's DEBUG trap still fires for its commands):
 #    the run's status, SIGINT ignored, the DEBUG trap taken and removed (at the top level).
 # 2. The user's prompt hooks when due, at the top level as bash runs them (bash-preexec, for
@@ -432,11 +444,11 @@ __ck_user_pc=()
 #    own re-entry guard (__bp_inside_preexec) is set while the kernel takes the trap.
 # 3. __ck_next: the end marker, hello, then the host's requests until a Run.
 # 4. The run, channel closed: the user's SIGINT disposition and DEBUG trap, then the text with
-#    the previous status as $?. Its eval is a piece of PROMPT_COMMAND of its own (bash-preexec
+#    the previous status as $? (__ck_pre; see __ck_next). Its eval is a piece of PROMPT_COMMAND of its own (bash-preexec
 #    ignores a command that equals a piece of PROMPT_COMMAND).
 # The status a Ctrl-C left is taken first (__ck_s): the loop's own commands would reset $?.
 # An outer loop restarts the inner one when a run's `break` leaves it.
-__ck_loop=$'__ck_s=$?; if [[ -z ${FUNCNAME[0]-} ]]; then while :; do\nwhile { __ck_guard "${__ck_s:-$?}"; builtin unset __ck_s; __ck_t=$(builtin trap -p DEBUG); builtin trap - DEBUG; __ck_guard_debug; } 62<&- 63>&-\n{ if __ck_hooks_due; then __bp_inside_preexec=1; __ck_int_user; for __ck_entry in "${__ck_user_pc[@]}"; do __ck_status "$__ck_hook_status"; builtin eval -- "$__ck_entry"; done; __ck_int_kernel; __ck_t=$(builtin trap -p DEBUG); builtin trap - DEBUG; __ck_guard_debug; __ck_keep_loop; fi; } 62<&- 63>&-\n__ck_next; do\n{ __ck_int_user; __ck_debug_on && builtin eval -- "__ck_status $__ck_last; $__ck_text"; } 62<&- 63>&-\ndone\ndone; fi'
+__ck_loop=$'__ck_s=$?; if { : >&63; } 2>/dev/null; then while :; do\nwhile { __ck_guard "${__ck_s:-$?}"; builtin unset __ck_s; __ck_t=$(builtin trap -p DEBUG); builtin trap - DEBUG; __ck_guard_debug; } 62<&- 63>&-\n{ if __ck_hooks_due; then __bp_inside_preexec=1; __ck_int_user; for __ck_entry in "${__ck_user_pc[@]}"; do __ck_status "$__ck_hook_status"; builtin eval -- "$__ck_entry"; done; __ck_int_kernel; __ck_t=$(builtin trap -p DEBUG); builtin trap - DEBUG; __ck_guard_debug; __ck_keep_loop; fi; } 62<&- 63>&-\n__ck_next; do\n{ __ck_int_user; __ck_debug_on && builtin eval -- "$__ck_pre$__ck_text"; } 62<&- 63>&-\ndone\ndone; fi'
 __ck_keep_loop
 
 if [[ -n $__ck_aliases ]]; then \builtin shopt -s expand_aliases; fi

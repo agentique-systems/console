@@ -608,6 +608,8 @@ pub fn code_page_is_utf8_in_every_run(shell: &Shell, backend: &PtyBackend) {
 pub fn incomplete_and_empty_text(shell: &Shell, backend: &PtyBackend) {
     let dialect = Dialect(shell.kind);
     let mut kernel = hermetic(shell, backend);
+    // Empty text reports 0 also right after a failed run (bash had reported the failure).
+    assert_eq!(kernel.run(&dialect.native_exit(3)).exit, Some(3));
     for empty in ["", "   ", "\n"] {
         let run = kernel.run(empty);
         assert_eq!(run.exit, Some(0), "empty text {empty:?}: {}", printable(&run.output));
@@ -738,8 +740,12 @@ pub fn text_round_trips_exactly(shell: &Shell, backend: &PtyBackend) {
             kernel.send(&HostMessage::AddHistory { text: payload.to_owned() });
             (
                 payload.to_owned(),
+                // Through a file and Get-FileHash: the hashing classes' namespace is among the
+                // words PowerShell's script-block logging reports as suspicious.
                 "$ckH = (Microsoft.PowerShell.Core\\Get-History -Count 1).CommandLine; \
-                 [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($ckH))).Replace('-','').ToLowerInvariant()"
+                 $ckF = Join-Path $HOME 'ck-hash.txt'; \
+                 [IO.File]::WriteAllText($ckF, $ckH, [Text.UTF8Encoding]::new($false)); \
+                 (Get-FileHash -Algorithm SHA256 -LiteralPath $ckF).Hash.ToLowerInvariant()"
                     .to_owned(),
             )
         } else if shell.relay.is_some() {
@@ -1047,6 +1053,16 @@ pub fn prompt_frameworks(shell: &Shell, backend: &PtyBackend) {
     let first = kernel.run(&dialect.echo("ck-framework"));
     assert_contains(&first, "ck-framework");
     assert_eq!(first.exit, Some(0));
+    let first = if matches!(shell.kind, ShellKind::Bash | ShellKind::Zsh) {
+        // History expansion runs as typed (oh-my-zsh turns HIST_VERIFY on, which would put
+        // the expanded line back into the editor instead of running it).
+        let again = kernel.run("!!");
+        assert_eq!(again.exit, Some(0), "{}", printable(&again.output));
+        assert_contains(&again, "ck-framework");
+        again
+    } else {
+        first
+    };
     let failing = kernel.run(&dialect.native_exit(3));
     assert_eq!(failing.exit, Some(3), "{}", printable(&failing.output));
     let third = kernel.run(&dialect.echo("ck-framework-2"));
@@ -1126,6 +1142,17 @@ pub fn heavy_and_strict_bash_configuration(shell: &Shell, backend: &PtyBackend) 
             .text()
             .contains("ck-nounset-kept")
     );
+    // Review item 2: under errexit a run with a non-zero status that errexit ignores (`!`)
+    // must not make the next run end the shell (the kernel set `$?` with a failing command).
+    assert_eq!(kernel.run("set -e").exit, Some(0));
+    assert_eq!(kernel.run("! true").exit, Some(1));
+    assert_contains(&kernel.run("echo ck-after-errexit"), "ck-after-errexit");
+    assert_eq!(kernel.run("set +e").exit, Some(0));
+    // Review item 8: a hook that evaluates a saved PROMPT_COMMAND (the kernel's loop in it) at
+    // the top level: the loop's text does nothing there, and the session goes on.
+    kernel.run("ck_saved=$PROMPT_COMMAND; PROMPT_COMMAND='eval \"$ck_saved\"'");
+    assert_contains(&kernel.run("echo ck-after-nested"), "ck-after-nested");
+    assert_contains(&kernel.run("echo ck-still-here"), "ck-still-here");
 }
 
 /// Spec §4.4 item 9, §19.2 Spike K: both PowerShells start the kernel and run under the

@@ -54,10 +54,12 @@ if [[ -n $__ck_hello_token ]]; then
     if [[ ${preexec_functions[1]-} != __ck_preexec ]]; then
       preexec_functions=(__ck_preexec ${preexec_functions:#__ck_preexec})
     fi
-    # A run may define its own zle-line-init (a framework reloaded): the loop takes it back.
+    # A run may define its own zle-line-init (a framework reloaded): the loop takes it back,
+    # and zle-line-finish too (the user's is still called, from the kernel's).
     if [[ ${widgets[zle-line-init]-} != user:__ck_line_init ]]; then
       zle -N zle-line-init __ck_line_init
     fi
+    __ck_take_line_finish
     if [[ -n $__ck_running ]]; then
       # The end marker first, the state last: Ctrl-C half-way leaves the run to the next call.
       print -rn -- $'\e]7711;E;'"$__ck_run_id;$__ck_run_token;$s"$'\e\\'
@@ -169,10 +171,44 @@ if [[ -n $__ck_hello_token ]]; then
     print -rn -- $'\e]7711;O;'"$__ck_run_id;$__ck_run_token"$'\e\\'
   }
 
+  # HIST_VERIFY (oh-my-zsh sets it) would put a run with a history expansion (`!!`) back into
+  # the line editor instead of running it. It is off from the moment the line is accepted
+  # (zle-line-finish runs before zsh expands the line) to the next prompt, where the first
+  # precmd function puts the user's setting back. Neither function uses localoptions, so the
+  # change stays (the kernel's other functions restore every option they change).
+  __ck_line_finish() {
+    if [[ -n $__ck_running && -o histverify ]]; then
+      __ck_histverify=1
+      unsetopt histverify
+    fi
+    if [[ -n $__ck_user_line_finish ]]; then
+      zle "$__ck_user_line_finish" -- "$@"
+    fi
+  }
+  __ck_histverify_back() {
+    if [[ -n $__ck_histverify ]]; then
+      __ck_histverify=
+      setopt histverify
+    fi
+  }
+  # Makes zle-line-finish the kernel's, keeping a user's widget of that name to call.
+  __ck_take_line_finish() {
+    local current=${widgets[zle-line-finish]-}
+    [[ $current == user:__ck_line_finish ]] && return 0
+    __ck_user_line_finish=
+    if [[ -n $current ]]; then
+      zle -A zle-line-finish __ck_user_zle_line_finish
+      __ck_user_line_finish=__ck_user_zle_line_finish
+    fi
+    zle -N zle-line-finish __ck_line_finish
+  }
+
   zmodload zsh/zleparameter 2>/dev/null
-  precmd_functions=(${precmd_functions:#__ck_precmd} __ck_precmd)
+  precmd_functions=(__ck_histverify_back ${precmd_functions:#(__ck_precmd|__ck_histverify_back)} __ck_precmd)
   preexec_functions=(__ck_preexec ${preexec_functions:#__ck_preexec})
   zle -N zle-line-init __ck_line_init
+  __ck_histverify=
+  __ck_take_line_finish
   unsetopt PROMPT_SP PROMPT_CR 2>/dev/null
   PROMPT_EOL_MARK=''
   unset zle_bracketed_paste

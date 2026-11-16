@@ -123,7 +123,7 @@ pub fn plan(request: &BootstrapRequest<'_>) -> Result<BootstrapPlan, KernelError
             if !args.iter().any(|arg| arg.eq_ignore_ascii_case("-NoLogo")) {
                 args.push("-NoLogo".into());
             }
-            args.extend(["-NoExit".into(), "-Command".into(), powershell_text()]);
+            args.extend(["-NoExit".into(), "-Command".into(), powershell_text(request.windows)]);
             args
         }
         ShellKind::Bash => {
@@ -185,13 +185,22 @@ pub fn plan(request: &BootstrapRequest<'_>) -> Result<BootstrapPlan, KernelError
     Ok(BootstrapPlan { shell, program: request.spec.program.clone(), args, env, files })
 }
 
-/// The PowerShell kernel as the inline `-Command` text: the script without its comment lines
-/// and blank lines (the command line of a Windows process holds at most 32,767 characters).
-pub fn powershell_text() -> String {
+/// The PowerShell kernel as the inline `-Command` text for Windows (`windows`) or POSIX: the
+/// script without its comment lines and blank lines (the command line of a Windows process
+/// holds at most 32,767 characters), and without the other platform's sections (`# [windows]`,
+/// `# [posix]`, up to `# [all]`), so that neither text carries code it never runs.
+pub fn powershell_text(windows: bool) -> String {
     let mut text = String::with_capacity(POWERSHELL.len());
+    let mut keep = true;
     for line in POWERSHELL.lines() {
         let code = line.trim_start();
-        if code.is_empty() || code.starts_with('#') {
+        match code {
+            "# [windows]" => keep = windows,
+            "# [posix]" => keep = !windows,
+            "# [all]" => keep = true,
+            _ => {}
+        }
+        if !keep || code.is_empty() || code.starts_with('#') {
             continue;
         }
         text.push_str(line);
@@ -285,7 +294,7 @@ mod tests {
             // policy, no encoded command, and the profiles load (no -NoProfile).
             let n = plan.args.len();
             assert_eq!(plan.args[..n - 1], ["-NoLogo", "-NoExit", "-Command"]);
-            assert_eq!(plan.args[n - 1], powershell_text());
+            assert_eq!(plan.args[n - 1], powershell_text(true));
             assert!(plan.files.is_empty());
             assert_eq!(value(&plan, CHANNEL_VARIABLE), Some("612,616"));
         }
@@ -293,15 +302,54 @@ mod tests {
 
     #[test]
     fn the_inline_text_is_plain_and_fits_a_command_line() {
-        let text = powershell_text();
-        assert!(text.is_ascii(), "ASCII only");
-        assert!(!text.contains('"'), "no double quote: the text is one argument");
-        assert!(!text.contains('\r'));
-        assert!(text.lines().all(|line| !line.trim_start().starts_with('#')));
-        assert!(text.len() < 16 * 1024, "{} characters", text.len());
-        assert!(
-            text.contains("PSConsoleHostReadLine") && text.contains("AnonymousPipeClientStream")
-        );
+        for windows in [true, false] {
+            let text = powershell_text(windows);
+            assert!(text.is_ascii(), "ASCII only");
+            assert!(!text.contains('"'), "no double quote: the text is one argument");
+            assert!(!text.contains('\r'));
+            assert!(text.lines().all(|line| !line.trim_start().starts_with('#')));
+            assert!(text.len() < 16 * 1024, "{} characters", text.len());
+            assert!(
+                text.contains("PSConsoleHostReadLine")
+                    && text.contains("AnonymousPipeClientStream")
+            );
+        }
+    }
+
+    /// The Windows text carries no POSIX code, and neither text uses a word that PowerShell's
+    /// script-block logging reports as suspicious (event 4104, level Warning: a subset of the
+    /// list in PowerShell's `ScriptBlock` source, the words such code could plausibly use).
+    #[test]
+    fn each_platform_gets_its_own_text_without_suspicious_words() {
+        let windows = powershell_text(true);
+        let posix = powershell_text(false);
+        assert!(!windows.contains("/dev/fd") && !windows.contains("FileStream"), "{windows}");
+        assert!(posix.contains("/dev/fd"));
+        for text in [&windows, &posix] {
+            for word in [
+                "IntPtr",
+                "DangerousGetHandle",
+                "SetHandleAsInvalid",
+                "Marshal",
+                "InteropServices",
+                "Add-Type",
+                "DllImport",
+                "kernel32",
+                "GetMethod",
+                "GetField",
+                "BindingFlags",
+                "NonPublic",
+                "Cryptography",
+                "MemoryStream",
+                "Base64String",
+                "CloseHandle",
+                "OpenProcess",
+                "GetProcAddress",
+                "LoadLibrary",
+            ] {
+                assert!(!text.contains(word), "{word}");
+            }
+        }
     }
 
     #[test]

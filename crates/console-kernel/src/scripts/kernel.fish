@@ -80,7 +80,12 @@ function __ck_prompt --on-event fish_prompt
     end
     if test -n "$__ck_running"
         # A run that fish never started (Ctrl-C before it, or a line fish would not run) ends
-        # with the status fish left; one that ran, with the status fish_postexec kept.
+        # with the status fish left; one that ran, with the status fish_postexec kept. One
+        # whose hand-over never happened (no answer from the terminal) gets its start marker
+        # now.
+        if test "$__ck_running" = a
+            printf '\e]7711;S;%s;%s;%s\e\\' $__ck_run_id $__ck_run_token $__ck_discarded
+        end
         test "$__ck_running" = 2; or set -g __ck_last_status $s
         # The end marker first, the state last.
         printf '\e]7711;E;%s;%s;%s\e\\' $__ck_run_id $__ck_run_token $__ck_last_status
@@ -144,11 +149,9 @@ function __ck_prompt --on-event fish_prompt
                     set -g __ck_discarded (command dd bs=65536 count=1 iflag=nonblock </dev/tty 2>/dev/null | command wc -c | string trim)
                 end
                 set -g __ck_text $text
-                # The run starts here for the host: fish draws the command line before it runs
-                # it, so that display belongs to the run; fish_preexec writes the output marker
-                # after it (k0, as for zsh).
-                set -g __ck_running 1
-                printf '\e]7711;S;%s;%s;%s\e\\' $__ck_run_id $__ck_run_token $__ck_discarded
+                # Accepted; __ck_inject writes the start marker once fish has read the answer,
+                # so that the host forwards no live input before it.
+                set -g __ck_running a
                 __ck_bind
                 functions -e __ck_sigint
                 printf '\e[5n'
@@ -177,8 +180,12 @@ end
 
 # The binding for the terminal's status answer: the waiting Run's text becomes the command
 # line, which fish then executes as a typed line. An answer with no Run waiting does nothing.
+# The run starts here for the host: fish draws the command line before it runs it, so that
+# display belongs to the run; fish_preexec writes the output marker after it (k0, as for zsh).
 function __ck_inject
     set -q __ck_text; or return 0
+    set -g __ck_running 1
+    printf '\e]7711;S;%s;%s;%s\e\\' $__ck_run_id $__ck_run_token $__ck_discarded
     commandline -r -- $__ck_text
     set -e __ck_text
     commandline -f execute
