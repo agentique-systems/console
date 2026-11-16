@@ -93,7 +93,8 @@ impl Client {
     /// * [`ClientError::ConnectTimeout`] — the daemon did not become reachable in
     ///   [`ClientOptions::connect_timeout`].
     /// * [`ClientError::Remote`] — the daemon refused the handshake, for example with
-    ///   `INCOMPATIBLE_VERSION`.
+    ///   `INCOMPATIBLE_VERSION`, or the connection, with `QUOTA_EXCEEDED` at its connection
+    ///   limit. Returned at once; the connection is not tried again.
     ///
     /// Any number of processes and threads may call this at the same moment: exactly one
     /// daemon ends up serving the channel, and every caller is connected to it.

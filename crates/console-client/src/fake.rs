@@ -54,6 +54,16 @@ pub(crate) struct FakeDaemon {
 
 impl FakeDaemon {
     pub(crate) fn start(channel: &Channel, script: Script) -> FakeDaemon {
+        Self::serve(channel, None, script)
+    }
+
+    /// A daemon that refuses every connection the way `consoled` does at its connection
+    /// limit: it writes `refusal` at once, reads nothing, and closes the connection.
+    pub(crate) fn refusing(channel: &Channel, refusal: &pb::ServerMessage) -> FakeDaemon {
+        Self::serve(channel, Some(encode(refusal)), Arc::new(|_| Act::Close))
+    }
+
+    fn serve(channel: &Channel, refusal: Option<Vec<u8>>, script: Script) -> FakeDaemon {
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let (ready, bound) = std::sync::mpsc::channel();
         let channel = channel.clone();
@@ -64,8 +74,18 @@ impl FakeDaemon {
                 let mut listener = Listener::bind(&channel).expect("bind");
                 ready.send(()).unwrap();
                 tokio::spawn(async move {
-                    while let Ok(connection) = listener.accept().await {
-                        tokio::spawn(follow(connection, Arc::clone(&script)));
+                    while let Ok(mut connection) = listener.accept().await {
+                        match refusal.clone() {
+                            Some(bytes) => {
+                                tokio::spawn(async move {
+                                    let _ = connection.write_all(&bytes).await;
+                                    let _ = connection.flush().await;
+                                });
+                            }
+                            None => {
+                                tokio::spawn(follow(connection, Arc::clone(&script)));
+                            }
+                        }
                     }
                 });
                 let _ = stopped.await;

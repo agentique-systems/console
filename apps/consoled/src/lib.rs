@@ -32,9 +32,11 @@
 //!   of the per-user locations (spec §10.1). Tests always pass it.
 //! * `--idle-exit-secs` — exit after this long with no client and no kernel session; default
 //!   600, 10 minutes *(tunable)* (spec §6.1); 0 never.
-//! * `--log-level` — `error`, `warn`, `info` (default), `debug`, `trace`, or `off`. Nothing a
-//!   client sent and no terminal output or command text is logged at `info` or above (spec
-//!   §12.2 "Logs").
+//! * `--log-level` — `error`, `warn`, `info` (default), `debug`, `trace`, or `off`. No terminal
+//!   output, command text, or secret is logged at `info` or above (spec §12.2 "Logs"). The one
+//!   piece of client text logged at `info` is the client's version string from its hello,
+//!   escaped and bounded by [`logging::sanitized`] (at most [`logging::MAX_LOGGED_CHARS`]
+//!   characters).
 //!
 //! The daemon never detaches itself. Whoever starts it on demand detaches it
 //! (`console_client` does, with `console_platform::spawn::spawn_detached`, spec §6.8); started

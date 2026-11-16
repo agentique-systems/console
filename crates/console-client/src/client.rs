@@ -158,12 +158,33 @@ struct Router {
     next_subscriber: u64,
     /// Set once, when the connection has ended.
     closed: Option<DisconnectReason>,
+    /// The request ID of the `Hello` while it waits for its answer.
+    hello: Option<u64>,
+    /// Set when the `Hello` has been answered. Until then, an error with request ID 0 is the
+    /// daemon's refusal of the connection; see [`Router::dispatch`].
+    handshake_done: bool,
+    /// A refusal that arrived before the `Hello` was registered: the daemon may refuse a
+    /// connection (for example `QUOTA_EXCEEDED` at its connection limit) without reading.
+    refusal: Option<Answer>,
     stats: ClientStats,
 }
 
 impl Router {
-    /// A request is about to be sent as request `id` and will wait for one answer.
-    fn register(&mut self, id: u64, waiter: Waiter) -> Result<(), ClientError> {
+    /// A request is about to be sent as request `id` and will wait for one answer. `hello`:
+    /// the request is the handshake's `Hello`.
+    ///
+    /// A refusal of the connection that arrived before the `Hello` answers it at once, even
+    /// when the daemon has closed the connection since: that is what a refusing daemon does.
+    fn register(&mut self, id: u64, waiter: Waiter, hello: bool) -> Result<(), ClientError> {
+        if hello && !self.handshake_done {
+            if let Some(refusal) = self.refusal.take() {
+                self.handshake_done = true;
+                // An empty channel of capacity one: never blocks.
+                drop(waiter.try_send(Some(refusal)));
+                return Ok(());
+            }
+            self.hello = Some(id);
+        }
         if self.closed.is_some() {
             return Err(ClientError::Disconnected);
         }
@@ -177,19 +198,39 @@ impl Router {
     }
 
     /// Routes one frame from the daemon. Never blocks.
+    ///
+    /// A frame with request ID 0 is a stream message, except before the handshake is done: an
+    /// error then answers no request of this client and can only be the daemon's refusal of
+    /// the connection (spec §7.2). It is the answer to the `Hello`, so the connect fails with
+    /// the daemon's reason instead of waiting for an answer that never comes.
     fn dispatch(&mut self, frame: pb::ServerMessage) {
-        let id = frame.request_id;
-        if id == 0 {
-            match frame.body {
-                Some(body) => self.fan_out(Box::new(body)),
-                // A stream message added by a newer protocol minor decodes without a body.
-                None => self.stats.unknown_stream_messages += 1,
+        let pb::ServerMessage { request_id, body } = frame;
+        let refusal =
+            request_id == 0 && !self.handshake_done && matches!(body, Some(Answer::Error(_)));
+        let id = match (request_id, refusal, self.hello) {
+            (0, true, Some(hello)) => hello,
+            (0, true, None) => {
+                // The first refusal is the one that counts.
+                self.refusal = self.refusal.take().or(body);
+                return;
             }
-            return;
+            (0, false, _) => {
+                match body {
+                    Some(body) => self.fan_out(Box::new(body)),
+                    // A stream message added by a newer protocol minor decodes without a body.
+                    None => self.stats.unknown_stream_messages += 1,
+                }
+                return;
+            }
+            (id, _, _) => id,
+        };
+        if self.hello == Some(id) {
+            self.hello = None;
+            self.handshake_done = true;
         }
         match self.waiters.remove(&id) {
             // The waiter's channel holds one message and gets exactly one: never blocks.
-            Some(waiter) => drop(waiter.try_send(frame.body)),
+            Some(waiter) => drop(waiter.try_send(body)),
             None => {
                 self.stats.unmatched_answers += 1;
                 tracing::debug!(request_id = id, "dropping an answer that no request waits for");
@@ -384,10 +425,11 @@ impl Link {
         wait: Duration,
     ) -> Result<Answer, ClientError> {
         let expected = expected_reply(&body);
+        let hello = matches!(body, Request::Hello(_));
         let (waiter, answer) = mpsc::sync_channel(1);
         let mut writer = lock(&self.writer);
         let request_id = self.next_request.fetch_add(1, Ordering::Relaxed);
-        lock(&self.shared.router).register(request_id, waiter)?;
+        lock(&self.shared.router).register(request_id, waiter, hello)?;
 
         let frame = pb::ClientMessage { request_id, operation_id, body: Some(body) };
         self.shared.writing.store(request_id, Ordering::SeqCst);
@@ -397,10 +439,15 @@ impl Link {
         let written = writer.write(&frame);
         self.shared.writing.store(0, Ordering::SeqCst);
         drop(writer);
-        if let Err(error) = written {
+        // The daemon closed the connection. What it wrote before is still read and routed: an
+        // answer that is on its way (a refusal of the connection, for one) is the result, and
+        // otherwise the end of the connection wakes this wait with `Disconnected`.
+        let peer_closed = matches!(written, Err(IpcError::Closed));
+        if let Err(error) = written
+            && !peer_closed
+        {
             lock(&self.shared.router).forget(request_id);
             return Err(match error {
-                IpcError::Closed => ClientError::Disconnected,
                 // The message was refused before a byte was written: the connection is intact.
                 IpcError::Frame(_) => ClientError::Ipc(error),
                 other => {
@@ -427,6 +474,11 @@ impl Link {
             }
             Err(RecvTimeoutError::Timeout) => {
                 lock(&self.shared.router).forget(request_id);
+                if peer_closed {
+                    // The request never reached the daemon.
+                    let _ = self.control.shutdown();
+                    return Err(ClientError::Disconnected);
+                }
                 Err(ClientError::Timeout(wait))
             }
             Err(RecvTimeoutError::Disconnected) => Err(ClientError::Disconnected),
@@ -701,5 +753,66 @@ impl Client {
             Answer::DaemonStopping(stopping) => Ok(stopping),
             _ => Err(ClientError::UnexpectedReply { expected: ReplyKind::DaemonStopping }),
         }
+    }
+}
+
+#[cfg(test)]
+mod router_tests {
+    //! The refusal rule of [`Router::dispatch`], for both orders of arrival.
+
+    use console_protocol::common::{ErrorCode, RemoteError, pb as common_pb};
+
+    use super::*;
+
+    fn refusal() -> pb::ServerMessage {
+        let error = RemoteError::new(ErrorCode::QuotaExceeded, "full");
+        pb::ServerMessage { request_id: 0, body: Some(Answer::Error(error.into())) }
+    }
+
+    fn is_refusal(answer: Result<Option<Answer>, mpsc::TryRecvError>) -> bool {
+        matches!(answer, Ok(Some(Answer::Error(_))))
+    }
+
+    #[test]
+    fn a_refusal_that_arrives_after_the_hello_answers_it() {
+        let mut router = Router::default();
+        let (waiter, answer) = mpsc::sync_channel(1);
+        router.register(1, waiter, true).unwrap();
+        router.dispatch(refusal());
+        assert!(is_refusal(answer.try_recv()));
+        assert!(router.handshake_done);
+        assert_eq!(router.stats, ClientStats::default());
+    }
+
+    #[test]
+    fn a_refusal_that_arrives_before_the_hello_answers_it_even_after_the_close() {
+        let mut router = Router::default();
+        router.dispatch(refusal());
+        router.dispatch(refusal());
+        router.close(DisconnectReason::Remote);
+        let (waiter, answer) = mpsc::sync_channel(1);
+        router.register(1, waiter, true).unwrap();
+        assert!(is_refusal(answer.try_recv()));
+        // Any other request on the closed connection is refused as before.
+        let (waiter, _answer) = mpsc::sync_channel(1);
+        assert!(matches!(router.register(2, waiter, false), Err(ClientError::Disconnected)));
+    }
+
+    #[test]
+    fn after_the_handshake_an_error_without_a_request_is_a_stream_message() {
+        let mut router = Router::default();
+        let (waiter, _answer) = mpsc::sync_channel(1);
+        router.register(1, waiter, true).unwrap();
+        let ack = Answer::HelloAck(common_pb::HelloAck::default());
+        router.dispatch(pb::ServerMessage { request_id: 1, body: Some(ack) });
+        let (sender, events) = mpsc::sync_channel(4);
+        router.subscribe(sender);
+        router.dispatch(refusal());
+        let event = events.try_recv();
+        assert!(
+            matches!(&event, Ok(ClientEvent::Stream(body)) if matches!(**body, Answer::Error(_))),
+            "{event:?}"
+        );
+        assert!(router.refusal.is_none());
     }
 }

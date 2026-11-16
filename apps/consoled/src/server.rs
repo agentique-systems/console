@@ -361,6 +361,19 @@ mod tests {
             assert!(matches!(end, Ok(None)), "expected the end of the stream, got {end:?}");
         }
 
+        // The real client reads that refusal as the answer to its connect: it fails at once
+        // with the daemon's reason instead of trying again until its timeout.
+        let options = console_client::ClientOptions::new(channel.clone(), ClientKind::Cli);
+        let refused = tokio::task::spawn_blocking(move || {
+            let begun = std::time::Instant::now();
+            (console_client::Client::connect(&options).map(drop), begun.elapsed())
+        });
+        let (result, took) = timeout(STEP, refused).await.expect("in time").expect("joined");
+        let error = result.expect_err("beyond the limit");
+        let quota = console_protocol::common::ErrorCode::QuotaExceeded;
+        assert_eq!(error.code(), Some(quota), "{error:?}");
+        assert!(took < Duration::from_secs(5), "the connect took {took:?}");
+
         assert_eq!(first.clients().await, 2);
         assert_eq!(second.clients().await, 2);
         assert!(!task.is_finished());

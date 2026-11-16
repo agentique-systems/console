@@ -342,6 +342,75 @@ fn a_daemon_that_never_acknowledges_ends_in_a_connect_timeout() {
     assert!(begun.elapsed() < STEP);
 }
 
+fn connection_limit() -> RemoteError {
+    RemoteError::new(ErrorCode::QuotaExceeded, "the daemon already serves 512 connections")
+}
+
+/// A daemon at its connection limit writes its refusal (request ID 0) and closes without
+/// reading the `Hello`. The connect fails at once with the daemon's reason; it neither waits
+/// for its timeout nor tries again.
+#[test]
+fn a_refusal_of_the_connection_before_the_hello_fails_the_connect_at_once() {
+    let channel = unique_channel("full");
+    let _daemon =
+        FakeDaemon::refusing(&channel, &frame(0, Answer::Error(connection_limit().into())));
+    let mut options = options(&channel);
+    options.connect_timeout = Duration::from_secs(10);
+    for _ in 0..20 {
+        let begun = Instant::now();
+        let error = Client::connect(&options).expect_err("refused");
+        assert_eq!(error.code(), Some(ErrorCode::QuotaExceeded), "{error:?}");
+        assert!(error.to_string().contains("512 connections"), "{error}");
+        assert!(begun.elapsed() < Duration::from_secs(5), "waited {:?}", begun.elapsed());
+    }
+}
+
+/// The same refusal after the daemon has read the `Hello`: it is the `Hello`'s answer.
+#[test]
+fn a_refusal_of_the_connection_after_the_hello_fails_the_connect_at_once() {
+    let channel = unique_channel("full-late");
+    let hellos = Arc::new(AtomicU32::new(0));
+    let seen = Arc::clone(&hellos);
+    let _daemon = FakeDaemon::start(
+        &channel,
+        Arc::new(move |_| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            error(0, connection_limit())
+        }),
+    );
+    let mut options = options(&channel);
+    options.connect_timeout = Duration::from_secs(10);
+    let begun = Instant::now();
+    let error = Client::connect(&options).expect_err("refused");
+    assert_eq!(error.code(), Some(ErrorCode::QuotaExceeded), "{error:?}");
+    assert!(begun.elapsed() < Duration::from_secs(5), "waited {:?}", begun.elapsed());
+    assert_eq!(hellos.load(Ordering::SeqCst), 1, "a refused connection is not tried again");
+}
+
+/// Once the handshake is done, an error with request ID 0 answers no request: it is a stream
+/// message like any other, and the connection goes on.
+#[test]
+fn after_the_handshake_an_error_with_request_id_zero_is_a_stream_message() {
+    let channel = unique_channel("late-error");
+    let instance = DaemonInstanceId::new();
+    let _daemon = FakeDaemon::start(
+        &channel,
+        after_handshake_of(&channel, instance, move |request| {
+            let Act::Send(mut frames) = status(request, instance) else { unreachable!() };
+            frames.insert(0, frame(0, Answer::Error(connection_limit().into())));
+            Act::Send(frames)
+        }),
+    );
+    let client = Client::connect(&options(&channel)).unwrap();
+    let events = client.events();
+    client.daemon_status().unwrap();
+    let event = events.recv_timeout(STEP).expect("the stream message");
+    let ClientEvent::Stream(body) = &event else { panic!("expected a stream message: {event:?}") };
+    let Answer::Error(error) = &**body else { panic!("expected an error: {body:?}") };
+    assert_eq!(RemoteError::from(error.clone()).code, ErrorCode::QuotaExceeded);
+    client.daemon_status().unwrap();
+}
+
 #[test]
 fn a_daemon_that_closes_during_the_handshake_is_retried_until_the_timeout() {
     let channel = unique_channel("closing");
