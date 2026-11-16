@@ -520,7 +520,7 @@ mod tests {
                  runtime, and no workspace crate above them",
                 "crates/console-protocol/Cargo.toml:1: dep-direction: console-protocol must not depend on tokio \
                  (console-protocol -> console-domain -> some-helper -> tokio): domain and protocol crates have \
-                 no GPUI, no I/O runtime, and no workspace crate above them",
+                 no GPUI, no I/O dependency, and no workspace crate above them (spec §14.2)",
             ]
         );
     }
@@ -665,7 +665,7 @@ mod tests {
         let found = run(&Graph::from_edges(MEMBERS, &edges));
         assert!(
             found.iter().any(|v| v.contains(
-                "consoled must not depend on console-pty (consoled -> console-session -> console-pty)"
+                "consoled must not depend on console-pty (consoled -> console-session -> console-pty, a dev-dependency)"
             )),
             "{found:#?}"
         );

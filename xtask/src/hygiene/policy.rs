@@ -133,33 +133,12 @@ pub(crate) const REGION_END: &str = concat!("policy-override", ": allowed up to 
 
 // policy-override: allowed from here (the allow-list names the lines it allows)
 /// The only places that may spell an override (see the module documentation).
-pub(crate) const POLICY_ALLOW: &[Allowed] = &[
-    Allowed {
-        path: POLICY_SOURCE,
-        scope: Scope::Marked,
-        reason: "the rule itself: the patterns it looks for, this list, and the fixtures of its \
+pub(crate) const POLICY_ALLOW: &[Allowed] = &[Allowed {
+    path: POLICY_SOURCE,
+    scope: Scope::Marked,
+    reason: "the rule itself: the patterns it looks for, this list, and the fixtures of its \
                  unit tests, each in a marked region",
-    },
-    Allowed {
-        path: "crates/console-shell/src/inject.rs",
-        scope: Scope::Lines(&[
-            r#"&["-EncodedCommand", "RwBlAHQALQBEAGEAdABlAA=="]"#,
-            r#"&["-NoLogo", "-ExecutionPolicy"]"#,
-            r#"&["-ExecutionPolicy", "Restricted"]"#,
-            r#"&["-ex", "Bypass", "-NoLogo"]"#,
-            r#"&["-ep", "RemoteSigned"]"#,
-        ]),
-        reason: "unit-test data: launch arguments a user may have configured, given to the \
-                 classifier, which must keep them and add none (ADR-008 Amendment B)",
-    },
-    Allowed {
-        path: "crates/console-shell/tests/live/powershell.rs",
-        scope: Scope::Lines(&[r#"args: &["-ExecutionPolicy", "Restricted"]"#]),
-        reason: "measures injection under the strictest policy (spec §5.4: it must work under \
-                 the default policy without changing it); a stricter policy loosens nothing \
-                 (COMMON.md)",
-    },
-];
+}];
 // policy-override: allowed up to here
 
 /// True when the rule reads `path`: a source or script file outside [`OWNER_CONFIGURATION`].
@@ -1236,7 +1215,7 @@ mod tests {
         // An allowed file is allowed only on its lines, and the rule's own source only in its
         // regions.
         let other_line = "x(\"-ExecutionPolicy\", \"Bypass\")\n";
-        for path in ["crates/console-shell/src/inject.rs", POLICY_SOURCE] {
+        for path in [POLICY_SOURCE] {
             let found = check(path, other_line);
             assert!(
                 found.iter().any(|v| v.detail == "execution-policy override `-ExecutionPolicy`"),
