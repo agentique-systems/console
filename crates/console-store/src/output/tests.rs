@@ -325,6 +325,42 @@ fn a_rewritten_open_chunk_published_before_a_crash_keeps_its_row_valid() {
     h.check_read(0, 8, 5);
 }
 
+/// A publish that fails after its chunk file is in place, in a transaction that goes on: the
+/// acknowledgement commits, no chunk row does, the file is an orphan (new chunk) or an
+/// extended open chunk, and the same writer publishes again.
+#[test]
+fn a_failed_publish_lets_the_transaction_commit_and_the_same_writer_retry() {
+    for open in [false, true] {
+        let mut h = if open { harness_with_open_chunk() } else { Harness::new() };
+        let lines_before = h.model.committed[0];
+        h.append(0, 4);
+        let kernel = h.notebook.kernel.id();
+        let store = h.store.as_mut().unwrap();
+        store.arm(Some(Failpoint::ChunkAfterPublish));
+        let mut txn = store.begin().unwrap();
+        let err = txn.publish(&mut h.writers[0]).unwrap_err();
+        assert!(matches!(err, StoreError::Failpoint(Failpoint::ChunkAfterPublish)), "{err:?}");
+        txn.set_acked_seq(kernel, h.model.acked + 1).unwrap();
+        txn.commit().unwrap();
+        store.arm(None);
+        h.model.acked += 1;
+
+        // The acknowledgement is stored; no line or chunk row of the failed publish is.
+        h.check_all();
+        assert_eq!(h.writers[0].durable().lines, lines_before);
+        assert_eq!(h.writers[0].pending_lines(), 4, "the writer kept its lines");
+        let on_disk = chunk::Chunk::parse(std::fs::read(h.chunk(0, 0)).unwrap()).unwrap();
+        assert_eq!(on_disk.lines() as u64, lines_before + 4, "open: {open}");
+
+        // The same writer publishes again; everything reads back, also after a crash.
+        h.publish(1, None);
+        assert_eq!(h.model.committed[0], lines_before + 4);
+        h.check_all();
+        h.crash();
+        assert_eq!(h.store().recovery().chunk_orphans_removed, 0, "the retry gave the file a row");
+    }
+}
+
 #[test]
 fn a_rolled_back_publish_is_published_again_by_the_same_writer() {
     let mut h = harness_with_open_chunk();

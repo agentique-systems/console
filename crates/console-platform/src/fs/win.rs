@@ -1,4 +1,4 @@
-//! Windows file semantics (spec §10.1): `FlushFileBuffers` + `MoveFileExW`, owner-only DACLs,
+//! Windows file semantics (spec §10.1): `FlushFileBuffers` + rename by handle, owner-only DACLs,
 //! and `\\?\` long paths.
 
 use std::ffi::OsString;
@@ -24,10 +24,13 @@ use windows::Win32::Security::{
     TokenUser,
 };
 use windows::Win32::Storage::FileSystem::{
-    CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-    MoveFileExW,
+    CREATE_NEW, CreateDirectoryW, CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL,
+    FILE_INFO_BY_HANDLE_CLASS, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FileRenameInfo, FileRenameInfoEx, SetFileInformationByHandle,
 };
+
+use super::{FsError, RetryPolicy, retry_transient};
+use std::os::windows::fs::OpenOptionsExt as _;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::{PCWSTR, PWSTR};
 
@@ -112,35 +115,111 @@ pub(super) fn sync_file(file: &File) -> io::Result<()> {
     file.sync_all()
 }
 
-pub(super) fn rename_replace(from: &Path, to: &Path) -> io::Result<()> {
-    let from = wide(from)?;
-    let to = wide(to)?;
-    // SAFETY: both pointers refer to NUL-terminated UTF-16 buffers that outlive the call.
+/// `FILE_RENAME_REPLACE_IF_EXISTS` of `FileRenameInfoEx` (ntifs.h, `FILE_RENAME_INFORMATION`).
+const RENAME_REPLACE_IF_EXISTS: u32 = 0x1;
+/// `FILE_RENAME_POSIX_SEMANTICS` of `FileRenameInfoEx` (ntifs.h, `FILE_RENAME_INFORMATION`).
+const RENAME_POSIX_SEMANTICS: u32 = 0x2;
+
+/// Flushes `temp`, renames it over `dest`, and flushes the rename, all through one handle
+/// (spec §10.2 "on Windows ... after `FlushFileBuffers`").
+///
+/// Why one handle, and why these calls (Microsoft Learn):
+///
+/// * `MoveFileExW` documents its `MOVEFILE_WRITE_THROUGH` flush only for "a move performed as
+///   a copy and delete operation" ("MoveFileExW function"); a rename on the same volume, all
+///   this function does, needs a flush of its own after the rename. Reopening `dest` for that
+///   flush could fail with a sharing violation while a scanner holds the new file, after the
+///   new file is already in place. So `temp` is opened once, with `GENERIC_WRITE` (required by
+///   `FlushFileBuffers`: "The file handle must have the GENERIC_WRITE access right",
+///   "FlushFileBuffers function") and `DELETE` ("Renaming a file requires DELETE access to the
+///   file", `FILE_RENAME_INFORMATION`, ntifs.h), and that handle is flushed, renamed with
+///   `SetFileInformationByHandle`, and flushed again.
+/// * The rename asks for `FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS`
+///   (`FileRenameInfoEx`), which "allow[s] replacing a file even if there are existing handles
+///   to it. Existing handles to the replaced file continue to be valid for operations such as
+///   read and write" (`FILE_RENAME_INFORMATION`), so a reader of the old file that shares
+///   delete access does not block the publish. A file system that does not support the extended class gets the
+///   plain `FileRenameInfo` with `ReplaceIfExists` ("FILE_RENAME_INFO structure"), under which
+///   a destination with open handles cannot be replaced until they close.
+/// * Only the rename is retried for transient errors: the handle stays open across attempts.
+///
+/// `FileName` is the absolute `\\?\` form of `dest`, so long paths work. The file keeps the
+/// user-only security descriptor it was created with.
+pub(super) fn publish(temp: &Path, dest: &Path, policy: &RetryPolicy) -> Result<(), FsError> {
+    // Opening can meet a scanner that grabbed the file when its writer closed it.
+    let file = retry_transient(policy, || {
+        std::fs::OpenOptions::new()
+            .access_mode(GENERIC_WRITE.0 | DELETE.0)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0)
+            .open(long_path(temp)?)
+    })
+    .and_then(|file| sync_file(&file).map(|()| file))
+    .map_err(|err| FsError::io("flush", temp, err))?;
+    let target = wide(dest).map_err(|err| FsError::io("rename", dest, err))?;
+    retry_transient(policy, || rename_by_handle(&file, &target))
+        .map_err(|err| FsError::io("rename", dest, err))?;
+    sync_file(&file).map_err(|err| FsError::io("flush the rename of", dest, err))
+}
+
+/// Renames the file of `file` to `target` (NUL-terminated), replacing an existing file.
+fn rename_by_handle(file: &File, target: &[u16]) -> io::Result<()> {
+    let posix = RENAME_REPLACE_IF_EXISTS | RENAME_POSIX_SEMANTICS;
+    match set_rename_info(file, target, FileRenameInfoEx, posix) {
+        // ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_INVALID_PARAMETER: the file system
+        // does not know the extended class.
+        Err(err) if matches!(err.raw_os_error(), Some(1 | 50 | 87)) => {
+            set_rename_info(file, target, FileRenameInfo, 0)
+        }
+        other => other,
+    }
+}
+
+/// One `SetFileInformationByHandle` rename. With `FileRenameInfo` the union holds
+/// `ReplaceIfExists`, set to TRUE; with `FileRenameInfoEx` it holds `flags`.
+fn set_rename_info(
+    file: &File,
+    target: &[u16],
+    class: FILE_INFO_BY_HANDLE_CLASS,
+    flags: u32,
+) -> io::Result<()> {
+    let name = target.strip_suffix(&[0]).unwrap_or(target);
+    let too_long = || io::Error::new(io::ErrorKind::InvalidInput, "path too long");
+    let name_bytes = u32::try_from(name.len() * 2).map_err(|_| too_long())?;
+    // The structure, its name, and a terminating NUL, in a zeroed buffer of `u64`s, which are
+    // aligned at least as strictly as the structure (a pointer and a `u32`).
+    let size = (std::mem::offset_of!(FILE_RENAME_INFO, FileName) + (name.len() + 1) * 2)
+        .max(std::mem::size_of::<FILE_RENAME_INFO>());
+    let size_u32 = u32::try_from(size).map_err(|_| too_long())?;
+    let mut buffer = vec![0u64; size.div_ceil(8)];
+    let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    // SAFETY: `info` points to a zeroed, suitably aligned buffer of at least `size` bytes, which
+    // holds the header and `name.len() + 1` UTF-16 units starting at `FileName`; nothing else
+    // refers to it.
     unsafe {
-        MoveFileExW(
-            PCWSTR(from.as_ptr()),
-            PCWSTR(to.as_ptr()),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        if class == FileRenameInfo {
+            (*info).Anonymous.ReplaceIfExists = true;
+        } else {
+            (*info).Anonymous.Flags = flags;
+        }
+        (*info).RootDirectory = HANDLE::default();
+        (*info).FileNameLength = name_bytes;
+        std::ptr::copy_nonoverlapping(
+            name.as_ptr(),
+            (&raw mut (*info).FileName).cast::<u16>(),
+            name.len(),
+        );
+    }
+    // SAFETY: the handle belongs to `file`, which outlives the call; `info` points to `size`
+    // initialized bytes, as passed.
+    unsafe {
+        SetFileInformationByHandle(
+            HANDLE(file.as_raw_handle()),
+            class,
+            info.cast::<std::ffi::c_void>(),
+            size_u32,
         )
     }
     .map_err(win_err)
-}
-
-/// Makes a finished rename to `path` durable by flushing the renamed file itself.
-///
-/// The documentation of `MoveFileExW` (learn.microsoft.com, "MoveFileExW function") says of
-/// `MOVEFILE_WRITE_THROUGH`: "The function does not return until the file is actually moved on
-/// the disk. Setting this value guarantees that a move performed as a copy and delete
-/// operation is flushed to disk before the function returns." The explicit guarantee covers
-/// only a move done as copy and delete (another volume); for a rename on the same volume, which
-/// is all `publish_atomic` does, it says nothing clear. So the renamed file is flushed after
-/// the rename: `FlushFileBuffers` "writes all the buffered information for a specified file to
-/// the device" (learn.microsoft.com, "FlushFileBuffers function"), and needs a handle with
-/// `GENERIC_WRITE`, hence the reopen for writing. The only stronger flush Windows documents,
-/// a handle to the whole volume, requires administrative privileges.
-pub(super) fn sync_renamed(path: &Path) -> io::Result<()> {
-    let file = std::fs::OpenOptions::new().write(true).open(long_path(path)?)?;
-    sync_file(&file)
 }
 
 /// The identity of this process, read once from its access token.

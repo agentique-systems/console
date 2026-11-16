@@ -64,7 +64,10 @@
 //!   [`output::FLUSH_BYTES`] or [`output::FLUSH_INTERVAL`] has passed with lines pending
 //!   (spec §10.2); return the output credit once the transaction has committed.
 //! * **Errors.** A failed operation of a [`Txn`] is undone and the transaction stays usable;
-//!   see [`Txn`] for the one case in which it must be dropped instead.
+//!   see [`Txn`] for the one case in which it must be dropped instead. A failed
+//!   [`Txn::publish`] leaves its writer as it was (the lines stay pending), so the daemon may
+//!   retry it with the same writer, in the same or a new transaction, before it treats the
+//!   store as failed (C-2.0 host protocol: report and exit, never hold the host waiting).
 //!
 //! # Layout under the store root
 //!

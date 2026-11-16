@@ -947,6 +947,10 @@ impl<'s> Txn<'s> {
     /// Refused with [`StoreError::OutputClosed`] unless the stream's run is running or its
     /// cell is unsealed, and with [`StoreError::StaleWriter`] if another writer published to
     /// the stream since this one was created.
+    ///
+    /// On any error the writer is unchanged and nothing of the publish is in the transaction;
+    /// a chunk file it already put in place is an orphan or an extended open chunk, as after a
+    /// crash. Retry with the same writer, in this transaction or a new one.
     pub fn publish(&mut self, writer: &'s mut OutputWriter) -> Result<OutputSize, StoreError> {
         self.atomically(move |txn| txn.publish_op(writer))
     }

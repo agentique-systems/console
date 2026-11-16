@@ -8,8 +8,8 @@
 //! | | Windows | macOS | Linux |
 //! |---|---|---|---|
 //! | Flush | `FlushFileBuffers` | `F_FULLFSYNC`, falling back to `fsync` | `fsync` |
-//! | Rename | `MoveFileExW(MOVEFILE_REPLACE_EXISTING \| MOVEFILE_WRITE_THROUGH)` | `rename` | `rename` |
-//! | After the rename | `FlushFileBuffers` of the renamed file | `fsync` of the parent | `fsync` of the parent |
+//! | Rename | `SetFileInformationByHandle(FileRenameInfoEx)`, replace with POSIX semantics, on the same handle | `rename` | `rename` |
+//! | After the rename | `FlushFileBuffers` on the same handle | `fsync` of the parent | `fsync` of the parent |
 //! | User-only | protected DACL: owner and one allow entry, both the current user | `0600`/`0700` | `0600`/`0700` |
 //!
 //! On Windows, antivirus scanners, indexers, and backup agents open files that were just
@@ -24,7 +24,7 @@
 //! before calling Win32 directly (spec §10.1, long-path safety). [`long_path_safe`] exposes the
 //! same conversion for libraries that are not long-path aware.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -179,31 +179,20 @@ fn retry_with<T>(
 /// Durably replaces `dest` with `temp` (spec §10.1 "Atomic publish").
 ///
 /// Flushes `temp` to stable storage, renames it over `dest`, and makes the rename durable
-/// before returning: on unix by flushing the parent directory; on Windows by flushing the
-/// renamed file with `FlushFileBuffers`, because the documentation of `MoveFileExW` promises a
-/// flush before return only for a move performed as a copy and delete (see the module table).
-/// A reader sees either the complete old file or the complete new one, never a mixture. Both
+/// before returning (see the module table): on unix by flushing the parent directory; on
+/// Windows through one handle of `temp`, which is flushed, renamed, and flushed again, so no
+/// step after the rename has to reopen the file (a scanner may hold the new file by then). A
+/// reader sees either the complete old file or the complete new one, never a mixture. Both
 /// paths must be on the same volume; callers create `temp` in the destination directory or a
 /// sibling.
 ///
-/// On Windows the rename fails while another process holds `dest` or `temp` open; that is
-/// retried per [`RetryPolicy::DEFAULT`], and the last error is returned if the holder does not
-/// let go. On failure before the rename `temp` is left in place for the caller to remove; if
-/// only the flush after the rename fails, `dest` already holds the new content but the rename
-/// may not be durable, and the error says so.
+/// A transient error (on Windows: another process holds `temp`, or holds `dest` without
+/// sharing delete access) is retried per [`RetryPolicy::DEFAULT`], and the last error is
+/// returned if the holder does not let go. On failure before the rename `temp` is left in
+/// place for the caller to remove; if only the flush after the rename fails, `dest` already
+/// holds the new content but the rename may not be durable, and the error says so.
 pub fn publish_atomic(temp: &Path, dest: &Path) -> Result<(), FsError> {
-    let policy = RetryPolicy::DEFAULT;
-    // Reopening can itself hit a scanner that grabbed the file when its writer closed it.
-    retry_transient(&policy, || {
-        let file = OpenOptions::new().write(true).open(temp)?;
-        sys::sync_file(&file)
-    })
-    .map_err(|err| FsError::io("flush", temp, err))?;
-    retry_transient(&policy, || sys::rename_replace(temp, dest))
-        .map_err(|err| FsError::io("rename", dest, err))?;
-    // Reopening `dest` on Windows can meet a scanner, as above.
-    retry_transient(&policy, || sys::sync_renamed(dest))
-        .map_err(|err| FsError::io("flush the rename of", dest, err))
+    sys::publish(temp, dest, &RetryPolicy::DEFAULT)
 }
 
 /// Writes `bytes` to a new user-only temporary file next to `dest`, then publishes it with

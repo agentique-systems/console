@@ -339,6 +339,47 @@ fn unix_permission_errors_are_not_transient() {
     }
 }
 
+/// A scanner reading the destination without sharing write access (it shares delete) holds
+/// it across the whole publish. The publish replaces it without waiting, flushes through its
+/// own handle, and the reader keeps reading the old content to the end.
+#[cfg(windows)]
+#[test]
+fn a_reader_of_the_destination_without_write_sharing_does_not_hold_up_the_publish() -> TestResult {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    const FILE_SHARE_READ: u32 = 0x1;
+    const FILE_SHARE_DELETE: u32 = 0x4;
+    const LEN: usize = 256 * 1024;
+    let dir = tempfile::tempdir()?;
+    let dest = dir.path().join("chunk.bin");
+    let temp = dir.path().join("chunk.tmp");
+    fs::write(&dest, vec![b'A'; LEN])?;
+    fs::write(&temp, vec![b'B'; LEN])?;
+
+    let mut reader = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+        .open(&dest)?;
+    let mut first_half = vec![0u8; LEN / 2];
+    reader.read_exact(&mut first_half)?;
+    // A writer of the destination is refused while the reader holds it.
+    assert!(fs::OpenOptions::new().write(true).open(&dest).is_err(), "control: no write sharing");
+
+    let started = Instant::now();
+    publish_atomic(&temp, &dest)?;
+    let took = started.elapsed();
+
+    let mut rest = Vec::new();
+    reader.read_to_end(&mut rest)?;
+    first_half.extend(rest);
+    assert!(is_whole(&first_half, LEN) && first_half[0] == b'A', "the reader keeps the old file");
+    let now = fs::read(&dest)?;
+    assert!(is_whole(&now, LEN) && now[0] == b'B', "the destination is the new file");
+    assert!(!temp.exists());
+    assert!(took < RetryPolicy::DEFAULT.max_total_delay(), "no retries were needed: {took:?}");
+    drop(reader);
+    Ok(())
+}
+
 /// Opens `path` the way an exclusive scanner does: nobody else may open, rename, or delete
 /// it until the handle closes.
 #[cfg(windows)]
