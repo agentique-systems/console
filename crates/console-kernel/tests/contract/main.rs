@@ -6,6 +6,7 @@
 //! anything. Run with `--no-capture` to see the skips and the measurements.
 
 mod dialect;
+mod fishprobe;
 mod harness;
 mod msys;
 mod probe;

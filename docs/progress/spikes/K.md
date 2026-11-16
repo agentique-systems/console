@@ -403,6 +403,87 @@ is. "Windows" means tested on this PC; "Linux round" means written now and teste
 12. **C-2.0:** run ids are `console_domain::ids::RunId`, the level is `LaunchSpec::level`
     (`KernelLevel`); the bootstrap refuses to plan anything but `Full` (`NotFullLevel`).
 
+## Linux round (EC2)
+
+Builders: `cargo xtask remote run` (Linux arm64: Ubuntu 24.04, bash 5.2.21, zsh 5.9, fish
+3.7.0; PowerShell 7.6.9 fetched by the suite, see below; Windows: Windows Server 2025, standard
+user `console-runner`, the **in-box** ConPTY because the builder has no pinned build). Every
+run's first line was checked: each tested a commit of this branch (the shared `xtask.exe`
+located its checkout from its build path until the lead's fix; these runs set
+`CARGO_MANIFEST_DIR` to this worktree's `xtask`). Results are in "Linux round results" below.
+
+**How the suite gets what the builder lacks.** With `--config env.CK_REMOTE_BUILDER='1'` (a
+disposable builder; nowhere else) the suite fetches pinned tools into a cache under the
+temporary directory with the system's `curl`, checks each SHA-256 (git: the commit), and uses
+them only from the test's own home (`tests/contract/tools.rs`): **PowerShell 7.6.9** for Linux
+(the release tarball; this is how pwsh is installed on the builder: no package manager, no
+root), starship 1.27.0, bash-preexec 0.7.0, oh-my-zsh at a commit of 2026-10-27, oh-my-posh
+31.9.1 (Windows). Versions were at least two weeks old when pinned. `CK_CONPTY=inbox` makes the
+suite use the in-box ConPTY; `CK_TEST_RELAY_FIXTURE=auto` finds the test relay in the build
+directory.
+
+**What the Linux round changed** (lead's items 1–10, and what the runs found):
+
+1. **bash and bash-preexec.** Two causes, both fixed and tested with bash-preexec 0.7.0: the
+   run's `eval` was a piece of `PROMPT_COMMAND` of its own (bash-preexec ignores such a
+   command), and the kernel ran the user's prompt hooks from inside its functions, where
+   bash-preexec's `__bp_interactive_mode` deliberately does nothing (it turns preexec on only
+   when called from the top level). The hooks now run at the top level of the loop, as bash
+   runs them. `PROMPT_COMMAND` now holds the loop first and then the user's entries, which
+   bash never reaches but user code sees and may change (bash-preexec rebuilds it; starship
+   keeps the old value and replays it from its own hook, where the loop's text does nothing:
+   it runs only at the top level). A run sees the previous run's `$?`.
+2. **bash and `set -u`.** An expansion error aborts all of `PROMPT_COMMAND`, and bash then
+   reads the terminal (checked on bash 5.2): in the kernel's own code that ends the loop. The
+   kernel's code runs with nounset off; inside `eval` such an error ends only the `eval`, so
+   runs, hooks, completion functions and prompt expansion all go through `eval`.
+   `histchars` may be unset; `history -p` runs only when the text has a history character.
+   Tested with a heavy `.bashrc` (Ubuntu's skeleton, bash-completion, 300 aliases and
+   functions, `set -o vi`, `HISTCONTROL=ignoreboth`, `unset histchars`, `set -u` last): an
+   unbound variable in a run ends that run with status 1 and the next run works.
+3. **SIGINT guards.** zsh ignores SIGINT inside `zle-line-init` (`localtraps`). fish keeps an
+   `--on-signal SIGINT` handler while its `fish_prompt` handler serves the channel, so a
+   Ctrl-C does not cancel the handler and leave fish reading the terminal.
+4. **fish, empty text:** checked before anything else (`string collect --allow-empty`).
+5. **fish, `fish_postexec`:** the run ends at the next `fish_prompt` event, after every
+   `fish_postexec` handler, so their output belongs to the run.
+6. **fish, the prompt:** emptied at every prompt event (a run may define one, as starship's
+   init does); the vendor file defines no prompt of its own any more, which had also stopped
+   fish from autoloading the user's `functions/fish_prompt.fish`.
+7. **zsh, `preexec` order:** the kernel's `preexec` function is kept first (it writes the
+   output marker, below).
+8. **fish type-ahead:** pinned as a known gap (`discarded` is 0).
+9. **bash allexport:** the user's options are never changed at the top level; inside the
+   kernel's function only, and calls into user code from there get them back.
+10. **PowerShell:** removing both `prompt` and `PSConsoleHostReadLine` in one run hangs the
+    session (Known differences).
+
+**Found by the runs, and fixed:**
+
+* **zsh: ZLE always draws the line it accepts.** There is no way to keep it from drawing it,
+  so the command's text appeared between runs. The start marker is now written in
+  `zle-line-init` just before the line is accepted (type-ahead is counted there too), and a new
+  **output marker** `ESC ] 7711 ; O;RUN_ID;TOKEN ESC \` (k0, optional, written by zsh's first
+  `preexec` function) says where the run's own output starts: between the start marker and it
+  is ZLE's display of the command, which a host shows as the command, not as output. Shells
+  that never write it have their output start at the start marker. (Contract change request.)
+* **zsh:** a word starting with `=` undergoes `=` expansion even on the right of `==` inside
+  `[[ ]]` (`'='*` now); `precmd` overwrote the saved user prompt with the kernel's own empty one.
+* **fish: a `commandline` change made in an event handler never reaches fish's line reader**
+  (fish 3.7 records it for checks such as `commandline --is-valid`, which worked, but applies
+  it only around key bindings), so every run executed an empty line. Readline functions queued
+  from the handler do reach the reader: the kernel appends the text to fish's history (where a
+  run belongs; fish keeps one entry per text) and queues `history-search-backward execute`.
+* **PowerShell on POSIX:** the inherited descriptors are not close-on-exec, so every program
+  PowerShell starts would hold the channel. The kernel opens the pipes again through
+  `/dev/fd/N` (.NET opens files close-on-exec; `File.OpenHandle`, PowerShell 7.2+) and closes
+  the inherited descriptors. A program a profile started (before the kernel ran) keeps them:
+  POSIX has no rebind. Pinned as a known gap.
+* **PowerShell 7 under AllSigned (Windows):** start-up stops at "Do you want to run software
+  from this untrusted publisher?" for PSReadLine's own format file (Microsoft is not among the
+  user's trusted publishers), so the kernel never runs. Windows PowerShell 5.1 starts under
+  AllSigned and Restricted, and PowerShell 7 under Restricted. Pinned.
+
 ## Known differences from typing at a prompt
 
 * **PowerShell:** a run that replaces `prompt` ends without an exit status once; the debugger's
