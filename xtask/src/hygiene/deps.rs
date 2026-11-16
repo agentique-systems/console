@@ -556,9 +556,11 @@ mod tests {
             .into_iter()
             .filter(|v| v.starts_with("crates/console-protocol/"))
             .collect();
-        assert_eq!(found.len(), 2, "{found:#?}");
+        // GPUI itself, its macros, and the smol runtime it pulls in.
+        assert_eq!(found.len(), 3, "{found:#?}");
         assert!(found[0].contains("console-protocol must not depend on gpui "));
         assert!(found[1].contains("console-protocol must not depend on gpui_macros "));
+        assert!(found[2].contains("console-protocol must not depend on smol "));
     }
 
     #[test]
