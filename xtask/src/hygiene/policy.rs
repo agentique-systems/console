@@ -131,7 +131,6 @@ pub(crate) const REGION_START: &str = concat!("policy-override", ": allowed from
 /// The text of the comment line that closes a marked region.
 pub(crate) const REGION_END: &str = concat!("policy-override", ": allowed up to here");
 
-// policy-override: allowed from here (the allow-list names the lines it allows)
 /// The only places that may spell an override (see the module documentation).
 pub(crate) const POLICY_ALLOW: &[Allowed] = &[Allowed {
     path: POLICY_SOURCE,
@@ -139,7 +138,6 @@ pub(crate) const POLICY_ALLOW: &[Allowed] = &[Allowed {
     reason: "the rule itself: the patterns it looks for, this list, and the fixtures of its \
                  unit tests, each in a marked region",
 }];
-// policy-override: allowed up to here
 
 /// True when the rule reads `path`: a source or script file outside [`OWNER_CONFIGURATION`].
 /// `first_bytes` are the first bytes of the file (a `#!` line makes any file a script).
