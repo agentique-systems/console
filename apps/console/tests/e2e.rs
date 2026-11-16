@@ -1,15 +1,13 @@
-//! The one real end-to-end run of the GUI against the daemon (WP M0-10 required test 9;
-//! Milestone 0 exit criterion 1 on Windows; spec §4.5, §6.1, §6.5, §6.7, §7.5).
+//! The one real end-to-end run of the GUI against the daemon (spec §3.1, §3.10, §6.1, §6.8,
+//! §7.2, §8.5).
 //!
 //! Real `consoled.exe`, real `console.exe`, a real window, read from outside through UI
 //! Automation:
 //!
-//! 1. a daemon is running; the window connects, shows its version and its PID, and follows a
-//!    ticking toy resource it created (read from the daemon: a window with a terminal session
-//!    does not draw the toy, WP M1-26);
-//! 2. the daemon is asked to stop (a `DaemonStop` request); the window shows that it lost the
-//!    connection, starts a new daemon by itself, shows that one, and creates a resource there;
-//! 3. the window is closed; the daemon it started is still alive and its resource still ticks;
+//! 1. a daemon is running; the window connects and shows its version;
+//! 2. the daemon is asked to stop (a `stop_daemon` request); the window shows that it lost the
+//!    connection, starts a new daemon by itself (another daemon instance), and shows that one;
+//! 3. the window is closed; the daemon it started is still alive;
 //! 4. that daemon is asked to stop, and nothing of this run is left.
 //!
 //! # The machine is in use by a person
@@ -37,14 +35,14 @@
 //! * **Every process is stopped through something this test owns.** The first daemon, the
 //!   window and the probe are children whose handles the test keeps. The second daemon is
 //!   started by the window, detached, so the test has no handle to it: it is stopped by a
-//!   `DaemonStop` request over this run's own channel, never by process ID or name. A guard
+//!   `stop_daemon` request over this run's own channel, never by process ID or name. A guard
 //!   does all of that on every way out of the test, a failed assertion included.
 //! * The channel name is unique to the run. Before the test returns it looks for processes
 //!   whose command line names that channel (read-only) and fails if one is left.
 //!
 //! Without the variable the test prints `SKIP` and passes.
 
-/// Required test 9. Off unless `CONSOLE_E2E=1`; see the top of this file.
+/// Off unless `CONSOLE_E2E=1`; see the top of this file.
 #[test]
 fn the_window_follows_its_daemon_through_a_restart() {
     if std::env::var("CONSOLE_E2E").as_deref() != Ok("1") {
@@ -74,7 +72,8 @@ mod real {
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use console_client::{Autostart, Client, ClientError, ClientOptions};
-    use console_protocol::{Channel, pb};
+    use console_protocol::Channel;
+    use console_protocol::common::handshake::ClientKind;
 
     /// `CREATE_NO_WINDOW`: no console window of any program of this run may appear.
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -140,7 +139,7 @@ mod real {
     }
 
     fn client_options(channel: &Channel) -> ClientOptions {
-        let mut options = ClientOptions::new(channel.clone(), pb::ClientKind::Cli);
+        let mut options = ClientOptions::new(channel.clone(), ClientKind::Cli);
         options.autostart = Autostart::Never;
         options.connect_timeout = Duration::from_secs(5);
         options
@@ -176,8 +175,8 @@ mod real {
                 }
                 Ok(client) => {
                     quiet_since = None;
-                    // Forced: the toy resource is live, and ending it is the point here.
-                    let _ = client.daemon_stop(true);
+                    // Forced: ending whatever it runs is the point here.
+                    let _ = client.stop_daemon(true);
                 }
                 Err(_) => quiet_since = None,
             }
@@ -363,32 +362,6 @@ mod real {
         }
     }
 
-    /// `N` in `… PID N)`.
-    fn pid_in(status: &str) -> Option<u32> {
-        status.rsplit_once("PID ")?.1.trim_end_matches(')').parse().ok()
-    }
-
-    /// Waits until the daemon has exactly one toy resource (the window's) and it has ticked
-    /// twice more since the first look. Read from the daemon through `control`: a window with
-    /// a terminal session follows the toy but does not draw it (WP M1-26). Returns the first
-    /// and the last sequence number seen.
-    fn wait_for_ticks(control: &Client, what: &str) -> (u64, u64) {
-        let deadline = Instant::now() + STEP;
-        let mut first: Option<u64> = None;
-        loop {
-            if let Ok(list) = control.toy_list()
-                && let [toy] = list.as_slice()
-            {
-                let first = *first.get_or_insert(toy.last_seq);
-                if toy.last_seq >= first + 2 {
-                    return (first, toy.last_seq);
-                }
-            }
-            assert!(Instant::now() < deadline, "no {what} within {STEP:?}");
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    }
-
     // --- the helpers above, without a window -------------------------------------------------
 
     #[test]
@@ -425,19 +398,13 @@ mod real {
             parse("STATUS\t1700000000123\tDaemon: connecting"),
             Line::Status { at_ms: 1_700_000_000_123, text: "Daemon: connecting".to_owned() }
         );
-        // A window with a terminal session draws no toy line; the run reads the daemon.
+        // A line this test does not know.
         assert_eq!(parse("TOY\t5\tToy resource: none"), Line::Other);
         assert_eq!(parse("FOREGROUND\t5"), Line::Foreground);
         assert_eq!(parse("CLOSED\t5"), Line::Closed);
         assert_eq!(parse("ERROR\tno window"), Line::Error("no window".to_owned()));
         assert_eq!(parse(&format!("{STDERR}some warning")), Line::Other);
         assert_eq!(parse(""), Line::Other);
-    }
-
-    #[test]
-    fn status_and_toy_texts_are_read() {
-        assert_eq!(pid_in("Daemon: connected (version 0.1.0, PID 4242)"), Some(4242));
-        assert_eq!(pid_in("Daemon: connecting"), None);
     }
 
     pub(super) fn run() {
@@ -483,10 +450,9 @@ mod real {
             .arg(&data_path)
             .spawn()
             .expect("consoled starts");
-        let first_pid = daemon.id();
         run.daemon = Some(daemon);
         let control = connect_within(&channel, STEP).expect("the first daemon answers");
-        assert_eq!(control.daemon().pid, first_pid);
+        let first_instance = control.daemon().instance;
 
         let console = hidden(&console_exe)
             .args(["--channel", channel.as_str(), "--no-activate", "--avoid-primary-display"])
@@ -545,19 +511,19 @@ mod real {
         assert!(!foreground, "the window is the foreground window");
         assert!(!primary_display, "the window is on the primary display ({bounds})");
 
-        // Read from outside, as a screen reader would: connected, with version and PID.
+        // Read from outside, as a screen reader would: connected, with the daemon's version.
         let (connected_at, status) = probe.wait("connected status", |line| match line {
             Line::Status { at_ms, text } if text.starts_with("Daemon: connected (version ") => {
                 Some((*at_ms, text.clone()))
             }
             _ => None,
         });
-        assert_eq!(pid_in(&status), Some(first_pid), "{status}");
-        let first_ticks = wait_for_ticks(&control, "ticking toy resource");
+        assert!(status.contains(env!("CARGO_PKG_VERSION")), "{status}");
+        assert_eq!(control.daemon_status().expect("the daemon answers").clients, 2);
 
         // --- 2. the daemon is stopped by request; the window recovers by itself ---------------
         let stop_sent = unix_ms();
-        control.daemon_stop(true).expect("the daemon accepts the stop request");
+        control.stop_daemon(true).expect("the daemon accepts the stop request");
         drop(control);
         let first_daemon = run.daemon.as_mut().expect("the first daemon is ours");
         let exit = wait_for_exit(first_daemon, STEP);
@@ -572,40 +538,30 @@ mod real {
             }
             _ => None,
         });
-        let (back_at, back) = probe.wait("connected status after the restart", |line| match line {
-            Line::Status { at_ms, text } if text.starts_with("Daemon: connected (version ") => {
-                Some((*at_ms, text.clone()))
-            }
-            _ => None,
-        });
-        let second_pid = pid_in(&back).expect("the status names the new daemon's PID");
-        assert_ne!(second_pid, first_pid, "a new daemon process serves the channel");
-        // The daemon the window started is the one that serves the channel, and the window
-        // created a new resource there, which ticks.
+        let (back_at, _back) =
+            probe.wait("connected status after the restart", |line| match line {
+                Line::Status { at_ms, text } if text.starts_with("Daemon: connected (version ") => {
+                    Some((*at_ms, text.clone()))
+                }
+                _ => None,
+            });
+        // The daemon the window started is another daemon process (spec §7.2), and the window
+        // is its client.
         let control = connect_within(&channel, STEP).expect("the second daemon answers");
-        let second_ticks = wait_for_ticks(&control, "ticking toy resource after the restart");
-        assert_eq!(control.daemon().pid, second_pid);
+        assert_ne!(control.daemon().instance, first_instance, "a new daemon process serves");
+        assert_eq!(control.daemon_status().expect("the daemon answers").clients, 2);
 
-        // --- 3. the window closes; the daemon and its resource carry on (spec §4.5) -----------
+        // --- 3. the window closes; the daemon carries on (spec §3.10) ------------------------
         std::fs::write(&close_marker, b"close").expect("the marker can be written");
         probe.wait("closed window", |line| (*line == Line::Closed).then_some(()));
         let console = run.console.as_mut().expect("the window is ours");
         let console_exit = wait_for_exit(console, STEP);
         assert_eq!(console_exit, Some(0), "closing the window ends the GUI process cleanly");
 
-        let status = control.daemon_status().expect("the daemon is alive after the window closed");
-        assert_eq!(status.pid, second_pid);
-        assert!(status.live_resource_count >= 1, "the toy resource is still there");
-        let before = control.toy_list().expect("the daemon lists its resources");
-        assert_eq!(before.len(), 1, "one resource, created by the window");
         std::thread::sleep(Duration::from_millis(1300));
-        let after = control.toy_list().expect("the daemon lists its resources");
-        assert!(
-            after[0].last_seq > before[0].last_seq,
-            "the resource ticks without any window: {} then {}",
-            before[0].last_seq,
-            after[0].last_seq
-        );
+        let status = control.daemon_status().expect("the daemon is alive after the window closed");
+        assert_eq!(status.instance_id, control.daemon().instance.to_bytes());
+        assert_eq!(status.clients, 1, "only this test is connected once the window is gone");
 
         // --- 4. stop the daemon by request; nothing of this run is left -----------------------
         drop(control);
@@ -619,10 +575,7 @@ mod real {
         }
         assert!(left.is_empty(), "processes of this run are left: {left:?}");
 
-        println!(
-            "E2E channel={channel} window_bounds={bounds} first_daemon={first_pid} \
-             second_daemon={second_pid} ticks={first_ticks:?}/{second_ticks:?}"
-        );
+        println!("E2E channel={channel} window_bounds={bounds}");
         println!(
             "E2E indicative, busy machine, dev profile: console start -> Connected read through \
              UIA {} ms; stop request -> daemon exited {} ms; stop request -> '{}' {} ms; stop \

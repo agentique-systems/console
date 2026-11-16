@@ -1,28 +1,31 @@
 //! One client connection: handshake, request loop, and the bounded outbound queue (spec §6.4,
-//! §6.5, §13.2 "protocol validation with typed errors").
+//! §6.5, §7.2, §12.2 "IPC").
 //!
 //! A connection is two tasks. The *reader* (this module's [`serve_connection`]) decodes
-//! frames and hands requests to the [`Hub`](crate::hub::Hub), which queues replies and stream
-//! events. The *writer* drains that queue into the transport, several frames per write when
-//! several are waiting. The hub never waits for a writer.
+//! frames and hands requests to the [`Hub`](crate::hub::Hub), which queues the answers. The
+//! *writer* drains that queue into the transport, several frames per write when several are
+//! waiting. The hub never waits for a writer.
 //!
-//! **Backpressure, in both directions:**
+//! **Backpressure, in both directions (spec §6.5):**
 //!
 //! * *Replies.* While a client's queue holds [`Limits::reply_pause_mark`] frames or more, the
 //!   reader stops reading requests, and starts again once the writer has brought the queue
 //!   down to [`Limits::reply_resume_mark`]. The requests wait in the transport, which is what
 //!   slows the client down. A client is never disconnected for sending requests quickly, and
-//!   a client that sends requests without reading the replies only stalls itself.
-//! * *Stream events.* A client whose queue is full when another event is due does not keep
-//!   up with its stream. The hub disconnects it and this task tears the connection down; the
-//!   client reconnects and resumes by sequence number (spec §6.5 "Reliability").
+//!   a client that sends requests without reading the answers only stalls itself.
+//! * *Stream frames.* A client whose queue is full when another stream frame is due does not
+//!   keep up with its stream; the outlet disconnects it and this task tears the connection
+//!   down.
 //!
-//! Whatever a peer sends, only its own connection is affected:
+//! Whatever a peer sends, only its own connection is affected (spec §12.2 "IPC: ... typed
+//! validation of every message"):
 //!
 //! * no complete `Hello` within [`Limits::hello_timeout`]: closed;
 //! * a first frame that is not `Hello`, or a `Hello` that cannot be accepted: a typed error,
-//!   then closed;
-//! * an oversized or undecodable frame, a request without a known body: a typed error, then
+//!   then closed (`INCOMPATIBLE_VERSION` with what this daemon speaks when no protocol major
+//!   is shared, spec §7.2; `PERMISSION_DENIED` for a client kind this endpoint does not
+//!   serve);
+//! * an oversized or undecodable frame, a request without a known body: `UNSUPPORTED`, then
 //!   closed;
 //! * an incomplete frame held for longer than [`Limits::frame_stall_timeout`]: closed. A
 //!   connection that sends nothing at all is idle, not stalled, and stays open. Time during
@@ -39,13 +42,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::BytesMut;
-use console_domain::ResourceId;
 use console_platform::ipc::AbortHandle;
-use console_protocol::handshake::{accept_hello, hello_ack, refusal};
-use console_protocol::version::DAEMON_SUPPORTED;
-use console_protocol::{AcceptedHello, FrameCodec, FrameError, RemoteError, capability, pb};
-use pb::client_frame::Body as Request;
-use pb::server_frame::Body as Reply;
+use console_protocol::FrameCodec;
+use console_protocol::FrameError;
+use console_protocol::client::{self, pb};
+use console_protocol::common::handshake::{AcceptedHello, accept_hello, hello_ack, refusal};
+use console_protocol::common::{ErrorCode, RemoteError, codec};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -57,14 +59,8 @@ use crate::hub::{
 use crate::logging::sanitized;
 use crate::outlet::{Outlet, Queued};
 
-/// Capabilities this daemon announces in `HelloAck`.
-pub const CAPABILITIES: &[&str] = &[capability::TOY, capability::SESSIONS];
-
-/// A publisher that holds back a slow client's rows is told once the client's queue holds at
-/// most this many bytes: half of the publisher's own slow mark (spec §6.4).
-fn drain_mark() -> usize {
-    console_mux::publish::PublisherLimits::default().max_pending_bytes_per_subscriber / 2
-}
+/// Capabilities this daemon announces in `HelloAck`: none yet.
+pub const CAPABILITIES: &[&str] = &[];
 
 /// Smallest amount of free buffer space offered to one transport read.
 const READ_CHUNK: usize = 8 * 1024;
@@ -92,6 +88,7 @@ impl ConnSlot {
     }
 
     /// The connection's ID.
+    #[must_use]
     pub fn id(&self) -> ConnId {
         self.id
     }
@@ -155,10 +152,13 @@ impl<R: AsyncRead + Unpin> Inbound<R> {
     /// the whole frame must arrive within `stall`, however the peer spaces its bytes.
     ///
     /// Cancel safe: everything that arrived stays buffered for the next call.
-    pub async fn next(&mut self, stall: Duration) -> Result<Option<pb::ClientFrame>, InboundError> {
+    pub async fn next(
+        &mut self,
+        stall: Duration,
+    ) -> Result<Option<pb::ClientMessage>, InboundError> {
         loop {
             let held = self.buf.len();
-            if let Some(frame) = self.codec.decode::<pb::ClientFrame>(&mut self.buf)? {
+            if let Some(frame) = self.codec.decode::<pb::ClientMessage>(&mut self.buf)? {
                 // Bytes that are left belong to the next frame; its time starts now.
                 self.partial_since = (!self.buf.is_empty()).then(Instant::now);
                 if held > RETAIN_LIMIT && self.buf.len() <= RETAIN_LIMIT {
@@ -231,7 +231,7 @@ impl<W: AsyncWrite + Unpin> Outbound<W> {
     }
 
     /// Encodes one frame behind the ones already pending.
-    fn push(&mut self, frame: &pb::ServerFrame) -> Result<(), FrameError> {
+    fn push(&mut self, frame: &pb::ServerMessage) -> Result<(), FrameError> {
         self.codec.encode(frame, &mut self.buf)
     }
 
@@ -248,7 +248,7 @@ impl<W: AsyncWrite + Unpin> Outbound<W> {
 
     /// Writes one last frame to a connection that is about to be closed, or the handshake's
     /// answer. Best effort, bounded by `limit`.
-    async fn write_within(&mut self, frame: &pb::ServerFrame, limit: Duration) -> bool {
+    async fn write_within(&mut self, frame: &pb::ServerMessage, limit: Duration) -> bool {
         self.push(frame).is_ok() && matches!(timeout(limit, self.flush()).await, Ok(Ok(())))
     }
 }
@@ -260,9 +260,10 @@ async fn stopping(stop: &mut watch::Receiver<Option<StopReason>>) {
     drop(stop.wait_for(Option::is_some).await);
 }
 
-/// The handshake (spec §6.5): the first frame must be a `Hello`, within the time limit, that
-/// names a protocol major this daemon serves. Returns `None` when the connection must be
-/// closed; a typed error has then been sent where the protocol defines one.
+/// The handshake (spec §7.2): the first frame must be a `Hello` with a non-zero request ID,
+/// within the time limit, of a client kind this endpoint serves and naming a protocol major
+/// this daemon serves. Returns `None` when the connection must be closed; a typed error has
+/// then been sent where the protocol defines one.
 async fn handshake<R, W>(
     inbound: &mut Inbound<R>,
     outbound: &mut Outbound<W>,
@@ -284,7 +285,8 @@ where
         }
         Ok(Err(InboundError::Frame(error))) => {
             tracing::debug!(conn, error = %sanitized(&error), "closing: the first frame is not valid");
-            let refusal = error_frame(0, RemoteError::invalid_request(error.to_string()));
+            let refusal =
+                error_frame(0, RemoteError::new(ErrorCode::Unsupported, error.to_string()));
             outbound.write_within(&refusal, limits.flush_timeout).await;
             return None;
         }
@@ -296,35 +298,34 @@ where
 
     let request_id = first.request_id;
     let hello = match first.body {
-        Some(Request::Hello(hello)) if request_id != 0 => hello,
+        Some(pb::client_message::Body::Hello(hello)) if request_id != 0 => hello,
         _ => {
             tracing::debug!(conn, "closing: the first frame is not a Hello");
-            let error = RemoteError::invalid_request(
+            let error = RemoteError::new(
+                ErrorCode::Unsupported,
                 "the first frame must be a Hello with a non-zero request_id",
             );
             outbound.write_within(&error_frame(request_id, error), limits.flush_timeout).await;
             return None;
         }
     };
-    match accept_hello(&hello, DAEMON_SUPPORTED) {
+    match accept_hello(&hello, client::DAEMON_SUPPORTED, client::ACCEPTED_KINDS) {
         Ok(accepted) => {
-            let mut ack = hello_ack(
+            let ack = hello_ack(
                 &accepted,
                 &identity.version,
                 CAPABILITIES,
                 &identity.channel,
-                identity.pid,
+                identity.instance,
             );
-            ack.daemon_instance_id = identity.instance_id.to_vec();
-            let frame = pb::ServerFrame { request_id, body: Some(Reply::HelloAck(ack)) };
+            let body = pb::server_message::Body::HelloAck(ack);
+            let frame = pb::ServerMessage { request_id, body: Some(body) };
             outbound.write_within(&frame, limits.flush_timeout).await.then_some(accepted)
         }
         Err(error) => {
             tracing::debug!(conn, error = %sanitized(&error), "closing: the Hello was refused");
-            // C-1.5: an incompatible version says what this daemon speaks.
-            let refusal =
-                error_frame(request_id, refusal(&error, DAEMON_SUPPORTED, &identity.version));
-            outbound.write_within(&refusal, limits.flush_timeout).await;
+            let answer = refusal(&error, client::DAEMON_SUPPORTED, &identity.version);
+            outbound.write_within(&error_frame(request_id, answer), limits.flush_timeout).await;
             None
         }
     }
@@ -340,7 +341,6 @@ async fn write_frames<W: AsyncWrite + Unpin>(
     outlet: Arc<Outlet>,
     conn: ConnId,
 ) {
-    let drain_mark = drain_mark();
     while let Some(first) = frames.recv().await {
         let mut next = Some(first);
         while let Some(queued) = next {
@@ -354,7 +354,7 @@ async fn write_frames<W: AsyncWrite + Unpin>(
                 if outbound.pending() < WRITE_BATCH_BYTES { frames.try_recv().ok() } else { None };
         }
         let written = outbound.flush().await;
-        outlet.written(drain_mark);
+        outlet.written();
         match written {
             Ok(()) => {}
             Err(error) if is_disconnect(error.kind()) => return,
@@ -375,37 +375,12 @@ impl Drop for WriterTask {
     }
 }
 
-/// Starts the self-tick timer of a toy resource and hands the hub the means to end it.
-///
-/// The timer belongs to the resource, not to the connection that created it (spec §4.5
-/// invariant): it keeps running when that connection is gone. The hub ends it the moment the
-/// resource is destroyed or the daemon stops, however long its period is, so no timer task
-/// ever outlives its resource.
-fn start_ticker(hub: &SharedHub, toy: ResourceId, period: Duration) {
-    let guard = lock(hub).ticker_guard();
-    let shared = Arc::clone(hub);
-    let task = tokio::spawn(async move {
-        // Dropped with the task, whether it finishes, is aborted, or never runs.
-        let _guard = guard;
-        let mut interval = tokio::time::interval_at(Instant::now() + period, period);
-        // A daemon that was suspended or starved must not fire a burst of catch-up ticks.
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            interval.tick().await;
-            if !lock(&shared).tick(toy) {
-                break;
-            }
-        }
-    });
-    lock(hub).ticker_started(toy, task.abort_handle());
-}
-
 /// Serves one accepted connection until it ends. Never panics on anything a peer sends, and
-/// never affects another connection or a resource (spec §4.5 invariant).
+/// never affects another connection or the daemon's state (spec §3.10 invariant, §7.5).
 ///
 /// `abort` ends the transport at once when the client is disconnected for not keeping up, or
 /// when what is queued for it cannot be written within the flush timeout: a peer that neither
-/// reads nor closes then keeps nothing of the daemon's (STATUS F-46).
+/// reads nor closes then keeps nothing of the daemon's.
 pub async fn serve_connection<S>(
     stream: S,
     slot: ConnSlot,
@@ -422,8 +397,8 @@ pub async fn serve_connection<S>(
         (hub.limits().clone(), hub.identity().clone())
     };
     let (read_half, write_half) = tokio::io::split(stream);
-    let mut inbound = Inbound::new(read_half, FrameCodec::new());
-    let mut outbound = Outbound::new(write_half, FrameCodec::new());
+    let mut inbound = Inbound::new(read_half, codec());
+    let mut outbound = Outbound::new(write_half, codec());
 
     let accepted = tokio::select! {
         accepted = handshake(&mut inbound, &mut outbound, &identity, &limits, conn) => accepted,
@@ -453,23 +428,21 @@ pub async fn serve_connection<S>(
         WriterDone,
     }
 
-    // Whether requests are being held back until the writer has caught up, or until the
-    // requests that wait on session workers were answered.
+    // Whether requests are being held back until the writer has caught up.
     let mut paused = false;
     let end = loop {
-        // The outlet is shared with the session workers; no hub lock is needed to look.
         let Some(frames) = outlet.backlog() else {
-            // No longer a client: the hub or a session worker disconnected it.
+            // No longer a client: the hub or the outlet disconnected it.
             break End::Abort;
         };
-        let (bytes, calls) = (outlet.queued_bytes(), outlet.pending_calls());
+        let bytes = outlet.queued_bytes();
         if paused {
-            if limits.may_resume(frames, bytes, calls) {
+            if limits.may_resume(frames, bytes) {
                 paused = false;
                 inbound.restart_stall_clock();
             }
         } else {
-            paused = limits.should_pause(frames, bytes, calls);
+            paused = limits.should_pause(frames, bytes);
         }
         tokio::select! {
             () = outlet.kicked() => break End::Abort,
@@ -482,14 +455,13 @@ pub async fn serve_connection<S>(
                     let next = lock(&hub).handle(conn, frame);
                     match next {
                         Next::Continue => {}
-                        Next::StartTicker { toy, period } => start_ticker(&hub, toy, period),
                         Next::Close => break End::Flush,
                     }
                 }
                 Ok(None) => break End::Abort,
                 Err(error @ (InboundError::Frame(_) | InboundError::Stalled)) => {
                     tracing::debug!(conn, error = %sanitized(&error), "closing: protocol violation");
-                    let error = RemoteError::invalid_request(error.to_string());
+                    let error = RemoteError::new(ErrorCode::Unsupported, error.to_string());
                     lock(&hub).protocol_error(conn, error);
                     break End::Flush;
                 }
@@ -532,15 +504,16 @@ pub async fn serve_connection<S>(
     drop(abort);
 }
 
-/// Refuses a connection that arrived while the daemon is at its connection limit.
+/// Refuses a connection that arrived while the daemon is at its connection limit: one
+/// `QUOTA_EXCEEDED` error, then the close.
 pub async fn refuse_connection<S>(stream: S, limits: Limits)
 where
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
     let (_read_half, write_half) = tokio::io::split(stream);
-    let mut outbound = Outbound::new(write_half, FrameCodec::new());
+    let mut outbound = Outbound::new(write_half, codec());
     let error = RemoteError::new(
-        pb::ErrorCode::QuotaExceeded,
+        ErrorCode::QuotaExceeded,
         format!("the daemon already serves {} connections", limits.max_connections),
     );
     outbound.write_within(&error_frame(0, error), limits.flush_timeout).await;
@@ -548,6 +521,3 @@ where
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod session_tests;

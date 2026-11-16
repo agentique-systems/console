@@ -5,8 +5,9 @@
 //! test starts is owned by a guard that ends it on every exit path, also when an assertion
 //! fails.
 //!
-//! The tests are platform-neutral like the daemon itself (spec §11.1 rule 4): processes are
-//! started and killed through `std::process` only.
+//! The tests are platform-neutral like the daemon itself (spec §13.1 rule 3): processes are
+//! started and killed through `std::process` only, and directories are made private through
+//! `console_platform::fs`.
 
 #![allow(dead_code)] // each test binary uses a different subset
 
@@ -17,14 +18,18 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use console_client::{Client, ClientError, ClientEvent, ClientOptions};
+use console_client::{Client, ClientError, ClientOptions};
 use console_platform::dirs::Dirs;
 use console_platform::ipc::blocking::{self, FrameReader, FrameWriter, Stream};
-use console_protocol::handshake::hello;
-use console_protocol::version::CLIENT_SUPPORTED;
-use console_protocol::{Channel, FrameCodec, pb};
-use pb::client_frame::Body as Request;
-use pb::server_frame::Body as Reply;
+use console_protocol::client::{CLIENT_SUPPORTED, pb};
+use console_protocol::common::handshake::{ClientKind, hello};
+use console_protocol::common::{ErrorCode, codec, pb as common_pb};
+use console_protocol::{Channel, ProtocolVersion};
+
+/// A request: one arm of `ClientMessage.body`.
+pub type Request = pb::client_message::Body;
+/// An answer: one arm of `ServerMessage.body`.
+pub type Reply = pb::server_message::Body;
 
 /// Upper bound for any single step of a test. Generous: the machine may be busy building.
 pub const STEP: Duration = Duration::from_secs(20);
@@ -40,6 +45,32 @@ pub fn unique_channel(tag: &str) -> Channel {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     Channel::new(format!("t-{tag}-{}-{n}", std::process::id())).expect("valid channel name")
+}
+
+/// A temporary directory for `--data-dir`, private to the current user.
+///
+/// The daemon keeps its runtime directory under the data directory, and refuses one whose
+/// parent others may write to (ADR-019): a temporary directory created with the default
+/// permissions may be such a parent on Linux. So the root is a private directory created
+/// inside the temporary one.
+pub struct DataDir {
+    _temp: tempfile::TempDir,
+    root: PathBuf,
+}
+
+impl DataDir {
+    /// A new private data directory.
+    pub fn new() -> DataDir {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let root = temp.path().join("root");
+        console_platform::fs::create_private_dir_all(&root).expect("a private data directory");
+        DataDir { _temp: temp, root }
+    }
+
+    /// The directory to pass as `--data-dir`.
+    pub fn path(&self) -> &Path {
+        &self.root
+    }
 }
 
 /// Polls `condition` until it holds or `timeout` passes.
@@ -58,7 +89,7 @@ pub fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) -> boo
 
 /// Options for a client that never starts a daemon.
 pub fn options(channel: &Channel) -> ClientOptions {
-    ClientOptions::new(channel.clone(), pb::ClientKind::Cli)
+    ClientOptions::new(channel.clone(), ClientKind::Cli)
 }
 
 /// The daemon's own log file for a channel under a `--data-dir` root.
@@ -86,7 +117,7 @@ pub fn daemon_command(channel: &Channel, root: &Path, idle_exit_secs: u64) -> Co
         .arg(idle_exit_secs.to_string())
         .args(["--log-level", "debug"])
         // The agent harness runs with a process-scope PowerShell execution policy; a daemon
-        // under test must not hand it to anything it starts (COMMON.md, 2026-11-15).
+        // under test must not hand it to anything it starts (COMMON.md).
         .env_remove("PSExecutionPolicyPreference")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -109,13 +140,33 @@ pub fn wait_exit(child: &mut Child, timeout: Duration) -> Option<ExitStatus> {
     status
 }
 
+/// The daemon instance ID a daemon process logged in its `LISTENING` line, by process ID
+/// (`... pid=1234 instance=<32 hex digits> ...`).
+pub fn logged_instances(log: &str) -> Vec<(u32, String)> {
+    log.lines()
+        .filter(|line| line.contains(consoled::log_message::LISTENING))
+        .filter_map(|line| {
+            let field = |name: &str| {
+                line.split_whitespace()
+                    .find_map(|field| field.strip_prefix(name).map(str::to_owned))
+            };
+            Some((field("pid=")?.parse().ok()?, field("instance=")?))
+        })
+        .collect()
+}
+
+/// Lowercase hexadecimal digits of `bytes`, as the daemon logs an instance ID.
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 /// A running `consoled` that the test owns. Dropping it kills the process.
 pub struct TestDaemon {
     child: Child,
     /// The channel it serves.
     pub channel: Channel,
     /// Its `--data-dir`.
-    pub dir: tempfile::TempDir,
+    pub dir: DataDir,
 }
 
 impl TestDaemon {
@@ -135,32 +186,18 @@ impl TestDaemon {
     /// cannot end the daemon between its start and the test's first connection.
     pub fn start_connected(tag: &str, idle_exit_secs: u64) -> (TestDaemon, Client) {
         let channel = unique_channel(tag);
-        let dir = tempfile::tempdir().expect("temporary data directory");
+        let dir = DataDir::new();
         let child = spawn_daemon(&channel, dir.path(), idle_exit_secs);
         let mut daemon = TestDaemon { child, channel, dir };
         let client = daemon.wait_ready();
         (daemon, client)
     }
 
-    /// Like [`TestDaemon::start`], with these variables added to the daemon's own environment.
-    pub fn start_with_env(tag: &str, vars: &[(&str, &str)]) -> TestDaemon {
-        let channel = unique_channel(tag);
-        let dir = tempfile::tempdir().expect("temporary data directory");
-        let mut command = daemon_command(&channel, dir.path(), 600);
-        for (name, value) in vars {
-            command.env(name, value);
-        }
-        let child = command.spawn().expect("start consoled");
-        let mut daemon = TestDaemon { child, channel, dir };
-        daemon.wait_ready();
-        daemon
-    }
-
     /// Starts a daemon with `--foreground`, its standard error going to [`stderr_path`], and
     /// waits until it serves.
     pub fn start_foreground(tag: &str) -> TestDaemon {
         let channel = unique_channel(tag);
-        let dir = tempfile::tempdir().expect("temporary data directory");
+        let dir = DataDir::new();
         let stderr = std::fs::File::create(stderr_path(dir.path())).expect("stderr file");
         let child = daemon_command(&channel, dir.path(), 600)
             .arg("--foreground")
@@ -242,31 +279,22 @@ impl Drop for TestDaemon {
 }
 
 /// The wire form of client frames, for tests that write many of them at once.
-pub fn encode_frames(frames: impl IntoIterator<Item = pb::ClientFrame>) -> Vec<u8> {
-    let mut writer = FrameWriter::new(Vec::new(), FrameCodec::new());
+pub fn encode_frames(frames: impl IntoIterator<Item = pb::ClientMessage>) -> Vec<u8> {
+    let mut writer = FrameWriter::new(Vec::new(), codec());
     for frame in frames {
         writer.write(&frame).expect("encode");
     }
     writer.get_ref().clone()
 }
 
-/// The next toy event on a client's event stream, as `(seq, value)`.
-pub fn toy_event(events: &Receiver<ClientEvent>) -> (u64, u64) {
-    match events.recv_timeout(STEP) {
-        Ok(ClientEvent::Stream(body)) => match *body {
-            Reply::ToyEvent(event) => (event.seq, event.value),
-            other => panic!("expected a toy event, got {other:?}"),
-        },
-        other => panic!("expected a toy event, got {other:?}"),
-    }
+/// A request without an operation ID.
+pub fn request(request_id: u64, body: Request) -> pb::ClientMessage {
+    pb::ClientMessage { request_id, operation_id: Vec::new(), body: Some(body) }
 }
 
-/// Asserts that no further event arrives for a short while.
-pub fn expect_no_event(events: &Receiver<ClientEvent>) {
-    match events.recv_timeout(Duration::from_millis(300)) {
-        Err(RecvTimeoutError::Timeout) => {}
-        other => panic!("expected no further event, got {other:?}"),
-    }
+/// A `daemon_status` request body.
+pub fn status_request() -> Request {
+    Request::DaemonStatus(pb::DaemonStatus {})
 }
 
 /// What a raw connection yielded.
@@ -275,7 +303,7 @@ pub fn expect_no_event(events: &Receiver<ClientEvent>) {
 #[derive(Debug, PartialEq)]
 pub enum Received {
     /// One frame from the daemon.
-    Frame(pb::ServerFrame),
+    Frame(pb::ServerMessage),
     /// The daemon closed the connection.
     Closed,
     /// Nothing arrived in time.
@@ -288,7 +316,7 @@ pub struct Raw {
     stream: Stream,
     writer: FrameWriter<Stream>,
     /// `Some(frame)` per frame, `None` when the connection ended.
-    frames: Option<Receiver<Option<pb::ServerFrame>>>,
+    frames: Option<Receiver<Option<pb::ServerMessage>>>,
     next_request: u64,
 }
 
@@ -303,19 +331,18 @@ impl Raw {
     /// Connects without reading anything the daemon sends: a client that does not keep up.
     pub fn connect_unread(channel: &Channel) -> Raw {
         let stream = blocking::connect(channel).expect("raw connect");
-        let writer = FrameWriter::new(stream.try_clone().expect("clone"), FrameCodec::new());
+        let writer = FrameWriter::new(stream.try_clone().expect("clone"), codec());
         Raw { stream, writer, frames: None, next_request: 1 }
     }
 
     /// Starts reading what the daemon has sent and sends from now on.
     pub fn start_reading(&mut self) {
-        let mut reader =
-            FrameReader::new(self.stream.try_clone().expect("clone"), FrameCodec::new());
+        let mut reader = FrameReader::new(self.stream.try_clone().expect("clone"), codec());
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
             loop {
                 // A close inside a frame is a close too.
-                let frame = reader.read::<pb::ServerFrame>().ok().flatten();
+                let frame = reader.read::<pb::ServerMessage>().ok().flatten();
                 let ended = frame.is_none();
                 if sender.send(frame).is_err() || ended {
                     break;
@@ -336,32 +363,33 @@ impl Raw {
     }
 
     /// Sends a frame as it is.
-    pub fn send_frame(&mut self, frame: &pb::ClientFrame) {
+    pub fn send_frame(&mut self, frame: &pb::ClientMessage) {
         self.writer.write(frame).expect("raw frame write");
     }
 
-    /// Sends a request with the next request ID and returns that ID.
+    /// Sends a request with the next request ID and no operation ID, and returns that ID.
     pub fn send(&mut self, body: Request) -> u64 {
         let request_id = self.next_request;
         self.next_request += 1;
-        self.send_frame(&pb::ClientFrame {
-            request_id,
-            operation_id: Vec::new(),
-            body: Some(body),
-        });
+        self.send_frame(&request(request_id, body));
         request_id
     }
 
-    /// Sends a `Hello` that offers `supported`.
-    pub fn send_hello(&mut self, supported: &[console_protocol::ProtocolVersion]) -> u64 {
-        self.send(Request::Hello(hello(pb::ClientKind::Cli, "0.0.1-test", supported, &[])))
+    /// Sends a `Hello` of `kind` that offers `supported`.
+    pub fn send_hello_as(&mut self, kind: ClientKind, supported: &[ProtocolVersion]) -> u64 {
+        self.send(Request::Hello(hello(kind, "0.0.1-test", supported, &[])))
+    }
+
+    /// Sends a CLI `Hello` that offers `supported`.
+    pub fn send_hello(&mut self, supported: &[ProtocolVersion]) -> u64 {
+        self.send_hello_as(ClientKind::Cli, supported)
     }
 
     /// Completes the handshake and returns the daemon's acknowledgement.
-    pub fn handshake(&mut self) -> pb::HelloAck {
+    pub fn handshake(&mut self) -> common_pb::HelloAck {
         let request_id = self.send_hello(CLIENT_SUPPORTED);
         match self.recv(STEP) {
-            Received::Frame(pb::ServerFrame {
+            Received::Frame(pb::ServerMessage {
                 request_id: id,
                 body: Some(Reply::HelloAck(ack)),
             }) if id == request_id => ack,
@@ -380,14 +408,15 @@ impl Raw {
     }
 
     /// Expects a typed error that answers `request_id`, then the close.
-    pub fn expect_error_then_close(&self, request_id: u64, code: pb::ErrorCode) {
+    pub fn expect_error_then_close(&self, request_id: u64, code: ErrorCode) {
         match self.recv(STEP) {
-            Received::Frame(pb::ServerFrame {
+            Received::Frame(pb::ServerMessage {
                 request_id: id,
                 body: Some(Reply::Error(error)),
             }) => {
                 assert_eq!(id, request_id, "the error must answer the offending request");
-                assert_eq!(error.code, code as i32, "unexpected error: {error:?}");
+                let error = console_protocol::common::RemoteError::from(error);
+                assert_eq!(error.code, code, "unexpected error: {error:?}");
             }
             other => panic!("expected a typed error, got {other:?}"),
         }

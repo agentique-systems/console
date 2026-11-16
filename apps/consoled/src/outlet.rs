@@ -1,67 +1,58 @@
-//! One client's outbound queue, shared by the daemon's runtime thread and the session worker
-//! threads (spec §6.4 "bounded input and output queues", §6.5).
+//! One client's outbound queue (spec §6.5 "Every queue between pseudoterminal and client is
+//! bounded, in bytes").
 //!
-//! An [`Outlet`] is the only way anything reaches a client. The hub queues replies and
-//! session events on it from the runtime thread; a session's worker queues the document
-//! publisher's replies and deltas on it from its own thread. Neither ever waits: a frame is
-//! queued with `try_send`, or the client is disconnected ("kicked").
+//! An [`Outlet`] is the only way anything reaches a client. The hub queues replies on it; the
+//! client's connection task drains it into the transport. Nothing that queues ever waits: a
+//! frame is queued with `try_send`, or the client is disconnected ("kicked").
 //!
-//! * A **stream frame** (a toy event, a `SessionEvent`, a `DocumentDelta`) that finds the
+//! * A **stream frame** (a message with request ID 0 that answers no request) that finds the
 //!   queue holding [`OutletLimits::stream_frames`] frames, or that would take it past
 //!   [`OutletLimits::stream_bytes`], disconnects the client: it does not keep up with its
-//!   stream. It reconnects and resumes by sequence number (spec §6.5 "Reliability").
-//! * A **reply** is never refused for being late or large: the queue keeps
-//!   [`REPLY_HEADROOM`] slots that stream frames may not use, and the connection stops reading
-//!   requests while its queue is long or while requests of it wait on a session worker
-//!   (`conn`). A reply that finds no room at all (only possible if those rules were broken)
-//!   disconnects the client too.
+//!   stream. It reconnects and resubscribes (spec §6.5, §7.4).
+//! * A **reply** is never refused for being late or large: the queue keeps [`REPLY_HEADROOM`]
+//!   slots that stream frames may not use, and the connection stops reading requests while its
+//!   queue is long (`conn`). A reply that finds no room at all (only possible if that rule was
+//!   broken) disconnects the client too.
 //!
-//! Kicking from a worker thread never touches the hub: the outlet is closed and the
-//! connection task is woken; that task tears the connection down (with the transport's abort
-//! handle, STATUS F-46) and removes the client's bookkeeping, its subscriptions included,
-//! from the runtime thread.
+//! Kicking never touches the hub: the outlet is closed and the connection task is woken; that
+//! task tears the connection down (with the transport's abort handle) and removes the client's
+//! bookkeeping.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use console_domain::DocumentId;
-use console_protocol::pb;
+use console_protocol::client::pb;
 use prost::Message;
 use tokio::sync::{Notify, mpsc};
 
 use crate::hub::ConnId;
-use crate::sessions::DocPort;
 
 /// Queue slots kept free for replies beyond [`OutletLimits::stream_frames`]: the requests a
-/// connection read before it paused, the replies of its requests that are still on a session
-/// worker, and the pages of a snapshot, which a publisher sends only while the client's
-/// backlog is small.
+/// connection read before it paused.
 pub const REPLY_HEADROOM: usize = 256;
 
 /// The log message of a client that is disconnected because it does not keep up with its
-/// stream (pinned by the integration tests).
+/// stream.
 pub const SLOW_CLIENT: &str = "it does not keep up with its event stream";
 
 /// One frame in a client's queue, with its encoded size.
 #[derive(Debug)]
 pub struct Queued {
     /// The frame.
-    pub frame: pb::ServerFrame,
+    pub frame: pb::ServerMessage,
     /// Its encoded length (the frame header not included).
     pub bytes: usize,
 }
 
-/// The sizes at which a stream frame disconnects a client (spec §6.4).
+/// The sizes at which a frame disconnects a client (spec §6.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OutletLimits {
     /// Frames a stream frame may find queued.
     pub stream_frames: usize,
     /// Bytes the queue may hold together with a new stream frame.
     pub stream_bytes: usize,
-    /// Bytes the queue may hold with any frame, a reply included: one budget per client,
-    /// whichever session workers and documents fill it. A reply that would pass it means
-    /// that the client does not read; it is disconnected.
+    /// Bytes the queue may hold with any frame, a reply included: one budget per client. A
+    /// reply that would pass it means that the client does not read; it is disconnected.
     pub total_bytes: usize,
 }
 
@@ -77,20 +68,12 @@ pub struct Outlet {
     queued_bytes: AtomicUsize,
     /// The most bytes that were ever queued at once (for tests and diagnostics).
     peak_bytes: AtomicUsize,
-    /// Requests of this client that wait on a session worker for their reply.
-    pending_calls: AtomicUsize,
     /// Set when the client is disconnected for not keeping up.
     kicked_flag: AtomicBool,
     /// Wakes the connection task when the client is kicked.
     kicked: Notify,
-    /// Wakes the connection task when the queue got shorter or a waiting request was dealt
-    /// with.
+    /// Wakes the connection task when the queue got shorter.
     drained: Notify,
-    /// A publisher holds back work for this client until its queue drains (spec §6.4).
-    drain_watch: AtomicBool,
-    /// The documents this client is subscribed to: told when the queue drains, and
-    /// unsubscribed when the client goes.
-    documents: Mutex<HashMap<DocumentId, DocPort>>,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -101,6 +84,7 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Outlet {
     /// A new outlet for `conn` that holds at most `limits.stream_frames + REPLY_HEADROOM`
     /// frames, and the receiver its writer drains.
+    #[must_use]
     pub fn new(conn: ConnId, limits: OutletLimits) -> (Outlet, mpsc::Receiver<Queued>) {
         let (sender, frames) = mpsc::channel(limits.stream_frames.saturating_add(REPLY_HEADROOM));
         let outlet = Outlet {
@@ -109,22 +93,21 @@ impl Outlet {
             sender: Mutex::new(Some(sender)),
             queued_bytes: AtomicUsize::new(0),
             peak_bytes: AtomicUsize::new(0),
-            pending_calls: AtomicUsize::new(0),
             kicked_flag: AtomicBool::new(false),
             kicked: Notify::new(),
             drained: Notify::new(),
-            drain_watch: AtomicBool::new(false),
-            documents: Mutex::new(HashMap::new()),
         };
         (outlet, frames)
     }
 
     /// The connection this outlet serves.
+    #[must_use]
     pub fn conn(&self) -> ConnId {
         self.conn
     }
 
     /// Frames queued and not yet taken by the writer. `None` once the outlet is closed.
+    #[must_use]
     pub fn backlog(&self) -> Option<usize> {
         let sender = locked(&self.sender);
         let sender = sender.as_ref()?;
@@ -132,21 +115,25 @@ impl Outlet {
     }
 
     /// Encoded bytes queued and not yet taken by the writer.
+    #[must_use]
     pub fn queued_bytes(&self) -> usize {
         self.queued_bytes.load(Ordering::SeqCst)
     }
 
     /// The most bytes that were queued at any one time.
+    #[must_use]
     pub fn peak_bytes(&self) -> usize {
         self.peak_bytes.load(Ordering::SeqCst)
     }
 
     /// Whether nothing more can be queued: the client left or was kicked.
+    #[must_use]
     pub fn is_closed(&self) -> bool {
         locked(&self.sender).is_none()
     }
 
     /// Whether the client was disconnected for not keeping up.
+    #[must_use]
     pub fn was_kicked(&self) -> bool {
         self.kicked_flag.load(Ordering::SeqCst)
     }
@@ -160,32 +147,12 @@ impl Outlet {
         notified.await;
     }
 
-    /// Completes when the queue got shorter or a waiting request was dealt with.
+    /// Completes when the queue got shorter.
     pub async fn drained(&self) {
         self.drained.notified().await;
     }
 
-    /// Requests of this client that wait on a session worker.
-    pub fn pending_calls(&self) -> usize {
-        self.pending_calls.load(Ordering::SeqCst)
-    }
-
-    /// A request of this client was handed to a session worker. Pair with
-    /// [`call_done`](Self::call_done).
-    pub fn call_started(&self) {
-        self.pending_calls.fetch_add(1, Ordering::SeqCst);
-    }
-
-    /// A request handed to a session worker has been dealt with (answered, or dropped
-    /// with an answer).
-    pub fn call_done(&self) {
-        let _ = self
-            .pending_calls
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| Some(n.saturating_sub(1)));
-        self.drained.notify_one();
-    }
-
-    fn queue(&self, frame: pb::ServerFrame, stream: bool) -> bool {
+    fn queue(&self, frame: pb::ServerMessage, stream: bool) -> bool {
         let bytes = frame.encoded_len();
         let guard = locked(&self.sender);
         let Some(sender) = guard.as_ref() else { return false };
@@ -223,13 +190,13 @@ impl Outlet {
 
     /// Queues the reply to a request. `false` when it was not queued: the outlet is closed,
     /// and nobody is there to read it.
-    pub fn reply(&self, frame: pb::ServerFrame) -> bool {
+    pub fn reply(&self, frame: pb::ServerMessage) -> bool {
         self.queue(frame, false)
     }
 
     /// Queues a stream frame, or kicks the client when it does not keep up (see the module
     /// documentation). `false` when nothing was queued.
-    pub fn stream(&self, frame: pb::ServerFrame) -> bool {
+    pub fn stream(&self, frame: pb::ServerMessage) -> bool {
         self.queue(frame, true)
     }
 
@@ -238,21 +205,10 @@ impl Outlet {
         self.queued_bytes.fetch_sub(bytes, Ordering::SeqCst);
     }
 
-    /// The writer wrote what it took: wakes the connection task, and, once the queue holds at
-    /// most `drain_mark` bytes, tells the documents whose publisher waits for it to drain.
-    pub fn written(&self, drain_mark: usize) {
+    /// The writer wrote what it took: wakes the connection task, which may be waiting for the
+    /// queue to shrink.
+    pub fn written(&self) {
         self.drained.notify_one();
-        if self.queued_bytes() <= drain_mark && self.drain_watch.swap(false, Ordering::SeqCst) {
-            let ports: Vec<DocPort> = locked(&self.documents).values().cloned().collect();
-            for port in ports {
-                port.refresh_backlog();
-            }
-        }
-    }
-
-    /// A publisher holds back work for this client until its queue drains (spec §6.4).
-    pub fn watch_drain(&self) {
-        self.drain_watch.store(true, Ordering::SeqCst);
     }
 
     /// Closes the queue: what is queued can still be written, nothing new is added.
@@ -269,43 +225,23 @@ impl Outlet {
         }
         self.kicked.notify_one();
     }
-
-    /// Records a document subscription of this client.
-    pub fn add_document(&self, document: DocumentId, port: DocPort) {
-        locked(&self.documents).insert(document, port);
-    }
-
-    /// Forgets a document subscription of this client.
-    pub fn remove_document(&self, document: DocumentId) -> Option<DocPort> {
-        locked(&self.documents).remove(&document)
-    }
-
-    /// Takes every document subscription of this client.
-    pub fn take_documents(&self) -> Vec<DocPort> {
-        locked(&self.documents).drain().map(|(_, port)| port).collect()
-    }
 }
 
 #[cfg(test)]
 mod tests {
+    use console_protocol::common::{ErrorCode, RemoteError};
+
     use super::*;
 
-    fn ping(request_id: u64) -> pb::ServerFrame {
-        pb::ServerFrame {
-            request_id,
-            body: Some(pb::server_frame::Body::Ping(pb::PingResponse { nonce: request_id })),
-        }
+    fn reply(request_id: u64) -> pb::ServerMessage {
+        let body = pb::server_message::Body::Done(pb::Done {});
+        pb::ServerMessage { request_id, body: Some(body) }
     }
 
-    fn delta(len: usize) -> pb::ServerFrame {
-        pb::ServerFrame {
-            request_id: 0,
-            body: Some(pb::server_frame::Body::DocumentDelta(pb::DocumentDelta {
-                document_id: vec![7; len],
-                seq: 1,
-                ops: Vec::new(),
-            })),
-        }
+    /// A frame whose size grows with `len`.
+    fn sized(request_id: u64, len: usize) -> pb::ServerMessage {
+        let error = RemoteError::new(ErrorCode::Internal, "x".repeat(len));
+        pb::ServerMessage { request_id, body: Some(pb::server_message::Body::Error(error.into())) }
     }
 
     fn drain(outlet: &Outlet, receiver: &mut mpsc::Receiver<Queued>) -> Vec<u64> {
@@ -324,31 +260,31 @@ mod tests {
             OutletLimits { stream_frames: 3, stream_bytes: usize::MAX, total_bytes: usize::MAX },
         );
         for _ in 0..3 {
-            assert!(outlet.stream(delta(4)));
+            assert!(outlet.stream(sized(0, 4)));
         }
         assert_eq!(outlet.backlog(), Some(3));
-        assert!(outlet.reply(ping(9)), "a reply uses the headroom");
+        assert!(outlet.reply(reply(9)), "a reply uses the headroom");
         assert!(!outlet.was_kicked());
-        assert!(!outlet.stream(delta(4)), "one stream frame too many");
+        assert!(!outlet.stream(sized(0, 4)), "one stream frame too many");
         assert!(outlet.was_kicked());
         assert!(outlet.is_closed());
-        assert!(!outlet.reply(ping(10)), "nothing is queued after a kick");
+        assert!(!outlet.reply(reply(10)), "nothing is queued after a kick");
         assert_eq!(drain(&outlet, &mut receiver), [0, 0, 0, 9], "what was queued stays, in order");
         assert_eq!(outlet.queued_bytes(), 0);
     }
 
     #[test]
     fn stream_frames_kick_at_the_byte_limit() {
-        let one = delta(1000).encoded_len();
+        let one = sized(0, 1000).encoded_len();
         let (outlet, mut receiver) = Outlet::new(
             1,
             OutletLimits { stream_frames: 100, stream_bytes: 3 * one, total_bytes: usize::MAX },
         );
         for _ in 0..3 {
-            assert!(outlet.stream(delta(1000)));
+            assert!(outlet.stream(sized(0, 1000)));
         }
         assert_eq!(outlet.queued_bytes(), 3 * one);
-        assert!(!outlet.stream(delta(1)), "the bytes would pass the limit");
+        assert!(!outlet.stream(sized(0, 1)), "the bytes would pass the limit");
         assert!(outlet.was_kicked());
         drain(&outlet, &mut receiver);
         assert_eq!(outlet.queued_bytes(), 0);
@@ -362,15 +298,15 @@ mod tests {
             OutletLimits { stream_frames: 0, stream_bytes: 0, total_bytes: usize::MAX },
         );
         for n in 0..REPLY_HEADROOM as u64 {
-            assert!(outlet.reply(ping(n + 1)));
+            assert!(outlet.reply(reply(n + 1)));
         }
-        assert!(!outlet.reply(ping(999)));
+        assert!(!outlet.reply(reply(999)));
         assert!(outlet.was_kicked());
 
         let (outlet, receiver) =
             Outlet::new(2, OutletLimits { stream_frames: 9, stream_bytes: 99, total_bytes: 999 });
         drop(receiver);
-        assert!(!outlet.reply(ping(1)), "the writer is gone");
+        assert!(!outlet.reply(reply(1)), "the writer is gone");
         assert!(outlet.is_closed());
         assert!(!outlet.was_kicked());
     }
@@ -383,29 +319,21 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(5), outlet.kicked())
             .await
             .expect("woken");
-        outlet.call_started();
-        outlet.call_started();
-        assert_eq!(outlet.pending_calls(), 2);
-        for _ in 0..3 {
-            outlet.call_done();
-        }
-        assert_eq!(outlet.pending_calls(), 0);
     }
 
-    /// Review finding 5: replies count against the client's one byte budget too.
+    /// Replies count against the client's one byte budget too.
     #[test]
     fn replies_that_pass_the_byte_budget_kick() {
-        let reply = |len| pb::ServerFrame { request_id: 5, ..delta(len) };
-        let one = reply(1000).encoded_len();
+        let one = sized(5, 1000).encoded_len();
         let (outlet, _receiver) = Outlet::new(
             1,
             OutletLimits { stream_frames: 100, stream_bytes: one, total_bytes: 3 * one },
         );
         for _ in 0..3 {
-            assert!(outlet.reply(reply(1000)));
+            assert!(outlet.reply(sized(5, 1000)));
         }
         assert!(!outlet.was_kicked());
-        assert!(!outlet.reply(reply(1)), "past the budget");
+        assert!(!outlet.reply(sized(5, 1)), "past the budget");
         assert!(outlet.was_kicked());
         assert_eq!(outlet.peak_bytes(), 3 * one);
     }

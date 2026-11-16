@@ -1,15 +1,14 @@
-//! Shared helpers for cross-crate integration tests (spec §14.1).
+//! Shared helpers for cross-crate integration tests (spec §14.1, §15.1).
 //!
-//! The daemon integration harness (WP M0-11; spec §4.5 invariant, §6.5, §6.7, §14.3 Spike C):
+//! The daemon integration harness (spec §3.10 invariant, §6.8, §7):
 //!
-//! * [`harness`] — [`DaemonHarness`]: a real `consoled` on a unique channel with its own data
-//!   directory, started directly or by a client's autostart, and stopped on every exit path.
+//! * [`harness`] — [`DaemonHarness`]: a real `consoled` on a unique channel with its own
+//!   private data directory, started directly or by a client's autostart, and stopped on every
+//!   exit path.
 //! * [`script`] — [`ClientScript`] and [`ClientProcess`]: real client processes that the test
 //!   can gate, watch, kill, or put into a job object.
-//! * [`shadow`] — [`ToyShadow`]: a client's copy of a resource that refuses every gap,
-//!   duplicate, and inconsistent resume.
 //! * [`raw`] — [`RawClient`]: a connection below the client library, for version skew,
-//!   leaving in the middle of a replay, never reading, and garbage.
+//!   foreign client kinds, never reading, and garbage.
 //! * [`os`] — process handles, job objects, process groups, and process statistics.
 //! * [`runner`] — the `main` of a test executable that may start the daemon.
 //!
@@ -21,10 +20,7 @@ pub mod os;
 pub mod raw;
 pub mod runner;
 pub mod script;
-pub mod shadow;
-pub mod spike;
 
 pub use harness::{DaemonHarness, STEP, eventually, wait_until};
 pub use raw::{RawClient, Received};
 pub use script::{ClientProcess, ClientScript, Line, Step};
-pub use shadow::{ShadowError, ToyShadow};

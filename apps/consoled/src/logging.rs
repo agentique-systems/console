@@ -1,4 +1,5 @@
-//! The daemon's log (spec §10.1: "bounded diagnostics logs"; §13.2: untrusted input).
+//! The daemon's log (spec §10.1 "Diagnostics: bounded logs"; §12.2 "Logs ... never contain
+//! output, command text, or secrets"; peers are untrusted, §12.1).
 //!
 //! `tracing` events go to `<logs>/consoled.log`, and to standard error as well in
 //! `--foreground` mode. Every event is written with a single append, so the lines of two
@@ -9,7 +10,7 @@
 //! takes more than about twice that size. Only the daemon that holds the channel's instance
 //! lock does this ([`LogHandle::allow_rotation`]). A process that has not got the lock, in
 //! particular a second daemon that is about to exit because the channel is taken, only ever
-//! *appends*: it must not disturb the serving daemon's log (spec §6.7).
+//! *appends*: it must not disturb the serving daemon's log (spec §6.8).
 //!
 //! **Somebody else moved the file.** The writer checks that the file it holds is still the one
 //! at the log's path, and opens the path again if it is not (renamed, replaced, or removed by
@@ -419,7 +420,7 @@ mod tests {
         assert!(old.starts_with("after rotation\n") && !old.contains("earlier run"));
     }
 
-    /// Spec §6.7: a daemon that does not hold the instance lock must not disturb the log of
+    /// Spec §6.8: a daemon that does not hold the instance lock must not disturb the log of
     /// the one that does. It appends, whatever the size of the file.
     #[test]
     fn a_process_without_the_lock_only_appends() {

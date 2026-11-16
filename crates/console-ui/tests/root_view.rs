@@ -1,5 +1,5 @@
-//! Headless tests for the main window (spec §4.1, §7.1, §4.5). **Copy this pattern** in later
-//! UI work packages.
+//! Headless tests for the main window (spec §3.1, §8.1, §3.10). **Copy this pattern** for
+//! later UI tests.
 //!
 //! # The pattern
 //!
@@ -74,24 +74,21 @@ fn root_view_renders_headless(cx: &mut TestAppContext) {
     // Exactly one window, and it is a test window: nothing appeared on screen.
     assert_eq!(cx.windows().len(), 1);
 
-    // Spec §4.1: the status bar reports the daemon connection as text. This window has none.
+    // Spec §3.1: the status bar reports the daemon connection as text. This window has none.
     let status = window.read_with(&cx, |root, cx| root.daemon_status(cx)).unwrap();
     assert_eq!(status, DaemonStatus::Offline);
     assert!(window.read_with(&cx, |root, _| root.connection().is_none()).unwrap());
-    // What the frame showed, not what a constant says (STATUS F-5).
+    // What the frame showed, not what a constant says.
     let shown = window.read_with(&cx, |root, _| root.shown().clone()).unwrap();
     assert_eq!(shown.status, "Daemon: offline");
-    assert_eq!(shown.toy, "Toy resource: none");
-    assert_eq!(shown.warning, None);
 
-    // The status text, the toy resource and the sidebar heading were laid out and painted.
+    // The status text, the content region and the sidebar heading were laid out and painted.
     painted(&mut cx, a11y_id::DAEMON_STATUS);
-    painted(&mut cx, a11y_id::TOY);
+    painted(&mut cx, a11y_id::CONTENT);
     painted(&mut cx, a11y_id::SIDEBAR_HEADING);
-    assert_eq!(cx.debug_bounds(a11y_id::DAEMON_WARNING), None);
 }
 
-/// Spec §2.4 M-07: an offline window has nothing that could wake it. It renders its first
+/// Spec §1.5 M-09: an offline window has nothing that could wake it. It renders its first
 /// frame and then nothing, and it never asks for another frame.
 #[gpui::test]
 fn an_offline_window_is_rendered_once_and_then_idle(cx: &mut TestAppContext) {
@@ -114,11 +111,10 @@ fn shell_regions_follow_the_default_layout(cx: &mut TestAppContext) {
     let sidebar = painted(&mut cx, a11y_id::SIDEBAR);
     let heading = painted(&mut cx, a11y_id::SIDEBAR_HEADING);
     let content = painted(&mut cx, a11y_id::CONTENT);
-    let toy = painted(&mut cx, a11y_id::TOY);
     let status_bar = painted(&mut cx, a11y_id::STATUS_BAR);
     let daemon_status = painted(&mut cx, a11y_id::DAEMON_STATUS);
 
-    // Spec §4.1: sidebar on the left, content to its right, status bar across the bottom.
+    // Spec §3.1: sidebar on the left, content to its right, status bar across the bottom.
     assert_eq!(sidebar.left(), px(0.));
     assert_eq!(sidebar.top(), px(0.));
     assert_eq!(content.left(), sidebar.right());
@@ -132,9 +128,7 @@ fn shell_regions_follow_the_default_layout(cx: &mut TestAppContext) {
     // The heading sits inside the sidebar, the daemon status inside the status bar.
     assert!(sidebar.contains(&heading.origin), "{heading:?} not in {sidebar:?}");
     assert!(status_bar.contains(&daemon_status.origin), "{daemon_status:?} not in {status_bar:?}");
-    // The toy resource sits inside the content region, and the status at the right end of
-    // the status bar.
-    assert!(content.contains(&toy.origin), "{toy:?} not in {content:?}");
+    // The status sits at the right end of the status bar.
     assert!(daemon_status.right() <= status_bar.right());
     assert!(daemon_status.left() > sidebar.right(), "the short status is right-aligned");
 }
@@ -164,12 +158,12 @@ fn window_is_titled_console(cx: &mut TestAppContext) {
     let title = options.titlebar.and_then(|titlebar| titlebar.title);
     assert_eq!(title.as_deref(), Some("Console"));
 
-    // STATUS F-5: the title of the window that was really opened.
+    // The title of the window that was really opened.
     let (_window, mut cx) = open(cx, &offline());
     assert_eq!(cx.window_title().as_deref(), Some("Console"));
 }
 
-/// STATUS F-25: the window takes the keyboard focus only when the options say so. That is
+/// The window takes the keyboard focus only when the options say so. That is
 /// all `activate` decides: a user who asks for no focus does not get the window moved.
 #[gpui::test]
 fn the_window_asks_for_the_focus_only_when_activated(cx: &mut TestAppContext) {
@@ -258,13 +252,13 @@ fn test_platform_builds_no_accessibility_tree(cx: &mut TestAppContext) {
     let (enabled, active, tree) = cx.update(|window, _| {
         (window.is_a11y_enabled(), window.is_a11y_active(), window.debug_a11y_tree_json())
     });
-    assert!(enabled, "Console must not opt out of accessibility (spec §7.5)");
+    assert!(enabled, "Console must not opt out of accessibility (spec §8.5)");
     assert!(!active, "the test platform activated accessibility: assert on the real tree now");
     assert_eq!(tree, None);
 }
 
-/// Spec §4.5: closing a window never terminates a resource. An offline window has no
-/// connection either, so closing it only removes the window. (`daemon.rs` closes a connected
+/// Spec §3.10: closing a window never ends a kernel session or any process. An offline window
+/// has no connection either, so closing it only removes the window. (`daemon.rs` closes a connected
 /// one.)
 #[gpui::test]
 fn closing_the_window_only_removes_the_window(cx: &mut TestAppContext) {

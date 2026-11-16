@@ -1,16 +1,17 @@
-//! How to connect (spec §6.7 "Start and discovery").
+//! How to connect (spec §6.8 "Start and discovery").
 
 use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use console_protocol::{Channel, pb};
+use console_protocol::Channel;
+use console_protocol::common::handshake::ClientKind;
 
 use crate::start::DAEMON_PROGRAM_NAME;
 
-/// Whether [`Client::connect`](crate::Client::connect) may start the daemon (spec §6.7: "The
-/// GUI or CLI starts it on demand when the socket is absent").
+/// Whether [`Client::connect`](crate::Client::connect) may start the daemon (spec §6.8: "The
+/// GUI, the CLI, or a session host that lost its daemon starts one on demand").
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Autostart {
     /// Fail with [`ClientError::NotRunning`](crate::ClientError::NotRunning) when no daemon
@@ -48,10 +49,10 @@ impl Autostart {
 /// What [`Client::connect`](crate::Client::connect) needs to know.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientOptions {
-    /// The release channel whose daemon to reach (spec §6.7).
+    /// The release channel whose daemon to reach (spec §6.8).
     pub channel: Channel,
-    /// What kind of client this is; sent in the handshake (spec §6.5).
-    pub client_kind: pb::ClientKind,
+    /// What kind of client this is; sent in the handshake (spec §7.2).
+    pub client_kind: ClientKind,
     /// This client's version string; sent in the handshake for diagnostics.
     pub client_version: String,
     /// Whether the daemon may be started when it is absent.
@@ -63,7 +64,7 @@ pub struct ClientOptions {
 impl ClientOptions {
     /// Options with this crate's version, no autostart, and a 10 s connect timeout.
     #[must_use]
-    pub fn new(channel: Channel, client_kind: pb::ClientKind) -> Self {
+    pub fn new(channel: Channel, client_kind: ClientKind) -> Self {
         Self {
             channel,
             client_kind,
@@ -75,7 +76,7 @@ impl ClientOptions {
 }
 
 /// Where the daemon binary of this install is expected: next to the current executable
-/// (spec §6.7: binaries of one version are installed together at a versioned path).
+/// (spec §6.8: "Binaries are installed at versioned paths").
 pub fn default_daemon_program() -> io::Result<PathBuf> {
     let exe = std::env::current_exe()?;
     let dir = exe
@@ -103,7 +104,7 @@ mod tests {
 
     #[test]
     fn default_options_never_start_a_daemon() {
-        let options = ClientOptions::new(Channel::dev(), pb::ClientKind::Cli);
+        let options = ClientOptions::new(Channel::dev(), ClientKind::Cli);
         assert_eq!(options.autostart, Autostart::Never);
         assert_eq!(options.connect_timeout, Duration::from_secs(10));
         assert!(!options.client_version.is_empty());

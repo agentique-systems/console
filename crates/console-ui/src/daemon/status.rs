@@ -1,17 +1,16 @@
-//! The connection status and the text it is shown as (spec §4.1, §7.5, §13.2).
+//! The connection status and the text it is shown as (spec §3.1, §8.5, §12.2).
 //!
 //! Everything a window says about its daemon is plain text: the status is never a colour
-//! alone (spec §7.5), and the same string is drawn and given to assistive technology.
+//! alone (spec §8.5 "no colour-only status"), and the same string is drawn and given to
+//! assistive technology.
 //!
 //! Some of that text comes from outside this process: the daemon's version string, the
-//! message of an error it sent, the text of an operating-system error. Spec §13.2 treats such
-//! strings as data. They are shown through [`display_line`]: one line, bounded in columns and
-//! bytes, with control characters, bidirectional controls and other invisible characters
-//! replaced by visible marks. Nothing in them is interpreted.
+//! message of an error it sent, the text of an operating-system error. Such strings are data
+//! (spec §12.1: what a peer reports is untrusted). They are shown through [`display_line`]:
+//! one line, bounded in columns and bytes, with control characters, bidirectional controls and
+//! other invisible characters replaced by visible marks. Nothing in them is interpreted.
 
 use crate::blocks::{TRUNCATION_MARK, display_command};
-
-use super::toy::ToyState;
 
 /// Columns of the daemon's version string that are shown.
 pub const VERSION_MAX_COLS: usize = 40;
@@ -24,15 +23,10 @@ pub const DETAIL_MAX_COLS: usize = 240;
 /// it could not be shown anyway.
 const SCAN_BYTES: usize = 4096;
 
-/// What a window shows when the daemon it started could not be detached from the program that
-/// started the window (spec §6.7; `console_client::SpawnMethod::InsideJob`).
-pub const INSIDE_JOB_WARNING: &str = "Warning: the daemon runs inside the job of the program \
-    that started Console and stops, with everything it runs, when that program closes.";
-
-/// Text from outside this process as one line of at most `max_cols` terminal columns
-/// (spec §13.2: "sanitised, length-limited, never interpreted").
+/// Text from outside this process as one line of at most `max_cols` terminal columns: shown,
+/// bounded, never interpreted.
 ///
-/// The work is done by [`display_command`], which the block chrome uses for command text:
+/// The work is done by [`display_command`], which the cell chrome uses for command text:
 /// invisible and control characters become marks such as `⟨U+202E⟩`, a line that is too long
 /// ends with `…`, and a line is bounded in bytes as well as in columns. Only the first line is
 /// shown; if more follows, the line ends with `…` too. The function is idempotent, so a text
@@ -55,10 +49,11 @@ pub fn display_line(text: &str, max_cols: usize) -> String {
     display_command(&line, 1, max_cols).lines.into_iter().next().unwrap_or_default()
 }
 
-/// The GUI's view of its connection to the daemon, shown in the status bar (spec §4.1).
+/// The GUI's view of its connection to the daemon, shown in the status bar (spec §3.1
+/// "Daemon: connected").
 ///
 /// The status is always shown as text ([`DaemonStatus::label`]), never by colour alone
-/// (spec §7.5).
+/// (spec §8.5).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DaemonStatus {
     /// The window was started without a daemon connection (`console --no-daemon`). Nothing
@@ -72,12 +67,10 @@ pub enum DaemonStatus {
         /// The number of the attempt in progress, from 1.
         attempt: u32,
     },
-    /// Connected: the handshake is complete (spec §6.5).
+    /// Connected: the handshake is complete (spec §7.2).
     Connected {
         /// The daemon's version string, from its `HelloAck`. Untrusted text.
         version: String,
-        /// The daemon's process ID.
-        pid: u32,
     },
     /// Not connected: an attempt failed or the connection was lost. The next attempt is being
     /// made or waited for (see [`reconnect_delay`](super::reconnect_delay)).
@@ -88,8 +81,8 @@ pub enum DaemonStatus {
         /// operating system: untrusted text.
         last_error: String,
     },
-    /// A daemon answers, but it speaks no protocol version this window speaks (spec §6.5
-    /// "Handshake", §6.7 "Version skew"). The worker looks again only rarely.
+    /// A daemon answers, but it speaks no protocol version this window speaks (spec §6.8
+    /// "Version skew", §7.2). The worker looks again only rarely.
     Incompatible {
         /// Which side is older, as far as that is known, and the versions involved.
         detail: String,
@@ -100,8 +93,8 @@ impl DaemonStatus {
     /// The status after a completed handshake. The version string is bounded here, so that the
     /// stored status is small whatever the daemon sent.
     #[must_use]
-    pub fn connected(version: &str, pid: u32) -> Self {
-        Self::Connected { version: display_line(version, VERSION_MAX_COLS), pid }
+    pub fn connected(version: &str) -> Self {
+        Self::Connected { version: display_line(version, VERSION_MAX_COLS) }
     }
 
     /// The status after failure number `attempt` in a row. The error text is bounded here.
@@ -122,7 +115,7 @@ impl DaemonStatus {
         matches!(self, Self::Connected { .. })
     }
 
-    /// The text shown in the status bar and announced by assistive technology (spec §7.5).
+    /// The text shown in the status bar and announced by assistive technology (spec §8.5).
     ///
     /// Every string that may come from the daemon passes through [`display_line`] here as
     /// well, whoever built the status: the label never contains a control character and is
@@ -133,12 +126,12 @@ impl DaemonStatus {
             Self::Offline => "Daemon: offline".to_owned(),
             Self::Connecting { attempt: 0 | 1 } => "Daemon: connecting".to_owned(),
             Self::Connecting { attempt } => format!("Daemon: connecting (attempt {attempt})"),
-            Self::Connected { version, pid } => {
+            Self::Connected { version } => {
                 let version = display_line(version, VERSION_MAX_COLS);
                 if version.is_empty() {
-                    format!("Daemon: connected (version unknown, PID {pid})")
+                    "Daemon: connected (version unknown)".to_owned()
                 } else {
-                    format!("Daemon: connected (version {version}, PID {pid})")
+                    format!("Daemon: connected (version {version})")
                 }
             }
             Self::Reconnecting { attempt, last_error } => {
@@ -156,28 +149,8 @@ impl DaemonStatus {
     }
 }
 
-/// The text shown for the toy resource: its value and sequence number (spec §6.5).
-///
-/// `live` says whether a subscription keeps the copy current. While none does (the connection
-/// is down, or it is up again and the subscription is not answered yet), the last value the
-/// window saw is marked as such: a copy of daemon state is never shown as if it were live
-/// (spec §7.1).
-#[must_use]
-pub fn toy_label(toy: Option<&ToyState>, live: bool) -> String {
-    match toy {
-        None => "Toy resource: none".to_owned(),
-        Some(toy) if live => {
-            format!("Toy resource: value {}, sequence {}", toy.value, toy.seq)
-        }
-        Some(toy) => {
-            format!("Toy resource: value {}, sequence {} (last known)", toy.value, toy.seq)
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use console_domain::ResourceId;
     use unicode_width::UnicodeWidthStr;
 
     use super::*;
@@ -187,7 +160,7 @@ mod tests {
         let labels = [
             DaemonStatus::Offline.label(),
             DaemonStatus::Connecting { attempt: 1 }.label(),
-            DaemonStatus::connected("0.1.0", 4242).label(),
+            DaemonStatus::connected("0.1.0").label(),
             DaemonStatus::reconnecting(3, "the daemon closed the connection").label(),
             DaemonStatus::incompatible("The daemon is older than this window.").label(),
         ];
@@ -196,22 +169,19 @@ mod tests {
             [
                 "Daemon: offline",
                 "Daemon: connecting",
-                "Daemon: connected (version 0.1.0, PID 4242)",
+                "Daemon: connected (version 0.1.0)",
                 "Daemon: disconnected, reconnecting (attempt 3): the daemon closed the connection",
                 "Daemon: incompatible. The daemon is older than this window.",
             ]
         );
-        // No state is told apart from another by anything but its text (spec §7.5).
+        // No state is told apart from another by anything but its text (spec §8.5).
         let unique: std::collections::BTreeSet<&String> = labels.iter().collect();
         assert_eq!(unique.len(), labels.len());
     }
 
     #[test]
     fn missing_details_are_said_not_left_blank() {
-        assert_eq!(
-            DaemonStatus::connected("", 7).label(),
-            "Daemon: connected (version unknown, PID 7)"
-        );
+        assert_eq!(DaemonStatus::connected("").label(), "Daemon: connected (version unknown)");
         assert_eq!(
             DaemonStatus::reconnecting(1, "").label(),
             "Daemon: disconnected, reconnecting (attempt 1)"
@@ -224,7 +194,7 @@ mod tests {
 
     #[test]
     fn only_a_completed_handshake_counts_as_connected() {
-        assert!(DaemonStatus::connected("1", 1).is_connected());
+        assert!(DaemonStatus::connected("1").is_connected());
         for status in [
             DaemonStatus::Offline,
             DaemonStatus::Connecting { attempt: 1 },
@@ -235,17 +205,17 @@ mod tests {
         }
     }
 
-    /// Spec §13.2: strings from the daemon are data. An escape sequence, a line break that
-    /// would forge a second status, and a bidirectional override all end up visible and inert.
+    /// Strings from the daemon are data. An escape sequence, a line break that would forge a
+    /// second status, and a bidirectional override all end up visible and inert.
     #[test]
     fn strings_from_the_daemon_are_sanitised() {
-        let hostile = "1.0\u{1b}[31m\u{202e}evil\r\nDaemon: connected (version 9, PID 1)";
+        let hostile = "1.0\u{1b}[31m\u{202e}evil\r\nDaemon: connected (version 9)";
         // Built by hand, as a connector that does not bound its strings would.
         let statuses = [
-            DaemonStatus::Connected { version: hostile.to_owned(), pid: 1 },
+            DaemonStatus::Connected { version: hostile.to_owned() },
             DaemonStatus::Reconnecting { attempt: 1, last_error: hostile.to_owned() },
             DaemonStatus::Incompatible { detail: hostile.to_owned() },
-            DaemonStatus::connected(hostile, 1),
+            DaemonStatus::connected(hostile),
             DaemonStatus::reconnecting(1, hostile),
             DaemonStatus::incompatible(hostile),
         ];
@@ -254,7 +224,7 @@ mod tests {
             assert!(!label.chars().any(char::is_control), "{label:?}");
             assert!(!label.contains('\u{202e}'), "{label:?}");
             assert!(label.contains("⟨U+001B⟩[31m⟨U+202E⟩evil"), "{label:?}");
-            assert!(!label.contains("PID 1)") || matches!(status, DaemonStatus::Connected { .. }));
+            assert!(!label.contains("(version 9)"), "a second status was forged: {label:?}");
             assert_eq!(label.lines().count(), 1, "{label:?}");
         }
     }
@@ -262,20 +232,20 @@ mod tests {
     #[test]
     fn strings_from_the_daemon_are_bounded() {
         let huge = "v".repeat(4 << 20);
-        let stored = DaemonStatus::connected(&huge, 1);
-        let DaemonStatus::Connected { version, .. } = &stored else { panic!("not connected") };
+        let stored = DaemonStatus::connected(&huge);
+        let DaemonStatus::Connected { version } = &stored else { panic!("not connected") };
         assert_eq!(version.width(), VERSION_MAX_COLS);
         assert!(version.ends_with(TRUNCATION_MARK));
 
         let by_hand = [
-            DaemonStatus::Connected { version: huge.clone(), pid: 1 },
+            DaemonStatus::Connected { version: huge.clone() },
             DaemonStatus::Reconnecting { attempt: 1, last_error: huge.clone() },
             DaemonStatus::Incompatible { detail: huge.clone() },
         ];
         for status in by_hand {
             let label = status.label();
             assert!(label.width() <= DETAIL_MAX_COLS + 64, "{} columns", label.width());
-            assert!(label.ends_with(TRUNCATION_MARK) || label.ends_with(", PID 1)"), "{label:?}");
+            assert!(label.ends_with(TRUNCATION_MARK) || label.ends_with("…)"), "{label:?}");
         }
 
         // Wide characters and stacked marks are bounded in bytes as well as in columns.
@@ -320,22 +290,5 @@ mod tests {
                 assert!(once.width() <= max_cols, "{text:?} at {max_cols}: {once:?}");
             }
         }
-    }
-
-    #[test]
-    fn the_toy_text_shows_value_and_sequence_number() {
-        let toy = ToyState { resource: ResourceId::new(), value: 41, seq: 7 };
-        assert_eq!(toy_label(Some(&toy), true), "Toy resource: value 41, sequence 7");
-        assert_eq!(toy_label(None, true), "Toy resource: none");
-        assert_eq!(toy_label(None, false), "Toy resource: none");
-        // A value that is not live says so.
-        assert_eq!(toy_label(Some(&toy), false), "Toy resource: value 41, sequence 7 (last known)");
-    }
-
-    #[test]
-    fn the_warning_is_one_plain_line() {
-        assert!(!INSIDE_JOB_WARNING.contains('\n'));
-        assert!(!INSIDE_JOB_WARNING.contains("  "), "the line continuation left no gap");
-        assert!(INSIDE_JOB_WARNING.starts_with("Warning: "));
     }
 }

@@ -1,11 +1,10 @@
-//! The serving loop: accept, idle exit, and shutdown (spec §6.7 "Start and discovery").
+//! The serving loop: accept, idle exit, and shutdown (spec §6.1, §6.8 "Start and discovery").
 //!
 //! One task waits for whichever comes first: a connection, the idle deadline, a stop request,
-//! or a console control event. Nothing in it polls. The idle exit is a single sleep until the
-//! deadline that the hub publishes, re-armed whenever the hub changes it, so an idle daemon
-//! has one timer and wakes once (spec §2.4 M-07: daemon timer wakeups ≤ 1 Hz).
+//! or a stop request from the operating system. Nothing in it polls. The idle exit is a single
+//! sleep until the deadline that the hub publishes, re-armed whenever the hub changes it, so an
+//! idle daemon has one timer and wakes once (spec §1.5 M-09: no timer wakeups above 1 Hz).
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use console_platform::ipc::Listener;
@@ -28,25 +27,11 @@ async fn sleep_until_deadline(deadline: Option<Instant>) {
     }
 }
 
-/// Starts the pump: the session states that the session workers report reach the hub
-/// through it, on the runtime thread; no worker ever takes the hub's lock. It sleeps until a
-/// worker reports something (spec §2.4 M-07: nothing polls).
-pub fn spawn_pump(hub: &SharedHub) -> tokio::task::JoinHandle<()> {
-    let events = lock(hub).sessions().events();
-    let hub = Arc::clone(hub);
-    tokio::spawn(async move {
-        loop {
-            events.wait().await;
-            lock(&hub).session_events();
-        }
-    })
-}
-
 /// Serves `listener` until the daemon stops, and returns why it stopped.
 ///
 /// On the way out the endpoint is closed first, so no new client can arrive; then every
 /// connection gets [`Limits::flush_timeout`](crate::hub::Limits::flush_timeout) to receive
-/// what is already queued for it, such as the reply to `DaemonStop`.
+/// what is already queued for it, such as the reply to `stop_daemon`.
 ///
 /// `control` is only asked for its stop requests here. Telling it that the shutdown has
 /// finished ([`ControlEvents::shutdown_finished`]) is the caller's job, after it has released
@@ -60,7 +45,6 @@ pub async fn serve(
     let HubSignals { mut idle_deadline, mut stop } = signals;
     let limits = lock(&hub).limits().clone();
     let mut connections = JoinSet::new();
-    let pump = spawn_pump(&hub);
     // Created once and kept across iterations: a request that arrives while another branch
     // is being handled must not be lost.
     let mut control = control.stop_requested();
@@ -79,7 +63,7 @@ pub async fn serve(
                     match ConnSlot::open(&hub) {
                         Some(slot) => {
                             // Without it a kicked peer that never reads keeps its handle
-                            // until it reads or closes (F-46); the connection still works.
+                            // until it reads or closes; the connection still works.
                             let abort = match connection.abort_handle() {
                                 Ok(abort) => Some(abort),
                                 Err(error) => {
@@ -113,7 +97,7 @@ pub async fn serve(
             Ok(()) = idle_deadline.changed() => {}
             () = sleep_until_deadline(deadline) => {
                 if lock(&hub).try_idle_exit() {
-                    tracing::info!("no client and no live resource: exiting idle");
+                    tracing::info!("{}", crate::log_message::IDLE_EXIT);
                 }
             }
             Ok(()) = stop.changed() => {}
@@ -121,12 +105,12 @@ pub async fn serve(
                 control_armed = false;
                 match requested {
                     Ok(()) => {
-                        tracing::info!("console control event: stopping");
+                        tracing::info!("stop request from the operating system: stopping");
                         lock(&hub).request_stop(StopReason::ControlEvent);
                     }
                     Err(error) => tracing::warn!(
                         error = %sanitized(&error),
-                        "console control events are unavailable"
+                        "stop requests from the operating system are unavailable"
                     ),
                 }
             }
@@ -140,8 +124,6 @@ pub async fn serve(
         tracing::warn!("some connections did not close in time; dropping them");
     }
     connections.shutdown().await;
-    pump.abort();
-    let _ = pump.await;
     reason
 }
 
@@ -151,11 +133,11 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use console_platform::ipc::{self, Connection, FrameReader, FrameWriter};
-    use console_protocol::handshake::hello;
-    use console_protocol::version::CLIENT_SUPPORTED;
-    use console_protocol::{Channel, FrameCodec, pb};
-    use pb::client_frame::Body as Request;
-    use pb::server_frame::Body as Reply;
+    use console_protocol::Channel;
+    use console_protocol::client::{CLIENT_SUPPORTED, OperationId, pb};
+    use console_protocol::common::codec;
+    use console_protocol::common::handshake::{ClientKind, DaemonInstanceId, hello};
+    use console_protocol::common::pb as common_pb;
     use tokio::io::{ReadHalf, WriteHalf};
     use tokio::sync::oneshot;
     use tokio::task::JoinHandle;
@@ -163,6 +145,9 @@ mod tests {
     use super::*;
     use crate::control::{NoControlEvents, StopRequested};
     use crate::hub::{Hub, Identity, Limits};
+
+    type Request = pb::client_message::Body;
+    type Reply = pb::server_message::Body;
 
     /// Generous: the machine may be busy building.
     const STEP: Duration = Duration::from_secs(20);
@@ -191,6 +176,15 @@ mod tests {
         }
     }
 
+    fn identity(channel: &Channel) -> Identity {
+        Identity {
+            version: "0.0.0".into(),
+            channel: channel.clone(),
+            pid: std::process::id(),
+            instance: DaemonInstanceId::from_bytes([1; 16]),
+        }
+    }
+
     fn start(
         channel: &Channel,
         idle_exit: Option<Duration>,
@@ -205,14 +199,7 @@ mod tests {
         idle_exit: Option<Duration>,
         mut control: Box<dyn ControlEvents>,
     ) -> (SharedHub, JoinHandle<StopReason>) {
-        let identity = Identity {
-            version: "0.0.0".into(),
-            channel: channel.clone(),
-            pid: std::process::id(),
-            instance_id: [1; 16],
-        };
-        let (hub, signals) =
-            Hub::new(identity, limits, idle_exit, crate::sessions::test_sessions());
+        let (hub, signals) = Hub::new(identity(channel), limits, idle_exit);
         let hub = Arc::new(Mutex::new(hub));
         let listener = Listener::bind(channel).expect("bind");
         let serving = Arc::clone(&hub);
@@ -241,11 +228,11 @@ mod tests {
             let connection = timeout(STEP, ipc::connect(channel)).await.unwrap().expect("connect");
             let (read_half, write_half) = tokio::io::split(connection);
             let mut peer = Peer {
-                reader: FrameReader::new(read_half, FrameCodec::new()),
-                writer: FrameWriter::new(write_half, FrameCodec::new()),
+                reader: FrameReader::new(read_half, codec()),
+                writer: FrameWriter::new(write_half, codec()),
                 next_request: 1,
             };
-            let hello = hello(pb::ClientKind::Cli, "0.0.1", CLIENT_SUPPORTED, &[]);
+            let hello = hello(ClientKind::Cli, "0.0.1", CLIENT_SUPPORTED, &[]);
             let ack = peer.call(Request::Hello(hello)).await;
             assert!(matches!(ack, Reply::HelloAck(_)), "unexpected handshake reply {ack:?}");
             peer
@@ -254,9 +241,14 @@ mod tests {
         async fn call(&mut self, body: Request) -> Reply {
             let request_id = self.next_request;
             self.next_request += 1;
-            let frame = pb::ClientFrame { request_id, operation_id: Vec::new(), body: Some(body) };
+            let operation_id = if console_protocol::client::is_mutating(&body) {
+                OperationId::new().to_bytes().to_vec()
+            } else {
+                Vec::new()
+            };
+            let frame = pb::ClientMessage { request_id, operation_id, body: Some(body) };
             self.writer.write(&frame).await.expect("write");
-            let reply = timeout(STEP, self.reader.read::<pb::ServerFrame>())
+            let reply = timeout(STEP, self.reader.read::<pb::ServerMessage>())
                 .await
                 .expect("reply in time")
                 .expect("read")
@@ -265,10 +257,26 @@ mod tests {
             reply.body.expect("a reply has a body")
         }
 
+        async fn clients(&mut self) -> u32 {
+            match self.call(Request::DaemonStatus(pb::DaemonStatus {})).await {
+                Reply::DaemonStatus(status) => status.clients,
+                other => panic!("unexpected reply {other:?}"),
+            }
+        }
+
+        async fn stop(&mut self) {
+            let reply = self.call(Request::StopDaemon(pb::StopDaemon { force: false })).await;
+            assert_eq!(
+                reply,
+                Reply::DaemonStopping(pb::DaemonStopping { ending_kernels: Vec::new() })
+            );
+        }
+
         /// Waits for the daemon to close the connection.
         async fn closed(&mut self) {
-            let end =
-                timeout(STEP, self.reader.read::<pb::ServerFrame>()).await.expect("closed in time");
+            let end = timeout(STEP, self.reader.read::<pb::ServerMessage>())
+                .await
+                .expect("closed in time");
             assert!(matches!(end, Ok(None)), "expected the end of the stream, got {end:?}");
         }
     }
@@ -277,14 +285,10 @@ mod tests {
     async fn a_control_event_stops_the_daemon_and_closes_its_connections() {
         let channel = unique_channel("ctl");
         let (trigger, fired) = oneshot::channel();
-        let (hub, task) = start(&channel, None, Manual::new(fired));
+        let (_hub, task) = start(&channel, None, Manual::new(fired));
 
         let mut peer = Peer::connect(&channel).await;
-        // A live resource does not hold a control event back: it is a forced stop.
-        let created =
-            peer.call(Request::ToyCreate(pb::ToyCreateRequest { tick_interval_ms: 0 })).await;
-        assert!(matches!(created, Reply::ToyCreate(_)));
-        assert_eq!(lock(&hub).resource_count(), 1);
+        assert_eq!(peer.clients().await, 1);
 
         trigger.send(()).unwrap();
         peer.closed().await;
@@ -300,18 +304,16 @@ mod tests {
         drop(trigger);
 
         let mut peer = Peer::connect(&channel).await;
-        let pong = peer.call(Request::Ping(pb::PingRequest { nonce: 3 })).await;
-        assert_eq!(pong, Reply::Ping(pb::PingResponse { nonce: 3 }));
+        assert_eq!(peer.clients().await, 1);
         assert!(!task.is_finished());
 
-        let stopped = peer.call(Request::DaemonStop(pb::DaemonStopRequest { force: false })).await;
-        assert_eq!(stopped, Reply::DaemonStop(pb::DaemonStopResponse {}));
+        peer.stop().await;
         peer.closed().await;
         assert_eq!(timeout(STEP, task).await.unwrap().unwrap(), StopReason::Requested);
     }
 
     #[tokio::test]
-    async fn the_daemon_exits_idle_only_when_nothing_is_attached() {
+    async fn the_daemon_exits_idle_only_when_no_client_is_connected() {
         let channel = unique_channel("idle");
         let idle = Duration::from_millis(500);
         let (hub, task) = start(&channel, Some(idle), Box::new(NoControlEvents));
@@ -320,27 +322,12 @@ mod tests {
         let mut peer = Peer::connect(&channel).await;
         tokio::time::sleep(idle * 4).await;
         assert!(!task.is_finished(), "exited with a client connected");
+        assert_eq!(peer.clients().await, 1);
 
-        // So does a resource without any client.
-        let created =
-            peer.call(Request::ToyCreate(pb::ToyCreateRequest { tick_interval_ms: 0 })).await;
-        let Reply::ToyCreate(created) = created else { panic!("unexpected reply {created:?}") };
-        drop(peer);
-        tokio::time::sleep(idle * 4).await;
-        assert!(!task.is_finished(), "exited with a live resource");
-        // One lock at a time: the mutex is not reentrant.
-        let clients = lock(&hub).client_count();
-        let resources = lock(&hub).resource_count();
-        assert_eq!((clients, resources), (0, 1));
-
-        // Without both, it exits by itself.
-        let mut peer = Peer::connect(&channel).await;
-        let destroyed = peer
-            .call(Request::ToyDestroy(pb::ToyDestroyRequest { resource_id: created.resource_id }))
-            .await;
-        assert!(matches!(destroyed, Reply::ToyDestroy(_)));
+        // Without one, it exits by itself.
         drop(peer);
         assert_eq!(timeout(STEP, task).await.unwrap().unwrap(), StopReason::Idle);
+        assert_eq!(lock(&hub).connection_count(), 0);
 
         // The endpoint is gone with it.
         assert!(matches!(ipc::connect(&channel).await, Err(ipc::IpcError::NotRunning)));
@@ -358,26 +345,24 @@ mod tests {
 
         for _ in 0..3 {
             let connection = timeout(STEP, ipc::connect(&channel)).await.unwrap().expect("connect");
-            let mut reader = FrameReader::new(connection, FrameCodec::new());
-            let refusal = timeout(STEP, reader.read::<pb::ServerFrame>())
+            let mut reader = FrameReader::new(connection, codec());
+            let refusal = timeout(STEP, reader.read::<pb::ServerMessage>())
                 .await
                 .expect("refused in time")
                 .expect("read")
                 .expect("a typed refusal before the close");
             assert_eq!(refusal.request_id, 0);
             assert!(
-                matches!(&refusal.body, Some(Reply::Error(e)) if e.code == pb::ErrorCode::QuotaExceeded as i32),
+                matches!(&refusal.body, Some(Reply::Error(e)) if e.code == common_pb::ErrorCode::QuotaExceeded as i32),
                 "{refusal:?}"
             );
             let end =
-                timeout(STEP, reader.read::<pb::ServerFrame>()).await.expect("closed in time");
+                timeout(STEP, reader.read::<pb::ServerMessage>()).await.expect("closed in time");
             assert!(matches!(end, Ok(None)), "expected the end of the stream, got {end:?}");
         }
 
-        let pong = |nonce| Reply::Ping(pb::PingResponse { nonce });
-        assert_eq!(first.call(Request::Ping(pb::PingRequest { nonce: 1 })).await, pong(1));
-        assert_eq!(second.call(Request::Ping(pb::PingRequest { nonce: 2 })).await, pong(2));
-        assert_eq!(lock(&hub).client_count(), 2);
+        assert_eq!(first.clients().await, 2);
+        assert_eq!(second.clients().await, 2);
         assert!(!task.is_finished());
 
         // A place that becomes free is given to the next connection.
@@ -387,10 +372,9 @@ mod tests {
         })
         .await;
         let mut third = Peer::connect(&channel).await;
-        assert_eq!(third.call(Request::Ping(pb::PingRequest { nonce: 3 })).await, pong(3));
+        assert_eq!(third.clients().await, 2);
 
-        let stop = Request::DaemonStop(pb::DaemonStopRequest { force: false });
-        assert_eq!(first.call(stop).await, Reply::DaemonStop(pb::DaemonStopResponse {}));
+        first.stop().await;
         assert_eq!(timeout(STEP, task).await.unwrap().unwrap(), StopReason::Requested);
     }
 
@@ -400,14 +384,7 @@ mod tests {
     #[tokio::test]
     async fn a_blocking_stop_callback_is_released_only_when_the_shutdown_has_finished() {
         let channel = unique_channel("bridge");
-        let identity = Identity {
-            version: "0.0.0".into(),
-            channel: channel.clone(),
-            pid: std::process::id(),
-            instance_id: [1; 16],
-        };
-        let (hub, signals) =
-            Hub::new(identity, Limits::default(), None, crate::sessions::test_sessions());
+        let (hub, signals) = Hub::new(identity(&channel), Limits::default(), None);
         let hub = Arc::new(Mutex::new(hub));
         let listener = Listener::bind(&channel).expect("bind");
         let (sink, mut events) = crate::control::bridge();

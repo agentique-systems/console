@@ -1,5 +1,5 @@
-//! Real `consoled` processes for a test, each on a channel and in a data directory of its own
-//! (spec §6.7, §14.1 "Multiplexer", §14.3 Spike C).
+//! Real `consoled` processes for a test, each on a channel and in a private data directory of
+//! its own (spec §6.8, §15.1 "Platform adapter contract tests").
 //!
 //! # Who stops what
 //!
@@ -9,18 +9,28 @@
 //!   here and survives the test process. (On Windows a client inside a job that forbids
 //!   breakaway, as cargo's is, is refused with `SpawnError::BreakawayRefused` and starts
 //!   nothing; the scenarios say so with a visible `SKIP:`.) The harness stops it by request,
-//!   `DaemonStop { force }` over its own unique channel, on every exit path, and then requires
+//!   `stop_daemon { force }` over its own unique channel, on every exit path, and then requires
 //!   the channel's instance lock to be free. It is never killed by process ID or by name.
-//!   Second net: it runs with a short `--idle-exit-secs`. Third net, for the daemon that
-//!   holds a live resource and therefore never becomes idle: a marker file per channel that
-//!   the next run (and `it-client sweep`) uses to ask a leftover daemon to stop. A marker is
+//!   Second net: it runs with a short `--idle-exit-secs`. Third net, for a daemon that keeps a
+//!   client and therefore never becomes idle: a marker file per channel that the next run (and
+//!   `it-client sweep`) uses to ask a leftover daemon to stop. A marker is
 //!   locked by its owner before it becomes visible under its name, and a sweep contacts a
 //!   channel only when the marker's name has the exact shape of a harness channel
 //!   (`t-<tag>-<pid>-<n>`) and its lock is free.
-//! * A scenario that must **crash** a detached daemon first pins the process
+//! * A detached daemon may be **watched**: [`DaemonHarness::adopt_daemon`] pins the process
 //!   (`console_platform::process::ProcessHandle`) and proves through the pinned handle which
-//!   process it is ([`DaemonHarness::adopt_daemon`], see [`os::prove_identity`]); then it ends
-//!   it through that handle. Without the proof nothing is killed and the call fails.
+//!   process it is (see [`os::prove_identity`]), so the harness can see it exit and with which
+//!   code. A pinned detached daemon is never ended through its handle: its process ID came
+//!   from the daemon's log, and a process is ended only through a handle the test got when it
+//!   created the process (COMMON.md). A scenario that must **crash** a daemon starts it as a
+//!   child.
+//!
+//! # Data directories
+//!
+//! The daemon keeps its runtime directory under its `--data-dir` and refuses one whose parent
+//! others may write to (ADR-019); a temporary directory with default permissions can be such a
+//! parent on Linux. So the data directory of a harness is a private directory inside the
+//! temporary one.
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
@@ -35,7 +45,8 @@ use console_platform::dirs::Dirs;
 use console_platform::instance::InstanceLock;
 use console_platform::process::{EXIT_CODE_UNKNOWN, ProcessHandle};
 use console_platform::spawn::SpawnError;
-use console_protocol::{Channel, pb};
+use console_protocol::Channel;
+use console_protocol::common::handshake::ClientKind;
 
 use crate::os::{self, ProcStats, Stamp};
 use crate::script::{ClientProcess, ClientScript};
@@ -180,7 +191,7 @@ fn canonical_u32(text: &str) -> bool {
 /// The channel a marker file name stands for, if and only if the name has the exact shape of
 /// a channel that [`unique_channel`] makes: `t-<tag>-<pid>-<n>`, with a tag of 1 to 8
 /// characters of `a-z0-9` and two decimal numbers. Every other name is refused, so that a
-/// stray file can never make the sweep send `DaemonStop` to a daemon that is not a test's.
+/// stray file can never make the sweep send `stop_daemon` to a daemon that is not a test's.
 #[must_use]
 pub fn harness_channel(name: &str) -> Option<Channel> {
     if NEVER_SWEPT.contains(&name) || !name.starts_with("t-") {
@@ -276,21 +287,21 @@ enum Asked {
     StillRunning,
 }
 
-/// Sends `DaemonStop { force }` to the daemon on `channel`, if one serves it.
+/// Sends `stop_daemon { force }` to the daemon on `channel`, if one serves it.
 fn stop_by_request(channel: &Channel, data_dir: &str) -> Asked {
-    let options = ClientOptions::new(channel.clone(), pb::ClientKind::Cli);
+    let options = ClientOptions::new(channel.clone(), ClientKind::Cli);
     match Client::connect(&options) {
         Err(ClientError::NotRunning) => Asked::NotRunning,
         Ok(client) => {
-            let pid = client.daemon().pid;
-            let asked = client.daemon_stop(true);
+            let instance = hex(&client.daemon().instance.to_bytes());
+            let asked = client.stop_daemon(true).map(drop);
             drop(client);
             let gone = wait_until(STEP, || {
                 matches!(Client::connect(&options), Err(ClientError::NotRunning))
             });
             eprintln!(
-                "sweep: leftover daemon pid {pid} on channel {channel} (data dir {data_dir}): \
-                 stop request {asked:?}, gone: {gone}"
+                "sweep: leftover daemon instance {instance} on channel {channel} (data dir \
+                 {data_dir}): stop request {asked:?}, gone: {gone}"
             );
             if gone { Asked::Stopped } else { Asked::StillRunning }
         }
@@ -305,7 +316,7 @@ fn stop_by_request(channel: &Channel, data_dir: &str) -> Asked {
 ///
 /// A detached daemon survives its test. Normally the harness stops it; when the test process
 /// itself was killed, nothing did. Such a daemon is reached the only way this crate ever
-/// reaches a daemon it did not spawn: over its own channel, with `DaemonStop { force }`.
+/// reaches a daemon it did not spawn: over its own channel, with `stop_daemon { force }`.
 ///
 /// Only a channel whose marker has the exact name shape of a harness channel
 /// ([`harness_channel`]) is ever contacted, and only when the marker's lock is free, which
@@ -373,6 +384,39 @@ fn remove_stale_draft(path: &Path) {
     }
 }
 
+/// A new temporary directory and a directory inside it that only the current user can use
+/// (`console_platform::fs::create_private_dir_all`), for `--data-dir`. Removing the
+/// temporary directory removes both.
+pub fn private_temp_dir() -> anyhow::Result<(tempfile::TempDir, PathBuf)> {
+    let temp = tempfile::tempdir().context("temporary directory")?;
+    let root = temp.path().join("root");
+    console_platform::fs::create_private_dir_all(&root)
+        .with_context(|| format!("a private directory at {}", root.display()))?;
+    Ok((temp, root))
+}
+
+/// Lowercase hexadecimal digits of `bytes`, as the daemon logs its instance ID.
+#[must_use]
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Every `(pid, instance)` the daemon processes of a log reported in their `LISTENING` line
+/// (`... pid=1234 instance=<32 hex digits> ...`), in order.
+#[must_use]
+pub fn logged_instances(log: &str) -> Vec<(u32, String)> {
+    log.lines()
+        .filter(|line| line.contains(consoled::log_message::LISTENING))
+        .filter_map(|line| {
+            let field = |name: &str| {
+                line.split_whitespace()
+                    .find_map(|field| field.strip_prefix(name).map(str::to_owned))
+            };
+            Some((field("pid=")?.parse().ok()?, field("instance=")?))
+        })
+        .collect()
+}
+
 // --- the harness -------------------------------------------------------------------------------
 
 /// One channel with its data directory and the daemon that serves it, if any.
@@ -392,7 +436,7 @@ pub struct DaemonHarness {
     autostart: bool,
     /// The daemon the harness started directly.
     child: Option<Child>,
-    /// A detached daemon, pinned, whose identity was proven through the pin.
+    /// A detached daemon, pinned to be watched, whose identity was proven through the pin.
     adopted: Option<ProcessHandle>,
     /// Recorded before any daemon could have been autostarted on this channel, and again
     /// whenever the harness saw a daemon die.
@@ -403,8 +447,8 @@ pub struct DaemonHarness {
 
 impl DaemonHarness {
     fn new(tag: &str, idle_exit_secs: u64) -> anyhow::Result<DaemonHarness> {
-        let owned = tempfile::tempdir().context("temporary data directory")?;
-        Self::new_in(tag, idle_exit_secs, owned.path().to_path_buf(), Some(owned))
+        let (owned, root) = private_temp_dir()?;
+        Self::new_in(tag, idle_exit_secs, root, Some(owned))
     }
 
     fn new_in(
@@ -469,7 +513,8 @@ impl DaemonHarness {
     }
 
     /// Like [`DaemonHarness::autostart_idle`], with a data directory that the caller owns:
-    /// the harness neither creates nor removes it. `data_dir` must exist and be absolute.
+    /// the harness neither creates nor removes it. `data_dir` must exist, be absolute, and be
+    /// private to the user ([`private_temp_dir`]).
     pub fn autostart_in(
         tag: &str,
         idle_exit_secs: u64,
@@ -548,13 +593,13 @@ impl DaemonHarness {
 
     /// Options for a client that never starts a daemon.
     #[must_use]
-    pub fn options_no_autostart(&self, kind: pb::ClientKind) -> ClientOptions {
+    pub fn options_no_autostart(&self, kind: ClientKind) -> ClientOptions {
         ClientOptions::new(self.channel.clone(), kind)
     }
 
     /// Options for a client of this harness: with autostart exactly when the harness has it.
     #[must_use]
-    pub fn options(&self, kind: pb::ClientKind) -> ClientOptions {
+    pub fn options(&self, kind: ClientKind) -> ClientOptions {
         let mut options = self.options_no_autostart(kind);
         if self.autostart {
             options.autostart = Autostart::IfAbsent {
@@ -575,14 +620,14 @@ impl DaemonHarness {
 
     /// A client connection in the test process. In an autostart harness it may start the
     /// daemon; [`breakaway_refused`] tells when that start was refused.
-    pub fn client(&self, kind: pb::ClientKind) -> anyhow::Result<Client> {
+    pub fn client(&self, kind: ClientKind) -> anyhow::Result<Client> {
         Client::connect(&self.options(kind)).with_context(|| {
             format!("connect to the daemon on {}\n{}", self.channel, self.log_tail())
         })
     }
 
     /// A client connection that fails with `NotRunning` instead of starting a daemon.
-    pub fn client_no_autostart(&self, kind: pb::ClientKind) -> Result<Client, ClientError> {
+    pub fn client_no_autostart(&self, kind: ClientKind) -> Result<Client, ClientError> {
         Client::connect(&self.options_no_autostart(kind))
     }
 
@@ -594,7 +639,7 @@ impl DaemonHarness {
     /// Waits until the directly started daemon serves, and returns the connection that
     /// proved it.
     fn wait_ready(&mut self) -> anyhow::Result<Client> {
-        let options = self.options_no_autostart(pb::ClientKind::Cli);
+        let options = self.options_no_autostart(ClientKind::Cli);
         let deadline = Instant::now() + STEP;
         loop {
             match Client::connect(&options) {
@@ -644,15 +689,30 @@ impl DaemonHarness {
         self.child.as_ref()
     }
 
-    /// Pins a detached daemon by the process ID a client reported (`Client::daemon().pid`;
-    /// call this while that client is still connected, so the ID names the daemon), and
-    /// proves through the pinned handle that the process runs this harness's `consoled`
-    /// binary and was not created before the harness could have caused its start. Fails, and
-    /// touches nothing, when that cannot be proven.
+    /// The process ID of the daemon that serves `client`: the one that logged the instance ID
+    /// of `client`'s handshake with its `LISTENING` line. Call it while `client` is connected,
+    /// so the ID names the daemon.
+    pub fn serving_pid(&self, client: &Client) -> anyhow::Result<u32> {
+        let instance = hex(&client.daemon().instance.to_bytes());
+        let pids: Vec<u32> = logged_instances(&self.log())
+            .into_iter()
+            .filter(|(_, logged)| *logged == instance)
+            .map(|(pid, _)| pid)
+            .collect();
+        match pids.as_slice() {
+            [pid] => Ok(*pid),
+            _ => bail!("{} processes logged instance {instance}\n{}", pids.len(), self.log_tail()),
+        }
+    }
+
+    /// Pins a detached daemon by its process ID ([`DaemonHarness::serving_pid`], while a
+    /// client is still connected to it), and proves through the pinned handle that the process
+    /// runs this harness's `consoled` binary and was not created before the harness could have
+    /// caused its start. Fails, and touches nothing, when that cannot be proven.
     ///
     /// From then on the harness watches the daemon through the handle
-    /// ([`DaemonHarness::daemon_running`]), sees its exit code in [`DaemonHarness::stop`],
-    /// and may end it with [`DaemonHarness::kill_daemon`].
+    /// ([`DaemonHarness::daemon_running`]) and sees its exit code in [`DaemonHarness::stop`].
+    /// It never ends the process through it (see the module documentation).
     pub fn adopt_daemon(&mut self, pid: u32) -> anyhow::Result<()> {
         ensure!(self.child.is_none(), "the harness already holds its daemon as a child process");
         let process = ProcessHandle::open(pid)
@@ -679,24 +739,17 @@ impl DaemonHarness {
     }
 
     /// Hard-kills the daemon: a crash, with no chance to clean up (`TerminateProcess` /
-    /// `SIGKILL`). Always through a handle the harness holds: the `Child` of a daemon it
-    /// started, or the pinned and proven handle from [`DaemonHarness::adopt_daemon`]. Without
-    /// either it fails and kills nothing.
+    /// `SIGKILL`). Only through the `Child` handle of a daemon the harness started; without
+    /// one it fails and kills nothing.
     pub fn kill_daemon(&mut self) -> anyhow::Result<()> {
-        if let Some(mut child) = self.child.take() {
-            child.kill().context("kill the daemon")?;
-            child.wait().context("reap the daemon")?;
-        } else if let Some(process) = self.adopted.take() {
-            process.kill().context("end the adopted daemon")?;
-            let exit = process.wait(Duration::from_secs(10)).context("wait for the daemon")?;
-            ensure!(exit.is_some(), "daemon process {} did not end within 10 s", process.pid());
-        } else {
+        let Some(mut child) = self.child.take() else {
             bail!(
-                "the harness holds no handle to a daemon on {}: adopt_daemon must prove its \
-                 identity before it may be killed",
+                "the harness did not start the daemon on {} as its child, so it does not kill it",
                 self.channel
             );
-        }
+        };
+        child.kill().context("kill the daemon")?;
+        child.wait().context("reap the daemon")?;
         // A daemon that is autostarted from here on is younger than this moment.
         self.not_before = Stamp::now();
         Ok(())
@@ -718,7 +771,7 @@ impl DaemonHarness {
         status.code().ok_or_else(|| anyhow!("the daemon ended without an exit code: {status}"))
     }
 
-    /// Whether no daemon holds the channel's instance lock (spec §6.7 "Single instance").
+    /// Whether no daemon holds the channel's instance lock (spec §6.8).
     ///
     /// The probe takes the lock for an instant. Do not call it while a daemon may be starting
     /// on the channel: that daemon would find the lock held and exit.
@@ -731,9 +784,9 @@ impl DaemonHarness {
     /// Asks the daemon on the channel to stop, whatever it holds. `true` when it accepted or
     /// none is running.
     fn request_stop(&self) -> bool {
-        match self.client_no_autostart(pb::ClientKind::Cli) {
-            Ok(client) => match client.daemon_stop(true) {
-                Ok(()) => true,
+        match self.client_no_autostart(ClientKind::Cli) {
+            Ok(client) => match client.stop_daemon(true) {
+                Ok(_) => true,
                 Err(error) => {
                     eprintln!("stopping the daemon on {} failed: {error}", self.channel);
                     false
@@ -747,7 +800,7 @@ impl DaemonHarness {
         }
     }
 
-    /// Stops the daemon on the channel by request (`DaemonStop { force: true }`) and requires
+    /// Stops the daemon on the channel by request (`stop_daemon { force: true }`) and requires
     /// the instance lock to be free afterwards. This is how a detached daemon is stopped. An
     /// adopted daemon must also be seen, through its pinned handle, to exit with code 0.
     pub fn stop(&mut self) -> anyhow::Result<()> {
@@ -842,26 +895,13 @@ impl Drop for DaemonHarness {
         // A detached daemon is not a child: ask it to stop over its own channel.
         if let Some(marker) = self.marker.take() {
             self.request_stop();
-            let mut free = wait_until(STEP, || self.lock_is_free());
-            if !free && let Some(process) = self.adopted.take() {
-                // Its identity was proven through this pinned handle when it was adopted.
-                eprintln!(
-                    "the daemon on {} ignored the stop request; ending pid {} through the \
-                     pinned and verified handle",
-                    self.channel,
-                    process.pid()
-                );
-                let _ = process.kill();
-                free = wait_until(STEP, || self.lock_is_free());
-            }
-            if free {
+            if wait_until(STEP, || self.lock_is_free()) {
                 marker.remove();
             } else {
                 // The marker stays, so the next run or `it-client sweep` asks again.
                 eprintln!(
                     "A DAEMON MAY BE LEFT RUNNING on channel {} (data dir {}). Without clients \
-                     and resources it exits by itself after {} s; `it-client sweep` asks it to \
-                     stop.",
+                     it exits by itself after {} s; `it-client sweep` asks it to stop.",
                     self.channel,
                     self.dir.display(),
                     self.idle_exit_secs

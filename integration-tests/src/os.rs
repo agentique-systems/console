@@ -1,11 +1,11 @@
 //! What the harness needs from the operating system about *processes* beyond
 //! `console_platform::process`: the proof that a pinned process is the daemon the test
-//! started, job objects, process groups, and process statistics (spec §6.7, §14.3 Spike C,
-//! §19 "Windows job-object teardown").
+//! started, job objects, process groups, and process statistics (spec §6.8, §15.1 "Platform
+//! adapter contract tests", §20 "Daemon killed by launcher job teardown").
 //!
 //! This is the only module of the crate with operating-system-specific code. Pinning, waiting
-//! for, and ending a process that is not a child is `console_platform::process::ProcessHandle`
-//! (WP M0-13); what is here is what that module does not offer.
+//! for, and ending a process that is not a child is `console_platform::process::ProcessHandle`;
+//! what is here is what that module does not offer.
 //!
 //! # Rules this module keeps (COMMON.md "The machine is in use by a person")
 //!
