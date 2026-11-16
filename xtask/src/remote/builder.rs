@@ -30,8 +30,9 @@ use super::setup::Infra;
 use super::tags::{self, Tags};
 use super::{Ctx, LOG_GROUP, Os, ami, budget, clock, scripts};
 
-/// Spot offers tried before falling back to on-demand.
-const SPOT_ATTEMPTS: usize = 3;
+/// Spot offers tried before falling back to on-demand. Offers are one type per zone, cheapest
+/// first, so with three zones six attempts also reach the next-cheapest type.
+const SPOT_ATTEMPTS: usize = 6;
 
 /// A running (or recently running) project instance.
 #[derive(Clone, Debug, PartialEq)]

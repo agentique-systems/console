@@ -80,8 +80,9 @@ cargo xtask remote run --os windows --gpui -- build -p console
   the count until the new instance shows in it, so two launches cannot both pass the limit; a
   lock left by a crashed process frees itself after 10 minutes (a launch waits up to 3).
 - **Spot first.** The cheapest spot price per vCPU that meets the memory floor (Linux: 2 GiB per
-  vCPU; Windows: 16 GiB, 32 GiB with `--gpui`); up to three spot offers, then on-demand. Never
-  GPU, bare metal, Mac hosts, or more than 64 vCPUs. A run whose builder disappears (spot
+  vCPU; Windows: 16 GiB, 32 GiB with `--gpui`); up to six spot offers (cheapest first, one per
+  type and zone, so usually the two cheapest types in every zone), then on-demand. Never GPU,
+  bare metal, Mac hosts, or more than 64 vCPUs. A run whose builder disappears (spot
   interruption) is retried once on a new instance.
 - **Losing AWS.** Following a run survives transient AWS errors. After 5 minutes without one
   successful AWS call the run cancels its command and stops; its lease is not given back but
