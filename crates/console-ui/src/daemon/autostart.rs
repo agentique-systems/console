@@ -1,4 +1,4 @@
-//! How often a window may start the daemon (spec §6.7 "Start and discovery", §2.4 M-07).
+//! How often a window may start the daemon (spec §6.8 "Start and discovery", §1.5 M-09).
 //!
 //! "The GUI or CLI starts it on demand when the socket is absent." A daemon that is absent
 //! because it cannot run (a broken install, a full disk, a crash at start) would be started

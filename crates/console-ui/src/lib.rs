@@ -1,21 +1,21 @@
-//! GPUI frontend for Console (spec §7, §12: `console-ui`).
+//! GPUI frontend for Console (spec §8, §14.1: `console-ui`).
 //!
-//! GPUI entities are projections of daemon state. This crate reaches the daemon only through
-//! the IPC client (`console-client`) and the contract crates; it never touches PTYs or
-//! VT-library internals, and dropping an entity or closing a window never terminates a
-//! resource (spec §4.5).
+//! GPUI entities are projections of daemon state (spec §2.2). This crate reaches the daemon
+//! only through the IPC client (`console-client`) and the contract crates; it never touches a
+//! pseudoterminal or the emulator (spec §14.2), and dropping an entity or closing a window
+//! never ends a kernel session or any process (spec §3.10).
 //!
-//! GPUI is pinned to one upstream Zed revision (ADR-016, spec §7.1) and all GPUI-specific
-//! code stays in this crate: `apps/console` only calls [`run`].
+//! GPUI is pinned to one upstream Zed revision (ADR-016, spec §8.1) and all GPUI-specific code
+//! stays in this crate: `apps/console` only calls [`run`].
 //!
 //! # The daemon
 //!
-//! The window is a client of the per-user daemon (spec §6.1): [`daemon`] connects, starting
-//! the daemon if it is absent, follows a daemon-owned resource, and reconnects by itself.
+//! The window is a client of the per-user daemon (spec §6.1): [`daemon`] connects, starting the
+//! daemon if it is absent, shows the state of the connection, and reconnects by itself.
 //!
 //! **Nothing in this crate reaches a real daemon by default.** A real connection touches the
 //! person's own environment: it creates the per-user directories of the channel, connects to
-//! the daemon that serves it, may start one, and creates a resource in it. So:
+//! the daemon that serves it, and may start one. So:
 //!
 //! * [`AppOptions::default`] is offline. The product binary asks for
 //!   [`DaemonLaunch::Autostart`] explicitly.
@@ -25,7 +25,7 @@
 //!   connection only by passing a connector, and a real one only by writing
 //!   `ClientConnector::new` itself. A test in this file checks that this stays so.
 //!
-//! # Accessibility (spec §7.5)
+//! # Accessibility (spec §8.5)
 //!
 //! The pinned GPUI builds an AccessKit tree per window and hands it to the platform adapter
 //! (UI Automation on Windows, NSAccessibility on macOS, AT-SPI on Linux). Console never opts
@@ -44,14 +44,12 @@ pub mod blocks;
 pub mod daemon;
 pub mod input;
 mod root;
-pub mod session;
 pub mod terminal;
 
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use console_domain::LaunchSpec;
 use console_protocol::Channel;
 use gpui::{
     App, AppContext as _, Bounds, DisplayId, TitlebarOptions, WindowBounds, WindowHandle,
@@ -63,7 +61,7 @@ use crate::daemon::{ClientConnector, Connector, DaemonConnection, DaemonStart};
 pub use daemon::DaemonStatus;
 pub use root::{RootView, ShellText, a11y_id};
 
-/// Title of the main window (spec §4.1). It also labels the root of the accessibility tree.
+/// Title of the main window (spec §3.1). It also labels the root of the accessibility tree.
 pub const WINDOW_TITLE: &str = "Console";
 
 /// Initial size of the main window, in logical pixels.
@@ -71,7 +69,7 @@ const INITIAL_WINDOW_SIZE: (f32, f32) = (1100., 700.);
 /// Smallest size the main window can be resized to, in logical pixels.
 const MIN_WINDOW_SIZE: (f32, f32) = (480., 320.);
 
-/// How the application relates to the daemon (spec §6.1, §6.7 "Start and discovery").
+/// How the application relates to the daemon (spec §6.1, §6.8 "Start and discovery").
 ///
 /// Only [`run`] acts on it. There is deliberately no default: whoever wants a connection
 /// says so.
@@ -101,7 +99,7 @@ pub enum WindowPlacement {
 /// Start-up options of the GUI application (spec §6.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppOptions {
-    /// The release channel whose daemon the GUI belongs to (spec §6.7). One daemon runs per
+    /// The release channel whose daemon the GUI belongs to (spec §6.8). One daemon runs per
     /// user per channel; `console --channel <name>` selects it.
     pub channel: Channel,
     /// Whether the application comes to the foreground and its window takes the keyboard
@@ -116,10 +114,6 @@ pub struct AppOptions {
     /// stores goes under this directory. `None`: the per-user locations of the channel
     /// (spec §10.1). Tests always set it.
     pub data_dir: Option<PathBuf>,
-    /// The program of the window's terminal session: the user's default profile's shell, with
-    /// an absolute path (spec §4.1, §10.5). `None`: the window starts no session. Only [`run`]
-    /// acts on it. `apps/console` sets it from the profile detection of `console-platform`.
-    pub shell: Option<LaunchSpec>,
 }
 
 impl Default for AppOptions {
@@ -132,7 +126,6 @@ impl Default for AppOptions {
             placement: WindowPlacement::Default,
             daemon: DaemonLaunch::Offline,
             data_dir: None,
-            shell: None,
         }
     }
 }
@@ -150,13 +143,13 @@ pub enum RunError {
 }
 
 /// Runs the GUI application: starts GPUI on the current platform, opens the main window and
-/// blocks until the application quits (spec §7.1).
+/// blocks until the application quits (spec §8.1).
 ///
 /// This is the only function that connects to a real daemon, as [`AppOptions::daemon`] says.
 ///
 /// The application quits when its last window is closed on Windows and Linux, and on an
-/// explicit quit on macOS (GPUI's default `QuitMode`). Quitting never terminates a daemon
-/// resource (spec §4.5); the GUI owns none. A daemon this application started keeps running.
+/// explicit quit on macOS (GPUI's default `QuitMode`). Quitting ends no kernel session and no
+/// process (spec §3.10); the GUI owns none. A daemon this application started keeps running.
 ///
 /// The application comes to the foreground only with [`AppOptions::activate`].
 ///
@@ -200,8 +193,7 @@ fn client_connector(options: &AppOptions) -> Option<ClientConnector> {
         DaemonLaunch::ConnectOnly => DaemonStart::Never,
         DaemonLaunch::Offline => return None,
     };
-    let connector = ClientConnector::new(options.channel.clone(), start);
-    Some(connector.with_shell(options.shell.clone()))
+    Some(ClientConnector::new(options.channel.clone(), start))
 }
 
 /// The first display that is not the primary one, if there is one.
@@ -244,7 +236,7 @@ pub fn main_window_options(cx: &App, options: &AppOptions) -> Result<WindowOptio
     })
 }
 
-/// Opens the main window with a [`RootView`] for the channel in `options` (spec §4.1), with
+/// Opens the main window with a [`RootView`] for the channel in `options` (spec §3.1), with
 /// the daemon reached through `connector`; `None` opens it offline.
 ///
 /// [`AppOptions::daemon`] is not looked at here, and this function cannot make a connector:
@@ -361,8 +353,8 @@ mod tests {
         assert_eq!(other_display::<u32>(&[], None), None);
     }
 
-    /// Spec §7.5: Console never opts out of accessibility, and [`run`] is the only place that
-    /// could. STATUS F-25: the application is activated in exactly one place, behind
+    /// Spec §8.5: Console never opts out of accessibility, and [`run`] is the only place that
+    /// could. The application is activated in exactly one place, behind
     /// [`AppOptions::activate`], and nothing but that option decides about the focus.
     #[test]
     fn run_keeps_accessibility_on_and_activates_only_when_asked() {

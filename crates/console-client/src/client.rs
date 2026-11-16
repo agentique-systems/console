@@ -1,13 +1,12 @@
-//! One connection to the daemon: handshake, request/reply correlation, and stream events
-//! (spec §6.5; ADR-010 "Request/reply").
+//! One connection to the daemon: handshake, request/answer correlation, and stream messages
+//! (spec §7.2, §7.5).
 //!
 //! A connection has two helper threads. The *reader* blocks in the transport and hands every
-//! frame to the [`Router`], which gives a reply to whoever waits for it (matched by
-//! `request_id`) and puts stream frames (`request_id == 0`) into the ordered stream and the
-//! event receivers. The *watchdog* sleeps; it ends a connection whose daemon has stopped
-//! taking requests, and gives up requests that were sent without a waiting caller and got no
-//! answer (see [`Tunables`]). Requests are written by the calling thread under the writer's
-//! lock, so any number of threads can share one [`Client`].
+//! frame to the [`Router`], which gives an answer to whoever waits for it (matched by
+//! `request_id`) and copies stream messages (`request_id == 0`) to the event receivers. The
+//! *watchdog* sleeps; it ends a connection whose daemon has stopped taking requests. Requests
+//! are written by the calling thread under the writer's lock, so any number of threads can
+//! share one [`Client`].
 //!
 //! # Locks
 //!
@@ -16,66 +15,68 @@
 //! lets go; so requests are on the wire in the order they were registered, and no lock but the
 //! writer's own is held while a thread is blocked in the transport. The reader and the
 //! watchdog take the router's lock only, never the writer's: a request that is slow to be
-//! written or slow to be answered delays neither the delivery of events nor other replies.
+//! written or slow to be answered delays neither the delivery of stream messages nor other
+//! answers.
 //!
 //! # No call blocks forever
 //!
-//! * Waiting for a reply is bounded by the request timeout ([`ClientError::Timeout`]). A
-//!   request that was sent without waiting is given up after the same time, and its failure
-//!   is delivered where its answer would have been.
+//! * Waiting for an answer is bounded by the request timeout ([`ClientError::Timeout`]).
 //! * Writing a request blocks only while the daemon does not read. A healthy daemon reads
-//!   whenever this client's replies are not backed up, and they cannot back up here: the
+//!   whenever this client's answers are not backed up, and they cannot back up here: the
 //!   reader thread never waits for anybody. So a write that does not finish means the daemon
 //!   is hung. The watchdog notices a write that has been in progress for the write limit
 //!   (30 s, detected within 40 s), ends the connection, and the call returns
 //!   [`ClientError::Disconnected`].
 
+use std::collections::HashMap;
 use std::fmt;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
-use std::thread::{JoinHandle, Thread};
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use console_domain::ResourceId;
 use console_platform::ipc::IpcError;
 use console_platform::ipc::blocking::{FrameReader, FrameWriter, Stream};
 use console_platform::spawn::Spawned;
-use console_protocol::handshake::{DAEMON_INSTANCE_ID_LEN, check_ack, hello};
-use console_protocol::version::CLIENT_SUPPORTED;
-use console_protocol::{Channel, FrameCodec, ProtocolVersion, capability, pb};
-use pb::client_frame::Body as Request;
-use pb::server_frame::Body as Reply;
+use console_protocol::client::{
+    self, CLIENT_SUPPORTED, OperationId, Reply as ReplyKind, expected_reply, pb, reply_kind,
+};
+use console_protocol::common::codec;
+use console_protocol::common::handshake::{DaemonInstanceId, check_ack, hello};
+use console_protocol::{Channel, ProtocolVersion};
 
 use crate::error::ClientError;
+use crate::operation::Operation;
 use crate::options::ClientOptions;
-use crate::route::{ClientStats, Router, StreamRequest};
-use crate::session::OperationId;
+
+/// A request: one arm of `ClientMessage.body`.
+pub type Request = pb::client_message::Body;
+/// An answer or a stream message: one arm of `ServerMessage.body`.
+pub type Answer = pb::server_message::Body;
 
 /// Shortest wait for the daemon's `HelloAck`, even when the connect timeout is almost used up
 /// by starting the daemon.
 const MIN_HANDSHAKE_WAIT: Duration = Duration::from_millis(250);
 
-/// Events buffered per receiver returned by [`Client::events`] *(tunable)*. A receiver that
-/// falls this far behind is closed; see [`Client::events`].
+/// Stream messages buffered per receiver returned by [`Client::events`] *(tunable)*. A
+/// receiver that falls this far behind is closed; see [`Client::events`].
 pub const EVENT_QUEUE_CAPACITY: usize = 4096;
 
-/// Capabilities this client announces in its `Hello`.
-const CAPABILITIES: &[&str] = &[capability::TOY, capability::SESSIONS];
+/// Capabilities this client announces in its `Hello`: none yet.
+const CAPABILITIES: &[&str] = &[];
 
 /// The time limits of one connection. All *(tunable)*; the tests shorten them.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Tunables {
-    /// How long [`Client::request`] waits for a reply, and how long a request that was sent
-    /// without waiting may stay unanswered. The daemon answers every request at once; a
+    /// How long a request waits for its answer. The daemon answers every request at once; a
     /// longer silence means it hangs.
     pub request_timeout: Duration,
     /// How long one request may take to be written before the connection counts as dead.
     pub write_stall_limit: Duration,
-    /// How often the watchdog looks while requests are being written or are unanswered. A
-    /// stalled write is noticed at most this much after `write_stall_limit`, an unanswered
-    /// request at most this much after `request_timeout`.
+    /// How often the watchdog looks while a request is being written. A stalled write is
+    /// noticed at most this much after `write_stall_limit`.
     pub watch_period: Duration,
 }
 
@@ -89,25 +90,22 @@ impl Default for Tunables {
     }
 }
 
-/// The daemon at the other end, as it described itself in `HelloAck` (spec §6.5).
+/// The daemon at the other end, as it described itself in `HelloAck` (spec §7.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DaemonInfo {
-    /// The daemon's version string.
+    /// The daemon's version string. Untrusted text.
     pub version: String,
     /// The release channel it serves.
     pub channel: Channel,
-    /// Its process ID.
-    pub pid: u32,
-    /// The capabilities it announced; see `console_protocol::capability`.
-    pub capabilities: Vec<String>,
-    /// The 16 random bytes this daemon process chose when it started; `None` for a daemon
-    /// that does not say (one older than contract C-1.5).
+    /// The random value the daemon process chose when it started (spec §7.2).
     ///
     /// A client that reconnects and finds another value is talking to another daemon process:
-    /// every session id, subscription and sequence number it held is void, and its sessions
-    /// are `Lost` (spec §6.2). The process id cannot say this, because the system reuses
-    /// process ids. Two connections that both report `None` say nothing either way.
-    pub instance_id: Option<[u8; DAEMON_INSTANCE_ID_LEN]>,
+    /// every sequence number it held is void, and a mutating request it could not finish is
+    /// not repeated there ([`ClientError::AnotherDaemon`]). The process ID could not say this,
+    /// because the system reuses process IDs.
+    pub instance: DaemonInstanceId,
+    /// The capabilities it announced.
+    pub capabilities: Vec<String>,
 }
 
 /// Why a connection ended.
@@ -126,34 +124,181 @@ pub enum DisconnectReason {
 /// What a receiver from [`Client::events`] yields.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClientEvent {
-    /// A stream frame: a daemon-to-client message that answers no request, such as
-    /// `ToyEvent`.
+    /// A stream message: a daemon-to-client message that answers no request (spec §7.4).
     ///
-    /// Boxed because the message types are large and a receiver buffers thousands of events.
-    Stream(Box<Reply>),
+    /// Boxed because the message types are large and a receiver buffers thousands of them.
+    Stream(Box<Answer>),
     /// The connection ended. Nothing follows.
     Disconnected(DisconnectReason),
 }
 
+/// Counters of what a connection dropped (spec §12.2 "IPC: typed validation of every
+/// message"). They only grow. For diagnostics: none of them is an error of a call.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ClientStats {
+    /// Answers with a request ID that no waiting request has: an ID that was never used, or
+    /// a request that timed out.
+    pub unmatched_answers: u64,
+    /// Stream messages without a body this build knows (a newer protocol minor's message).
+    pub unknown_stream_messages: u64,
+}
+
+/// An answer on its way to the thread that waits for it. `None`: an answer frame without a
+/// body this build knows.
+type Waiter = SyncSender<Option<Answer>>;
+
+/// Who gets which frame (spec §7.5 "Every request gets exactly one answer"). No I/O, no clock.
+#[derive(Debug, Default)]
+struct Router {
+    /// Requests that wait for one answer each.
+    waiters: HashMap<u64, Waiter>,
+    /// The receivers handed out by [`Client::events`] that still exist, by registration.
+    subscribers: Vec<(u64, SyncSender<ClientEvent>)>,
+    next_subscriber: u64,
+    /// Set once, when the connection has ended.
+    closed: Option<DisconnectReason>,
+    /// The request ID of the `Hello` while it waits for its answer.
+    hello: Option<u64>,
+    /// Set when the `Hello` has been answered. Until then, an error with request ID 0 is the
+    /// daemon's refusal of the connection; see [`Router::dispatch`].
+    handshake_done: bool,
+    /// A refusal that arrived before the `Hello` was registered: the daemon may refuse a
+    /// connection (for example `QUOTA_EXCEEDED` at its connection limit) without reading.
+    refusal: Option<Answer>,
+    stats: ClientStats,
+}
+
+impl Router {
+    /// A request is about to be sent as request `id` and will wait for one answer. `hello`:
+    /// the request is the handshake's `Hello`.
+    ///
+    /// A refusal of the connection that arrived before the `Hello` answers it at once, even
+    /// when the daemon has closed the connection since: that is what a refusing daemon does.
+    fn register(&mut self, id: u64, waiter: Waiter, hello: bool) -> Result<(), ClientError> {
+        if hello && !self.handshake_done {
+            if let Some(refusal) = self.refusal.take() {
+                self.handshake_done = true;
+                // An empty channel of capacity one: never blocks.
+                drop(waiter.try_send(Some(refusal)));
+                return Ok(());
+            }
+            self.hello = Some(id);
+        }
+        if self.closed.is_some() {
+            return Err(ClientError::Disconnected);
+        }
+        self.waiters.insert(id, waiter);
+        Ok(())
+    }
+
+    /// Request `id` was not sent after all, or its caller stopped waiting.
+    fn forget(&mut self, id: u64) {
+        self.waiters.remove(&id);
+    }
+
+    /// Routes one frame from the daemon. Never blocks.
+    ///
+    /// A frame with request ID 0 is a stream message, except before the handshake is done: an
+    /// error then answers no request of this client and can only be the daemon's refusal of
+    /// the connection (spec §7.2). It is the answer to the `Hello`, so the connect fails with
+    /// the daemon's reason instead of waiting for an answer that never comes.
+    fn dispatch(&mut self, frame: pb::ServerMessage) {
+        let pb::ServerMessage { request_id, body } = frame;
+        let refusal =
+            request_id == 0 && !self.handshake_done && matches!(body, Some(Answer::Error(_)));
+        let id = match (request_id, refusal, self.hello) {
+            (0, true, Some(hello)) => hello,
+            (0, true, None) => {
+                // The first refusal is the one that counts.
+                self.refusal = self.refusal.take().or(body);
+                return;
+            }
+            (0, false, _) => {
+                match body {
+                    Some(body) => self.fan_out(Box::new(body)),
+                    // A stream message added by a newer protocol minor decodes without a body.
+                    None => self.stats.unknown_stream_messages += 1,
+                }
+                return;
+            }
+            (id, _, _) => id,
+        };
+        if self.hello == Some(id) {
+            self.hello = None;
+            self.handshake_done = true;
+        }
+        match self.waiters.remove(&id) {
+            // The waiter's channel holds one message and gets exactly one: never blocks.
+            Some(waiter) => drop(waiter.try_send(body)),
+            None => {
+                self.stats.unmatched_answers += 1;
+                tracing::debug!(request_id = id, "dropping an answer that no request waits for");
+            }
+        }
+    }
+
+    /// Copies a stream message to every receiver; one that is full is closed.
+    fn fan_out(&mut self, body: Box<Answer>) {
+        let last = self.subscribers.len().saturating_sub(1);
+        let mut body = Some(body);
+        let mut index = 0;
+        self.subscribers.retain(|(_, subscriber)| {
+            // The last receiver gets the message itself, the others a copy.
+            let event = if index == last { body.take() } else { body.clone() };
+            index += 1;
+            let delivered =
+                event.is_some_and(|body| subscriber.try_send(ClientEvent::Stream(body)).is_ok());
+            if !delivered {
+                tracing::debug!("closing an event receiver that fell behind");
+            }
+            delivered
+        });
+    }
+
+    /// Ends the connection for everybody who waits on it. The first reason stays.
+    fn close(&mut self, reason: DisconnectReason) {
+        if self.closed.is_some() {
+            return;
+        }
+        // Dropping the waiters wakes every waiting call with `Disconnected`.
+        self.waiters.clear();
+        for (_, subscriber) in self.subscribers.drain(..) {
+            let _ = subscriber.try_send(ClientEvent::Disconnected(reason.clone()));
+        }
+        self.closed = Some(reason);
+    }
+
+    /// Registers a receiver of [`Client::events`]; on an ended connection it gets the end.
+    fn subscribe(&mut self, sender: SyncSender<ClientEvent>) -> u64 {
+        let id = self.next_subscriber;
+        self.next_subscriber += 1;
+        match &self.closed {
+            Some(reason) => drop(sender.try_send(ClientEvent::Disconnected(reason.clone()))),
+            None => self.subscribers.push((id, sender)),
+        }
+        id
+    }
+
+    /// A receiver of [`Client::events`] was dropped.
+    fn unsubscribe(&mut self, id: u64) {
+        self.subscribers.retain(|(subscriber, _)| *subscriber != id);
+    }
+}
+
 /// What the helper threads and the requesting threads share.
 #[derive(Debug, Default)]
-pub(crate) struct Shared {
-    /// Who gets which frame; see [`Router`].
-    pub(crate) router: Mutex<Router>,
+struct Shared {
+    router: Mutex<Router>,
     /// Set before this side shuts the connection down, so the reader can tell why it ended.
     closing: AtomicBool,
     /// The request ID of the write that is in progress; 0 when none is.
     writing: AtomicU64,
-    /// Whether the watchdog sleeps until somebody wakes it.
-    watchdog_asleep: AtomicBool,
-    /// The watchdog thread, so the reader can wake it: a frame can give the connection a
-    /// deadline (a resync makes a page of a live subscription due).
-    watchdog: OnceLock<Thread>,
 }
 
 /// A panic in a thread that holds one of this crate's locks leaves the data consistent:
 /// every critical section only inserts into or removes from a collection.
-pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -167,25 +312,13 @@ impl Shared {
 /// The reader thread: runs until the connection ends.
 fn read_loop(mut reader: FrameReader<Stream>, shared: &Shared) {
     let reason = loop {
-        match reader.read::<pb::ServerFrame>() {
-            Ok(Some(frame)) => {
-                lock(&shared.router).dispatch(frame, Instant::now());
-                // The watchdog announces its sleep before it looks at the deadlines for the
-                // last time, so either it sees the one this frame set, or this sees the
-                // announcement.
-                if shared.watchdog_asleep.load(Ordering::SeqCst)
-                    && lock(&shared.router).timed() > 0
-                    && shared.watchdog_asleep.swap(false, Ordering::SeqCst)
-                    && let Some(watchdog) = shared.watchdog.get()
-                {
-                    watchdog.unpark();
-                }
-            }
+        match reader.read::<pb::ServerMessage>() {
+            Ok(Some(frame)) => lock(&shared.router).dispatch(frame),
             Ok(None) if shared.closing.load(Ordering::SeqCst) => break DisconnectReason::Local,
             Ok(None) => break DisconnectReason::Remote,
             Err(_) if shared.closing.load(Ordering::SeqCst) => break DisconnectReason::Local,
             Err(error) => {
-                // Every read error is fatal for the connection (ADR-010): make writes fail too.
+                // Every read error is fatal for the connection: make writes fail too.
                 let _ = reader.get_ref().shutdown();
                 break DisconnectReason::Error(error.to_string());
             }
@@ -195,52 +328,23 @@ fn read_loop(mut reader: FrameReader<Stream>, shared: &Shared) {
 }
 
 /// The watchdog thread. It ends the connection when one request has been in the transport's
-/// hands for longer than the write limit, which only a hung daemon causes; and it gives up
-/// the requests that nobody waits for in a blocking call (inputs sent without waiting, the
-/// requests of the ordered stream) when they have been unanswered for the request timeout.
-///
-/// It costs nothing while the connection is idle: after one period without a write and
-/// without such a request it sleeps until the next sender wakes it, or the reader, when a
-/// frame makes a page of a live subscription due (a resync). Otherwise it looks once per
-/// period.
+/// hands for longer than the write limit, which only a hung daemon causes. It sleeps until a
+/// sender wakes it, so an idle connection costs nothing (spec §1.5 M-09).
 fn watch_writes(shared: &Shared, control: &Stream, tunables: Tunables) {
     // The write that was in progress at an earlier look, and since when it has been seen.
     let mut stalled: Option<(u64, Instant)> = None;
-    let mut quiet_looks = 0u32;
     loop {
         if shared.closing.load(Ordering::SeqCst) {
             return;
         }
-        let unanswered = {
-            let mut router = lock(&shared.router);
-            if router.timed() > 0 {
-                router.expire(Instant::now(), tunables.request_timeout);
-            }
-            router.timed() > 0
-        };
         let writing = shared.writing.load(Ordering::SeqCst);
         if writing == 0 {
             stalled = None;
-            if unanswered || quiet_looks == 0 {
-                quiet_looks = u32::from(!unanswered);
-                std::thread::park_timeout(tunables.watch_period);
-                continue;
-            }
-            // Nothing was written and nothing was unanswered for a whole period. Announce the
-            // sleep first and look again, so a sender that starts right now either is seen
-            // here or sees the announcement and wakes this thread. (A sender registers its
-            // request before it writes, and it looks at the announcement when it writes.)
-            quiet_looks = 0;
-            shared.watchdog_asleep.store(true, Ordering::SeqCst);
-            let idle =
-                shared.writing.load(Ordering::SeqCst) == 0 && lock(&shared.router).timed() == 0;
-            if idle && !shared.closing.load(Ordering::SeqCst) {
-                std::thread::park();
-            }
-            shared.watchdog_asleep.store(false, Ordering::SeqCst);
+            // A sender stores its request ID before it unparks this thread, so a write that
+            // starts now is either seen above or wakes the park at once.
+            std::thread::park();
             continue;
         }
-        quiet_looks = 0;
         match stalled {
             Some((request, since)) if request == writing => {
                 if since.elapsed() >= tunables.write_stall_limit {
@@ -281,7 +385,7 @@ impl Link {
         let io = |error| ClientError::Ipc(IpcError::Io(error));
         let control = stream.try_clone().map_err(io)?;
         let watch_control = stream.try_clone().map_err(io)?;
-        let reader = FrameReader::new(stream.try_clone().map_err(io)?, FrameCodec::new());
+        let reader = FrameReader::new(stream.try_clone().map_err(io)?, codec());
         let shared = Arc::new(Shared::default());
 
         let reader_shared = Arc::clone(&shared);
@@ -290,11 +394,11 @@ impl Link {
             .spawn(move || read_loop(reader, &reader_shared))
             .map_err(io)?;
         let mut link = Link {
-            writer: Mutex::new(FrameWriter::new(stream, FrameCodec::new())),
+            writer: Mutex::new(FrameWriter::new(stream, codec())),
             control,
             shared: Arc::clone(&shared),
             tunables,
-            // 0 is reserved for stream events (ADR-010).
+            // 0 is reserved for stream messages (spec §7.5).
             next_request: AtomicU64::new(1),
             reader: Some(reader),
             watchdog: None,
@@ -304,76 +408,77 @@ impl Link {
             .name("console-client-watchdog".to_owned())
             .spawn(move || watch_writes(&shared, &watch_control, tunables))
             .map_err(io)?;
-        // Set once, here; nothing else sets it.
-        let _ = link.shared.watchdog.set(watchdog.thread().clone());
         link.watchdog = Some(watchdog);
         Ok(link)
     }
 
-    /// Sends one request: gives it its ID, lets `register` enter it in the router's books,
-    /// and writes it, all under the writer's lock. Requests are therefore on the wire in the
-    /// order they were registered, and for one thread that is the order of its calls.
+    /// Sends one request and waits up to `wait` for its answer. `operation_id` is the
+    /// request's operation ID, or empty.
     ///
-    /// The write is watched: see [`watch_writes`]. When `register` refuses, nothing is sent.
-    /// When the write fails, the request is taken out of the books again.
-    fn send(
-        &self,
-        operation_id: Vec<u8>,
-        body: Request,
-        register: impl FnOnce(&mut Router, u64) -> Result<(), ClientError>,
-    ) -> Result<u64, ClientError> {
-        let mut writer = lock(&self.writer);
-        let request_id = self.next_request.fetch_add(1, Ordering::Relaxed);
-        register(&mut lock(&self.shared.router), request_id)?;
-
-        let frame = pb::ClientFrame { request_id, operation_id, body: Some(body) };
-        self.shared.writing.store(request_id, Ordering::SeqCst);
-        if self.shared.watchdog_asleep.swap(false, Ordering::SeqCst)
-            && let Some(watchdog) = &self.watchdog
-        {
-            watchdog.thread().unpark();
-        }
-        let written = writer.write(&frame);
-        self.shared.writing.store(0, Ordering::SeqCst);
-        drop(writer);
-
-        match written {
-            Ok(()) => Ok(request_id),
-            Err(error) => {
-                lock(&self.shared.router).forget(request_id);
-                Err(match error {
-                    IpcError::Closed => ClientError::Disconnected,
-                    // The message was refused before a byte was written: the connection is
-                    // intact.
-                    IpcError::Frame(_) => ClientError::Ipc(error),
-                    other => {
-                        // A torn frame may be on the wire; the connection cannot be used again.
-                        let _ = self.control.shutdown();
-                        ClientError::Ipc(other)
-                    }
-                })
-            }
-        }
-    }
-
-    /// Sends one request and waits up to `wait` for its reply. `operation_id` is the
-    /// request's idempotency key, or empty.
+    /// The request gets its ID, is entered in the router's books and is written, all under the
+    /// writer's lock: requests are on the wire in the order they were registered, and for one
+    /// thread that is the order of its calls.
     fn request(
         &self,
         body: Request,
         operation_id: Vec<u8>,
         wait: Duration,
-    ) -> Result<Reply, ClientError> {
-        let (waiter, reply) = mpsc::sync_channel(1);
-        let request_id =
-            self.send(operation_id, body, |router, id| router.register_waiter(id, waiter))?;
+    ) -> Result<Answer, ClientError> {
+        let expected = expected_reply(&body);
+        let hello = matches!(body, Request::Hello(_));
+        let (waiter, answer) = mpsc::sync_channel(1);
+        let mut writer = lock(&self.writer);
+        let request_id = self.next_request.fetch_add(1, Ordering::Relaxed);
+        lock(&self.shared.router).register(request_id, waiter, hello)?;
 
-        match reply.recv_timeout(wait) {
-            Ok(Some(Reply::Error(error))) => Err(ClientError::Remote(error.into())),
-            Ok(Some(body)) => Ok(body),
-            Ok(None) => Err(ClientError::UnexpectedReply { request: "a request" }),
+        let frame = pb::ClientMessage { request_id, operation_id, body: Some(body) };
+        self.shared.writing.store(request_id, Ordering::SeqCst);
+        if let Some(watchdog) = &self.watchdog {
+            watchdog.thread().unpark();
+        }
+        let written = writer.write(&frame);
+        self.shared.writing.store(0, Ordering::SeqCst);
+        drop(writer);
+        // The daemon closed the connection. What it wrote before is still read and routed: an
+        // answer that is on its way (a refusal of the connection, for one) is the result, and
+        // otherwise the end of the connection wakes this wait with `Disconnected`.
+        let peer_closed = matches!(written, Err(IpcError::Closed));
+        if let Err(error) = written
+            && !peer_closed
+        {
+            lock(&self.shared.router).forget(request_id);
+            return Err(match error {
+                // The message was refused before a byte was written: the connection is intact.
+                IpcError::Frame(_) => ClientError::Ipc(error),
+                other => {
+                    // A torn frame may be on the wire; the connection cannot be used again.
+                    let _ = self.control.shutdown();
+                    ClientError::Ipc(other)
+                }
+            });
+        }
+
+        match answer.recv_timeout(wait) {
+            Ok(Some(Answer::Error(error))) => Err(ClientError::Remote(error.into())),
+            Ok(Some(answer)) => match (expected, reply_kind(&answer)) {
+                (Some(expected), Some(kind)) if kind == expected => Ok(answer),
+                // The handshake's answer has no reply kind.
+                (None, None) => Ok(answer),
+                (expected, _) => Err(ClientError::UnexpectedReply {
+                    expected: expected.unwrap_or(ReplyKind::Done),
+                }),
+            },
+            // A body this build does not know.
+            Ok(None) => {
+                Err(ClientError::UnexpectedReply { expected: expected.unwrap_or(ReplyKind::Done) })
+            }
             Err(RecvTimeoutError::Timeout) => {
                 lock(&self.shared.router).forget(request_id);
+                if peer_closed {
+                    // The request never reached the daemon.
+                    let _ = self.control.shutdown();
+                    return Err(ClientError::Disconnected);
+                }
                 Err(ClientError::Timeout(wait))
             }
             Err(RecvTimeoutError::Disconnected) => Err(ClientError::Disconnected),
@@ -422,12 +527,10 @@ impl Drop for Registration {
     }
 }
 
-/// The receiving end of a connection's event stream; see [`Client::events`].
+/// The receiving end of a connection's stream messages; see [`Client::events`].
 ///
 /// It dereferences to [`std::sync::mpsc::Receiver<ClientEvent>`], so `recv`, `recv_timeout`,
-/// `try_recv`, and `iter` are called on it directly and it can be passed where a
-/// `&Receiver<ClientEvent>` is expected. Dropping it frees its buffer at once; the standard
-/// receiver alone could only be noticed missing when the next event failed to be delivered.
+/// `try_recv`, and `iter` are called on it directly. Dropping it frees its buffer at once.
 #[derive(Debug)]
 pub struct EventReceiver {
     receiver: mpsc::Receiver<ClientEvent>,
@@ -458,12 +561,12 @@ struct Inner {
     spawned: Option<Spawned>,
 }
 
-/// A connection to the daemon that has completed the handshake (spec §6.5).
+/// A connection to the daemon that has completed the handshake (spec §7.2).
 ///
 /// `Send + Sync` and cheap to clone: clones share the connection, and any number of threads
 /// may send requests at the same time. The connection closes when the last clone is dropped.
-/// That never ends anything in the daemon: resources belong to the daemon, not to a client
-/// (spec §4.5 invariant).
+/// That never ends anything in the daemon (spec §3.10 invariant, §7.5 "Closing or losing a
+/// connection never ends a kernel session").
 #[derive(Clone)]
 pub struct Client {
     inner: Arc<Inner>,
@@ -476,16 +579,6 @@ impl fmt::Debug for Client {
             .field("daemon", &self.inner.daemon)
             .finish_non_exhaustive()
     }
-}
-
-/// Unwraps the reply variant a request asks for.
-macro_rules! expect_reply {
-    ($reply:expr, $request:literal, $variant:path) => {
-        match $reply {
-            $variant(reply) => Ok(reply),
-            _ => Err(ClientError::UnexpectedReply { request: $request }),
-        }
-    };
 }
 
 impl Client {
@@ -512,156 +605,122 @@ impl Client {
         let hello =
             hello(options.client_kind, &options.client_version, CLIENT_SUPPORTED, CAPABILITIES);
         let wait = deadline.saturating_duration_since(Instant::now()).max(MIN_HANDSHAKE_WAIT);
-        let reply = match link.request(Request::Hello(hello), Vec::new(), wait) {
+        let answer = match link.request(Request::Hello(hello), Vec::new(), wait) {
             Err(ClientError::Timeout(_)) => {
                 return Err(ClientError::ConnectTimeout(options.connect_timeout));
             }
             other => other?,
         };
-        let ack = expect_reply!(reply, "Hello", Reply::HelloAck)?;
-        let negotiated = check_ack(&ack, CLIENT_SUPPORTED)?;
-        if ack.channel != options.channel.as_str() {
+        let Answer::HelloAck(ack) = answer else {
+            return Err(ClientError::UnexpectedReply { expected: ReplyKind::Done });
+        };
+        let accepted = check_ack(&ack, CLIENT_SUPPORTED)?;
+        if accepted.channel != options.channel {
             return Err(ClientError::WrongChannel {
                 expected: options.channel.clone(),
-                actual: ack.channel,
+                actual: accepted.channel,
             });
         }
         let daemon = DaemonInfo {
-            version: ack.daemon_version,
-            channel: options.channel.clone(),
-            pid: ack.daemon_pid,
-            capabilities: ack.capabilities,
-            // `check_ack` has made sure that the id is absent or of this length.
-            instance_id: ack.daemon_instance_id.as_slice().try_into().ok(),
+            version: accepted.daemon_version,
+            channel: accepted.channel,
+            instance: accepted.instance,
+            capabilities: accepted.capabilities,
         };
         tracing::debug!(
             channel = %daemon.channel,
-            daemon_pid = daemon.pid,
-            protocol = %negotiated,
+            protocol = %accepted.negotiated,
             "connected to the daemon"
         );
+        let negotiated = accepted.negotiated;
         Ok(Client { inner: Arc::new(Inner { link, negotiated, daemon, spawned }) })
     }
 
-    /// The protocol version both sides speak on this connection (spec §6.5 "Handshake").
+    /// The protocol version both sides speak on this connection (spec §7.2).
     #[must_use]
     pub fn negotiated(&self) -> ProtocolVersion {
         self.inner.negotiated
     }
 
-    /// The daemon's version, channel, process ID, and capabilities, from its `HelloAck`.
+    /// The daemon's version, channel, instance ID, and capabilities, from its `HelloAck`.
     #[must_use]
     pub fn daemon(&self) -> &DaemonInfo {
         &self.inner.daemon
     }
 
-    /// The daemon process this connect call started, if it started one (spec §6.7).
+    /// Whether `other` is connected to the same daemon process as this client (the same
+    /// daemon instance ID, spec §7.2).
+    #[must_use]
+    pub fn same_daemon(&self, other: &Client) -> bool {
+        self.inner.daemon.instance == other.inner.daemon.instance
+    }
+
+    /// The daemon process this connect call started, if it started one (spec §6.8).
     ///
     /// When several clients start the daemon at the same moment, all but one of the started
-    /// processes exit at once; the process described here may be one of those. Which process
-    /// serves is [`Client::daemon`]. A daemon that could not be detached is never started:
-    /// the connect fails with [`ClientError::Spawn`] instead.
+    /// processes exit at once; the process described here may be one of those. A daemon that
+    /// could not be detached is never started: the connect fails with [`ClientError::Spawn`]
+    /// instead.
     #[must_use]
     pub fn spawned(&self) -> Option<Spawned> {
         self.inner.spawned
     }
 
-    /// Sends one request and waits for its reply. A reply of type `Error` becomes
-    /// [`ClientError::Remote`].
+    /// Sends one request and waits for its answer (spec §7.5 "Every request gets exactly one
+    /// answer"). An answer of type `error` becomes [`ClientError::Remote`]; an answer of
+    /// another kind than the request asks for is [`ClientError::UnexpectedReply`].
     ///
-    /// This is the untyped call: it sends no idempotency key and takes one frame as the
-    /// reply. A subscribe reply of several pages is cut off after the first here, and nothing
-    /// of it is ordered against the delta stream; document requests belong on
-    /// [`StreamRequests`](crate::StreamRequests).
+    /// A mutating request is sent with a fresh operation ID. A caller that wants to repeat it
+    /// after a lost connection uses [`Client::perform`] with an [`Operation`] instead.
     ///
     /// Never blocks forever: [`ClientError::Timeout`] when the daemon does not answer within
-    /// 30 s, and
-    /// [`ClientError::Disconnected`] when the connection ends first, including when the
-    /// daemon does not even take the request for 30 s.
+    /// 30 s, and [`ClientError::Disconnected`] when the connection ends first, including when
+    /// the daemon does not even take the request for 30 s.
+    pub fn request(&self, body: Request) -> Result<Answer, ClientError> {
+        let operation_id = if client::is_mutating(&body) {
+            OperationId::new().to_bytes().to_vec()
+        } else {
+            Vec::new()
+        };
+        self.inner.link.request(body, operation_id, self.inner.link.tunables.request_timeout)
+    }
+
+    /// Carries out a mutating request at most once (spec §7.5): sends `operation` with its
+    /// operation ID. After [`ClientError::Disconnected`] or [`ClientError::Timeout`] the
+    /// caller connects again and calls this again with the same `operation`; the daemon then
+    /// answers with the outcome of the first attempt, if there was one, instead of carrying
+    /// the request out again.
     ///
-    /// **Ordering.** If the request causes a stream event for this connection (for example
-    /// `ToyBump` on a resource this connection is subscribed to), the daemon sends the event
-    /// before the reply. When this call returns, the event is already in every receiver from
-    /// [`Client::events`] that existed when it arrived.
-    pub fn request(&self, body: Request) -> Result<Reply, ClientError> {
-        self.inner.link.request(body, Vec::new(), self.inner.link.tunables.request_timeout)
+    /// Refused without sending anything when the operation is older than the daemon remembers
+    /// operation IDs ([`ClientError::OperationExpired`]), or when it was sent to another daemon
+    /// process before ([`ClientError::AnotherDaemon`]): in both cases a repeat could carry it
+    /// out twice.
+    pub fn perform(&self, operation: &Operation) -> Result<Answer, ClientError> {
+        operation.claim(self.inner.daemon.instance)?;
+        let id = operation.id().to_bytes().to_vec();
+        self.inner.link.request(
+            operation.body().clone(),
+            id,
+            self.inner.link.tunables.request_timeout,
+        )
     }
 
-    /// [`Client::request`] with an idempotency key (spec §6.5 "Reliability").
-    pub(crate) fn request_keyed(
-        &self,
-        body: Request,
-        key: OperationId,
-    ) -> Result<Reply, ClientError> {
-        let wait = self.inner.link.tunables.request_timeout;
-        self.inner.link.request(body, key.to_bytes().to_vec(), wait)
-    }
-
-    /// Sends an input whose reply goes to the input replies; does not wait for it.
-    pub(crate) fn submit_input(
-        &self,
-        key: OperationId,
-        session: ResourceId,
-        body: Request,
-    ) -> Result<(), ClientError> {
-        let now = Instant::now();
-        let register = |router: &mut Router, id| router.register_input(id, key, session, now);
-        self.inner.link.send(key.to_bytes().to_vec(), body, register).map(|_| ())
-    }
-
-    /// Sends a request whose answer goes to the ordered stream `generation`; does not wait
-    /// for it.
-    pub(crate) fn submit_stream(
-        &self,
-        generation: u64,
-        body: Request,
-        request: StreamRequest,
-    ) -> Result<(), ClientError> {
-        let now = Instant::now();
-        let supersedes = request.supersedes();
-        let register =
-            |router: &mut Router, id| router.register_stream(id, generation, request, now);
-        let id = self.inner.link.send(Vec::new(), body, register)?;
-        // Only now that the request is on the wire does it replace the older ones.
-        if let Some(document_id) = supersedes {
-            lock(&self.shared().router).supersede(generation, id, &document_id);
-        }
-        Ok(())
-    }
-
-    /// What the connection's threads share.
-    pub(crate) fn shared(&self) -> &Arc<Shared> {
-        &self.inner.link.shared
-    }
-
-    /// What this connection has dropped or given up so far; see [`ClientStats`].
+    /// What this connection has dropped so far; see [`ClientStats`].
     #[must_use]
     pub fn stats(&self) -> ClientStats {
-        lock(&self.shared().router).stats()
+        lock(&self.inner.link.shared.router).stats
     }
 
-    /// A blocking call found a list beyond its limit in its reply.
-    pub(crate) fn count_oversized(&self) {
-        lock(&self.shared().router).count_oversized();
-    }
-
-    /// A new receiver for stream frames (`request_id == 0`) and the final
+    /// A new receiver for stream messages (`request_id == 0`) and the final
     /// [`ClientEvent::Disconnected`].
     ///
-    /// Session events and document deltas are not among them: they go to the ordered stream
-    /// ([`Client::open_stream`]) only, in their place among the replies a document model
-    /// needs. Everything else (toy events, and stream messages of a newer protocol minor that
-    /// this build decodes) comes here.
+    /// Every receiver gets every stream message that arrives after this call, in order. Call
+    /// it *before* subscribing to anything, otherwise the first messages can be missed.
     ///
-    /// Every receiver gets every such frame that arrives after this call, in order. Call it
-    /// *before* subscribing to a resource, otherwise the first events can be missed.
-    ///
-    /// A receiver buffers up to [`EVENT_QUEUE_CAPACITY`] events. One that falls further behind
-    /// is closed without a `Disconnected` event (its `recv` fails once the buffer is drained),
-    /// while the connection and all other receivers carry on. Its owner then asks for a new
-    /// receiver and subscribes again with the last sequence number it applied (spec §6.5
-    /// "Reliability"). On a connection that has already ended, the receiver yields
-    /// `Disconnected` at once. Dropping a receiver releases its buffer immediately.
+    /// A receiver buffers up to [`EVENT_QUEUE_CAPACITY`] messages. One that falls further
+    /// behind is closed without a `Disconnected` event (its `recv` fails once the buffer is
+    /// drained), while the connection and all other receivers carry on. On a connection that
+    /// has already ended, the receiver yields `Disconnected` at once.
     #[must_use]
     pub fn events(&self) -> EventReceiver {
         let shared = &self.inner.link.shared;
@@ -673,81 +732,87 @@ impl Client {
     /// How many event receivers the connection currently delivers to.
     #[cfg(test)]
     pub(crate) fn receiver_count(&self) -> usize {
-        lock(&self.inner.link.shared.router).subscriber_count()
+        lock(&self.inner.link.shared.router).subscribers.len()
     }
 
-    /// Round trip to the daemon; returns the nonce it echoed.
-    pub fn ping(&self, nonce: u64) -> Result<u64, ClientError> {
-        let reply = self.request(Request::Ping(pb::PingRequest { nonce }))?;
-        Ok(expect_reply!(reply, "Ping", Reply::Ping)?.nonce)
+    /// The daemon's version, channel, instance ID, uptime, connected clients, and live kernel
+    /// sessions (spec §6.1 `console daemon status`).
+    pub fn daemon_status(&self) -> Result<pb::DaemonStatusReply, ClientError> {
+        match self.request(Request::DaemonStatus(pb::DaemonStatus {}))? {
+            Answer::DaemonStatus(status) => Ok(status),
+            _ => Err(ClientError::UnexpectedReply { expected: ReplyKind::DaemonStatus }),
+        }
     }
 
-    /// The daemon's version, channel, process ID, uptime, client count, and live resource
-    /// count.
-    pub fn daemon_status(&self) -> Result<pb::DaemonStatusResponse, ClientError> {
-        let reply = self.request(Request::DaemonStatus(pb::DaemonStatusRequest {}))?;
-        expect_reply!(reply, "DaemonStatus", Reply::DaemonStatus)
+    /// Asks the daemon to stop (spec §6.1 `console daemon stop`). While kernel sessions are
+    /// live the daemon refuses with `BUSY` unless `force` is set; with `force` the answer lists
+    /// the kernel sessions that end with it (spec §3.10: never without an explicit choice).
+    /// On success the connection ends shortly afterwards.
+    pub fn stop_daemon(&self, force: bool) -> Result<pb::DaemonStopping, ClientError> {
+        match self.request(Request::StopDaemon(pb::StopDaemon { force }))? {
+            Answer::DaemonStopping(stopping) => Ok(stopping),
+            _ => Err(ClientError::UnexpectedReply { expected: ReplyKind::DaemonStopping }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod router_tests {
+    //! The refusal rule of [`Router::dispatch`], for both orders of arrival.
+
+    use console_protocol::common::{ErrorCode, RemoteError, pb as common_pb};
+
+    use super::*;
+
+    fn refusal() -> pb::ServerMessage {
+        let error = RemoteError::new(ErrorCode::QuotaExceeded, "full");
+        pb::ServerMessage { request_id: 0, body: Some(Answer::Error(error.into())) }
     }
 
-    /// Asks the daemon to exit. While live resources exist it refuses with
-    /// `PERMISSION_DENIED` unless `force` is set, because stopping the daemon ends them
-    /// (spec §4.5, §6.7). On success the connection ends shortly afterwards.
-    pub fn daemon_stop(&self, force: bool) -> Result<(), ClientError> {
-        let reply = self.request(Request::DaemonStop(pb::DaemonStopRequest { force }))?;
-        expect_reply!(reply, "DaemonStop", Reply::DaemonStop).map(|_| ())
+    fn is_refusal(answer: Result<Option<Answer>, mpsc::TryRecvError>) -> bool {
+        matches!(answer, Ok(Some(Answer::Error(_))))
     }
 
-    /// Creates a toy counter in the daemon. It ticks by itself every `tick_interval_ms`
-    /// milliseconds (10 ms to 1 hour; `INVALID_REQUEST` outside that range); with 0 it only
-    /// advances on [`Client::toy_bump`]. The resource belongs to the daemon and outlives this
-    /// connection.
-    pub fn toy_create(&self, tick_interval_ms: u32) -> Result<ResourceId, ClientError> {
-        let reply = self.request(Request::ToyCreate(pb::ToyCreateRequest { tick_interval_ms }))?;
-        let created = expect_reply!(reply, "ToyCreate", Reply::ToyCreate)?;
-        ResourceId::from_bytes(&created.resource_id)
-            .map_err(|_| ClientError::UnexpectedReply { request: "ToyCreate" })
+    #[test]
+    fn a_refusal_that_arrives_after_the_hello_answers_it() {
+        let mut router = Router::default();
+        let (waiter, answer) = mpsc::sync_channel(1);
+        router.register(1, waiter, true).unwrap();
+        router.dispatch(refusal());
+        assert!(is_refusal(answer.try_recv()));
+        assert!(router.handshake_done);
+        assert_eq!(router.stats, ClientStats::default());
     }
 
-    /// Every toy resource with its last sequence number and value.
-    pub fn toy_list(&self) -> Result<Vec<pb::ToyInfo>, ClientError> {
-        let reply = self.request(Request::ToyList(pb::ToyListRequest {}))?;
-        Ok(expect_reply!(reply, "ToyList", Reply::ToyList)?.resources)
+    #[test]
+    fn a_refusal_that_arrives_before_the_hello_answers_it_even_after_the_close() {
+        let mut router = Router::default();
+        router.dispatch(refusal());
+        router.dispatch(refusal());
+        router.close(DisconnectReason::Remote);
+        let (waiter, answer) = mpsc::sync_channel(1);
+        router.register(1, waiter, true).unwrap();
+        assert!(is_refusal(answer.try_recv()));
+        // Any other request on the closed connection is refused as before.
+        let (waiter, _answer) = mpsc::sync_channel(1);
+        assert!(matches!(router.register(2, waiter, false), Err(ClientError::Disconnected)));
     }
 
-    /// Advances a toy counter by one; returns the sequence number of the resulting event.
-    ///
-    /// If this connection is subscribed to the resource, the event with that sequence number
-    /// has been delivered to its event receivers before this call returns: the daemon sends
-    /// an event that a request causes ahead of the reply to that request.
-    pub fn toy_bump(&self, resource: ResourceId) -> Result<u64, ClientError> {
-        let resource_id = resource.to_bytes().to_vec();
-        let reply = self.request(Request::ToyBump(pb::ToyBumpRequest { resource_id }))?;
-        Ok(expect_reply!(reply, "ToyBump", Reply::ToyBump)?.seq)
-    }
-
-    /// Subscribes this connection to a toy resource. `last_seq` is the sequence number of the
-    /// last event the caller has applied (0 = none).
-    ///
-    /// With `snapshot == false` in the reply, the events after `last_seq` follow on
-    /// [`Client::events`] without a gap or a duplicate, then the live ones. With
-    /// `snapshot == true` the daemon's log no longer reaches back: the caller replaces its
-    /// state with `snapshot_value` at `resume_seq`, and the events after `resume_seq` follow.
-    /// The reply is sent before the first of those events.
-    pub fn toy_subscribe(
-        &self,
-        resource: ResourceId,
-        last_seq: u64,
-    ) -> Result<pb::ToySubscribeResponse, ClientError> {
-        let resource_id = resource.to_bytes().to_vec();
-        let subscribe = pb::ToySubscribeRequest { resource_id, last_seq };
-        let reply = self.request(Request::ToySubscribe(subscribe))?;
-        expect_reply!(reply, "ToySubscribe", Reply::ToySubscribe)
-    }
-
-    /// Destroys a toy resource. Its subscribers receive no further events.
-    pub fn toy_destroy(&self, resource: ResourceId) -> Result<(), ClientError> {
-        let resource_id = resource.to_bytes().to_vec();
-        let reply = self.request(Request::ToyDestroy(pb::ToyDestroyRequest { resource_id }))?;
-        expect_reply!(reply, "ToyDestroy", Reply::ToyDestroy).map(|_| ())
+    #[test]
+    fn after_the_handshake_an_error_without_a_request_is_a_stream_message() {
+        let mut router = Router::default();
+        let (waiter, _answer) = mpsc::sync_channel(1);
+        router.register(1, waiter, true).unwrap();
+        let ack = Answer::HelloAck(common_pb::HelloAck::default());
+        router.dispatch(pb::ServerMessage { request_id: 1, body: Some(ack) });
+        let (sender, events) = mpsc::sync_channel(4);
+        router.subscribe(sender);
+        router.dispatch(refusal());
+        let event = events.try_recv();
+        assert!(
+            matches!(&event, Ok(ClientEvent::Stream(body)) if matches!(**body, Answer::Error(_))),
+            "{event:?}"
+        );
+        assert!(router.refusal.is_none());
     }
 }

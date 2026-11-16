@@ -1,4 +1,4 @@
-# Out-of-process accessibility probe for the Console main window (spec §7.5, Windows).
+# Out-of-process accessibility probe for the Console main window (spec §8.5, Windows).
 #
 # It reads the window's UI Automation tree the way a screen reader does: from another process.
 #
@@ -18,20 +18,19 @@
 #
 # 1. Check (default): start console.exe without a daemon connection, check the labelled shell
 #    elements, close the window, and check that the process exits on its own without having
-#    started a child process (spec §4.5).
+#    started a child process (spec §3.10).
 #
 #      powershell -NoProfile -File uia_probe.ps1 -Exe <path to console.exe>
 #
 #    Exit code: 0 = every check passed, 1 = a check failed, 2 = the window never appeared.
 #
 # 2. Watch (-Attach <pid>): do not start anything. Follow the window of a process that a test
-#    driver started and write one line per change of the daemon status and of the toy resource,
-#    until the file named by -CloseMarker exists; then close the window and exit. The driver
+#    driver started and write one line per change of the daemon status, until the file named
+#    by -CloseMarker exists; then close the window and exit. The driver
 #    (apps/console/tests/e2e.rs) reads the lines from standard output:
 #
 #      WINDOW <tab> name <tab> x,y,w,h <tab> foreground=<bool> <tab> primary_display=<bool>
 #      STATUS <tab> unix-ms <tab> text
-#      TOY    <tab> unix-ms <tab> text
 #      FOREGROUND <tab> unix-ms            (only if the window ever becomes the foreground window)
 #      CLOSED <tab> unix-ms
 #      ERROR  <tab> text
@@ -64,7 +63,6 @@ public static extern uint GetWindowThreadProcessId(System.IntPtr hWnd, out uint 
 '@
 $WM_CLOSE = 0x0010
 $STATUS_ID = 'console.status-bar.daemon'
-$TOY_ID = 'console.content.toy'
 
 # The top-level window that the application itself created: owned by the process and not the
 # console window that Windows may attach to a console-subsystem program.
@@ -124,8 +122,8 @@ if ($Attach -ne 0) {
   # The first query activates AccessKit in the app; GPUI publishes the tree with its next
   # frame, so the elements appear a moment later. An element is looked up again whenever it
   # cannot be read.
-  $status = $null; $toy = $null
-  $lastStatus = $null; $lastToy = $null
+  $status = $null
+  $lastStatus = $null
   $saidForeground = $false
   while ((Get-Date) -lt $deadline) {
     if ($CloseMarker -and (Test-Path -LiteralPath $CloseMarker)) {
@@ -137,10 +135,6 @@ if ($Attach -ne 0) {
     $name = Read-Name $status
     if ($null -eq $name) { try { $status = Find-ById $window $STATUS_ID } catch { $status = $null }; $name = Read-Name $status }
     if ($null -ne $name -and $name -cne $lastStatus) { $lastStatus = $name; Say ("STATUS`t{0}`t{1}" -f (Now-Ms), (One-Line $name)) }
-
-    $name = Read-Name $toy
-    if ($null -eq $name) { try { $toy = Find-ById $window $TOY_ID } catch { $toy = $null }; $name = Read-Name $toy }
-    if ($null -ne $name -and $name -cne $lastToy) { $lastToy = $name; Say ("TOY`t{0}`t{1}" -f (Now-Ms), (One-Line $name)) }
 
     if (-not $saidForeground -and (Is-Foreground $hwnd)) { $saidForeground = $true; Say ("FOREGROUND`t{0}" -f (Now-Ms)) }
     Start-Sleep -Milliseconds $PollMilliseconds
@@ -155,12 +149,11 @@ if ($Attach -ne 0) {
 if (-not $Exe) { Write-Output 'FAIL: pass -Exe <path to console.exe>, or -Attach <pid>'; exit 1 }
 
 # AutomationId -> expected UIA control type and name. The ids are console_ui::a11y_id. The
-# window is started with --no-daemon, so it says that it is offline and follows no resource.
+# window is started with --no-daemon, so it says that it is offline.
 $expected = [ordered]@{
   'console.sidebar'           = @{ Type = 'ControlType.Group';     Name = 'Sidebar' }
   'console.sidebar.heading'   = @{ Type = 'ControlType.Text';      Name = 'Workspaces' }
   'console.content'           = @{ Type = 'ControlType.Group';     Name = 'Content' }
-  'console.content.toy'       = @{ Type = 'ControlType.Text';      Name = 'Toy resource: none' }
   'console.status-bar'        = @{ Type = 'ControlType.StatusBar'; Name = 'Status bar' }
   'console.status-bar.daemon' = @{ Type = 'ControlType.Text';      Name = 'Daemon: offline' }
 }
@@ -250,15 +243,13 @@ try {
     if ($node.control_type -ne $expected[$id].Type) { $failures.Add("${id}: control type $($node.control_type), expected $($expected[$id].Type)") }
     if ($node.name -ne $expected[$id].Name) { $failures.Add("${id}: name '$($node.name)', expected '$($expected[$id].Name)'") }
   }
-  # Structure: the heading is inside the sidebar, the toy resource inside the content region,
-  # the daemon status inside the status bar.
+  # Structure: the heading is inside the sidebar, the daemon status inside the status bar.
   $parents = @{}
   foreach ($node in $nodes) { $parents[$node.automation_id] = $node.parent }
   if ($parents['console.sidebar.heading'] -ne 'console.sidebar') { $failures.Add("heading parent is '$($parents['console.sidebar.heading'])'") }
-  if ($parents['console.content.toy'] -ne 'console.content') { $failures.Add("toy resource parent is '$($parents['console.content.toy'])'") }
   if ($parents['console.status-bar.daemon'] -ne 'console.status-bar') { $failures.Add("daemon status parent is '$($parents['console.status-bar.daemon'])'") }
 
-  # 4. The GUI owns no process (spec §4.5): started with --no-daemon it has started no child.
+  # 4. The GUI owns no process (spec §3.10): started with --no-daemon it has started no child.
   #    conhost.exe is the console host that Windows starts for a console-subsystem program,
   #    not a child of ours. (Read-only query; nothing is done to any process found.)
   $children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($process.Id)" | Where-Object { $_.CreationDate -ge $process.StartTime })

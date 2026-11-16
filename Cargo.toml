@@ -5,11 +5,9 @@ members = ["apps/*", "crates/*", "xtask", "benchmarks", "integration-tests"]
 # with an explicit `-p` (CLAUDE.md "Resource rules").
 default-members = [
   "apps/consoled",
-  "crates/console-blocks",
   "crates/console-client",
   "crates/console-domain",
   "crates/console-input",
-  "crates/console-mux",
   "crates/console-protocol",
   "crates/console-platform",
   "crates/console-pty",
@@ -33,7 +31,6 @@ publish = false
 
 [workspace.dependencies]
 # --- workspace crates -------------------------------------------------------
-console-blocks = { path = "crates/console-blocks" }
 console-client = { path = "crates/console-client" }
 # The daemon as a library: for tests only (the integration harness reads its constants and limits).
 consoled = { path = "apps/consoled" }
@@ -43,7 +40,6 @@ console-protocol = { path = "crates/console-protocol" }
 console-platform = { path = "crates/console-platform" }
 console-pty = { path = "crates/console-pty" }
 console-render = { path = "crates/console-render" }
-console-mux = { path = "crates/console-mux" }
 console-shell = { path = "crates/console-shell" }
 console-terminal = { path = "crates/console-terminal" }
 console-store = { path = "crates/console-store" }

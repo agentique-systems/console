@@ -87,7 +87,7 @@ pub fn own_group(command: &mut Command) {
 }
 
 /// What the end of a terminal session does to a launcher: `SIGHUP` to its process group,
-/// followed by `SIGKILL` (spec §6.7: the daemon must outlive this).
+/// followed by `SIGKILL` (spec §6.8: the daemon must outlive this).
 ///
 /// `child` must have been spawned with [`own_group`], so that the group is the test's own.
 pub fn hang_up_and_kill_group(child: &Child) -> Result<(), OsError> {
@@ -108,6 +108,11 @@ pub struct Job {
 impl Job {
     /// Always [`OsError::Unsupported`].
     pub fn kill_on_close() -> Result<Job, OsError> {
+        Err(OsError::Unsupported("job objects are a Windows facility"))
+    }
+
+    /// Always [`OsError::Unsupported`].
+    pub fn kill_on_close_with_breakaway() -> Result<Job, OsError> {
         Err(OsError::Unsupported("job objects are a Windows facility"))
     }
 

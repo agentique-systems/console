@@ -1,6 +1,6 @@
 [package]
 name = "console-ui"
-description = "GPUI views for Console (spec §7). GUI side only: it talks to the daemon through the IPC contract."
+description = "GPUI views for Console (spec §8). GUI side only: it talks to the daemon through the IPC client."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,10 +15,35 @@ console-protocol.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
+
+# The terminal grid element (`src/terminal`): grapheme clusters and their display width decide
+# which cell a glyph is in (spec §8.2 "one Unicode width and grapheme function shared with the
+# emulator adapter").
+unicode-segmentation.workspace = true
+unicode-width.workspace = true
+
+# The cell chrome (`src/blocks`): the domain vocabulary it displays and the pure head-and-tail
+# preview ranges (spec §3.4). Both crates are GPUI-free and do no I/O.
+console-domain.workspace = true
+console-render.workspace = true
+
+# The daemon connection (`src/daemon`): connect or start the daemon, handshake, the end of a
+# connection (spec §6.8, §7). It is the only way this crate reaches the daemon.
+console-client.workspace = true
+
+# Wakes the connection worker from the client's helper threads, and the view from the worker,
+# without polling (spec §1.5 M-09). Not a new package in the build: GPUI depends on the same
+# version.
+async-channel.workspace = true
+
+# The input element (`src/input`): its encoders until key events replace bytes (spec §5.5).
+# Pure: no I/O and no GPUI.
+console-input.workspace = true
 
 # Linux: the windowing backends. They are also what compiles the AccessKit AT-SPI adapter
 # (`accesskit_unix` is optional in `gpui_linux` and enabled only by `wayland` or `x11`), so a
-# Linux build without them has neither windows nor an accessibility tree (spec §7.5).
+# Linux build without them has neither windows nor an accessibility tree (spec §8.5).
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_platform = { workspace = true, features = ["wayland", "x11"] }
 
@@ -30,21 +55,10 @@ gpui_platform = { workspace = true, features = ["font-kit"] }
 [dev-dependencies]
 # `test-support` provides `#[gpui::test]`, `TestAppContext` and the headless test platform.
 gpui = { workspace = true, features = ["test-support"] }
+# Property tests of the input state machine (`tests/input_state.rs`).
+proptest.workspace = true
 
 [lints]
-workspace = true
-
-# --- WP M1-05: terminal grid element (`src/terminal`) -------------------------------------------
-# Grapheme clusters and their display width decide which cell a glyph is in (spec §8.1 item 1).
-# Both come from the workspace table: the GUI and the daemon side must count grid
-# columns with the same width table (STATUS F-17).
-[dependencies.unicode-segmentation]
-workspace = true
-
-[dependencies.unicode-width]
-workspace = true
-
-[dependencies.tracing]
 workspace = true
 
 # The demo's own tests (it opens unfocused, off the primary display, and never activates itself)
@@ -52,34 +66,3 @@ workspace = true
 [[example]]
 name = "grid_demo"
 test = true
-
-# --- WP M1-11: block chrome (`src/blocks`) -------------------------------------------------------
-# The domain vocabulary the chrome displays (block ids, command metadata, trust, environments)
-# and the pure head-and-tail preview ranges. Both crates are GPUI-free and do no I/O.
-[dependencies.console-domain]
-workspace = true
-
-[dependencies.console-render]
-workspace = true
-
-# --- WP M0-10: daemon connection (`src/daemon`) --------------------------------------------------
-# The client side of the IPC: connect or start the daemon, handshake, requests, event stream
-# (spec §6.5, §6.7). It is the only way this crate reaches the daemon.
-[dependencies.console-client]
-workspace = true
-
-# Wakes the connection worker from the client's reader thread, and the view from the worker,
-# without polling (spec §2.4 M-07). Not a new package in the build: GPUI depends on the same
-# version.
-[dependencies.async-channel]
-workspace = true
-
-# --- WP M1-14: terminal input (`src/input`) -----------------------------------------------------
-# The key, paste, mouse, and focus encoders (spec §7.4). Pure: no I/O and no GPUI.
-[dependencies.console-input]
-workspace = true
-
-# Property tests of the input state machine (`tests/input_state.rs`) and of the toy resource's
-# reducer against a model of the daemon's event log (WP M0-10, `src/daemon/toy.rs`).
-[dev-dependencies.proptest]
-workspace = true

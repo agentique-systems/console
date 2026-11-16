@@ -1,10 +1,10 @@
-//! A one-place channel that keeps only the newest value (spec §7.2: "output updates are
+//! A one-place channel that keeps only the newest value (spec §8.2: "Output updates are
 //! batched per frame").
 //!
 //! The connection worker publishes the state the window should show; the window takes the
 //! newest one when it gets to it. A window that is slow for a moment therefore skips
 //! intermediate states instead of queueing them, and memory stays bounded whatever the daemon
-//! sends. The receiver waits without polling (spec §2.4 M-07).
+//! sends. The receiver waits without polling (spec §1.5 M-09).
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 

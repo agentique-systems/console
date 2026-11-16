@@ -1,14 +1,13 @@
 //! `console`: the GPUI desktop application and CLI entry point (spec §6.1).
 //!
-//! The GUI is a client of the per-user daemon. It owns no PTY and no process: closing the
-//! window or quitting this program terminates nothing (spec §4.5). When no daemon serves the
-//! channel, the GUI starts one, detached, and that daemon outlives it (spec §6.7).
+//! The GUI is a client of the per-user daemon. It owns no pseudoterminal and no process:
+//! closing the window or quitting this program ends nothing (spec §3.10). When no daemon serves
+//! the channel, the GUI starts one, detached, and that daemon outlives it (spec §6.8).
 
 use std::path::PathBuf;
 
 use anyhow::Context as _;
 use clap::Parser;
-use console_domain::{ExecEnv, LaunchSpec};
 use console_protocol::Channel;
 use console_ui::{AppOptions, DaemonLaunch, WindowPlacement};
 
@@ -16,7 +15,7 @@ use console_ui::{AppOptions, DaemonLaunch, WindowPlacement};
 #[derive(Debug, Parser)]
 #[command(name = "console", version, about)]
 struct Cli {
-    /// Release channel whose daemon this window belongs to (spec §6.7).
+    /// Release channel whose daemon this window belongs to (spec §6.8).
     #[arg(long, value_name = "NAME", default_value_t = Channel::stable())]
     channel: Channel,
 
@@ -65,40 +64,13 @@ impl From<Cli> for AppOptions {
             placement,
             daemon,
             data_dir: cli.data_dir,
-            // Detected in `main`, not a flag.
-            shell: None,
         }
     }
 }
 
 fn main() -> anyhow::Result<()> {
-    // Must come first (spec §6.7): when the GUI is inside a job that forbids breakaway, it
-    // starts the daemon through a broker, which runs this executable once more as a helper.
-    // Such a run does its work inside this call and must exit without opening a window.
-    if let Some(code) = console_platform::spawn::broker_helper_main() {
-        std::process::exit(code);
-    }
-    let mut options = AppOptions::from(Cli::parse());
-    if options.daemon != DaemonLaunch::Offline {
-        // The window's terminal runs the user's default profile's shell (spec §4.1, §10.5).
-        // Detection reads files and the registry only; it starts nothing.
-        options.shell = default_shell(&console_platform::profiles::detect());
-    }
+    let options = AppOptions::from(Cli::parse());
     console_ui::run(options).context("Console could not start its window")
-}
-
-/// The launch spec of the detected default profile, when it names a program with an absolute
-/// path (spec §10.5: a host profile always does; a WSL profile names its distribution and its
-/// shell is read there, spec §6.8).
-fn default_shell(detection: &console_platform::profiles::Detection) -> Option<LaunchSpec> {
-    let id = detection.default_id.as_deref()?;
-    let profile = detection.profiles.iter().find(|profile| profile.id == id)?;
-    let launch = &profile.launch;
-    let usable = match launch.env {
-        ExecEnv::Host => std::path::Path::new(&launch.program).is_absolute(),
-        ExecEnv::Wsl { .. } => true,
-    };
-    usable.then(|| launch.clone())
 }
 
 #[cfg(test)]
@@ -160,14 +132,12 @@ mod tests {
                 placement: WindowPlacement::Default,
                 daemon: DaemonLaunch::Autostart,
                 data_dir: None,
-                shell: None,
             }
         );
         assert_eq!(AppOptions::default().daemon, DaemonLaunch::Offline);
         assert_ne!(product, AppOptions::default());
     }
 
-    /// Required test 8.
     #[test]
     fn the_daemon_flags_select_how_the_window_connects() {
         assert_eq!(options(&["console"]).unwrap().daemon, DaemonLaunch::Autostart);
@@ -232,80 +202,5 @@ mod tests {
         assert!(!summary.contains("--no-activate"));
         assert!(!summary.contains("--avoid-primary-display"));
         assert!(summary.contains("--no-daemon"));
-    }
-
-    fn profile(id: &str, launch: LaunchSpec) -> console_platform::profiles::DetectedProfile {
-        use console_platform::profiles::{DetectedProfile, ProfileSource, ShellFamily};
-        DetectedProfile {
-            id: id.to_owned(),
-            name: id.to_owned(),
-            family: ShellFamily::Other,
-            source: ProfileSource::HostShell,
-            launch,
-            version: None,
-            hidden: false,
-            note: None,
-        }
-    }
-
-    fn launch(env: ExecEnv, program: &str) -> LaunchSpec {
-        LaunchSpec {
-            env,
-            program: program.to_owned(),
-            args: Vec::new(),
-            cwd: None,
-            env_overrides: Vec::new(),
-        }
-    }
-
-    /// The window's terminal runs the default profile's shell, by absolute path (spec §4.1).
-    #[test]
-    fn the_terminal_runs_the_default_profiles_shell() {
-        use console_platform::profiles::Detection;
-        let absolute = if cfg!(windows) { "C:\\Windows\\System32\\cmd.exe" } else { "/bin/sh" };
-        let detection = Detection {
-            profiles: vec![
-                profile("host:other", launch(ExecEnv::Host, "/usr/bin/other")),
-                profile("host:default", launch(ExecEnv::Host, absolute)),
-            ],
-            default_id: Some("host:default".to_owned()),
-            warnings: Vec::new(),
-        };
-        assert_eq!(default_shell(&detection), Some(launch(ExecEnv::Host, absolute)));
-
-        // No default, or a default without an absolute program: no shell, no session.
-        let none = Detection { default_id: None, ..detection.clone() };
-        assert_eq!(default_shell(&none), None);
-        let relative = Detection {
-            profiles: vec![profile("host:rel", launch(ExecEnv::Host, "cmd.exe"))],
-            default_id: Some("host:rel".to_owned()),
-            warnings: Vec::new(),
-        };
-        assert_eq!(default_shell(&relative), None);
-        // A WSL profile names its distribution; its shell is read there (spec §6.8).
-        let wsl = launch(ExecEnv::Wsl { distro: "Ubuntu".into() }, "");
-        let detection = Detection {
-            profiles: vec![profile("wsl:Ubuntu", wsl.clone())],
-            default_id: Some("wsl:Ubuntu".to_owned()),
-            warnings: Vec::new(),
-        };
-        assert_eq!(default_shell(&detection), Some(wsl));
-    }
-
-    /// Spec §6.7: an executable that may start the daemon runs the broker hook before
-    /// anything else, or a daemon started from inside a job dies with that job.
-    #[test]
-    fn main_runs_the_broker_hook_before_anything_else() {
-        let source = include_str!("main.rs");
-        let body = source.split_once("fn main() -> anyhow::Result<()> {").expect("main exists").1;
-        let first_statement = body
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty() && !line.starts_with("//"))
-            .expect("main has a body");
-        assert_eq!(
-            first_statement,
-            "if let Some(code) = console_platform::spawn::broker_helper_main() {"
-        );
     }
 }

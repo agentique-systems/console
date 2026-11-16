@@ -1,8 +1,8 @@
 //! Requests to stop that reach the daemon from outside the IPC protocol: console control
-//! events and termination signals (brief item 9; WP M0-04 review; spec §6.7, §11.4).
+//! events and termination signals (spec §6.8, §13.5 "Debugging": `consoled --foreground`).
 //!
-//! The PTY layer clears the process-wide "ignore Ctrl-C" attribute when it spawns sessions, so
-//! the daemon must not rely on being immune: it handles these events.
+//! A process the daemon's console or process group shares can deliver these events at any
+//! time, so the daemon does not rely on being immune: it handles them.
 //!
 //! # What is graceful
 //!
@@ -16,9 +16,9 @@
 //! | Windows | Ctrl-C, Ctrl-Break, closing the console window, and logoff or system shutdown where Windows delivers them to a console process. For the last three Windows ends the process when the handler returns and after 5 s at the latest (`CLOSE_GRACE`), so the shutdown has that long. |
 //! | Linux, macOS | `SIGINT`, `SIGTERM`, `SIGHUP` (compile-checked only until CI runs there). |
 //!
-//! **Shutdown path:** such a request stops the daemon the way a forced `DaemonStop` does. The
-//! endpoint closes, every connection gets up to [`Limits::flush_timeout`] (2 s) to receive
-//! what is queued for it, live resources end with the process, and the exit code is 0.
+//! **Shutdown path:** such a request stops the daemon the way `stop_daemon` does. The endpoint
+//! closes, every connection gets up to [`Limits::flush_timeout`] (2 s) to receive what is
+//! queued for it, and the exit code is 0.
 //!
 //! **A second interrupt forces the exit.** When a stop has already been requested through
 //! the handler and another Ctrl-C (`SIGINT`) arrives, the daemon does not wait for its
@@ -30,7 +30,7 @@
 //!
 //! # The seam
 //!
-//! The daemon is platform-neutral (spec §11.1 rule 4). Between the platform's handler, whose
+//! The daemon is platform-neutral (spec §13.1 rule 3). Between the platform's handler, whose
 //! callback runs on a thread of the operating system's choosing and may block, and the
 //! daemon's async serving loop sits [`bridge`], with two halves:
 //!

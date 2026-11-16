@@ -1,8 +1,8 @@
-//! When to try the daemon again (spec §6.7, §2.4 M-05 and M-07).
+//! When to try the daemon again (spec §6.8, §1.5 M-07 and M-09).
 //!
 //! Two goals pull in opposite directions. A window that lost its daemon should be back as soon
-//! as the daemon is (M-05: reconnect p95 < 300 ms), so the first retry is immediate. A window
-//! whose daemon stays away must not spin (M-07: an idle GUI uses less than 1 % of one core), so
+//! as the daemon is (M-07: reconnect p95 < 300 ms), so the first retry is immediate. A window
+//! whose daemon stays away must not spin (M-09: an idle GUI uses less than 1 % of one core), so
 //! the wait doubles up to a cap, and while it waits nothing else wakes the process.
 
 use std::time::Duration;
@@ -78,7 +78,7 @@ mod tests {
         assert_eq!(reconnect_delay(u32::MAX), RECONNECT_DELAY_CAP);
     }
 
-    /// Spec §2.4 M-07: a window whose daemon stays away wakes up rarely. Over ten minutes the
+    /// Spec §1.5 M-09: a window whose daemon stays away wakes up rarely. Over ten minutes the
     /// schedule makes at most one attempt per cap interval, plus the quick ones at the start.
     #[test]
     fn a_missing_daemon_costs_few_wakeups() {

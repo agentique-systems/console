@@ -1,4 +1,5 @@
-//! Clients in processes of their own (spec §14.1 "Multiplexer", §14.3 Spike C).
+//! Clients in processes of their own (spec §3.10 invariant, §7.5, §15.1 "Session host and
+//! multiplexer: attach/detach, simultaneous input, GUI hard kill").
 //!
 //! A [`ClientScript`] is a short list of [`Step`]s. [`DaemonHarness::client_process`] starts
 //! the `it-client` executable with the script on its command line; the executable runs
@@ -21,24 +22,23 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail, ensure};
-use console_client::{Autostart, Client, ClientError, ClientEvent, ClientOptions, EventReceiver};
-use console_domain::ResourceId;
-use console_protocol::version::CLIENT_SUPPORTED;
-use console_protocol::{Channel, pb};
-use pb::client_frame::Body as Request;
+use console_client::{Autostart, Client, ClientError, ClientEvent, ClientOptions};
+use console_protocol::Channel;
+use console_protocol::client::{CLIENT_SUPPORTED, pb};
+use console_protocol::common::ErrorCode;
+use console_protocol::common::handshake::ClientKind;
 
 use crate::harness::{
     AUTOSTART_CONNECT_TIMEOUT, DaemonHarness, SAFETY_IDLE_EXIT_SECS, STEP, breakaway_refused,
-    helper_program, sweep_leftovers, wait_until,
+    helper_program, hex, sweep_leftovers, wait_until,
 };
 use crate::os;
-use crate::raw::{RawClient, encode_frames};
-use crate::shadow::ToyShadow;
+use crate::raw::{RawClient, encode_frames, status_request};
 
 /// Marks a line a helper process writes for its parent.
 pub const MARK: &str = "@@ ";
 
-/// The helper's exit code when a step failed or the stream violated an invariant.
+/// The helper's exit code when a step failed.
 pub const EXIT_VIOLATION: i32 = 5;
 /// The helper's exit code when its lifetime ran out.
 pub const EXIT_EXPIRED: i32 = 3;
@@ -52,64 +52,39 @@ pub enum Step {
     /// test put the process into a job object, or line several processes up, first.
     Gate,
     /// Connect and shake hands, starting the daemon if the script allows it. Reports
-    /// `connected daemon_pid=<pid> spawned=<pid|none> method=<method|none> ms=<n>`, or
+    /// `connected instance=<hex> spawned=<pid|none> method=<method|none> ms=<n>`, or
     /// `refused <error>` before the step fails when the start was refused because a job of
     /// the helper forbids breakaway (spec §6.8).
     Connect,
-    /// Create a toy resource that ticks by itself every `tick_ms` milliseconds (0: only on
-    /// request) and make it the current one. Reports `created toy=<id>`.
-    Create {
-        /// The tick period in milliseconds.
-        tick_ms: u32,
-    },
-    /// Make an existing toy resource the current one.
-    Toy(ResourceId),
-    /// Subscribe to the current resource as a shadow that has applied everything up to
-    /// `last_seq`, where the counter was `value`. Reports
-    /// `subscribed snapshot=<bool> resume=<seq> value=<n>`.
-    Subscribe {
-        /// The last sequence number the shadow has applied.
-        last_seq: u64,
-        /// The counter's value at `last_seq`.
-        value: u64,
-    },
-    /// Advance the current resource `count` times. Reports `bumped n=<count> last=<seq>`.
-    Bump {
+    /// Ask the daemon for its status `count` times. Reports
+    /// `status n=<count> clients=<n> instance=<hex>` from the last answer.
+    Status {
         /// How many requests to send.
-        count: u64,
+        count: u32,
     },
-    /// Apply events until the shadow has reached `seq`. Reports
-    /// `reached seq=<n> value=<n> applied=<n>`.
-    Until {
-        /// The sequence number to reach.
-        seq: u64,
-    },
-    /// Apply events until the connection ends, reporting `applied seq=<n> value=<n>` for each
-    /// and `disconnected reason=<text>` at the end.
+    /// Wait until the connection ends, and report `disconnected reason=<text>`.
     Watch,
-    /// Advance the current resource again and again until the connection ends: a client that
-    /// always has a request in flight. Reports `flooding` after the first reply and
-    /// `disconnected` at the end.
+    /// Ask for the status again and again until the connection ends: a client that always
+    /// has a request in flight. Reports `flooding` after the first answer and `disconnected`
+    /// at the end.
     Flood,
-    /// `count` times: connect, shake hands, subscribe to the current resource from sequence
-    /// number 0, apply the `replay` events the daemon replays, disconnect. Reports
+    /// `count` times: connect, shake hands, ask for the status, disconnect. Reports
     /// `cycled n=<count> refused=<n> ms=<n>`; `refused` counts connections the daemon turned
     /// away with `QUOTA_EXCEEDED`.
     Cycle {
         /// How many cycles.
         count: u32,
-        /// How many events the resource's log holds: each cycle applies that many.
-        replay: u64,
     },
-    /// On a raw connection: shake hands, write `count` bump requests in one write without
-    /// reading a single reply, report `pipelined n=<count>`, and exit at once with code 0: a
+    /// On a raw connection: shake hands, write `count` status requests in one write without
+    /// reading a single answer, report `pipelined n=<count>`, and exit at once with code 0: a
     /// client that leaves in good order while its requests are in flight.
     RawPipeline {
         /// How many requests to leave behind.
         count: u32,
     },
-    /// On a raw connection: send the handshake and a subscription to the current resource,
-    /// report `unread`, and never read a byte until the process is killed or expires.
+    /// On a raw connection: send the handshake and more status requests than the daemon's
+    /// queue holds, report `unread`, and never read a byte until the process is killed or
+    /// expires.
     RawUnread,
     /// `rounds` times: connect and send something that is not the protocol (bytes that are
     /// no message, a header that announces 4 GiB, noise after a handshake, a request without
@@ -128,14 +103,10 @@ impl Step {
         match self {
             Step::Gate => "gate".to_owned(),
             Step::Connect => "connect".to_owned(),
-            Step::Create { tick_ms } => format!("create:{tick_ms}"),
-            Step::Toy(toy) => format!("toy:{toy}"),
-            Step::Subscribe { last_seq, value } => format!("sub:{last_seq}:{value}"),
-            Step::Bump { count } => format!("bump:{count}"),
-            Step::Until { seq } => format!("until:{seq}"),
+            Step::Status { count } => format!("status:{count}"),
             Step::Watch => "watch".to_owned(),
             Step::Flood => "flood".to_owned(),
-            Step::Cycle { count, replay } => format!("cycle:{count}:{replay}"),
+            Step::Cycle { count } => format!("cycle:{count}"),
             Step::RawPipeline { count } => format!("raw-pipeline:{count}"),
             Step::RawUnread => "raw-unread".to_owned(),
             Step::Garbage { rounds } => format!("garbage:{rounds}"),
@@ -153,26 +124,10 @@ impl Step {
         let step = match name {
             "gate" => Step::Gate,
             "connect" => Step::Connect,
-            "create" => Step::Create { tick_ms: number(parts.next(), arg)? },
-            // A resource ID contains no colon.
-            "toy" => Step::Toy(
-                parts
-                    .next()
-                    .and_then(|id| id.parse().ok())
-                    .ok_or_else(|| anyhow!("step {arg:?} needs a resource ID"))?,
-            ),
-            "sub" => Step::Subscribe {
-                last_seq: number(parts.next(), arg)?,
-                value: number(parts.next(), arg)?,
-            },
-            "bump" => Step::Bump { count: number(parts.next(), arg)? },
-            "until" => Step::Until { seq: number(parts.next(), arg)? },
+            "status" => Step::Status { count: number(parts.next(), arg)? },
             "watch" => Step::Watch,
             "flood" => Step::Flood,
-            "cycle" => Step::Cycle {
-                count: number(parts.next(), arg)?,
-                replay: number(parts.next(), arg)?,
-            },
+            "cycle" => Step::Cycle { count: number(parts.next(), arg)? },
             "raw-pipeline" => Step::RawPipeline { count: number(parts.next(), arg)? },
             "raw-unread" => Step::RawUnread,
             "garbage" => Step::Garbage { rounds: number(parts.next(), arg)? },
@@ -230,34 +185,10 @@ impl ClientScript {
         self.step(Step::Connect)
     }
 
-    /// Appends [`Step::Create`].
+    /// Appends [`Step::Status`].
     #[must_use]
-    pub fn create(self, tick_ms: u32) -> ClientScript {
-        self.step(Step::Create { tick_ms })
-    }
-
-    /// Appends [`Step::Toy`].
-    #[must_use]
-    pub fn toy(self, toy: ResourceId) -> ClientScript {
-        self.step(Step::Toy(toy))
-    }
-
-    /// Appends [`Step::Subscribe`] for a shadow that has applied nothing yet.
-    #[must_use]
-    pub fn subscribe(self) -> ClientScript {
-        self.step(Step::Subscribe { last_seq: 0, value: 0 })
-    }
-
-    /// Appends [`Step::Bump`].
-    #[must_use]
-    pub fn bump(self, count: u64) -> ClientScript {
-        self.step(Step::Bump { count })
-    }
-
-    /// Appends [`Step::Until`].
-    #[must_use]
-    pub fn until(self, seq: u64) -> ClientScript {
-        self.step(Step::Until { seq })
+    pub fn status(self, count: u32) -> ClientScript {
+        self.step(Step::Status { count })
     }
 
     /// Appends [`Step::Watch`].
@@ -266,7 +197,7 @@ impl ClientScript {
         self.step(Step::Watch)
     }
 
-    /// The client may start the daemon when none serves the channel (spec §6.7), with the
+    /// The client may start the daemon when none serves the channel (spec §6.8), with the
     /// harness's daemon binary, data directory, and idle exit time.
     #[must_use]
     pub fn autostart(mut self) -> ClientScript {
@@ -274,8 +205,8 @@ impl ClientScript {
         self
     }
 
-    /// The process leads a process group of its own (POSIX; no effect on Windows), so that
-    /// `os::hang_up_and_kill_group` reaches it and its descendants and nothing else.
+    /// The helper leads a process group of its own (Unix), so the test can end it and
+    /// everything it started with one signal.
     #[must_use]
     pub fn own_group(mut self) -> ClientScript {
         self.own_group = true;
@@ -327,13 +258,6 @@ impl Line {
         self.field(key)
             .and_then(|value| value.parse().ok())
             .ok_or_else(|| anyhow!("no number {key}= in the line {:?} {:?}", self.kind, self.text))
-    }
-
-    /// The value of `toy=<id>`.
-    pub fn toy(&self) -> anyhow::Result<ResourceId> {
-        self.field("toy")
-            .and_then(|value| value.parse().ok())
-            .ok_or_else(|| anyhow!("no toy= in the line {:?} {:?}", self.kind, self.text))
     }
 }
 
@@ -611,7 +535,7 @@ impl Invocation {
             }
         }
         let channel = channel.context("--channel is required")?;
-        let mut options = ClientOptions::new(channel, pb::ClientKind::Cli);
+        let mut options = ClientOptions::new(channel, ClientKind::Cli);
         if autostart {
             options.autostart = Autostart::IfAbsent {
                 daemon_program: daemon.context("--autostart needs --daemon")?,
@@ -633,25 +557,11 @@ impl Invocation {
 struct State {
     options: ClientOptions,
     client: Option<Client>,
-    events: Option<EventReceiver>,
-    toy: Option<ResourceId>,
-    shadow: Option<ToyShadow>,
 }
 
 impl State {
     fn client(&self) -> anyhow::Result<&Client> {
         self.client.as_ref().context("the script must connect first")
-    }
-
-    fn toy(&self) -> anyhow::Result<ResourceId> {
-        self.toy.context("the script must create or name a toy resource first")
-    }
-
-    fn stream(&mut self) -> anyhow::Result<(&mut ToyShadow, &EventReceiver)> {
-        match (self.shadow.as_mut(), self.events.as_ref()) {
-            (Some(shadow), Some(events)) => Ok((shadow, events)),
-            _ => bail!("the script must subscribe first"),
-        }
     }
 
     fn run(&mut self, step: Step) -> anyhow::Result<()> {
@@ -675,94 +585,57 @@ impl State {
                     || ("none".to_owned(), "none".to_owned()),
                     |spawned| (spawned.pid.to_string(), spawned.method.to_string()),
                 );
+                let instance = hex(&client.daemon().instance.to_bytes());
                 say(
                     "connected",
-                    &format!(
-                        "daemon_pid={} spawned={spawned} method={method} ms={ms}",
-                        client.daemon().pid
-                    ),
+                    &format!("instance={instance} spawned={spawned} method={method} ms={ms}"),
                 );
                 self.client = Some(client);
             }
-            Step::Create { tick_ms } => {
-                let toy = self.client()?.toy_create(tick_ms).context("create a toy resource")?;
-                self.toy = Some(toy);
-                say("created", &format!("toy={toy}"));
-            }
-            Step::Toy(toy) => self.toy = Some(toy),
-            Step::Subscribe { last_seq, value } => {
-                let toy = self.toy()?;
-                // The receiver first: no event of the subscription can be missed.
-                if self.events.is_none() {
-                    self.events = Some(self.client()?.events());
-                }
-                let mut shadow = ToyShadow::at(toy, last_seq, value);
-                let response = shadow.subscribe(self.client()?).context("subscribe")?;
-                say(
-                    "subscribed",
-                    &format!(
-                        "snapshot={} resume={} value={}",
-                        response.snapshot, response.resume_seq, response.snapshot_value
-                    ),
-                );
-                self.shadow = Some(shadow);
-            }
-            Step::Bump { count } => {
-                let (client, toy) = (self.client()?, self.toy()?);
-                let mut last = 0;
+            Step::Status { count } => {
+                let client = self.client()?;
+                let mut last = None;
                 for _ in 0..count {
-                    last = client.toy_bump(toy).context("bump")?;
+                    last = Some(client.daemon_status().context("status")?);
                 }
-                say("bumped", &format!("n={count} last={last}"));
-            }
-            Step::Until { seq } => {
-                let (shadow, events) = self.stream()?;
-                shadow.pump_until(events, seq, STEP)?;
+                let last = last.context("status:0 asks nothing")?;
                 say(
-                    "reached",
+                    "status",
                     &format!(
-                        "seq={} value={} applied={}",
-                        shadow.seq(),
-                        shadow.value(),
-                        shadow.applied()
+                        "n={count} clients={} instance={}",
+                        last.clients,
+                        hex(&last.instance_id)
                     ),
                 );
             }
             Step::Watch => {
-                let (shadow, events) = self.stream()?;
-                loop {
-                    match events.recv() {
-                        Ok(ClientEvent::Disconnected(reason)) => {
-                            say("disconnected", &format!("reason={reason:?}"));
-                            break;
-                        }
-                        Ok(event) => {
-                            if shadow.apply(&event)? {
-                                say(
-                                    "applied",
-                                    &format!("seq={} value={}", shadow.seq(), shadow.value()),
-                                );
-                            }
-                        }
-                        Err(_) => bail!("the event receiver fell behind and was closed"),
+                let events = self.client()?.events();
+                match events.recv() {
+                    Ok(ClientEvent::Disconnected(reason)) => {
+                        say("disconnected", &format!("reason={reason:?}"));
                     }
+                    // No stream message is expected from a daemon this client did not
+                    // subscribe to anything at.
+                    Ok(ClientEvent::Stream(body)) => {
+                        bail!("an unexpected stream message {body:?}")
+                    }
+                    Err(_) => bail!("the event receiver fell behind and was closed"),
                 }
             }
             Step::Flood => {
-                let (client, toy) = (self.client()?, self.toy()?);
-                client.toy_bump(toy).context("the first bump")?;
+                let client = self.client()?;
+                client.daemon_status().context("the first status")?;
                 say("flooding", "");
                 loop {
-                    match client.toy_bump(toy) {
+                    match client.daemon_status() {
                         Ok(_) => {}
                         Err(ClientError::Disconnected) => break,
-                        Err(error) => return Err(error).context("bump"),
+                        Err(error) => return Err(error).context("status"),
                     }
                 }
                 say("disconnected", "reason=request-failed");
             }
-            Step::Cycle { count, replay } => {
-                let toy = self.toy()?;
+            Step::Cycle { count } => {
                 let mut options = self.options.clone();
                 options.autostart = Autostart::Never;
                 let begun = Instant::now();
@@ -771,9 +644,7 @@ impl State {
                     let client = match Client::connect(&options) {
                         Ok(client) => client,
                         // The documented limit (`Limits::max_connections`).
-                        Err(ClientError::Remote(error))
-                            if error.code == pb::ErrorCode::QuotaExceeded =>
-                        {
+                        Err(error) if error.code() == Some(ErrorCode::QuotaExceeded) => {
                             refused += 1;
                             continue;
                         }
@@ -781,44 +652,31 @@ impl State {
                             return Err(error).with_context(|| format!("connect in cycle {cycle}"));
                         }
                     };
-                    let events = client.events();
-                    let mut shadow = ToyShadow::new(toy);
-                    let response = shadow
-                        .subscribe(&client)
-                        .with_context(|| format!("subscribe in cycle {cycle}"))?;
-                    ensure!(!response.snapshot, "cycle {cycle}: a snapshot instead of a replay");
-                    shadow
-                        .pump_until(&events, replay, STEP)
-                        .with_context(|| format!("replay in cycle {cycle}"))?;
+                    client.daemon_status().with_context(|| format!("status in cycle {cycle}"))?;
                 }
                 let ms = begun.elapsed().as_millis();
                 say("cycled", &format!("n={count} refused={refused} ms={ms}"));
             }
             Step::RawPipeline { count } => {
-                let toy = self.toy()?;
                 let mut raw = RawClient::connect(&self.options.channel)?;
                 raw.handshake(CLIENT_SUPPORTED)?;
                 let first = raw.next_request_id();
-                let frames = (0..u64::from(count)).map(|i| pb::ClientFrame {
-                    request_id: first + i,
-                    operation_id: Vec::new(),
-                    body: Some(Request::ToyBump(pb::ToyBumpRequest {
-                        resource_id: toy.to_bytes().to_vec(),
-                    })),
-                });
+                let frames = (0..u64::from(count)).map(|i| status_request(first + i));
                 raw.write_bytes(&encode_frames(frames)?)?;
                 say("pipelined", &format!("n={count}"));
                 // Leave in good order, with every request still in flight.
                 std::process::exit(0);
             }
             Step::RawUnread => {
-                let toy = self.toy()?;
                 let mut raw = RawClient::connect_unread(&self.options.channel)?;
                 raw.send_hello(CLIENT_SUPPORTED)?;
-                raw.send(Request::ToySubscribe(pb::ToySubscribeRequest {
-                    resource_id: toy.to_bytes().to_vec(),
-                    last_seq: 0,
-                }))?;
+                // More than the pipe and the daemon's queue hold together: the write blocks
+                // once the daemon holds this client's requests back.
+                let first = raw.next_request_id();
+                let frames = (0..60_000u64).map(|i| status_request(first + i));
+                let bytes = encode_frames(frames)?;
+                let mut stream = raw.clone_stream()?;
+                std::thread::spawn(move || stream.write_all(&bytes));
                 say("unread", "");
                 // Holds the connection and reads nothing until the process is killed or its
                 // lifetime ends.
@@ -847,7 +705,7 @@ impl State {
                         // A request without a body after a good handshake.
                         _ => {
                             raw.handshake(CLIENT_SUPPORTED)?;
-                            let frame = pb::ClientFrame {
+                            let frame = pb::ClientMessage {
                                 request_id: 7,
                                 operation_id: Vec::new(),
                                 body: None,
@@ -858,9 +716,9 @@ impl State {
                     let frames = raw
                         .frames_until_closed(STEP)
                         .with_context(|| format!("garbage round {round}"))?;
-                    let typed = frames
-                        .iter()
-                        .any(|frame| matches!(frame.body, Some(pb::server_frame::Body::Error(_))));
+                    let typed = frames.iter().any(|frame| {
+                        matches!(frame.body, Some(pb::server_message::Body::Error(_)))
+                    });
                     ensure!(typed, "garbage round {round}: closed without a typed error");
                     closed += 1;
                 }
@@ -873,14 +731,13 @@ impl State {
 
 /// `it-client leak <data-dir>`: plays a test process that is killed before it could stop the
 /// daemon it autostarted. It creates a harness of its own in the caller's directory, connects
-/// (which starts the daemon, detached), reports `leaked channel=<name> daemon_pid=<pid>`, and
+/// (which starts the daemon, detached), reports `leaked channel=<name> instance=<hex>`, and
 /// then waits to be killed. When the start is refused because a job of this process forbids
 /// breakaway (spec §6.8), it reports `refused <error>` instead and exits.
 ///
 /// The data directory belongs to the caller, which removes it: this process dies without
-/// tidying up, by design. The daemon it leaves behind holds no resource and runs with the
-/// harness's short idle exit, so it leaves by itself even if nobody sweeps it. The process
-/// ends itself after 60 s.
+/// tidying up, by design. The daemon it leaves behind runs with the harness's short idle
+/// exit, so it leaves by itself even if nobody sweeps it. The process ends itself after 60 s.
 fn leak(data_dir: Option<&String>) -> i32 {
     std::thread::spawn(|| {
         std::thread::sleep(Duration::from_secs(60));
@@ -891,8 +748,9 @@ fn leak(data_dir: Option<&String>) -> i32 {
         let data_dir = data_dir.context("leak needs the data directory as its argument")?;
         let harness =
             DaemonHarness::autostart_in("leak", SAFETY_IDLE_EXIT_SECS, Path::new(data_dir))?;
-        let client = harness.client(pb::ClientKind::Cli)?;
-        say("leaked", &format!("channel={} daemon_pid={}", harness.channel(), client.daemon().pid));
+        let client = harness.client(ClientKind::Cli)?;
+        let instance = hex(&client.daemon().instance.to_bytes());
+        say("leaked", &format!("channel={} instance={instance}", harness.channel()));
         loop {
             std::thread::sleep(Duration::from_secs(1));
         }
@@ -944,8 +802,7 @@ pub fn helper_main() -> i32 {
         std::process::exit(EXIT_EXPIRED);
     });
 
-    let mut state =
-        State { options: invocation.options, client: None, events: None, toy: None, shadow: None };
+    let mut state = State { options: invocation.options, client: None };
     for step in invocation.steps {
         if let Err(error) = state.run(step) {
             let text = format!("{error:#}").replace(['\r', '\n'], " ");
@@ -966,18 +823,13 @@ mod tests {
 
     #[test]
     fn every_step_survives_the_command_line() {
-        let toy = ResourceId::new();
         let steps = [
             Step::Gate,
             Step::Connect,
-            Step::Create { tick_ms: 20 },
-            Step::Toy(toy),
-            Step::Subscribe { last_seq: 7, value: 9 },
-            Step::Bump { count: 500 },
-            Step::Until { seq: 1000 },
+            Step::Status { count: 7 },
             Step::Watch,
             Step::Flood,
-            Step::Cycle { count: 500, replay: 16 },
+            Step::Cycle { count: 500 },
             Step::RawPipeline { count: 300 },
             Step::RawUnread,
             Step::Garbage { rounds: 200 },
@@ -989,7 +841,7 @@ mod tests {
 
     #[test]
     fn malformed_steps_are_refused() {
-        for arg in ["", "dance", "bump", "bump:x", "sub:1", "toy:nope", "gate:1", "until:1:2"] {
+        for arg in ["", "dance", "status", "status:x", "cycle:1:2", "gate:1", "watch:1"] {
             assert!(Step::from_arg(arg).is_err(), "{arg:?}");
         }
     }
@@ -997,9 +849,10 @@ mod tests {
     #[test]
     fn report_lines_are_parsed() {
         let line =
-            Line::parse("@@ connected daemon_pid=12 spawned=none method=breakaway ms=3").unwrap();
+            Line::parse("@@ connected instance=0a1b spawned=none method=breakaway ms=3").unwrap();
         assert_eq!(line.kind, "connected");
-        assert_eq!(line.num("daemon_pid").unwrap(), 12);
+        assert_eq!(line.field("instance"), Some("0a1b"));
+        assert_eq!(line.num("ms").unwrap(), 3);
         assert_eq!(line.field("method"), Some("breakaway"));
         assert_eq!(line.field("spawned"), Some("none"));
         assert!(line.num("spawned").is_err());
@@ -1013,7 +866,7 @@ mod tests {
     #[test]
     fn the_helper_command_line_is_parsed() {
         let args: Vec<String> =
-            ["--channel", "t-x-1-1", "--lifetime-secs", "7", "--", "connect", "bump:3"]
+            ["--channel", "t-x-1-1", "--lifetime-secs", "7", "--", "connect", "status:3"]
                 .iter()
                 .map(ToString::to_string)
                 .collect();
@@ -1021,7 +874,7 @@ mod tests {
         assert_eq!(invocation.options.channel.as_str(), "t-x-1-1");
         assert_eq!(invocation.options.autostart, Autostart::Never);
         assert_eq!(invocation.lifetime, Duration::from_secs(7));
-        assert_eq!(invocation.steps, [Step::Connect, Step::Bump { count: 3 }]);
+        assert_eq!(invocation.steps, [Step::Connect, Step::Status { count: 3 }]);
 
         // Autostart needs the daemon binary and the data directory.
         let args: Vec<String> =

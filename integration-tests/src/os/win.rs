@@ -10,7 +10,8 @@ use anyhow::{Context, ensure};
 use console_platform::process::ProcessHandle;
 use windows::Win32::Foundation::{FILETIME, HANDLE, NTSTATUS};
 use windows::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT,
+    JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
     SetInformationJobObject,
 };
@@ -237,9 +238,9 @@ pub fn hang_up_and_kill_group(_child: &Child) -> Result<(), OsError> {
     Err(OsError::Unsupported("process groups and SIGHUP are POSIX facilities"))
 }
 
-/// A job object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and **no** breakaway, created and
-/// owned by the test: what an IDE, a terminal, or a test harness wraps its children in
-/// (spec §6.7, §19).
+/// A job object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, created and owned by the test: what an
+/// IDE, a terminal, or a test harness wraps its children in (spec §6.8, §20 "Daemon killed by
+/// launcher job teardown on Windows"). With or without breakaway.
 ///
 /// Closing it ([`Job::close`], or dropping it) terminates every process in it. Only processes
 /// the test itself assigned, and their descendants, are ever in it.
@@ -247,8 +248,20 @@ pub fn hang_up_and_kill_group(_child: &Child) -> Result<(), OsError> {
 pub struct Job(OwnedHandle);
 
 impl Job {
-    /// Creates an empty, unnamed job that kills its processes when its last handle closes.
+    /// Creates an empty, unnamed job that kills its processes when its last handle closes, and
+    /// that forbids breakaway.
     pub fn kill_on_close() -> Result<Job, OsError> {
+        Self::create(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
+    }
+
+    /// Like [`Job::kill_on_close`], and a process in it may be created outside it
+    /// (`JOB_OBJECT_LIMIT_BREAKAWAY_OK`): the job of a launcher that lets `consoled` break
+    /// away (spec §6.8 `CREATE_BREAKAWAY_FROM_JOB`).
+    pub fn kill_on_close_with_breakaway() -> Result<Job, OsError> {
+        Self::create(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK)
+    }
+
+    fn create(flags: JOB_OBJECT_LIMIT) -> Result<Job, OsError> {
         let failed =
             |what: &str, error: windows::core::Error| OsError::Failed(format!("{what}: {error}"));
         // SAFETY: default security attributes and no name.
@@ -258,7 +271,7 @@ impl Job {
         // can open an unnamed job, so this is its only handle.
         let job = unsafe { OwnedHandle::from_raw_handle(job.0) };
         let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        info.BasicLimitInformation.LimitFlags = flags;
         // SAFETY: `job` is an open job handle; `info` is readable for the size passed.
         unsafe {
             SetInformationJobObject(

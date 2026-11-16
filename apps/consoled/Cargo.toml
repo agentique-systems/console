@@ -7,33 +7,23 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+# The daemon never depends on console-terminal or console-pty: it does not parse terminal output
+# or own pseudoterminals (spec §14.2).
 [dependencies]
 anyhow.workspace = true
 bytes.workspace = true
 clap.workspace = true
-console-domain.workspace = true
 console-platform.workspace = true
 console-protocol.workspace = true
-thiserror.workspace = true
-# --- WP M1-23: terminal sessions and their documents ---------------------------------------
-# The session runtime and the document publisher; the engine's types they hand out.
-console-blocks.workspace = true
-console-mux.workspace = true
-console-pty.workspace = true
-console-terminal.workspace = true
-# `INTEGRATION_VERSION`: the versioned directory of the integration scripts.
-console-shell.workspace = true
-# `HelloAck.daemon_instance_id` (C-1.5): 16 random bytes per process.
-getrandom.workspace = true
 # Encoded sizes of queued frames, for the byte bound of a client's queue.
 prost.workspace = true
+thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "time", "sync", "macros", "io-util"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
 console-client.workspace = true
-proptest.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 

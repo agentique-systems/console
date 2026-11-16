@@ -1042,8 +1042,6 @@ dependencies = [
  "anyhow",
  "clap",
  "console-client",
- "console-domain",
- "console-platform",
  "console-protocol",
  "console-ui",
  "tempfile",
@@ -1067,31 +1065,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "console-blocks"
-version = "0.1.0"
-dependencies = [
- "console-domain",
- "console-terminal",
- "criterion 0.7.0",
- "memchr",
- "proptest",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "console-client"
 version = "0.1.0"
 dependencies = [
- "console-domain",
  "console-platform",
  "console-protocol",
- "proptest",
- "prost",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "uuid",
 ]
 
 [[package]]
@@ -1115,39 +1097,14 @@ name = "console-integration-tests"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "console-blocks",
  "console-client",
- "console-domain",
- "console-mux",
  "console-platform",
  "console-protocol",
- "console-pty",
- "console-shell",
  "consoled",
  "rustix",
  "tempfile",
  "thiserror 2.0.21",
  "windows 0.62.2",
-]
-
-[[package]]
-name = "console-mux"
-version = "0.1.0"
-dependencies = [
- "base64 0.23.1",
- "console-blocks",
- "console-domain",
- "console-platform",
- "console-protocol",
- "console-pty",
- "console-render",
- "console-shell",
- "console-terminal",
- "proptest",
- "prost",
- "tempfile",
- "thiserror 2.0.21",
- "tracing",
 ]
 
 [[package]]
@@ -1301,17 +1258,9 @@ dependencies = [
  "anyhow",
  "bytes",
  "clap",
- "console-blocks",
  "console-client",
- "console-domain",
- "console-mux",
  "console-platform",
  "console-protocol",
- "console-pty",
- "console-shell",
- "console-terminal",
- "getrandom 0.4.3",
- "proptest",
  "prost",
  "tempfile",
  "thiserror 2.0.21",

@@ -1,10 +1,11 @@
-//! Real `consoled` processes and real client processes (WP M0-11): the Milestone 0 exit
-//! evidence and the groundwork for Spike C (spec §4.5 invariant, §6.1, §6.5, §6.7, §14.1
-//! "Multiplexer", §14.3 Spike C, §19 "Windows job-object teardown", F-002, F-030).
+//! Real `consoled` processes and real client processes: the daemon's lifecycle on the client
+//! protocol (spec §3.10 invariant, §6.1, §6.8, §7.1, §7.2, §7.5, §15.1 "Session host and
+//! multiplexer", "Platform adapter contract tests"; F-012, F-021).
 //!
-//! The daemon and its resources survive every way a client can go away, including the
-//! teardown of the client's whole job object; clients reconnect and resume without gaps; two
-//! clients agree; nothing leaks over many cycles.
+//! The daemon outlives every way a client can go away, including the teardown of the client's
+//! whole job object or process group; one daemon serves a channel however many start at once;
+//! it exits when idle; a crashed daemon is replaced by the next connect and has another
+//! instance ID; nothing leaks over many cycles.
 //!
 //! This target has its own `main` (`harness = false`, see `runner`).
 //!
@@ -21,9 +22,9 @@
 //! channel and the instance lock must be free afterwards. Nothing is ever killed by name or
 //! by a bare process ID, and no console control event is sent.
 //!
-//! Lines that start with `MEASURE` carry the numbers for the work-package report; `SKIP:`
-//! lines name what could not run on this machine. `cargo nextest run --no-capture` (or
-//! `--success-output final`) shows them.
+//! Lines that start with `MEASURE` carry the numbers for the report; `SKIP:` lines name what
+//! could not run on this machine. `cargo nextest run --no-capture` (or `--success-output
+//! final`) shows them.
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader};
@@ -35,34 +36,30 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail, ensure};
 use console_client::{
-    Client, ClientError, ClientEvent, ClientOptions, DisconnectReason, SpawnMethod,
+    Client, ClientError, ClientEvent, ClientOptions, DisconnectReason, Operation, Request,
+    SpawnMethod,
 };
-use console_domain::ResourceId;
 use console_integration_tests::harness::{
     AUTOSTART_CONNECT_TIMEOUT, DaemonHarness, SAFETY_IDLE_EXIT_SECS, STEP, breakaway_refused,
-    consoled_program, eventually, helper_program, sweep_leftovers, wait_until,
+    consoled_program, eventually, helper_program, hex, logged_instances, private_temp_dir,
+    sweep_leftovers, wait_until,
 };
 use console_integration_tests::os::{self, OsError, ProcStats};
-use console_integration_tests::raw::{RawClient, Received};
+use console_integration_tests::raw::{RawClient, Received, Reply};
 use console_integration_tests::runner::{self, Scenario};
 use console_integration_tests::script::{ClientProcess, ClientScript, Line, Step};
-use console_integration_tests::shadow::ToyShadow;
 use console_platform::dirs::Dirs;
 use console_platform::process::ProcessHandle;
-use console_protocol::handshake::check_ack;
-use console_protocol::version::{CLIENT_SUPPORTED, CURRENT};
-use console_protocol::{Channel, ProtocolVersion, RemoteError, pb};
+use console_protocol::client::{CURRENT, DAEMON_SUPPORTED, pb};
+use console_protocol::common::handshake::{ClientKind, check_ack};
+use console_protocol::common::{ErrorCode, RemoteError};
+use console_protocol::{Channel, ProtocolVersion};
 use consoled::{exit_code, log_message};
-use pb::client_frame::Body as Request;
-use pb::server_frame::Body as Reply;
 
-const CLI: pb::ClientKind = pb::ClientKind::Cli;
-
-/// How long "and nothing else arrives" is watched for.
-const QUIET: Duration = Duration::from_millis(300);
+const CLI: ClientKind = ClientKind::Cli;
 
 const SCENARIOS: &[Scenario] = &[
-    ("two_client_processes_agree_on_one_resource", two_client_processes_agree_on_one_resource),
+    ("two_client_processes_share_one_daemon", two_client_processes_share_one_daemon),
     (
         "clients_that_exit_or_are_killed_change_nothing_in_the_daemon",
         clients_that_exit_or_are_killed_change_nothing_in_the_daemon,
@@ -76,6 +73,10 @@ const SCENARIOS: &[Scenario] = &[
         a_launcher_in_nested_jobs_without_breakaway_is_refused_and_starts_nothing,
     ),
     (
+        "the_daemon_survives_the_teardown_of_its_launchers_job_with_breakaway",
+        the_daemon_survives_the_teardown_of_its_launchers_job_with_breakaway,
+    ),
+    (
         "the_daemon_survives_hangup_and_kill_of_its_launchers_process_group",
         the_daemon_survives_hangup_and_kill_of_its_launchers_process_group,
     ),
@@ -84,8 +85,8 @@ const SCENARIOS: &[Scenario] = &[
         a_daemon_inside_a_kill_on_close_job_dies_with_the_job,
     ),
     (
-        "a_shadow_is_correct_after_a_disconnect_at_every_point",
-        a_shadow_is_correct_after_a_disconnect_at_every_point,
+        "a_reconnect_finds_the_same_instance_and_a_restart_a_new_one",
+        a_reconnect_finds_the_same_instance_and_a_restart_a_new_one,
     ),
     (
         "a_crashed_daemon_is_replaced_by_the_next_connect",
@@ -104,17 +105,17 @@ const SCENARIOS: &[Scenario] = &[
         a_daemon_left_behind_by_a_killed_test_process_is_swept,
     ),
     (
-        "two_thousand_connect_subscribe_disconnect_cycles_leak_nothing",
-        two_thousand_connect_subscribe_disconnect_cycles_leak_nothing,
+        "two_thousand_connect_status_disconnect_cycles_leak_nothing",
+        two_thousand_connect_status_disconnect_cycles_leak_nothing,
     ),
     (
-        "a_never_reading_subscriber_and_a_garbage_sender_do_not_delay_a_good_client",
-        a_never_reading_subscriber_and_a_garbage_sender_do_not_delay_a_good_client,
+        "a_never_reading_client_and_a_garbage_sender_do_not_delay_a_good_client",
+        a_never_reading_client_and_a_garbage_sender_do_not_delay_a_good_client,
     ),
     ("idle_cost_with_one_connected_client", idle_cost_with_one_connected_client),
     (
-        "version_skew_is_refused_with_a_usable_error_or_negotiated_down",
-        version_skew_is_refused_with_a_usable_error_or_negotiated_down,
+        "version_skew_and_foreign_peers_are_refused_with_a_usable_error",
+        version_skew_and_foreign_peers_are_refused_with_a_usable_error,
     ),
 ];
 
@@ -124,7 +125,7 @@ fn main() {
 
 // --- helpers -----------------------------------------------------------------------------------
 
-/// A number for the work-package report.
+/// A number for the report.
 fn measure(text: &str) {
     println!("MEASURE {text}");
 }
@@ -143,39 +144,13 @@ fn is_detached(method: &str) -> bool {
     DETACHED.iter().any(|detached| detached.to_string() == method)
 }
 
-fn toy_info(client: &Client, toy: ResourceId) -> anyhow::Result<pb::ToyInfo> {
-    client
-        .toy_list()?
-        .into_iter()
-        .find(|info| info.resource_id == toy.to_bytes())
-        .with_context(|| format!("the daemon does not list toy resource {toy}"))
-}
-
 fn client_count(client: &Client) -> anyhow::Result<u32> {
-    Ok(client.daemon_status()?.client_count)
+    Ok(client.daemon_status()?.clients)
 }
 
-/// Advances the counter `count` times and returns the last sequence number.
-fn bump(client: &Client, toy: ResourceId, count: u64) -> anyhow::Result<u64> {
-    let mut last = 0;
-    for _ in 0..count {
-        last = client.toy_bump(toy)?;
-    }
-    Ok(last)
-}
-
-/// Requires the shadow to equal the daemon's own state of the resource.
-fn same_as_daemon(client: &Client, shadow: &ToyShadow, what: &str) -> anyhow::Result<()> {
-    let info = toy_info(client, shadow.toy())?;
-    ensure!(
-        (shadow.seq(), shadow.value()) == (info.last_seq, info.value),
-        "{what}: the shadow is at seq {} value {}, the daemon at seq {} value {}",
-        shadow.seq(),
-        shadow.value(),
-        info.last_seq,
-        info.value
-    );
-    Ok(())
+/// The daemon instance ID of `client`, as the daemon logs it.
+fn instance_of(client: &Client) -> String {
+    hex(&client.daemon().instance.to_bytes())
 }
 
 /// Reads the stream until it reports the end of the connection.
@@ -218,14 +193,6 @@ fn logged_stop_by_request(log: &str, pid: u32) -> bool {
     })
 }
 
-/// Text of two daemon log lines that `consoled::log_message` does not export (contract change
-/// request in the WP report). If the daemon's wording changes, the check for
-/// [`LOG_SLOW_CLIENT`] fails loudly; the check that [`LOG_CONNECTION_REFUSED`] is *absent*
-/// would pass silently, which is why the soak's proof that nothing was refused is what the
-/// clients themselves saw, with the log as a second witness only.
-const LOG_CONNECTION_REFUSED: &str = "connection refused: the limit is reached";
-const LOG_SLOW_CLIENT: &str = "it does not keep up with its event stream";
-
 fn millis(duration: Duration) -> String {
     format!("{:.3}", duration.as_secs_f64() * 1000.0)
 }
@@ -247,176 +214,104 @@ fn spread(samples: &mut [Duration]) -> String {
     )
 }
 
-// --- 1. Two clients, one resource ----------------------------------------------------------------
+/// Kills and reaps every process in it on drop.
+struct Children(Vec<Child>);
 
-/// Two client *processes* bump one resource at the same time. Both shadows, the test's own
-/// shadow, and the daemon end at the same sequence number and value, and no stream has a gap
-/// or a duplicate (spec §14.1 "two clients see consistent state").
+impl Drop for Children {
+    fn drop(&mut self) {
+        for child in &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+// --- 1. Two client processes, one daemon -------------------------------------------------------
+
+/// Two client *processes* and the test's own client talk to one daemon at the same time: all
+/// three find the same daemon instance, each gets its own answers, and when the processes
+/// finish the daemon counts only the test's client again (spec §7.2, §7.5).
 ///
 /// Processes: the daemon and both clients are children of the test, killed and reaped through
 /// their `Child` handles by guards.
-fn two_client_processes_agree_on_one_resource() -> anyhow::Result<()> {
-    const BUMPS: u64 = 500;
+fn two_client_processes_share_one_daemon() -> anyhow::Result<()> {
     DaemonHarness::start_tagged("two")?.run(|daemon| {
         let observer = daemon.client(CLI)?;
-        let events = observer.events();
-        let toy = observer.toy_create(0)?;
-        let mut shadow = ToyShadow::new(toy);
-        shadow.subscribe(&observer)?;
-
-        // Each process subscribes, waits at the gate, bumps, and then follows the stream to
-        // the end. Its shadow refuses a gap, a duplicate, and a value that does not follow.
-        let script =
-            ClientScript::new().connect().toy(toy).subscribe().gate().bump(BUMPS).until(2 * BUMPS);
-        let mut first = daemon.client_process(&script)?;
-        let mut second = daemon.client_process(&script)?;
-        first.expect("subscribed", STEP)?;
-        second.expect("subscribed", STEP)?;
-        ensure!(client_count(&observer)? == 3, "both client processes are connected");
-        first.go()?;
-        second.go()?;
-
-        let mut finished = Vec::new();
-        for process in [&mut first, &mut second] {
-            let bumped = process.expect("bumped", STEP)?.num("last")?;
-            let reached = process.expect("reached", STEP)?;
-            ensure!(
-                (reached.num("seq")?, reached.num("value")?, reached.num("applied")?)
-                    == (2 * BUMPS, 2 * BUMPS, 2 * BUMPS),
-                "a client process ended at {:?}",
-                reached.text
-            );
-            process.finish()?;
-            finished.push(bumped);
+        let instance = instance_of(&observer);
+        let script = ClientScript::new().connect().gate().status(500);
+        let mut a = daemon.client_process(&script)?;
+        let mut b = daemon.client_process(&script)?;
+        for helper in [&mut a, &mut b] {
+            let connected = helper.expect("connected", STEP)?;
+            ensure!(connected.field("instance") == Some(instance.as_str()), "{:?}", connected.text);
         }
-
-        shadow.pump_until(&events, 2 * BUMPS, STEP)?;
-        ensure!(shadow.drain(&events, QUIET)? == 0, "more events than bumps");
-        ensure!(shadow.applied() == 2 * BUMPS);
-        same_as_daemon(&observer, &shadow, "after both processes finished")?;
-        eventually("both client processes are gone from the daemon's count", || {
+        eventually("both client processes are clients", || {
+            client_count(&observer).is_ok_and(|count| count == 3)
+        })?;
+        a.go()?;
+        b.go()?;
+        for helper in [&mut a, &mut b] {
+            let status = helper.expect("status", STEP)?;
+            ensure!(status.num("n")? == 500);
+            ensure!(status.field("instance") == Some(instance.as_str()), "{:?}", status.text);
+            ensure!((2..=3).contains(&status.num("clients")?), "{:?}", status.text);
+            helper.finish()?;
+        }
+        eventually("both client processes are forgotten", || {
             client_count(&observer).is_ok_and(|count| count == 1)
         })?;
-        measure(&format!(
-            "two-clients: {} bumps from 2 processes; each process's own last bump got seq {} and \
-             {} (both above {BUMPS} means the bumps interleaved); 3 shadows and the daemon agree \
-             on seq {} value {}",
-            2 * BUMPS,
-            finished[0],
-            finished[1],
-            shadow.seq(),
-            shadow.value()
-        ));
         Ok(())
     })
 }
 
-// --- 2. Graceful exit and hard kill ----------------------------------------------------------------
+// --- 2. Graceful exit and hard kill ------------------------------------------------------------
 
-/// A client process that exits in good order or is hard-killed (`TerminateProcess` /
-/// `SIGKILL`), while subscribed and while requests are in flight, takes nothing with it: the
-/// daemon keeps serving, the resources keep advancing, and the client count returns to what
-/// it was (spec §4.5 invariant: "losing a client connection MUST NOT terminate a resource").
+/// A client process that exits in good order, leaves with requests in flight, or is
+/// hard-killed (`TerminateProcess` / `SIGKILL`) while it floods the daemon, takes nothing with
+/// it: the daemon keeps serving, it is the same daemon process, and the client count returns
+/// to what it was (spec §3.10: "losing a client connection ... MUST NOT end a kernel session or
+/// any process"; §7.5).
 ///
 /// Processes: the daemon and every client are children of the test; guards kill and reap them
-/// through their `Child` handles. The "flood" client is additionally bounded to 30 s of life.
+/// through their `Child` handles. The flooding client is additionally bounded to 30 s of life.
 fn clients_that_exit_or_are_killed_change_nothing_in_the_daemon() -> anyhow::Result<()> {
-    const PIPELINED: u32 = 1000;
-    DaemonHarness::start_tagged("leave")?.run(|daemon| {
-        let daemon_pid = daemon.daemon_pid().context("the daemon is a child")?;
+    DaemonHarness::start_tagged("kill")?.run(|daemon| {
         let observer = daemon.client(CLI)?;
-        // One resource advances by itself, one only on request.
-        let ticking = observer.toy_create(20)?;
-        let counted = observer.toy_create(0)?;
-        let events = observer.events();
-        let mut shadow = ToyShadow::new(counted);
-        shadow.subscribe(&observer)?;
-        let baseline = client_count(&observer)?;
-        ensure!(baseline == 1);
+        let instance = observer.daemon().instance;
 
-        let unchanged = |what: &str| -> anyhow::Result<()> {
-            eventually(&format!("the client count returns to {baseline} after {what}"), || {
-                client_count(&observer).is_ok_and(|count| count == baseline)
-            })?;
-            let status = observer.daemon_status()?;
-            ensure!(
-                (status.pid, status.live_resource_count) == (daemon_pid, 2),
-                "after {what}: {status:?}"
-            );
-            let before = toy_info(&observer, ticking)?.last_seq;
-            eventually(&format!("the self-ticking resource advances after {what}"), || {
-                toy_info(&observer, ticking).is_ok_and(|info| info.last_seq >= before + 3)
-            })?;
-            ensure!(observer.ping(7)? == 7);
-            Ok(())
-        };
+        // In good order.
+        let mut polite = daemon.client_process(&ClientScript::new().connect().status(10))?;
+        polite.expect("status", STEP)?;
+        polite.finish()?;
 
-        // (a) Exits in good order while subscribed.
-        let script = ClientScript::new().connect().toy(ticking).subscribe().until(5);
-        let mut client = daemon.client_process(&script)?;
-        client.expect("reached", STEP)?;
-        client.finish()?;
-        unchanged("a subscribed client exited")?;
+        // With requests in flight, without reading a single answer.
+        let pipeline = ClientScript::new().step(Step::RawPipeline { count: 5000 });
+        let mut leaving = daemon.client_process(&pipeline)?;
+        leaving.expect("pipelined", STEP)?;
+        ensure!(leaving.wait_exit(STEP).is_some_and(|status| status.success()));
 
-        // (b) Hard-killed while subscribed and receiving.
-        let script = ClientScript::new().connect().toy(ticking).subscribe().watch();
-        let mut client = daemon.client_process(&script)?;
-        client.expect("applied", STEP)?;
-        ensure!(client_count(&observer)? == baseline + 1);
-        client.kill()?;
-        unchanged("a subscribed client was killed")?;
+        // Hard-killed while it always has a request in flight.
+        let flood =
+            ClientScript::new().connect().step(Step::Flood).lifetime(Duration::from_secs(30));
+        let mut flooding = daemon.client_process(&flood)?;
+        flooding.expect("flooding", STEP)?;
+        std::thread::sleep(Duration::from_millis(200));
+        flooding.kill()?;
 
-        // (c) Exits in good order with every request still in flight: it writes its requests
-        // and leaves without reading one reply.
-        let script = ClientScript::new().toy(counted).step(Step::RawPipeline { count: PIPELINED });
-        let mut client = daemon.client_process(&script)?;
-        client.expect("pipelined", STEP)?;
-        let status = client.wait_exit(STEP).context("the pipelining client did not exit")?;
-        ensure!(status.success(), "the pipelining client exited with {status}");
-        unchanged("a client exited with requests in flight")?;
-        // Its connection is closed, so none of its requests is still being handled. However
-        // many were, the observer saw each of them exactly once.
-        let info = toy_info(&observer, counted)?;
-        ensure!(info.last_seq <= u64::from(PIPELINED), "{info:?}");
-        shadow.pump_until(&events, info.last_seq, STEP)?;
-        ensure!(shadow.drain(&events, QUIET)? == 0);
-        same_as_daemon(&observer, &shadow, "after a client left with requests in flight")?;
-        let handled = info.last_seq;
-
-        // (d) Hard-killed with a request in flight: it sends requests without a pause.
-        let script = ClientScript::new()
-            .connect()
-            .toy(counted)
-            .step(Step::Flood)
-            .lifetime(Duration::from_secs(30));
-        let mut client = daemon.client_process(&script)?;
-        client.expect("flooding", STEP)?;
-        shadow.pump_until(&events, handled + 200, STEP)?;
-        client.kill()?;
-        unchanged("a client was killed with a request in flight")?;
-        let info = toy_info(&observer, counted)?;
-        shadow.pump_until(&events, info.last_seq, STEP)?;
-        ensure!(shadow.drain(&events, QUIET)? == 0);
-        same_as_daemon(&observer, &shadow, "after a client was killed with a request in flight")?;
-
-        // The resource the dead clients were using is as usable as before.
-        let next = observer.toy_bump(counted)?;
-        ensure!(next == info.last_seq + 1);
-        shadow.pump_until(&events, next, STEP)?;
-        same_as_daemon(&observer, &shadow, "at the end")?;
-        measure(&format!(
-            "client-loss: graceful exit and hard kill, subscribed and with requests in flight: \
-             client count back to {baseline} each time, daemon pid {daemon_pid} unchanged, 2 \
-             resources alive; {handled} of {PIPELINED} pipelined requests were handled before \
-             the exiting client's connection closed; the observer's stream had no gap over {} \
-             events",
-            shadow.applied()
-        ));
+        eventually("the daemon has forgotten every client but the observer", || {
+            client_count(&observer).is_ok_and(|count| count == 1)
+        })?;
+        let status = observer.daemon_status()?;
+        ensure!(status.instance_id == instance.to_bytes(), "another daemon serves the channel");
+        ensure!(daemon.daemon_running(), "the daemon died");
+        let newcomer = daemon.client(CLI)?;
+        ensure!(newcomer.same_daemon(&observer));
+        ensure!(count_lines(&daemon.log(), log_message::LISTENING) == 1);
         Ok(())
     })
 }
 
-// --- 3. Teardown of the launcher's job / process group ---------------------------------------------
+// --- 3. Teardown of the launcher's job / process group -----------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Teardown {
@@ -424,6 +319,8 @@ enum Teardown {
     Job,
     /// Two such jobs, nested, around the launcher (Windows).
     NestedJobs,
+    /// One kill-on-close job that allows breakaway around the launcher (Windows).
+    JobWithBreakaway,
     /// `SIGHUP`, then `SIGKILL`, to the launcher's process group (Linux, macOS).
     ProcessGroup,
 }
@@ -434,14 +331,14 @@ enum Teardown {
 /// job teardown on Windows".
 ///
 /// A launcher process is put into a job object the test creates (kill-on-close, **no**
-/// breakaway) before it does anything. Inside, it tries to autostart the daemon. The start
-/// is refused with `SpawnError::BreakawayRefused` and the launcher's connect fails; from
-/// outside, no daemon serves the channel, the instance lock is free, and no daemon logged
-/// that it listens. (The scheduled task needs the installer and is not part of this test.)
+/// breakaway) before it does anything. Inside, it tries to autostart the daemon. The start is
+/// refused with `SpawnError::BreakawayRefused` and the launcher's connect fails; from outside,
+/// no daemon serves the channel, the instance lock is free, and no daemon logged that it
+/// listens. (The scheduled task needs the installer and is not part of this test.)
 ///
-/// Processes: the launcher is a child of the test (guard: `Child` handle) and the only
-/// process the test assigns to its job; the job is created and owned by the test. The
-/// launcher ends by itself after its failed step; closing the job ends it otherwise.
+/// Processes: the launcher is a child of the test (guard: `Child` handle) and the only process
+/// the test assigns to its job; the job is created and owned by the test. The launcher ends by
+/// itself after its failed step; closing the job ends it otherwise.
 fn a_launcher_in_a_job_without_breakaway_is_refused_and_starts_nothing() -> anyhow::Result<()> {
     launcher_teardown(Teardown::Job)
 }
@@ -454,19 +351,36 @@ fn a_launcher_in_nested_jobs_without_breakaway_is_refused_and_starts_nothing() -
     launcher_teardown(Teardown::NestedJobs)
 }
 
+/// The Windows survival case: the launcher is in a kill-on-close job of the test that allows
+/// breakaway, as an IDE or a terminal may run the GUI. The launcher autostarts the daemon with
+/// `CREATE_BREAKAWAY_FROM_JOB` (spec §6.8), the test closes the job, which ends the launcher,
+/// and the daemon keeps serving, in no job at all.
+///
+/// Under cargo every test process is in cargo's own kill-on-close job, which forbids
+/// breakaway, so the launcher's start is refused there: the scenario checks that nothing was
+/// started and prints a visible `SKIP:`. It runs for real from a test process outside such a
+/// job.
+///
+/// Processes: the launcher is a child of the test (guard: `Child` handle) and the only process
+/// the test assigns to its job; the daemon is detached, pinned only to be watched, and stopped
+/// by request.
+fn the_daemon_survives_the_teardown_of_its_launchers_job_with_breakaway() -> anyhow::Result<()> {
+    launcher_teardown(Teardown::JobWithBreakaway)
+}
+
 /// The Unix counterpart: the launcher leads a process group of its own, and the end of its
-/// terminal session is played by `SIGHUP` followed by `SIGKILL` to that group. The daemon
-/// leads its own session (spec §6.8) and must not notice. Compile-checked on this machine.
+/// terminal session is played by `SIGHUP` followed by `SIGKILL` to that group. The daemon leads
+/// its own session (spec §6.8) and must not notice.
 fn the_daemon_survives_hangup_and_kill_of_its_launchers_process_group() -> anyhow::Result<()> {
     launcher_teardown(Teardown::ProcessGroup)
 }
 
 /// The control for the scenarios above: what they would see if the daemon were *not*
-/// detached. A daemon that is a member of a kill-on-close job dies when the job is closed,
-/// and its resources with it. This is the failure the detached start prevents (spec §19).
+/// detached. A daemon that is a member of a kill-on-close job dies when the job is closed.
+/// This is the failure the detached start prevents (spec §6.8).
 ///
-/// Processes: the daemon is a child of the test and the only process the test assigns to
-/// its job; the guard reaps it through the `Child` handle.
+/// Processes: the daemon is a child of the test and the only process the test assigns to its
+/// job; the guard reaps it through the `Child` handle.
 fn a_daemon_inside_a_kill_on_close_job_dies_with_the_job() -> anyhow::Result<()> {
     let job = match os::Job::kill_on_close() {
         Ok(job) => job,
@@ -482,18 +396,15 @@ fn a_daemon_inside_a_kill_on_close_job_dies_with_the_job() -> anyhow::Result<()>
         ensure!(job.contains_child(child)?);
         let client = daemon.client(CLI)?;
         let events = client.events();
-        let toy = client.toy_create(20)?;
-        let mut shadow = ToyShadow::new(toy);
-        shadow.subscribe(&client)?;
-        shadow.pump_until(&events, 3, STEP)?;
+        ensure!(client_count(&client)? == 1);
 
         job.close();
         let code = daemon.wait_exit(STEP).context("a daemon inside the closed job survived")?;
         expect_disconnected(&events)?;
         ensure!(matches!(daemon.client_no_autostart(CLI), Err(ClientError::NotRunning)));
         measure(&format!(
-            "job-control: a consoled that is a member of a kill-on-close job ended with the \
-             job (exit code {code}) and took its resource with it"
+            "job-control: a consoled that is a member of a kill-on-close job ended with the job \
+             (exit code {code})"
         ));
         Ok(())
     })
@@ -507,16 +418,21 @@ fn launcher_teardown(kind: Teardown) -> anyhow::Result<()> {
             if !os::HAS_PROCESS_GROUPS {
                 skip(
                     "process groups and SIGHUP are POSIX facilities; this is the Unix \
-                      counterpart of the job-object scenario (compile-checked, pending CI)",
+                     counterpart of the job-object scenarios",
                 );
                 return Ok(());
             }
             "hup"
         }
-        Teardown::Job | Teardown::NestedJobs => {
-            let wanted = if kind == Teardown::Job { 1 } else { 2 };
+        Teardown::Job | Teardown::NestedJobs | Teardown::JobWithBreakaway => {
+            let wanted = if kind == Teardown::NestedJobs { 2 } else { 1 };
             for _ in 0..wanted {
-                match os::Job::kill_on_close() {
+                let job = if kind == Teardown::JobWithBreakaway {
+                    os::Job::kill_on_close_with_breakaway()
+                } else {
+                    os::Job::kill_on_close()
+                };
+                match job {
                     Ok(job) => jobs.push(job),
                     Err(OsError::Unsupported(why)) => {
                         skip(why);
@@ -525,7 +441,11 @@ fn launcher_teardown(kind: Teardown) -> anyhow::Result<()> {
                     Err(error) => return Err(error.into()),
                 }
             }
-            if kind == Teardown::Job { "job" } else { "jobs" }
+            match kind {
+                Teardown::Job => "job",
+                Teardown::NestedJobs => "jobs",
+                _ => "jobok",
+            }
         }
     };
 
@@ -538,8 +458,7 @@ fn launcher_teardown(kind: Teardown) -> anyhow::Result<()> {
             .autostart()
             .gate()
             .connect()
-            .create(20)
-            .subscribe()
+            .status(1)
             .watch()
             .lifetime(Duration::from_secs(60));
         if kind == Teardown::ProcessGroup {
@@ -563,21 +482,49 @@ fn launcher_teardown(kind: Teardown) -> anyhow::Result<()> {
             );
         }
         launcher.go()?;
-        if !jobs.is_empty() {
+        if matches!(kind, Teardown::Job | Teardown::NestedJobs) {
             return refused_inside_jobs(daemon, &mut launcher, jobs, kind);
         }
 
         // The launcher's own bound for starting the daemon, and a little for reporting it.
-        let connected =
-            launcher.expect("connected", AUTOSTART_CONNECT_TIMEOUT + Duration::from_secs(10))?;
-        let daemon_pid = u32::try_from(connected.num("daemon_pid")?)?;
+        let wait = AUTOSTART_CONNECT_TIMEOUT + Duration::from_secs(10);
+        let connected = match launcher.expect("connected", wait) {
+            Ok(connected) => connected,
+            Err(error) if kind == Teardown::JobWithBreakaway => {
+                // Refused because a job further out (cargo's) forbids breakaway?
+                // The helper reported `refused`, then the failed connect step.
+                let refused = format!("{error:#}").contains("forbids breakaway");
+                ensure!(refused, "the launcher neither connected nor was refused: {error:#}");
+                for job in jobs {
+                    job.close();
+                }
+                ensure!(
+                    matches!(daemon.client_no_autostart(CLI), Err(ClientError::NotRunning)),
+                    "a daemon serves the channel after a refused start"
+                );
+                ensure!(daemon.lock_is_free(), "the instance lock is held after a refused start");
+                skip(
+                    "launcher-teardown JobWithBreakaway: the launcher's start was refused \
+                     because a job of this test process further out (cargo's) forbids \
+                     breakaway; nothing was started. Survival of the job's teardown needs a \
+                     test process outside such a job",
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let instance = connected.field("instance").context("instance")?.to_owned();
         let method = connected.field("method").unwrap_or("none").to_owned();
         ensure!(method != "none", "the launcher found a daemon instead of starting one");
         ensure!(is_detached(&method), "the daemon was not started detached: {method} (spec §6.8)");
-        let toy = launcher.expect("created", STEP)?.toy()?;
+        launcher.expect("status", STEP)?;
 
-        // Where a process's identity can be proven, the test takes a handle to the daemon and
-        // looks at its job membership through it.
+        // From outside, while the launcher's connection proves which process it is.
+        let observer = daemon.client_no_autostart(CLI).context("the started daemon serves")?;
+        ensure!(instance_of(&observer) == instance, "another daemon serves the channel");
+        let daemon_pid = daemon.serving_pid(&observer)?;
+        // Where a process's identity can be proven, the test pins the daemon (to watch it)
+        // and looks at its job membership through the pin.
         let mut in_any_job = None;
         if os::HAS_PROCESS_HANDLES {
             daemon.adopt_daemon(daemon_pid)?;
@@ -587,66 +534,43 @@ fn launcher_teardown(kind: Teardown) -> anyhow::Result<()> {
             in_any_job = Some(any);
         }
 
-        let mut last = (0, 0);
-        while last.0 < 5 {
-            let applied = launcher.expect("applied", STEP)?;
-            last = (applied.num("seq")?, applied.num("value")?);
-        }
-
         // The teardown. The test never kills the launcher itself.
-        os::hang_up_and_kill_group(launcher.child())?;
-        let status = launcher
-            .wait_exit(STEP)
-            .context("the launcher survived the teardown of its process group")?;
-        // What it still reported before it died. Its output ends, so nothing that outlives it
-        // holds its pipe.
-        for line in launcher.rest(STEP).context("the launcher's output did not end")? {
-            match line.kind.as_str() {
-                "applied" => last = (line.num("seq")?, line.num("value")?),
-                // It was following its resource when it died: it neither lost its connection
-                // nor finished its script. (The exit code does not tell: Windows ends the
-                // members of a closed job with code 0.)
-                other => bail!("the launcher was not simply killed: it reported {other:?}"),
+        if kind == Teardown::ProcessGroup {
+            os::hang_up_and_kill_group(launcher.child())?;
+        } else {
+            for job in jobs {
+                job.close();
             }
         }
+        let status = launcher.wait_exit(STEP).context("the launcher survived its teardown")?;
+        // What it still reported before it died. Its output ends, so nothing that outlives it
+        // holds its pipe.
+        let rest = launcher.rest(STEP).context("the launcher's output did not end")?;
+        // It was watching its connection when it died: it neither lost its connection nor
+        // finished its script. (The exit code does not tell: Windows ends the members of a
+        // closed job with code 0.)
+        ensure!(rest.is_empty(), "the launcher was not simply killed: it reported {rest:?}");
 
-        // From outside.
+        // From outside: the same daemon, still serving.
         if os::HAS_PROCESS_HANDLES {
             ensure!(daemon.daemon_running(), "the daemon died with its launcher");
         }
-        let client = daemon
-            .client_no_autostart(CLI)
-            .context("no daemon serves the channel after the launcher's teardown")?;
-        ensure!(client.daemon().pid == daemon_pid, "another daemon serves the channel");
         eventually("the daemon has forgotten the dead launcher's connection", || {
-            client_count(&client).is_ok_and(|count| count == 1)
+            client_count(&observer).is_ok_and(|count| count == 1)
         })?;
-        ensure!(client.daemon_status()?.live_resource_count == 1, "the resource is gone");
-        eventually("the resource advances beyond what the dead client saw", || {
-            toy_info(&client, toy).is_ok_and(|info| info.last_seq >= last.0 + 5)
-        })?;
-
-        // A new client takes over exactly where the dead one stopped.
-        let events = client.events();
-        let mut shadow = ToyShadow::at(toy, last.0, last.1);
-        let response = shadow.subscribe(&client)?;
-        ensure!(!response.snapshot && response.resume_seq == last.0, "{response:?}");
-        shadow.pump_until(&events, last.0 + 25, STEP)?;
+        let again = daemon.client_no_autostart(CLI).context("no daemon serves the channel")?;
+        ensure!(again.same_daemon(&observer), "another daemon serves the channel");
 
         measure(&format!(
-            "launcher-teardown {kind:?}: spawn method {method}; daemon pid {daemon_pid} in any \
-             job: {}; launcher autostart connect {} ms; launcher ended with {status}; the dead \
-             client's last seq was {}; a new client resumed at seq {} without a snapshot and \
-             applied {} events without a gap",
+            "launcher-teardown {kind:?}: spawn method {method}; daemon in any job: {}; launcher \
+             autostart connect {} ms; launcher ended with {status}; the daemon (instance \
+             {instance}) kept serving",
             in_any_job.map_or_else(|| "n/a".to_owned(), |any| any.to_string()),
             connected.field("ms").unwrap_or("?"),
-            last.0,
-            response.resume_seq,
-            shadow.applied()
         ));
 
-        drop(events);
-        drop(client);
+        drop(again);
+        drop(observer);
         // Stopped by request; the instance lock must be free afterwards.
         daemon.stop()?;
         let log = daemon.log();
@@ -697,235 +621,92 @@ fn refused_inside_jobs(
     Ok(())
 }
 
-// --- 4. Reconnect matrix ---------------------------------------------------------------------------
+// --- 4. Reconnect ------------------------------------------------------------------------------
 
-/// Spec §6.5 "Reliability": "A reconnecting client sends its last sequence number and
-/// receives the deltas since then, or a windowed snapshot if the delta log has been pruned."
-/// One shadow lives across connections that end before the subscription, in the middle of a
-/// replay, in the middle of a live stream, and while nothing flows; then with a position
-/// older than the log, and with a position from a previous daemon life. It must equal the
-/// daemon's state every time.
+/// Spec §7.2: "a **daemon instance ID** (random per daemon process; a different value on
+/// reconnect means every sequence number the client holds is void)"; §7.5: a mutating request
+/// is repeated with its operation ID.
 ///
-/// Processes: the daemon is a child of the test (guard: `Child` handle); it is hard-killed
-/// once through that handle and started again as a child.
-fn a_shadow_is_correct_after_a_disconnect_at_every_point() -> anyhow::Result<()> {
+/// A client that reconnects to the same daemon process finds the same instance ID, and an
+/// operation it could not finish is repeated there with its first answer. After the daemon is
+/// killed and another process serves the channel, the instance ID differs, and the operation
+/// is not sent to the new process at all.
+///
+/// Processes: both daemons are children of the test (guards: `Child` handles); the first is
+/// hard-killed through its handle.
+fn a_reconnect_finds_the_same_instance_and_a_restart_a_new_one() -> anyhow::Result<()> {
     DaemonHarness::start_tagged("recon")?.run(|daemon| {
-        // Bumps and lists; never subscribes.
-        let driver = daemon.client(CLI)?;
-        let toy = driver.toy_create(0)?;
-        let mut shadow = ToyShadow::new(toy);
-        bump(&driver, toy, 40)?;
+        let first = daemon.client(CLI)?;
+        let instance = first.daemon().instance;
+        let operation = Operation::new(Request::CreateWorkspace(pb::CreateWorkspace {
+            name: "w".into(),
+            roots: Vec::new(),
+        }))?;
+        let answer = first.perform(&operation);
+        ensure!(answer.as_ref().err().and_then(ClientError::code) == Some(ErrorCode::Unsupported));
+        drop(first);
 
-        // Before the subscription: connected, shaken hands, gone.
-        {
-            let client = daemon.client(CLI)?;
-            let _events = client.events();
-            ensure!(client.ping(1)? == 1);
-        }
-        let last = bump(&driver, toy, 10)?;
-        {
-            let client = daemon.client(CLI)?;
-            let events = client.events();
-            let response = shadow.subscribe(&client)?;
-            ensure!(!response.snapshot && response.resume_seq == 0, "{response:?}");
-            shadow.pump_until(&events, last, STEP)?;
-            ensure!(shadow.drain(&events, QUIET)? == 0);
-        }
-        same_as_daemon(&driver, &shadow, "after a disconnect before the subscription")?;
+        // A new connection to the same process.
+        let again = daemon.client(CLI)?;
+        ensure!(again.daemon().instance == instance, "a reconnect found another instance");
+        let repeated = again.perform(&operation);
+        ensure!(format!("{answer:?}") == format!("{repeated:?}"), "{answer:?} / {repeated:?}");
+        let events = again.events();
 
-        // During the replay: 900 events are due, 100 are read, then the connection is gone.
-        let last = bump(&driver, toy, 900)?;
-        {
-            let mut raw = RawClient::connect(daemon.channel())?;
-            raw.handshake(CLIENT_SUPPORTED)?;
-            let asked = shadow.seq();
-            let request = raw.send(Request::ToySubscribe(pb::ToySubscribeRequest {
-                resource_id: toy.to_bytes().to_vec(),
-                last_seq: asked,
-            }))?;
-            let Reply::ToySubscribe(response) = raw.reply(request, STEP)? else {
-                bail!("the subscription was not answered with a subscription reply")
-            };
-            ensure!(!response.snapshot, "{response:?}");
-            shadow.subscribed(asked, &response)?;
-            for _ in 0..100 {
-                shadow.apply_event(&raw.toy_event(STEP)?)?;
-            }
-        }
-        ensure!(shadow.seq() == 150);
-        {
-            let client = daemon.client(CLI)?;
-            let events = client.events();
-            let response = shadow.subscribe(&client)?;
-            ensure!(!response.snapshot && response.resume_seq == 150, "{response:?}");
-            shadow.pump_until(&events, last, STEP)?;
-            ensure!(shadow.drain(&events, QUIET)? == 0);
-        }
-        same_as_daemon(&driver, &shadow, "after a disconnect during the replay")?;
-
-        // Mid-stream: events are flowing when the connection ends, and keep being produced
-        // while nobody listens.
-        let ticking = driver.toy_create(10)?;
-        let mut live = ToyShadow::new(ticking);
-        {
-            let client = daemon.client(CLI)?;
-            let events = client.events();
-            live.subscribe(&client)?;
-            live.pump_until(&events, 20, STEP)?;
-        }
-        let left_at = live.seq();
-        eventually("the resource advances while nobody is subscribed", || {
-            toy_info(&driver, ticking).is_ok_and(|info| info.last_seq >= left_at + 30)
-        })?;
-        {
-            let client = daemon.client(CLI)?;
-            let events = client.events();
-            let response = live.subscribe(&client)?;
-            ensure!(!response.snapshot && response.resume_seq == left_at, "{response:?}");
-            // The missed events, then live ones, as one unbroken stream.
-            live.pump_until(&events, left_at + 60, STEP)?;
-            // Equal to the daemon at one point in time: the shadow is never ahead of it, so
-            // it passes through the position the daemon reports now.
-            let info = toy_info(&driver, ticking)?;
-            live.pump_until(&events, info.last_seq, STEP)?;
-            ensure!((live.seq(), live.value()) == (info.last_seq, info.value), "{live:?} {info:?}");
-        }
-        driver.toy_destroy(ticking)?;
-
-        // While idle: caught up, nothing flowing, gone, back.
-        {
-            let client = daemon.client(CLI)?;
-            let events = client.events();
-            shadow.subscribe(&client)?;
-            ensure!(shadow.drain(&events, QUIET)? == 0);
-        }
-        {
-            let client = daemon.client(CLI)?;
-            let events = client.events();
-            let response = shadow.subscribe(&client)?;
-            ensure!(!response.snapshot && response.resume_seq == shadow.seq(), "{response:?}");
-            ensure!(
-                shadow.drain(&events, QUIET)? == 0,
-                "events were replayed to a shadow that had missed nothing"
-            );
-            let next = bump(&driver, toy, 1)?;
-            shadow.pump_until(&events, next, STEP)?;
-        }
-        same_as_daemon(&driver, &shadow, "after a disconnect while idle")?;
-
-        // Older than the log. The log keeps `capacity` events: a shadow exactly that far
-        // behind is still replayed to, one event further behind it gets a snapshot.
-        let capacity = consoled::hub::Limits::default().toy_log_capacity as u64;
-        let old = shadow.clone();
-        let last = bump(&driver, toy, capacity)?;
-        {
-            let mut at_the_edge = old.clone();
-            let client = daemon.client(CLI)?;
-            let events = client.events();
-            let response = at_the_edge.subscribe(&client)?;
-            ensure!(
-                !response.snapshot,
-                "a shadow {capacity} events behind must still get a replay: {response:?}"
-            );
-            at_the_edge.pump_until(&events, last, STEP)?;
-            ensure!(at_the_edge.applied() - old.applied() == capacity);
-            same_as_daemon(&driver, &at_the_edge, "after a replay of the whole log")?;
-        }
-        let last = bump(&driver, toy, 1)?;
-        {
-            let mut pruned = old.clone();
-            let client = daemon.client(CLI)?;
-            let events = client.events();
-            let response = pruned.subscribe(&client)?;
-            ensure!(
-                response.snapshot && (response.resume_seq, response.snapshot_value) == (last, last),
-                "a shadow whose position was pruned must get a snapshot of the present: \
-                 {response:?}"
-            );
-            ensure!(pruned.drain(&events, QUIET)? == 0, "events were sent after a snapshot");
-            let next = bump(&driver, toy, 1)?;
-            pruned.pump_until(&events, next, STEP)?;
-            ensure!(pruned.snapshots() == 1);
-            same_as_daemon(&driver, &pruned, "after a snapshot")?;
-            shadow = pruned;
-        }
-
-        // From a previous daemon life: the daemon crashes and a new one serves the channel.
-        let first_life = (daemon.daemon_pid(), shadow.clone());
-        let last_words = driver.events();
+        // A crash, and a new daemon process on the same channel.
         daemon.kill_daemon()?;
-        expect_disconnected(&last_words)?;
-        ensure!(matches!(driver.ping(1), Err(ClientError::Disconnected)));
-        let driver = daemon.restart()?;
-        ensure!(daemon.daemon_pid() != first_life.0);
-        ensure!(driver.toy_list()?.is_empty(), "toy resources do not outlive their daemon");
-        // The resource the shadow followed does not exist in this life: a typed answer.
-        match driver.toy_subscribe(toy, first_life.1.seq()) {
-            Err(ClientError::Remote(error)) if error.code == pb::ErrorCode::NotFound => {}
-            other => bail!("subscribing to a resource of a previous daemon life: {other:?}"),
-        }
-        // A position from the earlier life that is beyond anything this daemon has issued:
-        // nothing the shadow holds can be trusted, so its state is replaced.
-        let reborn = driver.toy_create(0)?;
-        bump(&driver, reborn, 3)?;
-        let mut stale = ToyShadow::at(reborn, first_life.1.seq(), first_life.1.value());
-        let events = driver.events();
-        let response = stale.subscribe(&driver)?;
+        let reason = expect_disconnected(&events)?;
+        ensure!(reason != DisconnectReason::Local, "{reason:?}");
+        ensure!(matches!(again.daemon_status(), Err(ClientError::Disconnected)));
+        let fresh = daemon.restart()?;
+        ensure!(fresh.daemon().instance != instance, "a new daemon process has the old instance");
+        ensure!(!fresh.same_daemon(&again));
+        let refused = fresh.perform(&operation);
+        ensure!(matches!(refused, Err(ClientError::AnotherDaemon)), "{refused:?}");
+        let logged = logged_instances(&daemon.log());
         ensure!(
-            response.snapshot && (response.resume_seq, response.snapshot_value) == (3, 3),
-            "a position from a previous daemon life must be answered with a snapshot: \
-             {response:?}"
+            logged.len() == 2
+                && logged[0].1 == hex(&instance.to_bytes())
+                && logged[1].1 == instance_of(&fresh),
+            "{logged:?}"
         );
-        let next = driver.toy_bump(reborn)?;
-        stale.pump_until(&events, next, STEP)?;
-        same_as_daemon(&driver, &stale, "with a position from a previous daemon life")?;
-
         measure(&format!(
-            "reconnect-matrix: before subscribe, during replay (100 of 900 read), mid-stream, \
-             idle, log edge ({capacity} behind: replay; {} behind: snapshot), previous daemon \
-             life (old resource: NOT_FOUND; stale position {} on a new resource: snapshot): the \
-             shadow equalled the daemon in every case",
-            capacity + 1,
-            first_life.1.seq()
+            "reconnect: same instance on reconnect; after a crash the new daemon has another \
+             instance; an unfinished operation was repeated to the same daemon ({}) and refused \
+             for the new one",
+            answer.as_ref().err().map(ToString::to_string).unwrap_or_default()
         ));
         Ok(())
     })
 }
 
-// --- 5. Daemon crash and restart -------------------------------------------------------------------
+// --- 5. Daemon crash and restart ---------------------------------------------------------------
 
 /// A hard-killed daemon: its clients learn that the connection ended, and the next `connect`
 /// with autostart brings up a new daemon on the same channel; nothing the dead daemon left
-/// behind (endpoint, instance lock) blocks the start (spec §6.7 "Start and discovery").
-/// The time from `connect` to a usable connection is reported; M-05 (indicative only).
+/// behind (endpoint, instance lock) blocks the start (spec §6.8 "Start and discovery"). The
+/// time from `connect` to a usable connection is reported; M-07 (indicative only).
 ///
 /// Processes: the first daemon and the watching client are children of the test (guards:
 /// `Child` handles); the first daemon is hard-killed through its handle. The second daemon is
-/// autostarted and detached. To hard-kill it too, the test first opens the process by the
-/// PID the client reported and proves **through that handle** that it runs the `consoled`
-/// binary under test and was created after the test recorded the first daemon's death; only
-/// then is it terminated, through the same handle. The third daemon is stopped by `DaemonStop
-/// { force }` over its channel, and the instance lock must be free afterwards; all detached
-/// daemons run with a 20 s idle exit as a second net.
+/// autostarted and detached, pinned only to be watched, and stopped by `stop_daemon { force }`
+/// over its channel; the instance lock must be free afterwards; it runs with a 20 s idle exit
+/// as a second net.
 fn a_crashed_daemon_is_replaced_by_the_next_connect() -> anyhow::Result<()> {
     DaemonHarness::start_tagged("crash")?.run(|daemon| {
         let first_pid = daemon.daemon_pid().context("the daemon is a child")?;
         let client = daemon.client(CLI)?;
+        let first_instance = client.daemon().instance;
         let events = client.events();
-        let toy = client.toy_create(20)?;
-        let mut shadow = ToyShadow::new(toy);
-        shadow.subscribe(&client)?;
-        shadow.pump_until(&events, 3, STEP)?;
-        let script = ClientScript::new().connect().toy(toy).subscribe().watch();
+        let script = ClientScript::new().connect().watch();
         let mut watcher = daemon.client_process(&script)?;
-        watcher.expect("applied", STEP)?;
+        watcher.expect("connected", STEP)?;
 
         // The first life ends in a crash.
         daemon.kill_daemon()?;
         let reason = expect_disconnected(&events)?;
         ensure!(reason != DisconnectReason::Local, "{reason:?}");
-        ensure!(matches!(client.ping(1), Err(ClientError::Disconnected)));
-        ensure!(matches!(client.toy_bump(toy), Err(ClientError::Disconnected)));
+        ensure!(matches!(client.daemon_status(), Err(ClientError::Disconnected)));
         // The client in the other process is told as well, and ends in good order.
         watcher.expect("disconnected", STEP)?;
         watcher.finish()?;
@@ -957,55 +738,31 @@ fn a_crashed_daemon_is_replaced_by_the_next_connect() -> anyhow::Result<()> {
         let cold_start = begun.elapsed();
         let spawned = second.spawned().context("the connect did not start a daemon")?;
         ensure!(DETACHED.contains(&spawned.method), "{spawned:?}");
-        let second_pid = second.daemon().pid;
+        ensure!(second.daemon().instance != first_instance, "the new daemon has the old instance");
+        let second_pid = daemon.serving_pid(&second)?;
         ensure!(second_pid != first_pid);
-        ensure!(second.ping(2)? == 2);
-        ensure!(second.toy_list()?.is_empty(), "toy resources do not outlive their daemon");
+        // Pinned (where its identity can be proven) so that `stop` sees it exit with 0.
+        if os::HAS_PROCESS_HANDLES {
+            daemon.adopt_daemon(second_pid)?;
+        }
+        ensure!(client_count(&second)? == 1);
 
-        // M-05 (indicative): reconnect to the running daemon, from connect to the first reply.
+        // M-07 (indicative): reconnect to the running daemon, from connect to the first answer.
         let options = daemon.options_no_autostart(CLI);
         let mut reconnects = Vec::new();
         for _ in 0..50 {
             let begun = Instant::now();
             let again = Client::connect(&options)?;
-            again.toy_list()?;
+            again.daemon_status()?;
             reconnects.push(begun.elapsed());
         }
         let reconnect = spread(&mut reconnects);
-
-        // The second life, a detached daemon that holds a live resource, crashes too.
-        let mut lives = BTreeSet::from([first_pid, second_pid]);
-        let mut second_cold_start = None;
-        // The life that is stopped by request at the end.
-        let mut last_pid = second_pid;
-        if os::HAS_PROCESS_HANDLES {
-            daemon.adopt_daemon(second_pid)?;
-            let events = second.events();
-            second.toy_create(20)?;
-            daemon.kill_daemon()?;
-            let reason = expect_disconnected(&events)?;
-            ensure!(reason != DisconnectReason::Local, "{reason:?}");
-
-            let begun = Instant::now();
-            let third = daemon.client(CLI)?;
-            second_cold_start = Some(begun.elapsed());
-            ensure!(third.spawned().is_some(), "the connect did not start a daemon");
-            ensure!(lives.insert(third.daemon().pid), "a dead daemon's PID serves again");
-            ensure!(third.ping(3)? == 3);
-            // Pinned while this connection proves the ID, so that `stop` sees it exit with 0.
-            last_pid = third.daemon().pid;
-            daemon.adopt_daemon(last_pid)?;
-        } else {
-            skip(
-                "hard-killing a detached daemon needs a process handle to prove its identity; \
-                  this platform has none, so only the directly started daemon was crashed",
-            );
-        }
         drop(second);
 
         // Stopped by request; the instance lock must be free afterwards.
         daemon.stop()?;
         let log = daemon.log();
+        let lives = BTreeSet::from([first_pid, second_pid]);
         ensure!(
             pids_that_logged(&log, log_message::LISTENING) == lives,
             "every life must have served exactly its own turn: {lives:?}\n{log}"
@@ -1015,49 +772,30 @@ fn a_crashed_daemon_is_replaced_by_the_next_connect() -> anyhow::Result<()> {
             count_lines(&log, log_message::ENDPOINT_IN_USE) == 0,
             "a new daemon found the dead daemon's endpoint held:\n{log}"
         );
-        // A clean stop is the daemon's own "stopped" line, not exit code 0 alone. The last
-        // life wrote it, for the reason "requested"; the lives that crashed wrote none.
+        // A clean stop is the daemon's own "stopped" line, not exit code 0 alone. The second
+        // life wrote it, for the reason "requested"; the life that crashed wrote none.
         ensure!(
-            logged_stop_by_request(&log, last_pid),
-            "the last daemon (pid {last_pid}) did not log that it stopped by request:\n{log}"
-        );
-        ensure!(
-            pids_that_logged(&log, log_message::STOPPED) == BTreeSet::from([last_pid]),
-            "a crashed daemon logged a clean stop:\n{log}"
+            pids_that_logged(&log, log_message::STOPPED) == BTreeSet::from([second_pid])
+                && logged_stop_by_request(&log, second_pid),
+            "{log}"
         );
         measure(&format!(
-            "crash-restart: autostart method {}; connect-to-ready after a crash {} ms (child \
-             daemon killed){}; reconnect to the running daemon, connect to first reply, 50 \
-             samples: {reconnect} (M-05 budget p95 < 300 ms; indicative, dev profile, machine \
-             shared)",
+            "crash-restart: autostart method {}; connect-to-ready after a crash {} ms; \
+             reconnect to the running daemon, connect to first answer, 50 samples: {reconnect} \
+             (M-07 budget p95 < 300 ms; indicative)",
             spawned.method,
             millis(cold_start),
-            second_cold_start.map_or_else(String::new, |time| format!(
-                " and {} ms (detached daemon killed through a verified handle)",
-                millis(time)
-            )),
         ));
         Ok(())
     })
 }
 
-// --- 6. Single instance under pressure -------------------------------------------------------------
+// --- 6. Single instance under pressure ---------------------------------------------------------
 
-/// Kills and reaps every process in it on drop.
-struct Children(Vec<Child>);
-
-impl Drop for Children {
-    fn drop(&mut self) {
-        for child in &mut self.0 {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
-/// Spec §6.7 "Single instance": sixteen `consoled` processes are started on one channel at
-/// the same moment. Exactly one serves; the other fifteen exit with code 3 (another daemon
-/// holds the lock); none exits with code 4 (endpoint held); nothing is left running.
+/// Spec §6.8 "Exactly one daemon runs per user per release channel": sixteen `consoled`
+/// processes are started on one channel at the same moment. Exactly one serves; the other
+/// fifteen exit with code 3 (another daemon holds the lock); none exits with code 4 (endpoint
+/// held); nothing is left running.
 ///
 /// Processes: all sixteen are children of the test, killed and reaped through their `Child`
 /// handles by a guard. Fifteen exit by themselves; the serving one is stopped by request and
@@ -1123,9 +861,11 @@ fn sixteen_daemons_started_at_once_leave_exactly_one() -> anyhow::Result<()> {
             client.is_some()
         })?;
         let client = client.context("connected")?;
-        ensure!(client.daemon().pid == server_pid, "a process other than the survivor serves");
-        ensure!(client.ping(16)? == 16);
-        ensure!(client.daemon_status()?.client_count == 1);
+        ensure!(
+            daemon.serving_pid(&client)? == server_pid,
+            "a process other than the survivor serves"
+        );
+        ensure!(client_count(&client)? == 1);
 
         let log = daemon.log();
         let losers: BTreeSet<u32> =
@@ -1139,7 +879,7 @@ fn sixteen_daemons_started_at_once_leave_exactly_one() -> anyhow::Result<()> {
         ensure!(count_lines(&log, log_message::ENDPOINT_IN_USE) == 0, "{log}");
 
         // No orphan: the survivor stops on request, and all sixteen have been reaped.
-        client.daemon_stop(false)?;
+        client.stop_daemon(false)?;
         let all_gone = wait_until(STEP, || look(&mut children, &mut codes) == DAEMONS);
         ensure!(all_gone, "the serving daemon did not exit after the stop request: {codes:?}");
         ensure!(codes[serving[0]] == Some(i32::from(exit_code::OK)), "{codes:?}");
@@ -1147,15 +887,15 @@ fn sixteen_daemons_started_at_once_leave_exactly_one() -> anyhow::Result<()> {
         ensure!(matches!(daemon.client_no_autostart(CLI), Err(ClientError::NotRunning)));
         measure(&format!(
             "single-instance: {DAEMONS} consoled processes started at once on one channel: 1 \
-             served (pid {server_pid}, exit 0 after the stop request), {} exited with code 3, 0 \
-             with code 4, 0 left running",
+             served (exit 0 after the stop request), {} exited with code 3, 0 with code 4, 0 \
+             left running",
             losers.len()
         ));
         Ok(())
     })
 }
 
-// --- 7. Idle exit and restart ----------------------------------------------------------------------
+// --- 7. Idle exit and restart ------------------------------------------------------------------
 
 /// One meeting of a client with the idle deadline.
 #[derive(Debug, Clone, Copy)]
@@ -1173,19 +913,19 @@ struct Race {
 const RACE_OFFSETS_MS: [i64; 10] = [-20, -12, -8, -4, -2, 0, 1, 2, 4, 8];
 
 /// The longest a client that arrives at the idle deadline may take to be connected. The
-/// slowest legitimate path is: the client starts a daemon that finds the old one still
-/// holding the instance lock and gives up, and starts another one 3 s later
-/// (`console_client`'s `RESTART_AFTER`). That fits several times over.
-/// The client's own timeout is 30 s (`AUTOSTART_CONNECT_TIMEOUT`), so a meeting that takes
-/// longer than this bound is reported as too slow, not as a hang.
+/// slowest legitimate path is: the client starts a daemon that finds the old one still holding
+/// the instance lock and gives up, and starts another one 3 s later (`console_client`'s
+/// `RESTART_AFTER`). That fits several times over. The client's own timeout is 30 s
+/// (`AUTOSTART_CONNECT_TIMEOUT`), so a meeting that takes longer than this bound is reported as
+/// too slow, not as a hang.
 const MEETING_BOUND: Duration = Duration::from_secs(15);
 
-/// One channel, one client at a time: it leaves, comes back one idle period later, and must
-/// be served, by the old daemon or by one it starts.
+/// One channel, one client at a time: it leaves, comes back one idle period later, and must be
+/// served, by the old daemon or by one it starts.
 ///
-/// Processes: every daemon here is autostarted and detached, with `--idle-exit-secs 1` and no
-/// resources, so each leaves by itself one second after its last client. The harness also
-/// stops the last one by request and requires the instance lock to be free.
+/// Processes: every daemon here is autostarted and detached, with `--idle-exit-secs 1`, so each
+/// leaves by itself one second after its last client. The harness also stops the last one by
+/// request and requires the instance lock to be free.
 ///
 /// `None` when the first start was refused because a job of this test process forbids
 /// breakaway (spec §6.8); then no daemon serves the channel.
@@ -1205,8 +945,8 @@ fn race_chain(chain: usize, rounds: usize) -> anyhow::Result<Option<Vec<Race>>> 
             }
             Err(error) => return Err(error.context("the first connect")),
         };
-        let mut pid = client.daemon().pid;
         for round in 0..rounds {
+            let instance = client.daemon().instance;
             drop(client);
             let left = Instant::now();
             let offset_ms = RACE_OFFSETS_MS[(round + chain * 3) % RACE_OFFSETS_MS.len()];
@@ -1228,14 +968,12 @@ fn race_chain(chain: usize, rounds: usize) -> anyhow::Result<Option<Vec<Race>>> 
                 "chain {chain} round {round} (offset {offset_ms} ms): the client was served, but \
                  only after {took:?} (bound {MEETING_BOUND:?})"
             );
-            let nonce = round as u64;
-            ensure!(client.ping(nonce)? == nonce);
-            let restarted = client.daemon().pid != pid;
+            ensure!(client_count(&client)? == 1);
+            let restarted = client.daemon().instance != instance;
             if restarted {
                 // Nobody else uses this channel: a new daemon can only be this client's.
                 ensure!(client.spawned().is_some(), "a new daemon appeared from nowhere");
             }
-            pid = client.daemon().pid;
             races.push(Race { offset_ms, took, restarted });
         }
         drop(client);
@@ -1249,14 +987,14 @@ fn race_chain(chain: usize, rounds: usize) -> anyhow::Result<Option<Vec<Race>>> 
     })
 }
 
-/// Spec §6.7: the daemon "exits by itself after 10 minutes with no sessions and no clients".
-/// With `--idle-exit-secs 1` it exits with code 0 when nothing is attached, and a client
-/// that arrives at the deadline is either served by it or finds it gone and starts a new
-/// one. It never fails, never hangs, and is connected within [`MEETING_BOUND`] (15 s). The
+/// Spec §6.1: the daemon "exits after 10 min *(tunable)* with no kernel sessions and no
+/// clients". With `--idle-exit-secs 1` it exits with code 0 when nothing is attached, and a
+/// client that arrives at the deadline is either served by it or finds it gone and starts a
+/// new one. It never fails, never hangs, and is connected within [`MEETING_BOUND`] (15 s). The
 /// race is run 50 times.
 ///
-/// Processes: the daemon of the first part is a child of the test (guard: `Child` handle).
-/// The daemons of the race are detached; see [`race_chain`].
+/// Processes: the daemon of the first part is a child of the test (guard: `Child` handle). The
+/// daemons of the race are detached; see [`race_chain`].
 fn a_client_at_the_idle_deadline_is_served_or_restarts_the_daemon() -> anyhow::Result<()> {
     const CHAINS: usize = 5;
     const ROUNDS: usize = 10;
@@ -1271,8 +1009,17 @@ fn a_client_at_the_idle_deadline_is_served_or_restarts_the_daemon() -> anyhow::R
         ensure!(code == i32::from(exit_code::OK), "an idle daemon exited with code {code}");
         ensure!(matches!(daemon.client_no_autostart(CLI), Err(ClientError::NotRunning)));
         ensure!(daemon.lock_is_free(), "the idle daemon left its instance lock behind");
+        let log = daemon.log();
+        ensure!(count_lines(&log, log_message::IDLE_EXIT) == 1, "{log}");
+        for line in log.lines().filter(|line| {
+            line.contains(log_message::LISTENING)
+                || line.contains(log_message::IDLE_EXIT)
+                || line.contains(log_message::STOPPED)
+        }) {
+            println!("LOG {line}");
+        }
         let again = daemon.restart()?;
-        ensure!(again.ping(1)? == 1);
+        ensure!(client_count(&again)? == 1);
         drop(again);
         let code = daemon.wait_exit(Duration::from_secs(10))?;
         ensure!(code == i32::from(exit_code::OK), "the second idle daemon exited with {code}");
@@ -1333,27 +1080,26 @@ fn a_client_at_the_idle_deadline_is_served_or_restarts_the_daemon() -> anyhow::R
     Ok(())
 }
 
-// --- The third net ---------------------------------------------------------------------------------
+// --- The third net -----------------------------------------------------------------------------
 
 /// A detached daemon survives the test that started it; when that test process is itself
 /// killed, no guard runs. The harness leaves a marker per channel for that case, and the next
 /// run (or `it-client sweep`) asks the leftover daemon to stop over its own channel.
 ///
-/// A helper plays the killed test: it autostarts a daemon through a harness of its own and
-/// is then hard-killed. Afterwards one sweep must leave the channel without a daemon, and
-/// the daemon must have logged that it stopped by request (and exited with code 0), well
-/// before its idle exit would have ended it.
+/// A helper plays the killed test: it autostarts a daemon through a harness of its own and is
+/// then hard-killed. Afterwards one sweep must leave the channel without a daemon, and the
+/// daemon must have logged that it stopped by request (and exited with code 0), well before
+/// its idle exit would have ended it.
 ///
 /// Processes: the helper is a child of the test (guard: `Child` handle; it also ends itself
-/// after 60 s). The daemon is detached, holds no resource, and has a 20 s idle exit; it is
-/// stopped by the sweep's `DaemonStop { force }`. The test pins it, proves its identity
-/// through the pin, and uses the handle only to see it exit.
+/// after 60 s). The daemon is detached and has a 20 s idle exit; it is stopped by the sweep's
+/// `stop_daemon { force }`. The test pins it, proves its identity through the pin, and uses
+/// the handle only to see it exit.
 ///
-/// Files: the daemon's data directory belongs to this test, not to the helper that dies, and
-/// is removed on every exit path.
+/// Files: the daemon's data directory belongs to this test, not to the helper that dies, and is
+/// removed on every exit path.
 fn a_daemon_left_behind_by_a_killed_test_process_is_swept() -> anyhow::Result<()> {
-    let dir = tempfile::tempdir().context("temporary data directory")?;
-    let root = dir.path().to_path_buf();
+    let (dir, root) = private_temp_dir()?;
     let outcome = leave_a_daemon_behind_and_sweep(&root);
     if outcome.is_err() {
         // The helper is gone (its guard). If its daemon is still there, ask it to stop.
@@ -1400,8 +1146,19 @@ fn leave_a_daemon_behind_and_sweep(root: &Path) -> anyhow::Result<()> {
         .filter(|line| line.kind == "leaked")
         .with_context(|| format!("the helper did not leave a daemon behind: {text:?}"))?;
     let channel: Channel = report.field("channel").context("channel")?.parse()?;
-    let daemon_pid = u32::try_from(report.num("daemon_pid")?)?;
+    let instance = report.field("instance").context("instance")?.to_owned();
     let options = ClientOptions::new(channel.clone(), CLI);
+    let log_file = Dirs::under_root(root, &channel).logs.join(consoled::logging::LOG_FILE_NAME);
+    let log = || {
+        std::fs::read(&log_file)
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .unwrap_or_default()
+    };
+    let daemon_pid = logged_instances(&log())
+        .into_iter()
+        .find(|(_, logged)| *logged == instance)
+        .map(|(pid, _)| pid)
+        .with_context(|| format!("no daemon logged instance {instance}:\n{}", log()))?;
 
     // Pinned while the helper's connection proves the ID; only to watch.
     let pinned = if os::HAS_PROCESS_HANDLES {
@@ -1429,12 +1186,6 @@ fn leave_a_daemon_behind_and_sweep(root: &Path) -> anyhow::Result<()> {
     }
     // Exit code 0 alone would not tell a clean stop from a job teardown or an idle exit: the
     // daemon's own log line does.
-    let log_file = Dirs::under_root(root, &channel).logs.join(consoled::logging::LOG_FILE_NAME);
-    let log = || {
-        std::fs::read(&log_file)
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-            .unwrap_or_default()
-    };
     eventually("the leftover daemon logged that it stopped by request", || {
         logged_stop_by_request(&log(), daemon_pid)
     })
@@ -1445,14 +1196,14 @@ fn leave_a_daemon_behind_and_sweep(root: &Path) -> anyhow::Result<()> {
         "the daemon was gone only after {took:?}: that may have been its idle exit, not the sweep"
     );
     measure(&format!(
-        "sweep: a daemon (pid {daemon_pid}) left behind by a killed test process was stopped by \
-         request {} ms after the kill ({sweep:?})",
+        "sweep: a daemon left behind by a killed test process was stopped by request {} ms \
+         after the kill ({sweep:?})",
         millis(took)
     ));
     Ok(())
 }
 
-// --- 8. Soak ---------------------------------------------------------------------------------------
+// --- 8. Soak -----------------------------------------------------------------------------------
 
 /// Samples the daemon until two samples in a row agree on handles and threads.
 fn settled_stats(daemon: &DaemonHarness) -> anyhow::Result<ProcStats> {
@@ -1470,12 +1221,11 @@ fn settled_stats(daemon: &DaemonHarness) -> anyhow::Result<ProcStats> {
     }
 }
 
-/// 2,000 connect → handshake → subscribe → replay → disconnect cycles from four client
-/// processes against one daemon. The brief allows 120 s; the scenario's own budget is 60 s,
-/// below the 120 s at which nextest ends a test, so that an overrun fails with this
-/// scenario's message. Afterwards the daemon's handle count, thread count, and working set
-/// are back within stated margins of the baseline, and no connection was refused (the
-/// documented limit is 256 at a time; at most five are open).
+/// 2,000 connect → handshake → status → disconnect cycles from four client processes against
+/// one daemon, within 60 s (below the 120 s at which nextest ends a test, so that an overrun
+/// fails with this scenario's message). Afterwards the daemon's handle count, thread count,
+/// and working set are back within stated margins of the baseline, and no connection was
+/// refused (the documented limit is 256 at a time; at most five are open).
 ///
 /// The margins, and exactly what each one detects over the 2,000 cycles (a check trips when
 /// the value after the soak is *more than* the margin above the baseline):
@@ -1485,19 +1235,14 @@ fn settled_stats(daemon: &DaemonHarness) -> anyhow::Result<ProcStats> {
 /// * threads +2: trips at +3, that is a leak of one thread per 667 cycles or more. The
 ///   allowance is for runtime helper threads that are started lazily.
 /// * working set +1,024 KiB: trips above that. A leak of 1 KiB per cycle is +2,000 KiB and
-///   trips. Without any leak the working set grew by 172 to 288 KiB in eight runs (pages
-///   touched for the first time), so a leak below about 0.37 KiB per cycle can stay inside
-///   the margin: this check finds per-connection leaks, not small ones.
-///
-/// In those eight runs the handle and thread counts did not change at all.
+///   trips; this check finds per-connection leaks, not small ones.
 ///
 /// Processes: the daemon and the helpers are children of the test (guards: `Child` handles);
 /// each helper is also bounded to 90 s of life.
-fn two_thousand_connect_subscribe_disconnect_cycles_leak_nothing() -> anyhow::Result<()> {
+fn two_thousand_connect_status_disconnect_cycles_leak_nothing() -> anyhow::Result<()> {
     const PROCESSES: u32 = 4;
     const CYCLES: u32 = 500;
     const WARM_UP: u32 = 50;
-    const REPLAY: u64 = 16;
     const BUDGET: Duration = Duration::from_secs(60);
     const HANDLE_MARGIN: u32 = 3;
     const THREAD_MARGIN: u32 = 2;
@@ -1505,14 +1250,8 @@ fn two_thousand_connect_subscribe_disconnect_cycles_leak_nothing() -> anyhow::Re
 
     DaemonHarness::start_tagged("soak")?.run(|daemon| {
         let observer = daemon.client(CLI)?;
-        let toy = observer.toy_create(0)?;
-        bump(&observer, toy, REPLAY)?;
         let cycles = |count: u32| {
-            ClientScript::new()
-                .gate()
-                .toy(toy)
-                .step(Step::Cycle { count, replay: REPLAY })
-                .lifetime(Duration::from_secs(90))
+            ClientScript::new().gate().step(Step::Cycle { count }).lifetime(Duration::from_secs(90))
         };
 
         // Warm up, so that what the daemon allocates once is part of the baseline.
@@ -1556,15 +1295,12 @@ fn two_thousand_connect_subscribe_disconnect_cycles_leak_nothing() -> anyhow::Re
         );
         // The clients' own account above is the proof; the daemon's log is a second witness.
         ensure!(
-            count_lines(&daemon.log(), LOG_CONNECTION_REFUSED) == 0,
+            count_lines(&daemon.log(), log_message::CONNECTION_REFUSED) == 0,
             "the daemon logged a refused connection"
         );
         eventually("the soak's connections are gone", || {
             client_count(&observer).is_ok_and(|count| count == 1)
         })?;
-        // The daemon is as usable as before.
-        ensure!(observer.toy_bump(toy)? == REPLAY + 1);
-        ensure!(observer.daemon_status()?.live_resource_count == 1);
 
         // Back to the baseline, within the stated margins.
         let over = |after: &ProcStats| -> Vec<String> {
@@ -1601,11 +1337,11 @@ fn two_thousand_connect_subscribe_disconnect_cycles_leak_nothing() -> anyhow::Re
             over(&after).is_empty()
         });
         measure(&format!(
-            "soak: {total} cycles (connect, handshake, subscribe, replay of {REPLAY} events, \
-             disconnect) from {PROCESSES} processes in {} ms ({:.0} cycles/s; slowest process \
-             {slowest_ms} ms); refused 0; daemon baseline after {WARM_UP} warm-up cycles: \
-             {baseline}; after the soak: {after}; margins: handles +{HANDLE_MARGIN}, threads \
-             +{THREAD_MARGIN}, working set +{} KiB",
+            "soak: {total} cycles (connect, handshake, status, disconnect) from {PROCESSES} \
+             processes in {} ms ({:.0} cycles/s; slowest process {slowest_ms} ms); refused 0; \
+             daemon baseline after {WARM_UP} warm-up cycles: {baseline}; after the soak: \
+             {after}; margins: handles +{HANDLE_MARGIN}, threads +{THREAD_MARGIN}, working set \
+             +{} KiB",
             millis(elapsed),
             f64::from(total) / elapsed.as_secs_f64(),
             WORKING_SET_MARGIN / 1024
@@ -1613,7 +1349,7 @@ fn two_thousand_connect_subscribe_disconnect_cycles_leak_nothing() -> anyhow::Re
         if !os::HAS_PROCESS_HANDLES && after == ProcStats::default() {
             skip(
                 "the daemon's handle count, thread count, and resident memory are not \
-                  measurable on this platform",
+                 measurable on this platform",
             );
         }
         let over = over(&after);
@@ -1622,94 +1358,77 @@ fn two_thousand_connect_subscribe_disconnect_cycles_leak_nothing() -> anyhow::Re
     })
 }
 
-// --- 9. Slow and hostile clients -------------------------------------------------------------------
+// --- 9. Slow and hostile clients ---------------------------------------------------------------
 
-/// Bumps `count` times and returns how long each took from the request to the reply, with
-/// the event applied in between (the daemon sends the event before the reply).
-fn round_trips(
-    client: &Client,
-    shadow: &mut ToyShadow,
-    events: &Receiver<ClientEvent>,
-    count: usize,
-) -> anyhow::Result<Vec<Duration>> {
+/// Asks for the status `count` times and returns how long each round trip took.
+fn round_trips(client: &Client, count: usize) -> anyhow::Result<Vec<Duration>> {
     let mut samples = Vec::with_capacity(count);
     for _ in 0..count {
         let sent = Instant::now();
-        let seq = client.toy_bump(shadow.toy())?;
-        shadow.pump_until(events, seq, STEP)?;
+        client.daemon_status()?;
         samples.push(sent.elapsed());
     }
     Ok(samples)
 }
 
-/// Spec §6.4 (bounded queues), §13.2 (protocol validation): a subscriber in another process
-/// that never reads, plus a process that keeps sending garbage, do not hold up a
-/// well-behaved client. Stated bounds for the good client's round trip (request, event,
-/// reply) while the two are at work: the 95th percentile stays below 50 ms (alone it is about
-/// 0.1 ms, with the offenders about 0.25 ms; the bound leaves room for a busy machine and
-/// still catches a daemon that serves the good client only between the offenders' turns),
-/// and no single round trip takes 2 s (the guard against a hang). No request is lost.
+/// Spec §6.5 (bounded queues, fairness), §12.2 "IPC" (typed validation): a client in another
+/// process that floods requests and never reads an answer, plus a process that keeps sending
+/// garbage, do not hold up a well-behaved client. Stated bounds for the good client's round
+/// trip while the two are at work: the 95th percentile stays below 50 ms (the bound leaves room
+/// for a busy machine and still catches a daemon that serves the good client only between the
+/// offenders' turns), and no single round trip takes 2 s (the guard against a hang).
 ///
 /// Processes: the daemon and both offenders are children of the test (guards: `Child`
 /// handles). The never-reading one is bounded to 60 s of life and killed through its handle;
 /// the garbage sender makes a fixed number of connections and exits by itself.
-fn a_never_reading_subscriber_and_a_garbage_sender_do_not_delay_a_good_client() -> anyhow::Result<()>
-{
+fn a_never_reading_client_and_a_garbage_sender_do_not_delay_a_good_client() -> anyhow::Result<()> {
     const P95_BOUND: Duration = Duration::from_millis(50);
     const HANG_BOUND: Duration = Duration::from_secs(2);
     const GARBAGE_ROUNDS: u32 = 1500;
     DaemonHarness::start_tagged("hostile")?.run(|daemon| {
         let good = daemon.client(CLI)?;
-        let events = good.events();
-        let toy = good.toy_create(0)?;
-        let mut shadow = ToyShadow::new(toy);
-        shadow.subscribe(&good)?;
-        let mut alone = round_trips(&good, &mut shadow, &events, 500)?;
+        let mut alone = round_trips(&good, 500)?;
 
-        let script =
-            ClientScript::new().toy(toy).step(Step::RawUnread).lifetime(Duration::from_secs(60));
+        let script = ClientScript::new().step(Step::RawUnread).lifetime(Duration::from_secs(60));
         let mut slow = daemon.client_process(&script)?;
         slow.expect("unread", STEP)?;
-        eventually("the never-reading subscriber is a client", || {
+        eventually("the never-reading client is a client", || {
             client_count(&good).is_ok_and(|count| count == 2)
         })?;
         let script = ClientScript::new().gate().step(Step::Garbage { rounds: GARBAGE_ROUNDS });
         let mut hostile = daemon.client_process(&script)?;
         hostile.go()?;
 
-        // Keep the resource busy until the daemon has given up on the never-reading
-        // subscriber (its pipe fills, then its queue) and the garbage sender is through.
         let mut samples = Vec::new();
-        let mut garbage = None;
-        loop {
-            ensure!(samples.len() < 200_000, "the never-reading subscriber was never disconnected");
-            samples.extend(round_trips(&good, &mut shadow, &events, 200)?);
-            if garbage.is_none() {
-                garbage = hostile.poll("garbage")?;
+        let garbage = loop {
+            ensure!(samples.len() < 500_000, "the garbage sender never finished");
+            samples.extend(round_trips(&good, 200)?);
+            if let Some(garbage) = hostile.poll("garbage")? {
+                break garbage;
             }
-            if garbage.is_some() && client_count(&good)? == 1 {
-                break;
-            }
-        }
-        let garbage = garbage.context("the garbage sender reported")?;
+        };
         ensure!(
             garbage.num("closed")? == u64::from(GARBAGE_ROUNDS),
             "not every offending connection was closed with a typed error: {:?}",
             garbage.text
         );
         hostile.finish()?;
-        // The never-reading process is still there, holding a connection the daemon has
-        // already dropped.
+        // The never-reading client is still connected: the daemon holds its requests back and
+        // never disconnects a client for reading late (spec §6.5).
+        ensure!(client_count(&good)? == 2, "the never-reading client was disconnected");
         slow.kill()?;
+        eventually("the never-reading client is forgotten", || {
+            client_count(&good).is_ok_and(|count| count == 1)
+        })?;
 
-        let events_while_slow = samples.len();
         let (alone_spread, slow_spread) = (spread(&mut alone), spread(&mut samples));
         let (p95, worst) = (percentile(&samples, 950), percentile(&samples, 1000));
         measure(&format!(
-            "slow-and-hostile: good client's round trip (request, event, reply) alone, 500 \
-             samples: {alone_spread}; with a never-reading subscriber process and a garbage \
-             process ({GARBAGE_ROUNDS} offending connections), {events_while_slow} samples: \
-             {slow_spread}; bounds: p95 < {} ms, max < {} ms",
+            "slow-and-hostile: good client's status round trip alone, 500 samples: \
+             {alone_spread}; with a never-reading flooding process and a garbage process \
+             ({GARBAGE_ROUNDS} offending connections), {} samples: {slow_spread}; bounds: p95 < \
+             {} ms, max < {} ms",
+            samples.len(),
             millis(P95_BOUND),
             millis(HANG_BOUND)
         ));
@@ -1718,37 +1437,17 @@ fn a_never_reading_subscriber_and_a_garbage_sender_do_not_delay_a_good_client() 
             "the good client was slowed down: p95 {p95:?} with the offenders at work ({slow_spread})"
         );
         ensure!(worst < HANG_BOUND, "the good client was held up for {worst:?}");
-
-        // No request was lost: every bump was answered with its sequence number and its
-        // event arrived (`round_trips`), and there were exactly as many events as bumps.
-        let sent = (alone.len() + samples.len()) as u64;
-        ensure!(shadow.drain(&events, QUIET)? == 0);
-        ensure!(
-            (shadow.seq(), shadow.applied()) == (sent, sent),
-            "{sent} requests were sent, but the stream ended at seq {} after {} events",
-            shadow.seq(),
-            shadow.applied()
-        );
-
-        // Only the offenders' own connections were affected.
-        let status = good.daemon_status()?;
-        ensure!((status.client_count, status.live_resource_count) == (1, 1), "{status:?}");
-        same_as_daemon(&good, &shadow, "after the offenders are gone")?;
-        ensure!(
-            daemon.log().contains(LOG_SLOW_CLIENT),
-            "the daemon did not log why it disconnected the never-reading subscriber"
-        );
         Ok(())
     })
 }
 
-// --- 10. Idle cost ---------------------------------------------------------------------------------
+// --- 10. Idle cost -----------------------------------------------------------------------------
 
 /// The environment variable that sets the length of the idle window in seconds.
 const IDLE_WINDOW_ENV: &str = "CONSOLE_IT_IDLE_WINDOW_SECS";
 
 /// The idle window without that variable. Short, so that this measurement does not dominate
-/// the suite; `CONSOLE_IT_IDLE_WINDOW_SECS=60` gives the window of the Milestone 0 evidence.
+/// the suite; `CONSOLE_IT_IDLE_WINDOW_SECS=60` gives a longer one.
 const DEFAULT_IDLE_WINDOW_SECS: u64 = 15;
 
 /// The idle window: [`IDLE_WINDOW_ENV`] or the default. 5 to 90 s, so that the scenario ends
@@ -1762,17 +1461,13 @@ fn idle_window() -> anyhow::Result<Duration> {
     Ok(Duration::from_secs(secs))
 }
 
-/// Spec §2.4 M-07 (indicative): a daemon with one connected, silent client. The window is
-/// 15 s by default and `CONSOLE_IT_IDLE_WINDOW_SECS` seconds when that is set (60 for the
-/// Milestone 0 evidence). The CPU time and CPU cycles the daemon used are reported.
+/// Spec §1.5 M-09 (indicative): a daemon with one connected, silent client. The CPU time and
+/// CPU cycles the daemon used in the window are reported.
 ///
-/// The hard check: at most 250 ms of CPU time per 60 s of window, scaled with the window
-/// (62.5 ms for 15 s). That is about twice the M-07 daemon budget (0.2% of one core is 120 ms
-/// per 60 s); the factor leaves room for the 15.6 ms step in which Windows accounts CPU time.
-/// A daemon that polls or spins is far above it.
-///
-/// The number of context switches or timer wake-ups is not reported: it is only obtainable
-/// by listing every thread of every process on the machine, which this harness does not do.
+/// The hard check: at most 250 ms of CPU time per 60 s of window, scaled with the window (62.5
+/// ms for 15 s). That is about twice the M-09 daemon budget (0.2% of one core is 120 ms per
+/// 60 s); the factor leaves room for the 15.6 ms step in which Windows accounts CPU time. A
+/// daemon that polls or spins is far above it.
 ///
 /// Processes: the daemon is a child of the test (guard: `Child` handle).
 fn idle_cost_with_one_connected_client() -> anyhow::Result<()> {
@@ -1780,9 +1475,9 @@ fn idle_cost_with_one_connected_client() -> anyhow::Result<()> {
     const CPU_PER_MINUTE: Duration = Duration::from_millis(250);
     let window = idle_window()?;
     let cpu_bound = CPU_PER_MINUTE.mul_f64(window.as_secs_f64() / 60.0);
-    DaemonHarness::start_tagged("m07")?.run(|daemon| {
+    DaemonHarness::start_tagged("m09")?.run(|daemon| {
         let client = daemon.client(CLI)?;
-        ensure!(client.ping(1)? == 1);
+        ensure!(client_count(&client)? == 1);
         // Start-up work is over before the window opens.
         std::thread::sleep(Duration::from_secs(2));
         let before = daemon.stats().context("the daemon is a child")?;
@@ -1790,8 +1485,7 @@ fn idle_cost_with_one_connected_client() -> anyhow::Result<()> {
         std::thread::sleep(window);
         let after = daemon.stats().context("the daemon is a child")?;
         ensure!(daemon.daemon_running(), "the daemon exited with a client connected");
-        ensure!(client.ping(2)? == 2);
-        ensure!(client.daemon_status()?.client_count == 1);
+        ensure!(client_count(&client)? == 1);
 
         let cpu = match (before.cpu_time, after.cpu_time) {
             (Some(before), Some(after)) => Some(after.saturating_sub(before)),
@@ -1806,11 +1500,10 @@ fn idle_cost_with_one_connected_client() -> anyhow::Result<()> {
             return Ok(());
         };
         measure(&format!(
-            "idle-cost (M-07, indicative; dev profile, machine shared): daemon with 1 idle \
-             connected client for {} s: CPU time delta {} ms ({:.4}% of one core; M-07 daemon \
-             budget 0.2%; this scenario's bound {} ms), CPU cycles delta {}; threads {} -> {}, \
-             handles {} -> {}, working set {} -> {} KiB; context switches: not measured (not \
-             obtainable through a held handle)",
+            "idle-cost (M-09, indicative): daemon with 1 idle connected client for {} s: CPU \
+             time delta {} ms ({:.4}% of one core; M-09 daemon budget 0.2%; this scenario's \
+             bound {} ms), CPU cycles delta {}; threads {} -> {}, handles {} -> {}, working set \
+             {} -> {} KiB",
             window.as_secs(),
             millis(cpu),
             cpu.as_secs_f64() / window.as_secs_f64() * 100.0,
@@ -1832,87 +1525,77 @@ fn idle_cost_with_one_connected_client() -> anyhow::Result<()> {
     })
 }
 
-// --- 11. Version skew ------------------------------------------------------------------------------
+// --- 11. Version skew and foreign peers --------------------------------------------------------
 
-/// Spec §6.5 "Handshake", §6.7 "Version skew": a client that offers only a higher protocol
-/// major is refused with `INCOMPATIBLE_VERSION` and an error that says what each side
-/// speaks; a client with a higher minor negotiates down to the daemon's and works.
+/// Spec §6.8 "Version skew", §7.2 "Same major means compatible; minor versions only add": a
+/// client that offers only another protocol major (the earlier protocol, major 1, or a later
+/// one) is refused with `INCOMPATIBLE_VERSION` and an error that says what the daemon speaks;
+/// a client with a higher minor negotiates down to the daemon's and works. §7.2 client kinds:
+/// a peer that says it is a session host is refused on the client endpoint with
+/// `PERMISSION_DENIED` (the operating system's peer check is the platform's own contract test).
 ///
 /// Processes: the daemon is a child of the test (guard: `Child` handle).
-fn version_skew_is_refused_with_a_usable_error_or_negotiated_down() -> anyhow::Result<()> {
+fn version_skew_and_foreign_peers_are_refused_with_a_usable_error() -> anyhow::Result<()> {
     DaemonHarness::start_tagged("skew")?.run(|daemon| {
         let bystander = daemon.client(CLI)?;
-        let future_major = ProtocolVersion::new(CURRENT.major + 1, 0);
         let future_minor = ProtocolVersion::new(CURRENT.major, CURRENT.minor + 7);
 
-        // Only a higher major.
+        // Only another major.
+        for major in [1, CURRENT.major + 1] {
+            let mut raw = RawClient::connect(daemon.channel())?;
+            let request = raw.send_hello(&[ProtocolVersion::new(major, 0)])?;
+            let Reply::Error(error) = raw.reply(request, STEP)? else {
+                bail!("a Hello with only major {major} was not answered with an error")
+            };
+            let error = RemoteError::from(error);
+            ensure!(error.code == ErrorCode::IncompatibleVersion, "{error}");
+            // Usable: it says what the daemon speaks, so the user can be told which side to
+            // update.
+            let versions =
+                error.daemon.as_deref().context("the refusal names the daemon's versions")?;
+            ensure!(versions.supported == DAEMON_SUPPORTED, "{versions:?}");
+            ensure!(versions.version == env!("CARGO_PKG_VERSION"), "{versions:?}");
+            ensure!(raw.recv(STEP) == Received::Closed, "the refused connection stays open");
+        }
+        ensure!(client_count(&bystander)? == 1, "a refused client is counted");
+
+        // A session host on the client endpoint.
         let mut raw = RawClient::connect(daemon.channel())?;
-        let request = raw.send_hello(&[future_major])?;
+        let request = raw.send_hello_as(ClientKind::Host, &[CURRENT])?;
         let Reply::Error(error) = raw.reply(request, STEP)? else {
-            bail!("a Hello with only an unknown major was not answered with an error")
+            bail!("a session host's Hello on the client endpoint was not refused")
         };
-        let error = RemoteError::from(error);
-        ensure!(error.code == pb::ErrorCode::IncompatibleVersion, "{error}");
-        // Usable: it names the majors of both sides, so the user can be told which side to
-        // update.
-        ensure!(
-            error.message.contains(&format!("[{}]", CURRENT.major))
-                && error.message.contains(&format!("[{}]", future_major.major)),
-            "the error does not say what each side speaks: {error}"
-        );
-        ensure!(raw.recv(STEP) == Received::Closed, "the refused connection stays open");
-        ensure!(client_count(&bystander)? == 1, "the refused client is counted");
+        ensure!(RemoteError::from(error).code == ErrorCode::PermissionDenied);
+        ensure!(raw.recv(STEP) == Received::Closed);
 
         // A higher minor: negotiated down, and everything works.
         let mut raw = RawClient::connect(daemon.channel())?;
         let ack = raw.handshake(&[future_minor])?;
-        ensure!(ack.negotiated == Some(CURRENT.into()), "{ack:?}");
-        ensure!(check_ack(&ack, &[future_minor])? == CURRENT);
-        ensure!(ack.daemon_pid == daemon.daemon_pid().unwrap_or_default());
-        let request = raw.send(Request::Ping(pb::PingRequest { nonce: 99 }))?;
-        ensure!(raw.reply(request, STEP)? == Reply::Ping(pb::PingResponse { nonce: 99 }));
-        let request = raw.send(Request::ToyCreate(pb::ToyCreateRequest { tick_interval_ms: 0 }))?;
-        let Reply::ToyCreate(created) = raw.reply(request, STEP)? else {
-            bail!("the newer client could not create a resource")
+        let accepted = check_ack(&ack, &[future_minor])?;
+        ensure!(accepted.negotiated == CURRENT, "{ack:?}");
+        ensure!(accepted.instance == bystander.daemon().instance);
+        let request = raw.send(Request::DaemonStatus(pb::DaemonStatus {}))?;
+        let Reply::DaemonStatus(status) = raw.reply(request, STEP)? else {
+            bail!("the newer client got no status")
         };
-        let toy = ResourceId::from_bytes(&created.resource_id)?;
-        let resource_id = created.resource_id;
-        let mut shadow = ToyShadow::new(toy);
-        let request = raw.send(Request::ToySubscribe(pb::ToySubscribeRequest {
-            resource_id: resource_id.clone(),
-            last_seq: 0,
-        }))?;
-        let Reply::ToySubscribe(response) = raw.reply(request, STEP)? else {
-            bail!("the newer client could not subscribe")
-        };
-        shadow.subscribed(0, &response)?;
-        for expected in 1..=3 {
-            let request = raw
-                .send(Request::ToyBump(pb::ToyBumpRequest { resource_id: resource_id.clone() }))?;
-            // The event first, then the reply.
-            shadow.apply_event(&raw.toy_event(STEP)?)?;
-            ensure!(
-                raw.reply(request, STEP)? == Reply::ToyBump(pb::ToyBumpResponse { seq: expected })
-            );
-        }
-        same_as_daemon(&bystander, &shadow, "for the client with a newer minor")?;
+        ensure!(status.clients == 2, "{status:?}");
         drop(raw);
 
         // Both a future major and the current one: the common major wins.
         let mut raw = RawClient::connect(daemon.channel())?;
-        let ack = raw.handshake(&[future_major, future_minor])?;
-        ensure!(ack.negotiated == Some(CURRENT.into()), "{ack:?}");
+        let ack = raw.handshake(&[ProtocolVersion::new(CURRENT.major + 1, 0), future_minor])?;
+        ensure!(check_ack(&ack, &[future_minor])?.negotiated == CURRENT, "{ack:?}");
         drop(raw);
 
         eventually("the skewed clients are gone", || {
             client_count(&bystander).is_ok_and(|count| count == 1)
         })?;
-        ensure!(bystander.ping(5)? == 5);
         measure(&format!(
-            "version-skew: Hello with only major {} -> INCOMPATIBLE_VERSION ({:?}) and a close; \
-             Hello with {future_minor} -> negotiated {CURRENT}, ping, create, subscribe, and 3 \
-             bumps worked",
-            future_major.major, error.message
+            "version-skew: Hello with only major 1 or {} -> INCOMPATIBLE_VERSION naming {:?} and \
+             a close; a session host's Hello -> PERMISSION_DENIED; Hello with {future_minor} -> \
+             negotiated {CURRENT}, status worked",
+            CURRENT.major + 1,
+            DAEMON_SUPPORTED
         ));
         Ok(())
     })
