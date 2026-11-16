@@ -1,5 +1,5 @@
-//! Windows: detached process creation and job escape (spec §6.7, §14.3 Spike C, §19 risk
-//! "Windows job-object teardown").
+//! Windows: detached process creation and job escape (spec §6.8 "Start and discovery", §19.2
+//! Spike H, §20 risk "Daemon killed by launcher job teardown on Windows").
 //!
 //! Job rules that shape this code (Microsoft Learn, "Job Objects" and "Nested Jobs"):
 //!
@@ -9,6 +9,9 @@
 //! * in a hierarchy of nested jobs the child breaks away only "until it reaches a job that does
 //!   not permit breakaway", so a successful breakaway can still leave the child in an outer
 //!   job. That is why the child is created suspended and checked before it is allowed to run.
+//!
+//! When the child cannot leave every job, nothing runs: the start fails with
+//! [`SpawnError::BreakawayRefused`]. There is no fallback (spec §6.8, §12.3).
 //!
 //! Every process is created suspended and owned by a guard that terminates it unless it is
 //! resumed, so no error path leaves a suspended process behind.
@@ -22,79 +25,54 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::PathBuf;
 
-use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, HANDLE, HANDLE_FLAG_INHERIT};
+use windows::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT};
 use windows::Win32::Foundation::{MAX_PATH, SetHandleInformation};
-use windows::Win32::System::JobObjects::IsProcessInJob;
+use windows::Win32::System::JobObjects::{
+    IsProcessInJob, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+    QueryInformationJobObject,
+};
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::System::Threading::{
     CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED,
     CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS, DeleteProcThreadAttributeList,
     EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, InitializeProcThreadAttributeList,
-    LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-    PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
-    STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
+    LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION,
+    ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
+    UpdateProcThreadAttribute,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR};
 
-use super::{BrokerHelper, DetachedCommand, SpawnError, SpawnMethod, Spawned, broker};
+use super::{DetachedCommand, SpawnError, SpawnMethod, Spawned};
 use crate::dirs::win::{io_error, wide};
 
 /// `CreateProcessW` accepts at most 32,767 characters, including the terminator.
 const MAX_COMMAND_LINE: usize = 32_767;
 
-/// Everything `CreateProcessW` needs, already in UTF-16. This is also what the launcher hands
-/// to the broker helper, so that both create the process in exactly the same way.
+/// Everything `CreateProcessW` needs, already in UTF-16.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Plan {
+struct Plan {
     /// Application path, NUL-terminated.
-    pub(super) program: Vec<u16>,
+    program: Vec<u16>,
     /// Quoted command line, NUL-terminated.
-    pub(super) command_line: Vec<u16>,
+    command_line: Vec<u16>,
     /// Environment block: `NAME=value\0` entries followed by a final `\0`.
-    pub(super) env_block: Vec<u16>,
+    env_block: Vec<u16>,
     /// Working directory, NUL-terminated.
-    pub(super) cwd: Vec<u16>,
+    cwd: Vec<u16>,
     /// Log file path, NUL-terminated.
-    pub(super) log_file: Vec<u16>,
+    log_file: Vec<u16>,
 }
 
-/// The result of starting a [`Plan`].
-#[derive(Debug, Clone, Copy)]
-pub(super) struct Outcome {
-    pub(super) pid: u32,
-    pub(super) method: SpawnMethod,
-    /// Whether the new process is a member of any job.
-    pub(super) in_job: bool,
-}
-
-/// Entry point for [`super::spawn_detached_with`].
-pub(super) fn spawn(
-    cmd: &DetachedCommand,
-    helper: Option<&BrokerHelper>,
-) -> Result<Spawned, SpawnError> {
-    let plan = Plan::new(cmd)?;
-    let outcome = match start(&plan, helper, &|_| true) {
-        Ok(outcome) => outcome,
-        Err(StartFailure::Error(error)) => return Err(error),
-        // Unreachable with a commit function that always agrees; reported rather than assumed.
-        Err(StartFailure::NotCommitted) => {
-            return Err(SpawnError::Start {
-                program: cmd.program.clone(),
-                source: io::Error::other("the start was not committed"),
-            });
-        }
-    };
-    tracing::debug!(
-        pid = outcome.pid,
-        method = %outcome.method,
-        in_job = outcome.in_job,
-        "started detached process"
-    );
-    Ok(Spawned { pid: outcome.pid, method: outcome.method })
+/// Entry point for [`super::spawn_detached`].
+pub(super) fn spawn(cmd: &DetachedCommand) -> Result<Spawned, SpawnError> {
+    let spawned = start(&Plan::new(cmd)?)?;
+    tracing::debug!(pid = spawned.pid, method = %spawned.method, "started detached process");
+    Ok(spawned)
 }
 
 impl Plan {
-    pub(super) fn new(cmd: &DetachedCommand) -> Result<Self, SpawnError> {
+    fn new(cmd: &DetachedCommand) -> Result<Self, SpawnError> {
         let mut command_line = Vec::new();
         append_argument(&mut command_line, cmd.program.as_os_str(), true);
         for arg in &cmd.args {
@@ -124,19 +102,6 @@ impl Plan {
     fn program_path(&self) -> PathBuf {
         from_wide(&self.program)
     }
-
-    /// Checks the invariants `CreateProcessW` relies on. A plan decoded from the broker's
-    /// shared block is untrusted until this passes.
-    pub(super) fn is_well_formed(&self) -> bool {
-        let terminated =
-            |text: &[u16]| text.last() == Some(&0) && !text[..text.len() - 1].contains(&0);
-        terminated(&self.program)
-            && terminated(&self.command_line)
-            && self.command_line.len() <= MAX_COMMAND_LINE
-            && terminated(&self.cwd)
-            && terminated(&self.log_file)
-            && self.env_block.ends_with(&[0, 0])
-    }
 }
 
 /// A NUL-terminated UTF-16 string as a path.
@@ -147,7 +112,7 @@ fn from_wide(text: &[u16]) -> PathBuf {
 
 /// Appends `arg` so that `CommandLineToArgvW` and the C runtime parse it back unchanged
 /// (the rules of "Parsing C++ command-line arguments").
-pub(super) fn append_argument(line: &mut Vec<u16>, arg: &OsStr, force_quotes: bool) {
+fn append_argument(line: &mut Vec<u16>, arg: &OsStr, force_quotes: bool) {
     const BACKSLASH: u16 = b'\\' as u16;
     const QUOTE: u16 = b'"' as u16;
 
@@ -299,8 +264,12 @@ impl Drop for AttributeListGuard {
     }
 }
 
-/// Calls `CreateProcessW` with the spec §6.7 flags, plus `CREATE_SUSPENDED`. The new process
+/// Calls `CreateProcessW` with the spec §6.8 flags, plus `CREATE_SUSPENDED`. The new process
 /// inherits exactly the two handles in `stdio`.
+///
+/// `breakaway` adds `CREATE_BREAKAWAY_FROM_JOB`. Every start passes `true` (the spec §6.8 flag
+/// set); `false` leaves the process in this process's jobs, where it can run under any test
+/// runner, which is how the unit tests check what a created process receives.
 fn create(plan: &Plan, stdio: &Stdio, breakaway: bool) -> Result<Suspended, io::Error> {
     let handles = [HANDLE(stdio.nul.as_raw_handle()), HANDLE(stdio.log.as_raw_handle())];
 
@@ -354,9 +323,9 @@ fn create(plan: &Plan, stdio: &Stdio, breakaway: bool) -> Result<Suspended, io::
     let mut command_line = plan.command_line.clone();
     let mut info = PROCESS_INFORMATION::default();
     // SAFETY: every string is NUL-terminated and the environment block is double-NUL
-    // terminated (`Plan::new` builds them so; `Plan::is_well_formed` checks decoded plans).
-    // `startup` is a STARTUPINFOEXW, as EXTENDED_STARTUPINFO_PRESENT promises, and its
-    // attribute list and handles are alive. `info` is a valid out-pointer.
+    // terminated (`Plan::new` builds them so). `startup` is a STARTUPINFOEXW, as
+    // EXTENDED_STARTUPINFO_PRESENT promises, and its attribute list and handles are alive.
+    // `info` is a valid out-pointer.
     unsafe {
         CreateProcessW(
             PCWSTR(plan.program.as_ptr()),
@@ -383,19 +352,9 @@ fn create(plan: &Plan, stdio: &Stdio, breakaway: bool) -> Result<Suspended, io::
 }
 
 /// Whether the current process is a member of any job.
-pub(super) fn current_process_in_job() -> io::Result<bool> {
+fn current_process_in_job() -> io::Result<bool> {
     // SAFETY: `GetCurrentProcess` returns a pseudo-handle that is always valid.
     in_any_job(unsafe { GetCurrentProcess() })
-}
-
-/// Whether the process with this ID is a member of any job.
-pub(super) fn pid_in_job(pid: u32) -> io::Result<bool> {
-    // SAFETY: no pointers are passed; failure is returned.
-    let process =
-        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.map_err(io_error)?;
-    // SAFETY: on success the handle is open and owned by this function.
-    let process = unsafe { OwnedHandle::from_raw_handle(process.0) };
-    in_any_job(HANDLE(process.as_raw_handle()))
 }
 
 /// Whether `process` is a member of any job.
@@ -407,107 +366,76 @@ fn in_any_job(process: HANDLE) -> io::Result<bool> {
     Ok(result.as_bool())
 }
 
-/// Why [`start`] started nothing.
-#[derive(Debug)]
-pub(super) enum StartFailure {
-    /// The OS refused.
-    Error(SpawnError),
-    /// The process was created, but the `commit` function did not let it run; it was
-    /// terminated before it executed anything.
-    NotCommitted,
+/// Whether the job this process is immediately in lets its children break away. Only
+/// meaningful while this process is in a job.
+fn immediate_job_allows_breakaway() -> io::Result<bool> {
+    let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    // SAFETY: no job handle means the job of the calling process (its immediate job when jobs
+    // are nested); `info` is writable for the size passed.
+    unsafe {
+        QueryInformationJobObject(
+            None,
+            JobObjectExtendedLimitInformation,
+            (&raw mut info).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            None,
+        )
+    }
+    .map_err(io_error)?;
+    let breakaway = JOB_OBJECT_LIMIT_BREAKAWAY_OK.0 | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK.0;
+    Ok(info.BasicLimitInformation.LimitFlags.0 & breakaway != 0)
 }
 
-/// The method to report for a process that the broker started: `Broker` only when the process
-/// really is outside every job (spec §6.7: "never inside a job that the GUI or its launcher
-/// could close").
-pub(super) fn brokered_method(in_job: bool) -> SpawnMethod {
-    if in_job { SpawnMethod::InsideJob } else { SpawnMethod::Broker }
-}
-
-/// Starts `plan` so that it survives the closing of every job this process is in, through
-/// `helper` if necessary. `None` disables the broker; the broker helper itself passes `None`.
+/// Starts `plan` outside every job this process is in, or starts nothing (spec §6.8: "never
+/// inside a job the GUI or its launcher could close").
 ///
-/// When this process creates the program itself, `commit` is asked once, with the process
-/// still suspended, whether it may run. A refusal terminates it and yields
-/// [`StartFailure::NotCommitted`]. The broker helper uses this to honour a cancellation by its
-/// launcher; see `broker.rs`.
-pub(super) fn start(
-    plan: &Plan,
-    helper: Option<&BrokerHelper>,
-    commit: &dyn Fn(&Outcome) -> bool,
-) -> Result<Outcome, StartFailure> {
-    let start_error =
-        |source| StartFailure::Error(SpawnError::Start { program: plan.program_path(), source });
-    let run = |created: Suspended, method: SpawnMethod, in_job: bool| {
-        let outcome = Outcome { pid: created.pid, method, in_job };
-        if !commit(&outcome) {
-            // Dropping `created` terminates the process.
-            return Err(StartFailure::NotCommitted);
-        }
-        created.resume().map_err(start_error)?;
-        Ok(outcome)
+/// A refusal by a job is known before anything is attempted, or seen on a suspended process
+/// that never runs. Every error of an attempt itself, `ERROR_ACCESS_DENIED` included, is
+/// [`SpawnError::Start`] with the OS error, so a refusal by security software is never
+/// mistaken for a job's (spec §12.3).
+fn start(plan: &Plan) -> Result<Spawned, SpawnError> {
+    let program = plan.program_path();
+    let start_error = |source: io::Error| {
+        tracing::warn!(program = %program.display(), error = %source, "cannot start a detached process");
+        SpawnError::Start { program: program.clone(), source }
     };
-    let stdio = Stdio::open(plan).map_err(StartFailure::Error)?;
+    let refused = |outer_job: bool| {
+        tracing::debug!(outer_job, "a job of this process forbids breakaway; nothing runs");
+        SpawnError::BreakawayRefused { program: program.clone() }
+    };
+    let run = |created: Suspended, method: SpawnMethod| {
+        let pid = created.pid;
+        created.resume().map_err(start_error)?;
+        Ok(Spawned { pid, method })
+    };
+    let stdio = Stdio::open(plan)?;
 
     if !current_process_in_job().map_err(start_error)? {
-        // The breakaway flag is part of the spec §6.7 flag set; it has no effect outside a job.
+        // The breakaway flag is part of the spec §6.8 flag set; it has no effect outside a job.
         let created = create(plan, &stdio, true).map_err(start_error)?;
-        return run(created, SpawnMethod::NotInJob, false);
+        return run(created, SpawnMethod::NotInJob);
     }
-
-    // In a job. Try to break away, but do not let the process run before we know where it is.
-    let partial_breakaway = match create(plan, &stdio, true) {
-        Ok(created) => {
-            // On an error here, dropping `created` terminates the suspended process.
-            if !in_any_job(created.process()).map_err(start_error)? {
-                return run(created, SpawnMethod::Breakaway, false);
-            }
-            // It left the inner job(s), but an outer job does not permit breakaway. It has not
-            // run yet; end it now rather than keep a suspended process around while the
-            // broker works.
-            drop(created);
-            true
-        }
-        // The immediate job does not permit breakaway.
-        Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED.0.cast_signed()) => false,
-        Err(error) => return Err(start_error(error)),
-    };
-
-    match helper {
-        Some(helper) => match broker::spawn_through_broker(plan, helper) {
-            Ok(report) => {
-                tracing::debug!(
-                    helper_in_job = report.helper_in_job,
-                    helper_has_console = report.helper_has_console,
-                    helper_method = %report.outcome.method,
-                    "the broker helper started the process"
-                );
-                // Do not take the helper's word for it: look at the process itself. If it is
-                // gone already, the helper's report is all there is.
-                let pid = report.outcome.pid;
-                let in_job = report.outcome.in_job || pid_in_job(pid).unwrap_or(false);
-                if in_job {
-                    tracing::warn!(pid, "the broker started the process, but it is in a job");
-                }
-                return Ok(Outcome { pid, method: brokered_method(in_job), in_job });
-            }
-            Err(error) => {
-                tracing::warn!(%error, "detach broker failed; starting inside the launcher's job");
-            }
-        },
-        None => tracing::warn!(
-            "the launcher's job forbids breakaway and no broker helper is available; \
-             starting inside the job"
-        ),
+    // In a job. If that job forbids breakaway, an attempt could only fail.
+    if !immediate_job_allows_breakaway().map_err(start_error)? {
+        return Err(refused(false));
     }
-
-    // Could not escape. Still leave as many jobs as the hierarchy permits.
-    let created = create(plan, &stdio, partial_breakaway).map_err(start_error)?;
-    run(created, SpawnMethod::InsideJob, true)
+    // Break away, but do not let the process run before we know where it is.
+    let created = create(plan, &stdio, true).map_err(start_error)?;
+    // On an error here, dropping `created` terminates the suspended process.
+    if !in_any_job(created.process()).map_err(start_error)? {
+        return run(created, SpawnMethod::Breakaway);
+    }
+    // It left the inner job(s), but an outer job does not permit breakaway. It has not run;
+    // dropping `created` terminates it.
+    drop(created);
+    Err(refused(true))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
     use super::*;
 
     fn quoted(arg: &str, force: bool) -> String {
@@ -551,10 +479,10 @@ mod tests {
         assert!(from_wide(&dir).is_dir());
     }
 
-    fn cmd_plan(text: &str, log: &std::path::Path) -> Plan {
+    fn cmd_plan(text: &str, log: &Path) -> Plan {
         let system = std::env::var_os("SystemRoot").expect("SystemRoot");
         let cmd = DetachedCommand {
-            program: std::path::Path::new(&system).join("System32").join("cmd.exe"),
+            program: Path::new(&system).join("System32").join("cmd.exe"),
             args: vec!["/d".into(), "/c".into(), format!("echo {text}").into()],
             env: Vec::new(),
             cwd: None,
@@ -563,70 +491,130 @@ mod tests {
         Plan::new(&cmd).unwrap()
     }
 
-    fn wait_for_text(log: &std::path::Path, text: &str) -> bool {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while std::time::Instant::now() < deadline {
+    fn wait_for_text(log: &Path, text: &str) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
             if std::fs::read_to_string(log).unwrap_or_default().contains(text) {
                 return true;
             }
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(20));
         }
         false
     }
 
-    /// Whether a process with this ID exists and has not exited.
-    fn is_running(pid: u32) -> bool {
-        use windows::Win32::Foundation::WAIT_TIMEOUT;
-        use windows::Win32::System::Threading::{PROCESS_SYNCHRONIZE, WaitForSingleObject};
-
-        // SAFETY: no pointers are passed; failure is handled.
-        let Ok(handle) = (unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }) else {
-            return false;
-        };
-        // SAFETY: the handle was just opened and is owned here.
-        let handle = unsafe { OwnedHandle::from_raw_handle(handle.0) };
-        // SAFETY: `handle` is open with SYNCHRONIZE access.
-        unsafe { WaitForSingleObject(HANDLE(handle.as_raw_handle()), 0) == WAIT_TIMEOUT }
-    }
-
-    /// A process that is not committed never runs: it is created suspended and terminated.
+    /// Spec §6.8: the process runs outside every job, or nothing runs. Inside a job that
+    /// forbids breakaway (cargo's kill-on-close job around every test it runs) the start is
+    /// refused, and the process created to try the breakaway never executes: its log stays
+    /// empty, where `cmd /c echo` would have written within milliseconds.
     #[test]
-    fn an_uncommitted_process_never_runs() {
+    fn a_start_runs_outside_every_job_or_nothing_runs() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("out.log");
-        let asked = std::cell::Cell::new(None);
-        let result = start(&cmd_plan("must-not-run", &log), None, &|outcome| {
-            asked.set(Some(outcome.pid));
-            false
-        });
-        assert!(matches!(result, Err(StartFailure::NotCommitted)), "{result:?}");
-        let pid = asked.get().expect("commit was asked");
-        // The process is gone...
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while is_running(pid) {
-            assert!(std::time::Instant::now() < deadline, "the uncommitted process is alive");
-            std::thread::sleep(std::time::Duration::from_millis(20));
+        match start(&cmd_plan("did-run", &log)) {
+            Ok(spawned) => {
+                assert!(
+                    matches!(spawned.method, SpawnMethod::NotInJob | SpawnMethod::Breakaway),
+                    "{spawned:?}"
+                );
+                assert_ne!(spawned.pid, 0);
+                assert!(wait_for_text(&log, "did-run"));
+            }
+            Err(SpawnError::BreakawayRefused { program }) => {
+                assert!(current_process_in_job().unwrap(), "refused outside every job");
+                assert!(program.ends_with("cmd.exe"), "{}", program.display());
+                std::thread::sleep(Duration::from_millis(500));
+                assert_eq!(std::fs::read_to_string(&log).unwrap_or_default(), "");
+                println!(
+                    "SKIP: a_start_runs_outside_every_job_or_nothing_runs: a job of this test \
+                     process forbids breakaway, so the start was refused and nothing ran; the \
+                     half where the process runs needs a test process outside such a job"
+                );
+            }
+            Err(error) => panic!("unexpected error: {error:?}"),
         }
-        // ...and it wrote nothing.
-        assert_eq!(std::fs::read_to_string(&log).unwrap_or_default(), "");
     }
 
-    /// The same plan, committed, runs and writes to its log.
+    /// What `create` hands the new process, shown by running it: the command line, the
+    /// environment block (an inherited variable and an override), standard output and standard
+    /// error into the log, standard input from `NUL`, and no inheritable handle outside the
+    /// handle list. Without breakaway the process stays in this process's jobs, so it runs
+    /// under any test runner; it exits by itself at once.
     #[test]
-    fn a_committed_process_runs() {
+    fn a_created_process_gets_its_command_line_environment_and_standard_io_only() {
+        use windows::Win32::Foundation::ERROR_BROKEN_PIPE;
+        use windows::Win32::System::Pipes::PeekNamedPipe;
+
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("out.log");
-        let outcome = start(&cmd_plan("did-run", &log), None, &|_| true).unwrap();
-        assert_ne!(outcome.pid, 0);
-        assert!(wait_for_text(&log, "did-run"));
+        let system = std::env::var_os("SystemRoot").expect("SystemRoot");
+        let script = "echo args-arrived& echo override=%CONSOLE_PLATFORM_CREATE_TEST%& \
+                      echo root=%SystemRoot%& echo to-stderr 1>&2& set /p line=& \
+                      if errorlevel 1 echo stdin-eof";
+        let cmd = DetachedCommand {
+            program: Path::new(&system).join("System32").join("cmd.exe"),
+            args: vec!["/d".into(), "/c".into(), script.into()],
+            env: vec![("CONSOLE_PLATFORM_CREATE_TEST".into(), "from-override".into())],
+            cwd: None,
+            log_file: log.clone(),
+        };
+        let plan = Plan::new(&cmd).unwrap();
+        let stdio = Stdio::open(&plan).unwrap();
+
+        // An inheritable handle that is not in the handle list: the write end of a pipe.
+        let (reader, writer) = std::io::pipe().unwrap();
+        // SAFETY: the handle is open and owned by `writer`.
+        unsafe {
+            SetHandleInformation(
+                HANDLE(writer.as_raw_handle()),
+                HANDLE_FLAG_INHERIT.0,
+                HANDLE_FLAG_INHERIT,
+            )
+        }
+        .unwrap();
+
+        let created = create(&plan, &stdio, false).unwrap();
+        // The process exists (suspended). Once this end is closed the pipe has no writer left,
+        // unless the process inherited one.
+        drop(writer);
+        let mut available = 0u32;
+        // SAFETY: `reader` is an open pipe handle; no buffer is passed, and `available` is a
+        // valid out-pointer.
+        let peek = unsafe {
+            PeekNamedPipe(
+                HANDLE(reader.as_raw_handle()),
+                None,
+                0,
+                None,
+                Some(&raw mut available),
+                None,
+            )
+        };
+        let error = peek.expect_err("the process inherited a handle outside its handle list");
+        assert_eq!(io_error(error).raw_os_error(), Some(ERROR_BROKEN_PIPE.0.cast_signed()));
+        created.resume().unwrap();
+
+        assert!(
+            wait_for_text(&log, "stdin-eof"),
+            "{}",
+            std::fs::read_to_string(&log).unwrap_or_default()
+        );
+        let text = std::fs::read_to_string(&log).unwrap();
+        let root = format!("root={}", system.to_string_lossy());
+        for line in ["args-arrived", "override=from-override", root.as_str(), "to-stderr"] {
+            assert!(text.lines().any(|seen| seen.trim() == line), "{line:?} not in:\n{text}");
+        }
     }
 
-    /// Spec §6.7: a daemon that ended up in a job is never reported as brokered.
-    #[test]
-    fn a_brokered_process_in_a_job_is_reported_as_inside_job() {
-        assert_eq!(brokered_method(false), SpawnMethod::Broker);
-        assert_eq!(brokered_method(true), SpawnMethod::InsideJob);
-        assert!(pid_in_job(std::process::id()).is_ok());
+    /// The invariants `CreateProcessW` relies on (see the SAFETY comment in [`create`]).
+    fn well_formed(plan: &Plan) -> bool {
+        let terminated =
+            |text: &[u16]| text.last() == Some(&0) && !text[..text.len() - 1].contains(&0);
+        terminated(&plan.program)
+            && terminated(&plan.command_line)
+            && plan.command_line.len() <= MAX_COMMAND_LINE
+            && terminated(&plan.cwd)
+            && terminated(&plan.log_file)
+            && plan.env_block.ends_with(&[0, 0])
     }
 
     #[test]
@@ -639,12 +627,12 @@ mod tests {
             log_file: std::env::temp_dir().join("x.log"),
         };
         let plan = Plan::new(&cmd).unwrap();
-        assert!(plan.is_well_formed());
+        assert!(well_formed(&plan));
         let mut broken = plan.clone();
         broken.cwd.pop();
-        assert!(!broken.is_well_formed());
+        assert!(!well_formed(&broken));
         let mut broken = plan;
         broken.env_block.pop();
-        assert!(!broken.is_well_formed());
+        assert!(!well_formed(&broken));
     }
 }

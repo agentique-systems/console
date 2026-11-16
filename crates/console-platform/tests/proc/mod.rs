@@ -378,7 +378,8 @@ pub mod win {
     use windows::Win32::System::Console::GetConsoleCP;
     use windows::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_PROCESS_ID_LIST,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicProcessIdList,
         JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
     };
     use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
@@ -526,5 +527,46 @@ pub mod win {
             }
             .expect("AssignProcessToJobObject");
         }
+
+        /// The IDs of the processes in the job now, in it directly or in a job nested in it
+        /// (at most 64; the tests put one launcher and its console host in a job).
+        pub fn process_ids(&self) -> Vec<u32> {
+            const CAPACITY: usize = 64;
+            // The list: two `u32` counts, then `CAPACITY` IDs of pointer size. `usize`
+            // elements give it the alignment of `JOBOBJECT_BASIC_PROCESS_ID_LIST`.
+            let mut buffer = vec![0usize; 1 + CAPACITY];
+            let list = buffer.as_mut_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>();
+            // SAFETY: `self.0` is an open job handle with all access (this process created
+            // the job); `buffer` is writable for the size passed.
+            unsafe {
+                QueryInformationJobObject(
+                    Some(HANDLE(self.0.as_raw_handle())),
+                    JobObjectBasicProcessIdList,
+                    list.cast(),
+                    size_of_val(buffer.as_slice()) as u32,
+                    None,
+                )
+            }
+            .expect("QueryInformationJobObject");
+            // SAFETY: the call filled in the header and `NumberOfProcessIdsInList` entries,
+            // which fit in `buffer` by the size passed; the pointer to them is derived from
+            // `buffer`.
+            let ids = unsafe {
+                let count = (*list).NumberOfProcessIdsInList as usize;
+                std::slice::from_raw_parts(
+                    (&raw const (*list).ProcessIdList).cast::<usize>(),
+                    count,
+                )
+            };
+            ids.iter().map(|&id| id as u32).collect()
+        }
+    }
+
+    /// Whether the process with this ID runs `program`. Read-only: the process is opened for
+    /// queries, its image read through that handle. `false` when it has exited.
+    pub fn runs(pid: u32, program: &std::path::Path) -> bool {
+        open(pid)
+            .and_then(|process| identity(HANDLE(process.as_raw_handle())))
+            .is_some_and(|(image, _)| super::same_file(&image, program))
     }
 }

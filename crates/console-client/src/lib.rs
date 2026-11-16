@@ -9,11 +9,6 @@
 //! use console_client::{Autostart, Client, ClientEvent, ClientOptions, default_daemon_program};
 //! use console_protocol::{Channel, pb};
 //!
-//! // First thing in `main` of every program that may start the daemon (see `Autostart`).
-//! if let Some(code) = console_platform::spawn::broker_helper_main() {
-//!     std::process::exit(code);
-//! }
-//!
 //! let mut options = ClientOptions::new(Channel::stable(), pb::ClientKind::Cli);
 //! options.autostart = Autostart::if_absent(default_daemon_program()?);
 //! let client = Client::connect(&options)?;

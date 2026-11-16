@@ -91,6 +91,32 @@ fn publish_creates_a_destination_that_did_not_exist() -> TestResult {
     Ok(())
 }
 
+/// The flush after the rename (`FlushFileBuffers` of the renamed file on Windows, `fsync` of
+/// the parent on unix) reopens the destination: it must work for every replacement, below a
+/// root longer than `MAX_PATH`, and leave the file private.
+#[test]
+fn publish_flushes_each_replacement_and_keeps_working() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let mut root = dir.path().to_path_buf();
+    while root.as_os_str().len() <= 280 {
+        root.push("a-directory-name-of-forty-characters-xx");
+    }
+    create_private_dir_all(&root)?;
+    let dest = root.join("chunk.bin");
+    for version in 0..20u8 {
+        let temp = root.join(format!("chunk.{version}.tmp"));
+        drop(create_private_file(&temp)?);
+        fs::write(long_path_safe(&temp)?, vec![version; 1000 + usize::from(version)])?;
+        publish_atomic(&temp, &dest)?;
+        let now = fs::read(long_path_safe(&dest)?)?;
+        assert!(now.len() == 1000 + usize::from(version) && now.iter().all(|b| *b == version));
+        assert!(!long_path_safe(&temp)?.exists());
+        assert!(is_private(&dest)?, "the flush must not change the permissions");
+    }
+    assert_eq!(names_in(&long_path_safe(&root)?), ["chunk.bin"]);
+    Ok(())
+}
+
 #[test]
 fn publish_of_a_missing_temp_file_fails_and_leaves_the_destination_alone() -> TestResult {
     let dir = tempfile::tempdir()?;
@@ -311,6 +337,47 @@ fn unix_permission_errors_are_not_transient() {
     for code in [1, 13, 16] {
         assert!(!is_transient(&io::Error::from_raw_os_error(code)), "code {code}");
     }
+}
+
+/// A scanner reading the destination without sharing write access (it shares delete) holds
+/// it across the whole publish. The publish replaces it without waiting, flushes through its
+/// own handle, and the reader keeps reading the old content to the end.
+#[cfg(windows)]
+#[test]
+fn a_reader_of_the_destination_without_write_sharing_does_not_hold_up_the_publish() -> TestResult {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    const FILE_SHARE_READ: u32 = 0x1;
+    const FILE_SHARE_DELETE: u32 = 0x4;
+    const LEN: usize = 256 * 1024;
+    let dir = tempfile::tempdir()?;
+    let dest = dir.path().join("chunk.bin");
+    let temp = dir.path().join("chunk.tmp");
+    fs::write(&dest, vec![b'A'; LEN])?;
+    fs::write(&temp, vec![b'B'; LEN])?;
+
+    let mut reader = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+        .open(&dest)?;
+    let mut first_half = vec![0u8; LEN / 2];
+    reader.read_exact(&mut first_half)?;
+    // A writer of the destination is refused while the reader holds it.
+    assert!(fs::OpenOptions::new().write(true).open(&dest).is_err(), "control: no write sharing");
+
+    let started = Instant::now();
+    publish_atomic(&temp, &dest)?;
+    let took = started.elapsed();
+
+    let mut rest = Vec::new();
+    reader.read_to_end(&mut rest)?;
+    first_half.extend(rest);
+    assert!(is_whole(&first_half, LEN) && first_half[0] == b'A', "the reader keeps the old file");
+    let now = fs::read(&dest)?;
+    assert!(is_whole(&now, LEN) && now[0] == b'B', "the destination is the new file");
+    assert!(!temp.exists());
+    assert!(took < RetryPolicy::DEFAULT.max_total_delay(), "no retries were needed: {took:?}");
+    drop(reader);
+    Ok(())
 }
 
 /// Opens `path` the way an exclusive scanner does: nobody else may open, rename, or delete

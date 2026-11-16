@@ -1,7 +1,8 @@
-//! Stable identifiers (spec §3.3).
+//! Stable identifiers (spec §2.4).
 //!
 //! Every entity ID is an opaque UUIDv7 wrapped in its own newtype, so a `PaneId` can never
-//! be passed where a `SurfaceId` is expected. Names are never keys.
+//! be passed where a `SurfaceId` is expected. Names are never keys. A fresh ID is never equal
+//! to an earlier one, so an ID is never reused.
 
 use std::fmt;
 use std::str::FromStr;
@@ -17,7 +18,7 @@ pub enum IdError {
     /// The text was not a UUID.
     #[error("identifier is not a UUID: {0}")]
     Malformed(String),
-    /// The UUID was well-formed but not version 7 (spec §3.3 requires UUIDv7).
+    /// The UUID was well-formed but not version 7 (spec §2.4 requires UUIDv7).
     #[error("identifier is not a UUIDv7 (version {0})")]
     NotV7(usize),
 }
@@ -36,7 +37,7 @@ macro_rules! id_type {
         pub struct $name(Uuid);
 
         impl $name {
-            /// Creates a fresh, time-ordered identifier (UUIDv7, spec §3.3).
+            /// Creates a fresh, time-ordered identifier (UUIDv7, spec §2.4).
             #[must_use]
             pub fn new() -> Self {
                 Self(Uuid::now_v7())
@@ -128,6 +129,29 @@ id_type!(
 /// A terminal session is the v1 resource kind; its ID is a [`ResourceId`] (spec §3.3).
 pub type TerminalSessionId = ResourceId;
 
+id_type!(
+    /// Identifies a cell of a document (spec §2.1 "Cell", §2.4).
+    CellId
+);
+id_type!(
+    /// Identifies a run: one execution of a command cell (spec §2.1 "Run", §2.4).
+    RunId
+);
+id_type!(
+    /// Identifies a kernel session. Never reused: a restarted kernel is a new kernel session
+    /// with a new ID bound to the same surface (spec §2.1, §2.4, §6.6).
+    KernelSessionId
+);
+id_type!(
+    /// Identifies an asset: an image or a rich-output binary, stored content-addressed
+    /// (spec §2.4, §10.1).
+    AssetId
+);
+id_type!(
+    /// Identifies a profile: a named, reusable launch spec (spec §2.1 "Profile", §2.5).
+    ProfileId
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -182,6 +206,23 @@ mod tests {
     #[test]
     fn rejects_malformed_text() {
         assert!(matches!("not-a-uuid".parse::<DocumentId>(), Err(IdError::Malformed(_))));
+    }
+
+    #[test]
+    fn notebook_ids_are_distinct_uuid_v7_newtypes() {
+        // Spec §2.4: every ID is a UUIDv7 in its own newtype; a fresh ID is never reused.
+        let cell = CellId::new();
+        let run = RunId::new();
+        let kernel = KernelSessionId::new();
+        let asset = AssetId::new();
+        let profile = ProfileId::new();
+        for uuid in [cell.as_uuid(), run.as_uuid(), kernel.as_uuid(), asset.as_uuid()] {
+            assert_eq!(uuid.get_version_num(), 7);
+        }
+        assert_eq!(profile.as_uuid().get_version_num(), 7);
+        assert_ne!(KernelSessionId::new(), kernel);
+        assert_eq!(RunId::from_bytes(&run.to_bytes()), Ok(run));
+        assert_eq!(format!("{kernel:?}"), format!("KernelSessionId({kernel})"));
     }
 
     #[test]

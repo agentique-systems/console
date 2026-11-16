@@ -1,4 +1,4 @@
-//! `Store` behavior through its public interface (spec §10.1, §10.2, §10.4).
+//! `Store` behavior through its public interface (spec §10.1, §10.2, §10.5, §13.4).
 
 mod common;
 
@@ -7,9 +7,11 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use common::{
-    assert_files_match_rows, assert_no_dangling_rows, blob_file, blob_rows, db_path, dirs_under,
-    files_under,
+    assert_files_match_rows, assert_no_dangling_rows, assert_no_row_without_its_chunk, blob_file,
+    blob_rows, chunk_file, db_path, dirs_under, files_under, line, notebook, publish_lines,
+    start_run,
 };
+use console_domain::output::OutputSource;
 use console_platform::fs::is_private;
 use console_store::rusqlite::Connection;
 use console_store::{BlobId, Corruption, MIGRATIONS, RecoveryReport, Store, StoreError};
@@ -31,7 +33,7 @@ fn wal_path(root: &Path) -> PathBuf {
     db_path(root).with_file_name("console.db-wal")
 }
 
-// --- required test 4: fresh open, reopen ---------------------------------------------------
+// --- fresh open, reopen ---------------------------------------------------------------------
 
 #[test]
 fn fresh_open_creates_the_latest_schema_and_the_documented_layout() -> Result<()> {
@@ -54,6 +56,8 @@ fn fresh_open_creates_the_latest_schema_and_the_documented_layout() -> Result<()
         PathBuf::from("blobs"),
         Path::new("blobs").join("tmp"),
         PathBuf::from("db"),
+        PathBuf::from("output"),
+        Path::new("output").join("tmp"),
     ];
     assert_eq!(dirs, expected);
     assert_eq!(db_path(&root), root.join("db").join("console.db"));
@@ -68,7 +72,25 @@ fn fresh_open_creates_the_latest_schema_and_the_documented_layout() -> Result<()
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")?
         .query_map([], |row| row.get(0))?
         .collect::<Result<_, _>>()?;
-    assert_eq!(tables, ["blobs", "schema_meta"]);
+    assert_eq!(
+        tables,
+        [
+            "blobs",
+            "cells",
+            "documents",
+            "kernel_sessions",
+            "output_chunks",
+            "output_streams",
+            "pane_drafts",
+            "profiles",
+            "runs",
+            "schema_meta",
+            "surfaces",
+            "view_panes",
+            "views",
+            "workspaces",
+        ]
+    );
     let applied: Vec<(u32, String)> = conn
         .prepare("SELECT version, name FROM schema_meta ORDER BY version")?
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
@@ -122,7 +144,7 @@ fn a_store_has_one_owner_at_a_time() -> Result<()> {
     Ok(())
 }
 
-/// Spec §10.1: the store "is never accessed over `\\wsl.localhost`".
+/// Spec §13.4: the store "is never accessed over `\\wsl.localhost`".
 #[test]
 fn a_root_inside_a_wsl_distribution_is_refused_without_touching_it() {
     // The distribution does not exist; a refusal that looked at the disk would fail or hang
@@ -139,7 +161,7 @@ fn a_root_inside_a_wsl_distribution_is_refused_without_touching_it() {
     }
 }
 
-// --- spec §10.4: user-only files ---------------------------------------------------------
+// --- spec §10.5: user-only files ---------------------------------------------------------
 
 #[test]
 fn everything_the_store_creates_is_user_only() -> Result<()> {
@@ -147,6 +169,11 @@ fn everything_the_store_creates_is_user_only() -> Result<()> {
     let mut store = Store::open(&root)?;
     store.put_blob(b"private content")?;
     store.put_blob(&[7u8; 100_000])?;
+    let mut nb = notebook(&mut store);
+    let run = start_run(&mut store, &mut nb, "echo private");
+    let source = OutputSource::Run(run);
+    publish_lines(&mut store, &mut nb, source, 0, 0..50);
+    assert!(chunk_file(&root, source, 0).is_file());
 
     let everything = || {
         let mut entries = dirs_under(&root);
@@ -158,8 +185,10 @@ fn everything_the_store_creates_is_user_only() -> Result<()> {
     // While the store is open, which includes SQLite's write-ahead log ...
     let while_open = everything();
     assert!(while_open.contains(&wal_path(&root)));
-    // root, backups, blobs, blobs/tmp, db, two shard directories, two blobs, database, WAL.
-    assert!(while_open.len() >= 11, "expected the full layout, found {while_open:?}");
+    // root, backups, blobs, blobs/tmp, db, output, output/tmp, two blob shards, one output
+    // shard, two blobs, one chunk, database, WAL.
+    assert!(while_open.len() >= 15, "expected the full layout, found {while_open:?}");
+    assert!(while_open.contains(&chunk_file(&root, source, 0)));
     for entry in &while_open {
         assert!(is_private(entry)?, "open: {} is not user-only", entry.display());
     }
@@ -184,7 +213,7 @@ fn shared_dir(parent: &Path, name: &str) -> Result<Option<PathBuf>> {
     Ok(Some(dir))
 }
 
-/// Review finding 1: SQLite creates the write-ahead log itself, and on Windows a file created
+/// SQLite creates the write-ahead log itself, and on Windows a file created
 /// that way takes its permissions from its directory. With a root that others can read, the
 /// log must still be user-only while the store is open.
 #[test]
@@ -221,11 +250,11 @@ fn the_wal_is_private_while_the_store_is_open_below_a_shared_root() -> Result<()
     Ok(())
 }
 
-/// Lead decision for finding 1: a store directory that already exists and is not user-only is
+/// A store directory that already exists and is not user-only is
 /// refused with a typed error. It is neither repaired nor used.
 #[test]
 fn an_existing_store_directory_that_is_not_private_is_refused_untouched() -> Result<()> {
-    for sub in ["db", "blobs", "backups"] {
+    for sub in ["db", "output", "blobs", "backups"] {
         let dir = tempfile::tempdir()?;
         let Some(root) = shared_dir(dir.path(), "shared-root")? else { return Ok(()) };
         let Some(exposed) = shared_dir(&root, sub)? else { return Ok(()) };
@@ -246,7 +275,7 @@ fn an_existing_store_directory_that_is_not_private_is_refused_untouched() -> Res
     Ok(())
 }
 
-// --- blobs: required test 10 -------------------------------------------------------------
+// --- blobs (spec §10.1 "Assets") ------------------------------------------------------------
 
 #[test]
 fn put_get_delete_round_trip() -> Result<()> {
@@ -368,7 +397,7 @@ fn a_truncated_file_is_reported_as_a_length_mismatch() -> Result<()> {
     Ok(())
 }
 
-/// Review finding 2: the size is checked before reading, so a file that grew is refused on
+/// The size is checked before reading, so a file that grew is refused on
 /// its length and its extra content is never loaded.
 #[test]
 fn a_file_larger_than_recorded_is_refused_by_its_size() -> Result<()> {
@@ -417,7 +446,7 @@ fn a_directory_in_place_of_a_blob_file_is_an_error_not_a_panic() -> Result<()> {
     Ok(())
 }
 
-// --- the startup sweep (review finding 4) -------------------------------------------------
+// --- the startup sweep (spec §10.2) ------------------------------------------------------
 
 /// Content whose SHA-256 starts with `first`, found by trying a counter. Different labels
 /// give different content in the same shard.
@@ -482,7 +511,7 @@ fn the_sample_of_missing_blobs_is_capped_while_the_count_is_exact() -> Result<()
     Ok(())
 }
 
-// --- required test 11: long paths --------------------------------------------------------
+// --- long paths (spec §13.4) -------------------------------------------------------------
 
 #[test]
 fn a_root_deeper_than_260_characters_works() -> Result<()> {
@@ -499,14 +528,24 @@ fn a_root_deeper_than_260_characters_works() -> Result<()> {
     let doomed = store.put_blob(b"deleted below a long root")?;
     assert_eq!(store.get_blob(&id)?.as_deref(), Some(&content[..]));
     assert!(store.delete_blob(&doomed)?);
+    // Output chunks below the long root (spec §13.4: paths in the store are long-path safe).
+    let mut nb = notebook(&mut store);
+    let run = start_run(&mut store, &mut nb, "dir");
+    let source = OutputSource::Run(run);
+    publish_lines(&mut store, &mut nb, source, 0, 0..1_000);
+    publish_lines(&mut store, &mut nb, source, 0, 1_000..1_100);
     drop(store);
 
     let store = Store::open(&root)?;
     assert_eq!(*store.recovery(), RecoveryReport::default());
     assert_eq!(store.get_blob(&id)?.as_deref(), Some(&content[..]));
+    let read = store.read_lines(source, 990..1_010)?;
+    assert_eq!(read.lines, (990..1_010).map(|i| line(0, i)).collect::<Vec<_>>());
     drop(store);
     assert_eq!(assert_files_match_rows(&root).len(), 1);
     assert!(blob_file(&root, &id).as_os_str().len() > 330);
+    assert_eq!(assert_no_row_without_its_chunk(&root), 2);
+    assert!(chunk_file(&root, source, 1).as_os_str().len() > 330);
     Ok(())
 }
 
