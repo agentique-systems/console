@@ -173,7 +173,7 @@ package touched.
    hung on its second paste before that).
 3. **A host without a daemon holds little**: reading stops once anything reliable is unsent, so
    a host whose daemon died holds what was in flight plus one emulator feed (at most 267 KiB on
-   Linux), far below the 8 MB budget, and its kernel blocks on a full PTY within seconds.
+   Linux, 199 KiB on Windows), far below the 8 MB budget, and its kernel blocks on a full PTY within seconds.
 4. **Tests of detached processes leave them behind when the test runner kills the test** (its
    timeout): the hosts are detached by design. On a reused Windows builder they then lock
    `console_host.exe` for the next run in that slot (`LNK1104`, run 20261117-225722-bb72; the
