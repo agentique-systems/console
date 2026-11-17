@@ -177,9 +177,13 @@ async fn receive(
     }
 }
 
-async fn reserve(outgoing: &Option<Outgoing>) -> Option<mpsc::Permit<'_, pb::HostMessage>> {
-    match outgoing {
-        Some(outgoing) => outgoing.sender.reserve().await.ok(),
+/// A place in the writer's queue. Owned, so that no borrow of the connection outlives the
+/// `select!` that waits for it.
+async fn reserve(
+    sender: Option<mpsc::Sender<pb::HostMessage>>,
+) -> Option<mpsc::OwnedPermit<pb::HostMessage>> {
+    match sender {
+        Some(sender) => sender.reserve_owned().await.ok(),
         None => std::future::pending().await,
     }
 }
@@ -335,7 +339,7 @@ pub async fn serve(
                     engine.disconnected();
                 }
             },
-            permit = reserve(&outgoing), if can_send => {
+            permit = reserve(outgoing.as_ref().map(|link| link.sender.clone())), if can_send => {
                 if let (Some(permit), Some(message)) = (permit, engine.poll_message()) {
                     permit.send(message);
                 }
