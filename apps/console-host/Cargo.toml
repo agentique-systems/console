@@ -1,0 +1,51 @@
+[package]
+name = "console-host"
+description = "The session host: one process per kernel session that owns its pseudoterminal, containment, and emulator, and survives its daemon (spec §6.1, §6.3)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# The emulator library libghostty-vt (spec §5.7, D-03); `cargo xtask vt` builds the library.
+ghostty = ["console-terminal/ghostty", "console-session/ghostty"]
+# The Spike H load and measurement tests (`tests/load.rs`): 20 busy hosts, hop cost, memory,
+# start-up time, idle cost. They generate load and run on EC2 builders only.
+load-tests = []
+
+[dependencies]
+clap.workspace = true
+console-domain.workspace = true
+console-platform.workspace = true
+console-protocol.workspace = true
+console-pty.workspace = true
+console-session.workspace = true
+console-terminal.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+# Job objects, process groups, and process statistics for the detachment and survival tests:
+# the one crate whose test helpers may hold OS-specific code (spec §13.1 rule 3).
+console-integration-tests = { path = "../../integration-tests" }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+# Lifecycle, registry, detachment, and version-skew tests against the real binary. Its own
+# `main` also plays the helper processes (a test daemon, kernels).
+[[test]]
+name = "host"
+harness = false
+
+# Spike H load and measurement tests (EC2 only).
+[[test]]
+name = "load"
+harness = false
+required-features = ["load-tests"]
+
+[lints]
+workspace = true

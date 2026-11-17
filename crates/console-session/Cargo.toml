@@ -1,0 +1,32 @@
+[package]
+name = "console-session"
+description = "The session engine of a session host (pseudoterminal bytes through the emulator into output lines and live screens, input into bytes, host-protocol reliability and flow control) and the daemon's side of the host protocol (spec §5.2, §6.3, §6.5, §6.8)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Runs the engine's tests over libghostty-vt instead of the default backend (`cargo xtask vt`
+# builds the library; spec §5.7, D-03).
+ghostty = ["console-terminal/ghostty"]
+
+[dependencies]
+bytes.workspace = true
+console-domain.workspace = true
+console-platform.workspace = true
+console-protocol.workspace = true
+console-terminal.workspace = true
+prost.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

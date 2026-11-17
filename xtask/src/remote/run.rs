@@ -52,9 +52,53 @@ pub struct Args {
     /// `Purpose` tag for a newly launched builder (a work-package ID); default `builder`.
     #[arg(long, value_name = "WP")]
     wp: Option<String>,
-    /// Arguments of `cargo` on the builder, after `--`.
+    /// Run `cargo-nextest` directly instead of `cargo`: the arguments after `--` are those of
+    /// `cargo-nextest` and start with `nextest` (`-- nextest run -p console-host`). The test
+    /// processes are then children of nextest, outside the kill-on-close job that `cargo` puts
+    /// around everything it starts on Windows, so tests of detached processes run for real.
+    /// Linux runs the same way, for parity.
+    #[arg(long)]
+    direct_nextest: bool,
+    /// With `--direct-nextest`: one `cargo` command to run first, as a single string split at
+    /// whitespace (`--prepare "xtask vt"` builds libghostty-vt for `--features ghostty`). The
+    /// run ends with its status if it fails. The timeout bounds both commands together.
+    #[arg(
+        long,
+        value_name = "CARGO ARGS",
+        requires = "direct_nextest",
+        allow_hyphen_values = true
+    )]
+    prepare: Option<String>,
+    /// Arguments of `cargo` (or of `cargo-nextest`) on the builder, after `--`.
     #[arg(last = true, required = true, value_name = "CARGO ARGS")]
     cargo_args: Vec<String>,
+}
+
+impl Args {
+    /// The program of the run's command.
+    fn program(&self) -> scripts::Program {
+        if self.direct_nextest { scripts::Program::Nextest } else { scripts::Program::Cargo }
+    }
+
+    /// The words of the `cargo` command run first (empty: none).
+    fn prepare_args(&self) -> Vec<String> {
+        self.prepare.as_deref().unwrap_or_default().split_whitespace().map(String::from).collect()
+    }
+
+    /// Checks the arguments of both commands (see [`scripts::check_args`]); a direct nextest run
+    /// starts with `nextest`, the subcommand name `cargo-nextest` expects.
+    fn check(&self) -> Result<(), String> {
+        scripts::check_args(self.os, &self.cargo_args)?;
+        if self.direct_nextest && self.cargo_args.first().map(String::as_str) != Some("nextest") {
+            return Err("with --direct-nextest the arguments start with `nextest`".into());
+        }
+        let prepare = self.prepare_args();
+        if self.prepare.is_some() {
+            scripts::check_args(self.os, &prepare)
+                .map_err(|error| format!("--prepare: {error}"))?;
+        }
+        Ok(())
+    }
 }
 
 /// A new run ID: UTC time plus 16 random bits, for example `20261115-190405-a1b2`.
@@ -73,7 +117,7 @@ fn git(root: &Path, args: &[&str]) -> anyhow::Result<String> {
 
 /// Runs `cargo xtask remote run`; returns the exit code for the process.
 pub fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
-    scripts::check_args(args.os, &args.cargo_args).map_err(anyhow::Error::msg)?;
+    args.check().map_err(anyhow::Error::msg)?;
     let purpose = args.wp.clone().unwrap_or_else(|| "builder".to_string());
     if !tags::valid_purpose(&purpose) {
         bail!("--wp: letters, digits, and '-' only");
@@ -88,7 +132,16 @@ pub fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     let run_id = new_run_id();
     let dir = ctx.root.join("target").join("remote").join(&run_id);
     fs::create_dir_all(&dir)?;
-    println!("run {run_id}: {} at {head}: cargo {}", args.os.name(), args.cargo_args.join(" "));
+    let prepare = match &args.prepare {
+        Some(prepare) => format!("cargo {prepare}, then "),
+        None => String::new(),
+    };
+    println!(
+        "run {run_id}: {} at {head}: {prepare}{} {}",
+        args.os.name(),
+        args.program().name(),
+        args.cargo_args.join(" ")
+    );
 
     let infra = Infra::lookup(ctx)?;
     let image = ami::current(ctx, args.os)?.with_context(|| {
@@ -308,13 +361,16 @@ fn execute(
 ) -> anyhow::Result<(Outcome, u64)> {
     builder::wait_online(ctx, &builder.id, Duration::from_secs(5 * 60))?;
     let bucket = ctx.bucket();
+    let prepare = args.prepare_args();
     let script = scripts::job(&Job {
         os: args.os,
         run_id,
         bucket: &bucket,
         region: &ctx.region,
         slot: held.slot,
+        program: args.program(),
         cargo_args: &args.cargo_args,
+        prepare: &prepare,
         as_system: args.as_system,
         timeout_minutes: args.timeout,
     });
@@ -386,6 +442,51 @@ mod tests {
         assert!(
             Cli::try_parse_from(["run", "--os", "windows", "--timeout", "500", "--", "x"]).is_err()
         );
+    }
+
+    #[test]
+    fn direct_nextest_runs_cargo_nextest_after_an_optional_cargo_command() {
+        let parse = |argv: &[&str]| Cli::try_parse_from(argv).map(|cli| cli.args);
+        let plain = parse(&["run", "--os", "windows", "--", "nextest", "run"]).unwrap();
+        assert_eq!(plain.program(), scripts::Program::Cargo);
+        assert!(plain.prepare_args().is_empty());
+        let direct = parse(&[
+            "run",
+            "--os",
+            "windows",
+            "--direct-nextest",
+            "--prepare",
+            "xtask vt  --target x",
+            "--",
+            "nextest",
+            "run",
+            "-p",
+            "console-host",
+        ])
+        .unwrap();
+        assert_eq!(direct.program(), scripts::Program::Nextest);
+        assert_eq!(direct.prepare_args(), ["xtask", "vt", "--target", "x"]);
+        assert_eq!(direct.check(), Ok(()));
+        // The arguments are those of cargo-nextest, which expects its subcommand name first.
+        let bare = parse(&["run", "--os", "linux-arm64", "--direct-nextest", "--", "run"]).unwrap();
+        assert!(bare.check().is_err());
+        // A command before nextest exists only with --direct-nextest, and is checked too.
+        assert!(
+            parse(&["run", "--os", "windows", "--prepare", "xtask vt", "--", "check"]).is_err()
+        );
+        let quoted = parse(&[
+            "run",
+            "--os",
+            "windows",
+            "--direct-nextest",
+            "--prepare",
+            "xtask \"vt\"",
+            "--",
+            "nextest",
+            "run",
+        ])
+        .unwrap();
+        assert!(quoted.check().unwrap_err().starts_with("--prepare:"));
     }
 
     #[test]

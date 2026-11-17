@@ -19,6 +19,8 @@ default-members = [
   "xtask",
   "benchmarks",
   "integration-tests",
+  "crates/console-session",
+  "apps/console-host",
 ]
 
 [workspace.package]
@@ -45,6 +47,7 @@ console-terminal = { path = "crates/console-terminal" }
 console-store = { path = "crates/console-store" }
 console-ui = { path = "crates/console-ui" }
 console-wsl = { path = "crates/console-wsl" }
+console-session = { path = "crates/console-session" }
 
 # --- external (versions only; members pick features with `dep = { workspace = true, features = [..] }`)
 # Pinned exactly: the console-terminal adapter forwards every `vte::ansi::Handler` method by

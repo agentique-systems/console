@@ -1,0 +1,936 @@
+//! The session engine, sans I/O (spec §5.2, §6.3, §6.5, §6.8, §10.3).
+//!
+//! One [`Engine`] is the live machinery of one kernel session inside its session host. It owns
+//! the emulator and the host's half of host protocol 1.0, and nothing that does I/O: its driver
+//! (`apps/console-host`) feeds it pseudoterminal bytes, daemon messages, and the outcome of
+//! what it asked for, and carries out the [`Action`]s it returns and sends the messages it
+//! yields ([`Engine::poll_message`]).
+//!
+//! ```text
+//! PTY bytes ──pty_output──▶ emulator ──▶ output lines ──▶ reliable `output` (sequenced, held
+//!                               │                          until acknowledged, within credit)
+//!                               ├─▶ replies ──▶ Action::Write
+//!                               └─▶ screen changes ──tick──▶ `screen` (only while watched)
+//! daemon `input` ──▶ text / paste encoding ──▶ Action::Write (credit returns once written)
+//! ```
+//!
+//! Invariants (tested in `engine_tests.rs`):
+//!
+//! * **Order, no loss, no duplicate.** Every line the emulator produces is put into exactly one
+//!   reliable `output` message with consecutive line indexes, and every reliable message keeps
+//!   its sequence number for the host's lifetime. After a reconnect the engine sends nothing
+//!   reliable before the daemon's `ack`, then resends everything after it, in order
+//!   (`docs/protocols/host.md` "Reliability").
+//! * **Credit.** `output` and `screen` are sent only within the daemon's window; `input` is
+//!   accepted only within the window the engine opened, and its credit returns when its bytes
+//!   are written or when it is dropped. A new connection's input window opens only once no
+//!   input of an earlier connection waits to be written.
+//! * **Budget.** The engine takes pseudoterminal bytes only while nothing reliable waits to be
+//!   sent and unacknowledged messages leave room for one emulator feed
+//!   ([`console_terminal::MAX_PENDING_BYTES`]) within [`HOST_UNACKED_BUDGET`] (spec §10.3: 8
+//!   MB). One feed adds at most that bound plus the output of one library piece
+//!   (`console_terminal::VtScreen::feed`), so held output stays at 8 MB except for that piece.
+//!   Otherwise the driver stops reading and the program blocks in the OS (spec §6.5).
+//! * **Screens only while watched.** After a (re)connection no `screen` is sent until
+//!   `watch_screen`; the first one after it is a reset carrying the whole screen.
+//!
+//! Only Raw-level kernels are served (spec §4.2): the whole kernel session is one run, handed
+//! over at `launch`; its end is the kernel's exit. Full and Prompt levels (kernel channel,
+//! markers) join in M1.
+
+use std::collections::VecDeque;
+
+use console_domain::env::EnvPath;
+use console_domain::ids::{KernelSessionId, RunId};
+use console_domain::kernel::{FailureReason, KernelExit, KernelLevel, LaunchSpec, TerminalSize};
+use console_domain::time::Timestamp;
+use console_protocol::common::error::RemoteError;
+use console_protocol::common::handshake::{self, ClientKind, HandshakeError};
+use console_protocol::common::{ConvertError, STREAM_TARGET_LEN, WireId, pb as common_pb};
+use console_protocol::host::{
+    self, Consumption, CreditError, HOST_UNACKED_BUDGET, HandedRun, HostCommand, HostEvent,
+    HostStatus, InputSequence, ScreenWatch, Submission, Window, pb,
+};
+use console_terminal::{self as vt, Emulator, MAX_PENDING_BYTES, OutputEvent, VtScreen};
+use prost::Message;
+
+use crate::convert;
+use crate::input::InputEncoder;
+
+use pb::daemon_message::Body as DaemonBody;
+use pb::host_message::Body as HostBody;
+
+/// Shortest time between two live-screen updates, in milliseconds *(tunable)*: under heavy
+/// output the screen is sent at most this often (coalesced, spec §5.2, §6.5); a single change
+/// after a quiet moment goes out at once.
+pub const SCREEN_INTERVAL_MS: u64 = 4;
+
+/// How long a synchronized update (DEC 2026) may hold the screen, in milliseconds (spec §5.3:
+/// 150 ms *(tunable)*).
+pub const SYNC_TIMEOUT_MS: u64 = 150;
+
+/// Where the kernel is in its life, as the engine sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KernelPhase {
+    /// No `launch` yet.
+    NotLaunched,
+    /// [`Action::Spawn`] was issued; waiting for [`Engine::spawned`] or
+    /// [`Engine::spawn_failed`].
+    Spawning,
+    /// The kernel runs.
+    Running,
+    /// The kernel ended, could not start, or was never launched and the daemon ended the
+    /// session. Final.
+    Ended,
+}
+
+/// The credit of an input event that waits to be written: hand it back to
+/// [`Engine::written`] once the bytes of its [`Action::Write`] are written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WriteCredit {
+    epoch: u64,
+    bytes: u64,
+}
+
+/// What the driver has to do for the engine, in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// Start the kernel in a pseudoterminal of `size`, contained (spec §6.3), then report
+    /// [`Engine::spawned`] or [`Engine::spawn_failed`].
+    Spawn {
+        /// What to start.
+        launch: LaunchSpec,
+        /// The terminal size.
+        size: TerminalSize,
+    },
+    /// Write `bytes` to the pseudoterminal (input, or replies to the program's queries), then,
+    /// if `credit` is set, report it to [`Engine::written`].
+    Write {
+        /// The bytes.
+        bytes: Vec<u8>,
+        /// The credit to return once written.
+        credit: Option<WriteCredit>,
+    },
+    /// Resize the pseudoterminal.
+    Resize(TerminalSize),
+    /// Interrupt the foreground program (spec §6.7).
+    Interrupt,
+    /// End the kernel gracefully (spec §6.7).
+    Terminate,
+    /// End the kernel forcibly (spec §6.7).
+    Kill,
+}
+
+/// The daemon broke host protocol 1.0, or refused this host. The driver closes the connection;
+/// the engine keeps its state for the next one.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ProtocolError {
+    /// The daemon answered with an error.
+    #[error("the daemon sent an error: {0}")]
+    Remote(RemoteError),
+    /// The handshake failed.
+    #[error(transparent)]
+    Handshake(#[from] HandshakeError),
+    /// A message did not convert.
+    #[error(transparent)]
+    Convert(#[from] ConvertError),
+    /// The credit window was violated.
+    #[error(transparent)]
+    Credit(#[from] CreditError),
+    /// An acknowledgement of messages that were never sent, or of less than was acknowledged
+    /// before (those messages are gone).
+    #[error("acknowledgement through {through_seq}: acknowledged {acked}, sent before {sent}")]
+    BadAck {
+        /// The acknowledgement.
+        through_seq: u64,
+        /// What was acknowledged before.
+        acked: u64,
+        /// The first sequence number not sent yet.
+        sent: u64,
+    },
+    /// A message that is not valid at this point.
+    #[error("unexpected: {0}")]
+    Unexpected(&'static str),
+}
+
+/// One reliable message, kept until the daemon acknowledges it.
+#[derive(Debug, Clone)]
+struct Reliable {
+    seq: u64,
+    message: pb::HostMessage,
+    len: u64,
+    /// It counts against the daemon's credit (`output`).
+    data: bool,
+}
+
+/// The phase of the current daemon connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// `hello` sent; waiting for `hello_ack`.
+    Hello,
+    /// `status` sent; waiting for the daemon's first `ack`.
+    Ack,
+    /// Resumed: everything flows.
+    Ready,
+}
+
+/// The state that belongs to one daemon connection and dies with it.
+#[derive(Debug)]
+struct Conn {
+    epoch: u64,
+    phase: Phase,
+    /// The daemon's window for `output` and `screen`.
+    credit: host::Credit,
+    /// The window opened for the daemon's `input`; `None` until opened.
+    input: Option<Window>,
+    watch: ScreenWatch,
+    /// The next screen update must be a reset with the whole screen.
+    needs_full: bool,
+    /// Messages that need no credit and no order with reliable ones.
+    control: VecDeque<pb::HostMessage>,
+    /// Input credit consumed and not yet returned.
+    credit_to_return: u64,
+    /// Parts of a screen update not yet sent, with their lengths.
+    screen_parts: VecDeque<(pb::HostMessage, u64)>,
+}
+
+fn host_message(body: HostBody) -> pb::HostMessage {
+    pb::HostMessage { seq: 0, body: Some(body) }
+}
+
+impl Conn {
+    fn new(epoch: u64) -> Self {
+        Self {
+            epoch,
+            phase: Phase::Hello,
+            credit: host::Credit::new(),
+            input: None,
+            watch: ScreenWatch::new(),
+            needs_full: false,
+            control: VecDeque::new(),
+            credit_to_return: 0,
+            screen_parts: VecDeque::new(),
+        }
+    }
+
+    /// Opens the input window (spec §6.3: "the host opens its window right after status").
+    fn open_input_window(&mut self) {
+        // `HOST_INPUT_WINDOW` is at least `MIN_WINDOW`, so opening cannot fail.
+        if let Ok((window, grant)) = Window::open(host::HOST_INPUT_WINDOW) {
+            self.input = Some(window);
+            self.control.push_back(host_message(HostBody::Credit(pb::Credit { bytes: grant })));
+        }
+    }
+}
+
+/// The live machinery of one kernel session (see the module documentation).
+pub struct Engine<S: VtScreen> {
+    kernel_session: KernelSessionId,
+    host_version: String,
+    now: Timestamp,
+    // --- the kernel ---------------------------------------------------------------------
+    kernel: KernelPhase,
+    launched: bool,
+    raw_run: Option<RunId>,
+    cwd: Option<EnvPath>,
+    size: TerminalSize,
+    emulator: Option<Emulator<S>>,
+    exit: Option<KernelExit>,
+    eof: bool,
+    next_line: u64,
+    handed: HandedRun,
+    input_order: InputSequence,
+    encoder: InputEncoder,
+    // --- reliable messages ----------------------------------------------------------------
+    next_seq: u64,
+    unacked: VecDeque<Reliable>,
+    unacked_bytes: u64,
+    /// The sequence number of the next reliable message to send on this connection.
+    send_next: u64,
+    unsent_bytes: u64,
+    // --- the daemon connection ------------------------------------------------------------
+    epoch: u64,
+    conn: Option<Conn>,
+    /// Input credit of earlier connections whose bytes are not written yet.
+    old_input_held: u64,
+    // --- live screen ----------------------------------------------------------------------
+    screen_dirty: bool,
+    last_screen: Option<Timestamp>,
+    sync_since: Option<Timestamp>,
+    actions: VecDeque<Action>,
+}
+
+impl<S: VtScreen> std::fmt::Debug for Engine<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Engine")
+            .field("kernel_session", &self.kernel_session)
+            .field("kernel", &self.kernel)
+            .field("next_seq", &self.next_seq)
+            .field("unacked_bytes", &self.unacked_bytes)
+            .field("connected", &self.conn.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<S: VtScreen> Engine<S> {
+    /// The engine of a new session host for `kernel_session`; `host_version` is what its
+    /// `hello` names.
+    #[must_use]
+    pub fn new(kernel_session: KernelSessionId, host_version: impl Into<String>) -> Self {
+        Self {
+            kernel_session,
+            host_version: host_version.into(),
+            now: Timestamp(0),
+            kernel: KernelPhase::NotLaunched,
+            launched: false,
+            raw_run: None,
+            cwd: None,
+            size: TerminalSize::clamped(80, 24),
+            emulator: None,
+            exit: None,
+            eof: false,
+            next_line: 0,
+            handed: HandedRun::new(),
+            input_order: InputSequence::default(),
+            encoder: InputEncoder::new(),
+            next_seq: 1,
+            unacked: VecDeque::new(),
+            unacked_bytes: 0,
+            send_next: 1,
+            unsent_bytes: 0,
+            epoch: 0,
+            conn: None,
+            old_input_held: 0,
+            screen_dirty: false,
+            last_screen: None,
+            sync_since: None,
+            actions: VecDeque::new(),
+        }
+    }
+
+    // --- queries ----------------------------------------------------------------------------
+
+    /// What a (re)connecting daemon learns first (spec §6.8).
+    #[must_use]
+    pub fn status(&self) -> HostStatus {
+        HostStatus {
+            kernel_session: self.kernel_session,
+            launched: self.launched,
+            next_seq: self.next_seq,
+            size: self.size,
+            run: self.handed.in_progress(),
+            last_input_seq: self.input_order.last(),
+        }
+    }
+
+    /// Where the kernel is.
+    #[must_use]
+    pub fn kernel(&self) -> KernelPhase {
+        self.kernel
+    }
+
+    /// Encoded bytes of reliable messages not yet acknowledged (spec §10.3 budget).
+    #[must_use]
+    pub fn unacked_bytes(&self) -> u64 {
+        self.unacked_bytes
+    }
+
+    /// The emulator, while the kernel lives.
+    #[must_use]
+    pub fn emulator(&self) -> Option<&Emulator<S>> {
+        self.emulator.as_ref()
+    }
+
+    /// Whether the engine takes pseudoterminal bytes now (see "Budget" in the module
+    /// documentation). While it does not, the driver stops reading the pseudoterminal.
+    #[must_use]
+    pub fn wants_pty_output(&self) -> bool {
+        self.kernel == KernelPhase::Running
+            && !self.eof
+            && self.emulator.is_some()
+            && self.unsent_bytes == 0
+            && self.unacked_bytes + MAX_PENDING_BYTES as u64 <= HOST_UNACKED_BUDGET
+    }
+
+    /// The session is over: the kernel ended (or was never launched and the daemon ended the
+    /// session) and the daemon has acknowledged everything. The host may exit.
+    #[must_use]
+    pub fn is_done(&self) -> bool {
+        self.kernel == KernelPhase::Ended && self.unacked.is_empty()
+    }
+
+    /// When [`Engine::tick`] has something to do next, if anything: a live-screen update that
+    /// the coalescing interval or a synchronized update holds back.
+    #[must_use]
+    pub fn next_deadline(&self) -> Option<Timestamp> {
+        let conn = self.conn.as_ref()?;
+        let run = self.raw_run?;
+        let pending = self.screen_dirty || conn.needs_full;
+        if self.kernel != KernelPhase::Running
+            || conn.phase != Phase::Ready
+            || !conn.watch.may_send(run)
+            || !conn.screen_parts.is_empty()
+            || !pending
+        {
+            return None;
+        }
+        let mut deadline =
+            self.last_screen.map_or(self.now, |last| Timestamp(last.0 + SCREEN_INTERVAL_MS));
+        if let Some(since) = self.sync_since {
+            deadline = deadline.max(Timestamp(since.0 + SYNC_TIMEOUT_MS));
+        }
+        Some(deadline)
+    }
+
+    // --- the daemon connection --------------------------------------------------------------
+
+    /// A daemon connected (spec §6.3): the state of any earlier connection is dropped and
+    /// `hello` is queued.
+    pub fn connected(&mut self) {
+        self.disconnected();
+        self.epoch += 1;
+        let hello =
+            handshake::hello(ClientKind::Host, &self.host_version, host::HOST_SUPPORTED, &[]);
+        let mut conn = Conn::new(self.epoch);
+        conn.control.push_back(host_message(HostBody::Hello(hello)));
+        self.conn = Some(conn);
+    }
+
+    /// The daemon connection ended. Reliable messages stay for the next one; input of this
+    /// connection that still waits to be written keeps the next input window closed.
+    pub fn disconnected(&mut self) {
+        if let Some(conn) = self.conn.take()
+            && let Some(window) = conn.input
+        {
+            self.old_input_held += window.held();
+        }
+    }
+
+    /// Handles one message from the daemon; `len` is its payload length on the wire. On error
+    /// the driver closes the connection.
+    pub fn receive(
+        &mut self,
+        message: pb::DaemonMessage,
+        len: u64,
+        now: Timestamp,
+    ) -> Result<(), ProtocolError> {
+        self.now = now;
+        let phase = self
+            .conn
+            .as_ref()
+            .map(|conn| conn.phase)
+            .ok_or(ProtocolError::Unexpected("a message without a connection"))?;
+        let body = message.body.ok_or(ProtocolError::Unexpected("a message without a body"))?;
+        match (phase, body) {
+            (_, DaemonBody::Error(error)) => Err(ProtocolError::Remote(error.into())),
+            (Phase::Hello, DaemonBody::HelloAck(ack)) => self.hello_acked(&ack),
+            (Phase::Ack | Phase::Ready, DaemonBody::Credit(credit)) => {
+                if let Some(conn) = self.conn.as_mut() {
+                    conn.credit.receive(credit.bytes)?;
+                }
+                Ok(())
+            }
+            (Phase::Ack, DaemonBody::Ack(ack)) => self.first_ack(ack.through_seq),
+            (Phase::Ready, DaemonBody::Ack(ack)) => self.later_ack(ack.through_seq),
+            (Phase::Ready, DaemonBody::Input(input)) => self.input(input, len),
+            (
+                Phase::Ready,
+                body @ (DaemonBody::Launch(_)
+                | DaemonBody::SubmitRun(_)
+                | DaemonBody::Resize(_)
+                | DaemonBody::Interrupt(_)
+                | DaemonBody::Terminate(_)
+                | DaemonBody::Kill(_)
+                | DaemonBody::WatchScreen(_)),
+            ) => self.command(HostCommand::try_from(body)?),
+            _ => Err(ProtocolError::Unexpected("a daemon message out of turn")),
+        }
+    }
+
+    fn hello_acked(&mut self, ack: &common_pb::HelloAck) -> Result<(), ProtocolError> {
+        let accepted = handshake::check_ack(ack, host::HOST_SUPPORTED)?;
+        tracing::info!(negotiated = %accepted.negotiated, "connected to a daemon");
+        let status = pb::HostStatus::from(&self.status());
+        let open_now = self.old_input_held == 0;
+        if let Some(conn) = self.conn.as_mut() {
+            conn.phase = Phase::Ack;
+            conn.control.push_back(host_message(HostBody::Status(status)));
+            if open_now {
+                conn.open_input_window();
+            }
+        }
+        Ok(())
+    }
+
+    fn acked_through(&self) -> u64 {
+        self.unacked.front().map_or(self.next_seq, |entry| entry.seq) - 1
+    }
+
+    fn bad_ack(&self, through_seq: u64) -> ProtocolError {
+        ProtocolError::BadAck { through_seq, acked: self.acked_through(), sent: self.send_next }
+    }
+
+    /// The daemon's first `ack` on a connection: what its store holds. Everything after it is
+    /// sent again, in order.
+    fn first_ack(&mut self, through_seq: u64) -> Result<(), ProtocolError> {
+        if through_seq < self.acked_through() || through_seq >= self.send_next {
+            return Err(self.bad_ack(through_seq));
+        }
+        self.drop_acked(through_seq);
+        self.send_next = through_seq + 1;
+        self.unsent_bytes = self.unacked.iter().map(|entry| entry.len).sum();
+        if let Some(conn) = self.conn.as_mut() {
+            conn.phase = Phase::Ready;
+        }
+        Ok(())
+    }
+
+    fn later_ack(&mut self, through_seq: u64) -> Result<(), ProtocolError> {
+        if through_seq >= self.send_next {
+            return Err(self.bad_ack(through_seq));
+        }
+        self.drop_acked(through_seq);
+        Ok(())
+    }
+
+    fn drop_acked(&mut self, through_seq: u64) {
+        while self.unacked.front().is_some_and(|entry| entry.seq <= through_seq) {
+            if let Some(entry) = self.unacked.pop_front() {
+                self.unacked_bytes -= entry.len;
+            }
+        }
+    }
+
+    fn input(&mut self, input: pb::Input, len: u64) -> Result<(), ProtocolError> {
+        let Some(conn) = self.conn.as_mut() else { return Ok(()) };
+        let window = conn
+            .input
+            .as_mut()
+            .ok_or(ProtocolError::Unexpected("input before the host opened its window"))?;
+        window.received(len)?;
+        let HostCommand::Input { run, seq, event } =
+            HostCommand::try_from(DaemonBody::Input(input))?
+        else {
+            return Err(ProtocolError::Unexpected("input"));
+        };
+        event.validate().map_err(|_| ProtocolError::Unexpected("an invalid input event"))?;
+        match host::input_consumption(&mut self.input_order, &self.handed, run, seq) {
+            Consumption::WhenWritten if self.kernel == KernelPhase::Running => {
+                let bracketed =
+                    self.emulator.as_ref().is_some_and(|emulator| emulator.modes().bracketed_paste);
+                let bytes = self.encoder.encode(&event, bracketed);
+                if bytes.is_empty() {
+                    conn.credit_to_return += window.consumed(len);
+                } else {
+                    let credit = Some(WriteCredit { epoch: conn.epoch, bytes: len });
+                    self.actions.push_back(Action::Write { bytes, credit });
+                }
+            }
+            _ => conn.credit_to_return += window.consumed(len),
+        }
+        Ok(())
+    }
+
+    fn command(&mut self, command: HostCommand) -> Result<(), ProtocolError> {
+        match command {
+            HostCommand::Launch { launch, size, raw_run } => self.launch(launch, size, raw_run),
+            HostCommand::SubmitRun { run, .. } => {
+                // A repetition of the run handed over last is ignored (spec §3.6 "No hidden
+                // replay"); a Raw-level kernel takes no other run.
+                let mut probe = self.handed;
+                match probe.submit(run) {
+                    Ok(Submission::AlreadyHandedOver) => Ok(()),
+                    _ => Err(ProtocolError::Unexpected("submit_run for a Raw-level kernel")),
+                }
+            }
+            HostCommand::Input { .. } => Err(ProtocolError::Unexpected("input")),
+            HostCommand::Resize(size) => {
+                self.resize(size);
+                Ok(())
+            }
+            HostCommand::Interrupt(run) => {
+                if self.kernel == KernelPhase::Running && self.handed.in_progress() == Some(run) {
+                    self.actions.push_back(Action::Interrupt);
+                }
+                Ok(())
+            }
+            HostCommand::Terminate => {
+                self.end(Action::Terminate);
+                Ok(())
+            }
+            HostCommand::Kill => {
+                self.end(Action::Kill);
+                Ok(())
+            }
+            HostCommand::WatchScreen { run, watch } => {
+                if let Some(conn) = self.conn.as_mut() {
+                    conn.watch.watch(run, watch);
+                    if conn.watch.may_send(run) {
+                        conn.needs_full |= watch;
+                    } else {
+                        conn.needs_full = false;
+                        conn.screen_parts.clear();
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn launch(
+        &mut self,
+        launch: LaunchSpec,
+        size: TerminalSize,
+        raw_run: Option<RunId>,
+    ) -> Result<(), ProtocolError> {
+        if self.kernel != KernelPhase::NotLaunched {
+            return Err(ProtocolError::Unexpected("a second launch"));
+        }
+        self.launched = true;
+        self.size = size;
+        let run = match (launch.level, raw_run) {
+            (KernelLevel::Raw, Some(run)) => run,
+            (level, _) => {
+                tracing::warn!(?level, "only Raw-level kernels are served by this host");
+                self.kernel = KernelPhase::Ended;
+                self.push_event(&HostEvent::SpawnFailed(FailureReason::Other));
+                return Ok(());
+            }
+        };
+        // Nothing was handed over before the first launch, so this executes.
+        let _ = self.handed.submit(run);
+        self.raw_run = Some(run);
+        match Emulator::new(size.cols(), size.rows(), vt::ScreenOptions::default()) {
+            Ok(emulator) => self.emulator = Some(emulator),
+            Err(error) => {
+                tracing::warn!(%error, "the emulator could not be created");
+                self.kernel = KernelPhase::Ended;
+                self.handed.finished(run);
+                self.push_event(&HostEvent::SpawnFailed(FailureReason::Other));
+                return Ok(());
+            }
+        }
+        self.cwd.clone_from(&launch.cwd);
+        self.kernel = KernelPhase::Spawning;
+        self.actions.push_back(Action::Spawn { launch, size });
+        Ok(())
+    }
+
+    fn resize(&mut self, size: TerminalSize) {
+        self.size = size;
+        if let Some(emulator) = self.emulator.as_mut() {
+            emulator.resize(size.cols(), size.rows());
+            self.collect();
+            self.screen_dirty = true;
+        }
+        if matches!(self.kernel, KernelPhase::Spawning | KernelPhase::Running) {
+            self.actions.push_back(Action::Resize(size));
+        }
+    }
+
+    fn end(&mut self, action: Action) {
+        match self.kernel {
+            KernelPhase::NotLaunched => {
+                tracing::info!("the daemon ended the session before launching a kernel");
+                self.kernel = KernelPhase::Ended;
+            }
+            KernelPhase::Spawning | KernelPhase::Running => self.actions.push_back(action),
+            KernelPhase::Ended => {}
+        }
+    }
+
+    /// The input bytes of an [`Action::Write`] were written: its credit returns to the daemon
+    /// of its connection, or, for an earlier connection, no longer keeps the input window
+    /// closed.
+    pub fn written(&mut self, credit: WriteCredit) {
+        match self.conn.as_mut() {
+            Some(conn) if conn.epoch == credit.epoch => {
+                if let Some(window) = conn.input.as_mut() {
+                    conn.credit_to_return += window.consumed(credit.bytes);
+                }
+            }
+            _ => {
+                self.old_input_held = self.old_input_held.saturating_sub(credit.bytes);
+                if self.old_input_held == 0
+                    && let Some(conn) = self.conn.as_mut()
+                    && conn.phase != Phase::Hello
+                    && conn.input.is_none()
+                {
+                    conn.open_input_window();
+                }
+            }
+        }
+    }
+
+    // --- outgoing ---------------------------------------------------------------------------
+
+    /// Whether [`Engine::poll_message`] would return a message now.
+    #[must_use]
+    pub fn has_message(&self) -> bool {
+        let Some(conn) = self.conn.as_ref() else { return false };
+        if !conn.control.is_empty() || (conn.input.is_some() && conn.credit_to_return > 0) {
+            return true;
+        }
+        if conn.phase != Phase::Ready {
+            return false;
+        }
+        let fits = |len: u64| conn.credit.available() >= len;
+        if conn.screen_parts.front().is_some_and(|(_, len)| fits(*len)) {
+            return true;
+        }
+        self.unacked.get(self.unsent_index()).is_some_and(|entry| !entry.data || fits(entry.len))
+    }
+
+    fn unsent_index(&self) -> usize {
+        let first = self.unacked.front().map_or(self.next_seq, |entry| entry.seq);
+        // `send_next` never falls below the first unacknowledged sequence number.
+        (self.send_next - first) as usize
+    }
+
+    /// The next message for the daemon, if one may be sent now: control first, then returned
+    /// input credit, then live-screen parts and reliable messages within the daemon's credit.
+    pub fn poll_message(&mut self) -> Option<pb::HostMessage> {
+        let index = self.unsent_index();
+        let conn = self.conn.as_mut()?;
+        if let Some(message) = conn.control.pop_front() {
+            return Some(message);
+        }
+        if conn.input.is_some() && conn.credit_to_return > 0 {
+            let bytes = std::mem::take(&mut conn.credit_to_return);
+            return Some(host_message(HostBody::Credit(pb::Credit { bytes })));
+        }
+        if conn.phase != Phase::Ready {
+            return None;
+        }
+        if let Some((_, len)) = conn.screen_parts.front()
+            && conn.credit.try_spend(*len)
+        {
+            return conn.screen_parts.pop_front().map(|(message, _)| message);
+        }
+        let entry = self.unacked.get(index)?;
+        if entry.data && !conn.credit.try_spend(entry.len) {
+            return None;
+        }
+        self.send_next += 1;
+        self.unsent_bytes -= entry.len;
+        Some(entry.message.clone())
+    }
+
+    /// The next action for the driver.
+    pub fn poll_action(&mut self) -> Option<Action> {
+        self.actions.pop_front()
+    }
+
+    fn push_event(&mut self, event: &HostEvent) {
+        self.push_reliable(HostBody::from(event));
+    }
+
+    fn push_reliable(&mut self, body: HostBody) {
+        let data = host::host_message_uses_credit(&body);
+        let message = pb::HostMessage { seq: self.next_seq, body: Some(body) };
+        let len = message.encoded_len() as u64;
+        self.next_seq += 1;
+        self.unacked_bytes += len;
+        self.unsent_bytes += len;
+        self.unacked.push_back(Reliable { seq: message.seq, message, len, data });
+    }
+
+    // --- the kernel -------------------------------------------------------------------------
+
+    /// The kernel of [`Action::Spawn`] runs: its run started (spec §6.6).
+    pub fn spawned(&mut self, now: Timestamp) {
+        self.now = now;
+        if self.kernel != KernelPhase::Spawning {
+            return;
+        }
+        self.kernel = KernelPhase::Running;
+        if let Some(run) = self.raw_run {
+            let cwd = self.cwd.clone();
+            self.push_event(&HostEvent::RunStarted { run, at: now, cwd });
+        }
+    }
+
+    /// The kernel of [`Action::Spawn`] could not be started (spec §6.6 `Failed`).
+    pub fn spawn_failed(&mut self, reason: FailureReason, now: Timestamp) {
+        self.now = now;
+        if self.kernel != KernelPhase::Spawning {
+            return;
+        }
+        self.kernel = KernelPhase::Ended;
+        self.emulator = None;
+        if let Some(run) = self.raw_run {
+            self.handed.finished(run);
+        }
+        self.push_event(&HostEvent::SpawnFailed(reason));
+    }
+
+    /// Feeds the next pseudoterminal bytes, in order, and returns how many were taken; the
+    /// driver offers the rest again once [`Engine::wants_pty_output`] allows. Takes nothing
+    /// while that is false.
+    pub fn pty_output(&mut self, bytes: &[u8], now: Timestamp) -> usize {
+        self.now = now;
+        if bytes.is_empty() || !self.wants_pty_output() {
+            return 0;
+        }
+        let Some(emulator) = self.emulator.as_mut() else { return 0 };
+        let used = emulator.feed(bytes);
+        self.collect();
+        self.screen_dirty = true;
+        used
+    }
+
+    /// The pseudoterminal's output ended: the lines still on the screen become output (spec
+    /// §5.3 "When the run ends").
+    pub fn pty_closed(&mut self, now: Timestamp) {
+        self.now = now;
+        if self.eof {
+            return;
+        }
+        self.eof = true;
+        if let Some(emulator) = self.emulator.as_mut() {
+            let events = emulator.finish_run();
+            drop(emulator.take_replies());
+            self.push_lines(events);
+        }
+        self.maybe_end();
+    }
+
+    /// The kernel process ended with `exit` (spec §6.6 `Ended`). The session ends once its
+    /// output has ended too.
+    pub fn kernel_exited(&mut self, exit: KernelExit, now: Timestamp) {
+        self.now = now;
+        self.exit.get_or_insert(exit);
+        self.maybe_end();
+    }
+
+    fn maybe_end(&mut self) {
+        if self.kernel != KernelPhase::Running || !self.eof {
+            return;
+        }
+        let Some(exit) = self.exit else { return };
+        self.kernel = KernelPhase::Ended;
+        if let Some(run) = self.raw_run {
+            self.handed.finished(run);
+        }
+        self.emulator = None;
+        let at = self.now;
+        self.push_event(&HostEvent::KernelExited { exit, at });
+    }
+
+    /// Takes what the emulator produced: lines into reliable messages, replies into a write.
+    fn collect(&mut self) {
+        let Some(emulator) = self.emulator.as_mut() else { return };
+        let events = emulator.take_output();
+        let replies = emulator.take_replies();
+        if !replies.is_empty() && self.kernel == KernelPhase::Running {
+            self.actions.push_back(Action::Write { bytes: replies, credit: None });
+        }
+        self.push_lines(events);
+    }
+
+    /// Puts lines into `output` messages of about [`STREAM_TARGET_LEN`] bytes, with consecutive
+    /// line indexes (spec §7.2, §7.4 kind 2).
+    fn push_lines(&mut self, events: Vec<OutputEvent>) {
+        let Some(run) = self.raw_run else { return };
+        let mut batch: Vec<common_pb::Line> = Vec::new();
+        let mut batch_len = 0usize;
+        let mut first = self.next_line;
+        for event in events {
+            let OutputEvent::Line(line) = event else {
+                // Host protocol 1.0 has no "cleared here" marker yet (spec §5.3).
+                tracing::trace!("a clear of the screen is not carried by host protocol 1.0");
+                continue;
+            };
+            for segment in convert::segments(&line) {
+                let wire = common_pb::Line::from(&segment);
+                // The line, its field tag, and its length prefix.
+                let len = wire.encoded_len() + 4;
+                if batch_len + len > STREAM_TARGET_LEN && !batch.is_empty() {
+                    self.push_output(run, first, std::mem::take(&mut batch));
+                    first = self.next_line;
+                    batch_len = 0;
+                }
+                batch.push(wire);
+                batch_len += len;
+                self.next_line += 1;
+            }
+        }
+        if !batch.is_empty() {
+            self.push_output(run, first, batch);
+        }
+    }
+
+    fn push_output(&mut self, run: RunId, first_line: u64, lines: Vec<common_pb::Line>) {
+        use pb::output_stream::Stream;
+        let stream = Some(pb::OutputStream { stream: Some(Stream::Run(run.to_wire())) });
+        let at_ms = self.now.0;
+        self.push_reliable(HostBody::Output(pb::OutputLines { stream, first_line, lines, at_ms }));
+    }
+
+    // --- the live screen --------------------------------------------------------------------
+
+    /// Lets time pass: produces the next live-screen update when one is due (see
+    /// [`Engine::next_deadline`]).
+    pub fn tick(&mut self, now: Timestamp) {
+        self.now = now;
+        let Some(run) = self.raw_run else { return };
+        if self.kernel != KernelPhase::Running {
+            return;
+        }
+        let Some(conn) = self.conn.as_mut() else { return };
+        if conn.phase != Phase::Ready
+            || !conn.watch.may_send(run)
+            || !conn.screen_parts.is_empty()
+            || !(self.screen_dirty || conn.needs_full)
+        {
+            return;
+        }
+        if self.last_screen.is_some_and(|last| now.0 < last.0 + SCREEN_INTERVAL_MS) {
+            return;
+        }
+        let Some(emulator) = self.emulator.as_mut() else { return };
+        if emulator.modes().synchronized_update {
+            let since = *self.sync_since.get_or_insert(now);
+            if now.0.saturating_sub(since.0) < SYNC_TIMEOUT_MS {
+                return;
+            }
+            emulator.end_synchronized_update();
+        }
+        self.sync_since = None;
+        let update = if conn.needs_full {
+            let (cols, rows) = emulator.size();
+            let full = vt::ScreenUpdate {
+                size: (cols, rows),
+                full: true,
+                rows: (0..rows).map(|row| (row, emulator.row(row))).collect(),
+                cursor: emulator.cursor(),
+                modes: emulator.modes(),
+            };
+            // The emulator's record of what was published follows this state, so the next
+            // update is relative to it.
+            drop(emulator.take_screen_update());
+            full
+        } else {
+            match emulator.take_screen_update() {
+                Some(update) => update,
+                None => {
+                    self.screen_dirty = false;
+                    return;
+                }
+            }
+        };
+        let domain = convert::screen_update(run, self.size, &update);
+        for part in convert::screen_parts(&domain) {
+            let message = host_message(HostBody::Screen(part));
+            let len = message.encoded_len() as u64;
+            conn.screen_parts.push_back((message, len));
+        }
+        conn.needs_full = false;
+        self.screen_dirty = false;
+        self.last_screen = Some(now);
+    }
+}
+
+#[cfg(test)]
+#[path = "engine_tests.rs"]
+mod tests;

@@ -35,7 +35,7 @@ shared `xtask.exe`.
 | Command | Does |
 |---|---|
 | `remote setup` | Creates or verifies the bucket, the IAM role, instance profile, and agent policy, the security group, the log group (and the region's default VPC if it has none). A second run prints `setup: nothing changed`. |
-| `remote run --os <linux-arm64\|linux-x64\|windows> [--gpui] [--timeout <min>] [--wp <id>] [--as-system] [--allow-dirty] -- <cargo args>` | Sends `HEAD` as a git bundle, runs `cargo <args>` on a builder in a fresh clone as the builder's standard user, streams the output, downloads results to `target/remote/<run>/` (`log.txt`, `cargo.log` on Linux, `job.log` on Windows, `nextest/<profile>/junit.xml`, `criterion/**/*.json`, `sccache.txt`, `exit-code`, `summary.txt`), and exits with cargo's true status. |
+| `remote run --os <linux-arm64\|linux-x64\|windows> [--gpui] [--timeout <min>] [--wp <id>] [--as-system] [--allow-dirty] [--direct-nextest [--prepare "<cargo args>"]] -- <cargo args>` | Sends `HEAD` as a git bundle, runs `cargo <args>` on a builder in a fresh clone as the builder's standard user, streams the output, downloads results to `target/remote/<run>/` (`log.txt`, `cargo.log` on Linux, `job.log` on Windows, `nextest/<profile>/junit.xml`, `criterion/**/*.json`, `sccache.txt`, `exit-code`, `summary.txt`), and exits with cargo's true status. With `--direct-nextest` it runs `cargo-nextest <args>` instead (see below). |
 | `remote launch --os <os> [--lifetime <min>] [--wait]` | Starts an idle builder: pre-warm a Windows builder before a session, or test the self-destruct with a short lifetime (10 to 180 minutes). |
 | `remote status` | Every live resource tagged `Project=console`: instances (with the runs holding them, or `unknown` when the leases cannot be read), volumes, spot requests, images and snapshots, bucket size, log group size, and the free infrastructure (default VPC, security group, IAM role with its policies, instance profile, agent policy); estimated cost; and the line `summary: running instances: N, unattached volumes: N, open spot requests: N`. |
 | `remote sweep [--dry-run] [--all]` | Terminates idle builders (a builder whose leases cannot be read counts as busy); with `--all` (the kill switch) every builder, without reading anything from S3. Then cancels open spot requests, deletes unattached volumes, images older than the current one per OS with their snapshots, and orphan snapshots, and verifies and prints the three counts. Fails if anything billable is left. |
@@ -50,7 +50,20 @@ cargo xtask remote run --os linux-arm64 -- nextest run -p console-domain
 cargo xtask remote run --os linux-arm64 -- check --workspace --target x86_64-unknown-linux-gnu
 cargo xtask remote run --os windows -- nextest run -p console-domain
 cargo xtask remote run --os windows --gpui -- build -p console
+cargo xtask remote run --os windows --direct-nextest -- nextest run -p console-host
+cargo xtask remote run --os windows --direct-nextest --prepare "xtask vt" -- nextest run -p console-host --features ghostty
 ```
+
+**`--direct-nextest`.** On Windows `cargo` puts itself and everything it starts into a job
+object with `KILL_ON_JOB_CLOSE` and without breakaway, so a test run through `cargo nextest`
+cannot start a process detached the way Console does (spec §6.3, §6.8: `spawn_detached` refuses
+with `BreakawayRefused`). With `--direct-nextest` the job runs `cargo-nextest` itself (Windows:
+`cargo-nextest.exe nextest run …`; Linux the same, for parity); `cargo-nextest` still builds
+through `cargo`, but the test processes are its children, in its per-test job that allows
+breakaway. The arguments after `--` are `cargo-nextest`'s and start with `nextest`. `--prepare`
+runs one `cargo` command first in the same job (one string, split at whitespace, quoted like the
+other arguments), for example `xtask vt` to build libghostty-vt on a builder that serves one run;
+a failure ends the run with its status. The timeout bounds both commands together.
 
 ## How it works
 
