@@ -66,8 +66,6 @@ criterion = { version = "0.7", default-features = false, features = ["cargo_benc
 getrandom = "0.4"
 # POSIX calls that rustix does not cover (pre-exec signal reset, getpwuid_r). Unix targets only.
 libc = "0.2"
-# libghostty-vt bindings: optional backend of console-terminal only (needs Zig; ADR-011).
-ghostty-vt = { version = "0.9.0", default-features = false }
 memchr = "2.7"
 prost = "0.14"
 prost-build = "0.14"

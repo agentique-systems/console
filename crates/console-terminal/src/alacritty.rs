@@ -41,9 +41,11 @@ use alacritty_terminal::vte::ansi::{
 };
 use unicode_width::UnicodeWidthChar;
 
+use crate::parse::{Follower, ParserDialect, text_start};
 use crate::screen::{
-    Attrs, Color, CursorShape, CursorState, MAX_PENDING_ROWS, Modes, MouseEncoding, MouseTracking,
-    Row, RowBuilder, ScreenError, ScreenOptions, Scrolled, Style, VtScreen, clamp_size, next_piece,
+    Attrs, Color, CursorShape, CursorState, MAX_PENDING_BYTES, MAX_PENDING_ROWS, Modes,
+    MouseEncoding, MouseTracking, Row, RowBuilder, ScreenError, ScreenOptions, Scrolled, Style,
+    VtScreen, clamp_size, next_piece,
 };
 
 const ESC: u8 = 0x1b;
@@ -247,25 +249,56 @@ struct Utf8Carry {
 struct Ext {
     replies: Replies,
     /// Harvested rows that have not been taken yet.
-    scrolled: Vec<Row>,
+    scrolled: Pending,
     /// ED 3 arrived since the last harvest was taken.
     cleared: bool,
     /// A synchronized update is open.
     sync: bool,
     /// X10 mouse mode (DECSET 9), which the library does not know.
     x10_mouse: bool,
+    /// DECCOLM cleared the primary screen since the last `take_display_erased`.
+    display_erased: bool,
     kitty_keyboard: bool,
     /// Depth of the kitty keyboard stack of the primary and of the alternate screen.
     keyboard_depth: [u16; 2],
 }
 
 /// Moves the library's scrollback rows into `out`, oldest first.
-fn harvest(term: &mut Term<Replies>, out: &mut Vec<Row>) {
+/// Harvested rows that have not been taken yet, and the bytes they hold.
+#[derive(Default)]
+struct Pending {
+    rows: Vec<Row>,
+    bytes: usize,
+}
+
+impl Pending {
+    fn push(&mut self, row: Row) {
+        self.bytes += row.output_bytes();
+        self.rows.push(row);
+    }
+
+    fn clear(&mut self) {
+        self.rows.clear();
+        self.bytes = 0;
+    }
+
+    /// [`MAX_PENDING_ROWS`] rows or [`MAX_PENDING_BYTES`] bytes wait.
+    fn full(&self) -> bool {
+        self.rows.len() >= MAX_PENDING_ROWS || self.bytes >= MAX_PENDING_BYTES
+    }
+
+    fn take(&mut self) -> Vec<Row> {
+        self.bytes = 0;
+        mem::take(&mut self.rows)
+    }
+}
+
+fn harvest(term: &mut Term<Replies>, out: &mut Pending) {
     let history = term.grid().history_size();
     if history == 0 {
         return;
     }
-    out.reserve(history);
+    out.rows.reserve(history);
     let grid = term.grid();
     // History lines have negative indices; the oldest is the most negative. The count fits an
     // i32 because the library is capped at HISTORY_LIMIT (2^24) lines.
@@ -628,6 +661,11 @@ impl Handler for Proxy<'_> {
                 harvest(self.term, &mut self.ext.scrolled);
                 Handler::set_private_mode(&mut *self.term, mode);
             }
+            PrivateMode::Named(NamedPrivateMode::ColumnMode) => {
+                // DECCOLM: the library clears the screen (it does not resize).
+                self.ext.display_erased |= !self.alt_screen();
+                Handler::set_private_mode(&mut *self.term, mode);
+            }
             mode => {
                 if matches!(
                     mode,
@@ -654,6 +692,10 @@ impl Handler for Proxy<'_> {
                 }
             }
             PrivateMode::Unknown(1048) => Handler::restore_cursor_position(&mut *self.term),
+            PrivateMode::Named(NamedPrivateMode::ColumnMode) => {
+                self.ext.display_erased |= !self.alt_screen();
+                Handler::unset_private_mode(&mut *self.term, mode);
+            }
             mode => Handler::unset_private_mode(&mut *self.term, mode),
         }
     }
@@ -708,6 +750,8 @@ pub struct AlacrittyScreen {
     parser: Processor<NoSyncBuffer>,
     guard: OscGuard,
     carry: Utf8Carry,
+    /// The parser state, followed to split a piece after the sequence it starts with.
+    parse: Follower,
     ext: Ext,
 }
 
@@ -724,7 +768,7 @@ impl fmt::Debug for AlacrittyScreen {
 impl AlacrittyScreen {
     /// Processes one piece of input completely and harvests the rows it scrolled off.
     fn feed_piece(&mut self, mut bytes: &[u8]) {
-        let Self { term, parser, guard, carry, ext } = self;
+        let Self { term, parser, guard, carry, ext, .. } = self;
         let mut parse = |piece: &[u8]| {
             guard.filter(piece, |slice| {
                 let mut proxy = Proxy { term: &mut *term, ext: &mut *ext };
@@ -756,6 +800,8 @@ impl AlacrittyScreen {
 }
 
 impl VtScreen for AlacrittyScreen {
+    const PARSER: ParserDialect = ParserDialect::Vte;
+
     fn new(cols: u16, rows: u16, options: ScreenOptions) -> Result<Self, ScreenError> {
         let replies = Replies::default();
         let config = Config {
@@ -771,12 +817,14 @@ impl VtScreen for AlacrittyScreen {
             parser: Processor::new(),
             guard: OscGuard::default(),
             carry: Utf8Carry::default(),
+            parse: Follower::new(Self::PARSER),
             ext: Ext {
                 replies,
-                scrolled: Vec::new(),
+                scrolled: Pending::default(),
                 cleared: false,
                 sync: false,
                 x10_mouse: false,
+                display_erased: false,
                 kitty_keyboard: options.kitty_keyboard,
                 keyboard_depth: [0, 0],
             },
@@ -786,12 +834,24 @@ impl VtScreen for AlacrittyScreen {
     fn feed(&mut self, bytes: &[u8]) -> usize {
         let mut consumed = 0;
         while consumed < bytes.len() {
-            if consumed > 0 && self.ext.scrolled.len() >= MAX_PENDING_ROWS {
+            if consumed > 0 && self.ext.scrolled.full() {
                 break;
             }
-            let piece = next_piece(&bytes[consumed..]);
-            self.feed_piece(&bytes[consumed..consumed + piece]);
-            consumed += piece;
+            let piece = &bytes[consumed..consumed + next_piece(&bytes[consumed..])];
+            // The sequence a piece starts with goes first, so that the erase of a DECCOLM is
+            // marked before the text after it.
+            let split = text_start(&mut self.parse, piece);
+            if split > 0 {
+                self.feed_piece(&piece[..split]);
+                if self.ext.display_erased {
+                    consumed += split;
+                    break;
+                }
+            }
+            if split < piece.len() {
+                self.feed_piece(&piece[split..]);
+            }
+            consumed += piece.len();
         }
         consumed
     }
@@ -867,10 +927,7 @@ impl VtScreen for AlacrittyScreen {
     }
 
     fn take_scrolled_rows(&mut self) -> Scrolled {
-        Scrolled {
-            cleared: mem::take(&mut self.ext.cleared),
-            rows: mem::take(&mut self.ext.scrolled),
-        }
+        Scrolled { cleared: mem::take(&mut self.ext.cleared), rows: self.ext.scrolled.take() }
     }
 
     fn take_replies(&mut self) -> Vec<u8> {
@@ -879,6 +936,10 @@ impl VtScreen for AlacrittyScreen {
 
     fn end_synchronized_update(&mut self) {
         self.ext.sync = false;
+    }
+
+    fn take_display_erased(&mut self) -> bool {
+        mem::take(&mut self.ext.display_erased)
     }
 }
 

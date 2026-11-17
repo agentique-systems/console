@@ -8,6 +8,7 @@ mod ci;
 mod conpty;
 mod hygiene;
 mod remote;
+mod vt;
 
 #[derive(Parser)]
 #[command(name = "xtask", about = "Console build automation (spec §11.4)")]
@@ -28,6 +29,8 @@ enum Command {
     Hygiene(hygiene::Args),
     /// Builds, tests, and benchmarks on disposable EC2 builders (spec §13.5; docs/infra/remote.md).
     Remote(remote::Args),
+    /// Build the pinned libghostty-vt static library with the pinned Zig (spec §5.7).
+    Vt(vt::Args),
 }
 
 fn main() -> anyhow::Result<()> {
@@ -37,5 +40,6 @@ fn main() -> anyhow::Result<()> {
         Command::Conpty(args) => conpty::run(args),
         Command::Hygiene(args) => hygiene::run(args),
         Command::Remote(args) => remote::run(args),
+        Command::Vt(args) => vt::run(args),
     }
 }
