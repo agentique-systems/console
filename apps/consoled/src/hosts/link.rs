@@ -119,6 +119,9 @@ pub enum FromHost {
     },
     /// A live-screen update (its credit is returned at once).
     Screen(ScreenUpdate),
+    /// The host opened its input window or returned input credit: this many bytes of input may
+    /// be sent now (queued input can go out).
+    InputCredit(u64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -252,7 +255,7 @@ impl Link {
             }
             (Phase::Resume | Phase::Ready, HostBody::Credit(credit)) => {
                 self.input_credit.receive(credit.bytes)?;
-                Ok(None)
+                Ok(Some(FromHost::InputCredit(self.input_credit.available())))
             }
             (Phase::Ready, HostBody::Screen(screen)) => {
                 let window = self.window.as_mut().ok_or(LinkError::Unexpected("screen"))?;

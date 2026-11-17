@@ -58,8 +58,6 @@ struct World {
     /// Bytes written to the pseudoterminal for input.
     written: Vec<u8>,
     writes: VecDeque<WriteCredit>,
-    /// Input texts sent, by sequence number.
-    sent_input: BTreeMap<u64, String>,
     pty: Vec<u8>,
     fed: usize,
     status: Option<HostStatus>,
@@ -110,7 +108,6 @@ impl World {
             screens: 0,
             written: Vec::new(),
             writes: VecDeque::new(),
-            sent_input: BTreeMap::new(),
             pty,
             fed: 0,
             status: None,
@@ -195,6 +192,7 @@ impl World {
                 None => {}
                 Some(FromHost::Status(status)) => self.status = Some(status),
                 Some(FromHost::Screen(_)) => self.screens += 1,
+                Some(FromHost::InputCredit(_)) => {}
                 Some(FromHost::Event { seq, event, credit }) => {
                     self.store_event(seq, event);
                     self.store.stored_through = seq;
@@ -708,7 +706,10 @@ proptest! {
         steps in proptest::collection::vec(step(), 1..400),
     ) {
         let (mut world, lines) = started(count);
-        let mut last_seq = 0u64;
+        // Every text is sent once by `Input` (and again, with the same number, by
+        // `RepeatInput`); its sequence number is what the host orders by.
+        let mut sequence_of: BTreeMap<String, u64> = BTreeMap::new();
+        let mut last: Option<(u64, String)> = None;
         let mut next_text = 0usize;
         for step in steps {
             match step {
@@ -723,19 +724,16 @@ proptest! {
                 Step::Input => {
                     let text = format!("<{next_text}>");
                     if let Ok(seq) = world.link.input(world.run, InputEvent::Text(text.clone())) {
-                        world.sent_input.insert(seq, text);
+                        sequence_of.insert(text.clone(), seq);
                         next_text += 1;
-                        last_seq = seq;
+                        last = Some((seq, text));
                         world.pump_daemon();
                     }
                 }
                 Step::RepeatInput => {
-                    // A daemon repeats the same event under the same number.
-                    if let Some(text) = world.sent_input.get(&last_seq).cloned()
-                        && world
-                            .link
-                            .input_with_seq(world.run, last_seq, InputEvent::Text(text))
-                            .is_ok()
+                    // A daemon repeats an event under its number, also on a later connection.
+                    if let Some((seq, text)) = last.clone()
+                        && world.link.input_with_seq(world.run, seq, InputEvent::Text(text)).is_ok()
                     {
                         world.pump_daemon();
                     }
@@ -752,16 +750,15 @@ proptest! {
         world.settle();
         world.finish();
         prop_assert_eq!(&world.store.lines, &lines);
-        // Every input event was written at most once, in order: the written text is the
-        // concatenation of a subsequence of what was sent (events in flight during a reconnect
-        // may be lost, never repeated).
+        // Every input event reached the pseudoterminal at most once, in the order of its sequence
+        // number (spec §4.6): events in flight during a reconnect may be lost, never repeated,
+        // and a number the host applied is never applied again, whatever event carries it.
         let written = String::from_utf8(world.written.clone()).unwrap();
-        let mut rest = written.as_str();
-        for text in world.sent_input.values() {
-            if let Some(after) = rest.strip_prefix(text.as_str()) {
-                rest = after;
-            }
+        let mut previous = 0u64;
+        for token in written.split_inclusive('>') {
+            let seq = *sequence_of.get(token).expect("only sent texts are written");
+            prop_assert!(seq > previous, "{} written after {}: {}", token, previous, written);
+            previous = seq;
         }
-        prop_assert!(rest.is_empty(), "written out of order or twice: {}", written);
     }
 }

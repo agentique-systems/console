@@ -362,6 +362,7 @@ impl Daemon {
         match received {
             FromHost::Status(_) => bail!("a second status"),
             FromHost::Screen(update) => self.screens.push(update),
+            FromHost::InputCredit(_) => {}
             FromHost::Event { seq, event, credit } => {
                 self.store(event)?;
                 self.stored = seq;
