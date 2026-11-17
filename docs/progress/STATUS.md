@@ -5,10 +5,14 @@ History of the earlier architecture (spec v1.2): `docs/progress/archive-v1/` (re
 
 ## Paused 2026-11-16 evening (human's request) — resume here
 
-Nothing new started after the pause request; Spike V's final round (round 5) was allowed to
-finish, then EC2 was swept. Pace: the human asked about weekly Claude usage — prefer Sonnet for
+Nothing new started after the pause request. Spike V's final round hung overnight waiting on a
+dead background run (no hand-back); the lead stopped it 2026-11-17 07:40 — its round-5 code is
+committed on its branch (e1b368a, 2c320d3; `V.md` edit uncommitted), the memcheck evidence
+(item 4) is missing. EC2 verified 2026-11-17 by the lead in **all regions: 0 instances, 0
+volumes, 0 spot requests, 0 Elastic IPs, 0 NAT gateways**; month to date $1.60 (1.1 %). Pace: the human asked about weekly Claude usage — prefer Sonnet for
 routine work, 2–3 agents at a time, small fix rounds without full re-review. Next, in order:
-1. Spike V (M0-05): lead check of round 5, merge; then a Sonnet WP to remove
+1. Spike V (M0-05): resume the stopped agent to commit `V.md`, run the memcheck replay
+   (round 5 item 4) and the two EC2 gate runs; lead check; merge; then a Sonnet WP to remove
    `alacritty_terminal` (D-03 decided: libghostty-vt).
 2. Dispatch Spike H (M0-10, brief ready) once V is merged.
 3. Spike E part 1 follow-up: kernel contract suite through pinned and in-box ConPTY (needs this
