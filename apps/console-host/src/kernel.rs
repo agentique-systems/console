@@ -41,9 +41,6 @@ pub const OUTPUT_CHUNKS: usize = 2;
 /// growing the host's memory (spec §10.3).
 pub const MAX_QUEUED_REPLIES: u64 = 1024 * 1024;
 
-/// The environment variable that names the kernel session (spec §6.7).
-pub const KERNEL_SESSION_VARIABLE: &str = "CONSOLE_KERNEL_SESSION_ID";
-
 /// What the reader hands over, in order.
 #[derive(Debug)]
 pub enum Output {
@@ -129,15 +126,16 @@ fn environment(
         tracing::warn!(%error, "the login environment is not available; using the host's");
         EnvBlock::from_process()
     });
-    let session_id = kernel_session.to_string();
-    let identity =
-        SessionIdentity { session_id: &session_id, console_version: env!("CARGO_PKG_VERSION") };
-    let mut block =
+    let kernel_session_id = kernel_session.to_string();
+    let identity = SessionIdentity {
+        kernel_session_id: &kernel_session_id,
+        console_version: env!("CARGO_PKG_VERSION"),
+    };
+    let block =
         procenv::session_environment(login, &identity, &launch.env_overrides).map_err(|error| {
             tracing::warn!(%error, "the launch spec's environment cannot be honoured");
             FailureReason::Other
         })?;
-    block.set(KERNEL_SESSION_VARIABLE, &session_id);
     Ok(block.to_vec())
 }
 

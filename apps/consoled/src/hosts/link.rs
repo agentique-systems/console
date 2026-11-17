@@ -12,9 +12,8 @@
 //!   is sent only within the host's window ([`Link::input`]), with sequence numbers that
 //!   continue from `status.last_input_seq` (spec §4.6).
 //!
-//! The module depends on nothing but the protocol and domain crates, so that the daemon can use
-//! it without depending on the engine (spec §14.2: the daemon never depends on the emulator or
-//! the pseudoterminal).
+//! It is sans I/O: the session host's engine tests drive it with in-memory queues, and
+//! [`super::HostConnection`] drives it over the host's endpoint.
 
 use std::collections::VecDeque;
 

@@ -19,7 +19,7 @@ use proptest::prelude::*;
 use prost::Message;
 
 use super::*;
-use crate::daemon::{DaemonIdentity, FromHost, Link};
+use consoled::hosts::{DaemonIdentity, FromHost, Link};
 
 #[cfg(feature = "ghostty")]
 type Screen = console_terminal::GhosttyScreen;

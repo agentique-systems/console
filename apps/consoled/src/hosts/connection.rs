@@ -12,21 +12,20 @@
 //! (`console_platform::spawn::spawn_detached`).
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use console_domain::ids::{KernelSessionId, RunId};
 use console_domain::input::InputEvent;
-use console_platform::ipc::{self, Connection, FrameWriter, IpcError};
+use console_platform::ipc::{self, Connection, FrameReader, FrameWriter, HostEndpoint, IpcError};
+use console_platform::registry::{Registration, RegistryError, kernel_session_of};
 use console_platform::spawn::{DetachedCommand, SpawnError, Spawned, spawn_detached};
 use console_protocol::Channel;
 use console_protocol::common::codec;
 use console_protocol::host::{HostCommand, HostStatus, pb};
 use tokio::io::{ReadHalf, WriteHalf};
 
-use crate::daemon::{DaemonIdentity, FromHost, Link, LinkError};
-use crate::frame::FrameReader;
-use crate::registry::host_endpoint;
+use super::link::{DaemonIdentity, FromHost, Link, LinkError};
 
 /// Why a connection to a host failed or ended.
 #[derive(Debug, thiserror::Error)]
@@ -60,13 +59,13 @@ pub async fn connect(
     kernel_session: KernelSessionId,
     identity: &DaemonIdentity,
 ) -> Result<HostConnection, ConnectionError> {
-    let connection = ipc::connect(&host_endpoint(kernel_session)).await?;
+    let connection = ipc::connect_host(&HostEndpoint::new(kernel_session)).await?;
     let (read, write) = tokio::io::split(connection);
-    let mut reader = FrameReader::new(read);
+    let mut reader = FrameReader::new(read, codec());
     let mut writer = FrameWriter::new(write, codec());
     let mut link = Link::new(identity.clone(), Some(kernel_session));
     let status = loop {
-        let Some((message, len)) = reader.read::<pb::HostMessage>().await? else {
+        let Some((message, len)) = reader.read_counted::<pb::HostMessage>().await? else {
             return Err(ConnectionError::Closed);
         };
         let received = link.receive(message, len);
@@ -162,7 +161,7 @@ impl HostConnection {
     pub async fn next(&mut self) -> Result<Option<FromHost>, ConnectionError> {
         loop {
             self.flush().await?;
-            let Some((message, len)) = self.reader.read::<pb::HostMessage>().await? else {
+            let Some((message, len)) = self.reader.read_counted::<pb::HostMessage>().await? else {
                 return Ok(None);
             };
             if let Some(event) = self.link.receive(message, len)? {
@@ -182,7 +181,7 @@ pub struct HostCommandLine {
     /// The kernel session it is to serve.
     pub kernel_session: KernelSessionId,
     /// Where it registers; `None`: the channel's registry directory
-    /// ([`crate::registry::default_registry_dir`]).
+    /// (`console_platform::registry::default_registry_dir`).
     pub registry_dir: Option<PathBuf>,
     /// Its standard output and standard error are appended here (its log).
     pub log_file: PathBuf,
@@ -219,4 +218,98 @@ pub fn spawn_host(command: &HostCommandLine) -> Result<Spawned, SpawnError> {
         cwd: None,
         log_file: command.log_file.clone(),
     })
+}
+
+/// Every session host registered in `dir`, in no particular order (spec §6.3, §10.4: how a
+/// restarted daemon finds its hosts). A missing directory holds none. Files that are not
+/// registrations, or whose name does not match the kernel session they name, are skipped with a
+/// warning. Whether a registered host still runs is for [`connect`] to find out: a stale
+/// registration answers [`IpcError::NotRunning`].
+pub fn discover(dir: &Path) -> Result<Vec<Registration>, RegistryError> {
+    let io_error = |source| RegistryError::Io { path: dir.to_path_buf(), source };
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(io_error(error)),
+    };
+    let mut found = Vec::new();
+    for entry in entries {
+        let path = entry.map_err(io_error)?.path();
+        let Some(named) = kernel_session_of(&path) else { continue };
+        match Registration::read(&path) {
+            Ok(registration) if registration.kernel_session == named => found.push(registration),
+            Ok(_) => tracing::warn!(path = %path.display(), "a registration names another session"),
+            Err(error) => tracing::warn!(path = %path.display(), %error, "skipped a registration"),
+        }
+    }
+    Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use console_platform::registry::{register, unregister};
+
+    use super::*;
+
+    #[test]
+    fn discovery_finds_what_is_registered_and_skips_everything_else() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("hosts").join("t");
+        assert!(discover(&dir).unwrap().is_empty(), "a missing directory holds none");
+        let first = Registration::of_this_process(KernelSessionId::new());
+        let second =
+            Registration { pid: 7, ..Registration::of_this_process(KernelSessionId::new()) };
+        register(&dir, &first).unwrap();
+        register(&dir, &second).unwrap();
+        // A foreign file, a registration under another session's name, an oversized file.
+        std::fs::write(dir.join("notes.txt"), "x").unwrap();
+        std::fs::write(dir.join(format!("{}.host", KernelSessionId::new())), first.to_text())
+            .unwrap();
+        std::fs::write(dir.join(format!("{}.host", KernelSessionId::new())), "x".repeat(9_000))
+            .unwrap();
+        let mut found = discover(&dir).unwrap();
+        found.sort_by_key(|registration| registration.kernel_session);
+        let mut expected = vec![first.clone(), second.clone()];
+        expected.sort_by_key(|registration| registration.kernel_session);
+        assert_eq!(found, expected);
+        unregister(&dir, first.kernel_session).unwrap();
+        assert_eq!(discover(&dir).unwrap(), vec![second]);
+    }
+
+    #[test]
+    fn a_host_command_line_carries_no_launch_spec() {
+        let command = HostCommandLine {
+            program: PathBuf::from("/opt/console/console-host"),
+            channel: Channel::dev(),
+            kernel_session: KernelSessionId::new(),
+            registry_dir: Some(PathBuf::from("/run/hosts")),
+            log_file: PathBuf::from("/log/h.log"),
+        };
+        let args: Vec<String> =
+            command.args().iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        let expected = [
+            "--channel".to_owned(),
+            "dev".to_owned(),
+            "--kernel-session".to_owned(),
+            command.kernel_session.to_string(),
+            "--registry-dir".to_owned(),
+            "/run/hosts".to_owned(),
+        ];
+        assert_eq!(args, expected);
+    }
+
+    #[tokio::test]
+    async fn connecting_to_a_host_that_does_not_run_says_so() {
+        let identity = DaemonIdentity::new("test", Channel::dev());
+        match connect(KernelSessionId::new(), &identity).await {
+            Err(ConnectionError::Ipc(IpcError::NotRunning)) => {}
+            other => panic!("{other:?}"),
+        }
+        let started = Instant::now();
+        let wait = Duration::from_millis(200);
+        match connect_when_listening(KernelSessionId::new(), &identity, wait).await {
+            Err(ConnectionError::Timeout(_)) => assert!(started.elapsed() >= wait),
+            other => panic!("{other:?}"),
+        }
+    }
 }

@@ -29,6 +29,9 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
+# The daemon side of the host protocol (`consoled::hosts`) is the tests' daemon. Tests only: the
+# host never depends on the daemon (spec §14.2).
+consoled.workspace = true
 # Job objects, process groups, and process statistics for the detachment and survival tests:
 # the one crate whose test helpers may hold OS-specific code (spec §13.1 rule 3).
 console-integration-tests = { path = "../../integration-tests" }

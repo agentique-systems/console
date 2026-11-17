@@ -188,7 +188,7 @@ fn windows_block_leaves_out_what_the_format_cannot_carry() {
 // --- session_environment (required test 3) --------------------------------------------------
 
 const IDENTITY: SessionIdentity<'static> =
-    SessionIdentity { session_id: "0193-session", console_version: "0.1.0" };
+    SessionIdentity { kernel_session_id: "0193-session", console_version: "0.1.0" };
 
 fn login(case: NameCase) -> EnvBlock {
     let mut block = EnvBlock::new(case);
@@ -199,7 +199,7 @@ fn login(case: NameCase) -> EnvBlock {
         ("TERM_PROGRAM", "OtherTerminal"),
         ("TERM_PROGRAM_VERSION", "9.9"),
         ("COLORTERM", "24bit"),
-        ("CONSOLE_SESSION_ID", "stale-session"),
+        ("CONSOLE_KERNEL_SESSION_ID", "stale-session"),
         ("CONSOLE_INTERNAL_TOKEN", "secret"),
         ("CONSOLE_INTERNAL_", "secret"),
         ("CONSOLE_LOG", "trace"),
@@ -225,7 +225,7 @@ fn session_environment_sets_the_five_identity_variables() {
         assert_eq!(env.get("COLORTERM"), Some(OsStr::new("truecolor")));
         assert_eq!(env.get("TERM_PROGRAM"), Some(OsStr::new("Console")));
         assert_eq!(env.get("TERM_PROGRAM_VERSION"), Some(OsStr::new("0.1.0")));
-        assert_eq!(env.get("CONSOLE_SESSION_ID"), Some(OsStr::new("0193-session")));
+        assert_eq!(env.get("CONSOLE_KERNEL_SESSION_ID"), Some(OsStr::new("0193-session")));
         assert_eq!(env.get("PATH"), Some(OsStr::new("/usr/bin")), "login variables are kept");
         assert_eq!(env.get("HOME"), Some(OsStr::new("/home/ada")));
         assert_eq!(env.case(), case);
@@ -239,7 +239,7 @@ fn session_environment_sets_identity_on_an_empty_login_environment() {
         pairs(&env),
         owned(&[
             ("COLORTERM", "truecolor"),
-            ("CONSOLE_SESSION_ID", "0193-session"),
+            ("CONSOLE_KERNEL_SESSION_ID", "0193-session"),
             ("TERM", "xterm-256color"),
             ("TERM_PROGRAM", "Console"),
             ("TERM_PROGRAM_VERSION", "0.1.0"),
@@ -302,7 +302,7 @@ fn overrides_win_over_login_and_identity_values() {
     let overrides = owned(&[
         ("PATH", "/override/bin"),
         ("TERM", "xterm-kitty"),
-        ("CONSOLE_SESSION_ID", "chosen"),
+        ("CONSOLE_KERNEL_SESSION_ID", "chosen"),
         ("NEW_VARIABLE", "multi\nline = value"),
         ("EMPTY", ""),
         ("NEW_VARIABLE", "last one wins"),
@@ -310,7 +310,7 @@ fn overrides_win_over_login_and_identity_values() {
     let env = session(login(NameCase::Sensitive), &overrides);
     assert_eq!(env.get("PATH"), Some(OsStr::new("/override/bin")));
     assert_eq!(env.get("TERM"), Some(OsStr::new("xterm-kitty")));
-    assert_eq!(env.get("CONSOLE_SESSION_ID"), Some(OsStr::new("chosen")));
+    assert_eq!(env.get("CONSOLE_KERNEL_SESSION_ID"), Some(OsStr::new("chosen")));
     assert_eq!(env.get("NEW_VARIABLE"), Some(OsStr::new("last one wins")));
     assert_eq!(env.get("EMPTY"), Some(OsStr::new("")));
     assert_eq!(env.get("COLORTERM"), Some(OsStr::new("truecolor")), "untouched identity stays");
@@ -640,7 +640,7 @@ proptest! {
             ("COLORTERM", "truecolor"),
             ("TERM_PROGRAM", "Console"),
             ("TERM_PROGRAM_VERSION", "0.1.0"),
-            ("CONSOLE_SESSION_ID", "0193-session"),
+            ("CONSOLE_KERNEL_SESSION_ID", "0193-session"),
         ] {
             prop_assert_eq!(env.get(name), Some(OsStr::new(last_override(name).unwrap_or(identity))));
         }

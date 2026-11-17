@@ -33,9 +33,10 @@ use console_domain::kernel::KernelExit;
 use console_domain::screen::Cursor;
 use console_host::HostOptions;
 use console_integration_tests::os;
+use console_platform::registry::registration_path;
 use console_platform::spawn::SpawnError;
 use console_protocol::host::{HOST_UNACKED_BUDGET, HostCommand, HostEvent};
-use console_session::{FromHost, HostCommandLine, HostConnection, registry};
+use consoled::hosts::{FromHost, HostCommandLine, HostConnection, discover};
 
 const TESTS: &[Test] = &[
     (
@@ -190,7 +191,7 @@ fn test_daemon() -> i32 {
                 registry_dir: Some(registry.clone()),
                 log_file: logs.join(format!("{kernel_session}.log")),
             };
-            match console_session::spawn_host(&command) {
+            match consoled::hosts::spawn_host(&command) {
                 Ok(_) => {}
                 Err(SpawnError::BreakawayRefused { .. }) => {
                     say("refused".into());
@@ -199,7 +200,7 @@ fn test_daemon() -> i32 {
                 Err(error) => anyhow::bail!("starting a host: {error}"),
             }
             let mut conn =
-                console_session::connect_when_listening(kernel_session, &identity, STEP).await?;
+                consoled::hosts::connect_when_listening(kernel_session, &identity, STEP).await?;
             let listening = started.elapsed();
             conn.resume(0).await?;
             let launch = kernel_launch("flood", &[(TAG, format!("h{index}"))]);
@@ -355,7 +356,7 @@ fn twenty_busy_hosts_survive_their_daemon_and_resume_without_loss() {
     // The hosts fill their windows and their kernels block.
     std::thread::sleep(Duration::from_secs(3));
 
-    let registered: BTreeSet<KernelSessionId> = registry::discover(&registry)
+    let registered: BTreeSet<KernelSessionId> = discover(&registry)
         .unwrap()
         .into_iter()
         .map(|registration| registration.kernel_session)
@@ -675,10 +676,10 @@ fn memory_and_idle_cost_of_a_host() {
 async fn start_one(
     registry: &Path,
     kernel_session: KernelSessionId,
-    identity: &console_session::DaemonIdentity,
+    identity: &consoled::hosts::DaemonIdentity,
     started: Instant,
 ) -> (f64, f64, f64) {
-    let registration = registry::registration_path(registry, kernel_session);
+    let registration = registration_path(registry, kernel_session);
     while !registration.exists() {
         assert!(started.elapsed() < STEP, "the host did not register");
         tokio::time::sleep(Duration::from_millis(1)).await;
@@ -734,7 +735,7 @@ fn start_up_time_of_a_host() {
             registry_dir: Some(registry.clone()),
             log_file: dir.path().join(format!("detached-{index}.log")),
         };
-        match console_session::spawn_host(&command) {
+        match consoled::hosts::spawn_host(&command) {
             Ok(_) => {}
             Err(SpawnError::BreakawayRefused { .. }) => {
                 println!(

@@ -6,6 +6,7 @@
 
 use bytes::BytesMut;
 use console_protocol::FrameCodec;
+use console_protocol::frame::HEADER_LEN;
 use prost::Message;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -64,11 +65,25 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
     ///
     /// [`Connection`]: super::Connection
     pub async fn read<M: Message + Default>(&mut self) -> Result<Option<M>, IpcError> {
+        Ok(self.read_counted::<M>().await?.map(|(message, _)| message))
+    }
+
+    /// [`read`](Self::read), with the length the frame's payload had on the wire: what credit
+    /// counts (spec §6.5, host protocol: "a message counts its encoded length (frame header
+    /// excluded)"). Measuring the decoded message instead would count less whenever the
+    /// sender included fields this build does not know, and a credit window would shrink until
+    /// the connection stalled. Same errors and cancel safety as [`read`](Self::read).
+    pub async fn read_counted<M: Message + Default>(
+        &mut self,
+    ) -> Result<Option<(M, u64)>, IpcError> {
         loop {
             let held = self.buf.len();
+            let len =
+                self.buf.first_chunk::<HEADER_LEN>().map(|header| u32::from_be_bytes(*header));
             if let Some(message) = self.codec.decode::<M>(&mut self.buf)? {
                 release_large(&mut self.buf, held);
-                return Ok(Some(message));
+                // A frame was decoded, so its header was there.
+                return Ok(Some((message, u64::from(len.unwrap_or(0)))));
             }
             // The codec has already reserved room for the rest of a frame whose header is
             // known. Otherwise offer a fixed chunk.
@@ -158,6 +173,27 @@ mod tests {
         }
         send.await.unwrap();
         assert_eq!(reader.read::<pb::ClientFrame>().await.unwrap(), None);
+    }
+
+    /// Credit counts what was on the wire, also for fields this build does not know.
+    #[tokio::test]
+    async fn read_counted_reports_the_payload_length_on_the_wire() {
+        let (mut a, b) = tokio::io::duplex(1024);
+        let mut payload = Vec::new();
+        ping(3, 4).encode(&mut payload).unwrap();
+        // An unknown field 99 (varint 5): tag 0x98 0x06, value 0x05.
+        payload.extend_from_slice(&[0x98, 0x06, 0x05]);
+        a.write_all(&(payload.len() as u32).to_be_bytes()).await.unwrap();
+        a.write_all(&payload).await.unwrap();
+        let mut writer = FrameWriter::new(a, FrameCodec::new());
+        writer.write(&ping(5, 6)).await.unwrap();
+        let mut reader = FrameReader::new(b, FrameCodec::new());
+        let (first, len) = reader.read_counted::<pb::ClientFrame>().await.unwrap().unwrap();
+        assert_eq!(first, ping(3, 4));
+        assert_eq!(len, payload.len() as u64);
+        assert!(len > first.encoded_len() as u64);
+        let (second, len) = reader.read_counted::<pb::ClientFrame>().await.unwrap().unwrap();
+        assert_eq!((second.clone(), len), (ping(5, 6), second.encoded_len() as u64));
     }
 
     #[tokio::test]

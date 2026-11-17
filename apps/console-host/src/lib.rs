@@ -32,14 +32,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use console_domain::ids::KernelSessionId;
 use console_domain::time::Timestamp;
-use console_platform::ipc::{Connection, FrameWriter, IpcError, Listener};
+use console_platform::ipc::{
+    Connection, FrameReader, FrameWriter, HostEndpoint, IpcError, Listener,
+};
+use console_platform::registry::{self, Registration};
 use console_protocol::Channel;
 use console_protocol::common::codec;
 use console_protocol::host::pb;
+use console_session::Engine;
 use console_session::engine::Action;
-use console_session::frame::FrameReader;
-use console_session::registry::{self, Registration};
-use console_session::{Engine, host_endpoint};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -137,9 +138,9 @@ fn start_link(connection: Connection, epoch: u64) -> (mpsc::Receiver<(u64, Incom
     let (sender, mut from_loop) = mpsc::channel::<pb::HostMessage>(OUTGOING_MESSAGES);
     let closed = to_loop.clone();
     let reader = tokio::spawn(async move {
-        let mut reader = FrameReader::new(read);
+        let mut reader = FrameReader::new(read, codec());
         loop {
-            match reader.read::<pb::DaemonMessage>().await {
+            match reader.read_counted::<pb::DaemonMessage>().await {
                 Ok(Some((message, len))) => {
                     if to_loop.send((epoch, Incoming::Message(message, len))).await.is_err() {
                         return;
@@ -260,8 +261,8 @@ pub async fn serve(
     mut shutdown: mpsc::UnboundedReceiver<()>,
 ) -> Result<(), HostError> {
     let kernel_session = options.kernel_session;
-    let endpoint = host_endpoint(kernel_session);
-    let mut listener = Listener::bind(&endpoint).map_err(HostError::Endpoint)?;
+    let endpoint = HostEndpoint::new(kernel_session);
+    let mut listener = Listener::bind_host(&endpoint).map_err(HostError::Endpoint)?;
     registry::register(&options.registry_dir, &Registration::of_this_process(kernel_session))?;
     let _registered = Registered { dir: options.registry_dir.clone(), kernel_session };
     tracing::info!(%kernel_session, channel = %options.channel, %endpoint, "session host listening");

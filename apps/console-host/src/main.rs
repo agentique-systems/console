@@ -22,8 +22,8 @@ use clap::Parser;
 use console_domain::ids::KernelSessionId;
 use console_host::{HostOptions, run};
 use console_platform::control::{CLOSE_GRACE, ControlEvent, ControlHandler};
+use console_platform::registry::default_registry_dir;
 use console_protocol::Channel;
-use console_session::registry::default_registry_dir;
 use tracing_subscriber::filter::LevelFilter;
 
 /// The session host of one kernel session (spec §6.3).

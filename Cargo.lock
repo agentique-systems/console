@@ -1086,6 +1086,7 @@ dependencies = [
  "console-pty",
  "console-session",
  "console-terminal",
+ "consoled",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -1193,16 +1194,13 @@ dependencies = [
 name = "console-session"
 version = "0.1.0"
 dependencies = [
- "bytes",
  "console-domain",
- "console-platform",
  "console-protocol",
  "console-terminal",
+ "consoled",
  "proptest",
  "prost",
- "tempfile",
  "thiserror 2.0.21",
- "tokio",
  "tracing",
 ]
 
@@ -1284,6 +1282,7 @@ dependencies = [
  "bytes",
  "clap",
  "console-client",
+ "console-domain",
  "console-platform",
  "console-protocol",
  "prost",

@@ -29,11 +29,10 @@ use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use console_protocol::Channel;
 use rustix::fs::{FlockOperation, flock};
 use tokio::net::{UnixListener, UnixStream};
 
-use super::{BUSY_RETRY_MAX, BUSY_RETRY_MIN, BUSY_TIMEOUT, IpcError};
+use super::{BUSY_RETRY_MAX, BUSY_RETRY_MIN, BUSY_TIMEOUT, IpcError, Label};
 
 /// Size of `sockaddr_un.sun_path`, including the terminating NUL.
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -135,10 +134,11 @@ fn socket_dir(
         .ok_or(IpcError::NoRuntimeDir)
 }
 
-/// The socket path for `channel` inside `dir`, or `NameTooLong` when it does not fit
-/// `sun_path`. The path is never truncated.
-fn socket_path_in(dir: &Path, channel: &Channel) -> Result<PathBuf, IpcError> {
-    let path = dir.join(format!("{channel}.sock"));
+/// The socket path for the endpoint `name` (a channel or a session host) inside `dir`, or
+/// `NameTooLong` when it does not fit `sun_path`. The path is never truncated.
+fn socket_path_in<'a>(dir: &Path, name: impl Into<Label<'a>>) -> Result<PathBuf, IpcError> {
+    let name = name.into();
+    let path = dir.join(format!("{name}.sock"));
     let len = path.as_os_str().len();
     // One byte of `sun_path` is needed for the terminating NUL.
     let max = SUN_PATH_LEN - 1;
@@ -155,18 +155,18 @@ fn lock_path_for(path: &Path) -> PathBuf {
     PathBuf::from(lock_path)
 }
 
-/// The socket directory and socket path for `channel` and the user `me`.
-fn locate(channel: &Channel, me: Identity) -> Result<(PathBuf, PathBuf), IpcError> {
+/// The socket directory and socket path for the endpoint `name` and the user `me`.
+fn locate<'a>(name: impl Into<Label<'a>>, me: Identity) -> Result<(PathBuf, PathBuf), IpcError> {
     let dir =
         socket_dir(cfg!(target_os = "macos"), me.uid, &|name| std::env::var_os(name), &|path| {
             path.is_dir()
         })?;
-    let path = socket_path_in(&dir, channel)?;
+    let path = socket_path_in(&dir, name)?;
     Ok((dir, path))
 }
 
-pub(super) fn endpoint_name(channel: &Channel) -> Result<String, IpcError> {
-    let (_dir, path) = locate(channel, Identity::current()?)?;
+pub(super) fn endpoint_name<'a>(name: impl Into<Label<'a>>) -> Result<String, IpcError> {
+    let (_dir, path) = locate(name, Identity::current()?)?;
     Ok(path.to_string_lossy().into_owned())
 }
 
@@ -295,11 +295,14 @@ pub(super) struct Listener {
 }
 
 impl Listener {
-    pub(super) fn bind(channel: &Channel, expected: Identity) -> Result<Listener, IpcError> {
+    pub(super) fn bind<'a>(
+        name: impl Into<Label<'a>>,
+        expected: Identity,
+    ) -> Result<Listener, IpcError> {
         // The location and the directory owner always come from the real current user; only
         // the identity expected from clients can differ (in tests).
         let me = Identity::current()?;
-        let (dir, path) = locate(channel, me)?;
+        let (dir, path) = locate(name, me)?;
         ensure_private_dir(&dir, me.uid)?;
         Listener::bind_at(path, expected)
     }
@@ -392,9 +395,9 @@ fn retry_connect(e: io::Error, deadline: Instant) -> Result<(), IpcError> {
 }
 
 /// What every client does before it connects: find the socket and verify its directory.
-fn prepare_connect(channel: &Channel) -> Result<(Identity, PathBuf), IpcError> {
+fn prepare_connect<'a>(name: impl Into<Label<'a>>) -> Result<(Identity, PathBuf), IpcError> {
     let me = Identity::current()?;
-    let (dir, path) = locate(channel, me)?;
+    let (dir, path) = locate(name, me)?;
     check_dir_for_connect(&dir, me.uid)?;
     Ok((me, path))
 }
@@ -427,8 +430,10 @@ async fn connect_at(path: &Path, expected: Identity) -> Result<(Stream, Option<u
     Ok((stream, pid))
 }
 
-pub(super) async fn connect(channel: &Channel) -> Result<(Stream, Option<u32>), IpcError> {
-    let (me, path) = prepare_connect(channel)?;
+pub(super) async fn connect<'a>(
+    name: impl Into<Label<'a>>,
+) -> Result<(Stream, Option<u32>), IpcError> {
+    let (me, path) = prepare_connect(name)?;
     connect_at(&path, me).await
 }
 
@@ -492,8 +497,8 @@ fn connect_blocking_at(path: &Path, expected: Identity) -> Result<BlockingStream
     Ok(BlockingStream { socket })
 }
 
-pub(super) fn connect_blocking(channel: &Channel) -> Result<BlockingStream, IpcError> {
-    let (me, path) = prepare_connect(channel)?;
+pub(super) fn connect_blocking<'a>(name: impl Into<Label<'a>>) -> Result<BlockingStream, IpcError> {
+    let (me, path) = prepare_connect(name)?;
     connect_blocking_at(&path, me)
 }
 
@@ -501,6 +506,8 @@ pub(super) fn connect_blocking(channel: &Channel) -> Result<BlockingStream, IpcE
 mod tests {
     use std::fs::Permissions;
     use std::os::unix::fs::PermissionsExt;
+
+    use console_protocol::Channel;
 
     use super::super::tests::unique_channel;
     use super::*;

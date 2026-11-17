@@ -28,7 +28,7 @@ use console_domain::kernel::{FailureReason, KernelExit, KernelLevel, LaunchSpec,
 use console_domain::screen::ScreenUpdate;
 use console_protocol::Channel;
 use console_protocol::host::{HostCommand, HostEvent, HostStatus, OutputStream};
-use console_session::{ConnectionError, DaemonIdentity, FromHost, HostConnection};
+use consoled::hosts::{ConnectionError, DaemonIdentity, FromHost, HostConnection};
 
 /// Selects the role of a re-executed test binary.
 pub const ROLE: &str = "CONSOLE_HOST_TEST_ROLE";
@@ -325,7 +325,7 @@ impl Daemon {
         lines: Vec<String>,
     ) -> anyhow::Result<Daemon> {
         let mut conn =
-            console_session::connect_when_listening(kernel_session, identity, STEP).await?;
+            consoled::hosts::connect_when_listening(kernel_session, identity, STEP).await?;
         conn.resume(stored).await?;
         Ok(Daemon {
             run: conn.status().run,
@@ -467,7 +467,7 @@ pub async fn wait_until_gone(
 ) -> anyhow::Result<()> {
     let deadline = Instant::now() + timeout;
     loop {
-        match console_session::connect(kernel_session, identity).await {
+        match consoled::hosts::connect(kernel_session, identity).await {
             Err(ConnectionError::Ipc(console_platform::ipc::IpcError::NotRunning)) => {
                 return Ok(());
             }

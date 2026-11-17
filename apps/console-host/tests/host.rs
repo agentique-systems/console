@@ -18,8 +18,8 @@ use console_integration_tests::os;
 use console_protocol::ProtocolVersion;
 use console_protocol::common::handshake::HandshakeError;
 use console_protocol::host::{self, HostCommand};
-use console_session::registry;
-use console_session::{ConnectionError, HostCommandLine, LinkError};
+use consoled::hosts::discover;
+use consoled::hosts::{ConnectionError, HostCommandLine, LinkError};
 
 const TESTS: &[Test] = &[
     (
@@ -79,7 +79,7 @@ fn launcher() -> i32 {
         registry_dir: Some(var(LAUNCH_REGISTRY).into()),
         log_file: var(LAUNCH_LOG).into(),
     };
-    match console_session::spawn_host(&command) {
+    match consoled::hosts::spawn_host(&command) {
         Ok(spawned) => println!("@@ result spawned {}", spawned.method),
         Err(console_platform::spawn::SpawnError::BreakawayRefused { .. }) => {
             println!("@@ result refused");
@@ -111,7 +111,7 @@ fn a_host_runs_a_raw_kernel_and_exits_once_everything_is_acknowledged() {
         assert_eq!(status.kernel_session, kernel_session);
         assert!(!status.launched);
         assert_eq!((status.next_seq, status.run, status.last_input_seq), (1, None, 0));
-        let registered = registry::discover(&registry).unwrap();
+        let registered = discover(&registry).unwrap();
         assert_eq!(registered.len(), 1, "{registered:?}");
         assert_eq!(registered[0].kernel_session, kernel_session);
         assert_eq!(registered[0].pid, host.0.id());
@@ -124,7 +124,7 @@ fn a_host_runs_a_raw_kernel_and_exits_once_everything_is_acknowledged() {
         daemon.until_closed(STEP).await.unwrap();
     });
     assert_eq!(host.wait(STEP), Some(0), "the host exits once its session ended");
-    assert!(registry::discover(&registry).unwrap().is_empty(), "and unregisters");
+    assert!(discover(&registry).unwrap().is_empty(), "and unregisters");
 }
 
 /// Spec §6.8, §10.2, §10.4: a daemon that stored more than it acknowledged dies; the next one
@@ -239,7 +239,7 @@ fn a_session_ended_before_launch_ends_the_host() {
         daemon.until_closed(STEP).await.unwrap();
     });
     assert_eq!(host.wait(STEP), Some(0));
-    assert!(registry::discover(&registry).unwrap().is_empty());
+    assert!(discover(&registry).unwrap().is_empty());
 }
 
 /// Spec §7.1 first-instance creation: a second host cannot take the endpoint of a kernel
@@ -257,7 +257,7 @@ fn a_second_host_for_one_kernel_session_is_refused() {
         let mut second =
             start_host_child(&registry, &channel, kernel_session, &dir.path().join("2.log"));
         assert_eq!(second.wait(STEP), Some(1), "the second host must not start");
-        let registered = registry::discover(&registry).unwrap();
+        let registered = discover(&registry).unwrap();
         assert_eq!(registered.len(), 1);
         assert_eq!(registered[0].pid, first.0.id());
         daemon.conn.send(&HostCommand::Terminate).await.unwrap();
@@ -283,12 +283,12 @@ fn a_daemon_of_the_next_major_accepts_this_host_and_one_without_its_major_is_ref
     let mut newer_only = current.clone();
     newer_only.supported = vec![next];
     runtime().block_on(async {
-        let connection = console_session::connect_when_listening(kernel_session, &new_daemon, STEP)
+        let connection = consoled::hosts::connect_when_listening(kernel_session, &new_daemon, STEP)
             .await
             .unwrap();
         assert_eq!(connection.link().negotiated(), Some(host::CURRENT));
         drop(connection);
-        match console_session::connect(kernel_session, &newer_only).await {
+        match consoled::hosts::connect(kernel_session, &newer_only).await {
             Err(ConnectionError::Link(LinkError::Refused(HandshakeError::Incompatible(_)))) => {}
             other => panic!("expected a refusal, got {other:?}"),
         }
@@ -341,7 +341,7 @@ fn a_host_outlives_the_job_or_process_group_of_its_launcher() {
              process forbids breakaway, so the host was not started (run it with \
              `remote run --direct-nextest`)"
         );
-        assert!(registry::discover(&registry).unwrap().is_empty(), "nothing may have started");
+        assert!(discover(&registry).unwrap().is_empty(), "nothing may have started");
         return;
     }
     assert!(result.starts_with("spawned "), "{result}");

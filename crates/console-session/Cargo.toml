@@ -1,6 +1,6 @@
 [package]
 name = "console-session"
-description = "The session engine of a session host (pseudoterminal bytes through the emulator into output lines and live screens, input into bytes, host-protocol reliability and flow control) and the daemon's side of the host protocol (spec §5.2, §6.3, §6.5, §6.8)."
+description = "The session engine of a session host: pseudoterminal bytes through the emulator into output lines and live screens, input into bytes, and the host side of the host protocol's reliability and flow control (spec §5.2, §6.3, §6.5, §6.8)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,20 +13,18 @@ publish.workspace = true
 ghostty = ["console-terminal/ghostty"]
 
 [dependencies]
-bytes.workspace = true
 console-domain.workspace = true
-console-platform.workspace = true
 console-protocol.workspace = true
 console-terminal.workspace = true
 prost.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "time"] }
 tracing.workspace = true
 
 [dev-dependencies]
+# The daemon side of the host protocol (`consoled::hosts::Link`) plays the daemon in the
+# engine's tests. Tests only: the daemon never depends on this crate (spec §14.2).
+consoled.workspace = true
 proptest.workspace = true
-tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]
 workspace = true
