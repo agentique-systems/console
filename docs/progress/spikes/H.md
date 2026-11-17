@@ -78,26 +78,33 @@ WINDOWS_RESULTS
 
 ### Linux arm64 (EC2 c6g.4xlarge, Ubuntu 24.04, `runner`, debug build)
 
-| What | Result | Backend |
+Two load runs: **A** = 20261117-225749-0c50 at 70b3f4d (the current survival test), **B** =
+20261117-223831-d3a6 at e93a686; both with libghostty-vt (`--prepare "xtask vt"`, `--features
+load-tests,ghostty`). **D** = 20261117-224927-47ac at e93a686, default backend
+(alacritty_terminal). Functional tests: run 20261117-230142-e9cb at d3c3d77.
+
+| What | Result (A; B in brackets) | Backend |
 |---|---|---|
-| Survival: 20 busy hosts, daemon killed, resume, no loss or duplicate | **pass** (run 20261117-223831-d3a6 at e93a686; LINUX_SURVIVAL_RUN) | libghostty-vt |
-| Detachment (host outlives a killed process group) | **pass** (`host.rs`, run 20261117-222506-4167 at 930cfbb) | default |
-| Version skew (2.0+1.0 daemon accepts the 1.0 host; 2.0-only refused, host serves on) | **pass** (same run) | default |
-| Hop: input sent → bytes written (in-process host) | p50 0.083 ms, p95 0.103 ms | libghostty-vt |
-| Hop: bytes read → screen update received | p50 0.135 ms, p95 0.170 ms | libghostty-vt |
-| **Console share** (sum of both hops) vs M-04 p95 ≤ 1 ms | **p50 0.218 ms, p95 0.269 ms**, max 0.386 ms | libghostty-vt |
-| Console share, default backend (alacritty_terminal) | p50 0.308 ms, p95 0.351 ms | default |
-| The terminal's own echo (written → read; not Console's) | p50 0.015 ms, p95 0.019 ms | — |
-| End to end through the real host process (includes the echo) | p50 0.217 ms, p95 0.267 ms | libghostty-vt |
-| Memory: host without a kernel (RSS) | 4,704 KiB, 2 threads, 11 fds | libghostty-vt |
-| Memory: host with an idle `bash` (host RSS only) | 7,312 KiB, 6 threads | libghostty-vt |
-| Memory, default backend: without / with idle `bash` | 4,504 KiB / 4,920 KiB | default |
-| Idle: host's context switches over 10 s with an idle `bash` | 0.00 per second (both backends) | both |
-| Start-up, child: spawn → registered / listening / kernel running | p50 4.5 / 4.9 / 8.5 ms; p95 6.5 / 7.0 / 10.5 ms | libghostty-vt |
-| Start-up, detached (`spawn_detached`) | p50 4.9 / 6.5 / 10.2 ms; p95 7.0 / 7.4 / 11.2 ms | libghostty-vt |
-| Survival: reconnect → `status` per host | LINUX_RECONNECT | libghostty-vt |
-| Survival: bytes a host held while no daemon was connected | LINUX_BACKLOG | libghostty-vt |
-| Survival: lines the killed daemon had stored per kernel (~2 s of flooding) | LINUX_STORED | libghostty-vt |
+| Survival: 20 busy hosts, daemon's process group killed, resume, no loss or duplicate | **pass** in A (17.6 s) and B (53.4 s) | libghostty-vt |
+| Detachment (host outlives a killed process group) | **pass** (`host.rs`) | default |
+| Version skew (2.0+1.0 daemon accepts the 1.0 host; 2.0-only refused, host serves on) | **pass** (`host.rs`) | default |
+| Hop: input sent → bytes written (in-process host) | p50 0.075, p95 0.091 ms [0.083, 0.103] | libghostty-vt |
+| Hop: bytes read → screen update received | p50 0.121, p95 0.142 ms [0.135, 0.170] | libghostty-vt |
+| **Console share** (sum of both hops) vs M-04 p95 ≤ 1 ms | **p50 0.197, p95 0.225 ms**, max 0.352 [0.218, 0.269, max 0.386] | libghostty-vt |
+| Console share, default backend (run D) | p50 0.308, p95 0.351 ms | default |
+| The terminal's own echo (written → read; not Console's) | p50 0.015, p95 0.017 ms | — |
+| End to end through the real host process (includes the echo) | p50 0.204, p95 0.242 ms [0.217, 0.267] | libghostty-vt |
+| Memory: host without a kernel (RSS) | 4,708 KiB, 2 threads, 11 fds [4,704 KiB] | libghostty-vt |
+| Memory: host with an idle `bash` (host RSS only, not `bash`) | 7,132 KiB, 6 threads [7,312 KiB] | libghostty-vt |
+| Memory, default backend (run D): without / with idle `bash` | 4,504 / 4,920 KiB | default |
+| Idle: host's context switches over 10 s with an idle `bash` | 0.00 per second (A, B, D) | both |
+| Start-up, child: spawn → registered / listening / kernel running (n = 10) | p50 6.5 / 7.1 / 10.6 ms; p95 10.7 / 11.8 / 15.3 ms [p50 4.5 / 4.9 / 8.5] | libghostty-vt |
+| Start-up, detached (`spawn_detached`, n = 10) | p50 6.9 / 11.1 / 14.5 ms; p95 21.3 / 30.9 / 34.3 ms [p50 4.9 / 6.5 / 10.2] | libghostty-vt |
+| Survival: spawn → listening, 20 detached hosts one after the other | p50 4.3, p95 4.6 ms | libghostty-vt |
+| Survival: `launch` → `run_started` while the other kernels start and flood | p50 154, p95 854 ms | libghostty-vt |
+| Survival: reconnect → `status` per host | p50 0.70, p95 0.79, max 1.01 ms [0.82, 0.93, 1.49] | libghostty-vt |
+| Survival: output a host held while no daemon was connected | p50 260 KiB, max 267 KiB [262, 267] | libghostty-vt |
+| Survival: lines the killed daemon had stored per kernel | p50 25,291, max 28,037 (≥ 2 s of flooding) | libghostty-vt |
 
 Hop: 195 typed characters (`a`, in lines of 39, each line ended by an unmeasured Enter) into a
 Raw kernel that reads lines, so the terminal echoes what is typed; 80×24, screen watched; a
@@ -113,9 +120,9 @@ deviation).
 | Gate | Result |
 |---|---|
 | `cargo fmt --all --check` (local) | pass |
-| Linux clippy `-D warnings`, nextest | GATES_LINUX |
+| Linux clippy `-D warnings`, nextest | **pass**: clippy clean; nextest 825 passed, 0 failed (run 20261117-230142-e9cb at d3c3d77) |
 | Windows clippy `-D warnings`, nextest (`--direct-nextest`) | GATES_WINDOWS |
-| `check --target x86_64-unknown-linux-gnu --target aarch64-apple-darwin` (Linux builder) | GATES_CHECK |
+| `check --all-targets --target x86_64-unknown-linux-gnu --target aarch64-apple-darwin` (Linux builder) | **pass** for `console-session`, `console-host`, `consoled`, `console-platform`, `console-client` (run 20261117-230800-4d72 at 1964de6); `console-store` x86_64 pass (run 20261117-230800-7255); `console-store` for macOS is prevented by its C dependency: `libsqlite3-sys v0.40.0`: `cc: error: unrecognized command-line option '-mmacosx-version-min=11.0'` (run 20261117-230142-3786) |
 
 Clippy covers `console-session`, `console-host` (with `load-tests`), `consoled`,
 `console-platform`, and the other direct dependents of `console-platform` (`console-client`,
@@ -132,7 +139,7 @@ package touched.
    event is due; `consoled::hosts` surfaces it as `FromHost::InputCredit` (the detachment test
    hung on its second paste before that).
 3. **A host without a daemon holds little**: reading stops once anything reliable is unsent, so
-   a host whose daemon died holds what was in flight plus one emulator feed (LINUX_BACKLOG on
+   a host whose daemon died holds what was in flight plus one emulator feed (at most 267 KiB on
    Linux), far below the 8 MB budget, and its kernel blocks on a full PTY within seconds.
 4. **Tests of detached processes leave them behind when the test runner kills the test** (its
    timeout): the hosts are detached by design. On a reused Windows builder they then lock
