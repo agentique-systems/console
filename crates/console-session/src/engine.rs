@@ -565,11 +565,12 @@ impl<S: VtScreen> Engine<S> {
             HostCommand::WatchScreen { run, watch } => {
                 if let Some(conn) = self.conn.as_mut() {
                     conn.watch.watch(run, watch);
-                    if conn.watch.may_send(run) {
-                        conn.needs_full |= watch;
-                    } else {
-                        conn.needs_full = false;
+                    let watched = self.raw_run.is_some_and(|raw| conn.watch.may_send(raw));
+                    if !watched || (watch && self.raw_run == Some(run)) {
+                        // Parts of an earlier update are superseded: by nothing, or by the
+                        // reset that a new watch starts with (spec §7.4 kind 3).
                         conn.screen_parts.clear();
+                        conn.needs_full = watched;
                     }
                 }
                 Ok(())
@@ -643,22 +644,22 @@ impl<S: VtScreen> Engine<S> {
     /// of its connection, or, for an earlier connection, no longer keeps the input window
     /// closed.
     pub fn written(&mut self, credit: WriteCredit) {
-        match self.conn.as_mut() {
-            Some(conn) if conn.epoch == credit.epoch => {
-                if let Some(window) = conn.input.as_mut() {
-                    conn.credit_to_return += window.consumed(credit.bytes);
-                }
+        let current = self.conn.as_ref().is_some_and(|conn| conn.epoch == credit.epoch);
+        if current {
+            if let Some(conn) = self.conn.as_mut()
+                && let Some(window) = conn.input.as_mut()
+            {
+                conn.credit_to_return += window.consumed(credit.bytes);
             }
-            _ => {
-                self.old_input_held = self.old_input_held.saturating_sub(credit.bytes);
-                if self.old_input_held == 0
-                    && let Some(conn) = self.conn.as_mut()
-                    && conn.phase != Phase::Hello
-                    && conn.input.is_none()
-                {
-                    conn.open_input_window();
-                }
-            }
+            return;
+        }
+        self.old_input_held = self.old_input_held.saturating_sub(credit.bytes);
+        if self.old_input_held == 0
+            && let Some(conn) = self.conn.as_mut()
+            && conn.phase != Phase::Hello
+            && conn.input.is_none()
+        {
+            conn.open_input_window();
         }
     }
 

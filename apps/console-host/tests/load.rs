@@ -360,7 +360,8 @@ fn twenty_busy_hosts_survive_their_daemon_and_resume_without_loss() {
         .into_iter()
         .map(|registration| registration.kernel_session)
         .collect();
-    assert_eq!(registered, sessions.iter().copied().collect(), "every host is registered");
+    let started: BTreeSet<KernelSessionId> = sessions.iter().copied().collect();
+    assert_eq!(registered, started, "every host is registered");
 
     let mut reconnect = Vec::new();
     let mut backlogs = Vec::new();

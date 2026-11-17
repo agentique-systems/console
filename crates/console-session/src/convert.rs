@@ -392,8 +392,9 @@ mod tests {
     fn long_lines_are_cut_into_bounded_segments_at_char_boundaries() {
         // Longer than three segments, with a two-byte char straddling every multiple of the
         // limit when cut naively.
-        let text: String = std::iter::repeat_n("aé", MAX_TEXT_BYTES * 2).collect();
-        let cells = text.chars().count() as u16;
+        // 60,000 bytes in 40,000 one-cell chars: one run of a 64 KiB line (`cells` is a u16).
+        let text: String = std::iter::repeat_n("aé", 20_000).collect();
+        let cells = u16::try_from(text.chars().count()).unwrap();
         let source = line(&text, vec![vt_run(0, &text, cells, false)], true);
         let out = segments(&source);
         assert!(out.len() >= 4, "{}", out.len());

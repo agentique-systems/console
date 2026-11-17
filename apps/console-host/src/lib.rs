@@ -230,10 +230,26 @@ fn act(
                     }
                 }
             },
-            Action::Resize(size) => kernel.iter().for_each(|kernel| kernel.resize(size)),
-            Action::Interrupt => kernel.iter().for_each(Kernel::interrupt),
-            Action::Terminate => kernel.iter().for_each(Kernel::terminate),
-            Action::Kill => kernel.iter().for_each(Kernel::kill),
+            Action::Resize(size) => {
+                if let Some(kernel) = kernel.as_ref() {
+                    kernel.resize(size);
+                }
+            }
+            Action::Interrupt => {
+                if let Some(kernel) = kernel.as_ref() {
+                    kernel.interrupt();
+                }
+            }
+            Action::Terminate => {
+                if let Some(kernel) = kernel.as_ref() {
+                    kernel.terminate();
+                }
+            }
+            Action::Kill => {
+                if let Some(kernel) = kernel.as_ref() {
+                    kernel.kill();
+                }
+            }
         }
     }
 }
@@ -335,14 +351,18 @@ pub async fn serve(
                     engine.kernel_exited(exit, now());
                     // Ends the output stream of an exited kernel (Windows: closes the
                     // pseudoconsole; POSIX: hangs up what is left of its process group).
-                    kernel.iter().for_each(Kernel::terminate);
+                    if let Some(kernel) = kernel.as_ref() {
+                        kernel.terminate();
+                    }
                 }
             },
             () = sleep_until(deadline) => {},
             Some(()) = shutdown.recv(), if !stopping => {
                 tracing::info!("asked to stop; ending the kernel");
                 stopping = true;
-                kernel.iter().for_each(Kernel::kill);
+                if let Some(kernel) = kernel.as_ref() {
+                    kernel.kill();
+                }
             },
         }
     }
