@@ -158,9 +158,9 @@ async fn keep(
     Ok(())
 }
 
-/// The test daemon (daemon A of the survival test): waits for `go`, starts the hosts detached
-/// one after the other, launches a flooding kernel in each, stores and acknowledges their
-/// output, reports, and runs until it is killed.
+/// The test daemon (daemon A of the survival test): waits for `go`, starts every host detached,
+/// then launches a flooding kernel in each, stores and acknowledges their output, reports, and
+/// runs until it is killed.
 fn test_daemon() -> i32 {
     let mut go = String::new();
     if std::io::stdin().read_line(&mut go).is_err() {
@@ -181,9 +181,10 @@ fn test_daemon() -> i32 {
     };
     let result: anyhow::Result<()> = runtime().block_on(async {
         let (reports_tx, mut reports) = tokio::sync::mpsc::unbounded_channel();
-        // Hosts that delivered enough lines; an early host may report while a later one starts.
-        let mut seen = BTreeSet::new();
-        for index in 0..hosts {
+        // First every host, then every kernel: a host is not started on a machine that the
+        // kernels of the others already keep busy (start-up is measured on its own).
+        let mut connected = Vec::new();
+        for _ in 0..hosts {
             let kernel_session = KernelSessionId::new();
             let started = Instant::now();
             let command = HostCommandLine {
@@ -205,36 +206,37 @@ fn test_daemon() -> i32 {
                 consoled::hosts::connect_when_listening(kernel_session, &identity, STEP).await?;
             let listening = started.elapsed();
             conn.resume(0).await?;
+            connected.push((kernel_session, conn, listening));
+        }
+        let mut launched = std::collections::BTreeMap::new();
+        for (index, (kernel_session, mut conn, listening)) in connected.into_iter().enumerate() {
             let launch = kernel_launch("flood", &[(TAG, format!("h{index}"))]);
             let run = console_domain::ids::RunId::new();
             conn.send(&HostCommand::Launch { launch, size: size(), raw_run: Some(run) }).await?;
+            launched.insert(kernel_session, (Instant::now(), listening));
             let (dir, reports_to) = (store.clone(), reports_tx.clone());
             tokio::spawn(async move {
                 if let Err(error) = keep(conn, kernel_session, dir, flowing, reports_to).await {
                     eprintln!("test daemon: host {kernel_session}: {error:#}");
                 }
             });
-            loop {
-                match reports.recv().await {
-                    Some(Report::Started(started_session)) if started_session == kernel_session => {
-                        break;
-                    }
-                    Some(Report::Flowing(flowing_session)) => {
-                        seen.insert(flowing_session);
-                    }
-                    Some(Report::Started(_)) => {}
-                    None => anyhow::bail!("the reports ended"),
-                }
-            }
-            let running = started.elapsed();
-            say(format!("host {kernel_session} {:.3} {:.3}", millis(listening), millis(running)));
         }
-        while seen.len() < hosts {
+        let (mut running, mut seen) = (BTreeSet::new(), BTreeSet::new());
+        while running.len() < hosts || seen.len() < hosts {
             match reports.recv().await {
+                Some(Report::Started(kernel_session)) => {
+                    if let Some((sent, listening)) = launched.get(&kernel_session) {
+                        let to_running = millis(sent.elapsed());
+                        say(format!(
+                            "host {kernel_session} {:.3} {to_running:.3}",
+                            millis(*listening)
+                        ));
+                    }
+                    running.insert(kernel_session);
+                }
                 Some(Report::Flowing(kernel_session)) => {
                     seen.insert(kernel_session);
                 }
-                Some(Report::Started(_)) => {}
                 None => anyhow::bail!("the reports ended"),
             }
         }
@@ -342,8 +344,8 @@ fn twenty_busy_hosts_survive_their_daemon_and_resume_without_loss() {
         }
     };
     assert_eq!(sessions.len(), hosts_wanted);
-    report("survival.start_listening_ms_under_load", &mut listening);
-    report("survival.start_running_ms_under_load", &mut running);
+    report("survival.start_listening_ms", &mut listening);
+    report("survival.launch_to_running_ms_while_others_start", &mut running);
     eprintln!("survival: {} hosts flowing", sessions.len());
 
     // Let every kernel flood for a while, then kill the daemon the hard way.
