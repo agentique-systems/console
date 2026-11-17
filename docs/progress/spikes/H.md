@@ -74,7 +74,40 @@ from a launcher in a kill-on-close job (Windows) or a process group that is kill
 
 ## Results
 
-WINDOWS_RESULTS
+### Windows (EC2 c6i.2xlarge, Windows Server, `console-runner` standard user, in-box ConPTY, debug build)
+
+The image has no pinned ConPTY, so every Windows number is the **in-box ConPTY** (the host falls
+back with a warning in its log). Load runs: **A** = 20261117-232113-f65a at 2886705 (code as
+d3c3d77), **B** = 20261117-223547-b553 at 930cfbb (its survival test hung on a bug of the
+*test* daemon, which dropped "flowing" reports of earlier hosts; fixed in e93a686). Both with
+libghostty-vt, `--direct-nextest --prepare "xtask vt"`, outside cargo's kill-on-close job.
+Functional tests: run 20261117-222508-a703 at 930cfbb (`--direct-nextest`).
+
+| What | Result (A; B in brackets) | Backend |
+|---|---|---|
+| Survival: 20 busy hosts, daemon's kill-on-close job closed, resume, no loss or duplicate | **pass** in A (10.1 s) | libghostty-vt |
+| Detachment (host outlives its launcher's closed kill-on-close job) | **pass** (`host.rs`) | default |
+| Version skew (2.0+1.0 daemon accepts the 1.0 host; 2.0-only refused, host serves on) | **pass** (`host.rs`) | default |
+| Hop: input sent → bytes written (in-process host) | p50 0.081, p95 0.108 ms [0.075, 0.091] | libghostty-vt |
+| Hop: bytes read → screen update received | p50 0.119, p95 0.154 ms [0.113, 0.136] | libghostty-vt |
+| **Console share** (sum of both hops) vs M-04 p95 ≤ 1 ms | **p50 0.199, p95 0.251 ms**, max 0.560 [0.186, 0.225, max 0.538] | libghostty-vt |
+| ConPTY's own echo (written → read; not Console's) | p50 0.045, p95 0.061 ms, max 9.9 ms | — |
+| End to end through the real host process (includes the echo) | p50 0.239, p95 0.310 ms [0.244, 0.296] | libghostty-vt |
+| Memory: host without a kernel (working set) | 7,864 KiB, 5 threads, 104 handles [7,868 KiB] | libghostty-vt |
+| Memory: host with an idle `cmd` (host only; not `cmd.exe` or ConPTY's `conhost.exe`) | 9,264 KiB, 8 threads, 115 handles [9,304 KiB] | libghostty-vt |
+| Idle: host CPU time and CPU cycles over 10 s with an idle `cmd` | 0.000 ms, 0 cycles (A and B) | libghostty-vt |
+| Start-up, child: spawn → registered / listening / kernel running (n = 10) | p50 31.6 / 32.3 / 189.7 ms; p95 137.8 / 138.5 / 572.6 ms [p95 543 / 544 / 1,015] | libghostty-vt |
+| Start-up, detached (`spawn_detached`, n = 10) | p50 15.1 / 15.6 / 171.3 ms; p95 375.7 / 376.7 / 547.0 ms [p50 14.7 / 15.2 / 87.2] | libghostty-vt |
+| Survival: spawn → listening, 20 detached hosts one after the other | p50 15.9, p95 127.9, max 775 ms | libghostty-vt |
+| Survival: `launch` → `run_started` while the other kernels start and flood | p50 190, p95 190, max 199 ms | libghostty-vt |
+| Survival: reconnect → `status` per host | p50 0.42, p95 0.47, max 0.64 ms | libghostty-vt |
+| Survival: output a host held while no daemon was connected | p50 161 KiB, max 199 KiB | libghostty-vt |
+| Survival: lines the killed daemon had stored per kernel | p50 12,840, max 21,480 (≥ 2 s of flooding) | libghostty-vt |
+
+"Kernel running" on Windows is dominated by ConPTY and `cmd` start-up (in-box ConPTY starts a
+`conhost.exe` per session), about 170–190 ms at p50; the host itself listens within 16–32 ms.
+The p95 of ten start-ups is one slow start (first starts of a new binary on a fresh builder).
+The default backend was compared on Linux only.
 
 ### Linux arm64 (EC2 c6g.4xlarge, Ubuntu 24.04, `runner`, debug build)
 
@@ -146,11 +179,12 @@ package touched.
    `console_host.exe` for the next run in that slot (`LNK1104`, run 20261117-225722-bb72; the
    builder powered off after 20 idle minutes and the next run got a fresh one). The survival test
    now bounds its first wait (60 s) and, on failure, ends every registered host before it
-   panics, and the load runs use nextest's `ci` profile (180 s).
+   panics; the last Windows load run used nextest's `ci` profile (180 s per test).
 5. **Windows needs `--direct-nextest` for detachment tests**: inside cargo's kill-on-close job
    breakaway is refused (`BreakawayRefused`), so the tests print SKIP there.
-6. **First start-ups on a fresh Windows builder are slow** (see the Windows table: the p95 of ten
-   start-ups is one early outlier); the steady-state start is tens of milliseconds.
+6. **Starting a Windows kernel costs ConPTY's start**: 170–190 ms at p50 from `launch` to
+   `run_started` (in-box ConPTY, `cmd`), against 10–15 ms on Linux; the host's own start is
+   15–32 ms. Single starts reach 0.4–1.0 s on a fresh builder.
 
 ## Design choices (inside the brief; listed for review)
 
@@ -177,4 +211,37 @@ package touched.
 
 ## Proposed decision
 
-PROPOSED_DECISION
+**Adopt D-04 as written: one session host process per kernel session**, owning the PTY,
+containment, emulator, and kernel channel, with the engine in `console-session` and the daemon
+side in `consoled::hosts`. Spec §6.3's in-process fallback is not needed.
+
+Evidence (Windows with in-box ConPTY, Linux arm64; debug builds; libghostty-vt):
+
+1. **Survival** (§6.8, §19.2): 20 hosts with flooding kernels survived the hard kill of their
+   daemon on both platforms (Windows: its kill-on-close job closed; Linux: its process group hung
+   up and killed). A new daemon found every host through the registry, resumed each from the dead
+   daemon's store, and received every line once and in order; each kernel had blocked with its
+   host holding at most 267 KiB, then kept running; screens resumed with a reset. Reconnect to
+   `status` took under 1.5 ms per host.
+2. **M-04**: Console's share of a typed character's round trip (input → PTY write, plus PTY read
+   → screen update at the daemon side) is **p95 0.23–0.27 ms** (Linux) and **0.23–0.25 ms**
+   (Windows), a quarter of the 1 ms budget, in debug builds; through the real host process end to
+   end, including the terminal's own echo, p95 0.24–0.31 ms. Earlier evidence agrees (v1
+   named-pipe echo hop p95 28–32 µs, salvage §8.4).
+3. **Memory** (§10.3): an idle host is 4.6 MiB RSS (Linux) / 7.7 MiB working set (Windows)
+   without a kernel and 7.0–7.1 / 9.0–9.1 MiB with an idle shell, not counting the shell and (on
+   Windows) ConPTY's `conhost.exe`, which exist in either design. A host whose daemon is gone
+   holds little (≤ 267 KiB here), far within the 8 MB unacknowledged-output budget.
+4. **M-09**: an idle host used no CPU time, no CPU cycles (Windows), and no context switches
+   (Linux) in 10 s: every thread blocks; there is no timer.
+5. **Start-up**: a host listens 4–32 ms (p50) after its spawn; the kernel runs 10–15 ms (Linux)
+   or 170–190 ms (Windows, ConPTY's start) after `launch`. A daemon can start hosts in parallel.
+6. **Detachment and version skew** pass (`host.rs`): a host started from a kill-on-close job or a
+   killed process group keeps running; a newer daemon serving the previous major accepts a 1.0
+   host, and a daemon without 1.0 is refused while the host keeps serving.
+
+Not covered here, for the ADR's follow-ups: release builds; M-09's 10-minute window (10 s
+measured); the pinned ConPTY (D-11; the EC2 image has only the in-box one); macOS (compiles
+only); Full and Prompt levels and the key encoder (M1); a host starting its daemon (M1). Tests
+of detached processes need `--direct-nextest` on Windows and must end their hosts on every path,
+or a runner timeout leaves them running (finding 4).
