@@ -1,6 +1,6 @@
 # Spike V — the emulator library (spec §19.2, D-03)
 
-Date: 2026-11-15; round 4 and the Linux round on 2026-11-16 · WP M0-05 · Spec: §5 (all), §7.4,
+Date: 2026-11-15; round 4, the Linux round, and round 5 on 2026-11-16 · WP M0-05 · Spec: §5 (all), §7.4,
 §10.3, §12.2, §13.5, §14.2, §14.3, §15.1.
 Machines: rounds 1–4 on a Windows 10 desktop (12 cores, 16 GB, MSVC, Rust 1.97.1) shared with
 other agents' builds, so those timings are indicative only. The Linux round ran on EC2 builders
@@ -20,11 +20,11 @@ with `alacritty_terminal`); the profile says where that time goes (see "Linux an
 ## Result
 
 Both libraries run behind one adapter API (`console_terminal::Emulator`) and one conformance
-suite of 66 cases, on Windows MSVC and on Linux arm64.
+suite of 70 cases, on Windows MSVC and on Linux arm64.
 
 | | `alacritty_terminal` 0.26.0 | libghostty-vt 1.0.1 (Console's own binding) |
 |---|---|---|
-| Conformance (66 cases, same suite) | **62** | **65** |
+| Conformance (70 cases, same suite) | **66** | **69** |
 | Grapheme clustering (§5.7 requirement) | no: a ZWJ family emoji takes 6 cells | yes: 2 cells |
 | Idle 80×24 instance: process resident / commit | +101 KiB / 2,143 KiB Rust heap | +17 KiB / 1,552 KiB reserved, 0.3 KiB Rust heap |
 | After a 48-line command, 80×24: process resident (Windows working set / Linux VmRSS) | +2,033 KiB / +2,023 KiB | +172 KiB / +30 KiB |
@@ -49,10 +49,10 @@ output-path cost, and follow-ups below.
 | Binding | `src/ghostty/ffi.rs` | Hand-written from the pinned headers: 29 functions and the structs. Tests check every struct size and field offset, every enum value, and the style-flag bits against the linked library's type manifest (`ghostty_type_json`) |
 | Cell layout | `src/ghostty/layout.rs` | Reads the packed `GhosttyCell` layout from the manifest at run time and refuses one it does not understand; a test pins the 1.0.1 layout so a moved pin fails loudly |
 | Backend | `src/ghostty/mod.rs` | `VtScreen` over the C ABI. Rows are read in bulk: one render-state update captures the screen and, with an overscan request, the scrolled-off rows; each row is one array of packed cells decoded in Rust. Only styles and multi-codepoint clusters need extra calls; a style is read once per id and row, and a row's fields come from one `ghostty_render_state_row_get_multi` call. Scrollback is read in batches within one `feed` call and always before a sequence that can change it or the active screen; a size the program changed (DECCOLM) is put back; the library stores no kitty image and buffers no APC payload. XTVERSION answers `Console 0.1.0` |
-| Parser follower | `src/parse.rs` | Follows the DEC parser state as libghostty-vt implements it (8-bit C1 controls act inside sequences and SOS/PM/APC strings, are data at ground and in OSC/DCS data; switch off for `alacritty_terminal`). The adapter finds ED 2/ED 3 with it, the backend the sequences that change the scrollback |
-| Adapter | `src/emulator.rs` | `Emulator<S>`: feed in order (in slices of up to 64 KiB, split only around ED 2/ED 3); output as logical lines with style runs; `Cleared` markers for ED 2/ED 3 on the primary screen; `finish_run` (leaves the alternate screen, outputs the primary rows, resets protection, origin mode, margins and scroll region, clears, checks the screen is blank; modes, pen, character sets, keyboard stack kept); screen updates with changed rows, held during DEC 2026; feeding bounded by rows and bytes; lines split at 64 KiB, also within one row |
+| Parser follower | `src/parse.rs` | Follows the DEC parser state as libghostty-vt implements it (8-bit C1 controls act inside sequences and SOS/PM/APC strings, are data at ground and in OSC/DCS data), with a `ParserDialect` per library for what differs in vte (no 8-bit controls; `CSI … J` parameter rules). The adapter finds ED 2/ED 3 with it, the backend the sequences that change the scrollback and DECCOLM |
+| Adapter | `src/emulator.rs` | `Emulator<S>`: feed in order (in slices of up to 64 KiB, split only around ED 2/ED 3); output as logical lines with style runs; `Cleared` markers for ED 2/ED 3 on the primary screen; `finish_run` (leaves the alternate screen, outputs the primary rows, resets protection, origin mode, margins, scroll region, and the active display, clears, checks the screen is blank; modes, pen, character sets, keyboard stack kept); screen updates with changed rows, held during DEC 2026; feeding bounded by rows and bytes; lines split at 64 KiB, also within one row |
 | Reply filter | `src/replies.rs` | Allow-list of reply shapes (CPR, DSR, DA1/2/3, DECRQM, kitty flags, numeric size reports, XTVERSION). Drops every OSC reply, DECRQSS, XTGETTCAP, ENQ answerback |
-| Suite | `src/conformance.rs` | 66 cases through the adapter, run for both libraries; property tests |
+| Suite | `src/conformance.rs` | 70 cases through the adapter, run for both libraries; property tests |
 | Measurements | `examples/vt_bench.rs` | Memory, throughput, screen-update cost through the adapter, plus one diagnostic (the backend alone) |
 
 The pre-existing `VtScreen` API, which `console-blocks`, `console-mux`, and `consoled` use, is
@@ -75,7 +75,7 @@ Zig's build caches are deleted after the build). SHA-256 values: the release `SH
 
 ## Conformance (spec §15.1)
 
-Same 66 cases for both libraries, all through `Emulator`. A library lists the cases it is known
+Same 70 cases for both libraries, all through `Emulator`. A library lists the cases it is known
 to fail; the tests assert exactly those fail.
 
 | Failing case | `alacritty_terminal` | libghostty-vt |
@@ -85,7 +85,7 @@ to fail; the tests assert exactly those fail.
 | `reflow_keeps_rows_on_screen` | FAIL: narrowing scrolls rows off although blank rows are free | pass |
 | `replies_that_are_answered` | FAIL: XTVERSION not implemented | pass |
 | `mouse_modes` | pass | FAIL: resetting 1003 leaves 1002 on (xterm: off) |
-| **Total** | **62 of 66** | **65 of 66** |
+| **Total** | **66 of 70** | **69 of 70** |
 
 New or changed against the earlier suite (M0-03, spec v1.2): output as logical lines
 (`output_lines_in_order`, `wrapped_line_leaves_as_one_line`, `long_lines_are_output_in_parts`,
@@ -410,6 +410,21 @@ wall-clock SGR numbers moved by +3 to +6 %, within the host spread. Not done thi
 optimisation was asked for): one shared pass instead of two, and a fast path over parameter
 bytes. The row conversion is the next 17 %.
 
+## Round 5: follow-ups of the re-review (2026-11-16)
+
+The re-review (APPROVE_WITH_FOLLOWUPS) asked for five things; each fix has a test.
+
+| # | Finding | Fix | Test |
+|---|---|---|---|
+| 1 | `CSI 1 $ }` (DECSASD: the status line is the active display) makes libghostty-vt discard printed text until RIS or DECSTR; the clear after a run did not undo it, so one program blanked every later run | `CSI 0 $ }` in the clear after a run | `finish_run_returns_to_the_main_display` (without the fix the next run's text is discarded: `Terminal.print` returns early off the main display; not run without the fix); `CSI 1 $ }` and `CSI 0 $ }` in the random streams, which check the blank screen after every run |
+| 2 | Rows dropped around ED 2 when control characters sit inside the sequence (`ESC [ 2 LF LF J`): the rows the line feeds scrolled were dropped with the erased ones | the sequence without its final byte is fed and collected first, then the final byte with the erase | `controls_inside_an_erase_keep_their_rows` (output `l0`, `l1`, then the marker) |
+| 3a | Clear markers did not follow the libraries' parameter rules | `VtScreen::PARSER` (`ParserDialect`, replacing round 4's `EIGHT_BIT_CONTROLS`): libghostty-vt reads exactly one parameter (`CSI 3;J` is ED 3, a trailing `;` adds none; `CSI 3;5J`, `CSI ;3J`, and `:` are no erase) and `CSI ? Ps J`; vte reads the first parameter (`CSI 3;5J` is ED 3) and no `?` | `erase_markers_follow_the_librarys_parameter_rules` (for ED 2 variants: a marker exactly when the screen was erased; ED 3 variants per dialect); unit tests of both dialects |
+| 3b | DECCOLM's erase was not marked | the backends report it (`VtScreen::take_display_erased`) and return right after the sequence, so the marker lands before the rows of the text after it. libghostty-vt: recognised from the followed parameters (mode 3 while mode 40 allows it, in parameter order, also across writes); `alacritty_terminal`: its `ColumnMode` handler (it clears without resizing) | `deccolm_erase_is_marked`; unit tests; the property test found the first, byte-based version missing a DECCOLM split across writes |
+| 4 | Replay the Linux case under Valgrind memcheck with the fresh render state off | `cargo xtask vt --memcheck "<filters>"`; a test-only switch (`CONSOLE_VT_TEST_ROUND4_RESIZE`) restores round 4's resize behaviour | see below |
+| 5 | Decisions | see "Spec points" 4 and "Limits" | — |
+
+MEMCHECK_RESULT
+
 ## Spec points (lead decisions, 2026-11-15)
 
 1. §5.3: rows ED 2 erases are not output; `Cleared` is recorded ("affects only the run's
@@ -418,12 +433,18 @@ bytes. The row conversion is the next 17 %.
    defaults needs a host-protocol change and is a later work package.
 3. §5.7 asks for "a way to obtain rows as they leave the screen": neither library has one; both
    backends read and empty the library's scrollback.
+4. §5.3, the pen (lead decision, round 5): it persists across runs, as the spec says. A run that
+   ends with a background colour set leaves the cells the clear erases in that colour; such
+   coloured blank cells are accepted, and they count as blank in the check after a run.
 
 ## Limits of this spike
 
 - macOS not built or run. Linux x86_64: library cross-built and compile-checked, not run.
 - Linux profile in instructions (callgrind), not time: `perf` is not available to the builder's
   user.
+- §13.5 gap, diagnostics only: `--profile-sgr` and `--memcheck` fetch Valgrind (and `libc6-dbg`)
+  from the builder's apt sources at whatever version they hold; these packages are not pinned or
+  checked against a SHA-256. No build or test result depends on them.
 - vttest and esctest not run (they need a PTY harness).
 - Throughput and update costs were taken while other agents built on the machine; no release
   build (not allowed); pairs show the run-to-run spread.
@@ -440,7 +461,7 @@ bytes. The row conversion is the next 17 %.
 **Use libghostty-vt 1.0.1 behind `console-terminal`, through Console's own binding, built by
 `cargo xtask vt`; remove `alacritty_terminal` once the lead confirms after Linux.**
 
-Why: it meets §5.7's grapheme-clustering requirement; more of the suite passes (65 vs 62, on
+Why: it meets §5.7's grapheme-clustering requirement; more of the suite passes (69 vs 66, on
 Windows and Linux arm64) with
 no library defect found; memory per instance is an order of magnitude lower; its parser is about
 9× faster and its dirty rows make live-screen updates cheap; the build is one pinned, verified,
@@ -457,4 +478,4 @@ one module (38 in production code, each with its SAFETY comment), reviewed once
 (APPROVE_WITH_FOLLOWUPS, follow-ups done in round 4).
 
 If Linux shows a blocker, the fallback stays `alacritty_terminal` (D-03), which still builds and
-passes 62 of 66 behind the same adapter.
+passes 66 of 70 behind the same adapter.
