@@ -15,9 +15,14 @@ routine work, 2–3 agents at a time, small fix rounds without full re-review. N
    Linux arm64 and Windows, clippy clean, console-terminal 230/230 each; main on Linux
    2,074/2,075 (only deferred console-wsl). D-03 decided: libghostty-vt. Open: memcheck replay
    of the unexplained Linux seed (round 5 item 4); remove `alacritty_terminal` (Sonnet WP).
-2. Spike H (M0-10) **dispatched 2026-11-17** (human resets usage before 100 %); it also adds a
-   `remote run` direct-nextest option for Windows survival tests. If interrupted: its branch
-   `worktree-agent-ab12f5a0b95a2c52f` holds committed work; resume it.
+2. Spike H (M0-10) dispatched 2026-11-17; code written (console-session engine, console-host,
+   tests, `remote run --direct-nextest [--prepare]`) but BLOCKED before its first EC2 run (SSO
+   expired). Lead decisions for its resumption: the daemon side (`Link`, `HostConnection`,
+   `spawn_host`, registry) moves into `apps/consoled` (§14.2: consoled must not reach
+   console-session); fix `procenv`'s `CONSOLE_SESSION_ID` → `CONSOLE_KERNEL_SESSION_ID`
+   (§6.7); a host-endpoint name type in console-platform; dev-dependency on integration-tests
+   helpers allowed; "cleared here" in `output` → C-2.1 candidate (with `KernelSession::restore`).
+   Branch `worktree-agent-ab12f5a0b95a2c52f`.
 3. Spike E part 1 follow-up: kernel contract suite through pinned and in-box ConPTY (needs this
    PC for the pinned build; keep it small for memory).
 4. Infra follow-ups (one Sonnet WP): pinned ConPTY in the Windows image; a `remote run` mode
