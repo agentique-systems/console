@@ -3,13 +3,10 @@
 Date: 2026-11-17 · WP M0-10 · Spec: §2.2, §5.2–§5.5, §6.1–§6.3, §6.5–§6.8, §7.1, §10.2,
 §10.3, §12.2, §12.4, §13.5, §14.1–§14.2, §16 F-013, §19.1 D-04, §19.2 Spike H, §1.5 M-03/M-04/M-09.
 
-**Status: built, not yet run.** The AWS SSO session of profile `agentique-lab` expired before
-the first EC2 run (`remote run` stopped with "the AWS SSO session … has expired"); per
-COMMON.md nothing was retried and no login was attempted. This PC may not build these crates
-(brief, "Facts added on 2026-11-17"), so **nothing below has been compiled or run except the
-`xtask` change** (one local build through the build slot, as the brief allows). Every
-measurement is **pending**; Windows and Linux are both "pending" in the sense of spec §13.1
-rule 6.
+**Status: run on EC2, Windows Server (x86_64, in-box ConPTY) and Linux arm64 (Graviton), as the
+builders' standard user, debug builds.** Nothing here was built or run on the local PC (brief,
+"Facts added on 2026-11-17"); the local PC ran `cargo fmt --all --check` and the one `xtask`
+build. macOS: compiles only (§13.1 rule 6).
 
 ## What was built
 
@@ -22,9 +19,9 @@ rule 6.
 | Daemon side | `apps/consoled/src/hosts/` | `Link` (sans I/O): answers `hello`, checks `status`, `ReliableReceiver`, output window, input credit and sequence; `HostConnection` (async); `spawn_host` (detached, `spawn_detached`); `discover` (the registry reader). The engine's and the host's tests use it as their daemon; consoled does not depend on the engine (§14.2). |
 | Kernel environment | `crates/console-platform/src/procenv/mod.rs` | `session_environment` sets `CONSOLE_KERNEL_SESSION_ID` (§6.7), no longer v1's `CONSOLE_SESSION_ID`. |
 | Session host | `apps/console-host` | The process: binds its endpoint (first instance), registers, serves one daemon at a time (a new connection replaces the old), owns the kernel's PTY and containment (`console-pty`: ConPTY + Job Object; POSIX session and process group), reader/writer/waiter threads (no polling), stops reading the PTY when the engine takes no output, exits when the session ended and everything is acknowledged. `--foreground` for a debugger. No `cfg(windows)`/`cfg(unix)`. |
-| Remote option | `xtask/src/remote/{run,scripts}.rs` | `remote run --direct-nextest [--prepare "<cargo args>"] -- nextest run …` runs `cargo-nextest` directly (Windows `cargo-nextest.exe nextest run …`; Linux the same), outside cargo's kill-on-close job; `--prepare` runs one cargo command first (for `xtask vt`). Quoted like the existing path; unit tests added. |
+| Remote option | `xtask/src/remote/{run,scripts}.rs` | `remote run --direct-nextest [--prepare "<cargo args>"] -- nextest run …` runs `cargo-nextest` directly (Windows `cargo-nextest.exe nextest run …`; Linux the same), outside cargo's kill-on-close job; `--prepare` runs one cargo command first (for `xtask vt`, or clippy). Unit tests added. |
 
-## Tests (written; pending their first run)
+## Tests
 
 * **Engine** (`crates/console-session/src/engine_tests.rs`): a deterministic world of one engine,
   one daemon `Link` at a time, and a fake PTY, with in-memory queues that a reconnect empties.
@@ -34,11 +31,13 @@ rule 6.
   window; screens only while watched, a reset first on every connection; DEC 2026 holds the
   screen until 150 ms; input written once and in order with credit always returned; a new
   input window waits for input of the old connection; bracketed paste; ending before and after
-  launch; `submit_run` repeat ignored; bad acknowledgements; resize. **Property test**: random
-  interleavings of feeds, deliveries, acks, credit returns, input (with repeated sequence
-  numbers), resizes, watches, and reconnects at any point (resuming from what was acknowledged
-  or from everything stored): every line once and in order, input at most once and in order,
-  credit and budget never exceeded, screens only while watched.
+  launch; `submit_run` repeat ignored; bad acknowledgements; resize. **Property test** (48
+  cases): random interleavings of feeds, deliveries, acks, credit returns, input (with repeated
+  sequence numbers), resizes, watches, and reconnects at any point (resuming from what was
+  acknowledged or from everything stored): every line once and in order, input at most once
+  and in order of its sequence numbers, credit and budget never exceeded, screens only while
+  watched. Its one failure so far was in the model, not the engine; the seed is kept in
+  `proptest-regressions/engine_tests.txt`.
 * **Host binary** (`apps/console-host/tests/host.rs`): a Raw kernel's life and exit (300 lines,
   exit code 3, registration removed); a daemon that dies with stored-but-unacknowledged lines
   is replaced by one that resumes and ends with exactly 20,000 lines; paste reaches the kernel,
@@ -59,54 +58,92 @@ host". It must be accepted at 1.0. A daemon that serves only 2.0 must be refused
 
 A test daemon (the test binary re-executed in role `daemon`) starts in a kill-on-close job
 **with** breakaway (Windows) or in its own process group (POSIX), waits for `go`, starts 20 hosts
-with `spawn_host` (`spawn_detached`), launches a flooding kernel in each (numbered lines as fast
-as the terminal takes them), and stores every line before it acknowledges it (its store persists
-the acknowledged sequence number with the data, as host.md requires). When every kernel has
-delivered 2,000 lines it reports; two seconds later the test kills it the hard way (closes the
-job; or SIGHUP then SIGKILL to the group), waits three seconds, and then, as the new daemon:
-finds every host through the registry; resumes each from the dead daemon's store; receives
-everything the host held (asserted ≤ 8 MB + one feed: the kernel blocked) and 2,000 new lines
-(the kernel kept running); checks every line once and in order (counters from 0, and resent
-lines identical to stored ones); checks that screens resume with a reset after `watch_screen`;
-kills each kernel and waits for each host to exit. On Windows inside cargo's job the start is
-refused with `BreakawayRefused` and the test prints SKIP; it needs `--direct-nextest`.
+with `spawn_host` (`spawn_detached`), then launches a flooding kernel in each (numbered lines as
+fast as the terminal takes them), and stores every line before it acknowledges it (its store
+persists the acknowledged sequence number with the data, as host.md requires). When every
+kernel has delivered 2,000 lines it reports; two seconds later the test kills it the hard way
+(closes the job; or SIGHUP then SIGKILL to the group), waits three seconds, and then, as the new
+daemon: finds every host through the registry; resumes each from the dead daemon's store;
+receives everything the host held (asserted ≤ 8 MB + one feed: the kernel blocked) and 2,000
+new lines (the kernel kept running); checks every line once and in order (counters from 0, and
+resent lines identical to stored ones); checks that screens resume with a reset after
+`watch_screen`; kills each kernel and waits for each host to exit. On Windows inside cargo's
+job the start is refused with `BreakawayRefused` and the test prints SKIP; it needs
+`--direct-nextest`. The light detachment test in `host.rs` does the same for one host started
+from a launcher in a kill-on-close job (Windows) or a process group that is killed (POSIX).
 
-## Measurements
+## Results
 
-All pending. Each is printed by `tests/load.rs` as `MEASURE <name> …` (n, p50, p95, max).
+WINDOWS_RESULTS
 
-| Measurement | Windows (EC2, in-box ConPTY) | Linux arm64 (EC2) | Backend |
-|---|---|---|---|
-| Survival: 20 busy hosts, daemon killed, resume, no loss/duplicate | pending | pending | libghostty-vt |
-| Detachment from a kill-on-close job / killed process group | pending | pending | both |
-| Version skew (2.0+1.0 daemon accepts 1.0 host; 2.0-only refused) | pending | pending | default |
-| Hop: input sent → bytes written (in-process host), p50/p95 | pending | pending | libghostty-vt |
-| Hop: bytes read → screen update received, p50/p95 | pending | pending | libghostty-vt |
-| Hop: Console share (sum of both), p50/p95 vs M-04 ≤ 1 ms | pending | pending | libghostty-vt |
-| End to end through the host process (includes the terminal's echo) | pending | pending | libghostty-vt |
-| Memory per idle host (working set / RSS), without and with an idle `cmd`/`bash` | pending | pending | both |
-| Start-up: spawn → registered → listening → kernel running (child, detached) | pending | pending | libghostty-vt |
-| Idle CPU over 10 s; context switches per second (Linux) / cycles (Windows) | pending | pending | libghostty-vt |
+### Linux arm64 (EC2 c6g.4xlarge, Ubuntu 24.04, `runner`, debug build)
 
-The Windows EC2 image has only the in-box ConPTY (brief): the host falls back to it with a
-warning in its log (`PtyBackend::os_builtin`), so every Windows number will be in-box ConPTY.
+| What | Result | Backend |
+|---|---|---|
+| Survival: 20 busy hosts, daemon killed, resume, no loss or duplicate | **pass** (run 20261117-223831-d3a6 at e93a686; LINUX_SURVIVAL_RUN) | libghostty-vt |
+| Detachment (host outlives a killed process group) | **pass** (`host.rs`, run 20261117-222506-4167 at 930cfbb) | default |
+| Version skew (2.0+1.0 daemon accepts the 1.0 host; 2.0-only refused, host serves on) | **pass** (same run) | default |
+| Hop: input sent → bytes written (in-process host) | p50 0.083 ms, p95 0.103 ms | libghostty-vt |
+| Hop: bytes read → screen update received | p50 0.135 ms, p95 0.170 ms | libghostty-vt |
+| **Console share** (sum of both hops) vs M-04 p95 ≤ 1 ms | **p50 0.218 ms, p95 0.269 ms**, max 0.386 ms | libghostty-vt |
+| Console share, default backend (alacritty_terminal) | p50 0.308 ms, p95 0.351 ms | default |
+| The terminal's own echo (written → read; not Console's) | p50 0.015 ms, p95 0.019 ms | — |
+| End to end through the real host process (includes the echo) | p50 0.217 ms, p95 0.267 ms | libghostty-vt |
+| Memory: host without a kernel (RSS) | 4,704 KiB, 2 threads, 11 fds | libghostty-vt |
+| Memory: host with an idle `bash` (host RSS only) | 7,312 KiB, 6 threads | libghostty-vt |
+| Memory, default backend: without / with idle `bash` | 4,504 KiB / 4,920 KiB | default |
+| Idle: host's context switches over 10 s with an idle `bash` | 0.00 per second (both backends) | both |
+| Start-up, child: spawn → registered / listening / kernel running | p50 4.5 / 4.9 / 8.5 ms; p95 6.5 / 7.0 / 10.5 ms | libghostty-vt |
+| Start-up, detached (`spawn_detached`) | p50 4.9 / 6.5 / 10.2 ms; p95 7.0 / 7.4 / 11.2 ms | libghostty-vt |
+| Survival: reconnect → `status` per host | LINUX_RECONNECT | libghostty-vt |
+| Survival: bytes a host held while no daemon was connected | LINUX_BACKLOG | libghostty-vt |
+| Survival: lines the killed daemon had stored per kernel (~2 s of flooding) | LINUX_STORED | libghostty-vt |
 
-### Commands to run (once AWS works again)
+Hop: 195 typed characters (`a`, in lines of 39, each line ended by an unmeasured Enter) into a
+Raw kernel that reads lines, so the terminal echoes what is typed; 80×24, screen watched; a
+sample ends when a screen update shows the cursor moved. "In-process" runs `console_host::run` on a thread of the test so that one clock sees
+the host's `hop` trace events and the daemon side; the end-to-end figure uses the real binary.
+Idle: Linux has no per-process CPU time worth quoting at 10 s granularity, so it is context
+switches (`/proc/<pid>/status`); M-09 asks for no timer wakeups above 1 Hz, and the host has
+none (all its threads block). The measurement window is 10 s, not M-09's 10 minutes (accepted
+deviation).
 
-```
-# gates, default backend
-xtask remote run --os linux-arm64 --wp M0-10 -- clippy -p console-session -p console-host -p xtask --all-targets --features console-host/load-tests -- -D warnings
-xtask remote run --os windows     --wp M0-10 -- clippy -p console-session -p console-host -p xtask --all-targets --features console-host/load-tests -- -D warnings
-xtask remote run --os linux-arm64 --wp M0-10 -- nextest run -p console-session -p console-host -p xtask -p console-platform -p console-pty -p console-terminal -p console-protocol
-xtask remote run --os linux-arm64 --wp M0-10 -- check -p console-session -p console-host --target x86_64-unknown-linux-gnu
-xtask remote run --os linux-arm64 --wp M0-10 -- check -p console-session -p console-host --target aarch64-apple-darwin
-# Windows outside cargo's job (detachment, survival), with libghostty-vt (built xtask copy)
-xtask-m0-10 remote run --os windows --wp M0-10 --direct-nextest --prepare "xtask vt" -- nextest run -p console-session -p console-host --features console-host/load-tests,console-host/ghostty --no-capture
-# Linux measurements and survival with libghostty-vt
-xtask remote run --os linux-arm64 --wp M0-10 -- xtask vt --then "nextest run -p console-session -p console-host --features console-host/load-tests,console-host/ghostty --no-capture"
-# memory per host with the default backend, for comparison
-xtask remote run --os linux-arm64 --wp M0-10 -- nextest run -p console-host --features load-tests --no-capture -E test(memory_and_idle)
-```
+### Gates
+
+| Gate | Result |
+|---|---|
+| `cargo fmt --all --check` (local) | pass |
+| Linux clippy `-D warnings`, nextest | GATES_LINUX |
+| Windows clippy `-D warnings`, nextest (`--direct-nextest`) | GATES_WINDOWS |
+| `check --target x86_64-unknown-linux-gnu --target aarch64-apple-darwin` (Linux builder) | GATES_CHECK |
+
+Clippy covers `console-session`, `console-host` (with `load-tests`), `consoled`,
+`console-platform`, and the other direct dependents of `console-platform` (`console-client`,
+`console-store`). `xtask` is tested but not linted: clippy on it fails on `main` already
+(`hygiene/policy.rs`: variant `Lines` never constructed; `deps.rs:504`, `policy.rs:1216`: for
+loop over a single element; run 20261117-215943-7bba at 31db423), none of it in files this
+package touched.
+
+## Findings
+
+1. **Raw runs get no `run_finished`**: the domain forbids it for Raw; the run ends with the
+   kernel, so the daemon ends it on `kernel_exited`.
+2. **Input credit must reach the daemon side on its own**: a host returns input credit while no
+   event is due; `consoled::hosts` surfaces it as `FromHost::InputCredit` (the detachment test
+   hung on its second paste before that).
+3. **A host without a daemon holds little**: reading stops once anything reliable is unsent, so
+   a host whose daemon died holds what was in flight plus one emulator feed (LINUX_BACKLOG on
+   Linux), far below the 8 MB budget, and its kernel blocks on a full PTY within seconds.
+4. **Tests of detached processes leave them behind when the test runner kills the test** (its
+   timeout): the hosts are detached by design. On a reused Windows builder they then lock
+   `console_host.exe` for the next run in that slot (`LNK1104`, run 20261117-225722-bb72; the
+   builder powered off after 20 idle minutes and the next run got a fresh one). The survival test
+   now bounds its first wait (60 s) and, on failure, ends every registered host before it
+   panics, and the load runs use nextest's `ci` profile (180 s).
+5. **Windows needs `--direct-nextest` for detachment tests**: inside cargo's kill-on-close job
+   breakaway is refused (`BreakawayRefused`), so the tests print SKIP there.
+6. **First start-ups on a fresh Windows builder are slow** (see the Windows table: the p95 of ten
+   start-ups is one early outlier); the steady-state start is tens of milliseconds.
 
 ## Design choices (inside the brief; listed for review)
 
@@ -119,9 +156,9 @@ xtask remote run --os linux-arm64 --wp M0-10 -- nextest run -p console-host --fe
    while DEC 2026 is open, up to 150 ms; a new `watch_screen` supersedes parts of an older
    update and starts with a reset built from the whole screen.
 3. **Raw level only**: `launch` hands over the run; `run_started` follows the spawn; no
-   `run_finished` (the domain forbids it for Raw: the run ends with the kernel); `kernel_exited`
-   is sent once the output has ended *and* the exit is known. `submit_run` repeating the raw run
-   is ignored; any other is a protocol error. Full/Prompt `launch` → `spawn_failed(Other)`.
+   `run_finished`; `kernel_exited` is sent once the output has ended *and* the exit is known.
+   `submit_run` repeating the raw run is ignored; any other is a protocol error. Full/Prompt
+   `launch` → `spawn_failed(Other)`.
 4. **Input credit across connections**: a new connection's input window opens only when input
    of earlier connections has been written (host.md "Reconnect").
 5. **One daemon at a time**: a new connection replaces the current one.
@@ -133,12 +170,4 @@ xtask remote run --os linux-arm64 --wp M0-10 -- nextest run -p console-host --fe
 
 ## Proposed decision
 
-**Not yet decidable on evidence.** The proposal for the lead, conditional on the pending runs:
-adopt D-04 (one host process per kernel session) if, on both Windows and Linux arm64, (a) the
-survival test passes for 20 busy hosts with the daemon killed by job or process-group
-teardown, (b) the Console share of the hop is within M-04 (p95 ≤ 1 ms), and (c) an idle host
-with libghostty-vt stays within a few MiB of working set. Earlier evidence suggests (b) and (c)
-will hold (v1: a named-pipe keypress echo hop p95 28–32 µs, salvage §8.4; Spike V: an 80×24
-libghostty-vt instance +17 to +172 KiB), but it is not this design's evidence. If (b) or (c)
-fails, the engine already runs in-process (the hop test runs `console_host::run` on a thread),
-so the fallback of §6.3 needs no new engine.
+PROPOSED_DECISION
