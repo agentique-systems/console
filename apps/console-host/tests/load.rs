@@ -181,6 +181,8 @@ fn test_daemon() -> i32 {
     };
     let result: anyhow::Result<()> = runtime().block_on(async {
         let (reports_tx, mut reports) = tokio::sync::mpsc::unbounded_channel();
+        // Hosts that delivered enough lines; an early host may report while a later one starts.
+        let mut seen = BTreeSet::new();
         for index in 0..hosts {
             let kernel_session = KernelSessionId::new();
             let started = Instant::now();
@@ -217,14 +219,16 @@ fn test_daemon() -> i32 {
                     Some(Report::Started(started_session)) if started_session == kernel_session => {
                         break;
                     }
-                    Some(_) => {}
+                    Some(Report::Flowing(flowing_session)) => {
+                        seen.insert(flowing_session);
+                    }
+                    Some(Report::Started(_)) => {}
                     None => anyhow::bail!("the reports ended"),
                 }
             }
             let running = started.elapsed();
             say(format!("host {kernel_session} {:.3} {:.3}", millis(listening), millis(running)));
         }
-        let mut seen = BTreeSet::new();
         while seen.len() < hosts {
             match reports.recv().await {
                 Some(Report::Flowing(kernel_session)) => {
@@ -340,6 +344,7 @@ fn twenty_busy_hosts_survive_their_daemon_and_resume_without_loss() {
     assert_eq!(sessions.len(), hosts_wanted);
     report("survival.start_listening_ms_under_load", &mut listening);
     report("survival.start_running_ms_under_load", &mut running);
+    eprintln!("survival: {} hosts flowing", sessions.len());
 
     // Let every kernel flood for a while, then kill the daemon the hard way.
     std::thread::sleep(Duration::from_secs(2));
@@ -356,6 +361,7 @@ fn twenty_busy_hosts_survive_their_daemon_and_resume_without_loss() {
     // The hosts fill their windows and their kernels block.
     std::thread::sleep(Duration::from_secs(3));
 
+    eprintln!("survival: the daemon was killed; reconnecting");
     let registered: BTreeSet<KernelSessionId> = discover(&registry)
         .unwrap()
         .into_iter()
@@ -404,6 +410,7 @@ fn twenty_busy_hosts_survive_their_daemon_and_resume_without_loss() {
             daemon.until(STEP, |daemon| daemon.exit.is_some()).await.unwrap();
             daemon.until_closed(STEP).await.unwrap();
             cleanup.hosts.remove(&session);
+            eprintln!("survival: host {index} resumed, checked, and ended");
             wait_until_gone(session, &identity, STEP).await.unwrap();
         }
     });
