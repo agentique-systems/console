@@ -314,14 +314,34 @@ fn twenty_busy_hosts_survive_their_daemon_and_resume_without_loss() {
     }
     let mut daemon_in = daemon.0.stdin.take().unwrap();
     writeln!(daemon_in, "go").unwrap();
-    let mut daemon_out = BufReader::new(daemon.0.stdout.take().unwrap());
+    // The daemon's reports, read on a thread so that waiting for them has a deadline: a test
+    // that runs into the test runner's timeout is killed without ending its detached hosts.
+    let daemon_out = BufReader::new(daemon.0.stdout.take().unwrap());
+    let (reports_tx, reports) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in daemon_out.lines() {
+            let Ok(line) = line else { break };
+            let Some(report) = line.strip_prefix("@@ ") else { continue };
+            if reports_tx.send(report.to_owned()).is_err() {
+                break;
+            }
+        }
+    });
+    let deadline = Instant::now() + STEP;
 
     let mut sessions = Vec::new();
     let (mut listening, mut running) = (Vec::new(), Vec::new());
     let flowing_since = loop {
-        let mut line = String::new();
-        assert!(daemon_out.read_line(&mut line).unwrap() > 0, "the test daemon ended");
-        let Some(report) = line.trim_end().strip_prefix("@@ ") else { continue };
+        let report = match reports.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            Ok(report) => report,
+            Err(error) => {
+                for registration in discover(&registry).unwrap_or_default() {
+                    cleanup.hosts.entry(registration.kernel_session).or_insert(0);
+                }
+                panic!("the test daemon ended, or not every host flowed within {STEP:?}: {error}");
+            }
+        };
         let words: Vec<&str> = report.split(' ').collect();
         match words.as_slice() {
             ["refused"] => {
