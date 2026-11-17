@@ -104,7 +104,7 @@ fn a_host_runs_a_raw_kernel_and_exits_once_everything_is_acknowledged() {
     let channel = unique_channel("run");
     let kernel_session = KernelSessionId::new();
     let mut host = start_host_child(&registry, &channel, kernel_session, &dir.path().join("h.log"));
-    let identity = identity(&channel);
+    let identity = common::identity(&channel);
     runtime().block_on(async {
         let mut daemon = Daemon::connect(kernel_session, &identity, 0, Vec::new()).await.unwrap();
         let status = daemon.status();
@@ -136,7 +136,7 @@ fn a_new_daemon_resumes_from_its_store_without_a_lost_or_repeated_line() {
     let channel = unique_channel("resume");
     let kernel_session = KernelSessionId::new();
     let mut host = start_host_child(&registry, &channel, kernel_session, &dir.path().join("h.log"));
-    let identity = identity(&channel);
+    let identity = common::identity(&channel);
     runtime().block_on(async {
         let mut first = Daemon::connect(kernel_session, &identity, 0, Vec::new()).await.unwrap();
         let run = first
@@ -172,7 +172,7 @@ fn input_reaches_the_kernel_and_kill_ends_it() {
     let channel = unique_channel("input");
     let kernel_session = KernelSessionId::new();
     let mut host = start_host_child(&registry, &channel, kernel_session, &dir.path().join("h.log"));
-    let identity = identity(&channel);
+    let identity = common::identity(&channel);
     runtime().block_on(async {
         let mut daemon = Daemon::connect(kernel_session, &identity, 0, Vec::new()).await.unwrap();
         let run = daemon.launch(kernel_launch("echo", &[])).await.unwrap();
@@ -212,7 +212,7 @@ fn a_kernel_that_cannot_start_is_reported_and_the_host_exits() {
     let channel = unique_channel("fail");
     let kernel_session = KernelSessionId::new();
     let mut host = start_host_child(&registry, &channel, kernel_session, &dir.path().join("h.log"));
-    let identity = identity(&channel);
+    let identity = common::identity(&channel);
     let missing = dir.path().join("no-such-program");
     runtime().block_on(async {
         let mut daemon = Daemon::connect(kernel_session, &identity, 0, Vec::new()).await.unwrap();
@@ -232,7 +232,7 @@ fn a_session_ended_before_launch_ends_the_host() {
     let channel = unique_channel("early");
     let kernel_session = KernelSessionId::new();
     let mut host = start_host_child(&registry, &channel, kernel_session, &dir.path().join("h.log"));
-    let identity = identity(&channel);
+    let identity = common::identity(&channel);
     runtime().block_on(async {
         let mut daemon = Daemon::connect(kernel_session, &identity, 0, Vec::new()).await.unwrap();
         daemon.conn.send(&HostCommand::Terminate).await.unwrap();
@@ -251,7 +251,7 @@ fn a_second_host_for_one_kernel_session_is_refused() {
     let kernel_session = KernelSessionId::new();
     let mut first =
         start_host_child(&registry, &channel, kernel_session, &dir.path().join("1.log"));
-    let identity = identity(&channel);
+    let identity = common::identity(&channel);
     runtime().block_on(async {
         let mut daemon = Daemon::connect(kernel_session, &identity, 0, Vec::new()).await.unwrap();
         let mut second =
@@ -277,7 +277,7 @@ fn a_daemon_of_the_next_major_accepts_this_host_and_one_without_its_major_is_ref
     let kernel_session = KernelSessionId::new();
     let mut host = start_host_child(&registry, &channel, kernel_session, &dir.path().join("h.log"));
     let next = ProtocolVersion::new(host::CURRENT.major + 1, 0);
-    let current = identity(&channel);
+    let current = common::identity(&channel);
     let mut new_daemon = current.clone();
     new_daemon.supported = vec![next, host::CURRENT];
     let mut newer_only = current.clone();
@@ -311,7 +311,7 @@ fn a_host_outlives_the_job_or_process_group_of_its_launcher() {
     let registry = dir.path().join("hosts");
     let channel = unique_channel("detach");
     let kernel_session = KernelSessionId::new();
-    let identity = identity(&channel);
+    let identity = common::identity(&channel);
     let mut hosts = DetachedHosts::new(identity.clone());
 
     let mut command = Command::new(this_binary());

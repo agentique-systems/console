@@ -134,7 +134,7 @@ fn kernel_role(role: &str) -> Option<i32> {
                     return Some(1);
                 }
                 n += 1;
-                if n % 64 == 0 && out.flush().is_err() {
+                if n.is_multiple_of(64) && out.flush().is_err() {
                     return Some(1);
                 }
             }

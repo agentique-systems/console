@@ -174,7 +174,7 @@ fn test_daemon() -> i32 {
         var(DAEMON_CHANNEL).to_string_lossy().parse().expect("a channel");
     let number = |name: &str| var(name).to_string_lossy().parse::<usize>().expect("a number");
     let (hosts, flowing) = (number(DAEMON_HOSTS), number(DAEMON_FLOWING));
-    let identity = identity(&channel);
+    let identity = common::identity(&channel);
     let say = |line: String| {
         println!("@@ {line}");
         let _ = std::io::stdout().flush();
@@ -284,7 +284,7 @@ fn twenty_busy_hosts_survive_their_daemon_and_resume_without_loss() {
         std::fs::create_dir_all(path).unwrap();
     }
     let channel = unique_channel("survive");
-    let identity = identity(&channel);
+    let identity = common::identity(&channel);
     let mut cleanup = DetachedHosts::new(identity.clone());
 
     let mut command = Command::new(this_binary());
@@ -527,7 +527,7 @@ fn hop_cost_of_a_typed_character() {
     // In process: the host's loop on a thread of this process, so one clock sees every hop.
     let dir = private_dir();
     let channel = unique_channel("hop");
-    let identity = identity(&channel);
+    let identity = common::identity(&channel);
     let kernel_session = KernelSessionId::new();
     let options = HostOptions {
         channel: channel.clone(),
@@ -573,7 +573,7 @@ fn hop_cost_of_a_typed_character() {
     // The real binary, end to end (includes the terminal's own echo).
     let dir = private_dir();
     let channel = unique_channel("hop2");
-    let identity = identity(&channel);
+    let identity = common::identity(&channel);
     let kernel_session = KernelSessionId::new();
     let mut host = start_host_child(
         &dir.path().join("hosts"),
@@ -631,7 +631,7 @@ fn memory_and_idle_cost_of_a_host() {
     const IDLE: Duration = Duration::from_secs(10);
     let dir = private_dir();
     let channel = unique_channel("idle");
-    let identity = identity(&channel);
+    let identity = common::identity(&channel);
     let kernel_session = KernelSessionId::new();
     let mut host = start_host_child(
         &dir.path().join("hosts"),
@@ -705,7 +705,7 @@ fn start_up_time_of_a_host() {
     let dir = private_dir();
     let registry = dir.path().join("hosts");
     let channel = unique_channel("start");
-    let identity = identity(&channel);
+    let identity = common::identity(&channel);
     let (mut registered, mut listening, mut running) = (Vec::new(), Vec::new(), Vec::new());
     for index in 0..HOSTS {
         let kernel_session = KernelSessionId::new();
