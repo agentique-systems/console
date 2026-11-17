@@ -11,10 +11,11 @@ committed on its branch (e1b368a, 2c320d3; `V.md` edit uncommitted), the memchec
 (item 4) is missing. EC2 verified 2026-11-17 by the lead in **all regions: 0 instances, 0
 volumes, 0 spot requests, 0 Elastic IPs, 0 NAT gateways**; month to date $1.60 (1.1 %). Pace: the human asked about weekly Claude usage — prefer Sonnet for
 routine work, 2–3 agents at a time, small fix rounds without full re-review. Next, in order:
-1. Spike V (M0-05): resume the stopped agent to commit `V.md`, run the memcheck replay
-   (round 5 item 4) and the two EC2 gate runs; lead check; merge; then a Sonnet WP to remove
-   `alacritty_terminal` (D-03 decided: libghostty-vt).
-2. Dispatch Spike H (M0-10, brief ready) once V is merged.
+1. ~~Spike V~~ **merged** 2026-11-17 (65371cd) after the lead's EC2 gate runs at 466697e:
+   Linux arm64 and Windows, clippy clean, console-terminal 230/230 each; main on Linux
+   2,074/2,075 (only deferred console-wsl). D-03 decided: libghostty-vt. Open: memcheck replay
+   of the unexplained Linux seed (round 5 item 4); remove `alacritty_terminal` (Sonnet WP).
+2. Dispatch Spike H (M0-10, brief ready) — after the human's usage reset (long Opus job).
 3. Spike E part 1 follow-up: kernel contract suite through pinned and in-box ConPTY (needs this
    PC for the pinned build; keep it small for memory).
 4. Infra follow-ups (one Sonnet WP): pinned ConPTY in the Windows image; a `remote run` mode
