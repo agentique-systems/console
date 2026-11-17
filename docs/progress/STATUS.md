@@ -15,7 +15,9 @@ routine work, 2–3 agents at a time, small fix rounds without full re-review. N
    Linux arm64 and Windows, clippy clean, console-terminal 230/230 each; main on Linux
    2,074/2,075 (only deferred console-wsl). D-03 decided: libghostty-vt. Open: memcheck replay
    of the unexplained Linux seed (round 5 item 4); remove `alacritty_terminal` (Sonnet WP).
-2. Dispatch Spike H (M0-10, brief ready) — after the human's usage reset (long Opus job).
+2. Spike H (M0-10) **dispatched 2026-11-17** (human resets usage before 100 %); it also adds a
+   `remote run` direct-nextest option for Windows survival tests. If interrupted: its branch
+   `worktree-agent-ab12f5a0b95a2c52f` holds committed work; resume it.
 3. Spike E part 1 follow-up: kernel contract suite through pinned and in-box ConPTY (needs this
    PC for the pinned build; keep it small for memory).
 4. Infra follow-ups (one Sonnet WP): pinned ConPTY in the Windows image; a `remote run` mode
