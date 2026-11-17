@@ -154,7 +154,7 @@ deviation).
 |---|---|
 | `cargo fmt --all --check` (local) | pass |
 | Linux clippy `-D warnings`, nextest | **pass**: clippy clean; nextest 825 passed, 0 failed (run 20261117-230142-e9cb at d3c3d77) |
-| Windows clippy `-D warnings`, nextest (`--direct-nextest`) | GATES_WINDOWS |
+| Windows clippy `-D warnings`, nextest (`--direct-nextest`) | clippy clean; nextest 859 of 862 passed (run 20261117-233728-7ce7 at 2886705): the 2 known `procenv_windows` failures of batch logons (STATUS.md) and `consoled::daemon a_daemon_with_a_client_does_not_exit_idle` (the daemon process was still alive 4 s after logging "daemon stopped"), which passed in run 20261117-222508-a703 and in the rerun 20261117-234239-f6f7 (`-p consoled -p console-platform`: 435 of 437, only the 2 known). Nothing this package changed runs after that log line. |
 | `check --all-targets --target x86_64-unknown-linux-gnu --target aarch64-apple-darwin` (Linux builder) | **pass** for `console-session`, `console-host`, `consoled`, `console-platform`, `console-client` (run 20261117-230800-4d72 at 1964de6); `console-store` x86_64 pass (run 20261117-230800-7255); `console-store` for macOS is prevented by its C dependency: `libsqlite3-sys v0.40.0`: `cc: error: unrecognized command-line option '-mmacosx-version-min=11.0'` (run 20261117-230142-3786) |
 
 Clippy covers `console-session`, `console-host` (with `load-tests`), `consoled`,
