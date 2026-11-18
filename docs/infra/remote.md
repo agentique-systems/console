@@ -26,7 +26,8 @@ developer's PC. Everything is one Rust command (spec §13.5); the code is in `xt
   `cargo xtask remote ami build --os linux-arm64` (about 25 minutes) and
   `--os windows` (about 60 minutes, much of it the snapshot). Rebake after a change to the
   pins (`xtask/src/remote/pins.rs`, `crates/console-pty/src/pin.rs`,
-  `crates/console-terminal/vt_pin.rs`), the toolchain, or `Cargo.lock` (the dependency cache).
+  `crates/console-terminal/vt_pin.rs`) or the toolchain; a rebake after large `Cargo.lock`
+  changes keeps the dependency cache current (runs fetch only what it lacks).
 
 Run the tool from the checkout whose `HEAD` you want to build. While the build-slot bootstrap
 rule is in force, build xtask once with `pwsh scripts/cargo-slot.ps1 build -p xtask` and run a
