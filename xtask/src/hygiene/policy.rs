@@ -103,7 +103,12 @@ pub(crate) const OWNER_CONFIGURATION: &str = ".claude/";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Scope {
     /// The lines that contain one of these texts (compared exactly, letter case included).
-    /// Each text must name a line that holds an override.
+    /// Each text must name a line that holds an override. This is how a test that deliberately
+    /// runs PowerShell under a stricter policy is allowed (`docs/progress/wp/COMMON.md`).
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "the documented exception mechanism; no file needs it today")
+    )]
     Lines(&'static [&'static str]),
     /// The lines from a line that contains [`REGION_START`] to the next line that contains
     /// [`REGION_END`]. Each region must hold an override, and the file must have one. Only for
@@ -1213,13 +1218,11 @@ mod tests {
         // An allowed file is allowed only on its lines, and the rule's own source only in its
         // regions.
         let other_line = "x(\"-ExecutionPolicy\", \"Bypass\")\n";
-        for path in [POLICY_SOURCE] {
-            let found = check(path, other_line);
-            assert!(
-                found.iter().any(|v| v.detail == "execution-policy override `-ExecutionPolicy`"),
-                "{path}: {found:?}"
-            );
-        }
+        let found = check(POLICY_SOURCE, other_line);
+        assert!(
+            found.iter().any(|v| v.detail == "execution-policy override `-ExecutionPolicy`"),
+            "{POLICY_SOURCE}: {found:?}"
+        );
     }
 
     /// Rule 9 over a tree: source and script files are read, documents and the machine owner's

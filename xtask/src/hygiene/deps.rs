@@ -501,14 +501,8 @@ mod tests {
         edges.push(("some-helper", &["tokio"]));
         let found = run(&Graph::from_edges(MEMBERS, &edges));
         // The pure crates above console-domain are affected as well.
-        for subject in ["console-render"] {
-            let expected =
-                format!("{subject} must not depend on tokio ({subject} -> console-domain");
-            assert!(
-                found.iter().any(|v| v.contains(&expected)),
-                "missing {expected:?} in {found:#?}"
-            );
-        }
+        let expected = "console-render must not depend on tokio (console-render -> console-domain";
+        assert!(found.iter().any(|v| v.contains(expected)), "missing {expected:?} in {found:#?}");
         // console-protocol depends on console-domain, so it reaches tokio as well.
         let contract: Vec<&String> =
             found.iter().filter(|v| v.contains("domain and protocol crates")).collect();
