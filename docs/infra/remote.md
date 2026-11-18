@@ -65,7 +65,8 @@ cargo xtask remote run --os windows --desktop -- run -p console-ui --example gri
 `cargo xtask vt` build, in a developer cache that every job names with `CONSOLE_DEV_CACHE`
 (`C:\console-dev`, `/opt/console-dev`): the tests and `console-terminal`'s build script find them
 through the same lookup as on a developer's PC, and no run builds libghostty-vt
-(`--features ghostty` just works; `--prepare "xtask vt"` is no longer needed and does nothing).
+(`--features ghostty` just works; `--prepare "xtask vt"` is no longer needed: it finds the
+library built and builds nothing).
 The cache belongs to root/SYSTEM and is read-only for the build user, so `cargo xtask vt` for a
 target the image does not carry fails on a builder. Windows jobs set
 `CONSOLE_REQUIRE_PINNED_CONPTY=1`: the image has the pinned pair, so a pinned-ConPTY test that
