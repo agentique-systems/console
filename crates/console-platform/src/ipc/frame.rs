@@ -58,7 +58,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
     /// * [`IpcError::Frame`] — the frame exceeds the codec's limit or is not a valid message.
     ///
     /// Every error is fatal for the connection: the stream position is no longer trustworthy,
-    /// so the caller must drop it (ADR-010).
+    /// so the caller must drop it (ADR-107).
     ///
     /// Cancel safe when the wrapped stream's reads are (true for [`Connection`]): bytes that
     /// already arrived stay buffered for the next call.

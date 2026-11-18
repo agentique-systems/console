@@ -1,5 +1,5 @@
 //! Loading the ConPTY entry points: the pinned side-by-side `conpty.dll` by absolute path, or
-//! the in-box implementation in `kernel32.dll` (spec §5.3, §11.2, §13.2, ADR-015, ADR-018).
+//! the in-box implementation in `kernel32.dll` (spec §5.3, §11.2, §13.2, ADR-111, ADR-018).
 
 use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -34,7 +34,7 @@ pub enum ConptyBuild {
         dir: PathBuf,
     },
     /// The implementation that ships with Windows (`kernel32.dll` + `conhost.exe`): the
-    /// supported fallback with known limitations (spec §11.2, ADR-015).
+    /// supported fallback with known limitations (spec §11.2, ADR-111).
     Inbox,
 }
 
@@ -106,7 +106,7 @@ impl ConptyApi {
         }
 
         // SAFETY: the export names and signatures are those of `inc/conpty.h` in the pinned
-        // package (ADR-015); `module` is the library that was just loaded and is never freed.
+        // package (ADR-111); `module` is the library that was just loaded and is never freed.
         unsafe {
             Ok(ConptyApi {
                 build: ConptyBuild::Pinned { dir: dir.to_path_buf() },
@@ -193,7 +193,7 @@ impl ConptyApi {
     ///
     /// The in-box host of Windows 10 emits nothing at creation. It prefixes its first rendered
     /// frame with a clear-screen preamble instead, which cannot be told apart from the frame at
-    /// this level (ADR-015 "Known limitations").
+    /// this level (ADR-111 "Known limitations").
     pub fn startup_noise(&self) -> &'static [u8] {
         match &self.build {
             ConptyBuild::Pinned { .. } => pin::STARTUP_NOISE,

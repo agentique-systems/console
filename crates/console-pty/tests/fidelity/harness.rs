@@ -18,7 +18,7 @@ pub const TIMEOUT: Duration = Duration::from_secs(20);
 /// The two ConPTY builds every case runs against (spec §5.8 MUST 1 and 2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Which {
-    /// The pinned side-by-side pair (`console_pty::pin`, ADR-015).
+    /// The pinned side-by-side pair (`console_pty::pin`, ADR-111).
     Pinned,
     /// The ConPTY of the Windows build the test runs on.
     Inbox,

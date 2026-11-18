@@ -105,7 +105,7 @@ impl SpawnSpec {
 /// names a variant (spec §11.1 rule 4).
 #[derive(Debug, Clone)]
 pub enum PtyBackend {
-    /// ConPTY: the pinned side-by-side build, or the in-box one as a fallback (ADR-015).
+    /// ConPTY: the pinned side-by-side build, or the in-box one as a fallback (ADR-111).
     #[cfg(windows)]
     Conpty(crate::conpty::ConptyApi),
     /// A POSIX pseudoterminal: the master side here, the child in a session of its own with
@@ -119,7 +119,7 @@ impl PtyBackend {
     ///
     /// * **Windows:** the pinned ConPTY pair (spec §5.3 MUST 1), loaded by absolute path from
     ///   `<directory of the running executable>\conpty\<version>\<arch>\` (the install layout
-    ///   of ADR-015). Debug builds also look in the developer cache that `cargo xtask conpty`
+    ///   of ADR-111). Debug builds also look in the developer cache that `cargo xtask conpty`
     ///   fills; release builds never do (spec §13.2 "Windows DLL loading": the install
     ///   directory or System32 only). If the pair is not found this fails with
     ///   [`PtyError::BackendUnavailable`]: the in-box ConPTY loses and reorders sequences on
@@ -134,7 +134,7 @@ impl PtyBackend {
     /// * **Windows:** the in-box ConPTY (`kernel32.dll` + `conhost.exe`): the documented
     ///   fallback (spec §11.2). On Windows 10 it is a degraded mode: shell-integration markers
     ///   arrive ahead of their text or not at all, APC and DCS strings are printed as text, and
-    ///   its start-up output cannot be separated from the child's (ADR-015 "Known
+    ///   its start-up output cannot be separated from the child's (ADR-111 "Known
     ///   limitations"). A surface using it must say so; see [`is_degraded`](Self::is_degraded).
     /// * **Linux, macOS:** the same as [`native_default`](Self::native_default).
     pub fn os_builtin() -> Result<PtyBackend, PtyError> {
@@ -329,7 +329,7 @@ impl Pty {
     /// On Windows this fails with [`PtyError::Closed`] after [`terminate`](Self::terminate).
     /// The pinned console host asks for the cursor position (`CSI 6 n`) after every resize and
     /// holds the resize back for about half a second unless the terminal answers
-    /// (`CSI row ; col R`); that is the session layer's part (ADR-015).
+    /// (`CSI row ; col R`); that is the session layer's part (ADR-111).
     pub fn resize(&self, size: PtySize) -> Result<(), PtyError> {
         size.validate()?;
         self.inner.resize(size)
@@ -434,7 +434,7 @@ impl Pty {
 ///   taken for it.
 /// * On POSIX the end comes when the last process holding the terminal has gone. **On Windows
 ///   it comes only after the pseudoconsole has been closed**: [`Pty::terminate`], or dropping
-///   the [`Pty`]. A child that exits by itself does not end the stream (ADR-015).
+///   the [`Pty`]. A child that exits by itself does not end the stream (ADR-111).
 /// * ConPTY is still not a transparent pipe (spec §5.3 "ConPTY caveat"). What the pinned
 ///   console host does to the stream, measured in WP M0-04 and M1-07: a bare LF arrives as
 ///   CR LF; after every resize it asks for the cursor position (`CSI 6 n`); and when the

@@ -47,10 +47,16 @@ The local Windows PC is the human's working machine. These rules come from four 
   you share with anything else.
 - **Never tune anything against security software.** Microsoft Defender is active and belongs
   to the human. If Defender or any security software refuses or flags something of ours
-  (`Access is denied` on process creation, a detection in `Get-MpThreatDetection`): stop at the
+  (`Access is denied` on process creation, a detection in Defender's log): stop at the
   first refusal, try **no** variant, change no setting, add no exclusion, and report the exact
   command line and detection name. Never write PowerShell with `-NoProfile` plus inline text
   that loads profile files or creates a nested PowerShell object (it was flagged as malware).
+  Check for detections by reading the log, not the Defender module (`Get-MpThreatDetection`
+  logs about 36 4104 Warnings of its own generated code per call):
+  `Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-Windows Defender/Operational'; Id=1006,1015,1116,1117; StartTime=<start>}`.
+- **Stop your watchers.** A `tail -F … | grep` (or Monitor) you start keeps running after you
+  stop reading it; stop each one when its run ends and before you report. On 2026-11-18 the lead
+  found 28 left over from earlier WPs.
 - **Never override the PowerShell execution policy.** No `-ExecutionPolicy`/`-ep`,
   `Set-ExecutionPolicy`, or `-EncodedCommand`. Your own shell inherits
   `PSExecutionPolicyPreference=Bypass` from the agent harness: a test that starts PowerShell to

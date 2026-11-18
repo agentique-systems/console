@@ -11,11 +11,11 @@ use console_domain::ids::{KernelSessionId, RunId};
 use console_domain::input::{InputEvent, PastePart};
 use console_domain::kernel::{FailureReason, KernelExit, KernelLevel, LaunchSpec, TerminalSize};
 use console_domain::time::Timestamp;
-use console_protocol::Channel;
 use console_protocol::host::{
     DAEMON_UNFLUSHED_BUDGET, HOST_INPUT_WINDOW, HOST_UNACKED_BUDGET, HostCommand, HostEvent,
     OutputStream, is_reliable, pb,
 };
+use console_protocol::{Channel, ProtocolVersion};
 use proptest::prelude::*;
 use prost::Message;
 
@@ -181,12 +181,27 @@ impl World {
         Duration::from_millis(self.now)
     }
 
-    /// A new daemon process connects: the old connection's messages in flight are gone.
+    /// A new connection of a daemon with `identity` answers the host's `hello` (spec §6.3).
+    /// Returns the daemon's link and the host's verdict on the answer; accepted, the new
+    /// connection is the engine's current one.
+    fn answer_hello(&mut self, identity: DaemonIdentity) -> (Link, Result<(), ProtocolError>) {
+        let mut link = Link::new(identity, Some(self.session));
+        let (hello, len) = decoded(&self.engine.hello());
+        // A daemon that refuses the host queues its refusal and reports the error.
+        let _ = link.receive(hello, len);
+        let answer = link.poll_message().expect("the daemon answers the hello");
+        let verdict = self.engine.hello_answered(answer);
+        (link, verdict)
+    }
+
+    /// A new daemon process connects and is accepted: the old connection's messages in flight
+    /// are gone.
     fn reconnect_without_resuming(&mut self) {
         self.to_daemon.clear();
         self.to_host.clear();
-        self.engine.connected();
-        self.link = Link::new(identity(), Some(self.session));
+        let (link, verdict) = self.answer_hello(identity());
+        verdict.expect("a daemon of the host's channel is accepted");
+        self.link = link;
         self.daemon_gone = false;
         self.host_watching = false;
         self.expect_reset = false;
@@ -220,26 +235,30 @@ impl World {
         self.pump_daemon();
     }
 
-    /// A new daemon connects and stops during the handshake, after `stage` of its steps: 0, the
-    /// host's `hello` is not delivered; 1, the daemon answered it; 2, the host sent its
-    /// `status` and input window; 3, the daemon received them and never resumes. The daemon
-    /// then hangs, or its connection closes (`closes`).
+    /// The daemon dies and a new one connects and stops during the handshake, after `stage` of
+    /// its steps: 0, the host's `hello` is not delivered; 1, the daemon answered it, but the
+    /// answer is lost; 2, the host accepted the answer and sent its `status` and input window;
+    /// 3, the daemon received them and never resumes. Before stage 2 the new connection never
+    /// became the engine's, which keeps the dead daemon's connection until it notices the end.
+    /// Then the connection hangs, or its end is noticed (`closes`).
     fn reconnect_partly(&mut self, stage: u8, closes: bool) {
         self.to_daemon.clear();
         self.to_host.clear();
-        self.engine.connected();
-        self.link = Link::new(identity(), Some(self.session));
-        self.daemon_gone = false;
-        self.host_watching = false;
-        self.expect_reset = false;
-        self.status = None;
-        self.unreturned = 0;
-        self.pump_host();
+        self.daemon_gone = true;
+        let mut link = Link::new(identity(), Some(self.session));
         if stage >= 1 {
-            self.deliver_to_daemon(usize::MAX);
+            let (hello, len) = decoded(&self.engine.hello());
+            assert!(link.receive(hello, len).expect("the hello is accepted").is_none());
         }
         if stage >= 2 {
-            self.deliver_to_host(usize::MAX);
+            let answer = link.poll_message().expect("the daemon answers the hello");
+            self.engine.hello_answered(answer).expect("a daemon of the host's channel");
+            self.link = link;
+            self.daemon_gone = false;
+            self.host_watching = false;
+            self.expect_reset = false;
+            self.status = None;
+            self.unreturned = 0;
             self.pump_host();
         }
         if stage >= 3 {
@@ -539,8 +558,9 @@ fn after_a_reconnect_nothing_reliable_is_sent_before_the_ack_and_everything_afte
     world.feed(10_000);
     world.to_daemon.clear();
     world.to_host.clear();
-    world.engine.connected();
-    world.link = Link::new(identity(), Some(world.session));
+    let (link, verdict) = world.answer_hello(identity());
+    verdict.unwrap();
+    world.link = link;
     world.status = None;
     for _ in 0..4 {
         while let Some(frame) = world.engine.poll_message() {
@@ -749,16 +769,8 @@ fn a_wall_clock_that_jumps_neither_holds_nor_hurries_the_screen() {
 #[test]
 fn a_daemon_of_another_channel_is_refused() {
     let mut world = World::new(Vec::new());
-    world.engine.connected();
-    world.link = Link::new(
-        DaemonIdentity::new("test-daemon", Channel::new("t-other").unwrap()),
-        Some(world.session),
-    );
-    world.pump_host();
-    world.deliver_to_daemon(usize::MAX);
-    let ack = world.to_host.pop_front().expect("the daemon answers the hello");
-    let len = ack.encoded_len() as u64;
-    let refused = world.engine.receive(ack, len, world.at());
+    let other = DaemonIdentity::new("test-daemon", Channel::new("t-other").unwrap());
+    let (_, refused) = world.answer_hello(other);
     assert!(
         matches!(
             &refused,
@@ -769,9 +781,46 @@ fn a_daemon_of_another_channel_is_refused() {
     );
     assert!(world.engine.poll_message().is_none(), "no status for a daemon of another channel");
     // The driver closes that connection; the daemon of the host's own channel is served.
-    world.engine.disconnected();
     world.connect(true, true);
     assert_eq!(world.status.map(|status| status.kernel_session), Some(world.session));
+}
+
+/// Spec §6.3, §6.8: a new connection becomes the host's only once its `hello_ack` is accepted.
+/// A daemon of another channel, one that refuses this host's protocol version, and an answer
+/// that is not a `hello_ack` are refused and change nothing: the connected daemon keeps the
+/// session, and nothing it is owed is lost or sent twice. A daemon of the host's own channel
+/// then takes over and resumes.
+#[test]
+fn a_refused_new_connection_leaves_the_connected_daemon_serving() {
+    let (mut world, lines) = started(10_000);
+    world.feed(20_000);
+    world.settle();
+    let before = world.store.lines.len();
+    let epoch = world.engine.epoch;
+    let next = ProtocolVersion::new(host::CURRENT.major + 1, 0);
+    let refusing = DaemonIdentity { supported: vec![next], ..identity() };
+    let other = DaemonIdentity::new("test-daemon", Channel::new("t-other").unwrap());
+    for daemon in [other, refusing] {
+        let (_, verdict) = world.answer_hello(daemon);
+        assert!(
+            matches!(verdict, Err(ProtocolError::WrongChannel { .. } | ProtocolError::Remote(_))),
+            "{verdict:?}"
+        );
+    }
+    let credit = message(pb::daemon_message::Body::Credit(pb::Credit { bytes: 1 }));
+    assert!(world.engine.hello_answered(credit).is_err(), "only a hello_ack is an answer");
+    assert_eq!(world.engine.epoch, epoch, "the connection was not replaced");
+    // The connected daemon goes on as if nothing had happened.
+    world.feed(20_000);
+    world.settle();
+    let held = world.store.lines.len();
+    assert!(held > before, "the connected daemon keeps receiving: {before}, then {held} lines");
+    assert_eq!(world.store.lines[..], lines[..held]);
+    // A daemon of the host's own channel takes over (the old one died meanwhile).
+    world.connect(true, true);
+    assert_eq!(world.engine.epoch, epoch + 1);
+    world.finish();
+    assert_eq!(world.store.lines, lines);
 }
 
 #[test]
@@ -905,6 +954,82 @@ fn acknowledgements_of_unsent_or_forgotten_messages_are_errors() {
         world.engine.receive(ack(acked - 1), 0, world.at()),
         Err(ProtocolError::BadAck { .. })
     ));
+}
+
+/// Spec §7.2: every message fits one frame. The largest screen part the engine can send is one
+/// row of the widest terminal ([`MAX_TERMINAL_COLS`] cells) with a style of its own in every cell
+/// (24-bit colours and every attribute, alternating so that no two runs merge) and as much text
+/// as a row may carry ([`MAX_TEXT_BYTES`]: clusters of a base and combining marks), in a first
+/// part that also carries the longest title and working directory. It is one part and one
+/// frame.
+#[test]
+fn a_screen_part_with_one_maximal_row_at_maximal_style_density_fits_one_frame() {
+    use console_domain::limits::{
+        MAX_PATH_BYTES, MAX_TERMINAL_COLS, MAX_TEXT_BYTES, MAX_TITLE_CHARS,
+    };
+    use console_protocol::common::MAX_FRAME_LEN;
+
+    let cols = usize::from(MAX_TERMINAL_COLS);
+    let every = [
+        vt::Attrs::BOLD,
+        vt::Attrs::DIM,
+        vt::Attrs::ITALIC,
+        vt::Attrs::CURLY_UNDERLINE,
+        vt::Attrs::INVERSE,
+        vt::Attrs::HIDDEN,
+        vt::Attrs::STRIKEOUT,
+    ]
+    .into_iter()
+    .fold(vt::Attrs::empty(), vt::Attrs::union);
+    let styles = [
+        vt::Style {
+            fg: vt::Color::Rgb(255, 254, 253),
+            bg: vt::Color::Rgb(252, 251, 250),
+            attrs: every,
+        },
+        vt::Style {
+            fg: vt::Color::Rgb(249, 248, 247),
+            bg: vt::Color::Rgb(246, 245, 244),
+            attrs: every,
+        },
+    ];
+    // A cell is "é" and combining acute accents, two bytes each; some cells get one more accent,
+    // so that the row holds exactly MAX_TEXT_BYTES.
+    let marks = (MAX_TEXT_BYTES / cols - 2) / 2;
+    let longer = (MAX_TEXT_BYTES - cols * (2 + 2 * marks)) / 2;
+    let (mut text, mut runs) = (String::new(), Vec::new());
+    for index in 0..cols {
+        let accents = if index < longer { marks + 1 } else { marks };
+        let cell: String =
+            std::iter::once('é').chain(std::iter::repeat_n('\u{301}', accents)).collect();
+        let start = u32::try_from(text.len()).unwrap();
+        let len = u32::try_from(cell.len()).unwrap();
+        runs.push(vt::StyleRun { start, len, cells: 1, wide: false, style: styles[index % 2] });
+        text.push_str(&cell);
+    }
+    assert_eq!(text.len(), MAX_TEXT_BYTES);
+    let size = TerminalSize::new(MAX_TERMINAL_COLS, 24).unwrap();
+    let source = vt::ScreenUpdate {
+        size: (MAX_TERMINAL_COLS, 24),
+        full: false,
+        rows: vec![(0, vt::Row { text, runs, wrapped: true })],
+        cursor: vt::CursorState::default(),
+        modes: vt::Modes::default(),
+    };
+    let mut update = convert::screen_update(RunId::new(), size, &source);
+    update.reset = true;
+    update.title = Some("\u{1F600}".repeat(MAX_TITLE_CHARS));
+    update.cwd = Some(EnvPath::Host(std::path::PathBuf::from("p".repeat(MAX_PATH_BYTES))));
+    let row = &update.rows[0].1;
+    assert_eq!(row.text.text().len(), MAX_TEXT_BYTES, "the whole row is carried");
+    assert_eq!(row.text.styles().len(), cols, "one style run per cell");
+
+    let parts = convert::screen_parts(&update);
+    assert_eq!(parts.len(), 1, "one row is never split");
+    // `frame` panics if the message does not fit one frame.
+    let (bytes, len) = frame(&host_message(HostBody::Screen(parts[0].clone())));
+    assert!(len <= MAX_FRAME_LEN as u64, "{len} bytes");
+    assert_eq!(bytes.len() as u64, len + HEADER_LEN as u64);
 }
 
 #[test]

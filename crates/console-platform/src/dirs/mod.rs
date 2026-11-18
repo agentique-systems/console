@@ -126,7 +126,7 @@ impl Dirs {
     }
 
     /// The per-user directory below which the shell-integration files of integration version
-    /// `version` are written: `<data>/integration/<version>` (spec §5.4 "Injection", ADR-008
+    /// `version` are written: `<data>/integration/<version>` (spec §5.4 "Injection", ADR-102
     /// decision 5: "written to a versioned per-user directory").
     ///
     /// One directory level per version means that an update never rewrites a script that a

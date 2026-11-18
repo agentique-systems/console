@@ -1,4 +1,4 @@
-//! The pinned side-by-side ConPTY build (spec §5.3 MUST 1, §13.2 "Supply chain", ADR-015).
+//! The pinned side-by-side ConPTY build (spec §5.3 MUST 1, §13.2 "Supply chain", ADR-111).
 //!
 //! This module is the single source of truth for *which* `conpty.dll` + `OpenConsole.exe`
 //! pair Console uses. `cargo xtask conpty` downloads exactly this package and verifies these
@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 /// NuGet package id of the ConPTY redistributable published by the Windows Terminal project.
 pub const NUGET_PACKAGE: &str = "Microsoft.Windows.Console.ConPTY";
 
-/// Pinned package version (ADR-015).
+/// Pinned package version (ADR-111).
 pub const VERSION: &str = "1.25.261109001";
 
 /// Download URL of the pinned package (NuGet v3 flat container; a static, immutable blob).
@@ -30,7 +30,7 @@ pub const HOST_NAME: &str = "OpenConsole.exe";
 
 /// What the pinned console host writes to a session's output when the session starts, before
 /// any byte of the child: XTWINOPS 1 (de-iconify), a DA1 query, focus reporting on, and
-/// win32-input-mode on (measured in WP M0-04, ADR-015).
+/// win32-input-mode on (measured in WP M0-04, ADR-111).
 ///
 /// This is transport noise (spec §5.3 "ConPTY caveat" MUST 3). `console_pty::PtyReader` removes
 /// exactly one leading copy of it from the stream and hands it out separately. It belongs to

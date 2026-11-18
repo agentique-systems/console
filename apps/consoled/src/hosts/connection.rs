@@ -154,20 +154,31 @@ impl HostConnection {
     }
 
     /// The next thing the caller has to handle; `None` when the host closed the connection at a
-    /// message boundary (it does after the session ended and everything was acknowledged).
+    /// message boundary (it does after the session ended and everything was acknowledged), or
+    /// anywhere once the end of its session is acknowledged ([`Link::session_acknowledged`]: a
+    /// last frame cut off by the host's exit is the normal end then, not an error).
     /// Credit for screens and duplicates is returned by this call or the next one. Cancel
     /// safe: a message is encoded into the writer before any await, and a received message is
     /// returned without one.
     pub async fn next(&mut self) -> Result<Option<FromHost>, ConnectionError> {
         loop {
-            self.flush().await?;
-            let Some((message, len)) = self.reader.read_counted::<pb::HostMessage>().await? else {
-                return Ok(None);
+            let received = match self.receive().await {
+                Err(ConnectionError::Ipc(IpcError::Closed)) if self.link.session_acknowledged() => {
+                    None
+                }
+                other => other?,
             };
+            let Some((message, len)) = received else { return Ok(None) };
             if let Some(event) = self.link.receive(message, len)? {
                 return Ok(Some(event));
             }
         }
+    }
+
+    /// Writes what is due, then reads the next message and its length.
+    async fn receive(&mut self) -> Result<Option<(pb::HostMessage, u64)>, ConnectionError> {
+        self.flush().await?;
+        Ok(self.reader.read_counted::<pb::HostMessage>().await?)
     }
 }
 
@@ -232,9 +243,11 @@ pub fn spawn_host(command: &HostCommandLine) -> Result<Spawned, SpawnError> {
 /// registration whose endpoint is not served. A registration whose endpoint fails otherwise is
 /// returned; [`connect`] reports the failure.
 ///
-/// Finding out connects to each host's endpoint and closes that connection again. A host serves
-/// one daemon connection at a time and a new one replaces the current one, so a daemon calls
-/// this before it connects to its hosts, as one does at its start.
+/// Finding out connects to each host's endpoint and closes that connection again without
+/// answering the host's `hello`. That never disturbs a daemon connected to the host: a host
+/// switches to a new connection only once its daemon has answered with a `hello_ack` the host
+/// accepts (spec §6.3). Of the connections that have not answered yet a host keeps only the
+/// newest, so a daemon calls this before it connects to its hosts, not while it does.
 pub async fn discover(dir: &Path) -> Result<Vec<Registration>, RegistryError> {
     let io_error = |source| RegistryError::Io { path: dir.to_path_buf(), source };
     let entries = match std::fs::read_dir(dir) {
@@ -285,6 +298,7 @@ pub async fn discover(dir: &Path) -> Result<Vec<Registration>, RegistryError> {
 mod tests {
     use console_platform::ipc::Listener;
     use console_platform::registry::{register, registration_path};
+    use console_protocol::host::pb::daemon_message::Body as DaemonBody;
 
     use super::*;
 
@@ -355,6 +369,92 @@ mod tests {
             "/run/hosts".to_owned(),
         ];
         assert_eq!(args, expected);
+    }
+
+    fn encoded(message: &pb::HostMessage) -> Vec<u8> {
+        let mut buf = bytes::BytesMut::new();
+        codec().encode(message, &mut buf).unwrap();
+        buf.to_vec()
+    }
+
+    /// The next message a test host receives from its daemon.
+    async fn daemon_says(reader: &mut FrameReader<ReadHalf<Connection>>) -> DaemonBody {
+        let message = reader.read::<pb::DaemonMessage>().await.unwrap();
+        message.and_then(|message| message.body).expect("a message from the daemon")
+    }
+
+    /// `docs/protocols/host.md` "End of a session": once the daemon has acknowledged the end
+    /// of the host's session, the host exits, and a last frame cut off by its exit (Windows
+    /// cancels a named-pipe write in flight) ends the connection normally. Before that
+    /// acknowledgement the same cut is an error.
+    #[tokio::test]
+    async fn a_frame_cut_off_after_the_acknowledged_end_is_the_normal_end() {
+        use console_domain::kernel::{KernelExit, TerminalSize};
+        use console_domain::time::Timestamp;
+        use console_protocol::common::handshake::{ClientKind, hello};
+        use console_protocol::host::pb::host_message::Body as HostBody;
+        use console_protocol::host::{HOST_SUPPORTED, HostEvent};
+        use tokio::io::AsyncWriteExt as _;
+
+        for acknowledged in [true, false] {
+            let kernel_session = KernelSessionId::new();
+            let mut listener = Listener::bind_host(&HostEndpoint::new(kernel_session)).unwrap();
+            let host = tokio::spawn(async move {
+                let (read, mut write) = tokio::io::split(listener.accept().await.unwrap());
+                let mut reader = FrameReader::new(read, codec());
+                let message = |seq, body| pb::HostMessage { seq, body: Some(body) };
+                let hello = hello(ClientKind::Host, "test-host", HOST_SUPPORTED, &[]);
+                write.write_all(&encoded(&message(0, HostBody::Hello(hello)))).await.unwrap();
+                assert!(matches!(daemon_says(&mut reader).await, DaemonBody::HelloAck(_)));
+                let size = TerminalSize::clamped(80, 24);
+                let status = HostStatus {
+                    kernel_session,
+                    launched: true,
+                    next_seq: 2,
+                    size,
+                    run: None,
+                    last_input_seq: 0,
+                };
+                let status = HostBody::Status(pb::HostStatus::from(&status));
+                write.write_all(&encoded(&message(0, status))).await.unwrap();
+                // The daemon resumes (`ack` through 0, then `credit`); then the session ends.
+                let resumed = daemon_says(&mut reader).await;
+                assert!(matches!(resumed, DaemonBody::Ack(pb::Ack { through_seq: 0 })));
+                assert!(matches!(daemon_says(&mut reader).await, DaemonBody::Credit(_)));
+                let exited =
+                    HostEvent::KernelExited { exit: KernelExit::Code(0), at: Timestamp(1) };
+                write.write_all(&encoded(&message(1, HostBody::from(&exited)))).await.unwrap();
+                if acknowledged {
+                    let acked = daemon_says(&mut reader).await;
+                    assert!(matches!(acked, DaemonBody::Ack(pb::Ack { through_seq: 1 })));
+                }
+                // The last frame, cut off: its header promises more than follows.
+                let mut cut = encoded(&message(0, HostBody::Credit(pb::Credit { bytes: 1 })));
+                cut.truncate(cut.len() - 1);
+                write.write_all(&cut).await.unwrap();
+            });
+            let identity = DaemonIdentity::new("test", Channel::dev());
+            let mut conn = connect(kernel_session, &identity).await.unwrap();
+            conn.resume(0).await.unwrap();
+            match conn.next().await {
+                Ok(Some(FromHost::Event {
+                    seq: 1, event: HostEvent::KernelExited { .. }, ..
+                })) => {}
+                other => panic!("expected the end of the session, got {other:?}"),
+            }
+            assert!(!conn.link().session_acknowledged());
+            if acknowledged {
+                conn.ack(1).await.unwrap();
+                assert!(conn.link().session_acknowledged());
+            }
+            host.await.unwrap();
+            let end = conn.next().await;
+            if acknowledged {
+                assert!(matches!(end, Ok(None)), "{end:?}");
+            } else {
+                assert!(matches!(end, Err(ConnectionError::Ipc(IpcError::Closed))), "{end:?}");
+            }
+        }
     }
 
     #[tokio::test]

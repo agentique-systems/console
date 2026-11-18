@@ -7,7 +7,7 @@
 //! Where a build loses or rewrites something, the test asserts **what that build actually
 //! does** (the tables in `passthrough.rs`), so a change in behaviour — a new pinned version, a
 //! different Windows build — fails loudly instead of going unnoticed. The findings are written
-//! up in `docs/progress/spikes/M0-04-conpty.md` and ADR-015.
+//! up in `docs/progress/spikes/M0-04-conpty.md` and ADR-111.
 //!
 //! Measurements are also written to `<target>/tmp/conpty-measure/`.
 #![cfg(windows)]

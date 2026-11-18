@@ -10,14 +10,14 @@
 //!   `interrupt`, `terminate`, `kill`, `try_wait`, and `wait`. Exit statuses are
 //!   `console_domain::ExitStatus`.
 //! * [`PtyBackend`] says how sessions are hosted: the pinned side-by-side ConPTY build plus a
-//!   Job Object per session on Windows (spec §5.3 MUST 1, ADR-015); a POSIX pseudoterminal
+//!   Job Object per session on Windows (spec §5.3 MUST 1, ADR-111); a POSIX pseudoterminal
 //!   with a session and process group of its own on Linux and macOS.
 //!
 //! OS-specific code is allowed here (spec §11.1 rule 4) and nowhere above this crate: callers
 //! use the items re-exported from this file and never a `cfg`.
 //!
 //! The bindings are direct (ADR-018): the `windows` crate on Windows (module `conpty`, which
-//! is also public for the ConPTY measurements of ADR-015), `rustix` elsewhere. [`pin`] names
+//! is also public for the ConPTY measurements of ADR-111), `rustix` elsewhere. [`pin`] names
 //! the pinned ConPTY build.
 
 pub mod pin;

@@ -108,7 +108,7 @@ fn cases() -> Vec<Case> {
 
 /// What each build does to each sequence when the program writes marker, sequence, and marker
 /// with **one** console write, **as measured on Windows 10 22H2 (build 19045)**.
-/// This is the record of findings, not a wish list: see ADR-015 for what follows from it.
+/// This is the record of findings, not a wish list: see ADR-111 for what follows from it.
 ///
 /// Each entry lists the outcomes that count as "the recorded behaviour"; all but one have
 /// exactly one.
@@ -296,7 +296,7 @@ fn run_matrix(
     assert!(
         surprises.is_empty(),
         "{} build: behaviour differs from the recorded findings (if this is a new ConPTY or \
-         Windows build, update the tables here and ADR-015):\n{}\n\n{table}",
+         Windows build, update the tables here and ADR-111):\n{}\n\n{table}",
         which.name(),
         surprises.join("\n")
     );

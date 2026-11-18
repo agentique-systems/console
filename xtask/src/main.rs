@@ -23,7 +23,7 @@ enum Command {
     Bootstrap(bootstrap::Args),
     /// Run the integration gate: fmt, clippy, tests, cargo-deny, hygiene.
     Ci(ci::Args),
-    /// Fetch and verify the pinned side-by-side ConPTY build (Windows; ADR-015).
+    /// Fetch and verify the pinned side-by-side ConPTY build (Windows; ADR-111).
     Conpty(conpty::Args),
     /// Repository hygiene checks (spec §11.4, §11.1 rule 4, §12 dependency direction).
     Hygiene(hygiene::Args),
