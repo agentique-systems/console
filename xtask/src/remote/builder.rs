@@ -152,6 +152,20 @@ pub struct Launch<'a> {
     /// A Windows desktop builder (`ConsoleReuse=desktop`): its user data also sets up the
     /// auto-logon of the standard user and restarts it once.
     pub desktop: bool,
+    /// Try spot offers first (runs, whose interruption costs one retry), or launch on demand
+    /// only (bakes, whose interruption loses up to an hour of work).
+    pub spot: bool,
+}
+
+/// The offers a launch tries in order, each with spot (true) or on demand: with `spot`, the
+/// first [`SPOT_ATTEMPTS`] offers on spot and then `best` on demand; without, `best` on demand
+/// only.
+fn market_attempts<'o>(offers: &'o [Offer], best: &'o Offer, spot: bool) -> Vec<(&'o Offer, bool)> {
+    let spot_offers = if spot { SPOT_ATTEMPTS } else { 0 };
+    let mut attempts: Vec<(&Offer, bool)> =
+        offers.iter().take(spot_offers).map(|o| (o, true)).collect();
+    attempts.push((best, false));
+    attempts
 }
 
 /// `Ok` when one more builder may start next to `running` live ones.
@@ -263,7 +277,7 @@ fn take_launch_lock(
 }
 
 /// Launches one builder under the launch lock: builder limit, budget guard, instance choice,
-/// spot on up to [`SPOT_ATTEMPTS`] offers, then on-demand on the best offer. The lock is given
+/// the attempts of [`market_attempts`]. The lock is given
 /// back once the new instance shows in the count the next launch makes; that count is checked
 /// against the limit once more (see the module documentation).
 pub fn launch(ctx: &Ctx, infra: &Infra, launch: &Launch<'_>) -> anyhow::Result<Builder> {
@@ -330,11 +344,8 @@ fn launch_counted(ctx: &Ctx, infra: &Infra, launch: &Launch<'_>) -> anyhow::Resu
         bail!("no eligible instance type for {}", launch.os.name());
     };
     let user_data = ArgFile::new(&scripts::user_data(launch.os, launch.desktop))?;
-    let mut attempts: Vec<(&Offer, bool)> =
-        offers.iter().take(SPOT_ATTEMPTS).map(|o| (o, true)).collect();
-    attempts.push((best, false));
     let mut last_error = None;
-    for (offer, spot) in attempts {
+    for (offer, spot) in market_attempts(&offers, best, launch.spot) {
         let subnet = infra.subnet(&offer.zone).context("no subnet for the offer's zone")?;
         let request = run_instances_request(
             launch,
@@ -812,6 +823,7 @@ pub fn launch_command(ctx: &Ctx, args: LaunchArgs) -> anyhow::Result<()> {
         // A pre-warmed Windows builder is there to be shared.
         reusable: args.os.reuses_builders(),
         desktop: false,
+        spot: true,
     };
     let started = Instant::now();
     let builder = launch(ctx, &infra, &launch_spec)?;
@@ -864,7 +876,26 @@ mod tests {
             lifetime_minutes: 10,
             reusable,
             desktop: false,
+            spot: true,
         }
+    }
+
+    #[test]
+    fn runs_try_spot_offers_first_and_bakes_launch_on_demand_only() {
+        let offers: Vec<Offer> =
+            (0..8).map(|i| Offer { itype: format!("c7g.{i}xlarge"), ..offer() }).collect();
+        let run = market_attempts(&offers, &offers[0], true);
+        assert_eq!(run.len(), SPOT_ATTEMPTS + 1);
+        assert!(run[..SPOT_ATTEMPTS].iter().all(|(_, spot)| *spot));
+        assert_eq!(
+            run.last().map(|(o, spot)| (o.itype.as_str(), *spot)),
+            Some(("c7g.0xlarge", false))
+        );
+        let bake = market_attempts(&offers, &offers[0], false);
+        assert_eq!(
+            bake.iter().map(|(o, spot)| (o.itype.as_str(), *spot)).collect::<Vec<_>>(),
+            [("c7g.0xlarge", false)]
+        );
     }
 
     #[test]

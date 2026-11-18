@@ -130,7 +130,10 @@ status. The timeout bounds both commands together.
   vCPU; Windows: 16 GiB, 32 GiB with `--gpui` or `--desktop`); up to six spot offers (cheapest first, one per
   type and zone, so usually the two cheapest types in every zone), then on-demand. Never GPU,
   bare metal, Mac hosts, or more than 64 vCPUs. A run whose builder disappears (spot
-  interruption) is retried once on a new instance.
+  interruption) is retried once on a new instance. A bake launches on demand only (same type
+  choice): it runs for up to an hour, and a spot interruption would lose all of it, which
+  happened to two Windows bakes in one morning. On demand costs about twice the spot price,
+  roughly $0.35 more per Windows bake.
 - **Losing AWS.** Following a run survives transient AWS errors. After 5 minutes without one
   successful AWS call the run cancels its command and stops; its lease is not given back but
   expires by itself, because the command may still be running. An expired SSO session stops

@@ -374,6 +374,7 @@ fn acquire(
         lifetime_minutes: scripts::MAX_LIFETIME_MINUTES,
         reusable: !exclusive(args),
         desktop: args.desktop,
+        spot: true,
     };
     let requested = Instant::now();
     let new = builder::launch(ctx, infra, &launch)?;
