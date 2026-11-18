@@ -7,40 +7,40 @@
   "batch": 1,
   "summary": {
     "count": 227,
-    "min": 22042.0,
-    "p50": 27332.0,
-    "p95": 34233.0,
-    "p99": 38842.0,
-    "max": 47662.0,
-    "mean": 27985.651982378855
+    "min": 20620.0,
+    "p50": 22848.0,
+    "p95": 28975.0,
+    "p99": 47088.0,
+    "max": 57533.0,
+    "mean": 23871.312775330396
   },
   "repeats": [
     {
       "count": 227,
-      "min": 21400.0,
-      "p50": 26857.0,
-      "p95": 34667.0,
-      "p99": 44786.0,
-      "max": 52073.0,
-      "mean": 27906.25550660793
+      "min": 20632.0,
+      "p50": 22646.0,
+      "p95": 33217.0,
+      "p99": 63302.0,
+      "max": 78020.0,
+      "mean": 24369.312775330396
     },
     {
       "count": 227,
-      "min": 23081.0,
-      "p50": 27626.0,
-      "p95": 33582.0,
-      "p99": 43216.0,
-      "max": 61061.0,
-      "mean": 28427.40528634361
+      "min": 20620.0,
+      "p50": 22848.0,
+      "p95": 28975.0,
+      "p99": 47088.0,
+      "max": 57533.0,
+      "mean": 23871.312775330396
     },
     {
       "count": 227,
-      "min": 22042.0,
-      "p50": 27332.0,
-      "p95": 34233.0,
-      "p99": 38842.0,
-      "max": 47662.0,
-      "mean": 27985.651982378855
+      "min": 19599.0,
+      "p50": 21257.0,
+      "p95": 27831.0,
+      "p99": 33145.0,
+      "max": 42303.0,
+      "mean": 22051.616740088106
     }
   ],
   "conditions": {
@@ -52,7 +52,7 @@
     "topology": "the session host's loop on a thread of this process, a test daemon on the main thread; one clock sees every hop"
   },
   "machine_conditions": "quiet",
-  "run_id": "bench-1795030507",
+  "run_id": "bench-1795032251",
   "machine": {
     "os": "Ubuntu 24.04.5 LTS",
     "os_build": "7.0.0-1017-aws",
@@ -65,12 +65,12 @@
     "profile": "release",
     "opt_level": "3",
     "debug_assertions": false,
-    "git_commit": "25ca508b401a42c241e486d3d080e2dc9742f74e",
+    "git_commit": "1964bc2e591d68a7b950588cac3079703e451994",
     "git_dirty": false,
     "realtime_av": null,
     "display_hz": null,
     "process_priority": "nice 0",
-    "cpu_load_percent": 78,
+    "cpu_load_percent": 61,
     "codegen_units": "profile default"
   }
 }

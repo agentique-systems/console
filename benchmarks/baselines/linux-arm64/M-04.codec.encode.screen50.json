@@ -7,64 +7,65 @@
   "batch": 50,
   "summary": {
     "count": 100,
-    "min": 41340.840000000004,
-    "p50": 41841.0,
-    "p95": 42250.92,
-    "p99": 42283.88,
-    "max": 42354.08,
-    "mean": 41840.6616
+    "min": 41064.020000000004,
+    "p50": 41504.86,
+    "p95": 41937.14,
+    "p99": 42031.36,
+    "max": 42989.92,
+    "mean": 41549.16
   },
   "repeats": [
     {
       "count": 100,
-      "min": 41275.5,
-      "p50": 41856.68,
-      "p95": 42257.86,
-      "p99": 42409.28,
-      "max": 42409.92,
-      "mean": 41863.836200000005
+      "min": 40999.020000000004,
+      "p50": 41598.58,
+      "p95": 41939.72,
+      "p99": 41988.92,
+      "max": 42170.700000000004,
+      "mean": 41597.625
     },
     {
       "count": 100,
-      "min": 41378.26,
-      "p50": 41918.8,
-      "p95": 42420.28,
-      "p99": 42526.94,
-      "max": 43754.200000000004,
-      "mean": 41914.116
+      "min": 41072.94,
+      "p50": 41543.38,
+      "p95": 41980.0,
+      "p99": 42127.86,
+      "max": 42142.0,
+      "mean": 41563.3454
     },
     {
       "count": 100,
-      "min": 41257.340000000004,
-      "p50": 41832.28,
-      "p95": 42347.520000000004,
-      "p99": 42552.88,
-      "max": 42961.3,
-      "mean": 41858.8122
+      "min": 41064.020000000004,
+      "p50": 41504.86,
+      "p95": 41937.14,
+      "p99": 42031.36,
+      "max": 42989.92,
+      "mean": 41549.16
     },
     {
       "count": 100,
-      "min": 41340.840000000004,
-      "p50": 41841.0,
-      "p95": 42250.92,
-      "p99": 42283.88,
-      "max": 42354.08,
-      "mean": 41840.6616
+      "min": 40971.36,
+      "p50": 41478.44,
+      "p95": 41844.42,
+      "p99": 42063.36,
+      "max": 43573.82,
+      "mean": 41498.820400000004
     },
     {
       "count": 100,
-      "min": 41226.06,
-      "p50": 41753.520000000004,
-      "p95": 42109.64,
-      "p99": 42538.76,
-      "max": 42560.16,
-      "mean": 41749.078
+      "min": 41126.04,
+      "p50": 41482.020000000004,
+      "p95": 41877.020000000004,
+      "p99": 41976.340000000004,
+      "max": 42016.36,
+      "mean": 41513.1642
     }
   ],
   "conditions": {
     "dataset": "a host Screen update of 50 changed rows of 200 columns with a style run every 16 bytes, on a 200x60 alternate screen",
     "excludes": "transport, daemon, any waiting",
     "frame_bytes": "17748",
+    "gating": "informational (spread 11.5 % over 6 runs)",
     "includes": "conversion between the domain value and the wire message, framing",
     "operation": "encode",
     "samples": "100 per repeat",
@@ -72,7 +73,7 @@
     "timer": "std::time::Instant, per batch"
   },
   "machine_conditions": "quiet",
-  "run_id": "bench-1795030507",
+  "run_id": "bench-1795032251",
   "machine": {
     "os": "Ubuntu 24.04.5 LTS",
     "os_build": "7.0.0-1017-aws",
@@ -85,12 +86,12 @@
     "profile": "release",
     "opt_level": "3",
     "debug_assertions": false,
-    "git_commit": "25ca508b401a42c241e486d3d080e2dc9742f74e",
+    "git_commit": "1964bc2e591d68a7b950588cac3079703e451994",
     "git_dirty": false,
     "realtime_av": null,
     "display_hz": null,
     "process_priority": "nice 0",
-    "cpu_load_percent": 90,
+    "cpu_load_percent": 71,
     "codegen_units": "profile default"
   }
 }

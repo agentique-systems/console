@@ -7,40 +7,40 @@
   "batch": 1,
   "summary": {
     "count": 20000,
-    "min": 8673.0,
-    "p50": 12974.0,
-    "p95": 14041.0,
-    "p99": 16783.0,
-    "max": 463661.0,
-    "mean": 12327.5058
+    "min": 8656.0,
+    "p50": 13311.0,
+    "p95": 14278.0,
+    "p99": 16090.0,
+    "max": 21757.0,
+    "mean": 12559.15465
   },
   "repeats": [
     {
       "count": 20000,
-      "min": 8802.0,
-      "p50": 12905.0,
-      "p95": 13982.0,
-      "p99": 16757.0,
-      "max": 26100.0,
-      "mean": 12238.15375
+      "min": 8191.0,
+      "p50": 10722.0,
+      "p95": 14218.0,
+      "p99": 17720.0,
+      "max": 41697.0,
+      "mean": 11915.9673
     },
     {
       "count": 20000,
-      "min": 8789.0,
-      "p50": 13412.0,
-      "p95": 14067.0,
-      "p99": 17117.0,
-      "max": 178530.0,
-      "mean": 12522.92585
+      "min": 8503.0,
+      "p50": 13341.0,
+      "p95": 14286.0,
+      "p99": 16180.0,
+      "max": 23398.0,
+      "mean": 12616.61125
     },
     {
       "count": 20000,
-      "min": 8673.0,
-      "p50": 12974.0,
-      "p95": 14041.0,
-      "p99": 16783.0,
-      "max": 463661.0,
-      "mean": 12327.5058
+      "min": 8656.0,
+      "p50": 13311.0,
+      "p95": 14278.0,
+      "p99": 16090.0,
+      "max": 21757.0,
+      "mean": 12559.15465
     }
   ],
   "conditions": {
@@ -57,7 +57,7 @@
     "warmup": "2000"
   },
   "machine_conditions": "quiet",
-  "run_id": "bench-1795030507",
+  "run_id": "bench-1795032251",
   "machine": {
     "os": "Ubuntu 24.04.5 LTS",
     "os_build": "7.0.0-1017-aws",
@@ -70,12 +70,12 @@
     "profile": "release",
     "opt_level": "3",
     "debug_assertions": false,
-    "git_commit": "25ca508b401a42c241e486d3d080e2dc9742f74e",
+    "git_commit": "1964bc2e591d68a7b950588cac3079703e451994",
     "git_dirty": false,
     "realtime_av": null,
     "display_hz": null,
     "process_priority": "nice 0",
-    "cpu_load_percent": 90,
+    "cpu_load_percent": 71,
     "codegen_units": "profile default"
   }
 }
