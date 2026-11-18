@@ -133,11 +133,13 @@ fn decoded(frame: &Frame) -> (pb::HostMessage, u64) {
 }
 
 /// The lines a terminal holds after `bytes` of numbered output: every complete line, and the
-/// partial last one.
+/// partial last one (a screen row has no trailing blanks, so neither has that one).
 fn lines_of(bytes: &[u8]) -> Vec<String> {
     let text = std::str::from_utf8(bytes).unwrap();
-    let mut lines: Vec<String> =
-        text.split('\n').map(|line| line.trim_end_matches('\r').to_owned()).collect();
+    let mut lines: Vec<String> = text
+        .split('\n')
+        .map(|line| line.trim_end_matches('\r').trim_end_matches(' ').to_owned())
+        .collect();
     while lines.last().is_some_and(String::is_empty) {
         lines.pop();
     }
@@ -566,10 +568,6 @@ fn after_a_reconnect_nothing_reliable_is_sent_before_the_ack_and_everything_afte
 #[test]
 fn unacknowledged_messages_are_held_as_the_frames_that_were_sent() {
     let (mut world, lines) = started(2_000);
-    // Each feed's lines go into messages of their own.
-    for _ in 0..4 {
-        world.feed(4 * 1024);
-    }
     let reliable = |world: &mut World| {
         let mut frames = BTreeMap::new();
         while let Some(frame) = world.engine.poll_message() {
@@ -580,7 +578,13 @@ fn unacknowledged_messages_are_held_as_the_frames_that_were_sent() {
         }
         frames
     };
-    let sent = reliable(&mut world);
+    // Each feed's lines go into messages of their own, sent before the next feed (the engine
+    // takes no output while a reliable message waits to be sent).
+    let mut sent = BTreeMap::new();
+    for _ in 0..4 {
+        world.feed(4 * 1024);
+        sent.append(&mut reliable(&mut world));
+    }
     assert!(sent.len() > 1, "{} reliable frames", sent.len());
     let entries = &world.engine.unacked;
     let held: u64 = entries.iter().map(|entry| entry.frame.len() as u64).sum();
