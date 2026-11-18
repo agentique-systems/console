@@ -31,9 +31,9 @@ fn diag_cold_completion() {
         "C:\\Program Files\\PowerShell\\7\\pwsh.exe".to_string(),
     ];
     let dirs = [
-        format!("{root}\Microsoft.NET\assembly\GAC_MSIL\System.Management.Automation"),
-        format!("{root}\System32\WindowsPowerShell"),
-        "C:\Program Files\PowerShell".to_string(),
+        format!("{root}\\Microsoft.NET\\assembly\\GAC_MSIL\\System.Management.Automation"),
+        format!("{root}\\System32\\WindowsPowerShell"),
+        "C:\\Program Files\\PowerShell".to_string(),
     ];
     for d in &dirs {
         let t = Instant::now();
