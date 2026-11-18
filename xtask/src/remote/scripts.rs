@@ -855,20 +855,30 @@ const PS_NEW_PASSWORD: &str = r##"function New-Password {
 /// even when the run locked SYSTEM out of parts of it.
 const PS_REMOVE_TREE: &str = r##"function Remove-Tree([string]$Path) {
   # cmd's rmdir deletes junctions and symbolic links without entering them. A run owns what it
-  # made and can lock SYSTEM out of it, so what rmdir leaves behind is taken back, one more
-  # level per pass: takeown /r /skipsl makes Administrators the owner of what SYSTEM can reach
-  # (without following links), icacls /t /l grants SYSTEM full control on those entries
-  # themselves (links included, not their targets), and rmdir runs again. What these programs
-  # print on standard error is expected here and must not end the caller (Windows PowerShell
-  # makes redirected standard error a terminating error under 'Stop').
+  # made and can lock SYSTEM out of it. What rmdir leaves behind is taken back directory by
+  # directory, from the top down: each real directory gets Administrators as owner (takeown,
+  # this directory only) and an explicit, non-inherited full-control entry for SYSTEM (icacls,
+  # this directory only), which lets rmdir list it and delete what is in it whatever those
+  # entries' own permissions say. Junctions and symbolic links are never entered or changed
+  # (the recursive modes of takeown and icacls follow junctions); rmdir deletes them as links.
+  # What these programs print on standard error is expected and must not end the caller
+  # (Windows PowerShell makes redirected standard error a terminating error under 'Stop').
   $ErrorActionPreference = 'Continue'
-  for ($pass = 0; (Test-Path -LiteralPath $Path) -and $pass -lt 32; $pass++) {
-    if ($pass -gt 0) {
-      & "$system\takeown.exe" /f $Path /a /r /d y /skipsl 2>&1 | Out-Null
-      & "$system\icacls.exe" $Path /grant '*S-1-5-18:F' /t /c /l /q 2>&1 | Out-Null
+  & "$system\cmd.exe" /d /c rmdir /s /q $Path 2>&1 | Out-Null
+  if (-not (Test-Path -LiteralPath $Path)) { return }
+  $queue = New-Object 'System.Collections.Generic.Queue[string]'
+  $queue.Enqueue($Path)
+  $taken = 0
+  while ($queue.Count -gt 0 -and $taken -lt 1000) {
+    $dir = $queue.Dequeue()
+    $taken++
+    & "$system\takeown.exe" /f $dir /a 2>&1 | Out-Null
+    & "$system\icacls.exe" $dir /grant '*S-1-5-18:F' /c /q 2>&1 | Out-Null
+    foreach ($entry in @(Get-ChildItem -LiteralPath $dir -Force -Directory -ErrorAction SilentlyContinue)) {
+      if (-not ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $queue.Enqueue($entry.FullName) }
     }
-    & "$system\cmd.exe" /d /c rmdir /s /q $Path 2>&1 | Out-Null
   }
+  & "$system\cmd.exe" /d /c rmdir /s /q $Path 2>&1 | Out-Null
   if (Test-Path -LiteralPath $Path) { Write-Output "warning: $Path could not be deleted" }
 }"##;
 
@@ -2452,20 +2462,27 @@ mod tests {
     #[test]
     fn system_takes_a_locked_tree_back_without_following_links() {
         let tree = PS_REMOVE_TREE;
-        // rmdir first; from the second pass on, ownership and access come back first; at most
-        // 32 passes, one more locked level each.
+        // rmdir first; only what it left is taken back, one real directory at a time.
+        let first = tree.find("cmd.exe\" /d /c rmdir /s /q $Path").unwrap();
+        let take = tree.find("takeown.exe\" /f $dir /a 2>&1").unwrap();
+        let grant = tree.find("icacls.exe\" $dir /grant '*S-1-5-18:F' /c /q 2>&1").unwrap();
+        let again = tree.rfind("cmd.exe\" /d /c rmdir /s /q $Path").unwrap();
+        assert!(first < take && take < grant && grant < again);
+        assert!(tree[first..take].contains("if (-not (Test-Path -LiteralPath $Path)) { return }"));
+        // Never the recursive modes of takeown and icacls: they follow junctions.
+        for recursive in [" /r", " /t", "/skipsl"] {
+            assert!(!tree.contains(recursive), "{recursive}");
+        }
+        // Junctions and symbolic links are not entered; the walk is bounded.
         assert!(tree.contains(
-            "for ($pass = 0; (Test-Path -LiteralPath $Path) -and $pass -lt 32; $pass++) {\n    \
-             if ($pass -gt 0) {"
+            "if (-not ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) { \
+             $queue.Enqueue($entry.FullName) }"
         ));
-        let take = tree.find("takeown.exe\" /f $Path /a /r /d y /skipsl").unwrap();
-        let grant = tree.find("icacls.exe\" $Path /grant '*S-1-5-18:F' /t /c /l /q").unwrap();
-        let delete = tree.find("cmd.exe\" /d /c rmdir /s /q $Path").unwrap();
-        assert!(take < grant && grant < delete);
+        assert!(tree.contains("while ($queue.Count -gt 0 -and $taken -lt 1000) {"));
         assert!(tree.contains("Write-Output \"warning: $Path could not be deleted\""));
         // The programs' standard error never ends the caller, which runs under 'Stop'.
         let local = tree.find("  $ErrorActionPreference = 'Continue'\n").unwrap();
-        assert!(local < tree.find("for ($pass = 0;").unwrap());
+        assert!(local < first);
         // A run never starts on what an earlier run left in its slot.
         let job = windows_job(false, &["check"]);
         assert!(job.contains(

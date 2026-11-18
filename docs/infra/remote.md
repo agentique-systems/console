@@ -177,9 +177,12 @@ status. The timeout bounds both commands together.
   point cannot redirect a read. Uploads use `--no-follow-symlinks`, and trees are deleted with
   `rm -rf` or `rmdir /s` (neither follows links).
 - **Cleaning up what a run locked.** A run owns what it made and can lock SYSTEM out of it.
-  When `rmdir /s` leaves something behind, SYSTEM takes the ownership of the rest back
-  (`takeown /r /skipsl`, which does not follow links), grants itself full control (`icacls /t
-  /l`, on links themselves, not their targets), and deletes again. Each Windows bake checks
+  When `rmdir /s` leaves something behind, SYSTEM walks what is left from the top down and,
+  for each real directory only, makes Administrators the owner (`takeown`, that directory
+  only) and gives itself an explicit full-control entry (`icacls`, that directory only), then
+  deletes again (at most 1000 directories). It never enters or changes a junction or symbolic
+  link (`rmdir` deletes them as links): the recursive modes of `takeown` and `icacls` follow
+  junctions, which the bake's check showed. Each Windows bake checks
   this and the run files' protections against a task, run as `console-runner`, that tries to
   break them (delete, rename, and re-permission a run file, re-permission the output directory,
   lock SYSTEM out of a tree with a junction to a directory of SYSTEM's); SYSTEM must be unable
