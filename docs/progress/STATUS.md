@@ -1,58 +1,15 @@
 # Console — status
 
 Spec: `docs/spec/Console_Specification_v2.1.md`. Rules for workers: `docs/progress/wp/COMMON.md`.
-History of the earlier architecture (spec v1.2): `docs/progress/archive-v1/` (removed at M0 exit).
+History of the earlier architecture (spec v1.2): `docs/progress/archive-v1/` (kept until the M1 retirements S4, S10–S12 are done; `salvage.md` cites it).
 
-## Paused 2026-11-16 evening (human's request) — resume here
+## M0 complete (2026-11-18)
 
-Nothing new started after the pause request. Spike V's final round hung overnight waiting on a
-dead background run (no hand-back); the lead stopped it 2026-11-17 07:40 — its round-5 code is
-committed on its branch (e1b368a, 2c320d3; `V.md` edit uncommitted), the memcheck evidence
-(item 4) is missing. EC2 verified 2026-11-17 by the lead in **all regions: 0 instances, 0
-volumes, 0 spot requests, 0 Elastic IPs, 0 NAT gateways**; month to date $1.60 (1.1 %). Pace: the human asked about weekly Claude usage — prefer Sonnet for
-routine work, 2–3 agents at a time, small fix rounds without full re-review. Next, in order:
-1. ~~Spike V~~ **merged** 2026-11-17 (65371cd) after the lead's EC2 gate runs at 466697e:
-   Linux arm64 and Windows, clippy clean, console-terminal 230/230 each; main on Linux
-   2,074/2,075 (only deferred console-wsl). D-03 decided: libghostty-vt. Open: memcheck replay
-   of the unexplained Linux seed (round 5 item 4); remove `alacritty_terminal` (Sonnet WP).
-2. Spike H (M0-10) **DONE** 2026-11-18 (≈$1): recommends adopting D-04. 20 busy hosts survive
-   a hard daemon kill on Windows and Linux and resume with no lost or repeated line; M-04 share
-   p95 0.23–0.27 ms; idle host 4.6 MiB (Linux) / 7.7 MiB (Windows), no CPU; detachment and
-   version skew pass; Linux 825/825, Windows 859/862 (2 known procenv + 1 flaky consoled idle
-   test). Debug builds, in-box ConPTY on EC2. Review APPROVE_WITH_FOLLOWUPS → **merged**
-   (9006e74); **D-04 adopted**. Main after merge: Linux clippy clean, nextest 2,119/2,120.
-   Follow-ups → M0-13 **merged** (698b9e0; re-review APPROVE_WITH_FOLLOWUPS: interrupt off the
-   loop thread, 5 s reading-time grace after kernel exit, monotonic screen clock, stale
-   registrations pruned, channel check, encoded held frames — RSS 13.4 vs 34.8 MiB). **Before
-   the M1 kernel manager uses hosts:** switch a host's connection only after the new
-   `hello_ack` passes the channel check (a probe or wrong-channel daemon now displaces the real
-   one); treat `Closed` after an acknowledged `kernel_exited` as a normal end (Windows
-   last-frame gap); document grace and interrupt ordering in host.md; frame-size unit test.
-   Main at 698b9e0 on Linux: clippy clean; nextest 2,129/2,131 — new defect: a client that
-   connects at the daemon's idle deadline gets "connection reset" instead of a restarted daemon
-   (`a_client_at_the_idle_deadline_is_served_or_restarts_the_daemon`; client/daemon race from
-   M0-09) → fix WP. ADRs → M0-14 **merged**: ADR-101…109 and 111 (D-01…D-09,
-   D-11; pending parts labelled); v1 ADRs 008/010/011/012/015/021/022 deleted, 016–020 updated.
-   Follow-up: code comments still cite deleted ADRs (console-pty, console-kernel,
-   console-platform) — repoint in the next cleanup. Spike V's final conformance: libghostty-vt
-   69/70 vs alacritty 66/70 (V.md).
-   (Earlier: code written, then BLOCKED before its first EC2 run when SSO expired.) Lead decisions for its resumption: the daemon side (`Link`, `HostConnection`,
-   `spawn_host`, registry) moves into `apps/consoled` (§14.2: consoled must not reach
-   console-session); fix `procenv`'s `CONSOLE_SESSION_ID` → `CONSOLE_KERNEL_SESSION_ID`
-   (§6.7); a host-endpoint name type in console-platform; dev-dependency on integration-tests
-   helpers allowed; "cleared here" in `output` → C-2.1 candidate (with `KernelSession::restore`).
-   Branch `worktree-agent-ab12f5a0b95a2c52f`.
-3. Spike E part 1 follow-up: kernel contract suite through pinned and in-box ConPTY (needs this
-   PC for the pinned build; keep it small for memory).
-4. Infra follow-ups (one Sonnet WP): pinned ConPTY in the Windows image; a `remote run` mode
-   that runs `cargo-nextest` outside cargo's job; GPUI's Linux libraries in the Linux image;
-   procenv identity variables from system sources; M0-03 review follow-ups.
-5. Spike I (text input, IME) with an EC2 Windows desktop session; benchmark harness;
-   `cargo xtask ci` on EC2; fresh-machine check (M0 exit); write the §19.1 ADRs.
-6. Ask the human: open questions 2 and 3 (spec clarifications, Spike K's spec changes incl. Git
-   Bash at Prompt level and fish pending); rust-analyzer ignoring `.claude/worktrees`.
-
-## Paused 2026-11-15 ≈21:20 UTC (earlier pause; resolved)
+Exit criteria met (report: `docs/progress/m0-exit.md`): every spike has a result and an ADR
+(K → ADR-102, V → ADR-103, H → ADR-104, I → ADR-110, E part 1 → ADR-111); a fresh Windows
+Server 2025 machine followed the README unmodified through clone, build, `cargo xtask ci`, and a
+dev instance (M0-24). Items carried into M1 are listed in the exit report. Next: M1 planning
+(notebook vertical slice, §17) and the human's new ideas.
 
 ## Milestone
 
@@ -104,18 +61,12 @@ nothing running.
 | M0-22 | Spike I: text input and accessibility on pinned GPUI (EC2 desktop) | opus | M0-17 | **merged** (62bd19b): 22 cases on a real Windows desktop — dead keys/AltGr (de, pl, sv), modifier sides, ja/zh/ko IMEs (composition and candidates at the caret, exact commits), UIA Edit with Value/Text, polite live region all pass; gaps closed by a 129-line `gpui_windows` patch in `vendor/` (physical key, Pause/Scroll/Num Lock, reconversion) plus Console code (system caret for the emoji panel); IMM32 meets every case. **D-10 decided: keep GPUI with the patch (ADR-110).** Open for the human: §8.4 "TSF" wording. ≈$1 |
 | M0-23 | Benchmark harness on v2: reference builders, §1.5 ids, baselines, noise table | sonnet | M0-17 | **merged** (0940439): `cargo xtask bench` on reference builders (c7g.4xlarge, c7i.2xlarge; `remote run --exclusive --instance-type`), C-2.0 codec, endpoint ping/connect, M-04 share, M-05 pwsh/bash, emulator throughput; 10 % gate, metrics with spread ≥ 7 % informational (`docs/progress/bench.md`); first baselines; review APPROVE_WITH_FOLLOWUPS (applied); < $2. Follow-ups: re-measure spreads on the final images; M-08 flood when the daemon serves output. Flaky v1 proptest found: `console-render viewport::tests::visible_range_matches_a_naive_scan` fails for line_counts [2,3,3,5,2], fanout 4, height 0, target 1, overdraw 0 (expected 0..1, got 0..0) — fix when the viewport is ported to `console-document-view` (M1) |
 | M0-24 | Fresh-machine check (M0 exit): base Windows image, documented prerequisites, clone/build/test/run; `procenv_windows` on a desktop | sonnet | M0-17, M0-21 | **merged** (27b1c3d) after review APPROVE_WITH_FOLLOWUPS (applied: no SYSTEM step on a resumed machine; terminate only what this invocation launched): `cargo xtask remote fresh` (base Windows Server 2025, on demand); run 4: all 12 README steps unmodified, ≈40 min, `xtask ci` passed (2,393 tests), dev window "Daemon: connected (version 0.1.0)", `procenv_windows` 12/12 interactive; README fixed; ≈$2.5. **M0 exit criterion met on Windows Server 2025**; a Windows 10/11 desktop PC run needs a person. Follow-up: `console daemon status` (F-044) |
+| M0-25 | Windows gate green on EC2: first completion latency on builder images | sonnet | M0-17 | **merged** (78974bb): cause = the builder volume's lazy restore from the image (first PowerShell start 34 s / 17 s, then 0.7 / 0.4 s), not PowerShell or Console; the contract harness pre-reads the shell's files once on builders only; Windows `xtask ci` passed twice; M1 fact: completion deadline must not block the loop (K.md "Cold start"); ≈$0.7. Follow-up: hydrate volumes at boot, then drop the pre-read |
 | M1 | v1 retirements S4, S10–S12 (console-text, console-document-view, encoders into console-terminal, console-ui port; delete console-render, console-input, session.proto): moved to M1, mostly UI porting that needs Spike I's result | | | planned |
 | M0-12 | Cleanup: delete `console-shell`, broker leftovers, hygiene rules per §14.2 | sonnet | M0-04, M0-07, M0-09 | **merged** (04776a2): −10,600 lines; dep-direction and os-cfg rules per §14.2 with tests; Linux 898/898; Windows: only the 2 known procenv failures |
 | M0-11 | `console-platform` on Linux: first runtime evidence | opus | M0-03 | **merged** (fec5b56): cause was group-writable test roots (builder umask 002), not `/tmp`; tests use `0700` roots, no check changed, stricter assertions, new real second-user peer test (root run); arm64 cpuinfo model. Linux 444/444. Windows EC2: 2 procenv tests fail under batch logon (no USERPROFILE in `HKCU\Volatile Environment`) — pre-existing, follow-up below |
 
-Follow-ups queued (not yet briefed): procenv identity variables (USERPROFILE, APPDATA,
-LOCALAPPDATA, USERNAME, USERDOMAIN) from system sources so non-interactive logons work; M0-03
-review follow-ups (SYSTEM reads of runner files, launch-lock expiry, bake owner checks);
-GPUI's Linux system libraries in the Linux image; stop rust-analyzer building agent worktrees
-(asked the human); a `remote run` mode that runs `cargo-nextest` directly (outside cargo's
-kill-on-close job) so Windows detachment tests run for real; the pinned ConPTY in the Windows
-builder image (EC2 Windows tests currently run through in-box ConPTY); delete `console-shell`,
-`broker_helper_main`, `SpawnMethod::InsideJob`, stale crate names in hygiene `deps.rs` and docs.
+Open items and follow-ups: `docs/progress/m0-exit.md`, "Carried into M1".
 
 Facts for every brief:
 - Agent shells on the local PC run **elevated** (High integrity); SSM runs as SYSTEM on EC2.
@@ -130,11 +81,6 @@ Facts for every brief:
   `xtask/src/remote`.
 - Agent worktrees are created from `origin/main` (`bb02d37`, the v1 briefs): every new agent
   first fast-forwards its branch to local `main`.
-
-Next (not yet briefed): workspace layout per §14 and retirements (after M0-01), store skeleton
-(after M0-02), Spike H (after M0-02, M0-03), Spike I (after the Windows image and a desktop
-session), daemon skeleton with autostart and detachment, pinned GPUI window, benchmark harness,
-`cargo xtask ci` on EC2, fresh-machine check.
 
 ## Open questions for the human (default taken meanwhile)
 
@@ -164,13 +110,12 @@ clarifications adopted → spec v2.1 by M0-15; Git Bash at Prompt level and fish
 
 ## EC2 resources alive
 
-All regions, checked by the lead 2026-11-15 ≈21:15 UTC: **0 instances, 0 open spot requests,
-0 Elastic IPs, 0 NAT gateways**; one root volume (`vol-0dcc2d0799412a155`) of a builder
-terminated at 21:07 in AWS-side `deleting`. Kept between sessions (allowed by the kickoff):
-builder images `console-linux-arm64-20261115-202627` (≈$0.57/mo) and
-`console-windows-20261115-203028` (≈$1.56/mo), the project bucket (≈$0.003/mo), IAM role,
-instance profile and scoped agent policy, security group (no inbound), log group (7 days), and
-a default VPC that setup created because the region had none (free).
+Checked by the lead 2026-11-18 22:20 local after `remote sweep --all`: **0 instances, 0 volumes,
+0 open spot requests**. Kept between sessions: images `console-windows-20261118-202413`
+(ami-0cf9b241fdcb3b12c, 34 GiB snapshot ≈$1.71/mo) and `console-linux-arm64-20261118-184316`
+(ami-0989be5e446a4ea47, ≈$0.56/mo), the bucket (7.0 GiB, ≈$0.16/mo; transient prefixes expire
+after 3 days, `cache/` after 14), IAM role, instance profile and scoped policy, security group
+(no inbound), log group (7 days), default VPC.
 
 ## Cost
 
@@ -179,6 +124,7 @@ a default VPC that setup created because the region had none (free).
 | 2026-11-15 | $0.00 | $195 (incl. tax) | Account spend is earlier, non-Console usage (a c7a.8xlarge, ~85 h, gone); the human's own $100 budget is already exceeded by it |
 | 2026-11-15 end | ≈$1.30 estimated (24 spot instances, ≈4.4 instance-h; budget figure not yet updated by AWS) | — | All from M0-03 |
 | 2026-11-16 16:40 | $0.62 (budget `console-build-farm` and Cost Explorer, tag `Project=console`; 0.4 % of cap) | — | Session start; 0 instances; spot: c7g.2xlarge $0.051, c7g.4xlarge $0.067, r6i.xlarge (Win) $0.211, c6i.2xlarge (Win) $0.404 |
+| 2026-11-18 22:20 local (M0 exit) | $6.37 per the budget (4.2 %; AWS lags about a day) | — | Estimated from the agents' instance-minutes, M0 in total ≈ $15–20 (today: M0-17 ≈$8, M0-24 ≈$2.5, M0-21/22/23 ≈$1–2 each, M0-25 ≈$0.7, lead runs ≈$0.5) |
 
 Spot choice 2026-11-15: Linux arm64 c7g.4xlarge $0.0685/h; Windows m6i.2xlarge $0.409/h.
 
@@ -189,10 +135,9 @@ Spot choice 2026-11-15: Linux arm64 c7g.4xlarge $0.0685/h; Windows m6i.2xlarge $
 | ac7d784 (M0-06 + M0-07) | Windows 10 local (slot) | fmt ok; hygiene 0 violations; clippy `-D warnings` ok for console-pty, -platform, -client, consoled, integration-tests, xtask; nextest 1148/1148 passed (job cases print visible SKIPs inside cargo's job) |
 | 1b83e75 (after M0-18, M0-19, M0-16) | Linux arm64, EC2 | **`cargo xtask ci` PASSED**: fmt, hygiene, clippy, nextest 2,146/2,146, x86_64 Linux check, deny (Windows/Apple targets skipped with reasons) |
 | e315e04 (after M0-17 rounds 1–2, M0-21, M0-22, hygiene fix for `vendor/`) | Linux arm64, EC2 | **`cargo xtask ci` PASSED**: nextest 2,176/2,176 (run 20261118-184738-c0ef). Windows pending M0-17 final image (aarch64 vt) and M0-25 (first completion latency on a fresh builder: powershell 5.1 fails at 32 s, pwsh passes at 46 s) |
+| 6bee5e0 (M0 exit: all of M0 merged) | Windows, EC2 builder image | **`cargo xtask ci` PASSED** (run 20261118-220658-c7c4): fmt, hygiene, clippy, nextest, check aarch64-pc-windows-msvc, deny; Linux at 27b1c3d passed (same code apart from docs and the test-harness gate) |
 | 27b1c3d (after M0-17 final, M0-23, M0-24) | Linux arm64, EC2 | **`cargo xtask ci` PASSED** (run 20261118-211428-c4a7). Windows: fresh base image passes `xtask ci` (2,393 tests, M0-24); builder image waits for M0-25 |
 | adca946 (after M0-05, M0-12, lock and clippy fixes) | Linux arm64, EC2 | clippy `--all-targets -D warnings` on all default members: clean (M0-12 had left 3 xtask clippy errors; fixed by the lead). Rule from now on: every merge batch runs clippy **and** nextest on Linux |
 | 65371cd (after M0-05) | Linux arm64, EC2 | nextest 2,074/2,075 (only deferred console-wsl) |
 | 18fab42 (after M0-09, M0-11, M0-04) | Linux arm64, EC2 | nextest default members 2,140/2,143; failing only retiring `console-shell` (2) and deferred `console-wsl` (1) |
 | 22ac9fe (after M0-02, M0-03, M0-08) | **Linux arm64, EC2 — first Linux run ever** | nextest default members: 2,444/2,511 passed, 67 failed. Clean: domain, protocol, store, terminal, xtask. Failing: v1 daemon/client/integration tests (54, being rewritten by M0-09), console-platform (9) + benchmarks (1) → M0-11, console-pty c10 → Spike K, retiring console-mux (2)/console-shell (2), deferred console-wsl (1). Common cause in sampled cases: tests put runtime dirs directly under `/tmp` (the check correctly refuses a world-writable parent). GPUI crates need Linux system libraries on the image (fontconfig etc.) — image follow-up |
-
-| M0-25 | Windows gate green on EC2: first completion latency on builder images (fresh machine passes) | sonnet | M0-17 | running |
