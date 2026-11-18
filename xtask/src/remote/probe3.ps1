@@ -168,8 +168,8 @@ Remove-Tree $checkDir
 Remove-Tree $canary
 Remove-Item -Force -Path 'C:\console\tasks\check.ps1'
 Write-Output '== nothing SYSTEM runs, reads, or finds by name, and no pinned library, is owned or writable by console-runner'
-# The SIDs in console-runner's batch-logon token: the user and its groups.
-$tokenSids = @($sid, 'S-1-1-0', 'S-1-5-32-545', 'S-1-5-3', 'S-1-5-4', 'S-1-5-11', 'S-1-5-15', 'S-1-5-113', 'S-1-2-0', 'S-1-2-1')
+# The SIDs in console-runner's tokens (batch logon and desktop session): the user and its groups.
+$tokenSids = @($sid, 'S-1-1-0', 'S-1-5-32-545', 'S-1-5-3', 'S-1-5-4', 'S-1-5-11', 'S-1-5-15', 'S-1-5-113', 'S-1-5-64-10', 'S-1-2-0', 'S-1-2-1')
 # Create files, create folders, delete children, delete, change permissions, take ownership,
 # generic write, generic all.
 $writeMask = 0x2 -bor 0x4 -bor 0x40 -bor 0x10000 -bor 0x40000 -bor 0x80000 -bor 0x40000000 -bor 0x10000000
