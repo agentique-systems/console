@@ -357,8 +357,9 @@ fn a_daemon_of_another_channel_is_refused_and_the_host_serves_its_own() {
 
 /// A host asked to stop ends its kernel and exits; the frames it had queued for its daemon are
 /// written whole, so the daemon reads the end of the connection at a frame boundary (a frame
-/// cut short would be `IpcError::Closed`). The host runs in this process, as the debugger's
-/// `--foreground` host does.
+/// cut short would be `IpcError::Closed`). The daemon reads nothing for a moment before the
+/// stop, so that the connection is full and the host's writer is in the middle of a frame. The
+/// host runs in this process, as the debugger's `--foreground` host does.
 fn a_host_asked_to_stop_writes_its_last_frames_whole() {
     let dir = private_dir();
     let channel = unique_channel("stop");
@@ -371,6 +372,7 @@ fn a_host_asked_to_stop_writes_its_last_frames_whole() {
         let mut daemon = Daemon::connect(kernel_session, &identity, 0, Vec::new()).await.unwrap();
         daemon.launch(kernel_launch("flood", &[(TAG, "stop".into())])).await.unwrap();
         daemon.until(STEP, |daemon| daemon.lines.len() >= 20_000).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
         stop.send(()).unwrap();
         // From here the daemon only reads: the host no longer does.
         (daemon.hold_acks, daemon.hold_credit) = (true, true);
