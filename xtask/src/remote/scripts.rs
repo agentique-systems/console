@@ -1716,11 +1716,11 @@ id runner > /dev/null 2>&1 || useradd --create-home --shell /bin/bash runner
 id runner
 echo "== the toolchain: root's, read-only for runner, except the cargo caches"
 # What every run executes (/opt/rustup, /opt/cargo/bin) and the cargo configuration every run
-# reads (/opt/cargo/config.toml, and /opt/cargo/config, made empty so that runner cannot
-# create it) belong to root. runner may add entries to /opt/cargo (cargo's registry and git
-# caches and lock files): the directory is its group's and sticky, so runner cannot rename or
-# delete root's entries.
-: > /opt/cargo/config
+# reads (/opt/cargo/config.toml, and /opt/cargo/config, a hard link to it so that runner cannot
+# create the legacy name; cargo sees one file under both names and does not warn) belong to
+# root. runner may add entries to /opt/cargo (cargo's registry and git caches and lock files):
+# the directory is its group's and sticky, so runner cannot rename or delete root's entries.
+ln -f /opt/cargo/config.toml /opt/cargo/config
 chown -R -h root:root /opt/rustup /opt/cargo
 chmod -R go-w /opt/rustup /opt/cargo
 chgrp runner /opt/cargo
@@ -1950,8 +1950,9 @@ if (-not (Test-BatchRight $line)) { throw 'console-runner did not get the batch 
 Remove-Item -Force -Path 'C:\console\rights.inf', 'C:\console\rights.sdb' -ErrorAction SilentlyContinue
 Write-Output '== the toolchain: SYSTEM''s, read-only for console-runner, except the cargo caches'
 # What every run executes (C:\rust\rustup, C:\rust\cargo\bin) and the cargo configuration every
-# run reads (C:\rust\cargo\config and config.toml, made empty so that console-runner cannot
-# create them) belong to SYSTEM and Administrators; console-runner may read them. It may add
+# run reads (C:\rust\cargo\config.toml, made empty, and config, a hard link to it, so that
+# console-runner cannot create either name; cargo sees one file under both names and does not
+# warn) belong to SYSTEM and Administrators; console-runner may read them. It may add
 # entries to C:\rust\cargo (cargo's registry and git caches and lock files) and change what it
 # added, but has no right to replace or delete what is there. C:\.cargo, where cargo would look
 # for a configuration above the working directory and a user could create one, is made the
@@ -1970,7 +1971,9 @@ foreach ($proxy in $proxies) {
   New-Item -ItemType HardLink -Path $proxy.FullName -Value $target | Out-Null
 }
 Write-Output ('rustup proxies made hard links: {0}' -f $proxies.Count)
-foreach ($file in 'C:\rust\cargo\config', 'C:\rust\cargo\config.toml') { if (-not (Test-Path -LiteralPath $file)) { [IO.File]::WriteAllText($file, '') } }
+if (-not (Test-Path -LiteralPath 'C:\rust\cargo\config.toml')) { [IO.File]::WriteAllText('C:\rust\cargo\config.toml', '') }
+Remove-Item -Force -LiteralPath 'C:\rust\cargo\config' -ErrorAction SilentlyContinue
+New-Item -ItemType HardLink -Path 'C:\rust\cargo\config' -Value 'C:\rust\cargo\config.toml' | Out-Null
 New-Item -ItemType Directory -Force -Path 'C:\.cargo' | Out-Null
 foreach ($dir in 'C:\rust', 'C:\.cargo') {
   Invoke-Native "$system\icacls.exe" @($dir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', '*S-1-5-32-545:(OI)(CI)RX') | Out-Null
@@ -3331,7 +3334,9 @@ mod tests {
         // The toolchain and the cargo configuration are SYSTEM's / root's; the user may add to
         // CARGO_HOME but not replace or delete what is there.
         let windows = bake(Os::Windows, &toolchain(), &source());
-        assert!(windows.contains("foreach ($file in 'C:\\rust\\cargo\\config', 'C:\\rust\\cargo\\config.toml') { if (-not (Test-Path -LiteralPath $file)) { [IO.File]::WriteAllText($file, '') } }"));
+        assert!(windows.contains(
+            "New-Item -ItemType HardLink -Path 'C:\\rust\\cargo\\config' -Value 'C:\\rust\\cargo\\config.toml'"
+        ));
         assert!(windows.contains("foreach ($dir in 'C:\\rust', 'C:\\.cargo') {"));
         // rustup's proxies are plain files (hard links), not links, before the checks.
         let proxies = windows
@@ -3349,7 +3354,7 @@ mod tests {
         assert!(windows.contains("Test-Report 'toolchain: cargo cache writable'"));
         assert!(windows.contains("if ($report -match '^toolchain: .* ALLOWED$') { throw"));
         let linux = bake(Os::LinuxArm64, &toolchain(), &source());
-        assert!(linux.contains(": > /opt/cargo/config\nchown -R -h root:root /opt/rustup /opt/cargo\nchmod -R go-w /opt/rustup /opt/cargo\nchgrp runner /opt/cargo\nchmod 1775 /opt/cargo\n"));
+        assert!(linux.contains("ln -f /opt/cargo/config.toml /opt/cargo/config\nchown -R -h root:root /opt/rustup /opt/cargo\nchmod -R go-w /opt/rustup /opt/cargo\nchgrp runner /opt/cargo\nchmod 1775 /opt/cargo\n"));
         assert!(
             linux.contains(
                 "install -d -o runner -g runner -m 0755 /opt/cargo/registry /opt/cargo/git"

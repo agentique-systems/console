@@ -215,8 +215,8 @@ status. The timeout bounds both commands together.
 - **What one run leaves for the next.** A Windows builder takes run after run (Linux builders
   serve one). A run cannot change what a later run executes, or the configuration the later
   run's cargo and git read: no process survives (above); `rustup`, `cargo/bin`, and the cargo
-  configuration files in `CARGO_HOME` (present in the image, empty on Windows, so that the
-  user cannot create them) belong to root/SYSTEM and are read-only for the user, as is
+  configuration in `CARGO_HOME` (`config.toml`, empty on Windows, and `config`, a hard link
+  to it, so that the user cannot create either name; cargo sees one file and does not warn) belong to root/SYSTEM and are read-only for the user, as is
   `C:\.cargo` (where cargo would look for a configuration above `C:\r\work`, and a user could
   otherwise create one); the user may add entries to `CARGO_HOME` (cargo's caches and lock
   files) but not replace or delete what is there (Linux: the directory is the runner group's
