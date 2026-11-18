@@ -21,14 +21,12 @@ pub const OS_KEY: &str = "ConsoleOs";
 /// The tag that records a builder's memory in GiB (a reused builder must meet a run's floor).
 pub const MEMORY_KEY: &str = "ConsoleMemGiB";
 
-/// The tag that marks a builder other runs may share (`yes`): a warm Windows builder. Linux
-/// builders, image bakes, and builders of `--as-system` runs carry `no` and serve one run.
+/// The tag that says which runs may share a builder: `yes`, a warm Windows builder any
+/// Windows run may take; `desktop`, a Windows desktop builder (its standard user is logged on
+/// to the console session) that only `remote run --desktop` runs take; `no`, a builder that
+/// serves one run (Linux builders, image bakes, `--as-system` runs). A desktop builder is not
+/// `yes`, so no tool that does not know desktop builders ever takes one.
 pub const REUSE_KEY: &str = "ConsoleReuse";
-
-/// The tag that marks a Windows desktop builder (`yes`): its standard user is logged on to the
-/// console session, and it takes only `remote run --desktop` runs (the scripts' "Desktop
-/// builders").
-pub const DESKTOP_KEY: &str = "ConsoleDesktop";
 
 /// An ordered list of tags.
 #[derive(Clone, Debug, PartialEq, Eq)]

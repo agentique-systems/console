@@ -66,9 +66,9 @@ pub struct Builder {
     pub memory_gib: u64,
     /// The image it was launched from.
     pub image: String,
-    /// `ConsoleReuse=yes`: other runs may share it.
+    /// `ConsoleReuse=yes` or `desktop`: other runs may share it.
     pub reusable: bool,
-    /// `ConsoleDesktop=yes`: a desktop builder (takes only `--desktop` runs).
+    /// `ConsoleReuse=desktop`: a desktop builder (takes only `--desktop` runs).
     pub desktop: bool,
 }
 
@@ -91,8 +91,8 @@ pub fn parse_instances(value: &Value) -> Vec<Builder> {
                 expires_at: tag(i, "ExpiresAt").and_then(clock::parse_utc),
                 memory_gib: tag(i, tags::MEMORY_KEY).and_then(|m| m.parse().ok()).unwrap_or(0),
                 image: str_at(i, "/ImageId").unwrap_or("").to_string(),
-                reusable: tag(i, tags::REUSE_KEY) == Some("yes"),
-                desktop: tag(i, tags::DESKTOP_KEY) == Some("yes"),
+                reusable: matches!(tag(i, tags::REUSE_KEY), Some("yes" | "desktop")),
+                desktop: tag(i, tags::REUSE_KEY) == Some("desktop"),
             })
         })
         .collect()
@@ -110,7 +110,7 @@ pub fn list(ctx: &Ctx, states: &str) -> anyhow::Result<Vec<Builder>> {
     Ok(parse_instances(&value))
 }
 
-/// Running builders of `os` that may take a run: marked shareable (`ConsoleReuse=yes`), of the
+/// Running builders of `os` that may take a run: marked shareable (`ConsoleReuse`), of the
 /// run's kind (a desktop run takes only desktop builders, any other run never takes one),
 /// launched from the current `image` (so a new image takes effect at once), not an image bake,
 /// enough memory, and at least `min_remaining` seconds before their lifetime ends. Newest first.
@@ -147,9 +147,9 @@ pub struct Launch<'a> {
     pub purpose: &'a str,
     /// Lifetime in minutes (`ExpiresAt`, which the builder's guard enforces).
     pub lifetime_minutes: u32,
-    /// Other runs may share it (`ConsoleReuse=yes`).
+    /// Other runs may share it (`ConsoleReuse=yes`, or `desktop` for a desktop builder).
     pub reusable: bool,
-    /// A Windows desktop builder (`ConsoleDesktop=yes`): its user data also sets up the
+    /// A Windows desktop builder (`ConsoleReuse=desktop`): its user data also sets up the
     /// auto-logon of the standard user and restarts it once.
     pub desktop: bool,
 }
@@ -166,6 +166,16 @@ pub fn check_capacity(running: usize, max_builders: u32) -> Result<(), String> {
     Ok(())
 }
 
+/// The `ConsoleReuse` value of a launch: `desktop` for a desktop builder, `yes` for one other
+/// runs may share, `no` for one that serves one run (see [`tags::REUSE_KEY`]).
+pub fn reuse_tag(launch: &Launch<'_>) -> &'static str {
+    match (launch.desktop, launch.reusable) {
+        (true, _) => "desktop",
+        (false, true) => "yes",
+        (false, false) => "no",
+    }
+}
+
 /// The `RunInstances` request for one offer.
 pub fn run_instances_request(
     launch: &Launch<'_>,
@@ -180,8 +190,7 @@ pub fn run_instances_request(
     let tags = Tags::new(launch.purpose, Some(expires))
         .with(tags::OS_KEY, launch.os.name())
         .with(tags::MEMORY_KEY, &offer.memory_gib.to_string())
-        .with(tags::REUSE_KEY, if launch.reusable { "yes" } else { "no" })
-        .with(tags::DESKTOP_KEY, if launch.desktop { "yes" } else { "no" });
+        .with(tags::REUSE_KEY, reuse_tag(launch));
     let mut resources = vec!["instance", "volume", "network-interface"];
     if spot {
         resources.push("spot-instances-request");
@@ -885,7 +894,6 @@ mod tests {
             r#"{"Key":"ConsoleOs","Value":"linux-arm64"}"#,
             r#"{"Key":"ConsoleMemGiB","Value":"32"}"#,
             r#"{"Key":"ConsoleReuse","Value":"no"}"#,
-            r#"{"Key":"ConsoleDesktop","Value":"no"}"#,
         ] {
             assert!(tags.contains(needle), "{needle} in {tags}");
         }
@@ -904,7 +912,7 @@ mod tests {
         assert!(
             desktop["TagSpecifications"][0]["Tags"]
                 .to_string()
-                .contains(r#"{"Key":"ConsoleDesktop","Value":"yes"}"#)
+                .contains(r#"{"Key":"ConsoleReuse","Value":"desktop"}"#)
         );
     }
 
@@ -985,8 +993,7 @@ mod tests {
                       {"Key": "ConsoleOs", "Value": "linux-arm64"},
                       {"Key": "ExpiresAt", "Value": "2026-11-15T22:04:05Z"},
                       {"Key": "ConsoleMemGiB", "Value": "32"},
-                      {"Key": "ConsoleReuse", "Value": "yes"},
-                      {"Key": "ConsoleDesktop", "Value": "yes"}]},
+                      {"Key": "ConsoleReuse", "Value": "desktop"}]},
             {"InstanceId": "i-theirs", "State": {"Name": "running"}, "Tags": []}
         ]}]});
         let parsed = parse_instances(&value);

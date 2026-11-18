@@ -184,8 +184,9 @@ status. The timeout bounds both commands together.
 
 GUI tests (Spike I: input methods, AltGr, UI Automation; the fresh-machine check) need a real
 interactive desktop. A desktop builder is a Windows builder from the same image, tagged
-`ConsoleDesktop=yes`, whose standard user `console-runner` is logged on to the console session
-by Winlogon's auto-logon:
+`ConsoleReuse=desktop` (not `yes`, so a tool that does not know desktop builders never takes
+one), whose standard user `console-runner` is logged on to the console session by Winlogon's
+auto-logon:
 
 - **Setup.** The builder's user data (after the guard) runs once: it generates a random
   password on the instance (24 bytes from the system's cryptographic generator), sets it on
