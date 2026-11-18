@@ -95,19 +95,26 @@ fn warm_shell_files(kind: ShellKind) {
     };
     let done = std::env::temp_dir().join(format!("console-kernel-tests-warm-{name}.done"));
     let lock = std::env::temp_dir().join("console-kernel-tests-warm.lock");
-    // A lock left by a killed process ends the wait.
+    // A reader that never finishes ends the wait.
     let until = Instant::now() + Duration::from_secs(240);
     while !done.exists() && Instant::now() < until {
-        eprintln!("warm: pid {} try lock", std::process::id());
         if std::fs::OpenOptions::new().write(true).create_new(true).open(&lock).is_ok() {
             for tree in &trees {
-                let started = Instant::now();
                 read_tree(tree);
-                eprintln!("warm {}: {:?}", tree.display(), started.elapsed());
             }
-            eprintln!("warm: pid {} writes {}: {:?}", std::process::id(), done.display(), std::fs::write(&done, b""));
+            let _ = std::fs::write(&done, b"");
             let _ = std::fs::remove_file(&lock);
         } else {
+            // A lock older than any reader needs belongs to a killed process (builders are
+            // reused between runs).
+            let stale = std::fs::metadata(&lock)
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|time| time.elapsed().ok())
+                .is_some_and(|age| age > Duration::from_secs(150));
+            if stale {
+                let _ = std::fs::remove_file(&lock);
+            }
             std::thread::sleep(Duration::from_millis(200));
         }
     }
