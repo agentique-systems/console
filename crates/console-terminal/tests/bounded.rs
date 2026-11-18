@@ -11,7 +11,7 @@ use std::io::Write as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use console_terminal::{
-    GhosttyScreen, FEED_PIECE, MAX_PENDING_ROWS, MarkerScanner, ScreenOptions, VtScreen,
+    FEED_PIECE, GhosttyScreen, MAX_PENDING_ROWS, MarkerScanner, ScreenOptions, VtScreen,
 };
 
 struct Counting;

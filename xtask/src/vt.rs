@@ -286,13 +286,7 @@ fn vt_bench(optimized: bool, verb: &str, rest: &[&str]) -> Command {
             command.args(["--config", config]);
         }
     }
-    command.args([
-        verb,
-        "-p",
-        "console-terminal",
-        "--example",
-        "vt_bench",
-    ]);
+    command.args([verb, "-p", "console-terminal", "--example", "vt_bench"]);
     command.args(rest);
     command
 }
