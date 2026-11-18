@@ -13,6 +13,8 @@ publish.workspace = true
 anyhow.workspace = true
 bytes.workspace = true
 clap.workspace = true
+# Kernel sessions, runs, input events, and screens of the host protocol (`hosts`, spec §6.3).
+console-domain.workspace = true
 console-platform.workspace = true
 console-protocol.workspace = true
 # Encoded sizes of queued frames, for the byte bound of a client's queue.

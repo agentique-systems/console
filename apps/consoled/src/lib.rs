@@ -82,6 +82,7 @@ use tracing_subscriber::filter::LevelFilter;
 
 pub mod conn;
 pub mod control;
+pub mod hosts;
 pub mod hub;
 pub mod logging;
 pub mod ops;

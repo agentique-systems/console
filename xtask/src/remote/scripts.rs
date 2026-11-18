@@ -44,6 +44,12 @@
 //!   for a service to start a program as another user. A later work package can give the same
 //!   user an auto-logon desktop session for GUI tests (it then sets a password of its own).
 //!
+//! A run's command is `cargo <args>`, or with `--direct-nextest` `cargo-nextest <args>`
+//! ([`Program`]), optionally after one `cargo` command (`--prepare`). Run directly,
+//! `cargo-nextest` is the parent of the test processes: on Windows they are then not inside the
+//! kill-on-close job that `cargo` puts around everything it starts and that forbids breakaway,
+//! so a test can start a process detached the way the product does (spec §6.3, §6.8).
+//!
 //! Every job log starts with the identity it runs under (`id`, `whoami /user /groups`).
 //! Compilations go through `sccache`, whose server runs the compiler: the user's runs and
 //! `--as-system` runs use different server ports, so a SYSTEM server never compiles user code.
@@ -275,6 +281,26 @@ pub fn user_data(os: Os) -> String {
     fill(if os.is_windows() { WINDOWS_USER_DATA } else { LINUX_USER_DATA }, &values)
 }
 
+/// The program a run's job starts with the user's arguments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Program {
+    /// `cargo <args>`.
+    Cargo,
+    /// `cargo-nextest <args>`, run directly rather than through `cargo` (`--direct-nextest`).
+    Nextest,
+}
+
+impl Program {
+    /// The program's name, as the job calls it (found on the user's `PATH`, which starts with
+    /// the toolchain's `bin` directory).
+    pub fn name(self) -> &'static str {
+        match self {
+            Program::Cargo => "cargo",
+            Program::Nextest => "cargo-nextest",
+        }
+    }
+}
+
 /// One run's job.
 pub struct Job<'a> {
     /// Builder OS.
@@ -287,8 +313,13 @@ pub struct Job<'a> {
     pub region: &'a str,
     /// Leased working-directory slot.
     pub slot: u32,
-    /// Arguments of `cargo`, checked with [`check_args`].
+    /// The program of the run's command.
+    pub program: Program,
+    /// Arguments of the program, checked with [`check_args`].
     pub cargo_args: &'a [String],
+    /// Arguments of a `cargo` command run before it (empty: none), checked with
+    /// [`check_args`].
+    pub prepare: &'a [String],
     /// Run as root / SYSTEM instead of the builder's standard user.
     pub as_system: bool,
     /// The command timeout; on Windows also the limit of the user's scheduled task.
@@ -314,6 +345,9 @@ pub fn job(job: &Job<'_>) -> String {
             ("CACHE_PREFIX", ps_quote(&cache_prefix)),
             ("SCCACHE_PORT", ps_quote(sccache_port)),
             ("CARGO_ARGS", ps_array(job.cargo_args)),
+            ("PREPARE_ARGS", ps_array(job.prepare)),
+            ("PROGRAM", ps_quote(job.program.name())),
+            ("PROGRAM_NAME", job.program.name().to_string()),
         ]);
         let mut values = common.to_vec();
         values.extend([
@@ -325,6 +359,7 @@ pub fn job(job: &Job<'_>) -> String {
         fill(WINDOWS_JOB, &values)
     } else {
         let quoted: Vec<String> = job.cargo_args.iter().map(|a| sh_quote(a)).collect();
+        let prepare: Vec<String> = job.prepare.iter().map(|a| sh_quote(a)).collect();
         let as_user = if job.as_system { "" } else { "sudo -u runner -H" };
         let values = [
             ("RUN", sh_quote(job.run_id)),
@@ -337,6 +372,8 @@ pub fn job(job: &Job<'_>) -> String {
             ("ROOT_PATH", LINUX_ROOT_PATH.to_string()),
             ("TIMEOUT_SECS", (u64::from(job.timeout_minutes) * 60).to_string()),
             ("CARGO_ARGS", quoted.join(" ")),
+            ("PREPARE_ARGS", prepare.join(" ")),
+            ("PROGRAM", job.program.name().to_string()),
         ];
         wrap_bash(&format!("job-{}", job.run_id), &fill(LINUX_JOB, &values))
     }
@@ -554,6 +591,7 @@ build_env=(env RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin
   SCCACHE_S3_USE_SSL=true SCCACHE_SERVER_PORT=@SCCACHE_PORT@)
 # The user's arguments, one single-quoted word each; they are never parsed by a shell again.
 cargo_args=(@CARGO_ARGS@)
+prepare_args=(@PREPARE_ARGS@)
 # Build results are collected and uploaded by the user that made them, so root never follows
 # a link the build could have made. A fixed text: $1 is the work directory, $2 the destination.
 collect='cd "$1" 2>/dev/null || exit 0
@@ -604,13 +642,23 @@ if ! grep -qs junit .config/nextest.toml; then
     >> .config/nextest.toml
 fi
 if [ "${#as_user[@]}" -gt 0 ]; then chown -R runner:runner "$work" || exit; fi
-echo "== cargo ${cargo_args[*]}"
+# The command timeout bounds both commands together; SSM's own limit is a few minutes longer,
+# so finish always runs.
+deadline=$(( $(date +%s) + @TIMEOUT_SECS@ ))
+left() { local s=$(( deadline - $(date +%s) )); if [ "$s" -lt 1 ]; then s=1; fi; echo "$s"; }
+if [ "${#prepare_args[@]}" -gt 0 ]; then
+  echo "== cargo ${prepare_args[*]}"
+  "${as_user[@]}" "${build_env[@]}" timeout -k 60 "$(left)" cargo "${prepare_args[@]}" 2>&1 \
+    | tee "$out/prepare.log"
+  code=${PIPESTATUS[0]}
+  if [ "$code" -ne 0 ]; then echo "== cargo exited with $code"; exit "$code"; fi
+fi
+echo "== @PROGRAM@ ${cargo_args[*]}"
 started=$(date +%s)
-# The command timeout; SSM's own limit is a few minutes longer, so finish always runs.
-"${as_user[@]}" "${build_env[@]}" timeout -k 60 @TIMEOUT_SECS@ cargo "${cargo_args[@]}" 2>&1 \
+"${as_user[@]}" "${build_env[@]}" timeout -k 60 "$(left)" @PROGRAM@ "${cargo_args[@]}" 2>&1 \
   | tee "$out/cargo.log"
 code=${PIPESTATUS[0]}
-echo "== cargo exited with $code after $(( $(date +%s) - started )) s"
+echo "== @PROGRAM@ exited with $code after $(( $(date +%s) - started )) s"
 exit "$code"
 "##;
 
@@ -823,10 +871,16 @@ try {
   }
   # The user's arguments, one single-quoted string each; never evaluated as code.
   $cargoArgs = @CARGO_ARGS@
-  $log.WriteLine("== cargo $($cargoArgs -join ' ')")
+  $prepareArgs = @PREPARE_ARGS@
+  if ($prepareArgs.Count -gt 0) {
+    $log.WriteLine("== cargo $($prepareArgs -join ' ')")
+    $code = Invoke-Logged 'cargo' $prepareArgs
+    if ($code -ne 0) { throw "cargo exited with $code" }
+  }
+  $log.WriteLine("== @PROGRAM_NAME@ $($cargoArgs -join ' ')")
   $started = Get-Date
-  $code = Invoke-Logged 'cargo' $cargoArgs
-  $log.WriteLine(("== cargo exited with {0} after {1:N0} s" -f $code, ((Get-Date) - $started).TotalSeconds))
+  $code = Invoke-Logged @PROGRAM@ $cargoArgs
+  $log.WriteLine(("== @PROGRAM_NAME@ exited with {0} after {1:N0} s" -f $code, ((Get-Date) - $started).TotalSeconds))
 } catch {
   $log.WriteLine("error: $_")
 } finally {
@@ -1293,7 +1347,9 @@ mod tests {
             bucket: "console-build-1-eu-north-1",
             region: "eu-north-1",
             slot: 0,
+            program: Program::Cargo,
             cargo_args: &args(cargo),
+            prepare: &[],
             as_system,
             timeout_minutes: 60,
         })
@@ -1310,7 +1366,9 @@ mod tests {
             bucket: "b",
             region: "eu-north-1",
             slot: 1,
+            program: Program::Cargo,
             cargo_args: &args(cargo),
+            prepare: &[],
             as_system,
             timeout_minutes: 45,
         })
@@ -1456,8 +1514,10 @@ mod tests {
         assert!(script.contains("--recursive --no-follow-symlinks"));
         assert!(script.contains("if [ \"$status\" -eq 194 ]; then"));
         assert!(script.contains("trap finish EXIT"));
-        // The command timeout (60 minutes here); SSM's own limit is longer.
-        assert!(script.contains(" timeout -k 60 3600 cargo \"${cargo_args[@]}\""));
+        // The command timeout (60 minutes here) bounds both commands; SSM's own limit is longer.
+        assert!(script.contains("\ndeadline=$(( $(date +%s) + 3600 ))\n"));
+        assert!(script.contains(" timeout -k 60 \"$(left)\" cargo \"${cargo_args[@]}\""));
+        assert!(script.contains("\nprepare_args=()\n"), "no command before cargo");
     }
 
     #[test]
@@ -1694,7 +1754,9 @@ mod tests {
                     bucket: "b",
                     region: "x",
                     slot: 0,
+                    program: Program::Cargo,
                     cargo_args: &cargo,
+                    prepare: &[],
                     as_system,
                     timeout_minutes: 60,
                 }));
@@ -1706,5 +1768,71 @@ mod tests {
             assert!(!lower.contains("encodedcommand"));
             assert!(!lower.contains("frombase64"));
         }
+    }
+
+    fn direct_job(os: Os, cargo: &[&str], prepare: &[&str]) -> String {
+        job(&Job {
+            os,
+            run_id: "r2",
+            bucket: "b",
+            region: "eu-north-1",
+            slot: 0,
+            program: Program::Nextest,
+            cargo_args: &args(cargo),
+            prepare: &args(prepare),
+            as_system: false,
+            timeout_minutes: 30,
+        })
+    }
+
+    #[test]
+    fn a_direct_linux_job_runs_cargo_nextest_after_its_cargo_command() {
+        let script = direct_job(Os::LinuxArm64, &["nextest", "run", "-p", "x"], &["xtask", "vt"]);
+        no_placeholder_left(&script);
+        assert!(script.contains("\ncargo_args=('nextest' 'run' '-p' 'x')\n"));
+        assert!(script.contains("\nprepare_args=('xtask' 'vt')\n"));
+        assert!(script.contains("\necho \"== cargo-nextest ${cargo_args[*]}\"\n"));
+        assert!(script.contains(" timeout -k 60 \"$(left)\" cargo-nextest \"${cargo_args[@]}\""));
+        assert!(script.contains(" timeout -k 60 \"$(left)\" cargo \"${prepare_args[@]}\""));
+        // A failed command before it ends the job with its status; nextest never runs then.
+        let prepare = script.find("cargo \"${prepare_args[@]}\"").unwrap();
+        let nextest = script.find("cargo-nextest \"${cargo_args[@]}\"").unwrap();
+        let between = &script[prepare..nextest];
+        assert!(between.contains(
+            "if [ \"$code\" -ne 0 ]; then echo \"== cargo exited with $code\"; exit \"$code\"; fi"
+        ));
+        // Both run as the standard user.
+        assert_eq!(script.matches("\"${as_user[@]}\" \"${build_env[@]}\" timeout").count(), 2);
+    }
+
+    #[test]
+    fn a_direct_windows_job_runs_cargo_nextest_after_its_cargo_command() {
+        let script = direct_job(Os::Windows, &["nextest", "run", "-p", "x"], &["xtask", "vt"]);
+        no_placeholder_left(&script);
+        let body = script.split("$body = @'\n").nth(1).unwrap().split("\n'@\n").next().unwrap();
+        assert!(body.contains("$cargoArgs = @('nextest', 'run', '-p', 'x')"));
+        assert!(body.contains("$prepareArgs = @('xtask', 'vt')"));
+        assert!(body.contains("$code = Invoke-Logged 'cargo' $prepareArgs"));
+        assert!(body.contains("if ($code -ne 0) { throw \"cargo exited with $code\" }"));
+        assert!(body.contains("$log.WriteLine(\"== cargo-nextest $($cargoArgs -join ' ')\")"));
+        assert!(body.contains("$code = Invoke-Logged 'cargo-nextest' $cargoArgs"));
+        assert!(!body.lines().any(|line| line.starts_with("'@")));
+        // Without a command before it the array is empty and the step is skipped.
+        let plain = direct_job(Os::Windows, &["nextest", "run"], &[]);
+        assert!(plain.contains("$prepareArgs = @()\n"));
+        assert!(plain.contains("if ($prepareArgs.Count -gt 0) {"));
+    }
+
+    #[test]
+    fn the_arguments_of_the_command_before_nextest_are_quoted_like_the_others() {
+        let script = direct_job(Os::LinuxArm64, &["nextest", "run"], NASTY);
+        let line = script.lines().find(|l| l.starts_with("prepare_args=(")).unwrap();
+        let inner = line.strip_prefix("prepare_args=(").unwrap().strip_suffix(')').unwrap();
+        assert_eq!(parse_sh_words(inner), NASTY);
+        let nasty: Vec<&str> = NASTY.iter().copied().filter(|a| !a.contains('"')).collect();
+        let script = direct_job(Os::Windows, &["nextest", "run"], &nasty);
+        let line = script.lines().find(|l| l.starts_with("  $prepareArgs = ")).unwrap();
+        let array = line.trim_start().strip_prefix("$prepareArgs = ").unwrap();
+        assert_eq!(parse_ps_array(array), nasty);
     }
 }

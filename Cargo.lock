@@ -1074,6 +1074,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "console-host"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "console-domain",
+ "console-integration-tests",
+ "console-platform",
+ "console-protocol",
+ "console-pty",
+ "console-session",
+ "console-terminal",
+ "consoled",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "console-input"
 version = "0.1.0"
 dependencies = [
@@ -1170,6 +1191,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "console-session"
+version = "0.1.0"
+dependencies = [
+ "console-domain",
+ "console-protocol",
+ "console-terminal",
+ "consoled",
+ "proptest",
+ "prost",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
 name = "console-store"
 version = "0.1.0"
 dependencies = [
@@ -1247,6 +1282,7 @@ dependencies = [
  "bytes",
  "clap",
  "console-client",
+ "console-domain",
  "console-platform",
  "console-protocol",
  "prost",

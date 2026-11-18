@@ -30,13 +30,17 @@
 //! * [`FrameReader`], [`FrameWriter`] — length-prefixed protobuf frames over any async stream,
 //!   driven by `console-protocol`'s sans-I/O [`FrameCodec`](console_protocol::FrameCodec).
 //! * [`blocking`] — the same client side without Tokio types, for the GUI and the CLI.
+//! * [`HostEndpoint`], [`Listener::bind_host`], [`connect_host`] — the private endpoint of a
+//!   session host (spec §6.3), with the same access control and peer check.
 
+use std::fmt;
 use std::io;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use console_domain::ids::KernelSessionId;
 use console_protocol::{Channel, FrameError};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -136,6 +140,77 @@ fn write_error(e: io::Error) -> IpcError {
     }
 }
 
+/// The name of one endpoint in the user's namespace: a release channel's (the daemon, spec
+/// §7.1) or a session host's ([`HostEndpoint`], spec §6.3). Both are made of `a-z`, `0-9`, and
+/// `-` only, so the name is safe inside a pipe name and a file name, and the two kinds never
+/// share a name: a channel name has at most 32 characters, a host's has 37.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Label<'a>(&'a str);
+
+impl fmt::Display for Label<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl<'a> From<&'a Channel> for Label<'a> {
+    fn from(channel: &'a Channel) -> Self {
+        Label(channel.as_str())
+    }
+}
+
+impl<'a> From<&'a HostEndpoint> for Label<'a> {
+    fn from(endpoint: &'a HostEndpoint) -> Self {
+        Label(&endpoint.label)
+    }
+}
+
+/// The private endpoint of the session host that serves one kernel session (spec §6.3: "one
+/// private local endpoint for its daemon"): a named pipe with a user-only DACL and first-instance
+/// creation on Windows, a socket in the user's `0700` runtime directory elsewhere, with the peer
+/// check of spec §7.1, exactly as for the daemon's endpoint.
+///
+/// The name is `host-<32 hex digits of the kernel session ID>`: a function of the kernel
+/// session alone, so a daemon that knows a kernel session can find its host, and, since kernel
+/// session IDs are never reused (spec §2.4), never the name of another host.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct HostEndpoint {
+    kernel_session: KernelSessionId,
+    label: String,
+}
+
+impl HostEndpoint {
+    /// The endpoint of the host of `kernel_session`.
+    #[must_use]
+    pub fn new(kernel_session: KernelSessionId) -> Self {
+        let mut label = String::with_capacity(37);
+        label.push_str("host-");
+        for byte in kernel_session.to_bytes() {
+            // Writing to a `String` cannot fail.
+            let _ = fmt::Write::write_fmt(&mut label, format_args!("{byte:02x}"));
+        }
+        Self { kernel_session, label }
+    }
+
+    /// The kernel session whose host serves this endpoint.
+    #[must_use]
+    pub fn kernel_session(&self) -> KernelSessionId {
+        self.kernel_session
+    }
+
+    /// The name, `host-<hex>`.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.label
+    }
+}
+
+impl fmt::Display for HostEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.label)
+    }
+}
+
 /// The native endpoint name for `channel` and the current user, for diagnostics: the pipe
 /// name on Windows, the socket path on Linux and macOS (spec §6.5 transport table).
 ///
@@ -144,6 +219,11 @@ fn write_error(e: io::Error) -> IpcError {
 /// stable and preview use separate endpoints). Nothing is created.
 pub fn endpoint_name(channel: &Channel) -> Result<String, IpcError> {
     sys::endpoint_name(channel)
+}
+
+/// The native name of a session host's endpoint, for diagnostics (see [`endpoint_name`]).
+pub fn host_endpoint_name(endpoint: &HostEndpoint) -> Result<String, IpcError> {
+    sys::endpoint_name(endpoint)
 }
 
 /// The listening side of a channel's endpoint (spec §6.5). Owned by the daemon.
@@ -180,6 +260,17 @@ impl Listener {
         tokio::runtime::Handle::try_current().map_err(io::Error::other)?;
         let expected = sys::Identity::current()?;
         Ok(Listener { inner: sys::Listener::bind(channel, expected)? })
+    }
+
+    /// Creates a session host's endpoint (spec §6.3), with the same access control,
+    /// first-instance creation, and peer check as [`Listener::bind`]. Returns
+    /// [`IpcError::AddrInUse`] when a host already serves it.
+    ///
+    /// Must be called inside a Tokio runtime with I/O enabled.
+    pub fn bind_host(endpoint: &HostEndpoint) -> Result<Listener, IpcError> {
+        tokio::runtime::Handle::try_current().map_err(io::Error::other)?;
+        let expected = sys::Identity::current()?;
+        Ok(Listener { inner: sys::Listener::bind(endpoint, expected)? })
     }
 
     /// Waits for the next authenticated peer (spec §13.2 "peer identity check").
@@ -303,12 +394,20 @@ pub async fn connect(channel: &Channel) -> Result<Connection, IpcError> {
     Ok(Connection { inner, peer_pid })
 }
 
+/// Connects to a session host's endpoint (spec §6.3), with the same checks and errors as
+/// [`connect`]: [`IpcError::NotRunning`] at once when no host serves it.
+pub async fn connect_host(endpoint: &HostEndpoint) -> Result<Connection, IpcError> {
+    let (inner, peer_pid) = sys::connect(endpoint).await?;
+    Ok(Connection { inner, peer_pid })
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Duration;
 
     use console_protocol::{Channel, FrameCodec, pb};
+    use prost::Message as _;
     use tokio::time::timeout;
 
     use super::*;
@@ -318,6 +417,46 @@ mod tests {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         Channel::new(format!("u-{tag}-{}-{n}", std::process::id())).expect("valid channel name")
+    }
+
+    /// Spec §6.3: a session host's endpoint is named after its kernel session, and never like a
+    /// release channel's.
+    #[test]
+    fn host_endpoints_are_named_after_their_kernel_session() {
+        let id = KernelSessionId::new();
+        let endpoint = HostEndpoint::new(id);
+        assert_eq!(endpoint.kernel_session(), id);
+        assert_eq!(endpoint.as_str().len(), 37);
+        let hex = endpoint.as_str().strip_prefix("host-").expect("the host- prefix");
+        assert!(hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "{hex}");
+        assert_eq!(HostEndpoint::new(id), endpoint, "a function of the kernel session");
+        assert_ne!(HostEndpoint::new(KernelSessionId::new()), endpoint);
+        assert!(Channel::new(endpoint.as_str()).is_err(), "longer than any channel name");
+        assert!(host_endpoint_name(&endpoint).unwrap().contains(endpoint.as_str()));
+    }
+
+    /// Spec §6.3, §7.1: the endpoint of a host has the first-instance creation and peer check
+    /// of every endpoint, and a client reaches it by the kernel session alone.
+    #[tokio::test]
+    async fn a_host_endpoint_is_first_instance_and_reachable() {
+        let endpoint = HostEndpoint::new(KernelSessionId::new());
+        assert!(matches!(connect_host(&endpoint).await, Err(IpcError::NotRunning)));
+        let mut listener = Listener::bind_host(&endpoint).unwrap();
+        assert!(matches!(Listener::bind_host(&endpoint), Err(IpcError::AddrInUse)));
+        let client = connect_host(&endpoint).await.unwrap();
+        let mut server =
+            timeout(Duration::from_secs(20), listener.accept()).await.unwrap().unwrap();
+        let ping = pb::ServerFrame {
+            request_id: 1,
+            body: Some(pb::server_frame::Body::Ping(pb::PingResponse { nonce: 2 })),
+        };
+        FrameWriter::new(&mut server, FrameCodec::new()).write(&ping).await.unwrap();
+        let mut reader = FrameReader::new(client, FrameCodec::new());
+        let got = timeout(Duration::from_secs(20), reader.read_counted::<pb::ServerFrame>())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, Some((ping.clone(), ping.encoded_len() as u64)));
     }
 
     #[test]

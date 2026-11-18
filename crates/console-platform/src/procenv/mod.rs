@@ -276,11 +276,15 @@ fn default_shell() -> PathBuf {
     }
 }
 
-/// What identifies a session and the Console build to the programs running in it (spec §6.6).
+/// The variable that names the kernel session to the programs running in it (spec §6.7).
+pub const KERNEL_SESSION_VARIABLE: &str = "CONSOLE_KERNEL_SESSION_ID";
+
+/// What identifies a kernel session and the Console build to the programs running in it (spec
+/// §6.7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionIdentity<'a> {
-    /// Value of `CONSOLE_SESSION_ID`.
-    pub session_id: &'a str,
+    /// Value of [`KERNEL_SESSION_VARIABLE`]: the kernel session's ID.
+    pub kernel_session_id: &'a str,
     /// Value of `TERM_PROGRAM_VERSION`.
     pub console_version: &'a str,
 }
@@ -291,7 +295,7 @@ pub struct SessionIdentity<'a> {
 /// 2. remove Console-internal variables ([`INTERNAL_PREFIX`], [`INTERNAL_VARIABLES`]) and
 ///    inherited CROP variables ([`CROP_PREFIX`]; the daemon gives each session fresh ones);
 /// 3. set `TERM=xterm-256color`, `COLORTERM=truecolor`, `TERM_PROGRAM=Console`,
-///    `TERM_PROGRAM_VERSION` and `CONSOLE_SESSION_ID`;
+///    `TERM_PROGRAM_VERSION` and [`KERNEL_SESSION_VARIABLE`] (spec §6.7);
 /// 4. apply `overrides` in order; they win over everything above.
 ///
 /// Fails with [`EnvError::InvalidOverride`] at the first override [`check_override`] rejects:
@@ -313,7 +317,7 @@ pub fn session_environment(
     login.set("COLORTERM", COLORTERM);
     login.set("TERM_PROGRAM", TERM_PROGRAM);
     login.set("TERM_PROGRAM_VERSION", identity.console_version);
-    login.set("CONSOLE_SESSION_ID", identity.session_id);
+    login.set(KERNEL_SESSION_VARIABLE, identity.kernel_session_id);
 
     for (name, value) in overrides {
         login.set(name, value);
@@ -426,9 +430,13 @@ mod tests {
         assert!(removed("console_internal_token", NameCase::Insensitive));
         assert!(removed("Console_Crop_Token", NameCase::Insensitive));
         assert!(removed("Console_Log_Level", NameCase::Insensitive));
-        for kept in
-            ["CONSOLE_SESSION_ID", "CONSOLE_CROP", "CONSOLE_INTERNAL", "CONSOLE_LOGS", "PATH"]
-        {
+        for kept in [
+            "CONSOLE_KERNEL_SESSION_ID",
+            "CONSOLE_CROP",
+            "CONSOLE_INTERNAL",
+            "CONSOLE_LOGS",
+            "PATH",
+        ] {
             assert!(!removed(kept, NameCase::Insensitive), "{kept}");
         }
     }

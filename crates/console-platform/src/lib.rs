@@ -10,6 +10,7 @@
 //! * [`procenv`] — the environment sessions are spawned with (spec §6.6).
 //! * [`profiles`] — which shells exist on this machine (spec §10.5).
 //! * [`spawn`] — starting the daemon detached from its launcher (spec §6.7).
+//! * [`registry`] — where session hosts register, so a restarted daemon finds them (spec §6.3).
 //! * [`fs`] — atomic publish, user-only permissions, transient-error retries (spec §10.1).
 
 pub mod control;
@@ -20,4 +21,5 @@ pub mod ipc;
 pub mod procenv;
 pub mod process;
 pub mod profiles;
+pub mod registry;
 pub mod spawn;

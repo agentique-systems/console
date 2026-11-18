@@ -1,0 +1,25 @@
+//! The daemon's side of its session hosts (spec §6.3, §6.4 "Kernel manager: starts,
+//! supervises, reconnects to, and ends session hosts", §6.8, §10.4).
+//!
+//! Each kernel session runs in a session host process (`apps/console-host`) that owns its
+//! pseudoterminal, containment, and emulator; the daemon never does (spec §14.2). What the daemon
+//! needs to work with hosts lives here:
+//!
+//! * [`link`] — the daemon half of host protocol 1.0, sans I/O ([`Link`]): the handshake,
+//!   `status`, reliable delivery with acknowledgements after flush, both credit windows, and
+//!   input sequence numbers.
+//! * [`connection`] — the same over a host's private endpoint ([`HostConnection`]), the detached
+//!   start of a host ([`spawn_host`]), and the registry reader ([`discover`]) with which a
+//!   restarted daemon finds its hosts.
+//!
+//! The kernel manager of M1 builds on these; the session host's own tests use them as their
+//! test daemon.
+
+pub mod connection;
+pub mod link;
+
+pub use connection::{
+    ConnectionError, HostCommandLine, HostConnection, connect, connect_when_listening, discover,
+    spawn_host,
+};
+pub use link::{DaemonIdentity, FromHost, Link, LinkError};

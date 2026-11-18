@@ -18,7 +18,6 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use console_protocol::Channel;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::windows::named_pipe::{
@@ -47,7 +46,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 
-use super::{BUSY_RETRY_MAX, BUSY_RETRY_MIN, BUSY_TIMEOUT, IpcError};
+use super::{BUSY_RETRY_MAX, BUSY_RETRY_MIN, BUSY_TIMEOUT, IpcError, Label};
 
 /// Longest pipe name Windows accepts, in characters, including the `\\.\pipe\` prefix.
 const MAX_PIPE_NAME: usize = 256;
@@ -281,10 +280,12 @@ fn verify_server(pipe: HANDLE, name: &str, me: &Identity) -> Result<u32, IpcErro
 // Naming
 // ---------------------------------------------------------------------------------------
 
-/// `\\.\pipe\console-<channel>-<first 16 hex digits of SHA-256(string SID)>` (spec §6.5).
-fn pipe_name(channel: &Channel, sid: &str) -> Result<String, IpcError> {
+/// `\\.\pipe\console-<channel>-<first 16 hex digits of SHA-256(string SID)>` (spec §6.5); a
+/// session host's endpoint has its own name where the channel would be.
+fn pipe_name<'a>(label: impl Into<Label<'a>>, sid: &str) -> Result<String, IpcError> {
+    let label = label.into();
     let digest = Sha256::digest(sid.as_bytes());
-    let mut name = format!(r"\\.\pipe\console-{channel}-");
+    let mut name = format!(r"\\.\pipe\console-{label}-");
     for byte in &digest[..8] {
         // Writing to a `String` cannot fail.
         let _ = write!(name, "{byte:02x}");
@@ -296,13 +297,13 @@ fn pipe_name(channel: &Channel, sid: &str) -> Result<String, IpcError> {
     Ok(name)
 }
 
-/// The pipe name for `channel` and the user `me`.
-fn pipe_name_for(channel: &Channel, me: &Identity) -> Result<String, IpcError> {
-    pipe_name(channel, &me.sid.to_string_sid()?)
+/// The pipe name for the endpoint `label` and the user `me`.
+fn pipe_name_for<'a>(label: impl Into<Label<'a>>, me: &Identity) -> Result<String, IpcError> {
+    pipe_name(label, &me.sid.to_string_sid()?)
 }
 
-pub(super) fn endpoint_name(channel: &Channel) -> Result<String, IpcError> {
-    pipe_name_for(channel, &Identity::current()?)
+pub(super) fn endpoint_name<'a>(label: impl Into<Label<'a>>) -> Result<String, IpcError> {
+    pipe_name_for(label, &Identity::current()?)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -374,12 +375,15 @@ pub(super) struct Listener {
 }
 
 impl Listener {
-    pub(super) fn bind(channel: &Channel, expected: Identity) -> Result<Listener, IpcError> {
+    pub(super) fn bind<'a>(
+        label: impl Into<Label<'a>>,
+        expected: Identity,
+    ) -> Result<Listener, IpcError> {
         // The name and the DACL always come from the real current user; only the identity
         // expected from clients can differ (in tests).
         let me = Identity::current()?;
         let sid = me.sid.to_string_sid()?;
-        let name = pipe_name(channel, &sid)?;
+        let name = pipe_name(label, &sid)?;
         let sddl = format!("D:P(A;;GA;;;{sid})(A;;GA;;;SY)");
         let pending = create_instance(&name, &sddl, true).map_err(|e| {
             // FILE_FLAG_FIRST_PIPE_INSTANCE: an existing name fails with ERROR_ACCESS_DENIED.
@@ -529,9 +533,11 @@ fn next_delay(delay: Duration) -> Duration {
     (delay * 2).min(BUSY_RETRY_MAX)
 }
 
-pub(super) async fn connect(channel: &Channel) -> Result<(Stream, Option<u32>), IpcError> {
+pub(super) async fn connect<'a>(
+    label: impl Into<Label<'a>>,
+) -> Result<(Stream, Option<u32>), IpcError> {
     let me = Identity::current()?;
-    let name = pipe_name_for(channel, &me)?;
+    let name = pipe_name_for(label, &me)?;
     let deadline = Instant::now() + BUSY_TIMEOUT;
     let mut delay = BUSY_RETRY_MIN;
     let pipe = loop {
@@ -695,9 +701,11 @@ impl BlockingStream {
     }
 }
 
-pub(super) fn connect_blocking(channel: &Channel) -> Result<BlockingStream, IpcError> {
+pub(super) fn connect_blocking<'a>(
+    label: impl Into<Label<'a>>,
+) -> Result<BlockingStream, IpcError> {
     let me = Identity::current()?;
-    let name = pipe_name_for(channel, &me)?;
+    let name = pipe_name_for(label, &me)?;
     let wide = HSTRING::from(name.as_str());
     let deadline = Instant::now() + BUSY_TIMEOUT;
     let mut delay = BUSY_RETRY_MIN;
@@ -744,6 +752,8 @@ mod tests {
     };
     use windows::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
     use windows::Win32::System::IO::IO_STATUS_BLOCK;
+
+    use console_protocol::Channel;
 
     use super::super::tests::unique_channel;
     use super::*;

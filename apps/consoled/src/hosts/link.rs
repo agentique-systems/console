@@ -1,0 +1,387 @@
+//! The daemon's side of the host protocol, sans I/O (spec §6.3, §6.5, §6.8, §10.2).
+//!
+//! A [`Link`] is one daemon connection to one session host. It answers the host's `hello`,
+//! checks its `status`, and then keeps the daemon's half of the rules of `docs/protocols/host.md`:
+//!
+//! * **Reliability.** [`Link::resume`] tells the host what the daemon's store holds (`ack`);
+//!   reliable messages after that arrive in order, a resent duplicate is dropped (and its credit
+//!   returned at once), and a gap is a protocol error ([`ReliableReceiver`]). The caller stores a
+//!   new message, then acknowledges it ([`Link::ack`]); spec §10.2: acknowledge after flush.
+//! * **Flow control.** The output window opens at [`Link::resume`]; `output` credit returns when
+//!   the caller says its lines are flushed ([`Link::consumed`]), `screen` credit at once. Input
+//!   is sent only within the host's window ([`Link::input`]), with sequence numbers that
+//!   continue from `status.last_input_seq` (spec §4.6).
+//!
+//! It is sans I/O: the session host's engine tests drive it with in-memory queues, and
+//! [`super::HostConnection`] drives it over the host's endpoint.
+
+use std::collections::VecDeque;
+
+use console_domain::ids::{KernelSessionId, RunId};
+use console_domain::input::InputEvent;
+use console_domain::screen::ScreenUpdate;
+use console_protocol::common::ConvertError;
+use console_protocol::common::error::RemoteError;
+use console_protocol::common::handshake::{
+    AcceptedHello, DaemonInstanceId, HandshakeError, accept_hello, hello_ack, refusal,
+};
+use console_protocol::host::{
+    self, CreditError, DAEMON_UNFLUSHED_BUDGET, Delivery, HostCommand, HostEvent, HostStatus,
+    InputSequence, ReliableReceiver, SequenceGap, Window, pb,
+};
+use console_protocol::{Channel, ProtocolVersion};
+use prost::Message;
+
+use pb::daemon_message::Body as DaemonBody;
+use pb::host_message::Body as HostBody;
+
+/// Who the daemon is, as it introduces itself to a host (spec §7.2 handshake).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DaemonIdentity {
+    /// The daemon's version string.
+    pub version: String,
+    /// The release channel it serves.
+    pub channel: Channel,
+    /// Its instance ID (random per daemon process).
+    pub instance: DaemonInstanceId,
+    /// The host protocol versions it serves: [`host::DAEMON_SUPPORTED`] in a release build.
+    pub supported: Vec<ProtocolVersion>,
+}
+
+impl DaemonIdentity {
+    /// An identity for `channel` with a fresh instance ID and this build's host protocol
+    /// versions.
+    #[must_use]
+    pub fn new(version: impl Into<String>, channel: Channel) -> Self {
+        Self {
+            version: version.into(),
+            channel,
+            instance: DaemonInstanceId::new(),
+            supported: host::DAEMON_SUPPORTED.to_vec(),
+        }
+    }
+}
+
+/// A violation of the host protocol, or a refused handshake. Every one ends the connection.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum LinkError {
+    /// The host's `hello` was refused; the error that was sent to it says why.
+    #[error("the host's handshake was refused: {0}")]
+    Refused(#[from] HandshakeError),
+    /// The host serves another kernel session than expected.
+    #[error("the host serves kernel session {got}, not {expected}")]
+    WrongSession {
+        /// The kernel session expected.
+        expected: KernelSessionId,
+        /// The one the host named.
+        got: KernelSessionId,
+    },
+    /// A message did not convert.
+    #[error(transparent)]
+    Convert(#[from] ConvertError),
+    /// A reliable message arrived out of order.
+    #[error(transparent)]
+    Gap(#[from] SequenceGap),
+    /// The credit window was violated.
+    #[error(transparent)]
+    Credit(#[from] CreditError),
+    /// The host sent an error or a malformed message.
+    #[error(transparent)]
+    Remote(#[from] RemoteError),
+    /// A message that is not valid at this point of the connection.
+    #[error("unexpected: {0}")]
+    Unexpected(&'static str),
+    /// The caller asked for something the connection cannot do now.
+    #[error("not possible now: {0}")]
+    Misuse(&'static str),
+    /// An input event does not fit the host's window yet; send it after the host returned
+    /// credit.
+    #[error("no input credit")]
+    NoCredit,
+}
+
+/// Something the caller has to deal with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FromHost {
+    /// The host's status, once per connection, right after the handshake. Call
+    /// [`Link::resume`] next.
+    Status(HostStatus),
+    /// A new reliable message: store it, then acknowledge `seq` ([`Link::ack`]) and, for
+    /// `output`, return `credit` once its lines are flushed ([`Link::consumed`]). `credit` is 0
+    /// for every other kind.
+    Event {
+        /// Its sequence number.
+        seq: u64,
+        /// The message.
+        event: HostEvent,
+        /// The bytes of credit it took; returned with [`Link::consumed`].
+        credit: u64,
+    },
+    /// A live-screen update (its credit is returned at once).
+    Screen(ScreenUpdate),
+    /// The host opened its input window or returned input credit: this many bytes of input may
+    /// be sent now (queued input can go out).
+    InputCredit(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// Waiting for the host's `hello`.
+    Hello,
+    /// Waiting for its `status`.
+    Status,
+    /// Status received; [`Link::resume`] not called yet.
+    Resume,
+    /// Everything flows.
+    Ready,
+}
+
+/// One daemon connection to one session host, sans I/O. Feed it every message the host sends
+/// ([`Link::receive`]) and send everything [`Link::poll_message`] returns, in order.
+#[derive(Debug)]
+pub struct Link {
+    identity: DaemonIdentity,
+    expected: Option<KernelSessionId>,
+    phase: Phase,
+    accepted: Option<AcceptedHello>,
+    status: Option<HostStatus>,
+    receiver: ReliableReceiver,
+    window: Option<Window>,
+    input_credit: host::Credit,
+    input_order: InputSequence,
+    out: VecDeque<pb::DaemonMessage>,
+    credit_to_return: u64,
+}
+
+fn daemon_message(body: DaemonBody) -> pb::DaemonMessage {
+    pb::DaemonMessage { body: Some(body) }
+}
+
+impl Link {
+    /// A new connection. `expected` is the kernel session the daemon believes the host serves;
+    /// a host that names another one is refused.
+    #[must_use]
+    pub fn new(identity: DaemonIdentity, expected: Option<KernelSessionId>) -> Self {
+        Self {
+            identity,
+            expected,
+            phase: Phase::Hello,
+            accepted: None,
+            status: None,
+            receiver: ReliableReceiver::new(0),
+            window: None,
+            input_credit: host::Credit::new(),
+            input_order: InputSequence::default(),
+            out: VecDeque::new(),
+            credit_to_return: 0,
+        }
+    }
+
+    /// The version both sides speak, once the handshake is done.
+    #[must_use]
+    pub fn negotiated(&self) -> Option<ProtocolVersion> {
+        self.accepted.as_ref().map(|accepted| accepted.negotiated)
+    }
+
+    /// The host's status, once received.
+    #[must_use]
+    pub fn status(&self) -> Option<&HostStatus> {
+        self.status.as_ref()
+    }
+
+    /// The last reliable sequence number received.
+    #[must_use]
+    pub fn received_through(&self) -> u64 {
+        self.receiver.last()
+    }
+
+    /// Bytes of input credit available now.
+    #[must_use]
+    pub fn input_credit(&self) -> u64 {
+        self.input_credit.available()
+    }
+
+    /// Bytes of output and screens received and not yet consumed.
+    #[must_use]
+    pub fn output_held(&self) -> u64 {
+        self.window.map_or(0, |window| window.held())
+    }
+
+    /// Handles one message from the host; `len` is its payload length on the wire. Returns what
+    /// the caller has to handle, if anything.
+    pub fn receive(
+        &mut self,
+        message: pb::HostMessage,
+        len: u64,
+    ) -> Result<Option<FromHost>, LinkError> {
+        host::check_host_message(&message)?;
+        let seq = message.seq;
+        let Some(body) = message.body else { return Err(LinkError::Unexpected("no body")) };
+        match (self.phase, body) {
+            (Phase::Hello, HostBody::Hello(hello)) => {
+                match accept_hello(&hello, &self.identity.supported, host::ACCEPTED_KINDS) {
+                    Ok(accepted) => {
+                        let ack = hello_ack(
+                            &accepted,
+                            &self.identity.version,
+                            &[],
+                            &self.identity.channel,
+                            self.identity.instance,
+                        );
+                        self.out.push_back(daemon_message(DaemonBody::HelloAck(ack)));
+                        self.accepted = Some(accepted);
+                        self.phase = Phase::Status;
+                        Ok(None)
+                    }
+                    Err(error) => {
+                        let refused =
+                            refusal(&error, &self.identity.supported, &self.identity.version);
+                        self.out.push_back(daemon_message(DaemonBody::Error(refused.into())));
+                        Err(LinkError::Refused(error))
+                    }
+                }
+            }
+            (Phase::Status, HostBody::Status(status)) => {
+                let status = HostStatus::try_from(status)?;
+                if let Some(expected) = self.expected
+                    && expected != status.kernel_session
+                {
+                    return Err(LinkError::WrongSession { expected, got: status.kernel_session });
+                }
+                self.input_order = InputSequence::continuing_after(status.last_input_seq);
+                self.status = Some(status);
+                self.phase = Phase::Resume;
+                Ok(Some(FromHost::Status(status)))
+            }
+            (Phase::Resume | Phase::Ready, HostBody::Credit(credit)) => {
+                self.input_credit.receive(credit.bytes)?;
+                Ok(Some(FromHost::InputCredit(self.input_credit.available())))
+            }
+            (Phase::Ready, HostBody::Screen(screen)) => {
+                let window = self.window.as_mut().ok_or(LinkError::Unexpected("screen"))?;
+                window.received(len)?;
+                self.credit_to_return += window.consumed(len);
+                Ok(Some(FromHost::Screen(ScreenUpdate::try_from(screen)?)))
+            }
+            (Phase::Ready, body) if host::is_reliable(&body) => {
+                let uses_credit = host::host_message_uses_credit(&body);
+                if uses_credit {
+                    let window = self.window.as_mut().ok_or(LinkError::Unexpected("output"))?;
+                    window.received(len)?;
+                }
+                match self.receiver.receive(seq)? {
+                    Delivery::Duplicate => {
+                        if uses_credit && let Some(window) = self.window.as_mut() {
+                            self.credit_to_return += window.consumed(len);
+                        }
+                        Ok(None)
+                    }
+                    Delivery::New => {
+                        let event = HostEvent::try_from(body)?;
+                        let credit = if uses_credit { len } else { 0 };
+                        Ok(Some(FromHost::Event { seq, event, credit }))
+                    }
+                }
+            }
+            (_, _) => Err(LinkError::Unexpected("a host message out of turn")),
+        }
+    }
+
+    /// Resumes the connection from what the daemon's store holds: every reliable message up
+    /// to `stored` (0: nothing). Sends `ack` and opens the output window of
+    /// [`DAEMON_UNFLUSHED_BUDGET`] (spec §6.3, §10.3).
+    pub fn resume(&mut self, stored: u64) -> Result<(), LinkError> {
+        if self.phase != Phase::Resume {
+            return Err(LinkError::Misuse("resume once, right after the status"));
+        }
+        let status = self.status.ok_or(LinkError::Misuse("no status"))?;
+        if stored >= status.next_seq {
+            return Err(LinkError::Misuse("the store holds more than the host ever sent"));
+        }
+        self.receiver = ReliableReceiver::new(stored);
+        self.out.push_back(daemon_message(DaemonBody::Ack(pb::Ack { through_seq: stored })));
+        let (window, grant) = Window::open(DAEMON_UNFLUSHED_BUDGET)?;
+        self.window = Some(window);
+        self.out.push_back(daemon_message(DaemonBody::Credit(pb::Credit { bytes: grant })));
+        self.phase = Phase::Ready;
+        Ok(())
+    }
+
+    /// Everything up to `through_seq` is durable: tell the host (spec §10.2).
+    pub fn ack(&mut self, through_seq: u64) -> Result<(), LinkError> {
+        if self.phase != Phase::Ready || through_seq > self.receiver.last() {
+            return Err(LinkError::Misuse("acknowledge only what was received"));
+        }
+        self.out.push_back(daemon_message(DaemonBody::Ack(pb::Ack { through_seq })));
+        Ok(())
+    }
+
+    /// The lines of `output` messages worth `credit` bytes are flushed: return the credit.
+    pub fn consumed(&mut self, credit: u64) {
+        if let Some(window) = self.window.as_mut() {
+            self.credit_to_return += window.consumed(credit);
+        }
+    }
+
+    /// Sends a command other than `input` (use [`Link::input`] for that).
+    pub fn command(&mut self, command: &HostCommand) -> Result<(), LinkError> {
+        if self.phase != Phase::Ready {
+            return Err(LinkError::Misuse("commands follow resume"));
+        }
+        if matches!(command, HostCommand::Input { .. }) {
+            return Err(LinkError::Misuse("input goes through Link::input"));
+        }
+        self.out.push_back(daemon_message(DaemonBody::try_from(command)?));
+        Ok(())
+    }
+
+    /// Sends an input event for `run` with the next input sequence number, if it fits the
+    /// host's window; returns that number. [`LinkError::NoCredit`] leaves the order untouched.
+    pub fn input(&mut self, run: RunId, event: InputEvent) -> Result<u64, LinkError> {
+        if self.phase != Phase::Ready {
+            return Err(LinkError::Misuse("input follows resume"));
+        }
+        let seq = self.input_order.last() + 1;
+        let message =
+            daemon_message(DaemonBody::try_from(&HostCommand::Input { run, seq, event })?);
+        if !self.input_credit.try_spend(message.encoded_len() as u64) {
+            return Err(LinkError::NoCredit);
+        }
+        self.input_order.assign();
+        self.out.push_back(message);
+        Ok(seq)
+    }
+
+    /// Sends an input event with an explicit sequence number, as a daemon that repeats an event
+    /// after a reconnect does (the host drops numbers it has applied). Spends credit like
+    /// [`Link::input`] and does not change the order.
+    pub fn input_with_seq(
+        &mut self,
+        run: RunId,
+        seq: u64,
+        event: InputEvent,
+    ) -> Result<(), LinkError> {
+        if self.phase != Phase::Ready {
+            return Err(LinkError::Misuse("input follows resume"));
+        }
+        let message =
+            daemon_message(DaemonBody::try_from(&HostCommand::Input { run, seq, event })?);
+        if !self.input_credit.try_spend(message.encoded_len() as u64) {
+            return Err(LinkError::NoCredit);
+        }
+        self.out.push_back(message);
+        Ok(())
+    }
+
+    /// The next message to send to the host.
+    pub fn poll_message(&mut self) -> Option<pb::DaemonMessage> {
+        if let Some(message) = self.out.pop_front() {
+            return Some(message);
+        }
+        if self.credit_to_return > 0 {
+            let bytes = std::mem::take(&mut self.credit_to_return);
+            return Some(daemon_message(DaemonBody::Credit(pb::Credit { bytes })));
+        }
+        None
+    }
+}
