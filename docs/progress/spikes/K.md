@@ -812,3 +812,31 @@ descriptor gap stays open); PowerShell 7 with PSReadLine's history file (finding
   publisher question), and keep the hello timeout as the fallback trigger.
 * **Code page 65001 is set by the kernel loop before every run** (Full level); the session
   engine decides the Prompt/Raw mechanism.
+
+## Cold start on a fresh Windows builder (M0-25)
+
+Symptom: on a new builder `powershell::completion_through_the_shells_system` failed at 32 s
+(the harness waits 30 s) and `pwsh::...` passed at 46 s; on a developer PC both take about a
+second. Measured on two fresh Windows builders (image `ami-0cf9b241fdcb3b12c`, as
+`console-runner`, `-NoProfile`), by starting each shell twice in a row:
+
+| | first start (before the script runs) | first `TabExpansion2` | later starts | later `TabExpansion2` |
+|---|---|---|---|---|
+| Windows PowerShell 5.1 | 33.8 s | 4.3 s | 0.7 s | 1.1 s first, 0.08 s after |
+| PowerShell 7.6 | 17.0 s | 2.5 s | 0.4 s | 0.7 s first, 0.014 s after |
+
+Cause: the disk, not PowerShell and not Console. The builder's volume is restored lazily from
+the image, so the first read of every block is a network fetch. Reading the PowerShell trees
+before starting anything took 11.8 s for 17 MiB (`System32\WindowsPowerShell`) and 54.9 s for
+283 MiB (`C:\Program Files\PowerShell`); the next starts then took 1.9 s and 1.2 s wall. The
+`ModuleAnalysisCache` file is already in the image (identical timestamp on both builders), so
+it is not the module-analysis cache; the completion code is not on the path (the kernel
+answers in about the shell's own `TabExpansion2` time).
+
+Fix for the tests: the harness reads each Windows shell's installation once before the first
+start (`warm_shell_files`). The image-side fix is in the M0-25 report.
+
+For M1: a first completion on cold storage can take tens of seconds. The spec's completion
+deadline is 150 ms with "a late answer is discarded" (§4.8); the daemon must apply the
+deadline, cancel or ignore the late reply by `req`, and never block the kernel loop or the
+UI on it. A kernel busy in a slow `TabExpansion2` cannot take a run request meanwhile.
