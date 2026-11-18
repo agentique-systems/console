@@ -165,6 +165,8 @@ pub struct FreshJob<'a> {
     pub bucket: &'a str,
     /// Region of the bucket.
     pub region: &'a str,
+    /// Object key of the bundle of `HEAD` (`bundles/<check>.bundle`).
+    pub bundle: &'a str,
     /// The steps and their scripts (from [`Step::script`]); all of one kind.
     pub steps: &'a [(Step, String)],
 }
@@ -207,6 +209,7 @@ pub fn job(job: &FreshJob<'_>) -> String {
     let mut body_values = common.to_vec();
     body_values.extend([
         ("BUCKET", ps_quote(job.bucket)),
+        ("BUNDLE", ps_quote(job.bundle)),
         ("REGION", ps_quote(job.region)),
         ("SHOT_EVERY", SCREENSHOT_EVERY_SECS.to_string()),
         ("SHOT_MAX", SCREENSHOT_MAX.to_string()),
@@ -265,6 +268,7 @@ $powershell = "$system\WindowsPowerShell\v1.0\powershell.exe"
 $aws = 'C:\Program Files\Amazon\AWSCLIV2\aws.exe'
 $run = @RUN@
 $bucket = @BUCKET@
+$bundle = @BUNDLE@
 $runDir = @RUN_DIR@
 $files = @RUN_FILES@
 $desktop = @DESKTOP@
@@ -307,7 +311,7 @@ try {
     Set-Content -LiteralPath $script -Value ($preamble + $step[1]) -Encoding UTF8
     if ($step[2] -eq '1') {
       $env:CONSOLE_BUNDLE = Join-Path $runDir 'console.bundle'
-      $code = Invoke-Logged $aws @('s3', 'cp', "s3://$bucket/bundles/$run.bundle", $env:CONSOLE_BUNDLE, '--only-show-errors')
+      $code = Invoke-Logged $aws @('s3', 'cp', "s3://$bucket/$bundle", $env:CONSOLE_BUNDLE, '--only-show-errors')
       if ($code -ne 0) { throw "fetching the bundle exited with $code" }
     }
     $screens = $null
@@ -449,7 +453,8 @@ mod tests {
         let mk = |minutes: &[u32]| -> u32 {
             let steps: Vec<(Step, String)> =
                 minutes.iter().map(|m| (Step { minutes: *m, ..STEPS[3] }, String::new())).collect();
-            FreshJob { run_id: "r", bucket: "b", region: "r", steps: &steps }.timeout_minutes()
+            FreshJob { run_id: "r", bucket: "b", region: "r", bundle: "k", steps: &steps }
+                .timeout_minutes()
         };
         assert_eq!(mk(&[1]), 5);
         assert_eq!(mk(&[10, 20]), 30);

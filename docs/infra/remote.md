@@ -309,6 +309,38 @@ standard user `console-runner` is logged on to the console session by Winlogon's
   first, terminated by `sweep`. No process of a desktop run outlives it (the logoff); what the
   user's profile starts at logon runs in each fresh session (see the threat model).
 
+### Fresh machine (Windows, `remote fresh`)
+
+The M0 exit check (spec §17: a fresh Windows machine with the documented prerequisites can
+clone, build, test, and run a dev instance) runs the README's steps on a machine that has none
+of its tools. `cargo xtask remote fresh [--wp <id>] [--from <step>] [--until <step>] [--keep]
+[--instance <id> --from <step>]`:
+
+- **The machine.** The latest Windows Server 2025 **base** image (not a builder image), launched
+  like every builder: cap, budget guard, tags, guard, lease, `sweep`, spot first, 32 GiB floor.
+  It is tagged `ConsoleReuse=no` and `Purpose=fresh-<wp>`, so no other run takes it, and it is
+  terminated at the end (with `--keep`, only when the check succeeded; `--instance` continues on
+  a kept machine, which `remote fresh` itself tagged). Its user data is the desktop builder's:
+  the guard, then, because the base image has no standard user, `console-runner` (member of
+  `Users` only) and `C:\r`, then the auto-logon and one restart.
+- **Steps.** `farm` (SYSTEM: the AWS CLI, pinned in `pins.rs`; the farm's own tool, not a README
+  prerequisite), `git` and `build-tools` (SYSTEM, the README's administrator-level installs,
+  pinned by version and SHA-256 from `pins.rs`), then as `console-runner` in its desktop
+  session `rustup`, `clone` (the run's git bundle in place of GitHub), `bootstrap`, `conpty`,
+  `vt`, `build`, `ci`, `dev` (daemon and application on the `dev` channel, with screenshots),
+  `procenv`. The scripts are `scripts/fresh/*.ps1`, read from the committed `HEAD` that travels;
+  each is the README's command and nothing more.
+- **Jobs.** The steps form two jobs, the SYSTEM steps and then the user's. Each job is the
+  ordinary Windows job (`WINDOWS_JOB`: run files, handles, hygiene, the interactive task,
+  unchanged); only the part that runs as the work differs (`scripts/fresh.rs`): it runs the
+  steps one after the other in a child PowerShell and logs `== step <name>: exit, seconds,
+  disk, downloaded` for each. The user's part uploads its own results.
+- **Rule kept.** SYSTEM never runs on a machine where the user has run code: every SYSTEM step
+  comes before the first step of the user (`phases` refuses any other order), and SYSTEM steps
+  keep their downloads in `C:\console\dl`, which the user cannot write.
+- **Results.** `target/remote/<run>/<job>/` with `job.log`, `exit-code`, and
+  `screenshots-dev/*.png`; `summary.txt` lists the steps.
+
 ### Builder permissions
 
 The instance profile `console-builder-<region>` carries two policies, nothing else:

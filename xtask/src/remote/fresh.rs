@@ -230,14 +230,20 @@ fn check_on(
         waited.as_secs()
     );
     let bucket = ctx.bucket();
+    let bundle = format!("bundles/{run_id}.bundle");
     let mut log = fs::File::create(dir.join("log.txt"))?;
     let mut summary = String::new();
     for (n, job_steps) in jobs.iter().enumerate() {
         let job_id = format!("{run_id}-{}", n + 1);
         let names: Vec<&str> = job_steps.iter().map(|(s, _)| s.name).collect();
         println!("fresh {run_id}: job {job_id}: {}", names.join(", "));
-        let job =
-            FreshJob { run_id: &job_id, bucket: &bucket, region: &ctx.region, steps: job_steps };
+        let job = FreshJob {
+            run_id: &job_id,
+            bucket: &bucket,
+            region: &ctx.region,
+            bundle: &bundle,
+            steps: job_steps,
+        };
         let script = scripts::fresh::job(&job);
         let timeout_secs = u64::from(job.timeout_minutes()) * 60;
         let comment = format!("console remote fresh {job_id}");
