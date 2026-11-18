@@ -1,9 +1,11 @@
 //! The serving loop: accept, idle exit, and shutdown (spec §6.1, §6.8 "Start and discovery").
 //!
 //! One task waits for whichever comes first: a connection, the idle deadline, a stop request,
-//! or a stop request from the operating system. Nothing in it polls. The idle exit is a single
-//! sleep until the deadline that the hub publishes, re-armed whenever the hub changes it, so an
-//! idle daemon has one timer and wakes once (spec §1.5 M-09: no timer wakeups above 1 Hz).
+//! or a stop request from the operating system; of several that are ready at once, a stop
+//! comes first and a waiting connection before the idle deadline. Nothing in it polls. The
+//! idle exit is a single sleep until the deadline that the hub publishes, re-armed whenever the
+//! hub changes it, so an idle daemon has one timer and wakes once (spec §1.5 M-09: no timer
+//! wakeups above 1 Hz).
 
 use std::time::Duration;
 
@@ -55,7 +57,28 @@ pub async fn serve(
             break reason;
         }
         let deadline = *idle_deadline.borrow_and_update();
+        // The order of the branches is the order in which they are looked at (`biased`), and it
+        // decides the two races of the idle exit (spec §6.8): once a stop has been requested,
+        // no further connection is accepted, so none is taken that would not be served; and a
+        // connection that is already waiting at the endpoint is accepted before the idle
+        // deadline is looked at, so the daemon never exits idle with a client waiting. (A client
+        // that arrives after that last look meets a closing endpoint and looks again.)
         tokio::select! {
+            biased;
+            Ok(()) = stop.changed() => {}
+            requested = &mut control, if control_armed => {
+                control_armed = false;
+                match requested {
+                    Ok(()) => {
+                        tracing::info!("stop request from the operating system: stopping");
+                        lock(&hub).request_stop(StopReason::ControlEvent);
+                    }
+                    Err(error) => tracing::warn!(
+                        error = %sanitized(&error),
+                        "stop requests from the operating system are unavailable"
+                    ),
+                }
+            }
             accepted = listener.accept() => match accepted {
                 Ok(connection) => {
                     let peer_pid = connection.peer_pid();
@@ -98,20 +121,6 @@ pub async fn serve(
             () = sleep_until_deadline(deadline) => {
                 if lock(&hub).try_idle_exit() {
                     tracing::info!("{}", crate::log_message::IDLE_EXIT);
-                }
-            }
-            Ok(()) = stop.changed() => {}
-            requested = &mut control, if control_armed => {
-                control_armed = false;
-                match requested {
-                    Ok(()) => {
-                        tracing::info!("stop request from the operating system: stopping");
-                        lock(&hub).request_stop(StopReason::ControlEvent);
-                    }
-                    Err(error) => tracing::warn!(
-                        error = %sanitized(&error),
-                        "stop requests from the operating system are unavailable"
-                    ),
                 }
             }
         }
@@ -331,6 +340,39 @@ mod tests {
 
         // The endpoint is gone with it.
         assert!(matches!(ipc::connect(&channel).await, Err(ipc::IpcError::NotRunning)));
+    }
+
+    /// Spec §6.1, §6.8: a connection that is already waiting at the endpoint when the idle
+    /// deadline passes is accepted and served; the daemon does not exit with it unserved
+    /// (which resets it). Here the client connects before the daemon serves and the paused
+    /// clock is past the deadline when serving starts, so both are ready at the first look,
+    /// 16 times.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_waiting_at_the_idle_deadline_is_served() {
+        for _ in 0..16 {
+            let channel = unique_channel("deadline");
+            let idle = Duration::from_secs(1);
+            let (hub, signals) = Hub::new(identity(&channel), Limits::default(), Some(idle));
+            let hub = Arc::new(Mutex::new(hub));
+            let listener = Listener::bind(&channel).expect("bind");
+            let connecting = tokio::spawn({
+                let channel = channel.clone();
+                async move { Peer::connect(&channel).await }
+            });
+            // The connection reaches the endpoint, then the clock passes the deadline.
+            tokio::time::sleep(idle * 2).await;
+            let serving = Arc::clone(&hub);
+            let task = tokio::spawn(async move {
+                serve(listener, serving, signals, &mut NoControlEvents).await
+            });
+            let mut peer = timeout(STEP, connecting)
+                .await
+                .expect("served in time")
+                .expect("the waiting client was served");
+            assert_eq!(peer.clients().await, 1);
+            peer.stop().await;
+            assert_eq!(timeout(STEP, task).await.unwrap().unwrap(), StopReason::Requested);
+        }
     }
 
     /// The connection limit as a peer meets it at the real endpoint: a typed refusal and a

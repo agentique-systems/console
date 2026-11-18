@@ -430,6 +430,66 @@ fn a_daemon_that_closes_during_the_handshake_is_retried_until_the_timeout() {
     assert!(attempts.load(Ordering::SeqCst) >= 2, "the connection was not tried again");
 }
 
+/// A daemon that goes away as clients arrive, the way one does whose idle deadline (or stop)
+/// meets them: it accepts the first connection, then closes its endpoint and that connection
+/// without a word. Connections that were still waiting at the endpoint are reset by the system.
+fn daemon_that_vanishes_at_the_first_connection(channel: &Channel) -> std::thread::JoinHandle<()> {
+    let (ready, bound) = std::sync::mpsc::channel();
+    let channel = channel.clone();
+    let thread = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async move {
+            let mut listener = Listener::bind(&channel).expect("bind");
+            ready.send(()).unwrap();
+            let first = tokio::time::timeout(STEP, listener.accept()).await;
+            drop(listener);
+            drop(first);
+        });
+    });
+    bound.recv_timeout(STEP).expect("the daemon did not bind");
+    thread
+}
+
+/// Spec §6.8, §7.5: a client whose connection meets a daemon on its way out, at any point
+/// (waiting at the endpoint, connected, or during the handshake), looks again instead of
+/// failing: it finds no daemon (and, when allowed, starts one). Here 16 clients at once meet a
+/// daemon that vanishes at the first of them, 20 times; without autostart every connect ends
+/// with `NotRunning`, never with the transport's error for a connection reset before it was
+/// accepted.
+#[test]
+fn clients_that_meet_a_daemon_closing_its_endpoint_look_again() {
+    const ROUNDS: usize = 20;
+    const CLIENTS: usize = 16;
+    let mut failures = Vec::new();
+    for _ in 0..ROUNDS {
+        let channel = unique_channel("vanish");
+        let daemon = daemon_that_vanishes_at_the_first_connection(&channel);
+        let start = Arc::new(std::sync::Barrier::new(CLIENTS));
+        let clients: Vec<_> = (0..CLIENTS)
+            .map(|_| {
+                let (start, options) = (Arc::clone(&start), options(&channel));
+                std::thread::spawn(move || {
+                    start.wait();
+                    Client::connect(&options).map(drop)
+                })
+            })
+            .collect();
+        for client in clients {
+            match client.join().expect("a client thread panicked") {
+                Err(ClientError::NotRunning) => {}
+                other => failures.push(format!("{other:?}")),
+            }
+        }
+        daemon.join().expect("the daemon thread panicked");
+    }
+    assert!(
+        failures.is_empty(),
+        "{} of {} connects did not end with NotRunning: {failures:?}",
+        failures.len(),
+        ROUNDS * CLIENTS
+    );
+}
+
 #[test]
 fn when_the_daemon_closes_requests_fail_and_receivers_are_told() {
     let channel = unique_channel("gone");

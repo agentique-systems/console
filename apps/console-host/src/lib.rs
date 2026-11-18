@@ -21,20 +21,26 @@
 //! reports the end, or [`EXIT_GRACE`] after the exit if something outside the kernel's process
 //! group holds the terminal (see `ExitGrace`).
 //!
-//! **One daemon at a time.** A new connection replaces the current one at once, before its
-//! handshake. The endpoint admits only processes of the host's user (spec §7.1), and the host
-//! serves only a daemon of its own release channel: one that names another channel in its
-//! `hello_ack` is disconnected (`console_session::ProtocolError::WrongChannel`). Of the
-//! daemons of a channel, only the one that holds the channel's instance lock looks for its
-//! hosts (spec §6.8), so a new connection is normally that daemon after a reconnect; another
-//! process of the user that connects can still take the host away from it, which the trust
-//! zone of spec §12.1 allows.
+//! **One daemon at a time.** The endpoint admits only processes of the host's user (spec §7.1).
+//! The host greets every new connection with `hello`, and the connection becomes the host's
+//! daemon connection only when its answer is a `hello_ack` the engine accepts
+//! ([`console_session::Engine::hello_answered`]): a host protocol version the host speaks, from
+//! a daemon of the host's own release channel. Until then the connected daemon keeps the
+//! session, so a probe (`consoled::hosts::discover`), another process looking for hosts, or a
+//! daemon of another channel never disconnects it; a refused connection is closed. An accepted
+//! one replaces the current connection, which is closed. Of the daemons of a channel, only the
+//! one that holds the channel's instance lock looks for its hosts (spec §6.8), so an accepted
+//! connection is normally that daemon after a reconnect; another daemon process of the user's
+//! channel can still take the host away, which the trust zone of spec §12.1 allows. Of new
+//! connections still waiting for their answer only the newest is kept, so a connection that
+//! never answers holds nothing for long and needs no timer.
 //!
 //! The loop is a [`console_session::Engine`] driven by one Tokio task on a current-thread
-//! runtime, plus the kernel's reader, writer, waiter, and interrupter threads ([`kernel`]) and
-//! one reader and one writer task per connection. Nothing polls: with an idle kernel and no
-//! daemon traffic every thread sleeps (spec §1.5 M-09). Screen timing runs on a monotonic
-//! clock; the wall clock only stamps events (spec §5.3).
+//! runtime, plus the kernel's reader, writer, waiter, and interrupter threads ([`kernel`]), one
+//! reader and one writer task for the daemon connection, and one task for a new connection
+//! until it has answered `hello`. Nothing polls: with an idle kernel and no daemon traffic
+//! every thread sleeps (spec §1.5 M-09). Screen timing runs on a monotonic clock; the wall
+//! clock only stamps events (spec §5.3).
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -48,7 +54,7 @@ use console_protocol::common::codec;
 use console_protocol::host::pb;
 use console_session::engine::Action;
 use console_session::{Engine, Frame};
-use tokio::io::AsyncWriteExt as _;
+use tokio::io::{AsyncWriteExt as _, ReadHalf, WriteHalf};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -258,14 +264,62 @@ impl Outgoing {
     }
 }
 
-/// Starts the reader and writer tasks of a new connection numbered `epoch`.
-fn start_link(connection: Connection, epoch: u64) -> (mpsc::Receiver<(u64, Incoming)>, Outgoing) {
+/// A new connection's answer to the host's `hello`, with the connection.
+struct Answered {
+    epoch: u64,
+    answer: pb::DaemonMessage,
+    /// What follows the answer is read from here: bytes already received stay in it.
+    reader: FrameReader<ReadHalf<Connection>>,
+    write: WriteHalf<Connection>,
+}
+
+/// A new connection that has not answered `hello` yet: the task that greets it and waits for
+/// the answer ([`greet`]). Dropping it aborts the task, which closes the connection.
+struct Candidate {
+    epoch: u64,
+    task: JoinHandle<()>,
+}
+
+impl Drop for Candidate {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Writes `hello` to the new connection numbered `epoch` and hands its first message to the
+/// loop. A connection that closes or fails first ends here, unnoticed by the engine: a probe
+/// that looks whether the host listens does just that.
+async fn greet(connection: Connection, hello: Frame, epoch: u64, answered: mpsc::Sender<Answered>) {
     let (read, mut write) = tokio::io::split(connection);
+    let mut reader = FrameReader::new(read, codec());
+    let greeted = async {
+        write.write_all(&hello).await?;
+        write.flush().await
+    };
+    if let Err(error) = greeted.await {
+        tracing::debug!(%error, "a new connection closed before the hello");
+        return;
+    }
+    match reader.read::<pb::DaemonMessage>().await {
+        Ok(Some(answer)) => {
+            let _ = answered.send(Answered { epoch, answer, reader, write }).await;
+        }
+        Ok(None) => tracing::debug!("a new connection closed without answering the hello"),
+        Err(error) => tracing::debug!(%error, "a new connection failed before answering"),
+    }
+}
+
+/// Starts the reader and writer tasks of the daemon connection numbered `epoch`, whose
+/// `hello_ack` was read from `reader` and accepted.
+fn start_link(
+    mut reader: FrameReader<ReadHalf<Connection>>,
+    mut write: WriteHalf<Connection>,
+    epoch: u64,
+) -> (mpsc::Receiver<(u64, Incoming)>, Outgoing) {
     let (to_loop, incoming) = mpsc::channel(INCOMING_MESSAGES);
     let (sender, mut from_loop) = mpsc::channel::<Frame>(OUTGOING_MESSAGES);
     let closed = to_loop.clone();
     let reader = tokio::spawn(async move {
-        let mut reader = FrameReader::new(read, codec());
         loop {
             match reader.read_counted::<pb::DaemonMessage>().await {
                 Ok(Some((message, len))) => {
@@ -408,7 +462,11 @@ pub async fn serve(
     let mut pending: Option<(Vec<u8>, usize)> = None;
     let mut incoming: Option<mpsc::Receiver<(u64, Incoming)>> = None;
     let mut outgoing: Option<Outgoing> = None;
+    // Every accepted connection gets the next number; `current` is the daemon connection's.
     let mut epoch = 0u64;
+    let mut current = 0u64;
+    let mut candidate: Option<Candidate> = None;
+    let (answered_tx, mut answered_rx) = mpsc::channel::<Answered>(1);
     let mut stopping = false;
     let mut exited = false;
     let mut grace = ExitGrace::default();
@@ -446,11 +504,10 @@ pub async fn serve(
                 Ok(connection) => {
                     accept_retry.succeeded();
                     epoch += 1;
-                    tracing::info!(peer_pid = ?connection.peer_pid(), "a daemon connected");
-                    let (receiver, sender) = start_link(connection, epoch);
-                    incoming = Some(receiver);
-                    outgoing = Some(sender);
-                    engine.connected();
+                    tracing::info!(peer_pid = ?connection.peer_pid(), "a new connection");
+                    let greeting = greet(connection, engine.hello(), epoch, answered_tx.clone());
+                    // Replaces a connection that has not answered yet, never the daemon's.
+                    candidate = Some(Candidate { epoch, task: tokio::spawn(greeting) });
                 }
                 Err(error) => {
                     let pause = accept_retry.failed(Instant::now());
@@ -458,15 +515,35 @@ pub async fn serve(
                 }
             },
             () = sleep_until(accept_retry.paused_until) => accept_retry.resume(),
+            Some(answered) = answered_rx.recv() => {
+                if candidate.as_ref().is_some_and(|waiting| waiting.epoch == answered.epoch) {
+                    candidate = None;
+                    let Answered { epoch: accepted, answer, reader, write } = answered;
+                    match engine.hello_answered(answer) {
+                        Ok(()) => {
+                            tracing::info!("a daemon connected");
+                            let (receiver, sender) = start_link(reader, write, accepted);
+                            current = accepted;
+                            // Closes the connection of the daemon that is replaced, if any.
+                            (incoming, outgoing) = (Some(receiver), Some(sender));
+                        }
+                        Err(error) => tracing::warn!(
+                            %error,
+                            "refused a new connection; the connected daemon, if any, keeps the \
+                             session"
+                        ),
+                    }
+                }
+            },
             received = receive(&mut incoming) => match received {
-                Some((from, Incoming::Message(message, len))) if from == epoch => {
+                Some((from, Incoming::Message(message, len))) if from == current => {
                     if let Err(error) = engine.receive(message, len, now()) {
                         tracing::warn!(%error, "the daemon broke the protocol; disconnecting");
                         (incoming, outgoing) = (None, None);
                         engine.disconnected();
                     }
                 }
-                Some((from, Incoming::Closed)) if from == epoch => {
+                Some((from, Incoming::Closed)) if from == current => {
                     tracing::info!("the daemon disconnected");
                     (incoming, outgoing) = (None, None);
                     engine.disconnected();
@@ -527,7 +604,7 @@ pub async fn serve(
         }
     }
     tracing::info!(done = engine.is_done(), "session host exiting");
-    drop((incoming, listener, kernel));
+    drop((candidate, incoming, listener, kernel));
     if let Some(outgoing) = outgoing {
         outgoing.finish().await;
     }
@@ -550,8 +627,8 @@ mod tests {
         let endpoint = HostEndpoint::new(KernelSessionId::new());
         let mut listener = Listener::bind_host(&endpoint).unwrap();
         let mut daemon = console_platform::ipc::connect_host(&endpoint).await.unwrap();
-        let connection = listener.accept().await.unwrap();
-        let (_incoming, outgoing) = start_link(connection, 1);
+        let (read, write) = tokio::io::split(listener.accept().await.unwrap());
+        let (_incoming, outgoing) = start_link(FrameReader::new(read, codec()), write, 1);
         for n in 0..FRAMES {
             let byte = u8::try_from(n).unwrap();
             outgoing.sender.send(Frame::from(vec![byte; FRAME_LEN])).await.unwrap();
