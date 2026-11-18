@@ -65,8 +65,10 @@ pub struct Shell {
 /// network fetch (measured 2026-11-18: 17 MiB of Windows PowerShell 5.1 in 12 s and 283 MiB of
 /// PowerShell 7 in 55 s, then 0.7 s per start; `docs/progress/spikes/K.md`, "Cold start"). The
 /// tests run as separate processes, so one reads at a time (a lock file in the temporary
-/// directory) and the others wait for its marker, instead of fetching blocks side by side. On a machine in daily use the files are already local and this costs
-/// well under a second. The files are only read; nothing about the shell or the kernel changes.
+/// directory) and the others wait for its marker, instead of fetching blocks side by side.
+/// Only on a builder (every farm job sets `CONSOLE_DEV_CACHE`): a developer's machine has the
+/// files local already and is spared the read. The files are only read; nothing about the shell
+/// or the kernel changes. To be replaced by hydrating the volume at boot (STATUS follow-up).
 fn warm_shell_files(kind: ShellKind) {
     fn read_tree(dir: &Path) {
         let Ok(entries) = std::fs::read_dir(dir) else { return };
@@ -156,7 +158,7 @@ impl Shell {
         }
         match found {
             Some(program) => {
-                if windows() {
+                if windows() && std::env::var_os("CONSOLE_DEV_CACHE").is_some() {
                     warm_shell_files(kind);
                 }
                 Some(Shell { kind, program, relay: None, env })
