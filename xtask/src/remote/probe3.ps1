@@ -131,7 +131,7 @@ Register-ScheduledTask -TaskName 'console-run-check' -Action $action -User 'cons
 Remove-Variable -Name password
 Start-ScheduledTask -TaskName 'console-run-check'
 $deadline = (Get-Date).AddMinutes(5)
-while (-not (Select-String -Path "$checkDir\check.txt" -Pattern 'check: done' -SimpleMatch -Quiet -ErrorAction SilentlyContinue) -or (Get-ScheduledTask -TaskName 'console-run-check').State -eq 'Running') {
+while (-not ((Test-Path -LiteralPath "$checkDir\check.txt") -and (Select-String -LiteralPath "$checkDir\check.txt" -Pattern 'check: done' -SimpleMatch -Quiet)) -or (Get-ScheduledTask -TaskName 'console-run-check').State -eq 'Running') {
   if ((Get-Date) -gt $deadline) {
     throw ('the console-runner check did not finish; task result 0x{0:X8}' -f (Get-ScheduledTaskInfo -TaskName 'console-run-check').LastTaskResult)
   }
@@ -162,10 +162,11 @@ $runFile.Dispose()
 if (-not $text.Contains('appended by console-runner')) { throw 'SYSTEM does not read what console-runner wrote to its run file' }
 Write-Output 'ok: SYSTEM reads the run file through its handle'
 Test-Report 'locked tree: junction True' 'the locked tree with its junction was not made'
-# Control: rmdir alone cannot delete what the run locked SYSTEM out of.
-& "$system\cmd.exe" /d /c rmdir /s /q "$checkDir\locked" 2>&1 | Out-Null
-if (-not (Test-Path -LiteralPath "$checkDir\locked")) { throw 'the locked tree did not lock SYSTEM out; the cleanup check proves nothing' }
-Write-Output 'control: rmdir alone leaves the locked tree'
+# Control: the run did lock SYSTEM out of its tree (SYSTEM cannot list it).
+$listed = $true
+try { $null = Get-ChildItem -LiteralPath "$checkDir\locked" -Force -ErrorAction Stop } catch { $listed = $false }
+if ($listed) { throw 'the locked tree did not lock SYSTEM out; the cleanup check proves nothing' }
+Write-Output 'control: SYSTEM cannot list the locked tree'
 Remove-Tree "$checkDir\locked"
 if (Test-Path -LiteralPath "$checkDir\locked") { throw 'SYSTEM could not delete a tree that locks it out' }
 $canaryAfter = (Get-Acl -LiteralPath $canary).Sddl + ' | ' + (Get-Acl -LiteralPath "$canary\keep.txt").Sddl

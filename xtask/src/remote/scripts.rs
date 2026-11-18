@@ -1680,7 +1680,7 @@ Register-ScheduledTask -TaskName 'console-run-check' -Action $action -User 'cons
 Remove-Variable -Name password
 Start-ScheduledTask -TaskName 'console-run-check'
 $deadline = (Get-Date).AddMinutes(5)
-while (-not (Select-String -Path "$checkDir\check.txt" -Pattern 'check: done' -SimpleMatch -Quiet -ErrorAction SilentlyContinue) -or (Get-ScheduledTask -TaskName 'console-run-check').State -eq 'Running') {
+while (-not ((Test-Path -LiteralPath "$checkDir\check.txt") -and (Select-String -LiteralPath "$checkDir\check.txt" -Pattern 'check: done' -SimpleMatch -Quiet)) -or (Get-ScheduledTask -TaskName 'console-run-check').State -eq 'Running') {
   if ((Get-Date) -gt $deadline) {
     throw ('the console-runner check did not finish; task result 0x{0:X8}' -f (Get-ScheduledTaskInfo -TaskName 'console-run-check').LastTaskResult)
   }
