@@ -188,7 +188,8 @@ package touched.
    now bounds its first wait (60 s) and, on failure, ends every registered host before it
    panics; the last Windows load run used nextest's `ci` profile (180 s per test).
 5. **Windows needs `--direct-nextest` for detachment tests**: inside cargo's kill-on-close job
-   breakaway is refused (`BreakawayRefused`), so the tests print SKIP there.
+   breakaway is refused (`BreakawayRefused`), so the tests print SKIP there (and fail where
+   `CONSOLE_REQUIRE_DETACHMENT` is set).
 6. **Starting a Windows kernel costs ConPTY's start**: 170–190 ms at p50 from `launch` to
    `run_started` (in-box ConPTY, `cmd`), against 10–15 ms on Linux; the host's own start is
    15–32 ms. Single starts reach 0.4–1.0 s on a fresh builder.
@@ -221,6 +222,52 @@ package touched.
    the order). Programs must be absolute paths (resolution belongs to profile detection).
    Known gap for M4: on macOS each launch captures the login environment from a login shell in
    the host, where §6.7 says once when the daemon starts.
+
+## Hardening after review (WP M0-13)
+
+Fixes of the independent review, each with a test (EC2, debug builds, default backend unless
+said; runs listed in `docs/progress/wp/M0-13.report.md`):
+
+1. **Interrupt off the loop.** Ctrl-C is written by a `pty-interrupt` thread (one waiting
+   request; more are merged), so a terminal whose input is full no longer stops the loop. Test
+   `an_interrupt_while_the_terminal_takes_no_input_does_not_stop_the_host`: on Linux the input
+   fills (about 1 MiB queued), interrupt then kill, the session ends; with the old code the test
+   times out (control run). Windows' console host keeps taking input; the test passes there
+   too. An idle host now has one more thread (7 with an idle `bash`).
+2. **An exited kernel's output ends.** After the exit the host hangs up the group (as before)
+   and gives the output `EXIT_GRACE` (5 s, §6.7) of time in which it takes output; then it kills
+   the containment and treats the PTY as closed. Time without credit does not count, so a host
+   whose daemon is away never cuts output the kernel wrote before it exited. Test: `bash -i`
+   with `sleep 60 &` and `exit` ends after about 5 s (old code: control run times out at 30 s).
+3. **Screen timing on a monotonic clock** (`Engine::tick`, `next_deadline` take the host's
+   monotonic time; timestamps stay wall-clock). Test: a wall clock an hour back or ahead
+   neither holds a screen nor ends a DEC 2026 hold early.
+4. **Stale registrations**: `discover` probes each endpoint and deletes a registration that
+   answers `NotRunning` (a host binds before it registers). It connects, so a daemon calls it
+   before connecting to its hosts.
+5. **Channel check**: the engine knows its channel and refuses a `hello_ack` of another
+   (`ProtocolError::WrongChannel`); unit and host tests.
+6. **Unacknowledged messages held encoded**: the engine keeps and yields complete frames
+   (`Frame`), written as they are; a resend is the same bytes. Linux arm64, host at its full
+   budget (6,147 KiB unacknowledged, flooding kernel): **13,412–13,440 KiB RSS** (+8.9 MiB over
+   the bare host's 4,500 KiB), against **34,760 KiB** (+30.3 MiB) for the code before
+   (11a100b with the same test).
+7. **Property test**: reconnects that stop at each handshake stage (hanging or closing), the
+   kernel's exit and the PTY's end at random points, and stores that forget what lies beyond
+   the point they resume from.
+8. **`CONSOLE_REQUIRE_DETACHMENT`** turns the SKIP of the detachment, survival, and detached
+   start-up tests into a failure. Proven on Windows inside cargo's job: the detachment test
+   fails with the reason.
+9. **Accept errors** pause 10 ms doubling to 1 s; **at exit** the writer writes the frames
+   already queued, each whole (at most `LAST_FRAMES_WAIT`, 5 s), instead of being aborted.
+   Unit test: 16 queued 64 KiB frames all arrive although the daemon reads only afterwards
+   (with the old code it fails; control run). Limit on Windows: a named-pipe write stays in
+   flight until the daemon reads it, so the last frame handed to the transport can still be
+   lost if the host process exits before the daemon reads it (the OS cancels the write); an
+   in-process host whose runtime is dropped then never closes its pipe. Closing that needs a
+   graceful close in `console_platform::ipc` (wait for the write in flight).
+10. Docs: stale references, environment order (design choice 7), "connected" metric name,
+    macOS capture gap.
 
 ## Proposed decision
 

@@ -49,8 +49,8 @@ const TESTS: &[Test] = &[
         a_daemon_of_another_channel_is_refused_and_the_host_serves_its_own,
     ),
     (
-        "a_host_asked_to_stop_writes_its_last_frames_whole",
-        a_host_asked_to_stop_writes_its_last_frames_whole,
+        "a_host_asked_to_stop_ends_its_kernel_and_exits",
+        a_host_asked_to_stop_ends_its_kernel_and_exits,
     ),
     (
         "a_kernel_that_cannot_start_is_reported_and_the_host_exits",
@@ -355,13 +355,14 @@ fn a_daemon_of_another_channel_is_refused_and_the_host_serves_its_own() {
     assert_eq!(host.wait(STEP), Some(0));
 }
 
-/// A host asked to stop ends its kernel and exits; the frames it had queued for its daemon are
-/// written whole, so the daemon reads the end of the connection at a frame boundary (a frame
-/// cut short would be `IpcError::Closed`). The daemon reads nothing from a moment before the
-/// stop until the host has left its loop, so that the connection is full and the host's writer
-/// is in the middle of a frame when the host exits. The host runs in this process, as the
-/// debugger's `--foreground` host does.
-fn a_host_asked_to_stop_writes_its_last_frames_whole() {
+/// A host asked to stop ends its kernel and exits, and its daemon reads the end of the
+/// connection at a frame boundary (a frame cut short would be `IpcError::Closed`). Before the
+/// stop the daemon stops returning credit and takes what was sent, so nothing is in flight when
+/// the host exits: on Windows a named-pipe write stays in flight until the daemon reads it, and
+/// a host that has stopped no longer completes it. (Frames queued at exit: the unit test
+/// `at_exit_the_frames_queued_for_the_daemon_are_written_whole`.) The host runs in this
+/// process, as the debugger's `--foreground` host does.
+fn a_host_asked_to_stop_ends_its_kernel_and_exits() {
     let dir = private_dir();
     let channel = unique_channel("stop");
     let identity = common::identity(&channel);
@@ -373,13 +374,13 @@ fn a_host_asked_to_stop_writes_its_last_frames_whole() {
         let mut daemon = Daemon::connect(kernel_session, &identity, 0, Vec::new()).await.unwrap();
         daemon.launch(kernel_launch("flood", &[(TAG, "stop".into())])).await.unwrap();
         daemon.until(STEP, |daemon| daemon.lines.len() >= 20_000).await.unwrap();
-        // The connection fills while the daemon reads nothing; the host ends its kernel and
-        // leaves its loop well within this second, and well before `LAST_FRAMES_WAIT`.
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        daemon.hold_credit = true;
+        while let Ok(step) = tokio::time::timeout(Duration::from_millis(500), daemon.step()).await {
+            assert!(step.unwrap(), "the host closed the connection");
+        }
         stop.send(()).unwrap();
-        tokio::time::sleep(Duration::from_secs(1)).await;
         // From here the daemon only reads: the host no longer does.
-        (daemon.hold_acks, daemon.hold_credit) = (true, true);
+        daemon.hold_acks = true;
         daemon.until_closed(STEP).await.unwrap();
     });
     host.join().unwrap().unwrap();
