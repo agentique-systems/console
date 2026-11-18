@@ -15,9 +15,12 @@ routine work, 2–3 agents at a time, small fix rounds without full re-review. N
    Linux arm64 and Windows, clippy clean, console-terminal 230/230 each; main on Linux
    2,074/2,075 (only deferred console-wsl). D-03 decided: libghostty-vt. Open: memcheck replay
    of the unexplained Linux seed (round 5 item 4); remove `alacritty_terminal` (Sonnet WP).
-2. Spike H (M0-10) dispatched 2026-11-17; code written (console-session engine, console-host,
-   tests, `remote run --direct-nextest [--prepare]`) but BLOCKED before its first EC2 run (SSO
-   expired). Lead decisions for its resumption: the daemon side (`Link`, `HostConnection`,
+2. Spike H (M0-10) **DONE** 2026-11-18 (≈$1): recommends adopting D-04. 20 busy hosts survive
+   a hard daemon kill on Windows and Linux and resume with no lost or repeated line; M-04 share
+   p95 0.23–0.27 ms; idle host 4.6 MiB (Linux) / 7.7 MiB (Windows), no CPU; detachment and
+   version skew pass; Linux 825/825, Windows 859/862 (2 known procenv + 1 flaky consoled idle
+   test). Debug builds, in-box ConPTY on EC2. Independent review running; then merge and ADR.
+   (Earlier: code written, then BLOCKED before its first EC2 run when SSO expired.) Lead decisions for its resumption: the daemon side (`Link`, `HostConnection`,
    `spawn_host`, registry) moves into `apps/consoled` (§14.2: consoled must not reach
    console-session); fix `procenv`'s `CONSOLE_SESSION_ID` → `CONSOLE_KERNEL_SESSION_ID`
    (§6.7); a host-endpoint name type in console-platform; dev-dependency on integration-tests
@@ -147,5 +150,7 @@ Spot choice 2026-11-15: Linux arm64 c7g.4xlarge $0.0685/h; Windows m6i.2xlarge $
 | Commit | Where | Result |
 |---|---|---|
 | ac7d784 (M0-06 + M0-07) | Windows 10 local (slot) | fmt ok; hygiene 0 violations; clippy `-D warnings` ok for console-pty, -platform, -client, consoled, integration-tests, xtask; nextest 1148/1148 passed (job cases print visible SKIPs inside cargo's job) |
+| adca946 (after M0-05, M0-12, lock and clippy fixes) | Linux arm64, EC2 | clippy `--all-targets -D warnings` on all default members: clean (M0-12 had left 3 xtask clippy errors; fixed by the lead). Rule from now on: every merge batch runs clippy **and** nextest on Linux |
+| 65371cd (after M0-05) | Linux arm64, EC2 | nextest 2,074/2,075 (only deferred console-wsl) |
 | 18fab42 (after M0-09, M0-11, M0-04) | Linux arm64, EC2 | nextest default members 2,140/2,143; failing only retiring `console-shell` (2) and deferred `console-wsl` (1) |
 | 22ac9fe (after M0-02, M0-03, M0-08) | **Linux arm64, EC2 — first Linux run ever** | nextest default members: 2,444/2,511 passed, 67 failed. Clean: domain, protocol, store, terminal, xtask. Failing: v1 daemon/client/integration tests (54, being rewritten by M0-09), console-platform (9) + benchmarks (1) → M0-11, console-pty c10 → Spike K, retiring console-mux (2)/console-shell (2), deferred console-wsl (1). Common cause in sampled cases: tests put runtime dirs directly under `/tmp` (the check correctly refuses a world-writable parent). GPUI crates need Linux system libraries on the image (fontconfig etc.) — image follow-up |
