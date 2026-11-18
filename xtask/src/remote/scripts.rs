@@ -860,8 +860,8 @@ const PS_REMOVE_TREE: &str = r##"function Remove-Tree([string]$Path) {
   # this directory only) and an explicit, non-inherited full-control entry for SYSTEM (icacls,
   # this directory only), which lets rmdir list it and delete the files in it whatever their
   # own permissions say. A junction or directory symbolic link in it is never entered: the
-  # link object itself gets the same owner and entry (icacls /l acts on the link, not its
-  # target; the recursive modes of takeown and icacls follow junctions), because removing a
+  # link object itself gets the same owner and entry (takeown given a link acts on the link,
+  # not its target, and so does icacls /l; icacls /t follows junctions), because removing a
   # directory entry needs rights on the entry itself; rmdir then deletes it as a link. What
   # these programs print on standard error is expected and must not end the caller (Windows
   # PowerShell makes redirected standard error a terminating error under 'Stop').
@@ -878,7 +878,7 @@ const PS_REMOVE_TREE: &str = r##"function Remove-Tree([string]$Path) {
     & "$system\icacls.exe" $dir /grant '*S-1-5-18:F' /c /q 2>&1 | Out-Null
     foreach ($entry in @(Get-ChildItem -LiteralPath $dir -Force -Directory -ErrorAction SilentlyContinue)) {
       if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-        & "$system\icacls.exe" $entry.FullName /setowner '*S-1-5-32-544' /l /c /q 2>&1 | Out-Null
+        & "$system\takeown.exe" /f $entry.FullName /a 2>&1 | Out-Null
         & "$system\icacls.exe" $entry.FullName /grant '*S-1-5-18:F' /l /c /q 2>&1 | Out-Null
       } else {
         $queue.Enqueue($entry.FullName)
@@ -2490,9 +2490,7 @@ mod tests {
         ));
         assert!(tree.contains("while ($queue.Count -gt 0 -and $taken -lt 1000) {"));
         // A link's own entry is taken back on the link itself (/l), never through it.
-        assert!(tree.contains(
-            "& \"$system\\icacls.exe\" $entry.FullName /setowner '*S-1-5-32-544' /l /c /q"
-        ));
+        assert!(tree.contains("& \"$system\\takeown.exe\" $entry.FullName /a 2>&1"));
         assert!(
             tree.contains(
                 "& \"$system\\icacls.exe\" $entry.FullName /grant '*S-1-5-18:F' /l /c /q"
