@@ -2493,7 +2493,11 @@ mod tests {
     fn the_desktop_probe_reports_ready_not_yet_and_failed() {
         let probe = desktop_probe();
         no_placeholder_left(&probe);
-        assert!(probe.contains("function Find-DesktopSession {"));
+        assert!(
+            probe.contains(
+                "function Find-DesktopSession([datetime]$Since = [datetime]::MinValue) {"
+            )
+        );
         assert!(probe.contains("$_.SessionId -gt 0 -and $_.UserName -like '*\\console-runner'"));
         assert!(probe.contains("exit 0 }"));
         assert!(probe.contains("exit 1\n"));
@@ -3199,7 +3203,11 @@ mod tests {
                 .collect();
             assert!(!tasks.is_empty());
             for line in tasks {
-                assert!(line.contains("-Argument \"-NoProfile ") || line.contains("-Argument '-NoProfile "), "{line}");
+                assert!(
+                    line.contains("-Argument \"-NoProfile ")
+                        || line.contains("-Argument '-NoProfile "),
+                    "{line}"
+                );
             }
         }
         // The toolchain and the cargo configuration are SYSTEM's / root's; the user may add to
