@@ -57,15 +57,18 @@ pub struct Shell {
     pub env: Vec<(String, String)>,
 }
 
-/// Reads every file of the PowerShell installation that `program` belongs to, so that the
-/// first start and first completion are not timed against a disposable builder's disk.
+/// Reads the files of both PowerShell installations once per machine, before the first
+/// PowerShell test starts, so that start and first completion are not timed against a
+/// disposable builder's disk.
 ///
 /// A builder's volume is restored lazily from its image: the first read of each block is a
 /// network fetch (measured 2026-11-18: 17 MiB of Windows PowerShell 5.1 in 12 s and 283 MiB of
-/// PowerShell 7 in 55 s, then 0.7 s per start; `docs/progress/spikes/K.md`, "Cold start"). On a
-/// machine in daily use the files are already local and this costs well under a second. The
-/// files are only read; nothing about the shell or the kernel changes.
-fn warm_shell_files(program: &Path) {
+/// PowerShell 7 in 55 s, then 0.7 s per start; `docs/progress/spikes/K.md`, "Cold start"). The
+/// tests run as separate processes, so the first one to arrive reads (marked by a lock file in
+/// the temporary directory) and the others wait for its marker, instead of fetching the same
+/// blocks side by side. On a machine in daily use the files are already local and this costs
+/// well under a second. The files are only read; nothing about the shell or the kernel changes.
+fn warm_shell_files() {
     fn read_tree(dir: &Path) {
         let Ok(entries) = std::fs::read_dir(dir) else { return };
         for entry in entries.flatten() {
@@ -77,12 +80,31 @@ fn warm_shell_files(program: &Path) {
             }
         }
     }
-    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
-    let system_powershell = Path::new(&root).join("System32\\WindowsPowerShell");
-    if program.starts_with(&system_powershell) {
-        read_tree(&system_powershell);
-    } else if let Some(dir) = program.parent() {
-        read_tree(dir);
+    let root =
+        PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()));
+    let trees = [
+        root.join("System32\\WindowsPowerShell"),
+        root.join("Microsoft.NET\\assembly\\GAC_MSIL\\System.Management.Automation"),
+        PathBuf::from("C:\\Program Files\\WindowsPowerShell"),
+        PathBuf::from("C:\\Program Files\\PowerShell"),
+    ];
+    let done = std::env::temp_dir().join("console-kernel-tests-warm.done");
+    let lock = std::env::temp_dir().join("console-kernel-tests-warm.lock");
+    if done.exists() {
+        return;
+    }
+    if std::fs::OpenOptions::new().write(true).create_new(true).open(&lock).is_ok() {
+        for tree in &trees {
+            read_tree(tree);
+        }
+        let _ = std::fs::write(&done, b"");
+        let _ = std::fs::remove_file(&lock);
+    } else {
+        // Another test process is reading; a lock left by a killed one ends the wait.
+        let until = Instant::now() + Duration::from_secs(240);
+        while !done.exists() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(200));
+        }
     }
 }
 
@@ -123,7 +145,7 @@ impl Shell {
         match found {
             Some(program) => {
                 if windows() {
-                    warm_shell_files(&program);
+                    warm_shell_files();
                 }
                 Some(Shell { kind, program, relay: None, env })
             }
