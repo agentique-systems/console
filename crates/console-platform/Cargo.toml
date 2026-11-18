@@ -75,7 +75,7 @@ workspace = true
 workspace = true
 features = ["Win32_System_Diagnostics_ToolHelp", "Win32_UI_WindowsAndMessaging"]
 
-# --- WP M0-19 (procenv) ---------------------------------------------------------
+# --- procenv: identity variables ------------------------------------------------
 # Identity variables from the token's user (spec §6.7): its profile directory and known
 # folders (`GetUserProfileDirectoryW`, `SHGetKnownFolderPath`, freed with `CoTaskMemFree`).
 # The tests compare the account name with `GetUserNameExW`. Separate tables keep this edit
