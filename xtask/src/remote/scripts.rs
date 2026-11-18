@@ -1048,6 +1048,14 @@ function Show-Log([bool]$All) {
     $script:position += $end
   }
 }
+function Set-Activity {
+  # The guard's idle clock is this file's time. The runs of both slots write it, possibly at
+  # the same moment: a write that loses the race is retried, and a failure never fails the run.
+  for ($try = 0; $try -lt 10; $try++) {
+    try { [System.IO.File]::WriteAllText('C:\console\last-activity', $run); return } catch { Start-Sleep -Milliseconds 100 }
+  }
+  Write-Output 'warning: C:\console\last-activity could not be updated'
+}
 function Wait-Started {
   # Until the task runs or has already written its exit code, for at most a minute.
   $deadline = (Get-Date).AddSeconds(60)
@@ -1055,7 +1063,7 @@ function Wait-Started {
 }
 New-Item -ItemType Directory -Force -Path 'C:\console\active', 'C:\console\tasks' | Out-Null
 New-Item -ItemType File -Force -Path "C:\console\active\$run" | Out-Null
-Set-Content -Path 'C:\console\last-activity' -Value $run
+Set-Activity
 $code = 1
 $process = $null
 $logFile = $null
@@ -1158,7 +1166,7 @@ try {
   Remove-Tree $out
   Remove-Tree $work
   Remove-Item -Force -Path $taskScript, "C:\console\active\$run" -ErrorAction SilentlyContinue
-  Set-Content -Path 'C:\console\last-activity' -Value $run
+  Set-Activity
 }
 # SSM restarts the instance when a script exits with 3010; the true status is in exit-code.
 if ($code -eq 3010) { Write-Output 'note: exit status 3010 is reported to SSM as 1'; exit 1 }
@@ -2410,6 +2418,29 @@ mod tests {
         assert!(
             cleanup.find("$logFile.Dispose()").unwrap() < cleanup.find("Remove-Tree $out").unwrap()
         );
+    }
+
+    #[test]
+    fn the_runs_of_both_slots_can_mark_activity_at_once_without_failing() {
+        for script in [windows_job(false, &["check"]), desktop_job(), windows_job(true, &["x"])] {
+            // Every write of the marker goes through the one tolerant function.
+            assert!(!script.contains("Set-Content -Path 'C:\\console\\last-activity'"));
+            assert_eq!(script.matches("\nSet-Activity\n").count(), 1, "at the start");
+            assert_eq!(script.matches("\n  Set-Activity\n}").count(), 1, "in the cleanup");
+            let function = script.split("function Set-Activity {").nth(1).unwrap();
+            let function = function.split("\n}\n").next().unwrap();
+            // A write that loses the race is retried; a failure is caught, never thrown.
+            assert!(function.contains("for ($try = 0; $try -lt 10; $try++) {"));
+            assert!(function.contains(
+                "try { [System.IO.File]::WriteAllText('C:\\console\\last-activity', $run); return } \
+                 catch { Start-Sleep -Milliseconds 100 }"
+            ));
+            assert!(function.contains("Write-Output 'warning: C:\\console\\last-activity"));
+            assert!(!function.contains("throw"));
+            // The marker is set before the job's try block, where an error would end the run.
+            let mark = script.find("\nSet-Activity\n").unwrap();
+            assert!(mark < script.find("\ntry {\n  Remove-Tree $work").unwrap());
+        }
     }
 
     #[test]

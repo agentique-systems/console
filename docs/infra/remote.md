@@ -117,6 +117,15 @@ status. The timeout bounds both commands together.
   its instance shows: above the limit, it terminates its own instance and fails (of two
   overlapping launches, the one that counts last sees both). Desktop builders take only
   `--desktop` runs, one at a time (one slot), and no other run takes them.
+- **When the limit is reached.** A run that can use a warm builder (a free slot on a Windows
+  builder of its kind) takes it and is not affected. A run that needs a new builder does not
+  wait for one: it fails at once with `N Console builders are already running (the limit is
+  N …)` and a non-zero exit status, after uploading its bundle and before anything is launched;
+  run it again later (idle builders power off 20 minutes after their last command, and
+  `remote status` shows which are idle). The only wait is for the launch lock while another
+  launch holds it: up to 3 minutes, then the run fails. The runs in a Windows builder's two
+  slots both mark the builder's activity; that write tolerates the other slot's and never fails
+  a run.
 - **Spot first.** The cheapest spot price per vCPU that meets the memory floor (Linux: 2 GiB per
   vCPU; Windows: 16 GiB, 32 GiB with `--gpui` or `--desktop`); up to six spot offers (cheapest first, one per
   type and zone, so usually the two cheapest types in every zone), then on-demand. Never GPU,
