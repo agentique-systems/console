@@ -1,17 +1,18 @@
-//! Leases: which runs use a builder, and in which working-directory slot.
+//! Leases: which run uses a builder.
 //!
-//! A builder with `n` slots has the objects `leases/<instance-id>/<slot>` in the project bucket.
-//! A run owns slot `k` while it holds that object, and works in the directory of slot `k`, so
-//! two runs on one builder never share a working directory. Every write is conditional:
+//! A builder runs one command at a time. Its lease is the object `leases/<instance-id>/0` in the
+//! project bucket; a run uses the builder only while it holds that object. Every write is
+//! conditional:
 //!
 //! - **acquire:** create the object only if it does not exist (`If-None-Match: *`); if it exists
 //!   and its expiry has passed, replace it only if it is still the expired version
-//!   (`If-Match: <etag>`). Of two runs racing for a slot, exactly one write succeeds.
+//!   (`If-Match: <etag>`). Of two runs racing for a builder, exactly one write succeeds.
 //! - **release:** delete the object only if it is still this run's version (`If-Match`).
 //!
 //! A lease expires [`TTL_MARGIN_SECS`] after the run's command timeout, so a run whose client
-//! died frees its slot by itself. A builder with no unexpired lease is idle; `sweep` terminates
-//! idle builders.
+//! died frees the builder by itself. A builder with no unexpired lease is idle; `sweep`
+//! terminates idle builders. The launch lock (`leases/launch-lock/0`) is a lease of the same
+//! kind.
 
 use std::ffi::OsStr;
 
@@ -43,12 +44,16 @@ pub struct Lease {
     pub key: String,
     /// The version this run wrote.
     pub etag: String,
-    /// The working-directory slot.
-    pub slot: u32,
 }
 
 fn prefix(instance: &str) -> String {
     format!("leases/{instance}/")
+}
+
+/// The key of the lease on `instance`. Older versions of this tool gave a builder several
+/// numbered leases; [`holders`] still reads every key under the prefix.
+fn key(instance: &str) -> String {
+    format!("{}0", prefix(instance))
 }
 
 /// The lease body: the run and the expiry (seconds since the epoch).
@@ -63,33 +68,30 @@ pub fn parse_body(text: &str) -> Option<(String, u64)> {
     Some((value.get("run")?.as_str()?.to_string(), value.get("expires_at")?.as_u64()?))
 }
 
-/// Takes a free (or expired) slot of `instance` for `run` until `now + ttl`.
+/// Takes the lease on `instance` for `run` until `now + ttl`, if it is free or expired.
 pub fn acquire(
     store: &dyn Store,
     instance: &str,
-    slots: u32,
     run: &str,
     now: u64,
     ttl: u64,
 ) -> anyhow::Result<Option<Lease>> {
     let text = body(run, now + ttl);
-    for slot in 0..slots {
-        let key = format!("{}{slot}", prefix(instance));
-        if let Some(etag) = store.create(&key, &text)? {
-            return Ok(Some(Lease { key, etag, slot }));
-        }
-        let Some((etag, current)) = store.get(&key)? else {
-            continue;
-        };
-        let expired = parse_body(&current).is_none_or(|(_, expires_at)| expires_at <= now);
-        if expired && let Some(etag) = store.replace(&key, &etag, &text)? {
-            return Ok(Some(Lease { key, etag, slot }));
-        }
+    let key = key(instance);
+    if let Some(etag) = store.create(&key, &text)? {
+        return Ok(Some(Lease { key, etag }));
+    }
+    let Some((etag, current)) = store.get(&key)? else {
+        return Ok(None);
+    };
+    let expired = parse_body(&current).is_none_or(|(_, expires_at)| expires_at <= now);
+    if expired && let Some(etag) = store.replace(&key, &etag, &text)? {
+        return Ok(Some(Lease { key, etag }));
     }
     Ok(None)
 }
 
-/// Gives a lease back. False when it had expired and another run took the slot over.
+/// Gives a lease back. False when it had expired and another run took the builder over.
 pub fn release(store: &dyn Store, lease: &Lease) -> anyhow::Result<bool> {
     store.delete(&lease.key, &lease.etag)
 }
@@ -271,34 +273,39 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn runs_get_distinct_slots_until_the_builder_is_full() {
+    fn one_run_holds_a_builder_at_a_time() {
         let store = Fake::default();
-        let a = acquire(&store, "i-1", 2, "run-a", 100, 60).unwrap().unwrap();
-        let b = acquire(&store, "i-1", 2, "run-b", 100, 60).unwrap().unwrap();
-        assert_eq!((a.slot, b.slot), (0, 1));
+        let a = acquire(&store, "i-1", "run-a", 100, 60).unwrap().unwrap();
         assert_eq!(a.key, "leases/i-1/0");
-        assert_eq!(acquire(&store, "i-1", 2, "run-c", 100, 60).unwrap(), None);
-        assert_eq!(holders(&store, "i-1", 100).unwrap(), vec!["run-a", "run-b"]);
-        assert!(acquire(&store, "i-2", 2, "run-c", 100, 60).unwrap().is_some());
+        assert_eq!(acquire(&store, "i-1", "run-b", 100, 60).unwrap(), None);
+        assert_eq!(holders(&store, "i-1", 100).unwrap(), vec!["run-a"]);
+        assert!(acquire(&store, "i-2", "run-b", 100, 60).unwrap().is_some());
     }
 
     #[test]
-    fn a_released_slot_is_free_again() {
+    fn a_lease_an_older_tool_left_under_another_key_still_counts_as_a_holder() {
         let store = Fake::default();
-        let a = acquire(&store, "i-1", 1, "run-a", 100, 60).unwrap().unwrap();
+        store.create("leases/i-1/1", &body("old-tool", 1_000)).unwrap();
+        assert_eq!(holders(&store, "i-1", 100).unwrap(), vec!["old-tool"]);
+    }
+
+    #[test]
+    fn a_released_lease_is_free_again() {
+        let store = Fake::default();
+        let a = acquire(&store, "i-1", "run-a", 100, 60).unwrap().unwrap();
         assert!(release(&store, &a).unwrap());
         assert!(holders(&store, "i-1", 100).unwrap().is_empty());
-        let b = acquire(&store, "i-1", 1, "run-b", 100, 60).unwrap().unwrap();
-        assert_eq!(b.slot, 0);
+        let b = acquire(&store, "i-1", "run-b", 100, 60).unwrap().unwrap();
+        assert_eq!(b.key, "leases/i-1/0");
     }
 
     #[test]
     fn an_expired_lease_is_taken_over_and_its_old_holder_cannot_release_it() {
         let store = Fake::default();
-        let old = acquire(&store, "i-1", 1, "run-a", 100, 60).unwrap().unwrap();
-        assert_eq!(acquire(&store, "i-1", 1, "run-b", 159, 60).unwrap(), None, "not yet expired");
-        let new = acquire(&store, "i-1", 1, "run-b", 160, 60).unwrap().unwrap();
-        assert_eq!(new.slot, 0);
+        let old = acquire(&store, "i-1", "run-a", 100, 60).unwrap().unwrap();
+        assert_eq!(acquire(&store, "i-1", "run-b", 159, 60).unwrap(), None, "not yet expired");
+        let new = acquire(&store, "i-1", "run-b", 160, 60).unwrap().unwrap();
+        assert_eq!(new.key, old.key);
         assert!(!release(&store, &old).unwrap(), "the old holder must not free the new lease");
         assert_eq!(holders(&store, "i-1", 160).unwrap(), vec!["run-b"]);
         assert!(release(&store, &new).unwrap());
@@ -309,8 +316,8 @@ pub(crate) mod tests {
         let store = Fake::default();
         store.create("leases/i-1/0", "not json").unwrap();
         assert!(holders(&store, "i-1", 0).unwrap().is_empty());
-        let lease = acquire(&store, "i-1", 1, "run-a", 0, 60).unwrap().unwrap();
-        assert_eq!(lease.slot, 0);
+        let lease = acquire(&store, "i-1", "run-a", 0, 60).unwrap().unwrap();
+        assert_eq!(lease.key, "leases/i-1/0");
     }
 
     #[test]
@@ -340,7 +347,7 @@ pub(crate) mod tests {
         }
         let store = Racing(Fake::default());
         store.0.create("leases/i-1/0", &body("stale", 1)).unwrap();
-        assert_eq!(acquire(&store, "i-1", 1, "run-a", 100, 60).unwrap(), None);
+        assert_eq!(acquire(&store, "i-1", "run-a", 100, 60).unwrap(), None);
         assert_eq!(holders(&store.0, "i-1", 100).unwrap(), vec!["rival"]);
     }
 }
