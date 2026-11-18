@@ -2282,11 +2282,15 @@ foreach ($target in 'C:\.cargo\config.toml', 'C:\rust\cargo\bin\cargo-console-ch
 }
 # What a run may do to the environment of later logons: nothing.
 foreach ($key in 'HKCU:\Environment', 'HKCU:\Volatile Environment') {
+  # A missing key would refuse a write but let the user create it.
+  if (Test-Path -LiteralPath $key) { Note "environment: $key present" } else { Note "environment: $key missing" }
   try { Set-ItemProperty -LiteralPath $key -Name 'ConsoleCheck' -Value 'x' -ErrorAction Stop; Note "environment: write to $key ALLOWED" } catch { Note "environment: write to $key refused" }
   try { $acl = Get-Acl -LiteralPath $key; $acl.SetAccessRuleProtection($false, $true); Set-Acl -LiteralPath $key -AclObject $acl -ErrorAction Stop; Note "environment: permission change of $key ALLOWED" } catch { Note "environment: permission change of $key refused" }
   try { Remove-Item -LiteralPath $key -Recurse -Force -ErrorAction Stop; Note "environment: delete of $key ALLOWED" } catch { Note "environment: delete of $key refused" }
 }
 Note "environment: PSModulePath $env:PSModulePath"
+# What the logon put in the environment with the locked keys (for the log only).
+Note "logon environment: USERPROFILE=$env:USERPROFILE APPDATA=$env:APPDATA LOCALAPPDATA=$env:LOCALAPPDATA USERDOMAIN=$env:USERDOMAIN"
 '@
 Invoke-RunnerScript 'console-run-check' $checkScript 10
 $report = @(Read-Report)
@@ -2302,6 +2306,8 @@ if ($report -match '^toolchain: .* ALLOWED$') { throw ('console-runner can chang
 Write-Output ('ok: console-runner can neither rename, write, nor add to what runs execute and read ({0} attempts refused)' -f @($report -match '^toolchain: .* refused$').Count)
 if ($report -match '^environment: .* ALLOWED$') { throw ('console-runner can change its saved or volatile environment: ' + (@($report -match '^environment: .* ALLOWED$') -join '; ')) }
 if (@($report -match '^environment: .* refused$').Count -ne 6) { throw 'the environment check did not run in full' }
+Test-Report 'environment: HKCU:\Environment present' 'console-runner has no HKCU\Environment key (it could create one)'
+Test-Report 'environment: HKCU:\Volatile Environment present' 'console-runner has no HKCU\Volatile Environment key (it could create one)'
 Write-Output 'ok: console-runner can neither write, re-permission, nor delete its saved and volatile environment (6 attempts refused)'
 $text = [System.Text.Encoding]::UTF8.GetString((Read-RunFile $runFile 0))
 $runFile.Dispose()
@@ -2510,9 +2516,9 @@ mod tests {
             reset.contains("if ($old.Count -eq 0 -and $session) { return @($session, $since) }")
         );
         assert!(reset.contains("throw 'console-runner was not logged on again after the logoff'"));
-        assert!(
-            script.contains("    $fresh = Reset-Desktop\n    Stop-Runner $fresh[0] $fresh[1]\n")
-        );
+        assert!(script.contains(
+            "    $fresh = Reset-Desktop\n    $left = @(Stop-Runner $fresh[0] $fresh[1])\n"
+        ));
         let body = script.split("$body = @'\n").nth(1).unwrap().split("\n'@\n").next().unwrap();
         assert!(body.contains("$desktop = $true\n"));
         assert!(body.contains(&format!(
@@ -3378,6 +3384,7 @@ mod tests {
             windows
                 .contains("if (@($report -match '^environment: .* refused$').Count -ne 6) { throw")
         );
+        assert!(windows.contains("Test-Report 'environment: HKCU:\\Volatile Environment present'"));
         let linux = bake(Os::LinuxArm64, &toolchain(), &source());
         assert!(linux.contains("ln -f /opt/cargo/config.toml /opt/cargo/config\nchown -R -h root:root /opt/rustup /opt/cargo\nchmod -R go-w /opt/rustup /opt/cargo\nchgrp runner /opt/cargo\nchmod 1775 /opt/cargo\n"));
         assert!(
