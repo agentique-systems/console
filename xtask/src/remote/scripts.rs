@@ -2840,6 +2840,99 @@ mod tests {
         assert_eq!(text, expected, "bash ran or changed something it must not");
     }
 
+    /// The bash script inside the here-document of [`wrap_bash`].
+    fn unwrapped(script: &str) -> &str {
+        script
+            .split("<<'CONSOLE_SCRIPT_EOF'\n")
+            .nth(1)
+            .unwrap()
+            .split("CONSOLE_SCRIPT_EOF\n")
+            .next()
+            .unwrap()
+    }
+
+    /// The text of the PowerShell here-string assigned to `$name` in `script`.
+    fn here_string<'s>(script: &'s str, name: &str) -> &'s str {
+        let start = format!("${name} = @'\n");
+        script.split(start.as_str()).nth(1).unwrap().split("\n'@\n").next().unwrap()
+    }
+
+    #[test]
+    fn every_generated_script_parses_as_bash_or_powershell() {
+        let dir = tempfile::tempdir().unwrap();
+        // Bash: syntax only (`-n` reads the script and runs nothing).
+        if let Some(bash) = real_bash() {
+            let linux_bake = bake(Os::LinuxArm64, &toolchain(), &source());
+            let plain_job = linux_job(false);
+            let scripts = [
+                ("user-data.sh", user_data(Os::LinuxArm64, false)),
+                ("job.sh", unwrapped(&plain_job).to_string()),
+                (
+                    "direct-job.sh",
+                    unwrapped(&direct_job(Os::LinuxArm64, &["nextest"], &["x"])).to_string(),
+                ),
+                ("bake.sh", unwrapped(&linux_bake).to_string()),
+            ];
+            for (name, text) in scripts {
+                let path = dir.path().join(name);
+                std::fs::write(&path, text).unwrap();
+                let output = std::process::Command::new(&bash)
+                    .args(["--norc", "--noprofile", "-n"])
+                    .arg(&path)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{name}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+        } else {
+            eprintln!("SKIP: no bash at the fixed location (Git Bash on Windows, /bin/bash)");
+        }
+        // PowerShell: Windows PowerShell's own parser; nothing runs.
+        let powershell =
+            std::path::PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+        if !powershell.is_file() {
+            eprintln!("SKIP: no Windows PowerShell at its fixed location");
+            return;
+        }
+        let job = windows_job(false, &["nextest", "run"]);
+        let windows_bake = bake(Os::Windows, &toolchain(), &source());
+        let windows_data = user_data(Os::Windows, true);
+        let data = windows_data
+            .strip_prefix("<powershell>\n")
+            .unwrap()
+            .strip_suffix("</powershell>\n")
+            .unwrap();
+        let scripts = [
+            ("user-data.ps1", data.to_string()),
+            ("guard.ps1", here_string(data, "guard").to_string()),
+            ("probe.ps1", desktop_probe()),
+            ("job.ps1", job.clone()),
+            ("body.ps1", here_string(&job, "body").to_string()),
+            ("desktop-job.ps1", desktop_job()),
+            ("system-job.ps1", windows_job(true, &["check"])),
+            ("bake.ps1", windows_bake.clone()),
+            ("bake-build.ps1", here_string(&windows_bake, "buildScript").to_string()),
+            ("bake-check.ps1", here_string(&windows_bake, "checkScript").to_string()),
+        ];
+        for (name, text) in scripts {
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            let parse = format!(
+                "$t = $null; $e = $null; $null = [System.Management.Automation.Language.Parser]::ParseFile('{}', [ref]$t, [ref]$e); \
+                 foreach ($x in $e) {{ '{{0}}: {{1}}' -f $x.Extent.StartLineNumber, $x.Message }}; exit $e.Count",
+                path.display()
+            );
+            let output = std::process::Command::new(&powershell)
+                .args(["-NoProfile", "-NonInteractive", "-Command", &parse])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{name}: {}", String::from_utf8_lossy(&output.stdout));
+        }
+    }
+
     #[test]
     fn the_linux_job_runs_quoted_cargo_arguments_as_runner_in_its_working_directory() {
         let script = linux_job(false);
