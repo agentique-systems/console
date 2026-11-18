@@ -298,6 +298,7 @@ pub async fn discover(dir: &Path) -> Result<Vec<Registration>, RegistryError> {
 mod tests {
     use console_platform::ipc::Listener;
     use console_platform::registry::{register, registration_path};
+    use console_protocol::host::pb::daemon_message::Body as DaemonBody;
 
     use super::*;
 
@@ -376,6 +377,12 @@ mod tests {
         buf.to_vec()
     }
 
+    /// The next message a test host receives from its daemon.
+    async fn daemon_says(reader: &mut FrameReader<ReadHalf<Connection>>) -> DaemonBody {
+        let message = reader.read::<pb::DaemonMessage>().await.unwrap();
+        message.and_then(|message| message.body).expect("a message from the daemon")
+    }
+
     /// `docs/protocols/host.md` "End of a session": once the daemon has acknowledged the end
     /// of the host's session, the host exits, and a last frame cut off by its exit (Windows
     /// cancels a named-pipe write in flight) ends the connection normally. Before that
@@ -385,8 +392,8 @@ mod tests {
         use console_domain::kernel::{KernelExit, TerminalSize};
         use console_domain::time::Timestamp;
         use console_protocol::common::handshake::{ClientKind, hello};
+        use console_protocol::host::pb::host_message::Body as HostBody;
         use console_protocol::host::{HOST_SUPPORTED, HostEvent};
-        use pb::host_message::Body as HostBody;
         use tokio::io::AsyncWriteExt as _;
 
         for acknowledged in [true, false] {
@@ -398,7 +405,7 @@ mod tests {
                 let message = |seq, body| pb::HostMessage { seq, body: Some(body) };
                 let hello = hello(ClientKind::Host, "test-host", HOST_SUPPORTED, &[]);
                 write.write_all(&encoded(&message(0, HostBody::Hello(hello)))).await.unwrap();
-                reader.read::<pb::DaemonMessage>().await.unwrap().expect("hello_ack");
+                assert!(matches!(daemon_says(&mut reader).await, DaemonBody::HelloAck(_)));
                 let size = TerminalSize::clamped(80, 24);
                 let status = HostStatus {
                     kernel_session,
@@ -410,20 +417,16 @@ mod tests {
                 };
                 let status = HostBody::Status(pb::HostStatus::from(&status));
                 write.write_all(&encoded(&message(0, status))).await.unwrap();
+                // The daemon resumes (`ack` through 0, then `credit`); then the session ends.
+                let resumed = daemon_says(&mut reader).await;
+                assert!(matches!(resumed, DaemonBody::Ack(pb::Ack { through_seq: 0 })));
+                assert!(matches!(daemon_says(&mut reader).await, DaemonBody::Credit(_)));
                 let exited =
                     HostEvent::KernelExited { exit: KernelExit::Code(0), at: Timestamp(1) };
                 write.write_all(&encoded(&message(1, HostBody::from(&exited)))).await.unwrap();
                 if acknowledged {
-                    // The daemon's `ack` and `credit` of its resume, then its `ack` of the end.
-                    loop {
-                        let next = reader.read::<pb::DaemonMessage>().await.unwrap();
-                        let body = next.expect("the daemon's messages").body;
-                        if let Some(pb::daemon_message::Body::Ack(ack)) = body
-                            && ack.through_seq == 1
-                        {
-                            break;
-                        }
-                    }
+                    let acked = daemon_says(&mut reader).await;
+                    assert!(matches!(acked, DaemonBody::Ack(pb::Ack { through_seq: 1 })));
                 }
                 // The last frame, cut off: its header promises more than follows.
                 let mut cut = encoded(&message(0, HostBody::Credit(pb::Credit { bytes: 1 })));
