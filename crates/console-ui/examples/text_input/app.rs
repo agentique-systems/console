@@ -49,6 +49,22 @@ pub(crate) struct AppArgs {
     announce_interval: Duration,
     /// The app quits by itself after this long, so a driver that died leaves nothing running.
     exit_after: Duration,
+    /// Keep a Win32 system caret at the text caret (`--system-caret on`).
+    system_caret: bool,
+}
+
+/// Whether the text areas keep a Win32 system caret at their caret.
+static SYSTEM_CARET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn place_system_caret(bounds: &Bounds<Pixels>, x: Pixels, window: &Window) {
+    if SYSTEM_CARET.load(std::sync::atomic::Ordering::Relaxed) {
+        let scale = window.scale_factor();
+        keys::place_system_caret(
+            x.as_f32() * scale,
+            bounds.top().as_f32() * scale,
+            bounds.size.height.as_f32() * scale,
+        );
+    }
 }
 
 pub(crate) fn parse_args(args: &[String]) -> Result<AppArgs, String> {
@@ -57,6 +73,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<AppArgs, String> {
         focus: Area::Editor,
         announce_interval: Duration::from_millis(1000),
         exit_after: Duration::from_secs(120),
+        system_caret: false,
     };
     let mut args = args.iter();
     while let Some(flag) = args.next() {
@@ -77,6 +94,13 @@ pub(crate) fn parse_args(args: &[String]) -> Result<AppArgs, String> {
             }
             "--exit-after" => {
                 parsed.exit_after = Duration::from_secs(value.parse().map_err(|_| invalid())?)
+            }
+            "--system-caret" => {
+                parsed.system_caret = match value.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(invalid()),
+                }
             }
             _ => return Err(format!("unknown option {flag}")),
         }
@@ -121,6 +145,8 @@ pub(crate) fn run(args: AppArgs) -> Result<(), String> {
     journal::init(&args.log).map_err(|error| format!("cannot create the log: {error}"))?;
     let hook = keys::install_hook();
     journal::write("hook", json!({"installed": hook.is_ok(), "error": hook.err()}));
+    SYSTEM_CARET.store(args.system_caret, std::sync::atomic::Ordering::Relaxed);
+    journal::write("options", json!({"system_caret": args.system_caret}));
 
     gpui_platform::application().run(move |cx: &mut App| {
         let context = Some(EDITOR_CONTEXT);
@@ -810,10 +836,12 @@ impl Element for EditorElement {
             return;
         };
         let _ = line.paint(bounds.origin, window.line_height(), TextAlign::Left, None, window, cx);
-        if focus.is_focused(window)
-            && let Some(cursor) = prepaint.cursor.take()
-        {
-            window.paint_quad(cursor);
+        if focus.is_focused(window) {
+            let cursor = self.editor.read(cx).cursor();
+            place_system_caret(&bounds, bounds.left() + line.x_for_index(cursor), window);
+            if let Some(cursor) = prepaint.cursor.take() {
+                window.paint_quad(cursor);
+            }
         }
         self.editor.update(cx, |editor, _cx| {
             editor.last_layout = Some(line);
@@ -1324,10 +1352,12 @@ impl Element for LiveInputElement {
             return;
         };
         let _ = line.paint(bounds.origin, window.line_height(), TextAlign::Left, None, window, cx);
-        if focus.is_focused(window)
-            && let Some(cursor) = prepaint.cursor.take()
-        {
-            window.paint_quad(cursor);
+        if focus.is_focused(window) {
+            let end = line.x_for_index(line.text.len());
+            place_system_caret(&bounds, bounds.left() + end, window);
+            if let Some(cursor) = prepaint.cursor.take() {
+                window.paint_quad(cursor);
+            }
         }
         self.cell.update(cx, |cell, _cx| cell.prompt_layout = Some(line));
     }

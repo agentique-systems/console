@@ -719,6 +719,16 @@ struct Driver {
 
 impl Driver {
     fn launch(&self, name: &str, area: Area, klid: &str) -> Result<Session, String> {
+        self.launch_with(name, area, klid, &[])
+    }
+
+    fn launch_with(
+        &self,
+        name: &str,
+        area: Area,
+        klid: &str,
+        app_args: &[&str],
+    ) -> Result<Session, String> {
         let log = self.out.join(format!("{name}-log.json"));
         let _ = fs::remove_file(&log);
         let child = Command::new(&self.exe)
@@ -726,6 +736,7 @@ impl Driver {
             .arg("--log")
             .arg(&log)
             .args(["--focus", area.as_str(), "--exit-after", "180"])
+            .args(app_args)
             .spawn()
             .map_err(|error| format!("cannot start the app: {error}"))?;
         let pid = child.id();
@@ -820,6 +831,8 @@ fn cases() -> Vec<(&'static str, CaseFn)> {
         named("ime-ko-escape-editor", |d: &Driver| case_ime(d, &KOREAN_CASE, Area::Editor, true)),
         named("ime-ja-reconvert-editor", case_reconvert),
         named("emoji-panel-editor", case_emoji_panel),
+        named("emoji-panel-editor-caret", case_emoji_panel_caret),
+        named("emoji-panel-editor-uia", case_emoji_panel_uia),
         named("voice-typing-editor", case_voice_typing),
         named("ref-notepad-ime-ja-escape", case_ref_ja_escape),
         named("ref-notepad-ime-ko-escape", case_ref_ko_escape),
@@ -1537,7 +1550,33 @@ fn case_reconvert(driver: &Driver) -> Result<Outcome, String> {
 }
 
 fn case_emoji_panel(driver: &Driver) -> Result<Outcome, String> {
-    let mut session = driver.launch("emoji-panel-editor", Area::Editor, US)?;
+    emoji_panel(driver, "emoji-panel-editor", &[], false)
+}
+
+/// The app keeps a Win32 system caret at the text caret (GPUI creates none).
+fn case_emoji_panel_caret(driver: &Driver) -> Result<Outcome, String> {
+    emoji_panel(driver, "emoji-panel-editor-caret", &["--system-caret", "on"], false)
+}
+
+/// A UI Automation client has activated GPUI's accessibility tree before Win+. (GPUI builds
+/// the tree only once a client asks).
+fn case_emoji_panel_uia(driver: &Driver) -> Result<Outcome, String> {
+    emoji_panel(driver, "emoji-panel-editor-uia", &[], true)
+}
+
+fn emoji_panel(
+    driver: &Driver,
+    name: &str,
+    app_args: &[&str],
+    activate_uia: bool,
+) -> Result<Outcome, String> {
+    let mut session = driver.launch_with(name, Area::Editor, US, app_args)?;
+    if activate_uia && let Some(uia) = driver.uia.as_ref() {
+        let _ = uia.root(session.hwnd);
+        sleep(Duration::from_millis(1500));
+        let editor = uia.find(session.hwnd, "editor").map(|editor| uia::describe(&editor));
+        session.notes.push(format!("editor before Win+.: {}", json!(editor)));
+    }
     let start = session.count();
     let before = screen::top_level_windows();
     session.chord(&[LWIN], PERIOD);
@@ -1566,7 +1605,7 @@ fn case_emoji_panel(driver: &Driver) -> Result<Outcome, String> {
     let foreground_after = session.is_foreground();
     checks.info("app still in the foreground", json!(foreground_after));
     let evidence = session.evidence(json!({}));
-    Ok(Outcome { case: "emoji-panel-editor".into(), checks, evidence })
+    Ok(Outcome { case: name.into(), checks, evidence })
 }
 
 fn case_voice_typing(driver: &Driver) -> Result<Outcome, String> {

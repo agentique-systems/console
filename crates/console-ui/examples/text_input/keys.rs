@@ -199,6 +199,36 @@ fn layout_has_altgr() -> bool {
     answer
 }
 
+thread_local! {
+    /// The window and height the thread's Win32 caret was created for.
+    static CARET: Cell<Option<(isize, i32)>> = const { Cell::new(None) };
+}
+
+/// Places a Win32 system caret (never shown) at the text caret, in client pixels, for the
+/// focused window: what tools that follow the system caret (the emoji panel, magnifiers) read.
+/// GPUI creates none.
+pub(crate) fn place_system_caret(x: f32, y: f32, height: f32) {
+    // SAFETY: returns this thread's focused window, if any.
+    let window = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() };
+    if window.is_invalid() {
+        return;
+    }
+    let height = height.round() as i32;
+    let key = (window.0 as isize, height);
+    if CARET.with(Cell::get) != Some(key) {
+        // SAFETY: creates the calling thread's caret for its own focused window; a caret that
+        // is never shown is valid.
+        let _ = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::CreateCaret(window, None, 1, height)
+        };
+        CARET.with(|caret| caret.set(Some(key)));
+    }
+    // SAFETY: moves the calling thread's caret.
+    let _ = unsafe {
+        windows::Win32::UI::WindowsAndMessaging::SetCaretPos(x.round() as i32, y.round() as i32)
+    };
+}
+
 /// The thread's layout as a KLID string (`00000407` for German).
 pub(crate) fn layout_id() -> String {
     let mut name = [0u16; 9];
