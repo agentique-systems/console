@@ -158,7 +158,7 @@ fn key_input(stroke: Stroke, up: bool) -> INPUT {
         }
     };
     if up {
-        flags = flags | KEYEVENTF_KEYUP;
+        flags |= KEYEVENTF_KEYUP;
     }
     INPUT {
         r#type: INPUT_KEYBOARD,
