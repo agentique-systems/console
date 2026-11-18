@@ -1298,7 +1298,17 @@ try {
   Copy-Results 'nextest' 'junit.xml'
   Copy-Results 'criterion' '*.json'
   & sccache --show-stats 2>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { "$_" } } | Set-Content -Path "$out\sccache.txt" -Encoding ASCII
-  Set-Content -Path "$out\exit-code" -Value $code -Encoding ASCII
+  # exit-code is a run file: SYSTEM made it and keeps it open for reading, so it is opened as
+  # it is (no re-creation) and shared for reading and writing.
+  try {
+    $exitStream = New-Object System.IO.FileStream("$out\exit-code", 'Open', 'Write', 'ReadWrite')
+    $exitBytes = [System.Text.Encoding]::ASCII.GetBytes("$code")
+    $exitStream.SetLength(0)
+    $exitStream.Write($exitBytes, 0, $exitBytes.Length)
+    $exitStream.Dispose()
+  } catch {
+    $log.WriteLine("error: writing exit-code: $_")
+  }
   $log.WriteLine('== uploading the results')
   # The log is closed first: the CLI cannot read a file that is still open for writing.
   $log.Close()
@@ -1553,9 +1563,13 @@ foreach ($pair in $inputMethods) {
   if (-not (Test-Path -LiteralPath $key)) { throw "$($pair[0]): $($pair[1]) is not registered ($key)" }
   Write-Output "ok: $($pair[0]) $($pair[1])"
 }
-Write-Output '== desktop builders: the display never turns off, no first-logon animation'
+Write-Output '== desktop builders: the display never turns off, no first-logon animation, no shutdown reason dialog'
 Invoke-Native "$system\powercfg.exe" @('/change', 'monitor-timeout-ac', '0')
 Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Name 'EnableFirstLogonAnimation' -Value 0 -Type DWord
+# The Shutdown Event Tracker would ask the logged-on user, in a modal dialog, why the builder
+# restarted.
+New-Item -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Reliability' -Force | Out-Null
+Set-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Reliability' -Name 'ShutdownReasonOn' -Value 0 -Type DWord
 Write-Output '== standard user console-runner (no administrator rights)'
 if (-not (Get-LocalUser -Name 'console-runner' -ErrorAction SilentlyContinue)) {
   # A random password that is never stored or shown; every run sets a new one (see the job).
@@ -1629,11 +1643,18 @@ foreach ($language in Get-WinUserLanguageList) { Note ('language {0}: {1}' -f $l
 # the foreground without user input.
 Set-ItemProperty -Path 'HKCU:\Control Panel\Desktop' -Name 'ScreenSaveActive' -Value '0'
 Set-ItemProperty -Path 'HKCU:\Control Panel\Desktop' -Name 'ForegroundLockTimeout' -Value 0 -Type DWord
+# Consoles open in the classic console host, which keeps a hidden console window hidden (a
+# terminal the console is handed to would show it).
+$conhost = '{B23D10C0-E52E-411E-9D5B-C09FDF709C7D}'
+New-Item -Path 'HKCU:\Console\%%Startup' -Force | Out-Null
+Set-ItemProperty -Path 'HKCU:\Console\%%Startup' -Name 'DelegationConsole' -Value $conhost
+Set-ItemProperty -Path 'HKCU:\Console\%%Startup' -Name 'DelegationTerminal' -Value $conhost
 $desktop = Get-ItemProperty -Path 'HKCU:\Control Panel\Desktop'
-Note ('desktop: ScreenSaveActive {0}, ForegroundLockTimeout {1}' -f $desktop.ScreenSaveActive, $desktop.ForegroundLockTimeout)
+$console = Get-ItemProperty -Path 'HKCU:\Console\%%Startup'
+Note ('desktop: ScreenSaveActive {0}, ForegroundLockTimeout {1}, console host {2}' -f $desktop.ScreenSaveActive, $desktop.ForegroundLockTimeout, ($console.DelegationConsole -eq $conhost -and $console.DelegationTerminal -eq $conhost))
 # What a run may do to a file SYSTEM reads: write to it, nothing else.
 $runFile = "$dir\job.log"
-try { Add-Content -LiteralPath $runFile -Value 'appended by console-runner' -ErrorAction Stop; Note 'run file: append allowed' } catch { Note "run file: append refused: $_" }
+try { [System.IO.File]::AppendAllText($runFile, "appended by console-runner`n"); Note 'run file: append allowed' } catch { Note "run file: append refused: $_" }
 try { Remove-Item -LiteralPath $runFile -Force -ErrorAction Stop; Note 'run file: delete ALLOWED' } catch { Note 'run file: delete refused' }
 try { Rename-Item -LiteralPath $runFile -NewName 'moved.log' -ErrorAction Stop; Note 'run file: rename ALLOWED' } catch { Note 'run file: rename refused' }
 & "$system\icacls.exe" $runFile /grant 'console-runner:(F)' 2>&1 | Out-Null
@@ -1679,7 +1700,7 @@ foreach ($pair in $inputMethods) {
   if (-not ($line.Count -eq 1 -and $line[0].ToUpperInvariant().Contains($pair[1].ToUpperInvariant()))) { throw "console-runner does not have $($pair[0]) $($pair[1])" }
 }
 Write-Output 'ok: the input methods and keyboard layouts are in console-runner''s language list'
-Test-Report 'desktop: ScreenSaveActive 0, ForegroundLockTimeout 0' 'the desktop settings of console-runner did not take'
+Test-Report 'desktop: ScreenSaveActive 0, ForegroundLockTimeout 0, console host True' 'the desktop settings of console-runner did not take'
 Test-Report 'run file: append allowed' 'console-runner cannot write a run file'
 Test-Report 'run file: delete refused' 'console-runner can delete a run file'
 Test-Report 'run file: rename refused' 'console-runner can rename a run file'
@@ -2372,6 +2393,13 @@ mod tests {
         ] {
             assert!(!wrapper.contains(by_name), "{by_name}");
         }
+        // The user's part writes the exit code into the file as it is, sharing it with SYSTEM's
+        // handle (re-creating it, as Set-Content does, fails while SYSTEM holds it).
+        assert!(body.contains(
+            "New-Object System.IO.FileStream(\"$out\\exit-code\", 'Open', 'Write', 'ReadWrite')"
+        ));
+        assert!(!body.contains("Set-Content -Path \"$out\\exit-code\""));
+        assert!(body.contains("$log.WriteLine(\"error: writing exit-code: $_\")"));
         // The handles are closed before the tree is deleted.
         let cleanup = wrapper.rsplit("} finally {\n  $ErrorActionPreference = 'Continue'").next();
         let cleanup = cleanup.unwrap();
@@ -2520,7 +2548,10 @@ mod tests {
         assert!(windows.contains("throw \"console-runner does not have $($pair[0]) $($pair[1])\""));
         assert!(check.contains("-Name 'ScreenSaveActive' -Value '0'"));
         assert!(check.contains("-Name 'ForegroundLockTimeout' -Value 0 -Type DWord"));
+        assert!(check.contains("-Name 'DelegationConsole' -Value $conhost"));
+        assert!(check.contains("-Name 'DelegationTerminal' -Value $conhost"));
         assert!(windows.contains("@('/change', 'monitor-timeout-ac', '0')"));
+        assert!(windows.contains("-Name 'ShutdownReasonOn' -Value 0 -Type DWord"));
         // What a run may not do is tried by console-runner and checked by SYSTEM.
         for line in [
             "run file: append allowed",

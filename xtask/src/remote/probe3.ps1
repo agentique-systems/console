@@ -94,11 +94,18 @@ foreach ($language in Get-WinUserLanguageList) { Note ('language {0}: {1}' -f $l
 # the foreground without user input.
 Set-ItemProperty -Path 'HKCU:\Control Panel\Desktop' -Name 'ScreenSaveActive' -Value '0'
 Set-ItemProperty -Path 'HKCU:\Control Panel\Desktop' -Name 'ForegroundLockTimeout' -Value 0 -Type DWord
+# Consoles open in the classic console host, which keeps a hidden console window hidden (a
+# terminal the console is handed to would show it).
+$conhost = '{B23D10C0-E52E-411E-9D5B-C09FDF709C7D}'
+New-Item -Path 'HKCU:\Console\%%Startup' -Force | Out-Null
+Set-ItemProperty -Path 'HKCU:\Console\%%Startup' -Name 'DelegationConsole' -Value $conhost
+Set-ItemProperty -Path 'HKCU:\Console\%%Startup' -Name 'DelegationTerminal' -Value $conhost
 $desktop = Get-ItemProperty -Path 'HKCU:\Control Panel\Desktop'
-Note ('desktop: ScreenSaveActive {0}, ForegroundLockTimeout {1}' -f $desktop.ScreenSaveActive, $desktop.ForegroundLockTimeout)
+$console = Get-ItemProperty -Path 'HKCU:\Console\%%Startup'
+Note ('desktop: ScreenSaveActive {0}, ForegroundLockTimeout {1}, console host {2}' -f $desktop.ScreenSaveActive, $desktop.ForegroundLockTimeout, ($console.DelegationConsole -eq $conhost -and $console.DelegationTerminal -eq $conhost))
 # What a run may do to a file SYSTEM reads: write to it, nothing else.
 $runFile = "$dir\job.log"
-try { Add-Content -LiteralPath $runFile -Value 'appended by console-runner' -ErrorAction Stop; Note 'run file: append allowed' } catch { Note "run file: append refused: $_" }
+try { [System.IO.File]::AppendAllText($runFile, "appended by console-runner`n"); Note 'run file: append allowed' } catch { Note "run file: append refused: $_" }
 try { Remove-Item -LiteralPath $runFile -Force -ErrorAction Stop; Note 'run file: delete ALLOWED' } catch { Note 'run file: delete refused' }
 try { Rename-Item -LiteralPath $runFile -NewName 'moved.log' -ErrorAction Stop; Note 'run file: rename ALLOWED' } catch { Note 'run file: rename refused' }
 & "$system\icacls.exe" $runFile /grant 'console-runner:(F)' 2>&1 | Out-Null
@@ -144,7 +151,7 @@ foreach ($pair in $inputMethods) {
   if (-not ($line.Count -eq 1 -and $line[0].ToUpperInvariant().Contains($pair[1].ToUpperInvariant()))) { throw "console-runner does not have $($pair[0]) $($pair[1])" }
 }
 Write-Output 'ok: the input methods and keyboard layouts are in console-runner''s language list'
-Test-Report 'desktop: ScreenSaveActive 0, ForegroundLockTimeout 0' 'the desktop settings of console-runner did not take'
+Test-Report 'desktop: ScreenSaveActive 0, ForegroundLockTimeout 0, console host True' 'the desktop settings of console-runner did not take'
 Test-Report 'run file: append allowed' 'console-runner cannot write a run file'
 Test-Report 'run file: delete refused' 'console-runner can delete a run file'
 Test-Report 'run file: rename refused' 'console-runner can rename a run file'
