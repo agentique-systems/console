@@ -151,6 +151,11 @@ pub struct Link {
     input_order: InputSequence,
     out: VecDeque<pb::DaemonMessage>,
     credit_to_return: u64,
+    /// The sequence number of the session's last reliable message (`kernel_exited` or
+    /// `spawn_failed`), once received on this connection.
+    ended: Option<u64>,
+    /// Everything through this sequence number is acknowledged on this connection.
+    acked: u64,
 }
 
 fn daemon_message(body: DaemonBody) -> pb::DaemonMessage {
@@ -174,7 +179,19 @@ impl Link {
             input_order: InputSequence::default(),
             out: VecDeque::new(),
             credit_to_return: 0,
+            ended: None,
+            acked: 0,
         }
+    }
+
+    /// Whether the end of the host's session (`kernel_exited` or `spawn_failed`) was received
+    /// on this connection and is acknowledged. The host then has nothing reliable left to send
+    /// and exits; a frame it wrote last may be cut off on the way (a named-pipe write still in
+    /// flight when the host exits is cancelled), so the end of the connection, even inside a
+    /// frame, is the normal end (`docs/protocols/host.md` "End of a session").
+    #[must_use]
+    pub fn session_acknowledged(&self) -> bool {
+        self.ended.is_some_and(|ended| self.acked >= ended)
     }
 
     /// The version both sides speak, once the handshake is done.
@@ -264,6 +281,9 @@ impl Link {
                 Ok(Some(FromHost::Screen(ScreenUpdate::try_from(screen)?)))
             }
             (Phase::Ready, body) if host::is_reliable(&body) => {
+                if matches!(body, HostBody::KernelExited(_) | HostBody::SpawnFailed(_)) {
+                    self.ended = Some(seq);
+                }
                 let uses_credit = host::host_message_uses_credit(&body);
                 if uses_credit {
                     let window = self.window.as_mut().ok_or(LinkError::Unexpected("output"))?;
@@ -299,6 +319,7 @@ impl Link {
             return Err(LinkError::Misuse("the store holds more than the host ever sent"));
         }
         self.receiver = ReliableReceiver::new(stored);
+        self.acked = stored;
         self.out.push_back(daemon_message(DaemonBody::Ack(pb::Ack { through_seq: stored })));
         let (window, grant) = Window::open(DAEMON_UNFLUSHED_BUDGET)?;
         self.window = Some(window);
@@ -312,6 +333,7 @@ impl Link {
         if self.phase != Phase::Ready || through_seq > self.receiver.last() {
             return Err(LinkError::Misuse("acknowledge only what was received"));
         }
+        self.acked = self.acked.max(through_seq);
         self.out.push_back(daemon_message(DaemonBody::Ack(pb::Ack { through_seq })));
         Ok(())
     }

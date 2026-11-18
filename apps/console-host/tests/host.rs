@@ -35,6 +35,10 @@ const TESTS: &[Test] = &[
         "a_new_daemon_resumes_from_its_store_without_a_lost_or_repeated_line",
         a_new_daemon_resumes_from_its_store_without_a_lost_or_repeated_line,
     ),
+    (
+        "only_an_accepted_daemon_takes_the_host_from_the_connected_one",
+        only_an_accepted_daemon_takes_the_host_from_the_connected_one,
+    ),
     ("input_reaches_the_kernel_and_kill_ends_it", input_reaches_the_kernel_and_kill_ends_it),
     (
         "an_interrupt_while_the_terminal_takes_no_input_does_not_stop_the_host",
@@ -190,6 +194,72 @@ fn a_new_daemon_resumes_from_its_store_without_a_lost_or_repeated_line() {
         assert_eq!(second.exit, Some(KernelExit::Code(0)));
         assert_eq!(second.lines, expected_lines(20_000));
         second.until_closed(STEP).await.unwrap();
+    });
+    assert_eq!(host.wait(STEP), Some(0));
+}
+
+/// Spec §6.3, §6.8, §7.1: the host switches to a new connection only once its daemon has
+/// answered `hello` and passed the channel check. While a daemon is connected, a probe
+/// (`discover`), a connection that never answers, a daemon of another channel, and a daemon
+/// without the host's protocol major come and go; the connected daemon keeps its connection: its
+/// input reaches the kernel and the echo comes back. Then it dies, and a new daemon of the
+/// host's channel takes over and resumes.
+fn only_an_accepted_daemon_takes_the_host_from_the_connected_one() {
+    let dir = private_dir();
+    let registry = dir.path().join("hosts");
+    let channel = unique_channel("switch");
+    let kernel_session = KernelSessionId::new();
+    let mut host = start_host_child(&registry, &channel, kernel_session, &dir.path().join("h.log"));
+    let identity = common::identity(&channel);
+    let other = common::identity(&unique_channel("other"));
+    let mut newer_only = identity.clone();
+    newer_only.supported = vec![ProtocolVersion::new(host::CURRENT.major + 1, 0)];
+    let echoed = |daemon: &Daemon, text: &str| {
+        daemon
+            .screens
+            .iter()
+            .flat_map(|update| &update.rows)
+            .any(|(_, row)| row.text.text().contains(text))
+            || daemon.lines.iter().any(|line| line.contains(text))
+    };
+    runtime().block_on(async {
+        let mut daemon = Daemon::connect(kernel_session, &identity, 0, Vec::new()).await.unwrap();
+        let run = daemon.launch(kernel_launch("echo", &[])).await.unwrap();
+        daemon.until(STEP, |daemon| daemon.started).await.unwrap();
+        daemon.until(STEP, |daemon| daemon.conn.link().input_credit() > 0).await.unwrap();
+        daemon.conn.send(&HostCommand::WatchScreen { run, watch: true }).await.unwrap();
+
+        let found = consoled::hosts::discover(&registry).await.unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        let endpoint = console_platform::ipc::HostEndpoint::new(kernel_session);
+        let silent = console_platform::ipc::connect_host(&endpoint).await.unwrap();
+        let refused = consoled::hosts::connect(kernel_session, &other).await;
+        assert!(
+            matches!(refused, Err(ConnectionError::Closed | ConnectionError::Ipc(_))),
+            "{refused:?}"
+        );
+        match consoled::hosts::connect(kernel_session, &newer_only).await {
+            Err(ConnectionError::Link(LinkError::Refused(HandshakeError::Incompatible(_)))) => {}
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+
+        let paste = PastePart { text: "still here\n".into(), first: true, last: true };
+        daemon.conn.input(run, InputEvent::Paste(paste)).await.unwrap();
+        daemon.until(STEP, |daemon| echoed(daemon, "got: still here")).await.unwrap();
+        drop(silent);
+        let (acked, lines) = (daemon.acked, daemon.lines.clone());
+        drop(daemon);
+
+        let mut next = Daemon::connect(kernel_session, &identity, acked, lines).await.unwrap();
+        assert_eq!(next.status().run, Some(run), "the run goes on");
+        next.until(STEP, |daemon| daemon.conn.link().input_credit() > 0).await.unwrap();
+        next.conn.send(&HostCommand::WatchScreen { run, watch: true }).await.unwrap();
+        let paste = PastePart { text: "taken over\n".into(), first: true, last: true };
+        next.conn.input(run, InputEvent::Paste(paste)).await.unwrap();
+        next.until(STEP, |daemon| echoed(daemon, "got: taken over")).await.unwrap();
+        next.conn.send(&HostCommand::Kill).await.unwrap();
+        next.until(STEP, |daemon| daemon.exit.is_some()).await.unwrap();
+        next.until_closed(STEP).await.unwrap();
     });
     assert_eq!(host.wait(STEP), Some(0));
 }

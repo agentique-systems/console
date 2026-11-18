@@ -189,8 +189,7 @@ pub fn detachment_refused(test: &str) {
 }
 
 /// The registrations in `dir`, read from the files without connecting to any host
-/// (`consoled::hosts::discover` connects to each, which would replace a test daemon's
-/// connection).
+/// (`consoled::hosts::discover` connects to each).
 pub fn registrations(dir: &Path) -> Vec<Registration> {
     let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
     entries

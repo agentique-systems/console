@@ -206,11 +206,10 @@ struct Reliable {
     data: bool,
 }
 
-/// The phase of the current daemon connection.
+/// The phase of the current daemon connection. A connection becomes current only once its
+/// `hello_ack` has been accepted ([`Engine::hello_answered`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
-    /// `hello` sent; waiting for `hello_ack`.
-    Hello,
     /// `status` sent; waiting for the daemon's first `ack`.
     Ack,
     /// Resumed: everything flows.
@@ -250,7 +249,7 @@ impl Conn {
     fn new(epoch: u64) -> Self {
         Self {
             epoch,
-            phase: Phase::Hello,
+            phase: Phase::Ack,
             credit: host::Credit::new(),
             input: None,
             watch: ScreenWatch::new(),
@@ -444,16 +443,48 @@ impl<S: VtScreen> Engine<S> {
 
     // --- the daemon connection --------------------------------------------------------------
 
-    /// A daemon connected (spec §6.3): the state of any earlier connection is dropped and
-    /// `hello` is queued.
-    pub fn connected(&mut self) {
-        self.disconnected();
-        self.epoch += 1;
+    /// The `hello` with which the host opens every new daemon connection (spec §6.3, §7.2;
+    /// `docs/protocols/host.md` "Connection"), as a frame. The driver writes it to the new
+    /// connection and hands the connection's first message to [`Engine::hello_answered`].
+    #[must_use]
+    pub fn hello(&self) -> Frame {
         let hello =
             handshake::hello(ClientKind::Host, &self.host_version, host::HOST_SUPPORTED, &[]);
+        unsequenced(HostBody::Hello(hello))
+    }
+
+    /// A new daemon connection answered [`Engine::hello`] with `answer` (spec §6.3, §6.8).
+    ///
+    /// A `hello_ack` of a host protocol version this host speaks, from a daemon of the host's
+    /// own release channel, makes the new connection the current one: an earlier connection is
+    /// dropped as by [`Engine::disconnected`], and `status` and the input window are queued.
+    /// Anything else is refused and changes nothing: the current connection, if there is one,
+    /// keeps the session, so a probe, a daemon of another channel, or one that refuses this host
+    /// never disconnects the daemon that is connected. The driver closes the refused connection.
+    pub fn hello_answered(&mut self, answer: pb::DaemonMessage) -> Result<(), ProtocolError> {
+        let ack = match answer.body {
+            Some(DaemonBody::HelloAck(ack)) => ack,
+            Some(DaemonBody::Error(error)) => return Err(ProtocolError::Remote(error.into())),
+            _ => return Err(ProtocolError::Unexpected("a daemon message before its hello_ack")),
+        };
+        let accepted = handshake::check_ack(&ack, host::HOST_SUPPORTED)?;
+        if accepted.channel != self.channel {
+            return Err(ProtocolError::WrongChannel {
+                expected: self.channel.clone(),
+                got: accepted.channel,
+            });
+        }
+        tracing::info!(negotiated = %accepted.negotiated, "connected to a daemon");
+        self.disconnected();
+        self.epoch += 1;
+        let status = pb::HostStatus::from(&self.status());
         let mut conn = Conn::new(self.epoch);
-        conn.control.push_back(unsequenced(HostBody::Hello(hello)));
+        conn.control.push_back(unsequenced(HostBody::Status(status)));
+        if self.old_input_held == 0 {
+            conn.open_input_window();
+        }
         self.conn = Some(conn);
+        Ok(())
     }
 
     /// The daemon connection ended. Reliable messages stay for the next one; input of this
@@ -466,8 +497,9 @@ impl<S: VtScreen> Engine<S> {
         }
     }
 
-    /// Handles one message from the daemon; `len` is its payload length on the wire. On error
-    /// the driver closes the connection.
+    /// Handles one message from the daemon of the current connection (after its accepted
+    /// `hello_ack`); `len` is its payload length on the wire. On error the driver closes the
+    /// connection.
     pub fn receive(
         &mut self,
         message: pb::DaemonMessage,
@@ -483,7 +515,6 @@ impl<S: VtScreen> Engine<S> {
         let body = message.body.ok_or(ProtocolError::Unexpected("a message without a body"))?;
         match (phase, body) {
             (_, DaemonBody::Error(error)) => Err(ProtocolError::Remote(error.into())),
-            (Phase::Hello, DaemonBody::HelloAck(ack)) => self.hello_acked(&ack),
             (Phase::Ack | Phase::Ready, DaemonBody::Credit(credit)) => {
                 if let Some(conn) = self.conn.as_mut() {
                     conn.credit.receive(credit.bytes)?;
@@ -505,27 +536,6 @@ impl<S: VtScreen> Engine<S> {
             ) => self.command(HostCommand::try_from(body)?),
             _ => Err(ProtocolError::Unexpected("a daemon message out of turn")),
         }
-    }
-
-    fn hello_acked(&mut self, ack: &common_pb::HelloAck) -> Result<(), ProtocolError> {
-        let accepted = handshake::check_ack(ack, host::HOST_SUPPORTED)?;
-        if accepted.channel != self.channel {
-            return Err(ProtocolError::WrongChannel {
-                expected: self.channel.clone(),
-                got: accepted.channel,
-            });
-        }
-        tracing::info!(negotiated = %accepted.negotiated, "connected to a daemon");
-        let status = pb::HostStatus::from(&self.status());
-        let open_now = self.old_input_held == 0;
-        if let Some(conn) = self.conn.as_mut() {
-            conn.phase = Phase::Ack;
-            conn.control.push_back(unsequenced(HostBody::Status(status)));
-            if open_now {
-                conn.open_input_window();
-            }
-        }
-        Ok(())
     }
 
     fn acked_through(&self) -> u64 {
@@ -722,7 +732,6 @@ impl<S: VtScreen> Engine<S> {
         self.old_input_held = self.old_input_held.saturating_sub(credit.bytes);
         if self.old_input_held == 0
             && let Some(conn) = self.conn.as_mut()
-            && conn.phase != Phase::Hello
             && conn.input.is_none()
         {
             conn.open_input_window();

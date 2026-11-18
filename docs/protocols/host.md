@@ -16,6 +16,14 @@ flow control in both directions. Same framing and frame limit (1 MiB) as the cli
 2. The host sends `hello` (client kind `host`); the daemon answers `hello_ack` (version,
    channel, daemon instance ID) or `error`. A daemon serves the current and the previous host
    protocol major, so a new daemon reconnects to old hosts.
+
+   The host serves one daemon connection at a time, and a new connection becomes it only when
+   its answer is a `hello_ack` of a version the host speaks from a daemon of the host's own
+   release channel. Until then the connected daemon keeps the session: a connection that
+   closes without answering (a probe that looks whether the host listens), never answers, names
+   another channel, or answers with anything else is closed and changes nothing. An accepted
+   connection replaces the current one, which the host closes. Of the connections that have
+   not answered yet the host keeps only the newest.
 3. The host sends `status` (`host::HostStatus`): its kernel session ID, whether the kernel was
    launched, the next reliable sequence number, the terminal size, **the run handed to the
    kernel and not yet finished** (started or not), and **the last input sequence number
@@ -76,6 +84,37 @@ safe:
   no event is typed twice (`host::InputSequence`).
 - After a (re)connection the host sends **no `screen` until it receives `watch_screen`**
   (`host::ScreenWatch`).
+
+## Interrupt and input
+
+`interrupt` is **not ordered with input**. Input is written to the pseudoterminal in order, as
+the terminal takes it; `interrupt` is written (Ctrl-C) on a path of its own, as soon as the host
+handles the message, so that it reaches a program whose terminal takes no input. Input sent
+before an `interrupt` may therefore reach the terminal after the Ctrl-C. A daemon that needs
+earlier input written first waits until that input's credit has returned (credit returns when
+the bytes are written). An `interrupt` while another one still waits to be written is merged
+into it.
+
+## End of a session
+
+- **Reading after the kernel's exit.** When the kernel exits, the host ends its terminal's
+  output (Windows: closes the pseudoconsole; POSIX: hangs up the kernel's process group) and
+  keeps taking output until the terminal reports its end, for at most **5 s** *(tunable;
+  spec §6.7)* of time in which the host takes output. Time in which it takes none (no credit,
+  or the budget is full because no daemon acknowledges) does not count, so output the kernel
+  wrote before it exited is never cut while it waits for a daemon. After the grace the host
+  kills the kernel's containment and treats the terminal as closed (a process outside the
+  kernel's process group, such as a background job of an interactive shell, can hold a POSIX
+  terminal open forever). Then `kernel_exited` follows the last `output`.
+- **Exit.** The host exits once the session has ended (`kernel_exited` or `spawn_failed`, or
+  the daemon ended an unlaunched session) and the daemon has acknowledged everything; frames
+  already queued for the daemon are written first, each whole, for at most 5 s.
+- **The daemon's view.** `kernel_exited` and `spawn_failed` are the last reliable messages. Once
+  a daemon has acknowledged one of them, the end of the connection is the normal end, even
+  inside a frame: on Windows a named-pipe write still in flight when the host exits is
+  cancelled, so the host's last frame (nothing reliable follows the end) may be cut off or
+  lost. Before that acknowledgement a connection that ends inside a frame is an error
+  (`consoled::hosts::Link::session_acknowledged`).
 
 ## Program-controlled text
 
