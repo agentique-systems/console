@@ -9,7 +9,7 @@ use std::path::PathBuf;
 pub enum PtyError {
     /// The platform's pseudoterminal implementation cannot be used: on Windows, the pinned
     /// ConPTY pair is not installed (spec §5.3 MUST 1). The in-box fallback is never chosen
-    /// silently (ADR-015); ask for it with `PtyBackend::os_builtin`.
+    /// silently (ADR-111); ask for it with `PtyBackend::os_builtin`.
     #[error("no pseudoterminal backend is available: {0}")]
     BackendUnavailable(String),
 

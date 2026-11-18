@@ -213,7 +213,7 @@ pub fn powershell_text(windows: bool) -> String {
 /// how commands are read. Anything that names a command or a script would replace the loop.
 ///
 /// `-NoProfile` is refused too: `-NoProfile` together with an inline `-Command` text is the
-/// shape Microsoft Defender classified as malware on the development machine (ADR-008
+/// shape Microsoft Defender classified as malware on the development machine (ADR-102
 /// Amendment B), and Console never runs that shape. A profile that asks for no profiles runs at
 /// Prompt level, where nothing inline is passed.
 fn powershell_user_args(args: &[String]) -> Result<Vec<String>, KernelError> {
@@ -484,7 +484,7 @@ mod tests {
         let plan =
             plan_for(&spec("pwsh", &["-NoLogo", "-Mta"]), &[], false).expect("switches are kept");
         assert_eq!(plan.args[..3], ["-NoLogo", "-Mta", "-NoExit"]);
-        // -NoProfile with the inline kernel text is a shape Console never runs (ADR-008
+        // -NoProfile with the inline kernel text is a shape Console never runs (ADR-102
         // Amendment B): such a profile runs at Prompt level.
         for no_profile in ["-NoProfile", "-noprofile"] {
             assert!(matches!(

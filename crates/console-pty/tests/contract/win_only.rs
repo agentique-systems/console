@@ -164,7 +164,7 @@ fn after_terminate_the_terminal_is_closed() {
 }
 
 /// The pinned build is the default and is never replaced silently; the in-box build has to
-/// be asked for and says that it is degraded (spec §11.2, ADR-015).
+/// be asked for and says that it is degraded (spec §11.2, ADR-111).
 #[test]
 fn the_inbox_build_is_only_used_on_request_and_is_marked_degraded() {
     let Some(default) = backend() else { return };
@@ -178,7 +178,7 @@ fn the_inbox_build_is_only_used_on_request_and_is_marked_degraded() {
 
 /// The documented fallback works through the same API: a session starts, Ctrl-C and the
 /// graceful end arrive, a forced end and a drop leave nothing behind. Its output is not
-/// compared byte for byte: the in-box console host re-renders it (ADR-015).
+/// compared byte for byte: the in-box console host re-renders it (ADR-111).
 #[test]
 fn the_inbox_fallback_runs_sessions() {
     let inbox = PtyBackend::os_builtin().expect("the in-box ConPTY is always available");

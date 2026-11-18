@@ -20,7 +20,7 @@ fn volume_mib() -> usize {
 const SEED: u64 = 0x005e_ede1;
 
 /// `out` with every `CR CR LF` turned into `CR LF`, and how many there were. The console adds a
-/// CR in front of an LF that starts a write (recorded in ADR-015); the stream never contains
+/// CR in front of an LF that starts a write (recorded in ADR-111); the stream never contains
 /// `CR CR LF` itself.
 fn without_doubled_cr(out: &[u8]) -> (Vec<u8>, usize) {
     let mut kept = Vec::with_capacity(out.len());
