@@ -154,13 +154,18 @@ pub fn status(ctx: &Ctx) -> anyhow::Result<()> {
             ("running", None) => "on-demand price not queried".to_string(),
             _ => "-".to_string(),
         };
+        let kind = match (b.os, b.desktop) {
+            (Some(os), true) => format!("{}+desktop", os.name()),
+            (Some(os), false) => os.name().to_string(),
+            (None, _) => "?".to_string(),
+        };
         println!(
-            "  {} {:<13} {:<12} {:<9} {:<11} purpose={} age={} expires={} runs={} {}",
+            "  {} {:<13} {:<12} {:<9} {:<15} purpose={} age={} expires={} runs={} {}",
             b.id,
             b.state,
             b.itype,
             if b.spot { "spot" } else { "on-demand" },
-            b.os.map_or("?", |os| os.name()),
+            kind,
             b.purpose,
             clock::age(now.saturating_sub(b.launched_at)),
             b.expires_at.map(clock::format_utc).unwrap_or_else(|| "?".into()),
@@ -504,6 +509,7 @@ mod tests {
             memory_gib: 32,
             image: "ami-1".into(),
             reusable: false,
+            desktop: false,
         }
     }
 

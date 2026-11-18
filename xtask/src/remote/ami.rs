@@ -2,10 +2,14 @@
 //!
 //! `build` boots the OS's public base image (Ubuntu 24.04 LTS, or the latest Windows Server base
 //! with SSM), runs the bake script ([`scripts::bake`]: pinned tools, the toolchain of
-//! `rust-toolchain.toml`, the standard build user), and snapshots the instance with
-//! `create-image --no-reboot`, so the self-destruct timers of the bake instance stay armed. The
-//! image and its snapshot are tagged `Purpose=ami`. At most one current image per OS is kept:
-//! `build` ends with `prune`, which deregisters older images and deletes their snapshots.
+//! `rust-toolchain.toml`, the standard build user, and, from the checkout's `HEAD` sent as a
+//! bundle like a run's, the dependency cache and the pinned libraries that `cargo xtask conpty`
+//! and `cargo xtask vt` build), and snapshots the instance with `create-image --no-reboot`, so
+//! the self-destruct timers of the bake instance stay armed. The image and its snapshot are
+//! tagged `Purpose=ami` and `ConsoleCommit`. At most one current image per OS is kept: `build`
+//! ends with `prune`, which deregisters older images and deletes their snapshots, except an
+//! image a live builder still runs from (a later `prune` or `sweep` removes it once that builder
+//! is gone). The checkout must be clean: an image is made from committed code only.
 
 use std::time::{Duration, Instant};
 
@@ -15,7 +19,8 @@ use serde_json::{Value, json};
 use super::aws::{ArgFile, array_at, str_at, tag};
 use super::builder::{self, Launch, Outcome};
 use super::lease::{self, S3Store};
-use super::scripts::{self, Toolchain};
+use super::run as remote_run;
+use super::scripts::{self, Source, Toolchain};
 use super::setup::Infra;
 use super::tags::{self, Tags};
 use super::{Ctx, Os, clock};
@@ -159,12 +164,40 @@ pub fn run(ctx: &Ctx, args: Args) -> anyhow::Result<()> {
     }
 }
 
-/// Deregisters every project image of `os` (every OS for `None`) except the current one, and
-/// deletes its snapshots. Returns the number of images removed (or that would be, `dry_run`).
+/// The images of `older` (of `os`, every OS for `None`) that prune may remove, and those it
+/// keeps because a live builder (pending, running, stopping, or stopped) runs from them, with
+/// that builder's ID.
+pub fn prunable<'a>(
+    older: &'a [Image],
+    os: Option<Os>,
+    live: &'a [builder::Builder],
+) -> (Vec<&'a Image>, Vec<(&'a Image, &'a str)>) {
+    let mut remove = Vec::new();
+    let mut keep = Vec::new();
+    for image in older.iter().filter(|i| os.is_none() || i.os == os) {
+        match live.iter().find(|b| b.image == image.id) {
+            Some(user) => keep.push((image, user.id.as_str())),
+            None => remove.push(image),
+        }
+    }
+    (remove, keep)
+}
+
+/// Deregisters every project image of `os` (every OS for `None`) except the current one and
+/// those a live builder runs from, and deletes its snapshots. Returns the number of images
+/// removed (or that would be, `dry_run`).
 pub fn prune(ctx: &Ctx, os: Option<Os>, dry_run: bool) -> anyhow::Result<usize> {
     let (_, older) = split_current(&list_images(ctx)?);
+    let live = builder::list(ctx, builder::CAP_STATES)?;
+    let (remove, keep) = prunable(&older, os, &live);
+    for (image, user) in keep {
+        println!(
+            "keep {} ({}): builder {user} runs from it; a later prune or sweep removes it",
+            image.id, image.name
+        );
+    }
     let mut removed = 0;
-    for image in older.iter().filter(|i| os.is_none() || i.os == os) {
+    for image in remove {
         let verb = if dry_run { "would deregister" } else { "deregister" };
         println!("{verb} {} ({}) and delete {:?}", image.id, image.name, image.snapshots);
         removed += 1;
@@ -192,10 +225,19 @@ pub fn delete_snapshot(ctx: &Ctx, snapshot: &str) -> anyhow::Result<()> {
 
 fn build(ctx: &Ctx, os: Os) -> anyhow::Result<()> {
     let started = Instant::now();
+    if remote_run::is_dirty(ctx)? {
+        bail!("the checkout has uncommitted changes; an image is made from committed code only");
+    }
     let toolchain_text = std::fs::read_to_string(ctx.root.join("rust-toolchain.toml"))
         .context("rust-toolchain.toml")?;
     let toolchain = Toolchain::parse(&toolchain_text)?;
     let infra = Infra::lookup(ctx)?;
+    let commit = remote_run::head(ctx)?;
+    let run_id = format!("bake-{}", clock::compact(clock::now()));
+    let dir = ctx.root.join("target").join("remote").join(&run_id);
+    std::fs::create_dir_all(&dir)?;
+    let (bundle, size) = remote_run::upload_bundle(ctx, &run_id, &dir)?;
+    println!("bake: bundle of {commit} uploaded ({} KiB)", size / 1024);
     let parameter = ctx.aws.json(["ssm", "get-parameter", "--name", os.base_image_parameter()])?;
     let base_id = str_at(&parameter, "/Parameter/Value").context("base image parameter")?;
     let base = parse_images(&ctx.aws.json(["ec2", "describe-images", "--image-ids", base_id])?)
@@ -211,16 +253,20 @@ fn build(ctx: &Ctx, os: Os) -> anyhow::Result<()> {
         purpose: "ami",
         lifetime_minutes: scripts::MAX_LIFETIME_MINUTES,
         reusable: false,
+        desktop: false,
+        // A bake runs for up to an hour; a spot interruption would lose all of it.
+        spot: false,
     };
     let bake_instance = builder::launch(ctx, &infra, &launch)?;
     let store = S3Store::new(&ctx.aws, ctx.bucket());
-    let run_id = format!("bake-{}", clock::compact(clock::now()));
     let ttl = BAKE_TIMEOUT_MINUTES * 60 + 3600;
+    let bucket = ctx.bucket();
+    let source = Source { bucket: &bucket, region: &ctx.region, bundle: &bundle, commit: &commit };
     // The lease tells `sweep` that the bake instance is busy; without it, do not bake at all.
-    let held = lease::acquire(&store, &bake_instance.id, 1, &run_id, clock::now(), ttl);
+    let held = lease::acquire(&store, &bake_instance.id, &run_id, clock::now(), ttl);
     let result = match &held {
-        Ok(Some(_)) => bake_on(ctx, os, &toolchain, &bake_instance, started),
-        Ok(None) => Err(anyhow::anyhow!("the new bake instance has no free lease slot")),
+        Ok(Some(_)) => bake_on(ctx, os, &toolchain, &source, &bake_instance, started),
+        Ok(None) => Err(anyhow::anyhow!("the new bake instance has no free lease")),
         Err(error) => Err(anyhow::anyhow!("cannot take the bake lease: {error:#}")),
     };
     if let Ok(Some(held)) = &held
@@ -247,12 +293,13 @@ fn bake_on(
     ctx: &Ctx,
     os: Os,
     toolchain: &Toolchain,
+    source: &Source<'_>,
     instance: &builder::Builder,
     started: Instant,
 ) -> anyhow::Result<String> {
     builder::wait_online(ctx, &instance.id, Duration::from_secs(20 * 60))?;
     println!("bake: {} online after {} s", instance.id, started.elapsed().as_secs());
-    let script = scripts::bake(os, toolchain);
+    let script = scripts::bake(os, toolchain, source);
     let comment = format!("console remote ami build {}", os.name());
     let command = builder::send(ctx, instance, os, &script, BAKE_TIMEOUT_MINUTES * 60, &comment)?;
     let mut log = Vec::new();
@@ -268,11 +315,17 @@ fn bake_on(
     let name = format!("console-{}-{}", os.name(), clock::compact(now));
     let tags = Tags::new("ami", None)
         .with(tags::OS_KEY, os.name())
-        .with("ConsoleToolchain", &toolchain.channel);
+        .with("ConsoleToolchain", &toolchain.channel)
+        .with("ConsoleCommit", source.commit);
     let request = json!({
         "InstanceId": instance.id,
         "Name": name,
-        "Description": format!("Console {} builder, Rust {}", os.name(), toolchain.channel),
+        "Description": format!(
+            "Console {} builder, Rust {}, libraries of {}",
+            os.name(),
+            toolchain.channel,
+            source.commit
+        ),
         "NoReboot": true,
         "TagSpecifications": tags.specifications(&["image", "snapshot"]),
     });
@@ -300,6 +353,29 @@ fn bake_on(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prune_keeps_an_image_a_live_builder_runs_from() {
+        let older = vec![
+            image("ami-old-win", Some(Os::Windows), 1, "available"),
+            image("ami-old-linux", Some(Os::LinuxArm64), 1, "available"),
+        ];
+        let value = json!({"Reservations": [{"Instances": [
+            {"InstanceId": "i-theirs", "State": {"Name": "running"}, "ImageId": "ami-old-win",
+             "Tags": [{"Key": "Project", "Value": "console"}]}
+        ]}]});
+        let live = builder::parse_instances(&value);
+        let (remove, keep) = prunable(&older, None, &live);
+        assert_eq!(remove.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), ["ami-old-linux"]);
+        assert_eq!(
+            keep.iter().map(|(i, b)| (i.id.as_str(), *b)).collect::<Vec<_>>(),
+            [("ami-old-win", "i-theirs")]
+        );
+        let (remove, keep) = prunable(&older, Some(Os::LinuxArm64), &live);
+        assert_eq!((remove.len(), keep.len()), (1, 0));
+        let (remove, keep) = prunable(&older, Some(Os::Windows), &[]);
+        assert_eq!((remove.len(), keep.len()), (1, 0));
+    }
 
     fn image(id: &str, os: Option<Os>, created: u64, state: &str) -> Image {
         Image {
