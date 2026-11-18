@@ -95,7 +95,8 @@ nothing running.
 | M0-13 | Session host hardening (Spike H review follow-ups) | opus | M0-10 | **merged** (698b9e0) |
 | M0-14 | ADRs for §19.1 | sonnet | spikes | **merged** (25b31dd) |
 | M0-15 | Spec v2.1 (approved clarifications) | sonnet | M0-14 | **merged** (645d3df) |
-| M0-16 | Daemon idle-deadline race; host connection switch after `hello_ack` | opus | M0-09, M0-13 | running |
+| M0-16 | Daemon idle-deadline race; host connection switch after `hello_ack` | opus | M0-09, M0-13 | **merged** (1b83e75): race cause found (queued connect reset at endpoint close; random select order), fixed; 50/50 Linux, 20/20 Windows repeats; hosts switch only after an accepted `hello_ack` |
+| M0-20 | Spike E part 1 last item: kernel suite through pinned and in-box ConPTY (this PC) | sonnet | M0-04, M0-06 | dispatched |
 | M0-17 | Build farm: complete images (pinned ConPTY, vt library, GPUI Linux deps), Windows desktop mode, M0-03 follow-ups | opus | M0-03 | running |
 | M0-18 | `cargo xtask ci` gates, CI workflow file, ADR references, console-wsl test | sonnet | M0-14 | **merged** (9a8c45b): `xtask ci` runs all gates with a step table; Linux arm64 PASSED; Windows fails only the 2 procenv tests (fixed by M0-19) and 3 pinned-ConPTY sentinels (M0-17 image). Follow-ups for the next cleanup: remaining ADR citations (console-terminal, -render, -ui, protocol protos, xtask bootstrap/conpty/hygiene, root Cargo.toml, README), README gate table, procenv §6.6 → §6.7 |
 | M0-19 | Windows identity variables from system sources (procenv) | opus | M0-11 | **merged** (cde13dc): token user's profile, known folders, account name; Windows 329/329, Linux 291/291; follow-ups: procenv cites §6.6 (should be §6.7); run `procenv_windows` once on an interactive desktop (M0-17 desktop mode) |
@@ -182,6 +183,7 @@ Spot choice 2026-11-15: Linux arm64 c7g.4xlarge $0.0685/h; Windows m6i.2xlarge $
 | Commit | Where | Result |
 |---|---|---|
 | ac7d784 (M0-06 + M0-07) | Windows 10 local (slot) | fmt ok; hygiene 0 violations; clippy `-D warnings` ok for console-pty, -platform, -client, consoled, integration-tests, xtask; nextest 1148/1148 passed (job cases print visible SKIPs inside cargo's job) |
+| 1b83e75 (after M0-18, M0-19, M0-16) | Linux arm64, EC2 | **`cargo xtask ci` PASSED**: fmt, hygiene, clippy, nextest 2,146/2,146, x86_64 Linux check, deny (Windows/Apple targets skipped with reasons) |
 | adca946 (after M0-05, M0-12, lock and clippy fixes) | Linux arm64, EC2 | clippy `--all-targets -D warnings` on all default members: clean (M0-12 had left 3 xtask clippy errors; fixed by the lead). Rule from now on: every merge batch runs clippy **and** nextest on Linux |
 | 65371cd (after M0-05) | Linux arm64, EC2 | nextest 2,074/2,075 (only deferred console-wsl) |
 | 18fab42 (after M0-09, M0-11, M0-04) | Linux arm64, EC2 | nextest default members 2,140/2,143; failing only retiring `console-shell` (2) and deferred `console-wsl` (1) |
