@@ -74,3 +74,16 @@ workspace = true
 [target.'cfg(target_os = "windows")'.dev-dependencies.windows]
 workspace = true
 features = ["Win32_System_Diagnostics_ToolHelp", "Win32_UI_WindowsAndMessaging"]
+
+# --- WP M0-19 (procenv) ---------------------------------------------------------
+# Identity variables from the token's user (spec §6.7): its profile directory and known
+# folders (`GetUserProfileDirectoryW`, `SHGetKnownFolderPath`, freed with `CoTaskMemFree`).
+# The tests compare the account name with `GetUserNameExW`. Separate tables keep this edit
+# append-only; cargo merges the feature lists.
+[target.'cfg(target_os = "windows")'.dependencies.windows]
+workspace = true
+features = ["Win32_System_Com", "Win32_UI_Shell"]
+
+[target.'cfg(target_family = "windows")'.dev-dependencies.windows]
+workspace = true
+features = ["Win32_Security_Authentication_Identity"]

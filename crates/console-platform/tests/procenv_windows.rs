@@ -10,24 +10,39 @@
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString, c_void};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::Path;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use console_platform::procenv::{EnvBlock, LoginEnv, LoginEnvOptions, NameCase};
-use windows::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HANDLE};
-use windows::Win32::Security::{TOKEN_DUPLICATE, TOKEN_QUERY};
-use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HANDLE, HLOCAL, LocalFree,
+};
+use windows::Win32::Security::Authentication::Identity::{GetUserNameExW, NameSamCompatible};
+use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+use windows::Win32::Security::{
+    GetTokenInformation, TOKEN_DUPLICATE, TOKEN_QUERY, TOKEN_USER, TokenUser,
+};
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Environment::{
+    CreateEnvironmentBlock, DestroyEnvironmentBlock, ExpandEnvironmentStringsW,
+};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_EXPAND_SZ,
     REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
     RegSetValueExW,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-use windows::core::PCWSTR;
+use windows::Win32::UI::Shell::{
+    FOLDERID_LocalAppData, FOLDERID_RoamingAppData, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+};
+use windows::core::{GUID, PCWSTR, PWSTR};
 
 const MACHINE_ENVIRONMENT: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
 const USER_ENVIRONMENT: &str = "Environment";
+const VOLATILE_ENVIRONMENT: &str = "Volatile Environment";
+const PROFILE_LIST: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList";
 /// Every value these tests create starts with this.
 const TEST_PREFIX: &str = "CONSOLE_TEST_";
 
@@ -61,6 +76,11 @@ struct Key(HKEY);
 
 impl Key {
     fn open(root: HKEY, path: &str, write: bool) -> Key {
+        Key::open_existing(root, path, write).unwrap_or_else(|| panic!("{path} does not exist"))
+    }
+
+    /// Opens a key; `None` if it does not exist.
+    fn open_existing(root: HKEY, path: &str, write: bool) -> Option<Key> {
         let path_z = nul_terminated(path);
         let access = if write { KEY_QUERY_VALUE | KEY_SET_VALUE } else { KEY_QUERY_VALUE };
         let mut handle = HKEY::default();
@@ -68,8 +88,11 @@ impl Key {
         // out-pointer.
         let status =
             unsafe { RegOpenKeyExW(root, PCWSTR(path_z.as_ptr()), None, access, &mut handle) };
+        if status == ERROR_FILE_NOT_FOUND {
+            return None;
+        }
         assert_eq!(status, ERROR_SUCCESS, "open {path}");
-        Key(handle)
+        Some(Key(handle))
     }
 
     /// A string value and its type; `None` if it does not exist.
@@ -213,6 +236,40 @@ fn create_environment_block() -> Vec<(String, String)> {
 fn split_record(record: &str) -> (String, String) {
     let (equals, _) = record.char_indices().skip(1).find(|(_, ch)| *ch == '=').expect("NAME=value");
     (record[..equals].to_owned(), record[equals + 1..].to_owned())
+}
+
+/// The login environment of this process's user as the rebuild defines it:
+/// `CreateEnvironmentBlock`, plus `HOMEDRIVE` and `HOMEPATH` where that block has neither.
+///
+/// Windows takes those two from HKCU `Volatile Environment`, which a batch, service, or network
+/// logon does not fill; the rebuild then gives the profile directory split after its drive, the
+/// pair an interactive logon without a configured home directory has (spec §6.7). Everything
+/// else must equal `CreateEnvironmentBlock` exactly.
+fn login_environment() -> Vec<(String, String)> {
+    let mut records = create_environment_block();
+    let has = |records: &[(String, String)], name: &str| {
+        records.iter().any(|(candidate, _)| candidate.eq_ignore_ascii_case(name))
+    };
+    if has(&records, "HOMEDRIVE") || has(&records, "HOMEPATH") {
+        return records;
+    }
+    let profile = records
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("USERPROFILE"))
+        .map(|(_, value)| value.clone())
+        .expect("CreateEnvironmentBlock has USERPROFILE");
+    println!(
+        "NOTE: CreateEnvironmentBlock has no HOMEDRIVE/HOMEPATH for this logon; \
+         expecting the profile directory's"
+    );
+    assert_eq!(profile.as_bytes().get(1), Some(&b':'), "profile directory {profile}");
+    let (drive, path) = profile.split_at(2);
+    let path = if path.is_empty() { r"\" } else { path };
+    for (name, value) in [("HOMEDRIVE", drive), ("HOMEPATH", path)] {
+        let at = records.partition_point(|(other, _)| other.to_uppercase() < name.to_uppercase());
+        records.insert(at, (name.to_owned(), value.to_owned()));
+    }
+    records
 }
 
 /// The variables of a block without the values tests create: tests in other processes add and
@@ -435,7 +492,8 @@ fn core_variables_are_present_even_when_the_calling_process_has_removed_them() {
 }
 
 /// The daemon may have been started with a doctored environment (a wrapper, a test harness, a
-/// stale session). Where it disagrees with the registry, the registry wins.
+/// stale session). Where it disagrees with the system (the registry and the token's user), the
+/// system wins.
 #[test]
 fn the_registry_wins_where_the_calling_process_disagrees() {
     let _env = write_env();
@@ -482,6 +540,179 @@ fn the_registry_wins_where_the_calling_process_disagrees() {
     expanded.remove();
 }
 
+// --- identity variables from the token's user (spec §6.7) ------------------------------------
+
+/// This process's user as Windows records it, read without the rebuild's calls where possible:
+/// the profile directory from the machine's profile list, the account from the logon session
+/// (`GetUserNameExW`), the known folders verified to exist.
+struct TokenUser {
+    profile: String,
+    roaming_app_data: String,
+    local_app_data: String,
+    name: String,
+    domain: String,
+}
+
+impl TokenUser {
+    fn read() -> TokenUser {
+        let sid = user_sid_string();
+        let entry = Key::open(HKEY_LOCAL_MACHINE, &format!(r"{PROFILE_LIST}\{sid}"), false);
+        let (kind, image) = entry.string("ProfileImagePath").expect("ProfileImagePath");
+        let profile = if kind == REG_EXPAND_SZ { expand_with_process(&image) } else { image };
+        let (domain, name) = sam_compatible_name();
+        TokenUser {
+            profile,
+            roaming_app_data: verified_known_folder(&FOLDERID_RoamingAppData),
+            local_app_data: verified_known_folder(&FOLDERID_LocalAppData),
+            name,
+            domain,
+        }
+    }
+}
+
+/// This process's user SID in `S-1-5-…` form.
+fn user_sid_string() -> String {
+    let mut token = HANDLE::default();
+    // SAFETY: the pseudo-handle of the current process is always valid; `token` is a valid
+    // out-pointer.
+    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
+        .expect("open the process token");
+    // 512 bytes: a TOKEN_USER and a SID (at most 68 bytes); `u64` aligns it for TOKEN_USER.
+    let mut buffer = vec![0u64; 64];
+    let mut len = 0u32;
+    let size = u32::try_from(size_of_val(buffer.as_slice())).unwrap();
+    // SAFETY: `buffer` is writable for `size` bytes and aligned for TOKEN_USER; `len` is a valid
+    // out-pointer; `token` is open with TOKEN_QUERY.
+    let read = unsafe {
+        GetTokenInformation(token, TokenUser, Some(buffer.as_mut_ptr().cast()), size, &mut len)
+    };
+    // SAFETY: `token` was opened above and is closed once.
+    unsafe { CloseHandle(token) }.expect("close the token");
+    read.expect("GetTokenInformation(TokenUser)");
+    // SAFETY: the call succeeded, so the buffer starts with a TOKEN_USER whose SID pointer
+    // points into the buffer, which outlives every use of `sid` below.
+    let sid = unsafe { (*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+    let mut text = PWSTR::null();
+    // SAFETY: `sid` is a valid SID (see above); `text` is a valid out-pointer.
+    unsafe { ConvertSidToStringSidW(sid, &mut text) }.expect("ConvertSidToStringSidW");
+    // SAFETY: on success `text` is a NUL-terminated UTF-16 string.
+    let string = unsafe { text.to_string() }.expect("SID as UTF-16");
+    // SAFETY: `text` was allocated by ConvertSidToStringSidW with LocalAlloc; it is freed once
+    // and not used afterwards.
+    unsafe { LocalFree(Some(HLOCAL(text.0.cast()))) };
+    string
+}
+
+/// `ExpandEnvironmentStringsW` against this process's environment.
+fn expand_with_process(input: &str) -> String {
+    let source = nul_terminated(input);
+    let mut buffer = vec![0u16; 32 * 1024];
+    // SAFETY: `source` is NUL-terminated and outlives the call; the function writes at most
+    // `buffer.len()` units into `buffer`.
+    let written = unsafe { ExpandEnvironmentStringsW(PCWSTR(source.as_ptr()), Some(&mut buffer)) };
+    let written = written as usize;
+    assert!(written > 0 && written <= buffer.len(), "ExpandEnvironmentStringsW: {written}");
+    String::from_utf16_lossy(&buffer[..written - 1]) // the count includes the terminator
+}
+
+/// `(domain, name)` of this process's user as its logon session records it (`GetUserNameExW`,
+/// `NameSamCompatible`).
+fn sam_compatible_name() -> (String, String) {
+    let mut buffer = vec![0u16; 1024];
+    let mut len = u32::try_from(buffer.len()).unwrap();
+    // SAFETY: `buffer` is writable for `len` UTF-16 units; `len` is a valid in/out pointer.
+    let ok =
+        unsafe { GetUserNameExW(NameSamCompatible, Some(PWSTR(buffer.as_mut_ptr())), &mut len) };
+    assert!(ok, "GetUserNameExW: {}", std::io::Error::last_os_error());
+    // On success `len` counts the characters without the terminator.
+    let text = String::from_utf16_lossy(&buffer[..len as usize]);
+    let (domain, name) = text.split_once('\\').expect(r"DOMAIN\name");
+    (domain.to_owned(), name.to_owned())
+}
+
+/// A known folder of this process's user, verified to exist (`KF_FLAG_DEFAULT`).
+fn verified_known_folder(id: &GUID) -> String {
+    // SAFETY: `id` refers to a live GUID; without a token the folder is the calling user's.
+    let path = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None) }.expect("known folder");
+    // SAFETY: on success `path` is a NUL-terminated UTF-16 string, valid until it is freed.
+    let folder = unsafe { path.to_string() }.expect("folder as UTF-16");
+    // SAFETY: `path` was allocated by SHGetKnownFolderPath with the COM task allocator; it is
+    // freed once and not used afterwards.
+    unsafe { CoTaskMemFree(Some(path.0.cast_const().cast())) };
+    folder
+}
+
+/// `HOMEDRIVE` and `HOMEPATH` as this logon set them in HKCU `Volatile Environment`; `None`
+/// unless it set both.
+fn logon_home() -> Option<(String, String)> {
+    let Some(key) = Key::open_existing(HKEY_CURRENT_USER, VOLATILE_ENVIRONMENT, false) else {
+        println!("NOTE: this logon has no HKCU\\{VOLATILE_ENVIRONMENT}");
+        return None;
+    };
+    let drive = key.string("HOMEDRIVE").map(|(_, value)| value).filter(|v| !v.is_empty());
+    let path = key.string("HOMEPATH").map(|(_, value)| value).filter(|v| !v.is_empty());
+    println!(
+        "NOTE: HKCU\\{VOLATILE_ENVIRONMENT} has HOMEDRIVE: {}, HOMEPATH: {}, USERPROFILE: {}",
+        drive.is_some(),
+        path.is_some(),
+        key.string("USERPROFILE").is_some()
+    );
+    drive.zip(path)
+}
+
+/// The identity variables are those of the token's user — its profile directory, its known
+/// folders, its account — on every kind of logon (batch on the EC2 builder, interactive on a
+/// desktop), while the calling process names somebody else.
+#[test]
+fn identity_variables_are_the_token_users_own_folders_and_account() {
+    let _env = write_env();
+    let user = TokenUser::read();
+    let home = logon_home();
+    const ELSEWHERE: &[(&str, &str)] = &[
+        ("USERPROFILE", r"C:\Users\somebody-else"),
+        ("APPDATA", r"C:\Users\somebody-else\AppData\Roaming"),
+        ("LOCALAPPDATA", r"C:\Users\somebody-else\AppData\Local"),
+        ("USERNAME", "somebody-else"),
+        ("USERDOMAIN", "ELSEWHERE"),
+        ("HOMEDRIVE", "Z:"),
+        ("HOMEPATH", r"\elsewhere"),
+    ];
+    let restore =
+        RestoreEnv(ELSEWHERE.iter().map(|(name, _)| (*name, std::env::var_os(name))).collect());
+    for (name, value) in ELSEWHERE {
+        // SAFETY: this test holds the `PROCESS_ENV` write lock, so no other thread of this
+        // test binary reads or writes the environment.
+        unsafe { std::env::set_var(name, value) };
+    }
+    let block = current();
+    drop(restore);
+
+    let get = |name: &str| text(block.get(name)).unwrap_or_else(|| panic!("{name} is missing"));
+    assert_eq!(get("USERPROFILE"), user.profile, "the profile list's directory for this SID");
+    assert_eq!(get("APPDATA"), user.roaming_app_data);
+    assert_eq!(get("LOCALAPPDATA"), user.local_app_data);
+    for folder in [&user.profile, &user.roaming_app_data, &user.local_app_data] {
+        assert!(Path::new(folder).is_dir(), "{folder} is an existing directory");
+    }
+    // Account names compare without case on Windows; the two calls may differ in spelling.
+    let (name, domain) = (get("USERNAME"), get("USERDOMAIN"));
+    assert!(name.eq_ignore_ascii_case(&user.name), "USERNAME {name} is not {}", user.name);
+    assert!(
+        domain.eq_ignore_ascii_case(&user.domain),
+        "USERDOMAIN {domain} is not {}",
+        user.domain
+    );
+
+    let (drive, path) = (get("HOMEDRIVE"), get("HOMEPATH"));
+    match home {
+        Some(logon) => assert_eq!((drive, path), logon, "the home directory the logon set"),
+        None => {
+            assert_eq!(drive.len(), 2, "HOMEDRIVE {drive}");
+            assert_eq!(format!("{drive}{path}"), user.profile, "the profile directory's pair");
+        }
+    }
+}
+
 // --- required test 6 -------------------------------------------------------------------------
 
 #[test]
@@ -501,7 +732,7 @@ fn a_variable_that_exists_only_in_the_calling_process_is_not_in_the_block() {
 
     // The same holds for everything else the process merely inherited: every variable of the
     // block is one the system defines for this user.
-    let system: BTreeMap<String, String> = create_environment_block()
+    let system: BTreeMap<String, String> = login_environment()
         .into_iter()
         .map(|(name, value)| (name.to_ascii_uppercase(), value))
         .collect();
@@ -539,7 +770,7 @@ fn the_rebuilt_block_equals_create_environment_block() {
     let keep = |records: Vec<(String, String)>| -> Vec<(String, String)> {
         records.into_iter().filter(|(name, _)| !is_test_value(name)).collect()
     };
-    let system = keep(create_environment_block());
+    let system = keep(login_environment());
     let ours = keep(windows_block_records(&current()));
     assert!(system.len() > 20, "{system:?}");
 

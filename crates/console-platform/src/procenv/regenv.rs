@@ -19,8 +19,10 @@
 //! 3. The `ProgramFiles` family, then `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`.
 //! 4. The user key (HKCU `Environment`). Measured: `%USERNAME%` still expands to the machine
 //!    key's `SYSTEM` here, and `%HOMEDRIVE%`, `%USERDOMAIN%`, `%SESSIONNAME%` are undefined.
-//! 5. HKCU `Volatile Environment` and `Volatile Environment\<session id>` (`USERNAME`,
-//!    `USERDOMAIN`, `HOMEDRIVE`, `HOMEPATH`, `LOGONSERVER`, `SESSIONNAME`, …).
+//! 5. `USERNAME` and `USERDOMAIN` of the account (measured: looked up after the user key).
+//! 6. HKCU `Volatile Environment` and `Volatile Environment\<session id>` (`HOMEDRIVE`,
+//!    `HOMEPATH`, `LOGONSERVER`, `SESSIONNAME`, …), then `HOMEDRIVE` and `HOMEPATH` where the
+//!    logon set none (see below).
 //!
 //! Inside one key (measured): `REG_SZ` values are taken literally in a first pass; `REG_EXPAND_SZ`
 //! values are expanded in a second pass, in enumeration order, against the variables defined so
@@ -38,6 +40,30 @@
 //! Two rules follow Windows Terminal's `til::env::regenerate` (MIT) because this machine cannot
 //! show them: the three path variables are expanded even when stored as `REG_SZ`, and `TEMP` /
 //! `TMP` are converted to their short (8.3) form when one exists.
+//!
+//! # Where the identity variables come from (spec §6.7)
+//!
+//! A session's environment must be right for every kind of logon Console runs in: interactive,
+//! batch (a scheduled task), service, network (SSH). HKCU `Volatile Environment` is written by
+//! an interactive logon only, so the identity variables come from sources that every logon has
+//! ([`Account`], read with the calling process's token). Each takes the first source that has
+//! a value:
+//!
+//! * `USERPROFILE`: the profile directory of the token's user, then `Volatile Environment`,
+//!   then the calling process.
+//! * `APPDATA`, `LOCALAPPDATA`: the user's known folders, then `Volatile Environment`, then
+//!   the calling process.
+//! * `USERNAME`, `USERDOMAIN`: the account of the token's user, then `Volatile Environment`,
+//!   then the user key, then the calling process. The machine key's `USERNAME=SYSTEM` is never
+//!   kept.
+//! * `HOMEDRIVE` and `HOMEPATH`, always both from one source: `Volatile Environment`, which
+//!   carries a configured home directory; then the profile directory split after its drive
+//!   (`C:` and `\Users\ada`), which is what an interactive logon without a configured home
+//!   directory sets; then the calling process.
+//!
+//! Everything else `Volatile Environment` holds (`LOGONSERVER`, `SESSIONNAME`, `HOMESHARE`, …)
+//! has no other source and is taken from it as it is. The calling process is used only where
+//! every other source is missing (see [`Sources::process_core`]).
 //!
 //! # Why not call `CreateEnvironmentBlock`
 //!
@@ -99,15 +125,61 @@ pub(crate) struct Sources {
     pub machine: Vec<RegValue>,
     /// HKCU `Environment`.
     pub user: Vec<RegValue>,
-    /// HKCU `Volatile Environment`.
+    /// The user the environment is for, from the calling process's token.
+    pub account: Account,
+    /// HKCU `Volatile Environment`. Written by an interactive logon; a batch, service, or
+    /// network logon may have none of it.
     pub volatile: Vec<RegValue>,
     /// HKCU `Volatile Environment\<session id>`.
     pub volatile_session: Vec<RegValue>,
-    /// The calling process's values of [`CORE_NAMES`]. Used only where the system source of a
-    /// core variable is missing (for example a logon without a `Volatile Environment` key), so
-    /// that a session never starts without `USERPROFILE`. Nothing else is ever taken from the
-    /// calling process.
+    /// The calling process's values of [`CORE_NAMES`]. Used only where every system source of a
+    /// core variable is missing (a failed call and no `Volatile Environment` value), so that a
+    /// session never starts without `USERPROFILE`. Nothing else is ever taken from the calling
+    /// process.
     pub process_core: Vec<(Wide, Wide)>,
+}
+
+/// The user the environment is built for, read from the calling process's token: sources that
+/// exist for every logon type. A field is `None` when its call failed.
+#[derive(Clone, Default)]
+pub(crate) struct Account {
+    /// The profile directory (`GetUserProfileDirectoryW`): `USERPROFILE`.
+    pub profile: Option<Wide>,
+    /// The roaming application-data known folder (`FOLDERID_RoamingAppData`): `APPDATA`.
+    pub roaming_app_data: Option<Wide>,
+    /// The local application-data known folder (`FOLDERID_LocalAppData`): `LOCALAPPDATA`.
+    pub local_app_data: Option<Wide>,
+    /// The account name (`LookupAccountSidW`): `USERNAME`.
+    pub name: Option<Wide>,
+    /// The account's domain, the computer name for a local account: `USERDOMAIN`.
+    pub domain: Option<Wide>,
+}
+
+/// The variables an [`Account`] defines.
+const ACCOUNT_VARIABLES: [&str; 5] =
+    ["USERPROFILE", "APPDATA", "LOCALAPPDATA", "USERNAME", "USERDOMAIN"];
+
+impl Account {
+    /// The account's value of `variable` (one of [`ACCOUNT_VARIABLES`], spelled as there).
+    fn value(&self, variable: &str) -> Option<Wide> {
+        let field = match variable {
+            "USERPROFILE" => &self.profile,
+            "APPDATA" => &self.roaming_app_data,
+            "LOCALAPPDATA" => &self.local_app_data,
+            "USERNAME" => &self.name,
+            "USERDOMAIN" => &self.domain,
+            _ => return None,
+        };
+        field.clone().filter(|value| !value.is_empty())
+    }
+
+    /// Whether the account has a value for the variable `name` (compared without case).
+    fn defines(&self, name: &[u16]) -> bool {
+        let folded = fold(name);
+        ACCOUNT_VARIABLES
+            .iter()
+            .any(|variable| fold(&wide(variable)) == folded && self.value(variable).is_some())
+    }
 }
 
 /// Variables that have a last-resort fallback to the calling process (see
@@ -165,7 +237,11 @@ pub(crate) fn build(
             .into_iter()
             .flatten()
             .find(|value| fold(&value.name) == folded && !value.data.is_empty())
+            .map(|value| value.data.clone())
     };
+    // An identity variable: the account's value, else the logon's, else the calling process's.
+    let identity =
+        |name: &str| sources.account.value(name).or_else(|| volatile(name)).or_else(|| core(name));
 
     // 1. Machine identity. Everything below may refer to these.
     let system_root = sources.system_root.clone().filter(|root| !root.is_empty());
@@ -189,36 +265,67 @@ pub(crate) fn build(
         env.set(name, directory.clone());
     }
     for name in ["USERPROFILE", "APPDATA", "LOCALAPPDATA"] {
-        env.set_opt(name, volatile(name).map(|value| value.data.clone()).or_else(|| core(name)));
+        env.set_opt(name, identity(name));
     }
 
     // 4. User variables: they replace machine variables, except the path variables.
     env.apply_key(&sources.user);
 
-    // 5. Logon-time variables of this user and of this session.
-    env.apply_key(&sources.volatile);
-    env.apply_key(&sources.volatile_session);
+    // 5. The account (measured: CreateEnvironmentBlock looks it up after the user key).
+    for name in ["USERNAME", "USERDOMAIN"] {
+        env.set_opt(name, sources.account.value(name));
+    }
+
+    // 6. Logon-time variables of this user and of this session, except those the account
+    //    defined: a system source wins over `Volatile Environment`.
+    let logon_only = |values: &[RegValue]| -> Vec<RegValue> {
+        values.iter().filter(|value| !sources.account.defines(&value.name)).cloned().collect()
+    };
+    env.apply_key(&logon_only(&sources.volatile));
+    env.apply_key(&logon_only(&sources.volatile_session));
 
     // The machine key carries `USERNAME=SYSTEM` for services. It must never reach a user's
-    // session: unless the user's own keys named the user, fall back or drop it.
+    // session: unless the account or the user's own keys named the user, fall back or drop it.
     let username = fold(&wide("USERNAME"));
-    let user_named = [&sources.user, &sources.volatile, &sources.volatile_session]
-        .into_iter()
-        .flatten()
-        .any(|value| fold(&value.name) == username && !value.data.is_empty());
+    let user_named = sources.account.value("USERNAME").is_some()
+        || [&sources.user, &sources.volatile, &sources.volatile_session]
+            .into_iter()
+            .flatten()
+            .any(|value| fold(&value.name) == username && !value.data.is_empty());
     if !user_named {
         match core("USERNAME") {
             Some(name) => env.set(&wide("USERNAME"), name),
             None => env.remove(&wide("USERNAME")),
         }
     }
-    for name in ["USERDOMAIN", "HOMEDRIVE", "HOMEPATH"] {
-        if env.get(&wide(name)).is_none() {
-            env.set_opt(name, core(name));
+    if env.get(&wide("USERDOMAIN")).is_none() {
+        env.set_opt("USERDOMAIN", core("USERDOMAIN"));
+    }
+
+    // `HOMEDRIVE` and `HOMEPATH` name one directory, so both come from the same source: the
+    // logon's pair, applied in step 6; else the profile directory's; else the calling process's.
+    if volatile("HOMEDRIVE").is_none() || volatile("HOMEPATH").is_none() {
+        let home = sources.account.profile.as_deref().and_then(home_of_profile);
+        if let Some((drive, path)) = home.or_else(|| core("HOMEDRIVE").zip(core("HOMEPATH"))) {
+            env.set(&wide("HOMEDRIVE"), drive);
+            env.set(&wide("HOMEPATH"), path);
         }
     }
 
     env.vars.into_values().collect()
+}
+
+/// `HOMEDRIVE` and `HOMEPATH` for a profile directory, as an interactive logon without a
+/// configured home directory sets them: `C:` and `\Users\ada` for `C:\Users\ada`, `\` for the
+/// root of a drive. `None` for a path that does not start with a drive letter and a colon.
+fn home_of_profile(profile: &[u16]) -> Option<(Wide, Wide)> {
+    let drive = drive_of(profile)?;
+    let path = &profile[2..];
+    match path.first() {
+        None => Some((drive, wide("\\"))),
+        Some(&first) if first == u16::from(b'\\') => Some((drive, path.to_vec())),
+        Some(_) => None,
+    }
 }
 
 /// The environment under construction: case-insensitive names, first spelling kept.
@@ -430,6 +537,7 @@ mod tests {
                 expand_sz("TEMP", r"%USERPROFILE%\AppData\Local\Temp"),
                 sz("OneDrive", r"C:\Users\ada\OneDrive"),
             ],
+            account: account(),
             volatile: vec![
                 sz("LOGONSERVER", r"\\BOX"),
                 sz("USERDOMAIN", "BOX"),
@@ -443,6 +551,38 @@ mod tests {
             volatile_session: vec![sz("SESSIONNAME", "Console"), sz("CLIENTNAME", "")],
             process_core: Vec::new(),
         }
+    }
+
+    /// The token's view of the user of [`sources`].
+    fn account() -> Account {
+        Account {
+            profile: Some(wide(r"C:\Users\ada")),
+            roaming_app_data: Some(wide(r"C:\Users\ada\AppData\Roaming")),
+            local_app_data: Some(wide(r"C:\Users\ada\AppData\Local")),
+            name: Some(wide("ada")),
+            domain: Some(wide("BOX")),
+        }
+    }
+
+    /// [`sources`] as a batch, service, or network logon sees them: no `Volatile Environment`.
+    fn batch_logon() -> Sources {
+        Sources { volatile: Vec::new(), volatile_session: Vec::new(), ..sources() }
+    }
+
+    /// Process values that name another user than the account.
+    fn somebody_else() -> Vec<(Wide, Wide)> {
+        [
+            ("USERPROFILE", r"C:\Users\somebody-else"),
+            ("APPDATA", r"C:\Users\somebody-else\AppData\Roaming"),
+            ("LOCALAPPDATA", r"C:\Users\somebody-else\AppData\Local"),
+            ("USERNAME", "somebody-else"),
+            ("USERDOMAIN", "ELSEWHERE"),
+            ("HOMEDRIVE", "Z:"),
+            ("HOMEPATH", r"\elsewhere"),
+        ]
+        .iter()
+        .map(|(name, value)| (wide(name), wide(value)))
+        .collect()
     }
 
     fn no_short(_: &[u16]) -> Option<Wide> {
@@ -595,26 +735,145 @@ mod tests {
     }
 
     #[test]
-    fn machine_username_never_leaks_when_the_logon_keys_are_missing() {
-        let mut src = sources();
-        src.volatile = Vec::new();
-        src.volatile_session = Vec::new();
+    fn machine_username_never_leaks_when_no_source_names_the_user() {
+        let mut src = batch_logon();
+        src.account = Account::default();
         let vars = built(&src);
         assert_eq!(value(&vars, "USERNAME"), None, "SYSTEM must not be reported as the user");
         assert_eq!(value(&vars, "USERPROFILE"), None);
+        assert_eq!(value(&vars, "HOMEDRIVE"), None);
 
         src.process_core = vec![
             (wide("USERNAME"), wide("ada")),
             (wide("USERPROFILE"), wide(r"C:\Users\ada")),
             (wide("HOMEDRIVE"), wide("C:")),
+            (wide("HOMEPATH"), wide(r"\Users\ada")),
             (wide("SystemRoot"), wide(r"D:\ignored")),
         ];
         let vars = built(&src);
         assert_eq!(value(&vars, "USERNAME"), Some("ada"));
         assert_eq!(value(&vars, "USERPROFILE"), Some(r"C:\Users\ada"));
         assert_eq!(value(&vars, "HOMEDRIVE"), Some("C:"));
+        assert_eq!(value(&vars, "HOMEPATH"), Some(r"\Users\ada"));
         assert_eq!(value(&vars, "TEMP"), Some(r"C:\Users\ada\AppData\Local\Temp"));
         assert_eq!(value(&vars, "SystemRoot"), Some(r"C:\WINDOWS"), "the system source wins");
+    }
+
+    #[test]
+    fn the_account_defines_the_identity_without_a_volatile_environment() {
+        let mut src = batch_logon();
+        src.user.push(expand_sz("WHO", "%USERNAME%|%USERPROFILE%|%APPDATA%|%LOCALAPPDATA%"));
+        let vars = built(&src);
+        assert_eq!(value(&vars, "USERPROFILE"), Some(r"C:\Users\ada"));
+        assert_eq!(value(&vars, "APPDATA"), Some(r"C:\Users\ada\AppData\Roaming"));
+        assert_eq!(value(&vars, "LOCALAPPDATA"), Some(r"C:\Users\ada\AppData\Local"));
+        assert_eq!(value(&vars, "USERNAME"), Some("ada"));
+        assert_eq!(value(&vars, "USERDOMAIN"), Some("BOX"));
+        assert_eq!(value(&vars, "HOMEDRIVE"), Some("C:"), "from the profile directory");
+        assert_eq!(value(&vars, "HOMEPATH"), Some(r"\Users\ada"), "from the profile directory");
+        assert_eq!(value(&vars, "TEMP"), Some(r"C:\Users\ada\AppData\Local\Temp"));
+        assert_eq!(
+            value(&vars, "WHO"),
+            Some(r"SYSTEM|C:\Users\ada|C:\Users\ada\AppData\Roaming|C:\Users\ada\AppData\Local"),
+            "the profile folders are defined for the user key, the account name is not yet"
+        );
+        for name in ["LOGONSERVER", "SESSIONNAME"] {
+            assert_eq!(value(&vars, name), None, "{name} exists only for an interactive logon");
+        }
+    }
+
+    #[test]
+    fn the_account_wins_over_the_volatile_environment_and_the_calling_process() {
+        let mut src = sources();
+        src.volatile = vec![
+            sz("USERPROFILE", r"C:\Users\stale"),
+            sz("APPDATA", r"C:\Users\stale\AppData\Roaming"),
+            sz("LOCALAPPDATA", r"C:\Users\stale\AppData\Local"),
+            sz("USERNAME", "stale"),
+            sz("USERDOMAIN", "STALE"),
+            sz("LOGONSERVER", r"\\BOX"),
+        ];
+        src.user.push(expand_sz("HOMEBIN", r"%USERPROFILE%\bin"));
+        src.process_core = somebody_else();
+        let vars = built(&src);
+        assert_eq!(value(&vars, "USERPROFILE"), Some(r"C:\Users\ada"));
+        assert_eq!(value(&vars, "APPDATA"), Some(r"C:\Users\ada\AppData\Roaming"));
+        assert_eq!(value(&vars, "LOCALAPPDATA"), Some(r"C:\Users\ada\AppData\Local"));
+        assert_eq!(value(&vars, "USERNAME"), Some("ada"));
+        assert_eq!(value(&vars, "USERDOMAIN"), Some("BOX"));
+        assert_eq!(value(&vars, "HOMEBIN"), Some(r"C:\Users\ada\bin"));
+        assert_eq!(value(&vars, "HOMEDRIVE"), Some("C:"));
+        assert_eq!(value(&vars, "HOMEPATH"), Some(r"\Users\ada"));
+        assert_eq!(value(&vars, "LOGONSERVER"), Some(r"\\BOX"), "what only the logon knows stays");
+    }
+
+    #[test]
+    fn the_volatile_environment_stands_in_for_an_account_call_that_failed() {
+        let mut src = sources();
+        src.account = Account { profile: Some(wide(r"C:\Users\ada")), ..Account::default() };
+        src.process_core = somebody_else();
+        let vars = built(&src);
+        assert_eq!(value(&vars, "USERPROFILE"), Some(r"C:\Users\ada"));
+        assert_eq!(value(&vars, "APPDATA"), Some(r"C:\Users\ada\AppData\Roaming"));
+        assert_eq!(value(&vars, "LOCALAPPDATA"), Some(r"C:\Users\ada\AppData\Local"));
+        assert_eq!(value(&vars, "USERNAME"), Some("ada"));
+        assert_eq!(value(&vars, "USERDOMAIN"), Some("BOX"));
+
+        src.volatile = Vec::new();
+        let vars = built(&src);
+        assert_eq!(value(&vars, "USERPROFILE"), Some(r"C:\Users\ada"));
+        assert_eq!(value(&vars, "APPDATA"), Some(r"C:\Users\somebody-else\AppData\Roaming"));
+        assert_eq!(value(&vars, "USERNAME"), Some("somebody-else"), "the last resort");
+        assert_eq!(value(&vars, "HOMEPATH"), Some(r"\Users\ada"), "the profile comes first");
+    }
+
+    #[test]
+    fn home_drive_and_path_come_together_from_one_source() {
+        // A configured home directory: the logon's pair wins over the profile directory.
+        let mut src = sources();
+        src.volatile.retain(|value| !is_any_of(&value.name, &["HOMEDRIVE", "HOMEPATH"]));
+        src.volatile.extend([
+            sz("HOMEDRIVE", "H:"),
+            sz("HOMEPATH", r"\"),
+            sz("HOMESHARE", r"\\s\ada"),
+        ]);
+        src.process_core = somebody_else();
+        let vars = built(&src);
+        assert_eq!(value(&vars, "HOMEDRIVE"), Some("H:"));
+        assert_eq!(value(&vars, "HOMEPATH"), Some(r"\"));
+        assert_eq!(value(&vars, "HOMESHARE"), Some(r"\\s\ada"));
+
+        // Half a pair is not mixed with another source's other half.
+        src.volatile.retain(|value| !is_any_of(&value.name, &["HOMEPATH"]));
+        let vars = built(&src);
+        assert_eq!(value(&vars, "HOMEDRIVE"), Some("C:"));
+        assert_eq!(value(&vars, "HOMEPATH"), Some(r"\Users\ada"));
+
+        // Without a profile directory: the calling process's pair, and only a whole one.
+        src.account.profile = None;
+        let vars = built(&src);
+        assert_eq!(value(&vars, "HOMEDRIVE"), Some("Z:"));
+        assert_eq!(value(&vars, "HOMEPATH"), Some(r"\elsewhere"));
+        src.process_core.retain(|(name, _)| !is_any_of(name, &["HOMEPATH"]));
+        let vars = built(&src);
+        assert_eq!(value(&vars, "HOMEDRIVE"), Some("H:"), "the logon's half, nothing added");
+        assert_eq!(value(&vars, "HOMEPATH"), None);
+    }
+
+    #[test]
+    fn home_of_a_profile_is_split_after_the_drive() {
+        let home = |profile: &str| {
+            home_of_profile(&wide(profile)).map(|(drive, path)| {
+                (String::from_utf16_lossy(&drive), String::from_utf16_lossy(&path))
+            })
+        };
+        assert_eq!(home(r"C:\Users\ada"), Some(("C:".into(), r"\Users\ada".into())));
+        assert_eq!(home(r"D:\"), Some(("D:".into(), r"\".into())));
+        assert_eq!(home("D:"), Some(("D:".into(), r"\".into())));
+        assert_eq!(home(r"\\server\share\ada"), None);
+        assert_eq!(home(r"\\?\C:\Users\ada"), None);
+        assert_eq!(home(r"C:Users\ada"), None);
+        assert_eq!(home(""), None);
     }
 
     #[test]

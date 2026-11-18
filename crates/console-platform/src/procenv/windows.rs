@@ -1,23 +1,36 @@
-//! Reads the registry and system directories that define a Windows login environment
-//! (spec §6.6). The rules that combine them live in `regenv.rs`.
+//! Reads the registry, system directories, and the calling process's token that define a
+//! Windows login environment (spec §6.7). The rules that combine them live in `regenv.rs`.
 
 use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
 use windows::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, WIN32_ERROR,
+    ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE, WIN32_ERROR,
+};
+use windows::Win32::Security::{
+    LookupAccountSidW, PSID, SID_NAME_USE, TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_QUERY,
 };
 use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, REG_EXPAND_SZ, REG_SZ,
     REG_VALUE_TYPE, RegCloseKey, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW,
 };
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
-use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::Win32::UI::Shell::{
+    FOLDERID_LocalAppData, FOLDERID_RoamingAppData, GetUserProfileDirectoryW, KF_FLAG_DONT_VERIFY,
+    SHGetKnownFolderPath,
+};
+use windows::core::{GUID, PCWSTR, PWSTR};
 
-use super::regenv::{self, CORE_NAMES, RegKind, RegValue, Sources, Wide, wide};
+use super::regenv::{
+    self, Account, CORE_NAMES, MAX_VALUE_UNITS, RegKind, RegValue, Sources, Wide, wide,
+};
 use super::{EnvBlock, EnvError, NameCase};
+use crate::dirs::win::UserSid;
 
 const MACHINE_ENVIRONMENT: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
 const USER_ENVIRONMENT: &str = "Environment";
@@ -101,6 +114,7 @@ fn read_sources() -> Result<Sources, EnvError> {
         program_files,
         machine,
         user,
+        account: read_account(),
         volatile: optional_values(VOLATILE_ENVIRONMENT),
         volatile_session,
         process_core: CORE_NAMES
@@ -302,6 +316,152 @@ fn current_session_id() -> Option<u32> {
     // SAFETY: `session` is a valid out-pointer; the process id is this process's own.
     unsafe { ProcessIdToSessionId(std::process::id(), &mut session) }.ok()?;
     Some(session)
+}
+
+/// The user this process runs as, from its token: the sources of the identity variables that
+/// exist for every logon type (see `regenv`, "Where the identity variables come from"). A call
+/// that fails leaves its field empty and is logged without any value.
+fn read_account() -> Account {
+    let mut account = Account::default();
+    match process_token() {
+        Ok(token) => {
+            let token = HANDLE(token.as_raw_handle());
+            account.profile = profile_directory(token);
+            account.roaming_app_data = known_folder(&FOLDERID_RoamingAppData, token);
+            account.local_app_data = known_folder(&FOLDERID_LocalAppData, token);
+        }
+        Err(error) => {
+            tracing::warn!(%error, "process token unreadable; profile folders from other sources");
+        }
+    }
+    match UserSid::current() {
+        Ok(sid) => {
+            if let Some((name, domain)) = account_name(sid.as_psid()) {
+                account.name = Some(name);
+                account.domain = Some(domain);
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, "process user unreadable; account name from other sources");
+        }
+    }
+    account
+}
+
+/// This process's token, with the access `SHGetKnownFolderPath` documents for a token it is
+/// given (query, impersonate, duplicate). The process's own user is always granted that.
+fn process_token() -> windows::core::Result<OwnedHandle> {
+    let mut token = HANDLE::default();
+    // SAFETY: `GetCurrentProcess` returns a pseudo-handle that is always valid, and `token` is a
+    // valid out-pointer.
+    unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_QUERY | TOKEN_IMPERSONATE | TOKEN_DUPLICATE,
+            &mut token,
+        )
+    }?;
+    // SAFETY: `OpenProcessToken` succeeded, so `token` is an open handle that nothing else owns.
+    Ok(unsafe { OwnedHandle::from_raw_handle(token.0) })
+}
+
+/// The profile directory of the token's user (`GetUserProfileDirectoryW`, which reads the
+/// machine's profile list, not the environment): `USERPROFILE`.
+fn profile_directory(token: HANDLE) -> Option<Wide> {
+    let mut len = 0u32;
+    // SAFETY: a size query without a buffer: `len` is a valid out-pointer that receives the size
+    // needed, terminator included, and `token` is an open token with TOKEN_QUERY. The call
+    // fails with ERROR_INSUFFICIENT_BUFFER by design, so its result is ignored.
+    let _ = unsafe { GetUserProfileDirectoryW(token, None, &mut len) };
+    if len == 0 || len as usize > MAX_VALUE_UNITS {
+        tracing::warn!(units = len, "GetUserProfileDirectoryW reported no usable size");
+        return None;
+    }
+    let mut buffer = vec![0u16; len as usize];
+    // SAFETY: `buffer` is writable for `len` UTF-16 units, the size passed in `len`; `len` is a
+    // valid in/out pointer; `token` is as above.
+    let result =
+        unsafe { GetUserProfileDirectoryW(token, Some(PWSTR(buffer.as_mut_ptr())), &mut len) };
+    if let Err(error) = result {
+        tracing::warn!(%error, "GetUserProfileDirectoryW failed");
+        return None;
+    }
+    let end = buffer.iter().position(|unit| *unit == 0).unwrap_or(buffer.len());
+    buffer.truncate(end);
+    (!buffer.is_empty()).then_some(buffer)
+}
+
+/// A known folder of the token's user (`SHGetKnownFolderPath`). Its existence is not checked
+/// (`KF_FLAG_DONT_VERIFY`): the environment names the folder whether or not it exists at this
+/// moment, and a folder redirected to an unreachable share costs a spawn no wait.
+fn known_folder(id: &GUID, token: HANDLE) -> Option<Wide> {
+    // SAFETY: `id` refers to a live GUID; `token` is an open token with TOKEN_QUERY,
+    // TOKEN_IMPERSONATE and TOKEN_DUPLICATE, the access the function documents for a token.
+    let path = match unsafe { SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY, Some(token)) } {
+        Ok(path) => path,
+        Err(error) => {
+            tracing::warn!(%error, "SHGetKnownFolderPath failed");
+            return None;
+        }
+    };
+    // SAFETY: on success `path` is a NUL-terminated UTF-16 string, valid until it is freed
+    // below.
+    let folder = unsafe { path.as_wide() }.to_vec();
+    // SAFETY: `path` was allocated by `SHGetKnownFolderPath` with the COM task allocator and
+    // belongs to the caller; it is freed exactly once, here, and not used afterwards.
+    unsafe { CoTaskMemFree(Some(path.0.cast_const().cast())) };
+    (!folder.is_empty() && folder.len() <= MAX_VALUE_UNITS).then_some(folder)
+}
+
+/// The account name and domain of `sid` (`LookupAccountSidW` on this computer): `USERNAME` and
+/// `USERDOMAIN`. The domain of a local account is the computer's name.
+fn account_name(sid: PSID) -> Option<(Wide, Wide)> {
+    let (mut name_len, mut domain_len) = (0u32, 0u32);
+    let mut kind = SID_NAME_USE::default();
+    // SAFETY: a size query without buffers: the lengths and `kind` are valid out-pointers that
+    // receive the sizes needed, terminators included; `sid` is valid while the caller's
+    // `UserSid` lives. The call fails with ERROR_INSUFFICIENT_BUFFER by design, so its result
+    // is ignored.
+    let _ = unsafe {
+        LookupAccountSidW(
+            PCWSTR::null(),
+            sid,
+            None,
+            &mut name_len,
+            None,
+            &mut domain_len,
+            &mut kind,
+        )
+    };
+    let usable = |len: u32| len > 1 && len as usize <= MAX_VALUE_UNITS;
+    if !usable(name_len) || !usable(domain_len) {
+        tracing::warn!(name_len, domain_len, "LookupAccountSidW reported no usable size");
+        return None;
+    }
+    let mut name = vec![0u16; name_len as usize];
+    let mut domain = vec![0u16; domain_len as usize];
+    // SAFETY: `name` and `domain` are writable for the lengths passed in `name_len` and
+    // `domain_len` (UTF-16 units); the lengths and `kind` are valid in/out pointers; `sid` is
+    // as above.
+    let result = unsafe {
+        LookupAccountSidW(
+            PCWSTR::null(),
+            sid,
+            Some(PWSTR(name.as_mut_ptr())),
+            &mut name_len,
+            Some(PWSTR(domain.as_mut_ptr())),
+            &mut domain_len,
+            &mut kind,
+        )
+    };
+    if let Err(error) = result {
+        tracing::warn!(%error, "LookupAccountSidW failed");
+        return None;
+    }
+    // On success the lengths count the characters written, without the terminator.
+    name.truncate(name_len as usize);
+    domain.truncate(domain_len as usize);
+    (!name.is_empty() && !domain.is_empty()).then_some((name, domain))
 }
 
 /// The short (8.3) form of an existing path; `None` if the path does not exist or the call
