@@ -1,6 +1,6 @@
 # Console — status
 
-Spec: `docs/spec/Console_Specification_v2.0.md`. Rules for workers: `docs/progress/wp/COMMON.md`.
+Spec: `docs/spec/Console_Specification_v2.1.md`. Rules for workers: `docs/progress/wp/COMMON.md`.
 History of the earlier architecture (spec v1.2): `docs/progress/archive-v1/` (removed at M0 exit).
 
 ## Paused 2026-11-16 evening (human's request) — resume here
