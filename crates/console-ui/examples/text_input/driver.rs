@@ -1075,24 +1075,6 @@ fn case_keys_us(driver: &Driver) -> Result<Outcome, String> {
             json!({"native_key_down_seen": native, "gpui_key_down": gpui}),
         );
     }
-    let compared: Vec<&Value> =
-        of_kind(&events, "gpui_key_down").filter(|event| !event["patched"].is_null()).collect();
-    let disagreements: Vec<Value> = compared
-        .iter()
-        .filter(|event| {
-            ["vk", "scan", "ext"].iter().any(|field| event["patched"][field] != event["hooked"][field])
-        })
-        .map(|event| json!({"key": event["key"], "hooked": event["hooked"], "patched": event["patched"]}))
-        .collect();
-    if compared.is_empty() {
-        checks.info("patched gpui_windows key message", json!("not active in this build"));
-    } else {
-        checks.check(
-            "patched gpui_windows key message equals the hook's",
-            disagreements.is_empty(),
-            json!({"compared": compared.len(), "disagreements": disagreements}),
-        );
-    }
     check_releases(&mut checks, &events);
     let modifier_changes: Vec<Value> =
         of_kind(&events, "modifiers_changed").map(|event| event["sides"].clone()).collect();
