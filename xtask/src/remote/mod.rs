@@ -41,7 +41,7 @@ mod config;
 mod fresh;
 mod lease;
 mod pins;
-mod prices;
+pub(crate) mod prices;
 mod run;
 mod scripts;
 mod setup;

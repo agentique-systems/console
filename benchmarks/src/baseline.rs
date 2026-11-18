@@ -1,4 +1,4 @@
-//! Storing baselines (spec §2.4: "Each platform has its own stored baseline on fixed
+//! Storing baselines (spec §1.5: "Each platform has its own stored baseline on fixed
 //! reference hardware").
 //!
 //! A benchmark run only ever writes result files outside the repository. Turning a run into
@@ -141,7 +141,7 @@ fn checked(path: &Path, name: &str, conditions: MachineConditions) -> Result<Ben
 }
 
 /// Stores every result in `run_dir` as the baseline of the same name in `baseline_dir`,
-/// stamped with `conditions` (spec §2.4).
+/// stamped with `conditions` (spec §1.5).
 ///
 /// Nothing is written unless every result is acceptable (see the module documentation).
 /// Fails with an I/O error when `run_dir` cannot be listed, when it is the baseline

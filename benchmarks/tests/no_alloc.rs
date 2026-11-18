@@ -1,6 +1,6 @@
 //! `LatencyRecorder::record` must not allocate (WP M0-08 brief: "fixed capacity, no
 //! allocation while recording"): an allocation inside a measured loop would add its own
-//! latency to the samples the spec §2.4 gates are judged on.
+//! latency to the samples the spec §1.5 gates are judged on.
 //!
 //! The check counts allocator calls made by the test thread. It has its own test binary
 //! because it installs a global allocator.

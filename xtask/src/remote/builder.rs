@@ -155,6 +155,24 @@ pub struct Launch<'a> {
     /// Try spot offers first (runs, whose interruption costs one retry), or launch on demand
     /// only (bakes, whose interruption loses up to an hour of work).
     pub spot: bool,
+    /// Launch only this instance type (the reference builder of `cargo xtask bench`; one of
+    /// [`prices::candidates`]); `None`: the cheapest eligible type.
+    pub instance_type: Option<&'a str>,
+}
+
+/// The offers of `instance_type` (every zone it is offered in, cheapest first as in `offers`),
+/// or all of them when no type is asked for. Fails when the type is not eligible (for example
+/// below the memory floor), because a reference builder never falls back to another type.
+pub fn restrict_to_type(
+    offers: Vec<Offer>,
+    instance_type: Option<&str>,
+) -> Result<Vec<Offer>, String> {
+    let Some(wanted) = instance_type else { return Ok(offers) };
+    let chosen: Vec<Offer> = offers.into_iter().filter(|offer| offer.itype == wanted).collect();
+    if chosen.is_empty() {
+        return Err(format!("{wanted} is not offered or not eligible for this run"));
+    }
+    Ok(chosen)
 }
 
 /// The offers a launch tries in order, each with spot (true) or on demand: with `spot`, the
@@ -338,7 +356,8 @@ fn launch_counted(ctx: &Ctx, infra: &Infra, launch: &Launch<'_>) -> anyhow::Resu
     check_capacity(running, ctx.max_builders).map_err(anyhow::Error::msg)?;
     budget::guard(ctx)?;
     let rows = prices::table(ctx, launch.os, launch.gpui, &infra.zones())?;
-    let offers = prices::eligible(&rows);
+    let offers = restrict_to_type(prices::eligible(&rows), launch.instance_type)
+        .map_err(anyhow::Error::msg)?;
     let Some(best) = offers.first() else {
         bail!("no eligible instance type for {}", launch.os.name());
     };
@@ -536,6 +555,16 @@ pub fn retire(ctx: &Ctx, id: &str) -> anyhow::Result<()> {
 /// [`scripts::BUILDER_FULL`]).
 pub fn reports_full(output: &str) -> bool {
     output.lines().any(|line| line.trim_start().starts_with(scripts::BUILDER_FULL))
+}
+
+/// The reason a job's output gives for losing its builder to a spot interruption (see
+/// [`scripts::BUILDER_LOST`]), if it gives one. A run could print the line itself; that costs
+/// it no more than one retry on a new builder.
+pub fn reports_lost(output: &str) -> Option<String> {
+    output
+        .lines()
+        .find_map(|line| line.trim_start().strip_prefix(scripts::BUILDER_LOST))
+        .map(|rest| rest.trim().to_string())
 }
 
 /// Sends `script` through SSM; returns the command ID.
@@ -838,6 +867,7 @@ pub fn launch_command(ctx: &Ctx, args: LaunchArgs) -> anyhow::Result<()> {
         reusable: args.os.reuses_builders(),
         desktop: false,
         spot: true,
+        instance_type: None,
     };
     let started = Instant::now();
     let builder = launch(ctx, &infra, &launch_spec)?;
@@ -881,6 +911,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_reference_type_keeps_only_its_offers_and_never_falls_back() {
+        let offers = vec![
+            Offer { itype: "c7g.4xlarge".into(), zone: "z-a".into(), ..offer() },
+            Offer { itype: "m7g.4xlarge".into(), zone: "z-a".into(), ..offer() },
+            Offer { itype: "c7g.4xlarge".into(), zone: "z-b".into(), ..offer() },
+        ];
+        let all = restrict_to_type(offers.clone(), None).unwrap();
+        assert_eq!(all.len(), 3);
+        let only = restrict_to_type(offers.clone(), Some("c7g.4xlarge")).unwrap();
+        assert_eq!(only.iter().map(|o| o.zone.as_str()).collect::<Vec<_>>(), ["z-a", "z-b"]);
+        assert!(only.iter().all(|o| o.itype == "c7g.4xlarge"));
+        let error = restrict_to_type(offers, Some("c8g.4xlarge")).unwrap_err();
+        assert!(error.contains("c8g.4xlarge"), "{error}");
+    }
+
     fn launch_spec(image: &ami::Image, reusable: bool) -> Launch<'_> {
         Launch {
             os: Os::LinuxArm64,
@@ -891,6 +937,7 @@ mod tests {
             reusable,
             desktop: false,
             spot: true,
+            instance_type: None,
         }
     }
 
@@ -1072,6 +1119,20 @@ mod tests {
         );
         assert!(reports_full(&full));
         assert!(!reports_full("== cargo exited with 0\nnote: builder full of tests\n"));
+    }
+
+    #[test]
+    fn a_job_that_reports_a_spot_interruption_lost_its_builder() {
+        let lost = format!(
+            "error: the job stopped without an exit code (result 0x00041306)\n{} spot interruption \
+             {{\"action\":\"terminate\",\"time\":\"2026-11-18T18:41:44Z\"}}\n",
+            scripts::BUILDER_LOST
+        );
+        assert_eq!(
+            reports_lost(&lost).as_deref(),
+            Some("spot interruption {\"action\":\"terminate\",\"time\":\"2026-11-18T18:41:44Z\"}")
+        );
+        assert_eq!(reports_lost("error: test run failed\n== cargo exited with 100\n"), None);
     }
 
     #[test]

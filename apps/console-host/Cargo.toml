@@ -27,6 +27,8 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
+# The driver and the result format of the benchmark under `benches/` (spec §1.5).
+console-benchmarks = { path = "../../benchmarks" }
 # The daemon side of the host protocol (`consoled::hosts`) is the tests' daemon. Tests only: the
 # host never depends on the daemon (spec §14.2).
 consoled.workspace = true
@@ -47,6 +49,12 @@ harness = false
 name = "load"
 harness = false
 required-features = ["load-tests"]
+
+# M-04: Console's share of a keystroke through a session host (`cargo xtask bench`, spec §1.5).
+# Its own `main` plays the kernel role the test daemon starts.
+[[bench]]
+name = "m04"
+harness = false
 
 [lints]
 workspace = true

@@ -1,6 +1,6 @@
 [package]
 name = "console-benchmarks"
-description = "Benchmarks for the spec §2.4 metrics (M-01..M-09)."
+description = "Benchmarks and the regression gate for the spec §1.5 metrics."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,32 +13,24 @@ build = "build.rs"
 # hand criterion's arguments to libtest.
 bench = false
 
-# Regression gate for CI (spec §2.4): exits non-zero when a metric regresses beyond the threshold.
+# Regression gate for CI (spec §1.5): exits non-zero when a metric regresses beyond the threshold.
 [[bin]]
 name = "bench-compare"
 path = "src/bin/bench_compare.rs"
 bench = false
 test = false
 
-# Criterion: encode/decode cost per message and MB/s (spec §6.5, §20 question 5).
+# The benchmarks of this package under the driver of `suite` (spec §1.5): the C-2.0 codec and
+# the local endpoint. `cargo xtask bench` runs this target together with the targets of the
+# crates that own the other measurements.
 [[bench]]
-name = "codec"
-harness = false
-
-# LatencyRecorder: p50/p95/p99 against the M-03 budget; writes result and baseline files.
-[[bench]]
-name = "codec_p95"
-harness = false
-
-# LatencyRecorder: the local endpoint itself (round trips, connect + handshake, streams)
-# against the M-03 and M-05 budgets; writes result files.
-[[bench]]
-name = "ipc_roundtrip"
+name = "suite"
 harness = false
 
 [dependencies]
 bytes.workspace = true
-# The transport under measurement in `ipc` (WP M0-12).
+console-domain.workspace = true
+# The transport under measurement in `endpoint`.
 console-platform.workspace = true
 console-protocol.workspace = true
 prost.workspace = true
@@ -50,7 +42,6 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "rt", "rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
-criterion.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
 

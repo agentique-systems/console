@@ -1,4 +1,4 @@
-//! Checks on a set of results taken together (spec §2.4: a gate judges one run against the
+//! Checks on a set of results taken together (spec §1.5: a gate judges one run against the
 //! stored baselines of one platform).
 //!
 //! [`compare()`](crate::compare()) judges one result against one baseline. That is not

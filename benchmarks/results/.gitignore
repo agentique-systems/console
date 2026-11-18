@@ -1,0 +1,3 @@
+# Results of `cargo xtask bench` (benchmarks/results/<os>/); stored baselines are in baselines/.
+*
+!.gitignore

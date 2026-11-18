@@ -1,0 +1,81 @@
+{
+  "schema_version": 2,
+  "metric": "M-07.ipc.connect",
+  "unit": "ns/connect",
+  "direction": "lower_is_better",
+  "gate": "p95",
+  "batch": 1,
+  "summary": {
+    "count": 300,
+    "min": 90314.0,
+    "p50": 106629.0,
+    "p95": 124893.0,
+    "p99": 178491.0,
+    "max": 212013.0,
+    "mean": 108634.71
+  },
+  "repeats": [
+    {
+      "count": 300,
+      "min": 90425.0,
+      "p50": 105800.0,
+      "p95": 126195.0,
+      "p99": 152490.0,
+      "max": 168695.0,
+      "mean": 107403.03666666667
+    },
+    {
+      "count": 300,
+      "min": 90314.0,
+      "p50": 106629.0,
+      "p95": 124893.0,
+      "p99": 178491.0,
+      "max": 212013.0,
+      "mean": 108634.71
+    },
+    {
+      "count": 300,
+      "min": 91180.0,
+      "p50": 105765.0,
+      "p95": 120428.0,
+      "p99": 143940.0,
+      "max": 244522.0,
+      "mean": 107554.25
+    }
+  ],
+  "conditions": {
+    "client": "blocking (overlapped I/O on Windows)",
+    "excludes": "PTY, VT parsing, rendering, a second process, the hand-off to the UI thread, daemon work between request and reply",
+    "gating": "informational (spread 17.6 % over 3 runs)",
+    "operation": "connect + Hello -> HelloAck on a new connection",
+    "repeats": "3",
+    "samples": "300 per repeat, 1 operation per sample",
+    "selection": "summary = the repeat with the median P95 (upper median if even)",
+    "timer": "std::time::Instant",
+    "topology": "one process: client on the calling thread, stand-in daemon on a Tokio multi-thread runtime with 2 workers",
+    "transport": "console_platform::ipc (named pipe on Windows, Unix domain socket elsewhere), FrameCodec (prost), 4-byte length prefix",
+    "warmup": "30"
+  },
+  "machine_conditions": "quiet",
+  "run_id": "bench-1795032739",
+  "machine": {
+    "os": "Ubuntu 24.04.5 LTS",
+    "os_build": "7.0.0-1017-aws",
+    "arch": "aarch64",
+    "cpu_model": "CPU implementer 0x41, part 0xd40, variant 0x1, revision 1",
+    "logical_cores": 16,
+    "ram_bytes": 33013035008,
+    "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
+    "target": "aarch64-unknown-linux-gnu",
+    "profile": "release",
+    "opt_level": "3",
+    "debug_assertions": false,
+    "git_commit": "e95f2cdf87b159fa0d103384b35f090b38d02885",
+    "git_dirty": false,
+    "realtime_av": null,
+    "display_hz": null,
+    "process_priority": "nice 0",
+    "cpu_load_percent": 56,
+    "codegen_units": "profile default"
+  }
+}

@@ -1,0 +1,81 @@
+{
+  "schema_version": 2,
+  "metric": "M-07.ipc.connect",
+  "unit": "ns/connect",
+  "direction": "lower_is_better",
+  "gate": "p95",
+  "batch": 1,
+  "summary": {
+    "count": 300,
+    "min": 69100.0,
+    "p50": 74700.0,
+    "p95": 87000.0,
+    "p99": 103700.0,
+    "max": 122800.0,
+    "mean": 76625.33333333333
+  },
+  "repeats": [
+    {
+      "count": 300,
+      "min": 70600.0,
+      "p50": 76300.0,
+      "p95": 88600.0,
+      "p99": 102600.0,
+      "max": 128900.0,
+      "mean": 77726.33333333333
+    },
+    {
+      "count": 300,
+      "min": 69600.0,
+      "p50": 76100.0,
+      "p95": 86900.0,
+      "p99": 124300.0,
+      "max": 158300.0,
+      "mean": 77850.33333333333
+    },
+    {
+      "count": 300,
+      "min": 69100.0,
+      "p50": 74700.0,
+      "p95": 87000.0,
+      "p99": 103700.0,
+      "max": 122800.0,
+      "mean": 76625.33333333333
+    }
+  ],
+  "conditions": {
+    "client": "blocking (overlapped I/O on Windows)",
+    "excludes": "PTY, VT parsing, rendering, a second process, the hand-off to the UI thread, daemon work between request and reply",
+    "gating": "informational (spread 7.4 % over 3 runs)",
+    "operation": "connect + Hello -> HelloAck on a new connection",
+    "repeats": "3",
+    "samples": "300 per repeat, 1 operation per sample",
+    "selection": "summary = the repeat with the median P95 (upper median if even)",
+    "timer": "std::time::Instant",
+    "topology": "one process: client on the calling thread, stand-in daemon on a Tokio multi-thread runtime with 2 workers",
+    "transport": "console_platform::ipc (named pipe on Windows, Unix domain socket elsewhere), FrameCodec (prost), 4-byte length prefix",
+    "warmup": "30"
+  },
+  "machine_conditions": "quiet",
+  "run_id": "bench-1795030507",
+  "machine": {
+    "os": "Microsoft Windows Server 2025 Datacenter",
+    "os_build": "10.0.26100.33822",
+    "arch": "x86_64",
+    "cpu_model": "Intel(R) Xeon(R) Platinum 8488C",
+    "logical_cores": 8,
+    "ram_bytes": 16773066752,
+    "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
+    "target": "x86_64-pc-windows-msvc",
+    "profile": "release",
+    "opt_level": "3",
+    "debug_assertions": false,
+    "git_commit": "25ca508b401a42c241e486d3d080e2dc9742f74e",
+    "git_dirty": false,
+    "realtime_av": true,
+    "display_hz": 1,
+    "process_priority": "BelowNormal",
+    "cpu_load_percent": null,
+    "codegen_units": "profile default"
+  }
+}

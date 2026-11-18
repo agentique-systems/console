@@ -1,0 +1,80 @@
+{
+  "schema_version": 2,
+  "metric": "M-05.pwsh",
+  "unit": "ns",
+  "direction": "lower_is_better",
+  "gate": "p95",
+  "batch": 1,
+  "summary": {
+    "count": 100,
+    "min": 359811.0,
+    "p50": 424851.0,
+    "p95": 565782.0,
+    "p99": 2168187.0,
+    "max": 2188952.0,
+    "mean": 483776.25
+  },
+  "repeats": [
+    {
+      "count": 100,
+      "min": 359244.0,
+      "p50": 439212.0,
+      "p95": 595474.0,
+      "p99": 2192926.0,
+      "max": 2328462.0,
+      "mean": 504743.86
+    },
+    {
+      "count": 100,
+      "min": 359811.0,
+      "p50": 424851.0,
+      "p95": 565782.0,
+      "p99": 2168187.0,
+      "max": 2188952.0,
+      "mean": 483776.25
+    },
+    {
+      "count": 100,
+      "min": 323604.0,
+      "p50": 365881.0,
+      "p95": 427288.0,
+      "p99": 2112242.0,
+      "max": 2112773.0,
+      "mean": 436446.06
+    }
+  ],
+  "conditions": {
+    "dataset": "`Write-Output 'm05'` submitted to an idle Full-level kernel",
+    "excludes": "program time, the daemon, the session host, rendering",
+    "gating": "informational (spread 20.6 % over 3 runs)",
+    "pty_backend": "pinned",
+    "repeats": "3",
+    "samples": "100 per repeat after 10 untimed runs",
+    "selection": "summary = the repeat with the median P95 (upper median if even)",
+    "session": "hermetic home and startup file, one session, runs back to back",
+    "shell": "PowerShell 7",
+    "timer": "std::time::Instant in the harness, write to the channel to start marker"
+  },
+  "machine_conditions": "quiet",
+  "run_id": "bench-1795032739",
+  "machine": {
+    "os": "Ubuntu 24.04.5 LTS",
+    "os_build": "7.0.0-1017-aws",
+    "arch": "aarch64",
+    "cpu_model": "CPU implementer 0x41, part 0xd40, variant 0x1, revision 1",
+    "logical_cores": 16,
+    "ram_bytes": 33013035008,
+    "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
+    "target": "aarch64-unknown-linux-gnu",
+    "profile": "release",
+    "opt_level": "3",
+    "debug_assertions": false,
+    "git_commit": "e95f2cdf87b159fa0d103384b35f090b38d02885",
+    "git_dirty": false,
+    "realtime_av": null,
+    "display_hz": null,
+    "process_priority": "nice 0",
+    "cpu_load_percent": 35,
+    "codegen_units": "profile default"
+  }
+}

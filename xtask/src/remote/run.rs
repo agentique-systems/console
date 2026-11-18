@@ -20,7 +20,7 @@ use std::collections::hash_map::RandomState;
 use std::ffi::OsStr;
 use std::fs;
 use std::hash::{BuildHasher, Hasher};
-use std::io::Write as _;
+use std::io::{Seek as _, Write as _};
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -71,8 +71,9 @@ pub struct Args {
     #[arg(long)]
     direct_nextest: bool,
     /// With `--direct-nextest`: one `cargo` command to run first, as a single string split at
-    /// whitespace (`--prepare "xtask vt"` builds libghostty-vt for `--features ghostty`). The
-    /// run ends with its status if it fails. The timeout bounds both commands together.
+    /// whitespace (for example `--prepare "xtask vt"`, which on a builder finds the image's
+    /// libghostty-vt and builds nothing). The run ends with its status if it fails. The timeout
+    /// bounds both commands together.
     #[arg(
         long,
         value_name = "CARGO ARGS",
@@ -80,6 +81,15 @@ pub struct Args {
         allow_hyphen_values = true
     )]
     prepare: Option<String>,
+    /// The builder serves this run alone and is terminated after it, also on Windows, where
+    /// builders are otherwise reused: nothing else runs on it while the command measures.
+    #[arg(long, conflicts_with = "desktop")]
+    exclusive: bool,
+    /// Launch exactly this instance type, never another (the reference builder of
+    /// `cargo xtask bench`; one of `remote prices`' candidates for the OS). Needs
+    /// `--exclusive`: a shared builder is never a reference.
+    #[arg(long, value_name = "TYPE", requires = "exclusive")]
+    instance_type: Option<String>,
     /// Arguments of `cargo` (or of `cargo-nextest`) on the builder, after `--`.
     #[arg(last = true, required = true, value_name = "CARGO ARGS")]
     cargo_args: Vec<String>,
@@ -101,6 +111,15 @@ impl Args {
     fn check(&self) -> Result<(), String> {
         if self.desktop && !self.os.is_windows() {
             return Err("--desktop needs --os windows".into());
+        }
+        if let Some(itype) = &self.instance_type
+            && !prices::candidates(self.os).contains(&itype.as_str())
+        {
+            return Err(format!(
+                "--instance-type {itype}: not a candidate for {} ({})",
+                self.os.name(),
+                prices::candidates(self.os).join(", ")
+            ));
         }
         scripts::check_args(self.os, &self.cargo_args)?;
         if self.direct_nextest && self.cargo_args.first().map(String::as_str) != Some("nextest") {
@@ -218,7 +237,26 @@ pub fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     for attempt in 1..=2 {
         let (builder, held, ready) =
             acquire(ctx, &infra, &image, &args, &purpose, &run_id, &store, ttl, attempt == 1)?;
+        log.flush()?;
+        let attempt_from = log.stream_position()?;
         let outcome = execute(ctx, &args, &builder, &run_id, timeout_secs, &mut log);
+        // A job whose spot builder AWS reclaims says so (the shutdown ends its build); SSM may
+        // still deliver the job's own failure before the instance is gone. Such a run is
+        // retried like one whose builder vanished, and the builder takes no later run.
+        let outcome = match outcome {
+            Ok((Outcome::Finished { status, code }, secs)) if status != "Success" => {
+                match lost_in(&mut log, &dir.join("log.txt"), attempt_from) {
+                    Some(reason) => {
+                        if let Err(error) = builder::retire(ctx, &builder.id) {
+                            eprintln!("warning: retiring {} failed: {error:#}", builder.id);
+                        }
+                        Ok((Outcome::Lost(reason), secs))
+                    }
+                    None => Ok((Outcome::Finished { status, code }, secs)),
+                }
+            }
+            other => other,
+        };
         // The lease goes back only when the command is known to be over; otherwise it expires
         // by itself, so no other run can take the builder while the command may still run.
         if outcome.as_ref().is_ok_and(|(o, _)| o.releases_lease())
@@ -316,6 +354,14 @@ pub fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     Ok(code)
 }
 
+/// The spot interruption an attempt's output (from `from` in the run log) reports, if any.
+fn lost_in(log: &mut fs::File, path: &Path, from: u64) -> Option<String> {
+    log.flush().ok()?;
+    let bytes = fs::read(path).ok()?;
+    let attempt = bytes.get(usize::try_from(from).ok()?..)?;
+    builder::reports_lost(&String::from_utf8_lossy(attempt))
+}
+
 /// The run's exit code: the job's `exit-code` result file (it holds cargo's true status, which
 /// SSM may only see remapped: 194 and 3010 would make SSM reboot the builder), else SSM's
 /// response code; -1 (the script did not run to an end, for example a timeout) becomes 1.
@@ -336,9 +382,9 @@ fn ssm_timeout_secs(command_secs: u64) -> u64 {
 
 /// A builder that serves this run alone and is terminated after it: every Linux builder, and
 /// the builder of an `--as-system` run (a SYSTEM run can change what later runs execute, so no
-/// later run uses its builder).
+/// later run uses its builder), and the builder of an `--exclusive` run.
 fn exclusive(args: &Args) -> bool {
-    !args.os.reuses_builders() || args.as_system
+    !args.os.reuses_builders() || args.as_system || args.exclusive
 }
 
 /// A builder with a held lease; `Some(boot-to-ready)` when it was launched for this run.
@@ -375,6 +421,7 @@ fn acquire(
         reusable: !exclusive(args),
         desktop: args.desktop,
         spot: true,
+        instance_type: args.instance_type.as_deref(),
     };
     let requested = Instant::now();
     let new = builder::launch(ctx, infra, &launch)?;
@@ -456,6 +503,31 @@ mod tests {
     struct Cli {
         #[command(flatten)]
         args: Args,
+    }
+
+    #[test]
+    fn a_reference_builder_is_exclusive_and_one_of_the_candidates() {
+        let parse = |extra: &[&str]| {
+            let mut words = vec!["run", "--os", "windows"];
+            words.extend_from_slice(extra);
+            words.extend_from_slice(&["--", "bench"]);
+            Cli::try_parse_from(words).map(|cli| cli.args)
+        };
+        // Windows builders are shared unless the run asks for its own.
+        assert!(!exclusive(&parse(&[]).unwrap()));
+        let reference = parse(&["--exclusive", "--instance-type", "c7i.2xlarge"]).unwrap();
+        assert!(exclusive(&reference));
+        assert!(reference.check().is_ok());
+        assert_eq!(reference.instance_type.as_deref(), Some("c7i.2xlarge"));
+        // A type needs --exclusive, and must be a candidate of the OS: no arbitrary
+        // (expensive) types.
+        assert!(parse(&["--instance-type", "c7i.2xlarge"]).is_err());
+        // A desktop builder is reusable, so a desktop run cannot be exclusive.
+        assert!(parse(&["--exclusive", "--desktop"]).is_err());
+        let other = parse(&["--exclusive", "--instance-type", "c7g.4xlarge"]).unwrap();
+        assert!(other.check().is_err());
+        let huge = parse(&["--exclusive", "--instance-type", "c7i.48xlarge"]).unwrap();
+        assert!(huge.check().is_err());
     }
 
     #[test]

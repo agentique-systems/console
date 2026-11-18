@@ -1,0 +1,81 @@
+{
+  "schema_version": 2,
+  "metric": "vt.throughput.plain",
+  "unit": "MiB/s",
+  "direction": "higher_is_better",
+  "gate": "p50",
+  "batch": 1,
+  "summary": {
+    "count": 5,
+    "min": 55.73912901528815,
+    "p50": 55.926947236089305,
+    "p95": 56.32449370313688,
+    "p99": 56.32449370313688,
+    "max": 56.32449370313688,
+    "mean": 55.97448533187929
+  },
+  "repeats": [
+    {
+      "count": 5,
+      "min": 52.64143792574473,
+      "p50": 55.56703784764024,
+      "p95": 55.74826658219746,
+      "p99": 55.74826658219746,
+      "max": 55.74826658219746,
+      "mean": 54.99503696138337
+    },
+    {
+      "count": 5,
+      "min": 55.73912901528815,
+      "p50": 55.926947236089305,
+      "p95": 56.32449370313688,
+      "p99": 56.32449370313688,
+      "max": 56.32449370313688,
+      "mean": 55.97448533187929
+    },
+    {
+      "count": 5,
+      "min": 55.70839790078381,
+      "p50": 56.125080484771246,
+      "p95": 56.17311013980623,
+      "p99": 56.17311013980623,
+      "max": 56.17311013980623,
+      "mean": 56.05294819447893
+    }
+  ],
+  "conditions": {
+    "backend": "console_terminal::alacritty::AlacrittyScreen",
+    "dataset": "plain text lines: 78-column printable lines, CR LF, 80x24; 32 MiB",
+    "excludes": "the PTY, the daemon, rendering",
+    "gating": "informational (spread 19.4 % over 3 runs)",
+    "includes": "feed, output lines and replies taken after every feed, final flush",
+    "output_lines": "419431",
+    "repeats": "3",
+    "samples": "5 per repeat, one pass over the dataset each",
+    "selection": "summary = the repeat with the median P50 (upper median if even)",
+    "timer": "std::time::Instant, per pass",
+    "writes": "64 KiB, as a session host feeds them"
+  },
+  "machine_conditions": "quiet",
+  "run_id": "bench-1795030507",
+  "machine": {
+    "os": "Microsoft Windows Server 2025 Datacenter",
+    "os_build": "10.0.26100.33822",
+    "arch": "x86_64",
+    "cpu_model": "Intel(R) Xeon(R) Platinum 8488C",
+    "logical_cores": 8,
+    "ram_bytes": 16773066752,
+    "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
+    "target": "x86_64-pc-windows-msvc",
+    "profile": "release",
+    "opt_level": "3",
+    "debug_assertions": false,
+    "git_commit": "25ca508b401a42c241e486d3d080e2dc9742f74e",
+    "git_dirty": false,
+    "realtime_av": true,
+    "display_hz": 1,
+    "process_priority": "BelowNormal",
+    "cpu_load_percent": null,
+    "codegen_units": "profile default"
+  }
+}
