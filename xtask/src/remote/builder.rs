@@ -5,13 +5,20 @@
 //! counting the live builders (pending, running, stopping, stopped) until the new instance
 //! shows in that count, so two launches cannot both pass the limit. A lock left by a process
 //! that died frees itself after ten minutes; launches meanwhile wait up to three minutes, then
-//! fail. A launch first checks the builder limit (`max_builders`, default 6) and the budget. It
-//! always sets: shutdown behaviour `terminate`; IMDSv2 required, with instance tags readable
-//! from metadata; a gp3 root volume deleted on termination and no other volume; the
-//! `console-builder` security group (no inbound rules) in a default subnet; the builder
-//! instance profile; no key pair; user data that installs the guard (lifetime and idle check,
-//! [`scripts`]); and tags on the instance, its volume, its network interface, and (for spot)
-//! its spot request.
+//! fail. Because a lock can expire while a slow launch still holds it, every launch counts
+//! again once its instance shows in the count: if the count is then above the limit, another
+//! launch got past the expired lock, and this launch terminates its own instance and fails (of
+//! two overlapping launches, the one that counts last sees both instances). A launch first
+//! checks the builder limit (`max_builders`, default 6) and the budget. It always sets:
+//! shutdown behaviour `terminate`; IMDSv2 required, with instance tags readable from metadata;
+//! a gp3 root volume deleted on termination and no other volume; the `console-builder`
+//! security group (no inbound rules) in a default subnet; the builder instance profile; no key
+//! pair; user data that installs the guard (lifetime and idle check, [`scripts`]) and, on a
+//! desktop builder, the auto-logon; and tags on the instance, its volume, its network
+//! interface, and (for spot) its spot request.
+//!
+//! A desktop builder restarts once after its first boot to log its standard user on;
+//! [`wait_desktop`] waits until that session exists before the first run is sent.
 //!
 //! [`follow`] survives transient AWS errors. When it cannot reach AWS for
 //! [`FOLLOW_GIVE_UP`] in a row, it cancels the command and reports the run abandoned; the
@@ -61,6 +68,8 @@ pub struct Builder {
     pub image: String,
     /// `ConsoleReuse=yes`: other runs may share it.
     pub reusable: bool,
+    /// `ConsoleDesktop=yes`: a desktop builder (takes only `--desktop` runs).
+    pub desktop: bool,
 }
 
 /// Parses the instances of `describe-instances` output.
@@ -83,6 +92,7 @@ pub fn parse_instances(value: &Value) -> Vec<Builder> {
                 memory_gib: tag(i, tags::MEMORY_KEY).and_then(|m| m.parse().ok()).unwrap_or(0),
                 image: str_at(i, "/ImageId").unwrap_or("").to_string(),
                 reusable: tag(i, tags::REUSE_KEY) == Some("yes"),
+                desktop: tag(i, tags::DESKTOP_KEY) == Some("yes"),
             })
         })
         .collect()
@@ -100,12 +110,14 @@ pub fn list(ctx: &Ctx, states: &str) -> anyhow::Result<Vec<Builder>> {
     Ok(parse_instances(&value))
 }
 
-/// Running builders of `os` that may take a run: marked shareable (`ConsoleReuse=yes`),
+/// Running builders of `os` that may take a run: marked shareable (`ConsoleReuse=yes`), of the
+/// run's kind (a desktop run takes only desktop builders, any other run never takes one),
 /// launched from the current `image` (so a new image takes effect at once), not an image bake,
 /// enough memory, and at least `min_remaining` seconds before their lifetime ends. Newest first.
 pub fn warm(
     builders: &[Builder],
     os: Os,
+    desktop: bool,
     image: &str,
     floor_gib: u64,
     now: u64,
@@ -114,6 +126,7 @@ pub fn warm(
     let mut warm: Vec<Builder> = builders
         .iter()
         .filter(|b| b.state == "running" && b.os == Some(os) && b.reusable && b.purpose != "ami")
+        .filter(|b| b.desktop == desktop)
         .filter(|b| b.image == image && b.memory_gib >= floor_gib)
         .filter(|b| b.expires_at.is_some_and(|e| e >= now + min_remaining))
         .cloned()
@@ -136,6 +149,9 @@ pub struct Launch<'a> {
     pub lifetime_minutes: u32,
     /// Other runs may share it (`ConsoleReuse=yes`).
     pub reusable: bool,
+    /// A Windows desktop builder (`ConsoleDesktop=yes`): its user data also sets up the
+    /// auto-logon of the standard user and restarts it once.
+    pub desktop: bool,
 }
 
 /// `Ok` when one more builder may start next to `running` live ones.
@@ -164,7 +180,8 @@ pub fn run_instances_request(
     let tags = Tags::new(launch.purpose, Some(expires))
         .with(tags::OS_KEY, launch.os.name())
         .with(tags::MEMORY_KEY, &offer.memory_gib.to_string())
-        .with(tags::REUSE_KEY, if launch.reusable { "yes" } else { "no" });
+        .with(tags::REUSE_KEY, if launch.reusable { "yes" } else { "no" })
+        .with(tags::DESKTOP_KEY, if launch.desktop { "yes" } else { "no" });
     let mut resources = vec!["instance", "volume", "network-interface"];
     if spot {
         resources.push("spot-instances-request");
@@ -238,29 +255,60 @@ fn take_launch_lock(
 
 /// Launches one builder under the launch lock: builder limit, budget guard, instance choice,
 /// spot on up to [`SPOT_ATTEMPTS`] offers, then on-demand on the best offer. The lock is given
-/// back once the new instance shows in the count the next launch makes.
+/// back once the new instance shows in the count the next launch makes; that count is checked
+/// against the limit once more (see the module documentation).
 pub fn launch(ctx: &Ctx, infra: &Infra, launch: &Launch<'_>) -> anyhow::Result<Builder> {
     let store = S3Store::new(&ctx.aws, ctx.bucket());
     let holder = format!("launch-{}-{}", std::process::id(), clock::now());
     let lock = take_launch_lock(&store, &holder, LAUNCH_LOCK_WAIT)?;
-    let result = launch_counted(ctx, infra, launch);
-    if let Ok(builder) = &result {
-        let started = Instant::now();
-        let counted = |list: anyhow::Result<Vec<Builder>>| {
-            list.is_ok_and(|list| list.iter().any(|b| b.id == builder.id))
-        };
-        while !counted(list(ctx, CAP_STATES)) {
-            if started.elapsed() > Duration::from_secs(60) {
-                eprintln!("warning: {} does not show in the builder count yet", builder.id);
-                break;
+    let result = launch_counted(ctx, infra, launch).and_then(|builder| {
+        let live = count_with(ctx, &builder.id);
+        match check_count_after_launch(live, ctx.max_builders) {
+            Ok(()) => Ok(builder),
+            Err(reason) => {
+                if let Err(error) = terminate(ctx, std::slice::from_ref(&builder.id)) {
+                    eprintln!("warning: terminating {} failed: {error:#}", builder.id);
+                }
+                bail!("{reason}; terminated {}", builder.id)
             }
-            std::thread::sleep(Duration::from_secs(3));
         }
-    }
+    });
     if let Err(error) = lease::release(&store, &lock) {
         eprintln!("warning: releasing the launch lock failed (it expires by itself): {error:#}");
     }
     result
+}
+
+/// The number of live builders once `id` shows among them (waiting up to a minute for it); if
+/// it never shows, the last count plus one, so that it is never undercounted.
+fn count_with(ctx: &Ctx, id: &str) -> usize {
+    let started = Instant::now();
+    let mut last = 0;
+    loop {
+        if let Ok(live) = list(ctx, CAP_STATES) {
+            if live.iter().any(|b| b.id == id) {
+                return live.len();
+            }
+            last = live.len();
+        }
+        if started.elapsed() > Duration::from_secs(60) {
+            eprintln!("warning: {id} does not show in the builder count yet");
+            return last + 1;
+        }
+        std::thread::sleep(Duration::from_secs(3));
+    }
+}
+
+/// `Ok` when `live` builders, the new one included, are within the limit. Above it, another
+/// launch got past an expired launch lock, and the new builder must go.
+pub fn check_count_after_launch(live: usize, max_builders: u32) -> Result<(), String> {
+    if live > max_builders as usize {
+        return Err(format!(
+            "{live} Console builders exist after this launch, more than the limit of \
+             {max_builders} (another launch ran at the same time)"
+        ));
+    }
+    Ok(())
 }
 
 fn launch_counted(ctx: &Ctx, infra: &Infra, launch: &Launch<'_>) -> anyhow::Result<Builder> {
@@ -272,7 +320,7 @@ fn launch_counted(ctx: &Ctx, infra: &Infra, launch: &Launch<'_>) -> anyhow::Resu
     let Some(best) = offers.first() else {
         bail!("no eligible instance type for {}", launch.os.name());
     };
-    let user_data = ArgFile::new(&scripts::user_data(launch.os))?;
+    let user_data = ArgFile::new(&scripts::user_data(launch.os, launch.desktop))?;
     let mut attempts: Vec<(&Offer, bool)> =
         offers.iter().take(SPOT_ATTEMPTS).map(|o| (o, true)).collect();
     attempts.push((best, false));
@@ -339,6 +387,7 @@ fn launch_counted(ctx: &Ctx, infra: &Infra, launch: &Launch<'_>) -> anyhow::Resu
                     memory_gib: offer.memory_gib,
                     image: launch.image.id.clone(),
                     reusable: launch.reusable,
+                    desktop: launch.desktop,
                 });
             }
             Err(Some(error)) if error.kind == ErrorKind::Capacity => {
@@ -384,6 +433,54 @@ pub fn wait_online(ctx: &Ctx, id: &str, timeout: Duration) -> anyhow::Result<Dur
             bail!("{id}: SSM not online after {} s", timeout.as_secs());
         }
         std::thread::sleep(Duration::from_secs(10));
+    }
+}
+
+/// How long a new desktop builder may take from SSM's first contact to its user's desktop
+/// session (the restart for the auto-logon, the logon, the first start of the shell).
+const DESKTOP_WAIT: Duration = Duration::from_secs(15 * 60);
+
+/// SSM's execution timeout of one desktop probe; the probe itself waits two minutes.
+const DESKTOP_PROBE_SECS: u64 = 4 * 60;
+
+/// Waits until the standard user of a new desktop builder is logged on to its desktop. The
+/// builder restarts once after its first boot, and SSM may report it online before that, so a
+/// probe can be cut off by the restart: probes are sent again until one finds the session or
+/// [`DESKTOP_WAIT`] has passed.
+pub fn wait_desktop(ctx: &Ctx, builder: &Builder) -> anyhow::Result<Duration> {
+    let started = Instant::now();
+    let script = scripts::desktop_probe();
+    loop {
+        wait_online(ctx, &builder.id, DESKTOP_WAIT)?;
+        let command = send(
+            ctx,
+            builder,
+            Os::Windows,
+            &script,
+            DESKTOP_PROBE_SECS,
+            "console remote desktop probe",
+        )?;
+        match follow(ctx, builder, &command, &mut std::io::sink())? {
+            Outcome::Finished { status, code } if status == "Success" && code == 0 => {
+                return Ok(started.elapsed());
+            }
+            // The probe's status for a failed auto-logon setup (its output says why).
+            Outcome::Finished { code: 2, .. } => {
+                bail!("{}: the auto-logon setup of the desktop builder failed", builder.id)
+            }
+            Outcome::Lost(reason) => bail!("desktop builder {} lost: {reason}", builder.id),
+            other => {
+                if started.elapsed() > DESKTOP_WAIT {
+                    bail!(
+                        "{}: no desktop session after {} minutes ({other:?})",
+                        builder.id,
+                        DESKTOP_WAIT.as_secs() / 60
+                    );
+                }
+                println!("desktop: not ready yet ({other:?}); probing again");
+                std::thread::sleep(Duration::from_secs(15));
+            }
+        }
     }
 }
 
@@ -705,6 +802,7 @@ pub fn launch_command(ctx: &Ctx, args: LaunchArgs) -> anyhow::Result<()> {
         lifetime_minutes: args.lifetime,
         // A pre-warmed Windows builder is there to be shared.
         reusable: args.os.reuses_builders(),
+        desktop: false,
     };
     let started = Instant::now();
     let builder = launch(ctx, &infra, &launch_spec)?;
@@ -756,6 +854,7 @@ mod tests {
             purpose: "M0-03",
             lifetime_minutes: 10,
             reusable,
+            desktop: false,
         }
     }
 
@@ -786,6 +885,7 @@ mod tests {
             r#"{"Key":"ConsoleOs","Value":"linux-arm64"}"#,
             r#"{"Key":"ConsoleMemGiB","Value":"32"}"#,
             r#"{"Key":"ConsoleReuse","Value":"no"}"#,
+            r#"{"Key":"ConsoleDesktop","Value":"no"}"#,
         ] {
             assert!(tags.contains(needle), "{needle} in {tags}");
         }
@@ -794,7 +894,28 @@ mod tests {
         assert_eq!(on_demand["TagSpecifications"].as_array().unwrap().len(), 3);
         let shared =
             run_instances_request(&launch_spec(&image, true), &offer(), "s", "g", "r", false, 0);
-        assert!(shared["TagSpecifications"][0]["Tags"].to_string().contains(r#""Value":"yes""#));
+        assert!(
+            shared["TagSpecifications"][0]["Tags"]
+                .to_string()
+                .contains(r#"{"Key":"ConsoleReuse","Value":"yes"}"#)
+        );
+        let desktop = Launch { desktop: true, ..launch_spec(&image, true) };
+        let desktop = run_instances_request(&desktop, &offer(), "s", "g", "r", false, 0);
+        assert!(
+            desktop["TagSpecifications"][0]["Tags"]
+                .to_string()
+                .contains(r#"{"Key":"ConsoleDesktop","Value":"yes"}"#)
+        );
+    }
+
+    #[test]
+    fn a_launch_that_finds_the_limit_exceeded_afterwards_withdraws() {
+        // The new builder is counted: six of six is fine, seven of six means another launch
+        // got past an expired lock.
+        assert!(check_count_after_launch(6, 6).is_ok());
+        assert!(check_count_after_launch(1, 6).is_ok());
+        let refused = check_count_after_launch(7, 6).unwrap_err();
+        assert!(refused.contains("more than the limit of 6"), "{refused}");
     }
 
     #[test]
@@ -822,15 +943,18 @@ mod tests {
             memory_gib: gib,
             image: "ami-current".into(),
             reusable: true,
+            desktop: false,
         }
     }
 
     #[test]
-    fn warm_builders_must_be_shareable_and_match_the_os_image_floor_and_lifetime() {
+    fn warm_builders_must_be_shareable_and_match_the_os_kind_image_floor_and_lifetime() {
         let mut outdated = builder("outdated", Os::Windows, "builder", 60, 20_000, 32);
         outdated.image = "ami-older".into();
         let mut exclusive = builder("exclusive", Os::Windows, "builder", 70, 20_000, 32);
         exclusive.reusable = false;
+        let mut desktop = builder("desktop", Os::Windows, "builder", 80, 20_000, 32);
+        desktop.desktop = true;
         let all = vec![
             builder("old", Os::Windows, "builder", 10, 20_000, 16),
             builder("new", Os::Windows, "M1-02", 20, 20_000, 32),
@@ -839,13 +963,16 @@ mod tests {
             builder("dying", Os::Windows, "builder", 50, 1_000, 32),
             outdated,
             exclusive,
+            desktop,
         ];
         let ids = |list: Vec<Builder>| list.into_iter().map(|b| b.id).collect::<Vec<_>>();
         let image = "ami-current";
-        assert_eq!(ids(warm(&all, Os::Windows, image, 16, 0, 3600)), ["new", "old"]);
-        assert_eq!(ids(warm(&all, Os::Windows, image, 32, 0, 3600)), ["new"]);
-        assert!(warm(&all, Os::Windows, image, 16, 17_000, 3600).is_empty());
-        assert_eq!(ids(warm(&all, Os::Windows, "ami-older", 16, 0, 3600)), ["outdated"]);
+        assert_eq!(ids(warm(&all, Os::Windows, false, image, 16, 0, 3600)), ["new", "old"]);
+        assert_eq!(ids(warm(&all, Os::Windows, false, image, 32, 0, 3600)), ["new"]);
+        assert!(warm(&all, Os::Windows, false, image, 16, 17_000, 3600).is_empty());
+        assert_eq!(ids(warm(&all, Os::Windows, false, "ami-older", 16, 0, 3600)), ["outdated"]);
+        // A desktop run takes only a desktop builder, and no other run takes one.
+        assert_eq!(ids(warm(&all, Os::Windows, true, image, 16, 0, 3600)), ["desktop"]);
     }
 
     #[test]
@@ -858,7 +985,8 @@ mod tests {
                       {"Key": "ConsoleOs", "Value": "linux-arm64"},
                       {"Key": "ExpiresAt", "Value": "2026-11-15T22:04:05Z"},
                       {"Key": "ConsoleMemGiB", "Value": "32"},
-                      {"Key": "ConsoleReuse", "Value": "yes"}]},
+                      {"Key": "ConsoleReuse", "Value": "yes"},
+                      {"Key": "ConsoleDesktop", "Value": "yes"}]},
             {"InstanceId": "i-theirs", "State": {"Name": "running"}, "Tags": []}
         ]}]});
         let parsed = parse_instances(&value);
@@ -868,6 +996,7 @@ mod tests {
             (b.id.as_str(), b.spot, b.os, b.memory_gib, b.reusable, b.image.as_str()),
             ("i-ours", true, Some(Os::LinuxArm64), 32, true, "ami-1")
         );
+        assert!(b.desktop);
         assert_eq!(b.expires_at, Some(b.launched_at + 3 * 3600));
     }
 

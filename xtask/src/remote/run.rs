@@ -9,6 +9,11 @@
 //! Linux builders, and the builder of an `--as-system` run, serve one run and are terminated
 //! after it; other Windows builders stay warm until their idle check or lifetime ends them.
 //! The process exits with cargo's true status, read from the job's `exit-code` result file.
+//!
+//! `--desktop` runs the command in the interactive desktop session of a Windows desktop
+//! builder (one run at a time per builder, which only desktop runs share), so that windows,
+//! input methods, UI Automation, and screenshots work; the job saves screenshots of that
+//! desktop in `screenshots/` of the results.
 
 use std::collections::hash_map::RandomState;
 use std::ffi::OsStr;
@@ -41,8 +46,13 @@ pub struct Args {
     gpui: bool,
     /// Run as SYSTEM (Windows) or root (Linux) instead of the builder's standard user. Only for
     /// image or setup steps; tests and builds run as the standard user.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "desktop")]
     as_system: bool,
+    /// Windows: run in the standard user's interactive desktop session on a desktop builder
+    /// (GUI tests: windows, input methods, UI Automation). Results include screenshots of the
+    /// desktop (`screenshots/`). Applies the GPUI memory floor.
+    #[arg(long)]
+    desktop: bool,
     /// Run although the checkout has uncommitted changes (only `HEAD` is sent).
     #[arg(long)]
     allow_dirty: bool,
@@ -88,6 +98,9 @@ impl Args {
     /// Checks the arguments of both commands (see [`scripts::check_args`]); a direct nextest run
     /// starts with `nextest`, the subcommand name `cargo-nextest` expects.
     fn check(&self) -> Result<(), String> {
+        if self.desktop && !self.os.is_windows() {
+            return Err("--desktop needs --os windows".into());
+        }
         scripts::check_args(self.os, &self.cargo_args)?;
         if self.direct_nextest && self.cargo_args.first().map(String::as_str) != Some("nextest") {
             return Err("with --direct-nextest the arguments start with `nextest`".into());
@@ -98,6 +111,17 @@ impl Args {
                 .map_err(|error| format!("--prepare: {error}"))?;
         }
         Ok(())
+    }
+
+    /// Working-directory slots of the builder: one on a desktop builder (two runs on one
+    /// desktop would take each other's windows and input), else the OS's.
+    fn slots(&self) -> u32 {
+        if self.desktop { 1 } else { self.os.slots() }
+    }
+
+    /// The GPUI memory floor applies with `--gpui` and to every desktop run.
+    fn gpui_floor(&self) -> bool {
+        self.gpui || self.desktop
     }
 }
 
@@ -115,39 +139,19 @@ fn git(root: &Path, args: &[&str]) -> anyhow::Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// Runs `cargo xtask remote run`; returns the exit code for the process.
-pub fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
-    args.check().map_err(anyhow::Error::msg)?;
-    let purpose = args.wp.clone().unwrap_or_else(|| "builder".to_string());
-    if !tags::valid_purpose(&purpose) {
-        bail!("--wp: letters, digits, and '-' only");
-    }
-    if !git(&ctx.root, &["status", "--porcelain"])?.trim().is_empty() {
-        if !args.allow_dirty {
-            bail!("the checkout has uncommitted changes; commit them, or pass --allow-dirty");
-        }
-        eprintln!("warning: uncommitted changes are not sent; the builder gets HEAD only");
-    }
-    let head = git(&ctx.root, &["rev-parse", "--short", "HEAD"])?.trim().to_string();
-    let run_id = new_run_id();
-    let dir = ctx.root.join("target").join("remote").join(&run_id);
-    fs::create_dir_all(&dir)?;
-    let prepare = match &args.prepare {
-        Some(prepare) => format!("cargo {prepare}, then "),
-        None => String::new(),
-    };
-    println!(
-        "run {run_id}: {} at {head}: {prepare}{} {}",
-        args.os.name(),
-        args.program().name(),
-        args.cargo_args.join(" ")
-    );
+/// True when the checkout has uncommitted changes (which never travel to a builder).
+pub fn is_dirty(ctx: &Ctx) -> anyhow::Result<bool> {
+    Ok(!git(&ctx.root, &["status", "--porcelain"])?.trim().is_empty())
+}
 
-    let infra = Infra::lookup(ctx)?;
-    let image = ami::current(ctx, args.os)?.with_context(|| {
-        format!("no image for {0}; run `cargo xtask remote ami build --os {0}`", args.os.name())
-    })?;
+/// The short commit ID of `HEAD`.
+pub fn head(ctx: &Ctx) -> anyhow::Result<String> {
+    Ok(git(&ctx.root, &["rev-parse", "--short", "HEAD"])?.trim().to_string())
+}
 
+/// Bundles `HEAD` into `dir` and uploads it as `bundles/<id>.bundle`; returns the object key
+/// and the bundle's size in bytes. The local bundle is deleted afterwards.
+pub fn upload_bundle(ctx: &Ctx, id: &str, dir: &Path) -> anyhow::Result<(String, u64)> {
     let bundle = dir.join("src.bundle");
     let status = Command::new("git")
         .current_dir(&ctx.root)
@@ -159,16 +163,55 @@ pub fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         bail!("git bundle create failed");
     }
     let size = fs::metadata(&bundle)?.len();
-    let key = format!("s3://{}/bundles/{run_id}.bundle", ctx.bucket());
+    let key = format!("bundles/{id}.bundle");
+    let url = format!("s3://{}/{key}", ctx.bucket());
     let upload: [&OsStr; 5] = [
         OsStr::new("s3"),
         OsStr::new("cp"),
         bundle.as_os_str(),
-        OsStr::new(&key),
+        OsStr::new(&url),
         OsStr::new("--only-show-errors"),
     ];
     ctx.aws.json(upload)?;
     fs::remove_file(&bundle)?;
+    Ok((key, size))
+}
+
+/// Runs `cargo xtask remote run`; returns the exit code for the process.
+pub fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
+    args.check().map_err(anyhow::Error::msg)?;
+    let purpose = args.wp.clone().unwrap_or_else(|| "builder".to_string());
+    if !tags::valid_purpose(&purpose) {
+        bail!("--wp: letters, digits, and '-' only");
+    }
+    if is_dirty(ctx)? {
+        if !args.allow_dirty {
+            bail!("the checkout has uncommitted changes; commit them, or pass --allow-dirty");
+        }
+        eprintln!("warning: uncommitted changes are not sent; the builder gets HEAD only");
+    }
+    let head = head(ctx)?;
+    let run_id = new_run_id();
+    let dir = ctx.root.join("target").join("remote").join(&run_id);
+    fs::create_dir_all(&dir)?;
+    let prepare = match &args.prepare {
+        Some(prepare) => format!("cargo {prepare}, then "),
+        None => String::new(),
+    };
+    println!(
+        "run {run_id}: {}{} at {head}: {prepare}{} {}",
+        args.os.name(),
+        if args.desktop { " desktop" } else { "" },
+        args.program().name(),
+        args.cargo_args.join(" ")
+    );
+
+    let infra = Infra::lookup(ctx)?;
+    let image = ami::current(ctx, args.os)?.with_context(|| {
+        format!("no image for {0}; run `cargo xtask remote ami build --os {0}`", args.os.name())
+    })?;
+
+    let (_, size) = upload_bundle(ctx, &run_id, &dir)?;
     println!("run {run_id}: bundle of HEAD uploaded ({} KiB)", size / 1024);
 
     let store = S3Store::new(&ctx.aws, ctx.bucket());
@@ -241,14 +284,26 @@ pub fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     let junit = dir.join("nextest").join("ci").join("junit.xml");
     let junit_default = dir.join("nextest").join("default").join("junit.xml");
     let junit = [junit, junit_default].into_iter().find(|p| p.is_file());
+    let screenshots = dir.join("screenshots");
+    let shots = fs::read_dir(&screenshots).map_or(0, |entries| {
+        entries
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension() == Some("png".as_ref()))
+            .count()
+    });
     let summary = format!(
         "run {run_id}: {status}, exit code {code}\n\
          builder: {builder_line}\n\
          command: {command_secs} s (whole run {} s)\n\
-         results: {}{}\n",
+         results: {}{}{}\n",
         started.elapsed().as_secs(),
         dir.display(),
-        junit.map(|p| format!("\njunit: {}", p.display())).unwrap_or_default()
+        junit.map(|p| format!("\njunit: {}", p.display())).unwrap_or_default(),
+        if args.desktop {
+            format!("\nscreenshots: {shots} in {}", screenshots.display())
+        } else {
+            String::new()
+        }
     );
     print!("{summary}");
     fs::write(dir.join("summary.txt"), &summary)?;
@@ -296,11 +351,12 @@ fn acquire(
 ) -> anyhow::Result<(Builder, Lease, Option<Duration>)> {
     let os = args.os;
     if !exclusive(args) && allow_reuse {
-        let floor = prices::memory_floor_gib(os, args.gpui, 0);
+        let floor = prices::memory_floor_gib(os, args.gpui_floor(), 0);
         let running = builder::list(ctx, "running")?;
-        for candidate in builder::warm(&running, os, &image.id, floor, clock::now(), ttl) {
+        let warm = builder::warm(&running, os, args.desktop, &image.id, floor, clock::now(), ttl);
+        for candidate in warm {
             if let Some(held) =
-                lease::acquire(store, &candidate.id, os.slots(), run_id, clock::now(), ttl)?
+                lease::acquire(store, &candidate.id, args.slots(), run_id, clock::now(), ttl)?
             {
                 println!(
                     "builder: reusing {} ({}), slot {}",
@@ -312,23 +368,31 @@ fn acquire(
     }
     let launch = Launch {
         os,
-        gpui: args.gpui,
+        gpui: args.gpui_floor(),
         image,
         purpose,
         lifetime_minutes: scripts::MAX_LIFETIME_MINUTES,
         reusable: !exclusive(args),
+        desktop: args.desktop,
     };
     let requested = Instant::now();
     let new = builder::launch(ctx, infra, &launch)?;
-    let held = match lease::acquire(store, &new.id, os.slots(), run_id, clock::now(), ttl) {
+    let held = match lease::acquire(store, &new.id, args.slots(), run_id, clock::now(), ttl) {
         Ok(Some(held)) => held,
         other => {
             terminate_after_failure(ctx, &new.id);
             bail!("no lease on the new builder {}: {other:?}", new.id);
         }
     };
-    match builder::wait_online(ctx, &new.id, Duration::from_secs(20 * 60)) {
-        Ok(_) => Ok((new, held, Some(requested.elapsed()))),
+    let ready = builder::wait_online(ctx, &new.id, Duration::from_secs(20 * 60)).and_then(|_| {
+        if args.desktop {
+            let waited = builder::wait_desktop(ctx, &new)?;
+            println!("builder: desktop session of {} ready after {} s", new.id, waited.as_secs());
+        }
+        Ok(())
+    });
+    match ready {
+        Ok(()) => Ok((new, held, Some(requested.elapsed()))),
         Err(error) => {
             if let Err(release) = lease::release(store, &held) {
                 eprintln!("warning: releasing the lease on {} failed: {release:#}", new.id);
@@ -372,6 +436,7 @@ fn execute(
         cargo_args: &args.cargo_args,
         prepare: &prepare,
         as_system: args.as_system,
+        desktop: args.desktop,
         timeout_minutes: args.timeout,
     });
     let started = Instant::now();
@@ -487,6 +552,24 @@ mod tests {
         ])
         .unwrap();
         assert!(quoted.check().unwrap_err().starts_with("--prepare:"));
+    }
+
+    #[test]
+    fn desktop_runs_are_windows_only_one_per_builder_and_never_system() {
+        let parse = |argv: &[&str]| Cli::try_parse_from(argv).map(|cli| cli.args);
+        let desktop = parse(&["run", "--os", "windows", "--desktop", "--", "test"]).unwrap();
+        assert_eq!(desktop.check(), Ok(()));
+        assert_eq!(desktop.slots(), 1, "two runs on one desktop would share windows and input");
+        assert!(desktop.gpui_floor());
+        assert!(!exclusive(&desktop), "desktop builders are kept warm for desktop runs");
+        let plain = parse(&["run", "--os", "windows", "--", "test"]).unwrap();
+        assert_eq!((plain.slots(), plain.gpui_floor()), (2, false));
+        let linux = parse(&["run", "--os", "linux-arm64", "--desktop", "--", "test"]).unwrap();
+        assert!(linux.check().unwrap_err().contains("--os windows"));
+        assert!(
+            parse(&["run", "--os", "windows", "--desktop", "--as-system", "--", "x"]).is_err(),
+            "a desktop run is always the standard user's"
+        );
     }
 
     #[test]

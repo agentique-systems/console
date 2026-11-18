@@ -1,6 +1,7 @@
-//! The scripts that run on builders: user data (the self-destruct), the job of a run, and the
-//! image bake. Linux scripts are bash, Windows scripts are Windows PowerShell 5.1 (what the SSM
-//! document `AWS-RunPowerShellScript` and EC2Launch run).
+//! The scripts that run on builders: user data (the self-destruct, and the auto-logon of a
+//! desktop builder), the job of a run, the desktop probe, and the image bake. Linux scripts are
+//! bash, Windows scripts are Windows PowerShell 5.1 (what the SSM document
+//! `AWS-RunPowerShellScript` and EC2Launch run).
 //!
 //! Scripts are fixed templates with `@NAME@` placeholders. Every value is quoted for its
 //! language before it is substituted ([`sh_quote`], [`ps_quote`]); the cargo arguments of a run
@@ -16,10 +17,27 @@
 //! | guard, task scripts | `/usr/local/sbin/console-guard` | `C:\console\guard.ps1`, `C:\console\tasks\` |
 //! | working directory of slot `k` | `/var/console/s<k>` | `C:\r\s<k>` |
 //! | Rust | `/opt/rustup`, `/opt/cargo` | `C:\rust\rustup`, `C:\rust\cargo` |
+//! | developer cache (`CONSOLE_DEV_CACHE`) | [`LINUX_DEV_CACHE`] | [`WINDOWS_DEV_CACHE`] |
 //!
 //! The working directory of a slot is the same path in every run, so `sccache` (whose Rust
 //! cache keys include absolute paths) hits across runs; the lease on the slot keeps two runs
 //! out of one directory.
+//!
+//! # What an image holds besides the tools
+//!
+//! The bake clones the checkout's `HEAD` (a bundle, as for a run) and runs, as root/SYSTEM:
+//! `cargo fetch --locked` (the dependency cache, in `CARGO_HOME`), and with `CONSOLE_DEV_CACHE`
+//! set to the image's developer cache, `cargo xtask conpty` (Windows: the pinned ConPTY pair)
+//! and `cargo xtask vt` for the targets of [`vt_targets`] (libghostty-vt, built exactly as on a
+//! developer's PC). Every job sets `CONSOLE_DEV_CACHE` to that directory, so the tests and the
+//! `console-terminal` build script find both where they look on a developer's PC, through the
+//! same lookup; no run builds the library. The cache belongs to root/SYSTEM and is read-only
+//! for the build user, so one run cannot change what the next one links or loads. Windows jobs
+//! also set `CONSOLE_REQUIRE_PINNED_CONPTY=1` (the image has the pair, so a pinned test that
+//! would skip fails instead), and `--direct-nextest` jobs set `CONSOLE_REQUIRE_DETACHMENT=1`.
+//! The Linux images also carry GPUI's build dependencies ([`GPUI_LINUX_PACKAGES`]); the Windows
+//! image carries the input methods and keyboard layouts of [`INPUT_METHODS`] in the standard
+//! user's language list (the IMEs are part of Windows Server; nothing is downloaded for them).
 //!
 //! # Who runs the command
 //!
@@ -41,8 +59,11 @@
 //!   which need no password, are refused with "Access is denied" when SYSTEM registers them for
 //!   another user, with or without the batch right.) With `--as-system` the same script runs as
 //!   a child process instead. No WMI, no token manipulation: Task Scheduler is the standard way
-//!   for a service to start a program as another user. A later work package can give the same
-//!   user an auto-logon desktop session for GUI tests (it then sets a password of its own).
+//!   for a service to start a program as another user.
+//! - **Windows, `--desktop`:** on a desktop builder (below) the task is registered for
+//!   `console-runner` with logon type `Interactive` ("run only when the user is logged on") and
+//!   run level `Limited`: it runs in the user's desktop session with the session's own
+//!   Medium-integrity token and stores no password; desktop runs never set one.
 //!
 //! A run's command is `cargo <args>`, or with `--direct-nextest` `cargo-nextest <args>`
 //! ([`Program`]), optionally after one `cargo` command (`--prepare`). Run directly,
@@ -68,15 +89,45 @@
 //! - `C:\console` (guard, task scripts, markers) and `C:\r` have no inherited permissions:
 //!   SYSTEM and Administrators full control, Users read and execute. Each run grants
 //!   `console-runner` Modify on its own slot and output directories only.
-//! - Each image bake fails if any directory on root's PATH, or on the Windows machine Path, or
-//!   `C:\console`, `C:\console\tasks`, or `C:\r`, is writable by the runner or one of its
-//!   token's groups (a missing directory counts as writable when its nearest existing parent
-//!   is).
+//! - Each image bake fails if any directory on root's PATH, `/var/console`,
+//!   `/var/console/active`, or the Linux developer cache, or on the Windows machine Path, or
+//!   `C:\console`, `C:\console\tasks`, `C:\console\active`, `C:\r`, or the Windows developer
+//!   cache, is owned or writable by the runner or one of its token's groups (an owner can
+//!   always change the permissions; a missing directory counts as writable when its nearest
+//!   existing parent is). Positive controls show that the checks see a writable and a
+//!   runner-owned directory.
 //! - The build's results (JUnit, benchmark JSON) are collected and uploaded by the user's own
 //!   process. Root and SYSTEM upload nothing the user wrote: Linux root uploads only its own
-//!   output directory, Windows SYSTEM reads only `job.log` and `exit-code` of the run, and only
-//!   when they are plain files, not reparse points. Uploads use `--no-follow-symlinks`, and
-//!   trees are deleted with `rm -rf` / `rmdir /s` (neither follows links).
+//!   output directory. Windows SYSTEM reads exactly two files of a run, `job.log` and
+//!   `exit-code`, which it creates itself in the run's output directory before the runner gets
+//!   any access, and reads through handles it opened then and keeps open: the runner may read,
+//!   write, and append them, but cannot delete, rename, re-permission, or own them, nor change
+//!   the output directory's permissions (SYSTEM owns it; the runner owns only the working
+//!   directory, because git refuses a repository the user does not own). Uploads use
+//!   `--no-follow-symlinks`, and trees are deleted with `rm -rf` / `rmdir /s` (neither follows
+//!   links).
+//! - What a run made may lock SYSTEM out (the runner owns its files and can change their
+//!   permissions). When `rmdir /s` leaves something behind, SYSTEM takes the ownership of the
+//!   rest back and grants itself full control, without following links ([`PS_REMOVE_TREE`]),
+//!   and deletes again. Each Windows bake checks this, and the run files' protections, against
+//!   a run that tries to break them.
+//!
+//! # Desktop builders (Windows)
+//!
+//! A builder launched for `remote run --desktop` gets user data that, after installing the
+//! guard, sets up the auto-logon of `console-runner` and restarts the builder once
+//! ([`WINDOWS_DESKTOP_SETUP`]): it generates a random password on the instance, sets it on the
+//! account, and stores it only as the LSA secret `DefaultPassword` (where Winlogon reads the
+//! auto-logon password; LSA secrets are readable only with SYSTEM or administrator rights, not
+//! by `console-runner`), with `AutoAdminLogon=1` and the user name in the Winlogon key. The
+//! password is never printed, logged, written to a file or a registry value, or sent anywhere.
+//! After the restart Winlogon logs the user on to the console session; [`desktop_probe`] waits
+//! for its shell. The builder is disposable like every builder: no inbound access, the guard,
+//! and only desktop runs, one at a time. The image gives the user a desktop fit for GUI tests:
+//! no screen saver (it would lock the session), `ForegroundLockTimeout` 0 (a window may take the
+//! foreground without user input), the display never turns off. A desktop job saves a
+//! screenshot of the desktop every [`SCREENSHOT_EVERY_SECS`] seconds when it changed, at most
+//! [`SCREENSHOT_MAX`], in `screenshots/` of the results.
 //!
 //! # Self-destruct
 //!
@@ -125,6 +176,66 @@ pub const SSM_GRACE_SECS: u64 = 5 * 60;
 /// fails if `runner` can write to any of them; `/opt/cargo/bin` (owned by `runner`) is only in
 /// the PATH of the user's command.
 pub const LINUX_ROOT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// The developer cache of a Linux image (`CONSOLE_DEV_CACHE` of every job): libghostty-vt as
+/// `cargo xtask vt` builds it. Owned by root, read-only for `runner`.
+pub const LINUX_DEV_CACHE: &str = "/opt/console-dev";
+
+/// The developer cache of the Windows image (`CONSOLE_DEV_CACHE` of every job): the pinned
+/// ConPTY pair (`cargo xtask conpty`) and libghostty-vt (`cargo xtask vt`). SYSTEM and
+/// Administrators may change it; `console-runner` may read it.
+pub const WINDOWS_DEV_CACHE: &str = r"C:\console-dev";
+
+/// The libghostty-vt builds an image carries (spec §13.5 targets the builder compiles for).
+pub fn vt_targets(os: Os) -> &'static [&'static str] {
+    match os {
+        Os::LinuxArm64 | Os::LinuxX64 => &["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"],
+        Os::Windows => &["x86_64-pc-windows-msvc"],
+    }
+}
+
+/// GPUI's Linux build dependencies (spec §8.1: the Vulkan renderer, the Wayland and X11
+/// backends, fontconfig and FreeType text): what the pinned GPUI's `-sys` crates link or load.
+/// Checked by building `console-ui` on the image.
+pub const GPUI_LINUX_PACKAGES: &[&str] = &[
+    "libfontconfig-dev",
+    "libfreetype-dev",
+    "libwayland-dev",
+    "libxkbcommon-dev",
+    "libxkbcommon-x11-dev",
+    "libx11-dev",
+    "libx11-xcb-dev",
+    "libxcb1-dev",
+    "libvulkan-dev",
+    "libvulkan1",
+];
+
+/// The input methods and keyboard layouts in `console-runner`'s language list on the Windows
+/// image (Spike I, spec §19.2): (language tag, input method as Windows names it:
+/// `<LANGID>:<KLID>` for a layout, `<LANGID>:{TIP}{profile}` for an IME). English (US) comes
+/// first and stays the display language. German, Polish (Programmers), and Swedish are layouts
+/// with AltGr; Japanese, Simplified Chinese (Pinyin), and Korean are the Microsoft IMEs, which
+/// Windows Server 2025 ships (the bake checks that each one is registered).
+pub const INPUT_METHODS: &[(&str, &str)] = &[
+    ("de-DE", "0407:00000407"),
+    ("pl-PL", "0415:00000415"),
+    ("sv-SE", "041D:0000041D"),
+    ("ja-JP", "0411:{03B5835F-F03C-411B-9CE2-AA23E1171E36}{A76C93D9-5523-4E90-AAFA-4DB112F9AC76}"),
+    (
+        "zh-Hans-CN",
+        "0804:{81D4E9C9-1D3B-41BC-9E6C-4B40BF79E35E}{FA550B04-5AD7-411F-A5AC-CA038EC515D7}",
+    ),
+    ("ko-KR", "0412:{A028AE76-01B1-46C2-99C4-ACD9858AE02F}{B5FE1F02-D5F2-4445-9C03-C568F23C99A1}"),
+];
+
+/// A desktop job saves a screenshot of the desktop this often (seconds), when it changed.
+pub const SCREENSHOT_EVERY_SECS: u32 = 5;
+
+/// The most screenshots one desktop job saves.
+pub const SCREENSHOT_MAX: u32 = 100;
+
+/// How long one desktop probe waits for the user's desktop session (seconds).
+const DESKTOP_PROBE_WAIT_SECS: u32 = 120;
 
 /// The Rust toolchain of `rust-toolchain.toml`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -225,6 +336,13 @@ fn ps_array(items: &[String]) -> String {
     format!("@({})", quoted.join(", "))
 }
 
+/// A PowerShell array literal of two-string arrays (`@(@('a', 'b'), @('c', 'd'))`).
+fn ps_pairs(pairs: &[(&str, &str)]) -> String {
+    let items: Vec<String> =
+        pairs.iter().map(|(a, b)| format!("@({}, {})", ps_quote(a), ps_quote(b))).collect();
+    format!("@({})", items.join(", "))
+}
+
 /// Rejects cargo arguments that cannot be passed to the builder unchanged: none at all, line
 /// breaks or NUL anywhere, and on Windows a double quote (Windows PowerShell 5.1 does not
 /// pass embedded double quotes to native programs intact).
@@ -267,18 +385,38 @@ fn fill(template: &str, values: &[(&str, String)]) -> String {
     out
 }
 
-/// User data: installs the guard (see "Self-destruct" in the module documentation). It holds
-/// no instance-specific value, so an image baked from a builder carries a guard that is correct
-/// for every instance launched from it.
-pub fn user_data(os: Os) -> String {
+/// User data: installs the guard (see "Self-destruct" in the module documentation) and, for a
+/// Windows desktop builder (`desktop`), sets up the auto-logon and restarts once (see "Desktop
+/// builders"). It holds no instance-specific value, so an image baked from a builder carries a
+/// guard that is correct for every instance launched from it. Linux has no desktop builders.
+pub fn user_data(os: Os, desktop: bool) -> String {
+    let desktop_setup = if desktop && os.is_windows() {
+        fill(WINDOWS_DESKTOP_SETUP, &[("NEW_PASSWORD", PS_NEW_PASSWORD.to_string())])
+    } else {
+        String::new()
+    };
     let values = [
         ("FALLBACK_MIN", MAX_LIFETIME_MINUTES.to_string()),
         ("IDLE_MIN", IDLE_MINUTES.to_string()),
         ("IDLE_SECS", (IDLE_MINUTES * 60).to_string()),
         ("MAX_JOB_MIN", MAX_JOB_MINUTES.to_string()),
         ("ROOT_PATH", LINUX_ROOT_PATH.to_string()),
+        ("DESKTOP_SETUP", desktop_setup),
     ];
     fill(if os.is_windows() { WINDOWS_USER_DATA } else { LINUX_USER_DATA }, &values)
+}
+
+/// The desktop probe (SYSTEM, through SSM): exits 0 once `console-runner`'s desktop session
+/// exists (waiting up to two minutes), 1 if it does not exist yet, 2 if the auto-logon setup of
+/// the user data failed (its error is printed).
+pub fn desktop_probe() -> String {
+    fill(
+        WINDOWS_DESKTOP_PROBE,
+        &[
+            ("DESKTOP_SESSION", PS_DESKTOP_SESSION.to_string()),
+            ("WAIT_SECS", DESKTOP_PROBE_WAIT_SECS.to_string()),
+        ],
+    )
 }
 
 /// The program a run's job starts with the user's arguments.
@@ -322,8 +460,16 @@ pub struct Job<'a> {
     pub prepare: &'a [String],
     /// Run as root / SYSTEM instead of the builder's standard user.
     pub as_system: bool,
+    /// Windows: run in the standard user's desktop session (a desktop builder's interactive
+    /// task) and save screenshots of the desktop.
+    pub desktop: bool,
     /// The command timeout; on Windows also the limit of the user's scheduled task.
     pub timeout_minutes: u32,
+}
+
+/// PowerShell's `$true` or `$false`.
+fn ps_bool(value: bool) -> String {
+    if value { "$true" } else { "$false" }.to_string()
 }
 
 /// The job script: fetch the bundle into the slot's fresh clone, ask nextest for JUnit, run
@@ -332,11 +478,13 @@ pub struct Job<'a> {
 pub fn job(job: &Job<'_>) -> String {
     let cache_prefix = format!("cache/{}/", job.os.name());
     let sccache_port = if job.as_system { "4227" } else { "4226" };
+    let direct = job.program == Program::Nextest;
     if job.os.is_windows() {
         let common = [
             ("RUN", ps_quote(job.run_id)),
             ("WORK", ps_quote(&format!(r"C:\r\s{}", job.slot))),
             ("OUT", ps_quote(&format!(r"C:\r\out-{}", job.run_id))),
+            ("DESKTOP", ps_bool(job.desktop)),
         ];
         let mut body_values = common.to_vec();
         body_values.extend([
@@ -344,6 +492,10 @@ pub fn job(job: &Job<'_>) -> String {
             ("REGION", ps_quote(job.region)),
             ("CACHE_PREFIX", ps_quote(&cache_prefix)),
             ("SCCACHE_PORT", ps_quote(sccache_port)),
+            ("DEV_CACHE", ps_quote(WINDOWS_DEV_CACHE)),
+            ("REQUIRE_DETACHMENT", ps_bool(direct)),
+            ("SHOT_EVERY", SCREENSHOT_EVERY_SECS.to_string()),
+            ("SHOT_MAX", SCREENSHOT_MAX.to_string()),
             ("CARGO_ARGS", ps_array(job.cargo_args)),
             ("PREPARE_ARGS", ps_array(job.prepare)),
             ("PROGRAM", ps_quote(job.program.name())),
@@ -352,8 +504,12 @@ pub fn job(job: &Job<'_>) -> String {
         let mut values = common.to_vec();
         values.extend([
             ("SLOT", job.slot.to_string()),
-            ("AS_SYSTEM", if job.as_system { "$true" } else { "$false" }.to_string()),
+            ("AS_SYSTEM", ps_bool(job.as_system)),
             ("TIMEOUT_MIN", job.timeout_minutes.to_string()),
+            ("REMOVE_TREE", PS_REMOVE_TREE.to_string()),
+            ("RUN_FILE", PS_RUN_FILE.to_string()),
+            ("DESKTOP_SESSION", PS_DESKTOP_SESSION.to_string()),
+            ("NEW_PASSWORD", PS_NEW_PASSWORD.to_string()),
             ("BODY", fill(WINDOWS_JOB_BODY, &body_values)),
         ]);
         fill(WINDOWS_JOB, &values)
@@ -361,6 +517,7 @@ pub fn job(job: &Job<'_>) -> String {
         let quoted: Vec<String> = job.cargo_args.iter().map(|a| sh_quote(a)).collect();
         let prepare: Vec<String> = job.prepare.iter().map(|a| sh_quote(a)).collect();
         let as_user = if job.as_system { "" } else { "sudo -u runner -H" };
+        let detachment = if direct { "CONSOLE_REQUIRE_DETACHMENT=1" } else { "" };
         let values = [
             ("RUN", sh_quote(job.run_id)),
             ("BUCKET", sh_quote(job.bucket)),
@@ -370,6 +527,8 @@ pub fn job(job: &Job<'_>) -> String {
             ("WORK", sh_quote(&format!("/var/console/s{}", job.slot))),
             ("AS_USER", as_user.to_string()),
             ("ROOT_PATH", LINUX_ROOT_PATH.to_string()),
+            ("DEV_CACHE", LINUX_DEV_CACHE.to_string()),
+            ("DETACHMENT", detachment.to_string()),
             ("TIMEOUT_SECS", (u64::from(job.timeout_minutes) * 60).to_string()),
             ("CARGO_ARGS", quoted.join(" ")),
             ("PREPARE_ARGS", prepare.join(" ")),
@@ -379,8 +538,22 @@ pub fn job(job: &Job<'_>) -> String {
     }
 }
 
-/// The image bake: installs the pinned tools and leaves the instance ready for `create-image`.
-pub fn bake(os: Os, toolchain: &Toolchain) -> String {
+/// Where a bake gets the checkout it builds the image's libraries from.
+pub struct Source<'a> {
+    /// Project bucket.
+    pub bucket: &'a str,
+    /// Region of the bucket.
+    pub region: &'a str,
+    /// Object key of the bundle of `HEAD` (`bundles/<bake>.bundle`).
+    pub bundle: &'a str,
+    /// Short commit ID of `HEAD` (for the log and the image's tags).
+    pub commit: &'a str,
+}
+
+/// The image bake: installs the pinned tools, fetches the dependencies and builds the pinned
+/// libraries of `source`, checks what the user's builds can touch, and leaves the instance
+/// ready for `create-image`.
+pub fn bake(os: Os, toolchain: &Toolchain, source: &Source<'_>) -> String {
     let pins = pins::for_os(os);
     let rustup = [
         vec!["-y", "--no-modify-path", "--profile", "minimal"],
@@ -410,7 +583,13 @@ pub fn bake(os: Os, toolchain: &Toolchain) -> String {
         ("DENY_SHA", pins.deny.sha256.to_string()),
         ("SCCACHE_URL", pins.sccache.url.to_string()),
         ("SCCACHE_SHA", pins.sccache.sha256.to_string()),
+        ("COMMIT", source.commit.to_string()),
     ];
+    let vt_args: Vec<String> = ["xtask", "vt"]
+        .into_iter()
+        .chain(vt_targets(os).iter().flat_map(|t| ["--target", t]))
+        .map(str::to_string)
+        .collect();
     match pins.windows {
         Some([git, pwsh, vs]) => {
             let vs_args: Vec<String> = ["--quiet", "--wait", "--norestart", "--nocache"]
@@ -432,6 +611,14 @@ pub fn bake(os: Os, toolchain: &Toolchain) -> String {
                 ("VS_SHA", vs.sha256.to_string()),
                 ("VS_ARGS", ps_array(&vs_args)),
                 ("RUSTUP_ARGS", ps_array(&rustup)),
+                ("BUNDLE_URL", ps_quote(&format!("s3://{}/{}", source.bucket, source.bundle))),
+                ("REGION", ps_quote(source.region)),
+                ("DEV_CACHE", ps_quote(WINDOWS_DEV_CACHE)),
+                ("VT_ARGS", ps_array(&vt_args)),
+                ("INPUT_METHODS", ps_pairs(INPUT_METHODS)),
+                ("REMOVE_TREE", PS_REMOVE_TREE.to_string()),
+                ("RUN_FILE", PS_RUN_FILE.to_string()),
+                ("NEW_PASSWORD", PS_NEW_PASSWORD.to_string()),
             ]);
             fill(WINDOWS_BAKE, &values)
         }
@@ -449,12 +636,18 @@ pub fn bake(os: Os, toolchain: &Toolchain) -> String {
                 ),
             };
             let quoted: Vec<String> = rustup.iter().map(|a| sh_quote(a)).collect();
+            let vt: Vec<String> = vt_args.iter().map(|a| sh_quote(a)).collect();
             values.extend([
                 ("ROOT_PATH", LINUX_ROOT_PATH.to_string()),
                 ("CROSS_PACKAGES", cross_packages.to_string()),
                 ("CROSS_GCC", cross_gcc.to_string()),
                 ("CROSS_TARGET", cross_target.to_string()),
+                ("GPUI_PACKAGES", GPUI_LINUX_PACKAGES.join(" ")),
                 ("RUSTUP_ARGS", quoted.join(" ")),
+                ("BUNDLE_URL", sh_quote(&format!("s3://{}/{}", source.bucket, source.bundle))),
+                ("REGION", sh_quote(source.region)),
+                ("DEV_CACHE", LINUX_DEV_CACHE.to_string()),
+                ("VT_ARGS", vt.join(" ")),
             ]);
             wrap_bash("bake", &fill(LINUX_BAKE, &values))
         }
@@ -570,7 +763,158 @@ $startup = New-ScheduledTaskTrigger -AtStartup
 $startup.Repetition = $every.Repetition
 $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 5) -MultipleInstances IgnoreNew -StartWhenAvailable
 Register-ScheduledTask -TaskName 'console-guard' -Action $action -Trigger @($every, $startup) -Settings $settings -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
-</powershell>
+@DESKTOP_SETUP@</powershell>
+"##;
+
+/// The part of a desktop builder's user data after the guard (see "Desktop builders"): the
+/// auto-logon of `console-runner`, then one restart. It runs once per instance (the marker
+/// `C:\console\desktop`); a failure is recorded in `C:\console\desktop-failed` for the desktop
+/// probe, and the builder is then not restarted.
+const WINDOWS_DESKTOP_SETUP: &str = r##"# Desktop builder: console-runner is logged on to the console session at every boot, so that
+# `remote run --desktop` can run commands in its desktop session.
+if (-not (Test-Path -LiteralPath 'C:\console\desktop')) {
+  $ErrorActionPreference = 'Stop'
+  try {
+    # LsaStorePrivateData through P/Invoke: the documented way to store the auto-logon password
+    # as the LSA secret DefaultPassword, where Winlogon reads it. Only SYSTEM and administrators
+    # can read LSA secrets.
+    Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+public static class ConsoleAutoLogon {
+  [StructLayout(LayoutKind.Sequential)]
+  struct LsaText { public ushort Length; public ushort MaximumLength; public IntPtr Buffer; }
+  [StructLayout(LayoutKind.Sequential)]
+  struct LsaAttributes { public int Length; public IntPtr RootDirectory; public IntPtr ObjectName; public uint Attributes; public IntPtr SecurityDescriptor; public IntPtr SecurityQualityOfService; }
+  [DllImport("advapi32.dll")] static extern uint LsaOpenPolicy(IntPtr system, ref LsaAttributes attributes, uint access, out IntPtr policy);
+  [DllImport("advapi32.dll")] static extern uint LsaStorePrivateData(IntPtr policy, ref LsaText name, ref LsaText data);
+  [DllImport("advapi32.dll")] static extern uint LsaClose(IntPtr policy);
+  [DllImport("advapi32.dll")] static extern int LsaNtStatusToWinError(uint status);
+  // POLICY_CREATE_SECRET: create or change a secret.
+  const uint PolicyCreateSecret = 0x20;
+  static LsaText Text(string value) {
+    var text = new LsaText();
+    text.Buffer = Marshal.StringToHGlobalUni(value);
+    text.Length = (ushort)(value.Length * 2);
+    text.MaximumLength = (ushort)(value.Length * 2 + 2);
+    return text;
+  }
+  public static void StoreSecret(string name, string value) {
+    var attributes = new LsaAttributes();
+    IntPtr policy;
+    uint status = LsaOpenPolicy(IntPtr.Zero, ref attributes, PolicyCreateSecret, out policy);
+    if (status != 0) throw new Win32Exception(LsaNtStatusToWinError(status));
+    var key = Text(name);
+    var data = Text(value);
+    try {
+      status = LsaStorePrivateData(policy, ref key, ref data);
+      if (status != 0) throw new Win32Exception(LsaNtStatusToWinError(status));
+    } finally {
+      // The copy of the secret in unmanaged memory is cleared before it is freed.
+      Marshal.ZeroFreeGlobalAllocUnicode(data.Buffer);
+      Marshal.FreeHGlobal(key.Buffer);
+      LsaClose(policy);
+    }
+  }
+}
+'@
+@NEW_PASSWORD@
+    # Made here, set on the account, stored only as the LSA secret; never printed, logged,
+    # written to a file or a registry value, or sent anywhere.
+    $password = New-Password
+    Set-LocalUser -Name 'console-runner' -Password (ConvertTo-SecureString -String $password -AsPlainText -Force)
+    [ConsoleAutoLogon]::StoreSecret('DefaultPassword', $password)
+    Remove-Variable -Name password
+    $winlogon = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+    Remove-ItemProperty -Path $winlogon -Name 'DefaultPassword' -ErrorAction SilentlyContinue
+    Set-ItemProperty -Path $winlogon -Name 'DefaultUserName' -Value 'console-runner'
+    Set-ItemProperty -Path $winlogon -Name 'DefaultDomainName' -Value $env:COMPUTERNAME
+    Set-ItemProperty -Path $winlogon -Name 'AutoAdminLogon' -Value '1'
+    Set-Content -Path 'C:\console\desktop' -Value 'auto-logon of console-runner set up'
+    & "$system\shutdown.exe" /r /t 5 /c 'console builder: restart for the desktop logon'
+  } catch {
+    Set-Content -Path 'C:\console\desktop-failed' -Value "$_"
+  }
+}
+"##;
+
+/// PowerShell: a new random password for `console-runner`.
+const PS_NEW_PASSWORD: &str = r##"function New-Password {
+  # 24 bytes from the system's cryptographic random generator in Base64, plus one character of
+  # each class the password policy asks for. Made on the builder; never printed, logged,
+  # written to a file, or sent anywhere.
+  $bytes = New-Object byte[] 24
+  $rng = New-Object System.Security.Cryptography.RNGCryptoServiceProvider
+  $rng.GetBytes($bytes)
+  $rng.Dispose()
+  return [Convert]::ToBase64String($bytes) + 'aA1!'
+}"##;
+
+/// PowerShell, SYSTEM (needs `$system`): deletes a tree a run made, without following links,
+/// even when the run locked SYSTEM out of parts of it.
+const PS_REMOVE_TREE: &str = r##"function Remove-Tree([string]$Path) {
+  # cmd's rmdir deletes junctions and symbolic links without entering them. A run owns what it
+  # made and can lock SYSTEM out of it: what rmdir leaves behind is taken back first. takeown
+  # /r /skipsl makes Administrators the owner of the tree without following links, icacls /t /l
+  # grants SYSTEM full control on the entries themselves (links included, not their targets),
+  # and rmdir runs again.
+  if (-not (Test-Path -LiteralPath $Path)) { return }
+  & "$system\cmd.exe" /d /c rmdir /s /q $Path 2>$null
+  if (-not (Test-Path -LiteralPath $Path)) { return }
+  & "$system\takeown.exe" /f $Path /a /r /d y /skipsl 2>&1 | Out-Null
+  & "$system\icacls.exe" $Path /grant '*S-1-5-18:(OI)(CI)F' /t /c /l /q 2>&1 | Out-Null
+  & "$system\cmd.exe" /d /c rmdir /s /q $Path
+}"##;
+
+/// PowerShell, SYSTEM (needs `$system`): the two files of a run that SYSTEM reads.
+const PS_RUN_FILE: &str = r##"function Open-RunFile([string]$Path) {
+  # SYSTEM reads only files it made itself, through a handle opened before the runner can touch
+  # them and kept open: console-runner may read, write, and append them (R,W), but not delete,
+  # rename, re-permission, or own them, and while the handle is open (no delete sharing) nobody
+  # can delete or rename them. Every read goes to this file, whatever happens to its name.
+  New-Item -ItemType File -Path $Path | Out-Null
+  & "$system\icacls.exe" $Path /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' 'console-runner:(R,W)' | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "icacls $Path exited with $LASTEXITCODE" }
+  return New-Object System.IO.FileStream($Path, 'Open', 'Read', 'ReadWrite', 1)
+}
+function Read-RunFile([System.IO.FileStream]$Stream, [long]$From) {
+  # The bytes from $From to the file's current end.
+  $length = $Stream.Length
+  if ($length -le $From) { return ,(New-Object byte[] 0) }
+  $buffer = New-Object byte[] ($length - $From)
+  $null = $Stream.Seek($From, 'Begin')
+  $read = [Math]::Max(0, $Stream.Read($buffer, 0, $buffer.Length))
+  if ($read -lt $buffer.Length) { [Array]::Resize([ref]$buffer, $read) }
+  return ,$buffer
+}"##;
+
+/// PowerShell, SYSTEM: the desktop session of `console-runner`.
+const PS_DESKTOP_SESSION: &str = r##"function Find-DesktopSession {
+  # console-runner's shell (explorer.exe) in an interactive session: the auto-logon has happened
+  # and the desktop is up. Returns the session ID, or nothing.
+  $shell = @(Get-Process -Name 'explorer' -IncludeUserName -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -gt 0 -and $_.UserName -like '*\console-runner' })
+  if ($shell.Count -gt 0) { return $shell[0].SessionId }
+}"##;
+
+/// The desktop probe (see [`desktop_probe`]).
+const WINDOWS_DESKTOP_PROBE: &str = r##"$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+@DESKTOP_SESSION@
+if (Test-Path -LiteralPath 'C:\console\desktop-failed') {
+  Write-Output ('desktop: the auto-logon setup failed: ' + (Get-Content -LiteralPath 'C:\console\desktop-failed' -Raw))
+  exit 2
+}
+$deadline = (Get-Date).AddSeconds(@WAIT_SECS@)
+while ($true) {
+  $session = Find-DesktopSession
+  if ($session) { Write-Output "desktop: console-runner is logged on in session $session"; exit 0 }
+  if ((Get-Date) -gt $deadline) { break }
+  Start-Sleep -Seconds 5
+}
+$up = [int]([Environment]::TickCount / 1000)
+Write-Output ("desktop: console-runner is not logged on yet (up {0} s, auto-logon set up: {1})" -f $up, (Test-Path -LiteralPath 'C:\console\desktop'))
+exit 1
 "##;
 
 const LINUX_JOB: &str = r##"set -uo pipefail
@@ -588,7 +932,8 @@ as_user=(@AS_USER@)
 build_env=(env RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin:@ROOT_PATH@
   CARGO_TERM_COLOR=never CARGO_INCREMENTAL=0 RUSTC_WRAPPER=sccache
   SCCACHE_BUCKET=@BUCKET@ SCCACHE_REGION=@REGION@ SCCACHE_S3_KEY_PREFIX=@CACHE_PREFIX@
-  SCCACHE_S3_USE_SSL=true SCCACHE_SERVER_PORT=@SCCACHE_PORT@)
+  SCCACHE_S3_USE_SSL=true SCCACHE_SERVER_PORT=@SCCACHE_PORT@
+  CONSOLE_DEV_CACHE=@DEV_CACHE@ @DETACHMENT@)
 # The user's arguments, one single-quoted word each; they are never parsed by a shell again.
 cargo_args=(@CARGO_ARGS@)
 prepare_args=(@PREPARE_ARGS@)
@@ -662,11 +1007,12 @@ echo "== @PROGRAM@ exited with $code after $(( $(date +%s) - started )) s"
 exit "$code"
 "##;
 
-/// The SYSTEM part of a Windows job: markers, a clean slot, the user's scheduled task (or a
-/// child process with `--as-system`), the log stream, and the cleanup, which also unregisters
-/// the task and so drops its stored password. It calls programs by full path only, gives
-/// `console-runner` Modify on this run's two directories only, and reads only `job.log` and
-/// `exit-code` from them, never through a reparse point.
+/// The SYSTEM part of a Windows job: markers, a clean slot, the run's two files that SYSTEM
+/// reads, the user's scheduled task (a password task, or on a desktop builder an interactive
+/// one; a child process with `--as-system`), the log stream, and the cleanup, which also
+/// unregisters the task and so drops a stored password. It calls programs by full path only,
+/// gives `console-runner` Modify on this run's two directories only, and reads only `job.log`
+/// and `exit-code`, through the handles of [`PS_RUN_FILE`].
 const WINDOWS_JOB: &str = r##"$ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false } catch { }
@@ -678,51 +1024,47 @@ $work = @WORK@
 $out = @OUT@
 $slot = @SLOT@
 $asSystem = @AS_SYSTEM@
+$desktop = @DESKTOP@
 $timeoutMinutes = @TIMEOUT_MIN@
 $taskScript = "C:\console\tasks\task-$slot.ps1"
 $taskName = "console-run-$slot"
-$log = Join-Path $out 'job.log'
-$exitFile = Join-Path $out 'exit-code'
 $body = @'
 @BODY@
 '@
-function Remove-Tree([string]$Path) {
-  # cmd's rmdir deletes junctions and symbolic links without following them.
-  if (Test-Path -LiteralPath $Path) { & "$system\cmd.exe" /d /c rmdir /s /q $Path }
-}
-function Test-PlainFile([string]$Path) {
-  # A file the user's task wrote, read only when it is a plain file, not a reparse point.
-  $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
-  return ($item -and -not $item.PSIsContainer -and -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint))
-}
+@REMOVE_TREE@
+@RUN_FILE@
+@DESKTOP_SESSION@
+@NEW_PASSWORD@
 $position = 0
 function Show-Log([bool]$All) {
-  if (-not (Test-PlainFile $log)) { return }
-  $stream = New-Object System.IO.FileStream($log, 'Open', 'Read', 'ReadWrite')
-  try {
-    $length = $stream.Length
-    if ($length -le $script:position) { return }
-    $buffer = New-Object byte[] ($length - $script:position)
-    $null = $stream.Seek($script:position, 'Begin')
-    $read = $stream.Read($buffer, 0, $buffer.Length)
-    if ($read -le 0) { return }
-    $end = $read
-    if (-not $All) { $end = [Array]::LastIndexOf($buffer, [byte]10, $read - 1) + 1 }
-    if ($end -gt 0) {
-      Write-Output ([System.Text.Encoding]::UTF8.GetString($buffer, 0, $end).TrimEnd("`r", "`n"))
-      $script:position += $end
-    }
-  } finally { $stream.Dispose() }
+  $bytes = Read-RunFile $logFile $script:position
+  if ($bytes.Length -eq 0) { return }
+  $end = $bytes.Length
+  if (-not $All) { $end = [Array]::LastIndexOf($bytes, [byte]10) + 1 }
+  if ($end -gt 0) {
+    Write-Output ([System.Text.Encoding]::UTF8.GetString($bytes, 0, $end).TrimEnd("`r", "`n"))
+    $script:position += $end
+  }
+}
+function Wait-Started {
+  # Until the task runs or has already written its exit code, for at most a minute.
+  $deadline = (Get-Date).AddSeconds(60)
+  while (-not (& $running) -and $exitFile.Length -eq 0 -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
 }
 New-Item -ItemType Directory -Force -Path 'C:\console\active', 'C:\console\tasks' | Out-Null
 New-Item -ItemType File -Force -Path "C:\console\active\$run" | Out-Null
 Set-Content -Path 'C:\console\last-activity' -Value $run
 $code = 1
 $process = $null
+$logFile = $null
+$exitFile = $null
 try {
   Remove-Tree $work
   Remove-Tree $out
   New-Item -ItemType Directory -Force -Path $work, $out | Out-Null
+  # Made and opened before the runner has any access to the output directory.
+  $logFile = Open-RunFile (Join-Path $out 'job.log')
+  $exitFile = Open-RunFile (Join-Path $out 'exit-code')
   Set-Content -Path $taskScript -Value $body -Encoding UTF8
   if ($asSystem) {
     Write-Output '== running as SYSTEM (--as-system)'
@@ -730,46 +1072,56 @@ try {
     $null = $process.Handle
     $running = { -not $process.HasExited }
   } else {
-    Write-Output '== running as console-runner (standard user, scheduled task, run level Limited)'
+    # console-runner may change what is in the run's two directories, nothing else. It owns
+    # the working directory (git refuses a repository the user does not own), not the output
+    # directory, which holds the two files SYSTEM reads.
     foreach ($dir in @($work, $out)) {
-      # The user owns the run's two directories (git refuses a repository the user does not
-      # own) and may change what is in them; nothing else.
       & "$system\icacls.exe" $dir /grant 'console-runner:(OI)(CI)M' | Out-Null
       if ($LASTEXITCODE -ne 0) { throw "icacls /grant $dir exited with $LASTEXITCODE" }
-      & "$system\icacls.exe" $dir /setowner 'console-runner' | Out-Null
-      if ($LASTEXITCODE -ne 0) { throw "icacls /setowner $dir exited with $LASTEXITCODE" }
     }
-    $action = New-ScheduledTaskAction -Execute $powershell -Argument "-NonInteractive -File $taskScript"
+    & "$system\icacls.exe" $work /setowner 'console-runner' | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "icacls /setowner $work exited with $LASTEXITCODE" }
     $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes $timeoutMinutes) -MultipleInstances IgnoreNew
     $running = { (Get-ScheduledTask -TaskName $taskName).State -eq 'Running' }
-    # One run at a time from a new password to its task's logon (see the module documentation).
-    $mutex = New-Object System.Threading.Mutex($false, 'Global\console-runner-logon')
-    try { $null = $mutex.WaitOne() } catch [System.Threading.AbandonedMutexException] { }
-    try {
-      $bytes = New-Object byte[] 24
-      $rng = New-Object System.Security.Cryptography.RNGCryptoServiceProvider
-      $rng.GetBytes($bytes)
-      $rng.Dispose()
-      $password = [Convert]::ToBase64String($bytes) + 'aA1!'
-      Set-LocalUser -Name 'console-runner' -Password (ConvertTo-SecureString -String $password -AsPlainText -Force)
-      Register-ScheduledTask -TaskName $taskName -Action $action -Settings $settings -User 'console-runner' -Password $password -RunLevel Limited -Force | Out-Null
-      Remove-Variable -Name password, bytes
+    if ($desktop) {
+      $deadline = (Get-Date).AddMinutes(2)
+      while (-not ($session = Find-DesktopSession) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 5 }
+      if (-not $session) { throw 'console-runner is not logged on to the desktop of this builder' }
+      Write-Output "== running as console-runner in its desktop session $session (interactive task, run level Limited)"
+      # An interactive task runs in the logged-on user's session, with that session's token,
+      # and stores no password. Its window is hidden; the windows it opens are not.
+      $action = New-ScheduledTaskAction -Execute $powershell -Argument "-NonInteractive -WindowStyle Hidden -File $taskScript"
+      $principal = New-ScheduledTaskPrincipal -UserId 'console-runner' -LogonType Interactive -RunLevel Limited
+      Register-ScheduledTask -TaskName $taskName -Action $action -Settings $settings -Principal $principal -Force | Out-Null
       Start-ScheduledTask -TaskName $taskName
-      $deadline = (Get-Date).AddSeconds(60)
-      while (-not (& $running) -and -not (Test-Path $exitFile) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
-    } finally {
-      $mutex.ReleaseMutex()
-      $mutex.Dispose()
+      Wait-Started
+    } else {
+      Write-Output '== running as console-runner (standard user, scheduled task, run level Limited)'
+      $action = New-ScheduledTaskAction -Execute $powershell -Argument "-NonInteractive -File $taskScript"
+      # One run at a time from a new password to its task's logon (see the module documentation).
+      $mutex = New-Object System.Threading.Mutex($false, 'Global\console-runner-logon')
+      try { $null = $mutex.WaitOne() } catch [System.Threading.AbandonedMutexException] { }
+      try {
+        $password = New-Password
+        Set-LocalUser -Name 'console-runner' -Password (ConvertTo-SecureString -String $password -AsPlainText -Force)
+        Register-ScheduledTask -TaskName $taskName -Action $action -Settings $settings -User 'console-runner' -Password $password -RunLevel Limited -Force | Out-Null
+        Remove-Variable -Name password
+        Start-ScheduledTask -TaskName $taskName
+        Wait-Started
+      } finally {
+        $mutex.ReleaseMutex()
+        $mutex.Dispose()
+      }
     }
   }
   $started = Get-Date
   while ($true) {
-    $finished = (Test-Path $exitFile) -and -not (& $running)
+    $finished = ($exitFile.Length -gt 0) -and -not (& $running)
     Show-Log $false
     if ($finished) { break }
     if (-not (& $running) -and ((Get-Date) - $started).TotalSeconds -gt 60) {
       Show-Log $true
-      if (-not (Test-Path $exitFile)) {
+      if ($exitFile.Length -eq 0) {
         if ($asSystem) { $result = $process.ExitCode } else { $result = (Get-ScheduledTaskInfo -TaskName $taskName).LastTaskResult }
         Write-Output ("error: the job stopped without an exit code (result 0x{0:X8})" -f $result)
         break
@@ -778,7 +1130,8 @@ try {
     Start-Sleep -Seconds 2
   }
   Show-Log $true
-  if (Test-PlainFile $exitFile) { $code = [int]((Get-Content -LiteralPath $exitFile -Raw).Trim()) }
+  $text = [System.Text.Encoding]::ASCII.GetString((Read-RunFile $exitFile 0)).Trim()
+  if ($text -match '^-?\d{1,10}$') { $code = [int]$text } elseif ($text) { Write-Output 'error: exit-code does not hold a number' }
 } catch {
   Write-Output "error: $_"
 } finally {
@@ -786,7 +1139,7 @@ try {
   if ($asSystem) {
     if ($process -and -not $process.HasExited) { $process.Kill() }
   } else {
-    # The task, and with it the stored password, goes with the run.
+    # The task, and with it a stored password, goes with the run.
     if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) {
       Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
       Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
@@ -797,6 +1150,8 @@ try {
       Write-Output "== task $taskName unregistered"
     }
   }
+  if ($logFile) { $logFile.Dispose() }
+  if ($exitFile) { $exitFile.Dispose() }
   Remove-Tree $out
   Remove-Tree $work
   Remove-Item -Force -Path $taskScript, "C:\console\active\$run" -ErrorAction SilentlyContinue
@@ -825,12 +1180,57 @@ $env:SCCACHE_REGION = @REGION@
 $env:SCCACHE_S3_KEY_PREFIX = @CACHE_PREFIX@
 $env:SCCACHE_S3_USE_SSL = 'true'
 $env:SCCACHE_SERVER_PORT = @SCCACHE_PORT@
+# The image's pinned ConPTY pair and libghostty-vt, found the way a developer's PC finds them.
+$env:CONSOLE_DEV_CACHE = @DEV_CACHE@
+$env:CONSOLE_REQUIRE_PINNED_CONPTY = '1'
+if (@REQUIRE_DETACHMENT@) { $env:CONSOLE_REQUIRE_DETACHMENT = '1' }
 $run = @RUN@
 $bucket = @BUCKET@
 $work = @WORK@
 $out = @OUT@
+$desktop = @DESKTOP@
 $log = New-Object System.IO.StreamWriter("$out\job.log", $true, (New-Object System.Text.UTF8Encoding $false))
 $log.AutoFlush = $true
+# A desktop job's screenshots: the whole desktop every few seconds, kept when it changed, in
+# screenshots\ of the results. A background runspace of this process; it ends with the job.
+$screenLoop = {
+  param([string]$Dir, [int]$Every, [int]$Most)
+  Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+  New-Item -ItemType Directory -Force -Path $Dir | Out-Null
+  $sha = [System.Security.Cryptography.SHA256]::Create()
+  $clock = [System.Diagnostics.Stopwatch]::StartNew()
+  $last = ''
+  $count = 0
+  while ($count -lt $Most) {
+    try {
+      $area = [System.Windows.Forms.SystemInformation]::VirtualScreen
+      $bitmap = New-Object System.Drawing.Bitmap $area.Width, $area.Height
+      $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+      $graphics.CopyFromScreen($area.Left, $area.Top, 0, 0, $bitmap.Size)
+      $png = New-Object System.IO.MemoryStream
+      $bitmap.Save($png, [System.Drawing.Imaging.ImageFormat]::Png)
+      $graphics.Dispose()
+      $bitmap.Dispose()
+      $bytes = $png.ToArray()
+      $hash = [Convert]::ToBase64String($sha.ComputeHash($bytes))
+      if ($hash -ne $last) {
+        $count++
+        $last = $hash
+        $name = '{0:D3}-{1:D5}s.png' -f $count, [int]$clock.Elapsed.TotalSeconds
+        [System.IO.File]::WriteAllBytes((Join-Path $Dir $name), $bytes)
+      }
+    } catch {
+      if (-not (Test-Path -LiteralPath (Join-Path $Dir 'error.txt'))) { Set-Content -LiteralPath (Join-Path $Dir 'error.txt') -Value "$_" }
+    }
+    Start-Sleep -Seconds $Every
+  }
+}
+$screens = $null
+if ($desktop) {
+  $screens = [PowerShell]::Create()
+  $null = $screens.AddScript($screenLoop).AddArgument("$out\screenshots").AddArgument(@SHOT_EVERY@).AddArgument(@SHOT_MAX@)
+  $null = $screens.BeginInvoke()
+}
 function Invoke-Logged([string]$File, [string[]]$Arguments) {
   $ErrorActionPreference = 'Continue'
   $global:LASTEXITCODE = 1
@@ -885,6 +1285,12 @@ try {
   $log.WriteLine("error: $_")
 } finally {
   $ErrorActionPreference = 'Continue'
+  if ($screens) {
+    $screens.Stop()
+    $screens.Dispose()
+    $shots = @(Get-ChildItem -Path "$out\screenshots" -Filter '*.png' -ErrorAction SilentlyContinue).Count
+    $log.WriteLine("== screenshots of the desktop: $shots")
+  }
   Set-Location -Path 'C:\'
   Copy-Results 'nextest' 'junit.xml'
   Copy-Results 'criterion' '*.json'
@@ -927,8 +1333,10 @@ tool() {
 echo "== apt packages"
 apt-get -o DPkg::Lock::Timeout=600 update -q
 apt-get -o DPkg::Lock::Timeout=600 install -y -q --no-install-recommends \
-  build-essential pkg-config git bash zsh fish unzip curl ca-certificates musl-tools \
+  build-essential pkg-config git bash zsh fish unzip curl ca-certificates musl-tools xz-utils \
   @CROSS_PACKAGES@
+echo "== GPUI build dependencies"
+apt-get -o DPkg::Lock::Timeout=600 install -y -q --no-install-recommends @GPUI_PACKAGES@
 echo "== AWS CLI @AWS_VERSION@"
 fetch '@AWS_URL@' '@AWS_SHA@' "$dl/awscli.zip"
 unzip -q "$dl/awscli.zip" -d "$dl"
@@ -954,6 +1362,23 @@ cat > /etc/profile.d/console-rust.sh <<'CONSOLE_PROFILE_EOF'
 export RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo
 export PATH=/opt/cargo/bin:$PATH
 CONSOLE_PROFILE_EOF
+echo "== Console at @COMMIT@: the dependency cache (cargo fetch), libghostty-vt (cargo xtask vt)"
+src=/var/console/bake-src
+rm -rf "$src"
+aws s3 cp @BUNDLE_URL@ "$dl/src.bundle" --region @REGION@ --only-show-errors
+git init -q "$src"
+git -C "$src" fetch -q "$dl/src.bundle" HEAD
+git -C "$src" -c advice.detachedHead=false checkout -q --detach FETCH_HEAD
+# The developer cache: root's, read-only for runner, so no run changes what the next one links.
+install -d -m 0755 -o root -g root @DEV_CACHE@
+(
+  cd "$src"
+  export PATH=/opt/cargo/bin:$PATH CARGO_TERM_COLOR=never CONSOLE_DEV_CACHE=@DEV_CACHE@
+  cargo fetch --locked
+  cargo @VT_ARGS@
+)
+rm -rf "$src" @DEV_CACHE@/vt/src @DEV_CACHE@/vt/deps @DEV_CACHE@/vt/dl
+find @DEV_CACHE@ -name console-vt.stamp -printf 'vt: %h\n'
 echo "== versions"
 export PATH=/opt/cargo/bin:$PATH
 rustc --version
@@ -974,19 +1399,25 @@ echo "== user runner (no sudo rights); owns the toolchain so that its builds can
 id runner > /dev/null 2>&1 || useradd --create-home --shell /bin/bash runner
 chown -R runner:runner /opt/rustup /opt/cargo
 id runner
-echo "== root's PATH (jobs, guard): no directory that runner can write or create"
-# Positive control: runner owns /opt/cargo/bin, so the same test must find it writable.
+echo "== root's PATH (jobs, guard), the guard's markers, the developer cache: owned by root, not writable by runner"
+# Positive controls: runner owns /opt/cargo/bin, so the same tests must find it unsafe.
 sudo -u runner test -w /opt/cargo/bin || { echo "the check does not detect runner's access"; exit 1; }
-echo "control: /opt/cargo/bin is writable by runner (as intended) and detected"
-for dir in $(echo '@ROOT_PATH@' | tr ':' ' '); do
+[ "$(stat -L -c %U /opt/cargo/bin)" != root ] || { echo "the check does not detect runner's ownership"; exit 1; }
+echo "control: /opt/cargo/bin is owned and writable by runner (as intended) and detected"
+for dir in $(echo '@ROOT_PATH@' | tr ':' ' ') /var/console /var/console/active @DEV_CACHE@; do
   probe=$dir
   while [ ! -e "$probe" ]; do probe=$(dirname "$probe"); done
   if [ "$(stat -L -c %U "$probe")" != root ] || sudo -u runner test -w "$probe"; then
-    echo "unsafe: runner can write $probe (on root's PATH as $dir)"
+    echo "unsafe: runner owns or can write $probe (checked for $dir)"
     exit 1
   fi
   echo "ok: $dir ($probe: owner root, not writable by runner)"
 done
+if [ -n "$(find @DEV_CACHE@ \( ! -user root -o -perm -o+w \) -print -quit)" ]; then
+  echo "unsafe: a file in @DEV_CACHE@ is not root's or is writable by everyone"
+  exit 1
+fi
+echo "ok: every file in @DEV_CACHE@ is root's and not writable by others"
 apt-get clean
 rm -rf /var/lib/apt/lists/* "$dl"
 rm -f /var/console/active/bake
@@ -1007,6 +1438,9 @@ function Invoke-Native([string]$File, [string[]]$Arguments) {
   & $File @Arguments 2>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { "$_" } }
   if ($LASTEXITCODE -ne 0) { throw "$File exited with $LASTEXITCODE" }
 }
+@REMOVE_TREE@
+@RUN_FILE@
+@NEW_PASSWORD@
 Write-Output '== guard (installed by the user data; runs at startup and every minute)'
 $deadline = (Get-Date).AddMinutes(10)
 while (-not (Get-ScheduledTask -TaskName 'console-guard' -ErrorAction SilentlyContinue)) {
@@ -1077,16 +1511,50 @@ Invoke-Native 'C:\Program Files\PowerShell\7\pwsh.exe' @('--version')
 Invoke-Native 'C:\Program Files\Git\bin\bash.exe' @('--version')
 Invoke-Native "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" @('-products', '*', '-property', 'installationVersion')
 Invoke-Native "$cargoBin\rustup.exe" @('target', 'list', '--installed')
+Write-Output '== Console at @COMMIT@: the dependency cache (cargo fetch), the pinned ConPTY (cargo xtask conpty), libghostty-vt (cargo xtask vt)'
+$devCache = @DEV_CACHE@
+New-Item -ItemType Directory -Force -Path $devCache | Out-Null
+# Read-only for the builds before anything is put in it: only SYSTEM and Administrators may
+# change what the runs load and link.
+Invoke-Native "$system\icacls.exe" @($devCache, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', '*S-1-5-32-545:(OI)(CI)RX')
+$src = 'C:\console\bake-src'
+Remove-Tree $src
+Invoke-Native 'C:\Program Files\Amazon\AWSCLIV2\aws.exe' @('s3', 'cp', @BUNDLE_URL@, "$dl\src.bundle", '--region', @REGION@, '--only-show-errors')
+$git = 'C:\Program Files\Git\cmd\git.exe'
+Invoke-Native $git @('init', '-q', $src)
+Invoke-Native $git @('-C', $src, '-c', 'core.autocrlf=false', 'fetch', '-q', "$dl\src.bundle", 'HEAD')
+Invoke-Native $git @('-C', $src, '-c', 'core.autocrlf=false', '-c', 'advice.detachedHead=false', 'checkout', '-q', '--detach', 'FETCH_HEAD')
+$env:CONSOLE_DEV_CACHE = $devCache
+$env:CARGO_TERM_COLOR = 'never'
+Push-Location -Path $src
+try {
+  Invoke-Native "$cargoBin\cargo.exe" @('fetch', '--locked')
+  Invoke-Native "$cargoBin\cargo.exe" @('xtask', 'conpty')
+  Invoke-Native "$cargoBin\cargo.exe" @VT_ARGS@
+} finally {
+  Pop-Location
+}
+Remove-Tree $src
+foreach ($part in 'src', 'deps', 'dl') { Remove-Tree (Join-Path $devCache "vt\$part") }
+Get-ChildItem -Path $devCache -Recurse -Filter 'console-vt.stamp' | ForEach-Object { Write-Output "vt: $($_.DirectoryName)" }
+Get-ChildItem -Path "$devCache\conpty" -Recurse -File | ForEach-Object { Write-Output ('conpty: {0} sha256 {1}' -f $_.FullName, (Get-FileHash -Algorithm SHA256 -Path $_.FullName).Hash.ToLowerInvariant()) }
+Write-Output '== input methods and keyboard layouts (Spike I): part of Windows; each must be registered'
+$inputMethods = @INPUT_METHODS@
+foreach ($pair in $inputMethods) {
+  $id = $pair[1].Split(':')[1]
+  if ($id.StartsWith('{')) { $key = 'HKLM:\SOFTWARE\Microsoft\CTF\TIP\' + $id.Substring(0, 38) } else { $key = 'HKLM:\SYSTEM\CurrentControlSet\Control\Keyboard Layouts\' + $id }
+  if (-not (Test-Path -LiteralPath $key)) { throw "$($pair[0]): $($pair[1]) is not registered ($key)" }
+  Write-Output "ok: $($pair[0]) $($pair[1])"
+}
+Write-Output '== desktop builders: the display never turns off, no first-logon animation'
+Invoke-Native "$system\powercfg.exe" @('/change', 'monitor-timeout-ac', '0')
+Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Name 'EnableFirstLogonAnimation' -Value 0 -Type DWord
 Write-Output '== standard user console-runner (no administrator rights)'
 if (-not (Get-LocalUser -Name 'console-runner' -ErrorAction SilentlyContinue)) {
   # A random password that is never stored or shown; every run sets a new one (see the job).
-  $bytes = New-Object byte[] 24
-  $rng = New-Object System.Security.Cryptography.RNGCryptoServiceProvider
-  $rng.GetBytes($bytes)
-  $rng.Dispose()
-  $secret = ConvertTo-SecureString -String ([Convert]::ToBase64String($bytes) + 'aA1!') -AsPlainText -Force
+  $secret = ConvertTo-SecureString -String (New-Password) -AsPlainText -Force
   New-LocalUser -Name 'console-runner' -Password $secret -PasswordNeverExpires -AccountNeverExpires -Description 'Console builds and tests (standard user)' | Out-Null
-  Remove-Variable -Name secret, bytes
+  Remove-Variable -Name secret
 }
 $users = @(Get-LocalGroupMember -Group 'Users' | ForEach-Object { $_.Name })
 if ($users -notcontains "$env:COMPUTERNAME\console-runner") { Add-LocalGroupMember -Group 'Users' -Member 'console-runner' }
@@ -1118,35 +1586,116 @@ $line = "$(@(Get-Content -Path 'C:\console\rights.inf') -match '^SeBatchLogonRig
 Write-Output $line
 if (-not (Test-BatchRight $line)) { throw 'console-runner did not get the batch logon right' }
 Remove-Item -Force -Path 'C:\console\rights.inf', 'C:\console\rights.sdb' -ErrorAction SilentlyContinue
-Write-Output '== console-runner check (password task, run level Limited: what every run does)'
+Write-Output '== console-runner check (password task, run level Limited, like every run): identity, the user settings of the image, and what a run may not do'
 $checkDir = 'C:\r\check'
-New-Item -ItemType Directory -Force -Path $checkDir | Out-Null
+$canary = 'C:\console\canary'
+Remove-Tree $checkDir
+Remove-Tree $canary
+New-Item -ItemType Directory -Force -Path $checkDir, $canary | Out-Null
+# A run's output directory: owned by SYSTEM, console-runner may change what is in it, and
+# job.log is a run file SYSTEM made and reads through its own handle.
+$runFile = Open-RunFile "$checkDir\job.log"
 Invoke-Native "$system\icacls.exe" @($checkDir, '/grant', 'console-runner:(OI)(CI)M') | Out-Null
-Set-Content -Path 'C:\console\tasks\check.ps1' -Encoding ASCII -Value '& "$env:SystemRoot\System32\whoami.exe" /user /groups | Out-File -FilePath C:\r\check\check.txt -Encoding ascii; "profile: $env:USERPROFILE" | Out-File -FilePath C:\r\check\check.txt -Append -Encoding ascii'
+# A directory of SYSTEM's that a run points a junction at; deleting the run's tree must not
+# touch it.
+Set-Content -Path "$canary\keep.txt" -Value 'canary'
+$canaryBefore = (Get-Acl -LiteralPath $canary).Sddl + ' | ' + (Get-Acl -LiteralPath "$canary\keep.txt").Sddl
+$checkScript = @'
+$ErrorActionPreference = 'Continue'
+$system = "$env:SystemRoot\System32"
+$dir = 'C:\r\check'
+$report = "$dir\check.txt"
+function Note([string]$Text) { Add-Content -LiteralPath $report -Value $Text -Encoding UTF8 }
+& "$system\whoami.exe" /user /groups | Out-File -LiteralPath $report -Encoding utf8
+Note "profile: $env:USERPROFILE"
+# Input methods and keyboard layouts (Spike I). English (US) stays first: the display language.
+$languages = New-WinUserLanguageList -Language 'en-US'
+foreach ($pair in @INPUT_METHODS@) {
+  $languages.Add($pair[0])
+  $entry = $languages[$languages.Count - 1]
+  $entry.InputMethodTips.Clear()
+  $entry.InputMethodTips.Add($pair[1])
+}
+Set-WinUserLanguageList -LanguageList $languages -Force
+foreach ($language in Get-WinUserLanguageList) { Note ('language {0}: {1}' -f $language.LanguageTag, ($language.InputMethodTips -join ' ')) }
+# A desktop for GUI tests: no screen saver (it would lock the session), and a window may take
+# the foreground without user input.
+Set-ItemProperty -Path 'HKCU:\Control Panel\Desktop' -Name 'ScreenSaveActive' -Value '0'
+Set-ItemProperty -Path 'HKCU:\Control Panel\Desktop' -Name 'ForegroundLockTimeout' -Value 0 -Type DWord
+$desktop = Get-ItemProperty -Path 'HKCU:\Control Panel\Desktop'
+Note ('desktop: ScreenSaveActive {0}, ForegroundLockTimeout {1}' -f $desktop.ScreenSaveActive, $desktop.ForegroundLockTimeout)
+# What a run may do to a file SYSTEM reads: write to it, nothing else.
+$runFile = "$dir\job.log"
+try { Add-Content -LiteralPath $runFile -Value 'appended by console-runner' -ErrorAction Stop; Note 'run file: append allowed' } catch { Note "run file: append refused: $_" }
+try { Remove-Item -LiteralPath $runFile -Force -ErrorAction Stop; Note 'run file: delete ALLOWED' } catch { Note 'run file: delete refused' }
+try { Rename-Item -LiteralPath $runFile -NewName 'moved.log' -ErrorAction Stop; Note 'run file: rename ALLOWED' } catch { Note 'run file: rename refused' }
+& "$system\icacls.exe" $runFile /grant 'console-runner:(F)' 2>&1 | Out-Null
+if ($LASTEXITCODE -eq 0) { Note 'run file: permission change ALLOWED' } else { Note 'run file: permission change refused' }
+& "$system\icacls.exe" $dir /grant 'console-runner:(OI)(CI)(F)' 2>&1 | Out-Null
+if ($LASTEXITCODE -eq 0) { Note 'run directory: permission change ALLOWED' } else { Note 'run directory: permission change refused' }
+# A tree that locks SYSTEM out, with a junction to a directory of SYSTEM's.
+$tree = "$dir\locked"
+New-Item -ItemType Directory -Force -Path "$tree\sub" | Out-Null
+Set-Content -LiteralPath "$tree\sub\locked.txt" -Value 'locked'
+& "$system\cmd.exe" /d /c mklink /j "$tree\sub\link" 'C:\console\canary' 2>&1 | Out-Null
+& "$system\icacls.exe" "$tree\sub\locked.txt" /inheritance:r /grant:r 'console-runner:(F)' 2>&1 | Out-Null
+& "$system\icacls.exe" "$tree\sub" /inheritance:r /grant:r 'console-runner:(OI)(CI)(F)' 2>&1 | Out-Null
+& "$system\icacls.exe" $tree /inheritance:r /grant:r 'console-runner:(OI)(CI)(F)' 2>&1 | Out-Null
+Note ('locked tree: junction {0}' -f (Test-Path -LiteralPath "$tree\sub\link\keep.txt"))
+Note 'check: done'
+'@
+Set-Content -Path 'C:\console\tasks\check.ps1' -Value $checkScript -Encoding UTF8
 $action = New-ScheduledTaskAction -Execute "$system\WindowsPowerShell\v1.0\powershell.exe" -Argument '-NonInteractive -File C:\console\tasks\check.ps1'
-$bytes = New-Object byte[] 24
-$rng = New-Object System.Security.Cryptography.RNGCryptoServiceProvider
-$rng.GetBytes($bytes)
-$rng.Dispose()
-$password = [Convert]::ToBase64String($bytes) + 'aA1!'
+$password = New-Password
 Set-LocalUser -Name 'console-runner' -Password (ConvertTo-SecureString -String $password -AsPlainText -Force)
 Register-ScheduledTask -TaskName 'console-run-check' -Action $action -User 'console-runner' -Password $password -RunLevel Limited -Force | Out-Null
-Remove-Variable -Name password, bytes
+Remove-Variable -Name password
 Start-ScheduledTask -TaskName 'console-run-check'
 $deadline = (Get-Date).AddMinutes(5)
-while (-not (Test-Path "$checkDir\check.txt") -or (Get-ScheduledTask -TaskName 'console-run-check').State -eq 'Running') {
+while (-not (Select-String -Path "$checkDir\check.txt" -Pattern 'check: done' -SimpleMatch -Quiet -ErrorAction SilentlyContinue) -or (Get-ScheduledTask -TaskName 'console-run-check').State -eq 'Running') {
   if ((Get-Date) -gt $deadline) {
     throw ('the console-runner check did not finish; task result 0x{0:X8}' -f (Get-ScheduledTaskInfo -TaskName 'console-run-check').LastTaskResult)
   }
   Start-Sleep -Seconds 2
 }
-Get-Content -Path "$checkDir\check.txt"
-if (-not (Select-String -Path "$checkDir\check.txt" -Pattern 'Medium Mandatory Level' -SimpleMatch -Quiet)) { throw 'console-runner does not run at Medium integrity' }
-if (Select-String -Path "$checkDir\check.txt" -Pattern 'BUILTIN\Administrators' -SimpleMatch -Quiet) { throw 'console-runner has administrator rights' }
 Unregister-ScheduledTask -TaskName 'console-run-check' -Confirm:$false
-Invoke-Native "$system\cmd.exe" @('/d', '/c', 'rmdir', '/s', '/q', $checkDir)
+$report = @(Get-Content -Path "$checkDir\check.txt")
+$report
+function Test-Report([string]$Line, [string]$Failure) {
+  if (-not ($report -contains $Line)) { throw $Failure }
+  Write-Output "ok: $Line"
+}
+if (-not ($report -match 'Medium Mandatory Level')) { throw 'console-runner does not run at Medium integrity' }
+if ($report -match 'BUILTIN\\Administrators') { throw 'console-runner has administrator rights' }
+foreach ($pair in $inputMethods) {
+  $line = @($report -match ('^language ' + [regex]::Escape($pair[0]) + ': '))
+  if (-not ($line.Count -eq 1 -and $line[0].ToUpperInvariant().Contains($pair[1].ToUpperInvariant()))) { throw "console-runner does not have $($pair[0]) $($pair[1])" }
+}
+Write-Output 'ok: the input methods and keyboard layouts are in console-runner''s language list'
+Test-Report 'desktop: ScreenSaveActive 0, ForegroundLockTimeout 0' 'the desktop settings of console-runner did not take'
+Test-Report 'run file: append allowed' 'console-runner cannot write a run file'
+Test-Report 'run file: delete refused' 'console-runner can delete a run file'
+Test-Report 'run file: rename refused' 'console-runner can rename a run file'
+Test-Report 'run file: permission change refused' 'console-runner can change the permissions of a run file'
+Test-Report 'run directory: permission change refused' 'console-runner can change the permissions of the output directory'
+$text = [System.Text.Encoding]::UTF8.GetString((Read-RunFile $runFile 0))
+$runFile.Dispose()
+if (-not $text.Contains('appended by console-runner')) { throw 'SYSTEM does not read what console-runner wrote to its run file' }
+Write-Output 'ok: SYSTEM reads the run file through its handle'
+Test-Report 'locked tree: junction True' 'the locked tree with its junction was not made'
+# Control: rmdir alone cannot delete what the run locked SYSTEM out of.
+& "$system\cmd.exe" /d /c rmdir /s /q "$checkDir\locked" 2>&1 | Out-Null
+if (-not (Test-Path -LiteralPath "$checkDir\locked")) { throw 'the locked tree did not lock SYSTEM out; the cleanup check proves nothing' }
+Write-Output 'control: rmdir alone leaves the locked tree'
+Remove-Tree "$checkDir\locked"
+if (Test-Path -LiteralPath "$checkDir\locked") { throw 'SYSTEM could not delete a tree that locks it out' }
+$canaryAfter = (Get-Acl -LiteralPath $canary).Sddl + ' | ' + (Get-Acl -LiteralPath "$canary\keep.txt").Sddl
+if (-not (Test-Path -LiteralPath "$canary\keep.txt") -or $canaryAfter -ne $canaryBefore) { throw "the cleanup followed the junction: $canaryBefore became $canaryAfter" }
+Write-Output 'ok: SYSTEM deleted the locked tree and did not follow its junction'
+Remove-Tree $checkDir
+Remove-Tree $canary
 Remove-Item -Force -Path 'C:\console\tasks\check.ps1'
-Write-Output '== nothing SYSTEM runs or finds by name is writable by console-runner'
+Write-Output '== nothing SYSTEM runs, reads, or finds by name, and no pinned library, is owned or writable by console-runner'
 # The SIDs in console-runner's batch-logon token: the user and its groups.
 $tokenSids = @($sid, 'S-1-1-0', 'S-1-5-32-545', 'S-1-5-3', 'S-1-5-4', 'S-1-5-11', 'S-1-5-15', 'S-1-5-113', 'S-1-2-0', 'S-1-2-1')
 # Create files, create folders, delete children, delete, change permissions, take ownership,
@@ -1156,7 +1705,10 @@ function Test-Writable([string]$Path) {
   # A missing directory is as dangerous as a writable one if the user could create it.
   $probe = $Path
   while (-not (Test-Path -LiteralPath $probe)) { $probe = Split-Path -Parent $probe; if (-not $probe) { return $true } }
-  foreach ($rule in (Get-Acl -LiteralPath $probe).Access) {
+  $acl = Get-Acl -LiteralPath $probe
+  # The owner can always change the permissions, whatever the access list says.
+  if ($tokenSids -contains $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value) { return $true }
+  foreach ($rule in $acl.Access) {
     if ($rule.AccessControlType -ne 'Allow') { continue }
     if ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) { continue }
     try { $ruleSid = $rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } catch { continue }
@@ -1164,20 +1716,28 @@ function Test-Writable([string]$Path) {
   }
   return $false
 }
-# Positive control: C:\rust is meant to be writable by console-runner, so the check must say so.
+# Positive controls: C:\rust is meant to be writable by console-runner, and a directory it owns
+# (with no more than read access) is unsafe too; the check must say so for both.
 if (-not (Test-Writable $cargoBin)) { throw "the writability check does not detect console-runner's access to $cargoBin" }
 Write-Output "control: $cargoBin is writable by console-runner (as intended) and detected"
+$owned = 'C:\r\owned'
+New-Item -ItemType Directory -Force -Path $owned | Out-Null
+Invoke-Native "$system\icacls.exe" @($owned, '/setowner', 'console-runner') | Out-Null
+$detected = Test-Writable $owned
+Remove-Tree $owned
+if (-not $detected) { throw "the writability check does not detect a directory owned by console-runner" }
+Write-Output 'control: a directory owned by console-runner (read access only) is detected'
 $unsafe = @()
 $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine') -split ';' | Where-Object { $_.Trim() }
-foreach ($entry in @($machinePath) + @('C:\console', 'C:\console\tasks', 'C:\r')) {
+foreach ($entry in @($machinePath) + @('C:\console', 'C:\console\tasks', 'C:\console\active', 'C:\r', $devCache)) {
   $dir = [Environment]::ExpandEnvironmentVariables($entry.Trim()).TrimEnd('\')
   if (Test-Writable $dir) { $unsafe += $dir; Write-Output "unsafe: $dir" } else { Write-Output "ok: $dir" }
 }
 if (($machinePath | ForEach-Object { $_.Trim().TrimEnd('\') }) -contains $cargoBin) { $unsafe += "$cargoBin on the machine Path" }
-if ($unsafe.Count -gt 0) { throw ('writable by console-runner or its groups: ' + ($unsafe -join ', ')) }
+if ($unsafe.Count -gt 0) { throw ('owned or writable by console-runner or its groups: ' + ($unsafe -join ', ')) }
 Write-Output '== EC2Launch reset (user data runs again on instances launched from the image)'
 Invoke-Native "$env:ProgramFiles\Amazon\EC2Launch\EC2Launch.exe" @('reset', '-c')
-Invoke-Native "$system\cmd.exe" @('/d', '/c', 'rmdir', '/s', '/q', $dl)
+Remove-Tree $dl
 Remove-Item -Force -Path 'C:\console\active\bake'
 Set-Content -Path 'C:\console\last-activity' -Value 'bake'
 Write-VolumeCache -DriveLetter C
@@ -1211,6 +1771,128 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn source() -> Source<'static> {
+        Source {
+            bucket: "bucket-1",
+            region: "eu-north-1",
+            bundle: "bundles/bake-1.bundle",
+            commit: "abc1234",
+        }
+    }
+
+    fn desktop_job() -> String {
+        job(&Job {
+            os: Os::Windows,
+            run_id: "r3",
+            bucket: "b",
+            region: "eu-north-1",
+            slot: 0,
+            program: Program::Cargo,
+            cargo_args: &args(&["run", "-p", "console-ui", "--example", "grid_demo"]),
+            prepare: &[],
+            as_system: false,
+            desktop: true,
+            timeout_minutes: 60,
+        })
+    }
+
+    #[test]
+    fn a_desktop_builder_logs_its_user_on_with_a_password_only_lsa_holds() {
+        let plain = user_data(Os::Windows, false);
+        let desktop = user_data(Os::Windows, true);
+        no_placeholder_left(&desktop);
+        // The guard comes first and is the same; the desktop part follows it.
+        assert!(desktop.starts_with(plain.strip_suffix("</powershell>\n").unwrap()));
+        assert!(desktop.ends_with("}\n</powershell>\n"));
+        assert!(!plain.contains("AutoAdminLogon") && !plain.contains("LsaStorePrivateData"));
+        // Generated on the instance, set on the account, stored as the LSA secret only.
+        assert!(desktop.contains("$password = New-Password\n"));
+        assert!(desktop.contains("[ConsoleAutoLogon]::StoreSecret('DefaultPassword', $password)"));
+        assert!(desktop.contains("LsaStorePrivateData(policy, ref key, ref data)"));
+        assert!(desktop.contains("Marshal.ZeroFreeGlobalAllocUnicode(data.Buffer)"));
+        assert!(desktop.contains(
+            "Remove-ItemProperty -Path $winlogon -Name 'DefaultPassword' -ErrorAction SilentlyContinue"
+        ));
+        assert!(desktop.contains("-Name 'AutoAdminLogon' -Value '1'"));
+        assert!(desktop.contains("-Name 'DefaultUserName' -Value 'console-runner'"));
+        // The password goes nowhere else: these are the only lines that use it.
+        let uses: Vec<&str> =
+            desktop.lines().map(str::trim).filter(|l| l.contains("$password")).collect();
+        assert_eq!(
+            uses,
+            [
+                "$password = New-Password",
+                "Set-LocalUser -Name 'console-runner' -Password (ConvertTo-SecureString -String $password -AsPlainText -Force)",
+                "[ConsoleAutoLogon]::StoreSecret('DefaultPassword', $password)",
+            ]
+        );
+        assert!(desktop.contains("Remove-Variable -Name password\n"));
+        // Once per instance, then one restart, by full path; a failure is kept for the probe.
+        assert!(desktop.contains("if (-not (Test-Path -LiteralPath 'C:\\console\\desktop')) {"));
+        assert!(desktop.contains("& \"$system\\shutdown.exe\" /r /t 5"));
+        assert!(desktop.contains("Set-Content -Path 'C:\\console\\desktop-failed' -Value \"$_\""));
+        // Linux has no desktop builders.
+        assert_eq!(user_data(Os::LinuxArm64, true), user_data(Os::LinuxArm64, false));
+    }
+
+    #[test]
+    fn a_desktop_job_runs_an_interactive_task_without_a_password_and_takes_screenshots() {
+        let script = desktop_job();
+        no_placeholder_left(&script);
+        assert!(script.contains("$desktop = $true\n"));
+        let branch = script.split("    if ($desktop) {\n").nth(1).unwrap();
+        let branch = branch.split("    } else {\n").next().unwrap();
+        assert!(branch.contains("$session = Find-DesktopSession"));
+        assert!(
+            branch
+                .contains("throw 'console-runner is not logged on to the desktop of this builder'")
+        );
+        assert!(branch.contains(
+            "New-ScheduledTaskPrincipal -UserId 'console-runner' -LogonType Interactive -RunLevel Limited"
+        ));
+        assert!(branch.contains("-Principal $principal -Force"));
+        assert!(
+            branch.contains("-Argument \"-NonInteractive -WindowStyle Hidden -File $taskScript\"")
+        );
+        assert!(!branch.contains("Password") && !branch.contains("Set-LocalUser"));
+        let body = script.split("$body = @'\n").nth(1).unwrap().split("\n'@\n").next().unwrap();
+        assert!(body.contains("$desktop = $true\n"));
+        assert!(body.contains(&format!(
+            ".AddArgument(\"$out\\screenshots\").AddArgument({SCREENSHOT_EVERY_SECS}).AddArgument({SCREENSHOT_MAX})"
+        )));
+        assert!(
+            body.contains("$graphics.CopyFromScreen($area.Left, $area.Top, 0, 0, $bitmap.Size)")
+        );
+        assert!(body.contains("if ($hash -ne $last) {"));
+        assert!(body.contains("$screens.Stop()"));
+        assert!(!body.lines().any(|line| line.starts_with("'@")));
+    }
+
+    #[test]
+    fn the_desktop_probe_reports_ready_not_yet_and_failed() {
+        let probe = desktop_probe();
+        no_placeholder_left(&probe);
+        assert!(probe.contains("function Find-DesktopSession {"));
+        assert!(probe.contains("$_.SessionId -gt 0 -and $_.UserName -like '*\\console-runner'"));
+        assert!(probe.contains("exit 0 }"));
+        assert!(probe.contains("exit 1\n"));
+        assert!(probe.contains("exit 2\n"));
+        assert!(probe.contains(&format!("AddSeconds({DESKTOP_PROBE_WAIT_SECS})")));
+    }
+
+    #[test]
+    fn jobs_point_the_build_at_the_image_libraries_and_direct_runs_require_detachment() {
+        let linux = linux_job(false);
+        assert!(linux.contains("\n  CONSOLE_DEV_CACHE=/opt/console-dev )\n"));
+        let direct = direct_job(Os::LinuxArm64, &["nextest", "run"], &[]);
+        assert!(
+            direct
+                .contains("\n  CONSOLE_DEV_CACHE=/opt/console-dev CONSOLE_REQUIRE_DETACHMENT=1)\n")
+        );
+        let windows = direct_job(Os::Windows, &["nextest", "run"], &[]);
+        assert!(windows.contains("if ($true) { $env:CONSOLE_REQUIRE_DETACHMENT = '1' }"));
     }
 
     #[test]
@@ -1266,7 +1948,7 @@ mod tests {
 
     #[test]
     fn user_data_installs_a_guard_that_survives_reboots_and_holds_no_instance_value() {
-        let linux = user_data(Os::LinuxArm64);
+        let linux = user_data(Os::LinuxArm64, false);
         assert!(linux.starts_with("#!/bin/bash\n"));
         assert!(linux.contains("systemctl enable --now console-guard.timer"));
         assert!(linux.contains("/etc/systemd/system/console-guard.timer"));
@@ -1277,7 +1959,7 @@ mod tests {
         assert!(!linux.contains("shutdown -h +"), "no in-memory timer");
         no_placeholder_left(&linux);
 
-        let windows = user_data(Os::Windows);
+        let windows = user_data(Os::Windows, false);
         assert!(windows.starts_with("<powershell>\n") && windows.ends_with("</powershell>\n"));
         assert!(windows.contains("$startup = New-ScheduledTaskTrigger -AtStartup"));
         assert!(windows.contains("$startup.Repetition = $every.Repetition"));
@@ -1291,26 +1973,26 @@ mod tests {
         no_placeholder_left(&windows);
 
         // Nothing depends on the launch, so an image baked from a builder carries a correct guard.
-        assert_eq!(user_data(Os::LinuxArm64), linux);
+        assert_eq!(user_data(Os::LinuxArm64, false), linux);
         assert!(!linux.contains("2026") && !windows.contains("2026"));
     }
 
     #[test]
     fn the_guard_deadline_is_the_earlier_of_the_tag_and_boot_plus_the_maximum_lifetime() {
-        let linux = user_data(Os::LinuxArm64);
+        let linux = user_data(Os::LinuxArm64, false);
         assert!(linux.contains("deadline=$(( boot + 180 * 60 ))"));
         assert!(linux.contains("if [ \"$tagged\" -lt \"$deadline\" ]; then deadline=$tagged; fi"));
-        let windows = user_data(Os::Windows);
+        let windows = user_data(Os::Windows, false);
         assert!(windows.contains("$deadline = $boot.AddMinutes(180)"));
         assert!(windows.contains("if ($tagged -lt $deadline) { $deadline = $tagged }"));
     }
 
     #[test]
     fn the_guard_uses_system_programs_by_full_path_or_a_fixed_path() {
-        let linux = user_data(Os::LinuxArm64);
+        let linux = user_data(Os::LinuxArm64, false);
         assert_eq!(linux.matches(&format!("export PATH={LINUX_ROOT_PATH}\n")).count(), 2);
         assert!(!linux.contains("/opt/cargo"));
-        let windows = user_data(Os::Windows);
+        let windows = user_data(Os::Windows, false);
         assert!(windows.contains("$shutdown = \"$env:SystemRoot\\System32\\shutdown.exe\""));
         assert!(windows.contains("-Execute \"$system\\WindowsPowerShell\\v1.0\\powershell.exe\""));
         assert!(windows.contains("& \"$system\\icacls.exe\" 'C:\\console' /inheritance:r"));
@@ -1351,6 +2033,7 @@ mod tests {
             cargo_args: &args(cargo),
             prepare: &[],
             as_system,
+            desktop: false,
             timeout_minutes: 60,
         })
     }
@@ -1370,6 +2053,7 @@ mod tests {
             cargo_args: &args(cargo),
             prepare: &[],
             as_system,
+            desktop: false,
             timeout_minutes: 45,
         })
     }
@@ -1560,14 +2244,21 @@ mod tests {
         assert!(
             script.contains("-User 'console-runner' -Password $password -RunLevel Limited -Force")
         );
-        assert!(script.contains("Remove-Variable -Name password, bytes"));
+        assert!(script.contains("Remove-Variable -Name password\n"));
         assert!(
             script.contains(
                 "New-Object System.Threading.Mutex($false, 'Global\\console-runner-logon')"
             )
         );
         // The password is made on the instance: no value travels in the script.
-        assert!(script.contains("$password = [Convert]::ToBase64String($bytes) + 'aA1!'"));
+        assert!(script.contains("$password = New-Password\n"));
+        assert!(script.contains("return [Convert]::ToBase64String($bytes) + 'aA1!'"));
+        assert!(script.contains("$desktop = $false\n"));
+        // The image's pinned libraries, found the way a developer's PC finds them.
+        let body = script.split("$body = @'\n").nth(1).unwrap().split("\n'@\n").next().unwrap();
+        assert!(body.contains("$env:CONSOLE_DEV_CACHE = 'C:\\console-dev'\n"));
+        assert!(body.contains("$env:CONSOLE_REQUIRE_PINNED_CONPTY = '1'\n"));
+        assert!(body.contains("if ($false) { $env:CONSOLE_REQUIRE_DETACHMENT = '1' }"));
         assert!(script.contains("New-TimeSpan -Minutes $timeoutMinutes"));
         assert!(script.contains("$timeoutMinutes = 45\n"));
         assert!(script.contains("$cargoArgs = @('nextest', 'run', '-p', 'console-domain')"));
@@ -1597,7 +2288,7 @@ mod tests {
         assert!(script.contains("if ($code -eq 3010) {"));
         // A merged stderr line is printed as its text, never as a raw error record (an empty one
         // would print as "System.Management.Automation.RemoteException").
-        let bake = bake(Os::Windows, &toolchain());
+        let bake = bake(Os::Windows, &toolchain(), &source());
         for text in [&script, &bake] {
             assert!(!text.contains("ForEach-Object { \"$_\" }"));
             assert!(!text.contains("ForEach-Object { $log.WriteLine(\"$_\") }"));
@@ -1634,28 +2325,96 @@ mod tests {
         }
         // Task scripts live where only SYSTEM and Administrators can write.
         assert!(wrapper.contains("$taskScript = \"C:\\console\\tasks\\task-$slot.ps1\""));
-        // console-runner owns and may modify this run's two directories, and nothing else.
+        // console-runner may modify this run's two directories, and nothing else; it owns the
+        // working directory only, never the output directory with the files SYSTEM reads.
         assert!(
             wrapper.contains("& \"$system\\icacls.exe\" $dir /grant 'console-runner:(OI)(CI)M'")
         );
-        assert!(wrapper.contains("& \"$system\\icacls.exe\" $dir /setowner 'console-runner'"));
         assert!(wrapper.contains("foreach ($dir in @($work, $out)) {"));
-        // Files the user's task wrote are read only as plain files.
-        assert!(wrapper.contains("if (-not (Test-PlainFile $log)) { return }"));
-        assert!(wrapper.contains("if (Test-PlainFile $exitFile) {"));
+        assert!(wrapper.contains("& \"$system\\icacls.exe\" $work /setowner 'console-runner'"));
+        assert_eq!(wrapper.matches("/setowner").count(), 2, "one call and its error message");
+        assert!(!wrapper.contains("$out /setowner") && !wrapper.contains("$dir /setowner"));
+    }
+
+    #[test]
+    fn system_reads_only_its_own_run_files_through_handles_it_opened_first() {
+        let script = windows_job(false, &["check"]);
+        let body = script.split("$body = @'\n").nth(1).unwrap().split("\n'@\n").next().unwrap();
+        let wrapper = script.replace(body, "");
+        // Made by SYSTEM, opened, and only then is the runner given access to the directory.
+        let log = wrapper.find("$logFile = Open-RunFile (Join-Path $out 'job.log')").unwrap();
+        let exit = wrapper.find("$exitFile = Open-RunFile (Join-Path $out 'exit-code')").unwrap();
+        let grant = wrapper.find("/grant 'console-runner:(OI)(CI)M'").unwrap();
+        assert!(log < grant && exit < grant);
+        // The runner may read and write them; not delete, rename, re-permission, or own them.
+        assert!(PS_RUN_FILE.contains(
+            "/inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' 'console-runner:(R,W)'"
+        ));
+        // Read share and write share, no delete share: nobody renames or deletes it meanwhile.
+        assert!(
+            PS_RUN_FILE
+                .contains("New-Object System.IO.FileStream($Path, 'Open', 'Read', 'ReadWrite', 1)")
+        );
+        // Every read goes through those handles; nothing of the run is opened by name.
+        assert!(wrapper.contains("$bytes = Read-RunFile $logFile $script:position"));
+        assert!(wrapper.contains("Read-RunFile $exitFile 0"));
+        for by_name in [
+            "Get-Content -LiteralPath $exitFile",
+            "Get-Content -LiteralPath $log",
+            "Test-Path $exitFile",
+        ] {
+            assert!(!wrapper.contains(by_name), "{by_name}");
+        }
+        // The handles are closed before the tree is deleted.
+        let cleanup = wrapper.rsplit("} finally {\n  $ErrorActionPreference = 'Continue'").next();
+        let cleanup = cleanup.unwrap();
+        assert!(
+            cleanup.find("$logFile.Dispose()").unwrap() < cleanup.find("Remove-Tree $out").unwrap()
+        );
+    }
+
+    #[test]
+    fn system_takes_a_locked_tree_back_without_following_links() {
+        let tree = PS_REMOVE_TREE;
+        let first = tree.find("rmdir /s /q $Path 2>$null").unwrap();
+        let take = tree.find("takeown.exe\" /f $Path /a /r /d y /skipsl").unwrap();
+        let grant =
+            tree.find("icacls.exe\" $Path /grant '*S-1-5-18:(OI)(CI)F' /t /c /l /q").unwrap();
+        let again = tree.rfind("rmdir /s /q $Path").unwrap();
+        assert!(first < take && take < grant && grant < again);
+        // Only what rmdir left behind is taken back.
+        let between = &tree[first..take];
+        assert!(between.contains("if (-not (Test-Path -LiteralPath $Path)) { return }"));
+        // The job and the bake use this one function.
+        assert!(windows_job(false, &["check"]).contains(tree));
+        assert!(bake(Os::Windows, &toolchain(), &source()).contains(tree));
     }
 
     #[test]
     fn bakes_lock_down_what_system_and_root_use_and_check_it() {
-        let windows = bake(Os::Windows, &toolchain());
+        let windows = bake(Os::Windows, &toolchain(), &source());
         assert!(!windows.contains("SetEnvironmentVariable"), "the machine Path is not changed");
         assert!(windows.contains("'C:\\r', '/inheritance:r', '/grant:r'"));
         assert!(windows.contains(
-            "foreach ($entry in @($machinePath) + @('C:\\console', 'C:\\console\\tasks', 'C:\\r'))"
+            "foreach ($entry in @($machinePath) + @('C:\\console', 'C:\\console\\tasks', \
+             'C:\\console\\active', 'C:\\r', $devCache))"
         ));
-        assert!(windows.contains("throw ('writable by console-runner or its groups: '"));
-        // The check proves it can see a writable directory before it trusts a clean result.
+        assert!(windows.contains("throw ('owned or writable by console-runner or its groups: '"));
+        // An owner can change the permissions: a runner-owned directory is unsafe.
+        assert!(windows.contains(
+            "if ($tokenSids -contains $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value) \
+             { return $true }"
+        ));
+        // The check proves it can see a writable and an owned directory before it trusts a
+        // clean result.
         assert!(windows.contains("if (-not (Test-Writable $cargoBin)) { throw"));
+        assert!(windows.contains(
+            "Invoke-Native \"$system\\icacls.exe\" @($owned, '/setowner', 'console-runner')"
+        ));
+        assert!(windows.contains("if (-not $detected) { throw"));
+        // The developer cache is locked down before anything is put in it.
+        let lock = windows.find("Invoke-Native \"$system\\icacls.exe\" @($devCache, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', '*S-1-5-32-545:(OI)(CI)RX')").unwrap();
+        assert!(lock < windows.find("@('xtask', 'conpty')").unwrap());
         for bare in [
             "Invoke-Native 'icacls.exe'",
             "Invoke-Native 'tar.exe'",
@@ -1664,12 +2423,106 @@ mod tests {
         ] {
             assert!(!windows.contains(bare), "bare call {bare} in the Windows bake");
         }
-        let linux = bake(Os::LinuxArm64, &toolchain());
-        assert!(
-            linux.contains(&format!("for dir in $(echo '{LINUX_ROOT_PATH}' | tr ':' ' '); do"))
-        );
+        let linux = bake(Os::LinuxArm64, &toolchain(), &source());
+        assert!(linux.contains(&format!(
+            "for dir in $(echo '{LINUX_ROOT_PATH}' | tr ':' ' ') /var/console /var/console/active \
+             /opt/console-dev; do"
+        )));
         assert!(linux.contains("sudo -u runner test -w \"$probe\""));
         assert!(linux.contains("sudo -u runner test -w /opt/cargo/bin || {"));
+        assert!(linux.contains("[ \"$(stat -L -c %U /opt/cargo/bin)\" != root ] || {"));
+        assert!(linux.contains("install -d -m 0755 -o root -g root /opt/console-dev"));
+        assert!(
+            linux.contains("find /opt/console-dev \\( ! -user root -o -perm -o+w \\) -print -quit")
+        );
+    }
+
+    #[test]
+    fn bakes_build_the_pinned_libraries_from_the_checkout_with_cargo_xtask() {
+        let linux = bake(Os::LinuxArm64, &toolchain(), &source());
+        no_placeholder_left(&linux);
+        assert!(
+            linux.contains("aws s3 cp 's3://bucket-1/bundles/bake-1.bundle' \"$dl/src.bundle\"")
+        );
+        assert!(linux.contains("  cargo fetch --locked\n"));
+        assert!(linux.contains("CONSOLE_DEV_CACHE=/opt/console-dev\n"));
+        assert!(linux.contains(
+            "  cargo 'xtask' 'vt' '--target' 'aarch64-unknown-linux-gnu' '--target' \
+             'x86_64-unknown-linux-gnu'\n"
+        ));
+        assert!(linux.contains("== Console at abc1234:"));
+        // GPUI's Linux dependencies are installed, and the libraries are built before the
+        // toolchain goes to runner.
+        assert!(
+            linux.contains(&format!("--no-install-recommends {}\n", GPUI_LINUX_PACKAGES.join(" ")))
+        );
+        assert!(
+            linux.find("cargo fetch --locked").unwrap()
+                < linux.find("chown -R runner:runner").unwrap()
+        );
+        let windows = bake(Os::Windows, &toolchain(), &source());
+        no_placeholder_left(&windows);
+        assert!(windows.contains("'s3', 'cp', 's3://bucket-1/bundles/bake-1.bundle', \"$dl\\src.bundle\", '--region', 'eu-north-1'"));
+        assert!(windows.contains("Invoke-Native \"$cargoBin\\cargo.exe\" @('fetch', '--locked')"));
+        assert!(windows.contains("Invoke-Native \"$cargoBin\\cargo.exe\" @('xtask', 'conpty')"));
+        assert!(windows.contains(
+            "Invoke-Native \"$cargoBin\\cargo.exe\" @('xtask', 'vt', '--target', 'x86_64-pc-windows-msvc')"
+        ));
+        assert!(windows.contains("$devCache = 'C:\\console-dev'\n"));
+        assert!(
+            windows.find("@('xtask', 'conpty')").unwrap()
+                < windows.find("/grant', 'console-runner:(OI)(CI)M')").unwrap()
+        );
+    }
+
+    #[test]
+    fn the_windows_image_gives_console_runner_the_input_methods_and_a_desktop_for_gui_tests() {
+        let windows = bake(Os::Windows, &toolchain(), &source());
+        // Each input method must be registered in the system, then it goes into the user's list.
+        assert!(
+            windows
+                .contains("$key = 'HKLM:\\SOFTWARE\\Microsoft\\CTF\\TIP\\' + $id.Substring(0, 38)")
+        );
+        assert!(
+            windows
+                .contains("'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Keyboard Layouts\\' + $id")
+        );
+        let check =
+            windows.split("$checkScript = @'\n").nth(1).unwrap().split("\n'@\n").next().unwrap();
+        assert!(check.contains("$languages = New-WinUserLanguageList -Language 'en-US'"));
+        assert!(check.contains("Set-WinUserLanguageList -LanguageList $languages -Force"));
+        for (tag, tip) in INPUT_METHODS {
+            assert!(check.contains(&format!("@('{tag}', '{tip}')")), "{tag}");
+        }
+        assert!(windows.contains("throw \"console-runner does not have $($pair[0]) $($pair[1])\""));
+        assert!(check.contains("-Name 'ScreenSaveActive' -Value '0'"));
+        assert!(check.contains("-Name 'ForegroundLockTimeout' -Value 0 -Type DWord"));
+        assert!(windows.contains("@('/change', 'monitor-timeout-ac', '0')"));
+        // What a run may not do is tried by console-runner and checked by SYSTEM.
+        for line in [
+            "run file: append allowed",
+            "run file: delete refused",
+            "run file: rename refused",
+            "run file: permission change refused",
+            "run directory: permission change refused",
+            "locked tree: junction True",
+        ] {
+            assert!(windows.contains(&format!("Test-Report '{line}'")), "{line}");
+        }
+        assert!(windows.contains("control: rmdir alone leaves the locked tree"));
+        assert!(windows.contains("if (-not (Test-Path -LiteralPath \"$canary\\keep.txt\") -or $canaryAfter -ne $canaryBefore)"));
+        assert!(check.contains("mklink /j \"$tree\\sub\\link\" 'C:\\console\\canary'"));
+    }
+
+    #[test]
+    fn input_methods_are_pairs_of_a_language_and_a_windows_input_method() {
+        assert_eq!(INPUT_METHODS.len(), 6);
+        for (tag, tip) in INPUT_METHODS {
+            let (lang, id) = tip.split_once(':').unwrap();
+            assert_eq!(lang.len(), 4, "{tag}");
+            assert!(id.len() == 8 || (id.len() == 76 && id.starts_with('{')), "{tag}: {id}");
+        }
+        assert_eq!(ps_pairs(&[("a", "b'c"), ("d", "e")]), "@(@('a', 'b''c'), @('d', 'e'))");
     }
 
     #[test]
@@ -1708,7 +2561,7 @@ mod tests {
     #[test]
     fn bakes_pin_every_download_and_install_the_toolchain_and_the_user() {
         for os in Os::ALL {
-            let script = bake(os, &toolchain());
+            let script = bake(os, &toolchain(), &source());
             no_placeholder_left(&script);
             let pins = pins::for_os(os);
             let mut all =
@@ -1722,14 +2575,14 @@ mod tests {
             assert!(script.contains("rustfmt,clippy"));
             assert!(script.contains("aarch64-apple-darwin"));
         }
-        let windows = bake(Os::Windows, &toolchain());
+        let windows = bake(Os::Windows, &toolchain(), &source());
         assert!(windows.contains("'--add', 'Microsoft.VisualStudio.Component.VC.Tools.ARM64'"));
         assert!(windows.contains("EC2Launch.exe\" @('reset', '-c')"));
         assert!(windows.contains("New-LocalUser -Name 'console-runner'"));
         assert!(windows.contains("throw 'console-runner must not be an administrator'"));
         assert!(windows.contains("SeBatchLogonRight = *$sid"));
         assert!(windows.contains("throw 'console-runner does not run at Medium integrity'"));
-        let linux = bake(Os::LinuxArm64, &toolchain());
+        let linux = bake(Os::LinuxArm64, &toolchain(), &source());
         assert!(linux.contains("gcc-x86-64-linux-gnu"));
         assert!(
             linux.contains("[target.x86_64-unknown-linux-gnu]\nlinker = \"x86_64-linux-gnu-gcc\"")
@@ -1744,9 +2597,12 @@ mod tests {
     fn no_script_overrides_the_execution_policy_or_encodes_itself() {
         let cargo = args(&["check"]);
         let mut scripts = vec![];
+        scripts.push(desktop_probe());
+        scripts.push(desktop_job());
         for os in Os::ALL {
-            scripts.push(user_data(os));
-            scripts.push(bake(os, &toolchain()));
+            scripts.push(user_data(os, false));
+            scripts.push(user_data(os, true));
+            scripts.push(bake(os, &toolchain(), &source()));
             for as_system in [false, true] {
                 scripts.push(job(&Job {
                     os,
@@ -1758,6 +2614,7 @@ mod tests {
                     cargo_args: &cargo,
                     prepare: &[],
                     as_system,
+                    desktop: false,
                     timeout_minutes: 60,
                 }));
             }
@@ -1781,6 +2638,7 @@ mod tests {
             cargo_args: &args(cargo),
             prepare: &args(prepare),
             as_system: false,
+            desktop: false,
             timeout_minutes: 30,
         })
     }

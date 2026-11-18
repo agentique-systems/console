@@ -25,6 +25,11 @@ pub const MEMORY_KEY: &str = "ConsoleMemGiB";
 /// builders, image bakes, and builders of `--as-system` runs carry `no` and serve one run.
 pub const REUSE_KEY: &str = "ConsoleReuse";
 
+/// The tag that marks a Windows desktop builder (`yes`): its standard user is logged on to the
+/// console session, and it takes only `remote run --desktop` runs (the scripts' "Desktop
+/// builders").
+pub const DESKTOP_KEY: &str = "ConsoleDesktop";
+
 /// An ordered list of tags.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tags(Vec<(String, String)>);

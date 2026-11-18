@@ -22,13 +22,6 @@ Section 'CJK fonts'
 Get-ChildItem "$env:SystemRoot\Fonts" -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(YuGoth|msyh|malgun|meiryo|msgothic|simsun)' } | Select-Object Name | Format-Table | Out-String
 Section 'language cmdlets'
 Get-Command Install-Language, Get-InstalledLanguage, Set-WinUserLanguageList, Get-WinUserLanguageList -ErrorAction SilentlyContinue | Select-Object Name, Source | Format-Table | Out-String
-Section 'install Language.Basic ja-JP and Language.Fonts.Jpan (timing)'
-foreach ($name in 'Language.Basic~~~ja-JP~0.0.1.0', 'Language.Fonts.Jpan~~~und-JPAN~0.0.1.0') {
-  $started = Get-Date
-  try { Add-WindowsCapability -Online -Name $name -ErrorAction Stop | Select-Object Online, RestartNeeded | Format-List | Out-String } catch { "error: $_" }
-  "$name took $([int]((Get-Date) - $started).TotalSeconds) s; state now $((Get-WindowsCapability -Online -Name $name).State)"
-}
-foreach ($clsid in '{03B5835F-F03C-411B-9CE2-AA23E1171E36}') { "$clsid registered after install: $(Test-Path "HKLM:\SOFTWARE\Microsoft\CTF\TIP\$clsid")" }
 Section 'junction semantics of takeown /r and icacls /t on a tree that locks SYSTEM out'
 $root = 'C:\probe'
 function Show-Owner([string]$Path) { $acl = Get-Acl -LiteralPath $Path -ErrorAction SilentlyContinue; if ($acl) { "$Path owner $($acl.Owner); " + (($acl.Access | ForEach-Object { "$($_.IdentityReference)=$($_.FileSystemRights)" }) -join ', ') } else { "$Path unreadable" } }
