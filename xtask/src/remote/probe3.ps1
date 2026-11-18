@@ -23,21 +23,22 @@ function Remove-Tree([string]$Path) {
   # What these programs print on standard error is expected and must not end the caller
   # (Windows PowerShell makes redirected standard error a terminating error under 'Stop').
   $ErrorActionPreference = 'Continue'
-  & "$system\cmd.exe" /d /c rmdir /s /q $Path 2>&1 | Out-Null
+  & "$system\cmd.exe" /d /c rmdir /s /q $Path 2>&1 | ForEach-Object { "  > $_" }
   if (-not (Test-Path -LiteralPath $Path)) { return }
   $queue = New-Object 'System.Collections.Generic.Queue[string]'
   $queue.Enqueue($Path)
   $taken = 0
   while ($queue.Count -gt 0 -and $taken -lt 1000) {
     $dir = $queue.Dequeue()
+    "  walk: $dir"
     $taken++
-    & "$system\takeown.exe" /f $dir /a 2>&1 | Out-Null
-    & "$system\icacls.exe" $dir /grant '*S-1-5-18:F' /c /q 2>&1 | Out-Null
+    & "$system\takeown.exe" /f $dir /a 2>&1 | ForEach-Object { "  > $_" }
+    & "$system\icacls.exe" $dir /grant '*S-1-5-18:F' /c /q 2>&1 | ForEach-Object { "  > $_" }
     foreach ($entry in @(Get-ChildItem -LiteralPath $dir -Force -Directory -ErrorAction SilentlyContinue)) {
       if (-not ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $queue.Enqueue($entry.FullName) }
     }
   }
-  & "$system\cmd.exe" /d /c rmdir /s /q $Path 2>&1 | Out-Null
+  & "$system\cmd.exe" /d /c rmdir /s /q $Path 2>&1 | ForEach-Object { "  > $_" }
   if (Test-Path -LiteralPath $Path) { Write-Output "warning: $Path could not be deleted" }
 }
 function Open-RunFile([string]$Path) {
@@ -184,7 +185,15 @@ try { $null = Get-ChildItem -LiteralPath "$checkDir\locked" -Force -ErrorAction 
 if ($listed) { throw 'the locked tree did not lock SYSTEM out; the cleanup check proves nothing' }
 Write-Output 'control: SYSTEM cannot list the locked tree'
 Remove-Tree "$checkDir\locked"
-if (Test-Path -LiteralPath "$checkDir\locked") { throw 'SYSTEM could not delete a tree that locks it out' }
+if (Test-Path -LiteralPath "$checkDir\locked") {
+  'diag: what is left'
+  & "$system\cmd.exe" /d /c dir /s /a /b "$checkDir\locked" 2>&1 | ForEach-Object { "  dir> $_" }
+  foreach ($p in "$checkDir\locked", "$checkDir\locked\sub", "$checkDir\locked\sub\locked.txt", "$checkDir\locked\sub\link") {
+    & "$system\icacls.exe" $p 2>&1 | ForEach-Object { "  icacls> $_" }
+    $item = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
+    if ($item) { "  attributes $p : $($item.Attributes)" }
+  }
+}if (Test-Path -LiteralPath "$checkDir\locked") { throw 'SYSTEM could not delete a tree that locks it out' }
 $canaryAfter = (Get-Acl -LiteralPath $canary).Sddl + ' | ' + (Get-Acl -LiteralPath "$canary\keep.txt").Sddl
 if (-not (Test-Path -LiteralPath "$canary\keep.txt") -or $canaryAfter -ne $canaryBefore) { throw "the cleanup followed the junction: $canaryBefore became $canaryAfter" }
 Write-Output 'ok: SYSTEM deleted the locked tree and did not follow its junction'
