@@ -188,6 +188,7 @@ Spot choice 2026-11-15: Linux arm64 c7g.4xlarge $0.0685/h; Windows m6i.2xlarge $
 |---|---|---|
 | ac7d784 (M0-06 + M0-07) | Windows 10 local (slot) | fmt ok; hygiene 0 violations; clippy `-D warnings` ok for console-pty, -platform, -client, consoled, integration-tests, xtask; nextest 1148/1148 passed (job cases print visible SKIPs inside cargo's job) |
 | 1b83e75 (after M0-18, M0-19, M0-16) | Linux arm64, EC2 | **`cargo xtask ci` PASSED**: fmt, hygiene, clippy, nextest 2,146/2,146, x86_64 Linux check, deny (Windows/Apple targets skipped with reasons) |
+| e315e04 (after M0-17 rounds 1–2, M0-21, M0-22, hygiene fix for `vendor/`) | Linux arm64, EC2 | **`cargo xtask ci` PASSED**: nextest 2,176/2,176 (run 20261118-184738-c0ef). Windows pending M0-17 final image (aarch64 vt) and M0-25 (first completion latency on a fresh builder: powershell 5.1 fails at 32 s, pwsh passes at 46 s) |
 | adca946 (after M0-05, M0-12, lock and clippy fixes) | Linux arm64, EC2 | clippy `--all-targets -D warnings` on all default members: clean (M0-12 had left 3 xtask clippy errors; fixed by the lead). Rule from now on: every merge batch runs clippy **and** nextest on Linux |
 | 65371cd (after M0-05) | Linux arm64, EC2 | nextest 2,074/2,075 (only deferred console-wsl) |
 | 18fab42 (after M0-09, M0-11, M0-04) | Linux arm64, EC2 | nextest default members 2,140/2,143; failing only retiring `console-shell` (2) and deferred `console-wsl` (1) |
