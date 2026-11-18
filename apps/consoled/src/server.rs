@@ -333,6 +333,39 @@ mod tests {
         assert!(matches!(ipc::connect(&channel).await, Err(ipc::IpcError::NotRunning)));
     }
 
+    /// Spec §6.1, §6.8: a connection that is already waiting at the endpoint when the idle
+    /// deadline passes is accepted and served; the daemon does not exit with it unserved
+    /// (which resets it). Here the client connects before the daemon serves and the paused
+    /// clock is past the deadline when serving starts, so both are ready at the first look,
+    /// 16 times.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_waiting_at_the_idle_deadline_is_served() {
+        for _ in 0..16 {
+            let channel = unique_channel("deadline");
+            let idle = Duration::from_secs(1);
+            let (hub, signals) = Hub::new(identity(&channel), Limits::default(), Some(idle));
+            let hub = Arc::new(Mutex::new(hub));
+            let listener = Listener::bind(&channel).expect("bind");
+            let connecting = tokio::spawn({
+                let channel = channel.clone();
+                async move { Peer::connect(&channel).await }
+            });
+            // The connection reaches the endpoint, then the clock passes the deadline.
+            tokio::time::sleep(idle * 2).await;
+            let serving = Arc::clone(&hub);
+            let task = tokio::spawn(async move {
+                serve(listener, serving, signals, &mut NoControlEvents).await
+            });
+            let mut peer = timeout(STEP, connecting)
+                .await
+                .expect("served in time")
+                .expect("the waiting client was served");
+            assert_eq!(peer.clients().await, 1);
+            peer.stop().await;
+            assert_eq!(timeout(STEP, task).await.unwrap().unwrap(), StopReason::Requested);
+        }
+    }
+
     /// The connection limit as a peer meets it at the real endpoint: a typed refusal and a
     /// close for the connection beyond the limit, nothing at all for the others.
     #[tokio::test]
