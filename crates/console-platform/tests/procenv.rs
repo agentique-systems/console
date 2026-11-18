@@ -1,5 +1,5 @@
 //! Contract tests for `console_platform::procenv` that run the same way on every platform
-//! (spec §6.6 "Process environment and terminal identity", §3.4 `LaunchSpec.env_overrides`,
+//! (spec §6.7 "Process environment and terminal identity", §3.4 `LaunchSpec.env_overrides`,
 //! §14.1 "Platform adapters: environment capture").
 
 use std::ffi::{OsStr, OsString};

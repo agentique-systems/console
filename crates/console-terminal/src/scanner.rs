@@ -1,7 +1,7 @@
 //! Position-exact marker pre-scanner (spec §5.3, §5.4 rules 4–5, §6.4).
 //!
 //! Neither VT-library candidate reports OSC 133, OSC 7, the private OSC 7711, or APC at the byte
-//! position where it occurred (ADR-011). The [`MarkerScanner`] therefore sits in front of the VT
+//! position where it occurred (ADR-103). The [`MarkerScanner`] therefore sits in front of the VT
 //! library and splits a PTY byte stream into plain VT bytes and [`Marker`]s, in stream order.
 //!
 //! # Rules
@@ -40,7 +40,7 @@ const CUT: &[u8] = &[CAN];
 /// A lone `ESC` that was held back at the end of a feed and turned out to be VT data.
 const LONE_ESC: &[u8] = &[ESC];
 
-/// Number of the Console-private OSC (ADR-008): `ESC ] 7711 ; <nonce> ; <verb> [; <arg>]… ST`.
+/// Number of the Console-private OSC (ADR-102): `ESC ] 7711 ; <nonce> ; <verb> [; <arg>]… ST`.
 /// It is always intercepted and reported as [`Marker::Osc`]; the session controller checks the
 /// nonce, the scanner does not.
 pub const CONSOLE_OSC: u32 = 7711;
@@ -204,7 +204,7 @@ enum State {
 /// `max(max_osc_payload, max_apc_payload) + SCAN_OVERHEAD` bytes between feeds, and its state
 /// survives any split of the stream into feeds (spec §5.3, §5.4 rule 5, §6.4).
 ///
-/// OSC 133, OSC 7, the Console-private OSC 7711 (ADR-008), and APC are always intercepted;
+/// OSC 133, OSC 7, the Console-private OSC 7711 (ADR-102), and APC are always intercepted;
 /// further OSC numbers (OSC 9 for the `9;9` working directory of `cmd.exe`) are added with
 /// [`MarkerScanner::with_extra_osc`]. Every other sequence passes through byte for byte. The
 /// only byte the scanner adds is one `CAN` in place of each removed sequence.

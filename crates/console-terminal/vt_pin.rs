@@ -5,7 +5,7 @@
 //! * `cargo xtask vt` downloads the pinned Zig toolchain and the pinned libghostty-vt source and
 //!   dependency tarballs, checks each against its SHA-256 below, builds the static library, and
 //!   installs it in [`lib_dir`] with a [`STAMP_FILE`] whose text is [`stamp_text`];
-//! * the build script of `console-terminal` (feature `ghostty`) links the library from
+//! * the build script of `console-terminal` links the library from
 //!   [`lib_dir`] and refuses one whose stamp does not match. It never touches the network.
 //!
 //! The file uses only `std`, so both can include it with `#[path]`.

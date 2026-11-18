@@ -1,30 +1,17 @@
 [package]
 name = "console-terminal"
-description = "Adapter over the chosen VT library (spec §5.6, §12.1, ADR-011)."
+description = "Adapter over the chosen VT library (spec §5.6, §12.1, ADR-103)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
-[features]
-default = ["alacritty"]
-# VT backends (ADR-011). `DefaultScreen` needs at least one of them.
-alacritty = ["dep:alacritty_terminal", "dep:unicode-width"]
-# libghostty-vt through Console's own binding (src/ghostty/ffi.rs). The library is built once by
-# `cargo xtask vt` (pinned Zig and source, SHA-256 verified); build.rs only links it and never
-# touches the network (spec §5.7, §13.5). Off by default until Spike V is decided.
-ghostty = ["dep:serde_json"]
-
 [dependencies]
 thiserror = { workspace = true }
 memchr = { workspace = true }
-# Pinned exactly: the adapter forwards every `vte::ansi::Handler` method by hand (ADR-011).
-alacritty_terminal = { workspace = true, optional = true }
-# Must stay the version `alacritty_terminal` resolves to: the adapter uses the same width table.
-unicode-width = { workspace = true, optional = true }
 # Reads the packed cell layout from libghostty-vt's type manifest (`ghostty_type_json`).
-serde_json = { workspace = true, optional = true }
+serde_json = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }

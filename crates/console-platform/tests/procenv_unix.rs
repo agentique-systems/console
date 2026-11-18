@@ -1,4 +1,4 @@
-//! POSIX behaviour of `console_platform::procenv::LoginEnv` (spec §6.6: macOS "captured once
+//! POSIX behaviour of `console_platform::procenv::LoginEnv` (spec §6.7: macOS "captured once
 //! from a login shell", Linux "inherited from the session/systemd user environment; optionally
 //! captured from a login shell").
 //!

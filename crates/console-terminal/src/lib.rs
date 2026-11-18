@@ -1,6 +1,6 @@
 //! VT state adapter (spec §12: `console-terminal`).
 //!
-//! Hides the selected VT library (ADR-011) behind Console's own types so it can be
+//! Hides the selected VT library (ADR-103) behind Console's own types so it can be
 //! replaced. UI crates never see VT-library internals (spec §12).
 //!
 //! The crate has three parts, all sans-I/O:
@@ -9,11 +9,10 @@
 //!   OSC 7, the Console-private OSC 7711, APC) at their exact byte positions (spec §5.3, §5.4).
 //! * [`Emulator`] is the adapter a session host uses (spec v2.0 §5.2, §5.3, §7.4, §12.2): run
 //!   output as logical lines, clear markers, live-screen updates with changed rows, filtered
-//!   replies. It works the same over either library.
-//! * [`VtScreen`] is the seam to one emulator library: `alacritty_terminal`
-//!   ([`AlacrittyScreen`], feature `alacritty`, the default) or libghostty-vt through
-//!   Console's own binding (`GhosttyScreen`, feature `ghostty`; the library is built by
-//!   `cargo xtask vt`). [`DefaultScreen`] names the default.
+//!   replies. It works over any [`VtScreen`].
+//! * [`VtScreen`] is the seam to the emulator library, libghostty-vt through Console's own
+//!   binding ([`GhosttyScreen`]; the library is built by `cargo xtask vt`). [`DefaultScreen`]
+//!   names it.
 //!
 //! A session wires them together like this (the block controller of spec §5.3 decides which
 //! screen is active; that logic lives in `console-blocks`):
@@ -40,10 +39,7 @@
 // Only the libghostty-vt binding uses `unsafe` (FFI); everything else stays safe code.
 #![deny(unsafe_code)]
 
-#[cfg(feature = "alacritty")]
-mod alacritty;
 mod emulator;
-#[cfg(feature = "ghostty")]
 #[allow(unsafe_code, reason = "FFI binding to the libghostty-vt C ABI")]
 mod ghostty;
 mod parse;
@@ -54,10 +50,7 @@ mod screen;
 #[cfg(test)]
 mod conformance;
 
-#[cfg(feature = "alacritty")]
-pub use crate::alacritty::AlacrittyScreen;
 pub use crate::emulator::{Emulator, MAX_LINE_BYTES, OutputEvent, OutputLine, ScreenUpdate};
-#[cfg(feature = "ghostty")]
 pub use crate::ghostty::{GhosttyScreen, LibraryMemory};
 pub use crate::parse::ParserDialect;
 pub use crate::scanner::{
@@ -70,14 +63,8 @@ pub use crate::screen::{
     ScreenError, ScreenOptions, Scrolled, Style, StyleRun, VtScreen,
 };
 
-/// The VT backend Console builds on (ADR-011).
-#[cfg(feature = "alacritty")]
-pub type DefaultScreen = AlacrittyScreen;
+/// The VT backend Console builds on (ADR-103).
+pub type DefaultScreen = GhosttyScreen;
 
 /// The emulator adapter over [`DefaultScreen`] (spec §5.7).
-#[cfg(any(feature = "alacritty", feature = "ghostty"))]
 pub type DefaultEmulator = Emulator<DefaultScreen>;
-
-/// The VT backend Console builds on (ADR-011).
-#[cfg(all(feature = "ghostty", not(feature = "alacritty")))]
-pub type DefaultScreen = GhosttyScreen;

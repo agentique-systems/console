@@ -1,5 +1,5 @@
 //! `cargo xtask conpty`: fetch and verify the pinned side-by-side ConPTY build
-//! (spec §5.3 MUST 1, §13.2 "Supply chain", ADR-015). Implemented by WP M0-04.
+//! (spec §5.3 MUST 1, §13.2 "Supply chain", ADR-111). Implemented by WP M0-04.
 //!
 //! The pin itself (version, URL, SHA-256 values) lives in `console_pty::pin`. This task
 //! downloads the pinned NuGet package with the `curl.exe` that ships with Windows, checks its

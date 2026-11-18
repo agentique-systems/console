@@ -1,0 +1,318 @@
+--- a/crates/gpui_windows/Cargo.toml
++++ b/vendor/gpui_windows/Cargo.toml
+@@ -1,13 +1,19 @@
++# Vendored from https://github.com/zed-industries/zed at e8bc16acee5ae1937600d571d441c4b5d7b0d288
++# (crates/gpui_windows, Apache-2.0), the revision ADR-016 pins, with Console's patch on top:
++# vendor/patches/gpui_windows.diff is the whole difference to upstream (this manifest included),
++# apart from LICENSE-APACHE, which upstream links to the repository's licence file and which is
++# copied here from that file.
++#
++# The manifest is upstream's with Zed's workspace inheritance resolved against Zed's root
++# manifest at that revision; crates of the Zed repository point at the same git revision, so
++# they unify with the rest of the build.
+ [package]
+ name = "gpui_windows"
+ version = "0.1.0"
+-edition.workspace = true
+-publish.workspace = true
++edition = "2024"
++publish = false
+ license = "Apache-2.0"
+ 
+-[lints]
+-workspace = true
+-
+ [lib]
+ path = "src/gpui_windows.rs"
+ doctest = false
+@@ -18,27 +24,60 @@
+ screen-capture = ["gpui/screen-capture", "scap"]
+ 
+ [dependencies]
+-gpui.workspace = true
++gpui = { git = "https://github.com/zed-industries/zed", rev = "e8bc16acee5ae1937600d571d441c4b5d7b0d288", default-features = false }
+ 
+ [target.'cfg(target_os = "windows")'.dependencies]
+-accesskit.workspace = true
+-accesskit_windows.workspace = true
+-anyhow.workspace = true
+-collections.workspace = true
+-dunce.workspace = true
+-etagere.workspace = true
+-futures.workspace = true
+-gpui_util.workspace = true
+-image.workspace = true
+-itertools.workspace = true
+-log.workspace = true
+-parking_lot.workspace = true
+-rand.workspace = true
+-raw-window-handle.workspace = true
+-scheduler.workspace = true
+-smallvec.workspace = true
+-uuid = { workspace = true, features = ["v5"] }
+-windows = { workspace = true, features = [
++accesskit = { version = "0.24.0", features = ["enumn"] }
++accesskit_windows = "0.34"
++anyhow = "1.0.86"
++collections = { git = "https://github.com/zed-industries/zed", rev = "e8bc16acee5ae1937600d571d441c4b5d7b0d288" }
++dunce = "1.0"
++etagere = "0.2"
++futures = "0.3.34"
++gpui_util = { git = "https://github.com/zed-industries/zed", rev = "e8bc16acee5ae1937600d571d441c4b5d7b0d288" }
++image = { version = "0.25.1", default-features = false, features = [
++    "bmp",
++    "dds",
++    "exr",
++    "ff",
++    "gif",
++    "hdr",
++    "ico",
++    "jpeg",
++    "png",
++    "pnm",
++    "qoi",
++    "rayon",
++    "tga",
++    "tiff",
++    "webp",
++] }
++itertools = "0.14.0"
++log = { version = "0.4", default-features = false, features = ["std"] }
++parking_lot = "0.12.1"
++rand = { version = "0.9", default-features = false, features = ["std", "std_rng", "os_rng"] }
++raw-window-handle = "0.6"
++scheduler = { git = "https://github.com/zed-industries/zed", rev = "e8bc16acee5ae1937600d571d441c4b5d7b0d288" }
++smallvec = { version = "1.6", features = ["union", "const_new"] }
++uuid = { version = "1.1", features = ["serde", "v5"] }
++windows = { version = "0.62", features = [
++    # Zed's workspace features
++    "Win32_Foundation",
++    "Win32_Graphics_Gdi",
++    "Win32_Security",
++    "Win32_Storage_FileSystem",
++    "Win32_System_Com",
++    "Win32_System_Com_StructuredStorage",
++    "Win32_System_IO",
++    "Win32_System_LibraryLoader",
++    "Win32_System_Ole",
++    "Win32_System_Threading",
++    "Win32_System_Variant",
++    "Win32_UI_Shell",
++    "Win32_UI_Shell_Common",
++    "Win32_UI_Shell_PropertiesSystem",
++    "Win32_UI_WindowsAndMessaging",
++    # gpui_windows's own
+     "Data_Xml_Dom",
+     "UI_Notifications",
+     "UI_ViewManagement",
+@@ -66,16 +105,24 @@
+     "Win32_UI_Input_Ime",
+     "Win32_UI_Input_Pointer",
+ ] }
+-windows-core.workspace = true
++windows-core = "0.62"
+ windows-numerics = "0.3"
+-windows-registry.workspace = true
++windows-registry = "0.6.0"
+ 
+ [target.'cfg(target_os = "windows")'.dependencies.scap]
+-workspace = true
++git = "https://github.com/zed-industries/scap"
++rev = "b5c86ec58dd4b6b7732bf6ac8be03d6b1f190a82"
++default-features = false
++package = "zed-scap"
++version = "0.0.8-zed"
+ optional = true
+ 
+ [target.'cfg(target_os = "windows")'.build-dependencies]
+-windows-registry.workspace = true
++windows-registry = "0.6.0"
++
++# Zed's workspace lints that matter for a dependency build.
++[lints.rust]
++unexpected_cfgs = { level = "allow" }
+ 
+ [package.metadata.cargo-shear]
+ ignored = ["scap"]
+--- a/crates/gpui_windows/src/events.rs
++++ b/vendor/gpui_windows/src/events.rs
+@@ -151,6 +151,7 @@
+             WM_CHAR => self.handle_char_msg(wparam),
+             WM_IME_STARTCOMPOSITION => self.handle_ime_position(handle),
+             WM_IME_COMPOSITION => self.handle_ime_composition(handle, lparam),
++            WM_IME_REQUEST => self.handle_ime_request(handle, wparam, lparam),
+             WM_SETCURSOR => self.handle_set_cursor(handle, lparam),
+             WM_SETTINGCHANGE => self.handle_system_settings_changed(handle, wparam, lparam),
+             WM_INPUTLANGCHANGE => self.handle_input_language_changed(),
+@@ -772,6 +773,93 @@
+         }
+     }
+ 
++    /// `WM_IME_REQUEST` (Console patch): reconversion of the selected text, and the screen
++    /// position of each composition character, answered from the input handler.
++    fn handle_ime_request(&self, handle: HWND, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
++        match wparam.0 as u32 {
++            IMR_RECONVERTSTRING => self.reconvert_selection(lparam),
++            IMR_CONFIRMRECONVERTSTRING => Some(1),
++            IMR_QUERYCHARPOSITION => self.composition_char_position(handle, lparam),
++            _ => None,
++        }
++    }
++
++    /// Offers the selection for reconversion: the whole string is the selected text, and all of
++    /// it is the composition and the target. The input method then starts a composition that
++    /// replaces the selection (`replace_and_mark_text_in_range(None, ..)`).
++    fn reconvert_selection(&self, lparam: LPARAM) -> Option<isize> {
++        let text = self
++            .with_input_handler(|handler| {
++                let selection = handler.selected_text_range(false)?.range;
++                if selection.is_empty() {
++                    return None;
++                }
++                handler.text_for_range(selection, &mut None)
++            })
++            .flatten()?;
++        let wide: Vec<u16> = text.encode_utf16().collect();
++        let header = std::mem::size_of::<RECONVERTSTRING>();
++        let size = header + wide.len() * std::mem::size_of::<u16>();
++        if lparam.0 == 0 {
++            return Some(size as isize);
++        }
++        let target = lparam.0 as *mut RECONVERTSTRING;
++        unsafe {
++            if ((*target).dwSize as usize) < size {
++                return Some(0);
++            }
++            (*target).dwVersion = 0;
++            (*target).dwStrLen = wide.len() as u32;
++            (*target).dwStrOffset = header as u32;
++            (*target).dwCompStrLen = wide.len() as u32;
++            (*target).dwCompStrOffset = 0;
++            (*target).dwTargetStrLen = wide.len() as u32;
++            (*target).dwTargetStrOffset = 0;
++            let characters = (target as *mut u8).add(header) as *mut u16;
++            std::ptr::copy_nonoverlapping(wide.as_ptr(), characters, wide.len());
++        }
++        Some(size as isize)
++    }
++
++    /// The screen rectangle of one composition character, for the candidate window.
++    fn composition_char_position(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
++        if lparam.0 == 0 {
++            return None;
++        }
++        let position = unsafe { &mut *(lparam.0 as *mut IMECHARPOSITION) };
++        let scale = self.state.scale_factor.get();
++        let bounds = self
++            .with_input_handler(|handler| {
++                let marked = handler.marked_text_range()?;
++                let index = marked.start + position.dwCharPos as usize;
++                handler.bounds_for_range(index..index + 1)
++            })
++            .flatten()?;
++        let mut point = POINT {
++            x: (bounds.origin.x.as_f32() * scale) as i32,
++            y: (bounds.origin.y.as_f32() * scale) as i32,
++        };
++        let mut document = RECT::default();
++        unsafe {
++            let _ = ClientToScreen(handle, &mut point);
++            let _ = GetClientRect(handle, &mut document);
++            let mut top_left = POINT { x: document.left, y: document.top };
++            let mut bottom_right = POINT { x: document.right, y: document.bottom };
++            let _ = ClientToScreen(handle, &mut top_left);
++            let _ = ClientToScreen(handle, &mut bottom_right);
++            document = RECT {
++                left: top_left.x,
++                top: top_left.y,
++                right: bottom_right.x,
++                bottom: bottom_right.y,
++            };
++        }
++        position.pt = point;
++        position.cLineHeight = (bounds.size.height.as_f32() * scale) as u32;
++        position.rcDocument = document;
++        Some(1)
++    }
++
+     fn handle_calc_client_size(
+         &self,
+         handle: HWND,
+@@ -1519,6 +1607,45 @@
+     }
+ }
+ 
++/// The key message this thread is dispatching: what `KeyDownEvent`, `KeyUpEvent`, and
++/// `ModifiersChangedEvent` do not carry. (Console patch on the pinned revision.)
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct KeyMessage {
++    /// Virtual-key code (`wParam`).
++    pub virtual_key: u16,
++    /// Scan code (`lParam` bits 16–23).
++    pub scan_code: u16,
++    /// Extended-key flag (`lParam` bit 24): right Control and Alt, keypad Enter and `/`, the
++    /// navigation block, the Windows keys.
++    pub extended: bool,
++    /// A key-up message (`lParam` bit 31).
++    pub key_up: bool,
++    /// `GetMessageTime`, milliseconds.
++    pub time: u32,
++}
++
++thread_local! {
++    static KEY_MESSAGE: Cell<Option<KeyMessage>> = const { Cell::new(None) };
++}
++
++/// The key message being dispatched on this thread, set before GPUI turns it into an event (also
++/// for messages that produce no event, such as `VK_PROCESSKEY` during an IME composition).
++pub fn current_key_message() -> Option<KeyMessage> {
++    KEY_MESSAGE.with(Cell::get)
++}
++
++fn record_key_message(wparam: WPARAM, lparam: LPARAM) {
++    let bits = lparam.0 as u32;
++    let message = KeyMessage {
++        virtual_key: wparam.loword(),
++        scan_code: ((bits >> 16) & 0xFF) as u16,
++        extended: (bits >> 24) & 1 == 1,
++        key_up: (bits >> 31) & 1 == 1,
++        time: unsafe { GetMessageTime() } as u32,
++    };
++    KEY_MESSAGE.with(|cell| cell.set(Some(message)));
++}
++
+ fn handle_key_event<F>(
+     wparam: WPARAM,
+     lparam: LPARAM,
+@@ -1528,6 +1655,7 @@
+ where
+     F: FnOnce(Keystroke, bool) -> PlatformInput,
+ {
++    record_key_message(wparam, lparam);
+     let virtual_key = VIRTUAL_KEY(wparam.loword());
+     let modifiers = current_modifiers();
+ 
+@@ -1614,6 +1742,13 @@
+             VK_F22 => "f22",
+             VK_F23 => "f23",
+             VK_F24 => "f24",
++            // Keys without a character that otherwise produce no event at all (Console patch).
++            VK_PAUSE => "pause",
++            VK_CANCEL => "cancel",
++            VK_SCROLL => "scrolllock",
++            VK_NUMLOCK => "numlock",
++            VK_SNAPSHOT => "printscreen",
++            VK_CLEAR => "clear",
+             _ => return None,
+         }
+         .to_string(),
+--- a/crates/gpui_windows/src/gpui_windows.rs
++++ b/vendor/gpui_windows/src/gpui_windows.rs
+@@ -38,6 +38,7 @@
+ pub(crate) use window::*;
+ pub(crate) use wrapper::*;
+ 
++pub use events::{KeyMessage, current_key_message};
+ pub use platform::WindowsPlatform;
+ 
+ pub(crate) use windows::Win32::Foundation::HWND;
