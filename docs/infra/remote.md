@@ -230,12 +230,12 @@ auto-logon:
   input), and the classic console host as its console (it keeps the job's hidden console window
   hidden; a terminal it is handed to would show it); the display never turns off, there is no
   first-logon animation, and the Shutdown Event Tracker is off (it would ask the logged-on user
-  in a modal dialog why the builder restarted). Its
-  language list holds English (US) first (the display language), then German, Polish
-  (Programmers), and Swedish layouts and the Microsoft Japanese, Simplified Chinese (Pinyin),
-  and Korean IMEs, which are part of Windows Server 2025 (the bake checks that each is
-  registered; nothing is downloaded for them). The display is EC2's basic display adapter
-  (800×600 by default).
+  in a modal dialog why the builder restarted). Its language list holds English (US) first
+  (the display language), then the German, Polish (Programmers), and Swedish layouts and the
+  Microsoft Japanese, Simplified Chinese (Pinyin), and Korean IMEs, which are part of Windows
+  Server 2025 (the bake checks that each is registered; nothing is downloaded for them; the
+  language features from Windows Update took 11 to 14 minutes each and are not installed). The
+  display is EC2's basic display adapter (800×600 by default).
 - **Disposable.** A desktop builder has everything every builder has: no inbound access of any
   kind (no RDP, no SSH, no inbound rule), the guard (3-hour lifetime, 20 minutes idle), spot
   first, terminated by `sweep`. Processes a desktop run leaves running stay in the session until
