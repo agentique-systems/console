@@ -1246,6 +1246,7 @@ dependencies = [
  "console-render",
  "gpui",
  "gpui_platform",
+ "gpui_windows",
  "png 0.18.1",
  "proptest",
  "serde_json",
@@ -2673,7 +2674,6 @@ dependencies = [
 [[package]]
 name = "gpui_windows"
 version = "0.1.0"
-source = "git+https://github.com/zed-industries/zed?rev=e8bc16acee5ae1937600d571d441c4b5d7b0d288#e8bc16acee5ae1937600d571d441c4b5d7b0d288"
 dependencies = [
  "accesskit",
  "accesskit_windows",

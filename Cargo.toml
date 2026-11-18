@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["apps/*", "crates/*", "xtask", "benchmarks", "integration-tests"]
+# Vendored, patched upstream crates are dependencies, not members (see the [patch] at the end).
+exclude = ["vendor"]
 # Everything except the GPUI crates (console-ui, apps/console): those are heavy and are built only
 # with an explicit `-p` (CLAUDE.md "Resource rules").
 default-members = [
@@ -119,3 +121,9 @@ codegen-units = 16
 [profile.release]
 lto = "thin"
 strip = "debuginfo"
+
+# GPUI stays at the revision ADR-016 pins; Console carries a minimal patch on it (spec §8.1,
+# Spike I, docs/progress/spikes/I.md). vendor/gpui_windows is upstream's crate at that revision
+# plus vendor/patches/gpui_windows.diff, nothing else.
+[patch."https://github.com/zed-industries/zed"]
+gpui_windows = { path = "vendor/gpui_windows" }
