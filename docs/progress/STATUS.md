@@ -98,7 +98,7 @@ nothing running.
 | M0-16 | Daemon idle-deadline race; host connection switch after `hello_ack` | opus | M0-09, M0-13 | running |
 | M0-17 | Build farm: complete images (pinned ConPTY, vt library, GPUI Linux deps), Windows desktop mode, M0-03 follow-ups | opus | M0-03 | running |
 | M0-18 | `cargo xtask ci` gates, CI workflow file, ADR references, console-wsl test | sonnet | M0-14 | running |
-| M0-19 | Windows identity variables from system sources (procenv) | opus | M0-11 | running |
+| M0-19 | Windows identity variables from system sources (procenv) | opus | M0-11 | **merged** (cde13dc): token user's profile, known folders, account name; Windows 329/329, Linux 291/291; follow-ups: procenv cites §6.6 (should be §6.7); run `procenv_windows` once on an interactive desktop (M0-17 desktop mode) |
 | Next | Remove alacritty (after M0-17 images); Spike I (after desktop mode); kernel suite through both ConPTYs; fresh-machine check (M0 exit) | | | |
 | M0-12 | Cleanup: delete `console-shell`, broker leftovers, hygiene rules per §14.2 | sonnet | M0-04, M0-07, M0-09 | **merged** (04776a2): −10,600 lines; dep-direction and os-cfg rules per §14.2 with tests; Linux 898/898; Windows: only the 2 known procenv failures |
 | M0-11 | `console-platform` on Linux: first runtime evidence | opus | M0-03 | **merged** (fec5b56): cause was group-writable test roots (builder umask 002), not `/tmp`; tests use `0700` roots, no check changed, stricter assertions, new real second-user peer test (root run); arm64 cpuinfo model. Linux 444/444. Windows EC2: 2 procenv tests fail under batch logon (no USERPROFILE in `HKCU\Volatile Environment`) — pre-existing, follow-up below |
