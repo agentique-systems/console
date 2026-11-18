@@ -556,6 +556,16 @@ pub fn reports_full(output: &str) -> bool {
     output.lines().any(|line| line.trim_start().starts_with(scripts::BUILDER_FULL))
 }
 
+/// The reason a job's output gives for losing its builder to a spot interruption (see
+/// [`scripts::BUILDER_LOST`]), if it gives one. A run could print the line itself; that costs
+/// it no more than one retry on a new builder.
+pub fn reports_lost(output: &str) -> Option<String> {
+    output
+        .lines()
+        .find_map(|line| line.trim_start().strip_prefix(scripts::BUILDER_LOST))
+        .map(|rest| rest.trim().to_string())
+}
+
 /// Sends `script` through SSM; returns the command ID.
 pub fn send(
     ctx: &Ctx,
@@ -1096,6 +1106,20 @@ mod tests {
         );
         assert!(reports_full(&full));
         assert!(!reports_full("== cargo exited with 0\nnote: builder full of tests\n"));
+    }
+
+    #[test]
+    fn a_job_that_reports_a_spot_interruption_lost_its_builder() {
+        let lost = format!(
+            "error: the job stopped without an exit code (result 0x00041306)\n{} spot interruption \
+             {{\"action\":\"terminate\",\"time\":\"2026-11-18T18:41:44Z\"}}\n",
+            scripts::BUILDER_LOST
+        );
+        assert_eq!(
+            reports_lost(&lost).as_deref(),
+            Some("spot interruption {\"action\":\"terminate\",\"time\":\"2026-11-18T18:41:44Z\"}")
+        );
+        assert_eq!(reports_lost("error: test run failed\n== cargo exited with 100\n"), None);
     }
 
     #[test]

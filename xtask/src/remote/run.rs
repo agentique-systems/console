@@ -20,7 +20,7 @@ use std::collections::hash_map::RandomState;
 use std::ffi::OsStr;
 use std::fs;
 use std::hash::{BuildHasher, Hasher};
-use std::io::Write as _;
+use std::io::{Seek as _, Write as _};
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -71,8 +71,9 @@ pub struct Args {
     #[arg(long)]
     direct_nextest: bool,
     /// With `--direct-nextest`: one `cargo` command to run first, as a single string split at
-    /// whitespace (`--prepare "xtask vt"` builds libghostty-vt for `--features ghostty`). The
-    /// run ends with its status if it fails. The timeout bounds both commands together.
+    /// whitespace (for example `--prepare "xtask vt"`, which on a builder finds the image's
+    /// libghostty-vt and builds nothing). The run ends with its status if it fails. The timeout
+    /// bounds both commands together.
     #[arg(
         long,
         value_name = "CARGO ARGS",
@@ -236,7 +237,26 @@ pub fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     for attempt in 1..=2 {
         let (builder, held, ready) =
             acquire(ctx, &infra, &image, &args, &purpose, &run_id, &store, ttl, attempt == 1)?;
+        log.flush()?;
+        let attempt_from = log.stream_position()?;
         let outcome = execute(ctx, &args, &builder, &run_id, timeout_secs, &mut log);
+        // A job whose spot builder AWS reclaims says so (the shutdown ends its build); SSM may
+        // still deliver the job's own failure before the instance is gone. Such a run is
+        // retried like one whose builder vanished, and the builder takes no later run.
+        let outcome = match outcome {
+            Ok((Outcome::Finished { status, code }, secs)) if status != "Success" => {
+                match lost_in(&mut log, &dir.join("log.txt"), attempt_from) {
+                    Some(reason) => {
+                        if let Err(error) = builder::retire(ctx, &builder.id) {
+                            eprintln!("warning: retiring {} failed: {error:#}", builder.id);
+                        }
+                        Ok((Outcome::Lost(reason), secs))
+                    }
+                    None => Ok((Outcome::Finished { status, code }, secs)),
+                }
+            }
+            other => other,
+        };
         // The lease goes back only when the command is known to be over; otherwise it expires
         // by itself, so no other run can take the builder while the command may still run.
         if outcome.as_ref().is_ok_and(|(o, _)| o.releases_lease())
@@ -332,6 +352,14 @@ pub fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     fs::write(dir.join("summary.txt"), &summary)?;
     log.flush()?;
     Ok(code)
+}
+
+/// The spot interruption an attempt's output (from `from` in the run log) reports, if any.
+fn lost_in(log: &mut fs::File, path: &Path, from: u64) -> Option<String> {
+    log.flush().ok()?;
+    let bytes = fs::read(path).ok()?;
+    let attempt = bytes.get(usize::try_from(from).ok()?..)?;
+    builder::reports_lost(&String::from_utf8_lossy(attempt))
 }
 
 /// The run's exit code: the job's `exit-code` result file (it holds cargo's true status, which

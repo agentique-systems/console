@@ -55,17 +55,18 @@ cargo xtask remote run --os linux-arm64 -- check --workspace --target x86_64-unk
 cargo xtask remote run --os linux-arm64 -- clippy -p console-ui --all-targets -- -D warnings
 cargo xtask remote run --os windows -- nextest run -p console-domain
 cargo xtask remote run --os windows -- nextest run -p console-pty
-cargo xtask remote run --os windows -- nextest run -p console-terminal --features ghostty
+cargo xtask remote run --os windows -- nextest run -p console-terminal
 cargo xtask remote run --os windows --gpui -- build -p console
-cargo xtask remote run --os windows --direct-nextest -- nextest run -p console-host --features ghostty
+cargo xtask remote run --os windows --direct-nextest -- nextest run -p console-host
 cargo xtask remote run --os windows --desktop -- run -p console-ui --example grid_demo -- --mode idle --seconds 30
 ```
 
 **What every run finds.** The images carry the pinned libraries that `cargo xtask conpty` and
 `cargo xtask vt` build, in a developer cache that every job names with `CONSOLE_DEV_CACHE`
 (`C:\console-dev`, `/opt/console-dev`): the tests and `console-terminal`'s build script find them
-through the same lookup as on a developer's PC, and no run builds libghostty-vt
-(`--features ghostty` just works; `--prepare "xtask vt"` is no longer needed: it finds the
+through the same lookup as on a developer's PC, and no run builds libghostty-vt (every build
+of `console-terminal` links it: from the image's cache on a builder, from what `cargo xtask vt`
+built on a developer's PC; `--prepare "xtask vt"` is not needed on a builder: it finds the
 library built and builds nothing).
 The cache belongs to root/SYSTEM and is read-only for the build user, so `cargo xtask vt` for a
 target the image does not carry fails on a builder. Windows jobs set
@@ -133,7 +134,11 @@ status. The timeout bounds both commands together.
   vCPU; Windows: 16 GiB, 32 GiB with `--gpui` or `--desktop`); up to six spot offers (cheapest first, one per
   type and zone, so usually the two cheapest types in every zone), then on-demand. Never GPU,
   bare metal, Mac hosts, or more than 64 vCPUs. A run whose builder disappears (spot
-  interruption) is retried once on a new instance. A bake launches on demand only (same type
+  interruption) is retried once on a new instance. The shutdown of a reclaimed builder ends the
+  build first (on Windows the task ends with result 0x00041306, "the job stopped without an exit
+  code"), and SSM may deliver that failure before the instance is gone; the job therefore reads
+  the interruption notice from instance metadata and prints `== builder lost: spot interruption`,
+  and `remote run` then retires the builder and retries the same way. A bake launches on demand only (same type
   choice): it runs for up to an hour, and a spot interruption would lose all of it, which
   happened to two Windows bakes in one morning. On demand costs about twice the spot price,
   roughly $0.35 more per Windows bake.
@@ -195,9 +200,7 @@ status. The timeout bounds both commands together.
   otherwise create one); the user may add entries to `CARGO_HOME` (cargo's caches and lock
   files) but not replace or delete what is there (Linux: the directory is the runner group's
   and sticky; Windows: the user has no right to delete what it did not make). On Windows the
-  user's saved and volatile environment (`HKCU\Environment`, `HKCU\Volatile Environment`) are
-  SYSTEM's keys, read-only for the user; the job's PowerShell runs with `-NoProfile`, its first
-  statement limits the module path to PowerShell's own modules (`$PSHOME\Modules`), and the
+  job's PowerShell runs with `-NoProfile`, its first statement limits the module path to PowerShell's own modules (`$PSHOME\Modules`), and the
   script then replaces its whole environment with one SYSTEM makes for the run (the machine's
   variables, the system folders, and the user's profile path); git reads an empty global
   configuration of SYSTEM's.
@@ -212,11 +215,11 @@ status. The timeout bounds both commands together.
   `console-runner` then tries to break the rest, and the bake fails if one attempt works: to
   delete, rename, and re-permission a run file and to append to it (which must work); to
   re-permission the run files' directory and create a file in it; to rename, write, and add to
-  the toolchain and the cargo configuration; and to write to, re-permission, and delete the two
-  environment keys.
-- **Hygiene between runs.** Before and after each run the user's crontab (Linux) or its
-  scheduled tasks (Windows) are removed and its processes are killed, round after round (at
-  most 30); a desktop builder's user is also logged off (below). This keeps one run's leftovers,
+  the toolchain and the cargo configuration. It also logs what a logon of the user gets.
+- **Hygiene between runs.** Before and after each run the user's processes are killed and its
+  crontab (Linux) or its scheduled tasks (Windows) removed, round after round (at most 30)
+  until a round leaves neither; a desktop builder's user is also logged off (below). Each bake
+  fails if the image would hold a process, a scheduled task, or a crontab of the user. This keeps one run's leftovers,
   such as its `sccache` server or a stray test process, out of the next run. It is best effort
   and not a security boundary: what remains is noted in the log, and the protections above do
   not depend on it.
@@ -245,10 +248,16 @@ developers and agents. Within that, the farm protects:
 It does not protect:
 
 - **A run's own results.** Code under test runs as the user that writes the run's log, exit
-  code, JUnit, and screenshots, so it can falsify them.
+  code, JUnit, and screenshots, so it can falsify them. The exit status `remote run` reports
+  comes from the `exit-code` file the run's own job uploads to `results/`, which every
+  builder's role may write; scoping the bucket per run is deferred (with the cache scoping
+  below).
 - **Later runs on a reused Windows builder.** A run can leave state in the reused account that
-  affects later runs on the same builder: Run keys and Startup items (run at a desktop
-  builder's next logon), per-user COM registrations, the profile's other settings and its
+  affects later runs on the same builder: its saved and volatile environment
+  (`HKCU\Environment`, `HKCU\Volatile Environment`; Windows builds every logon's environment
+  from them, so a value there, `COR_PROFILER` for example, reaches the job's PowerShell before
+  its script replaces the environment), the rest of its registry and profile, Run keys and
+  Startup items (run at a desktop builder's next logon), per-user COM registrations, the profile's other settings and its
   `sccache` directory, and the sources cargo extracted into its registry and git caches. It can
   also write the shared `sccache` cache in the bucket, which every builder writes with the same
   role. This is the same class as the S3 cache scoping that is deferred. It is accepted for
@@ -334,14 +343,17 @@ pinned downloads, SHA-256 checks, and build as on a developer's PC (pins in
 no code of the repository: the standard user runs `cargo fetch`, `cargo xtask conpty`, and
 `cargo xtask vt` into a staging directory of its own; once none of its processes is left,
 root/SYSTEM copies only the plain files a build uses (the ConPTY pair; each library's static
-library, headers, and stamp; a link fails the bake) into the developer cache and checks them
+library, headers, and stamp; a link in them or on the way to them fails the bake) into the developer cache and checks them
 there: the ConPTY pair against its SHA-256 pins, each library's stamp against the stamp of the
 pinned inputs. (A library is built, not downloaded, so it has no hash of its own to check; its
 stamp names what it was built from, and the bake builder runs nothing else.) The user then
-deletes its staging directory itself, and before the image is made its profile (Windows:
-deleted, made again by its next logon) or its home directory and crontab (Linux: emptied and
-filled again from `/etc/skel`) are reset, so the build directories, Zig, the downloads, and
-whatever the build left in the user's own files stay out of the image. Ubuntu packages are
+deletes its staging directory itself, and before the image is made it empties its profile
+(Windows: everything but the registry hives its own logon holds open, which stay, with what the
+build wrote to its registry) or its home directory, which is filled again from `/etc/skel`, and
+its crontab is removed (Linux), so the build directories, Zig, the downloads, and whatever the
+build left in the user's own files stay out of the image. (Deleting the Windows profile, and
+locking the user's environment keys in the image, were tried and dropped: the profile service
+kept the hives loaded for more than 10 minutes after the user's last task, in three bakes.) Ubuntu packages are
 verified by their archive signatures. The guard holds no instance-specific value, so the copy
 in an image is right for every builder launched from it. The Windows image is made after
 `EC2Launch reset`, so user data runs on every builder.
