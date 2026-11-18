@@ -41,6 +41,7 @@ use gpui::{
 };
 
 /// Title of the demo window; the probe finds the window by it.
+#[cfg(windows)]
 const WINDOW_TITLE: &str = "blocks_demo";
 
 /// The kind and fallback text of the demo's error block (the example of spec §8.2, with a kind
