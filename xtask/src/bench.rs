@@ -8,8 +8,7 @@
 //!
 //! * **The command.** One `cargo bench` for the bench targets of `console-benchmarks`
 //!   (codec, local endpoint), `console-host` (M-04 through a session host), `console-kernel`
-//!   (M-05 per shell), and `console-terminal` (emulator throughput), with the emulator
-//!   library libghostty-vt (spec §5.7). Every target gets the same `--run-id`, judges its own
+//!   (M-05 per shell), and `console-terminal` (emulator throughput). Every target gets the same `--run-id`, judges its own
 //!   metrics on the builder, and writes its results below `target/criterion/`, which `remote
 //!   run` brings back.
 //! * **The reference builder.** One fixed instance type per OS ([`reference_type`]), never
@@ -76,7 +75,6 @@ const PACKAGES: [&str; 4] =
     ["console-benchmarks", "console-host", "console-kernel", "console-terminal"];
 /// The bench targets: the driver is `harness = false` in each, so no libtest target may be run.
 const TARGETS: [&str; 4] = ["suite", "m04", "m05", "vt"];
-const FEATURES: &str = "console-host/ghostty,console-terminal/ghostty";
 
 /// Whether `id` is usable as a `--metric` value: ASCII letters, digits, `.`, `_`, `-`.
 fn valid_metric(id: &str) -> bool {
@@ -139,7 +137,7 @@ fn remote_args(args: &Args, run_id: &str) -> Vec<String> {
     for package in PACKAGES {
         push(&["-p", package]);
     }
-    push(&["--no-fail-fast", "--features", FEATURES]);
+    push(&["--no-fail-fast"]);
     for target in TARGETS {
         push(&["--bench", target]);
     }
@@ -311,16 +309,26 @@ mod tests {
         for package in PACKAGES {
             assert!(line.contains(&format!("-p {package}")), "{line}");
         }
-        assert!(
-            line.contains(
-                "--no-fail-fast --features console-host/ghostty,console-terminal/ghostty"
-            )
-        );
+        assert!(line.contains("--no-fail-fast --bench suite"), "{line}");
+        assert!(!line.contains("--features"), "{line}");
         assert!(line.contains("--bench suite --bench m04 --bench m05 --bench vt"), "{line}");
         assert!(line.contains("--config env.CK_REMOTE_BUILDER='1'"), "{line}");
         assert!(line.ends_with("-- --run-id bench-1"), "{line}");
         // Never a release build (COMMON.md): `cargo bench` is already optimised.
         assert!(!line.contains("--release"));
+    }
+
+    #[test]
+    fn reference_types_are_candidates_that_meet_the_memory_floor() {
+        use crate::remote::prices;
+        // (type, vCPUs, GiB) as offered by AWS.
+        for (os, itype, vcpus, gib) in
+            [(Os::LinuxArm64, "c7g.4xlarge", 16, 32), (Os::Windows, "c7i.2xlarge", 8, 16)]
+        {
+            assert_eq!(reference_type(os), Some(itype));
+            assert!(prices::candidates(os).contains(&itype), "{itype} is not a candidate");
+            assert!(gib >= prices::memory_floor_gib(os, false, vcpus), "{itype}");
+        }
     }
 
     #[test]

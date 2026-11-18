@@ -14,7 +14,7 @@
 //!   an OSC, 0x98/0x9E/0x9F an SOS/PM/APC string, and the others end the sequence. Inside OSC
 //!   and DCS data they are payload.
 //!
-//! `alacritty_terminal`'s parser (vte 0.15) differs in two ways that matter here, so the
+//! The vte 0.15 parser differs in two ways that matter here, so the
 //! follower takes the library's [`ParserDialect`]: it ignores 8-bit controls everywhere, and it
 //! reads parameters differently (see [`Csi::erase_display`]).
 
@@ -27,7 +27,7 @@ pub enum ParserDialect {
     /// sequences and SOS/PM/APC strings; `CSI … J` takes exactly one parameter (a trailing `;`
     /// adds none), no `:` separator, and an optional `?` (selective erase).
     Ghostty,
-    /// vte 0.15 (`alacritty_terminal`): 8-bit controls ignored; `CSI … J` takes the first
+    /// vte 0.15: 8-bit controls ignored; `CSI … J` takes the first
     /// parameter and ignores the rest; `CSI ? … J` is not an erase.
     Vte,
 }
@@ -130,7 +130,6 @@ impl Csi {
 
     /// A private mode set, reset, or restore (`CSI ? Pm h`, `l`, `r`) that both parsers carry
     /// out.
-    #[cfg(feature = "ghostty")]
     pub(crate) fn private_mode(&self) -> bool {
         self.marker == Some(b'?')
             && matches!(self.last, b'h' | b'l' | b'r')
@@ -142,7 +141,6 @@ impl Csi {
     /// and erases the screen: mode 3 among the parameters while mode 40 allows it. Modes are
     /// set in parameter order; `allowed_before` and `allowed_after` are mode 40 before and after
     /// the sequence (after a restore, mode 40 has its restored value).
-    #[cfg(feature = "ghostty")]
     pub(crate) fn deccolm_runs(&self, allowed_before: bool, allowed_after: bool) -> bool {
         if !self.private_mode() {
             return false;
@@ -350,7 +348,7 @@ impl Follower {
 
 /// Where the text after the escape sequence a piece starts with begins: the first byte at which
 /// `parse` is back in the ground state (and that is not `ESC`), or the end of the piece.
-#[cfg(any(test, feature = "alacritty"))]
+#[cfg(test)]
 pub(crate) fn text_start(parse: &mut Follower, piece: &[u8]) -> usize {
     for (index, &byte) in piece.iter().enumerate() {
         if parse.at_ground() && byte != ESC {

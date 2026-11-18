@@ -481,7 +481,7 @@ mod tests {
 
     #[test]
     fn label_without_command_text_does_not_invent_one() {
-        // cmd.exe (ADR-021 §2): prompt boundaries only, no command text, exit unknown.
+        // cmd.exe (spec §3.4, §4.2): prompt boundaries only, no command text, exit unknown.
         let mut model = finished();
         model.meta.command = None;
         model.meta.exit = Some(ExitInfo::Unknown);

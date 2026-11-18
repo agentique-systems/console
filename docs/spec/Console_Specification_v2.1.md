@@ -814,7 +814,7 @@ A palette action "Send next key to program" covers reserved keys. Escape in a li
 
 The input editor and live cells both need full-quality text input on every platform:
 
-- IME composition with the platform's framework (TSF on Windows; macOS input sources; IBus/Fcitx through the text-input protocol on Wayland, XIM on X11).
+- IME composition through the platform's input method framework (on Windows the system's IME interfaces, IMM32 or TSF; macOS input sources; IBus/Fcitx through the text-input protocol on Wayland, XIM on X11), with composition and candidates at the caret and reconversion where the platform offers it.
 - Dead keys and AltGr as character-producing modifiers on layouts that use them.
 - Option-as-Meta configurable per side on macOS.
 - Clipboard: native on each platform; on Linux both CLIPBOARD and PRIMARY (middle-click paste from PRIMARY on by default on Linux).
@@ -1345,7 +1345,7 @@ All spikes run on Windows in M0 (Spike E part 2 and Spike S in M3), and are repe
 
 **Spike H — Session hosts.** Run the session engine in a host process: measure M-03/M-04 overhead of the extra hop, memory per host, start-up time; kill the daemon under load with 20 busy kernels (including ConPTY sessions) and verify that every kernel survives, no output is lost, and a new daemon reconnects; verify detachment from kill-on-close jobs and process groups; verify version skew between a new daemon and old hosts.
 
-**Spike I — Text input on GPUI.** On the pinned GPUI: IME composition (TSF on Windows) in the input editor and in a live cell; AltGr and dead keys on German, Polish, and Swedish layouts; key location and modifier side; accessibility of an editable text field and polite announcements. List every gap and the patch that closes it.
+**Spike I — Text input on GPUI.** On the pinned GPUI: IME composition (the platform's input method framework) in the input editor and in a live cell; AltGr and dead keys on German, Polish, and Swedish layouts; key location and modifier side; accessibility of an editable text field and polite announcements. List every gap and the patch that closes it.
 
 **Spike E — Windows fidelity and WSL2.** Part 1 (M0): run the kernel contract suite and the marker, OSC, kitty keyboard and graphics, and DEC 2026 cases through the pinned and the in-box ConPTY, and record what arrives intact and in order. Part 2 (M3): build the WSL agent; compare with `wsl.exe` under ConPTY on fidelity, M-03/M-08, CROP, and lifecycle (`wsl --shutdown`, distribution idle); measure agent start-up cost per kernel session; confirm path translation.
 
@@ -1426,3 +1426,4 @@ These describe external projects and standards, not Console.
 8. §13.6: Git Bash and other MSYS2/Cygwin shells (Prompt level) and fish (Full level pending).
 9. §21: the product owner's decisions of 18 November 2026 are recorded.
 10. Header: version 2.1.
+11. §8.4, §19.2 (amended 18 November 2026, product owner): IME composition uses the platform's input method framework; Windows no longer names TSF (Spike I: IMM32 meets every measured case; ADR-110).

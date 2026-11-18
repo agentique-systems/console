@@ -1,8 +1,7 @@
 # ADR-103: One emulator library, libghostty-vt, through Console's own binding, built by a pinned `cargo xtask` step
 
 Status: Recorded 2026-11-18 (D-03, spec §19.1), from Spike V (M0-05, merged 65371cd; lead
-decision "libghostty-vt" in `docs/progress/STATUS.md`). `alacritty_terminal` is **to be removed**
-by a follow-up work package (not yet done).
+decision "libghostty-vt" in `docs/progress/STATUS.md`). `alacritty_terminal` is **removed (M0-21, 41289cb)**.
 Spec: §5.1–§5.3, §5.7, §7.4, §10.3, §12.2, §13.5, §14.2, §14.3, §15.1
 Evidence: `docs/progress/spikes/V.md`
 Replaces: ADR-011 (VT library: `alacritty_terminal` for M1–M3), deleted with this record.
@@ -37,9 +36,8 @@ the library's own type manifest at test time, and the packed cell layout read fr
 at run time, refusing a layout it does not understand). The library is built by `cargo xtask vt`
 from a pin (`crates/console-terminal/vt_pin.rs`: Zig 0.17.1 for six hosts and the libghostty-vt
 source and dependency tarballs, with SHA-256 each, verified before extraction). `build.rs`
-(feature `ghostty`) only links the stamped library and never downloads. `alacritty_terminal` is
-removed from the build once the follow-up work package lands; until then it builds behind the
-same adapter as the §5.7 fallback.
+only links the stamped library and never downloads. `alacritty_terminal` is
+removed (M0-21, 41289cb): the library is always built, there is no feature switch.
 
 Adapter behaviour that the decision includes (V.md "What was built"):
 

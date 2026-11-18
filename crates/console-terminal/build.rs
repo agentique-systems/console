@@ -1,4 +1,4 @@
-//! Links libghostty-vt when the `ghostty` feature is on (spec §5.7, §13.5).
+//! Links libghostty-vt (spec §5.7, §13.5).
 //!
 //! The library is built by `cargo xtask vt` into the developer cache (see `vt_pin.rs`). This
 //! script only checks that the installed library carries the stamp of the pinned build for the
@@ -15,9 +15,6 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     println!("cargo:rerun-if-changed=vt_pin.rs");
-    if env::var_os("CARGO_FEATURE_GHOSTTY").is_none() {
-        return ExitCode::SUCCESS;
-    }
     println!("cargo:rerun-if-env-changed={}", vt_pin::LIB_DIR_ENV);
     for name in vt_pin::CACHE_ENV {
         println!("cargo:rerun-if-env-changed={name}");
@@ -29,7 +26,7 @@ fn main() -> ExitCode {
             Some(root) => vt_pin::lib_dir(&root, &target),
             None => {
                 eprintln!(
-                    "console-terminal (feature `ghostty`): none of {} is set, so the libghostty-vt \
+                    "console-terminal: none of {} is set, so the libghostty-vt \
                      cache cannot be found. Set {} to the directory `cargo xtask vt` printed.",
                     vt_pin::CACHE_ENV.join(", "),
                     vt_pin::LIB_DIR_ENV
@@ -45,7 +42,7 @@ fn main() -> ExitCode {
     let stamped = std::fs::read_to_string(&stamp).is_ok_and(|s| s == vt_pin::stamp_text(&target));
     if !stamped || !lib.is_file() {
         eprintln!(
-            "console-terminal (feature `ghostty`): libghostty-vt {} for {target} is not built \
+            "console-terminal: libghostty-vt {} for {target} is not built \
              (expected {} with the stamp of the pinned build).\nRun `cargo xtask vt{}` once; it \
              downloads the pinned Zig and libghostty-vt source, verifies them, and builds the \
              library. `cargo build` itself never downloads anything.",

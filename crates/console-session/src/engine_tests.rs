@@ -22,9 +22,6 @@ use prost::Message;
 use super::*;
 use consoled::hosts::{DaemonIdentity, FromHost, Link};
 
-#[cfg(feature = "ghostty")]
-type Screen = console_terminal::GhosttyScreen;
-#[cfg(not(feature = "ghostty"))]
 type Screen = console_terminal::DefaultScreen;
 
 /// The release channel of the tests' host and daemon.

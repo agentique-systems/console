@@ -20,7 +20,7 @@ review and commit. `--slow <metric>=<ns>` adds a delay to every timed operation 
 
 ## Metrics
 
-Optimised (`cargo bench` profile, never `--release`), libghostty-vt as the emulator.
+Optimised (`cargo bench` profile, never `--release`).
 
 | Id | What |
 |---|---|

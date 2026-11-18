@@ -713,10 +713,8 @@ mod tests {
     }
 
     /// A library that ignores ED 0, to exercise the fallback of the clear after a run.
-    #[cfg(any(feature = "alacritty", feature = "ghostty"))]
     struct NoErase(crate::DefaultScreen);
 
-    #[cfg(any(feature = "alacritty", feature = "ghostty"))]
     impl VtScreen for NoErase {
         const PARSER: ParserDialect = <crate::DefaultScreen as VtScreen>::PARSER;
 
@@ -769,7 +767,6 @@ mod tests {
 
     /// When the clear after a run leaves something on the screen, a full reset clears it and
     /// the modes Console tracks are set again.
-    #[cfg(any(feature = "alacritty", feature = "ghostty"))]
     #[test]
     fn a_clear_that_fails_falls_back_to_a_full_reset() {
         let mut emulator = Emulator::<NoErase>::new(10, 3, ScreenOptions::default()).unwrap();

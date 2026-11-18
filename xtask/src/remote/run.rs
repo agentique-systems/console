@@ -82,7 +82,7 @@ pub struct Args {
     prepare: Option<String>,
     /// The builder serves this run alone and is terminated after it, also on Windows, where
     /// builders are otherwise reused: nothing else runs on it while the command measures.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "desktop")]
     exclusive: bool,
     /// Launch exactly this instance type, never another (the reference builder of
     /// `cargo xtask bench`; one of `remote prices`' candidates for the OS). Needs
@@ -494,6 +494,8 @@ mod tests {
         // A type needs --exclusive, and must be a candidate of the OS: no arbitrary
         // (expensive) types.
         assert!(parse(&["--instance-type", "c7i.2xlarge"]).is_err());
+        // A desktop builder is reusable, so a desktop run cannot be exclusive.
+        assert!(parse(&["--exclusive", "--desktop"]).is_err());
         let other = parse(&["--exclusive", "--instance-type", "c7g.4xlarge"]).unwrap();
         assert!(other.check().is_err());
         let huge = parse(&["--exclusive", "--instance-type", "c7i.48xlarge"]).unwrap();

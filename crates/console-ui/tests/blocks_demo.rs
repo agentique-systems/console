@@ -41,6 +41,7 @@ use gpui::{
 };
 
 /// Title of the demo window; the probe finds the window by it.
+#[cfg(windows)]
 const WINDOW_TITLE: &str = "blocks_demo";
 
 /// The kind and fallback text of the demo's error block (the example of spec §8.2, with a kind
@@ -101,7 +102,7 @@ fn demo_models() -> Vec<CommandHeaderModel> {
     interrupted.meta.ended_at = None;
     interrupted.meta.exit = None;
 
-    // cmd.exe (ADR-021 §2): prompt boundaries only. No command text, exit unknown.
+    // cmd.exe (spec §3.4, §4.2): prompt boundaries only. No command text, exit unknown.
     let mut unknown = base(5, None);
     unknown.meta.exit = Some(ExitInfo::Unknown);
 

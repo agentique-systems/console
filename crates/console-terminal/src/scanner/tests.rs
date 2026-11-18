@@ -204,7 +204,7 @@ fn unknown_osc_passes_through_byte_for_byte() {
     }
 }
 
-/// ADR-008: the Console-private OSC 7711 is always handed to the caller with its payload
+/// ADR-102: the Console-private OSC 7711 is always handed to the caller with its payload
 /// (`<nonce>;<verb>[;<arg>]…`), with either terminator. The scanner does not check the nonce.
 #[test]
 fn console_private_osc_is_intercepted_by_default() {
@@ -231,7 +231,7 @@ fn console_private_osc_is_intercepted_by_default() {
     {
         assert_eq!(scan(input), vec![Ev::Vt(input.to_vec())], "{input:?}");
     }
-    // The 4 KiB limit of ADR-008 applies.
+    // The 4 KiB limit of ADR-102 applies.
     let over = format!("\x1b]7711;{nonce};X;{}\x07", "A".repeat(4096));
     assert_eq!(
         scan(over.as_bytes()),
