@@ -57,6 +57,69 @@ pub struct Shell {
     pub env: Vec<(String, String)>,
 }
 
+/// Reads the files of the PowerShell installation `kind` uses once per machine, before the
+/// first test with that shell starts, so that start and first completion are not timed against
+/// a disposable builder's disk.
+///
+/// A builder's volume is restored lazily from its image: the first read of each block is a
+/// network fetch (measured 2026-11-18: 17 MiB of Windows PowerShell 5.1 in 12 s and 283 MiB of
+/// PowerShell 7 in 55 s, then 0.7 s per start; `docs/progress/spikes/K.md`, "Cold start"). The
+/// tests run as separate processes, so one reads at a time (a lock file in the temporary
+/// directory) and the others wait for its marker, instead of fetching blocks side by side. On a machine in daily use the files are already local and this costs
+/// well under a second. The files are only read; nothing about the shell or the kernel changes.
+fn warm_shell_files(kind: ShellKind) {
+    fn read_tree(dir: &Path) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                read_tree(&path);
+            } else {
+                let _ = std::fs::read(&path);
+            }
+        }
+    }
+    let root =
+        PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()));
+    let (name, trees) = match kind {
+        ShellKind::WindowsPowerShell => (
+            "windows-powershell",
+            vec![
+                root.join("System32\\WindowsPowerShell"),
+                root.join("Microsoft.NET\\assembly\\GAC_MSIL\\System.Management.Automation"),
+                PathBuf::from("C:\\Program Files\\WindowsPowerShell"),
+            ],
+        ),
+        ShellKind::Pwsh => ("pwsh", vec![PathBuf::from("C:\\Program Files\\PowerShell")]),
+        _ => return,
+    };
+    let done = std::env::temp_dir().join(format!("console-kernel-tests-warm-{name}.done"));
+    let lock = std::env::temp_dir().join("console-kernel-tests-warm.lock");
+    // A reader that never finishes ends the wait.
+    let until = Instant::now() + Duration::from_secs(240);
+    while !done.exists() && Instant::now() < until {
+        if std::fs::OpenOptions::new().write(true).create_new(true).open(&lock).is_ok() {
+            for tree in &trees {
+                read_tree(tree);
+            }
+            let _ = std::fs::write(&done, b"");
+            let _ = std::fs::remove_file(&lock);
+        } else {
+            // A lock older than any reader needs belongs to a killed process (builders are
+            // reused between runs).
+            let stale = std::fs::metadata(&lock)
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|time| time.elapsed().ok())
+                .is_some_and(|age| age > Duration::from_secs(150));
+            if stale {
+                let _ = std::fs::remove_file(&lock);
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
 impl Shell {
     /// Finds `kind` with a Full-level kernel on this machine, or prints a visible skip reason
     /// and returns `None`.
@@ -92,7 +155,12 @@ impl Shell {
             env.push(("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT".into(), "1".into()));
         }
         match found {
-            Some(program) => Some(Shell { kind, program, relay: None, env }),
+            Some(program) => {
+                if windows() {
+                    warm_shell_files(kind);
+                }
+                Some(Shell { kind, program, relay: None, env })
+            }
             None => {
                 eprintln!("SKIP {test}: {} is not installed on this machine", kind.name());
                 None
