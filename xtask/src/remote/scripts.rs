@@ -194,6 +194,8 @@ use super::{Os, pins};
 #[allow(dead_code, clippy::duplicate_mod)]
 mod vt_pin;
 
+pub mod fresh;
+
 /// A builder powers itself off after this long without a running command.
 pub const IDLE_MINUTES: u32 = 20;
 
@@ -575,6 +577,8 @@ pub fn job(job: &Job<'_>) -> String {
             ("PROGRAM", ps_quote(&job.program.path(job.os))),
             ("PROGRAM_NAME", job.program.name().to_string()),
             ("AS_USER", ps_bool(!job.as_system)),
+            ("SCREEN_LOOP", PS_SCREEN_LOOP.to_string()),
+            ("FINISH_RUN", PS_FINISH_RUN.to_string()),
         ]);
         let mut values = common.to_vec();
         values.extend([
@@ -972,6 +976,16 @@ public static class ConsoleAutoLogon {
 }
 '@
 @NEW_PASSWORD@
+    # The base image has no standard user (a fresh machine); an image made by a bake has it.
+    if (-not (Get-LocalUser -Name 'console-runner' -ErrorAction SilentlyContinue)) {
+      $secret = ConvertTo-SecureString -String (New-Password) -AsPlainText -Force
+      New-LocalUser -Name 'console-runner' -Password $secret -PasswordNeverExpires -AccountNeverExpires -Description 'Console builds and tests (standard user)' | Out-Null
+      Remove-Variable -Name secret
+      Add-LocalGroupMember -Group 'Users' -Member 'console-runner'
+      # The parent of the runs' directories, as the bake makes it.
+      New-Item -ItemType Directory -Force -Path 'C:\r' | Out-Null
+      & "$system\icacls.exe" 'C:\r' /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
+    }
     # Made here, set on the account, stored only as the LSA secret; never printed, logged,
     # written to a file or a registry value, or sent anywhere.
     $password = New-Password
@@ -1467,40 +1481,7 @@ $results = Join-Path $runDir 'results'
 New-Item -ItemType Directory -Force -Path $results | Out-Null
 $log = New-Object System.IO.StreamWriter("$files\job.log", $true, (New-Object System.Text.UTF8Encoding $false))
 $log.AutoFlush = $true
-# A desktop job's screenshots: the whole desktop every few seconds, kept when it changed, in
-# screenshots\ of the results. A background runspace of this process; it ends with the job.
-$screenLoop = {
-  param([string]$Dir, [int]$Every, [int]$Most)
-  Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-  New-Item -ItemType Directory -Force -Path $Dir | Out-Null
-  $sha = [System.Security.Cryptography.SHA256]::Create()
-  $clock = [System.Diagnostics.Stopwatch]::StartNew()
-  $last = ''
-  $count = 0
-  while ($count -lt $Most) {
-    try {
-      $area = [System.Windows.Forms.SystemInformation]::VirtualScreen
-      $bitmap = New-Object System.Drawing.Bitmap $area.Width, $area.Height
-      $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
-      $graphics.CopyFromScreen($area.Left, $area.Top, 0, 0, $bitmap.Size)
-      $png = New-Object System.IO.MemoryStream
-      $bitmap.Save($png, [System.Drawing.Imaging.ImageFormat]::Png)
-      $graphics.Dispose()
-      $bitmap.Dispose()
-      $bytes = $png.ToArray()
-      $hash = [Convert]::ToBase64String($sha.ComputeHash($bytes))
-      if ($hash -ne $last) {
-        $count++
-        $last = $hash
-        $name = '{0:D3}-{1:D5}s.png' -f $count, [int]$clock.Elapsed.TotalSeconds
-        [System.IO.File]::WriteAllBytes((Join-Path $Dir $name), $bytes)
-      }
-    } catch {
-      if (-not (Test-Path -LiteralPath (Join-Path $Dir 'error.txt'))) { Set-Content -LiteralPath (Join-Path $Dir 'error.txt') -Value "$_" }
-    }
-    Start-Sleep -Seconds $Every
-  }
-}
+@SCREEN_LOOP@
 $screens = $null
 if ($desktop) {
   $screens = [PowerShell]::Create()
@@ -1579,7 +1560,51 @@ try {
   Copy-Results 'nextest' 'junit.xml'
   Copy-Results 'criterion' '*.json'
   & $sccache --show-stats 2>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { "$_" } } | Set-Content -Path "$results\sccache.txt" -Encoding ASCII
-  # exit-code is a run file: SYSTEM made it and keeps it open for reading, so it is opened as
+@FINISH_RUN@
+}
+exit $code
+"##;
+
+/// PowerShell, a Windows job's body: the screenshot loop of a desktop job (a runspace that saves the
+/// desktop to `screenshots\` of the results; see "Desktop builders").
+const PS_SCREEN_LOOP: &str = r##"# A desktop job's screenshots: the whole desktop every few seconds, kept when it changed, in
+# screenshots\ of the results. A background runspace of this process; it ends with the job.
+$screenLoop = {
+  param([string]$Dir, [int]$Every, [int]$Most)
+  Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+  New-Item -ItemType Directory -Force -Path $Dir | Out-Null
+  $sha = [System.Security.Cryptography.SHA256]::Create()
+  $clock = [System.Diagnostics.Stopwatch]::StartNew()
+  $last = ''
+  $count = 0
+  while ($count -lt $Most) {
+    try {
+      $area = [System.Windows.Forms.SystemInformation]::VirtualScreen
+      $bitmap = New-Object System.Drawing.Bitmap $area.Width, $area.Height
+      $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+      $graphics.CopyFromScreen($area.Left, $area.Top, 0, 0, $bitmap.Size)
+      $png = New-Object System.IO.MemoryStream
+      $bitmap.Save($png, [System.Drawing.Imaging.ImageFormat]::Png)
+      $graphics.Dispose()
+      $bitmap.Dispose()
+      $bytes = $png.ToArray()
+      $hash = [Convert]::ToBase64String($sha.ComputeHash($bytes))
+      if ($hash -ne $last) {
+        $count++
+        $last = $hash
+        $name = '{0:D3}-{1:D5}s.png' -f $count, [int]$clock.Elapsed.TotalSeconds
+        [System.IO.File]::WriteAllBytes((Join-Path $Dir $name), $bytes)
+      }
+    } catch {
+      if (-not (Test-Path -LiteralPath (Join-Path $Dir 'error.txt'))) { Set-Content -LiteralPath (Join-Path $Dir 'error.txt') -Value "$_" }
+    }
+    Start-Sleep -Seconds $Every
+  }
+}"##;
+
+/// PowerShell, a Windows job's body (inside its `finally`): writes `exit-code` and uploads the
+/// run's results, log, and status with this process's own credentials.
+const PS_FINISH_RUN: &str = r##"  # exit-code is a run file: SYSTEM made it and keeps it open for reading, so it is opened as
   # it is (no re-creation) and shared for reading and writing.
   try {
     $exitStream = New-Object System.IO.FileStream("$files\exit-code", 'Open', 'Write', 'ReadWrite')
@@ -1609,10 +1634,7 @@ try {
     $uploadOutput | ForEach-Object { $log.WriteLine($_) }
     $log.WriteLine("warning: uploading the results failed ($uploaded)")
     $log.Close()
-  }
-}
-exit $code
-"##;
+  }"##;
 
 const LINUX_BAKE: &str = r##"set -euo pipefail
 # One output stream: SSM logs stdout and stderr separately, which would reorder lines.

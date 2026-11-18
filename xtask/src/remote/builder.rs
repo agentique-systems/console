@@ -184,9 +184,10 @@ pub fn check_capacity(running: usize, max_builders: u32) -> Result<(), String> {
 /// later runs may use, `no` for one that serves one run (see [`tags::REUSE_KEY`]).
 pub fn reuse_tag(launch: &Launch<'_>) -> &'static str {
     match (launch.desktop, launch.reusable) {
-        (true, _) => "desktop",
+        (true, true) => "desktop",
         (false, true) => "serial",
-        (false, false) => "no",
+        // A desktop builder no later run may take (a fresh machine, see `fresh`).
+        (_, false) => "no",
     }
 }
 
@@ -891,6 +892,18 @@ mod tests {
             desktop: false,
             spot: true,
         }
+    }
+
+    #[test]
+    fn only_a_reusable_desktop_builder_is_tagged_desktop() {
+        let image = image();
+        let mut launch = launch_spec(&image, true);
+        assert_eq!(reuse_tag(&launch), "serial");
+        launch.desktop = true;
+        assert_eq!(reuse_tag(&launch), "desktop");
+        // A fresh machine has a desktop for its user but is never taken by another run.
+        launch.reusable = false;
+        assert_eq!(reuse_tag(&launch), "no");
     }
 
     #[test]

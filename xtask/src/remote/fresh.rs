@@ -1,0 +1,385 @@
+//! `remote fresh`: the fresh-machine check of milestone M0 (spec §17: "a fresh Windows machine
+//! with the documented prerequisites can clone, build, test, and run a dev instance").
+//!
+//! It boots one Windows Server machine from the **base** image (not a builder image), with only
+//! what the farm needs to drive it: the SSM agent, the guard, and the standard user
+//! `console-runner` logged on to the desktop (the user data of a desktop builder, which also
+//! makes the user when the image has none), and then runs the README's steps from
+//! `scripts/fresh/` as jobs ([`scripts::fresh`]): the administrator-level installs as SYSTEM,
+//! first; everything after them as `console-runner` in its desktop session. The machine is
+//! launched like every builder (cap, budget guard, tags, guard, lease, `sweep`), serves this
+//! check alone, and is terminated at the end. The repository comes from the run's git bundle in
+//! place of GitHub.
+//!
+//! Each step logs `== step <name>: exit, seconds, disk, downloaded`; the job logs and the
+//! screenshots of the `dev` step are downloaded to `target/remote/<run>/<job>/`.
+
+use std::ffi::OsStr;
+use std::fs;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, bail};
+
+use super::aws::str_at;
+use super::builder::{self, Builder, Launch, Outcome};
+use super::lease::{self, S3Store};
+use super::scripts::fresh::{self as steps, FreshJob, Step};
+use super::scripts::{self, MAX_LIFETIME_MINUTES};
+use super::setup::Infra;
+use super::{Ctx, Os, ami, clock, run as remote_run, tags};
+
+/// Arguments for `cargo xtask remote fresh`.
+#[derive(clap::Args, Debug)]
+pub struct Args {
+    /// Work-package ID for the `Purpose` tag (`fresh-<WP>`); default `check`.
+    #[arg(long, value_name = "WP")]
+    wp: Option<String>,
+    /// Run although the checkout has uncommitted changes (only `HEAD` is sent).
+    #[arg(long)]
+    allow_dirty: bool,
+    /// First step to run (default: the first). The steps: farm, git, build-tools, rustup,
+    /// clone, bootstrap, conpty, vt, build, ci, dev, procenv.
+    #[arg(long, value_name = "STEP")]
+    from: Option<String>,
+    /// Last step to run (default: the last).
+    #[arg(long, value_name = "STEP")]
+    until: Option<String>,
+    /// Do not terminate the machine when the check fails (it powers itself off after 20 idle
+    /// minutes, or `remote sweep` ends it); continue on it with `--instance`.
+    #[arg(long)]
+    keep: bool,
+    /// Continue on a machine an earlier `--keep` run left, from `--from`, instead of launching.
+    #[arg(long, value_name = "ID", requires = "from")]
+    instance: Option<String>,
+}
+
+/// Whether `builder` is a machine this command left (`--keep`): running, tagged `fresh-…`,
+/// never shared. Nothing else is ever used for `--instance`.
+fn resumable(builder: &Builder) -> bool {
+    builder.state == "running"
+        && builder.os == Some(Os::Windows)
+        && !builder.reusable
+        && builder.purpose.starts_with("fresh-")
+}
+
+/// The content of `path` at `HEAD` (`None` when the commit has no such file).
+fn committed_file(ctx: &Ctx, path: &str) -> anyhow::Result<Option<String>> {
+    let output = Command::new("git")
+        .current_dir(&ctx.root)
+        .args(["show", &format!("HEAD:{path}")])
+        .output()
+        .context("git show")?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    Ok(Some(String::from_utf8(output.stdout).with_context(|| format!("{path} is not UTF-8"))?))
+}
+
+/// The latest Windows Server base image.
+fn base_image(ctx: &Ctx) -> anyhow::Result<ami::Image> {
+    let parameter =
+        ctx.aws.json(["ssm", "get-parameter", "--name", Os::Windows.base_image_parameter()])?;
+    let id = str_at(&parameter, "/Parameter/Value").context("base image parameter")?;
+    ami::parse_images(&ctx.aws.json(["ec2", "describe-images", "--image-ids", id])?)
+        .into_iter()
+        .next()
+        .context("base image not found")
+}
+
+/// A new ID for the check: UTC time plus 16 random bits.
+fn new_run_id() -> String {
+    use std::hash::{BuildHasher as _, Hasher as _};
+    let random = std::collections::hash_map::RandomState::new().build_hasher().finish() & 0xffff;
+    format!("{}-{random:04x}", clock::compact(clock::now()))
+}
+
+/// Runs `cargo xtask remote fresh`; returns the exit code of the first failing step (or 0).
+pub fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
+    let purpose = format!("fresh-{}", args.wp.as_deref().unwrap_or("check"));
+    if !tags::valid_purpose(&purpose) {
+        bail!("--wp: letters, digits, and '-' only");
+    }
+    if remote_run::is_dirty(ctx)? {
+        if !args.allow_dirty {
+            bail!("the checkout has uncommitted changes; commit them, or pass --allow-dirty");
+        }
+        eprintln!("warning: uncommitted changes are not sent; the machine gets HEAD only");
+    }
+    let selected =
+        steps::select(args.from.as_deref(), args.until.as_deref()).map_err(anyhow::Error::msg)?;
+    let phases = steps::phases(&selected).map_err(anyhow::Error::msg)?;
+    // Every script is read from the commit that travels, and filled with the pinned downloads.
+    let mut jobs: Vec<Vec<(Step, String)>> = Vec::new();
+    for phase in &phases {
+        let mut job = Vec::new();
+        for step in phase {
+            let text = match step.repo_path() {
+                Some(path) => Some(
+                    committed_file(ctx, &path)?
+                        .with_context(|| format!("{path} is not in HEAD"))?,
+                ),
+                None => None,
+            };
+            job.push((*step, step.script(text.as_deref()).map_err(anyhow::Error::msg)?));
+        }
+        jobs.push(job);
+    }
+
+    let head = remote_run::head(ctx)?;
+    let run_id = new_run_id();
+    let dir = ctx.root.join("target").join("remote").join(&run_id);
+    fs::create_dir_all(&dir)?;
+    println!(
+        "fresh {run_id}: Windows Server base image at {head}: {}",
+        selected.iter().map(|s| s.name).collect::<Vec<_>>().join(", ")
+    );
+    let infra = Infra::lookup(ctx)?;
+    let (_, size) = remote_run::upload_bundle(ctx, &run_id, &dir)?;
+    println!("fresh {run_id}: bundle of HEAD uploaded ({} KiB)", size / 1024);
+
+    let store = S3Store::new(&ctx.aws, ctx.bucket());
+    let ttl = u64::from(MAX_LIFETIME_MINUTES) * 60 + lease::TTL_MARGIN_SECS;
+    let requested = Instant::now();
+    let (machine, launched) = match &args.instance {
+        Some(id) => {
+            let found = builder::list(ctx, "running")?.into_iter().find(|b| &b.id == id);
+            match found {
+                Some(found) if resumable(&found) => (found, false),
+                _ => bail!("{id} is not a running machine of `remote fresh --keep`"),
+            }
+        }
+        None => {
+            let base = base_image(ctx)?;
+            println!("fresh {run_id}: from {} ({})", base.id, base.name);
+            let launch = Launch {
+                os: Os::Windows,
+                gpui: true,
+                image: &base,
+                purpose: &purpose,
+                lifetime_minutes: MAX_LIFETIME_MINUTES,
+                // Never taken by another run, though its user has a desktop.
+                reusable: false,
+                desktop: true,
+                spot: true,
+            };
+            (builder::launch(ctx, &infra, &launch)?, true)
+        }
+    };
+    let lease = match lease::acquire(&store, &machine.id, &run_id, clock::now(), ttl) {
+        Ok(Some(held)) => held,
+        other => {
+            terminate(ctx, &machine.id);
+            bail!("no lease on {}: {other:?}", machine.id);
+        }
+    };
+    let outcome = check_on(ctx, &machine, &jobs, &run_id, &dir, requested);
+    let failed = outcome.as_ref().map_or(true, |(code, _)| *code != 0);
+    if let Err(error) = lease::release(&store, &lease) {
+        eprintln!("warning: releasing the lease on {} failed: {error:#}", machine.id);
+    }
+    if args.keep && failed {
+        println!(
+            "fresh {run_id}: {} kept; continue with `--instance {} --from <step>` (it powers \
+             itself off after 20 idle minutes)",
+            machine.id, machine.id
+        );
+    } else {
+        terminate(ctx, &machine.id);
+    }
+    let (code, summary) = outcome?;
+    let summary = format!(
+        "fresh {run_id}: {} {} {}, {}\n{summary}",
+        machine.id,
+        machine.itype,
+        if machine.spot { "spot" } else { "on-demand" },
+        if launched { "launched for this check" } else { "continued" },
+    );
+    print!("{summary}");
+    fs::write(dir.join("summary.txt"), &summary)?;
+    Ok(code)
+}
+
+/// Best-effort termination of the machine (it also ends itself by the guard).
+fn terminate(ctx: &Ctx, id: &str) {
+    match builder::terminate(ctx, &[id.to_string()]) {
+        Ok(()) => println!("builder: terminated {id}"),
+        Err(error) => eprintln!(
+            "warning: terminating {id} failed: {error:#}; it powers itself off within {} \
+             minutes at most, or run `cargo xtask remote sweep`",
+            MAX_LIFETIME_MINUTES
+        ),
+    }
+}
+
+/// Waits for the machine and its desktop, then runs the jobs in order until one fails; returns
+/// the exit code and the lines of the steps' results.
+fn check_on(
+    ctx: &Ctx,
+    machine: &Builder,
+    jobs: &[Vec<(Step, String)>],
+    run_id: &str,
+    dir: &std::path::Path,
+    requested: Instant,
+) -> anyhow::Result<(i32, String)> {
+    builder::wait_online(ctx, &machine.id, Duration::from_secs(20 * 60))?;
+    println!("fresh {run_id}: SSM online {} s after the request", requested.elapsed().as_secs());
+    let waited = builder::wait_desktop(ctx, machine)?;
+    println!(
+        "fresh {run_id}: desktop session of console-runner ready after {} s",
+        waited.as_secs()
+    );
+    let bucket = ctx.bucket();
+    let mut log = fs::File::create(dir.join("log.txt"))?;
+    let mut summary = String::new();
+    for (n, job_steps) in jobs.iter().enumerate() {
+        let job_id = format!("{run_id}-{}", n + 1);
+        let names: Vec<&str> = job_steps.iter().map(|(s, _)| s.name).collect();
+        println!("fresh {run_id}: job {job_id}: {}", names.join(", "));
+        let job =
+            FreshJob { run_id: &job_id, bucket: &bucket, region: &ctx.region, steps: job_steps };
+        let script = scripts::fresh::job(&job);
+        let timeout_secs = u64::from(job.timeout_minutes()) * 60;
+        let comment = format!("console remote fresh {job_id}");
+        let started = Instant::now();
+        let command = builder::send(
+            ctx,
+            machine,
+            Os::Windows,
+            &script,
+            timeout_secs + scripts::SSM_GRACE_SECS,
+            &comment,
+        )?;
+        let outcome = builder::follow(ctx, machine, &command, &mut log)?;
+        let (status, ssm_code) = match outcome {
+            Outcome::Finished { status, code } => (status, code),
+            Outcome::Lost(reason) => {
+                bail!("machine {} lost during job {job_id}: {reason}", machine.id)
+            }
+            Outcome::Abandoned(reason) => bail!("job {job_id} abandoned: {reason}"),
+        };
+        let job_dir = dir.join(&job_id);
+        fs::create_dir_all(&job_dir)?;
+        let results = format!("s3://{bucket}/results/{job_id}/");
+        let download: [&OsStr; 6] = [
+            OsStr::new("s3"),
+            OsStr::new("cp"),
+            OsStr::new(&results),
+            job_dir.as_os_str(),
+            OsStr::new("--recursive"),
+            OsStr::new("--only-show-errors"),
+        ];
+        let download = ctx.aws.json(download);
+        if let Err(error) = download {
+            eprintln!("warning: downloading the results of {job_id} failed: {error:#}");
+        }
+        let code = fs::read_to_string(job_dir.join("exit-code"))
+            .ok()
+            .and_then(|text| text.trim().parse::<i32>().ok())
+            .unwrap_or(if ssm_code == 0 { 0 } else { ssm_code.max(1) });
+        let step_lines = fs::read_to_string(job_dir.join("job.log")).unwrap_or_default();
+        for line in
+            step_lines.lines().filter(|l| l.starts_with("== step ") && l.contains(": exit "))
+        {
+            summary.push_str(line);
+            summary.push('\n');
+        }
+        println!(
+            "fresh {run_id}: job {job_id}: {status}, exit code {code}, {} s",
+            started.elapsed().as_secs()
+        );
+        if code != 0 {
+            return Ok((code, summary));
+        }
+    }
+    Ok((0, summary))
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser as _;
+
+    use super::*;
+
+    #[derive(clap::Parser)]
+    struct Cli {
+        #[command(flatten)]
+        args: Args,
+    }
+
+    fn machine() -> Builder {
+        Builder {
+            id: "i-1".into(),
+            state: "running".into(),
+            itype: "m7i.2xlarge".into(),
+            zone: "z".into(),
+            spot: true,
+            os: Some(Os::Windows),
+            purpose: "fresh-M0-24".into(),
+            launched_at: 0,
+            expires_at: Some(1),
+            memory_gib: 32,
+            image: "ami-base".into(),
+            reusable: false,
+            desktop: false,
+        }
+    }
+
+    #[test]
+    fn only_a_kept_fresh_machine_can_be_continued() {
+        assert!(resumable(&machine()));
+        let mut other = machine();
+        other.purpose = "M0-23".into();
+        assert!(!resumable(&other), "another work package's builder");
+        let mut shared = machine();
+        shared.reusable = true;
+        assert!(!resumable(&shared), "a builder others may use");
+        let mut linux = machine();
+        linux.os = Some(Os::LinuxArm64);
+        assert!(!resumable(&linux));
+        let mut stopped = machine();
+        stopped.state = "stopping".into();
+        assert!(!resumable(&stopped));
+    }
+
+    #[test]
+    fn options_parse_and_continuing_needs_a_first_step() {
+        let ok =
+            Cli::try_parse_from(["fresh", "--wp", "M0-24", "--until", "git", "--keep"]).unwrap();
+        assert_eq!(ok.args.until.as_deref(), Some("git"));
+        assert!(ok.args.keep && ok.args.instance.is_none());
+        assert!(Cli::try_parse_from(["fresh", "--instance", "i-1"]).is_err());
+        assert!(Cli::try_parse_from(["fresh", "--instance", "i-1", "--from", "vt"]).is_ok());
+    }
+
+    #[test]
+    fn a_fresh_machine_is_never_tagged_for_reuse() {
+        let image = ami::Image {
+            id: "ami-base".into(),
+            name: "base".into(),
+            os: None,
+            created_at: 0,
+            state: "available".into(),
+            root_device: "/dev/sda1".into(),
+            snapshots: vec![],
+        };
+        let launch = Launch {
+            os: Os::Windows,
+            gpui: true,
+            image: &image,
+            purpose: "fresh-check",
+            lifetime_minutes: MAX_LIFETIME_MINUTES,
+            reusable: false,
+            desktop: true,
+            spot: true,
+        };
+        assert_eq!(builder::reuse_tag(&launch), "no");
+    }
+
+    #[test]
+    fn run_ids_are_utc_time_then_four_hex_digits() {
+        let id = new_run_id();
+        assert_eq!(id.len(), "20261118-101500-ab12".len(), "{id}");
+        assert!(id[16..].bytes().all(|b| b.is_ascii_hexdigit()), "{id}");
+    }
+}
