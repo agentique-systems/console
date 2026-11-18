@@ -87,7 +87,6 @@ fn warm_shell_files(kind: ShellKind) {
             vec![
                 root.join("System32\\WindowsPowerShell"),
                 root.join("Microsoft.NET\\assembly\\GAC_MSIL\\System.Management.Automation"),
-                PathBuf::from("C:\\Program Files\\WindowsPowerShell"),
             ],
         ),
         ShellKind::Pwsh => ("pwsh", vec![PathBuf::from("C:\\Program Files\\PowerShell")]),
