@@ -74,6 +74,19 @@ fn start_daemon(
     Ok(spawned)
 }
 
+/// Whether a transport error means that the daemon closed the connection (or its endpoint
+/// with the connection still waiting in it), rather than a failure on this side.
+fn peer_went_away(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        error.kind(),
+        ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::BrokenPipe
+            | ErrorKind::NotConnected
+    )
+}
+
 /// The instant `timeout` from now. A timeout too long to be represented as an instant
 /// (`Duration::MAX`) means "no limit in practice", not a panic.
 fn deadline_after(timeout: Duration) -> Instant {
@@ -98,6 +111,11 @@ impl Client {
     ///
     /// Any number of processes and threads may call this at the same moment: exactly one
     /// daemon ends up serving the channel, and every caller is connected to it.
+    ///
+    /// A daemon that closes the connection before it acknowledged the handshake (it was exiting
+    /// idle or stopping when the connection met it, also while the connection still waited at
+    /// its endpoint) is not an error: the endpoint is looked for again, so the caller is served
+    /// by the next daemon, started here if that is allowed (spec §6.8, §7.5).
     pub fn connect(options: &ClientOptions) -> Result<Client, ClientError> {
         let deadline = deadline_after(options.connect_timeout);
         let mut started: Option<(Spawned, Instant)> = None;
@@ -113,6 +131,10 @@ impl Client {
                         result => return result,
                     }
                 }
+                // The same, met earlier: the daemon closed its endpoint while this connection
+                // waited there to be accepted, and the system reset it (Linux reports that as
+                // the connect's own error). Look again.
+                Err(IpcError::Io(error)) if peer_went_away(&error) => {}
                 Err(IpcError::NotRunning) => match &options.autostart {
                     Autostart::Never => return Err(ClientError::NotRunning),
                     Autostart::IfAbsent { daemon_program, data_dir, daemon_args } => {
@@ -154,6 +176,24 @@ mod tests {
         assert!(matches!(result, Err(ClientError::NotRunning)), "{result:?}");
         assert!(deadline_after(Duration::MAX) > Instant::now() + Duration::from_secs(3600));
         assert!(deadline_after(Duration::ZERO) <= Instant::now());
+    }
+
+    /// A connection the daemon reset or closed is looked for again; anything else that fails
+    /// on the way to the endpoint ends the connect.
+    #[test]
+    fn only_a_vanished_peer_is_looked_for_again() {
+        use std::io::{Error, ErrorKind};
+        for kind in [
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::BrokenPipe,
+            ErrorKind::NotConnected,
+        ] {
+            assert!(peer_went_away(&Error::from(kind)), "{kind:?}");
+        }
+        for kind in [ErrorKind::PermissionDenied, ErrorKind::NotFound, ErrorKind::Other] {
+            assert!(!peer_went_away(&Error::from(kind)), "{kind:?}");
+        }
     }
 
     #[test]
