@@ -120,7 +120,9 @@ async fn type_and_wait(
     daemon: &mut Daemon,
     keys: usize,
 ) -> Result<Vec<(Instant, Instant)>, String> {
-    let fail = |e: anyhow::Error| format!("{e:#}");
+    fn fail(e: impl std::fmt::Display) -> String {
+        format!("{e:#}")
+    }
     let run = daemon.run.ok_or("the kernel has no run")?;
     daemon.until(STEP, |daemon| daemon.conn.link().input_credit() > 0).await.map_err(fail)?;
     daemon.conn.send(&HostCommand::WatchScreen { run, watch: true }).await.map_err(fail)?;
