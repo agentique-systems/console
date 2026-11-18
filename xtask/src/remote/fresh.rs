@@ -161,7 +161,9 @@ pub fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 // Never taken by another run, though its user has a desktop.
                 reusable: false,
                 desktop: true,
-                spot: true,
+                // The check runs for about an hour and must not be cut short by a spot
+                // interruption (two checks were).
+                spot: false,
             };
             (builder::launch(ctx, &infra, &launch)?, true)
         }

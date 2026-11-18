@@ -318,7 +318,8 @@ of its tools. `cargo xtask remote fresh [--wp <id>] [--from <step>] [--until <st
 [--instance <id> --from <step>]`:
 
 - **The machine.** The latest Windows Server 2025 **base** image (not a builder image), launched
-  like every builder: cap, budget guard, tags, guard, lease, `sweep`, spot first, 32 GiB floor.
+  like every builder: cap, budget guard, tags, guard, lease, `sweep`, on demand (the check runs about an hour, and spot interruptions
+  cost two attempts), 32 GiB floor.
   It is tagged `ConsoleReuse=no` and `Purpose=fresh-<wp>`, so no other run takes it, and it is
   terminated at the end (with `--keep`, only when the check succeeded; `--instance` continues on
   a kept machine, which `remote fresh` itself tagged). Its user data is the desktop builder's:
