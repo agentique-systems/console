@@ -180,9 +180,11 @@ status. The timeout bounds both commands together.
   When `rmdir /s` leaves something behind, SYSTEM walks what is left from the top down and,
   for each real directory only, makes Administrators the owner (`takeown`, that directory
   only) and gives itself an explicit full-control entry (`icacls`, that directory only), then
-  deletes again (at most 1000 directories). It never enters or changes a junction or symbolic
-  link (`rmdir` deletes them as links): the recursive modes of `takeown` and `icacls` follow
-  junctions, which the bake's check showed. Each Windows bake checks
+  deletes again (at most 1000 directories). It never enters a junction or symbolic link: the
+  link object itself gets the same owner and entry (`icacls /l`, on the link, not its target),
+  because removing a directory entry takes rights on the entry, and `rmdir` deletes it as a
+  link. (The recursive modes of `takeown` and `icacls` follow junctions, which the bake's check
+  showed.) Each Windows bake checks
   this and the run files' protections against a task, run as `console-runner`, that tries to
   break them (delete, rename, and re-permission a run file, re-permission the output directory,
   lock SYSTEM out of a tree with a junction to a directory of SYSTEM's); SYSTEM must be unable

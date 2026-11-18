@@ -17,11 +17,13 @@ function Remove-Tree([string]$Path) {
   # made and can lock SYSTEM out of it. What rmdir leaves behind is taken back directory by
   # directory, from the top down: each real directory gets Administrators as owner (takeown,
   # this directory only) and an explicit, non-inherited full-control entry for SYSTEM (icacls,
-  # this directory only), which lets rmdir list it and delete what is in it whatever those
-  # entries' own permissions say. Junctions and symbolic links are never entered or changed
-  # (the recursive modes of takeown and icacls follow junctions); rmdir deletes them as links.
-  # What these programs print on standard error is expected and must not end the caller
-  # (Windows PowerShell makes redirected standard error a terminating error under 'Stop').
+  # this directory only), which lets rmdir list it and delete the files in it whatever their
+  # own permissions say. A junction or directory symbolic link in it is never entered: the
+  # link object itself gets the same owner and entry (icacls /l acts on the link, not its
+  # target; the recursive modes of takeown and icacls follow junctions), because removing a
+  # directory entry needs rights on the entry itself; rmdir then deletes it as a link. What
+  # these programs print on standard error is expected and must not end the caller (Windows
+  # PowerShell makes redirected standard error a terminating error under 'Stop').
   $ErrorActionPreference = 'Continue'
   & "$system\cmd.exe" /d /c rmdir /s /q $Path 2>&1 | ForEach-Object { "  > $_" }
   if (-not (Test-Path -LiteralPath $Path)) { return }
@@ -35,7 +37,12 @@ function Remove-Tree([string]$Path) {
     & "$system\takeown.exe" /f $dir /a 2>&1 | ForEach-Object { "  > $_" }
     & "$system\icacls.exe" $dir /grant '*S-1-5-18:F' /c /q 2>&1 | ForEach-Object { "  > $_" }
     foreach ($entry in @(Get-ChildItem -LiteralPath $dir -Force -Directory -ErrorAction SilentlyContinue)) {
-      if (-not ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $queue.Enqueue($entry.FullName) }
+      if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        & "$system\icacls.exe" $entry.FullName /setowner '*S-1-5-32-544' /l /c /q 2>&1 | ForEach-Object { "  > $_" }
+        & "$system\icacls.exe" $entry.FullName /grant '*S-1-5-18:F' /l /c /q 2>&1 | ForEach-Object { "  > $_" }
+      } else {
+        $queue.Enqueue($entry.FullName)
+      }
     }
   }
   & "$system\cmd.exe" /d /c rmdir /s /q $Path 2>&1 | ForEach-Object { "  > $_" }
@@ -85,6 +92,9 @@ Invoke-Native "$system\icacls.exe" @($checkDir, '/grant', 'console-runner:(OI)(C
 # A directory of SYSTEM's that a run points a junction at; deleting the run's tree must not
 # touch it.
 Set-Content -Path "$canary\keep.txt" -Value 'canary'
+# Owned by SYSTEM, not Administrators: a cleanup that followed the junction and took ownership
+# would show in the owner.
+foreach ($item in $canary, "$canary\keep.txt") { Invoke-Native "$system\icacls.exe" @($item, '/setowner', '*S-1-5-18') | Out-Null }
 $canaryBefore = (Get-Acl -LiteralPath $canary).Sddl + ' | ' + (Get-Acl -LiteralPath "$canary\keep.txt").Sddl
 $checkScript = @'
 $ErrorActionPreference = 'Continue'
