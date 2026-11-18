@@ -2,8 +2,8 @@
 
 ## Product & Technical Specification
 
-**Version:** 2.0
-**Date:** 15 November 2026
+**Version:** 2.1
+**Date:** 18 November 2026
 **Status:** Draft for review. Not yet implemented.
 **Primary technologies:** Rust, GPUI
 **Product category:** Notebook-style development environment for the command line
@@ -388,17 +388,22 @@ Messages (normative names; encoding fixed in the kernel protocol ADR):
 
 | Direction | Message | Purpose |
 |---|---|---|
+| host → shell | `init` | Start the integration after the channel is open |
+| host → shell | `rebind` | On Windows, after `hello`: ask for fresh non-inheritable channel handles |
 | host → shell | `Run { run_id, token, text }` | Execute `text` as the user typed it |
 | host → shell | `Complete { req, text, cursor }` | Ask for completions |
 | host → shell | `IsComplete { req, text }` | Whether `text` is a complete command (P1) |
 | host → shell | `AddHistory { text }` | Add to the shell's own history |
 | host → shell | `RenderPrompt { req }` | Evaluate the user's prompt (P1) |
-| shell → host | `Hello { shell, version, level, capabilities }` | The integration is running |
+| shell → host | `Hello { pid, shell, version, level, capabilities }` | The integration is running; `pid` is the shell's process ID |
+| shell → host | `rebound` | The fresh channel handles are in use (Windows) |
 | shell → host | `Ready { cwd, env_delta }` | Idle and waiting for the next `Run` |
 | shell → host | `Finished { run_id, exit, cwd, env_delta }` | The run ended (also delivered in-band, see below) |
 | shell → host | `Completions`, `Completeness`, `Prompt` | Replies |
 
-**In-band markers.** Output ordering matters: a run's output is exactly the bytes between its start and end, and those bytes travel through the pseudoterminal. So the shell also writes a start marker and an end marker **into its terminal output**: Console-private OSC sequences carrying the `run_id` and a per-run, single-use `token` issued with `Run`. The session host's marker scanner (§5.2) removes them from the stream at their exact byte position. A marker whose token does not match the expected one is not a boundary; it is stripped and logged at debug level.
+**In-band markers.** Output ordering matters: a run's output is exactly the bytes between its start and end, and those bytes travel through the pseudoterminal. So the shell also writes a start marker and an end marker **into its terminal output**: Console-private OSC sequences carrying the `run_id` and a per-run, single-use `token` issued with `Run`. The session host's marker scanner (§5.2) removes them from the stream at their exact byte position. A marker whose token does not match the expected one is not a boundary; it is stripped and logged at debug level. The shell also writes an in-band hello marker when the integration starts, and MAY write an output marker `O` where the run's own output starts; only the first `O` after the start marker counts.
+
+**Threat model.** The kernel channel protects against inheritance and against forged output by programs a run starts: they cannot open it and cannot guess a token. It does not protect against hostile code running as the same user. The user's startup configuration is trusted like the profile.
 
 Standard markers (OSC 133, OSC 7, OSC 9;9) emitted by a shell or a program are used only as described in §4.10; they never create run boundaries for Full-level kernels.
 
@@ -411,8 +416,8 @@ Requirements for every Full-level kernel:
 1. The command text is executed with the shell's normal parsing and expansion: aliases, functions, history expansion where the shell does it for typed input, job control, and `exit` behave as if typed.
 2. The shell's own prompt and line editor are not drawn or used. The integration MAY evaluate the prompt on request (`RenderPrompt`).
 3. Start and end markers enclose exactly the run's execution. The end marker carries the exit status as the shell reports it (`$?`, `$LASTEXITCODE`/`$?` for PowerShell, `$status` for fish).
-4. Terminal input left unread when a run ends (type-ahead the program never consumed) is discarded before the next run, and the number of discarded bytes is reported to the user once. It never becomes input to the next run.
-5. Interrupting a run (Ctrl-C) ends the run's foreground program and returns the kernel to the loop; the run is `Interrupted`.
+4. Terminal input left unread when a run ends (type-ahead the program never consumed) is discarded before the next run, the number of discarded bytes is counted in the run's start marker, and it is reported to the user once. It never becomes input to the next run.
+5. Interrupting a run (Ctrl-C) ends the run's foreground program and returns the kernel to the loop; the run is `Interrupted`; the host decides this, because the host sent the interrupt.
 6. A run that replaces or ends the shell (`exec`, `exit`) ends the kernel session normally.
 7. Startup output (from rc files and profiles) before `Hello` goes into a `System` cell "Kernel startup output", collapsed.
 8. Nothing secret appears on a command line or in the environment of any process.
@@ -451,7 +456,7 @@ Background jobs keep running between runs. Their output follows §4.5 rule 2. Th
 
 - Full-level kernels answer `Complete` using the shell's own completion system (PowerShell `TabExpansion2`; bash programmable completion; zsh and fish completion functions), so the user's completions keep working. Completions are requested with a deadline of 150 ms *(tunable)*; a late answer is discarded.
 - The kernel never runs completion code while a run is in progress; completions then come from Console's history and path completion only.
-- Every submitted command is added to the shell's own history (`AddHistory`) and to Console's history.
+- Every submitted command is added to Console's history. The kernel adds each run's text to the shell's own history itself; `AddHistory` is for text that is not run.
 
 ## 4.9 Trust
 
@@ -512,7 +517,7 @@ Invariants:
 - Because the shell's prompt is not drawn in the terminal (§4.4), a run's screen holds only that run's output. A program can never overwrite another run's output.
 - Rows that scroll off the top are appended to the run's output immediately, as logical lines (soft-wrapped rows joined) with style runs.
 - When the run ends, the rows still on screen are appended (trailing blank rows trimmed), and the run's output is sealed.
-- Erase-display or clear-scrollback during a run affects only the run's screen; rows already appended to the run's output remain (a "cleared here" marker is recorded).
+- Erase-display or clear-scrollback during a run affects only the run's screen; rows already appended to the run's output remain (a "cleared here" marker is recorded). Rows erased by erase-display (ED 2) before they scroll off are not run output; the "cleared here" marker records the erasure.
 - Synchronized output (DEC mode 2026) is honoured: screen updates are held until the update ends or 150 ms *(tunable)* pass.
 
 ## 5.4 Alternate screen
@@ -725,13 +730,13 @@ One abstract local endpoint with a native implementation per platform. Every imp
 |---|---|
 | Queries | List workspaces, views, surfaces, kernel sessions, profiles; search |
 | Workspace and layout operations | Create/rename/delete workspace and view; layout transactions (carry `revision`) |
-| Document operations | Insert, move, edit, delete cell; submit run; run again; interrupt; queue operations (carry `revision` where they edit) |
+| Document operations | Insert, move, edit, delete cell; submit run; run again; interrupt; queue operations (carry `revision` where they edit; insert, move, and submit carry none) |
 | Kernel operations | Start, restart, end kernel; resize; change size authority |
 | Input | Key, text, paste, mouse, and focus events for a live run |
 | Subscriptions | Document metadata; live screens; kernel session status; activity |
 | Fetches | Output lines of a run by range; assets |
 | Streams | Document deltas; live screen updates; activity events |
-| Errors | `StaleRevision`, `NotFound`, `PermissionDenied`, `QuotaExceeded`, `Unsupported`, `IncompatibleVersion`, `Busy`, `Internal` |
+| Errors | `StaleRevision`, `NotFound`, `PermissionDenied`, `QuotaExceeded`, `Unsupported`, `IncompatibleVersion`, `Busy`, `Internal`; a malformed request is answered `Unsupported` |
 
 ## 7.4 Document synchronization
 
@@ -739,7 +744,7 @@ Synchronization is built on three kinds of data with different properties. Each 
 
 **1. Document metadata: small, ordered, replayable.** Cells, their order, Markdown sources, command texts, runs (status, times, exit, cwd, execution number), and for each run its **output size** (line count, byte count, longest line in cells). A client subscribes to a document and receives a snapshot followed by ordered deltas, each with a per-document sequence number. On reconnect the client sends its last sequence number and receives the deltas since then, or a new snapshot if they are no longer kept. Metadata for 10,000 cells fits a snapshot of a few megabytes, sent in pages.
 
-**2. Output lines: append-only and immutable.** A run's output is a list of logical lines (text plus style runs plus hyperlink annotations), indexed from 0. A line never changes once appended, and a finished run never gains lines. Clients **fetch** line ranges they need to display, search, or copy, and may cache them indefinitely under `(run_id, line index)`. Metadata deltas tell clients when a run's line count grew. Lines are never pushed.
+**2. Output lines: append-only and immutable.** A run's output is a list of logical lines (text plus style runs plus hyperlink annotations), indexed from 0. A line never changes once appended, and a finished run never gains lines. Line indexes count **segments** of at most 16 KiB, so memory stays bounded (§10.3); every segment carries a "continues" flag, and clients join the segments of one logical line for wrapping, copy, and search. Background and startup output are fetched by their cell. Clients **fetch** line ranges they need to display, search, or copy, and may cache them indefinitely under `(run_id, line index)`. Metadata deltas tell clients when a run's line count grew. Lines are never pushed.
 
 **3. Live screens: mutable state, latest wins.** For each live run a client shows, it subscribes to the run's screen: it receives the current screen (rows at terminal width, cursor, the modes needed for rendering, alternate-screen flag), then updates that carry changed rows. A slow client gets coalesced updates. Updates inside a synchronized update are held (§5.3). Unsubscribing or leaving the viewport stops the stream.
 
@@ -902,7 +907,7 @@ Dev builds use their own channel, endpoints, and data directory, and never touch
 ## 10.2 Write model
 
 - Output lines are appended to the run's current chunk as the session host delivers them, and flushed every 1 s or 256 KB *(tunable)*, whichever comes first. The daemon acknowledges lines to the host only after they are flushed; the host keeps unacknowledged lines within its credit (§6.8).
-- A chunk file is published atomically (write to a temporary file, flush, rename; on Windows `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH` after `FlushFileBuffers`; on Linux also `fsync` the directory) **before** the metadata row that references it is committed. Metadata never points to a missing chunk; orphaned chunks are collected at startup.
+- A chunk file is published atomically (write to a temporary file, flush, rename; on Windows the chunk is flushed, renamed with `SetFileInformationByHandle(FileRenameInfoEx)` using replace and POSIX semantics through the same handle, and flushed again, falling back to `FileRenameInfo` with replace-if-exists, so a scanner holding the old file cannot fail a publish; on Linux also `fsync` the directory) **before** the metadata row that references it is committed. Metadata never points to a missing chunk; orphaned chunks are collected at startup.
 - Metadata changes are transactions with a schema version and revisions.
 - On Windows, store operations retry sharing violations caused by antivirus, indexers, and backup agents with bounded backoff. Performance gates run with Microsoft Defender real-time protection on.
 - Schema migrations back up the database first, run in one transaction, and are tested forward from every released schema. Downgrade means restoring the backup.
@@ -1071,6 +1076,8 @@ Windows paths and WSL2 paths meet in Console, and confusing them causes wrong-fi
 | Native Windows fidelity | Sequences that do not survive the pinned ConPTY are listed as limitations | ConPTY re-renders its own buffer (§5.8) |
 | WSL2 lifetime | WSL2 kernel sessions end with the WSL VM | Windows controls the VM |
 | PRIMARY selection | Middle-click paste only on Linux | Platform convention |
+| Git Bash and other MSYS2/Cygwin shells on Windows | Prompt level | MSYS2 cannot open inherited handles and its only IPC is named pipes (§4.3) |
+| fish | Full level pending | Programs fish starts inherit the kernel channel |
 
 Every other difference is a defect.
 
@@ -1140,7 +1147,7 @@ console-ui → console-client, console-document-view, text, gpui     (no PTY, no
 - `tracing` with structured fields. Output, command text, and secrets are never logged at info level or above.
 - Cores are sans-I/O where practical (session engine, sync publishers, document view, codec) so they can be tested deterministically.
 - Documentation states behaviour and invariants and cites spec sections. It does not narrate how or when the code was written.
-- Licences pass `cargo deny` against an allowlist; no GPL or AGPL dependencies. Console's own licence is a product decision (§21). The bundled ConPTY build (MIT) ships with its notice.
+- Licences pass `cargo deny` against an allowlist; no GPL or AGPL dependencies. Console's own licence is MIT OR Apache-2.0 (§21). The bundled ConPTY build (MIT) ships with its notice.
 
 ---
 
@@ -1371,16 +1378,18 @@ All spikes run on Windows in M0 (Spike E part 2 and Spike S in M3), and are repe
 
 ---
 
-# 21. Decisions required from the product owner
+# 21. Decisions of the product owner
 
-1. **Console's own licence.**
-2. **History on disk by default** (proposed: yes, within budgets) versus memory-only by default.
-3. **Default kernel on Windows:** PowerShell 7 (proposed) versus asking on first run whether to use a WSL2 distribution.
-4. **Platform phase dates:** Linux by the end of M3 and macOS by the end of M4 (proposed), or different.
-5. **Escape behaviour in live cells:** Escape returns to the input editor (proposed) versus a different default chord, given that full-screen programs use Escape heavily (the alternate screen could keep Escape for the program).
-6. **Run-all confirmation** for the user's own notebooks: always (proposed) or skippable.
-7. **Elevated profiles** in the beta, or after the beta security review.
-8. **Minimum OS versions** (proposed: Windows 10 22H2, macOS 13, a glibc baseline for Linux), and whether Windows 10 stays supported through v1.
+Decided on 18 November 2026:
+
+1. **Licence:** MIT OR Apache-2.0.
+2. **History on disk by default**, within budgets.
+3. **Default kernel on Windows:** PowerShell 7.
+4. **Platform phases:** Linux by the end of M3, macOS by the end of M4.
+5. **Escape in live cells** returns to the input editor.
+6. **Run-all confirmation** for the user's own notebooks: always.
+7. **Elevated profiles** after the beta security review.
+8. **Minimum OS versions:** Windows 10 22H2 and macOS 13 (and a glibc baseline for Linux).
 
 ---
 
@@ -1402,3 +1411,18 @@ These describe external projects and standards, not Console.
 - Agent Client Protocol: https://agentclientprotocol.com/
 - AccessKit: https://accesskit.dev/
 - Project Jupyter (notebook model): https://jupyter.org/
+
+---
+
+# Changes since 2.0
+
+1. §7.4: output line indexes count segments of at most 16 KiB with a "continues" flag; background and startup output are fetched by their cell.
+2. §7.3: a malformed request is answered `Unsupported`.
+3. §7.3: insert, move, and submit carry no revision.
+4. §5.3: rows erased by ED 2 before they scroll off are not run output; a "cleared here" marker is recorded.
+5. §10.2: Windows chunk publish uses `SetFileInformationByHandle(FileRenameInfoEx)` instead of `MoveFileExW`.
+6. §4.3: kernel channel gains `init`, `rebind`/`rebound`, the process ID in `Hello`, the in-band hello marker, the optional output marker `O`, and a threat-model paragraph.
+7. §4.4, §4.8: the kernel adds each run's text to the shell's history; type-ahead is counted in the start marker; the host decides `Interrupted`.
+8. §13.6: Git Bash and other MSYS2/Cygwin shells (Prompt level) and fish (Full level pending).
+9. §21: the product owner's decisions of 18 November 2026 are recorded.
+10. Header: version 2.1.

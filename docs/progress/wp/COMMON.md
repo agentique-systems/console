@@ -2,7 +2,7 @@
 
 ## Sources of truth
 
-- `docs/spec/Console_Specification_v2.0.md` is the specification. Cite it by § and by
+- `docs/spec/Console_Specification_v2.1.md` is the specification. Cite it by § and by
   F-/M-/D-/Spike/Scenario IDs. Where anything else disagrees, the spec wins. If the spec is wrong
   or silent on something you need, say so in your report; do not drift.
 - The code in this repository was written against an **earlier, different architecture**
