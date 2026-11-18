@@ -2180,17 +2180,30 @@ Remove-SystemDirectory $bakeFiles
 Write-Output '== console-runner''s profile: emptied by console-runner, then deleted; its next logon makes it anew'
 $left = @(Stop-Runner)
 if ($left.Count -gt 0) { throw ('console-runner still has: ' + ($left -join ', ')) }
-$deadline = (Get-Date).AddMinutes(3)
+# The profile service deletes a profile only once the user's registry hives are unloaded; after
+# a batch logon they can stay loaded for minutes after its last process. After two minutes
+# SYSTEM unloads them itself (refused while a handle is open). If the profile still cannot be
+# deleted after 10 minutes, it stays as console-runner emptied it (its files gone, its
+# registry kept), and the bake says so.
+$started = Get-Date
+$unloaded = $false
 while ($userProfile = Get-CimInstance -ClassName Win32_UserProfile -Filter "SID='$sid'") {
   try {
     $userProfile | Remove-CimInstance -ErrorAction Stop
   } catch {
-    # The profile service may still hold the user's registry for a moment after its last process.
-    if ((Get-Date) -gt $deadline) { throw "console-runner's profile could not be deleted: $_" }
-    Start-Sleep -Seconds 5
+    $waited = ((Get-Date) - $started).TotalMinutes
+    if ($waited -gt 10) { Write-Output "warning: console-runner's profile could not be deleted ($_); it stays as console-runner emptied it, with its registry"; break }
+    if ($waited -gt 2 -and -not $unloaded) {
+      $unloaded = $true
+      Write-Output "console-runner's profile still in use (loaded: $($userProfile.Loaded)); unloading its registry hives"
+      foreach ($hive in "HKU\${sid}_Classes", "HKU\$sid") {
+        & { $ErrorActionPreference = 'Continue'; & "$system\reg.exe" unload $hive 2>&1 } | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { "reg unload ${hive}: $($_.Exception.Message)" } else { "reg unload ${hive}: $_" } }
+      }
+    }
+    Start-Sleep -Seconds 10
   }
 }
-Write-Output 'ok: console-runner''s profile is gone'
+if (-not (Get-CimInstance -ClassName Win32_UserProfile -Filter "SID='$sid'")) { Write-Output ('ok: console-runner''s profile is gone ({0:N0} s)' -f ((Get-Date) - $started).TotalSeconds) }
 Write-Output '== input methods and keyboard layouts (Spike I): part of Windows; each must be registered'
 $inputMethods = @INPUT_METHODS@
 foreach ($pair in $inputMethods) {

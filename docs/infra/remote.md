@@ -345,7 +345,9 @@ pinned inputs. (A library is built, not downloaded, so it has no hash of its own
 stamp names what it was built from, and the bake builder runs nothing else.) The user then
 deletes its staging directory itself, and before the image is made its profile (Windows:
 emptied by the user, then deleted by the profile service, which then deletes only what the
-user's own logon held open; made again by its next logon) or its home directory and crontab
+user's own logon held open, once its registry hives are unloaded; if that takes more than 10
+minutes, the profile stays as the user emptied it, with its registry, and the bake says so;
+made again by its next logon) or its home directory and crontab
 (Linux: emptied by the user and filled again from `/etc/skel`) are reset, so the build directories, Zig, the downloads, and
 whatever the build left in the user's own files stay out of the image. Ubuntu packages are
 verified by their archive signatures. The guard holds no instance-specific value, so the copy
