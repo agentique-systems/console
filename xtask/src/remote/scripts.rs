@@ -1708,9 +1708,10 @@ function Test-Report([string]$Line, [string]$Failure) {
 }
 if (-not ($report -match 'Medium Mandatory Level')) { throw 'console-runner does not run at Medium integrity' }
 if ($report -match 'BUILTIN\\Administrators') { throw 'console-runner has administrator rights' }
+# Matched by input method: Windows stores some tags shortened (pl-PL as pl, ja-JP as ja).
+$methods = (@($report -match '^language ') -join ' ').ToUpperInvariant()
 foreach ($pair in $inputMethods) {
-  $line = @($report -match ('^language ' + [regex]::Escape($pair[0]) + ': '))
-  if (-not ($line.Count -eq 1 -and $line[0].ToUpperInvariant().Contains($pair[1].ToUpperInvariant()))) { throw "console-runner does not have $($pair[0]) $($pair[1])" }
+  if (-not $methods.Contains($pair[1].ToUpperInvariant())) { throw "console-runner does not have the input method $($pair[1]) ($($pair[0]))" }
 }
 Write-Output 'ok: the input methods and keyboard layouts are in console-runner''s language list'
 Test-Report 'desktop: ScreenSaveActive 0, ForegroundLockTimeout 0, console host True' 'the desktop settings of console-runner did not take'
@@ -2584,7 +2585,9 @@ mod tests {
         for (tag, tip) in INPUT_METHODS {
             assert!(check.contains(&format!("@('{tag}', '{tip}')")), "{tag}");
         }
-        assert!(windows.contains("throw \"console-runner does not have $($pair[0]) $($pair[1])\""));
+        assert!(windows.contains(
+            "throw \"console-runner does not have the input method $($pair[1]) ($($pair[0]))\""
+        ));
         assert!(check.contains("-Name 'ScreenSaveActive' -Value '0'"));
         assert!(check.contains("-Name 'ForegroundLockTimeout' -Value 0 -Type DWord"));
         assert!(check.contains("-Name 'DelegationConsole' -Value $conhost"));
