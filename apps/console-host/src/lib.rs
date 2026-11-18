@@ -536,7 +536,49 @@ pub async fn serve(
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::AsyncReadExt as _;
+
     use super::*;
+
+    /// When the host exits, every frame already queued for its daemon reaches the transport,
+    /// each whole (`Outgoing::finish`), although the daemon reads only after the host has
+    /// stopped: here 16 frames of 64 KiB, more than the transport holds while nobody reads.
+    #[tokio::test]
+    async fn at_exit_the_frames_queued_for_the_daemon_are_written_whole() {
+        const FRAMES: usize = OUTGOING_MESSAGES;
+        const FRAME_LEN: usize = 64 * 1024;
+        let endpoint = HostEndpoint::new(KernelSessionId::new());
+        let mut listener = Listener::bind_host(&endpoint).unwrap();
+        let mut daemon = console_platform::ipc::connect_host(&endpoint).await.unwrap();
+        let connection = listener.accept().await.unwrap();
+        let (_incoming, outgoing) = start_link(connection, 1);
+        for n in 0..FRAMES {
+            let byte = u8::try_from(n).unwrap();
+            outgoing.sender.send(Frame::from(vec![byte; FRAME_LEN])).await.unwrap();
+        }
+        // The daemon reads only after the host has started to exit, until the connection ends
+        // (a named pipe whose server end is closed reads as a broken pipe).
+        let reader = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let (mut received, mut buf) = (Vec::new(), vec![0u8; FRAME_LEN]);
+            loop {
+                match daemon.read(&mut buf).await {
+                    Ok(0) => return received,
+                    Ok(n) => received.extend_from_slice(&buf[..n]),
+                    Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {
+                        return received;
+                    }
+                    Err(error) => panic!("reading: {error}"),
+                }
+            }
+        });
+        outgoing.finish().await;
+        let received = reader.await.unwrap();
+        assert_eq!(received.len(), FRAMES * FRAME_LEN, "every queued frame arrives");
+        for (n, frame) in received.chunks(FRAME_LEN).enumerate() {
+            assert!(frame.iter().all(|byte| usize::from(*byte) == n), "frame {n} whole, in order");
+        }
+    }
 
     /// Spec §6.7: an exited kernel's output gets five seconds of the host's attention; time in
     /// which the host takes no output (no daemon reads) does not count, so output waiting for a
