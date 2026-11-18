@@ -206,7 +206,7 @@ use super::{Os, pins};
 /// The pinned libghostty-vt build: the stamps a bake checks (the file `cargo xtask vt` and the
 /// `console-terminal` build script include too).
 #[path = "../../../crates/console-terminal/vt_pin.rs"]
-#[allow(dead_code)]
+#[allow(dead_code, clippy::duplicate_mod)]
 mod vt_pin;
 
 /// A builder powers itself off after this long without a running command.
@@ -3323,9 +3323,7 @@ mod tests {
         ));
         assert!(windows.contains("@('C:\\rust\\cargo', '/grant', 'console-runner:(WD,AD)', 'console-runner:(OI)(CI)(IO)M')"));
         assert!(!windows.contains("@('C:\\rust', '/grant', 'console-runner"));
-        for line in ["toolchain: cargo cache writable"] {
-            assert!(windows.contains(&format!("Test-Report '{line}'")), "{line}");
-        }
+        assert!(windows.contains("Test-Report 'toolchain: cargo cache writable'"));
         assert!(windows.contains("if ($report -match '^toolchain: .* ALLOWED$') { throw"));
         let linux = bake(Os::LinuxArm64, &toolchain(), &source());
         assert!(linux.contains(": > /opt/cargo/config\nchown -R -h root:root /opt/rustup /opt/cargo\nchmod -R go-w /opt/rustup /opt/cargo\nchgrp runner /opt/cargo\nchmod 1775 /opt/cargo\n"));
