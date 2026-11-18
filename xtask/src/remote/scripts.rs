@@ -1747,16 +1747,18 @@ shift
 /opt/cargo/bin/cargo "$@"' build "$bake" @VT_ARGS@
 stop_runner
 # The developer cache: root's, read-only for runner. Only plain files and directories are taken,
-# and only what a build uses: the library, its headers, its stamp.
+# and only what a build uses: the static library (`lib/` also holds the shared library and its
+# version links, which nothing here uses), its headers, its stamp.
 install -d -m 0755 -o root -g root @DEV_CACHE@ @DEV_CACHE@/vt
 install_vt() {
   local name=$1 stamp=$2 lib=$3
   local from="$bake/stage/vt/$name" to="@DEV_CACHE@/vt/$name" odd
-  odd=$(find "$from/lib" "$from/include" "$from/console-vt.stamp" ! -type f ! -type d -print -quit)
+  odd=$(find "$from/lib/$lib" "$from/include" "$from/console-vt.stamp" ! -type f ! -type d -print -quit)
   if [ -n "$odd" ]; then echo "unsafe: $odd is not a plain file or directory"; exit 1; fi
   rm -rf "$to"
-  install -d -m 0755 "$to"
-  cp -R --no-preserve=all "$from/lib" "$from/include" "$from/console-vt.stamp" "$to/"
+  install -d -m 0755 "$to" "$to/lib"
+  cp --no-preserve=all "$from/lib/$lib" "$to/lib/"
+  cp -R --no-preserve=all "$from/include" "$from/console-vt.stamp" "$to/"
   echo "$stamp  $to/console-vt.stamp" | sha256sum --check --strict --quiet - \
     || { echo "vt: the stamp of $name is not the stamp of the pinned inputs"; exit 1; }
   [ -f "$to/lib/$lib" ] || { echo "vt: $to/lib/$lib is missing"; exit 1; }
@@ -3440,8 +3442,11 @@ mod tests {
                 "{target}"
             );
         }
-        assert!(linux.contains("odd=$(find \"$from/lib\" \"$from/include\" \"$from/console-vt.stamp\" ! -type f ! -type d -print -quit)"));
-        assert!(linux.contains("cp -R --no-preserve=all \"$from/lib\" \"$from/include\" \"$from/console-vt.stamp\" \"$to/\""));
+        assert!(linux.contains("odd=$(find \"$from/lib/$lib\" \"$from/include\" \"$from/console-vt.stamp\" ! -type f ! -type d -print -quit)"));
+        assert!(linux.contains(
+            "cp --no-preserve=all \"$from/lib/$lib\" \"$to/lib/\"\n  cp -R --no-preserve=all \
+             \"$from/include\" \"$from/console-vt.stamp\" \"$to/\""
+        ));
         assert!(linux.contains(
             "echo \"$stamp  $to/console-vt.stamp\" | sha256sum --check --strict --quiet -"
         ));
