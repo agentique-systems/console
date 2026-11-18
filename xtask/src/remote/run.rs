@@ -80,6 +80,15 @@ pub struct Args {
         allow_hyphen_values = true
     )]
     prepare: Option<String>,
+    /// The builder serves this run alone and is terminated after it, also on Windows, where
+    /// builders are otherwise reused: nothing else runs on it while the command measures.
+    #[arg(long)]
+    exclusive: bool,
+    /// Launch exactly this instance type, never another (the reference builder of
+    /// `cargo xtask bench`; one of `remote prices`' candidates for the OS). Needs
+    /// `--exclusive`: a shared builder is never a reference.
+    #[arg(long, value_name = "TYPE", requires = "exclusive")]
+    instance_type: Option<String>,
     /// Arguments of `cargo` (or of `cargo-nextest`) on the builder, after `--`.
     #[arg(last = true, required = true, value_name = "CARGO ARGS")]
     cargo_args: Vec<String>,
@@ -101,6 +110,15 @@ impl Args {
     fn check(&self) -> Result<(), String> {
         if self.desktop && !self.os.is_windows() {
             return Err("--desktop needs --os windows".into());
+        }
+        if let Some(itype) = &self.instance_type
+            && !prices::candidates(self.os).contains(&itype.as_str())
+        {
+            return Err(format!(
+                "--instance-type {itype}: not a candidate for {} ({})",
+                self.os.name(),
+                prices::candidates(self.os).join(", ")
+            ));
         }
         scripts::check_args(self.os, &self.cargo_args)?;
         if self.direct_nextest && self.cargo_args.first().map(String::as_str) != Some("nextest") {
@@ -336,9 +354,9 @@ fn ssm_timeout_secs(command_secs: u64) -> u64 {
 
 /// A builder that serves this run alone and is terminated after it: every Linux builder, and
 /// the builder of an `--as-system` run (a SYSTEM run can change what later runs execute, so no
-/// later run uses its builder).
+/// later run uses its builder), and the builder of an `--exclusive` run.
 fn exclusive(args: &Args) -> bool {
-    !args.os.reuses_builders() || args.as_system
+    !args.os.reuses_builders() || args.as_system || args.exclusive
 }
 
 /// A builder with a held lease; `Some(boot-to-ready)` when it was launched for this run.
@@ -375,6 +393,7 @@ fn acquire(
         reusable: !exclusive(args),
         desktop: args.desktop,
         spot: true,
+        instance_type: args.instance_type.as_deref(),
     };
     let requested = Instant::now();
     let new = builder::launch(ctx, infra, &launch)?;
@@ -456,6 +475,29 @@ mod tests {
     struct Cli {
         #[command(flatten)]
         args: Args,
+    }
+
+    #[test]
+    fn a_reference_builder_is_exclusive_and_one_of_the_candidates() {
+        let parse = |extra: &[&str]| {
+            let mut words = vec!["run", "--os", "windows"];
+            words.extend_from_slice(extra);
+            words.extend_from_slice(&["--", "bench"]);
+            Cli::try_parse_from(words).map(|cli| cli.args)
+        };
+        // Windows builders are shared unless the run asks for its own.
+        assert!(!exclusive(&parse(&[]).unwrap()));
+        let reference = parse(&["--exclusive", "--instance-type", "c7i.2xlarge"]).unwrap();
+        assert!(exclusive(&reference));
+        assert!(reference.check().is_ok());
+        assert_eq!(reference.instance_type.as_deref(), Some("c7i.2xlarge"));
+        // A type needs --exclusive, and must be a candidate of the OS: no arbitrary
+        // (expensive) types.
+        assert!(parse(&["--instance-type", "c7i.2xlarge"]).is_err());
+        let other = parse(&["--exclusive", "--instance-type", "c7g.4xlarge"]).unwrap();
+        assert!(other.check().is_err());
+        let huge = parse(&["--exclusive", "--instance-type", "c7i.48xlarge"]).unwrap();
+        assert!(huge.check().is_err());
     }
 
     #[test]

@@ -137,7 +137,7 @@ fn remote_args(args: &Args, run_id: &str) -> Vec<String> {
     for package in PACKAGES {
         push(&["-p", package]);
     }
-    push(&["--benches", "--features", FEATURES]);
+    push(&["--benches", "--no-fail-fast", "--features", FEATURES]);
     // The contract harness fetches the shells it lacks only on a builder that says so.
     push(&["--config", "env.CK_REMOTE_BUILDER='1'"]);
     if let Some(slow) = &args.slow {
@@ -306,9 +306,9 @@ mod tests {
         for package in PACKAGES {
             assert!(line.contains(&format!("-p {package}")), "{line}");
         }
-        assert!(
-            line.contains("--benches --features console-host/ghostty,console-terminal/ghostty")
-        );
+        assert!(line.contains(
+            "--benches --no-fail-fast --features console-host/ghostty,console-terminal/ghostty"
+        ));
         assert!(line.contains("--config env.CK_REMOTE_BUILDER='1'"), "{line}");
         assert!(line.ends_with("-- --run-id bench-1"), "{line}");
         // Never a release build (COMMON.md): `cargo bench` is already optimised.
