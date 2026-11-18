@@ -1957,6 +1957,19 @@ Write-Output '== the toolchain: SYSTEM''s, read-only for console-runner, except 
 # for a configuration above the working directory and a user could create one, is made the
 # same way. cargo's lock files and cache index are console-runner's to make.
 Remove-Item -Force -Path 'C:\rust\cargo\.package-cache', 'C:\rust\cargo\.package-cache-mutate', 'C:\rust\cargo\.global-cache' -ErrorAction SilentlyContinue
+# rustup makes its proxies (cargo.exe, rustc.exe, ...) symbolic links to rustup.exe when it may
+# (SYSTEM may); for other users it makes hard links. They become hard links here, so that every
+# entry of the toolchain is a plain file whose own permissions the checks below see.
+$proxies = @(Get-ChildItem -LiteralPath $cargoBin -Force -File | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint })
+foreach ($proxy in $proxies) {
+  $target = "$(@($proxy.Target)[0])"
+  if (-not [IO.Path]::IsPathRooted($target)) { $target = Join-Path $cargoBin $target }
+  $target = [IO.Path]::GetFullPath($target)
+  if ((Split-Path -Parent $target) -ne $cargoBin -or ([IO.File]::GetAttributes($target) -band [IO.FileAttributes]::ReparsePoint)) { throw "unexpected link in ${cargoBin}: $($proxy.FullName) -> $target" }
+  Remove-Item -LiteralPath $proxy.FullName -Force
+  New-Item -ItemType HardLink -Path $proxy.FullName -Value $target | Out-Null
+}
+Write-Output ('rustup proxies made hard links: {0}' -f $proxies.Count)
 foreach ($file in 'C:\rust\cargo\config', 'C:\rust\cargo\config.toml') { if (-not (Test-Path -LiteralPath $file)) { [IO.File]::WriteAllText($file, '') } }
 New-Item -ItemType Directory -Force -Path 'C:\.cargo' | Out-Null
 foreach ($dir in 'C:\rust', 'C:\.cargo') {
@@ -2322,7 +2335,7 @@ function Find-Writable([string]$Root) {
       foreach ($child in @(Get-ChildItem -LiteralPath $item -Force)) { $queue.Enqueue($child.FullName) }
     }
   }
-  return ,$found
+  return $found
 }
 # Positive controls: console-runner's cargo cache is meant to be writable by it, and a directory
 # it owns (with no more than read access) is unsafe too; the checks must say so for both.
@@ -3320,6 +3333,14 @@ mod tests {
         let windows = bake(Os::Windows, &toolchain(), &source());
         assert!(windows.contains("foreach ($file in 'C:\\rust\\cargo\\config', 'C:\\rust\\cargo\\config.toml') { if (-not (Test-Path -LiteralPath $file)) { [IO.File]::WriteAllText($file, '') } }"));
         assert!(windows.contains("foreach ($dir in 'C:\\rust', 'C:\\.cargo') {"));
+        // rustup's proxies are plain files (hard links), not links, before the checks.
+        let proxies = windows
+            .find("New-Item -ItemType HardLink -Path $proxy.FullName -Value $target")
+            .unwrap();
+        assert!(proxies < windows.find("foreach ($dir in 'C:\\rust', 'C:\\.cargo') {").unwrap());
+        assert!(windows.contains("if ((Split-Path -Parent $target) -ne $cargoBin -or"));
+        // A recursive check returns its findings unrolled: an empty result is no finding.
+        assert!(windows.contains("  return $found\n") && !windows.contains("return ,$found"));
         assert!(windows.contains(
             "foreach ($entry in @(Get-ChildItem -LiteralPath 'C:\\rust\\cargo' -Force)) {"
         ));
