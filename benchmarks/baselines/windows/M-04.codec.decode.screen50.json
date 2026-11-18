@@ -1,0 +1,97 @@
+{
+  "schema_version": 2,
+  "metric": "M-04.codec.decode.screen50",
+  "unit": "ns/msg",
+  "direction": "lower_is_better",
+  "gate": "p50",
+  "batch": 50,
+  "summary": {
+    "count": 100,
+    "min": 58218.0,
+    "p50": 59594.0,
+    "p95": 61548.0,
+    "p99": 62628.0,
+    "max": 66198.0,
+    "mean": 59778.46
+  },
+  "repeats": [
+    {
+      "count": 100,
+      "min": 58336.0,
+      "p50": 59940.0,
+      "p95": 61834.0,
+      "p99": 64510.0,
+      "max": 65126.0,
+      "mean": 60042.74
+    },
+    {
+      "count": 100,
+      "min": 58098.0,
+      "p50": 59438.0,
+      "p95": 61166.0,
+      "p99": 61930.0,
+      "max": 62878.0,
+      "mean": 59596.04
+    },
+    {
+      "count": 100,
+      "min": 58258.0,
+      "p50": 59636.0,
+      "p95": 60860.0,
+      "p99": 61794.0,
+      "max": 63610.0,
+      "mean": 59615.92
+    },
+    {
+      "count": 100,
+      "min": 58218.0,
+      "p50": 59594.0,
+      "p95": 61548.0,
+      "p99": 62628.0,
+      "max": 66198.0,
+      "mean": 59778.46
+    },
+    {
+      "count": 100,
+      "min": 58260.0,
+      "p50": 59556.0,
+      "p95": 60822.0,
+      "p99": 62022.0,
+      "max": 62628.0,
+      "mean": 59589.78
+    }
+  ],
+  "conditions": {
+    "dataset": "a host Screen update of 50 changed rows of 200 columns with a style run every 16 bytes, on a 200x60 alternate screen",
+    "excludes": "transport, daemon, any waiting",
+    "frame_bytes": "17748",
+    "gating": "informational (spread 8.3 % over 3 runs)",
+    "includes": "conversion between the domain value and the wire message, framing",
+    "operation": "decode",
+    "samples": "100 per repeat",
+    "selection": "summary = the repeat with the median P50 (upper median if even)",
+    "timer": "std::time::Instant, per batch"
+  },
+  "machine_conditions": "quiet",
+  "run_id": "bench-1795030507",
+  "machine": {
+    "os": "Microsoft Windows Server 2025 Datacenter",
+    "os_build": "10.0.26100.33822",
+    "arch": "x86_64",
+    "cpu_model": "Intel(R) Xeon(R) Platinum 8488C",
+    "logical_cores": 8,
+    "ram_bytes": 16773066752,
+    "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
+    "target": "x86_64-pc-windows-msvc",
+    "profile": "release",
+    "opt_level": "3",
+    "debug_assertions": false,
+    "git_commit": "25ca508b401a42c241e486d3d080e2dc9742f74e",
+    "git_dirty": false,
+    "realtime_av": true,
+    "display_hz": 1,
+    "process_priority": "BelowNormal",
+    "cpu_load_percent": null,
+    "codegen_units": "profile default"
+  }
+}

@@ -1,0 +1,80 @@
+{
+  "schema_version": 2,
+  "metric": "vt.throughput.tui",
+  "unit": "MiB/s",
+  "direction": "higher_is_better",
+  "gate": "p50",
+  "batch": 1,
+  "summary": {
+    "count": 5,
+    "min": 63.75844799801686,
+    "p50": 63.80847233125044,
+    "p95": 63.831948372603556,
+    "p99": 63.831948372603556,
+    "max": 63.831948372603556,
+    "mean": 63.798329721983215
+  },
+  "repeats": [
+    {
+      "count": 5,
+      "min": 63.806205270319886,
+      "p50": 63.819501112673315,
+      "p95": 63.830795913279424,
+      "p99": 63.830795913279424,
+      "max": 63.830795913279424,
+      "mean": 63.820574906354125
+    },
+    {
+      "count": 5,
+      "min": 63.75844799801686,
+      "p50": 63.80847233125044,
+      "p95": 63.831948372603556,
+      "p99": 63.831948372603556,
+      "max": 63.831948372603556,
+      "mean": 63.798329721983215
+    },
+    {
+      "count": 5,
+      "min": 63.76198936900295,
+      "p50": 63.80461954270635,
+      "p95": 63.809925451430544,
+      "p99": 63.809925451430544,
+      "max": 63.809925451430544,
+      "mean": 63.793950724737236
+    }
+  ],
+  "conditions": {
+    "backend": "console_terminal::alacritty::AlacrittyScreen",
+    "dataset": "TUI frames: cursor-addressed full-screen frames on the alternate screen, 120x40, DEC 2026; 16 MiB",
+    "excludes": "the PTY, the daemon, rendering",
+    "includes": "feed, output lines and replies taken after every feed, final flush",
+    "output_lines": "0",
+    "repeats": "3",
+    "samples": "5 per repeat, one pass over the dataset each",
+    "selection": "summary = the repeat with the median P50 (upper median if even)",
+    "timer": "std::time::Instant, per pass",
+    "writes": "64 KiB, as a session host feeds them"
+  },
+  "machine_conditions": "quiet",
+  "run_id": "bench-1795030507",
+  "machine": {
+    "os": "Ubuntu 24.04.5 LTS",
+    "os_build": "7.0.0-1017-aws",
+    "arch": "aarch64",
+    "cpu_model": "CPU implementer 0x41, part 0xd40, variant 0x1, revision 1",
+    "logical_cores": 16,
+    "ram_bytes": 33013035008,
+    "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
+    "target": "aarch64-unknown-linux-gnu",
+    "profile": "release",
+    "opt_level": "3",
+    "debug_assertions": false,
+    "git_commit": "25ca508b401a42c241e486d3d080e2dc9742f74e",
+    "git_dirty": false,
+    "realtime_av": null,
+    "display_hz": null,
+    "process_priority": "nice 0",
+    "cpu_load_percent": 52,
+    "codegen_units": "profile default"
+  }
+}

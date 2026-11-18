@@ -1,0 +1,81 @@
+{
+  "schema_version": 2,
+  "metric": "vt.throughput.sgr",
+  "unit": "MiB/s",
+  "direction": "higher_is_better",
+  "gate": "p50",
+  "batch": 1,
+  "summary": {
+    "count": 5,
+    "min": 41.174510324471356,
+    "p50": 41.23027727057384,
+    "p95": 41.252707203379074,
+    "p99": 41.252707203379074,
+    "max": 41.252707203379074,
+    "mean": 41.22007552618012
+  },
+  "repeats": [
+    {
+      "count": 5,
+      "min": 41.161852237799614,
+      "p50": 41.24250972121361,
+      "p95": 41.35886187357681,
+      "p99": 41.35886187357681,
+      "max": 41.35886187357681,
+      "mean": 41.24633354662467
+    },
+    {
+      "count": 5,
+      "min": 41.174510324471356,
+      "p50": 41.23027727057384,
+      "p95": 41.252707203379074,
+      "p99": 41.252707203379074,
+      "max": 41.252707203379074,
+      "mean": 41.22007552618012
+    },
+    {
+      "count": 5,
+      "min": 41.155679610585864,
+      "p50": 41.221545764634016,
+      "p95": 41.2609305344237,
+      "p99": 41.2609305344237,
+      "max": 41.2609305344237,
+      "mean": 41.21350996032452
+    }
+  ],
+  "conditions": {
+    "backend": "console_terminal::alacritty::AlacrittyScreen",
+    "dataset": "SGR-heavy lines: lines of eight words with 256-colour, 24-bit, bold and underline SGR, 80x24; 16 MiB",
+    "excludes": "the PTY, the daemon, rendering",
+    "gating": "informational (spread 12.7 % over 3 runs)",
+    "includes": "feed, output lines and replies taken after every feed, final flush",
+    "output_lines": "92917",
+    "repeats": "3",
+    "samples": "5 per repeat, one pass over the dataset each",
+    "selection": "summary = the repeat with the median P50 (upper median if even)",
+    "timer": "std::time::Instant, per pass",
+    "writes": "64 KiB, as a session host feeds them"
+  },
+  "machine_conditions": "quiet",
+  "run_id": "bench-1795030507",
+  "machine": {
+    "os": "Microsoft Windows Server 2025 Datacenter",
+    "os_build": "10.0.26100.33822",
+    "arch": "x86_64",
+    "cpu_model": "Intel(R) Xeon(R) Platinum 8488C",
+    "logical_cores": 8,
+    "ram_bytes": 16773066752,
+    "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
+    "target": "x86_64-pc-windows-msvc",
+    "profile": "release",
+    "opt_level": "3",
+    "debug_assertions": false,
+    "git_commit": "25ca508b401a42c241e486d3d080e2dc9742f74e",
+    "git_dirty": false,
+    "realtime_av": true,
+    "display_hz": 1,
+    "process_priority": "BelowNormal",
+    "cpu_load_percent": null,
+    "codegen_units": "profile default"
+  }
+}

@@ -1,0 +1,77 @@
+{
+  "schema_version": 2,
+  "metric": "M-04.host.console_share",
+  "unit": "ns",
+  "direction": "lower_is_better",
+  "gate": "p95",
+  "batch": 1,
+  "summary": {
+    "count": 227,
+    "min": 62600.0,
+    "p50": 89600.0,
+    "p95": 139000.0,
+    "p99": 188200.0,
+    "max": 250900.0,
+    "mean": 94427.75330396475
+  },
+  "repeats": [
+    {
+      "count": 227,
+      "min": 62600.0,
+      "p50": 89600.0,
+      "p95": 139000.0,
+      "p99": 188200.0,
+      "max": 250900.0,
+      "mean": 94427.75330396475
+    },
+    {
+      "count": 227,
+      "min": 62600.0,
+      "p50": 86400.0,
+      "p95": 135300.0,
+      "p99": 187500.0,
+      "max": 201500.0,
+      "mean": 92231.27753303965
+    },
+    {
+      "count": 227,
+      "min": 63000.0,
+      "p50": 83000.0,
+      "p95": 145300.0,
+      "p99": 171000.0,
+      "max": 295000.0,
+      "mean": 89248.01762114538
+    }
+  ],
+  "conditions": {
+    "dataset": "one character typed into a Raw kernel that echoes its input, 80x24",
+    "excludes": "the terminal's own echo between the two hops, the client and the GUI",
+    "gating": "informational (spread 20.2 % over 3 runs)",
+    "samples": "227 keystrokes per repeat, 3 repeats",
+    "selection": "summary = the repeat with the median P95 (upper median if even)",
+    "timer": "std::time::Instant at the host's hop trace events",
+    "topology": "the session host's loop on a thread of this process, a test daemon on the main thread; one clock sees every hop"
+  },
+  "machine_conditions": "quiet",
+  "run_id": "bench-1795030507",
+  "machine": {
+    "os": "Microsoft Windows Server 2025 Datacenter",
+    "os_build": "10.0.26100.33822",
+    "arch": "x86_64",
+    "cpu_model": "Intel(R) Xeon(R) Platinum 8488C",
+    "logical_cores": 8,
+    "ram_bytes": 16773066752,
+    "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
+    "target": "x86_64-pc-windows-msvc",
+    "profile": "release",
+    "opt_level": "3",
+    "debug_assertions": false,
+    "git_commit": "25ca508b401a42c241e486d3d080e2dc9742f74e",
+    "git_dirty": false,
+    "realtime_av": true,
+    "display_hz": 1,
+    "process_priority": "BelowNormal",
+    "cpu_load_percent": null,
+    "codegen_units": "profile default"
+  }
+}

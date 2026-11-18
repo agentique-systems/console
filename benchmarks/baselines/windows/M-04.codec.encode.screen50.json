@@ -1,0 +1,96 @@
+{
+  "schema_version": 2,
+  "metric": "M-04.codec.encode.screen50",
+  "unit": "ns/msg",
+  "direction": "lower_is_better",
+  "gate": "p50",
+  "batch": 50,
+  "summary": {
+    "count": 100,
+    "min": 35370.0,
+    "p50": 36032.0,
+    "p95": 37074.0,
+    "p99": 37728.0,
+    "max": 38134.0,
+    "mean": 36218.16
+  },
+  "repeats": [
+    {
+      "count": 100,
+      "min": 35206.0,
+      "p50": 36072.0,
+      "p95": 37386.0,
+      "p99": 37792.0,
+      "max": 37870.0,
+      "mean": 36225.42
+    },
+    {
+      "count": 100,
+      "min": 35220.0,
+      "p50": 35960.0,
+      "p95": 36902.0,
+      "p99": 37108.0,
+      "max": 37182.0,
+      "mean": 36113.8
+    },
+    {
+      "count": 100,
+      "min": 35370.0,
+      "p50": 36032.0,
+      "p95": 37074.0,
+      "p99": 37728.0,
+      "max": 38134.0,
+      "mean": 36218.16
+    },
+    {
+      "count": 100,
+      "min": 35326.0,
+      "p50": 36076.0,
+      "p95": 37002.0,
+      "p99": 37128.0,
+      "max": 37150.0,
+      "mean": 36153.44
+    },
+    {
+      "count": 100,
+      "min": 35310.0,
+      "p50": 36002.0,
+      "p95": 36940.0,
+      "p99": 37030.0,
+      "max": 37154.0,
+      "mean": 36073.8
+    }
+  ],
+  "conditions": {
+    "dataset": "a host Screen update of 50 changed rows of 200 columns with a style run every 16 bytes, on a 200x60 alternate screen",
+    "excludes": "transport, daemon, any waiting",
+    "frame_bytes": "17748",
+    "includes": "conversion between the domain value and the wire message, framing",
+    "operation": "encode",
+    "samples": "100 per repeat",
+    "selection": "summary = the repeat with the median P50 (upper median if even)",
+    "timer": "std::time::Instant, per batch"
+  },
+  "machine_conditions": "quiet",
+  "run_id": "bench-1795030507",
+  "machine": {
+    "os": "Microsoft Windows Server 2025 Datacenter",
+    "os_build": "10.0.26100.33822",
+    "arch": "x86_64",
+    "cpu_model": "Intel(R) Xeon(R) Platinum 8488C",
+    "logical_cores": 8,
+    "ram_bytes": 16773066752,
+    "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
+    "target": "x86_64-pc-windows-msvc",
+    "profile": "release",
+    "opt_level": "3",
+    "debug_assertions": false,
+    "git_commit": "25ca508b401a42c241e486d3d080e2dc9742f74e",
+    "git_dirty": false,
+    "realtime_av": true,
+    "display_hz": 1,
+    "process_priority": "BelowNormal",
+    "cpu_load_percent": null,
+    "codegen_units": "profile default"
+  }
+}
