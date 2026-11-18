@@ -38,6 +38,7 @@ mod budget;
 mod builder;
 mod clock;
 mod config;
+mod fresh;
 mod lease;
 mod pins;
 pub(crate) mod prices;
@@ -71,6 +72,8 @@ enum Command {
     Setup,
     /// Run cargo on a builder: `remote run --os linux-arm64 -- nextest run -p console-domain`.
     Run(run::Args),
+    /// The fresh-machine check of milestone M0: the README's steps on a new Windows Server.
+    Fresh(fresh::Args),
     /// Launch an idle builder (to pre-warm a Windows builder, or to test the self-destruct).
     Launch(builder::LaunchArgs),
     /// List every live resource tagged Project=console, with age and estimated cost.
@@ -92,6 +95,13 @@ pub fn run(args: Args) -> anyhow::Result<()> {
         Command::Setup => setup::run(&ctx),
         Command::Run(run_args) => {
             let code = run::run(&ctx, run_args)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
+        Command::Fresh(fresh_args) => {
+            let code = fresh::run(&ctx, fresh_args)?;
             if code != 0 {
                 std::process::exit(code);
             }

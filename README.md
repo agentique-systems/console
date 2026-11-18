@@ -13,8 +13,8 @@ the CI workflow that would verify it has not run yet. WSL2 is not implemented.
 The specification is the source of truth: [`docs/spec/Console_Specification_v2.1.md`](docs/spec/Console_Specification_v2.1.md).
 Decisions are in [`docs/decisions/`](docs/decisions/), progress in [`docs/progress/STATUS.md`](docs/progress/STATUS.md).
 
-**Status:** Milestone 0 (foundations). There is nothing to use yet. Commands marked
-"from M0-xx" below start working when that work package lands.
+**Status:** Milestone 0 (foundations). The daemon and an empty application window run; there is
+nothing to use yet.
 
 ## Prerequisites
 
@@ -23,7 +23,7 @@ MSYS2, Git Bash, PowerShell 7, or Make is required.
 
 | Platform | Install once |
 |---|---|
-| Windows 10 22H2+ / 11 | [Git](https://git-scm.com), [rustup](https://rustup.rs), and the Visual Studio Build Tools (or Visual Studio) with the "Desktop development with C++" workload: MSVC compiler plus a Windows 10/11 SDK. |
+| Windows 10 22H2+ / 11 | [Git](https://git-scm.com), [rustup](https://rustup.rs) (default options), and the Visual Studio Build Tools (or Visual Studio) with the "Desktop development with C++" workload, including its recommended components: MSVC compiler plus a Windows 10/11 SDK. Open a new terminal after installing, so that `git` and `cargo` are on `PATH`. |
 | macOS 13+ | Xcode Command Line Tools (`xcode-select --install`) and [rustup](https://rustup.rs). |
 | Linux (glibc) | Git, a C toolchain, and [rustup](https://rustup.rs). Debian/Ubuntu: `sudo apt-get install -y git build-essential pkg-config`. |
 
@@ -45,14 +45,15 @@ rustup installs the pinned toolchain from `rust-toolchain.toml` by itself the fi
 ## Clone, bootstrap, build, test
 
 The commands are meant to be the same in every shell on every platform. They have been run
-on Windows only; on Linux and macOS they are untested until CI runs.
+on Windows only (a fresh Windows Server 2025 with exactly the prerequisites above, ADR-109);
+on Linux and macOS they are untested until CI runs.
 
 ```sh
 git clone https://github.com/agentique-systems/console.git
 cd console
 
-cargo xtask bootstrap    # checks the toolchain; installs cargo-nextest and cargo-deny (user-level)
-cargo xtask conpty       # Windows only: fetch the pinned ConPTY build (from M0-04)
+cargo xtask bootstrap    # checks the toolchain; builds cargo-nextest and cargo-deny from source (user-level)
+cargo xtask conpty       # Windows only: fetch the pinned ConPTY build
 cargo xtask vt           # builds the pinned libghostty-vt library, once per target (see below)
 
 cargo build              # everything except the GUI crates
@@ -60,13 +61,15 @@ cargo test               # or: cargo nextest run
 cargo xtask ci           # the full gate that CI runs
 ```
 
-`cargo xtask bootstrap` never needs Administrator or root rights and never edits `PATH`.
+`cargo xtask bootstrap` never needs Administrator or root rights and never edits `PATH`. On a
+machine without those two tools it compiles them: about 12 minutes and 900 MB of downloads on
+an 8-core machine (the pinned toolchain is also downloaded on the first `cargo` command).
 `cargo xtask bootstrap --check` only reports what is missing.
 
 The GUI crates (`console-ui`, `console`) are not built by default because GPUI is heavy:
 
 ```sh
-cargo build -p console          # the desktop application (from M0-07)
+cargo build -p console          # the desktop application
 cargo xtask ci --gui            # the gate for the GUI crates
 ```
 
@@ -77,9 +80,12 @@ directory, so they never touch the sessions of an installed Console (spec §11.4
 Both programs run in the foreground, so a debugger can attach.
 
 ```sh
-cargo run -p consoled -- --foreground --channel dev    # the daemon (from M0-06)
-cargo run -p console -- --channel dev                  # the application (from M0-07; talks to the daemon from M0-10)
+cargo run -p consoled -- --foreground --channel dev    # the daemon
+cargo run -p console -- --channel dev                  # the application
 ```
+
+The window shows the empty workspace list and, at the bottom, "Daemon: connected". (`console
+daemon status` does not exist yet, spec F-044.)
 
 ## The gate
 

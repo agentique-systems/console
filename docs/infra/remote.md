@@ -40,6 +40,7 @@ shared `xtask.exe`.
 |---|---|
 | `remote setup` | Creates or verifies the bucket, the IAM role, instance profile, and agent policy, the security group, the log group (and the region's default VPC if it has none). A second run prints `setup: nothing changed`. |
 | `remote run --os <linux-arm64\|linux-x64\|windows> [--gpui] [--desktop] [--timeout <min>] [--wp <id>] [--as-system] [--allow-dirty] [--direct-nextest [--prepare "<cargo args>"]] -- <cargo args>` | Sends `HEAD` as a git bundle, runs `cargo <args>` on a builder in a fresh clone as the builder's standard user, streams the output, downloads results to `target/remote/<run>/` (`log.txt`, `cargo.log` on Linux, `job.log` on Windows, `nextest/<profile>/junit.xml`, `criterion/**/*.json`, `sccache.txt`, `exit-code`, `summary.txt`; with `--desktop` also `screenshots/*.png`), and exits with cargo's true status. With `--direct-nextest` it runs `cargo-nextest <args>` instead (see below); with `--desktop` it runs in the standard user's desktop session on a Windows desktop builder (see "Desktop builders"). |
+| `remote fresh [--wp <id>] [--from <step>] [--until <step>] [--keep] [--instance <id>]` | The M0 fresh-machine check: the README's steps on a new Windows Server from the base image (see "Fresh machine"). Exits with the first failing step's status. |
 | `remote launch --os <os> [--lifetime <min>] [--wait]` | Starts an idle builder: pre-warm a Windows builder before a session, or test the self-destruct with a short lifetime (10 to 180 minutes). |
 | `remote status` | Every live resource tagged `Project=console`: instances (with their kind, `windows+desktop` for a desktop builder, and the runs holding them, or `unknown` when the leases cannot be read), volumes, spot requests, images (one current per OS) and snapshots, bucket size, log group size, and the free infrastructure (default VPC, security group, IAM role with its policies, instance profile, agent policy); estimated cost; and the line `summary: running instances: N, unattached volumes: N, open spot requests: N`. |
 | `remote sweep [--dry-run] [--all]` | Terminates idle builders (a builder whose leases cannot be read counts as busy); with `--all` (the kill switch) every builder, without reading anything from S3. Then cancels open spot requests, deletes unattached volumes, images older than the current one per OS with their snapshots (except an image a live builder runs from), and orphan snapshots, and verifies and prints the three counts. Fails if anything billable is left. |
@@ -317,6 +318,39 @@ standard user `console-runner` is logged on to the console session by Winlogon's
   kind (no RDP, no SSH, no inbound rule), the guard (3-hour lifetime, 20 minutes idle), spot
   first, terminated by `sweep`. No process of a desktop run outlives it (the logoff); what the
   user's profile starts at logon runs in each fresh session (see the threat model).
+
+### Fresh machine (Windows, `remote fresh`)
+
+The M0 exit check (spec §17: a fresh Windows machine with the documented prerequisites can
+clone, build, test, and run a dev instance) runs the README's steps on a machine that has none
+of its tools. `cargo xtask remote fresh [--wp <id>] [--from <step>] [--until <step>] [--keep]
+[--instance <id> --from <step>]`:
+
+- **The machine.** The latest Windows Server 2025 **base** image (not a builder image), launched
+  like every builder: cap, budget guard, tags, guard, lease, `sweep`, on demand (the check runs about an hour, and spot interruptions
+  cost two attempts), 32 GiB floor.
+  It is tagged `ConsoleReuse=no` and `Purpose=fresh-<wp>`, so no other run takes it, and it is
+  terminated at the end (with `--keep`, only when the check succeeded; `--instance` continues on
+  a kept machine, which `remote fresh` itself tagged). Its user data is the desktop builder's:
+  the guard, then, because the base image has no standard user, `console-runner` (member of
+  `Users` only) and `C:\r`, then the auto-logon and one restart.
+- **Steps.** `farm` (SYSTEM: the AWS CLI, pinned in `pins.rs`; the farm's own tool, not a README
+  prerequisite), `git` and `build-tools` (SYSTEM, the README's administrator-level installs,
+  pinned by version and SHA-256 from `pins.rs`), then as `console-runner` in its desktop
+  session `rustup`, `clone` (the run's git bundle in place of GitHub), `bootstrap`, `conpty`,
+  `vt`, `build`, `ci`, `dev` (daemon and application on the `dev` channel, with screenshots),
+  `procenv`. The scripts are `scripts/fresh/*.ps1`, read from the committed `HEAD` that travels;
+  each is the README's command and nothing more.
+- **Jobs.** The steps form two jobs, the SYSTEM steps and then the user's. Each job is the
+  ordinary Windows job (`WINDOWS_JOB`: run files, handles, hygiene, the interactive task,
+  unchanged); only the part that runs as the work differs (`scripts/fresh.rs`): it runs the
+  steps one after the other in a child PowerShell and logs `== step <name>: exit, seconds,
+  disk, downloaded` for each. The user's part uploads its own results.
+- **Rule kept.** SYSTEM never runs on a machine where the user has run code: every SYSTEM step
+  comes before the first step of the user (`phases` refuses any other order), and SYSTEM steps
+  keep their downloads in `C:\console\dl`, which the user cannot write.
+- **Results.** `target/remote/<run>/<job>/` with `job.log`, `exit-code`, and
+  `screenshots-dev/*.png`; `summary.txt` lists the steps.
 
 ### Builder permissions
 
