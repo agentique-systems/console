@@ -21,7 +21,17 @@ routine work, 2–3 agents at a time, small fix rounds without full re-review. N
    version skew pass; Linux 825/825, Windows 859/862 (2 known procenv + 1 flaky consoled idle
    test). Debug builds, in-box ConPTY on EC2. Review APPROVE_WITH_FOLLOWUPS → **merged**
    (9006e74); **D-04 adopted**. Main after merge: Linux clippy clean, nextest 2,119/2,120.
-   Follow-ups → M0-13 (dispatched). ADRs → M0-14 **merged**: ADR-101…109 and 111 (D-01…D-09,
+   Follow-ups → M0-13 **merged** (698b9e0; re-review APPROVE_WITH_FOLLOWUPS: interrupt off the
+   loop thread, 5 s reading-time grace after kernel exit, monotonic screen clock, stale
+   registrations pruned, channel check, encoded held frames — RSS 13.4 vs 34.8 MiB). **Before
+   the M1 kernel manager uses hosts:** switch a host's connection only after the new
+   `hello_ack` passes the channel check (a probe or wrong-channel daemon now displaces the real
+   one); treat `Closed` after an acknowledged `kernel_exited` as a normal end (Windows
+   last-frame gap); document grace and interrupt ordering in host.md; frame-size unit test.
+   Main at 698b9e0 on Linux: clippy clean; nextest 2,129/2,131 — new defect: a client that
+   connects at the daemon's idle deadline gets "connection reset" instead of a restarted daemon
+   (`a_client_at_the_idle_deadline_is_served_or_restarts_the_daemon`; client/daemon race from
+   M0-09) → fix WP. ADRs → M0-14 **merged**: ADR-101…109 and 111 (D-01…D-09,
    D-11; pending parts labelled); v1 ADRs 008/010/011/012/015/021/022 deleted, 016–020 updated.
    Follow-up: code comments still cite deleted ADRs (console-pty, console-kernel,
    console-platform) — repoint in the next cleanup. Spike V's final conformance: libghostty-vt
