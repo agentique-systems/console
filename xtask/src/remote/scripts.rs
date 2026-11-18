@@ -1381,6 +1381,10 @@ install -d -m 0755 -o root -g root @DEV_CACHE@
   cargo @VT_ARGS@
 )
 rm -rf "$src" @DEV_CACHE@/vt/src @DEV_CACHE@/vt/deps @DEV_CACHE@/vt/dl
+# tar run as root restores the owners recorded in an archive (by name: a tarball made on a CI
+# machine as `runner` would belong to ours); everything in the cache is root's.
+chown -R -h root:root @DEV_CACHE@
+chmod -R go-w @DEV_CACHE@
 find @DEV_CACHE@ -name console-vt.stamp -printf 'vt: %h\n'
 echo "== versions"
 export PATH=/opt/cargo/bin:$PATH
@@ -2443,6 +2447,10 @@ mod tests {
         assert!(linux.contains("sudo -u runner test -w /opt/cargo/bin || {"));
         assert!(linux.contains("[ \"$(stat -L -c %U /opt/cargo/bin)\" != root ] || {"));
         assert!(linux.contains("install -d -m 0755 -o root -g root /opt/console-dev"));
+        // Whatever owners the archives recorded, the cache is root's before it is checked.
+        let normalised =
+            linux.find("chown -R -h root:root /opt/console-dev\nchmod -R go-w").unwrap();
+        assert!(normalised < linux.find("find /opt/console-dev \\( ! -user root").unwrap());
         assert!(
             linux.contains("find /opt/console-dev \\( ! -user root -o -perm -o+w \\) -print -quit")
         );
