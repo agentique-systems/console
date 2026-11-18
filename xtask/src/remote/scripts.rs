@@ -1430,11 +1430,14 @@ for dir in $(echo '@ROOT_PATH@' | tr ':' ' ') /var/console /var/console/active @
   fi
   echo "ok: $dir ($probe: owner root, not writable by runner)"
 done
-if [ -n "$(find @DEV_CACHE@ \( ! -user root -o -perm -o+w \) -print -quit)" ]; then
-  echo "unsafe: a file in @DEV_CACHE@ is not root's or is writable by everyone"
+# Every entry root's; no file or directory writable by others (a symbolic link's own mode is
+# always rwxrwxrwx and means nothing).
+bad=$(find @DEV_CACHE@ \( ! -user root -o \( ! -type l -perm -o+w \) \) -print -quit)
+if [ -n "$bad" ]; then
+  echo "unsafe: $bad in @DEV_CACHE@ is not root's or is writable by others"
   exit 1
 fi
-echo "ok: every file in @DEV_CACHE@ is root's and not writable by others"
+echo "ok: everything in @DEV_CACHE@ is root's and not writable by others"
 apt-get clean
 rm -rf /var/lib/apt/lists/* "$dl"
 rm -f /var/console/active/bake
@@ -2484,9 +2487,11 @@ mod tests {
         let normalised =
             linux.find("chown -R -h root:root /opt/console-dev\nchmod -R go-w").unwrap();
         assert!(normalised < linux.find("find /opt/console-dev \\( ! -user root").unwrap());
-        assert!(
-            linux.contains("find /opt/console-dev \\( ! -user root -o -perm -o+w \\) -print -quit")
-        );
+        // Every entry root's; files and directories (not links, whose mode means nothing) not
+        // writable by others.
+        assert!(linux.contains(
+            "find /opt/console-dev \\( ! -user root -o \\( ! -type l -perm -o+w \\) \\) -print -quit"
+        ));
     }
 
     #[test]
