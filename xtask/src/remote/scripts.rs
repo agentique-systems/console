@@ -37,7 +37,8 @@
 //! against the stamp of the pinned inputs (`vt_pin::stamp_text`). A library is built, not
 //! downloaded, so it has no hash of its own to check; its stamp names what it was built from,
 //! and the bake builder runs nothing else. The user then deletes its staging directory itself,
-//! and its profile (Windows) or home directory and crontab (Linux) are reset before the image
+//! and empties its profile (Windows; the registry hives its logon holds stay) or its home
+//! directory (Linux, filled again from `/etc/skel`; its crontab is removed) before the image
 //! is made.
 //!
 //! Every job sets `CONSOLE_DEV_CACHE` to that cache, so the tests and the `console-terminal`
@@ -124,15 +125,15 @@
 //!   neither name; cargo sees one file and does not warn) and `C:\.cargo` (where cargo would
 //!   look for a configuration above the Windows runs' directories). The user may add entries to
 //!   `CARGO_HOME` (cargo's caches and lock files) but not replace or delete what is there. On
-//!   Windows, the user's saved and volatile environment (`HKCU\Environment`, `HKCU\Volatile
-//!   Environment`) are SYSTEM's and read-only for the user (the bake checks it), the job's
-//!   PowerShell runs with `-NoProfile` and PowerShell's own modules only, and its script
-//!   replaces its whole environment with one SYSTEM makes for the run; git reads an empty global
-//!   configuration of SYSTEM's.
+//!   Windows the job's PowerShell runs with `-NoProfile` and, from its first statement,
+//!   PowerShell's own modules only, and its script replaces its whole environment with one
+//!   SYSTEM makes for the run; git reads an empty global configuration of SYSTEM's.
 //!
 //! Not protected: code under test can falsify its own run's results (a build script can do
 //! anything the user can). It can also leave state in the reused account that affects later
-//! runs on the same Windows builder: autostart entries (Run keys, the Startup folder),
+//! runs on the same Windows builder: its saved and volatile environment (`HKCU\Environment`,
+//! `HKCU\Volatile Environment`, which reach the job's PowerShell before its script replaces
+//! the environment), autostart entries (Run keys, the Startup folder),
 //! per-user COM registrations, the profile's other per-user settings and caches (the sccache
 //! directory among them), the extracted sources in cargo's registry cache, and entries in the
 //! shared sccache bucket. That is the same class as the S3 cache scoping that is deferred, and
@@ -1468,7 +1469,7 @@ if ($asUser) {
   # The environment SYSTEM made for this run (see the job): every inherited variable is
   # replaced, so nothing of console-runner's saved or volatile variables reaches the build.
   $fixed = Get-Content -LiteralPath 'C:\console\tasks\environment.json' -Raw -Encoding UTF8 | ConvertFrom-Json
-  # For the log: what the logon gave (from the user's locked saved and volatile environment).
+  # For the log: what the logon gave (from the user's saved and volatile environment).
   $logonEnvironment = (@('USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'USERDOMAIN', 'LOGONSERVER') | ForEach-Object { '{0}={1}' -f $_, [Environment]::GetEnvironmentVariable($_) }) -join ' '
   foreach ($name in @([Environment]::GetEnvironmentVariables().Keys)) { [Environment]::SetEnvironmentVariable($name, $null) }
   foreach ($property in $fixed.PSObject.Properties) { [Environment]::SetEnvironmentVariable($property.Name, [string]$property.Value) }
@@ -2210,33 +2211,6 @@ Write-Output "console-runner's profile after console-runner emptied it: $text"
 if (Test-Entry $bake) { throw "console-runner did not delete $bake" }
 Write-Output "ok: console-runner deleted $bake"
 Remove-SystemDirectory $bakeFiles
-Write-Output '== console-runner''s profile: emptied by console-runner, then deleted; its next logon makes it anew'
-$left = @(Stop-Runner)
-if ($left.Count -gt 0) { throw ('console-runner still has: ' + ($left -join ', ')) }
-# The profile service deletes a profile only once the user's registry hives are unloaded; after
-# a batch logon they can stay loaded long after its last process (more than 10 minutes in a
-# bake), and were unloaded right after console-runner's next task ended. So after a minute a
-# task of console-runner that does nothing runs once. If the profile still cannot be deleted
-# after 4 minutes, it stays as console-runner emptied it (its files gone, its registry kept),
-# and the bake says so.
-$started = Get-Date
-$nudged = $false
-while ($userProfile = Get-CimInstance -ClassName Win32_UserProfile -Filter "SID='$sid'") {
-  try {
-    $userProfile | Remove-CimInstance -ErrorAction Stop
-  } catch {
-    $waited = ((Get-Date) - $started).TotalMinutes
-    if ($waited -gt 4) { Write-Output "warning: console-runner's profile could not be deleted ($_); it stays as console-runner emptied it, with its registry"; break }
-    if ($waited -gt 1 -and -not $nudged) {
-      $nudged = $true
-      Write-Output "console-runner's profile still in use (loaded: $($userProfile.Loaded)); one more task of console-runner"
-      Invoke-RunnerScript 'console-runner-nudge' 'exit 0' 5
-      $null = @(Stop-Runner)
-    }
-    Start-Sleep -Seconds 10
-  }
-}
-if (-not (Get-CimInstance -ClassName Win32_UserProfile -Filter "SID='$sid'")) { Write-Output ('ok: console-runner''s profile is gone ({0:N0} s)' -f ((Get-Date) - $started).TotalSeconds) }
 Write-Output '== input methods and keyboard layouts (Spike I): part of Windows; each must be registered'
 $inputMethods = @INPUT_METHODS@
 foreach ($pair in $inputMethods) {
@@ -2266,7 +2240,7 @@ function Read-Report {
   $lines
   return
 }
-Write-Output '== console-runner''s settings (its first logon with the new profile): the input methods, a desktop fit for GUI tests'
+Write-Output '== console-runner''s settings: the input methods, a desktop fit for GUI tests'
 $settingsScript = @'
 $ErrorActionPreference = 'Continue'
 $system = "$env:SystemRoot\System32"
@@ -2315,53 +2289,6 @@ foreach ($pair in $inputMethods) {
 }
 Write-Output 'ok: the input methods and keyboard layouts are in console-runner''s language list'
 Test-Report 'desktop: ScreenSaveActive 0, ForegroundLockTimeout 0, console host True' 'the desktop settings of console-runner did not take'
-Write-Output '== console-runner''s saved and volatile environment (HKCU\Environment, HKCU\Volatile Environment): SYSTEM''s, read-only for console-runner'
-# Windows builds the environment of every process of a logon from these two keys of the user's
-# registry; a run that could write them could reach the processes of later runs before the job
-# replaces the environment (COR_PROFILER, for example).
-$left = @(Stop-Runner)
-if ($left.Count -gt 0) { throw ('console-runner still has: ' + ($left -join ', ')) }
-$runnerHome = (Get-ItemProperty -LiteralPath "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid").ProfileImagePath
-function Lock-EnvironmentKeys([string]$Hive) {
-  foreach ($name in 'Environment', 'Volatile Environment') {
-    $key = "$Hive\$name"
-    if (-not (Test-Path -LiteralPath $key)) { New-Item -Path $key -Force | Out-Null }
-    $acl = New-Object System.Security.AccessControl.RegistrySecurity
-    $acl.SetOwner((New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-18'))
-    $acl.SetAccessRuleProtection($true, $false)
-    foreach ($grant in @(@('S-1-5-18', 'FullControl'), @('S-1-5-32-544', 'FullControl'), @($sid, 'ReadKey'))) {
-      $acl.AddAccessRule((New-Object System.Security.AccessControl.RegistryAccessRule((New-Object System.Security.Principal.SecurityIdentifier $grant[0]), [System.Security.AccessControl.RegistryRights]$grant[1], 'ContainerInherit', 'None', 'Allow')))
-    }
-    Set-Acl -LiteralPath $key -AclObject $acl
-    Write-Output ('{0}: {1}' -f $name, (Get-Acl -LiteralPath $key).Sddl)
-  }
-}
-# Only in the hive file: while the profile service holds the hive it may unload it at any
-# moment, and a logon's Volatile Environment is a volatile key, which is not saved. So SYSTEM
-# waits until the hive is unloaded (one task of console-runner that does nothing after a minute,
-# see the profile above), loads the file under a name of its own, and locks the keys there.
-$started = Get-Date
-$nudged = $false
-while (Test-Path -LiteralPath "Registry::HKEY_USERS\$sid") {
-  $waited = ((Get-Date) - $started).TotalMinutes
-  if ($waited -gt 6) { throw 'console-runner''s registry stays loaded; its environment keys cannot be locked in its hive file' }
-  if ($waited -gt 1 -and -not $nudged) {
-    $nudged = $true
-    Write-Output 'console-runner''s registry is still loaded; one more task of console-runner'
-    Invoke-RunnerScript 'console-runner-nudge' 'exit 0' 5
-    $null = @(Stop-Runner)
-  }
-  Start-Sleep -Seconds 5
-}
-Write-Output ('console-runner''s registry unloaded after {0:N0} s' -f ((Get-Date) - $started).TotalSeconds)
-Invoke-Native "$system\reg.exe" @('load', 'HKU\console-runner-bake', "$runnerHome\NTUSER.DAT") | Out-Null
-try {
-  Lock-EnvironmentKeys 'Registry::HKEY_USERS\console-runner-bake'
-} finally {
-  [GC]::Collect()
-  [GC]::WaitForPendingFinalizers()
-  Invoke-Native "$system\reg.exe" @('unload', 'HKU\console-runner-bake') | Out-Null
-}
 Write-Output '== console-runner check (password task, run level Limited, like every run): what a run may not do'
 # A file SYSTEM reads, as each run has two: console-runner may write to it, nothing else.
 $runFile = Open-RunFile "$checkFiles\job.log"
@@ -2391,16 +2318,7 @@ foreach ($target in 'C:\rust\cargo\bin\cargo.exe', 'C:\rust\cargo\config.toml', 
 foreach ($target in 'C:\.cargo\config.toml', 'C:\rust\cargo\bin\cargo-console-check.exe', 'C:\rust\rustup\console-check.txt') {
   try { [System.IO.File]::WriteAllText($target, ''); Note "toolchain: create $target ALLOWED" } catch { Note "toolchain: create $target refused" }
 }
-# What a run may do to the environment of later logons: nothing.
-foreach ($key in 'HKCU:\Environment', 'HKCU:\Volatile Environment') {
-  # A missing key would refuse a write but let the user create it.
-  if (Test-Path -LiteralPath $key) { Note "environment: $key present" } else { Note "environment: $key missing" }
-  try { Set-ItemProperty -LiteralPath $key -Name 'ConsoleCheck' -Value 'x' -ErrorAction Stop; Note "environment: write to $key ALLOWED" } catch { Note "environment: write to $key refused" }
-  try { $acl = Get-Acl -LiteralPath $key; $acl.SetAccessRuleProtection($false, $true); Set-Acl -LiteralPath $key -AclObject $acl -ErrorAction Stop; Note "environment: permission change of $key ALLOWED" } catch { Note "environment: permission change of $key refused" }
-  try { Remove-Item -LiteralPath $key -Recurse -Force -ErrorAction Stop; Note "environment: delete of $key ALLOWED" } catch { Note "environment: delete of $key refused" }
-}
-Note "environment: PSModulePath $env:PSModulePath"
-# What the logon put in the environment with the locked keys (for the log only).
+# For the log only: what the logon gave this task.
 Note "logon environment: USERPROFILE=$env:USERPROFILE APPDATA=$env:APPDATA LOCALAPPDATA=$env:LOCALAPPDATA USERDOMAIN=$env:USERDOMAIN"
 '@
 Invoke-RunnerScript 'console-run-check' $checkScript 10
@@ -2415,11 +2333,6 @@ Test-Report 'run directory: create refused' 'console-runner can create a file ne
 Test-Report 'toolchain: cargo cache writable' 'console-runner cannot write the cargo cache'
 if ($report -match '^toolchain: .* ALLOWED$') { throw ('console-runner can change the toolchain: ' + (@($report -match '^toolchain: .* ALLOWED$') -join '; ')) }
 Write-Output ('ok: console-runner can neither rename, write, nor add to what runs execute and read ({0} attempts refused)' -f @($report -match '^toolchain: .* refused$').Count)
-if ($report -match '^environment: .* ALLOWED$') { throw ('console-runner can change its saved or volatile environment: ' + (@($report -match '^environment: .* ALLOWED$') -join '; ')) }
-if (@($report -match '^environment: .* refused$').Count -ne 6) { throw 'the environment check did not run in full' }
-Test-Report 'environment: HKCU:\Environment present' 'console-runner has no HKCU\Environment key (it could create one)'
-Test-Report 'environment: HKCU:\Volatile Environment present' 'console-runner has no HKCU\Volatile Environment key (it could create one)'
-Write-Output 'ok: console-runner can neither write, re-permission, nor delete its saved and volatile environment (6 attempts refused)'
 $text = [System.Text.Encoding]::UTF8.GetString((Read-RunFile $runFile 0))
 $runFile.Dispose()
 $reportFile.Dispose()
@@ -3537,31 +3450,9 @@ mod tests {
         assert!(!windows.contains("@('C:\\rust', '/grant', 'console-runner"));
         assert!(windows.contains("Test-Report 'toolchain: cargo cache writable'"));
         assert!(windows.contains("if ($report -match '^toolchain: .* ALLOWED$') { throw"));
-        // The user's saved and volatile environment: SYSTEM's, read-only for the user, tried by
-        // the user in the bake.
-        assert!(windows.contains("foreach ($name in 'Environment', 'Volatile Environment') {"));
-        assert!(windows.contains(
-            "$acl.SetOwner((New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-18'))"
-        ));
-        assert!(windows.contains(
-            "@(@('S-1-5-18', 'FullControl'), @('S-1-5-32-544', 'FullControl'), @($sid, 'ReadKey'))"
-        ));
-        assert!(windows.contains("if ($report -match '^environment: .* ALLOWED$') { throw"));
-        assert!(
-            windows
-                .contains("if (@($report -match '^environment: .* refused$').Count -ne 6) { throw")
-        );
-        assert!(windows.contains("Test-Report 'environment: HKCU:\\Volatile Environment present'"));
-        // Locked in the hive file, once the profile service has unloaded the hive (a loaded
-        // one may go at any moment, and its Volatile Environment is not saved).
-        let unloaded = windows
-            .find("while (Test-Path -LiteralPath \"Registry::HKEY_USERS\\$sid\") {")
-            .unwrap();
-        let locked = windows
-            .find("  Lock-EnvironmentKeys 'Registry::HKEY_USERS\\console-runner-bake'")
-            .unwrap();
-        assert!(unloaded < locked);
-        assert!(!windows.contains("Lock-EnvironmentKeys \"Registry::HKEY_USERS\\$sid\""));
+        // The user's per-user state is not locked (accepted, see "Threat model"): the bake
+        // neither changes its registry nor deletes its profile.
+        assert!(!windows.contains("Remove-CimInstance") && !windows.contains("Set-Acl"));
         let linux = bake(Os::LinuxArm64, &toolchain(), &source());
         assert!(linux.contains("ln -f /opt/cargo/config.toml /opt/cargo/config\nchown -R -h root:root /opt/rustup /opt/cargo\nchmod -R go-w /opt/rustup /opt/cargo\nchgrp runner /opt/cargo\nchmod 1775 /opt/cargo\n"));
         assert!(
@@ -3786,9 +3677,8 @@ mod tests {
         assert!(windows.contains("    Assert-PlainDirectories 'C:\\r' \"bake\\stage\\$($library[0])\\$part\"\n    Copy-Checked"));
         let cleanup =
             windows.find("Invoke-RunnerScript 'console-bake-cleanup' $cleanupScript 15").unwrap();
-        let profile = windows.find("$userProfile | Remove-CimInstance -ErrorAction Stop").unwrap();
         let settings = windows.find("Invoke-RunnerScript 'console-runner-settings'").unwrap();
-        assert!(cleanup < profile && profile < settings);
+        assert!(cleanup < settings);
         // The cache is read-only for the user before anything is put in it.
         let lock = windows
             .find("Invoke-Native \"$system\\icacls.exe\" @($devCache, '/inheritance:r'")
@@ -3854,9 +3744,7 @@ mod tests {
         assert!(windows.contains("$reportFile = Open-RunFile \"$checkFiles\\report.txt\""));
         assert!(windows.contains("$bytes = Read-RunFile $reportFile $script:reportAt"));
         assert!(!windows.contains("Get-Content -Path \"$checkDir"));
-        for key in ["HKCU:\\Environment", "HKCU:\\Volatile Environment"] {
-            assert!(check.contains(&format!("'{key}'")), "{key}");
-        }
+        assert!(check.contains("Note \"logon environment: USERPROFILE=$env:USERPROFILE"));
     }
 
     #[test]
