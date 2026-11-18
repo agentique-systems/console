@@ -5,8 +5,10 @@
 //! long-running daemon was started with:
 //!
 //! * **Windows:** rebuilt from the registry at every [`LoginEnv::current`] call, so a `PATH`
-//!   entry an installer added after the daemon started is visible to the next spawn. Nothing is
-//!   inherited from the calling process.
+//!   entry an installer added after the daemon started is visible to the next spawn (spec
+//!   §6.7). The identity variables (`USERPROFILE`, `APPDATA`, `USERNAME`, …) come from the
+//!   process token's user, so they are right for every logon type, interactive or not. Nothing
+//!   is inherited from the calling process.
 //! * **macOS:** captured from a login shell once per [`LoginEnv`], because GUI applications do
 //!   not inherit the shell environment.
 //! * **Linux:** the process environment (the session / systemd user environment), or a
@@ -232,8 +234,8 @@ impl LoginEnv {
 
     /// The login environment (spec §6.6).
     ///
-    /// On Windows this reads the registry (about a millisecond) and fails only if the machine
-    /// or user `Environment` key cannot be read.
+    /// On Windows this reads the registry and the process token's user (about a millisecond)
+    /// and fails only if the machine or user `Environment` key cannot be read.
     ///
     /// Where a login shell is captured, the first call blocks for up to
     /// [`LoginEnvOptions::timeout`]. Calls that arrive meanwhile wait for that one capture and
