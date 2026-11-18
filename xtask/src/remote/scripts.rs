@@ -2214,24 +2214,24 @@ Write-Output '== console-runner''s profile: emptied by console-runner, then dele
 $left = @(Stop-Runner)
 if ($left.Count -gt 0) { throw ('console-runner still has: ' + ($left -join ', ')) }
 # The profile service deletes a profile only once the user's registry hives are unloaded; after
-# a batch logon they can stay loaded for minutes after its last process. After two minutes
-# SYSTEM unloads them itself (refused while a handle is open). If the profile still cannot be
-# deleted after 10 minutes, it stays as console-runner emptied it (its files gone, its
-# registry kept), and the bake says so.
+# a batch logon they can stay loaded long after its last process (more than 10 minutes in a
+# bake), and were unloaded right after console-runner's next task ended. So after a minute a
+# task of console-runner that does nothing runs once. If the profile still cannot be deleted
+# after 4 minutes, it stays as console-runner emptied it (its files gone, its registry kept),
+# and the bake says so.
 $started = Get-Date
-$unloaded = $false
+$nudged = $false
 while ($userProfile = Get-CimInstance -ClassName Win32_UserProfile -Filter "SID='$sid'") {
   try {
     $userProfile | Remove-CimInstance -ErrorAction Stop
   } catch {
     $waited = ((Get-Date) - $started).TotalMinutes
-    if ($waited -gt 10) { Write-Output "warning: console-runner's profile could not be deleted ($_); it stays as console-runner emptied it, with its registry"; break }
-    if ($waited -gt 2 -and -not $unloaded) {
-      $unloaded = $true
-      Write-Output "console-runner's profile still in use (loaded: $($userProfile.Loaded)); unloading its registry hives"
-      foreach ($hive in "HKU\${sid}_Classes", "HKU\$sid") {
-        & { $ErrorActionPreference = 'Continue'; & "$system\reg.exe" unload $hive 2>&1 } | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { "reg unload ${hive}: $($_.Exception.Message)" } else { "reg unload ${hive}: $_" } }
-      }
+    if ($waited -gt 4) { Write-Output "warning: console-runner's profile could not be deleted ($_); it stays as console-runner emptied it, with its registry"; break }
+    if ($waited -gt 1 -and -not $nudged) {
+      $nudged = $true
+      Write-Output "console-runner's profile still in use (loaded: $($userProfile.Loaded)); one more task of console-runner"
+      Invoke-RunnerScript 'console-runner-nudge' 'exit 0' 5
+      $null = @(Stop-Runner)
     }
     Start-Sleep -Seconds 10
   }
@@ -2322,16 +2322,9 @@ Write-Output '== console-runner''s saved and volatile environment (HKCU\Environm
 $left = @(Stop-Runner)
 if ($left.Count -gt 0) { throw ('console-runner still has: ' + ($left -join ', ')) }
 $runnerHome = (Get-ItemProperty -LiteralPath "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid").ProfileImagePath
-$hive = "Registry::HKEY_USERS\$sid"
-$loaded = $false
-if (-not (Test-Path -LiteralPath $hive)) {
-  Invoke-Native "$system\reg.exe" @('load', 'HKU\console-runner-bake', "$runnerHome\NTUSER.DAT") | Out-Null
-  $hive = 'Registry::HKEY_USERS\console-runner-bake'
-  $loaded = $true
-}
-try {
+function Lock-EnvironmentKeys([string]$Hive) {
   foreach ($name in 'Environment', 'Volatile Environment') {
-    $key = "$hive\$name"
+    $key = "$Hive\$name"
     if (-not (Test-Path -LiteralPath $key)) { New-Item -Path $key -Force | Out-Null }
     $acl = New-Object System.Security.AccessControl.RegistrySecurity
     $acl.SetOwner((New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-18'))
@@ -2342,12 +2335,32 @@ try {
     Set-Acl -LiteralPath $key -AclObject $acl
     Write-Output ('{0}: {1}' -f $name, (Get-Acl -LiteralPath $key).Sddl)
   }
-} finally {
-  if ($loaded) {
-    [GC]::Collect()
-    [GC]::WaitForPendingFinalizers()
-    Invoke-Native "$system\reg.exe" @('unload', 'HKU\console-runner-bake') | Out-Null
+}
+# Only in the hive file: while the profile service holds the hive it may unload it at any
+# moment, and a logon's Volatile Environment is a volatile key, which is not saved. So SYSTEM
+# waits until the hive is unloaded (one task of console-runner that does nothing after a minute,
+# see the profile above), loads the file under a name of its own, and locks the keys there.
+$started = Get-Date
+$nudged = $false
+while (Test-Path -LiteralPath "Registry::HKEY_USERS\$sid") {
+  $waited = ((Get-Date) - $started).TotalMinutes
+  if ($waited -gt 6) { throw 'console-runner''s registry stays loaded; its environment keys cannot be locked in its hive file' }
+  if ($waited -gt 1 -and -not $nudged) {
+    $nudged = $true
+    Write-Output 'console-runner''s registry is still loaded; one more task of console-runner'
+    Invoke-RunnerScript 'console-runner-nudge' 'exit 0' 5
+    $null = @(Stop-Runner)
   }
+  Start-Sleep -Seconds 5
+}
+Write-Output ('console-runner''s registry unloaded after {0:N0} s' -f ((Get-Date) - $started).TotalSeconds)
+Invoke-Native "$system\reg.exe" @('load', 'HKU\console-runner-bake', "$runnerHome\NTUSER.DAT") | Out-Null
+try {
+  Lock-EnvironmentKeys 'Registry::HKEY_USERS\console-runner-bake'
+} finally {
+  [GC]::Collect()
+  [GC]::WaitForPendingFinalizers()
+  Invoke-Native "$system\reg.exe" @('unload', 'HKU\console-runner-bake') | Out-Null
 }
 Write-Output '== console-runner check (password task, run level Limited, like every run): what a run may not do'
 # A file SYSTEM reads, as each run has two: console-runner may write to it, nothing else.
@@ -3539,6 +3552,16 @@ mod tests {
                 .contains("if (@($report -match '^environment: .* refused$').Count -ne 6) { throw")
         );
         assert!(windows.contains("Test-Report 'environment: HKCU:\\Volatile Environment present'"));
+        // Locked in the hive file, once the profile service has unloaded the hive (a loaded
+        // one may go at any moment, and its Volatile Environment is not saved).
+        let unloaded = windows
+            .find("while (Test-Path -LiteralPath \"Registry::HKEY_USERS\\$sid\") {")
+            .unwrap();
+        let locked = windows
+            .find("  Lock-EnvironmentKeys 'Registry::HKEY_USERS\\console-runner-bake'")
+            .unwrap();
+        assert!(unloaded < locked);
+        assert!(!windows.contains("Lock-EnvironmentKeys \"Registry::HKEY_USERS\\$sid\""));
         let linux = bake(Os::LinuxArm64, &toolchain(), &source());
         assert!(linux.contains("ln -f /opt/cargo/config.toml /opt/cargo/config\nchown -R -h root:root /opt/rustup /opt/cargo\nchmod -R go-w /opt/rustup /opt/cargo\nchgrp runner /opt/cargo\nchmod 1775 /opt/cargo\n"));
         assert!(
