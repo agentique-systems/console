@@ -418,6 +418,7 @@ mod tests {
             run_id: "20261118-101500-ab12-1",
             bucket: "b",
             region: "eu-north-1",
+            bundle: "bundles/c.bundle",
             steps: &steps,
         })
     }
