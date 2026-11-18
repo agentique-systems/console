@@ -1649,7 +1649,9 @@ foreach ($pair in @INPUT_METHODS@) {
   $entry.InputMethodTips.Add($pair[1])
 }
 Set-WinUserLanguageList -LanguageList $languages -Force
-foreach ($language in Get-WinUserLanguageList) { Note ('language {0}: {1}' -f $language.LanguageTag, ($language.InputMethodTips -join ' ')) }
+# The cmdlet returns the list as one object; foreach over the variable enumerates it.
+$current = Get-WinUserLanguageList
+foreach ($language in $current) { Note ('language {0}: {1}' -f $language.LanguageTag, ($language.InputMethodTips -join ' ')) }
 # A desktop for GUI tests: no screen saver (it would lock the session), and a window may take
 # the foreground without user input.
 Set-ItemProperty -Path 'HKCU:\Control Panel\Desktop' -Name 'ScreenSaveActive' -Value '0'
