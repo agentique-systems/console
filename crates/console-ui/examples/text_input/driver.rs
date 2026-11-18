@@ -140,6 +140,26 @@ fn letters(text: &str) -> Vec<Stroke> {
         .collect()
 }
 
+/// Standard base64 (RFC 4648, with padding).
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut text = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let triple = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |acc, (index, byte)| acc | (u32::from(*byte) << (16 - 8 * index)));
+        for index in 0..4 {
+            if index <= chunk.len() {
+                text.push(char::from(ALPHABET[((triple >> (18 - 6 * index)) & 0x3F) as usize]));
+            } else {
+                text.push('=');
+            }
+        }
+    }
+    text
+}
+
 fn key_input(stroke: Stroke, up: bool) -> INPUT {
     let (vk, scan, mut flags) = match stroke {
         Stroke::Scan(scan, extended) => {
@@ -174,7 +194,7 @@ pub(crate) struct DriveArgs {
 }
 
 pub(crate) fn parse_args(args: &[String]) -> Result<DriveArgs, String> {
-    let mut parsed = DriveArgs { out: PathBuf::from("target/spike-i"), only: Vec::new() };
+    let mut parsed = DriveArgs { out: PathBuf::from("target/criterion/spike-i"), only: Vec::new() };
     let mut args = args.iter();
     while let Some(flag) = args.next() {
         let value = args.next().ok_or_else(|| format!("{flag} needs a value"))?;
@@ -492,9 +512,18 @@ impl Session {
         }
     }
 
+    /// Saves a PNG of the desktop, and the same PNG as base64 in `<name>-<step>-png.json`: the
+    /// remote run uploads only JSON files under `target/criterion` (`docs/infra/remote.md`).
     fn screenshot(&mut self, step: &str) -> String {
         let file = format!("{}-{step}.png", self.name);
-        match screen::screenshot(&self.out.join(&file)) {
+        let path = self.out.join(&file);
+        let saved = screen::screenshot(&path).and_then(|()| {
+            let bytes = fs::read(&path).map_err(|error| error.to_string())?;
+            let wrapped = json!({"file": file, "png_base64": base64(&bytes)});
+            fs::write(self.out.join(format!("{}-{step}-png.json", self.name)), wrapped.to_string())
+                .map_err(|error| error.to_string())
+        });
+        match saved {
             Ok(()) => {
                 self.shots.push(file.clone());
                 file
@@ -674,7 +703,7 @@ struct Driver {
 
 impl Driver {
     fn launch(&self, name: &str, area: Area, klid: &str) -> Result<Session, String> {
-        let log = self.out.join(format!("{name}.jsonl"));
+        let log = self.out.join(format!("{name}-log.json"));
         let _ = fs::remove_file(&log);
         let child = Command::new(&self.exe)
             .arg("app")
