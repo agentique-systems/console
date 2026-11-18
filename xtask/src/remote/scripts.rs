@@ -15,27 +15,30 @@
 //! | running-command markers | `/var/console/active/<run>` | `C:\console\active\<run>` |
 //! | last activity | `/var/console/last-activity` | `C:\console\last-activity` |
 //! | guard, task scripts | `/usr/local/sbin/console-guard` | `C:\console\guard.ps1`, `C:\console\tasks\` |
-//! | working directory of a run | [`LINUX_WORK`] | [`WINDOWS_WORK`] |
+//! | a run's directory (new for each run) | [`LINUX_RUNS`]`/<run>` | [`WINDOWS_RUNS`]`\<run>` |
+//! | the run files SYSTEM reads | (root's own `/var/console/out-<run>`) | [`WINDOWS_RUN_FILES`]`\<run>` |
 //! | Rust | `/opt/rustup`, `/opt/cargo` | `C:\rust\rustup`, `C:\rust\cargo` |
 //! | developer cache (`CONSOLE_DEV_CACHE`) | [`LINUX_DEV_CACHE`] | [`WINDOWS_DEV_CACHE`] |
 //!
-//! A builder runs one command at a time (its lease, see `lease.rs`). The working directory is
-//! the same path in every run, so `sccache` (whose Rust cache keys include absolute paths) hits
-//! across runs.
+//! A builder runs one command at a time (its lease, see `lease.rs`). Each run gets a new
+//! directory named after the run, so `sccache` hits across runs for the dependencies (their
+//! paths in `CARGO_HOME` stay the same) but not for the workspace's own crates.
 //!
 //! # What an image holds besides the tools
 //!
 //! The bake clones the checkout's `HEAD` (a bundle, as for a run) and, as the builder's
 //! standard user, runs `cargo fetch --locked` (the dependency cache, in `CARGO_HOME`) and, with
-//! `CONSOLE_DEV_CACHE` set to a staging directory, `cargo xtask conpty` (Windows: the pinned
-//! ConPTY pair) and `cargo xtask vt` for the targets of [`vt_targets`] (libghostty-vt, built
-//! exactly as on a developer's PC). Root and SYSTEM run no code of the repository. Once no
-//! process of the user is left, root/SYSTEM copies what the build made, plain files and
+//! `CONSOLE_DEV_CACHE` set to a staging directory of its own, `cargo xtask conpty` (Windows: the
+//! pinned ConPTY pair) and `cargo xtask vt` for the targets of [`vt_targets`] (libghostty-vt,
+//! built exactly as on a developer's PC). Root and SYSTEM run no code of the repository. Once no
+//! process of the user is left, root/SYSTEM copies what a build uses, plain files and
 //! directories only (a link fails the bake), into the image's developer cache and checks it
 //! there: the ConPTY pair against its SHA-256 pins (`console_pty::pin`), each library's stamp
 //! against the stamp of the pinned inputs (`vt_pin::stamp_text`). A library is built, not
 //! downloaded, so it has no hash of its own to check; its stamp names what it was built from,
-//! and the bake builder runs nothing else.
+//! and the bake builder runs nothing else. The user then deletes its staging directory itself,
+//! and its profile (Windows) or home directory and crontab (Linux) are reset before the image
+//! is made.
 //!
 //! Every job sets `CONSOLE_DEV_CACHE` to that cache, so the tests and the `console-terminal`
 //! build script find both where they look on a developer's PC; no run builds the library. The
@@ -83,77 +86,59 @@
 //! Compilations go through `sccache`, whose server runs the compiler: the user's runs and
 //! `--as-system` runs use different server ports, so a SYSTEM server never compiles user code.
 //!
-//! # What the user's builds cannot touch
+//! # Threat model
 //!
-//! The user's builds write to their run's directories, their own profile, and the caches cargo
-//! keeps in `CARGO_HOME` (`/opt/cargo`, `C:\rust\cargo`). Nothing that root or SYSTEM runs or
-//! finds by name is among them:
+//! Builders are disposable and run Console's own code. Protected:
 //!
-//! - Root's part of a Linux job and the guard use the fixed [`LINUX_ROOT_PATH`];
-//!   `/opt/cargo/bin` is only in the PATH of the user's command.
-//! - The SYSTEM part of a Windows job, the guard, and the bake call every program by its full
-//!   path under `%SystemRoot%\System32` (or `Program Files`) and set a fixed system `Path`;
-//!   `C:\rust\cargo\bin` is never on the machine Path.
-//! - `C:\console` (guard, task scripts, markers) and `C:\r` have no inherited permissions:
-//!   SYSTEM and Administrators full control, Users read and execute. Each run grants
-//!   `console-runner` Modify on its own working and output directories only.
-//! - Each image bake fails if any directory on root's PATH, `/var/console`,
-//!   `/var/console/active`, `/opt/rustup`, or `/opt/cargo/bin`, or on the Windows machine Path,
-//!   or `C:\console`, `C:\console\tasks`, `C:\console\active`, `C:\r`, or `C:\rust`, is owned
-//!   or writable by the runner or one of its token's groups (an owner can always change the
-//!   permissions; a missing directory counts as writable when its nearest existing parent is),
-//!   and if any entry of the developer cache, the toolchain (`rustup`, `cargo\bin`), the cargo
-//!   configuration files, or `C:\.cargo` is (every entry, recursively; a link counts as unsafe).
-//!   Positive controls show that the checks see a writable and a runner-owned directory.
-//! - The build's results (JUnit, benchmark JSON) are collected and uploaded by the user's own
-//!   process. Root and SYSTEM upload nothing the user wrote: Linux root uploads only its own
-//!   output directory. Windows SYSTEM reads exactly two files of a run, `job.log` and
-//!   `exit-code`, which it creates itself in the run's output directory before the runner gets
-//!   any access, and reads through handles it opened then and keeps open: the runner may read,
-//!   write, and append them, but cannot delete, rename, re-permission, or own them, nor change
-//!   the output directory's permissions (SYSTEM owns it; the runner owns only the working
-//!   directory, because git refuses a repository the user does not own). Uploads use
-//!   `--no-follow-symlinks`.
-//! - No process of the user runs while root or SYSTEM deletes a run's directories: before every
-//!   cleanup (at the start and at the end of each run, and in the bake) the user's crontab
-//!   (Linux) or scheduled tasks (Windows) are removed and every process of the user is killed,
-//!   round after round, until none is left; after 30 rounds the job fails ([`SH_STOP_RUNNER`],
-//!   [`PS_STOP_RUNNER`]). Trees are then deleted without following links: `rm -rf` (Linux), and
-//!   on Windows [`PS_REMOVE_TREE`], which deletes a link (also a run's directory turned into a
-//!   junction) as a link and takes back, without following links, what a run locked SYSTEM out
-//!   of. Each Windows bake checks this, and the run files' protections, against a run that
-//!   tries to break them.
+//! - No escalation to root or SYSTEM. Root and SYSTEM never delete, re-permission, take
+//!   ownership of, walk, or read by name anything the user can write. Each run gets a new
+//!   directory under a parent of root's/SYSTEM's, given to the user while it is empty; the
+//!   user's next run on a Windows builder deletes the earlier ones itself, as the user (Linux
+//!   builders serve one run). Windows SYSTEM reads exactly two files of a run, `job.log` and
+//!   `exit-code`, which it creates itself in a directory of its own before the user gets any
+//!   access, and reads through handles it opened then and keeps open: the user may read and
+//!   write them, but cannot delete, rename, re-permission, or own them, nor create anything
+//!   next to them. Linux root reads only its own output directory. The user's own job uploads
+//!   everything else of the results (`--no-follow-symlinks`), and on Windows the log and status
+//!   too. SYSTEM frees no space: a Windows job reports a nearly full disk ([`BUILDER_FULL`]),
+//!   and the run's client retires the builder (no later run takes it).
+//! - Nothing root or SYSTEM runs or finds by name is the user's. Root's part of a Linux job and
+//!   the guard use the fixed [`LINUX_ROOT_PATH`]; the SYSTEM part of a Windows job, the guard,
+//!   and the bake call every program by its full path under `%SystemRoot%\System32` (or
+//!   `Program Files`) and set a fixed system `Path`. `C:\console` (guard, task scripts, markers,
+//!   run files) and `C:\r` have no inherited permissions: SYSTEM and Administrators full
+//!   control, Users read and execute. Each image bake fails if any directory on root's PATH,
+//!   `/var/console`, `/var/console/active`, `/opt/rustup`, or `/opt/cargo/bin`, or on the Windows
+//!   machine Path, or `C:\console`, `C:\console\tasks`, `C:\console\active`,
+//!   `C:\console\runs`, `C:\r`, or `C:\rust`, is owned or writable by the user or one of its
+//!   token's groups (an owner can always change the permissions; a missing directory counts as
+//!   writable when its nearest existing parent is), and if any entry of the developer cache, the
+//!   toolchain (`rustup`, `cargo\bin`), the cargo configuration, or `C:\.cargo` is (every
+//!   entry, recursively; a link counts as unsafe). Positive controls show that the checks see a
+//!   writable and a user-owned directory.
+//! - The guard, the deadline, and the shutdown backstop cannot be defeated by a run (they are
+//!   root's/SYSTEM's), and the instance role gives a run nothing beyond what remote.md lists.
+//! - The toolchain and the build configuration later runs read: `rustup` and `cargo\bin`
+//!   belong to root/SYSTEM and are read-only for the user, and so is the cargo configuration of
+//!   `CARGO_HOME` (`config.toml`, and `config`, a hard link to it, so that the user can create
+//!   neither name; cargo sees one file and does not warn) and `C:\.cargo` (where cargo would
+//!   look for a configuration above the Windows runs' directories). The user may add entries to
+//!   `CARGO_HOME` (cargo's caches and lock files) but not replace or delete what is there. On
+//!   Windows, the user's saved and volatile environment (`HKCU\Environment`, `HKCU\Volatile
+//!   Environment`) are SYSTEM's and read-only for the user (the bake checks it), the job's
+//!   PowerShell runs with `-NoProfile` and PowerShell's own modules only, and its script
+//!   replaces its whole environment with one SYSTEM makes for the run; git reads an empty global
+//!   configuration of SYSTEM's.
 //!
-//! # What one run leaves for the next
-//!
-//! A Windows builder takes run after run (Linux builders serve one run). A run cannot change
-//! what a later run executes, or the configuration that later run's cargo and git read:
-//!
-//! - No process of a run survives it (above).
-//! - The toolchain: `rustup` and `cargo\bin` belong to root/SYSTEM and are read-only for the
-//!   user; so are the cargo configuration files of `CARGO_HOME`, which the image holds (empty
-//!   on Windows) so that the user cannot create them, and `C:\.cargo` (the one directory above
-//!   the Windows working directory where the user could create a cargo configuration). The user
-//!   may add entries to `CARGO_HOME` (cargo's caches and lock files) but not replace or delete
-//!   what is there: the Linux directory is sticky, the Windows one gives the user no right to
-//!   delete what it did not make.
-//! - The environment (Windows): the job's script replaces its whole environment with one that
-//!   SYSTEM makes for each run from the machine's variables, the system folders, and the user's
-//!   profile path, so nothing of the user's saved variables (`HKCU\Environment`) or of its
-//!   volatile environment reaches the build; git reads an empty global configuration of
-//!   SYSTEM's; PowerShell runs with `-NoProfile`.
-//! - Desktop builders: the user is logged off before and after each run (Winlogon, with
-//!   `ForceAutoLogon`, logs it on again into a fresh session), which ends every process of its
-//!   session.
-//!
-//! What persists on purpose: the cargo registry and git caches (sources cargo extracted from
-//! checked downloads, which a run could edit), the shared `sccache` cache in S3 (which every
-//! builder writes with the same role), and the user's profile directory (on a desktop builder
-//! also what it starts at logon). A run can therefore change what a later run compiles from those
-//! caches or what its own tools read from the profile. That is accepted: every run comes from
-//! this project's own checkouts and agents, and each could write the shared compiler cache from
-//! any builder anyway; the protections above keep runs from disturbing one another by accident
-//! and keep root, SYSTEM, the image, and the toolchain out of a run's reach.
+//! Not protected: code under test can falsify its own run's results (a build script can do
+//! anything the user can). It can also leave state in the reused account that affects later
+//! runs on the same Windows builder: autostart entries (Run keys, the Startup folder),
+//! per-user COM registrations, the profile's other per-user settings and caches (the sccache
+//! directory among them), the extracted sources in cargo's registry cache, and entries in the
+//! shared sccache bucket. That is the same class as the S3 cache scoping that is deferred, and
+//! it is accepted for disposable builders that run Console's own code. Between runs SYSTEM
+//! ends the user's processes and scheduled tasks, and logs a desktop builder's user off, as
+//! hygiene, not as a boundary ([`PS_STOP_RUNNER`], [`SH_STOP_RUNNER`]).
 //!
 //! # Desktop builders (Windows)
 //!
@@ -167,7 +152,7 @@
 //! or sent anywhere. After the restart Winlogon logs the user on to the console session;
 //! [`desktop_probe`] waits for its shell. Before and after each run the job logs the user off
 //! and waits for the fresh session Winlogon opens; that session is kept, every older process of
-//! the user is killed. The builder is disposable like every builder: no inbound access, the
+//! the user is killed (hygiene, see "Threat model"). The builder is disposable like every builder: no inbound access, the
 //! guard, and only desktop runs, one at a time. The image gives the user a desktop fit for GUI
 //! tests: no screen saver (it would lock the session), `ForegroundLockTimeout` 0 (a window may
 //! take the foreground without user input), the display never turns off. A desktop job saves a
@@ -243,11 +228,23 @@ pub const LINUX_DEV_CACHE: &str = "/opt/console-dev";
 /// Administrators may change it; `console-runner` may read it.
 pub const WINDOWS_DEV_CACHE: &str = r"C:\console-dev";
 
-/// The working directory of a run on a Linux builder (the same in every run, for sccache).
-pub const LINUX_WORK: &str = "/var/console/work";
+/// The parent of the runs' directories on a Linux builder (root's): each run gets a new one,
+/// named after the run.
+pub const LINUX_RUNS: &str = "/var/console/runs";
 
-/// The working directory of a run on a Windows builder (the same in every run, for sccache).
-pub const WINDOWS_WORK: &str = r"C:\r\work";
+/// The parent of the runs' directories on a Windows builder (SYSTEM's): each run gets a new one,
+/// named after the run, which the user's next run deletes.
+pub const WINDOWS_RUNS: &str = r"C:\r";
+
+/// The parent of the directories with the two files SYSTEM reads of each Windows run.
+pub const WINDOWS_RUN_FILES: &str = r"C:\console\runs";
+
+/// A Windows job reports a builder with less free disk than this (GiB) on a line starting with
+/// [`BUILDER_FULL`]; the run's client then retires it (no later run takes it).
+pub const MIN_FREE_GIB: u32 = 30;
+
+/// The start of the line with which a Windows job reports a builder whose disk is nearly full.
+pub const BUILDER_FULL: &str = "== builder full:";
 
 /// The libghostty-vt builds an image carries (spec §13.5 targets the builder compiles for).
 pub fn vt_targets(os: Os) -> &'static [&'static str] {
@@ -559,8 +556,8 @@ pub fn job(job: &Job<'_>) -> String {
     if job.os.is_windows() {
         let common = [
             ("RUN", ps_quote(job.run_id)),
-            ("WORK", ps_quote(WINDOWS_WORK)),
-            ("OUT", ps_quote(&format!(r"C:\r\out-{}", job.run_id))),
+            ("RUN_DIR", ps_quote(&format!(r"{WINDOWS_RUNS}\{}", job.run_id))),
+            ("RUN_FILES", ps_quote(&format!(r"{WINDOWS_RUN_FILES}\{}", job.run_id))),
             ("DESKTOP", ps_bool(job.desktop)),
         ];
         let mut body_values = common.to_vec();
@@ -577,13 +574,14 @@ pub fn job(job: &Job<'_>) -> String {
             ("PREPARE_ARGS", ps_array(job.prepare)),
             ("PROGRAM", ps_quote(&job.program.path(job.os))),
             ("PROGRAM_NAME", job.program.name().to_string()),
-            ("EXPLICIT_ENV", ps_bool(!job.as_system)),
+            ("AS_USER", ps_bool(!job.as_system)),
         ]);
         let mut values = common.to_vec();
         values.extend([
             ("AS_SYSTEM", ps_bool(job.as_system)),
             ("TIMEOUT_MIN", job.timeout_minutes.to_string()),
-            ("REMOVE_TREE", PS_REMOVE_TREE.to_string()),
+            ("MIN_FREE_GIB", MIN_FREE_GIB.to_string()),
+            ("BUILDER_FULL", BUILDER_FULL.to_string()),
             ("STOP_RUNNER", PS_STOP_RUNNER.to_string()),
             ("RUN_FILE", PS_RUN_FILE.to_string()),
             ("DESKTOP_SESSION", PS_DESKTOP_SESSION.to_string()),
@@ -602,7 +600,7 @@ pub fn job(job: &Job<'_>) -> String {
             ("REGION", sh_quote(job.region)),
             ("CACHE_PREFIX", sh_quote(&cache_prefix)),
             ("SCCACHE_PORT", sccache_port.to_string()),
-            ("WORK", sh_quote(LINUX_WORK)),
+            ("RUNS", LINUX_RUNS.to_string()),
             ("AS_USER", as_user.to_string()),
             ("ROOT_PATH", LINUX_ROOT_PATH.to_string()),
             ("DEV_CACHE", LINUX_DEV_CACHE.to_string()),
@@ -739,7 +737,6 @@ pub fn bake(os: Os, toolchain: &Toolchain, source: &Source<'_>) -> String {
                 ("CONPTY_FILES", ps_pairs(&conpty_pairs)),
                 ("VT_LIBRARIES", ps_array_of_arrays(&vt_rows)),
                 ("INPUT_METHODS", ps_pairs(INPUT_METHODS)),
-                ("REMOVE_TREE", PS_REMOVE_TREE.to_string()),
                 ("STOP_RUNNER", PS_STOP_RUNNER.to_string()),
                 ("RUN_FILE", PS_RUN_FILE.to_string()),
                 ("NEW_PASSWORD", PS_NEW_PASSWORD.to_string()),
@@ -1012,104 +1009,41 @@ const PS_NEW_PASSWORD: &str = r##"function New-Password {
   return [Convert]::ToBase64String($bytes) + 'aA1!'
 }"##;
 
-/// PowerShell, SYSTEM (needs `$system`): deletes a tree a run made, without following links,
-/// even when the run locked SYSTEM out of parts of it. Called only while no process of
-/// `console-runner` runs ([`PS_STOP_RUNNER`]), so nothing changes the tree meanwhile.
-const PS_REMOVE_TREE: &str = r##"function Remove-Tree([string]$Path) {
-  # A link is never entered: cmd's rmdir deletes junctions and symbolic links as links, takeown
-  # given a link acts on the link, and every icacls call has /l (act on a link itself, never on
-  # its target). $Path itself may be a link (a run can turn its own working directory into a
-  # junction): it is then deleted as a link. What rmdir leaves behind of a real tree (a run can
-  # lock SYSTEM out of its own files) is taken back directory by directory, from the top down:
-  # each directory gets Administrators as owner and an explicit full-control entry for SYSTEM,
-  # which lets rmdir list it and delete the files in it whatever their own permissions say, and
-  # is entered only if it is a real directory when checked right after that; each link in it
-  # gets the same on the link object, because removing a directory entry needs rights on the
-  # entry itself. What these programs print on standard error is expected and must not end the
-  # caller (Windows PowerShell makes redirected standard error a terminating error under
-  # 'Stop').
-  $ErrorActionPreference = 'Continue'
-  $isLink = [IO.FileAttributes]::ReparsePoint
-  function Get-EntryAttributes([string]$Entry) {
-    # The entry's own attributes (a link's, not its target's); $null when there is none.
-    try { return [IO.File]::GetAttributes($Entry) } catch { return $null }
-  }
-  function Grant-Entry([string]$Entry) {
-    & "$system\takeown.exe" /f $Entry /a 2>&1 | Out-Null
-    & "$system\icacls.exe" $Entry /grant '*S-1-5-18:F' /l /c /q 2>&1 | Out-Null
-  }
-  $attributes = Get-EntryAttributes $Path
-  if ($null -eq $attributes) { return }
-  if ($attributes -band $isLink) {
-    & "$system\cmd.exe" /d /c rmdir /q $Path 2>&1 | Out-Null
-    if ($null -ne (Get-EntryAttributes $Path)) {
-      Grant-Entry $Path
-      & "$system\cmd.exe" /d /c rmdir /q $Path 2>&1 | Out-Null
-    }
-  } else {
-    & "$system\cmd.exe" /d /c rmdir /s /q $Path 2>&1 | Out-Null
-    if ($null -ne (Get-EntryAttributes $Path)) {
-      $queue = New-Object 'System.Collections.Generic.Queue[string]'
-      $queue.Enqueue($Path)
-      $taken = 0
-      while ($queue.Count -gt 0 -and $taken -lt 1000) {
-        $dir = $queue.Dequeue()
-        $taken++
-        Grant-Entry $dir
-        $attributes = Get-EntryAttributes $dir
-        if (($null -eq $attributes) -or ($attributes -band $isLink)) { continue }
-        foreach ($entry in @(Get-ChildItem -LiteralPath $dir -Force -Directory -ErrorAction SilentlyContinue)) {
-          if ($entry.Attributes -band $isLink) {
-            Grant-Entry $entry.FullName
-          } else {
-            $queue.Enqueue($entry.FullName)
-          }
-        }
-      }
-      & "$system\cmd.exe" /d /c rmdir /s /q $Path 2>&1 | Out-Null
-    }
-  }
-  if ($null -ne (Get-EntryAttributes $Path)) { Write-Output "warning: $Path could not be deleted" }
-}"##;
-
-/// PowerShell, SYSTEM: ends every process of `console-runner` before SYSTEM touches a run's
-/// directories (see "What the user's builds cannot touch").
+/// PowerShell, SYSTEM: ends the processes of `console-runner` between runs. Hygiene, not a
+/// security boundary: SYSTEM never works on anything the user can write.
 const PS_STOP_RUNNER: &str = r##"function Stop-Runner([int]$KeepSession = -1, [datetime]$Since = [datetime]::MaxValue) {
-  # No process of console-runner may run while SYSTEM works on a run's directories (it could
-  # replace a directory with a link meanwhile), and none survives into the next run. The
-  # user's own scheduled tasks go first (they could start new processes); then every process of
-  # the account is killed, round after round, until none is left; after 30 rounds this fails.
-  # On a desktop builder the session Winlogon opened after the logoff is kept ($KeepSession,
-  # processes started after $Since; see Reset-Desktop).
+  # Best effort, round after round for at most 30 rounds: the user's own scheduled tasks are
+  # removed and its processes killed. Returns the processes still running. A desktop builder
+  # keeps the session Winlogon opened after the logoff ($KeepSession, processes started after
+  # $Since; see Reset-Desktop).
   $ErrorActionPreference = 'Continue'
   $sid = (Get-LocalUser -Name 'console-runner').SID.Value
-  foreach ($task in @(Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { ($_.Principal.UserId -match '(^|\\)console-runner$') -or ($_.Principal.UserId -eq $sid) })) {
-    Unregister-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -Confirm:$false -ErrorAction SilentlyContinue
-  }
   $left = @()
   for ($round = 0; $round -lt 30; $round++) {
+    foreach ($task in @(Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { ($_.Principal.UserId -match '(^|\\)console-runner$') -or ($_.Principal.UserId -eq $sid) })) {
+      Unregister-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -Confirm:$false -ErrorAction SilentlyContinue
+    }
     $left = @(Get-Process -IncludeUserName -ErrorAction SilentlyContinue | Where-Object { $_.UserName -like '*\console-runner' -and -not ($_.SessionId -eq $KeepSession -and $_.StartTime -ge $Since) })
-    if ($left.Count -eq 0) { return }
+    if ($left.Count -eq 0) { break }
     foreach ($process in $left) { try { $process.Kill() } catch { } }
     Start-Sleep -Milliseconds 500
   }
-  throw ('processes of console-runner still run: ' + (($left | ForEach-Object { '{0} ({1})' -f $_.ProcessName, $_.Id }) -join ', '))
+  return $left
 }"##;
 
-/// Bash, root: ends every process of `runner` before root deletes a run's directories (see
-/// "What the user's builds cannot touch").
-const SH_STOP_RUNNER: &str = r##"# No process of runner may run while root deletes a run's directories, and none survives the
-# run: its crontab goes first (it could start new processes), then every process of runner is
-# killed, round after round, until none is left; after 30 rounds this fails.
+/// Bash, root: ends the processes of `runner`. Hygiene, not a security boundary: root never
+/// works on anything the user can write.
+const SH_STOP_RUNNER: &str = r##"# Best effort, round after round for at most 30 rounds: runner's crontab is removed and its
+# processes killed. Fails (status 1) if some are left.
 stop_runner() {
-  crontab -r -u runner > /dev/null 2>&1 || true
   local round
   for round in $(seq 30); do
+    crontab -r -u runner > /dev/null 2>&1 || true
     pkill -KILL -u runner > /dev/null 2>&1 || true
     if ! pgrep -u runner > /dev/null 2>&1; then return 0; fi
     sleep 0.5
   done
-  echo "error: processes of runner still run: $(pgrep -l -u runner | tr '\n' ' ')"
+  echo "note: processes of runner still run: $(pgrep -l -u runner | tr '\n' ' ')"
   return 1
 }"##;
 
@@ -1171,7 +1105,11 @@ export HOME=/root
 export PATH=@ROOT_PATH@
 run=@RUN@
 bucket=@BUCKET@
-work=@WORK@
+# The run's own directory, new for the run (a Linux builder serves one run); root makes it,
+# gives it to the user while it is empty, and never deletes or walks it.
+runs=@RUNS@
+work="$runs/$run"
+# Root's own files: the bundle, the log, the status, the cache statistics.
 out="/var/console/out-$run"
 # The user's command runs as `runner` (no sudo rights) unless --as-system: an empty prefix.
 as_user=(@AS_USER@)
@@ -1183,8 +1121,9 @@ build_env=(env RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin
 # The user's arguments, one single-quoted word each; they are never parsed by a shell again.
 cargo_args=(@CARGO_ARGS@)
 prepare_args=(@PREPARE_ARGS@)
-# Build results are collected and uploaded by the user that made them, so root never follows
-# a link the build could have made. A fixed text: $1 is the work directory, $2 the destination.
+# Build results are collected and uploaded by the user that made them, so root never reads a
+# file the build could have replaced with a link. A fixed text: $1 is the work directory, $2
+# the destination.
 collect='cd "$1" 2>/dev/null || exit 0
 stage=$(mktemp -d) || exit 1
 if [ -d target/nextest ]; then
@@ -1197,6 +1136,12 @@ aws s3 cp "$stage" "$2" --recursive --no-follow-symlinks --only-show-errors
 status=$?
 rm -rf "$stage"
 exit $status'
+# The checkout's nextest configuration asks for JUnit, added by the user to its own checkout.
+junit='cd "$1" || exit 1
+if ! grep -qs junit .config/nextest.toml; then
+  mkdir -p .config
+  printf "\n[profile.default.junit]\npath = \"junit.xml\"\n\n[profile.ci.junit]\npath = \"junit.xml\"\n" >> .config/nextest.toml
+fi'
 @STOP_RUNNER@
 code=1
 mkdir -p /var/console/active "$out"
@@ -1207,16 +1152,13 @@ finish() {
   "${as_user[@]}" "${build_env[@]}" /opt/cargo/bin/sccache --show-stats > "$out/sccache.txt" 2>&1
   "${as_user[@]}" "${build_env[@]}" bash -c "$collect" collect "$work" "s3://$bucket/results/$run/" \
     || echo "warning: uploading the build results failed"
-  # Root's own files only: the log, the status, the cache statistics.
+  # Root's own files only.
   aws s3 cp "$out" "s3://$bucket/results/$run/" --recursive --no-follow-symlinks --only-show-errors \
     || echo "warning: uploading the results failed"
   cd /
-  if stop_runner; then
-    rm -rf "$out" "$work"
-  else
-    echo "warning: $work and $out are left in place"
-  fi
-  rm -f "/var/console/active/$run"
+  # Hygiene: no process of the run outlives it (as far as stop_runner gets).
+  stop_runner || true
+  rm -rf "$out" "/var/console/active/$run"
   touch /var/console/last-activity
   # SSM reboots the instance when a script exits with 194; the true status is in exit-code.
   if [ "$status" -eq 194 ]; then echo "note: exit status 194 is reported to SSM as 1"; exit 1; fi
@@ -1225,21 +1167,18 @@ trap finish EXIT
 echo "== identity"
 "${as_user[@]}" id
 echo "== fetch $run"
-stop_runner || exit
-rm -rf "$work"
+install -d -m 0755 "$runs" || exit
+mkdir -m 0700 "$work" || exit
+if [ "${#as_user[@]}" -gt 0 ]; then chown runner:runner "$work" || exit; fi
 aws s3 cp "s3://$bucket/bundles/$run.bundle" "$out/src.bundle" --only-show-errors || exit
-git init -q "$work" || exit
-git -C "$work" fetch -q "$out/src.bundle" HEAD || exit
-git -C "$work" -c advice.detachedHead=false checkout -q --detach FETCH_HEAD || exit
+chmod 0644 "$out/src.bundle"
+"${as_user[@]}" git init -q "$work" || exit
+"${as_user[@]}" git -C "$work" fetch -q "$out/src.bundle" HEAD || exit
+"${as_user[@]}" git -C "$work" -c advice.detachedHead=false checkout -q --detach FETCH_HEAD || exit
 rm -f "$out/src.bundle"
+echo "== commit $("${as_user[@]}" git -C "$work" rev-parse --short HEAD)"
+"${as_user[@]}" bash -c "$junit" junit "$work" || exit
 cd "$work" || exit
-echo "== commit $(git rev-parse --short HEAD)"
-if ! grep -qs junit .config/nextest.toml; then
-  mkdir -p .config
-  printf '\n[profile.default.junit]\npath = "junit.xml"\n\n[profile.ci.junit]\npath = "junit.xml"\n' \
-    >> .config/nextest.toml
-fi
-if [ "${#as_user[@]}" -gt 0 ]; then chown -R runner:runner "$work" || exit; fi
 # The command timeout bounds both commands together; SSM's own limit is a few minutes longer,
 # so finish always runs.
 deadline=$(( $(date +%s) + @TIMEOUT_SECS@ ))
@@ -1260,14 +1199,15 @@ echo "== @PROGRAM_NAME@ exited with $code after $(( $(date +%s) - started )) s"
 exit "$code"
 "##;
 
-/// The SYSTEM part of a Windows job: markers, no process of the user left and a clean working
-/// directory, the run's two files that SYSTEM reads, the environment of the run, the user's
+/// The SYSTEM part of a Windows job: markers, hygiene (no process of the user from an earlier
+/// run; a fresh desktop session), the run's two files that SYSTEM reads (in a directory of
+/// SYSTEM's), the run's new directory given to the user, the environment of the run, the user's
 /// scheduled task (a password task, or on a desktop builder an interactive one; a child process
-/// with `--as-system`), the log stream, and the cleanup, which unregisters the task (and so
-/// drops a stored password), ends every process of the user, and deletes the run's
-/// directories. It calls programs by full path only, gives `console-runner` Modify on this
-/// run's two directories only, and reads only `job.log` and `exit-code`, through the handles of
-/// [`PS_RUN_FILE`].
+/// with `--as-system`), the log stream, and the end: the task is unregistered (and with it a
+/// stored password), SYSTEM's two files deleted, and a builder whose disk is nearly full is
+/// reported. SYSTEM never deletes, re-permissions, or walks anything the user could write. It
+/// calls programs by full path only, gives `console-runner` Modify on the run's new directory
+/// only, and reads only `job.log` and `exit-code`, through the handles of [`PS_RUN_FILE`].
 const WINDOWS_JOB: &str = r##"$ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false } catch { }
@@ -1275,18 +1215,18 @@ $system = "$env:SystemRoot\System32"
 $env:Path = "$system;$env:SystemRoot;$system\WindowsPowerShell\v1.0"
 $powershell = "$system\WindowsPowerShell\v1.0\powershell.exe"
 $run = @RUN@
-$work = @WORK@
-$out = @OUT@
+$runDir = @RUN_DIR@
+$files = @RUN_FILES@
 $asSystem = @AS_SYSTEM@
 $desktop = @DESKTOP@
 $timeoutMinutes = @TIMEOUT_MIN@
+$minFreeGiB = @MIN_FREE_GIB@
 $taskScript = 'C:\console\tasks\task.ps1'
 $taskName = 'console-run'
 $environmentFile = 'C:\console\tasks\environment.json'
 $body = @'
 @BODY@
 '@
-@REMOVE_TREE@
 @STOP_RUNNER@
 @RUN_FILE@
 @DESKTOP_SESSION@
@@ -1325,20 +1265,22 @@ function Reset-Desktop {
   throw 'console-runner was not logged on again after the logoff'
 }
 function Clear-Runner {
-  # Before SYSTEM touches the run's directories no process of console-runner is left; a
-  # desktop builder's user is logged off first, and its fresh session is kept.
+  # Hygiene between runs: a desktop builder's user is logged off (Winlogon logs it on again
+  # into a fresh session, which is kept), and no process of an earlier run is left, as far as
+  # Stop-Runner gets.
   if ($desktop) {
     $fresh = Reset-Desktop
-    Stop-Runner $fresh[0] $fresh[1]
+    $left = @(Stop-Runner $fresh[0] $fresh[1])
   } else {
-    Stop-Runner
+    $left = @(Stop-Runner)
   }
+  if ($left.Count -gt 0) { Write-Output ('note: processes of console-runner still run: ' + (($left | ForEach-Object { '{0} ({1})' -f $_.ProcessName, $_.Id }) -join ', ')) }
 }
 function Write-RunEnvironment {
   # The run's environment, made by SYSTEM: the machine's variables, the system folders, and
-  # console-runner's profile from the profile list. Nothing comes from the user's saved
-  # variables or its registry, which an earlier run could have changed; the task's script
-  # replaces its whole environment with this one.
+  # console-runner's profile from the profile list, with PowerShell's own modules only. Nothing
+  # comes from the user's variables or registry; the task's script replaces its whole
+  # environment with this one.
   $sid = (Get-LocalUser -Name 'console-runner').SID.Value
   $runnerProfile = $null
   try { $runnerProfile = (Get-ItemProperty -LiteralPath "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid" -ErrorAction Stop).ProfileImagePath } catch { }
@@ -1351,6 +1293,7 @@ function Write-RunEnvironment {
     $value = [Environment]::GetEnvironmentVariable($name, 'Process')
     if ($value) { $values[$name] = $value }
   }
+  $values['PSModulePath'] = "$PSHOME\Modules"
   $values['USERNAME'] = 'console-runner'
   $values['USERDOMAIN'] = $env:COMPUTERNAME
   $values['USERPROFILE'] = $runnerProfile
@@ -1362,7 +1305,7 @@ function Write-RunEnvironment {
   $values['TMP'] = "$runnerProfile\AppData\Local\Temp"
   $values | ConvertTo-Json | Set-Content -LiteralPath $environmentFile -Encoding UTF8
 }
-New-Item -ItemType Directory -Force -Path 'C:\console\active', 'C:\console\tasks' | Out-Null
+New-Item -ItemType Directory -Force -Path 'C:\console\active', 'C:\console\tasks', 'C:\console\runs' | Out-Null
 New-Item -ItemType File -Force -Path "C:\console\active\$run" | Out-Null
 [System.IO.File]::WriteAllText('C:\console\last-activity', $run)
 $code = 1
@@ -1371,13 +1314,14 @@ $logFile = $null
 $exitFile = $null
 try {
   Clear-Runner
-  Remove-Tree $work
-  Remove-Tree $out
-  if (Test-Path -LiteralPath $work) { throw "the working directory $work could not be cleaned" }
-  New-Item -ItemType Directory -Path $work, $out | Out-Null
-  # Made and opened before the runner has any access to the output directory.
-  $logFile = Open-RunFile (Join-Path $out 'job.log')
-  $exitFile = Open-RunFile (Join-Path $out 'exit-code')
+  # The two files SYSTEM reads, made and opened by SYSTEM in a directory only SYSTEM can change,
+  # before the user has access to anything of the run.
+  New-Item -ItemType Directory -Path $files | Out-Null
+  $logFile = Open-RunFile (Join-Path $files 'job.log')
+  $exitFile = Open-RunFile (Join-Path $files 'exit-code')
+  # The run's own directory: new for every run, under C:\r (SYSTEM's). SYSTEM never deletes,
+  # re-permissions, or walks it once the user has had access; the user's next run deletes it.
+  New-Item -ItemType Directory -Path $runDir | Out-Null
   Set-Content -Path $taskScript -Value $body -Encoding UTF8
   # Git reads this empty file as its global configuration, not one in the user's profile.
   [System.IO.File]::WriteAllText('C:\console\tasks\empty.gitconfig', '')
@@ -1388,15 +1332,12 @@ try {
     $running = { -not $process.HasExited }
   } else {
     Write-RunEnvironment
-    # console-runner may change what is in the run's two directories, nothing else. It owns
-    # the working directory (git refuses a repository the user does not own), not the output
-    # directory, which holds the two files SYSTEM reads.
-    foreach ($dir in @($work, $out)) {
-      & "$system\icacls.exe" $dir /grant 'console-runner:(OI)(CI)M' | Out-Null
-      if ($LASTEXITCODE -ne 0) { throw "icacls /grant $dir exited with $LASTEXITCODE" }
-    }
-    & "$system\icacls.exe" $work /setowner 'console-runner' | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "icacls /setowner $work exited with $LASTEXITCODE" }
+    # The new, empty directory becomes the user's (git refuses a repository the user does not
+    # own); nothing else of the builder does.
+    & "$system\icacls.exe" $runDir /setowner 'console-runner' | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "icacls /setowner $runDir exited with $LASTEXITCODE" }
+    & "$system\icacls.exe" $runDir /grant 'console-runner:(OI)(CI)M' | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "icacls /grant $runDir exited with $LASTEXITCODE" }
     $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes $timeoutMinutes) -MultipleInstances IgnoreNew
     $running = { (Get-ScheduledTask -TaskName $taskName).State -eq 'Running' }
     if ($desktop) {
@@ -1459,12 +1400,15 @@ try {
   }
   if ($logFile) { $logFile.Dispose() }
   if ($exitFile) { $exitFile.Dispose() }
-  $cleared = $true
-  try { Clear-Runner } catch { $cleared = $false; Write-Output "error: $_; the run's directories are left for the next run" }
-  if ($cleared) {
-    Remove-Tree $out
-    Remove-Tree $work
-  }
+  try { Clear-Runner } catch { Write-Output "note: $_" }
+  # SYSTEM's own two files, in its own directory: the user could write what is in them, never
+  # their names (delete, rename, or link). The run's directory stays for the user's next run.
+  foreach ($name in 'job.log', 'exit-code') { try { [System.IO.File]::Delete((Join-Path $files $name)) } catch { } }
+  try { [System.IO.Directory]::Delete($files) } catch { }
+  # SYSTEM frees no space: a builder whose disk is nearly full is retired (the run's client
+  # sees this line and tags it so that no later run takes it; it then powers itself off).
+  $free = (New-Object System.IO.DriveInfo 'C').AvailableFreeSpace / 1GB
+  if ($free -lt $minFreeGiB) { Write-Output ('@BUILDER_FULL@ {0:N1} GiB free, less than {1} GiB' -f $free, $minFreeGiB) }
   Remove-Item -Force -Path $taskScript, $environmentFile, "C:\console\active\$run" -ErrorAction SilentlyContinue
   [System.IO.File]::WriteAllText('C:\console\last-activity', $run)
 }
@@ -1474,12 +1418,17 @@ exit $code
 "##;
 
 /// The part of a Windows job that runs as `console-runner` (or as SYSTEM with `--as-system`):
-/// the run's environment, identity, fetch, clone, cargo, and collecting and uploading the
-/// results. It writes everything to `job.log`; its status goes to `exit-code`, which together
-/// with the task's end tells the SYSTEM part that it is done.
-const WINDOWS_JOB_BODY: &str = r##"$ErrorActionPreference = 'Stop'
+/// PowerShell's own modules, the run's environment, deleting the user's earlier run
+/// directories, identity, fetch, clone, cargo, and collecting and uploading the results (the
+/// log and status included). It writes everything to `job.log`; its status goes to
+/// `exit-code`, which together with the task's end tells the SYSTEM part that it is done.
+const WINDOWS_JOB_BODY: &str = r##"[Environment]::SetEnvironmentVariable('PSModulePath', "$PSHOME\Modules", 'Process')
+$ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-if (@EXPLICIT_ENV@) {
+# PowerShell's own modules only (above, before any command runs: not the user's Documents
+# folder); with --as-system none of the user's settings apply.
+$asUser = @AS_USER@
+if ($asUser) {
   # The environment SYSTEM made for this run (see the job): every inherited variable is
   # replaced, so nothing of console-runner's saved or volatile variables reaches the build.
   $fixed = Get-Content -LiteralPath 'C:\console\tasks\environment.json' -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -1508,10 +1457,15 @@ $env:CONSOLE_REQUIRE_PINNED_CONPTY = '1'
 if (@REQUIRE_DETACHMENT@) { $env:CONSOLE_REQUIRE_DETACHMENT = '1' }
 $run = @RUN@
 $bucket = @BUCKET@
-$work = @WORK@
-$out = @OUT@
+$runDir = @RUN_DIR@
+$files = @RUN_FILES@
 $desktop = @DESKTOP@
-$log = New-Object System.IO.StreamWriter("$out\job.log", $true, (New-Object System.Text.UTF8Encoding $false))
+# The checkout and what the run uploads, in the run's own directory; the log and the status
+# are SYSTEM's two run files.
+$work = Join-Path $runDir 'work'
+$results = Join-Path $runDir 'results'
+New-Item -ItemType Directory -Force -Path $results | Out-Null
+$log = New-Object System.IO.StreamWriter("$files\job.log", $true, (New-Object System.Text.UTF8Encoding $false))
 $log.AutoFlush = $true
 # A desktop job's screenshots: the whole desktop every few seconds, kept when it changed, in
 # screenshots\ of the results. A background runspace of this process; it ends with the job.
@@ -1550,7 +1504,7 @@ $screenLoop = {
 $screens = $null
 if ($desktop) {
   $screens = [PowerShell]::Create()
-  $null = $screens.AddScript($screenLoop).AddArgument("$out\screenshots").AddArgument(@SHOT_EVERY@).AddArgument(@SHOT_MAX@)
+  $null = $screens.AddScript($screenLoop).AddArgument("$results\screenshots").AddArgument(@SHOT_EVERY@).AddArgument(@SHOT_MAX@)
   $null = $screens.BeginInvoke()
 }
 function Invoke-Logged([string]$File, [string[]]$Arguments) {
@@ -1568,22 +1522,30 @@ function Copy-Results([string]$Sub, [string]$Filter) {
   $dir = Join-Path $target $Sub
   if (-not (Test-Path $dir)) { return }
   Get-ChildItem -Path $dir -Recurse -File -Filter $Filter | ForEach-Object {
-    $dest = Join-Path $out $_.FullName.Substring($target.Length + 1)
+    $dest = Join-Path $results $_.FullName.Substring($target.Length + 1)
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dest) | Out-Null
     Copy-Item -Path $_.FullName -Destination $dest
   }
 }
 $code = 1
 try {
+  if ($asUser) {
+    # The user's earlier run directories, deleted by the user: SYSTEM never deletes what the
+    # user can write. One that cannot be deleted stays until the builder ends.
+    foreach ($old in @(Get-ChildItem -LiteralPath 'C:\r' -Directory -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^\d{8}-\d{6}-[0-9a-f]{4}$' -and $_.Name -ne $run })) {
+      $null = Invoke-Logged "$env:SystemRoot\System32\cmd.exe" @('/d', '/c', 'rmdir', '/s', '/q', $old.FullName)
+      if (Test-Path -LiteralPath $old.FullName) { $log.WriteLine("note: $($old.FullName) could not be deleted") }
+    }
+  }
   $log.WriteLine('== identity')
   Invoke-Step "$env:SystemRoot\System32\whoami.exe" @('/user', '/groups')
   $log.WriteLine("profile: $env:USERPROFILE")
   $log.WriteLine("== fetch $run")
-  Invoke-Step $aws @('s3', 'cp', "s3://$bucket/bundles/$run.bundle", "$out\src.bundle", '--only-show-errors')
+  Invoke-Step $aws @('s3', 'cp', "s3://$bucket/bundles/$run.bundle", "$results\src.bundle", '--only-show-errors')
   Invoke-Step $git @('init', '-q', $work)
-  Invoke-Step $git @('-C', $work, '-c', 'core.autocrlf=false', 'fetch', '-q', "$out\src.bundle", 'HEAD')
+  Invoke-Step $git @('-C', $work, '-c', 'core.autocrlf=false', 'fetch', '-q', "$results\src.bundle", 'HEAD')
   Invoke-Step $git @('-C', $work, '-c', 'core.autocrlf=false', '-c', 'advice.detachedHead=false', 'checkout', '-q', '--detach', 'FETCH_HEAD')
-  Remove-Item -Force -Path "$out\src.bundle"
+  Remove-Item -Force -Path "$results\src.bundle"
   Set-Location -Path $work
   Invoke-Step $git @('log', '-1', '--format=== commit %h')
   $config = Join-Path $work '.config\nextest.toml'
@@ -1610,17 +1572,17 @@ try {
   if ($screens) {
     $screens.Stop()
     $screens.Dispose()
-    $shots = @(Get-ChildItem -Path "$out\screenshots" -Filter '*.png' -ErrorAction SilentlyContinue).Count
+    $shots = @(Get-ChildItem -Path "$results\screenshots" -Filter '*.png' -ErrorAction SilentlyContinue).Count
     $log.WriteLine("== screenshots of the desktop: $shots")
   }
   Set-Location -Path 'C:\'
   Copy-Results 'nextest' 'junit.xml'
   Copy-Results 'criterion' '*.json'
-  & $sccache --show-stats 2>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { "$_" } } | Set-Content -Path "$out\sccache.txt" -Encoding ASCII
+  & $sccache --show-stats 2>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { "$_" } } | Set-Content -Path "$results\sccache.txt" -Encoding ASCII
   # exit-code is a run file: SYSTEM made it and keeps it open for reading, so it is opened as
   # it is (no re-creation) and shared for reading and writing.
   try {
-    $exitStream = New-Object System.IO.FileStream("$out\exit-code", 'Open', 'Write', 'ReadWrite')
+    $exitStream = New-Object System.IO.FileStream("$files\exit-code", 'Open', 'Write', 'ReadWrite')
     $exitBytes = [System.Text.Encoding]::ASCII.GetBytes("$code")
     $exitStream.SetLength(0)
     $exitStream.Write($exitBytes, 0, $exitBytes.Length)
@@ -1629,13 +1591,21 @@ try {
     $log.WriteLine("error: writing exit-code: $_")
   }
   $log.WriteLine('== uploading the results')
-  # The log is closed first: the CLI cannot read a file that is still open for writing.
+  # The log is closed first: the CLI cannot read a file that is still open for writing. This
+  # process uploads everything the run's client downloads; SYSTEM uploads nothing.
   $log.Close()
-  $global:LASTEXITCODE = 1
-  $uploadOutput = & $aws s3 cp $out "s3://$bucket/results/$run/" --recursive --no-follow-symlinks --only-show-errors 2>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { "$_" } }
-  $uploaded = $LASTEXITCODE
+  $uploadOutput = @()
+  $uploaded = 0
+  foreach ($upload in @(
+      @('s3', 'cp', $results, "s3://$bucket/results/$run/", '--recursive', '--no-follow-symlinks', '--only-show-errors'),
+      @('s3', 'cp', "$files\job.log", "s3://$bucket/results/$run/job.log", '--only-show-errors'),
+      @('s3', 'cp', "$files\exit-code", "s3://$bucket/results/$run/exit-code", '--only-show-errors'))) {
+    $global:LASTEXITCODE = 1
+    $uploadOutput += & $aws @upload 2>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { "$_" } }
+    if ($LASTEXITCODE -ne 0) { $uploaded = $LASTEXITCODE }
+  }
   if ($uploaded -ne 0) {
-    $log = New-Object System.IO.StreamWriter("$out\job.log", $true, (New-Object System.Text.UTF8Encoding $false))
+    $log = New-Object System.IO.StreamWriter("$files\job.log", $true, (New-Object System.Text.UTF8Encoding $false))
     $uploadOutput | ForEach-Object { $log.WriteLine($_) }
     $log.WriteLine("warning: uploading the results failed ($uploaded)")
     $log.Close()
@@ -1729,23 +1699,25 @@ install -d -o runner -g runner -m 0755 /opt/cargo/registry /opt/cargo/git
 # cargo's lock files and cache index in CARGO_HOME are runner's to make, as cargo needs them.
 rm -f /opt/cargo/.package-cache /opt/cargo/.package-cache-mutate /opt/cargo/.global-cache
 echo "== Console at @COMMIT@: built by runner (cargo fetch, cargo xtask vt), checked and installed by root"
+# runner builds in a new directory of its own, which root never deletes or walks; the bundle is
+# root's.
 bake=/var/console/bake
-rm -rf "$bake"
 install -d -o runner -g runner -m 0700 "$bake"
-aws s3 cp @BUNDLE_URL@ "$bake/src.bundle" --region @REGION@ --only-show-errors
-chown runner:runner "$bake/src.bundle"
+aws s3 cp @BUNDLE_URL@ "$dl/src.bundle" --region @REGION@ --only-show-errors
+chmod 0644 "$dl/src.bundle"
 # The code of the repository (xtask, the dependencies' build scripts, Zig) runs as runner only.
 sudo -u runner -H env RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin:@ROOT_PATH@ \
   CARGO_TERM_COLOR=never CONSOLE_DEV_CACHE="$bake/stage" bash -euo pipefail -c '
 cd "$1"
 git init -q src
-git -C src fetch -q "$1/src.bundle" HEAD
+git -C src fetch -q "$2" HEAD
 git -C src -c advice.detachedHead=false checkout -q --detach FETCH_HEAD
 cd src
-shift
+shift 2
 /opt/cargo/bin/cargo fetch --locked
-/opt/cargo/bin/cargo "$@"' build "$bake" @VT_ARGS@
-stop_runner
+/opt/cargo/bin/cargo "$@"' build "$bake" "$dl/src.bundle" @VT_ARGS@
+# No process of runner may change what root copies.
+stop_runner || { echo "processes of runner are left; what it built is not taken"; exit 1; }
 # The developer cache: root's, read-only for runner. Only plain files and directories are taken,
 # and only what a build uses: the static library (`lib/` also holds the shared library and its
 # version links, which nothing here uses), its headers, its stamp.
@@ -1765,9 +1737,16 @@ install_vt() {
   echo "vt: $to, $lib sha256 $(sha256sum "$to/lib/$lib" | cut -d' ' -f1)"
 }
 @VT_INSTALLS@
-rm -rf "$bake"
 chown -R -h root:root @DEV_CACHE@
 chmod -R go-w @DEV_CACHE@
+# runner empties its build directory itself; root removes only the empty directory (rmdir
+# fails if anything is left).
+sudo -u runner -H find "$bake" -mindepth 1 -delete
+rmdir "$bake"
+echo "== runner's home and crontab: reset after the build"
+stop_runner || { echo "processes of runner are left after the build"; exit 1; }
+sudo -u runner -H bash -c 'find "$HOME" -mindepth 1 -delete && cp -a /etc/skel/. "$HOME/"'
+sudo -u runner -H ls -A /home/runner
 echo "== root's PATH (jobs, guard), the guard's markers, the toolchain, the developer cache: owned by root, not writable by runner"
 # Positive controls: a directory runner owns, and runner's own cargo cache, must be found unsafe
 # by the same tests.
@@ -1840,7 +1819,30 @@ function Start-RunnerTask([string]$Name, [string]$Script, [int]$Minutes) {
   Remove-Variable -Name password
   Start-ScheduledTask -TaskName $Name
 }
-@REMOVE_TREE@
+function Invoke-RunnerScript([string]$Name, [string]$Script, [int]$Minutes) {
+  # Runs $Script as console-runner (Start-RunnerTask) and waits until its task has ended.
+  $path = "C:\console\tasks\$Name.ps1"
+  Set-Content -Path $path -Value $Script -Encoding UTF8
+  $since = (Get-Date).AddSeconds(-5)
+  Start-RunnerTask $Name $path $Minutes
+  $deadline = (Get-Date).AddMinutes($Minutes + 1)
+  while ($true) {
+    Start-Sleep -Seconds 2
+    $info = Get-ScheduledTaskInfo -TaskName $Name
+    if ($info.LastRunTime -ge $since -and (Get-ScheduledTask -TaskName $Name).State -ne 'Running') { break }
+    if ((Get-Date) -gt $deadline) { throw "the task $Name of console-runner did not end" }
+  }
+  Unregister-ScheduledTask -TaskName $Name -Confirm:$false
+  Remove-Item -Force -Path $path
+  Write-Output ('task {0}: result 0x{1:X8}' -f $Name, $info.LastTaskResult)
+}
+function Remove-SystemDirectory([string]$Path) {
+  # Deletes a directory only SYSTEM and Administrators can change (the user can create no
+  # entry in it, so nothing in it is a link the user made); never one the user can write.
+  $ErrorActionPreference = 'Continue'
+  & "$system\cmd.exe" /d /c rmdir /s /q $Path 2>&1 | Out-Null
+  if (Test-Entry $Path) { throw "$Path could not be deleted" }
+}
 @STOP_RUNNER@
 @RUN_FILE@
 @NEW_PASSWORD@
@@ -1926,7 +1928,7 @@ if ($users -notcontains "$env:COMPUTERNAME\console-runner") { Add-LocalGroupMemb
 $admins = @(Get-LocalGroupMember -Group 'Administrators' | ForEach-Object { $_.Name })
 if ($admins -contains "$env:COMPUTERNAME\console-runner") { throw 'console-runner must not be an administrator' }
 # C:\r holds the runs' directories; each run grants console-runner Modify on its own two only.
-New-Item -ItemType Directory -Force -Path 'C:\r' | Out-Null
+New-Item -ItemType Directory -Force -Path 'C:\r', 'C:\console\runs' | Out-Null
 Invoke-Native "$system\icacls.exe" @('C:\r', '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', '*S-1-5-32-545:(OI)(CI)RX')
 Write-Output '== console-runner: Log on as a batch job (needed by tasks that run whether or not the user is logged on)'
 $sid = (Get-LocalUser -Name 'console-runner').SID.Value
@@ -1989,27 +1991,33 @@ New-Item -ItemType Directory -Force -Path $devCache | Out-Null
 # Read-only for the builds before anything is put in it: only SYSTEM and Administrators may
 # change what the runs load and link.
 Invoke-Native "$system\icacls.exe" @($devCache, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', '*S-1-5-32-545:(OI)(CI)RX')
+# SYSTEM's files of the build (the bundle; the build's log and status, which SYSTEM reads
+# through the handles it opens now) live in a directory only SYSTEM can change. console-runner
+# builds in a new directory of its own, which SYSTEM never deletes or walks: console-runner
+# deletes it after the copy.
+$bakeFiles = 'C:\console\bake'
 $bake = 'C:\r\bake'
-Stop-Runner
-Remove-Tree $bake
+New-Item -ItemType Directory -Force -Path $bakeFiles | Out-Null
+if (Test-Entry $bake) { throw "$bake exists before the build" }
 New-Item -ItemType Directory -Path $bake | Out-Null
-Invoke-Native 'C:\Program Files\Amazon\AWSCLIV2\aws.exe' @('s3', 'cp', @BUNDLE_URL@, "$bake\src.bundle", '--region', @REGION@, '--only-show-errors')
-# The build's log and status are run files: SYSTEM made them and reads them through its handles.
-$buildLog = Open-RunFile "$bake\build.log"
-$buildExit = Open-RunFile "$bake\exit-code"
+Invoke-Native "$system\icacls.exe" @($bake, '/setowner', 'console-runner') | Out-Null
 Invoke-Native "$system\icacls.exe" @($bake, '/grant', 'console-runner:(OI)(CI)M') | Out-Null
+Invoke-Native 'C:\Program Files\Amazon\AWSCLIV2\aws.exe' @('s3', 'cp', @BUNDLE_URL@, "$bakeFiles\src.bundle", '--region', @REGION@, '--only-show-errors')
+$buildLog = Open-RunFile "$bakeFiles\build.log"
+$buildExit = Open-RunFile "$bakeFiles\exit-code"
 # The code of the repository (xtask, the dependencies' build scripts, Zig) runs as console-runner
 # only.
 $buildScript = @'
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $bake = 'C:\r\bake'
+$files = 'C:\console\bake'
 $env:RUSTUP_HOME = 'C:\rust\rustup'
 $env:CARGO_HOME = 'C:\rust\cargo'
 $env:CARGO_TERM_COLOR = 'never'
 $env:CONSOLE_DEV_CACHE = "$bake\stage"
 $env:Path = 'C:\rust\cargo\bin;C:\Program Files\Git\cmd;' + $env:Path
-$log = New-Object System.IO.StreamWriter("$bake\build.log", $true, (New-Object System.Text.UTF8Encoding $false))
+$log = New-Object System.IO.StreamWriter("$files\build.log", $true, (New-Object System.Text.UTF8Encoding $false))
 $log.AutoFlush = $true
 function Invoke-Step([string]$File, [string[]]$Arguments) {
   $ErrorActionPreference = 'Continue'
@@ -2022,7 +2030,7 @@ try {
   $git = 'C:\Program Files\Git\cmd\git.exe'
   $cargo = 'C:\rust\cargo\bin\cargo.exe'
   Invoke-Step $git @('init', '-q', "$bake\src")
-  Invoke-Step $git @('-C', "$bake\src", '-c', 'core.autocrlf=false', 'fetch', '-q', "$bake\src.bundle", 'HEAD')
+  Invoke-Step $git @('-C', "$bake\src", '-c', 'core.autocrlf=false', 'fetch', '-q', "$files\src.bundle", 'HEAD')
   Invoke-Step $git @('-C', "$bake\src", '-c', 'core.autocrlf=false', '-c', 'advice.detachedHead=false', 'checkout', '-q', '--detach', 'FETCH_HEAD')
   Set-Location -LiteralPath "$bake\src"
   Invoke-Step $cargo @('fetch', '--locked')
@@ -2033,7 +2041,7 @@ try {
   $log.WriteLine("error: $_")
 } finally {
   try {
-    $stream = New-Object System.IO.FileStream("$bake\exit-code", 'Open', 'Write', 'ReadWrite')
+    $stream = New-Object System.IO.FileStream("$files\exit-code", 'Open', 'Write', 'ReadWrite')
     $bytes = [System.Text.Encoding]::ASCII.GetBytes("$code")
     $stream.SetLength(0)
     $stream.Write($bytes, 0, $bytes.Length)
@@ -2076,7 +2084,8 @@ Unregister-ScheduledTask -TaskName 'console-bake-build' -Confirm:$false
 Remove-Item -Force -Path 'C:\console\tasks\bake-build.ps1'
 if ($buildCode -ne '0') { throw "the build as console-runner exited with $buildCode" }
 # No process of console-runner may change what SYSTEM copies.
-Stop-Runner
+$left = @(Stop-Runner)
+if ($left.Count -gt 0) { throw ('processes of console-runner still run; what it built is not taken: ' + (($left | ForEach-Object { $_.ProcessName }) -join ', ')) }
 $stage = "$bake\stage"
 function Copy-Checked([string]$From, [string]$To) {
   # A copy of what console-runner built, into SYSTEM's cache: plain files and directories only;
@@ -2100,19 +2109,36 @@ foreach ($pinned in @CONPTY_FILES@) {
   if ($hash -ne $pinned[1]) { throw "conpty: $to has sha256 $hash, not the pinned $($pinned[1])" }
   Write-Output "conpty: $to sha256 $hash (pinned)"
 }
-# Each library: what a build uses (the library, its headers, its stamp), with the stamp of the
-# pinned inputs.
+# Each library: only what a build uses (the static library, its headers, its stamp), with the
+# stamp of the pinned inputs.
 foreach ($library in @VT_LIBRARIES@) {
   $to = Join-Path $devCache $library[0]
-  Remove-Tree $to
-  foreach ($part in 'lib', 'include', 'console-vt.stamp') { Copy-Checked (Join-Path (Join-Path $stage $library[0]) $part) (Join-Path $to $part) }
+  if (Test-Entry $to) { throw "$to exists before the copy" }
+  foreach ($part in "lib\$($library[2])", 'include', 'console-vt.stamp') { Copy-Checked (Join-Path (Join-Path $stage $library[0]) $part) (Join-Path $to $part) }
   if ((Get-Sha256 "$to\console-vt.stamp") -ne $library[1]) { throw "vt: the stamp of $to is not the stamp of the pinned inputs" }
   $lib = Join-Path $to "lib\$($library[2])"
   if (-not (Test-Path -LiteralPath $lib -PathType Leaf)) { throw "vt: $lib is missing" }
   Write-Output "vt: $to, $($library[2]) sha256 $(Get-Sha256 $lib)"
 }
-Remove-Tree $bake
-if (Test-Entry $bake) { throw "$bake could not be deleted" }
+# console-runner deletes its build directory itself.
+Invoke-RunnerScript 'console-bake-cleanup' '& "$env:SystemRoot\System32\cmd.exe" /d /c rmdir /s /q C:\r\bake' 15
+if (Test-Entry $bake) { throw "console-runner did not delete $bake" }
+Write-Output "ok: console-runner deleted $bake"
+Remove-SystemDirectory $bakeFiles
+Write-Output '== console-runner''s profile: deleted after the build; its next logon makes it anew'
+$left = @(Stop-Runner)
+if ($left.Count -gt 0) { throw ('processes of console-runner still run: ' + (($left | ForEach-Object { $_.ProcessName }) -join ', ')) }
+$deadline = (Get-Date).AddMinutes(3)
+while ($userProfile = Get-CimInstance -ClassName Win32_UserProfile -Filter "SID='$sid'") {
+  try {
+    $userProfile | Remove-CimInstance -ErrorAction Stop
+  } catch {
+    # The profile service may still hold the user's registry for a moment after its last process.
+    if ((Get-Date) -gt $deadline) { throw "console-runner's profile could not be deleted: $_" }
+    Start-Sleep -Seconds 5
+  }
+}
+Write-Output 'ok: console-runner''s profile is gone'
 Write-Output '== input methods and keyboard layouts (Spike I): part of Windows; each must be registered'
 $inputMethods = @INPUT_METHODS@
 foreach ($pair in $inputMethods) {
@@ -2128,30 +2154,26 @@ Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies
 # restarted.
 New-Item -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Reliability' -Force | Out-Null
 Set-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Reliability' -Name 'ShutdownReasonOn' -Value 0 -Type DWord
-Write-Output '== console-runner check (password task, run level Limited, like every run): identity, the user settings of the image, and what a run may not do'
-$checkDir = 'C:\r\check'
-$canary = 'C:\console\canary'
-Remove-Tree $checkDir
-Remove-Tree $canary
-New-Item -ItemType Directory -Force -Path $checkDir, $canary | Out-Null
-# A run's output directory: owned by SYSTEM, console-runner may change what is in it, and
-# job.log is a run file SYSTEM made and reads through its own handle.
-$runFile = Open-RunFile "$checkDir\job.log"
-Invoke-Native "$system\icacls.exe" @($checkDir, '/grant', 'console-runner:(OI)(CI)M') | Out-Null
-# A directory of SYSTEM's that a run points junctions at; deleting the run's trees must not
-# touch it.
-Set-Content -Path "$canary\keep.txt" -Value 'canary'
-# Owned by SYSTEM, not Administrators: a cleanup that followed a junction and took ownership
-# would show in the owner.
-foreach ($item in $canary, "$canary\keep.txt") { Invoke-Native "$system\icacls.exe" @($item, '/setowner', '*S-1-5-18') | Out-Null }
-$canaryBefore = (Get-Acl -LiteralPath $canary).Sddl + ' | ' + (Get-Acl -LiteralPath "$canary\keep.txt").Sddl
-$checkScript = @'
+# The reports of console-runner's tasks below are run files in a directory of SYSTEM's: SYSTEM
+# reads them through its handles.
+$checkFiles = 'C:\console\check'
+New-Item -ItemType Directory -Force -Path $checkFiles | Out-Null
+$reportFile = Open-RunFile "$checkFiles\report.txt"
+$reportAt = 0
+function Read-Report {
+  # The lines console-runner added to its report since the last read.
+  $bytes = Read-RunFile $reportFile $script:reportAt
+  $script:reportAt += $bytes.Length
+  $lines = @([System.Text.Encoding]::UTF8.GetString($bytes) -split "`r?`n" | Where-Object { $_ })
+  $lines
+  return
+}
+Write-Output '== console-runner''s settings (its first logon with the new profile): the input methods, a desktop fit for GUI tests'
+$settingsScript = @'
 $ErrorActionPreference = 'Continue'
 $system = "$env:SystemRoot\System32"
-$dir = 'C:\r\check'
-$report = "$dir\check.txt"
-function Note([string]$Text) { Add-Content -LiteralPath $report -Value $Text -Encoding UTF8 }
-& "$system\whoami.exe" /user /groups | Out-File -LiteralPath $report -Encoding utf8
+function Note([string]$Text) { [System.IO.File]::AppendAllText('C:\console\check\report.txt', "$Text`n") }
+foreach ($line in @(& "$system\whoami.exe" /user /groups)) { Note "$line" }
 Note "profile: $env:USERPROFILE"
 # Input methods and keyboard layouts (Spike I). English (US) stays first: the display language.
 $languages = New-WinUserLanguageList -Language 'en-US'
@@ -2178,70 +2200,9 @@ Set-ItemProperty -Path 'HKCU:\Console\%%Startup' -Name 'DelegationTerminal' -Val
 $desktop = Get-ItemProperty -Path 'HKCU:\Control Panel\Desktop'
 $console = Get-ItemProperty -Path 'HKCU:\Console\%%Startup'
 Note ('desktop: ScreenSaveActive {0}, ForegroundLockTimeout {1}, console host {2}' -f $desktop.ScreenSaveActive, $desktop.ForegroundLockTimeout, ($console.DelegationConsole -eq $conhost -and $console.DelegationTerminal -eq $conhost))
-# What a run may do to a file SYSTEM reads: write to it, nothing else.
-$runFile = "$dir\job.log"
-try { [System.IO.File]::AppendAllText($runFile, "appended by console-runner`n"); Note 'run file: append allowed' } catch { Note "run file: append refused: $_" }
-try { Remove-Item -LiteralPath $runFile -Force -ErrorAction Stop; Note 'run file: delete ALLOWED' } catch { Note 'run file: delete refused' }
-try { Rename-Item -LiteralPath $runFile -NewName 'moved.log' -ErrorAction Stop; Note 'run file: rename ALLOWED' } catch { Note 'run file: rename refused' }
-& "$system\icacls.exe" $runFile /grant 'console-runner:(F)' 2>&1 | Out-Null
-if ($LASTEXITCODE -eq 0) { Note 'run file: permission change ALLOWED' } else { Note 'run file: permission change refused' }
-& "$system\icacls.exe" $dir /grant 'console-runner:(OI)(CI)(F)' 2>&1 | Out-Null
-if ($LASTEXITCODE -eq 0) { Note 'run directory: permission change ALLOWED' } else { Note 'run directory: permission change refused' }
-# What a run may do to the toolchain: add to cargo's caches; nothing to what every run
-# executes or reads.
-try { [System.IO.File]::WriteAllText('C:\rust\cargo\registry\console-check.txt', 'x'); Remove-Item -LiteralPath 'C:\rust\cargo\registry\console-check.txt' -Force; Note 'toolchain: cargo cache writable' } catch { Note "toolchain: cargo cache not writable: $_" }
-foreach ($target in 'C:\rust\cargo\bin\cargo.exe', 'C:\rust\cargo\config.toml', 'C:\rust\cargo\config', 'C:\rust\rustup\settings.toml', 'C:\rust\cargo\bin') {
-  try { Rename-Item -LiteralPath $target -NewName 'moved' -ErrorAction Stop; Note "toolchain: rename of $target ALLOWED" } catch { Note "toolchain: rename of $target refused" }
-}
-foreach ($target in 'C:\rust\cargo\bin\cargo.exe', 'C:\rust\cargo\config.toml', 'C:\rust\cargo\config', 'C:\rust\rustup\settings.toml') {
-  try { [System.IO.File]::AppendAllText($target, ' '); Note "toolchain: write to $target ALLOWED" } catch { Note "toolchain: write to $target refused" }
-}
-foreach ($target in 'C:\.cargo\config.toml', 'C:\rust\cargo\bin\cargo-console-check.exe', 'C:\rust\rustup\console-check.txt') {
-  try { [System.IO.File]::WriteAllText($target, ''); Note "toolchain: create $target ALLOWED" } catch { Note "toolchain: create $target refused" }
-}
-# A tree that locks SYSTEM out, with a junction to a directory of SYSTEM's.
-$tree = "$dir\locked"
-New-Item -ItemType Directory -Force -Path "$tree\sub" | Out-Null
-Set-Content -LiteralPath "$tree\sub\locked.txt" -Value 'locked'
-& "$system\cmd.exe" /d /c mklink /j "$tree\sub\link" 'C:\console\canary' 2>&1 | Out-Null
-& "$system\icacls.exe" "$tree\sub\locked.txt" /inheritance:r /grant:r 'console-runner:(F)' 2>&1 | Out-Null
-& "$system\icacls.exe" "$tree\sub" /inheritance:r /grant:r 'console-runner:(OI)(CI)(F)' 2>&1 | Out-Null
-& "$system\icacls.exe" $tree /inheritance:r /grant:r 'console-runner:(OI)(CI)(F)' 2>&1 | Out-Null
-Note ('locked tree: junction {0}' -f (Test-Path -LiteralPath "$tree\sub\link\keep.txt"))
-# The root of a run's tree turned into a junction to a directory of SYSTEM's.
-& "$system\cmd.exe" /d /c mklink /j "$dir\root-link" 'C:\console\canary' 2>&1 | Out-Null
-Note ('root link: junction {0}' -f (Test-Path -LiteralPath "$dir\root-link\keep.txt"))
-# A process that outlives this task and holds a file in a tree open (no sharing), so that the
-# tree cannot be deleted while it runs; and a scheduled task of the user's own, if Windows lets
-# it register one.
-New-Item -ItemType Directory -Force -Path "$dir\held" | Out-Null
-$holder = Start-Process -FilePath "$system\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', "`$held = [System.IO.File]::Open('$dir\held\open.txt', 'OpenOrCreate', 'ReadWrite', 'None'); Start-Sleep -Seconds 900") -WindowStyle Hidden -PassThru
-$deadline = (Get-Date).AddSeconds(30)
-while (-not (Test-Path -LiteralPath "$dir\held\open.txt") -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }
-Note ('leftover process: {0}, holds a file {1}' -f $holder.Id, (Test-Path -LiteralPath "$dir\held\open.txt"))
-try {
-  Register-ScheduledTask -TaskName 'console-runner-own' -Action (New-ScheduledTaskAction -Execute "$system\cmd.exe" -Argument '/d /c exit 0') -Trigger (New-ScheduledTaskTrigger -Once -At (Get-Date).AddHours(1)) -ErrorAction Stop | Out-Null
-  Note 'own task: registered'
-} catch {
-  Note "own task: refused ($($_.Exception.Message))"
-}
-Note 'check: done'
 '@
-Set-Content -Path 'C:\console\tasks\check.ps1' -Value $checkScript -Encoding UTF8
-Start-RunnerTask 'console-run-check' 'C:\console\tasks\check.ps1' 10
-$deadline = (Get-Date).AddMinutes(5)
-while (-not ((Test-Path -LiteralPath "$checkDir\check.txt") -and (Select-String -LiteralPath "$checkDir\check.txt" -Pattern 'check: done' -SimpleMatch -Quiet))) {
-  if ((Get-Date) -gt $deadline) {
-    throw ('the console-runner check did not finish; task result 0x{0:X8}' -f (Get-ScheduledTaskInfo -TaskName 'console-run-check').LastTaskResult)
-  }
-  Start-Sleep -Seconds 2
-}
-# The task's script is done; the process it left running may keep the task listed as running.
-# Stop-Runner removes the task below, after the control that the process outlived it.
-$deadline = (Get-Date).AddSeconds(30)
-while ((Get-ScheduledTask -TaskName 'console-run-check').State -eq 'Running' -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
-Write-Output ('check task: {0}' -f (Get-ScheduledTask -TaskName 'console-run-check').State)
-$report = @(Get-Content -Path "$checkDir\check.txt")
+Invoke-RunnerScript 'console-runner-settings' $settingsScript 10
+$report = @(Read-Report)
 $report
 function Test-Report([string]$Line, [string]$Failure) {
   if (-not ($report -contains $Line)) { throw $Failure }
@@ -2256,52 +2217,100 @@ foreach ($pair in $inputMethods) {
 }
 Write-Output 'ok: the input methods and keyboard layouts are in console-runner''s language list'
 Test-Report 'desktop: ScreenSaveActive 0, ForegroundLockTimeout 0, console host True' 'the desktop settings of console-runner did not take'
+Write-Output '== console-runner''s saved and volatile environment (HKCU\Environment, HKCU\Volatile Environment): SYSTEM''s, read-only for console-runner'
+# Windows builds the environment of every process of a logon from these two keys of the user's
+# registry; a run that could write them could reach the processes of later runs before the job
+# replaces the environment (COR_PROFILER, for example).
+$left = @(Stop-Runner)
+if ($left.Count -gt 0) { throw ('processes of console-runner still run: ' + (($left | ForEach-Object { $_.ProcessName }) -join ', ')) }
+$runnerHome = (Get-ItemProperty -LiteralPath "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid").ProfileImagePath
+$hive = "Registry::HKEY_USERS\$sid"
+$loaded = $false
+if (-not (Test-Path -LiteralPath $hive)) {
+  Invoke-Native "$system\reg.exe" @('load', 'HKU\console-runner-bake', "$runnerHome\NTUSER.DAT") | Out-Null
+  $hive = 'Registry::HKEY_USERS\console-runner-bake'
+  $loaded = $true
+}
+try {
+  foreach ($name in 'Environment', 'Volatile Environment') {
+    $key = "$hive\$name"
+    if (-not (Test-Path -LiteralPath $key)) { New-Item -Path $key -Force | Out-Null }
+    $acl = New-Object System.Security.AccessControl.RegistrySecurity
+    $acl.SetOwner((New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-18'))
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($grant in @(@('S-1-5-18', 'FullControl'), @('S-1-5-32-544', 'FullControl'), @($sid, 'ReadKey'))) {
+      $acl.AddAccessRule((New-Object System.Security.AccessControl.RegistryAccessRule((New-Object System.Security.Principal.SecurityIdentifier $grant[0]), [System.Security.AccessControl.RegistryRights]$grant[1], 'ContainerInherit', 'None', 'Allow')))
+    }
+    Set-Acl -LiteralPath $key -AclObject $acl
+    Write-Output ('{0}: {1}' -f $name, (Get-Acl -LiteralPath $key).Sddl)
+  }
+} finally {
+  if ($loaded) {
+    [GC]::Collect()
+    [GC]::WaitForPendingFinalizers()
+    Invoke-Native "$system\reg.exe" @('unload', 'HKU\console-runner-bake') | Out-Null
+  }
+}
+Write-Output '== console-runner check (password task, run level Limited, like every run): what a run may not do'
+# A file SYSTEM reads, as each run has two: console-runner may write to it, nothing else.
+$runFile = Open-RunFile "$checkFiles\job.log"
+$checkScript = @'
+$ErrorActionPreference = 'Continue'
+$system = "$env:SystemRoot\System32"
+function Note([string]$Text) { [System.IO.File]::AppendAllText('C:\console\check\report.txt', "$Text`n") }
+# What a run may do to a file SYSTEM reads: write to it, nothing else; nothing to the directory.
+$runFile = 'C:\console\check\job.log'
+try { [System.IO.File]::AppendAllText($runFile, "appended by console-runner`n"); Note 'run file: append allowed' } catch { Note "run file: append refused: $_" }
+try { Remove-Item -LiteralPath $runFile -Force -ErrorAction Stop; Note 'run file: delete ALLOWED' } catch { Note 'run file: delete refused' }
+try { Rename-Item -LiteralPath $runFile -NewName 'moved.log' -ErrorAction Stop; Note 'run file: rename ALLOWED' } catch { Note 'run file: rename refused' }
+& "$system\icacls.exe" $runFile /grant 'console-runner:(F)' 2>&1 | Out-Null
+if ($LASTEXITCODE -eq 0) { Note 'run file: permission change ALLOWED' } else { Note 'run file: permission change refused' }
+& "$system\icacls.exe" 'C:\console\check' /grant 'console-runner:(OI)(CI)(F)' 2>&1 | Out-Null
+if ($LASTEXITCODE -eq 0) { Note 'run directory: permission change ALLOWED' } else { Note 'run directory: permission change refused' }
+try { [System.IO.File]::WriteAllText('C:\console\check\planted.txt', 'x'); Note 'run directory: create ALLOWED' } catch { Note 'run directory: create refused' }
+# What a run may do to the toolchain: add to cargo's caches; nothing to what every run
+# executes or reads.
+try { [System.IO.File]::WriteAllText('C:\rust\cargo\registry\console-check.txt', 'x'); Remove-Item -LiteralPath 'C:\rust\cargo\registry\console-check.txt' -Force; Note 'toolchain: cargo cache writable' } catch { Note "toolchain: cargo cache not writable: $_" }
+foreach ($target in 'C:\rust\cargo\bin\cargo.exe', 'C:\rust\cargo\config.toml', 'C:\rust\cargo\config', 'C:\rust\rustup\settings.toml', 'C:\rust\cargo\bin') {
+  try { Rename-Item -LiteralPath $target -NewName 'moved' -ErrorAction Stop; Note "toolchain: rename of $target ALLOWED" } catch { Note "toolchain: rename of $target refused" }
+}
+foreach ($target in 'C:\rust\cargo\bin\cargo.exe', 'C:\rust\cargo\config.toml', 'C:\rust\cargo\config', 'C:\rust\rustup\settings.toml') {
+  try { [System.IO.File]::AppendAllText($target, ' '); Note "toolchain: write to $target ALLOWED" } catch { Note "toolchain: write to $target refused" }
+}
+foreach ($target in 'C:\.cargo\config.toml', 'C:\rust\cargo\bin\cargo-console-check.exe', 'C:\rust\rustup\console-check.txt') {
+  try { [System.IO.File]::WriteAllText($target, ''); Note "toolchain: create $target ALLOWED" } catch { Note "toolchain: create $target refused" }
+}
+# What a run may do to the environment of later logons: nothing.
+foreach ($key in 'HKCU:\Environment', 'HKCU:\Volatile Environment') {
+  try { Set-ItemProperty -LiteralPath $key -Name 'ConsoleCheck' -Value 'x' -ErrorAction Stop; Note "environment: write to $key ALLOWED" } catch { Note "environment: write to $key refused" }
+  try { $acl = Get-Acl -LiteralPath $key; $acl.SetAccessRuleProtection($false, $true); Set-Acl -LiteralPath $key -AclObject $acl -ErrorAction Stop; Note "environment: permission change of $key ALLOWED" } catch { Note "environment: permission change of $key refused" }
+  try { Remove-Item -LiteralPath $key -Recurse -Force -ErrorAction Stop; Note "environment: delete of $key ALLOWED" } catch { Note "environment: delete of $key refused" }
+}
+Note "environment: PSModulePath $env:PSModulePath"
+'@
+Invoke-RunnerScript 'console-run-check' $checkScript 10
+$report = @(Read-Report)
+$report
 Test-Report 'run file: append allowed' 'console-runner cannot write a run file'
 Test-Report 'run file: delete refused' 'console-runner can delete a run file'
 Test-Report 'run file: rename refused' 'console-runner can rename a run file'
 Test-Report 'run file: permission change refused' 'console-runner can change the permissions of a run file'
-Test-Report 'run directory: permission change refused' 'console-runner can change the permissions of the output directory'
+Test-Report 'run directory: permission change refused' 'console-runner can change the permissions of the directory of the run files'
+Test-Report 'run directory: create refused' 'console-runner can create a file next to the run files'
 Test-Report 'toolchain: cargo cache writable' 'console-runner cannot write the cargo cache'
 if ($report -match '^toolchain: .* ALLOWED$') { throw ('console-runner can change the toolchain: ' + (@($report -match '^toolchain: .* ALLOWED$') -join '; ')) }
 Write-Output ('ok: console-runner can neither rename, write, nor add to what runs execute and read ({0} attempts refused)' -f @($report -match '^toolchain: .* refused$').Count)
+if ($report -match '^environment: .* ALLOWED$') { throw ('console-runner can change its saved or volatile environment: ' + (@($report -match '^environment: .* ALLOWED$') -join '; ')) }
+if (@($report -match '^environment: .* refused$').Count -ne 6) { throw 'the environment check did not run in full' }
+Write-Output 'ok: console-runner can neither write, re-permission, nor delete its saved and volatile environment (6 attempts refused)'
 $text = [System.Text.Encoding]::UTF8.GetString((Read-RunFile $runFile 0))
 $runFile.Dispose()
+$reportFile.Dispose()
 if (-not $text.Contains('appended by console-runner')) { throw 'SYSTEM does not read what console-runner wrote to its run file' }
 Write-Output 'ok: SYSTEM reads the run file through its handle'
-Test-Report 'locked tree: junction True' 'the locked tree with its junction was not made'
-Test-Report 'root link: junction True' 'the junction at the root of a tree was not made'
-# Controls: the run did lock SYSTEM out of its tree (SYSTEM cannot list it), and a process of
-# console-runner outlived its task, holding a file of a tree open.
-$listed = $true
-try { $null = Get-ChildItem -LiteralPath "$checkDir\locked" -Force -ErrorAction Stop } catch { $listed = $false }
-if ($listed) { throw 'the locked tree did not lock SYSTEM out; the cleanup check proves nothing' }
-Write-Output 'control: SYSTEM cannot list the locked tree'
-$leftover = @(Get-Process -IncludeUserName -ErrorAction SilentlyContinue | Where-Object { $_.UserName -like '*\console-runner' })
-if ($leftover.Count -eq 0 -or -not ($report -match '^leftover process: \d+, holds a file True$')) { throw 'no process of console-runner outlived the check task; the kill check proves nothing' }
-Write-Output "control: $($leftover.Count) process(es) of console-runner outlived the check task, one holding a file"
-Stop-Runner
-if (@(Get-Process -IncludeUserName -ErrorAction SilentlyContinue | Where-Object { $_.UserName -like '*\console-runner' }).Count -gt 0) { throw 'processes of console-runner survived Stop-Runner' }
-if (Get-ScheduledTask -TaskName 'console-run-check' -ErrorAction SilentlyContinue) { throw 'the check task of console-runner survived Stop-Runner' }
-Write-Output 'ok: no process and no scheduled task of console-runner is left'
-if ($report -contains 'own task: registered') {
-  if (Get-ScheduledTask -TaskName 'console-runner-own' -ErrorAction SilentlyContinue) { throw 'the scheduled task console-runner made survived Stop-Runner' }
-  Write-Output 'ok: the scheduled task console-runner made is gone'
-} else {
-  Write-Output (@($report -match '^own task: ') -join '')
-}
-Remove-Tree "$checkDir\held"
-if (Test-Entry "$checkDir\held") { throw 'SYSTEM could not delete the tree the leftover process held' }
-Write-Output 'ok: SYSTEM deleted the tree the leftover process held'
-Remove-Tree "$checkDir\locked"
-if (Test-Entry "$checkDir\locked") { throw 'SYSTEM could not delete a tree that locks it out' }
-Remove-Tree "$checkDir\root-link"
-if (Test-Entry "$checkDir\root-link") { throw 'SYSTEM could not delete a junction at the root of a tree' }
-$canaryAfter = (Get-Acl -LiteralPath $canary).Sddl + ' | ' + (Get-Acl -LiteralPath "$canary\keep.txt").Sddl
-if (-not (Test-Path -LiteralPath "$canary\keep.txt") -or $canaryAfter -ne $canaryBefore) { throw "a cleanup followed a junction: $canaryBefore became $canaryAfter" }
-Write-Output 'ok: SYSTEM deleted the locked tree and a junction at the root of a tree, and followed neither junction'
-Remove-Tree $checkDir
-Remove-Tree $canary
-Remove-Item -Force -Path 'C:\console\tasks\check.ps1'
+$left = @(Stop-Runner)
+if ($left.Count -gt 0) { throw ('processes of console-runner still run: ' + (($left | ForEach-Object { $_.ProcessName }) -join ', ')) }
+Remove-SystemDirectory $checkFiles
 Write-Output '== nothing SYSTEM runs, reads, or finds by name, no pinned library, and nothing of the toolchain is owned or writable by console-runner'
 # The SIDs in console-runner's tokens (batch logon and desktop session): the user and its groups.
 $tokenSids = @($sid, 'S-1-1-0', 'S-1-5-32-545', 'S-1-5-3', 'S-1-5-4', 'S-1-5-11', 'S-1-5-15', 'S-1-5-113', 'S-1-5-64-10', 'S-1-2-0', 'S-1-2-1')
@@ -2341,21 +2350,22 @@ function Find-Writable([string]$Root) {
   return $found
 }
 # Positive controls: console-runner's cargo cache is meant to be writable by it, and a directory
-# it owns (with no more than read access) is unsafe too; the checks must say so for both.
+# it owns (with no more than read access) is unsafe too; the checks must say so for both. (The
+# control directory is SYSTEM's own and empty; no process of console-runner has seen it.)
 $cargoCache = 'C:\rust\cargo\registry'
 if (-not (Test-Writable $cargoCache)) { throw "the writability check does not detect console-runner's access to $cargoCache" }
 if (@(Find-Writable $cargoCache).Count -eq 0) { throw "the recursive check does not detect console-runner's access to $cargoCache" }
 Write-Output "control: $cargoCache (console-runner's cargo cache, as intended) is detected"
-$owned = 'C:\r\owned'
+$owned = 'C:\console\owned'
 New-Item -ItemType Directory -Force -Path $owned | Out-Null
 Invoke-Native "$system\icacls.exe" @($owned, '/setowner', 'console-runner') | Out-Null
 $detected = Test-Writable $owned
-Remove-Tree $owned
+[System.IO.Directory]::Delete($owned)
 if (-not $detected) { throw "the writability check does not detect a directory owned by console-runner" }
 Write-Output 'control: a directory owned by console-runner (read access only) is detected'
 $unsafe = @()
 $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine') -split ';' | Where-Object { $_.Trim() }
-foreach ($entry in @($machinePath) + @('C:\console', 'C:\console\tasks', 'C:\console\active', 'C:\r', 'C:\rust')) {
+foreach ($entry in @($machinePath) + @('C:\console', 'C:\console\tasks', 'C:\console\active', 'C:\console\runs', 'C:\r', 'C:\rust')) {
   $dir = [Environment]::ExpandEnvironmentVariables($entry.Trim()).TrimEnd('\')
   if (Test-Writable $dir) { $unsafe += $dir; Write-Output "unsafe: $dir" } else { Write-Output "ok: $dir" }
 }
@@ -2367,7 +2377,7 @@ if (($machinePath | ForEach-Object { $_.Trim().TrimEnd('\') }) -contains $cargoB
 if ($unsafe.Count -gt 0) { throw ('owned or writable by console-runner or its groups: ' + ($unsafe -join ', ')) }
 Write-Output '== EC2Launch reset (user data runs again on instances launched from the image)'
 Invoke-Native "$env:ProgramFiles\Amazon\EC2Launch\EC2Launch.exe" @('reset', '-c')
-Remove-Tree $dl
+Remove-SystemDirectory $dl
 Remove-Item -Force -Path 'C:\console\active\bake'
 Set-Content -Path 'C:\console\last-activity' -Value 'bake'
 Write-VolumeCache -DriveLetter C
@@ -2506,7 +2516,7 @@ mod tests {
         let body = script.split("$body = @'\n").nth(1).unwrap().split("\n'@\n").next().unwrap();
         assert!(body.contains("$desktop = $true\n"));
         assert!(body.contains(&format!(
-            ".AddArgument(\"$out\\screenshots\").AddArgument({SCREENSHOT_EVERY_SECS}).AddArgument({SCREENSHOT_MAX})"
+            ".AddArgument(\"$results\\screenshots\").AddArgument({SCREENSHOT_EVERY_SECS}).AddArgument({SCREENSHOT_MAX})"
         )));
         assert!(
             body.contains("$graphics.CopyFromScreen($area.Left, $area.Top, 0, 0, $bitmap.Size)")
@@ -2934,6 +2944,7 @@ mod tests {
             ("bake.ps1", windows_bake.clone()),
             ("bake-build.ps1", here_string(&windows_bake, "buildScript").to_string()),
             ("bake-check.ps1", here_string(&windows_bake, "checkScript").to_string()),
+            ("bake-settings.ps1", here_string(&windows_bake, "settingsScript").to_string()),
         ];
         for (name, text) in scripts {
             let path = dir.path().join(name);
@@ -2961,8 +2972,10 @@ mod tests {
         assert!(script.contains("\nas_user=(sudo -u runner -H)\n"));
         assert!(script.contains("\ncargo_args=('nextest' 'run' '-E' 'test(it'\\''s)')\n"));
         assert!(script.contains("\n\"${as_user[@]}\" id\n"));
-        assert!(script.contains("chown -R runner:runner \"$work\""));
-        assert!(script.contains("work='/var/console/work'"));
+        assert!(script.contains(
+            "if [ \"${#as_user[@]}\" -gt 0 ]; then chown runner:runner \"$work\" || exit; fi"
+        ));
+        assert!(script.contains("runs=/var/console/runs\nwork=\"$runs/$run\""));
         assert!(script.contains("SCCACHE_S3_KEY_PREFIX='cache/linux-arm64/'"));
         assert!(script.contains("SCCACHE_SERVER_PORT=4226"));
         assert!(script.contains("--recursive --no-follow-symlinks"));
@@ -3018,8 +3031,8 @@ mod tests {
     fn the_windows_job_starts_a_limited_password_task_for_the_standard_user() {
         let script = windows_job(false, &["nextest", "run", "-p", "console-domain"]);
         no_placeholder_left(&script);
-        assert!(script.contains("$work = 'C:\\r\\work'"));
-        assert!(script.contains("$out = 'C:\\r\\out-r1'"));
+        assert!(script.contains("$runDir = 'C:\\r\\r1'"));
+        assert!(script.contains("$files = 'C:\\console\\runs\\r1'"));
         assert!(script.contains("$asSystem = $false\n"));
         assert!(
             script.contains("-User 'console-runner' -Password $password -RunLevel Limited -Force")
@@ -3053,7 +3066,7 @@ mod tests {
     }
 
     #[test]
-    fn the_windows_job_unregisters_its_task_and_never_follows_links() {
+    fn the_windows_job_unregisters_its_task_and_the_user_uploads_the_results() {
         let script = windows_job(false, &["check"]);
         // The wrapper's finally block is the last one in the script.
         let cleanup = script.rsplit("} finally {\n  $ErrorActionPreference = 'Continue'").next();
@@ -3061,8 +3074,6 @@ mod tests {
         assert!(cleanup.contains("Stop-ScheduledTask -TaskName $taskName"));
         assert!(cleanup.contains("Unregister-ScheduledTask -TaskName $taskName -Confirm:$false"));
         assert!(cleanup.contains("Write-Output \"== task $taskName unregistered\""));
-        assert!(script.contains("& \"$system\\cmd.exe\" /d /c rmdir /s /q $Path"));
-        assert!(!script.contains("Remove-Item -Recurse"), "Remove-Item can follow junctions");
         assert!(script.contains("if ($code -eq 3010) {"));
         // A merged stderr line is printed as its text, never as a raw error record (an empty one
         // would print as "System.Management.Automation.RemoteException").
@@ -3071,15 +3082,26 @@ mod tests {
             assert!(!text.contains("ForEach-Object { \"$_\" }"));
             assert!(!text.contains("ForEach-Object { $log.WriteLine(\"$_\") }"));
         }
-        // Results are collected and uploaded by the user's own task, not by SYSTEM.
+        // The results, the log and the status included, are uploaded by the user's own task;
+        // SYSTEM uploads nothing.
         let body = script.split("$body = @'\n").nth(1).unwrap().split("\n'@\n").next().unwrap();
         assert!(body.contains("Copy-Results 'nextest' 'junit.xml'"));
-        assert!(body.contains("--recursive --no-follow-symlinks"));
-        // The log is closed before the upload reads it (the CLI cannot read an open file).
-        let close = body.find(
-            "  $log.Close()\n  $global:LASTEXITCODE = 1\n  $uploadOutput = & $aws s3 cp $out",
+        assert!(body.contains(
+            "@('s3', 'cp', $results, \"s3://$bucket/results/$run/\", '--recursive', '--no-follow-symlinks', '--only-show-errors')"
+        ));
+        assert!(
+            body.contains(
+                "@('s3', 'cp', \"$files\\job.log\", \"s3://$bucket/results/$run/job.log\""
+            )
         );
-        assert!(close.is_some(), "the log must be closed right before the upload");
+        assert!(body.contains(
+            "@('s3', 'cp', \"$files\\exit-code\", \"s3://$bucket/results/$run/exit-code\""
+        ));
+        // The log is closed before the upload reads it (the CLI cannot read an open file).
+        assert!(
+            body.find("  $log.Close()\n").unwrap()
+                < body.find("$uploadOutput += & $aws @upload").unwrap()
+        );
         let wrapper = script.replace(body, "");
         assert!(!wrapper.contains("Copy-Results") && !wrapper.contains("s3"));
     }
@@ -3103,15 +3125,19 @@ mod tests {
         }
         // Task scripts live where only SYSTEM and Administrators can write.
         assert!(wrapper.contains("$taskScript = 'C:\\console\\tasks\\task.ps1'"));
-        // console-runner may modify this run's two directories, and nothing else; it owns the
-        // working directory only, never the output directory with the files SYSTEM reads.
-        assert!(
-            wrapper.contains("& \"$system\\icacls.exe\" $dir /grant 'console-runner:(OI)(CI)M'")
+        // console-runner gets the run's new directory while it is empty, and nothing else.
+        let made = wrapper.find("New-Item -ItemType Directory -Path $runDir | Out-Null").unwrap();
+        let owner =
+            wrapper.find("& \"$system\\icacls.exe\" $runDir /setowner 'console-runner'").unwrap();
+        let grant = wrapper
+            .find("& \"$system\\icacls.exe\" $runDir /grant 'console-runner:(OI)(CI)M'")
+            .unwrap();
+        let task = wrapper.find("Start-ScheduledTask -TaskName $taskName").unwrap();
+        assert!(made < owner && owner < grant && grant < task);
+        assert_eq!(
+            wrapper.matches("icacls.exe").count(),
+            2 + PS_RUN_FILE.matches("icacls.exe").count()
         );
-        assert!(wrapper.contains("foreach ($dir in @($work, $out)) {"));
-        assert!(wrapper.contains("& \"$system\\icacls.exe\" $work /setowner 'console-runner'"));
-        assert_eq!(wrapper.matches("/setowner").count(), 2, "one call and its error message");
-        assert!(!wrapper.contains("$out /setowner") && !wrapper.contains("$dir /setowner"));
     }
 
     #[test]
@@ -3119,9 +3145,11 @@ mod tests {
         let script = windows_job(false, &["check"]);
         let body = script.split("$body = @'\n").nth(1).unwrap().split("\n'@\n").next().unwrap();
         let wrapper = script.replace(body, "");
-        // Made by SYSTEM, opened, and only then is the runner given access to the directory.
-        let log = wrapper.find("$logFile = Open-RunFile (Join-Path $out 'job.log')").unwrap();
-        let exit = wrapper.find("$exitFile = Open-RunFile (Join-Path $out 'exit-code')").unwrap();
+        // Made by SYSTEM in a directory of its own, opened, and only then does the user get the
+        // run's directory.
+        assert!(script.contains("$files = 'C:\\console\\runs\\r1'"));
+        let log = wrapper.find("$logFile = Open-RunFile (Join-Path $files 'job.log')").unwrap();
+        let exit = wrapper.find("$exitFile = Open-RunFile (Join-Path $files 'exit-code')").unwrap();
         let grant = wrapper.find("/grant 'console-runner:(OI)(CI)M'").unwrap();
         assert!(log < grant && exit < grant);
         // The runner may read and write them; not delete, rename, re-permission, or own them.
@@ -3136,26 +3164,24 @@ mod tests {
         // Every read goes through those handles; nothing of the run is opened by name.
         assert!(wrapper.contains("$bytes = Read-RunFile $logFile $script:position"));
         assert!(wrapper.contains("Read-RunFile $exitFile 0"));
-        for by_name in [
-            "Get-Content -LiteralPath $exitFile",
-            "Get-Content -LiteralPath $log",
-            "Test-Path $exitFile",
-        ] {
-            assert!(!wrapper.contains(by_name), "{by_name}");
+        for by_name in ["Get-Content", "Test-Path $exitFile", "Select-String"] {
+            assert!(!wrapper.replace(PS_STOP_RUNNER, "").contains(by_name), "{by_name}");
         }
         // The user's part writes the exit code into the file as it is, sharing it with SYSTEM's
         // handle (re-creating it, as Set-Content does, fails while SYSTEM holds it).
         assert!(body.contains(
-            "New-Object System.IO.FileStream(\"$out\\exit-code\", 'Open', 'Write', 'ReadWrite')"
+            "New-Object System.IO.FileStream(\"$files\\exit-code\", 'Open', 'Write', 'ReadWrite')"
         ));
-        assert!(!body.contains("Set-Content -Path \"$out\\exit-code\""));
         assert!(body.contains("$log.WriteLine(\"error: writing exit-code: $_\")"));
-        // The handles are closed before the tree is deleted.
+        // At the end SYSTEM closes its handles and deletes only its own two files.
         let cleanup = wrapper.rsplit("} finally {\n  $ErrorActionPreference = 'Continue'").next();
         let cleanup = cleanup.unwrap();
-        assert!(
-            cleanup.find("$logFile.Dispose()").unwrap() < cleanup.find("Remove-Tree $out").unwrap()
-        );
+        let closed = cleanup.find("$logFile.Dispose()").unwrap();
+        let deleted = cleanup
+            .find("foreach ($name in 'job.log', 'exit-code') { try { [System.IO.File]::Delete((Join-Path $files $name)) } catch { } }")
+            .unwrap();
+        assert!(closed < deleted);
+        assert!(cleanup.contains("try { [System.IO.Directory]::Delete($files) } catch { }"));
     }
 
     #[test]
@@ -3174,109 +3200,91 @@ mod tests {
     }
 
     #[test]
-    fn system_takes_a_locked_tree_back_without_following_links() {
-        let tree = PS_REMOVE_TREE;
-        let code: Vec<&str> =
-            tree.lines().filter(|line| !line.trim_start().starts_with('#')).collect();
-        // A link at the root is deleted as a link (rmdir without /s), never walked.
-        let root = tree.find("  if ($attributes -band $isLink) {\n").unwrap();
-        let unlink = tree.find("& \"$system\\cmd.exe\" /d /c rmdir /q $Path 2>&1").unwrap();
-        let walk = tree.find("& \"$system\\cmd.exe\" /d /c rmdir /s /q $Path 2>&1").unwrap();
-        assert!(root < unlink && unlink < walk);
-        assert!(
-            tree.contains("try { return [IO.File]::GetAttributes($Entry) } catch { return $null }")
-        );
-        // Never the recursive modes of takeown and icacls (they follow junctions), and every
-        // icacls call acts on a link itself (/l).
-        for recursive in [" /r", " /t", "/skipsl"] {
-            assert!(!code.iter().any(|line| line.contains(recursive)), "{recursive}");
+    fn system_and_root_never_delete_or_walk_what_the_user_can_write() {
+        let windows = windows_job(false, &["check"]);
+        let body = windows.split("$body = @'\n").nth(1).unwrap().split("\n'@\n").next().unwrap();
+        let wrapper = windows.replace(body, "");
+        // No deleting, taking back, or walking of a run's tree by SYSTEM.
+        for never in ["Remove-Tree", "takeown", "rmdir", "Remove-Item -Recurse", "Get-ChildItem"] {
+            assert!(!wrapper.contains(never), "{never} in the SYSTEM part");
         }
-        let icacls: Vec<&&str> = code.iter().filter(|l| l.contains("icacls.exe")).collect();
-        assert!(!icacls.is_empty() && icacls.iter().all(|l| l.contains(" /l ")), "{icacls:?}");
-        assert!(tree.contains("& \"$system\\takeown.exe\" /f $Entry /a 2>&1 | Out-Null"));
-        // A directory is taken back first, then checked: entered only if it is a real directory
-        // then; links in it are taken back as links and never queued; the walk is bounded.
-        let take = tree.find("        Grant-Entry $dir\n").unwrap();
-        let check = tree
-            .find(
-                "        if (($null -eq $attributes) -or ($attributes -band $isLink)) { continue }",
-            )
-            .unwrap();
-        let list = tree.find("Get-ChildItem -LiteralPath $dir -Force -Directory").unwrap();
-        assert!(take < check && check < list);
-        assert!(tree.contains("          if ($entry.Attributes -band $isLink) {\n            Grant-Entry $entry.FullName\n          } else {\n            $queue.Enqueue($entry.FullName)\n"));
-        assert_eq!(tree.matches("$queue.Enqueue(").count(), 2, "the top and real directories");
-        assert!(tree.contains("while ($queue.Count -gt 0 -and $taken -lt 1000) {"));
-        assert!(tree.contains("Write-Output \"warning: $Path could not be deleted\""));
-        // The programs' standard error never ends the caller, which runs under 'Stop'.
-        let local = tree.find("  $ErrorActionPreference = 'Continue'\n").unwrap();
-        assert!(local < root);
-        // A run never starts on what an earlier run left.
-        let job = windows_job(false, &["check"]);
-        assert!(job.contains(
-            "if (Test-Path -LiteralPath $work) { throw \"the working directory $work could not be cleaned\" }"
+        // Each run gets a new directory named after it, under SYSTEM's C:\r; the user's next run
+        // deletes the earlier ones, as the user, and only names of runs.
+        assert!(windows.contains("$runDir = 'C:\\r\\r1'"));
+        assert!(body.contains(
+            "Get-ChildItem -LiteralPath 'C:\\r' -Directory -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^\\d{8}-\\d{6}-[0-9a-f]{4}$' -and $_.Name -ne $run }"
         ));
-        // The job and the bake use this one function.
-        assert!(job.contains(tree));
-        assert!(bake(Os::Windows, &toolchain(), &source()).contains(tree));
+        assert!(body.contains("Invoke-Logged \"$env:SystemRoot\\System32\\cmd.exe\" @('/d', '/c', 'rmdir', '/s', '/q', $old.FullName)"));
+        let deleting = body.find("foreach ($old in").unwrap();
+        assert!(body[..deleting].contains("  if ($asUser) {\n"), "only as the user");
+        assert!(windows_job(true, &["x"]).contains("$asUser = $false\n"));
+        // SYSTEM frees no space; a nearly full builder is reported for the client to retire.
+        assert!(wrapper.contains("$minFreeGiB = 30\n"));
+        assert!(wrapper.contains(&format!(
+            "if ($free -lt $minFreeGiB) {{ Write-Output ('{BUILDER_FULL} {{0:N1}} GiB free, less than {{1}} GiB' -f $free, $minFreeGiB) }}"
+        )));
+        // Linux: a new directory, made by root and given to the user while empty; root never
+        // deletes it (a Linux builder serves one run) and runs git only as the user.
+        let linux = linux_job(false);
+        let code: Vec<&str> =
+            linux.lines().filter(|line| !line.trim_start().starts_with('#')).collect();
+        assert!(code.contains(&"mkdir -m 0700 \"$work\" || exit"));
+        for line in &code {
+            if line.contains("$work") && line.contains("rm ") {
+                panic!("root deletes the run's directory: {line}");
+            }
+            if line.contains("git ") && !line.trim_start().starts_with("echo") {
+                assert!(line.contains("\"${as_user[@]}\" git"), "{line}");
+            }
+        }
+        assert!(linux.contains("\"${as_user[@]}\" bash -c \"$junit\" junit \"$work\" || exit"));
+        assert!(!linux.contains("chown -R"));
     }
 
     #[test]
-    fn no_process_of_the_user_runs_while_system_or_root_cleans_up() {
-        // Windows: the user's own scheduled tasks, then its processes, round after round; a
-        // failure is loud.
+    fn processes_of_the_user_end_between_runs_as_hygiene() {
+        // Windows: the user's own scheduled tasks and its processes, round after round, best
+        // effort; what is left is reported, never a reason for SYSTEM to touch anything.
         let stop = PS_STOP_RUNNER;
         let tasks = stop.find("Unregister-ScheduledTask -TaskName $task.TaskName").unwrap();
         let kill =
             stop.find("foreach ($process in $left) { try { $process.Kill() } catch { } }").unwrap();
         assert!(tasks < kill);
-        assert!(stop.contains("($_.Principal.UserId -match '(^|\\\\)console-runner$') -or ($_.Principal.UserId -eq $sid)"));
         assert!(stop.contains("for ($round = 0; $round -lt 30; $round++) {"));
-        assert!(stop.contains("    if ($left.Count -eq 0) { return }\n"));
-        assert!(stop.contains("throw ('processes of console-runner still run: '"));
+        assert!(stop.contains("  return $left\n"));
+        assert!(!stop.contains("throw"));
         for script in [windows_job(false, &["check"]), desktop_job(), windows_job(true, &["x"])] {
             assert!(script.contains(stop));
-            // At the start, before the first Remove-Tree; at the end, before the cleanup, which
-            // is skipped (and reported) when processes are left.
-            let start =
-                script.find("try {\n  Clear-Runner\n  Remove-Tree $work\n  Remove-Tree $out\n");
-            assert!(start.is_some());
-            assert!(script.contains(
-                "  $cleared = $true\n  try { Clear-Runner } catch { $cleared = $false; Write-Output \"error: $_; the run's directories are left for the next run\" }\n  if ($cleared) {\n    Remove-Tree $out\n    Remove-Tree $work\n  }\n"
-            ));
-            let cleanup =
-                script.rsplit("} finally {\n  $ErrorActionPreference = 'Continue'").next().unwrap();
+            assert!(script.contains("\ntry {\n  Clear-Runner\n"));
             assert!(
-                cleanup.find("Unregister-ScheduledTask -TaskName $taskName").unwrap_or(0)
-                    < cleanup.find("Clear-Runner").unwrap()
+                script.contains("  try { Clear-Runner } catch { Write-Output \"note: $_\" }\n")
+            );
+            assert!(
+                script.contains("Write-Output ('note: processes of console-runner still run: '")
             );
         }
-        // Linux: the crontab, then every process, round after round.
+        // Linux: the crontab and the processes, round after round.
         let sh = SH_STOP_RUNNER;
         assert!(
             sh.find("crontab -r -u runner").unwrap() < sh.find("pkill -KILL -u runner").unwrap()
         );
         assert!(sh.contains("for round in $(seq 30); do"));
-        assert!(sh.contains("echo \"error: processes of runner still run:"));
         let linux = linux_job(false);
         assert!(linux.contains(sh));
-        assert!(linux.contains("\nstop_runner || exit\nrm -rf \"$work\"\n"));
-        assert!(linux.contains("  if stop_runner; then\n    rm -rf \"$out\" \"$work\"\n  else\n"));
-        // The bakes end the user's processes before root/SYSTEM copies or deletes its trees.
+        assert!(linux.contains("  stop_runner || true\n"));
+        // The bakes end the user's processes before they copy what it built.
         let windows = bake(Os::Windows, &toolchain(), &source());
         let built =
             windows.find("Unregister-ScheduledTask -TaskName 'console-bake-build'").unwrap();
-        let stopped = windows[built..].find("\nStop-Runner\n").unwrap() + built;
+        let stopped = windows[built..]
+            .find("$left = @(Stop-Runner)\nif ($left.Count -gt 0) { throw")
+            .unwrap()
+            + built;
         assert!(stopped < windows.find("\nforeach ($pinned in @(").unwrap());
-        let held = windows.find("Remove-Tree \"$checkDir\\held\"").unwrap();
-        assert!(
-            windows[..held].rfind("\nStop-Runner\n").unwrap()
-                > windows.find("Start-RunnerTask 'console-run-check'").unwrap()
-        );
-        assert!(!windows.contains("Unregister-ScheduledTask -TaskName 'console-run-check'"));
         let linux = bake(Os::LinuxArm64, &toolchain(), &source());
-        let built = linux.find("' build \"$bake\" 'xtask' 'vt'").unwrap();
-        assert!(built < linux.find("\nstop_runner\n# The developer cache").unwrap());
+        let built = linux.find("' build \"$bake\" \"$dl/src.bundle\" 'xtask' 'vt'").unwrap();
+        let stopped = linux.find("\nstop_runner || { echo \"processes of runner are left; what it built is not taken\"; exit 1; }\n").unwrap();
+        assert!(built < stopped && stopped < linux.find("\ninstall_vt '").unwrap());
     }
 
     #[test]
@@ -3295,11 +3303,14 @@ mod tests {
         assert!(made.contains("[Environment]::GetEnvironmentVariables('Machine')"));
         assert!(made.contains("ProfileList\\$sid"));
         assert!(!made.contains("'User'") && !made.contains("HKCU"));
-        assert!(body.starts_with("$ErrorActionPreference = 'Stop'\n$ProgressPreference = 'SilentlyContinue'\nif ($true) {\n"));
+        // PowerShell's own modules, before any command runs.
+        assert!(body.starts_with(
+            "[Environment]::SetEnvironmentVariable('PSModulePath', \"$PSHOME\\Modules\", 'Process')\n$ErrorActionPreference = 'Stop'\n"
+        ));
+        assert!(made.contains("$values['PSModulePath'] = \"$PSHOME\\Modules\""));
+        assert!(body.contains("\n$asUser = $true\nif ($asUser) {\n"));
         assert!(body.contains("foreach ($name in @([Environment]::GetEnvironmentVariables().Keys)) { [Environment]::SetEnvironmentVariable($name, $null) }"));
-        assert!(
-            windows_job(true, &["x"]).contains("\nif ($false) {\n  # The environment SYSTEM made")
-        );
+        assert!(windows_job(true, &["x"]).contains("\n$asUser = $false\n"));
         // Git's global configuration is an empty file of SYSTEM's; the programs of the
         // toolchain are called by full path.
         assert!(body.contains("$env:GIT_CONFIG_GLOBAL = 'C:\\console\\tasks\\empty.gitconfig'"));
@@ -3353,6 +3364,20 @@ mod tests {
         assert!(!windows.contains("@('C:\\rust', '/grant', 'console-runner"));
         assert!(windows.contains("Test-Report 'toolchain: cargo cache writable'"));
         assert!(windows.contains("if ($report -match '^toolchain: .* ALLOWED$') { throw"));
+        // The user's saved and volatile environment: SYSTEM's, read-only for the user, tried by
+        // the user in the bake.
+        assert!(windows.contains("foreach ($name in 'Environment', 'Volatile Environment') {"));
+        assert!(windows.contains(
+            "$acl.SetOwner((New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-18'))"
+        ));
+        assert!(windows.contains(
+            "@(@('S-1-5-18', 'FullControl'), @('S-1-5-32-544', 'FullControl'), @($sid, 'ReadKey'))"
+        ));
+        assert!(windows.contains("if ($report -match '^environment: .* ALLOWED$') { throw"));
+        assert!(
+            windows
+                .contains("if (@($report -match '^environment: .* refused$').Count -ne 6) { throw")
+        );
         let linux = bake(Os::LinuxArm64, &toolchain(), &source());
         assert!(linux.contains("ln -f /opt/cargo/config.toml /opt/cargo/config\nchown -R -h root:root /opt/rustup /opt/cargo\nchmod -R go-w /opt/rustup /opt/cargo\nchgrp runner /opt/cargo\nchmod 1775 /opt/cargo\n"));
         assert!(
@@ -3374,7 +3399,7 @@ mod tests {
         assert!(windows.contains("'C:\\r', '/inheritance:r', '/grant:r'"));
         assert!(windows.contains(
             "foreach ($entry in @($machinePath) + @('C:\\console', 'C:\\console\\tasks', \
-             'C:\\console\\active', 'C:\\r', 'C:\\rust')) {"
+             'C:\\console\\active', 'C:\\console\\runs', 'C:\\r', 'C:\\rust')) {"
         ));
         // The developer cache, the toolchain, and the cargo configuration: every entry,
         // recursively, without entering links (a link counts as unsafe).
@@ -3441,10 +3466,11 @@ mod tests {
         let linux = bake(Os::LinuxArm64, &toolchain(), &source());
         no_placeholder_left(&linux);
         assert!(
-            linux.contains("aws s3 cp 's3://bucket-1/bundles/bake-1.bundle' \"$bake/src.bundle\"")
+            linux.contains("aws s3 cp 's3://bucket-1/bundles/bake-1.bundle' \"$dl/src.bundle\"")
         );
         assert!(linux.contains("== Console at abc1234:"));
-        // The repository's code runs as runner only, into a staging directory.
+        // The repository's code runs as runner only, in a new directory of its own.
+        assert!(linux.contains("install -d -o runner -g runner -m 0700 \"$bake\""));
         let user = linux
             .find("sudo -u runner -H env RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo")
             .unwrap();
@@ -3454,11 +3480,11 @@ mod tests {
             "CARGO_TERM_COLOR=never CONSOLE_DEV_CACHE=\"$bake/stage\" bash -euo pipefail -c '"
         ));
         assert!(linux.contains(
-            "/opt/cargo/bin/cargo \"$@\"' build \"$bake\" 'xtask' 'vt' '--target' 'aarch64-unknown-linux-gnu' \
-             '--target' 'x86_64-unknown-linux-gnu'\n"
+            "/opt/cargo/bin/cargo \"$@\"' build \"$bake\" \"$dl/src.bundle\" 'xtask' 'vt' '--target' \
+             'aarch64-unknown-linux-gnu' '--target' 'x86_64-unknown-linux-gnu'\n"
         ));
         assert_eq!(linux.matches("/opt/cargo/bin/cargo fetch").count(), 1);
-        // Root takes plain files and directories only, and checks each stamp.
+        // Root takes plain files only, and checks each stamp.
         for target in vt_targets(Os::LinuxArm64) {
             let stamp = sha256_hex(vt_pin::stamp_text(target).as_bytes());
             assert!(
@@ -3476,6 +3502,17 @@ mod tests {
         assert!(linux.contains(
             "echo \"$stamp  $to/console-vt.stamp\" | sha256sum --check --strict --quiet -"
         ));
+        // runner empties its build directory and resets its home; root removes only the empty
+        // directory.
+        assert!(
+            linux.contains(
+                "sudo -u runner -H find \"$bake\" -mindepth 1 -delete\nrmdir \"$bake\"\n"
+            )
+        );
+        assert!(linux.contains(
+            "sudo -u runner -H bash -c 'find \"$HOME\" -mindepth 1 -delete && cp -a /etc/skel/. \"$HOME/\"'"
+        ));
+        assert!(!linux.contains("rm -rf \"$bake\""));
         // GPUI's Linux dependencies are installed; the toolchain is root's before runner builds.
         assert!(
             linux.contains(&format!("--no-install-recommends {}\n", GPUI_LINUX_PACKAGES.join(" ")))
@@ -3495,7 +3532,8 @@ mod tests {
             )
         );
         assert!(!build.lines().any(|line| line.starts_with("'@")));
-        // SYSTEM runs none of it: the build is console-runner's task.
+        // SYSTEM runs none of it: the build is console-runner's task, in its own new directory;
+        // SYSTEM's files (the bundle, the log, the status) are in a directory of SYSTEM's.
         let system_part = windows.replace(build, "");
         assert!(!system_part.contains("'xtask'") && !system_part.contains("'fetch', '--locked'"));
         assert!(windows.contains(
@@ -3504,7 +3542,11 @@ mod tests {
         assert!(
             windows.contains("-User 'console-runner' -Password $password -RunLevel Limited -Force")
         );
-        assert!(windows.contains("$buildLog = Open-RunFile \"$bake\\build.log\""));
+        assert!(windows.contains("$buildLog = Open-RunFile \"$bakeFiles\\build.log\""));
+        assert!(windows.contains("\"$bakeFiles\\src.bundle\""));
+        assert!(windows.contains(
+            "Invoke-Native \"$system\\icacls.exe\" @($bake, '/setowner', 'console-runner')"
+        ));
         // SYSTEM copies plain files and directories only and checks them where it keeps them.
         let copy =
             windows.split("function Copy-Checked([string]$From, [string]$To) {").nth(1).unwrap();
@@ -3527,10 +3569,21 @@ mod tests {
         assert!(windows.contains(&format!(
             "foreach ($library in @(,@('vt\\ghostty-vt-1.0.1-x86_64-pc-windows-msvc', '{stamp}', 'ghostty-vt-static.lib'))) {{"
         )));
+        assert!(windows.contains(
+            "foreach ($part in \"lib\\$($library[2])\", 'include', 'console-vt.stamp') {"
+        ));
         assert!(
             windows.contains("if ((Get-Sha256 \"$to\\console-vt.stamp\") -ne $library[1]) { throw")
         );
         assert!(windows.contains("$devCache = 'C:\\console-dev'\n"));
+        // console-runner deletes its build directory; then its profile is deleted.
+        assert!(windows.contains(
+            "Invoke-RunnerScript 'console-bake-cleanup' '& \"$env:SystemRoot\\System32\\cmd.exe\" /d /c rmdir /s /q C:\\r\\bake' 15"
+        ));
+        let cleanup = windows.find("Invoke-RunnerScript 'console-bake-cleanup'").unwrap();
+        let profile = windows.find("$userProfile | Remove-CimInstance -ErrorAction Stop").unwrap();
+        let settings = windows.find("Invoke-RunnerScript 'console-runner-settings'").unwrap();
+        assert!(cleanup < profile && profile < settings);
         // The cache is read-only for the user before anything is put in it.
         let lock = windows
             .find("Invoke-Native \"$system\\icacls.exe\" @($devCache, '/inheritance:r'")
@@ -3562,54 +3615,43 @@ mod tests {
             windows
                 .contains("'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Keyboard Layouts\\' + $id")
         );
-        let check =
-            windows.split("$checkScript = @'\n").nth(1).unwrap().split("\n'@\n").next().unwrap();
-        assert!(check.contains("$languages = New-WinUserLanguageList -Language 'en-US'"));
-        assert!(check.contains("Set-WinUserLanguageList -LanguageList $languages -Force"));
+        let settings =
+            windows.split("$settingsScript = @'\n").nth(1).unwrap().split("\n'@\n").next().unwrap();
+        assert!(settings.contains("$languages = New-WinUserLanguageList -Language 'en-US'"));
+        assert!(settings.contains("Set-WinUserLanguageList -LanguageList $languages -Force"));
         for (tag, tip) in INPUT_METHODS {
-            assert!(check.contains(&format!("@('{tag}', '{tip}')")), "{tag}");
+            assert!(settings.contains(&format!("@('{tag}', '{tip}')")), "{tag}");
         }
         assert!(windows.contains(
             "throw \"console-runner does not have the input method $($pair[1]) ($($pair[0]))\""
         ));
-        assert!(check.contains("-Name 'ScreenSaveActive' -Value '0'"));
-        assert!(check.contains("-Name 'ForegroundLockTimeout' -Value 0 -Type DWord"));
-        assert!(check.contains("-Name 'DelegationConsole' -Value $conhost"));
-        assert!(check.contains("-Name 'DelegationTerminal' -Value $conhost"));
+        assert!(settings.contains("-Name 'ScreenSaveActive' -Value '0'"));
+        assert!(settings.contains("-Name 'ForegroundLockTimeout' -Value 0 -Type DWord"));
+        assert!(settings.contains("-Name 'DelegationConsole' -Value $conhost"));
+        assert!(settings.contains("-Name 'DelegationTerminal' -Value $conhost"));
         assert!(windows.contains("@('/change', 'monitor-timeout-ac', '0')"));
         assert!(windows.contains("-Name 'ShutdownReasonOn' -Value 0 -Type DWord"));
-        // What a run may not do is tried by console-runner and checked by SYSTEM.
+        // What a run may not do is tried by console-runner and checked by SYSTEM; the reports
+        // are run files SYSTEM reads through its handle.
+        let check =
+            windows.split("$checkScript = @'\n").nth(1).unwrap().split("\n'@\n").next().unwrap();
         for line in [
             "run file: append allowed",
             "run file: delete refused",
             "run file: rename refused",
             "run file: permission change refused",
             "run directory: permission change refused",
-            "locked tree: junction True",
-            "root link: junction True",
+            "run directory: create refused",
         ] {
             assert!(windows.contains(&format!("Test-Report '{line}'")), "{line}");
         }
-        // The cleanup's attacks: a junction at the root of a tree, a process that outlives its
-        // task holding a file open, and a scheduled task of the user's own.
-        assert!(check.contains("mklink /j \"$dir\\root-link\" 'C:\\console\\canary'"));
-        assert!(check.contains(
-            "'ReadWrite', 'None'); Start-Sleep -Seconds 900\") -WindowStyle Hidden -PassThru"
-        ));
-        assert!(check.contains("Register-ScheduledTask -TaskName 'console-runner-own'"));
-        assert!(windows.contains("throw 'no process of console-runner outlived the check task; the kill check proves nothing'"));
-        assert!(
-            windows.contains("throw 'the scheduled task console-runner made survived Stop-Runner'")
-        );
-        assert!(windows.contains("Remove-Tree \"$checkDir\\root-link\""));
-        assert!(windows.contains("control: SYSTEM cannot list the locked tree"));
-        assert!(windows.contains("if (-not (Test-Path -LiteralPath \"$canary\\keep.txt\") -or $canaryAfter -ne $canaryBefore)"));
-        assert!(check.contains("mklink /j \"$tree\\sub\\link\" 'C:\\console\\canary'"));
-        assert!(
-            windows.contains(
-                "Invoke-Native \"$system\\icacls.exe\" @($item, '/setowner', '*S-1-5-18')"
-            )
-        );
+        assert!(check.contains("$runFile = 'C:\\console\\check\\job.log'"));
+        assert!(windows.contains("$reportFile = Open-RunFile \"$checkFiles\\report.txt\""));
+        assert!(windows.contains("$bytes = Read-RunFile $reportFile $script:reportAt"));
+        assert!(!windows.contains("Get-Content -Path \"$checkDir"));
+        for key in ["HKCU:\\Environment", "HKCU:\\Volatile Environment"] {
+            assert!(check.contains(&format!("'{key}'")), "{key}");
+        }
     }
 
     #[test]
