@@ -1711,10 +1711,11 @@ $runFile.Dispose()
 if (-not $text.Contains('appended by console-runner')) { throw 'SYSTEM does not read what console-runner wrote to its run file' }
 Write-Output 'ok: SYSTEM reads the run file through its handle'
 Test-Report 'locked tree: junction True' 'the locked tree with its junction was not made'
-# Control: rmdir alone cannot delete what the run locked SYSTEM out of.
-& "$system\cmd.exe" /d /c rmdir /s /q "$checkDir\locked" 2>&1 | Out-Null
-if (-not (Test-Path -LiteralPath "$checkDir\locked")) { throw 'the locked tree did not lock SYSTEM out; the cleanup check proves nothing' }
-Write-Output 'control: rmdir alone leaves the locked tree'
+# Control: the run did lock SYSTEM out of its tree (SYSTEM cannot list it).
+$listed = $true
+try { $null = Get-ChildItem -LiteralPath "$checkDir\locked" -Force -ErrorAction Stop } catch { $listed = $false }
+if ($listed) { throw 'the locked tree did not lock SYSTEM out; the cleanup check proves nothing' }
+Write-Output 'control: SYSTEM cannot list the locked tree'
 Remove-Tree "$checkDir\locked"
 if (Test-Path -LiteralPath "$checkDir\locked") { throw 'SYSTEM could not delete a tree that locks it out' }
 $canaryAfter = (Get-Acl -LiteralPath $canary).Sddl + ' | ' + (Get-Acl -LiteralPath "$canary\keep.txt").Sddl
@@ -2563,7 +2564,7 @@ mod tests {
         ] {
             assert!(windows.contains(&format!("Test-Report '{line}'")), "{line}");
         }
-        assert!(windows.contains("control: rmdir alone leaves the locked tree"));
+        assert!(windows.contains("control: SYSTEM cannot list the locked tree"));
         assert!(windows.contains("if (-not (Test-Path -LiteralPath \"$canary\\keep.txt\") -or $canaryAfter -ne $canaryBefore)"));
         assert!(check.contains("mklink /j \"$tree\\sub\\link\" 'C:\\console\\canary'"));
     }

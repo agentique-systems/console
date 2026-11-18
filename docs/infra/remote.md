@@ -171,8 +171,8 @@ status. The timeout bounds both commands together.
   /l`, on links themselves, not their targets), and deletes again. Each Windows bake checks
   this and the run files' protections against a task, run as `console-runner`, that tries to
   break them (delete, rename, and re-permission a run file, re-permission the output directory,
-  lock SYSTEM out of a tree with a junction to a directory of SYSTEM's); rmdir alone must fail
-  on that tree (control), the cleanup must remove it, and the junction's target must be
+  lock SYSTEM out of a tree with a junction to a directory of SYSTEM's); SYSTEM must be unable
+  to list that tree (control), the cleanup must remove it, and the junction's target must be
   unchanged.
 - **Caching.** `sccache` with the bucket's `cache/<os>/` prefix. A slot's working directory has
   the same path in every run, so cache keys that contain paths still hit.
