@@ -246,6 +246,12 @@ pub const MIN_FREE_GIB: u32 = 30;
 /// The start of the line with which a Windows job reports a builder whose disk is nearly full.
 pub const BUILDER_FULL: &str = "== builder full:";
 
+/// The start of the line with which a job reports that AWS is reclaiming its spot builder (the
+/// interruption notice in instance metadata). The shutdown ends the build (Windows: the task,
+/// with result 0x00041306), and SSM may still deliver the job's own failure before the instance
+/// is gone; the run's client then retries on a new builder, as for a vanished one.
+pub const BUILDER_LOST: &str = "== builder lost:";
+
 /// The libghostty-vt builds an image carries (spec §13.5 targets the builder compiles for).
 pub fn vt_targets(os: Os) -> &'static [&'static str] {
     match os {
@@ -583,6 +589,7 @@ pub fn job(job: &Job<'_>) -> String {
             ("TIMEOUT_MIN", job.timeout_minutes.to_string()),
             ("MIN_FREE_GIB", MIN_FREE_GIB.to_string()),
             ("BUILDER_FULL", BUILDER_FULL.to_string()),
+            ("BUILDER_LOST", BUILDER_LOST.to_string()),
             ("STOP_RUNNER", PS_STOP_RUNNER.to_string()),
             ("RUN_FILE", PS_RUN_FILE.to_string()),
             ("DESKTOP_SESSION", PS_DESKTOP_SESSION.to_string()),
@@ -602,6 +609,7 @@ pub fn job(job: &Job<'_>) -> String {
             ("CACHE_PREFIX", sh_quote(&cache_prefix)),
             ("SCCACHE_PORT", sccache_port.to_string()),
             ("RUNS", LINUX_RUNS.to_string()),
+            ("BUILDER_LOST", BUILDER_LOST.to_string()),
             ("AS_USER", as_user.to_string()),
             ("ROOT_PATH", LINUX_ROOT_PATH.to_string()),
             ("DEV_CACHE", LINUX_DEV_CACHE.to_string()),
@@ -1154,6 +1162,16 @@ mkdir -p /var/console/active "$out"
 touch "/var/console/active/$run" /var/console/last-activity
 finish() {
   local status=$?
+  # AWS's notice that it reclaims this spot builder (IMDSv2 spot/instance-action): the shutdown
+  # ends the build, and the run's client retries on a new builder.
+  if [ "$code" != 0 ]; then
+    local token action
+    token=$(curl -sf -m 5 -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' \
+      http://169.254.169.254/latest/api/token) || token=
+    action=$(curl -sf -m 5 -H "X-aws-ec2-metadata-token: $token" \
+      http://169.254.169.254/latest/meta-data/spot/instance-action) || action=
+    if [ -n "$action" ]; then echo "@BUILDER_LOST@ spot interruption $action"; fi
+  fi
   echo "$code" > "$out/exit-code"
   "${as_user[@]}" "${build_env[@]}" /opt/cargo/bin/sccache --show-stats > "$out/sccache.txt" 2>&1
   "${as_user[@]}" "${build_env[@]}" bash -c "$collect" collect "$work" "s3://$bucket/results/$run/" \
@@ -1252,6 +1270,16 @@ function Wait-Started {
   # Until the task runs or has already written its exit code, for at most a minute.
   $deadline = (Get-Date).AddSeconds(60)
   while (-not (& $running) -and $exitFile.Length -eq 0 -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+}
+function Get-SpotInterruption {
+  # AWS's notice that it reclaims this spot builder (IMDSv2 spot/instance-action), or nothing.
+  try {
+    $token = Invoke-RestMethod -UseBasicParsing -TimeoutSec 5 -Method Put -Uri 'http://169.254.169.254/latest/api/token' -Headers @{ 'X-aws-ec2-metadata-token-ttl-seconds' = '60' }
+    $action = Invoke-RestMethod -UseBasicParsing -TimeoutSec 5 -Uri 'http://169.254.169.254/latest/meta-data/spot/instance-action' -Headers @{ 'X-aws-ec2-metadata-token' = "$token" }
+    return ($action | ConvertTo-Json -Compress)
+  } catch {
+    return $null
+  }
 }
 function Reset-Desktop {
   # Logs console-runner off, which ends every process of its sessions; with ForceAutoLogon,
@@ -1378,6 +1406,8 @@ try {
       if ($exitFile.Length -eq 0) {
         if ($asSystem) { $result = $process.ExitCode } else { $result = (Get-ScheduledTaskInfo -TaskName $taskName).LastTaskResult }
         Write-Output ("error: the job stopped without an exit code (result 0x{0:X8})" -f $result)
+        $interruption = Get-SpotInterruption
+        if ($interruption) { Write-Output "@BUILDER_LOST@ spot interruption $interruption" }
         break
       }
     }
@@ -3316,6 +3346,29 @@ mod tests {
         }
         assert!(linux.contains("\"${as_user[@]}\" bash -c \"$junit\" junit \"$work\" || exit"));
         assert!(!linux.contains("chown -R"));
+    }
+
+    #[test]
+    fn jobs_report_a_spot_interruption_for_the_client_to_retry() {
+        // A reclaimed spot builder shuts down, which ends the build (Windows: the task, with
+        // result 0x00041306); the job says why, from the interruption notice.
+        let windows = windows_job(false, &["check"]);
+        assert!(windows.contains(
+            "$action = Invoke-RestMethod -UseBasicParsing -TimeoutSec 5 -Uri 'http://169.254.169.254/latest/meta-data/spot/instance-action'"
+        ));
+        let stopped = windows.find("error: the job stopped without an exit code").unwrap();
+        let asked = windows.find("$interruption = Get-SpotInterruption").unwrap();
+        assert!(stopped < asked);
+        assert!(windows.contains(&format!(
+            "if ($interruption) {{ Write-Output \"{BUILDER_LOST} spot interruption $interruption\" }}"
+        )));
+        let linux = linux_job(false);
+        let finish = linux.find("finish() {").unwrap();
+        assert!(finish < linux.find("meta-data/spot/instance-action) || action=").unwrap());
+        assert!(linux.contains("  if [ \"$code\" != 0 ]; then\n"));
+        assert!(linux.contains(&format!(
+            "if [ -n \"$action\" ]; then echo \"{BUILDER_LOST} spot interruption $action\"; fi"
+        )));
     }
 
     #[test]
