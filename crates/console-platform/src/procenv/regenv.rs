@@ -65,6 +65,12 @@
 //! has no other source and is taken from it as it is. The calling process is used only where
 //! every other source is missing (see [`Sources::process_core`]).
 //!
+//! Measured on Windows Server 2025 under a batch logon (a scheduled task with a stored
+//! password), 2026-11-18: HKCU `Volatile Environment` does not exist, and
+//! `CreateEnvironmentBlock` has `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, `USERNAME` and
+//! `USERDOMAIN` but no `HOMEDRIVE` or `HOMEPATH`. This block equals it plus the profile
+//! directory's `HOMEDRIVE`/`HOMEPATH` pair; a Windows test checks both on every run.
+//!
 //! # Why not call `CreateEnvironmentBlock`
 //!
 //! It does re-read the registry at every call (measured: a value added, changed, or removed
