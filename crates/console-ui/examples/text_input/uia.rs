@@ -72,6 +72,35 @@ impl Uia {
         Ok(nodes)
     }
 
+    /// The first element under the window whose control type is one of `types` (the text area
+    /// of a reference application: Edit for the classic control, Document for RichEdit).
+    pub(crate) fn first_of_type(&self, hwnd: HWND, types: &[i32]) -> Option<IUIAutomationElement> {
+        let root = self.root(hwnd).ok()?;
+        // SAFETY: a COM call on a valid interface.
+        let walker = unsafe { self.automation.RawViewWalker() }.ok()?;
+        let mut stack = vec![root];
+        let mut visited = 0;
+        while let Some(element) = stack.pop() {
+            visited += 1;
+            if visited > MAX_NODES {
+                return None;
+            }
+            // SAFETY: property read on a valid element.
+            let control = unsafe { element.CurrentControlType() }.map(|id| id.0).ok();
+            if control.is_some_and(|control| types.contains(&control)) {
+                return Some(element);
+            }
+            // SAFETY: COM calls on valid interfaces.
+            let mut child = unsafe { walker.GetFirstChildElement(&element) }.ok();
+            while let Some(current) = child {
+                // SAFETY: as above.
+                child = unsafe { walker.GetNextSiblingElement(&current) }.ok();
+                stack.push(current);
+            }
+        }
+        None
+    }
+
     /// The first element under the window with this UIA AutomationId.
     pub(crate) fn find(&self, hwnd: HWND, automation_id: &str) -> Option<IUIAutomationElement> {
         let root = self.root(hwnd).ok()?;

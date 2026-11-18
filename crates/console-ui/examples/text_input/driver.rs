@@ -314,6 +314,16 @@ fn ime_ops<'a>(events: &'a [Value], area: Area, op: &'a str) -> Vec<&'a Value> {
         .collect()
 }
 
+/// The composition after the last input-method call in `area`: the marked text, or empty after a
+/// commit or a clear (`replace`, also with empty text).
+fn composition_text(events: &[Value], area: Area) -> Option<&str> {
+    of_kind(events, "ime")
+        .filter(|event| event["area"] == area.as_str())
+        .filter(|event| event["op"] == "mark" || event["op"] == "replace")
+        .last()
+        .map(|event| if event["op"] == "mark" { event["text"].as_str().unwrap_or("") } else { "" })
+}
+
 fn time(event: &Value) -> f64 {
     event["t"].as_f64().unwrap_or(0.0)
 }
@@ -581,15 +591,13 @@ impl Session {
 
     /// Activates a keyboard layout or input method for the app's window thread, as the language
     /// bar does.
-    fn set_layout(&mut self, klid: &str, ready_klid: &str) -> Result<Value, String> {
-        if ready_klid.eq_ignore_ascii_case(klid) {
-            return Ok(json!({"klid": klid, "switched": "already active"}));
-        }
+    /// Asks the window's thread to activate a layout (`WM_INPUTLANGCHANGEREQUEST`).
+    fn request_layout(&mut self, klid: &str) -> Result<HKL, String> {
         // SAFETY: loads (or finds) a layout by KLID; the string outlives the call.
         let layout = unsafe { LoadKeyboardLayoutW(&HSTRING::from(klid), KLF_NOTELLSHELL) }
             .map_err(|error| format!("LoadKeyboardLayout {klid}: {error}"))?;
-        // SAFETY: posts the standard request to the app's window; its default window
-        // procedure activates the layout for the window's thread.
+        // SAFETY: posts the standard request to the window; its default window procedure
+        // activates the layout for the window's thread.
         unsafe {
             PostMessageW(
                 Some(self.hwnd),
@@ -599,6 +607,14 @@ impl Session {
             )
         }
         .map_err(|error| format!("WM_INPUTLANGCHANGEREQUEST: {error}"))?;
+        Ok(layout)
+    }
+
+    fn set_layout(&mut self, klid: &str, ready_klid: &str) -> Result<Value, String> {
+        if ready_klid.eq_ignore_ascii_case(klid) {
+            return Ok(json!({"klid": klid, "switched": "already active"}));
+        }
+        let layout = self.request_layout(klid)?;
         let changed = self.wait_for(Duration::from_secs(5), |event| {
             event["kind"] == "layout"
                 && event["klid"].as_str().is_some_and(|id| id.eq_ignore_ascii_case(klid))
@@ -805,6 +821,10 @@ fn cases() -> Vec<(&'static str, CaseFn)> {
         named("ime-ja-reconvert-editor", case_reconvert),
         named("emoji-panel-editor", case_emoji_panel),
         named("voice-typing-editor", case_voice_typing),
+        named("ref-notepad-ime-ja-escape", case_ref_ja_escape),
+        named("ref-notepad-ime-ko-escape", case_ref_ko_escape),
+        named("ref-notepad-emoji", case_ref_emoji),
+        named("ref-notepad-reconvert", case_ref_reconvert),
     ]
 }
 
@@ -1256,6 +1276,9 @@ struct ImeCase {
     committed: &'static str,
     /// Whether the input method shows a candidate window for this input.
     candidates: bool,
+    /// The input method commits the composition on Escape (the Korean IME does, in every
+    /// application: compare the Notepad reference case); the others cancel it.
+    escape_commits: bool,
 }
 
 const JAPANESE_CASE: ImeCase = ImeCase {
@@ -1269,6 +1292,7 @@ const JAPANESE_CASE: ImeCase = ImeCase {
     converted: Some("日本"),
     committed: "日本",
     candidates: true,
+    escape_commits: false,
 };
 
 const CHINESE_CASE: ImeCase = ImeCase {
@@ -1282,6 +1306,7 @@ const CHINESE_CASE: ImeCase = ImeCase {
     converted: None,
     committed: "中国",
     candidates: true,
+    escape_commits: false,
 };
 
 const KOREAN_CASE: ImeCase = ImeCase {
@@ -1295,6 +1320,7 @@ const KOREAN_CASE: ImeCase = ImeCase {
     converted: None,
     committed: "한",
     candidates: false,
+    escape_commits: true,
 };
 
 fn case_ime(driver: &Driver, case: &ImeCase, area: Area, escape: bool) -> Result<Outcome, String> {
@@ -1322,6 +1348,19 @@ fn case_ime(driver: &Driver, case: &ImeCase, area: Area, escape: bool) -> Result
     session.tap(if escape { ESCAPE } else { case.commit });
     session.settle();
     sleep(Duration::from_millis(300));
+    // The Japanese IME's first Escape closes its prediction list and keeps the composition (as
+    // in Notepad, see the reference case); a second Escape cancels it.
+    let mut escapes = u32::from(escape);
+    if escape && !case.escape_commits {
+        let events = session.since(start);
+        if composition_text(&events, area).is_some_and(|text| !text.is_empty()) {
+            session.screenshot("after-first-escape");
+            session.tap(ESCAPE);
+            session.settle();
+            sleep(Duration::from_millis(300));
+            escapes += 1;
+        }
+    }
     session.screenshot("after");
     let events = session.since(start);
 
@@ -1348,12 +1387,19 @@ fn case_ime(driver: &Driver, case: &ImeCase, area: Area, escape: bool) -> Result
         .collect();
     let texts: Vec<&str> =
         of_kind(&events, "text_event").filter_map(|event| event["text"].as_str()).collect();
-    if escape {
+    if escape && case.escape_commits {
+        checks.check(
+            format!("Escape commits {:?} once (the input method's own behaviour)", case.committed),
+            commits == [case.committed],
+            json!(commits),
+        );
+    } else if escape {
+        checks.info("Escape presses until the composition ended", json!(escapes));
         checks.check("nothing committed", commits.is_empty(), json!(commits));
         checks.check(
-            "composition cleared",
-            mark_texts.last().is_some_and(|text| text.is_empty()),
-            json!(mark_texts.last()),
+            "composition cleared (at most two Escapes)",
+            composition_text(&events, area).is_some_and(str::is_empty),
+            json!(composition_text(&events, area)),
         );
         match area {
             Area::Editor => {
@@ -1495,12 +1541,13 @@ fn case_emoji_panel(driver: &Driver) -> Result<Outcome, String> {
     let start = session.count();
     let before = screen::top_level_windows();
     session.chord(&[LWIN], PERIOD);
-    sleep(Duration::from_millis(2500));
+    // The panel's first start on a fresh desktop is slow.
+    sleep(Duration::from_millis(6000));
     session.screenshot("open");
     let appeared = screen::new_or_moved(&before, &screen::top_level_windows());
     session.tap(ENTER);
     session.settle();
-    sleep(Duration::from_millis(500));
+    sleep(Duration::from_millis(2000));
     session.screenshot("after");
     session.tap(ESCAPE);
     session.settle();
@@ -1541,4 +1588,133 @@ fn case_voice_typing(driver: &Driver) -> Result<Outcome, String> {
     checks.info("editor text", json!(editor_content(&events)));
     let evidence = session.evidence(json!({}));
     Ok(Outcome { case: "voice-typing-editor".into(), checks, evidence })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reference cases: the same keys in Notepad (the in-box Win32 edit control, which input methods
+// reach the same way: IMM32 through Windows' TSF compatibility layer). They tell an input
+// method's or the desktop's own behaviour from a GPUI gap.
+
+const NOTEPAD: &str = r"C:\Windows\System32\notepad.exe";
+
+/// Control types of a reference application's text area: Edit (classic) or Document (RichEdit).
+const TEXT_AREAS: [i32; 2] = [50004, 50030];
+
+impl Driver {
+    fn launch_notepad(&self, name: &str, klid: &str) -> Result<Session, String> {
+        let child = Command::new(NOTEPAD)
+            .spawn()
+            .map_err(|error| format!("cannot start Notepad: {error}"))?;
+        let pid = child.id();
+        let mut session = Session {
+            name: name.to_owned(),
+            child,
+            hwnd: HWND::default(),
+            log: self.out.join(format!("{name}-none.json")),
+            out: self.out.clone(),
+            scale: 1.0,
+            shots: Vec::new(),
+            notes: Vec::new(),
+        };
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let window = screen::top_level_windows()
+                .into_iter()
+                .find(|window| window.pid == pid && window.visible && !window.title.is_empty());
+            if let Some(window) = window {
+                session.notes.push(format!("window {}", window.json()));
+                session.hwnd = HWND(window.hwnd as *mut core::ffi::c_void);
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err("Notepad's window did not appear".into());
+            }
+            sleep(Duration::from_millis(100));
+        }
+        sleep(Duration::from_millis(500));
+        if !session.bring_to_front() {
+            return Err("Notepad could not be brought to the foreground".into());
+        }
+        if !klid.eq_ignore_ascii_case(US) {
+            session.request_layout(klid)?;
+            sleep(Duration::from_millis(1000));
+        }
+        Ok(session)
+    }
+
+    fn notepad_text(&self, session: &Session) -> Value {
+        let Some(uia) = self.uia.as_ref() else {
+            return json!("UI Automation is unavailable");
+        };
+        match uia.first_of_type(session.hwnd, &TEXT_AREAS) {
+            Some(area) => uia.text_state(&area),
+            None => json!("no text area found"),
+        }
+    }
+}
+
+fn reference_outcome(case: &str, driver: &Driver, session: &Session, what: &str) -> Outcome {
+    let mut checks = Checks { informational: true, ..Checks::default() };
+    checks.info(what, driver.notepad_text(session));
+    Outcome { case: case.into(), checks, evidence: session.evidence(json!({})) }
+}
+
+fn case_ref_ja_escape(driver: &Driver) -> Result<Outcome, String> {
+    let mut session = driver.launch_notepad("ref-notepad-ime-ja-escape", JAPANESE)?;
+    let ime = session.set_ime(JAPANESE_HIRAGANA);
+    session.type_strokes(&letters("nihon"));
+    sleep(Duration::from_millis(600));
+    session.screenshot("composing");
+    session.tap(ESCAPE);
+    sleep(Duration::from_millis(600));
+    session.screenshot("after-first-escape");
+    // If the composition survived the first Escape, Enter commits it.
+    session.tap(ENTER);
+    sleep(Duration::from_millis(600));
+    session.notes.push(format!("ime {ime}"));
+    let what =
+        "text after n-i-h-o-n, Escape, Enter (にほ… present: one Escape kept the composition)";
+    Ok(reference_outcome("ref-notepad-ime-ja-escape", driver, &session, what))
+}
+
+fn case_ref_ko_escape(driver: &Driver) -> Result<Outcome, String> {
+    let mut session = driver.launch_notepad("ref-notepad-ime-ko-escape", KOREAN)?;
+    let ime = session.set_ime(NATIVE);
+    session.type_strokes(&letters("gks"));
+    sleep(Duration::from_millis(600));
+    session.tap(ESCAPE);
+    sleep(Duration::from_millis(600));
+    session.notes.push(format!("ime {ime}"));
+    let what = "text after g-k-s, Escape (한 present: Escape commits)";
+    Ok(reference_outcome("ref-notepad-ime-ko-escape", driver, &session, what))
+}
+
+fn case_ref_emoji(driver: &Driver) -> Result<Outcome, String> {
+    let mut session = driver.launch_notepad("ref-notepad-emoji", US)?;
+    session.chord(&[LWIN], PERIOD);
+    sleep(Duration::from_millis(6000));
+    session.screenshot("open");
+    session.tap(ENTER);
+    sleep(Duration::from_millis(2000));
+    session.screenshot("after");
+    session.tap(ESCAPE);
+    sleep(Duration::from_millis(500));
+    Ok(reference_outcome("ref-notepad-emoji", driver, &session, "text after Win+., Enter"))
+}
+
+fn case_ref_reconvert(driver: &Driver) -> Result<Outcome, String> {
+    let mut session = driver.launch_notepad("ref-notepad-reconvert", JAPANESE)?;
+    let ime = session.set_ime(JAPANESE_HIRAGANA);
+    session.type_strokes(&letters("nihon"));
+    session.tap(SPACE);
+    session.tap(ENTER);
+    sleep(Duration::from_millis(500));
+    session.chord(&[LSHIFT], HOME);
+    session.tap(CONVERT);
+    sleep(Duration::from_millis(1000));
+    session.screenshot("reconvert");
+    session.tap(ESCAPE);
+    session.notes.push(format!("ime {ime}"));
+    let what = "text after 日本, Shift+Home, Convert (see the screenshot for a candidate list)";
+    Ok(reference_outcome("ref-notepad-reconvert", driver, &session, what))
 }
