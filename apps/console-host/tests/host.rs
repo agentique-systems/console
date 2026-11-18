@@ -1,24 +1,29 @@
-//! The session host against the real binary (spec §6.3, §6.6, §6.8, §7.1, §19.2 Spike H): a
-//! Raw kernel's life, resuming with a new daemon, input and kill, start failures, version
-//! skew, and detachment from the launcher's job or process group.
+//! The session host against the real binary (spec §6.3, §6.6, §6.7, §6.8, §7.1, §19.2 Spike
+//! H): a Raw kernel's life, resuming with a new daemon, input and kill, an interrupt that cannot
+//! be written yet, an exited kernel whose terminal stays open, start failures, version skew, a
+//! daemon of another channel, the last frames at exit, and detachment from the launcher's job
+//! or process group.
 //!
 //! The binary has its own `main` (`harness = false`, see `common`), which also plays the
-//! helper processes: the kernels (`print`, `echo`) and a launcher that starts a host detached.
+//! helper processes: the kernels (`print`, `flood`, `echo`, `deaf`) and a launcher that starts a
+//! host detached.
 
 mod common;
 
 use std::io::{BufReader, Write as _};
+use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use common::*;
 use console_domain::ids::KernelSessionId;
 use console_domain::input::{InputEvent, PastePart};
 use console_domain::kernel::{FailureReason, KernelExit};
+use console_host::HostOptions;
 use console_integration_tests::os;
 use console_protocol::ProtocolVersion;
 use console_protocol::common::handshake::HandshakeError;
 use console_protocol::host::{self, HostCommand};
-use consoled::hosts::discover;
 use consoled::hosts::{ConnectionError, HostCommandLine, LinkError};
 
 const TESTS: &[Test] = &[
@@ -31,6 +36,22 @@ const TESTS: &[Test] = &[
         a_new_daemon_resumes_from_its_store_without_a_lost_or_repeated_line,
     ),
     ("input_reaches_the_kernel_and_kill_ends_it", input_reaches_the_kernel_and_kill_ends_it),
+    (
+        "an_interrupt_while_the_terminal_takes_no_input_does_not_stop_the_host",
+        an_interrupt_while_the_terminal_takes_no_input_does_not_stop_the_host,
+    ),
+    (
+        "an_exited_kernel_whose_terminal_stays_open_ends_its_session",
+        an_exited_kernel_whose_terminal_stays_open_ends_its_session,
+    ),
+    (
+        "a_daemon_of_another_channel_is_refused_and_the_host_serves_its_own",
+        a_daemon_of_another_channel_is_refused_and_the_host_serves_its_own,
+    ),
+    (
+        "a_host_asked_to_stop_writes_its_last_frames_whole",
+        a_host_asked_to_stop_writes_its_last_frames_whole,
+    ),
     (
         "a_kernel_that_cannot_start_is_reported_and_the_host_exits",
         a_kernel_that_cannot_start_is_reported_and_the_host_exits,
@@ -96,8 +117,9 @@ fn expected_lines(count: usize) -> Vec<String> {
     (0..count).map(|n| format!("line {n}")).collect()
 }
 
-/// Spec §6.3, §6.6: a Raw kernel runs, its output arrives in order, its exit is reported, and
-/// the host exits once the daemon acknowledged everything, removing its registration.
+/// Spec §6.3, §6.6: a daemon at its start finds the host through the registry; a Raw kernel
+/// runs, its output arrives in order, its exit is reported, and the host exits once the daemon
+/// acknowledged everything, removing its registration.
 fn a_host_runs_a_raw_kernel_and_exits_once_everything_is_acknowledged() {
     let dir = private_dir();
     let registry = dir.path().join("hosts");
@@ -106,15 +128,23 @@ fn a_host_runs_a_raw_kernel_and_exits_once_everything_is_acknowledged() {
     let mut host = start_host_child(&registry, &channel, kernel_session, &dir.path().join("h.log"));
     let identity = common::identity(&channel);
     runtime().block_on(async {
+        // The host registers once it listens; discovery connects to it and leaves it serving.
+        let deadline = Instant::now() + STEP;
+        let registered = loop {
+            let found = consoled::hosts::discover(&registry).await.unwrap();
+            if !found.is_empty() || Instant::now() > deadline {
+                break found;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        assert_eq!(registered.len(), 1, "{registered:?}");
+        assert_eq!(registered[0].kernel_session, kernel_session);
+        assert_eq!(registered[0].pid, host.0.id());
         let mut daemon = Daemon::connect(kernel_session, &identity, 0, Vec::new()).await.unwrap();
         let status = daemon.status();
         assert_eq!(status.kernel_session, kernel_session);
         assert!(!status.launched);
         assert_eq!((status.next_seq, status.run, status.last_input_seq), (1, None, 0));
-        let registered = discover(&registry).unwrap();
-        assert_eq!(registered.len(), 1, "{registered:?}");
-        assert_eq!(registered[0].kernel_session, kernel_session);
-        assert_eq!(registered[0].pid, host.0.id());
         let launch = kernel_launch("print", &[(COUNT, "300".into()), (EXIT, "3".into())]);
         daemon.launch(launch).await.unwrap();
         daemon.until(STEP, |daemon| daemon.exit.is_some()).await.unwrap();
@@ -124,7 +154,7 @@ fn a_host_runs_a_raw_kernel_and_exits_once_everything_is_acknowledged() {
         daemon.until_closed(STEP).await.unwrap();
     });
     assert_eq!(host.wait(STEP), Some(0), "the host exits once its session ended");
-    assert!(discover(&registry).unwrap().is_empty(), "and unregisters");
+    assert!(discover(&registry).is_empty(), "and unregisters");
 }
 
 /// Spec §6.8, §10.2, §10.4: a daemon that stored more than it acknowledged dies; the next one
@@ -144,7 +174,7 @@ fn a_new_daemon_resumes_from_its_store_without_a_lost_or_repeated_line() {
             .await
             .unwrap();
         first.until(STEP, |daemon| daemon.lines.len() >= 2_000).await.unwrap();
-        first.hold_acks = true;
+        (first.hold_acks, first.hold_credit) = (true, true);
         first.until(STEP, |daemon| daemon.lines.len() >= 6_000).await.unwrap();
         let (acked, lines) = (first.acked, first.lines.clone());
         assert!(first.stored > acked, "stored more than acknowledged");
@@ -205,6 +235,150 @@ fn input_reaches_the_kernel_and_kill_ends_it() {
     assert_eq!(host.wait(STEP), Some(0));
 }
 
+/// Spec §6.5, §6.7: an interrupt for a program that reads no input, while the terminal's input
+/// is full, does not hold up the host: a kill sent after it still ends the kernel, and the
+/// session ends. (On Linux the input fills; Windows' console host keeps taking it.)
+fn an_interrupt_while_the_terminal_takes_no_input_does_not_stop_the_host() {
+    let dir = private_dir();
+    let registry = dir.path().join("hosts");
+    let channel = unique_channel("deaf");
+    let kernel_session = KernelSessionId::new();
+    let mut host = start_host_child(&registry, &channel, kernel_session, &dir.path().join("h.log"));
+    let identity = common::identity(&channel);
+    runtime().block_on(async {
+        let mut daemon = Daemon::connect(kernel_session, &identity, 0, Vec::new()).await.unwrap();
+        let run = daemon.launch(kernel_launch("deaf", &[])).await.unwrap();
+        daemon.until(STEP, |daemon| daemon.started).await.unwrap();
+        daemon.until(STEP, |daemon| daemon.conn.link().input_credit() > 0).await.unwrap();
+        // Lines of input until the host returns no credit for two seconds: its writer is
+        // blocked on a full terminal (or, where the terminal keeps taking input, until twice
+        // the host's input window was sent).
+        let line = PastePart { text: format!("{}\n", "x".repeat(1_000)), first: true, last: true };
+        let mut sent = 0usize;
+        let full = loop {
+            match daemon.conn.input(run, InputEvent::Paste(line.clone())).await {
+                Ok(_) => sent += line.text.len(),
+                Err(ConnectionError::Link(LinkError::NoCredit)) => {
+                    let credit = |daemon: &Daemon| daemon.conn.link().input_credit() >= 1_100;
+                    let waited =
+                        tokio::time::timeout(Duration::from_secs(2), daemon.until(STEP, credit));
+                    match waited.await {
+                        Ok(result) => result.unwrap(),
+                        Err(_) => break true,
+                    }
+                }
+                Err(error) => panic!("sending input: {error}"),
+            }
+            if sent as u64 >= 2 * host::HOST_INPUT_WINDOW {
+                break false;
+            }
+        };
+        println!("the terminal's input filled: {full} ({sent} bytes sent)");
+        if std::env::consts::OS == "linux" {
+            assert!(full, "the terminal took {sent} bytes of input that no program reads");
+        }
+        daemon.conn.send(&HostCommand::Interrupt(run)).await.unwrap();
+        daemon.conn.send(&HostCommand::Kill).await.unwrap();
+        daemon.until(STEP, |daemon| daemon.exit.is_some()).await.unwrap();
+        if full {
+            // Ctrl-C waits behind the unread input; the kill ends the kernel.
+            assert_eq!(daemon.exit, Some(KernelExit::Signal(9)));
+        } else {
+            assert!(matches!(daemon.exit, Some(KernelExit::Signal(2 | 9))), "{:?}", daemon.exit);
+        }
+        daemon.until_closed(STEP).await.unwrap();
+    });
+    assert_eq!(host.wait(STEP), Some(0));
+}
+
+/// Spec §6.6, §6.7: on POSIX a background job of an interactive shell, in a process group of
+/// its own, holds the terminal open after the shell exited, so the terminal never reports the
+/// end of its output. The host gives the output `EXIT_GRACE`, ends the kernel's containment,
+/// and ends the session anyway. The job (`sleep 60`) ends by itself after the test.
+fn an_exited_kernel_whose_terminal_stays_open_ends_its_session() {
+    let bash = Path::new("/bin/bash");
+    if std::env::var_os("SystemRoot").is_some() || !bash.exists() {
+        println!(
+            "SKIP: an_exited_kernel_whose_terminal_stays_open_ends_its_session: POSIX job \
+             control only (Windows closes the pseudoconsole when the kernel exits)"
+        );
+        return;
+    }
+    let dir = private_dir();
+    let registry = dir.path().join("hosts");
+    let channel = unique_channel("job");
+    let kernel_session = KernelSessionId::new();
+    let mut host = start_host_child(&registry, &channel, kernel_session, &dir.path().join("h.log"));
+    let identity = common::identity(&channel);
+    runtime().block_on(async {
+        let mut daemon = Daemon::connect(kernel_session, &identity, 0, Vec::new()).await.unwrap();
+        // Interactive (job control), without line editing so that typed lines are not a
+        // bracketed paste.
+        let shell = program_launch(bash, &["--noprofile", "--norc", "--noediting", "-i"]);
+        let run = daemon.launch(shell).await.unwrap();
+        daemon.until(STEP, |daemon| daemon.started).await.unwrap();
+        daemon.until(STEP, |daemon| daemon.conn.link().input_credit() > 0).await.unwrap();
+        let typed = PastePart { text: "sleep 60 &\nexit\n".into(), first: true, last: true };
+        let typed_at = Instant::now();
+        daemon.conn.input(run, InputEvent::Paste(typed)).await.unwrap();
+        daemon.until(Duration::from_secs(30), |daemon| daemon.exit.is_some()).await.unwrap();
+        let ended = typed_at.elapsed();
+        assert_eq!(daemon.exit, Some(KernelExit::Code(0)));
+        assert!(ended >= console_host::EXIT_GRACE, "the output had its grace: {ended:?}");
+        daemon.until_closed(STEP).await.unwrap();
+    });
+    assert_eq!(host.wait(STEP), Some(0));
+}
+
+/// Spec §6.8, §7.1: a daemon of another release channel is refused (the host closes the
+/// connection after its `hello_ack`), and the host goes on serving the daemon of its own.
+fn a_daemon_of_another_channel_is_refused_and_the_host_serves_its_own() {
+    let dir = private_dir();
+    let registry = dir.path().join("hosts");
+    let channel = unique_channel("own");
+    let kernel_session = KernelSessionId::new();
+    let mut host = start_host_child(&registry, &channel, kernel_session, &dir.path().join("h.log"));
+    let identity = common::identity(&channel);
+    let other = common::identity(&unique_channel("other"));
+    runtime().block_on(async {
+        let refused = consoled::hosts::connect_when_listening(kernel_session, &other, STEP).await;
+        assert!(
+            matches!(refused, Err(ConnectionError::Closed | ConnectionError::Ipc(_))),
+            "{refused:?}"
+        );
+        let mut daemon = Daemon::connect(kernel_session, &identity, 0, Vec::new()).await.unwrap();
+        daemon.launch(kernel_launch("print", &[(COUNT, "5".into())])).await.unwrap();
+        daemon.until(STEP, |daemon| daemon.exit.is_some()).await.unwrap();
+        assert_eq!(daemon.lines, expected_lines(5));
+        daemon.until_closed(STEP).await.unwrap();
+    });
+    assert_eq!(host.wait(STEP), Some(0));
+}
+
+/// A host asked to stop ends its kernel and exits; the frames it had queued for its daemon are
+/// written whole, so the daemon reads the end of the connection at a frame boundary (a frame
+/// cut short would be `IpcError::Closed`). The host runs in this process, as the debugger's
+/// `--foreground` host does.
+fn a_host_asked_to_stop_writes_its_last_frames_whole() {
+    let dir = private_dir();
+    let channel = unique_channel("stop");
+    let identity = common::identity(&channel);
+    let kernel_session = KernelSessionId::new();
+    let options = HostOptions { channel, kernel_session, registry_dir: dir.path().join("hosts") };
+    let (stop, shutdown) = tokio::sync::mpsc::unbounded_channel();
+    let host = std::thread::spawn(move || console_host::run(&options, shutdown));
+    runtime().block_on(async {
+        let mut daemon = Daemon::connect(kernel_session, &identity, 0, Vec::new()).await.unwrap();
+        daemon.launch(kernel_launch("flood", &[(TAG, "stop".into())])).await.unwrap();
+        daemon.until(STEP, |daemon| daemon.lines.len() >= 20_000).await.unwrap();
+        stop.send(()).unwrap();
+        // From here the daemon only reads: the host no longer does.
+        (daemon.hold_acks, daemon.hold_credit) = (true, true);
+        daemon.until_closed(STEP).await.unwrap();
+    });
+    host.join().unwrap().unwrap();
+}
+
 /// Spec §6.6 `Failed(reason)`: a program that does not exist is reported, and the host exits.
 fn a_kernel_that_cannot_start_is_reported_and_the_host_exits() {
     let dir = private_dir();
@@ -239,7 +413,7 @@ fn a_session_ended_before_launch_ends_the_host() {
         daemon.until_closed(STEP).await.unwrap();
     });
     assert_eq!(host.wait(STEP), Some(0));
-    assert!(discover(&registry).unwrap().is_empty());
+    assert!(discover(&registry).is_empty());
 }
 
 /// Spec §7.1 first-instance creation: a second host cannot take the endpoint of a kernel
@@ -257,7 +431,8 @@ fn a_second_host_for_one_kernel_session_is_refused() {
         let mut second =
             start_host_child(&registry, &channel, kernel_session, &dir.path().join("2.log"));
         assert_eq!(second.wait(STEP), Some(1), "the second host must not start");
-        let registered = discover(&registry).unwrap();
+        // Read without connecting: the test daemon keeps its connection.
+        let registered = registrations(&registry);
         assert_eq!(registered.len(), 1);
         assert_eq!(registered[0].pid, first.0.id());
         daemon.conn.send(&HostCommand::Terminate).await.unwrap();
@@ -336,12 +511,8 @@ fn a_host_outlives_the_job_or_process_group_of_its_launcher() {
     let mut stdout = BufReader::new(launcher.0.stdout.take().unwrap());
     let result = read_marked(&mut stdout, "result").unwrap();
     if result == "refused" {
-        println!(
-            "SKIP: a_host_outlives_the_job_or_process_group_of_its_launcher: a job of this test \
-             process forbids breakaway, so the host was not started (run it with \
-             `remote run --direct-nextest`)"
-        );
-        assert!(discover(&registry).unwrap().is_empty(), "nothing may have started");
+        assert!(discover(&registry).is_empty(), "nothing may have started");
+        detachment_refused("a_host_outlives_the_job_or_process_group_of_its_launcher");
         return;
     }
     assert!(result.starts_with("spawned "), "{result}");

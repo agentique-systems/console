@@ -341,7 +341,10 @@ impl Pty {
     /// the foreground process group (POSIX) or the console delivers `CTRL_C_EVENT` (Windows);
     /// a program in raw mode reads the byte as a key instead.
     ///
-    /// This never ends the session by itself and does not wait for anything.
+    /// This never ends the session by itself and does not wait for the program to react. The
+    /// write itself waits while the terminal's input is full (a program that reads none, on
+    /// POSIX with unread lines in the line discipline's buffer), until there is room or the
+    /// terminal is gone: a caller that must stay responsive calls it from a thread of its own.
     pub fn interrupt(&self) -> Result<(), PtyError> {
         self.inner.interrupt()
     }

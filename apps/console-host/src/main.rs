@@ -6,7 +6,7 @@
 //!              [--foreground] [--log-level <level>]
 //! ```
 //!
-//! The daemon starts it detached (`console_session::spawn_host`); its log is its standard
+//! The daemon starts it detached (`consoled::hosts::spawn_host`); its log is its standard
 //! error, which the daemon points at a file. `--foreground` is for running it under a debugger
 //! from a terminal (spec §13.5): it logs at debug level unless told otherwise, and Ctrl-C (or
 //! closing the terminal) ends the kernel and the host.

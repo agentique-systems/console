@@ -4,43 +4,51 @@
 //! containment, and one emulator instance (spec §2.2, §5.1). It owns no durable state. It
 //! serves one private endpoint for its daemon (spec §6.3, §7.1), registered in the registry
 //! directory of its release channel so that a restarted daemon finds it
-//! (`console_session::registry`), and it keeps running when its daemon dies: output waits
+//! (`console_platform::registry`), and it keeps running when its daemon dies: output waits
 //! within the daemon's credit and the 8 MB budget, then the kernel blocks until a daemon
 //! reconnects and resumes (spec §6.8, §10.3).
 //!
 //! **Start.** The daemon starts the host detached, outside any job object or process group it
-//! could be killed with (`console_session::spawn_host`, spec §6.3, §6.8). The launch spec
+//! could be killed with (`consoled::hosts::spawn_host`, spec §6.3, §6.8). The launch spec
 //! arrives in `launch`, never on the command line. `--foreground` keeps the host attached to
 //! the terminal it was started from, for a debugger (spec §13.5).
 //!
 //! **End.** The host exits when its kernel session has ended (the kernel exited, could not
 //! start, or was never launched and the daemon ended the session) and the daemon has
 //! acknowledged everything; or when it is asked to stop ([`serve`]'s `shutdown`), after its
-//! kernel was killed.
+//! kernel was killed. Frames already queued for the daemon are written whole before it exits
+//! (at most [`LAST_FRAMES_WAIT`]). The output of an exited kernel ends when its pseudoterminal
+//! reports the end, or [`EXIT_GRACE`] after the exit if something outside the kernel's process
+//! group holds the terminal (see `ExitGrace`).
 //!
-//! **One daemon at a time.** A new connection replaces the current one: only the daemon that
-//! holds its channel's instance lock connects to its hosts (spec §6.8), so a new connection is
-//! that daemon after a reconnect. Peers of another user never get a connection (spec §7.1).
+//! **One daemon at a time.** A new connection replaces the current one at once, before its
+//! handshake. The endpoint admits only processes of the host's user (spec §7.1), and the host
+//! serves only a daemon of its own release channel: one that names another channel in its
+//! `hello_ack` is disconnected (`console_session::ProtocolError::WrongChannel`). Of the
+//! daemons of a channel, only the one that holds the channel's instance lock looks for its
+//! hosts (spec §6.8), so a new connection is normally that daemon after a reconnect; another
+//! process of the user that connects can still take the host away from it, which the trust
+//! zone of spec §12.1 allows.
 //!
 //! The loop is a [`console_session::Engine`] driven by one Tokio task on a current-thread
-//! runtime, plus the kernel's reader, writer, and waiter threads ([`kernel`]) and one reader
-//! and one writer task per connection. Nothing polls: with an idle kernel and no daemon
-//! traffic every thread sleeps (spec §1.5 M-09).
+//! runtime, plus the kernel's reader, writer, waiter, and interrupter threads ([`kernel`]) and
+//! one reader and one writer task per connection. Nothing polls: with an idle kernel and no
+//! daemon traffic every thread sleeps (spec §1.5 M-09). Screen timing runs on a monotonic
+//! clock; the wall clock only stamps events (spec §5.3).
 
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use console_domain::ids::KernelSessionId;
 use console_domain::time::Timestamp;
-use console_platform::ipc::{
-    Connection, FrameReader, FrameWriter, HostEndpoint, IpcError, Listener,
-};
+use console_platform::ipc::{Connection, FrameReader, HostEndpoint, IpcError, Listener};
 use console_platform::registry::{self, Registration};
 use console_protocol::Channel;
 use console_protocol::common::codec;
 use console_protocol::host::pb;
-use console_session::Engine;
 use console_session::engine::Action;
+use console_session::{Engine, Frame};
+use tokio::io::AsyncWriteExt as _;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -65,14 +73,31 @@ const INCOMING_MESSAGES: usize = 16;
 /// Messages for the daemon that may wait for the connection's writer.
 const OUTGOING_MESSAGES: usize = 16;
 
+/// How long the output of an exited kernel may take to end, counted while the host takes
+/// output (see [`ExitGrace`]; spec §6.7: each escalation step waits 5 s *(tunable)*).
+pub const EXIT_GRACE: Duration = Duration::from_secs(5);
+
+/// How long the host, when it exits, waits for its daemon to take the frames already queued
+/// for it *(tunable)*. A daemon that reads nothing for that long gets a cut frame instead.
+pub const LAST_FRAMES_WAIT: Duration = Duration::from_secs(5);
+
+/// The pause after a failed `accept`. It doubles with each failure in a row up to
+/// [`ACCEPT_RETRY_MAX`], so that a persistent failure (no descriptors left) neither spins the
+/// loop nor floods the log.
+const ACCEPT_RETRY_MIN: Duration = Duration::from_millis(10);
+
+/// The longest pause between two attempts to accept after failures.
+const ACCEPT_RETRY_MAX: Duration = Duration::from_secs(1);
+
 /// What a session host is started with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostOptions {
-    /// The release channel of the daemon that started it.
+    /// The release channel of the daemon that started it; only a daemon of this channel is
+    /// served.
     pub channel: Channel,
     /// The kernel session it serves.
     pub kernel_session: KernelSessionId,
-    /// Where it registers (`console_session::registry`).
+    /// Where it registers (`console_platform::registry`).
     pub registry_dir: PathBuf,
 }
 
@@ -91,10 +116,91 @@ pub enum HostError {
     Runtime(#[source] std::io::Error),
 }
 
-/// Wall-clock time for the engine's timestamps.
+/// Wall-clock time for the engine's timestamps (never for timing: see `serve`'s monotonic
+/// `origin`).
 fn now() -> Timestamp {
     let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     Timestamp(u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// When the host stops waiting for the end of an exited kernel's output (spec §6.6, §6.7).
+///
+/// On POSIX the end comes when the last process holding the terminal is gone. A process outside
+/// the kernel's process group can hold it after the kernel exited, such as a background job of
+/// an interactive shell, which job control puts in a group of its own; the hang-up the host
+/// sends to the kernel's group at the exit does not reach it, and without a bound the session
+/// would never end. So the output of an exited kernel gets [`EXIT_GRACE`]; then the host kills
+/// the kernel's containment and treats the pseudoterminal as closed, whatever still holds it.
+///
+/// The grace counts only time in which the host takes output. While the engine takes none (no
+/// credit, or the budget is full because no daemon acknowledges), the program's output waits
+/// in the pseudoterminal, and cutting it then would lose output the kernel wrote before it
+/// exited (spec §6.8: a host holds output until a daemon reconnects). Output that was written
+/// before the exit is ahead of anything written later and is read within that time.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct ExitGrace {
+    /// What is left of the grace: `None` until the kernel exits, and after the cut.
+    left: Option<Duration>,
+    /// Since when the host takes output, while it does.
+    taking_since: Option<Instant>,
+}
+
+impl ExitGrace {
+    /// The kernel exited.
+    fn start(&mut self) {
+        if self.left.is_none() {
+            *self = Self { left: Some(EXIT_GRACE), taking_since: None };
+        }
+    }
+
+    /// Called on every turn of the loop with whether the engine takes output now: when the
+    /// grace ends, if it is running. Time in which the engine took no output is not counted.
+    fn deadline(&mut self, now: Instant, taking: bool) -> Option<Instant> {
+        let left = self.left?;
+        if taking {
+            Some(*self.taking_since.get_or_insert(now) + left)
+        } else {
+            if let Some(since) = self.taking_since.take() {
+                self.left = Some(left.saturating_sub(now.saturating_duration_since(since)));
+            }
+            None
+        }
+    }
+
+    /// The grace ended, or the output ended by itself.
+    fn stop(&mut self) {
+        self.left = None;
+        self.taking_since = None;
+    }
+}
+
+/// Pauses between attempts to accept a connection after failures.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct AcceptRetry {
+    /// The pause after the last failure; `None` after a success.
+    delay: Option<Duration>,
+    /// No attempt before this.
+    paused_until: Option<Instant>,
+}
+
+impl AcceptRetry {
+    /// An attempt failed at `now`: returns the pause before the next one.
+    fn failed(&mut self, now: Instant) -> Duration {
+        let delay = self.delay.map_or(ACCEPT_RETRY_MIN, |delay| (delay * 2).min(ACCEPT_RETRY_MAX));
+        self.delay = Some(delay);
+        self.paused_until = Some(now + delay);
+        delay
+    }
+
+    /// A connection was accepted.
+    fn succeeded(&mut self) {
+        self.delay = None;
+    }
+
+    /// The pause is over.
+    fn resume(&mut self) {
+        self.paused_until = None;
+    }
 }
 
 /// Removes the registration when the host stops, on every path.
@@ -117,25 +223,46 @@ enum Incoming {
     Closed,
 }
 
-/// The sending half of one daemon connection, and its tasks (aborted on drop).
-struct Outgoing {
-    sender: mpsc::Sender<pb::HostMessage>,
-    tasks: [JoinHandle<()>; 2],
+/// The tasks of one daemon connection, aborted on drop.
+struct Tasks {
+    reader: JoinHandle<()>,
+    writer: JoinHandle<()>,
 }
 
-impl Drop for Outgoing {
+impl Drop for Tasks {
     fn drop(&mut self) {
-        for task in &self.tasks {
-            task.abort();
+        self.reader.abort();
+        self.writer.abort();
+    }
+}
+
+/// The sending half of one daemon connection, and its tasks. Dropping it ends the connection
+/// at once (a connection that is replaced or broken); [`Outgoing::finish`] ends it when the
+/// host exits.
+struct Outgoing {
+    sender: mpsc::Sender<Frame>,
+    tasks: Tasks,
+}
+
+impl Outgoing {
+    /// Ends the connection when the host exits: reading stops, and the writer writes the frames
+    /// queued so far, each whole, then ends (at most [`LAST_FRAMES_WAIT`]), instead of being
+    /// cut off inside a frame.
+    async fn finish(self) {
+        let Outgoing { sender, mut tasks } = self;
+        tasks.reader.abort();
+        drop(sender);
+        if tokio::time::timeout(LAST_FRAMES_WAIT, &mut tasks.writer).await.is_err() {
+            tracing::info!("the daemon did not take the last frames in time");
         }
     }
 }
 
 /// Starts the reader and writer tasks of a new connection numbered `epoch`.
 fn start_link(connection: Connection, epoch: u64) -> (mpsc::Receiver<(u64, Incoming)>, Outgoing) {
-    let (read, write) = tokio::io::split(connection);
+    let (read, mut write) = tokio::io::split(connection);
     let (to_loop, incoming) = mpsc::channel(INCOMING_MESSAGES);
-    let (sender, mut from_loop) = mpsc::channel::<pb::HostMessage>(OUTGOING_MESSAGES);
+    let (sender, mut from_loop) = mpsc::channel::<Frame>(OUTGOING_MESSAGES);
     let closed = to_loop.clone();
     let reader = tokio::spawn(async move {
         let mut reader = FrameReader::new(read, codec());
@@ -155,17 +282,22 @@ fn start_link(connection: Connection, epoch: u64) -> (mpsc::Receiver<(u64, Incom
         }
         let _ = to_loop.send((epoch, Incoming::Closed)).await;
     });
+    // The engine's frames are complete (length and payload, `console_protocol::common::codec`)
+    // and are written as they are.
     let writer = tokio::spawn(async move {
-        let mut writer = FrameWriter::new(write, codec());
-        while let Some(message) = from_loop.recv().await {
-            if let Err(error) = writer.write(&message).await {
+        while let Some(frame) = from_loop.recv().await {
+            let written = async {
+                write.write_all(&frame).await?;
+                write.flush().await
+            };
+            if let Err(error) = written.await {
                 tracing::info!(%error, "writing to the daemon failed");
                 let _ = closed.send((epoch, Incoming::Closed)).await;
                 return;
             }
         }
     });
-    (incoming, Outgoing { sender, tasks: [reader, writer] })
+    (incoming, Outgoing { sender, tasks: Tasks { reader, writer } })
 }
 
 async fn receive(
@@ -179,21 +311,17 @@ async fn receive(
 
 /// A place in the writer's queue. Owned, so that no borrow of the connection outlives the
 /// `select!` that waits for it.
-async fn reserve(
-    sender: Option<mpsc::Sender<pb::HostMessage>>,
-) -> Option<mpsc::OwnedPermit<pb::HostMessage>> {
+async fn reserve(sender: Option<mpsc::Sender<Frame>>) -> Option<mpsc::OwnedPermit<Frame>> {
     match sender {
         Some(sender) => sender.reserve_owned().await.ok(),
         None => std::future::pending().await,
     }
 }
 
-async fn sleep_until(deadline: Option<Timestamp>) {
+/// Waits until `deadline` on the monotonic clock; forever without one.
+async fn sleep_until(deadline: Option<Instant>) {
     match deadline {
-        Some(deadline) => {
-            let wait = deadline.0.saturating_sub(now().0);
-            tokio::time::sleep(Duration::from_millis(wait)).await;
-        }
+        Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
         None => std::future::pending().await,
     }
 }
@@ -271,7 +399,9 @@ pub async fn serve(
     let _registered = Registered { dir: options.registry_dir.clone(), kernel_session };
     tracing::info!(%kernel_session, channel = %options.channel, %endpoint, "session host listening");
 
-    let mut engine: Engine<Screen> = Engine::new(kernel_session, VERSION);
+    // The engine's screen timing runs on this monotonic clock (spec §5.3).
+    let origin = Instant::now();
+    let mut engine: Engine<Screen> = Engine::new(kernel_session, options.channel.clone(), VERSION);
     let (output_tx, mut output_rx) = mpsc::channel::<Output>(OUTPUT_CHUNKS);
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<Event>();
     let mut kernel: Option<Kernel> = None;
@@ -281,6 +411,8 @@ pub async fn serve(
     let mut epoch = 0u64;
     let mut stopping = false;
     let mut exited = false;
+    let mut grace = ExitGrace::default();
+    let mut accept_retry = AcceptRetry::default();
 
     loop {
         // Output taken now may produce replies and lines; actions run right after it.
@@ -293,24 +425,26 @@ pub async fn serve(
             }
         }
         act(&mut engine, &mut kernel, kernel_session, &output_tx, &event_tx);
-        engine.tick(now());
+        engine.tick(origin.elapsed());
         if let Some(outgoing) = &outgoing {
             while engine.has_message() {
                 let Ok(permit) = outgoing.sender.try_reserve() else { break };
-                if let Some(message) = engine.poll_message() {
-                    permit.send(message);
+                if let Some(frame) = engine.poll_message() {
+                    permit.send(frame);
                 }
             }
         }
         if engine.is_done() || (stopping && (exited || kernel.is_none())) {
             break;
         }
-        let deadline = engine.next_deadline();
+        let screen_due = engine.next_deadline().map(|after| origin + after);
         let take_output = pending.is_none() && engine.wants_pty_output();
+        let output_cut = grace.deadline(Instant::now(), engine.wants_pty_output());
         let can_send = outgoing.is_some() && engine.has_message();
         tokio::select! {
-            accepted = listener.accept() => match accepted {
+            accepted = listener.accept(), if accept_retry.paused_until.is_none() => match accepted {
                 Ok(connection) => {
+                    accept_retry.succeeded();
                     epoch += 1;
                     tracing::info!(peer_pid = ?connection.peer_pid(), "a daemon connected");
                     let (receiver, sender) = start_link(connection, epoch);
@@ -318,8 +452,12 @@ pub async fn serve(
                     outgoing = Some(sender);
                     engine.connected();
                 }
-                Err(error) => tracing::warn!(%error, "accepting a connection failed"),
+                Err(error) => {
+                    let pause = accept_retry.failed(Instant::now());
+                    tracing::warn!(%error, ?pause, "accepting a connection failed");
+                }
             },
+            () = sleep_until(accept_retry.paused_until) => accept_retry.resume(),
             received = receive(&mut incoming) => match received {
                 Some((from, Incoming::Message(message, len))) if from == epoch => {
                     if let Err(error) = engine.receive(message, len, now()) {
@@ -340,13 +478,16 @@ pub async fn serve(
                 }
             },
             permit = reserve(outgoing.as_ref().map(|link| link.sender.clone())), if can_send => {
-                if let (Some(permit), Some(message)) = (permit, engine.poll_message()) {
-                    permit.send(message);
+                if let (Some(permit), Some(frame)) = (permit, engine.poll_message()) {
+                    permit.send(frame);
                 }
             },
             chunk = output_rx.recv(), if take_output => match chunk {
                 Some(Output::Bytes(bytes)) => pending = Some((bytes, 0)),
-                Some(Output::End) | None => engine.pty_closed(now()),
+                Some(Output::End) | None => {
+                    grace.stop();
+                    engine.pty_closed(now());
+                }
             },
             Some(event) = event_rx.recv() => match event {
                 Event::Written(credit) => engine.written(credit),
@@ -359,9 +500,23 @@ pub async fn serve(
                     if let Some(kernel) = kernel.as_ref() {
                         kernel.terminate();
                     }
+                    grace.start();
                 }
             },
-            () = sleep_until(deadline) => {},
+            () = sleep_until(screen_due) => {},
+            () = sleep_until(output_cut) => {
+                tracing::warn!(
+                    grace = ?EXIT_GRACE,
+                    "the kernel exited and its terminal stays open (a process outside its \
+                     process group holds it); ending its containment and its output"
+                );
+                grace.stop();
+                if let Some(kernel) = kernel.as_ref() {
+                    kernel.kill();
+                }
+                pending = None;
+                engine.pty_closed(now());
+            },
             Some(()) = shutdown.recv(), if !stopping => {
                 tracing::info!("asked to stop; ending the kernel");
                 stopping = true;
@@ -372,6 +527,55 @@ pub async fn serve(
         }
     }
     tracing::info!(done = engine.is_done(), "session host exiting");
-    drop((incoming, outgoing, listener, kernel));
+    drop((incoming, listener, kernel));
+    if let Some(outgoing) = outgoing {
+        outgoing.finish().await;
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Spec §6.7: an exited kernel's output gets five seconds of the host's attention; time in
+    /// which the host takes no output (no daemon reads) does not count, so output waiting for a
+    /// daemon is never cut off.
+    #[test]
+    fn the_exit_grace_counts_only_time_in_which_output_is_taken() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut grace = ExitGrace::default();
+        assert_eq!(grace.deadline(at(0), true), None, "no grace before the kernel exits");
+        grace.start();
+        assert_eq!(grace.deadline(at(0), true), Some(at(0) + EXIT_GRACE));
+        assert_eq!(grace.deadline(at(1_000), true), Some(at(0) + EXIT_GRACE), "unchanged");
+        // Two seconds taken, then the daemon goes away for a minute.
+        assert_eq!(grace.deadline(at(2_000), false), None);
+        assert_eq!(grace.deadline(at(62_000), false), None, "not counted while nothing is taken");
+        // Output is taken again: three seconds are left.
+        assert_eq!(grace.deadline(at(62_000), true), Some(at(65_000)));
+        // A second exit report changes nothing; the end of the output stops it.
+        grace.start();
+        assert_eq!(grace.deadline(at(63_000), true), Some(at(65_000)));
+        grace.stop();
+        assert_eq!(grace.deadline(at(70_000), true), None);
+    }
+
+    /// A persistent failure to accept does not spin the loop: the pauses double up to a
+    /// second, and a success starts over.
+    #[test]
+    fn failed_accepts_back_off_and_a_success_starts_over() {
+        let now = Instant::now();
+        let mut retry = AcceptRetry::default();
+        let pauses: Vec<Duration> = (0..10).map(|_| retry.failed(now)).collect();
+        assert_eq!(pauses[0], ACCEPT_RETRY_MIN);
+        assert!(pauses.windows(2).all(|pair| pair[1] == (pair[0] * 2).min(ACCEPT_RETRY_MAX)));
+        assert_eq!(pauses[9], ACCEPT_RETRY_MAX);
+        assert_eq!(retry.paused_until, Some(now + ACCEPT_RETRY_MAX));
+        retry.resume();
+        assert_eq!(retry.paused_until, None);
+        retry.succeeded();
+        assert_eq!(retry.failed(now), ACCEPT_RETRY_MIN);
+    }
 }

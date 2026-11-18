@@ -10,8 +10,8 @@
 //!   with timestamps at each hop: input sent → bytes written to the pseudoterminal, and bytes
 //!   read from it → screen update received. In-process host (so one clock sees every hop) and
 //!   the real binary (end to end).
-//! * **Memory and idle cost** per host (M-09), and **start-up time** (spawn → registered →
-//!   listening → kernel running).
+//! * **Memory and idle cost** per host (M-09), memory with the whole 8 MB budget held (spec
+//!   §10.3), and **start-up time** (spawn → registered → connected → kernel running).
 //!
 //! Results are printed as `MEASURE <name> <value>` lines; `docs/progress/spikes/H.md` quotes
 //! them.
@@ -36,7 +36,8 @@ use console_integration_tests::os;
 use console_platform::registry::registration_path;
 use console_platform::spawn::SpawnError;
 use console_protocol::host::{HOST_UNACKED_BUDGET, HostCommand, HostEvent};
-use consoled::hosts::{FromHost, HostCommandLine, HostConnection, discover};
+use console_terminal::MAX_PENDING_BYTES;
+use consoled::hosts::{FromHost, HostCommandLine, HostConnection};
 
 const TESTS: &[Test] = &[
     (
@@ -45,6 +46,7 @@ const TESTS: &[Test] = &[
     ),
     ("hop_cost_of_a_typed_character", hop_cost_of_a_typed_character),
     ("memory_and_idle_cost_of_a_host", memory_and_idle_cost_of_a_host),
+    ("memory_of_a_host_at_its_full_budget", memory_of_a_host_at_its_full_budget),
     ("start_up_time_of_a_host", start_up_time_of_a_host),
 ];
 
@@ -204,16 +206,16 @@ fn test_daemon() -> i32 {
             }
             let mut conn =
                 consoled::hosts::connect_when_listening(kernel_session, &identity, STEP).await?;
-            let listening = started.elapsed();
+            let to_connected = started.elapsed();
             conn.resume(0).await?;
-            connected.push((kernel_session, conn, listening));
+            connected.push((kernel_session, conn, to_connected));
         }
         let mut launched = std::collections::BTreeMap::new();
-        for (index, (kernel_session, mut conn, listening)) in connected.into_iter().enumerate() {
+        for (index, (kernel_session, mut conn, to_connected)) in connected.into_iter().enumerate() {
             let launch = kernel_launch("flood", &[(TAG, format!("h{index}"))]);
             let run = console_domain::ids::RunId::new();
             conn.send(&HostCommand::Launch { launch, size: size(), raw_run: Some(run) }).await?;
-            launched.insert(kernel_session, (Instant::now(), listening));
+            launched.insert(kernel_session, (Instant::now(), to_connected));
             let (dir, reports_to) = (store.clone(), reports_tx.clone());
             tokio::spawn(async move {
                 if let Err(error) = keep(conn, kernel_session, dir, flowing, reports_to).await {
@@ -225,11 +227,11 @@ fn test_daemon() -> i32 {
         while running.len() < hosts || seen.len() < hosts {
             match reports.recv().await {
                 Some(Report::Started(kernel_session)) => {
-                    if let Some((sent, listening)) = launched.get(&kernel_session) {
+                    if let Some((sent, to_connected)) = launched.get(&kernel_session) {
                         let to_running = millis(sent.elapsed());
                         say(format!(
                             "host {kernel_session} {:.3} {to_running:.3}",
-                            millis(*listening)
+                            millis(*to_connected)
                         ));
                     }
                     running.insert(kernel_session);
@@ -330,13 +332,13 @@ fn twenty_busy_hosts_survive_their_daemon_and_resume_without_loss() {
     let deadline = Instant::now() + STEP;
 
     let mut sessions = Vec::new();
-    let (mut listening, mut running) = (Vec::new(), Vec::new());
+    let (mut connected, mut running) = (Vec::new(), Vec::new());
     let flowing_since = loop {
         let report = match reports.recv_timeout(deadline.saturating_duration_since(Instant::now()))
         {
             Ok(report) => report,
             Err(error) => {
-                for registration in discover(&registry).unwrap_or_default() {
+                for registration in registrations(&registry) {
                     cleanup.hosts.entry(registration.kernel_session).or_insert(0);
                 }
                 panic!("the test daemon ended, or not every host flowed within {STEP:?}: {error}");
@@ -345,18 +347,16 @@ fn twenty_busy_hosts_survive_their_daemon_and_resume_without_loss() {
         let words: Vec<&str> = report.split(' ').collect();
         match words.as_slice() {
             ["refused"] => {
-                println!(
-                    "SKIP: twenty_busy_hosts_survive_their_daemon_and_resume_without_loss: a job \
-                     of this test process forbids breakaway (run it with `remote run \
-                     --direct-nextest`)"
+                detachment_refused(
+                    "twenty_busy_hosts_survive_their_daemon_and_resume_without_loss",
                 );
                 return;
             }
-            ["host", session, listen, run] => {
+            ["host", session, to_connected, run] => {
                 let session: KernelSessionId = session.parse().unwrap();
                 sessions.push(session);
                 cleanup.hosts.insert(session, 0);
-                listening.push(listen.parse::<f64>().unwrap());
+                connected.push(to_connected.parse::<f64>().unwrap());
                 running.push(run.parse::<f64>().unwrap());
             }
             ["flowing", _] => break Instant::now(),
@@ -364,7 +364,7 @@ fn twenty_busy_hosts_survive_their_daemon_and_resume_without_loss() {
         }
     };
     assert_eq!(sessions.len(), hosts_wanted);
-    report("survival.start_listening_ms", &mut listening);
+    report("survival.start_to_connected_ms", &mut connected);
     report("survival.launch_to_running_ms_while_others_start", &mut running);
     eprintln!("survival: {} hosts flowing", sessions.len());
 
@@ -384,11 +384,8 @@ fn twenty_busy_hosts_survive_their_daemon_and_resume_without_loss() {
     std::thread::sleep(Duration::from_secs(3));
 
     eprintln!("survival: the daemon was killed; reconnecting");
-    let registered: BTreeSet<KernelSessionId> = discover(&registry)
-        .unwrap()
-        .into_iter()
-        .map(|registration| registration.kernel_session)
-        .collect();
+    let registered: BTreeSet<KernelSessionId> =
+        discover(&registry).into_iter().map(|registration| registration.kernel_session).collect();
     let started: BTreeSet<KernelSessionId> = sessions.iter().copied().collect();
     assert_eq!(registered, started, "every host is registered");
 
@@ -700,8 +697,52 @@ fn memory_and_idle_cost_of_a_host() {
     assert_eq!(host.wait(STEP), Some(0));
 }
 
-/// Starts one host (`start`), then measures spawn → registered → listening → kernel running,
-/// and ends it.
+/// Spec §10.3: "unacknowledged output lines up to 8 MB". A flooding kernel and a daemon that
+/// returns credit but acknowledges nothing: the host fills its budget and stops reading. Its
+/// resident memory then, against the same host before the kernel started, shows what the held
+/// output costs; it is held as the encoded frames the budget counts.
+fn memory_of_a_host_at_its_full_budget() {
+    let dir = private_dir();
+    let channel = unique_channel("budget");
+    let identity = common::identity(&channel);
+    let kernel_session = KernelSessionId::new();
+    let mut host = start_host_child(
+        &dir.path().join("hosts"),
+        &channel,
+        kernel_session,
+        &dir.path().join("h.log"),
+    );
+    runtime().block_on(async {
+        let mut daemon = Daemon::connect(kernel_session, &identity, 0, Vec::new()).await.unwrap();
+        run_for(&mut daemon, Duration::from_secs(1)).await;
+        let bare = os::child_stats(&host.0);
+        measure("memory.budget.host_without_kernel", bare);
+        daemon.hold_acks = true;
+        daemon.launch(kernel_launch("flood", &[(TAG, "budget".into())])).await.unwrap();
+        // The host reads while unacknowledged output leaves room for one emulator feed.
+        let full = HOST_UNACKED_BUDGET - MAX_PENDING_BYTES as u64;
+        daemon.until(STEP, |daemon| daemon.output_bytes >= full).await.unwrap();
+        run_for(&mut daemon, Duration::from_secs(2)).await;
+        // Within the budget, but for the output of one library piece (as in the survival test).
+        let held = daemon.output_bytes;
+        assert!(held <= HOST_UNACKED_BUDGET + 1024 * 1024, "{held} bytes held");
+        let at_budget = os::child_stats(&host.0);
+        measure("memory.budget.unacknowledged_kib", held / 1024);
+        measure("memory.budget.host_at_full_budget", at_budget);
+        if let (Some(bare), Some(full)) = (bare.working_set, at_budget.working_set) {
+            measure("memory.budget.growth_kib", full.saturating_sub(bare) / 1024);
+        }
+        daemon.conn.ack(daemon.stored).await.unwrap();
+        daemon.hold_acks = false;
+        daemon.conn.send(&HostCommand::Kill).await.unwrap();
+        daemon.until(STEP, |daemon| daemon.exit.is_some()).await.unwrap();
+        daemon.until_closed(STEP).await.unwrap();
+    });
+    assert_eq!(host.wait(STEP), Some(0));
+}
+
+/// Starts one host (`start`), then measures spawn → registered → connected (the daemon has the
+/// host's status) → kernel running, and ends it.
 async fn start_one(
     registry: &Path,
     kernel_session: KernelSessionId,
@@ -715,7 +756,7 @@ async fn start_one(
     }
     let registered = millis(started.elapsed());
     let mut daemon = Daemon::connect(kernel_session, identity, 0, Vec::new()).await.unwrap();
-    let listening = millis(started.elapsed());
+    let connected = millis(started.elapsed());
     let (shell, args) = idle_shell();
     daemon.launch(program_launch(&shell, &args)).await.unwrap();
     daemon.until(STEP, |daemon| daemon.started).await.unwrap();
@@ -724,35 +765,35 @@ async fn start_one(
     daemon.until(STEP, |daemon| daemon.exit.is_some()).await.unwrap();
     daemon.until_closed(STEP).await.unwrap();
     assert!(matches!(daemon.exit, Some(KernelExit::Signal(9))));
-    (registered, listening, running)
+    (registered, connected, running)
 }
 
-/// Spec §19.2 Spike H "start-up time": spawn → endpoint registered → kernel running, for a host
-/// started as a child of the test and for one started detached the way the daemon does.
+/// Spec §19.2 Spike H "start-up time": spawn → registered → connected → kernel running, for a
+/// host started as a child of the test and for one started detached the way the daemon does.
 fn start_up_time_of_a_host() {
     const HOSTS: usize = 10;
     let dir = private_dir();
     let registry = dir.path().join("hosts");
     let channel = unique_channel("start");
     let identity = common::identity(&channel);
-    let (mut registered, mut listening, mut running) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut registered, mut connected, mut running) = (Vec::new(), Vec::new(), Vec::new());
     for index in 0..HOSTS {
         let kernel_session = KernelSessionId::new();
         let started = Instant::now();
         let log = dir.path().join(format!("child-{index}.log"));
         let mut host = start_host_child(&registry, &channel, kernel_session, &log);
-        let (reg, listen, run) =
+        let (reg, connect, run) =
             runtime().block_on(start_one(&registry, kernel_session, &identity, started));
         registered.push(reg);
-        listening.push(listen);
+        connected.push(connect);
         running.push(run);
         assert_eq!(host.wait(STEP), Some(0));
     }
     report("start.child.registered_ms", &mut registered);
-    report("start.child.listening_ms", &mut listening);
+    report("start.child.connected_ms", &mut connected);
     report("start.child.running_ms", &mut running);
 
-    let (mut registered, mut listening, mut running) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut registered, mut connected, mut running) = (Vec::new(), Vec::new(), Vec::new());
     let mut cleanup = DetachedHosts::new(identity.clone());
     for index in 0..HOSTS {
         let kernel_session = KernelSessionId::new();
@@ -767,24 +808,21 @@ fn start_up_time_of_a_host() {
         match consoled::hosts::spawn_host(&command) {
             Ok(_) => {}
             Err(SpawnError::BreakawayRefused { .. }) => {
-                println!(
-                    "SKIP: start_up_time_of_a_host (detached): a job of this test process \
-                     forbids breakaway (run it with `remote run --direct-nextest`)"
-                );
+                detachment_refused("start_up_time_of_a_host (detached)");
                 return;
             }
             Err(error) => panic!("starting a host: {error}"),
         }
         cleanup.hosts.insert(kernel_session, 0);
-        let (reg, listen, run) =
+        let (reg, connect, run) =
             runtime().block_on(start_one(&registry, kernel_session, &identity, started));
         cleanup.hosts.remove(&kernel_session);
         registered.push(reg);
-        listening.push(listen);
+        connected.push(connect);
         running.push(run);
         runtime().block_on(wait_until_gone(kernel_session, &identity, STEP)).unwrap();
     }
     report("start.detached.registered_ms", &mut registered);
-    report("start.detached.listening_ms", &mut listening);
+    report("start.detached.connected_ms", &mut connected);
     report("start.detached.running_ms", &mut running);
 }

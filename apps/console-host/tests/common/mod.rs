@@ -26,6 +26,7 @@ use console_domain::env::ExecEnv;
 use console_domain::ids::{KernelSessionId, RunId};
 use console_domain::kernel::{FailureReason, KernelExit, KernelLevel, LaunchSpec, TerminalSize};
 use console_domain::screen::ScreenUpdate;
+use console_platform::registry::{Registration, kernel_session_of};
 use console_protocol::Channel;
 use console_protocol::host::{HostCommand, HostEvent, HostStatus, OutputStream};
 use consoled::hosts::{ConnectionError, DaemonIdentity, FromHost, HostConnection};
@@ -38,6 +39,12 @@ pub const COUNT: &str = "CONSOLE_HOST_TEST_COUNT";
 pub const EXIT: &str = "CONSOLE_HOST_TEST_EXIT";
 /// A tag the `flood` role puts in every line.
 pub const TAG: &str = "CONSOLE_HOST_TEST_TAG";
+
+/// Set (to any value) where hosts must start detached: `remote run --direct-nextest` passes it
+/// (`-- nextest run --config env.CONSOLE_REQUIRE_DETACHMENT=1 …`). A detachment or survival
+/// test that would print SKIP because breakaway was refused fails instead
+/// ([`detachment_refused`]).
+pub const REQUIRE_DETACHMENT: &str = "CONSOLE_REQUIRE_DETACHMENT";
 
 /// How long one step of a test may take before it fails.
 pub const STEP: Duration = Duration::from_secs(60);
@@ -140,6 +147,15 @@ fn kernel_role(role: &str) -> Option<i32> {
             }
             Some(0)
         }
+        // Prints one line and reads no input, so the terminal's input fills up.
+        "deaf" => {
+            let mut out = stdout.lock();
+            if writeln!(out, "deaf").and_then(|()| out.flush()).is_err() {
+                return Some(1);
+            }
+            std::thread::sleep(Duration::from_secs(600));
+            Some(0)
+        }
         // Echoes every line it reads as "got: <line>"; ends at "quit" or the end of input.
         "echo" => {
             let mut out = stdout.lock();
@@ -158,6 +174,37 @@ fn kernel_role(role: &str) -> Option<i32> {
         }
         _ => None,
     }
+}
+
+/// A detached start of `test` was refused because a job of this test process forbids
+/// breakaway (Windows, inside cargo's job): prints a visible SKIP, or fails the test where
+/// [`REQUIRE_DETACHMENT`] is set.
+pub fn detachment_refused(test: &str) {
+    let reason = "a job of this test process forbids breakaway, so no host was started detached";
+    assert!(
+        std::env::var_os(REQUIRE_DETACHMENT).is_none(),
+        "{test}: {reason}, and {REQUIRE_DETACHMENT} is set"
+    );
+    println!("SKIP: {test}: {reason} (run it with `remote run --direct-nextest`)");
+}
+
+/// The registrations in `dir`, read from the files without connecting to any host
+/// (`consoled::hosts::discover` connects to each, which would replace a test daemon's
+/// connection).
+pub fn registrations(dir: &Path) -> Vec<Registration> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    entries
+        .filter_map(|entry| {
+            let path = entry.ok()?.path();
+            kernel_session_of(&path)?;
+            Registration::read(&path).ok()
+        })
+        .collect()
+}
+
+/// `consoled::hosts::discover` on a runtime of its own.
+pub fn discover(dir: &Path) -> Vec<Registration> {
+    runtime().block_on(consoled::hosts::discover(dir)).expect("the registry can be read")
 }
 
 /// A channel name no other test uses.
@@ -309,8 +356,10 @@ pub struct Daemon {
     pub failed: Option<FailureReason>,
     /// Screen updates received.
     pub screens: Vec<ScreenUpdate>,
-    /// Do not acknowledge (a daemon whose store is slow).
+    /// Do not acknowledge (a daemon whose store does not keep up).
     pub hold_acks: bool,
+    /// Do not return credit (a daemon that does not flush).
+    pub hold_credit: bool,
     /// Keep no lines (a daemon that only ends the session).
     pub ignore_output: bool,
 }
@@ -339,6 +388,7 @@ impl Daemon {
             failed: None,
             screens: Vec::new(),
             hold_acks: false,
+            hold_credit: false,
             ignore_output: false,
         })
     }
@@ -372,6 +422,8 @@ impl Daemon {
                 if !self.hold_acks {
                     self.conn.ack(seq).await?;
                     self.acked = seq;
+                }
+                if !self.hold_credit {
                     self.conn.consumed(credit).await?;
                 }
             }

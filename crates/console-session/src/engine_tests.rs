@@ -4,6 +4,7 @@
 //! produced (spec §6.3, §6.5, §6.8, §10.2, §10.3).
 
 use std::collections::{BTreeMap, VecDeque};
+use std::time::Duration;
 
 use console_domain::env::ExecEnv;
 use console_domain::ids::{KernelSessionId, RunId};
@@ -26,17 +27,41 @@ type Screen = console_terminal::GhosttyScreen;
 #[cfg(not(feature = "ghostty"))]
 type Screen = console_terminal::DefaultScreen;
 
+/// The release channel of the tests' host and daemon.
+const CHANNEL: &str = "t-engine";
+
 /// What the daemon's store holds: lines by index, the reliable messages it stored, and what it
 /// acknowledged (spec §10.2). A daemon may resume from less than it stored; what it gets again
-/// is applied idempotently (lines by index, run events by sequence number).
+/// is applied idempotently (lines by index, run events by sequence number), or the store forgets
+/// what lies beyond the point it resumes from ([`Store::truncate`]).
 #[derive(Debug, Default)]
 struct Store {
     lines: Vec<String>,
+    /// How many lines the store held as of each reliable message it stored, in order.
+    marks: Vec<(u64, usize)>,
     stored_through: u64,
     acked: u64,
     started: Option<u64>,
     exit: Option<KernelExit>,
     failed: Option<FailureReason>,
+    /// The sequence number of the message that ended the session, or 0.
+    ended: u64,
+}
+
+impl Store {
+    /// Forgets everything stored after `through`: a store that keeps only what it resumes
+    /// from.
+    fn truncate(&mut self, through: u64) {
+        self.marks.retain(|(seq, _)| *seq <= through);
+        let kept = self.marks.last().map_or(0, |(_, lines)| *lines);
+        self.lines.truncate(kept);
+        if self.started.is_some_and(|seq| seq > through) {
+            self.started = None;
+        }
+        if self.ended > through {
+            (self.exit, self.failed, self.ended) = (None, None, 0);
+        }
+    }
 }
 
 struct World {
@@ -49,7 +74,10 @@ struct World {
     store: Store,
     /// Credit of stored output not yet returned.
     unreturned: u64,
+    /// The monotonic clock (the engine's screen timing), in milliseconds.
     now: u64,
+    /// The wall clock (timestamps), in milliseconds.
+    wall: u64,
     /// The host received `watch_screen` for the run on this connection.
     host_watching: bool,
     /// The next screen the host sends must be a reset.
@@ -60,11 +88,16 @@ struct World {
     writes: VecDeque<WriteCredit>,
     pty: Vec<u8>,
     fed: usize,
+    /// The pseudoterminal's output ended.
+    closed: bool,
+    /// The current daemon stopped during its handshake: nothing moves between it and the host
+    /// until the next one connects.
+    daemon_gone: bool,
     status: Option<HostStatus>,
 }
 
 fn identity() -> DaemonIdentity {
-    DaemonIdentity::new("test-daemon", Channel::new("t-engine").unwrap())
+    DaemonIdentity::new("test-daemon", Channel::new(CHANNEL).unwrap())
 }
 
 fn size(cols: u16, rows: u16) -> TerminalSize {
@@ -90,19 +123,41 @@ fn command(command: &HostCommand) -> pb::DaemonMessage {
     message(pb::daemon_message::Body::try_from(command).unwrap())
 }
 
+/// A frame the engine yields, decoded as the daemon's reader decodes it, with its payload
+/// length (what credit counts).
+fn decoded(frame: &Frame) -> (pb::HostMessage, u64) {
+    let mut buf = BytesMut::from(&frame[..]);
+    let message = codec().decode::<pb::HostMessage>(&mut buf).unwrap().expect("a whole frame");
+    assert!(buf.is_empty(), "exactly one frame");
+    (message, (frame.len() - HEADER_LEN) as u64)
+}
+
+/// The lines a terminal holds after `bytes` of numbered output: every complete line, and the
+/// partial last one.
+fn lines_of(bytes: &[u8]) -> Vec<String> {
+    let text = std::str::from_utf8(bytes).unwrap();
+    let mut lines: Vec<String> =
+        text.split('\n').map(|line| line.trim_end_matches('\r').to_owned()).collect();
+    while lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    lines
+}
+
 impl World {
     fn new(pty: Vec<u8>) -> Self {
         let session = KernelSessionId::new();
         Self {
             session,
             run: RunId::new(),
-            engine: Engine::new(session, "test-host"),
+            engine: Engine::new(session, Channel::new(CHANNEL).unwrap(), "test-host"),
             link: Link::new(identity(), Some(session)),
             to_daemon: VecDeque::new(),
             to_host: VecDeque::new(),
             store: Store::default(),
             unreturned: 0,
             now: 1_000,
+            wall: 1_700_000_000_000,
             host_watching: false,
             expect_reset: false,
             screens: 0,
@@ -110,12 +165,18 @@ impl World {
             writes: VecDeque::new(),
             pty,
             fed: 0,
+            closed: false,
+            daemon_gone: false,
             status: None,
         }
     }
 
     fn at(&self) -> Timestamp {
-        Timestamp(self.now)
+        Timestamp(self.wall)
+    }
+
+    fn mono(&self) -> Duration {
+        Duration::from_millis(self.now)
     }
 
     /// A new daemon process connects: the old connection's messages in flight are gone.
@@ -124,6 +185,7 @@ impl World {
         self.to_host.clear();
         self.engine.connected();
         self.link = Link::new(identity(), Some(self.session));
+        self.daemon_gone = false;
         self.host_watching = false;
         self.expect_reset = false;
         self.status = None;
@@ -140,14 +202,54 @@ impl World {
     }
 
     /// A new daemon connects and resumes from its store: from what it acknowledged, or from
-    /// everything it stored.
-    fn connect(&mut self, resume_from_acked: bool) {
+    /// everything it stored. With `truncate` the store forgets what it held beyond that point
+    /// and has it resent; without, what is resent must match what it holds.
+    fn connect(&mut self, resume_from_acked: bool, truncate: bool) {
         self.reconnect_without_resuming();
         let stored = if resume_from_acked { self.store.acked } else { self.store.stored_through };
         self.link.resume(stored).unwrap();
+        if truncate {
+            self.store.truncate(stored);
+        } else {
+            self.store.marks.retain(|(seq, _)| *seq <= stored);
+        }
         self.store.acked = stored;
         self.store.stored_through = stored;
         self.pump_daemon();
+    }
+
+    /// A new daemon connects and stops during the handshake, after `stage` of its steps: 0, the
+    /// host's `hello` is not delivered; 1, the daemon answered it; 2, the host sent its
+    /// `status` and input window; 3, the daemon received them and never resumes. The daemon
+    /// then hangs, or its connection closes (`closes`).
+    fn reconnect_partly(&mut self, stage: u8, closes: bool) {
+        self.to_daemon.clear();
+        self.to_host.clear();
+        self.engine.connected();
+        self.link = Link::new(identity(), Some(self.session));
+        self.daemon_gone = false;
+        self.host_watching = false;
+        self.expect_reset = false;
+        self.status = None;
+        self.unreturned = 0;
+        self.pump_host();
+        if stage >= 1 {
+            self.deliver_to_daemon(usize::MAX);
+        }
+        if stage >= 2 {
+            self.deliver_to_host(usize::MAX);
+            self.pump_host();
+        }
+        if stage >= 3 {
+            self.deliver_to_daemon(usize::MAX);
+            assert!(self.status.is_some(), "the status reached the daemon");
+        }
+        self.to_daemon.clear();
+        self.to_host.clear();
+        self.daemon_gone = true;
+        if closes {
+            self.engine.disconnected();
+        }
     }
 
     fn launch(&mut self) {
@@ -161,12 +263,16 @@ impl World {
     }
 
     fn watch(&mut self, watch: bool) {
+        if self.daemon_gone {
+            return;
+        }
         self.link.command(&HostCommand::WatchScreen { run: self.run, watch }).unwrap();
         self.pump_daemon();
     }
 
     fn pump_host(&mut self) {
-        while let Some(message) = self.engine.poll_message() {
+        while let Some(frame) = self.engine.poll_message() {
+            let (message, len) = decoded(&frame);
             if let Some(pb::host_message::Body::Screen(screen)) = &message.body {
                 assert!(self.host_watching, "a screen was sent while not watched");
                 if self.expect_reset {
@@ -174,12 +280,16 @@ impl World {
                     self.expect_reset = false;
                 }
             }
-            let len = message.encoded_len() as u64;
-            self.to_daemon.push_back((message, len));
+            if !self.daemon_gone {
+                self.to_daemon.push_back((message, len));
+            }
         }
     }
 
     fn pump_daemon(&mut self) {
+        if self.daemon_gone {
+            return;
+        }
         while let Some(message) = self.link.poll_message() {
             self.to_host.push_back(message);
         }
@@ -204,9 +314,11 @@ impl World {
     }
 
     fn store_event(&mut self, seq: u64, event: HostEvent) {
+        let mut lines_as_of = self.store.marks.last().map_or(0, |(_, lines)| *lines);
         match event {
             HostEvent::Output { stream, first_line, lines, .. } => {
                 assert_eq!(stream, OutputStream::Run(self.run));
+                lines_as_of = first_line as usize + lines.len();
                 for (offset, line) in lines.into_iter().enumerate() {
                     let index = first_line as usize + offset;
                     let text = line.text.text().to_owned();
@@ -224,10 +336,17 @@ impl World {
                 let first = *self.store.started.get_or_insert(seq);
                 assert_eq!(first, seq, "the run started twice");
             }
-            HostEvent::KernelExited { exit, .. } => self.store.exit = Some(exit),
-            HostEvent::SpawnFailed(reason) => self.store.failed = Some(reason),
+            HostEvent::KernelExited { exit, .. } => {
+                self.store.exit = Some(exit);
+                self.store.ended = seq;
+            }
+            HostEvent::SpawnFailed(reason) => {
+                self.store.failed = Some(reason);
+                self.store.ended = seq;
+            }
             other => panic!("unexpected event {other:?}"),
         }
+        self.store.marks.push((seq, lines_as_of));
     }
 
     fn deliver_to_host(&mut self, count: usize) {
@@ -265,6 +384,9 @@ impl World {
     }
 
     fn ack(&mut self) {
+        if self.daemon_gone {
+            return;
+        }
         if self.store.stored_through > self.store.acked {
             self.link.ack(self.store.stored_through).unwrap();
             self.store.acked = self.store.stored_through;
@@ -273,6 +395,9 @@ impl World {
     }
 
     fn return_credit(&mut self) {
+        if self.daemon_gone {
+            return;
+        }
         self.link.consumed(std::mem::take(&mut self.unreturned));
         self.pump_daemon();
     }
@@ -285,9 +410,22 @@ impl World {
         used
     }
 
+    /// The kernel exits (its output may not have ended yet).
+    fn kernel_exits(&mut self) {
+        self.engine.kernel_exited(KernelExit::Code(0), self.at());
+    }
+
+    /// The pseudoterminal's output ends: no byte after the ones fed so far ever arrives.
+    fn close_pty(&mut self) {
+        self.closed = true;
+        self.engine.pty_closed(self.at());
+    }
+
+    /// Both clocks move on by `ms`.
     fn tick(&mut self, ms: u64) {
         self.now += ms;
-        self.engine.tick(self.at());
+        self.wall += ms;
+        self.engine.tick(self.mono());
     }
 
     fn check_invariants(&self) {
@@ -337,11 +475,14 @@ impl World {
         self.settle();
     }
 
-    /// Ends the kernel and lets everything settle: the session is done.
+    /// Ends the kernel (unless its output already ended) and lets everything settle: the
+    /// session is done.
     fn finish(&mut self) {
-        self.run_out();
-        self.engine.kernel_exited(KernelExit::Code(0), self.at());
-        self.engine.pty_closed(self.at());
+        if !self.closed {
+            self.run_out();
+        }
+        self.kernel_exits();
+        self.close_pty();
         self.settle_until(|world| world.engine.is_done());
         assert!(self.engine.is_done());
         assert_eq!(self.store.exit, Some(KernelExit::Code(0)));
@@ -357,8 +498,13 @@ fn numbered_lines(count: usize) -> (Vec<u8>, Vec<String>) {
 /// A world whose kernel was launched and runs, with `count` numbered lines to come.
 fn started(count: usize) -> (World, Vec<String>) {
     let (bytes, lines) = numbered_lines(count);
-    let mut world = World::new(bytes);
-    world.connect(true);
+    started_with(bytes, lines)
+}
+
+/// A world whose kernel was launched and runs, with `pty` to come.
+fn started_with(pty: Vec<u8>, lines: Vec<String>) -> (World, Vec<String>) {
+    let mut world = World::new(pty);
+    world.connect(true, true);
     let status = world.status.unwrap();
     assert!(!status.launched);
     assert_eq!((status.next_seq, status.run, status.last_input_seq), (1, None, 0));
@@ -395,10 +541,10 @@ fn after_a_reconnect_nothing_reliable_is_sent_before_the_ack_and_everything_afte
     world.link = Link::new(identity(), Some(world.session));
     world.status = None;
     for _ in 0..4 {
-        while let Some(message) = world.engine.poll_message() {
+        while let Some(frame) = world.engine.poll_message() {
+            let (message, len) = decoded(&frame);
             let body = message.body.as_ref().unwrap();
             assert!(!is_reliable(body), "a reliable message before the daemon's ack: {body:?}");
-            let len = message.encoded_len() as u64;
             world.to_daemon.push_back((message, len));
         }
         world.deliver_to_daemon(usize::MAX);
@@ -414,13 +560,51 @@ fn after_a_reconnect_nothing_reliable_is_sent_before_the_ack_and_everything_afte
     assert_eq!(world.store.lines, lines);
 }
 
+/// Spec §10.3: what the budget counts is what is held. Unacknowledged messages are kept as the
+/// frames that were sent, so the bytes held are the encoded lengths the budget counts (plus a
+/// frame header each), and a resend after a reconnect is the very same bytes.
+#[test]
+fn unacknowledged_messages_are_held_as_the_frames_that_were_sent() {
+    let (mut world, lines) = started(2_000);
+    world.feed(16 * 1024);
+    let reliable = |world: &mut World| {
+        let mut frames = BTreeMap::new();
+        while let Some(frame) = world.engine.poll_message() {
+            let (message, _) = decoded(&frame);
+            if message.body.as_ref().is_some_and(is_reliable) {
+                frames.insert(message.seq, frame);
+            }
+        }
+        frames
+    };
+    let sent = reliable(&mut world);
+    assert!(sent.len() > 1, "{} reliable frames", sent.len());
+    let entries = &world.engine.unacked;
+    let held: u64 = entries.iter().map(|entry| entry.frame.len() as u64).sum();
+    let headers = (HEADER_LEN * entries.len()) as u64;
+    assert_eq!(held, world.engine.unacked_bytes() + headers);
+    // The daemon dies before it stores them; the next one resumes from its acknowledgement.
+    world.connect(true, true);
+    world.deliver_to_host(usize::MAX);
+    let resent = reliable(&mut world);
+    for (seq, frame) in &sent {
+        assert_eq!(resent.get(seq), Some(frame), "message {seq} is resent as it was sent");
+    }
+    for (message, len) in resent.values().map(decoded) {
+        world.to_daemon.push_back((message, len));
+    }
+    world.deliver_to_daemon(usize::MAX);
+    world.finish();
+    assert_eq!(world.store.lines, lines);
+}
+
 #[test]
 fn a_daemon_that_returns_credit_but_never_acknowledges_stops_the_reading_at_the_budget() {
     // Long lines, so the budget is reached with fewer of them.
     let line = "x".repeat(70);
     let bytes: Vec<u8> = (0..200_000).flat_map(|_| format!("{line}\r\n").into_bytes()).collect();
     let mut world = World::new(bytes);
-    world.connect(true);
+    world.connect(true, true);
     world.launch();
     for _ in 0..100_000 {
         world.pump_host();
@@ -447,7 +631,7 @@ fn a_daemon_that_returns_credit_but_never_acknowledges_stops_the_reading_at_the_
 fn a_daemon_that_returns_no_credit_receives_at_most_its_window_and_reading_stops() {
     let (bytes, _) = numbered_lines(200_000);
     let mut world = World::new(bytes);
-    world.connect(true);
+    world.connect(true, true);
     world.launch();
     for _ in 0..10_000 {
         world.pump_host();
@@ -491,7 +675,7 @@ fn screens_flow_only_while_watched_and_start_with_a_reset_on_every_connection() 
     // A new connection watches nothing until it says so (pump_host asserts it).
     world.watch(true);
     world.deliver_to_host(usize::MAX);
-    world.connect(true);
+    world.connect(true, true);
     world.feed(200);
     world.settle();
     world.watch(true);
@@ -502,7 +686,7 @@ fn screens_flow_only_while_watched_and_start_with_a_reset_on_every_connection() 
 #[test]
 fn a_synchronized_update_holds_the_screen_until_its_timeout() {
     let mut world = World::new(b"\x1b[?2026hheld".to_vec());
-    world.connect(true);
+    world.connect(true, true);
     world.launch();
     world.settle();
     world.run_out();
@@ -510,11 +694,77 @@ fn a_synchronized_update_holds_the_screen_until_its_timeout() {
     world.settle();
     assert_eq!(world.screens, 0, "the synchronized update holds the first screen");
     let deadline = world.engine.next_deadline().expect("a deadline for the timeout");
-    world.now = deadline.0;
-    world.engine.tick(world.at());
+    world.now = u64::try_from(deadline.as_millis()).unwrap();
+    world.engine.tick(deadline);
     world.pump_host();
     world.deliver_to_daemon(usize::MAX);
     assert_eq!(world.screens, 1, "after the timeout the screen is sent");
+}
+
+/// Spec §5.3: screen timing runs on the monotonic clock, timestamps on the wall clock. A wall
+/// clock that jumps back an hour does not hold the next screen until it has caught up, and one
+/// that jumps forward does not end a synchronized update before its 150 ms.
+#[test]
+fn a_wall_clock_that_jumps_neither_holds_nor_hurries_the_screen() {
+    let (mut pty, _) = numbered_lines(50);
+    let first_part = pty.len();
+    pty.extend_from_slice(b"after the jump back\r\n");
+    let second_part = pty.len();
+    pty.extend_from_slice(b"\x1b[?2026hheld");
+    let (mut world, _) = started_with(pty, Vec::new());
+    world.watch(true);
+    world.feed(first_part);
+    world.settle_until(|world| world.screens > 0);
+    world.settle();
+    let shown = world.screens;
+
+    world.wall -= 3_600_000;
+    world.feed(second_part - first_part);
+    world.settle();
+    assert!(world.screens > shown, "a wall clock an hour back holds nothing");
+
+    let shown = world.screens;
+    world.wall += 2 * 3_600_000;
+    world.feed(64 * 1024);
+    world.settle();
+    assert_eq!(world.screens, shown, "a wall clock an hour ahead ends no synchronized update");
+    let deadline = world.engine.next_deadline().expect("a deadline for the timeout");
+    assert!(deadline <= world.mono() + Duration::from_millis(SYNC_TIMEOUT_MS), "{deadline:?}");
+    world.now = u64::try_from(deadline.as_millis()).unwrap();
+    world.engine.tick(deadline);
+    world.pump_host();
+    world.deliver_to_daemon(usize::MAX);
+    assert_eq!(world.screens, shown + 1, "the timeout on the monotonic clock sends the screen");
+}
+
+/// Spec §6.8: a host serves the daemon of its own release channel only. One of another channel
+/// is refused at its `hello_ack`, before the host says anything about its session.
+#[test]
+fn a_daemon_of_another_channel_is_refused() {
+    let mut world = World::new(Vec::new());
+    world.engine.connected();
+    world.link = Link::new(
+        DaemonIdentity::new("test-daemon", Channel::new("t-other").unwrap()),
+        Some(world.session),
+    );
+    world.pump_host();
+    world.deliver_to_daemon(usize::MAX);
+    let ack = world.to_host.pop_front().expect("the daemon answers the hello");
+    let len = ack.encoded_len() as u64;
+    let refused = world.engine.receive(ack, len, world.at());
+    assert!(
+        matches!(
+            &refused,
+            Err(ProtocolError::WrongChannel { expected, got })
+                if expected.as_str() == CHANNEL && got.as_str() == "t-other"
+        ),
+        "{refused:?}"
+    );
+    assert!(world.engine.poll_message().is_none(), "no status for a daemon of another channel");
+    // The driver closes that connection; the daemon of the host's own channel is served.
+    world.engine.disconnected();
+    world.connect(true, true);
+    assert_eq!(world.status.map(|status| status.kernel_session), Some(world.session));
 }
 
 #[test]
@@ -549,7 +799,7 @@ fn a_new_input_window_opens_only_when_input_of_the_old_connection_is_written() {
     assert_eq!(world.writes.len(), 1, "written later");
     let held = std::mem::take(&mut world.writes);
     // Reconnect while that input waits to be written.
-    world.connect(true);
+    world.connect(true, true);
     assert_eq!(world.status.unwrap().last_input_seq, 1, "the order continues");
     world.settle();
     assert_eq!(world.link.input_credit(), 0, "no window while old input is held");
@@ -564,7 +814,7 @@ fn a_new_input_window_opens_only_when_input_of_the_old_connection_is_written() {
 #[test]
 fn a_paste_is_bracketed_when_the_program_asked_for_it() {
     let mut world = World::new(b"\x1b[?2004h".to_vec());
-    world.connect(true);
+    world.connect(true, true);
     world.launch();
     world.settle();
     world.run_out();
@@ -581,7 +831,7 @@ fn a_paste_is_bracketed_when_the_program_asked_for_it() {
 fn the_daemon_ends_a_session_before_or_after_launch() {
     // Before launch: nothing ran, nothing to acknowledge, the host is done.
     let mut world = World::new(Vec::new());
-    world.connect(true);
+    world.connect(true, true);
     world.link.command(&HostCommand::Terminate).unwrap();
     world.pump_daemon();
     world.deliver_to_host(usize::MAX);
@@ -615,7 +865,7 @@ fn submit_run_repeating_the_raw_run_is_ignored_and_any_other_is_an_error() {
 #[test]
 fn a_launch_of_another_level_fails_to_spawn_and_a_second_launch_is_an_error() {
     let mut world = World::new(Vec::new());
-    world.connect(true);
+    world.connect(true, true);
     let full = LaunchSpec { level: KernelLevel::Full, ..raw_launch() };
     world
         .link
@@ -673,7 +923,14 @@ enum Step {
     Input,
     RepeatInput,
     Resize(u16, u16),
-    Reconnect { from_acked: bool },
+    /// A new daemon connects. It resumes from what it acknowledged or from everything it
+    /// stored, and its store forgets what lies beyond that point (`truncate`) or keeps it; or
+    /// it stops at a stage of the handshake and hangs or closes (`stop`).
+    Reconnect {
+        from_acked: bool,
+        truncate: bool,
+        stop: Option<(u8, bool)>,
+    },
 }
 
 fn step() -> impl Strategy<Value = Step> {
@@ -689,21 +946,27 @@ fn step() -> impl Strategy<Value = Step> {
         2 => Just(Step::Input),
         1 => Just(Step::RepeatInput),
         1 => (20u16..120, 4u16..40).prop_map(|(c, r)| Step::Resize(c, r)),
-        1 => any::<bool>().prop_map(|from_acked| Step::Reconnect { from_acked }),
+        2 => (any::<bool>(), any::<bool>(), proptest::option::of((0u8..4, any::<bool>())))
+            .prop_map(|(from_acked, truncate, stop)| Step::Reconnect { from_acked, truncate, stop }),
     ]
 }
 
 proptest! {
     #![proptest_config(ProptestConfig { cases: 48, ..ProptestConfig::default() })]
 
-    /// Spec §6.3, §6.5, §6.8, §10.2, §10.3: whatever the interleaving of output, deliveries,
-    /// acknowledgements, credit, input, resizes, and reconnects at any point, the daemon ends
-    /// with every line once and in order, every input event is written at most once and in
-    /// order, credit and the budget are never exceeded, and screens flow only while watched.
+    /// Spec §6.3, §6.5, §6.6, §6.8, §10.2, §10.3: whatever the interleaving of output,
+    /// deliveries, acknowledgements, credit, input, resizes, the kernel's exit, the end of its
+    /// output, and reconnects at any point (resuming from what was acknowledged or stored, with
+    /// a store that keeps or forgets what lies beyond, or stopping during the handshake), the
+    /// daemon ends with every line once and in order, every input event is written at most once
+    /// and in order, credit and the budget are never exceeded, and screens flow only while
+    /// watched.
     #[test]
     fn order_no_loss_no_duplicate_credit_and_budget_hold_across_reconnects(
         count in 1usize..1500,
         steps in proptest::collection::vec(step(), 1..400),
+        exit_at in proptest::option::of(0usize..400),
+        close_at in proptest::option::of(0usize..400),
     ) {
         let (mut world, lines) = started(count);
         // Every text is sent once by `Input` (and again, with the same number, by
@@ -711,7 +974,13 @@ proptest! {
         let mut sequence_of: BTreeMap<String, u64> = BTreeMap::new();
         let mut last: Option<(u64, String)> = None;
         let mut next_text = 0usize;
-        for step in steps {
+        for (index, step) in steps.into_iter().enumerate() {
+            if exit_at == Some(index) {
+                world.kernel_exits();
+            }
+            if close_at == Some(index) {
+                world.close_pty();
+            }
             match step {
                 Step::Feed(max) => { world.feed(max); }
                 Step::ToDaemon(count) => world.deliver_to_daemon(count),
@@ -721,7 +990,7 @@ proptest! {
                 Step::Writes => world.complete_writes(),
                 Step::Tick(ms) => world.tick(ms),
                 Step::Watch(watch) => world.watch(watch),
-                Step::Input => {
+                Step::Input if !world.daemon_gone => {
                     let text = format!("<{next_text}>");
                     if let Ok(seq) = world.link.input(world.run, InputEvent::Text(text.clone())) {
                         sequence_of.insert(text.clone(), seq);
@@ -730,7 +999,7 @@ proptest! {
                         world.pump_daemon();
                     }
                 }
-                Step::RepeatInput => {
+                Step::RepeatInput if !world.daemon_gone => {
                     // A daemon repeats an event under its number, also on a later connection.
                     if let Some((seq, text)) = last.clone()
                         && world.link.input_with_seq(world.run, seq, InputEvent::Text(text)).is_ok()
@@ -738,18 +1007,34 @@ proptest! {
                         world.pump_daemon();
                     }
                 }
-                Step::Resize(cols, rows) => {
+                Step::Input | Step::RepeatInput => {}
+                Step::Resize(cols, rows) if !world.daemon_gone => {
                     world.link.command(&HostCommand::Resize(size(cols, rows))).unwrap();
                     world.pump_daemon();
                 }
-                Step::Reconnect { from_acked } => world.connect(from_acked),
+                Step::Resize(..) => {}
+                Step::Reconnect { from_acked, truncate, stop: None } => {
+                    world.connect(from_acked, truncate);
+                }
+                Step::Reconnect { stop: Some((stage, closes)), .. } => {
+                    world.reconnect_partly(stage, closes);
+                }
             }
             world.pump_host();
             world.check_invariants();
         }
+        if world.daemon_gone {
+            world.connect(true, true);
+        }
+        let cut_short = world.closed;
         world.settle();
         world.finish();
-        prop_assert_eq!(&world.store.lines, &lines);
+        // Every line the terminal received, once and in order: all of them, or those before
+        // its output ended.
+        if !cut_short {
+            prop_assert_eq!(&world.store.lines, &lines);
+        }
+        prop_assert_eq!(&world.store.lines, &lines_of(&world.pty[..world.fed]));
         // Every input event reached the pseudoterminal at most once, in the order of its sequence
         // number (spec §4.6): events in flight during a reconnect may be lost, never repeated,
         // and a number the host applied is never applied again, whatever event carries it.

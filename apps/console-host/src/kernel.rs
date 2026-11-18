@@ -1,7 +1,7 @@
 //! The kernel process in its pseudoterminal, contained (spec §6.3, §6.7): a Job Object with
 //! ConPTY on Windows, its own session and process group on POSIX (`console_pty`).
 //!
-//! Three threads serve one kernel, and none of them polls:
+//! Four threads serve one kernel, and none of them polls:
 //!
 //! * the **reader** reads the pseudoterminal into chunks of at most [`READ_CHUNK`] bytes and
 //!   hands them to the host's loop through a channel of [`OUTPUT_CHUNKS`] places. When the
@@ -12,6 +12,12 @@
 //!   back the credit of each input event once its bytes are written (or dropped because the
 //!   terminal is gone).
 //! * the **waiter** waits for the kernel to exit.
+//! * the **interrupter** writes Ctrl-C (spec §6.7). That write blocks while the terminal's
+//!   input is full (a program that reads none), so it never runs on the host's loop, which
+//!   must go on with kill, output, and acknowledgements meanwhile.
+//!
+//! Writes are queued for the writer, and terminate and kill return at once
+//! (`console_pty::Pty`), so none of them holds up the loop either.
 
 use std::ffi::OsString;
 use std::io::{Read, Write};
@@ -41,6 +47,10 @@ pub const OUTPUT_CHUNKS: usize = 2;
 /// growing the host's memory (spec §10.3).
 pub const MAX_QUEUED_REPLIES: u64 = 1024 * 1024;
 
+/// Interrupts that may wait while the interrupter writes one. Further ones are merged into the
+/// one that waits: a Ctrl-C that cannot be written yet stands for any number of them.
+const WAITING_INTERRUPTS: usize = 1;
+
 /// What the reader hands over, in order.
 #[derive(Debug)]
 pub enum Output {
@@ -69,6 +79,7 @@ struct WriteJob {
 pub struct Kernel {
     pty: Arc<Pty>,
     writer: std::sync::mpsc::Sender<WriteJob>,
+    interrupts: std::sync::mpsc::SyncSender<()>,
     queued_replies: Arc<AtomicU64>,
     degraded: bool,
 }
@@ -116,8 +127,13 @@ pub fn kernel_exit(status: ExitStatus) -> KernelExit {
 }
 
 /// The kernel's environment (spec §6.7): the user's login environment as of now, Console's
-/// variables, then the launch spec's overrides. Nothing of the host's own environment beyond
-/// what the platform's login environment is made of.
+/// variables, then the launch spec's overrides, which win over both
+/// (`procenv::session_environment`). Nothing of the host's own environment beyond what the
+/// platform's login environment is made of.
+///
+/// Known gap (M4): on macOS the login environment is captured from a login shell here, at every
+/// launch, where spec §6.7 says once when the daemon starts; the capture belongs to the daemon,
+/// which will pass it on.
 fn environment(
     launch: &LaunchSpec,
     kernel_session: KernelSessionId,
@@ -150,7 +166,7 @@ fn program(launch: &LaunchSpec) -> Result<PathBuf, FailureReason> {
     }
 }
 
-/// Starts `launch` in a pseudoterminal of `size` and the three threads that serve it.
+/// Starts `launch` in a pseudoterminal of `size` and the four threads that serve it.
 pub fn spawn(
     launch: &LaunchSpec,
     size: TerminalSize,
@@ -200,14 +216,19 @@ pub fn spawn(
     let wait = std::thread::Builder::new()
         .name("pty-wait".into())
         .spawn(move || wait_loop(&waited, &events));
-    if let Err(error) = read.and(write).and(wait) {
+    let (interrupts, requests) = std::sync::mpsc::sync_channel::<()>(WAITING_INTERRUPTS);
+    let interrupted = Arc::clone(&pty);
+    let interrupt = std::thread::Builder::new()
+        .name("pty-interrupt".into())
+        .spawn(move || interrupt_loop(&interrupted, &requests));
+    if let Err(error) = read.and(write).and(wait).and(interrupt) {
         tracing::error!(%error, "a thread of the kernel could not be started");
         if let Err(error) = pty.kill() {
             tracing::warn!(%error, "the kernel could not be killed");
         }
         return Err(FailureReason::Other);
     }
-    Ok(Kernel { pty, writer: jobs, queued_replies, degraded })
+    Ok(Kernel { pty, writer: jobs, interrupts, queued_replies, degraded })
 }
 
 fn read_loop(mut reader: console_pty::PtyReader, output: &mpsc::Sender<Output>) {
@@ -276,6 +297,16 @@ fn write_loop(
     }
 }
 
+/// Writes one Ctrl-C per request until the [`Kernel`] is dropped. A write blocks while the
+/// terminal's input is full and fails once the terminal is gone.
+fn interrupt_loop(pty: &Pty, requests: &std::sync::mpsc::Receiver<()>) {
+    while requests.recv().is_ok() {
+        if let Err(error) = pty.interrupt() {
+            tracing::debug!(%error, "interrupt failed");
+        }
+    }
+}
+
 fn wait_loop(pty: &Pty, events: &mpsc::UnboundedSender<Event>) {
     loop {
         // An hour per wait: the thread sleeps in the kernel and wakes for the exit (no timer
@@ -330,10 +361,18 @@ impl Kernel {
         }
     }
 
-    /// Interrupts the foreground program (spec §6.7).
+    /// Interrupts the foreground program (spec §6.7): Ctrl-C is written by the interrupter
+    /// thread, so this returns at once also while the terminal takes no input. An interrupt
+    /// while one already waits to be written is merged into it.
     pub fn interrupt(&self) {
-        if let Err(error) = self.pty.interrupt() {
-            tracing::debug!(%error, "interrupt failed");
+        match self.interrupts.try_send(()) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::TrySendError::Full(())) => {
+                tracing::debug!("an interrupt already waits to be written; merged into it");
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(())) => {
+                tracing::debug!("the interrupter has ended");
+            }
         }
     }
 
