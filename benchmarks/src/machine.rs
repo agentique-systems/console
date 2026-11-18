@@ -34,8 +34,9 @@ use serde::{Deserialize, Serialize};
 /// Placeholder for a text fact that could not be determined.
 pub const UNKNOWN: &str = "unknown";
 
-/// Upper bound for one external query. The Windows CIM query takes 1–4 s cold.
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
+/// Upper bound for one external query. The Windows CIM query takes 1–4 s cold on a desktop and
+/// over 20 s on the first run of a fresh builder (the standard user's first PowerShell start).
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// How long to wait for a finished command's output to be drained.
 const READER_GRACE: Duration = Duration::from_secs(2);

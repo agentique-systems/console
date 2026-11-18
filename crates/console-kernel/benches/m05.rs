@@ -45,6 +45,27 @@ fn metrics() -> Vec<&'static str> {
     if windows() { vec!["M-05.pwsh"] } else { vec!["M-05.pwsh", "M-05.bash"] }
 }
 
+/// Windows: puts the pinned ConPTY pair beside this binary, where an optimised build looks for
+/// it (the developer cache is loaded by debug builds only, spec §13.2), the way an installation
+/// would. A missing cache leaves the harness to report the missing backend.
+fn install_pinned_conpty() {
+    use console_pty::pin;
+    let (Some(files), Some(root), Ok(exe)) =
+        (pin::for_host(), pin::dev_cache_root(), std::env::current_exe())
+    else {
+        return;
+    };
+    let Some(install_dir) = exe.parent() else { return };
+    let (from, to) = (pin::dir_under(&root, files), pin::dir_under(install_dir, files));
+    let Ok(entries) = std::fs::read_dir(&from) else { return };
+    if std::fs::create_dir_all(&to).is_err() {
+        return;
+    }
+    for entry in entries.flatten() {
+        let _ = std::fs::copy(entry.path(), to.join(entry.file_name()));
+    }
+}
+
 fn measure(
     ctx: &Ctx<'_>,
     id: &str,
@@ -52,6 +73,9 @@ fn measure(
     shell_name: &str,
 ) -> Result<BenchResult, String> {
     let shell = Shell::find(kind).ok_or_else(|| format!("{shell_name} is not available"))?;
+    if windows() {
+        install_pinned_conpty();
+    }
     let backend = backend().ok_or_else(|| "no pseudoterminal backend".to_owned())?;
     let dialect = Dialect(kind);
     let slow = slowdown(id);
