@@ -7,52 +7,53 @@
   "batch": 1,
   "summary": {
     "count": 227,
-    "min": 20620.0,
-    "p50": 22848.0,
-    "p95": 28975.0,
-    "p99": 47088.0,
-    "max": 57533.0,
-    "mean": 23871.312775330396
+    "min": 22965.0,
+    "p50": 27535.0,
+    "p95": 31825.0,
+    "p99": 39116.0,
+    "max": 62105.0,
+    "mean": 28042.83259911894
   },
   "repeats": [
     {
       "count": 227,
-      "min": 20632.0,
-      "p50": 22646.0,
-      "p95": 33217.0,
-      "p99": 63302.0,
-      "max": 78020.0,
-      "mean": 24369.312775330396
+      "min": 24037.0,
+      "p50": 28477.0,
+      "p95": 35661.0,
+      "p99": 47785.0,
+      "max": 108203.0,
+      "mean": 29520.264317180616
     },
     {
       "count": 227,
-      "min": 20620.0,
-      "p50": 22848.0,
-      "p95": 28975.0,
-      "p99": 47088.0,
-      "max": 57533.0,
-      "mean": 23871.312775330396
+      "min": 23341.0,
+      "p50": 27492.0,
+      "p95": 31170.0,
+      "p99": 39703.0,
+      "max": 57037.0,
+      "mean": 28089.757709251102
     },
     {
       "count": 227,
-      "min": 19599.0,
-      "p50": 21257.0,
-      "p95": 27831.0,
-      "p99": 33145.0,
-      "max": 42303.0,
-      "mean": 22051.616740088106
+      "min": 22965.0,
+      "p50": 27535.0,
+      "p95": 31825.0,
+      "p99": 39116.0,
+      "max": 62105.0,
+      "mean": 28042.83259911894
     }
   ],
   "conditions": {
     "dataset": "one character typed into a Raw kernel that echoes its input, 80x24",
     "excludes": "the terminal's own echo between the two hops, the client and the GUI",
+    "gating": "informational (spread 39 % over 5 runs)",
     "samples": "227 keystrokes per repeat, 3 repeats",
     "selection": "summary = the repeat with the median P95 (upper median if even)",
     "timer": "std::time::Instant at the host's hop trace events",
     "topology": "the session host's loop on a thread of this process, a test daemon on the main thread; one clock sees every hop"
   },
   "machine_conditions": "quiet",
-  "run_id": "bench-1795032251",
+  "run_id": "bench-1795032739",
   "machine": {
     "os": "Ubuntu 24.04.5 LTS",
     "os_build": "7.0.0-1017-aws",
@@ -65,12 +66,12 @@
     "profile": "release",
     "opt_level": "3",
     "debug_assertions": false,
-    "git_commit": "1964bc2e591d68a7b950588cac3079703e451994",
+    "git_commit": "e95f2cdf87b159fa0d103384b35f090b38d02885",
     "git_dirty": false,
     "realtime_av": null,
     "display_hz": null,
     "process_priority": "nice 0",
-    "cpu_load_percent": 61,
+    "cpu_load_percent": 49,
     "codegen_units": "profile default"
   }
 }
