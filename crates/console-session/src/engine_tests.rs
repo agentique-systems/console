@@ -566,7 +566,10 @@ fn after_a_reconnect_nothing_reliable_is_sent_before_the_ack_and_everything_afte
 #[test]
 fn unacknowledged_messages_are_held_as_the_frames_that_were_sent() {
     let (mut world, lines) = started(2_000);
-    world.feed(16 * 1024);
+    // Each feed's lines go into messages of their own.
+    for _ in 0..4 {
+        world.feed(4 * 1024);
+    }
     let reliable = |world: &mut World| {
         let mut frames = BTreeMap::new();
         while let Some(frame) = world.engine.poll_message() {
