@@ -229,6 +229,7 @@ pub fn job(job: &FreshJob<'_>) -> String {
         ("TIMEOUT_MIN", job.timeout_minutes().to_string()),
         ("MIN_FREE_GIB", MIN_FREE_GIB.to_string()),
         ("BUILDER_FULL", BUILDER_FULL.to_string()),
+        ("BUILDER_LOST", BUILDER_LOST.to_string()),
         ("STOP_RUNNER", PS_STOP_RUNNER.to_string()),
         ("RUN_FILE", PS_RUN_FILE.to_string()),
         ("DESKTOP_SESSION", PS_DESKTOP_SESSION.to_string()),
