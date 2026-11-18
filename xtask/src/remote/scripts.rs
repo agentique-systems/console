@@ -858,7 +858,10 @@ const PS_REMOVE_TREE: &str = r##"function Remove-Tree([string]$Path) {
   # made and can lock SYSTEM out of it, so what rmdir leaves behind is taken back, one more
   # level per pass: takeown /r /skipsl makes Administrators the owner of what SYSTEM can reach
   # (without following links), icacls /t /l grants SYSTEM full control on those entries
-  # themselves (links included, not their targets), and rmdir runs again.
+  # themselves (links included, not their targets), and rmdir runs again. What these programs
+  # print on standard error is expected here and must not end the caller (Windows PowerShell
+  # makes redirected standard error a terminating error under 'Stop').
+  $ErrorActionPreference = 'Continue'
   for ($pass = 0; (Test-Path -LiteralPath $Path) -and $pass -lt 32; $pass++) {
     if ($pass -gt 0) {
       & "$system\takeown.exe" /f $Path /a /r /d y /skipsl 2>&1 | Out-Null
@@ -2460,6 +2463,9 @@ mod tests {
         let delete = tree.find("cmd.exe\" /d /c rmdir /s /q $Path").unwrap();
         assert!(take < grant && grant < delete);
         assert!(tree.contains("Write-Output \"warning: $Path could not be deleted\""));
+        // The programs' standard error never ends the caller, which runs under 'Stop'.
+        let local = tree.find("  $ErrorActionPreference = 'Continue'\n").unwrap();
+        assert!(local < tree.find("for ($pass = 0;").unwrap());
         // A run never starts on what an earlier run left in its slot.
         let job = windows_job(false, &["check"]);
         assert!(job.contains(
