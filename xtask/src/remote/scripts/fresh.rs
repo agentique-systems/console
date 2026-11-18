@@ -88,6 +88,11 @@ pub fn select(from: Option<&str>, until: Option<&str>) -> Result<Vec<Step>, Stri
     Ok(STEPS[first..=last].to_vec())
 }
 
+/// The name of the first step of the user.
+pub fn first_user_step() -> &'static str {
+    STEPS.iter().find(|s| s.who == Who::User).map_or("", |s| s.name)
+}
+
 /// Groups consecutive steps of one kind into jobs. Fails when a SYSTEM step comes after a step
 /// of the user: SYSTEM must never run on a machine where the user has already run code.
 pub fn phases(steps: &[Step]) -> Result<Vec<Vec<Step>>, String> {

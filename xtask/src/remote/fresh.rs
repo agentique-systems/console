@@ -55,12 +55,27 @@ pub struct Args {
 }
 
 /// Whether `builder` is a machine this command left (`--keep`): running, tagged `fresh-…`,
-/// never shared. Nothing else is ever used for `--instance`.
-fn resumable(builder: &Builder) -> bool {
+/// never shared, and booted from a base image, not from one of the project's own images (so
+/// that no builder of another command, whatever its `Purpose`, is ever used for `--instance`).
+fn resumable(builder: &Builder, project_images: &[ami::Image]) -> bool {
     builder.state == "running"
         && builder.os == Some(Os::Windows)
         && !builder.reusable
         && builder.purpose.starts_with("fresh-")
+        && !project_images.iter().any(|image| image.id == builder.image)
+}
+
+/// A machine that is continued (`--instance`) takes no SYSTEM step: code of the repository may
+/// already have run as the user there, and prepared folders the installers would use.
+fn check_resume(selected: &[Step], resuming: bool) -> Result<(), String> {
+    match selected.iter().find(|s| resuming && s.who == steps::Who::System) {
+        Some(step) => Err(format!(
+            "step {:?} runs as SYSTEM; a kept machine only continues with the steps of the user              (--from {})",
+            step.name,
+            steps::first_user_step()
+        )),
+        None => Ok(()),
+    }
 }
 
 /// The content of `path` at `HEAD` (`None` when the commit has no such file).
@@ -108,6 +123,7 @@ pub fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     }
     let selected =
         steps::select(args.from.as_deref(), args.until.as_deref()).map_err(anyhow::Error::msg)?;
+    check_resume(&selected, args.instance.is_some()).map_err(anyhow::Error::msg)?;
     let phases = steps::phases(&selected).map_err(anyhow::Error::msg)?;
     // Every script is read from the commit that travels, and filled with the pinned downloads.
     let mut jobs: Vec<Vec<(Step, String)>> = Vec::new();
@@ -144,8 +160,9 @@ pub fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     let (machine, launched) = match &args.instance {
         Some(id) => {
             let found = builder::list(ctx, "running")?.into_iter().find(|b| &b.id == id);
+            let images = ami::list_images(ctx)?;
             match found {
-                Some(found) if resumable(&found) => (found, false),
+                Some(found) if resumable(&found, &images) => (found, false),
                 _ => bail!("{id} is not a running machine of `remote fresh --keep`"),
             }
         }
@@ -164,6 +181,7 @@ pub fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 // The check runs for about an hour and must not be cut short by a spot
                 // interruption (two checks were).
                 spot: false,
+                instance_type: None,
             };
             (builder::launch(ctx, &infra, &launch)?, true)
         }
@@ -171,7 +189,10 @@ pub fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     let lease = match lease::acquire(&store, &machine.id, &run_id, clock::now(), ttl) {
         Ok(Some(held)) => held,
         other => {
-            terminate(ctx, &machine.id);
+            // Only a machine this invocation launched is ended here.
+            if launched {
+                terminate(ctx, &machine.id);
+            }
             bail!("no lease on {}: {other:?}", machine.id);
         }
     };
@@ -186,8 +207,13 @@ pub fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
              itself off after 20 idle minutes)",
             machine.id, machine.id
         );
-    } else {
+    } else if launched {
         terminate(ctx, &machine.id);
+    } else {
+        println!(
+            "fresh {run_id}: {} was continued, not launched here; it powers itself off",
+            machine.id
+        );
     }
     let (code, summary) = outcome?;
     let summary = format!(
@@ -335,19 +361,42 @@ mod tests {
 
     #[test]
     fn only_a_kept_fresh_machine_can_be_continued() {
-        assert!(resumable(&machine()));
+        assert!(resumable(&machine(), &[]));
         let mut other = machine();
         other.purpose = "M0-23".into();
-        assert!(!resumable(&other), "another work package's builder");
+        assert!(!resumable(&other, &[]), "another work package's builder");
         let mut shared = machine();
         shared.reusable = true;
-        assert!(!resumable(&shared), "a builder others may use");
+        assert!(!resumable(&shared, &[]), "a builder others may use");
         let mut linux = machine();
         linux.os = Some(Os::LinuxArm64);
-        assert!(!resumable(&linux));
+        assert!(!resumable(&linux, &[]));
         let mut stopped = machine();
         stopped.state = "stopping".into();
-        assert!(!resumable(&stopped));
+        assert!(!resumable(&stopped, &[]));
+        // A builder booted from one of the project's images is not a fresh machine, whatever
+        // its Purpose says.
+        let own = ami::Image {
+            id: "ami-base".into(),
+            name: "console-windows".into(),
+            os: Some(Os::Windows),
+            created_at: 0,
+            state: "available".into(),
+            root_device: "/dev/sda1".into(),
+            snapshots: vec![],
+        };
+        assert!(!resumable(&machine(), &[own]));
+    }
+
+    #[test]
+    fn a_continued_machine_takes_no_system_step() {
+        let all = steps::select(None, None).unwrap();
+        assert!(check_resume(&all, false).is_ok());
+        let error = check_resume(&all, true).unwrap_err();
+        assert!(error.contains("runs as SYSTEM") && error.contains("--from rustup"), "{error}");
+        let user = steps::select(Some("clone"), None).unwrap();
+        assert!(check_resume(&user, true).is_ok());
+        assert!(check_resume(&steps::select(None, Some("git")).unwrap(), true).is_err());
     }
 
     #[test]
@@ -380,6 +429,7 @@ mod tests {
             reusable: false,
             desktop: true,
             spot: true,
+            instance_type: None,
         };
         assert_eq!(builder::reuse_tag(&launch), "no");
     }
