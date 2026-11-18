@@ -72,7 +72,7 @@ jobs:
       - name: Gate
         run: cargo xtask ci
 
-  # macOS: clippy on the host target and the compile checks only (spec §13.1: macOS joins the
+  # macOS: clippy on the host target and the compile checks only (Apple targets are checked only here: their C dependencies need Apple's SDK) (spec §13.1: macOS joins the
   # runtime gates no later than the exit of M4).
   macos-check:
     name: compile checks (macos-latest)

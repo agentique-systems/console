@@ -132,8 +132,9 @@ impl Toolchain {
             Some("the host target; clippy and the tests cover it".to_string())
         } else if target.contains("windows") && !host_is_windows {
             Some("needs the MSVC toolchain and Windows SDK of a Windows host".to_string())
-        } else if target.contains("apple") && host_is_windows {
-            Some("needs the Apple SDK, which a Windows host does not have".to_string())
+        } else if target.contains("apple") && !self.host.contains("apple") {
+            // The bundled SQLite and other C dependencies are compiled with Apple's compiler.
+            Some("C dependencies need the Apple SDK of a macOS host".to_string())
         } else if !self.installed.iter().any(|installed| installed == target) {
             Some(format!("no standard library installed (rustup target add {target})"))
         } else {
@@ -508,9 +509,6 @@ mod tests {
                     .to_string()
             )
         );
-        assert!(lines.contains(
-            &"check aarch64-apple-darwin: cargo check --target aarch64-apple-darwin".to_string()
-        ));
     }
 
     #[test]
@@ -522,9 +520,15 @@ mod tests {
         assert!(find("aarch64-unknown-linux-gnu").contains("skipped: the host target"));
         assert!(find("x86_64-pc-windows-msvc").contains("skipped: needs the MSVC toolchain"));
         assert!(find("aarch64-pc-windows-msvc").contains("skipped: needs the MSVC toolchain"));
-        assert!(find("x86_64-apple-darwin").contains(
-            "skipped: no standard library installed (rustup target add x86_64-apple-darwin)"
-        ));
+        assert!(
+            find("aarch64-apple-darwin").contains("skipped: C dependencies need the Apple SDK")
+        );
+        let mac = toolchain("aarch64-apple-darwin", &["aarch64-apple-darwin"]);
+        assert!(mac.skip_reason("x86_64-pc-windows-msvc").is_some());
+        assert!(
+            mac.skip_reason("x86_64-apple-darwin")
+                .is_some_and(|r| r.contains("rustup target add x86_64-apple-darwin"))
+        );
     }
 
     #[test]
@@ -600,15 +604,7 @@ mod tests {
         let (runner, outcome, text) = run_with(&[], &Args::default(), &linux_arm64());
         assert_eq!(
             runner.ran,
-            [
-                "fmt",
-                "hygiene",
-                "clippy",
-                "nextest",
-                "check x86_64-unknown-linux-gnu",
-                "check aarch64-apple-darwin",
-                "deny"
-            ]
+            ["fmt", "hygiene", "clippy", "nextest", "check x86_64-unknown-linux-gnu", "deny"]
         );
         assert_eq!(outcome.exit_code(), 0);
         assert!(
@@ -621,7 +617,7 @@ mod tests {
     #[test]
     fn a_failing_step_does_not_stop_the_later_steps() {
         let (runner, outcome, text) = run_with(
-            &[("clippy", 101), ("deny", 4), ("check aarch64-apple-darwin", 101)],
+            &[("clippy", 101), ("deny", 4), ("check x86_64-unknown-linux-gnu", 101)],
             &Args::default(),
             &linux_arm64(),
         );
@@ -633,7 +629,7 @@ mod tests {
         assert!(text.contains("ci: deny: FAILED (exit code 4) in "), "{text}");
         assert!(
             text.ends_with(
-                "ci: FAILED: clippy, check aarch64-apple-darwin, deny (exit code 101) after 2.0s\n"
+                "ci: FAILED: clippy, check x86_64-unknown-linux-gnu, deny (exit code 101) after 2.0s\n"
             ),
             "{text}"
         );
