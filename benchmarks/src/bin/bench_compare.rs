@@ -1,4 +1,4 @@
-//! `bench-compare`: the CI regression gate for the spec §2.4 metrics (spec §14.1
+//! `bench-compare`: the CI regression gate for the spec §1.5 metrics (spec §14.1
 //! "Performance gates"), and the only tool that stores baselines.
 //!
 //! * Compare (default): exits 0 when the gate passes, 1 when it fails, 2 on a usage or I/O

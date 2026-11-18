@@ -27,7 +27,14 @@ unicode-width = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 
 [dev-dependencies]
+# The driver and the result format of the benchmark under `benches/` (spec §1.5).
+console-benchmarks = { path = "../../benchmarks" }
 proptest = { workspace = true }
+
+# Emulator throughput under the benchmark driver (`cargo xtask bench`, spec §1.5).
+[[bench]]
+name = "vt"
+harness = false
 
 [lints]
 workspace = true

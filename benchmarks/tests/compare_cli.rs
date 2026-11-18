@@ -1,4 +1,4 @@
-//! The `bench-compare` binary is the CI regression gate (spec §2.4: "Regressions beyond 10%
+//! The `bench-compare` binary is the CI regression gate (spec §1.5: "Regressions beyond 10%
 //! against the stored baseline fail CI performance gates"; §14.1 "Performance gates"). CI
 //! only sees its exit code, so these tests run the real binary and check exactly that.
 
@@ -703,7 +703,7 @@ fn committed_baselines_for_this_platform_are_usable_by_the_gate() {
         })
         .unwrap_or(false);
     if !has_baselines {
-        // Not an error: baselines are taken per platform on reference hardware (spec §2.4).
+        // Not an error: baselines are taken per platform on reference hardware (spec §1.5).
         eprintln!(
             "SKIPPED: no baselines stored for platform {:?} in {}",
             console_benchmarks::platform_dir_name(),

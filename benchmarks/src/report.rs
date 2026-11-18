@@ -1,4 +1,4 @@
-//! Console output shared by the result-writing bench targets (spec §2.4: measurements are
+//! Console output shared by the result-writing bench targets (spec §1.5: measurements are
 //! reported with their machine and conditions).
 
 use std::path::Path;

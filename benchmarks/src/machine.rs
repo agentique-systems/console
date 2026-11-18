@@ -1,4 +1,4 @@
-//! Machine and build facts recorded next to every benchmark result (spec §2.4: "Every result
+//! Machine and build facts recorded next to every benchmark result (spec §1.5: "Every result
 //! records hardware, OS, display refresh rate, build profile, and dataset").
 //!
 //! **Platform code.** Spec §11.1 rule 4 keeps `cfg(windows)` / `cfg(unix)` out of product
@@ -40,7 +40,7 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long to wait for a finished command's output to be drained.
 const READER_GRACE: Duration = Duration::from_secs(2);
 
-/// Hardware, OS, and build facts of the machine a benchmark ran on (spec §2.4).
+/// Hardware, OS, and build facts of the machine a benchmark ran on (spec §1.5).
 ///
 /// Field order is the JSON key order of result and baseline files; append new fields at the
 /// end so stored baselines keep producing small diffs.
@@ -210,7 +210,7 @@ impl MachineInfo {
     ///
     /// A result with an unknown identity can be neither compared nor stored as a baseline:
     /// two placeholders are equal as strings, but say nothing about the machines behind
-    /// them (spec §2.4: baselines are per platform, on fixed reference hardware).
+    /// them (spec §1.5: baselines are per platform, on fixed reference hardware).
     #[must_use]
     pub fn unknown_identity_fact(&self) -> Option<&'static str> {
         if is_unknown(&self.cpu_model) {

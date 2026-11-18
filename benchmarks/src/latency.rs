@@ -1,4 +1,4 @@
-//! Latency recording with exact percentiles (spec §2.4: the targets are p95 values).
+//! Latency recording with exact percentiles (spec §1.5: the targets are p95 values).
 //!
 //! Percentiles use the **nearest-rank** definition: the p-th percentile of `n` samples is the
 //! sample at 1-based rank `ceil(p * n / 100)` in ascending order. The result is always a value
@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 /// Distribution summary of one measurement run, in the unit named by the owning
-/// [`BenchResult`](crate::BenchResult) (spec §2.4).
+/// [`BenchResult`](crate::BenchResult) (spec §1.5).
 ///
 /// An empty run has `count == 0` and every statistic `0.0`; [`compare`](crate::compare())
 /// refuses such a summary instead of treating it as a perfect result.
@@ -36,7 +36,7 @@ impl Summary {
     pub const EMPTY: Summary =
         Summary { count: 0, min: 0.0, p50: 0.0, p95: 0.0, p99: 0.0, max: 0.0, mean: 0.0 };
 
-    /// Summarises arbitrary values (for example MB/s samples for the spec §2.4 throughput
+    /// Summarises arbitrary values (for example MB/s samples for the spec §1.5 throughput
     /// metrics). Values must be finite; `compare` rejects a summary that is not.
     #[must_use]
     pub fn from_values(values: &[f64]) -> Summary {
@@ -87,7 +87,7 @@ fn nearest_rank_index(len: usize, pct: u32) -> usize {
     (rank as usize).saturating_sub(1).min(len - 1)
 }
 
-/// Records latency samples into storage allocated up front (spec §2.4 measurements).
+/// Records latency samples into storage allocated up front (spec §1.5 measurements).
 ///
 /// * **No allocation while recording.** [`with_capacity`](Self::with_capacity) allocates
 ///   once; [`record`](Self::record) only writes into that storage, so the recorder does not
