@@ -1534,7 +1534,7 @@ try {
     # user can write. One that cannot be deleted stays until the builder ends.
     foreach ($old in @(Get-ChildItem -LiteralPath 'C:\r' -Directory -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^\d{8}-\d{6}-[0-9a-f]{4}$' -and $_.Name -ne $run })) {
       $null = Invoke-Logged "$env:SystemRoot\System32\cmd.exe" @('/d', '/c', 'rmdir', '/s', '/q', $old.FullName)
-      if (Test-Path -LiteralPath $old.FullName) { $log.WriteLine("note: $($old.FullName) could not be deleted") }
+      if (Test-Path -LiteralPath $old.FullName) { $log.WriteLine("note: $($old.FullName) could not be deleted") } else { $log.WriteLine("== earlier run directory deleted: $($old.FullName)") }
     }
   }
   $log.WriteLine('== identity')
