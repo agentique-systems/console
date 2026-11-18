@@ -1194,6 +1194,7 @@ dependencies = [
 name = "console-session"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "console-domain",
  "console-protocol",
  "console-terminal",

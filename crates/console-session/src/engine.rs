@@ -3,8 +3,13 @@
 //! One [`Engine`] is the live machinery of one kernel session inside its session host. It owns
 //! the emulator and the host's half of host protocol 1.0, and nothing that does I/O: its driver
 //! (`apps/console-host`) feeds it pseudoterminal bytes, daemon messages, and the outcome of
-//! what it asked for, and carries out the [`Action`]s it returns and sends the messages it
+//! what it asked for, and carries out the [`Action`]s it returns and writes the frames it
 //! yields ([`Engine::poll_message`]).
+//!
+//! **Two clocks.** Events carry wall-clock [`Timestamp`]s (the driver passes them with what it
+//! feeds). Live-screen timing runs on the driver's monotonic clock ([`Engine::tick`],
+//! [`Engine::next_deadline`]), so that a change of the wall clock neither holds a screen
+//! update nor ends a synchronized update early (spec §5.3).
 //!
 //! ```text
 //! PTY bytes ──pty_output──▶ emulator ──▶ output lines ──▶ reliable `output` (sequenced, held
@@ -30,7 +35,9 @@
 //!   ([`console_terminal::MAX_PENDING_BYTES`]) within [`HOST_UNACKED_BUDGET`] (spec §10.3: 8
 //!   MB). One feed adds at most that bound plus the output of one library piece
 //!   (`console_terminal::VtScreen::feed`), so held output stays at 8 MB except for that piece.
-//!   Otherwise the driver stops reading and the program blocks in the OS (spec §6.5).
+//!   Otherwise the driver stops reading and the program blocks in the OS (spec §6.5). The
+//!   budget counts encoded bytes, and unacknowledged messages are held as the encoded frames
+//!   that are sent (and resent), so the memory they take is what the budget counts.
 //! * **Screens only while watched.** After a (re)connection no `screen` is sent until
 //!   `watch_screen`; the first one after it is a reset carrying the whole screen.
 //!
@@ -39,14 +46,18 @@
 //! markers) join in M1.
 
 use std::collections::VecDeque;
+use std::time::Duration;
 
+use bytes::{Bytes, BytesMut};
 use console_domain::env::EnvPath;
 use console_domain::ids::{KernelSessionId, RunId};
 use console_domain::kernel::{FailureReason, KernelExit, KernelLevel, LaunchSpec, TerminalSize};
 use console_domain::time::Timestamp;
+use console_protocol::Channel;
 use console_protocol::common::error::RemoteError;
 use console_protocol::common::handshake::{self, ClientKind, HandshakeError};
-use console_protocol::common::{ConvertError, STREAM_TARGET_LEN, WireId, pb as common_pb};
+use console_protocol::common::{ConvertError, STREAM_TARGET_LEN, WireId, codec, pb as common_pb};
+use console_protocol::frame::HEADER_LEN;
 use console_protocol::host::{
     self, Consumption, CreditError, HOST_UNACKED_BUDGET, HandedRun, HostCommand, HostEvent,
     HostStatus, InputSequence, ScreenWatch, Submission, Window, pb,
@@ -68,6 +79,26 @@ pub const SCREEN_INTERVAL_MS: u64 = 4;
 /// How long a synchronized update (DEC 2026) may hold the screen, in milliseconds (spec §5.3:
 /// 150 ms *(tunable)*).
 pub const SYNC_TIMEOUT_MS: u64 = 150;
+
+/// One message for the daemon as a frame of the host protocol, ready to be written as it is: a
+/// 4-byte length and the protobuf payload (`console_protocol::common::codec`).
+pub type Frame = Bytes;
+
+/// `message` as a [`Frame`], with its payload length: what credit and the budget count
+/// (`docs/protocols/host.md` "Flow control": the encoded length, frame header excluded).
+fn frame(message: &pb::HostMessage) -> (Frame, u64) {
+    let mut buf = BytesMut::new();
+    // Every message the engine builds fits one frame (1 MiB): an `output` message closes before
+    // the line that would take it past `STREAM_TARGET_LEN` (64 KiB), so it holds at most that
+    // or a single line; a line segment carries at most `MAX_TEXT_BYTES` (16 KiB) of text, no
+    // links, and at most one style run (under 40 bytes) per byte of text, so under 700 KiB;
+    // screen parts are cut at about `STREAM_TARGET_LEN` from rows of at most one segment each;
+    // everything else is a few bytes. A growing buffer takes any length, so encoding cannot
+    // fail.
+    codec().encode(message, &mut buf).expect("a host message fits one frame");
+    let len = (buf.len() - HEADER_LEN) as u64;
+    (buf.freeze(), len)
+}
 
 /// Where the kernel is in its life, as the engine sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,6 +162,15 @@ pub enum ProtocolError {
     /// The handshake failed.
     #[error(transparent)]
     Handshake(#[from] HandshakeError),
+    /// The daemon serves another release channel than the host's (spec §6.8: each channel has
+    /// its own daemon, and a host serves the daemon of the channel that started it).
+    #[error("the daemon serves channel {got}, not {expected}")]
+    WrongChannel {
+        /// The host's channel.
+        expected: Channel,
+        /// The channel the daemon named in its `hello_ack`.
+        got: Channel,
+    },
     /// A message did not convert.
     #[error(transparent)]
     Convert(#[from] ConvertError),
@@ -157,7 +197,10 @@ pub enum ProtocolError {
 #[derive(Debug, Clone)]
 struct Reliable {
     seq: u64,
-    message: pb::HostMessage,
+    /// The message as it is sent and resent, encoded (spec §10.3: the budget counts encoded
+    /// bytes; a decoded message takes several times as much memory).
+    frame: Frame,
+    /// Its payload length.
     len: u64,
     /// It counts against the daemon's credit (`output`).
     data: bool,
@@ -187,15 +230,20 @@ struct Conn {
     /// The next screen update must be a reset with the whole screen.
     needs_full: bool,
     /// Messages that need no credit and no order with reliable ones.
-    control: VecDeque<pb::HostMessage>,
+    control: VecDeque<Frame>,
     /// Input credit consumed and not yet returned.
     credit_to_return: u64,
-    /// Parts of a screen update not yet sent, with their lengths.
-    screen_parts: VecDeque<(pb::HostMessage, u64)>,
+    /// Parts of a screen update not yet sent, with their payload lengths.
+    screen_parts: VecDeque<(Frame, u64)>,
 }
 
 fn host_message(body: HostBody) -> pb::HostMessage {
     pb::HostMessage { seq: 0, body: Some(body) }
+}
+
+/// A message without a sequence number, as a frame.
+fn unsequenced(body: HostBody) -> Frame {
+    frame(&host_message(body)).0
 }
 
 impl Conn {
@@ -218,7 +266,7 @@ impl Conn {
         // `HOST_INPUT_WINDOW` is at least `MIN_WINDOW`, so opening cannot fail.
         if let Ok((window, grant)) = Window::open(host::HOST_INPUT_WINDOW) {
             self.input = Some(window);
-            self.control.push_back(host_message(HostBody::Credit(pb::Credit { bytes: grant })));
+            self.control.push_back(unsequenced(HostBody::Credit(pb::Credit { bytes: grant })));
         }
     }
 }
@@ -226,7 +274,11 @@ impl Conn {
 /// The live machinery of one kernel session (see the module documentation).
 pub struct Engine<S: VtScreen> {
     kernel_session: KernelSessionId,
+    /// The release channel of the daemon that started the host; only a daemon of this
+    /// channel is served.
+    channel: Channel,
     host_version: String,
+    /// The wall clock, as of the last call that passed it: for timestamps only.
     now: Timestamp,
     // --- the kernel ---------------------------------------------------------------------
     kernel: KernelPhase,
@@ -253,10 +305,10 @@ pub struct Engine<S: VtScreen> {
     conn: Option<Conn>,
     /// Input credit of earlier connections whose bytes are not written yet.
     old_input_held: u64,
-    // --- live screen ----------------------------------------------------------------------
+    // --- live screen (the driver's monotonic clock) -----------------------------------------
     screen_dirty: bool,
-    last_screen: Option<Timestamp>,
-    sync_since: Option<Timestamp>,
+    last_screen: Option<Duration>,
+    sync_since: Option<Duration>,
     actions: VecDeque<Action>,
 }
 
@@ -273,12 +325,18 @@ impl<S: VtScreen> std::fmt::Debug for Engine<S> {
 }
 
 impl<S: VtScreen> Engine<S> {
-    /// The engine of a new session host for `kernel_session`; `host_version` is what its
-    /// `hello` names.
+    /// The engine of a new session host for `kernel_session`, started by the daemon of
+    /// `channel` (a daemon of another channel is refused at its `hello_ack`); `host_version` is
+    /// what its `hello` names.
     #[must_use]
-    pub fn new(kernel_session: KernelSessionId, host_version: impl Into<String>) -> Self {
+    pub fn new(
+        kernel_session: KernelSessionId,
+        channel: Channel,
+        host_version: impl Into<String>,
+    ) -> Self {
         Self {
             kernel_session,
+            channel,
             host_version: host_version.into(),
             now: Timestamp(0),
             kernel: KernelPhase::NotLaunched,
@@ -359,10 +417,12 @@ impl<S: VtScreen> Engine<S> {
         self.kernel == KernelPhase::Ended && self.unacked.is_empty()
     }
 
-    /// When [`Engine::tick`] has something to do next, if anything: a live-screen update that
-    /// the coalescing interval or a synchronized update holds back.
+    /// When [`Engine::tick`] has something to do next, if anything, on the driver's monotonic
+    /// clock (see [`Engine::tick`]): a live-screen update that the coalescing interval or a
+    /// synchronized update holds back. A time that has passed (zero, when no screen was sent
+    /// yet) means at once.
     #[must_use]
-    pub fn next_deadline(&self) -> Option<Timestamp> {
+    pub fn next_deadline(&self) -> Option<Duration> {
         let conn = self.conn.as_ref()?;
         let run = self.raw_run?;
         let pending = self.screen_dirty || conn.needs_full;
@@ -374,10 +434,10 @@ impl<S: VtScreen> Engine<S> {
         {
             return None;
         }
-        let mut deadline =
-            self.last_screen.map_or(self.now, |last| Timestamp(last.0 + SCREEN_INTERVAL_MS));
+        let interval = Duration::from_millis(SCREEN_INTERVAL_MS);
+        let mut deadline = self.last_screen.map_or(Duration::ZERO, |last| last + interval);
         if let Some(since) = self.sync_since {
-            deadline = deadline.max(Timestamp(since.0 + SYNC_TIMEOUT_MS));
+            deadline = deadline.max(since + Duration::from_millis(SYNC_TIMEOUT_MS));
         }
         Some(deadline)
     }
@@ -392,7 +452,7 @@ impl<S: VtScreen> Engine<S> {
         let hello =
             handshake::hello(ClientKind::Host, &self.host_version, host::HOST_SUPPORTED, &[]);
         let mut conn = Conn::new(self.epoch);
-        conn.control.push_back(host_message(HostBody::Hello(hello)));
+        conn.control.push_back(unsequenced(HostBody::Hello(hello)));
         self.conn = Some(conn);
     }
 
@@ -449,12 +509,18 @@ impl<S: VtScreen> Engine<S> {
 
     fn hello_acked(&mut self, ack: &common_pb::HelloAck) -> Result<(), ProtocolError> {
         let accepted = handshake::check_ack(ack, host::HOST_SUPPORTED)?;
+        if accepted.channel != self.channel {
+            return Err(ProtocolError::WrongChannel {
+                expected: self.channel.clone(),
+                got: accepted.channel,
+            });
+        }
         tracing::info!(negotiated = %accepted.negotiated, "connected to a daemon");
         let status = pb::HostStatus::from(&self.status());
         let open_now = self.old_input_held == 0;
         if let Some(conn) = self.conn.as_mut() {
             conn.phase = Phase::Ack;
-            conn.control.push_back(host_message(HostBody::Status(status)));
+            conn.control.push_back(unsequenced(HostBody::Status(status)));
             if open_now {
                 conn.open_input_window();
             }
@@ -688,17 +754,19 @@ impl<S: VtScreen> Engine<S> {
         (self.send_next - first) as usize
     }
 
-    /// The next message for the daemon, if one may be sent now: control first, then returned
+    /// The next frame for the daemon, if one may be sent now: control first, then returned
     /// input credit, then live-screen parts and reliable messages within the daemon's credit.
-    pub fn poll_message(&mut self) -> Option<pb::HostMessage> {
+    /// The driver writes it as it is; a reliable message is the same frame every time it is
+    /// sent.
+    pub fn poll_message(&mut self) -> Option<Frame> {
         let index = self.unsent_index();
         let conn = self.conn.as_mut()?;
-        if let Some(message) = conn.control.pop_front() {
-            return Some(message);
+        if let Some(frame) = conn.control.pop_front() {
+            return Some(frame);
         }
         if conn.input.is_some() && conn.credit_to_return > 0 {
             let bytes = std::mem::take(&mut conn.credit_to_return);
-            return Some(host_message(HostBody::Credit(pb::Credit { bytes })));
+            return Some(unsequenced(HostBody::Credit(pb::Credit { bytes })));
         }
         if conn.phase != Phase::Ready {
             return None;
@@ -706,7 +774,7 @@ impl<S: VtScreen> Engine<S> {
         if let Some((_, len)) = conn.screen_parts.front()
             && conn.credit.try_spend(*len)
         {
-            return conn.screen_parts.pop_front().map(|(message, _)| message);
+            return conn.screen_parts.pop_front().map(|(frame, _)| frame);
         }
         let entry = self.unacked.get(index)?;
         if entry.data && !conn.credit.try_spend(entry.len) {
@@ -714,7 +782,7 @@ impl<S: VtScreen> Engine<S> {
         }
         self.send_next += 1;
         self.unsent_bytes -= entry.len;
-        Some(entry.message.clone())
+        Some(entry.frame.clone())
     }
 
     /// The next action for the driver.
@@ -728,12 +796,12 @@ impl<S: VtScreen> Engine<S> {
 
     fn push_reliable(&mut self, body: HostBody) {
         let data = host::host_message_uses_credit(&body);
-        let message = pb::HostMessage { seq: self.next_seq, body: Some(body) };
-        let len = message.encoded_len() as u64;
+        let seq = self.next_seq;
+        let (frame, len) = frame(&pb::HostMessage { seq, body: Some(body) });
         self.next_seq += 1;
         self.unacked_bytes += len;
         self.unsent_bytes += len;
-        self.unacked.push_back(Reliable { seq: message.seq, message, len, data });
+        self.unacked.push_back(Reliable { seq, frame, len, data });
     }
 
     // --- the kernel -------------------------------------------------------------------------
@@ -872,8 +940,11 @@ impl<S: VtScreen> Engine<S> {
 
     /// Lets time pass: produces the next live-screen update when one is due (see
     /// [`Engine::next_deadline`]).
-    pub fn tick(&mut self, now: Timestamp) {
-        self.now = now;
+    ///
+    /// `now` is the driver's monotonic clock: the time since an origin of its choice, which it
+    /// keeps for the engine's life (the session host: its start). It is not the wall clock, so
+    /// that a change of the wall clock neither holds nor hurries a screen update (spec §5.3).
+    pub fn tick(&mut self, now: Duration) {
         let Some(run) = self.raw_run else { return };
         if self.kernel != KernelPhase::Running {
             return;
@@ -886,13 +957,16 @@ impl<S: VtScreen> Engine<S> {
         {
             return;
         }
-        if self.last_screen.is_some_and(|last| now.0 < last.0 + SCREEN_INTERVAL_MS) {
+        if self
+            .last_screen
+            .is_some_and(|last| now < last + Duration::from_millis(SCREEN_INTERVAL_MS))
+        {
             return;
         }
         let Some(emulator) = self.emulator.as_mut() else { return };
         if emulator.modes().synchronized_update {
             let since = *self.sync_since.get_or_insert(now);
-            if now.0.saturating_sub(since.0) < SYNC_TIMEOUT_MS {
+            if now.saturating_sub(since) < Duration::from_millis(SYNC_TIMEOUT_MS) {
                 return;
             }
             emulator.end_synchronized_update();
@@ -922,9 +996,7 @@ impl<S: VtScreen> Engine<S> {
         };
         let domain = convert::screen_update(run, self.size, &update);
         for part in convert::screen_parts(&domain) {
-            let message = host_message(HostBody::Screen(part));
-            let len = message.encoded_len() as u64;
-            conn.screen_parts.push_back((message, len));
+            conn.screen_parts.push_back(frame(&host_message(HostBody::Screen(part))));
         }
         conn.needs_full = false;
         self.screen_dirty = false;

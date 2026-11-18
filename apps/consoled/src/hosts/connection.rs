@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use console_domain::ids::{KernelSessionId, RunId};
 use console_domain::input::InputEvent;
 use console_platform::ipc::{self, Connection, FrameReader, FrameWriter, HostEndpoint, IpcError};
-use console_platform::registry::{Registration, RegistryError, kernel_session_of};
+use console_platform::registry::{Registration, RegistryError, kernel_session_of, unregister};
 use console_platform::spawn::{DetachedCommand, SpawnError, Spawned, spawn_detached};
 use console_protocol::Channel;
 use console_protocol::common::codec;
@@ -220,26 +220,62 @@ pub fn spawn_host(command: &HostCommandLine) -> Result<Spawned, SpawnError> {
     })
 }
 
-/// Every session host registered in `dir`, in no particular order (spec §6.3, §10.4: how a
-/// restarted daemon finds its hosts). A missing directory holds none. Files that are not
-/// registrations, or whose name does not match the kernel session they name, are skipped with a
-/// warning. Whether a registered host still runs is for [`connect`] to find out: a stale
-/// registration answers [`IpcError::NotRunning`].
-pub fn discover(dir: &Path) -> Result<Vec<Registration>, RegistryError> {
+/// Every session host registered in `dir` whose endpoint is served, in no particular order
+/// (spec §6.3, §10.4: how a restarted daemon finds its hosts). A missing directory holds none.
+/// Files that are not registrations, or whose name does not match the kernel session they
+/// name, are skipped with a warning.
+///
+/// A registration whose endpoint answers [`IpcError::NotRunning`] is stale and is deleted: its
+/// host crashed, or the registry outlived a reboot (on Windows it lives in the data directory,
+/// spec §10.1). That is safe because a host binds its endpoint before it registers and removes
+/// its registration only after it has stopped listening, so no starting or running host has a
+/// registration whose endpoint is not served. A registration whose endpoint fails otherwise is
+/// returned; [`connect`] reports the failure.
+///
+/// Finding out connects to each host's endpoint and closes that connection again. A host serves
+/// one daemon connection at a time and a new one replaces the current one, so a daemon calls
+/// this before it connects to its hosts, as one does at its start.
+pub async fn discover(dir: &Path) -> Result<Vec<Registration>, RegistryError> {
     let io_error = |source| RegistryError::Io { path: dir.to_path_buf(), source };
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(io_error(error)),
     };
-    let mut found = Vec::new();
+    let mut registered = Vec::new();
     for entry in entries {
         let path = entry.map_err(io_error)?.path();
         let Some(named) = kernel_session_of(&path) else { continue };
         match Registration::read(&path) {
-            Ok(registration) if registration.kernel_session == named => found.push(registration),
+            Ok(registration) if registration.kernel_session == named => {
+                registered.push(registration);
+            }
             Ok(_) => tracing::warn!(path = %path.display(), "a registration names another session"),
             Err(error) => tracing::warn!(path = %path.display(), %error, "skipped a registration"),
+        }
+    }
+    let mut found = Vec::with_capacity(registered.len());
+    for registration in registered {
+        match ipc::connect_host(&registration.endpoint()).await {
+            Err(IpcError::NotRunning) => {
+                let kernel_session = registration.kernel_session;
+                tracing::info!(%kernel_session, "deleting the registration of a host that does not run");
+                if let Err(error) = unregister(dir, kernel_session) {
+                    tracing::warn!(%kernel_session, %error, "a stale registration stays");
+                }
+            }
+            Ok(probe) => {
+                drop(probe);
+                found.push(registration);
+            }
+            Err(error) => {
+                tracing::warn!(
+                    kernel_session = %registration.kernel_session,
+                    %error,
+                    "a registered host's endpoint failed"
+                );
+                found.push(registration);
+            }
         }
     }
     Ok(found)
@@ -247,33 +283,56 @@ pub fn discover(dir: &Path) -> Result<Vec<Registration>, RegistryError> {
 
 #[cfg(test)]
 mod tests {
-    use console_platform::registry::{register, unregister};
+    use console_platform::ipc::Listener;
+    use console_platform::registry::{register, registration_path};
 
     use super::*;
 
-    #[test]
-    fn discovery_finds_what_is_registered_and_skips_everything_else() {
+    #[tokio::test]
+    async fn discovery_finds_what_is_registered_and_skips_everything_else() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("hosts").join("t");
-        assert!(discover(&dir).unwrap().is_empty(), "a missing directory holds none");
+        assert!(discover(&dir).await.unwrap().is_empty(), "a missing directory holds none");
         let first = Registration::of_this_process(KernelSessionId::new());
         let second =
             Registration { pid: 7, ..Registration::of_this_process(KernelSessionId::new()) };
+        // Hosts that run: their endpoints are served (a host binds before it registers).
+        let _endpoints = [&first, &second]
+            .map(|registration| Listener::bind_host(&registration.endpoint()).unwrap());
         register(&dir, &first).unwrap();
         register(&dir, &second).unwrap();
         // A foreign file, a registration under another session's name, an oversized file.
         std::fs::write(dir.join("notes.txt"), "x").unwrap();
-        std::fs::write(dir.join(format!("{}.host", KernelSessionId::new())), first.to_text())
-            .unwrap();
+        let misnamed = dir.join(format!("{}.host", KernelSessionId::new()));
+        std::fs::write(&misnamed, first.to_text()).unwrap();
         std::fs::write(dir.join(format!("{}.host", KernelSessionId::new())), "x".repeat(9_000))
             .unwrap();
-        let mut found = discover(&dir).unwrap();
+        let mut found = discover(&dir).await.unwrap();
         found.sort_by_key(|registration| registration.kernel_session);
         let mut expected = vec![first.clone(), second.clone()];
         expected.sort_by_key(|registration| registration.kernel_session);
         assert_eq!(found, expected);
+        assert!(misnamed.exists(), "a file that is no valid registration is left alone");
         unregister(&dir, first.kernel_session).unwrap();
-        assert_eq!(discover(&dir).unwrap(), vec![second]);
+        assert_eq!(discover(&dir).await.unwrap(), vec![second]);
+    }
+
+    /// A registration whose host does not run (it crashed, or the registry outlived a reboot,
+    /// as `<data>\hosts` does on Windows) is deleted; the registration of a running host stays.
+    #[tokio::test]
+    async fn discovery_deletes_the_registration_of_a_host_that_does_not_run() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("hosts").join("t");
+        let running = Registration::of_this_process(KernelSessionId::new());
+        let _endpoint = Listener::bind_host(&running.endpoint()).unwrap();
+        let stale =
+            Registration { pid: 7, ..Registration::of_this_process(KernelSessionId::new()) };
+        register(&dir, &running).unwrap();
+        register(&dir, &stale).unwrap();
+        assert_eq!(discover(&dir).await.unwrap(), vec![running.clone()]);
+        assert!(!registration_path(&dir, stale.kernel_session).exists(), "deleted");
+        assert!(registration_path(&dir, running.kernel_session).exists(), "kept");
+        assert_eq!(discover(&dir).await.unwrap(), vec![running]);
     }
 
     #[test]

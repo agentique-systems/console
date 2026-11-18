@@ -13,6 +13,7 @@ publish.workspace = true
 ghostty = ["console-terminal/ghostty"]
 
 [dependencies]
+bytes.workspace = true
 console-domain.workspace = true
 console-protocol.workspace = true
 console-terminal.workspace = true

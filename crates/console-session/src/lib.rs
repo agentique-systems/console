@@ -20,4 +20,4 @@ pub mod convert;
 pub mod engine;
 pub mod input;
 
-pub use engine::{Action, Engine, KernelPhase, ProtocolError, WriteCredit};
+pub use engine::{Action, Engine, Frame, KernelPhase, ProtocolError, WriteCredit};
