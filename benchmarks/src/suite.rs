@@ -45,6 +45,7 @@ pub const SLOWDOWN_ENV: &str = "CONSOLE_BENCH_SLOWDOWN";
 /// fail unchanged builds. The table is `docs/progress/bench.md`'s, spread for spread.
 pub const NOT_GATED: &[(&str, &str, &str)] = &[
     ("linux-arm64", "M-04.codec.encode.screen50", "spread 11.5 % over 6 runs"),
+    ("linux-arm64", "M-04.host.input_to_pty_written", "spread 39 % over 5 runs"),
     ("linux-arm64", "M-04.host.console_share", "spread 7.6 % over 3 runs"),
     ("linux-arm64", "M-04.host.pty_read_to_screen", "spread 10.1 % over 3 runs"),
     ("linux-arm64", "M-04.ipc.ping.async", "spread 14.5 % over 3 runs"),
