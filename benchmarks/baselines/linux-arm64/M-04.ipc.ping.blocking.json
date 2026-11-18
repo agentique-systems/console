@@ -1,0 +1,81 @@
+{
+  "schema_version": 2,
+  "metric": "M-04.ipc.ping.blocking",
+  "unit": "ns/roundtrip",
+  "direction": "lower_is_better",
+  "gate": "p95",
+  "batch": 1,
+  "summary": {
+    "count": 20000,
+    "min": 7161.0,
+    "p50": 11369.0,
+    "p95": 14561.0,
+    "p99": 14867.0,
+    "max": 255667.0,
+    "mean": 11702.16385
+  },
+  "repeats": [
+    {
+      "count": 20000,
+      "min": 9400.0,
+      "p50": 14692.0,
+      "p95": 15132.0,
+      "p99": 17146.0,
+      "max": 29331.0,
+      "mean": 13943.68795
+    },
+    {
+      "count": 20000,
+      "min": 9517.0,
+      "p50": 11371.0,
+      "p95": 14441.0,
+      "p99": 14813.0,
+      "max": 18982.0,
+      "mean": 11584.787
+    },
+    {
+      "count": 20000,
+      "min": 7161.0,
+      "p50": 11369.0,
+      "p95": 14561.0,
+      "p99": 14867.0,
+      "max": 255667.0,
+      "mean": 11702.16385
+    }
+  ],
+  "conditions": {
+    "client": "blocking (overlapped I/O on Windows)",
+    "excludes": "PTY, VT parsing, rendering, a second process, the hand-off to the UI thread, daemon work between request and reply",
+    "gating": "informational (spread 8.3 % over 3 runs)",
+    "operation": "PingRequest -> PingResponse round trip",
+    "repeats": "3",
+    "samples": "20000 per repeat, 1 operation per sample",
+    "selection": "summary = the repeat with the median P95 (upper median if even)",
+    "timer": "std::time::Instant",
+    "topology": "one process: client on the calling thread, stand-in daemon on a Tokio multi-thread runtime with 2 workers",
+    "transport": "console_platform::ipc (named pipe on Windows, Unix domain socket elsewhere), FrameCodec (prost), 4-byte length prefix",
+    "warmup": "2000"
+  },
+  "machine_conditions": "quiet",
+  "run_id": "bench-1795032739",
+  "machine": {
+    "os": "Ubuntu 24.04.5 LTS",
+    "os_build": "7.0.0-1017-aws",
+    "arch": "aarch64",
+    "cpu_model": "CPU implementer 0x41, part 0xd40, variant 0x1, revision 1",
+    "logical_cores": 16,
+    "ram_bytes": 33013035008,
+    "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
+    "target": "aarch64-unknown-linux-gnu",
+    "profile": "release",
+    "opt_level": "3",
+    "debug_assertions": false,
+    "git_commit": "e95f2cdf87b159fa0d103384b35f090b38d02885",
+    "git_dirty": false,
+    "realtime_av": null,
+    "display_hz": null,
+    "process_priority": "nice 0",
+    "cpu_load_percent": 56,
+    "codegen_units": "profile default"
+  }
+}

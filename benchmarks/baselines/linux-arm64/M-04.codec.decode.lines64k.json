@@ -1,0 +1,96 @@
+{
+  "schema_version": 2,
+  "metric": "M-04.codec.decode.lines64k",
+  "unit": "ns/msg",
+  "direction": "lower_is_better",
+  "gate": "p50",
+  "batch": 20,
+  "summary": {
+    "count": 100,
+    "min": 336680.60000000003,
+    "p50": 338047.60000000003,
+    "p95": 339340.2,
+    "p99": 340050.55000000005,
+    "max": 345530.9,
+    "mean": 338189.9445
+  },
+  "repeats": [
+    {
+      "count": 100,
+      "min": 337135.7,
+      "p50": 338396.15,
+      "p95": 340134.85000000003,
+      "p99": 340326.55000000005,
+      "max": 344383.60000000003,
+      "mean": 338477.544
+    },
+    {
+      "count": 100,
+      "min": 336919.7,
+      "p50": 338424.55000000005,
+      "p95": 339826.25,
+      "p99": 340376.35000000003,
+      "max": 346217.9,
+      "mean": 338560.803
+    },
+    {
+      "count": 100,
+      "min": 336680.60000000003,
+      "p50": 338047.60000000003,
+      "p95": 339340.2,
+      "p99": 340050.55000000005,
+      "max": 345530.9,
+      "mean": 338189.9445
+    },
+    {
+      "count": 100,
+      "min": 336328.30000000005,
+      "p50": 337756.10000000003,
+      "p95": 338936.65,
+      "p99": 339313.95,
+      "max": 339652.5,
+      "mean": 337813.078
+    },
+    {
+      "count": 100,
+      "min": 336551.15,
+      "p50": 337976.85000000003,
+      "p95": 339080.0,
+      "p99": 339555.65,
+      "max": 346211.60000000003,
+      "mean": 338089.7735
+    }
+  ],
+  "conditions": {
+    "dataset": "a host Output event of 100-column lines with a style run every 16 bytes, about 64 KiB encoded",
+    "excludes": "transport, daemon, any waiting",
+    "frame_bytes": "65736",
+    "includes": "conversion between the domain value and the wire message, framing",
+    "operation": "decode",
+    "samples": "100 per repeat",
+    "selection": "summary = the repeat with the median P50 (upper median if even)",
+    "timer": "std::time::Instant, per batch"
+  },
+  "machine_conditions": "quiet",
+  "run_id": "bench-1795032739",
+  "machine": {
+    "os": "Ubuntu 24.04.5 LTS",
+    "os_build": "7.0.0-1017-aws",
+    "arch": "aarch64",
+    "cpu_model": "CPU implementer 0x41, part 0xd40, variant 0x1, revision 1",
+    "logical_cores": 16,
+    "ram_bytes": 33013035008,
+    "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
+    "target": "aarch64-unknown-linux-gnu",
+    "profile": "release",
+    "opt_level": "3",
+    "debug_assertions": false,
+    "git_commit": "e95f2cdf87b159fa0d103384b35f090b38d02885",
+    "git_dirty": false,
+    "realtime_av": null,
+    "display_hz": null,
+    "process_priority": "nice 0",
+    "cpu_load_percent": 56,
+    "codegen_units": "profile default"
+  }
+}

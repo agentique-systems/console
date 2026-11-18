@@ -395,3 +395,20 @@ in the console's VPC page ("Delete VPC" removes its subnets and internet gateway
 - Linux GPUI crates build natively on the Linux images; a cross check of them for the other
   Linux architecture needs that architecture's GPUI libraries, which the images do not carry.
 - Costs printed by `status` are estimates (on-demand prices are not queried).
+
+## Reference builders and `cargo xtask bench`
+
+Performance numbers (spec §1.5) are measured on fixed reference hardware: `remote run
+--exclusive --instance-type <type>`. `--exclusive` gives the run a builder of its own,
+terminated afterwards (the rule Linux builders follow anyway, and Windows builders do not unless
+asked), so nothing else runs on the instance while it measures. `--instance-type` launches
+exactly that type and never another; it needs `--exclusive`, and it must be one of the OS's
+candidates (`remote prices`), so the option cannot be used to start an arbitrary type. Spot and
+on-demand both count as the same type (spot first, as for every run); a type that is not offered
+or fails the memory floor fails the launch. The budget guard and the builder limit apply as
+always.
+
+`cargo xtask bench [--os windows|linux-arm64] [--metric <id>]… [--save-baseline]` wraps it: the
+reference types are `c7g.4xlarge` (linux-arm64) and `c7i.2xlarge` (windows), one `cargo bench`
+for the four bench targets, results in `benchmarks/results/<os>/`, baselines in
+`benchmarks/baselines/<os>/`; the gate and the measured spreads are in `docs/progress/bench.md`.

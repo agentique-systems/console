@@ -1,0 +1,80 @@
+{
+  "schema_version": 2,
+  "metric": "M-04.ipc.ping.blocking",
+  "unit": "ns/roundtrip",
+  "direction": "lower_is_better",
+  "gate": "p95",
+  "batch": 1,
+  "summary": {
+    "count": 20000,
+    "min": 11200.0,
+    "p50": 19500.0,
+    "p95": 20800.0,
+    "p99": 26400.0,
+    "max": 253100.0,
+    "mean": 19703.225
+  },
+  "repeats": [
+    {
+      "count": 20000,
+      "min": 11200.0,
+      "p50": 19500.0,
+      "p95": 20800.0,
+      "p99": 26400.0,
+      "max": 253100.0,
+      "mean": 19703.225
+    },
+    {
+      "count": 20000,
+      "min": 11400.0,
+      "p50": 19400.0,
+      "p95": 20700.0,
+      "p99": 26000.0,
+      "max": 60000.0,
+      "mean": 19646.265
+    },
+    {
+      "count": 20000,
+      "min": 11500.0,
+      "p50": 19500.0,
+      "p95": 20800.0,
+      "p99": 26800.0,
+      "max": 50700.0,
+      "mean": 19680.905
+    }
+  ],
+  "conditions": {
+    "client": "blocking (overlapped I/O on Windows)",
+    "excludes": "PTY, VT parsing, rendering, a second process, the hand-off to the UI thread, daemon work between request and reply",
+    "operation": "PingRequest -> PingResponse round trip",
+    "repeats": "3",
+    "samples": "20000 per repeat, 1 operation per sample",
+    "selection": "summary = the repeat with the median P95 (upper median if even)",
+    "timer": "std::time::Instant",
+    "topology": "one process: client on the calling thread, stand-in daemon on a Tokio multi-thread runtime with 2 workers",
+    "transport": "console_platform::ipc (named pipe on Windows, Unix domain socket elsewhere), FrameCodec (prost), 4-byte length prefix",
+    "warmup": "2000"
+  },
+  "machine_conditions": "quiet",
+  "run_id": "bench-1795030507",
+  "machine": {
+    "os": "Microsoft Windows Server 2025 Datacenter",
+    "os_build": "10.0.26100.33822",
+    "arch": "x86_64",
+    "cpu_model": "Intel(R) Xeon(R) Platinum 8488C",
+    "logical_cores": 8,
+    "ram_bytes": 16773066752,
+    "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
+    "target": "x86_64-pc-windows-msvc",
+    "profile": "release",
+    "opt_level": "3",
+    "debug_assertions": false,
+    "git_commit": "25ca508b401a42c241e486d3d080e2dc9742f74e",
+    "git_dirty": false,
+    "realtime_av": true,
+    "display_hz": 1,
+    "process_priority": "BelowNormal",
+    "cpu_load_percent": null,
+    "codegen_units": "profile default"
+  }
+}

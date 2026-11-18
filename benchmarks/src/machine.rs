@@ -1,4 +1,4 @@
-//! Machine and build facts recorded next to every benchmark result (spec §2.4: "Every result
+//! Machine and build facts recorded next to every benchmark result (spec §1.5: "Every result
 //! records hardware, OS, display refresh rate, build profile, and dataset").
 //!
 //! **Platform code.** Spec §11.1 rule 4 keeps `cfg(windows)` / `cfg(unix)` out of product
@@ -34,13 +34,14 @@ use serde::{Deserialize, Serialize};
 /// Placeholder for a text fact that could not be determined.
 pub const UNKNOWN: &str = "unknown";
 
-/// Upper bound for one external query. The Windows CIM query takes 1–4 s cold.
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
+/// Upper bound for one external query. The Windows CIM query takes 1–4 s cold on a desktop and
+/// over 20 s on the first run of a fresh builder (the standard user's first PowerShell start).
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// How long to wait for a finished command's output to be drained.
 const READER_GRACE: Duration = Duration::from_secs(2);
 
-/// Hardware, OS, and build facts of the machine a benchmark ran on (spec §2.4).
+/// Hardware, OS, and build facts of the machine a benchmark ran on (spec §1.5).
 ///
 /// Field order is the JSON key order of result and baseline files; append new fields at the
 /// end so stored baselines keep producing small diffs.
@@ -210,7 +211,7 @@ impl MachineInfo {
     ///
     /// A result with an unknown identity can be neither compared nor stored as a baseline:
     /// two placeholders are equal as strings, but say nothing about the machines behind
-    /// them (spec §2.4: baselines are per platform, on fixed reference hardware).
+    /// them (spec §1.5: baselines are per platform, on fixed reference hardware).
     #[must_use]
     pub fn unknown_identity_fact(&self) -> Option<&'static str> {
         if is_unknown(&self.cpu_model) {
@@ -313,10 +314,21 @@ fn git_state(dir: &Path) -> (Option<String>, Option<bool>) {
     let commit = run_command("git", &["-C", &dir, "rev-parse", "HEAD"])
         .map(|out| out.trim().to_owned())
         .filter(|s| !s.is_empty());
-    // `:/` is the whole repository; the exclusion is relative to `dir`.
+    // `:/` is the whole repository; the `baselines` exclusion is relative to `dir`. The build
+    // farm's job adds the junit sections to `.config/nextest.toml` of its fresh clone before
+    // it runs anything; that edit is the farm's, not a change of the measured source.
     let dirty = run_command(
         "git",
-        &["-C", &dir, "status", "--porcelain", "--", ":/", ":(exclude)baselines"],
+        &[
+            "-C",
+            &dir,
+            "status",
+            "--porcelain",
+            "--",
+            ":/",
+            ":(exclude)baselines",
+            ":(top,exclude).config/nextest.toml",
+        ],
     )
     .map(|out| !out.trim().is_empty());
     (commit, dirty)

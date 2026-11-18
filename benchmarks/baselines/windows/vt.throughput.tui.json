@@ -1,0 +1,81 @@
+{
+  "schema_version": 2,
+  "metric": "vt.throughput.tui",
+  "unit": "MiB/s",
+  "direction": "higher_is_better",
+  "gate": "p50",
+  "batch": 1,
+  "summary": {
+    "count": 5,
+    "min": 87.82075176221473,
+    "p50": 88.39107716799688,
+    "p95": 88.72142574302282,
+    "p99": 88.72142574302282,
+    "max": 88.72142574302282,
+    "mean": 88.32090747454006
+  },
+  "repeats": [
+    {
+      "count": 5,
+      "min": 87.6427685361258,
+      "p50": 87.96637675462534,
+      "p95": 88.32858787739325,
+      "p99": 88.32858787739325,
+      "max": 88.32858787739325,
+      "mean": 87.96688879156353
+    },
+    {
+      "count": 5,
+      "min": 87.82075176221473,
+      "p50": 88.39107716799688,
+      "p95": 88.72142574302282,
+      "p99": 88.72142574302282,
+      "max": 88.72142574302282,
+      "mean": 88.32090747454006
+    },
+    {
+      "count": 5,
+      "min": 87.92911609485506,
+      "p50": 88.55643336100891,
+      "p95": 89.01715428867179,
+      "p99": 89.01715428867179,
+      "max": 89.01715428867179,
+      "mean": 88.40579498101548
+    }
+  ],
+  "conditions": {
+    "backend": "console_terminal::alacritty::AlacrittyScreen",
+    "dataset": "TUI frames: cursor-addressed full-screen frames on the alternate screen, 120x40, DEC 2026; 16 MiB",
+    "excludes": "the PTY, the daemon, rendering",
+    "gating": "informational (spread 12.9 % over 3 runs)",
+    "includes": "feed, output lines and replies taken after every feed, final flush",
+    "output_lines": "0",
+    "repeats": "3",
+    "samples": "5 per repeat, one pass over the dataset each",
+    "selection": "summary = the repeat with the median P50 (upper median if even)",
+    "timer": "std::time::Instant, per pass",
+    "writes": "64 KiB, as a session host feeds them"
+  },
+  "machine_conditions": "quiet",
+  "run_id": "bench-1795030507",
+  "machine": {
+    "os": "Microsoft Windows Server 2025 Datacenter",
+    "os_build": "10.0.26100.33822",
+    "arch": "x86_64",
+    "cpu_model": "Intel(R) Xeon(R) Platinum 8488C",
+    "logical_cores": 8,
+    "ram_bytes": 16773066752,
+    "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
+    "target": "x86_64-pc-windows-msvc",
+    "profile": "release",
+    "opt_level": "3",
+    "debug_assertions": false,
+    "git_commit": "25ca508b401a42c241e486d3d080e2dc9742f74e",
+    "git_dirty": false,
+    "realtime_av": true,
+    "display_hz": 1,
+    "process_priority": "BelowNormal",
+    "cpu_load_percent": null,
+    "codegen_units": "profile default"
+  }
+}

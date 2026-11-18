@@ -1,0 +1,97 @@
+{
+  "schema_version": 2,
+  "metric": "M-04.codec.encode.screen50",
+  "unit": "ns/msg",
+  "direction": "lower_is_better",
+  "gate": "p50",
+  "batch": 50,
+  "summary": {
+    "count": 100,
+    "min": 41044.0,
+    "p50": 41818.04,
+    "p95": 42234.4,
+    "p99": 42398.78,
+    "max": 42406.5,
+    "mean": 41804.737799999995
+  },
+  "repeats": [
+    {
+      "count": 100,
+      "min": 41149.58,
+      "p50": 41694.42,
+      "p95": 42112.340000000004,
+      "p99": 42132.76,
+      "max": 42152.9,
+      "mean": 41693.1074
+    },
+    {
+      "count": 100,
+      "min": 41088.64,
+      "p50": 41702.72,
+      "p95": 42074.88,
+      "p99": 42377.5,
+      "max": 42420.68,
+      "mean": 41703.9314
+    },
+    {
+      "count": 100,
+      "min": 41044.0,
+      "p50": 41818.04,
+      "p95": 42234.4,
+      "p99": 42398.78,
+      "max": 42406.5,
+      "mean": 41804.737799999995
+    },
+    {
+      "count": 100,
+      "min": 41245.54,
+      "p50": 41901.28,
+      "p95": 42266.44,
+      "p99": 42730.26,
+      "max": 43528.6,
+      "mean": 41898.0344
+    },
+    {
+      "count": 100,
+      "min": 41350.54,
+      "p50": 41820.08,
+      "p95": 42257.26,
+      "p99": 42302.32,
+      "max": 42328.3,
+      "mean": 41817.871
+    }
+  ],
+  "conditions": {
+    "dataset": "a host Screen update of 50 changed rows of 200 columns with a style run every 16 bytes, on a 200x60 alternate screen",
+    "excludes": "transport, daemon, any waiting",
+    "frame_bytes": "17748",
+    "gating": "informational (spread 11.5 % over 6 runs)",
+    "includes": "conversion between the domain value and the wire message, framing",
+    "operation": "encode",
+    "samples": "100 per repeat",
+    "selection": "summary = the repeat with the median P50 (upper median if even)",
+    "timer": "std::time::Instant, per batch"
+  },
+  "machine_conditions": "quiet",
+  "run_id": "bench-1795032739",
+  "machine": {
+    "os": "Ubuntu 24.04.5 LTS",
+    "os_build": "7.0.0-1017-aws",
+    "arch": "aarch64",
+    "cpu_model": "CPU implementer 0x41, part 0xd40, variant 0x1, revision 1",
+    "logical_cores": 16,
+    "ram_bytes": 33013035008,
+    "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
+    "target": "aarch64-unknown-linux-gnu",
+    "profile": "release",
+    "opt_level": "3",
+    "debug_assertions": false,
+    "git_commit": "e95f2cdf87b159fa0d103384b35f090b38d02885",
+    "git_dirty": false,
+    "realtime_av": null,
+    "display_hz": null,
+    "process_priority": "nice 0",
+    "cpu_load_percent": 56,
+    "codegen_units": "profile default"
+  }
+}

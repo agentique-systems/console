@@ -1,19 +1,16 @@
 //! Command-line arguments of the benchmark tools: the `bench-compare` gate (spec §14.1
-//! "Performance gates") and the bench targets that write result files (spec §2.4).
+//! "Performance gates") and the bench targets that write result files (spec §1.5).
 //!
 //! Parsing is a few flags, done by hand so that the benchmark package does not need an
 //! argument-parsing dependency. Unknown arguments and flags that have no effect in the
 //! chosen mode are errors: a mistyped or misplaced flag must not turn a gate into a no-op.
 
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use crate::compare::GateOptions;
-use crate::result::{
-    MachineConditions, baseline_dir, default_results_dir, default_run_id, is_valid_run_id,
-};
+use crate::result::{MachineConditions, baseline_dir, default_results_dir};
 
-/// The largest `--threshold` the gate accepts: 50 %. Spec §2.4 sets 10 %; a larger tolerance
+/// The largest `--threshold` the gate accepts: 50 %. Spec §1.5 sets 10 %; a larger tolerance
 /// can be a deliberate, signed-off choice for a noisy metric, but a threshold that lets a
 /// metric get half as bad again is no gate at all, so it is refused as a usage error.
 pub const MAX_THRESHOLD: f64 = 0.5;
@@ -64,24 +61,6 @@ Save: stores every result in --current as the baseline in --baseline and exits
   --conditions quiet|shared
                           required; how busy the machine was during the run. Written into
                           every baseline: `shared` baselines are indicative only";
-
-/// Usage text of the result-writing bench targets (after `--`).
-pub const SUITE_USAGE: &str = "\
-usage: ... --bench <codec_p95|ipc_roundtrip> -- [--out <dir>] [--run-id <id>]
-                                               [--condition <key>=<value>]...
-
-  --out <dir>             where result files go; default: $CONSOLE_BENCH_OUT, else
-                          <temp>/console-bench/<platform>/ (outside the repository)
-  --run-id <id>           stamped into every result; default: unique per invocation. Give
-                          every suite of one run the same ID: bench-compare accepts a
-                          directory only when all its results carry one run ID
-  --condition <k>=<v>     recorded in every result, e.g. load=\"two builds, one game\"
-
-A run never writes into the repository. To store a run as the baseline:
-  bench-compare --save-baseline --conditions quiet|shared --current <dir>
-
-Without cargo's --bench flag (for example under `cargo test --benches`) the suite runs a
-short smoke configuration and writes nothing.";
 
 /// What `bench-compare` was asked to do.
 #[derive(Debug, Clone, PartialEq)]
@@ -193,72 +172,6 @@ impl GateArgs {
             (true, Some(conditions)) => GateMode::SaveBaseline(conditions),
         };
         Ok(GateArgs { baseline, current, mode })
-    }
-}
-
-/// Arguments of a result-writing bench target.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SuiteArgs {
-    /// True when cargo passed `--bench`: run the full measurement. Otherwise (the target
-    /// was started by `cargo test --benches` or by hand) run the smoke configuration.
-    pub bench_mode: bool,
-    /// Directory the results are written to.
-    pub out: PathBuf,
-    /// The run ID stamped into every result: `--run-id`, or one that is unique to this
-    /// invocation.
-    pub run_id: String,
-    /// Extra conditions recorded in every result.
-    pub conditions: BTreeMap<String, String>,
-}
-
-impl SuiteArgs {
-    /// Parses the arguments after the program name.
-    pub fn parse(args: impl IntoIterator<Item = String>) -> Result<SuiteArgs, String> {
-        let mut bench_mode = false;
-        let mut out = None;
-        let mut run_id = None;
-        let mut conditions = BTreeMap::new();
-        let mut args = args.into_iter();
-        while let Some(arg) = args.next() {
-            match arg.as_str() {
-                // Passed by `cargo bench` to every bench target.
-                "--bench" => bench_mode = true,
-                "--out" => out = Some(PathBuf::from(value_of(&arg, &mut args)?)),
-                "--run-id" => {
-                    let id = value_of(&arg, &mut args)?;
-                    if !is_valid_run_id(&id) {
-                        return Err(format!(
-                            "--run-id {id:?} is not 1-64 ASCII letters, digits, '.', '_' or '-'"
-                        ));
-                    }
-                    run_id = Some(id);
-                }
-                "--condition" => {
-                    let text = value_of(&arg, &mut args)?;
-                    let (key, value) = text
-                        .split_once('=')
-                        .map(|(k, v)| (k.trim(), v.trim()))
-                        .filter(|(k, v)| !k.is_empty() && !v.is_empty())
-                        .ok_or_else(|| format!("--condition {text:?} is not <key>=<value>"))?;
-                    conditions.insert(key.to_owned(), value.to_owned());
-                }
-                // A run measures; storing a baseline is a separate, checked step.
-                "--save-baseline" | "--conditions" => {
-                    return Err(format!(
-                        "{arg} is not an option of a benchmark run: run with --out <dir>, then \
-                         store it with `bench-compare --save-baseline --conditions \
-                         quiet|shared --current <dir>`"
-                    ));
-                }
-                other => return Err(format!("unknown argument {other:?}")),
-            }
-        }
-        Ok(SuiteArgs {
-            bench_mode,
-            out: out.unwrap_or_else(default_results_dir),
-            run_id: run_id.unwrap_or_else(default_run_id),
-            conditions,
-        })
     }
 }
 
@@ -410,74 +323,5 @@ mod tests {
         ] {
             assert!(GateArgs::parse(args(bad)).is_err(), "{bad:?} was accepted");
         }
-    }
-
-    #[test]
-    fn suite_defaults_to_smoke_mode_outside_the_repository() {
-        let parsed = SuiteArgs::parse(args(&[])).unwrap();
-        assert!(!parsed.bench_mode);
-        assert_eq!(parsed.out, default_results_dir());
-        assert!(parsed.conditions.is_empty());
-        // Every invocation is its own run unless it is told otherwise.
-        assert!(is_valid_run_id(&parsed.run_id), "{}", parsed.run_id);
-        assert!(parsed.run_id.ends_with(&format!("-{}", std::process::id())));
-    }
-
-    #[test]
-    fn suites_of_one_run_can_share_a_run_id() {
-        let parsed = SuiteArgs::parse(args(&["--bench", "--run-id", "ci-4711"])).unwrap();
-        assert_eq!(parsed.run_id, "ci-4711");
-        for bad in [&["--run-id"][..], &["--run-id", ""], &["--run-id", "two words"]] {
-            assert!(SuiteArgs::parse(args(bad)).is_err(), "{bad:?} was accepted");
-        }
-    }
-
-    #[test]
-    fn suite_flags_are_parsed() {
-        let parsed = SuiteArgs::parse(args(&[
-            "--condition",
-            "machine_shared=yes: eight workers = busy",
-            "--out",
-            "somewhere",
-            "--bench",
-            "--condition",
-            " power = mains ",
-        ]))
-        .unwrap();
-        assert!(parsed.bench_mode);
-        assert_eq!(parsed.out, PathBuf::from("somewhere"));
-        assert_eq!(parsed.conditions["machine_shared"], "yes: eight workers = busy");
-        assert_eq!(parsed.conditions["power"], "mains");
-    }
-
-    #[test]
-    fn suite_rejects_bad_input() {
-        for bad in [
-            &["--out"][..],
-            &["--condition"],
-            &["--condition", "no-equals"],
-            &["--condition", "=value"],
-            &["--condition", "key="],
-            &["--save-baselines"],
-        ] {
-            assert!(SuiteArgs::parse(args(bad)).is_err(), "{bad:?} was accepted");
-        }
-    }
-
-    #[test]
-    fn a_benchmark_run_cannot_write_baselines_itself() {
-        // A run never writes into the repository: there is no flag that points it at the
-        // baseline directory, and the old one names the checked replacement.
-        for flag in ["--save-baseline", "--conditions"] {
-            let err = SuiteArgs::parse(args(&["--bench", flag])).unwrap_err();
-            assert!(err.contains("bench-compare --save-baseline"), "{err}");
-        }
-        let parsed = SuiteArgs::parse(args(&["--bench"])).unwrap();
-        assert!(
-            !parsed.out.starts_with(env!("CARGO_MANIFEST_DIR")) || {
-                // Only a developer's explicit override can point into the repository.
-                std::env::var_os(crate::result::RESULTS_DIR_ENV).is_some()
-            }
-        );
     }
 }

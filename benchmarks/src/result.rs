@@ -1,4 +1,4 @@
-//! The result and baseline file format (spec §2.4).
+//! The result and baseline file format (spec §1.5).
 //!
 //! One metric is one JSON file, `<metric>.json`. Stored baselines live in
 //! `benchmarks/baselines/<platform>/` ("each platform has its own stored baseline"); the
@@ -29,7 +29,7 @@ pub const SCHEMA_VERSION: u32 = 2;
 pub const RESULTS_DIR_ENV: &str = "CONSOLE_BENCH_OUT";
 
 /// Which way a metric improves. Explicit in every result so that the comparer never has to
-/// guess from the unit (spec §2.4 has both kinds: latencies, and the M-06 throughput).
+/// guess from the unit (spec §1.5 has both kinds: latencies, and the M-06 throughput).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Direction {
@@ -47,7 +47,7 @@ pub enum Statistic {
     Min,
     /// Median.
     P50,
-    /// 95th percentile: the statistic the spec §2.4 latency targets are written in.
+    /// 95th percentile: the statistic the spec §1.5 latency targets are written in.
     P95,
     /// 99th percentile.
     P99,
@@ -72,7 +72,7 @@ impl Statistic {
     }
 }
 
-/// How busy the machine was while a baseline was measured (spec §2.4: baselines are taken "on
+/// How busy the machine was while a baseline was measured (spec §1.5: baselines are taken "on
 /// fixed reference hardware"). Stated by the person who stores the baseline
 /// (`bench-compare --save-baseline --conditions quiet|shared`) and kept in the file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,13 +108,13 @@ impl std::str::FromStr for MachineConditions {
     }
 }
 
-/// One measured metric with everything spec §2.4 requires next to the number: unit,
+/// One measured metric with everything spec §1.5 requires next to the number: unit,
 /// conditions and dataset, hardware, OS, and build profile.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BenchResult {
     /// File format version; see [`SCHEMA_VERSION`].
     pub schema_version: u32,
-    /// Metric name, e.g. `M-03.codec.decode.24rows`. Also the file name, so it is limited to
+    /// Metric name, e.g. `M-04.codec.decode.screen50`. Also the file name, so it is limited to
     /// ASCII letters, digits, `.`, `_`, and `-`, and must not start with `.`.
     pub metric: String,
     /// Unit of every value in `summary` and `repeats`, e.g. `ns/msg` or `MB/s`.
@@ -170,7 +170,7 @@ pub fn is_valid_run_id(run_id: &str) -> bool {
 impl BenchResult {
     /// Builds the result of a repeated measurement: `summary` is the repeat whose `gate`
     /// statistic is the median of all repeats ([`median_by`]), and that choice is recorded
-    /// in the conditions (spec §2.4).
+    /// in the conditions (spec §1.5).
     #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn from_repeats(
@@ -209,7 +209,7 @@ impl BenchResult {
 /// an even count). An empty slice gives the empty summary.
 ///
 /// On a machine that is not idle, one repeat of unchanged code can differ from the next by
-/// more than the 10 % threshold of spec §2.4; the median of three is what the gate compares.
+/// more than the 10 % threshold of spec §1.5; the median of three is what the gate compares.
 #[must_use]
 pub fn median_by(summaries: &[Summary], gate: Statistic) -> Summary {
     let mut sorted: Vec<&Summary> = summaries.iter().collect();
@@ -217,11 +217,16 @@ pub fn median_by(summaries: &[Summary], gate: Statistic) -> Summary {
     sorted.get(sorted.len() / 2).map_or(Summary::EMPTY, |s| **s)
 }
 
-/// The baseline directory name for the running OS: `windows`, `linux`, or `macos`
-/// (spec §2.4: per-platform baselines).
+/// The baseline directory name for the running platform, the name `cargo xtask bench --os`
+/// uses: `windows`, `linux-arm64`, `linux-x64`, or `macos` (spec §1.5: per-platform
+/// baselines).
 #[must_use]
 pub fn platform_dir_name() -> &'static str {
-    std::env::consts::OS
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "aarch64") => "linux-arm64",
+        ("linux", "x86_64") => "linux-x64",
+        (os, _) => os,
+    }
 }
 
 /// `benchmarks/baselines/<platform>/` in the source tree this crate was built from.
@@ -238,6 +243,38 @@ pub fn default_results_dir() -> PathBuf {
     match std::env::var_os(RESULTS_DIR_ENV) {
         Some(dir) if !dir.is_empty() => PathBuf::from(dir),
         _ => std::env::temp_dir().join("console-bench").join(platform_dir_name()),
+    }
+}
+
+/// The Cargo target directory of the running bench or test binary (`<target>/<profile>/deps/
+/// <binary>`), when the binary sits in one.
+fn target_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.ancestors().nth(3)?;
+    dir.join("CACHEDIR.TAG").exists().then(|| dir.to_path_buf())
+}
+
+/// Where the bench targets of `cargo xtask bench` write their results and the baselines they
+/// are asked to save: below `<target>/criterion/`, the directory `remote run` brings back from
+/// a builder (`target/remote/<run>/criterion/`). `$CONSOLE_BENCH_OUT` overrides the results
+/// directory; without a Cargo target directory it falls back to [`default_results_dir`].
+#[must_use]
+pub fn suite_results_dir() -> PathBuf {
+    match (std::env::var_os(RESULTS_DIR_ENV), target_dir()) {
+        (Some(dir), _) if !dir.is_empty() => PathBuf::from(dir),
+        (_, Some(target)) => target.join("criterion").join("console-bench"),
+        _ => default_results_dir(),
+    }
+}
+
+/// Where a bench target stores the baselines it was asked to save (see
+/// [`suite_results_dir`]); `cargo xtask bench --save-baseline` copies them into
+/// `benchmarks/baselines/<platform>/`.
+#[must_use]
+pub fn suite_baseline_out_dir() -> PathBuf {
+    match target_dir() {
+        Some(target) => target.join("criterion").join("console-baseline"),
+        None => std::env::temp_dir().join("console-baseline").join(platform_dir_name()),
     }
 }
 
@@ -269,7 +306,7 @@ pub fn to_json(r: &BenchResult) -> io::Result<String> {
 }
 
 /// Writes `r` to `<dir>/<metric>.json`, creating `dir` if needed, and returns the path
-/// (spec §2.4). The output is deterministic: the same result always produces the same bytes.
+/// (spec §1.5). The output is deterministic: the same result always produces the same bytes.
 pub fn write_result(dir: &Path, r: &BenchResult) -> io::Result<PathBuf> {
     let path = result_path(dir, &r.metric)?;
     let json = to_json(r)?;
@@ -363,7 +400,7 @@ mod tests {
     use super::*;
 
     fn sample() -> BenchResult {
-        let mut r = latency_result("M-03.codec.decode.24rows", 2300.0);
+        let mut r = latency_result("M-04.codec.decode.screen50", 2300.0);
         // An awkward mean: not exactly representable, many digits.
         r.summary.mean = 2_187.123_456_789_012_3;
         r.repeats = vec![r.summary, r.summary.scaled(1.0 / 3.0), r.summary.scaled(1.1)];
@@ -380,7 +417,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let original = sample();
         let path = write_result(dir.path(), &original).unwrap();
-        assert_eq!(path, dir.path().join("M-03.codec.decode.24rows.json"));
+        assert_eq!(path, dir.path().join("M-04.codec.decode.screen50.json"));
         assert_eq!(read_result(&path).unwrap(), original);
     }
 
@@ -463,7 +500,7 @@ mod tests {
         // One value per line, LF only, trailing newline: line-based diffs stay small.
         assert!(json.ends_with("}\n"));
         assert!(!json.contains('\r'));
-        assert!(json.contains("\n  \"metric\": \"M-03.codec.decode.24rows\",\n"));
+        assert!(json.contains("\n  \"metric\": \"M-04.codec.decode.screen50\",\n"));
         assert!(json.contains("\n  \"direction\": \"lower_is_better\",\n"));
         assert!(json.contains("\n  \"gate\": \"p95\",\n"));
         assert!(json.contains("\n  \"batch\": 1,\n"));
@@ -627,7 +664,7 @@ mod tests {
     #[test]
     fn baseline_and_result_directories_are_per_platform() {
         let platform = platform_dir_name();
-        assert!(["windows", "linux", "macos"].contains(&platform), "{platform}");
+        assert!(["windows", "linux-arm64", "linux-x64", "macos"].contains(&platform), "{platform}");
         let baselines = baseline_dir();
         assert!(baselines.ends_with(Path::new("baselines").join(platform)));
         assert!(baselines.starts_with(env!("CARGO_MANIFEST_DIR")));

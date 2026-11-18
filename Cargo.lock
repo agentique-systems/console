@@ -1016,9 +1016,9 @@ name = "console-benchmarks"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "console-domain",
  "console-platform",
  "console-protocol",
- "criterion 0.7.0",
  "proptest",
  "prost",
  "serde",
@@ -1055,6 +1055,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "console-benchmarks",
  "console-domain",
  "console-integration-tests",
  "console-platform",
@@ -1096,6 +1097,7 @@ dependencies = [
 name = "console-kernel"
 version = "0.1.0"
 dependencies = [
+ "console-benchmarks",
  "console-domain",
  "console-pty",
  "getrandom 0.4.3",
@@ -1202,6 +1204,7 @@ dependencies = [
 name = "console-terminal"
 version = "0.1.0"
 dependencies = [
+ "console-benchmarks",
  "memchr",
  "proptest",
  "serde_json",

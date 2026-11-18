@@ -3,6 +3,7 @@
 
 use clap::{Parser, Subcommand};
 
+mod bench;
 mod bootstrap;
 mod ci;
 mod conpty;
@@ -19,6 +20,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Run the benchmarks on the reference builder and judge them against the baselines (spec §1.5).
+    Bench(bench::Args),
     /// Install the developer tools the workspace needs (user-level only).
     Bootstrap(bootstrap::Args),
     /// Run the integration gate: fmt, clippy, tests, cargo-deny, hygiene.
@@ -35,6 +38,7 @@ enum Command {
 
 fn main() -> anyhow::Result<()> {
     match Cli::parse().command {
+        Command::Bench(args) => bench::run(args),
         Command::Bootstrap(args) => bootstrap::run(args),
         Command::Ci(args) => ci::run(args),
         Command::Conpty(args) => conpty::run(args),

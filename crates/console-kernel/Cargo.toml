@@ -14,10 +14,17 @@ subtle.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+# The driver and the result format of the benchmark under `benches/` (spec §1.5).
+console-benchmarks = { path = "../../benchmarks" }
 console-pty.workspace = true
 proptest.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
+
+# M-05 submit to running per shell under the benchmark driver (`cargo xtask bench`, spec §1.5).
+[[bench]]
+name = "m05"
+harness = false
 
 [lints]
 workspace = true

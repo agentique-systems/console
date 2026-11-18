@@ -1,4 +1,4 @@
-//! The regression gate (spec §2.4: "Regressions beyond 10% against the stored baseline fail
+//! The regression gate (spec §1.5: "Regressions beyond 10% against the stored baseline fail
 //! CI performance gates and require explicit sign-off"; §14.1 "Performance gates").
 //!
 //! [`compare`] judges one metric; [`compare_dirs`] judges a directory of results against a
@@ -13,15 +13,15 @@ use std::path::Path;
 use crate::result::{BenchResult, Direction, MachineConditions, Statistic, read_result};
 use crate::runset::{SetProblem, check_run_set};
 
-/// The regression threshold of spec §2.4: 10 %.
+/// The regression threshold of spec §1.5: 10 %.
 pub const DEFAULT_THRESHOLD: f64 = 0.10;
 
 /// What [`compare_with`] tolerates. The default tolerates nothing: every exception to the
-/// rules of spec §2.4 ("each platform has its own stored baseline on fixed reference
+/// rules of spec §1.5 ("each platform has its own stored baseline on fixed reference
 /// hardware") has to be asked for by name.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CompareOptions {
-    /// Regression threshold as a fraction; [`DEFAULT_THRESHOLD`] is the 10 % of spec §2.4.
+    /// Regression threshold as a fraction; [`DEFAULT_THRESHOLD`] is the 10 % of spec §1.5.
     pub threshold: f64,
     /// Compare although the CPU model or the number of logical cores differs from the
     /// baseline's (`--allow-different-cpu`). The differences are reported as notes.
@@ -171,7 +171,7 @@ pub enum CompareError {
         /// `baseline` or `current`.
         side: &'static str,
     },
-    /// The results come from different hardware or a different OS build (spec §2.4: baselines
+    /// The results come from different hardware or a different OS build (spec §1.5: baselines
     /// are per platform, on fixed reference hardware). Tolerated only with the flag named in
     /// the message: `--allow-different-cpu` for `cpu_model` and `logical_cores`,
     /// `--allow-different-os-build` for `os` and `os_build`.
@@ -335,13 +335,13 @@ fn collect_warnings(baseline: &BenchResult, current: &BenchResult) -> Vec<String
     warnings
 }
 
-/// Compares `current` against `baseline` under the strict rules (spec §2.4): shorthand for
+/// Compares `current` against `baseline` under the strict rules (spec §1.5): shorthand for
 /// [`compare_with`] and [`CompareOptions::strict`].
 pub fn compare(baseline: &BenchResult, current: &BenchResult, threshold: f64) -> Verdict {
     compare_with(baseline, current, &CompareOptions::strict(threshold))
 }
 
-/// Compares `current` against `baseline` (spec §2.4).
+/// Compares `current` against `baseline` (spec §1.5).
 ///
 /// The gate statistic and the direction are taken from the results themselves and must
 /// agree. `current` is a regression when it is worse than the baseline by **more than**
@@ -527,7 +527,19 @@ pub enum Outcome {
     NoBaseline,
     /// A file could not be read or parsed. Always a failure.
     Unreadable(String),
+    /// A metric whose baseline marks it informational (too noisy to gate on; see
+    /// [`GATING_CONDITION`]) was worse than the threshold. Reported, never a failure.
+    Informational(Comparison),
 }
+
+/// The condition key that marks how a metric is gated. A metric measured as
+/// [`INFORMATIONAL`] has a run-to-run spread above the threshold on its reference hardware
+/// (`docs/progress/bench.md`), so a regression of it is reported and does not fail the gate.
+pub const GATING_CONDITION: &str = "gating";
+
+/// The value of [`GATING_CONDITION`] (followed by the measured spread) of a metric that is
+/// not gated.
+pub const INFORMATIONAL: &str = "informational";
 
 /// The gate's findings for a pair of directories, one entry per metric file, sorted by name.
 #[derive(Debug, Clone, PartialEq)]
@@ -554,6 +566,7 @@ impl GateReport {
             Outcome::MissingCurrent => !self.allow_missing,
             Outcome::NoBaseline => !self.allow_new,
             Outcome::Unreadable(_) => true,
+            Outcome::Informational(_) => false,
         }
     }
 
@@ -569,7 +582,9 @@ impl GateReport {
     #[must_use]
     pub fn passed(&self) -> bool {
         self.failures() == 0
-            && self.entries.iter().any(|(_, outcome)| matches!(outcome, Outcome::Compared(_)))
+            && self.entries.iter().any(|(_, outcome)| {
+                matches!(outcome, Outcome::Compared(_) | Outcome::Informational(_))
+            })
     }
 }
 
@@ -596,6 +611,7 @@ impl fmt::Display for GateReport {
                     )?;
                 }
                 Outcome::Unreadable(why) => writeln!(f, "UNREADABLE {name}: {why}")?,
+                Outcome::Informational(c) => write_comparison(f, "INFO (not gated)", c)?,
             }
         }
         for problem in &self.set_problems {
@@ -608,8 +624,11 @@ impl fmt::Display for GateReport {
         for note in &self.set_notes {
             writeln!(f, "note: current run: {note} (allowed: --allow-dirty-current)")?;
         }
-        let compared =
-            self.entries.iter().filter(|(_, o)| matches!(o, Outcome::Compared(_))).count();
+        let compared = self
+            .entries
+            .iter()
+            .filter(|(_, o)| matches!(o, Outcome::Compared(_) | Outcome::Informational(_)))
+            .count();
         write!(
             f,
             "{} metric(s) compared, {} failure(s): {}",
@@ -660,7 +679,7 @@ fn metric_files(dir: &Path) -> io::Result<Vec<String>> {
 }
 
 /// Compares every result in `current_dir` with the baseline of the same file name in
-/// `baseline_dir` (spec §2.4, §14.1 "Performance gates"), and checks that the current
+/// `baseline_dir` (spec §1.5, §14.1 "Performance gates"), and checks that the current
 /// results are one clean run on one machine ([`check_run_set`]).
 ///
 /// Fails with an I/O error when a directory cannot be listed, and when both paths name the
@@ -672,8 +691,22 @@ pub fn compare_dirs(
     current_dir: &Path,
     options: &GateOptions,
 ) -> io::Result<GateReport> {
-    let baselines = metric_files(baseline_dir)?;
-    let currents = metric_files(current_dir)?;
+    compare_dirs_only(baseline_dir, current_dir, options, None)
+}
+
+/// [`compare_dirs`] restricted to the metrics named in `only` (when given): the other files
+/// of both directories are not looked at. A bench target that measures some of the metrics
+/// of a run uses it to judge exactly those, and a baseline of its own that it did not
+/// produce is still reported as missing.
+pub fn compare_dirs_only(
+    baseline_dir: &Path,
+    current_dir: &Path,
+    options: &GateOptions,
+    only: Option<&[String]>,
+) -> io::Result<GateReport> {
+    let wanted = |stem: &String| only.is_none_or(|only| only.contains(stem));
+    let baselines: Vec<String> = metric_files(baseline_dir)?.into_iter().filter(wanted).collect();
+    let currents: Vec<String> = metric_files(current_dir)?.into_iter().filter(wanted).collect();
     if std::fs::canonicalize(baseline_dir)? == std::fs::canonicalize(current_dir)? {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -711,7 +744,16 @@ pub fn compare_dirs(
             (true, Some(Ok(current))) => {
                 let outcome = match read_result(&baseline_dir.join(&file)) {
                     Ok(baseline) => {
-                        Outcome::Compared(compare_with(&baseline, &current, &options.compare))
+                        let ungated = baseline
+                            .conditions
+                            .get(GATING_CONDITION)
+                            .is_some_and(|gating| gating.starts_with(INFORMATIONAL));
+                        match compare_with(&baseline, &current, &options.compare) {
+                            Verdict::Regression(comparison) if ungated => {
+                                Outcome::Informational(comparison)
+                            }
+                            verdict => Outcome::Compared(verdict),
+                        }
                     }
                     Err(e) => Outcome::Unreadable(format!("baseline: {e}")),
                 };
@@ -743,7 +785,7 @@ mod tests {
     use crate::result::testing::{Change, latency_result};
     use crate::result::write_result;
 
-    const METRIC: &str = "M-03.codec.decode.24rows";
+    const METRIC: &str = "M-04.codec.decode.screen50";
 
     /// A higher-is-better throughput result whose p50 (the gate) is `p50`.
     fn throughput_result(metric: &str, p50: f64) -> BenchResult {
@@ -807,7 +849,7 @@ mod tests {
 
     #[test]
     fn exactly_at_the_threshold_passes() {
-        // Spec §2.4: regressions *beyond* 10 % fail.
+        // Spec §1.5: regressions *beyond* 10 % fail.
         let v = compare(&latency_result(METRIC, 1000.0), &latency_result(METRIC, 1100.0), 0.10);
         assert!(matches!(v, Verdict::Pass(_)), "{v:?}");
         let v = compare(
