@@ -62,6 +62,15 @@ Save: stores every result in --current as the baseline in --baseline and exits
                           required; how busy the machine was during the run. Written into
                           every baseline: `shared` baselines are indicative only";
 
+/// What `bench-compare` was asked to do.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GateMode {
+    /// Judge the current results against the baselines.
+    Compare(GateOptions),
+    /// Store the current results as the baselines, stamped with these conditions.
+    SaveBaseline(MachineConditions),
+}
+
 /// Arguments of `bench-compare`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GateArgs {
