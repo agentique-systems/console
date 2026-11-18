@@ -19,7 +19,9 @@ routine work, 2–3 agents at a time, small fix rounds without full re-review. N
    a hard daemon kill on Windows and Linux and resume with no lost or repeated line; M-04 share
    p95 0.23–0.27 ms; idle host 4.6 MiB (Linux) / 7.7 MiB (Windows), no CPU; detachment and
    version skew pass; Linux 825/825, Windows 859/862 (2 known procenv + 1 flaky consoled idle
-   test). Debug builds, in-box ConPTY on EC2. Independent review running; then merge and ADR.
+   test). Debug builds, in-box ConPTY on EC2. Review APPROVE_WITH_FOLLOWUPS → **merged**
+   (9006e74); **D-04 adopted**. Main after merge: Linux clippy clean, nextest 2,119/2,120.
+   Follow-ups → M0-13 (dispatched). ADRs → M0-14 (dispatched, Sonnet).
    (Earlier: code written, then BLOCKED before its first EC2 run when SSO expired.) Lead decisions for its resumption: the daemon side (`Link`, `HostConnection`,
    `spawn_host`, registry) moves into `apps/consoled` (§14.2: consoled must not reach
    console-session); fix `procenv`'s `CONSOLE_SESSION_ID` → `CONSOLE_KERNEL_SESSION_ID`
