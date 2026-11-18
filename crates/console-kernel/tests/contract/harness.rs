@@ -57,6 +57,35 @@ pub struct Shell {
     pub env: Vec<(String, String)>,
 }
 
+/// Reads every file of the PowerShell installation that `program` belongs to, so that the
+/// first start and first completion are not timed against a disposable builder's disk.
+///
+/// A builder's volume is restored lazily from its image: the first read of each block is a
+/// network fetch (measured 2026-11-18: 17 MiB of Windows PowerShell 5.1 in 12 s and 283 MiB of
+/// PowerShell 7 in 55 s, then 0.7 s per start; `docs/progress/spikes/K.md`, "Cold start"). On a
+/// machine in daily use the files are already local and this costs well under a second. The
+/// files are only read; nothing about the shell or the kernel changes.
+fn warm_shell_files(program: &Path) {
+    fn read_tree(dir: &Path) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                read_tree(&path);
+            } else {
+                let _ = std::fs::read(&path);
+            }
+        }
+    }
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+    let system_powershell = Path::new(&root).join("System32\\WindowsPowerShell");
+    if program.starts_with(&system_powershell) {
+        read_tree(&system_powershell);
+    } else if let Some(dir) = program.parent() {
+        read_tree(dir);
+    }
+}
+
 impl Shell {
     /// Finds `kind` with a Full-level kernel on this machine, or prints a visible skip reason
     /// and returns `None`.
@@ -92,7 +121,12 @@ impl Shell {
             env.push(("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT".into(), "1".into()));
         }
         match found {
-            Some(program) => Some(Shell { kind, program, relay: None, env }),
+            Some(program) => {
+                if windows() {
+                    warm_shell_files(&program);
+                }
+                Some(Shell { kind, program, relay: None, env })
+            }
             None => {
                 eprintln!("SKIP {test}: {} is not installed on this machine", kind.name());
                 None
