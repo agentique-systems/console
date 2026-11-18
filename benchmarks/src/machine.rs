@@ -313,10 +313,21 @@ fn git_state(dir: &Path) -> (Option<String>, Option<bool>) {
     let commit = run_command("git", &["-C", &dir, "rev-parse", "HEAD"])
         .map(|out| out.trim().to_owned())
         .filter(|s| !s.is_empty());
-    // `:/` is the whole repository; the exclusion is relative to `dir`.
+    // `:/` is the whole repository; the `baselines` exclusion is relative to `dir`. The build
+    // farm's job adds the junit sections to `.config/nextest.toml` of its fresh clone before
+    // it runs anything; that edit is the farm's, not a change of the measured source.
     let dirty = run_command(
         "git",
-        &["-C", &dir, "status", "--porcelain", "--", ":/", ":(exclude)baselines"],
+        &[
+            "-C",
+            &dir,
+            "status",
+            "--porcelain",
+            "--",
+            ":/",
+            ":(exclude)baselines",
+            ":(top,exclude).config/nextest.toml",
+        ],
     )
     .map(|out| !out.trim().is_empty());
     (commit, dirty)
