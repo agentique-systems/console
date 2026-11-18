@@ -7,8 +7,9 @@
 //! and `cargo xtask vt` build), and snapshots the instance with `create-image --no-reboot`, so
 //! the self-destruct timers of the bake instance stay armed. The image and its snapshot are
 //! tagged `Purpose=ami` and `ConsoleCommit`. At most one current image per OS is kept: `build`
-//! ends with `prune`, which deregisters older images and deletes their snapshots. The checkout
-//! must be clean: an image is made from committed code only.
+//! ends with `prune`, which deregisters older images and deletes their snapshots, except an
+//! image a live builder still runs from (a later `prune` or `sweep` removes it once that builder
+//! is gone). The checkout must be clean: an image is made from committed code only.
 
 use std::time::{Duration, Instant};
 
@@ -163,12 +164,40 @@ pub fn run(ctx: &Ctx, args: Args) -> anyhow::Result<()> {
     }
 }
 
-/// Deregisters every project image of `os` (every OS for `None`) except the current one, and
-/// deletes its snapshots. Returns the number of images removed (or that would be, `dry_run`).
+/// The images of `older` (of `os`, every OS for `None`) that prune may remove, and those it
+/// keeps because a live builder (pending, running, stopping, or stopped) runs from them, with
+/// that builder's ID.
+pub fn prunable<'a>(
+    older: &'a [Image],
+    os: Option<Os>,
+    live: &'a [builder::Builder],
+) -> (Vec<&'a Image>, Vec<(&'a Image, &'a str)>) {
+    let mut remove = Vec::new();
+    let mut keep = Vec::new();
+    for image in older.iter().filter(|i| os.is_none() || i.os == os) {
+        match live.iter().find(|b| b.image == image.id) {
+            Some(user) => keep.push((image, user.id.as_str())),
+            None => remove.push(image),
+        }
+    }
+    (remove, keep)
+}
+
+/// Deregisters every project image of `os` (every OS for `None`) except the current one and
+/// those a live builder runs from, and deletes its snapshots. Returns the number of images
+/// removed (or that would be, `dry_run`).
 pub fn prune(ctx: &Ctx, os: Option<Os>, dry_run: bool) -> anyhow::Result<usize> {
     let (_, older) = split_current(&list_images(ctx)?);
+    let live = builder::list(ctx, builder::CAP_STATES)?;
+    let (remove, keep) = prunable(&older, os, &live);
+    for (image, user) in keep {
+        println!(
+            "keep {} ({}): builder {user} runs from it; a later prune or sweep removes it",
+            image.id, image.name
+        );
+    }
     let mut removed = 0;
-    for image in older.iter().filter(|i| os.is_none() || i.os == os) {
+    for image in remove {
         let verb = if dry_run { "would deregister" } else { "deregister" };
         println!("{verb} {} ({}) and delete {:?}", image.id, image.name, image.snapshots);
         removed += 1;
@@ -324,6 +353,29 @@ fn bake_on(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prune_keeps_an_image_a_live_builder_runs_from() {
+        let older = vec![
+            image("ami-old-win", Some(Os::Windows), 1, "available"),
+            image("ami-old-linux", Some(Os::LinuxArm64), 1, "available"),
+        ];
+        let value = json!({"Reservations": [{"Instances": [
+            {"InstanceId": "i-theirs", "State": {"Name": "running"}, "ImageId": "ami-old-win",
+             "Tags": [{"Key": "Project", "Value": "console"}]}
+        ]}]});
+        let live = builder::parse_instances(&value);
+        let (remove, keep) = prunable(&older, None, &live);
+        assert_eq!(remove.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), ["ami-old-linux"]);
+        assert_eq!(
+            keep.iter().map(|(i, b)| (i.id.as_str(), *b)).collect::<Vec<_>>(),
+            [("ami-old-win", "i-theirs")]
+        );
+        let (remove, keep) = prunable(&older, Some(Os::LinuxArm64), &live);
+        assert_eq!((remove.len(), keep.len()), (1, 0));
+        let (remove, keep) = prunable(&older, Some(Os::Windows), &[]);
+        assert_eq!((remove.len(), keep.len()), (1, 0));
+    }
 
     fn image(id: &str, os: Option<Os>, created: u64, state: &str) -> Image {
         Image {
