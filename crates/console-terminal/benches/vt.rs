@@ -137,35 +137,41 @@ fn feed(data: &[u8], cols: u16, rows: u16, slow: Option<u64>) -> Result<(Duratio
     Ok((start.elapsed(), lines))
 }
 
+/// One dataset: the metric it measures and the screen it is fed to.
+struct Input {
+    id: &'static str,
+    name: &'static str,
+    dataset: &'static str,
+    data: Vec<u8>,
+    size: (u16, u16),
+}
+
 fn run(ctx: &Ctx<'_>) -> Result<Vec<BenchResult>, String> {
-    let inputs: [(&str, &str, Vec<u8>, u16, u16, &str); 3] = [
-        (
-            "vt.throughput.plain",
-            "78-column printable lines, CR LF, 80x24",
-            plain_lines(PLAIN_MIB),
-            80,
-            24,
-            "plain text lines",
-        ),
-        (
-            "vt.throughput.sgr",
-            "lines of eight words with 256-colour, 24-bit, bold and underline SGR, 80x24",
-            sgr_lines(OTHER_MIB),
-            80,
-            24,
-            "SGR-heavy lines",
-        ),
-        (
-            "vt.throughput.tui",
-            "cursor-addressed full-screen frames on the alternate screen, 120x40, DEC 2026",
-            tui_frames(OTHER_MIB, 120, 40),
-            120,
-            40,
-            "TUI frames",
-        ),
+    let inputs = [
+        Input {
+            id: "vt.throughput.plain",
+            name: "plain text lines",
+            dataset: "78-column printable lines, CR LF, 80x24",
+            data: plain_lines(PLAIN_MIB),
+            size: (80, 24),
+        },
+        Input {
+            id: "vt.throughput.sgr",
+            name: "SGR-heavy lines",
+            dataset: "lines of eight words with 256-colour, 24-bit, bold and underline SGR, 80x24",
+            data: sgr_lines(OTHER_MIB),
+            size: (80, 24),
+        },
+        Input {
+            id: "vt.throughput.tui",
+            name: "TUI frames",
+            dataset: "cursor-addressed full-screen frames on the alternate screen, 120x40, DEC 2026",
+            data: tui_frames(OTHER_MIB, 120, 40),
+            size: (120, 40),
+        },
     ];
     let mut results = Vec::new();
-    for (id, dataset, data, cols, rows, name) in inputs {
+    for Input { id, name, dataset, data, size: (cols, rows) } in inputs {
         let slow = slowdown(id);
         // One untimed pass: the first feed of a new process is not representative.
         feed(&data, cols, rows, None)?;
