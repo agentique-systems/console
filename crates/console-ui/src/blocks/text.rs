@@ -1,4 +1,4 @@
-//! Untrusted text, made safe to show (spec §13.2, §5.4 rule 5, §8.2, ADR-021 §4).
+//! Untrusted text, made safe to show (spec §13.2, §5.4 rule 5, §8.2).
 //!
 //! Command text, working directories, kind ids and fallback texts come from the terminal byte
 //! stream or from a producer. The chrome shows them as plain text and nothing else: nothing in
@@ -111,7 +111,7 @@ impl DisplayCommand {
 /// Prepares command text, or any other untrusted multi-line text, for display (spec §13.2:
 /// "sanitised, length-limited, never interpreted").
 ///
-/// * Line feeds separate lines (ADR-021 §4); line feeds at the end of the text are dropped.
+/// * Line feeds separate lines; line feeds at the end of the text are dropped.
 ///   At most `max_lines` lines are shown and the rest are counted in
 ///   [`DisplayCommand::hidden_lines`].
 /// * A TAB becomes spaces up to the next tab stop ([`TAB_WIDTH`]), so tokens stay apart.
@@ -501,7 +501,7 @@ fn push_mark(out: &mut impl Pieces, c: char) -> bool {
 /// difference between two texts.
 ///
 /// * C0 and C1 control characters. Segmentation already strips them from command text except
-///   LF and TAB (ADR-021 §4); the chrome does not rely on that.
+///   LF and TAB; the chrome does not rely on that.
 /// * Bidirectional controls: ALM, LRM, RLM, the embeddings and overrides `U+202A..=U+202E`,
 ///   and the isolates `U+2066..=U+2069`.
 /// * Zero-width and invisible format characters: soft hyphen, combining grapheme joiner,

@@ -40,10 +40,9 @@ pub const EXIT: &str = "CONSOLE_HOST_TEST_EXIT";
 /// A tag the `flood` role puts in every line.
 pub const TAG: &str = "CONSOLE_HOST_TEST_TAG";
 
-/// Set (to any value) where hosts must start detached: `remote run --direct-nextest` passes it
-/// (`-- nextest run --config env.CONSOLE_REQUIRE_DETACHMENT='1' …`). A detachment or survival
-/// test that would print SKIP because breakaway was refused fails instead
-/// ([`detachment_refused`]).
+/// Set (to any value) where hosts must start detached: `remote run --direct-nextest` sets it
+/// itself. A detachment or survival test that would print SKIP because breakaway was refused
+/// fails instead ([`detachment_refused`]).
 pub const REQUIRE_DETACHMENT: &str = "CONSOLE_REQUIRE_DETACHMENT";
 
 /// How long one step of a test may take before it fails.

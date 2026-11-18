@@ -7,7 +7,7 @@
 //! * [`ipc`] — the per-user local endpoint: named pipes on Windows, Unix sockets elsewhere.
 //! * [`dirs`] — per-platform config, data, log, and runtime locations (spec §10.1).
 //! * [`instance`] — one daemon per user per release channel (spec §6.7).
-//! * [`procenv`] — the environment sessions are spawned with (spec §6.6).
+//! * [`procenv`] — the environment sessions are spawned with (spec §6.7).
 //! * [`profiles`] — which shells exist on this machine (spec §10.5).
 //! * [`spawn`] — starting the daemon detached from its launcher (spec §6.7).
 //! * [`registry`] — where session hosts register, so a restarted daemon finds them (spec §6.3).

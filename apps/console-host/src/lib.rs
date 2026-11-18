@@ -62,11 +62,7 @@ pub mod kernel;
 
 use kernel::{Event, Kernel, OUTPUT_CHUNKS, Output};
 
-/// The emulator library of this build (spec §5.7): libghostty-vt with the `ghostty` feature.
-#[cfg(feature = "ghostty")]
-pub type Screen = console_terminal::GhosttyScreen;
-/// The emulator library of this build (spec §5.7): `console-terminal`'s default.
-#[cfg(not(feature = "ghostty"))]
+/// The emulator library of this build (spec §5.7): libghostty-vt (ADR-103).
 pub type Screen = console_terminal::DefaultScreen;
 
 /// The version this host names in its `hello`.

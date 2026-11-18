@@ -1,4 +1,4 @@
-//! Captures the environment of a login shell (spec §6.6: macOS "captured once from a login
+//! Captures the environment of a login shell (spec §6.7: macOS "captured once from a login
 //! shell at daemon start"; Linux "optionally captured from a login shell").
 //!
 //! The shell runs `-l -c <script>`: a login shell, so the profile files run, but not an

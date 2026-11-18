@@ -1,4 +1,4 @@
-//! The Windows login environment as a pure function of registry contents (spec §6.6: "rebuilt
+//! The Windows login environment as a pure function of registry contents (spec §6.7: "rebuilt
 //! from the registry (system and user `Environment` keys, with `PATH` merged) at each spawn").
 //!
 //! This module has no I/O and no `cfg`: `windows.rs` reads the registry into [`Sources`] and

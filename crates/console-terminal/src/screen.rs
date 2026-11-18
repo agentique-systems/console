@@ -1,7 +1,7 @@
 //! Backend-neutral VT screen interface (spec §5.5, §5.6 "Active storage", §5.7, §12).
 //!
 //! Everything in this module is Console's own vocabulary. No type of a VT library appears here
-//! or anywhere else in the public API, so the library chosen in ADR-011 can be replaced and UI
+//! or anywhere else in the public API, so the library chosen in ADR-103 can be replaced and UI
 //! crates never see VT-library internals (spec §12).
 
 use std::fmt;
@@ -35,7 +35,6 @@ pub const MAX_PENDING_BYTES: usize = 2 * 1024 * 1024;
 pub const FEED_PIECE: usize = 1024;
 
 /// The size a screen really gets for a requested size.
-#[cfg(any(feature = "alacritty", feature = "ghostty"))]
 pub(crate) fn clamp_size(cols: u16, rows: u16) -> (u16, u16) {
     (cols.clamp(MIN_COLS, MAX_COLS), rows.clamp(MIN_ROWS, MAX_ROWS))
 }
@@ -316,14 +315,12 @@ impl Row {
 }
 
 /// Builds a [`Row`] cluster by cluster and keeps the run rules documented on [`StyleRun`].
-#[cfg(any(feature = "alacritty", feature = "ghostty"))]
 pub(crate) struct RowBuilder {
     row: Row,
     /// The last run is one cluster with combining marks; nothing may be appended to it.
     sealed: bool,
 }
 
-#[cfg(any(feature = "alacritty", feature = "ghostty"))]
 impl RowBuilder {
     pub(crate) fn new(wrapped: bool, capacity: usize) -> Self {
         let row = Row { text: String::with_capacity(capacity), runs: Vec::new(), wrapped };
@@ -353,7 +350,6 @@ impl RowBuilder {
 
     /// Appends clusters that are one `char` and one cell each, all in `style`: `fill` appends
     /// the chars to the row's text and returns how many it appended.
-    #[cfg(feature = "ghostty")]
     pub(crate) fn push_plain(&mut self, style: Style, fill: impl FnOnce(&mut String) -> u16) {
         let start = self.row.text.len();
         let cells = fill(&mut self.row.text);
