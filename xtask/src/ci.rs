@@ -123,18 +123,19 @@ impl Toolchain {
         Toolchain { host, installed }
     }
 
-    /// Why this host cannot compile-check `target`, or `None` when it can.
+    /// Why this host cannot compile-check `target`, or `None` when it can. The product's C
+    /// dependencies (bundled SQLite and others) are compiled by the target's own C toolchain,
+    /// so a host checks only targets of its own operating system.
     fn skip_reason(&self, target: &str) -> Option<String> {
-        let host_is_windows = self.host.contains("windows");
+        let family = |triple: &str| {
+            ["windows", "apple", "linux"].into_iter().find(|name| triple.contains(name))
+        };
         if self.host.is_empty() {
             Some("rustc did not report its host".to_string())
         } else if target == self.host {
             Some("the host target; clippy and the tests cover it".to_string())
-        } else if target.contains("windows") && !host_is_windows {
-            Some("needs the MSVC toolchain and Windows SDK of a Windows host".to_string())
-        } else if target.contains("apple") && !self.host.contains("apple") {
-            // The bundled SQLite and other C dependencies are compiled with Apple's compiler.
-            Some("C dependencies need the Apple SDK of a macOS host".to_string())
+        } else if family(target) != family(&self.host) {
+            Some("its C dependencies need that platform's own toolchain and SDK".to_string())
         } else if !self.installed.iter().any(|installed| installed == target) {
             Some(format!("no standard library installed (rustup target add {target})"))
         } else {
@@ -518,10 +519,16 @@ mod tests {
             lines.iter().find(|l| l.starts_with(&format!("check {target}: "))).expect("a line")
         };
         assert!(find("aarch64-unknown-linux-gnu").contains("skipped: the host target"));
-        assert!(find("x86_64-pc-windows-msvc").contains("skipped: needs the MSVC toolchain"));
-        assert!(find("aarch64-pc-windows-msvc").contains("skipped: needs the MSVC toolchain"));
         assert!(
-            find("aarch64-apple-darwin").contains("skipped: C dependencies need the Apple SDK")
+            find("x86_64-pc-windows-msvc")
+                .contains("skipped: its C dependencies need that platform")
+        );
+        assert!(
+            find("aarch64-pc-windows-msvc")
+                .contains("skipped: its C dependencies need that platform")
+        );
+        assert!(
+            find("aarch64-apple-darwin").contains("skipped: its C dependencies need that platform")
         );
         let mac = toolchain("aarch64-apple-darwin", &["aarch64-apple-darwin"]);
         assert!(mac.skip_reason("x86_64-pc-windows-msvc").is_some());
@@ -532,12 +539,14 @@ mod tests {
     }
 
     #[test]
-    fn a_windows_host_checks_the_other_windows_target_and_skips_apple_targets() {
+    fn a_windows_host_checks_only_the_other_windows_target() {
         let toolchain = windows_x64();
         assert_eq!(toolchain.skip_reason("aarch64-pc-windows-msvc"), None);
-        assert_eq!(toolchain.skip_reason("x86_64-unknown-linux-gnu"), None);
+        assert!(toolchain.skip_reason("x86_64-unknown-linux-gnu").is_some());
         assert!(
-            toolchain.skip_reason("aarch64-apple-darwin").is_some_and(|r| r.contains("Apple SDK"))
+            toolchain
+                .skip_reason("aarch64-apple-darwin")
+                .is_some_and(|r| r.contains("C dependencies"))
         );
         assert!(
             toolchain
