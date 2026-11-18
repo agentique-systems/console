@@ -125,6 +125,11 @@ session), daemon skeleton with autostart and detachment, pinned GPUI window, ben
 
 ## Open questions for the human (default taken meanwhile)
 
+**Resolved 2026-11-18:** the human approved questions 1–3 below as proposed (spec
+clarifications adopted → spec v2.1 by M0-15; Git Bash at Prompt level and fish pending go into
+§13.6; §21 product decisions kept as proposed) and allowed a local `.vscode/settings.json`
+(git-ignored) that makes rust-analyzer ignore `.claude/worktrees`.
+
 1. Spec §21 product decisions. Default: the spec's proposed answers; licence stays
    `MIT OR Apache-2.0` as in `Cargo.toml`; elevated profiles after the beta security review;
    minimum OS Windows 10 22H2, macOS 13, Linux glibc baseline set in M0.
