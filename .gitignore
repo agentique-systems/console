@@ -2,3 +2,6 @@ target/
 .console-dev/
 .claude/worktrees/
 *.pdb
+
+# Local editor settings (this PC only).
+.vscode/
