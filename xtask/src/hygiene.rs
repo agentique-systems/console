@@ -345,7 +345,9 @@ fn check_file(root: &Path, path: &str) -> Vec<Violation> {
     if needs_lf {
         found.extend(text::carriage_returns(path, &bytes));
     }
-    if is_rust || is_manifest || has_launch_lines {
+    // Vendored upstream crates are dependencies kept byte-for-byte as upstream plus a recorded
+    // diff (ADR-110): Console's own code rules do not apply to them, as to any dependency.
+    if (is_rust || is_manifest || has_launch_lines) && !is_vendored(path) {
         let source = String::from_utf8_lossy(&bytes);
         if is_rust || is_manifest {
             found.extend(oscfg::check(path, &source));
@@ -358,6 +360,14 @@ fn check_file(root: &Path, path: &str) -> Vec<Violation> {
         }
     }
     found
+}
+
+/// The directory of vendored, patched upstream crates (root `[patch]`, ADR-110).
+const VENDOR_DIR: &str = "vendor/";
+
+/// True for a file of a vendored upstream crate: only the path and line-ending rules apply.
+fn is_vendored(path: &str) -> bool {
+    path.starts_with(VENDOR_DIR)
 }
 
 /// The files in the Git index of the repository at `root`.
@@ -470,6 +480,27 @@ mod tests {
             ("scripts/build.ps1", b"Write-Output 'hi'\r\n"),
         ]);
         assert_eq!(rendered(&check_tree(dir.path(), &files)), Vec::<String>::new());
+    }
+
+    #[test]
+    fn vendored_crates_get_only_the_path_and_line_ending_rules() {
+        let upstream = b"#[cfg(windows)]\nfn f() {\n    unimplemented!()\n}\n";
+        let (dir, files) = fixture(&[
+            (".gitattributes", GITATTRIBUTES.as_bytes()),
+            ("vendor/gpui_windows/src/events.rs", upstream),
+            ("vendor/gpui_windows/Cargo.toml", b"[package]\nname = \"gpui_windows\"\n\n[target.'cfg(windows)'.dependencies]\nwindows = \"0.62\"\n"),
+            ("crates/console-domain/src/lib.rs", upstream),
+        ]);
+        let found = rendered(&check_tree(dir.path(), &files));
+        assert!(found.iter().all(|line| !line.starts_with("vendor/")), "{found:?}");
+        assert!(found.iter().any(|line| line.starts_with("crates/console-domain/")), "{found:?}");
+
+        let (dir, files) = fixture(&[
+            (".gitattributes", GITATTRIBUTES.as_bytes()),
+            ("vendor/x/run.sh", b"#!/bin/sh\r\necho hi\r\n"),
+        ]);
+        let found = rendered(&check_tree(dir.path(), &files));
+        assert!(found.iter().any(|line| line.starts_with("vendor/x/run.sh")), "{found:?}");
     }
 
     #[test]
