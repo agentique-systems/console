@@ -843,6 +843,8 @@ fn log_gpui_key_down(area: &str, event: &KeyDownEvent, composing: bool) {
             "is_held": event.is_held,
             "prefer_character_input": event.prefer_character_input,
             "native": keys::current_native(false).map(|native| native.json()),
+            "hooked": keys::hooked_native(false).map(|native| native.json()),
+            "patched": keys::patched_native(false).map(|native| native.json()),
             "sides": keys::modifier_names(keys::modifiers()),
             "composing": composing,
         }),
@@ -857,6 +859,8 @@ fn log_gpui_key_up(area: &str, event: &KeyUpEvent) {
             "key": event.keystroke.key,
             "gpui_modifiers": keys::gpui_modifiers_json(&event.keystroke.modifiers),
             "native": keys::current_native(true).map(|native| native.json()),
+            "hooked": keys::hooked_native(true).map(|native| native.json()),
+            "patched": keys::patched_native(true).map(|native| native.json()),
         }),
     );
 }

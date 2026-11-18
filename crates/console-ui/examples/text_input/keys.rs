@@ -107,9 +107,29 @@ unsafe extern "system" fn get_message_hook(code: i32, wparam: WPARAM, lparam: LP
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
-/// The key message GPUI is dispatching, if it is a key-down (`up == false`) or key-up.
+/// The key message GPUI is dispatching, if it is a key-down (`up == false`) or key-up: as the
+/// patched `gpui_windows` records it, else as this module's hook recorded it.
 pub(crate) fn current_native(up: bool) -> Option<NativeKey> {
+    patched_native(up).or_else(|| hooked_native(up))
+}
+
+/// The key message as this module's `WH_GETMESSAGE` hook recorded it.
+pub(crate) fn hooked_native(up: bool) -> Option<NativeKey> {
     LAST.with(Cell::get).filter(|key| key.up == up)
+}
+
+/// The key message as the patched `gpui_windows` recorded it before dispatching it
+/// (`vendor/patches/gpui_windows.diff`).
+pub(crate) fn patched_native(up: bool) -> Option<NativeKey> {
+    gpui_windows::current_key_message().filter(|message| message.key_up == up).map(|message| {
+        NativeKey {
+            vk: message.virtual_key,
+            scan: message.scan_code,
+            extended: message.extended,
+            up: message.key_up,
+            time: message.time,
+        }
+    })
 }
 
 fn key_down(vk: VIRTUAL_KEY) -> bool {
