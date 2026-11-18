@@ -51,7 +51,7 @@ cargo xtask remote run --os linux-arm64 -- check --workspace --target x86_64-unk
 cargo xtask remote run --os windows -- nextest run -p console-domain
 cargo xtask remote run --os windows --gpui -- build -p console
 cargo xtask remote run --os windows --direct-nextest -- nextest run -p console-host
-cargo xtask remote run --os windows --direct-nextest --prepare "xtask vt" -- nextest run -p console-host --features ghostty
+cargo xtask remote run --os windows --direct-nextest --prepare "xtask vt" -- nextest run -p console-host
 ```
 
 **`--direct-nextest`.** On Windows `cargo` puts itself and everything it starts into a job

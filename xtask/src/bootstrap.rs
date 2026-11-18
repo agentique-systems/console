@@ -34,7 +34,7 @@ const LINUX_BUILD_APT: &[&str] = &["build-essential", "pkg-config"];
 /// Debian/Ubuntu packages that GPUI's Linux backend needs: ALSA, fontconfig, Wayland, X11,
 /// xkbcommon, and the Vulkan loader (taken from the dependency script of the pinned Zed
 /// revision, ADR-016). Only the GUI crates need them. The CI workflow installs the same list;
-/// a test keeps the two in sync. Not yet proven on a Linux machine (ADR-012: pending CI).
+/// a test keeps the two in sync. Not yet proven on a Linux machine (ADR-109: pending CI).
 const LINUX_GUI_APT: &[&str] = &[
     "libasound2-dev",
     "libfontconfig-dev",
@@ -267,7 +267,7 @@ fn survey(host: &mut dyn Host, pin: &Pin) -> Vec<Item> {
         ));
     }
 
-    // Cross targets are used for `cargo check --target …` only (ADR-012).
+    // Cross targets are used for `cargo check --target …` only (ADR-109).
     let installed_targets = if rustup {
         host.probe("rustup", &["target", "list", "--installed", "--toolchain", channel])
     } else {
@@ -340,7 +340,7 @@ fn platform_notes(os: &str) -> Vec<String> {
                 .to_string(),
         ],
         other => vec![format!(
-            "`{other}` is not a supported development platform; Windows, Linux, and macOS are (ADR-012)."
+            "`{other}` is not a supported development platform; Windows, Linux, and macOS are (ADR-109)."
         )],
     }
 }

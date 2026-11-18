@@ -3,17 +3,15 @@
 //! This is a separate test binary because it installs a counting global allocator. The
 //! counters are global, so every test needs a process of its own: `cargo nextest` provides
 //! that. Under plain `cargo test` the tests would measure each other; they detect it and skip
-//! with a message. It measures the Rust heap, so it covers the `alacritty` backend and the
-//! scanner; a native backend allocates outside of it.
-
-#![cfg(feature = "alacritty")]
+//! with a message. It measures the Rust heap, so it covers the adapter around libghostty-vt and
+//! the scanner; the library itself allocates outside of it (`LibraryMemory` reads that).
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::io::Write as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use console_terminal::{
-    AlacrittyScreen, FEED_PIECE, MAX_PENDING_ROWS, MarkerScanner, ScreenOptions, VtScreen,
+    GhosttyScreen, FEED_PIECE, MAX_PENDING_ROWS, MarkerScanner, ScreenOptions, VtScreen,
 };
 
 struct Counting;
@@ -84,13 +82,13 @@ fn peak_growth(flood: impl FnOnce()) -> usize {
     PEAK.load(Ordering::Relaxed).saturating_sub(before)
 }
 
-fn new_screen() -> AlacrittyScreen {
-    AlacrittyScreen::new(80, 24, ScreenOptions::default()).expect("the backend creates a screen")
+fn new_screen() -> GhosttyScreen {
+    GhosttyScreen::new(80, 24, ScreenOptions::default()).expect("the backend creates a screen")
 }
 
 /// Feeds `bytes` the way the daemon does: rows and replies are taken after every call.
 /// Returns the largest number of rows that were waiting after a call.
-fn feed_like_the_daemon(screen: &mut AlacrittyScreen, bytes: &[u8]) -> usize {
+fn feed_like_the_daemon(screen: &mut GhosttyScreen, bytes: &[u8]) -> usize {
     let mut most = 0;
     let mut rest = bytes;
     while !rest.is_empty() {
@@ -104,7 +102,7 @@ fn feed_like_the_daemon(screen: &mut AlacrittyScreen, bytes: &[u8]) -> usize {
 }
 
 /// Feeds `total` bytes produced by repeating `pattern`, in buffers of 64 KiB.
-fn flood(screen: &mut AlacrittyScreen, pattern: &[u8], total: usize) -> usize {
+fn flood(screen: &mut GhosttyScreen, pattern: &[u8], total: usize) -> usize {
     let block: Vec<u8> = pattern.iter().copied().cycle().take(64 * 1024).collect();
     let block = &block[..block.len() - block.len() % pattern.len()];
     let mut most = 0;
@@ -239,93 +237,4 @@ fn scanner_holds_at_most_its_limit() {
         }
     });
     assert!(growth < 64 * 1024, "a 32 MiB APC grew the scanner by {growth} bytes");
-}
-
-// ---------------------------------------------------------------------------------------------
-// The library without the adapter. These tests pin the upstream behaviour that the limits in
-// `src/alacritty.rs` exist for (ADR-011). When one fails, the library changed and the
-// corresponding limit can be reconsidered.
-// ---------------------------------------------------------------------------------------------
-
-mod upstream {
-    use alacritty_terminal::Term;
-    use alacritty_terminal::event::VoidListener;
-    use alacritty_terminal::grid::Dimensions;
-    use alacritty_terminal::term::Config;
-    use alacritty_terminal::vte::ansi::Processor;
-
-    use super::{MIB, isolated, peak_growth};
-
-    struct Size;
-
-    impl Dimensions for Size {
-        fn total_lines(&self) -> usize {
-            24
-        }
-
-        fn screen_lines(&self) -> usize {
-            24
-        }
-
-        fn columns(&self) -> usize {
-            80
-        }
-    }
-
-    fn feed_repeated(
-        term: &mut Term<VoidListener>,
-        parser: &mut Processor,
-        pattern: &[u8],
-        total: usize,
-    ) {
-        let block: Vec<u8> = pattern.iter().copied().cycle().take(64 * 1024).collect();
-        let block = &block[..block.len() - block.len() % pattern.len()];
-        let mut fed = 0;
-        while fed < total {
-            parser.advance(term, block);
-            fed += block.len();
-        }
-    }
-
-    #[test]
-    fn parser_reserves_two_mebibytes_for_synchronized_updates() {
-        if !isolated("upstream::parser_reserves_two_mebibytes_for_synchronized_updates") {
-            return;
-        }
-        let mut parser = None;
-        let growth = peak_growth(|| {
-            parser = Some(Processor::<alacritty_terminal::vte::ansi::StdSyncHandler>::new())
-        });
-        assert!(growth >= 2 * MIB, "a new parser allocated {growth} bytes");
-        drop(parser);
-    }
-
-    #[test]
-    fn osc_string_grows_without_limit() {
-        if !isolated("upstream::osc_string_grows_without_limit") {
-            return;
-        }
-        let mut term = Term::new(Config::default(), &Size, VoidListener);
-        let mut parser: Processor = Processor::new();
-        let growth = peak_growth(|| {
-            parser.advance(&mut term, b"\x1b]0;");
-            feed_repeated(&mut term, &mut parser, b"x", 8 * MIB);
-        });
-        assert!(growth >= 8 * MIB, "an 8 MiB OSC string grew the heap by only {growth} bytes");
-    }
-
-    #[test]
-    fn zero_width_characters_grow_one_cell_without_limit() {
-        if !isolated("upstream::zero_width_characters_grow_one_cell_without_limit") {
-            return;
-        }
-        let mut term = Term::new(Config::default(), &Size, VoidListener);
-        let mut parser: Processor = Processor::new();
-        parser.advance(&mut term, b"a");
-        let growth = peak_growth(|| {
-            feed_repeated(&mut term, &mut parser, "\u{301}".as_bytes(), 2 * MIB);
-        });
-        // One million combining marks of four bytes each in a single cell.
-        assert!(growth >= 4 * MIB, "a combining-mark flood grew the heap by only {growth} bytes");
-    }
 }

@@ -6,11 +6,11 @@ Its primary content model is a typed block stream of commands, output, and rich 
 not one global character grid. The specification targets Windows, Linux, and macOS as
 equal tier-1 platforms, with WSL2 sessions on Windows.
 
-**Platform status today (ADR-012):** only Windows is verified, on one development machine.
+**Platform status today (ADR-109):** only Windows is verified, on one development machine.
 Linux and macOS code is compile-checked (`cargo check --target …`) and has never been run;
 the CI workflow that would verify it has not run yet. WSL2 is not implemented.
 
-The specification is the source of truth: [`docs/spec/Console_Specification_v1.2.md`](docs/spec/Console_Specification_v1.2.md).
+The specification is the source of truth: [`docs/spec/Console_Specification_v2.1.md`](docs/spec/Console_Specification_v2.1.md).
 Decisions are in [`docs/decisions/`](docs/decisions/), progress in [`docs/progress/STATUS.md`](docs/progress/STATUS.md).
 
 **Status:** Milestone 0 (foundations). There is nothing to use yet. Commands marked
@@ -33,6 +33,12 @@ Linux only, and only for the GUI crates: GPUI needs system packages. Debian/Ubun
 sudo apt-get install -y libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxkbcommon-x11-dev libvulkan1
 ```
 
+Console has one emulator library, libghostty-vt (ADR-103). `cargo xtask vt` downloads the
+pinned Zig toolchain and library source, verifies their SHA-256 values, and builds the library
+into a cache under your user directory; run it once before the first build, and again for each
+`--target` you check. `cargo build` itself never downloads anything: without the library the
+build of `console-terminal` stops and tells you to run `cargo xtask vt`.
+
 rustup installs the pinned toolchain from `rust-toolchain.toml` by itself the first time
 `cargo` runs in the repository.
 
@@ -47,6 +53,7 @@ cd console
 
 cargo xtask bootstrap    # checks the toolchain; installs cargo-nextest and cargo-deny (user-level)
 cargo xtask conpty       # Windows only: fetch the pinned ConPTY build (from M0-04)
+cargo xtask vt           # builds the pinned libghostty-vt library, once per target (see below)
 
 cargo build              # everything except the GUI crates
 cargo test               # or: cargo nextest run
@@ -76,18 +83,21 @@ cargo run -p console -- --channel dev                  # the application (from M
 
 ## The gate
 
-`cargo xtask ci` runs, in this order, and stops at the first failure:
+`cargo xtask ci` is the gate. It runs these steps in this order; every step runs even when an
+earlier one failed, the summary lists each as ok, FAILED, or skipped, and the exit code is that
+of the first failure:
 
-| Step | Command |
+| Step | What it runs |
 |---|---|
 | `fmt` | `cargo fmt --all --check` |
+| `hygiene` | `cargo xtask hygiene` |
 | `clippy` | `cargo clippy --all-targets -- -D warnings` |
 | `nextest` | `cargo nextest run --profile ci` |
+| `check` | one `cargo check` per spec §13.5 target (targets whose standard library is not installed are skipped, with the reason) |
 | `deny` | `cargo deny check licenses advisories bans sources` |
-| `hygiene` | `cargo xtask hygiene` |
 
 Options: `-p <crate>` (repeatable) limits clippy and the tests to some crates, `--gui` adds
-the GUI crates, `--skip <step>` skips a step.
+the GUI crates, `--skip <step>` skips a step (`--skip check` skips every target check).
 
 `cargo xtask hygiene` checks the repository rules mechanically (`--fix-hints` explains how to
 fix each kind of violation):
@@ -116,7 +126,7 @@ it does, the Linux and macOS results are pending.
 apps/console        GPUI application and CLI
 apps/consoled       per-user daemon that owns sessions
 crates/             console-domain, console-protocol, console-platform, console-pty, ...
-xtask/              cargo xtask: bootstrap, ci, hygiene, conpty (Rust only)
+xtask/              cargo xtask: bootstrap, ci, hygiene, conpty, vt, remote (Rust only)
 integration-tests/  behaviour across crates
 benchmarks/         the spec §2.4 metrics
 docs/               spec, decisions (ADRs), progress

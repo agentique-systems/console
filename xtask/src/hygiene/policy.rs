@@ -1,5 +1,5 @@
 //! Rule 9: nothing in the repository overrides PowerShell's execution policy (STATUS F-53;
-//! ADR-008 Amendment B "the product never passes a policy switch"; `docs/progress/wp/COMMON.md`
+//! spec §12.3 "the product never passes a policy switch"; `docs/progress/wp/COMMON.md`
 //! "Never override the machine's PowerShell execution policy"), and nothing starts a process
 //! through WMI (spec §6.8, §12.3; see "WMI process creation" below).
 //!
@@ -950,7 +950,7 @@ mod tests {
     #[test]
     fn markdown_and_other_documents_are_not_in_scope() {
         for path in [
-            "docs/decisions/ADR-008-shell-integration.md",
+            "docs/decisions/ADR-102-shell-integration.md",
             "docs/progress/STATUS.md",
             "docs/progress/wp/M1-25.brief.md",
             "CLAUDE.md",
@@ -1241,7 +1241,7 @@ mod tests {
             ("crates/console-wsl/tests/system.rs", b"/// Not `-ExecutionPolicy Bypass`.\nfn f() {\n    run(&[\n        \"-NoLogo\",\n        \"-ex\",\n        \"Bypass\",\n    ]);\n}\n"),
             ("crates/console-wsl/src/lib.rs", b"//! Runs under the machine's policy; never `Set-ExecutionPolicy`.\nfn f(c: &mut C) { c.env_remove(\"PSExecutionPolicyPreference\"); }\n"),
             // Documents may discuss the switch.
-            ("docs/decisions/ADR-008.md", launch),
+            ("docs/decisions/ADR-102.md", launch),
             ("docs/notes.txt", launch),
             // The machine owner's configuration is not the repository's code.
             (".claude/settings.json", b"{ \"args\": [\"-NoProfile\", \"-ExecutionPolicy\", \"Bypass\"] }\n"),

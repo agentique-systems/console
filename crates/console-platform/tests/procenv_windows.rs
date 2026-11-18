@@ -1,5 +1,5 @@
 //! Windows behaviour of `console_platform::procenv::LoginEnv` against the live registry
-//! (spec §6.6: "rebuilt from the registry … at each spawn, not inherited from the daemon's own
+//! (spec §6.7: "rebuilt from the registry … at each spawn, not inherited from the daemon's own
 //! block").
 //!
 //! The only state these tests touch outside the repository is uniquely named values

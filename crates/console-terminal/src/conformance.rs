@@ -1350,7 +1350,7 @@ pub(crate) fn program_cannot_change_the_size<S: VtScreen>() -> CaseResult {
 /// Spec §10.3: a line of one row longer than `MAX_LINE_BYTES` (a wide screen of clusters) is
 /// output in parts too; the parts end at cluster boundaries and concatenate to the row.
 pub(crate) fn long_rows_are_output_in_parts<S: VtScreen>() -> CaseResult {
-    // 97 bytes per cell (3-byte marks), 32 marks: the most `alacritty_terminal` keeps.
+    // 97 bytes per cell (3-byte marks), 32 marks: the most a cell keeps.
     let cell = format!("e{}", "\u{20d7}".repeat(32));
     let row = cell.repeat(usize::from(MAX_COLS));
     let mut s = screen::<S>(MAX_COLS, 2)?;
@@ -1757,69 +1757,6 @@ pub(crate) fn check_random_stream<S: VtScreen>(
     Ok(())
 }
 
-/// Streams of VT fragments mixed with the sequences the marker scanner removes.
-#[cfg(feature = "alacritty")]
-fn marked_stream() -> impl Strategy<Value = Vec<u8>> {
-    let marker = prop_oneof![
-        8 => prop::sample::select(vec![
-            "\x1b]133;A\x07", "\x1b]133;B\x1b\\", "\x1b]133;C;aid=7\x07", "\x1b]133;D;0\x07",
-            "\x1b]133;D\x1b\\", "\x1b]7;file://host/tmp\x07", "\x1b]7711;00ff;P\x1b\\",
-            "\x1b]7711;00ff;X;bHM\x07", "\x1b_Gf=100,a=T;AAAA\x1b\\", "\x1b_G\x1b\\",
-        ])
-        .prop_map(|sequence| sequence.as_bytes().to_vec()),
-        3 => prop::sample::select(vec![
-            "\x1b]133;", "\x1b]133;A", "\x1b]7;file://h", "\x1b]7711;00", "\x1b_G", "\x1b]133",
-            "\x1b]133;A\x1b", "\x1b]7;x\x18", "\x1b_Ga\x1a",
-        ])
-        .prop_map(|sequence| sequence.as_bytes().to_vec()),
-        1 => prop::sample::select(vec!["\x07", "\x1b\\", "\x1b[1m", "\x18", ""]).prop_map(|end| {
-            let mut sequence = b"\x1b]133;D;".to_vec();
-            sequence.extend(std::iter::repeat_n(b'9', 5000));
-            sequence.extend_from_slice(end.as_bytes());
-            sequence
-        }),
-    ];
-    proptest::collection::vec(prop_oneof![3 => vt_fragment(), 2 => marker], 0..40)
-        .prop_map(|parts| parts.concat())
-}
-
-/// Removing markers must not change what the emulator shows: a stream fed through the marker
-/// scanner gives the same observation as the raw stream (`alacritty_terminal` ignores the
-/// marker sequences, so the raw stream is the reference). This holds because the scanner puts
-/// a CAN where it removed a sequence.
-#[cfg(feature = "alacritty")]
-fn check_scanner_is_transparent(
-    cols: u16,
-    rows: u16,
-    data: &[u8],
-    cuts: &[usize],
-) -> Result<(), TestCaseError> {
-    use crate::scanner::{Chunk, MarkerScanner};
-
-    let raw =
-        observe::<crate::AlacrittyScreen>(cols, rows, &[data]).map_err(TestCaseError::fail)?;
-    let mut points: Vec<usize> = cuts.iter().map(|cut| cut % (data.len() + 1)).collect();
-    points.push(data.len());
-    points.sort_unstable();
-    let mut scanner = MarkerScanner::default();
-    let mut vt: Vec<Vec<u8>> = Vec::new();
-    let mut start = 0;
-    for point in points {
-        for chunk in scanner.feed(&data[start..point]) {
-            if let Chunk::Vt(bytes) = chunk {
-                vt.push(bytes.to_vec());
-            }
-        }
-        start = point;
-    }
-    vt.push(scanner.finish().vt);
-    let parts: Vec<&[u8]> = vt.iter().map(Vec::as_slice).collect();
-    let scanned =
-        observe::<crate::AlacrittyScreen>(cols, rows, &parts).map_err(TestCaseError::fail)?;
-    prop_assert_eq!(scanned, raw);
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------------------------
 // Harness
 // ---------------------------------------------------------------------------------------------
@@ -2032,68 +1969,12 @@ macro_rules! library_tests {
     };
 }
 
-/// Cases `alacritty_terminal` 0.26 fails behind the adapter, with the reason.
-#[cfg(feature = "alacritty")]
-const ALACRITTY_GAPS: &[KnownGap] = &[
-    (
-        "emoji_zwj_width",
-        "no grapheme clustering (mode 2027): every emoji of a ZWJ sequence takes its own two cells",
-    ),
-    (
-        "origin_mode_cursor_report",
-        "CPR reports the absolute row in origin mode; xterm reports it relative to the scroll region",
-    ),
-    (
-        "reflow_keeps_rows_on_screen",
-        "narrowing scrolls rows into the scrollback even when blank rows are free below the cursor",
-    ),
-    ("replies_that_are_answered", "XTVERSION (CSI > q) is not implemented"),
-];
-
-#[cfg(feature = "alacritty")]
-mod alacritty {
-    with_cases!(library_tests!(crate::AlacrittyScreen, super::ALACRITTY_GAPS));
-
-    proptest! {
-        #![proptest_config(ProptestConfig { cases: 600, ..ProptestConfig::default() })]
-
-        #[test]
-        fn scanner_does_not_change_the_screen(
-            data in super::marked_stream(),
-            cuts in proptest::collection::vec(any::<usize>(), 0..4),
-            cols in 2u16..40,
-            rows in 1u16..12,
-        ) {
-            super::check_scanner_is_transparent(cols, rows, &data, &cuts)?;
-        }
-    }
-
-    /// Streams where a marker cuts an escape sequence or a character.
-    #[test]
-    fn scanner_cut_examples() {
-        for stream in [
-            &b"\x1b\x1b]133;A\x07c after"[..],
-            b"\x1b[3\x1b]133;A\x071mtext",
-            b"\xe4\xb8\x1b]133;A\x07\xad",
-            b"\x1b]0;title\x1b]7;file://h/p\x07 rest",
-            b"\x1bP$q\x1b_G\x1b\\m\x1b[6n",
-        ] {
-            for cols in [2, 3, 20] {
-                super::check_scanner_is_transparent(cols, 4, stream, &[]).unwrap();
-                super::check_scanner_is_transparent(cols, 4, stream, &[1, 2, 5, 9]).unwrap();
-            }
-        }
-    }
-}
-
 /// Cases libghostty-vt 1.0.1 fails behind the adapter, with the reason.
-#[cfg(feature = "ghostty")]
 const GHOSTTY_GAPS: &[KnownGap] = &[(
     "mouse_modes",
     "modes 1000/1002/1003 are independent bits: resetting 1003 leaves 1002 on (xterm: off)",
 )];
 
-#[cfg(feature = "ghostty")]
 mod ghostty {
     with_cases!(library_tests!(crate::GhosttyScreen, super::GHOSTTY_GAPS));
 

@@ -1,18 +1,18 @@
-//! Measurements for Spike V (spec §19.2): both emulator libraries through the same adapter API
-//! ([`Emulator`]), on the same inputs.
+//! Measurements for Spike V (spec §19.2): libghostty-vt through the adapter API
+//! ([`Emulator`]) on fixed inputs.
 //!
 //! ```text
-//! pwsh scripts/cargo-slot.ps1 run -p console-terminal --features ghostty --example vt_bench [MiB]
+//! pwsh scripts/cargo-slot.ps1 run -p console-terminal --example vt_bench [MiB]
 //! ```
 //!
 //! `MiB` is the size of the plain-text input (default 32); the SGR-heavy and the TUI inputs are
 //! half of it. Numbers depend on the build profile, which the output names; throughput taken on
 //! a shared desktop machine is indicative only.
 //!
-//! Memory is reported three ways, because the libraries allocate differently:
+//! Memory is reported three ways, because the library and the adapter allocate differently:
 //!
-//! * **Rust heap**: a counting global allocator. It sees everything `alacritty_terminal` and the
-//!   adapter allocate, and nothing libghostty-vt allocates (its own allocator).
+//! * **Rust heap**: a counting global allocator. It sees what the adapter allocates, and nothing
+//!   libghostty-vt allocates (its own allocator).
 //! * **libghostty-vt pages**: what the library reports for its screens
 //!   (`GHOSTTY_TERMINAL_DATA_MEMORY_USAGE`).
 //! * **Process resident memory**: `/proc/self/status` (`VmRSS`) on Linux, the `tasklist`
@@ -345,18 +345,12 @@ fn bench<S: VtScreen>(
 
 /// Profiling: only the SGR-heavy input on libghostty-vt, `rounds` times (`cargo xtask vt
 /// --profile-sgr` runs this under `perf` or callgrind).
-#[cfg(feature = "ghostty")]
 fn profile_sgr(sgr: &[u8], rounds: u32) -> Result<(), String> {
     for _ in 0..rounds {
         let (speed, lines) = throughput::<console_terminal::GhosttyScreen>(sgr, 80, 24)?;
         println!("  SGR-heavy lines on libghostty-vt: {speed:.1} MiB/s ({lines} output lines)");
     }
     Ok(())
-}
-
-#[cfg(not(feature = "ghostty"))]
-fn profile_sgr(_sgr: &[u8], _rounds: u32) -> Result<(), String> {
-    Err("the SGR profile needs the `ghostty` feature".to_owned())
 }
 
 /// `vt_bench [MiB] [sgr [rounds]]`: every measurement with `MiB` of plain text (default 32) and
@@ -391,9 +385,6 @@ fn main() -> Result<(), String> {
         ("plain text lines on the alternate screen (no output)", &alt_plain, 80, 24),
     ];
 
-    #[cfg(feature = "alacritty")]
-    bench::<console_terminal::AlacrittyScreen>("alacritty_terminal 0.26.0", &inputs, |_| None)?;
-    #[cfg(feature = "ghostty")]
     bench::<console_terminal::GhosttyScreen>("libghostty-vt 1.0.1", &inputs, |emulator| {
         emulator.screen().library_memory().map(|m| (m.virtual_bytes, m.resident_bytes))
     })?;

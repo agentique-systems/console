@@ -199,7 +199,7 @@ fn detect_finds_this_machines_shells_and_defaults_to_powershell_7() {
     assert_eq!(detect(), detection);
 }
 
-/// Spec §6.6: sessions are spawned with a rebuilt environment, which can differ from the
+/// Spec §6.7: sessions are spawned with a rebuilt environment, which can differ from the
 /// environment of a long-running daemon. A caller passes that environment in, and then the
 /// process environment is not consulted at all.
 #[test]

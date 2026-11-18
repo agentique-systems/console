@@ -1,4 +1,4 @@
-//! Process environment for spawned sessions (spec §6.6 "Process environment and terminal
+//! Process environment for spawned sessions (spec §6.7 "Process environment and terminal
 //! identity").
 //!
 //! A session starts with the user's *current* login environment, not with the copy the
@@ -39,15 +39,15 @@ use std::time::Duration;
 
 pub use block::{EnvBlock, NameCase};
 
-/// `TERM` of every session (spec §6.6 "Why `xterm-256color`").
+/// `TERM` of every session (spec §6.7 "Why `xterm-256color`").
 pub const TERM: &str = "xterm-256color";
-/// `COLORTERM` of every session (spec §6.6).
+/// `COLORTERM` of every session (spec §6.7).
 pub const COLORTERM: &str = "truecolor";
-/// `TERM_PROGRAM` of every session (spec §6.6).
+/// `TERM_PROGRAM` of every session (spec §6.7).
 pub const TERM_PROGRAM: &str = "Console";
 
 /// Variables with this prefix belong to Console's own processes and never reach a session
-/// (spec §6.6: "Console-internal secrets are never exported").
+/// (spec §6.7: "Console-internal secrets are never exported").
 pub const INTERNAL_PREFIX: &str = "CONSOLE_INTERNAL_";
 
 /// Further variables the daemon and the GUI read for themselves and that are removed from
@@ -73,7 +73,7 @@ pub const DEFAULT_CAPTURE_RETRY: Duration = Duration::from_secs(30);
 /// Longest variable name shown in an error or a log line, in characters.
 const LOGGED_NAME_CHARS: usize = 64;
 
-/// Errors of this module (spec §6.6).
+/// Errors of this module (spec §6.7).
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum EnvError {
@@ -158,7 +158,7 @@ impl fmt::Display for Marker {
     }
 }
 
-/// Options of a [`LoginEnv`] (spec §6.6 "Environment").
+/// Options of a [`LoginEnv`] (spec §6.7 "Environment").
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoginEnvOptions {
     /// The shell a capture runs (macOS; Linux with
@@ -168,7 +168,7 @@ pub struct LoginEnvOptions {
     pub shell: Option<PathBuf>,
     /// Upper bound for one capture; the shell is killed when it expires. Unused on Windows.
     pub timeout: Duration,
-    /// Linux: capture from a login shell instead of using the process environment (spec §6.6:
+    /// Linux: capture from a login shell instead of using the process environment (spec §6.7:
     /// "optionally captured from a login shell (setting)"). macOS always captures; Windows
     /// never does.
     pub capture_login_shell: bool,
@@ -190,7 +190,7 @@ impl Default for LoginEnvOptions {
     }
 }
 
-/// The user's login environment as of now (spec §6.6 "Environment").
+/// The user's login environment as of now (spec §6.7 "Environment").
 ///
 /// * Windows: [`current`](LoginEnv::current) rebuilds the block from the registry at every
 ///   call; it does not inherit from the calling process.
@@ -232,7 +232,7 @@ impl LoginEnv {
         &self.options
     }
 
-    /// The login environment (spec §6.6).
+    /// The login environment (spec §6.7).
     ///
     /// On Windows this reads the registry and the process token's user (about a millisecond)
     /// and fails only if the machine or user `Environment` key cannot be read.
@@ -291,7 +291,7 @@ pub struct SessionIdentity<'a> {
     pub console_version: &'a str,
 }
 
-/// The final environment of a session (spec §6.6, §3.4 `LaunchSpec.env_overrides`):
+/// The final environment of a session (spec §6.7, §3.4 `LaunchSpec.env_overrides`):
 ///
 /// 1. start from the `login` environment;
 /// 2. remove Console-internal variables ([`INTERNAL_PREFIX`], [`INTERNAL_VARIABLES`]) and
@@ -371,7 +371,7 @@ fn is_removed(name: &OsStr, case: NameCase) -> bool {
 }
 
 /// Parses the NUL-separated `NAME=value` records found between two markers in the output of a
-/// login-shell capture (spec §6.6; for example `printf BEGIN; env -0; printf END`).
+/// login-shell capture (spec §6.7; for example `printf BEGIN; env -0; printf END`).
 ///
 /// Everything before the first `begin` and after the first `end` that follows it is ignored, so
 /// text a profile prints does no harm. Values may contain newlines and `=`. On POSIX systems

@@ -23,7 +23,7 @@
 //!
 //! ```text
 //! cargo xtask vt --target aarch64-unknown-linux-gnu --target x86_64-unknown-linux-gnu \
-//!     --then "nextest run -p console-terminal --features ghostty" --bench --profile-sgr
+//!     --then "nextest run -p console-terminal" --bench --profile-sgr
 //! ```
 
 use std::collections::BTreeSet;
@@ -142,7 +142,7 @@ const ROUND4_RESIZE: &str = "CONSOLE_VT_TEST_ROUND4_RESIZE";
 fn memcheck(root: &Path, filters: &str) -> anyhow::Result<()> {
     ensure!(cfg!(target_os = "linux"), "--memcheck runs on Linux only");
     let out = cargo()
-        .args(["test", "-p", "console-terminal", "--features", "ghostty", "--lib", "--no-run"])
+        .args(["test", "-p", "console-terminal", "--lib", "--no-run"])
         .output()
         .context("cannot run cargo")?;
     let messages = String::from_utf8_lossy(&out.stderr);
@@ -290,8 +290,6 @@ fn vt_bench(optimized: bool, verb: &str, rest: &[&str]) -> Command {
         verb,
         "-p",
         "console-terminal",
-        "--features",
-        "ghostty",
         "--example",
         "vt_bench",
     ]);

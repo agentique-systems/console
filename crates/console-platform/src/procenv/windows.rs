@@ -64,7 +64,7 @@ const MAX_VALUE_NAME: usize = 16_384;
 /// Larger values cannot be environment variables (a variable is at most 32,767 characters).
 const MAX_VALUE_BYTES: usize = 1 << 20;
 
-/// Rebuilds the user's login environment from the registry as it is now (spec §6.6: "at each
+/// Rebuilds the user's login environment from the registry as it is now (spec §6.7: "at each
 /// spawn, not inherited from the daemon's own block").
 pub(super) fn rebuild() -> Result<EnvBlock, EnvError> {
     let sources = read_sources()?;

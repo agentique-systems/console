@@ -1,11 +1,11 @@
 //! [`EnvBlock`]: an ordered set of environment variables with an explicit name-comparison rule
-//! (spec §6.6 "Environment").
+//! (spec §6.7 "Environment").
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::ffi::{OsStr, OsString};
 
-/// How variable names compare inside an [`EnvBlock`] (spec §6.6).
+/// How variable names compare inside an [`EnvBlock`] (spec §6.7).
 ///
 /// Windows treats `Path` and `PATH` as one variable; POSIX systems treat them as two. The rule
 /// is a value rather than a `cfg`, so both behaviours are testable on every host.
@@ -32,7 +32,7 @@ enum Key {
     Folded(Vec<u16>),
 }
 
-/// An environment block (spec §6.6 "Environment").
+/// An environment block (spec §6.7 "Environment").
 ///
 /// Names compare case-insensitively on Windows and exactly elsewhere (see [`NameCase`]); the
 /// spelling a variable was first set with is kept. Iteration order is deterministic: sorted by
@@ -75,7 +75,7 @@ impl EnvBlock {
 
     /// The environment of the calling process, with the native comparison rule.
     ///
-    /// This is the Linux default for sessions (spec §6.6: "inherited from the session/systemd
+    /// This is the Linux default for sessions (spec §6.7: "inherited from the session/systemd
     /// user environment") and the fallback a caller can use when a login-shell capture fails.
     pub fn from_process() -> EnvBlock {
         let mut block = EnvBlock::new(NameCase::NATIVE);
@@ -140,7 +140,7 @@ impl EnvBlock {
         self.vars.values().cloned().collect()
     }
 
-    /// The block as `CreateProcessW` expects it with `CREATE_UNICODE_ENVIRONMENT` (spec §6.6):
+    /// The block as `CreateProcessW` expects it with `CREATE_UNICODE_ENVIRONMENT` (spec §6.7):
     /// UTF-16 `NAME=value` records, each NUL-terminated, sorted case-insensitively by name, and
     /// closed by one more NUL. An empty block is exactly two NULs.
     ///

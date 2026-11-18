@@ -1,4 +1,4 @@
-// Console client <-> daemon IPC schema, protocol major 1 (spec §6.5, ADR-010).
+// Console client <-> daemon IPC schema, protocol major 1 (spec §6.5, ADR-107).
 //
 // Evolution rules (same major = compatible; minor = additive only):
 //   * Never change or reuse a field number. Removed fields are `reserved`.

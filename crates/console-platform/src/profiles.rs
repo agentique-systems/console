@@ -26,7 +26,7 @@
 //! [`detect`] reads the environment of the calling process. In a long-running daemon that
 //! environment is as old as the daemon: a `PATH` changed since then (a shell installed, a
 //! directory added) is not seen, and it can differ from the environment sessions are spawned
-//! with, which is rebuilt at each spawn (spec §6.6). A caller that has the rebuilt environment
+//! with, which is rebuilt at each spawn (spec §6.7). A caller that has the rebuilt environment
 //! should pass it in: `detect_with(&HostSystem::with_env(vars), HostOs::current())`. Only
 //! [`SystemView::env`] changes; files and the registry are always read live.
 
@@ -198,7 +198,7 @@ pub trait SystemView {
 }
 
 /// The machine this process runs on, as a [`SystemView`]: the real filesystem, registry, and
-/// passwd database, with either the process environment or an explicit one (spec §6.6: the
+/// passwd database, with either the process environment or an explicit one (spec §6.7: the
 /// environment sessions are spawned with is rebuilt, and can differ from the daemon's own).
 #[derive(Debug, Clone, Default)]
 pub struct HostSystem {
@@ -214,7 +214,7 @@ impl HostSystem {
     }
 
     /// The real system with an explicit environment, for example the rebuilt login
-    /// environment (spec §6.6). The process environment is then not consulted at all. Names
+    /// environment (spec §6.7). The process environment is then not consulted at all. Names
     /// compare without case on Windows; a name given twice keeps its last value.
     #[must_use]
     pub fn with_env<I, K, V>(vars: I) -> Self

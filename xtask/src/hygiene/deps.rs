@@ -142,7 +142,6 @@ pub(crate) const RULES: &[DepRule] = &[
             Forbid::Crate("console-store"),
             Forbid::Crate("console-session"),
             Forbid::Crate("console-kernel"),
-            Forbid::Crate("alacritty_terminal"),
             Forbid::Crate("vte"),
             Forbid::Prefix("ghostty-vt"),
             Forbid::Prefix("libghostty-vt"),
@@ -168,7 +167,6 @@ pub(crate) const RULES: &[DepRule] = &[
         subjects: Subjects::AllExcept(&["console-terminal"]),
         reach: Reach::Direct,
         forbidden: &[
-            Forbid::Crate("alacritty_terminal"),
             Forbid::Crate("vte"),
             Forbid::Prefix("ghostty-vt"),
             Forbid::Prefix("libghostty-vt"),
@@ -460,8 +458,8 @@ mod tests {
             ("console-protocol", &["console-domain", "prost", "bytes"]),
             ("console-platform", &["console-protocol", "tokio", "windows"]),
             ("console-pty", &["console-domain", "windows", "rustix"]),
-            ("console-terminal", &["console-domain", "alacritty_terminal"]),
-            ("alacritty_terminal", &["vte"]),
+            ("console-terminal", &["console-domain", "libghostty-vt-sys"]),
+            ("libghostty-vt-sys", &[]),
             ("console-store", &["console-domain", "rusqlite"]),
             ("console-client", &["console-domain", "console-protocol", "console-platform"]),
             ("consoled", &["console-platform", "console-protocol", "console-store", "tokio"]),
@@ -578,8 +576,7 @@ mod tests {
         let found = run(&Graph::from_edges(MEMBERS, &edges));
         for expected in [
             "console-ui must not depend on console-terminal (console-ui -> console-terminal)",
-            "console-ui must not depend on alacritty_terminal (console-ui -> console-terminal -> alacritty_terminal)",
-            "console-ui must not depend on vte (console-ui -> console-terminal -> alacritty_terminal -> vte)",
+            "console-ui must not depend on libghostty-vt-sys (console-ui -> console-terminal -> libghostty-vt-sys)",
             // The app depends on console-ui, so it is affected too.
             "console must not depend on console-terminal (console -> console-ui -> console-terminal)",
         ] {
@@ -667,7 +664,7 @@ mod tests {
 
     #[test]
     fn only_the_terminal_crate_may_name_the_emulator_libraries() {
-        for library in ["alacritty_terminal", "vte", "ghostty-vt", "libghostty-vt-sys"] {
+        for library in ["vte", "ghostty-vt", "libghostty-vt-sys"] {
             let mut edges = healthy();
             let deps = ["console-domain", library];
             edges[13] = ("console-render", &deps);
@@ -691,7 +688,7 @@ mod tests {
 
     #[test]
     fn depending_on_the_terminal_crate_is_not_naming_the_emulator() {
-        // `benchmarks` and `console-session` reach alacritty_terminal only through
+        // `benchmarks` and `console-session` reach the emulator library only through
         // console-terminal, which is the intended shape.
         assert_eq!(run(&Graph::from_edges(MEMBERS, &healthy())), Vec::<String>::new());
     }

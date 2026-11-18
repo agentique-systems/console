@@ -101,7 +101,7 @@ fn demo_models() -> Vec<CommandHeaderModel> {
     interrupted.meta.ended_at = None;
     interrupted.meta.exit = None;
 
-    // cmd.exe (ADR-021 §2): prompt boundaries only. No command text, exit unknown.
+    // cmd.exe (spec §3.4, §4.2): prompt boundaries only. No command text, exit unknown.
     let mut unknown = base(5, None);
     unknown.meta.exit = Some(ExitInfo::Unknown);
 
