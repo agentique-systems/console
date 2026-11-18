@@ -30,6 +30,17 @@ fn diag_cold_completion() {
         format!("{root}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"),
         "C:\\Program Files\\PowerShell\\7\\pwsh.exe".to_string(),
     ];
+    let dirs = [
+        format!("{root}\Microsoft.NET\assembly\GAC_MSIL\System.Management.Automation"),
+        format!("{root}\System32\WindowsPowerShell"),
+        "C:\Program Files\PowerShell".to_string(),
+    ];
+    for d in &dirs {
+        let t = Instant::now();
+        let (mut n, mut bytes) = (0u64, 0u64);
+        read_tree(std::path::Path::new(d), &mut n, &mut bytes);
+        eprintln!("=== pre-read {d}: {n} files {} MiB in {:?}", bytes >> 20, t.elapsed());
+    }
     for round in 1..=2 {
         for exe in &exes {
             let t = Instant::now();
@@ -49,4 +60,17 @@ fn diag_cold_completion() {
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn read_tree(dir: &std::path::Path, n: &mut u64, bytes: &mut u64) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            read_tree(&p, n, bytes);
+        } else if let Ok(b) = std::fs::read(&p) {
+            *n += 1;
+            *bytes += b.len() as u64;
+        }
+    }
 }
