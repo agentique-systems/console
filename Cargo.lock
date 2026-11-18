@@ -1246,11 +1246,15 @@ dependencies = [
  "console-render",
  "gpui",
  "gpui_platform",
+ "png 0.18.1",
  "proptest",
+ "serde_json",
  "thiserror 2.0.21",
  "tracing",
  "unicode-segmentation",
  "unicode-width 0.2.3",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
 ]
 
 [[package]]
