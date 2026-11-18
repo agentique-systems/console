@@ -1013,33 +1013,38 @@ const PS_NEW_PASSWORD: &str = r##"function New-Password {
 /// security boundary: SYSTEM never works on anything the user can write.
 const PS_STOP_RUNNER: &str = r##"function Stop-Runner([int]$KeepSession = -1, [datetime]$Since = [datetime]::MaxValue) {
   # Best effort, round after round for at most 30 rounds: the user's own scheduled tasks are
-  # removed and its processes killed. Returns the processes still running. A desktop builder
-  # keeps the session Winlogon opened after the logoff ($KeepSession, processes started after
-  # $Since; see Reset-Desktop).
+  # removed and its processes killed, until a round finds no process and no task is registered
+  # after it (a process killed in a round may have registered a task after the round removed
+  # them). Returns what is left, as text. A desktop builder keeps the session Winlogon opened
+  # after the logoff ($KeepSession, processes started after $Since; see Reset-Desktop).
   $ErrorActionPreference = 'Continue'
   $sid = (Get-LocalUser -Name 'console-runner').SID.Value
   $left = @()
+  $tasks = @()
   for ($round = 0; $round -lt 30; $round++) {
     foreach ($task in @(Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { ($_.Principal.UserId -match '(^|\\)console-runner$') -or ($_.Principal.UserId -eq $sid) })) {
       Unregister-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -Confirm:$false -ErrorAction SilentlyContinue
     }
     $left = @(Get-Process -IncludeUserName -ErrorAction SilentlyContinue | Where-Object { $_.UserName -like '*\console-runner' -and -not ($_.SessionId -eq $KeepSession -and $_.StartTime -ge $Since) })
-    if ($left.Count -eq 0) { break }
     foreach ($process in $left) { try { $process.Kill() } catch { } }
+    $tasks = @(Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { ($_.Principal.UserId -match '(^|\\)console-runner$') -or ($_.Principal.UserId -eq $sid) })
+    if ($left.Count -eq 0 -and $tasks.Count -eq 0) { return }
     Start-Sleep -Milliseconds 500
   }
-  return $left
+  $found = @($left | ForEach-Object { 'process {0} ({1})' -f $_.ProcessName, $_.Id }) + @($tasks | ForEach-Object { 'task ' + $_.TaskPath + $_.TaskName })
+  return $found
 }"##;
 
 /// Bash, root: ends the processes of `runner`. Hygiene, not a security boundary: root never
 /// works on anything the user can write.
-const SH_STOP_RUNNER: &str = r##"# Best effort, round after round for at most 30 rounds: runner's crontab is removed and its
-# processes killed. Fails (status 1) if some are left.
+const SH_STOP_RUNNER: &str = r##"# Best effort, round after round for at most 30 rounds: runner's processes are killed, then
+# its crontab is removed (so that no killed process added one after the removal), until no
+# process is left. Fails (status 1) if some are left.
 stop_runner() {
   local round
   for round in $(seq 30); do
-    crontab -r -u runner > /dev/null 2>&1 || true
     pkill -KILL -u runner > /dev/null 2>&1 || true
+    crontab -r -u runner > /dev/null 2>&1 || true
     if ! pgrep -u runner > /dev/null 2>&1; then return 0; fi
     sleep 0.5
   done
@@ -1274,7 +1279,7 @@ function Clear-Runner {
   } else {
     $left = @(Stop-Runner)
   }
-  if ($left.Count -gt 0) { Write-Output ('note: processes of console-runner still run: ' + (($left | ForEach-Object { '{0} ({1})' -f $_.ProcessName, $_.Id }) -join ', ')) }
+  if ($left.Count -gt 0) { Write-Output ('note: console-runner still has: ' + ($left -join ', ')) }
 }
 function Write-RunEnvironment {
   # The run's environment, made by SYSTEM: the machine's variables, the system folders, and
@@ -1724,13 +1729,18 @@ stop_runner || { echo "processes of runner are left; what it built is not taken"
 install -d -m 0755 -o root -g root @DEV_CACHE@ @DEV_CACHE@/vt
 install_vt() {
   local name=$1 stamp=$2 lib=$3
-  local from="$bake/stage/vt/$name" to="@DEV_CACHE@/vt/$name" odd
+  local from="$bake/stage/vt/$name" to="@DEV_CACHE@/vt/$name" odd dir
+  # Every directory on the way is a real one (a link there would redirect the copy), and what
+  # is taken holds plain files and directories only; cp -P never follows a link either.
+  for dir in "$bake/stage" "$bake/stage/vt" "$from" "$from/lib"; do
+    if [ -L "$dir" ] || [ ! -d "$dir" ]; then echo "unsafe: $dir is not a plain directory"; exit 1; fi
+  done
   odd=$(find "$from/lib/$lib" "$from/include" "$from/console-vt.stamp" ! -type f ! -type d -print -quit)
   if [ -n "$odd" ]; then echo "unsafe: $odd is not a plain file or directory"; exit 1; fi
   rm -rf "$to"
   install -d -m 0755 "$to" "$to/lib"
-  cp --no-preserve=all "$from/lib/$lib" "$to/lib/"
-  cp -R --no-preserve=all "$from/include" "$from/console-vt.stamp" "$to/"
+  cp -P --no-preserve=all "$from/lib/$lib" "$to/lib/"
+  cp -R -P --no-preserve=all "$from/include" "$from/console-vt.stamp" "$to/"
   echo "$stamp  $to/console-vt.stamp" | sha256sum --check --strict --quiet - \
     || { echo "vt: the stamp of $name is not the stamp of the pinned inputs"; exit 1; }
   [ -f "$to/lib/$lib" ] || { echo "vt: $to/lib/$lib is missing"; exit 1; }
@@ -1783,7 +1793,13 @@ if sudo -u runner rm -f /opt/cargo/config 2> /dev/null; then
   exit 1
 fi
 echo "ok: /opt/cargo is root's and sticky; runner can neither rename nor delete root's entries in it"
-stop_runner
+echo "== runner: no process and no crontab in the image"
+stop_runner || { echo "processes of runner are left"; exit 1; }
+if crontab -l -u runner > /dev/null 2>&1 || [ -e /var/spool/cron/crontabs/runner ]; then
+  echo "unsafe: runner has a crontab"
+  exit 1
+fi
+echo "ok: runner has no process and no crontab"
 apt-get clean
 rm -rf /var/lib/apt/lists/* "$dl"
 rm -f /var/console/active/bake
@@ -2085,7 +2101,7 @@ Remove-Item -Force -Path 'C:\console\tasks\bake-build.ps1'
 if ($buildCode -ne '0') { throw "the build as console-runner exited with $buildCode" }
 # No process of console-runner may change what SYSTEM copies.
 $left = @(Stop-Runner)
-if ($left.Count -gt 0) { throw ('processes of console-runner still run; what it built is not taken: ' + (($left | ForEach-Object { $_.ProcessName }) -join ', ')) }
+if ($left.Count -gt 0) { throw ('console-runner still has processes or tasks; what it built is not taken: ' + ($left -join ', ')) }
 $stage = "$bake\stage"
 function Copy-Checked([string]$From, [string]$To) {
   # A copy of what console-runner built, into SYSTEM's cache: plain files and directories only;
@@ -2100,10 +2116,22 @@ function Copy-Checked([string]$From, [string]$To) {
     [IO.File]::Copy($From, $To, $true)
   }
 }
+function Assert-PlainDirectories([string]$Root, [string]$Relative) {
+  # $Root and every directory between it and $Relative are real directories, not links, so that
+  # a copy cannot be redirected (Copy-Checked checks $Relative itself and everything under it).
+  $path = $Root
+  $parts = @($Relative.Split('\') | Where-Object { $_ })
+  for ($i = -1; $i -lt $parts.Count - 1; $i++) {
+    if ($i -ge 0) { $path = Join-Path $path $parts[$i] }
+    $attributes = [IO.File]::GetAttributes($path)
+    if (($attributes -band [IO.FileAttributes]::ReparsePoint) -or -not ($attributes -band [IO.FileAttributes]::Directory)) { throw "not a plain directory in what console-runner built: $path" }
+  }
+}
 function Get-Sha256([string]$File) { (Get-FileHash -Algorithm SHA256 -LiteralPath $File).Hash.ToLowerInvariant() }
 # The ConPTY pair is checked against its pins (console_pty::pin) where SYSTEM keeps it.
 foreach ($pinned in @CONPTY_FILES@) {
   $to = Join-Path $devCache $pinned[0]
+  Assert-PlainDirectories 'C:\r' "bake\stage\$($pinned[0])"
   Copy-Checked (Join-Path $stage $pinned[0]) $to
   $hash = Get-Sha256 $to
   if ($hash -ne $pinned[1]) { throw "conpty: $to has sha256 $hash, not the pinned $($pinned[1])" }
@@ -2114,20 +2142,43 @@ foreach ($pinned in @CONPTY_FILES@) {
 foreach ($library in @VT_LIBRARIES@) {
   $to = Join-Path $devCache $library[0]
   if (Test-Entry $to) { throw "$to exists before the copy" }
-  foreach ($part in "lib\$($library[2])", 'include', 'console-vt.stamp') { Copy-Checked (Join-Path (Join-Path $stage $library[0]) $part) (Join-Path $to $part) }
+  foreach ($part in "lib\$($library[2])", 'include', 'console-vt.stamp') {
+    Assert-PlainDirectories 'C:\r' "bake\stage\$($library[0])\$part"
+    Copy-Checked (Join-Path (Join-Path $stage $library[0]) $part) (Join-Path $to $part)
+  }
   if ((Get-Sha256 "$to\console-vt.stamp") -ne $library[1]) { throw "vt: the stamp of $to is not the stamp of the pinned inputs" }
   $lib = Join-Path $to "lib\$($library[2])"
   if (-not (Test-Path -LiteralPath $lib -PathType Leaf)) { throw "vt: $lib is missing" }
   Write-Output "vt: $to, $($library[2]) sha256 $(Get-Sha256 $lib)"
 }
-# console-runner deletes its build directory itself.
-Invoke-RunnerScript 'console-bake-cleanup' '& "$env:SystemRoot\System32\cmd.exe" /d /c rmdir /s /q C:\r\bake' 15
+# console-runner deletes its build directory and empties its profile itself (rmdir deletes a
+# link as a link): SYSTEM deletes nothing console-runner could write. What the profile service
+# deletes afterwards is what console-runner's own logon held open (its registry hives).
+$cleanupScript = @'
+$ErrorActionPreference = 'Continue'
+$cmd = "$env:SystemRoot\System32\cmd.exe"
+& $cmd /d /c rmdir /s /q C:\r\bake 2>&1 | Out-Null
+$userProfile = [Environment]::GetFolderPath('UserProfile')
+foreach ($entry in @(Get-ChildItem -LiteralPath $userProfile -Force -ErrorAction SilentlyContinue)) {
+  if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { & $cmd /d /c rmdir /q $entry.FullName 2>&1 | Out-Null; & $cmd /d /c del /f /q /a $entry.FullName 2>&1 | Out-Null }
+  elseif ($entry.Attributes -band [IO.FileAttributes]::Directory) { & $cmd /d /c rmdir /s /q $entry.FullName 2>&1 | Out-Null }
+  else { & $cmd /d /c del /f /q /a $entry.FullName 2>&1 | Out-Null }
+}
+$left = @(Get-ChildItem -LiteralPath $userProfile -Force -Recurse -Depth 4 -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName.Substring($userProfile.Length + 1) })
+[System.IO.File]::AppendAllText('C:\console\bake\profile-left.txt', ($left -join ', '))
+'@
+# What console-runner could not delete of its profile, reported through a run file of SYSTEM's.
+$profileLeft = Open-RunFile "$bakeFiles\profile-left.txt"
+Invoke-RunnerScript 'console-bake-cleanup' $cleanupScript 15
+$text = [System.Text.Encoding]::UTF8.GetString((Read-RunFile $profileLeft 0))
+$profileLeft.Dispose()
+Write-Output "console-runner's profile after console-runner emptied it: $text"
 if (Test-Entry $bake) { throw "console-runner did not delete $bake" }
 Write-Output "ok: console-runner deleted $bake"
 Remove-SystemDirectory $bakeFiles
-Write-Output '== console-runner''s profile: deleted after the build; its next logon makes it anew'
+Write-Output '== console-runner''s profile: emptied by console-runner, then deleted; its next logon makes it anew'
 $left = @(Stop-Runner)
-if ($left.Count -gt 0) { throw ('processes of console-runner still run: ' + (($left | ForEach-Object { $_.ProcessName }) -join ', ')) }
+if ($left.Count -gt 0) { throw ('console-runner still has: ' + ($left -join ', ')) }
 $deadline = (Get-Date).AddMinutes(3)
 while ($userProfile = Get-CimInstance -ClassName Win32_UserProfile -Filter "SID='$sid'") {
   try {
@@ -2222,7 +2273,7 @@ Write-Output '== console-runner''s saved and volatile environment (HKCU\Environm
 # registry; a run that could write them could reach the processes of later runs before the job
 # replaces the environment (COR_PROFILER, for example).
 $left = @(Stop-Runner)
-if ($left.Count -gt 0) { throw ('processes of console-runner still run: ' + (($left | ForEach-Object { $_.ProcessName }) -join ', ')) }
+if ($left.Count -gt 0) { throw ('console-runner still has: ' + ($left -join ', ')) }
 $runnerHome = (Get-ItemProperty -LiteralPath "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid").ProfileImagePath
 $hive = "Registry::HKEY_USERS\$sid"
 $loaded = $false
@@ -2315,7 +2366,7 @@ $reportFile.Dispose()
 if (-not $text.Contains('appended by console-runner')) { throw 'SYSTEM does not read what console-runner wrote to its run file' }
 Write-Output 'ok: SYSTEM reads the run file through its handle'
 $left = @(Stop-Runner)
-if ($left.Count -gt 0) { throw ('processes of console-runner still run: ' + (($left | ForEach-Object { $_.ProcessName }) -join ', ')) }
+if ($left.Count -gt 0) { throw ('console-runner still has: ' + ($left -join ', ')) }
 Remove-SystemDirectory $checkFiles
 Write-Output '== nothing SYSTEM runs, reads, or finds by name, no pinned library, and nothing of the toolchain is owned or writable by console-runner'
 # The SIDs in console-runner's tokens (batch logon and desktop session): the user and its groups.
@@ -2381,6 +2432,12 @@ foreach ($root in @($devCache, 'C:\rust\rustup', $cargoBin, 'C:\rust\cargo\confi
 }
 if (($machinePath | ForEach-Object { $_.Trim().TrimEnd('\') }) -contains $cargoBin) { $unsafe += "$cargoBin on the machine Path" }
 if ($unsafe.Count -gt 0) { throw ('owned or writable by console-runner or its groups: ' + ($unsafe -join ', ')) }
+Write-Output '== console-runner: no process and no scheduled task in the image'
+$left = @(Stop-Runner)
+if ($left.Count -gt 0) { throw ('console-runner still has: ' + ($left -join ', ')) }
+$runnerTasks = @(Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { ($_.Principal.UserId -match '(^|\\)console-runner$') -or ($_.Principal.UserId -eq $sid) })
+if ($runnerTasks.Count -gt 0) { throw ('console-runner has scheduled tasks: ' + (($runnerTasks | ForEach-Object { $_.TaskPath + $_.TaskName }) -join ', ')) }
+Write-Output 'ok: console-runner has no process and no scheduled task'
 Write-Output '== EC2Launch reset (user data runs again on instances launched from the image)'
 Invoke-Native "$env:ProgramFiles\Amazon\EC2Launch\EC2Launch.exe" @('reset', '-c')
 Remove-SystemDirectory $dl
@@ -3257,7 +3314,12 @@ mod tests {
             stop.find("foreach ($process in $left) { try { $process.Kill() } catch { } }").unwrap();
         assert!(tasks < kill);
         assert!(stop.contains("for ($round = 0; $round -lt 30; $round++) {"));
-        assert!(stop.contains("  return $left\n"));
+        // Done only when a round found no process and, after its kills, no task is registered.
+        let listed_again = stop[kill..].find("    $tasks = @(Get-ScheduledTask").unwrap() + kill;
+        let done =
+            stop.find("    if ($left.Count -eq 0 -and $tasks.Count -eq 0) { return }\n").unwrap();
+        assert!(kill < listed_again && listed_again < done);
+        assert!(stop.contains("'task ' + $_.TaskPath + $_.TaskName"));
         assert!(!stop.contains("throw"));
         for script in [windows_job(false, &["check"]), desktop_job(), windows_job(true, &["x"])] {
             assert!(script.contains(stop));
@@ -3265,15 +3327,16 @@ mod tests {
             assert!(
                 script.contains("  try { Clear-Runner } catch { Write-Output \"note: $_\" }\n")
             );
-            assert!(
-                script.contains("Write-Output ('note: processes of console-runner still run: '")
-            );
+            assert!(script.contains(
+                "Write-Output ('note: console-runner still has: ' + ($left -join ', '))"
+            ));
         }
-        // Linux: the crontab and the processes, round after round.
+        // Linux: the processes, then the crontab (a killed process cannot add one after its
+        // removal), then the check, round after round.
         let sh = SH_STOP_RUNNER;
-        assert!(
-            sh.find("crontab -r -u runner").unwrap() < sh.find("pkill -KILL -u runner").unwrap()
-        );
+        let pkill = sh.find("pkill -KILL -u runner").unwrap();
+        let crontab = sh.find("crontab -r -u runner").unwrap();
+        assert!(pkill < crontab && crontab < sh.find("if ! pgrep -u runner").unwrap());
         assert!(sh.contains("for round in $(seq 30); do"));
         let linux = linux_job(false);
         assert!(linux.contains(sh));
@@ -3287,7 +3350,22 @@ mod tests {
             .unwrap()
             + built;
         assert!(stopped < windows.find("\nforeach ($pinned in @(").unwrap());
+        // Nothing of the user is left in an image: no process, no task, no crontab.
+        assert!(windows.contains("if ($runnerTasks.Count -gt 0) { throw"));
+        assert!(
+            windows
+                .find("Write-Output 'ok: console-runner has no process and no scheduled task'")
+                .unwrap()
+                < windows.find("EC2Launch.exe").unwrap()
+        );
         let linux = bake(Os::LinuxArm64, &toolchain(), &source());
+        assert!(linux.contains(
+            "if crontab -l -u runner > /dev/null 2>&1 || [ -e /var/spool/cron/crontabs/runner ]; then"
+        ));
+        assert!(
+            linux.find("echo \"ok: runner has no process and no crontab\"").unwrap()
+                < linux.find("apt-get clean").unwrap()
+        );
         let built = linux.find("' build \"$bake\" \"$dl/src.bundle\" 'xtask' 'vt'").unwrap();
         let stopped = linux.find("\nstop_runner || { echo \"processes of runner are left; what it built is not taken\"; exit 1; }\n").unwrap();
         assert!(built < stopped && stopped < linux.find("\ninstall_vt '").unwrap());
@@ -3502,8 +3580,12 @@ mod tests {
             );
         }
         assert!(linux.contains("odd=$(find \"$from/lib/$lib\" \"$from/include\" \"$from/console-vt.stamp\" ! -type f ! -type d -print -quit)"));
+        // No link on the way to what is taken, and cp never follows one.
         assert!(linux.contains(
-            "cp --no-preserve=all \"$from/lib/$lib\" \"$to/lib/\"\n  cp -R --no-preserve=all \
+            "for dir in \"$bake/stage\" \"$bake/stage/vt\" \"$from\" \"$from/lib\"; do\n    if [ -L \"$dir\" ] || [ ! -d \"$dir\" ]; then"
+        ));
+        assert!(linux.contains(
+            "cp -P --no-preserve=all \"$from/lib/$lib\" \"$to/lib/\"\n  cp -R -P --no-preserve=all \
              \"$from/include\" \"$from/console-vt.stamp\" \"$to/\""
         ));
         assert!(linux.contains(
@@ -3584,10 +3666,25 @@ mod tests {
         );
         assert!(windows.contains("$devCache = 'C:\\console-dev'\n"));
         // console-runner deletes its build directory; then its profile is deleted.
-        assert!(windows.contains(
-            "Invoke-RunnerScript 'console-bake-cleanup' '& \"$env:SystemRoot\\System32\\cmd.exe\" /d /c rmdir /s /q C:\\r\\bake' 15"
+        // console-runner deletes its build directory and empties its profile (links as links);
+        // the profile service deletes only what is left.
+        let cleanup_script =
+            windows.split("$cleanupScript = @'\n").nth(1).unwrap().split("\n'@\n").next().unwrap();
+        assert!(cleanup_script.contains("& $cmd /d /c rmdir /s /q C:\\r\\bake 2>&1 | Out-Null"));
+        assert!(
+            cleanup_script.contains("$userProfile = [Environment]::GetFolderPath('UserProfile')")
+        );
+        assert!(cleanup_script.contains(
+            "if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { & $cmd /d /c rmdir /q $entry.FullName"
         ));
-        let cleanup = windows.find("Invoke-RunnerScript 'console-bake-cleanup'").unwrap();
+        assert!(windows.contains("$profileLeft = Open-RunFile \"$bakeFiles\\profile-left.txt\""));
+        // The directories on the way to what SYSTEM copies are real ones.
+        assert!(windows.contains(
+            "  Assert-PlainDirectories 'C:\\r' \"bake\\stage\\$($pinned[0])\"\n  Copy-Checked"
+        ));
+        assert!(windows.contains("    Assert-PlainDirectories 'C:\\r' \"bake\\stage\\$($library[0])\\$part\"\n    Copy-Checked"));
+        let cleanup =
+            windows.find("Invoke-RunnerScript 'console-bake-cleanup' $cleanupScript 15").unwrap();
         let profile = windows.find("$userProfile | Remove-CimInstance -ErrorAction Stop").unwrap();
         let settings = windows.find("Invoke-RunnerScript 'console-runner-settings'").unwrap();
         assert!(cleanup < profile && profile < settings);

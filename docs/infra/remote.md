@@ -214,9 +214,10 @@ status. The timeout bounds both commands together.
   re-permission the run files' directory and create a file in it; to rename, write, and add to
   the toolchain and the cargo configuration; and to write to, re-permission, and delete the two
   environment keys.
-- **Hygiene between runs.** Before and after each run the user's crontab (Linux) or its
-  scheduled tasks (Windows) are removed and its processes are killed, round after round (at
-  most 30); a desktop builder's user is also logged off (below). This keeps one run's leftovers,
+- **Hygiene between runs.** Before and after each run the user's processes are killed and its
+  crontab (Linux) or its scheduled tasks (Windows) removed, round after round (at most 30)
+  until a round leaves neither; a desktop builder's user is also logged off (below). Each bake
+  fails if the image would hold a process, a scheduled task, or a crontab of the user. This keeps one run's leftovers,
   such as its `sccache` server or a stray test process, out of the next run. It is best effort
   and not a security boundary: what remains is noted in the log, and the protections above do
   not depend on it.
@@ -245,7 +246,10 @@ developers and agents. Within that, the farm protects:
 It does not protect:
 
 - **A run's own results.** Code under test runs as the user that writes the run's log, exit
-  code, JUnit, and screenshots, so it can falsify them.
+  code, JUnit, and screenshots, so it can falsify them. The exit status `remote run` reports
+  comes from the `exit-code` file the run's own job uploads to `results/`, which every
+  builder's role may write; scoping the bucket per run is deferred (with the cache scoping
+  below).
 - **Later runs on a reused Windows builder.** A run can leave state in the reused account that
   affects later runs on the same builder: Run keys and Startup items (run at a desktop
   builder's next logon), per-user COM registrations, the profile's other settings and its
@@ -334,13 +338,14 @@ pinned downloads, SHA-256 checks, and build as on a developer's PC (pins in
 no code of the repository: the standard user runs `cargo fetch`, `cargo xtask conpty`, and
 `cargo xtask vt` into a staging directory of its own; once none of its processes is left,
 root/SYSTEM copies only the plain files a build uses (the ConPTY pair; each library's static
-library, headers, and stamp; a link fails the bake) into the developer cache and checks them
+library, headers, and stamp; a link in them or on the way to them fails the bake) into the developer cache and checks them
 there: the ConPTY pair against its SHA-256 pins, each library's stamp against the stamp of the
 pinned inputs. (A library is built, not downloaded, so it has no hash of its own to check; its
 stamp names what it was built from, and the bake builder runs nothing else.) The user then
 deletes its staging directory itself, and before the image is made its profile (Windows:
-deleted, made again by its next logon) or its home directory and crontab (Linux: emptied and
-filled again from `/etc/skel`) are reset, so the build directories, Zig, the downloads, and
+emptied by the user, then deleted by the profile service, which then deletes only what the
+user's own logon held open; made again by its next logon) or its home directory and crontab
+(Linux: emptied by the user and filled again from `/etc/skel`) are reset, so the build directories, Zig, the downloads, and
 whatever the build left in the user's own files stay out of the image. Ubuntu packages are
 verified by their archive signatures. The guard holds no instance-specific value, so the copy
 in an image is right for every builder launched from it. The Windows image is made after
