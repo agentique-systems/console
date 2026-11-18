@@ -254,6 +254,16 @@ pub fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     let Some((status, code, builder, ready, command_secs)) = result else {
         bail!("no attempt finished");
     };
+    // A builder whose disk is nearly full takes no later run (it frees no space of its own).
+    log.flush()?;
+    if !exclusive(&args)
+        && fs::read_to_string(dir.join("log.txt")).is_ok_and(|text| builder::reports_full(&text))
+    {
+        match builder::retire(ctx, &builder.id) {
+            Ok(()) => println!("builder: {} retired (its disk is nearly full)", builder.id),
+            Err(error) => eprintln!("warning: retiring {} failed: {error:#}", builder.id),
+        }
+    }
 
     let results = format!("s3://{}/results/{run_id}/", ctx.bucket());
     let download: [&OsStr; 6] = [
