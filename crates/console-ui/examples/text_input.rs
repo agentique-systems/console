@@ -5,8 +5,12 @@
 //!
 //! ```text
 //! text_input app   --log <file> [--focus editor|live] [--announce-ms <ms>] [--exit-after <s>]
-//! text_input drive --out <dir> [--only <case>,<case>...]
+//!                  [--system-caret on|off]
+//! text_input drive [--out <dir>] [--only <case>,<case>...]
 //! ```
+//!
+//! The driver writes to `target/criterion/spike-i` by default: `remote run` brings back JSON
+//! files from `target/criterion`, so screenshots are also written there as base64 JSON.
 //!
 //! * `app` opens one window with an **input editor** (spec §3.3: GPUI's input-handler path, with
 //!   marked text and `bounds_for_range` for the input method's candidate window) and a **live
