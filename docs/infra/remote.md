@@ -55,17 +55,18 @@ cargo xtask remote run --os linux-arm64 -- check --workspace --target x86_64-unk
 cargo xtask remote run --os linux-arm64 -- clippy -p console-ui --all-targets -- -D warnings
 cargo xtask remote run --os windows -- nextest run -p console-domain
 cargo xtask remote run --os windows -- nextest run -p console-pty
-cargo xtask remote run --os windows -- nextest run -p console-terminal --features ghostty
+cargo xtask remote run --os windows -- nextest run -p console-terminal
 cargo xtask remote run --os windows --gpui -- build -p console
-cargo xtask remote run --os windows --direct-nextest -- nextest run -p console-host --features ghostty
+cargo xtask remote run --os windows --direct-nextest -- nextest run -p console-host
 cargo xtask remote run --os windows --desktop -- run -p console-ui --example grid_demo -- --mode idle --seconds 30
 ```
 
 **What every run finds.** The images carry the pinned libraries that `cargo xtask conpty` and
 `cargo xtask vt` build, in a developer cache that every job names with `CONSOLE_DEV_CACHE`
 (`C:\console-dev`, `/opt/console-dev`): the tests and `console-terminal`'s build script find them
-through the same lookup as on a developer's PC, and no run builds libghostty-vt
-(`--features ghostty` just works; `--prepare "xtask vt"` is no longer needed: it finds the
+through the same lookup as on a developer's PC, and no run builds libghostty-vt (every build
+of `console-terminal` links it: from the image's cache on a builder, from what `cargo xtask vt`
+built on a developer's PC; `--prepare "xtask vt"` is not needed on a builder: it finds the
 library built and builds nothing).
 The cache belongs to root/SYSTEM and is read-only for the build user, so `cargo xtask vt` for a
 target the image does not carry fails on a builder. Windows jobs set

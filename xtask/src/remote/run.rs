@@ -71,8 +71,9 @@ pub struct Args {
     #[arg(long)]
     direct_nextest: bool,
     /// With `--direct-nextest`: one `cargo` command to run first, as a single string split at
-    /// whitespace (`--prepare "xtask vt"` builds libghostty-vt for `--features ghostty`). The
-    /// run ends with its status if it fails. The timeout bounds both commands together.
+    /// whitespace (for example `--prepare "xtask vt"`, which on a builder finds the image's
+    /// libghostty-vt and builds nothing). The run ends with its status if it fails. The timeout
+    /// bounds both commands together.
     #[arg(
         long,
         value_name = "CARGO ARGS",

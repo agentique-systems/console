@@ -250,7 +250,8 @@ pub const BUILDER_FULL: &str = "== builder full:";
 pub fn vt_targets(os: Os) -> &'static [&'static str] {
     match os {
         Os::LinuxArm64 | Os::LinuxX64 => &["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"],
-        Os::Windows => &["x86_64-pc-windows-msvc"],
+        // aarch64: the §13.5 compile check (`check --target aarch64-pc-windows-msvc`) links it.
+        Os::Windows => &["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"],
     }
 }
 
@@ -3617,7 +3618,7 @@ mod tests {
         assert!(build.contains("Invoke-Step $cargo @('xtask', 'conpty')"));
         assert!(
             build.contains(
-                "Invoke-Step $cargo @('xtask', 'vt', '--target', 'x86_64-pc-windows-msvc')"
+                "Invoke-Step $cargo @('xtask', 'vt', '--target', 'x86_64-pc-windows-msvc', '--target', 'aarch64-pc-windows-msvc')"
             )
         );
         assert!(!build.lines().any(|line| line.starts_with("'@")));
@@ -3654,9 +3655,11 @@ mod tests {
         );
         assert!(windows.contains(&format!("foreach ($pinned in @({dll}, {host})) {{")));
         assert!(windows.contains("if ($hash -ne $pinned[1]) { throw"));
-        let stamp = sha256_hex(vt_pin::stamp_text("x86_64-pc-windows-msvc").as_bytes());
+        let x64 = sha256_hex(vt_pin::stamp_text("x86_64-pc-windows-msvc").as_bytes());
+        let arm64 = sha256_hex(vt_pin::stamp_text("aarch64-pc-windows-msvc").as_bytes());
         assert!(windows.contains(&format!(
-            "foreach ($library in @(,@('vt\\ghostty-vt-1.0.1-x86_64-pc-windows-msvc', '{stamp}', 'ghostty-vt-static.lib'))) {{"
+            "foreach ($library in @(@('vt\\ghostty-vt-1.0.1-x86_64-pc-windows-msvc', '{x64}', 'ghostty-vt-static.lib'), \
+             @('vt\\ghostty-vt-1.0.1-aarch64-pc-windows-msvc', '{arm64}', 'ghostty-vt-static.lib'))) {{"
         )));
         assert!(windows.contains(
             "foreach ($part in \"lib\\$($library[2])\", 'include', 'console-vt.stamp') {"
