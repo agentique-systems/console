@@ -1,13 +1,13 @@
 # Console CI: the same gate on Windows, Linux, and macOS for every push and pull request
-# (spec §11.1 rule 2, §11.4 "CI", §21 items 1-3, F-041, F-047; ADR-012).
+# (spec §11.1 rule 2, §11.4 "CI", §21 items 1-3, F-041, F-047; ADR-109).
 #
 # The workflow only prepares the machine. All logic is in `cargo xtask` (spec §11.4
 # "Automation in Rust"), so a contributor runs exactly what CI runs:
 #
 #   cargo xtask bootstrap   # user-level tools: cargo-nextest, cargo-deny
-#   cargo xtask ci          # fmt -> clippy -> nextest -> cargo-deny -> hygiene
+#   cargo xtask ci          # fmt, hygiene, clippy, nextest, compile checks, cargo-deny
 #
-# STATUS: this workflow has never run. No push was authorised when it was written (ADR-012),
+# STATUS: this workflow has never run. No push was authorised when it was written (ADR-109),
 # so the Linux and macOS results, the Linux package list, and the job durations are unverified.
 
 name: ci
@@ -39,7 +39,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        os: [windows-latest, ubuntu-24.04-arm]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
@@ -56,7 +56,7 @@ jobs:
       - name: Bootstrap
         run: cargo xtask bootstrap
 
-      # Windows: the tests load the pinned side-by-side ConPTY build (spec §5.3, ADR-015).
+      # Windows: the tests load the pinned side-by-side ConPTY build (spec §5.3, ADR-111).
       # Without it they would skip, so it is fetched first and then required: with
       # CONSOLE_REQUIRE_PINNED_CONPTY=1 a missing pinned build is a failure, not a skip.
       # (The tests read that switch from WP M1-07 on; before that it has no effect.)
@@ -72,6 +72,26 @@ jobs:
       - name: Gate
         run: cargo xtask ci
 
+  # macOS: clippy on the host target and the compile checks only (spec §13.1: macOS joins the
+  # runtime gates no later than the exit of M4).
+  macos-check:
+    name: compile checks (macos-latest)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+
+      - name: Add the Intel macOS target
+        run: rustup target add x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Compile checks
+        run: cargo xtask ci --skip fmt --skip hygiene --skip nextest --skip deny
+
   # The GPUI crates (console-ui, console). They are not workspace default members because
   # they are heavy to build, so they get their own job per OS.
   gui:
@@ -81,7 +101,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        os: [windows-latest, ubuntu-24.04-arm]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
@@ -100,7 +120,7 @@ jobs:
       - name: Bootstrap
         run: cargo xtask bootstrap
 
-      # Windows: the tests load the pinned side-by-side ConPTY build (spec §5.3, ADR-015).
+      # Windows: the tests load the pinned side-by-side ConPTY build (spec §5.3, ADR-111).
       # Without it they would skip, so it is fetched first and then required: with
       # CONSOLE_REQUIRE_PINNED_CONPTY=1 a missing pinned build is a failure, not a skip.
       # (The tests read that switch from WP M1-07 on; before that it has no effect.)
@@ -115,7 +135,7 @@ jobs:
 
       # fmt, cargo-deny, and hygiene cover the whole workspace and already ran in `gate`.
       - name: Gate (GUI crates)
-        run: cargo xtask ci --gui --skip fmt --skip deny --skip hygiene
+        run: cargo xtask ci --gui --skip fmt --skip deny --skip hygiene --skip check
 
   # ---------------------------------------------------------------------------------------
   # WSL2 integration tests: UNDECIDED (spec §11.4 "CI", §16 M0 deliverables, §21 item 1).
