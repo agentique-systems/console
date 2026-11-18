@@ -1468,6 +1468,8 @@ if ($asUser) {
   # The environment SYSTEM made for this run (see the job): every inherited variable is
   # replaced, so nothing of console-runner's saved or volatile variables reaches the build.
   $fixed = Get-Content -LiteralPath 'C:\console\tasks\environment.json' -Raw -Encoding UTF8 | ConvertFrom-Json
+  # For the log: what the logon gave (from the user's locked saved and volatile environment).
+  $logonEnvironment = (@('USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'USERDOMAIN', 'LOGONSERVER') | ForEach-Object { '{0}={1}' -f $_, [Environment]::GetEnvironmentVariable($_) }) -join ' '
   foreach ($name in @([Environment]::GetEnvironmentVariables().Keys)) { [Environment]::SetEnvironmentVariable($name, $null) }
   foreach ($property in $fixed.PSObject.Properties) { [Environment]::SetEnvironmentVariable($property.Name, [string]$property.Value) }
 }
@@ -1576,6 +1578,7 @@ try {
   $log.WriteLine('== identity')
   Invoke-Step "$env:SystemRoot\System32\whoami.exe" @('/user', '/groups')
   $log.WriteLine("profile: $env:USERPROFILE")
+  if ($asUser) { $log.WriteLine("logon environment (replaced): $logonEnvironment") }
   $log.WriteLine("== fetch $run")
   Invoke-Step $aws @('s3', 'cp', "s3://$bucket/bundles/$run.bundle", "$results\src.bundle", '--only-show-errors')
   Invoke-Step $git @('init', '-q', $work)
@@ -3460,6 +3463,12 @@ mod tests {
         ));
         assert!(made.contains("$values['PSModulePath'] = \"$PSHOME\\Modules\""));
         assert!(body.contains("\n$asUser = $true\nif ($asUser) {\n"));
+        // What the logon gave is logged, then replaced.
+        let logged = body.find("  $logonEnvironment = (@('USERPROFILE'").unwrap();
+        assert!(logged < body.find("[Environment]::SetEnvironmentVariable($name, $null)").unwrap());
+        assert!(body.contains(
+            "if ($asUser) { $log.WriteLine(\"logon environment (replaced): $logonEnvironment\") }"
+        ));
         assert!(body.contains("foreach ($name in @([Environment]::GetEnvironmentVariables().Keys)) { [Environment]::SetEnvironmentVariable($name, $null) }"));
         assert!(windows_job(true, &["x"]).contains("\n$asUser = $false\n"));
         // Git's global configuration is an empty file of SYSTEM's; the programs of the
