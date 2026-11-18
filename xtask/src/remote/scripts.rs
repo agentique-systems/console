@@ -855,16 +855,18 @@ const PS_NEW_PASSWORD: &str = r##"function New-Password {
 /// even when the run locked SYSTEM out of parts of it.
 const PS_REMOVE_TREE: &str = r##"function Remove-Tree([string]$Path) {
   # cmd's rmdir deletes junctions and symbolic links without entering them. A run owns what it
-  # made and can lock SYSTEM out of it: what rmdir leaves behind is taken back first. takeown
-  # /r /skipsl makes Administrators the owner of the tree without following links, icacls /t /l
-  # grants SYSTEM full control on the entries themselves (links included, not their targets),
-  # and rmdir runs again.
-  if (-not (Test-Path -LiteralPath $Path)) { return }
-  & "$system\cmd.exe" /d /c rmdir /s /q $Path 2>$null
-  if (-not (Test-Path -LiteralPath $Path)) { return }
-  & "$system\takeown.exe" /f $Path /a /r /d y /skipsl 2>&1 | Out-Null
-  & "$system\icacls.exe" $Path /grant '*S-1-5-18:(OI)(CI)F' /t /c /l /q 2>&1 | Out-Null
-  & "$system\cmd.exe" /d /c rmdir /s /q $Path
+  # made and can lock SYSTEM out of it, so what rmdir leaves behind is taken back, one more
+  # level per pass: takeown /r /skipsl makes Administrators the owner of what SYSTEM can reach
+  # (without following links), icacls /t /l grants SYSTEM full control on those entries
+  # themselves (links included, not their targets), and rmdir runs again.
+  for ($pass = 0; (Test-Path -LiteralPath $Path) -and $pass -lt 32; $pass++) {
+    if ($pass -gt 0) {
+      & "$system\takeown.exe" /f $Path /a /r /d y /skipsl 2>&1 | Out-Null
+      & "$system\icacls.exe" $Path /grant '*S-1-5-18:F' /t /c /l /q 2>&1 | Out-Null
+    }
+    & "$system\cmd.exe" /d /c rmdir /s /q $Path 2>&1 | Out-Null
+  }
+  if (Test-Path -LiteralPath $Path) { Write-Output "warning: $Path could not be deleted" }
 }"##;
 
 /// PowerShell, SYSTEM (needs `$system`): the two files of a run that SYSTEM reads.
@@ -1061,7 +1063,8 @@ $exitFile = $null
 try {
   Remove-Tree $work
   Remove-Tree $out
-  New-Item -ItemType Directory -Force -Path $work, $out | Out-Null
+  if (Test-Path -LiteralPath $work) { throw "the slot directory $work could not be cleaned" }
+  New-Item -ItemType Directory -Path $work, $out | Out-Null
   # Made and opened before the runner has any access to the output directory.
   $logFile = Open-RunFile (Join-Path $out 'job.log')
   $exitFile = Open-RunFile (Join-Path $out 'exit-code')
@@ -2376,15 +2379,23 @@ mod tests {
     #[test]
     fn system_takes_a_locked_tree_back_without_following_links() {
         let tree = PS_REMOVE_TREE;
-        let first = tree.find("rmdir /s /q $Path 2>$null").unwrap();
+        // rmdir first; from the second pass on, ownership and access come back first; at most
+        // 32 passes, one more locked level each.
+        assert!(tree.contains(
+            "for ($pass = 0; (Test-Path -LiteralPath $Path) -and $pass -lt 32; $pass++) {\n    \
+             if ($pass -gt 0) {"
+        ));
         let take = tree.find("takeown.exe\" /f $Path /a /r /d y /skipsl").unwrap();
-        let grant =
-            tree.find("icacls.exe\" $Path /grant '*S-1-5-18:(OI)(CI)F' /t /c /l /q").unwrap();
-        let again = tree.rfind("rmdir /s /q $Path").unwrap();
-        assert!(first < take && take < grant && grant < again);
-        // Only what rmdir left behind is taken back.
-        let between = &tree[first..take];
-        assert!(between.contains("if (-not (Test-Path -LiteralPath $Path)) { return }"));
+        let grant = tree.find("icacls.exe\" $Path /grant '*S-1-5-18:F' /t /c /l /q").unwrap();
+        let delete = tree.find("cmd.exe\" /d /c rmdir /s /q $Path").unwrap();
+        assert!(take < grant && grant < delete);
+        assert!(tree.contains("Write-Output \"warning: $Path could not be deleted\""));
+        // A run never starts on what an earlier run left in its slot.
+        let job = windows_job(false, &["check"]);
+        assert!(job.contains(
+            "if (Test-Path -LiteralPath $work) { throw \"the slot directory $work could not be \
+             cleaned\" }"
+        ));
         // The job and the bake use this one function.
         assert!(windows_job(false, &["check"]).contains(tree));
         assert!(bake(Os::Windows, &toolchain(), &source()).contains(tree));
