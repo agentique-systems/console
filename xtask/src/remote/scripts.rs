@@ -2480,17 +2480,26 @@ mod tests {
         assert!(first < take && take < grant && grant < again);
         assert!(tree[first..take].contains("if (-not (Test-Path -LiteralPath $Path)) { return }"));
         // Never the recursive modes of takeown and icacls: they follow junctions.
+        let code: Vec<&str> =
+            tree.lines().filter(|line| !line.trim_start().starts_with('#')).collect();
         for recursive in [" /r", " /t", "/skipsl"] {
-            assert!(!tree.contains(recursive), "{recursive}");
+            assert!(!code.iter().any(|line| line.contains(recursive)), "{recursive}");
         }
-        // Junctions and symbolic links are not entered; the walk is bounded.
-        assert!(tree.contains(
-            "if (-not ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) { \
-             $queue.Enqueue($entry.FullName) }"
-        ));
+        // Junctions and symbolic links are not entered: only a real directory is queued, so the
+        // walk never goes through a link; it is bounded.
+        assert!(
+            tree.contains(
+                "      if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {\n"
+            )
+        );
+        assert!(
+            tree.contains("      } else {\n        $queue.Enqueue($entry.FullName)\n      }\n")
+        );
+        assert_eq!(tree.matches("$queue.Enqueue(").count(), 2, "the top and real directories");
         assert!(tree.contains("while ($queue.Count -gt 0 -and $taken -lt 1000) {"));
-        // A link's own entry is taken back on the link itself (/l), never through it.
-        assert!(tree.contains("& \"$system\\takeown.exe\" $entry.FullName /a 2>&1"));
+        // A link's own entry is taken back on the link itself, never through it: takeown given a
+        // link acts on the link, and icacls with /l.
+        assert!(tree.contains("& \"$system\\takeown.exe\" /f $entry.FullName /a 2>&1"));
         assert!(
             tree.contains(
                 "& \"$system\\icacls.exe\" $entry.FullName /grant '*S-1-5-18:F' /l /c /q"
