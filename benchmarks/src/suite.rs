@@ -303,6 +303,15 @@ pub fn main(tool: &str, groups: &[Group]) -> ExitCode {
 
     let machine = MachineInfo::collect();
     println!("{}", machine_text(&machine));
+    if machine.git_dirty == Some(true) {
+        // Name what makes the tree dirty: such a run can be judged but never stored.
+        let status = std::process::Command::new("git")
+            .args(["-C", env!("CARGO_MANIFEST_DIR"), "status", "--porcelain", "--", ":/"])
+            .output();
+        if let Ok(status) = status {
+            println!("uncommitted changes:\n{}", String::from_utf8_lossy(&status.stdout));
+        }
+    }
     let ctx = Ctx { machine: &machine };
     let mut produced: Vec<String> = Vec::new();
     let mut ok = true;

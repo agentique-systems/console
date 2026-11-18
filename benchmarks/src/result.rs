@@ -664,7 +664,7 @@ mod tests {
     #[test]
     fn baseline_and_result_directories_are_per_platform() {
         let platform = platform_dir_name();
-        assert!(["windows", "linux", "macos"].contains(&platform), "{platform}");
+        assert!(["windows", "linux-arm64", "linux-x64", "macos"].contains(&platform), "{platform}");
         let baselines = baseline_dir();
         assert!(baselines.ends_with(Path::new("baselines").join(platform)));
         assert!(baselines.starts_with(env!("CARGO_MANIFEST_DIR")));

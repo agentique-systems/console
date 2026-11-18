@@ -74,6 +74,8 @@ pub struct Args {
 /// The bench targets of one `cargo bench` command, and the emulator library they use.
 const PACKAGES: [&str; 4] =
     ["console-benchmarks", "console-host", "console-kernel", "console-terminal"];
+/// The bench targets: the driver is `harness = false` in each, so no libtest target may be run.
+const TARGETS: [&str; 4] = ["suite", "m04", "m05", "vt"];
 const FEATURES: &str = "console-host/ghostty,console-terminal/ghostty";
 
 /// Whether `id` is usable as a `--metric` value: ASCII letters, digits, `.`, `_`, `-`.
@@ -137,7 +139,10 @@ fn remote_args(args: &Args, run_id: &str) -> Vec<String> {
     for package in PACKAGES {
         push(&["-p", package]);
     }
-    push(&["--benches", "--no-fail-fast", "--features", FEATURES]);
+    push(&["--no-fail-fast", "--features", FEATURES]);
+    for target in TARGETS {
+        push(&["--bench", target]);
+    }
     // The contract harness fetches the shells it lacks only on a builder that says so.
     push(&["--config", "env.CK_REMOTE_BUILDER='1'"]);
     if let Some(slow) = &args.slow {
@@ -306,9 +311,12 @@ mod tests {
         for package in PACKAGES {
             assert!(line.contains(&format!("-p {package}")), "{line}");
         }
-        assert!(line.contains(
-            "--benches --no-fail-fast --features console-host/ghostty,console-terminal/ghostty"
-        ));
+        assert!(
+            line.contains(
+                "--no-fail-fast --features console-host/ghostty,console-terminal/ghostty"
+            )
+        );
+        assert!(line.contains("--bench suite --bench m04 --bench m05 --bench vt"), "{line}");
         assert!(line.contains("--config env.CK_REMOTE_BUILDER='1'"), "{line}");
         assert!(line.ends_with("-- --run-id bench-1"), "{line}");
         // Never a release build (COMMON.md): `cargo bench` is already optimised.
