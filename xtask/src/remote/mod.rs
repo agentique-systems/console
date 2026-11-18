@@ -169,14 +169,10 @@ impl Os {
         }
     }
 
-    /// Windows builders are kept warm and shared between runs; Linux builders serve one run.
+    /// Windows builders are kept warm for later runs, one run at a time; Linux builders serve
+    /// one run.
     pub fn reuses_builders(self) -> bool {
         self.is_windows()
-    }
-
-    /// How many runs may share one builder at a time (each in its own working directory).
-    pub fn slots(self) -> u32 {
-        if self.is_windows() { 2 } else { 1 }
     }
 
     /// Size of the gp3 root volume in GiB (also the size of the image's snapshot).
