@@ -153,6 +153,9 @@ profile (the project does not build release).
 | `ClosePseudoConsole` with a draining reader (ADR-015) | 0.1 ms; child gone in about 2 ms | 5–7 ms; blocks if nobody reads |
 | `TerminateJobObject` ends child and grandchild (ADR-015) | yes, under 1 ms | yes, under 1 ms |
 
+Kernel suite through both builds on Windows 10 (M0-20, 2026-11-18): pinned 52 of 52 shell-running
+tests pass, in-box 0 of 52 (hello marker never arrives); see E1.md "Kernel suite through both builds".
+
 Through the pinned build, the kernel contract suite for PowerShell 7.5 and Windows PowerShell 5.1
 passes 66 of 66 (K.md round 5, Windows 10, 2026-11-16). Through the in-box ConPTY on Windows
 Server 2025 (EC2, standard user), 21 of 66 fail, all on output placement (K.md). The Windows EC2
