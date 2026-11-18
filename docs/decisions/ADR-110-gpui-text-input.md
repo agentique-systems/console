@@ -1,7 +1,7 @@
 # ADR-110: Keep GPUI; close its text-input gaps with one small patch carried in `vendor/`
 
 Status: Recorded 2026-11-18 (D-10, spec §19.1), from Spike I (M0-22, merged 62bd19b); lead
-decision. Open for the human: the wording of §8.4 ("TSF on Windows"), see Consequences.
+decision; the human amended §8.4 accordingly the same day (spec v2.1 change 11).
 Spec: §5.5, §8.1, §8.3–§8.5, §15.1, §19.2 Spike I
 Evidence: `docs/progress/spikes/I.md` (EC2 Windows Server 2025 desktop runs 20261118-174839-69c4,
 -180420-53cf, -181212-6728)
@@ -50,6 +50,6 @@ UI Automation of an editable text field; a polite live region.
   cells, and drops `crates/console-ui/src/input/`'s byte encoding (§5.5, ADR-105).
 - Not measured: Narrator/NVDA speech, dictation (no microphone on EC2), handwriting; Linux and
   macOS input methods (M3/M4).
-- §8.4 says "IME composition with the platform's framework (TSF on Windows …)". IMM32 meets every
-  user-visible case run; whether the spec should say "the platform's input method framework" is
-  the human's decision.
+- §8.4 named TSF on Windows; IMM32 meets every user-visible case run, so the human amended §8.4
+  to "the platform's input method framework" (2026-11-18). A TSF text store is revisited only if
+  a real case needs what it adds (document-aware conversion, input scopes).
