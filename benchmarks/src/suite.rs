@@ -38,10 +38,31 @@ use crate::result::{
 /// by the benchmark code, never by product code.
 pub const SLOWDOWN_ENV: &str = "CONSOLE_BENCH_SLOWDOWN";
 
-/// Metrics that are measured and compared but not gated on this platform, with the spread
-/// that justifies it: `(platform directory, metric, note)`. Filled from the noise
-/// measurement in `docs/progress/bench.md`; a metric is added only with its measured spread.
-pub const NOT_GATED: &[(&str, &str, &str)] = &[];
+/// Metrics that are measured and compared but not gated on a platform, with the spread that
+/// justifies it: `(platform directory, metric, note)`. The rule: a metric whose gate value
+/// varies by 7 % or more (maximum minus minimum over the median) between three runs of an
+/// unchanged build on fresh reference builders is not gated, because the 10 % limit would then
+/// fail unchanged builds. The table is `docs/progress/bench.md`'s, spread for spread.
+pub const NOT_GATED: &[(&str, &str, &str)] = &[
+    ("linux-arm64", "M-04.host.console_share", "spread 7.6 % over 3 runs"),
+    ("linux-arm64", "M-04.host.pty_read_to_screen", "spread 10.1 % over 3 runs"),
+    ("linux-arm64", "M-04.ipc.ping.async", "spread 14.5 % over 3 runs"),
+    ("linux-arm64", "M-04.ipc.ping.blocking", "spread 8.3 % over 3 runs"),
+    ("linux-arm64", "M-05.bash", "spread 7.0 % over 3 runs"),
+    ("linux-arm64", "M-05.pwsh", "spread 20.6 % over 3 runs"),
+    ("linux-arm64", "M-07.ipc.connect", "spread 17.6 % over 3 runs"),
+    ("windows", "M-04.codec.decode.lines64k", "spread 9.8 % over 3 runs"),
+    ("windows", "M-04.codec.decode.screen50", "spread 8.3 % over 3 runs"),
+    ("windows", "M-04.codec.encode.lines64k", "spread 9.6 % over 3 runs"),
+    ("windows", "M-04.host.console_share", "spread 20.2 % over 3 runs"),
+    ("windows", "M-04.host.input_to_pty_written", "spread 20.6 % over 3 runs"),
+    ("windows", "M-04.host.pty_read_to_screen", "spread 12.9 % over 3 runs"),
+    ("windows", "M-05.pwsh", "spread 24.8 % over 3 runs"),
+    ("windows", "M-07.ipc.connect", "spread 7.4 % over 3 runs"),
+    ("windows", "vt.throughput.plain", "spread 19.4 % over 3 runs"),
+    ("windows", "vt.throughput.sgr", "spread 12.7 % over 3 runs"),
+    ("windows", "vt.throughput.tui", "spread 12.9 % over 3 runs"),
+];
 
 /// How long one bench target may run before it ends itself with a failure.
 const TIME_BOX: Duration = Duration::from_secs(20 * 60);
