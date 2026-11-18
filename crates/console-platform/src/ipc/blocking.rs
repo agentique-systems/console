@@ -110,7 +110,7 @@ impl<R: Read> FrameReader<R> {
     /// * [`IpcError::Closed`] — the peer closed the connection inside a frame.
     /// * [`IpcError::Frame`] — the frame exceeds the codec's limit or is not a valid message.
     ///
-    /// Every error is fatal for the connection: the caller must drop it (ADR-010).
+    /// Every error is fatal for the connection: the caller must drop it (ADR-107).
     pub fn read<M: Message + Default>(&mut self) -> Result<Option<M>, IpcError> {
         loop {
             let held = self.buf.len();

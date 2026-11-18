@@ -432,7 +432,7 @@ fn close_without_a_draining_reader(which: Which, api: &ConptyApi) {
         Which::Inbox => assert!(
             !returned_undrained,
             "in-box ClosePseudoConsole on this Windows build is expected to block until the \
-             output is drained; if it no longer does, update ADR-015"
+             output is drained; if it no longer does, update ADR-111"
         ),
     }
     drop(session);

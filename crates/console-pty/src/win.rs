@@ -1,5 +1,5 @@
 //! Windows implementation of the PTY adapter: a ConPTY session (pinned build by default) in a
-//! per-session Job Object (spec §6.6 "Windows native", §11.2, ADR-015).
+//! per-session Job Object (spec §6.6 "Windows native", §11.2, ADR-111).
 
 use std::io::{self, Read, Write};
 use std::os::windows::io::{AsHandle, BorrowedHandle};
@@ -59,7 +59,7 @@ pub(crate) fn native_default() -> Result<PtyBackend, PtyError> {
 }
 
 /// Loads the pinned pair from the first of `candidates` that holds it. There is no fallback:
-/// without the pair this is an error, never the in-box build (spec §5.3 MUST 1, ADR-015).
+/// without the pair this is an error, never the in-box build (spec §5.3 MUST 1, ADR-111).
 fn pinned_from(candidates: &[PathBuf]) -> Result<PtyBackend, PtyError> {
     for dir in candidates {
         if dir.join(pin::DLL_NAME).is_file() {

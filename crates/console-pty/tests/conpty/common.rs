@@ -27,7 +27,7 @@ pub const TIMEOUT: Duration = Duration::from_secs(15);
 /// The two ConPTY builds every measurement runs against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Which {
-    /// The pinned side-by-side pair (ADR-015).
+    /// The pinned side-by-side pair (ADR-111).
     Pinned,
     /// Whatever ships with this Windows build.
     Inbox,
@@ -84,7 +84,7 @@ pub fn pinned_dir() -> Option<PathBuf> {
 
 /// The Windows builds whose in-box console host the recorded in-box findings were measured
 /// on: Windows 10 2004 to 22H2 share one `conhost.exe` (file version 10.0.19041.x; measured
-/// on build 19045, ADR-015).
+/// on build 19045, ADR-111).
 pub const INBOX_MEASURED_BUILDS: std::ops::RangeInclusive<u32> = 19_041..=19_045;
 
 /// Extracts the build number from the output of `cmd /c ver`, for example
@@ -113,7 +113,7 @@ pub fn os_build() -> Option<u32> {
     })
 }
 
-/// Whether the in-box findings recorded in ADR-015 are expected to hold on Windows `build`.
+/// Whether the in-box findings recorded in ADR-111 are expected to hold on Windows `build`.
 pub fn inbox_findings_hold_on(build: Option<u32>) -> bool {
     build.is_some_and(|build| INBOX_MEASURED_BUILDS.contains(&build))
 }
@@ -128,7 +128,7 @@ pub fn inbox_findings_apply(what: &str) -> bool {
     }
     let thread = std::thread::current();
     eprintln!(
-        "SKIP {}: {what} was measured for the in-box ConPTY of Windows builds {}..={}; this is          build {}. The measurement is recorded but not asserted. Re-measure and extend ADR-015.",
+        "SKIP {}: {what} was measured for the in-box ConPTY of Windows builds {}..={}; this is          build {}. The measurement is recorded but not asserted. Re-measure and extend ADR-111.",
         thread.name().unwrap_or("<unnamed test>"),
         INBOX_MEASURED_BUILDS.start(),
         INBOX_MEASURED_BUILDS.end(),
