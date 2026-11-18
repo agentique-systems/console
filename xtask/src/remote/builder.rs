@@ -522,6 +522,21 @@ pub fn terminate(ctx: &Ctx, ids: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Retires a builder: tags it `ConsoleReuse=no`, so that no later run takes it (it then powers
+/// itself off when idle, or `sweep` ends it). For a builder whose disk is nearly full: the
+/// builder frees no space of its own (SYSTEM never deletes what a run could write).
+pub fn retire(ctx: &Ctx, id: &str) -> anyhow::Result<()> {
+    let tag = format!("Key={},Value=no", tags::REUSE_KEY);
+    ctx.aws.json(["ec2", "create-tags", "--resources", id, "--tags", &tag])?;
+    Ok(())
+}
+
+/// Whether a job's output reports its builder's disk as nearly full (see
+/// [`scripts::BUILDER_FULL`]).
+pub fn reports_full(output: &str) -> bool {
+    output.lines().any(|line| line.trim_start().starts_with(scripts::BUILDER_FULL))
+}
+
 /// Sends `script` through SSM; returns the command ID.
 pub fn send(
     ctx: &Ctx,
@@ -1034,6 +1049,16 @@ mod tests {
         );
         assert!(b.desktop);
         assert_eq!(b.expires_at, Some(b.launched_at + 3 * 3600));
+    }
+
+    #[test]
+    fn a_job_that_reports_a_nearly_full_disk_retires_its_builder() {
+        let full = format!(
+            "== cargo exited with 0\n{} 12.3 GiB free, less than 30 GiB\n",
+            scripts::BUILDER_FULL
+        );
+        assert!(reports_full(&full));
+        assert!(!reports_full("== cargo exited with 0\nnote: builder full of tests\n"));
     }
 
     #[test]
