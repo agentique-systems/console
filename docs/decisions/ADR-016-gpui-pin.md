@@ -1,7 +1,8 @@
 # ADR-016: GPUI is pinned to the upstream Zed release v1.28.1 by git revision
 
 Status: Accepted (2026-11-14); build cost and toolchain compatibility to be confirmed by WP M0-07
-Spec: §7.1, §7.5, §12.1, §13.2 "pinned GPUI"
+Spec: §8.1 (GPUI, pinned revision, minimal patch), §8.5 (AccessKit), §12.2 (supply chain: pinned GPUI), §19.1 D-10
+Validation of D-10 (text input, IME, AltGr, accessibility gaps) is Spike I: **pending** (needs an EC2 Windows desktop session).
 
 ## Context
 
@@ -30,7 +31,7 @@ The rev changes only through a lead-applied contract change with smoke tests.
 
 ## Rejected
 
-- crates.io `gpui` 0.2.2: no AccessKit (release-blocking per spec §7.5), stale API.
+- crates.io `gpui` 0.2.2: no AccessKit (required by spec §8.5), stale API.
 - `gpui-pre`: no clone cost, but a third-party publisher and snapshots of `main`, not a release.
 - `gpui-ce`: a fork that is intentionally diverging; not "upstream".
 

@@ -1,6 +1,6 @@
 # ADR-019: Unix runtime directory for the local endpoint — never under a world-writable parent
 
-Status: Accepted (2026-11-14) · Spec: §6.5 transport table, §10.1 "Runtime (sockets, locks)", §13.2 "IPC"
+Status: Accepted (2026-11-14) · Spec: §7.1 transport table, §10.1 "Runtime" row, §6.3 (session host endpoints), §12.2 "IPC"
 
 ## Context
 
@@ -31,3 +31,6 @@ remove a long-running daemon's socket.
 
 - No Console runtime file lives under a world-writable directory.
 - Unverified on this machine (no macOS or Linux host): pending CI.
+- The `$XDG_STATE_HOME/console/run/` fallback is an addition the spec (§7.1, §10.1) is silent on.
+  Session hosts register under `<runtime>/hosts/<channel>` in the same directory (spec §6.3;
+  `docs/progress/spikes/H.md`).
