@@ -797,8 +797,19 @@ fn a_copy_swapped_in_after_the_check_is_not_what_runs() -> Result<()> {
 
     // The next start sees the swapped-in copy and refuses it.
     let next = sandbox.start(&plan, &host, Answer::FollowGate)?;
-    assert!(next.verdict.is_err());
-    assert!(next.channel.is_empty());
+    assert_eq!(
+        next.verdict,
+        Err(VerifyError::SizeMismatch {
+            expected: ECHO_HOST.len() as u64,
+            actual: HIJACK.len() as u64
+        })
+    );
+    // Not executed: the command ended with "no go". What arrived after the gate decided is at
+    // most the rest of the file's own bytes (how many arrive before the gate answers depends on
+    // how the pipe chunks the script's output); the output of the program would not be a
+    // suffix of the file.
+    assert_eq!(next.code, Some(EXIT_NO_GO));
+    assert!(HIJACK.ends_with(&next.channel), "{:?}", String::from_utf8_lossy(&next.channel));
     Ok(())
 }
 

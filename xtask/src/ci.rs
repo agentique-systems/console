@@ -1,8 +1,11 @@
 //! `cargo xtask ci`: the integration gate, in Rust, the same on Windows, Linux, and macOS
-//! (spec §11.4 "Automation in Rust" and "CI", §11.1 rule 2, §13.2 "Supply chain", F-047).
+//! (spec §11.4 "Automation in Rust" and "CI", §13.5 "CI", §11.1 rule 2, §13.2 "Supply chain",
+//! F-047).
 //!
-//! Steps, in this order: `fmt` → `clippy` → `nextest` → `deny` → `hygiene`. The gate stops at
-//! the first step that fails and exits with that step's exit code.
+//! Steps, in this order: `fmt` → `hygiene` → `clippy` → `nextest` → `check` (one compile check
+//! per §13.5 target) → `deny`. Every step runs even when an earlier one failed; the summary
+//! lists each step as ok, FAILED, or skipped (with the reason), and the process exits with the
+//! exit code of the first step that failed.
 //!
 //! Windows note: while the gate runs, this program is `target/debug/xtask.exe`, and Windows
 //! cannot replace a running executable. No step relinks it, because cargo builds a package's
@@ -12,7 +15,7 @@
 
 use std::ffi::OsString;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -21,6 +24,17 @@ use crate::hygiene;
 /// The GPUI crates. They are not workspace default members (they are heavy to build), so the
 /// gate checks them only with `--gui` or an explicit `-p`.
 const GUI_PACKAGES: &[&str] = &["console-ui", "console"];
+
+/// The compile-check targets of spec §13.5 that the product's own crates build for (the two
+/// musl targets are for the WSL agent crate, which does not exist yet).
+const TARGETS: &[&str] = &[
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+];
 
 /// Exit code used when a step's command cannot be started at all.
 const CANNOT_RUN: i32 = 127;
@@ -36,37 +50,94 @@ pub struct Args {
     #[arg(long)]
     gui: bool,
 
-    /// Skip a step (repeatable).
+    /// Skip a step (repeatable). `check` skips every target compile check.
     #[arg(long, value_enum, value_name = "STEP")]
     skip: Vec<Step>,
 }
 
-/// One step of the gate.
+/// One kind of step of the gate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum Step {
     /// `cargo fmt --all --check`.
     Fmt,
+    /// The repository hygiene rules of `cargo xtask hygiene`.
+    Hygiene,
     /// `cargo clippy --all-targets -- -D warnings`.
     Clippy,
     /// `cargo nextest run --profile ci`.
     Nextest,
+    /// `cargo check --target <target>` for each spec §13.5 target the host can check.
+    Check,
     /// `cargo deny check licenses advisories bans sources` (spec §13.2 "Supply chain").
     Deny,
-    /// The repository hygiene rules of `cargo xtask hygiene`.
-    Hygiene,
 }
 
 impl Step {
-    /// Every step, in execution order.
-    const ALL: [Step; 5] = [Step::Fmt, Step::Clippy, Step::Nextest, Step::Deny, Step::Hygiene];
+    /// Every kind of step, in execution order.
+    const ALL: [Step; 6] =
+        [Step::Fmt, Step::Hygiene, Step::Clippy, Step::Nextest, Step::Check, Step::Deny];
 
     fn name(self) -> &'static str {
         match self {
             Step::Fmt => "fmt",
+            Step::Hygiene => "hygiene",
             Step::Clippy => "clippy",
             Step::Nextest => "nextest",
+            Step::Check => "check",
             Step::Deny => "deny",
-            Step::Hygiene => "hygiene",
+        }
+    }
+}
+
+/// What the host can build for: its own target triple and the §13.5 targets whose standard
+/// library is installed.
+#[derive(Debug, Clone, Default)]
+struct Toolchain {
+    host: String,
+    installed: Vec<String>,
+}
+
+impl Toolchain {
+    /// Asks `rustc` for its host triple and, for each candidate target, whether its standard
+    /// library directory exists in the sysroot. A missing `rustc` yields an empty toolchain,
+    /// so every compile check is skipped with a reason.
+    fn probe(root: &Path) -> Toolchain {
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| OsString::from("rustc"));
+        let output = |args: &[&str]| {
+            let out = Command::new(&rustc).args(args).current_dir(root).output().ok()?;
+            out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+        };
+        let host = output(&["-vV"])
+            .and_then(|text| {
+                text.lines().find_map(|line| line.strip_prefix("host: ").map(str::to_string))
+            })
+            .unwrap_or_default();
+        let installed = TARGETS
+            .iter()
+            .filter(|target| {
+                output(&["--print", "target-libdir", "--target", target])
+                    .is_some_and(|dir| Path::new(dir.trim()).is_dir())
+            })
+            .map(|target| (*target).to_string())
+            .collect();
+        Toolchain { host, installed }
+    }
+
+    /// Why this host cannot compile-check `target`, or `None` when it can.
+    fn skip_reason(&self, target: &str) -> Option<String> {
+        let host_is_windows = self.host.contains("windows");
+        if self.host.is_empty() {
+            Some("rustc did not report its host".to_string())
+        } else if target == self.host {
+            Some("the host target; clippy and the tests cover it".to_string())
+        } else if target.contains("windows") && !host_is_windows {
+            Some("needs the MSVC toolchain and Windows SDK of a Windows host".to_string())
+        } else if target.contains("apple") && host_is_windows {
+            Some("needs the Apple SDK, which a Windows host does not have".to_string())
+        } else if !self.installed.iter().any(|installed| installed == target) {
+            Some(format!("no standard library installed (rustup target add {target})"))
+        } else {
+            None
         }
     }
 }
@@ -78,12 +149,16 @@ enum Action {
     Cargo(Vec<String>),
     /// Runs the hygiene rules in this process.
     Hygiene,
+    /// Does not run; the reason is printed.
+    Skip(String),
 }
 
-/// A step that will run.
+/// A step of the plan.
 #[derive(Debug, PartialEq, Eq)]
 struct Planned {
     step: Step,
+    /// The name in the summary: the step name, plus the target for a compile check.
+    label: String,
     action: Action,
 }
 
@@ -93,11 +168,13 @@ impl Planned {
         match &self.action {
             Action::Cargo(args) => format!("cargo {}", args.join(" ")),
             Action::Hygiene => "cargo xtask hygiene".to_string(),
+            Action::Skip(reason) => format!("skipped: {reason}"),
         }
     }
 }
 
-/// The `-p` arguments for clippy and nextest. Empty means the workspace default members.
+/// The `-p` arguments for clippy, nextest, and the compile checks. Empty means the workspace
+/// default members.
 fn scope(args: &Args) -> Vec<String> {
     let mut packages: Vec<&str> = args.packages.iter().map(String::as_str).collect();
     if args.gui {
@@ -110,8 +187,9 @@ fn scope(args: &Args) -> Vec<String> {
     packages.into_iter().flat_map(|package| ["-p".to_string(), package.to_string()]).collect()
 }
 
-/// The steps to run, in order, without the skipped ones.
-fn plan(args: &Args) -> Vec<Planned> {
+/// The steps to run, in order, without the skipped ones. A compile check the host cannot do is
+/// kept in the plan as a skip with its reason.
+fn plan(args: &Args, toolchain: &Toolchain) -> Vec<Planned> {
     let scope = scope(args);
     let cargo = |head: &[&str], scoped: bool, tail: &[&str]| {
         let scope = if scoped { scope.as_slice() } else { &[] };
@@ -122,26 +200,35 @@ fn plan(args: &Args) -> Vec<Planned> {
             .chain(tail.iter().copied());
         Action::Cargo(words.map(str::to_string).collect())
     };
+    let one =
+        |step: Step, action: Action| vec![Planned { step, label: step.name().to_string(), action }];
     Step::ALL
         .into_iter()
         .filter(|step| !args.skip.contains(step))
-        .map(|step| {
-            let action = match step {
-                Step::Fmt => cargo(&["fmt", "--all", "--check"], false, &[]),
-                Step::Clippy => {
-                    cargo(&["clippy"], true, &["--all-targets", "--", "-D", "warnings"])
-                }
-                Step::Nextest => {
-                    cargo(&["nextest", "run"], true, &["--profile", "ci", "--no-tests=warn"])
-                }
-                Step::Deny => {
-                    // `sources` enforces the pinned GPUI git source (spec §13.2, ADR-016).
-                    let checks = ["deny", "check", "licenses", "advisories", "bans", "sources"];
-                    cargo(&checks, false, &[])
-                }
-                Step::Hygiene => Action::Hygiene,
-            };
-            Planned { step, action }
+        .flat_map(|step| match step {
+            Step::Fmt => one(step, cargo(&["fmt", "--all", "--check"], false, &[])),
+            Step::Hygiene => one(step, Action::Hygiene),
+            Step::Clippy => {
+                one(step, cargo(&["clippy"], true, &["--all-targets", "--", "-D", "warnings"]))
+            }
+            Step::Nextest => {
+                one(step, cargo(&["nextest", "run"], true, &["--profile", "ci", "--no-tests=warn"]))
+            }
+            Step::Check => TARGETS
+                .iter()
+                .map(|target| {
+                    let action = match toolchain.skip_reason(target) {
+                        Some(reason) => Action::Skip(reason),
+                        None => cargo(&["check"], true, &["--target", target]),
+                    };
+                    Planned { step, label: format!("check {target}"), action }
+                })
+                .collect(),
+            Step::Deny => {
+                // `sources` enforces the pinned GPUI git source (spec §13.2, ADR-016).
+                let checks = ["deny", "check", "licenses", "advisories", "bans", "sources"];
+                one(step, cargo(&checks, false, &[]))
+            }
         })
         .collect()
 }
@@ -161,6 +248,7 @@ impl Runner for CargoRunner {
     fn run(&mut self, planned: &Planned) -> i32 {
         match &planned.action {
             Action::Hygiene => hygiene::run_step(),
+            Action::Skip(_) => 0,
             Action::Cargo(args) => {
                 match Command::new(&self.cargo).args(args).current_dir(&self.root).status() {
                     // No exit code means the process was killed by a signal.
@@ -175,19 +263,31 @@ impl Runner for CargoRunner {
     }
 }
 
-/// The result of a step that ran.
+/// How a planned step ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    Passed,
+    Failed(i32),
+    Skipped(String),
+}
+
+/// The result of a planned step.
 #[derive(Debug)]
 struct StepResult {
     step: Step,
-    code: i32,
+    label: String,
+    verdict: Verdict,
     elapsed: Duration,
 }
 
 impl StepResult {
-    fn verdict(&self) -> String {
-        match self.code {
-            0 => "ok".to_string(),
-            code => format!("FAILED (exit code {code})"),
+    fn describe(&self) -> String {
+        match &self.verdict {
+            Verdict::Passed => format!("ok in {}", seconds(self.elapsed)),
+            Verdict::Failed(code) => {
+                format!("FAILED (exit code {code}) in {}", seconds(self.elapsed))
+            }
+            Verdict::Skipped(reason) => format!("skipped ({reason})"),
         }
     }
 }
@@ -195,49 +295,50 @@ impl StepResult {
 /// The result of the whole gate.
 #[derive(Debug)]
 struct Outcome {
-    /// Steps that ran, in order. Only the last one can have failed.
+    /// One result per planned step, in order.
     results: Vec<StepResult>,
-    /// Planned steps that did not run because an earlier step failed.
-    not_run: Vec<Step>,
 }
 
 impl Outcome {
-    /// The step that failed, if any.
-    fn failure(&self) -> Option<&StepResult> {
-        self.results.iter().find(|result| result.code != 0)
+    /// The first step that failed, if any, with its exit code.
+    fn failure(&self) -> Option<(&StepResult, i32)> {
+        self.results.iter().find_map(|result| match result.verdict {
+            Verdict::Failed(code) => Some((result, code)),
+            _ => None,
+        })
     }
 
-    /// The exit code of the gate: the failing step's, or 0.
+    /// The exit code of the gate: the first failing step's, or 0.
     fn exit_code(&self) -> i32 {
-        self.failure().map_or(0, |result| result.code)
+        self.failure().map_or(0, |(_, code)| code)
     }
 }
 
-/// Runs the planned steps in order and stops at the first failure. Prints one line per step
-/// with its duration.
+/// Runs every planned step in order, whatever happens to the earlier ones. Prints one line per
+/// step.
 fn execute(plan: &[Planned], runner: &mut dyn Runner, out: &mut dyn Write) -> io::Result<Outcome> {
     let mut results = Vec::new();
-    let mut steps = plan.iter();
-    for planned in steps.by_ref() {
-        writeln!(out, "\n=== ci: {}: {} ===", planned.step.name(), planned.command_line())?;
+    for planned in plan {
+        writeln!(out, "\n=== ci: {}: {} ===", planned.label, planned.command_line())?;
         out.flush()?;
         let started = Instant::now();
-        let code = runner.run(planned);
-        let result = StepResult { step: planned.step, code, elapsed: started.elapsed() };
-        writeln!(
-            out,
-            "ci: {}: {} in {}",
-            result.step.name(),
-            result.verdict(),
-            seconds(result.elapsed)
-        )?;
+        let verdict = match &planned.action {
+            Action::Skip(reason) => Verdict::Skipped(reason.clone()),
+            _ => match runner.run(planned) {
+                0 => Verdict::Passed,
+                code => Verdict::Failed(code),
+            },
+        };
+        let result = StepResult {
+            step: planned.step,
+            label: planned.label.clone(),
+            verdict,
+            elapsed: started.elapsed(),
+        };
+        writeln!(out, "ci: {}: {}", result.label, result.describe())?;
         results.push(result);
-        if code != 0 {
-            break;
-        }
     }
-    let not_run = steps.map(|planned| planned.step).collect();
-    Ok(Outcome { results, not_run })
+    Ok(Outcome { results })
 }
 
 fn seconds(duration: Duration) -> String {
@@ -252,37 +353,48 @@ fn write_summary(
     out: &mut dyn Write,
 ) -> io::Result<()> {
     writeln!(out, "\nci summary:")?;
+    let width = outcome.results.iter().map(|result| result.label.len()).max().unwrap_or(0);
     for step in Step::ALL {
-        let name = step.name();
-        if let Some(result) = outcome.results.iter().find(|result| result.step == step) {
-            writeln!(out, "  {name:<8} {} in {}", result.verdict(), seconds(result.elapsed))?;
-        } else if outcome.not_run.contains(&step) {
-            writeln!(out, "  {name:<8} not run")?;
-        } else if skipped.contains(&step) {
-            writeln!(out, "  {name:<8} skipped (--skip {name})")?;
+        let mut any = false;
+        for result in outcome.results.iter().filter(|result| result.step == step) {
+            writeln!(out, "  {:<width$} {}", result.label, result.describe())?;
+            any = true;
+        }
+        if !any && skipped.contains(&step) {
+            let name = step.name();
+            writeln!(out, "  {name:<width$} skipped (--skip {name})")?;
         }
     }
-    match outcome.failure() {
-        Some(failed) => writeln!(
+    let failed: Vec<&str> = outcome
+        .results
+        .iter()
+        .filter(|result| matches!(result.verdict, Verdict::Failed(_)))
+        .map(|result| result.label.as_str())
+        .collect();
+    if failed.is_empty() {
+        writeln!(out, "ci: passed in {}", seconds(total))
+    } else {
+        writeln!(
             out,
-            "ci: FAILED at {} (exit code {}) after {}",
-            failed.step.name(),
-            failed.code,
+            "ci: FAILED: {} (exit code {}) after {}",
+            failed.join(", "),
+            outcome.exit_code(),
             seconds(total)
-        ),
-        None => writeln!(out, "ci: passed in {}", seconds(total)),
+        )
     }
 }
 
-/// Runs `cargo xtask ci`. When a step fails the process exits with that step's exit code.
+/// Runs `cargo xtask ci`. When a step fails the process exits with the first failing step's
+/// exit code, after every step has run.
 pub fn run(args: Args) -> anyhow::Result<()> {
-    let plan = plan(&args);
-    let mut runner = CargoRunner { cargo: hygiene::cargo(), root: hygiene::workspace_root() };
+    let root = hygiene::workspace_root();
+    let plan = plan(&args, &Toolchain::probe(&root));
+    let mut runner = CargoRunner { cargo: hygiene::cargo(), root };
     let mut out = io::stdout();
     let started = Instant::now();
     let outcome = execute(&plan, &mut runner, &mut out)?;
     write_summary(&outcome, &args.skip, started.elapsed(), &mut out)?;
-    if let Some(failed) = outcome.failure() {
+    if let Some((failed, _)) = outcome.failure() {
         if matches!(failed.step, Step::Nextest | Step::Deny) {
             eprintln!("ci: if cargo reported `no such command`, run `cargo xtask bootstrap` first");
         }
@@ -309,61 +421,148 @@ mod tests {
         Cli::try_parse_from(["ci"].into_iter().chain(argv.iter().copied())).map(|cli| cli.args)
     }
 
-    fn command_lines(args: &Args) -> Vec<String> {
-        plan(args).iter().map(Planned::command_line).collect()
+    fn toolchain(host: &str, installed: &[&str]) -> Toolchain {
+        Toolchain {
+            host: host.to_string(),
+            installed: installed.iter().map(|target| (*target).to_string()).collect(),
+        }
     }
 
-    /// A step runner that returns scripted exit codes and records what it was asked to run.
+    /// A Linux arm64 builder: both Linux targets and one Apple target installed.
+    fn linux_arm64() -> Toolchain {
+        toolchain(
+            "aarch64-unknown-linux-gnu",
+            &["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", "aarch64-apple-darwin"],
+        )
+    }
+
+    /// A Windows x64 host with the ARM64 Windows target and the toolchain file's targets.
+    fn windows_x64() -> Toolchain {
+        toolchain(
+            "x86_64-pc-windows-msvc",
+            &[
+                "x86_64-pc-windows-msvc",
+                "aarch64-pc-windows-msvc",
+                "x86_64-unknown-linux-gnu",
+                "aarch64-apple-darwin",
+            ],
+        )
+    }
+
+    /// `label: command` for every planned step.
+    fn lines(args: &Args, toolchain: &Toolchain) -> Vec<String> {
+        plan(args, toolchain)
+            .iter()
+            .map(|planned| format!("{}: {}", planned.label, planned.command_line()))
+            .collect()
+    }
+
+    /// A step runner that returns scripted exit codes per step label and records what it ran.
     struct FakeRunner {
-        fail: Vec<(Step, i32)>,
-        ran: Vec<Step>,
+        fail: Vec<(&'static str, i32)>,
+        ran: Vec<String>,
     }
 
     impl Runner for FakeRunner {
         fn run(&mut self, planned: &Planned) -> i32 {
-            self.ran.push(planned.step);
-            self.fail.iter().find(|(step, _)| *step == planned.step).map_or(0, |&(_, code)| code)
+            self.ran.push(planned.label.clone());
+            self.fail.iter().find(|(label, _)| *label == planned.label).map_or(0, |&(_, c)| c)
         }
     }
 
-    fn run_with(fail: &[(Step, i32)], args: &Args) -> (FakeRunner, Outcome, String) {
+    fn run_with(
+        fail: &[(&'static str, i32)],
+        args: &Args,
+        toolchain: &Toolchain,
+    ) -> (FakeRunner, Outcome, String) {
         let mut runner = FakeRunner { fail: fail.to_vec(), ran: Vec::new() };
         let mut out = Vec::new();
-        let outcome =
-            execute(&plan(args), &mut runner, &mut out).expect("writing to a Vec cannot fail");
+        let outcome = execute(&plan(args, toolchain), &mut runner, &mut out)
+            .expect("writing to a Vec cannot fail");
         write_summary(&outcome, &args.skip, Duration::from_secs(2), &mut out)
             .expect("writing to a Vec cannot fail");
         (runner, outcome, String::from_utf8(out).expect("the output is UTF-8"))
     }
 
     #[test]
-    fn the_default_gate_runs_the_five_steps_on_the_default_members() {
+    fn the_default_gate_is_the_common_gates_in_order() {
+        let lines = lines(&Args::default(), &linux_arm64());
         assert_eq!(
-            command_lines(&Args::default()),
+            lines[..4],
             [
-                "cargo fmt --all --check",
-                "cargo clippy --all-targets -- -D warnings",
-                "cargo nextest run --profile ci --no-tests=warn",
-                "cargo deny check licenses advisories bans sources",
-                "cargo xtask hygiene",
+                "fmt: cargo fmt --all --check",
+                "hygiene: cargo xtask hygiene",
+                "clippy: cargo clippy --all-targets -- -D warnings",
+                "nextest: cargo nextest run --profile ci --no-tests=warn",
             ]
+        );
+        assert_eq!(
+            lines.last().map(String::as_str),
+            Some("deny: cargo deny check licenses advisories bans sources")
+        );
+        let checks = lines.iter().filter(|line| line.starts_with("check ")).count();
+        assert_eq!(checks, TARGETS.len(), "one compile check line per target: {lines:?}");
+        assert!(
+            lines.contains(
+                &"check x86_64-unknown-linux-gnu: cargo check --target x86_64-unknown-linux-gnu"
+                    .to_string()
+            )
+        );
+        assert!(lines.contains(
+            &"check aarch64-apple-darwin: cargo check --target aarch64-apple-darwin".to_string()
+        ));
+    }
+
+    #[test]
+    fn targets_the_host_cannot_check_are_skipped_with_a_reason() {
+        let lines = lines(&Args::default(), &linux_arm64());
+        let find = |target: &str| {
+            lines.iter().find(|l| l.starts_with(&format!("check {target}: "))).expect("a line")
+        };
+        assert!(find("aarch64-unknown-linux-gnu").contains("skipped: the host target"));
+        assert!(find("x86_64-pc-windows-msvc").contains("skipped: needs the MSVC toolchain"));
+        assert!(find("aarch64-pc-windows-msvc").contains("skipped: needs the MSVC toolchain"));
+        assert!(find("x86_64-apple-darwin").contains(
+            "skipped: no standard library installed (rustup target add x86_64-apple-darwin)"
+        ));
+    }
+
+    #[test]
+    fn a_windows_host_checks_the_other_windows_target_and_skips_apple_targets() {
+        let toolchain = windows_x64();
+        assert_eq!(toolchain.skip_reason("aarch64-pc-windows-msvc"), None);
+        assert_eq!(toolchain.skip_reason("x86_64-unknown-linux-gnu"), None);
+        assert!(
+            toolchain.skip_reason("aarch64-apple-darwin").is_some_and(|r| r.contains("Apple SDK"))
+        );
+        assert!(
+            toolchain
+                .skip_reason("x86_64-pc-windows-msvc")
+                .is_some_and(|r| r.contains("host target"))
         );
     }
 
     #[test]
-    fn packages_scope_clippy_and_nextest_only() {
+    fn an_unknown_host_skips_every_compile_check() {
+        let none = Toolchain::default();
+        for target in TARGETS {
+            assert!(none.skip_reason(target).is_some(), "{target}");
+        }
+    }
+
+    #[test]
+    fn packages_scope_clippy_nextest_and_checks_only() {
         let args = parse(&["-p", "console-domain", "--package", "console-protocol"])
             .expect("valid arguments");
-        assert_eq!(
-            command_lines(&args),
-            [
-                "cargo fmt --all --check",
-                "cargo clippy -p console-domain -p console-protocol --all-targets -- -D warnings",
-                "cargo nextest run -p console-domain -p console-protocol --profile ci --no-tests=warn",
-                "cargo deny check licenses advisories bans sources",
-                "cargo xtask hygiene",
-            ]
-        );
+        let lines = lines(&args, &linux_arm64());
+        for expected in [
+            "clippy: cargo clippy -p console-domain -p console-protocol --all-targets -- -D warnings",
+            "nextest: cargo nextest run -p console-domain -p console-protocol --profile ci --no-tests=warn",
+            "check x86_64-unknown-linux-gnu: cargo check -p console-domain -p console-protocol --target x86_64-unknown-linux-gnu",
+            "fmt: cargo fmt --all --check",
+        ] {
+            assert!(lines.iter().any(|line| line == expected), "{expected}\n{lines:#?}");
+        }
     }
 
     #[test]
@@ -375,16 +574,18 @@ mod tests {
             parse(&["-p", "console", "-p", "console-client", "--gui"]).expect("valid arguments");
         assert_eq!(scope(&args), ["-p", "console", "-p", "console-client", "-p", "console-ui"]);
         assert!(
-            command_lines(&args)[1]
-                .starts_with("cargo clippy -p console -p console-client -p console-ui ")
+            lines(&args, &linux_arm64())[2]
+                .starts_with("clippy: cargo clippy -p console -p console-client -p console-ui ")
         );
     }
 
     #[test]
     fn skip_removes_steps_and_keeps_the_order() {
-        let args = parse(&["--skip", "deny", "--skip", "fmt"]).expect("valid arguments");
-        let steps: Vec<Step> = plan(&args).iter().map(|planned| planned.step).collect();
-        assert_eq!(steps, [Step::Clippy, Step::Nextest, Step::Hygiene]);
+        let args = parse(&["--skip", "deny", "--skip", "fmt", "--skip", "check"])
+            .expect("valid arguments");
+        let steps: Vec<Step> =
+            plan(&args, &linux_arm64()).iter().map(|planned| planned.step).collect();
+        assert_eq!(steps, [Step::Hygiene, Step::Clippy, Step::Nextest]);
     }
 
     #[test]
@@ -395,47 +596,62 @@ mod tests {
     }
 
     #[test]
-    fn a_passing_gate_runs_every_step_and_exits_zero() {
-        let (runner, outcome, text) = run_with(&[], &Args::default());
-        assert_eq!(runner.ran, Step::ALL);
+    fn a_passing_gate_runs_every_runnable_step_and_exits_zero() {
+        let (runner, outcome, text) = run_with(&[], &Args::default(), &linux_arm64());
+        assert_eq!(
+            runner.ran,
+            [
+                "fmt",
+                "hygiene",
+                "clippy",
+                "nextest",
+                "check x86_64-unknown-linux-gnu",
+                "check aarch64-apple-darwin",
+                "deny"
+            ]
+        );
         assert_eq!(outcome.exit_code(), 0);
-        assert!(outcome.not_run.is_empty());
-        for step in Step::ALL {
-            assert!(text.contains(&format!("ci: {}: ok in ", step.name())), "{text}");
-        }
+        assert!(
+            text.contains("ci: check aarch64-unknown-linux-gnu: skipped (the host target"),
+            "{text}"
+        );
         assert!(text.ends_with("ci: passed in 2.0s\n"), "{text}");
     }
 
     #[test]
-    fn the_gate_stops_at_the_first_failing_step_with_its_exit_code() {
-        let (runner, outcome, text) =
-            run_with(&[(Step::Clippy, 101), (Step::Deny, 4)], &Args::default());
-        assert_eq!(runner.ran, [Step::Fmt, Step::Clippy], "later steps must not run");
-        assert_eq!(outcome.exit_code(), 101);
-        assert_eq!(outcome.not_run, [Step::Nextest, Step::Deny, Step::Hygiene]);
+    fn a_failing_step_does_not_stop_the_later_steps() {
+        let (runner, outcome, text) = run_with(
+            &[("clippy", 101), ("deny", 4), ("check aarch64-apple-darwin", 101)],
+            &Args::default(),
+            &linux_arm64(),
+        );
+        assert!(runner.ran.contains(&"nextest".to_string()), "later steps must run");
+        assert_eq!(runner.ran.last().map(String::as_str), Some("deny"));
+        assert_eq!(outcome.exit_code(), 101, "the first failure's code");
         assert!(text.contains("ci: fmt: ok in "), "{text}");
         assert!(text.contains("ci: clippy: FAILED (exit code 101) in "), "{text}");
+        assert!(text.contains("ci: deny: FAILED (exit code 4) in "), "{text}");
         assert!(
-            text.contains("  nextest  not run\n  deny     not run\n  hygiene  not run\n"),
+            text.ends_with(
+                "ci: FAILED: clippy, check aarch64-apple-darwin, deny (exit code 101) after 2.0s\n"
+            ),
             "{text}"
         );
-        assert!(text.ends_with("ci: FAILED at clippy (exit code 101) after 2.0s\n"), "{text}");
     }
 
     #[test]
     fn a_failure_in_the_last_step_fails_the_gate() {
-        let (runner, outcome, _) = run_with(&[(Step::Hygiene, 1)], &Args::default());
-        assert_eq!(runner.ran, Step::ALL);
+        let (_, outcome, _) = run_with(&[("deny", 1)], &Args::default(), &linux_arm64());
         assert_eq!(outcome.exit_code(), 1);
     }
 
     #[test]
     fn a_skipped_failing_step_does_not_fail_the_gate() {
         let args = parse(&["--skip", "nextest"]).expect("valid arguments");
-        let (runner, outcome, text) = run_with(&[(Step::Nextest, 100)], &args);
-        assert_eq!(runner.ran, [Step::Fmt, Step::Clippy, Step::Deny, Step::Hygiene]);
+        let (runner, outcome, text) = run_with(&[("nextest", 100)], &args, &linux_arm64());
+        assert!(!runner.ran.contains(&"nextest".to_string()));
         assert_eq!(outcome.exit_code(), 0);
-        assert!(text.contains("  nextest  skipped (--skip nextest)\n"), "{text}");
+        assert!(text.contains("skipped (--skip nextest)\n"), "{text}");
     }
 
     #[test]
@@ -444,7 +660,11 @@ mod tests {
             cargo: OsString::from("console-xtask-no-such-program"),
             root: hygiene::workspace_root(),
         };
-        let planned = Planned { step: Step::Fmt, action: Action::Cargo(vec!["fmt".to_string()]) };
+        let planned = Planned {
+            step: Step::Fmt,
+            label: "fmt".to_string(),
+            action: Action::Cargo(vec!["fmt".to_string()]),
+        };
         assert_eq!(runner.run(&planned), CANNOT_RUN);
     }
 }
