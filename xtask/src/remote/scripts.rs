@@ -2031,8 +2031,12 @@ Set-Content -Path 'C:\console\tasks\bake-build.ps1' -Value $buildScript -Encodin
 Start-RunnerTask 'console-bake-build' 'C:\console\tasks\bake-build.ps1' 100
 $position = 0
 $started = Get-Date
+$wrote = $null
 while ($true) {
-  $done = ($buildExit.Length -gt 0) -and ((Get-ScheduledTask -TaskName 'console-bake-build').State -ne 'Running')
+  # Done once the script wrote its status and its task ended, or 30 seconds after the status (a
+  # process the build left may keep the task listed as running; Stop-Runner ends it below).
+  if ($buildExit.Length -gt 0 -and -not $wrote) { $wrote = Get-Date }
+  $done = $wrote -and (((Get-ScheduledTask -TaskName 'console-bake-build').State -ne 'Running') -or ((Get-Date) - $wrote).TotalSeconds -gt 30)
   $bytes = Read-RunFile $buildLog $position
   $end = [Array]::LastIndexOf($bytes, [byte]10) + 1
   if ($done) { $end = $bytes.Length }
@@ -2208,13 +2212,17 @@ Note 'check: done'
 Set-Content -Path 'C:\console\tasks\check.ps1' -Value $checkScript -Encoding UTF8
 Start-RunnerTask 'console-run-check' 'C:\console\tasks\check.ps1' 10
 $deadline = (Get-Date).AddMinutes(5)
-while (-not ((Test-Path -LiteralPath "$checkDir\check.txt") -and (Select-String -LiteralPath "$checkDir\check.txt" -Pattern 'check: done' -SimpleMatch -Quiet)) -or (Get-ScheduledTask -TaskName 'console-run-check').State -eq 'Running') {
+while (-not ((Test-Path -LiteralPath "$checkDir\check.txt") -and (Select-String -LiteralPath "$checkDir\check.txt" -Pattern 'check: done' -SimpleMatch -Quiet))) {
   if ((Get-Date) -gt $deadline) {
     throw ('the console-runner check did not finish; task result 0x{0:X8}' -f (Get-ScheduledTaskInfo -TaskName 'console-run-check').LastTaskResult)
   }
   Start-Sleep -Seconds 2
 }
-Unregister-ScheduledTask -TaskName 'console-run-check' -Confirm:$false
+# The task's script is done; the process it left running may keep the task listed as running.
+# Stop-Runner removes the task below, after the control that the process outlived it.
+$deadline = (Get-Date).AddSeconds(30)
+while ((Get-ScheduledTask -TaskName 'console-run-check').State -eq 'Running' -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
+Write-Output ('check task: {0}' -f (Get-ScheduledTask -TaskName 'console-run-check').State)
 $report = @(Get-Content -Path "$checkDir\check.txt")
 $report
 function Test-Report([string]$Line, [string]$Failure) {
@@ -2255,7 +2263,8 @@ if ($leftover.Count -eq 0 -or -not ($report -match '^leftover process: \d+, hold
 Write-Output "control: $($leftover.Count) process(es) of console-runner outlived the check task, one holding a file"
 Stop-Runner
 if (@(Get-Process -IncludeUserName -ErrorAction SilentlyContinue | Where-Object { $_.UserName -like '*\console-runner' }).Count -gt 0) { throw 'processes of console-runner survived Stop-Runner' }
-Write-Output 'ok: no process of console-runner is left'
+if (Get-ScheduledTask -TaskName 'console-run-check' -ErrorAction SilentlyContinue) { throw 'the check task of console-runner survived Stop-Runner' }
+Write-Output 'ok: no process and no scheduled task of console-runner is left'
 if ($report -contains 'own task: registered') {
   if (Get-ScheduledTask -TaskName 'console-runner-own' -ErrorAction SilentlyContinue) { throw 'the scheduled task console-runner made survived Stop-Runner' }
   Write-Output 'ok: the scheduled task console-runner made is gone'
@@ -3151,8 +3160,9 @@ mod tests {
         let held = windows.find("Remove-Tree \"$checkDir\\held\"").unwrap();
         assert!(
             windows[..held].rfind("\nStop-Runner\n").unwrap()
-                > windows.find("Unregister-ScheduledTask -TaskName 'console-run-check'").unwrap()
+                > windows.find("Start-RunnerTask 'console-run-check'").unwrap()
         );
+        assert!(!windows.contains("Unregister-ScheduledTask -TaskName 'console-run-check'"));
         let linux = bake(Os::LinuxArm64, &toolchain(), &source());
         let built = linux.find("' build \"$bake\" 'xtask' 'vt'").unwrap();
         assert!(built < linux.find("\nstop_runner\n# The developer cache").unwrap());
