@@ -258,10 +258,15 @@ if ($asUser) {
   $fixed = Get-Content -LiteralPath 'C:\console\tasks\environment.json' -Raw -Encoding UTF8 | ConvertFrom-Json
   foreach ($name in @([Environment]::GetEnvironmentVariables().Keys)) { [Environment]::SetEnvironmentVariable($name, $null) }
   foreach ($property in $fixed.PSObject.Properties) { [Environment]::SetEnvironmentVariable($property.Name, [string]$property.Value) }
-  # What a new logon of the user would also have: its own Path entries (rustup adds its bin
-  # directory there), read by the user's own process from the user's own hive.
+  $machinePath = $env:Path
+}
+function Set-LogonPath {
+  # What a new terminal of the user has: the machine's Path, then the user's own entries (rustup
+  # adds its bin directory there), read from the user's own hive by the user's own process.
+  # Read again before every step, as the README tells the user to open a new terminal.
   $userPath = (Get-ItemProperty -LiteralPath 'HKCU:\Environment' -Name 'Path' -ErrorAction SilentlyContinue).Path
-  if ($userPath) { $env:Path = $env:Path + ';' + [Environment]::ExpandEnvironmentVariables($userPath) }
+  $env:Path = $machinePath
+  if ($userPath) { $env:Path = $machinePath + ';' + [Environment]::ExpandEnvironmentVariables($userPath) }
 }
 $system = "$env:SystemRoot\System32"
 $powershell = "$system\WindowsPowerShell\v1.0\powershell.exe"
@@ -306,6 +311,7 @@ try {
   foreach ($step in $steps) {
     $name = $step[0]
     $code = 1
+    if ($asUser) { Set-LogonPath }
     $log.WriteLine("== step $name")
     $script = Join-Path $runDir "$name.ps1"
     Set-Content -LiteralPath $script -Value ($preamble + $step[1]) -Encoding UTF8
