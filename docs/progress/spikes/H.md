@@ -16,9 +16,9 @@ build. macOS: compiles only (§13.1 rule 6).
 | Conversions | `convert.rs` | Emulator lines → `LogicalLine` segments of ≤ 16 KiB cut at cluster boundaries; screen changes → `ScreenUpdate` parts of ~64 KiB (`more`); control characters → U+FFFD. |
 | Input | `input.rs` | Text and pastes (sanitized, CR line ends across parts, bracketed when mode 2004 is on). Keys write only their text without Ctrl/Alt/Super; the key encoder moves into `console-terminal` in M1 (spec §5.5, D-05). |
 | Host endpoint, registry | `crates/console-platform/src/ipc/mod.rs`, `registry.rs` | `HostEndpoint` (`host-<32 hex of the kernel session>`) with `Listener::bind_host` and `connect_host`: the §7.1 named pipe (user-only DACL, first instance) or `0700` socket, with the same peer check as the daemon's endpoint. Registration files `<kernel session>.host` in `<runtime>/hosts/<channel>` (POSIX) or `<data>\hosts` (Windows), published atomically, removed on exit. `FrameReader::read_counted`: a frame with its wire length, so credit counts what was sent even for fields a build does not know. |
-| Daemon side | `apps/consoled/src/hosts/` | `Link` (sans I/O): answers `hello`, checks `status`, `ReliableReceiver`, output window, input credit and sequence; `HostConnection` (async); `spawn_host` (detached, `spawn_detached`); `discover` (the registry reader). The engine's and the host's tests use it as their daemon; consoled does not depend on the engine (§14.2). |
+| Daemon side | `apps/consoled/src/hosts/` | `Link` (sans I/O): answers `hello`, checks `status`, `ReliableReceiver`, output window, input credit and sequence; `HostConnection` (async); `spawn_host` (detached, `spawn_detached`); `discover` (the registry reader; it deletes a registration whose endpoint is not served). The engine's and the host's tests use it as their daemon; consoled does not depend on the engine (§14.2). |
 | Kernel environment | `crates/console-platform/src/procenv/mod.rs` | `session_environment` sets `CONSOLE_KERNEL_SESSION_ID` (§6.7), no longer v1's `CONSOLE_SESSION_ID`. |
-| Session host | `apps/console-host` | The process: binds its endpoint (first instance), registers, serves one daemon at a time (a new connection replaces the old), owns the kernel's PTY and containment (`console-pty`: ConPTY + Job Object; POSIX session and process group), reader/writer/waiter threads (no polling), stops reading the PTY when the engine takes no output, exits when the session ended and everything is acknowledged. `--foreground` for a debugger. No `cfg(windows)`/`cfg(unix)`. |
+| Session host | `apps/console-host` | The process: binds its endpoint (first instance), registers, serves one daemon of its channel at a time (a new connection replaces the old), owns the kernel's PTY and containment (`console-pty`: ConPTY + Job Object; POSIX session and process group), reader/writer/waiter/interrupter threads (no polling), stops reading the PTY when the engine takes no output, ends an exited kernel's output after a grace, exits when the session ended and everything is acknowledged. `--foreground` for a debugger. No `cfg(windows)`/`cfg(unix)`. |
 | Remote option | `xtask/src/remote/{run,scripts}.rs` | `remote run --direct-nextest [--prepare "<cargo args>"] -- nextest run …` runs `cargo-nextest` directly (Windows `cargo-nextest.exe nextest run …`; Linux the same), outside cargo's kill-on-close job; `--prepare` runs one cargo command first (for `xtask vt`, or clippy). Unit tests added. |
 
 ## Tests
@@ -69,8 +69,11 @@ new lines (the kernel kept running); checks every line once and in order (counte
 resent lines identical to stored ones); checks that screens resume with a reset after
 `watch_screen`; kills each kernel and waits for each host to exit. On Windows inside cargo's
 job the start is refused with `BreakawayRefused` and the test prints SKIP; it needs
-`--direct-nextest`. The light detachment test in `host.rs` does the same for one host started
-from a launcher in a kill-on-close job (Windows) or a process group that is killed (POSIX).
+`--direct-nextest`. Where `CONSOLE_REQUIRE_DETACHMENT` is set (`-- nextest run --config
+env.CONSOLE_REQUIRE_DETACHMENT='1' …`), a refusal fails the detachment, survival, and detached
+start-up tests instead, so a run meant to prove detachment cannot pass by skipping. The light
+detachment test in `host.rs` does the same for one host started from a launcher in a
+kill-on-close job (Windows) or a process group that is killed (POSIX).
 
 ## Results
 
@@ -96,18 +99,22 @@ Functional tests: run 20261117-222508-a703 at 930cfbb (`--direct-nextest`).
 | Memory: host without a kernel (working set) | 7,864 KiB, 5 threads, 104 handles [7,868 KiB] | libghostty-vt |
 | Memory: host with an idle `cmd` (host only; not `cmd.exe` or ConPTY's `conhost.exe`) | 9,264 KiB, 8 threads, 115 handles [9,304 KiB] | libghostty-vt |
 | Idle: host CPU time and CPU cycles over 10 s with an idle `cmd` | 0.000 ms, 0 cycles (A and B) | libghostty-vt |
-| Start-up, child: spawn → registered / listening / kernel running (n = 10) | p50 31.6 / 32.3 / 189.7 ms; p95 137.8 / 138.5 / 572.6 ms [p95 543 / 544 / 1,015] | libghostty-vt |
+| Start-up, child: spawn → registered / connected / kernel running (n = 10) | p50 31.6 / 32.3 / 189.7 ms; p95 137.8 / 138.5 / 572.6 ms [p95 543 / 544 / 1,015] | libghostty-vt |
 | Start-up, detached (`spawn_detached`, n = 10) | p50 15.1 / 15.6 / 171.3 ms; p95 375.7 / 376.7 / 547.0 ms [p50 14.7 / 15.2 / 87.2] | libghostty-vt |
-| Survival: spawn → listening, 20 detached hosts one after the other | p50 15.9, p95 127.9, max 775 ms | libghostty-vt |
+| Survival: spawn → connected, 20 detached hosts one after the other | p50 15.9, p95 127.9, max 775 ms | libghostty-vt |
 | Survival: `launch` → `run_started` while the other kernels start and flood | p50 190, p95 190, max 199 ms | libghostty-vt |
 | Survival: reconnect → `status` per host | p50 0.42, p95 0.47, max 0.64 ms | libghostty-vt |
 | Survival: output a host held while no daemon was connected | p50 161 KiB, max 199 KiB | libghostty-vt |
 | Survival: lines the killed daemon had stored per kernel | p50 12,840, max 21,480 (≥ 2 s of flooding) | libghostty-vt |
 
-"Kernel running" on Windows is dominated by ConPTY and `cmd` start-up (in-box ConPTY starts a
-`conhost.exe` per session), about 170–190 ms at p50; the host itself listens within 16–32 ms.
-The p95 of ten start-ups is one slow start (first starts of a new binary on a fresh builder).
-The default backend was compared on Linux only.
+"Connected" is when the daemon has the host's `status` (connection, handshake, and status
+done; the host's endpoint listens before it registers, so "registered" comes first). These
+rows were named "listening" in the runs quoted here (`start.*.listening_ms`,
+`survival.start_listening_ms`); the measurement is the same. "Kernel running" on Windows is
+dominated by ConPTY and `cmd` start-up (in-box ConPTY starts a `conhost.exe` per session),
+about 170–190 ms at p50; a daemon is connected to the host within 16–32 ms. The p95 of ten
+start-ups is one slow start (first starts of a new binary on a fresh builder). The default
+backend was compared on Linux only.
 
 ### Linux arm64 (EC2 c6g.4xlarge, Ubuntu 24.04, `runner`, debug build)
 
@@ -131,9 +138,9 @@ load-tests,ghostty`). **D** = 20261117-224927-47ac at e93a686, default backend
 | Memory: host with an idle `bash` (host RSS only, not `bash`) | 7,132 KiB, 6 threads [7,312 KiB] | libghostty-vt |
 | Memory, default backend (run D): without / with idle `bash` | 4,504 / 4,920 KiB | default |
 | Idle: host's context switches over 10 s with an idle `bash` | 0.00 per second (A, B, D) | both |
-| Start-up, child: spawn → registered / listening / kernel running (n = 10) | p50 6.5 / 7.1 / 10.6 ms; p95 10.7 / 11.8 / 15.3 ms [p50 4.5 / 4.9 / 8.5] | libghostty-vt |
+| Start-up, child: spawn → registered / connected / kernel running (n = 10) | p50 6.5 / 7.1 / 10.6 ms; p95 10.7 / 11.8 / 15.3 ms [p50 4.5 / 4.9 / 8.5] | libghostty-vt |
 | Start-up, detached (`spawn_detached`, n = 10) | p50 6.9 / 11.1 / 14.5 ms; p95 21.3 / 30.9 / 34.3 ms [p50 4.9 / 6.5 / 10.2] | libghostty-vt |
-| Survival: spawn → listening, 20 detached hosts one after the other | p50 4.3, p95 4.6 ms | libghostty-vt |
+| Survival: spawn → connected, 20 detached hosts one after the other | p50 4.3, p95 4.6 ms | libghostty-vt |
 | Survival: `launch` → `run_started` while the other kernels start and flood | p50 154, p95 854 ms | libghostty-vt |
 | Survival: reconnect → `status` per host | p50 0.70, p95 0.79, max 1.01 ms [0.82, 0.93, 1.49] | libghostty-vt |
 | Survival: output a host held while no daemon was connected | p50 260 KiB, max 267 KiB [262, 267] | libghostty-vt |
@@ -202,12 +209,18 @@ package touched.
    `launch` → `spawn_failed(Other)`.
 4. **Input credit across connections**: a new connection's input window opens only when input
    of earlier connections has been written (host.md "Reconnect").
-5. **One daemon at a time**: a new connection replaces the current one.
+5. **One daemon at a time**: a new connection replaces the current one, at once. The host
+   serves only a daemon of its own channel (its `hello_ack` names the channel); any other
+   process of the user that connects still takes the host from its daemon (§12.1: same-user
+   peers are trusted).
 6. **Program-controlled text**: a control character in a cell becomes U+FFFD; a pathological
    screen row longer than 16 KiB is cut for display only.
-7. **Environment** (§6.7): the login environment (`procenv`), `TERM` and friends via
-   `session_environment`, the launch spec's overrides, then `CONSOLE_KERNEL_SESSION_ID`.
-   Programs must be absolute paths (resolution belongs to profile detection).
+7. **Environment** (§6.7): the login environment (`procenv`), then `TERM` and friends and
+   `CONSOLE_KERNEL_SESSION_ID` via `session_environment`, then the launch spec's overrides,
+   which win over all of it (`procenv` documents and tests that; spec §6.7 says nothing about
+   the order). Programs must be absolute paths (resolution belongs to profile detection).
+   Known gap for M4: on macOS each launch captures the login environment from a login shell in
+   the host, where §6.7 says once when the daemon starts.
 
 ## Proposed decision
 
@@ -234,8 +247,9 @@ Evidence (Windows with in-box ConPTY, Linux arm64; debug builds; libghostty-vt):
    holds little (≤ 267 KiB here), far within the 8 MB unacknowledged-output budget.
 4. **M-09**: an idle host used no CPU time, no CPU cycles (Windows), and no context switches
    (Linux) in 10 s: every thread blocks; there is no timer.
-5. **Start-up**: a host listens 4–32 ms (p50) after its spawn; the kernel runs 10–15 ms (Linux)
-   or 170–190 ms (Windows, ConPTY's start) after `launch`. A daemon can start hosts in parallel.
+5. **Start-up**: a daemon is connected to a host (its `status` received) 4–32 ms (p50) after
+   the host's spawn; the kernel runs 10–15 ms (Linux) or 170–190 ms (Windows, ConPTY's start)
+   after `launch`. A daemon can start hosts in parallel.
 6. **Detachment and version skew** pass (`host.rs`): a host started from a kill-on-close job or a
    killed process group keeps running; a newer daemon serving the previous major accepts a 1.0
    host, and a daemon without 1.0 is refused while the host keeps serving.
