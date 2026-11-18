@@ -87,6 +87,7 @@ fn warm_shell_files(kind: ShellKind) {
             vec![
                 root.join("System32\\WindowsPowerShell"),
                 root.join("Microsoft.NET\\assembly\\GAC_MSIL\\System.Management.Automation"),
+                PathBuf::from("C:\\Program Files\\WindowsPowerShell"),
             ],
         ),
         ShellKind::Pwsh => ("pwsh", vec![PathBuf::from("C:\\Program Files\\PowerShell")]),
@@ -97,11 +98,14 @@ fn warm_shell_files(kind: ShellKind) {
     // A lock left by a killed process ends the wait.
     let until = Instant::now() + Duration::from_secs(240);
     while !done.exists() && Instant::now() < until {
+        eprintln!("warm: pid {} try lock", std::process::id());
         if std::fs::OpenOptions::new().write(true).create_new(true).open(&lock).is_ok() {
             for tree in &trees {
+                let started = Instant::now();
                 read_tree(tree);
+                eprintln!("warm {}: {:?}", tree.display(), started.elapsed());
             }
-            let _ = std::fs::write(&done, b"");
+            eprintln!("warm: pid {} writes {}: {:?}", std::process::id(), done.display(), std::fs::write(&done, b""));
             let _ = std::fs::remove_file(&lock);
         } else {
             std::thread::sleep(Duration::from_millis(200));
