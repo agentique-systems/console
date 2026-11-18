@@ -234,10 +234,10 @@ fn build(ctx: &Ctx, os: Os) -> anyhow::Result<()> {
     let bucket = ctx.bucket();
     let source = Source { bucket: &bucket, region: &ctx.region, bundle: &bundle, commit: &commit };
     // The lease tells `sweep` that the bake instance is busy; without it, do not bake at all.
-    let held = lease::acquire(&store, &bake_instance.id, 1, &run_id, clock::now(), ttl);
+    let held = lease::acquire(&store, &bake_instance.id, &run_id, clock::now(), ttl);
     let result = match &held {
         Ok(Some(_)) => bake_on(ctx, os, &toolchain, &source, &bake_instance, started),
-        Ok(None) => Err(anyhow::anyhow!("the new bake instance has no free lease slot")),
+        Ok(None) => Err(anyhow::anyhow!("the new bake instance has no free lease")),
         Err(error) => Err(anyhow::anyhow!("cannot take the bake lease: {error:#}")),
     };
     if let Ok(Some(held)) = &held

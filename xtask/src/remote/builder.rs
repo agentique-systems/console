@@ -1,7 +1,7 @@
 //! Builders: launching (spot first), finding warm ones, waiting for SSM, sending a script, and
 //! following its output; terminating only instances tagged `Project=console`.
 //!
-//! Launches are serialised through a single-slot S3 lease (`leases/launch-lock/0`), held from
+//! Launches are serialised through an S3 lease (`leases/launch-lock/0`), held from
 //! counting the live builders (pending, running, stopping, stopped) until the new instance
 //! shows in that count, so two launches cannot both pass the limit. A lock left by a process
 //! that died frees itself after ten minutes; launches meanwhile wait up to three minutes, then
@@ -91,7 +91,7 @@ pub fn parse_instances(value: &Value) -> Vec<Builder> {
                 expires_at: tag(i, "ExpiresAt").and_then(clock::parse_utc),
                 memory_gib: tag(i, tags::MEMORY_KEY).and_then(|m| m.parse().ok()).unwrap_or(0),
                 image: str_at(i, "/ImageId").unwrap_or("").to_string(),
-                reusable: matches!(tag(i, tags::REUSE_KEY), Some("yes" | "desktop")),
+                reusable: matches!(tag(i, tags::REUSE_KEY), Some("serial" | "desktop")),
                 desktop: tag(i, tags::REUSE_KEY) == Some("desktop"),
             })
         })
@@ -147,7 +147,7 @@ pub struct Launch<'a> {
     pub purpose: &'a str,
     /// Lifetime in minutes (`ExpiresAt`, which the builder's guard enforces).
     pub lifetime_minutes: u32,
-    /// Other runs may share it (`ConsoleReuse=yes`, or `desktop` for a desktop builder).
+    /// Later runs may use it (`ConsoleReuse=serial`, or `desktop` for a desktop builder).
     pub reusable: bool,
     /// A Windows desktop builder (`ConsoleReuse=desktop`): its user data also sets up the
     /// auto-logon of the standard user and restarts it once.
@@ -180,12 +180,12 @@ pub fn check_capacity(running: usize, max_builders: u32) -> Result<(), String> {
     Ok(())
 }
 
-/// The `ConsoleReuse` value of a launch: `desktop` for a desktop builder, `yes` for one other
-/// runs may share, `no` for one that serves one run (see [`tags::REUSE_KEY`]).
+/// The `ConsoleReuse` value of a launch: `desktop` for a desktop builder, `serial` for one
+/// later runs may use, `no` for one that serves one run (see [`tags::REUSE_KEY`]).
 pub fn reuse_tag(launch: &Launch<'_>) -> &'static str {
     match (launch.desktop, launch.reusable) {
         (true, _) => "desktop",
-        (false, true) => "yes",
+        (false, true) => "serial",
         (false, false) => "no",
     }
 }
@@ -241,7 +241,7 @@ pub fn run_instances_request(
 /// Instance states that count against the builder limit: everything that exists and may run.
 pub const CAP_STATES: &str = "pending,running,stopping,stopped";
 
-/// Launches are serialised through this single-slot lease (`leases/launch-lock/0`, the same
+/// Launches are serialised through this lease (`leases/launch-lock/0`, the same
 /// S3 conditional writes as run leases), so two launches cannot both pass the builder limit.
 const LAUNCH_LOCK: &str = "launch-lock";
 
@@ -260,9 +260,7 @@ fn take_launch_lock(
     let started = Instant::now();
     loop {
         let now = clock::now();
-        if let Some(lock) =
-            lease::acquire(store, LAUNCH_LOCK, 1, holder, now, LAUNCH_LOCK_TTL_SECS)?
-        {
+        if let Some(lock) = lease::acquire(store, LAUNCH_LOCK, holder, now, LAUNCH_LOCK_TTL_SECS)? {
             return Ok(lock);
         }
         if started.elapsed() >= wait {
@@ -936,7 +934,7 @@ mod tests {
         assert!(
             shared["TagSpecifications"][0]["Tags"]
                 .to_string()
-                .contains(r#"{"Key":"ConsoleReuse","Value":"yes"}"#)
+                .contains(r#"{"Key":"ConsoleReuse","Value":"serial"}"#)
         );
         let desktop = Launch { desktop: true, ..launch_spec(&image, true) };
         let desktop = run_instances_request(&desktop, &offer(), "s", "g", "r", false, 0);

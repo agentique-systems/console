@@ -103,29 +103,32 @@ status. The timeout bounds both commands together.
   timeout (Linux: `timeout`; Windows: the task's time limit); SSM's own limit is 5 minutes
   longer, so the job's cleanup always runs. Jobs report exit statuses 194 (Linux) and 3010
   (Windows) to SSM as 1, because SSM would reboot the builder; the true status travels in
-  `exit-code`.
+  `exit-code`. As a backstop in case the guard cannot run, the system's own shutdown timer is
+  set for the same deadline: by the Linux user data (`shutdown -P +<minutes>`), and on Windows
+  by the user data and the guard at every start (`shutdown /s /t <seconds>`; the guard cancels
+  it before a shutdown of its own, since Windows refuses a second pending one).
 - **Sharing.** Linux builders, image bakes, and the builders of `--as-system` runs serve one run
-  and are terminated after it (`ConsoleReuse=no`). Windows builders are reused: a run takes a
-  lease (`leases/<instance>/<slot>` in the bucket, S3 conditional writes) on one of two
-  working-directory slots of a warm builder that runs the current image and has enough memory
-  and lifetime left, or launches a new one. At most `max_builders` (default 6) builders exist
-  at once (pending, running, stopping, or stopped); a launch beyond that is refused. Launches
-  are serialised through a single-slot lease in the bucket (`leases/launch-lock/0`), held from
+  and are terminated after it (`ConsoleReuse=no`). Windows builders are reused, one run at a
+  time (`ConsoleReuse=serial`): a run takes the lease of an idle warm builder that runs the
+  current image and has enough memory and lifetime left (`leases/<instance>/0` in the bucket,
+  S3 conditional writes), or launches a new one. Older versions of the tool shared builders
+  tagged `yes` between two runs at once; this version never takes one of those, and they never
+  take a `serial` builder. At most `max_builders` (default 6) builders exist at once (pending,
+  running, stopping, or stopped); a launch beyond that is refused. Launches are serialised
+  through a lease in the bucket (`leases/launch-lock/0`), held from
   the count until the new instance shows in it, so two launches cannot both pass the limit; a
   lock left by a crashed process frees itself after 10 minutes (a launch waits up to 3).
   Because a slow launch can still hold a lock that has expired, every launch counts again once
   its instance shows: above the limit, it terminates its own instance and fails (of two
   overlapping launches, the one that counts last sees both). Desktop builders take only
-  `--desktop` runs, one at a time (one slot), and no other run takes them.
-- **When the limit is reached.** A run that can use a warm builder (a free slot on a Windows
-  builder of its kind) takes it and is not affected. A run that needs a new builder does not
+  `--desktop` runs, one at a time, and no other run takes them.
+- **When the limit is reached.** A run that can use a warm builder (an idle Windows builder of
+  its kind) takes it and is not affected. A run that needs a new builder does not
   wait for one: it fails at once with `N Console builders are already running (the limit is
   N …)` and a non-zero exit status, after uploading its bundle and before anything is launched;
   run it again later (idle builders power off 20 minutes after their last command, and
   `remote status` shows which are idle). The only wait is for the launch lock while another
-  launch holds it: up to 3 minutes, then the run fails. The runs in a Windows builder's two
-  slots both mark the builder's activity; that write tolerates the other slot's and never fails
-  a run.
+  launch holds it: up to 3 minutes, then the run fails.
 - **Spot first.** The cheapest spot price per vCPU that meets the memory floor (Linux: 2 GiB per
   vCPU; Windows: 16 GiB, 32 GiB with `--gpui` or `--desktop`); up to six spot offers (cheapest first, one per
   type and zone, so usually the two cheapest types in every zone), then on-demand. Never GPU,
@@ -145,9 +148,10 @@ status. The timeout bounds both commands together.
   profile (`C:\Users\console-runner`). For each run the job generates a random password on the
   builder, sets it, registers the task with it, starts it, and unregisters the task (and so its
   stored password) when the run ends; the password exists only in that process and in Task
-  Scheduler's credential store, and a machine-wide mutex serialises this between concurrent
-  runs. (Password-less S4U tasks are refused with "Access is denied" when SYSTEM registers them
-  for another user.) A `--desktop` run instead registers an interactive task (logon type
+  Scheduler's credential store. (Password-less S4U tasks are refused with "Access is denied"
+  when SYSTEM registers them for another user.) The task runs `powershell.exe -NoProfile`, and
+  cargo, cargo-nextest, git, and sccache by their full paths. A `--desktop` run instead
+  registers an interactive task (logon type
   `Interactive`, run level `Limited`), which runs in the user's logged-on desktop session with
   that session's token and stores no password. Every run log starts with the identity (`id`,
   `whoami /user /groups`). `--as-system` runs as root/SYSTEM on an exclusive builder and is for
@@ -155,21 +159,24 @@ status. The timeout bounds both commands together.
 - **Arguments.** Cargo arguments reach the builder as single-quoted words of a bash array or a
   PowerShell array and are never evaluated as code. On Windows an argument may not contain a
   double quote; no argument may contain a line break.
-- **What the user's builds cannot touch.** Builds write only to their toolchain (`/opt/cargo`,
-  `C:\rust`), their run's directories, and their profile; nothing root or SYSTEM runs or finds
-  by name is among them. Root's part of a Linux job and the guard use a fixed system PATH
+- **What the user's builds cannot touch.** Builds write only to their run's directories, their
+  profile, and the caches cargo keeps in `CARGO_HOME` (`/opt/cargo`, `C:\rust\cargo`); nothing
+  root or SYSTEM runs or finds by name is among them. Root's part of a Linux job and the guard use a fixed system PATH
   (`/opt/cargo/bin` is only in the build's PATH). The SYSTEM part of a Windows job, the guard,
   and the bake call every program by its full path under a fixed system `Path`, and
   `C:\rust\cargo\bin` is never on the machine Path. `C:\console` (guard, task scripts,
   markers), `C:\r`, and the developer cache `C:\console-dev` have no inherited permissions
   (SYSTEM and Administrators full control, Users read and execute); each run grants
-  `console-runner` Modify on its own slot and output directories only, and ownership of the
-  slot directory only (git refuses a repository the user does not own). Each image bake fails
-  if any directory on root's PATH, `/var/console`, `/var/console/active`, or `/opt/console-dev`,
-  or on the Windows machine Path, `C:\console`, `C:\console\tasks`, `C:\console\active`,
-  `C:\r`, or `C:\console-dev`, is owned or writable by the runner or a group in its token (an
-  owner can always change the permissions); positive controls show that the checks see a
-  writable and a runner-owned directory.
+  `console-runner` Modify on its own working directory (`C:\r\work`) and output directory
+  only, and ownership of the working directory only (git refuses a repository the user does
+  not own). Each image bake fails if any directory on root's PATH, `/var/console`,
+  `/var/console/active`, `/opt/rustup`, or `/opt/cargo/bin`, or on the Windows machine Path,
+  `C:\console`, `C:\console\tasks`, `C:\console\active`, `C:\r`, or `C:\rust`, is owned or
+  writable by the runner or a group in its token (an owner can always change the
+  permissions), and if any entry of the developer cache, of the toolchain (`rustup`,
+  `cargo/bin`), of the cargo configuration files, or (Windows) of `C:\.cargo` is: every entry,
+  recursively, without entering links, and a link counts as unsafe. Positive controls show
+  that the checks see a writable and a runner-owned directory.
 - **Links and files SYSTEM reads.** The build's results (JUnit, benchmark JSON) are collected
   and uploaded by the user's own process. Linux root uploads only its own output directory
   (log, status, cache statistics). Windows SYSTEM reads exactly two files of a run, `job.log`
@@ -177,25 +184,58 @@ status. The timeout bounds both commands together.
   runner has any access, with permissions that let `console-runner` read, write, and append
   but not delete, rename, re-permission, or own them, and reads them only through handles it
   opened then and keeps open without delete sharing, so a swapped name, hard link, or reparse
-  point cannot redirect a read. Uploads use `--no-follow-symlinks`, and trees are deleted with
-  `rm -rf` or `rmdir /s` (neither follows links).
-- **Cleaning up what a run locked.** A run owns what it made and can lock SYSTEM out of it.
-  When `rmdir /s` leaves something behind, SYSTEM walks what is left from the top down and,
-  for each real directory only, makes Administrators the owner (`takeown`, that directory
-  only) and gives itself an explicit full-control entry (`icacls`, that directory only), then
-  deletes again (at most 1000 directories). It never enters a junction or symbolic link: the
-  link object itself gets the same owner and entry (`takeown` given a link, and `icacls /l`,
-  act on the link, not its target),
-  because removing a directory entry takes rights on the entry, and `rmdir` deletes it as a
-  link. (`icacls /t` follows junctions, which the bake's check showed, and so does `robocopy
-  /mir /xj` when it purges, which deleted a file in a junction's target in a test.) Each Windows bake checks
-  this and the run files' protections against a task, run as `console-runner`, that tries to
-  break them (delete, rename, and re-permission a run file, re-permission the output directory,
-  lock SYSTEM out of a tree with a junction to a directory of SYSTEM's); SYSTEM must be unable
-  to list that tree (control), the cleanup must remove it, and the junction's target must be
-  unchanged.
-- **Caching.** `sccache` with the bucket's `cache/<os>/` prefix. A slot's working directory has
-  the same path in every run, so cache keys that contain paths still hit.
+  point cannot redirect a read. Uploads use `--no-follow-symlinks`.
+- **No process of the user during a cleanup.** Before root or SYSTEM deletes a run's
+  directories (at the start and at the end of every run, and in the bake), the user's crontab
+  (Linux) or its scheduled tasks (Windows; they could start new processes) are removed, and
+  every process of the user is killed, round after round, until none is left; after 30 rounds
+  the run fails at its start, or at its end leaves its directories for the next run and says
+  so. So nothing the run started can change a tree while it is deleted, and nothing survives
+  into the next run (including the user's `sccache` server).
+- **Cleaning up what a run locked.** Linux deletes with `rm -rf`, which does not follow links.
+  On Windows a run owns what it made and can lock SYSTEM out of it, and can turn its own working
+  directory into a junction. If the directory itself is a link, SYSTEM deletes the link
+  (`rmdir` without `/s`), never what it points at. Otherwise `rmdir /s` deletes the tree (it
+  deletes junctions and symbolic links as links); when it leaves something behind, SYSTEM walks
+  what is left from the top down: each directory gets Administrators as owner (`takeown`, that
+  entry only) and an explicit full-control entry for SYSTEM (`icacls … /l`), and is entered only
+  if it is a real directory when checked right after; each link in it gets the same on the link
+  object (`takeown` given a link acts on the link; `/l` makes `icacls` act on the link), because
+  removing a directory entry takes rights on the entry, and `rmdir` then deletes it as a link
+  (at most 1000 directories). Every `icacls` call has `/l`; no recursive mode is used (`icacls
+  /t` follows junctions, which a bake's check showed, and so does `robocopy /mir /xj` when it
+  purges, which deleted a file in a junction's target in a test). Each Windows bake checks this
+  and the run files' protections against a task, run as `console-runner`, that tries to break
+  them: delete, rename, and re-permission a run file; re-permission the output directory; lock
+  SYSTEM out of a tree with a junction to a directory of SYSTEM's (control: SYSTEM cannot list
+  it); turn the root of a tree into a junction to that directory; leave a process running that
+  holds a file of a tree open (control: it outlives the task); register a scheduled task of its
+  own. No process of the user may be left after the cleanup's first step, every tree must be
+  gone, and the junctions' target must be unchanged.
+- **What one run leaves for the next.** A Windows builder takes run after run (Linux builders
+  serve one). A run cannot change what a later run executes, or the configuration the later
+  run's cargo and git read: no process survives (above); `rustup`, `cargo/bin`, and the cargo
+  configuration files in `CARGO_HOME` (present in the image, empty on Windows, so that the
+  user cannot create them) belong to root/SYSTEM and are read-only for the user, as is
+  `C:\.cargo` (where cargo would look for a configuration above `C:\r\work`, and a user could
+  otherwise create one); the user may add entries to `CARGO_HOME` (cargo's caches and lock
+  files) but not replace or delete what is there (Linux: the directory is the runner group's
+  and sticky; Windows: the user has no right to delete what it did not make). Each Windows
+  bake tries, as `console-runner`, to rename, write, and add to those, and fails if one
+  works. On Windows the job's script replaces its whole environment with one SYSTEM makes for
+  the run (the machine's variables, the system folders, and the user's profile path), so
+  nothing of the user's saved or volatile variables reaches the build; git reads an empty
+  global configuration of SYSTEM's. A desktop builder's user is logged off before and after
+  each run (below). What persists on purpose: the cargo registry and git caches (sources cargo
+  extracted from checked downloads, which a run could edit), the shared `sccache` cache in S3
+  (which every builder writes with the same role), and the user's profile directory (other
+  tools' per-user settings; on a desktop builder also what the user starts at logon). A run
+  could therefore change what a later run compiles from those caches. That is accepted: every
+  run comes from this project's own checkouts and agents, any of which can write the shared
+  compiler cache from any builder anyway; these protections keep runs from disturbing one
+  another by accident and keep root, SYSTEM, the image, and the toolchain out of a run's reach.
+- **Caching.** `sccache` with the bucket's `cache/<os>/` prefix. The working directory has the
+  same path in every run, so cache keys that contain paths still hit.
 - **JUnit.** If the checkout's `.config/nextest.toml` has no `junit` setting, the job adds
   `[profile.default.junit]` and `[profile.ci.junit]` with `path = "junit.xml"` to the throwaway
   clone (not to the repository).
@@ -204,14 +244,14 @@ status. The timeout bounds both commands together.
 
 GUI tests (Spike I: input methods, AltGr, UI Automation; the fresh-machine check) need a real
 interactive desktop. A desktop builder is a Windows builder from the same image, tagged
-`ConsoleReuse=desktop` (not `yes`, so a tool that does not know desktop builders never takes
-one), whose standard user `console-runner` is logged on to the console session by Winlogon's
-auto-logon:
+`ConsoleReuse=desktop` (so a tool that does not know desktop builders never takes one), whose
+standard user `console-runner` is logged on to the console session by Winlogon's auto-logon:
 
 - **Setup.** The builder's user data (after the guard) runs once: it generates a random
   password on the instance (24 bytes from the system's cryptographic generator), sets it on
   `console-runner`, stores it as the LSA secret `DefaultPassword` (`LsaStorePrivateData`, the
   documented store Winlogon reads the auto-logon password from), sets `AutoAdminLogon=1`,
+  `ForceAutoLogon=1` (after a logoff Winlogon logs the user on again at once),
   `DefaultUserName=console-runner`, and `DefaultDomainName` in
   `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon` (and removes any
   `DefaultPassword` registry value), and restarts the builder once. After the restart Winlogon
@@ -228,9 +268,11 @@ auto-logon:
 - **Runs.** A desktop run registers an interactive task for `console-runner` (logon type
   `Interactive`, run level `Limited`): it runs in the logged-on session at Medium integrity with
   that session's token, stores no password, and its own console window is hidden; the windows
-  it opens are on the desktop. Desktop runs never set a password. Everything else is as for
-  other Windows runs (run files, cleanup, leases), with one slot per builder, and only desktop
-  runs use desktop builders.
+  it opens are on the desktop. Desktop runs never set a password. Before and after each run the
+  job logs the user off, which ends every process of its session; Winlogon logs it on again
+  into a fresh session (up to 3 minutes are allowed), which is kept, and every older process of
+  the user is killed (as above). Everything else is as for other Windows runs (run files,
+  cleanup, leases, one run at a time), and only desktop runs use desktop builders.
 - **Screenshots.** The job saves a PNG of the whole desktop every 5 seconds when the picture
   changed, at most 100, in `screenshots/` of the results (taken in the user's session; a
   failure is recorded in `screenshots/error.txt`).
@@ -247,8 +289,8 @@ auto-logon:
   display is EC2's basic display adapter (800×600 by default).
 - **Disposable.** A desktop builder has everything every builder has: no inbound access of any
   kind (no RDP, no SSH, no inbound rule), the guard (3-hour lifetime, 20 minutes idle), spot
-  first, terminated by `sweep`. Processes a desktop run leaves running stay in the session until
-  the builder ends.
+  first, terminated by `sweep`. No process of a desktop run outlives it (the logoff); what the
+  user's profile starts at logon runs in each fresh session.
 
 ### Builder permissions
 
@@ -271,7 +313,14 @@ mismatch fails the bake. To update a tool, change its version, URL, and hash the
 The pinned libraries are built by the bake with the repository's own `cargo xtask conpty` and
 `cargo xtask vt` from the commit the image was baked from (tag `ConsoleCommit`): the same
 pinned downloads, SHA-256 checks, and build as on a developer's PC (pins in
-`crates/console-pty/src/pin.rs` and `crates/console-terminal/vt_pin.rs`). Ubuntu packages are
+`crates/console-pty/src/pin.rs` and `crates/console-terminal/vt_pin.rs`). Root and SYSTEM run
+no code of the repository: the standard user runs `cargo fetch`, `cargo xtask conpty`, and
+`cargo xtask vt` into a staging directory; once none of its processes is left, root/SYSTEM
+copies only plain files and directories (a link fails the bake) into the developer cache and
+checks them there: the ConPTY pair against its SHA-256 pins, each library's stamp against the
+stamp of the pinned inputs. (A library is built, not downloaded, so it has no hash of its own
+to check; its stamp names what it was built from, and the bake builder runs nothing else.) Its
+build directories, Zig, and the downloads stay out of the image. Ubuntu packages are
 verified by their archive signatures. The guard holds no instance-specific value, so the copy
 in an image is right for every builder launched from it. The Windows image is made after
 `EC2Launch reset`, so user data runs on every builder.
@@ -319,7 +368,7 @@ in the console's VPC page ("Delete VPC" removes its subnets and internet gateway
 - Interrupting `remote run` locally (Ctrl+C) leaves the remote command running; the builder then
   goes idle and powers off, or `remote sweep` removes it.
 - When SSM kills a Windows job at its timeout, the job's cleanup does not run: its task stays
-  registered until the next run in that slot replaces it or the builder ends.
+  registered until the next run on that builder removes it or the builder ends.
 - The images' developer cache is read-only for the builds: `cargo xtask vt --target <t>` for a
   target an image does not carry fails on a builder.
 - Linux GPUI crates build natively on the Linux images; a cross check of them for the other

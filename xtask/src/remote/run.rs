@@ -1,5 +1,5 @@
-//! `remote run --os <os> [--gpui] -- <cargo args>`: bundle `HEAD` → S3 → a builder (a warm
-//! Windows builder with a free slot, or a new one) → the job through SSM in a fresh clone →
+//! `remote run --os <os> [--gpui] -- <cargo args>`: bundle `HEAD` → S3 → a builder (an idle
+//! warm Windows builder, or a new one) → the job through SSM in a fresh clone →
 //! its output streamed to the terminal → results in `target/remote/<run>/` → the process exits
 //! with cargo's status.
 //!
@@ -7,11 +7,12 @@
 //! `--allow-dirty` (which still sends only `HEAD`). If the builder disappears during the run
 //! (spot interruption), the run is retried once on a new instance; builds are idempotent.
 //! Linux builders, and the builder of an `--as-system` run, serve one run and are terminated
-//! after it; other Windows builders stay warm until their idle check or lifetime ends them.
+//! after it; other Windows builders stay warm until their idle check or lifetime ends them, and
+//! take one run at a time (the builder's lease).
 //! The process exits with cargo's true status, read from the job's `exit-code` result file.
 //!
 //! `--desktop` runs the command in the interactive desktop session of a Windows desktop
-//! builder (one run at a time per builder, which only desktop runs share), so that windows,
+//! builder (which only desktop runs use, one at a time), so that windows,
 //! input methods, UI Automation, and screenshots work; the job saves screenshots of that
 //! desktop in `screenshots/` of the results.
 
@@ -111,12 +112,6 @@ impl Args {
                 .map_err(|error| format!("--prepare: {error}"))?;
         }
         Ok(())
-    }
-
-    /// Working-directory slots of the builder: one on a desktop builder (two runs on one
-    /// desktop would take each other's windows and input), else the OS's.
-    fn slots(&self) -> u32 {
-        if self.desktop { 1 } else { self.os.slots() }
     }
 
     /// The GPUI memory floor applies with `--gpui` and to every desktop run.
@@ -223,9 +218,9 @@ pub fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     for attempt in 1..=2 {
         let (builder, held, ready) =
             acquire(ctx, &infra, &image, &args, &purpose, &run_id, &store, ttl, attempt == 1)?;
-        let outcome = execute(ctx, &args, &builder, &held, &run_id, timeout_secs, &mut log);
+        let outcome = execute(ctx, &args, &builder, &run_id, timeout_secs, &mut log);
         // The lease goes back only when the command is known to be over; otherwise it expires
-        // by itself, so no other run can take the slot while the command may still run.
+        // by itself, so no other run can take the builder while the command may still run.
         if outcome.as_ref().is_ok_and(|(o, _)| o.releases_lease())
             && let Err(error) = lease::release(&store, &held)
         {
@@ -330,8 +325,8 @@ fn ssm_timeout_secs(command_secs: u64) -> u64 {
 }
 
 /// A builder that serves this run alone and is terminated after it: every Linux builder, and
-/// the builder of an `--as-system` run (its tools become writable by the standard user, so a
-/// SYSTEM run must not share a builder with user runs).
+/// the builder of an `--as-system` run (a SYSTEM run can change what later runs execute, so no
+/// later run uses its builder).
 fn exclusive(args: &Args) -> bool {
     !args.os.reuses_builders() || args.as_system
 }
@@ -355,13 +350,8 @@ fn acquire(
         let running = builder::list(ctx, "running")?;
         let warm = builder::warm(&running, os, args.desktop, &image.id, floor, clock::now(), ttl);
         for candidate in warm {
-            if let Some(held) =
-                lease::acquire(store, &candidate.id, args.slots(), run_id, clock::now(), ttl)?
-            {
-                println!(
-                    "builder: reusing {} ({}), slot {}",
-                    candidate.id, candidate.itype, held.slot
-                );
+            if let Some(held) = lease::acquire(store, &candidate.id, run_id, clock::now(), ttl)? {
+                println!("builder: reusing {} ({})", candidate.id, candidate.itype);
                 return Ok((candidate, held, None));
             }
         }
@@ -378,7 +368,7 @@ fn acquire(
     };
     let requested = Instant::now();
     let new = builder::launch(ctx, infra, &launch)?;
-    let held = match lease::acquire(store, &new.id, args.slots(), run_id, clock::now(), ttl) {
+    let held = match lease::acquire(store, &new.id, run_id, clock::now(), ttl) {
         Ok(Some(held)) => held,
         other => {
             terminate_after_failure(ctx, &new.id);
@@ -419,7 +409,6 @@ fn execute(
     ctx: &Ctx,
     args: &Args,
     builder: &Builder,
-    held: &Lease,
     run_id: &str,
     timeout_secs: u64,
     log: &mut fs::File,
@@ -432,7 +421,6 @@ fn execute(
         run_id,
         bucket: &bucket,
         region: &ctx.region,
-        slot: held.slot,
         program: args.program(),
         cargo_args: &args.cargo_args,
         prepare: &prepare,
@@ -560,11 +548,10 @@ mod tests {
         let parse = |argv: &[&str]| Cli::try_parse_from(argv).map(|cli| cli.args);
         let desktop = parse(&["run", "--os", "windows", "--desktop", "--", "test"]).unwrap();
         assert_eq!(desktop.check(), Ok(()));
-        assert_eq!(desktop.slots(), 1, "two runs on one desktop would share windows and input");
         assert!(desktop.gpui_floor());
         assert!(!exclusive(&desktop), "desktop builders are kept warm for desktop runs");
         let plain = parse(&["run", "--os", "windows", "--", "test"]).unwrap();
-        assert_eq!((plain.slots(), plain.gpui_floor()), (2, false));
+        assert!(!plain.gpui_floor());
         let linux = parse(&["run", "--os", "linux-arm64", "--desktop", "--", "test"]).unwrap();
         assert!(linux.check().unwrap_err().contains("--os windows"));
         assert!(
