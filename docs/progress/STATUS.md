@@ -21,7 +21,11 @@ routine work, 2–3 agents at a time, small fix rounds without full re-review. N
    version skew pass; Linux 825/825, Windows 859/862 (2 known procenv + 1 flaky consoled idle
    test). Debug builds, in-box ConPTY on EC2. Review APPROVE_WITH_FOLLOWUPS → **merged**
    (9006e74); **D-04 adopted**. Main after merge: Linux clippy clean, nextest 2,119/2,120.
-   Follow-ups → M0-13 (dispatched). ADRs → M0-14 (dispatched, Sonnet).
+   Follow-ups → M0-13 (dispatched). ADRs → M0-14 **merged**: ADR-101…109 and 111 (D-01…D-09,
+   D-11; pending parts labelled); v1 ADRs 008/010/011/012/015/021/022 deleted, 016–020 updated.
+   Follow-up: code comments still cite deleted ADRs (console-pty, console-kernel,
+   console-platform) — repoint in the next cleanup. Spike V's final conformance: libghostty-vt
+   69/70 vs alacritty 66/70 (V.md).
    (Earlier: code written, then BLOCKED before its first EC2 run when SSO expired.) Lead decisions for its resumption: the daemon side (`Link`, `HostConnection`,
    `spawn_host`, registry) moves into `apps/consoled` (§14.2: consoled must not reach
    console-session); fix `procenv`'s `CONSOLE_SESSION_ID` → `CONSOLE_KERNEL_SESSION_ID`
@@ -119,7 +123,10 @@ session), daemon skeleton with autostart and detachment, pinned GPUI window, ben
    background and startup output are fetched by cell (§7.4); malformed requests are answered
    `Unsupported` (§7.3 has no "invalid" code); insert, move, and submit carry no revision
    (§7.3 "where they edit"); rows erased by ED 2 before scrolling off are not run output, a
-   "cleared here" marker is (§5.3).
+   "cleared here" marker is (§5.3); on Windows the store publishes files with
+   `SetFileInformationByHandle(FileRenameInfoEx, POSIX replace)` through one handle rather than
+   the `MoveFileExW` §10.2 names (a scanner holding the old file can no longer fail a publish;
+   ADR-108).
 3. Spec changes from Spike K (need the human's approval; default meanwhile: proceed as proposed):
    Git Bash and other MSYS2/Cygwin shells on Windows run at **Prompt** level (add to §13.6);
    §4.3 gains `init` (host → shell) and an in-band hello marker so startup output ends at a
