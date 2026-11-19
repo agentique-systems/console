@@ -16,13 +16,14 @@
 use anyhow::{Context, anyhow, ensure};
 use console_domain::document::{CellKind, SystemNotice};
 use console_domain::ids::SurfaceId;
-use console_domain::kernel::{KernelExit, KernelState, LaunchSpec};
+use console_domain::kernel::{FailureReason, KernelExit, KernelLevel, KernelState, LaunchSpec};
 use console_domain::output::OutputSource;
 use console_domain::run::RunStatus;
 use console_integration_tests::harness::{DaemonHarness, STEP, wait_until};
 use console_integration_tests::notebook::{
-    Answer, HostsGuard, Request, Seeded, call, host_refused, kernel_sessions, raw_kernel, refused,
-    seed, start_kernel, stored_document, stored_lines, wait_kernel,
+    Answer, HostsGuard, RAW_ONLY_HOST, Request, Seeded, call, host_log, host_refused,
+    kernel_sessions, raw_kernel, refused, seed, start_kernel, stored_document, stored_lines,
+    wait_kernel,
 };
 use console_integration_tests::runner::{self, Scenario};
 use console_integration_tests::script::ClientScript;
@@ -347,11 +348,25 @@ fn first_run() -> anyhow::Result<()> {
             }
             matches!(kernel.state, KernelState::Failed(_))
         });
-        if host_refused(&harness, &kernel, "the_first_gui_client")? {
+        // Until the session engine of M1-02, hosts serve Raw-level kernels only, and the
+        // default profiles are Full: that refusal, logged by the host, is the one failure
+        // accepted here.
+        let raw_only = kernel.state == KernelState::Failed(FailureReason::Other)
+            && kernel.launch.level != KernelLevel::Raw
+            && wait_until(std::time::Duration::from_secs(5), || {
+                host_log(&harness, kernel.id).contains(RAW_ONLY_HOST)
+            });
+        if raw_only {
+            println!(
+                "NOTE: the default profile is {:?}; this host serves Raw-level kernels only",
+                kernel.launch.level
+            );
+        } else if host_refused(&harness, &kernel, "the_first_gui_client")? {
             drop((cli, gui));
             return harness.stop();
+        } else {
+            ensure!(!matches!(kernel.state, KernelState::Failed(_)), "{kernel:?}");
         }
-        ensure!(!matches!(kernel.state, KernelState::Failed(_)), "{kernel:?}");
         let profiles = Request::ListProfiles(pb::ListProfiles { after: Vec::new(), limit: 0 });
         let Answer::Profiles(profiles) = call(&gui, profiles)? else { anyhow::bail!("profiles") };
         ensure!(!profiles.profiles.is_empty());

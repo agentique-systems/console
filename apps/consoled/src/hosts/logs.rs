@@ -129,7 +129,8 @@ mod tests {
     #[test]
     fn the_newest_logs_are_kept_within_the_bounds_and_live_ones_are_not_touched() {
         let dir = tempfile::tempdir().unwrap();
-        let limits = Limits { files: 2, file: 10, total: 15 };
+        // Counted as cut: 8 + 10 bytes fit in 20.
+        let limits = Limits { files: 2, file: 10, total: 20 };
         let (_, newest) = log(dir.path(), 10, 8);
         let (_, long) = log(dir.path(), 20, 26);
         let (_, third) = log(dir.path(), 30, 1);

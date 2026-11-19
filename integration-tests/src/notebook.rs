@@ -54,6 +54,19 @@ pub fn registry_dir(harness: &DaemonHarness) -> PathBuf {
     console_platform::registry::registry_dir(&dirs, harness.channel())
 }
 
+/// The log of the session host of `kernel` (`consoled`: `<logs>/hosts/<kernel session>.log`),
+/// empty when there is none.
+#[must_use]
+pub fn host_log(harness: &DaemonHarness, kernel: KernelSessionId) -> String {
+    let dirs = Dirs::under_root(harness.data_dir(), harness.channel());
+    std::fs::read_to_string(dirs.logs.join("hosts").join(format!("{kernel}.log")))
+        .unwrap_or_default()
+}
+
+/// What a session host logs when it is launched above the Raw level and serves only Raw-level
+/// kernels (`console-session` before the session engine of M1-02).
+pub const RAW_ONLY_HOST: &str = "only Raw-level kernels are served by this host";
+
 /// A Raw-level launch of the helper executable playing a kernel (`it-client kernel ...`).
 pub fn raw_kernel(args: &[&str]) -> anyhow::Result<LaunchSpec> {
     let program = helper_program()?;
