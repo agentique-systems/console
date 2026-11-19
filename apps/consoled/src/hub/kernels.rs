@@ -23,7 +23,7 @@ impl Hub {
         plan: impl FnOnce(&mut crate::notebook::Notebook, Now) -> Plan,
     ) {
         let Some(core) = self.core.as_mut() else { return };
-        let plan = plan(&mut core.notebook, Now::now());
+        let plan = plan(&mut core.notebook, Now::current());
         self.submit(plan, Some(permit));
         self.after_kernel_change();
     }

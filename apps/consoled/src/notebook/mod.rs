@@ -86,7 +86,7 @@ pub struct Now {
 impl Now {
     /// The current time on both clocks.
     #[must_use]
-    pub fn now() -> Self {
+    pub fn current() -> Self {
         let since =
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
         Self {
@@ -333,7 +333,7 @@ impl Notebook {
             if record.info.state.is_live() {
                 live.push(record);
             } else {
-                notebook.kernels.insert(record.info.id, KernelEntry::Stored(record));
+                notebook.kernels.insert(record.info.id, KernelEntry::Stored(Box::new(record)));
             }
         }
         Ok((notebook, live))

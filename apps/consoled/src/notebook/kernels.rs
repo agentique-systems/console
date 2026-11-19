@@ -42,7 +42,7 @@ pub enum KernelEntry {
     /// Started or reconnected by this daemon: its state machine and its host connection.
     Live(Box<Kernel>),
     /// Final when the daemon started: only its record.
-    Stored(KernelSessionRecord),
+    Stored(Box<KernelSessionRecord>),
 }
 
 impl KernelEntry {
@@ -167,6 +167,12 @@ impl Kernel {
         &mut self.session
     }
 
+    /// The one run of a Raw-level kernel (spec §4.2).
+    #[must_use]
+    pub fn raw_run(&self) -> Option<RunId> {
+        self.raw_run
+    }
+
     /// Where its host connection is.
     #[must_use]
     pub fn phase(&self) -> HostPhase {
@@ -267,7 +273,7 @@ impl Notebook {
             KernelEntry::Live(Box::new(Kernel::new(session, now.wall, HostPhase::Connecting))),
         );
         let mut plan = Plan::default();
-        self.begin_session(id, current.is_some(), now, &mut plan).map_err(internal)?;
+        self.begin_session(id, current.is_some(), &mut plan).map_err(internal)?;
         Ok((info, plan))
     }
 
@@ -311,7 +317,6 @@ impl Notebook {
         &mut self,
         id: KernelSessionId,
         restarted: bool,
-        now: Now,
         plan: &mut Plan,
     ) -> Result<(), String> {
         let (surface_id, level) = {
@@ -1008,7 +1013,7 @@ impl Notebook {
             return;
         }
         kernel.started_at = now.wall;
-        if let Err(error) = self.begin_session(id, true, now, plan) {
+        if let Err(error) = self.begin_session(id, true, plan) {
             tracing::warn!(kernel_session = %id, %error, "the restarted kernel could not start");
         }
     }
@@ -1077,14 +1082,14 @@ impl Notebook {
         };
         self.publish_kernel(info);
         plan.write(Write::UpdateKernel(ended.clone()));
-        self.kernels.insert(id, KernelEntry::Stored(ended));
+        self.kernels.insert(id, KernelEntry::Stored(Box::new(ended)));
         plan
     }
 
     /// Keeps a kernel session as the store records it, without a state machine (a live one
     /// whose host is not reconnected, `crate::seam::resume_at_start`).
     pub fn keep_stored(&mut self, record: KernelSessionRecord) {
-        self.kernels.insert(record.info.id, KernelEntry::Stored(record));
+        self.kernels.insert(record.info.id, KernelEntry::Stored(Box::new(record)));
     }
 
     /// The host task of `id` ended. A final session's entry keeps only its record.
@@ -1093,7 +1098,7 @@ impl Notebook {
             Some(KernelEntry::Live(kernel)) if kernel.session.state().is_final() => kernel.record(),
             _ => return,
         };
-        self.kernels.insert(id, KernelEntry::Stored(record));
+        self.kernels.insert(id, KernelEntry::Stored(Box::new(record)));
     }
 
     /// Whether `id` waits for its predecessor (a restart) and has no host task yet.

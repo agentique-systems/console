@@ -171,7 +171,7 @@ fn a_raw_kernel_is_one_run_that_ends_unknown_with_its_kernel() {
     let writes: Vec<&Write> = commits(&plan).into_iter().flat_map(|c| c.writes.iter()).collect();
     assert!(matches!(writes[0], Write::InsertKernel(record) if record.info.id == kernel));
     assert!(matches!(writes[1], Write::UpdateSurface(s, 1) if s.kernel == Some(kernel)));
-    let run = notebook.live(kernel).raw_run.expect("the one run of a Raw kernel");
+    let run = notebook.live(kernel).raw_run().expect("the one run of a Raw kernel");
     assert_eq!(notebook.live(kernel).session().state(), KernelState::Busy(run));
     let doc = notebook.document(document).unwrap();
     assert_eq!(doc.run(run).unwrap().submitted_text, "", "a Raw run is given no text");
@@ -431,7 +431,7 @@ fn startup_and_background_output_get_cells_of_their_own() {
 fn unflushed_output_is_flushed_by_size_and_by_time() {
     let (mut notebook, surface, _document) = notebook(KernelLevel::Raw);
     let kernel = started(&mut notebook, surface);
-    let run = notebook.live(kernel).raw_run.unwrap();
+    let run = notebook.live(kernel).raw_run().unwrap();
     notebook.host_event(
         kernel,
         1,
@@ -695,7 +695,7 @@ fn a_lost_host_interrupts_the_run_and_says_why_in_the_document() {
 fn a_host_that_never_starts_fails_the_session() {
     let (mut notebook, surface, document) = notebook(KernelLevel::Raw);
     let (info, _) = notebook.start_kernel(surface, size(), None, at(1)).unwrap();
-    let run = notebook.live(info.id).raw_run.unwrap();
+    let run = notebook.live(info.id).raw_run().unwrap();
     notebook.host_failed(info.id, HostFailure::NotStarted, at(2));
     assert_eq!(
         notebook.live(info.id).session().state(),

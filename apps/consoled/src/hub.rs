@@ -34,7 +34,6 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use console_domain::ids::{KernelSessionId, PaneId, ViewId};
-use console_domain::kernel::KernelSessionInfo;
 use console_domain::screen::ScreenUpdate;
 use console_protocol::Channel;
 use console_protocol::client::{self, OperationId, pb};
@@ -672,7 +671,8 @@ impl Hub {
             Request::GetPaneDraft(get) => return self.pane_draft(conn, request_id, get),
             _ => {}
         }
-        let served = self.core.as_mut().and_then(|core| core.notebook.serve(request, Now::now()));
+        let served =
+            self.core.as_mut().and_then(|core| core.notebook.serve(request, Now::current()));
         match served {
             Some(Ok((answer, plan))) if plan.is_empty() => Outcome::Now(answer, Next::Continue),
             Some(Ok((answer, plan))) => Outcome::Planned(answer, plan),
@@ -840,7 +840,7 @@ impl Hub {
         let mut plan = Plan::default();
         let Some(core) = self.core.as_mut() else { return plan };
         core.stop_when_ended = true;
-        let now = Now::now();
+        let now = Now::current();
         for kernel in kernels {
             match core.notebook.end_kernel(*kernel, now) {
                 Ok(ended) => plan.extend(ended),
