@@ -235,7 +235,8 @@ proptest! {
         // Controls are removed first: a removed character does not separate CR from LF.
         let kept: String =
             text.chars().filter(|c| !c.is_control() || matches!(c, '\t' | '\r' | '\n')).collect();
-        prop_assert_eq!(payload, normalise_newlines(&kept).as_str());
+        let expected = normalise_newlines(&kept);
+        prop_assert_eq!(payload, expected.as_str());
     }
 }
 
