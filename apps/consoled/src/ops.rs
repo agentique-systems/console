@@ -40,6 +40,7 @@
 //! process (another daemon instance ID, spec §7.2) cannot rely on it; `console-client` does not
 //! repeat an operation there.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::mem::Discriminant;
 use std::time::Duration;
@@ -301,21 +302,21 @@ impl OperationLog {
             }
             return Ok(Check::New);
         };
-        if stream.counter.checked_add(1) == Some(id.counter) {
-            Ok(Check::New)
-        } else if id.counter == stream.counter {
-            if stream.kind == std::mem::discriminant(request) {
+        match id.counter.cmp(&stream.counter) {
+            Ordering::Greater if stream.counter.checked_add(1) == Some(id.counter) => {
+                Ok(Check::New)
+            }
+            Ordering::Greater => Err(unsupported("a sequenced id skipped a counter of its stream")),
+            Ordering::Equal if stream.kind == std::mem::discriminant(request) => {
                 Ok(Check::Repeat(Box::new(stream.answer.clone())))
-            } else {
+            }
+            Ordering::Equal => {
                 Err(unsupported("the sequenced id was already used for another kind of request"))
             }
-        } else if id.counter < stream.counter {
-            Err(unsupported(
+            Ordering::Less => Err(unsupported(
                 "a repeat of a request before the last one of its stream; at most one request \
                  of a stream may wait for its answer",
-            ))
-        } else {
-            Err(unsupported("a sequenced id skipped a counter of its stream"))
+            )),
         }
     }
 
