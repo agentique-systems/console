@@ -286,7 +286,9 @@ pub(super) fn text_field_a11y(
     anchor: usize,
     head: usize,
 ) {
-    builder.parent_node().set_value(text.to_owned());
+    if std::env::var_os("M109_DIAG_TEXTINPUT").is_none() {
+        builder.parent_node().set_value(text.to_owned());
+    }
     let mut runs = Vec::new();
     let mut start = 0;
     let lines: Vec<&str> = text.split('\n').collect();
@@ -451,7 +453,9 @@ impl Element for EditorElement {
         if focus.is_focused(window)
             && let Some(caret) = prepaint.caret
         {
-            crate::keys::place_system_caret(caret, window);
+            if std::env::var_os("M109_DIAG_NOCARET").is_none() {
+                crate::keys::place_system_caret(caret, window);
+            }
             window.paint_quad(fill(caret, prepaint.caret_color));
         }
         self.editor.update(cx, |editor, _| editor.layout = Some(layout));
