@@ -19,15 +19,14 @@ use prost::Message;
 
 use crate::SyncError;
 
-/// What a subscriber receives next from its document.
-#[derive(Debug)]
-pub(crate) enum Pull {
-    /// A snapshot page or a delta.
-    Message(pb::server_message::Body),
-    /// The subscriber needs a delta the document no longer keeps. Its subscription has been
-    /// removed.
-    Overrun,
-}
+/// The subscriber needs a delta the document no longer keeps. Its subscription has been
+/// removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Overrun;
+
+/// What a subscriber receives next from its document: a snapshot page or a delta, or
+/// [`Overrun`].
+pub(crate) type Pull = Result<pb::server_message::Body, Overrun>;
 
 /// One kept delta, encoded once for every subscriber.
 #[derive(Debug)]
@@ -187,7 +186,7 @@ impl<C: Copy + Ord> DocumentPublisher<C> {
                 drop(pages);
                 self.release_pages();
             }
-            return Some(Pull::Message(pb::server_message::Body::SnapshotPage(page)));
+            return Some(Ok(pb::server_message::Body::SnapshotPage(page)));
         }
         if subscriber.next_seq > self.seq {
             return None;
@@ -200,11 +199,11 @@ impl<C: Copy + Ord> DocumentPublisher<C> {
         match kept {
             Some(kept) => {
                 subscriber.next_seq += 1;
-                Some(Pull::Message(pb::server_message::Body::Delta(kept.delta.clone())))
+                Some(Ok(pb::server_message::Body::Delta(kept.delta.clone())))
             }
             None => {
                 self.subscribers.remove(&client);
-                Some(Pull::Overrun)
+                Some(Err(Overrun))
             }
         }
     }
@@ -235,8 +234,8 @@ mod tests {
         let mut out = Vec::new();
         while let Some(pull) = publisher.pull(client) {
             match pull {
-                Pull::Message(body) => out.push(body),
-                Pull::Overrun => panic!("overrun"),
+                Ok(body) => out.push(body),
+                Err(Overrun) => panic!("overrun"),
             }
         }
         out
@@ -311,7 +310,7 @@ mod tests {
         drain(&mut publisher, 1);
         publisher.publish(&add(&mut daemon, "a")).unwrap();
         publisher.publish(&add(&mut daemon, "b")).unwrap();
-        assert!(matches!(publisher.pull(1), Some(Pull::Overrun)));
+        assert!(matches!(publisher.pull(1), Some(Err(Overrun))));
         assert!(publisher.is_idle(), "the overrun subscription is removed");
         assert!(publisher.pull(1).is_none());
     }

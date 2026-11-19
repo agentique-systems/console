@@ -51,7 +51,7 @@ use console_domain::screen::{Screen, ScreenError, ScreenUpdate};
 use console_protocol::client::pb;
 use console_protocol::common::{ConvertError, STREAM_TARGET_LEN, WireId};
 
-use document::{DocumentPublisher, Pull};
+use document::{DocumentPublisher, Overrun};
 use kernels::KernelSessions;
 use screen::LiveScreen;
 
@@ -451,16 +451,16 @@ impl<C: Copy + Ord> SyncService<C> {
                 Subscription::Screen(run) => screens
                     .get_mut(&run)
                     .and_then(|screen| screen.pull(client))
-                    .map(|part| Pull::Message(StreamBody::Screen(part))),
-                Subscription::KernelSessions => kernels.pull(client).map(Pull::Message),
+                    .map(|part| Ok(StreamBody::Screen(part))),
+                Subscription::KernelSessions => kernels.pull(client).map(Ok),
             };
             match pulled {
                 None => {}
-                Some(Pull::Message(body)) => {
+                Some(Ok(body)) => {
                     state.turn = index + 1;
                     return Some(body);
                 }
-                Some(Pull::Overrun) => {
+                Some(Err(Overrun)) => {
                     state.subscriptions.remove(index);
                     state.turn = index;
                     let Subscription::Document(document) = subscription else { return None };
