@@ -222,7 +222,7 @@ fn a_raw_kernel_is_one_run_that_ends_unknown_with_its_kernel() {
         at(11),
     );
     assert!(
-        matches!(&plan.steps()[..], [Step::Append { first_line: 0, lines, .. }] if lines.len() == 2)
+        matches!(plan.steps(), [Step::Append { first_line: 0, lines, .. }] if lines.len() == 2)
     );
     assert!(durable(&plan).is_empty(), "lines are acknowledged after their flush");
 
