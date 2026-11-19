@@ -6,14 +6,17 @@
 //!
 //! ```text
 //! ┌ pane header: title · kernel · directory ─────────────────────────────┐
-//! │ cells, in document order (scrolls)        │ or, while a program uses  │
-//! │   command cell: header, output, live grid │ the alternate screen: its │
-//! │   output / system cell: heading, output   │ screen, filling the pane  │
+//! │ the visible cells, at the offsets the      │ or, while a program uses │
+//! │ height index gives (virtualised, §8.2):    │ the alternate screen:    │
+//! │   command cell: header, output rows, live  │ its screen, filling the  │
+//! │   output / system cell: heading, rows      │ pane (§5.4)              │
 //! └──────────────────────────────────────────────────────────────────────┘
 //! ```
 //!
-//! * **Finished output** is painted on the terminal grid in the terminal font, from fetched
-//!   lines (spec §3.8, §7.4 kind 2).
+//! * **Only what is visible is built** (spec §8.2 "Virtualization"): the cells the viewport
+//!   shows, plus a margin, and inside a tall cell only its visible output rows.
+//! * **Finished output** is painted on the terminal grid in the terminal font, wrapped at the
+//!   pane's width (spec §3.8).
 //! * **A live screen** is painted at the terminal's size (spec §7.6): in a narrower pane it is
 //!   clipped, in a wider one it is letterboxed, and its box shows how large the terminal is.
 //! * **The terminal size this pane wants** follows from the pane's size and the terminal font
@@ -21,33 +24,32 @@
 
 use std::cell::Cell as StdCell;
 use std::collections::{HashMap, HashSet};
-use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use console_domain::document::{Cell, CellKind, CommandCell, SystemNotice};
+use console_document_view::OutputRow;
+use console_domain::document::{CellKind, SystemNotice};
 use console_domain::ids::{CellId, RunId};
 use console_domain::kernel::TerminalSize;
-use console_domain::output::OutputSource;
-use console_domain::run::{Run, RunStatus};
+use console_domain::run::RunStatus;
 use console_domain::time::Timestamp;
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Div, Entity, Font, FontWeight, IntoElement, Pixels,
-    Render, Role, ScrollHandle, SharedString, Size, Stateful, Task, Window, canvas, div,
-    prelude::*, px, rgb,
+    Render, Role, ScrollEvent, SharedString, Size, Stateful, Task, Window, canvas, div, prelude::*,
+    px, rgb,
 };
 
-use super::model::{CellView, LiveScreen, NotebookModel, OutputView};
+use super::model::{CellView, FrameCell, Geometry, LiveScreen, NotebookModel, px_of, units};
 use super::text::{LIVE_TITLE_MAX_COLS, local_time, pane_header};
 use crate::cell::{
     CellAction, CellTheme, CommandHeaderModel, Notice, NoticeModel, cell_notice, collapsed_notice,
-    command_header_from, display_body, display_cwd, format_lines, header_content,
+    command_header_from, display_body, display_cwd, header_content, notice_content,
 };
 use crate::daemon::{ConnectionMessage, DaemonConnection, DaemonRequest, display_line};
 use crate::terminal::{
-    CellMetrics, GridCache, GridOptions, GridSnapshot, TerminalTheme, default_terminal_font,
-    grid_row, grid_size_for, screen_snapshot, terminal_grid, used_rows,
+    CellAttrs, CellMetrics, GridCache, GridOptions, GridRow, GridSnapshot, StyleRun, TerminalTheme,
+    default_terminal_font, grid_size_for, screen_snapshot, terminal_grid, wrapped_row,
 };
 
 /// Stable identifiers of the pane's elements: GPUI element id, external accessibility id (UI
@@ -57,7 +59,7 @@ pub mod pane_id {
     pub const PANE: &str = "console.pane";
     /// The pane header: surface, kernel, directory.
     pub const HEADER: &str = "console.pane.header";
-    /// The scrolling list of cells.
+    /// The region of the cells.
     pub const CELLS: &str = "console.pane.cells";
     /// The region a full-screen program fills (spec §5.4).
     pub const FULL_SCREEN: &str = "console.pane.full-screen";
@@ -71,16 +73,32 @@ pub fn live_screen_id(run: RunId) -> String {
     format!("console.run.{run}.screen")
 }
 
-/// The id of a part of the output of `cell`: `head`, `tail` or `lines`.
+/// The id of the `part`-th stretch of output rows of `cell` in a frame: `0` is the first, and
+/// the tail of collapsed output follows its head.
 #[must_use]
-pub fn output_id(cell: CellId, part: &str) -> String {
+pub fn output_id(cell: CellId, part: usize) -> String {
     format!("console.cell.{cell}.output.{part}")
+}
+
+/// The id of the column one cell is drawn in.
+#[must_use]
+pub fn cell_id(cell: CellId) -> String {
+    format!("console.cell.{cell}")
 }
 
 /// Font size of output and live screens, in logical pixels.
 const TERMINAL_FONT_SIZE: f32 = 13.;
 /// Padding around the cells and around a full-screen program, in logical pixels.
 const BODY_PADDING: f32 = 8.;
+/// Space above each cell, in logical pixels.
+const CELL_GAP: f32 = 8.;
+/// Space between a cell's header and its output, in logical pixels.
+const HEADER_GAP: f32 = 4.;
+/// What a header's frame adds to its rows: borders and padding (`cell::header`), in logical
+/// pixels.
+const HEADER_FRAME: f32 = 14.;
+/// How far beyond the viewport cells are built, in viewport heights (spec §8.2).
+const OVERDRAW_VIEWPORTS: u64 = 1;
 
 /// Colours of the pane that are not the cells' (the shell's palette, `root.rs`).
 mod color {
@@ -96,7 +114,8 @@ mod color {
 pub struct PaneText {
     /// The pane header.
     pub header: String,
-    /// The accessible label of every cell's header or heading, in document order.
+    /// The accessible label of the header or heading of every cell that was built, in
+    /// document order.
     pub cells: Vec<String>,
     /// The run whose program filled the pane.
     pub full_screen: Option<RunId>,
@@ -113,11 +132,12 @@ pub struct NotebookPane {
     terminal_theme: Arc<TerminalTheme>,
     font: Font,
     font_size: Pixels,
+    /// The height of a row of text in the last frame, in logical pixels.
+    row_px: f32,
     /// The shaping cache of each grid region shown in the last frame, by element id.
     grids: HashMap<SharedString, GridCache>,
-    /// Snapshots of output ranges and live screens, by what they show and its revision.
-    snapshots: HashMap<SnapshotKey, (u64, Arc<GridSnapshot>)>,
-    scroll: ScrollHandle,
+    /// Snapshots of live screens, by run and rows shown, with the screen's revision.
+    screens: HashMap<(RunId, usize), (u64, Arc<GridSnapshot>)>,
     /// The size of the pane's body, measured when it is painted.
     body: Rc<StdCell<Option<Size<Pixels>>>>,
     terminal_size: Option<TerminalSize>,
@@ -125,15 +145,6 @@ pub struct NotebookPane {
     renders: u64,
     /// Receives what the connection says. Dropping it stops listening.
     _messages: Option<Task<()>>,
-}
-
-/// What a cached grid snapshot shows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum SnapshotKey {
-    /// Lines `start..end` of a stream.
-    Lines(OutputSource, u64, u64),
-    /// The first `rows` rows of a live screen.
-    Screen(RunId, usize),
 }
 
 impl NotebookPane {
@@ -159,9 +170,9 @@ impl NotebookPane {
             terminal_theme: Arc::new(TerminalTheme::dark()),
             font: default_terminal_font(cx),
             font_size: px(TERMINAL_FONT_SIZE),
+            row_px: 16.,
             grids: HashMap::new(),
-            snapshots: HashMap::new(),
-            scroll: ScrollHandle::new(),
+            screens: HashMap::new(),
             body: Rc::new(StdCell::new(None)),
             terminal_size: None,
             shown: PaneText::default(),
@@ -196,14 +207,13 @@ impl NotebookPane {
     }
 
     fn receive(&mut self, message: ConnectionMessage, cx: &mut Context<Self>) {
-        let at_bottom = self.at_bottom();
         match message {
             ConnectionMessage::Connected { instance, requests } => {
                 self.model.connected(instance);
                 self.requests = Some(requests);
             }
             ConnectionMessage::Event(event) => {
-                let requests = self.model.apply(event);
+                let requests = self.model.apply(*event);
                 self.send(requests);
             }
             ConnectionMessage::Disconnected => {
@@ -211,17 +221,7 @@ impl NotebookPane {
                 self.requests = None;
             }
         }
-        // Follow new output while the view is at its end (spec §8.2 "Follow mode").
-        if at_bottom {
-            self.scroll.scroll_to_bottom();
-        }
         cx.notify();
-    }
-
-    /// Whether the cells are scrolled to their end, as far as the last layout knows.
-    fn at_bottom(&self) -> bool {
-        let max = self.scroll.max_offset().y;
-        self.scroll.offset().y <= -max + px(1.)
     }
 
     fn send(&self, requests: Vec<DaemonRequest>) {
@@ -244,7 +244,7 @@ impl NotebookPane {
         });
         let mut requests = Vec::new();
         match action {
-            CellAction::ToggleCollapse => requests = self.model.toggle_collapsed(cell),
+            CellAction::ToggleCollapse => self.model.toggle_collapsed(cell),
             CellAction::CopyCommand => {
                 if let Some((_, command)) = command {
                     cx.write_to_clipboard(ClipboardItem::new_string(command.text.clone()));
@@ -272,8 +272,21 @@ impl NotebookPane {
         cx.notify();
     }
 
-    /// Works out the terminal size from the body's last measured size.
-    fn update_terminal_size(&mut self, metrics: &CellMetrics) {
+    fn on_scroll(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
+        let delta = event.delta.pixel_delta(px(self.row_px));
+        // A wheel turned down gives a negative delta; the document moves up.
+        let down = -f32::from(delta.y);
+        let magnitude = i64::try_from(units(down.abs())).unwrap_or(i64::MAX);
+        let amount = if down < 0. { -magnitude } else { magnitude };
+        if amount != 0 {
+            self.model.scroll_by(amount);
+            cx.notify();
+        }
+    }
+
+    /// Lays the pane out for its measured size and the terminal font.
+    fn update_layout(&mut self, metrics: &CellMetrics) {
+        self.row_px = f32::from(metrics.line_height);
         let Some(body) = self.body.get() else { return };
         let padding = px(2. * BODY_PADDING);
         let inner = Size {
@@ -282,6 +295,14 @@ impl NotebookPane {
         };
         let (cols, rows) = grid_size_for(inner, metrics);
         self.terminal_size = Some(TerminalSize::clamped(u32::from(cols), u32::from(rows)));
+        let cell_width = f32::from(metrics.cell_width);
+        self.model.set_geometry(Geometry {
+            cols: u32::from(cols),
+            row_height: units(self.row_px),
+            cell_chrome: units(self.row_px + HEADER_FRAME + HEADER_GAP + CELL_GAP),
+            metrics: (u64::from(cell_width.to_bits()) << 32) | u64::from(self.row_px.to_bits()),
+        });
+        self.model.set_viewport_height(units(f32::from(body.height)));
     }
 }
 
@@ -289,7 +310,7 @@ impl Render for NotebookPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.renders += 1;
         let metrics = CellMetrics::measure(&self.font, self.font_size, window);
-        self.update_terminal_size(&metrics);
+        self.update_layout(&metrics);
         let now = Timestamp(
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -304,6 +325,21 @@ impl Render for NotebookPane {
             view.update(cx, |pane, cx| pane.on_cell_action(cell, action, cx)).ok();
         };
 
+        let full_screen = self.model.full_screen_run();
+        // The frame: visible cells, their output rows, and the lines to fetch (spec §8.2).
+        let overdraw = self
+            .body
+            .get()
+            .map_or(0, |body| units(f32::from(body.height)).saturating_mul(OVERDRAW_VIEWPORTS));
+        let frame =
+            if full_screen.is_none() { self.model.frame(overdraw) } else { Default::default() };
+        self.send(frame.requests);
+        let outputs: Vec<Vec<OutputRow>> = frame
+            .cells
+            .iter()
+            .map(|cell| self.model.output_rows(cell.id, cell.output_rows.clone()))
+            .collect();
+
         let mut shown = PaneText { header: header.clone(), ..PaneText::default() };
         let mut painter = Painter {
             model: &self.model,
@@ -312,19 +348,30 @@ impl Render for NotebookPane {
             font: &self.font,
             font_size: self.font_size,
             metrics,
+            row_px: self.row_px,
+            cols: self.model.geometry().cols,
+            revision: self.renders,
             grids: &mut self.grids,
-            snapshots: &mut self.snapshots,
+            screens: &mut self.screens,
             used_grids: HashSet::new(),
-            used_snapshots: HashSet::new(),
+            used_screens: HashSet::new(),
             shown: &mut shown,
         };
-        let body = match self.model.full_screen_run() {
+        let body = match full_screen {
             Some(run) => painter.full_screen(run),
-            None => painter.cells(&self.scroll, now, &on_action),
+            None => {
+                let cells: Vec<AnyElement> = frame
+                    .cells
+                    .iter()
+                    .zip(outputs)
+                    .map(|(cell, rows)| painter.cell(cell, rows, now, &on_action))
+                    .collect();
+                painter.cells_region(cells)
+            }
         };
-        let (used_grids, used_snapshots) = (painter.used_grids, painter.used_snapshots);
+        let (used_grids, used_screens) = (painter.used_grids, painter.used_screens);
         self.grids.retain(|id, _| used_grids.contains(id));
-        self.snapshots.retain(|key, _| used_snapshots.contains(key));
+        self.screens.retain(|key, _| used_screens.contains(key));
         self.shown = shown;
 
         let measured = Rc::clone(&self.body);
@@ -333,8 +380,9 @@ impl Render for NotebookPane {
             move |bounds, _window, cx| {
                 if measured.get() != Some(bounds.size) {
                     measured.set(Some(bounds.size));
-                    // A new size changes the terminal size this pane wants. A view cannot be
-                    // invalidated while the window draws, so the pane is told after the frame.
+                    // A new size changes the layout and the terminal size this pane wants. A
+                    // view cannot be invalidated while the window draws, so the pane is told
+                    // after the frame.
                     cx.defer(move |cx| {
                         pane.update(cx, |_, cx| cx.notify()).ok();
                     });
@@ -345,13 +393,26 @@ impl Render for NotebookPane {
         .absolute()
         .size_full();
 
+        let body = div()
+            .id("console.pane.body")
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .on_scroll(
+                cx.listener(|pane, event: &ScrollEvent, _window, cx| pane.on_scroll(event, cx)),
+            )
+            .child(measure)
+            .child(body);
+
         identified(pane_id::PANE)
             .size_full()
             .min_h_0()
             .flex()
             .flex_col()
             .child(pane_header_element(&header))
-            .child(div().relative().flex_1().min_h_0().flex().flex_col().child(measure).child(body))
+            .child(body)
     }
 }
 
@@ -386,33 +447,29 @@ struct Painter<'a> {
     font: &'a Font,
     font_size: Pixels,
     metrics: CellMetrics,
+    row_px: f32,
+    cols: u32,
+    /// Changes every frame: the accessibility text of an output region is built again.
+    revision: u64,
     grids: &'a mut HashMap<SharedString, GridCache>,
-    snapshots: &'a mut HashMap<SnapshotKey, (u64, Arc<GridSnapshot>)>,
+    screens: &'a mut HashMap<(RunId, usize), (u64, Arc<GridSnapshot>)>,
     used_grids: HashSet<SharedString>,
-    used_snapshots: HashSet<SnapshotKey>,
+    used_screens: HashSet<(RunId, usize)>,
     shown: &'a mut PaneText,
 }
 
 impl Painter<'_> {
-    /// The cells in document order, in a scrolling column.
-    fn cells<F>(&mut self, scroll: &ScrollHandle, now: Timestamp, on_action: &F) -> AnyElement
-    where
-        F: Fn(CellId, CellAction, &mut Window, &mut App) + Clone + 'static,
-    {
-        let model = self.model;
-        let views: Vec<CellView<'_>> = model.cells().collect();
-        let column = identified(pane_id::CELLS)
+    /// The region of the cells, each at its offset; or the text shown instead of cells.
+    fn cells_region(&mut self, cells: Vec<AnyElement>) -> AnyElement {
+        let region = identified(pane_id::CELLS)
             .role(Role::Group)
             .aria_label("Cells")
+            .relative()
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(scroll)
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p(px(BODY_PADDING));
-        if views.is_empty() {
+            .overflow_hidden()
+            .line_height(px(self.row_px));
+        if cells.is_empty() {
             let text = if self.model.document().is_some() {
                 "No cells yet."
             } else if self.model.placement().is_some() {
@@ -421,109 +478,108 @@ impl Painter<'_> {
                 "Waiting for the daemon…"
             };
             self.shown.empty = Some(text.to_owned());
-            return column.child(empty_text(text)).into_any_element();
+            return region.p(px(BODY_PADDING)).child(empty_text(text)).into_any_element();
         }
-        let elements: Vec<AnyElement> =
-            views.into_iter().map(|view| self.cell(view, now, on_action)).collect();
-        column.children(elements).into_any_element()
+        region.children(cells).into_any_element()
     }
 
-    fn cell<F>(&mut self, view: CellView<'_>, now: Timestamp, on_action: &F) -> AnyElement
-    where
-        F: Fn(CellId, CellAction, &mut Window, &mut App) + Clone + 'static,
-    {
-        match view {
-            CellView::Command { cell, command, run, output, live } => {
-                self.command_cell(cell, command, run, output, live, now, on_action)
-            }
-            CellView::BackgroundOutput { cell, output, lines } => {
-                let notice = Notice::BackgroundOutput { at: local_time(output.started_at) };
-                self.notice_cell(cell, notice, Some(lines), on_action)
-            }
-            CellView::System { cell, notice, lines } => {
-                let notice = match notice {
-                    SystemNotice::KernelRestarted { .. } => Notice::KernelRestarted,
-                    SystemNotice::SessionEnded { reason, .. } => Notice::SessionEnded(*reason),
-                    SystemNotice::StartupOutput(_) => Notice::StartupOutput,
-                };
-                self.notice_cell(cell, notice, lines, on_action)
-            }
-            CellView::Markdown { cell, source } => self.markdown_cell(cell, source),
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn command_cell<F>(
+    /// One visible cell, at its offset, as high as the height index says.
+    fn cell<F>(
         &mut self,
-        cell: &Cell,
-        command: &CommandCell,
-        run: Option<&Run>,
-        output: Option<OutputView>,
-        live: Option<&LiveScreen>,
+        frame: &FrameCell,
+        rows: Vec<OutputRow>,
         now: Timestamp,
         on_action: &F,
     ) -> AnyElement
     where
         F: Fn(CellId, CellAction, &mut Window, &mut App) + Clone + 'static,
     {
-        let header = CommandHeaderModel {
-            cell: cell.id,
-            text: command.text.clone(),
-            run: run.cloned(),
-            earlier_runs: command.runs.len().saturating_sub(1),
-            exec_env: self.model.exec_env(),
-            now,
-            collapsed: output.as_ref().is_some_and(|output| output.collapsed),
-            can_run: self.model.can_run(),
+        let model = self.model;
+        let heading_px = px_of(frame.chrome as i64) - CELL_GAP - HEADER_GAP;
+        let heading = match model.cell_view(frame.id) {
+            Some(CellView::Command { cell, command, run, .. }) => {
+                let header = CommandHeaderModel {
+                    cell: cell.id,
+                    text: command.text.clone(),
+                    run: run.cloned(),
+                    earlier_runs: command.runs.len().saturating_sub(1),
+                    exec_env: model.exec_env(),
+                    now,
+                    collapsed: model.is_collapsed(cell.id),
+                    can_run: model.can_run(),
+                };
+                let content = header_content(&header);
+                self.shown.cells.push(content.label.clone());
+                command_header_from(cell.id, Arc::new(content), self.theme, on_action.clone())
+                    .into_any_element()
+            }
+            Some(CellView::BackgroundOutput { cell, output }) => {
+                let notice = Notice::BackgroundOutput { at: local_time(output.started_at) };
+                self.notice(cell.id, notice, on_action)
+            }
+            Some(CellView::System { cell, notice }) => {
+                let notice = match notice {
+                    SystemNotice::KernelRestarted { .. } => Notice::KernelRestarted,
+                    SystemNotice::SessionEnded { reason, .. } => Notice::SessionEnded(*reason),
+                    SystemNotice::StartupOutput(_) => Notice::StartupOutput,
+                };
+                self.notice(cell.id, notice, on_action)
+            }
+            Some(CellView::Markdown { source, .. }) => self.markdown(source),
+            None => div().into_any_element(),
         };
-        let content = header_content(&header);
-        self.shown.cells.push(content.label.clone());
-        let mut column = cell_column(cell.id).child(command_header_from(
-            cell.id,
-            Arc::new(content),
-            self.theme,
-            on_action.clone(),
-        ));
-        if let Some(output) = &output {
-            column = column.children(self.output(cell.id, output, on_action));
-        }
-        if let (Some(live), Some(run)) = (live, run) {
-            column = column.child(self.live(run.id, live, false));
+
+        let id = frame.id;
+        let mut column = div()
+            .debug_selector(move || cell_id(id))
+            .absolute()
+            .top(px(px_of(frame.top)))
+            .left(px(BODY_PADDING))
+            .right(px(BODY_PADDING))
+            .h(px(px_of(i64::try_from(frame.height).unwrap_or(i64::MAX))))
+            .overflow_hidden()
+            .child(
+                div()
+                    .absolute()
+                    .top(px(CELL_GAP))
+                    .left_0()
+                    .right_0()
+                    .h(px(heading_px.max(0.)))
+                    .overflow_hidden()
+                    .child(heading),
+            );
+        column = column.children(self.output(frame, rows, on_action));
+        if let (Some(live_top), Some(CellView::Command { run: Some(run), live: Some(live), .. })) =
+            (frame.live_top, model.cell_view(frame.id))
+        {
+            column = column.child(
+                div()
+                    .absolute()
+                    .top(px(px_of(i64::try_from(live_top).unwrap_or(i64::MAX))))
+                    .left_0()
+                    .right_0()
+                    .child(self.live(run.id, live, false)),
+            );
         }
         column.into_any_element()
     }
 
-    fn notice_cell<F>(
-        &mut self,
-        cell: &Cell,
-        notice: Notice,
-        lines: Option<OutputView>,
-        on_action: &F,
-    ) -> AnyElement
+    fn notice<F>(&mut self, cell: CellId, notice: Notice, on_action: &F) -> AnyElement
     where
         F: Fn(CellId, CellAction, &mut Window, &mut App) + Clone + 'static,
     {
-        let model = NoticeModel {
-            cell: cell.id,
-            notice,
-            lines: lines.as_ref().map_or(0, |lines| lines.kept.end - lines.kept.start),
-            collapsed: lines.as_ref().is_some_and(|lines| lines.collapsed),
-        };
-        self.shown.cells.push(crate::cell::notice_content(&model).label);
-        let mut column =
-            cell_column(cell.id).child(cell_notice(&model, self.theme, on_action.clone()));
-        if let Some(lines) = &lines {
-            column = column.children(self.output(cell.id, lines, on_action));
-        }
-        column.into_any_element()
+        let lines = self.model.output_of(cell).map_or(0, |(_, size)| size.lines - size.first_line);
+        let model = NoticeModel { cell, notice, lines, collapsed: self.model.is_collapsed(cell) };
+        self.shown.cells.push(notice_content(&model).label);
+        cell_notice(&model, self.theme, on_action.clone()).into_any_element()
     }
 
-    fn markdown_cell(&mut self, cell: &Cell, source: &str) -> AnyElement {
+    fn markdown(&mut self, source: &str) -> AnyElement {
         const MAX_LINES: usize = 200;
         const MAX_COLS: usize = 200;
         let text = display_body(source, MAX_LINES, MAX_COLS);
         self.shown.cells.push(format!("note: {}", text.lines.first().cloned().unwrap_or_default()));
-        cell_column(cell.id)
+        div()
             .px_2()
             .children(text.lines.iter().map(|line| {
                 div().overflow_hidden().child(if line.is_empty() {
@@ -536,73 +592,87 @@ impl Painter<'_> {
             .into_any_element()
     }
 
-    /// The shown lines of an output: one grid per range, with the collapsed notice between the
-    /// head and the tail, and a note for expanded lines that are not shown.
-    fn output<F>(&mut self, cell: CellId, output: &OutputView, on_action: &F) -> Vec<AnyElement>
+    /// The visible output rows of a cell, at their rows: stretches of text on the grid, and
+    /// the "show all" control where collapsed output hides lines (spec §3.4).
+    fn output<F>(
+        &mut self,
+        frame: &FrameCell,
+        rows: Vec<OutputRow>,
+        on_action: &F,
+    ) -> Vec<AnyElement>
     where
         F: Fn(CellId, CellAction, &mut Window, &mut App) + Clone + 'static,
     {
         let mut parts = Vec::new();
-        match &output.preview {
-            Some(preview) => {
-                parts.extend(self.lines(cell, "head", output.source, preview.head.clone()));
-                parts.push(
-                    collapsed_notice(cell, preview.hidden_lines(), self.theme, on_action.clone())
-                        .into_any_element(),
-                );
-                parts.extend(self.lines(cell, "tail", output.source, preview.tail.clone()));
-            }
-            None => {
-                let earlier =
-                    output.shown.first().map_or(0, |shown| shown.start - output.kept.start);
-                if earlier > 0 {
-                    let note = format!("{} earlier not shown", format_lines(earlier));
+        let mut stretch: Vec<GridRow> = Vec::new();
+        let mut stretch_start = frame.output_rows.start;
+        // The number of the next stretch of rows: its element id.
+        let mut part = 0;
+        let first = frame.output_rows.start;
+        for (index, row) in (first..).zip(rows) {
+            match row {
+                OutputRow::Text { line, span } => stretch.push(wrapped_row(&line.row(&span))),
+                OutputRow::Pending => stretch.push(GridRow::default()),
+                OutputRow::Removed => stretch.push(removed_row()),
+                OutputRow::Hidden { lines } => {
+                    let rows = std::mem::take(&mut stretch);
+                    if let Some(element) = self.stretch(frame, stretch_start, rows, part) {
+                        parts.push(element);
+                        part += 1;
+                    }
+                    let notice = collapsed_notice(frame.id, lines, self.theme, on_action.clone())
+                        .into_any_element();
                     parts.push(
                         div()
-                            .text_xs()
-                            .text_color(rgb(color::MUTED))
-                            .child(note)
+                            .absolute()
+                            .top(px(self.row_top(frame, index)))
+                            .left_0()
+                            .right_0()
+                            .h(px(self.row_px))
+                            .overflow_hidden()
+                            .child(notice)
                             .into_any_element(),
                     );
-                }
-                for range in &output.shown {
-                    parts.extend(self.lines(cell, "lines", output.source, range.clone()));
+                    stretch_start = index + 1;
                 }
             }
         }
+        parts.extend(self.stretch(frame, stretch_start, stretch, part));
         parts
     }
 
-    /// The fetched lines `range` of `source` on the grid; `None` before the first has arrived.
-    fn lines(
+    /// Where output row `index` of a cell starts, from the cell's top edge, in logical pixels.
+    fn row_top(&self, frame: &FrameCell, index: u64) -> f32 {
+        px_of(i64::try_from(frame.chrome).unwrap_or(i64::MAX)) + self.row_px * index as f32
+    }
+
+    /// One stretch of output rows on the grid, at its first row; `None` when it is empty.
+    fn stretch(
         &mut self,
-        cell: CellId,
-        part: &str,
-        source: OutputSource,
-        range: Range<u64>,
+        frame: &FrameCell,
+        start: u64,
+        rows: Vec<GridRow>,
+        part: usize,
     ) -> Option<AnyElement> {
-        let key = SnapshotKey::Lines(source, range.start, range.end);
-        let revision = self.model.line_revision(source);
-        let model = self.model;
-        let snapshot = self.snapshot(key, revision, || {
-            let lines: Vec<_> = model.lines(source, range).collect();
-            let cols = lines
-                .iter()
-                .map(|line| line.cells)
-                .max()
-                .unwrap_or(1)
-                .clamp(1, u32::from(u16::MAX));
-            GridSnapshot {
-                cols: u16::try_from(cols).unwrap_or(u16::MAX),
-                rows: lines.iter().map(|line| grid_row(&line.text, line.continues)).collect(),
-                cursor: None,
-                revision,
-            }
-        });
-        if snapshot.rows.is_empty() {
+        if rows.is_empty() {
             return None;
         }
-        Some(self.grid(output_id(cell, part), "Output", snapshot))
+        let snapshot = GridSnapshot {
+            cols: u16::try_from(self.cols.max(1)).unwrap_or(u16::MAX),
+            rows,
+            cursor: None,
+            revision: self.revision,
+        };
+        let grid = self.grid(output_id(frame.id, part), "Output", Arc::new(snapshot));
+        Some(
+            div()
+                .absolute()
+                .top(px(self.row_top(frame, start)))
+                .left_0()
+                .right_0()
+                .child(grid)
+                .into_any_element(),
+        )
     }
 
     /// The live screen of `run` (spec §3.5): the rows in use inside the document, or the whole
@@ -610,10 +680,17 @@ impl Painter<'_> {
     /// narrower region, letterboxed in a wider one (spec §7.6).
     fn live(&mut self, run: RunId, live: &LiveScreen, full_screen: bool) -> AnyElement {
         let screen = &live.screen;
-        let rows = if full_screen { screen.rows().len() } else { used_rows(screen) };
-        let snapshot = self.snapshot(SnapshotKey::Screen(run, rows), live.revision, || {
-            screen_snapshot(screen, rows, false, live.revision)
-        });
+        let rows = if full_screen { screen.rows().len() } else { live.rows() as usize };
+        let key = (run, rows);
+        self.used_screens.insert(key);
+        let snapshot = match self.screens.get(&key) {
+            Some((revision, snapshot)) if *revision == live.revision => Arc::clone(snapshot),
+            _ => {
+                let snapshot = Arc::new(screen_snapshot(screen, rows, false, live.revision));
+                self.screens.insert(key, (live.revision, Arc::clone(&snapshot)));
+                snapshot
+            }
+        };
         let size = screen.size();
         let width = self.metrics.cell_width * usize::from(size.cols());
         let height = self.metrics.line_height * rows;
@@ -627,7 +704,9 @@ impl Painter<'_> {
         if let Some(cwd) = screen.cwd() {
             caption.push(display_cwd(cwd, LIVE_TITLE_MAX_COLS));
         }
-        let caption = (!caption.is_empty()).then(|| {
+        // Inside the document the caption would take a row the height index does not count:
+        // it is shown only when the program fills the pane.
+        let caption = (full_screen && !caption.is_empty()).then(|| {
             div()
                 .text_xs()
                 .text_color(rgb(color::MUTED))
@@ -667,24 +746,6 @@ impl Painter<'_> {
             .into_any_element()
     }
 
-    /// A snapshot from the cache, or built by `build` when `key` is not there at `revision`.
-    fn snapshot(
-        &mut self,
-        key: SnapshotKey,
-        revision: u64,
-        build: impl FnOnce() -> GridSnapshot,
-    ) -> Arc<GridSnapshot> {
-        self.used_snapshots.insert(key);
-        match self.snapshots.get(&key) {
-            Some((cached, snapshot)) if *cached == revision => Arc::clone(snapshot),
-            _ => {
-                let snapshot = Arc::new(build());
-                self.snapshots.insert(key, (revision, Arc::clone(&snapshot)));
-                snapshot
-            }
-        }
-    }
-
     /// A grid element with its own shaping cache, kept while the region is shown.
     fn grid(&mut self, id: String, label: &'static str, snapshot: Arc<GridSnapshot>) -> AnyElement {
         let id = SharedString::from(id);
@@ -707,9 +768,16 @@ impl Painter<'_> {
     }
 }
 
-/// The column one cell is drawn in; findable in headless tests by `console.cell.<id>`.
-fn cell_column(cell: CellId) -> Div {
-    div().debug_selector(move || format!("console.cell.{cell}")).w_full().flex().flex_col().gap_1()
+/// The row that stands for output removed by retention or a clear (spec §10.3: "earlier
+/// output removed").
+fn removed_row() -> GridRow {
+    const TEXT: &str = "earlier output removed";
+    let dim = CellAttrs { dim: true, italic: true, ..CellAttrs::default() };
+    GridRow {
+        text: TEXT.to_owned(),
+        runs: vec![StyleRun { cells: TEXT.len() as u16, attrs: dim, ..StyleRun::default() }],
+        soft_wrapped: false,
+    }
 }
 
 /// The text shown instead of cells.

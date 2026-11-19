@@ -3,11 +3,13 @@
 
 use std::path::PathBuf;
 
-use console_domain::document::{Delta, Document, SystemNotice};
+use console_domain::document::{Delta, Document, OutputCell, SystemNotice};
 use console_domain::env::{EnvPath, ExecEnv};
-use console_domain::ids::{CellId, DocumentId, KernelSessionId, ProfileId, RunId, SurfaceId};
+use console_domain::ids::{
+    CellId, DocumentId, KernelSessionId, PaneId, ProfileId, RunId, SurfaceId, ViewId,
+};
 use console_domain::kernel::{
-    KernelLevel, KernelSessionInfo, KernelState, LaunchSpec, TerminalSize,
+    KernelExit, KernelLevel, KernelSessionInfo, KernelState, LaunchSpec, TerminalSize,
 };
 use console_domain::output::{LogicalLine, OutputSize, OutputSource, StyledText};
 use console_domain::run::{RunOrigin, RunStatus};
@@ -19,6 +21,12 @@ use super::*;
 use crate::daemon::{DaemonEvent, DaemonRequest, OutputLines, Placement, RequestKind};
 
 const INSTANCE: [u8; 16] = [1; 16];
+/// One row of text: 16 px.
+const ROW: u64 = 16 * UNITS_PER_PX;
+/// The fixed part of a cell: 42 px.
+const CHROME: u64 = 42 * UNITS_PER_PX;
+/// A pane 600 px high.
+const VIEWPORT: u64 = 600 * UNITS_PER_PX;
 
 /// The daemon's side: the document and the surface it belongs to.
 struct Daemon {
@@ -44,8 +52,8 @@ impl Daemon {
 
     fn placement(&self) -> DaemonEvent {
         DaemonEvent::Placement(Some(Placement {
-            view: console_domain::ids::ViewId::new(),
-            pane: console_domain::ids::PaneId::new(),
+            view: ViewId::new(),
+            pane: PaneId::new(),
             surface: self.surface.clone(),
         }))
     }
@@ -106,13 +114,11 @@ fn line(text: &str) -> LogicalLine {
 }
 
 fn lines(source: OutputSource, first_line: u64, count: u64) -> DaemonEvent {
-    let size =
-        OutputSize { lines: first_line + count, bytes: 0, longest_line_cells: 0, first_line: 0 };
     DaemonEvent::Lines(OutputLines {
         source,
         first_line,
         lines: (first_line..first_line + count).map(|i| line(&format!("line {i}"))).collect(),
-        size,
+        size: OutputSize::default(),
     })
 }
 
@@ -122,7 +128,7 @@ fn screen_update(run: RunId, reset: bool, alternate: bool, rows: &[(u16, &str)])
         reset,
         size: TerminalSize::new(80, 24).unwrap(),
         alternate,
-        cursor: Cursor { visible: true, ..Cursor::default() },
+        cursor: Cursor { visible: false, ..Cursor::default() },
         modes: ScreenModes::default(),
         title: None,
         cwd: None,
@@ -136,9 +142,11 @@ fn screen_update(run: RunId, reset: bool, alternate: bool, rows: &[(u16, &str)])
     }
 }
 
-/// A model connected to `daemon`, placed, and with its snapshot installed.
+/// A model connected to `daemon`, placed, laid out in a 600 px pane, with its snapshot.
 fn connected(daemon: &Daemon) -> NotebookModel {
     let mut model = NotebookModel::new();
+    model.set_geometry(Geometry { cols: 80, row_height: ROW, cell_chrome: CHROME, metrics: 1 });
+    model.set_viewport_height(VIEWPORT);
     model.connected(INSTANCE);
     model.apply(daemon.placement());
     model.apply(daemon.snapshot());
@@ -177,48 +185,48 @@ fn a_placed_surface_subscribes_to_its_document_and_shows_the_snapshot() {
     assert_eq!(model.apply(daemon.kernel_info(KernelState::Idle, KernelLevel::Full)), Vec::new());
 
     model.apply(daemon.snapshot());
-    let cells: Vec<CellId> = model
-        .cells()
-        .map(|view| match view {
-            CellView::Command { cell, .. } => cell.id,
-            other => panic!("unexpected {other:?}"),
-        })
-        .collect();
-    assert_eq!(cells, vec![cell]);
+    assert!(matches!(model.cell_view(cell), Some(CellView::Command { .. })));
+    model.set_viewport_height(VIEWPORT);
+    let frame = model.frame(0);
+    assert_eq!(frame.cells.iter().map(|c| c.id).collect::<Vec<_>>(), vec![cell]);
     assert!(model.can_run());
     assert_eq!(model.exec_env(), ExecEnv::Host);
+    assert!(model.follows_output(), "a new pane follows output (spec §8.2)");
 }
 
 #[test]
 fn a_running_run_gets_its_live_screen_and_loses_it_when_it_finishes() {
     let mut daemon = Daemon::new();
-    let (_cell, run, _) = daemon.submit("python");
+    let (cell, run, _) = daemon.submit("python");
     let mut model = connected(&daemon);
 
     let requests = model.apply(DaemonEvent::Delta(daemon.start(run, 1)));
     assert_eq!(requests, vec![DaemonRequest::SubscribeScreen(run)]);
 
-    // Updates before the reset do not apply; the reset builds the screen.
     model.apply(DaemonEvent::Screen(screen_update(run, true, false, &[(0, ">>> ")])));
     let live = model.screen(run).expect("a live screen");
     assert_eq!(live.screen.rows()[0].text.text(), ">>> ");
     assert_eq!(live.revision, 1);
-    model.apply(DaemonEvent::Screen(screen_update(run, false, false, &[(1, "4")])));
+    model.apply(DaemonEvent::Screen(screen_update(run, false, false, &[(2, "4")])));
     assert_eq!(model.screen(run).expect("a live screen").revision, 2);
     assert_eq!(model.full_screen_run(), None);
 
-    // The cell shows the screen while the run runs.
-    let live_shown =
-        model.cells().any(|view| matches!(view, CellView::Command { live: Some(_), .. }));
-    assert!(live_shown);
+    // The cell is as high as its chrome, its one line of command text, and the three rows in
+    // use, and the screen starts below its (empty) output.
+    let frame = model.frame(0);
+    let shown = frame.cells.iter().find(|c| c.id == cell).expect("the cell is visible");
+    assert_eq!(shown.live_top, Some(CHROME + ROW));
+    assert_eq!(shown.height, CHROME + ROW + 3 * ROW);
 
-    // Finished: the screen is no longer shown, and nothing is asked about it (the daemon ends
+    // Finished: the screen is no longer held, and nothing is asked about it (the daemon ends
     // the subscription itself).
     let requests = model.apply(DaemonEvent::Delta(daemon.finish(run, RunStatus::Succeeded)));
     assert!(!requests.iter().any(|r| matches!(r, DaemonRequest::UnsubscribeScreen(_))));
     assert!(model.screen(run).is_none());
-    model.apply(DaemonEvent::ScreenEnded(run));
-    assert!(model.screen(run).is_none());
+    let frame = model.frame(0);
+    let shown = frame.cells.iter().find(|c| c.id == cell).expect("the cell is visible");
+    assert_eq!(shown.live_top, None);
+    assert_eq!(shown.height, CHROME + ROW);
 }
 
 #[test]
@@ -252,60 +260,87 @@ fn an_update_that_does_not_apply_resubscribes_the_screen() {
 }
 
 #[test]
-fn output_lines_are_fetched_in_pieces_one_at_a_time() {
+fn only_the_visible_lines_are_fetched_and_each_once() {
     let mut daemon = Daemon::new();
     let (_cell, run, _) = daemon.submit("cargo build");
     let mut model = connected(&daemon);
     model.apply(DaemonEvent::Delta(daemon.start(run, 1)));
+    model.apply(DaemonEvent::Delta(daemon.grow(run, 1_200)));
     let source = OutputSource::Run(run);
 
-    let requests = model.apply(DaemonEvent::Delta(daemon.grow(run, 1_200)));
-    assert_eq!(fetches(&requests), vec![(source, 0, FETCH_LINES)]);
-    // One fetch in flight per stream: growing again asks nothing new.
-    assert!(fetches(&model.apply(DaemonEvent::Delta(daemon.grow(run, 1_300)))).is_empty());
+    // Following output, the pane shows the end: the last lines and a margin, not all 1,200.
+    let asked = fetches(&model.frame(0).requests);
+    assert!(!asked.is_empty());
+    let total: u64 = asked.iter().map(|(_, _, n)| u64::from(*n)).sum();
+    assert!(total < 200, "{asked:?}");
+    for (from, first, count) in &asked {
+        assert_eq!(*from, source);
+        assert!(*count <= 256);
+        assert!(first + u64::from(*count) <= 1_200);
+    }
+    assert_eq!(asked.last().map(|(_, first, n)| first + u64::from(*n)), Some(1_200));
+    // In flight: the next frame asks nothing again.
+    assert!(fetches(&model.frame(0).requests).is_empty());
 
-    // The answer may be shorter than asked; the next piece starts after it.
-    let requests = model.apply(lines(source, 0, 300));
-    assert_eq!(fetches(&requests), vec![(source, 300, FETCH_LINES)]);
-    assert_eq!(model.lines(source, 0..1_000).count(), 300);
-    assert_eq!(model.line_revision(source), 1);
-
-    let requests = model.apply(lines(source, 300, 500));
-    assert_eq!(fetches(&requests), vec![(source, 800, FETCH_LINES)]);
-    let requests = model.apply(lines(source, 800, 500));
-    assert!(fetches(&requests).is_empty(), "all 1,300 lines are here");
-    assert_eq!(model.lines(source, 0..1_300).count(), 1_300);
+    // The answers arrive; nothing that arrived is asked for again.
+    for (_, first, count) in &asked {
+        model.apply(lines(source, *first, u64::from(*count)));
+    }
+    let again = fetches(&model.frame(0).requests);
+    for (_, first, count) in &again {
+        let fetched =
+            |line: u64| asked.iter().any(|(_, f, n)| (*f..f + u64::from(*n)).contains(&line));
+        assert!(!(*first..first + u64::from(*count)).any(fetched), "{again:?} after {asked:?}");
+    }
 }
 
 #[test]
-fn large_output_is_collapsed_and_only_its_head_and_tail_are_fetched() {
+fn large_output_shows_head_and_tail_until_expanded() {
     let mut daemon = Daemon::new();
     let (cell, run, _) = daemon.submit("cargo test");
     let mut model = connected(&daemon);
     model.apply(DaemonEvent::Delta(daemon.start(run, 1)));
+    model.apply(DaemonEvent::Delta(daemon.grow(run, 10_000)));
+    assert!(model.is_collapsed(cell), "beyond 2,000 lines (spec §3.4)");
     let source = OutputSource::Run(run);
+    let asked = fetches(&model.frame(0).requests);
+    let lines_asked: Vec<u64> =
+        asked.iter().flat_map(|(_, first, n)| *first..first + u64::from(*n)).collect();
+    assert!(lines_asked.iter().all(|line| *line < 100 || *line >= 9_900), "{asked:?}");
+    assert!(asked.iter().all(|(s, _, _)| *s == source));
 
-    let requests = model.apply(DaemonEvent::Delta(daemon.grow(run, 10_000)));
-    assert!(model.is_collapsed(cell));
-    assert_eq!(fetches(&requests), vec![(source, 0, 10)]);
-    let requests = model.apply(lines(source, 0, 10));
-    assert_eq!(fetches(&requests), vec![(source, 9_990, 10)]);
-    assert!(fetches(&model.apply(lines(source, 9_990, 10))).is_empty());
+    model.toggle_collapsed(cell);
+    assert!(!model.is_collapsed(cell), "show all");
+    model.toggle_collapsed(cell);
+    assert!(model.is_collapsed(cell), "back to head and tail");
+}
 
-    let view = model
-        .cells()
-        .find_map(|view| match view {
-            CellView::Command { output, .. } => output,
-            _ => None,
-        })
-        .expect("an output");
-    assert_eq!(view.shown, vec![0..10, 9_990..10_000]);
-    assert_eq!(view.preview.as_ref().map(CollapsedPreview::hidden_lines), Some(9_980));
-
-    // Expanding shows the last lines and fetches them.
-    let requests = model.toggle_collapsed(cell);
+#[test]
+fn small_output_is_hidden_and_shown_by_the_toggle() {
+    let mut daemon = Daemon::new();
+    let (cell, run, _) = daemon.submit("ls");
+    let mut model = connected(&daemon);
+    model.apply(DaemonEvent::Delta(daemon.start(run, 1)));
+    model.apply(DaemonEvent::Delta(daemon.grow(run, 3)));
     assert!(!model.is_collapsed(cell));
-    assert_eq!(fetches(&requests), vec![(source, 10_000 - EXPANDED_LINES, FETCH_LINES)]);
+    assert_eq!(fetches(&model.frame(0).requests), vec![(OutputSource::Run(run), 0, 3)]);
+    model.apply(lines(OutputSource::Run(run), 0, 3));
+    let height = |model: &mut NotebookModel| {
+        model
+            .frame(0)
+            .cells
+            .iter()
+            .find(|c| c.id == cell)
+            .map(|c| (c.height, c.output_rows.clone()))
+    };
+    assert_eq!(height(&mut model), Some((CHROME + ROW + 3 * ROW, 0..3)));
+
+    model.toggle_collapsed(cell);
+    assert!(model.is_hidden(cell) && model.is_collapsed(cell));
+    assert_eq!(height(&mut model), Some((CHROME + ROW, 0..0)), "only the header is left");
+    model.toggle_collapsed(cell);
+    assert!(!model.is_collapsed(cell));
+    assert_eq!(height(&mut model), Some((CHROME + ROW + 3 * ROW, 0..3)));
 }
 
 #[test]
@@ -314,46 +349,44 @@ fn a_failed_fetch_is_not_repeated_until_the_stream_changes() {
     let (_cell, run, _) = daemon.submit("ls");
     let mut model = connected(&daemon);
     model.apply(DaemonEvent::Delta(daemon.start(run, 1)));
+    model.apply(DaemonEvent::Delta(daemon.grow(run, 5)));
     let source = OutputSource::Run(run);
-    assert_eq!(fetches(&model.apply(DaemonEvent::Delta(daemon.grow(run, 5)))).len(), 1);
+    assert_eq!(fetches(&model.frame(0).requests), vec![(source, 0, 5)]);
 
-    let failed = DaemonEvent::Failed { request: RequestKind::Fetch(source), error: "busy".into() };
-    assert!(fetches(&model.apply(failed)).is_empty());
-    // An unrelated event asks nothing again.
-    assert!(
-        fetches(&model.apply(daemon.kernel_info(KernelState::Idle, KernelLevel::Full))).is_empty()
-    );
-    // A stream that answers with no line is not asked in a loop either.
-    let requests = model.apply(DaemonEvent::Delta(daemon.grow(run, 6)));
-    assert_eq!(fetches(&requests), vec![(source, 0, 6)]);
+    let failed = DaemonEvent::Failed {
+        request: RequestKind::Fetch { source, first_line: 0 },
+        error: "busy".into(),
+    };
+    model.apply(failed);
+    assert!(fetches(&model.frame(0).requests).is_empty(), "not again at the same size");
+    // The stream grows: asked again.
+    model.apply(DaemonEvent::Delta(daemon.grow(run, 6)));
+    assert_eq!(fetches(&model.frame(0).requests), vec![(source, 0, 6)]);
+    // An empty answer is not asked again in a loop either.
     let empty = DaemonEvent::Lines(OutputLines {
         source,
         first_line: 0,
         lines: Vec::new(),
         size: OutputSize::default(),
     });
-    assert!(fetches(&model.apply(empty)).is_empty());
-    // The stream grows: asked again.
-    assert_eq!(
-        fetches(&model.apply(DaemonEvent::Delta(daemon.grow(run, 7)))),
-        vec![(source, 0, 7)]
-    );
+    model.apply(empty);
+    assert!(fetches(&model.frame(0).requests).is_empty());
 }
 
 #[test]
-fn a_delta_that_does_not_apply_subscribes_again_for_a_snapshot() {
+fn a_delta_that_does_not_apply_subscribes_again() {
     let mut daemon = Daemon::new();
     let mut model = connected(&daemon);
     let (_cell, _run, _first) = daemon.submit("one");
-    // The model missed the first delta: the second is out of sequence.
+    // The model missed the first delta: the second is a gap. The document is kept and the
+    // subscription resumes after it.
     let (_cell, _run, second) = daemon.submit("two");
     let requests = model.apply(DaemonEvent::Delta(second));
-    assert!(model.document().is_none());
     assert_eq!(
         requests,
         vec![DaemonRequest::SubscribeDocument {
             document: daemon.surface.document,
-            resume_after: None
+            resume_after: Some(0)
         }]
     );
     model.apply(daemon.snapshot());
@@ -372,6 +405,7 @@ fn reconnecting_resumes_with_the_same_daemon_and_starts_over_with_another() {
     // The same daemon process: resume after the last delta; the screen is asked for again.
     model.disconnected();
     assert!(model.screen(run).is_some(), "what is shown stays while disconnected");
+    assert!(fetches(&model.frame(0).requests).is_empty(), "nothing is asked without a connection");
     model.connected(INSTANCE);
     let requests = model.apply(daemon.placement());
     assert_eq!(
@@ -425,10 +459,7 @@ fn the_kernel_shown_is_the_live_one_and_raw_kernels_take_no_runs() {
     assert!(model.can_run(), "a busy kernel queues runs");
 
     // A restart: the old session ended, the new one is live.
-    model.apply(daemon.kernel_info(
-        KernelState::Ended(console_domain::kernel::KernelExit::Code(0)),
-        KernelLevel::Full,
-    ));
+    model.apply(daemon.kernel_info(KernelState::Ended(KernelExit::Code(0)), KernelLevel::Full));
     assert!(!model.can_run());
     daemon.kernel = KernelSessionId::new();
     model.apply(daemon.kernel_info(KernelState::Starting, KernelLevel::Full));
@@ -442,10 +473,10 @@ fn the_kernel_shown_is_the_live_one_and_raw_kernels_take_no_runs() {
 }
 
 #[test]
-fn startup_output_starts_collapsed_and_background_output_does_not() {
+fn kernel_startup_output_is_hidden_until_shown() {
     let mut daemon = Daemon::new();
     let startup = CellId::new();
-    let output = console_domain::document::OutputCell {
+    let output = OutputCell {
         kernel_session: daemon.kernel,
         started_at: Timestamp(5),
         output: OutputSize { lines: 3, bytes: 30, longest_line_cells: 10, first_line: 0 },
@@ -454,25 +485,57 @@ fn startup_output_starts_collapsed_and_background_output_does_not() {
     daemon.document.append_notice(startup, SystemNotice::StartupOutput(output)).expect("notice");
     let background = CellId::new();
     daemon.document.append_output_cell(background, daemon.kernel, Timestamp(9)).expect("output");
-    let mut model = NotebookModel::new();
-    model.connected(INSTANCE);
-    model.apply(daemon.placement());
-    let requests = model.apply(daemon.snapshot());
+    let mut model = connected(&daemon);
 
-    assert!(model.is_collapsed(startup));
-    assert!(!model.is_collapsed(background));
-    // Collapsed output that fits its previews shows nothing, so nothing is fetched for it.
-    assert!(fetches(&requests).is_empty());
-    let requests = model.toggle_collapsed(startup);
-    assert_eq!(fetches(&requests), vec![(OutputSource::Cell(startup), 0, 3)]);
-    let kinds: Vec<&str> = model
-        .cells()
-        .map(|view| match view {
-            CellView::System { .. } => "system",
-            CellView::BackgroundOutput { .. } => "output",
-            CellView::Command { .. } => "command",
-            CellView::Markdown { .. } => "markdown",
+    assert!(model.is_hidden(startup) && model.is_collapsed(startup));
+    assert!(!model.is_hidden(background));
+    // Hidden output is not fetched, and its cell is only its heading.
+    let frame = model.frame(0);
+    assert!(fetches(&frame.requests).is_empty());
+    let heading = frame.cells.iter().find(|c| c.id == startup).expect("visible");
+    assert_eq!((heading.height, heading.output_rows.clone()), (CHROME, 0..0));
+
+    model.toggle_collapsed(startup);
+    assert!(!model.is_hidden(startup));
+    assert_eq!(fetches(&model.frame(0).requests), vec![(OutputSource::Cell(startup), 0, 3)]);
+    let kinds: Vec<&str> = [startup, background]
+        .iter()
+        .map(|cell| match model.cell_view(*cell) {
+            Some(CellView::System { .. }) => "system",
+            Some(CellView::BackgroundOutput { .. }) => "output",
+            _ => "other",
         })
         .collect();
     assert_eq!(kinds, ["system", "output"]);
+}
+
+#[test]
+fn scrolling_up_stops_following_and_the_end_follows_again() {
+    let mut daemon = Daemon::new();
+    for i in 0..60 {
+        daemon.submit(&format!("echo {i}"));
+    }
+    let mut model = connected(&daemon);
+    let last = model.frame(0).cells.last().map(|c| c.id);
+    assert!(model.follows_output());
+    model.scroll_by(-(5 * i64::try_from(ROW).unwrap()));
+    assert!(!model.follows_output(), "a scroll up stops following (spec §8.2)");
+    // New content does not move a pane that does not follow.
+    let before = model.frame(0).cells.first().map(|c| (c.id, c.top));
+    let (_cell, _run, delta) = daemon.submit("echo new");
+    model.apply(DaemonEvent::Delta(delta));
+    assert_eq!(model.frame(0).cells.first().map(|c| (c.id, c.top)), before);
+    model.scroll_to_end();
+    assert!(model.follows_output());
+    assert_ne!(model.frame(0).cells.last().map(|c| c.id), last, "the new cell is at the end");
+}
+
+#[test]
+fn layout_units_round_to_sixty_fourths_of_a_pixel() {
+    assert_eq!(units(16.), 1_024);
+    assert_eq!(units(0.5), 32);
+    assert_eq!(units(-3.), 0);
+    assert_eq!(units(f32::NAN), 0);
+    assert!((px_of(1_024) - 16.).abs() < f32::EPSILON);
+    assert!((px_of(-64) + 1.).abs() < f32::EPSILON);
 }

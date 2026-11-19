@@ -116,8 +116,13 @@ pub enum RequestKind {
     SubscribeDocument(DocumentId),
     /// The subscription to this run's live screen.
     SubscribeScreen(RunId),
-    /// A fetch of this stream's lines.
-    Fetch(OutputSource),
+    /// A fetch of a stream's lines.
+    Fetch {
+        /// The stream.
+        source: OutputSource,
+        /// The first line that was asked for.
+        first_line: u64,
+    },
     /// A document operation (run again, interrupt).
     Document,
 }

@@ -46,7 +46,7 @@ pub use batch::{
     BackgroundPaint, GridCluster, PaintRun, Placement, RowMismatch, TextPaint, batch_row,
     cluster_cells, clusters,
 };
-pub use convert::{grid_cursor, grid_row, screen_snapshot, used_rows};
+pub use convert::{grid_cursor, grid_row, screen_snapshot, used_rows, wrapped_row};
 pub use element::{GridCache, GridOptions, GridPrepaint, GridStats, TerminalGrid, terminal_grid};
 pub use metrics::{
     CellMetrics, DEFAULT_EMOJI_FAMILY, DEFAULT_FONT_FAMILIES, default_terminal_font, grid_size_for,

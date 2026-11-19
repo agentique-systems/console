@@ -3,8 +3,8 @@
 //!
 //! | Part | What it is |
 //! |---|---|
-//! | [`NotebookModel`] | the document, live screens and fetched lines of one pane, and what to ask the daemon next; no GPUI |
-//! | [`NotebookPane`] | the GPUI view: pane header, cells with their chrome and output, live screens, full-screen programs |
+//! | [`NotebookModel`] | the pane's document view (`console-document-view`: replica, line cache, wrapping, height index, viewport, collapse), live screens, and what to ask the daemon next; no GPUI |
+//! | [`NotebookPane`] | the GPUI view: pane header, the visible cells with their chrome and output rows, live screens, full-screen programs |
 //! | [`pane_header`], [`kernel_label`], [`local_time`] | the words the pane shows about its surface and kernel |
 //!
 //! The pane is a projection (spec §2.2): it holds the document as the daemon sent it, and only
@@ -15,8 +15,10 @@ mod model;
 mod pane;
 mod text;
 
-pub use model::{CellView, EXPANDED_LINES, FETCH_LINES, LiveScreen, NotebookModel, OutputView};
-pub use pane::{NotebookPane, PaneText, live_screen_id, output_id, pane_id};
+pub use model::{
+    CellView, FrameCell, Geometry, LiveScreen, NotebookModel, PaneFrame, UNITS_PER_PX, px_of, units,
+};
+pub use pane::{NotebookPane, PaneText, cell_id, live_screen_id, output_id, pane_id};
 pub use text::{
     LIVE_TITLE_MAX_COLS, NO_SURFACE, PANE_CWD_MAX_COLS, TITLE_MAX_COLS, kernel_label, local_time,
     pane_header,

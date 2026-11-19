@@ -26,6 +26,10 @@ unicode-width.workspace = true
 # The domain vocabulary the notebook shows: documents, cells, runs, output lines, live screens
 # (spec §2, §7.4). GPUI-free and without I/O.
 console-domain.workspace = true
+# The pane's document model: replica, fetched-line cache, wrapping, height index, viewport,
+# collapse (spec §8.2); and the cell widths shared with the emulator (spec §8.2). GPUI-free.
+console-document-view.workspace = true
+console-text.workspace = true
 
 # The local wall-clock time of a background-output cell (spec §3.2 "background output
 # 21:04:12"). Not a new package in the build: GPUI depends on the same version with `clock`.

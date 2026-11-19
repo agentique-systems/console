@@ -57,7 +57,7 @@ pub enum ConnectionMessage {
         requests: async_channel::Sender<DaemonRequest>,
     },
     /// Something the daemon said on the open connection.
-    Event(DaemonEvent),
+    Event(Box<DaemonEvent>),
     /// The connection ended. Requests sent since are lost; the window asks again on the next
     /// connection.
     Disconnected,
@@ -95,7 +95,11 @@ pub(crate) async fn run(
                 let reason = loop {
                     match link.next().await {
                         Ok(event) => {
-                            if messages.send(ConnectionMessage::Event(event)).await.is_err() {
+                            if messages
+                                .send(ConnectionMessage::Event(Box::new(event)))
+                                .await
+                                .is_err()
+                            {
                                 return;
                             }
                         }

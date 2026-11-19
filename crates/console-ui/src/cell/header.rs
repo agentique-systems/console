@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use console_domain::ids::CellId;
 use gpui::{
     App, Bounds, Div, ElementId, GlobalElementId, InspectorElementId, LayoutId, Pixels, Position,
-    Role, SharedString, Stateful, Style, Task, Window, div, prelude::*, px,
+    Role, SharedString, Stateful, Style, Task, Window, div, prelude::*,
 };
 
 use super::model::{

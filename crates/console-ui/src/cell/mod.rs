@@ -39,11 +39,7 @@ mod status;
 mod text;
 mod theme;
 
-pub use collapse::{
-    AUTO_COLLAPSE_LINES, CollapsedPreview, PREVIEW_HEAD_LINES, PREVIEW_TAIL_LINES,
-    collapsed_notice, collapsed_notice_id, collapsed_notice_text, collapsed_preview,
-    collapses_automatically,
-};
+pub use collapse::{collapsed_notice, collapsed_notice_id, collapsed_notice_text};
 pub use header::{UNVERIFIED_BADGE, command_header, command_header_from};
 pub use model::{
     CellAction, CommandHeaderModel, HEADER_COMMAND_MAX_COLS, HEADER_COMMAND_MAX_LINES,

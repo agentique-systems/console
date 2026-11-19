@@ -31,15 +31,15 @@
 //! Without the variable the test prints `SKIP` and passes; the demo view itself is still
 //! tested headless below.
 
+use console_document_view::{ViewConfig, collapsed_lines};
 use console_domain::env::{EnvPath, ExecEnv};
 use console_domain::ids::{CellId, KernelSessionId, RunId};
 use console_domain::output::OutputSize;
 use console_domain::run::{Run, RunOrigin, RunStatus};
 use console_domain::time::Timestamp;
 use console_ui::cell::{
-    CellAction, CellTheme, CommandHeaderModel, Notice, NoticeModel, PREVIEW_HEAD_LINES,
-    PREVIEW_TAIL_LINES, accessible_label, action_id, cell_notice, collapsed_notice,
-    collapsed_notice_id, collapsed_preview, command_header, header_content, header_id,
+    CellAction, CellTheme, CommandHeaderModel, Notice, NoticeModel, accessible_label, action_id,
+    cell_notice, collapsed_notice, collapsed_notice_id, command_header, header_content, header_id,
     notice_content, notice_id,
 };
 use gpui::{
@@ -164,20 +164,22 @@ impl Render for DemoView {
             .text_color(self.theme.text);
         for model in &self.models {
             column = column.child(command_header(model, &self.theme, |_, _, _, _| {}));
+            let config = ViewConfig::default();
             let preview = model
                 .collapsed
                 .then(|| {
-                    collapsed_preview(
-                        0..model.output_lines(),
-                        PREVIEW_HEAD_LINES,
-                        PREVIEW_TAIL_LINES,
+                    collapsed_lines(
+                        model.output_lines(),
+                        config.collapse_after_lines,
+                        config.collapse_head_lines,
+                        config.collapse_tail_lines,
                     )
                 })
                 .flatten();
-            if let Some(preview) = preview {
+            if let Some((head, tail)) = preview {
                 column = column.child(collapsed_notice(
                     model.cell,
-                    preview.hidden_lines(),
+                    tail.start - head.end,
                     &self.theme,
                     |_, _, _, _| {},
                 ));
@@ -232,7 +234,7 @@ fn expected_nodes() -> Vec<ExpectedNode> {
                 control_type: "ControlType.Button",
                 parent: WINDOW_PARENT.to_owned(),
                 focusable: true,
-                name: "11,980 lines hidden, show all lines".to_owned(),
+                name: "11,900 lines hidden, show all lines".to_owned(),
             });
         }
     }

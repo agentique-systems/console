@@ -13,6 +13,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use console_document_view::{ViewConfig, collapsed_lines};
 use console_domain::env::{EnvPath, ExecEnv};
 use console_domain::ids::{CellId, KernelSessionId, RunId};
 use console_domain::output::OutputSize;
@@ -20,9 +21,8 @@ use console_domain::run::{Run, RunOrigin, RunStatus};
 use console_domain::time::Timestamp;
 use console_ui::cell::{
     CellAction, CellTheme, CommandHeaderModel, HeaderContent, HeaderPart, Notice, NoticeModel,
-    PREVIEW_HEAD_LINES, PREVIEW_TAIL_LINES, action_id, cell_notice, collapsed_notice,
-    collapsed_notice_id, collapsed_preview, command_header, command_header_from, header_content,
-    header_id, notice_id, part_id,
+    action_id, cell_notice, collapsed_notice, collapsed_notice_id, command_header,
+    command_header_from, header_content, header_id, notice_id, part_id,
 };
 use gpui::{
     App, Bounds, Context, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, Pixels,
@@ -120,12 +120,7 @@ impl Render for ChromeView {
             }
             Extra::None if !self.show_header => column,
             Extra::None => {
-                let lines = 0..self.model.output_lines();
-                let preview = self
-                    .model
-                    .collapsed
-                    .then(|| collapsed_preview(lines, PREVIEW_HEAD_LINES, PREVIEW_TAIL_LINES))
-                    .flatten();
+                let preview = self.model.collapsed.then(|| hidden_lines(&self.model)).flatten();
                 let header = match &self.cached {
                     Some(content) => {
                         let content = Arc::clone(content);
@@ -140,12 +135,25 @@ impl Render for ChromeView {
                 } else {
                     header
                 };
-                column.child(header).children(preview.map(|preview| {
-                    collapsed_notice(cell, preview.hidden_lines(), &self.theme, on_action)
-                }))
+                column.child(header).children(
+                    preview.map(|hidden| collapsed_notice(cell, hidden, &self.theme, on_action)),
+                )
             }
         }
     }
+}
+
+/// The lines collapsed output of `model` hides, as the pane decides it
+/// (`console_document_view`, spec §3.4); `None` when it is short enough to show whole.
+fn hidden_lines(model: &CommandHeaderModel) -> Option<u64> {
+    let config = ViewConfig::default();
+    let (head, tail) = collapsed_lines(
+        model.output_lines(),
+        config.collapse_after_lines,
+        config.collapse_head_lines,
+        config.collapse_tail_lines,
+    )?;
+    Some(tail.start - head.end)
 }
 
 /// Run 7 of `cargo test` on the host: 12 s, exit 0, 40 lines, verified.
@@ -794,10 +802,10 @@ fn collapse_toggles_and_shows_the_hidden_line_notice(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn a_collapsed_cell_that_fits_in_its_previews_has_no_notice(cx: &mut TestAppContext) {
+fn collapsed_output_that_is_not_long_has_no_notice(cx: &mut TestAppContext) {
     let mut model = finished();
     model.collapsed = true;
-    run(&mut model).output.lines = PREVIEW_HEAD_LINES + PREVIEW_TAIL_LINES;
+    run(&mut model).output.lines = ViewConfig::default().collapse_after_lines;
     let cell = model.cell;
     let (window, mut cx) = open(cx, ChromeView::new(model));
 

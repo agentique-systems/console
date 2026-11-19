@@ -340,7 +340,7 @@ fn the_pane_shows_the_surface_its_kernel_and_finished_output(cx: &mut TestAppCon
 
     // The output is painted below the cell's header, two rows of the terminal font.
     let header = painted(&mut cx, console_ui::cell::header_id(cell));
-    let output = painted(&mut cx, output_id(cell, "lines"));
+    let output = painted(&mut cx, output_id(cell, 0));
     assert!(output.top() >= header.bottom());
     assert_close(output.size.height, metrics(&mut cx).line_height * 2);
     painted(&mut cx, pane_id::HEADER.to_owned());
@@ -456,8 +456,8 @@ fn output_and_system_cells_are_shown_with_their_headings(cx: &mut TestAppContext
         ]
     );
     // Startup output is collapsed (spec §4.4 item 7): not fetched, not drawn.
-    assert_eq!(bounds_of(&mut cx, output_id(startup, "lines")), None);
-    painted(&mut cx, output_id(background, "lines"));
+    assert_eq!(bounds_of(&mut cx, output_id(startup, 0)), None);
+    painted(&mut cx, output_id(background, 0));
     assert!(!daemon.received().contains(&DaemonRequest::Fetch {
         source: OutputSource::Cell(startup),
         first_line: 0,
@@ -469,7 +469,7 @@ fn output_and_system_cells_are_shown_with_their_headings(cx: &mut TestAppContext
     cx.simulate_click(toggle.center(), Modifiers::none());
     settle(&mut cx, &daemon);
     assert_eq!(shown(window, &cx).cells[0], "Kernel startup output, 3 lines");
-    let lines = painted(&mut cx, output_id(startup, "lines"));
+    let lines = painted(&mut cx, output_id(startup, 0));
     assert_close(lines.size.height, metrics(&mut cx).line_height * 3);
 }
 

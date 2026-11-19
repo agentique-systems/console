@@ -1,11 +1,11 @@
 //! Live screens and output lines as what the grid paints (spec §3.5, §3.8, §7.4 kinds 2 and 3,
 //! §8.2).
 //!
-//! A live-screen row and a line of finished output are both [`StyledText`]: text with style
-//! runs measured in bytes. The grid places clusters on columns and needs its style runs in
-//! cells. The conversion measures the clusters with the grid's own width function
-//! ([`clusters`](super::clusters)), so a row is painted on exactly the columns the grid
-//! assigns its clusters to.
+//! A live-screen row is [`StyledText`], and a row of wrapped finished output is a
+//! `console_text::Row`: text with style runs measured in bytes. The grid places clusters on
+//! columns and needs its style runs in cells. The conversion measures the clusters with the
+//! grid's own width function ([`clusters`](super::clusters), which is `console-text`'s), so a
+//! row is painted on exactly the columns the grid assigns its clusters to.
 
 use console_domain::output::{Color, Style, StyleFlags, StyledText, Underline};
 use console_domain::screen::{Cursor, CursorShape as ScreenCursorShape, Screen};
@@ -49,12 +49,29 @@ pub fn cell_attrs(style: &Style) -> CellAttrs {
 /// and need no run. `soft_wrapped` is the row's wrap flag.
 #[must_use]
 pub fn grid_row(text: &StyledText, soft_wrapped: bool) -> GridRow {
-    let source = text.text();
     // The end of each style run, in bytes, with its style.
-    let mut styles = text.styles().iter().scan(0usize, |end, run| {
+    let ends = text.styles().iter().scan(0usize, |end, run| {
         *end += run.len as usize;
         Some((*end, run.style))
     });
+    styled_row(text.text(), ends, soft_wrapped)
+}
+
+/// One row of wrapped finished output as a grid row (spec §3.8: finished output is laid out at
+/// the pane's width; `console-text` wraps it with the emulator's cell widths, spec §8.2).
+#[must_use]
+pub fn wrapped_row(row: &console_text::Row<'_>) -> GridRow {
+    let ends = row.styles.iter().map(|span| (span.bytes.end, span.style));
+    styled_row(row.text, ends, row.soft_wrapped)
+}
+
+/// A row of `source` whose style runs end at the given byte offsets, as a grid row.
+fn styled_row(
+    source: &str,
+    ends: impl Iterator<Item = (usize, Style)>,
+    soft_wrapped: bool,
+) -> GridRow {
+    let mut styles = ends;
     let mut current = styles.next();
     let mut runs: Vec<StyleRun> = Vec::new();
     for cluster in clusters(source) {
