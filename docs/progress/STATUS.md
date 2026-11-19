@@ -12,8 +12,19 @@ dev instance (M0-24). Items carried into M1 are listed in the exit report.
 
 ## M1 planned (2026-11-19)
 
-Plan: `docs/progress/m1-plan.md` (11 work packages, three phases, three trial builds). Waiting
-for the human's go-ahead and new ideas before dispatching phase 1.
+Plan: `docs/progress/m1-plan.md` (11 work packages, three phases, three trial builds). The
+human approved it on 2026-11-19 and asked for fully autonomous work overnight, as far as
+possible (M1 and beyond). Phase 1 dispatched 2026-11-19: M1-01 … M1-06 (briefs in
+`docs/progress/wp/`).
+
+| WP | Title | Model | State |
+|---|---|---|---|
+| M1-01 | Contract C-2.1, host protocol 1.1 | opus | dispatched |
+| M1-02 | Session engine at Full level | opus | dispatched |
+| M1-03 | Key encoder in `console-terminal` | opus | dispatched |
+| M1-04 | Daemon core | opus | dispatched |
+| M1-05 | `console-text`, `console-document-view` | sonnet | dispatched |
+| M1-06 | Farm: trial builds, image tools, follow-ups | opus | dispatched |
 
 ## Milestone
 

@@ -29,9 +29,10 @@ M0 built the parts separately; M1 connects them.
 
 ## Decisions taken by the lead for M1
 
-1. **Input is not kept in the 5-minute op log.** Key, text, paste, mouse, and focus events are
-   ordered by one sequence per kernel session (§4.6) instead; otherwise steady typing hits
-   `QuotaExceeded`. Resize and pane state are debounced and last-write-wins. (C-2.1.)
+1. **High-rate requests get sequenced operation IDs.** Input, resize, and pane state keep §7.5's
+   at-most-once rule, but their IDs are a client stream plus a counter, so the daemon keeps one
+   number per stream instead of one entry per keystroke (steady typing would otherwise hit
+   `QuotaExceeded`). (C-2.1.)
 2. **Completion never blocks a run.** 150 ms deadline, late answers dropped, never while a run
    is in progress (§4.8). The kernel warms its completion system once when idle after start, so
    the first Tab does not stall (M0-25 measured 0.6–1.3 s on this PC, tens of seconds on a cold
