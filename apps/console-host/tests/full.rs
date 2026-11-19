@@ -488,8 +488,8 @@ fn lines(daemon: &Daemon, run: RunId) -> Vec<String> {
     daemon.stream(OutputStream::Run(run))
 }
 
-/// `text` and Enter, typed into a live run. Until the key encoder (ADR-105) serves the Enter
-/// key, a line goes in as a paste, whose line break the host sends as CR (spec §4.6).
+/// `text` and a line break, typed into a live run as a paste, whose line break the host sends as
+/// CR (spec §4.6).
 fn line(text: &str) -> InputEvent {
     InputEvent::Paste(PastePart { text: format!("{text}\n"), first: true, last: true })
 }
