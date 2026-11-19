@@ -1,12 +1,12 @@
-//! The presentation snapshot of one terminal region (spec §7.2, §5.5 item 1, §5.7).
+//! The presentation snapshot of one terminal region (spec §3.5, §5.1, §8.2).
 //!
 //! These are plain data types with no GPUI in them. The daemon side (through the protocol and
 //! the presentation models of a later work package) produces them; [`terminal_grid`] paints
-//! them. Nothing here is a VT-library type (spec §12).
+//! them. Nothing here is a VT-library type (spec §5.1, §14.2).
 //!
 //! [`terminal_grid`]: super::terminal_grid
 
-/// Colour of a cell (spec §5.7: 16 ANSI colours, the 256-colour palette, 24-bit colour).
+/// Colour of a cell (spec §5.1: 16 ANSI colours, the 256-colour palette, 24-bit colour).
 ///
 /// The theme resolves it to a concrete colour with [`resolve_color`](super::resolve_color).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -21,7 +21,7 @@ pub enum CellColor {
     Rgb(u8, u8, u8),
 }
 
-/// Character attributes of a cell, as set by SGR (spec §5.7, §8.1 item 1).
+/// Character attributes of a cell, as set by SGR (spec §5.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct CellAttrs {
     /// SGR 1: bold weight.
@@ -55,7 +55,7 @@ pub struct StyleRun {
     /// Character attributes.
     pub attrs: CellAttrs,
     /// 0 for none; otherwise the id of the run's hyperlink in the block's hyperlink table
-    /// (OSC 8, spec §8.1 item 1). The grid carries it and does not draw links yet.
+    /// (OSC 8, spec §3.8, §5.6). The grid carries it and does not draw links yet.
     pub hyperlink: u32,
 }
 
@@ -84,7 +84,7 @@ pub struct GridRow {
     pub text: String,
     /// The style runs covering the row, from column 0.
     pub runs: Vec<StyleRun>,
-    /// Whether the row continues on the next row without a line break (spec §5.6).
+    /// Whether the row continues on the next row without a line break (spec §5.3).
     pub soft_wrapped: bool,
 }
 
@@ -106,7 +106,7 @@ impl GridRow {
     }
 }
 
-/// Shape of the cursor (spec §5.7 "cursor").
+/// Shape of the cursor (spec §5.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum CursorShape {
     /// A filled cell; the cluster under it is drawn in the theme's cursor-text colour.
@@ -117,7 +117,7 @@ pub enum CursorShape {
     /// A horizontal bar at the bottom of the cell.
     Underline,
     /// The outline of the cell: the region does not have keyboard focus. Focus is shown by
-    /// shape, not by colour (spec §7.5).
+    /// shape, not by colour (spec §8.5).
     HollowBlock,
 }
 
@@ -136,7 +136,7 @@ pub struct GridCursor {
     pub visible: bool,
 }
 
-/// Everything needed to paint one terminal region (spec §7.2 "presentation models").
+/// Everything needed to paint one terminal region (spec §8.2).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GridSnapshot {
     /// Width of the grid in columns. Cells at or beyond it are not painted.
@@ -145,7 +145,7 @@ pub struct GridSnapshot {
     pub rows: Vec<GridRow>,
     /// The cursor, if the region has one.
     pub cursor: Option<GridCursor>,
-    /// Revision of the region this snapshot was taken at (spec §7.2: revision keys). Two
+    /// Revision of the region this snapshot was taken at (spec §8.2: cached by revision). Two
     /// snapshots of one region with the same revision must have the same rows: the
     /// accessibility text of a region is cached by it.
     pub revision: u64,
@@ -158,7 +158,7 @@ pub const REGION_TEXT_MAX_BYTES: usize = 64 * 1024;
 /// The last line of a [`region_text`] that left rows out.
 pub const REGION_TEXT_TRUNCATED: &str = "…";
 
-/// The text of a region from `first_row` on, as assistive technology reads it (spec §7.5:
+/// The text of a region from `first_row` on, as assistive technology reads it (spec §8.5:
 /// "each block … and its output text"; "the alt screen exposes the current screen text").
 ///
 /// Trailing blanks of a row are dropped, rows are separated by a line feed, and a soft-wrapped

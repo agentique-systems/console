@@ -1170,17 +1170,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "console-render"
-version = "0.1.0"
-dependencies = [
- "console-domain",
- "console-protocol",
- "criterion 0.7.0",
- "proptest",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "console-session"
 version = "0.1.0"
 dependencies = [

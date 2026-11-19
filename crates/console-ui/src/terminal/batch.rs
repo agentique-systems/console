@@ -1,5 +1,5 @@
 //! From a grid row to what is painted: clusters on columns, merged text runs and merged
-//! background rectangles (spec §7.2 "text runs are cached", §8.1 item 1).
+//! background rectangles (spec §8.2 "glyph shaping, cluster measurement, and text runs are cached").
 //!
 //! Everything here is a pure function of the row, so it is tested without a window.
 
@@ -164,7 +164,7 @@ fn is_grid_safe(cluster: &str) -> bool {
 }
 
 /// Turns a row into paint operations: merged background rectangles, then merged text runs
-/// (spec §7.2).
+/// (spec §8.2).
 ///
 /// * **Backgrounds** follow the style runs. Adjacent cells with the same background merge
 ///   into one rectangle; cells with the default background (and not `inverse`) produce none.
@@ -653,7 +653,7 @@ mod tests {
         assert_eq!(row.mismatch(80), Some(RowMismatch::ControlCharacter { col: 1 }));
     }
 
-    // --- Unicode fixtures (spec §8.1 item 1) ------------------------------------------------------
+    // --- Unicode fixtures (spec §8.2) ------------------------------------------------------------------
 
     #[test]
     fn ascii_is_one_cell_per_character_in_one_grid_run() {
