@@ -17,6 +17,8 @@ clap.workspace = true
 console-domain.workspace = true
 console-platform.workspace = true
 console-protocol.workspace = true
+# The daemon is the only writer of the store (spec §2.2, §10); it runs on a thread of its own.
+console-store.workspace = true
 # Encoded sizes of queued frames, for the byte bound of a client's queue.
 prost.workspace = true
 thiserror.workspace = true

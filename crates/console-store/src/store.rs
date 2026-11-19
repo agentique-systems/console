@@ -9,7 +9,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use console_domain::document::Document;
-use console_domain::ids::{DocumentId, KernelSessionId, PaneId, WorkspaceId};
+use console_domain::ids::{DocumentId, KernelSessionId, PaneId, RunId, WorkspaceId};
 use console_domain::kernel::Profile;
 use console_domain::output::{OutputSize, OutputSource};
 use console_domain::workspace::{Surface, View, Workspace};
@@ -19,8 +19,9 @@ use console_platform::fs::{
 };
 use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params};
 
+use crate::history::{self, HistoryEntry, HistoryQuery};
 use crate::migrate::{MIGRATIONS, MigrationReport, migrate, unix_millis};
-use crate::output::{self, LineRange, OutputWriter};
+use crate::output::{self, LineRange, OutputWriter, StreamSize};
 use crate::read::{self, KernelSessionRecord};
 use crate::txn::Txn;
 use crate::{BlobId, Corruption, StoreError, db};
@@ -304,6 +305,31 @@ impl Store {
     /// The stored size of an output stream (spec §7.4).
     pub fn output_size(&self, source: OutputSource) -> Result<OutputSize, StoreError> {
         output::size(&self.conn, source)
+    }
+
+    /// The stored size of an output stream with the width of its open logical line: where a
+    /// daemon that continues the stream starts counting ([`StreamSize`]).
+    pub fn stream_size(&self, source: OutputSource) -> Result<StreamSize, StoreError> {
+        output::stream_size(&self.conn, source)
+    }
+
+    /// Console's command history, newest first, filtered by `query` (spec §3.3).
+    pub fn history(&self, query: &HistoryQuery) -> Result<Vec<HistoryEntry>, StoreError> {
+        history::query(&self.conn, query)
+    }
+
+    /// The operations answered at `since` or later, oldest first: what a daemon that starts
+    /// remembers of the idempotency window (spec §7.5, [`crate::operations`]).
+    pub fn operations(
+        &self,
+        since: console_domain::time::Timestamp,
+    ) -> Result<Vec<crate::OperationRecord>, StoreError> {
+        crate::operations::load(&self.conn, since)
+    }
+
+    /// The history entry of `run`, if the history still holds it.
+    pub fn history_entry(&self, run: RunId) -> Result<Option<HistoryEntry>, StoreError> {
+        history::entry(&self.conn, run)
     }
 
     /// A writer that appends to the stream of a stored run or output-holding cell (spec

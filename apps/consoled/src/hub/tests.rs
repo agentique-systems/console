@@ -51,7 +51,7 @@ impl Peer {
         self.next_request += 1;
         let operation_id = operation.map(|id| id.to_bytes().to_vec()).unwrap_or_default();
         let frame = pb::ClientMessage { request_id, operation_id, body: Some(body) };
-        let next = hub.handle(self.conn, frame);
+        let next = hub.handle(self.conn, frame, None);
         let frame = self.link.frames.try_recv().expect("an answer is queued").frame;
         assert_eq!(frame.request_id, request_id, "the answer carries the request ID");
         assert!(self.link.frames.try_recv().is_err(), "exactly one answer");
@@ -147,7 +147,7 @@ fn malformed_requests_are_unsupported_and_only_framing_errors_close() {
 
     // Request ID 0: the answer could not be told from a stream message.
     let zero = pb::ClientMessage { request_id: 0, operation_id: Vec::new(), body: status() };
-    assert_eq!(hub.handle(peer.conn, zero), Next::Close);
+    assert_eq!(hub.handle(peer.conn, zero, None), Next::Close);
     let answer = peer.link.frames.try_recv().unwrap().frame;
     assert_eq!(answer.request_id, 0);
     assert!(
@@ -156,7 +156,7 @@ fn malformed_requests_are_unsupported_and_only_framing_errors_close() {
 
     // No body this build knows.
     let empty = pb::ClientMessage { request_id: 9, operation_id: Vec::new(), body: None };
-    assert_eq!(hub.handle(peer.conn, empty), Next::Close);
+    assert_eq!(hub.handle(peer.conn, empty, None), Next::Close);
     let answer = peer.link.frames.try_recv().unwrap().frame;
     assert_eq!(answer.request_id, 9);
     assert!(
@@ -228,7 +228,7 @@ fn a_2_0_connection_gets_nothing_of_2_1() {
             peer.next_request += 1;
             let frame =
                 pb::ClientMessage { request_id, operation_id: key.to_wire(), body: Some(input()) };
-            assert_eq!(hub.handle(peer.conn, frame), Next::Continue);
+            assert_eq!(hub.handle(peer.conn, frame, None), Next::Continue);
             let answer = peer.link.frames.try_recv().unwrap().frame.body.unwrap();
             assert!(
                 matches!(answer, Answer::Error(e) if e.code == common_pb::ErrorCode::Unsupported as i32)
@@ -293,7 +293,7 @@ fn the_backlog_counts_queued_frames_and_shrinks_as_the_writer_takes_them() {
     for request_id in 1..=pause as u64 {
         let body = Some(Request::DaemonStatus(pb::DaemonStatus {}));
         let request = pb::ClientMessage { request_id, operation_id: Vec::new(), body };
-        assert_eq!(hub.handle(conn, request), Next::Continue);
+        assert_eq!(hub.handle(conn, request, None), Next::Continue);
     }
     assert_eq!(hub.backlog(conn), Some(pause));
     for expected in 1..=pause as u64 {

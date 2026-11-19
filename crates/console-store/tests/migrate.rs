@@ -1,9 +1,9 @@
 //! Schema migration, backup, and restore (spec §10.2, §15.1 "Storage: ... migration from
 //! every released schema").
 //!
-//! This build has one released schema version, so the forward tests extend the released list
-//! with test-only versions 2 and 3. `every_released_version_migrates_to_the_same_schema` runs
-//! over the released list itself and so starts covering real upgrades the day a v2 ships.
+//! The forward tests extend the released list with two test-only versions after the newest
+//! released one ([`NEXT`], [`AFTER_NEXT`]); `every_released_version_migrates_to_the_same_schema`
+//! runs over the released list itself, so it covers every real upgrade.
 
 mod common;
 
@@ -17,9 +17,16 @@ use console_store::{
     BlobId, MIGRATIONS, Migration, RecoveryReport, Store, StoreError, migrate, restore_backup,
 };
 
-/// Test-only v2: a new table that references `blobs`, and a new column on `blobs`.
-const V2: Migration = Migration {
-    version: 2,
+/// The newest released schema version: what [`Store::open`] migrates to.
+const RELEASED: u32 = MIGRATIONS.len() as u32;
+
+/// The version of the test-only migration that adds the `notes` table.
+const NOTES_VERSION: u32 = RELEASED + 1;
+
+/// Test-only migration after the newest released one: a new table that references `blobs`,
+/// and a new column on `blobs`.
+const NEXT: Migration = Migration {
+    version: NOTES_VERSION,
     name: "test_notes",
     sql: "CREATE TABLE notes (
               id      INTEGER PRIMARY KEY,
@@ -29,18 +36,25 @@ const V2: Migration = Migration {
           ALTER TABLE blobs ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;",
 };
 
-/// Test-only v3: an index, and a data change.
-const V3: Migration = Migration {
-    version: 3,
+/// Test-only migration after [`NEXT`]: an index, and a data change.
+const AFTER_NEXT: Migration = Migration {
+    version: NOTES_VERSION + 1,
     name: "test_notes_index",
     sql: "CREATE INDEX notes_by_blob ON notes(blob_id);
           UPDATE blobs SET pinned = 1;",
 };
 
-fn extended() -> Vec<Migration> {
+/// The released list and [`NEXT`]: what a newer build would migrate to.
+fn newer() -> Vec<Migration> {
     let mut list = MIGRATIONS.to_vec();
-    assert_eq!(list.len(), 1, "update V2/V3 when a real v2 is released");
-    list.extend([V2, V3]);
+    list.push(NEXT);
+    list
+}
+
+/// The released list, [`NEXT`], and [`AFTER_NEXT`].
+fn extended() -> Vec<Migration> {
+    let mut list = newer();
+    list.push(AFTER_NEXT);
     list
 }
 
@@ -96,9 +110,12 @@ fn insert_fixture_rows(conn: &Connection, version: u32) {
         conn.execute("INSERT INTO blobs (id, size, created_at_ms) VALUES (?1, 123, 456)", [BLOB_A])
             .unwrap();
     }
-    if version >= 2 {
-        conn.execute("INSERT INTO notes (blob_id, body) VALUES (?1, 'written at v2')", [BLOB_A])
-            .unwrap();
+    if version >= NOTES_VERSION {
+        conn.execute(
+            "INSERT INTO notes (blob_id, body) VALUES (?1, 'written with notes')",
+            [BLOB_A],
+        )
+        .unwrap();
     }
 }
 
@@ -111,11 +128,11 @@ fn assert_fixture_rows(conn: &Connection, version: u32) {
             .unwrap();
         assert_eq!((size, created), (123, 456), "the v1 row must survive");
     }
-    if version >= 2 {
+    if version >= NOTES_VERSION {
         let body: String = conn
             .query_row("SELECT body FROM notes WHERE blob_id = ?1", [BLOB_A], |row| row.get(0))
             .unwrap();
-        assert_eq!(body, "written at v2", "the v2 row must survive");
+        assert_eq!(body, "written with notes", "the notes row must survive");
     }
 }
 
@@ -151,7 +168,7 @@ fn every_prior_version_migrates_forward_with_its_data_and_a_backup() -> Result<(
         if start >= 1 {
             let pinned: i64 =
                 conn.query_row("SELECT pinned FROM blobs WHERE id = ?1", [BLOB_A], |r| r.get(0))?;
-            assert_eq!(pinned, 1, "from v{start}: v3's data change was applied");
+            assert_eq!(pinned, 1, "from v{start}: AFTER_NEXT's data change was applied");
         }
 
         // The backup is the database as it was before: same version, same rows, old schema.
@@ -173,7 +190,7 @@ fn every_prior_version_migrates_forward_with_its_data_and_a_backup() -> Result<(
             let old = Connection::open(&backup)?;
             assert_eq!(user_version(&old), start);
             assert_fixture_rows(&old, start);
-            assert_eq!(table_exists(&old, "notes"), start >= 2);
+            assert_eq!(table_exists(&old, "notes"), start >= NOTES_VERSION);
             assert_eq!(applied(&old).len() as u32, start);
         }
     }
@@ -204,19 +221,19 @@ fn every_released_version_migrates_to_the_same_schema_as_a_fresh_database() -> R
 /// by a "newer build", this build then refuses it untouched, and restoring the backup brings
 /// back a store this build opens, with its blobs.
 #[test]
-fn a_newer_database_is_refused_untouched_and_the_backup_reopens_as_v1() -> Result<()> {
+fn a_newer_database_is_refused_untouched_and_the_backup_reopens_at_the_released_version()
+-> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path().join("store");
     let mut store = Store::open(&root)?;
     let kept = store.put_blob(b"written before the upgrade")?;
     drop(store);
 
-    // The newer build upgrades to v2 and stores another blob.
-    let newer = [MIGRATIONS[0], V2];
+    // The newer build upgrades and stores another blob.
     let backup = {
         let mut conn = Connection::open(db_path(&root))?;
-        let report = migrate(&mut conn, &root.join("backups"), &newer)?;
-        assert_eq!((report.from, report.to), (1, 2));
+        let report = migrate(&mut conn, &root.join("backups"), &newer())?;
+        assert_eq!((report.from, report.to), (RELEASED, NOTES_VERSION));
         conn.execute("INSERT INTO notes (body) VALUES ('only the newer build knows notes')", [])?;
         report.backup.expect("upgrading a non-empty database takes a backup")
     };
@@ -226,7 +243,10 @@ fn a_newer_database_is_refused_untouched_and_the_backup_reopens_as_v1() -> Resul
     let before = std::fs::read(db_path(&root))?;
     for _ in 0..2 {
         let err = Store::open(&root).unwrap_err();
-        assert!(matches!(err, StoreError::SchemaTooNew { found: 2, supported: 1 }), "{err:?}");
+        assert!(
+            matches!(err, StoreError::SchemaTooNew { found: NOTES_VERSION, supported: RELEASED }),
+            "{err:?}"
+        );
         assert!(err.to_string().contains("restore a backup"), "{err}");
     }
     assert_eq!(std::fs::read(db_path(&root))?, before, "a refused database must not be modified");
@@ -240,7 +260,7 @@ fn a_newer_database_is_refused_untouched_and_the_backup_reopens_as_v1() -> Resul
     assert!(is_private(&db_path(&root))?);
 
     let store = Store::open(&root)?;
-    assert_eq!(store.schema_version()?, 1);
+    assert_eq!(store.schema_version()?, RELEASED);
     assert_eq!(*store.recovery(), RecoveryReport::default());
     assert_eq!(store.get_blob(&kept)?.as_deref(), Some(&b"written before the upgrade"[..]));
     drop(store);
@@ -255,14 +275,18 @@ fn migrate_refuses_a_newer_database_without_writing_anything() -> Result<()> {
     let all = extended();
     let mut conn = Connection::open(&fx.db)?;
     migrate(&mut conn, &fx.backups, &all)?;
-    insert_fixture_rows(&conn, 3);
+    let latest = all.len() as u32;
+    insert_fixture_rows(&conn, latest);
     drop(conn);
     let before = std::fs::read(&fx.db)?;
 
     let mut conn = Connection::open(&fx.db)?;
     let err = migrate(&mut conn, &fx.backups, MIGRATIONS).unwrap_err();
-    assert!(matches!(err, StoreError::SchemaTooNew { found: 3, supported: 1 }), "{err:?}");
-    assert_eq!(user_version(&conn), 3);
+    assert!(
+        matches!(err, StoreError::SchemaTooNew { found, supported: RELEASED } if found == latest),
+        "{err:?}"
+    );
+    assert_eq!(user_version(&conn), latest);
     drop(conn);
 
     assert_eq!(std::fs::read(&fx.db)?, before);
@@ -280,30 +304,32 @@ fn a_failing_migration_rolls_back_everything_and_the_store_still_opens() -> Resu
     let kept = store.put_blob(b"must survive a failed upgrade")?;
     drop(store);
 
-    // v2 succeeds, v3 fails half-way: after creating a table and changing data.
+    // NEXT succeeds, the one after it fails half-way: after creating a table and changing data.
     let broken = Migration {
-        version: 3,
+        version: NOTES_VERSION + 1,
         name: "test_broken",
         sql: "CREATE TABLE half_done (x INTEGER);
               UPDATE blobs SET size = size + 1;
               INSERT INTO no_such_table VALUES (1);",
     };
-    let list = [MIGRATIONS[0], V2, broken];
+    let mut list = newer();
+    list.push(broken);
     let mut conn = Connection::open(db_path(&root))?;
     let schema_before = schema_of(&conn);
 
     let err = migrate(&mut conn, &root.join("backups"), &list).unwrap_err();
 
     assert!(
-        matches!(&err, StoreError::Migration { version: 3, name: "test_broken", .. }),
+        matches!(&err, StoreError::Migration { version, name: "test_broken", .. }
+            if *version == NOTES_VERSION + 1),
         "{err:?}"
     );
     assert!(err.to_string().contains("no_such_table"), "{err}");
     assert!(conn.is_autocommit(), "no transaction is left open");
-    assert_eq!(user_version(&conn), 1, "the database stays at the old version");
-    assert_eq!(schema_of(&conn), schema_before, "v2's tables must be rolled back as well");
+    assert_eq!(user_version(&conn), RELEASED, "the database stays at the old version");
+    assert_eq!(schema_of(&conn), schema_before, "NEXT's tables must be rolled back as well");
     assert!(!table_exists(&conn, "notes") && !table_exists(&conn, "half_done"));
-    assert_eq!(applied(&conn).len(), 1);
+    assert_eq!(applied(&conn).len() as u32, RELEASED);
     let size: i64 = conn.query_row("SELECT size FROM blobs", [], |row| row.get(0))?;
     assert_eq!(size, b"must survive a failed upgrade".len() as i64, "the data change is undone");
     drop(conn);
@@ -311,10 +337,10 @@ fn a_failing_migration_rolls_back_everything_and_the_store_still_opens() -> Resu
     // A backup of the old state exists even though the migration failed.
     let backups = files_under(&root.join("backups"));
     assert_eq!(backups.len(), 1);
-    assert_eq!(user_version(&Connection::open(&backups[0])?), 1);
+    assert_eq!(user_version(&Connection::open(&backups[0])?), RELEASED);
 
     let store = Store::open(&root)?;
-    assert_eq!(store.schema_version()?, 1);
+    assert_eq!(store.schema_version()?, RELEASED);
     assert_eq!(store.get_blob(&kept)?.as_deref(), Some(&b"must survive a failed upgrade"[..]));
     Ok(())
 }
@@ -328,17 +354,22 @@ fn a_migration_that_breaks_a_foreign_key_fails_verification_and_rolls_back() -> 
     // has to do), the bad row is only caught by the check `migrate` runs before committing.
     conn.pragma_update(None, "foreign_keys", "OFF")?;
     let dangling = Migration {
-        version: 2,
+        version: NOTES_VERSION,
         name: "test_dangling_reference",
         sql: "CREATE TABLE refs (blob_id BLOB NOT NULL REFERENCES blobs(id));
               INSERT INTO refs VALUES (x'00');",
     };
+    let mut list = MIGRATIONS.to_vec();
+    list.push(dangling);
 
-    let err = migrate(&mut conn, &fx.backups, &[MIGRATIONS[0], dangling]).unwrap_err();
+    let err = migrate(&mut conn, &fx.backups, &list).unwrap_err();
 
-    assert!(matches!(&err, StoreError::MigrationVerification { version: 2, .. }), "{err:?}");
+    assert!(
+        matches!(&err, StoreError::MigrationVerification { version: NOTES_VERSION, .. }),
+        "{err:?}"
+    );
     assert!(err.to_string().contains("refs"), "{err}");
-    assert_eq!(user_version(&conn), 1);
+    assert_eq!(user_version(&conn), RELEASED);
     assert!(!table_exists(&conn, "refs"));
     Ok(())
 }
@@ -356,12 +387,13 @@ fn migrating_an_up_to_date_database_changes_nothing() -> Result<()> {
     let backups = files_under(&fx.backups);
     assert_eq!(backups.len(), 1);
 
+    let latest = all.len() as u32;
     for _ in 0..3 {
         let report = migrate(&mut conn, &fx.backups, &all)?;
-        assert_eq!((report.from, report.to, report.backup), (3, 3, None));
+        assert_eq!((report.from, report.to, report.backup), (latest, latest, None));
     }
     assert_eq!(files_under(&fx.backups), backups, "no further backups");
-    assert_eq!(applied(&conn).len(), 3);
+    assert_eq!(applied(&conn).len() as u32, latest);
     Ok(())
 }
 
@@ -369,10 +401,11 @@ fn migrating_an_up_to_date_database_changes_nothing() -> Result<()> {
 fn a_malformed_migration_list_is_rejected_before_touching_the_database() -> Result<()> {
     let fx = fixture();
     let mut conn = Connection::open(&fx.db)?;
-    let gap = [MIGRATIONS[0], V3];
+    let mut gap = MIGRATIONS.to_vec();
+    gap.push(AFTER_NEXT);
     let err = migrate(&mut conn, &fx.backups, &gap).unwrap_err();
     assert!(matches!(err, StoreError::InvalidMigrations { .. }), "{err:?}");
-    let reordered = [V2, MIGRATIONS[0]];
+    let reordered = [NEXT, MIGRATIONS[0]];
     let err = migrate(&mut conn, &fx.backups, &reordered).unwrap_err();
     assert!(matches!(err, StoreError::InvalidMigrations { .. }), "{err:?}");
     assert_eq!(user_version(&conn), 0);
@@ -430,7 +463,8 @@ fn a_backup_includes_content_that_is_still_only_in_the_write_ahead_log() -> Resu
 
 // --- restore_backup ----------------------------------------------------------------------
 
-/// Builds a v1 database with one row and returns a backup of it, taken while upgrading to v3.
+/// Builds a v1 database with one row and returns a backup of it, taken while upgrading to the
+/// last test-only version.
 fn database_with_backup(fx: &Fixture) -> PathBuf {
     let all = extended();
     let mut conn = Connection::open(&fx.db).unwrap();
@@ -443,7 +477,7 @@ fn database_with_backup(fx: &Fixture) -> PathBuf {
 fn restore_replaces_the_database_with_the_backup() -> Result<()> {
     let fx = fixture();
     let backup = database_with_backup(&fx);
-    assert_eq!(user_version(&Connection::open(&fx.db)?), 3);
+    assert_eq!(user_version(&Connection::open(&fx.db)?), extended().len() as u32);
 
     restore_backup(&fx.db, &backup)?;
 
@@ -543,10 +577,10 @@ fn restore_refuses_while_a_store_has_the_database_open() -> Result<()> {
     let mut store = Store::open(&root)?;
     let id: BlobId = store.put_blob(b"in use")?;
     drop(store);
-    // Make a backup to restore from, with a test-only upgrade and a restore back to v1.
+    // Make a backup to restore from, with a test-only upgrade and a restore back.
     let backup = {
         let mut conn = Connection::open(db_path(&root))?;
-        migrate(&mut conn, &root.join("backups"), &[MIGRATIONS[0], V2])?.backup.unwrap()
+        migrate(&mut conn, &root.join("backups"), &newer())?.backup.unwrap()
     };
     restore_backup(&db_path(&root), &backup)?;
 
@@ -571,10 +605,10 @@ fn after_a_restore_open_reports_blobs_deleted_since_the_backup_and_removes_newer
     let deleted_later = store.put_blob(b"deleted after the backup")?;
     drop(store);
 
-    // Take a backup the only way there is: by upgrading. Then go back to v1 straight away.
+    // Take a backup the only way there is: by upgrading. Then go back straight away.
     let backup = {
         let mut conn = Connection::open(db_path(&root))?;
-        migrate(&mut conn, &root.join("backups"), &[MIGRATIONS[0], V2])?.backup.unwrap()
+        migrate(&mut conn, &root.join("backups"), &newer())?.backup.unwrap()
     };
     restore_backup(&db_path(&root), &backup)?;
 
@@ -614,7 +648,7 @@ fn restore_works_for_a_database_below_a_long_path() -> Result<()> {
     let safe_db = console_platform::fs::long_path_safe(&db_path(&root))?;
     let backup = {
         let mut conn = Connection::open(&safe_db)?;
-        migrate(&mut conn, &root.join("backups"), &[MIGRATIONS[0], V2])?.backup.unwrap()
+        migrate(&mut conn, &root.join("backups"), &newer())?.backup.unwrap()
     };
     assert!(backup.as_os_str().len() > 300);
     assert!(matches!(Store::open(&root), Err(StoreError::SchemaTooNew { .. })));
@@ -622,7 +656,7 @@ fn restore_works_for_a_database_below_a_long_path() -> Result<()> {
     restore_backup(&db_path(&root), &backup)?;
 
     let store = Store::open(&root)?;
-    assert_eq!(store.schema_version()?, 1);
+    assert_eq!(store.schema_version()?, RELEASED);
     assert_eq!(store.get_blob(&id)?.as_deref(), Some(&b"below a long path"[..]));
     Ok(())
 }
