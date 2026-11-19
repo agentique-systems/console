@@ -8,8 +8,9 @@
 //!    is left to the text path ([`Route::Text`]): its key event is held back until the text it
 //!    produced arrives, and is sent with that text. Every other key-down is sent at once with
 //!    its own character, if any, and stopped ([`Route::Key`]), so no text follows it.
-//! 2. **A dead key** is a key left to the text path whose text never arrives: it is sent with
-//!    empty text at the next key-down or at its own release.
+//! 2. **A dead key** is a key left to the text path whose text never arrives. Nothing is sent
+//!    for it, neither press nor release: the character it composes comes with the next key
+//!    (`^` then `e`: one key event `e` with text `ê`), as the session host's encoder expects.
 //! 3. **Text without a key** (an input method's commit, the emoji panel) is one
 //!    [`InputEvent::Text`].
 //! 4. **No release without a press.** A release is sent only for a key whose press was sent;
@@ -58,10 +59,7 @@ pub(crate) struct KeyCapture {
 impl KeyCapture {
     /// A key went down. Events to send are appended to `out`.
     pub(crate) fn key_down(&mut self, down: KeyDown, out: &mut Vec<InputEvent>) -> Route {
-        self.flush(out);
-        if !self.held.iter().any(|(id, _, _)| *id == down.id) && self.held.len() < MAX_HELD {
-            self.held.push((down.id, down.key, down.physical));
-        }
+        self.flush();
         let modifiers = down.modifiers;
         let command = modifiers.ctrl()
             || modifiers.alt()
@@ -80,7 +78,7 @@ impl KeyCapture {
             Route::Text
         } else {
             event.text = cut(&text, MAX_KEY_TEXT_BYTES).to_owned();
-            out.push(InputEvent::Key(event));
+            self.send_press(down.id, event, out);
             Route::Key
         }
     }
@@ -93,10 +91,11 @@ impl KeyCapture {
         out: &mut Vec<InputEvent>,
     ) -> bool {
         if self.pending.as_ref().is_some_and(|(pending, _)| *pending == id) {
-            self.flush(out);
+            self.flush();
         }
         let Some(index) = self.held.iter().position(|(held, _, _)| *held == id) else {
-            // A release whose press was never sent: an input method consumed the press.
+            // A release whose press was never sent: a dead key, or an input method consumed
+            // the press.
             return false;
         };
         let (_, key, physical) = self.held.remove(index);
@@ -117,30 +116,28 @@ impl KeyCapture {
             return;
         }
         match self.pending.take() {
-            Some((_, mut event)) if text.len() <= MAX_KEY_TEXT_BYTES => {
+            Some((id, mut event)) if text.len() <= MAX_KEY_TEXT_BYTES => {
                 event.text = text;
-                out.push(InputEvent::Key(event));
+                self.send_press(id, event, out);
             }
-            Some((_, event)) => {
+            Some((id, event)) => {
                 // More text than a key produces: the key goes alone, the text as text.
-                out.push(InputEvent::Key(event));
+                self.send_press(id, event, out);
                 out.push(InputEvent::Text(text));
             }
             None => out.push(InputEvent::Text(text)),
         }
     }
 
-    /// Sends a key still waiting for its text, with the text it has (a dead key: none).
-    pub(crate) fn flush(&mut self, out: &mut Vec<InputEvent>) {
-        if let Some((_, event)) = self.pending.take() {
-            out.push(InputEvent::Key(event));
-        }
+    /// Ends the wait of a key whose text never came (a dead key): nothing is sent for it.
+    pub(crate) fn flush(&mut self) {
+        self.pending = None;
     }
 
-    /// The live cell lost the focus: a waiting key is sent, and every key still down is
-    /// released, so that no program sees a key held forever.
+    /// The live cell lost the focus: every key still down is released, so that no program
+    /// sees a key held forever.
     pub(crate) fn focus_lost(&mut self, out: &mut Vec<InputEvent>) {
-        self.flush(out);
+        self.flush();
         for (_, key, physical) in self.held.drain(..) {
             out.push(InputEvent::Key(KeyEvent {
                 key,
@@ -150,6 +147,14 @@ impl KeyCapture {
                 physical,
             }));
         }
+    }
+
+    /// Sends a press (or repeat) and remembers the key as held, for its release.
+    fn send_press(&mut self, id: PressId, event: KeyEvent, out: &mut Vec<InputEvent>) {
+        if !self.held.iter().any(|(held, _, _)| *held == id) && self.held.len() < MAX_HELD {
+            self.held.push((id, event.key, event.physical));
+        }
+        out.push(InputEvent::Key(event));
     }
 }
 
@@ -210,22 +215,30 @@ mod tests {
     }
 
     #[test]
-    fn a_dead_key_is_sent_without_text_and_the_next_key_carries_the_composed_character() {
+    fn a_dead_key_sends_nothing_and_the_next_key_carries_the_composed_character() {
         let mut capture = KeyCapture::default();
         let mut out = Vec::new();
         capture.key_down(down(Key::Char('^'), 0x29, Modifiers::empty(), Some("^")), &mut out);
-        capture.key_up(0x29, Modifiers::empty(), &mut out);
+        assert!(!capture.key_up(0x29, Modifiers::empty(), &mut out));
         capture.key_down(down(Key::Char('e'), 0x12, Modifiers::empty(), Some("e")), &mut out);
         capture.text("ê", &mut out);
+        assert!(capture.key_up(0x12, Modifiers::empty(), &mut out));
         let keys: Vec<_> = out.iter().map(key).collect();
         assert_eq!(
             keys,
             vec![
-                (&Key::Char('^'), KeyAction::Press, ""),
-                (&Key::Char('^'), KeyAction::Release, ""),
                 (&Key::Char('e'), KeyAction::Press, "ê"),
+                (&Key::Char('e'), KeyAction::Release, "")
             ]
         );
+        // A dead key followed by a key it does not combine with: both characters arrive.
+        out.clear();
+        capture.key_down(down(Key::Char('^'), 0x29, Modifiers::empty(), Some("^")), &mut out);
+        capture.key_down(down(Key::Char('x'), 0x2D, Modifiers::empty(), Some("x")), &mut out);
+        capture.text("^", &mut out);
+        capture.text("x", &mut out);
+        assert_eq!(key(&out[0]), (&Key::Char('x'), KeyAction::Press, "^"));
+        assert_eq!(out[1], InputEvent::Text("x".into()));
     }
 
     #[test]
@@ -277,6 +290,7 @@ mod tests {
         capture.text(&long, &mut out);
         assert_eq!(key(&out[0]), (&Key::Char('a'), KeyAction::Press, ""));
         assert_eq!(out[1], InputEvent::Text(long));
+        assert!(capture.key_up(1, Modifiers::empty(), &mut out));
         for event in &out {
             assert_eq!(event.validate(), Ok(()));
         }
@@ -287,9 +301,10 @@ mod tests {
         let mut capture = KeyCapture::default();
         let mut out = Vec::new();
         capture.key_down(down(Key::Char('w'), 1, Modifiers::empty(), Some("w")), &mut out);
+        capture.text("w", &mut out);
         capture.key_down(down(Key::Named(NamedKey::Up), 2, Modifiers::empty(), None), &mut out);
-        // The second key-down sent the first key, still without its text.
-        assert_eq!(key(&out[0]), (&Key::Char('w'), KeyAction::Press, ""));
+        // A key still waiting for its text is not held: it was never sent.
+        capture.key_down(down(Key::Char('^'), 3, Modifiers::empty(), Some("^")), &mut out);
         out.clear();
         capture.focus_lost(&mut out);
         let keys: Vec<_> = out.iter().map(key).collect();

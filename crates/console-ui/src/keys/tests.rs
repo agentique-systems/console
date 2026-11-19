@@ -255,6 +255,47 @@ fn the_mouse_goes_to_the_program_only_when_it_asked(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_wheel_goes_to_the_program_on_the_alternate_screen(cx: &mut TestAppContext) {
+    let mut t = open(cx);
+    t.take();
+    let grid = GridGeometry {
+        origin: point(px(0.), px(0.)),
+        cell: size(px(10.), px(20.)),
+        cols: 80,
+        rows: 20,
+    };
+    t.input.update(t.cx, |input, cx| input.set_grid(grid, cx));
+    t.draw();
+    let wheel = ScrollEvent {
+        position: point(px(35.), px(45.)),
+        delta: ScrollDelta::Lines(point(0., 2.)),
+        ..ScrollEvent::default()
+    };
+    t.cx.simulate_event(wheel.clone());
+    t.draw();
+    assert_eq!(t.take(), vec![], "primary screen without mouse reports: the owner scrolls");
+    t.input.update(t.cx, |input, cx| input.set_alternate_screen(true, cx));
+    t.draw();
+    t.cx.simulate_event(wheel);
+    t.draw();
+    let wheel: Vec<(MouseAction, Option<MouseButton>, u16, u16)> = t
+        .take()
+        .into_iter()
+        .filter_map(|event| match event {
+            LiveInputEvent::Input(InputEvent::Mouse(MouseEvent {
+                action,
+                button,
+                col,
+                row,
+                ..
+            })) => Some((action, button, col, row)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(wheel, vec![(MouseAction::Press, Some(MouseButton::WheelUp), 3, 2); 2]);
+}
+
+#[gpui::test]
 fn losing_the_focus_releases_held_keys_and_reports_it(cx: &mut TestAppContext) {
     let mut t = open(cx);
     t.take();

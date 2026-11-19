@@ -14,8 +14,9 @@
 //!
 //! * One source of text: a key that types goes through the platform's text path and is sent
 //!   with the text it produced (dead keys and AltGr applied); every other key is sent at once
-//!   and its key-down is stopped. A dead key is sent with empty text. An input method's commit
-//!   is one [`InputEvent::Text`]; its composition is drawn at the cursor and never sent.
+//!   and its key-down is stopped. A dead key sends nothing: the character it composes comes
+//!   with the next key. An input method's commit is one [`InputEvent::Text`]; its composition
+//!   is drawn at the cursor and never sent.
 //! * No release without a press; on losing the focus every held key and mouse button is
 //!   released.
 //! * Modifier sides, AltGr, and the physical key come from the platform (on Windows the
@@ -37,7 +38,11 @@
 //! * Alt+F4 and Alt+Space stay the window's (close, window menu).
 //! * Paste (Ctrl+Shift+V, Shift+Insert, bound by [`init`]) sends [`PastePart`]s of at most
 //!   [`PASTE_PART_MAX_BYTES`]; text with a line break while the program has not turned on
-//!   bracketed paste is first offered to the owner for confirmation (§12.2).
+//!   bracketed paste is first offered to the owner for confirmation (§12.2), going by the
+//!   screen's `ScreenModes` ([`LiveInput::set_modes`]).
+//! * The mouse goes to the program while it asked for reports and Shift is up; the wheel also
+//!   on the alternate screen ([`LiveInput::set_alternate_screen`]), where the session host
+//!   applies alternate scroll.
 //!
 //! [`PastePart`]: console_domain::input::PastePart
 
@@ -120,6 +125,8 @@ pub struct LiveInput {
     /// The input method's composition, drawn at the cursor.
     marked: Option<String>,
     modes: ScreenModes,
+    /// The program shows the alternate screen.
+    alternate: bool,
     grid: GridGeometry,
     cursor: Option<(u16, u16)>,
     passthrough: bool,
@@ -160,6 +167,7 @@ impl LiveInput {
             mouse: MouseState::default(),
             marked: None,
             modes: ScreenModes::default(),
+            alternate: false,
             grid: GridGeometry::default(),
             cursor: None,
             passthrough: false,
@@ -174,8 +182,9 @@ impl LiveInput {
         }
     }
 
-    /// The program's modes that decide routing: mouse reporting and bracketed paste (from the
-    /// live screen's updates, C-2.0 `ScreenModes`).
+    /// The program's modes that decide routing: mouse reporting, and bracketed paste for the
+    /// paste warning. Pass the live screen's own `ScreenModes` from each screen update (C-2.0);
+    /// the capture keeps no mode state of its own.
     pub fn set_modes(&mut self, modes: ScreenModes, cx: &mut Context<Self>) {
         if self.modes.mouse != modes.mouse && modes.mouse == MouseTracking::Off {
             // The program stopped listening: whatever it held is the owner's again.
@@ -183,6 +192,14 @@ impl LiveInput {
             self.mouse.focus_lost(MouseTracking::Off, &mut out);
         }
         self.modes = modes;
+        cx.notify();
+    }
+
+    /// Whether the program shows the alternate screen (the screen update's `alternate`, spec
+    /// §5.4). There the mouse wheel goes to the program even without mouse reporting: the
+    /// session host turns it into cursor keys when the program set alternate scroll (1007).
+    pub fn set_alternate_screen(&mut self, alternate: bool, cx: &mut Context<Self>) {
+        self.alternate = alternate;
         cx.notify();
     }
 
@@ -229,8 +246,8 @@ impl LiveInput {
     /// "Send Escape to program" (spec §8.3).
     pub fn send_escape(&mut self, cx: &mut Context<Self>) {
         self.escape = None;
+        self.keys.flush();
         let mut out = Vec::new();
-        self.keys.flush(&mut out);
         for action in [KeyAction::Press, KeyAction::Release] {
             out.push(InputEvent::Key(KeyEvent {
                 key: Key::Named(NamedKey::Escape),
@@ -266,9 +283,8 @@ impl LiveInput {
     /// Pastes `text` without asking (the user confirmed it).
     pub fn paste_confirmed(&mut self, text: &str, cx: &mut Context<Self>) {
         self.escape = None;
-        let mut out = Vec::new();
-        self.keys.flush(&mut out);
-        out.extend(paste_parts(text).into_iter().map(InputEvent::Paste));
+        self.keys.flush();
+        let out = paste_parts(text).into_iter().map(InputEvent::Paste).collect();
         self.emit_all(out, cx);
     }
 
@@ -488,15 +504,12 @@ impl LiveInput {
         };
         let cell = self.local(event.position).and_then(|p| self.grid.cell_at(p));
         let modifiers = native::modifiers(&event.modifiers);
+        // Mouse reports, or the alternate screen (the host's alternate scroll, DECSET 1007);
+        // Shift keeps the wheel the owner's.
+        let to_program =
+            !event.modifiers.shift && (self.modes.mouse != MouseTracking::Off || self.alternate);
         let mut out = Vec::new();
-        if self.mouse.wheel(
-            self.modes.mouse,
-            event.modifiers.shift,
-            lines,
-            cell,
-            modifiers,
-            &mut out,
-        ) {
+        if self.mouse.wheel(to_program, lines, cell, modifiers, &mut out) {
             cx.stop_propagation();
         }
         self.emit_all(out, cx);

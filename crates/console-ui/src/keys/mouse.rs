@@ -159,12 +159,13 @@ impl MouseState {
         true
     }
 
-    /// The wheel turned by `lines` (positive: up) over `cell`. True when the program gets it
-    /// (the owner must not scroll).
+    /// The wheel turned by `lines` (positive: up) over `cell`. `to_program`: the wheel is the
+    /// program's (it asked for mouse reports, or shows the alternate screen, where the session
+    /// host applies alternate scroll, and Shift is up). True when the program gets it (the
+    /// owner must not scroll).
     pub(crate) fn wheel(
         &mut self,
-        tracking: MouseTracking,
-        shift: bool,
+        to_program: bool,
         lines: f32,
         cell: Option<(u16, u16)>,
         modifiers: Modifiers,
@@ -173,7 +174,7 @@ impl MouseState {
         let Some(cell) = cell else {
             return false;
         };
-        if tracking == MouseTracking::Off || shift || !lines.is_finite() {
+        if !to_program || !lines.is_finite() {
             return false;
         }
         self.wheel += lines;
@@ -316,14 +317,14 @@ mod tests {
         let mut state = MouseState::default();
         let mut out = Vec::new();
         let m = Modifiers::empty();
-        assert!(state.wheel(MouseTracking::PressRelease, false, 0.5, Some((0, 0)), m, &mut out));
+        assert!(state.wheel(true, 0.5, Some((0, 0)), m, &mut out));
         assert!(out.is_empty());
-        state.wheel(MouseTracking::PressRelease, false, 0.6, Some((0, 0)), m, &mut out);
+        state.wheel(true, 0.6, Some((0, 0)), m, &mut out);
         assert_eq!(out, vec![mouse(MouseAction::Press, Some(MouseButton::WheelUp), (0, 0), m)]);
         out.clear();
-        state.wheel(MouseTracking::PressRelease, false, -1000., Some((0, 0)), m, &mut out);
+        state.wheel(true, -1000., Some((0, 0)), m, &mut out);
         assert_eq!(out.len(), MAX_WHEEL_STEPS as usize);
-        assert!(!state.wheel(MouseTracking::Off, false, 3., Some((0, 0)), m, &mut out));
+        assert!(!state.wheel(false, 3., Some((0, 0)), m, &mut out));
     }
 
     #[test]

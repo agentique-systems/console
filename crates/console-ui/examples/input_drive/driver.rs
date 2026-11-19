@@ -1087,10 +1087,9 @@ const GERMAN_CASE: LayoutCase = LayoutCase {
         (&[RALT], sc(0x10)),
         (&[RALT], sc(0x12)),
     ],
+    // A dead key sends nothing; the next key carries the composed character.
     live: &[
-        expect("Char(^)", Some("")),
         expect("Char(e)", Some("ê")),
-        expect("Char(´)", Some("")),
         expect("Char(a)", Some("á")),
         expect("Char(q)", Some("@")).with(&["AltGr"], &["CtrlLeft", "AltRight", "AltLeft"]),
         expect("Char(e)", Some("€")).with(&["AltGr"], &["CtrlLeft", "AltRight", "AltLeft"]),
