@@ -83,9 +83,14 @@ impl Keyboard {
         bytes
     }
 
+    /// Ends the program: closing the terminal ends it (and, on Windows, the output only ends
+    /// once the pseudoconsole is closed); kill is the backstop.
     fn end(self) {
-        self.session.pty.kill().expect("end the program");
-        assert!(self.session.out.wait_end(Duration::from_secs(15)), "the output ends");
+        self.session.pty.terminate().expect("close the terminal");
+        if !self.session.out.wait_end(Duration::from_secs(15)) {
+            self.session.pty.kill().expect("kill the program");
+            assert!(self.session.out.wait_end(Duration::from_secs(15)), "the output ends");
+        }
     }
 }
 
