@@ -228,14 +228,16 @@ impl World {
                 let stored = self.lines.entry(*stream).or_default();
                 assert_eq!(*first_line as usize, stored.len(), "consecutive indexes in {stream:?}");
                 stored.extend(lines.iter().map(|line| line.text.text().to_owned()));
-                credit(&mut self.engine, self.at());
+                let at = self.at();
+                credit(&mut self.engine, at);
             }
             self.events.push(event);
             let ack =
                 message(pb::daemon_message::Body::Ack(pb::Ack { through_seq: self.received }));
             self.engine.receive(ack, 0, self.at()).unwrap();
         } else if let HostBody::Screen(screen) = body {
-            credit(&mut self.engine, self.at());
+            let at = self.at();
+            credit(&mut self.engine, at);
             self.screens.push(ScreenUpdate::try_from(screen).expect("a valid screen"));
         }
     }
