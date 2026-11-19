@@ -840,3 +840,49 @@ For M1: a first completion on cold storage can take tens of seconds. The spec's 
 deadline is 150 ms with "a late answer is discarded" (§4.8); the daemon must apply the
 deadline, cancel or ignore the late reply by `req`, and never block the kernel loop or the
 UI on it. A kernel busy in a slow `TabExpansion2` cannot take a run request meanwhile.
+
+## M1: the session host drives the kernels (M1-02)
+
+What the session host does with K-0 since M1 (`crates/console-session/src/engine_full.rs`, the
+driver in `apps/console-host/src/kernel.rs`); the harness of this suite stays the reference
+for the kernels themselves.
+
+* **Start.** The host computes the plan (files in `<data>/integration/<version>-<digest of the
+  scripts>`, `console_kernel::bootstrap::integration_version`), starts the shell with the two
+  inherited pipe ends, and writes `init`. Everything before the hello marker with the init
+  token is start-up output. The kernel is ready once the marker, `hello`, and the first
+  `ready` have arrived; on Windows it first moves to a second channel (`rebind` only after the
+  marker; the first channel's reader stops after `hello` and `ready` and closes the host's
+  end). `CONSOLE_KERNEL_SESSION_ID` (spec §6.7) now passes the plan (it used to be dropped with
+  every `CONSOLE_KERNEL_*`; the plan replaces only its own four variables).
+* **Fallback (spec §4.2).** No ready kernel within 20 s *(tunable)*, counted only while the host
+  takes output (a hello that waits in the terminal for a daemon is not given up), a `hello` that
+  is not K-0, a failed or late `rebind`, or a channel that ends first: the host closes its ends of
+  the channel and the session runs at Raw level. A kernel that starts later finds the channel
+  ended. **PowerShell then gives the terminal back** to its own read step (PSReadLine's, if it
+  was loaded) and the user's prompt instead of exiting, so a user who answered the question
+  that held the profile (the AllSigned publisher question, a `Read-Host` in a profile) goes on
+  in an ordinary PowerShell. **Known gap: bash and zsh** still end the shell when the channel
+  ends (their kernels exit at the end of the channel), so in those the session ends once the
+  late kernel starts. Prompt level (M1-10) is the place to change that.
+* **Runs.** A fresh token per run; a marker with another token, or out of order (a second start,
+  an end before the start, an output marker after the first), is removed and logged at debug
+  level. The run ends when both its end marker and its `finished` have arrived (two streams);
+  meanwhile the host takes no terminal output; `finished` gets 1 s *(tunable)*. Live input and an
+  interrupt that arrive before the start marker wait for it (the kernel takes Ctrl-C as a key
+  between runs and discards type-ahead). The host decides `Interrupted`. The type-ahead count of
+  the start marker is logged; host protocol 1.0 has no field for it yet.
+* **Completion.** One throw-away `complete` (`Get-`) after the kernel is ready, for a kernel
+  that announces `complete`; a run submitted while the kernel works on a completion is handed
+  over but its `run` line waits in the host for the answer.
+* **PSReadLine history (finding 3 closed).** `AddToHistory` still fails until PSReadLine's own
+  `ReadLine` has run once (its history and file lock are created there, `DelayedOneTimeInitialize`
+  in its `ReadLine.cs`, BSD-2-Clause, read for this). So the kernel calls `AddToHistory` when
+  PSReadLine is initialized and otherwise appends each run (and `add-history` text) to
+  `(Get-PSReadLineOption).HistorySavePath` as PSReadLine writes it: line breaks as a backtick
+  and LF, under PSReadLine's named mutex (`PSReadLineHistoryFile_` and the FNV-1a hash of the
+  path, lower case on Windows, each character as its low byte then its high byte), only with
+  `HistorySaveStyle` `SaveIncrementally`, not when its add-to-history handler keeps the line in
+  memory only (the default handler does that for lines that look like secrets), and not a
+  repeat under `HistoryNoDuplicates`. Test `psreadline_history_gets_every_run` (a test-local
+  `HistorySavePath`).
