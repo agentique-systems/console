@@ -176,11 +176,12 @@ fn input_paste_and_resize_reach_the_daemon_in_order() {
     // Refused here, before anything is sent: the daemon would refuse it too.
     let empty = client.input(run, &InputEvent::Text(String::new()));
     assert_eq!(empty.as_ref().map_err(ClientError::code), Err(Some(ErrorCode::Unsupported)));
-    assert_eq!(daemon.inputs().len(), 4);
-    let idle = client.input(RunId::new(), &InputEvent::Focus(true));
-    assert_eq!(idle.as_ref().map_err(ClientError::code), Err(Some(ErrorCode::Busy)));
+    assert_eq!(daemon.inputs().len(), 4, "nothing was sent");
     client.paste(run, "").unwrap();
     assert_eq!(daemon.inputs().len(), 4, "an empty paste sends nothing");
+    // Refused by the daemon: input for a run that is not running never reaches another.
+    let idle = client.input(RunId::new(), &InputEvent::Focus(true));
+    assert_eq!(idle.as_ref().map_err(ClientError::code), Err(Some(ErrorCode::Busy)));
 
     let size = TerminalSize::new(120, 40).unwrap();
     assert_eq!(client.resize(daemon.kernel_session(), size, true).unwrap(), size);
