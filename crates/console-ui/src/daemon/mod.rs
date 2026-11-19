@@ -7,21 +7,21 @@
 //! | Part | What it is |
 //! |---|---|
 //! | [`reconnect_delay`] | when to try again: at once, then doubling up to a cap |
-//! | [`Connector`], [`Link`] | the seam to the IPC client; a scripted fake in tests |
+//! | [`Connector`], [`Link`], [`DaemonEvent`], [`DaemonRequest`] | the seam to the IPC client, in domain values; a scripted fake in tests |
 //! | [`ClientConnector`] | the real connector, over `console-client`; rations daemon starts |
-//! | [`DaemonConnection`] | the GPUI entity views observe; it runs the connection worker |
+//! | [`DaemonConnection`] | the GPUI entity views observe; it runs the connection worker and hands its [`ConnectionMessage`]s to the notebook |
 //! | [`DaemonStatus`], [`display_line`] | the status and its text; daemon strings are sanitised |
 //!
 //! # Rules this module keeps
 //!
 //! * **The GUI owns nothing** (spec §2.2 "Clients own no state that matters", §3.10). Closing a
 //!   window drops the worker and with it the connection. No request that stops the daemon or
-//!   ends anything in it exists in [`Link`], so no code path here can send one.
+//!   ends a kernel exists in [`DaemonRequest`], so no code path here can send one.
 //! * **Nothing blocks the main thread.** The worker is a background task; the blocking client
 //!   library runs on helper threads; results reach a view as an entity update.
-//! * **Nothing polls** (spec §1.5 M-09). The worker is woken by the end of the connection or by
-//!   the backoff timer, the view by a change of what it shows. A connected window requests no
-//!   frame.
+//! * **Nothing polls** (spec §1.5 M-09). The worker is woken by a message of the daemon, the end
+//!   of the connection or the backoff timer, the view by a change of what it shows. A connected
+//!   window whose daemon says nothing requests no frame.
 //! * **Daemon strings are data** (spec §12.1): see [`display_line`].
 //!
 //! Nothing in this module is platform-specific.
@@ -42,5 +42,9 @@ pub use backoff::{
 };
 pub use client::{ClientConnector, DaemonStart};
 pub use connection::DaemonConnection;
-pub use link::{ConnectError, Connected, Connector, DaemonIdentity, Link, LinkFuture};
+pub use link::{
+    ConnectError, Connected, Connector, DaemonEvent, DaemonIdentity, DaemonRequest, Link,
+    LinkFuture, OutputLines, Placement, RequestKind,
+};
 pub use status::{DETAIL_MAX_COLS, DaemonStatus, ERROR_MAX_COLS, VERSION_MAX_COLS, display_line};
+pub use worker::ConnectionMessage;

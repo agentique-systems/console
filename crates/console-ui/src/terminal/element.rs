@@ -1,4 +1,4 @@
-//! The terminal grid element: paints a [`GridSnapshot`] on the cell grid (spec §7.2).
+//! The terminal grid element: paints a [`GridSnapshot`] on the cell grid (spec §8.2).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -25,9 +25,9 @@ use super::theme::{TerminalTheme, resolve_color, resolve_colors};
 pub struct GridOptions {
     /// Stable identifier of the region. It is the GPUI element id and the id exposed to
     /// assistive technology (UI Automation `AutomationId`, `AXIdentifier`, AT-SPI
-    /// `AccessibleId`); it must be unique among the element's siblings (spec §7.5).
+    /// `AccessibleId`); it must be unique among the element's siblings (spec §8.5).
     pub id: SharedString,
-    /// Accessible name of the region, for example "Terminal output" (spec §7.5).
+    /// Accessible name of the region, for example "Terminal output" (spec §8.5).
     pub label: SharedString,
     /// The terminal font; see [`default_terminal_font`](super::default_terminal_font).
     pub font: Font,
@@ -35,7 +35,7 @@ pub struct GridOptions {
     pub font_size: Pixels,
     /// Cell metrics measured for `font` at `font_size` in the window the element is in.
     pub metrics: CellMetrics,
-    /// Index of the first snapshot row to paint; rows before it are skipped (spec §5.6
+    /// Index of the first snapshot row to paint; rows before it are skipped (spec §8.2
     /// "only visible rows inside large blocks"). The element is as tall as the rows from here.
     pub first_row: usize,
     /// The shaping cache of this region. Keep one per region, for as long as the region is
@@ -72,7 +72,7 @@ pub struct GridStats {
     pub region_text_builds: u64,
 }
 
-/// The per-row cache of shaped text of one terminal region (spec §7.2: "glyph shaping … and
+/// The per-row cache of shaped text of one terminal region (spec §8.2: "glyph shaping … and
 /// text runs are cached").
 ///
 /// A row is looked up by its content (text, style runs), under one *context*: theme, font, font
@@ -213,7 +213,7 @@ struct PlacedLine {
     line: ShapedLine,
 }
 
-/// Creates the terminal grid element (spec §7.2, §5.5 item 1, §5.7).
+/// Creates the terminal grid element (spec §3.5, §5.1, §8.2).
 ///
 /// It paints the rows of `snapshot` from `opts.first_row` on, at `opts.metrics`:
 ///
@@ -228,12 +228,12 @@ struct PlacedLine {
 /// * The cursor is drawn last. A block cursor redraws the cluster under it in the theme's
 ///   cursor-text colour. The element has no timer: blinking is done by the owner, which
 ///   toggles [`GridCursor::visible`](super::GridCursor::visible). With an unchanged snapshot
-///   the element asks for no frames (spec §2.4 M-07).
-/// * Accessibility (spec §7.5): one node with the `Terminal` role, named `opts.label`, whose
+///   the element asks for no frames (spec §1.5 M-09).
+/// * Accessibility (spec §8.5): one node with the `Terminal` role, named `opts.label`, whose
 ///   value is the text of the region ([`region_text`]). There is no node per cell.
 ///
 /// The element is a projection of daemon state: it holds no PTY and no process, and dropping
-/// it ends nothing (spec §4.5).
+/// it ends nothing (spec §3.10).
 #[must_use]
 pub fn terminal_grid(
     snapshot: Arc<GridSnapshot>,
@@ -502,7 +502,7 @@ fn paint_line(
 }
 
 /// The rows of an element at `bounds` that lie inside `mask`, as indices `0..row_count`
-/// (spec §5.6: "only visible rows … are laid out and rendered").
+/// (spec §8.2: "only visible rows within large cells are laid out and rendered").
 fn visible_rows(
     bounds: Bounds<Pixels>,
     mask: Bounds<Pixels>,
@@ -519,7 +519,7 @@ fn visible_rows(
     first.min(row_count)..end.min(row_count)
 }
 
-/// The quad of a cursor of `shape` on the cell (or two cells) at `cell` (spec §5.7).
+/// The quad of a cursor of `shape` on the cell (or two cells) at `cell` (spec §5.1).
 fn cursor_quad(shape: CursorShape, cell: Bounds<Pixels>, color: Hsla) -> PaintQuad {
     /// Thickness of the bar and underline cursors.
     const STROKE: Pixels = px(2.);
@@ -534,7 +534,7 @@ fn cursor_quad(shape: CursorShape, cell: Bounds<Pixels>, color: Hsla) -> PaintQu
     }
 }
 
-/// Shapes one row: resolves its colours and shapes its text (spec §7.2).
+/// Shapes one row: resolves its colours and shapes its text (spec §8.2).
 fn shape_row(row: &GridRow, context: &CacheContext, window: &Window) -> ShapedRow {
     let mut shaped = ShapedRow { backgrounds: Vec::new(), lines: Vec::new(), regridded_runs: 0 };
     // Adjacent `Grid` runs are shaped in one call, so a row of plain text is one shaped line
@@ -700,7 +700,7 @@ fn styled_run(run: &TextPaint, len: usize, context: &CacheContext) -> TextRun {
 }
 
 /// The GPUI text run of a batched run in `color`: weight and style from `bold` and `italic`,
-/// a one-pixel line for `underline` and `strikethrough` (spec §5.7 "character attributes").
+/// a one-pixel line for `underline` and `strikethrough` (spec §5.1).
 fn text_run(run: &TextPaint, len: usize, color: Hsla, context: &CacheContext) -> TextRun {
     let mut font = context.font.clone();
     if run.attrs.bold {
@@ -734,7 +734,7 @@ mod tests {
         Bounds::new(point(px(x), px(y)), size(px(width), px(height)))
     }
 
-    // --- visible rows (spec §5.6) -----------------------------------------------------------
+    // --- visible rows (spec §8.2) -----------------------------------------------------------
 
     #[test]
     fn all_rows_are_visible_when_the_element_is_inside_the_mask() {
@@ -775,7 +775,7 @@ mod tests {
         assert_eq!(rows, 0..3);
     }
 
-    // --- grid check for `force_width` groups (spec §7.2 "cell-grid alignment") ----------------
+    // --- grid check for `force_width` groups (spec §8.2 "cell-grid alignment") ----------------
 
     #[test]
     fn glyphs_on_their_cells_pass() {
@@ -814,7 +814,7 @@ mod tests {
         assert!(!glyphs_on_grid(text, [(99, px(0.))], px(8.)));
     }
 
-    // --- cursor (spec §5.7) -----------------------------------------------------------------------
+    // --- cursor (spec §5.1) -----------------------------------------------------------------------
 
     #[test]
     fn the_cluster_under_a_column_covers_both_cells_of_a_wide_cluster() {
@@ -848,7 +848,7 @@ mod tests {
         assert_eq!(block.bounds, cell);
         assert_eq!(block.border_widths.top, px(0.));
 
-        // Focus is shown by shape, not by colour alone (spec §7.5): the hollow block is an
+        // Focus is shown by shape, not by colour alone (spec §8.5): the hollow block is an
         // outline of the same cell, in the same colour.
         let hollow = cursor_quad(CursorShape::HollowBlock, cell, color);
         assert_eq!(hollow.bounds, cell);

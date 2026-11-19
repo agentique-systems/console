@@ -1171,17 +1171,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "console-render"
-version = "0.1.0"
-dependencies = [
- "console-domain",
- "console-protocol",
- "criterion 0.7.0",
- "proptest",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "console-session"
 version = "0.1.0"
 dependencies = [
@@ -1241,11 +1230,13 @@ name = "console-ui"
 version = "0.1.0"
 dependencies = [
  "async-channel",
+ "chrono",
  "console-client",
+ "console-document-view",
  "console-domain",
  "console-input",
  "console-protocol",
- "console-render",
+ "console-text",
  "gpui",
  "gpui_platform",
  "gpui_windows",
