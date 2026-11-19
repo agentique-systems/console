@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::sync::Arc;
 
-use console_domain::output::{Link, LogicalLine, OutputSource, StyleRun};
+use console_domain::output::{Link, LogicalLine, OutputSource};
 
 /// Default budget of the cache in bytes (spec §10.3, tunable).
 pub const DEFAULT_LINE_CACHE_BYTES: usize = 64 * 1024 * 1024;
@@ -49,10 +49,7 @@ pub fn line_cost(line: &LogicalLine) -> usize {
         .iter()
         .map(|link: &Link| std::mem::size_of::<Link>() + link.uri.len())
         .sum();
-    ENTRY_OVERHEAD
-        + line.text.text().len()
-        + line.text.styles().len() * std::mem::size_of::<StyleRun>()
-        + links
+    ENTRY_OVERHEAD + line.text.text().len() + std::mem::size_of_val(line.text.styles()) + links
 }
 
 impl LineCache {

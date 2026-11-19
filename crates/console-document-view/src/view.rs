@@ -615,7 +615,7 @@ impl DocumentView {
         let margin = self.config.fetch_margin_lines;
         let start = line_at(from).saturating_sub(margin).max(shape.kept.start);
         let end = line_at(to - 1).saturating_add(1).saturating_add(margin).min(shape.kept.end);
-        if start < end { vec![start..end] } else { Vec::new() }
+        if start < end { std::iter::once(start..end).collect() } else { Vec::new() }
     }
 
     /// Turns wanted ranges into requests for what is neither cached nor in flight, and records

@@ -38,8 +38,6 @@ fn numbered(range: std::ops::Range<u64>) -> Vec<LogicalLine> {
 struct World {
     daemon: Document,
     view: DocumentView,
-    kernel: KernelSessionId,
-    executions: u64,
 }
 
 impl World {
@@ -49,7 +47,7 @@ impl World {
         assert_eq!(view.begin_subscribe(), None);
         view.on_subscribed(true, 0);
         view.install_snapshot(Document::from_snapshot(daemon.snapshot()).unwrap());
-        Self { daemon, view, kernel: KernelSessionId::new(), executions: 0 }
+        Self { daemon, view }
     }
 
     fn standard() -> Self {
@@ -62,17 +60,14 @@ impl World {
 
     /// Appends a command cell of one text line and starts its run.
     fn command(&mut self) -> (CellId, RunId) {
-        let (cell, run) = (CellId::new(), RunId::new());
-        let appended = self
-            .daemon
-            .append_command(cell, run, self.kernel, "echo".into(), RunOrigin::User)
-            .unwrap();
+        // A kernel session runs one command at a time: every command gets its own.
+        let (cell, run, kernel) = (CellId::new(), RunId::new(), KernelSessionId::new());
+        let appended =
+            self.daemon.append_command(cell, run, kernel, "echo".into(), RunOrigin::User).unwrap();
         self.push(&appended);
-        self.executions += 1;
-        let n = self.executions;
         let started = self
             .daemon
-            .start_run(run, n, Timestamp(n), Some(EnvPath::Host(PathBuf::from("C:\\src"))), true)
+            .start_run(run, 1, Timestamp(1), Some(EnvPath::Host(PathBuf::from("C:\\src"))), true)
             .unwrap();
         self.push(&started);
         (cell, run)

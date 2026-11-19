@@ -142,11 +142,6 @@ impl RowMap {
         self.counted.remove(&(0..first_line));
         self.extras = self.extras.split_off(&first_line);
     }
-
-    /// Number of stored extras, for memory accounting.
-    pub(crate) fn extras_len(&self) -> usize {
-        self.extras.len()
-    }
 }
 
 #[cfg(test)]
@@ -231,6 +226,6 @@ mod tests {
         map.remove_below(1);
         assert_eq!(map.rows(&(0..2)), None);
         assert_eq!(map.rows(&(1..2)), Some(1));
-        assert_eq!(map.extras_len(), 0);
+        assert!(map.extras.is_empty());
     }
 }
