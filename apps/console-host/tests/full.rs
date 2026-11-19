@@ -24,30 +24,38 @@ use std::time::{Duration, Instant};
 use common::*;
 use console_domain::env::{EnvPath, ExecEnv};
 use console_domain::ids::{KernelSessionId, RunId};
-use console_domain::input::InputEvent;
+use console_domain::input::{InputEvent, PastePart};
 use console_domain::kernel::{KernelExit, KernelLevel, LaunchSpec};
 use console_domain::run::RunStatus;
 use console_protocol::host::{HostCommand, OutputStream};
 use sha2::{Digest, Sha256};
 
-const TESTS: &[Test] = &[
-    (
-        "full_level_runs_have_verified_boundaries_statuses_output_and_directories",
-        full_level_runs_have_verified_boundaries_statuses_output_and_directories,
-    ),
-    (
-        "an_interrupt_ends_the_runs_program_and_the_kernel_takes_the_next_run",
-        an_interrupt_ends_the_runs_program_and_the_kernel_takes_the_next_run,
-    ),
-    (
-        "background_output_between_runs_is_a_burst_of_its_own",
-        background_output_between_runs_is_a_burst_of_its_own,
-    ),
-    (
-        "a_kernel_without_hello_in_time_continues_at_raw_level",
-        a_kernel_without_hello_in_time_continues_at_raw_level,
-    ),
-];
+/// One test per scenario and shell, so that each runs within the test runner's time limit and
+/// the shells run side by side. A shell of another platform, or one that is not installed,
+/// prints `SKIP`.
+macro_rules! tests {
+    ($($scenario:ident),* $(,)?) => {
+        mod pwsh { $(pub fn $scenario() { super::$scenario(super::Kind::Pwsh) })* }
+        mod powershell { $(pub fn $scenario() { super::$scenario(super::Kind::WindowsPowerShell) })* }
+        mod bash { $(pub fn $scenario() { super::$scenario(super::Kind::Bash) })* }
+        mod zsh { $(pub fn $scenario() { super::$scenario(super::Kind::Zsh) })* }
+        const TESTS: &[Test] = &[
+            $(
+                (concat!("pwsh::", stringify!($scenario)), pwsh::$scenario),
+                (concat!("powershell::", stringify!($scenario)), powershell::$scenario),
+                (concat!("bash::", stringify!($scenario)), bash::$scenario),
+                (concat!("zsh::", stringify!($scenario)), zsh::$scenario),
+            )*
+        ];
+    };
+}
+
+tests!(
+    runs_have_verified_boundaries_statuses_output_and_directories,
+    an_interrupt_ends_the_runs_program_and_the_kernel_takes_the_next_run,
+    background_output_between_runs_is_a_burst_of_its_own,
+    a_kernel_without_hello_in_time_continues_at_raw_level,
+);
 
 fn main() {
     common::main(TESTS, |_| None);
@@ -55,7 +63,7 @@ fn main() {
 
 /// Bound for a shell to start (a cold PowerShell on a fresh builder takes tens of seconds) and
 /// for anything else that waits for a shell.
-const SLOW: Duration = Duration::from_secs(120);
+const SLOW: Duration = Duration::from_secs(100);
 
 /// The shells with a Full-level kernel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,46 +94,57 @@ fn on_path(name: &str) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-/// Every shell of this platform with a Full-level kernel, each found or skipped visibly.
-fn shells() -> Vec<Shell> {
-    let kinds: &[Kind] = if windows() {
-        &[Kind::Pwsh, Kind::WindowsPowerShell]
-    } else {
-        &[Kind::Bash, Kind::Zsh, Kind::Pwsh]
-    };
-    let mut found = Vec::new();
-    for kind in kinds {
-        let program = match kind {
-            Kind::WindowsPowerShell => {
-                let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
-                Some(Path::new(&root).join("System32\\WindowsPowerShell\\v1.0\\powershell.exe"))
-                    .filter(|path| path.is_file())
-            }
-            Kind::Pwsh if windows() => {
-                Some(PathBuf::from("C:\\Program Files\\PowerShell\\7\\pwsh.exe"))
-                    .filter(|path| path.is_file())
-                    .or_else(|| on_path("pwsh"))
-            }
-            Kind::Pwsh => on_path("pwsh").or_else(pinned_pwsh),
-            Kind::Bash => on_path("bash"),
-            Kind::Zsh => on_path("zsh"),
-        };
-        let Some(program) = program else {
-            println!("SKIP: {kind:?} is not installed on this machine");
-            continue;
-        };
-        if windows() && std::env::var_os("CONSOLE_DEV_CACHE").is_some() {
-            warm_shell_files(*kind);
-        }
-        let mut env = Vec::new();
-        if *kind == Kind::Pwsh && !windows() && !has_icu() {
-            env.push(("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT".to_owned(), "1".to_owned()));
-        }
-        found.push(Shell { kind: *kind, program, env });
-    }
-    found
+/// A progress line with the time since the test started: what a test that the runner stops
+/// shows of how far it came.
+fn note(kind: Kind, what: &str) {
+    use std::io::Write as _;
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let since = START.get_or_init(Instant::now).elapsed();
+    println!("[{:7.2}s] {kind:?}: {what}", since.as_secs_f64());
+    let _ = std::io::stdout().flush();
 }
 
+/// `kind` on this machine, or `None` with a visible skip.
+fn shell(kind: Kind) -> Option<Shell> {
+    let ours = match kind {
+        Kind::Pwsh => true,
+        Kind::WindowsPowerShell => windows(),
+        // Git Bash and other MSYS2 shells run at Prompt level (ADR-102).
+        Kind::Bash | Kind::Zsh => !windows(),
+    };
+    if !ours {
+        println!("SKIP: {kind:?} has no Full-level kernel on this platform");
+        return None;
+    }
+    let program = match kind {
+        Kind::WindowsPowerShell => {
+            let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+            Some(Path::new(&root).join("System32\\WindowsPowerShell\\v1.0\\powershell.exe"))
+                .filter(|path| path.is_file())
+        }
+        Kind::Pwsh if windows() => {
+            Some(PathBuf::from("C:\\Program Files\\PowerShell\\7\\pwsh.exe"))
+                .filter(|path| path.is_file())
+                .or_else(|| on_path("pwsh"))
+        }
+        Kind::Pwsh => on_path("pwsh").or_else(pinned_pwsh),
+        Kind::Bash => on_path("bash"),
+        Kind::Zsh => on_path("zsh"),
+    };
+    let Some(program) = program else {
+        println!("SKIP: {kind:?} is not installed on this machine");
+        return None;
+    };
+    if windows() && std::env::var_os("CONSOLE_DEV_CACHE").is_some() {
+        note(kind, "reading the shell's files once (builder)");
+        warm_shell_files(kind);
+    }
+    let mut env = Vec::new();
+    if kind == Kind::Pwsh && !windows() && !has_icu() {
+        env.push(("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT".to_owned(), "1".to_owned()));
+    }
+    Some(Shell { kind, program, env })
+}
 /// Whether ICU is installed (Linux), which .NET needs unless told to run without it.
 fn has_icu() -> bool {
     ["/usr/lib/aarch64-linux-gnu", "/usr/lib/x86_64-linux-gnu", "/usr/lib64", "/usr/lib"]
@@ -202,7 +221,9 @@ fn run_tool(program: &str, args: &[&str]) -> Result<(), String> {
 
 /// Reads a Windows PowerShell installation once per builder before the first start, so that
 /// starts are not timed against a builder volume that is restored lazily from its image
-/// (K.md "Cold start"). Only on a builder (`CONSOLE_DEV_CACHE` set).
+/// (K.md "Cold start"). Only on a builder (`CONSOLE_DEV_CACHE` set). The marker and lock are the
+/// kernel contract suite's (`warm_shell_files` in its harness): one reader at a time, and
+/// whichever suite reads first spares the other.
 fn warm_shell_files(kind: Kind) {
     fn read_tree(dir: &Path) {
         let Ok(entries) = std::fs::read_dir(dir) else { return };
@@ -229,15 +250,29 @@ fn warm_shell_files(kind: Kind) {
         Kind::Pwsh => ("pwsh", vec![PathBuf::from("C:\\Program Files\\PowerShell")]),
         _ => return,
     };
-    let done = std::env::temp_dir().join(format!("console-host-tests-warm-{name}.done"));
-    if !done.exists() {
-        for tree in &trees {
-            read_tree(tree);
+    let done = std::env::temp_dir().join(format!("console-kernel-tests-warm-{name}.done"));
+    let lock = std::env::temp_dir().join("console-kernel-tests-warm.lock");
+    let until = Instant::now() + Duration::from_secs(240);
+    while !done.exists() && Instant::now() < until {
+        if std::fs::OpenOptions::new().write(true).create_new(true).open(&lock).is_ok() {
+            for tree in &trees {
+                read_tree(tree);
+            }
+            let _ = std::fs::write(&done, b"");
+            let _ = std::fs::remove_file(&lock);
+        } else {
+            let stale = std::fs::metadata(&lock)
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|time| time.elapsed().ok())
+                .is_some_and(|age| age > Duration::from_secs(150));
+            if stale {
+                let _ = std::fs::remove_file(&lock);
+            }
+            std::thread::sleep(Duration::from_millis(200));
         }
-        let _ = std::fs::write(&done, b"");
     }
 }
-
 impl Kind {
     fn powershell(self) -> bool {
         matches!(self, Kind::Pwsh | Kind::WindowsPowerShell)
@@ -414,21 +449,6 @@ impl Session {
     }
 }
 
-/// Submits `text` and waits for the run's end; returns the run.
-async fn run(daemon: &mut Daemon, text: &str) -> RunId {
-    let run = RunId::new();
-    run_as(daemon, run, text).await;
-    run
-}
-
-async fn run_as(daemon: &mut Daemon, run: RunId, text: &str) {
-    daemon.submit(run, text).await.expect("submit");
-    daemon
-        .until(SLOW, |daemon| daemon.runs.get(&run).is_some_and(|r| r.finished.is_some()))
-        .await
-        .unwrap_or_else(|error| panic!("{text:?} did not finish: {error:#}"));
-}
-
 fn status(daemon: &Daemon, run: RunId) -> RunStatus {
     daemon.runs[&run].finished.as_ref().expect("finished").0
 }
@@ -437,132 +457,151 @@ fn lines(daemon: &Daemon, run: RunId) -> Vec<String> {
     daemon.stream(OutputStream::Run(run))
 }
 
+/// `text` and Enter, typed into a live run. Until the key encoder (ADR-105) serves the Enter
+/// key, a line goes in as a paste, whose line break the host sends as CR (spec §4.6).
+fn line(text: &str) -> InputEvent {
+    InputEvent::Paste(PastePart { text: format!("{text}\n"), first: true, last: true })
+}
+
+/// Waits until `done` holds, or fails the test with what the host logged.
+async fn wait(session: &Session, daemon: &mut Daemon, what: &str, done: impl Fn(&Daemon) -> bool) {
+    note(session.shell.kind, &format!("waiting: {what}"));
+    if let Err(error) = daemon.until(SLOW, done).await {
+        panic!("{:?}: {what}: {error:#}\nhost log:\n{}", session.shell.kind, session.log());
+    }
+}
+
+/// Submits `text` and waits for the run's end; returns the run.
+async fn run_text(session: &Session, daemon: &mut Daemon, text: &str) -> RunId {
+    let run = RunId::new();
+    run_as(session, daemon, run, text).await;
+    run
+}
+
+async fn run_as(session: &Session, daemon: &mut Daemon, run: RunId, text: &str) {
+    daemon.submit(run, text).await.expect("submit");
+    wait(session, daemon, &format!("the run {text:?} finishes"), |daemon| {
+        daemon.runs.get(&run).is_some_and(|r| r.finished.is_some())
+    })
+    .await;
+}
+
 /// Spec §4.3–§4.5, §4.4 items 6 and 7, §5.3: start-up output before the hello; each run's
 /// output exactly between its markers (in order, nothing of the start-up output or of another
-/// run), its exit status from its end marker (0, a native program's code, a failing builtin's
-/// 1), the directory after `cd`; an end marker that a run's own output forges is no boundary;
-/// `exit` ends the session, the run without an end marker ending `Interrupted`.
-fn full_level_runs_have_verified_boundaries_statuses_output_and_directories() {
-    for shell in shells() {
-        let kind = shell.kind;
-        let startup = if kind.powershell() {
-            "Write-Output 'ck-startup-output'\n"
-        } else {
-            "echo ck-startup-output\n"
-        };
-        let session = Session::new(&shell, startup, SLOW);
-        runtime().block_on(async {
-            let mut daemon = session.daemon().await;
-            daemon
-                .until(SLOW, |daemon| daemon.hello.is_some())
-                .await
-                .unwrap_or_else(|error| panic!("{kind:?}: no hello: {error:#}\n{}", session.log()));
-            assert_eq!(daemon.hello, Some(KernelLevel::Full), "{kind:?}\n{}", session.log());
-            assert!(
-                daemon
-                    .stream(OutputStream::Startup)
-                    .iter()
-                    .any(|l| l.contains("ck-startup-output")),
-                "{kind:?}: {:?}",
-                daemon.streams
-            );
+/// run), its exit status from its end marker (0, a native program's code), the directory after
+/// `cd`; an end marker that a run's own output forges is no boundary; `exit` ends the session,
+/// the run without an end marker ending `Interrupted`.
+fn runs_have_verified_boundaries_statuses_output_and_directories(kind: Kind) {
+    let Some(shell) = shell(kind) else { return };
+    let startup = if kind.powershell() {
+        "Write-Output 'ck-startup-output'\n"
+    } else {
+        "echo ck-startup-output\n"
+    };
+    let session = Session::new(&shell, startup, SLOW);
+    runtime().block_on(async {
+        let mut daemon = session.daemon().await;
+        wait(&session, &mut daemon, "kernel_hello", |daemon| daemon.hello.is_some()).await;
+        assert_eq!(daemon.hello, Some(KernelLevel::Full), "{kind:?}\n{}", session.log());
+        assert!(
+            daemon.stream(OutputStream::Startup).iter().any(|l| l.contains("ck-startup-output")),
+            "{kind:?}: {:?}",
+            daemon.streams
+        );
 
-            let one = run(&mut daemon, &kind.echo("ck-one")).await;
-            assert_eq!(status(&daemon, one), RunStatus::Succeeded, "{kind:?}");
-            assert_eq!(lines(&daemon, one), ["ck-one"], "{kind:?}");
+        let one = run_text(&session, &mut daemon, &kind.echo("ck-one")).await;
+        assert_eq!(status(&daemon, one), RunStatus::Succeeded, "{kind:?}");
+        assert_eq!(lines(&daemon, one), ["ck-one"], "{kind:?}");
 
-            let three = run(&mut daemon, &kind.native_exit(3)).await;
-            assert_eq!(status(&daemon, three), RunStatus::Failed(3), "{kind:?}");
+        let three = run_text(&session, &mut daemon, &kind.native_exit(3)).await;
+        assert_eq!(status(&daemon, three), RunStatus::Failed(3), "{kind:?}");
 
-            let numbered = run(&mut daemon, &kind.numbered(60)).await;
-            let expected: Vec<String> = (1..=60).map(|n| format!("ck-line-{n}")).collect();
-            assert_eq!(lines(&daemon, numbered), expected, "{kind:?}: in order, nothing else");
+        let numbered = run_text(&session, &mut daemon, &kind.numbered(60)).await;
+        let expected: Vec<String> = (1..=60).map(|n| format!("ck-line-{n}")).collect();
+        assert_eq!(lines(&daemon, numbered), expected, "{kind:?}: in order, nothing else");
 
-            let target = session.work.join("ck-cd-target");
-            std::fs::create_dir_all(&target).expect("a directory");
-            let cd = run(&mut daemon, &kind.cd(&target)).await;
-            let cwd = daemon.runs[&cd].finished.as_ref().and_then(|f| f.1.clone());
-            let Some(EnvPath::Host(cwd)) = cwd else { panic!("{kind:?}: no directory") };
-            assert!(cwd.ends_with("ck-cd-target"), "{kind:?}: {}", cwd.display());
+        let target = session.work.join("ck-cd-target");
+        std::fs::create_dir_all(&target).expect("a directory");
+        let cd = run_text(&session, &mut daemon, &kind.cd(&target)).await;
+        let cwd = daemon.runs[&cd].finished.as_ref().and_then(|f| f.1.clone());
+        let Some(EnvPath::Host(cwd)) = cwd else { panic!("{kind:?}: no directory") };
+        assert!(cwd.ends_with("ck-cd-target"), "{kind:?}: {}", cwd.display());
 
-            let forged = RunId::new();
-            run_as(&mut daemon, forged, &kind.forge_end(forged, "ck-after-forgery")).await;
-            assert_eq!(status(&daemon, forged), RunStatus::Succeeded, "{kind:?}");
-            assert!(
-                lines(&daemon, forged).iter().any(|l| l.contains("ck-after-forgery")),
-                "{kind:?}: the run went on after the forged marker: {:?}",
-                lines(&daemon, forged)
-            );
+        let forged = RunId::new();
+        run_as(&session, &mut daemon, forged, &kind.forge_end(forged, "ck-after-forgery")).await;
+        assert_eq!(status(&daemon, forged), RunStatus::Succeeded, "{kind:?}");
+        assert!(
+            lines(&daemon, forged).iter().any(|l| l.contains("ck-after-forgery")),
+            "{kind:?}: the run went on after the forged marker: {:?}",
+            lines(&daemon, forged)
+        );
 
-            let exit = RunId::new();
-            daemon.submit(exit, "exit 7").await.expect("submit");
-            daemon.until(SLOW, |daemon| daemon.exit.is_some()).await.expect("the kernel exits");
-            assert_eq!(daemon.exit, Some(KernelExit::Code(7)), "{kind:?}");
-            assert_eq!(status(&daemon, exit), RunStatus::Interrupted, "{kind:?}");
-            daemon.until_closed(SLOW).await.expect("the host ends");
-        });
-        let mut host = session.host;
-        assert_eq!(host.wait(SLOW), Some(0), "{kind:?}: the host exits");
-    }
+        let exit = RunId::new();
+        daemon.submit(exit, "exit 7").await.expect("submit");
+        wait(&session, &mut daemon, "the kernel exits", |daemon| daemon.exit.is_some()).await;
+        assert_eq!(daemon.exit, Some(KernelExit::Code(7)), "{kind:?}");
+        assert_eq!(status(&daemon, exit), RunStatus::Interrupted, "{kind:?}");
+        daemon.until_closed(SLOW).await.expect("the host ends");
+    });
+    let mut host = session.host;
+    assert_eq!(host.wait(SLOW), Some(0), "{kind:?}: the host exits");
+    note(kind, "done");
 }
 
 /// Spec §4.4 item 5, §6.7: an interrupt ends the run's foreground program; the host decides the
 /// run was `Interrupted`; the kernel takes the next run.
-fn an_interrupt_ends_the_runs_program_and_the_kernel_takes_the_next_run() {
-    for shell in shells() {
-        let kind = shell.kind;
-        let session = Session::new(&shell, "", SLOW);
-        runtime().block_on(async {
-            let mut daemon = session.daemon().await;
-            daemon.until(SLOW, |daemon| daemon.hello.is_some()).await.expect("hello");
-            let endless = RunId::new();
-            daemon.submit(endless, &kind.endless()).await.expect("submit");
-            daemon
-                .until(SLOW, |daemon| daemon.runs.get(&endless).is_some_and(|r| r.started))
-                .await
-                .expect("started");
-            tokio::time::sleep(Duration::from_millis(1500)).await;
-            let sent = Instant::now();
-            daemon.conn.send(&HostCommand::Interrupt(endless)).await.expect("interrupt");
-            daemon
-                .until(SLOW, |daemon| daemon.runs[&endless].finished.is_some())
-                .await
-                .unwrap_or_else(|error| panic!("{kind:?}: not interrupted: {error:#}"));
-            measure(&format!("interrupt_to_finished_ms_{kind:?}"), sent.elapsed().as_millis());
-            assert_eq!(status(&daemon, endless), RunStatus::Interrupted, "{kind:?}");
-            let next = run(&mut daemon, &kind.echo("ck-next")).await;
-            assert_eq!(lines(&daemon, next), ["ck-next"], "{kind:?}");
-            daemon.conn.send(&HostCommand::Kill).await.expect("kill");
-            daemon.until(SLOW, |daemon| daemon.exit.is_some()).await.expect("exit");
-            daemon.until_closed(SLOW).await.expect("the host ends");
-        });
-    }
+fn an_interrupt_ends_the_runs_program_and_the_kernel_takes_the_next_run(kind: Kind) {
+    let Some(shell) = shell(kind) else { return };
+    let session = Session::new(&shell, "", SLOW);
+    runtime().block_on(async {
+        let mut daemon = session.daemon().await;
+        wait(&session, &mut daemon, "kernel_hello", |daemon| daemon.hello.is_some()).await;
+        let endless = RunId::new();
+        daemon.submit(endless, &kind.endless()).await.expect("submit");
+        wait(&session, &mut daemon, "the endless run starts", |daemon| {
+            daemon.runs.get(&endless).is_some_and(|r| r.started)
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let sent = Instant::now();
+        daemon.conn.send(&HostCommand::Interrupt(endless)).await.expect("interrupt");
+        wait(&session, &mut daemon, "the interrupted run ends", |daemon| {
+            daemon.runs[&endless].finished.is_some()
+        })
+        .await;
+        measure(&format!("interrupt_to_finished_ms_{kind:?}"), sent.elapsed().as_millis());
+        assert_eq!(status(&daemon, endless), RunStatus::Interrupted, "{kind:?}");
+        let next = run_text(&session, &mut daemon, &kind.echo("ck-next")).await;
+        assert_eq!(lines(&daemon, next), ["ck-next"], "{kind:?}");
+        daemon.conn.send(&HostCommand::Kill).await.expect("kill");
+        wait(&session, &mut daemon, "the kernel ends", |daemon| daemon.exit.is_some()).await;
+        daemon.until_closed(SLOW).await.expect("the host ends");
+    });
+    note(kind, "done");
 }
 
 /// Spec §4.5 rule 2, §4.7, Scenario G: what a background program prints while no run is in
 /// progress is background output, in a burst of its own; no run gets it.
-fn background_output_between_runs_is_a_burst_of_its_own() {
-    for shell in shells() {
-        let kind = shell.kind;
-        let session = Session::new(&shell, "", SLOW);
-        runtime().block_on(async {
-            let mut daemon = session.daemon().await;
-            daemon.until(SLOW, |daemon| daemon.hello.is_some()).await.expect("hello");
-            let starter = run(&mut daemon, &kind.background_print("ck-background")).await;
-            daemon
-                .until(Duration::from_secs(30), |daemon| {
-                    daemon.background().iter().any(|line| line.contains("ck-background"))
-                })
-                .await
-                .unwrap_or_else(|error| panic!("{kind:?}: no background burst: {error:#}"));
-            assert!(!lines(&daemon, starter).iter().any(|l| l.contains("ck-background")));
-            let next = run(&mut daemon, &kind.echo("ck-next")).await;
-            assert_eq!(lines(&daemon, next), ["ck-next"], "{kind:?}");
-            daemon.conn.send(&HostCommand::Kill).await.expect("kill");
-            daemon.until(SLOW, |daemon| daemon.exit.is_some()).await.expect("exit");
-            daemon.until_closed(SLOW).await.expect("the host ends");
-        });
-    }
+fn background_output_between_runs_is_a_burst_of_its_own(kind: Kind) {
+    let Some(shell) = shell(kind) else { return };
+    let session = Session::new(&shell, "", SLOW);
+    runtime().block_on(async {
+        let mut daemon = session.daemon().await;
+        wait(&session, &mut daemon, "kernel_hello", |daemon| daemon.hello.is_some()).await;
+        let starter =
+            run_text(&session, &mut daemon, &kind.background_print("ck-background")).await;
+        wait(&session, &mut daemon, "a background burst", |daemon| {
+            daemon.background().iter().any(|line| line.contains("ck-background"))
+        })
+        .await;
+        assert!(!lines(&daemon, starter).iter().any(|l| l.contains("ck-background")));
+        let next = run_text(&session, &mut daemon, &kind.echo("ck-next")).await;
+        assert_eq!(lines(&daemon, next), ["ck-next"], "{kind:?}");
+        daemon.conn.send(&HostCommand::Kill).await.expect("kill");
+        wait(&session, &mut daemon, "the kernel ends", |daemon| daemon.exit.is_some()).await;
+        daemon.until_closed(SLOW).await.expect("the host ends");
+    });
+    note(kind, "done");
 }
 
 /// Spec §4.2: a startup file that waits for input keeps the kernel from saying hello; after
@@ -571,74 +610,55 @@ fn background_output_between_runs_is_a_burst_of_its_own() {
 /// to its own line editor (its kernel finds the channel closed) and works as an ordinary shell
 /// in the live run. bash and zsh end instead (known gap: their kernels end the shell when the
 /// channel ends).
-fn a_kernel_without_hello_in_time_continues_at_raw_level() {
-    for shell in shells() {
-        let kind = shell.kind;
-        let startup = if kind.powershell() {
-            "Write-Output 'ck-waiting'\n$null = [Console]::ReadLine()\n"
-        } else {
-            "echo ck-waiting\nread -r ck_answer\n"
+fn a_kernel_without_hello_in_time_continues_at_raw_level(kind: Kind) {
+    let Some(shell) = shell(kind) else { return };
+    let startup = if kind.powershell() {
+        "Write-Output 'ck-waiting'\n$null = [Console]::ReadLine()\n"
+    } else {
+        "echo ck-waiting\nread -r ck_answer\n"
+    };
+    let session = Session::new(&shell, startup, Duration::from_secs(4));
+    runtime().block_on(async {
+        let mut daemon = session.daemon().await;
+        wait(&session, &mut daemon, "kernel_hello", |daemon| daemon.hello.is_some()).await;
+        assert_eq!(daemon.hello, Some(KernelLevel::Raw), "{kind:?}\n{}", session.log());
+        let live = RunId::new();
+        daemon.submit(live, "").await.expect("name the live run");
+        wait(&session, &mut daemon, "the live run starts", |daemon| {
+            daemon.runs.get(&live).is_some_and(|r| r.started)
+        })
+        .await;
+        wait(&session, &mut daemon, "input credit", |d| d.conn.link().input_credit() > 0).await;
+        daemon.conn.send(&HostCommand::WatchScreen { run: live, watch: true }).await.unwrap();
+        let shown = |daemon: &Daemon, text: &str| {
+            daemon.screens.iter().flat_map(|u| &u.rows).any(|(_, r)| r.text.text().contains(text))
+                || daemon.stream(OutputStream::Run(live)).iter().any(|l| l.contains(text))
+                || daemon.stream(OutputStream::Startup).iter().any(|l| l.contains(text))
         };
-        let session = Session::new(&shell, startup, Duration::from_secs(4));
-        runtime().block_on(async {
-            let mut daemon = session.daemon().await;
-            daemon
-                .until(SLOW, |daemon| daemon.hello.is_some())
-                .await
-                .unwrap_or_else(|error| panic!("{kind:?}: no hello: {error:#}\n{}", session.log()));
-            assert_eq!(daemon.hello, Some(KernelLevel::Raw), "{kind:?}\n{}", session.log());
-            let live = RunId::new();
-            daemon.submit(live, "").await.expect("name the live run");
-            daemon
-                .until(SLOW, |daemon| daemon.runs.get(&live).is_some_and(|r| r.started))
-                .await
-                .expect("the live run starts");
-            daemon
-                .until(SLOW, |daemon| daemon.conn.link().input_credit() > 0)
-                .await
-                .expect("credit");
-            daemon.conn.send(&HostCommand::WatchScreen { run: live, watch: true }).await.unwrap();
-            let shown = |daemon: &Daemon, text: &str| {
-                daemon
-                    .screens
+        wait(&session, &mut daemon, "the question is shown", |d| shown(d, "ck-waiting")).await;
+        daemon.conn.input(live, line("")).await.expect("answer");
+        if kind.powershell() {
+            // PowerShell reads the terminal itself now.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            daemon.conn.input(live, line(&kind.echo("ck-raw-works"))).await.expect("type");
+            wait(&session, &mut daemon, "the typed command's output", |daemon| {
+                daemon.screens.iter().flat_map(|u| &u.rows).any(|(_, r)| {
+                    let text = r.text.text();
+                    text.contains("ck-raw-works") && !text.contains("Write-Output")
+                }) || daemon
+                    .stream(OutputStream::Run(live))
                     .iter()
-                    .flat_map(|u| &u.rows)
-                    .any(|(_, r)| r.text.text().contains(text))
-                    || daemon.stream(OutputStream::Run(live)).iter().any(|l| l.contains(text))
-                    || daemon.stream(OutputStream::Startup).iter().any(|l| l.contains(text))
-            };
-            daemon
-                .until(SLOW, |daemon| shown(daemon, "ck-waiting"))
-                .await
-                .expect("what the shell waits for is shown");
-            daemon.conn.input(live, InputEvent::Text("\r".into())).await.expect("answer");
-            if kind.powershell() {
-                // PowerShell reads the terminal itself now.
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                let command = format!("{}\r", kind.echo("ck-raw-works"));
-                daemon.conn.input(live, InputEvent::Text(command)).await.expect("type");
-                daemon
-                    .until(SLOW, |daemon| {
-                        daemon.screens.iter().flat_map(|u| &u.rows).any(|(_, r)| {
-                            let text = r.text.text();
-                            text.contains("ck-raw-works") && !text.contains("Write-Output")
-                        }) || daemon
-                            .stream(OutputStream::Run(live))
-                            .iter()
-                            .any(|l| l.trim() == "ck-raw-works")
-                    })
-                    .await
-                    .unwrap_or_else(|error| {
-                        panic!("{kind:?}: no output: {error:#}\n{}", session.log())
-                    });
-                daemon.conn.input(live, InputEvent::Text("exit 5\r".into())).await.expect("type");
-                daemon.until(SLOW, |daemon| daemon.exit.is_some()).await.expect("exit");
-                assert_eq!(daemon.exit, Some(KernelExit::Code(5)), "{kind:?}");
-            } else {
-                daemon.until(SLOW, |daemon| daemon.exit.is_some()).await.expect("the shell ends");
-            }
-            assert!(daemon.runs[&live].finished.is_none(), "a Raw run ends with the kernel");
-            daemon.until_closed(SLOW).await.expect("the host ends");
-        });
-    }
+                    .any(|l| l.trim() == "ck-raw-works")
+            })
+            .await;
+            daemon.conn.input(live, line("exit 5")).await.expect("type");
+            wait(&session, &mut daemon, "the shell exits", |daemon| daemon.exit.is_some()).await;
+            assert_eq!(daemon.exit, Some(KernelExit::Code(5)), "{kind:?}");
+        } else {
+            wait(&session, &mut daemon, "the shell ends", |daemon| daemon.exit.is_some()).await;
+        }
+        assert!(daemon.runs[&live].finished.is_none(), "a Raw run ends with the kernel");
+        daemon.until_closed(SLOW).await.expect("the host ends");
+    });
+    note(kind, "done");
 }

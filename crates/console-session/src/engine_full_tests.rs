@@ -670,8 +670,8 @@ fn no_hello_in_time_falls_back_to_raw_level_with_the_screen_kept() {
     let screen = world.screens.first().expect("a screen");
     assert!(screen.reset);
     assert!(screen.rows.iter().any(|(_, row)| row.text.text().contains("untrusted publisher")));
-    world.input(run, InputEvent::Text("R\r".into()));
-    assert_eq!(world.written, b"R\r");
+    world.input(run, InputEvent::Text("R".into()));
+    assert_eq!(world.written, b"R");
     // The kernel starts after all: its hello is no boundary; the run goes on.
     world.pty(&Marker::Hello { token }.encode());
     world.pty(b"PS> \r\n");
