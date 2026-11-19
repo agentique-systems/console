@@ -58,7 +58,38 @@ tests!(
 );
 
 fn main() {
-    common::main(TESTS, |_| None);
+    let mut tests = TESTS.to_vec();
+    tests.push(("defender_reported_no_detection", defender_reported_no_detection));
+    common::main(&tests, |_| None);
+}
+
+/// COMMON "security software": on a Windows builder (`CONSOLE_DEV_CACHE` set), Microsoft
+/// Defender's log has no detection (events 1006, 1015, 1116, 1117) since the builder started.
+/// Run it after the other tests (`-E 'test(defender)'` in a run of its own); it reads the log
+/// with `wevtutil`, not the Defender module. Elsewhere, or if the log cannot be read, it prints
+/// `SKIP`.
+fn defender_reported_no_detection() {
+    if !windows() || std::env::var_os("CONSOLE_DEV_CACHE").is_none() {
+        println!("SKIP: Defender's log is read on Windows builders only");
+        return;
+    }
+    let query = "*[System[(EventID=1006 or EventID=1015 or EventID=1116 or EventID=1117)]]";
+    let out = std::process::Command::new("wevtutil.exe")
+        .args(["qe", "Microsoft-Windows-Windows Defender/Operational", &format!("/q:{query}")])
+        .args(["/c:20", "/rd:true", "/f:text"])
+        .output()
+        .expect("wevtutil runs");
+    let text = String::from_utf8_lossy(&out.stdout);
+    if !out.status.success() {
+        println!(
+            "SKIP: Defender's log cannot be read here: {} {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        return;
+    }
+    println!("Defender detections since the builder started: {}", text.trim().len());
+    assert!(text.trim().is_empty(), "Defender reported:\n{text}");
 }
 
 /// Bound for a shell to start (a cold PowerShell on a fresh builder takes tens of seconds) and
