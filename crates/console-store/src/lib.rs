@@ -8,7 +8,10 @@
 //!   surfaces, kernel session records, profiles, document deltas, published output, and the
 //!   host protocol's acknowledged sequence, committed together (§6.4, §10.2).
 //! * [`OutputWriter`] — appends the lines of one output stream for [`Txn::publish`]; lines are
-//!   read back by range with [`Store::read_lines`] (§7.4 kind 2).
+//!   read back by range with [`Store::read_lines`] (§7.4 kind 2). [`StreamSize`] is the size
+//!   arithmetic it shares with the daemon.
+//! * [`history`] — Console's own command history (§3.3), bounded, queried with
+//!   [`Store::history`].
 //! * [`migrate`] / [`MIGRATIONS`] / [`restore_backup`] — schema migrations that back the
 //!   database up first, run in one transaction, and are undone by restoring the backup (§10.2).
 //!
@@ -94,6 +97,7 @@ mod blob;
 mod codec;
 mod db;
 mod error;
+pub mod history;
 mod migrate;
 pub mod output;
 mod read;
@@ -104,8 +108,9 @@ mod txn;
 
 pub use blob::{BlobId, ParseBlobIdError};
 pub use error::{Corruption, StoreError};
+pub use history::{HistoryEntry, HistoryQuery, NewHistoryEntry, TextMatch};
 pub use migrate::{MIGRATIONS, Migration, MigrationReport, migrate, restore_backup};
-pub use output::{LineRange, OutputWriter};
+pub use output::{LineRange, OutputWriter, StreamSize};
 pub use read::KernelSessionRecord;
 pub use store::{RecoveryReport, Store};
 pub use txn::{Committed, Txn};

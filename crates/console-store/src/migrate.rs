@@ -40,8 +40,12 @@ pub struct Migration {
 ///   `blobs` (content-addressed assets), profiles, workspaces, views and their panes, pane
 ///   drafts, surfaces, documents, cells, runs, kernel session records, and the output streams
 ///   and chunk index of spec §10.1.
-pub const MIGRATIONS: &[Migration] =
-    &[Migration { version: 1, name: "notebook_store", sql: include_str!("schema_v1.sql") }];
+/// * v2 — Console's own command history (`schema_v2.sql`, spec §3.3): every submitted command
+///   with its surface, workspace, working directory, times, and outcome, bounded in size.
+pub const MIGRATIONS: &[Migration] = &[
+    Migration { version: 1, name: "notebook_store", sql: include_str!("schema_v1.sql") },
+    Migration { version: 2, name: "command_history", sql: include_str!("schema_v2.sql") },
+];
 
 /// What [`migrate`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]

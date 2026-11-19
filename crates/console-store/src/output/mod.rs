@@ -117,6 +117,89 @@ pub struct LineRange {
     pub lines: Vec<LogicalLine>,
 }
 
+/// The size of an output stream as appending lines changes it (spec §7.4 kind 1: "line count,
+/// byte count, longest line in cells"), with the width so far of its last logical line while
+/// that line's last segment continues.
+///
+/// This is the one place that computes what lines add to an [`OutputSize`]: the writer uses it
+/// for the size a publish makes durable, and the daemon uses it to know a stream's size from
+/// the lines it hands to the writer, before the publish that makes them durable (the daemon's
+/// document deltas carry that size, spec §7.4). Both see the same lines in the same order, so
+/// both arrive at the same size; [`Txn::publish`](crate::Txn::publish) returns it to compare.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StreamSize {
+    size: OutputSize,
+    open_cells: Option<u64>,
+}
+
+impl StreamSize {
+    /// The size of a stream that was stored with `size`, whose last logical line has the width
+    /// `open_cells` so far if its last segment continues.
+    #[must_use]
+    pub fn new(size: OutputSize, open_cells: Option<u64>) -> Self {
+        Self { size, open_cells }
+    }
+
+    /// The size.
+    #[must_use]
+    pub fn size(&self) -> OutputSize {
+        self.size
+    }
+
+    /// The width so far of the last logical line while its last segment continues.
+    #[must_use]
+    pub fn open_cells(&self) -> Option<u64> {
+        self.open_cells
+    }
+
+    /// Index of the next line.
+    #[must_use]
+    pub fn next_line(&self) -> u64 {
+        self.size.lines
+    }
+
+    /// The lines of `lines` (the first of which is line `first_line`) that this size does not
+    /// count yet: lines below [`next_line`](Self::next_line) are skipped, because a session
+    /// host resends unacknowledged output after a reconnect (C-2.0 host protocol). A gap before
+    /// them is [`StoreError::OutputGap`].
+    pub fn new_lines<'a>(
+        &self,
+        first_line: u64,
+        lines: &'a [LogicalLine],
+    ) -> Result<&'a [LogicalLine], StoreError> {
+        let next = self.next_line();
+        if first_line > next {
+            return Err(StoreError::OutputGap { expected: next, got: first_line });
+        }
+        let skip = usize::try_from(next - first_line).unwrap_or(usize::MAX);
+        Ok(lines.get(skip..).unwrap_or_default())
+    }
+
+    /// Appends `lines` (the first of which is line `first_line`), skipping those already counted
+    /// ([`new_lines`](Self::new_lines)). Returns the number of lines appended.
+    pub fn append(&mut self, first_line: u64, lines: &[LogicalLine]) -> Result<usize, StoreError> {
+        let new = self.new_lines(first_line, lines)?;
+        self.extend(new);
+        Ok(new.len())
+    }
+
+    /// Counts `lines`, which follow the last counted line.
+    fn extend(&mut self, lines: &[LogicalLine]) {
+        for line in lines {
+            self.size.lines += 1;
+            self.size.bytes += line.text.text().len() as u64;
+            let width = self.open_cells.unwrap_or(0) + u64::from(line.cells);
+            self.size.longest_line_cells = self.size.longest_line_cells.max(width);
+            self.open_cells = line.continues.then_some(width);
+        }
+    }
+
+    /// The same size with lines below `first_line` removed (retention or a clear).
+    fn with_first_line(self, first_line: u64) -> Self {
+        Self { size: OutputSize { first_line, ..self.size }, ..self }
+    }
+}
+
 /// The last chunk of a stream, published by this writer, still small enough to be rewritten.
 #[derive(Debug, Clone)]
 pub(crate) struct OpenChunk {
@@ -125,21 +208,10 @@ pub(crate) struct OpenChunk {
     records: Records,
 }
 
-/// Lines appended since the last commit, and what they add to the stream's size.
-#[derive(Debug, Clone, Default)]
-struct Pending {
-    records: Records,
-    bytes: u64,
-    longest: u64,
-    /// Width so far of the last logical line if its last segment continues.
-    open_cells: Option<u64>,
-}
-
 /// What a committed publish makes durable; applied to the writer by the commit.
 #[derive(Debug)]
 pub(crate) struct Staged {
-    size: OutputSize,
-    open_cells: Option<u64>,
+    size: StreamSize,
     next_seq: u64,
     open: Option<OpenChunk>,
 }
@@ -147,7 +219,7 @@ pub(crate) struct Staged {
 impl Staged {
     /// The stream's size once the publish is committed.
     pub(crate) fn size(&self) -> OutputSize {
-        self.size
+        self.size.size()
     }
 }
 
@@ -168,11 +240,14 @@ impl Staged {
 pub struct OutputWriter {
     source: OutputSource,
     stream: i64,
-    durable: OutputSize,
-    durable_open_cells: Option<u64>,
+    /// What is on disk as of the last commit.
+    durable: StreamSize,
+    /// What the stream holds with the pending lines: the size the next publish makes durable.
+    projected: StreamSize,
     next_seq: u64,
     open: Option<OpenChunk>,
-    pending: Pending,
+    /// Lines appended since the last commit.
+    pending: Records,
 }
 
 impl OutputWriter {
@@ -185,27 +260,34 @@ impl OutputWriter {
     /// Index of the next line to append: lines below it are durable or pending.
     #[must_use]
     pub fn next_line(&self) -> u64 {
-        self.durable.lines + self.pending.records.lines() as u64
+        self.projected.next_line()
     }
 
     /// The stream's size as of the last commit that published through this writer (or as
     /// stored when the writer was created): lines below `durable().lines` are on disk.
     #[must_use]
     pub fn durable(&self) -> OutputSize {
-        self.durable
+        self.durable.size()
+    }
+
+    /// The stream's size with the lines not yet published: what the next publish makes durable
+    /// (apart from lines that retention removes meanwhile).
+    #[must_use]
+    pub fn projected(&self) -> StreamSize {
+        self.projected
     }
 
     /// Bytes the lines not yet published will take in a chunk file (records and offset
     /// entries, so blank lines count too), for the flush policy.
     #[must_use]
     pub fn pending_bytes(&self) -> u64 {
-        self.pending.records.file_bytes() as u64
+        self.pending.file_bytes() as u64
     }
 
     /// Number of lines not yet published.
     #[must_use]
     pub fn pending_lines(&self) -> u64 {
-        self.pending.records.lines() as u64
+        self.pending.lines() as u64
     }
 
     /// Appends `lines`, the first of which is line `first_line` of the stream.
@@ -219,44 +301,33 @@ impl OutputWriter {
     ///
     /// Returns the number of lines appended.
     pub fn append(&mut self, first_line: u64, lines: &[LogicalLine]) -> Result<usize, StoreError> {
-        let next = self.next_line();
-        if first_line > next {
-            return Err(StoreError::OutputGap { expected: next, got: first_line });
-        }
-        let skip = usize::try_from(next - first_line).unwrap_or(usize::MAX);
-        let Some(new) = lines.get(skip..).filter(|new| !new.is_empty()) else {
+        let new = self.projected.new_lines(first_line, lines)?;
+        if new.is_empty() {
             return Ok(0);
-        };
-        let held = self.pending.records.lines();
-        let held_bytes = self.pending.records.file_bytes();
-        for line in new {
-            self.pending.records.push(line);
         }
-        if self.pending.records.file_bytes() as u64 > WRITER_BUDGET {
-            self.pending.records.truncate(held);
+        let held = self.pending.lines();
+        let held_bytes = self.pending.file_bytes();
+        for line in new {
+            self.pending.push(line);
+        }
+        if self.pending.file_bytes() as u64 > WRITER_BUDGET {
+            self.pending.truncate(held);
             return Err(StoreError::WriterFull {
                 pending: held_bytes as u64,
                 budget: WRITER_BUDGET,
             });
         }
-        let mut open = if held == 0 { self.durable_open_cells } else { self.pending.open_cells };
-        for line in new {
-            self.pending.bytes += line.text.text().len() as u64;
-            let width = open.map_or(0, |w| w) + u64::from(line.cells);
-            self.pending.longest = self.pending.longest.max(width);
-            open = line.continues.then_some(width);
-        }
-        self.pending.open_cells = open;
+        self.projected.extend(new);
         Ok(new.len())
     }
 
     /// Applies a committed publish.
     pub(crate) fn commit(&mut self, staged: Staged) {
         self.durable = staged.size;
-        self.durable_open_cells = staged.open_cells;
+        self.projected = staged.size;
         self.next_seq = staged.next_seq;
         self.open = staged.open;
-        self.pending = Pending::default();
+        self.pending = Records::default();
     }
 }
 
@@ -422,15 +493,25 @@ pub(crate) fn writer(conn: &Connection, source: OutputSource) -> Result<OutputWr
     if row.sealed {
         return Err(StoreError::OutputClosed { stream: source });
     }
+    let size = StreamSize::new(row.size, row.open_cells);
     Ok(OutputWriter {
         source,
         stream: row.id,
-        durable: row.size,
-        durable_open_cells: row.open_cells,
+        durable: size,
+        projected: size,
         next_seq: row.next_seq,
         open: None,
-        pending: Pending::default(),
+        pending: Records::default(),
     })
+}
+
+/// The size of a stream as stored, with the width of its open logical line.
+pub(crate) fn stream_size(
+    conn: &Connection,
+    source: OutputSource,
+) -> Result<StreamSize, StoreError> {
+    let row = stream_row(conn, source)?;
+    Ok(StreamSize::new(row.size, row.open_cells))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -447,7 +528,7 @@ pub(crate) fn publish(
     writer: &OutputWriter,
 ) -> Result<Option<Staged>, StoreError> {
     let pending = &writer.pending;
-    if pending.records.is_empty() {
+    if pending.is_empty() {
         return Ok(None);
     }
     let source = writer.source;
@@ -459,7 +540,7 @@ pub(crate) fn publish(
         .query_row([writer.stream], stream_row_from)
         .optional()?
         .ok_or_else(|| StoreError::not_found("output stream", format_args!("{source:?}")))?;
-    if row.size.lines != writer.durable.lines || row.next_seq != writer.next_seq {
+    if row.size.lines != writer.durable.size().lines || row.next_seq != writer.next_seq {
         return Err(StoreError::StaleWriter { stream: source });
     }
     if row.sealed || row.run_status.is_some_and(|status| status != RUNNING) {
@@ -482,10 +563,10 @@ pub(crate) fn publish(
     };
     let (seq, first_line) = match open {
         Some(open) => (open.seq, open.first_line),
-        None => (writer.next_seq, writer.durable.lines),
+        None => (writer.next_seq, writer.durable.size().lines),
     };
     let parts: Vec<&Records> =
-        open.map(|o| &o.records).into_iter().chain(std::iter::once(&pending.records)).collect();
+        open.map(|o| &o.records).into_iter().chain(std::iter::once(pending)).collect();
     let lines_in_chunk: usize = parts.iter().map(|p| p.lines()).sum();
     // An open chunk file is smaller than OPEN_CHUNK_BYTES and the pending lines are within the
     // budget, so this holds by construction (the constant assertion above).
@@ -509,12 +590,9 @@ pub(crate) fn publish(
     )?
     .execute(params![writer.stream, seq, first_line, lines_in_chunk as u64, file_len])?;
 
-    let size = OutputSize {
-        lines: writer.next_line(),
-        bytes: writer.durable.bytes + pending.bytes,
-        longest_line_cells: writer.durable.longest_line_cells.max(pending.longest),
-        first_line: row.size.first_line,
-    };
+    // Retention may have removed lines since the writer was created.
+    let stream_size = writer.projected.with_first_line(row.size.first_line);
+    let size = stream_size.size();
     let next_seq = if open.is_some() { writer.next_seq } else { writer.next_seq + 1 };
     tx.prepare_cached(
         "UPDATE output_streams SET lines = ?2, bytes = ?3, longest_cells = ?4, \
@@ -525,7 +603,7 @@ pub(crate) fn publish(
         size.lines,
         size.bytes,
         size.longest_line_cells,
-        pending.open_cells,
+        stream_size.open_cells(),
         next_seq
     ])?;
 
@@ -535,11 +613,11 @@ pub(crate) fn publish(
         seq,
         first_line,
         records: match open {
-            Some(open) => open.records.concat(&pending.records),
-            None => pending.records.clone(),
+            Some(open) => open.records.concat(pending),
+            None => pending.clone(),
         },
     });
-    Ok(Some(Staged { size, open_cells: pending.open_cells, next_seq, open: still_open }))
+    Ok(Some(Staged { size: stream_size, next_seq, open: still_open }))
 }
 
 /// Writes the chunk to a temporary file and publishes it at `path` (steps 1 and 2). On error

@@ -40,9 +40,9 @@ fn fresh_open_creates_the_latest_schema_and_the_documented_layout() -> Result<()
     let (_dir, root) = new_root();
     let store = Store::open(&root)?;
 
-    assert_eq!(latest(), 1, "this build's schema is v1");
-    assert_eq!(store.schema_version()?, 1);
-    assert_eq!((store.migration().from, store.migration().to), (0, 1));
+    assert_eq!(latest(), 2, "this build's schema is v2");
+    assert_eq!(store.schema_version()?, 2);
+    assert_eq!((store.migration().from, store.migration().to), (0, 2));
     assert_eq!(store.migration().backup, None, "an empty database has nothing to back up");
     assert_eq!(*store.recovery(), RecoveryReport::default());
     assert!(store.root().is_absolute());
@@ -78,6 +78,8 @@ fn fresh_open_creates_the_latest_schema_and_the_documented_layout() -> Result<()
             "blobs",
             "cells",
             "documents",
+            "history",
+            "history_size",
             "kernel_sessions",
             "output_chunks",
             "output_streams",
@@ -95,7 +97,9 @@ fn fresh_open_creates_the_latest_schema_and_the_documented_layout() -> Result<()
         .prepare("SELECT version, name FROM schema_meta ORDER BY version")?
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<_, _>>()?;
-    assert_eq!(applied, [(1, MIGRATIONS[0].name.to_owned())]);
+    let expected: Vec<(u32, String)> =
+        MIGRATIONS.iter().map(|m| (m.version, m.name.to_owned())).collect();
+    assert_eq!(applied, expected);
     Ok(())
 }
 
