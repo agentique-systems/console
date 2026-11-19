@@ -1037,3 +1037,56 @@ fn a_session_lost_at_start_says_whether_the_system_restarted() {
         );
     }
 }
+
+/// M1-02: a run handed over that never started (the kernel exited first) ends Interrupted
+/// without a `run_started`; the queue behind it is withdrawn.
+#[test]
+fn a_handed_over_run_that_never_started_ends_interrupted_with_its_kernel() {
+    let (mut notebook, surface, document) = notebook(KernelLevel::Full);
+    let kernel = started(&mut notebook, surface);
+    hello(&mut notebook, kernel);
+    let (handed, plan) = submit(&mut notebook, document, "cargo test");
+    assert_eq!(commands(&plan).len(), 1, "handed over");
+    let (queued, _) = submit(&mut notebook, document, "echo later");
+    notebook.host_event(
+        kernel,
+        2,
+        HostEvent::KernelExited { exit: KernelExit::Code(1), at: Timestamp(6) },
+        0,
+        at(6),
+    );
+    let doc = notebook.document(document).unwrap();
+    let run = doc.run(handed).unwrap();
+    assert_eq!((run.status, run.started_at), (RunStatus::Interrupted, None));
+    assert!(doc.run(queued).is_none(), "never started: withdrawn");
+    assert_eq!(notebook.live(kernel).session().state(), KernelState::Ended(KernelExit::Code(1)));
+}
+
+/// M1-02: a Full kernel whose integration does not come up falls back to Raw (`kernel_hello`
+/// with level Raw): queued runs are withdrawn and the host is told of the one live run with
+/// `submit_run { run, "" }`. A lost `submit_run` of that run is handed over again.
+#[test]
+#[ignore = "needs the domain to accept Hello(Raw) (M1-01's next round)"]
+fn a_kernel_that_falls_back_to_raw_gets_its_one_run_by_submit_run() {
+    let (mut notebook, surface, document) = notebook(KernelLevel::Full);
+    let kernel = started(&mut notebook, surface);
+    let (queued, _) = submit(&mut notebook, document, "echo early");
+    let plan = notebook.host_event(
+        kernel,
+        1,
+        HostEvent::KernelHello { level: KernelLevel::Raw, cwd: None },
+        0,
+        at(20),
+    );
+    let raw = notebook.live(kernel).raw_run().expect("the one run");
+    assert_eq!(commands(&plan), vec![HostCommand::SubmitRun { run: raw, text: String::new() }]);
+    let doc = notebook.document(document).unwrap();
+    assert!(doc.run(queued).is_none(), "the queue is withdrawn");
+    assert_eq!(doc.run(raw).unwrap().submitted_text, "");
+    assert_eq!(notebook.live(kernel).session().level(), KernelLevel::Raw);
+
+    notebook.host_disconnected(kernel, at(21));
+    let lost = HostStatus { launched: true, next_seq: 2, run: None, ..fresh(kernel) };
+    let plan = notebook.host_connected(kernel, &lost, at(22));
+    assert_eq!(commands(&plan), vec![HostCommand::SubmitRun { run: raw, text: String::new() }]);
+}

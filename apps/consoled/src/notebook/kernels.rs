@@ -121,6 +121,9 @@ pub struct Kernel {
     ended_at: Option<Timestamp>,
     /// The one run of a Raw-level kernel (spec §4.2).
     raw_run: Option<RunId>,
+    /// The kernel fell back to Raw after its launch (`kernel_hello` with level Raw): its one
+    /// run is handed over with `submit_run`, not with the launch.
+    fell_back: bool,
     phase: HostPhase,
     /// The last reliable host message handled.
     routed: u64,
@@ -147,6 +150,7 @@ impl Kernel {
             started_at,
             ended_at: None,
             raw_run: None,
+            fell_back: false,
             phase,
             routed: 0,
             catch_up: None,
@@ -553,9 +557,10 @@ impl Notebook {
     /// that is never sent.
     fn resume_runs(&mut self, id: KernelSessionId, plan: &mut Plan) {
         let Some(kernel) = self.kernel(id) else { return };
-        // A kernel that is ending gets no run: its host was told to end the session.
+        // A kernel that is ending gets no run: its host was told to end the session. A Raw
+        // kernel's run came with the launch, unless the kernel fell back to Raw later.
         let pending = match kernel.session.state() {
-            KernelState::Busy(run) if Some(run) != kernel.raw_run => Some(run),
+            KernelState::Busy(run) if Some(run) != kernel.raw_run || kernel.fell_back => Some(run),
             KernelState::Busy(_) | KernelState::Ending(_) => return,
             _ => None,
         };
@@ -920,6 +925,49 @@ impl Notebook {
         plan.commit().close.push(source);
     }
 
+    /// A Full or Prompt kernel whose integration did not come up fell back to Raw
+    /// (`kernel_hello` with level Raw; spec §4.2): runs queued meanwhile are withdrawn (spec
+    /// §3.6 "No hidden replay"), and the kernel gets its one run, a command cell without text,
+    /// which the host is told of with `submit_run { run, "" }` ([`Notebook::dispatch`], after
+    /// this event). The run gets no `run_finished`: it ends with the session.
+    fn fall_back_to_raw(
+        &mut self,
+        id: KernelSessionId,
+        document: DocumentId,
+        plan: &mut Plan,
+        now: Now,
+    ) {
+        let Some(kernel) = self.kernel_mut(id) else { return };
+        let queued: Vec<RunId> = kernel.session.queued().collect();
+        for run in &queued {
+            let _ = kernel.session.cancel(*run);
+        }
+        for run in queued {
+            if let Err(error) = self.change_document(plan, document, |doc| doc.remove_run(run)) {
+                tracing::warn!(kernel_session = %id, %error, "a queued run was not withdrawn");
+            }
+            plan.write(Write::HistoryFinished(run, RunStatus::Interrupted, now.wall));
+        }
+        let (cell, run) = (CellId::new(), RunId::new());
+        let appended = self.change_document(plan, document, |doc| {
+            doc.append_command(cell, run, id, String::new(), RunOrigin::User)
+        });
+        if let Err(error) = appended {
+            tracing::warn!(kernel_session = %id, %error, "the Raw run of a fallback was refused");
+            return;
+        }
+        let Some(kernel) = self.kernel_mut(id) else { return };
+        match kernel.session.submit(run) {
+            Ok(()) => {
+                kernel.raw_run = Some(run);
+                kernel.fell_back = true;
+            }
+            Err(error) => {
+                tracing::warn!(kernel_session = %id, %error, "the Raw run of a fallback was refused");
+            }
+        }
+    }
+
     /// A reliable message other than output, after the unflushed lines were planned.
     fn event(&mut self, id: KernelSessionId, event: HostEvent, plan: &mut Plan, now: Now) {
         let Some(document) = self.document_of_kernel(id) else { return };
@@ -933,8 +981,12 @@ impl Notebook {
                 if let Some(cwd) = cwd {
                     let _ = kernel.session.set_cwd(cwd);
                 }
+                let fell_back = level == KernelLevel::Raw && kernel.raw_run.is_none();
                 if let Some(cell) = kernel.startup.take() {
                     self.seal(id, document, cell, plan);
+                }
+                if fell_back {
+                    self.fall_back_to_raw(id, document, plan, now);
                 }
                 self.write_kernel(plan, id, false);
             }
