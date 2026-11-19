@@ -491,7 +491,7 @@ fn busy_document() -> (Document, Vec<Delta>) {
             )
             .unwrap(),
         );
-        deltas.push(doc.start_run(run, i + 1, Timestamp(i * 10), None, true).unwrap());
+        deltas.push(doc.start_run(run, i + 1, Timestamp(i * 10), None, true, i % 2).unwrap());
         deltas.push(
             doc.finish_run(
                 run,

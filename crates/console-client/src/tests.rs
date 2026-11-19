@@ -771,6 +771,9 @@ fn an_operation_is_never_repeated_to_another_daemon_process() {
 
 // --- sequenced operation IDs (client protocol 2.1) --------------------------------------------
 
+/// The operation ID and the request of every request a recording daemon received, in order.
+type Recorded = Arc<Mutex<Vec<(Vec<u8>, Request)>>>;
+
 /// A daemon of client protocol `version` and instance `instance` that records the operation ID
 /// and the kind of every request after the handshake and answers it; with `hang_up_first` it
 /// closes the connection instead of answering the first input, once.
@@ -778,7 +781,7 @@ fn recording_daemon(
     channel: &Channel,
     version: ProtocolVersion,
     instance: DaemonInstanceId,
-    seen: &Arc<Mutex<Vec<(Vec<u8>, Request)>>>,
+    seen: &Recorded,
     hang_up_first: bool,
 ) -> FakeDaemon {
     let (seen, channel_for_ack) = (Arc::clone(seen), channel.clone());
