@@ -239,9 +239,8 @@ impl Notebook {
     }
 
     /// Plans the write of a kernel session's record and publishes it.
-    fn write_kernel(&self, plan: &mut Plan, id: KernelSessionId, insert: bool) {
-        let Some(kernel) = self.kernel(id) else { return };
-        let record = kernel.record();
+    fn write_kernel(&mut self, plan: &mut Plan, id: KernelSessionId, insert: bool) {
+        let Some(record) = self.kernel(id).map(Kernel::record) else { return };
         self.publish_kernel(record.info.clone());
         plan.write(if insert { Write::InsertKernel(record) } else { Write::UpdateKernel(record) });
     }

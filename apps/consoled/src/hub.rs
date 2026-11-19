@@ -33,7 +33,9 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use console_domain::document::Delta;
 use console_domain::ids::{KernelSessionId, PaneId, ViewId};
+use console_domain::kernel::KernelSessionInfo;
 use console_domain::screen::ScreenUpdate;
 use console_protocol::Channel;
 use console_protocol::client::{self, OperationId, pb};
@@ -118,6 +120,10 @@ pub struct Core {
     orders: mpsc::UnboundedSender<Order>,
     context: Arc<HostContext>,
     screens: broadcast::Sender<ScreenItem>,
+    /// Every document delta and kernel session record the notebook applied, in order
+    /// ([`Hub::publish_changes`]).
+    deltas: broadcast::Sender<Arc<Delta>>,
+    kernels: broadcast::Sender<KernelSessionInfo>,
     /// `stop_daemon { force }` was accepted: the daemon stops once no kernel session is live
     /// and no host task runs.
     stop_when_ended: bool,
@@ -139,7 +145,9 @@ impl Core {
             hosts: HashMap::new(),
             orders,
             context: Arc::new(context),
-            screens: broadcast::channel(crate::notebook::FEED_CAPACITY).0,
+            screens: broadcast::channel(FEED_CAPACITY).0,
+            deltas: broadcast::channel(FEED_CAPACITY).0,
+            kernels: broadcast::channel(FEED_CAPACITY).0,
             stop_when_ended: false,
         }
     }
@@ -161,7 +169,23 @@ impl Core {
     pub fn context(&self) -> Arc<HostContext> {
         Arc::clone(&self.context)
     }
+
+    /// Every document delta, in the order it was applied (`crate::seam`).
+    #[must_use]
+    pub fn deltas(&self) -> &broadcast::Sender<Arc<Delta>> {
+        &self.deltas
+    }
+
+    /// Every new kernel session record, in order (`crate::seam`).
+    #[must_use]
+    pub fn kernels(&self) -> &broadcast::Sender<KernelSessionInfo> {
+        &self.kernels
+    }
 }
+
+/// How many published changes a listener of a broadcast may fall behind before it misses some
+/// and starts over from a snapshot *(tunable)*.
+pub const FEED_CAPACITY: usize = 4096;
 
 /// Limits and timeouts of one daemon. Everything here is *(tunable)*.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -602,7 +626,7 @@ impl Hub {
             None => self.answer(conn, request_id, &request),
             Some(id) => self.answer_once(conn, request_id, id, &request),
         };
-        match outcome {
+        let next = match outcome {
             Outcome::Now(answer, next) => {
                 self.send_reply(conn, message(request_id, answer));
                 next
@@ -612,7 +636,6 @@ impl Hub {
                     plan.effect(Effect::Reply { outlet, frame: message(request_id, answer) });
                 }
                 self.submit(plan, permit);
-                self.after_kernel_change();
                 Next::Continue
             }
             Outcome::Read(plan) => {
@@ -622,10 +645,11 @@ impl Hub {
             Outcome::Stopping(answer, plan) => {
                 self.send_reply(conn, message(request_id, answer));
                 self.submit(plan, permit);
-                self.after_kernel_change();
                 Next::Close
             }
-        }
+        };
+        self.after_kernel_change();
+        next
     }
 
     /// Carries out a mutating request at most once per operation ID (spec §7.5). A repeated
@@ -777,8 +801,26 @@ impl Hub {
         }
     }
 
-    /// Re-arms the idle deadline and finishes a forced stop once its kernels have ended.
+    /// Publishes the notebook's changes: every document delta and kernel session record it
+    /// applied since the last call, in order. Called at the end of every operation on the
+    /// notebook, under the hub's lock, so a document seen through the notebook is always at the
+    /// sequence number of the last delta published. This is the one place where the serving
+    /// layer takes the changes (`crate::seam`).
+    fn publish_changes(&mut self) {
+        let Some(core) = self.core.as_mut() else { return };
+        let changes = core.notebook.take_changes();
+        for delta in changes.deltas {
+            let _ = core.deltas.send(delta);
+        }
+        for info in changes.kernels {
+            let _ = core.kernels.send(info);
+        }
+    }
+
+    /// Publishes the notebook's changes, re-arms the idle deadline, and finishes a forced stop
+    /// once its kernels have ended.
     fn after_kernel_change(&mut self) {
+        self.publish_changes();
         self.update_idle();
         let done = self.core.as_ref().is_some_and(|core| {
             core.stop_when_ended && core.notebook.live_kernels() == 0 && core.hosts.is_empty()

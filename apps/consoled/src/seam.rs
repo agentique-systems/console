@@ -4,18 +4,20 @@
 //! ([`crate::hub::SharedHub`], locked briefly, never across an `.await`) and its
 //! [`crate::hub::Core`].
 //!
-//! 1. **Document changes, in order.** [`crate::notebook::Notebook::feeds`]`.deltas` is a
-//!    broadcast of every document delta as it is applied, per document with sequence numbers
-//!    `1, 2, 3, …` without gaps (`console_domain::document::Delta`). A subscriber takes, under
-//!    one lock of the hub, the snapshot of a document
-//!    ([`crate::notebook::Notebook::document`]`(id).snapshot()`, at sequence `k`) and a
-//!    receiver of the feed; deltas of that document with a sequence number above `k` then
-//!    follow in order. A receiver that falls behind ([`crate::notebook::FEED_CAPACITY`]) gets
-//!    `Lagged` and starts again from a snapshot. Changes are visible when applied, which may be
-//!    before they are durable; a daemon that dies before the commit is another daemon instance
-//!    to its clients (spec §7.2), so they start again from a snapshot. Kernel session records
-//!    have a feed of their own (`feeds().kernels`), for `subscribe_kernel_sessions`.
-//! 2. **Output lines.** [`crate::storage::StoreHandle::read`] runs a read on the store thread
+//! 1. **Document changes, in order.** The notebook applies a change in memory and records its
+//!    delta (`console_domain::document::Delta`, per document with sequence numbers `1, 2, 3, …`
+//!    without gaps) and every new kernel session record. At the end of every operation, under
+//!    the hub's lock, [`crate::hub::Hub`] takes them (`Notebook::take_changes`) and publishes
+//!    them in one place, `Hub::publish_changes`: today to the broadcasts
+//!    [`crate::hub::Core::deltas`] and [`crate::hub::Core::kernels`]. So whoever holds the lock
+//!    sees every document ([`crate::notebook::Notebook::document`]) exactly at the sequence
+//!    number of the last delta published, and a new subscription takes `&Document` (or its
+//!    `snapshot()`) there and continues with the next delta, with nothing lost or repeated. A
+//!    pull-based publisher (one that the daemon asks for the next frame of a client while that
+//!    client's queue has room) is fed at `publish_changes`, synchronously and in order, in place
+//!    of the broadcasts. Changes are published when applied, which may be before they are
+//!    durable; a daemon that dies before the commit is another daemon instance to its clients
+//!    (spec §7.2), so they start again from a snapshot.//! 2. **Output lines.** [`crate::storage::StoreHandle::read`] runs a read on the store thread
 //!    in order with every write queued before it: `store.read_lines(source, range)` for a
 //!    run's lines or a cell's (background and startup output, `OutputSource::Cell`). A delta
 //!    that reports a stream's new size is applied before the commit that publishes its lines,

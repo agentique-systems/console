@@ -40,7 +40,7 @@ use console_protocol::client::pb;
 use console_protocol::common::{ErrorCode, RemoteError};
 use console_protocol::host::HostCommand;
 use console_store::{KernelSessionRecord, Store, StoreError};
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::oneshot;
 
 use crate::outlet::Outlet;
 use crate::storage::{Commit, Job, Step, Write};
@@ -250,29 +250,24 @@ fn is_empty_commit(step: &Step) -> bool {
     matches!(step, Step::Commit(commit) if commit.is_empty())
 }
 
-/// Changes published as they happen, for the serving layer (`crate::seam`).
-#[derive(Debug, Clone)]
-pub struct Feeds {
-    /// Every document delta, in the order it was applied (per-document sequence numbers
-    /// increase by 1).
-    pub deltas: broadcast::Sender<Arc<Delta>>,
-    /// Every change of a kernel session's record.
-    pub kernels: broadcast::Sender<KernelSessionInfo>,
+/// What changed since the hub last took it ([`Notebook::take_changes`]): every document delta
+/// in the order it was applied (per document, sequence numbers increase by exactly 1), and
+/// every new record of a kernel session. The serving layer publishes them (`crate::seam`).
+#[derive(Debug, Default)]
+pub struct Changes {
+    /// The document deltas, in order.
+    pub deltas: Vec<Arc<Delta>>,
+    /// The kernel session records, in order.
+    pub kernels: Vec<KernelSessionInfo>,
 }
 
-/// How many published changes a slow listener may fall behind before it misses some and has to
-/// start over from a snapshot *(tunable)*.
-pub const FEED_CAPACITY: usize = 4096;
-
-impl Default for Feeds {
-    fn default() -> Self {
-        Self {
-            deltas: broadcast::channel(FEED_CAPACITY).0,
-            kernels: broadcast::channel(FEED_CAPACITY).0,
-        }
+impl Changes {
+    /// Whether nothing changed.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.deltas.is_empty() && self.kernels.is_empty()
     }
 }
-
 /// The daemon's registries and documents (see the module documentation).
 #[derive(Debug)]
 pub struct Notebook {
@@ -283,7 +278,8 @@ pub struct Notebook {
     pub(crate) surfaces: BTreeMap<SurfaceId, Surface>,
     pub(crate) documents: BTreeMap<DocumentId, Document>,
     pub(crate) kernels: BTreeMap<KernelSessionId, KernelEntry>,
-    pub(crate) feeds: Feeds,
+    /// Changes not yet taken by the hub.
+    changes: Changes,
 }
 
 /// A store failure while loading (spec §10.4: the daemon reads the store at start).
@@ -301,7 +297,7 @@ impl Notebook {
             surfaces: BTreeMap::new(),
             documents: BTreeMap::new(),
             kernels: BTreeMap::new(),
-            feeds: Feeds::default(),
+            changes: Changes::default(),
         }
     }
 
@@ -345,10 +341,11 @@ impl Notebook {
         &self.tunables
     }
 
-    /// The published changes.
-    #[must_use]
-    pub fn feeds(&self) -> &Feeds {
-        &self.feeds
+    /// Takes the changes since the last call, in order. The hub takes them after every
+    /// operation, under the same lock, so a document seen through [`Notebook::document`] is
+    /// always at the sequence number of the last delta taken.
+    pub fn take_changes(&mut self) -> Changes {
+        std::mem::take(&mut self.changes)
     }
 
     /// A document, for snapshots.
@@ -420,14 +417,14 @@ impl Notebook {
     ) -> Result<(), DocumentError> {
         let doc = self.documents.get_mut(&document).ok_or(DocumentError::WrongDocument)?;
         let delta = op(doc)?;
-        let _ = self.feeds.deltas.send(Arc::new(delta.clone()));
+        self.changes.deltas.push(Arc::new(delta.clone()));
         plan.write(Write::Delta(delta));
         Ok(())
     }
 
     /// Publishes a kernel session's record to the feed.
-    fn publish_kernel(&self, info: KernelSessionInfo) {
-        let _ = self.feeds.kernels.send(info);
+    fn publish_kernel(&mut self, info: KernelSessionInfo) {
+        self.changes.kernels.push(info);
     }
 }
 

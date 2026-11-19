@@ -899,3 +899,29 @@ fn a_live_session_without_its_host_at_start_is_lost() {
     assert!(final_record.ended_at.is_some());
     assert_eq!(notebook.live_kernels(), 0);
 }
+
+/// The serving layer's seam (`crate::seam`): every applied delta is taken once, in order, and
+/// the document is at the sequence number of the last one taken.
+#[test]
+fn changes_are_taken_in_order_and_the_document_is_at_the_last_one() {
+    let (mut notebook, surface, document) = notebook(KernelLevel::Full);
+    let kernel = started(&mut notebook, surface);
+    notebook.host_event(
+        kernel,
+        1,
+        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None },
+        0,
+        at(4),
+    );
+    submit(&mut notebook, document, "one");
+    submit(&mut notebook, document, "two");
+    let changes = notebook.take_changes();
+    let seqs: Vec<u64> =
+        changes.deltas.iter().filter(|d| d.document == document).map(|d| d.seq).collect();
+    assert_eq!(seqs, (1..=seqs.len() as u64).collect::<Vec<_>>(), "consecutive, from 1");
+    assert_eq!(seqs.last().copied(), Some(notebook.document(document).unwrap().seq()));
+    assert!(
+        changes.kernels.iter().any(|info| info.id == kernel && info.state == KernelState::Idle)
+    );
+    assert!(notebook.take_changes().is_empty(), "each change is taken once");
+}
