@@ -562,6 +562,7 @@ impl NotebookModel {
     pub fn toggle_collapsed(&mut self, cell: CellId) {
         if self.is_hidden(cell) {
             self.hidden.insert(cell, false);
+            self.restore_height(cell);
         } else if self.view.is_collapsed(cell) {
             self.expanded.insert(cell);
             self.view.set_expanded(cell, true);
@@ -723,6 +724,19 @@ impl NotebookModel {
         }
     }
 
+    /// Gives the index back the height the document view counted for `cell`, when the height
+    /// this pane recorded is still the one it holds. The next frame then asks for what the cell
+    /// shows as the document view lays it out.
+    fn restore_height(&mut self, cell: CellId) {
+        let Some(recorded) = self.recorded.remove(&cell) else { return };
+        if let Some(info) = self.view.index().info(cell)
+            && info.revision == recorded.revision
+            && info.height == recorded.total
+        {
+            self.view.set_measured(cell, info.revision, recorded.base);
+        }
+    }
+
     /// Records the height of a cell that this pane lays out differently from the document
     /// view; returns whether the index changed.
     fn record_height(&mut self, visible: &VisibleCell) -> bool {
@@ -741,8 +755,17 @@ impl NotebookModel {
         } else if let Some(rows) = self.live_rows(id) {
             base.saturating_add(rows.saturating_mul(self.geometry.row_height))
         } else {
-            self.recorded.remove(&id);
-            return false;
+            // Laid out as the document view counts it again: give the index back its height.
+            return match self.recorded.remove(&id) {
+                Some(recorded)
+                    if recorded.revision == visible.revision
+                        && recorded.total == current
+                        && recorded.base != current =>
+                {
+                    self.view.set_measured(id, visible.revision, recorded.base)
+                }
+                _ => false,
+            };
         };
         self.recorded.insert(id, Recorded { revision: visible.revision, base, total });
         total != current && self.view.set_measured(id, visible.revision, total)

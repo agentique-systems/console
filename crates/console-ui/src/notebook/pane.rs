@@ -746,12 +746,14 @@ impl Painter<'_> {
             .into_any_element()
     }
 
-    /// A grid element with its own shaping cache, kept while the region is shown.
+    /// A grid element with its own shaping cache, kept while the region is shown. Its id is
+    /// also the debug selector of the box around it, for headless tests.
     fn grid(&mut self, id: String, label: &'static str, snapshot: Arc<GridSnapshot>) -> AnyElement {
+        let selector = id.clone();
         let id = SharedString::from(id);
         self.used_grids.insert(id.clone());
         let cache = self.grids.entry(id.clone()).or_default().clone();
-        terminal_grid(
+        let grid = terminal_grid(
             snapshot,
             Arc::clone(self.terminal_theme),
             GridOptions {
@@ -763,8 +765,8 @@ impl Painter<'_> {
                 first_row: 0,
                 cache,
             },
-        )
-        .into_any_element()
+        );
+        div().w_full().debug_selector(move || selector).child(grid).into_any_element()
     }
 }
 
