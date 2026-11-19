@@ -904,7 +904,7 @@ proptest! {
             let status = exit.map_or(RunStatus::Unknown, RunStatus::from_exit_code);
             prop_assert_eq!(world.finished(*run).map(|f| f.0), Some(status));
             // Its start, its output, then its end.
-            let at = |want: &dyn Fn(&HostEvent) -> bool| world.events.iter().position(|e| want(e));
+            let at = |want: &dyn Fn(&HostEvent) -> bool| world.events.iter().position(want);
             let started = at(&|e| matches!(e, HostEvent::RunStarted { run: r, .. } if r == run));
             let ended = at(&|e| matches!(e, HostEvent::RunFinished { run: r, .. } if r == run));
             for (n, event) in world.events.iter().enumerate() {
