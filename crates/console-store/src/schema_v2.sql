@@ -1,4 +1,5 @@
--- Console store schema, version 2: Console's own command history (spec §3.3).
+-- Console store schema, version 2: Console's own command history (spec §3.3) and the
+-- operation IDs of mutating requests (spec §7.5).
 --
 -- One row per submitted command of every surface, in submission order (`id`), with the
 -- surface and workspace it was submitted in, the kernel's working directory, its times, and
@@ -54,3 +55,15 @@ END;
 CREATE TRIGGER history_fixed BEFORE UPDATE OF run, surface, workspace, text, submitted_at_ms
 ON history
 BEGIN SELECT RAISE(ABORT, 'a history entry keeps what was submitted'); END;
+
+-- Operation IDs of mutating requests with their answers (spec §7.5 "idempotent within 5
+-- minutes, across reconnects"; `console_store::operations`, ADR-112), recorded in the
+-- transaction that makes the operation's change durable and pruned by time. `kind` is the
+-- request's field number in `ClientMessage.body`; `answer` the answer as the daemon encoded it.
+CREATE TABLE operations (
+    id     BLOB    NOT NULL PRIMARY KEY CHECK (length(id) = 16),
+    kind   INTEGER NOT NULL CHECK (kind > 0),
+    answer BLOB    NOT NULL,
+    at_ms  INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+CREATE INDEX operations_by_time ON operations (at_ms);

@@ -11,6 +11,7 @@
 //! * [`connection`] — the same over a host's private endpoint ([`HostConnection`]), the detached
 //!   start of a host ([`spawn_host`]), and the registry reader ([`discover`]) with which a
 //!   restarted daemon finds its hosts.
+//! * [`logs`] — the bounds of the hosts' logs.
 //! * [`supervisor`] — the task that serves one kernel session's host for the kernel manager
 //!   (`crate::notebook::kernels`): start, connect, resume, relay, reconnect.
 //!
@@ -18,6 +19,7 @@
 
 pub mod connection;
 pub mod link;
+pub mod logs;
 pub mod supervisor;
 
 pub use connection::{

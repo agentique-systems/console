@@ -120,9 +120,14 @@ impl Hub {
     }
 
     /// A kernel session the store records as live whose host is not registered: it is lost
-    /// (spec §10.4).
-    pub fn lost_at_start(&mut self, record: KernelSessionRecord, permit: Permit) {
-        self.plan_with(permit, |notebook, now| notebook.lost_at_start(record, now));
+    /// (spec §10.4), with the system's restart when `boot` is after its start.
+    pub fn lost_at_start(
+        &mut self,
+        record: KernelSessionRecord,
+        boot: Option<console_domain::time::Timestamp>,
+        permit: Permit,
+    ) {
+        self.plan_with(permit, |notebook, now| notebook.lost_at_start(record, boot, now));
     }
 
     /// Starts the host task that reconnects to the running host of a kernel session restored

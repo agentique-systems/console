@@ -15,10 +15,13 @@
 //!    normal end once that end is acknowledged (`docs/protocols/host.md` "End of a session").
 //!
 //! A connection that ends before that is flushed (everything handled is made durable, so the
-//! host resends exactly the rest), then reconnected once within [`RECONNECT_WINDOW`]; a host that
-//! does not listen any more is lost (spec §6.8 "Session host crash: that kernel session is
+//! host resends exactly the rest), then reconnected ([`reconnect`]): attempts of
+//! [`RECONNECT_WINDOW`] each, paused with a growing backoff, while the host stays registered
+//! and for at most [`RECONNECT_LIMIT`]. A host that unregistered (it stopped listening) or did
+//! not listen within the limit is lost (spec §6.8 "Session host crash: that kernel session is
 //! Lost"). Nothing here ends a process: the host ends its own kernel on `terminate` and `kill`.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,7 +32,9 @@ use console_protocol::Channel;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
-use super::connection::{ConnectionError, HostCommandLine, HostConnection, spawn_host};
+use super::connection::{
+    ConnectionError, HostCommandLine, HostConnection, connect_when_listening, spawn_host,
+};
 use super::link::{DaemonIdentity, FromHost, LinkError};
 use crate::hub::{SharedHub, lock};
 use crate::notebook::{HostFailure, HostRequest, InputRefused};
@@ -39,9 +44,18 @@ use crate::notebook::{HostFailure, HostRequest, InputRefused};
 /// busy machine.
 pub const START_WINDOW: Duration = Duration::from_secs(20);
 
-/// How long a host whose connection broke may take to listen again before its session is lost
-/// *(tunable)*.
+/// How long one attempt to reconnect to a host waits for it to listen *(tunable)*.
 pub const RECONNECT_WINDOW: Duration = Duration::from_secs(2);
+
+/// How long a registered host whose connection broke may take to listen again before its
+/// session is lost *(tunable)*. A host binds its endpoint before it registers and unregisters
+/// only after it stopped listening (`crate::hosts::discover`), so a registered host that does
+/// not listen is slow (a busy machine) or crashed; this limit ends the wait for one that
+/// crashed.
+pub const RECONNECT_LIMIT: Duration = Duration::from_secs(120);
+
+/// The longest pause between two attempts to reconnect *(tunable)*.
+const RECONNECT_BACKOFF: Duration = Duration::from_secs(5);
 
 /// What the daemon's host tasks share: who the daemon is and how hosts are started.
 #[derive(Debug, Clone)]
@@ -76,9 +90,10 @@ pub async fn run(
     start: Start,
     mut requests: mpsc::UnboundedReceiver<HostRequest>,
 ) {
-    let mut connection = match open(&context, kernel, start).await {
+    let mut connection = match open(&hub, &context, kernel, start).await {
         Ok(connection) => Some(connection),
-        Err(failure) => {
+        Err(None) => None,
+        Err(Some(failure)) => {
             fail(&hub, kernel, failure).await;
             None
         }
@@ -96,20 +111,13 @@ pub async fn run(
                     break;
                 }
                 // Requests for the broken connection are void: the notebook plans anew from
-                // the host's status.
+                // the host's status (a run handed over and lost with the connection is handed
+                // over again, `Notebook::host_connected`).
                 while requests.try_recv().is_ok() {}
-                match super::connection::connect_when_listening(
-                    kernel,
-                    &context.identity,
-                    RECONNECT_WINDOW,
-                )
-                .await
-                {
+                match reconnect(&hub, &context, kernel).await {
                     Ok(conn) => connection = Some(conn),
-                    Err(error) => {
-                        tracing::warn!(kernel_session = %kernel, %error, "the host is gone");
-                        fail(&hub, kernel, HostFailure::Lost).await;
-                    }
+                    Err(None) => {}
+                    Err(Some(failure)) => fail(&hub, kernel, failure).await,
                 }
             }
         }
@@ -117,13 +125,28 @@ pub async fn run(
     lock(&hub).host_task_ended(kernel);
 }
 
-/// Starts the host if asked to, and connects to it.
+/// Starts the host if asked to, and connects to it. `Err(None)`: the daemon is stopping.
 async fn open(
+    hub: &SharedHub,
     context: &HostContext,
     kernel: KernelSessionId,
     start: Start,
-) -> Result<HostConnection, HostFailure> {
-    if start == Start::Spawn {
+) -> Result<HostConnection, Option<HostFailure>> {
+    if start == Start::Reconnect {
+        return reconnect(hub, context, kernel).await;
+    }
+    {
+        let live: HashSet<KernelSessionId> = lock(hub)
+            .core()
+            .map(|core| core.notebook().live_kernel_ids().into_iter().collect())
+            .unwrap_or_default();
+        let dir = context.log_dir.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            super::logs::prune(&dir, &live, super::logs::Limits::DEFAULT)
+        })
+        .await;
+    }
+    {
         let command = HostCommandLine {
             program: context.program.clone(),
             channel: context.channel.clone(),
@@ -133,7 +156,7 @@ async fn open(
         };
         if let Err(error) = console_platform::fs::create_private_dir_all(&context.log_dir) {
             tracing::warn!(kernel_session = %kernel, %error, "no directory for host logs");
-            return Err(HostFailure::NotStarted);
+            return Err(Some(HostFailure::NotStarted));
         }
         let spawned = tokio::task::spawn_blocking(move || spawn_host(&command)).await;
         match spawned {
@@ -146,25 +169,57 @@ async fn open(
                     %error,
                     "the session host cannot be started detached from this daemon's job"
                 );
-                return Err(HostFailure::NotStarted);
+                return Err(Some(HostFailure::NotStarted));
             }
             Ok(Err(error)) => {
                 tracing::warn!(kernel_session = %kernel, %error, "the session host could not start");
-                return Err(HostFailure::NotStarted);
+                return Err(Some(HostFailure::NotStarted));
             }
             Err(error) => {
                 tracing::warn!(kernel_session = %kernel, %error, "starting the session host failed");
-                return Err(HostFailure::NotStarted);
+                return Err(Some(HostFailure::NotStarted));
             }
         }
     }
-    let window = if start == Start::Spawn { START_WINDOW } else { RECONNECT_WINDOW };
-    super::connection::connect_when_listening(kernel, &context.identity, window).await.map_err(
-        |error| {
-            tracing::warn!(kernel_session = %kernel, %error, "no connection to the session host");
-            if start == Start::Spawn { HostFailure::NotStarted } else { HostFailure::Lost }
-        },
-    )
+    connect_when_listening(kernel, &context.identity, START_WINDOW).await.map_err(|error| {
+        tracing::warn!(kernel_session = %kernel, %error, "no connection to the session host");
+        Some(HostFailure::NotStarted)
+    })
+}
+
+/// Connects again to a host that runs already (see the module documentation). `Err(None)`:
+/// the daemon is stopping; `Err(Some(Lost))`: the host is gone.
+async fn reconnect(
+    hub: &SharedHub,
+    context: &HostContext,
+    kernel: KernelSessionId,
+) -> Result<HostConnection, Option<HostFailure>> {
+    let registration = console_platform::registry::registration_path(&context.registry_dir, kernel);
+    let give_up = Instant::now() + RECONNECT_LIMIT;
+    let mut pause = Duration::from_millis(250);
+    loop {
+        let error = match connect_when_listening(kernel, &context.identity, RECONNECT_WINDOW).await
+        {
+            Ok(conn) => return Ok(conn),
+            Err(error) => error,
+        };
+        let registered = tokio::fs::try_exists(&registration).await.unwrap_or(false);
+        let waiting = matches!(error, ConnectionError::Timeout(_));
+        if !(waiting && registered && Instant::now() < give_up) {
+            tracing::warn!(kernel_session = %kernel, %error, registered, "the host is gone");
+            return Err(Some(HostFailure::Lost));
+        }
+        tracing::info!(kernel_session = %kernel, ?pause, "the host does not listen yet; trying again");
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(RECONNECT_BACKOFF);
+        let stopping = {
+            let hub = lock(hub);
+            hub.stop_reason().is_some() || hub.store().is_none()
+        };
+        if stopping {
+            return Err(None);
+        }
+    }
 }
 
 /// Records a failure of the host in the notebook.

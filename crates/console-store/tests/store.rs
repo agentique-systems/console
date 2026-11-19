@@ -81,6 +81,7 @@ fn fresh_open_creates_the_latest_schema_and_the_documented_layout() -> Result<()
             "history",
             "history_size",
             "kernel_sessions",
+            "operations",
             "output_chunks",
             "output_streams",
             "pane_drafts",

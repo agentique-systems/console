@@ -664,9 +664,7 @@ impl Hub {
     ) -> Outcome {
         match self.operations.check(conn, id, request) {
             Ok(Check::Repeat(answer)) if self.core.is_some() => {
-                let mut plan = Plan::default();
-                plan.step(Step::Read(Box::new(|_| {})));
-                Outcome::Planned(*answer, plan)
+                Outcome::Planned(*answer, Plan::after_queued_work())
             }
             Ok(Check::Repeat(answer)) => Outcome::Now(*answer, Next::Continue),
             Ok(Check::New) => {
@@ -823,7 +821,7 @@ impl Hub {
         self.publish_changes();
         self.update_idle();
         let done = self.core.as_ref().is_some_and(|core| {
-            core.stop_when_ended && core.notebook.live_kernels() == 0 && core.hosts.is_empty()
+            core.stop_when_ended && core.notebook.served_kernels() == 0 && core.hosts.is_empty()
         });
         if done {
             tracing::info!("the kernels of a forced stop have ended");
@@ -883,28 +881,34 @@ impl Hub {
             );
             return (Answer::Error(error.into()), Next::Continue, Plan::default());
         }
-        let ending_kernels = live.iter().map(|id| id.to_wire()).collect();
-        let plan = self.end_for_stop(&live);
+        let (plan, ending) = self.end_for_stop(&live);
+        let ending_kernels = ending.iter().map(|id| id.to_wire()).collect();
         (Answer::DaemonStopping(pb::DaemonStopping { ending_kernels }), Next::Close, plan)
     }
 
     /// Ends `kernels` for a forced stop, and orders the stop after [`FORCED_STOP_LIMIT`] in
-    /// case they do not end.
-    fn end_for_stop(&mut self, kernels: &[KernelSessionId]) -> Plan {
+    /// case they do not end. Returns the kernels being ended: a session whose host was not
+    /// reconnected since the daemon's start cannot be (its host keeps running, and the next
+    /// daemon finds it).
+    fn end_for_stop(&mut self, kernels: &[KernelSessionId]) -> (Plan, Vec<KernelSessionId>) {
         let mut plan = Plan::default();
-        let Some(core) = self.core.as_mut() else { return plan };
+        let mut ending = Vec::new();
+        let Some(core) = self.core.as_mut() else { return (plan, ending) };
         core.stop_when_ended = true;
         let now = Now::current();
         for kernel in kernels {
             match core.notebook.end_kernel(*kernel, now) {
-                Ok(ended) => plan.extend(ended),
+                Ok(ended) => {
+                    plan.extend(ended);
+                    ending.push(*kernel);
+                }
                 Err(error) => {
                     tracing::warn!(kernel_session = %kernel, %error, "a kernel could not be ended");
                 }
             }
         }
         let _ = core.orders.send(Order::StopAt(now.mono + FORCED_STOP_LIMIT));
-        plan
+        (plan, ending)
     }
 }
 

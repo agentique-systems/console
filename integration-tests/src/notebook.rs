@@ -184,21 +184,36 @@ pub fn wait_kernel(
     }
 }
 
+/// What the daemon logs when Windows refuses to start a session host outside the daemon's job
+/// (`consoled::hosts::supervisor`).
+const BREAKAWAY_REFUSED: &str = "cannot be started detached from this daemon's job";
+
 /// Whether the session host of a kernel could not be started detached because a job of this
 /// test process forbids breakaway (Windows, inside cargo's job): prints a visible SKIP, or fails
-/// where [`REQUIRE_DETACHMENT`] is set. `Ok(true)`: the scenario cannot go on.
-pub fn host_refused(info: &KernelSessionInfo, scenario: &str) -> anyhow::Result<bool> {
+/// where [`REQUIRE_DETACHMENT`] is set. `Ok(true)`: the scenario cannot go on. A host that
+/// failed for any other reason (a missing `console-host`, say) fails the scenario.
+pub fn host_refused(
+    harness: &DaemonHarness,
+    info: &KernelSessionInfo,
+    scenario: &str,
+) -> anyhow::Result<bool> {
     use console_domain::kernel::FailureReason;
-    if info.state != KernelState::Failed(FailureReason::HostUnavailable) {
-        return Ok(false);
+    match info.state {
+        KernelState::Failed(FailureReason::HostUnavailable) => {}
+        KernelState::Failed(reason) => bail!("{scenario}: the kernel failed: {reason:?}"),
+        _ => return Ok(false),
     }
+    let refused = cfg!(windows)
+        && crate::harness::wait_until(Duration::from_secs(5), || {
+            harness.log().contains(BREAKAWAY_REFUSED)
+        });
+    ensure!(refused, "{scenario}: the session host could not be started");
     ensure!(
         std::env::var_os(REQUIRE_DETACHMENT).is_none(),
         "{scenario}: the session host could not be started, and {REQUIRE_DETACHMENT} is set"
     );
     println!(
-        "SKIP: {scenario}: the session host could not be started detached (inside a job that \
-         forbids breakaway, run it with `remote run --direct-nextest`)"
+        "SKIP: {scenario}: the session host could not be started detached (inside a job that          forbids breakaway, run it with `remote run --direct-nextest`)"
     );
     Ok(true)
 }

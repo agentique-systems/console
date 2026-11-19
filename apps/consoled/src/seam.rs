@@ -17,7 +17,8 @@
 //!    client's queue has room) is fed at `publish_changes`, synchronously and in order, in place
 //!    of the broadcasts. Changes are published when applied, which may be before they are
 //!    durable; a daemon that dies before the commit is another daemon instance to its clients
-//!    (spec §7.2), so they start again from a snapshot.//! 2. **Output lines.** [`crate::storage::StoreHandle::read`] runs a read on the store thread
+//!    (spec §7.2), so they start again from a snapshot.
+//! 2. **Output lines.** [`crate::storage::StoreHandle::read`] runs a read on the store thread
 //!    in order with every write queued before it: `store.read_lines(source, range)` for a
 //!    run's lines or a cell's (background and startup output, `OutputSource::Cell`). A delta
 //!    that reports a stream's new size is applied before the commit that publishes its lines,
@@ -34,7 +35,11 @@
 //! 4. **Input.** [`crate::hub::Hub::host_request`] with
 //!    [`crate::notebook::HostRequest::Input`]: the event reaches the host with the next number of
 //!    the session's input order (spec §4.6), or comes back refused for want of credit or of a
-//!    host. `HostCommand::Resize` and `HostCommand::Interrupt` go the same way.
+//!    host. `HostCommand::Resize` and `HostCommand::Interrupt` go the same way. A host task's
+//!    request channel is unbounded: the notebook puts at most a few requests into it per host
+//!    message or client request, but input from clients is not bounded there. The serving
+//!    layer bounds input before it enters (spec §6.5: every queue is bounded, in bytes): by
+//!    the host's input credit, and per client.
 //!
 //! Requests that change documents and kernels are served by the hub already (`crate::notebook`):
 //! their answers are sent after their changes are durable.
@@ -63,6 +68,17 @@ pub async fn resume_at_start(hub: &SharedHub, registry: &Path, live: Vec<KernelS
             Vec::new()
         }
     };
+    let boot = tokio::task::spawn_blocking(console_platform::boot::boot_time).await;
+    let boot = match boot {
+        Ok(Ok(boot)) => boot.duration_since(std::time::UNIX_EPOCH).ok().map(|since| {
+            console_domain::time::Timestamp(u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
+        }),
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "the system's boot time is not known");
+            None
+        }
+        Err(_) => None,
+    };
     for record in live {
         let id = record.info.id;
         if found.iter().any(|registration| registration.kernel_session == id) {
@@ -77,6 +93,6 @@ pub async fn resume_at_start(hub: &SharedHub, registry: &Path, live: Vec<KernelS
         tracing::info!(kernel_session = %id, "the host of a live kernel session is gone: lost");
         let Some(store) = lock(hub).store() else { return };
         let Ok(permit) = store.reserve().await else { return };
-        lock(hub).lost_at_start(record, permit);
+        lock(hub).lost_at_start(record, boot, permit);
     }
 }

@@ -164,6 +164,16 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// A plan whose effects follow everything queued on the store thread before it: a request
+    /// for a host that must not overtake an earlier one still waiting for its commit (an
+    /// interrupt behind the `submit_run` of its run).
+    #[must_use]
+    pub fn after_queued_work() -> Self {
+        let mut plan = Plan::default();
+        plan.step(Step::Read(Box::new(|_| {})));
+        plan
+    }
+
     /// Whether the plan holds nothing at all.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -391,6 +401,16 @@ impl Notebook {
     #[must_use]
     pub fn live_kernels(&self) -> usize {
         self.kernels.values().filter(|entry| entry.is_live()).count()
+    }
+
+    /// The live kernel sessions this daemon serves: started by it or reconnected, not those
+    /// kept as the store records them (`Notebook::keep_stored`).
+    #[must_use]
+    pub fn served_kernels(&self) -> usize {
+        self.kernels
+            .values()
+            .filter(|entry| matches!(entry, KernelEntry::Live(kernel) if kernel.session().state().is_live()))
+            .count()
     }
 
     /// The IDs of the live kernel sessions.

@@ -88,7 +88,7 @@ fn raw_kernel_output() -> anyhow::Result<()> {
         ensure!(info.state == KernelState::Starting, "{:?}", info.state);
         ensure!(info.surface == seeded.surface);
         let ended = wait_kernel(&client, info.id, "final", KernelState::is_final)?;
-        if host_refused(&ended, "a_raw_kernel_runs_to_its_end")? {
+        if host_refused(harness, &ended, "a_raw_kernel_runs_to_its_end")? {
             return harness.stop();
         }
         ensure!(ended.state == KernelState::Ended(KernelExit::Code(3)), "{:?}", ended.state);
@@ -126,7 +126,7 @@ fn clients_go_away() -> anyhow::Result<()> {
         let running = wait_kernel(&client, info.id, "busy", |s| {
             matches!(s, KernelState::Busy(_)) || s.is_final()
         })?;
-        if host_refused(&running, "clients_that_go_away")? {
+        if host_refused(harness, &running, "clients_that_go_away")? {
             return harness.stop();
         }
         let KernelState::Busy(run) = running.state else {
@@ -177,7 +177,7 @@ fn end_and_restart() -> anyhow::Result<()> {
         let running = wait_kernel(&client, first.id, "busy", |s| {
             matches!(s, KernelState::Busy(_)) || s.is_final()
         })?;
-        if host_refused(&running, "end_and_restart")? {
+        if host_refused(harness, &running, "end_and_restart")? {
             return harness.stop();
         }
         // A Raw-level kernel's session is one run: commands are refused.
@@ -234,7 +234,7 @@ fn stop_with_kernels() -> anyhow::Result<()> {
         let running = wait_kernel(&client, info.id, "busy", |s| {
             matches!(s, KernelState::Busy(_)) || s.is_final()
         })?;
-        if host_refused(&running, "a_stop_without_force")? {
+        if host_refused(harness, &running, "a_stop_without_force")? {
             return harness.stop();
         }
         match client.stop_daemon(false) {
@@ -270,7 +270,7 @@ fn interrupt() -> anyhow::Result<()> {
         let running = wait_kernel(&client, info.id, "busy", |s| {
             matches!(s, KernelState::Busy(_)) || s.is_final()
         })?;
-        if host_refused(&running, "an_interrupt_reaches_the_running_program")? {
+        if host_refused(harness, &running, "an_interrupt_reaches_the_running_program")? {
             return harness.stop();
         }
         let KernelState::Busy(run) = running.state else {
@@ -336,13 +336,29 @@ fn first_run() -> anyhow::Result<()> {
         ensure!(!surface.kernel.is_empty(), "the surface's kernel was started");
         let kernels = kernel_sessions(&gui)?;
         ensure!(kernels.len() == 1 && kernels[0].id.to_wire() == surface.kernel, "{kernels:?}");
+        // Started, or still starting (a Full-level kernel waits for its integration): never
+        // failed. A host that cannot be started fails at once; a few seconds tell.
+        let mut kernel = kernels[0].clone();
+        wait_until(std::time::Duration::from_secs(5), || {
+            if let Ok(all) = kernel_sessions(&gui)
+                && let Some(now) = all.into_iter().find(|k| k.id == kernel.id)
+            {
+                kernel = now;
+            }
+            matches!(kernel.state, KernelState::Failed(_))
+        });
+        if host_refused(&harness, &kernel, "the_first_gui_client")? {
+            drop((cli, gui));
+            return harness.stop();
+        }
+        ensure!(!matches!(kernel.state, KernelState::Failed(_)), "{kernel:?}");
         let profiles = Request::ListProfiles(pb::ListProfiles { after: Vec::new(), limit: 0 });
         let Answer::Profiles(profiles) = call(&gui, profiles)? else { anyhow::bail!("profiles") };
         ensure!(!profiles.profiles.is_empty());
         println!(
             "first run: {} profile(s); the default kernel is {:?}",
             profiles.profiles.len(),
-            kernels[0].state
+            kernel.state
         );
         drop((cli, gui));
         harness.stop()

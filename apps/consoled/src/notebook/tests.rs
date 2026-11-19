@@ -647,7 +647,9 @@ fn interrupt_and_cancel_act_only_on_runs_in_the_right_state() {
 
     let (_, plan) = notebook.serve(&interrupt(running), at(5)).unwrap().unwrap();
     assert_eq!(commands(&plan), vec![HostCommand::Interrupt(running)]);
-    assert!(!plan.needs_store(), "an interrupt waits for nothing");
+    // Behind the work queued before it (the run's own `submit_run` may wait for its commit).
+    assert!(matches!(plan.steps().first(), Some(Step::Read(_))), "{:?}", plan.steps().len());
+    assert!(commits(&plan).is_empty(), "an interrupt changes nothing");
     assert_eq!(
         notebook.serve(&interrupt(queued), at(5)).unwrap().unwrap_err().code,
         ErrorCode::Busy
@@ -882,7 +884,7 @@ fn a_live_session_without_its_host_at_start_is_lost() {
     // What a restarted daemon loads: the record as stored, without the state machine.
     let record = notebook.live(kernel).record();
     notebook.kernels.remove(&kernel);
-    let plan = notebook.lost_at_start(record, at(9));
+    let plan = notebook.lost_at_start(record, None, at(9));
     let doc = notebook.document(document).unwrap();
     assert_eq!(doc.run(running).unwrap().status, RunStatus::Interrupted);
     assert!(doc.run(queued).is_none());
@@ -924,4 +926,114 @@ fn changes_are_taken_in_order_and_the_document_is_at_the_last_one() {
         changes.kernels.iter().any(|info| info.id == kernel && info.state == KernelState::Idle)
     );
     assert!(notebook.take_changes().is_empty(), "each change is taken once");
+}
+
+fn hello(notebook: &mut Notebook, kernel: KernelSessionId) {
+    notebook.host_event(
+        kernel,
+        1,
+        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None },
+        0,
+        at(4),
+    );
+}
+
+/// Review M1-04 round 1: a `submit_run` lost with a broken connection (the host task drops
+/// the requests of a broken connection) is handed over again when the host's status shows it
+/// does not hold the run; a host that holds it gets nothing (it would ignore a repetition).
+#[test]
+fn a_run_handed_over_before_a_broken_connection_is_handed_over_again() {
+    let (mut notebook, surface, document) = notebook(KernelLevel::Full);
+    let kernel = started(&mut notebook, surface);
+    hello(&mut notebook, kernel);
+    let (run, plan) = submit(&mut notebook, document, "cargo test");
+    let submit_run = HostCommand::SubmitRun { run, text: "cargo test".into() };
+    assert_eq!(commands(&plan), vec![submit_run.clone()]);
+    assert_eq!(notebook.live(kernel).session().state(), KernelState::Busy(run));
+
+    // The connection broke before the host read it: nothing to resend, no run held.
+    notebook.host_disconnected(kernel, at(5));
+    let lost = HostStatus { launched: true, next_seq: 2, run: None, ..fresh(kernel) };
+    let plan = notebook.host_connected(kernel, &lost, at(6));
+    assert_eq!(commands(&plan), vec![submit_run.clone()]);
+
+    // It broke again after the host took it: the host holds the run, nothing is sent.
+    notebook.host_disconnected(kernel, at(7));
+    let held = HostStatus { launched: true, next_seq: 2, run: Some(run), ..fresh(kernel) };
+    assert!(commands(&notebook.host_connected(kernel, &held, at(8))).is_empty());
+
+    // The host started it and resends that first: once handled, nothing is handed over.
+    notebook.host_disconnected(kernel, at(9));
+    let resent = HostStatus { launched: true, next_seq: 3, run: None, ..fresh(kernel) };
+    assert!(commands(&notebook.host_connected(kernel, &resent, at(10))).is_empty());
+    let plan = notebook.host_event(
+        kernel,
+        2,
+        HostEvent::RunStarted { run, at: Timestamp(11), cwd: None },
+        0,
+        at(11),
+    );
+    assert!(commands(&plan).is_empty(), "a started run is never handed over again");
+}
+
+/// Review M1-04 round 1: a session the store records as live whose host was not reconnected
+/// after the daemon's start is refused with `BUSY` until it can be reconnected; nothing is
+/// answered as done that was not done.
+#[test]
+fn a_session_not_reconnected_since_the_start_is_neither_ended_nor_restarted() {
+    let (mut notebook, surface, _document) = notebook(KernelLevel::Full);
+    let kernel = started(&mut notebook, surface);
+    hello(&mut notebook, kernel);
+    let record = notebook.live(kernel).record();
+    notebook.kernels.remove(&kernel);
+    notebook.keep_stored(record);
+
+    assert_eq!(notebook.end_kernel(kernel, at(5)).unwrap_err().code, ErrorCode::Busy);
+    let restart = notebook.restart_kernel(surface, size(), at(5));
+    assert_eq!(restart.map(|_| ()).unwrap_err().code, ErrorCode::Busy);
+    assert_eq!(notebook.kernels.len(), 1, "no successor was made");
+    assert_eq!(notebook.live_kernels(), 1);
+}
+
+/// Review M1-04 round 1: the end of a kernel is committed before the host is told to end it.
+#[test]
+fn an_end_is_recorded_before_the_host_is_told() {
+    let (mut notebook, surface, _document) = notebook(KernelLevel::Full);
+    let kernel = started(&mut notebook, surface);
+    hello(&mut notebook, kernel);
+    let plan = notebook.end_kernel(kernel, at(5)).unwrap();
+    let recorded = step_of(&plan, |w| {
+        matches!(w, Write::UpdateKernel(r) if r.info.id == kernel
+            && matches!(r.info.state, KernelState::Ending(_)))
+    })
+    .expect("the end is recorded");
+    let told = effect_step_of(&plan, |c| *c == HostCommand::Terminate).expect("told");
+    assert!(recorded < told, "commit {recorded}, terminate {told}");
+}
+
+/// Spec §10.4: a live session whose host is gone at the start ended with the system when the
+/// system booted after the session started, and with the engine otherwise.
+#[test]
+fn a_session_lost_at_start_says_whether_the_system_restarted() {
+    for (boot, reason) in [
+        (Some(Timestamp(50)), LostReason::SystemRestart),
+        (Some(Timestamp(0)), LostReason::EngineStopped),
+        (None, LostReason::HostLost),
+    ] {
+        let (mut notebook, surface, document) = notebook(KernelLevel::Full);
+        let kernel = started(&mut notebook, surface);
+        hello(&mut notebook, kernel);
+        let record = notebook.live(kernel).record();
+        assert_eq!(record.started_at, Timestamp(1));
+        notebook.kernels.remove(&kernel);
+        notebook.lost_at_start(record, boot, at(90));
+        let doc = notebook.document(document).unwrap();
+        assert!(
+            doc.cells().iter().any(|c| matches!(
+                c.kind,
+                CellKind::System(SystemNotice::SessionEnded { reason: r, .. }) if r == reason
+            )),
+            "{boot:?}: {reason:?}"
+        );
+    }
 }

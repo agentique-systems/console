@@ -32,7 +32,15 @@ pub async fn run(
             report = done.recv(), if done_open => match report {
                 Some(Done::Effects(effects)) => lock(&hub).execute(effects),
                 Some(Done::Failed(why)) => lock(&hub).store_failed(&why),
-                None => done_open = false,
+                None => {
+                    done_open = false;
+                    // The store thread ended without saying why (it panicked): unless the
+                    // daemon is stopping anyway, that is a store failure.
+                    let mut hub = lock(&hub);
+                    if hub.stop_reason().is_none() {
+                        hub.store_failed("the store thread ended");
+                    }
+                }
             },
             order = orders.recv(), if orders_open => match order {
                 Some(Order::Host { kernel, start, requests }) => {

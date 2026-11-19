@@ -4,7 +4,7 @@
 //!
 //! Every handler checks before it changes anything, so a refused request changes nothing.
 
-use console_domain::document::{CellKind, NewCell};
+use console_domain::document::{CellKind, Document, NewCell};
 use console_domain::env::EnvPath;
 use console_domain::ids::{
     CellId, DocumentId, KernelSessionId, PaneId, ProfileId, RunId, SurfaceId, ViewId, WorkspaceId,
@@ -224,22 +224,24 @@ impl Notebook {
         }
     }
 
-    fn cell_answer(&self, document: DocumentId, cell: CellId) -> Result<Answer, RemoteError> {
-        let cell = self
-            .documents
-            .get(&document)
-            .and_then(|doc| doc.cell(cell))
-            .ok_or_else(|| internal("the cell is gone"))?;
-        Ok(Answer::Cell(common_pb::Cell::from(cell)))
+    /// The answer that reports a cell after its change. Built after the change, so it never
+    /// fails the request: a change that was made is always planned (an impossible miss is
+    /// answered `INTERNAL`, with the change kept).
+    fn cell_answer(&self, document: DocumentId, cell: CellId) -> Answer {
+        match self.documents.get(&document).and_then(|doc| doc.cell(cell)) {
+            Some(cell) => Answer::Cell(common_pb::Cell::from(cell)),
+            None => Answer::Error(internal("the cell is gone").into()),
+        }
     }
 
-    fn run_answer(&self, document: DocumentId, run: RunId) -> Result<Answer, RemoteError> {
-        let run = self
-            .documents
-            .get(&document)
-            .and_then(|doc| doc.run(run))
-            .ok_or_else(|| internal("the run is gone"))?;
-        Ok(Answer::Run(common_pb::Run::try_from(run).map_err(internal)?))
+    /// The answer that reports a run after its change (see [`Notebook::cell_answer`]).
+    fn run_answer(&self, document: DocumentId, run: RunId) -> Answer {
+        let run = self.documents.get(&document).and_then(|doc| doc.run(run));
+        match run.map(common_pb::Run::try_from) {
+            Some(Ok(run)) => Answer::Run(run),
+            Some(Err(error)) => Answer::Error(internal(error).into()),
+            None => Answer::Error(internal("the run is gone").into()),
+        }
     }
 
     fn insert_cell(&mut self, insert: &pb::InsertCell) -> Served {
@@ -254,7 +256,7 @@ impl Notebook {
         let mut plan = Plan::default();
         self.change_document(&mut plan, document, |doc| doc.insert_cell(cell, after, content))
             .map_err(|e| document_error(&e))?;
-        Ok((self.cell_answer(document, cell)?, plan))
+        Ok((self.cell_answer(document, cell), plan))
     }
 
     fn edit_cell(&mut self, edit: &pb::EditCell) -> Served {
@@ -266,7 +268,7 @@ impl Notebook {
             doc.edit_cell(cell, edit.expected_revision, text)
         })
         .map_err(|e| document_error(&e))?;
-        Ok((self.cell_answer(document, cell)?, plan))
+        Ok((self.cell_answer(document, cell), plan))
     }
 
     fn move_cell(&mut self, moved: &pb::MoveCell) -> Served {
@@ -326,10 +328,12 @@ impl Notebook {
             }
             return Err(document_error(&error));
         }
-        let (text, surface) = {
-            let doc = self.documents.get(&document).ok_or_else(|| internal("no document"))?;
-            let text = doc.run(run).map(|r| r.submitted_text.clone()).unwrap_or_default();
-            (text, doc.surface())
+        // Nothing below fails: the change is made and must be planned.
+        let doc = self.documents.get(&document);
+        let text = doc.and_then(|doc| doc.run(run)).map(|r| r.submitted_text.clone());
+        let surface = doc.map(Document::surface);
+        let (Some(text), Some(surface)) = (text, surface) else {
+            return Ok((Answer::Error(internal("the run is gone").into()), plan));
         };
         let cwd: Option<EnvPath> = self.kernel(kernel).and_then(|k| k.session().cwd().cloned());
         plan.write(Write::AddHistory(NewHistoryEntry {
@@ -341,7 +345,7 @@ impl Notebook {
             submitted_at: now.wall,
         }));
         self.dispatch(kernel, &mut plan);
-        Ok((self.run_answer(document, run)?, plan))
+        Ok((self.run_answer(document, run), plan))
     }
 
     fn kernel_mut_for_queue(
@@ -382,7 +386,8 @@ impl Notebook {
             return Err(not_found("run"));
         }
         let kernel = self.executing(run).ok_or_else(|| busy("the run is not running"))?;
-        let mut plan = Plan::default();
+        // After the work queued before it: the run's `submit_run` may still be in the queue.
+        let mut plan = Plan::after_queued_work();
         plan.effect(super::Effect::Host {
             kernel,
             request: super::HostRequest::Command(console_protocol::host::HostCommand::Interrupt(
@@ -401,12 +406,20 @@ impl Notebook {
             .and_then(|doc| doc.run(run))
             .map(|run| run.kernel_session)
             .ok_or_else(|| not_found("run"))?;
-        let session =
-            self.kernel_mut_for_queue(kernel).map_err(|_| busy("the run is not queued"))?;
-        session.cancel(run).map_err(|_| busy("the run is not queued"))?;
+        // Checked first, changed after: nothing fails once something is changed.
+        let queued =
+            self.kernel(kernel).is_some_and(|k| k.session().queued().any(|queued| queued == run));
+        if !queued {
+            return Err(busy("the run is not queued"));
+        }
         let mut plan = Plan::default();
         self.change_document(&mut plan, document, |doc| doc.remove_run(run))
             .map_err(|e| document_error(&e))?;
+        if let Ok(session) = self.kernel_mut_for_queue(kernel)
+            && let Err(error) = session.cancel(run)
+        {
+            tracing::warn!(%run, %error, "a queued run was not withdrawn");
+        }
         plan.write(Write::HistoryFinished(run, RunStatus::Interrupted, now.wall));
         Ok((Answer::Done(pb::Done {}), plan))
     }
@@ -488,9 +501,14 @@ impl Notebook {
             if size.first_line >= size.lines {
                 continue;
             }
-            self.change_document(&mut plan, document, |doc| doc.remove_output(source, size.lines))
-                .map_err(|e| document_error(&e))?;
-            plan.write(Write::RemoveOutput(source, size.lines));
+            // Every target was checked above (finished, or sealed); the changes already made
+            // must be planned whatever happens to the next one, so a refusal skips its target.
+            let removed = self
+                .change_document(&mut plan, document, |doc| doc.remove_output(source, size.lines));
+            match removed {
+                Ok(()) => plan.write(Write::RemoveOutput(source, size.lines)),
+                Err(error) => tracing::warn!(?source, %error, "output that cannot be cleared"),
+            }
         }
         Ok((Answer::Done(pb::Done {}), plan))
     }
@@ -516,10 +534,13 @@ impl Notebook {
 
     // --- kernels (spec §3.10) ---------------------------------------------------------------
 
-    fn kernel_answer(
-        info: &console_domain::kernel::KernelSessionInfo,
-    ) -> Result<Answer, RemoteError> {
-        Ok(Answer::KernelSession(common_pb::KernelSessionInfo::try_from(info).map_err(internal)?))
+    /// The answer that reports a kernel session after its change (see
+    /// [`Notebook::cell_answer`]).
+    fn kernel_answer(info: &console_domain::kernel::KernelSessionInfo) -> Answer {
+        match common_pb::KernelSessionInfo::try_from(info) {
+            Ok(info) => Answer::KernelSession(info),
+            Err(error) => Answer::Error(internal(error).into()),
+        }
     }
 
     fn start_kernel_request(&mut self, start: &pb::StartKernel, now: Now) -> Served {
@@ -527,14 +548,14 @@ impl Notebook {
         let cwd = optional_path(start.cwd.clone()).map_err(malformed)?;
         let size = size(start.size.as_ref(), self.tunables.default_size);
         let (info, plan) = self.start_kernel(surface, size, cwd, now)?;
-        Ok((Self::kernel_answer(&info)?, plan))
+        Ok((Self::kernel_answer(&info), plan))
     }
 
     fn restart_kernel_request(&mut self, restart: &pb::RestartKernel, now: Now) -> Served {
         let surface: SurfaceId = parse("surface", &restart.surface)?;
         let size = size(restart.size.as_ref(), self.tunables.default_size);
         let (info, plan) = self.restart_kernel(surface, size, now)?;
-        Ok((Self::kernel_answer(&info)?, plan))
+        Ok((Self::kernel_answer(&info), plan))
     }
 
     fn end_kernel_request(&mut self, end: &pb::EndKernel, now: Now) -> Served {

@@ -1028,6 +1028,22 @@ impl<'s> Txn<'s> {
         self.atomically(|txn| history::prune(&txn.tx, max_entries, max_bytes))
     }
 
+    /// Records the operation ID of a mutating request with its answer, in the transaction
+    /// that makes the request's change durable (spec §7.5, [`crate::operations`]). An ID that
+    /// is recorded already is refused.
+    pub fn remember_operation(
+        &mut self,
+        record: &crate::OperationRecord,
+    ) -> Result<(), StoreError> {
+        self.atomically(|txn| crate::operations::remember(&txn.tx, record))
+    }
+
+    /// Forgets the operations answered before `before` (the end of the idempotency window).
+    /// Returns how many.
+    pub fn prune_operations(&mut self, before: Timestamp) -> Result<u64, StoreError> {
+        self.atomically(|txn| crate::operations::prune(&txn.tx, before))
+    }
+
     /// Records a run's final status at `at`. Changes nothing when the history no longer holds
     /// the run.
     pub fn history_finished(

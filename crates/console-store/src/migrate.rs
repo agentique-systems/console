@@ -44,7 +44,7 @@ pub struct Migration {
 ///   with its surface, workspace, working directory, times, and outcome, bounded in size.
 pub const MIGRATIONS: &[Migration] = &[
     Migration { version: 1, name: "notebook_store", sql: include_str!("schema_v1.sql") },
-    Migration { version: 2, name: "command_history", sql: include_str!("schema_v2.sql") },
+    Migration { version: 2, name: "history_and_operations", sql: include_str!("schema_v2.sql") },
 ];
 
 /// What [`migrate`] did.

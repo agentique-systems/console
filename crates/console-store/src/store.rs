@@ -318,6 +318,15 @@ impl Store {
         history::query(&self.conn, query)
     }
 
+    /// The operations answered at `since` or later, oldest first: what a daemon that starts
+    /// remembers of the idempotency window (spec §7.5, [`crate::operations`]).
+    pub fn operations(
+        &self,
+        since: console_domain::time::Timestamp,
+    ) -> Result<Vec<crate::OperationRecord>, StoreError> {
+        crate::operations::load(&self.conn, since)
+    }
+
     /// The history entry of `run`, if the history still holds it.
     pub fn history_entry(&self, run: RunId) -> Result<Option<HistoryEntry>, StoreError> {
         history::entry(&self.conn, run)
