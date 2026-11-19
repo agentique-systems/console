@@ -81,6 +81,10 @@ pub(crate) struct Csi {
     pub(crate) marker: Option<u8>,
     /// The digits before the first `;` or `:`, saturating at `u16::MAX` as both libraries do.
     pub(crate) first: u16,
+    /// The digits between the first and the second separator, saturating.
+    pub(crate) second: u16,
+    /// Mode 9001 (win32-input-mode) came among the parameters.
+    pub(crate) win32_input: bool,
     /// Parameters as libghostty-vt counts them: every separator ends one, and digits after the
     /// last separator make one more.
     pub(crate) count: u8,
@@ -153,13 +157,31 @@ impl Csi {
         (self.three_before_forty && allowed_before) || (self.three_after_forty && after_forty)
     }
 
-    /// Ends the parameter being read: notes modes 3 and 40.
+    /// The xterm `modifyOtherKeys` level this sequence sets (XTMODKEYS `CSI > 4 ; Pv m`, and
+    /// `CSI > 4 n`, which disables it), or `None` when it is not about `modifyOtherKeys`. A
+    /// missing value and `CSI > m` (every resource) set the initial value 0 (xterm ctlseqs,
+    /// "XTMODKEYS" and "XTMODKEYS disable").
+    pub(crate) fn modify_other_keys(&self) -> Option<u16> {
+        if self.marker != Some(b'>') || self.ignored || self.intermediate || self.colon {
+            return None;
+        }
+        match (self.last, self.count, self.first) {
+            (b'm', 0, _) => Some(0),
+            (b'm', 1, 4) => Some(0),
+            (b'm', _, 4) => Some(self.second),
+            (b'n', 1.., 4) => Some(0),
+            _ => None,
+        }
+    }
+
+    /// Ends the parameter being read: notes modes 3, 40, and 9001.
     #[inline]
     fn end_parameter(&mut self) {
         match self.value {
             40 => self.forty = true,
             3 if self.forty => self.three_after_forty = true,
             3 => self.three_before_forty = true,
+            9001 => self.win32_input = true,
             _ => {}
         }
         self.value = 0;
@@ -174,6 +196,8 @@ impl Csi {
                 let digit = u16::from(byte - b'0');
                 if !self.separated {
                     self.first = self.first.saturating_mul(10).saturating_add(digit);
+                } else if self.count == 1 {
+                    self.second = self.second.saturating_mul(10).saturating_add(digit);
                 }
                 self.value = self.value.saturating_mul(10).saturating_add(digit);
                 self.digits = true;

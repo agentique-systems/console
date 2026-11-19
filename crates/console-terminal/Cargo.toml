@@ -8,6 +8,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+# The input events the key encoder takes (spec §5.5, contract C-2.0).
+console-domain = { workspace = true }
 thiserror = { workspace = true }
 memchr = { workspace = true }
 # Reads the packed cell layout from libghostty-vt's type manifest (`ghostty_type_json`).

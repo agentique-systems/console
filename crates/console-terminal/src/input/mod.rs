@@ -1,0 +1,155 @@
+//! The key encoder: input events into the bytes a program reads, with the terminal's current
+//! modes (spec §5.5, §4.6, §12.2; ADR-105).
+//!
+//! The session host is the only component that knows the modes at the moment input is written,
+//! so it encodes: clients send [`console_domain::input`] events with full information and never
+//! bytes. Every function here is pure; the modes are the emulator's ([`crate::Emulator::modes`]),
+//! never a copy kept elsewhere.
+//!
+//! - [`encode_key`]: legacy xterm keys, application cursor and keypad modes, xterm
+//!   `modifyOtherKeys`, the kitty keyboard protocol, and ConPTY win32-input-mode records.
+//! - [`encode_text`]: text committed by an input method.
+//! - [`encode_mouse`]: X10, normal, button-event, and any-event tracking with X10, UTF-8 (1005),
+//!   and SGR (1006) coordinates; the wheel as cursor keys on the alternate screen (1007).
+//! - [`encode_focus`]: focus-in and focus-out reports (1004).
+//! - [`Paste`]: sanitising and bracketed paste (2004) over the parts of one paste.
+//!
+//! The encoders are written from the protocol documents, not from other terminals' code: xterm
+//! control sequences (<https://invisible-island.net/xterm/ctlseqs/ctlseqs.html>) and the xterm
+//! "modified keys" tables (<https://invisible-island.net/xterm/modified-keys.html>), the kitty
+//! keyboard protocol (<https://sw.kovidgoyal.net/kitty/keyboard-protocol/>), the ConPTY
+//! win32-input-mode specification in the microsoft/terminal repository
+//! (`doc/specs/#4999 - Improved keyboard handling in Conpty.md`), and Microsoft Learn
+//! ("KEY_EVENT_RECORD structure", "Virtual-Key Codes", "Keyboard Input" scan codes). Each module
+//! names the sections it implements.
+//!
+//! # Mode precedence for keys (ADR-105)
+//!
+//! 1. **Kitty keyboard protocol**, once the program pushed the disambiguate or report-all-keys
+//!    flag: plain bytes in every case, also when the console host asked for win32-input-mode
+//!    (the pinned ConPTY passes them through to the program that asked for them).
+//! 2. **win32-input-mode** ([`Modes::win32_input`](crate::Modes::win32_input)), when the console
+//!    host asked for it: one `CSI Vk ; Sc ; Uc ; Kd ; Cs ; Rc _` record per press, repeat, and
+//!    release, built from the event (see "win32-input-mode records" below).
+//! 3. **Kitty event types alone**, for the keys with a CSI form.
+//! 4. **modifyOtherKeys** level 1 or 2, for the keys xterm calls "other" keys.
+//! 5. **Legacy** xterm PC-style encoding, with application cursor and keypad modes.
+//!
+//! # Resolved protocol ambiguities
+//!
+//! Where the documents leave a choice, or disagree, the encoder does the following. The tests
+//! in `tests/encode/` pin each point.
+//!
+//! **Legacy**
+//! 1. Backspace is DEL (0x7f) and Control+Backspace is 0x08 (kitty "C0 controls" table);
+//!    xterm's own default is BS.
+//! 2. Control+Shift+letter is the same C0 byte as Control+letter (xterm). kitty's own legacy
+//!    mode would send `CSI u`.
+//! 3. Super with a character key, Enter, Tab, Backspace, Escape, or Space has no legacy
+//!    encoding and sends nothing. Cursor, editing, and function keys carry Super as modifier
+//!    parameter 9 and up.
+//! 4. F13 to F20 use the VT220 numbers (`CSI 25 ~` … `CSI 34 ~`); F21 to F35 send nothing
+//!    outside the kitty protocol. Menu is `CSI 29 ~`.
+//! 5. Application keypad uses the VT220 finals (`SS3 p` … `SS3 y`, `SS3 M`, …). Num Lock
+//!    engaged overrides application mode, as xterm documents. A keypad key with Shift,
+//!    Control, Alt, or Super is encoded as the equivalent main-block key.
+//!
+//! **modifyOtherKeys**
+//! 6. The per-key behaviour follows xterm's published US PC-105 table. Two cells differ:
+//!    Shift+Tab at level 1 is `CSI Z` (ctlseqs says level 2 changes it), and Backspace reports
+//!    code 127 because this encoder's Backspace is DEL. At level 2 Shift alone is reported only
+//!    for keys `@` to `~` (Shift+a is `CSI 27;2;65~`; Shift+2 is a plain `@`), as the table
+//!    shows. Super counts like Alt. Level 3 and above are treated as 2.
+//!
+//! **Kitty keyboard protocol**
+//! 7. Enter, Tab, and Backspace keep their legacy byte only when no modifier is held (locks
+//!    do not count); with a modifier they are `CSI 13/9/127 ; m u`. They have no release event
+//!    unless all keys are reported.
+//! 8. Flags without disambiguate or report-all-keys leave the encoding to the other modes.
+//!    Report-event-types alone adds `:2` and `:3` only to keys with a CSI form.
+//! 9. With disambiguate or report-all-keys, cursor keys and F1 to F4 always use `CSI`, never
+//!    `SS3`, F3 is `CSI 13 ~`, keypad Begin is `CSI E`, and application keypad mode is ignored.
+//! 10. Lock modifiers are reported for keys that produce no text, and for every key once all
+//!     keys are reported. Caps Lock and Num Lock count as modifier keys (reported only when all
+//!     keys are); Scroll Lock is an ordinary functional key.
+//! 11. Associated text is reported for presses and repeats only, never with Control, Alt, or
+//!     Super held. The shifted alternate is the event's single-character text when Shift is
+//!     held (or the upper case of a letter); the base-layout alternate comes from the physical
+//!     key, only when it differs from the key.
+//!
+//! **AltGr**
+//! 12. A key event with [`Modifiers::ALT_GRAPH`](console_domain::input::Modifiers::ALT_GRAPH)
+//!     and text is that text: Control and Alt are not encoded (spec §8.4: AltGr produces
+//!     characters). The text is plain UTF-8 and its release is silent, except under
+//!     win32-input-mode, where the key is a record carrying the text (so that console programs
+//!     see the key of the user's layout, ADR-105), and kitty report-all-keys, which forbids
+//!     plain text: the key is reported without Control and Alt, with the text in the
+//!     associated-text field when that flag is set. Alt is always Meta otherwise; a client
+//!     whose Option key composes a character (macOS) reports it as AltGr.
+//!
+//! **win32-input-mode records**
+//! 13. The contract carries no Windows key codes, so the record is derived (Microsoft Learn,
+//!     "Virtual-Key Codes", and the keyboard scan code set 1): the virtual key of a letter or
+//!     digit is that character's code; of another character key, the code the US layout gives
+//!     the physical key; of a named key, its fixed code. The scan code comes from the physical
+//!     key (USB HID usage), or for a character key without one from the US layout. `Uc` is the
+//!     key's text, or with Control the control character Windows produces (letters and
+//!     `[ \ ]`; Space stays a space). `Cs` carries the modifier sides, AltGr as left Control
+//!     plus right Alt, the lock states, and `ENHANCED_KEY` for the keys Windows marks.
+//!     Modifier keys are not keys of their own in the contract, so no records are sent for
+//!     them. A key the record cannot describe (Super held, no virtual key and no character, or
+//!     text of more than one UTF-16 unit) falls through to the next mode.
+//!
+//! **Paste**
+//! 14. Every C0 and C1 control and DEL is removed from pasted text except tab and line breaks;
+//!     with ESC and CSI gone, no bracketed-paste end marker can remain (spec §12.2). The
+//!     setting that would keep other controls is not offered: no client can choose it. An
+//!     empty paste sends no empty bracket.
+//!
+//! **Mouse**
+//! 15. Alt is the protocol's "Meta" (8). Motion with no button reports button value 3. Without
+//!     SGR a release reports 3; X10 coordinates are clamped to 223 and UTF-8 ones to 2015, the
+//!     limits ctlseqs gives. The caller reports motion once per cell.
+//! 16. With mouse tracking off, on the alternate screen, and with alternate scroll (1007) set,
+//!     a wheel step up or down is a press and release of the Up or Down key.
+
+mod key;
+mod kitty;
+mod legacy;
+mod mok;
+mod mouse;
+mod paste;
+mod physical;
+mod win32;
+
+pub use key::encode_key;
+pub use mouse::{encode_focus, encode_mouse};
+pub use paste::{PASTE_END, PASTE_START, Paste};
+
+/// Kitty keyboard protocol progressive-enhancement flags (kitty keyboard protocol,
+/// "Progressive enhancement"), as [`Modes::kitty_keyboard`](crate::Modes::kitty_keyboard)
+/// holds them.
+pub mod kitty_flags {
+    /// `0b1`: disambiguate escape codes.
+    pub const DISAMBIGUATE: u8 = 0b1;
+    /// `0b10`: report event types (repeat and release).
+    pub const REPORT_EVENT_TYPES: u8 = 0b10;
+    /// `0b100`: report alternate keys (shifted key and base-layout key).
+    pub const REPORT_ALTERNATE_KEYS: u8 = 0b100;
+    /// `0b1000`: report all keys as escape codes.
+    pub const REPORT_ALL_KEYS: u8 = 0b1000;
+    /// `0b10000`: report associated text. Defined only together with [`REPORT_ALL_KEYS`].
+    pub const REPORT_TEXT: u8 = 0b1_0000;
+}
+
+/// Appends text committed by an input method (spec §8.4) and returns true, or returns false
+/// when nothing is left of it. The text is plain UTF-8 in every mode, also under
+/// win32-input-mode (the console host turns it into key records itself, ADR-105); control
+/// characters, which committed text never contains (`InputEvent::validate`), are dropped.
+pub fn encode_text(text: &str, out: &mut Vec<u8>) -> bool {
+    let start = out.len();
+    for c in text.chars().filter(|c| !c.is_control()) {
+        key::push_char(out, c);
+    }
+    out.len() > start
+}
