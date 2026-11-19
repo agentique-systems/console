@@ -46,7 +46,7 @@ impl InputEncoder {
                 input::encode_key(key, modes, &mut out);
             }
             InputEvent::Text(text) => {
-                input::encode_text(text, &mut out);
+                input::encode_text(text, modes, &mut out);
             }
             InputEvent::Paste(part) => self.paste.part(part, modes, &mut out),
             InputEvent::Mouse(mouse) => {
@@ -151,8 +151,10 @@ mod tests {
         assert_eq!(send(&emulator, &release(ctrl_c.clone())), b"\x1b[99;5:3u");
         emulator.feed_all(b"\x1b[<2u");
         assert_eq!(send(&emulator, &ctrl_c), b"\x03");
-        // Committed text is plain UTF-8 in every mode.
+        // Committed text is plain UTF-8, unless the program asked for all keys with their text.
         assert_eq!(send(&emulator, &InputEvent::Text("日本".into())), "日本".as_bytes());
+        emulator.feed_all(b"\x1b[>24u");
+        assert_eq!(send(&emulator, &InputEvent::Text("日本".into())), b"\x1b[0;;26085:26412u");
     }
 
     #[test]

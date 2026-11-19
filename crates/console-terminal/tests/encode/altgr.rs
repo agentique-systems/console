@@ -23,7 +23,7 @@ fn samples() -> [(char, &'static str, u16, u16, u16); 3] {
 }
 
 /// Every keyboard mode in which AltGr text is written as plain UTF-8: all but win32-input-mode
-/// and kitty report-all-keys.
+/// and kitty report-all-keys with report-associated-text.
 fn plain_text_modes() -> Vec<Modes> {
     let base = Modes::default();
     let mut modes = vec![
@@ -40,6 +40,8 @@ fn plain_text_modes() -> Vec<Modes> {
         DISAMBIGUATE | REPORT_EVENT_TYPES,
         DISAMBIGUATE | REPORT_ALTERNATE_KEYS,
         DISAMBIGUATE | REPORT_EVENT_TYPES | REPORT_ALTERNATE_KEYS | REPORT_TEXT,
+        REPORT_ALL_KEYS,
+        REPORT_ALL_KEYS | REPORT_EVENT_TYPES | REPORT_ALTERNATE_KEYS,
     ] {
         modes.push(Modes { kitty_keyboard, ..base });
         modes.push(Modes { kitty_keyboard, modify_other_keys: 2, ..base });
@@ -91,8 +93,9 @@ fn alt_gr_under_win32_input_mode_is_a_record_of_the_users_key() {
 #[test]
 fn alt_gr_in_kitty_report_all_keys_mode() {
     // kitty, "Report all keys as escape codes": "text will not be sent, instead only key
-    // events are sent". The key is reported without the Control and Alt bits; the text is in
-    // the associated-text field when that flag is set ("Text as code points").
+    // events are sent". With the text field ("Text as code points") the key is reported
+    // without the Control and Alt bits and the text is in the associated-text field. Without
+    // it the program could not learn the character, so the text stays plain.
     let all_keys = Modes { kitty_keyboard: REPORT_ALL_KEYS, ..Modes::default() };
     let with_text = Modes { kitty_keyboard: REPORT_ALL_KEYS | REPORT_TEXT, ..Modes::default() };
     let everything = Modes { kitty_keyboard: 0b1_1111, ..Modes::default() };
@@ -104,7 +107,8 @@ fn alt_gr_in_kitty_report_all_keys_mode() {
     for with_ctrl_alt in [false, true] {
         for (base, text, key_only, key_and_text) in expected {
             let event = alt_gr(base, text, NONE, with_ctrl_alt);
-            check_str(&event, &all_keys, key_only);
+            check_str(&event, &all_keys, text);
+            check(&event.clone().with_kind(KeyAction::Release), &all_keys, None);
             check_str(&event, &with_text, key_and_text);
             check_str(&event, &everything, key_and_text);
             // Also under win32-input-mode: the program pushed the flags.

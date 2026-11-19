@@ -8,7 +8,8 @@
 //!
 //! - [`encode_key`]: legacy xterm keys, application cursor and keypad modes, xterm
 //!   `modifyOtherKeys`, the kitty keyboard protocol, and ConPTY win32-input-mode records.
-//! - [`encode_text`]: text committed by an input method.
+//! - [`encode_text`]: text committed by an input method: plain UTF-8, or a kitty key event
+//!   without a key when the program asked for all keys with their text.
 //! - [`encode_mouse`]: X10, normal, button-event, and any-event tracking with X10, UTF-8 (1005),
 //!   and SGR (1006) coordinates; the wheel as cursor keys on the alternate screen (1007).
 //! - [`encode_focus`]: focus-in and focus-out reports (1004).
@@ -82,10 +83,12 @@
 //!     and text is that text: Control and Alt are not encoded (spec §8.4: AltGr produces
 //!     characters). The text is plain UTF-8 and its release is silent, except under
 //!     win32-input-mode, where the key is a record carrying the text (so that console programs
-//!     see the key of the user's layout, ADR-105), and kitty report-all-keys, which forbids
-//!     plain text: the key is reported without Control and Alt, with the text in the
-//!     associated-text field when that flag is set. Alt is always Meta otherwise; a client
-//!     whose Option key composes a character (macOS) reports it as AltGr.
+//!     see the key of the user's layout, ADR-105), and kitty report-all-keys together with
+//!     report-associated-text: the key is reported without Control and Alt, with the text in
+//!     the associated-text field. With report-all-keys alone the text stays plain, although
+//!     the protocol asks for key events only: a program without the text field could not learn
+//!     the character. Alt is always Meta otherwise; a client whose Option key composes a
+//!     character (macOS) reports it as AltGr.
 //!
 //! **win32-input-mode records**
 //! 13. The contract carries no Windows key codes, so the record is derived (Microsoft Learn,
@@ -143,13 +146,31 @@ pub mod kitty_flags {
 }
 
 /// Appends text committed by an input method (spec §8.4) and returns true, or returns false
-/// when nothing is left of it. The text is plain UTF-8 in every mode, also under
-/// win32-input-mode (the console host turns it into key records itself, ADR-105); control
-/// characters, which committed text never contains (`InputEvent::validate`), are dropped.
-pub fn encode_text(text: &str, out: &mut Vec<u8>) -> bool {
-    let start = out.len();
-    for c in text.chars().filter(|c| !c.is_control()) {
-        key::push_char(out, c);
+/// when nothing is left of it. Control characters, which committed text never contains
+/// (`InputEvent::validate`), are dropped.
+///
+/// The text is plain UTF-8, also under win32-input-mode (the console host turns it into key
+/// records itself, ADR-105), except when the program asked the kitty keyboard protocol for all
+/// keys with their text ([`kitty_flags::REPORT_ALL_KEYS`] and [`kitty_flags::REPORT_TEXT`]):
+/// then it is one key event without a key, `CSI 0 ; ; cp:cp:… u` (kitty, "Text as code
+/// points": "The key is 0 as it is not a key").
+pub fn encode_text(text: &str, modes: &crate::Modes, out: &mut Vec<u8>) -> bool {
+    let mut chars = text.chars().filter(|c| !c.is_control()).peekable();
+    if chars.peek().is_none() {
+        return false;
     }
-    out.len() > start
+    let text_field = kitty_flags::REPORT_ALL_KEYS | kitty_flags::REPORT_TEXT;
+    if modes.kitty_keyboard & text_field == text_field {
+        out.extend_from_slice(b"\x1b[0;;");
+        for (index, c) in chars.enumerate() {
+            if index != 0 {
+                out.push(b':');
+            }
+            key::push_num(out, u32::from(c));
+        }
+        out.push(b'u');
+    } else {
+        chars.for_each(|c| key::push_char(out, c));
+    }
+    true
 }

@@ -294,7 +294,7 @@ mod conpty {
         // Committed text and a bracketed paste are plain bytes (ADR-105).
         let from = keyboard.len();
         let mut text = Vec::new();
-        encode_text("日本", &mut text);
+        encode_text("日本", &keyboard.modes(), &mut text);
         keyboard.write(&text);
         let read = vt_read(&keyboard, from, text.len());
         if read != text {
@@ -358,7 +358,7 @@ mod posix {
     /// Types `<<END>>` and returns what the fixture read before it.
     fn read_all(mut keyboard: Keyboard) -> Vec<u8> {
         let mut end = Vec::new();
-        encode_text("<<END>>", &mut end);
+        encode_text("<<END>>", &keyboard.modes(), &mut end);
         keyboard.write(&end);
         let read = keyboard.session.out.report("IN");
         keyboard.end();

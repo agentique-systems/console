@@ -6,6 +6,7 @@
 
 use console_domain::input::{Key, Modifiers, NamedKey};
 use console_terminal::Modes;
+use console_terminal::input::encode_text;
 use console_terminal::input::kitty_flags::{
     DISAMBIGUATE, REPORT_ALL_KEYS, REPORT_ALTERNATE_KEYS, REPORT_EVENT_TYPES, REPORT_TEXT,
 };
@@ -582,6 +583,28 @@ fn kitty_takes_precedence_over_modify_other_keys() {
     check_str(&ch('a', C), &events_only, "\x1b[27;5;97~");
     check_str(&release(press(UP, NONE)), &events_only, "\x1b[1;1:3A");
     check(&release(ch('a', C)), &events_only, None);
+}
+
+#[test]
+fn committed_text_is_a_key_event_without_a_key_when_all_keys_report_their_text() {
+    // "Text as code points": "alt+a -> CSI 0 ; ; 229 u # The key is 0 as it is not a key".
+    // Text an input method committed has no key.
+    let mut out = Vec::new();
+    assert!(encode_text("日本", &flags(REPORT_ALL_KEYS | REPORT_TEXT), &mut out));
+    assert_eq!(out, b"\x1b[0;;26085:26412u");
+    let mut out = Vec::new();
+    assert!(encode_text("é", &flags(0b1_1111), &mut out));
+    assert_eq!(out, b"\x1b[0;;233u");
+    // Every other combination of flags leaves it plain text.
+    for kitty_flags in [0, DISAMBIGUATE, REPORT_ALL_KEYS, DISAMBIGUATE | REPORT_TEXT, 0b0111] {
+        let mut out = Vec::new();
+        assert!(encode_text("é", &flags(kitty_flags), &mut out));
+        assert_eq!(out, "é".as_bytes(), "flags {kitty_flags:#b}");
+    }
+    // Nothing is left of text that is only controls.
+    let mut out = Vec::new();
+    assert!(!encode_text("\u{7}", &flags(REPORT_ALL_KEYS | REPORT_TEXT), &mut out));
+    assert!(out.is_empty());
 }
 
 #[test]

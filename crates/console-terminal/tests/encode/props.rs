@@ -3,7 +3,9 @@
 use console_domain::input::{
     Key, KeyAction, KeyEvent, Modifiers, MouseAction, MouseButton, MouseEvent, NamedKey, PastePart,
 };
-use console_terminal::input::kitty_flags::{DISAMBIGUATE, REPORT_ALL_KEYS, REPORT_EVENT_TYPES};
+use console_terminal::input::kitty_flags::{
+    DISAMBIGUATE, REPORT_ALL_KEYS, REPORT_EVENT_TYPES, REPORT_TEXT,
+};
 use console_terminal::input::{
     PASTE_END, PASTE_START, Paste, encode_focus, encode_key, encode_mouse, encode_text,
 };
@@ -348,7 +350,8 @@ proptest! {
     }
 
     /// An AltGr event with text sends exactly the text in every mode except kitty
-    /// report-all-keys and win32-input-mode, and never a Control or Alt modifier (§8.4).
+    /// report-all-keys with its text and win32-input-mode, and never a Control or Alt modifier
+    /// (§8.4).
     #[test]
     fn alt_gr_text_is_never_mangled(
         base in "[a-z0-9]",
@@ -374,7 +377,8 @@ proptest! {
         };
         let out = String::from_utf8(encode(&event, &modes).unwrap()).unwrap();
         let single_unit = text.encode_utf16().count() == 1;
-        if modes.kitty_keyboard & REPORT_ALL_KEYS != 0 {
+        let text_field = REPORT_ALL_KEYS | REPORT_TEXT;
+        if modes.kitty_keyboard & text_field == text_field {
             // `CSI key[:alternates] [; modifiers[:event]] [; text] u` with at most Shift.
             prop_assert!(out.starts_with("\x1b[") && out.ends_with('u'), "{:?}", out);
             let fields: Vec<&str> = out[2..out.len() - 1].split(';').collect();
@@ -392,14 +396,27 @@ proptest! {
         }
     }
 
-    /// Committed text is the text, controls dropped, in every mode.
+    /// Committed text is the text, controls dropped, in every mode but kitty report-all-keys
+    /// with its text, where it is the code points of a key event without a key.
     #[test]
-    fn committed_text_is_plain(text in prop::collection::vec(any_char(), 0..8)) {
+    fn committed_text_is_plain_or_code_points(
+        text in prop::collection::vec(any_char(), 0..8),
+        modes in modes(),
+    ) {
         let text: String = text.into_iter().collect();
         let mut out = Vec::new();
-        let wrote = encode_text(&text, &mut out);
-        let expected: String = text.chars().filter(|c| !c.is_control()).collect();
-        prop_assert_eq!(wrote, !expected.is_empty());
+        let wrote = encode_text(&text, &modes, &mut out);
+        let kept: Vec<char> = text.chars().filter(|c| !c.is_control()).collect();
+        prop_assert_eq!(wrote, !kept.is_empty());
+        let text_field = REPORT_ALL_KEYS | REPORT_TEXT;
+        let expected = if kept.is_empty() {
+            String::new()
+        } else if modes.kitty_keyboard & text_field == text_field {
+            let points: Vec<String> = kept.iter().map(|c| u32::from(*c).to_string()).collect();
+            format!("\x1b[0;;{}u", points.join(":"))
+        } else {
+            kept.into_iter().collect()
+        };
         prop_assert_eq!(String::from_utf8(out).unwrap(), expected);
     }
 }

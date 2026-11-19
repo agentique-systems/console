@@ -3,7 +3,7 @@
 
 use console_domain::input::{self as domain, KeyAction, KeyEvent, NamedKey};
 
-use super::kitty_flags::{DISAMBIGUATE, REPORT_ALL_KEYS};
+use super::kitty_flags::{DISAMBIGUATE, REPORT_ALL_KEYS, REPORT_TEXT};
 use super::{kitty, legacy, mok, physical, win32};
 use crate::screen::Modes;
 
@@ -26,8 +26,11 @@ pub fn encode_key(event: &KeyEvent, modes: &Modes, out: &mut Vec<u8>) -> bool {
         record.write(out);
         return true;
     }
+    // AltGr text is plain text unless the program asked for all keys with their text: without
+    // the text field it could not learn the character.
+    let text_field = REPORT_ALL_KEYS | REPORT_TEXT;
     if let Some(text) = resolved.composed_text
-        && flags & REPORT_ALL_KEYS == 0
+        && flags & text_field != text_field
     {
         if resolved.kind == KeyAction::Release {
             return false;
