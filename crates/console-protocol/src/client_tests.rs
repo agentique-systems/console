@@ -225,8 +225,15 @@ fn sequenced_ids_are_for_high_rate_requests_from_2_1() {
     let next = SequencedId { counter: 8, ..id };
     assert_eq!(id.as_operation_id(), id.as_operation_id());
     assert_ne!(id.as_operation_id(), next.as_operation_id());
-    let other = SequencedId { stream: StreamId::new(), ..id };
-    assert_ne!(id.as_operation_id(), other.as_operation_id());
+    // Streams created in the same millisecond share the first half of their IDs.
+    let mut derived = std::collections::HashSet::new();
+    for _ in 0..1_000 {
+        let stream = StreamId::new();
+        for counter in 1..=3 {
+            let id = SequencedId { stream, counter }.as_operation_id();
+            assert!(derived.insert(id), "{id:?} derived twice");
+        }
+    }
 }
 
 #[test]

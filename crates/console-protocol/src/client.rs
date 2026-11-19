@@ -138,13 +138,17 @@ impl SequencedId {
     pub const WIRE_LEN: usize = 24;
 
     /// The plain operation ID this request carries to a 2.0 daemon, which does not know
-    /// sequences: derived from the stream and the counter, so that a repeat carries the same one
-    /// and stays idempotent (the first half of the stream ID, then the counter).
+    /// sequences: the stream ID with the counter XORed into its last 8 bytes. A repeat carries
+    /// the same one and stays idempotent; another counter of the stream gives another ID, and
+    /// another stream almost surely does too, because those bytes are the random part of the
+    /// stream's UUIDv7 (the first 8 hold its millisecond, which streams created together
+    /// share).
     #[must_use]
     pub fn as_operation_id(self) -> OperationId {
-        let mut bytes = [0u8; 16];
-        bytes[..8].copy_from_slice(&self.stream.0[..8]);
-        bytes[8..].copy_from_slice(&self.counter.to_be_bytes());
+        let mut bytes = self.stream.0;
+        for (byte, counter) in bytes[8..].iter_mut().zip(self.counter.to_be_bytes()) {
+            *byte ^= counter;
+        }
         OperationId(bytes)
     }
 }
