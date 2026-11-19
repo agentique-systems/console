@@ -259,7 +259,7 @@ pub fn start_run(store: &mut Store, notebook: &mut Notebook, text: &str) -> RunI
 
     assert_eq!(notebook.kernel.dispatch(), Some(run));
     let number = notebook.kernel.run_started(run).unwrap();
-    let started = notebook.document.start_run(run, number, Timestamp(10), None, true).unwrap();
+    let started = notebook.document.start_run(run, number, Timestamp(10), None, true, 0).unwrap();
     let mut txn = store.begin().unwrap();
     txn.apply_delta(&started).unwrap();
     txn.update_kernel_session(&record(&notebook.kernel)).unwrap();
@@ -289,7 +289,7 @@ pub fn line(stream: u64, index: u64) -> LogicalLine {
     } else {
         StyledText::plain(text).unwrap()
     };
-    LogicalLine { text: styled, cells, continues: index % 7 == 3 }
+    LogicalLine::segment(styled, cells, index % 7 == 3)
 }
 
 /// Appends lines `range` of `stream` to `source` and publishes them, with the document's

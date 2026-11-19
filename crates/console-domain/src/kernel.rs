@@ -21,7 +21,7 @@
 //! Attaching and detaching clients are deliberately not events: presentation never changes a
 //! kernel session (spec P-03, §3.10 invariant).
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 use crate::env::{EnvPath, ExecEnv, PathError};
 use crate::ids::{KernelSessionId, ProfileId, RunId, SurfaceId};
@@ -339,6 +339,9 @@ pub enum KernelError {
     /// A restart must use a new kernel session ID (spec §2.4).
     #[error("a restarted kernel needs a new kernel session id")]
     ReusedId,
+    /// The stored parts of a kernel session disagree ([`KernelSession::restore`]).
+    #[error("inconsistent kernel session record: {0}")]
+    Inconsistent(&'static str),
 }
 
 /// The daemon's record of one kernel session (spec §2.1 "Kernel session", §6.6).
@@ -399,6 +402,102 @@ impl KernelSession {
             current_started: false,
             ready: false,
             queue: VecDeque::new(),
+        })
+    }
+
+    /// Rebuilds the daemon's record of a kernel session from what its store kept, after a daemon
+    /// restart or a reboot (spec §10.4): `info` as stored (state, level in effect, size, last
+    /// working directory), the runs that started (`runs_started`, the last execution number
+    /// handed out), whether the run in progress (`info.state.run()`) reported its start (its
+    /// run record is no longer queued), and the queued runs in submission order.
+    ///
+    /// None of the rules for a new session apply ([`KernelSession::new`] starts in `Starting` at
+    /// the requested level, with no runs): state, level, counts, and queue are taken as stored,
+    /// and the launch spec is not checked again, so a session started under earlier rules is
+    /// restored as it ran ([`KernelSession::restart`] checks the launch spec of its successor).
+    /// Restoring a live session never contacts or changes a kernel; the daemon then applies what
+    /// its host reports, or `Lost` when the host is gone (spec §6.6), whose [`Termination`]
+    /// lists the run in progress and the queued runs.
+    ///
+    /// Only the agreement of the parts is checked ([`KernelError::Inconsistent`] otherwise): the
+    /// level is the requested one or a fallback below it (Raw exactly when requested), and the
+    /// requested one while `Starting`; a final session has no queue; a queued run appears once
+    /// and is not the run in progress; a Raw-level kernel has at most its one run; a started
+    /// run in progress has an execution number; the working directory belongs to the launch
+    /// environment.
+    ///
+    /// The store does not record whether a Full- or Prompt-level kernel that was ending, or had
+    /// ended, before its first run had sent `Hello`; such a session is restored as one that had
+    /// not. That matters only while it is ending: it then accepts a spawn failure, which a host
+    /// reports only before `Hello`.
+    pub fn restore(
+        info: KernelSessionInfo,
+        runs_started: u64,
+        current_started: bool,
+        queued: impl IntoIterator<Item = RunId>,
+    ) -> Result<KernelSession, KernelError> {
+        use KernelError::Inconsistent;
+        let KernelSessionInfo { id, surface, launch, level, state, size, cwd } = info;
+        let queue: VecDeque<RunId> = queued.into_iter().collect();
+        let raw = launch.level == KernelLevel::Raw;
+        if (level == KernelLevel::Raw) != raw || level.rank() > launch.level.rank() {
+            return Err(Inconsistent("level does not match the requested level"));
+        }
+        if state == KernelState::Starting && (level != launch.level || runs_started != 0) {
+            return Err(Inconsistent("a starting kernel has its requested level and no runs"));
+        }
+        if state.is_final() && !queue.is_empty() {
+            return Err(Inconsistent("a final kernel session has no queue"));
+        }
+        let unique: HashSet<RunId> = queue.iter().copied().collect();
+        if unique.len() != queue.len() || state.run().is_some_and(|run| unique.contains(&run)) {
+            return Err(Inconsistent("a run is queued twice, or queued and in progress"));
+        }
+        if current_started && (state.run().is_none() || runs_started == 0) {
+            return Err(Inconsistent("a started run in progress needs an execution number"));
+        }
+        if let Some(cwd) = &cwd {
+            check_native(cwd, &launch.env)
+                .map_err(|_| Inconsistent("working directory of another environment"))?;
+        }
+        let ready = if raw {
+            let raw_ok = match state {
+                KernelState::Starting => queue.len() <= 1,
+                KernelState::Idle => false,
+                KernelState::Busy(_) | KernelState::Ending(Some(_)) => {
+                    queue.is_empty() && runs_started == u64::from(current_started)
+                }
+                KernelState::Ending(None) => queue.len() <= 1 && runs_started == 0,
+                KernelState::Ended(_) | KernelState::Failed(_) | KernelState::Lost(_) => {
+                    runs_started <= 1
+                }
+            };
+            if !raw_ok {
+                return Err(Inconsistent("a Raw-level kernel has exactly one run"));
+            }
+            runs_started == 1
+        } else {
+            match state {
+                KernelState::Starting => false,
+                KernelState::Idle | KernelState::Busy(_) | KernelState::Ending(Some(_)) => true,
+                KernelState::Ending(None)
+                | KernelState::Ended(_)
+                | KernelState::Failed(_)
+                | KernelState::Lost(_) => runs_started > 0,
+            }
+        };
+        Ok(KernelSession {
+            id,
+            surface,
+            launch,
+            level,
+            state,
+            size,
+            cwd,
+            runs_started,
+            current_started,
+            ready,
+            queue,
         })
     }
 

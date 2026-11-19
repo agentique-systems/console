@@ -26,6 +26,10 @@ pub const MAX_FRAME_LEN: usize = 1024 * 1024;
 /// does not enforce it.
 pub const STREAM_TARGET_LEN: usize = 64 * 1024;
 
+/// Most bytes of completion items in one reply *(tunable)*: three quarters of a frame, which
+/// leaves room for the rest of the reply (spec §7.2, §4.8). A reply is cut there, never split.
+pub const COMPLETION_ITEMS_BUDGET: usize = MAX_FRAME_LEN / 4 * 3;
+
 /// The frame codec of the client and host protocols, limited to [`MAX_FRAME_LEN`].
 #[must_use]
 pub const fn codec() -> FrameCodec {

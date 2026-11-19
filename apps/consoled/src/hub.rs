@@ -26,10 +26,10 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use console_protocol::Channel;
-use console_protocol::client::{self, OperationId, pb};
+use console_protocol::client::{self, OperationKey, pb};
 use console_protocol::common::handshake::DaemonInstanceId;
 use console_protocol::common::{ErrorCode, RemoteError};
+use console_protocol::{Channel, ProtocolVersion};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
@@ -199,6 +199,8 @@ pub struct Hub {
     /// connection that is still shaking hands keeps the daemon from exiting idle.
     connections: BTreeSet<ConnId>,
     clients: HashMap<ConnId, Arc<Outlet>>,
+    /// The protocol version each client negotiated (spec §7.2).
+    versions: HashMap<ConnId, ProtocolVersion>,
     operations: OperationLog,
     /// The instant the daemon exits unless something connects before it.
     idle_deadline: watch::Sender<Option<Instant>>,
@@ -242,6 +244,7 @@ impl Hub {
             next_conn: 1,
             connections: BTreeSet::new(),
             clients: HashMap::new(),
+            versions: HashMap::new(),
             operations: OperationLog::default(),
             idle_deadline,
             stop,
@@ -302,12 +305,13 @@ impl Hub {
         Some(conn)
     }
 
-    /// The connection completed the handshake: it is a client from now on and gets an
-    /// outbound queue.
-    pub fn client_joined(&mut self, conn: ConnId) -> ClientLink {
+    /// The connection completed the handshake at protocol version `negotiated`: it is a client
+    /// from now on and gets an outbound queue.
+    pub fn client_joined(&mut self, conn: ConnId, negotiated: ProtocolVersion) -> ClientLink {
         let (outlet, frames) = Outlet::new(conn, self.limits.outlet());
         let outlet = Arc::new(outlet);
         self.clients.insert(conn, Arc::clone(&outlet));
+        self.versions.insert(conn, negotiated);
         ClientLink { frames, outlet }
     }
 
@@ -324,6 +328,7 @@ impl Hub {
         if let Some(outlet) = self.clients.remove(&conn) {
             outlet.close();
         }
+        self.versions.remove(&conn);
     }
 
     /// The connection is gone. This is the whole effect of a client closing, crashing, or
@@ -424,7 +429,9 @@ impl Hub {
             self.send_reply(conn, error_frame(request_id, unsupported(why)));
             return Next::Close;
         }
-        let operation = match client::check_request(&frame) {
+        // Only a client sends requests; its version was recorded when it joined.
+        let version = self.versions.get(&conn).copied().unwrap_or(client::V2_0);
+        let operation = match client::check_request(&frame, version) {
             Ok(operation) => operation,
             Err(error) => {
                 self.send_reply(conn, error_frame(request_id, error));
@@ -434,19 +441,24 @@ impl Hub {
         let Some(request) = frame.body else { return Next::Close };
         let (answer, next) = match operation {
             None => self.answer(&request),
-            Some(id) => self.answer_once(conn, id, &request),
+            Some(key) => self.answer_once(conn, key, &request),
         };
         self.send_reply(conn, message(request_id, answer));
         next
     }
 
-    /// Carries out a mutating request at most once per operation ID (spec §7.5).
-    fn answer_once(&mut self, conn: ConnId, id: OperationId, request: &Request) -> (Answer, Next) {
-        match self.operations.check(conn, id, request) {
+    /// Carries out a mutating request at most once per operation key (spec §7.5).
+    fn answer_once(
+        &mut self,
+        conn: ConnId,
+        key: OperationKey,
+        request: &Request,
+    ) -> (Answer, Next) {
+        match self.operations.check(conn, key, request) {
             Ok(Check::Repeat(answer)) => (*answer, Next::Continue),
             Ok(Check::New) => {
                 let (answer, next) = self.answer(request);
-                self.operations.remember(conn, id, request, &answer);
+                self.operations.remember(conn, key, request, &answer);
                 (answer, next)
             }
             Err(error) => (Answer::Error(error.into()), Next::Continue),

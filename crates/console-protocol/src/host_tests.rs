@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+use console_domain::completion::CompletionItem;
 use console_domain::env::{EnvPath, ExecEnv};
 use console_domain::input::{InputEvent, Key, KeyAction, KeyEvent, Modifiers};
 use console_domain::output::StyledText;
@@ -19,18 +20,14 @@ fn reliable(seq: u64, body: HostBody) -> pb::HostMessage {
 fn events() -> Vec<HostEvent> {
     let run = RunId::new();
     let cwd = Some(EnvPath::Host(PathBuf::from("C:\\src")));
-    let line = LogicalLine {
-        text: StyledText::plain("Compiling api v1.4.0").unwrap(),
-        cells: 20,
-        continues: false,
-    };
+    let line = LogicalLine::segment(StyledText::plain("Compiling api v1.4.0").unwrap(), 20, false);
     vec![
         HostEvent::KernelHello { level: KernelLevel::Full, cwd: cwd.clone() },
-        HostEvent::RunStarted { run, at: Timestamp(10), cwd: cwd.clone() },
+        HostEvent::RunStarted { run, at: Timestamp(10), cwd: cwd.clone(), type_ahead_discarded: 5 },
         HostEvent::Output {
             stream: OutputStream::Run(run),
             first_line: 0,
-            lines: vec![line.clone(), line.clone()],
+            lines: vec![line.clone(), LogicalLine::cleared(), line.clone()],
             at: Timestamp(11),
         },
         HostEvent::Output {
@@ -379,7 +376,7 @@ fn program_controlled_text_never_wedges_a_session() {
     let odd = Some(EnvPath::Host(PathBuf::from("/tmp/a\nb")));
     for event in [
         HostEvent::KernelHello { level: KernelLevel::Full, cwd: odd.clone() },
-        HostEvent::RunStarted { run, at: Timestamp(1), cwd: odd.clone() },
+        HostEvent::RunStarted { run, at: Timestamp(1), cwd: odd.clone(), type_ahead_discarded: 0 },
         HostEvent::RunFinished {
             run,
             at: Timestamp(2),
@@ -440,6 +437,7 @@ fn credit_bounds_data_and_never_blocks_control() {
         DaemonBody::Ack(Default::default()),
         DaemonBody::Error(Default::default()),
         DaemonBody::HelloAck(Default::default()),
+        DaemonBody::Complete(Default::default()),
     ] {
         assert!(!daemon_message_uses_credit(&control), "{control:?}");
     }
@@ -455,8 +453,10 @@ fn credit_bounds_data_and_never_blocks_control() {
         HostBody::Hello(Default::default()),
         HostBody::Status(Default::default()),
         HostBody::Credit(Default::default()),
+        HostBody::Completions(Default::default()),
     ] {
         assert!(!host_message_uses_credit(&control));
+        assert!(!is_reliable(&control));
     }
 }
 
@@ -568,8 +568,113 @@ fn host_commands_round_trip() {
 #[test]
 fn hosts_and_daemons_of_this_build_agree() {
     assert_eq!(negotiate(HOST_SUPPORTED, DAEMON_SUPPORTED), Ok(CURRENT));
+    assert_eq!(CURRENT, V1_1);
     let offer = hello(ClientKind::Host, "0.1.0", HOST_SUPPORTED, &[]);
     assert!(accept_hello(&offer, DAEMON_SUPPORTED, ACCEPTED_KINDS).is_ok());
     let gui = hello(ClientKind::Gui, "0.1.0", HOST_SUPPORTED, &[]);
     assert!(accept_hello(&gui, DAEMON_SUPPORTED, ACCEPTED_KINDS).is_err());
+}
+
+#[test]
+fn the_daemon_serves_hosts_of_1_0_and_1_1_and_asks_only_1_1_hosts_to_complete() {
+    // Spec §6.8, §7.2: minors only add; a daemon reconnects to the hosts it started before.
+    let old_host = hello(ClientKind::Host, "0.0.9", &[V1_0], &[]);
+    let accepted = accept_hello(&old_host, DAEMON_SUPPORTED, ACCEPTED_KINDS).unwrap();
+    assert_eq!(accepted.negotiated, V1_0);
+    assert!(!supports_completion(accepted.negotiated), "a 1.0 host gets no `complete`");
+    let new_host = hello(ClientKind::Host, "0.1.0", HOST_SUPPORTED, &[]);
+    let accepted = accept_hello(&new_host, DAEMON_SUPPORTED, ACCEPTED_KINDS).unwrap();
+    assert!(supports_completion(accepted.negotiated));
+    // A host of this build also serves a 1.0 daemon.
+    assert_eq!(negotiate(HOST_SUPPORTED, &[V1_0]), Ok(V1_0));
+}
+
+fn kernel_item(text: &str) -> CompletionItem {
+    CompletionItem {
+        text: text.into(),
+        replace_before: 3,
+        replace_after: 0,
+        display: None,
+        description: Some("Gets the items in one or more locations.".into()),
+        kind: Some(console_domain::completion::CompletionKind::Command),
+        source: CompletionSource::Kernel,
+    }
+}
+
+#[test]
+fn completion_questions_and_answers_round_trip() {
+    // Spec §4.8, K-0 `complete` / `completions` (host 1.1).
+    let query = CompletionQuery {
+        req: 7,
+        text: CompletionRequest { before: "Get-Chi".into(), after: " -Path .".into() },
+    };
+    let message = pb::DaemonMessage { body: Some(DaemonBody::Complete((&query).into())) };
+    let decoded = pb::DaemonMessage::decode(message.encode_to_vec().as_slice()).unwrap();
+    let Some(DaemonBody::Complete(complete)) = decoded.body else { panic!("not a complete") };
+    assert_eq!(CompletionQuery::try_from(complete.clone()), Ok(query));
+    assert!(HostCommand::try_from(DaemonBody::Complete(complete.clone())).is_err(), "a query");
+    assert_eq!(
+        CompletionQuery::try_from(pb::Complete { req: 0, ..complete.clone() }),
+        Err(ConvertError::OutOfRange("req"))
+    );
+    let nul = pb::Complete { before: "a\0".into(), ..complete };
+    assert!(matches!(CompletionQuery::try_from(nul), Err(ConvertError::Invalid { .. })));
+
+    let answered = CompletionReply {
+        req: 7,
+        completions: Completions {
+            items: vec![kernel_item("Get-ChildItem"), kernel_item("Get-Children")],
+            truncated: false,
+            kernel: KernelCompletion::Answered,
+        },
+    };
+    for reply in [answered.clone(), CompletionReply::busy(8), CompletionReply::unavailable(9)] {
+        let message =
+            pb::HostMessage { seq: 0, body: Some(HostBody::Completions((&reply).into())) };
+        assert_eq!(check_host_message(&message), Ok(()), "not reliable: seq 0");
+        let decoded = pb::HostMessage::decode(message.encode_to_vec().as_slice()).unwrap();
+        let Some(HostBody::Completions(wire)) = decoded.body else { panic!("not completions") };
+        assert!(HostEvent::try_from(HostBody::Completions(wire.clone())).is_err(), "no event");
+        assert_eq!(CompletionReply::try_from(wire), Ok(reply));
+    }
+    // What a session host never sends.
+    let wire = pb::Completions::from(&answered);
+    let timed_out = pb::Completions {
+        kernel: crate::common::pb::KernelCompletion::TimedOut as i32,
+        items: Vec::new(),
+        ..wire.clone()
+    };
+    assert!(CompletionReply::try_from(timed_out).is_err(), "the deadline is the daemon's");
+    let busy_with_items = pb::Completions {
+        kernel: crate::common::pb::KernelCompletion::Busy as i32,
+        ..wire.clone()
+    };
+    assert!(CompletionReply::try_from(busy_with_items).is_err());
+    let mut history = wire.clone();
+    history.items[0].source = crate::common::pb::CompletionSource::History as i32;
+    assert!(CompletionReply::try_from(history).is_err(), "only the kernel's items");
+    assert_eq!(
+        CompletionReply::try_from(pb::Completions { req: 0, ..wire }),
+        Err(ConvertError::OutOfRange("req"))
+    );
+}
+
+#[test]
+fn a_long_answer_is_cut_to_fit_a_frame() {
+    // Spec §7.2: every message fits one frame; the kernel's list may be longer.
+    let long = kernel_item(&"x".repeat(console_domain::limits::MAX_COMPLETION_TEXT_BYTES));
+    let reply = CompletionReply {
+        req: u64::MAX,
+        completions: Completions {
+            items: vec![long; console_domain::limits::MAX_COMPLETION_ITEMS],
+            truncated: false,
+            kernel: KernelCompletion::Answered,
+        },
+    };
+    let message = pb::HostMessage { seq: 0, body: Some(HostBody::Completions((&reply).into())) };
+    assert!(message.encoded_len() + 64 < MAX_FRAME_LEN, "{} bytes", message.encoded_len());
+    let Some(HostBody::Completions(wire)) = message.body else { unreachable!() };
+    assert!(wire.truncated);
+    assert!(!wire.items.is_empty() && wire.items.len() < reply.completions.items.len());
+    assert!(CompletionReply::try_from(wire).is_ok());
 }

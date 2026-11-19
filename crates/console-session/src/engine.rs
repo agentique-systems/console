@@ -524,6 +524,16 @@ impl<S: VtScreen> Engine<S> {
             (Phase::Ack, DaemonBody::Ack(ack)) => self.first_ack(ack.through_seq),
             (Phase::Ready, DaemonBody::Ack(ack)) => self.later_ack(ack.through_seq),
             (Phase::Ready, DaemonBody::Input(input)) => self.input(input, len),
+            (Phase::Ready, DaemonBody::Complete(complete)) => {
+                // This engine runs Raw-level kernels only, which complete nothing (spec §4.2,
+                // §4.8): every question is answered at once.
+                let query = host::CompletionQuery::try_from(complete)?;
+                let reply = host::CompletionReply::unavailable(query.req);
+                if let Some(conn) = self.conn.as_mut() {
+                    conn.control.push_back(unsequenced(HostBody::Completions((&reply).into())));
+                }
+                Ok(())
+            }
             (
                 Phase::Ready,
                 body @ (DaemonBody::Launch(_)
@@ -824,7 +834,8 @@ impl<S: VtScreen> Engine<S> {
         self.kernel = KernelPhase::Running;
         if let Some(run) = self.raw_run {
             let cwd = self.cwd.clone();
-            self.push_event(&HostEvent::RunStarted { run, at: now, cwd });
+            // A Raw-level kernel's one run follows no other: nothing was typed ahead of it.
+            self.push_event(&HostEvent::RunStarted { run, at: now, cwd, type_ahead_discarded: 0 });
         }
     }
 

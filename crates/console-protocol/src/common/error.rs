@@ -199,7 +199,9 @@ impl From<KernelError> for RemoteError {
             | KernelError::AlreadySubmitted(_)
             | KernelError::NotQueued(_)
             | KernelError::NotExecuting(_) => ErrorCode::Busy,
-            KernelError::AlreadyStarted(_) | KernelError::ReusedId => ErrorCode::Internal,
+            KernelError::AlreadyStarted(_)
+            | KernelError::ReusedId
+            | KernelError::Inconsistent(_) => ErrorCode::Internal,
         };
         RemoteError::new(code, e.to_string())
     }

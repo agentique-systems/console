@@ -2,7 +2,10 @@
 
 Spec §6.3. Authoritative schema: `crates/console-protocol/proto/console/host/v1/host.proto`,
 with the shared messages in `proto/console/common/v1/common.proto`. Rust side:
-`console_protocol::host`. Contract version C-2.0, protocol version **1.0**.
+`console_protocol::host`. Contract version C-2.1, protocol version **1.1**: 1.0 plus
+`complete` / `completions` and the discarded type-ahead in `run_started`. A daemon of this build
+serves 1.0 and 1.1 hosts (negotiation takes the lower minor) and asks only 1.1 hosts to complete
+(`host::supports_completion`).
 
 It is a subset of the client protocol's messages (the shared `console.common.v1` package:
 launch specs, input events, output lines, screen updates, kernel exits) plus credit-based
@@ -41,15 +44,17 @@ flow control in both directions. Same framing and frame limit (1 MiB) as the cli
 | `resize` | The terminal size in effect |
 | `interrupt` (run) / `terminate` / `kill` | Spec §6.7 |
 | `watch_screen` | Start or stop sending a run's live screen |
+| `complete` (1.1) | A question for the kernel's completion system: `req`, the text before and after the cursor |
 | `credit`, `ack` | Flow control and durability |
 
 | Host → daemon | Purpose |
 |---|---|
 | `kernel_hello` * | Kernel ready, at the level achieved (Full or Prompt; spec §4.2 fallback) |
-| `run_started` * / `run_finished` * | Run boundaries from verified markers; final status, cwd, alternate-screen use |
-| `output` * | Lines (segments) appended to a stream (a run, startup output, or a numbered burst of background output), with the first line's index |
+| `run_started` * / `run_finished` * | Run boundaries from verified markers; (1.1) the bytes of type-ahead discarded before the run as its start marker counts them (spec §4.4 item 4); final status, cwd, alternate-screen use |
+| `output` * | Lines (segments, and "cleared here" marker lines, spec §5.3) appended to a stream (a run, startup output, or a numbered burst of background output), with the first line's index |
 | `kernel_exited` * / `spawn_failed` * | Spec §6.6 final states |
 | `screen` | Live-screen updates while watched |
+| `completions` (1.1) | The answer to `complete` with its `req` |
 | `status`, `credit` | Connection state and flow control |
 
 \* reliable (see below).
@@ -84,6 +89,35 @@ safe:
   no event is typed twice (`host::InputSequence`).
 - After a (re)connection the host sends **no `screen` until it receives `watch_screen`**
   (`host::ScreenWatch`).
+
+## Completion (1.1)
+
+Spec §4.8; the client side is in `client.md` "Completion". The daemon sends `complete` only on a
+1.1 connection, with a `req` that is non-zero and unique on the connection. The host answers
+every `complete` with exactly one `completions` of the same `req`, on the connection it came
+from (`host::CompletionQuery`, `host::CompletionReply`):
+
+| The host's situation | Its answer |
+|---|---|
+| A run is handed to the kernel (started or not), or the kernel is still answering an earlier `complete` | `busy`, at once: completion code never runs during a run (spec §4.8) |
+| The kernel cannot complete (Prompt or Raw level, no `complete` in its `hello` capabilities) | `unavailable`, at once |
+| Otherwise | K-0 `complete` to the kernel; `answered` with its items when it answers |
+
+Items are the kernel's (source `kernel`), in the shell's order, each replacing the K-0
+`replaced` text at the end of `before` (its byte length; the host drops an answer whose
+`replaced` is not a suffix of `before`), at most 4,096 and cut to fit a frame (`truncated`).
+The host makes descriptions one line (`completion::sanitize_description`) and drops items with
+control characters or beyond the length bounds.
+
+**Who abandons what, and when.** Nobody abandons a question the kernel is working on: a kernel
+cannot be stopped in its completion code. The daemon stops *waiting* at its deadline and
+answers its client without the kernel; when the kernel's answer arrives later the daemon drops
+it by `req`. The host holds a `submit_run` that arrives while the kernel completes and hands
+the run to the kernel as soon as it has answered: the run is never dropped, reordered, or run
+twice, and it waits only as long as the kernel is busy. Meanwhile further `complete`s are
+answered `busy`. An answer to a question asked on an earlier connection is dropped by the host.
+`complete` and `completions` carry `seq` 0 and use no credit (one answer per question, each
+within a frame).
 
 ## Interrupt and input
 
@@ -133,8 +167,9 @@ Credit bounds data, never control, and is a **bounded window** per connection.
   against the window the host grants the daemon. A message counts its encoded length (frame
   header excluded).
 - **Exempt:** everything else — `launch`, `submit_run`, `resize`, `interrupt`, `terminate`,
-  `kill`, `watch_screen`, `credit`, `ack`, `hello`, `hello_ack`, `error`, `status`, and the
-  reliable run events. An interrupt or kill therefore reaches a program that reads no input.
+  `kill`, `watch_screen`, `complete`, `completions`, `credit`, `ack`, `hello`, `hello_ack`,
+  `error`, `status`, and the reliable run events. An interrupt or kill therefore reaches a
+  program that reads no input.
 - **Window.** The first `credit` on a connection opens the window, at least the frame limit
   (`host::MIN_WINDOW`, 1 MiB): the daemon opens 1 MB for output and screens (its §10.3 budget
   of unflushed output per kernel session, `DAEMON_UNFLUSHED_BUDGET`), the host 1 MiB for input

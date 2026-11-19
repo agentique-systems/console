@@ -13,6 +13,8 @@
 //! * [`output`] — logical output lines with styles and hyperlinks, output sizes (§7.4, §10.3).
 //! * [`screen`] — live screens (§3.5, §7.4).
 //! * [`input`] — input events for live runs (§4.6, §5.5).
+//! * [`completion`] — completion requests, items, and replies for the input editor (§3.3, §4.8).
+//! * [`history`] — Console's command history and its queries (§3.3, §4.8).
 //! * [`workspace`] — workspaces, views, layouts, surfaces, lifecycle rules (§2.2, §3.9, §3.10).
 //! * [`limits`] — size limits (§12.2, §10.3).
 //! * [`time`] — timestamps.
@@ -21,8 +23,10 @@
 //! re-exports are not part of the spec §2 model; new code does not use them.
 
 pub mod block;
+pub mod completion;
 pub mod document;
 pub mod env;
+pub mod history;
 pub mod ids;
 pub mod input;
 pub mod kernel;
