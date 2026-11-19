@@ -172,7 +172,7 @@ fn a_raw_kernel_is_one_run_that_ends_unknown_with_its_kernel() {
     assert!(matches!(writes[0], Write::InsertKernel(record) if record.info.id == kernel));
     assert!(matches!(writes[1], Write::UpdateSurface(s, 1) if s.kernel == Some(kernel)));
     let run = notebook.live(kernel).raw_run().expect("the one run of a Raw kernel");
-    assert_eq!(notebook.live(kernel).session().state(), KernelState::Busy(run));
+    assert_eq!(notebook.live(kernel).session().state(), KernelState::Starting, "until launched");
     let doc = notebook.document(document).unwrap();
     assert_eq!(doc.run(run).unwrap().submitted_text, "", "a Raw run is given no text");
 
@@ -181,6 +181,7 @@ fn a_raw_kernel_is_one_run_that_ends_unknown_with_its_kernel() {
     assert!(
         matches!(&commands(&plan)[..], [HostCommand::Launch { raw_run: Some(r), .. }] if *r == run)
     );
+    assert_eq!(notebook.live(kernel).session().state(), KernelState::Busy(run));
 
     // No other run is accepted (spec §4.2).
     let refused = notebook
@@ -836,4 +837,22 @@ fn the_first_run_creates_a_workspace_and_starts_the_default_profile() {
     assert!(profile_at < surface_at && surface_at < view_at);
     // A second call does nothing.
     assert!(notebook.first_run(&detection, at(2)).is_empty());
+}
+
+#[test]
+fn a_kernel_ended_before_its_launch_ends_without_one() {
+    let (mut notebook, surface, document) = notebook(KernelLevel::Raw);
+    let (info, _) = notebook.start_kernel(surface, size(), None, at(1)).unwrap();
+    let run = notebook.live(info.id).raw_run().unwrap();
+    // The end request comes while the host task still connects: nothing to send yet.
+    let plan = notebook.end_kernel(info.id, at(2)).unwrap();
+    assert!(commands(&plan).is_empty());
+    assert!(matches!(notebook.live(info.id).session().state(), KernelState::Ending(None)));
+    // The host connects: it gets the end of its session instead of a launch.
+    let plan = notebook.host_connected(info.id, &fresh(info.id), at(3));
+    assert_eq!(commands(&plan), vec![HostCommand::Terminate]);
+    assert_eq!(notebook.live(info.id).session().state(), KernelState::Ended(KernelExit::Unknown));
+    let ended = notebook.document(document).unwrap().run(run).unwrap().clone();
+    assert_eq!((ended.status, ended.started_at), (RunStatus::Interrupted, None));
+    assert_eq!(notebook.live_kernels(), 0);
 }

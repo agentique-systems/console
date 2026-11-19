@@ -232,7 +232,11 @@ async fn serve(
                 Ok(Some(FromHost::Status(_))) => {
                     return Ended::Broken("a second status on one connection".into());
                 }
-                Ok(None) => return Ended::Normally,
+                // The normal end only once the end of the session is acknowledged; a host that
+                // closes before that (it ended a session that never launched a kernel, or it
+                // went away) is looked for again.
+                Ok(None) if conn.link().session_acknowledged() => return Ended::Normally,
+                Ok(None) => return Ended::Broken("the host closed the connection".into()),
                 Err(error) => return Ended::Broken(error.to_string()),
             },
             request = requests.recv() => {

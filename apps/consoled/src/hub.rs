@@ -818,12 +818,21 @@ impl Hub {
         let live =
             self.core.as_ref().map(|core| core.notebook.live_kernel_ids()).unwrap_or_default();
         if live.is_empty() {
-            self.request_stop(StopReason::Requested);
-            return (
-                Answer::DaemonStopping(pb::DaemonStopping { ending_kernels: Vec::new() }),
-                Next::Close,
-                Plan::default(),
-            );
+            let stopping =
+                Answer::DaemonStopping(pb::DaemonStopping { ending_kernels: Vec::new() });
+            match self.core.as_mut().filter(|core| !core.hosts.is_empty()) {
+                // Hosts whose sessions have ended still wait for their last acknowledgement:
+                // the daemon stops once they have exited (else they would wait for the next
+                // daemon).
+                Some(core) => {
+                    core.stop_when_ended = true;
+                    let at = tokio::time::Instant::now() + FORCED_STOP_LIMIT;
+                    let _ = core.orders.send(Order::StopAt(at));
+                    self.after_kernel_change();
+                }
+                None => self.request_stop(StopReason::Requested),
+            }
+            return (stopping, Next::Close, Plan::default());
         }
         if !stop.force {
             let error = RemoteError::new(

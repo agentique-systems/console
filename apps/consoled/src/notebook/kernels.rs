@@ -342,9 +342,10 @@ impl Notebook {
                 doc.append_command(cell, run, id, String::new(), RunOrigin::User)
             })
             .map_err(|e| e.to_string())?;
+            // Queued now, handed over with the `launch` (`Notebook::host_connected`): the kernel
+            // is `Starting` until its host has it.
             let kernel = self.kernel_mut(id).ok_or("no such kernel session")?;
             kernel.session.submit(run).map_err(|e| e.to_string())?;
-            kernel.session.dispatch();
             kernel.raw_run = Some(run);
         }
         if let Some(kernel) = self.kernel_mut(id) {
@@ -487,6 +488,10 @@ impl Notebook {
             return plan;
         }
         let command = if !status.launched {
+            // A Raw kernel's one run is handed over with its launch.
+            if kernel.raw_run.is_some() {
+                kernel.session.dispatch();
+            }
             Some(launch_command(kernel))
         } else if ending {
             Some(HostCommand::Terminate)
@@ -989,7 +994,15 @@ impl Notebook {
             plan.write(Write::HistoryFinished(run, status, at));
         }
         for run in termination.never_started {
-            if let Err(error) = self.change_document(plan, document, |doc| doc.remove_run(run)) {
+            // A Raw kernel's one run is the session itself: it ends with it, never started.
+            let ended = if raw == Some(run) {
+                self.change_document(plan, document, |doc| {
+                    doc.finish_run(run, RunStatus::Interrupted, at, None, false)
+                })
+            } else {
+                self.change_document(plan, document, |doc| doc.remove_run(run))
+            };
+            if let Err(error) = ended {
                 tracing::warn!(kernel_session = %id, %error, "a queued run could not be withdrawn");
             }
             plan.write(Write::HistoryFinished(run, RunStatus::Interrupted, at));
