@@ -56,6 +56,7 @@ pub struct WindowsPins {
     pub python: Download,
 }
 
+#[cfg(test)]
 impl WindowsPins {
     /// Every download, in the order the bake installs them.
     pub fn all(&self) -> [Download; 5] {
