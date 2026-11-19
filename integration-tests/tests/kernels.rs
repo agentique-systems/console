@@ -36,6 +36,7 @@ fn main() {
         ("clients_that_go_away_leave_the_kernel_running", clients_go_away),
         ("end_and_restart_end_a_kernel_and_start_a_new_session", end_and_restart),
         ("a_stop_without_force_is_refused_while_kernels_live", stop_with_kernels),
+        ("an_interrupt_reaches_the_running_program", interrupt),
         ("the_first_gui_client_gets_a_default_workspace_and_kernel", first_run),
     ];
     runner::main(scenarios)
@@ -257,6 +258,42 @@ fn stop_with_kernels() -> anyhow::Result<()> {
             .context("the kernel session is stored")?;
         ensure!(record.info.state.is_final() && record.ended_at.is_some(), "{record:?}");
         Ok(())
+    })
+}
+
+/// Spec §3.10 "Interrupt", §6.7: `interrupt_run` sends Ctrl-C to the run's program, which ends
+/// it here (the helper has no handler); a run that is not running is refused.
+fn interrupt() -> anyhow::Result<()> {
+    with_notebook("intr", raw_kernel(&["wait"])?, |harness, seeded| {
+        let client = harness.restart()?;
+        let info = start_kernel(&client, seeded.surface)?;
+        let running = wait_kernel(&client, info.id, "busy", |s| {
+            matches!(s, KernelState::Busy(_)) || s.is_final()
+        })?;
+        if host_refused(&running, "an_interrupt_reaches_the_running_program")? {
+            return harness.stop();
+        }
+        let KernelState::Busy(run) = running.state else {
+            anyhow::bail!("the kernel is {:?}", running.state);
+        };
+        let interrupt = |run: Vec<u8>| {
+            Request::InterruptRun(pb::InterruptRun { document: seeded.document.to_wire(), run })
+        };
+        ensure!(
+            refused(&client, interrupt(console_domain::ids::RunId::new().to_wire()))?
+                == ErrorCode::NotFound
+        );
+        // The program may not have installed its terminal yet when the kernel is launched:
+        // interrupt until it has ended.
+        let ended = wait_until(STEP, || {
+            let _ = client.request(interrupt(run.to_wire()));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            kernel_sessions(&client)
+                .is_ok_and(|all| all.iter().any(|i| i.id == info.id && i.state.is_final()))
+        });
+        ensure!(ended, "the interrupt ended the program");
+        drop(client);
+        harness.stop()
     })
 }
 
