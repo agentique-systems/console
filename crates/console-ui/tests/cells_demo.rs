@@ -769,7 +769,9 @@ if ($null -eq $window) {
 
         // A wrong name, a missing node, an extra cell node and a focused window are found.
         let mut wrong = lines.clone();
-        wrong[2] = wrong[2].replace("running", "succeeded");
+        // The first node is the header of the queued run.
+        assert!(wrong[2].contains("queued, command"), "{}", wrong[2]);
+        wrong[2] = wrong[2].replace("queued", "succeeded");
         assert_eq!(check(&wrong, &expected).len(), 1);
 
         let mut missing = lines.clone();
