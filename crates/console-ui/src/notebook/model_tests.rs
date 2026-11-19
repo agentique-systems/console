@@ -92,7 +92,7 @@ impl Daemon {
     }
 
     fn start(&mut self, run: RunId, number: u64) -> Delta {
-        self.document.start_run(run, number, Timestamp(1_000), None, true).expect("start")
+        self.document.start_run(run, number, Timestamp(1_000), None, true, 0).expect("start")
     }
 
     fn grow(&mut self, run: RunId, lines: u64) -> Delta {
@@ -106,11 +106,7 @@ impl Daemon {
 }
 
 fn line(text: &str) -> LogicalLine {
-    LogicalLine {
-        text: StyledText::plain(text).unwrap(),
-        cells: text.len() as u32,
-        continues: false,
-    }
+    LogicalLine::segment(StyledText::plain(text).unwrap(), text.len() as u32, false)
 }
 
 fn lines(source: OutputSource, first_line: u64, count: u64) -> DaemonEvent {

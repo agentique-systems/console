@@ -186,7 +186,7 @@ impl Daemon {
             .expect("append");
         let number =
             state.document.runs().filter(|r| r.execution_number.is_some()).count() as u64 + 1;
-        state.document.start_run(run, number, Timestamp(1_000), None, true).expect("start");
+        state.document.start_run(run, number, Timestamp(1_000), None, true, 0).expect("start");
         if !lines.is_empty() {
             let size = OutputSize {
                 lines: lines.len() as u64,
@@ -237,11 +237,7 @@ impl Link for FakeLink {
 }
 
 fn line(text: &str) -> LogicalLine {
-    LogicalLine {
-        text: StyledText::plain(text).unwrap(),
-        cells: text.len() as u32,
-        continues: false,
-    }
+    LogicalLine::segment(StyledText::plain(text).unwrap(), text.len() as u32, false)
 }
 
 fn screen(run: RunId, cols: u16, rows: u16, alternate: bool, text: &[(u16, &str)]) -> ScreenUpdate {
