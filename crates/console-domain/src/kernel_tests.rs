@@ -419,7 +419,8 @@ proptest! {
             match op {
                 Op::Submit => { let _ = k.submit(RunId::new()); }
                 Op::Cancel(i) => {
-                    if let Some(run) = k.queued().nth(i) { let _ = k.cancel(run); }
+                    let queued = k.queued().nth(i);
+                    if let Some(run) = queued { let _ = k.cancel(run); }
                 }
                 Op::Dispatch => { let _ = k.dispatch(); }
                 Op::Started => { if let Some(run) = k.state().run() { let _ = k.run_started(run); } }
