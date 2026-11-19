@@ -5,6 +5,9 @@
 //! The schema is `proto/console/host/v1/host.proto` ([`pb`]); its header describes the
 //! connection, reliability, and flow-control rules that the helpers here implement.
 
+use console_domain::completion::{
+    CompletionRequest, CompletionSource, Completions, KernelCompletion,
+};
 use console_domain::env::EnvPath;
 use console_domain::ids::{KernelSessionId, RunId};
 use console_domain::input::InputEvent;
@@ -15,7 +18,8 @@ use console_domain::time::Timestamp;
 
 use crate::common::MAX_FRAME_LEN;
 use crate::common::convert::{
-    ConvertError, WireId, failure_from_wire, failure_to_wire, id, kernel_level_from_wire,
+    ConvertError, WireId, completion_items_to_wire, failure_from_wire, failure_to_wire, id,
+    kernel_completion_from_wire, kernel_completion_to_wire, kernel_level_from_wire,
     kernel_level_to_wire, optional_id, optional_id_bytes, optional_path, reported_path,
     run_status_from_wire, run_status_to_wire,
 };
@@ -29,12 +33,19 @@ pub use crate::wire::console::host::v1 as pb;
 use pb::daemon_message::Body as DaemonBody;
 use pb::host_message::Body as HostBody;
 
-/// The host protocol version this build implements.
-pub const CURRENT: ProtocolVersion = ProtocolVersion::new(1, 0);
+/// Host protocol 1.0 (contract C-2.0).
+pub const V1_0: ProtocolVersion = ProtocolVersion::new(1, 0);
 
-/// Versions a daemon of this build serves. A daemon supports the current and the previous host
-/// protocol major, so that it reconnects to the hosts of the release before (spec §6.8); 1 is
-/// the first major, so there is no previous one yet.
+/// Host protocol 1.1 (contract C-2.1): `complete` and `completions`, and the discarded
+/// type-ahead in `run_started`.
+pub const V1_1: ProtocolVersion = ProtocolVersion::new(1, 1);
+
+/// The host protocol version this build implements.
+pub const CURRENT: ProtocolVersion = V1_1;
+
+/// Versions a daemon of this build serves: 1.0 and 1.1 hosts, by negotiation. A daemon supports
+/// the current and the previous host protocol major, so that it reconnects to the hosts of the
+/// release before (spec §6.8); 1 is the first major, so there is no previous one yet.
 pub const DAEMON_SUPPORTED: &[ProtocolVersion] = &[CURRENT];
 
 /// Versions a session host of this build speaks.
@@ -62,6 +73,13 @@ pub const MIN_WINDOW: u64 = MAX_FRAME_LEN as u64;
 // Both windows fit any frame.
 const _: () = assert!(DAEMON_UNFLUSHED_BUDGET >= MIN_WINDOW && HOST_INPUT_WINDOW >= MIN_WINDOW);
 
+/// Whether a connection that negotiated `negotiated` carries `complete` and `completions`
+/// (host 1.1): the daemon never sends `complete` to a 1.0 host.
+#[must_use]
+pub fn supports_completion(negotiated: ProtocolVersion) -> bool {
+    negotiated >= V1_1
+}
+
 /// True for the host messages that carry a reliable sequence number.
 #[must_use]
 pub fn is_reliable(body: &HostBody) -> bool {
@@ -84,8 +102,9 @@ pub fn host_message_uses_credit(body: &HostBody) -> bool {
 }
 
 /// True when a daemon message counts against the credit the host granted: only `input`.
-/// `launch`, `submit_run`, `resize`, `interrupt`, `terminate`, `kill`, `watch_screen`, `credit`,
-/// and `ack` never wait for credit, so an interrupt reaches a program that reads no input.
+/// `launch`, `submit_run`, `resize`, `interrupt`, `terminate`, `kill`, `watch_screen`,
+/// `complete`, `credit`, and `ack` never wait for credit, so an interrupt reaches a program that
+/// reads no input.
 #[must_use]
 pub fn daemon_message_uses_credit(body: &DaemonBody) -> bool {
     matches!(body, DaemonBody::Input(_))
@@ -548,6 +567,9 @@ pub enum HostEvent {
         at: Timestamp,
         /// The working directory at the start.
         cwd: Option<EnvPath>,
+        /// Bytes of type-ahead the kernel discarded right before the run (spec §4.4 item 4);
+        /// a 1.0 host reports 0.
+        type_ahead_discarded: u64,
     },
     /// A run ended.
     RunFinished {
@@ -640,11 +662,14 @@ impl From<&HostEvent> for HostBody {
                 level: kernel_level_to_wire(*level),
                 cwd: reported_path(cwd.as_ref()),
             }),
-            HostEvent::RunStarted { run, at, cwd } => HostBody::RunStarted(pb::RunStarted {
-                run: run.to_wire(),
-                at_ms: at.0,
-                cwd: reported_path(cwd.as_ref()),
-            }),
+            HostEvent::RunStarted { run, at, cwd, type_ahead_discarded } => {
+                HostBody::RunStarted(pb::RunStarted {
+                    run: run.to_wire(),
+                    at_ms: at.0,
+                    cwd: reported_path(cwd.as_ref()),
+                    type_ahead_discarded: *type_ahead_discarded,
+                })
+            }
             HostEvent::RunFinished { run, at, status, cwd, interactive } => {
                 let (status, exit_code) = run_status_to_wire(*status);
                 HostBody::RunFinished(pb::RunFinished {
@@ -699,6 +724,7 @@ impl TryFrom<HostBody> for HostEvent {
                 run: id("run", &s.run)?,
                 at: Timestamp(s.at_ms),
                 cwd: optional_path(s.cwd)?,
+                type_ahead_discarded: s.type_ahead_discarded,
             },
             HostBody::RunFinished(f) => {
                 let status = run_status_from_wire(f.status, f.exit_code)?;
@@ -744,7 +770,8 @@ impl TryFrom<HostBody> for HostEvent {
             HostBody::Hello(_)
             | HostBody::Status(_)
             | HostBody::Credit(_)
-            | HostBody::Screen(_) => {
+            | HostBody::Screen(_)
+            | HostBody::Completions(_) => {
                 return Err(ConvertError::Invalid {
                     field: "body",
                     reason: "not a reliable host event".into(),
@@ -827,13 +854,121 @@ impl TryFrom<DaemonBody> for HostCommand {
             DaemonBody::Error(_)
             | DaemonBody::HelloAck(_)
             | DaemonBody::Credit(_)
-            | DaemonBody::Ack(_) => {
+            | DaemonBody::Ack(_)
+            | DaemonBody::Complete(_) => {
                 return Err(ConvertError::Invalid {
                     field: "body",
                     reason: "not a host command".into(),
                 });
             }
         })
+    }
+}
+
+/// A question for the kernel's completion system (host 1.1, spec §4.8): `complete`. The
+/// session host answers each with exactly one [`CompletionReply`] of the same `req` on the
+/// connection it came from (see the header of `host.proto` for who waits for whom).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletionQuery {
+    /// Chosen by the daemon: non-zero and unique per connection.
+    pub req: u64,
+    /// The input editor's text around the cursor.
+    pub text: CompletionRequest,
+}
+
+impl From<&CompletionQuery> for pb::Complete {
+    fn from(query: &CompletionQuery) -> Self {
+        pb::Complete {
+            req: query.req,
+            before: query.text.before.clone(),
+            after: query.text.after.clone(),
+        }
+    }
+}
+
+impl TryFrom<pb::Complete> for CompletionQuery {
+    type Error = ConvertError;
+
+    fn try_from(complete: pb::Complete) -> Result<Self, ConvertError> {
+        if complete.req == 0 {
+            return Err(ConvertError::OutOfRange("req"));
+        }
+        let text = CompletionRequest { before: complete.before, after: complete.after };
+        text.validate()
+            .map_err(|e| ConvertError::Invalid { field: "complete", reason: e.to_string() })?;
+        Ok(CompletionQuery { req: complete.req, text })
+    }
+}
+
+/// The session host's answer to a [`CompletionQuery`] (host 1.1): `completions`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletionReply {
+    /// The question's `req`.
+    pub req: u64,
+    /// [`KernelCompletion::Answered`] with the kernel's items (all of source
+    /// [`CompletionSource::Kernel`]), or [`KernelCompletion::Busy`] or
+    /// [`KernelCompletion::Unavailable`] with none. Never [`KernelCompletion::TimedOut`]: the
+    /// deadline is the daemon's.
+    pub completions: Completions,
+}
+
+impl CompletionReply {
+    /// The answer while a run is handed over or another completion is outstanding.
+    #[must_use]
+    pub fn busy(req: u64) -> Self {
+        Self::without_items(req, KernelCompletion::Busy)
+    }
+
+    /// The answer of a kernel that cannot complete (Prompt or Raw level, no completion).
+    #[must_use]
+    pub fn unavailable(req: u64) -> Self {
+        Self::without_items(req, KernelCompletion::Unavailable)
+    }
+
+    fn without_items(req: u64, kernel: KernelCompletion) -> Self {
+        Self { req, completions: Completions { items: Vec::new(), truncated: false, kernel } }
+    }
+}
+
+/// An answer as the host sends it: the items cut to fit one frame
+/// ([`completion_items_to_wire`]); `truncated` also when they were cut here.
+impl From<&CompletionReply> for pb::Completions {
+    fn from(reply: &CompletionReply) -> Self {
+        let (items, cut) = completion_items_to_wire(&reply.completions.items);
+        pb::Completions {
+            req: reply.req,
+            kernel: kernel_completion_to_wire(reply.completions.kernel),
+            items,
+            truncated: reply.completions.truncated || cut,
+        }
+    }
+}
+
+impl TryFrom<pb::Completions> for CompletionReply {
+    type Error = ConvertError;
+
+    fn try_from(reply: pb::Completions) -> Result<Self, ConvertError> {
+        let completions = Completions {
+            items: reply.items.into_iter().map(TryInto::try_into).collect::<Result<_, _>>()?,
+            truncated: reply.truncated,
+            kernel: kernel_completion_from_wire(reply.kernel)?,
+        };
+        let invalid = |reason: &str| ConvertError::Invalid {
+            field: "completions",
+            reason: reason.to_owned(),
+        };
+        if reply.req == 0 {
+            return Err(ConvertError::OutOfRange("req"));
+        }
+        if completions.kernel == KernelCompletion::TimedOut {
+            return Err(invalid("a session host never times out"));
+        }
+        if completions.items.iter().any(|item| item.source != CompletionSource::Kernel) {
+            return Err(invalid("a session host sends only the kernel's items"));
+        }
+        // Kernel items only when the kernel answered.
+        completions.validate().map_err(|e| invalid(&e.to_string()))?;
+        Ok(CompletionReply { req: reply.req, completions })
     }
 }
 

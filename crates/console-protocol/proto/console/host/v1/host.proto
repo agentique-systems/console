@@ -57,6 +57,20 @@
 // title (control characters removed, at most 1,024 characters), so the daemon never has to
 // refuse a reliable message because of what a program printed.
 //
+// Completion (since 1.1; spec §4.8). The daemon sends `complete` only on a connection that
+// negotiated 1.1, so a 1.0 host never gets one. The host answers every `complete` with exactly
+// one `completions` of the same `req` on the connection it came from: at once with BUSY while a
+// run is handed over (started or not) or another completion is outstanding in the kernel, at
+// once with UNAVAILABLE when the kernel cannot complete (Prompt or Raw level, no completion in
+// the kernel), and otherwise with the kernel's answer when it comes. Neither side abandons a
+// question the kernel is answering: the kernel cannot be stopped in the middle of its
+// completion code. Instead the daemon stops waiting at its deadline and drops a later answer
+// by `req`, and the host holds a `submit_run` that arrives meanwhile and hands it to the
+// kernel as soon as the kernel has answered (a run is never dropped, reordered, or run twice).
+// An answer whose question came on an earlier connection is dropped. `complete` and
+// `completions` use no credit (one answer per question, each within a frame) and carry
+// `seq` 0.
+//
 // Evolution rules: see console/common/v1/common.proto. A daemon supports the current and the
 // previous host protocol major, so a new daemon reconnects to old hosts (spec §6.8).
 syntax = "proto3";
@@ -76,6 +90,8 @@ message HostMessage {
     Credit credit = 21;
     // The live screen of the running run, while the daemon watches it (spec §7.4 kind 3).
     console.common.v1.ScreenUpdate screen = 22;
+    // The answer to `complete` (since 1.1).
+    Completions completions = 23;
 
     // Reliable.
     KernelHello kernel_hello = 30;
@@ -104,6 +120,8 @@ message DaemonMessage {
     Terminate terminate = 27;
     Kill kill = 28;
     WatchScreen watch_screen = 29;
+    // Since 1.1.
+    Complete complete = 30;
   }
 }
 
@@ -187,6 +205,16 @@ message WatchScreen {
   bool watch = 2;
 }
 
+// Asks for the kernel's completions of the input editor's text (spec §4.8; since 1.1; K-0
+// `complete`): the text before and after the cursor, together at most 256 KiB, without NUL.
+// `req` is chosen by the daemon, non-zero and unique per connection. Answered by exactly one
+// `completions` (see the header).
+message Complete {
+  uint64 req = 1;
+  string before = 2;
+  string after = 3;
+}
+
 // ---------------------------------------------------------------------------
 // Host -> daemon (reliable)
 // ---------------------------------------------------------------------------
@@ -202,6 +230,9 @@ message RunStarted {
   bytes run = 1;
   uint64 at_ms = 2;
   console.common.v1.EnvPath cwd = 3;
+  // Bytes of type-ahead the kernel discarded right before the run, as its start marker counts
+  // them (spec §4.4 item 4; since 1.1).
+  uint64 type_ahead_discarded = 4;
 }
 
 // The run ended (spec §4.5): SUCCEEDED or FAILED (with `exit_code`) from its end marker,
@@ -245,4 +276,18 @@ message KernelExited {
 // The kernel could not be started (spec §6.6 `Failed`).
 message SpawnFailed {
   console.common.v1.FailureReason reason = 1;
+}
+
+// ---------------------------------------------------------------------------
+// Host -> daemon (not reliable)
+// ---------------------------------------------------------------------------
+
+// The answer to `complete` with the same `req` (since 1.1): ANSWERED with the kernel's items
+// (source KERNEL, in the shell's order, at most 4,096 and cut to fit a frame, `truncated` when
+// cut), or BUSY or UNAVAILABLE with none. Never TIMED_OUT: the deadline is the daemon's.
+message Completions {
+  uint64 req = 1;
+  console.common.v1.KernelCompletion kernel = 2;
+  repeated console.common.v1.CompletionItem items = 3;
+  bool truncated = 4;
 }

@@ -66,6 +66,26 @@ pub const MAX_DISTRO_NAME_BYTES: usize = 64;
 /// together, in bytes *(tunable)*. Windows bounds a command line to 32,767 characters.
 pub const MAX_LAUNCH_BYTES: usize = 128 * 1024;
 
+/// How long the daemon waits for a kernel's completions, in milliseconds *(tunable)* (spec
+/// §4.8: "Completions are requested with a deadline of 150 ms; a late answer is discarded").
+pub const COMPLETION_DEADLINE_MS: u32 = 150;
+
+/// The longest completion deadline a client may ask for, in milliseconds *(tunable)*. A larger
+/// request gets this deadline: no completion keeps the input editor waiting longer (spec §4.8).
+pub const MAX_COMPLETION_DEADLINE_MS: u32 = 1_000;
+
+/// Most items in one completion reply *(tunable)*. A longer list is cut and marked truncated;
+/// a reply is also cut to fit one frame (spec §7.2).
+pub const MAX_COMPLETION_ITEMS: usize = 4_096;
+
+/// Longest text or display text of one completion item, in bytes *(tunable)*. A producer drops
+/// a longer item.
+pub const MAX_COMPLETION_TEXT_BYTES: usize = 4 * 1024;
+
+/// Longest description of one completion item, in bytes *(tunable)*. A producer cuts a longer
+/// one ([`crate::completion::sanitize_description`]).
+pub const MAX_COMPLETION_DESCRIPTION_BYTES: usize = 1024;
+
 /// Smallest terminal width a kernel session is given, in columns (spec §3.9 "minimum of
 /// 20 columns × 4 rows", §7.6 "clamped to the minimum pane size").
 pub const MIN_TERMINAL_COLS: u16 = 20;
@@ -106,6 +126,8 @@ mod tests {
         assert_eq!(MAX_MARKER_PAYLOAD_BYTES, 4096);
         assert_eq!(MAX_OSC_BYTES, 1 << 20);
         assert_eq!((MIN_TERMINAL_COLS, MIN_TERMINAL_ROWS), (20, 4));
+        assert_eq!(COMPLETION_DEADLINE_MS, 150, "spec §4.8");
+        assert!(COMPLETION_DEADLINE_MS <= MAX_COMPLETION_DEADLINE_MS);
     }
 
     #[test]

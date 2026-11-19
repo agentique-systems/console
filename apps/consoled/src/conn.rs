@@ -414,7 +414,7 @@ pub async fn serve_connection<S>(
         "client connected"
     );
 
-    let ClientLink { frames, outlet } = lock(&hub).client_joined(conn);
+    let ClientLink { frames, outlet } = lock(&hub).client_joined(conn, accepted.negotiated);
     let mut writer_task =
         WriterTask(tokio::spawn(write_frames(outbound, frames, Arc::clone(&outlet), conn)));
 

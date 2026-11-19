@@ -1,19 +1,28 @@
 //! The client ↔ daemon protocol (spec §7): versions, the rules every request follows, and the
-//! wire forms of document synchronization (spec §7.4).
+//! wire forms of document synchronization (spec §7.4) and of the input editor's requests
+//! (spec §3.3, §4.8).
 //!
 //! The schema is `proto/console/client/v1/client.proto` ([`pb`]); its comments name the reply
 //! of every request. Every request gets exactly one answer: that reply or an error (spec §7.5).
-//! Mutating requests carry an [`OperationId`] and are applied at most once within
-//! [`IDEMPOTENCY_WINDOW`], across reconnects.
+//! Mutating requests carry an [`OperationKey`] and are applied at most once within
+//! [`IDEMPOTENCY_WINDOW`], across reconnects: an [`OperationId`] per request, or, for the
+//! high-rate requests of [`uses_sequence`] since 2.1, a [`SequencedId`] whose stream the daemon
+//! remembers instead of every request.
 
 use std::time::Duration;
 
+use console_domain::completion::{CompletionRequest, Completions};
 use console_domain::document::{Delta, Snapshot};
-use console_domain::ids::ViewId;
+use console_domain::history::{HistoryQuery, TextFilter, TextMatch};
+use console_domain::ids::{SurfaceId, ViewId};
+use console_domain::limits::{COMPLETION_DEADLINE_MS, MAX_COMPLETION_DEADLINE_MS};
 use console_domain::workspace::{LayoutError, LayoutNode};
 use prost::Message;
 
-use crate::common::convert::{ConvertError, WireId, id};
+use crate::common::convert::{
+    ConvertError, WireId, completion_items_to_wire, id, kernel_completion_from_wire,
+    kernel_completion_to_wire, optional_id, optional_id_bytes, optional_path,
+};
 use crate::common::error::{ErrorCode, RemoteError};
 use crate::common::handshake::ClientKind;
 use crate::version::ProtocolVersion;
@@ -24,11 +33,19 @@ pub use crate::wire::console::client::v1 as pb;
 use pb::client_message::Body as Request;
 use pb::server_message::Body as Answer;
 
-/// The client protocol version this build implements. Major 2 follows the earlier `console.v1`
-/// protocol (major 1), so that either side of such a mismatch refuses the handshake.
-pub const CURRENT: ProtocolVersion = ProtocolVersion::new(2, 0);
+/// Client protocol 2.0 (contract C-2.0).
+pub const V2_0: ProtocolVersion = ProtocolVersion::new(2, 0);
 
-/// Versions a daemon of this build serves.
+/// Client protocol 2.1 (contract C-2.1): completion and history requests, sequenced operation
+/// IDs, marker lines, and the discarded type-ahead of a run.
+pub const V2_1: ProtocolVersion = ProtocolVersion::new(2, 1);
+
+/// The client protocol version this build implements. Major 2 follows the earlier `console.v1`
+/// protocol (major 1), so that either side of such a mismatch refuses the handshake. A peer of
+/// 2.0 negotiates 2.0 (spec §7.2: minors only add).
+pub const CURRENT: ProtocolVersion = V2_1;
+
+/// Versions a daemon of this build serves: 2.0 and 2.1, by negotiation.
 pub const DAEMON_SUPPORTED: &[ProtocolVersion] = &[CURRENT];
 
 /// Versions a client of this build speaks. The GUI supports the current and the previous major
@@ -72,6 +89,116 @@ impl Default for OperationId {
     }
 }
 
+/// A stream of sequenced operations (since 2.1): 16 bytes chosen by the client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StreamId([u8; 16]);
+
+impl StreamId {
+    /// A fresh stream ID (a UUIDv7).
+    #[must_use]
+    pub fn new() -> Self {
+        Self(uuid::Uuid::now_v7().into_bytes())
+    }
+
+    /// The stream ID from its wire bytes.
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+
+    /// The wire bytes.
+    #[must_use]
+    pub const fn to_bytes(self) -> [u8; 16] {
+        self.0
+    }
+}
+
+impl Default for StreamId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A sequenced operation ID (since 2.1; spec §7.5): the request's stream and its counter, which
+/// grows by exactly one per request of the stream. The daemon remembers, per stream, only the
+/// highest counter it carried out and that request's answer, for [`IDEMPOTENCY_WINDOW`] after
+/// the stream's last use: a repeat of that request is answered again and not carried out, and
+/// a lower counter or a skipped one is refused (`UNSUPPORTED`) and not carried out. Only the
+/// requests of [`uses_sequence`] carry one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SequencedId {
+    /// The stream.
+    pub stream: StreamId,
+    /// The request's place in its stream, from 1.
+    pub counter: u64,
+}
+
+impl SequencedId {
+    /// Length of the wire form: the stream, then the counter big-endian.
+    pub const WIRE_LEN: usize = 24;
+
+    /// The plain operation ID this request carries to a 2.0 daemon, which does not know
+    /// sequences: derived from the stream and the counter, so that a repeat carries the same one
+    /// and stays idempotent (the first half of the stream ID, then the counter).
+    #[must_use]
+    pub fn as_operation_id(self) -> OperationId {
+        let mut bytes = [0u8; 16];
+        bytes[..8].copy_from_slice(&self.stream.0[..8]);
+        bytes[8..].copy_from_slice(&self.counter.to_be_bytes());
+        OperationId(bytes)
+    }
+}
+
+/// The idempotency key of a mutating request (spec §7.5): what its `operation_id` field holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OperationKey {
+    /// An operation ID of its own: 16 bytes.
+    Unique(OperationId),
+    /// A place in a stream of operations: 24 bytes (since 2.1).
+    Sequenced(SequencedId),
+}
+
+impl OperationKey {
+    /// The bytes of the `operation_id` field.
+    #[must_use]
+    pub fn to_wire(self) -> Vec<u8> {
+        match self {
+            OperationKey::Unique(id) => id.0.to_vec(),
+            OperationKey::Sequenced(SequencedId { stream, counter }) => {
+                let mut bytes = Vec::with_capacity(SequencedId::WIRE_LEN);
+                bytes.extend_from_slice(&stream.0);
+                bytes.extend_from_slice(&counter.to_be_bytes());
+                bytes
+            }
+        }
+    }
+
+    /// The key in an `operation_id` field: `None` when it is empty; an error for any length
+    /// other than 16 and 24, and for counter 0.
+    pub fn from_wire(bytes: &[u8]) -> Result<Option<OperationKey>, RemoteError> {
+        let malformed = |why: &str| Err(RemoteError::new(ErrorCode::Unsupported, why));
+        if let Ok(id) = <[u8; 16]>::try_from(bytes) {
+            return Ok(Some(OperationKey::Unique(OperationId(id))));
+        }
+        if let Ok(id) = <[u8; SequencedId::WIRE_LEN]>::try_from(bytes) {
+            let mut stream = [0u8; 16];
+            stream.copy_from_slice(&id[..16]);
+            let mut counter = [0u8; 8];
+            counter.copy_from_slice(&id[16..]);
+            let counter = u64::from_be_bytes(counter);
+            if counter == 0 {
+                return malformed("a sequenced operation id counts from 1");
+            }
+            let stream = StreamId(stream);
+            return Ok(Some(OperationKey::Sequenced(SequencedId { stream, counter })));
+        }
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        malformed("an operation id has 16 bytes, or 24 when sequenced")
+    }
+}
+
 /// The kind of successful reply a request gets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[allow(missing_docs)] // One variant per reply arm of `ServerMessage`, same names.
@@ -95,6 +222,8 @@ pub enum Reply {
     DaemonStatus,
     DaemonStopping,
     PaneDraft,
+    Completions,
+    History,
 }
 
 /// The reply a request gets when it succeeds; `None` for `hello`, which is answered by the
@@ -125,6 +254,8 @@ pub fn expected_reply(request: &Request) -> Option<Reply> {
         Request::FetchOutput(_) => Reply::OutputLines,
         Request::DaemonStatus(_) => Reply::DaemonStatus,
         Request::StopDaemon(_) => Reply::DaemonStopping,
+        Request::Complete(_) => Reply::Completions,
+        Request::QueryHistory(_) => Reply::History,
         Request::SetPaneState(_)
         | Request::SubscribeKernelSessions(_)
         | Request::DeleteWorkspace(_)
@@ -166,6 +297,8 @@ pub fn reply_kind(answer: &Answer) -> Option<Reply> {
         Answer::DaemonStatus(_) => Reply::DaemonStatus,
         Answer::DaemonStopping(_) => Reply::DaemonStopping,
         Answer::PaneDraft(_) => Reply::PaneDraft,
+        Answer::Completions(_) => Reply::Completions,
+        Answer::History(_) => Reply::History,
         Answer::Error(_)
         | Answer::HelloAck(_)
         | Answer::SnapshotPage(_)
@@ -204,7 +337,35 @@ pub fn is_mutating(request: &Request) -> bool {
             | Request::UnsubscribeKernelSessions(_)
             | Request::FetchOutput(_)
             | Request::DaemonStatus(_)
+            | Request::Complete(_)
+            | Request::QueryHistory(_)
     )
+}
+
+/// The requests that may carry a [`SequencedId`] instead of an [`OperationId`] (since 2.1):
+/// the high-rate ones, `input`, `resize`, and `set_pane_state`.
+#[must_use]
+pub fn uses_sequence(request: &Request) -> bool {
+    matches!(request, Request::Input(_) | Request::Resize(_) | Request::SetPaneState(_))
+}
+
+/// The protocol version that introduced a request: a connection that negotiated an earlier one
+/// gets `UNSUPPORTED` for it ([`check_request`]), and a client does not send it there.
+#[must_use]
+pub fn introduced_in(request: &Request) -> ProtocolVersion {
+    match request {
+        Request::Complete(_) | Request::QueryHistory(_) => V2_1,
+        _ => V2_0,
+    }
+}
+
+/// How long the daemon waits for a kernel's completions when a client asks for `deadline_ms`
+/// (spec §4.8): 0 is the default of 150 ms *(tunable)*, and no client gets more than
+/// [`MAX_COMPLETION_DEADLINE_MS`].
+#[must_use]
+pub fn completion_deadline(deadline_ms: u32) -> Duration {
+    let ms = if deadline_ms == 0 { COMPLETION_DEADLINE_MS } else { deadline_ms };
+    Duration::from_millis(u64::from(ms.min(MAX_COMPLETION_DEADLINE_MS)))
 }
 
 /// Fills one page of a list reply: items in order, at most `limit` of them (0: no count limit),
@@ -237,9 +398,15 @@ pub fn take_page<T: Message>(
     (page, more)
 }
 
-/// Checks a request after the handshake: a non-zero request ID, a body other than `hello`, and
-/// an operation ID exactly on mutating requests. Returns the operation ID, if any.
-pub fn check_request(message: &pb::ClientMessage) -> Result<Option<OperationId>, RemoteError> {
+/// Checks a request after the handshake, on a connection that negotiated `negotiated`: a
+/// non-zero request ID, a body other than `hello` that this version knows
+/// ([`introduced_in`]), and an operation key exactly on mutating requests, sequenced only on
+/// [`uses_sequence`] requests from 2.1. Returns the operation key, if any. Every refusal is
+/// `UNSUPPORTED` (spec §7.3: a malformed request).
+pub fn check_request(
+    message: &pb::ClientMessage,
+    negotiated: ProtocolVersion,
+) -> Result<Option<OperationKey>, RemoteError> {
     let unsupported = |why: &str| Err(RemoteError::new(ErrorCode::Unsupported, why));
     if message.request_id == 0 {
         return unsupported("request id 0");
@@ -248,15 +415,17 @@ pub fn check_request(message: &pb::ClientMessage) -> Result<Option<OperationId>,
     if matches!(body, Request::Hello(_)) {
         return unsupported("hello after the handshake");
     }
-    match (is_mutating(body), message.operation_id.len()) {
-        (true, 16) => {
-            let mut bytes = [0u8; 16];
-            bytes.copy_from_slice(&message.operation_id);
-            Ok(Some(OperationId::from_bytes(bytes)))
+    if negotiated < introduced_in(body) {
+        return unsupported("the request is not part of the protocol version of this connection");
+    }
+    match (is_mutating(body), OperationKey::from_wire(&message.operation_id)?) {
+        (true, Some(OperationKey::Sequenced(_))) if negotiated < V2_1 || !uses_sequence(body) => {
+            unsupported("only input, resize, and pane state carry a sequenced id, from 2.1")
         }
-        (true, _) => unsupported("a mutating request needs a 16-byte operation id"),
-        (false, 0) => Ok(None),
-        (false, _) => unsupported("only mutating requests carry an operation id"),
+        (true, Some(key)) => Ok(Some(key)),
+        (true, None) => unsupported("a mutating request needs an operation id"),
+        (false, None) => Ok(None),
+        (false, Some(_)) => unsupported("only mutating requests carry an operation id"),
     }
 }
 
@@ -273,6 +442,136 @@ pub fn apply_layout_request(
         layout.validate()?;
     }
     Ok(pb::ApplyLayout { view: view.to_wire(), expected_revision, layout: layout.map(Into::into) })
+}
+
+// ---------------------------------------------------------------------------------------------
+// The input editor (spec §3.3, §4.8; since 2.1)
+// ---------------------------------------------------------------------------------------------
+
+/// A `complete` request for the text of `request` in `surface`'s input editor, waiting at most
+/// `deadline_ms` for the kernel (0: the daemon's default; see [`completion_deadline`]).
+#[must_use]
+pub fn complete_request(
+    surface: SurfaceId,
+    request: &CompletionRequest,
+    deadline_ms: u32,
+) -> pb::Complete {
+    pb::Complete {
+        surface: surface.to_wire(),
+        before: request.before.clone(),
+        after: request.after.clone(),
+        deadline_ms,
+    }
+}
+
+/// The text of a `complete` request, checked ([`CompletionRequest::validate`]).
+impl TryFrom<&pb::Complete> for CompletionRequest {
+    type Error = ConvertError;
+
+    fn try_from(complete: &pb::Complete) -> Result<Self, ConvertError> {
+        let request =
+            CompletionRequest { before: complete.before.clone(), after: complete.after.clone() };
+        request
+            .validate()
+            .map_err(|e| ConvertError::Invalid { field: "complete", reason: e.to_string() })?;
+        Ok(request)
+    }
+}
+
+/// A reply as the daemon sends it: its items cut to fit one frame
+/// ([`completion_items_to_wire`]); `truncated` also when they were cut here.
+impl From<&Completions> for pb::Completions {
+    fn from(completions: &Completions) -> Self {
+        let (items, cut) = completion_items_to_wire(&completions.items);
+        pb::Completions {
+            items,
+            truncated: completions.truncated || cut,
+            kernel: kernel_completion_to_wire(completions.kernel),
+        }
+    }
+}
+
+/// A reply from the wire, checked ([`Completions::validate`]).
+impl TryFrom<pb::Completions> for Completions {
+    type Error = ConvertError;
+
+    fn try_from(completions: pb::Completions) -> Result<Self, ConvertError> {
+        let completions = Completions {
+            items: completions
+                .items
+                .into_iter()
+                .map(TryInto::try_into)
+                .collect::<Result<_, ConvertError>>()?,
+            truncated: completions.truncated,
+            kernel: kernel_completion_from_wire(completions.kernel)?,
+        };
+        completions
+            .validate()
+            .map_err(|e| ConvertError::Invalid { field: "completions", reason: e.to_string() })?;
+        Ok(completions)
+    }
+}
+
+/// The filters of a `query_history` request; its page (`after`, `limit`) is left empty.
+impl TryFrom<&HistoryQuery> for pb::QueryHistory {
+    type Error = ConvertError;
+
+    fn try_from(query: &HistoryQuery) -> Result<Self, ConvertError> {
+        let text = query.text.as_ref().map(|filter| {
+            let mode = match filter.mode {
+                TextMatch::Prefix => pb::TextMatch::Prefix,
+                TextMatch::Substring => pb::TextMatch::Substring,
+            };
+            pb::TextFilter {
+                text: filter.text.clone(),
+                mode: mode as i32,
+                ignore_case: filter.ignore_case,
+            }
+        });
+        Ok(pb::QueryHistory {
+            workspace: optional_id_bytes(query.workspace),
+            directory: query
+                .directory
+                .as_ref()
+                .map(crate::common::pb::EnvPath::try_from)
+                .transpose()?,
+            text,
+            after: Vec::new(),
+            limit: 0,
+        })
+    }
+}
+
+/// The filters of a `query_history` request, checked ([`HistoryQuery::validate`]). Its page is
+/// read from the message: `after` with [`optional_id`], `limit` as it is.
+impl TryFrom<&pb::QueryHistory> for HistoryQuery {
+    type Error = ConvertError;
+
+    fn try_from(query: &pb::QueryHistory) -> Result<Self, ConvertError> {
+        let text = match &query.text {
+            None => None,
+            Some(filter) => Some(TextFilter {
+                text: filter.text.clone(),
+                mode: match pb::TextMatch::try_from(filter.mode) {
+                    Ok(pb::TextMatch::Prefix) => TextMatch::Prefix,
+                    Ok(pb::TextMatch::Substring) => TextMatch::Substring,
+                    Ok(pb::TextMatch::Unspecified) | Err(_) => {
+                        return Err(ConvertError::UnknownEnum("mode"));
+                    }
+                },
+                ignore_case: filter.ignore_case,
+            }),
+        };
+        let history = HistoryQuery {
+            workspace: optional_id("workspace", &query.workspace)?,
+            directory: optional_path(query.directory.clone())?,
+            text,
+        };
+        history
+            .validate()
+            .map_err(|e| ConvertError::Invalid { field: "query_history", reason: e.to_string() })?;
+        Ok(history)
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

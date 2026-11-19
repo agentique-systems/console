@@ -89,7 +89,7 @@ fn lines_64k() -> Result<Vec<LogicalLine>, String> {
     let mut lines = Vec::new();
     let mut bytes = 0;
     while bytes < 64 * 1024 {
-        let line = LogicalLine { text: styled(100, lines.len())?, cells: 100, continues: false };
+        let line = LogicalLine::segment(styled(100, lines.len())?, 100, false);
         bytes += prost::Message::encoded_len(&common::pb::Line::from(&line)) + 3;
         lines.push(line);
     }
