@@ -608,9 +608,11 @@ impl Hub {
                 next
             }
             Outcome::Planned(answer, mut plan) => {
-                let Some(outlet) = self.clients.get(&conn).cloned() else { return Next::Continue };
-                plan.effect(Effect::Reply { outlet, frame: message(request_id, answer) });
+                if let Some(outlet) = self.clients.get(&conn).cloned() {
+                    plan.effect(Effect::Reply { outlet, frame: message(request_id, answer) });
+                }
                 self.submit(plan, permit);
+                self.after_kernel_change();
                 Next::Continue
             }
             Outcome::Read(plan) => {
@@ -620,6 +622,7 @@ impl Hub {
             Outcome::Stopping(answer, plan) => {
                 self.send_reply(conn, message(request_id, answer));
                 self.submit(plan, permit);
+                self.after_kernel_change();
                 Next::Close
             }
         }

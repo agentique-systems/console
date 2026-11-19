@@ -22,8 +22,8 @@ use console_domain::document::{CellKind, OutputCell, SystemNotice};
 use console_domain::env::EnvPath;
 use console_domain::ids::{CellId, DocumentId, KernelSessionId, RunId, SurfaceId};
 use console_domain::kernel::{
-    FailureReason, KernelEvent, KernelLevel, KernelSession, KernelSessionInfo, KernelState,
-    LaunchSpec, LostReason, TerminalSize, Termination,
+    FailureReason, KernelEvent, KernelExit, KernelLevel, KernelSession, KernelSessionInfo,
+    KernelState, LaunchSpec, LostReason, TerminalSize, Termination,
 };
 use console_domain::output::{LogicalLine, OutputSource};
 use console_domain::run::{RunOrigin, RunStatus};
@@ -475,8 +475,19 @@ impl Notebook {
         let resent = status.next_seq.saturating_sub(1);
         kernel.catch_up = (resent > kernel.routed).then_some(resent);
         let ending = matches!(kernel.session.state(), KernelState::Ending(_));
+        if ending && !status.launched {
+            // Ended before its kernel was launched: the host ends the session without one,
+            // and so does the daemon.
+            let terminate = HostRequest::Command(HostCommand::Terminate);
+            plan.effect(Effect::Host { kernel: id, request: terminate });
+            let exited = kernel.session.apply(KernelEvent::Exited(KernelExit::Unknown));
+            if let Ok(Some(termination)) = exited {
+                self.terminate(id, termination, now.wall, None, &mut plan, now);
+            }
+            return plan;
+        }
         let command = if !status.launched {
-            Some(if ending { HostCommand::Terminate } else { launch_command(kernel) })
+            Some(launch_command(kernel))
         } else if ending {
             Some(HostCommand::Terminate)
         } else {
