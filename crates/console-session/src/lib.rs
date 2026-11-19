@@ -10,12 +10,13 @@
 //!   8 MB budget; the host's side of the kernel channel of a Full-level kernel (start, hello,
 //!   runs and their verified markers, fallback to Raw level, spec §4.2–§4.4); live screens of
 //!   the running run only while watched, with its title and directory; input events into
-//!   bytes; resize, interrupt, terminate, kill; and the host half of host protocol 1.0
-//!   (handshake, `status`, reliability, credit). Sans I/O: the driver feeds it and carries out
-//!   its [`Action`]s.
+//!   bytes (a Full run's once its start marker arrived); resize, interrupt, terminate, kill;
+//!   and the host half of host protocol 1.0 (handshake, `status`, reliability, credit). Sans
+//!   I/O: the driver feeds it and carries out its [`Action`]s.
 //! * [`convert`] — the emulator's lines and screens in the domain's types.
 //! * [`osc`] — titles and working directories that programs report (OSC 0/2/7/9;9).
-//! * [`input`] — committed text and pastes into bytes (the key encoder joins in M1).
+//! * [`input`] — input events into bytes with the terminal's modes of the moment, through the
+//!   key encoder of `console-terminal` (ADR-105).
 //!
 //! The emulator library is chosen by `console-terminal`'s features (spec §5.7); the engine is
 //! generic over [`console_terminal::VtScreen`]. The daemon's side of the protocol is

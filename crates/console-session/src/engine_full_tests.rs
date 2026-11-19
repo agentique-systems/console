@@ -386,6 +386,29 @@ fn a_full_kernel_reports_its_startup_output_and_is_ready_after_its_hello() {
     assert!(world.rebinds.is_empty() && !world.closed);
 }
 
+/// Spec §5.8 item 3, ADR-105, ADR-111: the pseudoconsole's own start-up sequences reach the
+/// emulator before the program's first byte: their modes are in effect (focus reports,
+/// win32-input-mode) and their device-attributes query is answered at once; they are output of
+/// no stream.
+#[test]
+fn the_transports_start_up_sequences_set_modes_and_are_answered_but_are_no_output() {
+    let mut world = full_world();
+    world.launch(KernelLevel::Full);
+    world.engine.transport_start(b"\x1b[1t\x1b[c\x1b[?1004h\x1b[?9001h");
+    world.pump();
+    let modes = world.engine.emulator().expect("an emulator").modes();
+    assert!(modes.focus_events && modes.win32_input, "{modes:?}");
+    assert!(
+        world.written.starts_with(b"\x1b[?") && world.written.ends_with(b"c"),
+        "a DA1 answer: {:?}",
+        String::from_utf8_lossy(&world.written)
+    );
+    let token = world.init();
+    world.pty(b"profile\r\n");
+    world.pty(&Marker::Hello { token }.encode());
+    assert_eq!(world.lines[&OutputStream::Startup], ["profile"]);
+}
+
 /// Spec §4.3–§4.5, §4.9: a run's output is exactly what lies between its start and end markers;
 /// its status comes from the end marker (`Unknown` without one) and its directory from
 /// `finished`, whichever of the two streams brings its part first.

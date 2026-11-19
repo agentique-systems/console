@@ -835,12 +835,11 @@ impl<S: VtScreen> Engine<S> {
         Ok(())
     }
 
-    /// Writes an input event with the terminal's current modes (spec §5.5); its credit returns
-    /// once written, or now if it writes nothing.
+    /// Writes an input event with the terminal's modes as of the last byte fed (spec §5.5,
+    /// ADR-105); its credit returns once written, or now if it writes nothing.
     fn write_input(&mut self, event: &console_domain::input::InputEvent, credit: WriteCredit) {
-        let bracketed =
-            self.emulator.as_ref().is_some_and(|emulator| emulator.modes().bracketed_paste);
-        let bytes = self.encoder.encode(event, bracketed);
+        let modes = self.emulator.as_ref().map(Emulator::modes).unwrap_or_default();
+        let bytes = self.encoder.encode(event, &modes);
         if bytes.is_empty() {
             self.written(credit);
         } else {
@@ -1140,6 +1139,23 @@ impl<S: VtScreen> Engine<S> {
             self.handed.finished(run);
         }
         self.push_event(&HostEvent::SpawnFailed(reason));
+    }
+
+    /// The pseudoterminal transport's own start-up sequences, which came before the program's
+    /// first byte (`console_pty::PtyReader::take_startup_noise`; ConPTY's `CSI 1 t`, `CSI c`,
+    /// `CSI ? 1004 h`, `CSI ? 9001 h`). They reach the emulator first, so that the modes they set
+    /// are in effect (focus reports, win32-input-mode: ADR-105, ADR-111) and their device
+    /// attributes query is answered at once (ADR-111: unanswered, the console host takes the
+    /// program's first answer for its own); they never become output of any stream (spec §5.8
+    /// item 3).
+    pub fn transport_start(&mut self, bytes: &[u8]) {
+        let Some(emulator) = self.emulator.as_mut() else { return };
+        emulator.feed_all(bytes);
+        let replies = emulator.take_replies();
+        drop(emulator.take_output());
+        if !replies.is_empty() && self.kernel == KernelPhase::Running {
+            self.actions.push_back(Action::Write { bytes: replies, credit: None });
+        }
     }
 
     /// Feeds the next pseudoterminal bytes, in order, and returns how many were taken: all of

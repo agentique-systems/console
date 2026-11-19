@@ -640,6 +640,7 @@ pub async fn serve(
                 }
             },
             chunk = output_rx.recv(), if take_output => match chunk {
+                Some(Output::TransportStart(bytes)) => engine.transport_start(&bytes),
                 Some(Output::Bytes(bytes)) => pending = Some((bytes, 0)),
                 Some(Output::End) | None => {
                     grace.stop();

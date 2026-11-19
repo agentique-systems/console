@@ -8,6 +8,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+# The input events the key encoder takes (spec §5.5, contract C-2.0).
+console-domain = { workspace = true }
 thiserror = { workspace = true }
 memchr = { workspace = true }
 # Reads the packed cell layout from libghostty-vt's type manifest (`ghostty_type_json`).
@@ -17,6 +19,8 @@ serde_json = { workspace = true }
 # The driver and the result format of the benchmark under `benches/` (spec §1.5).
 console-benchmarks = { path = "../../benchmarks" }
 proptest = { workspace = true }
+# The agreement test in `tests/width_agreement.rs` (spec §8.2).
+console-text = { workspace = true }
 
 # Emulator throughput under the benchmark driver (`cargo xtask bench`, spec §1.5).
 [[bench]]

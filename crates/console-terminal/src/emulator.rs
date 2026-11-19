@@ -182,7 +182,43 @@ enum Erase {
     Scrollback,
 }
 
-/// Recognizes ED 2 and ED 3 (`CSI 2 J`, `CSI 3 J`) at their exact byte positions across feeds.
+/// The key-encoding modes the library does not keep, followed by the adapter at their exact
+/// byte positions (spec §5.5): xterm `modifyOtherKeys` (XTMODKEYS `CSI > 4 ; Pv m`, reset by
+/// `CSI > 4 n`, `CSI > m`, and RIS) and ConPTY's win32-input-mode (`CSI ? 9001 h`/`l`, which
+/// the pinned console host writes when it starts and when it closes, ADR-105). Saving and
+/// restoring private modes (`CSI ? … s`/`r`) does not cover win32-input-mode, and RIS leaves it
+/// as it is: it is the console host's request, not the program's state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct KeyModes {
+    modify_other_keys: u8,
+    win32_input: bool,
+}
+
+impl KeyModes {
+    fn follow(&mut self, step: Step) {
+        match step {
+            Step::Csi(csi) => {
+                if let Some(level) = csi.modify_other_keys() {
+                    self.modify_other_keys = u8::try_from(level).unwrap_or(u8::MAX);
+                }
+                if csi.private_mode() && csi.win32_input && csi.last != b'r' {
+                    self.win32_input = csi.last == b'h';
+                }
+            }
+            // RIS: every xterm resource returns to its initial value.
+            Step::Esc(b'c') => self.modify_other_keys = 0,
+            _ => {}
+        }
+    }
+
+    fn apply(self, modes: &mut Modes) {
+        modes.modify_other_keys = self.modify_other_keys;
+        modes.win32_input = self.win32_input;
+    }
+}
+
+/// Recognizes ED 2 and ED 3 (`CSI 2 J`, `CSI 3 J`) at their exact byte positions across feeds,
+/// and follows the [`KeyModes`] on the way.
 ///
 /// Libraries do not report these, so the adapter follows the library's parser state
 /// (`parse.rs`): escape sequences start anywhere, CAN and SUB cancel, C0 controls inside a
@@ -193,11 +229,17 @@ enum Erase {
 struct EraseScanner {
     parse: Follower,
     dialect: ParserDialect,
+    keys: KeyModes,
 }
 
 impl EraseScanner {
     fn new(dialect: ParserDialect) -> Self {
-        Self { parse: Follower::new(dialect), dialect }
+        Self { parse: Follower::new(dialect), dialect, keys: KeyModes::default() }
+    }
+
+    /// The parser back in the ground state; the key modes persist (spec §5.3).
+    fn restart(&mut self) {
+        self.parse = Follower::new(self.dialect);
     }
 
     /// Scans `bytes` up to and including the final byte of the first ED 2 or ED 3. Returns how
@@ -217,7 +259,9 @@ impl EraseScanner {
             }
             let byte = bytes[index];
             index += 1;
-            match self.parse.step(byte) {
+            let step = self.parse.step(byte);
+            self.keys.follow(step);
+            match step {
                 Step::Started => start = index - 1,
                 Step::Csi(csi) => {
                     let erase = match csi.erase_display(self.dialect) {
@@ -383,7 +427,7 @@ impl<S: VtScreen> Emulator<S> {
         }
         let output = self.take_output();
         self.clear_screen();
-        self.erase = EraseScanner::new(S::PARSER);
+        self.erase.restart();
         drop(self.screen.take_scrolled_rows());
         let raw = self.screen.take_replies();
         filter_replies(&raw, &mut self.replies);
@@ -428,7 +472,7 @@ impl<S: VtScreen> Emulator<S> {
     /// The live screen's changes since the last update (spec §7.4 kind 3), or `None` when
     /// nothing changed or a synchronized update holds the screen (spec §5.3).
     pub fn take_screen_update(&mut self) -> Option<ScreenUpdate> {
-        let modes = self.screen.modes();
+        let modes = self.modes();
         if modes.synchronized_update {
             return None;
         }
@@ -480,9 +524,16 @@ impl<S: VtScreen> Emulator<S> {
         self.screen.cursor()
     }
 
-    /// Current terminal modes: what input encoding and rendering need (spec §5.5).
+    /// Current terminal modes: what input encoding ([`crate::input`]) and rendering need (spec
+    /// §5.5), as of the last byte fed. The library's modes, plus `modifyOtherKeys` and
+    /// win32-input-mode, which the adapter follows itself. A transport's own requests count
+    /// like a program's: the pinned ConPTY's start-up sequence (`CSI ? 1004 h`,
+    /// `CSI ? 9001 h`), fed before any output, turns on focus reports and win32-input-mode,
+    /// and its `CSI c` is answered (ADR-105, ADR-111); it prints nothing.
     pub fn modes(&self) -> Modes {
-        self.screen.modes()
+        let mut modes = self.screen.modes();
+        self.erase.keys.apply(&mut modes);
+        modes
     }
 
     /// Row `row` of the visible screen (0 is the top). Out-of-range rows are empty.
@@ -579,6 +630,7 @@ fn mode_sequences(modes: &Modes) -> Vec<u8> {
     if modes.app_keypad {
         out.extend_from_slice(b"\x1b=");
     }
+    out.extend_from_slice(if modes.alternate_scroll { b"\x1b[?1007h" } else { b"\x1b[?1007l" });
     if modes.kitty_keyboard != 0 {
         out.extend_from_slice(format!("\x1b[>{}u", modes.kitty_keyboard).as_bytes());
     }
@@ -762,6 +814,116 @@ mod tests {
 
         fn end_synchronized_update(&mut self) {
             self.0.end_synchronized_update();
+        }
+    }
+
+    fn emulator() -> crate::DefaultEmulator {
+        crate::DefaultEmulator::new(20, 4, ScreenOptions::default()).unwrap()
+    }
+
+    /// Spec §5.5: the key modes the library does not keep are followed at their byte
+    /// positions, in any split of the stream, and persist across runs (§5.3).
+    #[test]
+    fn key_modes_follow_the_stream() {
+        // Pieces of a stream and the modes after each.
+        let pieces: [(&[u8], (u8, bool)); 5] = [
+            (b"a", (0, false)),
+            (b"\x1b[?9001h", (0, true)),
+            (b"\x1b[>4;2mb", (2, true)),
+            (b"\x1b[?1004;9001l", (2, false)),
+            (b"\x1b[>4;1m", (1, false)),
+        ];
+        let stream: Vec<u8> = pieces.iter().flat_map(|(bytes, _)| bytes.iter().copied()).collect();
+        let mut at = 0;
+        let expected: Vec<(usize, (u8, bool))> = pieces
+            .iter()
+            .map(|(bytes, modes)| {
+                at += bytes.len();
+                (at, *modes)
+            })
+            .collect();
+        for cut in 0..=stream.len() {
+            let mut emulator = emulator();
+            let (a, b) = stream.split_at(cut);
+            emulator.feed_all(a);
+            emulator.feed_all(b);
+            let modes = emulator.modes();
+            assert_eq!((modes.modify_other_keys, modes.win32_input), (1, false), "cut at {cut}");
+        }
+        for (at, (level, win32)) in expected {
+            let mut emulator = emulator();
+            emulator.feed_all(&stream[..at]);
+            let modes = emulator.modes();
+            assert_eq!((modes.modify_other_keys, modes.win32_input), (level, win32), "at {at}");
+        }
+        let mut emulator = emulator();
+        emulator.feed_all(b"\x1b[?9001h\x1b[>4;2m");
+        drop(emulator.finish_run());
+        let modes = emulator.modes();
+        assert_eq!((modes.modify_other_keys, modes.win32_input), (2, true), "after the run");
+        // RIS resets modifyOtherKeys; win32-input-mode is the console host's request.
+        emulator.feed_all(b"\x1bc");
+        let modes = emulator.modes();
+        assert_eq!((modes.modify_other_keys, modes.win32_input), (0, true));
+    }
+
+    #[test]
+    fn modify_other_keys_sequences() {
+        for (sequence, level) in [
+            (&b"\x1b[>4;2m"[..], 2),
+            (b"\x1b[>4;1m", 1),
+            (b"\x1b[>4;3m", 3),
+            (b"\x1b[>4;2;9m", 2),
+            (b"\x1b[>4;2m\x1b[>4m", 0),
+            (b"\x1b[>4;2m\x1b[>4;m", 0),
+            (b"\x1b[>4;2m\x1b[>m", 0),
+            (b"\x1b[>4;2m\x1b[>4n", 0),
+            (b"\x1b[>4;2m\x1bc", 0),
+            // Other resources, other markers, and SGR leave it alone.
+            (b"\x1b[>4;2m\x1b[>1;2m", 2),
+            (b"\x1b[>4;2m\x1b[>0m", 2),
+            (b"\x1b[>4;2m\x1b[4;0m", 2),
+            (b"\x1b[>4;2m\x1b[?4m", 2),
+            (b"\x1b[>4;2m\x1b[>4 m", 2),
+            (b"\x1b[>4;2m\x1b[>4;0\x18m", 2),
+            (b"\x1b[>4;99999m", 255),
+        ] {
+            let mut emulator = emulator();
+            emulator.feed_all(sequence);
+            assert_eq!(emulator.modes().modify_other_keys, level, "{sequence:?}");
+        }
+    }
+
+    /// Alternate scroll is the library's mode 1007, on by default (libghostty-vt's default, as
+    /// in most terminals; xterm's is off).
+    #[test]
+    fn alternate_scroll_is_mode_1007() {
+        let mut emulator = emulator();
+        assert!(emulator.modes().alternate_scroll);
+        emulator.feed_all(b"\x1b[?1007l");
+        assert!(!emulator.modes().alternate_scroll);
+        drop(emulator.finish_run());
+        assert!(!emulator.modes().alternate_scroll, "modes persist across runs");
+        emulator.feed_all(b"\x1b[?1007h");
+        assert!(emulator.modes().alternate_scroll);
+    }
+
+    #[test]
+    fn win32_input_mode_is_a_private_mode() {
+        for (sequence, on) in [
+            (&b"\x1b[?9001h"[..], true),
+            (b"\x1b[?1004;9001h", true),
+            (b"\x1b[?9001h\x1b[?9001l", false),
+            (b"\x1b[9001h", false),
+            (b"\x1b[?9001$p", false),
+            (b"\x1b[?90010h", false),
+            (b"\x1b[?9001h\x1b[?9001s\x1b[?9001l\x1b[?9001r", false),
+            // An 8-bit CSI inside a sequence starts a control sequence (libghostty-vt).
+            (b"\x1b\x9b?9001h", true),
+        ] {
+            let mut emulator = emulator();
+            emulator.feed_all(sequence);
+            assert_eq!(emulator.modes().win32_input, on, "{sequence:?}");
         }
     }
 

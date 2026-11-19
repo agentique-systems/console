@@ -70,6 +70,9 @@ const FIRST_CHANNEL_LINES: usize = 2;
 /// What the reader hands over, in order.
 #[derive(Debug)]
 pub enum Output {
+    /// The transport's own start-up sequences, before the program's first byte
+    /// (`console_session::Engine::transport_start`).
+    TransportStart(Vec<u8>),
     /// The next bytes.
     Bytes(Vec<u8>),
     /// The output ended.
@@ -433,12 +436,10 @@ fn read_loop(mut reader: console_pty::PtyReader, output: &mpsc::Sender<Output>) 
         tracing::trace!(target: "console_host::hop", hop = "pty_read", bytes = read);
         if first {
             first = false;
+            // Not output, but the emulator must see it first (spec §5.8 item 3, ADR-111).
             let noise = reader.take_startup_noise();
-            if !noise.is_empty() {
-                tracing::debug!(
-                    bytes = noise.len(),
-                    "the pseudoconsole's start-up sequence was dropped"
-                );
+            if !noise.is_empty() && output.blocking_send(Output::TransportStart(noise)).is_err() {
+                return;
             }
         }
         buffer.truncate(read);

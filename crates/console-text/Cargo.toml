@@ -1,0 +1,19 @@
+[package]
+name = "console-text"
+description = "Unicode cell widths, grapheme clusters, and wrapping of output lines, shared by the emulator adapter and the GUI (spec §8.2)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+console-domain.workspace = true
+unicode-segmentation.workspace = true
+unicode-width.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

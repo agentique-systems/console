@@ -1041,6 +1041,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "console-document-view"
+version = "0.1.0"
+dependencies = [
+ "console-domain",
+ "console-protocol",
+ "console-text",
+ "criterion 0.7.0",
+ "proptest",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "console-domain"
 version = "0.1.0"
 dependencies = [
@@ -1149,6 +1161,7 @@ name = "console-pty"
 version = "0.1.0"
 dependencies = [
  "console-domain",
+ "console-terminal",
  "libc",
  "proptest",
  "rustix",
@@ -1208,10 +1221,22 @@ name = "console-terminal"
 version = "0.1.0"
 dependencies = [
  "console-benchmarks",
+ "console-domain",
+ "console-text",
  "memchr",
  "proptest",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "console-text"
+version = "0.1.0"
+dependencies = [
+ "console-domain",
+ "proptest",
+ "unicode-segmentation",
+ "unicode-width 0.2.3",
 ]
 
 [[package]]

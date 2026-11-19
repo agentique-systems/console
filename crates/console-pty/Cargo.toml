@@ -61,6 +61,9 @@ rustix = { workspace = true, features = ["fs", "process", "pty", "termios"] }
 libc.workspace = true
 
 [dev-dependencies]
+# The key encoder and the emulator, for keys through a real pseudoterminal
+# (`tests/contract/keys.rs`, spec §5.5): the session host's input path end to end.
+console-terminal.workspace = true
 proptest.workspace = true
 sha2.workspace = true
 tempfile.workspace = true

@@ -201,7 +201,13 @@ fn numbered_rows<S: VtScreen>(cols: u16, rows: u16) -> Result<Emulator<S>, Strin
 // Screen cases (spec §5.2, §15.2)
 // ---------------------------------------------------------------------------------------------
 
-/// A new emulator: requested size, cursor at (0, 0), blank, default modes, no output.
+/// The modes of a fresh terminal: everything off except alternate scroll (DECSET 1007), which
+/// libghostty-vt starts with, as most terminals do (xterm's default is off).
+fn initial_modes() -> Modes {
+    Modes { alternate_scroll: true, ..Modes::default() }
+}
+
+/// A new emulator: requested size, cursor at (0, 0), blank, initial modes, no output.
 pub(crate) fn fresh_screen<S: VtScreen>() -> CaseResult {
     let mut s = screen::<S>(80, 24)?;
     ensure_eq!(s.size(), (80, 24), "size");
@@ -209,7 +215,7 @@ pub(crate) fn fresh_screen<S: VtScreen>() -> CaseResult {
     ensure!(s.cursor().visible, "cursor is visible");
     ensure!(!s.cursor().pending_wrap, "no pending wrap");
     ensure!(rows_of(&s).iter().all(|row| *row == Row::default()), "all rows are blank");
-    ensure_eq!(s.modes(), Modes::default(), "modes");
+    ensure_eq!(s.modes(), initial_modes(), "modes");
     ensure_eq!(replies(&mut s), "", "replies");
     ensure!(s.take_output().is_empty(), "no output");
     ensure_eq!(s.row(24), Row::default(), "row below the screen");
@@ -872,7 +878,9 @@ pub(crate) fn input_mode_flags<S: VtScreen>() -> CaseResult {
     step("\x1b=", |m| m.app_keypad, "application keypad on")?;
     step("\x1b>", |m| !m.app_keypad, "application keypad off")?;
     step("\x1b[?1;2004h", |m| m.app_cursor && m.bracketed_paste, "two modes in one sequence")?;
-    step("\x1b[?1;2004l", |m| *m == Modes::default(), "all modes off again")?;
+    step("\x1b[?1;2004l", |m| *m == initial_modes(), "all modes off again")?;
+    step("\x1b[?1007l", |m| !m.alternate_scroll, "alternate scroll off")?;
+    step("\x1b[?1007h", |m| *m == initial_modes(), "alternate scroll on")?;
     Ok(())
 }
 
@@ -1009,10 +1017,11 @@ pub(crate) fn save_and_restore_cursor<S: VtScreen>() -> CaseResult {
 
 /// RIS returns the screen to its initial state.
 pub(crate) fn full_reset<S: VtScreen>() -> CaseResult {
-    let mut s = fed::<S>(20, 3, "text\x1b[?2004h\x1b[?1h\x1b[?1000h\x1b[2;3r\x1b[31m\x1bc")?;
+    let mut s =
+        fed::<S>(20, 3, "text\x1b[?2004h\x1b[?1h\x1b[?1000h\x1b[?1007l\x1b[2;3r\x1b[31m\x1bc")?;
     ensure_eq!(pos(&s), (0, 0), "cursor after RIS");
     ensure_eq!(texts(&s), strings(&["", "", ""]), "screen after RIS");
-    ensure_eq!(s.modes(), Modes::default(), "modes after RIS");
+    ensure_eq!(s.modes(), initial_modes(), "modes after RIS");
     s.feed_all(b"x");
     ensure_eq!(styled(&s.row(0)), vec![("x".to_owned(), Style::default())], "style after RIS");
     Ok(())
