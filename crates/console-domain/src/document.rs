@@ -607,7 +607,8 @@ impl Document {
             let started_same = old.execution_number == new.execution_number
                 && old.started_at == new.started_at
                 && old.cwd_before == new.cwd_before
-                && old.verified == new.verified;
+                && old.verified == new.verified
+                && old.type_ahead_discarded == new.type_ahead_discarded;
             if !started_same || (old.interactive && !new.interactive) {
                 return Err(DocumentError::Inconsistent("a started run's start changed"));
             }
@@ -806,8 +807,9 @@ impl Document {
     }
 
     /// The kernel reported that a queued run started, with this execution number (from
-    /// [`crate::kernel::KernelSession::run_started`]), its working directory, and whether its
-    /// boundaries are verified (spec §4.9).
+    /// [`crate::kernel::KernelSession::run_started`]), its working directory, whether its
+    /// boundaries are verified (spec §4.9), and the bytes of type-ahead discarded before it
+    /// (spec §4.4 item 4).
     pub fn start_run(
         &mut self,
         id: RunId,
@@ -815,6 +817,7 @@ impl Document {
         at: Timestamp,
         cwd_before: Option<EnvPath>,
         verified: bool,
+        type_ahead_discarded: u64,
     ) -> Result<Delta> {
         let run = self.existing_run(id)?;
         if run.status != RunStatus::Queued {
@@ -826,6 +829,7 @@ impl Document {
             started_at: Some(at),
             cwd_before,
             verified,
+            type_ahead_discarded,
             ..run.clone()
         };
         self.commit(vec![DocumentChange::RunUpdated(started)])

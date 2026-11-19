@@ -2,7 +2,7 @@
 //! versions, and document synchronization on the wire (spec §7.2, §7.4, §7.5).
 
 use console_domain::document::{Document, NewCell, Snapshot};
-use console_domain::ids::{CellId, DocumentId, KernelSessionId, RunId, SurfaceId};
+use console_domain::ids::{CellId, DocumentId, KernelSessionId, RunId};
 use console_domain::run::{RunOrigin, RunStatus};
 use console_domain::time::Timestamp;
 use prost::Message;
@@ -55,6 +55,8 @@ fn every_request() -> Vec<Request> {
         Request::FetchOutput(Default::default()),
         Request::DaemonStatus(Default::default()),
         Request::StopDaemon(Default::default()),
+        Request::Complete(Default::default()),
+        Request::QueryHistory(Default::default()),
     ]
 }
 
@@ -81,6 +83,8 @@ fn every_answer() -> Vec<Answer> {
         Answer::DaemonStatus(Default::default()),
         Answer::DaemonStopping(Default::default()),
         Answer::PaneDraft(Default::default()),
+        Answer::Completions(Default::default()),
+        Answer::History(Default::default()),
         Answer::SnapshotPage(Default::default()),
         Answer::Delta(Default::default()),
         Answer::Screen(Default::default()),
@@ -134,19 +138,26 @@ fn mutating_requests_and_only_they_carry_an_operation_id() {
     assert!(!is_mutating(&Request::FetchOutput(Default::default())));
 
     let op = OperationId::new();
+    let unique = Some(OperationKey::Unique(op));
     let message = |body: Request, op: Vec<u8>| pb::ClientMessage {
         request_id: 7,
         operation_id: op,
         body: Some(body),
     };
-    let insert = Request::InsertCell(Default::default());
-    assert_eq!(check_request(&message(insert.clone(), op.to_bytes().to_vec())), Ok(Some(op)));
-    let refused = check_request(&message(insert.clone(), Vec::new())).unwrap_err();
-    assert_eq!(refused.code, ErrorCode::Unsupported);
-    assert!(check_request(&message(insert, vec![1; 15])).is_err());
-    let fetch = Request::FetchOutput(Default::default());
-    assert_eq!(check_request(&message(fetch.clone(), Vec::new())), Ok(None));
-    assert!(check_request(&message(fetch, op.to_bytes().to_vec())).is_err());
+    for version in [V2_0, V2_1] {
+        let check = |message: &pb::ClientMessage| check_request(message, version);
+        let insert = Request::InsertCell(Default::default());
+        assert_eq!(check(&message(insert.clone(), op.to_bytes().to_vec())), Ok(unique));
+        let refused = check(&message(insert.clone(), Vec::new())).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::Unsupported);
+        assert!(check(&message(insert, vec![1; 15])).is_err());
+        let fetch = Request::FetchOutput(Default::default());
+        assert_eq!(check(&message(fetch.clone(), Vec::new())), Ok(None));
+        assert!(check(&message(fetch, op.to_bytes().to_vec())).is_err());
+        // A 2.0 client's input keeps its plain operation ID on either version.
+        let input = Request::Input(Default::default());
+        assert_eq!(check(&message(input, op.to_bytes().to_vec())), Ok(unique));
+    }
 }
 
 #[test]
@@ -156,21 +167,195 @@ fn malformed_envelopes_are_refused() {
         operation_id: Vec::new(),
         body: Some(Request::ListProfiles(Default::default())),
     };
-    assert!(check_request(&zero).is_err());
+    assert!(check_request(&zero, CURRENT).is_err());
     let empty = pb::ClientMessage { request_id: 1, operation_id: Vec::new(), body: None };
-    assert!(check_request(&empty).is_err());
+    assert!(check_request(&empty, CURRENT).is_err());
     let late_hello = pb::ClientMessage {
         request_id: 1,
         operation_id: Vec::new(),
         body: Some(Request::Hello(Default::default())),
     };
-    assert!(check_request(&late_hello).is_err());
+    assert!(check_request(&late_hello, CURRENT).is_err());
+}
+
+#[test]
+fn sequenced_ids_are_for_high_rate_requests_from_2_1() {
+    // Plan decision 1: input, resize, and pane state carry a stream and a counter.
+    let id = SequencedId { stream: StreamId::new(), counter: 7 };
+    let key = OperationKey::Sequenced(id);
+    let wire = key.to_wire();
+    assert_eq!(wire.len(), SequencedId::WIRE_LEN);
+    assert_eq!(wire[..16], id.stream.to_bytes());
+    assert_eq!(wire[16..], 7u64.to_be_bytes());
+    assert_eq!(OperationKey::from_wire(&wire), Ok(Some(key)));
+    let unique = OperationKey::Unique(OperationId::new());
+    assert_eq!(OperationKey::from_wire(&unique.to_wire()), Ok(Some(unique)));
+    assert_eq!(OperationKey::from_wire(&[]), Ok(None));
+    let mut zero = wire.clone();
+    zero[16..].fill(0);
+    assert!(OperationKey::from_wire(&zero).is_err(), "counters start at 1");
+    assert!(OperationKey::from_wire(&[1; 20]).is_err());
+
+    let message = |body: Request| pb::ClientMessage {
+        request_id: 3,
+        operation_id: wire.clone(),
+        body: Some(body),
+    };
+    let sequenced = [
+        Request::Input(Default::default()),
+        Request::Resize(Default::default()),
+        Request::SetPaneState(Default::default()),
+    ];
+    for body in every_request().into_iter().filter(|r| !matches!(r, Request::Hello(_))) {
+        let high_rate = sequenced.contains(&body);
+        assert_eq!(uses_sequence(&body), high_rate, "{body:?}");
+        assert!(!high_rate || is_mutating(&body));
+        let on_2_1 = check_request(&message(body.clone()), V2_1);
+        if high_rate {
+            assert_eq!(on_2_1, Ok(Some(key)));
+        } else {
+            assert_eq!(on_2_1.unwrap_err().code, ErrorCode::Unsupported, "{body:?}");
+        }
+        // A 2.0 connection knows no sequences.
+        let on_2_0 = check_request(&message(body.clone()), V2_0);
+        assert_eq!(on_2_0.unwrap_err().code, ErrorCode::Unsupported, "{body:?}");
+    }
+    // On a 2.0 daemon a sequenced request carries a plain ID derived from it: the same for a
+    // repeat, another for every other counter or stream.
+    let next = SequencedId { counter: 8, ..id };
+    assert_eq!(id.as_operation_id(), id.as_operation_id());
+    assert_ne!(id.as_operation_id(), next.as_operation_id());
+    // Streams created in the same millisecond share the first half of their IDs.
+    let mut derived = std::collections::HashSet::new();
+    for _ in 0..1_000 {
+        let stream = StreamId::new();
+        for counter in 1..=3 {
+            let id = SequencedId { stream, counter }.as_operation_id();
+            assert!(derived.insert(id), "{id:?} derived twice");
+        }
+    }
+}
+
+#[test]
+fn requests_of_2_1_are_unsupported_on_a_2_0_connection() {
+    // Spec §7.2: minors only add; a 2.0 client keeps working and never sees them.
+    for body in every_request().into_iter().filter(|r| !matches!(r, Request::Hello(_))) {
+        let message = pb::ClientMessage {
+            request_id: 1,
+            operation_id: if is_mutating(&body) {
+                OperationId::new().to_bytes().to_vec()
+            } else {
+                Vec::new()
+            },
+            body: Some(body.clone()),
+        };
+        let new = matches!(body, Request::Complete(_) | Request::QueryHistory(_));
+        assert_eq!(introduced_in(&body), if new { V2_1 } else { V2_0 });
+        assert!(check_request(&message, V2_1).is_ok(), "{body:?}");
+        let on_2_0 = check_request(&message, V2_0);
+        assert_eq!(on_2_0.is_err(), new, "{body:?}");
+        if new {
+            assert!(!is_mutating(&body), "completion and history change nothing");
+            assert_eq!(on_2_0.unwrap_err().code, ErrorCode::Unsupported);
+        }
+    }
+    assert_eq!(expected_reply(&Request::Complete(Default::default())), Some(Reply::Completions));
+    assert_eq!(expected_reply(&Request::QueryHistory(Default::default())), Some(Reply::History));
+    // A daemon of this build serves 2.0 clients.
+    let old = hello(ClientKind::Gui, "0.0.9", &[V2_0], &[]);
+    assert_eq!(accept_hello(&old, DAEMON_SUPPORTED, ACCEPTED_KINDS).unwrap().negotiated, V2_0);
+}
+
+#[test]
+fn the_completion_deadline_is_bounded() {
+    // Spec §4.8: 150 ms by default (tunable); a client cannot ask for more than the bound.
+    assert_eq!(completion_deadline(0), Duration::from_millis(150));
+    assert_eq!(completion_deadline(40), Duration::from_millis(40));
+    assert_eq!(completion_deadline(1_000), Duration::from_secs(1));
+    assert_eq!(completion_deadline(u32::MAX), Duration::from_secs(1));
+}
+
+#[test]
+fn completion_requests_and_replies_survive_the_wire() {
+    use console_domain::completion::{
+        CompletionItem, CompletionKind, CompletionRequest, CompletionSource, Completions,
+        KernelCompletion,
+    };
+    let surface = SurfaceId::new();
+    let text = CompletionRequest { before: "git ch".into(), after: String::new() };
+    let request = complete_request(surface, &text, 0);
+    let decoded = pb::Complete::decode(request.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(decoded.surface, surface.to_bytes());
+    assert_eq!(CompletionRequest::try_from(&decoded), Ok(text));
+    let nul = pb::Complete { after: "\0".into(), ..decoded };
+    assert!(CompletionRequest::try_from(&nul).is_err());
+
+    let item = |text: &str, source| CompletionItem {
+        text: text.into(),
+        replace_before: 2,
+        replace_after: 0,
+        display: None,
+        description: None,
+        kind: Some(CompletionKind::Command),
+        source,
+    };
+    let reply = Completions {
+        items: vec![
+            item("checkout", CompletionSource::Kernel),
+            item("cherry-pick", CompletionSource::Kernel),
+            CompletionItem {
+                replace_before: 6,
+                ..item("git checkout main", CompletionSource::History)
+            },
+        ],
+        truncated: false,
+        kernel: KernelCompletion::Answered,
+    };
+    let wire = pb::Completions::from(&reply);
+    let decoded = pb::Completions::decode(wire.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(Completions::try_from(decoded), Ok(reply.clone()));
+    // Console's own items when the kernel timed out; never the kernel's.
+    let timed_out = Completions { kernel: KernelCompletion::TimedOut, ..reply };
+    assert!(Completions::try_from(pb::Completions::from(&timed_out)).is_err());
+    let own = Completions { items: timed_out.items[2..].to_vec(), ..timed_out };
+    assert_eq!(Completions::try_from(pb::Completions::from(&own)), Ok(own));
+    let unknown = pb::Completions { kernel: 0, ..Default::default() };
+    assert!(Completions::try_from(unknown).is_err());
+}
+
+#[test]
+fn history_queries_survive_the_wire() {
+    use console_domain::env::EnvPath;
+    use console_domain::history::{HistoryQuery, TextFilter, TextMatch};
+    use console_domain::ids::WorkspaceId;
+    let query = HistoryQuery {
+        workspace: Some(WorkspaceId::new()),
+        directory: Some(EnvPath::Host("C:\\src".into())),
+        text: Some(TextFilter { text: "cargo".into(), mode: TextMatch::Prefix, ignore_case: true }),
+    };
+    let mut wire = pb::QueryHistory::try_from(&query).unwrap();
+    assert!(wire.after.is_empty() && wire.limit == 0, "the page is the caller's");
+    wire.after = RunId::new().to_bytes().to_vec();
+    wire.limit = 50;
+    let decoded = pb::QueryHistory::decode(wire.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(HistoryQuery::try_from(&decoded), Ok(query));
+    let everything = HistoryQuery::default();
+    let wire = pb::QueryHistory::try_from(&everything).unwrap();
+    assert_eq!(wire, pb::QueryHistory::default());
+    assert_eq!(HistoryQuery::try_from(&wire), Ok(everything));
+    for mode in [TextMatch::Prefix, TextMatch::Substring] {
+        let filter = TextFilter { text: "x".into(), mode, ignore_case: false };
+        let query = HistoryQuery { text: Some(filter), ..HistoryQuery::default() };
+        assert_eq!(HistoryQuery::try_from(&pb::QueryHistory::try_from(&query).unwrap()), Ok(query));
+    }
+    let no_mode = pb::QueryHistory { text: Some(pb::TextFilter::default()), ..Default::default() };
+    assert_eq!(HistoryQuery::try_from(&no_mode), Err(ConvertError::UnknownEnum("mode")));
 }
 
 #[test]
 fn client_and_daemon_of_this_build_agree_and_accept_their_kinds() {
     assert_eq!(negotiate(CLIENT_SUPPORTED, DAEMON_SUPPORTED), Ok(CURRENT));
-    assert_eq!(CURRENT.major, 2);
+    assert_eq!(CURRENT, V2_1);
     for kind in ACCEPTED_KINDS {
         assert!(
             accept_hello(
@@ -313,7 +498,7 @@ fn busy_document() -> (Document, Vec<Delta>) {
             )
             .unwrap(),
         );
-        deltas.push(doc.start_run(run, i + 1, Timestamp(i * 10), None, true).unwrap());
+        deltas.push(doc.start_run(run, i + 1, Timestamp(i * 10), None, true, i % 2).unwrap());
         deltas.push(
             doc.finish_run(
                 run,

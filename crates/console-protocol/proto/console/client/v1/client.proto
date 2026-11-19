@@ -12,6 +12,21 @@
 // with the first outcome (spec §7.5). Closing or losing a connection never ends a kernel
 // session (spec §3.10, §7.5).
 //
+// Sequenced operation IDs (since 2.1). The high-rate requests marked [seq] (`input`, `resize`,
+// `set_pane_state`) may instead carry a 24-byte `operation_id`: a 16-byte stream ID chosen by
+// the client, then a counter (8 bytes, big-endian) that starts at any value from 1 and grows by
+// exactly one per request of the stream. The daemon remembers per stream only the highest
+// counter carried out and its answer, until the stream has been unused for 5 minutes: a
+// request with that counter is answered again with that answer and not carried out; one with
+// a lower counter, or one that skips a counter, is UNSUPPORTED and not carried out. So a
+// client sends the requests of a stream in counter order, and one that will repeat requests
+// after a lost connection keeps at most one of them unanswered at a time (it may use several
+// streams). Steady typing then costs one remembered stream, not one ID per keystroke.
+//
+// Versions. 2.1 adds `complete`, `query_history`, sequenced operation IDs, marker lines
+// (`Line.kind`), and `Run.type_ahead_discarded`. On a connection that negotiated 2.0 the daemon
+// answers 2.1 requests and sequenced IDs with UNSUPPORTED.
+//
 // Evolution rules: see console/common/v1/common.proto.
 syntax = "proto3";
 
@@ -22,7 +37,8 @@ import "console/common/v1/common.proto";
 message ClientMessage {
   // Chosen by the client: non-zero, unique per connection.
   uint64 request_id = 1;
-  // 16 bytes on [op] requests, empty on all others.
+  // 16 bytes on [op] requests, or 24 (a sequenced ID, since 2.1) on [seq] requests; empty on
+  // all others.
   bytes operation_id = 2;
 
   oneof body {
@@ -44,7 +60,7 @@ message ClientMessage {
     RenameView rename_view = 34;                     // [op] -> view
     CloseView close_view = 35;                       // [op] -> view
     ApplyLayout apply_layout = 36;                   // [op] -> view
-    SetPaneState set_pane_state = 37;                // [op] -> done
+    SetPaneState set_pane_state = 37;                // [op] [seq] -> done
     CreateSurface create_surface = 38;               // [op] -> surface
     RenameSurface rename_surface = 39;               // [op] -> surface
     DeleteSurface delete_surface = 40;               // [op] -> done
@@ -65,10 +81,10 @@ message ClientMessage {
     StartKernel start_kernel = 70;                   // [op] -> kernel_session
     RestartKernel restart_kernel = 71;               // [op] -> kernel_session
     EndKernel end_kernel = 72;                       // [op] -> done
-    Resize resize = 73;                              // [op] -> size
+    Resize resize = 73;                              // [op] [seq] -> size
 
     // Input (spec §4.6, §5.5).
-    Input input = 80;                                // [op] -> input_accepted
+    Input input = 80;                                // [op] [seq] -> input_accepted
 
     // Subscriptions (spec §7.4).
     SubscribeDocument subscribe_document = 90;       // -> document_subscribed
@@ -84,6 +100,10 @@ message ClientMessage {
     // Daemon control (spec §6.1 `console daemon status|stop`, F-044).
     DaemonStatus daemon_status = 110;                // -> daemon_status
     StopDaemon stop_daemon = 111;                    // [op] -> daemon_stopping
+
+    // The input editor (spec §3.3, §4.8; since 2.1).
+    Complete complete = 120;                         // -> completions
+    QueryHistory query_history = 121;                // -> history
   }
 }
 
@@ -115,6 +135,8 @@ message ServerMessage {
     DaemonStatusReply daemon_status = 36;
     DaemonStopping daemon_stopping = 37;
     PaneDraft pane_draft = 38;
+    Completions completions = 39;
+    History history = 40;
 
     // Streams (request_id 0).
     DocumentSnapshotPage snapshot_page = 100;
@@ -527,6 +549,79 @@ message StopDaemon {
 
 message DaemonStopping {
   repeated bytes ending_kernels = 1;
+}
+
+// ---------------------------------------------------------------------------
+// The input editor (spec §3.3, §4.8; since 2.1)
+// ---------------------------------------------------------------------------
+
+// Completions of the input editor's text at the cursor, for the surface's kernel. The text is
+// given as the parts before and after the cursor, so that each side counts positions in its
+// own units; together at most 256 KiB, without NUL. Not mutating. NOT_FOUND for an unknown
+// surface.
+//
+// Who waits for whom. The daemon answers within the deadline, always. It asks the kernel
+// (through its session host, host protocol 1.1) only when the kernel is a live Full-level
+// kernel; the host passes the question on only while the kernel is idle with no completion
+// outstanding, and otherwise answers "busy" at once. The daemon waits at most `deadline_ms`
+// for the kernel, then answers with Console's own history and path completions; a kernel answer
+// that arrives later is dropped by its request number. So a kernel stuck in a slow completion
+// never delays this reply. A run submitted meanwhile is held by the session host until the
+// kernel has answered (a kernel does one thing at a time), then runs: it is never dropped or run
+// twice.
+message Complete {
+  bytes surface = 1;
+  string before = 2;
+  string after = 3;
+  // How long the daemon waits for the kernel, in milliseconds: 0 for its default (150,
+  // tunable); at most 1,000 (a larger value is taken as 1,000).
+  uint32 deadline_ms = 4;
+}
+
+// Items in the order to show them: the kernel's in the shell's order, then Console's own. At
+// most 4,096 items and one frame; `truncated` says that items were left out.
+message Completions {
+  repeated console.common.v1.CompletionItem items = 1;
+  bool truncated = 2;
+  console.common.v1.KernelCompletion kernel = 3;
+}
+
+enum TextMatch {
+  TEXT_MATCH_UNSPECIFIED = 0;
+  // The command starts with the text.
+  TEXT_MATCH_PREFIX = 1;
+  // The command contains the text.
+  TEXT_MATCH_SUBSTRING = 2;
+}
+
+message TextFilter {
+  // At most 256 KiB; empty matches every command.
+  string text = 1;
+  TextMatch mode = 2;
+  // ASCII letters match regardless of case; every other character matches only itself.
+  bool ignore_case = 3;
+}
+
+// A page of Console's history: every command submitted to any surface (spec §3.3). Not
+// mutating. Every filter given must match (console_domain::history::HistoryQuery::matches).
+// Entries come newest first, in descending run ID order (UUIDv7: the order of submission);
+// `after` is the run ID of the last entry already received (empty: from the newest) and
+// `limit` caps the count (0: the daemon's choice). The daemon ends a page early so that it
+// fits a frame, never with no entry while entries remain, and sets `more` when entries remain.
+message QueryHistory {
+  // Empty: every workspace.
+  bytes workspace = 1;
+  // Absent: every directory.
+  console.common.v1.EnvPath directory = 2;
+  // Absent: any text.
+  TextFilter text = 3;
+  bytes after = 4;
+  uint32 limit = 5;
+}
+
+message History {
+  repeated console.common.v1.HistoryEntry entries = 1;
+  bool more = 2;
 }
 
 message KernelSessionChanged {

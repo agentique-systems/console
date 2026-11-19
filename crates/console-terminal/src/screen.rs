@@ -136,7 +136,8 @@ pub enum MouseEncoding {
     Sgr,
 }
 
-/// Terminal modes that input encoding, routing, and the daemon need (spec §5.5 item 7, §5.7).
+/// Terminal modes that input encoding ([`crate::input`]), routing, and the daemon need (spec
+/// §5.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Modes {
     /// The alternate screen is active (DECSET 1049/1047/47).
@@ -149,12 +150,23 @@ pub struct Modes {
     pub mouse_encoding: MouseEncoding,
     /// Focus in/out reports (DECSET 1004).
     pub focus_events: bool,
+    /// Alternate scroll (DECSET 1007): with mouse tracking off, the wheel on the alternate
+    /// screen sends cursor keys.
+    pub alternate_scroll: bool,
     /// Application cursor keys (DECCKM).
     pub app_cursor: bool,
     /// Application keypad (DECKPAM).
     pub app_keypad: bool,
-    /// Active kitty keyboard protocol flags (bits 1, 2, 4, 8, 16); 0 means legacy encoding.
+    /// Active kitty keyboard protocol flags (bits 1, 2, 4, 8, 16), the top of the program's
+    /// flag stack; 0 means legacy encoding.
     pub kitty_keyboard: u8,
+    /// xterm `modifyOtherKeys` level (XTMODKEYS `CSI > 4 ; Pv m`): 0 off, 1 or 2; higher
+    /// levels act as 2. Followed by the emulator adapter ([`crate::Emulator::modes`]); a
+    /// [`VtScreen`] reports 0.
+    pub modify_other_keys: u8,
+    /// win32-input-mode (DECSET 9001), which ConPTY's console host requests. Followed by the
+    /// emulator adapter ([`crate::Emulator::modes`]); a [`VtScreen`] reports false.
+    pub win32_input: bool,
     /// A synchronized update (DEC 2026) is open: the daemon holds deltas until it ends or its
     /// timeout expires (spec §5.5 item 7).
     pub synchronized_update: bool,

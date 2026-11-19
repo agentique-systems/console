@@ -152,7 +152,7 @@ mod tests {
     use super::*;
 
     fn seg(text: &str, continues: bool) -> LogicalLine {
-        LogicalLine { text: StyledText::plain(text).unwrap(), cells: 0, continues }
+        LogicalLine::segment(StyledText::plain(text).unwrap(), 0, continues)
     }
 
     fn filled(lines: Vec<LogicalLine>) -> (LineCache, OutputSource) {

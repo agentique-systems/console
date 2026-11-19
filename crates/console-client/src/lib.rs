@@ -1,5 +1,5 @@
-//! The client side of the client protocol (spec §7, contract C-2.0), shared by the GUI, the
-//! CLI, and tests.
+//! The client side of the client protocol (spec §7, contract C-2.1: client protocol 2.1, and
+//! 2.0 with a daemon of the earlier minor), shared by the GUI, the CLI, and tests.
 //!
 //! Connect to the per-user daemon of a release channel, starting it on demand and detached
 //! (spec §6.8); complete the handshake (spec §7.2); send requests, each of which gets exactly
@@ -34,7 +34,9 @@
 //!   §7.5). The caller performs the same [`Operation`] again on the new connection; the daemon
 //!   answers with the first outcome instead of carrying it out twice. An operation older than
 //!   5 minutes, or one first sent to another daemon process, is not sent again
-//!   ([`ClientError::OperationExpired`], [`ClientError::AnotherDaemon`]).
+//!   ([`ClientError::OperationExpired`], [`ClientError::AnotherDaemon`]). High-rate requests
+//!   (keystrokes, resizes, pane state) that must survive a lost connection are numbered in an
+//!   [`OperationStream`], which keeps the daemon's memory per stream, not per keystroke.
 //!
 //! # Ordering
 //!
@@ -68,6 +70,6 @@ pub use client::{
 };
 pub use console_platform::spawn::{SpawnMethod, Spawned};
 pub use error::ClientError;
-pub use operation::Operation;
+pub use operation::{Operation, OperationStream};
 pub use options::{Autostart, ClientOptions, default_daemon_program};
 pub use start::{DAEMON_PROGRAM_NAME, DAEMON_STDIO_LOG};

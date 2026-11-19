@@ -7,9 +7,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use console_platform::ipc::Listener;
-use console_protocol::client::{CLIENT_SUPPORTED, CURRENT, Reply, pb};
-use console_protocol::common::handshake::{DaemonInstanceId, HandshakeError};
-use console_protocol::common::{ErrorCode, RemoteError};
+use console_protocol::client::{
+    ACCEPTED_KINDS, CLIENT_SUPPORTED, CURRENT, OperationKey, Reply, SequencedId, V2_0, V2_1, pb,
+};
+use console_protocol::common::handshake::{
+    DaemonInstanceId, HandshakeError, accept_hello, hello_ack,
+};
+use console_protocol::common::{ErrorCode, RemoteError, pb as common_pb};
 use console_protocol::{Channel, ProtocolVersion};
 
 use crate::client::{Answer, Request, Tunables};
@@ -17,7 +21,10 @@ use crate::fake::{
     Act, FakeDaemon, STEP, Script, ack, after_handshake, after_handshake_of, connect_with, error,
     frame, options, status, unique_channel,
 };
-use crate::{Client, ClientError, ClientEvent, DisconnectReason, EVENT_QUEUE_CAPACITY, Operation};
+use crate::{
+    Client, ClientError, ClientEvent, DisconnectReason, EVENT_QUEUE_CAPACITY, Operation,
+    OperationStream,
+};
 
 /// A stream message (request ID 0); `seq` tells them apart.
 fn stream_message(seq: u64) -> pb::ServerMessage {
@@ -760,4 +767,148 @@ fn an_operation_is_never_repeated_to_another_daemon_process() {
     let refused = again.perform(&operation);
     assert!(matches!(refused, Err(ClientError::AnotherDaemon)), "{refused:?}");
     assert_eq!(seen.lock().unwrap().len(), 1, "nothing was sent to the new daemon");
+}
+
+// --- sequenced operation IDs (client protocol 2.1) --------------------------------------------
+
+/// The operation ID and the request of every request a recording daemon received, in order.
+type Recorded = Arc<Mutex<Vec<(Vec<u8>, Request)>>>;
+
+/// A daemon of client protocol `version` and instance `instance` that records the operation ID
+/// and the kind of every request after the handshake and answers it; with `hang_up_first` it
+/// closes the connection instead of answering the first input, once.
+fn recording_daemon(
+    channel: &Channel,
+    version: ProtocolVersion,
+    instance: DaemonInstanceId,
+    seen: &Recorded,
+    hang_up_first: bool,
+) -> FakeDaemon {
+    let (seen, channel_for_ack) = (Arc::clone(seen), channel.clone());
+    let hung_up = Arc::new(AtomicU32::new(u32::from(!hang_up_first)));
+    FakeDaemon::start(
+        channel,
+        Arc::new(move |request: &pb::ClientMessage| {
+            let Some(body) = request.body.clone() else { return Act::Close };
+            let reply = |answer| Act::Send(vec![frame(request.request_id, answer)]);
+            match body {
+                Request::Hello(hello) => {
+                    let accepted =
+                        accept_hello(&hello, &[version], ACCEPTED_KINDS).expect("acceptable");
+                    let ack = hello_ack(&accepted, "7.7.7", &[], &channel_for_ack, instance);
+                    reply(Answer::HelloAck(ack))
+                }
+                body => {
+                    seen.lock().unwrap().push((request.operation_id.clone(), body.clone()));
+                    match body {
+                        Request::Input(_) if hung_up.fetch_add(1, Ordering::SeqCst) == 0 => {
+                            Act::Close
+                        }
+                        Request::Input(_) => {
+                            reply(Answer::InputAccepted(pb::InputAccepted { seq: 1 }))
+                        }
+                        Request::Resize(_) => {
+                            let size = common_pb::TerminalSize { cols: 80, rows: 24 };
+                            reply(Answer::Size(size))
+                        }
+                        Request::StopDaemon(_) => {
+                            reply(Answer::DaemonStopping(pb::DaemonStopping::default()))
+                        }
+                        _ => reply(Answer::Done(pb::Done {})),
+                    }
+                }
+            }
+        }),
+    )
+}
+
+fn input() -> Request {
+    Request::Input(pb::Input::default())
+}
+
+/// Plan decision 1: on a 2.1 connection the high-rate requests are numbered on the connection's
+/// own stream, in order and without a gap; other mutating requests keep operation IDs.
+#[test]
+fn high_rate_requests_are_numbered_on_the_connections_stream() {
+    let channel = unique_channel("seq");
+    let seen = Arc::default();
+    let _daemon = recording_daemon(&channel, CURRENT, DaemonInstanceId::new(), &seen, false);
+    let client = Client::connect(&options(&channel)).unwrap();
+    assert_eq!(client.negotiated(), V2_1);
+    client.request(input()).unwrap();
+    client.request(Request::Resize(pb::Resize::default())).unwrap();
+    client.request(input()).unwrap();
+    client.request(Request::SetPaneState(pb::SetPaneState::default())).unwrap();
+    client.stop_daemon(false).unwrap();
+    let other = Client::connect(&options(&channel)).unwrap();
+    other.request(input()).unwrap();
+
+    let seen = seen.lock().unwrap();
+    let keys: Vec<Option<OperationKey>> =
+        seen.iter().map(|(id, _)| OperationKey::from_wire(id).unwrap()).collect();
+    let Some(OperationKey::Sequenced(first)) = keys[0] else { panic!("{keys:?}") };
+    for (counter, key) in (1..=4).zip(&keys[..4]) {
+        assert_eq!(*key, Some(OperationKey::Sequenced(SequencedId { counter, ..first })));
+    }
+    assert!(matches!(keys[4], Some(OperationKey::Unique(_))), "a stop has an ID of its own");
+    let Some(OperationKey::Sequenced(second)) = keys[5] else { panic!("{keys:?}") };
+    assert_ne!(second.stream, first.stream, "every connection has its own stream");
+    assert_eq!(second.counter, 1);
+}
+
+/// Spec §7.2: a 2.1 client keeps working with a 2.0 daemon. It sends plain operation IDs, also
+/// for a sequenced operation, and never a request of 2.1, which such a daemon would end the
+/// connection for.
+#[test]
+fn a_daemon_of_2_0_gets_plain_ids_and_no_request_of_2_1() {
+    let channel = unique_channel("old");
+    let seen = Arc::default();
+    let _daemon = recording_daemon(&channel, V2_0, DaemonInstanceId::new(), &seen, false);
+    let client = Client::connect(&options(&channel)).unwrap();
+    assert_eq!(client.negotiated(), V2_0);
+    client.request(input()).unwrap();
+    let complete = client.request(Request::Complete(pb::Complete::default()));
+    assert!(
+        matches!(&complete, Err(ClientError::Remote(e)) if e.code == ErrorCode::Unsupported),
+        "{complete:?}"
+    );
+    let history = client.request(Request::QueryHistory(pb::QueryHistory::default()));
+    assert!(matches!(history, Err(ClientError::Remote(_))));
+    let stream = OperationStream::new();
+    let operation = stream.operation(input()).unwrap();
+    client.perform(&operation).unwrap();
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2, "nothing of 2.1 was sent");
+    assert_eq!(seen[0].0.len(), 16);
+    assert_eq!(seen[1].0, operation.id().to_bytes(), "the plain ID derived from the sequence");
+}
+
+/// Spec §7.5 with a sequenced operation: after a lost connection the same stream and counter go
+/// to the same daemon process again.
+#[test]
+fn a_sequenced_operation_is_repeated_with_its_stream_and_counter() {
+    let channel = unique_channel("seqop");
+    let seen = Arc::default();
+    let instance = DaemonInstanceId::new();
+    let _daemon = recording_daemon(&channel, CURRENT, instance, &seen, true);
+    let stream = OperationStream::new();
+    let operation = stream.operation(input()).unwrap();
+
+    let first = Client::connect(&options(&channel)).unwrap();
+    assert!(matches!(first.perform(&operation), Err(ClientError::Disconnected)));
+    let again = Client::connect(&options(&channel)).unwrap();
+    let answer = again.perform(&operation).expect("the repeat is answered");
+    assert!(matches!(answer, Answer::InputAccepted(_)), "{answer:?}");
+    let next = stream.operation(input()).unwrap();
+    again.perform(&next).unwrap();
+
+    let seen = seen.lock().unwrap();
+    let key = operation.key().to_wire();
+    assert_eq!(key.len(), SequencedId::WIRE_LEN);
+    assert_eq!([&seen[0].0, &seen[1].0], [&key, &key]);
+    assert_eq!(
+        OperationKey::from_wire(&seen[2].0).unwrap(),
+        Some(OperationKey::Sequenced(SequencedId { stream: stream.id(), counter: 2 }))
+    );
 }

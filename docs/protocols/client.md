@@ -2,8 +2,8 @@
 
 Spec §7. Authoritative schema: `crates/console-protocol/proto/console/client/v1/client.proto`,
 with the shared messages in `proto/console/common/v1/common.proto`. Rust side:
-`console_protocol::client` and `console_protocol::common`. Contract version C-2.0, protocol
-version **2.0**.
+`console_protocol::client` and `console_protocol::common`. Contract version C-2.1, protocol
+version **2.1** (a daemon of this build also serves 2.0 clients; see "Versions").
 
 ## Transport and framing
 
@@ -17,7 +17,9 @@ version **2.0**.
   bounded (`console_domain::limits`) so that the largest one fits: cell text and draft
   256 KiB each and at most 10,000 runs per cell, at most 256 panes per view nested at most 24
   splits deep (a view is then about 25 KiB), pane drafts 256 KiB each in their own record, 16
-  roots and 256 views per workspace, paths 32 KiB, launch specs 128 KiB, line segments 16 KiB.
+  roots and 256 views per workspace, paths 32 KiB, launch specs 128 KiB, line segments 16 KiB,
+  completion items 4 KiB of text and of display text and 1 KiB of description (a reply is cut
+  to three quarters of a frame), history entries one command and one path.
 
 ## Handshake
 
@@ -34,9 +36,9 @@ The handshake and error messages keep the field numbers of the earlier `console.
 ## Requests
 
 Every request has a non-zero `request_id` and gets exactly one answer with that ID: the reply
-named next to it in `client.proto`, or `error`. Mutating requests carry a 16-byte
-`operation_id` and are applied at most once within 5 minutes, across reconnects; the others
-carry none (`client::check_request`, `client::expected_reply`).
+named next to it in `client.proto`, or `error`. Mutating requests carry an operation ID and
+are applied at most once within 5 minutes, across reconnects; the others carry none
+(`client::check_request`, `client::expected_reply`).
 
 | Family (spec §7.3) | Requests |
 |---|---|
@@ -45,9 +47,69 @@ carry none (`client::check_request`, `client::expected_reply`).
 | Document | `insert_cell`, `edit_cell`, `move_cell`, `delete_cell`, `submit_command`, `run_cell`, `interrupt_run`, `cancel_run`, `clear_output` |
 | Kernel | `start_kernel`, `restart_kernel`, `end_kernel`, `resize` (with `claim_authority`) |
 | Input | `input`: key, text, paste part, mouse, focus events for one running run |
+| Input editor (spec §3.3, §4.8; 2.1) | `complete`, `query_history` (paged) |
 | Subscriptions | `subscribe/unsubscribe_document`, `_screen`, `_kernel_sessions` |
 | Fetches | `fetch_output` |
 | Daemon control (spec §6.1, F-044) | `daemon_status`, `stop_daemon` |
+
+**Operation IDs** (spec §7.5, `client::OperationKey`). A mutating request carries a 16-byte
+`operation_id`; the daemon remembers its first answer for 5 minutes and answers a repeat with
+it. Since 2.1 the high-rate requests `input`, `resize`, and `set_pane_state` may instead carry
+a **sequenced ID** of 24 bytes: a 16-byte stream ID and a counter (big-endian) that grows by
+exactly one per request of the stream (`client::SequencedId`). The daemon remembers per stream
+only the highest counter carried out, its answer, and its kind, for 5 minutes after it was
+carried out (`consoled::ops`):
+
+| Counter of a request | The daemon |
+|---|---|
+| on a stream it does not hold (new, or unused for 5 minutes): any, from 1 | carries it out |
+| the next one | carries it out |
+| the last one carried out, same kind of request | answers again with the remembered answer |
+| the last one, another kind; a lower one; or one that skips a counter | `UNSUPPORTED`, nothing carried out |
+
+So a client sends the requests of a stream in counter order, and a client that repeats requests
+after a lost connection keeps at most one of a stream unanswered (it may use several streams)
+and repeats it before the next. Memory is per stream: steady typing never meets
+`QUOTA_EXCEEDED` (a new stream can, like a new operation ID: 4,096 streams, a quarter per
+connection). `console-client` numbers these requests on a stream of each connection
+(`Client::request`), or on an `OperationStream` for requests it repeats (`Client::perform`);
+to a 2.0 daemon it sends a plain ID derived from the stream and counter instead.
+
+**Completion** (spec §3.3, §4.8; 2.1). `complete(surface, before, after, deadline_ms)` answers
+`completions`: items in the order to show them, each with the text it inserts, the bytes it
+replaces before and after the cursor (so items of different sources share one list), an
+optional display text and one-line description, a kind (command, parameter, value, file,
+directory, variable, member, type, keyword, command line, or unspecified), and its source
+(kernel, history, path); `truncated` when items were left out (at most 4,096 and one frame);
+and whether the kernel contributed (`kernel`: answered, busy, timed out, unavailable). Not
+mutating. The text is given around the cursor, not as an index, because each side counts
+positions in its own units (`console_domain::completion`).
+
+*Who waits for whom.* The daemon always answers within the deadline: 150 ms by default
+*(tunable)*, at most 1,000 ms whatever the client asks (`client::completion_deadline`). It asks
+the kernel (host protocol 1.1 `complete`) only for a live Full-level kernel; the session host
+passes the question on only while the kernel is idle with no completion outstanding and
+otherwise answers `busy` at once (spec §4.8: never while a run is in progress). When the kernel
+has not answered by the deadline, the daemon answers with Console's own history and path
+completions (`timed_out`) and drops the late answer by its request number. The kernel cannot be
+stopped in its completion code, so a run submitted meanwhile waits in the session host until
+the kernel has answered, then runs: the UI never waits for a slow completion, and no run is
+dropped, reordered, or run twice.
+
+**History** (spec §3.3; 2.1). `query_history(workspace?, directory?, text?, after, limit)`
+answers `history`: pages of entries, one per submitted command of any surface (run ID, exact
+text, surface, workspace it was shown in, working directory, start time, status with exit code),
+**newest first** (descending run ID: the order of submission), `after` being the run ID of the
+last entry received. Every filter given must match: the workspace; the directory, equal as an
+environment path; the text as a prefix or a substring, optionally ignoring the case of ASCII
+letters (`console_domain::history::HistoryQuery::matches`). Not mutating. The kernel adds each
+run's text to the shell's own history itself; the host protocol has no `add_history`.
+
+**Versions.** The negotiated version applies to the whole connection. On a 2.0 connection
+`complete`, `query_history`, and sequenced IDs are answered `UNSUPPORTED`, and a 2.1 client does
+not send them there (a 2.0 daemon would close the connection for an unknown request). Fields
+added in 2.1 (`Line.kind`, `Run.type_ahead_discarded`) are ignored by a 2.0 receiver: a marker
+line reads as an empty line.
 
 **Paging.** A list request carries `after` (the ID of the last item already received; empty
 from the start) and `limit` (0: the daemon's choice). Items come in ID order; the daemon ends
@@ -112,13 +174,19 @@ Three kinds of data, one mechanism each. No message lays text out for a client's
    changes: cell inserted / updated / moved / deleted, run updated / removed. Applying them to
    a snapshot with `console_domain::document::Document::apply` reproduces the daemon's
    document. Run metadata carries the output size: line segments, bytes, longest logical line
-   in cells, and the first line still kept.
+   in cells, and the first line still kept; and (2.1) the bytes of type-ahead the kernel
+   discarded right before the run (spec §4.4 item 4), set when it starts, for the client to
+   report with that run.
 2. **Output lines.** `fetch_output` by `(source, first_line, max_lines)`, where the source is a
    run, or the cell holding background or startup output. Lines are immutable (text, style
    runs by byte length, OSC 8 link annotations, width in cells) and may be cached forever by
    `(source, index)`. Lines are never pushed. **Line indexes count segments:** a logical line
    longer than 16 KiB is carried as several lines, each but the last with `continues`; a
-   client joins them for wrapping, copy, and search.
+   client joins them for wrapping, copy, and search. **"Cleared here"** (spec §5.3; 2.1): where
+   the program erased the display or the scrollback during the run, the output has a marker
+   line of its own (`kind` `CLEARED`: no text, 0 cells, no `continues`), so indexes stay
+   stable and append-only. It ends a logical line in progress even after a segment with
+   `continues`; clients show it as a separator, and copy and search skip it.
 3. **Live screens.** `subscribe_screen(run)`; the daemon sends a `screen` update with `reset`
    (blank screen of the terminal size, then rows), then updates with changed rows, cursor,
    modes (reverse video, mouse tracking, bracketed paste), alternate-screen flag, and title
@@ -133,5 +201,5 @@ queue: subscribe again).
 
 ## Not in this version
 
-Additive later (new minor): completion and history queries (§4.8, after Spike K), search
-(§3.8), activity and notifications (§3.11), rich output and assets (§9), agents (§11).
+Additive later (new minor): search (§3.8), activity and notifications (§3.11), rich output and
+assets (§9), agents (§11), `is_complete` and the user's own prompt (§3.3, P1).

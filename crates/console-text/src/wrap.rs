@@ -286,11 +286,7 @@ mod tests {
             .iter()
             .map(|&(start, len, uri)| Link { start, len, uri: uri.to_owned() })
             .collect();
-        LogicalLine {
-            text: StyledText::new(text.to_owned(), styles, links).unwrap(),
-            cells: 0,
-            continues: more,
-        }
+        LogicalLine::segment(StyledText::new(text.to_owned(), styles, links).unwrap(), 0, more)
     }
 
     #[test]

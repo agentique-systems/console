@@ -41,10 +41,11 @@ use console_platform::ipc::IpcError;
 use console_platform::ipc::blocking::{FrameReader, FrameWriter, Stream};
 use console_platform::spawn::Spawned;
 use console_protocol::client::{
-    self, CLIENT_SUPPORTED, OperationId, Reply as ReplyKind, expected_reply, pb, reply_kind,
+    self, CLIENT_SUPPORTED, OperationId, OperationKey, Reply as ReplyKind, SequencedId, StreamId,
+    expected_reply, pb, reply_kind,
 };
-use console_protocol::common::codec;
 use console_protocol::common::handshake::{DaemonInstanceId, check_ack, hello};
+use console_protocol::common::{ErrorCode, RemoteError, codec};
 use console_protocol::{Channel, ProtocolVersion};
 
 use crate::error::ClientError;
@@ -367,6 +368,18 @@ fn watch_writes(shared: &Shared, control: &Stream, tunables: Tunables) {
     }
 }
 
+/// The idempotency key a request goes out with (spec §7.5).
+#[derive(Debug, Clone, Copy)]
+enum Key {
+    /// None: the request changes nothing.
+    None,
+    /// This key.
+    Given(OperationKey),
+    /// The next counter of the connection's own stream of sequenced IDs (client protocol 2.1),
+    /// assigned in the order the requests go on the wire.
+    NextOnConnection,
+}
+
 /// The transport side of a client: writer, helper threads, and the request table.
 struct Link {
     writer: Mutex<FrameWriter<Stream>>,
@@ -375,6 +388,11 @@ struct Link {
     shared: Arc<Shared>,
     tunables: Tunables,
     next_request: AtomicU64,
+    /// The connection's own stream of sequenced IDs, for requests that are not repeated.
+    stream: StreamId,
+    /// Its next counter. Taken and advanced under the writer's lock, so that counters are on the
+    /// wire in order, with no gap (the daemon refuses a skipped counter).
+    next_counter: AtomicU64,
     reader: Option<JoinHandle<()>>,
     watchdog: Option<JoinHandle<()>>,
 }
@@ -400,6 +418,8 @@ impl Link {
             tunables,
             // 0 is reserved for stream messages (spec §7.5).
             next_request: AtomicU64::new(1),
+            stream: StreamId::new(),
+            next_counter: AtomicU64::new(1),
             reader: Some(reader),
             watchdog: None,
         };
@@ -412,18 +432,12 @@ impl Link {
         Ok(link)
     }
 
-    /// Sends one request and waits up to `wait` for its answer. `operation_id` is the
-    /// request's operation ID, or empty.
+    /// Sends one request with its idempotency key and waits up to `wait` for its answer.
     ///
-    /// The request gets its ID, is entered in the router's books and is written, all under the
-    /// writer's lock: requests are on the wire in the order they were registered, and for one
-    /// thread that is the order of its calls.
-    fn request(
-        &self,
-        body: Request,
-        operation_id: Vec<u8>,
-        wait: Duration,
-    ) -> Result<Answer, ClientError> {
+    /// The request gets its ID (and, with [`Key::NextOnConnection`], its counter), is entered in
+    /// the router's books and is written, all under the writer's lock: requests are on the wire
+    /// in the order they were registered, and for one thread that is the order of its calls.
+    fn request(&self, body: Request, key: Key, wait: Duration) -> Result<Answer, ClientError> {
         let expected = expected_reply(&body);
         let hello = matches!(body, Request::Hello(_));
         let (waiter, answer) = mpsc::sync_channel(1);
@@ -431,12 +445,25 @@ impl Link {
         let request_id = self.next_request.fetch_add(1, Ordering::Relaxed);
         lock(&self.shared.router).register(request_id, waiter, hello)?;
 
+        let counter = self.next_counter.load(Ordering::Relaxed);
+        let operation_id = match key {
+            Key::None => Vec::new(),
+            Key::Given(key) => key.to_wire(),
+            Key::NextOnConnection => {
+                OperationKey::Sequenced(SequencedId { stream: self.stream, counter }).to_wire()
+            }
+        };
         let frame = pb::ClientMessage { request_id, operation_id, body: Some(body) };
         self.shared.writing.store(request_id, Ordering::SeqCst);
         if let Some(watchdog) = &self.watchdog {
             watchdog.thread().unpark();
         }
         let written = writer.write(&frame);
+        // A counter is used once its frame may have reached the daemon: unless the frame was
+        // refused before a byte was written, the next request takes the next counter.
+        if matches!(key, Key::NextOnConnection) && !matches!(written, Err(IpcError::Frame(_))) {
+            self.next_counter.store(counter + 1, Ordering::Relaxed);
+        }
         self.shared.writing.store(0, Ordering::SeqCst);
         drop(writer);
         // The daemon closed the connection. What it wrote before is still read and routed: an
@@ -605,7 +632,7 @@ impl Client {
         let hello =
             hello(options.client_kind, &options.client_version, CLIENT_SUPPORTED, CAPABILITIES);
         let wait = deadline.saturating_duration_since(Instant::now()).max(MIN_HANDSHAKE_WAIT);
-        let answer = match link.request(Request::Hello(hello), Vec::new(), wait) {
+        let answer = match link.request(Request::Hello(hello), Key::None, wait) {
             Err(ClientError::Timeout(_)) => {
                 return Err(ClientError::ConnectTimeout(options.connect_timeout));
             }
@@ -670,39 +697,67 @@ impl Client {
     /// answer"). An answer of type `error` becomes [`ClientError::Remote`]; an answer of
     /// another kind than the request asks for is [`ClientError::UnexpectedReply`].
     ///
-    /// A mutating request is sent with a fresh operation ID. A caller that wants to repeat it
-    /// after a lost connection uses [`Client::perform`] with an [`Operation`] instead.
+    /// A mutating request is sent with a fresh operation ID; on a connection of client protocol
+    /// 2.1 the high-rate ones (`input`, `resize`, `set_pane_state`) take the next sequenced ID
+    /// of the connection's own stream instead, so that the daemon remembers one stream rather
+    /// than every keystroke. A caller that wants to repeat a request after a lost connection
+    /// uses [`Client::perform`] with an [`Operation`] instead.
     ///
     /// Never blocks forever: [`ClientError::Timeout`] when the daemon does not answer within
     /// 30 s, and [`ClientError::Disconnected`] when the connection ends first, including when
-    /// the daemon does not even take the request for 30 s.
+    /// the daemon does not even take the request for 30 s. A request the negotiated protocol
+    /// version does not have is refused without being sent (`UNSUPPORTED`): a daemon of an
+    /// earlier minor would end the connection.
     pub fn request(&self, body: Request) -> Result<Answer, ClientError> {
-        let operation_id = if client::is_mutating(&body) {
-            OperationId::new().to_bytes().to_vec()
+        self.check_version(&body)?;
+        let key = if !client::is_mutating(&body) {
+            Key::None
+        } else if client::uses_sequence(&body) && self.inner.negotiated >= client::V2_1 {
+            Key::NextOnConnection
         } else {
-            Vec::new()
+            Key::Given(OperationKey::Unique(OperationId::new()))
         };
-        self.inner.link.request(body, operation_id, self.inner.link.tunables.request_timeout)
+        self.inner.link.request(body, key, self.inner.link.tunables.request_timeout)
     }
 
     /// Carries out a mutating request at most once (spec §7.5): sends `operation` with its
-    /// operation ID. After [`ClientError::Disconnected`] or [`ClientError::Timeout`] the
+    /// operation key. After [`ClientError::Disconnected`] or [`ClientError::Timeout`] the
     /// caller connects again and calls this again with the same `operation`; the daemon then
     /// answers with the outcome of the first attempt, if there was one, instead of carrying
-    /// the request out again.
+    /// the request out again. A sequenced operation goes to a daemon of client protocol 2.0
+    /// with the plain operation ID derived from it ([`SequencedId::as_operation_id`]).
     ///
     /// Refused without sending anything when the operation is older than the daemon remembers
     /// operation IDs ([`ClientError::OperationExpired`]), or when it was sent to another daemon
     /// process before ([`ClientError::AnotherDaemon`]): in both cases a repeat could carry it
     /// out twice.
     pub fn perform(&self, operation: &Operation) -> Result<Answer, ClientError> {
+        self.check_version(operation.body())?;
         operation.claim(self.inner.daemon.instance)?;
-        let id = operation.id().to_bytes().to_vec();
+        let key = match operation.key() {
+            OperationKey::Sequenced(id) if self.inner.negotiated < client::V2_1 => {
+                OperationKey::Unique(id.as_operation_id())
+            }
+            key => key,
+        };
         self.inner.link.request(
             operation.body().clone(),
-            id,
+            Key::Given(key),
             self.inner.link.tunables.request_timeout,
         )
+    }
+
+    /// Refuses a request that the negotiated protocol version does not have.
+    fn check_version(&self, body: &Request) -> Result<(), ClientError> {
+        let introduced = client::introduced_in(body);
+        if self.inner.negotiated < introduced {
+            let why = format!(
+                "the daemon speaks client protocol {}; the request needs {introduced}",
+                self.inner.negotiated
+            );
+            return Err(ClientError::Remote(RemoteError::new(ErrorCode::Unsupported, why)));
+        }
+        Ok(())
     }
 
     /// What this connection has dropped so far; see [`ClientStats`].

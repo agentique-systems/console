@@ -4,10 +4,12 @@
 use std::path::PathBuf;
 
 use bytes::{BufMut, BytesMut};
+use console_domain::completion::{CompletionItem, CompletionKind, CompletionSource};
 use console_domain::document::{
     Cell, CellKind, CommandCell, DocumentChange, OutputCell, SystemNotice,
 };
 use console_domain::env::{EnvPath, ExecEnv};
+use console_domain::history::HistoryEntry;
 use console_domain::ids::{
     CellId, DocumentId, KernelSessionId, PaneId, ProfileId, RunId, SurfaceId, ViewId, WorkspaceId,
 };
@@ -20,8 +22,8 @@ use console_domain::kernel::{
     Profile, TerminalSize,
 };
 use console_domain::output::{
-    Color, Link, LogicalLine, OutputSize, OutputSource, Style, StyleFlags, StyleRun, StyledText,
-    Underline,
+    Color, LineKind, Link, LogicalLine, OutputSize, OutputSource, Style, StyleFlags, StyleRun,
+    StyledText, Underline,
 };
 use console_domain::run::{Run, RunOrigin, RunStatus};
 use console_domain::screen::{
@@ -32,7 +34,7 @@ use console_domain::workspace::{Edge, LayoutNode, Pane, ScrollAnchor, Surface, V
 use proptest::prelude::*;
 use prost::Message;
 
-use super::convert::{ConvertError, id, optional_id};
+use super::convert::{ConvertError, completion_items_to_wire, id, optional_id};
 use super::error::{ErrorCode, RemoteError};
 use super::handshake::{
     ClientKind, DaemonInstanceId, HandshakeError, MAX_HANDSHAKE_LIST_LEN, accept_hello, check_ack,
@@ -298,6 +300,7 @@ fn finished_run(status: RunStatus) -> Run {
         cwd_after: Some(EnvPath::Host(PathBuf::from("C:\\src\\api"))),
         output: OutputSize { lines: 2, bytes: 80, longest_line_cells: 50, first_line: 0 },
         interactive: false,
+        type_ahead_discarded: 3,
     }
 }
 
@@ -322,6 +325,12 @@ fn runs_round_trip_with_their_status_and_exit_code() {
     )
     .unwrap();
     assert_eq!(round_trip::<Run, pb::Run>(&queued), queued);
+    let mut early = pb::Run::try_from(&queued).unwrap();
+    early.type_ahead_discarded = 1;
+    assert!(
+        matches!(Run::try_from(early), Err(ConvertError::Invalid { .. })),
+        "discarded type-ahead is counted when the run starts (spec §4.4 item 4)"
+    );
 
     let mut wire = pb::Run::try_from(&finished_run(RunStatus::Failed(2))).unwrap();
     wire.exit_code = 0;
@@ -347,14 +356,14 @@ fn runs_round_trip_with_their_status_and_exit_code() {
 
 #[test]
 fn output_lines_sources_and_sizes_round_trip() {
-    let line = LogicalLine { text: styled(), cells: 26, continues: true };
+    let line = LogicalLine::segment(styled(), 26, true);
     assert_eq!(LogicalLine::try_from(pb::Line::from(&line)), Ok(line));
     for source in [OutputSource::Run(RunId::new()), OutputSource::Cell(CellId::new())] {
         assert_eq!(OutputSource::try_from(pb::OutputSource::from(source)), Ok(source));
     }
     let bad = pb::OutputSize { lines: 1, first_line: 2, ..Default::default() };
     assert!(OutputSize::try_from(bad).is_err());
-    let mut wire = pb::Line::from(&LogicalLine { text: styled(), cells: 1, continues: false });
+    let mut wire = pb::Line::from(&LogicalLine::segment(styled(), 1, false));
     wire.text.push('\u{1b}');
     assert!(LogicalLine::try_from(wire).is_err(), "no control characters reach a client");
     let mut wire = pb::Line::from(&LogicalLine::default());
@@ -362,6 +371,27 @@ fn output_lines_sources_and_sizes_round_trip() {
     wire.styles =
         vec![pb::StyleRun { len: 1, style: Some(pb::Style { flags: 256, ..Default::default() }) }];
     assert_eq!(LogicalLine::try_from(wire), Err(ConvertError::OutOfRange("flags")));
+}
+
+#[test]
+fn cleared_markers_are_lines_of_their_own() {
+    // Spec §5.3: "a 'cleared here' marker is recorded"; line indexes stay append-only.
+    let marker = LogicalLine::cleared();
+    let wire = pb::Line::from(&marker);
+    assert_eq!(wire.kind, pb::LineKind::Cleared as i32);
+    let decoded = pb::Line::decode(wire.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(LogicalLine::try_from(decoded), Ok(marker));
+    // A marker carries nothing but its kind; an unknown kind is refused.
+    let with_text = pb::Line { text: "x".into(), ..wire.clone() };
+    assert!(matches!(LogicalLine::try_from(with_text), Err(ConvertError::Invalid { .. })));
+    let continued = pb::Line { continues: true, ..wire.clone() };
+    assert!(matches!(LogicalLine::try_from(continued), Err(ConvertError::Invalid { .. })));
+    let unknown = pb::Line { kind: 9, ..wire.clone() };
+    assert_eq!(LogicalLine::try_from(unknown), Err(ConvertError::UnknownEnum("kind")));
+    // A 2.0 receiver ignores the kind and sees an empty line; a 2.0 sender's lines are text.
+    let text = pb::Line { text: "x".into(), cells: 1, ..pb::Line::default() };
+    assert_eq!(LogicalLine::try_from(text).unwrap().kind, LineKind::Text);
+    assert!(wire.text.is_empty() && wire.styles.is_empty() && wire.links.is_empty());
 }
 
 #[test]
@@ -488,7 +518,7 @@ proptest! {
             }
             offset += len;
         }
-        let line = LogicalLine { text: StyledText::new(text, styles, links).unwrap(), cells, continues };
+        let line = LogicalLine::segment(StyledText::new(text, styles, links).unwrap(), cells, continues);
         let wire = pb::Line::from(&line);
         let decoded = pb::Line::decode(wire.encode_to_vec().as_slice()).unwrap();
         prop_assert_eq!(LogicalLine::try_from(decoded), Ok(line));
@@ -629,11 +659,8 @@ fn line_segments_join_into_their_logical_line() {
         .iter()
         .enumerate()
         .map(|(i, text)| {
-            let line = LogicalLine {
-                text: StyledText::plain(*text).unwrap(),
-                cells: 0,
-                continues: i + 1 < chunks.len(),
-            };
+            let line =
+                LogicalLine::segment(StyledText::plain(*text).unwrap(), 0, i + 1 < chunks.len());
             pb::Line::from(&line)
         })
         .collect();
@@ -656,7 +683,8 @@ fn the_largest_records_fit_one_frame() {
     // Spec §7.2: every message fits one frame. Each record type at its bounds, in the message
     // that carries it, stays below 1 MiB.
     use console_domain::limits::{
-        MAX_CELL_TEXT_BYTES, MAX_LAUNCH_BYTES, MAX_PANES_PER_VIEW, MAX_PATH_BYTES,
+        MAX_CELL_TEXT_BYTES, MAX_COMPLETION_DESCRIPTION_BYTES, MAX_COMPLETION_ITEMS,
+        MAX_COMPLETION_TEXT_BYTES, MAX_LAUNCH_BYTES, MAX_PANES_PER_VIEW, MAX_PATH_BYTES,
         MAX_RUNS_PER_CELL, MAX_TITLE_CHARS, MAX_VIEWS_PER_WORKSPACE, MAX_WORKSPACE_ROOTS,
     };
     let frame = |len: usize| assert!(len + 64 < MAX_FRAME_LEN, "{len} bytes");
@@ -760,12 +788,117 @@ fn the_largest_records_fit_one_frame() {
             uri: "u".repeat(console_domain::limits::MAX_LINK_URI_BYTES),
         })
         .collect();
-    let line = LogicalLine {
-        text: StyledText::new(text, styles, links).unwrap(),
-        cells: u32::MAX,
-        continues: true,
-    };
+    let line = LogicalLine::segment(StyledText::new(text, styles, links).unwrap(), u32::MAX, true);
     frame(pb::Line::from(&line).encoded_len());
+
+    // A run with every 2.1 field at its bound.
+    let run = Run { type_ahead_discarded: u64::MAX, ..run };
+    frame(pb::Run::try_from(&run).unwrap().encoded_len());
+
+    // The largest completion item, alone in a reply and as many as fit the items budget.
+    let item = CompletionItem {
+        text: "t".repeat(MAX_COMPLETION_TEXT_BYTES),
+        replace_before: u32::MAX,
+        replace_after: u32::MAX,
+        display: Some("d".repeat(MAX_COMPLETION_TEXT_BYTES)),
+        description: Some("s".repeat(MAX_COMPLETION_DESCRIPTION_BYTES)),
+        kind: Some(CompletionKind::CommandLine),
+        source: CompletionSource::History,
+    };
+    let item_len = pb::CompletionItem::from(&item).encoded_len();
+    frame(item_len);
+    let (items, cut) = completion_items_to_wire(&vec![item; MAX_COMPLETION_ITEMS]);
+    assert!(cut, "a reply of the largest items is cut");
+    let reply = crate::client::pb::Completions {
+        items,
+        truncated: true,
+        kernel: pb::KernelCompletion::Answered as i32,
+    };
+    let reply = crate::client::pb::ServerMessage {
+        request_id: u64::MAX,
+        body: Some(crate::client::pb::server_message::Body::Completions(reply)),
+    };
+    frame(reply.encoded_len());
+    // Small items are cut by count, not by size.
+    let small = CompletionItem { text: "ls".into(), display: None, description: None, ..item_of() };
+    let (items, cut) = completion_items_to_wire(&vec![small; MAX_COMPLETION_ITEMS + 1]);
+    assert_eq!((items.len(), cut), (MAX_COMPLETION_ITEMS, true));
+
+    // The largest history entry: a command and a working directory at their bounds.
+    let entry = HistoryEntry {
+        run: RunId::new(),
+        text: "t".repeat(MAX_CELL_TEXT_BYTES),
+        surface: SurfaceId::new(),
+        workspace: Some(WorkspaceId::new()),
+        cwd: Some(path(MAX_PATH_BYTES)),
+        started_at: Some(Timestamp(u64::MAX)),
+        status: RunStatus::Failed(i32::MIN),
+    };
+    frame(pb::HistoryEntry::try_from(&entry).unwrap().encoded_len());
+}
+
+fn item_of() -> CompletionItem {
+    CompletionItem {
+        text: "Get-ChildItem".into(),
+        replace_before: 7,
+        replace_after: 0,
+        display: Some("Get-ChildItem".into()),
+        description: Some("Get-ChildItem [[-Path] <string[]>]".into()),
+        kind: Some(CompletionKind::Command),
+        source: CompletionSource::Kernel,
+    }
+}
+
+#[test]
+fn completion_items_and_history_entries_round_trip() {
+    let through = |item: &CompletionItem| {
+        let wire = pb::CompletionItem::from(item);
+        CompletionItem::try_from(
+            pb::CompletionItem::decode(wire.encode_to_vec().as_slice()).unwrap(),
+        )
+    };
+    let plain = CompletionItem { display: None, description: None, kind: None, ..item_of() };
+    let wire = pb::CompletionItem::from(&plain);
+    assert_eq!(wire.kind, pb::CompletionKind::Unspecified as i32, "no kind is UNSPECIFIED");
+    assert_eq!(through(&plain), Ok(plain));
+    for source in [CompletionSource::Kernel, CompletionSource::History, CompletionSource::Path] {
+        for kind in
+            [CompletionKind::Command, CompletionKind::Directory, CompletionKind::CommandLine]
+        {
+            let item = CompletionItem { source, kind: Some(kind), ..item_of() };
+            assert_eq!(through(&item), Ok(item));
+        }
+    }
+    // Untrusted text for display is checked on decode; unknown values are refused.
+    let wire = pb::CompletionItem::from(&item_of());
+    let control = pb::CompletionItem { text: "a\u{1b}[2J".into(), ..wire.clone() };
+    assert!(matches!(CompletionItem::try_from(control), Err(ConvertError::Invalid { .. })));
+    let no_source = pb::CompletionItem { source: 0, ..wire.clone() };
+    assert_eq!(CompletionItem::try_from(no_source), Err(ConvertError::UnknownEnum("source")));
+    let odd_kind = pb::CompletionItem { kind: 99, ..wire };
+    assert_eq!(CompletionItem::try_from(odd_kind), Err(ConvertError::UnknownEnum("kind")));
+
+    let entry = HistoryEntry {
+        run: RunId::new(),
+        text: "cargo test -p console-domain".into(),
+        surface: SurfaceId::new(),
+        workspace: Some(WorkspaceId::new()),
+        cwd: Some(EnvPath::Wsl { distro: "Ubuntu".into(), path: "/home/u/src".into() }),
+        started_at: Some(Timestamp(1_700_000_000_000)),
+        status: RunStatus::Failed(101),
+    };
+    assert_eq!(round_trip::<HistoryEntry, pb::HistoryEntry>(&entry), entry);
+    let queued = HistoryEntry {
+        workspace: None,
+        cwd: None,
+        started_at: None,
+        status: RunStatus::Queued,
+        ..entry.clone()
+    };
+    assert_eq!(round_trip::<HistoryEntry, pb::HistoryEntry>(&queued), queued);
+    let mut wire = pb::HistoryEntry::try_from(&entry).unwrap();
+    wire.started_at_ms = None;
+    assert!(matches!(HistoryEntry::try_from(wire), Err(ConvertError::Invalid { .. })));
 }
 
 // ---------------------------------------------------------------------------------------------

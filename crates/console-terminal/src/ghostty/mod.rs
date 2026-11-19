@@ -1252,10 +1252,14 @@ impl VtScreen for GhosttyScreen {
             mouse_tracking,
             mouse_encoding,
             focus_events: self.mode(1004),
+            alternate_scroll: self.mode(1007),
             app_cursor: self.mode(1),
             app_keypad: self.mode(66),
             kitty_keyboard: self.get(ffi::data::KITTY_KEYBOARD_FLAGS).unwrap_or(0),
             synchronized_update: self.mode(2026),
+            // The library keeps neither; the emulator adapter follows them.
+            modify_other_keys: 0,
+            win32_input: false,
         }
     }
 

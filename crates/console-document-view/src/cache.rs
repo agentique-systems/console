@@ -210,7 +210,7 @@ mod tests {
     use super::*;
 
     fn line(text: &str) -> LogicalLine {
-        LogicalLine { text: StyledText::plain(text).unwrap(), cells: 0, continues: false }
+        LogicalLine::segment(StyledText::plain(text).unwrap(), 0, false)
     }
 
     fn run() -> OutputSource {
