@@ -1,7 +1,7 @@
 # ADR-105: Key events are encoded into bytes by the session host, using the terminal's current modes
 
-Status: Recorded 2026-11-18 (D-05, spec §19.1). Validation by kernel and compatibility tests is
-**pending M1**: the key encoder does not exist yet.
+Status: Recorded 2026-11-18 (D-05, spec §19.1). Encoder in `console-terminal` since M1-03
+(2026-11-19); see "Validation".
 Spec: §3.3, §4.6, §5.5, §8.3, §8.4, §12.2, §15.2
 Evidence: `docs/progress/spikes/E1.md` §5 (what the pinned ConPTY delivers for each encoding);
 `docs/progress/spikes/H.md` (the host's current input handling)
@@ -55,9 +55,8 @@ paste, with newlines sent as CR (§4.6, §12.2; `docs/protocols/client.md` "Past
 - The host protocol's `input` carries events, never bytes; it is numbered per kernel session and
   dropped if its run is no longer running or the number is not above the last applied
   (`docs/protocols/host.md`).
-- **State today (Spike H):** the engine writes text and pastes (sanitized, CR line ends across
-  parts, bracketed when mode 2004 is on) and writes a key only as its text, and only without
-  Ctrl, Alt or Super. The encoder moves into `console-terminal` in M1.
+- The engine encodes every key, text, mouse, focus, and paste event with the emulator's modes
+  as of the last byte fed (`console_terminal::input`, called from `console-session`).
 - A non-BMP character typed into a raw-mode `ReadFile` reader through the pinned ConPTY arrives
   as two U+FFFD (a surrogate pair is converted unit by unit); line mode and console-API readers
   are exact. This is a native Windows fidelity limitation to list in §13.6 (E1.md item 6).
