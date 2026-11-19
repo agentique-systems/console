@@ -1213,6 +1213,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "console-sync"
+version = "0.1.0"
+dependencies = [
+ "console-document-view",
+ "console-domain",
+ "console-protocol",
+ "proptest",
+ "prost",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "console-terminal"
 version = "0.1.0"
 dependencies = [
