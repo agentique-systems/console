@@ -204,15 +204,15 @@ impl World {
 
     /// The daemon takes a frame: stores, acknowledges, and returns credit at once.
     fn take(&mut self, frame: &Frame) {
-        let (message, len) = decoded(frame);
-        let body = message.body.expect("a body");
+        let (received, len) = decoded(frame);
+        let body = received.body.expect("a body");
         let credit = |engine: &mut Engine<Screen>, at| {
             let grant = message_credit(len);
             engine.receive(grant, 0, at).unwrap();
         };
         if host::is_reliable(&body) {
-            assert_eq!(message.seq, self.received + 1, "reliable messages in order, no gap");
-            self.received = message.seq;
+            assert_eq!(received.seq, self.received + 1, "reliable messages in order, no gap");
+            self.received = received.seq;
             let event = match body {
                 HostBody::KernelHello(hello)
                     if hello.level == common_pb::KernelLevel::Raw as i32 =>

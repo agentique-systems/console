@@ -36,6 +36,8 @@ consoled.workspace = true
 # Job objects, process groups, and process statistics for the detachment and survival tests:
 # the one crate whose test helpers may hold OS-specific code (spec §13.1 rule 3).
 console-integration-tests = { path = "../../integration-tests" }
+# Checks the pinned PowerShell for Linux that the Full-level tests fetch on a builder.
+sha2.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 
@@ -43,6 +45,11 @@ tokio = { workspace = true, features = ["rt-multi-thread"] }
 # `main` also plays the helper processes (a test daemon, kernels).
 [[test]]
 name = "host"
+harness = false
+
+# Full-level kernels through the real binary: the user's shells with Console's integration.
+[[test]]
+name = "full"
 harness = false
 
 # Spike H load and measurement tests (EC2 only).

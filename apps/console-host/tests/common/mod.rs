@@ -13,7 +13,7 @@
 
 #![allow(dead_code, reason = "each test binary uses a part of the shared helpers")]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -22,14 +22,15 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
-use console_domain::env::ExecEnv;
+use console_domain::env::{EnvPath, ExecEnv};
 use console_domain::ids::{KernelSessionId, RunId};
 use console_domain::kernel::{FailureReason, KernelExit, KernelLevel, LaunchSpec, TerminalSize};
+use console_domain::run::RunStatus;
 use console_domain::screen::ScreenUpdate;
 use console_platform::registry::{Registration, kernel_session_of};
 use console_protocol::Channel;
 use console_protocol::host::{HostCommand, HostEvent, HostStatus, OutputStream};
-use consoled::hosts::{ConnectionError, DaemonIdentity, FromHost, HostConnection};
+use consoled::hosts::{ConnectionError, DaemonIdentity, FromHost, HostConnection, LinkError};
 
 /// Selects the role of a re-executed test binary.
 pub const ROLE: &str = "CONSOLE_HOST_TEST_ROLE";
@@ -310,7 +311,18 @@ pub fn start_host_child(
     kernel_session: KernelSessionId,
     log: &Path,
 ) -> ChildGuard {
-    let args: Vec<OsString> = vec![
+    start_host_child_with(registry, channel, kernel_session, log, &[])
+}
+
+/// [`start_host_child`] with more arguments.
+pub fn start_host_child_with(
+    registry: &Path,
+    channel: &Channel,
+    kernel_session: KernelSessionId,
+    log: &Path,
+    more: &[OsString],
+) -> ChildGuard {
+    let mut args: Vec<OsString> = vec![
         "--channel".into(),
         channel.as_str().into(),
         "--kernel-session".into(),
@@ -320,6 +332,7 @@ pub fn start_host_child(
         "--log-level".into(),
         "debug".into(),
     ];
+    args.extend(more.iter().cloned());
     let mut command = Command::new(host_program());
     command
         .args(args)
@@ -330,6 +343,15 @@ pub fn start_host_child(
     ChildGuard(command.spawn().expect("console-host starts"))
 }
 
+/// What the test daemon stored about one run of a Full-level kernel.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RunRecord {
+    /// `run_started` arrived.
+    pub started: bool,
+    /// `run_finished`: status, directory, interactive.
+    pub finished: Option<(RunStatus, Option<EnvPath>, bool)>,
+}
+
 /// A test daemon: one connection to one host, and a store of what it received (spec §10.2).
 /// Everything it stores it acknowledges at once and returns the credit of.
 #[derive(Debug)]
@@ -338,8 +360,17 @@ pub struct Daemon {
     pub conn: HostConnection,
     /// The run of the Raw kernel.
     pub run: Option<RunId>,
-    /// Lines by index.
+    /// Lines of the Raw kernel's run, by index.
     pub lines: Vec<String>,
+    /// The level of `kernel_hello`, once it arrived.
+    pub hello: Option<KernelLevel>,
+    /// Lines of every other stream (start-up output, runs of a Full-level kernel, background
+    /// bursts), by index.
+    pub streams: HashMap<OutputStream, Vec<String>>,
+    /// Runs of a Full-level kernel.
+    pub runs: HashMap<RunId, RunRecord>,
+    /// Every event stored, in order.
+    pub events: Vec<HostEvent>,
     /// Bytes of `output` messages received on this connection.
     pub output_bytes: u64,
     /// The last reliable sequence number stored.
@@ -378,6 +409,10 @@ impl Daemon {
             run: conn.status().run,
             conn,
             lines,
+            hello: None,
+            streams: HashMap::new(),
+            runs: HashMap::new(),
+            events: Vec::new(),
             output_bytes: 0,
             stored,
             acked: stored,
@@ -404,9 +439,59 @@ impl Daemon {
         Ok(run)
     }
 
+    /// Launches `launch` as a Full- or Prompt-level kernel.
+    pub async fn launch_level(&mut self, launch: LaunchSpec) -> anyhow::Result<()> {
+        self.conn.send(&HostCommand::Launch { launch, size: size(), raw_run: None }).await?;
+        Ok(())
+    }
+
+    /// Submits `text` as a new run (spec §3.6); returns its id.
+    pub async fn submit(&mut self, run: RunId, text: &str) -> anyhow::Result<()> {
+        self.conn.send(&HostCommand::SubmitRun { run, text: text.to_owned() }).await?;
+        Ok(())
+    }
+
+    /// The lines of `stream` so far.
+    pub fn stream(&self, stream: OutputStream) -> Vec<String> {
+        self.streams.get(&stream).cloned().unwrap_or_default()
+    }
+
+    /// The lines of every background burst so far, in burst order.
+    pub fn background(&self) -> Vec<String> {
+        let mut bursts: Vec<(u64, &Vec<String>)> = self
+            .streams
+            .iter()
+            .filter_map(|(stream, lines)| match stream {
+                OutputStream::Background(n) => Some((*n, lines)),
+                _ => None,
+            })
+            .collect();
+        bursts.sort_by_key(|(n, _)| *n);
+        bursts.into_iter().flat_map(|(_, lines)| lines.clone()).collect()
+    }
+
     /// Handles the next message; `false` when the host closed the connection.
+    ///
+    /// Host protocol 1.0 has no `kernel_hello` at Raw level, which the fallback of spec §4.2
+    /// sends (a contract change is requested): the link refuses to decode it. A reliable message
+    /// that does not decode while no hello has arrived is taken here as that hello, and
+    /// acknowledged like any other.
     pub async fn step(&mut self) -> anyhow::Result<bool> {
-        let Some(received) = self.conn.next().await? else { return Ok(false) };
+        let received = match self.conn.next().await {
+            Err(ConnectionError::Link(LinkError::Convert(error))) if self.hello.is_none() => {
+                eprintln!(
+                    "a reliable message that does not decode, taken as the Raw hello: {error}"
+                );
+                self.hello = Some(KernelLevel::Raw);
+                let seq = self.conn.link().received_through();
+                self.stored = seq;
+                self.conn.ack(seq).await?;
+                self.acked = seq;
+                return Ok(true);
+            }
+            other => other?,
+        };
+        let Some(received) = received else { return Ok(false) };
         match received {
             FromHost::Status(_) => bail!("a second status"),
             FromHost::Screen(update) => self.screens.push(update),
@@ -430,11 +515,29 @@ impl Daemon {
     }
 
     fn store(&mut self, event: HostEvent) -> anyhow::Result<()> {
+        self.events.push(event.clone());
         match event {
             HostEvent::Output { .. } if self.ignore_output => {}
-            HostEvent::Output { stream, first_line, lines, .. } => {
-                let Some(run) = self.run else { bail!("output before the run") };
-                anyhow::ensure!(stream == OutputStream::Run(run), "output of another stream");
+            HostEvent::Output { stream, first_line, lines, .. }
+                if self.run.is_none_or(|run| stream != OutputStream::Run(run)) =>
+            {
+                let stored = self.streams.entry(stream).or_default();
+                for (offset, line) in lines.into_iter().enumerate() {
+                    let index = first_line as usize + offset;
+                    let text = line.text.text().to_owned();
+                    match index.cmp(&stored.len()) {
+                        std::cmp::Ordering::Less => anyhow::ensure!(
+                            stored[index] == text,
+                            "line {index} of {stream:?} changed when it was sent again"
+                        ),
+                        std::cmp::Ordering::Equal => stored.push(text),
+                        std::cmp::Ordering::Greater => {
+                            bail!("line {index} of {stream:?} after a gap")
+                        }
+                    }
+                }
+            }
+            HostEvent::Output { first_line, lines, .. } => {
                 for (offset, line) in lines.into_iter().enumerate() {
                     let index = first_line as usize + offset;
                     let text = line.text.text().to_owned();
@@ -449,12 +552,25 @@ impl Daemon {
                 }
             }
             HostEvent::RunStarted { run, .. } => {
-                anyhow::ensure!(Some(run) == self.run, "another run started");
-                self.started = true;
+                if Some(run) == self.run {
+                    self.started = true;
+                } else {
+                    let record = self.runs.entry(run).or_default();
+                    anyhow::ensure!(!record.started, "run {run} started twice");
+                    record.started = true;
+                }
+            }
+            HostEvent::RunFinished { run, status, cwd, interactive, .. } => {
+                let record = self.runs.entry(run).or_default();
+                anyhow::ensure!(record.finished.is_none(), "run {run} finished twice");
+                record.finished = Some((status, cwd, interactive));
+            }
+            HostEvent::KernelHello { level, .. } => {
+                anyhow::ensure!(self.hello.is_none(), "a second kernel_hello");
+                self.hello = Some(level);
             }
             HostEvent::KernelExited { exit, .. } => self.exit = Some(exit),
             HostEvent::SpawnFailed(reason) => self.failed = Some(reason),
-            other => bail!("unexpected event {other:?}"),
         }
         Ok(())
     }
