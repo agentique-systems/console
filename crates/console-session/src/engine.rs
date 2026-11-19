@@ -524,6 +524,16 @@ impl<S: VtScreen> Engine<S> {
             (Phase::Ack, DaemonBody::Ack(ack)) => self.first_ack(ack.through_seq),
             (Phase::Ready, DaemonBody::Ack(ack)) => self.later_ack(ack.through_seq),
             (Phase::Ready, DaemonBody::Input(input)) => self.input(input, len),
+            (Phase::Ready, DaemonBody::Complete(complete)) => {
+                // This engine runs Raw-level kernels only, which complete nothing (spec §4.2,
+                // §4.8): every question is answered at once.
+                let query = host::CompletionQuery::try_from(complete)?;
+                let reply = host::CompletionReply::unavailable(query.req);
+                if let Some(conn) = self.conn.as_mut() {
+                    conn.control.push_back(unsequenced(HostBody::Completions((&reply).into())));
+                }
+                Ok(())
+            }
             (
                 Phase::Ready,
                 body @ (DaemonBody::Launch(_)
@@ -592,9 +602,9 @@ impl<S: VtScreen> Engine<S> {
         event.validate().map_err(|_| ProtocolError::Unexpected("an invalid input event"))?;
         match host::input_consumption(&mut self.input_order, &self.handed, run, seq) {
             Consumption::WhenWritten if self.kernel == KernelPhase::Running => {
-                let bracketed =
-                    self.emulator.as_ref().is_some_and(|emulator| emulator.modes().bracketed_paste);
-                let bytes = self.encoder.encode(&event, bracketed);
+                // The modes as of the last byte fed (spec §5.5, ADR-105).
+                let modes = self.emulator.as_ref().map(Emulator::modes).unwrap_or_default();
+                let bytes = self.encoder.encode(&event, &modes);
                 if bytes.is_empty() {
                     conn.credit_to_return += window.consumed(len);
                 } else {
@@ -824,7 +834,8 @@ impl<S: VtScreen> Engine<S> {
         self.kernel = KernelPhase::Running;
         if let Some(run) = self.raw_run {
             let cwd = self.cwd.clone();
-            self.push_event(&HostEvent::RunStarted { run, at: now, cwd });
+            // A Raw-level kernel's one run follows no other: nothing was typed ahead of it.
+            self.push_event(&HostEvent::RunStarted { run, at: now, cwd, type_ahead_discarded: 0 });
         }
     }
 

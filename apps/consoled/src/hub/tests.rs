@@ -1,5 +1,6 @@
 //! The hub without a transport: requests in, answers out of the client's queue.
 
+use console_protocol::client::{OperationId, SequencedId, StreamId};
 use console_protocol::common::pb as common_pb;
 
 use super::*;
@@ -35,7 +36,7 @@ impl Peer {
     }
 
     fn on(hub: &mut Hub, conn: ConnId) -> Peer {
-        Peer { conn, link: hub.client_joined(conn), next_request: 1 }
+        Peer { conn, link: hub.client_joined(conn, client::CURRENT), next_request: 1 }
     }
 
     /// Sends a request with an operation ID, if given, and returns what the hub decided plus
@@ -209,6 +210,38 @@ fn a_repeated_operation_gets_the_first_answer() {
     assert_eq!(*signals.stop.borrow(), None);
 }
 
+/// Contract C-2.1: a connection that negotiated 2.0 gets `UNSUPPORTED` for 2.1 requests and
+/// sequenced operation IDs before anything else looks at them; on a 2.1 connection a sequenced
+/// ID reaches the operation log, which keeps one stream for any number of requests.
+#[test]
+fn a_2_0_connection_gets_nothing_of_2_1() {
+    let (mut hub, _signals) = hub();
+    let old = hub.connection_opened().unwrap();
+    let mut old = Peer { conn: old, link: hub.client_joined(old, client::V2_0), next_request: 1 };
+    let mut new = Peer::join(&mut hub);
+    let stream = StreamId::new();
+    let input = || Request::Input(pb::Input::default());
+    for counter in 1..=3 {
+        let key = OperationKey::Sequenced(SequencedId { stream, counter });
+        for peer in [&mut old, &mut new] {
+            let request_id = peer.next_request;
+            peer.next_request += 1;
+            let frame =
+                pb::ClientMessage { request_id, operation_id: key.to_wire(), body: Some(input()) };
+            assert_eq!(hub.handle(peer.conn, frame), Next::Continue);
+            let answer = peer.link.frames.try_recv().unwrap().frame.body.unwrap();
+            assert!(
+                matches!(answer, Answer::Error(e) if e.code == common_pb::ErrorCode::Unsupported as i32)
+            );
+        }
+    }
+    assert_eq!((hub.operations.stream_count(), hub.operations.len()), (1, 0));
+    let complete = Request::Complete(pb::Complete::default());
+    assert_eq!(old.err(&mut hub, complete.clone()), ErrorCode::Unsupported);
+    assert_eq!(new.err(&mut hub, complete), ErrorCode::Unsupported, "not served yet");
+    old.status(&mut hub);
+}
+
 #[test]
 fn the_connection_limit_refuses_further_connections() {
     let limits = Limits { max_connections: 2, ..Limits::default() };
@@ -255,7 +288,7 @@ fn the_backlog_counts_queued_frames_and_shrinks_as_the_writer_takes_them() {
     let (mut hub, _signals) = hub();
     let conn = hub.connection_opened().unwrap();
     assert_eq!(hub.backlog(conn), None, "not a client before the handshake");
-    let mut link = hub.client_joined(conn);
+    let mut link = hub.client_joined(conn, client::CURRENT);
     let pause = hub.limits().reply_pause_mark();
     for request_id in 1..=pause as u64 {
         let body = Some(Request::DaemonStatus(pb::DaemonStatus {}));

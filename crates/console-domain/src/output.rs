@@ -213,6 +213,9 @@ pub enum TextError {
     /// A link target is empty, longer than [`MAX_LINK_URI_BYTES`], or has control characters.
     #[error("link target is empty, too long, or has control characters")]
     BadUri,
+    /// A marker line ([`LineKind::Cleared`]) carries text, a width, or `continues`.
+    #[error("a marker line carries text, a width, or a continuation")]
+    MarkerWithContent,
 }
 
 /// Text with styles and hyperlinks: one output line segment or one live-screen row.
@@ -298,10 +301,26 @@ impl StyledText {
     }
 }
 
+/// What a line of an output stream is (spec §5.3, §7.4 kind 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum LineKind {
+    /// Text the program wrote.
+    #[default]
+    Text,
+    /// "Cleared here" (spec §5.3): during the run the program erased the display (ED 2) or the
+    /// scrollback (ED 3) at this point of its output. The lines before the marker stay output;
+    /// rows that were erased before they scrolled off never became output. A marker is a line of
+    /// its own, so line indexes stay stable and append-only: it has no text, no width, and no
+    /// `continues`, and it ends a logical line in progress even when the segment before it has
+    /// `continues`. Clients show it as a separator; copy and search skip it. Consecutive clears
+    /// with no line between them are one marker.
+    Cleared,
+}
+
 /// One logical line of output (spec §7.4 kind 2): soft-wrapped rows joined, with styles and
 /// hyperlinks. A logical line longer than [`MAX_TEXT_BYTES`] is carried as several segments;
 /// each segment but the last has `continues` set, and a client joins them for wrapping, copy,
-/// and search. Line indexes count segments.
+/// and search. Line indexes count segments, and marker lines ([`LineKind::Cleared`]).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct LogicalLine {
     /// The text of this segment.
@@ -312,6 +331,38 @@ pub struct LogicalLine {
     pub cells: u32,
     /// The next line continues this one without a line break.
     pub continues: bool,
+    /// Text, or a marker that is not text.
+    pub kind: LineKind,
+}
+
+impl LogicalLine {
+    /// A segment of text.
+    #[must_use]
+    pub fn segment(text: StyledText, cells: u32, continues: bool) -> Self {
+        Self { text, cells, continues, kind: LineKind::Text }
+    }
+
+    /// A "cleared here" marker (spec §5.3).
+    #[must_use]
+    pub fn cleared() -> Self {
+        Self { kind: LineKind::Cleared, ..Self::default() }
+    }
+
+    /// True for a marker line, which is not text.
+    #[must_use]
+    pub fn is_marker(&self) -> bool {
+        self.kind != LineKind::Text
+    }
+
+    /// Checks the one invariant beyond [`StyledText`]'s: a marker line has no text, no width,
+    /// and no `continues`.
+    pub fn validate(&self) -> Result<(), TextError> {
+        let empty = self.text == StyledText::default() && self.cells == 0 && !self.continues;
+        if self.is_marker() && !empty {
+            return Err(TextError::MarkerWithContent);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -385,6 +436,25 @@ mod tests {
         assert!(!pruned.only_removes(&size), "removed lines never come back");
         assert!(!size.only_removes(&OutputSize { first_line: 11, ..size }));
         assert!(OutputSize { first_line: 10, ..size }.is_valid(), "everything removed");
+    }
+
+    #[test]
+    fn a_cleared_marker_is_a_line_without_content() {
+        let marker = LogicalLine::cleared();
+        assert!(marker.is_marker());
+        assert_eq!(marker.validate(), Ok(()));
+        assert_eq!(marker.text.text(), "");
+        let text = LogicalLine::segment(StyledText::plain("x").unwrap(), 1, true);
+        assert!(!text.is_marker());
+        assert_eq!(text.validate(), Ok(()));
+        for broken in [
+            LogicalLine { cells: 1, ..LogicalLine::cleared() },
+            LogicalLine { continues: true, ..LogicalLine::cleared() },
+            LogicalLine { text: StyledText::plain("x").unwrap(), ..LogicalLine::cleared() },
+        ] {
+            assert_eq!(broken.validate(), Err(TextError::MarkerWithContent), "{broken:?}");
+        }
+        assert_eq!(LogicalLine::default().kind, LineKind::Text);
     }
 
     #[test]

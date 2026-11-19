@@ -19,13 +19,14 @@ possible (M1 and beyond). Phase 1 dispatched 2026-11-19: M1-01 … M1-06 (briefs
 
 | WP | Title | Model | State |
 |---|---|---|---|
-| M1-01 | Contract C-2.1, host protocol 1.1 | opus | dispatched |
+| M1-01 | Contract C-2.1, host protocol 1.1 | opus | **merged** (01e4391) after review APPROVE_WITH_FOLLOWUPS; round 2 for follow-ups |
 | M1-02 | Session engine at Full level | opus | dispatched |
-| M1-03 | Key encoder in `console-terminal` | opus | dispatched |
+| M1-03 | Key encoder in `console-terminal` | opus | **merged** (33b0b25) |
 | M1-04 | Daemon core | opus | dispatched |
-| M1-05 | `console-text`, `console-document-view` | sonnet | dispatched |
+| M1-05 | `console-text`, `console-document-view` | sonnet | **merged** (b57b089) |
 | M1-06 | Farm: trial builds, image tools, follow-ups | opus | dispatched |
 | M1-09 | Text input layer: input editor, live-cell key capture | opus | dispatched early (self-contained GUI work) |
+| M1-08 | GUI notebook surface | opus | dispatched early (starts with chrome, live grid, window shell) |
 
 ## Milestone
 
@@ -49,7 +50,8 @@ nothing running.
 | Version | Contents | State |
 |---|---|---|
 | **C-2.0** | `console-domain` (§2), `console-protocol::{common, client}` (client protocol 2.0, §7), `console-protocol::host` (host protocol 1.0, §6.3); overviews `docs/protocols/{client,host}.md` | **declared** at cf05ad7 after three review rounds |
-| K-0 | kernel channel messages (§4.3) | being written (M0-04, Spike K) |
+| **C-2.1** | client protocol 2.1, host protocol 1.1: completion, history, sequenced operation IDs, cleared-here lines, `KernelSession::restore` | **declared** at 01e4391 (M1-01, review APPROVE_WITH_FOLLOWUPS; round 2 for the follow-ups) |
+| K-0 | kernel channel messages (§4.3) | declared with ADR-102 |
 
 ## Work
 

@@ -527,11 +527,11 @@ fn appends_skip_resent_lines_refuse_gaps_and_respect_the_budget() {
             uri: "u".repeat(console_domain::limits::MAX_LINK_URI_BYTES),
         })
         .collect();
-    let big = LogicalLine {
-        text: console_domain::output::StyledText::new(text, Vec::new(), links).unwrap(),
-        cells: 16_384,
-        continues: false,
-    };
+    let big = LogicalLine::segment(
+        console_domain::output::StyledText::new(text, Vec::new(), links).unwrap(),
+        16_384,
+        false,
+    );
     let mut appended = 0u64;
     loop {
         let next = writer.next_line();

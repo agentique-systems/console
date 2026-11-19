@@ -1,7 +1,7 @@
 # ADR-105: Key events are encoded into bytes by the session host, using the terminal's current modes
 
-Status: Recorded 2026-11-18 (D-05, spec §19.1). Validation by kernel and compatibility tests is
-**pending M1**: the key encoder does not exist yet.
+Status: Recorded 2026-11-18 (D-05, spec §19.1). Encoder in `console-terminal` since M1-03
+(2026-11-19); see "Validation".
 Spec: §3.3, §4.6, §5.5, §8.3, §8.4, §12.2, §15.2
 Evidence: `docs/progress/spikes/E1.md` §5 (what the pinned ConPTY delivers for each encoding);
 `docs/progress/spikes/H.md` (the host's current input handling)
@@ -55,19 +55,48 @@ paste, with newlines sent as CR (§4.6, §12.2; `docs/protocols/client.md` "Past
 - The host protocol's `input` carries events, never bytes; it is numbered per kernel session and
   dropped if its run is no longer running or the number is not above the last applied
   (`docs/protocols/host.md`).
-- **State today (Spike H):** the engine writes text and pastes (sanitized, CR line ends across
-  parts, bracketed when mode 2004 is on) and writes a key only as its text, and only without
-  Ctrl, Alt or Super. The encoder moves into `console-terminal` in M1.
+- The engine encodes every key, text, mouse, focus, and paste event with the emulator's modes
+  as of the last byte fed (`console_terminal::input`, called from `console-session`).
 - A non-BMP character typed into a raw-mode `ReadFile` reader through the pinned ConPTY arrives
   as two U+FFFD (a surrogate pair is converted unit by unit); line mode and console-API readers
   are exact. This is a native Windows fidelity limitation to list in §13.6 (E1.md item 6).
 
 ## Validation
 
-**Pending (M1).** D-05 is validated by "kernel and compatibility tests" (§19.1, §15.2), which
-need the encoder. What M0 measured is the platform behaviour above (E1.md §5, Windows 10 22H2,
-this PC, pinned and in-box ConPTY, 2026-11-15; the key table of the suite's `input-keys` record, for the
-three input paths), and the cost of the host's input hop: input sent to bytes written,
-in-process, p50 0.081 ms, p95 0.108 ms (Windows EC2, in-box ConPTY) and p50 0.075 ms, p95
-0.091 ms (Linux arm64), debug builds (H.md). Not covered: mouse input; focus reports for a
-program that enabled `CSI ? 1004 h` itself; Windows 11; ARM64.
+What M0 measured is the platform behaviour above (E1.md §5, Windows 10 22H2, this PC, pinned
+and in-box ConPTY, 2026-11-15; the key table of the suite's `input-keys` record, for the three
+input paths), and the cost of the host's input hop: input sent to bytes written, in-process,
+p50 0.081 ms, p95 0.108 ms (Windows EC2, in-box ConPTY) and p50 0.075 ms, p95 0.091 ms (Linux
+arm64), debug builds (H.md).
+
+**M1 (WP M1-03, 2026-11-19): the encoder exists and is proven by tests on Windows EC2 (Windows
+Server 2025, pinned ConPTY 1.25.261109001) and Linux arm64 EC2 (Ubuntu 24.04).** It is
+`console_terminal::input`, called by `console-session`'s `InputEncoder` with
+`Emulator::modes()` at the moment of encoding; the emulator adapter follows modifyOtherKeys
+and win32-input-mode itself (the library keeps neither).
+
+- *Encoder* (`crates/console-terminal/tests/encode`, both OSes): the v1 suite ported to the
+  contract's events (legacy, application cursor and keypad, modifyOtherKeys levels 1 and 2,
+  kitty flags 1–16, X10/1000/1002/1003 with X10, UTF-8 and SGR coordinates, focus, alternate
+  scroll, paste across parts) plus win32-input-mode records derived from the event, with
+  property tests (2,000 cases each).
+- *Engine* (`console-session/src/input.rs`): input through `Engine` and the daemon's `Link` is
+  written encoded with the modes of the output fed before it; ConPTY's start-up sequence fed
+  to the emulator turns on records and focus reports and gets its DA1 answered.
+- *Real programs* (`console-pty/tests/contract/keys.rs`): every E1 `input-keys` key (Ctrl+Space,
+  AltGr+q, `é` from a French layout, Ctrl+C as a key, arrows, F-keys, Alt and Ctrl
+  combinations) reaches a console-API reader as exactly the records sent, and a VT-input reader
+  as the VT bytes of E1; focus reports arrive as focus records; Up after the program set DECCKM
+  arrives as `ESC O A`; after a kitty push, `CSI 97;5u`, `CSI 27u`, `CSI 13;2u` arrive exactly.
+  On Linux a raw-mode reader gets exactly the encoded bytes, also in the program's DECCKM,
+  modifyOtherKeys 2, focus, and bracketed-paste modes.
+- *Found and fixed by these tests:* the pinned console host recognizes AltGr only from AltGr's
+  own key events. With left Control and right Alt only in the key's state, a VT-input reader
+  got NUL for AltGr+q; wrapped in the left-Control and right-Alt records (as Windows and E1
+  send them) it gets `@`. Shift, Control, and Alt need no records of their own.
+
+Not covered: Windows 10 22H2 and Windows 11 (EC2 runs Server 2025), the in-box ConPTY (not
+re-measured; E1 stands), ARM64 Windows, macOS; mouse input to console-API readers through
+ConPTY; programs that request kitty report-all-keys; real TUIs (nvim, Python REPL: scenarios
+D and E). The session host does not yet hand ConPTY's start-up sequence to the emulator (it
+drops it, WP M1-02): until it does, a native Windows session sends plain VT.

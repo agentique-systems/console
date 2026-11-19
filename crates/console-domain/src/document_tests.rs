@@ -28,7 +28,7 @@ fn command(d: &Document, id: CellId) -> CommandCell {
 fn started(d: &mut Document, kernel: KernelSessionId, n: u64) -> (CellId, RunId) {
     let (cell, run) = (CellId::new(), RunId::new());
     d.append_command(cell, run, kernel, format!("echo {n}"), RunOrigin::User).unwrap();
-    d.start_run(run, n, Timestamp(10 * n), cwd(), true).unwrap();
+    d.start_run(run, n, Timestamp(10 * n), cwd(), true, 0).unwrap();
     (cell, run)
 }
 
@@ -166,16 +166,16 @@ fn execution_numbers_increase_and_one_run_runs_at_a_time() {
     let (cell, second) = (CellId::new(), RunId::new());
     d.append_command(cell, second, kernel, "b".into(), RunOrigin::User).unwrap();
     assert_eq!(
-        d.start_run(second, 2, Timestamp(30), cwd(), true),
+        d.start_run(second, 2, Timestamp(30), cwd(), true, 0),
         Err(DocumentError::ExecutionOrder(second)),
         "another run of this kernel session is running"
     );
     d.finish_run(first, RunStatus::from_exit_code(0), Timestamp(25), cwd(), false).unwrap();
     assert_eq!(
-        d.start_run(second, 1, Timestamp(30), cwd(), true),
+        d.start_run(second, 1, Timestamp(30), cwd(), true, 0),
         Err(DocumentError::ExecutionOrder(second))
     );
-    d.start_run(second, 2, Timestamp(30), cwd(), true).unwrap();
+    d.start_run(second, 2, Timestamp(30), cwd(), true, 0).unwrap();
     // Another kernel session numbers its runs independently (a restart starts again at 1).
     let restarted = KernelSessionId::new();
     let (_, other) = started(&mut d, restarted, 1);
@@ -226,6 +226,24 @@ fn an_end_before_the_start_is_recorded_at_the_start() {
     let started_at = d.run(run).unwrap().started_at.unwrap();
     d.finish_run(run, RunStatus::Succeeded, Timestamp(started_at.0 - 5), None, false).unwrap();
     assert_eq!(d.run(run).unwrap().ended_at, Some(started_at));
+}
+
+#[test]
+fn a_started_run_keeps_its_discarded_type_ahead() {
+    // Spec §4.4 item 4: the count is recorded when the run starts and reported with it.
+    let mut d = doc();
+    let (cell, run) = (CellId::new(), RunId::new());
+    d.append_command(cell, run, KernelSessionId::new(), "cat".into(), RunOrigin::User).unwrap();
+    d.start_run(run, 1, Timestamp(5), None, true, 7).unwrap();
+    assert_eq!(d.run(run).unwrap().type_ahead_discarded, 7);
+    let mut replica = Document::from_snapshot(d.snapshot()).unwrap();
+    let changed = Run { type_ahead_discarded: 8, ..d.run(run).unwrap().clone() };
+    let delta = Delta {
+        document: d.id(),
+        seq: d.seq() + 1,
+        changes: vec![DocumentChange::RunUpdated(changed)],
+    };
+    assert!(replica.apply(&delta).is_err(), "a started run's start never changes");
 }
 
 #[test]
@@ -485,7 +503,7 @@ impl Model {
                 }
                 let run = self.oldest_queued()?;
                 let n = self.started.get(&kernel).copied().unwrap_or(0) + 1;
-                let delta = self.doc.start_run(run, n, at, cwd(), true);
+                let delta = self.doc.start_run(run, n, at, cwd(), true, n % 3);
                 if delta.is_ok() {
                     self.started.insert(kernel, n);
                 }

@@ -549,6 +549,7 @@ fn a_document_stored_delta_by_delta_loads_as_the_same_document() -> Result<()> {
             Timestamp(70),
             Some(EnvPath::Host(std::env::temp_dir())),
             true,
+            0,
         )?;
         commit_delta(&mut store, &started);
         nb.kernel.run_finished(run)?;
