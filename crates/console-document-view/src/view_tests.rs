@@ -27,7 +27,7 @@ fn size(lines: u64, longest: u64) -> OutputSize {
 }
 
 fn seg(text: &str) -> LogicalLine {
-    LogicalLine { text: StyledText::plain(text).unwrap(), cells: 0, continues: false }
+    LogicalLine::segment(StyledText::plain(text).unwrap(), 0, false)
 }
 
 fn numbered(range: std::ops::Range<u64>) -> Vec<LogicalLine> {
@@ -67,7 +67,7 @@ impl World {
         self.push(&appended);
         let started = self
             .daemon
-            .start_run(run, 1, Timestamp(1), Some(EnvPath::Host(PathBuf::from("C:\\src"))), true)
+            .start_run(run, 1, Timestamp(1), Some(EnvPath::Host(PathBuf::from("C:\\src"))), true, 0)
             .unwrap();
         self.push(&started);
         (cell, run)
