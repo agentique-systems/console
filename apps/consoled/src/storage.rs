@@ -325,3 +325,167 @@ fn apply(txn: &mut Txn<'_>, write: Write) -> Result<(), StoreError> {
         Write::HistoryFinished(run, status, at) => txn.history_finished(run, status, at),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use console_domain::document::Document;
+    use console_domain::env::ExecEnv;
+    use console_domain::ids::{CellId, DocumentId, ProfileId, SurfaceId};
+    use console_domain::kernel::{
+        KernelEvent, KernelLevel, KernelSession, LaunchSpec, TerminalSize,
+    };
+    use console_domain::output::StyledText;
+    use console_domain::run::RunOrigin;
+    use console_domain::workspace::Surface;
+    use console_store::StreamSize;
+    use tokio::sync::oneshot;
+
+    use super::*;
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        handle: StoreHandle,
+        reports: mpsc::UnboundedReceiver<Done>,
+        thread: JoinHandle<()>,
+        kernel: KernelSessionId,
+        run: RunId,
+    }
+
+    fn line(text: &str) -> LogicalLine {
+        LogicalLine {
+            text: StyledText::plain(text).expect("plain text"),
+            cells: text.chars().count() as u32,
+            continues: false,
+        }
+    }
+
+    /// A store with a surface whose kernel session runs one run, behind its thread.
+    fn fixture() -> Fixture {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let mut store = Store::open(&dir.path().join("store")).expect("the store opens");
+        let launch = LaunchSpec {
+            env: ExecEnv::Host,
+            program: "kernel".into(),
+            args: Vec::new(),
+            cwd: None,
+            env_overrides: Vec::new(),
+            level: KernelLevel::Full,
+        };
+        let profile = Profile { id: ProfileId::new(), name: "Shell".into(), launch };
+        let mut surface =
+            Surface::new(SurfaceId::new(), "Shell".into(), DocumentId::new(), profile.id).unwrap();
+        let mut session = KernelSession::new(
+            KernelSessionId::new(),
+            surface.id,
+            profile.launch.clone(),
+            TerminalSize::new(80, 24).unwrap(),
+        )
+        .unwrap();
+        session.apply(KernelEvent::Hello(KernelLevel::Full)).unwrap();
+        let record = |session: &KernelSession| KernelSessionRecord {
+            info: session.info(),
+            runs_started: session.runs_started(),
+            started_at: Timestamp(1),
+            ended_at: None,
+        };
+        let mut document = Document::new(surface.document, surface.id);
+        let (cell, run) = (CellId::new(), RunId::new());
+        let queued = document
+            .append_command(cell, run, session.id(), "echo".into(), RunOrigin::User)
+            .unwrap();
+        session.submit(run).unwrap();
+        session.dispatch();
+        let number = session.run_started(run).unwrap();
+        let started = document.start_run(run, number, Timestamp(2), None, true).unwrap();
+        let mut txn = store.begin().unwrap();
+        txn.put_profile(&profile).unwrap();
+        txn.insert_surface(&surface).unwrap();
+        txn.insert_kernel_session(&record(&session)).unwrap();
+        let expected = surface.revision;
+        surface.kernel = Some(session.id());
+        surface.revision += 1;
+        txn.update_surface(&surface, expected).unwrap();
+        txn.apply_delta(&queued).unwrap();
+        txn.apply_delta(&started).unwrap();
+        txn.update_kernel_session(&record(&session)).unwrap();
+        txn.commit().unwrap();
+        let (handle, reports, thread) = start(store).expect("the store thread starts");
+        Fixture { _dir: dir, handle, reports, thread, kernel: session.id(), run }
+    }
+
+    /// Lines handed to a writer are published by the next commit of their kernel session,
+    /// before its writes and with its acknowledged sequence number; effects follow the commit,
+    /// and a read queued after it sees the lines.
+    #[tokio::test]
+    async fn a_commit_publishes_the_lines_before_and_effects_follow_it() {
+        let mut fx = fixture();
+        let (kernel, source) = (fx.kernel, OutputSource::Run(fx.run));
+        let lines = vec![line("one"), line("three")];
+        let mut counted = StreamSize::default();
+        counted.append(0, &lines).unwrap();
+        let (done, durable) = oneshot::channel();
+        let permit = fx.handle.reserve().await.unwrap();
+        permit.send(Job {
+            steps: vec![
+                Step::Append { kernel, source, first_line: 0, lines },
+                Step::Commit(Commit {
+                    publish: Some(kernel),
+                    expect: vec![(source, counted.size())],
+                    acked: Some((kernel, 7)),
+                    ..Commit::default()
+                }),
+                Step::Effects(vec![Effect::Notify(done)]),
+            ],
+        });
+        match fx.reports.recv().await {
+            Some(Done::Effects(effects)) => {
+                for effect in effects {
+                    if let Effect::Notify(done) = effect {
+                        done.send(()).unwrap();
+                    }
+                }
+            }
+            other => panic!("expected the effects, got {other:?}"),
+        }
+        durable.await.unwrap();
+        let (lines, acked) = fx
+            .handle
+            .read(move |store| {
+                let lines = store.read_lines(source, 0..10).unwrap();
+                (
+                    lines.lines.iter().map(|l| l.text.text().to_owned()).collect::<Vec<_>>(),
+                    store.acked_seq(kernel).unwrap(),
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(lines, ["one", "three"]);
+        assert_eq!(acked, 7);
+        drop(fx.handle);
+        fx.thread.join().unwrap();
+    }
+
+    /// A published size that differs from the daemon's count is a defect: the store thread
+    /// reports a failure and takes no further job.
+    #[tokio::test]
+    async fn a_size_the_daemon_counted_wrong_fails_the_store() {
+        let mut fx = fixture();
+        let (kernel, source) = (fx.kernel, OutputSource::Run(fx.run));
+        let wrong = OutputSize { lines: 5, ..OutputSize::default() };
+        let permit = fx.handle.reserve().await.unwrap();
+        permit.send(Job {
+            steps: vec![
+                Step::Append { kernel, source, first_line: 0, lines: vec![line("x")] },
+                Step::Commit(Commit {
+                    publish: Some(kernel),
+                    expect: vec![(source, wrong)],
+                    ..Commit::default()
+                }),
+            ],
+        });
+        assert!(matches!(fx.reports.recv().await, Some(Done::Failed(_))));
+        assert!(fx.reports.recv().await.is_none(), "the thread ended");
+        assert!(fx.handle.reserve().await.is_err());
+        fx.thread.join().unwrap();
+    }
+}
