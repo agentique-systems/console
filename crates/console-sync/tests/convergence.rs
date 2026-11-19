@@ -356,6 +356,33 @@ fn any_limits() -> impl Strategy<Value = SyncLimits> {
         })
 }
 
+/// How often the situations the property is about occurred, so that a test can show that the
+/// random operations reach them.
+#[derive(Debug, Default, Clone, Copy)]
+struct Seen {
+    snapshots: u32,
+    resumes_with_deltas: u32,
+    overruns: u32,
+    multi_part_screen_updates: u32,
+    renders: u32,
+    finished_runs: u32,
+    daemon_restarts: u32,
+    reconnects: u32,
+}
+
+impl Seen {
+    fn add(&mut self, other: Seen) {
+        self.snapshots += other.snapshots;
+        self.resumes_with_deltas += other.resumes_with_deltas;
+        self.overruns += other.overruns;
+        self.multi_part_screen_updates += other.multi_part_screen_updates;
+        self.renders += other.renders;
+        self.finished_runs += other.finished_runs;
+        self.daemon_restarts += other.daemon_restarts;
+        self.reconnects += other.reconnects;
+    }
+}
+
 struct World {
     limits: SyncLimits,
     sync: SyncService<u32>,
@@ -373,6 +400,7 @@ struct World {
     host_watch: BTreeSet<RunId>,
     clients: Vec<Client>,
     largest_delta: usize,
+    seen: Seen,
 }
 
 impl World {
@@ -396,6 +424,7 @@ impl World {
             // A slow client, a middling one, and a fast one.
             clients: vec![Client::new(600), Client::new(8 * 1024), Client::new(1 << 20)],
             largest_delta: 0,
+            seen: Seen::default(),
         };
         for _ in 0..2 {
             let run = world.new_run();
@@ -483,6 +512,11 @@ impl World {
             .expect("the daemon's document is published");
         client.model.on_subscribed(reply.snapshot, reply.seq);
         assert_ne!(client.model.state(), SyncState::Stale, "a resume finds its document");
+        if reply.snapshot {
+            self.seen.snapshots += 1;
+        } else if reply.seq < self.daemon.doc.seq() {
+            self.seen.resumes_with_deltas += 1;
+        }
     }
 
     fn watch(&mut self, index: usize, run: RunId) {
@@ -502,6 +536,9 @@ impl World {
         let conn = self.next_conn;
         self.next_conn += 1;
         let instance = self.instance;
+        if conn > 3 {
+            self.seen.reconnects += 1;
+        }
         let client = &mut self.clients[index];
         client.conn = Some(conn);
         client.model.bind_instance(instance_bytes(instance));
@@ -558,7 +595,10 @@ impl World {
                 }
                 let Some(screen) = slot else { return };
                 screen.apply(&part).expect("screen updates apply");
-                if !part.more {
+                if part.more {
+                    self.seen.multi_part_screen_updates += 1;
+                } else {
+                    self.seen.renders += 1;
                     let shown = &self.history[&part.run];
                     assert!(
                         shown.iter().rev().any(|s| s == &*screen),
@@ -569,12 +609,14 @@ impl World {
             StreamBody::Unsubscribed(notice) => match notice.target {
                 Some(pb::unsubscribed::Target::Document(_)) => {
                     assert_eq!(notice.reason, pb::UnsubscribedReason::Overrun as i32);
+                    self.seen.overruns += 1;
                     client.model.on_unsubscribed();
                     self.subscribe_document(index);
                 }
                 Some(pb::unsubscribed::Target::ScreenRun(run)) => {
                     assert_eq!(notice.reason, pb::UnsubscribedReason::Finished as i32);
                     let run = RunId::from_bytes(&run).expect("a run ID");
+                    self.seen.finished_runs += 1;
                     client.wants.remove(&run);
                     client.screens.remove(&run);
                 }
@@ -666,6 +708,7 @@ impl World {
                 // hosts send nothing until they are asked again, and what was on its way is lost.
                 self.sync = SyncService::new(self.limits);
                 self.instance += 1;
+                self.seen.daemon_restarts += 1;
                 self.pipe.clear();
                 self.host_watch.clear();
                 for client in &mut self.clients {
@@ -716,24 +759,57 @@ impl World {
     }
 }
 
+/// Runs one case: every client connects, the operations happen, everything is delivered, and
+/// every client must hold what the daemon holds.
+fn run_case(limits: SyncLimits, ops: Vec<Op>) -> Seen {
+    let mut world = World::new(limits);
+    for index in 0..world.clients.len() {
+        world.connect(index);
+    }
+    for op in ops {
+        world.step(op);
+    }
+    world.settle();
+    world.check_converged();
+    world.seen
+}
+
+fn any_case() -> impl Strategy<Value = (SyncLimits, Vec<Op>)> {
+    (any_limits(), proptest::collection::vec(any_op(), 1..160))
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 128, ..ProptestConfig::default() })]
+    #![proptest_config(ProptestConfig { cases: 512, ..ProptestConfig::default() })]
 
     #[test]
-    fn clients_converge_to_the_daemons_document_and_screens(
-        limits in any_limits(),
-        ops in proptest::collection::vec(any_op(), 1..160),
-    ) {
-        let mut world = World::new(limits);
-        for index in 0..world.clients.len() {
-            world.connect(index);
-        }
-        for op in ops {
-            world.step(op);
-        }
-        world.settle();
-        world.check_converged();
+    fn clients_converge_to_the_daemons_document_and_screens(case in any_case()) {
+        let (limits, ops) = case;
+        run_case(limits, ops);
     }
+}
+
+/// The random cases reach every situation the property is about; otherwise it would hold
+/// vacuously.
+#[test]
+fn the_random_cases_reach_every_situation() {
+    use proptest::strategy::ValueTree;
+    use proptest::test_runner::TestRunner;
+
+    let mut runner = TestRunner::deterministic();
+    let strategy = any_case();
+    let mut seen = Seen::default();
+    for _ in 0..256 {
+        let (limits, ops) = strategy.new_tree(&mut runner).expect("a case").current();
+        seen.add(run_case(limits, ops));
+    }
+    assert!(seen.snapshots > 0, "{seen:?}");
+    assert!(seen.resumes_with_deltas > 0, "{seen:?}");
+    assert!(seen.overruns > 0, "{seen:?}");
+    assert!(seen.multi_part_screen_updates > 0, "{seen:?}");
+    assert!(seen.renders > 0, "{seen:?}");
+    assert!(seen.finished_runs > 0, "{seen:?}");
+    assert!(seen.daemon_restarts > 0, "{seen:?}");
+    assert!(seen.reconnects > 0, "{seen:?}");
 }
 
 /// A client that never reads holds nothing beyond its queue, however much changes.
