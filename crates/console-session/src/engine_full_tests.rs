@@ -597,6 +597,54 @@ fn submit_run_is_for_a_ready_kernel_one_run_at_a_time_and_never_twice() {
     assert!(!world.started(nul));
 }
 
+/// Spec §4.8, K.md "Cold start": a kernel that answers `complete` gets one throw-away request
+/// once it is ready; a run submitted while the kernel works on it is handed over (`status`
+/// names it) but waits in the host until the answer comes; a kernel without `complete` gets
+/// none.
+#[test]
+fn a_kernel_that_completes_is_warmed_once_and_a_run_waits_for_its_answer() {
+    let mut world = full_world();
+    world.launch(KernelLevel::Full);
+    let token = world.init();
+    world.pty(&Marker::Hello { token }.encode());
+    let mut completing = hello(Some(1));
+    if let ShellMessage::Hello { capabilities, .. } = &mut completing {
+        *capabilities = vec!["complete".into(), "add-history".into()];
+    }
+    world.line(&completing);
+    world.line(&ShellMessage::Ready { cwd: absolute("home") });
+    let Ok(HostMessage::Complete { req, before, after }) =
+        HostMessage::decode(world.channel.last().unwrap())
+    else {
+        panic!("a warm-up completion: {:?}", world.channel)
+    };
+    assert_eq!((before.as_str(), after.as_str()), (full::WARM_UP, ""));
+    let sent = world.channel.len();
+    let run = RunId::new();
+    world.send(&HostCommand::SubmitRun { run, text: "echo x".into() });
+    assert_eq!(world.channel.len(), sent, "the run waits for the kernel's answer");
+    assert_eq!(world.engine.status().run, Some(run));
+    world.send(&HostCommand::Interrupt(run));
+    world.line(&ShellMessage::Completions {
+        req,
+        replaced: full::WARM_UP.into(),
+        items: vec!["Get-ChildItem".into()],
+    });
+    let Ok(HostMessage::Run { run_id, token, .. }) =
+        HostMessage::decode(world.channel.last().unwrap())
+    else {
+        panic!("the run goes out: {:?}", world.channel)
+    };
+    assert_eq!(run_id, run);
+    assert_eq!(world.interrupts, 0, "held until the start marker");
+    world.pty(&Marker::Start { run_id: run, token, discarded: 0 }.encode());
+    assert_eq!(world.interrupts, 1);
+    // A kernel without `complete` is not asked.
+    let mut world = full_world();
+    world.start();
+    assert!(!world.channel.iter().any(|line| line.starts_with("complete ")));
+}
+
 /// Spec §4.2: a kernel that is not ready within the hello timeout falls back to Raw level: the
 /// host closes the channel, `kernel_hello` says Raw, the daemon names the one live run, which
 /// starts with the screen as it is (what the shell waits for) and takes input. A hello that

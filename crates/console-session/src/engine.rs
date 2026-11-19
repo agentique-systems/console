@@ -414,6 +414,8 @@ pub struct Engine<S: VtScreen> {
     host_version: String,
     /// The wall clock, as of the last call that passed it: for timestamps only.
     now: Timestamp,
+    /// The driver's monotonic clock as of the last [`Engine::tick`]: for measurements only.
+    mono: Duration,
     // --- the kernel ---------------------------------------------------------------------
     kernel: KernelPhase,
     launched: bool,
@@ -496,6 +498,7 @@ impl<S: VtScreen> Engine<S> {
             channel,
             host_version: host_version.into(),
             now: Timestamp(0),
+            mono: Duration::ZERO,
             kernel: KernelPhase::NotLaunched,
             launched: false,
             requested: KernelLevel::Raw,
@@ -1403,6 +1406,7 @@ impl<S: VtScreen> Engine<S> {
     /// keeps for the engine's life (the session host: its start). It is not the wall clock, so
     /// that a change of the wall clock neither holds nor hurries anything (spec §5.3).
     pub fn tick(&mut self, now: Duration) {
+        self.mono = now;
         self.drain();
         if self.kernel == KernelPhase::Running {
             let taking = self.wants_pty_output();

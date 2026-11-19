@@ -40,6 +40,12 @@
 //! * **The kernel exits** during a run: the run ends `Interrupted`, exit unknown (spec §4.5
 //!   rule 3), unless its end marker had arrived.
 //!
+//! **Completion (spec §4.8).** Once ready, a kernel that answers `complete` gets one throw-away
+//! request ([`WARM_UP`]), so that its shell loads its completion system before the user's first
+//! Tab. The kernel answers one request at a time: a run submitted while a completion is
+//! outstanding is handed over (`status` names it) but its `run` line waits in the host until
+//! the answer comes.
+//!
 //! The channel's end is not the shell's exit (K-0): a kernel whose channel ended takes no
 //! further runs, and the run in progress goes on until its end marker or the kernel's exit.
 
@@ -109,6 +115,18 @@ struct Run {
     finished: Option<String>,
     /// The wait for `finished` after the end marker.
     wait: Countdown,
+    /// Its `run` line, while a completion keeps it in the host.
+    unsent: Option<Vec<u8>>,
+}
+
+/// A completion request the kernel is working on (spec §4.8, K-0 `complete`). The kernel is
+/// single-threaded: until it answers, a run waits in the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Asked {
+    /// The K-0 request number.
+    req: u64,
+    /// When it was sent, on the driver's monotonic clock (as of the last tick).
+    since: Duration,
 }
 
 /// The state of a Full-level kernel (see the module documentation).
@@ -118,15 +136,26 @@ pub(super) struct Full {
     phase: Phase,
     /// The `hello` message, with the kernel's process id if it gave one.
     hello: Option<Option<u32>>,
+    /// The optional requests the kernel answers (from `hello`).
+    capabilities: Vec<String>,
     hello_marker: bool,
     /// The directory of the first `ready`.
     ready: Option<String>,
     /// The wait for the kernel to become ready.
     start: Countdown,
     run: Option<Run>,
+    asked: Option<Asked>,
+    /// The next K-0 request number.
+    next_req: u64,
     /// The channel ended: the kernel takes no further runs.
     closed: bool,
 }
+
+/// The throw-away completion that warms the shell's completion system once after its hello, so
+/// that the user's first Tab does not stall (K.md "Cold start": a first `TabExpansion2` takes
+/// 0.6 s to tens of seconds on a cold disk, later ones tens of milliseconds). Its answer is
+/// dropped.
+const WARM_UP: &str = "Get-";
 
 /// What becomes of live input for the run in progress.
 pub(super) enum InputFate {
@@ -168,10 +197,13 @@ impl Full {
             rebind,
             phase: Phase::Starting,
             hello: None,
+            capabilities: Vec::new(),
             hello_marker: false,
             ready: None,
             start: Countdown::new(hello_timeout),
             run: None,
+            asked: None,
+            next_req: 1,
             closed: false,
         }
     }
@@ -338,12 +370,29 @@ impl<S: VtScreen> Engine<S> {
         self.push_event(&HostEvent::KernelHello { level: KernelLevel::Raw, cwd });
     }
 
-    /// The kernel is ready at Full level in `cwd`.
+    /// The kernel is ready at Full level in `cwd`; its completion system is warmed.
     fn kernel_ready(&mut self, cwd: &str) {
         self.cwd = kernel_path(cwd);
         let cwd = self.cwd.clone();
         tracing::info!("the kernel is ready at Full level");
         self.push_event(&HostEvent::KernelHello { level: KernelLevel::Full, cwd });
+        self.warm_up();
+    }
+
+    /// Sends the throw-away completion of [`WARM_UP`] to a kernel that answers `complete`.
+    fn warm_up(&mut self) {
+        let since = self.mono;
+        let Mode::Full(full) = &mut self.mode else { return };
+        if full.closed || !full.capabilities.iter().any(|capability| capability == "complete") {
+            return;
+        }
+        let req = full.next_req;
+        full.next_req += 1;
+        let request = HostMessage::Complete { req, before: WARM_UP.into(), after: String::new() };
+        if let Ok(line) = request.encode() {
+            full.asked = Some(Asked { req, since });
+            self.actions.push_back(Action::Channel(line.into_bytes()));
+        }
     }
 
     fn check_ready(&mut self) {
@@ -420,7 +469,7 @@ impl<S: VtScreen> Engine<S> {
             }
         };
         match message {
-            ShellMessage::Hello { protocol, level, pid, .. } => {
+            ShellMessage::Hello { protocol, level, pid, capabilities, .. } => {
                 if full.phase != Phase::Starting || full.hello.is_some() {
                     tracing::debug!("a second hello was ignored");
                     return;
@@ -430,6 +479,7 @@ impl<S: VtScreen> Engine<S> {
                     return;
                 }
                 full.hello = Some(pid);
+                full.capabilities = capabilities;
                 self.check_ready();
             }
             ShellMessage::Ready { cwd } => {
@@ -461,9 +511,20 @@ impl<S: VtScreen> Engine<S> {
                     }
                 }
             }
-            ShellMessage::Completions { .. }
-            | ShellMessage::Completeness { .. }
-            | ShellMessage::Prompt { .. } => {
+            ShellMessage::Completions { req, .. } => {
+                let Some(asked) = full.asked.filter(|asked| asked.req == req) else {
+                    tracing::debug!("completions for a request that is not outstanding");
+                    return;
+                };
+                full.asked = None;
+                let took = self.mono.saturating_sub(asked.since);
+                tracing::info!(ms = took.as_millis(), "the kernel's completion system is warm");
+                // The run that waited for the kernel goes out now.
+                if let Some(line) = full.run.as_mut().and_then(|run| run.unsent.take()) {
+                    self.actions.push_back(Action::Channel(line));
+                }
+            }
+            ShellMessage::Completeness { .. } | ShellMessage::Prompt { .. } => {
                 tracing::debug!("a reply to a request the host did not send was ignored");
             }
         }
@@ -490,6 +551,15 @@ impl<S: VtScreen> Engine<S> {
         });
         match (token, line) {
             (Ok(token), Some(Ok(line))) => {
+                // The kernel answers one request at a time: while it works on a completion, the
+                // run waits here (it is handed over all the same: `status` names it).
+                let line = line.into_bytes();
+                let unsent = if full.asked.is_some() {
+                    Some(line)
+                } else {
+                    self.actions.push_back(Action::Channel(line));
+                    None
+                };
                 full.run = Some(Run {
                     id: run,
                     token,
@@ -501,8 +571,8 @@ impl<S: VtScreen> Engine<S> {
                     end: None,
                     finished: None,
                     wait: Countdown::new(FINISHED_WAIT),
+                    unsent,
                 });
-                self.actions.push_back(Action::Channel(line.into_bytes()));
             }
             _ => {
                 // No token, a text the channel cannot carry (NUL), or a channel that ended:
