@@ -154,8 +154,10 @@ pub(super) struct Full {
 /// The throw-away completion that warms the shell's completion system once after its hello, so
 /// that the user's first Tab does not stall (K.md "Cold start": a first `TabExpansion2` takes
 /// 0.6 s to tens of seconds on a cold disk, later ones tens of milliseconds). Its answer is
-/// dropped.
-pub(super) const WARM_UP: &str = "Get-";
+/// dropped. A command prefix with few matches: it loads the command completion and the module
+/// analysis behind it without building thousands of results (`Get-` kept Windows PowerShell 5.1
+/// busy 28 s on an EC2 builder, holding the first run; this prefix 2.7 s, then 0.1 to 0.2 s).
+pub(super) const WARM_UP: &str = "Get-ChildIt";
 
 /// What becomes of live input for the run in progress.
 pub(super) enum InputFate {

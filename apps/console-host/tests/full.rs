@@ -541,6 +541,12 @@ fn runs_have_verified_boundaries_statuses_output_and_directories(kind: Kind) {
         );
 
         let one = run_text(&session, &mut daemon, &kind.echo("ck-one")).await;
+        // What the warm-up completion cost (it holds the first run, spec §4.8).
+        if let Some(line) = session.log().lines().find(|l| l.contains("completion system is warm"))
+        {
+            let ms = line.split("ms=").nth(1).and_then(|rest| rest.split_whitespace().next());
+            measure(&format!("completion_warm_up_ms_{kind:?}"), ms.unwrap_or("?"));
+        }
         assert_eq!(status(&daemon, one), RunStatus::Succeeded, "{kind:?}");
         assert_eq!(lines(&daemon, one), ["ck-one"], "{kind:?}");
 
