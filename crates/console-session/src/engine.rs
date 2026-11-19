@@ -592,9 +592,9 @@ impl<S: VtScreen> Engine<S> {
         event.validate().map_err(|_| ProtocolError::Unexpected("an invalid input event"))?;
         match host::input_consumption(&mut self.input_order, &self.handed, run, seq) {
             Consumption::WhenWritten if self.kernel == KernelPhase::Running => {
-                let bracketed =
-                    self.emulator.as_ref().is_some_and(|emulator| emulator.modes().bracketed_paste);
-                let bytes = self.encoder.encode(&event, bracketed);
+                // The modes as of the last byte fed (spec §5.5, ADR-105).
+                let modes = self.emulator.as_ref().map(Emulator::modes).unwrap_or_default();
+                let bytes = self.encoder.encode(&event, &modes);
                 if bytes.is_empty() {
                     conn.credit_to_return += window.consumed(len);
                 } else {

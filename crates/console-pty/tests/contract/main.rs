@@ -5,7 +5,9 @@
 //! against the platform's default backend, through the fixture program `pty-fixture`, which
 //! is built from this crate for every platform, so that no shell influences the result.
 //! `win_only` and `unix_only` hold what only one platform has: ConPTY's start-up noise and the
-//! review follow-ups there; sessions, controlling terminals, and `EIO` here.
+//! review follow-ups there; sessions, controlling terminals, and `EIO` here. `keys` is not a
+//! contract test: it drives `console-terminal`'s key encoder through the same pseudoterminals
+//! to programs that report what they read (spec §5.5, ADR-105).
 //!
 //! Every wait has a timeout (`support::TIMEOUT`), and nextest ends any test after two minutes.
 
@@ -19,6 +21,7 @@ mod pinned;
 mod proctable;
 
 mod inherit;
+mod keys;
 mod suite;
 #[cfg(unix)]
 mod unix_only;

@@ -1159,6 +1159,7 @@ name = "console-pty"
 version = "0.1.0"
 dependencies = [
  "console-domain",
+ "console-terminal",
  "libc",
  "proptest",
  "rustix",
@@ -1217,6 +1218,7 @@ name = "console-terminal"
 version = "0.1.0"
 dependencies = [
  "console-benchmarks",
+ "console-domain",
  "console-text",
  "memchr",
  "proptest",
