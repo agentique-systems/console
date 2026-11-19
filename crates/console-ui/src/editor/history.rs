@@ -2,51 +2,52 @@
 //! Down, and searching them (Control+R).
 //!
 //! The editor never talks to the daemon. It asks its owner for pages of entries with a
-//! [`HistoryRequest`] and the owner answers with a [`HistoryPage`], filled from the daemon's
-//! history query (C-2.1). An answer to a request that is no longer the current one is ignored.
-//! Both state machines here are pure.
+//! [`HistoryRequest`], which maps onto the daemon's `query_history` (C-2.1: newest first, paged
+//! by the run of the last entry received); the owner adds the workspace and directory filters it
+//! wants and answers with a [`HistoryPage`] of [`HistoryEntry`]s. An answer to a request that is
+//! no longer the current one is ignored. Both state machines here are pure.
 
 use std::collections::HashSet;
 
+use console_domain::history::{HistoryEntry, TextFilter, TextMatch};
+use console_domain::ids::RunId;
+
 /// Entries asked for per page *(tunable)*.
-pub const HISTORY_PAGE_LEN: usize = 50;
+pub const HISTORY_PAGE_LEN: u32 = 50;
 
-/// Where a page of history ends, as the owner chose to express it: given back unchanged in the
-/// request for the next page. The editor never looks inside.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct HistoryCursor(pub Vec<u8>);
-
-/// A request for one page of history, most recent first (an [`EditorEvent`]).
+/// A request for one page of history, newest first (an [`EditorEvent`]): C-2.1
+/// `query_history` without its workspace and directory filters, which are the owner's.
 ///
 /// [`EditorEvent`]: super::EditorEvent
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryRequest {
     /// Identifies the request; the answer names it ([`super::InputEditor::supply_history`]).
     pub id: u64,
-    /// Text the entries must contain (a search); empty for every entry (a walk). Matching is
-    /// the owner's (the daemon's substring filter).
-    pub contains: String,
-    /// The page after the one that ended with this cursor; `None` for the first page.
-    pub after: Option<HistoryCursor>,
+    /// The text filter: `None` for a walk (every entry); a search asks for the entries that
+    /// contain its text, ignoring the case of ASCII letters.
+    pub text: Option<TextFilter>,
+    /// The page after the entry of this run (the last one received); `None` for the first page.
+    pub after: Option<RunId>,
     /// Most entries wanted.
-    pub limit: usize,
+    pub limit: u32,
 }
 
-/// The owner's answer to a [`HistoryRequest`].
+/// The owner's answer to a [`HistoryRequest`]: C-2.1 `history`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct HistoryPage {
-    /// Command texts, most recent first.
-    pub entries: Vec<String>,
-    /// Where to continue; `None` when there is nothing older.
-    pub next: Option<HistoryCursor>,
+    /// The entries, newest first.
+    pub entries: Vec<HistoryEntry>,
+    /// Older entries exist.
+    pub more: bool,
 }
 
-/// Pages of history fetched for one walk or one search, without repeated or empty entries.
+/// Pages of history fetched for one walk or one search, without repeated or empty commands.
 #[derive(Debug, Default)]
 struct Pages {
     entries: Vec<String>,
     seen: HashSet<String>,
-    next: Option<HistoryCursor>,
+    /// The run of the last entry received: where the next page starts.
+    after: Option<RunId>,
     /// No more pages exist.
     exhausted: bool,
     /// The request in flight.
@@ -54,27 +55,29 @@ struct Pages {
 }
 
 impl Pages {
-    /// Adds a page; entries already seen, and `skip`, are left out.
+    /// Adds a page; commands already seen, and `skip`, are left out.
     fn add(&mut self, page: HistoryPage, skip: &str) {
         for entry in page.entries {
-            if entry.is_empty() || entry == skip || !self.seen.insert(entry.clone()) {
+            self.after = Some(entry.run);
+            if entry.text.is_empty() || entry.text == skip || !self.seen.insert(entry.text.clone())
+            {
                 continue;
             }
-            self.entries.push(entry);
+            self.entries.push(entry.text);
         }
-        self.exhausted = page.next.is_none();
-        self.next = page.next;
+        self.exhausted = !page.more;
         self.pending = None;
     }
 
-    fn request(&mut self, id: u64, contains: &str) -> HistoryRequest {
+    /// Asks for the next page; a search for `query`, a walk with an empty one.
+    fn request(&mut self, id: u64, query: &str) -> HistoryRequest {
         self.pending = Some(id);
-        HistoryRequest {
-            id,
-            contains: contains.to_owned(),
-            after: self.next.clone(),
-            limit: HISTORY_PAGE_LEN,
-        }
+        let text = (!query.is_empty()).then(|| TextFilter {
+            text: query.to_owned(),
+            mode: TextMatch::Substring,
+            ignore_case: true,
+        });
+        HistoryRequest { id, text, after: self.after, limit: HISTORY_PAGE_LEN }
     }
 }
 
@@ -310,12 +313,27 @@ impl HistorySearch {
 
 #[cfg(test)]
 mod tests {
+    use console_domain::ids::SurfaceId;
+    use console_domain::run::RunStatus;
+    use console_domain::time::Timestamp;
+
     use super::*;
 
     fn page(entries: &[&str], more: bool) -> HistoryPage {
         HistoryPage {
-            entries: entries.iter().map(|entry| (*entry).to_owned()).collect(),
-            next: more.then(|| HistoryCursor(vec![1])),
+            entries: entries
+                .iter()
+                .map(|text| HistoryEntry {
+                    run: RunId::new(),
+                    text: (*text).to_owned(),
+                    surface: SurfaceId::new(),
+                    workspace: None,
+                    cwd: None,
+                    started_at: Some(Timestamp(1)),
+                    status: RunStatus::Succeeded,
+                })
+                .collect(),
+            more,
         }
     }
 
@@ -332,7 +350,7 @@ mod tests {
         let mut id = ids();
         let mut walk = HistoryWalk::default();
         let WalkStep::Request(request) = walk.older("draft", &mut id) else { panic!() };
-        assert_eq!(request.contains, "");
+        assert_eq!(request.text, None);
         assert_eq!(request.after, None);
         assert_eq!(request.limit, HISTORY_PAGE_LEN);
         let shown =
@@ -359,9 +377,12 @@ mod tests {
         // Two more Up presses before the answer.
         assert_eq!(walk.older("", &mut id), WalkStep::End);
         assert_eq!(walk.older("", &mut id), WalkStep::End);
-        let step = walk.supply(first.id, page(&["a", "b"], true), &mut id);
+        let first_page = page(&["a", "b"], true);
+        let last = first_page.entries.last().map(|entry| entry.run);
+        let step = walk.supply(first.id, first_page, &mut id);
         let Some(WalkStep::Request(second)) = step else { panic!("{step:?}") };
-        assert_eq!(second.after, Some(HistoryCursor(vec![1])));
+        assert_eq!(second.after, last, "the next page starts after the last entry received");
+        assert_eq!(second.text, None);
         assert_eq!(walk.index(), Some(1));
         let step = walk.supply(second.id, page(&["c", "d"], false), &mut id);
         assert_eq!(step, Some(WalkStep::Show("c".into())));
@@ -397,7 +418,10 @@ mod tests {
         );
         assert_eq!(search.current(), Some("ls"));
         let request = search.set_query("car", id());
-        assert_eq!(request.contains, "car");
+        let filter =
+            TextFilter { text: "car".into(), mode: TextMatch::Substring, ignore_case: true };
+        assert_eq!(request.text.as_ref(), Some(&filter));
+        assert_eq!(request.after, None);
         assert!(search.is_pending());
         assert!(!search.failed());
         let (applied, more) =
@@ -407,7 +431,8 @@ mod tests {
         assert_eq!(search.older(&mut id), None);
         assert_eq!(search.current(), Some("cargo test"));
         let next = search.older(&mut id).expect("asks for the next page");
-        assert_eq!(next.contains, "car");
+        assert_eq!(next.text, Some(filter));
+        assert!(next.after.is_some());
         let (_, more) = search.supply(next.id, page(&["cargo run"], false), &mut id);
         assert_eq!(more, None);
         assert_eq!(search.current(), Some("cargo run"));

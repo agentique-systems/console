@@ -8,8 +8,8 @@
 //! |---|---|
 //! | [`EditorEvent::Submit`] | appends a command cell and runs it (queued while one runs, §3.6) |
 //! | [`EditorEvent::Interrupt`] | interrupts the running cell, if any (Ctrl+C in an empty editor, §3.5) |
-//! | [`EditorEvent::CompletionRequested`] | asks the daemon (`complete`, C-2.1) and answers with [`InputEditor::supply_completions`] |
-//! | [`EditorEvent::HistoryRequested`] | runs the daemon's history query (C-2.1) and answers with [`InputEditor::supply_history`] |
+//! | [`EditorEvent::CompletionRequested`] | asks the daemon (`complete`, C-2.1) and passes its `completions` to [`InputEditor::supply_completions`] |
+//! | [`EditorEvent::HistoryRequested`] | runs the daemon's `query_history` (C-2.1), adding its workspace and directory filters, and answers with [`InputEditor::supply_history`] |
 //! | [`EditorEvent::DraftChanged`] | persists [`InputEditor::text`] as the pane's draft (§3.3), debounced |
 //!
 //! The editor never talks to the daemon itself, and it never sees a terminal: what it submits
@@ -59,11 +59,12 @@ use gpui::{
     point, prelude::*, px,
 };
 
-pub use completion::{CompletionItem, CompletionRequest, Completions, VISIBLE_COMPLETIONS};
-pub use history::{HISTORY_PAGE_LEN, HistoryCursor, HistoryPage, HistoryRequest};
+pub use completion::VISIBLE_COMPLETIONS;
+pub use history::{HISTORY_PAGE_LEN, HistoryPage, HistoryRequest};
 pub use model::MAX_TEXT_BYTES;
 
-use completion::{Answer, CompletionState};
+use completion::{Answer, CompletionState, kind_label, shown};
+use console_domain::completion::{CompletionItem, CompletionRequest, Completions};
 use element::{EditorElement, EditorLayout, ShapeInput, find_ignore_case, text_field_a11y};
 use history::{HistorySearch, HistoryWalk, WalkStep};
 use model::{EditKind, EditorModel, Granularity, range_from_utf16, range_to_utf16, utf8_to_utf16};
@@ -301,8 +302,14 @@ pub enum EditorEvent {
     Submit(String),
     /// Ctrl+C in an empty editor: interrupt the running cell, if there is one (spec §3.5).
     Interrupt,
-    /// Tab: answer with [`InputEditor::supply_completions`].
-    CompletionRequested(CompletionRequest),
+    /// Tab: complete the text around the caret (C-2.1 `complete`); answer with
+    /// [`InputEditor::supply_completions`] and this `id`.
+    CompletionRequested {
+        /// Identifies the request.
+        id: u64,
+        /// The text before and after the caret.
+        request: CompletionRequest,
+    },
     /// History is needed: answer with [`InputEditor::supply_history`].
     HistoryRequested(HistoryRequest),
     /// The text changed; [`InputEditor::text`] is the pane's draft (spec §3.3).
@@ -428,7 +435,7 @@ impl InputEditor {
     /// The completion list as shown: the rows, and which one is chosen.
     #[must_use]
     pub fn completion_rows(&self) -> Option<(Vec<CompletionItem>, Option<usize>)> {
-        let (rows, selected, _) = self.completion.rows()?;
+        let (rows, selected, _, _) = self.completion.rows()?;
         Some((rows.into_iter().cloned().collect(), selected))
     }
 
@@ -997,7 +1004,7 @@ impl InputEditor {
         }
         let id = self.next_id();
         let request = self.completion.request(id, self.model.text(), self.model.head());
-        cx.emit(EditorEvent::CompletionRequested(request));
+        cx.emit(EditorEvent::CompletionRequested { id, request });
     }
 
     fn complete_previous(
@@ -1133,12 +1140,12 @@ impl InputEditor {
     // Rendering
 
     fn completion_popup(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let (rows, selected, count) = self.completion.rows()?;
+        let (rows, selected, count, truncated) = self.completion.rows()?;
         let layout = self.current_layout()?;
         let caret = layout.caret_bounds(self.model.head())?;
         let top = self.completion.top();
         let theme = self.theme.clone();
-        let shown = rows.len();
+        let shown_rows = rows.len();
         let items: Vec<CompletionItem> = rows.into_iter().cloned().collect();
         let list = div()
             .id(COMPLETIONS_A11Y_ID)
@@ -1157,8 +1164,10 @@ impl InputEditor {
             .text_color(theme.text)
             .children(items.into_iter().enumerate().map(|(row, item)| {
                 let chosen = selected == Some(row);
-                let mut label = item.shown().to_owned();
-                for extra in [&item.kind, &item.description] {
+                let kind = kind_label(&item);
+                let description = item.description.clone().unwrap_or_default();
+                let mut label = shown(&item).to_owned();
+                for extra in [kind, description.as_str()] {
                     if !extra.is_empty() {
                         label.push_str(", ");
                         label.push_str(extra);
@@ -1176,17 +1185,12 @@ impl InputEditor {
                     .flex_row()
                     .gap(px(12.))
                     .px(px(8.))
-                    .child(div().flex_none().child(item.shown().to_owned()))
-                    .when(!item.kind.is_empty(), |el| {
-                        el.child(div().flex_none().text_color(theme.muted).child(item.kind.clone()))
+                    .child(div().flex_none().child(shown(&item).to_owned()))
+                    .when(!kind.is_empty(), |el| {
+                        el.child(div().flex_none().text_color(theme.muted).child(kind))
                     })
-                    .when(!item.description.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .text_color(theme.muted)
-                                .truncate()
-                                .child(item.description.clone()),
-                        )
+                    .when(!description.is_empty(), |el| {
+                        el.child(div().text_color(theme.muted).truncate().child(description))
                     })
                     .on_mouse_down(
                         MouseButton::Left,
@@ -1197,13 +1201,14 @@ impl InputEditor {
                         }),
                     )
             }))
-            .when(count > shown, |list| {
+            .when(count > shown_rows || truncated, |list| {
                 let position = selected.map_or(0, |row| top + row + 1);
+                let more = if truncated { "+ (type more to narrow)" } else { "" };
                 list.child(
                     div()
                         .px(px(8.))
                         .text_color(theme.muted)
-                        .child(format!("{position} of {count}")),
+                        .child(format!("{position} of {count}{more}")),
                 )
             });
         let at = caret.origin - point(px(0.), px(2.));

@@ -5,10 +5,15 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use console_domain::input::{InputEvent, KeyAction};
-use console_ui::editor::{
-    self, CompletionItem, Completions, EditorEvent, HistoryPage, InputEditor, Prompt,
+use console_domain::completion::{
+    CompletionItem, CompletionKind, CompletionSource, Completions, KernelCompletion,
 };
+use console_domain::history::HistoryEntry;
+use console_domain::ids::{RunId, SurfaceId};
+use console_domain::input::{InputEvent, KeyAction};
+use console_domain::run::RunStatus;
+use console_domain::time::Timestamp;
+use console_ui::editor::{self, EditorEvent, HistoryPage, InputEditor, Prompt};
 use console_ui::keys::{self, LiveInput, LiveInputEvent};
 use gpui::{
     App, Bounds, Context, Entity, Focusable, Render, Subscription, TitlebarOptions, Window,
@@ -234,11 +239,12 @@ impl Bench {
                     }),
                 );
             }
-            EditorEvent::CompletionRequested(request) => {
+            EditorEvent::CompletionRequested { id, request } => {
                 journal::write(
                     "completion_request",
-                    json!({"id": request.id, "before": request.before, "after": request.after}),
+                    json!({"id": id, "before": request.before, "after": request.after}),
                 );
+                // A kernel's items replace the last word before the caret (K-0).
                 let word = request.before.rsplit(' ').next().unwrap_or("").to_owned();
                 let items: Vec<CompletionItem> = COMMANDS
                     .iter()
@@ -247,13 +253,17 @@ impl Bench {
                     })
                     .map(|(name, description)| CompletionItem {
                         text: (*name).to_owned(),
-                        display: String::new(),
-                        kind: "command".into(),
-                        description: (*description).to_owned(),
+                        replace_before: word.len() as u32,
+                        replace_after: 0,
+                        display: None,
+                        description: Some((*description).to_owned()),
+                        kind: Some(CompletionKind::Command),
+                        source: CompletionSource::Kernel,
                     })
                     .collect();
-                let answer = Completions { replaced: word, items };
-                let id = request.id;
+                let answer =
+                    Completions { items, truncated: false, kernel: KernelCompletion::Answered };
+                let id = *id;
                 let editor = editor.clone();
                 // A daemon answers after a round trip: answer on a later turn of the loop.
                 cx.spawn_in(window, async move |_, cx| {
@@ -272,22 +282,28 @@ impl Bench {
                 .detach();
             }
             EditorEvent::HistoryRequested(request) => {
-                journal::write(
-                    "history_request",
-                    json!({"id": request.id, "contains": request.contains}),
-                );
-                let needle = request.contains.to_lowercase();
-                let entries: Vec<String> = HISTORY
+                let search = request.text.as_ref().map(|filter| filter.text.clone());
+                journal::write("history_request", json!({"id": request.id, "search": search}));
+                // The daemon's filter: `HistoryQuery` semantics, one page.
+                let entries: Vec<HistoryEntry> = HISTORY
                     .iter()
-                    .filter(|entry| entry.to_lowercase().contains(&needle))
-                    .map(|entry| (*entry).to_owned())
+                    .filter(|text| request.text.as_ref().is_none_or(|filter| filter.matches(text)))
+                    .map(|text| HistoryEntry {
+                        run: RunId::new(),
+                        text: (*text).to_owned(),
+                        surface: SurfaceId::new(),
+                        workspace: None,
+                        cwd: None,
+                        started_at: Some(Timestamp(1)),
+                        status: RunStatus::Succeeded,
+                    })
                     .collect();
                 let id = request.id;
                 let editor = editor.clone();
                 cx.spawn_in(window, async move |_, cx| {
                     cx.background_executor().timer(Duration::from_millis(10)).await;
                     let _ = editor.update_in(cx, |editor, window, cx| {
-                        editor.supply_history(id, HistoryPage { entries, next: None }, window, cx);
+                        editor.supply_history(id, HistoryPage { entries, more: false }, window, cx);
                         journal::write(
                             "history",
                             json!({

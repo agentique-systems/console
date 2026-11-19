@@ -4,9 +4,22 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use console_domain::completion::{CompletionKind, CompletionSource, KernelCompletion};
+use console_domain::history::{HistoryEntry, TextMatch};
+use console_domain::ids::{RunId, SurfaceId};
+use console_domain::run::RunStatus;
+use console_domain::time::Timestamp;
 use gpui::{Entity, EntityInputHandler, Focusable, TestAppContext, VisualTestContext};
 
 use super::*;
+
+/// The request's search text, if it searches.
+fn searched(request: &HistoryRequest) -> Option<&str> {
+    request.text.as_ref().map(|filter| {
+        assert_eq!((filter.mode, filter.ignore_case), (TextMatch::Substring, true));
+        filter.text.as_str()
+    })
+}
 
 type Events = Rc<RefCell<Vec<EditorEvent>>>;
 
@@ -79,8 +92,19 @@ impl Fixture<'_> {
 
     fn supply_history(&mut self, id: u64, entries: &[&str]) {
         let page = HistoryPage {
-            entries: entries.iter().map(|entry| (*entry).to_owned()).collect(),
-            next: None,
+            entries: entries
+                .iter()
+                .map(|text| HistoryEntry {
+                    run: RunId::new(),
+                    text: (*text).to_owned(),
+                    surface: SurfaceId::new(),
+                    workspace: None,
+                    cwd: None,
+                    started_at: Some(Timestamp(1)),
+                    status: RunStatus::Succeeded,
+                })
+                .collect(),
+            more: false,
         };
         self.editor.update_in(self.cx, |editor, window, cx| {
             editor.supply_history(id, page, window, cx);
@@ -88,27 +112,33 @@ impl Fixture<'_> {
         self.draw();
     }
 
-    fn completion_request(&mut self) -> CompletionRequest {
+    fn completion_request(&mut self) -> (u64, CompletionRequest) {
         self.take_events()
             .into_iter()
             .find_map(|event| match event {
-                EditorEvent::CompletionRequested(request) => Some(request),
+                EditorEvent::CompletionRequested { id, request } => Some((id, request)),
                 _ => None,
             })
             .expect("a completion request")
     }
 
+    /// Kernel items that replace `replaced` (the end of the text before the caret).
     fn supply_completions(&mut self, id: u64, replaced: &str, items: &[&str]) {
         let answer = Completions {
-            replaced: replaced.to_owned(),
             items: items
                 .iter()
                 .map(|text| CompletionItem {
                     text: (*text).to_owned(),
-                    kind: "command".into(),
-                    ..CompletionItem::default()
+                    replace_before: replaced.len() as u32,
+                    replace_after: 0,
+                    display: None,
+                    description: None,
+                    kind: Some(CompletionKind::Command),
+                    source: CompletionSource::Kernel,
                 })
                 .collect(),
+            truncated: false,
+            kernel: KernelCompletion::Answered,
         };
         self.editor.update_in(self.cx, |editor, window, cx| {
             editor.supply_completions(id, answer, window, cx);
@@ -176,7 +206,7 @@ fn up_and_down_walk_history_and_keep_the_draft(cx: &mut TestAppContext) {
     t.type_text("draft");
     t.keys("up");
     let request = t.history_request();
-    assert_eq!(request.contains, "");
+    assert_eq!(request.text, None);
     t.supply_history(request.id, &["cargo build", "git status", "ls"]);
     assert_eq!(t.text(), "cargo build");
     t.keys("up up");
@@ -218,7 +248,7 @@ fn ctrl_r_searches_history_and_enter_takes_the_match(cx: &mut TestAppContext) {
     t.supply_history(first.id, &["ls", "cargo build"]);
     t.type_text("car");
     let request = t.history_request();
-    assert_eq!(request.contains, "car");
+    assert_eq!(searched(&request), Some("car"));
     t.supply_history(request.id, &["cargo build", "cargo test"]);
     let shown = t.editor.read_with(t.cx, |editor, _| editor.search_match().map(str::to_owned));
     assert_eq!(shown.as_deref(), Some("cargo build"));
@@ -240,13 +270,9 @@ fn tab_completes_with_a_list_that_filters_and_takes_the_choice(cx: &mut TestAppC
     let mut t = open(cx);
     t.type_text("Get-Ch");
     t.keys("tab");
-    let request = t.completion_request();
+    let (id, request) = t.completion_request();
     assert_eq!((request.before.as_str(), request.after.as_str()), ("Get-Ch", ""));
-    t.supply_completions(
-        request.id,
-        "Get-Ch",
-        &["Get-ChildItem", "Get-Checkpoint", "Get-Character"],
-    );
+    t.supply_completions(id, "Get-Ch", &["Get-ChildItem", "Get-Checkpoint", "Get-Character"]);
     assert!(t.editor.read_with(t.cx, |editor, _| editor.is_completing()));
     t.type_text("e");
     let rows = t.editor.read_with(t.cx, |editor, _| editor.completion_rows());
@@ -264,24 +290,24 @@ fn completion_answers_late_or_after_escape_are_ignored(cx: &mut TestAppContext) 
     let mut t = open(cx);
     t.type_text("ab");
     t.keys("tab");
-    let first = t.completion_request();
+    let (first, _) = t.completion_request();
     t.keys("tab");
-    let second = t.completion_request();
-    t.supply_completions(first.id, "ab", &["abc"]);
+    let (second, _) = t.completion_request();
+    t.supply_completions(first, "ab", &["abc"]);
     assert_eq!(t.text(), "ab");
-    t.supply_completions(second.id, "ab", &["abc", "abd"]);
+    t.supply_completions(second, "ab", &["abc", "abd"]);
     assert!(t.editor.read_with(t.cx, |editor, _| editor.is_completing()));
     t.keys("escape");
     assert!(!t.editor.read_with(t.cx, |editor, _| editor.is_completing()));
     t.keys("tab");
-    let third = t.completion_request();
+    let (third, _) = t.completion_request();
     t.keys("escape");
-    t.supply_completions(third.id, "ab", &["abc"]);
+    t.supply_completions(third, "ab", &["abc"]);
     assert_eq!(t.text(), "ab");
     // One item is applied at once.
     t.keys("tab");
-    let fourth = t.completion_request();
-    t.supply_completions(fourth.id, "ab", &["abacus"]);
+    let (fourth, _) = t.completion_request();
+    t.supply_completions(fourth, "ab", &["abacus"]);
     assert_eq!(t.text(), "abacus");
 }
 
