@@ -8,8 +8,12 @@ History of the earlier architecture (spec v1.2): `docs/progress/archive-v1/` (ke
 Exit criteria met (report: `docs/progress/m0-exit.md`): every spike has a result and an ADR
 (K → ADR-102, V → ADR-103, H → ADR-104, I → ADR-110, E part 1 → ADR-111); a fresh Windows
 Server 2025 machine followed the README unmodified through clone, build, `cargo xtask ci`, and a
-dev instance (M0-24). Items carried into M1 are listed in the exit report. Next: M1 planning
-(notebook vertical slice, §17) and the human's new ideas.
+dev instance (M0-24). Items carried into M1 are listed in the exit report.
+
+## M1 planned (2026-11-19)
+
+Plan: `docs/progress/m1-plan.md` (11 work packages, three phases, three trial builds). Waiting
+for the human's go-ahead and new ideas before dispatching phase 1.
 
 ## Milestone
 
