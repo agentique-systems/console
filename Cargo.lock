@@ -1084,12 +1084,15 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "console-client",
+ "console-domain",
  "console-platform",
  "console-protocol",
+ "console-store",
  "consoled",
  "rustix",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
  "windows 0.62.2",
 ]
 
@@ -1268,6 +1271,7 @@ dependencies = [
  "console-domain",
  "console-platform",
  "console-protocol",
+ "console-store",
  "prost",
  "tempfile",
  "thiserror 2.0.21",
