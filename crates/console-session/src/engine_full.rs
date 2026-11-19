@@ -155,7 +155,7 @@ pub(super) struct Full {
 /// that the user's first Tab does not stall (K.md "Cold start": a first `TabExpansion2` takes
 /// 0.6 s to tens of seconds on a cold disk, later ones tens of milliseconds). Its answer is
 /// dropped.
-const WARM_UP: &str = "Get-";
+pub(super) const WARM_UP: &str = "Get-";
 
 /// What becomes of live input for the run in progress.
 pub(super) enum InputFate {
