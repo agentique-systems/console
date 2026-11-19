@@ -15,7 +15,8 @@
 //! * **Live screens** (kind 3): the running runs of the document. There is at most one per
 //!   kernel session (spec §3.6), and it is kept even while its cell is scrolled away, so that a
 //!   program that switches to the alternate screen fills the pane wherever the view is
-//!   (spec §5.4).
+//!   (spec §5.4). After a subscription, updates are ignored until the one with `reset`; the
+//!   daemon ends the subscription itself when the run finishes.
 //! * **Output lines** (kind 2): what [`DocumentView::frame`] asks for: the visible line ranges
 //!   plus a margin, never what is cached or in flight (spec §7.4 "viewport-sized IPC").
 //!
@@ -174,6 +175,9 @@ struct Asked {
     document: Option<DocumentId>,
     /// Runs whose live screens are subscribed.
     screens: BTreeSet<RunId>,
+    /// Subscribed screens whose first update since the subscription has not arrived: updates
+    /// before the one with `reset` belong to an earlier subscription and are ignored.
+    awaiting_reset: BTreeSet<RunId>,
 }
 
 /// A height this pane recorded for a cell it lays out differently from the document view.
@@ -358,6 +362,14 @@ impl NotebookModel {
         if !subscribed {
             return Vec::new();
         }
+        if let Some(asked) = self.asked.as_mut()
+            && asked.awaiting_reset.contains(&update.run)
+        {
+            if !update.reset {
+                return Vec::new();
+            }
+            asked.awaiting_reset.remove(&update.run);
+        }
         if !self.screens.contains_key(&update.run) {
             // An update without a reset for a screen that is not held cannot apply.
             if !update.reset {
@@ -422,7 +434,9 @@ impl NotebookModel {
         let running = self.running();
         for run in running.difference(&asked.screens) {
             requests.push(DaemonRequest::SubscribeScreen(*run));
+            asked.awaiting_reset.insert(*run);
         }
+        asked.awaiting_reset.retain(|run| running.contains(run));
         self.screens.retain(|run, _| running.contains(run));
         asked.screens = running;
         self.asked = Some(asked);

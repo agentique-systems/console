@@ -246,17 +246,30 @@ fn a_screen_change_in_parts_is_shown_once_its_last_part_arrives() {
 }
 
 #[test]
-fn an_update_that_does_not_apply_resubscribes_the_screen() {
+fn updates_before_the_reset_are_ignored_and_one_that_does_not_apply_resubscribes() {
     let mut daemon = Daemon::new();
     let (_cell, run, _) = daemon.submit("vim");
     let mut model = connected(&daemon);
     model.apply(DaemonEvent::Delta(daemon.start(run, 1)));
-    // An update for a screen that is not held, without a reset.
-    let requests = model.apply(DaemonEvent::Screen(screen_update(run, false, false, &[])));
+    // Before the reset that answers the subscription, updates belong to an earlier one.
+    let requests = model.apply(DaemonEvent::Screen(screen_update(run, false, false, &[(0, "x")])));
+    assert_eq!(requests, Vec::new());
+    assert!(model.screen(run).is_none());
+    model.apply(DaemonEvent::Screen(screen_update(run, true, false, &[(0, "$")])));
+    assert_eq!(model.screen(run).map(|live| live.revision), Some(1));
+
+    // An update of another size without a reset does not apply: subscribe again.
+    let mut wrong = screen_update(run, false, false, &[]);
+    wrong.size = TerminalSize::new(100, 30).unwrap();
+    let requests = model.apply(DaemonEvent::Screen(wrong));
     assert_eq!(
         requests,
         vec![DaemonRequest::UnsubscribeScreen(run), DaemonRequest::SubscribeScreen(run)]
     );
+    assert!(model.screen(run).is_none());
+    // And again the reset is waited for.
+    model.apply(DaemonEvent::Screen(screen_update(run, false, false, &[(0, "x")])));
+    assert!(model.screen(run).is_none());
 }
 
 #[test]
