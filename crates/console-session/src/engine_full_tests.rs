@@ -531,6 +531,13 @@ fn background_output_comes_in_bursts_after_two_seconds_of_silence() {
     // Silence alone opens no burst.
     world.tick(10_000);
     assert!(!world.lines.contains_key(&OutputStream::Background(4)));
+    // Burst numbers go on for the host's lifetime: a daemon that reconnects maps each number
+    // to its own cell.
+    world.engine.disconnected();
+    world.connect();
+    world.pty(b"bg five\r\n");
+    world.tick(BACKGROUND_GAP.as_millis() as u64);
+    assert_eq!(world.lines[&OutputStream::Background(4)], ["bg five"]);
 }
 
 /// Spec §4.4 items 4 and 5, K-0: live input and an interrupt for a run that has not reached its
