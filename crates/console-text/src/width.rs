@@ -23,28 +23,16 @@ pub struct Cluster<'a> {
 /// sequences joined by ZWJ are wide (2); a base character with combining marks is as wide as
 /// its base; ambiguous-width characters are narrow (1).
 ///
-/// A cluster of zero width takes no cell, as in the emulator, unless it starts with a
-/// character that extends a preceding cluster (a combining mark, a joiner): with nothing to
-/// attach to, the emulator puts it in a cell of its own, so it counts 1. A zero-width space
-/// counts 0. Both only matter at the start of a text or after a control character, because
-/// elsewhere such characters are part of the cluster before them.
+/// A cluster of zero width takes no cell, as in the emulator: a zero-width space, a joiner, or
+/// a combining mark with nothing to attach to. Elsewhere such characters are part of the
+/// cluster before them and add nothing.
 #[must_use]
 pub fn cluster_cells(cluster: &str) -> u16 {
     match cluster.width() {
-        0 => u16::from(extends(cluster)),
+        0 => 0,
         1 => 1,
         _ => 2,
     }
-}
-
-/// True when the first character of `cluster` joins the cluster before it: "a" followed by
-/// the character is one grapheme cluster.
-fn extends(cluster: &str) -> bool {
-    let Some(first) = cluster.chars().next() else { return false };
-    let mut probe = String::with_capacity(1 + first.len_utf8());
-    probe.push('a');
-    probe.push(first);
-    probe.graphemes(true).count() == 1
 }
 
 /// Splits `text` into extended grapheme clusters, each with its width. Clusters keep their
@@ -100,10 +88,10 @@ mod tests {
     }
 
     #[test]
-    fn a_lone_zero_width_cluster_takes_no_cell_unless_it_extends_one() {
-        assert_eq!(cluster_cells("\u{200b}"), 0);
-        assert_eq!(cluster_cells("\u{feff}"), 0);
-        assert_eq!(cluster_cells("\u{301}"), 1);
+    fn a_lone_zero_width_cluster_takes_no_cell() {
+        for lone in ["\u{200b}", "\u{feff}", "\u{301}", "\u{200d}", "\u{200c}"] {
+            assert_eq!(cluster_cells(lone), 0, "{lone:?}");
+        }
         assert_eq!(text_cells("a\u{200b}b"), 2);
     }
 
