@@ -229,12 +229,15 @@ status. The timeout bounds both commands together.
   (in `CARGO_HOME`) from run to run; each run's directory has a new path, so cache entries
   whose keys contain the workspace's path do not hit.
 - **Hydration at boot (Windows).** A builder's volume is restored from its image lazily: the
-  first read of each block is a network fetch, which made the first start of PowerShell on a
-  new builder take 12 to 34 s (M0-25). The image has a SYSTEM task, `console-hydrate`, that
-  runs at every boot at below-normal priority and reads, once and in the background, four
-  trees at a time: the PowerShell trees (Windows PowerShell, its engine assembly in the GAC,
-  `Program Files\WindowsPowerShell`, PowerShell 7), the Rust toolchain (`C:\rust\rustup`,
-  `C:\rust\cargo\bin`), Git (with Git Bash), Neovim, and Python. It only reads (it writes
+  first read of each block is a network fetch, which made the first start of PowerShell 7 on a
+  new builder take 10 to 12 s (34 s for an interactive Windows PowerShell, M0-25). The image
+  has a SYSTEM task, `console-hydrate`, that runs at every boot at below-normal priority and
+  reads, once and in the background, six trees at a time, in this order: what a shell starts
+  first (Windows PowerShell, its engine assembly in the GAC, PSReadLine, PowerShell 7), the
+  Rust toolchain (`C:\rust\rustup`, `C:\rust\cargo\bin`), Git (with Git Bash), Neovim,
+  Python, and last the rest of `Program Files\WindowsPowerShell` (689 MiB, most of it the AWS
+  Tools for PowerShell). On a new builder the first start of PowerShell 7 then took 2 s. It
+  only reads (it writes
   nothing but its log), follows no link, and reads only trees the bake checked, entry by entry,
   that `console-runner` cannot write (one it could is left out, with a note in the bake log; not
   the cargo caches, which the user writes). No run waits for it; its log is

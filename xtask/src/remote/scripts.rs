@@ -59,7 +59,7 @@
 //! A builder's volume is restored from the image lazily: the first read of each block is a
 //! network fetch (the first start of PowerShell took half a minute on a new builder). The image
 //! has a SYSTEM task, `console-hydrate`, that runs at every boot at below-normal priority and
-//! reads the trees of [`hydrate_trees`] once, four at a time ([`HYDRATE`]), logging per tree
+//! reads the trees of [`hydrate_trees`] once, several at a time ([`HYDRATE`]), logging per tree
 //! what it read and when to `C:\console\hydrate.log`. It only reads, follows no link, and reads
 //! only trees the bake checked console-runner cannot write (a tree it could write is left out).
 //! No job waits for it.
@@ -333,16 +333,19 @@ fn python_args() -> Vec<String> {
     .collect()
 }
 
-/// What a Windows builder reads once at every boot, in this order, four trees at a time, as
-/// SYSTEM in the background (see "Hydration at boot"): the PowerShell trees (Windows
-/// PowerShell, its engine assembly, and PowerShell 7), the Rust toolchain, Git (with Git Bash),
-/// Neovim, and Python. Only trees console-runner cannot write: the bake checks each one and
-/// leaves out one it could (none is expected).
+/// What a Windows builder reads once at every boot, in this order, [`HYDRATE_READERS`] trees
+/// at a time, as SYSTEM in the background (see "Hydration at boot"): what a shell starts first
+/// (Windows PowerShell, its engine assembly, PSReadLine, PowerShell 7), the Rust toolchain, Git
+/// (with Git Bash), Neovim, Python, and last the other Windows PowerShell modules (the largest
+/// and least used tree: on the builders 689 MiB, most of it the AWS Tools for PowerShell).
+/// Only trees console-runner cannot write: the bake checks each one and leaves out one it could
+/// (none is expected).
 pub fn hydrate_trees() -> Vec<String> {
-    let mut trees: Vec<String> = [
+    let python = pins::for_os(Os::Windows).windows.map(|w| pins::python_home(w.python.version));
+    [
         r"%SystemRoot%\System32\WindowsPowerShell",
         r"%SystemRoot%\Microsoft.NET\assembly\GAC_MSIL\System.Management.Automation",
-        r"C:\Program Files\WindowsPowerShell",
+        r"C:\Program Files\WindowsPowerShell\Modules\PSReadLine",
         r"C:\Program Files\PowerShell",
         r"C:\rust\rustup",
         r"C:\rust\cargo\bin",
@@ -351,12 +354,15 @@ pub fn hydrate_trees() -> Vec<String> {
     ]
     .into_iter()
     .map(str::to_string)
-    .collect();
-    if let Some(windows) = pins::for_os(Os::Windows).windows {
-        trees.push(pins::python_home(windows.python.version));
-    }
-    trees
+    .chain(python)
+    .chain([r"C:\Program Files\WindowsPowerShell".to_string()])
+    .collect()
 }
+
+/// How many trees the hydration reads at once. Each reader waits for the network fetch of one
+/// block at a time; several at once give a new volume more throughput (four readers took
+/// 440 s for the trees on a new builder).
+pub const HYDRATE_READERS: u32 = 6;
 
 /// A desktop job saves a screenshot of the desktop this often (seconds), when it changed.
 pub const SCREENSHOT_EVERY_SECS: u32 = 5;
@@ -822,7 +828,7 @@ pub fn bake(os: Os, toolchain: &Toolchain, source: &Source<'_>) -> String {
                 ("PYTHON_HOME", pins::python_home(python.version)),
                 ("PYTHON_ARGS", ps_array(&python_args())),
                 ("HYDRATE_TREES", ps_array(&hydrate_trees())),
-                ("HYDRATE", HYDRATE.to_string()),
+                ("HYDRATE", fill(HYDRATE, &[("HYDRATE_READERS", HYDRATE_READERS.to_string())])),
                 ("RUSTUP_ARGS", ps_array(&rustup)),
                 ("BUNDLE_URL", ps_quote(&format!("s3://{}/{}", source.bucket, source.bundle))),
                 ("REGION", ps_quote(source.region)),
@@ -1950,7 +1956,7 @@ echo "== image ready"
 const HYDRATE: &str = r##"# Console builder: hydration at boot (task console-hydrate: at startup, as SYSTEM, below-normal
 # priority, in the background; no run waits for it). A new builder's volume is restored from
 # its image lazily: the first read of each block is a network fetch, which made the first start
-# of PowerShell take half a minute. This reads the files runs start first once, four trees at a
+# of PowerShell take half a minute. This reads the files runs start first once, several trees at a
 # time, and logs what it read and when. It only reads: it writes nothing but its log, follows no
 # link, and reads only the trees in $trees, which the bake checked console-runner cannot write.
 $ErrorActionPreference = 'Continue'
@@ -1983,7 +1989,7 @@ $readTree = {
   }
   '{0}: {1} files, {2:N0} MiB in {3:N1} s, done {4:N1} s after boot' -f $Tree, $files, ($bytes / 1MB), $clock.Elapsed.TotalSeconds, ([Environment]::TickCount / 1000)
 }
-$pool = [RunspaceFactory]::CreateRunspacePool(1, 4)
+$pool = [RunspaceFactory]::CreateRunspacePool(1, @HYDRATE_READERS@)
 $pool.Open()
 $readers = @(foreach ($tree in $trees) {
   $shell = [PowerShell]::Create()
@@ -4128,9 +4134,12 @@ mod tests {
     #[test]
     fn hydration_reads_only_checked_trees_at_boot_in_the_background_as_system() {
         let trees = hydrate_trees();
-        // The PowerShell trees first, then the toolchain, Git, Neovim, Python.
+        // What a shell starts first, then the toolchain, Git, Neovim, Python, and last the
+        // largest and least used tree (the other Windows PowerShell modules).
         assert_eq!(trees[0], r"%SystemRoot%\System32\WindowsPowerShell");
+        assert_eq!(trees[2], r"C:\Program Files\WindowsPowerShell\Modules\PSReadLine");
         assert_eq!(trees[3], r"C:\Program Files\PowerShell");
+        assert_eq!(trees.last().unwrap(), r"C:\Program Files\WindowsPowerShell");
         for tree in [
             r"C:\rust\rustup",
             r"C:\rust\cargo\bin",
@@ -4167,7 +4176,9 @@ mod tests {
         // The hydration only reads: files opened for reading, links skipped, its log the only
         // file it writes.
         let body = here_string(&script, "hydrateBody");
-        assert_eq!(body.trim_end(), HYDRATE.trim_end());
+        let readers = [("HYDRATE_READERS", HYDRATE_READERS.to_string())];
+        assert_eq!(body.trim_end(), fill(HYDRATE, &readers).trim_end());
+        assert!(body.contains(&format!("CreateRunspacePool(1, {HYDRATE_READERS})")));
         assert!(HYDRATE.contains("[IO.FileAccess]::Read, [IO.FileShare]'ReadWrite, Delete'"));
         assert!(
             HYDRATE
@@ -4190,7 +4201,6 @@ mod tests {
         ] {
             assert!(!HYDRATE.contains(verb), "{verb}");
         }
-        assert!(HYDRATE.contains("CreateRunspacePool(1, 4)"));
         // No job waits for it.
         for job in [windows_job(false, &["check"]), desktop_job()] {
             assert!(!job.contains("hydrate"));
