@@ -915,9 +915,8 @@ impl<S: VtScreen> Engine<S> {
                 self.start_raw_run(run);
                 Ok(())
             }
-            Mode::Raw(_) | Mode::Unset => {
-                Err(ProtocolError::Unexpected("submit_run for a Raw-level kernel"))
-            }
+            Mode::Raw(_) => Err(ProtocolError::Unexpected("submit_run for a Raw-level kernel")),
+            Mode::Unset => Err(ProtocolError::Unexpected("submit_run before the kernel is ready")),
             Mode::Full(_) => self.submit_full(run, text),
         }
     }
