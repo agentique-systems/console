@@ -74,6 +74,9 @@ pub const COMPLETION_DEADLINE_MS: u32 = 150;
 /// request gets this deadline: no completion keeps the input editor waiting longer (spec §4.8).
 pub const MAX_COMPLETION_DEADLINE_MS: u32 = 1_000;
 
+// The default deadline is one a client may ask for.
+const _: () = assert!(COMPLETION_DEADLINE_MS <= MAX_COMPLETION_DEADLINE_MS);
+
 /// Most items in one completion reply *(tunable)*. A longer list is cut and marked truncated;
 /// a reply is also cut to fit one frame (spec §7.2).
 pub const MAX_COMPLETION_ITEMS: usize = 4_096;
@@ -127,7 +130,6 @@ mod tests {
         assert_eq!(MAX_OSC_BYTES, 1 << 20);
         assert_eq!((MIN_TERMINAL_COLS, MIN_TERMINAL_ROWS), (20, 4));
         assert_eq!(COMPLETION_DEADLINE_MS, 150, "spec §4.8");
-        assert!(COMPLETION_DEADLINE_MS <= MAX_COMPLETION_DEADLINE_MS);
     }
 
     #[test]
