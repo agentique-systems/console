@@ -307,7 +307,7 @@ impl State {
                 };
                 let mut matching: Vec<&HistoryEntry> =
                     self.history.iter().filter(|entry| filter.matches(entry)).collect();
-                matching.sort_by(|a, b| b.run.cmp(&a.run));
+                matching.sort_by_key(|entry| std::cmp::Reverse(entry.run));
                 let mut rest = matching
                     .into_iter()
                     .filter(|entry| after.is_none_or(|after| entry.run < after));

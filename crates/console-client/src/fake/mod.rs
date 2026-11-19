@@ -134,7 +134,7 @@ pub fn encode(frame: &pb::ServerMessage) -> Vec<u8> {
 }
 
 /// Answers the frames of one connection as `script` says, until the connection ends.
-async fn follow(connection: Connection, script: Script) {
+pub(crate) async fn follow(connection: Connection, script: Script) {
     let (read_half, mut write_half) = tokio::io::split(connection);
     let mut reader = FrameReader::new(read_half, codec());
     while let Ok(Some(frame)) = reader.read::<pb::ClientMessage>().await {
