@@ -25,6 +25,7 @@ possible (M1 and beyond). Phase 1 dispatched 2026-11-19: M1-01 … M1-06 (briefs
 | M1-04 | Daemon core | opus | dispatched |
 | M1-05 | `console-text`, `console-document-view` | sonnet | dispatched |
 | M1-06 | Farm: trial builds, image tools, follow-ups | opus | dispatched |
+| M1-09 | Text input layer: input editor, live-cell key capture | opus | dispatched early (self-contained GUI work) |
 
 ## Milestone
 
