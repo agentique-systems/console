@@ -81,9 +81,9 @@ pub fn pane_header(title: Option<&str>, kernel: Option<&KernelSessionInfo>) -> S
 #[must_use]
 pub fn local_time(at: Timestamp) -> String {
     let millis = i64::try_from(at.0).unwrap_or(i64::MAX);
-    match chrono::DateTime::from_timestamp_millis(millis) {
-        Some(utc) => utc.with_timezone(&chrono::Local).format("%H:%M:%S").to_string(),
-        None => "time unknown".to_owned(),
+    match jiff::Timestamp::from_millisecond(millis) {
+        Ok(utc) => utc.to_zoned(jiff::tz::TimeZone::system()).strftime("%H:%M:%S").to_string(),
+        Err(_) => "time unknown".to_owned(),
     }
 }
 

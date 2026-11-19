@@ -32,8 +32,9 @@ console-document-view.workspace = true
 console-text.workspace = true
 
 # The local wall-clock time of a background-output cell (spec §3.2 "background output
-# 21:04:12"). Not a new package in the build: GPUI depends on the same version with `clock`.
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# 21:04:12"), in the system's time zone on every platform. (`chrono` is unmaintained,
+# RUSTSEC-2026-0543.)
+jiff = "0.2"
 
 # The daemon connection (`src/daemon`): connect or start the daemon, handshake, the end of a
 # connection (spec §6.8, §7). It is the only way this crate reaches the daemon.
