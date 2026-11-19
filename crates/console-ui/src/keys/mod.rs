@@ -295,8 +295,9 @@ impl LiveInput {
     }
 
     /// Wraps the owner's drawing of the program's screen: the result takes the keyboard focus,
-    /// captures keys, text, mouse, and focus, and draws the composition at the cursor. The
-    /// child must contain nothing focusable.
+    /// captures keys, text, mouse, and focus, and draws the composition at the cursor. It fills
+    /// the space its parent gives it, which is where mouse events are taken. The child must
+    /// contain nothing focusable.
     pub fn element(this: &Entity<Self>, child: impl IntoElement, cx: &App) -> Stateful<Div> {
         let input = this.read(cx);
         let context = if input.passthrough || input.pass_next {
@@ -315,6 +316,7 @@ impl LiveInput {
             .key_context(context.as_str())
             .track_focus(&focus)
             .relative()
+            .size_full()
             .on_key_down(move |event: &KeyDownEvent, window, cx| {
                 on_key_down.update(cx, |this, cx| this.key_down(event, window, cx));
             })
