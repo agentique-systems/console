@@ -181,7 +181,9 @@ fn alt_sends_an_esc_prefix() {
     // legacy mode; here it follows xterm and equals the ctrl column.) Shift+Alt on the
     // non-letter rows needs the key's shifted character, which the contract does not carry.
     let columns = [NONE, S, A, C, S | A, A | C];
-    let rows: [(char, char, [Option<&[u8]>; 6]); 3] = [
+    /// A key without and with Shift, and the bytes of each column (`None`: not tested).
+    type Row = (char, char, [Option<&'static [u8]>; 6]);
+    let rows: [Row; 3] = [
         (
             'i',
             'I',
