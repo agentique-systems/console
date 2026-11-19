@@ -1058,6 +1058,7 @@ dependencies = [
  "console-benchmarks",
  "console-domain",
  "console-integration-tests",
+ "console-kernel",
  "console-platform",
  "console-protocol",
  "console-pty",
@@ -1174,6 +1175,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "console-domain",
+ "console-kernel",
  "console-protocol",
  "console-terminal",
  "consoled",

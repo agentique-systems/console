@@ -301,21 +301,68 @@ pub fn history(shell: &Shell, backend: &PtyBackend) {
     }
 }
 
-/// Known gap, PowerShell (K.md): PSReadLine's history, the file other terminals read, gets
-/// neither the runs nor `add-history`. PSReadLine builds its history only inside its own
-/// `ReadLine`, which the kernel replaces; until then its history methods fail. This test pins
-/// the observed behaviour so that a change (a fix, or a PSReadLine that behaves otherwise) is
-/// seen. Other shells: nothing to check.
-pub fn known_gap_psreadline_history_is_not_updated(shell: &Shell, backend: &PtyBackend) {
+/// Spec §3.3, PowerShell: every run reaches PSReadLine's history file, which other terminals
+/// read (their up-arrow), as PSReadLine itself would write it: a multi-line run with its
+/// continuation backticks, an `add-history` text, no line the default handler keeps in memory
+/// only (one that looks like it holds a secret), no repeated line under `HistoryNoDuplicates`.
+/// The file is the test's own (`HistorySavePath` in the hermetic profile); no file of the
+/// machine's user is touched. Other shells: nothing to check (their history is `history`).
+pub fn psreadline_history_gets_every_run(shell: &Shell, backend: &PtyBackend) {
     if !matches!(shell.kind, ShellKind::Pwsh | ShellKind::WindowsPowerShell) {
         return;
     }
-    let mut kernel = hermetic(shell, backend);
-    kernel.run("Write-Output 'ck-ran-entry'");
-    let probe = kernel.run(
-        "try { $n = [Microsoft.PowerShell.PSConsoleReadLine]::GetHistoryItems().Count; 'readline-items=' + $n } catch { 'readline-failed' }",
+    let kind = shell.kind;
+    let setup = move |home: &Path| {
+        let profile = crate::harness::powershell_profile(kind, home);
+        std::fs::create_dir_all(profile.parent().expect("a profile directory")).expect("dir");
+        let file = home.join("ck-psreadline-history.txt");
+        std::fs::write(
+            &profile,
+            format!(
+                "if (Get-Module PSReadLine) {{ Set-PSReadLineOption -HistorySavePath '{}' -HistoryNoDuplicates }}\n",
+                file.display()
+            ),
+        )
+        .expect("profile");
+    };
+    let mut kernel =
+        Kernel::start(shell, backend, &Options { setup: &setup, ..Options::default() });
+    let loaded =
+        kernel.run("if (Get-Module PSReadLine) { 'ck-psrl-loaded' } else { 'ck-psrl-absent' }");
+    if loaded.text().contains("ck-psrl-absent") {
+        eprintln!("SKIP {kind:?}: PSReadLine is not loaded in this session");
+        return;
+    }
+    // PSReadLine 2.2 and later keep a line that looks like it holds a secret in memory only
+    // (their default handler); older ones have no handler and save it.
+    let handler = kernel.run(
+        "if ((PSReadLine\\Get-PSReadLineOption).AddToHistoryHandler) { 'ck-handler-yes' } else { 'ck-handler-no' }",
     );
-    assert_contains(&probe, "readline-failed");
+    let sensitive_saved = handler.text().contains("ck-handler-no");
+    kernel.run("Write-Output 'ck-hist-one'");
+    kernel.run("Write-Output 'ck-hist-one'");
+    kernel.run("Write-Output 'ck-hist-two';\nWrite-Output 'ck-hist-three'");
+    kernel.run("Write-Output 'ck-hist-password=x'");
+    kernel.send(&HostMessage::AddHistory { text: "Write-Output 'ck-hist-added'".into() });
+    let file = kernel.home().join("ck-psreadline-history.txt");
+    let content = std::fs::read_to_string(&file).unwrap_or_default().replace("\r\n", "\n");
+    let lines: Vec<&str> = content.lines().collect();
+    let mut expected = vec![
+        "if (Get-Module PSReadLine) { 'ck-psrl-loaded' } else { 'ck-psrl-absent' }",
+        "if ((PSReadLine\\Get-PSReadLineOption).AddToHistoryHandler) { 'ck-handler-yes' } else { 'ck-handler-no' }",
+        "Write-Output 'ck-hist-one'",
+        "Write-Output 'ck-hist-two';`",
+        "Write-Output 'ck-hist-three'",
+    ];
+    if sensitive_saved {
+        expected.push("Write-Output 'ck-hist-password=x'");
+    }
+    assert_eq!(lines, expected, "{content:?}");
+    // `add-history` is not answered: the file has it once a later run has been read.
+    kernel.run("Write-Output 'ck-hist-last'");
+    let content = std::fs::read_to_string(&file).unwrap_or_default();
+    assert!(content.contains("Write-Output 'ck-hist-added'"), "{content:?}");
+    assert!(content.contains("Write-Output 'ck-hist-last'"), "{content:?}");
 }
 
 /// Spec §4.5 rule 2, Scenario G: output of a background program while no run is in progress

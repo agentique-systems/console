@@ -15,6 +15,7 @@ load-tests = []
 [dependencies]
 clap.workspace = true
 console-domain.workspace = true
+console-kernel.workspace = true
 console-platform.workspace = true
 console-protocol.workspace = true
 console-pty.workspace = true

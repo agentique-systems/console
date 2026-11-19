@@ -37,7 +37,7 @@ macro_rules! contract {
                 exec_ends_the_session,
                 completion_through_the_shells_system,
                 history,
-                known_gap_psreadline_history_is_not_updated,
+                psreadline_history_gets_every_run,
                 background_output_belongs_to_no_run,
                 multi_line_commands,
                 nothing_secret_in_environments_or_command_lines,

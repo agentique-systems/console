@@ -35,18 +35,25 @@
 //! connections still waiting for their answer only the newest is kept, so a connection that
 //! never answers holds nothing for long and needs no timer.
 //!
+//! **Kernels.** A Full-level launch starts the user's shell with Console's integration and its
+//! kernel channel (spec §4.3, §4.4: `console_kernel::plan`, files written into a Console-owned
+//! integration directory versioned by the scripts' content); the engine runs the channel's
+//! protocol (K-0). A launch without a plan, and a kernel whose integration does not start in
+//! time, run at Raw level (spec §4.2).
+//!
 //! The loop is a [`console_session::Engine`] driven by one Tokio task on a current-thread
-//! runtime, plus the kernel's reader, writer, waiter, and interrupter threads ([`kernel`]), one
-//! reader and one writer task for the daemon connection, and one task for a new connection
-//! until it has answered `hello`. Nothing polls: with an idle kernel and no daemon traffic
-//! every thread sleeps (spec §1.5 M-09). Screen timing runs on a monotonic clock; the wall
-//! clock only stamps events (spec §5.3).
+//! runtime, plus the kernel's reader, writer, waiter, and interrupter threads and, for a
+//! Full-level kernel, its channel's writer and readers ([`kernel`]), one reader and one writer
+//! task for the daemon connection, and one task for a new connection until it has answered
+//! `hello`. Nothing polls: with an idle kernel and no daemon traffic every thread sleeps (spec
+//! §1.5 M-09). Timers run on a monotonic clock; the wall clock only stamps events (spec §5.3).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use console_domain::ids::KernelSessionId;
 use console_domain::time::Timestamp;
+use console_platform::dirs::Dirs;
 use console_platform::ipc::{Connection, FrameReader, HostEndpoint, IpcError, Listener};
 use console_platform::registry::{self, Registration};
 use console_protocol::Channel;
@@ -60,7 +67,7 @@ use tokio::task::JoinHandle;
 
 pub mod kernel;
 
-use kernel::{Event, Kernel, OUTPUT_CHUNKS, Output};
+use kernel::{CHANNEL_LINES, ChannelEvent, Event, Kernel, OUTPUT_CHUNKS, Output, SpawnContext};
 
 /// The emulator library of this build (spec §5.7): libghostty-vt (ADR-103).
 pub type Screen = console_terminal::DefaultScreen;
@@ -101,6 +108,38 @@ pub struct HostOptions {
     pub kernel_session: KernelSessionId,
     /// Where it registers (`console_platform::registry`).
     pub registry_dir: PathBuf,
+    /// Below which the versioned directory of the kernels' integration files goes; `None`:
+    /// the channel's data directory (`Dirs::integration_dir`).
+    pub integration_dir: Option<PathBuf>,
+    /// How long a Full-level kernel has to become ready before the session falls back to Raw
+    /// level (spec §4.2; `console_session::engine` default when `None`).
+    pub hello_timeout: Option<Duration>,
+}
+
+impl HostOptions {
+    /// The options of a host for `kernel_session` of `channel`, registered in `registry_dir`,
+    /// with the defaults for everything else.
+    #[must_use]
+    pub fn new(channel: Channel, kernel_session: KernelSessionId, registry_dir: PathBuf) -> Self {
+        Self { channel, kernel_session, registry_dir, integration_dir: None, hello_timeout: None }
+    }
+
+    /// The versioned directory the integration files go to (spec §4.1: Console's integration
+    /// is added without editing any user file). `None` when the channel's directories cannot be
+    /// resolved: a Full-level kernel that needs files then runs at Raw level.
+    fn integration_dir(&self) -> Option<PathBuf> {
+        let version = console_kernel::bootstrap::integration_version();
+        match &self.integration_dir {
+            Some(base) => Some(base.join(version)),
+            None => match Dirs::for_channel(&self.channel) {
+                Ok(dirs) => Some(dirs.integration_dir(&version)),
+                Err(error) => {
+                    tracing::warn!(%error, "no directory for the kernels' integration files");
+                    None
+                }
+            },
+        }
+    }
 }
 
 /// Why the host stopped before its session ended.
@@ -386,23 +425,60 @@ pub fn run(options: &HostOptions, shutdown: mpsc::UnboundedReceiver<()>) -> Resu
     runtime.block_on(serve(options, shutdown))
 }
 
+/// Where the kernel's threads hand over what they read.
+struct Senders {
+    output: mpsc::Sender<Output>,
+    events: mpsc::UnboundedSender<Event>,
+    lines: mpsc::Sender<ChannelEvent>,
+}
+
 /// Carries out the engine's actions.
 fn act(
     engine: &mut Engine<Screen>,
     kernel: &mut Option<Kernel>,
     kernel_session: KernelSessionId,
-    output: &mpsc::Sender<Output>,
-    events: &mpsc::UnboundedSender<Event>,
+    integration_dir: Option<&Path>,
+    senders: &Senders,
 ) {
     while let Some(action) = engine.poll_action() {
         match action {
             Action::Spawn { launch, size } => {
-                match kernel::spawn(&launch, size, kernel_session, output.clone(), events.clone()) {
-                    Ok(started) => {
+                let context = SpawnContext {
+                    kernel_session,
+                    integration_dir,
+                    output: senders.output.clone(),
+                    events: senders.events.clone(),
+                    lines: senders.lines.clone(),
+                };
+                match kernel::spawn(&launch, size, context) {
+                    Ok((started, channel)) => {
                         *kernel = Some(started);
-                        engine.spawned(now());
+                        engine.spawned(now(), channel);
                     }
                     Err(reason) => engine.spawn_failed(reason, now()),
+                }
+            }
+            Action::Channel(line) => {
+                if let Some(kernel) = kernel.as_ref() {
+                    kernel.channel_send(line);
+                }
+            }
+            Action::Rebind { pid } => match kernel.as_mut().map(|kernel| kernel.rebind(pid)) {
+                Some(Ok((from_host, to_host))) => engine.rebind_ready(from_host, to_host),
+                Some(Err(error)) => {
+                    tracing::warn!(%error, pid, "the kernel channel could not be moved");
+                    engine.rebind_failed();
+                }
+                None => engine.rebind_failed(),
+            },
+            Action::SwitchChannel => {
+                if let Some(kernel) = kernel.as_mut() {
+                    kernel.switch_channel();
+                }
+            }
+            Action::CloseChannel => {
+                if let Some(kernel) = kernel.as_mut() {
+                    kernel.close_channel();
                 }
             }
             Action::Write { bytes, credit } => match kernel.as_ref() {
@@ -449,11 +525,17 @@ pub async fn serve(
     let _registered = Registered { dir: options.registry_dir.clone(), kernel_session };
     tracing::info!(%kernel_session, channel = %options.channel, %endpoint, "session host listening");
 
-    // The engine's screen timing runs on this monotonic clock (spec §5.3).
+    // The engine's timers run on this monotonic clock (spec §5.3).
     let origin = Instant::now();
     let mut engine: Engine<Screen> = Engine::new(kernel_session, options.channel.clone(), VERSION);
+    if let Some(timeout) = options.hello_timeout {
+        engine.set_hello_timeout(timeout);
+    }
+    let integration_dir = options.integration_dir();
     let (output_tx, mut output_rx) = mpsc::channel::<Output>(OUTPUT_CHUNKS);
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<Event>();
+    let (lines_tx, mut lines_rx) = mpsc::channel::<ChannelEvent>(CHANNEL_LINES);
+    let senders = Senders { output: output_tx, events: event_tx, lines: lines_tx };
     let mut kernel: Option<Kernel> = None;
     let mut pending: Option<(Vec<u8>, usize)> = None;
     let mut incoming: Option<mpsc::Receiver<(u64, Incoming)>> = None;
@@ -478,8 +560,10 @@ pub async fn serve(
                 pending = None;
             }
         }
-        act(&mut engine, &mut kernel, kernel_session, &output_tx, &event_tx);
+        act(&mut engine, &mut kernel, kernel_session, integration_dir.as_deref(), &senders);
         engine.tick(origin.elapsed());
+        // Timers may have produced actions (a fallback closes the channel).
+        act(&mut engine, &mut kernel, kernel_session, integration_dir.as_deref(), &senders);
         if let Some(outgoing) = &outgoing {
             while engine.has_message() {
                 let Ok(permit) = outgoing.sender.try_reserve() else { break };
@@ -560,6 +644,16 @@ pub async fn serve(
                 Some(Output::End) | None => {
                     grace.stop();
                     engine.pty_closed(now());
+                }
+            },
+            Some(line) = lines_rx.recv() => match line {
+                ChannelEvent::Line(_, line) => engine.channel_line(line),
+                ChannelEvent::Closed(generation) => {
+                    // Only the newest channel's end counts: the first one of a kernel that
+                    // moved to a second one ends by design (K-0 `rebind`).
+                    if kernel.as_ref().and_then(Kernel::channel_generation) == Some(generation) {
+                        engine.channel_closed();
+                    }
                 }
             },
             Some(event) = event_rx.recv() => match event {

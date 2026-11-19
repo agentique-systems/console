@@ -22,9 +22,17 @@
 # Cmdlets are called by their module-qualified names, so that a user's function or alias of
 # the same name is not called.
 #
-# History: the input loop adds every run to PowerShell's own history (Get-History). PSReadLine's
-# history (its file, which other terminals read) is not updated: PSReadLine builds its history
-# only inside its own ReadLine, which never runs here, and its AddToHistory then fails.
+# History: the input loop adds every run to PowerShell's own history (Get-History). PSReadLine,
+# when it is loaded, keeps the history file that other terminals read (spec 3.3). It builds its
+# history only inside its own ReadLine, which the kernel replaces, and until that has run once
+# its AddToHistory fails. So the kernel adds each run through AddToHistory once that works, and
+# otherwise appends it to PSReadLine's history file as PSReadLine would: its file format, its
+# file lock (a named mutex), and its settings (save style, the handler that keeps sensitive
+# lines in memory only, no duplicates).
+#
+# When the channel ends (the host gave up waiting for the kernel and the session runs at Raw
+# level, spec 4.2), the kernel gives the terminal back to PowerShell: its own read step
+# (PSReadLine's, if it was loaded) and the user's prompt.
 #
 # Rules for this file (checked by tests): ASCII only, no double-quote character, comments only
 # on lines of their own (they are removed before the text goes on the command line), and none
@@ -79,9 +87,11 @@
         Shell       = $shell
         Version     = $PSVersionTable.PSVersion.ToString()
         UserPrompt  = $function:prompt
+        UserRead    = $function:PSConsoleHostReadLine
         OurPrompt   = $null
         OurReadLine = $null
         MaxLine     = 1048576
+        LastSaved   = $null
     }
 
     # Spec 5.8 item 4: the console's input and output code pages are UTF-8. The page belongs to
@@ -96,10 +106,82 @@
         } catch { }
     }
 
-    # One line to the host.
+    # One line to the host. A channel the host has closed takes nothing; the read that follows
+    # finds its end.
     $k.Send = {
         param([string]$Line)
-        $global:__ConsoleKernel.Writer.WriteLine($Line)
+        try { $global:__ConsoleKernel.Writer.WriteLine($Line) } catch { }
+    }
+
+    # Adds a line to PSReadLine's history (see History at the top), if PSReadLine is loaded.
+    $k.ReadLineHistory = {
+        param([string]$Text)
+        $st = $global:__ConsoleKernel
+        if (-not ('Microsoft.PowerShell.PSConsoleReadLine' -as [type])) { return }
+        $lf = [string][char]10
+        $line = $Text.Replace([string][char]13 + $lf, $lf)
+        try {
+            [void][Microsoft.PowerShell.PSConsoleReadLine]::GetHistoryItems()
+            [Microsoft.PowerShell.PSConsoleReadLine]::AddToHistory($line)
+            return
+        } catch { }
+        try {
+            $o = PSReadLine\Get-PSReadLineOption
+            if ([string]$o.HistorySaveStyle -cne 'SaveIncrementally') { return }
+            if ([string]::IsNullOrWhiteSpace($line)) { return }
+            if ($o.HistoryNoDuplicates -and $line -ceq $st.LastSaved) { return }
+            $option = 'MemoryAndFile'
+            if ($o.AddToHistoryHandler) {
+                $answer = $o.AddToHistoryHandler.Invoke($line)
+                if ($answer -is [bool]) {
+                    if (-not $answer) { $option = 'SkipAdding' }
+                } else {
+                    $option = [string]$answer
+                }
+            }
+            if ($option -cne 'MemoryAndFile') { return }
+            $path = [string]$o.HistorySavePath
+            # PSReadLine's lock: a mutex named after the FNV-1a hash of the path (lower case on
+            # Windows), each character hashed as its low byte, then its high byte.
+            $key = $path
+            if ([System.IO.Path]::DirectorySeparatorChar -eq [char]92) { $key = $path.ToLower() }
+            $prime = [uint64]16777619
+            $span = [uint64]4294967296
+            $hash = [uint64]2166136261
+            foreach ($c in $key.ToCharArray()) {
+                $hash = (($hash -bxor [uint64]([int]$c -band 255)) * $prime) % $span
+                $hash = (($hash -bxor [uint64]([int]$c -shr 8)) * $prime) % $span
+            }
+            $mutex = [System.Threading.Mutex]::new($false, 'PSReadLineHistoryFile_' + [string]$hash)
+            try {
+                $owned = $false
+                try { $owned = $mutex.WaitOne(100) } catch [System.Threading.AbandonedMutexException] { $owned = $true }
+                if ($owned) {
+                    try {
+                        $dir = [System.IO.Path]::GetDirectoryName($path)
+                        if ($dir) { [void][System.IO.Directory]::CreateDirectory($dir) }
+                        $entry = $line.Replace($lf, [string][char]96 + $lf) + [System.Environment]::NewLine
+                        [System.IO.File]::AppendAllText($path, $entry)
+                        $st.LastSaved = $line
+                    } finally { $mutex.ReleaseMutex() }
+                }
+            } finally { $mutex.Dispose() }
+        } catch { }
+    }
+
+    # Gives the terminal back to PowerShell when the channel has ended (see the top).
+    $k.Release = {
+        $st = $global:__ConsoleKernel
+        try { [Console]::TreatControlCAsInput = $false } catch { }
+        if ($st.UserRead) {
+            Microsoft.PowerShell.Management\Set-Item -Path function:global:PSConsoleHostReadLine -Value $st.UserRead
+        } else {
+            Microsoft.PowerShell.Management\Remove-Item -Path function:global:PSConsoleHostReadLine
+        }
+        Microsoft.PowerShell.Management\Set-Item -Path function:global:prompt -Value $st.UserPrompt
+        try { $st.Reader.Dispose() } catch { }
+        try { $st.Writer.Dispose() } catch { }
+        Microsoft.PowerShell.Management\Remove-Item -Path variable:global:__ConsoleKernel
     }
 
     # A text field: '=' and the percent-encoded text, in pieces (Windows PowerShell's
@@ -260,7 +342,10 @@
                         $selfCode = 1
                     }
                 }
-                if ($null -eq $selfCode) { return $text }
+                if ($null -eq $selfCode) {
+                    & $st.ReadLineHistory $text
+                    return $text
+                }
                 [Console]::Write([string](& $st.Finish $null $selfCode))
                 try { [Console]::TreatControlCAsInput = $true } catch { }
                 & $st.Send ('ready ' + (& $st.Enc (& $st.Cwd)))
@@ -315,6 +400,7 @@
                     $now = [DateTime]::Now
                     Microsoft.PowerShell.Core\Add-History -InputObject ([pscustomobject]@{ CommandLine = $text; ExecutionStatus = 'Completed'; StartExecutionTime = $now; EndExecutionTime = $now })
                 } catch { }
+                & $st.ReadLineHistory $text
             } elseif ($f[0] -ceq 'render-prompt' -and $f.Count -ge 2) {
                 $text = ''
                 try {
@@ -353,8 +439,12 @@
         # As at a PSReadLine prompt: Ctrl-C is a key, not a signal, while the kernel is idle.
         try { [Console]::TreatControlCAsInput = $true } catch { }
         $text = & $k.Serve
-        # The channel has ended: the host is gone.
-        if ($null -eq $text) { return 'exit' }
+        # The channel has ended: PowerShell reads the terminal itself from now on (an empty
+        # line runs nothing; then the user's prompt and PowerShell's own read step follow).
+        if ($null -eq $text) {
+            & $k.Release
+            return ''
+        }
         $text
     }.GetNewClosure()
 

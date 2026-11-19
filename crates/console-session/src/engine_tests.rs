@@ -383,14 +383,21 @@ impl World {
     fn run_actions(&mut self) {
         while let Some(action) = self.engine.poll_action() {
             match action {
-                Action::Spawn { .. } => self.engine.spawned(self.at()),
+                Action::Spawn { .. } => self.engine.spawned(self.at(), None),
                 Action::Write { bytes, credit } => {
                     self.written.extend_from_slice(&bytes);
                     if let Some(credit) = credit {
                         self.writes.push_back(credit);
                     }
                 }
-                Action::Resize(_) | Action::Interrupt | Action::Terminate | Action::Kill => {}
+                Action::Resize(_)
+                | Action::Interrupt
+                | Action::Terminate
+                | Action::Kill
+                | Action::Channel(_)
+                | Action::Rebind { .. }
+                | Action::SwitchChannel
+                | Action::CloseChannel => {}
             }
         }
     }
@@ -915,21 +922,38 @@ fn submit_run_repeating_the_raw_run_is_ignored_and_any_other_is_an_error() {
     }
 }
 
+/// Spec §4.2: a Full- or Prompt-level launch the driver could start only without a kernel
+/// channel falls back to Raw level at once (`kernel_hello` says Raw); a second launch is an
+/// error.
 #[test]
-fn a_launch_of_another_level_fails_to_spawn_and_a_second_launch_is_an_error() {
-    let mut world = World::new(Vec::new());
-    world.connect(true, true);
-    let full = LaunchSpec { level: KernelLevel::Full, ..raw_launch() };
-    world
-        .link
-        .command(&HostCommand::Launch { launch: full, size: size(80, 24), raw_run: None })
-        .unwrap();
-    world.pump_daemon();
-    world.settle_until(|world| world.engine.is_done());
-    assert_eq!(world.store.failed, Some(FailureReason::Other));
-    let again =
-        HostCommand::Launch { launch: raw_launch(), size: size(80, 24), raw_run: Some(world.run) };
-    assert!(world.engine.receive(command(&again), 0, world.at()).is_err());
+fn a_launch_without_its_integration_falls_back_to_raw_and_a_second_launch_is_an_error() {
+    for level in [KernelLevel::Full, KernelLevel::Prompt] {
+        let mut world = World::new(Vec::new());
+        world.connect(true, true);
+        let launch = LaunchSpec { level, ..raw_launch() };
+        world
+            .link
+            .command(&HostCommand::Launch { launch, size: size(80, 24), raw_run: None })
+            .unwrap();
+        world.pump_daemon();
+        world.deliver_to_host(usize::MAX);
+        assert_eq!(world.engine.level(), Some(KernelLevel::Raw), "{level:?}");
+        let mut hello = None;
+        while let Some(frame) = world.engine.poll_message() {
+            if let (message, _) = decoded(&frame)
+                && let Some(pb::host_message::Body::KernelHello(kernel)) = message.body
+            {
+                hello = Some(kernel.level);
+            }
+        }
+        assert_eq!(hello, Some(common_pb::KernelLevel::Raw as i32), "{level:?}");
+        let again = HostCommand::Launch {
+            launch: raw_launch(),
+            size: size(80, 24),
+            raw_run: Some(world.run),
+        };
+        assert!(world.engine.receive(command(&again), 0, world.at()).is_err());
+    }
 }
 
 #[test]
@@ -1013,7 +1037,7 @@ fn a_screen_part_with_one_maximal_row_at_maximal_style_density_fits_one_frame() 
         cursor: vt::CursorState::default(),
         modes: vt::Modes::default(),
     };
-    let mut update = convert::screen_update(RunId::new(), size, &source);
+    let mut update = convert::screen_update(RunId::new(), size, &source, None, None);
     update.reset = true;
     update.title = Some("\u{1F600}".repeat(MAX_TITLE_CHARS));
     update.cwd = Some(EnvPath::Host(std::path::PathBuf::from("p".repeat(MAX_PATH_BYTES))));

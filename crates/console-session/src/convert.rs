@@ -12,6 +12,7 @@
 
 use std::borrow::Cow;
 
+use console_domain::env::EnvPath;
 use console_domain::ids::RunId;
 use console_domain::kernel::TerminalSize;
 use console_domain::limits::MAX_TEXT_BYTES;
@@ -283,9 +284,16 @@ fn cursor_shape(shape: vt::CursorShape) -> CursorShape {
 
 /// A change of the emulator's screen as a live-screen update of `run` (spec §7.4 kind 3). A
 /// full update becomes a reset that leaves blank rows out. `size` is the terminal size in
-/// effect; the emulator never has another one.
+/// effect; the emulator never has another one. `title` and `cwd` are the live cell's title and
+/// reported directory when they changed (spec §5.6; already sanitized and validated, `osc`).
 #[must_use]
-pub fn screen_update(run: RunId, size: TerminalSize, update: &vt::ScreenUpdate) -> ScreenUpdate {
+pub fn screen_update(
+    run: RunId,
+    size: TerminalSize,
+    update: &vt::ScreenUpdate,
+    title: Option<String>,
+    cwd: Option<EnvPath>,
+) -> ScreenUpdate {
     let (cols, rows) = (size.cols(), size.rows());
     let cursor = update.cursor;
     ScreenUpdate {
@@ -305,8 +313,8 @@ pub fn screen_update(run: RunId, size: TerminalSize, update: &vt::ScreenUpdate) 
             mouse: mouse(update.modes.mouse_tracking),
             bracketed_paste: update.modes.bracketed_paste,
         },
-        title: None,
-        cwd: None,
+        title,
+        cwd,
         rows: update
             .rows
             .iter()
@@ -445,7 +453,7 @@ mod tests {
             modes: vt::Modes::default(),
         };
         let run = RunId::new();
-        let update = screen_update(run, size, &source);
+        let update = screen_update(run, size, &source, Some("t".into()), None);
         let parts = screen_parts(&update);
         assert!(parts.len() > 3, "{}", parts.len());
         let mut screen = Screen::new(TerminalSize::new(20, 4).unwrap());

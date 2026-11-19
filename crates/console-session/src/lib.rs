@@ -1,15 +1,20 @@
 //! The session engine of a session host (spec §6.3, §14.1 `console-session`).
 //!
 //! Each kernel session runs in a session host process (`apps/console-host`) that owns its
-//! pseudoterminal, its containment, and one emulator instance (spec §5.1, §6.3, D-04). This
-//! crate holds what that process does that is not I/O:
+//! pseudoterminal, its containment, its kernel channel, and one emulator instance (spec §5.1,
+//! §6.3, D-04). This crate holds what that process does that is not I/O:
 //!
-//! * [`engine`] — the [`Engine`]: pseudoterminal bytes in order through the emulator into
-//!   reliable, sequenced output lines held until acknowledged within the 8 MB budget, live
-//!   screens only while watched, input events into bytes, resize, interrupt, terminate, kill,
-//!   and the host half of host protocol 1.0 (handshake, `status`, reliability, credit). Sans
-//!   I/O: the driver feeds it and carries out its [`Action`]s.
+//! * [`engine`] — the [`Engine`]: pseudoterminal bytes in order through the marker scanner and
+//!   the emulator into reliable, sequenced output lines of their stream (a run, the start-up
+//!   output, or a burst of background output, spec §4.5) held until acknowledged within the
+//!   8 MB budget; the host's side of the kernel channel of a Full-level kernel (start, hello,
+//!   runs and their verified markers, fallback to Raw level, spec §4.2–§4.4); live screens of
+//!   the running run only while watched, with its title and directory; input events into
+//!   bytes; resize, interrupt, terminate, kill; and the host half of host protocol 1.0
+//!   (handshake, `status`, reliability, credit). Sans I/O: the driver feeds it and carries out
+//!   its [`Action`]s.
 //! * [`convert`] — the emulator's lines and screens in the domain's types.
+//! * [`osc`] — titles and working directories that programs report (OSC 0/2/7/9;9).
 //! * [`input`] — committed text and pastes into bytes (the key encoder joins in M1).
 //!
 //! The emulator library is chosen by `console-terminal`'s features (spec §5.7); the engine is
@@ -19,5 +24,6 @@
 pub mod convert;
 pub mod engine;
 pub mod input;
+pub mod osc;
 
-pub use engine::{Action, Engine, Frame, KernelPhase, ProtocolError, WriteCredit};
+pub use engine::{Action, Engine, Frame, KernelChannel, KernelPhase, ProtocolError, WriteCredit};
