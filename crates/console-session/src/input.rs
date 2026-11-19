@@ -378,9 +378,16 @@ mod tests {
         let mut host = Host::start(b"\x1b[1t\x1b[c\x1b[?1004h\x1b[?9001h");
         assert!(!host.written.is_empty(), "the console host's DA1 query is answered");
         // E1 `input-keys` cases (docs/progress/spikes/E1.md §5).
+        // AltGr: its own key events (left Control, right Alt) around the key.
         let altgr_q = key(Key::Char('q'), Modifiers::ALT_GRAPH, "@");
-        assert_eq!(host.send(altgr_q.clone()), b"\x1b[81;16;64;1;9;1_");
-        assert_eq!(host.send(release(altgr_q)), b"\x1b[81;16;64;0;9;1_");
+        assert_eq!(
+            host.send(altgr_q.clone()),
+            b"\x1b[17;29;0;1;8;1_\x1b[18;56;0;1;265;1_\x1b[81;16;64;1;9;1_"
+        );
+        assert_eq!(
+            host.send(release(altgr_q)),
+            b"\x1b[81;16;64;0;9;1_\x1b[18;56;0;0;0;1_\x1b[17;29;0;0;0;1_"
+        );
         let ctrl_space = key(Key::Char(' '), Modifiers::CTRL_LEFT, "");
         assert_eq!(host.send(ctrl_space), b"\x1b[32;57;32;1;8;1_");
         let e_acute = InputEvent::Key(KeyEvent {

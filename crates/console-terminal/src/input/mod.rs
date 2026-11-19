@@ -99,9 +99,11 @@
 //!     key's text, or with Control the control character Windows produces (letters and
 //!     `[ \ ]`; Space stays a space). `Cs` carries the modifier sides, AltGr as left Control
 //!     plus right Alt, the lock states, and `ENHANCED_KEY` for the keys Windows marks.
-//!     Modifier keys are not keys of their own in the contract, so no records are sent for
-//!     them. A key the record cannot describe (Super held, no virtual key and no character, or
-//!     text of more than one UTF-16 unit) falls through to the next mode.
+//!     Modifier keys are not keys of their own in the contract; the console host takes
+//!     Shift, Control, and Alt from the key's state, but recognizes AltGr only from its own
+//!     key events, so a key with AltGr is wrapped in left-Control and right-Alt records, as
+//!     Windows delivers it. A key the record cannot describe (Super held, no virtual key and
+//!     no character, or text of more than one UTF-16 unit) falls through to the next mode.
 //!
 //! **Paste**
 //! 14. Every C0 and C1 control and DEL is removed from pasted text except tab and line breaks;

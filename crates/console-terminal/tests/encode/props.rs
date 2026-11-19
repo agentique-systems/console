@@ -252,12 +252,21 @@ fn encode(event: &KeyEvent, modes: &Modes) -> Option<Vec<u8>> {
 }
 
 /// The six fields of a win32-input-mode record, if `out` is one.
-fn record_fields(out: &[u8]) -> Option<Vec<u32>> {
+fn record_fields(out: &[u8]) -> Option<Vec<Vec<u32>>> {
     let text = std::str::from_utf8(out).ok()?;
     let body = text.strip_prefix("\x1b[")?.strip_suffix('_')?;
-    let fields: Vec<u32> =
-        body.split(';').map(|field| field.parse().ok()).collect::<Option<_>>()?;
-    (fields.len() == 6).then_some(fields)
+    body.split("_\x1b[")
+        .map(|record| {
+            let fields: Vec<u32> =
+                record.split(';').map(|field| field.parse().ok()).collect::<Option<_>>()?;
+            (fields.len() == 6).then_some(fields)
+        })
+        .collect()
+}
+
+/// Whether `fields` is a record of AltGr's own key events: left Control or right Alt.
+fn is_altgr_key(fields: &[u32]) -> bool {
+    matches!((fields[0], fields[1], fields[2]), (0x11, 0x1D, 0) | (0x12, 0x38, 0))
 }
 
 /// Whether a program pushed kitty flags that change key encoding.
@@ -298,7 +307,11 @@ proptest! {
         }
         if let Some(out) = out {
             match record_fields(&out) {
-                Some(fields) if win32 => prop_assert_eq!(fields[3], 0, "{}", show(&out)),
+                Some(records) if win32 => {
+                    for fields in records {
+                        prop_assert_eq!(fields[3], 0, "{}", show(&out));
+                    }
+                }
                 _ => {
                     let text = String::from_utf8(out).unwrap();
                     prop_assert!(kitty_events, "{:?}", text);
@@ -322,9 +335,10 @@ proptest! {
         prop_assert_eq!(encode(&press, &modes), encode(&repeat, &modes));
     }
 
-    /// Under win32-input-mode (and no kitty flags pushed) a key is one well-formed record:
-    /// `Kd` from the action, a repeat count of 1, only defined state bits; or, when no record
-    /// can describe it, the encoding without the mode.
+    /// Under win32-input-mode (and no kitty flags pushed) a key is one well-formed record, or
+    /// with AltGr three on a press or release (AltGr's own key events around the key): `Kd`
+    /// from the action, a repeat count of 1, only defined state bits; or, when no record can
+    /// describe it, the encoding without the mode.
     #[test]
     fn win32_records_are_well_formed(event in key_event(), modes in modes()) {
         let modes = Modes { win32_input: true, kitty_keyboard: 0, ..modes };
@@ -334,11 +348,18 @@ proptest! {
             return Ok(());
         };
         match record_fields(&out) {
-            Some(fields) => {
-                prop_assert_eq!(fields[3], u32::from(event.action != KeyAction::Release));
-                prop_assert_eq!(fields[5], 1);
-                prop_assert_eq!(fields[4] & !0x1BF, 0, "undefined state bits in {}", show(&out));
-                prop_assert!(fields[0] <= 0xFF && fields[2] <= 0xFFFF && fields[1] <= 0x7F);
+            Some(records) => {
+                let altgr = event.modifiers.contains(Modifiers::ALT_GRAPH);
+                let expected = if altgr && event.action != KeyAction::Repeat { 3 } else { 1 };
+                prop_assert_eq!(records.len(), expected, "{}", show(&out));
+                for fields in &records {
+                    prop_assert_eq!(fields[3], u32::from(event.action != KeyAction::Release));
+                    prop_assert_eq!(fields[5], 1);
+                    prop_assert_eq!(fields[4] & !0x1BF, 0, "undefined state bits in {}", show(&out));
+                    prop_assert!(fields[0] <= 0xFF && fields[2] <= 0xFFFF && fields[1] <= 0x7F);
+                }
+                let key_records = records.iter().filter(|fields| !is_altgr_key(fields)).count();
+                prop_assert_eq!(key_records, 1, "{}", show(&out));
                 prop_assert!(!event.modifiers.contains(Modifiers::SUPER_LEFT));
                 prop_assert!(!event.modifiers.contains(Modifiers::SUPER_RIGHT));
             }
@@ -387,8 +408,11 @@ proptest! {
             let bits = if modifier.is_empty() { 0 } else { modifier.parse::<u32>().unwrap() - 1 };
             prop_assert_eq!(bits & 0b110, 0, "Control or Alt encoded in {:?}", out);
         } else if modes.win32_input && !kitty_claims(&modes) && single_unit {
-            // A record carrying the text and AltGr as left Control plus right Alt.
-            let fields = record_fields(out.as_bytes()).unwrap();
+            // A record carrying the text and AltGr as left Control plus right Alt, after the
+            // records of AltGr's own keys on a press.
+            let records = record_fields(out.as_bytes()).unwrap();
+            let fields = records.last().unwrap();
+            prop_assert_eq!(records.len(), if action == KeyAction::Press { 3 } else { 1 });
             prop_assert_eq!(fields[2], u32::from(text.encode_utf16().next().unwrap()));
             prop_assert_eq!(fields[4] & 0x0F, 0x09);
         } else {

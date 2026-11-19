@@ -19,11 +19,7 @@ pub fn encode_key(event: &KeyEvent, modes: &Modes, out: &mut Vec<u8>) -> bool {
     };
     let flags = modes.kitty_keyboard;
     let kitty_claims = flags & (DISAMBIGUATE | REPORT_ALL_KEYS) != 0;
-    if modes.win32_input
-        && !kitty_claims
-        && let Some(record) = win32::record(&resolved)
-    {
-        record.write(out);
+    if modes.win32_input && !kitty_claims && win32::encode(&resolved, out) {
         return true;
     }
     // AltGr text is plain text unless the program asked for all keys with their text: without

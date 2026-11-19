@@ -174,8 +174,8 @@ mod conpty {
     use super::*;
 
     /// The records a console-API reader sees for the E1 keys: the key down and up, exactly as
-    /// the E1 suite sent them as a terminal in win32-input-mode would (without the modifier
-    /// keys' own records, which are not keys of the contract).
+    /// the E1 suite sent them as a terminal in win32-input-mode would (without the records of
+    /// Shift, Control, and Alt, which are not keys of the contract; AltGr's are added).
     fn e1_records() -> Vec<(&'static str, &'static str)> {
         vec![
             ("a", "vk=65 sc=30 uc=97 cs=0x0"),
@@ -234,7 +234,15 @@ mod conpty {
             assert_eq!(name, record_name);
             let from = keyboard.len();
             let sent = keyboard.tap(&key);
-            let expected = vec![format!("KEY d=1 {fields} rc=1"), format!("KEY d=0 {fields} rc=1")];
+            let mut expected =
+                vec![format!("KEY d=1 {fields} rc=1"), format!("KEY d=0 {fields} rc=1")];
+            if key.modifiers.contains(Modifiers::ALT_GRAPH) {
+                // AltGr's own key events around the key, as E1 sent them.
+                expected.insert(0, "KEY d=1 vk=18 sc=56 uc=0 cs=0x109 rc=1".to_owned());
+                expected.insert(0, "KEY d=1 vk=17 sc=29 uc=0 cs=0x8 rc=1".to_owned());
+                expected.push("KEY d=0 vk=18 sc=56 uc=0 cs=0x0 rc=1".to_owned());
+                expected.push("KEY d=0 vk=17 sc=29 uc=0 cs=0x0 rc=1".to_owned());
+            }
             let seen = keyboard.wait_reports(from, "KEY ", expected.len());
             if seen != expected {
                 failures.push(format!(

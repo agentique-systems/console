@@ -55,7 +55,7 @@ pub(crate) struct Record {
 impl Record {
     /// Writes the record with all six parameters, as in the specification's first examples
     /// (`^[[17;29;0;1;8;1_`). The repeat count is 1: every repeat is a record of its own.
-    pub(crate) fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut Vec<u8>) {
         let fields = [
             u32::from(self.vk),
             u32::from(self.scan),
@@ -75,10 +75,62 @@ impl Record {
     }
 }
 
+/// `VK_CONTROL` and `VK_MENU` with the scan codes of left Control and (right) Alt.
+const LEFT_CTRL_KEY: (u16, u16) = (0x11, 0x1D);
+const RIGHT_ALT_KEY: (u16, u16) = (0x12, 0x38);
+
+/// Writes the records of `r` and returns true, or returns false and writes nothing when no
+/// record can describe it ([`record`]).
+///
+/// A key with AltGr is wrapped in the key events of AltGr itself, as Windows delivers them and
+/// a terminal in win32-input-mode sends them: left Control and right Alt (enhanced) go down
+/// before the key's press, and come up after its release (E1 `input-keys`, the AltGr case).
+/// The console host recognizes AltGr only from those events: with Control and Alt in the
+/// state alone, it gives a program reading VT input Control plus the character (measured
+/// through the pinned ConPTY). A repeat is the key alone. Other modifiers need no records of
+/// their own: the console host takes them from the key's state.
+pub(crate) fn encode(r: &Resolved<'_>, out: &mut Vec<u8>) -> bool {
+    use state::{ENHANCED_KEY, LEFT_CTRL_PRESSED, RIGHT_ALT_PRESSED};
+    let Some(key) = record(r) else {
+        return false;
+    };
+    if !r.modifiers.contains(Modifiers::ALT_GRAPH) {
+        key.write(out);
+        return true;
+    }
+    // The state of everything held besides AltGr (its own Control and Alt bits removed).
+    let altgr_bits =
+        Modifiers::ALT_GRAPH.bits() | Modifiers::CTRL_LEFT.bits() | Modifiers::ALT_RIGHT.bits();
+    let others = Modifiers::from_bits(r.modifiers.bits() & !altgr_bits).unwrap_or_default();
+    let others = control_key_state(others, false);
+    let modifier = |(vk, scan): (u16, u16), down: bool, state: u32| Record {
+        vk,
+        scan,
+        unicode: 0,
+        down,
+        state,
+    };
+    match r.kind {
+        KeyAction::Press => {
+            modifier(LEFT_CTRL_KEY, true, others | LEFT_CTRL_PRESSED).write(out);
+            let alt_state = others | LEFT_CTRL_PRESSED | RIGHT_ALT_PRESSED | ENHANCED_KEY;
+            modifier(RIGHT_ALT_KEY, true, alt_state).write(out);
+            key.write(out);
+        }
+        KeyAction::Repeat => key.write(out),
+        KeyAction::Release => {
+            key.write(out);
+            modifier(RIGHT_ALT_KEY, false, others).write(out);
+            modifier(LEFT_CTRL_KEY, false, others).write(out);
+        }
+    }
+    true
+}
+
 /// The record for `r`, or `None` when a record cannot describe the event: Super is held (a
 /// `KEY_EVENT_RECORD` has no flag for it), the key has neither a virtual key nor a character,
 /// or its text is more than one UTF-16 unit.
-pub(crate) fn record(r: &Resolved<'_>) -> Option<Record> {
+fn record(r: &Resolved<'_>) -> Option<Record> {
     if r.mods.meta {
         return None;
     }

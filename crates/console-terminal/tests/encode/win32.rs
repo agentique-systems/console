@@ -86,7 +86,6 @@ fn the_e1_input_keys_records() {
         ("Ctrl+Space", press(SPACE, C), "32;57;32;1;8"),
         ("Alt+a", ch('a', A).with_physical(0x04), "65;30;97;1;2"),
         ("Ctrl+a", ch('a', C).with_physical(0x04), "65;30;1;1;8"),
-        ("AltGr+q (German @)", ch('q', ALTGR).with_text("@").with_physical(0x14), "81;16;64;1;9"),
         ("é (French layout)", ch('é', NONE).with_text("é").with_physical(0x1F), "50;3;233;1;0"),
     ];
     for (name, event, fields) in cases {
@@ -98,6 +97,17 @@ fn the_e1_input_keys_records() {
         up[3] = "0";
         check_str(&release(event), &modes, &format!("\x1b[{};1_", up.join(";")));
     }
+    // AltGr+q (German @): the six records E1 sent, left Control and right Alt (enhanced)
+    // around the key, which carries both in its state.
+    let altgr_q = ch('q', ALTGR).with_text("@").with_physical(0x14);
+    check_str(&altgr_q, &modes, "\x1b[17;29;0;1;8;1_\x1b[18;56;0;1;265;1_\x1b[81;16;64;1;9;1_");
+    check_str(
+        &release(altgr_q.clone()),
+        &modes,
+        "\x1b[81;16;64;0;9;1_\x1b[18;56;0;0;0;1_\x1b[17;29;0;0;0;1_",
+    );
+    // A repeat is the key alone.
+    check_str(&repeat(altgr_q), &modes, "\x1b[81;16;64;1;9;1_");
 }
 
 #[test]

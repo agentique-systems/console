@@ -71,19 +71,32 @@ fn alt_gr_text_is_sent_as_text_only() {
 fn alt_gr_under_win32_input_mode_is_a_record_of_the_users_key() {
     // ADR-105: plain text reaches console programs as the key of the console host's layout;
     // the record carries the user's key, the text, and AltGr as left Control plus right Alt
-    // (`KEY_EVENT_RECORD`, `dwControlKeyState` 0x0008 | 0x0001).
+    // (`KEY_EVENT_RECORD`, `dwControlKeyState` 0x0008 | 0x0001), between the key events of
+    // AltGr itself: left Control (VK 0x11, scan code 0x1d) and right Alt (VK 0x12, scan code
+    // 0x38, enhanced).
     let modes = Modes { win32_input: true, ..Modes::default() };
+    let ctrl_down = "\x1b[17;29;0;1;8;1_";
+    let alt_down = "\x1b[18;56;0;1;265;1_";
+    let alt_up = "\x1b[18;56;0;0;0;1_";
+    let ctrl_up = "\x1b[17;29;0;0;0;1_";
     for with_ctrl_alt in [false, true] {
         for (base, text, usage, vk, sc) in samples() {
             let unit = text.encode_utf16().next().unwrap();
             let event = alt_gr(base, text, NONE, with_ctrl_alt).with_physical(usage);
-            check_str(&event, &modes, &format!("\x1b[{vk};{sc};{unit};1;9;1_"));
+            let key_down = format!("\x1b[{vk};{sc};{unit};1;9;1_");
+            check_str(&event, &modes, &format!("{ctrl_down}{alt_down}{key_down}"));
+            let repeat = event.clone().with_kind(KeyAction::Repeat);
+            check_str(&repeat, &modes, &key_down);
             let up = event.with_kind(KeyAction::Release);
-            check_str(&up, &modes, &format!("\x1b[{vk};{sc};{unit};0;9;1_"));
+            let key_up = format!("\x1b[{vk};{sc};{unit};0;9;1_");
+            check_str(&up, &modes, &format!("{key_up}{alt_up}{ctrl_up}"));
         }
-        // AltGr+Shift adds Shift.
+        // AltGr+Shift adds Shift to every record.
         let shifted = alt_gr('a', "Ą", S, with_ctrl_alt).with_physical(0x04);
-        check_str(&shifted, &modes, "\x1b[65;30;260;1;25;1_");
+        let expected = "\x1b[17;29;0;1;24;1_\x1b[18;56;0;1;281;1_\x1b[65;30;260;1;25;1_".to_owned();
+        check_str(&shifted, &modes, &expected);
+        let up = shifted.with_kind(KeyAction::Release);
+        check_str(&up, &modes, "\x1b[65;30;260;0;25;1_\x1b[18;56;0;0;16;1_\x1b[17;29;0;0;16;1_");
     }
     // Text beyond one UTF-16 unit cannot be a record: it is sent as text.
     check_str(&alt_gr('e', "𝄞", NONE, false), &modes, "𝄞");
