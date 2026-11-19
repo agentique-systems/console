@@ -42,7 +42,9 @@
 
 pub mod blocks;
 pub mod daemon;
+pub mod editor;
 pub mod input;
+pub mod keys;
 mod root;
 pub mod terminal;
 
