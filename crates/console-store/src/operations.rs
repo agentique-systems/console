@@ -44,7 +44,7 @@ pub(crate) fn remember(tx: &Connection, record: &OperationRecord) -> Result<(), 
             "INSERT INTO operations (id, kind, answer, at_ms) VALUES (?1, ?2, ?3, ?4) \
              ON CONFLICT (id) DO NOTHING",
         )?
-        .execute(params![record.id, record.kind, record.answer, sql_time(record.at)?])?;
+        .execute(params![record.id.as_slice(), record.kind, record.answer, sql_time(record.at)?])?;
     if added == 1 {
         Ok(())
     } else {

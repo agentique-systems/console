@@ -146,39 +146,37 @@ async fn open(
         })
         .await;
     }
-    {
-        let command = HostCommandLine {
-            program: context.program.clone(),
-            channel: context.channel.clone(),
-            kernel_session: kernel,
-            registry_dir: Some(context.registry_dir.clone()),
-            log_file: context.log_dir.join(format!("{kernel}.log")),
-        };
-        if let Err(error) = console_platform::fs::create_private_dir_all(&context.log_dir) {
-            tracing::warn!(kernel_session = %kernel, %error, "no directory for host logs");
+    let command = HostCommandLine {
+        program: context.program.clone(),
+        channel: context.channel.clone(),
+        kernel_session: kernel,
+        registry_dir: Some(context.registry_dir.clone()),
+        log_file: context.log_dir.join(format!("{kernel}.log")),
+    };
+    if let Err(error) = console_platform::fs::create_private_dir_all(&context.log_dir) {
+        tracing::warn!(kernel_session = %kernel, %error, "no directory for host logs");
+        return Err(Some(HostFailure::NotStarted));
+    }
+    let spawned = tokio::task::spawn_blocking(move || spawn_host(&command)).await;
+    match spawned {
+        Ok(Ok(spawned)) => {
+            tracing::info!(kernel_session = %kernel, pid = spawned.pid, "session host started");
+        }
+        Ok(Err(error @ SpawnError::BreakawayRefused { .. })) => {
+            tracing::warn!(
+                kernel_session = %kernel,
+                %error,
+                "the session host cannot be started detached from this daemon's job"
+            );
             return Err(Some(HostFailure::NotStarted));
         }
-        let spawned = tokio::task::spawn_blocking(move || spawn_host(&command)).await;
-        match spawned {
-            Ok(Ok(spawned)) => {
-                tracing::info!(kernel_session = %kernel, pid = spawned.pid, "session host started");
-            }
-            Ok(Err(error @ SpawnError::BreakawayRefused { .. })) => {
-                tracing::warn!(
-                    kernel_session = %kernel,
-                    %error,
-                    "the session host cannot be started detached from this daemon's job"
-                );
-                return Err(Some(HostFailure::NotStarted));
-            }
-            Ok(Err(error)) => {
-                tracing::warn!(kernel_session = %kernel, %error, "the session host could not start");
-                return Err(Some(HostFailure::NotStarted));
-            }
-            Err(error) => {
-                tracing::warn!(kernel_session = %kernel, %error, "starting the session host failed");
-                return Err(Some(HostFailure::NotStarted));
-            }
+        Ok(Err(error)) => {
+            tracing::warn!(kernel_session = %kernel, %error, "the session host could not start");
+            return Err(Some(HostFailure::NotStarted));
+        }
+        Err(error) => {
+            tracing::warn!(kernel_session = %kernel, %error, "starting the session host failed");
+            return Err(Some(HostFailure::NotStarted));
         }
     }
     connect_when_listening(kernel, &context.identity, START_WINDOW).await.map_err(|error| {
@@ -203,7 +201,8 @@ async fn reconnect(
             Ok(conn) => return Ok(conn),
             Err(error) => error,
         };
-        let registered = tokio::fs::try_exists(&registration).await.unwrap_or(false);
+        // One look at a local file: not worth a blocking task.
+        let registered = registration.try_exists().unwrap_or(false);
         let waiting = matches!(error, ConnectionError::Timeout(_));
         if !(waiting && registered && Instant::now() < give_up) {
             tracing::warn!(kernel_session = %kernel, %error, registered, "the host is gone");
