@@ -1,0 +1,25 @@
+[package]
+name = "console-document-view"
+description = "GUI-side document model without GPUI: snapshots and deltas, line cache, height index, viewport, collapse (spec §8.2)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+console-domain.workspace = true
+console-protocol.workspace = true
+console-text.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+proptest.workspace = true
+
+[[bench]]
+name = "height_index"
+harness = false
+
+[lints]
+workspace = true

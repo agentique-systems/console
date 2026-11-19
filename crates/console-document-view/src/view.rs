@@ -1,0 +1,961 @@
+//! The per-surface document view: the replica, the height index, the viewports, and the cache
+//! of fetched lines, tied together so that the notebook view only draws (spec §8.2).
+//!
+//! ```text
+//! snapshot pages, deltas ─▶ DocumentModel ─▶ HeightIndex ─▶ Viewport ─▶ Frame
+//!                                                                         ├─ visible cells
+//! fetch_output replies ──▶ LineCache ─▶ rows at the pane's width ◀────────┤  live runs to subscribe
+//!                                                                         └─ line ranges to fetch
+//! ```
+//!
+//! # What a cell shows
+//!
+//! - **Command cell:** its text, then the output of its latest run. Earlier runs are reached
+//!   through the run history, not drawn in the cell (spec §3.6).
+//! - **Output cell** and **startup output:** the output addressed by the cell (spec §7.4).
+//! - Everything else (Markdown, notices) has no output and is laid out by the caller.
+//!
+//! A cell's height is `chrome + rows × row_height`. `chrome` is the caller's per-cell constant
+//! plus one row per line of the cell's own text. Until the output lines are fetched, `rows` is
+//! estimated from the output's line count and longest line ([`CellEstimate::for_output`]);
+//! once every line the cell shows is cached, the rows are counted by wrapping each logical line
+//! at the pane's width with `console-text`, and the height is recorded as measured. A pane that
+//! lays a cell out differently reports its own height with [`DocumentView::set_measured`].
+//!
+//! # Collapse (spec §3.4)
+//!
+//! Output of more than [`ViewConfig::collapse_after_lines`] lines shows only its head and its
+//! tail and one "hidden lines" row between them, until [`DocumentView::set_expanded`] shows all
+//! of it. Search, copy, and export are not affected: they fetch lines themselves.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
+use std::sync::Arc;
+
+use console_domain::document::{Cell, CellKind, Delta, Document, DocumentChange, SystemNotice};
+use console_domain::ids::{CellId, RunId};
+use console_domain::output::{LogicalLine, OutputSize, OutputSource};
+use console_domain::run::RunStatus;
+use console_protocol::client::pb;
+use console_text::{Line, RowSpan};
+
+use crate::cache::{DEFAULT_LINE_CACHE_BYTES, LineCache};
+use crate::collapse::collapsed_lines;
+use crate::height_index::{CellEstimate, HeightIndex, LayoutKey};
+use crate::model::{Applied, DaemonInstance, DocumentModel, SyncError, SyncState};
+use crate::ranges::RangeSet;
+use crate::rows::RowMap;
+use crate::viewport::{ScrollAnchor, Viewport, VisibleRange};
+
+/// Limits of a view; every value is tunable (spec §3.4, §10.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewConfig {
+    /// Budget of the fetched-lines cache in bytes (spec §10.3: 64 MB per window).
+    pub line_cache_bytes: usize,
+    /// Output of more lines than this is collapsed (spec §3.4: 2,000).
+    pub collapse_after_lines: u64,
+    /// Lines shown at the start of a collapsed output.
+    pub collapse_head_lines: u64,
+    /// Lines shown at the end of a collapsed output.
+    pub collapse_tail_lines: u64,
+    /// Lines fetched beyond the visible ones on each side.
+    pub fetch_margin_lines: u64,
+    /// Most lines asked for in one request.
+    pub max_fetch_lines: u32,
+}
+
+impl Default for ViewConfig {
+    fn default() -> Self {
+        Self {
+            line_cache_bytes: DEFAULT_LINE_CACHE_BYTES,
+            collapse_after_lines: 2_000,
+            collapse_head_lines: 50,
+            collapse_tail_lines: 50,
+            fetch_margin_lines: 32,
+            max_fetch_lines: 256,
+        }
+    }
+}
+
+/// What the layout is measured in: the pane's width and the font, in layout units.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Layout {
+    /// Width of the text area in terminal columns.
+    pub width_cols: u32,
+    /// Opaque identifier of the font metrics; measured heights are valid for one value.
+    pub metrics: u64,
+    /// Height of one text row.
+    pub row_height: u64,
+    /// Height of a cell's fixed parts (header, padding), not counting its own text lines.
+    pub cell_chrome: u64,
+}
+
+impl Layout {
+    fn key(&self) -> LayoutKey {
+        LayoutKey { width_cols: self.width_cols, metrics: self.metrics }
+    }
+}
+
+/// Names a viewport (a pane's scroll state) held by a [`DocumentView`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ViewportId(u64);
+
+/// Lines to ask the daemon for (`fetch_output`, spec §7.4 kind 2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineRequest {
+    /// The stream.
+    pub source: OutputSource,
+    /// First line index.
+    pub first_line: u64,
+    /// Most lines to return.
+    pub max_lines: u32,
+}
+
+/// What one pane needs for one frame ([`DocumentView::frame`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frame {
+    /// The cells and rows to lay out.
+    pub visible: VisibleRange,
+    /// Runs that are running in a visible cell: subscribe to their screens (spec §7.4 kind 3).
+    pub live_runs: Vec<RunId>,
+    /// Lines to fetch. Each request is recorded as in flight; the next frame does not repeat
+    /// it until [`DocumentView::receive_lines`] or [`DocumentView::fetch_failed`].
+    pub fetch: Vec<LineRequest>,
+}
+
+/// One row of a cell's output ([`DocumentView::output_rows`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutputRow {
+    /// "Earlier output removed by retention" (spec §10.3).
+    Removed,
+    /// The lines hidden by collapse, with the "show all" control (spec §3.4).
+    Hidden {
+        /// Number of hidden lines.
+        lines: u64,
+    },
+    /// A line that is being fetched; it takes one row until it arrives.
+    Pending,
+    /// A row of a wrapped logical line.
+    Text {
+        /// The whole logical line the row belongs to (shared by its rows).
+        line: Arc<Line>,
+        /// Which part of the line this row is; `line.row(&span)` has its text, styles, links.
+        span: RowSpan,
+    },
+}
+
+/// A cell's output as the view sees it.
+struct Display {
+    source: Option<OutputSource>,
+    size: OutputSize,
+    run: Option<(RunId, RunStatus)>,
+    text_lines: u64,
+}
+
+/// How a cell's output is laid out.
+struct Shape {
+    /// Kept lines: `first_line..lines`.
+    kept: Range<u64>,
+    /// Head and tail as absolute line ranges when collapsed.
+    collapsed: Option<(Range<u64>, Range<u64>)>,
+    /// 1 when a "removed" row precedes the output.
+    notice: u64,
+}
+
+fn display_of(document: &Document, cell: &Cell) -> Display {
+    let from_cell = |output: &console_domain::document::OutputCell| Display {
+        source: Some(OutputSource::Cell(cell.id)),
+        size: output.output,
+        run: None,
+        text_lines: 0,
+    };
+    match &cell.kind {
+        CellKind::Command(command) => {
+            let run = command.runs.last().and_then(|id| document.run(*id));
+            Display {
+                source: run.map(|run| OutputSource::Run(run.id)),
+                size: run.map(|run| run.output).unwrap_or_default(),
+                run: run.map(|run| (run.id, run.status)),
+                text_lines: command.text.lines().count().max(1) as u64,
+            }
+        }
+        CellKind::Markdown { source } => Display {
+            source: None,
+            size: OutputSize::default(),
+            run: None,
+            text_lines: source.lines().count().max(1) as u64,
+        },
+        CellKind::Output(output) => from_cell(output),
+        CellKind::System(SystemNotice::StartupOutput(output)) => from_cell(output),
+        CellKind::System(_) => {
+            Display { source: None, size: OutputSize::default(), run: None, text_lines: 1 }
+        }
+    }
+}
+
+/// The documents, indexes, and caches of one surface, shared by all panes showing it.
+pub struct DocumentView {
+    config: ViewConfig,
+    layout: Layout,
+    model: DocumentModel,
+    index: HeightIndex,
+    cache: LineCache,
+    rows: HashMap<OutputSource, RowMap>,
+    /// Lines below this index were removed (retention); the cache and rows were pruned to it.
+    kept_from: HashMap<OutputSource, u64>,
+    inflight: HashMap<OutputSource, RangeSet>,
+    expanded: HashSet<CellId>,
+    viewports: BTreeMap<ViewportId, Viewport>,
+    next_viewport: u64,
+}
+
+impl DocumentView {
+    /// An empty view.
+    #[must_use]
+    pub fn new(config: ViewConfig, layout: Layout) -> Self {
+        Self {
+            cache: LineCache::new(config.line_cache_bytes),
+            index: HeightIndex::new(layout.row_height, layout.key()),
+            config,
+            layout,
+            model: DocumentModel::new(),
+            rows: HashMap::new(),
+            kept_from: HashMap::new(),
+            inflight: HashMap::new(),
+            expanded: HashSet::new(),
+            viewports: BTreeMap::new(),
+            next_viewport: 0,
+        }
+    }
+
+    // ---- synchronization (spec §7.4 kind 1) ------------------------------------------
+
+    /// The replica and its state.
+    #[must_use]
+    pub fn model(&self) -> &DocumentModel {
+        &self.model
+    }
+
+    /// The synchronization state.
+    #[must_use]
+    pub fn sync_state(&self) -> SyncState {
+        self.model.state()
+    }
+
+    /// The replicated document.
+    #[must_use]
+    pub fn document(&self) -> Option<&Document> {
+        self.model.document()
+    }
+
+    /// Records the daemon instance of the connection. A different instance than before drops
+    /// the document and every cache and returns true: subscribe again.
+    pub fn bind_instance(&mut self, instance: DaemonInstance) -> bool {
+        if !self.model.bind_instance(instance) {
+            return false;
+        }
+        self.cache.clear();
+        self.rows.clear();
+        self.kept_from.clear();
+        self.inflight.clear();
+        self.expanded.clear();
+        self.rebuild_index();
+        true
+    }
+
+    /// Call when sending `subscribe_document`; returns its `resume_after`.
+    pub fn begin_subscribe(&mut self) -> Option<u64> {
+        let resume = self.model.begin_subscribe();
+        if resume.is_none() {
+            self.rebuild_index();
+        }
+        resume
+    }
+
+    /// The daemon's `document_subscribed` answer.
+    pub fn on_subscribed(&mut self, snapshot: bool, seq: u64) {
+        self.model.on_subscribed(snapshot, seq);
+    }
+
+    /// The daemon ended the subscription; the next [`begin_subscribe`](Self::begin_subscribe)
+    /// resumes.
+    pub fn on_unsubscribed(&mut self) {
+        self.model.on_unsubscribed();
+    }
+
+    /// Adds a snapshot page; the last one replaces the document. Returns true then.
+    pub fn push_snapshot_page(
+        &mut self,
+        page: pb::DocumentSnapshotPage,
+    ) -> Result<bool, SyncError> {
+        let result = self.model.push_page(page);
+        if matches!(result, Ok(true) | Err(_)) {
+            self.rebuild_index();
+        }
+        result
+    }
+
+    /// Installs a complete snapshot, replacing the document.
+    pub fn install_snapshot(&mut self, document: Document) {
+        self.model.install(document);
+        self.rebuild_index();
+    }
+
+    /// Applies the next delta of the document and updates the height index and the viewports.
+    ///
+    /// On a gap the document is kept and [`sync_state`](Self::sync_state) is
+    /// [`SyncState::Stale`]; subscribe again with the returned resume point from
+    /// [`begin_subscribe`](Self::begin_subscribe). On any other error the document is dropped.
+    pub fn apply_delta(&mut self, delta: &Delta) -> Result<Applied, SyncError> {
+        // What the delta deletes is gone from the document afterwards: note it now.
+        let mut gone: Vec<OutputSource> = Vec::new();
+        let mut removed_run_cells: Vec<CellId> = Vec::new();
+        if let Some(document) = self.model.document() {
+            for change in &delta.changes {
+                match change {
+                    DocumentChange::CellDeleted(id) => {
+                        if let Some(cell) = document.cell(*id) {
+                            gone.extend(sources_of(cell));
+                        }
+                    }
+                    DocumentChange::RunRemoved(id) => {
+                        if let Some(run) = document.run(*id) {
+                            gone.push(OutputSource::Run(*id));
+                            removed_run_cells.push(run.cell);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let result = self.model.apply(delta);
+        match result {
+            Ok(Applied::Applied) => {
+                for source in gone {
+                    self.forget(source);
+                }
+                self.update_index(delta, &removed_run_cells);
+            }
+            Ok(Applied::Ignored) => {}
+            Err(_) => {
+                if self.model.document().is_none() {
+                    self.rebuild_index();
+                }
+            }
+        }
+        result
+    }
+
+    fn forget(&mut self, source: OutputSource) {
+        self.cache.remove_source(source);
+        self.rows.remove(&source);
+        self.kept_from.remove(&source);
+        self.inflight.remove(&source);
+    }
+
+    // ---- layout ---------------------------------------------------------------------
+
+    /// The current layout.
+    #[must_use]
+    pub fn layout(&self) -> Layout {
+        self.layout
+    }
+
+    /// Changes the width, the font, or the row height (spec §8.2 invalidation keyed by cell
+    /// revision, width, font metrics). Measured heights become estimates again, row counts
+    /// are forgotten, and every estimate follows the new width.
+    pub fn set_layout(&mut self, layout: Layout) {
+        if layout == self.layout {
+            return;
+        }
+        if layout.width_cols != self.layout.width_cols {
+            self.rows.clear();
+        }
+        self.layout = layout;
+        self.index.set_layout(layout.row_height, layout.key());
+        if let Some(document) = self.model.document() {
+            for cell in document.cells() {
+                let estimate = self.estimate(document, cell);
+                if let Some(info) = self.index.info(cell.id) {
+                    self.index.update(cell.id, info.revision, estimate);
+                }
+            }
+        }
+        self.changed();
+    }
+
+    /// Records the height a pane measured for a cell (its own layout of the cell). Ignored
+    /// when `revision` is no longer the cell's revision in the index ([`HeightIndex::index`]
+    /// shows it) or the layout changed since.
+    pub fn set_measured(&mut self, cell: CellId, revision: u64, height: u64) -> bool {
+        let applied = self.index.set_measured(cell, revision, self.layout.key(), height);
+        if applied {
+            self.changed();
+        }
+        applied
+    }
+
+    /// Shows all of a collapsed output, or collapses it again (spec §3.4 "show all").
+    pub fn set_expanded(&mut self, cell: CellId, expanded: bool) {
+        let changed =
+            if expanded { self.expanded.insert(cell) } else { self.expanded.remove(&cell) };
+        if changed {
+            self.refresh(cell);
+            self.changed();
+        }
+    }
+
+    /// True when the cell's output is collapsed right now.
+    #[must_use]
+    pub fn is_collapsed(&self, cell: CellId) -> bool {
+        let Some(document) = self.model.document() else { return false };
+        let Some(cell) = document.cell(cell) else { return false };
+        let display = display_of(document, cell);
+        self.shape(cell.id, &display).collapsed.is_some()
+    }
+
+    // ---- the height index and viewports ----------------------------------------------
+
+    /// The height index over the cells in document order.
+    #[must_use]
+    pub fn index(&self) -> &HeightIndex {
+        &self.index
+    }
+
+    /// Adds a viewport (a pane showing this document).
+    pub fn add_viewport(&mut self, height: u64, anchor: ScrollAnchor, follow: bool) -> ViewportId {
+        self.next_viewport += 1;
+        let id = ViewportId(self.next_viewport);
+        let mut viewport = Viewport::restore(anchor, follow, height);
+        viewport.on_content_changed(&self.index);
+        self.viewports.insert(id, viewport);
+        id
+    }
+
+    /// Removes a viewport.
+    pub fn remove_viewport(&mut self, id: ViewportId) {
+        self.viewports.remove(&id);
+    }
+
+    /// A viewport's scroll state.
+    #[must_use]
+    pub fn viewport(&self, id: ViewportId) -> Option<&Viewport> {
+        self.viewports.get(&id)
+    }
+
+    /// A user scroll by `delta` layout units (negative is up); see [`Viewport::scroll_by`].
+    pub fn scroll_by(&mut self, id: ViewportId, delta: i64) {
+        if let Some(viewport) = self.viewports.get_mut(&id) {
+            viewport.scroll_by(&self.index, delta);
+        }
+    }
+
+    /// Moves a viewport's top edge to an absolute offset; see [`Viewport::scroll_to_offset`].
+    pub fn scroll_to_offset(&mut self, id: ViewportId, top: u64) {
+        if let Some(viewport) = self.viewports.get_mut(&id) {
+            viewport.scroll_to_offset(&self.index, top);
+        }
+    }
+
+    /// Jumps to the end and follows output again; see [`Viewport::scroll_to_end`].
+    pub fn scroll_to_end(&mut self, id: ViewportId) {
+        if let Some(viewport) = self.viewports.get_mut(&id) {
+            viewport.scroll_to_end(&self.index);
+        }
+    }
+
+    /// Scrolls so that `cell` is at the top edge; see [`Viewport::scroll_cell_to_top`].
+    pub fn scroll_cell_to_top(&mut self, id: ViewportId, cell: CellId) -> bool {
+        self.viewports
+            .get_mut(&id)
+            .is_some_and(|viewport| viewport.scroll_cell_to_top(&self.index, cell))
+    }
+
+    /// The pane was resized to `height` layout units.
+    pub fn set_viewport_height(&mut self, id: ViewportId, height: u64) {
+        if let Some(viewport) = self.viewports.get_mut(&id) {
+            viewport.height = height;
+            viewport.on_content_changed(&self.index);
+        }
+    }
+
+    fn changed(&mut self) {
+        for viewport in self.viewports.values_mut() {
+            viewport.on_content_changed(&self.index);
+        }
+    }
+
+    // ---- lines -----------------------------------------------------------------------
+
+    /// The fetched-lines cache.
+    #[must_use]
+    pub fn cache(&self) -> &LineCache {
+        &self.cache
+    }
+
+    /// Stores the lines of a `fetch_output` reply (spec §7.4 kind 2): lines `first_line..` of
+    /// `source`. Lines are immutable, so a copy already cached is simply replaced.
+    pub fn receive_lines(
+        &mut self,
+        source: OutputSource,
+        first_line: u64,
+        lines: Vec<LogicalLine>,
+    ) {
+        let chunk = first_line..first_line.saturating_add(u64::from(self.config.max_fetch_lines));
+        if let Some(inflight) = self.inflight.get_mut(&source) {
+            inflight.remove(&chunk);
+        }
+        let known_from = self.kept_from.get(&source).copied().unwrap_or(0);
+        let skip = usize::try_from(known_from.saturating_sub(first_line)).unwrap_or(usize::MAX);
+        let first = first_line.max(known_from);
+        self.cache.insert_range(source, first, lines.into_iter().skip(skip).collect());
+    }
+
+    /// Stores the lines of an `OutputLines` message. A line that cannot be converted ends the
+    /// batch: the rest is fetched again.
+    pub fn receive_output_lines(&mut self, message: pb::OutputLines) -> bool {
+        let Some(source) = message.source.and_then(|source| OutputSource::try_from(source).ok())
+        else {
+            return false;
+        };
+        let mut lines = Vec::with_capacity(message.lines.len());
+        for line in message.lines {
+            match LogicalLine::try_from(line) {
+                Ok(line) => lines.push(line),
+                Err(_) => break,
+            }
+        }
+        self.receive_lines(source, message.first_line, lines);
+        true
+    }
+
+    /// A `fetch_output` request failed or was dropped: ask again in a later frame.
+    pub fn fetch_failed(&mut self, source: OutputSource, first_line: u64) {
+        let chunk = first_line..first_line.saturating_add(u64::from(self.config.max_fetch_lines));
+        if let Some(inflight) = self.inflight.get_mut(&source) {
+            inflight.remove(&chunk);
+        }
+    }
+
+    // ---- the frame -------------------------------------------------------------------
+
+    /// What `viewport` needs now: the visible cells, the live runs among them, and the line
+    /// ranges to fetch (§7.4: "viewport-sized IPC"). `overdraw` is in layout units.
+    ///
+    /// Lines already cached are counted into rows at the pane's width; a cell whose shown
+    /// lines are all counted gets a measured height, which moves the layout, so the returned
+    /// range is computed after that. O(log n) in the number of cells, plus the visible cells and
+    /// the lines they show.
+    pub fn frame(&mut self, id: ViewportId, overdraw: u64) -> Option<Frame> {
+        let first = self.viewports.get(&id)?.visible(&self.index, overdraw);
+        let mut live_runs = Vec::new();
+        let mut wanted: Vec<(OutputSource, Range<u64>)> = Vec::new();
+        let mut changed = false;
+        if let Some(document) = self.model.document() {
+            for visible in &first.cells {
+                let Some(cell) = document.cell(visible.id) else { continue };
+                let display = display_of(document, cell);
+                if let Some((run, RunStatus::Running)) = display.run {
+                    live_runs.push(run);
+                }
+                let Some(source) = display.source else { continue };
+                let shape = self.shape(cell.id, &display);
+                let chrome = self.chrome(&display);
+                let ranges = self.wanted_lines(source, &shape, chrome, &visible.span);
+                let map = self.rows.entry(source).or_default();
+                for range in &ranges {
+                    map.count(
+                        &self.cache,
+                        source,
+                        shape.kept.start,
+                        range.clone(),
+                        self.layout.width_cols,
+                    );
+                    wanted.push((source, range.clone()));
+                }
+                if let Some(height) = measured_height(map, &shape, &self.layout, chrome) {
+                    let before = self.index.height_of(cell.id);
+                    self.index.set_measured(cell.id, visible.revision, self.layout.key(), height);
+                    changed |= before != self.index.height_of(cell.id);
+                }
+            }
+        }
+        let fetch = self.requests(wanted);
+        let visible = if changed {
+            self.changed();
+            self.viewports.get(&id)?.visible(&self.index, overdraw)
+        } else {
+            first
+        };
+        self.trim_row_maps(&visible);
+        Some(Frame { visible, live_runs, fetch })
+    }
+
+    /// The line ranges a cell's visible part needs.
+    fn wanted_lines(
+        &self,
+        source: OutputSource,
+        shape: &Shape,
+        chrome: u64,
+        span: &Range<u64>,
+    ) -> Vec<Range<u64>> {
+        if let Some((head, tail)) = &shape.collapsed {
+            return vec![head.clone(), tail.clone()];
+        }
+        let row_height = self.layout.row_height.max(1);
+        let from = (span.start.saturating_sub(chrome) / row_height).saturating_sub(shape.notice);
+        let to = span.end.saturating_sub(chrome).div_ceil(row_height).saturating_sub(shape.notice);
+        if to <= from || shape.kept.is_empty() {
+            return Vec::new();
+        }
+        let map = self.rows.get(&source);
+        let line_at = |row: u64| {
+            map.map_or(shape.kept.start + row, |map| map.at_row(shape.kept.start, row).line)
+        };
+        let margin = self.config.fetch_margin_lines;
+        let start = line_at(from).saturating_sub(margin).max(shape.kept.start);
+        let end = line_at(to - 1).saturating_add(1).saturating_add(margin).min(shape.kept.end);
+        if start < end { vec![start..end] } else { Vec::new() }
+    }
+
+    /// Turns wanted ranges into requests for what is neither cached nor in flight, and records
+    /// them as in flight.
+    fn requests(&mut self, wanted: Vec<(OutputSource, Range<u64>)>) -> Vec<LineRequest> {
+        let mut requests = Vec::new();
+        let step = u64::from(self.config.max_fetch_lines.max(1));
+        for (source, range) in wanted {
+            for gap in self.cache.missing(source, range) {
+                let inflight = self.inflight.entry(source).or_default();
+                for part in inflight.gaps(&gap) {
+                    let mut at = part.start;
+                    while at < part.end {
+                        let end = part.end.min(at + step);
+                        requests.push(LineRequest {
+                            source,
+                            first_line: at,
+                            max_lines: u32::try_from(end - at).unwrap_or(u32::MAX),
+                        });
+                        inflight.insert(at..end);
+                        at = end;
+                    }
+                }
+            }
+        }
+        requests
+    }
+
+    /// Row maps are a convenience: drop those of streams that are not on screen once there are
+    /// many, so that they stay bounded (spec §10.3).
+    fn trim_row_maps(&mut self, visible: &VisibleRange) {
+        const KEEP: usize = 32;
+        if self.rows.len() <= KEEP {
+            return;
+        }
+        let Some(document) = self.model.document() else { return };
+        let on_screen: HashSet<OutputSource> = visible
+            .cells
+            .iter()
+            .filter_map(|v| document.cell(v.id))
+            .filter_map(|cell| display_of(document, cell).source)
+            .collect();
+        self.rows.retain(|source, map| on_screen.contains(source) && !map.is_empty());
+    }
+
+    /// The rows `rows` (counted from the first row of the cell's output, below its own text)
+    /// of a cell's output at the current width, in order. Lines that are not cached yet are
+    /// [`OutputRow::Pending`]. Rows past the end are not returned.
+    pub fn output_rows(&mut self, cell: CellId, rows: Range<u64>) -> Vec<OutputRow> {
+        let Some(document) = self.model.document() else { return Vec::new() };
+        let Some(cell) = document.cell(cell) else { return Vec::new() };
+        let display = display_of(document, cell);
+        let Some(source) = display.source else { return Vec::new() };
+        let shape = self.shape(cell.id, &display);
+        let wanted = rows.end.saturating_sub(rows.start);
+        let mut out: Vec<OutputRow> = Vec::new();
+        let mut position = rows.start;
+        if shape.notice == 1 {
+            if position == 0 {
+                out.push(OutputRow::Removed);
+            } else {
+                position -= 1;
+            }
+        }
+        let remaining = |out: &Vec<OutputRow>| wanted.saturating_sub(out.len() as u64);
+        if let Some((head, tail)) = &shape.collapsed {
+            // At most head + tail lines: build them all and slice.
+            let mut all = self.emit(source, head.clone(), 0, u64::MAX);
+            all.push(OutputRow::Hidden { lines: tail.start - head.end });
+            all.extend(self.emit(source, tail.clone(), 0, u64::MAX));
+            let skip = usize::try_from(position).unwrap_or(usize::MAX);
+            let take = usize::try_from(remaining(&out)).unwrap_or(usize::MAX);
+            out.extend(all.into_iter().skip(skip).take(take));
+            return out;
+        }
+        let at =
+            self.rows.get(&source).map_or(RowAtStart::plain(shape.kept.start, position), |map| {
+                let at = map.at_row(shape.kept.start, position);
+                RowAtStart { line: at.line, skip_rows: at.row_in_line }
+            });
+        if at.line < shape.kept.end {
+            let limit = remaining(&out);
+            out.extend(self.emit(source, at.line..shape.kept.end, at.skip_rows, limit));
+        }
+        out
+    }
+
+    /// Emits rows of the segments in `lines`, skipping `skip` rows of the first logical line,
+    /// until `limit` rows or the range ends.
+    fn emit(
+        &mut self,
+        source: OutputSource,
+        lines: Range<u64>,
+        mut skip: u64,
+        limit: u64,
+    ) -> Vec<OutputRow> {
+        let cols = self.layout.width_cols;
+        let mut out = Vec::new();
+        let mut at = lines.start;
+        while at < lines.end && (out.len() as u64) < limit {
+            // The segments of one logical line.
+            let mut segments = Vec::new();
+            let mut end = at;
+            let complete = loop {
+                let Some(segment) = self.cache.get(source, end) else { break false };
+                let continues = segment.continues;
+                segments.push(segment);
+                if !continues {
+                    break true;
+                }
+                end += 1;
+            };
+            if !complete {
+                out.push(OutputRow::Pending);
+                at += 1;
+                skip = 0;
+                continue;
+            }
+            let line = Arc::new(Line::from_segments(segments.iter().map(|s| &**s)));
+            for span in
+                line.wrap(cols).into_iter().skip(usize::try_from(skip).unwrap_or(usize::MAX))
+            {
+                if (out.len() as u64) >= limit {
+                    break;
+                }
+                out.push(OutputRow::Text { line: Arc::clone(&line), span });
+            }
+            skip = 0;
+            at = end + 1;
+        }
+        out
+    }
+
+    // ---- shapes and estimates --------------------------------------------------------
+
+    fn shape(&self, cell: CellId, display: &Display) -> Shape {
+        let kept = display.size.first_line..display.size.lines.max(display.size.first_line);
+        let total = kept.end - kept.start;
+        let collapsed = if self.expanded.contains(&cell) {
+            None
+        } else {
+            collapsed_lines(
+                total,
+                self.config.collapse_after_lines,
+                self.config.collapse_head_lines,
+                self.config.collapse_tail_lines,
+            )
+            .map(|(head, tail)| {
+                (
+                    kept.start + head.start..kept.start + head.end,
+                    kept.start + tail.start..kept.start + tail.end,
+                )
+            })
+        };
+        Shape { kept, collapsed, notice: u64::from(display.size.first_line > 0) }
+    }
+
+    fn chrome(&self, display: &Display) -> u64 {
+        self.layout
+            .cell_chrome
+            .saturating_add(display.text_lines.saturating_mul(self.layout.row_height))
+    }
+
+    fn estimate(&self, document: &Document, cell: &Cell) -> CellEstimate {
+        let display = display_of(document, cell);
+        let shape = self.shape(cell.id, &display);
+        let chrome = self.chrome(&display);
+        let rows = match &shape.collapsed {
+            Some((head, tail)) => {
+                (head.end - head.start) + (tail.end - tail.start) + 1 + shape.notice
+            }
+            None => CellEstimate::for_output(
+                shape.kept.end - shape.kept.start,
+                display.size.longest_line_cells,
+                self.layout.width_cols,
+                0,
+            )
+            .rows
+            .saturating_add(shape.notice),
+        };
+        CellEstimate { rows, chrome }
+    }
+
+    // ---- keeping the index in step with the document -----------------------------------
+
+    /// Re-estimates one cell after its content changed; a new revision discards its measured
+    /// height. Returns false when the cell is not in the index.
+    fn refresh(&mut self, id: CellId) -> bool {
+        let Some(document) = self.model.document() else { return false };
+        let Some(cell) = document.cell(id) else { return true };
+        let estimate = self.estimate(document, cell);
+        let display = display_of(document, cell);
+        let Some(info) = self.index.info(id) else { return false };
+        self.index.update(id, info.revision + 1, estimate);
+        if let Some(source) = display.source {
+            self.prune(source, display.size.first_line);
+        }
+        true
+    }
+
+    /// Drops what the daemon removed from a stream (retention or clear, spec §10.3).
+    fn prune(&mut self, source: OutputSource, first_line: u64) {
+        let known = self.kept_from.get(&source).copied().unwrap_or(0);
+        if first_line > known {
+            self.kept_from.insert(source, first_line);
+            self.cache.remove_below(source, first_line);
+            if let Some(map) = self.rows.get_mut(&source) {
+                map.remove_below(first_line);
+            }
+        }
+    }
+
+    fn rebuild_index(&mut self) {
+        let mut index = HeightIndex::new(self.layout.row_height, self.layout.key());
+        if let Some(document) = self.model.document() {
+            for cell in document.cells() {
+                let estimate = self.estimate(document, cell);
+                // Cell IDs are unique in a document, so the push cannot fail.
+                let _ = index.push(cell.id, cell.revision, estimate);
+            }
+            for cell in document.cells() {
+                if let Some(source) = display_of(document, cell).source {
+                    let first = display_of(document, cell).size.first_line;
+                    let known = self.kept_from.get(&source).copied().unwrap_or(0);
+                    if first > known {
+                        self.kept_from.insert(source, first);
+                        self.cache.remove_below(source, first);
+                        self.rows.remove(&source);
+                    }
+                }
+            }
+            self.expanded.retain(|id| document.cell(*id).is_some());
+        }
+        self.index = index;
+        self.changed();
+    }
+
+    fn update_index(&mut self, delta: &Delta, removed_run_cells: &[CellId]) {
+        let mut consistent = true;
+        for change in &delta.changes {
+            consistent = match change {
+                DocumentChange::CellInserted { after, cell } => self.insert_cell(*after, cell.id),
+                DocumentChange::CellUpdated(cell) => self.refresh(cell.id),
+                DocumentChange::CellMoved { cell, after } => {
+                    self.take_out(*cell);
+                    self.insert_cell(*after, *cell)
+                }
+                DocumentChange::CellDeleted(id) => {
+                    self.take_out(*id);
+                    self.expanded.remove(id);
+                    true
+                }
+                DocumentChange::RunUpdated(run) => self.refresh(run.cell),
+                DocumentChange::RunRemoved(_) => true,
+            };
+            if !consistent {
+                break;
+            }
+        }
+        if consistent {
+            for cell in removed_run_cells {
+                consistent &= self.refresh(*cell);
+            }
+        }
+        if consistent {
+            self.changed();
+        } else {
+            self.rebuild_index();
+        }
+    }
+
+    /// Takes a cell out of the index, telling the viewports first.
+    fn take_out(&mut self, id: CellId) {
+        for viewport in self.viewports.values_mut() {
+            viewport.before_remove(&self.index, id);
+        }
+        self.index.remove(id);
+    }
+
+    /// Puts a cell, as the document now has it, into the index after `after`.
+    fn insert_cell(&mut self, after: Option<CellId>, id: CellId) -> bool {
+        let Some(document) = self.model.document() else { return false };
+        // Deleted later in the same delta: nothing to show.
+        let Some(cell) = document.cell(id) else { return true };
+        let at = match after {
+            None => 0,
+            Some(previous) => match self.index.index_of(previous) {
+                Some(position) => position + 1,
+                None => return false,
+            },
+        };
+        let estimate = self.estimate(document, cell);
+        let revision = cell.revision;
+        let source = display_of(document, cell).source;
+        let first_line = display_of(document, cell).size.first_line;
+        if self.index.insert(at, id, revision, estimate).is_err() {
+            return false;
+        }
+        if let Some(source) = source {
+            self.prune(source, first_line);
+        }
+        true
+    }
+}
+
+/// Where the first emitted row of an output starts.
+struct RowAtStart {
+    line: u64,
+    skip_rows: u64,
+}
+
+impl RowAtStart {
+    /// Without counted lines every line takes one row.
+    fn plain(first_kept: u64, row: u64) -> Self {
+        Self { line: first_kept.saturating_add(row), skip_rows: 0 }
+    }
+}
+
+/// The measured height of a cell whose shown lines are all counted.
+fn measured_height(map: &RowMap, shape: &Shape, layout: &Layout, chrome: u64) -> Option<u64> {
+    let rows = match &shape.collapsed {
+        Some((head, tail)) => map.rows(head)?.checked_add(map.rows(tail)?)?.checked_add(1)?,
+        None => map.rows(&shape.kept)?,
+    };
+    Some(rows.saturating_add(shape.notice).saturating_mul(layout.row_height).saturating_add(chrome))
+}
+
+/// The output streams a cell holds.
+fn sources_of(cell: &Cell) -> Vec<OutputSource> {
+    match &cell.kind {
+        CellKind::Command(command) => {
+            command.runs.iter().map(|run| OutputSource::Run(*run)).collect()
+        }
+        CellKind::Output(_) | CellKind::System(SystemNotice::StartupOutput(_)) => {
+            vec![OutputSource::Cell(cell.id)]
+        }
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+#[path = "view_tests.rs"]
+mod tests;
