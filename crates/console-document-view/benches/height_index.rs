@@ -236,7 +236,7 @@ fn bench_operations(c: &mut Criterion) {
                         index.set_measured(cell.id, cell.revision, KEY, height);
                     }
                     laid_out += visible.cells.len() as u64;
-                    black_box(&visible)
+                    black_box(visible.cells.len())
                 });
             });
             println!(

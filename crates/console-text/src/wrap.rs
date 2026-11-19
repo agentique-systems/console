@@ -328,7 +328,7 @@ mod tests {
     fn combining_marks_and_zwj_sequences_stay_in_one_row() {
         let family = "👨\u{200d}👩\u{200d}👧";
         let text = format!("ab{family}c");
-        assert_eq!(texts(&text, 3), ["ab".to_owned(), family.to_owned(), "c".to_owned()]);
+        assert_eq!(texts(&text, 2), ["ab".to_owned(), family.to_owned(), "c".to_owned()]);
         assert_eq!(texts("e\u{301}e\u{301}", 1), ["e\u{301}", "e\u{301}"]);
     }
 
@@ -390,6 +390,7 @@ mod tests {
                 1 => Just("e\u{301}".to_owned()),
                 1 => Just("🙂".to_owned()),
                 1 => Just("👨\u{200d}👩".to_owned()),
+                1 => Just("\u{200b}".to_owned()),
             ],
             0..60,
         )
@@ -408,7 +409,9 @@ mod tests {
                 let slice = &text[row.bytes.clone()];
                 prop_assert_eq!(u64::from(row.cells), crate::text_cells(slice));
                 // Over-wide only when the row is one wide cluster in a one-column wrap.
-                prop_assert!(row.cells <= cols || crate::clusters(slice).count() == 1);
+                prop_assert!(
+                    row.cells <= cols || crate::clusters(slice).filter(|c| c.cells > 0).count() == 1
+                );
                 prop_assert_eq!(row.soft_wrapped, i + 1 < rows.len());
             }
             prop_assert_eq!(next, text.len());

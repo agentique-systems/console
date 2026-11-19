@@ -50,6 +50,10 @@ const CORPUS: &[(&str, &str)] = &[
     ("section sign", "§"),
     // Zero-width characters inside text.
     ("zero width space", "\u{200b}"),
+    ("byte order mark", "\u{feff}"),
+    ("lone combining acute", "\u{301}"),
+    ("lone zero width joiner", "\u{200d}"),
+    ("lone zero width non-joiner", "\u{200c}"),
 ];
 
 fn screen(cols: u16, rows: u16) -> Emulator<DefaultScreen> {

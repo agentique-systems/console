@@ -10,22 +10,41 @@ use unicode_width::UnicodeWidthStr as _;
 pub struct Cluster<'a> {
     /// Byte range of the cluster in the text.
     pub bytes: Range<usize>,
-    /// Number of cells the cluster occupies: 1 or 2 (see [`cluster_cells`]).
+    /// Number of cells the cluster occupies: 0, 1, or 2 (see [`cluster_cells`]).
     pub cells: u16,
     /// The cluster itself.
     pub text: &'a str,
 }
 
-/// Number of cells an extended grapheme cluster occupies: 2 if it is wide, otherwise 1.
+/// Number of cells an extended grapheme cluster occupies: 0, 1, or 2.
 ///
 /// The width comes from the Unicode East Asian Width and emoji-presentation data
 /// (`unicode-width`), measured over the whole cluster: CJK ideographs, emoji, and emoji
-/// sequences joined by ZWJ are wide; a base character with combining marks is as wide as its
-/// base; ambiguous-width characters are narrow. A cluster never takes zero cells, because a
-/// terminal puts one cluster in at least one cell.
+/// sequences joined by ZWJ are wide (2); a base character with combining marks is as wide as
+/// its base; ambiguous-width characters are narrow (1).
+///
+/// A cluster of zero width takes no cell, as in the emulator, unless it starts with a
+/// character that extends a preceding cluster (a combining mark, a joiner): with nothing to
+/// attach to, the emulator puts it in a cell of its own, so it counts 1. A zero-width space
+/// counts 0. Both only matter at the start of a text or after a control character, because
+/// elsewhere such characters are part of the cluster before them.
 #[must_use]
 pub fn cluster_cells(cluster: &str) -> u16 {
-    if cluster.width() >= 2 { 2 } else { 1 }
+    match cluster.width() {
+        0 => u16::from(extends(cluster)),
+        1 => 1,
+        _ => 2,
+    }
+}
+
+/// True when the first character of `cluster` joins the cluster before it: "a" followed by
+/// the character is one grapheme cluster.
+fn extends(cluster: &str) -> bool {
+    let Some(first) = cluster.chars().next() else { return false };
+    let mut probe = String::with_capacity(1 + first.len_utf8());
+    probe.push('a');
+    probe.push(first);
+    probe.graphemes(true).count() == 1
 }
 
 /// Splits `text` into extended grapheme clusters, each with its width. Clusters keep their
@@ -81,9 +100,11 @@ mod tests {
     }
 
     #[test]
-    fn a_lone_zero_width_cluster_takes_a_cell() {
-        assert_eq!(cluster_cells("\u{200b}"), 1);
+    fn a_lone_zero_width_cluster_takes_no_cell_unless_it_extends_one() {
+        assert_eq!(cluster_cells("\u{200b}"), 0);
+        assert_eq!(cluster_cells("\u{feff}"), 0);
         assert_eq!(cluster_cells("\u{301}"), 1);
+        assert_eq!(text_cells("a\u{200b}b"), 2);
     }
 
     #[test]

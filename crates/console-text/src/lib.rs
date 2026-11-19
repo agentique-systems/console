@@ -6,7 +6,7 @@
 //! [`wrap`]). It depends only on `console-domain` (styles and links) and the Unicode tables;
 //! it does no I/O and has no GPUI.
 //!
-//! - A **cluster** is an extended grapheme cluster. It occupies 1 or 2 terminal cells and is
+//! - A **cluster** is an extended grapheme cluster. It occupies 0, 1, or 2 terminal cells and is
 //!   never split across rows.
 //! - A **logical line** is the segments of one output line joined (spec §7.4 "continues"),
 //!   with style runs and link annotations carried through ([`Line::from_segments`]).
