@@ -1063,9 +1063,11 @@ impl Notebook {
                         .collect()
                 })
                 .unwrap_or_default();
+            // A Raw kernel's one run ends with it; queued runs of other kernels are withdrawn.
+            let raw = record.info.level == KernelLevel::Raw;
             for (run, started) in runs {
                 let result = self.change_document(&mut plan, document, |doc| {
-                    if started {
+                    if started || raw {
                         doc.finish_run(run, RunStatus::Interrupted, now.wall, None, false)
                     } else {
                         doc.remove_run(run)

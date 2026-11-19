@@ -856,3 +856,46 @@ fn a_kernel_ended_before_its_launch_ends_without_one() {
     assert_eq!((ended.status, ended.started_at), (RunStatus::Interrupted, None));
     assert_eq!(notebook.live_kernels(), 0);
 }
+
+/// Spec §10.4: a kernel session the store records as live whose host is gone at the daemon's
+/// start is lost: its run ends Interrupted, its queue is withdrawn, its surface says why.
+#[test]
+fn a_live_session_without_its_host_at_start_is_lost() {
+    let (mut notebook, surface, document) = notebook(KernelLevel::Full);
+    let kernel = started(&mut notebook, surface);
+    notebook.host_event(
+        kernel,
+        1,
+        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None },
+        0,
+        at(4),
+    );
+    let (running, _) = submit(&mut notebook, document, "sleep 100");
+    let (queued, _) = submit(&mut notebook, document, "echo never");
+    notebook.host_event(
+        kernel,
+        2,
+        HostEvent::RunStarted { run: running, at: Timestamp(5), cwd: None },
+        0,
+        at(5),
+    );
+    // What a restarted daemon loads: the record as stored, without the state machine.
+    let record = notebook.live(kernel).record();
+    notebook.kernels.remove(&kernel);
+    let plan = notebook.lost_at_start(record, at(9));
+    let doc = notebook.document(document).unwrap();
+    assert_eq!(doc.run(running).unwrap().status, RunStatus::Interrupted);
+    assert!(doc.run(queued).is_none());
+    assert!(doc.cells().iter().any(|c| matches!(c.kind, CellKind::System(SystemNotice::SessionEnded { kernel_session, .. }) if kernel_session == kernel)));
+    let final_record = commits(&plan)
+        .into_iter()
+        .flat_map(|c| c.writes.iter())
+        .find_map(|w| match w {
+            Write::UpdateKernel(r) if r.info.id == kernel => Some(r.clone()),
+            _ => None,
+        })
+        .expect("the record is written");
+    assert_eq!(final_record.info.state, KernelState::Lost(LostReason::HostLost));
+    assert!(final_record.ended_at.is_some());
+    assert_eq!(notebook.live_kernels(), 0);
+}
