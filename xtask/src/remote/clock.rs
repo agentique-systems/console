@@ -20,6 +20,15 @@ pub fn compact(secs: u64) -> String {
     format!("{y:04}{m:02}{d:02}-{hh:02}{mm:02}{ss:02}")
 }
 
+/// A new ID for a run, a bake, or a trial build: UTC time plus 16 random bits, for example
+/// `20261115-190405-a1b2`. The random part keeps two IDs made in the same second apart (they
+/// name bundles, results, and images, which must not collide).
+pub fn new_id() -> String {
+    use std::hash::{BuildHasher as _, Hasher as _};
+    let random = std::collections::hash_map::RandomState::new().build_hasher().finish() & 0xffff;
+    format!("{}-{random:04x}", compact(now()))
+}
+
 /// A short duration: `45s`, `12m`, `1h05m`, `2d03h`.
 pub fn age(secs: u64) -> String {
     match secs {
@@ -133,6 +142,20 @@ mod tests {
         assert_eq!(parse_utc("2026-11-15T20:04:05+01:00"), Some(1_794_769_445));
         assert_eq!(parse_utc("2026-11-15T18:34:05-00:30"), Some(1_794_769_445));
         assert_eq!(parse_utc("2026-11-15T19:04:05.123456+00:00"), Some(1_794_769_445));
+    }
+
+    #[test]
+    fn ids_are_utc_time_then_four_hex_digits_and_differ_within_a_second() {
+        let id = new_id();
+        let bytes = id.as_bytes();
+        assert_eq!(id.len(), "20261115-190405-a1b2".len(), "{id}");
+        assert_eq!((bytes[8], bytes[15]), (b'-', b'-'), "{id}");
+        assert!(id[..8].bytes().chain(id[9..15].bytes()).all(|b| b.is_ascii_digit()), "{id}");
+        assert!(id[16..].bytes().all(|b| b.is_ascii_hexdigit()), "{id}");
+        // Ten IDs made at once: the random part keeps them apart (a collision of all ten in
+        // 16 bits would be a broken generator, not chance).
+        let ids: std::collections::HashSet<String> = (0..10).map(|_| new_id()).collect();
+        assert!(ids.len() > 1, "{ids:?}");
     }
 
     #[test]
