@@ -372,7 +372,7 @@ impl Render for Bench {
                     .border_color(rgb(0x45475a))
                     .child(LiveInput::element(&self.live, screen, cx)),
             )
-            .child(div().flex_grow())
+            .child(div().flex_grow(1.))
             .child(div().px(px(8.)).py(px(4.)).child("Input editor"))
             .child(self.editor.clone())
     }
