@@ -1032,6 +1032,7 @@ dependencies = [
 name = "console-client"
 version = "0.1.0"
 dependencies = [
+ "console-domain",
  "console-platform",
  "console-protocol",
  "tempfile",

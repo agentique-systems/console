@@ -151,7 +151,7 @@ impl DaemonDocument {
                     return Vec::new();
                 }
                 let Some(run) = self.with_status(RunStatus::Queued) else { return Vec::new() };
-                let delta = self.doc.start_run(run, self.started + 1, at, cwd(), true);
+                let delta = self.doc.start_run(run, self.started + 1, at, cwd(), true, 0);
                 if delta.is_ok() {
                     self.started += 1;
                 }

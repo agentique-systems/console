@@ -120,7 +120,7 @@ mod tests {
     }
 
     fn line(text: &str) -> LogicalLine {
-        LogicalLine { text: StyledText::plain(text).unwrap(), cells: 10, continues: false }
+        LogicalLine::segment(StyledText::plain(text).unwrap(), 10, false)
     }
 
     #[test]
