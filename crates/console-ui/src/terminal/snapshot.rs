@@ -40,41 +40,10 @@ pub struct CellAttrs {
     pub hidden: bool,
 }
 
-impl CellAttrs {
-    /// The attributes of a wire bit set (`StyleRun.attrs` in `console/v1/session.proto`):
-    /// 1 bold, 2 italic, 4 underline, 8 strikethrough, 16 inverse, 32 dim, 64 hidden. Bits
-    /// this version does not know are ignored.
-    #[must_use]
-    pub fn from_bits(bits: u32) -> Self {
-        Self {
-            bold: bits & 1 != 0,
-            italic: bits & 2 != 0,
-            underline: bits & 4 != 0,
-            strikethrough: bits & 8 != 0,
-            inverse: bits & 16 != 0,
-            dim: bits & 32 != 0,
-            hidden: bits & 64 != 0,
-        }
-    }
-
-    /// The wire bit set of these attributes; the inverse of [`CellAttrs::from_bits`].
-    #[must_use]
-    pub fn bits(self) -> u32 {
-        u32::from(self.bold)
-            | u32::from(self.italic) << 1
-            | u32::from(self.underline) << 2
-            | u32::from(self.strikethrough) << 3
-            | u32::from(self.inverse) << 4
-            | u32::from(self.dim) << 5
-            | u32::from(self.hidden) << 6
-    }
-}
-
 /// A run of cells that share one style. `cells` is the width in grid columns.
 ///
-/// It carries everything the wire `StyleRun` of `console/v1/session.proto` does, so a run
-/// converts without loss: an absent wire colour is [`CellColor::Default`], and the attribute
-/// bit set is [`CellAttrs::from_bits`].
+/// [`grid_row`](super::grid_row) makes these from the byte-measured style runs of a live-screen
+/// row or an output line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct StyleRun {
     /// Width of the run in grid columns. A wide cluster counts two.
@@ -243,26 +212,6 @@ mod tests {
 
     fn snapshot(rows: Vec<GridRow>) -> GridSnapshot {
         GridSnapshot { cols: 10, rows, cursor: None, revision: 1 }
-    }
-
-    #[test]
-    fn attribute_bits_match_the_wire_contract() {
-        // `StyleRun.attrs` in console/v1/session.proto.
-        let one = |bits: u32| CellAttrs::from_bits(bits);
-        assert_eq!(one(0), CellAttrs::default());
-        assert_eq!(one(1), CellAttrs { bold: true, ..CellAttrs::default() });
-        assert_eq!(one(2), CellAttrs { italic: true, ..CellAttrs::default() });
-        assert_eq!(one(4), CellAttrs { underline: true, ..CellAttrs::default() });
-        assert_eq!(one(8), CellAttrs { strikethrough: true, ..CellAttrs::default() });
-        assert_eq!(one(16), CellAttrs { inverse: true, ..CellAttrs::default() });
-        assert_eq!(one(32), CellAttrs { dim: true, ..CellAttrs::default() });
-        assert_eq!(one(64), CellAttrs { hidden: true, ..CellAttrs::default() });
-        for bits in 0..128 {
-            assert_eq!(CellAttrs::from_bits(bits).bits(), bits, "round trip of {bits:#09b}");
-        }
-        // Bits of a newer protocol version are ignored, not misread.
-        assert_eq!(CellAttrs::from_bits(0xffff_ff80), CellAttrs::default());
-        assert_eq!(CellAttrs::from_bits(128 | 5).bits(), 5);
     }
 
     #[test]

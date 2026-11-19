@@ -1,23 +1,26 @@
-//! The one real-window check of the block chrome (WP M1-11 required test 9; spec §7.5).
+//! The one real-window check of the cell chrome (spec §8.5).
 //!
 //! The headless tests cannot see the accessibility tree: the test platform builds none (see
-//! `root_view.rs`). This file holds a demo view with the six header states, a collapsed-rows
-//! notice and an error block, and one test that shows it in a real window and reads it the way
-//! a screen reader does: through UI Automation, from another process.
+//! `root_view.rs`). This file holds a demo view with the header of every run status, a
+//! collapsed-lines notice and the headings of two system cells, and one test that shows it in a
+//! real window and reads it the way a screen reader does: through UI Automation, from another
+//! process.
 //!
 //! # The machine is in use by a person
 //!
-//! The real run is **off unless asked for** (`docs/progress/wp/COMMON.md`):
+//! The real run is **off unless asked for** (`docs/progress/wp/COMMON.md`), and runs on an EC2
+//! desktop builder, never on a developer's own machine:
 //!
 //! ```text
-//! $env:CONSOLE_BLOCKS_DEMO = '1'
-//! pwsh scripts/cargo-slot.ps1 nextest run -p console-ui -p console --test blocks_demo --no-capture
+//! cargo xtask remote run --os windows --gpui --desktop -- nextest run -p console-ui --test cells_demo --no-capture
 //! ```
+//!
+//! with `CONSOLE_CELLS_DEMO=1` set for the run.
 //!
 //! * The window opens **without the keyboard focus** (`SW_SHOWNOACTIVATE`), and nothing here
 //!   ever activates the application or a window, moves the mouse or sends input.
 //! * The window opens only on a display that is **not the primary one**.
-//!   `CONSOLE_BLOCKS_DEMO_DISPLAY=N` picks the N-th display; if that is the primary display,
+//!   `CONSOLE_CELLS_DEMO_DISPLAY=N` picks the N-th display; if that is the primary display,
 //!   or there is no second display, the run is skipped and says so.
 //! * Nothing is captured: the probe reads the UI Automation tree of this process's own window.
 //! * The probe script runs under the execution policy of the machine, with no policy switch.
@@ -28,13 +31,16 @@
 //! Without the variable the test prints `SKIP` and passes; the demo view itself is still
 //! tested headless below.
 
-use console_domain::{
-    BlockId, BlockLifecycle, CommandMeta, EnvPath, ExecEnv, ExitInfo, Timestamp, Trust,
-};
-use console_ui::blocks::{
-    BlockAction, BlockTheme, CommandHeaderModel, PREVIEW_HEAD_ROWS, PREVIEW_TAIL_ROWS,
-    accessible_label, action_id, collapsed_notice, collapsed_notice_id, collapsed_preview,
-    command_header, error_block, error_block_id, error_content, header_content, header_id,
+use console_domain::env::{EnvPath, ExecEnv};
+use console_domain::ids::{CellId, KernelSessionId, RunId};
+use console_domain::output::OutputSize;
+use console_domain::run::{Run, RunOrigin, RunStatus};
+use console_domain::time::Timestamp;
+use console_ui::cell::{
+    CellAction, CellTheme, CommandHeaderModel, Notice, NoticeModel, PREVIEW_HEAD_LINES,
+    PREVIEW_TAIL_LINES, accessible_label, action_id, cell_notice, collapsed_notice,
+    collapsed_notice_id, collapsed_preview, command_header, header_content, header_id,
+    notice_content, notice_id,
 };
 use gpui::{
     Context, IntoElement, Render, TestAppContext, VisualTestContext, Window, div, prelude::*,
@@ -42,90 +48,106 @@ use gpui::{
 
 /// Title of the demo window; the probe finds the window by it.
 #[cfg(windows)]
-const WINDOW_TITLE: &str = "blocks_demo";
+const WINDOW_TITLE: &str = "cells_demo";
 
-/// The kind and fallback text of the demo's error block (the example of spec §8.2, with a kind
-/// this build does not know).
-const ERROR_KIND: &str = "console.chart";
-const ERROR_TEXT: &str = "parse 12.4\nrender 8.1";
-
-/// A fixed block id, so that the accessibility ids of a run are the same every time.
-fn block(n: u8) -> BlockId {
+/// A fixed cell id, so that the accessibility ids of a run are the same every time.
+fn cell(n: u8) -> CellId {
     let mut bytes = [0u8; 16];
     bytes[6] = 0x70; // UUID version 7
     bytes[8] = 0x80; // RFC 4122 variant
     bytes[15] = n;
-    BlockId::from_bytes(&bytes).expect("a well-formed UUIDv7")
+    CellId::from_bytes(&bytes).expect("a well-formed UUIDv7")
 }
 
-/// The block that the demo's error block stands for.
-fn error_block_of_demo() -> BlockId {
-    block(7)
-}
-
-/// The six header states (spec §4.6): running, succeeded, failed, interrupted, exit unknown,
-/// and unverified. The last one also runs in WSL and is collapsed.
+/// The header states of spec §3.4: queued, running, succeeded, failed, interrupted, exit
+/// unknown, and an unverified run (Prompt level, spec §4.9) in WSL that is collapsed.
 fn demo_models() -> Vec<CommandHeaderModel> {
     let start = 1_700_000_000_000;
-    let base = |n: u8, command: Option<&str>| CommandHeaderModel {
-        block: block(n),
-        meta: CommandMeta {
-            command: command.map(str::to_owned),
-            cwd: None,
-            started_at: Some(Timestamp(start)),
-            ended_at: Some(Timestamp(start + 12_000)),
-            exit: Some(ExitInfo::Code(0)),
-        },
-        lifecycle: BlockLifecycle::Finished,
-        trust: Trust::Verified,
-        exec_env: ExecEnv::Host,
-        now: Timestamp(start + 12_400),
-        collapsed: false,
-        total_rows: 40,
-        command_truncated: false,
+    let base = |n: u8, text: &str, number: u64, status: RunStatus| {
+        let cell = cell(n);
+        CommandHeaderModel {
+            cell,
+            text: text.to_owned(),
+            run: Some(Run {
+                id: RunId::new(),
+                cell,
+                kernel_session: KernelSessionId::new(),
+                execution_number: Some(number),
+                submitted_text: text.to_owned(),
+                origin: RunOrigin::User,
+                verified: true,
+                status,
+                started_at: Some(Timestamp(start)),
+                ended_at: (status != RunStatus::Running).then_some(Timestamp(start + 12_000)),
+                cwd_before: None,
+                cwd_after: None,
+                output: OutputSize { lines: 40, bytes: 400, longest_line_cells: 30, first_line: 0 },
+                interactive: false,
+            }),
+            earlier_runs: 0,
+            exec_env: ExecEnv::Host,
+            now: Timestamp(start + 12_400),
+            collapsed: false,
+            can_run: true,
+        }
     };
 
-    let mut running = base(1, Some("cargo build --workspace"));
-    running.lifecycle = BlockLifecycle::Active;
-    running.meta.ended_at = None;
-    running.meta.exit = None;
+    let mut queued = base(1, "cargo doc", 0, RunStatus::Queued);
+    if let Some(run) = queued.run.as_mut() {
+        *run =
+            Run::queued(run.id, run.cell, run.kernel_session, "cargo doc".into(), RunOrigin::User)
+                .expect("a valid queued run");
+    }
 
-    let mut succeeded = base(2, Some("cargo test"));
-    succeeded.meta.cwd = Some(EnvPath::Host("C:\\src\\console".into()));
+    let running = base(2, "cargo build --workspace", 1, RunStatus::Running);
 
-    let mut failed = base(3, Some("cargo clippy -- -D warnings"));
-    failed.meta.exit = Some(ExitInfo::Code(101));
-    failed.meta.ended_at = Some(Timestamp(start + 185_000));
+    let mut succeeded = base(3, "cargo test", 2, RunStatus::Succeeded);
+    if let Some(run) = succeeded.run.as_mut() {
+        run.cwd_before = Some(EnvPath::Host("C:\\src\\console".into()));
+    }
 
-    let mut interrupted = base(4, Some("sleep 600"));
-    interrupted.lifecycle = BlockLifecycle::Interrupted;
-    interrupted.meta.ended_at = None;
-    interrupted.meta.exit = None;
+    let mut failed = base(4, "cargo clippy -- -D warnings", 3, RunStatus::Failed(101));
+    if let Some(run) = failed.run.as_mut() {
+        run.ended_at = Some(Timestamp(start + 185_000));
+    }
+    failed.earlier_runs = 2;
 
-    // cmd.exe (spec §3.4, §4.2): prompt boundaries only. No command text, exit unknown.
-    let mut unknown = base(5, None);
-    unknown.meta.exit = Some(ExitInfo::Unknown);
+    let interrupted = base(5, "ping -t localhost", 4, RunStatus::Interrupted);
 
-    let mut unverified = base(6, Some("make -j8 all"));
-    unverified.trust = Trust::Unverified;
+    // cmd.exe (spec §3.4, §4.2): exit status unknown.
+    let unknown = base(6, "dir", 5, RunStatus::Unknown);
+
+    let mut unverified = base(7, "make -j8 all", 6, RunStatus::Succeeded);
+    if let Some(run) = unverified.run.as_mut() {
+        run.verified = false;
+        run.cwd_before =
+            Some(EnvPath::Wsl { distro: "Ubuntu".to_owned(), path: "/home/u/app".to_owned() });
+        run.output.lines = 12_000;
+    }
     unverified.exec_env = ExecEnv::Wsl { distro: "Ubuntu".to_owned() };
-    unverified.meta.cwd =
-        Some(EnvPath::Wsl { distro: "Ubuntu".to_owned(), path: "/home/u/app".to_owned() });
     unverified.collapsed = true;
-    unverified.total_rows = 12_000;
 
-    vec![running, succeeded, failed, interrupted, unknown, unverified]
+    vec![queued, running, succeeded, failed, interrupted, unknown, unverified]
 }
 
-/// The demo: the six headers, the notice of the collapsed one, and an error block.
+/// The headings of two system cells (spec §2.3, §4.4 item 7).
+fn demo_notices() -> Vec<NoticeModel> {
+    vec![
+        NoticeModel { cell: cell(8), notice: Notice::StartupOutput, lines: 12, collapsed: true },
+        NoticeModel { cell: cell(9), notice: Notice::KernelRestarted, lines: 0, collapsed: false },
+    ]
+}
+
+/// The demo: the headers, the notice of the collapsed one, and two system cell headings.
 struct DemoView {
     models: Vec<CommandHeaderModel>,
-    theme: BlockTheme,
+    notices: Vec<NoticeModel>,
+    theme: CellTheme,
 }
 
 impl DemoView {
     fn new() -> Self {
-        Self { models: demo_models(), theme: BlockTheme::dark() }
+        Self { models: demo_models(), notices: demo_notices(), theme: CellTheme::dark() }
     }
 }
 
@@ -144,18 +166,27 @@ impl Render for DemoView {
             column = column.child(command_header(model, &self.theme, |_, _, _, _| {}));
             let preview = model
                 .collapsed
-                .then(|| collapsed_preview(model.total_rows, PREVIEW_HEAD_ROWS, PREVIEW_TAIL_ROWS))
+                .then(|| {
+                    collapsed_preview(
+                        0..model.output_lines(),
+                        PREVIEW_HEAD_LINES,
+                        PREVIEW_TAIL_LINES,
+                    )
+                })
                 .flatten();
             if let Some(preview) = preview {
                 column = column.child(collapsed_notice(
-                    model.block,
-                    preview.hidden_rows(),
+                    model.cell,
+                    preview.hidden_lines(),
                     &self.theme,
                     |_, _, _, _| {},
                 ));
             }
         }
-        column.child(error_block(error_block_of_demo(), ERROR_KIND, ERROR_TEXT, &self.theme))
+        for notice in &self.notices {
+            column = column.child(cell_notice(notice, &self.theme, |_, _, _, _| {}));
+        }
+        column
     }
 }
 
@@ -178,7 +209,7 @@ fn expected_nodes() -> Vec<ExpectedNode> {
     let mut nodes = Vec::new();
     for model in demo_models() {
         let content = header_content(&model);
-        let header = header_id(model.block);
+        let header = header_id(model.cell);
         nodes.push(ExpectedNode {
             id: header.clone(),
             control_type: "ControlType.Group",
@@ -188,7 +219,7 @@ fn expected_nodes() -> Vec<ExpectedNode> {
         });
         for action in &content.actions {
             nodes.push(ExpectedNode {
-                id: action_id(model.block, *action),
+                id: action_id(model.cell, *action),
                 control_type: "ControlType.Button",
                 parent: header.clone(),
                 focusable: true,
@@ -197,48 +228,53 @@ fn expected_nodes() -> Vec<ExpectedNode> {
         }
         if model.collapsed {
             nodes.push(ExpectedNode {
-                id: collapsed_notice_id(model.block),
+                id: collapsed_notice_id(model.cell),
                 control_type: "ControlType.Button",
                 parent: WINDOW_PARENT.to_owned(),
                 focusable: true,
-                name: "11,980 rows hidden, show all rows".to_owned(),
+                name: "11,980 lines hidden, show all lines".to_owned(),
             });
         }
     }
-
-    let error = error_content(ERROR_KIND, ERROR_TEXT);
-    let error_id = error_block_id(error_block_of_demo());
-    nodes.push(ExpectedNode {
-        id: error_id.clone(),
-        control_type: "ControlType.Group",
-        parent: WINDOW_PARENT.to_owned(),
-        focusable: false,
-        name: error.label,
-    });
-    nodes.push(ExpectedNode {
-        id: format!("{error_id}.text"),
-        control_type: "ControlType.Text",
-        parent: error_id,
-        focusable: false,
-        name: error.spoken_text.expect("the demo has fallback text"),
-    });
+    for notice in demo_notices() {
+        let content = notice_content(&notice);
+        let heading = notice_id(notice.cell);
+        nodes.push(ExpectedNode {
+            id: heading.clone(),
+            control_type: "ControlType.Group",
+            parent: WINDOW_PARENT.to_owned(),
+            focusable: true,
+            name: content.label,
+        });
+        if content.collapsible {
+            nodes.push(ExpectedNode {
+                id: action_id(notice.cell, CellAction::ToggleCollapse),
+                control_type: "ControlType.Button",
+                parent: heading,
+                focusable: true,
+                name: CellAction::ToggleCollapse.label(notice.collapsed).to_owned(),
+            });
+        }
+    }
     nodes
 }
 
 // --- always: the demo itself, headless ----------------------------------------------------------
 
 #[test]
-fn the_demo_shows_the_six_header_states() {
+fn the_demo_shows_every_header_state() {
     let labels: Vec<String> = demo_models().iter().map(accessible_label).collect();
     assert_eq!(
         labels,
         [
-            "running, 12 seconds, command: \"cargo build --workspace\"",
-            "succeeded, 12 seconds, directory: \"C:\\src\\console\", command: \"cargo test\"",
-            "failed, exit code 101, 3 minutes 5 seconds, command: \"cargo clippy -- -D warnings\"",
-            "interrupted, command: \"sleep 600\"",
-            "exit unknown, 12 seconds, command text unknown",
-            "succeeded, 12 seconds, WSL Ubuntu, unverified, output collapsed, 12,000 rows, \
+            "queued, command: \"cargo doc\"",
+            "run 1, running, 12 seconds, command: \"cargo build --workspace\"",
+            "run 2, succeeded, 12 seconds, directory: \"C:\\src\\console\", command: \"cargo test\"",
+            "run 3, failed, exit code 101, 3 minutes 5 seconds, 2 earlier runs, \
+             command: \"cargo clippy -- -D warnings\"",
+            "run 4, interrupted, 12 seconds, command: \"ping -t localhost\"",
+            "run 5, exit unknown, 12 seconds, command: \"dir\"",
+            "run 6, succeeded, 12 seconds, WSL Ubuntu, unverified, output collapsed, 12,000 lines, \
              directory: \"/home/u/app\", command: \"make -j8 all\"",
         ]
     );
@@ -246,13 +282,13 @@ fn the_demo_shows_the_six_header_states() {
     let nodes = expected_nodes();
     let ids: std::collections::BTreeSet<&str> = nodes.iter().map(|node| node.id.as_str()).collect();
     assert_eq!(ids.len(), nodes.len(), "every accessibility id is unique in the window");
-    // 6 headers, 6 + 6 + 6 + 6 + 4 + 6 actions, 1 notice, the error block and its text.
-    assert_eq!(nodes.len(), 6 + 34 + 1 + 2);
+    // 7 headers; actions: queued 1, running 3, finished 3 × 5; 1 notice; 2 headings, 1 toggle.
+    assert_eq!(nodes.len(), 7 + (1 + 3 + 15) + 1 + 2 + 1);
     assert!(nodes.iter().all(|node| !node.name.is_empty()), "every node has a name");
 }
 
 #[gpui::test]
-fn the_demo_view_paints_every_block_headless(cx: &mut TestAppContext) {
+fn the_demo_view_paints_every_cell_headless(cx: &mut TestAppContext) {
     let window = cx.add_window(|_window, _cx| DemoView::new());
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
@@ -266,10 +302,6 @@ fn the_demo_view_paints_every_block_headless(cx: &mut TestAppContext) {
         assert!(bounds.size.width > gpui::px(0.) && bounds.size.height > gpui::px(0.));
         assert!(bounds.bottom() <= viewport.height, "{} is below the window", node.id);
     }
-    // The demo emits and performs nothing: no action is wired to anything.
-    for model in demo_models() {
-        assert!(header_content(&model).actions.contains(&BlockAction::ToggleCollapse));
-    }
 }
 
 /// The demo never activates the application or a window: that would take the focus from
@@ -277,7 +309,7 @@ fn the_demo_view_paints_every_block_headless(cx: &mut TestAppContext) {
 /// itself.)
 #[test]
 fn the_demo_never_activates_anything() {
-    let source = include_str!("blocks_demo.rs");
+    let source = include_str!("cells_demo.rs");
     for call in [["cx.acti", "vate("].concat(), [".activate_", "window("].concat()] {
         assert!(!source.contains(&call), "the demo calls {call}");
     }
@@ -286,11 +318,11 @@ fn the_demo_never_activates_anything() {
 
 // --- on request: the real window, read from outside --------------------------------------------
 
-/// Required test 9. Off unless `CONSOLE_BLOCKS_DEMO=1`; see the top of this file.
+/// Off unless `CONSOLE_CELLS_DEMO=1`; see the top of this file.
 #[test]
-fn six_header_states_are_readable_through_ui_automation() {
-    if std::env::var("CONSOLE_BLOCKS_DEMO").as_deref() != Ok("1") {
-        eprintln!("SKIP: the real-window check runs only with CONSOLE_BLOCKS_DEMO=1");
+fn the_cell_chrome_is_readable_through_ui_automation() {
+    if std::env::var("CONSOLE_CELLS_DEMO").as_deref() != Ok("1") {
+        eprintln!("SKIP: the real-window check runs only with CONSOLE_CELLS_DEMO=1");
         return;
     }
     real_window::run();
@@ -338,7 +370,7 @@ mod real_window {
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
-Add-Type -Namespace BlocksDemoProbe -Name Native -MemberDefinition @'
+Add-Type -Namespace CellsDemoProbe -Name Native -MemberDefinition @'
 [DllImport("user32.dll")] public static extern System.IntPtr GetForegroundWindow();
 '@
 $AE = [System.Windows.Automation.AutomationElement]
@@ -374,17 +406,17 @@ if ($null -eq $window) {
   [void]$lines.Add("ERROR`tno window titled '$Title' in process $ProcessId")
 } else {
   # The first query activates AccessKit in the app; GPUI then draws a frame and publishes the
-  # tree, so poll until the block nodes are there.
+  # tree, so poll until the cell nodes are there.
   $nodes = New-Object System.Collections.Generic.List[string]
   do {
     $nodes.Clear()
     Walk $window '<window>' $nodes
-    $found = @($nodes | Where-Object { $_ -like "NODE`tconsole.block.*" }).Count
+    $found = @($nodes | Where-Object { $_ -like "NODE`tconsole.cell.*" }).Count
     if ($found -lt $Count) { Start-Sleep -Milliseconds 250 }
   } while ($found -lt $Count -and (Get-Date) -lt $deadline)
   $w = $window.Current
   $r = $w.BoundingRectangle
-  $foreground = ([BlocksDemoProbe.Native]::GetForegroundWindow() -eq [IntPtr]$w.NativeWindowHandle)
+  $foreground = ([CellsDemoProbe.Native]::GetForegroundWindow() -eq [IntPtr]$w.NativeWindowHandle)
   [void]$lines.Add(("WINDOW`t{0}`t{1}`t{2},{3},{4},{5}`t{6}" -f $w.Name, $w.ControlType.ProgrammaticName, [int]$r.X, [int]$r.Y, [int]$r.Width, [int]$r.Height, $foreground))
   $lines.AddRange($nodes)
 }
@@ -489,9 +521,9 @@ if ($null -eq $window) {
         let pid = std::process::id();
         let dir = std::env::temp_dir();
         let files = ProbeFiles {
-            script: dir.join(format!("console-blocks-demo-{pid}.ps1")),
-            out: dir.join(format!("console-blocks-demo-{pid}.txt")),
-            errors: dir.join(format!("console-blocks-demo-{pid}.err")),
+            script: dir.join(format!("console-cells-demo-{pid}.ps1")),
+            out: dir.join(format!("console-cells-demo-{pid}.txt")),
+            errors: dir.join(format!("console-cells-demo-{pid}.err")),
         };
         let result = run_probe(&files, pid, count);
         // Best effort: the files are small and named after this process.
@@ -562,9 +594,9 @@ if ($null -eq $window) {
     }
 
     pub(super) fn run() {
-        let requested = std::env::var("CONSOLE_BLOCKS_DEMO_DISPLAY")
+        let requested = std::env::var("CONSOLE_CELLS_DEMO_DISPLAY")
             .ok()
-            .map(|value| value.parse::<usize>().expect("CONSOLE_BLOCKS_DEMO_DISPLAY is an index"));
+            .map(|value| value.parse::<usize>().expect("CONSOLE_CELLS_DEMO_DISPLAY is an index"));
         let expected = expected_nodes();
         let count = expected.len();
 
@@ -616,7 +648,7 @@ if ($null -eq $window) {
                 }
                 let failures = check(&lines, &expected);
                 assert!(failures.is_empty(), "UI Automation tree: {failures:#?}");
-                println!("PASS: {count} block nodes read through UI Automation");
+                println!("PASS: {count} cell nodes read through UI Automation");
             }
         }
     }
@@ -653,11 +685,11 @@ if ($null -eq $window) {
                 Some(_) => {}
             }
         }
-        // Nothing of a block is published that the demo does not expect: the parts of a header
+        // Nothing of a cell is published that the demo does not expect: the parts of a header
         // are plain text, not nodes, so nothing is announced twice.
         for found in fields.iter().filter(|fields| fields[0] == "NODE") {
             let id = found.get(1).copied().unwrap_or_default();
-            if id.starts_with("console.block.") && !expected.iter().any(|node| node.id == id) {
+            if id.starts_with("console.cell.") && !expected.iter().any(|node| node.id == id) {
                 failures.push(format!("unexpected element {found:?}"));
             }
         }
@@ -687,14 +719,14 @@ if ($null -eq $window) {
     #[test]
     fn a_refused_probe_script_is_told_from_a_failed_probe() {
         // Windows PowerShell 5.1 under `Restricted`, as it breaks the text at the console width.
-        let restricted = "File C:\\Temp\\console-blocks-demo-1.ps1 cannot be loaded because running scripts \
+        let restricted = "File C:\\Temp\\console-cells-demo-1.ps1 cannot be loaded because running scripts \
                           is disabled on this\r\nsystem. For more information, see \
                           about_Execution_Pol\r\nicies at https:/go.microsoft.com/fwlink/?LinkID=135170.\r\n    \
                           + FullyQualifiedErrorId : UnauthorizedAccess\r\n";
         let reason = policy_refusal(restricted).expect("a refusal");
         assert!(
             reason.starts_with(
-                "File C:\\Temp\\console-blocks-demo-1.ps1 cannot be loaded because running scripts \
+                "File C:\\Temp\\console-cells-demo-1.ps1 cannot be loaded because running scripts \
                  is disabled on this system."
             ),
             "{reason}"
@@ -719,7 +751,7 @@ if ($null -eq $window) {
     fn the_check_accepts_the_expected_tree_and_nothing_else() {
         let expected = expected_nodes();
         let mut lines =
-            vec!["WINDOW\tblocks_demo\tControlType.Window\t-1460,160,1000,760\tFalse".to_owned()];
+            vec!["WINDOW\tcells_demo\tControlType.Window\t-1460,160,1000,760\tFalse".to_owned()];
         lines.push("NODE\t\tControlType.TitleBar\t<window>\tFalse\t".to_owned());
         for node in &expected {
             lines.push(format!(
@@ -733,7 +765,7 @@ if ($null -eq $window) {
         }
         assert_eq!(check(&lines, &expected), Vec::<String>::new());
 
-        // A wrong name, a missing node, an extra block node and a focused window are found.
+        // A wrong name, a missing node, an extra cell node and a focused window are found.
         let mut wrong = lines.clone();
         wrong[2] = wrong[2].replace("running", "succeeded");
         assert_eq!(check(&wrong, &expected).len(), 1);
@@ -744,7 +776,7 @@ if ($null -eq $window) {
 
         let mut extra = lines.clone();
         extra.push(
-            "NODE\tconsole.block.x.header.status\tControlType.Text\t<window>\tFalse\tok".into(),
+            "NODE\tconsole.cell.x.header.status\tControlType.Text\t<window>\tFalse\tok".into(),
         );
         assert_eq!(check(&extra, &expected).len(), 1);
 

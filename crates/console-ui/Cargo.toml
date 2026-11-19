@@ -23,10 +23,13 @@ tracing.workspace = true
 unicode-segmentation.workspace = true
 unicode-width.workspace = true
 
-# The cell chrome (`src/blocks`): the domain vocabulary it displays and the pure head-and-tail
-# preview ranges (spec §3.4). Both crates are GPUI-free and do no I/O.
+# The domain vocabulary the notebook shows: documents, cells, runs, output lines, live screens
+# (spec §2, §7.4). GPUI-free and without I/O.
 console-domain.workspace = true
-console-render.workspace = true
+
+# The local wall-clock time of a background-output cell (spec §3.2 "background output
+# 21:04:12"). Not a new package in the build: GPUI depends on the same version with `clock`.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 # The daemon connection (`src/daemon`): connect or start the daemon, handshake, the end of a
 # connection (spec §6.8, §7). It is the only way this crate reaches the daemon.

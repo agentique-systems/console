@@ -19,8 +19,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use console_ui::daemon::{
-    ConnectError, Connected, Connector, DaemonIdentity, INCOMPATIBLE_RETRY_DELAY, Link, LinkFuture,
-    RECONNECT_DELAY_CAP, STABLE_CONNECTION, reconnect_delay,
+    ConnectError, Connected, Connector, DaemonEvent, DaemonIdentity, INCOMPATIBLE_RETRY_DELAY,
+    Link, LinkFuture, RECONNECT_DELAY_CAP, STABLE_CONNECTION, reconnect_delay,
 };
 use console_ui::{AppOptions, DaemonStatus, RootView, a11y_id, open_main_window};
 use gpui::{Bounds, Pixels, TestAppContext, VisualTestContext, WindowHandle, px, size};
@@ -142,7 +142,11 @@ impl Connector for FakeConnector {
             let daemon =
                 DaemonIdentity { version: inner.version.clone(), instance: inner.instance };
             drop(inner);
-            Ok(Connected { daemon, link: Box::new(FakeLink { fake: self.0.clone(), ended }) })
+            // This fake says nothing on a connection and takes no request (`notebook.rs`
+            // scripts what the daemon says).
+            let (requests, _ignored) = async_channel::bounded(1);
+            let link = Box::new(FakeLink { fake: self.0.clone(), ended });
+            Ok(Connected { daemon, link, requests })
         })
     }
 }
@@ -159,9 +163,13 @@ struct FakeLink {
 }
 
 impl Link for FakeLink {
-    fn closed(&mut self) -> LinkFuture<'_, String> {
+    fn next(&mut self) -> LinkFuture<'_, Result<DaemonEvent, String>> {
         Box::pin(async move {
-            self.ended.recv().await.unwrap_or_else(|_| "the fake dropped the connection".into())
+            Err(self
+                .ended
+                .recv()
+                .await
+                .unwrap_or_else(|_| "the fake dropped the connection".into()))
         })
     }
 }

@@ -1,24 +1,26 @@
-//! Command status and timing as icon, text and colour role (spec §4.6, §7.5, §5.4 rule 6).
+//! Run status and timing as icon, text and colour role (spec §3.4, §8.5).
 //!
 //! A status is never shown by colour alone: [`status_presentation`] always gives an icon and a
 //! text, and the colour is only a third signal. Nothing is claimed that was not received: an
-//! exit code is shown only when the shell reported one.
+//! exit code is shown only when the run's status carries one.
 
-use console_domain::{CommandStatus, ExitInfo};
+use console_domain::run::RunStatus;
 
-/// The icon of a command status (spec §4.6). Each status has its own shape, so the icons
-/// differ without colour.
+/// The icon of a run status (spec §3.4). Each status has its own shape, so the icons differ
+/// without colour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StatusIcon {
-    /// Still executing.
+    /// Waiting for the kernel.
+    Queued,
+    /// Started; live.
     Running,
-    /// Ended with exit code 0.
+    /// Exit status 0.
     Succeeded,
-    /// Ended with a non-zero exit code.
+    /// A non-zero exit status.
     Failed,
-    /// Closed without its end marker.
+    /// Ended by the user's interrupt, or by kernel loss.
     Interrupted,
-    /// Ended; the exit code is not known.
+    /// Ended; the kernel cannot report the exit status.
     Unknown,
 }
 
@@ -27,6 +29,7 @@ impl StatusIcon {
     #[must_use]
     pub fn id(self) -> &'static str {
         match self {
+            Self::Queued => "status.queued",
             Self::Running => "status.running",
             Self::Succeeded => "status.succeeded",
             Self::Failed => "status.failed",
@@ -40,6 +43,7 @@ impl StatusIcon {
     #[must_use]
     pub fn glyph(self) -> &'static str {
         match self {
+            Self::Queued => "◌",
             Self::Running => "●",
             Self::Succeeded => "✓",
             Self::Failed => "✗",
@@ -50,7 +54,7 @@ impl StatusIcon {
 }
 
 /// Which theme colour a status is drawn in. The colour repeats what icon and text already say
-/// (spec §7.5: no colour-only status).
+/// (spec §3.4, §8.5: no colour-only status).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ColorRole {
     /// Work in progress.
@@ -61,11 +65,11 @@ pub enum ColorRole {
     Failure,
     /// An outcome that needs attention but is not a reported failure.
     Warning,
-    /// No judgement: the outcome is not known.
+    /// No judgement: waiting, or the outcome is not known.
     Neutral,
 }
 
-/// How a command status is shown: icon, text and colour role (spec §4.6).
+/// How a run status is shown: icon, text and colour role (spec §3.4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusPresentation {
     /// The icon.
@@ -78,42 +82,39 @@ pub struct StatusPresentation {
     pub role: ColorRole,
 }
 
-/// How to show `status` for a command whose reported exit is `exit` (spec §4.6, §5.4 rule 6).
+/// How to show `status` (spec §3.4 table "Status"):
 ///
-/// `status` is what [`console_domain::CommandMeta::status`] returns. The two arguments
-/// normally agree; when they do not, the function never claims more than was received:
+/// | status            | text               | spoken                 |
+/// |-------------------|--------------------|------------------------|
+/// | `Queued`          | `queued`           | `queued`               |
+/// | `Running`         | `running`          | `running`              |
+/// | `Succeeded`       | `succeeded`        | `succeeded`            |
+/// | `Failed(n)`       | `failed · exit n`  | `failed, exit code n`  |
+/// | `Interrupted`     | `interrupted`      | `interrupted`          |
+/// | `Unknown`         | `exit unknown`     | `exit unknown`         |
 ///
-/// | status        | exit                 | text                |
-/// |---------------|----------------------|---------------------|
-/// | `Running`     | anything             | `running` (a stale exit is never shown) |
-/// | `Succeeded`   | `Code(0)`            | `succeeded`         |
-/// | `Failed`      | `Code(n)`, `n != 0`  | `failed · exit n`   |
-/// | `Interrupted` | anything             | `interrupted`       |
-/// | `Unknown`     | anything             | `exit unknown`      |
-/// | `Succeeded` or `Failed` | anything else | `exit unknown`: the exit does not support the claim |
+/// `Failed(0)` cannot occur (a run with exit status 0 succeeded, `console_domain::run`); it is
+/// shown as `exit unknown` rather than as a failure with exit 0.
 #[must_use]
-pub fn status_presentation(status: CommandStatus, exit: Option<ExitInfo>) -> StatusPresentation {
+pub fn status_presentation(status: RunStatus) -> StatusPresentation {
     let fixed = |icon, text: &str, role| StatusPresentation {
         icon,
         text: text.to_owned(),
         spoken: text.to_owned(),
         role,
     };
-    match (status, exit) {
-        (CommandStatus::Running, _) => fixed(StatusIcon::Running, "running", ColorRole::Info),
-        (CommandStatus::Interrupted, _) => {
-            fixed(StatusIcon::Interrupted, "interrupted", ColorRole::Warning)
-        }
-        (CommandStatus::Succeeded, Some(ExitInfo::Code(0))) => {
-            fixed(StatusIcon::Succeeded, "succeeded", ColorRole::Success)
-        }
-        (CommandStatus::Failed, Some(ExitInfo::Code(code))) if code != 0 => StatusPresentation {
+    match status {
+        RunStatus::Queued => fixed(StatusIcon::Queued, "queued", ColorRole::Neutral),
+        RunStatus::Running => fixed(StatusIcon::Running, "running", ColorRole::Info),
+        RunStatus::Succeeded => fixed(StatusIcon::Succeeded, "succeeded", ColorRole::Success),
+        RunStatus::Failed(code) if code != 0 => StatusPresentation {
             icon: StatusIcon::Failed,
             text: format!("failed · exit {code}"),
             spoken: format!("failed, exit code {code}"),
             role: ColorRole::Failure,
         },
-        (CommandStatus::Unknown | CommandStatus::Succeeded | CommandStatus::Failed, _) => {
+        RunStatus::Interrupted => fixed(StatusIcon::Interrupted, "interrupted", ColorRole::Warning),
+        RunStatus::Unknown | RunStatus::Failed(_) => {
             fixed(StatusIcon::Unknown, "exit unknown", ColorRole::Neutral)
         }
     }
@@ -122,7 +123,7 @@ pub fn status_presentation(status: CommandStatus, exit: Option<ExitInfo>) -> Sta
 /// The glyphs a running mark steps through, one step per second.
 pub const RUNNING_STEPS: [&str; 4] = ["◐", "◓", "◑", "◒"];
 
-/// The mark of a running command after `clock_ms` milliseconds (spec §4.2 "reduced motion").
+/// The mark of a running command after `clock_ms` milliseconds (spec §3.1 "reduced motion").
 ///
 /// With motion allowed the mark steps through [`RUNNING_STEPS`] once per second, in the same
 /// frame in which the running time changes, so it costs no frame of its own. With
@@ -136,7 +137,7 @@ pub fn running_glyph(clock_ms: u64, reduce_motion: bool) -> &'static str {
     RUNNING_STEPS[((clock_ms / 1000) % 4) as usize]
 }
 
-/// A duration as it is shown in a block header (spec §4.6): `0.8 s`, `12 s`, `3 m 05 s`,
+/// A duration as it is shown in a cell header (spec §3.4): `0.8 s`, `12 s`, `3 m 05 s`,
 /// `1 h 02 m`.
 ///
 /// Below ten seconds the tenth of a second is shown; from one minute on the two largest units.
@@ -189,10 +190,10 @@ pub fn spoken_duration(ms: u64, whole_seconds: bool) -> String {
     }
 }
 
-/// A row count with thousands separators: `1 row`, `5,000 rows`.
+/// A count with thousands separators and its noun: `1 line`, `5,000 lines`.
 #[must_use]
-pub fn format_rows(rows: u64) -> String {
-    let digits = rows.to_string();
+pub fn format_count(count: u64, singular: &str, plural: &str) -> String {
+    let digits = count.to_string();
     let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
     for (index, digit) in digits.chars().enumerate() {
         if index > 0 && (digits.len() - index).is_multiple_of(3) {
@@ -200,36 +201,34 @@ pub fn format_rows(rows: u64) -> String {
         }
         grouped.push(digit);
     }
-    if rows == 1 { format!("{grouped} row") } else { format!("{grouped} rows") }
+    let noun = if count == 1 { singular } else { plural };
+    format!("{grouped} {noun}")
+}
+
+/// A line count with thousands separators: `1 line`, `5,000 lines`.
+#[must_use]
+pub fn format_lines(lines: u64) -> String {
+    format_count(lines, "line", "lines")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const EXITS: [Option<ExitInfo>; 6] = [
-        None,
-        Some(ExitInfo::Unknown),
-        Some(ExitInfo::Code(0)),
-        Some(ExitInfo::Code(1)),
-        Some(ExitInfo::Code(101)),
-        Some(ExitInfo::Code(-1073741510)),
-    ];
-
-    const STATUSES: [CommandStatus; 5] = [
-        CommandStatus::Running,
-        CommandStatus::Succeeded,
-        CommandStatus::Failed,
-        CommandStatus::Interrupted,
-        CommandStatus::Unknown,
+    const STATUSES: [RunStatus; 8] = [
+        RunStatus::Queued,
+        RunStatus::Running,
+        RunStatus::Succeeded,
+        RunStatus::Failed(1),
+        RunStatus::Failed(101),
+        RunStatus::Failed(-1_073_741_510),
+        RunStatus::Interrupted,
+        RunStatus::Unknown,
     ];
 
     /// `(icon id, text, spoken, role)` of a presentation.
-    fn shown(
-        status: CommandStatus,
-        exit: Option<ExitInfo>,
-    ) -> (&'static str, String, String, ColorRole) {
-        let presentation = status_presentation(status, exit);
+    fn shown(status: RunStatus) -> (&'static str, String, String, ColorRole) {
+        let presentation = status_presentation(status);
         (presentation.icon.id(), presentation.text, presentation.spoken, presentation.role)
     }
 
@@ -241,15 +240,9 @@ mod tests {
         (icon, text.to_owned(), text.to_owned(), role)
     }
 
-    /// Every status with every exit: the whole table, written out.
+    /// Every status: the whole table of spec §3.4, written out.
     #[test]
-    fn every_status_and_exit_combination_has_icon_text_and_role() {
-        use CommandStatus::{Failed, Interrupted, Running, Succeeded, Unknown};
-
-        let running = fixed("status.running", "running", ColorRole::Info);
-        let succeeded = fixed("status.succeeded", "succeeded", ColorRole::Success);
-        let interrupted = fixed("status.interrupted", "interrupted", ColorRole::Warning);
-        let unknown = fixed("status.unknown", "exit unknown", ColorRole::Neutral);
+    fn every_status_has_icon_text_and_role() {
         let failed = |code: i32| {
             (
                 "status.failed",
@@ -258,81 +251,60 @@ mod tests {
                 ColorRole::Failure,
             )
         };
-
-        // A running command shows no exit, whatever stale value the metadata holds.
-        for exit in EXITS {
-            assert_eq!(shown(Running, exit), running, "{exit:?}");
-        }
-        // An interrupted command has no end marker: no exit is claimed.
-        for exit in EXITS {
-            assert_eq!(shown(Interrupted, exit), interrupted, "{exit:?}");
-        }
-        for exit in EXITS {
-            assert_eq!(shown(Unknown, exit), unknown, "{exit:?}");
-        }
-
-        assert_eq!(shown(Succeeded, Some(ExitInfo::Code(0))), succeeded);
-        assert_eq!(shown(Failed, Some(ExitInfo::Code(1))), failed(1));
-        assert_eq!(shown(Failed, Some(ExitInfo::Code(101))), failed(101));
-        assert_eq!(shown(Failed, Some(ExitInfo::Code(-1073741510))), failed(-1073741510));
-
-        // A claim the exit does not support is not repeated (spec §5.4 rule 6).
-        for exit in [None, Some(ExitInfo::Unknown), Some(ExitInfo::Code(1))] {
-            assert_eq!(shown(Succeeded, exit), unknown, "succeeded with {exit:?}");
-        }
-        for exit in [None, Some(ExitInfo::Unknown), Some(ExitInfo::Code(0))] {
-            assert_eq!(shown(Failed, exit), unknown, "failed with {exit:?}");
-        }
+        assert_eq!(shown(RunStatus::Queued), fixed("status.queued", "queued", ColorRole::Neutral));
+        assert_eq!(shown(RunStatus::Running), fixed("status.running", "running", ColorRole::Info));
+        assert_eq!(
+            shown(RunStatus::Succeeded),
+            fixed("status.succeeded", "succeeded", ColorRole::Success)
+        );
+        assert_eq!(shown(RunStatus::Failed(1)), failed(1));
+        assert_eq!(shown(RunStatus::Failed(101)), failed(101));
+        assert_eq!(shown(RunStatus::Failed(-1_073_741_510)), failed(-1_073_741_510));
+        assert_eq!(
+            shown(RunStatus::Interrupted),
+            fixed("status.interrupted", "interrupted", ColorRole::Warning)
+        );
+        assert_eq!(
+            shown(RunStatus::Unknown),
+            fixed("status.unknown", "exit unknown", ColorRole::Neutral)
+        );
+        // A failure with exit 0 does not exist; it is not shown as one.
+        assert_eq!(
+            shown(RunStatus::Failed(0)),
+            fixed("status.unknown", "exit unknown", ColorRole::Neutral)
+        );
     }
 
     /// The glyph of every status, pinned: a check mark must never come to stand for a failure
-    /// (spec §4.6, §7.5: the icon is one of the signals that are not colour).
+    /// (spec §3.4, §8.5: the icon is one of the signals that are not colour).
     #[test]
     fn every_status_has_its_pinned_glyph() {
-        use CommandStatus::{Failed, Interrupted, Running, Succeeded, Unknown};
-
-        assert_eq!(StatusIcon::Running.glyph(), "●");
-        assert_eq!(StatusIcon::Succeeded.glyph(), "✓");
-        assert_eq!(StatusIcon::Failed.glyph(), "✗");
-        assert_eq!(StatusIcon::Interrupted.glyph(), "■");
-        assert_eq!(StatusIcon::Unknown.glyph(), "?");
-        assert_eq!(RUNNING_STEPS, ["◐", "◓", "◑", "◒"]);
-
-        // From the status of a command to the glyph next to its text.
         let table = [
-            (Running, None, "running", "●"),
-            (Succeeded, Some(ExitInfo::Code(0)), "succeeded", "✓"),
-            (Failed, Some(ExitInfo::Code(101)), "failed · exit 101", "✗"),
-            (Interrupted, None, "interrupted", "■"),
-            (Unknown, Some(ExitInfo::Unknown), "exit unknown", "?"),
-            (Unknown, None, "exit unknown", "?"),
-            // A claim the exit does not support gets the glyph of "exit unknown" too.
-            (Succeeded, Some(ExitInfo::Code(1)), "exit unknown", "?"),
-            (Failed, Some(ExitInfo::Code(0)), "exit unknown", "?"),
+            (RunStatus::Queued, "◌"),
+            (RunStatus::Running, "●"),
+            (RunStatus::Succeeded, "✓"),
+            (RunStatus::Failed(101), "✗"),
+            (RunStatus::Interrupted, "■"),
+            (RunStatus::Unknown, "?"),
         ];
-        for (status, exit, text, glyph) in table {
-            let presentation = status_presentation(status, exit);
-            assert_eq!(
-                (presentation.text.as_str(), presentation.icon.glyph()),
-                (text, glyph),
-                "{status:?} with {exit:?}"
-            );
+        for (status, glyph) in table {
+            assert_eq!(status_presentation(status).icon.glyph(), glyph, "{status:?}");
         }
+        assert_eq!(RUNNING_STEPS, ["◐", "◓", "◑", "◒"]);
     }
 
     #[test]
     fn no_status_is_shown_by_colour_alone() {
         for status in STATUSES {
-            for exit in EXITS {
-                let presentation = status_presentation(status, exit);
-                assert!(!presentation.text.is_empty(), "{status:?} {exit:?}");
-                assert!(!presentation.spoken.is_empty(), "{status:?} {exit:?}");
-                assert!(!presentation.icon.glyph().is_empty(), "{status:?} {exit:?}");
-            }
+            let presentation = status_presentation(status);
+            assert!(!presentation.text.is_empty(), "{status:?}");
+            assert!(!presentation.spoken.is_empty(), "{status:?}");
+            assert!(!presentation.icon.glyph().is_empty(), "{status:?}");
         }
 
-        // Icons, ids and texts differ between the five states: none needs its colour.
+        // Icons, ids and texts differ between the six states: none needs its colour.
         let icons = [
+            StatusIcon::Queued,
             StatusIcon::Running,
             StatusIcon::Succeeded,
             StatusIcon::Failed,
@@ -344,25 +316,21 @@ mod tests {
         assert_eq!(glyphs.len(), icons.len());
         assert_eq!(ids.len(), icons.len());
         for step in RUNNING_STEPS {
-            assert!(!glyphs.contains(step) || step == StatusIcon::Running.glyph());
+            assert!(!glyphs.contains(step));
         }
     }
 
     #[test]
-    fn an_exit_code_is_shown_only_when_it_was_reported() {
+    fn an_exit_code_is_shown_only_when_the_status_carries_one() {
         for status in STATUSES {
-            for exit in EXITS {
-                let presentation = status_presentation(status, exit);
-                let shows_a_code =
-                    presentation.text.contains("exit ") && presentation.text != "exit unknown";
-                let claims_a_code = shows_a_code || presentation.spoken.contains("exit code");
-                if claims_a_code {
-                    let Some(ExitInfo::Code(code)) = exit else {
-                        panic!("{status:?} with {exit:?} shows {:?}", presentation.text);
-                    };
+            let presentation = status_presentation(status);
+            let claims_a_code = presentation.spoken.contains("exit code");
+            match status {
+                RunStatus::Failed(code) if code != 0 => {
                     assert!(presentation.text.ends_with(&format!("exit {code}")));
                     assert!(presentation.spoken.ends_with(&format!("exit code {code}")));
                 }
+                _ => assert!(!claims_a_code, "{status:?} claims {:?}", presentation.spoken),
             }
         }
     }
@@ -453,19 +421,21 @@ mod tests {
     }
 
     #[test]
-    fn row_counts_are_grouped_in_thousands() {
+    fn line_counts_are_grouped_in_thousands() {
         let table = [
-            (0, "0 rows"),
-            (1, "1 row"),
-            (2, "2 rows"),
-            (999, "999 rows"),
-            (1_000, "1,000 rows"),
-            (5_000, "5,000 rows"),
-            (1_234_567, "1,234,567 rows"),
-            (u64::MAX, "18,446,744,073,709,551,615 rows"),
+            (0, "0 lines"),
+            (1, "1 line"),
+            (2, "2 lines"),
+            (999, "999 lines"),
+            (1_000, "1,000 lines"),
+            (5_000, "5,000 lines"),
+            (1_234_567, "1,234,567 lines"),
+            (u64::MAX, "18,446,744,073,709,551,615 lines"),
         ];
-        for (rows, expected) in table {
-            assert_eq!(format_rows(rows), expected);
+        for (lines, expected) in table {
+            assert_eq!(format_lines(lines), expected);
         }
+        assert_eq!(format_count(1, "earlier run", "earlier runs"), "1 earlier run");
+        assert_eq!(format_count(2, "earlier run", "earlier runs"), "2 earlier runs");
     }
 }

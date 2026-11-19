@@ -1216,11 +1216,11 @@ name = "console-ui"
 version = "0.1.0"
 dependencies = [
  "async-channel",
+ "chrono",
  "console-client",
  "console-domain",
  "console-input",
  "console-protocol",
- "console-render",
  "gpui",
  "gpui_platform",
  "gpui_windows",

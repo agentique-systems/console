@@ -1,0 +1,601 @@
+//! Headless tests of the notebook pane against a scripted daemon (spec §3.1, §3.2, §3.4, §3.5,
+//! §5.4, §7.4, §7.6, §1.5 M-09).
+//!
+//! The window is opened through [`open_main_window`] with a scripted connector in place of the
+//! IPC client: the real root view, connection worker and notebook pane run against
+//! [`Daemon`], which keeps a real `Document` on its side and answers the pane's requests from
+//! it (snapshot, output lines, live screens). What is asserted is what the pane's last frame
+//! showed ([`PaneText`]: the strings a screen reader is given), where its elements were
+//! painted, and which requests reached the daemon.
+//!
+//! No daemon, no pipe and no process is started here.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use console_domain::document::{Delta, Document, OutputCell, SystemNotice};
+use console_domain::env::{EnvPath, ExecEnv};
+use console_domain::ids::{
+    CellId, DocumentId, KernelSessionId, PaneId, ProfileId, RunId, SurfaceId, ViewId,
+};
+use console_domain::kernel::{
+    KernelLevel, KernelSessionInfo, KernelState, LaunchSpec, TerminalSize,
+};
+use console_domain::output::{LogicalLine, OutputSize, OutputSource, StyledText};
+use console_domain::run::{RunOrigin, RunStatus};
+use console_domain::screen::{Cursor, ScreenModes, ScreenRow, ScreenUpdate};
+use console_domain::time::Timestamp;
+use console_domain::workspace::Surface;
+use console_ui::cell::{CellAction, action_id};
+use console_ui::daemon::{
+    ConnectError, Connected, Connector, DaemonEvent, DaemonIdentity, DaemonRequest, Link,
+    LinkFuture, OutputLines, Placement, STABLE_CONNECTION,
+};
+use console_ui::notebook::{PaneText, live_screen_id, local_time, output_id, pane_id};
+use console_ui::terminal::{CellMetrics, default_terminal_font};
+use console_ui::{AppOptions, RootView, open_main_window};
+use gpui::{Bounds, Modifiers, Pixels, TestAppContext, VisualTestContext, WindowHandle, px, size};
+
+const INSTANCE: [u8; 16] = [7; 16];
+
+// --- the scripted daemon ---------------------------------------------------------------------------
+
+/// The daemon's side of one surface: the document, its kernel, output lines and live screens.
+struct State {
+    document: Document,
+    surface: Surface,
+    kernel: KernelSessionInfo,
+    lines: BTreeMap<OutputSource, Vec<LogicalLine>>,
+    screens: BTreeMap<RunId, ScreenUpdate>,
+    /// The open connection's event queue.
+    events: Option<async_channel::Sender<Result<DaemonEvent, String>>>,
+    /// The open connection's request queue.
+    requests: Option<async_channel::Receiver<DaemonRequest>>,
+    /// Every request the pane sent, in order.
+    received: Vec<DaemonRequest>,
+    connects: usize,
+}
+
+#[derive(Clone)]
+struct Daemon(Arc<Mutex<State>>);
+
+impl Daemon {
+    fn new() -> Self {
+        let (surface_id, document_id) = (SurfaceId::new(), DocumentId::new());
+        let kernel_id = KernelSessionId::new();
+        let surface = Surface {
+            id: surface_id,
+            title: "Notebook".to_owned(),
+            document: document_id,
+            profile: ProfileId::new(),
+            kernel: Some(kernel_id),
+            revision: 1,
+        };
+        let kernel = KernelSessionInfo {
+            id: kernel_id,
+            surface: surface_id,
+            launch: LaunchSpec {
+                env: ExecEnv::Host,
+                program: "C:\\Program Files\\PowerShell\\7\\pwsh.exe".to_owned(),
+                args: Vec::new(),
+                cwd: None,
+                env_overrides: Vec::new(),
+                level: KernelLevel::Full,
+            },
+            level: KernelLevel::Full,
+            state: KernelState::Idle,
+            size: TerminalSize::new(40, 10).unwrap(),
+            cwd: Some(EnvPath::Host(PathBuf::from("C:\\src"))),
+        };
+        Self(Arc::new(Mutex::new(State {
+            document: Document::new(document_id, surface_id),
+            surface,
+            kernel,
+            lines: BTreeMap::new(),
+            screens: BTreeMap::new(),
+            events: None,
+            requests: None,
+            received: Vec::new(),
+            connects: 0,
+        })))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.0.lock().expect("no test panics while it holds the fake")
+    }
+
+    fn connector(&self) -> Box<dyn Connector> {
+        Box::new(FakeConnector(self.clone()))
+    }
+
+    /// Says `event` on the open connection.
+    fn say(&self, event: DaemonEvent) {
+        let state = self.lock();
+        let events = state.events.as_ref().expect("a connection is open");
+        events.try_send(Ok(event)).expect("the queue is unbounded");
+    }
+
+    /// Applies a document operation on the daemon's side and says its delta.
+    fn change(&self, operation: impl FnOnce(&mut Document) -> Delta) {
+        let delta = operation(&mut self.lock().document);
+        self.say(DaemonEvent::Delta(delta));
+    }
+
+    /// Ends the open connection with `reason`.
+    fn drop_connection(&self, reason: &str) {
+        if let Some(events) = self.lock().events.take() {
+            events.try_send(Err(reason.to_owned())).expect("the queue is unbounded");
+        }
+    }
+
+    /// Answers every request that is waiting, as the daemon would, and records it. Returns
+    /// whether there was one.
+    fn serve_once(&self) -> bool {
+        let mut answers = Vec::new();
+        let mut any = false;
+        {
+            let mut state = self.lock();
+            let Some(requests) = state.requests.clone() else { return false };
+            while let Ok(request) = requests.try_recv() {
+                any = true;
+                match &request {
+                    DaemonRequest::SubscribeDocument { .. } => {
+                        answers.push(DaemonEvent::Snapshot(state.document.snapshot()));
+                    }
+                    DaemonRequest::Fetch { source, first_line, max_lines } => {
+                        let lines = state.lines.get(source).cloned().unwrap_or_default();
+                        let start = (*first_line as usize).min(lines.len());
+                        let end = (start + *max_lines as usize).min(lines.len());
+                        answers.push(DaemonEvent::Lines(OutputLines {
+                            source: *source,
+                            first_line: *first_line,
+                            lines: lines[start..end].to_vec(),
+                            size: OutputSize::default(),
+                        }));
+                    }
+                    DaemonRequest::SubscribeScreen(run) => {
+                        if let Some(screen) = state.screens.get(run) {
+                            answers.push(DaemonEvent::Screen(screen.clone()));
+                        }
+                    }
+                    _ => {}
+                }
+                state.received.push(request);
+            }
+        }
+        for answer in answers {
+            self.say(answer);
+        }
+        any
+    }
+
+    fn received(&self) -> Vec<DaemonRequest> {
+        self.lock().received.clone()
+    }
+
+    /// Adds a command cell whose run started, with `lines` of output on the daemon's side.
+    fn command(&self, text: &str, lines: &[&str]) -> (CellId, RunId) {
+        let mut state = self.lock();
+        let (cell, run) = (CellId::new(), RunId::new());
+        let kernel = state.kernel.id;
+        state
+            .document
+            .append_command(cell, run, kernel, text.to_owned(), RunOrigin::User)
+            .expect("append");
+        let number =
+            state.document.runs().filter(|r| r.execution_number.is_some()).count() as u64 + 1;
+        state.document.start_run(run, number, Timestamp(1_000), None, true).expect("start");
+        if !lines.is_empty() {
+            let size = OutputSize {
+                lines: lines.len() as u64,
+                bytes: 10,
+                longest_line_cells: lines.iter().map(|l| l.len() as u64).max().unwrap_or(0),
+                first_line: 0,
+            };
+            state.document.grow_output(OutputSource::Run(run), size).expect("grow");
+            state.lines.insert(OutputSource::Run(run), lines.iter().map(|l| line(l)).collect());
+        }
+        (cell, run)
+    }
+}
+
+struct FakeConnector(Daemon);
+
+impl Connector for FakeConnector {
+    fn connect(&mut self) -> LinkFuture<'_, Result<Connected, ConnectError>> {
+        Box::pin(async move {
+            let (events, received) = async_channel::unbounded();
+            let (requests, incoming) = async_channel::unbounded();
+            let mut state = self.0.lock();
+            state.connects += 1;
+            let placement = Placement {
+                view: ViewId::new(),
+                pane: PaneId::new(),
+                surface: state.surface.clone(),
+            };
+            events.try_send(Ok(DaemonEvent::Placement(Some(placement)))).expect("unbounded");
+            events.try_send(Ok(DaemonEvent::Kernel(state.kernel.clone()))).expect("unbounded");
+            state.events = Some(events);
+            state.requests = Some(incoming);
+            drop(state);
+            let daemon = DaemonIdentity { version: "0.1.0".to_owned(), instance: INSTANCE };
+            Ok(Connected { daemon, link: Box::new(FakeLink(received)), requests })
+        })
+    }
+}
+
+struct FakeLink(async_channel::Receiver<Result<DaemonEvent, String>>);
+
+impl Link for FakeLink {
+    fn next(&mut self) -> LinkFuture<'_, Result<DaemonEvent, String>> {
+        Box::pin(async move {
+            self.0.recv().await.unwrap_or_else(|_| Err("the fake dropped the connection".into()))
+        })
+    }
+}
+
+fn line(text: &str) -> LogicalLine {
+    LogicalLine {
+        text: StyledText::plain(text).unwrap(),
+        cells: text.len() as u32,
+        continues: false,
+    }
+}
+
+fn screen(run: RunId, cols: u16, rows: u16, alternate: bool, text: &[(u16, &str)]) -> ScreenUpdate {
+    ScreenUpdate {
+        run,
+        reset: true,
+        size: TerminalSize::new(cols, rows).unwrap(),
+        alternate,
+        cursor: Cursor { col: 0, row: 0, visible: false, ..Cursor::default() },
+        modes: ScreenModes::default(),
+        title: None,
+        cwd: None,
+        rows: text
+            .iter()
+            .map(|(i, t)| (*i, ScreenRow { text: StyledText::plain(*t).unwrap(), wrapped: false }))
+            .collect(),
+        more: false,
+    }
+}
+
+// --- the window ------------------------------------------------------------------------------------
+
+fn open(cx: &mut TestAppContext, daemon: &Daemon) -> (WindowHandle<RootView>, VisualTestContext) {
+    let options = AppOptions { activate: false, ..AppOptions::default() };
+    let window = cx
+        .update(|cx| open_main_window(cx, &options, Some(daemon.connector())))
+        .expect("the test platform can always open a window");
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    settle(&mut cx, daemon);
+    (window, cx)
+}
+
+/// Lets the pane and the daemon talk until neither has anything left to say.
+fn settle(cx: &mut VisualTestContext, daemon: &Daemon) {
+    cx.run_until_parked();
+    while daemon.serve_once() {
+        cx.run_until_parked();
+    }
+}
+
+fn shown(window: WindowHandle<RootView>, cx: &VisualTestContext) -> PaneText {
+    window.read_with(cx, |root, cx| root.pane().read(cx).shown().clone()).expect("open")
+}
+
+fn bounds_of(cx: &mut VisualTestContext, id: String) -> Option<Bounds<Pixels>> {
+    // `debug_bounds` wants a `'static` selector; a test may leak a few short strings.
+    cx.debug_bounds(Box::leak(id.into_boxed_str()))
+}
+
+#[track_caller]
+fn painted(cx: &mut VisualTestContext, id: String) -> Bounds<Pixels> {
+    let Some(bounds) = bounds_of(cx, id.clone()) else { panic!("`{id}` was not painted") };
+    assert!(bounds.size.width > px(0.) && bounds.size.height > px(0.), "`{id}`: {bounds:?}");
+    bounds
+}
+
+/// Two lengths that are equal up to the rounding of layout to whole pixels.
+#[track_caller]
+fn assert_close(actual: Pixels, expected: Pixels) {
+    assert!((f32::from(actual) - f32::from(expected)).abs() <= 1., "{actual:?} vs {expected:?}");
+}
+
+/// The cell metrics of the terminal font in this window, as the pane measures them.
+fn metrics(cx: &mut VisualTestContext) -> CellMetrics {
+    cx.update(|window, cx| CellMetrics::measure(&default_terminal_font(cx), px(13.), window))
+}
+
+// --- the tests -------------------------------------------------------------------------------------
+
+#[gpui::test]
+fn the_pane_shows_the_surface_its_kernel_and_finished_output(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let (cell, run) = daemon.command("git status", &["On branch main", "nothing to commit"]);
+    daemon
+        .lock()
+        .document
+        .finish_run(run, RunStatus::Succeeded, Timestamp(1_500), None, false)
+        .unwrap();
+    let (window, mut cx) = open(cx, &daemon);
+
+    let text = shown(window, &cx);
+    assert_eq!(text.header, "Notebook · pwsh · C:\\src");
+    assert_eq!(text.cells, ["run 1, succeeded, 0.5 seconds, command: \"git status\""]);
+    assert_eq!(text.full_screen, None);
+    assert_eq!(text.empty, None);
+
+    // Spec §7.4: the document is subscribed, then the lines the pane shows are fetched.
+    let document = daemon.lock().surface.document;
+    assert_eq!(
+        daemon.received(),
+        [
+            DaemonRequest::SubscribeDocument { document, resume_after: None },
+            DaemonRequest::Fetch { source: OutputSource::Run(run), first_line: 0, max_lines: 2 },
+        ]
+    );
+
+    // The output is painted below the cell's header, two rows of the terminal font.
+    let header = painted(&mut cx, console_ui::cell::header_id(cell));
+    let output = painted(&mut cx, output_id(cell, "lines"));
+    assert!(output.top() >= header.bottom());
+    assert_close(output.size.height, metrics(&mut cx).line_height * 2);
+    painted(&mut cx, pane_id::HEADER.to_owned());
+    painted(&mut cx, pane_id::CELLS.to_owned());
+}
+
+#[gpui::test]
+fn a_running_command_shows_its_live_screen_at_the_terminal_size(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let (cell, run) = daemon.command("python", &[]);
+    daemon.lock().screens.insert(run, screen(run, 40, 10, false, &[(0, ">>> 1 + 1"), (1, "2")]));
+    let (window, mut cx) = open(cx, &daemon);
+
+    assert!(shown(window, &cx).cells[0].starts_with("run 1, running, "));
+    assert!(daemon.received().contains(&DaemonRequest::SubscribeScreen(run)));
+
+    // The screen is drawn at its own size: 40 columns, and the two rows in use (spec §3.5).
+    let metrics = metrics(&mut cx);
+    let live = painted(&mut cx, live_screen_id(run));
+    assert_close(live.size.width, metrics.cell_width * 40);
+    assert_close(live.size.height, metrics.line_height * 2);
+    // A wider pane letterboxes it (spec §7.6).
+    let cells = painted(&mut cx, pane_id::CELLS.to_owned());
+    assert!(live.size.width < cells.size.width);
+    assert!(live.top() >= painted(&mut cx, console_ui::cell::header_id(cell)).bottom());
+
+    // A narrower pane clips it: the screen keeps its size.
+    cx.simulate_resize(size(px(480.), px(400.)));
+    settle(&mut cx, &daemon);
+    let live = painted(&mut cx, live_screen_id(run));
+    let cells = painted(&mut cx, pane_id::CELLS.to_owned());
+    assert_close(live.size.width, metrics.cell_width * 40);
+    assert!(live.size.width > cells.size.width, "{live:?} in {cells:?}");
+
+    // The running cell offers to interrupt it; the click becomes a request (spec §3.10).
+    cx.simulate_resize(size(px(1100.), px(700.)));
+    settle(&mut cx, &daemon);
+    let interrupt = painted(&mut cx, action_id(cell, CellAction::Interrupt));
+    cx.simulate_click(interrupt.center(), Modifiers::none());
+    settle(&mut cx, &daemon);
+    let document = daemon.lock().surface.document;
+    assert!(daemon.received().contains(&DaemonRequest::Interrupt { document, run }));
+}
+
+#[gpui::test]
+fn a_full_screen_program_fills_the_pane_and_the_document_returns_after(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let (cell, run) = daemon.command("nvim notes.txt", &[]);
+    daemon.lock().screens.insert(run, screen(run, 40, 10, true, &[(0, "~"), (9, "notes.txt")]));
+    let (window, mut cx) = open(cx, &daemon);
+
+    // Spec §5.4: the alternate screen fills the pane, and the cells are not drawn.
+    assert_eq!(shown(window, &cx).full_screen, Some(run));
+    let full = painted(&mut cx, pane_id::FULL_SCREEN.to_owned());
+    assert_eq!(bounds_of(&mut cx, pane_id::CELLS.to_owned()), None);
+    let live = painted(&mut cx, live_screen_id(run));
+    assert!(live.top() >= full.top() && live.left() >= full.left());
+    assert_close(live.size.height, metrics(&mut cx).line_height * 10);
+
+    // The program leaves the alternate screen: the cell returns to the document.
+    daemon.say(DaemonEvent::Screen(screen(run, 40, 10, false, &[(0, "$")])));
+    settle(&mut cx, &daemon);
+    assert_eq!(shown(window, &cx).full_screen, None);
+    assert_eq!(bounds_of(&mut cx, pane_id::FULL_SCREEN.to_owned()), None);
+    painted(&mut cx, pane_id::CELLS.to_owned());
+    painted(&mut cx, live_screen_id(run));
+
+    // The run ends: one cell, finished, and no live screen (spec §3.5 "On finish").
+    daemon.change(|document| {
+        document.finish_run(run, RunStatus::Succeeded, Timestamp(2_000), None, true).unwrap()
+    });
+    settle(&mut cx, &daemon);
+    let text = shown(window, &cx);
+    assert_eq!(text.cells, ["run 1, succeeded, 1 second, command: \"nvim notes.txt\""]);
+    assert_eq!(bounds_of(&mut cx, live_screen_id(run)), None);
+    painted(&mut cx, console_ui::cell::header_id(cell));
+}
+
+#[gpui::test]
+fn output_and_system_cells_are_shown_with_their_headings(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let (startup, restarted, background) = (CellId::new(), CellId::new(), CellId::new());
+    {
+        let mut state = daemon.lock();
+        let kernel = state.kernel.id;
+        let output = |lines: u64| OutputCell {
+            kernel_session: kernel,
+            started_at: Timestamp(1_700_000_000_000),
+            output: OutputSize { lines, bytes: 10, longest_line_cells: 10, first_line: 0 },
+            sealed: true,
+        };
+        state.document.append_notice(startup, SystemNotice::StartupOutput(output(3))).unwrap();
+        let notice = SystemNotice::KernelRestarted { kernel_session: kernel };
+        state.document.append_notice(restarted, notice).unwrap();
+        state
+            .document
+            .append_output_cell(background, kernel, Timestamp(1_700_000_000_000))
+            .unwrap();
+        let grown = OutputSize { lines: 1, bytes: 4, longest_line_cells: 4, first_line: 0 };
+        state.document.grow_output(OutputSource::Cell(background), grown).unwrap();
+        state.lines.insert(OutputSource::Cell(startup), vec![line("a"), line("b"), line("c")]);
+        state.lines.insert(OutputSource::Cell(background), vec![line("done")]);
+    }
+    let (window, mut cx) = open(cx, &daemon);
+
+    let at = local_time(Timestamp(1_700_000_000_000));
+    assert_eq!(
+        shown(window, &cx).cells,
+        [
+            "Kernel startup output, 3 lines, collapsed".to_owned(),
+            "Kernel restarted".to_owned(),
+            format!("background output · {at}, 1 line"),
+        ]
+    );
+    // Startup output is collapsed (spec §4.4 item 7): not fetched, not drawn.
+    assert_eq!(bounds_of(&mut cx, output_id(startup, "lines")), None);
+    painted(&mut cx, output_id(background, "lines"));
+    assert!(!daemon.received().contains(&DaemonRequest::Fetch {
+        source: OutputSource::Cell(startup),
+        first_line: 0,
+        max_lines: 3
+    }));
+
+    // Expanding it fetches and draws its lines.
+    let toggle = painted(&mut cx, action_id(startup, CellAction::ToggleCollapse));
+    cx.simulate_click(toggle.center(), Modifiers::none());
+    settle(&mut cx, &daemon);
+    assert_eq!(shown(window, &cx).cells[0], "Kernel startup output, 3 lines");
+    let lines = painted(&mut cx, output_id(startup, "lines"));
+    assert_close(lines.size.height, metrics(&mut cx).line_height * 3);
+}
+
+#[gpui::test]
+fn run_again_asks_the_daemon_and_changes_nothing_by_itself(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let (cell, run) = daemon.command("cargo test", &["ok"]);
+    daemon
+        .lock()
+        .document
+        .finish_run(run, RunStatus::Failed(101), Timestamp(4_000), None, false)
+        .unwrap();
+    let (window, mut cx) = open(cx, &daemon);
+    assert!(shown(window, &cx).cells[0].starts_with("run 1, failed, exit code 101"));
+
+    let again = painted(&mut cx, action_id(cell, CellAction::RunAgain));
+    cx.simulate_click(again.center(), Modifiers::none());
+    settle(&mut cx, &daemon);
+    let document = daemon.lock().surface.document;
+    let revision = daemon.lock().document.cell(cell).map(|c| c.revision).unwrap();
+    assert!(daemon.received().contains(&DaemonRequest::RunAgain { document, cell, revision }));
+    // The document changes only when the daemon says so.
+    assert!(shown(window, &cx).cells[0].starts_with("run 1, failed"));
+}
+
+#[gpui::test]
+fn the_terminal_size_follows_the_pane(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let (window, mut cx) = open(cx, &daemon);
+    let size_now = |cx: &VisualTestContext| {
+        window.read_with(cx, |root, cx| root.pane().read(cx).terminal_size()).unwrap()
+    };
+    let wide = size_now(&cx).expect("measured once the pane was painted");
+
+    cx.simulate_resize(size(px(640.), px(400.)));
+    settle(&mut cx, &daemon);
+    let narrow = size_now(&cx).expect("measured again");
+    assert!(narrow.cols() < wide.cols(), "{narrow:?} vs {wide:?}");
+    assert!(narrow.rows() < wide.rows(), "{narrow:?} vs {wide:?}");
+    // What fits the pane's body, in the terminal font.
+    let metrics = metrics(&mut cx);
+    let body = painted(&mut cx, pane_id::CELLS.to_owned());
+    let fits = f32::from(body.size.width - px(16.)) / f32::from(metrics.cell_width);
+    assert!((f32::from(narrow.cols()) - fits.floor()).abs() <= 1., "{narrow:?}, {fits}");
+}
+
+#[gpui::test]
+fn a_new_connection_resumes_the_document(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let (_cell, run) = daemon.command("ls", &["a"]);
+    daemon
+        .lock()
+        .document
+        .finish_run(run, RunStatus::Succeeded, Timestamp(2_000), None, false)
+        .unwrap();
+    let (window, mut cx) = open(cx, &daemon);
+    let seq = daemon.lock().document.seq();
+    cx.executor().advance_clock(STABLE_CONNECTION);
+    settle(&mut cx, &daemon);
+
+    daemon.drop_connection("the daemon closed the connection");
+    settle(&mut cx, &daemon);
+    assert_eq!(daemon.lock().connects, 2, "a connection that worked is retried at once");
+    let document = daemon.lock().surface.document;
+    let subscriptions: Vec<DaemonRequest> = daemon
+        .received()
+        .into_iter()
+        .filter(|request| matches!(request, DaemonRequest::SubscribeDocument { .. }))
+        .collect();
+    assert_eq!(
+        subscriptions,
+        [
+            DaemonRequest::SubscribeDocument { document, resume_after: None },
+            DaemonRequest::SubscribeDocument { document, resume_after: Some(seq) },
+        ]
+    );
+    // The lines that were fetched are not fetched again: a line never changes (spec §7.4).
+    let fetches =
+        daemon.received().iter().filter(|r| matches!(r, DaemonRequest::Fetch { .. })).count();
+    assert_eq!(fetches, 1);
+    assert_eq!(shown(window, &cx).cells.len(), 1);
+}
+
+/// Spec §1.5 M-09: a pane whose cells are finished renders nothing while nothing changes.
+#[gpui::test]
+fn an_idle_pane_renders_no_frame(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let (_cell, run) = daemon.command("git status", &["clean"]);
+    daemon
+        .lock()
+        .document
+        .finish_run(run, RunStatus::Succeeded, Timestamp(2_000), None, false)
+        .unwrap();
+    let (window, mut cx) = open(cx, &daemon);
+    let renders = |cx: &VisualTestContext| {
+        window.read_with(cx, |root, cx| root.pane().read(cx).render_count()).unwrap()
+    };
+    let before = renders(&cx);
+    for _ in 0..100 {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        assert_eq!(cx.update(|window, cx| window.simulate_next_frame(cx)), 0);
+    }
+    assert_eq!(renders(&cx), before);
+}
+
+/// Spec §3.10: closing the window ends nothing in the daemon; the connection is dropped.
+#[gpui::test]
+fn closing_the_window_drops_the_connection_and_nothing_else(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    daemon.command("cargo run", &[]);
+    let (_window, mut cx) = open(cx, &daemon);
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+    // The pane sent nothing but subscriptions and fetches: no request ends anything.
+    for request in daemon.received() {
+        assert!(
+            matches!(
+                request,
+                DaemonRequest::SubscribeDocument { .. }
+                    | DaemonRequest::SubscribeScreen(_)
+                    | DaemonRequest::Fetch { .. }
+            ),
+            "{request:?}"
+        );
+    }
+    let events = daemon.lock().events.clone().expect("the daemon's side is still there");
+    assert!(events.is_closed(), "the link was dropped");
+}

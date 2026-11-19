@@ -1,7 +1,7 @@
-//! Untrusted text, made safe to show (spec §13.2, §5.4 rule 5, §8.2).
+//! Untrusted text, made safe to show (spec §12.2, §8.5).
 //!
-//! Command text, working directories, kind ids and fallback texts come from the terminal byte
-//! stream or from a producer. The chrome shows them as plain text and nothing else: nothing in
+//! Command text, working directories, kind ids and fallback texts come from a user, the terminal
+//! byte stream or a producer. The chrome shows them as plain text and nothing else: nothing in
 //! them is interpreted. Three things could still hurt a reader or the application, and all are
 //! handled here:
 //!
@@ -10,7 +10,7 @@
 //!   between two strings. Each such character is replaced by a visible mark such as `⟨U+202E⟩`.
 //! * **Text that is cut without saying so.** Every cut is marked with [`TRUNCATION_MARK`] or
 //!   [`CLUSTER_CUT_MARK`], or counted in [`DisplayCommand::hidden_lines`].
-//! * **Text without end.** A fallback text may be 1 MB (spec §8.2), and one grapheme cluster
+//! * **Text without end.** A fallback text may be 1 MB (spec §9.5), and one grapheme cluster
 //!   may be a letter with ten thousand combining marks, which is one column wide. So text is
 //!   bounded in every unit that costs something:
 //!
@@ -26,11 +26,11 @@
 //!   only until it is full, and text behind the scan limits is never looked at.
 //!
 //! The functions never change the text they are given: the caller keeps the original for
-//! `CopyCommand` and `Rerun`.
+//! `CopyCommand` and `RunAgain`.
 
 use std::borrow::Cow;
 
-use console_domain::EnvPath;
+use console_domain::env::EnvPath;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -65,7 +65,7 @@ pub const MAX_TEXT_SCAN_BYTES: usize = 64 * 1024;
 /// while assistive technology is connected.
 pub const MAX_LABEL_BYTES: usize = 4096;
 
-/// Command text prepared for display by [`display_command`] (spec §4.6, §13.2).
+/// Command text prepared for display by [`display_command`] (spec §3.4, §12.2).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DisplayCommand {
     /// The lines to show, in order. No line is wider than the column limit or larger than
@@ -108,7 +108,7 @@ impl DisplayCommand {
     }
 }
 
-/// Prepares command text, or any other untrusted multi-line text, for display (spec §13.2:
+/// Prepares command text, or any other untrusted multi-line text, for display (spec §12.2:
 /// "sanitised, length-limited, never interpreted").
 ///
 /// * Line feeds separate lines; line feeds at the end of the text are dropped.
@@ -134,7 +134,7 @@ pub fn display_command(text: &str, max_lines: usize, max_cols: usize) -> Display
 }
 
 /// [`display_command`] for the body of a box that has its own title and frame, such as the
-/// fallback text of an error block (spec §8.2): the same bounds and marks, except that a
+/// fallback text of a rich-output item (spec §9.1): the same bounds and marks, except that a
 /// zero-width joiner or non-joiner (U+200D, U+200C) **inside** a grapheme cluster is shown
 /// as itself, so that `👩‍💻` is one emoji and joined scripts are written as they are. There
 /// it cannot make text pass for what Console asserts (a trust label, a header field). A
@@ -204,10 +204,10 @@ fn display_with(
     (shown, work)
 }
 
-/// A working directory as one line of at most `max_cols` columns (spec §4.6, §13.2).
+/// A working directory as one line of at most `max_cols` columns (spec §3.4, §12.2).
 ///
 /// The path is shown in the syntax of its own environment and is never translated (spec
-/// §11.3). It is bounded and its hidden characters are marked as in [`display_command`]; a
+/// §13.4). It is bounded and its hidden characters are marked as in [`display_command`]; a
 /// line feed or a TAB in a path is marked too, because a path is one line. A path that is too
 /// long keeps its end, which names the directory, and starts with [`TRUNCATION_MARK`].
 ///
@@ -886,7 +886,7 @@ mod tests {
         assert_eq!(lines("a\u{E0080}b", 1, 80), ["a⟨U+E0080⟩b"]);
     }
 
-    // --- bounds: clusters, bytes, and how much is read (spec §8.2, §13.2) -----------------------
+    // --- bounds: clusters, bytes, and how much is read (spec §9.5, §12.2) -----------------------
 
     #[test]
     fn a_cluster_keeps_only_its_first_code_points() {

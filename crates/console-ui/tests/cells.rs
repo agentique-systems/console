@@ -1,10 +1,10 @@
-//! Headless tests of the block chrome (spec §4.6, §5.2, §7.5, §8.2, §2.4 M-07).
+//! Headless tests of the cell chrome (spec §3.4, §4.9, §8.5, §1.5 M-09).
 //!
 //! They follow the pattern of `root_view.rs`: a GPUI app on the test platform, no OS window and
-//! no GPU. What a header says is decided by `console_ui::blocks::header_content` and tested as
+//! no GPU. What a header says is decided by `console_ui::cell::header_content` and tested as
 //! tables next to it; these tests check what the elements do in a window: which parts are
 //! painted and where, keyboard focus and activation, collapsing, and frame requests. The
-//! accessibility nodes are asserted element by element in `src/blocks`, because the test
+//! accessibility nodes are asserted element by element in `src/cell`, because the test
 //! platform builds no AccessKit tree (see `root_view.rs`).
 
 use std::cell::{Cell, RefCell};
@@ -13,15 +13,16 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use console_domain::{
-    BlockId, BlockLifecycle, CommandMeta, EnvPath, ExecEnv, ExitInfo, Timestamp, Trust,
-};
-use console_ui::blocks::{
-    BlockAction, BlockTheme, CommandHeaderModel, GENERIC_OUTPUT_HEADER_ID, HeaderContent,
-    HeaderPart, PREVIEW_HEAD_ROWS, PREVIEW_TAIL_ROWS, action_id, collapsed_notice,
-    collapsed_notice_id, collapsed_preview, command_header, command_header_from, error_block,
-    error_block_from, error_block_id, error_content, generic_output_header, header_content,
-    header_id, part_id,
+use console_domain::env::{EnvPath, ExecEnv};
+use console_domain::ids::{CellId, KernelSessionId, RunId};
+use console_domain::output::OutputSize;
+use console_domain::run::{Run, RunOrigin, RunStatus};
+use console_domain::time::Timestamp;
+use console_ui::cell::{
+    CellAction, CellTheme, CommandHeaderModel, HeaderContent, HeaderPart, Notice, NoticeModel,
+    PREVIEW_HEAD_LINES, PREVIEW_TAIL_LINES, action_id, cell_notice, collapsed_notice,
+    collapsed_notice_id, collapsed_preview, command_header, command_header_from, header_content,
+    header_id, notice_id, part_id,
 };
 use gpui::{
     App, Bounds, Context, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, Pixels,
@@ -36,26 +37,22 @@ const STARTED_MS: u64 = 1_000_000;
 enum Extra {
     /// Nothing.
     None,
-    /// An error block for unknown content, instead of the header.
-    Error { kind: &'static str, text: &'static str },
-    /// The same error block, drawn from content that was computed before.
-    CachedError { kind: &'static str, text: &'static str },
-    /// A generic-output header, instead of the command header.
-    GenericOutput,
-    /// Only the collapsed-rows notice, for this many hidden rows.
+    /// Only the collapsed-lines notice, for this many hidden lines.
     Notice(u64),
+    /// The heading of an output or system cell, instead of the command header.
+    CellNotice(Notice, u64, bool),
 }
 
-/// A view that shows one block's chrome at the top of the window, as the block list will.
+/// A view that shows one cell's chrome at the top of the window, as the notebook pane does.
 struct ChromeView {
     model: CommandHeaderModel,
-    theme: BlockTheme,
+    theme: CellTheme,
     extra: Extra,
-    /// Whether the command header is in the element tree at all. A block list that
-    /// virtualises does not build the chrome of a block outside its visible range.
+    /// Whether the command header is in the element tree at all. A pane that virtualises does
+    /// not build the chrome of a cell outside its visible range.
     show_header: bool,
     /// Whether the header is in the tree but clipped away: inside a container without height
-    /// that hides its overflow, as a block scrolled out of a list that does not virtualise.
+    /// that hides its overflow, as a cell scrolled out of a list that does not virtualise.
     clip_header: bool,
     /// Content the caller computed earlier, drawn with `command_header_from` in place of the
     /// model.
@@ -63,8 +60,8 @@ struct ChromeView {
     /// The wall clock the view reads when it renders, in milliseconds since the epoch.
     clock_ms: Rc<Cell<u64>>,
     /// Every action the chrome emitted.
-    actions: Rc<RefCell<Vec<(BlockId, BlockAction)>>>,
-    /// Whether the view applies `ToggleCollapse`, as the block list will.
+    actions: Rc<RefCell<Vec<(CellId, CellAction)>>>,
+    /// Whether the view applies `ToggleCollapse`, as the pane does.
     apply_toggle: bool,
     /// The clock value of every render.
     renders: Vec<u64>,
@@ -75,7 +72,7 @@ impl ChromeView {
         Self {
             clock_ms: Rc::new(Cell::new(model.now.0)),
             model,
-            theme: BlockTheme::dark(),
+            theme: CellTheme::dark(),
             extra: Extra::None,
             show_header: true,
             clip_header: false,
@@ -95,10 +92,10 @@ impl Render for ChromeView {
 
         // The chrome only emits; what an action does is the caller's business.
         let view = cx.weak_entity();
-        let on_action = move |block: BlockId, action: BlockAction, _: &mut Window, cx: &mut App| {
+        let on_action = move |cell: CellId, action: CellAction, _: &mut Window, cx: &mut App| {
             view.update(cx, |view, cx| {
-                view.actions.borrow_mut().push((block, action));
-                if view.apply_toggle && action == BlockAction::ToggleCollapse {
+                view.actions.borrow_mut().push((cell, action));
+                if view.apply_toggle && action == CellAction::ToggleCollapse {
                     view.model.collapsed = !view.model.collapsed;
                     cx.notify();
                 }
@@ -106,37 +103,33 @@ impl Render for ChromeView {
             .expect("the view is alive while its elements are");
         };
 
-        let block = self.model.block;
+        let cell = self.model.cell;
         let column = div().size_full().flex().flex_col();
-        match self.extra {
-            Extra::Error { kind, text } => {
-                column.child(error_block(block, kind, text, &self.theme))
+        match &self.extra {
+            Extra::Notice(hidden_lines) => {
+                column.child(collapsed_notice(cell, *hidden_lines, &self.theme, on_action))
             }
-            Extra::CachedError { kind, text } => {
-                let content = error_content(kind, text);
-                column.child(error_block_from(block, &content, &self.theme))
-            }
-            Extra::GenericOutput => column.child(generic_output_header(&self.theme)),
-            Extra::Notice(hidden_rows) => {
-                column.child(collapsed_notice(block, hidden_rows, &self.theme, on_action))
+            Extra::CellNotice(notice, lines, collapsed) => {
+                let model = NoticeModel {
+                    cell,
+                    notice: notice.clone(),
+                    lines: *lines,
+                    collapsed: *collapsed,
+                };
+                column.child(cell_notice(&model, &self.theme, on_action))
             }
             Extra::None if !self.show_header => column,
             Extra::None => {
+                let lines = 0..self.model.output_lines();
                 let preview = self
                     .model
                     .collapsed
-                    .then(|| {
-                        collapsed_preview(
-                            self.model.total_rows,
-                            PREVIEW_HEAD_ROWS,
-                            PREVIEW_TAIL_ROWS,
-                        )
-                    })
+                    .then(|| collapsed_preview(lines, PREVIEW_HEAD_LINES, PREVIEW_TAIL_LINES))
                     .flatten();
                 let header = match &self.cached {
                     Some(content) => {
                         let content = Arc::clone(content);
-                        command_header_from(block, content, &self.theme, on_action.clone())
+                        command_header_from(cell, content, &self.theme, on_action.clone())
                             .into_any_element()
                     }
                     None => command_header(&self.model, &self.theme, on_action.clone())
@@ -148,54 +141,76 @@ impl Render for ChromeView {
                     header
                 };
                 column.child(header).children(preview.map(|preview| {
-                    collapsed_notice(block, preview.hidden_rows(), &self.theme, on_action)
+                    collapsed_notice(cell, preview.hidden_lines(), &self.theme, on_action)
                 }))
             }
         }
     }
 }
 
-/// A finished, verified `cargo test` on the host: 12 s, exit 0, 40 rows, not collapsed.
+/// Run 7 of `cargo test` on the host: 12 s, exit 0, 40 lines, verified.
+fn succeeded_run(cell: CellId) -> Run {
+    Run {
+        id: RunId::new(),
+        cell,
+        kernel_session: KernelSessionId::new(),
+        execution_number: Some(7),
+        submitted_text: "cargo test".to_owned(),
+        origin: RunOrigin::User,
+        verified: true,
+        status: RunStatus::Succeeded,
+        started_at: Some(Timestamp(STARTED_MS)),
+        ended_at: Some(Timestamp(STARTED_MS + 12_000)),
+        cwd_before: None,
+        cwd_after: None,
+        output: OutputSize { lines: 40, bytes: 400, longest_line_cells: 20, first_line: 0 },
+        interactive: false,
+    }
+}
+
+/// A finished, verified `cargo test` on the host: 12 s, exit 0, 40 lines, not collapsed.
 fn finished() -> CommandHeaderModel {
+    let cell = CellId::new();
     CommandHeaderModel {
-        block: BlockId::new(),
-        meta: CommandMeta {
-            command: Some("cargo test".to_owned()),
-            cwd: None,
-            started_at: Some(Timestamp(STARTED_MS)),
-            ended_at: Some(Timestamp(STARTED_MS + 12_000)),
-            exit: Some(ExitInfo::Code(0)),
-        },
-        lifecycle: BlockLifecycle::Finished,
-        trust: Trust::Verified,
+        cell,
+        text: "cargo test".to_owned(),
+        run: Some(succeeded_run(cell)),
+        earlier_runs: 0,
         exec_env: ExecEnv::Host,
         now: Timestamp(STARTED_MS + 60_000),
         collapsed: false,
-        total_rows: 40,
-        command_truncated: false,
+        can_run: true,
     }
+}
+
+/// The run of `model`, to change it.
+fn run(model: &mut CommandHeaderModel) -> &mut Run {
+    model.run.as_mut().expect("the model has a run")
 }
 
 /// The same command, still running, `elapsed_ms` after its start.
 fn running(elapsed_ms: u64) -> CommandHeaderModel {
     let mut model = finished();
-    model.lifecycle = BlockLifecycle::Active;
-    model.meta.ended_at = None;
-    model.meta.exit = None;
+    run(&mut model).status = RunStatus::Running;
+    run(&mut model).ended_at = None;
     model.now = Timestamp(STARTED_MS + elapsed_ms);
     model
 }
 
-/// A header with every part: failed, in a directory, in WSL, unverified, collapsed.
+/// A header with every part: failed, in a directory, in WSL, unverified, from a runbook, with
+/// earlier runs, collapsed.
 fn full() -> CommandHeaderModel {
     let mut model = finished();
-    model.meta.exit = Some(ExitInfo::Code(101));
-    model.meta.cwd =
+    let run = run(&mut model);
+    run.status = RunStatus::Failed(101);
+    run.cwd_before =
         Some(EnvPath::Wsl { distro: "Ubuntu".to_owned(), path: "/home/u/app".to_owned() });
+    run.verified = false;
+    run.origin = RunOrigin::Runbook;
+    run.output.lines = 12_000;
     model.exec_env = ExecEnv::Wsl { distro: "Ubuntu".to_owned() };
-    model.trust = Trust::Unverified;
+    model.earlier_runs = 2;
     model.collapsed = true;
-    model.total_rows = 12_000;
     model
 }
 
@@ -226,8 +241,8 @@ fn painted(cx: &mut VisualTestContext, id: String) -> Bounds<Pixels> {
     bounds
 }
 
-fn part(cx: &mut VisualTestContext, block: BlockId, part: HeaderPart) -> Option<Bounds<Pixels>> {
-    bounds_of(cx, part_id(block, part))
+fn part(cx: &mut VisualTestContext, cell: CellId, part: HeaderPart) -> Option<Bounds<Pixels>> {
+    bounds_of(cx, part_id(cell, part))
 }
 
 /// True when `inner` lies inside `outer`.
@@ -238,7 +253,7 @@ fn inside(inner: Bounds<Pixels>, outer: Bounds<Pixels>) -> bool {
         && inner.bottom() <= outer.bottom()
 }
 
-fn actions(window: WindowHandle<ChromeView>, cx: &VisualTestContext) -> Vec<BlockAction> {
+fn actions(window: WindowHandle<ChromeView>, cx: &VisualTestContext) -> Vec<CellAction> {
     window
         .read_with(cx, |view, _| view.actions.borrow().iter().map(|(_, action)| *action).collect())
         .unwrap()
@@ -287,109 +302,116 @@ fn press(cx: &mut VisualTestContext, key: &'static str) {
 #[test]
 fn elements_borrow_nothing_from_their_arguments() {
     fn owned(_: impl IntoElement + 'static) {}
-    let on_action = |_: BlockId, _: BlockAction, _: &mut Window, _: &mut App| {};
-    let block = BlockId::new();
+    let on_action = |_: CellId, _: CellAction, _: &mut Window, _: &mut App| {};
+    let cell = CellId::new();
 
-    owned(command_header(&finished(), &BlockTheme::dark(), on_action));
+    owned(command_header(&finished(), &CellTheme::dark(), on_action));
     let content = Arc::new(header_content(&full()));
-    owned(command_header_from(block, content, &BlockTheme::light(), on_action));
-    owned(generic_output_header(&BlockTheme::high_contrast()));
-    owned(collapsed_notice(block, 3, &BlockTheme::dark(), on_action));
-    owned(error_block(block, &String::from("kind"), &String::from("text"), &BlockTheme::dark()));
-    owned(error_block_from(block, &error_content("kind", "text"), &BlockTheme::dark()));
+    owned(command_header_from(cell, content, &CellTheme::light(), on_action));
+    owned(collapsed_notice(cell, 3, &CellTheme::dark(), on_action));
+    let notice = NoticeModel { cell, notice: Notice::KernelRestarted, lines: 0, collapsed: false };
+    owned(cell_notice(&notice, &CellTheme::high_contrast(), on_action));
 }
 
-// --- required test 5: what the header shows ---------------------------------------------------
+// --- what the header shows -----------------------------------------------------------------
 
 #[gpui::test]
 fn header_paints_every_part_that_was_received(cx: &mut TestAppContext) {
     let model = full();
-    let block = model.block;
+    let cell = model.cell;
+    let offered = header_content(&model).actions;
     let (_window, mut cx) = open(cx, ChromeView::new(model));
     let viewport = cx.update(|window, _| window.viewport_size());
 
-    let header = painted(&mut cx, header_id(block));
+    let header = painted(&mut cx, header_id(cell));
     assert_eq!(header.origin, gpui::point(px(0.), px(0.)));
     assert_eq!(header.size.width, viewport.width, "a header is as wide as its pane");
 
-    let parts = [
-        HeaderPart::Command,
+    let number = painted(&mut cx, part_id(cell, HeaderPart::Number));
+    let command = painted(&mut cx, part_id(cell, HeaderPart::Command));
+    assert!(inside(number, header) && inside(command, header));
+    assert!(number.right() <= command.left(), "the number stands before the command");
+
+    let facts = [
         HeaderPart::Status,
         HeaderPart::Duration,
         HeaderPart::Cwd,
         HeaderPart::EnvTag,
         HeaderPart::TrustBadge,
-        HeaderPart::Rows,
+        HeaderPart::Origin,
+        HeaderPart::EarlierRuns,
+        HeaderPart::Lines,
     ];
-    let mut facts = Vec::new();
-    for part in parts {
-        let bounds = painted(&mut cx, part_id(block, part));
-        assert!(inside(bounds, header), "{part:?} at {bounds:?} is outside {header:?}");
-        if part != HeaderPart::Command {
-            facts.push((part, bounds));
-        }
+    let mut painted_facts = Vec::new();
+    for fact in facts {
+        let bounds = painted(&mut cx, part_id(cell, fact));
+        assert!(inside(bounds, header), "{fact:?} at {bounds:?} is outside {header:?}");
+        painted_facts.push((fact, bounds));
     }
     // The facts are on one line below the command, in reading order.
-    let command = painted(&mut cx, part_id(block, HeaderPart::Command));
-    for pair in facts.windows(2) {
+    for pair in painted_facts.windows(2) {
         let ((left_part, left), (right_part, right)) = (pair[0], pair[1]);
         assert!(left.right() <= right.left(), "{left_part:?} overlaps {right_part:?}");
         assert!(left.top() >= command.bottom(), "{left_part:?} is not below the command");
     }
 
-    for action in BlockAction::ALL {
-        let button = painted(&mut cx, action_id(block, action));
+    assert!(!offered.is_empty());
+    for action in offered {
+        let button = painted(&mut cx, action_id(cell, action));
         assert!(inside(button, header), "{action:?} at {button:?} is outside {header:?}");
     }
 }
 
 #[gpui::test]
 fn absent_fields_paint_nothing(cx: &mut TestAppContext) {
-    // No command text, no times, no exit, no directory; verified; on the host; expanded.
+    // A cell without text and without a run: nothing of a run is shown or invented.
     let mut model = finished();
-    model.meta = CommandMeta::default();
-    let block = model.block;
+    model.text = String::new();
+    model.run = None;
+    let cell = model.cell;
     let (_window, mut cx) = open(cx, ChromeView::new(model));
 
-    painted(&mut cx, header_id(block));
-    // The status is always there: "exit unknown" is a statement, not a guess.
-    painted(&mut cx, part_id(block, HeaderPart::Status));
+    painted(&mut cx, header_id(cell));
+    // The status part is there: "not run" is a statement, not a guess.
+    painted(&mut cx, part_id(cell, HeaderPart::Status));
     for absent in [
+        HeaderPart::Number,
         HeaderPart::Command,
+        HeaderPart::StatusIcon,
         HeaderPart::Duration,
         HeaderPart::Cwd,
         HeaderPart::EnvTag,
         HeaderPart::TrustBadge,
-        HeaderPart::Rows,
+        HeaderPart::Origin,
+        HeaderPart::EarlierRuns,
+        HeaderPart::Lines,
     ] {
-        assert_eq!(part(&mut cx, block, absent), None, "{absent:?} was painted");
+        assert_eq!(part(&mut cx, cell, absent), None, "{absent:?} was painted");
     }
-
-    // What needs the command text is not offered.
-    for action in BlockAction::ALL {
-        let button = bounds_of(&mut cx, action_id(block, action));
-        let needs_command = matches!(action, BlockAction::CopyCommand | BlockAction::Rerun);
-        assert_eq!(button.is_none(), needs_command, "{action:?}");
+    // Nothing to collapse, copy, run again or interrupt.
+    for action in CellAction::ALL {
+        assert_eq!(bounds_of(&mut cx, action_id(cell, action)), None, "{action:?}");
     }
 }
 
 #[gpui::test]
 fn each_part_follows_its_own_field(cx: &mut TestAppContext) {
     let model = finished();
-    let block = model.block;
+    let cell = model.cell;
     let (window, mut cx) = open(cx, ChromeView::new(model));
-    let shown = |cx: &mut VisualTestContext, part_kind| part(cx, block, part_kind).is_some();
+    let shown = |cx: &mut VisualTestContext, part_kind| part(cx, cell, part_kind).is_some();
 
+    assert!(shown(&mut cx, HeaderPart::Number));
     assert!(shown(&mut cx, HeaderPart::Command));
     assert!(shown(&mut cx, HeaderPart::Duration));
-    for part in [HeaderPart::Cwd, HeaderPart::EnvTag, HeaderPart::TrustBadge, HeaderPart::Rows] {
+    for part in [HeaderPart::Cwd, HeaderPart::EnvTag, HeaderPart::TrustBadge, HeaderPart::Lines] {
         assert!(!shown(&mut cx, part), "{part:?}");
     }
 
-    change(window, &mut cx, |view| view.model.trust = Trust::Unverified);
+    change(window, &mut cx, |view| run(&mut view.model).verified = false);
     assert!(shown(&mut cx, HeaderPart::TrustBadge), "unverified metadata is labelled");
     assert!(!shown(&mut cx, HeaderPart::EnvTag));
-    change(window, &mut cx, |view| view.model.trust = Trust::Verified);
+    change(window, &mut cx, |view| run(&mut view.model).verified = true);
     assert!(!shown(&mut cx, HeaderPart::TrustBadge), "verified metadata has no badge");
 
     change(window, &mut cx, |view| {
@@ -399,14 +421,17 @@ fn each_part_follows_its_own_field(cx: &mut TestAppContext) {
     assert!(!shown(&mut cx, HeaderPart::Cwd));
 
     change(window, &mut cx, |view| {
-        view.model.meta.cwd = Some(EnvPath::Host(PathBuf::from("C:\\src\\console")));
+        run(&mut view.model).cwd_before = Some(EnvPath::Host(PathBuf::from("C:\\src\\console")));
     });
     assert!(shown(&mut cx, HeaderPart::Cwd));
 
-    change(window, &mut cx, |view| view.model.meta.ended_at = None);
+    change(window, &mut cx, |view| view.model.earlier_runs = 1);
+    assert!(shown(&mut cx, HeaderPart::EarlierRuns));
+
+    change(window, &mut cx, |view| run(&mut view.model).ended_at = None);
     assert!(!shown(&mut cx, HeaderPart::Duration), "no end time, no duration");
 
-    change(window, &mut cx, |view| view.model.meta.command = None);
+    change(window, &mut cx, |view| view.model.text = String::new());
     assert!(!shown(&mut cx, HeaderPart::Command), "no command text, no command line");
 }
 
@@ -416,11 +441,11 @@ fn each_part_follows_its_own_field(cx: &mut TestAppContext) {
 #[gpui::test]
 fn painted_text_is_the_text_of_the_content(cx: &mut TestAppContext) {
     let mut model = finished();
-    model.meta.cwd = Some(EnvPath::Host(PathBuf::from("/srv")));
-    let block = model.block;
+    run(&mut model).cwd_before = Some(EnvPath::Host(PathBuf::from("/srv")));
+    let cell = model.cell;
     let (window, mut cx) = open(cx, ChromeView::new(model));
     let width = |cx: &mut VisualTestContext, part_kind| {
-        f32::from(part(cx, block, part_kind).expect("the part is painted").size.width)
+        f32::from(part(cx, cell, part_kind).expect("the part is painted").size.width)
     };
     let content = |cx: &VisualTestContext| {
         window.read_with(cx, |view, _| header_content(&view.model)).unwrap()
@@ -434,8 +459,8 @@ fn painted_text_is_the_text_of_the_content(cx: &mut TestAppContext) {
     assert!((duration_width - cwd_width).abs() < 0.5, "both are four characters");
 
     change(window, &mut cx, |view| {
-        view.model.meta.ended_at = Some(Timestamp(STARTED_MS + 185_000));
-        view.model.meta.cwd = Some(EnvPath::Host(PathBuf::from("/srv/app/src")));
+        run(&mut view.model).ended_at = Some(Timestamp(STARTED_MS + 185_000));
+        run(&mut view.model).cwd_before = Some(EnvPath::Host(PathBuf::from("/srv/app/src")));
     });
     let second = content(&cx);
     assert_eq!(second.duration.as_deref(), Some("3 m 05 s"));
@@ -444,29 +469,29 @@ fn painted_text_is_the_text_of_the_content(cx: &mut TestAppContext) {
     assert!((width(&mut cx, HeaderPart::Cwd) - cwd_width * 3.).abs() < 0.5);
 }
 
-/// Blocker 2 of the review (spec §4.6, §7.5: "color, icon, and text, never color alone"): the
-/// status part of the painted header holds two things, a glyph and the words of the status.
-/// Which glyph and which words is pinned next to `status_presentation` and `status_face`; this
-/// test pins that the element draws both, the glyph first, with the lengths they must have.
+/// Spec §3.4, §8.5 ("icon, text, and colour, never colour alone"): the status part of the
+/// painted header holds two things, a glyph and the words of the status. Which glyph and which
+/// words is pinned next to `status_presentation`; this test pins that the element draws both,
+/// the glyph first, with the lengths they must have.
 #[gpui::test]
 fn the_status_part_paints_a_glyph_and_the_words(cx: &mut TestAppContext) {
     let mut model = finished();
     // Forty characters in the font size of the status: a fortieth of their width is the
     // advance of one character. (Layout rounds the edges of every element to whole pixels,
     // so a width is exact to within a pixel; forty characters make that error small.)
-    model.meta.cwd = Some(EnvPath::Host(PathBuf::from(format!("/{}", "a".repeat(39)))));
-    let block = model.block;
+    run(&mut model).cwd_before = Some(EnvPath::Host(PathBuf::from(format!("/{}", "a".repeat(39)))));
+    let cell = model.cell;
     let (window, mut cx) = open(cx, ChromeView::new(model));
-    let advance = f32::from(painted(&mut cx, part_id(block, HeaderPart::Cwd)).size.width) / 40.;
+    let advance = f32::from(painted(&mut cx, part_id(cell, HeaderPart::Cwd)).size.width) / 40.;
     assert!(advance > 4., "one character is {advance} px wide");
 
     let check = |cx: &mut VisualTestContext, words: &str| {
         let content = window.read_with(cx, |view, _| header_content(&view.model)).unwrap();
-        assert_eq!(content.status.text, words);
+        assert_eq!(content.status.as_ref().map(|status| status.text.as_str()), Some(words));
 
-        let status = painted(cx, part_id(block, HeaderPart::Status));
-        let icon = painted(cx, part_id(block, HeaderPart::StatusIcon));
-        let text = painted(cx, part_id(block, HeaderPart::StatusText));
+        let status = painted(cx, part_id(cell, HeaderPart::Status));
+        let icon = painted(cx, part_id(cell, HeaderPart::StatusIcon));
+        let text = painted(cx, part_id(cell, HeaderPart::StatusText));
         assert!(inside(icon, status) && inside(text, status), "{words}: {icon:?} {text:?}");
         assert!(icon.right() <= text.left(), "{words}: the glyph stands before the words");
         // One glyph, and as many characters as the status has: a character more or less is
@@ -481,15 +506,17 @@ fn the_status_part_paints_a_glyph_and_the_words(cx: &mut TestAppContext) {
     };
 
     check(&mut cx, "succeeded");
-    change(window, &mut cx, |view| view.model.meta.exit = Some(ExitInfo::Code(101)));
+    change(window, &mut cx, |view| run(&mut view.model).status = RunStatus::Failed(101));
     check(&mut cx, "failed · exit 101");
-    change(window, &mut cx, |view| view.model.meta.exit = Some(ExitInfo::Unknown));
+    change(window, &mut cx, |view| run(&mut view.model).status = RunStatus::Unknown);
     check(&mut cx, "exit unknown");
-    change(window, &mut cx, |view| view.model.lifecycle = BlockLifecycle::Interrupted);
+    change(window, &mut cx, |view| run(&mut view.model).status = RunStatus::Interrupted);
     check(&mut cx, "interrupted");
+    change(window, &mut cx, |view| run(&mut view.model).status = RunStatus::Queued);
+    check(&mut cx, "queued");
     change(window, &mut cx, |view| {
-        view.model.lifecycle = BlockLifecycle::Active;
-        view.model.meta.ended_at = None;
+        run(&mut view.model).status = RunStatus::Running;
+        run(&mut view.model).ended_at = None;
     });
     check(&mut cx, "running");
     // Reduced motion changes the glyph, not that there is one.
@@ -498,11 +525,11 @@ fn the_status_part_paints_a_glyph_and_the_words(cx: &mut TestAppContext) {
     check(&mut cx, "running");
 }
 
-/// Follow-up 4 of the review: content the caller computed earlier is drawn as it is.
+/// Content the caller computed earlier is drawn as it is.
 #[gpui::test]
 fn prebuilt_content_is_what_the_header_draws(cx: &mut TestAppContext) {
     let model = full();
-    let block = model.block;
+    let cell = model.cell;
     let content = Arc::new(header_content(&model));
     let mut view = ChromeView::new(model);
     view.cached = Some(Arc::clone(&content));
@@ -510,6 +537,7 @@ fn prebuilt_content_is_what_the_header_draws(cx: &mut TestAppContext) {
 
     // Every part of the content is painted, and the actions work as with fresh content.
     for part in [
+        HeaderPart::Number,
         HeaderPart::Command,
         HeaderPart::StatusIcon,
         HeaderPart::StatusText,
@@ -517,61 +545,66 @@ fn prebuilt_content_is_what_the_header_draws(cx: &mut TestAppContext) {
         HeaderPart::Cwd,
         HeaderPart::EnvTag,
         HeaderPart::TrustBadge,
-        HeaderPart::Rows,
+        HeaderPart::Origin,
+        HeaderPart::EarlierRuns,
+        HeaderPart::Lines,
     ] {
-        painted(&mut cx, part_id(block, part));
+        painted(&mut cx, part_id(cell, part));
     }
-    let export = painted(&mut cx, action_id(block, BlockAction::Export));
-    cx.simulate_click(export.center(), Modifiers::none());
-    assert_eq!(actions(window, &cx), [BlockAction::Export]);
+    let again = painted(&mut cx, action_id(cell, CellAction::RunAgain));
+    cx.simulate_click(again.center(), Modifiers::none());
+    assert_eq!(actions(window, &cx), [CellAction::RunAgain]);
 
     // The header draws the content it was given and derives nothing from the model: the
     // model changes, the cached content does not, and neither does the header.
     change(window, &mut cx, |view| {
-        view.model.trust = Trust::Verified;
-        view.model.meta.cwd = None;
+        run(&mut view.model).verified = true;
+        run(&mut view.model).cwd_before = None;
     });
-    painted(&mut cx, part_id(block, HeaderPart::TrustBadge));
-    painted(&mut cx, part_id(block, HeaderPart::Cwd));
+    painted(&mut cx, part_id(cell, HeaderPart::TrustBadge));
+    painted(&mut cx, part_id(cell, HeaderPart::Cwd));
 
-    // New content, as a new revision of the block would bring it.
+    // New content, as a new revision of the cell would bring it.
     change(window, &mut cx, |view| {
         view.cached = Some(Arc::new(header_content(&view.model)));
     });
-    assert_eq!(part(&mut cx, block, HeaderPart::TrustBadge), None);
-    assert_eq!(part(&mut cx, block, HeaderPart::Cwd), None);
+    assert_eq!(part(&mut cx, cell, HeaderPart::TrustBadge), None);
+    assert_eq!(part(&mut cx, cell, HeaderPart::Cwd), None);
 }
 
 #[gpui::test]
 fn a_multi_line_command_makes_the_header_taller(cx: &mut TestAppContext) {
     let model = finished();
-    let block = model.block;
+    let cell = model.cell;
     let (window, mut cx) = open(cx, ChromeView::new(model));
-    let one_line = painted(&mut cx, part_id(block, HeaderPart::Command)).size.height;
-    let header_height = painted(&mut cx, header_id(block)).size.height;
+    let one_line = painted(&mut cx, part_id(cell, HeaderPart::Command)).size.height;
+    let header_height = painted(&mut cx, header_id(cell)).size.height;
 
     change(window, &mut cx, |view| {
-        view.model.meta.command = Some("for f in *; do\n  echo $f\ndone".to_owned());
+        view.model.text = "foreach ($f in ls) {\n  $f\n}".to_owned();
     });
-    let three_lines = painted(&mut cx, part_id(block, HeaderPart::Command)).size.height;
+    let three_lines = painted(&mut cx, part_id(cell, HeaderPart::Command)).size.height;
     assert_eq!(three_lines, one_line * 3.);
-    assert_eq!(painted(&mut cx, header_id(block)).size.height, header_height + one_line * 2.);
+    assert_eq!(painted(&mut cx, header_id(cell)).size.height, header_height + one_line * 2.);
 
     // Ten lines: three are shown and one line says how many are not. The header stays small.
-    change(window, &mut cx, |view| {
-        view.model.meta.command = Some("line\n".repeat(10));
-    });
-    let cut = painted(&mut cx, part_id(block, HeaderPart::Command)).size.height;
+    change(window, &mut cx, |view| view.model.text = "line\n".repeat(10));
+    let cut = painted(&mut cx, part_id(cell, HeaderPart::Command)).size.height;
     assert!(cut > three_lines, "the note for the hidden lines takes a line");
     assert!(cut < one_line * 5., "{cut:?}");
 }
 
-// --- required test 5: keyboard, actions ---------------------------------------------------------
+// --- keyboard, actions -----------------------------------------------------------------------
 
 #[gpui::test]
 fn focus_goes_from_the_header_through_the_actions_and_each_emits(cx: &mut TestAppContext) {
     let model = finished();
-    let block = model.block;
+    let cell = model.cell;
+    let offered = header_content(&model).actions;
+    assert_eq!(
+        offered,
+        [CellAction::ToggleCollapse, CellAction::CopyCommand, CellAction::RunAgain]
+    );
     let (window, mut cx) = open(cx, ChromeView::new(model));
     assert!(cx.update(|window, cx| window.focused(cx)).is_none(), "nothing is focused at first");
 
@@ -584,31 +617,31 @@ fn focus_goes_from_the_header_through_the_actions_and_each_emits(cx: &mut TestAp
     assert_eq!(actions(window, &cx), [], "the header emits no action");
 
     // Then every action, in order; Enter activates the focused one.
-    for (index, action) in BlockAction::ALL.into_iter().enumerate() {
+    for (index, action) in offered.iter().enumerate() {
         focus_next(&mut cx);
         press(&mut cx, "enter");
         let emitted = actions(window, &cx);
         assert_eq!(emitted.len(), index + 1, "{action:?} emitted once");
-        assert_eq!(emitted[index], action, "tab stop {} is {action:?}", index + 2);
+        assert_eq!(emitted[index], *action, "tab stop {} is {action:?}", index + 2);
     }
 
-    // Every action carries the block it belongs to.
-    let blocks: Vec<BlockId> = window
-        .read_with(&cx, |view, _| view.actions.borrow().iter().map(|(b, _)| *b).collect())
+    // Every action carries the cell it belongs to.
+    let cells: Vec<CellId> = window
+        .read_with(&cx, |view, _| view.actions.borrow().iter().map(|(c, _)| *c).collect())
         .unwrap();
-    assert!(blocks.iter().all(|emitted| *emitted == block));
+    assert!(cells.iter().all(|emitted| *emitted == cell));
 
     // After the last action the focus is back on the header.
     focus_next(&mut cx);
     let focused = cx.update(|window, cx| window.focused(cx)).expect("something is focused");
     assert_eq!(focused, header_focus);
     press(&mut cx, "enter");
-    assert_eq!(actions(window, &cx).len(), BlockAction::ALL.len());
+    assert_eq!(actions(window, &cx).len(), offered.len());
 
     // The view did not apply any action: emitting changes nothing by itself.
     let model = window.read_with(&cx, |view, _| view.model.clone()).unwrap();
     assert!(!model.collapsed);
-    assert_eq!(model.meta.command.as_deref(), Some("cargo test"));
+    assert_eq!(model.text, "cargo test");
 }
 
 #[gpui::test]
@@ -618,85 +651,79 @@ fn space_activates_an_action_like_enter(cx: &mut TestAppContext) {
     focus_next(&mut cx); // collapse
     focus_next(&mut cx); // copy command
     press(&mut cx, "space");
-    assert_eq!(actions(window, &cx), [BlockAction::CopyCommand]);
+    assert_eq!(actions(window, &cx), [CellAction::CopyCommand]);
 
     // Another key activates nothing.
     press(&mut cx, "a");
     press(&mut cx, "escape");
-    assert_eq!(actions(window, &cx), [BlockAction::CopyCommand]);
+    assert_eq!(actions(window, &cx), [CellAction::CopyCommand]);
 }
 
 #[gpui::test]
 fn a_click_emits_the_action_of_the_button(cx: &mut TestAppContext) {
     let model = finished();
-    let block = model.block;
+    let cell = model.cell;
     let (window, mut cx) = open(cx, ChromeView::new(model));
 
-    for action in [BlockAction::Bookmark, BlockAction::Rerun, BlockAction::Export] {
-        let button = painted(&mut cx, action_id(block, action));
+    for action in [CellAction::RunAgain, CellAction::CopyCommand] {
+        let button = painted(&mut cx, action_id(cell, action));
         cx.simulate_click(button.center(), Modifiers::none());
     }
-    assert_eq!(
-        actions(window, &cx),
-        [BlockAction::Bookmark, BlockAction::Rerun, BlockAction::Export]
-    );
+    assert_eq!(actions(window, &cx), [CellAction::RunAgain, CellAction::CopyCommand]);
 
     // A click on the header outside its buttons emits nothing.
-    let status = painted(&mut cx, part_id(block, HeaderPart::Status));
+    let status = painted(&mut cx, part_id(cell, HeaderPart::Status));
     cx.simulate_click(status.center(), Modifiers::none());
-    assert_eq!(actions(window, &cx).len(), 3);
+    assert_eq!(actions(window, &cx).len(), 2);
+}
+
+#[gpui::test]
+fn a_running_cell_offers_interrupt(cx: &mut TestAppContext) {
+    let model = running(4_000);
+    let cell = model.cell;
+    let (window, mut cx) = open(cx, ChromeView::new(model));
+    assert_eq!(bounds_of(&mut cx, action_id(cell, CellAction::RunAgain)), None);
+    let interrupt = painted(&mut cx, action_id(cell, CellAction::Interrupt));
+    cx.simulate_click(interrupt.center(), Modifiers::none());
+    assert_eq!(actions(window, &cx), [CellAction::Interrupt]);
 }
 
 #[gpui::test]
 fn without_command_text_the_focus_skips_what_is_not_offered(cx: &mut TestAppContext) {
     let mut model = finished();
-    model.meta.command = None;
+    model.text = String::new();
     let (window, mut cx) = open(cx, ChromeView::new(model));
 
     focus_next(&mut cx); // header
-    for _ in 0..4 {
-        focus_next(&mut cx);
-        press(&mut cx, "enter");
-    }
-    assert_eq!(
-        actions(window, &cx),
-        [
-            BlockAction::ToggleCollapse,
-            BlockAction::CopyOutput,
-            BlockAction::Bookmark,
-            BlockAction::Export
-        ]
-    );
+    focus_next(&mut cx);
+    press(&mut cx, "enter");
+    assert_eq!(actions(window, &cx), [CellAction::ToggleCollapse]);
+    // Back on the header: there is no other stop.
+    focus_next(&mut cx);
+    press(&mut cx, "enter");
+    assert_eq!(actions(window, &cx), [CellAction::ToggleCollapse]);
 }
 
-/// The collapse toggle follows the rule of every other action: it is drawn, and is a tab
-/// stop, only when the content offers it. A caller that cannot collapse a block takes
-/// `ToggleCollapse` out of the content's actions (WP M1-16: an action that does nothing is not
-/// shown).
+/// The collapse toggle follows the rule of every other action: it is drawn, and is a tab stop,
+/// only when the content offers it.
 #[gpui::test]
 fn a_header_without_the_collapse_action_has_no_toggle(cx: &mut TestAppContext) {
     let model = finished();
-    let block = model.block;
+    let cell = model.cell;
     let mut content = header_content(&model);
-    content.actions.retain(|action| *action != BlockAction::ToggleCollapse);
+    content.actions.retain(|action| *action != CellAction::ToggleCollapse);
     let mut view = ChromeView::new(model);
     view.cached = Some(Arc::new(content));
     let (window, mut cx) = open(cx, view);
 
     // No toggle is painted; the command text and the other actions are.
-    assert_eq!(bounds_of(&mut cx, action_id(block, BlockAction::ToggleCollapse)), None);
-    let header = painted(&mut cx, header_id(block));
-    let command = painted(&mut cx, part_id(block, HeaderPart::Command));
+    assert_eq!(bounds_of(&mut cx, action_id(cell, CellAction::ToggleCollapse)), None);
+    let header = painted(&mut cx, header_id(cell));
+    let command = painted(&mut cx, part_id(cell, HeaderPart::Command));
     assert!(inside(command, header));
-    let offered = [
-        BlockAction::CopyCommand,
-        BlockAction::CopyOutput,
-        BlockAction::Rerun,
-        BlockAction::Bookmark,
-        BlockAction::Export,
-    ];
+    let offered = [CellAction::CopyCommand, CellAction::RunAgain];
     for action in offered {
-        painted(&mut cx, action_id(block, action));
+        painted(&mut cx, action_id(cell, action));
     }
 
     // The focus goes from the header straight to the first action that is offered, through
@@ -712,13 +739,14 @@ fn a_header_without_the_collapse_action_has_no_toggle(cx: &mut TestAppContext) {
     assert_eq!(cx.update(|window, cx| window.focused(cx)), Some(header_focus));
 }
 
-// --- required test 5: collapse ------------------------------------------------------------------
+// --- collapse --------------------------------------------------------------------------------
 
 #[gpui::test]
-fn collapse_toggles_and_shows_the_hidden_row_notice(cx: &mut TestAppContext) {
+fn collapse_toggles_and_shows_the_hidden_line_notice(cx: &mut TestAppContext) {
     let mut model = finished();
-    model.total_rows = 5_001;
-    let block = model.block;
+    run(&mut model).output.lines = 2_001;
+    let cell = model.cell;
+    let offered = header_content(&model).actions.len();
     let mut view = ChromeView::new(model);
     view.apply_toggle = true;
     let (window, mut cx) = open(cx, view);
@@ -726,198 +754,121 @@ fn collapse_toggles_and_shows_the_hidden_row_notice(cx: &mut TestAppContext) {
         |cx: &VisualTestContext| window.read_with(cx, |view, _| view.model.collapsed).unwrap();
 
     assert!(!collapsed(&cx));
-    assert_eq!(bounds_of(&mut cx, collapsed_notice_id(block)), None, "nothing is hidden yet");
-    assert_eq!(part(&mut cx, block, HeaderPart::Rows), None);
+    assert_eq!(bounds_of(&mut cx, collapsed_notice_id(cell)), None, "nothing is hidden yet");
+    assert_eq!(part(&mut cx, cell, HeaderPart::Lines), None);
 
     // Collapse with the keyboard: header, then the collapse button.
     focus_next(&mut cx);
     focus_next(&mut cx);
     press(&mut cx, "enter");
-    assert_eq!(actions(window, &cx), [BlockAction::ToggleCollapse]);
+    assert_eq!(actions(window, &cx), [CellAction::ToggleCollapse]);
     assert!(collapsed(&cx));
 
-    let header = painted(&mut cx, header_id(block));
-    let notice = painted(&mut cx, collapsed_notice_id(block));
+    let header = painted(&mut cx, header_id(cell));
+    let notice = painted(&mut cx, collapsed_notice_id(cell));
     assert!(notice.top() >= header.bottom(), "the notice is below the header");
     assert_eq!(notice.size.width, header.size.width);
-    painted(&mut cx, part_id(block, HeaderPart::Rows));
+    painted(&mut cx, part_id(cell, HeaderPart::Lines));
 
     // The collapse button kept the focus: Enter expands again.
     press(&mut cx, "enter");
     assert!(!collapsed(&cx));
-    assert_eq!(bounds_of(&mut cx, collapsed_notice_id(block)), None);
+    assert_eq!(bounds_of(&mut cx, collapsed_notice_id(cell)), None);
 
     // Collapse again, then expand from the notice: it is the next tab stop after the actions.
     press(&mut cx, "enter");
     assert!(collapsed(&cx));
-    for _ in 0..BlockAction::ALL.len() {
+    for _ in 0..offered {
         focus_next(&mut cx);
     }
     press(&mut cx, "space");
     assert!(!collapsed(&cx), "the notice emits ToggleCollapse");
-    assert_eq!(actions(window, &cx), [BlockAction::ToggleCollapse; 4]);
+    assert_eq!(actions(window, &cx), [CellAction::ToggleCollapse; 4]);
 
     // And with the mouse.
     change(window, &mut cx, |view| view.model.collapsed = true);
-    let notice = painted(&mut cx, collapsed_notice_id(block));
+    let notice = painted(&mut cx, collapsed_notice_id(cell));
     cx.simulate_click(notice.center(), Modifiers::none());
     assert!(!collapsed(&cx));
-    assert_eq!(bounds_of(&mut cx, collapsed_notice_id(block)), None);
+    assert_eq!(bounds_of(&mut cx, collapsed_notice_id(cell)), None);
 }
 
 #[gpui::test]
-fn a_collapsed_block_that_fits_in_its_previews_has_no_notice(cx: &mut TestAppContext) {
+fn a_collapsed_cell_that_fits_in_its_previews_has_no_notice(cx: &mut TestAppContext) {
     let mut model = finished();
     model.collapsed = true;
-    model.total_rows = PREVIEW_HEAD_ROWS + PREVIEW_TAIL_ROWS;
-    let block = model.block;
+    run(&mut model).output.lines = PREVIEW_HEAD_LINES + PREVIEW_TAIL_LINES;
+    let cell = model.cell;
     let (window, mut cx) = open(cx, ChromeView::new(model));
 
-    painted(&mut cx, part_id(block, HeaderPart::Rows));
-    assert_eq!(bounds_of(&mut cx, collapsed_notice_id(block)), None, "no row is hidden");
+    painted(&mut cx, part_id(cell, HeaderPart::Lines));
+    assert_eq!(bounds_of(&mut cx, collapsed_notice_id(cell)), None, "no line is hidden");
 
-    change(window, &mut cx, |view| view.model.total_rows += 1);
-    painted(&mut cx, collapsed_notice_id(block));
+    change(window, &mut cx, |view| run(&mut view.model).output.lines += 1);
+    painted(&mut cx, collapsed_notice_id(cell));
 }
 
 #[gpui::test]
-fn a_notice_for_no_hidden_row_is_empty(cx: &mut TestAppContext) {
+fn a_notice_for_no_hidden_line_is_empty(cx: &mut TestAppContext) {
     let model = finished();
-    let block = model.block;
+    let cell = model.cell;
     let mut view = ChromeView::new(model);
     view.extra = Extra::Notice(0);
     let (window, mut cx) = open(cx, view);
 
     // Nothing is hidden: nothing is painted, and there is no tab stop.
-    assert_eq!(bounds_of(&mut cx, collapsed_notice_id(block)), None);
+    assert_eq!(bounds_of(&mut cx, collapsed_notice_id(cell)), None);
     focus_next(&mut cx);
     assert!(cx.update(|window, cx| window.focused(cx)).is_none());
 
-    // One hidden row: the notice is there, takes the focus, and emits when activated.
+    // One hidden line: the notice is there, takes the focus, and emits when activated.
     change(window, &mut cx, |view| view.extra = Extra::Notice(1));
     let viewport = cx.update(|window, _| window.viewport_size());
-    let notice = painted(&mut cx, collapsed_notice_id(block));
+    let notice = painted(&mut cx, collapsed_notice_id(cell));
     assert_eq!(notice.size.width, viewport.width);
     focus_next(&mut cx);
     press(&mut cx, "enter");
-    assert_eq!(actions(window, &cx), [BlockAction::ToggleCollapse]);
+    assert_eq!(actions(window, &cx), [CellAction::ToggleCollapse]);
     let emitted_for = window.read_with(&cx, |view, _| view.actions.borrow()[0].0).unwrap();
-    assert_eq!(emitted_for, block);
+    assert_eq!(emitted_for, cell);
 }
 
-// --- required test 6: error block, and the generic-output header -------------------------------
+// --- output and system cells (spec §2.3, §4.4 item 7, §4.5 rule 2) ---------------------------
 
 #[gpui::test]
-fn an_error_block_paints_the_kind_and_the_fallback_text_and_nothing_else(cx: &mut TestAppContext) {
+fn a_notice_with_output_offers_its_toggle_and_one_without_offers_nothing(cx: &mut TestAppContext) {
     let model = finished();
-    let block = model.block;
+    let cell = model.cell;
     let mut view = ChromeView::new(model);
-    view.extra = Extra::Error { kind: "console.chart", text: "parse 12.4\nrender 8.1" };
+    view.extra = Extra::CellNotice(Notice::StartupOutput, 12, true);
     let (window, mut cx) = open(cx, view);
     let viewport = cx.update(|window, _| window.viewport_size());
 
-    let error = painted(&mut cx, error_block_id(block));
-    assert_eq!(error.size.width, viewport.width);
-    let text = painted(&mut cx, format!("{}.text", error_block_id(block)));
-    assert!(inside(text, error));
-    let two_lines = text.size.height;
-
-    // No header, no action, no notice: an error block is only that.
-    assert_eq!(bounds_of(&mut cx, header_id(block)), None);
-    assert_eq!(bounds_of(&mut cx, collapsed_notice_id(block)), None);
-    for action in BlockAction::ALL {
-        assert_eq!(bounds_of(&mut cx, action_id(block, action)), None, "{action:?}");
+    let heading = painted(&mut cx, notice_id(cell));
+    assert_eq!(heading.size.width, viewport.width);
+    let toggle = painted(&mut cx, action_id(cell, CellAction::ToggleCollapse));
+    assert!(inside(toggle, heading));
+    // No command header, and no action but the toggle.
+    assert_eq!(bounds_of(&mut cx, header_id(cell)), None);
+    for action in [CellAction::CopyCommand, CellAction::RunAgain, CellAction::Interrupt] {
+        assert_eq!(bounds_of(&mut cx, action_id(cell, action)), None, "{action:?}");
     }
-    // It is not a tab stop and emits nothing.
+
+    // The heading, then the toggle, are tab stops; Enter on the toggle emits.
     focus_next(&mut cx);
-    assert!(cx.update(|window, cx| window.focused(cx)).is_none());
-    cx.simulate_click(error.center(), Modifiers::none());
-    assert_eq!(actions(window, &cx), []);
-
-    // The text part follows the fallback text.
-    change(window, &mut cx, |view| {
-        view.extra = Extra::Error { kind: "console.chart", text: "one\ntwo\nthree\nfour" };
-    });
-    let four_lines = painted(&mut cx, format!("{}.text", error_block_id(block))).size.height;
-    assert_eq!(four_lines, two_lines * 2.);
-
-    change(window, &mut cx, |view| view.extra = Extra::Error { kind: "console.chart", text: "" });
-    painted(&mut cx, error_block_id(block));
-    assert_eq!(bounds_of(&mut cx, format!("{}.text", error_block_id(block))), None);
-
-    // Content that was computed earlier draws the same block (`error_block_from`).
-    let both = |cx: &mut VisualTestContext| {
-        let block_bounds = painted(cx, error_block_id(block));
-        (block_bounds, painted(cx, format!("{}.text", error_block_id(block))))
-    };
-    change(window, &mut cx, |view| {
-        view.extra = Extra::Error { kind: "console.chart", text: "one\ntwo\nthree" };
-    });
-    let fresh = both(&mut cx);
-    change(window, &mut cx, |view| {
-        view.extra = Extra::CachedError { kind: "console.chart", text: "one\ntwo\nthree" };
-    });
-    assert_eq!(both(&mut cx), fresh);
-}
-
-/// Blocker 1 of the review: a megabyte of fallback text and a hostile kind id reach neither
-/// layout nor the window in full. The block stays small, and nothing is painted outside it.
-#[gpui::test]
-fn a_megabyte_of_hostile_fallback_text_stays_inside_a_small_block(cx: &mut TestAppContext) {
-    let leak = |text: String| -> &'static str { Box::leak(text.into_boxed_str()) };
-    // One base character with half a million combining marks; and 300,000 lines whose
-    // clusters are as large as a cluster may be shown.
-    let zalgo = leak(format!("z{}", "\u{301}".repeat(1 << 19)));
-    let lines = leak(format!("e{}\n", "\u{301}".repeat(7)).repeat(300_000));
-    assert!(zalgo.len() > 1 << 20 && lines.len() > 1 << 20);
-
-    // A block of exactly twenty short lines, to compare with: twenty lines is all a block shows.
-    let model = finished();
-    let block = model.block;
-    let mut view = ChromeView::new(model);
-    view.extra = Extra::Error { kind: "console.chart", text: leak("line\n".repeat(20)) };
-    let (window, mut cx) = open(cx, view);
-    let viewport = cx.update(|window, _| window.viewport_size());
-    let twenty_lines = painted(&mut cx, format!("{}.text", error_block_id(block)));
-
-    for hostile in [zalgo, lines] {
-        // The kind id is as hostile as the text.
-        change(window, &mut cx, |view| view.extra = Extra::Error { kind: hostile, text: hostile });
-        let error = painted(&mut cx, error_block_id(block));
-        let text = painted(&mut cx, format!("{}.text", error_block_id(block)));
-        assert!(inside(text, error));
-        assert_eq!(error.size.width, viewport.width);
-        // Twenty lines and the note for the rest, at most.
-        assert!(text.size.height <= twenty_lines.size.height * 1.1, "{text:?}");
-        assert!(error.size.height <= twenty_lines.size.height * 1.3, "{error:?}");
-    }
-}
-
-#[gpui::test]
-fn a_generic_output_header_is_a_line_without_metadata(cx: &mut TestAppContext) {
-    let model = finished();
-    let block = model.block;
-    let mut view = ChromeView::new(model);
-    view.extra = Extra::GenericOutput;
-    let (window, mut cx) = open(cx, view);
-    let viewport = cx.update(|window, _| window.viewport_size());
-
-    let line = cx.debug_bounds(GENERIC_OUTPUT_HEADER_ID).expect("the line is painted");
-    assert_eq!(line.size.width, viewport.width);
-    assert_eq!(line.size.height, px(1.));
-
-    // Nothing is invented: no command header, no status, no action, no tab stop.
-    assert_eq!(bounds_of(&mut cx, header_id(block)), None);
-    assert_eq!(part(&mut cx, block, HeaderPart::Status), None);
-    for action in BlockAction::ALL {
-        assert_eq!(bounds_of(&mut cx, action_id(block, action)), None, "{action:?}");
-    }
     focus_next(&mut cx);
-    assert!(cx.update(|window, cx| window.focused(cx)).is_none());
-    assert_eq!(actions(window, &cx), []);
+    press(&mut cx, "enter");
+    assert_eq!(actions(window, &cx), [CellAction::ToggleCollapse]);
+
+    // "Kernel restarted" has no output: a heading, a tab stop, nothing to activate.
+    change(window, &mut cx, |view| {
+        view.extra = Extra::CellNotice(Notice::KernelRestarted, 0, false);
+    });
+    painted(&mut cx, notice_id(cell));
+    assert_eq!(bounds_of(&mut cx, action_id(cell, CellAction::ToggleCollapse)), None);
 }
 
-// --- required test 8: frames (spec §2.4 M-07) ---------------------------------------------------
+// --- frames (spec §1.5 M-09) -------------------------------------------------------------------
 
 /// Delivers the window's pending next-frame callbacks and returns how many there were; see
 /// `terminal_grid.rs`. The chrome never asks for an animation frame, so this is always zero.
@@ -941,7 +892,7 @@ fn pass_time(window: WindowHandle<ChromeView>, cx: &mut VisualTestContext, ms: u
 }
 
 #[gpui::test]
-fn the_header_of_a_finished_block_requests_no_frame(cx: &mut TestAppContext) {
+fn the_header_of_a_finished_run_requests_no_frame(cx: &mut TestAppContext) {
     for model in [finished(), full()] {
         let (window, mut cx) = open(cx, ChromeView::new(model));
         assert_eq!(renders(window, &cx).len(), 1);
@@ -952,7 +903,7 @@ fn the_header_of_a_finished_block_requests_no_frame(cx: &mut TestAppContext) {
         assert_eq!(renders(window, &cx).len(), 1);
 
         // Control: the harness does render again when something changes.
-        change(window, &mut cx, |view| view.model.trust = Trust::Unverified);
+        change(window, &mut cx, |view| run(&mut view.model).verified = false);
         assert_eq!(renders(window, &cx).len(), 2);
         assert_eq!(pass_time(window, &mut cx, 3_000), 0);
         assert_eq!(renders(window, &cx).len(), 2);
@@ -960,15 +911,15 @@ fn the_header_of_a_finished_block_requests_no_frame(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn interrupted_and_unknown_blocks_request_no_frame(cx: &mut TestAppContext) {
+fn interrupted_unknown_and_queued_runs_request_no_frame(cx: &mut TestAppContext) {
     let mut interrupted = finished();
-    interrupted.lifecycle = BlockLifecycle::Interrupted;
-    interrupted.meta.exit = None;
-    interrupted.meta.ended_at = None;
+    run(&mut interrupted).status = RunStatus::Interrupted;
     let mut unknown = finished();
-    unknown.meta.exit = Some(ExitInfo::Unknown);
+    run(&mut unknown).status = RunStatus::Unknown;
+    let mut queued = finished();
+    run(&mut queued).status = RunStatus::Queued;
 
-    for model in [interrupted, unknown] {
+    for model in [interrupted, unknown, queued] {
         let (window, mut cx) = open(cx, ChromeView::new(model));
         assert_eq!(pass_time(window, &mut cx, 5_000), 0);
         assert_eq!(renders(window, &cx).len(), 1);
@@ -976,15 +927,15 @@ fn interrupted_and_unknown_blocks_request_no_frame(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn the_header_of_a_running_block_is_drawn_once_per_second(cx: &mut TestAppContext) {
+fn the_header_of_a_running_run_is_drawn_once_per_second(cx: &mut TestAppContext) {
     // The window opens 300 ms into the command.
     let model = running(300);
-    let block = model.block;
+    let cell = model.cell;
     let (window, mut cx) = open(cx, ChromeView::new(model));
     let start = STARTED_MS;
     assert_eq!(renders(window, &cx), [start + 300]);
     assert_eq!(
-        part(&mut cx, block, HeaderPart::Duration).map(|b| b.size.width > px(0.)),
+        part(&mut cx, cell, HeaderPart::Duration).map(|b| b.size.width > px(0.)),
         Some(true)
     );
 
@@ -1011,7 +962,7 @@ fn other_renders_do_not_add_timers(cx: &mut TestAppContext) {
     // clock alone would cause far more than five.
     for _ in 0..25 {
         pass_time(window, &mut cx, 200);
-        change(window, &mut cx, |view| view.model.total_rows += 1);
+        change(window, &mut cx, |view| run(&mut view.model).output.lines += 1);
     }
     assert_eq!(renders(window, &cx).len(), 1 + 25 + 5);
 }
@@ -1034,23 +985,23 @@ fn a_clock_that_stands_still_cannot_make_the_header_spin(cx: &mut TestAppContext
 /// What is guaranteed: a header that is not in the element tree wakes nothing. Being out of
 /// sight is not enough; see `a_header_that_is_only_clipped_still_wakes_its_view`.
 #[gpui::test]
-fn the_clock_stops_when_the_block_ends_or_leaves_the_element_tree(cx: &mut TestAppContext) {
+fn the_clock_stops_when_the_run_ends_or_leaves_the_element_tree(cx: &mut TestAppContext) {
     let (window, mut cx) = open(cx, ChromeView::new(running(0)));
     pass_time(window, &mut cx, 3_000);
     assert_eq!(renders(window, &cx).len(), 1 + 3);
 
-    // The command ends: one render for the change, and none after it.
+    // The run ends: one render for the change, and none after it.
     change(window, &mut cx, |view| {
-        view.model.lifecycle = BlockLifecycle::Finished;
-        view.model.meta.ended_at = Some(Timestamp(STARTED_MS + 3_000));
-        view.model.meta.exit = Some(ExitInfo::Code(0));
+        let run = run(&mut view.model);
+        run.status = RunStatus::Succeeded;
+        run.ended_at = Some(Timestamp(STARTED_MS + 3_000));
     });
     assert_eq!(renders(window, &cx).len(), 1 + 3 + 1);
     assert_eq!(pass_time(window, &mut cx, 5_000), 0);
     assert_eq!(renders(window, &cx).len(), 1 + 3 + 1);
 
-    // A running block whose header the view no longer builds (a block list that virtualises
-    // builds chrome only for its visible range) costs nothing.
+    // A running cell whose header the view no longer builds (a pane that virtualises builds
+    // chrome only for its visible range) costs nothing.
     let (window, mut cx) = open(&mut cx, ChromeView::new(running(0)));
     pass_time(window, &mut cx, 2_000);
     assert_eq!(renders(window, &cx).len(), 1 + 2);
@@ -1067,26 +1018,26 @@ fn the_clock_stops_when_the_block_ends_or_leaves_the_element_tree(cx: &mut TestA
 
 /// The limit of the guarantee, pinned so that nobody relies on more: GPUI paints the children
 /// of a container also when they are clipped away, so a running header that is in the tree
-/// but out of sight still wakes its view once per second. The block list must not keep such
-/// headers in the tree.
+/// but out of sight still wakes its view once per second. The pane must not keep such headers
+/// in the tree.
 #[gpui::test]
 fn a_header_that_is_only_clipped_still_wakes_its_view(cx: &mut TestAppContext) {
     let model = running(0);
-    let block = model.block;
+    let cell = model.cell;
     let mut view = ChromeView::new(model);
     view.clip_header = true;
     let (window, mut cx) = open(cx, view);
 
     // The header is in the tree, inside a container without height that hides its overflow.
-    let header = bounds_of(&mut cx, header_id(block)).expect("the header is in the tree");
+    let header = bounds_of(&mut cx, header_id(cell)).expect("the header is in the tree");
     assert!(header.size.height > px(0.), "the header itself has its height; it is clipped");
     assert_eq!(pass_time(window, &mut cx, 5_000), 0);
     assert_eq!(renders(window, &cx).len(), 1 + 5, "one wake-up per second, although unseen");
 }
 
-/// Follow-up 8 of the review: wake-ups are on a grid of whole seconds of running time. A timer
-/// that fires late is followed by the next point of the grid, not by "a second later", so the
-/// lateness does not add up and no second of the running time is skipped.
+/// Wake-ups are on a grid of whole seconds of running time. A timer that fires late is followed
+/// by the next point of the grid, not by "a second later", so the lateness does not add up and
+/// no second of the running time is skipped.
 #[gpui::test]
 fn late_timers_do_not_make_the_running_time_skip_a_second(cx: &mut TestAppContext) {
     // The window opens 250 ms into the command: the grid is at 750 ms, 1750 ms, … from now.
@@ -1126,7 +1077,7 @@ fn reduced_motion_keeps_the_time_and_stops_the_mark(cx: &mut TestAppContext) {
     // Without a known start there is no running time, and the mark stands still: nothing in
     // the header changes with time, and it is not drawn again.
     let mut untimed = running(0);
-    untimed.meta.started_at = None;
+    run(&mut untimed).started_at = None;
     let (window, mut cx) = open(&mut cx, ChromeView::new(untimed.clone()));
     assert_eq!(pass_time(window, &mut cx, 5_000), 0);
     assert_eq!(renders(window, &cx).len(), 1);
@@ -1141,10 +1092,10 @@ fn reduced_motion_keeps_the_time_and_stops_the_mark(cx: &mut TestAppContext) {
 
 // --- measurement (indicative) -------------------------------------------------------------------
 
-/// A pane full of blocks: thirty command headers, one of them running.
+/// A pane full of cells: thirty command headers, one of them running.
 struct ManyHeaders {
     models: Vec<CommandHeaderModel>,
-    theme: BlockTheme,
+    theme: CellTheme,
 }
 
 impl Render for ManyHeaders {
@@ -1158,9 +1109,8 @@ impl Render for ManyHeaders {
 /// Prints what a frame of thirty headers costs on the UI thread (render, layout, paint).
 ///
 /// The numbers are **indicative only**: dev profile, the test platform's placeholder text
-/// system and no GPU, on a machine that is busy with other builds. Nothing is asserted about
-/// time; the test asserts only that every frame painted every header. Read the output with
-/// `--no-capture`.
+/// system and no GPU. Nothing is asserted about time; the test asserts only that every frame
+/// painted every header. Read the output with `--no-capture`.
 #[gpui::test]
 fn measure_a_pane_of_thirty_headers(cx: &mut TestAppContext) {
     const HEADERS: u32 = 30;
@@ -1168,7 +1118,7 @@ fn measure_a_pane_of_thirty_headers(cx: &mut TestAppContext) {
 
     let mut models: Vec<CommandHeaderModel> = (0..HEADERS).map(|_| full()).collect();
     models[0] = running(12_400);
-    let blocks: Vec<BlockId> = models.iter().map(|model| model.block).collect();
+    let cells: Vec<CellId> = models.iter().map(|model| model.cell).collect();
 
     let started = std::time::Instant::now();
     for _ in 0..FRAMES {
@@ -1178,7 +1128,7 @@ fn measure_a_pane_of_thirty_headers(cx: &mut TestAppContext) {
     }
     let content = started.elapsed() / (FRAMES * HEADERS);
 
-    let window = cx.add_window(|_window, _cx| ManyHeaders { models, theme: BlockTheme::dark() });
+    let window = cx.add_window(|_window, _cx| ManyHeaders { models, theme: CellTheme::dark() });
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
@@ -1186,8 +1136,8 @@ fn measure_a_pane_of_thirty_headers(cx: &mut TestAppContext) {
     for frame in 0..FRAMES {
         window
             .update(&mut cx, |view, _, cx| {
-                // A new revision of one block, as a delta would bring it.
-                view.models[1].total_rows = 12_000 + u64::from(frame);
+                // A new revision of one cell, as a delta would bring it.
+                run(&mut view.models[1]).output.lines = 12_000 + u64::from(frame);
                 cx.notify();
             })
             .unwrap();
@@ -1195,8 +1145,8 @@ fn measure_a_pane_of_thirty_headers(cx: &mut TestAppContext) {
     }
     let frame = started.elapsed() / FRAMES;
 
-    for block in blocks {
-        painted(&mut cx, header_id(block));
+    for cell in cells {
+        painted(&mut cx, header_id(cell));
     }
     println!(
         "MEASURE headers={HEADERS} frames={FRAMES} header_content={content:?}/header \

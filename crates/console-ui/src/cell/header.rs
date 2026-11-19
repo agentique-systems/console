@@ -1,4 +1,4 @@
-//! The header elements of a block (spec §4.6, §7.5).
+//! The header element of a command cell (spec §3.4, §8.5).
 //!
 //! [`command_header`] draws exactly what [`header_content`] decided. The header is one
 //! accessibility node (a group named by [`accessible_label`](super::accessible_label)) with a
@@ -10,123 +10,99 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use console_domain::BlockId;
+use console_domain::ids::CellId;
 use gpui::{
     App, Bounds, Div, ElementId, GlobalElementId, InspectorElementId, LayoutId, Pixels, Position,
     Role, SharedString, Stateful, Style, Task, Window, div, prelude::*, px,
 };
 
 use super::model::{
-    BlockAction, CommandHeaderModel, HeaderContent, HeaderPart, RunningClock, action_id,
+    CellAction, CommandHeaderModel, HeaderContent, HeaderPart, NOT_RUN, RunningClock, action_id,
     header_content, header_id, part_id,
 };
 use super::status::running_glyph;
 use super::text::DisplayCommand;
-use super::theme::BlockTheme;
+use super::theme::CellTheme;
 
-/// The text of the trust badge on a header with unverified metadata (spec §5.2, §5.4 rule 2).
+/// The text of the trust badge on a header with unverified metadata (spec §4.9).
 pub const UNVERIFIED_BADGE: &str = "unverified";
 
-/// The debug selector of a generic-output header, for headless tests.
-pub const GENERIC_OUTPUT_HEADER_ID: &str = "console.block.generic-output.header";
-
-/// How often the header of a running command is drawn again (spec §2.4 M-07).
+/// How often the header of a running command is drawn again.
 const TICK: Duration = Duration::from_secs(1);
 
-/// The callback every action of a block is emitted through.
-pub(crate) type ActionHandler = Rc<dyn Fn(BlockId, BlockAction, &mut Window, &mut App)>;
+/// The callback every action of a cell is emitted through.
+pub(crate) type ActionHandler = Rc<dyn Fn(CellId, CellAction, &mut Window, &mut App)>;
 
-/// The header of a command block (spec §4.6): command text, status as icon and text,
-/// duration, working directory, execution environment, the "unverified" badge, and the
-/// actions.
+/// The header of a command cell (spec §3.4): execution number, command text, status as icon
+/// and text, duration, working directory, execution environment, the "unverified" badge, the
+/// runbook marker, the earlier runs, and the actions.
 ///
-/// * **Nothing invented** (spec §5.4 rule 6): a part whose data is absent is not drawn.
-/// * **Untrusted text** (spec §13.2): command text and working directory are drawn as plain
+/// * **Nothing invented**: a part whose data is absent is not drawn.
+/// * **Untrusted text** (spec §12.2): command text and working directory are drawn as plain
 ///   text, bounded, with hidden characters made visible; see [`header_content`].
-/// * **Keyboard** (spec §7.5): the header and then each action are tab stops, in that order.
-///   Enter or Space on an action emits its [`BlockAction`] through `on_action`, as a click
-///   does. Nothing is performed here; `Rerun` runs nothing.
-/// * **Frames** (spec §2.4 M-07): the header of a closed command asks for no frame. While the
-///   command runs, the header wakes the view that shows it once per second of running time,
-///   as long as the header is **in the element tree**; the view then calls this function
-///   again with a new [`now`](CommandHeaderModel::now). With [`App::reduce_motion`] the
-///   running mark stands still.
+/// * **Keyboard** (spec §8.5): the header and then each action are tab stops, in that order.
+///   Enter or Space on an action emits its [`CellAction`] through `on_action`, as a click
+///   does. Nothing is performed here.
+/// * **Frames** (spec §1.5 M-09): the header of a finished run asks for no frame. While the
+///   run runs, the header wakes the view that shows it once per second of running time, as
+///   long as the header is **in the element tree**; the view then calls this function again
+///   with a new [`now`](CommandHeaderModel::now). With [`App::reduce_motion`] the running mark
+///   stands still.
 ///
 ///   What is guaranteed is exactly that: a header that is not in the tree wakes nothing. GPUI
 ///   paints the children of a scrolling container also when they are clipped away, so a
-///   running header that is merely scrolled out of sight still wakes its view. The block list
-///   must virtualise: build headers only for the blocks in its visible range (spec §5.6).
+///   running header that is merely scrolled out of sight still wakes its view. The cell list
+///   must virtualise: build headers only for the cells in its visible range (spec §8.2).
 ///
-/// The element ids are derived from the block id ([`header_id`], [`action_id`]), so several
-/// headers can be siblings. Font family and base font size are inherited from the container:
-/// the block list sets the terminal font there, which has ligatures off, so that `!=` in a
-/// command is not drawn as one glyph.
+/// The element ids are derived from the cell id ([`header_id`], [`action_id`]), so several
+/// headers can be siblings. Font family and base font size are inherited from the container.
 ///
 /// This function runs [`header_content`] on every call. A caller that renders often keeps the
-/// content of a closed block and uses [`command_header_from`].
+/// content and uses [`command_header_from`].
 ///
 /// The element owns what it draws: it borrows neither `model` nor `theme` (`use<F>`).
 pub fn command_header<F>(
     model: &CommandHeaderModel,
-    theme: &BlockTheme,
+    theme: &CellTheme,
     on_action: F,
 ) -> impl IntoElement + use<F>
 where
-    F: Fn(BlockId, BlockAction, &mut Window, &mut App) + 'static,
+    F: Fn(CellId, CellAction, &mut Window, &mut App) + 'static,
 {
-    command_header_from(model.block, Arc::new(header_content(model)), theme, on_action)
+    command_header_from(model.cell, Arc::new(header_content(model)), theme, on_action)
 }
 
-/// [`command_header`] for content the caller already has (spec §7.2: "caches by block
-/// revision").
+/// [`command_header`] for content the caller already has.
 ///
-/// [`header_content`] reads the whole metadata of a block, and its result changes only when
-/// the block does, or once per second while its command runs. The block list computes it when
-/// a block's revision changes, keeps the [`Arc`], and passes it here on every render; nothing
-/// is derived again and no string is copied to hand it over.
+/// [`header_content`] reads the whole command text, and its result changes only when the cell
+/// or its run does, or once per second while the run runs. The notebook computes it when that
+/// happens, keeps the [`Arc`], and passes it here on every render; nothing is derived again
+/// and no string is copied to hand it over.
 pub fn command_header_from<F>(
-    block: BlockId,
+    cell: CellId,
     content: Arc<HeaderContent>,
-    theme: &BlockTheme,
+    theme: &CellTheme,
     on_action: F,
 ) -> impl IntoElement + use<F>
 where
-    F: Fn(BlockId, BlockAction, &mut Window, &mut App) + 'static,
+    F: Fn(CellId, CellAction, &mut Window, &mut App) + 'static,
 {
-    CommandHeader { block, content, theme: theme.clone(), on_action: Rc::new(on_action) }
-}
-
-/// The header of a `GenericOutput` block (spec §4.6, §5.4 `NotIntegrated`).
-///
-/// Without shell integration there is no metadata, and none is invented: the header is a
-/// thin line between two regions of output. It has no text, no status, no action and no
-/// accessibility node; the output region below it is the node.
-pub fn generic_output_header(theme: &BlockTheme) -> impl IntoElement + use<> {
-    generic_output_line(theme)
-}
-
-fn generic_output_line(theme: &BlockTheme) -> Div {
-    div()
-        .debug_selector(|| GENERIC_OUTPUT_HEADER_ID.to_owned())
-        .w_full()
-        .h(px(1.))
-        .flex_none()
-        .bg(theme.border)
+    CommandHeader { cell, content, theme: theme.clone(), on_action: Rc::new(on_action) }
 }
 
 /// [`command_header`] as a component: it needs the application to know whether motion is
 /// reduced.
 #[derive(IntoElement)]
 struct CommandHeader {
-    block: BlockId,
+    cell: CellId,
     content: Arc<HeaderContent>,
-    theme: BlockTheme,
+    theme: CellTheme,
     on_action: ActionHandler,
 }
 
 impl RenderOnce for CommandHeader {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        header_element(self.block, &self.content, &self.theme, cx.reduce_motion(), &self.on_action)
+        header_element(self.cell, &self.content, &self.theme, cx.reduce_motion(), &self.on_action)
     }
 }
 
@@ -135,7 +111,7 @@ pub(crate) fn element_id(id: &str) -> ElementId {
     ElementId::Name(SharedString::from(id.to_owned()))
 }
 
-/// The container of one untrusted string (spec §13.2): the text is clipped to the box of its
+/// The container of one untrusted string (spec §12.2): the text is clipped to the box of its
 /// own line. Combining marks are drawn above and below the line they stand on; without the
 /// clip a stack of them would paint over the neighbours of the element. Every untrusted
 /// string of the chrome is drawn through this function.
@@ -143,23 +119,30 @@ pub(crate) fn untrusted_text(text: impl Into<SharedString>) -> Div {
     div().overflow_hidden().child(text.into())
 }
 
-/// The header: a focusable group with the command and the actions above the facts.
+/// The header: a focusable group with the number, the command and the actions above the
+/// facts.
 fn header_element(
-    block: BlockId,
+    cell: CellId,
     content: &HeaderContent,
-    theme: &BlockTheme,
+    theme: &CellTheme,
     reduce_motion: bool,
     on_action: &ActionHandler,
 ) -> Stateful<Div> {
-    let id = header_id(block);
+    let id = header_id(cell);
     let focus_ring = theme.focus_ring;
 
     let other_actions =
-        content.actions.iter().filter(|action| **action != BlockAction::ToggleCollapse);
+        content.actions.iter().filter(|action| **action != CellAction::ToggleCollapse);
     // The collapse toggle stands before the command text. Like every other action it is
     // drawn, and is a tab stop, only when the content offers it.
-    let toggle = content.actions.contains(&BlockAction::ToggleCollapse).then(|| {
-        action_button(block, BlockAction::ToggleCollapse, content.collapsed, theme, on_action)
+    let toggle = content.actions.contains(&CellAction::ToggleCollapse).then(|| {
+        action_button(cell, CellAction::ToggleCollapse, content.collapsed, theme, on_action)
+    });
+    let number = content.number.as_ref().map(|number| {
+        part(cell, HeaderPart::Number)
+            .flex_none()
+            .text_color(theme.muted_text)
+            .child(number.clone())
     });
     let top =
         div()
@@ -167,10 +150,11 @@ fn header_element(
             .items_start()
             .gap_2()
             .children(toggle)
-            .child(command_part(block, &content.command, theme))
+            .children(number)
+            .child(command_part(cell, &content.command, theme))
             .child(div().flex_none().flex().gap_1().children(
                 other_actions.map(|action| {
-                    action_button(block, *action, content.collapsed, theme, on_action)
+                    action_button(cell, *action, content.collapsed, theme, on_action)
                 }),
             ));
 
@@ -197,17 +181,17 @@ fn header_element(
         .text_color(theme.text)
         .text_sm()
         .child(top)
-        .child(facts_row(block, content, theme, reduce_motion))
+        .child(facts_row(cell, content, theme, reduce_motion))
 }
 
-/// The command text, or an empty spacer when no command text was received.
-fn command_part(block: BlockId, command: &DisplayCommand, theme: &BlockTheme) -> Div {
+/// The command text, or an empty spacer when the run was given no text.
+fn command_part(cell: CellId, command: &DisplayCommand, theme: &CellTheme) -> Div {
     let column = div().flex_1().min_w_0().flex().flex_col();
     if command.is_empty() {
         return column;
     }
     column
-        .debug_selector(move || part_id(block, HeaderPart::Command))
+        .debug_selector(move || part_id(cell, HeaderPart::Command))
         .children(command.lines.iter().map(|line| {
             // An empty line of a multi-line command keeps its height.
             let text = if line.is_empty() { " " } else { line.as_str() };
@@ -222,40 +206,55 @@ fn command_part(block: BlockId, command: &DisplayCommand, theme: &BlockTheme) ->
 
 /// One fact of the header, findable in headless tests by [`part_id`]. The selector is a
 /// string that only debug builds with test support record; it is not built anywhere else.
-fn part(block: BlockId, part: HeaderPart) -> Div {
-    div().debug_selector(move || part_id(block, part))
+fn part(cell: CellId, part: HeaderPart) -> Div {
+    div().debug_selector(move || part_id(cell, part))
 }
 
-/// The two children of the status part: the glyph and the words (spec §4.6, §7.5: "color,
-/// icon, and text, never color alone"). The colour is added by the element around them.
-fn status_face(content: &HeaderContent, reduce_motion: bool) -> (&'static str, &str) {
+/// The two children of the status part: the glyph and the words (spec §3.4: "icon, text, and
+/// colour, never colour alone"). The colour is added by the element around them. `None` for a
+/// cell without a run.
+fn status_face(content: &HeaderContent, reduce_motion: bool) -> Option<(&'static str, &str)> {
+    let status = content.status.as_ref()?;
     let glyph = match content.running {
         Some(clock) => running_glyph(clock.clock_ms, reduce_motion),
-        None => content.status.icon.glyph(),
+        None => status.icon.glyph(),
     };
-    (glyph, &content.status.text)
+    Some((glyph, &status.text))
 }
 
-/// Status, duration, working directory, environment tag, trust badge and row count.
-fn facts_row(
-    block: BlockId,
-    content: &HeaderContent,
-    theme: &BlockTheme,
-    reduce_motion: bool,
-) -> Div {
-    let (glyph, text) = status_face(content, reduce_motion);
-    let status = part(block, HeaderPart::Status)
-        .flex_none()
-        .flex()
-        .gap_1()
-        .text_color(theme.status_color(content.status.role))
-        .child(part(block, HeaderPart::StatusIcon).flex_none().child(glyph))
-        .child(part(block, HeaderPart::StatusText).flex_none().child(text.to_owned()));
+/// A small framed tag: the environment, the trust badge, the runbook marker.
+fn tag(cell: CellId, which: HeaderPart, text: impl Into<SharedString>) -> Div {
+    part(cell, which).flex_none().px_1().rounded_sm().child(untrusted_text(text))
+}
 
-    let mut row = div().flex().flex_wrap().items_center().gap_2().text_xs().child(status);
+/// Status, duration, working directory, environment tag, trust badge, runbook marker, earlier
+/// runs and line count.
+fn facts_row(cell: CellId, content: &HeaderContent, theme: &CellTheme, reduce_motion: bool) -> Div {
+    let mut row = div().flex().flex_wrap().items_center().gap_2().text_xs();
+    match (status_face(content, reduce_motion), &content.status) {
+        (Some((glyph, text)), Some(status)) => {
+            row = row.child(
+                part(cell, HeaderPart::Status)
+                    .flex_none()
+                    .flex()
+                    .gap_1()
+                    .text_color(theme.status_color(status.role))
+                    .child(part(cell, HeaderPart::StatusIcon).flex_none().child(glyph))
+                    .child(part(cell, HeaderPart::StatusText).flex_none().child(text.to_owned())),
+            );
+        }
+        _ => {
+            row = row.child(
+                part(cell, HeaderPart::Status)
+                    .flex_none()
+                    .text_color(theme.muted_text)
+                    .child(NOT_RUN),
+            );
+        }
+    }
     if let Some(duration) = &content.duration {
         row = row.child(
-            part(block, HeaderPart::Duration)
+            part(cell, HeaderPart::Duration)
                 .flex_none()
                 .text_color(theme.muted_text)
                 .child(duration.clone()),
@@ -263,42 +262,49 @@ fn facts_row(
     }
     if let Some(cwd) = &content.cwd {
         row = row.child(
-            part(block, HeaderPart::Cwd)
+            part(cell, HeaderPart::Cwd)
                 .min_w_0()
                 .text_color(theme.muted_text)
                 .child(untrusted_text(cwd.clone()).whitespace_nowrap().text_ellipsis()),
         );
     }
-    if let Some(tag) = &content.env_tag {
+    if let Some(env) = &content.env_tag {
         row = row.child(
-            part(block, HeaderPart::EnvTag)
-                .flex_none()
-                .px_1()
-                .rounded_sm()
+            tag(cell, HeaderPart::EnvTag, env.clone())
                 .bg(theme.tag_background)
-                .text_color(theme.tag_text)
-                .child(untrusted_text(tag.clone())),
+                .text_color(theme.tag_text),
         );
     }
     if content.unverified {
         row = row.child(
-            part(block, HeaderPart::TrustBadge)
-                .flex_none()
-                .px_1()
-                .rounded_sm()
+            tag(cell, HeaderPart::TrustBadge, UNVERIFIED_BADGE)
                 .border_1()
                 .border_color(theme.badge_text)
                 .bg(theme.badge_background)
-                .text_color(theme.badge_text)
-                .child(UNVERIFIED_BADGE),
+                .text_color(theme.badge_text),
         );
     }
-    if let Some(rows) = &content.rows {
+    if let Some(origin) = content.origin {
         row = row.child(
-            part(block, HeaderPart::Rows)
+            tag(cell, HeaderPart::Origin, origin)
+                .bg(theme.tag_background)
+                .text_color(theme.tag_text),
+        );
+    }
+    if let Some(earlier) = &content.earlier_runs {
+        row = row.child(
+            part(cell, HeaderPart::EarlierRuns)
                 .flex_none()
                 .text_color(theme.muted_text)
-                .child(format!("collapsed · {rows}")),
+                .child(earlier.clone()),
+        );
+    }
+    if let Some(lines) = &content.lines {
+        row = row.child(
+            part(cell, HeaderPart::Lines)
+                .flex_none()
+                .text_color(theme.muted_text)
+                .child(format!("collapsed · {lines}")),
         );
     }
     if let Some(first_delay) = content.running.and_then(|clock| tick_delay(clock, reduce_motion)) {
@@ -307,8 +313,8 @@ fn facts_row(
     row
 }
 
-/// How long after it is first painted the header of a running command must be drawn again;
-/// `None` when nothing in it changes with time.
+/// How long after it is first painted the header of a running run must be drawn again; `None`
+/// when nothing in it changes with time.
 ///
 /// The running time and the running mark change when a whole second of `clock` ends. A header
 /// that shows no running time, with motion reduced, shows nothing that changes.
@@ -318,19 +324,19 @@ fn tick_delay(clock: RunningClock, reduce_motion: bool) -> Option<Duration> {
 
 /// The button of one action: a tab stop that emits the action on click, Enter or Space.
 fn action_button(
-    block: BlockId,
-    action: BlockAction,
+    cell: CellId,
+    action: CellAction,
     collapsed: bool,
-    theme: &BlockTheme,
+    theme: &CellTheme,
     on_action: &ActionHandler,
 ) -> Stateful<Div> {
-    let id = action_id(block, action);
+    let id = action_id(cell, action);
     let label = action.label(collapsed);
     // The collapse toggle is a disclosure triangle; its name and its expanded state are in
     // the accessibility node, and its shape, not a colour, shows the state.
     let face = match action {
-        BlockAction::ToggleCollapse if collapsed => "▸",
-        BlockAction::ToggleCollapse => "▾",
+        CellAction::ToggleCollapse if collapsed => "▸",
+        CellAction::ToggleCollapse => "▾",
         _ => label,
     };
     let focus_ring = theme.focus_ring;
@@ -351,19 +357,22 @@ fn action_button(
         .focus(move |style| style.border_color(focus_ring))
         .text_xs()
         .text_color(theme.action_text)
-        .on_click(move |_, window, cx| on_action(block, action, window, cx))
+        .on_click(move |_, window, cx| on_action(cell, action, window, cx))
         .child(face);
     match action {
-        BlockAction::ToggleCollapse => button.aria_expanded(!collapsed),
-        BlockAction::Rerun => {
-            button.aria_description("Types the command into the prompt. Does not run it.")
+        CellAction::ToggleCollapse => button.aria_expanded(!collapsed),
+        CellAction::RunAgain => {
+            button.aria_description("Runs the command again in the kernel's current state.")
         }
-        _ => button,
+        CellAction::Interrupt => {
+            button.aria_description("Interrupts the program the command is running.")
+        }
+        CellAction::CopyCommand => button,
     }
 }
 
-/// Wakes the view it is painted in once per second of running time (spec §2.4 M-07, brief:
-/// "running time updates at most once per second").
+/// Wakes the view it is painted in once per second of running time (spec §1.5 M-09: no frame
+/// that shows nothing new).
 ///
 /// It draws nothing. While it is in the element tree it keeps one timer; when the timer
 /// fires, the view is notified, renders again with a new `now`, and the next paint starts
@@ -377,9 +386,9 @@ fn action_button(
 /// * **How often.** At most one wake-up per grid point, so at most one per second, whatever
 ///   clock the caller supplies afterwards: `now` is read only for the first delay.
 /// * **How long.** The timer lives in GPUI element state, which GPUI drops when the element
-///   is not painted in a frame. A header that is no longer in the element tree (the command
-///   ended, or the block list no longer builds the block) therefore wakes nothing. GPUI
-///   paints clipped children too, so being scrolled out of sight is not enough; see
+///   is not painted in a frame. A header that is no longer in the element tree (the run
+///   ended, or the cell list no longer builds the cell) therefore wakes nothing. GPUI paints
+///   clipped children too, so being scrolled out of sight is not enough; see
 ///   [`command_header`].
 struct SecondTicker {
     /// The delay of the first timer: the rest of the current second of the running clock.
@@ -491,33 +500,50 @@ impl Element for SecondTicker {
 
 #[cfg(test)]
 mod tests {
-    //! Accessibility semantics of the header, element by element (spec §7.5), in the way of
+    //! Accessibility semantics of the header, element by element (spec §8.5), in the way of
     //! `root.rs`: the test platform builds no AccessKit tree, so the tests ask the real
     //! elements for the node data GPUI would publish. Layout, focus and frames are tested on
-    //! a headless window in `tests/blocks.rs`.
+    //! a headless window in `tests/cells.rs`.
 
-    use console_domain::{BlockLifecycle, CommandMeta, ExecEnv, ExitInfo, Timestamp, Trust};
+    use console_domain::env::ExecEnv;
+    use console_domain::ids::{KernelSessionId, RunId};
+    use console_domain::output::OutputSize;
+    use console_domain::run::{Run, RunOrigin, RunStatus};
+    use console_domain::time::Timestamp;
     use gpui::accesskit::{Action, Node};
 
     use super::*;
 
+    fn run(cell: CellId, status: RunStatus) -> Run {
+        Run {
+            id: RunId::new(),
+            cell,
+            kernel_session: KernelSessionId::new(),
+            execution_number: Some(3),
+            submitted_text: "cargo test".to_owned(),
+            origin: RunOrigin::User,
+            verified: false,
+            status,
+            started_at: Some(Timestamp(1_000)),
+            ended_at: (status != RunStatus::Running).then_some(Timestamp(13_000)),
+            cwd_before: None,
+            cwd_after: None,
+            output: OutputSize { lines: 40, bytes: 400, longest_line_cells: 10, first_line: 0 },
+            interactive: false,
+        }
+    }
+
     fn model() -> CommandHeaderModel {
+        let cell = CellId::new();
         CommandHeaderModel {
-            block: BlockId::new(),
-            meta: CommandMeta {
-                command: Some("cargo test".to_owned()),
-                cwd: None,
-                started_at: Some(Timestamp(1_000)),
-                ended_at: Some(Timestamp(13_000)),
-                exit: Some(ExitInfo::Code(101)),
-            },
-            lifecycle: BlockLifecycle::Finished,
-            trust: Trust::Unverified,
+            cell,
+            text: "cargo test".to_owned(),
+            run: Some(run(cell, RunStatus::Failed(101))),
+            earlier_runs: 0,
             exec_env: ExecEnv::Host,
             now: Timestamp(20_000),
             collapsed: false,
-            total_rows: 40,
-            command_truncated: false,
+            can_run: true,
         }
     }
 
@@ -538,16 +564,15 @@ mod tests {
     fn the_header_is_a_focusable_group_named_by_the_accessible_label() {
         let model = model();
         let content = header_content(&model);
-        let header =
-            header_element(model.block, &content, &BlockTheme::dark(), false, &no_action());
+        let header = header_element(model.cell, &content, &CellTheme::dark(), false, &no_action());
         let (id, node) = node_of(&header);
 
-        let expected_id = header_id(model.block);
+        let expected_id = header_id(model.cell);
         assert_eq!(id, element_id(&expected_id));
         assert_eq!(node.role(), Role::Group);
         assert_eq!(
             node.label(),
-            Some("failed, exit code 101, 12 seconds, unverified, command: \"cargo test\"")
+            Some("run 3, failed, exit code 101, 12 seconds, unverified, command: \"cargo test\"")
         );
         assert_eq!(node.label(), Some(super::super::accessible_label(&model).as_str()));
         assert_eq!(node.author_id(), Some(expected_id.as_str()), "exposed outside the process");
@@ -557,12 +582,12 @@ mod tests {
 
     #[test]
     fn every_action_is_a_named_button_that_can_be_focused_and_clicked() {
-        let block = BlockId::new();
-        let theme = BlockTheme::dark();
-        for action in BlockAction::ALL {
-            let button = action_button(block, action, false, &theme, &no_action());
+        let cell = CellId::new();
+        let theme = CellTheme::dark();
+        for action in CellAction::ALL {
+            let button = action_button(cell, action, false, &theme, &no_action());
             let (id, node) = node_of(&button);
-            let expected_id = action_id(block, action);
+            let expected_id = action_id(cell, action);
             assert_eq!(id, element_id(&expected_id));
             assert_eq!(node.role(), Role::Button, "{action:?}");
             assert_eq!(node.label(), Some(action.label(false)), "{action:?}");
@@ -574,12 +599,12 @@ mod tests {
 
     #[test]
     fn the_collapse_button_states_whether_the_output_is_expanded() {
-        let block = BlockId::new();
-        let theme = BlockTheme::dark();
+        let cell = CellId::new();
+        let theme = CellTheme::dark();
         let toggle = |collapsed| {
             node_of(&action_button(
-                block,
-                BlockAction::ToggleCollapse,
+                cell,
+                CellAction::ToggleCollapse,
                 collapsed,
                 &theme,
                 &no_action(),
@@ -597,29 +622,27 @@ mod tests {
 
         // Only the toggle has an expanded state.
         let copy =
-            node_of(&action_button(block, BlockAction::CopyOutput, false, &theme, &no_action())).1;
+            node_of(&action_button(cell, CellAction::CopyCommand, false, &theme, &no_action())).1;
         assert_eq!(copy.is_expanded(), None);
     }
 
     #[test]
-    fn rerun_says_that_it_runs_nothing() {
-        let button = action_button(
-            BlockId::new(),
-            BlockAction::Rerun,
-            false,
-            &BlockTheme::dark(),
-            &no_action(),
+    fn run_again_and_interrupt_say_what_they_do() {
+        let theme = CellTheme::dark();
+        let described = |action| {
+            node_of(&action_button(CellId::new(), action, false, &theme, &no_action()))
+                .1
+                .description()
+                .map(str::to_owned)
+        };
+        assert_eq!(
+            described(CellAction::RunAgain).as_deref(),
+            Some("Runs the command again in the kernel's current state.")
         );
-        let (_, node) = node_of(&button);
-        assert_eq!(node.label(), Some("Rerun"));
-        assert_eq!(node.description(), Some("Types the command into the prompt. Does not run it."));
-    }
-
-    #[test]
-    fn a_generic_output_header_has_no_node_and_no_metadata() {
-        let line = generic_output_line(&BlockTheme::dark());
-        assert_eq!(Element::id(&line), None, "no id: the line is not in the accessibility tree");
-        assert_eq!(line.a11y_role(), None);
+        assert_eq!(
+            described(CellAction::Interrupt).as_deref(),
+            Some("Interrupts the program the command is running.")
+        );
     }
 
     #[test]
@@ -639,8 +662,8 @@ mod tests {
         assert_eq!(tick_delay(untimed(5_250), true), None);
     }
 
-    /// Follow-up 8 of the review: wake-ups lie on a grid one second apart, so a timer that
-    /// fires late does not push every later wake-up back.
+    /// Wake-ups lie on a grid one second apart, so a timer that fires late does not push every
+    /// later wake-up back.
     #[test]
     fn the_next_wake_up_is_the_next_point_of_the_grid() {
         let due = Instant::now();
@@ -663,66 +686,41 @@ mod tests {
         assert_eq!(next_tick(due + TICK, due) - due, Duration::from_secs(2));
     }
 
-    /// Blocker 2 of the review: the status part holds a glyph **and** words, and which ones.
+    /// The status part holds a glyph **and** words, and which ones.
     #[test]
     fn the_status_part_holds_the_glyph_and_the_words_of_the_status() {
-        let face = |change: &dyn Fn(&mut CommandHeaderModel), reduce_motion| {
+        let face = |status: RunStatus, now_ms: u64, reduce_motion| {
             let mut model = model();
-            change(&mut model);
+            let cell = model.cell;
+            model.run = Some(run(cell, status));
+            model.now = Timestamp(now_ms);
             let content = header_content(&model);
-            let (glyph, text) = status_face(&content, reduce_motion);
+            let (glyph, text) = status_face(&content, reduce_motion).expect("a run has a status");
             (glyph, text.to_owned())
-        };
-        let closed = |lifecycle, exit| {
-            face(
-                &move |model: &mut CommandHeaderModel| {
-                    model.lifecycle = lifecycle;
-                    model.meta.exit = exit;
-                },
-                false,
-            )
         };
         let text = |words: &str| words.to_owned();
 
-        assert_eq!(
-            closed(BlockLifecycle::Finished, Some(ExitInfo::Code(0))),
-            ("✓", text("succeeded"))
-        );
-        assert_eq!(
-            closed(BlockLifecycle::Finished, Some(ExitInfo::Code(101))),
-            ("✗", text("failed · exit 101"))
-        );
-        assert_eq!(closed(BlockLifecycle::Interrupted, None), ("■", text("interrupted")));
-        assert_eq!(
-            closed(BlockLifecycle::Finished, Some(ExitInfo::Unknown)),
-            ("?", text("exit unknown"))
-        );
-        assert_eq!(closed(BlockLifecycle::Finished, None), ("?", text("exit unknown")));
+        assert_eq!(face(RunStatus::Succeeded, 0, false), ("✓", text("succeeded")));
+        assert_eq!(face(RunStatus::Failed(101), 0, false), ("✗", text("failed · exit 101")));
+        assert_eq!(face(RunStatus::Interrupted, 0, false), ("■", text("interrupted")));
+        assert_eq!(face(RunStatus::Unknown, 0, false), ("?", text("exit unknown")));
 
-        // Running: the model's command started at 1 s; `now` decides the step of the mark.
-        let running_at = |now_ms: u64, reduce_motion| {
-            face(
-                &move |model: &mut CommandHeaderModel| {
-                    model.lifecycle = BlockLifecycle::Active;
-                    model.now = Timestamp(now_ms);
-                },
-                reduce_motion,
-            )
-        };
-        assert_eq!(running_at(1_000, false), ("◐", text("running")));
-        assert_eq!(running_at(2_000, false), ("◓", text("running")));
-        assert_eq!(running_at(3_999, false), ("◑", text("running")));
-        assert_eq!(running_at(4_000, false), ("◒", text("running")));
+        // Running: the run started at 1 s; `now` decides the step of the mark.
+        assert_eq!(face(RunStatus::Running, 1_000, false), ("◐", text("running")));
+        assert_eq!(face(RunStatus::Running, 2_000, false), ("◓", text("running")));
+        assert_eq!(face(RunStatus::Running, 3_999, false), ("◑", text("running")));
+        assert_eq!(face(RunStatus::Running, 4_000, false), ("◒", text("running")));
         for now_ms in [1_000, 2_000, 3_999, 4_000] {
-            assert_eq!(running_at(now_ms, true), ("●", text("running")), "reduced motion");
+            assert_eq!(face(RunStatus::Running, now_ms, true), ("●", text("running")));
         }
-        // Neither child is ever empty.
-        for (glyph, words) in [running_at(1_000, false), closed(BlockLifecycle::Finished, None)] {
-            assert!(!glyph.is_empty() && !words.is_empty());
-        }
+
+        // A cell without a run has no status face; the row says "not run" instead.
+        let mut model = model();
+        model.run = None;
+        assert_eq!(status_face(&header_content(&model), false), None);
     }
 
-    /// Blocker 1 of the review: untrusted text cannot paint outside its own box.
+    /// Untrusted text cannot paint outside its own box.
     #[test]
     fn untrusted_text_is_clipped_to_its_box() {
         use gpui::Overflow;
@@ -735,7 +733,7 @@ mod tests {
         let model = model();
         let content = header_content(&model);
         let mut header =
-            header_element(model.block, &content, &BlockTheme::dark(), false, &no_action());
+            header_element(model.cell, &content, &CellTheme::dark(), false, &no_action());
         assert_eq!(header.style().overflow.x, Some(Overflow::Hidden));
         assert_eq!(header.style().overflow.y, Some(Overflow::Hidden));
     }
@@ -745,11 +743,11 @@ mod tests {
         // `command_header` is `command_header_from` with fresh content: one path for both.
         let model = model();
         let content = Arc::new(header_content(&model));
-        let _fresh = command_header(&model, &BlockTheme::dark(), |_, _, _, _| {});
+        let _fresh = command_header(&model, &CellTheme::dark(), |_, _, _, _| {});
         let _cached = command_header_from(
-            model.block,
+            model.cell,
             Arc::clone(&content),
-            &BlockTheme::dark(),
+            &CellTheme::dark(),
             |_, _, _, _| {},
         );
         // Handing the content over copies no string: the element holds the same allocation.
