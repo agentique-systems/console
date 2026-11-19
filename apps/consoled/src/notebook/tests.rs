@@ -1,0 +1,839 @@
+//! The notebook without I/O: plans in, document and kernel state out (spec §3.6, §4.5, §6.6,
+//! §6.7, §10.4; the order rules of the store's documentation).
+
+use std::time::Duration;
+
+use console_domain::document::{CellKind, SystemNotice};
+use console_domain::env::ExecEnv;
+use console_domain::ids::{DocumentId, KernelSessionId, ProfileId, RunId, SurfaceId};
+use console_domain::kernel::{
+    FailureReason, KernelExit, KernelLevel, KernelState, LaunchSpec, LostReason, Profile,
+    TerminalSize,
+};
+use console_domain::output::{LogicalLine, OutputSize, OutputSource, StyledText};
+use console_domain::run::RunStatus;
+use console_domain::time::Timestamp;
+use console_domain::workspace::Surface;
+use console_protocol::client::pb;
+use console_protocol::common::ErrorCode;
+use console_protocol::host::{HostCommand, HostEvent, HostStatus, OutputStream};
+
+use super::*;
+use crate::storage::{Commit, Step, Write};
+
+type Request = pb::client_message::Body;
+
+fn at(ms: u64) -> Now {
+    Now { wall: Timestamp(ms), mono: tokio::time::Instant::now() }
+}
+
+/// A notebook with one surface of a profile at `level`.
+fn notebook(level: KernelLevel) -> (Notebook, SurfaceId, DocumentId) {
+    let mut notebook = Notebook::new(Tunables::default());
+    let launch = LaunchSpec {
+        env: ExecEnv::Host,
+        program: "kernel".into(),
+        args: Vec::new(),
+        cwd: None,
+        env_overrides: Vec::new(),
+        level,
+    };
+    let profile = Profile { id: ProfileId::new(), name: "Shell".into(), launch };
+    let surface = Surface::new(SurfaceId::new(), "Shell".into(), DocumentId::new(), profile.id)
+        .expect("a valid surface");
+    notebook.profiles.insert(profile.id, profile);
+    let (id, document) = (surface.id, surface.document);
+    notebook.documents.insert(document, Document::new(document, id));
+    notebook.surfaces.insert(id, surface);
+    (notebook, id, document)
+}
+
+fn size() -> TerminalSize {
+    TerminalSize::new(80, 24).expect("a valid size")
+}
+
+fn fresh(kernel: KernelSessionId) -> HostStatus {
+    HostStatus {
+        kernel_session: kernel,
+        launched: false,
+        next_seq: 1,
+        size: size(),
+        run: None,
+        last_input_seq: 0,
+    }
+}
+
+fn line(text: &str) -> LogicalLine {
+    LogicalLine {
+        text: StyledText::plain(text).expect("plain text"),
+        cells: text.chars().count() as u32,
+        continues: false,
+    }
+}
+
+fn commands(plan: &Plan) -> Vec<HostCommand> {
+    effects(plan)
+        .into_iter()
+        .filter_map(|effect| match effect {
+            Effect::Host { request: HostRequest::Command(command), .. } => Some(command.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn effects(plan: &Plan) -> Vec<&Effect> {
+    plan.steps()
+        .iter()
+        .flat_map(|step| match step {
+            Step::Effects(effects) => effects.iter().collect(),
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
+fn commits(plan: &Plan) -> Vec<&Commit> {
+    plan.steps()
+        .iter()
+        .filter_map(|step| match step {
+            Step::Commit(commit) if !commit.is_empty() => Some(commit),
+            _ => None,
+        })
+        .collect()
+}
+
+fn deltas(plan: &Plan) -> Vec<&console_domain::document::Delta> {
+    commits(plan)
+        .into_iter()
+        .flat_map(|commit| commit.writes.iter())
+        .filter_map(|write| match write {
+            Write::Delta(delta) => Some(delta),
+            _ => None,
+        })
+        .collect()
+}
+
+fn durable(plan: &Plan) -> Vec<(u64, u64)> {
+    effects(plan)
+        .into_iter()
+        .filter_map(|effect| match effect {
+            Effect::Host { request: HostRequest::Durable { seq, credit }, .. } => {
+                Some((*seq, *credit))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Index of the first step that is a commit holding a write `matches` finds, and of the first
+/// effect step holding a command `command` finds.
+fn step_of(plan: &Plan, matches: impl Fn(&Write) -> bool) -> Option<usize> {
+    plan.steps().iter().position(|step| match step {
+        Step::Commit(commit) => commit.writes.iter().any(&matches),
+        _ => false,
+    })
+}
+
+fn effect_step_of(plan: &Plan, matches: impl Fn(&HostCommand) -> bool) -> Option<usize> {
+    plan.steps().iter().position(|step| match step {
+        Step::Effects(effects) => effects.iter().any(|effect| {
+            matches!(effect, Effect::Host { request: HostRequest::Command(command), .. } if matches(command))
+        }),
+        _ => false,
+    })
+}
+
+/// Starts a kernel on `surface` and connects its fresh host. Returns the kernel session.
+fn started(notebook: &mut Notebook, surface: SurfaceId) -> KernelSessionId {
+    let (info, plan) = notebook.start_kernel(surface, size(), None, at(1)).expect("started");
+    assert!(effects(&plan).iter().any(|e| matches!(e, Effect::StartHost(id) if *id == info.id)));
+    notebook.host_connected(info.id, &fresh(info.id), at(2));
+    info.id
+}
+
+fn submit(notebook: &mut Notebook, document: DocumentId, text: &str) -> (RunId, Plan) {
+    let request = Request::SubmitCommand(pb::SubmitCommand {
+        document: document.to_bytes().to_vec(),
+        text: text.into(),
+    });
+    let (answer, plan) = notebook.serve(&request, at(3)).expect("served").expect("submitted");
+    let pb::server_message::Body::Run(run) = answer else {
+        panic!("expected a run, got {answer:?}")
+    };
+    (RunId::from_bytes(&run.id).expect("a run ID"), plan)
+}
+
+#[test]
+fn a_raw_kernel_is_one_run_that_ends_unknown_with_its_kernel() {
+    let (mut notebook, surface, document) = notebook(KernelLevel::Raw);
+    let (info, plan) = notebook.start_kernel(surface, size(), None, at(1)).unwrap();
+    let kernel = info.id;
+    // Stored before anything refers to it, then bound to its surface.
+    let writes: Vec<&Write> = commits(&plan).into_iter().flat_map(|c| c.writes.iter()).collect();
+    assert!(matches!(writes[0], Write::InsertKernel(record) if record.info.id == kernel));
+    assert!(matches!(writes[1], Write::UpdateSurface(s, 1) if s.kernel == Some(kernel)));
+    let run = notebook.live(kernel).raw_run.expect("the one run of a Raw kernel");
+    assert_eq!(notebook.live(kernel).session().state(), KernelState::Busy(run));
+    let doc = notebook.document(document).unwrap();
+    assert_eq!(doc.run(run).unwrap().submitted_text, "", "a Raw run is given no text");
+
+    // A fresh host is launched with the run.
+    let plan = notebook.host_connected(kernel, &fresh(kernel), at(2));
+    assert!(
+        matches!(&commands(&plan)[..], [HostCommand::Launch { raw_run: Some(r), .. }] if *r == run)
+    );
+
+    // No other run is accepted (spec §4.2).
+    let refused = notebook
+        .serve(
+            &Request::SubmitCommand(pb::SubmitCommand {
+                document: document.to_bytes().to_vec(),
+                text: "ls".into(),
+            }),
+            at(3),
+        )
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(refused.code, ErrorCode::Busy);
+
+    notebook.host_event(
+        kernel,
+        1,
+        HostEvent::RunStarted { run, at: Timestamp(10), cwd: None },
+        0,
+        at(10),
+    );
+    let started = notebook.document(document).unwrap().run(run).unwrap().clone();
+    assert_eq!(
+        (started.status, started.execution_number, started.verified),
+        (RunStatus::Running, Some(1), false)
+    );
+
+    let lines = vec![line("hello"), line("world")];
+    let plan = notebook.host_event(
+        kernel,
+        2,
+        HostEvent::Output {
+            stream: OutputStream::Run(run),
+            first_line: 0,
+            lines,
+            at: Timestamp(11),
+        },
+        100,
+        at(11),
+    );
+    assert!(
+        matches!(&plan.steps()[..], [Step::Append { first_line: 0, lines, .. }] if lines.len() == 2)
+    );
+    assert!(durable(&plan).is_empty(), "lines are acknowledged after their flush");
+
+    let plan = notebook.host_event(
+        kernel,
+        3,
+        HostEvent::KernelExited { exit: KernelExit::Code(7), at: Timestamp(20) },
+        0,
+        at(20),
+    );
+    let commit = commits(&plan)[0];
+    assert_eq!(commit.publish, Some(kernel), "the run's lines are published first");
+    assert_eq!(commit.acked, Some((kernel, 3)));
+    assert_eq!(
+        commit.expect,
+        vec![(
+            OutputSource::Run(run),
+            OutputSize { lines: 2, bytes: 10, longest_line_cells: 5, first_line: 0 }
+        )]
+    );
+    assert_eq!(durable(&plan), vec![(3, 100)], "acknowledged with the output's credit");
+    let ended = notebook.document(document).unwrap().run(run).unwrap().clone();
+    assert_eq!(ended.status, RunStatus::Unknown, "spec §3.4: Raw level has no exit status");
+    assert_eq!(ended.output.lines, 2);
+    assert_eq!(notebook.live(kernel).session().state(), KernelState::Ended(KernelExit::Code(7)));
+    // The size delta comes before the delta that finishes the run.
+    let changes: Vec<_> = deltas(&plan).iter().flat_map(|d| d.changes.iter()).collect();
+    let grown = changes.iter().position(|c| matches!(c, console_domain::document::DocumentChange::RunUpdated(r) if r.status == RunStatus::Running && r.output.lines == 2));
+    let finished = changes.iter().position(|c| matches!(c, console_domain::document::DocumentChange::RunUpdated(r) if r.status == RunStatus::Unknown));
+    assert!(grown.unwrap() < finished.unwrap());
+    assert_eq!(notebook.live_kernels(), 0);
+}
+
+#[test]
+fn runs_queue_in_order_with_execution_numbers_and_submit_after_their_commit() {
+    let (mut notebook, surface, document) = notebook(KernelLevel::Full);
+    let kernel = started(&mut notebook, surface);
+    assert_eq!(notebook.live(kernel).session().state(), KernelState::Starting);
+
+    // Submitted while starting: queued until hello.
+    let (first, plan) = submit(&mut notebook, document, "echo one");
+    assert!(commands(&plan).is_empty(), "not before hello");
+    let added = step_of(&plan, |w| matches!(w, Write::AddHistory(e) if e.run == first));
+    assert!(added.is_some(), "every submitted command goes into the history (spec §3.3)");
+
+    let plan = notebook.host_event(
+        kernel,
+        1,
+        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None },
+        0,
+        at(4),
+    );
+    assert_eq!(
+        commands(&plan),
+        vec![HostCommand::SubmitRun { run: first, text: "echo one".into() }]
+    );
+    let (second, plan) = submit(&mut notebook, document, "echo two");
+    assert!(commands(&plan).is_empty(), "the kernel is busy: queued");
+    assert_eq!(notebook.live(kernel).session().queued().collect::<Vec<_>>(), vec![second]);
+
+    notebook.host_event(
+        kernel,
+        2,
+        HostEvent::RunStarted { run: first, at: Timestamp(5), cwd: None },
+        0,
+        at(5),
+    );
+    let plan = notebook.host_event(
+        kernel,
+        3,
+        HostEvent::RunFinished {
+            run: first,
+            at: Timestamp(6),
+            status: RunStatus::Succeeded,
+            cwd: None,
+            interactive: false,
+        },
+        0,
+        at(6),
+    );
+    // The next run is handed over after the commit that finished the first.
+    let finished = step_of(&plan, |w| matches!(w, Write::Delta(_))).unwrap();
+    let handed = effect_step_of(
+        &plan,
+        |c| matches!(c, HostCommand::SubmitRun { run, .. } if *run == second),
+    )
+    .unwrap();
+    assert!(finished < handed);
+    assert!(
+        step_of(
+            &plan,
+            |w| matches!(w, Write::HistoryFinished(r, RunStatus::Succeeded, _) if *r == first)
+        )
+        .is_some()
+    );
+
+    notebook.host_event(
+        kernel,
+        4,
+        HostEvent::RunStarted { run: second, at: Timestamp(7), cwd: None },
+        0,
+        at(7),
+    );
+    notebook.host_event(
+        kernel,
+        5,
+        HostEvent::RunFinished {
+            run: second,
+            at: Timestamp(8),
+            status: RunStatus::Failed(3),
+            cwd: None,
+            interactive: false,
+        },
+        0,
+        at(8),
+    );
+    let doc = notebook.document(document).unwrap();
+    let (a, b) = (doc.run(first).unwrap(), doc.run(second).unwrap());
+    assert_eq!((a.execution_number, a.status, a.verified), (Some(1), RunStatus::Succeeded, true));
+    assert_eq!((b.execution_number, b.status), (Some(2), RunStatus::Failed(3)));
+    assert_eq!(notebook.live(kernel).session().state(), KernelState::Idle);
+}
+
+#[test]
+fn a_queued_run_is_committed_before_its_submit_run() {
+    let (mut notebook, surface, document) = notebook(KernelLevel::Full);
+    let kernel = started(&mut notebook, surface);
+    notebook.host_event(
+        kernel,
+        1,
+        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None },
+        0,
+        at(4),
+    );
+    let (run, plan) = submit(&mut notebook, document, "git status");
+    let queued =
+        step_of(&plan, |w| matches!(w, Write::Delta(_))).expect("the queued run is written");
+    let handed =
+        effect_step_of(&plan, |c| matches!(c, HostCommand::SubmitRun { run: r, .. } if *r == run))
+            .expect("handed over");
+    assert!(queued < handed, "C-2.0: commit a queued run before submit_run");
+}
+
+#[test]
+fn startup_and_background_output_get_cells_of_their_own() {
+    let (mut notebook, surface, document) = notebook(KernelLevel::Full);
+    let kernel = started(&mut notebook, surface);
+    let startup = HostEvent::Output {
+        stream: OutputStream::Startup,
+        first_line: 0,
+        lines: vec![line("profile loaded")],
+        at: Timestamp(3),
+    };
+    let plan = notebook.host_event(kernel, 1, startup, 50, at(3));
+    // The cell is stored before the lines are handed to its writer.
+    let created =
+        plan.steps().iter().position(|s| matches!(s, Step::Commit(c) if !c.writes.is_empty()));
+    let appended = plan.steps().iter().position(|s| matches!(s, Step::Append { .. }));
+    assert!(created.unwrap() < appended.unwrap());
+    let cell = notebook.document(document).unwrap().cells().last().unwrap().clone();
+    assert!(matches!(cell.kind, CellKind::System(SystemNotice::StartupOutput(o)) if !o.sealed));
+
+    // Hello ends the startup output: its lines are published, then the cell is sealed.
+    let plan = notebook.host_event(
+        kernel,
+        2,
+        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None },
+        0,
+        at(4),
+    );
+    let commit = commits(&plan)[0];
+    assert_eq!(commit.publish, Some(kernel));
+    assert!(commit.close.contains(&OutputSource::Cell(cell.id)));
+    let sealed = notebook.document(document).unwrap().cell(cell.id).unwrap().clone();
+    assert!(
+        matches!(sealed.kind, CellKind::System(SystemNotice::StartupOutput(o)) if o.sealed && o.output.lines == 1)
+    );
+
+    // Background output: one Output cell per burst, the earlier one sealed (spec §4.5 rule 2).
+    let burst = |n: u64, first_line: u64| HostEvent::Output {
+        stream: OutputStream::Background(n),
+        first_line,
+        lines: vec![line("done")],
+        at: Timestamp(10 + n),
+    };
+    notebook.host_event(kernel, 3, burst(1, 0), 10, at(10));
+    notebook.host_event(kernel, 4, burst(1, 1), 10, at(11));
+    let plan = notebook.host_event(kernel, 5, burst(2, 0), 10, at(12));
+    assert_eq!(durable(&plan), vec![(4, 20)], "the messages before the new burst are acknowledged");
+    let outputs: Vec<_> = notebook
+        .document(document)
+        .unwrap()
+        .cells()
+        .iter()
+        .filter_map(|c| match &c.kind {
+            CellKind::Output(o) => Some(*o),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(outputs.len(), 2);
+    assert!(outputs[0].sealed && outputs[0].output.lines == 2);
+    assert!(!outputs[1].sealed);
+}
+
+#[test]
+fn unflushed_output_is_flushed_by_size_and_by_time() {
+    let (mut notebook, surface, _document) = notebook(KernelLevel::Raw);
+    let kernel = started(&mut notebook, surface);
+    let run = notebook.live(kernel).raw_run.unwrap();
+    notebook.host_event(
+        kernel,
+        1,
+        HostEvent::RunStarted { run, at: Timestamp(3), cwd: None },
+        0,
+        at(3),
+    );
+    let output = |first_line: u64| HostEvent::Output {
+        stream: OutputStream::Run(run),
+        first_line,
+        lines: vec![line("x")],
+        at: Timestamp(4),
+    };
+    let start = at(4);
+    let plan = notebook.host_event(kernel, 2, output(0), 1_000, start);
+    assert!(durable(&plan).is_empty());
+    assert_eq!(notebook.deadline(kernel), Some(start.mono + notebook.tunables().flush_interval));
+    // Not yet due.
+    assert!(notebook.tick(kernel, start).is_empty());
+    let later = Now { mono: start.mono + Duration::from_secs(1), ..start };
+    let plan = notebook.tick(kernel, later);
+    assert_eq!(durable(&plan), vec![(2, 1_000)]);
+    assert_eq!(notebook.deadline(kernel), None);
+    // By size: at the flush threshold the lines go at once.
+    let big = notebook.tunables().flush_bytes;
+    let plan = notebook.host_event(kernel, 3, output(1), big, at(5));
+    assert_eq!(durable(&plan), vec![(3, big)]);
+}
+
+#[test]
+fn a_kernel_that_exits_interrupts_its_run_and_withdraws_the_queue() {
+    let (mut notebook, surface, document) = notebook(KernelLevel::Full);
+    let kernel = started(&mut notebook, surface);
+    notebook.host_event(
+        kernel,
+        1,
+        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None },
+        0,
+        at(4),
+    );
+    let (running, _) = submit(&mut notebook, document, "sleep 100");
+    let (queued, _) = submit(&mut notebook, document, "echo never");
+    notebook.host_event(
+        kernel,
+        2,
+        HostEvent::RunStarted { run: running, at: Timestamp(5), cwd: None },
+        0,
+        at(5),
+    );
+    let plan = notebook.host_event(
+        kernel,
+        3,
+        HostEvent::KernelExited { exit: KernelExit::Code(0), at: Timestamp(9) },
+        0,
+        at(9),
+    );
+    let doc = notebook.document(document).unwrap();
+    assert_eq!(doc.run(running).unwrap().status, RunStatus::Interrupted, "spec §4.5 rule 3");
+    assert!(doc.run(queued).is_none(), "spec §3.6: never re-executed, withdrawn");
+    assert!(commands(&plan).is_empty(), "nothing is handed over to an ended kernel");
+    assert!(
+        step_of(
+            &plan,
+            |w| matches!(w, Write::HistoryFinished(r, RunStatus::Interrupted, _) if *r == queued)
+        )
+        .is_some()
+    );
+    assert!(matches!(
+        notebook.live(kernel).session().state(),
+        KernelState::Ended(KernelExit::Code(0))
+    ));
+}
+
+#[test]
+fn restart_ends_the_kernel_then_starts_a_new_session_numbered_from_one() {
+    let (mut notebook, surface, document) = notebook(KernelLevel::Full);
+    let old = started(&mut notebook, surface);
+    notebook.host_event(
+        old,
+        1,
+        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None },
+        0,
+        at(4),
+    );
+    let (run, _) = submit(&mut notebook, document, "cd /tmp");
+    let cwd = console_domain::env::EnvPath::Host("/tmp".into());
+    notebook.host_event(
+        old,
+        2,
+        HostEvent::RunStarted { run, at: Timestamp(5), cwd: None },
+        0,
+        at(5),
+    );
+    notebook.host_event(
+        old,
+        3,
+        HostEvent::RunFinished {
+            run,
+            at: Timestamp(6),
+            status: RunStatus::Succeeded,
+            cwd: Some(cwd.clone()),
+            interactive: false,
+        },
+        0,
+        at(6),
+    );
+
+    let (info, plan) = notebook.restart_kernel(surface, size(), at(7)).unwrap();
+    let new = info.id;
+    assert_ne!(new, old, "a restarted kernel is a new kernel session (spec §2.4)");
+    assert_eq!(info.launch.cwd, Some(cwd), "in the last working directory (spec §10.4)");
+    assert_eq!(commands(&plan), vec![HostCommand::Terminate]);
+    assert!(notebook.is_deferred(new));
+    assert_eq!(
+        notebook.start_kernel(surface, size(), None, at(7)).unwrap_err().code,
+        ErrorCode::Busy
+    );
+
+    let plan = notebook.host_event(
+        old,
+        4,
+        HostEvent::KernelExited { exit: KernelExit::Code(0), at: Timestamp(8) },
+        0,
+        at(8),
+    );
+    // The old record is final before the new one is stored (one live session per surface).
+    let ended = step_of(
+        &plan,
+        |w| matches!(w, Write::UpdateKernel(r) if r.info.id == old && r.info.state.is_final()),
+    );
+    let inserted = step_of(&plan, |w| matches!(w, Write::InsertKernel(r) if r.info.id == new));
+    assert!(ended.is_some() && inserted.is_some());
+    let writes: Vec<&Write> = commits(&plan).into_iter().flat_map(|c| c.writes.iter()).collect();
+    let ended_at = writes.iter().position(
+        |w| matches!(w, Write::UpdateKernel(r) if r.info.id == old && r.info.state.is_final()),
+    );
+    let inserted_at =
+        writes.iter().position(|w| matches!(w, Write::InsertKernel(r) if r.info.id == new));
+    assert!(ended_at < inserted_at);
+    assert!(effects(&plan).iter().any(|e| matches!(e, Effect::StartHost(id) if *id == new)));
+    let doc = notebook.document(document).unwrap();
+    assert!(doc.cells().iter().any(|c| matches!(c.kind, CellKind::System(SystemNotice::KernelRestarted { kernel_session }) if kernel_session == new)));
+
+    notebook.host_connected(new, &fresh(new), at(9));
+    notebook.host_event(
+        new,
+        1,
+        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None },
+        0,
+        at(9),
+    );
+    let (again, _) = submit(&mut notebook, document, "pwd");
+    notebook.host_event(
+        new,
+        2,
+        HostEvent::RunStarted { run: again, at: Timestamp(10), cwd: None },
+        0,
+        at(10),
+    );
+    assert_eq!(notebook.document(document).unwrap().run(again).unwrap().execution_number, Some(1));
+}
+
+#[test]
+fn ending_a_kernel_escalates_after_each_step() {
+    let (mut notebook, surface, _document) = notebook(KernelLevel::Full);
+    let kernel = started(&mut notebook, surface);
+    notebook.host_event(
+        kernel,
+        1,
+        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None },
+        0,
+        at(4),
+    );
+    let start = at(5);
+    let plan = notebook.end_kernel(kernel, start).unwrap();
+    assert_eq!(commands(&plan), vec![HostCommand::Terminate]);
+    assert!(matches!(notebook.live(kernel).session().state(), KernelState::Ending(None)));
+    let step = notebook.tunables().end_step;
+    assert_eq!(notebook.deadline(kernel), Some(start.mono + step));
+    let plan = notebook.tick(kernel, Now { mono: start.mono + step, ..start });
+    assert_eq!(commands(&plan), vec![HostCommand::Kill]);
+    let plan = notebook.tick(kernel, Now { mono: start.mono + step * 2, ..start });
+    assert!(commands(&plan).is_empty());
+    assert_eq!(notebook.live(kernel).session().state(), KernelState::Lost(LostReason::HostLost));
+    // Ending an ended kernel changes nothing.
+    assert!(notebook.end_kernel(kernel, start).unwrap().is_empty());
+}
+
+#[test]
+fn interrupt_and_cancel_act_only_on_runs_in_the_right_state() {
+    let (mut notebook, surface, document) = notebook(KernelLevel::Full);
+    let kernel = started(&mut notebook, surface);
+    notebook.host_event(
+        kernel,
+        1,
+        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None },
+        0,
+        at(4),
+    );
+    let (running, _) = submit(&mut notebook, document, "ping -t localhost");
+    let (queued, _) = submit(&mut notebook, document, "echo later");
+    let doc = document.to_bytes().to_vec();
+    let interrupt = |run: RunId| {
+        Request::InterruptRun(pb::InterruptRun {
+            document: doc.clone(),
+            run: run.to_bytes().to_vec(),
+        })
+    };
+    let cancel = |run: RunId| {
+        Request::CancelRun(pb::CancelRun { document: doc.clone(), run: run.to_bytes().to_vec() })
+    };
+
+    let (_, plan) = notebook.serve(&interrupt(running), at(5)).unwrap().unwrap();
+    assert_eq!(commands(&plan), vec![HostCommand::Interrupt(running)]);
+    assert!(!plan.needs_store(), "an interrupt waits for nothing");
+    assert_eq!(
+        notebook.serve(&interrupt(queued), at(5)).unwrap().unwrap_err().code,
+        ErrorCode::Busy
+    );
+    assert_eq!(
+        notebook.serve(&cancel(running), at(5)).unwrap().unwrap_err().code,
+        ErrorCode::Busy,
+        "handed over"
+    );
+    let (_, plan) = notebook.serve(&cancel(queued), at(5)).unwrap().unwrap();
+    assert!(plan.needs_store());
+    assert!(notebook.document(document).unwrap().run(queued).is_none());
+    assert_eq!(notebook.live(kernel).session().queued().count(), 0);
+}
+
+#[test]
+fn a_lost_host_interrupts_the_run_and_says_why_in_the_document() {
+    let (mut notebook, surface, document) = notebook(KernelLevel::Full);
+    let kernel = started(&mut notebook, surface);
+    notebook.host_event(
+        kernel,
+        1,
+        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None },
+        0,
+        at(4),
+    );
+    let (run, _) = submit(&mut notebook, document, "cargo build");
+    notebook.host_event(
+        kernel,
+        2,
+        HostEvent::RunStarted { run, at: Timestamp(5), cwd: None },
+        0,
+        at(5),
+    );
+    notebook.host_failed(kernel, HostFailure::Lost, at(6));
+    let doc = notebook.document(document).unwrap();
+    assert_eq!(doc.run(run).unwrap().status, RunStatus::Interrupted);
+    assert!(doc.cells().iter().any(|c| matches!(
+        c.kind,
+        CellKind::System(SystemNotice::SessionEnded { reason: LostReason::HostLost, .. })
+    )));
+    assert_eq!(notebook.live(kernel).session().state(), KernelState::Lost(LostReason::HostLost));
+}
+
+#[test]
+fn a_host_that_never_starts_fails_the_session() {
+    let (mut notebook, surface, document) = notebook(KernelLevel::Raw);
+    let (info, _) = notebook.start_kernel(surface, size(), None, at(1)).unwrap();
+    let run = notebook.live(info.id).raw_run.unwrap();
+    notebook.host_failed(info.id, HostFailure::NotStarted, at(2));
+    assert_eq!(
+        notebook.live(info.id).session().state(),
+        KernelState::Failed(FailureReason::HostUnavailable)
+    );
+    let ended = notebook.document(document).unwrap().run(run).unwrap().clone();
+    assert_eq!((ended.status, ended.started_at), (RunStatus::Interrupted, None));
+    // A later start is allowed and counts as a restart.
+    let (again, plan) = notebook.start_kernel(surface, size(), None, at(3)).unwrap();
+    assert_ne!(again.id, info.id);
+    assert!(deltas(&plan).iter().any(|d| d.changes.iter().any(|c| matches!(c, console_domain::document::DocumentChange::CellInserted { cell, .. } if matches!(cell.kind, CellKind::System(SystemNotice::KernelRestarted { .. }))))));
+}
+
+#[test]
+fn after_a_reconnect_runs_wait_until_the_resent_messages_are_handled() {
+    let (mut notebook, surface, document) = notebook(KernelLevel::Full);
+    let kernel = started(&mut notebook, surface);
+    notebook.host_event(
+        kernel,
+        1,
+        HostEvent::KernelHello { level: KernelLevel::Full, cwd: None },
+        0,
+        at(4),
+    );
+    let (first, _) = submit(&mut notebook, document, "one");
+    let (second, _) = submit(&mut notebook, document, "two");
+    notebook.host_disconnected(kernel, at(5));
+    // The host had started and finished the first run meanwhile: it resends seq 2 and 3.
+    let status = HostStatus { launched: true, next_seq: 4, run: None, ..fresh(kernel) };
+    let plan = notebook.host_connected(kernel, &status, at(6));
+    assert!(commands(&plan).is_empty(), "no run before the resent messages are handled");
+    notebook.host_event(
+        kernel,
+        2,
+        HostEvent::RunStarted { run: first, at: Timestamp(7), cwd: None },
+        0,
+        at(7),
+    );
+    let plan = notebook.host_event(
+        kernel,
+        3,
+        HostEvent::RunFinished {
+            run: first,
+            at: Timestamp(8),
+            status: RunStatus::Succeeded,
+            cwd: None,
+            interactive: false,
+        },
+        0,
+        at(8),
+    );
+    assert_eq!(commands(&plan), vec![HostCommand::SubmitRun { run: second, text: "two".into() }]);
+}
+
+#[test]
+fn deleting_an_output_cell_that_takes_lines_is_refused() {
+    let (mut notebook, surface, document) = notebook(KernelLevel::Full);
+    let kernel = started(&mut notebook, surface);
+    notebook.host_event(
+        kernel,
+        1,
+        HostEvent::Output {
+            stream: OutputStream::Startup,
+            first_line: 0,
+            lines: vec![line("x")],
+            at: Timestamp(3),
+        },
+        1,
+        at(3),
+    );
+    let cell = notebook.document(document).unwrap().cells()[0].clone();
+    let delete = Request::DeleteCell(pb::DeleteCell {
+        document: document.to_bytes().to_vec(),
+        cell: cell.id.to_bytes().to_vec(),
+        expected_revision: cell.revision,
+    });
+    assert_eq!(notebook.serve(&delete, at(4)).unwrap().unwrap_err().code, ErrorCode::Busy);
+}
+
+#[test]
+fn the_first_run_creates_a_workspace_and_starts_the_default_profile() {
+    use console_platform::profiles::{DetectedProfile, Detection, ProfileSource, ShellFamily};
+    let detected = |id: &str, family, program: &str| DetectedProfile {
+        id: id.into(),
+        name: id.into(),
+        family,
+        source: ProfileSource::HostShell,
+        launch: console_domain::LaunchSpec {
+            env: ExecEnv::Host,
+            program: program.into(),
+            args: Vec::new(),
+            cwd: None,
+            env_overrides: Vec::new(),
+        },
+        version: None,
+        hidden: false,
+        note: None,
+    };
+    let detection = Detection {
+        profiles: vec![
+            detected("host:pwsh", ShellFamily::Pwsh, "/opt/pwsh"),
+            detected("host:sh", ShellFamily::Other, "/bin/sh"),
+            DetectedProfile {
+                source: ProfileSource::Wsl,
+                launch: console_domain::LaunchSpec {
+                    env: ExecEnv::Wsl { distro: "Ubuntu".into() },
+                    program: String::new(),
+                    ..detected("x", ShellFamily::Other, "").launch
+                },
+                ..detected("wsl:Ubuntu", ShellFamily::Other, "")
+            },
+        ],
+        default_id: Some("host:pwsh".into()),
+        warnings: Vec::new(),
+    };
+    let mut notebook = Notebook::new(Tunables::default());
+    assert!(notebook.needs_first_run());
+    let plan = notebook.first_run(&detection, at(1));
+    assert!(!notebook.needs_first_run());
+    assert_eq!(notebook.profiles().count(), 2, "WSL profiles wait for their own support");
+    let levels: Vec<_> = notebook.profiles().map(|p| (p.name.clone(), p.launch.level)).collect();
+    assert!(levels.contains(&("host:pwsh".into(), KernelLevel::Full)));
+    assert!(levels.contains(&("host:sh".into(), KernelLevel::Raw)));
+    let workspace = notebook.workspaces().next().unwrap().clone();
+    let views = notebook.views_of(workspace.id);
+    assert_eq!(views.len(), 1);
+    let surface = notebook.surfaces().next().unwrap().clone();
+    assert_eq!(views[0].panes()[0].surface, surface.id);
+    assert_eq!(notebook.profiles.get(&surface.profile).unwrap().name, "host:pwsh");
+    let kernel = surface.kernel.expect("the kernel started");
+    assert!(effects(&plan).iter().any(|e| matches!(e, Effect::StartHost(id) if *id == kernel)));
+    assert_eq!(notebook.workspace_of(surface.id), Some(workspace.id));
+    // Profiles before the surface, the surface before the view that shows it.
+    let writes: Vec<&Write> = commits(&plan).into_iter().flat_map(|c| c.writes.iter()).collect();
+    let profile_at = writes.iter().position(|w| matches!(w, Write::Profile(_))).unwrap();
+    let surface_at = writes.iter().position(|w| matches!(w, Write::InsertSurface(_))).unwrap();
+    let view_at = writes.iter().position(|w| matches!(w, Write::InsertView(_))).unwrap();
+    assert!(profile_at < surface_at && surface_at < view_at);
+    // A second call does nothing.
+    assert!(notebook.first_run(&detection, at(2)).is_empty());
+}

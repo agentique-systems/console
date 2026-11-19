@@ -1,0 +1,280 @@
+//! The task that serves one kernel session's session host (spec §6.3, §6.4 "Kernel manager:
+//! starts, supervises, reconnects to, and ends session hosts", §6.8).
+//!
+//! One task per kernel session that has (or is to have) a host. It
+//!
+//! 1. starts the host detached (`spawn_host`, spec §6.3) unless it reconnects to a host that
+//!    runs already (a daemon restart, spec §10.4), and connects to its endpoint;
+//! 2. resumes from what the store holds (`Link::resume`) and tells the notebook, which answers
+//!    with `launch`, the end of the session, or nothing;
+//! 3. then hands every reliable host message to the notebook (with a place in the store's
+//!    queue reserved first), relays live screens to the serving layer, carries out the
+//!    notebook's requests in order (commands, acknowledgements with credit, input), and calls
+//!    the notebook's timer (flushes, escalation);
+//! 4. ends when the host closes the connection after the end of its session, which is the
+//!    normal end once that end is acknowledged (`docs/protocols/host.md` "End of a session").
+//!
+//! A connection that ends before that is flushed (everything handled is made durable, so the
+//! host resends exactly the rest), then reconnected once within [`RECONNECT_WINDOW`]; a host that
+//! does not listen any more is lost (spec §6.8 "Session host crash: that kernel session is
+//! Lost"). Nothing here ends a process: the host ends its own kernel on `terminate` and `kill`.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use console_domain::ids::KernelSessionId;
+use console_platform::spawn::SpawnError;
+use console_protocol::Channel;
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
+
+use super::connection::{ConnectionError, HostCommandLine, HostConnection, spawn_host};
+use super::link::{DaemonIdentity, FromHost, LinkError};
+use crate::hub::{SharedHub, lock};
+use crate::notebook::{HostFailure, HostRequest, InputRefused};
+
+/// How long a host that was just started may take to listen *(tunable)*. A fresh Windows
+/// builder took up to a second to start a host and its kernel (ADR-104); the margin covers a
+/// busy machine.
+pub const START_WINDOW: Duration = Duration::from_secs(20);
+
+/// How long a host whose connection broke may take to listen again before its session is lost
+/// *(tunable)*.
+pub const RECONNECT_WINDOW: Duration = Duration::from_secs(2);
+
+/// What the daemon's host tasks share: who the daemon is and how hosts are started.
+#[derive(Debug, Clone)]
+pub struct HostContext {
+    /// The daemon as it introduces itself to its hosts.
+    pub identity: DaemonIdentity,
+    /// The `console-host` executable.
+    pub program: PathBuf,
+    /// The release channel.
+    pub channel: Channel,
+    /// Where hosts register (`console_platform::registry::registry_dir`).
+    pub registry_dir: PathBuf,
+    /// Where each host's standard error goes: `<dir>/<kernel session>.log`.
+    pub log_dir: PathBuf,
+}
+
+/// How a host task finds its host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Start {
+    /// Start a new host, then connect.
+    Spawn,
+    /// Connect to a host that runs already (a daemon restart, spec §10.4).
+    Reconnect,
+}
+
+/// Runs the host task of `kernel` until its host connection is over. `requests` are the
+/// notebook's requests for this host, in order.
+pub async fn run(
+    hub: SharedHub,
+    context: Arc<HostContext>,
+    kernel: KernelSessionId,
+    start: Start,
+    mut requests: mpsc::UnboundedReceiver<HostRequest>,
+) {
+    let mut connection = match open(&context, kernel, start).await {
+        Ok(connection) => Some(connection),
+        Err(failure) => {
+            fail(&hub, kernel, failure).await;
+            None
+        }
+    };
+    while let Some(conn) = connection.take() {
+        match serve(&hub, kernel, conn, &mut requests).await {
+            Ended::Normally => {
+                lock(&hub).host_closed(kernel);
+                break;
+            }
+            Ended::DaemonStopping => break,
+            Ended::Broken(error) => {
+                tracing::warn!(kernel_session = %kernel, %error, "the host connection broke");
+                if !flushed(&hub, kernel).await {
+                    break;
+                }
+                // Requests for the broken connection are void: the notebook plans anew from
+                // the host's status.
+                while requests.try_recv().is_ok() {}
+                match super::connection::connect_when_listening(
+                    kernel,
+                    &context.identity,
+                    RECONNECT_WINDOW,
+                )
+                .await
+                {
+                    Ok(conn) => connection = Some(conn),
+                    Err(error) => {
+                        tracing::warn!(kernel_session = %kernel, %error, "the host is gone");
+                        fail(&hub, kernel, HostFailure::Lost).await;
+                    }
+                }
+            }
+        }
+    }
+    lock(&hub).host_task_ended(kernel);
+}
+
+/// Starts the host if asked to, and connects to it.
+async fn open(
+    context: &HostContext,
+    kernel: KernelSessionId,
+    start: Start,
+) -> Result<HostConnection, HostFailure> {
+    if start == Start::Spawn {
+        let command = HostCommandLine {
+            program: context.program.clone(),
+            channel: context.channel.clone(),
+            kernel_session: kernel,
+            registry_dir: Some(context.registry_dir.clone()),
+            log_file: context.log_dir.join(format!("{kernel}.log")),
+        };
+        if let Err(error) = console_platform::fs::create_private_dir_all(&context.log_dir) {
+            tracing::warn!(kernel_session = %kernel, %error, "no directory for host logs");
+            return Err(HostFailure::NotStarted);
+        }
+        let spawned = tokio::task::spawn_blocking(move || spawn_host(&command)).await;
+        match spawned {
+            Ok(Ok(spawned)) => {
+                tracing::info!(kernel_session = %kernel, pid = spawned.pid, "session host started");
+            }
+            Ok(Err(error @ SpawnError::BreakawayRefused { .. })) => {
+                tracing::warn!(
+                    kernel_session = %kernel,
+                    %error,
+                    "the session host cannot be started detached from this daemon's job"
+                );
+                return Err(HostFailure::NotStarted);
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(kernel_session = %kernel, %error, "the session host could not start");
+                return Err(HostFailure::NotStarted);
+            }
+            Err(error) => {
+                tracing::warn!(kernel_session = %kernel, %error, "starting the session host failed");
+                return Err(HostFailure::NotStarted);
+            }
+        }
+    }
+    let window = if start == Start::Spawn { START_WINDOW } else { RECONNECT_WINDOW };
+    super::connection::connect_when_listening(kernel, &context.identity, window).await.map_err(
+        |error| {
+            tracing::warn!(kernel_session = %kernel, %error, "no connection to the session host");
+            if start == Start::Spawn { HostFailure::NotStarted } else { HostFailure::Lost }
+        },
+    )
+}
+
+/// Records a failure of the host in the notebook.
+async fn fail(hub: &SharedHub, kernel: KernelSessionId, failure: HostFailure) {
+    let Some(store) = lock(hub).store() else { return };
+    let Ok(permit) = store.reserve().await else { return };
+    lock(hub).host_failed(kernel, failure, permit);
+}
+
+/// Makes everything handled so far durable and waits for it. `false` when the daemon is
+/// stopping.
+async fn flushed(hub: &SharedHub, kernel: KernelSessionId) -> bool {
+    let Some(store) = lock(hub).store() else { return false };
+    let Ok(permit) = store.reserve().await else { return false };
+    let (done, durable) = oneshot::channel();
+    lock(hub).host_disconnected(kernel, done, permit);
+    durable.await.is_ok()
+}
+
+/// How a connection ended.
+enum Ended {
+    /// The host closed it after the end of its session was acknowledged.
+    Normally,
+    /// The daemon is stopping (the store or the notebook is gone).
+    DaemonStopping,
+    /// It broke before that.
+    Broken(String),
+}
+
+async fn sleep_until(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Serves one connection (see the module documentation).
+async fn serve(
+    hub: &SharedHub,
+    kernel: KernelSessionId,
+    mut conn: HostConnection,
+    requests: &mut mpsc::UnboundedReceiver<HostRequest>,
+) -> Ended {
+    let Some(store) = lock(hub).store() else { return Ended::DaemonStopping };
+    let stored = lock(hub).stored_seq(kernel);
+    if let Err(error) = conn.resume(stored).await {
+        return Ended::Broken(error.to_string());
+    }
+    let status = *conn.status();
+    {
+        let Ok(permit) = store.reserve().await else { return Ended::DaemonStopping };
+        lock(hub).host_connected(kernel, &status, permit);
+    }
+    tracing::info!(kernel_session = %kernel, resumed_from = stored, next = status.next_seq, "connected to the session host");
+    loop {
+        let deadline = lock(hub).host_deadline(kernel);
+        tokio::select! {
+            message = conn.next() => match message {
+                Ok(Some(FromHost::Event { seq, event, credit })) => {
+                    let Ok(permit) = store.reserve().await else { return Ended::DaemonStopping };
+                    lock(hub).host_event(kernel, seq, event, credit, permit);
+                }
+                Ok(Some(FromHost::Screen(update))) => lock(hub).host_screen(kernel, update),
+                Ok(Some(FromHost::InputCredit(_))) => {}
+                Ok(Some(FromHost::Status(_))) => {
+                    return Ended::Broken("a second status on one connection".into());
+                }
+                Ok(None) => return Ended::Normally,
+                Err(error) => return Ended::Broken(error.to_string()),
+            },
+            request = requests.recv() => {
+                let Some(request) = request else { return Ended::DaemonStopping };
+                if let Err(error) = carry_out(&mut conn, request).await {
+                    return Ended::Broken(error.to_string());
+                }
+            }
+            () = sleep_until(deadline) => {
+                let Ok(permit) = store.reserve().await else { return Ended::DaemonStopping };
+                lock(hub).host_tick(kernel, permit);
+            }
+        }
+    }
+}
+
+/// Carries out one of the notebook's requests on the connection.
+async fn carry_out(conn: &mut HostConnection, request: HostRequest) -> Result<(), ConnectionError> {
+    match request {
+        HostRequest::Command(command) => conn.send(&command).await,
+        HostRequest::Durable { seq, credit } => {
+            if seq > 0 && seq > conn.link().acked() {
+                conn.ack(seq).await?;
+            }
+            if credit > 0 {
+                conn.consumed(credit).await?;
+            }
+            Ok(())
+        }
+        HostRequest::Input { run, event, reply } => match conn.input(run, event).await {
+            Ok(seq) => {
+                let _ = reply.send(Ok(seq));
+                Ok(())
+            }
+            Err(ConnectionError::Link(LinkError::NoCredit)) => {
+                let _ = reply.send(Err(InputRefused::NoCredit));
+                Ok(())
+            }
+            Err(error) => {
+                let _ = reply.send(Err(InputRefused::NoHost));
+                Err(error)
+            }
+        },
+    }
+}

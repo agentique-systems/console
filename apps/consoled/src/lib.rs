@@ -3,17 +3,26 @@
 //! One instance per user per release channel, behind an authenticated local endpoint (spec
 //! §7.1), speaking the client protocol (spec §7, contract C-2.0): the handshake with the daemon
 //! instance ID, request and answer with exactly one answer per request, and operation IDs for
-//! mutating requests. It answers `daemon_status` and `stop_daemon` (spec §6.1
-//! `console daemon status|stop`) and every request it does not serve yet with `UNSUPPORTED`.
-//! It holds no kernel sessions yet: those come with the kernel manager and its session hosts
-//! (spec §6.3), and the daemon never owns a pseudoterminal or parses terminal output (spec
-//! §14.2).
+//! mutating requests.
+//!
+//! It is the authority for structure and history (spec §2.2, §6.2): it keeps workspaces,
+//! views, surfaces, documents, cells, and runs ([`notebook`]), starts and supervises one session
+//! host per kernel session ([`hosts`]), turns host events into document changes, and persists
+//! everything through the store ([`storage`]). It never owns a pseudoterminal or parses
+//! terminal output (spec §14.2): the session host does. What the serving layer builds on is
+//! described in [`seam`].
 //!
 //! # Threads (spec §6.4)
 //!
 //! One Tokio runtime thread (current-thread): the accept loop, two tasks per connection
-//! (reader, writer), and the [`hub`] behind a mutex that is never held across an `.await`.
-//! Nothing on it blocks.
+//! (reader, writer), one task per session host connection, the [`executor`], and the [`hub`]
+//! behind a mutex that is never held across an `.await` or across I/O. The store has a thread
+//! of its own ([`storage`]): everything that writes or reads the store, and every `fsync`, runs
+//! there.
+//!
+//! The daemon's data lives in `<data>/store` (spec §10.1); session hosts register in the
+//! channel's registry directory and log to `<logs>/hosts/<kernel session>.log`. The
+//! `console-host` executable is expected next to the daemon's own.
 //!
 //! # Command line
 //!
@@ -59,7 +68,13 @@
 //!
 //! # Modules
 //!
-//! * [`hub`] — the daemon's state: clients, operation IDs, idle and stop conditions. No I/O.
+//! * [`hub`] — the daemon's state: clients, operation IDs, idle and stop conditions, and the
+//!   notebook's core. No I/O.
+//! * [`notebook`] — registries, documents, the kernel manager, the document service. Sans I/O.
+//! * [`storage`] — the store thread.
+//! * [`hosts`] — the host protocol and the task per session host.
+//! * [`executor`] — effects after commits, host task starts.
+//! * [`seam`] — what the serving layer (subscriptions, fetches, input) builds on.
 //! * [`ops`] — the operation IDs of mutating requests (spec §7.5).
 //! * [`outlet`] — one client's bounded outbound queue.
 //! * [`conn`] — one client connection: handshake, request loop.
@@ -67,7 +82,7 @@
 //! * [`control`] — stop requests from the operating system: console control events, signals.
 //! * [`logging`] — the bounded log file.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -78,21 +93,28 @@ use console_platform::dirs::Dirs;
 use console_platform::instance::InstanceLock;
 use console_platform::ipc::{self, IpcError, Listener};
 use console_protocol::Channel;
+use console_store::Store;
 use tracing_subscriber::filter::LevelFilter;
 
 pub mod conn;
 pub mod control;
+pub mod executor;
 pub mod hosts;
 pub mod hub;
 pub mod logging;
+pub mod notebook;
 pub mod ops;
 pub mod outlet;
+pub mod seam;
 pub mod server;
+pub mod storage;
 
 use console_platform::control::{CLOSE_GRACE, ControlHandler};
 use control::{ControlEvents, StopSink};
-use hub::{Hub, Identity, Limits};
+use hosts::{DaemonIdentity, HostContext};
+use hub::{Core, Hub, Identity, Limits, StopReason};
 use logging::LogHandle;
+use notebook::{Notebook, Tunables};
 
 /// The daemon's process exit codes. They are part of its interface: launchers and tests rely
 /// on them.
@@ -327,6 +349,20 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
+/// The directory of the daemon's store under its data directory (spec §10.1).
+#[must_use]
+pub fn store_root(data: &Path) -> PathBuf {
+    data.join("store")
+}
+
+/// The `console-host` executable: next to the daemon's own (spec §6.8: binaries are installed
+/// together, at versioned paths).
+fn host_program() -> anyhow::Result<PathBuf> {
+    let exe = std::env::current_exe().context("the daemon's own path")?;
+    let dir = exe.parent().context("the daemon's directory")?;
+    Ok(dir.join(format!("console-host{}", std::env::consts::EXE_SUFFIX)))
+}
+
 /// Becomes the channel's daemon and serves until it stops. Returns the exit code.
 fn serve_channel(
     cli: &Cli,
@@ -347,13 +383,31 @@ fn serve_channel(
     // From here on this process is the channel's only daemon, and the log file is its own.
     log.allow_rotation();
 
+    // The store has one owner: this daemon, which holds the channel's lock (spec §2.2, §10.4).
+    let store = Store::open(&store_root(&dirs.data)).context("cannot open the store")?;
+    let (notebook, live) =
+        Notebook::load(&store, Tunables::default()).context("cannot load the store")?;
+    let (store, reports, store_thread) =
+        storage::start(store).context("cannot start the store thread")?;
+    let identity = Identity::of_this_process(env!("CARGO_PKG_VERSION").to_owned(), channel.clone());
+    let context = HostContext {
+        // Hosts see the same daemon instance as clients (spec §7.2).
+        identity: DaemonIdentity {
+            instance: identity.instance,
+            ..DaemonIdentity::new(env!("CARGO_PKG_VERSION"), channel.clone())
+        },
+        program: host_program()?,
+        channel: channel.clone(),
+        registry_dir: console_platform::registry::registry_dir(dirs, channel),
+        log_dir: dirs.logs.join("hosts"),
+    };
+
     // One thread: an idle daemon has no worker threads that could wake (spec §1.5 M-09).
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("cannot start the async runtime")?;
 
-    let identity = Identity::of_this_process(env!("CARGO_PKG_VERSION").to_owned(), channel.clone());
     let reason = runtime.block_on(async {
         let listener = match Listener::bind(channel) {
             Ok(listener) => listener,
@@ -362,8 +416,12 @@ fn serve_channel(
         };
         let idle_exit = (cli.idle_exit_secs > 0).then(|| Duration::from_secs(cli.idle_exit_secs));
         let instance = hex(&identity.instance.to_bytes());
-        let (hub, signals) = Hub::new(identity, Limits::default(), idle_exit);
+        let (orders, ordered) = tokio::sync::mpsc::unbounded_channel();
+        let registry = context.registry_dir.clone();
+        let core = Core::new(notebook, store, context, orders);
+        let (hub, signals) = Hub::with_core(identity, Limits::default(), idle_exit, core);
         let hub = Arc::new(Mutex::new(hub));
+        tokio::spawn(executor::run(Arc::clone(&hub), reports, ordered));
         tracing::info!(
             %channel,
             pid,
@@ -376,19 +434,26 @@ fn serve_channel(
             "{}",
             log_message::LISTENING
         );
+        seam::resume_at_start(&hub, &registry, live).await;
         Ok(Some(server::serve(listener, hub, signals, control).await))
     })?;
 
     let Some(reason) = reason else {
         tracing::warn!(%channel, pid, "{}", log_message::ENDPOINT_IN_USE);
+        drop(runtime);
+        let _ = store_thread.join();
         return Ok(exit_code::ENDPOINT_IN_USE);
     };
     // Closes every connection and the endpoint before the lock is released, so a daemon that
-    // starts next finds the channel either taken or completely free.
+    // starts next finds the channel either taken or completely free. With the runtime goes the
+    // last handle of the store thread's queue: it finishes what is queued and ends.
     drop(runtime);
+    if store_thread.join().is_err() {
+        tracing::error!("the store thread panicked");
+    }
     tracing::info!(%channel, pid, ?reason, "{}", log_message::STOPPED);
     drop(lock);
-    Ok(exit_code::OK)
+    Ok(if reason == StopReason::StoreFailed { exit_code::FAILURE } else { exit_code::OK })
 }
 
 #[cfg(test)]
