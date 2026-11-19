@@ -15,19 +15,21 @@
 //! anything is sent:
 //!
 //! * the daemon remembers an operation ID, and a stream after its last request, for
-//!   [`IDEMPOTENCY_WINDOW`] (5 minutes); an older operation is not repeated
+//!   [`IDEMPOTENCY_WINDOW`] (5 minutes) plus [`IDEMPOTENCY_MARGIN`]; an operation is repeated
+//!   only while it is younger than the window minus the margin
 //!   ([`ClientError::OperationExpired`]);
 //! * it remembers them per daemon process; an operation is never sent to another daemon
 //!   process than the first one it was sent to (another daemon instance ID, spec §7.2;
-//!   [`ClientError::AnotherDaemon`]).
+//!   [`ClientError::AnotherDaemon`]). For a sequenced operation this rule stands on its own:
+//!   streams are never persisted, whatever becomes of plain operation IDs.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
 use console_protocol::client::{
-    IDEMPOTENCY_WINDOW, OperationId, OperationKey, SequencedId, StreamId, is_mutating,
-    uses_sequence,
+    IDEMPOTENCY_MARGIN, IDEMPOTENCY_WINDOW, OperationId, OperationKey, SequencedId, StreamId,
+    is_mutating, uses_sequence,
 };
 use console_protocol::common::handshake::DaemonInstanceId;
 use console_protocol::common::{ErrorCode, RemoteError};
@@ -92,19 +94,37 @@ impl Operation {
     }
 
     /// Checks that the operation may be sent to the daemon process `instance`, and records it
-    /// as the one it goes to.
+    /// as the one it goes to. An operation is repeated only while it is younger than the window
+    /// minus its margin ([`IDEMPOTENCY_MARGIN`]): the daemon remembers it for the window plus the
+    /// margin, so a repeat delivered late still finds it.
     pub(crate) fn claim(&self, instance: DaemonInstanceId) -> Result<(), ClientError> {
         let age = self.created.elapsed();
-        if age >= IDEMPOTENCY_WINDOW {
+        if age >= IDEMPOTENCY_WINDOW - IDEMPOTENCY_MARGIN {
             return Err(ClientError::OperationExpired { age });
         }
         let mut daemon = self.daemon.lock().unwrap_or_else(PoisonError::into_inner);
         match *daemon {
-            Some(first) if first != instance => Err(ClientError::AnotherDaemon),
+            Some(first) if first != instance && !self.repeatable_in_another_daemon() => {
+                Err(ClientError::AnotherDaemon)
+            }
             _ => {
                 *daemon = Some(instance);
                 Ok(())
             }
+        }
+    }
+
+    /// Whether another daemon process (another instance ID) may get this operation again. Each
+    /// kind of key has its own rule, so that a change to one never relaxes the other.
+    fn repeatable_in_another_daemon(&self) -> bool {
+        match self.key {
+            // Never: a stream lives in one daemon process's memory and is never persisted, so a
+            // new process cannot know whether the request was carried out (keystrokes, Enter, a
+            // paste would be typed twice). The caller starts a new stream there.
+            OperationKey::Sequenced(_) => false,
+            // Not today: the daemon remembers operation IDs in its process only. A daemon that
+            // keeps them across restarts may allow it; only this arm changes then.
+            OperationKey::Unique(_) => false,
         }
     }
 
@@ -130,7 +150,10 @@ fn unsupported(why: &str) -> ClientError {
 ///
 /// * perform the operations of one stream in the order they were created, each once it was
 ///   created, and one at a time: the next one only after the one before has its answer;
-/// * after a lost connection, perform the operation that has no answer again before the next.
+/// * after a lost connection, perform the operation that has no answer again before the next;
+/// * a stream belongs to one daemon process: after a reconnect to another daemon instance an
+///   unanswered operation is never repeated ([`ClientError::AnotherDaemon`]), and the requests
+///   that follow go on a new stream; after a refused skipped counter, too.
 ///
 /// Requests that need not be repeated go through [`Client::request`](crate::Client::request),
 /// which numbers them on the connection's own stream. Several streams may be used at once, for
@@ -228,20 +251,36 @@ mod tests {
     }
 
     #[test]
-    fn an_operation_older_than_the_daemon_remembers_is_not_repeated() {
+    fn a_sequenced_operation_is_never_repeated_in_another_daemon_process() {
+        // A stream lives in one daemon process's memory: another process cannot know whether
+        // the keystroke was typed. This holds whatever the rule for operation IDs becomes.
+        let stream = OperationStream::new();
+        let operation = stream.operation(Request::Input(pb::Input::default())).unwrap();
+        assert!(!operation.repeatable_in_another_daemon());
+        let (first, second) = (DaemonInstanceId::new(), DaemonInstanceId::new());
+        operation.claim(first).unwrap();
+        operation.claim(first).unwrap();
+        assert!(matches!(operation.claim(second), Err(ClientError::AnotherDaemon)));
+        assert_eq!(operation.sent_to(), Some(first));
+    }
+
+    #[test]
+    fn an_operation_is_repeated_only_well_inside_the_window() {
+        // The daemon remembers for the window plus the margin; a client repeats only while an
+        // operation is younger than the window minus the margin, so a late repeat still finds it.
         let instance = DaemonInstanceId::new();
+        let limit = IDEMPOTENCY_WINDOW - IDEMPOTENCY_MARGIN;
         let aged = |age| Operation::new(stop()).unwrap().aged(age);
-        let (Some(young), Some(old)) =
-            (aged(IDEMPOTENCY_WINDOW - Duration::from_secs(1)), aged(IDEMPOTENCY_WINDOW))
-        else {
+        let (Some(young), Some(old)) = (aged(limit - Duration::from_secs(1)), aged(limit)) else {
             println!("SKIP: the monotonic clock of this machine does not reach back 5 minutes");
             return;
         };
         young.claim(instance).unwrap();
         match old.claim(instance) {
-            Err(ClientError::OperationExpired { age }) => assert!(age >= IDEMPOTENCY_WINDOW),
+            Err(ClientError::OperationExpired { age }) => assert!(age >= limit),
             other => panic!("expected the operation to be expired, got {other:?}"),
         }
         assert_eq!(old.sent_to(), None, "nothing was sent");
+        assert_eq!(IDEMPOTENCY_MARGIN, Duration::from_secs(30));
     }
 }

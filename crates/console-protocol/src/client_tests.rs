@@ -369,6 +369,11 @@ fn client_and_daemon_of_this_build_agree_and_accept_their_kinds() {
     let host = hello(ClientKind::Host, "0.1.0", CLIENT_SUPPORTED, &[]);
     assert!(accept_hello(&host, DAEMON_SUPPORTED, ACCEPTED_KINDS).is_err());
     assert_eq!(IDEMPOTENCY_WINDOW.as_secs(), 300);
+    assert_eq!(
+        IDEMPOTENCY_MARGIN.as_secs(),
+        30,
+        "the daemon keeps 5:30, a client repeats within 4:30"
+    );
 }
 
 #[test]

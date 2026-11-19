@@ -126,6 +126,59 @@ fn a_raw_kernel_has_no_hello() {
 }
 
 #[test]
+fn a_kernel_whose_integration_does_not_come_up_falls_back_to_its_fallback_run() {
+    // Spec §4.2 fallback: Starting → Hello(Raw) → the fallback run executes without a dispatch
+    // (the session host started it) → the session ends. The commands queued meanwhile cannot
+    // run in a Raw session: they are left behind for the daemon to withdraw.
+    for requested in [KernelLevel::Full, KernelLevel::Prompt] {
+        let fallback = RunId::new();
+        let mut k = session(requested).with_fallback_run(fallback).unwrap();
+        assert_eq!(k.fallback_run(), Some(fallback));
+        let queued = RunId::new();
+        k.submit(queued).unwrap();
+        let left = k.apply(KernelEvent::Hello(KernelLevel::Raw)).unwrap();
+        assert_eq!(left, Some(Termination { run_in_progress: None, never_started: vec![queued] }));
+        assert_eq!((k.level(), k.state()), (KernelLevel::Raw, KernelState::Busy(fallback)));
+        assert_eq!(k.queued().count(), 0);
+        assert_eq!(k.dispatch(), None, "nothing to dispatch: the host started the run");
+        assert_eq!(
+            k.submit(RunId::new()),
+            Err(KernelError::WrongState(KernelState::Busy(fallback)))
+        );
+        // A daemon restarted before the host reported the start recognises the run.
+        let restored = KernelSession::restore(k.info(), 0, false, [], Some(fallback)).unwrap();
+        assert_eq!(restored, k);
+        assert_eq!(k.run_started(fallback), Ok(1));
+        assert_eq!(k.run_finished(fallback), Err(KernelError::WrongLevel(KernelLevel::Raw)));
+        let restored = KernelSession::restore(k.info(), 1, true, [], Some(fallback)).unwrap();
+        assert_eq!(restored, k);
+        let ended = k.apply(KernelEvent::Exited(KernelExit::Code(0))).unwrap().unwrap();
+        assert_eq!(ended, Termination { run_in_progress: Some(fallback), never_started: vec![] });
+    }
+}
+
+#[test]
+fn only_a_session_with_a_fallback_run_falls_back_to_raw() {
+    // A session for a 1.0 host has none and never falls back this way; a Raw launch has its
+    // one run instead.
+    let mut k = session(KernelLevel::Full);
+    assert_eq!(
+        k.apply(KernelEvent::Hello(KernelLevel::Raw)),
+        Err(KernelError::WrongLevel(KernelLevel::Raw))
+    );
+    assert_eq!(k.state(), KernelState::Starting);
+    assert_eq!(
+        session(KernelLevel::Raw).with_fallback_run(RunId::new()),
+        Err(KernelError::WrongLevel(KernelLevel::Raw))
+    );
+    let mut idle = idle(KernelLevel::Full);
+    assert!(idle.clone().with_fallback_run(RunId::new()).is_err(), "from creation only");
+    assert_eq!(
+        idle.apply(KernelEvent::Hello(KernelLevel::Raw)),
+        Err(KernelError::WrongState(KernelState::Idle))
+    );
+}
+#[test]
 fn integration_may_fall_back_but_never_up() {
     // Spec §4.2: a Full kernel whose integration fails falls back to a lower level.
     let mut k = session(KernelLevel::Full);
@@ -406,15 +459,20 @@ proptest! {
     }
 
     /// Spec §10.4: at any point, the session restored from what a store keeps of it (info, runs
-    /// started, whether the run in progress started, queue) is the session itself. The one fact
-    /// a store does not keep, whether a kernel that ended or is ending before its first run had
-    /// sent `Hello`, is restored as "not yet" (while ending, a spawn failure is accepted).
+    /// started, whether the run in progress started, queue, fallback run) is the session itself,
+    /// also after a fallback to Raw level. The one fact a store does not keep, whether a kernel
+    /// that ended or is ending before its first run had sent `Hello`, is restored as "not yet"
+    /// (while ending, a spawn failure is accepted).
     #[test]
     fn a_restored_session_is_the_session_it_was_stored_from(
         level in prop_oneof![Just(KernelLevel::Full), Just(KernelLevel::Prompt), Just(KernelLevel::Raw)],
+        with_fallback in any::<bool>(),
         ops in proptest::collection::vec(any_op(), 0..60),
     ) {
         let mut k = session(level);
+        if with_fallback && level != KernelLevel::Raw {
+            k = k.with_fallback_run(RunId::new()).unwrap();
+        }
         for op in ops {
             match op {
                 Op::Submit => { let _ = k.submit(RunId::new()); }
@@ -432,8 +490,9 @@ proptest! {
                 k.runs_started(),
                 k.current_started,
                 k.queued().collect::<Vec<_>>(),
+                k.fallback_run(),
             );
-            let unknown_hello = level != KernelLevel::Raw
+            let unknown_hello = k.level() != KernelLevel::Raw
                 && (k.state() == KernelState::Ending(None) || k.state().is_final())
                 && k.runs_started() == 0;
             let expected = KernelSession { ready: k.ready && !unknown_hello, ..k.clone() };
@@ -452,7 +511,7 @@ fn a_restored_session_keeps_its_state_numbers_and_queue() {
     }
     assert_eq!(k.dispatch(), Some(a));
     assert_eq!(k.run_started(a), Ok(1));
-    let mut restored = KernelSession::restore(k.info(), 1, true, [b, c]).unwrap();
+    let mut restored = KernelSession::restore(k.info(), 1, true, [b, c], None).unwrap();
     assert_eq!(restored, k);
     assert_eq!(restored.run_started(a), Err(KernelError::AlreadyStarted(a)));
     restored.run_finished(a).unwrap();
@@ -471,13 +530,13 @@ fn restore_applies_none_of_the_rules_for_a_new_session() {
     ended.apply(KernelEvent::Exited(KernelExit::Code(0))).unwrap();
     let mut info = ended.info();
     info.launch.program = String::new();
-    let restored = KernelSession::restore(info, 0, false, []).unwrap();
+    let restored = KernelSession::restore(info, 0, false, [], None).unwrap();
     assert_eq!(restored.state(), KernelState::Ended(KernelExit::Code(0)));
     assert!(matches!(restored.restart(KernelSessionId::new()), Err(KernelError::InvalidLaunch(_))));
     // A fallback level is kept.
     let mut fallen = session(KernelLevel::Full);
     fallen.apply(KernelEvent::Hello(KernelLevel::Prompt)).unwrap();
-    let restored = KernelSession::restore(fallen.info(), 0, false, []).unwrap();
+    let restored = KernelSession::restore(fallen.info(), 0, false, [], None).unwrap();
     assert_eq!(restored.level(), KernelLevel::Prompt);
 }
 
@@ -493,44 +552,60 @@ fn restore_refuses_parts_that_disagree() {
     let mut above = session(KernelLevel::Prompt).info();
     above.state = KernelState::Idle;
     above.level = KernelLevel::Full;
-    inconsistent(KernelSession::restore(above, 0, false, []));
+    inconsistent(KernelSession::restore(above, 0, false, [], None));
     let mut raw_level = idle_full.info();
     raw_level.level = KernelLevel::Raw;
-    inconsistent(KernelSession::restore(raw_level, 0, false, []));
+    inconsistent(KernelSession::restore(raw_level, 0, false, [], None));
+    let mut not_raw = session(KernelLevel::Raw).info();
+    not_raw.level = KernelLevel::Full;
+    inconsistent(KernelSession::restore(not_raw, 0, false, [], None));
     let mut starting = session(KernelLevel::Full).info();
     starting.level = KernelLevel::Prompt;
-    inconsistent(KernelSession::restore(starting.clone(), 0, false, []));
+    inconsistent(KernelSession::restore(starting.clone(), 0, false, [], None));
     starting.level = KernelLevel::Full;
-    inconsistent(KernelSession::restore(starting, 1, false, []));
+    inconsistent(KernelSession::restore(starting, 1, false, [], None));
 
     // Queues: none after the end, no run twice, not the run in progress.
     let mut ended = idle_full.info();
     ended.state = KernelState::Ended(KernelExit::Code(0));
-    inconsistent(KernelSession::restore(ended, 0, false, [run]));
-    inconsistent(KernelSession::restore(idle_full.info(), 0, false, [run, run]));
+    inconsistent(KernelSession::restore(ended, 0, false, [run], None));
+    inconsistent(KernelSession::restore(idle_full.info(), 0, false, [run, run], None));
     let mut busy = idle_full.info();
     busy.state = KernelState::Busy(run);
-    inconsistent(KernelSession::restore(busy.clone(), 0, false, [run]));
+    inconsistent(KernelSession::restore(busy.clone(), 0, false, [run], None));
 
     // A started run in progress has a number; nothing else can have started.
-    inconsistent(KernelSession::restore(busy.clone(), 0, true, []));
-    inconsistent(KernelSession::restore(idle_full.info(), 3, true, []));
-    assert!(KernelSession::restore(busy, 3, true, []).is_ok());
+    inconsistent(KernelSession::restore(busy.clone(), 0, true, [], None));
+    inconsistent(KernelSession::restore(idle_full.info(), 3, true, [], None));
+    assert!(KernelSession::restore(busy, 3, true, [], None).is_ok());
 
     // A Raw-level kernel has its one run and nothing else.
     let raw = session(KernelLevel::Raw).info();
     let mut raw_busy = raw.clone();
     raw_busy.state = KernelState::Busy(run);
-    inconsistent(KernelSession::restore(raw_busy.clone(), 0, false, [RunId::new()]));
-    inconsistent(KernelSession::restore(raw_busy.clone(), 1, false, []));
-    assert!(KernelSession::restore(raw_busy, 1, true, []).is_ok());
+    inconsistent(KernelSession::restore(raw_busy.clone(), 0, false, [RunId::new()], None));
+    inconsistent(KernelSession::restore(raw_busy.clone(), 1, false, [], None));
+    assert!(KernelSession::restore(raw_busy, 1, true, [], None).is_ok());
     let mut raw_idle = raw.clone();
     raw_idle.state = KernelState::Idle;
-    inconsistent(KernelSession::restore(raw_idle, 0, false, []));
-    inconsistent(KernelSession::restore(raw, 0, false, [RunId::new(), RunId::new()]));
+    inconsistent(KernelSession::restore(raw_idle, 0, false, [], None));
+    inconsistent(KernelSession::restore(raw, 0, false, [RunId::new(), RunId::new()], None));
 
     // The working directory belongs to the launch environment (spec §13.4).
     let mut foreign = idle_full.info();
     foreign.cwd = Some(EnvPath::Wsl { distro: "Ubuntu".into(), path: "/home".into() });
-    inconsistent(KernelSession::restore(foreign, 0, false, []));
+    inconsistent(KernelSession::restore(foreign, 0, false, [], None));
+
+    // A fallback run: only for a Full or Prompt launch, never queued, and the run of a kernel
+    // that fell back.
+    let fallback = RunId::new();
+    let raw_launch = session(KernelLevel::Raw).info();
+    inconsistent(KernelSession::restore(raw_launch, 0, false, [], Some(fallback)));
+    inconsistent(KernelSession::restore(idle_full.info(), 0, false, [fallback], Some(fallback)));
+    let mut fell_back = idle_full.info();
+    fell_back.level = KernelLevel::Raw;
+    fell_back.state = KernelState::Busy(fallback);
+    inconsistent(KernelSession::restore(fell_back.clone(), 0, false, [], None));
+    inconsistent(KernelSession::restore(fell_back.clone(), 0, false, [], Some(RunId::new())));
+    assert!(KernelSession::restore(fell_back, 0, false, [], Some(fallback)).is_ok());
 }
