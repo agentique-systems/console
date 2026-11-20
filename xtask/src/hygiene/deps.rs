@@ -527,7 +527,16 @@ mod tests {
     fn protocol_must_not_depend_on_other_workspace_crates() {
         let mut edges = healthy();
         edges[1] = ("console-protocol", &["console-domain", "console-platform"]);
-        let found = run(&Graph::from_edges(MEMBERS, &edges));
+        let all = run(&Graph::from_edges(MEMBERS, &edges));
+        // The pure crate above console-protocol reaches tokio through it as well.
+        assert!(
+            all.iter().any(|v| v.contains(
+                "console-document-view must not depend on tokio (console-document-view -> console-protocol"
+            )),
+            "{all:#?}"
+        );
+        let found: Vec<&String> =
+            all.iter().filter(|v| v.starts_with("crates/console-protocol/")).collect();
         // console-platform itself, and tokio through it.
         assert_eq!(found.len(), 2, "{found:#?}");
         assert!(found[0].contains("console-protocol must not depend on console-platform"));
