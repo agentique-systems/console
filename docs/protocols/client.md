@@ -57,7 +57,16 @@ are applied at most once within 5 minutes, across reconnects; the others carry n
 of 5 minutes has a **margin** of 30 seconds on both sides (`client::IDEMPOTENCY_MARGIN`): the
 daemon remembers for 5 minutes and 30 seconds, and a client repeats a request only while it is
 younger than 4 minutes and 30 seconds, so a repeat sent just inside the window and delivered
-late is never carried out again. Since 2.1 the high-rate requests `input`, `resize`, and
+late is never carried out again.
+
+The daemon also stores a plain operation ID with its answer, in the transaction of the change
+(ADR-112), so a daemon started after a crash answers a repeat as the one before did. One such
+answer can name something that was never stored: `restart_kernel` answers at once with the new
+kernel session, which is stored only once the old one has ended, and a crash before that drops
+the restart. A client that does not see that kernel session appear (`list_kernel_sessions`, the
+surface's kernel) restarts again with a new operation ID.
+
+Since 2.1 the high-rate requests `input`, `resize`, and
 `set_pane_state` may instead carry a **sequenced ID** of 24 bytes: a 16-byte stream ID and a
 counter (big-endian) that grows by exactly one per request of the stream
 (`client::SequencedId`). The daemon remembers per stream only the highest counter carried out,

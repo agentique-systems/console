@@ -45,6 +45,7 @@ pub struct Migration {
 pub const MIGRATIONS: &[Migration] = &[
     Migration { version: 1, name: "notebook_store", sql: include_str!("schema_v1.sql") },
     Migration { version: 2, name: "history_and_operations", sql: include_str!("schema_v2.sql") },
+    Migration { version: 3, name: "output_bursts", sql: include_str!("schema_v3.sql") },
 ];
 
 /// What [`migrate`] did.

@@ -172,6 +172,8 @@ pub enum Write {
     /// operation ID of a mutating request with its answer, in the transaction of its change
     /// (spec §7.5, ADR-112).
     Operation(console_store::OperationRecord, Timestamp),
+    /// [`Txn::set_output_burst`]: the burst number of a new output cell (spec §4.5 rule 2).
+    OutputBurst(console_domain::ids::CellId, u64),
 }
 
 /// What the store thread reports to the daemon.
@@ -327,6 +329,7 @@ fn apply(txn: &mut Txn<'_>, write: Write) -> Result<(), StoreError> {
         Write::AddHistory(entry) => txn.add_history(&entry),
         Write::HistoryStarted(run, cwd, at) => txn.history_started(run, cwd.as_ref(), at),
         Write::HistoryFinished(run, status, at) => txn.history_finished(run, status, at),
+        Write::OutputBurst(cell, burst) => txn.set_output_burst(cell, burst),
         Write::Operation(record, forget_before) => {
             txn.remember_operation(&record)?;
             txn.prune_operations(forget_before).map(|_| ())

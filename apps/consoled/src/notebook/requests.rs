@@ -412,6 +412,12 @@ impl Notebook {
         if !queued {
             return Err(busy("the run is not queued"));
         }
+        if self.may_be_handed_over(kernel, run) {
+            return Err(busy(
+                "the run may have been handed to the kernel before the daemon restarted; \
+                 try again once the kernel is reconnected",
+            ));
+        }
         let mut plan = Plan::default();
         self.change_document(&mut plan, document, |doc| doc.remove_run(run))
             .map_err(|e| document_error(&e))?;

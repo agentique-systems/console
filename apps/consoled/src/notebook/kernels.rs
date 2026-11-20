@@ -71,6 +71,10 @@ pub enum HostPhase {
     /// A restart's successor: it starts when its predecessor has ended, and is not stored
     /// before that (a surface binds at most one live kernel session, spec §2.2).
     Deferred,
+    /// Restored from the store at the daemon's start; its host is not looked for yet (the
+    /// registry of session hosts could not be read, `crate::seam::resume_at_start`). Nothing
+    /// can be done to it until then.
+    Waiting,
     /// Its host task starts the session host and connects.
     Connecting,
     /// Connected: commands reach the host.
@@ -132,6 +136,9 @@ pub struct Kernel {
     catch_up: Option<u64>,
     /// The run the host held when it was last connected to (`HostStatus::run`).
     host_run: Option<RunId>,
+    /// Restored from the store and not connected to its host yet: the daemon before this one
+    /// may have handed the first queued run over (the store records starts, not hand-overs).
+    handed_unknown: bool,
     output: OutputBook,
     /// The `System` cell of the startup output while it takes lines (spec §4.4 item 7).
     startup: Option<CellId>,
@@ -157,6 +164,7 @@ impl Kernel {
             routed: 0,
             catch_up: None,
             host_run: None,
+            handed_unknown: false,
             output: OutputBook::default(),
             startup: None,
             burst: None,
@@ -227,7 +235,66 @@ fn launch_command(kernel: &Kernel) -> HostCommand {
     }
 }
 
+/// The host holds `held`, which the session has queued: the daemon before this one handed it
+/// over. It executes; the rest of the queue keeps its order.
+fn adopt_held_run(kernel: &mut Kernel, held: RunId) {
+    let session = &kernel.session;
+    if session.state().run().is_some() || !session.queued().any(|run| run == held) {
+        return;
+    }
+    if session.queued().next() != Some(held) {
+        let rest: Vec<RunId> = session.queued().filter(|run| *run != held).collect();
+        let reordered = KernelSession::restore(
+            session.info(),
+            session.runs_started(),
+            false,
+            std::iter::once(held).chain(rest),
+            session.fallback_run(),
+        );
+        match reordered {
+            Ok(session) => kernel.session = session,
+            Err(error) => {
+                tracing::warn!(%held, %error, "the run the host holds cannot be put first");
+                return;
+            }
+        }
+    }
+    let _ = kernel.session.dispatch();
+}
+
 impl Notebook {
+    /// A session restored at the daemon's start whose host is not looked for yet (the
+    /// registry could not be read): nothing can be done to it until it is.
+    pub fn await_host(&mut self, id: KernelSessionId) {
+        if let Some(kernel) = self.kernel_mut(id)
+            && kernel.phase == HostPhase::Connecting
+            && kernel.handed_unknown
+        {
+            kernel.phase = HostPhase::Waiting;
+        }
+    }
+
+    /// A restored session's host task is about to look for its host.
+    pub fn reconnecting(&mut self, id: KernelSessionId) {
+        if let Some(kernel) = self.kernel_mut(id)
+            && kernel.phase == HostPhase::Waiting
+        {
+            kernel.phase = HostPhase::Connecting;
+        }
+    }
+
+    /// Whether `run` is the first queued run of a session not reconnected since the daemon's
+    /// start: the daemon before this one may have handed it over, so it cannot be withdrawn
+    /// until the host says.
+    #[must_use]
+    pub fn may_be_handed_over(&self, kernel: KernelSessionId, run: RunId) -> bool {
+        self.kernel(kernel).is_some_and(|k| {
+            k.handed_unknown
+                && k.session.state().run().is_none()
+                && k.session.queued().next() == Some(run)
+        })
+    }
+
     fn kernel_mut(&mut self, id: KernelSessionId) -> Option<&mut Kernel> {
         match self.kernels.get_mut(&id) {
             Some(KernelEntry::Live(kernel)) => Some(kernel),
@@ -395,6 +462,7 @@ impl Notebook {
         };
         match self.kernel(current) {
             None => return Err(unreconnected()),
+            Some(kernel) if kernel.phase == HostPhase::Waiting => return Err(unreconnected()),
             Some(kernel) if kernel.successor.is_some() => {
                 return Err(busy("the kernel is already restarting"));
             }
@@ -441,6 +509,9 @@ impl Notebook {
             KernelState::Starting | KernelState::Idle | KernelState::Busy(_)
         ) {
             return Ok(plan);
+        }
+        if kernel.phase == HostPhase::Waiting {
+            return Err(unreconnected());
         }
         if kernel.phase == HostPhase::Deferred {
             // A restart's successor that never started is dropped: it was never stored.
@@ -514,6 +585,12 @@ impl Notebook {
         let Some(kernel) = self.kernel_mut(id) else { return plan };
         kernel.phase = HostPhase::Connected;
         kernel.host_run = status.run;
+        // The host says which run it holds: one the daemon before handed over executes,
+        // whatever this daemon's order of its queue.
+        if let Some(held) = status.run.filter(|_| status.launched) {
+            adopt_held_run(kernel, held);
+        }
+        kernel.handed_unknown = false;
         let resent = status.next_seq.saturating_sub(1);
         kernel.catch_up = (resent > kernel.routed).then_some(resent);
         let ending = matches!(kernel.session.state(), KernelState::Ending(_));
@@ -879,22 +956,21 @@ impl Notebook {
         plan: &mut Plan,
         _now: Now,
     ) -> Option<OutputSource> {
-        let current = self.kernel_mut(id)?.burst.as_mut();
+        let current = self.kernel(id)?.burst;
         match current {
-            Some((n, cell)) if n.is_none_or(|n| n == burst) => {
-                *n = Some(burst);
-                return Some(OutputSource::Cell(*cell));
-            }
-            Some((Some(n), _)) if *n > burst => return None,
+            Some((Some(n), cell)) if n == burst => return Some(OutputSource::Cell(cell)),
+            Some((Some(n), _)) if n > burst => return None,
+            // A cell of an unknown burst (stored before burst numbers were) ends here too.
             _ => {}
         }
-        let current = self.kernel(id)?.burst;
         self.structural(id, previous, plan);
         if let Some((_, old)) = current {
             self.seal(id, document, old, plan);
         }
         let cell = CellId::new();
         self.change_document(plan, document, |doc| doc.append_output_cell(cell, id, at)).ok()?;
+        // Stored with the cell, so that a restarted daemon knows the burst it holds.
+        plan.write(Write::OutputBurst(cell, burst));
         let kernel = self.kernel_mut(id)?;
         kernel.burst = Some((Some(burst), cell));
         kernel.output.streams.insert(OutputSource::Cell(cell), StreamSize::default());
@@ -1093,6 +1169,10 @@ impl Notebook {
         kernel.ended_at = Some(at.max(kernel.started_at));
         kernel.ending = None;
         let raw = kernel.raw_run;
+        // The first queued run of a session not reconnected since the daemon's start may have
+        // been handed over: it ends Interrupted (spec §4.5 rule 3), it is not withdrawn.
+        let handed =
+            kernel.handed_unknown.then(|| termination.never_started.first().copied()).flatten();
         let open: Vec<CellId> =
             kernel.startup.take().into_iter().chain(kernel.burst.take().map(|(_, c)| c)).collect();
         let successor = kernel.successor.take();
@@ -1120,7 +1200,7 @@ impl Notebook {
         }
         for run in termination.never_started {
             // A Raw kernel's one run is the session itself: it ends with it, never started.
-            let ended = if raw == Some(run) {
+            let ended = if raw == Some(run) || handed == Some(run) {
                 self.change_document(plan, document, |doc| {
                     doc.finish_run(run, RunStatus::Interrupted, at, None, false)
                 })
@@ -1199,11 +1279,15 @@ impl Notebook {
                         .collect()
                 })
                 .unwrap_or_default();
-            // A Raw kernel's one run ends with it; queued runs of other kernels are withdrawn.
+            // A Raw kernel's one run ends with it; so does the run in progress, and the first
+            // queued one, which may have been handed over (the store records starts, not
+            // hand-overs; spec §4.5 rule 3). Other queued runs are withdrawn.
             let raw = record.info.level == KernelLevel::Raw;
+            let handed =
+                record.info.state.run().or_else(|| runs.iter().find(|(_, s)| !s).map(|(r, _)| *r));
             for (run, started) in runs {
                 let result = self.change_document(&mut plan, document, |doc| {
-                    if started || raw {
+                    if started || raw || handed == Some(run) {
                         doc.finish_run(run, RunStatus::Interrupted, now.wall, None, false)
                     } else {
                         doc.remove_run(run)
@@ -1265,6 +1349,7 @@ impl Notebook {
         record: &KernelSessionRecord,
         acked: u64,
         mut size: impl FnMut(OutputSource) -> Result<StreamSize, String>,
+        mut burst: impl FnMut(CellId) -> Result<Option<u64>, String>,
     ) -> Result<(), String> {
         let id = record.info.id;
         let document = self.document_of_surface(record.info.surface).ok_or("no document")?;
@@ -1299,6 +1384,7 @@ impl Notebook {
         let mut kernel = Kernel::new(session, record.started_at, HostPhase::Connecting);
         kernel.routed = acked;
         kernel.raw_run = raw_run;
+        kernel.handed_unknown = true;
         if let Some(run) = current.filter(|_| current_started) {
             let source = OutputSource::Run(run);
             kernel.output.streams.insert(source, size(source)?);
@@ -1309,7 +1395,8 @@ impl Notebook {
             if startup {
                 kernel.startup = Some(cell);
             } else {
-                kernel.burst = Some((None, cell));
+                // Its burst, as stored: the next burst gets a cell of its own.
+                kernel.burst = Some((burst(cell)?, cell));
             }
         }
         self.kernels.insert(id, KernelEntry::Live(Box::new(kernel)));

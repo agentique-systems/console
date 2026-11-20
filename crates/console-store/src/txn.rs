@@ -661,6 +661,13 @@ impl<'s> Txn<'s> {
         Ok(())
     }
 
+    /// Records the burst number of an output cell's stream (spec §4.5 rule 2), so that a
+    /// daemon that restarts knows which burst the cell holds. A cell keeps its number:
+    /// another one is refused.
+    pub fn set_output_burst(&mut self, cell: CellId, burst: u64) -> Result<(), StoreError> {
+        self.atomically(|txn| crate::output::set_burst(&txn.tx, cell, burst))
+    }
+
     /// Records that the daemon acknowledges the kernel session host's reliable messages
     /// through `through_seq` (C-2.0 host protocol): in this transaction, with the data they
     /// carried. It never goes down ([`StoreError::Constraint`]).

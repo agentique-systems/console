@@ -137,8 +137,19 @@ impl Hub {
     /// Starts the host task that reconnects to the running host of a kernel session restored
     /// from the store (spec §10.4).
     pub fn reconnect_host(&mut self, kernel: KernelSessionId) {
+        if let Some(core) = self.core.as_mut() {
+            core.notebook.reconnecting(kernel);
+        }
         self.start_host(kernel, Start::Reconnect);
         self.after_kernel_change();
+    }
+
+    /// A live kernel session restored at the daemon's start waits until the registry of
+    /// session hosts can be read (`crate::seam::resume_at_start`).
+    pub fn await_host(&mut self, kernel: KernelSessionId) {
+        if let Some(core) = self.core.as_mut() {
+            core.notebook.await_host(kernel);
+        }
     }
 
     /// Keeps a live kernel session from the store whose host runs but is not reconnected

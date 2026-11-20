@@ -354,9 +354,12 @@ impl Notebook {
                 // kept as recorded when that is not possible.
                 let id = record.info.id;
                 let restored = store.acked_seq(id).map_err(|e| e.to_string()).and_then(|acked| {
-                    notebook.restore_kernel(&record, acked, |source| {
-                        store.stream_size(source).map_err(|e| e.to_string())
-                    })
+                    notebook.restore_kernel(
+                        &record,
+                        acked,
+                        |source| store.stream_size(source).map_err(|e| e.to_string()),
+                        |cell| store.output_burst(cell).map_err(|e| e.to_string()),
+                    )
                 });
                 if let Err(error) = restored {
                     tracing::warn!(kernel_session = %id, %error, "a live kernel session cannot be restored");

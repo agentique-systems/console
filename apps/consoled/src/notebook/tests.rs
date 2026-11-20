@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use console_domain::document::{CellKind, SystemNotice};
 use console_domain::env::ExecEnv;
-use console_domain::ids::{DocumentId, KernelSessionId, ProfileId, RunId, SurfaceId};
+use console_domain::ids::{CellId, DocumentId, KernelSessionId, ProfileId, RunId, SurfaceId};
 use console_domain::kernel::{
     FailureReason, KernelExit, KernelLevel, KernelState, LaunchSpec, LostReason, Profile,
     TerminalSize,
@@ -1128,10 +1128,15 @@ fn a_session_restored_from_the_store_resumes_where_the_store_is() {
     let mut stored = StreamSize::default();
     stored.append(0, &lines).unwrap();
     notebook
-        .restore_kernel(&record, 2, |source| match source {
-            OutputSource::Run(run) if run == one => Ok(stored),
-            other => Err(format!("no stream {other:?}")),
-        })
+        .restore_kernel(
+            &record,
+            2,
+            |source| match source {
+                OutputSource::Run(run) if run == one => Ok(stored),
+                other => Err(format!("no stream {other:?}")),
+            },
+            |_| Ok(None),
+        )
         .expect("restored");
     let restored = notebook.live(kernel);
     assert_eq!(restored.session().state(), KernelState::Busy(one));
@@ -1181,7 +1186,9 @@ fn a_record_that_does_not_agree_is_not_restored() {
     notebook.kernels.remove(&kernel);
     // Fell back to Raw without a fallback run.
     record.info.level = KernelLevel::Raw;
-    assert!(notebook.restore_kernel(&record, 1, |_| Ok(StreamSize::default())).is_err());
+    assert!(
+        notebook.restore_kernel(&record, 1, |_| Ok(StreamSize::default()), |_| Ok(None)).is_err()
+    );
     assert!(notebook.kernel(kernel).is_none());
 }
 
@@ -1201,7 +1208,9 @@ fn a_raw_session_restored_from_the_store_hands_nothing_over() {
     );
     let record = notebook.live(info.id).record();
     notebook.kernels.remove(&info.id);
-    notebook.restore_kernel(&record, 1, |_| Ok(StreamSize::default())).expect("restored");
+    notebook
+        .restore_kernel(&record, 1, |_| Ok(StreamSize::default()), |_| Ok(None))
+        .expect("restored");
     assert_eq!(notebook.live(info.id).raw_run(), Some(run));
     assert_eq!(notebook.live(info.id).session().state(), KernelState::Busy(run));
     let status = HostStatus { launched: true, next_seq: 2, run: Some(run), ..fresh(info.id) };
@@ -1235,7 +1244,9 @@ fn a_run_handed_over_by_the_daemon_before_starts_when_its_host_says_so() {
             record.info.state = KernelState::Idle;
         }
         notebook.kernels.remove(&kernel);
-        notebook.restore_kernel(&record, seq, |_| Ok(StreamSize::default())).expect("restored");
+        notebook
+            .restore_kernel(&record, seq, |_| Ok(StreamSize::default()), |_| Ok(None))
+            .expect("restored");
 
         let status =
             HostStatus { launched: true, next_seq: seq + 3, run: Some(run), ..fresh(kernel) };
@@ -1266,5 +1277,154 @@ fn a_run_handed_over_by_the_daemon_before_starts_when_its_host_says_so() {
         );
         let doc = notebook.document(document).unwrap();
         assert!(doc.run(run).unwrap().started_at.is_some());
+    }
+}
+
+/// A Full session restored with the hand-over of its first queued run unknown: the record says
+/// Idle with `[a, b]` queued, while the daemon before had handed `a` over.
+fn restored_idle() -> (Notebook, KernelSessionId, DocumentId, RunId, RunId) {
+    let (mut notebook, surface, document) = notebook(KernelLevel::Full);
+    let kernel = started(&mut notebook, surface);
+    hello(&mut notebook, kernel);
+    let (a, _) = submit(&mut notebook, document, "a");
+    let (b, _) = submit(&mut notebook, document, "b");
+    let mut record = notebook.live(kernel).record();
+    record.info.state = KernelState::Idle;
+    notebook.kernels.remove(&kernel);
+    notebook
+        .restore_kernel(&record, 1, |_| Ok(StreamSize::default()), |_| Ok(None))
+        .expect("restored");
+    (notebook, kernel, document, a, b)
+}
+
+fn cancel(document: DocumentId, run: RunId) -> Request {
+    Request::CancelRun(pb::CancelRun {
+        document: document.to_bytes().to_vec(),
+        run: run.to_bytes().to_vec(),
+    })
+}
+
+/// Review M1-04 round 2: until the host has connected, the first queued run of a restored
+/// session may have been handed over, so it is not withdrawn; the others may be.
+#[test]
+fn the_first_queued_run_of_a_restored_session_is_not_withdrawn_before_its_host_connects() {
+    let (mut notebook, _kernel, document, a, b) = restored_idle();
+    let refused = notebook.serve(&cancel(document, a), at(5)).unwrap().unwrap_err();
+    assert_eq!(refused.code, ErrorCode::Busy);
+    assert!(notebook.document(document).unwrap().run(a).is_some());
+    notebook.serve(&cancel(document, b), at(5)).unwrap().expect("withdrawn");
+    assert!(notebook.document(document).unwrap().run(b).is_none());
+}
+
+/// Review M1-04 round 2: the host says which run it holds, and that one executes, whatever the
+/// order of the restored queue; nothing is handed over again.
+#[test]
+fn the_run_the_host_holds_executes_whatever_the_restored_order() {
+    let (mut notebook, kernel, document, a, b) = restored_idle();
+    let status = HostStatus { launched: true, next_seq: 2, run: Some(b), ..fresh(kernel) };
+    let plan = notebook.host_connected(kernel, &status, at(6));
+    assert!(commands(&plan).is_empty(), "the host holds it");
+    assert_eq!(notebook.live(kernel).session().state(), KernelState::Busy(b));
+    assert_eq!(notebook.live(kernel).session().queued().collect::<Vec<_>>(), vec![a]);
+    // Now the host is known: the queued run may be withdrawn.
+    notebook.serve(&cancel(document, a), at(7)).unwrap().expect("withdrawn");
+}
+
+/// Review M1-04 round 2 (spec §4.5 rule 3): a restored session lost before its host connected
+/// ends its first queued run Interrupted (it may have run), and withdraws the others.
+#[test]
+fn a_restored_session_lost_before_its_host_connected_interrupts_its_first_queued_run() {
+    let (mut notebook, kernel, document, a, b) = restored_idle();
+    notebook.host_failed(kernel, HostFailure::Lost, at(8));
+    let doc = notebook.document(document).unwrap();
+    let first = doc.run(a).expect("kept");
+    assert_eq!((first.status, first.started_at), (RunStatus::Interrupted, None));
+    assert!(doc.run(b).is_none(), "withdrawn");
+}
+
+/// Review M1-04 round 1, item 3: a restored session waits while the registry cannot be read;
+/// nothing is done to it until its host is looked for.
+#[test]
+fn a_session_waiting_for_its_host_is_neither_ended_nor_restarted() {
+    let (mut notebook, kernel, _document, _a, _b) = restored_idle();
+    let surface = notebook.live(kernel).session().surface();
+    notebook.await_host(kernel);
+    assert_eq!(notebook.end_kernel(kernel, at(5)).unwrap_err().code, ErrorCode::Busy);
+    let restart = notebook.restart_kernel(surface, size(), at(5));
+    assert_eq!(restart.map(|_| ()).unwrap_err().code, ErrorCode::Busy);
+    notebook.reconnecting(kernel);
+    notebook.end_kernel(kernel, at(6)).expect("ended once looked for");
+}
+
+fn background(burst: u64, first_line: u64, texts: &[&str]) -> HostEvent {
+    HostEvent::Output {
+        stream: OutputStream::Background(burst),
+        first_line,
+        lines: texts.iter().map(|text| line(text)).collect(),
+        at: Timestamp(20),
+    }
+}
+
+fn output_cells(notebook: &Notebook, document: DocumentId) -> Vec<CellId> {
+    let doc = notebook.document(document).unwrap();
+    doc.cells().iter().filter(|c| matches!(c.kind, CellKind::Output(_))).map(|c| c.id).collect()
+}
+
+/// Review M1-04 round 2, item 1 (spec §4.5 rules 1-2): the burst number is stored with its
+/// cell. After a daemon restart, resent lines of the same burst continue its cell; the next
+/// burst gets a cell of its own and none of its lines is taken for a stored one.
+#[test]
+fn a_restored_burst_cell_continues_its_burst_and_the_next_burst_gets_a_new_cell() {
+    for next_burst in [false, true] {
+        let (mut notebook, surface, document) = notebook(KernelLevel::Full);
+        let kernel = started(&mut notebook, surface);
+        hello(&mut notebook, kernel);
+        let plan = notebook.host_event(kernel, 2, background(1, 0, &["a", "b"]), 0, at(10));
+        let cell = output_cells(&notebook, document)[0];
+        let stored = commits(&plan)
+            .iter()
+            .flat_map(|c| c.writes.iter())
+            .any(|w| matches!(w, Write::OutputBurst(c, 1) if *c == cell));
+        assert!(stored, "the burst number is stored with its cell");
+
+        // Restored with its two lines and its burst number.
+        let record = notebook.live(kernel).record();
+        notebook.kernels.remove(&kernel);
+        let mut size = StreamSize::default();
+        size.append(0, &[line("a"), line("b")]).unwrap();
+        notebook
+            .restore_kernel(&record, 2, |_| Ok(size), |c| Ok((c == cell).then_some(1)))
+            .expect("restored");
+        let status = HostStatus { launched: true, next_seq: 3, run: None, ..fresh(kernel) };
+        notebook.host_connected(kernel, &status, at(11));
+
+        let event = if next_burst {
+            background(2, 0, &["x", "y", "z"])
+        } else {
+            background(1, 0, &["a", "b", "c"])
+        };
+        let plan = notebook.host_event(kernel, 3, event, 0, at(12));
+        let appended: Vec<(OutputSource, u64, usize)> = plan
+            .steps()
+            .iter()
+            .filter_map(|s| match s {
+                Step::Append { source, first_line, lines, .. } => {
+                    Some((*source, *first_line, lines.len()))
+                }
+                _ => None,
+            })
+            .collect();
+        let cells = output_cells(&notebook, document);
+        if next_burst {
+            assert_eq!(cells.len(), 2, "a cell of its own");
+            let new = cells[1];
+            assert_eq!(appended, vec![(OutputSource::Cell(new), 0, 3)], "all of its lines");
+            let doc = notebook.document(document).unwrap();
+            assert!(doc.cell(cell).unwrap().output().unwrap().sealed, "the stored burst ended");
+        } else {
+            assert_eq!(cells, vec![cell], "the same burst, the same cell");
+            assert_eq!(appended.len(), 1);
+            assert_eq!(appended[0].0, OutputSource::Cell(cell));
+        }
     }
 }

@@ -71,13 +71,54 @@ pub async fn resume_at_start(hub: &SharedHub, registry: &Path, live: Vec<KernelS
     if live.is_empty() {
         return;
     }
-    let found = match hosts::discover(registry).await {
-        Ok(found) => found,
+    match hosts::discover(registry).await {
+        Ok(found) => resume(hub, &found, live).await,
         Err(error) => {
-            tracing::warn!(%error, "the registry of session hosts cannot be read");
-            Vec::new()
+            // Not knowing which hosts run is not knowing which sessions are lost: they wait,
+            // refusing what cannot be done to them yet, and the registry is read again.
+            tracing::warn!(%error, "the registry of session hosts cannot be read; the live kernel sessions wait");
+            {
+                let mut hub = lock(hub);
+                for record in &live {
+                    hub.await_host(record.info.id);
+                }
+            }
+            let (hub, registry) = (std::sync::Arc::clone(hub), registry.to_path_buf());
+            tokio::spawn(async move { retry_discovery(&hub, &registry, live).await });
         }
-    };
+    }
+}
+
+/// Reads the registry again, with a growing pause, until it can be read or the daemon stops.
+async fn retry_discovery(hub: &SharedHub, registry: &Path, live: Vec<KernelSessionRecord>) {
+    let mut pause = DISCOVERY_RETRY_FIRST;
+    loop {
+        tokio::time::sleep(pause).await;
+        if lock(hub).stop_reason().is_some() {
+            return;
+        }
+        match hosts::discover(registry).await {
+            Ok(found) => return resume(hub, &found, live).await,
+            Err(error) => {
+                tracing::warn!(%error, ?pause, "the registry of session hosts still cannot be read");
+                pause = (pause * 2).min(DISCOVERY_RETRY_MAX);
+            }
+        }
+    }
+}
+
+/// The first pause before the registry is read again *(tunable)*.
+const DISCOVERY_RETRY_FIRST: std::time::Duration = std::time::Duration::from_secs(1);
+/// The longest pause between two reads of the registry *(tunable)*.
+const DISCOVERY_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Reconnects to the hosts of the live sessions that are registered (`found`), and records the
+/// others as lost.
+async fn resume(
+    hub: &SharedHub,
+    found: &[console_platform::registry::Registration],
+    live: Vec<KernelSessionRecord>,
+) {
     let boot = tokio::task::spawn_blocking(console_platform::boot::boot_time).await;
     let boot = match boot {
         Ok(Ok(boot)) => boot.duration_since(std::time::UNIX_EPOCH).ok().map(|since| {
