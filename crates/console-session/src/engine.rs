@@ -417,15 +417,19 @@ enum Mode {
     Prompt(Box<prompt::Prompt>),
 }
 
-/// Where a Prompt-level shell's echo of a typed line is, for a shell that does not mark its end
-/// (cmd, PowerShell; `engine_prompt.rs`): the first line that is not blank after the typing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The echo of typed text that a Prompt-level shell without an execute marker shows (cmd,
+/// PowerShell; `engine_prompt.rs`), dropped from the run's lines: blank lines before it, then
+/// each line that ends with the next typed line (it may hold the prompt before it, or a
+/// continuation prompt). The first line that does not is output, and nothing more is dropped:
+/// output is never taken for an echo that differs from what was typed.
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Echo {
     /// No echo is expected.
     None,
-    /// Blank lines are dropped; the first other line is the echo.
-    Waiting,
-    /// The echo is a line longer than one output line: its continuations are dropped too.
+    /// The typed lines whose echo has not been seen, in order; whether one was seen.
+    Waiting(VecDeque<String>, bool),
+    /// The echo's last line was longer than one output line: its continuations are dropped
+    /// too.
     Continuing,
 }
 
@@ -1463,15 +1467,8 @@ impl<S: VtScreen> Engine<S> {
         }
         let mut lines = Vec::new();
         for event in events {
-            match (self.echo, &event) {
-                (Echo::None, _) => {}
-                (Echo::Waiting, OutputEvent::Cleared) => continue,
-                (Echo::Waiting, OutputEvent::Line(line)) if line.text.trim().is_empty() => continue,
-                (Echo::Waiting | Echo::Continuing, OutputEvent::Line(line)) => {
-                    self.echo = if line.continues { Echo::Continuing } else { Echo::None };
-                    continue;
-                }
-                (Echo::Continuing, OutputEvent::Cleared) => self.echo = Echo::None,
+            if self.is_echo(&event) {
+                continue;
             }
             match event {
                 OutputEvent::Line(line) => {
@@ -1522,6 +1519,38 @@ impl<S: VtScreen> Engine<S> {
         if !batch.is_empty() {
             self.push_output(stream, first, batch);
         }
+    }
+
+    /// Whether `event` belongs to the echo of typed text that is expected now (see [`Echo`]);
+    /// the expectation moves on with it.
+    fn is_echo(&mut self, event: &OutputEvent) -> bool {
+        let (expected, seen) = match &mut self.echo {
+            Echo::None => return false,
+            Echo::Continuing => {
+                let line = matches!(event, OutputEvent::Line(_));
+                if !matches!(event, OutputEvent::Line(line) if line.continues) {
+                    self.echo = Echo::None;
+                }
+                return line;
+            }
+            Echo::Waiting(expected, seen) => (expected, seen),
+        };
+        let line = match event {
+            OutputEvent::Cleared => return !*seen,
+            OutputEvent::Line(line) if line.text.trim().is_empty() => return !*seen,
+            OutputEvent::Line(line) => line,
+        };
+        let echo = expected.front().is_some_and(|typed| line.text.trim_end().ends_with(typed));
+        if echo {
+            expected.pop_front();
+            *seen = true;
+        }
+        if echo && line.continues {
+            self.echo = Echo::Continuing;
+        } else if !echo || expected.is_empty() {
+            self.echo = Echo::None;
+        }
+        echo
     }
 
     fn push_output(&mut self, stream: OutputStream, first_line: u64, lines: Vec<common_pb::Line>) {

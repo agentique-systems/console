@@ -25,13 +25,16 @@
 //! `More?`, PowerShell's `>>`) leaves the run waiting for the shell until it is interrupted.
 //!
 //! **What is output.** The prompt (from `A` to `B`) is not output of any stream. The shell's
-//! echo of a typed line is not either: with `C`, everything from the typing up to `C`; without
-//! it, the first line the terminal shows after the typing that is not blank (cmd and
-//! PowerShell print the typed line where the prompt ended, then a line break), together with
-//! any blank lines before it. If the echo is not where it is expected (a long line the console
-//! broke into two, a shell that echoes nothing), that first non-blank line is dropped all the
-//! same; the rest stays the run's. Bytes while the shell sits at its prompt are background
-//! output (spec §4.5 rule 2).
+//! echo of a typed line is not either: with `C`, everything from the typing up to `C`. Without
+//! it (cmd and PowerShell print the typed line where the prompt ended, then a line break), the
+//! host compares with what it typed: blank lines after the typing are dropped, and so is the
+//! first line that ends with the typed line (control characters removed, trailing blanks
+//! ignored; the line may also hold the prompt, when the console redraws it). If the first other
+//! line does not end with it (the shell changed the line, as cmd's Tab completion would, or
+//! showed no echo), that line is output and nothing more is dropped: what the program prints is
+//! never taken for the echo. A long line that the console broke into two rows is a line that
+//! does not end with the typed text; its rows stay output. Bytes while the shell sits at its
+//! prompt are background output (spec §4.5 rule 2).
 //!
 //! **End.** The prompt after the run's last line ends its output; `run_finished` follows at its
 //! `B` (after the directory) with: `Interrupted` if the host interrupted the run (spec §4.4 item
@@ -175,6 +178,13 @@ fn lines_of(text: &str) -> VecDeque<String> {
         .flat_map(|line| line.split('\r'))
         .map(str::to_owned)
         .collect()
+}
+
+/// A typed line as the shell shows it: without the control characters the paste encoder
+/// removes, and without trailing blanks.
+fn shown(line: &str) -> String {
+    let text: String = line.chars().filter(|c| !c.is_control()).collect();
+    text.trim_end().to_owned()
 }
 
 /// The bytes that type `text` (one paste, bracketed when `modes` say so) and Enter.
@@ -328,7 +338,11 @@ impl<S: VtScreen> Engine<S> {
         if execute {
             self.discard = true;
         } else {
-            self.echo = Echo::Waiting;
+            let expected: VecDeque<String> =
+                line.split(['\r', '\n']).map(shown).filter(|line| !line.is_empty()).collect();
+            if !expected.is_empty() {
+                self.echo = Echo::Waiting(expected, false);
+            }
         }
         self.actions.push_back(Action::Type(typed(&line, &modes)));
         for (event, credit) in held {

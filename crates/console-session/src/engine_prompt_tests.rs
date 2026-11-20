@@ -97,6 +97,13 @@ fn cmd_runs_are_typed_at_its_prompt_and_end_at_the_next_one() {
     world.pty(&prompt(None, 0, &home, "C:\\home>"));
     assert_eq!(world.run_lines(cd), Vec::<String>::new());
 
+    // An echo that differs from the typed line (here: none at all) is never taken from the
+    // output: the first line that does not end with the typed text is output.
+    let ver = world.submit_text("ver");
+    world.pty(b"\r\nMicrosoft Windows [Version 10.0]\r\nver\r\n\r\n");
+    world.pty(&prompt(None, 0, &home, "C:\\home>"));
+    assert_eq!(world.run_lines(ver), ["Microsoft Windows [Version 10.0]", "ver"]);
+
     world.ask(9, "ec");
     assert_eq!(world.answers, [CompletionReply::unavailable(9)], "Prompt level");
 }

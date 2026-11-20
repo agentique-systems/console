@@ -833,8 +833,10 @@ before starting anything took 11.8 s for 17 MiB (`System32\WindowsPowerShell`) a
 it is not the module-analysis cache; the completion code is not on the path (the kernel
 answers in about the shell's own `TabExpansion2` time).
 
-Fix for the tests: the harness reads each Windows shell's installation once before the first
-start (`warm_shell_files`). The image-side fix is in the M0-25 report.
+Fix for the tests: the harness read each Windows shell's installation once before the first
+start (`warm_shell_files`), until the Windows image hydrated the shell trees at boot (M1-06);
+the pre-read is gone since M1-10 (both PowerShell completion tests passed on the first run of a
+freshly launched builder, see "Prompt level (M1-10)").
 
 For M1: a first completion on cold storage can take tens of seconds. The spec's completion
 deadline is 150 ms with "a late answer is discarded" (§4.8); the daemon must apply the

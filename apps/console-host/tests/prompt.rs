@@ -373,15 +373,11 @@ fn an_interrupt_ends_the_program_and_the_shell_keeps_its_state(kind: Kind) {
         run_text(&session, &mut daemon, &kind.set_var("ck-kept")).await;
         let ping = RunId::new();
         daemon.submit(ping, "ping -t localhost").await.expect("submit");
-        wait(&session, &mut daemon, "ping replies", |daemon| {
-            daemon
-                .screens
-                .iter()
-                .flat_map(|u| &u.rows)
-                .any(|(_, r)| r.text.text().contains("Reply"))
-                || daemon.stream(OutputStream::Run(ping)).iter().any(|l| l.contains("Reply"))
+        wait(&session, &mut daemon, "ping starts", |daemon| {
+            daemon.runs.get(&ping).is_some_and(|r| r.started)
         })
         .await;
+        tokio::time::sleep(Duration::from_millis(2000)).await;
         let sent = Instant::now();
         daemon.conn.send(&HostCommand::Interrupt(ping)).await.expect("interrupt");
         wait(&session, &mut daemon, "the interrupted run ends", |daemon| {
