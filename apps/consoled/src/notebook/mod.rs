@@ -19,15 +19,17 @@
 //!   publishes all its writers first, then its writes, then the sequence number);
 //! * host messages are acknowledged and their output credit returned only after that commit.
 //!
-//! The kernel manager is in [`kernels`], the client requests in [`requests`], and the first-run
-//! workspace in [`first_run`]. What the serving layer (M1-07) builds on is in `crate::seam`.
+//! The kernel manager is in [`kernels`], the client requests in [`requests`], workspaces, views,
+//! layouts, surfaces, and the lifecycle rules in [`workbench`], and the first-run workspace in
+//! [`first_run`]. What the serving layer builds on is in `crate::seam`.
 
 pub mod first_run;
 pub mod kernels;
 pub mod requests;
 pub mod serving;
+pub mod workbench;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -61,6 +63,8 @@ pub struct Tunables {
     /// The terminal size of a kernel started without a client's size (first run, spec
     /// Scenario A); the client's pane resizes it.
     pub default_size: TerminalSize,
+    /// How long a closed view is archived, reopenable, before it is deleted (spec §3.10: 7 days).
+    pub view_archive: Duration,
 }
 
 impl Default for Tunables {
@@ -70,6 +74,7 @@ impl Default for Tunables {
             flush_interval: console_store::output::FLUSH_INTERVAL,
             flush_bytes: console_store::output::FLUSH_BYTES,
             default_size: TerminalSize::clamped(80, 24),
+            view_archive: Duration::from_secs(7 * 24 * 60 * 60),
         }
     }
 }
@@ -278,21 +283,24 @@ fn is_empty_commit(step: &Step) -> bool {
 }
 
 /// What changed since the hub last took it ([`Notebook::take_changes`]): every document delta
-/// in the order it was applied (per document, sequence numbers increase by exactly 1), and
-/// every new record of a kernel session. The serving layer publishes them (`crate::seam`).
+/// in the order it was applied (per document, sequence numbers increase by exactly 1), every
+/// new record of a kernel session, and the documents deleted with their surfaces. The serving
+/// layer publishes them (`crate::seam`).
 #[derive(Debug, Default)]
 pub struct Changes {
     /// The document deltas, in order.
     pub deltas: Vec<Arc<Delta>>,
     /// The kernel session records, in order.
     pub kernels: Vec<KernelSessionInfo>,
+    /// Documents deleted with their surfaces, after their last delta (spec §3.10).
+    pub deleted_documents: Vec<DocumentId>,
 }
 
 impl Changes {
     /// Whether nothing changed.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.deltas.is_empty() && self.kernels.is_empty()
+        self.deltas.is_empty() && self.kernels.is_empty() && self.deleted_documents.is_empty()
     }
 }
 /// The daemon's registries and documents (see the module documentation).
@@ -305,6 +313,8 @@ pub struct Notebook {
     pub(crate) surfaces: BTreeMap<SurfaceId, Surface>,
     pub(crate) documents: BTreeMap<DocumentId, Document>,
     pub(crate) kernels: BTreeMap<KernelSessionId, KernelEntry>,
+    /// Surfaces whose deletion waits for their kernels' end (`workbench`, spec §3.10).
+    pub(crate) deleting: BTreeSet<SurfaceId>,
     /// Changes not yet taken by the hub.
     changes: Changes,
 }
@@ -324,6 +334,7 @@ impl Notebook {
             surfaces: BTreeMap::new(),
             documents: BTreeMap::new(),
             kernels: BTreeMap::new(),
+            deleting: BTreeSet::new(),
             changes: Changes::default(),
         }
     }

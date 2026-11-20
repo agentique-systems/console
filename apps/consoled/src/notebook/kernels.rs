@@ -352,6 +352,9 @@ impl Notebook {
         now: Now,
     ) -> Result<(KernelSessionInfo, Plan), RemoteError> {
         let current = self.surfaces.get(&surface).ok_or_else(|| not_found("surface"))?.kernel;
+        if self.deleting.contains(&surface) {
+            return Err(busy("the surface is being deleted"));
+        }
         if let Some(current) = current
             && self.kernels.get(&current).is_some_and(KernelEntry::is_live)
         {
@@ -475,6 +478,9 @@ impl Notebook {
         now: Now,
     ) -> Result<(KernelSessionInfo, Plan), RemoteError> {
         let current = self.surfaces.get(&surface).ok_or_else(|| not_found("surface"))?.kernel;
+        if self.deleting.contains(&surface) {
+            return Err(busy("the surface is being deleted"));
+        }
         let live = current.filter(|id| self.kernels.get(id).is_some_and(KernelEntry::is_live));
         let Some(current) = live else {
             return self.start_kernel(surface, size, None, now);
@@ -558,6 +564,23 @@ impl Notebook {
         }
         Ok(plan)
     }
+    /// Ends a kernel for a lifecycle action that the user chose it for (spec §3.10 "Close
+    /// view", "Delete workspace", "Delete surface"): as [`Notebook::end_kernel`], and a restart
+    /// that waits for this kernel's end is called off (its successor was never stored).
+    pub(super) fn end_for_good(
+        &mut self,
+        id: KernelSessionId,
+        now: Now,
+    ) -> Result<Plan, RemoteError> {
+        let mut plan = Plan::default();
+        if let Some(successor) = self.kernel(id).and_then(|kernel| kernel.successor) {
+            // Dropped and unlinked first, so the end below can never start it.
+            plan.extend(self.end_kernel(successor, now)?);
+        }
+        plan.extend(self.end_kernel(id, now)?);
+        Ok(plan)
+    }
+
     /// Forgets a deferred successor in its predecessor.
     fn unlink_successor(&mut self, successor: KernelSessionId) {
         for entry in self.kernels.values_mut() {

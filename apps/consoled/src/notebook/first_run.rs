@@ -1,8 +1,8 @@
 //! The first run (spec §18 Scenario A, §10.6 "Profiles are auto-detected on first run"): when
-//! the GUI connects and the store holds no workspace, the daemon stores the detected profiles
-//! and creates a default workspace with one view whose one pane shows a notebook surface, and
-//! starts that surface's kernel from the default profile (Windows: PowerShell 7, else Windows
-//! PowerShell; Linux and macOS: the login shell).
+//! the GUI connects and the store holds no workspace and no profile, the daemon stores the
+//! detected profiles and creates a default workspace with one view whose one pane shows a
+//! notebook surface, and starts that surface's kernel from the default profile (Windows:
+//! PowerShell 7, else Windows PowerShell; Linux and macOS: the login shell).
 //!
 //! The integration level of a profile follows ADR-102 and the M1 plan: PowerShell, bash, and
 //! zsh on the host run at Full level; Git Bash, MSYS2, cmd, and fish at Prompt level; any other
@@ -64,10 +64,12 @@ pub fn profile_of(detected: &DetectedProfile) -> Option<Profile> {
 }
 
 impl Notebook {
-    /// Whether the store holds no workspace yet: the first run is due.
+    /// Whether the store holds neither a workspace nor a profile yet: the first run is due. It
+    /// stores the detected profiles, so a user who deleted every workspace (spec §3.10) does not
+    /// get the default workspace again, nor the profiles twice.
     #[must_use]
     pub fn needs_first_run(&self) -> bool {
-        self.workspaces.is_empty()
+        self.workspaces.is_empty() && self.profiles.is_empty()
     }
 
     /// The first run (see the module documentation). Does nothing when a workspace exists, or

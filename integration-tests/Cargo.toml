@@ -68,5 +68,11 @@ harness = false
 name = "full_kernels"
 harness = false
 
+# Workspaces, views, layouts, and the lifecycle rules (Scenarios L and M). Needs `console-host`
+# like `kernels`.
+[[test]]
+name = "workbench"
+harness = false
+
 [lints]
 workspace = true

@@ -202,7 +202,7 @@ impl Hub {
 
     /// Hands the notebook's changes to the sync service, in order: deltas to document
     /// subscribers, the end of a run to its screen's watchers, kernel session records to their
-    /// subscribers.
+    /// subscribers, and the deletion of a document to its subscribers.
     pub(super) fn publish_to_clients(&mut self, changes: &Changes) {
         let Some(core) = self.core.as_mut() else { return };
         let serving = &mut core.serving;
@@ -234,6 +234,10 @@ impl Hub {
             if info.state.is_final() {
                 serving.kernel_ended(info.id);
             }
+        }
+        for document in &changes.deleted_documents {
+            // Its subscribers are told: `unsubscribed` (`DELETED`).
+            woken.extend(serving.sync.document_deleted(*document));
         }
         self.pump_all(woken);
     }
@@ -299,7 +303,8 @@ impl Hub {
     }
 
     /// What is due in the serving layer: the end of pastes whose client left or that saw no
-    /// part for 5 s, the unwatching of runs nobody watches any more, and debounced resizes.
+    /// part for 5 s, the unwatching of runs nobody watches any more, debounced resizes, and what
+    /// the workbench has due (`super::workbench`).
     /// Queued behind the work queued before it, with `permit` (`None` when the store is gone:
     /// nothing is queued then). Input is numbered here, under the hub's lock, as the plan is
     /// queued, so it takes its place after every event queued before.
@@ -347,7 +352,14 @@ impl Hub {
                 any = true;
             }
         }
-        let next = core.serving.deadline();
+        let serving_next = core.serving.deadline();
+        // What the workbench has due: deletions whose kernels have ended, views archived for
+        // their time (`super::workbench`).
+        any |= self.workbench_due(&mut plan, now);
+        let next = match (serving_next, self.workbench_deadline(now)) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         if any {
             self.submit(plan, permit);
         }

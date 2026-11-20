@@ -29,7 +29,7 @@ use std::thread::JoinHandle;
 
 use console_domain::document::Delta;
 use console_domain::env::EnvPath;
-use console_domain::ids::{KernelSessionId, PaneId, RunId, ViewId};
+use console_domain::ids::{KernelSessionId, PaneId, RunId, SurfaceId, ViewId, WorkspaceId};
 use console_domain::kernel::Profile;
 use console_domain::output::{LogicalLine, OutputSize, OutputSource};
 use console_domain::run::RunStatus;
@@ -142,14 +142,22 @@ pub enum Write {
     Profile(Profile),
     /// [`Txn::insert_workspace`].
     InsertWorkspace(Workspace),
+    /// [`Txn::update_workspace`] at the given expected revision.
+    UpdateWorkspace(Workspace, u64),
+    /// [`Txn::delete_workspace`] at the given expected revision.
+    DeleteWorkspace(WorkspaceId, u64),
     /// [`Txn::insert_view`].
     InsertView(View),
     /// [`Txn::update_view`] at the given expected revision.
     UpdateView(View, u64),
+    /// [`Txn::delete_view`] at the given expected revision.
+    DeleteView(ViewId, u64),
     /// [`Txn::insert_surface`].
     InsertSurface(Surface),
     /// [`Txn::update_surface`] at the given expected revision.
     UpdateSurface(Surface, u64),
+    /// [`Txn::delete_surface`] at the given expected revision.
+    DeleteSurface(SurfaceId, u64),
     /// [`Txn::insert_kernel_session`].
     InsertKernel(KernelSessionRecord),
     /// [`Txn::update_kernel_session`].
@@ -316,10 +324,14 @@ fn apply(txn: &mut Txn<'_>, write: Write) -> Result<(), StoreError> {
     match write {
         Write::Profile(profile) => txn.put_profile(&profile),
         Write::InsertWorkspace(workspace) => txn.insert_workspace(&workspace),
+        Write::UpdateWorkspace(workspace, expected) => txn.update_workspace(&workspace, expected),
+        Write::DeleteWorkspace(workspace, expected) => txn.delete_workspace(workspace, expected),
         Write::InsertView(view) => txn.insert_view(&view),
         Write::UpdateView(view, expected) => txn.update_view(&view, expected),
+        Write::DeleteView(view, expected) => txn.delete_view(view, expected),
         Write::InsertSurface(surface) => txn.insert_surface(&surface),
         Write::UpdateSurface(surface, expected) => txn.update_surface(&surface, expected),
+        Write::DeleteSurface(surface, expected) => txn.delete_surface(surface, expected),
         Write::InsertKernel(record) => txn.insert_kernel_session(&record),
         Write::UpdateKernel(record) => txn.update_kernel_session(&record),
         Write::Delta(delta) => txn.apply_delta(&delta),

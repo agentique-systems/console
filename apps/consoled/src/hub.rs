@@ -30,6 +30,7 @@
 pub(crate) mod durable;
 mod kernels;
 mod serving;
+mod workbench;
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -126,6 +127,9 @@ pub struct Core {
     durable: durable::DurableOperations,
     /// Every host (re)connection, once its status is handled (`crate::seam`).
     connected: broadcast::Sender<KernelSessionId>,
+    /// The clients waiting for surface deletions that wait for their kernels' end
+    /// (`workbench`, spec §3.10 "Delete surface").
+    waiting: workbench::Waiting,
 }
 
 impl Core {
@@ -148,6 +152,7 @@ impl Core {
             stop_when_ended: false,
             durable: durable::DurableOperations::default(),
             connected: broadcast::channel(CONNECTED_CAPACITY).0,
+            waiting: workbench::Waiting::default(),
         }
     }
 
@@ -368,6 +373,9 @@ enum Outcome {
     Planned(Answer, Plan),
     /// A read that sends the answer itself.
     Read(Plan),
+    /// Carry out the plan now; the answer comes later, when what the request waits for is done
+    /// (a surface deletion that waits for its kernel's end, `workbench`).
+    Later(Plan),
     /// Answer now and close the connection; then carry out the plan (a forced stop).
     Stopping(Answer, Plan),
 }
@@ -418,6 +426,8 @@ impl Hub {
             core,
         };
         hub.update_idle();
+        // Views closed long enough ago are deleted at the first tick (spec §3.10).
+        hub.arm_workbench();
         (hub, HubSignals { idle_deadline: idle_rx, stop: stop_rx })
     }
 
@@ -642,7 +652,7 @@ impl Hub {
         };
         let Some(request) = frame.body else { return Next::Close };
         let outcome = match operation {
-            None => self.answer(conn, request_id, &request),
+            None => self.answer(conn, request_id, None, &request),
             Some(key) => self.answer_once(conn, request_id, key, &request),
         };
         let next = match outcome {
@@ -659,7 +669,7 @@ impl Hub {
                 self.submit(plan, permit);
                 Next::Continue
             }
-            Outcome::Read(plan) => {
+            Outcome::Read(plan) | Outcome::Later(plan) => {
                 self.submit(plan, permit);
                 Next::Continue
             }
@@ -699,7 +709,8 @@ impl Hub {
             }
             Ok(Check::Repeat(answer)) => Outcome::Now(*answer, Next::Continue),
             Ok(Check::New) => {
-                let mut outcome = self.answer(conn, request_id, request);
+                // A `Later` answer is remembered when it is given (`workbench`).
+                let mut outcome = self.answer(conn, request_id, Some(key), request);
                 if let Outcome::Now(answer, _)
                 | Outcome::Planned(answer, _)
                 | Outcome::Stopping(answer, _) = &outcome
@@ -719,10 +730,19 @@ impl Hub {
         }
     }
 
-    /// The answer to one well-formed request.
-    fn answer(&mut self, conn: ConnId, request_id: u64, request: &Request) -> Outcome {
+    /// The answer to one well-formed request; `key` is its operation key, if it has one.
+    fn answer(
+        &mut self,
+        conn: ConnId,
+        request_id: u64,
+        key: Option<OperationKey>,
+        request: &Request,
+    ) -> Outcome {
         match request {
             Request::DaemonStatus(_) => return Outcome::Now(self.status(), Next::Continue),
+            Request::DeleteSurface(delete) if self.core.is_some() => {
+                return self.delete_surface(conn, request_id, key, request, delete);
+            }
             Request::StopDaemon(stop) => {
                 let (answer, next, plan) = self.stop_daemon(stop);
                 return if plan.is_empty() {
@@ -739,6 +759,10 @@ impl Hub {
         }
         let served =
             self.core.as_mut().and_then(|core| core.notebook.serve(request, Now::current()));
+        if matches!(request, Request::CloseView(_)) {
+            // A newly archived view is deleted after its archive time (spec §3.10).
+            self.arm_workbench();
+        }
         match served {
             Some(Ok((answer, plan))) if plan.is_empty() => Outcome::Now(answer, Next::Continue),
             Some(Ok((answer, plan))) => Outcome::Planned(answer, plan),
