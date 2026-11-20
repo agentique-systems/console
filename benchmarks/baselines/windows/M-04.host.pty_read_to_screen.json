@@ -7,40 +7,40 @@
   "batch": 1,
   "summary": {
     "count": 227,
-    "min": 30800.0,
-    "p50": 38400.0,
-    "p95": 68500.0,
-    "p99": 85200.0,
-    "max": 130400.0,
-    "mean": 43092.95154185022
+    "min": 42300.0,
+    "p50": 85600.0,
+    "p95": 125000.0,
+    "p99": 138500.0,
+    "max": 481900.0,
+    "mean": 86972.24669603525
   },
   "repeats": [
     {
       "count": 227,
-      "min": 30800.0,
-      "p50": 38400.0,
-      "p95": 68500.0,
-      "p99": 85200.0,
-      "max": 130400.0,
-      "mean": 43092.95154185022
+      "min": 44300.0,
+      "p50": 96800.0,
+      "p95": 152600.0,
+      "p99": 194700.0,
+      "max": 201500.0,
+      "mean": 101175.33039647577
     },
     {
       "count": 227,
-      "min": 31000.0,
-      "p50": 38800.0,
-      "p95": 65700.0,
-      "p99": 76500.0,
-      "max": 79200.0,
-      "mean": 42008.37004405286
+      "min": 44500.0,
+      "p50": 78700.0,
+      "p95": 119200.0,
+      "p99": 132500.0,
+      "max": 408300.0,
+      "mean": 81470.92511013216
     },
     {
       "count": 227,
-      "min": 25700.0,
-      "p50": 37500.0,
-      "p95": 71800.0,
-      "p99": 99100.0,
-      "max": 100400.0,
-      "mean": 41707.9295154185
+      "min": 42300.0,
+      "p50": 85600.0,
+      "p95": 125000.0,
+      "p99": 138500.0,
+      "max": 481900.0,
+      "mean": 86972.24669603525
     }
   ],
   "conditions": {
@@ -53,7 +53,7 @@
     "topology": "the session host's loop on a thread of this process, a test daemon on the main thread; one clock sees every hop"
   },
   "machine_conditions": "quiet",
-  "run_id": "bench-1795030507",
+  "run_id": "bench-1795195627",
   "machine": {
     "os": "Microsoft Windows Server 2025 Datacenter",
     "os_build": "10.0.26100.33822",
@@ -66,7 +66,7 @@
     "profile": "release",
     "opt_level": "3",
     "debug_assertions": false,
-    "git_commit": "25ca508b401a42c241e486d3d080e2dc9742f74e",
+    "git_commit": "f2c7b2a37021aa5422cced82715e93d4260f646f",
     "git_dirty": false,
     "realtime_av": true,
     "display_hz": 1,
