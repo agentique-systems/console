@@ -11,7 +11,10 @@
 # the shell's normal parsing, exactly as a typed line would. Ctrl-C during the user's code makes
 # bash abandon the command and go back to its read loop, which runs PROMPT_COMMAND again: the
 # loop is re-entered and ends the interrupted run first. Between runs SIGINT is ignored (see
-# Traps). Readline is never used and PS1 is never drawn.
+# Traps). While the channel is open, readline is never used and PS1 is never drawn. When the
+# channel ends (the host gave up on the kernel and runs the session at Raw level, spec 4.2),
+# the loop puts the user's PROMPT_COMMAND, traps, and descriptors back and ends: from then on
+# the shell is an ordinary interactive bash (__ck_release).
 #
 # The channel lives on descriptors 62 (from the host) and 63 (to the host). They are closed
 # (`62<&- 63>&-`; bash saves them aside with close-on-exec and restores them afterwards) for
@@ -79,9 +82,10 @@ if [[ -z $__ck_hello_token ]]; then
   \builtin return 0
 fi
 
-# One line to the host.
+# One line to the host. A channel the host has closed takes nothing (SIGPIPE is ignored in the
+# kernel's code); the read that follows finds its end.
 __ck_send() {
-  builtin printf '%s\n' "$1" >&63
+  builtin printf '%s\n' "$1" >&63 2>/dev/null
 }
 
 # Sets __ck_e to $1 as a text field: '=' and $1 with the bytes percent-encoded that the
@@ -173,19 +177,21 @@ __ck_keep_loop() {
 # user code from there (completion, prompt expansion) get the user's back (__ck_opts_user).
 # At the top level (runs, hooks) the options are the user's own and are never changed.
 
-# Gives the user's code the user's SIGINT disposition.
+# Gives the user's code the user's SIGINT and SIGPIPE dispositions.
 __ck_int_user() {
-  if [[ -n $__ck_user_int ]]; then builtin eval -- "$__ck_user_int"; else builtin trap - INT; fi
+  builtin trap - INT PIPE
+  if [[ -n $__ck_user_int ]]; then builtin eval -- "$__ck_user_int"; fi
   __ck_in_user=1
 }
 
-# Back to the kernel's code: keeps the disposition the user's code left as the user's, and
-# ignores SIGINT.
+# Back to the kernel's code: keeps the dispositions the user's code left as the user's, and
+# ignores SIGINT and SIGPIPE (a channel the host has closed fails a write instead of ending
+# the shell).
 __ck_int_kernel() {
   builtin local -
   builtin set +a
-  if [[ -n ${__ck_in_user-} ]]; then __ck_user_int=$(builtin trap -p INT); fi
-  builtin trap '' INT
+  if [[ -n ${__ck_in_user-} ]]; then __ck_user_int=$(builtin trap -p INT PIPE); fi
+  builtin trap '' INT PIPE
   __ck_in_user=
 }
 
@@ -340,9 +346,28 @@ __ck_begin() {
   if [[ -n $__ck_echo ]]; then builtin printf '%s\n' "$__ck_text"; fi
 }
 
+# The channel has ended: the host gave up on the kernel (spec 4.2 fallback; the session goes
+# on at Raw level) or is gone. The shell becomes an ordinary interactive bash: the descriptors
+# close, PROMPT_COMMAND gets the user's entries back, the user's SIGINT and SIGPIPE
+# dispositions return; then the loop ends and puts the user's DEBUG trap back (at the top
+# level, where it lasts), and bash runs the user's hooks, draws PS1, and reads the terminal.
+__ck_release() {
+  \exec 62<&- 63>&-
+  builtin unset PROMPT_COMMAND
+  if (( ${#__ck_user_pc[@]} > 1 )); then
+    PROMPT_COMMAND=("${__ck_user_pc[@]}")
+  elif (( ${#__ck_user_pc[@]} == 1 )); then
+    PROMPT_COMMAND=${__ck_user_pc[0]}
+  fi
+  __ck_int_user
+  __ck_in_user=
+  __ck_released=1
+}
+
 # The condition of the loop. Ends the run that just ran (its status is in __ck_last), says
 # hello the first time, then serves the host's requests until a Run comes, and returns 0 with
-# its text in __ck_text. When the channel ends, the host is gone: the shell exits.
+# its text in __ck_text. When the channel ends, it releases the shell (__ck_release) and
+# returns 1.
 #
 # `set -a` (allexport) is off in here: a token assigned under it would be exported to every
 # program the run starts (spec 4.4 item 8). The variables are also unexported explicitly, in
@@ -419,7 +444,8 @@ __ck_next() {
         ;;
     esac
   done
-  builtin exit 0
+  __ck_release
+  builtin return 1
 }
 
 # The user's startup files, then their DEBUG trap and SIGINT disposition, if they set any: from
@@ -428,8 +454,8 @@ __ck_next() {
   __ck_startup
   __ck_user_debug=$(\builtin trap -p DEBUG)
   \builtin trap - DEBUG
-  __ck_user_int=$(\builtin trap -p INT)
-  \builtin trap '' INT
+  __ck_user_int=$(\builtin trap -p INT PIPE)
+  \builtin trap '' INT PIPE
 } 62<&- 63>&-
 \builtin unset -f __ck_startup
 \builtin unset __ck_login
@@ -464,8 +490,9 @@ __ck_user_pc=()
 #    __ck_rc; see __ck_next). Its eval is a piece of PROMPT_COMMAND of its own (bash-preexec
 #    ignores a command that equals a piece of PROMPT_COMMAND).
 # The status a Ctrl-C left is taken first (__ck_s): the loop's own commands would reset $?.
-# An outer loop restarts the inner one when a run's `break` leaves it.
-__ck_loop=$'__ck_s=$?; if { : >&63; } 2>/dev/null; then while :; do\nwhile { __ck_guard "${__ck_rc:-${__ck_s:-$?}}"; builtin unset __ck_s __ck_rc; __ck_t=$(builtin trap -p DEBUG); builtin trap - DEBUG; __ck_guard_debug; } 62<&- 63>&-\n{ if __ck_hooks_due; then __bp_inside_preexec=1; __ck_int_user; for __ck_entry in "${__ck_user_pc[@]}"; do __ck_status "$__ck_hook_status"; builtin eval -- "$__ck_entry"; done; __ck_int_kernel; __ck_t=$(builtin trap -p DEBUG); builtin trap - DEBUG; __ck_guard_debug; __ck_keep_loop; fi; } 62<&- 63>&-\n__ck_next; do\n{ __ck_int_user; __ck_debug_on && builtin eval -- "$__ck_pre$__ck_text$__ck_post"; } 62<&- 63>&-\ndone\ndone; fi'
+# An outer loop restarts the inner one when a run's `break` leaves it, and ends once the
+# channel has ended (__ck_release closed it); then the user's DEBUG trap is put back.
+__ck_loop=$'__ck_s=$?; if { : >&63; } 2>/dev/null; then while :; do\nwhile { __ck_guard "${__ck_rc:-${__ck_s:-$?}}"; builtin unset __ck_s __ck_rc; __ck_t=$(builtin trap -p DEBUG); builtin trap - DEBUG; __ck_guard_debug; } 62<&- 63>&-\n{ if __ck_hooks_due; then __bp_inside_preexec=1; __ck_int_user; for __ck_entry in "${__ck_user_pc[@]}"; do __ck_status "$__ck_hook_status"; builtin eval -- "$__ck_entry"; done; __ck_int_kernel; __ck_t=$(builtin trap -p DEBUG); builtin trap - DEBUG; __ck_guard_debug; __ck_keep_loop; fi; } 62<&- 63>&-\n__ck_next; do\n{ __ck_int_user; __ck_debug_on && builtin eval -- "$__ck_pre$__ck_text$__ck_post"; } 62<&- 63>&-\ndone\n{ : >&63; } 2>/dev/null || builtin break\ndone; if [[ -n ${__ck_released-} ]]; then builtin unset __ck_released; __ck_debug_on; fi; fi'
 __ck_keep_loop
 
 if [[ -n $__ck_aliases ]]; then \builtin shopt -s expand_aliases; fi

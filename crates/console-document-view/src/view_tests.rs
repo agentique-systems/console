@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use console_domain::document::{Delta, Document, NewCell};
+use console_domain::document::{Delta, Document, NewCell, OutputCell, SystemNotice};
 use console_domain::env::EnvPath;
 use console_domain::ids::{CellId, DocumentId, KernelSessionId, RunId, SurfaceId};
 use console_domain::output::{LogicalLine, OutputSize, OutputSource, StyledText};
@@ -554,4 +554,134 @@ fn a_viewport_following_the_end_keeps_following_as_cells_arrive() {
         view.viewport(viewport).unwrap().top(view.index()),
         view.index().total_height() - 50
     );
+}
+
+// ---- markers, hidden output, extra rows ---------------------------------------------------
+
+fn part(text: &str) -> LogicalLine {
+    LogicalLine::segment(StyledText::plain(text).unwrap(), 0, true)
+}
+
+#[test]
+fn a_cleared_marker_ends_the_line_in_progress_and_takes_a_row_of_its_own() {
+    let mut world = World::standard();
+    let (cell, run) = world.command();
+    world.grow(run, 4, 10);
+    // "abcd" continues, but the marker after it ends the logical line (spec §5.3).
+    let lines = vec![part("abcd"), LogicalLine::cleared(), part("ef"), seg("gh")];
+    world.view.receive_lines(source(run), 0, lines);
+    let viewport = world.view.add_viewport(1_000, ScrollAnchor::default(), true);
+    world.view.frame(viewport, 0).unwrap();
+    // "abcd", the marker, "efgh": three rows.
+    assert_eq!(world.height(cell), (15 + 3 * ROW, true));
+    let rows = world.view.output_rows(cell, 0..10);
+    let shown: Vec<String> = rows
+        .iter()
+        .map(|row| match row {
+            OutputRow::Text { line, span } => line.row(span).text.to_owned(),
+            OutputRow::Cleared => "--".to_owned(),
+            other => panic!("unexpected {other:?}"),
+        })
+        .collect();
+    assert_eq!(shown, ["abcd", "--", "efgh"]);
+    // A window that starts at the marker starts with it.
+    assert_eq!(world.view.output_rows(cell, 1..2), vec![OutputRow::Cleared]);
+}
+
+#[test]
+fn hidden_output_takes_no_rows_and_is_not_fetched() {
+    let mut world = World::standard();
+    let (cell, run) = world.command();
+    world.grow(run, 10, 10);
+    let viewport = world.view.add_viewport(1_000, ScrollAnchor::default(), true);
+    world.view.receive_lines(source(run), 0, numbered(0..10));
+    world.view.frame(viewport, 0).unwrap();
+    assert_eq!(world.height(cell), (15 + 10 * ROW, true));
+
+    world.view.set_output_hidden(cell, true);
+    assert!(world.view.is_output_hidden(cell));
+    assert_eq!(world.height(cell), (15, true));
+    assert!(world.view.output_rows(cell, 0..10).is_empty());
+    // More output arrives while hidden: nothing is asked for.
+    world.grow(run, 20, 10);
+    assert!(world.view.frame(viewport, 0).unwrap().fetch.is_empty());
+    assert_eq!(world.height(cell), (15, true));
+
+    // Shown again: the new lines are asked for, the counted ones are kept.
+    world.view.set_output_hidden(cell, false);
+    let frame = world.view.frame(viewport, 0).unwrap();
+    assert_eq!(frame.fetch.len(), 1);
+    assert_eq!(frame.fetch[0].first_line, 10);
+}
+
+#[test]
+fn kernel_startup_output_starts_hidden() {
+    let mut world = World::standard();
+    let startup = CellId::new();
+    let output = OutputCell {
+        kernel_session: KernelSessionId::new(),
+        started_at: Timestamp(5),
+        output: size(3, 10),
+        sealed: true,
+    };
+    let appended =
+        world.daemon.append_notice(startup, SystemNotice::StartupOutput(output)).unwrap();
+    world.push(&appended);
+    assert!(world.view.is_output_hidden(startup));
+    assert_eq!(world.height(startup), (CHROME, false));
+    let viewport = world.view.add_viewport(1_000, ScrollAnchor::default(), true);
+    assert!(world.view.frame(viewport, 0).unwrap().fetch.is_empty());
+
+    world.view.set_output_hidden(startup, false);
+    let frame = world.view.frame(viewport, 0).unwrap();
+    assert_eq!(frame.fetch.len(), 1);
+
+    // A view configured otherwise shows it.
+    let config = ViewConfig { hide_startup_output: false, ..ViewConfig::default() };
+    let mut other = World::new(10, config);
+    let appended =
+        other.daemon.append_notice(startup, SystemNotice::StartupOutput(output)).unwrap();
+    other.push(&appended);
+    assert!(!other.view.is_output_hidden(startup));
+}
+
+#[test]
+fn extra_rows_add_to_the_height_and_keep_it_measured() {
+    let mut world = World::standard();
+    let (cell, run) = world.command();
+    world.grow(run, 2, 10);
+    let viewport = world.view.add_viewport(1_000, ScrollAnchor::default(), true);
+    world.view.receive_lines(source(run), 0, numbered(0..2));
+    world.view.frame(viewport, 0).unwrap();
+    assert_eq!(world.height(cell), (15 + 2 * ROW, true));
+
+    world.view.set_extra_rows(cell, 5);
+    assert_eq!(world.view.extra_rows(cell), 5);
+    assert_eq!(world.height(cell), (15 + 7 * ROW, true));
+    // Output rows end where the output ends; the extra rows are the caller's.
+    assert_eq!(world.view.output_rows(cell, 0..7).len(), 2);
+    let frame = world.view.frame(viewport, 0).unwrap();
+    assert!(frame.fetch.is_empty());
+    assert_eq!(world.height(cell), (15 + 7 * ROW, true));
+
+    // An estimate counts them too.
+    world.grow(run, 4, 10);
+    assert_eq!(world.height(cell), (15 + (4 + 5) * ROW, false));
+
+    world.view.set_extra_rows(cell, 0);
+    assert_eq!(world.height(cell).0, 15 + 4 * ROW);
+}
+
+#[test]
+fn settings_of_deleted_cells_are_dropped() {
+    let mut world = World::standard();
+    let (cell, run) = world.command();
+    world.view.set_output_hidden(cell, true);
+    world.view.set_extra_rows(cell, 3);
+    world.finish(run);
+    let revision = world.daemon.cell(cell).unwrap().revision;
+    let deleted = world.daemon.delete_cell(cell, revision).unwrap();
+    world.push(&deleted);
+    assert!(!world.view.is_output_hidden(cell));
+    assert_eq!(world.view.extra_rows(cell), 0);
 }

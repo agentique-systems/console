@@ -55,6 +55,7 @@ impl Daemon {
             view: ViewId::new(),
             pane: PaneId::new(),
             surface: self.surface.clone(),
+            draft: String::new(),
         }))
     }
 
@@ -548,4 +549,39 @@ fn layout_units_round_to_sixty_fourths_of_a_pixel() {
     assert_eq!(units(f32::NAN), 0);
     assert!((px_of(1_024) - 16.).abs() < f32::EPSILON);
     assert!((px_of(-64) + 1.).abs() < f32::EPSILON);
+}
+
+#[test]
+fn a_starting_run_is_reported_once_and_is_the_one_to_interrupt() {
+    let mut daemon = Daemon::new();
+    let (_, earlier, _) = daemon.submit("sleep 10");
+    daemon.start(earlier, 1);
+    let mut model = connected(&daemon);
+    // Running in the snapshot: it did not start while the pane watched.
+    assert!(model.take_started().is_empty());
+    assert_eq!(model.running_run(), Some(earlier));
+    assert!(model.is_running(earlier));
+
+    let (_, queued, appended) = daemon.submit("python");
+    model.apply(DaemonEvent::Delta(appended));
+    assert!(model.take_started().is_empty(), "a queued run has not started");
+    model.apply(DaemonEvent::Delta(daemon.finish(earlier, RunStatus::Succeeded)));
+    model.apply(DaemonEvent::Delta(daemon.start(queued, 2)));
+    assert_eq!(model.take_started(), vec![queued]);
+    assert!(model.take_started().is_empty());
+    assert_eq!(model.running_run(), Some(queued));
+    assert!(!model.is_running(earlier));
+}
+
+#[test]
+fn a_raw_level_kernel_takes_no_submissions_from_the_editor() {
+    let daemon = Daemon::new();
+    let mut model = NotebookModel::new();
+    assert!(!model.takes_submissions(), "no document yet");
+    model = connected(&daemon);
+    assert!(model.takes_submissions());
+    model.apply(daemon.kernel_info(KernelState::Idle, KernelLevel::Raw));
+    assert!(!model.takes_submissions());
+    model.apply(daemon.kernel_info(KernelState::Idle, KernelLevel::Full));
+    assert!(model.takes_submissions());
 }

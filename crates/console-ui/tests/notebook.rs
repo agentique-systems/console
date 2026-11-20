@@ -15,11 +15,17 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use console_domain::completion::{
+    CompletionItem, CompletionKind, CompletionRequest, CompletionSource, Completions,
+    KernelCompletion,
+};
 use console_domain::document::{Delta, Document, OutputCell, SystemNotice};
 use console_domain::env::{EnvPath, ExecEnv};
+use console_domain::history::HistoryEntry;
 use console_domain::ids::{
     CellId, DocumentId, KernelSessionId, PaneId, ProfileId, RunId, SurfaceId, ViewId,
 };
+use console_domain::input::{InputEvent, Key, KeyAction};
 use console_domain::kernel::{
     KernelLevel, KernelSessionInfo, KernelState, LaunchSpec, TerminalSize,
 };
@@ -33,10 +39,16 @@ use console_ui::daemon::{
     ConnectError, Connected, Connector, DaemonEvent, DaemonIdentity, DaemonRequest, Link,
     LinkFuture, OutputLines, Placement, STABLE_CONNECTION,
 };
-use console_ui::notebook::{PaneText, live_screen_id, local_time, output_id, pane_id};
+use console_ui::keys::ESCAPE_DOUBLE_PRESS;
+use console_ui::notebook::{
+    DRAFT_SAVE_DELAY, NotebookPane, PaneText, live_screen_id, local_time, output_id, pane_id,
+};
 use console_ui::terminal::{CellMetrics, default_terminal_font};
 use console_ui::{AppOptions, RootView, open_main_window};
-use gpui::{Bounds, Modifiers, Pixels, TestAppContext, VisualTestContext, WindowHandle, px, size};
+use gpui::{
+    Bounds, Entity, Focusable, Modifiers, Pixels, TestAppContext, VisualTestContext, WindowHandle,
+    px, size,
+};
 
 const INSTANCE: [u8; 16] = [7; 16];
 
@@ -56,6 +68,13 @@ struct State {
     /// Every request the pane sent, in order.
     received: Vec<DaemonRequest>,
     connects: usize,
+    /// Where the surface is placed.
+    view: ViewId,
+    pane: PaneId,
+    /// The pane's draft, as `get_pane_draft` would return it.
+    draft: String,
+    /// Commands submitted earlier, newest first.
+    history: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -100,6 +119,10 @@ impl Daemon {
             requests: None,
             received: Vec::new(),
             connects: 0,
+            view: ViewId::new(),
+            pane: PaneId::new(),
+            draft: String::new(),
+            history: Vec::new(),
         })))
     }
 
@@ -161,6 +184,41 @@ impl Daemon {
                             answers.push(DaemonEvent::Screen(screen.clone()));
                         }
                     }
+                    // One command completes `Get-Ch`.
+                    DaemonRequest::Complete { id, request, .. } => {
+                        let replace = request.before.len() as u32;
+                        let items = vec![CompletionItem {
+                            text: "Get-ChildItem".to_owned(),
+                            replace_before: replace,
+                            replace_after: 0,
+                            display: None,
+                            description: None,
+                            kind: Some(CompletionKind::Command),
+                            source: CompletionSource::Kernel,
+                        }];
+                        let completions = Completions {
+                            items,
+                            truncated: false,
+                            kernel: KernelCompletion::Answered,
+                        };
+                        answers.push(DaemonEvent::Completions { id: *id, completions });
+                    }
+                    DaemonRequest::QueryHistory { id, .. } => {
+                        let entries = state
+                            .history
+                            .iter()
+                            .map(|text| HistoryEntry {
+                                run: RunId::new(),
+                                text: text.clone(),
+                                surface: state.surface.id,
+                                workspace: None,
+                                cwd: None,
+                                started_at: Some(Timestamp(1)),
+                                status: RunStatus::Succeeded,
+                            })
+                            .collect();
+                        answers.push(DaemonEvent::History { id: *id, entries, more: false });
+                    }
                     _ => {}
                 }
                 state.received.push(request);
@@ -212,9 +270,10 @@ impl Connector for FakeConnector {
             let mut state = self.0.lock();
             state.connects += 1;
             let placement = Placement {
-                view: ViewId::new(),
-                pane: PaneId::new(),
+                view: state.view,
+                pane: state.pane,
                 surface: state.surface.clone(),
+                draft: state.draft.clone(),
             };
             events.try_send(Ok(DaemonEvent::Placement(Some(placement)))).expect("unbounded");
             events.try_send(Ok(DaemonEvent::Kernel(state.kernel.clone()))).expect("unbounded");
@@ -595,4 +654,163 @@ fn closing_the_window_drops_the_connection_and_nothing_else(cx: &mut TestAppCont
     }
     let events = daemon.lock().events.clone().expect("the daemon's side is still there");
     assert!(events.is_closed(), "the link was dropped");
+}
+
+// --- the input editor and the keyboard focus (spec §3.3, §3.5, §8.3) ------------------------------
+
+fn pane_of(window: WindowHandle<RootView>, cx: &VisualTestContext) -> Entity<NotebookPane> {
+    window.read_with(cx, |root, _| root.pane().clone()).expect("open")
+}
+
+/// Which of the editor and the live cell has the keyboard focus.
+fn focus(pane: &Entity<NotebookPane>, cx: &mut VisualTestContext) -> (bool, bool) {
+    cx.update(|window, cx| {
+        let pane = pane.read(cx);
+        (
+            pane.editor().focus_handle(cx).is_focused(window),
+            pane.live_input().focus_handle(cx).is_focused(window),
+        )
+    })
+}
+
+fn editor_text(pane: &Entity<NotebookPane>, cx: &mut VisualTestContext) -> String {
+    cx.update(|_, cx| pane.read(cx).editor().read(cx).text().to_owned())
+}
+
+#[gpui::test]
+fn a_submitted_command_runs_and_a_starting_run_takes_the_keyboard(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let (window, mut cx) = open(cx, &daemon);
+    let pane = pane_of(window, &cx);
+    assert_eq!(focus(&pane, &mut cx), (true, false), "the editor has the focus at first");
+
+    // Enter submits the text as a command cell (spec §3.3).
+    cx.simulate_input("python");
+    cx.simulate_keystrokes("enter");
+    settle(&mut cx, &daemon);
+    let document = daemon.lock().surface.document;
+    assert!(
+        daemon.received().contains(&DaemonRequest::Submit { document, text: "python".to_owned() })
+    );
+    assert_eq!(editor_text(&pane, &mut cx), "");
+
+    // The daemon runs it: its live cell takes the keyboard (spec §3.5).
+    let (cell, run) = (CellId::new(), RunId::new());
+    let kernel = daemon.lock().kernel.id;
+    daemon.lock().screens.insert(run, screen(run, 40, 10, false, &[(0, ">>> ")]));
+    daemon
+        .change(|d| d.append_command(cell, run, kernel, "python".into(), RunOrigin::User).unwrap());
+    daemon.change(|d| d.start_run(run, 1, Timestamp(1_000), None, true, 0).unwrap());
+    settle(&mut cx, &daemon);
+    assert_eq!(cx.update(|_, cx| pane.read(cx).attached_run()), Some(run));
+    assert_eq!(focus(&pane, &mut cx), (false, true));
+    painted(&mut cx, live_screen_id(run));
+
+    // What is typed there goes to the program, Ctrl+C included.
+    cx.simulate_input("1");
+    cx.simulate_keystrokes("ctrl-c");
+    settle(&mut cx, &daemon);
+    let sent: Vec<InputEvent> = daemon
+        .received()
+        .into_iter()
+        .filter_map(|request| match request {
+            DaemonRequest::Input { run: to, event } if to == run => Some(event),
+            _ => None,
+        })
+        .collect();
+    let typed = |e: &InputEvent| match e {
+        InputEvent::Text(text) => text == "1",
+        InputEvent::Key(key) => key.text == "1",
+        _ => false,
+    };
+    assert!(sent.iter().any(typed), "{sent:?}");
+    assert!(
+        sent.iter().any(|e| matches!(
+            e,
+            InputEvent::Key(key) if key.key == Key::Char('c') && key.action == KeyAction::Press
+        )),
+        "{sent:?}"
+    );
+    assert!(!daemon.received().iter().any(|r| matches!(r, DaemonRequest::Interrupt { .. })));
+
+    // Escape gives the keyboard back to the editor once no second Escape follows.
+    cx.simulate_keystrokes("escape");
+    cx.executor().advance_clock(ESCAPE_DOUBLE_PRESS + Duration::from_millis(50));
+    settle(&mut cx, &daemon);
+    assert_eq!(focus(&pane, &mut cx), (true, false));
+
+    // Ctrl+C in the empty editor interrupts the running cell (spec §3.5).
+    cx.simulate_keystrokes("ctrl-c");
+    settle(&mut cx, &daemon);
+    assert!(daemon.received().contains(&DaemonRequest::Interrupt { document, run }));
+
+    // A click on the live cell moves the focus there; when the run ends, the editor has it.
+    let live = painted(&mut cx, live_screen_id(run));
+    cx.simulate_click(live.center(), Modifiers::none());
+    settle(&mut cx, &daemon);
+    assert_eq!(focus(&pane, &mut cx), (false, true));
+    daemon
+        .change(|d| d.finish_run(run, RunStatus::Succeeded, Timestamp(2_000), None, true).unwrap());
+    settle(&mut cx, &daemon);
+    assert_eq!(focus(&pane, &mut cx), (true, false));
+    assert_eq!(cx.update(|_, cx| pane.read(cx).attached_run()), None);
+}
+
+#[gpui::test]
+fn the_draft_is_restored_and_saved_after_a_pause(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    daemon.lock().draft = "echo half".to_owned();
+    let (window, mut cx) = open(cx, &daemon);
+    let pane = pane_of(window, &cx);
+    assert_eq!(editor_text(&pane, &mut cx), "echo half", "the pane's draft (spec §3.3)");
+
+    cx.simulate_input(" done");
+    settle(&mut cx, &daemon);
+    let saved = |daemon: &Daemon| {
+        daemon
+            .received()
+            .into_iter()
+            .filter(|r| matches!(r, DaemonRequest::SetDraft { .. }))
+            .count()
+    };
+    assert_eq!(saved(&daemon), 0, "not before the pause");
+    cx.executor().advance_clock(DRAFT_SAVE_DELAY + Duration::from_millis(50));
+    settle(&mut cx, &daemon);
+    // One lock: a second one in the same statement would wait for the first.
+    let (view, pane_id) = {
+        let state = daemon.lock();
+        (state.view, state.pane)
+    };
+    assert!(daemon.received().contains(&DaemonRequest::SetDraft {
+        view,
+        pane: pane_id,
+        draft: "echo half done".to_owned()
+    }));
+    assert_eq!(saved(&daemon), 1, "one save for the burst of typing");
+}
+
+#[gpui::test]
+fn completion_and_history_come_from_the_daemon(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    daemon.lock().history = vec!["cargo build".to_owned()];
+    let (window, mut cx) = open(cx, &daemon);
+    let pane = pane_of(window, &cx);
+
+    cx.simulate_input("Get-Ch");
+    cx.simulate_keystrokes("tab");
+    settle(&mut cx, &daemon);
+    let surface = daemon.lock().surface.id;
+    assert!(daemon.received().iter().any(|r| matches!(
+        r,
+        DaemonRequest::Complete { surface: s, request, .. }
+            if *s == surface
+                && *request == CompletionRequest { before: "Get-Ch".into(), after: String::new() }
+    )));
+    assert_eq!(editor_text(&pane, &mut cx), "Get-ChildItem", "one answer is applied");
+
+    // Up in an empty editor walks Console's history (spec §3.3).
+    cx.simulate_keystrokes("ctrl-a backspace up");
+    settle(&mut cx, &daemon);
+    assert!(daemon.received().iter().any(|r| matches!(r, DaemonRequest::QueryHistory { .. })));
+    assert_eq!(editor_text(&pane, &mut cx), "cargo build");
 }

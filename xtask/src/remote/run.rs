@@ -16,10 +16,8 @@
 //! input methods, UI Automation, and screenshots work; the job saves screenshots of that
 //! desktop in `screenshots/` of the results.
 
-use std::collections::hash_map::RandomState;
 use std::ffi::OsStr;
 use std::fs;
-use std::hash::{BuildHasher, Hasher};
 use std::io::{Seek as _, Write as _};
 use std::path::Path;
 use std::process::Command;
@@ -139,12 +137,6 @@ impl Args {
     }
 }
 
-/// A new run ID: UTC time plus 16 random bits, for example `20261115-190405-a1b2`.
-fn new_run_id() -> String {
-    let random = RandomState::new().build_hasher().finish() & 0xffff;
-    format!("{}-{random:04x}", clock::compact(clock::now()))
-}
-
 fn git(root: &Path, args: &[&str]) -> anyhow::Result<String> {
     let output = Command::new("git").current_dir(root).args(args).output().context("git")?;
     if !output.status.success() {
@@ -205,7 +197,7 @@ pub fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         eprintln!("warning: uncommitted changes are not sent; the builder gets HEAD only");
     }
     let head = head(ctx)?;
-    let run_id = new_run_id();
+    let run_id = clock::new_id();
     let dir = ctx.root.join("target").join("remote").join(&run_id);
     fs::create_dir_all(&dir)?;
     let prepare = match &args.prepare {
@@ -365,7 +357,7 @@ fn lost_in(log: &mut fs::File, path: &Path, from: u64) -> Option<String> {
 /// The run's exit code: the job's `exit-code` result file (it holds cargo's true status, which
 /// SSM may only see remapped: 194 and 3010 would make SSM reboot the builder), else SSM's
 /// response code; -1 (the script did not run to an end, for example a timeout) becomes 1.
-fn true_code(exit_code_file: Option<&str>, ssm_code: i32) -> i32 {
+pub fn true_code(exit_code_file: Option<&str>, ssm_code: i32) -> i32 {
     match exit_code_file.and_then(|text| text.trim().parse::<i32>().ok()) {
         Some(code) => code,
         None if ssm_code == -1 => 1,
@@ -667,15 +659,5 @@ mod tests {
         assert!(exclusive(&parse(&["run", "--os", "linux-arm64", "--", "check"])));
         assert!(exclusive(&parse(&["run", "--os", "windows", "--as-system", "--", "check"])));
         assert!(!exclusive(&parse(&["run", "--os", "windows", "--", "check"])));
-    }
-
-    #[test]
-    fn run_ids_are_utc_time_then_four_hex_digits() {
-        let id = new_run_id();
-        let bytes = id.as_bytes();
-        assert_eq!(id.len(), "20261115-190405-a1b2".len(), "{id}");
-        assert_eq!((bytes[8], bytes[15]), (b'-', b'-'), "{id}");
-        assert!(id[..8].bytes().chain(id[9..15].bytes()).all(|b| b.is_ascii_digit()), "{id}");
-        assert!(id[16..].bytes().all(|b| b.is_ascii_hexdigit()), "{id}");
     }
 }

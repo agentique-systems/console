@@ -10,6 +10,7 @@ use console_domain::time::Timestamp;
 
 use crate::cell::display_cwd;
 use crate::daemon::display_line;
+use crate::editor::Prompt;
 
 /// Columns of a surface title a pane header shows.
 pub const TITLE_MAX_COLS: usize = 80;
@@ -27,15 +28,7 @@ pub const NO_SURFACE: &str = "No notebook";
 /// `pwsh · starting`, `bash · ended`.
 #[must_use]
 pub fn kernel_label(info: &KernelSessionInfo) -> String {
-    let program = &info.launch.program;
-    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
-    let name = match name.len().checked_sub(4) {
-        Some(stem) if name.is_char_boundary(stem) && name[stem..].eq_ignore_ascii_case(".exe") => {
-            &name[..stem]
-        }
-        _ => name,
-    };
-    let mut label = display_line(name, 40);
+    let mut label = kernel_name(info);
     match info.level {
         KernelLevel::Full => {}
         KernelLevel::Prompt => label.push_str(" (prompt level)"),
@@ -54,6 +47,32 @@ pub fn kernel_label(info: &KernelSessionInfo) -> String {
         label.push_str(state);
     }
     label
+}
+
+/// The kernel's program name without directory and `.exe`, as the input editor's prompt shows
+/// it (spec §3.3 "Prompt line"): `pwsh`, `bash`, `cmd`.
+#[must_use]
+pub fn kernel_name(info: &KernelSessionInfo) -> String {
+    let program = &info.launch.program;
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let name = match name.len().checked_sub(4) {
+        Some(stem) if name.is_char_boundary(stem) && name[stem..].eq_ignore_ascii_case(".exe") => {
+            &name[..stem]
+        }
+        _ => name,
+    };
+    display_line(name, 40)
+}
+
+/// The input editor's prompt (spec §3.3 "Prompt line"): the kernel's name and its current
+/// directory; nothing while no kernel is known.
+#[must_use]
+pub fn editor_prompt(kernel: Option<&KernelSessionInfo>) -> Prompt {
+    let Some(kernel) = kernel else { return Prompt::default() };
+    Prompt {
+        kernel: kernel_name(kernel),
+        cwd: kernel.cwd.as_ref().map(|cwd| display_cwd(cwd, PANE_CWD_MAX_COLS)).unwrap_or_default(),
+    }
 }
 
 /// The pane header (spec §3.1: "API SERVER · pwsh · C:\src\api"): the surface's title, the
@@ -130,6 +149,19 @@ mod tests {
         assert_eq!(named("zsh"), "zsh");
         assert_eq!(named("exe"), "exe");
         assert_eq!(named("a\u{202E}b.exe"), "a⟨U+202E⟩b", "hidden characters are shown");
+    }
+
+    #[test]
+    fn the_editor_prompt_names_the_kernel_and_its_directory() {
+        let info = kernel(
+            "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
+            KernelLevel::Full,
+            KernelState::Idle,
+        );
+        assert_eq!(editor_prompt(Some(&info)).text(), "pwsh C:\\src\\api > ");
+        let raw = kernel("cmd.exe", KernelLevel::Raw, KernelState::Starting);
+        assert_eq!(editor_prompt(Some(&raw)).kernel, "cmd", "the level and state are the header's");
+        assert_eq!(editor_prompt(None).text(), "> ");
     }
 
     #[test]
