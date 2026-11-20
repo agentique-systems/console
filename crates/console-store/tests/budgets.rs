@@ -497,7 +497,7 @@ fn a_version_3_database_with_output_migrates_through_every_later_version() -> Re
     assert_eq!((report.from, report.to), (3, MIGRATIONS.len() as u32));
     let counted = |conn: &Connection| -> (u64, u64, u64, u64) {
         conn.query_row(
-            "SELECT (SELECT disk_bytes FROM output_streams WHERE id = 1),              (SELECT disk_bytes FROM output_streams WHERE id = 2),              (SELECT output_bytes FROM documents WHERE id = ?1),              (SELECT bytes FROM output_usage)",
+            "SELECT coalesce((SELECT disk_bytes FROM output_streams WHERE id = 1), 0), coalesce((SELECT disk_bytes FROM output_streams WHERE id = 2), 0), (SELECT output_bytes FROM documents WHERE id = ?1), (SELECT bytes FROM output_usage)",
             [document],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )

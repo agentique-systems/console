@@ -65,21 +65,29 @@ would have to type while this runs), and "search finds a line near the end" (M2-
 
 ### Numbers (windows, c7i.2xlarge, exclusive)
 
-| Stage | Run 1 (8f2c, before fixes) |
-|---|---:|
-| pty (pinned ConPTY 1.25, kernel through Rust's console stdout) | 34.0 MB/s |
-| host (pty + session host) | 32.2 MB/s |
-| store (256 KB commits) | 20.3 MB/s |
-| end to end (ingest, p50 of quarters) | 13.2 MB/s (19.6, 11.7, 8.9, 18.1) |
-| live cell p95, idle / during the flood | 0.39 ms / 29.3 ms |
-| daemon working set before / peak | 13 / 20 MiB |
-| after: lines / first kept / chunk bytes kept | 12,500,001 / 7,276,613 / 475 MB |
+| Stage | Run 1 (8f2c, before fixes) | Run 2 (f629) |
+|---|---:|---:|
+| pty (pinned ConPTY 1.25) | 34.0 MB/s (Rust console stdout) | 165.3 MB/s (64 KiB writes) |
+| host (pty + session host) | 32.2 MB/s | 48.5 MB/s |
+| store (256 KB commits) | 20.3 MB/s | 22.0 MB/s |
+| end to end (ingest, p50 of quarters) | 13.2 MB/s (19.6, 11.7, 8.9, 18.1) | 30.1 MB/s (29.7, 30.5, 29.7, 30.3) |
+| live cell p95, idle / during the flood | 0.39 ms / 29.3 ms | 0.24 ms / 1.00 ms |
+| daemon working set before / peak | 13 / 20 MiB | 13 / 24 MiB |
+| after: lines / first kept / chunk bytes kept | 12,500,001 / 7,276,613 / 475 MB | 12,500,001 / 7,343,950 / 469 MB |
 
 Run 1 findings: (1) input to the echo cell waited behind every job on the store thread, the
 flood's flushes included (`Plan::after_queued_work`); (2) one commit per 256 KB costs the store
 a new chunk file and three flushes to disk (the chunk before and after its rename, the WAL),
 whatever it carries: about 12 ms per 256 KB on this builder; (3) the pinned ConPTY alone
 moves 34 MB/s with the kernel writing through Rust's console stdout (UTF-16 pieces of 8 KiB).
+
+Fixes before run 2 (all in `9e9f910`): input waits only behind commands and input of its own
+kernel session still queued on the store thread (`consoled` hub, `Core::host_order`); a
+session's output that reaches the flush size while its previous acknowledgement is still on its
+way waits for it and goes with the next flush (group commit, `notebook/kernels.rs`); the flood
+kernel writes 64 KiB blocks with one write each, as `cat` does. The pinned ConPTY is not the
+limit (165 MB/s); the session host is just below the target and the store is the limit end to
+end.
 
 ## Noise and gating
 
