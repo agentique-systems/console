@@ -106,7 +106,11 @@ pub fn scan(text: &CompletionRequest, cwd: Option<&EnvPath>, scan: &Scan) -> boo
     let (_, dir, typed) = split(&text.before);
     // An absolute directory replaces the working directory.
     // Listed from the handle the check opened: nothing can be swapped in between.
-    let Some(listing) = open_local_directory(&cwd.join(dir)) else { return true };
+    let stopped = || scan.stop.load(Ordering::SeqCst);
+    let Some(listing) = open_local_directory(&cwd.join(dir), &stopped) else {
+        // Not local, not a directory, or the walk was stopped: a stopped scan did not finish.
+        return !stopped();
+    };
     for entry in listing.take(MAX_SCANNED_ENTRIES) {
         if scan.stop.load(Ordering::SeqCst) {
             return false;
