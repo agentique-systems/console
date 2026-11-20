@@ -11,13 +11,14 @@
 //! user:
 //!
 //! ```text
-//! xtask remote run --os windows --desktop --direct-nextest --wp M1-08 -- nextest run \
+//! xtask remote run --os windows --desktop --direct-nextest --prepare "xtask conpty" --wp M1-08 -- \
+//!     nextest run \
 //!     --config-file apps/console/tests/scenarios.nextest.toml -p console -p consoled \
 //!     -p console-host --run-ignored only --no-capture the_notebook_window
 //! ```
 //!
 //! (`-p consoled -p console-host` builds the daemon and the session host next to `console.exe`,
-//! where the window starts them from; the config file lets the run take minutes.) Scenario G
+//! where the window starts them from; the config file lets the run take minutes; xtask conpty`n//! installs the pinned ConPTY that a release package carries, spec §5.3.) Scenario G
 //! needs a bash kernel (M1-10) and is not run.
 //!
 //! The run uses a channel and a data directory of its own: a fresh install for Scenario A. The
