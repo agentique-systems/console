@@ -29,7 +29,7 @@ possible (M1 and beyond). Phase 1 dispatched 2026-11-19: M1-01 … M1-06 (briefs
 | M1-07 | Daemon serving and sync | opus | **merged** (66d46e1) after three rounds (review CHANGES_REQUIRED → APPROVE_WITH_FOLLOWUPS ×2 → APPROVE): sync publishers, client API, subscriptions, fetch, screens, input and paste order, size authority, completion (kernel, history, local paths only — never UNC/network/automount; OneDrive placeholders allowed), history queries |
 | M1-10 | Prompt level: cmd and Git Bash | opus | review CHANGES_REQUIRED (typing safety at Prompt level); fix round |
 | M1-11 | M1 exit: scenarios and metrics | sonnet | dispatched early (headless scenarios, M-05) |
-| M1-08 | GUI notebook surface | opus | steps 1–3 **merged** (ca5e9ad; editor, key capture, focus; S11, S12 deletions); step 4 (daemon) waits for M1-07 |
+| M1-08 | GUI notebook surface | opus | **merged** (all steps): the window on the real daemon; desktop Scenarios A, C, D, E, F pass on EC2 with screenshots (run 20261120-045953-5e76); v1 GUI code gone (S10–S12) |
 
 ## Milestone
 
@@ -88,6 +88,8 @@ nothing running.
 | M0-11 | `console-platform` on Linux: first runtime evidence | opus | M0-03 | **merged** (fec5b56): cause was group-writable test roots (builder umask 002), not `/tmp`; tests use `0700` roots, no check changed, stricter assertions, new real second-user peer test (root run); arm64 cpuinfo model. Linux 444/444. Windows EC2: 2 procenv tests fail under batch logon (no USERPROFILE in `HKCU\Volatile Environment`) — pre-existing, follow-up below |
 
 Open items and follow-ups: `docs/progress/m0-exit.md`, "Carried into M1".
+
+Known flaky test (a product race, owner M1-10 round 4): `console-kernel::contract powershell::interrupt_at_the_end_of_a_run` — a Ctrl-C landing just after a run ends can cancel the next run in Windows PowerShell.
 
 Facts for every brief:
 - Agent shells on the local PC run **elevated** (High integrity); SSM runs as SYSTEM on EC2.
