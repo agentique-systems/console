@@ -171,9 +171,15 @@ function Shot([string] $name) {
   } catch { Log "shot $name failed: $_" }
 }
 
+$script:launches = 0
 function StartConsole {
   $arguments = @('--channel', $Channel, '--data-dir', ('"' + $DataDir + '"'))
-  $script:proc = Start-Process -FilePath $Exe -ArgumentList $arguments -PassThru
+  $script:launches += 1
+  $logs = Join-Path $Out 'logs'
+  New-Item -ItemType Directory -Force -Path $logs | Out-Null
+  $script:proc = Start-Process -FilePath $Exe -ArgumentList $arguments -PassThru `
+    -RedirectStandardOutput (Join-Path $logs "console-$($script:launches).out.txt") `
+    -RedirectStandardError (Join-Path $logs "console-$($script:launches).err.txt")
   $pidCondition = New-Object System.Windows.Automation.PropertyCondition($AE::ProcessIdProperty, $script:proc.Id)
   $script:win = WaitFor { $AE::RootElement.FindFirst($Scope::Children, $pidCondition) } 60
   return $null -ne $script:win
@@ -199,8 +205,21 @@ function RunCommand([string] $command, [int] $seconds = 60) {
   } $seconds
 }
 
+# The tail of every log this run produced: the window's, and the daemon's and its hosts' under
+# the data directory (spec §10.1 "Logs").
+function DumpLogs {
+  $files = @()
+  $files += Get-ChildItem -Path (Join-Path $Out 'logs') -File -ErrorAction SilentlyContinue
+  $files += Get-ChildItem -Path $DataDir -Recurse -File -Include '*.log', '*.txt' -ErrorAction SilentlyContinue
+  foreach ($file in $files) {
+    [Console]::Out.WriteLine("---- $($file.FullName) ($($file.Length) bytes)")
+    Get-Content -Path $file.FullName -Tail 60 -ErrorAction SilentlyContinue | ForEach-Object { [Console]::Out.WriteLine($_) }
+  }
+}
+
 function Finish([int] $code) {
   $failed = @($script:checks | Where-Object { -not $_.ok }).Count
+  if ($code -ne 0 -or $failed -gt 0) { DumpLogs }
   $summary = [pscustomobject]@{ checks = $script:checks; failed = $failed; restore_ms = $script:restoreMs }
   [IO.File]::WriteAllText((Join-Path $Out 'results.json'), ($summary | ConvertTo-Json -Depth 4))
   if ($code -eq 0 -and $failed -gt 0) { $code = 1 }
