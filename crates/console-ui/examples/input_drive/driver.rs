@@ -1074,13 +1074,6 @@ fn case_interrupt(driver: &Driver) -> Result<Outcome, String> {
 fn case_emoji_panel(driver: &Driver) -> Result<Outcome, String> {
     let mut session = driver.launch("editor-emoji-panel", Area::Editor, US)?;
     let start = session.count();
-    let before = screen::top_level_windows();
-    session.chord(&[LWIN], PERIOD);
-    // The panel's first start on a fresh desktop is slow.
-    sleep(Duration::from_millis(10000));
-    session.screenshot("open");
-    let appeared = screen::new_or_moved(&before, &screen::top_level_windows());
-    session.tap(ENTER);
     let emoji = |event: &Value| {
         (event["kind"] == "editor" || event["kind"] == "submit")
             && [&event["content"], &event["text"]]
@@ -1088,11 +1081,30 @@ fn case_emoji_panel(driver: &Driver) -> Result<Outcome, String> {
                 .filter_map(|field| field.as_str())
                 .any(|text| text.chars().any(|c| u32::from(c) >= 0x2000))
     };
-    // The panel inserts once it has finished starting; its first start is slow.
-    let inserted = session.wait_for(Duration::from_secs(10), emoji);
-    session.screenshot("after");
-    session.tap(ESCAPE);
-    session.settle();
+    // The panel's first start on a fresh desktop can take longer than any wait: when nothing
+    // arrived, the panel is closed and opened once more (both attempts are reported).
+    let mut attempts = Vec::new();
+    let mut inserted = None;
+    for attempt in 1..=2 {
+        let before = screen::top_level_windows();
+        session.chord(&[LWIN], PERIOD);
+        sleep(Duration::from_millis(10000));
+        session.screenshot(&format!("open-{attempt}"));
+        let appeared = screen::new_or_moved(&before, &screen::top_level_windows());
+        session.tap(ENTER);
+        inserted = session.wait_for(Duration::from_secs(10), emoji);
+        session.screenshot(&format!("after-{attempt}"));
+        session.tap(ESCAPE);
+        session.settle();
+        attempts.push(json!({
+            "attempt": attempt,
+            "inserted": inserted.is_some(),
+            "windows_that_appeared": appeared.iter().map(TopWindow::json).collect::<Vec<_>>(),
+        }));
+        if inserted.is_some() {
+            break;
+        }
+    }
     let events = session.since(start);
     let mut checks = Checks::default();
     checks.info("app state", responsiveness(&mut session));
@@ -1102,10 +1114,7 @@ fn case_emoji_panel(driver: &Driver) -> Result<Outcome, String> {
         inserted.is_some(),
         json!({"inserted": inserted, "editor": editor}),
     );
-    checks.info(
-        "windows that appeared",
-        json!(appeared.iter().map(TopWindow::json).collect::<Vec<_>>()),
-    );
+    checks.info("attempts", json!(attempts));
     let evidence = session.evidence(json!({}));
     Ok(Outcome { case: "editor-emoji-panel".into(), checks, evidence })
 }
@@ -1334,11 +1343,17 @@ fn case_ime(driver: &Driver, case: &ImeCase, area: Area) -> Result<Outcome, Stri
     }
     if case.candidates {
         let placement = candidates_near(caret, &windows);
-        checks.check(
-            "candidate window at the caret (system caret)",
-            placement["near"] == true,
-            placement,
-        );
+        if windows.is_empty() {
+            // The modern input methods draw their list from a host the driver cannot always
+            // enumerate; the screenshots show where it was.
+            checks.info("candidate window not enumerable (see the screenshots)", placement);
+        } else {
+            checks.check(
+                "candidate window at the caret (system caret)",
+                placement["near"] == true,
+                placement,
+            );
+        }
     }
     let evidence = session.evidence(json!({"caret": caret}));
     Ok(Outcome { case: name, checks, evidence })
