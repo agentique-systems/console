@@ -124,7 +124,7 @@ impl Session {
     /// The next whole prompt (`A`, then `B`) that starts at or after `from`.
     fn prompt(&self, from: usize, timeout: Duration) -> Prompt {
         let mut found = None;
-        let (_, ok) = self.screen.wait_until(timeout, |screen| {
+        let (guard, ok) = self.screen.wait_until(timeout, |screen| {
             let markers = scan(&screen.bytes, from);
             let a = markers.iter().find_map(|(at, _, marker)| match marker {
                 Some(Marker::Prompt { exit, discarded }) => Some((*at, *exit, *discarded)),
@@ -139,6 +139,7 @@ impl Session {
             }
             screen.ended
         });
+        drop(guard);
         match (ok, found) {
             (true, Some(prompt)) => prompt,
             _ => panic!(
@@ -151,10 +152,11 @@ impl Session {
     /// Waits until `text` is visible after `from`; its offset.
     fn wait_text(&self, from: usize, text: &str, timeout: Duration) -> usize {
         let mut at = None;
-        let (_, ok) = self.screen.wait_until(timeout, |screen| {
+        let (guard, ok) = self.screen.wait_until(timeout, |screen| {
             at = find(&screen.bytes[from.min(screen.bytes.len())..], text.as_bytes());
             at.is_some() || screen.ended
         });
+        drop(guard);
         match (ok, at) {
             (true, Some(at)) => from + at,
             _ => panic!("{text:?} not seen. Terminal: {}", printable(&self.bytes()[from..])),
@@ -184,7 +186,10 @@ impl Drop for Session {
         let _ = self.pty.kill();
         let _ = self.pty.wait(TIMEOUT);
         let _ = self.pty.terminate();
-        let _ = self.screen.wait_until(TIMEOUT, |screen| screen.ended);
+        let ended = self.screen.wait_until(TIMEOUT, |screen| screen.ended).1;
+        if !ended {
+            eprintln!("the terminal output did not end within {TIMEOUT:?}");
+        }
         if let Ok(Some(count)) = self.pty.process_count() {
             assert_eq!(count, 0, "a process of the session was left running");
         }
