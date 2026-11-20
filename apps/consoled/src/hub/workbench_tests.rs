@@ -153,12 +153,17 @@ fn commands(requests: &mut mpsc::UnboundedReceiver<HostRequest>) -> Vec<HostComm
     commands
 }
 
-/// Spec §3.10 "Delete surface", §7.5: the deletion of a surface whose kernel is named waits for
-/// the kernel's end and its host task; then it is answered `done`, in one transaction with its
-/// operation ID, and a repeat of it gets the same answer.
-#[tokio::test]
-async fn a_deletion_that_waits_for_its_kernel_is_answered_once_it_is_durable() {
-    let mut fx = Fixture::new();
+/// What [`shown_and_running`] made: a surface shown in a view of a workspace, with a running
+/// kernel whose host is connected.
+struct Running {
+    surface: common_pb::Surface,
+    workspace: common_pb::Workspace,
+    view: common_pb::View,
+    kernel: KernelSessionId,
+    requests: mpsc::UnboundedReceiver<HostRequest>,
+}
+
+async fn shown_and_running(fx: &mut Fixture) -> Running {
     let create = Request::CreateSurface(pb::CreateSurface {
         profile: fx.profile.to_wire(),
         title: "Shell".into(),
@@ -195,6 +200,17 @@ async fn a_deletion_that_waits_for_its_kernel_is_answered_once_it_is_durable() {
     fx.hub.host_connected(kernel, &status, HOST, permit);
     fx.settle().await;
     assert!(matches!(commands(&mut requests)[..], [HostCommand::Launch { .. }]));
+    Running { surface, workspace, view, kernel, requests }
+}
+
+/// Spec §3.10 "Delete surface", §7.5: the deletion of a surface whose kernel is named waits for
+/// the kernel's end and its host task; then it is answered `done`, in one transaction with its
+/// operation ID, and a repeat of it gets the same answer.
+#[tokio::test]
+async fn a_deletion_that_waits_for_its_kernel_is_answered_once_it_is_durable() {
+    let mut fx = Fixture::new();
+    let Running { surface, workspace, view, kernel, mut requests } =
+        shown_and_running(&mut fx).await;
 
     // Named: the kernel is ended; the answer waits.
     let operation = OperationId::new();
@@ -206,7 +222,6 @@ async fn a_deletion_that_waits_for_its_kernel_is_answered_once_it_is_durable() {
     let first = fx.send(delete.clone(), Some(operation)).await;
     assert!(fx.link.frames.try_recv().is_err(), "no answer while the kernel lives");
     assert_eq!(commands(&mut requests), [HostCommand::Terminate]);
-
     // The kernel ends; its host task is not over yet.
     let exit = HostEvent::KernelExited { exit: KernelExit::Code(0), at: Timestamp(5) };
     let permit = fx.store.reserve().await.unwrap();
@@ -258,6 +273,55 @@ async fn a_deletion_that_waits_for_its_kernel_is_answered_once_it_is_durable() {
     assert!(views[0].layout.is_none(), "the view lost the surface's pane");
     assert_eq!(views[0].revision, view.revision + 1);
     assert!(operations.iter().any(|record| record.id == operation.to_bytes()));
+
+    drop(fx.hub);
+    drop(fx.store);
+    fx.thread.join().unwrap();
+}
+
+/// Spec §7.5 "Every request gets exactly one answer": a deletion whose kernel does not end within
+/// `DELETION_WAIT` is answered `BUSY`; the deletion stays pending and is carried out once the
+/// kernel has ended, with nobody left to answer.
+#[tokio::test]
+async fn a_deletion_whose_kernel_does_not_end_is_answered_busy_and_stays_pending() {
+    let mut fx = Fixture::new();
+    let Running { surface, kernel, .. } = shown_and_running(&mut fx).await;
+    let surface_id = SurfaceId::from_wire(&surface.id).unwrap();
+    let delete = Request::DeleteSurface(pb::DeleteSurface {
+        surface: surface.id.clone(),
+        expected_revision: surface.revision + 1,
+        end_kernel: kernel.to_wire(),
+    });
+    let before = Now::current();
+    let request_id = fx.send(delete, None).await;
+    let after = Now::current();
+    assert!(fx.link.frames.try_recv().is_err());
+
+    // Before the limit nothing is due; at it the request is answered BUSY.
+    let mut plan = Plan::default();
+    let early = Now { mono: before.mono + DELETION_WAIT - Duration::from_millis(1), ..before };
+    assert!(!fx.hub.workbench_due(&mut plan, early));
+    let late = Now { mono: after.mono + DELETION_WAIT, ..after };
+    assert!(fx.hub.workbench_due(&mut plan, late));
+    let permit = fx.store.reserve().await.unwrap();
+    fx.hub.submit(plan, Some(permit));
+    fx.settle().await;
+    let Answer::Error(error) = fx.answer(request_id) else { panic!("an error") };
+    assert_eq!(console_protocol::common::RemoteError::from(error).code, ErrorCode::Busy);
+    assert!(fx.hub.core().unwrap().notebook().is_deleting(surface_id), "still pending");
+
+    // The kernel ends and its host task is over: the surface goes, and nobody is answered.
+    let exit = HostEvent::KernelExited { exit: KernelExit::Code(0), at: Timestamp(5) };
+    let permit = fx.store.reserve().await.unwrap();
+    fx.hub.host_event(kernel, 1, exit, 0, permit);
+    fx.hub.host_closed(kernel);
+    fx.hub.host_task_ended(kernel);
+    let permit = fx.store.reserve().await.unwrap();
+    fx.hub.serving_tick(Some(permit));
+    fx.settle().await;
+    assert!(fx.link.frames.try_recv().is_err(), "the BUSY was the answer");
+    let list = Request::ListSurfaces(pb::ListSurfaces::default());
+    assert!(matches!(fx.call(list).await, Answer::Surfaces(s) if s.surfaces.is_empty()));
 
     drop(fx.hub);
     drop(fx.store);
